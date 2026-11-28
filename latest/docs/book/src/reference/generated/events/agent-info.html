@@ -36,10 +36,10 @@
             const path_to_root = "../../../../../../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../../../../../../searchindex-963e5299.js";
+            window.path_to_searchindex_js = "../../../../../../searchindex-1d8b89d1.js";
         </script>
         <!-- Start loading toc.js asap -->
-        <script src="../../../../../../toc-049dbba3.js"></script>
+        <script src="../../../../../../toc-2f9a451d.js"></script>
     </head>
     <body>
     <div id="mdbook-help-container">
@@ -199,6 +199,7 @@
 <tr><td><code>cache</code></td><td><a href="cache-stats.html"><code>CacheStats</code></a></td><td>no</td><td></td><td></td><td>1.0.0</td><td>Identity cache counters.</td></tr>
 <tr><td><code>dropped_count</code></td><td>integer</td><td>no</td><td></td><td>at least 0; format <code>uint64</code></td><td>1.0.0</td><td>Events dropped since the last report. Drops are always counted, never silent.</td></tr>
 <tr><td><code>health</code></td><td><a href="types.html#healthstatus"><code>HealthStatus</code></a></td><td>no</td><td></td><td></td><td>1.0.0</td><td>The overall health.</td></tr>
+<tr><td><code>losses</code></td><td>array of <a href="loss.html"><code>Loss</code></a></td><td>no</td><td></td><td>at most 16 items</td><td>1.4.0</td><td>What was lost since the last report, by class and reason, at most 16 entries. Every loss the agent knows of is listed, so a gap in <code>seq</code> is never unexplained. Since 1.4.</td></tr>
 <tr><td><code>tamper_attempts</code></td><td>integer</td><td>no</td><td></td><td>at least 0; format <code>uint64</code></td><td>1.0.0</td><td>Tamper attempts since the last report.</td></tr>
 <tr><td><code>throttled_count</code></td><td>integer</td><td>no</td><td></td><td>at least 0; format <code>uint64</code></td><td>1.0.0</td><td>Events throttled since the last report.</td></tr>
 </tbody>
@@ -216,7 +217,7 @@
                                 <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M41.4 233.4c-12.5 12.5-12.5 32.8 0 45.3l160 160c12.5 12.5 32.8 12.5 45.3 0s12.5-32.8 0-45.3L109.3 256 246.6 118.6c12.5-12.5 12.5-32.8 0-45.3s-32.8-12.5-45.3 0l-160 160z"/></svg></span>
                             </a>
 
-                            <a rel="next prefetch" href="../../../../../../docs/book/src/reference/generated/events/approval.html" class="mobile-nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
+                            <a rel="next prefetch" href="../../../../../../docs/book/src/reference/generated/events/aggregate.html" class="mobile-nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
                                 <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M278.6 233.4c12.5 12.5 12.5 32.8 0 45.3l-160 160c-12.5 12.5-32.8 12.5-45.3 0s-12.5-32.8 0-45.3L210.7 256 73.4 118.6c-12.5-12.5-12.5-32.8 0-45.3s32.8-12.5 45.3 0l160 160z"/></svg></span>
                             </a>
 
@@ -230,7 +231,7 @@
                         <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M41.4 233.4c-12.5 12.5-12.5 32.8 0 45.3l160 160c12.5 12.5 32.8 12.5 45.3 0s12.5-32.8 0-45.3L109.3 256 246.6 118.6c12.5-12.5 12.5-32.8 0-45.3s-32.8-12.5-45.3 0l-160 160z"/></svg></span>
                     </a>
 
-                    <a rel="next prefetch" href="../../../../../../docs/book/src/reference/generated/events/approval.html" class="nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
+                    <a rel="next prefetch" href="../../../../../../docs/book/src/reference/generated/events/aggregate.html" class="nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
                         <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M278.6 233.4c12.5 12.5 12.5 32.8 0 45.3l-160 160c-12.5 12.5-32.8 12.5-45.3 0s-12.5-32.8 0-45.3L210.7 256 73.4 118.6c-12.5-12.5-12.5-32.8 0-45.3s32.8-12.5 45.3 0l160 160z"/></svg></span>
                     </a>
             </nav>

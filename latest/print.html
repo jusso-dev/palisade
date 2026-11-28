@@ -37,10 +37,10 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-963e5299.js";
+            window.path_to_searchindex_js = "searchindex-1d8b89d1.js";
         </script>
         <!-- Start loading toc.js asap -->
-        <script src="toc-049dbba3.js"></script>
+        <script src="toc-2f9a451d.js"></script>
     </head>
     <body>
     <div id="mdbook-help-container">
@@ -3651,7 +3651,7 @@ document; the defaults block every unknown object.</p>
 <p>One canonical event.</p>
 <p>Field order here is the serialisation order, so <code>Event::to_canonical_json</code>
 is deterministic.</p>
-<p>Schema: <a href="https://github.com/jusso-dev/palisade/blob/main/schemas/events/v1.json"><code>schemas/events/v1.json</code></a> (<code>$id</code> <code>https://github.com/jusso-dev/palisade/schemas/events/v1.json</code>), version 1.3.0. Regenerate the schema with <code>PALISADE_BLESS=1 cargo test -p palisade-proto --test events_schema</code>, then these pages with <code>cargo xtask docs generate</code>.</p>
+<p>Schema: <a href="https://github.com/jusso-dev/palisade/blob/main/schemas/events/v1.json"><code>schemas/events/v1.json</code></a> (<code>$id</code> <code>https://github.com/jusso-dev/palisade/schemas/events/v1.json</code>), version 1.4.0. Regenerate the schema with <code>PALISADE_BLESS=1 cargo test -p palisade-proto --test events_schema</code>, then these pages with <code>cargo xtask docs generate</code>.</p>
 <h2 id="fields-30"><a class="header" href="#fields-30">Fields</a></h2>
 <div class="table-wrapper">
 <table>
@@ -3662,6 +3662,7 @@ is deterministic.</p>
 <tr><td><code>action</code></td><td><a href="#token"><code>Token</code></a></td><td>yes</td><td></td><td></td><td>1.0.0</td><td>The verb, for example <code>execute</code>, <code>load</code>, <code>install</code> or <code>activate</code>.</td></tr>
 <tr><td><code>admin</code></td><td><a href="#admin"><code>Admin</code></a></td><td>no</td><td></td><td></td><td>1.1.0</td><td>The administrative action. Since 1.1.</td></tr>
 <tr><td><code>agent</code></td><td><a href="#agentinfo"><code>AgentInfo</code></a></td><td>no</td><td></td><td></td><td>1.0.0</td><td>Agent state, for agent events.</td></tr>
+<tr><td><code>aggregate</code></td><td><a href="#aggregate"><code>Aggregate</code></a></td><td>no</td><td></td><td></td><td>1.4.0</td><td>Set when this event stands for more than one occurrence: a summary of allowed decisions, or a de-duplicated event with its repeat count. Absent for an event that records one occurrence. Since 1.4.</td></tr>
 <tr><td><code>approval</code></td><td><a href="#approval"><code>Approval</code></a></td><td>no</td><td></td><td></td><td>1.1.0</td><td>The approval request. Since 1.1.</td></tr>
 <tr><td><code>audit_policy</code></td><td><a href="#auditpolicy"><code>AuditPolicy</code></a></td><td>no</td><td></td><td></td><td>1.1.0</td><td>The OS audit policy change. Since 1.1.</td></tr>
 <tr><td><code>category</code></td><td><a href="#category"><code>Category</code></a></td><td>yes</td><td></td><td></td><td>1.0.0</td><td>The type's category. It must match the registry.</td></tr>
@@ -3687,7 +3688,7 @@ is deterministic.</p>
 <tr><td><code>process</code></td><td><a href="#process"><code>Process</code></a></td><td>no</td><td></td><td></td><td>1.0.0</td><td>The process that acted.</td></tr>
 <tr><td><code>registry</code></td><td><a href="#registry"><code>Registry</code></a></td><td>no</td><td></td><td></td><td>1.1.0</td><td>The registry key or value. Since 1.1.</td></tr>
 <tr><td><code>restriction</code></td><td><a href="#restriction"><code>Restriction</code></a></td><td>no</td><td></td><td></td><td>1.1.0</td><td>The script language restriction. Since 1.1.</td></tr>
-<tr><td><code>schema_version</code></td><td><a href="#schemaversion-1"><code>SchemaVersion</code></a></td><td>yes</td><td></td><td>matches <code>^1\.(0|1|2|3)\.(0|[1-9][0-9]*)$</code></td><td>1.0.0</td><td>The schema version of this event.</td></tr>
+<tr><td><code>schema_version</code></td><td><a href="#schemaversion-1"><code>SchemaVersion</code></a></td><td>yes</td><td></td><td>matches <code>^1\.(0|1|2|3|4)\.(0|[1-9][0-9]*)$</code></td><td>1.0.0</td><td>The schema version of this event.</td></tr>
 <tr><td><code>script</code></td><td><a href="#script"><code>Script</code></a></td><td>no</td><td></td><td></td><td>1.0.0</td><td>The script, for script events.</td></tr>
 <tr><td><code>seq</code></td><td>integer</td><td>yes</td><td></td><td>at least 0; format <code>uint64</code></td><td>1.0.0</td><td>The producer's sequence number, starting at 0.</td></tr>
 <tr><td><code>severity</code></td><td><a href="#severity"><code>Severity</code></a></td><td>yes</td><td></td><td></td><td>1.0.0</td><td>0 to 10. See <code>Severity::syslog</code> for the syslog mapping.</td></tr>
@@ -3699,12 +3700,13 @@ is deterministic.</p>
 </tbody>
 </table>
 </div>
-<p>The schema also has 79 cross-field rules (<code>allOf</code>), for example which field sets each event type requires and which fields an older <code>schema_version</code> may not use.</p>
+<p>The schema also has 82 cross-field rules (<code>allOf</code>), for example which field sets each event type requires and which fields an older <code>schema_version</code> may not use.</p>
 <h2 id="object-types-1"><a class="header" href="#object-types-1">Object types</a></h2>
 <ul>
 <li><a href="#account"><code>Account</code></a>: An account or group in a directory or on the device.</li>
 <li><a href="#admin"><code>Admin</code></a>: An administrative action on the server (#132).</li>
 <li><a href="#agentinfo"><code>AgentInfo</code></a>: Agent state.</li>
+<li><a href="#aggregate"><code>Aggregate</code></a>: The count an aggregated event carries. Counts are exact: every occurrence is in exactly one aggregate or one single event.</li>
 <li><a href="#approval"><code>Approval</code></a>: An approval request and its decision.</li>
 <li><a href="#auditpolicy"><code>AuditPolicy</code></a>: A change to the OS audit policy.</li>
 <li><a href="#cachestats"><code>CacheStats</code></a>: Cache counters.</li>
@@ -3716,6 +3718,7 @@ is deterministic.</p>
 <li><a href="#hashes"><code>Hashes</code></a>: The digests of a file.</li>
 <li><a href="#host"><code>Host</code></a>: The device an event is about.</li>
 <li><a href="#identity"><code>Identity</code></a>: Identity details: logons and group membership changes. The account that logged on, or that made a change, is <code>super::Event::user</code>.</li>
+<li><a href="#loss"><code>Loss</code></a>: One kind of loss.</li>
 <li><a href="#native"><code>Native</code></a>: Details from OS-native enforcement: the OS code integrity and legacy rule-collection engines.</li>
 <li><a href="#network"><code>Network</code></a>: A network connection or request.</li>
 <li><a href="#origin"><code>Origin</code></a>: Where a file came from.</li>
@@ -3805,6 +3808,7 @@ is deterministic.</p>
 <tr><td><code>cache</code></td><td><a href="#cachestats"><code>CacheStats</code></a></td><td>no</td><td></td><td></td><td>1.0.0</td><td>Identity cache counters.</td></tr>
 <tr><td><code>dropped_count</code></td><td>integer</td><td>no</td><td></td><td>at least 0; format <code>uint64</code></td><td>1.0.0</td><td>Events dropped since the last report. Drops are always counted, never silent.</td></tr>
 <tr><td><code>health</code></td><td><a href="#healthstatus"><code>HealthStatus</code></a></td><td>no</td><td></td><td></td><td>1.0.0</td><td>The overall health.</td></tr>
+<tr><td><code>losses</code></td><td>array of <a href="#loss"><code>Loss</code></a></td><td>no</td><td></td><td>at most 16 items</td><td>1.4.0</td><td>What was lost since the last report, by class and reason, at most 16 entries. Every loss the agent knows of is listed, so a gap in <code>seq</code> is never unexplained. Since 1.4.</td></tr>
 <tr><td><code>tamper_attempts</code></td><td>integer</td><td>no</td><td></td><td>at least 0; format <code>uint64</code></td><td>1.0.0</td><td>Tamper attempts since the last report.</td></tr>
 <tr><td><code>throttled_count</code></td><td>integer</td><td>no</td><td></td><td>at least 0; format <code>uint64</code></td><td>1.0.0</td><td>Events throttled since the last report.</td></tr>
 </tbody>
@@ -3814,11 +3818,37 @@ is deterministic.</p>
 <hr>
 <p><small>Source: <a href="https://github.com/jusso-dev/palisade/blob/main/docs/book/src/reference/generated/events/agent-info.md"><code>docs/book/src/reference/generated/events/agent-info.md</code></a> on GitHub.</small></p>
 <div style="break-before: page; page-break-before: always;"></div>
+<h1 id="aggregate"><a class="header" href="#aggregate">Aggregate</a></h1>
+<!-- Generated by `cargo xtask docs generate` from `schemas/events/v1.json`. Do not edit by hand. -->
+<p>The count an aggregated event carries. Counts are exact: every
+occurrence is in exactly one aggregate or one single event.</p>
+<p>Appears at: <code>/aggregate</code>.</p>
+<h2 id="fields-34"><a class="header" href="#fields-34">Fields</a></h2>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Field</th><th>Type</th><th>Required</th><th>Default</th><th>Constraints</th><th>Since</th><th>Description</th></tr>
+</thead>
+<tbody>
+<tr><td><code>cmdline_samples</code></td><td>array of string</td><td>no</td><td></td><td>at most 3 items</td><td>1.4.0</td><td>Up to 3 distinct command lines seen among the occurrences, after redaction.</td></tr>
+<tr><td><code>count</code></td><td>integer</td><td>yes</td><td></td><td>at least 1; format <code>uint64</code></td><td>1.4.0</td><td>The occurrences this event stands for, at least 1.</td></tr>
+<tr><td><code>first_seen</code></td><td><a href="#timestamp-1"><code>Timestamp</code></a></td><td>yes</td><td></td><td></td><td>1.4.0</td><td>When the first of them happened.</td></tr>
+<tr><td><code>kind</code></td><td><a href="#aggregatekind"><code>AggregateKind</code></a></td><td>yes</td><td></td><td></td><td>1.4.0</td><td>Summary or repeat.</td></tr>
+<tr><td><code>last_seen</code></td><td><a href="#timestamp-1"><code>Timestamp</code></a></td><td>yes</td><td></td><td></td><td>1.4.0</td><td>When the last of them happened.</td></tr>
+<tr><td><code>partial</code></td><td>constant</td><td>no</td><td></td><td>always <code>true</code></td><td>1.4.0</td><td>A partial summary, written before its window closed so a crash loses no counts. A later event for the same window carries the counts since.</td></tr>
+<tr><td><code>window_secs</code></td><td>integer</td><td>no</td><td></td><td>at least 0; format <code>uint32</code></td><td>1.4.0</td><td>The window it covers, in seconds, for a summary.</td></tr>
+</tbody>
+</table>
+</div>
+<p>Unknown fields are rejected.</p>
+<hr>
+<p><small>Source: <a href="https://github.com/jusso-dev/palisade/blob/main/docs/book/src/reference/generated/events/aggregate.md"><code>docs/book/src/reference/generated/events/aggregate.md</code></a> on GitHub.</small></p>
+<div style="break-before: page; page-break-before: always;"></div>
 <h1 id="approval"><a class="header" href="#approval">Approval</a></h1>
 <!-- Generated by `cargo xtask docs generate` from `schemas/events/v1.json`. Do not edit by hand. -->
 <p>An approval request and its decision.</p>
 <p>Appears at: <code>/approval</code>.</p>
-<h2 id="fields-34"><a class="header" href="#fields-34">Fields</a></h2>
+<h2 id="fields-35"><a class="header" href="#fields-35">Fields</a></h2>
 <div class="table-wrapper">
 <table>
 <thead>
@@ -3845,7 +3875,7 @@ is deterministic.</p>
 <!-- Generated by `cargo xtask docs generate` from `schemas/events/v1.json`. Do not edit by hand. -->
 <p>A change to the OS audit policy.</p>
 <p>Appears at: <code>/audit_policy</code>.</p>
-<h2 id="fields-35"><a class="header" href="#fields-35">Fields</a></h2>
+<h2 id="fields-36"><a class="header" href="#fields-36">Fields</a></h2>
 <div class="table-wrapper">
 <table>
 <thead>
@@ -3866,7 +3896,7 @@ is deterministic.</p>
 <!-- Generated by `cargo xtask docs generate` from `schemas/events/v1.json`. Do not edit by hand. -->
 <p>Cache counters.</p>
 <p>Appears at: <code>/agent/cache</code>.</p>
-<h2 id="fields-36"><a class="header" href="#fields-36">Fields</a></h2>
+<h2 id="fields-37"><a class="header" href="#fields-37">Fields</a></h2>
 <div class="table-wrapper">
 <table>
 <thead>
@@ -3887,7 +3917,7 @@ is deterministic.</p>
 <!-- Generated by `cargo xtask docs generate` from `schemas/events/v1.json`. Do not edit by hand. -->
 <p>One change to an object.</p>
 <p>Appears at: <code>/admin/changes</code>.</p>
-<h2 id="fields-37"><a class="header" href="#fields-37">Fields</a></h2>
+<h2 id="fields-38"><a class="header" href="#fields-38">Fields</a></h2>
 <div class="table-wrapper">
 <table>
 <thead>
@@ -3909,7 +3939,7 @@ is deterministic.</p>
 <!-- Generated by `cargo xtask docs generate` from `schemas/events/v1.json`. Do not edit by hand. -->
 <p>A peripheral device.</p>
 <p>Appears at: <code>/device</code>.</p>
-<h2 id="fields-38"><a class="header" href="#fields-38">Fields</a></h2>
+<h2 id="fields-39"><a class="header" href="#fields-39">Fields</a></h2>
 <div class="table-wrapper">
 <table>
 <thead>
@@ -3935,7 +3965,7 @@ is deterministic.</p>
 <!-- Generated by `cargo xtask docs generate` from `schemas/events/v1.json`. Do not edit by hand. -->
 <p>A privilege elevation.</p>
 <p>Appears at: <code>/elevation</code>.</p>
-<h2 id="fields-39"><a class="header" href="#fields-39">Fields</a></h2>
+<h2 id="fields-40"><a class="header" href="#fields-40">Fields</a></h2>
 <div class="table-wrapper">
 <table>
 <thead>
@@ -3959,7 +3989,7 @@ is deterministic.</p>
 <!-- Generated by `cargo xtask docs generate` from `schemas/events/v1.json`. Do not edit by hand. -->
 <p>The file an event is about: the target of a decision.</p>
 <p>Appears at: <code>/file</code>.</p>
-<h2 id="fields-40"><a class="header" href="#fields-40">Fields</a></h2>
+<h2 id="fields-41"><a class="header" href="#fields-41">Fields</a></h2>
 <div class="table-wrapper">
 <table>
 <thead>
@@ -3992,7 +4022,7 @@ is deterministic.</p>
 <p>A change to a monitored file (#183). The file as it is now is
 <code>super::Event::file</code>; this records what it was before.</p>
 <p>Appears at: <code>/fim</code>.</p>
-<h2 id="fields-41"><a class="header" href="#fields-41">Fields</a></h2>
+<h2 id="fields-42"><a class="header" href="#fields-42">Fields</a></h2>
 <div class="table-wrapper">
 <table>
 <thead>
@@ -4021,7 +4051,7 @@ digest for scripts and other signable formats. SHA-1 and MD5 are for
 matching OS and imported data only, never the sole basis of a decision
 (ADR 0008).</p>
 <p>Appears at: <code>/file/hashes</code>, <code>/process/hashes</code>, <code>/process/parent/hashes</code>.</p>
-<h2 id="fields-42"><a class="header" href="#fields-42">Fields</a></h2>
+<h2 id="fields-43"><a class="header" href="#fields-43">Fields</a></h2>
 <div class="table-wrapper">
 <table>
 <thead>
@@ -4044,7 +4074,7 @@ matching OS and imported data only, never the sole basis of a decision
 <!-- Generated by `cargo xtask docs generate` from `schemas/events/v1.json`. Do not edit by hand. -->
 <p>The device an event is about.</p>
 <p>Appears at: <code>/host</code>.</p>
-<h2 id="fields-43"><a class="header" href="#fields-43">Fields</a></h2>
+<h2 id="fields-44"><a class="header" href="#fields-44">Fields</a></h2>
 <div class="table-wrapper">
 <table>
 <thead>
@@ -4073,7 +4103,7 @@ matching OS and imported data only, never the sole basis of a decision
 <p>Identity details: logons and group membership changes. The account that
 logged on, or that made a change, is <code>super::Event::user</code>.</p>
 <p>Appears at: <code>/identity</code>.</p>
-<h2 id="fields-44"><a class="header" href="#fields-44">Fields</a></h2>
+<h2 id="fields-45"><a class="header" href="#fields-45">Fields</a></h2>
 <div class="table-wrapper">
 <table>
 <thead>
@@ -4095,6 +4125,29 @@ logged on, or that made a change, is <code>super::Event::user</code>.</p>
 <hr>
 <p><small>Source: <a href="https://github.com/jusso-dev/palisade/blob/main/docs/book/src/reference/generated/events/identity.md"><code>docs/book/src/reference/generated/events/identity.md</code></a> on GitHub.</small></p>
 <div style="break-before: page; page-break-before: always;"></div>
+<h1 id="loss"><a class="header" href="#loss">Loss</a></h1>
+<!-- Generated by `cargo xtask docs generate` from `schemas/events/v1.json`. Do not edit by hand. -->
+<p>One kind of loss.</p>
+<p>Appears at: <code>/agent/losses</code>.</p>
+<h2 id="fields-46"><a class="header" href="#fields-46">Fields</a></h2>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Field</th><th>Type</th><th>Required</th><th>Default</th><th>Constraints</th><th>Since</th><th>Description</th></tr>
+</thead>
+<tbody>
+<tr><td><code>class</code></td><td><a href="#lossclass"><code>LossClass</code></a></td><td>yes</td><td></td><td></td><td>1.4.0</td><td>What was lost.</td></tr>
+<tr><td><code>count</code></td><td>integer</td><td>yes</td><td></td><td>at least 1; format <code>uint64</code></td><td>1.4.0</td><td>How many events, at least 1.</td></tr>
+<tr><td><code>from_seq</code></td><td>integer</td><td>no</td><td></td><td>at least 0; format <code>uint64</code></td><td>1.4.0</td><td>The lowest sequence number lost, for events that had one.</td></tr>
+<tr><td><code>reason</code></td><td><a href="#lossreason"><code>LossReason</code></a></td><td>yes</td><td></td><td></td><td>1.4.0</td><td>Why.</td></tr>
+<tr><td><code>to_seq</code></td><td>integer</td><td>no</td><td></td><td>at least 0; format <code>uint64</code></td><td>1.4.0</td><td>The highest sequence number lost, for events that had one.</td></tr>
+</tbody>
+</table>
+</div>
+<p>Unknown fields are rejected.</p>
+<hr>
+<p><small>Source: <a href="https://github.com/jusso-dev/palisade/blob/main/docs/book/src/reference/generated/events/loss.md"><code>docs/book/src/reference/generated/events/loss.md</code></a> on GitHub.</small></p>
+<div style="break-before: page; page-break-before: always;"></div>
 <h1 id="native"><a class="header" href="#native">Native</a></h1>
 <!-- Generated by `cargo xtask docs generate` from `schemas/events/v1.json`. Do not edit by hand. -->
 <p>Details from OS-native enforcement: the OS code integrity and legacy
@@ -4102,7 +4155,7 @@ rule-collection engines.</p>
 <p>These are the OS's own identifiers. Linking them to the Palisade policy
 and rule that produced the native policy fills <code>Event::policy</code> (#90).</p>
 <p>Appears at: <code>/native</code>.</p>
-<h2 id="fields-45"><a class="header" href="#fields-45">Fields</a></h2>
+<h2 id="fields-47"><a class="header" href="#fields-47">Fields</a></h2>
 <div class="table-wrapper">
 <table>
 <thead>
@@ -4141,7 +4194,7 @@ and rule that produced the native policy fills <code>Event::policy</code> (#90).
 <!-- Generated by `cargo xtask docs generate` from `schemas/events/v1.json`. Do not edit by hand. -->
 <p>A network connection or request.</p>
 <p>Appears at: <code>/network</code>.</p>
-<h2 id="fields-46"><a class="header" href="#fields-46">Fields</a></h2>
+<h2 id="fields-48"><a class="header" href="#fields-48">Fields</a></h2>
 <div class="table-wrapper">
 <table>
 <thead>
@@ -4169,7 +4222,7 @@ and rule that produced the native policy fills <code>Event::policy</code> (#90).
 <!-- Generated by `cargo xtask docs generate` from `schemas/events/v1.json`. Do not edit by hand. -->
 <p>Where a file came from.</p>
 <p>Appears at: <code>/process/origin</code>, <code>/process/parent/origin</code>.</p>
-<h2 id="fields-47"><a class="header" href="#fields-47">Fields</a></h2>
+<h2 id="fields-49"><a class="header" href="#fields-49">Fields</a></h2>
 <div class="table-wrapper">
 <table>
 <thead>
@@ -4191,7 +4244,7 @@ and rule that produced the native policy fills <code>Event::policy</code> (#90).
 <p>A parent process. It has no parent of its own: the grandparent is
 summarised on the child.</p>
 <p>Appears at: <code>/process/parent</code>.</p>
-<h2 id="fields-48"><a class="header" href="#fields-48">Fields</a></h2>
+<h2 id="fields-50"><a class="header" href="#fields-50">Fields</a></h2>
 <div class="table-wrapper">
 <table>
 <thead>
@@ -4221,7 +4274,7 @@ summarised on the child.</p>
 <!-- Generated by `cargo xtask docs generate` from `schemas/events/v1.json`. Do not edit by hand. -->
 <p>The Palisade policy and rule behind a decision.</p>
 <p>Appears at: <code>/policy</code>.</p>
-<h2 id="fields-49"><a class="header" href="#fields-49">Fields</a></h2>
+<h2 id="fields-51"><a class="header" href="#fields-51">Fields</a></h2>
 <div class="table-wrapper">
 <table>
 <thead>
@@ -4248,7 +4301,7 @@ summarised on the child.</p>
 <!-- Generated by `cargo xtask docs generate` from `schemas/events/v1.json`. Do not edit by hand. -->
 <p>Who acted, as the server knows them.</p>
 <p>Appears at: <code>/admin/actor</code>, <code>/approval/decided_by</code>, <code>/elevation/approver</code>.</p>
-<h2 id="fields-50"><a class="header" href="#fields-50">Fields</a></h2>
+<h2 id="fields-52"><a class="header" href="#fields-52">Fields</a></h2>
 <div class="table-wrapper">
 <table>
 <thead>
@@ -4271,7 +4324,7 @@ summarised on the child.</p>
 <!-- Generated by `cargo xtask docs generate` from `schemas/events/v1.json`. Do not edit by hand. -->
 <p>One compliance probe and its result (#210).</p>
 <p>Appears at: <code>/probe</code>.</p>
-<h2 id="fields-51"><a class="header" href="#fields-51">Fields</a></h2>
+<h2 id="fields-53"><a class="header" href="#fields-53">Fields</a></h2>
 <div class="table-wrapper">
 <table>
 <thead>
@@ -4296,7 +4349,7 @@ summarised on the child.</p>
 <!-- Generated by `cargo xtask docs generate` from `schemas/events/v1.json`. Do not edit by hand. -->
 <p>A short description of a process.</p>
 <p>Appears at: <code>/process/grandparent</code>.</p>
-<h2 id="fields-52"><a class="header" href="#fields-52">Fields</a></h2>
+<h2 id="fields-54"><a class="header" href="#fields-54">Fields</a></h2>
 <div class="table-wrapper">
 <table>
 <thead>
@@ -4317,7 +4370,7 @@ summarised on the child.</p>
 <!-- Generated by `cargo xtask docs generate` from `schemas/events/v1.json`. Do not edit by hand. -->
 <p>The process that acted.</p>
 <p>Appears at: <code>/process</code>.</p>
-<h2 id="fields-53"><a class="header" href="#fields-53">Fields</a></h2>
+<h2 id="fields-55"><a class="header" href="#fields-55">Fields</a></h2>
 <div class="table-wrapper">
 <table>
 <thead>
@@ -4350,7 +4403,7 @@ summarised on the child.</p>
 <p>Registry value data: recorded truncated, hashed, or both, never in full
 beyond the preview limit.</p>
 <p>Appears at: <code>/registry/new</code>, <code>/registry/old</code>.</p>
-<h2 id="fields-54"><a class="header" href="#fields-54">Fields</a></h2>
+<h2 id="fields-56"><a class="header" href="#fields-56">Fields</a></h2>
 <div class="table-wrapper">
 <table>
 <thead>
@@ -4373,7 +4426,7 @@ beyond the preview limit.</p>
 <!-- Generated by `cargo xtask docs generate` from `schemas/events/v1.json`. Do not edit by hand. -->
 <p>A registry key or value.</p>
 <p>Appears at: <code>/registry</code>.</p>
-<h2 id="fields-55"><a class="header" href="#fields-55">Fields</a></h2>
+<h2 id="fields-57"><a class="header" href="#fields-57">Fields</a></h2>
 <div class="table-wrapper">
 <table>
 <thead>
@@ -4398,7 +4451,7 @@ beyond the preview limit.</p>
 <p>A restriction a script interpreter applied, or in audit mode would have
 applied, because the script is not allowed to run unrestricted.</p>
 <p>Appears at: <code>/restriction</code>.</p>
-<h2 id="fields-56"><a class="header" href="#fields-56">Fields</a></h2>
+<h2 id="fields-58"><a class="header" href="#fields-58">Fields</a></h2>
 <div class="table-wrapper">
 <table>
 <thead>
@@ -4423,7 +4476,7 @@ applied, because the script is not allowed to run unrestricted.</p>
 exactly one of the two.
 A file-backed script's digests and signatures are in <code>Event::file</code>.</p>
 <p>Appears at: <code>/script</code>.</p>
-<h2 id="fields-57"><a class="header" href="#fields-57">Fields</a></h2>
+<h2 id="fields-59"><a class="header" href="#fields-59">Fields</a></h2>
 <div class="table-wrapper">
 <table>
 <thead>
@@ -4453,7 +4506,7 @@ A file-backed script's digests and signatures are in <code>Event::file</code>.</
 codes as numbers, so values the decoder tables (#90) do not know yet are
 not lost.</p>
 <p>Appears at: <code>/file/signers</code>, <code>/process/parent/signers</code>, <code>/process/signers</code>.</p>
-<h2 id="fields-58"><a class="header" href="#fields-58">Fields</a></h2>
+<h2 id="fields-60"><a class="header" href="#fields-60">Fields</a></h2>
 <div class="table-wrapper">
 <table>
 <thead>
@@ -4481,7 +4534,7 @@ not lost.</p>
 <!-- Generated by `cargo xtask docs generate` from `schemas/events/v1.json`. Do not edit by hand. -->
 <p>The log an event was translated from.</p>
 <p>Appears at: <code>/source</code>.</p>
-<h2 id="fields-59"><a class="header" href="#fields-59">Fields</a></h2>
+<h2 id="fields-61"><a class="header" href="#fields-61">Fields</a></h2>
 <div class="table-wrapper">
 <table>
 <thead>
@@ -4523,6 +4576,19 @@ not lost.</p>
 <tr><td><code>itsm</code></td><td>An ITSM integration.</td></tr>
 <tr><td><code>job</code></td><td>A scheduled job.</td></tr>
 <tr><td><code>agent</code></td><td>An agent's own report.</td></tr>
+</tbody>
+</table>
+</div>
+<h2 id="aggregatekind"><a class="header" href="#aggregatekind">AggregateKind</a></h2>
+<p>How an aggregated event came about.</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Value</th><th>Meaning</th></tr>
+</thead>
+<tbody>
+<tr><td><code>summary</code></td><td>Allowed decisions of a summarisable type, rolled up over a window per user, process, parent, object, decision, rule and policy version. Only with <code>outcome</code> <code>allowed</code>. The event's other fields are one representative occurrence.</td></tr>
+<tr><td><code>repeat</code></td><td>Identical occurrences collapsed into one event by de-duplication or a per-tuple rate limit. The first occurrence is sent in full; this event carries the repeats it stands for.</td></tr>
 </tbody>
 </table>
 </div>
@@ -4920,6 +4986,42 @@ agent can be in. <code>EventMode::from_policy_mode</code> converts.</p>
 </tbody>
 </table>
 </div>
+<h2 id="lossclass"><a class="header" href="#lossclass">LossClass</a></h2>
+<p>The kind of events a loss hit, in the order the pipeline gives them up
+when it must: diagnostics first, security events never while there is
+room.</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Value</th><th>Meaning</th></tr>
+</thead>
+<tbody>
+<tr><td><code>diagnostic</code></td><td>Local diagnostics.</td></tr>
+<tr><td><code>summary</code></td><td>Allowed-decision summaries.</td></tr>
+<tr><td><code>allowed</code></td><td>Allowed decisions sent in full.</td></tr>
+<tr><td><code>info</code></td><td>Information events: process creation, inventory, policy state.</td></tr>
+<tr><td><code>audit</code></td><td>Audited (would-block) decisions.</td></tr>
+<tr><td><code>blocked</code></td><td>Blocked decisions.</td></tr>
+<tr><td><code>security</code></td><td>Tamper, security and agent-health events.</td></tr>
+</tbody>
+</table>
+</div>
+<h2 id="lossreason"><a class="header" href="#lossreason">LossReason</a></h2>
+<p>Why events were lost.</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Value</th><th>Meaning</th></tr>
+</thead>
+<tbody>
+<tr><td><code>queue_full</code></td><td>A producer's queue into the pipeline was full.</td></tr>
+<tr><td><code>throttled</code></td><td>The rate quota was exceeded.</td></tr>
+<tr><td><code>spool_full</code></td><td>The spool reached its size cap and evicted them.</td></tr>
+<tr><td><code>expired</code></td><td>They were older than the spool's age cap.</td></tr>
+<tr><td><code>corrupt</code></td><td>Their spool records failed the integrity check on recovery, or could not be written.</td></tr>
+</tbody>
+</table>
+</div>
 <h2 id="objecttype-1"><a class="header" href="#objecttype-1">ObjectType</a></h2>
 <p>The class of object being evaluated. Scripts are <code>script.&lt;kind&gt;</code>.</p>
 <p>Values: <code>executable</code>, <code>library</code>, <code>driver</code>, <code>script.powershell</code>, <code>script.batch</code>, <code>script.cmd</code>, <code>script.vbscript</code>, <code>script.jscript</code>, <code>script.wsf</code>, <code>script.wsc</code>, <code>script.python</code>, <code>script.java</code>, <code>script.reg</code>, <code>script.other</code>, <code>installer</code>, <code>compiled_html</code>, <code>html_application</code>, <code>control_panel_applet</code>, <code>packaged_app</code>, <code>command</code>, <code>com_object</code>.</p>
@@ -5151,7 +5253,7 @@ agent can be in. <code>EventMode::from_policy_mode</code> converts.</p>
 <!-- Generated by `cargo xtask docs generate` from `schemas/events/v1.json`. Do not edit by hand. -->
 <p>The user an event is about.</p>
 <p>Appears at: <code>/user</code>.</p>
-<h2 id="fields-60"><a class="header" href="#fields-60">Fields</a></h2>
+<h2 id="fields-62"><a class="header" href="#fields-62">Fields</a></h2>
 <div class="table-wrapper">
 <table>
 <thead>
@@ -5178,7 +5280,7 @@ agent can be in. <code>EventMode::from_policy_mode</code> converts.</p>
 <!-- Generated by `cargo xtask docs generate` from `schemas/events/v1.json`. Do not edit by hand. -->
 <p>The version resource of a PE file.</p>
 <p>Appears at: <code>/file/version_info</code>, <code>/process/parent/version_info</code>, <code>/process/version_info</code>.</p>
-<h2 id="fields-61"><a class="header" href="#fields-61">Fields</a></h2>
+<h2 id="fields-63"><a class="header" href="#fields-63">Fields</a></h2>
 <div class="table-wrapper">
 <table>
 <thead>
@@ -7192,7 +7294,7 @@ names for its identity backend, #29); the CLI may, for local diagnostics.</li>
 <div style="break-before: page; page-break-before: always;"></div>
 <h1 id="palisade-proto"><a class="header" href="#palisade-proto">palisade-proto</a></h1>
 <p>Wire types between agent and server: messages, the event schema and schema versioning.</p>
-<p><strong>Status:</strong> the canonical event schema (version 1.3.0) and the OS event-ID mappings are in place (<a href="https://github.com/jusso-dev/palisade/issues/196">#196</a>). The decision trace waits for the policy engine's trace (#41). The PKI key inventory and signed trust sets are in place (part of <a href="https://github.com/jusso-dev/palisade/issues/224">#224</a>). The agent-server messages for enrolment and check-in are in place, in the JSON encoding ADR 0015 names for the fallback (<a href="https://github.com/jusso-dev/palisade/issues/223">#223</a>); the gRPC service definition is still to come (<a href="https://github.com/jusso-dev/palisade/issues/62">#62</a>). Overall work is tracked in <a href="https://github.com/jusso-dev/palisade/issues/4">#4</a> and <a href="https://github.com/jusso-dev/palisade/issues/10">#10</a>.</p>
+<p><strong>Status:</strong> the canonical event schema (version 1.4.0) and the OS event-ID mappings are in place (<a href="https://github.com/jusso-dev/palisade/issues/196">#196</a>). The decision trace waits for the policy engine's trace (#41). The PKI key inventory and signed trust sets are in place (part of <a href="https://github.com/jusso-dev/palisade/issues/224">#224</a>). The agent-server messages for enrolment and check-in are in place, in the JSON encoding ADR 0015 names for the fallback (<a href="https://github.com/jusso-dev/palisade/issues/223">#223</a>); the gRPC service definition is still to come (<a href="https://github.com/jusso-dev/palisade/issues/62">#62</a>). Overall work is tracked in <a href="https://github.com/jusso-dev/palisade/issues/4">#4</a> and <a href="https://github.com/jusso-dev/palisade/issues/10">#10</a>.</p>
 <h2 id="modules-1"><a class="header" href="#modules-1">Modules</a></h2>
 <ul>
 <li>
@@ -7226,7 +7328,7 @@ names for its identity backend, #29); the CLI may, for local diagnostics.</li>
 <li>mapping entries</li>
 </ul>
 <p><strong>Major version</strong> changes break compatibility. They include renames, removals and type changes, as well as changes to an existing type's category or required field sets. A major version gets a new schema file.</p>
-<p>Every addition records the version that added it: <code>since</code> in the registry, <code>FieldSet::since</code>, and the <code>ADDED</code> table of field pointers. An event labelled with an older version than something it uses is invalid, both to <code>Event::validate</code> and to the JSON Schema, so the label tells a reader which fields it may meet. A test compares the schema with the list of 1.0 fields, so a new field cannot be added without a version. Version 1.1.0 adds the field sets listed above, the remaining event types of #196, <code>script.text</code>, and <code>source.kind: third_party</code> with <code>source.format</code> and <code>source.rule_name</code>. It comes after every 1.0 field, so a 1.0 event's canonical form is unchanged. Version 1.2.0 adds the policy integrity event types of <a href="https://github.com/jusso-dev/palisade/issues/225">#225</a> (<code>policy.signature.invalid</code>, <code>policy.rollback_rejected</code>, <code>policy.target_mismatch</code>, <code>policy.stale</code>, <code>policy.lkg_loaded</code>, <code>policy.emergency_loaded</code>, <code>policy.schema_unsupported</code> and <code>tamper.policy.rollback_suspected</code>) and no fields. Version 1.3.0 adds <code>policy.kid</code>, the key ID that signed a policy bundle (<a href="https://github.com/jusso-dev/palisade/issues/325">#325</a>), so <code>policy.applied</code> names its signing key; it comes after every older <code>policy</code> field. Producers write 1.3.0.</p>
+<p>Every addition records the version that added it: <code>since</code> in the registry, <code>FieldSet::since</code>, and the <code>ADDED</code> table of field pointers. An event labelled with an older version than something it uses is invalid, both to <code>Event::validate</code> and to the JSON Schema, so the label tells a reader which fields it may meet. A test compares the schema with the list of 1.0 fields, so a new field cannot be added without a version. Version 1.1.0 adds the field sets listed above, the remaining event types of #196, <code>script.text</code>, and <code>source.kind: third_party</code> with <code>source.format</code> and <code>source.rule_name</code>. It comes after every 1.0 field, so a 1.0 event's canonical form is unchanged. Version 1.2.0 adds the policy integrity event types of <a href="https://github.com/jusso-dev/palisade/issues/225">#225</a> (<code>policy.signature.invalid</code>, <code>policy.rollback_rejected</code>, <code>policy.target_mismatch</code>, <code>policy.stale</code>, <code>policy.lkg_loaded</code>, <code>policy.emergency_loaded</code>, <code>policy.schema_unsupported</code> and <code>tamper.policy.rollback_suspected</code>) and no fields. Version 1.3.0 adds <code>policy.kid</code>, the key ID that signed a policy bundle (<a href="https://github.com/jusso-dev/palisade/issues/325">#325</a>), so <code>policy.applied</code> names its signing key; it comes after every older <code>policy</code> field. Version 1.4.0 adds the event pipeline's counts (<a href="https://github.com/jusso-dev/palisade/issues/63">#63</a>, <a href="https://github.com/jusso-dev/palisade/issues/197">#197</a>): <code>aggregate</code> on the envelope, for an allowed-decision summary (<code>kind: summary</code>, only on allowed decisions of a summarisable type) or the repeat count of a de-duplicated event (<code>kind: repeat</code>), with <code>count</code>, <code>first_seen</code>, <code>last_seen</code>, <code>window_secs</code>, <code>partial</code> and up to 3 <code>cmdline_samples</code>; and <code>agent.losses</code>, what was lost by class and reason with the sequence numbers it spanned, for <code>agent.dropped</code>. Both come after every older field. Producers write 1.4.0.</p>
 <p>Readers are strict, because events are hash-chained and silently dropping a field would hide data. A reader accepts events with its own major version and the same or an older minor version. It refuses events from a newer minor version (<code>LoadError::NewerMinorVersion</code>). Upgrade the server before the agents. The full rules are in the <code>events</code> module docs.</p>
 <h2 id="regenerating-committed-files"><a class="header" href="#regenerating-committed-files">Regenerating committed files</a></h2>
 <p>After changing the event types or the registry:</p>

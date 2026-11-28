@@ -36,10 +36,10 @@
             const path_to_root = "../../../../../../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../../../../../../searchindex-963e5299.js";
+            window.path_to_searchindex_js = "../../../../../../searchindex-1d8b89d1.js";
         </script>
         <!-- Start loading toc.js asap -->
-        <script src="../../../../../../toc-049dbba3.js"></script>
+        <script src="../../../../../../toc-2f9a451d.js"></script>
     </head>
     <body>
     <div id="mdbook-help-container">
@@ -190,7 +190,7 @@
 <p>One canonical event.</p>
 <p>Field order here is the serialisation order, so <code>Event::to_canonical_json</code>
 is deterministic.</p>
-<p>Schema: <a href="https://github.com/jusso-dev/palisade/blob/main/schemas/events/v1.json"><code>schemas/events/v1.json</code></a> (<code>$id</code> <code>https://github.com/jusso-dev/palisade/schemas/events/v1.json</code>), version 1.3.0. Regenerate the schema with <code>PALISADE_BLESS=1 cargo test -p palisade-proto --test events_schema</code>, then these pages with <code>cargo xtask docs generate</code>.</p>
+<p>Schema: <a href="https://github.com/jusso-dev/palisade/blob/main/schemas/events/v1.json"><code>schemas/events/v1.json</code></a> (<code>$id</code> <code>https://github.com/jusso-dev/palisade/schemas/events/v1.json</code>), version 1.4.0. Regenerate the schema with <code>PALISADE_BLESS=1 cargo test -p palisade-proto --test events_schema</code>, then these pages with <code>cargo xtask docs generate</code>.</p>
 <h2 id="fields"><a class="header" href="#fields">Fields</a></h2>
 <div class="table-wrapper">
 <table>
@@ -201,6 +201,7 @@ is deterministic.</p>
 <tr><td><code>action</code></td><td><a href="types.html#token"><code>Token</code></a></td><td>yes</td><td></td><td></td><td>1.0.0</td><td>The verb, for example <code>execute</code>, <code>load</code>, <code>install</code> or <code>activate</code>.</td></tr>
 <tr><td><code>admin</code></td><td><a href="admin.html"><code>Admin</code></a></td><td>no</td><td></td><td></td><td>1.1.0</td><td>The administrative action. Since 1.1.</td></tr>
 <tr><td><code>agent</code></td><td><a href="agent-info.html"><code>AgentInfo</code></a></td><td>no</td><td></td><td></td><td>1.0.0</td><td>Agent state, for agent events.</td></tr>
+<tr><td><code>aggregate</code></td><td><a href="aggregate.html"><code>Aggregate</code></a></td><td>no</td><td></td><td></td><td>1.4.0</td><td>Set when this event stands for more than one occurrence: a summary of allowed decisions, or a de-duplicated event with its repeat count. Absent for an event that records one occurrence. Since 1.4.</td></tr>
 <tr><td><code>approval</code></td><td><a href="approval.html"><code>Approval</code></a></td><td>no</td><td></td><td></td><td>1.1.0</td><td>The approval request. Since 1.1.</td></tr>
 <tr><td><code>audit_policy</code></td><td><a href="audit-policy.html"><code>AuditPolicy</code></a></td><td>no</td><td></td><td></td><td>1.1.0</td><td>The OS audit policy change. Since 1.1.</td></tr>
 <tr><td><code>category</code></td><td><a href="types.html#category"><code>Category</code></a></td><td>yes</td><td></td><td></td><td>1.0.0</td><td>The type's category. It must match the registry.</td></tr>
@@ -226,7 +227,7 @@ is deterministic.</p>
 <tr><td><code>process</code></td><td><a href="process.html"><code>Process</code></a></td><td>no</td><td></td><td></td><td>1.0.0</td><td>The process that acted.</td></tr>
 <tr><td><code>registry</code></td><td><a href="registry.html"><code>Registry</code></a></td><td>no</td><td></td><td></td><td>1.1.0</td><td>The registry key or value. Since 1.1.</td></tr>
 <tr><td><code>restriction</code></td><td><a href="restriction.html"><code>Restriction</code></a></td><td>no</td><td></td><td></td><td>1.1.0</td><td>The script language restriction. Since 1.1.</td></tr>
-<tr><td><code>schema_version</code></td><td><a href="types.html#schemaversion"><code>SchemaVersion</code></a></td><td>yes</td><td></td><td>matches <code>^1\.(0|1|2|3)\.(0|[1-9][0-9]*)$</code></td><td>1.0.0</td><td>The schema version of this event.</td></tr>
+<tr><td><code>schema_version</code></td><td><a href="types.html#schemaversion"><code>SchemaVersion</code></a></td><td>yes</td><td></td><td>matches <code>^1\.(0|1|2|3|4)\.(0|[1-9][0-9]*)$</code></td><td>1.0.0</td><td>The schema version of this event.</td></tr>
 <tr><td><code>script</code></td><td><a href="script.html"><code>Script</code></a></td><td>no</td><td></td><td></td><td>1.0.0</td><td>The script, for script events.</td></tr>
 <tr><td><code>seq</code></td><td>integer</td><td>yes</td><td></td><td>at least 0; format <code>uint64</code></td><td>1.0.0</td><td>The producer's sequence number, starting at 0.</td></tr>
 <tr><td><code>severity</code></td><td><a href="types.html#severity"><code>Severity</code></a></td><td>yes</td><td></td><td></td><td>1.0.0</td><td>0 to 10. See <code>Severity::syslog</code> for the syslog mapping.</td></tr>
@@ -238,12 +239,13 @@ is deterministic.</p>
 </tbody>
 </table>
 </div>
-<p>The schema also has 79 cross-field rules (<code>allOf</code>), for example which field sets each event type requires and which fields an older <code>schema_version</code> may not use.</p>
+<p>The schema also has 82 cross-field rules (<code>allOf</code>), for example which field sets each event type requires and which fields an older <code>schema_version</code> may not use.</p>
 <h2 id="object-types"><a class="header" href="#object-types">Object types</a></h2>
 <ul>
 <li><a href="account.html"><code>Account</code></a>: An account or group in a directory or on the device.</li>
 <li><a href="admin.html"><code>Admin</code></a>: An administrative action on the server (#132).</li>
 <li><a href="agent-info.html"><code>AgentInfo</code></a>: Agent state.</li>
+<li><a href="aggregate.html"><code>Aggregate</code></a>: The count an aggregated event carries. Counts are exact: every occurrence is in exactly one aggregate or one single event.</li>
 <li><a href="approval.html"><code>Approval</code></a>: An approval request and its decision.</li>
 <li><a href="audit-policy.html"><code>AuditPolicy</code></a>: A change to the OS audit policy.</li>
 <li><a href="cache-stats.html"><code>CacheStats</code></a>: Cache counters.</li>
@@ -255,6 +257,7 @@ is deterministic.</p>
 <li><a href="hashes.html"><code>Hashes</code></a>: The digests of a file.</li>
 <li><a href="host.html"><code>Host</code></a>: The device an event is about.</li>
 <li><a href="identity.html"><code>Identity</code></a>: Identity details: logons and group membership changes. The account that logged on, or that made a change, is <code>super::Event::user</code>.</li>
+<li><a href="loss.html"><code>Loss</code></a>: One kind of loss.</li>
 <li><a href="native.html"><code>Native</code></a>: Details from OS-native enforcement: the OS code integrity and legacy rule-collection engines.</li>
 <li><a href="network.html"><code>Network</code></a>: A network connection or request.</li>
 <li><a href="origin.html"><code>Origin</code></a>: Where a file came from.</li>

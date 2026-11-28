@@ -36,10 +36,10 @@
             const path_to_root = "../../../../../../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../../../../../../searchindex-963e5299.js";
+            window.path_to_searchindex_js = "../../../../../../searchindex-1d8b89d1.js";
         </script>
         <!-- Start loading toc.js asap -->
-        <script src="../../../../../../toc-049dbba3.js"></script>
+        <script src="../../../../../../toc-2f9a451d.js"></script>
     </head>
     <body>
     <div id="mdbook-help-container">
@@ -206,6 +206,19 @@
 <tr><td><code>itsm</code></td><td>An ITSM integration.</td></tr>
 <tr><td><code>job</code></td><td>A scheduled job.</td></tr>
 <tr><td><code>agent</code></td><td>An agent's own report.</td></tr>
+</tbody>
+</table>
+</div>
+<h2 id="aggregatekind"><a class="header" href="#aggregatekind">AggregateKind</a></h2>
+<p>How an aggregated event came about.</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Value</th><th>Meaning</th></tr>
+</thead>
+<tbody>
+<tr><td><code>summary</code></td><td>Allowed decisions of a summarisable type, rolled up over a window per user, process, parent, object, decision, rule and policy version. Only with <code>outcome</code> <code>allowed</code>. The event's other fields are one representative occurrence.</td></tr>
+<tr><td><code>repeat</code></td><td>Identical occurrences collapsed into one event by de-duplication or a per-tuple rate limit. The first occurrence is sent in full; this event carries the repeats it stands for.</td></tr>
 </tbody>
 </table>
 </div>
@@ -600,6 +613,42 @@ agent can be in. <code>EventMode::from_policy_mode</code> converts.</p>
 <tr><td><code>cached_interactive</code></td><td>11: with cached credentials.</td></tr>
 <tr><td><code>cached_remote_interactive</code></td><td>12: remote desktop with cached credentials.</td></tr>
 <tr><td><code>cached_unlock</code></td><td>13: an unlock with cached credentials.</td></tr>
+</tbody>
+</table>
+</div>
+<h2 id="lossclass"><a class="header" href="#lossclass">LossClass</a></h2>
+<p>The kind of events a loss hit, in the order the pipeline gives them up
+when it must: diagnostics first, security events never while there is
+room.</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Value</th><th>Meaning</th></tr>
+</thead>
+<tbody>
+<tr><td><code>diagnostic</code></td><td>Local diagnostics.</td></tr>
+<tr><td><code>summary</code></td><td>Allowed-decision summaries.</td></tr>
+<tr><td><code>allowed</code></td><td>Allowed decisions sent in full.</td></tr>
+<tr><td><code>info</code></td><td>Information events: process creation, inventory, policy state.</td></tr>
+<tr><td><code>audit</code></td><td>Audited (would-block) decisions.</td></tr>
+<tr><td><code>blocked</code></td><td>Blocked decisions.</td></tr>
+<tr><td><code>security</code></td><td>Tamper, security and agent-health events.</td></tr>
+</tbody>
+</table>
+</div>
+<h2 id="lossreason"><a class="header" href="#lossreason">LossReason</a></h2>
+<p>Why events were lost.</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Value</th><th>Meaning</th></tr>
+</thead>
+<tbody>
+<tr><td><code>queue_full</code></td><td>A producer's queue into the pipeline was full.</td></tr>
+<tr><td><code>throttled</code></td><td>The rate quota was exceeded.</td></tr>
+<tr><td><code>spool_full</code></td><td>The spool reached its size cap and evicted them.</td></tr>
+<tr><td><code>expired</code></td><td>They were older than the spool's age cap.</td></tr>
+<tr><td><code>corrupt</code></td><td>Their spool records failed the integrity check on recovery, or could not be written.</td></tr>
 </tbody>
 </table>
 </div>
