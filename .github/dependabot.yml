@@ -13,6 +13,14 @@ version: 2
 updates:
   - package-ecosystem: cargo
     directory: /
+    # The `windows` 0.100 family needs Rust 1.95, above the 1.94 MSRV
+    # (ADR 0011). Held back until the MSRV and every `windows*` crate move
+    # together (owner decision 2026-11-29; see #403 and #404).
+    ignore:
+      - dependency-name: "windows"
+        versions: [">=0.100"]
+      - dependency-name: "windows-*"
+        versions: [">=0.100"]
     schedule:
       interval: weekly
     open-pull-requests-limit: 10
@@ -27,6 +35,14 @@ updates:
   # (docs/testing.md#fuzzing).
   - package-ecosystem: cargo
     directory: /crates/palisade-agent/fuzz
+    # The `windows` 0.100 family needs Rust 1.95, above the 1.94 MSRV
+    # (ADR 0011). Held back until the MSRV and every `windows*` crate move
+    # together (owner decision 2026-11-29; see #403 and #404).
+    ignore:
+      - dependency-name: "windows"
+        versions: [">=0.100"]
+      - dependency-name: "windows-*"
+        versions: [">=0.100"]
     schedule:
       interval: weekly
     open-pull-requests-limit: 5
@@ -39,6 +55,14 @@ updates:
 
   - package-ecosystem: cargo
     directory: /crates/palisade-fileid/fuzz
+    # The `windows` 0.100 family needs Rust 1.95, above the 1.94 MSRV
+    # (ADR 0011). Held back until the MSRV and every `windows*` crate move
+    # together (owner decision 2026-11-29; see #403 and #404).
+    ignore:
+      - dependency-name: "windows"
+        versions: [">=0.100"]
+      - dependency-name: "windows-*"
+        versions: [">=0.100"]
     schedule:
       interval: weekly
     open-pull-requests-limit: 5
@@ -51,6 +75,14 @@ updates:
 
   - package-ecosystem: cargo
     directory: /crates/palisade-proto/fuzz
+    # The `windows` 0.100 family needs Rust 1.95, above the 1.94 MSRV
+    # (ADR 0011). Held back until the MSRV and every `windows*` crate move
+    # together (owner decision 2026-11-29; see #403 and #404).
+    ignore:
+      - dependency-name: "windows"
+        versions: [">=0.100"]
+      - dependency-name: "windows-*"
+        versions: [">=0.100"]
     schedule:
       interval: weekly
     open-pull-requests-limit: 5
@@ -63,6 +95,14 @@ updates:
 
   - package-ecosystem: cargo
     directory: /crates/palisade-policy/fuzz
+    # The `windows` 0.100 family needs Rust 1.95, above the 1.94 MSRV
+    # (ADR 0011). Held back until the MSRV and every `windows*` crate move
+    # together (owner decision 2026-11-29; see #403 and #404).
+    ignore:
+      - dependency-name: "windows"
+        versions: [">=0.100"]
+      - dependency-name: "windows-*"
+        versions: [">=0.100"]
     schedule:
       interval: weekly
     open-pull-requests-limit: 5
