@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["HANDOFF_FILE","MAX_TOKEN_BYTES","PROTECTED_FILE","SETTINGS_KEY","TOKEN_PURPOSE"],"enum":["Handoff","HandoffProblem","NextStep"],"fn":["consume_token","load_token","stash_token","take_handoff"],"struct":["Bootstrap","EnrollToken","InstallSettings"]};

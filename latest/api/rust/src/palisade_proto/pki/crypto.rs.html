@@ -226,146 +226,161 @@
 <a href=#226 id=226 data-nosnippet>226</a>    }
 <a href=#227 id=227 data-nosnippet>227</a>}
 <a href=#228 id=228 data-nosnippet>228</a>
-<a href=#229 id=229 data-nosnippet>229</a><span class="kw">impl </span>PrivateKey {
-<a href=#230 id=230 data-nosnippet>230</a>    <span class="doccomment">/// Generates a new private key. The key never leaves process memory: the
-<a href=#231 id=231 data-nosnippet>231</a>    /// PKCS#8 document `ring` produces is parsed straight back and dropped.
-<a href=#232 id=232 data-nosnippet>232</a>    </span><span class="kw">pub</span>(<span class="kw">crate</span>) <span class="kw">fn </span>generate(alg: SignatureAlgorithm, rng: <span class="kw-2">&amp;</span>Rng) -&gt; <span class="prelude-ty">Result</span>&lt;<span class="self">Self</span>, CryptoError&gt; {
-<a href=#233 id=233 data-nosnippet>233</a>        <span class="kw">const </span>ERR: CryptoError = CryptoError(<span class="string">"key generation failed"</span>);
-<a href=#234 id=234 data-nosnippet>234</a>        <span class="kw">match </span>alg {
-<a href=#235 id=235 data-nosnippet>235</a>            SignatureAlgorithm::EcdsaP384Sha384 =&gt; {
-<a href=#236 id=236 data-nosnippet>236</a>                <span class="kw">let </span>doc = EcdsaKeyPair::generate_pkcs8(
-<a href=#237 id=237 data-nosnippet>237</a>                    <span class="kw-2">&amp;</span>ring_sig::ECDSA_P384_SHA384_FIXED_SIGNING,
-<a href=#238 id=238 data-nosnippet>238</a>                    <span class="kw-2">&amp;</span>rng.<span class="number">0</span>,
-<a href=#239 id=239 data-nosnippet>239</a>                )
-<a href=#240 id=240 data-nosnippet>240</a>                .map_err(|<span class="kw">_</span>| ERR)<span class="question-mark">?</span>;
-<a href=#241 id=241 data-nosnippet>241</a>                <span class="self">Self</span>::from_pkcs8(alg, doc.as_ref(), rng).map_err(|<span class="kw">_</span>| ERR)
-<a href=#242 id=242 data-nosnippet>242</a>            }
-<a href=#243 id=243 data-nosnippet>243</a>            SignatureAlgorithm::Ed25519 =&gt; {
-<a href=#244 id=244 data-nosnippet>244</a>                <span class="kw">let </span>doc = Ed25519KeyPair::generate_pkcs8(<span class="kw-2">&amp;</span>rng.<span class="number">0</span>).map_err(|<span class="kw">_</span>| ERR)<span class="question-mark">?</span>;
-<a href=#245 id=245 data-nosnippet>245</a>                <span class="self">Self</span>::from_pkcs8(alg, doc.as_ref(), rng).map_err(|<span class="kw">_</span>| ERR)
-<a href=#246 id=246 data-nosnippet>246</a>            }
-<a href=#247 id=247 data-nosnippet>247</a>        }
-<a href=#248 id=248 data-nosnippet>248</a>    }
-<a href=#249 id=249 data-nosnippet>249</a>
-<a href=#250 id=250 data-nosnippet>250</a>    <span class="doccomment">/// Reads an unencrypted PKCS#8 private key of the given algorithm.
-<a href=#251 id=251 data-nosnippet>251</a>    ///
-<a href=#252 id=252 data-nosnippet>252</a>    /// ECDSA keys must carry their public key (PKCS#8 v1 `ECPrivateKey` with
-<a href=#253 id=253 data-nosnippet>253</a>    /// the optional public key), which is checked against the private key.
-<a href=#254 id=254 data-nosnippet>254</a>    /// Ed25519 keys may be PKCS#8 v1 or v2; a v2 public key is checked.
-<a href=#255 id=255 data-nosnippet>255</a>    </span><span class="kw">pub</span>(<span class="kw">crate</span>) <span class="kw">fn </span>from_pkcs8(
-<a href=#256 id=256 data-nosnippet>256</a>        alg: SignatureAlgorithm,
-<a href=#257 id=257 data-nosnippet>257</a>        der: <span class="kw-2">&amp;</span>[u8],
-<a href=#258 id=258 data-nosnippet>258</a>        rng: <span class="kw-2">&amp;</span>Rng,
-<a href=#259 id=259 data-nosnippet>259</a>    ) -&gt; <span class="prelude-ty">Result</span>&lt;<span class="self">Self</span>, CryptoError&gt; {
-<a href=#260 id=260 data-nosnippet>260</a>        <span class="kw">const </span>ERR: CryptoError =
-<a href=#261 id=261 data-nosnippet>261</a>            CryptoError(<span class="string">"not an unencrypted PKCS#8 key of the stated algorithm"</span>);
-<a href=#262 id=262 data-nosnippet>262</a>        <span class="kw">match </span>alg {
-<a href=#263 id=263 data-nosnippet>263</a>            SignatureAlgorithm::EcdsaP384Sha384 =&gt; {
-<a href=#264 id=264 data-nosnippet>264</a>                EcdsaKeyPair::from_pkcs8(<span class="kw-2">&amp;</span>ring_sig::ECDSA_P384_SHA384_FIXED_SIGNING, der, <span class="kw-2">&amp;</span>rng.<span class="number">0</span>)
-<a href=#265 id=265 data-nosnippet>265</a>                    .map(<span class="self">Self</span>::EcdsaP384)
-<a href=#266 id=266 data-nosnippet>266</a>                    .map_err(|<span class="kw">_</span>| ERR)
-<a href=#267 id=267 data-nosnippet>267</a>            }
-<a href=#268 id=268 data-nosnippet>268</a>            SignatureAlgorithm::Ed25519 =&gt; Ed25519KeyPair::from_pkcs8_maybe_unchecked(der)
-<a href=#269 id=269 data-nosnippet>269</a>                .map(<span class="self">Self</span>::Ed25519)
-<a href=#270 id=270 data-nosnippet>270</a>                .map_err(|<span class="kw">_</span>| ERR),
-<a href=#271 id=271 data-nosnippet>271</a>        }
-<a href=#272 id=272 data-nosnippet>272</a>    }
-<a href=#273 id=273 data-nosnippet>273</a>
-<a href=#274 id=274 data-nosnippet>274</a>    <span class="kw">pub</span>(<span class="kw">crate</span>) <span class="kw">fn </span>algorithm(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; SignatureAlgorithm {
-<a href=#275 id=275 data-nosnippet>275</a>        <span class="kw">match </span><span class="self">self </span>{
-<a href=#276 id=276 data-nosnippet>276</a>            <span class="self">Self</span>::EcdsaP384(<span class="kw">_</span>) =&gt; SignatureAlgorithm::EcdsaP384Sha384,
-<a href=#277 id=277 data-nosnippet>277</a>            <span class="self">Self</span>::Ed25519(<span class="kw">_</span>) =&gt; SignatureAlgorithm::Ed25519,
-<a href=#278 id=278 data-nosnippet>278</a>        }
-<a href=#279 id=279 data-nosnippet>279</a>    }
-<a href=#280 id=280 data-nosnippet>280</a>
-<a href=#281 id=281 data-nosnippet>281</a>    <span class="doccomment">/// The raw public key, in the form [`verify`] takes.
-<a href=#282 id=282 data-nosnippet>282</a>    </span><span class="kw">pub</span>(<span class="kw">crate</span>) <span class="kw">fn </span>raw_public_key(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; <span class="kw-2">&amp;</span>[u8] {
-<a href=#283 id=283 data-nosnippet>283</a>        <span class="kw">match </span><span class="self">self </span>{
-<a href=#284 id=284 data-nosnippet>284</a>            <span class="self">Self</span>::EcdsaP384(k) =&gt; k.public_key().as_ref(),
-<a href=#285 id=285 data-nosnippet>285</a>            <span class="self">Self</span>::Ed25519(k) =&gt; k.public_key().as_ref(),
+<a href=#229 id=229 data-nosnippet>229</a><span class="doccomment">/// Generates a new private key and returns its unencrypted PKCS#8 document,
+<a href=#230 id=230 data-nosnippet>230</a>/// for a key whose owner stores it (the device key, #223). The caller wipes
+<a href=#231 id=231 data-nosnippet>231</a>/// it.
+<a href=#232 id=232 data-nosnippet>232</a></span><span class="kw">pub</span>(<span class="kw">crate</span>) <span class="kw">fn </span>generate_pkcs8(alg: SignatureAlgorithm, rng: <span class="kw-2">&amp;</span>Rng) -&gt; <span class="prelude-ty">Result</span>&lt;Vec&lt;u8&gt;, CryptoError&gt; {
+<a href=#233 id=233 data-nosnippet>233</a>    <span class="kw">const </span>ERR: CryptoError = CryptoError(<span class="string">"key generation failed"</span>);
+<a href=#234 id=234 data-nosnippet>234</a>    <span class="kw">let </span>doc = <span class="kw">match </span>alg {
+<a href=#235 id=235 data-nosnippet>235</a>        SignatureAlgorithm::EcdsaP384Sha384 =&gt; {
+<a href=#236 id=236 data-nosnippet>236</a>            EcdsaKeyPair::generate_pkcs8(<span class="kw-2">&amp;</span>ring_sig::ECDSA_P384_SHA384_FIXED_SIGNING, <span class="kw-2">&amp;</span>rng.<span class="number">0</span>)
+<a href=#237 id=237 data-nosnippet>237</a>        }
+<a href=#238 id=238 data-nosnippet>238</a>        SignatureAlgorithm::Ed25519 =&gt; Ed25519KeyPair::generate_pkcs8(<span class="kw-2">&amp;</span>rng.<span class="number">0</span>),
+<a href=#239 id=239 data-nosnippet>239</a>    }
+<a href=#240 id=240 data-nosnippet>240</a>    .map_err(|<span class="kw">_</span>| ERR)<span class="question-mark">?</span>;
+<a href=#241 id=241 data-nosnippet>241</a>    <span class="prelude-val">Ok</span>(doc.as_ref().to_vec())
+<a href=#242 id=242 data-nosnippet>242</a>}
+<a href=#243 id=243 data-nosnippet>243</a>
+<a href=#244 id=244 data-nosnippet>244</a><span class="kw">impl </span>PrivateKey {
+<a href=#245 id=245 data-nosnippet>245</a>    <span class="doccomment">/// Generates a new private key. The key never leaves process memory: the
+<a href=#246 id=246 data-nosnippet>246</a>    /// PKCS#8 document `ring` produces is parsed straight back and dropped.
+<a href=#247 id=247 data-nosnippet>247</a>    </span><span class="kw">pub</span>(<span class="kw">crate</span>) <span class="kw">fn </span>generate(alg: SignatureAlgorithm, rng: <span class="kw-2">&amp;</span>Rng) -&gt; <span class="prelude-ty">Result</span>&lt;<span class="self">Self</span>, CryptoError&gt; {
+<a href=#248 id=248 data-nosnippet>248</a>        <span class="kw">const </span>ERR: CryptoError = CryptoError(<span class="string">"key generation failed"</span>);
+<a href=#249 id=249 data-nosnippet>249</a>        <span class="kw">match </span>alg {
+<a href=#250 id=250 data-nosnippet>250</a>            SignatureAlgorithm::EcdsaP384Sha384 =&gt; {
+<a href=#251 id=251 data-nosnippet>251</a>                <span class="kw">let </span>doc = EcdsaKeyPair::generate_pkcs8(
+<a href=#252 id=252 data-nosnippet>252</a>                    <span class="kw-2">&amp;</span>ring_sig::ECDSA_P384_SHA384_FIXED_SIGNING,
+<a href=#253 id=253 data-nosnippet>253</a>                    <span class="kw-2">&amp;</span>rng.<span class="number">0</span>,
+<a href=#254 id=254 data-nosnippet>254</a>                )
+<a href=#255 id=255 data-nosnippet>255</a>                .map_err(|<span class="kw">_</span>| ERR)<span class="question-mark">?</span>;
+<a href=#256 id=256 data-nosnippet>256</a>                <span class="self">Self</span>::from_pkcs8(alg, doc.as_ref(), rng).map_err(|<span class="kw">_</span>| ERR)
+<a href=#257 id=257 data-nosnippet>257</a>            }
+<a href=#258 id=258 data-nosnippet>258</a>            SignatureAlgorithm::Ed25519 =&gt; {
+<a href=#259 id=259 data-nosnippet>259</a>                <span class="kw">let </span>doc = Ed25519KeyPair::generate_pkcs8(<span class="kw-2">&amp;</span>rng.<span class="number">0</span>).map_err(|<span class="kw">_</span>| ERR)<span class="question-mark">?</span>;
+<a href=#260 id=260 data-nosnippet>260</a>                <span class="self">Self</span>::from_pkcs8(alg, doc.as_ref(), rng).map_err(|<span class="kw">_</span>| ERR)
+<a href=#261 id=261 data-nosnippet>261</a>            }
+<a href=#262 id=262 data-nosnippet>262</a>        }
+<a href=#263 id=263 data-nosnippet>263</a>    }
+<a href=#264 id=264 data-nosnippet>264</a>
+<a href=#265 id=265 data-nosnippet>265</a>    <span class="doccomment">/// Reads an unencrypted PKCS#8 private key of the given algorithm.
+<a href=#266 id=266 data-nosnippet>266</a>    ///
+<a href=#267 id=267 data-nosnippet>267</a>    /// ECDSA keys must carry their public key (PKCS#8 v1 `ECPrivateKey` with
+<a href=#268 id=268 data-nosnippet>268</a>    /// the optional public key), which is checked against the private key.
+<a href=#269 id=269 data-nosnippet>269</a>    /// Ed25519 keys may be PKCS#8 v1 or v2; a v2 public key is checked.
+<a href=#270 id=270 data-nosnippet>270</a>    </span><span class="kw">pub</span>(<span class="kw">crate</span>) <span class="kw">fn </span>from_pkcs8(
+<a href=#271 id=271 data-nosnippet>271</a>        alg: SignatureAlgorithm,
+<a href=#272 id=272 data-nosnippet>272</a>        der: <span class="kw-2">&amp;</span>[u8],
+<a href=#273 id=273 data-nosnippet>273</a>        rng: <span class="kw-2">&amp;</span>Rng,
+<a href=#274 id=274 data-nosnippet>274</a>    ) -&gt; <span class="prelude-ty">Result</span>&lt;<span class="self">Self</span>, CryptoError&gt; {
+<a href=#275 id=275 data-nosnippet>275</a>        <span class="kw">const </span>ERR: CryptoError =
+<a href=#276 id=276 data-nosnippet>276</a>            CryptoError(<span class="string">"not an unencrypted PKCS#8 key of the stated algorithm"</span>);
+<a href=#277 id=277 data-nosnippet>277</a>        <span class="kw">match </span>alg {
+<a href=#278 id=278 data-nosnippet>278</a>            SignatureAlgorithm::EcdsaP384Sha384 =&gt; {
+<a href=#279 id=279 data-nosnippet>279</a>                EcdsaKeyPair::from_pkcs8(<span class="kw-2">&amp;</span>ring_sig::ECDSA_P384_SHA384_FIXED_SIGNING, der, <span class="kw-2">&amp;</span>rng.<span class="number">0</span>)
+<a href=#280 id=280 data-nosnippet>280</a>                    .map(<span class="self">Self</span>::EcdsaP384)
+<a href=#281 id=281 data-nosnippet>281</a>                    .map_err(|<span class="kw">_</span>| ERR)
+<a href=#282 id=282 data-nosnippet>282</a>            }
+<a href=#283 id=283 data-nosnippet>283</a>            SignatureAlgorithm::Ed25519 =&gt; Ed25519KeyPair::from_pkcs8_maybe_unchecked(der)
+<a href=#284 id=284 data-nosnippet>284</a>                .map(<span class="self">Self</span>::Ed25519)
+<a href=#285 id=285 data-nosnippet>285</a>                .map_err(|<span class="kw">_</span>| ERR),
 <a href=#286 id=286 data-nosnippet>286</a>        }
 <a href=#287 id=287 data-nosnippet>287</a>    }
 <a href=#288 id=288 data-nosnippet>288</a>
-<a href=#289 id=289 data-nosnippet>289</a>    <span class="doccomment">/// Signs `message` (which the algorithm hashes itself).
-<a href=#290 id=290 data-nosnippet>290</a>    </span><span class="kw">pub</span>(<span class="kw">crate</span>) <span class="kw">fn </span>sign(<span class="kw-2">&amp;</span><span class="self">self</span>, rng: <span class="kw-2">&amp;</span>Rng, message: <span class="kw-2">&amp;</span>[u8]) -&gt; <span class="prelude-ty">Result</span>&lt;Vec&lt;u8&gt;, CryptoError&gt; {
-<a href=#291 id=291 data-nosnippet>291</a>        <span class="kw">match </span><span class="self">self </span>{
-<a href=#292 id=292 data-nosnippet>292</a>            <span class="self">Self</span>::EcdsaP384(k) =&gt; k
-<a href=#293 id=293 data-nosnippet>293</a>                .sign(<span class="kw-2">&amp;</span>rng.<span class="number">0</span>, message)
-<a href=#294 id=294 data-nosnippet>294</a>                .map(|s| s.as_ref().to_vec())
-<a href=#295 id=295 data-nosnippet>295</a>                .map_err(|<span class="kw">_</span>| CryptoError(<span class="string">"signing failed"</span>)),
-<a href=#296 id=296 data-nosnippet>296</a>            <span class="self">Self</span>::Ed25519(k) =&gt; <span class="prelude-val">Ok</span>(k.sign(message).as_ref().to_vec()),
-<a href=#297 id=297 data-nosnippet>297</a>        }
-<a href=#298 id=298 data-nosnippet>298</a>    }
-<a href=#299 id=299 data-nosnippet>299</a>
-<a href=#300 id=300 data-nosnippet>300</a>    <span class="doccomment">/// Signs `message` for an X.509 structure: an ECDSA P-384 signature
-<a href=#301 id=301 data-nosnippet>301</a>    /// over the SHA-384 of `message`, DER-encoded as `ECDSA-Sig-Value`
-<a href=#302 id=302 data-nosnippet>302</a>    /// (RFC 5480), the form certificates and revocation lists carry.
-<a href=#303 id=303 data-nosnippet>303</a>    /// Ed25519 keys are refused: no key purpose that issues certificates
-<a href=#304 id=304 data-nosnippet>304</a>    /// allows them.
-<a href=#305 id=305 data-nosnippet>305</a>    </span><span class="kw">pub</span>(<span class="kw">crate</span>) <span class="kw">fn </span>sign_x509(<span class="kw-2">&amp;</span><span class="self">self</span>, rng: <span class="kw-2">&amp;</span>Rng, message: <span class="kw-2">&amp;</span>[u8]) -&gt; <span class="prelude-ty">Result</span>&lt;Vec&lt;u8&gt;, CryptoError&gt; {
+<a href=#289 id=289 data-nosnippet>289</a>    <span class="kw">pub</span>(<span class="kw">crate</span>) <span class="kw">fn </span>algorithm(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; SignatureAlgorithm {
+<a href=#290 id=290 data-nosnippet>290</a>        <span class="kw">match </span><span class="self">self </span>{
+<a href=#291 id=291 data-nosnippet>291</a>            <span class="self">Self</span>::EcdsaP384(<span class="kw">_</span>) =&gt; SignatureAlgorithm::EcdsaP384Sha384,
+<a href=#292 id=292 data-nosnippet>292</a>            <span class="self">Self</span>::Ed25519(<span class="kw">_</span>) =&gt; SignatureAlgorithm::Ed25519,
+<a href=#293 id=293 data-nosnippet>293</a>        }
+<a href=#294 id=294 data-nosnippet>294</a>    }
+<a href=#295 id=295 data-nosnippet>295</a>
+<a href=#296 id=296 data-nosnippet>296</a>    <span class="doccomment">/// The raw public key, in the form [`verify`] takes.
+<a href=#297 id=297 data-nosnippet>297</a>    </span><span class="kw">pub</span>(<span class="kw">crate</span>) <span class="kw">fn </span>raw_public_key(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; <span class="kw-2">&amp;</span>[u8] {
+<a href=#298 id=298 data-nosnippet>298</a>        <span class="kw">match </span><span class="self">self </span>{
+<a href=#299 id=299 data-nosnippet>299</a>            <span class="self">Self</span>::EcdsaP384(k) =&gt; k.public_key().as_ref(),
+<a href=#300 id=300 data-nosnippet>300</a>            <span class="self">Self</span>::Ed25519(k) =&gt; k.public_key().as_ref(),
+<a href=#301 id=301 data-nosnippet>301</a>        }
+<a href=#302 id=302 data-nosnippet>302</a>    }
+<a href=#303 id=303 data-nosnippet>303</a>
+<a href=#304 id=304 data-nosnippet>304</a>    <span class="doccomment">/// Signs `message` (which the algorithm hashes itself).
+<a href=#305 id=305 data-nosnippet>305</a>    </span><span class="kw">pub</span>(<span class="kw">crate</span>) <span class="kw">fn </span>sign(<span class="kw-2">&amp;</span><span class="self">self</span>, rng: <span class="kw-2">&amp;</span>Rng, message: <span class="kw-2">&amp;</span>[u8]) -&gt; <span class="prelude-ty">Result</span>&lt;Vec&lt;u8&gt;, CryptoError&gt; {
 <a href=#306 id=306 data-nosnippet>306</a>        <span class="kw">match </span><span class="self">self </span>{
-<a href=#307 id=307 data-nosnippet>307</a>            <span class="self">Self</span>::EcdsaP384(k) =&gt; {
-<a href=#308 id=308 data-nosnippet>308</a>                <span class="kw">let </span>fixed = k
-<a href=#309 id=309 data-nosnippet>309</a>                    .sign(<span class="kw-2">&amp;</span>rng.<span class="number">0</span>, message)
-<a href=#310 id=310 data-nosnippet>310</a>                    .map_err(|<span class="kw">_</span>| CryptoError(<span class="string">"signing failed"</span>))<span class="question-mark">?</span>;
-<a href=#311 id=311 data-nosnippet>311</a>                <span class="prelude-val">Ok</span>(ecdsa_fixed_to_der(fixed.as_ref()))
-<a href=#312 id=312 data-nosnippet>312</a>            }
-<a href=#313 id=313 data-nosnippet>313</a>            <span class="self">Self</span>::Ed25519(<span class="kw">_</span>) =&gt; <span class="prelude-val">Err</span>(CryptoError(<span class="string">"Ed25519 keys do not sign certificates"</span>)),
-<a href=#314 id=314 data-nosnippet>314</a>        }
-<a href=#315 id=315 data-nosnippet>315</a>    }
-<a href=#316 id=316 data-nosnippet>316</a>}
-<a href=#317 id=317 data-nosnippet>317</a>
-<a href=#318 id=318 data-nosnippet>318</a><span class="doccomment">/// Converts a fixed-length ECDSA signature (`r ‖ s`, each half the length)
-<a href=#319 id=319 data-nosnippet>319</a>/// to DER `SEQUENCE { INTEGER r, INTEGER s }`. Each integer is minimal:
-<a href=#320 id=320 data-nosnippet>320</a>/// leading zero bytes are dropped and one is added back when the high bit
-<a href=#321 id=321 data-nosnippet>321</a>/// is set, so the value stays positive. For P-384 the whole encoding is at
-<a href=#322 id=322 data-nosnippet>322</a>/// most 104 bytes, so every length fits the short form.
-<a href=#323 id=323 data-nosnippet>323</a></span><span class="kw">pub</span>(<span class="kw">crate</span>) <span class="kw">fn </span>ecdsa_fixed_to_der(fixed: <span class="kw-2">&amp;</span>[u8]) -&gt; Vec&lt;u8&gt; {
-<a href=#324 id=324 data-nosnippet>324</a>    <span class="kw">let </span>(r, s) = fixed.split_at(fixed.len() / <span class="number">2</span>);
-<a href=#325 id=325 data-nosnippet>325</a>    <span class="kw">let </span><span class="kw-2">mut </span>body = Vec::with_capacity(fixed.len().saturating_add(<span class="number">6</span>));
-<a href=#326 id=326 data-nosnippet>326</a>    <span class="kw">for </span>half <span class="kw">in </span>[r, s] {
-<a href=#327 id=327 data-nosnippet>327</a>        <span class="kw">let </span>start = half.iter().position(|<span class="kw-2">&amp;</span>b| b != <span class="number">0</span>).unwrap_or(half.len());
-<a href=#328 id=328 data-nosnippet>328</a>        <span class="kw">let </span>digits = half.get(start..).unwrap_or_default();
-<a href=#329 id=329 data-nosnippet>329</a>        <span class="kw">let </span>pad = digits.first().is_none_or(|<span class="kw-2">&amp;</span>b| b &amp; <span class="number">0x80 </span>!= <span class="number">0</span>);
-<a href=#330 id=330 data-nosnippet>330</a>        body.push(<span class="number">0x02</span>);
-<a href=#331 id=331 data-nosnippet>331</a>        body.push(short_len(digits.len().saturating_add(usize::from(pad))));
-<a href=#332 id=332 data-nosnippet>332</a>        <span class="kw">if </span>pad {
-<a href=#333 id=333 data-nosnippet>333</a>            body.push(<span class="number">0x00</span>);
-<a href=#334 id=334 data-nosnippet>334</a>        }
-<a href=#335 id=335 data-nosnippet>335</a>        body.extend_from_slice(digits);
-<a href=#336 id=336 data-nosnippet>336</a>    }
-<a href=#337 id=337 data-nosnippet>337</a>    <span class="kw">let </span><span class="kw-2">mut </span>der = Vec::with_capacity(body.len().saturating_add(<span class="number">2</span>));
-<a href=#338 id=338 data-nosnippet>338</a>    der.push(<span class="number">0x30</span>);
-<a href=#339 id=339 data-nosnippet>339</a>    der.push(short_len(body.len()));
-<a href=#340 id=340 data-nosnippet>340</a>    der.extend_from_slice(<span class="kw-2">&amp;</span>body);
-<a href=#341 id=341 data-nosnippet>341</a>    der
-<a href=#342 id=342 data-nosnippet>342</a>}
-<a href=#343 id=343 data-nosnippet>343</a>
-<a href=#344 id=344 data-nosnippet>344</a><span class="doccomment">/// A DER short-form length. Callers only pass lengths below 128.
-<a href=#345 id=345 data-nosnippet>345</a></span><span class="kw">fn </span>short_len(len: usize) -&gt; u8 {
-<a href=#346 id=346 data-nosnippet>346</a>    u8::try_from(len).unwrap_or(u8::MAX) &amp; <span class="number">0x7f
-<a href=#347 id=347 data-nosnippet>347</a></span>}
-<a href=#348 id=348 data-nosnippet>348</a>
-<a href=#349 id=349 data-nosnippet>349</a><span class="doccomment">/// Verifies a DER `ECDSA-Sig-Value` P-384 SHA-384 signature over `message`
-<a href=#350 id=350 data-nosnippet>350</a>/// with a raw (uncompressed) P-384 public key. For tests of the X.509 path.
-<a href=#351 id=351 data-nosnippet>351</a></span><span class="attr">#[cfg(all(test, feature = <span class="string">"issuance"</span>))]
-<a href=#352 id=352 data-nosnippet>352</a></span><span class="kw">pub</span>(<span class="kw">crate</span>) <span class="kw">fn </span>verify_p384_der(raw_public_key: <span class="kw-2">&amp;</span>[u8], message: <span class="kw-2">&amp;</span>[u8], signature: <span class="kw-2">&amp;</span>[u8]) -&gt; bool {
-<a href=#353 id=353 data-nosnippet>353</a>    UnparsedPublicKey::new(<span class="kw-2">&amp;</span>ring_sig::ECDSA_P384_SHA384_ASN1, raw_public_key)
-<a href=#354 id=354 data-nosnippet>354</a>        .verify(message, signature)
-<a href=#355 id=355 data-nosnippet>355</a>        .is_ok()
-<a href=#356 id=356 data-nosnippet>356</a>}
-<a href=#357 id=357 data-nosnippet>357</a>
-<a href=#358 id=358 data-nosnippet>358</a><span class="doccomment">/// A fresh unencrypted PKCS#8 key, for import tests. Test keys are made at
-<a href=#359 id=359 data-nosnippet>359</a>/// run time so no private key is ever committed.
-<a href=#360 id=360 data-nosnippet>360</a></span><span class="attr">#[cfg(test)]
-<a href=#361 id=361 data-nosnippet>361</a></span><span class="kw">pub</span>(<span class="kw">crate</span>) <span class="kw">fn </span>test_pkcs8(alg: SignatureAlgorithm) -&gt; Vec&lt;u8&gt; {
-<a href=#362 id=362 data-nosnippet>362</a>    <span class="kw">let </span>rng = SystemRandom::new();
-<a href=#363 id=363 data-nosnippet>363</a>    <span class="kw">let </span>doc = <span class="kw">match </span>alg {
-<a href=#364 id=364 data-nosnippet>364</a>        SignatureAlgorithm::EcdsaP384Sha384 =&gt; {
-<a href=#365 id=365 data-nosnippet>365</a>            EcdsaKeyPair::generate_pkcs8(<span class="kw-2">&amp;</span>ring_sig::ECDSA_P384_SHA384_FIXED_SIGNING, <span class="kw-2">&amp;</span>rng)
-<a href=#366 id=366 data-nosnippet>366</a>        }
-<a href=#367 id=367 data-nosnippet>367</a>        SignatureAlgorithm::Ed25519 =&gt; Ed25519KeyPair::generate_pkcs8(<span class="kw-2">&amp;</span>rng),
-<a href=#368 id=368 data-nosnippet>368</a>    };
-<a href=#369 id=369 data-nosnippet>369</a>    doc.unwrap().as_ref().to_vec()
-<a href=#370 id=370 data-nosnippet>370</a>}
+<a href=#307 id=307 data-nosnippet>307</a>            <span class="self">Self</span>::EcdsaP384(k) =&gt; k
+<a href=#308 id=308 data-nosnippet>308</a>                .sign(<span class="kw-2">&amp;</span>rng.<span class="number">0</span>, message)
+<a href=#309 id=309 data-nosnippet>309</a>                .map(|s| s.as_ref().to_vec())
+<a href=#310 id=310 data-nosnippet>310</a>                .map_err(|<span class="kw">_</span>| CryptoError(<span class="string">"signing failed"</span>)),
+<a href=#311 id=311 data-nosnippet>311</a>            <span class="self">Self</span>::Ed25519(k) =&gt; <span class="prelude-val">Ok</span>(k.sign(message).as_ref().to_vec()),
+<a href=#312 id=312 data-nosnippet>312</a>        }
+<a href=#313 id=313 data-nosnippet>313</a>    }
+<a href=#314 id=314 data-nosnippet>314</a>
+<a href=#315 id=315 data-nosnippet>315</a>    <span class="doccomment">/// Signs `message` for an X.509 structure: an ECDSA P-384 signature
+<a href=#316 id=316 data-nosnippet>316</a>    /// over the SHA-384 of `message`, DER-encoded as `ECDSA-Sig-Value`
+<a href=#317 id=317 data-nosnippet>317</a>    /// (RFC 5480), the form certificates and revocation lists carry.
+<a href=#318 id=318 data-nosnippet>318</a>    /// Ed25519 keys are refused: no key purpose that issues certificates
+<a href=#319 id=319 data-nosnippet>319</a>    /// allows them.
+<a href=#320 id=320 data-nosnippet>320</a>    </span><span class="kw">pub</span>(<span class="kw">crate</span>) <span class="kw">fn </span>sign_x509(<span class="kw-2">&amp;</span><span class="self">self</span>, rng: <span class="kw-2">&amp;</span>Rng, message: <span class="kw-2">&amp;</span>[u8]) -&gt; <span class="prelude-ty">Result</span>&lt;Vec&lt;u8&gt;, CryptoError&gt; {
+<a href=#321 id=321 data-nosnippet>321</a>        <span class="kw">match </span><span class="self">self </span>{
+<a href=#322 id=322 data-nosnippet>322</a>            <span class="self">Self</span>::EcdsaP384(k) =&gt; {
+<a href=#323 id=323 data-nosnippet>323</a>                <span class="kw">let </span>fixed = k
+<a href=#324 id=324 data-nosnippet>324</a>                    .sign(<span class="kw-2">&amp;</span>rng.<span class="number">0</span>, message)
+<a href=#325 id=325 data-nosnippet>325</a>                    .map_err(|<span class="kw">_</span>| CryptoError(<span class="string">"signing failed"</span>))<span class="question-mark">?</span>;
+<a href=#326 id=326 data-nosnippet>326</a>                <span class="prelude-val">Ok</span>(ecdsa_fixed_to_der(fixed.as_ref()))
+<a href=#327 id=327 data-nosnippet>327</a>            }
+<a href=#328 id=328 data-nosnippet>328</a>            <span class="self">Self</span>::Ed25519(<span class="kw">_</span>) =&gt; <span class="prelude-val">Err</span>(CryptoError(<span class="string">"Ed25519 keys do not sign certificates"</span>)),
+<a href=#329 id=329 data-nosnippet>329</a>        }
+<a href=#330 id=330 data-nosnippet>330</a>    }
+<a href=#331 id=331 data-nosnippet>331</a>}
+<a href=#332 id=332 data-nosnippet>332</a>
+<a href=#333 id=333 data-nosnippet>333</a><span class="doccomment">/// Converts a fixed-length ECDSA signature (`r ‖ s`, each half the length)
+<a href=#334 id=334 data-nosnippet>334</a>/// to DER `SEQUENCE { INTEGER r, INTEGER s }`. Each integer is minimal:
+<a href=#335 id=335 data-nosnippet>335</a>/// leading zero bytes are dropped and one is added back when the high bit
+<a href=#336 id=336 data-nosnippet>336</a>/// is set, so the value stays positive. For P-384 the whole encoding is at
+<a href=#337 id=337 data-nosnippet>337</a>/// most 104 bytes, so every length fits the short form.
+<a href=#338 id=338 data-nosnippet>338</a></span><span class="kw">pub</span>(<span class="kw">crate</span>) <span class="kw">fn </span>ecdsa_fixed_to_der(fixed: <span class="kw-2">&amp;</span>[u8]) -&gt; Vec&lt;u8&gt; {
+<a href=#339 id=339 data-nosnippet>339</a>    <span class="kw">let </span>(r, s) = fixed.split_at(fixed.len() / <span class="number">2</span>);
+<a href=#340 id=340 data-nosnippet>340</a>    <span class="kw">let </span><span class="kw-2">mut </span>body = Vec::with_capacity(fixed.len().saturating_add(<span class="number">6</span>));
+<a href=#341 id=341 data-nosnippet>341</a>    <span class="kw">for </span>half <span class="kw">in </span>[r, s] {
+<a href=#342 id=342 data-nosnippet>342</a>        <span class="kw">let </span>start = half.iter().position(|<span class="kw-2">&amp;</span>b| b != <span class="number">0</span>).unwrap_or(half.len());
+<a href=#343 id=343 data-nosnippet>343</a>        <span class="kw">let </span>digits = half.get(start..).unwrap_or_default();
+<a href=#344 id=344 data-nosnippet>344</a>        <span class="kw">let </span>pad = digits.first().is_none_or(|<span class="kw-2">&amp;</span>b| b &amp; <span class="number">0x80 </span>!= <span class="number">0</span>);
+<a href=#345 id=345 data-nosnippet>345</a>        body.push(<span class="number">0x02</span>);
+<a href=#346 id=346 data-nosnippet>346</a>        body.push(short_len(digits.len().saturating_add(usize::from(pad))));
+<a href=#347 id=347 data-nosnippet>347</a>        <span class="kw">if </span>pad {
+<a href=#348 id=348 data-nosnippet>348</a>            body.push(<span class="number">0x00</span>);
+<a href=#349 id=349 data-nosnippet>349</a>        }
+<a href=#350 id=350 data-nosnippet>350</a>        body.extend_from_slice(digits);
+<a href=#351 id=351 data-nosnippet>351</a>    }
+<a href=#352 id=352 data-nosnippet>352</a>    <span class="kw">let </span><span class="kw-2">mut </span>der = Vec::with_capacity(body.len().saturating_add(<span class="number">2</span>));
+<a href=#353 id=353 data-nosnippet>353</a>    der.push(<span class="number">0x30</span>);
+<a href=#354 id=354 data-nosnippet>354</a>    der.push(short_len(body.len()));
+<a href=#355 id=355 data-nosnippet>355</a>    der.extend_from_slice(<span class="kw-2">&amp;</span>body);
+<a href=#356 id=356 data-nosnippet>356</a>    der
+<a href=#357 id=357 data-nosnippet>357</a>}
+<a href=#358 id=358 data-nosnippet>358</a>
+<a href=#359 id=359 data-nosnippet>359</a><span class="doccomment">/// A DER short-form length. Callers only pass lengths below 128.
+<a href=#360 id=360 data-nosnippet>360</a></span><span class="kw">fn </span>short_len(len: usize) -&gt; u8 {
+<a href=#361 id=361 data-nosnippet>361</a>    u8::try_from(len).unwrap_or(u8::MAX) &amp; <span class="number">0x7f
+<a href=#362 id=362 data-nosnippet>362</a></span>}
+<a href=#363 id=363 data-nosnippet>363</a>
+<a href=#364 id=364 data-nosnippet>364</a><span class="doccomment">/// Verifies a DER `ECDSA-Sig-Value` P-384 SHA-384 signature over `message`
+<a href=#365 id=365 data-nosnippet>365</a>/// with a raw (uncompressed) P-384 public key. For tests of the X.509 path.
+<a href=#366 id=366 data-nosnippet>366</a></span><span class="attr">#[cfg(test)]
+<a href=#367 id=367 data-nosnippet>367</a></span><span class="kw">pub</span>(<span class="kw">crate</span>) <span class="kw">fn </span>verify_p384_der(raw_public_key: <span class="kw-2">&amp;</span>[u8], message: <span class="kw-2">&amp;</span>[u8], signature: <span class="kw-2">&amp;</span>[u8]) -&gt; bool {
+<a href=#368 id=368 data-nosnippet>368</a>    UnparsedPublicKey::new(<span class="kw-2">&amp;</span>ring_sig::ECDSA_P384_SHA384_ASN1, raw_public_key)
+<a href=#369 id=369 data-nosnippet>369</a>        .verify(message, signature)
+<a href=#370 id=370 data-nosnippet>370</a>        .is_ok()
+<a href=#371 id=371 data-nosnippet>371</a>}
+<a href=#372 id=372 data-nosnippet>372</a>
+<a href=#373 id=373 data-nosnippet>373</a><span class="doccomment">/// A fresh unencrypted PKCS#8 key, for import tests. Test keys are made at
+<a href=#374 id=374 data-nosnippet>374</a>/// run time so no private key is ever committed.
+<a href=#375 id=375 data-nosnippet>375</a></span><span class="attr">#[cfg(test)]
+<a href=#376 id=376 data-nosnippet>376</a></span><span class="kw">pub</span>(<span class="kw">crate</span>) <span class="kw">fn </span>test_pkcs8(alg: SignatureAlgorithm) -&gt; Vec&lt;u8&gt; {
+<a href=#377 id=377 data-nosnippet>377</a>    <span class="kw">let </span>rng = SystemRandom::new();
+<a href=#378 id=378 data-nosnippet>378</a>    <span class="kw">let </span>doc = <span class="kw">match </span>alg {
+<a href=#379 id=379 data-nosnippet>379</a>        SignatureAlgorithm::EcdsaP384Sha384 =&gt; {
+<a href=#380 id=380 data-nosnippet>380</a>            EcdsaKeyPair::generate_pkcs8(<span class="kw-2">&amp;</span>ring_sig::ECDSA_P384_SHA384_FIXED_SIGNING, <span class="kw-2">&amp;</span>rng)
+<a href=#381 id=381 data-nosnippet>381</a>        }
+<a href=#382 id=382 data-nosnippet>382</a>        SignatureAlgorithm::Ed25519 =&gt; Ed25519KeyPair::generate_pkcs8(<span class="kw-2">&amp;</span>rng),
+<a href=#383 id=383 data-nosnippet>383</a>    };
+<a href=#384 id=384 data-nosnippet>384</a>    doc.unwrap().as_ref().to_vec()
+<a href=#385 id=385 data-nosnippet>385</a>}
 </code></pre></div></section></main></body></html>

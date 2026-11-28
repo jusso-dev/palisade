@@ -36,7 +36,7 @@
             const path_to_root = "../../../../../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../../../../../searchindex-23f4d5c7.js";
+            window.path_to_searchindex_js = "../../../../../searchindex-abb0a92a.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../../../../../toc-049dbba3.js"></script>
@@ -277,6 +277,7 @@ Options:
 <h2 id="palisade-agent"><a class="header" href="#palisade-agent"><code>palisade-agent</code></a></h2>
 <pre><code class="language-text">Usage: palisade-agent (--console | --service) [--config &lt;path&gt;]
        palisade-agent --simulate [--scenario &lt;path&gt;]
+       palisade-agent --stash-enroll-token=&lt;token&gt;
        palisade-agent --help | --version
 
 Modes:
@@ -286,6 +287,10 @@ Modes:
   --simulate         Development only (built with the `test-util` feature):
                      replay a scripted scenario on the mock platform and
                      write its events to standard output as JSON lines.
+  --stash-enroll-token=&lt;token&gt;
+                     Run by the installer, as SYSTEM: protect the
+                     enrolment token for this machine and store it for
+                     the agent's first enrolment. Windows only.
 
 Options:
   --config &lt;path&gt;    Configuration file. Without it, the agent reads

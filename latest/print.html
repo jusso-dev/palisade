@@ -37,7 +37,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-23f4d5c7.js";
+            window.path_to_searchindex_js = "searchindex-abb0a92a.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-049dbba3.js"></script>
@@ -5291,6 +5291,7 @@ Options:
 <h2 id="palisade-agent"><a class="header" href="#palisade-agent"><code>palisade-agent</code></a></h2>
 <pre><code class="language-text">Usage: palisade-agent (--console | --service) [--config &lt;path&gt;]
        palisade-agent --simulate [--scenario &lt;path&gt;]
+       palisade-agent --stash-enroll-token=&lt;token&gt;
        palisade-agent --help | --version
 
 Modes:
@@ -5300,6 +5301,10 @@ Modes:
   --simulate         Development only (built with the `test-util` feature):
                      replay a scripted scenario on the mock platform and
                      write its events to standard output as JSON lines.
+  --stash-enroll-token=&lt;token&gt;
+                     Run by the installer, as SYSTEM: protect the
+                     enrolment token for this machine and store it for
+                     the agent's first enrolment. Windows only.
 
 Options:
   --config &lt;path&gt;    Configuration file. Without it, the agent reads
@@ -7181,7 +7186,7 @@ names for its identity backend, #29); the CLI may, for local diagnostics.</li>
 <div style="break-before: page; page-break-before: always;"></div>
 <h1 id="palisade-proto"><a class="header" href="#palisade-proto">palisade-proto</a></h1>
 <p>Wire types between agent and server: messages, the event schema and schema versioning.</p>
-<p><strong>Status:</strong> the canonical event schema (version 1.3.0) and the OS event-ID mappings are in place (<a href="https://github.com/jusso-dev/palisade/issues/196">#196</a>). The decision trace waits for the policy engine's trace (#41). The PKI key inventory and signed trust sets are in place (part of <a href="https://github.com/jusso-dev/palisade/issues/224">#224</a>). The agent-server service definitions are still to come (<a href="https://github.com/jusso-dev/palisade/issues/62">#62</a>). Overall work is tracked in <a href="https://github.com/jusso-dev/palisade/issues/4">#4</a> and <a href="https://github.com/jusso-dev/palisade/issues/10">#10</a>.</p>
+<p><strong>Status:</strong> the canonical event schema (version 1.3.0) and the OS event-ID mappings are in place (<a href="https://github.com/jusso-dev/palisade/issues/196">#196</a>). The decision trace waits for the policy engine's trace (#41). The PKI key inventory and signed trust sets are in place (part of <a href="https://github.com/jusso-dev/palisade/issues/224">#224</a>). The agent-server messages for enrolment and check-in are in place, in the JSON encoding ADR 0015 names for the fallback (<a href="https://github.com/jusso-dev/palisade/issues/223">#223</a>); the gRPC service definition is still to come (<a href="https://github.com/jusso-dev/palisade/issues/62">#62</a>). Overall work is tracked in <a href="https://github.com/jusso-dev/palisade/issues/4">#4</a> and <a href="https://github.com/jusso-dev/palisade/issues/10">#10</a>.</p>
 <h2 id="modules-1"><a class="header" href="#modules-1">Modules</a></h2>
 <ul>
 <li>
@@ -7195,6 +7200,9 @@ names for its identity backend, #29); the CLI may, for local diagnostics.</li>
 </li>
 <li>
 <p><code>pki</code>: the PKI types that both the agent and the server need (#224). <code>key</code> has key IDs (<code>kid</code>: the first 16 bytes of the SHA-256 of the DER <code>SubjectPublicKeyInfo</code>), the nine key purposes, algorithms, back ends, the lifecycle (<code>pending</code>, <code>active</code>, <code>retiring</code>, <code>retired</code>, <code>compromised</code>, with only the legal transitions allowed) and the device-certificate binding to serial <strong>and</strong> key fingerprint. <code>trust_set</code> has the signed trust-set manifest, its canonical binary encoding and the agent acceptance rule (<code>TrustAnchor::accept</code>). <code>signer</code> has the <code>Signer</code> interface and <code>SoftwareSigner</code>, an in-memory back end. <code>time</code> has validity windows with a clock-skew tolerance (5 minutes by default) and an injectable clock. <code>issue</code> (feature <code>issuance</code>) issues the X.509 hierarchy: a self-signed root, cross-signed roots for root rotation, issuing CAs, device certificates (<code>clientAuth</code> only, with device and tenant URNs, at most 90 days), relay and server certificates, and revocation lists, all ECDSA P-384 with SHA-384 and signed through <code>Signer::sign_x509</code>, which only <code>root-ca</code> and <code>issuing-ca</code> keys may use. <code>lifecycle</code> has the renewal schedule (2/3 of the lifetime, up to 10% earlier at random, exponential back-off to 6 hours, an alert when renewal fails with under 7 days left), the expiry alert thresholds (30, 14, 5 and 1 days by default), rotation plans with enforced overlap (server TLS staged 14 days ahead, issuing CA overlap of the longest certificate plus grace, unlock-token keys kept for the longest token) and trust-version adoption counting. Every signature covers a domain-separation prefix (<code>palisade-trustset-v1</code>, <code>palisade-policy-v1</code>, <code>palisade-unlock-v1</code>). Only the private <code>pki::crypto</code> module calls <code>ring</code> (ADR 0008). The module docs specify the wire format and the acceptance rule in full.</p>
+</li>
+<li>
+<p><code>comms</code>: the agent-server messages (<a href="https://github.com/jusso-dev/palisade/issues/223">#223</a>, <a href="https://github.com/jusso-dev/palisade/issues/62">#62</a>), as JSON with bounded fields and no unknown fields. <code>EnrolRequest</code> carries the exact payload bytes the device key signed under the <code>palisade-enrol-v1</code> prefix, so the server checks the proof of possession over what it received before acting on anything in it. The payload has the registration code, the device key, how it is protected, a nonce, its creation time and the device facts. <code>EnrolResponse</code> returns the device certificate chain, the device, tenant and group IDs and the signed trust set. <code>CheckIn</code> and <code>CheckInResponse</code> carry the versions, health and server time. <code>comms::code</code> generates registration codes (12 to 24 characters from a 30-character alphabet without confusable characters, from the OS secure random source), normalises typed ones, and hashes them for storage with HMAC-SHA-256 under a server pepper. <code>comms::proxy</code> writes <code>CONNECT</code> requests and parses proxy replies strictly. <code>pki::leaf_key</code> is the software device key: P-384, signing only enrolment proofs and TLS handshakes, with its PKCS#8 document handed to the caller once (wiped on drop) to protect at rest until the TPM-backed key of <a href="https://github.com/jusso-dev/palisade/issues/220">#220</a> replaces it.</p>
 </li>
 <li>
 <p><code>policy_bundle</code>: the pure decision logic for policy bundle integrity (part of <a href="https://github.com/jusso-dev/palisade/issues/225">#225</a>). The decisions see only the bundle's tenant, target, <code>policy_version</code> and SHA-256. <code>envelope</code> has the signed bundle envelope (<a href="https://github.com/jusso-dev/palisade/issues/325">#325</a>): its canonical binary encoding, <code>Envelope::sign_bundle</code> and <code>sign_delta</code> for the server, <code>verify</code>, which runs the #225 check order against the agent's trust set and produces the <code>Examined</code> the decisions take, and <code>rebuild</code>, which turns a delta envelope into the full bundle's envelope so only full bundles are ever verified. <code>record</code> has the anti-rollback record (floor and one-step fallback, per ADR 0007 as proposed in #234). Each copy is sealed with HMAC-SHA-256 and bound to its target, and the copies are compared under the copy-mismatch rule. <code>SignatureMode</code> and <code>EffectiveMode</code> have the <code>audit</code>/<code>warn</code>/<code>enforce</code> gate. <code>select::startup</code> picks <code>active</code>, then <code>previous</code>, then the emergency policy, then first-install audit, as ADR 0018's failure table (revising ADR 0012) lays out. <code>select::pending</code> decides activation and the record writes around the rename. <code>stale</code> reports staleness without changing what runs. Each rejection maps to exactly one event type. No storage, no OS calls, and <code>now</code> is a parameter.</p>
@@ -7256,6 +7264,7 @@ PALISADE_BLESS=1 cargo test -p palisade-proto --test mappings       # golden map
 <pre><code class="language-sh">palisade-agent --console [--config &lt;path&gt;]   # foreground, any OS, stop with Ctrl-C
 palisade-agent --service [--config &lt;path&gt;]   # Windows only, started by the service control manager
 palisade-agent --simulate [--scenario &lt;path&gt;] # development builds only: the fake agent, see below
+palisade-agent --stash-enroll-token=&lt;token&gt;  # Windows; run by the installer as SYSTEM (#57)
 </code></pre>
 <p>Without <code>--config</code>, the agent reads <code>%ProgramData%\Palisade\agent.toml</code> on Windows if it exists, and uses built-in defaults otherwise. If the file exists but is invalid, the agent does not start. The OS-native policy keeps enforcing while it is down (<a href="#0012-fail-open-versus-fail-closed-defaults">ADR 0012</a>).</p>
 <h2 id="configuration"><a class="header" href="#configuration">Configuration</a></h2>
@@ -7283,6 +7292,7 @@ file_size_mib = 10                    # 1..=1024; size limit of one log file
 <li><code>lifecycle</code>: the agent states (<code>Starting</code>, <code>Running</code>, <code>Degraded</code>, <code>SafeMode</code>, <code>Updating</code>, <code>Stopping</code>, <code>Stopped</code>, <code>FailSafe</code>) and the legal transitions between them. A permanently failed critical subsystem forces <code>FailSafe</code>, and only stopping leaves it.</li>
 <li><code>host</code>: the tokio runtime (ADR 0009), logging to standard error with a level that can change at run time, the panic hook, the <code>config</code> subsystem and the console run loop.</li>
 <li><code>clock</code>: the <code>clock</code> subsystem. It compares the wall clock with the monotonic clock every 30 s and on <code>TIMECHANGE</code>, and reports a disagreement of more than 5 minutes as a clock jump (ISM-0988). A suspend and resume starts a new baseline instead.</li>
+<li><code>bootstrap</code>: the enrolment bootstrap the installer hands over (#57). <code>--stash-enroll-token=&lt;token&gt;</code>, which the installer runs as SYSTEM, and the handoff file <code>%ProgramData%\Palisade\enroll.token</code>, taken over at start, both end in one machine-scope DPAPI-protected copy in the SYSTEM-only data folder, and only if that folder (and the handoff file) can be written by SYSTEM and administrators alone; anything else is refused and deleted (ADR 0018). The token is never logged and is wiped from memory. <code>Bootstrap</code> (the install-time settings from <code>HKLM\SOFTWARE\Palisade\Agent</code>, and whether a token is waiting) is what enrolment (#223) starts from; it reads the token with <code>load_token</code> and deletes it with <code>consume_token</code>. See <a href="#enrolment-token">docs/packaging.md</a>.</li>
 <li><code>boot</code>: safe-mode detection, from <code>HKLM\SYSTEM\CurrentControlSet\Control\SafeBoot\Option</code>. In a safe-mode boot the agent reports <code>SafeMode</code> instead of <code>Running</code> or <code>Degraded</code>, and enforcement applies <code>safe_mode_behaviour</code>. A registry read that fails counts as a normal boot, since safe mode can only relax enforcement.</li>
 <li><code>facts</code>: the bridge from a file's <code>palisade_fileid</code> identity to the facts policy evaluates (#318, #328). <code>from_identity</code> maps hashes, every signature (embedded and catalog) with its chain's names, thumbprints, TBS and key hashes, EKUs, keys and digests, the version resource, PE and installer facts, and the final path with its volume and ACL facts, and reports which fact classes the record covered so the engine asks for the rest. It fails closed: a fact fileid did not compute is absent, a partial signature list is unknown rather than short, only a signer fileid counts usable is trusted (never one resting on SHA-1, revoked, or expired without a trusted timestamp), and a path is trusted only on a fixed local volume with proven ACLs. It lives here, not in <code>palisade-policy</code>, because fileid's graph reaches <code>windows-sys</code>, which policy may not depend on. The execution path that calls it comes with #58, #59 and #113.</li>
 <li><code>inventory</code>: the file inventory model (#60). <code>InvEntry</code> records a file by volume serial and file ID, with its path and last 10 paths, an identity summary, first-seen, last-modified and last-executed times, how it was found, and its state. <code>InventoryStore</code> is the storage trait ADR 0007 asks for until its store spike, with <code>MemoryStore</code> behind it. <code>track</code> gathers changes per file for 2 s and until the file is closed (at most 60 s), applies them (new files, content changes, renames with history, deletes kept for the retention period, security changes) and says what each needs next. A change marks the entry stale, or its location unassessed, as soon as it is seen, so an old identity is never used while a file is rewritten. A location not assessed counts as user-writable. <code>changes_from_journal</code> maps change-journal records to changes. <code>engine</code> runs one volume: the initial scan in batches, keeping candidates (phase 1 drops content that cannot run code), saving a checkpoint every 10,000 files or 30 s so a restart resumes, and asking a <code>Throttle</code> before each batch (the #65 budgets plug in there); then journal polling from the saved cursor. A replaced or wrapped journal, or a lost cursor, reconciles the volume: a full rescan that marks files no longer listed as deleted and identifies known files again. The <code>inventory</code> subsystem (non-critical, after <code>config</code>) runs it on a blocking thread over every fixed NTFS or ReFS volume on Windows, reading each file by its ID and keeping an identity only if it describes that ID (T-agent-13). Its health is <code>Degraded("Baseline: scanning …")</code> until every volume's first scan is complete. Volumes without a journal are rescanned daily. Off Windows it has no volumes.</li>
@@ -15219,11 +15229,12 @@ fc /b a\palisade-0.1.0-x64\pal.exe b\palisade-0.1.0-x64\pal.exe
 package is a stretch goal.</p>
 <h2 id="installer-package"><a class="header" href="#installer-package">Installer package</a></h2>
 <p>The package is built from <code>packaging/wix/</code> with WiX and uses only standard Windows Installer 5
-tables: no WiX extension and no custom action code. The custom actions set properties, and the others run the
-operating system's service-control tool, <code>sc.exe</code>, to set each service's recovery actions and
-failure-actions flag: the installer's own failure-actions table opens the service without the
-right a restart action needs and fails with access denied. They run deferred, as SYSTEM, right
-after the services are installed.</p>
+tables: no WiX extension and no custom action code. The custom actions set properties, and the
+others run programs: the operating system's service-control tool, <code>sc.exe</code>, to set each service's
+recovery actions and failure-actions flag (the installer's own failure-actions table opens the
+service without the right a restart action needs and fails with access denied), and the
+installed agent, to store the enrolment token (<a href="#enrolment-token">Enrolment token</a>). They run
+deferred, as SYSTEM.</p>
 <ul>
 <li><strong>Per machine only.</strong> Files go to <code>%ProgramFiles%\Palisade\</code>.</li>
 <li><strong>Upgrades.</strong> One upgrade code per architecture (<code>xtask/src/dist/msi.rs</code>) and a new product
@@ -15278,7 +15289,7 @@ anything changes. Removal never checks them, so a damaged stored value cannot bl
 </thead>
 <tbody>
 <tr><td><code>SERVER_URL</code></td><td>HTTPS base URL of the management server</td></tr>
-<tr><td><code>ENROLL_TOKEN</code></td><td>Enrolment token. Hidden: never written to installer logs or the registry; taken over by enrolment (#57)</td></tr>
+<tr><td><code>ENROLL_TOKEN</code></td><td>Enrolment token. Hidden: never written to installer logs or the registry; stored protected for the agent (<a href="#enrolment-token">Enrolment token</a>)</td></tr>
 <tr><td><code>GROUP_KEY</code></td><td>Policy group to join at enrolment</td></tr>
 <tr><td><code>PROXY</code></td><td>Proxy for agent traffic</td></tr>
 <tr><td><code>MODE</code></td><td>Initial mode: <code>audit</code> (default), <code>monitor</code>, <code>learning</code>, <code>enforce</code> or <code>disabled</code></td></tr>
@@ -15294,14 +15305,42 @@ msiexec /i Palisade-0.1.0-x64.msi /qn SKIP_ENROLL=1 MODE=audit
 msiexec /x Palisade-0.1.0-x64.msi /qn
 </code></pre>
 <p><code>ENROLL_TOKEN</code> and <code>ALLOW_UNINSTALL</code> are hidden properties (<code>MsiHiddenProperties</code>), so the
-installer does not log their values. The package also never writes either one anywhere: a
-verbose log records every registry value and command line the installer writes, hidden property
-or not. Taking the token over into the agent's protected store at install (machine-scoped data
-protection) is part of enrolment, #57; until then the property is accepted and validated for
-logging only, and <code>SKIP_ENROLL=1</code> installs are unaffected. CI checks that a random token is in
-none of the verbose logs. One exception is outside the package's control: when the machine's
-installer logging policy is set to its most verbose debug level, Windows Installer writes
+installer does not log their values. One exception is outside the package's control: when the
+machine's installer logging policy is set to its most verbose debug level, Windows Installer writes
 command-line properties to the log regardless.</p>
+<h3 id="enrolment-token"><a class="header" href="#enrolment-token">Enrolment token</a></h3>
+<p>A verbose installer log records every registry value, file and command line the package writes,
+hidden property or not, so the package never writes <code>ENROLL_TOKEN</code> itself. Instead, a deferred
+custom action, as SYSTEM and with its target hidden from the log (<code>msidbCustomActionTypeHideTarget</code>),
+runs the installed agent with <code>palisade-agent --stash-enroll-token=&lt;token&gt;</code>, after the data folder's
+ACL is applied and before the service starts. The agent (<code>palisade_agent::bootstrap</code>):</p>
+<ol>
+<li>accepts only a single token of ASCII letters, digits and <code>-._~+/=:</code>, at most 4 KiB;</li>
+<li>checks that only SYSTEM, Administrators and <code>TrustedInstaller</code> can write
+<code>%ProgramData%\Palisade</code>, and refuses otherwise;</li>
+<li>protects the token with machine-scope data protection, bound to the purpose
+<code>palisade-enroll-token-v1</code>, and writes it to <code>%ProgramData%\Palisade\enroll.token.dpapi</code>,
+which inherits the folder's SYSTEM- and Administrators-only ACL.</li>
+</ol>
+<p>If any step fails, the custom action fails and the install rolls back (ADR 0018): the token is
+never left anywhere it could be read or replaced. Enrolment (#223) reads it through
+<code>bootstrap::load_token</code> and deletes it with <code>bootstrap::consume_token</code> once the server has
+accepted it, so it does not outlive enrolment. <code>bootstrap::Bootstrap</code> is what enrolment starts
+from: the stored settings and whether a token is waiting.</p>
+<p><strong>Handoff file</strong>, for deployment tools that record command lines: leave <code>ENROLL_TOKEN</code> off and,
+as an administrator, write the token to <code>%ProgramData%\Palisade\enroll.token</code> after the install.
+The file inherits the folder's ACL. At its next start the agent checks that only SYSTEM and
+administrators can write the file and the folder, stores the token as above and deletes the file.
+A file that fails the check, or is not a single token, is deleted and not used, and the reason is
+logged; the token itself is never logged.</p>
+<pre><code class="language-powershell">msiexec /i Palisade-0.1.0-x64.msi /qn SERVER_URL=https://palisade.example GROUP_KEY=lab
+Set-Content -NoNewline -Encoding ascii "$env:ProgramData\Palisade\enroll.token" $token
+Restart-Service PalisadeAgent
+</code></pre>
+<p>An upgrade or repair keeps a stored token not used yet. Removal leaves it in the SYSTEM-only data
+folder with the agent's other state; removing data on uninstall belongs to #222. CI checks that a
+random token is in none of the verbose logs, is stored, opens with the machine's data protection to
+the same value, and has the folder's ACL.</p>
 <h2 id="tests-in-ci"><a class="header" href="#tests-in-ci">Tests in CI</a></h2>
 <p>The <code>package</code> job in <code>ci.yml</code> runs on <code>windows-latest</code> and <code>windows-11-arm</code>. It builds the
 package twice, the second time with <code>--bump-patch</code>, and runs <code>packaging/wix/smoke-test.ps1</code> on
@@ -15309,7 +15348,8 @@ the runner, which:</p>
 <ul>
 <li>checks the package tables: shared upgrade code, distinct product codes, both hidden
 properties, no PDBs, exactly the shipped executables, no custom action code, that the only
-custom actions set properties, stop with an error, or run <code>sc.exe</code> on the two services, that the unelevated
+custom actions set properties, stop with an error, run <code>sc.exe</code> on the two services, or hand
+the token to the agent (deferred, as SYSTEM, hidden target), that the unelevated
 user-interface sequence never reads the settings key or defaults <code>MODE</code>, and that the old
 version is removed inside the install transaction;</li>
 <li>refuses an unknown <code>MODE</code> and a plain-HTTP <code>SERVER_URL</code>;</li>
@@ -15317,8 +15357,9 @@ version is removed inside the install transaction;</li>
 no delayed start, account, command line, recovery after 1, 5 and 30 seconds and on non-crash
 failures, SID type), the watchdog service when the package ships it and its absence otherwise, every binary's version
 resource and machine type, that the agent runs natively, the <code>%ProgramData%\Palisade</code> and
-settings-key ACLs, the stored settings (and that the token is not among them), the notifier
-entry, and the verbose log for the token;</li>
+settings-key ACLs, the stored settings (and that the token is not among them), the stored
+token (protected, the right value, the right ACL), the notifier entry, and the verbose log for
+the token;</li>
 <li>upgrades and checks that agent state in <code>%ProgramData%\Palisade</code> and the settings survive and
 the service runs the new binaries;</li>
 <li>tries a downgrade and checks it is refused and changes nothing;</li>
@@ -15374,8 +15415,8 @@ hosted image and installing it exceeds job limits, and no other runner type is e
 <li>Testing on clean x64 and ARM64 virtual machines, including the notifier in a real user
 session: the VM harness (#26).</li>
 <li>Image signing, uninstall protection and further ACL hardening: #18.</li>
-<li>Enrolment itself, including storing <code>ENROLL_TOKEN</code> protected for the agent, <code>CONFIGFILE</code>, tags,
-relays and the other installer properties of the full installer: #57.</li>
+<li>Enrolment itself: #223. The remaining installer properties of #57 (<code>CONFIGFILE</code>, tags, relays,
+golden-image mode and the others), and the group-specific bundles: #57.</li>
 </ul>
 <hr>
 <p><small>Source: <a href="https://github.com/jusso-dev/palisade/blob/main/docs/packaging.md"><code>docs/packaging.md</code></a> on GitHub.</small></p>
@@ -15816,6 +15857,8 @@ note that names the PR. X.509 issuance for the internal CA (#224) added 8 more (
 without its cryptography back end, and <code>time</code>, <code>yasna</code> and their helpers), behind
 <code>palisade-proto</code>'s off-by-default <code>issuance</code> feature, exempted with a note that names #224.
 Dependabot's <code>clap</code> 4.6.10, <code>toml</code> 1.2.3 (#406) and <code>miniz_oxide</code> 0.9.1 (#407) moved their exemptions, and those of <code>clap_builder</code> and <code>toml_parser</code>, to the new versions, with a note that names the PR.
+Enrolment and check-in (#223) made <code>base64</code> (already vetted through imported audits) and <code>zeroize</code>
+normal dependencies of <code>palisade-proto</code>, and so of the agent.
 The exemptions are the backlog.
 Each one is removed when the crate is audited, or when an imported audit covers it
 (<code>cargo vet prune</code> removes exemptions that are no longer needed).</p>

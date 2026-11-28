@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"mod":["boot","cli","clock","config","context_facts","control","eventlog","facts","host","inventory","lifecycle","logfile","platform","policy_cache","settings","simulate","subsystem","supervisor","telemetry"]};
+window.SIDEBAR_ITEMS = {"mod":["boot","bootstrap","cli","clock","config","context_facts","control","eventlog","facts","host","inventory","lifecycle","logfile","platform","policy_cache","settings","simulate","subsystem","supervisor","telemetry"]};

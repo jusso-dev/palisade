@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["MAX_HEAD","MAX_HEADERS"],"enum":["HeadError"],"fn":["parse_head"],"struct":["Head"]};

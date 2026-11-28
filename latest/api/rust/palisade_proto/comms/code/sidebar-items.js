@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["ALPHABET","DEFAULT_LEN","MAX_LEN","MIN_LEN"],"enum":["CodeError"],"fn":["generate","normalise"],"struct":["Code","Pepper"]};
