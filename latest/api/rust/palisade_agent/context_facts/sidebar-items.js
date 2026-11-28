@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["MAX_CACHED_PROBES","MAX_COLD_IN_FLIGHT","MAX_PROBE_TEXT_BYTES"],"enum":["FsKind"],"struct":["Collected","ContextCollector","Files","Sources"],"trait":["FileProbe"]};
