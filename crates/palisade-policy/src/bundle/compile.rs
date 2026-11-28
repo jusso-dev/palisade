@@ -247,7 +247,21 @@ pub fn compile(
                 pin: r.pin,
             });
         };
+        // Already inlined (by an earlier criterion or by a scope that names
+        // the same set): keep one copy, but only if it is a hash set. A
+        // network set with the same ID and version can never bind a hash
+        // criterion, so it is refused here as it would be on its own.
         if inlined.contains(&(r.id, v)) {
+            let is_hash_set = libraries
+                .iter()
+                .find(|l| l.id == r.id && l.resolved_version == v)
+                .is_some_and(|l| matches!(l.content, SetContent::HashSet { .. }));
+            if !is_hash_set {
+                return Err(CompileError::UnresolvedSet {
+                    id: r.id,
+                    pin: r.pin,
+                });
+            }
             continue;
         }
         let lib = source

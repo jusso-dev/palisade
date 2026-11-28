@@ -403,6 +403,11 @@
                 ]
               },
               {
+                "properties": {
+                  "set": {
+                    "type": "object"
+                  }
+                },
                 "required": [
                   "set"
                 ]

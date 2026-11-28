@@ -1075,3 +1075,27 @@ fn set_criteria_are_validated() {
     with_values.values = vec!["a".repeat(64)];
     assert_eq!(check(with_values), Some(vec!["invalid_value_count"]));
 }
+
+#[test]
+fn a_network_set_shared_with_a_scope_does_not_satisfy_a_hash_criterion() {
+    // A scope inlines the network set at HASHES v3 first; a hash criterion
+    // naming the same ID and version must still be refused, as it is when
+    // no scope names it, not skipped as already inlined.
+    let net: Library = serde_json::from_value(json!({
+        "id": HASHES, "version": 3, "name": "Office", "realm": "global",
+        "content": {"kind": "network_set", "entries": ["10.0.0.0/8"]},
+    }))
+    .unwrap();
+    let mut doc = set_policy(crate::model::Field::HashSha256, 3, false).into_document();
+    doc.rule_sets[0].rules[0].scope = Some(
+        serde_json::from_value(
+            json!({"network": {"include": [{"network_set": {"id": HASHES, "pin": 3}}]}}),
+        )
+        .unwrap(),
+    );
+    let policy = doc.validate().unwrap();
+    assert!(matches!(
+        compile_set(&policy, vec![net]),
+        Err(CompileError::UnresolvedSet { .. })
+    ));
+}

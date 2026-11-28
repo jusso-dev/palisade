@@ -1635,7 +1635,10 @@ fn values_by_operator(schema: &mut schemars::Schema) {
                     "properties": { "operator": { "enum": ["is_true", "is_false", "exists", "not_exists"] } },
                     "required": ["operator"]
                 },
-                { "required": ["set"] }
+                {
+                    "required": ["set"],
+                    "properties": { "set": { "type": "object" } }
+                }
             ]
         },
         "then": { "properties": { "values": { "maxItems": 0 } } },
