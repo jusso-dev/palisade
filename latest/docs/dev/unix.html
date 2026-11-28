@@ -36,7 +36,7 @@
             const path_to_root = "../../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../../searchindex-abb0a92a.js";
+            window.path_to_searchindex_js = "../../searchindex-963e5299.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../../toc-049dbba3.js"></script>
@@ -313,12 +313,22 @@ chain link, and is the same on every run. The built-in scenario is
 and the <a href="../../crates/palisade-agent/index.html#the-fake-agent">agent README</a> documents the format.</p>
 <pre><code class="language-sh">cargo run -q -p palisade-agent --features test-util -- --simulate | jq -c '{seq, event_type, outcome}'
 </code></pre>
-<p>The fake agent cannot send its events to a server yet: the server has no agent endpoints, and
-devices cannot enrol. Both come with server communication
-(<a href="https://github.com/jusso-dev/palisade/issues/62">#62</a>), enrolment
-(<a href="https://github.com/jusso-dev/palisade/issues/223">#223</a>) and the server's agent endpoints
-(<a href="https://github.com/jusso-dev/palisade/issues/126">#126</a>). The simulator will then post the
-same events. Until then, pipe its output into whatever you are building.</p>
+<p>The fake agent cannot send its events to a server yet: event upload comes with the event pipeline
+(<a href="https://github.com/jusso-dev/palisade/issues/63">#63</a>) and
+<a href="https://github.com/jusso-dev/palisade/issues/334">#334</a>. Until then, pipe its output into
+whatever you are building.</p>
+<p>An agent can already enrol with a development server and check in. Start the server, which prints a
+registration code and the CA pin:</p>
+<pre><code class="language-sh">cargo run -p palisade-server -- dev-server /tmp/palisade-dev
+</code></pre>
+<p>Then run the agent in the foreground with those values:</p>
+<pre><code class="language-sh">PALISADE_SERVER=https://localhost:8443 PALISADE_CA_PIN=sha256/&lt;hex&gt; PALISADE_REGCODE=&lt;code&gt; \
+    cargo run -p palisade-agent -- --console
+</code></pre>
+<p>The agent authenticates the server by the pin, enrols over TLS, then checks in over mTLS on port
+8444 every minute. Nothing persists on either side: the server keeps devices in memory, and on
+Unix the agent seals its identity with a process-only key. See the server README (Enrolment and
+check-in) and the agent README (Server communication).</p>
 <p><code>--simulate</code> only exists in builds with the <code>test-util</code> feature, which release builds never turn
 on (<a href="../workspace.html#feature-flags">workspace.md</a>). A normal build rejects it.</p>
 <h2 id="testing-against-the-platform-mocks"><a class="header" href="#testing-against-the-platform-mocks">Testing against the platform mocks</a></h2>

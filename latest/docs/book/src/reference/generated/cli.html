@@ -36,7 +36,7 @@
             const path_to_root = "../../../../../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../../../../../searchindex-abb0a92a.js";
+            window.path_to_searchindex_js = "../../../../../searchindex-963e5299.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../../../../../toc-049dbba3.js"></script>
@@ -198,6 +198,7 @@ Commands:
   check-config  Validate the configuration, the TLS files and the certificate names, then print the effective configuration (secrets redacted)
   version       Print the version
   migrate       Manage the database schema. Uses the `[database.migration]` login (the schema owner) for `up`, and either login for the others
+  dev-server    Development only: generate a throwaway CA and TLS files in DIR, then serve enrolment (admin listener) and check-in (agent listener) on loopback with an in-memory store. Prints the registration code and the CA pin for the agent. Nothing survives a restart (#223, #334)
   help          Print this message or the help of the given subcommand(s)
 
 Options:
@@ -278,6 +279,7 @@ Options:
 <pre><code class="language-text">Usage: palisade-agent (--console | --service) [--config &lt;path&gt;]
        palisade-agent --simulate [--scenario &lt;path&gt;]
        palisade-agent --stash-enroll-token=&lt;token&gt;
+       palisade-agent --seal-image
        palisade-agent --help | --version
 
 Modes:
@@ -291,6 +293,10 @@ Modes:
                      Run by the installer, as SYSTEM: protect the
                      enrolment token for this machine and store it for
                      the agent's first enrolment. Windows only.
+  --seal-image       Windows, as an administrator with the service
+                     stopped: remove this device's identity before the
+                     image is generalised and captured, so every clone
+                     gets its own on first boot.
 
 Options:
   --config &lt;path&gt;    Configuration file. Without it, the agent reads

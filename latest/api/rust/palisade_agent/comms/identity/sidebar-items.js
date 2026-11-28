@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["IDENTITY_FILE","IDENTITY_PURPOSE"],"struct":["Identity","IdentityStore"]};

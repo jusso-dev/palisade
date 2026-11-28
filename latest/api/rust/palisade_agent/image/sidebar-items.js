@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["IDENTITY_FILE","KEPT_DIRS","PER_DEVICE_DIRS","PER_DEVICE_FILES","SEAL_FILE"],"enum":["IdentityState"],"fn":["finish_reidentify","identity_state","machine_guid","record_identity_machine","seal"],"struct":["SealReport"]};

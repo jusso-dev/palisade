@@ -196,4 +196,17 @@
 <a href=#196 id=196 data-nosnippet>196</a>        <span class="prelude-val">Err</span>(<span class="kw">_</span>) =&gt; Instant::now(),
 <a href=#197 id=197 data-nosnippet>197</a>    }
 <a href=#198 id=198 data-nosnippet>198</a>}
+<a href=#199 id=199 data-nosnippet>199</a>
+<a href=#200 id=200 data-nosnippet>200</a><span class="doccomment">/// A context for running one subsystem in a test, and a function that asks
+<a href=#201 id=201 data-nosnippet>201</a>/// it to stop.
+<a href=#202 id=202 data-nosnippet>202</a></span><span class="attr">#[cfg(test)]
+<a href=#203 id=203 data-nosnippet>203</a></span><span class="kw">pub</span>(<span class="kw">crate</span>) <span class="kw">fn </span>test_context(name: <span class="kw-2">&amp;</span><span class="lifetime">'static </span>str) -&gt; (SubsystemContext, <span class="kw">impl </span>FnOnce()) {
+<a href=#204 id=204 data-nosnippet>204</a>    <span class="kw">let </span>(ready, <span class="kw">_</span>) = watch::channel(<span class="bool-val">false</span>);
+<a href=#205 id=205 data-nosnippet>205</a>    <span class="kw">let </span>(stop_tx, stop_rx) = watch::channel(<span class="prelude-val">None</span>);
+<a href=#206 id=206 data-nosnippet>206</a>    <span class="kw">let </span>(events, <span class="kw">_</span>) = broadcast::channel(<span class="number">4</span>);
+<a href=#207 id=207 data-nosnippet>207</a>    <span class="kw">let </span>ctx = SubsystemContext::new(name, ready, stop_rx, events);
+<a href=#208 id=208 data-nosnippet>208</a>    (ctx, <span class="kw">move </span>|| {
+<a href=#209 id=209 data-nosnippet>209</a>        stop_tx.send_replace(<span class="prelude-val">Some</span>(Instant::now()));
+<a href=#210 id=210 data-nosnippet>210</a>    })
+<a href=#211 id=211 data-nosnippet>211</a>}
 </code></pre></div></section></main></body></html>

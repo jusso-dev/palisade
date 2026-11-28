@@ -36,7 +36,7 @@
             const path_to_root = "../../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../../searchindex-abb0a92a.js";
+            window.path_to_searchindex_js = "../../searchindex-963e5299.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../../toc-049dbba3.js"></script>
@@ -190,8 +190,9 @@
 <p><strong>Status:</strong> process skeleton with a database foundation. The binary starts, loads and validates
 its configuration, serves TLS on separate admin, agent and metrics listeners, answers liveness and
 readiness probes, and shuts down gracefully. It connects to Postgres, applies its embedded
-migrations, and isolates tenants with row-level security (see <a href="#database">Database</a>). It has no
-agent or API functionality yet. Work is tracked in
+migrations, and isolates tenants with row-level security (see <a href="#database">Database</a>). It serves
+device enrolment and check-in (see <a href="#enrolment-and-check-in">Enrolment</a>); the rest of the agent and
+API functionality is still to come. Work is tracked in
 <a href="https://github.com/jusso-dev/palisade/issues/126">#126</a> and
 <a href="https://github.com/jusso-dev/palisade/issues/127">#127</a> (epic
 <a href="https://github.com/jusso-dev/palisade/issues/10">#10</a>).</p>
@@ -202,6 +203,7 @@ palisade-server migrate up      --config &lt;PATH&gt; # apply pending migrations
 palisade-server migrate status  --config &lt;PATH&gt; # applied vs embedded migrations, as JSON
 palisade-server migrate verify  --config &lt;PATH&gt; # checksums and row-level security checks
 palisade-server version
+palisade-server dev-server &lt;DIR&gt; [--admin-port 8443] [--agent-port 8444]   # development only
 </code></pre>
 <p><code>--config</code> can also come from <code>PALISADE_CONFIG</code>. Exit codes: <code>0</code> success (including a
 completed shutdown), <code>1</code> runtime failure, <code>2</code> invalid configuration or command line. <code>migrate status</code> exits <code>3</code> when migrations are pending.</p>
@@ -514,6 +516,14 @@ the console events above on Windows.</p>
 <p>None yet.</p>
 <h2 id="stability"><a class="header" href="#stability">Stability</a></h2>
 <p>Unstable and not published. Anything may change.</p>
+<h2 id="enrolment-and-check-in"><a class="header" href="#enrolment-and-check-in">Enrolment and check-in</a></h2>
+<p>Devices enrol and check in through the routes in <code>src/enrol</code> (<a href="https://github.com/jusso-dev/palisade/issues/223">#223</a>, <a href="https://github.com/jusso-dev/palisade/issues/62">#62</a>), with the messages in <code>palisade_proto::comms</code> in their JSON encoding (ADR 0015's fallback; gRPC is still to come).</p>
+<ul>
+<li><code>POST /v1/enrol</code>, on the <strong>admin</strong> listener (no client certificate). The order of checks is: the per-source rate limit (10 a minute), the device key's proof of possession over the bytes received, the request's age (5 minutes) and nonce (replay), the per-code rate limit (100 an hour), and then the registration code. The code must be known by its peppered hash, not revoked, not expired, have uses left, come from an allowed source network, and use a hardware key if the code requires one. A device ID (UUIDv7) is assigned only after every check passes. The device certificate is then issued for the request's key: 30 days, <code>clientAuth</code> only, with the device and tenant URNs. Refusals are logged as <code>enrol.rejected.{code,source,ratelimit,hardware_key,replay}</code> and answered with a problem document whose <code>code</code> member the agent acts on. The registration code is never echoed or logged.</li>
+<li><code>POST /v1/checkin</code>, <code>GET /v1/policy</code> and <code>GET /v1/trust</code>, on the <strong>agent</strong> listener (mTLS). The handshake checks the chain to the issuing CA. Each request's certificate serial and key hash must also be the current certificate of an enrolled device that is not revoked, so a revocation takes effect at the next request with no CRL delay. The tenant and group come from the device record, never from the request (ADR 0016). Policy and trust sets are served as the signed envelopes the agent verifies itself.</li>
+</ul>
+<p>State is behind the <code>EnrolStore</code> trait. Today the only store is <code>MemoryStore</code>, which keeps everything in memory. The Postgres tables (<code>registration_code</code>, <code>device</code>, <code>device_certificate</code> with RLS) are still to come under <a href="https://github.com/jusso-dev/palisade/issues/127">#127</a>, as is loading a production issuing CA from the ceremony (#15, #224). So <code>serve</code> does not mount these routes yet.</p>
+<p><code>dev-server</code> is the development path for the fake agent (<a href="https://github.com/jusso-dev/palisade/issues/334">#334</a>). It generates a throwaway CA, writes the TLS files and a <code>server.toml</code> into <code>&lt;DIR&gt;</code>, and serves enrolment and check-in on loopback. It prints a registration code and the CA pin (<code>sha256/&lt;hex&gt;</code> of the root key) to give the agent. The root certificate is written to <code>&lt;DIR&gt;/root.crt</code>.</p>
 <hr>
 <p><small>Source: <a href="https://github.com/jusso-dev/palisade/blob/main/crates/palisade-server/README.md"><code>crates/palisade-server/README.md</code></a> on GitHub.</small></p>
 
