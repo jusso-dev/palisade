@@ -158,8 +158,8 @@ $NextMsi = Package $Next
 $UpgradeCode = MsiProperty $CurrentMsi 'UpgradeCode'
 $OldVersion = MsiProperty $CurrentMsi 'ProductVersion'
 $NewVersion = MsiProperty $NextMsi 'ProductVersion'
-$script:RunKey = @(MsiQuery $CurrentMsi "SELECT ``Key`` FROM ``Registry`` WHERE ``Name`` = 'Palisade'")[0]
-$osKey = @(MsiQuery $CurrentMsi "SELECT ``Key`` FROM ``RegLocator`` WHERE ``Name`` = 'InstallationType'")[0]
+$script:RunKey = (MsiQuery $CurrentMsi "SELECT ``Key`` FROM ``Registry`` WHERE ``Name`` = 'Palisade'")[0]
+$osKey = (MsiQuery $CurrentMsi "SELECT ``Key`` FROM ``RegLocator`` WHERE ``Name`` = 'InstallationType'")[0]
 $script:ServerCore = (RegValue "HKLM:\$osKey" 'InstallationType') -eq 'Server Core'
 Write-Host "installation type: $(RegValue "HKLM:\$osKey" 'InstallationType')"
 Write-Host "package $CurrentMsi ($OldVersion), upgrade $NextMsi ($NewVersion), upgrade code $UpgradeCode"
@@ -212,8 +212,10 @@ Check (($serviceActions.Count -eq 4) -eq $WatchdogShipped) "the watchdog's recov
 # The enrolment token's hand-over (#57): the installed agent, deferred, as
 # SYSTEM, with its target hidden from the log (0x2000) and its exit code
 # checked.
-$stash = @(MsiQuery $CurrentMsi 'SELECT `Target` FROM `CustomAction` WHERE `Action` = ''StashEnrollToken''')
-$stashType = @(MsiQuery $CurrentMsi 'SELECT `Type` FROM `CustomAction` WHERE `Action` = ''StashEnrollToken''')
+# `MsiQuery` already returns its rows as one array (`, $rows`); wrapping
+# it in `@()` again would nest it, making `$stash[0]` an array.
+$stash = MsiQuery $CurrentMsi 'SELECT `Target` FROM `CustomAction` WHERE `Action` = ''StashEnrollToken'''
+$stashType = MsiQuery $CurrentMsi 'SELECT `Type` FROM `CustomAction` WHERE `Action` = ''StashEnrollToken'''
 Check ($stash.Count -eq 1 -and $stash[0] -eq '"[INSTALLFOLDER]palisade-agent.exe" --stash-enroll-token=[ENROLL_TOKEN]') "the token hand-over runs the installed agent ($stash)"
 # 0x2000 hide target, 0x0800 no impersonation, 0x0400 deferred, 0x40
 # ignore exit code must be clear.
