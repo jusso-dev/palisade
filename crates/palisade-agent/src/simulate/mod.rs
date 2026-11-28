@@ -8,9 +8,8 @@
 //! platform once the agent has a process tracker (#59).
 //!
 //! The binary writes the events to standard output as JSON lines, in their
-//! canonical form. Delivering them to a server needs the agent endpoints and
-//! enrolment, which do not exist yet (#62, #223, #126); until then, the
-//! output is what a server or console developer feeds to their code. See
+//! canonical form. With `PALISADE_SERVER` set it instead enrols with that
+//! server, checks in, and uploads the events ([`online`], #334). See
 //! `docs/dev/unix.md`.
 //!
 //! The decisions are scripted by the scenario, not evaluated: policy
@@ -18,6 +17,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod online;
 pub mod scenario;
 
 use std::io::Write;

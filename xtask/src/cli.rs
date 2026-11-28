@@ -134,6 +134,9 @@ pub enum Command {
     /// Build every cargo-fuzz target, seed it from the test fixtures and run it; needs the pinned
     /// nightly and cargo-fuzz
     Fuzz(FuzzArgs),
+    /// Start a development server, run the fake agent against it (enrol, check in, upload its
+    /// events) and check every event arrived; Linux and macOS (#334)
+    E2e,
 }
 
 /// `--base <commit>`, required.

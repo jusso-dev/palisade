@@ -154,19 +154,41 @@ and the [agent README](../../crates/palisade-agent/README.md#the-fake-agent) doc
 cargo run -q -p palisade-agent --features test-util -- --simulate | jq -c '{seq, event_type, outcome}'
 ```
 
-The fake agent cannot send its events to a server yet: event upload comes with the event pipeline
-([#63](https://github.com/jusso-dev/palisade/issues/63)) and
-[#334](https://github.com/jusso-dev/palisade/issues/334). Until then, pipe its output into
-whatever you are building.
+### The fake agent and a development server
 
-An agent can already enrol with a development server and check in. Start the server, which prints a
-registration code and the CA pin:
+The fake agent can also enrol with a development server and upload its events to it
+([#334](https://github.com/jusso-dev/palisade/issues/334)), so server and console work needs no
+Windows machine. Start the server, which prints a registration code, the CA pin and where it writes
+the events it receives:
 
 ```sh
 cargo run -p palisade-server -- dev-server /tmp/palisade-dev
 ```
 
-Then run the agent in the foreground with those values:
+In another terminal, run the fake agent with those values:
+
+```sh
+PALISADE_SERVER=https://localhost:8443 PALISADE_CA_PIN=sha256/<hex> PALISADE_REGCODE=<code> \
+    cargo run -p palisade-agent --features test-util -- --simulate
+```
+
+It enrols (the server authenticated by the pin), checks in once over mTLS on port 8444, replays the
+scenario with the device and tenant IDs the server assigned, and uploads the events to
+`POST /v1/events`, sending again anything the server does not acknowledge. The server checks each
+event against the schema and the enrolled device, and appends every new one to
+`/tmp/palisade-dev/events.jsonl`:
+
+```sh
+jq -c '{seq, event_type, outcome}' /tmp/palisade-dev/events.jsonl
+```
+
+Each run enrols a new device (nothing persists). The code allows any number of enrolments while the
+server runs. `cargo xtask e2e` does all of this with free ports and checks that every event
+arrived; CI runs it on Linux.
+
+### The real agent and a development server
+
+The real agent enrols and checks in the same way. Run it in the foreground with the server's values:
 
 ```sh
 PALISADE_SERVER=https://localhost:8443 PALISADE_CA_PIN=sha256/<hex> PALISADE_REGCODE=<code> \
