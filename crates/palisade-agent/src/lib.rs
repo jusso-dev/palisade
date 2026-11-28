@@ -8,6 +8,7 @@ pub mod boot;
 pub mod bootstrap;
 pub mod cli;
 pub mod clock;
+pub mod comms;
 pub mod config;
 pub mod context_facts;
 pub mod control;
