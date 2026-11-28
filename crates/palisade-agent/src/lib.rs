@@ -21,6 +21,7 @@ pub mod image;
 pub mod inventory;
 pub mod lifecycle;
 pub mod logfile;
+pub mod pipeline;
 pub mod platform;
 pub mod policy_cache;
 pub mod profile;
