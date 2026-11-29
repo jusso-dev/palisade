@@ -36,7 +36,7 @@
             const path_to_root = "../../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../../searchindex-6919ab28.js";
+            window.path_to_searchindex_js = "../../searchindex-8d4a0974.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../../toc-46f65d55.js"></script>
@@ -389,7 +389,9 @@ bad signature never relaxes a decision). Bundles the attacker managed to install
 stay active until replaced, so push the re-signed policy at once.</li>
 </ul>
 <h3 id="update-signing"><a class="header" href="#update-signing">update-signing</a></h3>
-<p>Signs release metadata. Held in the release pipeline, not on the server (#226).</p>
+<p>Signs release metadata: the update manifests (<code>palisade-update-v1</code> domain,
+<a href="../releasing.html#update-manifest">releasing.md</a>). Held in the release pipeline as
+<code>PALISADE_UPDATE_SIGNING_KEY</code> in the <code>release-signing</code> environment, not on the server (#226).</p>
 <ul>
 <li><strong>Containment:</strong> stop releases. Rotate the key under the update metadata's own root (#226) and
 update the update-root pointer in the next trust set.</li>

@@ -37,7 +37,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-6919ab28.js";
+            window.path_to_searchindex_js = "searchindex-8d4a0974.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-46f65d55.js"></script>
@@ -5482,6 +5482,7 @@ Usage: pal &lt;COMMAND&gt;
 
 Commands:
   fileid  Inspect file identities: hashes, signatures, version information and the masquerade assessment
+  update  Sign and verify the signed update manifest of a release
   help    Print this message or the help of the given subcommand(s)
 
 Options:
@@ -7360,13 +7361,13 @@ names for its identity backend, #29); the CLI may, for local diagnostics.</li>
 <p><code>mapping</code>: translates decoded OS log records into canonical events. The mapping tables are data, in <a href="https://github.com/jusso-dev/palisade/tree/main/crates/palisade-proto/mappings"><code>mappings/</code></a>: the OS code integrity log, the OS legacy rule-collection logs, the OS Security log (process creation, logon, failed logon, group membership changes, audit policy changes, log cleared) and the PowerShell logs (script block logging and the constrained-language audit event). <code>third_party_generic.yaml</code> documents a neutral column layout for importing historic events from another product, loaded with <code>MappingSet::third_party("generic")</code>. Loading a file checks that every target is a real, writable canonical field that exists in the file's schema version, that value tables only produce values the target can hold, and that each entry can fill its type's required field sets and the ISM-0585 fields. Envelope fields owned by the agent (<code>seq</code>, <code>prev_hash</code>, <code>event_id</code>, <code>tenant_id</code>, <code>host</code>, the clock fields) cannot be mapped, so a log record can never set them.</p>
 </li>
 <li>
-<p><code>pki</code>: the PKI types that both the agent and the server need (#224). <code>key</code> has key IDs (<code>kid</code>: the first 16 bytes of the SHA-256 of the DER <code>SubjectPublicKeyInfo</code>), the nine key purposes, algorithms, back ends, the lifecycle (<code>pending</code>, <code>active</code>, <code>retiring</code>, <code>retired</code>, <code>compromised</code>, with only the legal transitions allowed) and the device-certificate binding to serial <strong>and</strong> key fingerprint. <code>trust_set</code> has the signed trust-set manifest, its canonical binary encoding and the agent acceptance rule (<code>TrustAnchor::accept</code>). <code>signer</code> has the <code>Signer</code> interface and <code>SoftwareSigner</code>, an in-memory back end. <code>time</code> has validity windows with a clock-skew tolerance (5 minutes by default) and an injectable clock. <code>issue</code> (feature <code>issuance</code>) issues the X.509 hierarchy: a self-signed root, cross-signed roots for root rotation, issuing CAs, device certificates (<code>clientAuth</code> only, with device and tenant URNs, at most 90 days), relay and server certificates, and revocation lists, all ECDSA P-384 with SHA-384 and signed through <code>Signer::sign_x509</code>, which only <code>root-ca</code> and <code>issuing-ca</code> keys may use. <code>lifecycle</code> has the renewal schedule (2/3 of the lifetime, up to 10% earlier at random, exponential back-off to 6 hours, an alert when renewal fails with under 7 days left), the expiry alert thresholds (30, 14, 5 and 1 days by default), rotation plans with enforced overlap (server TLS staged 14 days ahead, issuing CA overlap of the longest certificate plus grace, unlock-token keys kept for the longest token) and trust-version adoption counting. <code>unlock</code> has break-glass unlock tokens (#222): a canonical binary payload (device, tenant, operations, <code>nbf</code>/<code>exp</code> of at most 30 days, a 128-bit nonce, issuer, reason, optional ticket, single-use flag), signed by an <code>unlock-token</code> key, rendered in grouped Crockford base32, and verified offline against the device's trust set at trusted time (single-use is enforced by the agent's nonce store). Every signature covers a domain-separation prefix (<code>palisade-trustset-v1</code>, <code>palisade-policy-v1</code>, <code>palisade-unlock-v1</code>). Only the private <code>pki::crypto</code> module calls <code>ring</code> (ADR 0008). The module docs specify the wire format and the acceptance rule in full.</p>
+<p><code>pki</code>: the PKI types that both the agent and the server need (#224). <code>key</code> has key IDs (<code>kid</code>: the first 16 bytes of the SHA-256 of the DER <code>SubjectPublicKeyInfo</code>), the nine key purposes, algorithms, back ends, the lifecycle (<code>pending</code>, <code>active</code>, <code>retiring</code>, <code>retired</code>, <code>compromised</code>, with only the legal transitions allowed) and the device-certificate binding to serial <strong>and</strong> key fingerprint. <code>trust_set</code> has the signed trust-set manifest, its canonical binary encoding and the agent acceptance rule (<code>TrustAnchor::accept</code>). <code>signer</code> has the <code>Signer</code> interface and <code>SoftwareSigner</code>, an in-memory back end. <code>time</code> has validity windows with a clock-skew tolerance (5 minutes by default) and an injectable clock. <code>issue</code> (feature <code>issuance</code>) issues the X.509 hierarchy: a self-signed root, cross-signed roots for root rotation, issuing CAs, device certificates (<code>clientAuth</code> only, with device and tenant URNs, at most 90 days), relay and server certificates, and revocation lists, all ECDSA P-384 with SHA-384 and signed through <code>Signer::sign_x509</code>, which only <code>root-ca</code> and <code>issuing-ca</code> keys may use. <code>lifecycle</code> has the renewal schedule (2/3 of the lifetime, up to 10% earlier at random, exponential back-off to 6 hours, an alert when renewal fails with under 7 days left), the expiry alert thresholds (30, 14, 5 and 1 days by default), rotation plans with enforced overlap (server TLS staged 14 days ahead, issuing CA overlap of the longest certificate plus grace, unlock-token keys kept for the longest token) and trust-version adoption counting. <code>unlock</code> has break-glass unlock tokens (#222): a canonical binary payload (device, tenant, operations, <code>nbf</code>/<code>exp</code> of at most 30 days, a 128-bit nonce, issuer, reason, optional ticket, single-use flag), signed by an <code>unlock-token</code> key, rendered in grouped Crockford base32, and verified offline against the device's trust set at trusted time (single-use is enforced by the agent's nonce store). Every signature covers a domain-separation prefix (<code>palisade-trustset-v1</code>, <code>palisade-policy-v1</code>, <code>palisade-unlock-v1</code>, <code>palisade-update-v1</code>). Only the private <code>pki::crypto</code> module calls <code>ring</code> (ADR 0008). The module docs specify the wire format and the acceptance rule in full.</p>
 </li>
 <li>
 <p><code>comms</code>: the agent-server messages (<a href="https://github.com/jusso-dev/palisade/issues/223">#223</a>, <a href="https://github.com/jusso-dev/palisade/issues/62">#62</a>), as JSON with bounded fields and no unknown fields. <code>EnrolRequest</code> carries the exact payload bytes the device key signed under the <code>palisade-enrol-v1</code> prefix, so the server checks the proof of possession over what it received before acting on anything in it. The payload has the registration code, the device key, how it is protected, a nonce, its creation time and the device facts. <code>EnrolResponse</code> returns the device certificate chain, the device, tenant and group IDs and the signed trust set. <code>CheckIn</code> and <code>CheckInResponse</code> carry the versions, health and server time. <code>comms::ingest</code> is event upload: a batch of up to 1,000 canonical events, written from the agent's stored canonical JSON without re-encoding, read by the server item by item, and an <code>EventAck</code> naming the highest sequence number handled and any events rejected. <code>comms::health</code> is the health model a check-in may carry in <code>detail</code> (#67): the agent state, a coarse protection status, degraded reasons and one bounded row per subsystem; <code>HealthDetail::summary</code> derives the coarse <code>health</code> from it. <code>comms::code</code> generates registration codes (12 to 24 characters from a 30-character alphabet without confusable characters, from the OS secure random source), normalises typed ones, and hashes them for storage with HMAC-SHA-256 under a server pepper. <code>comms::proxy</code> writes <code>CONNECT</code> requests and parses proxy replies strictly. <code>comms::repo</code> is the file repository (<a href="https://github.com/jusso-dev/palisade/issues/64">#64</a>): known-hash negotiation, identity uploads that carry the content-derived <code>fileid.v1</code> record apart from the device's observation (the content refuses the per-device members), the commands a check-in reply carries, and resumable file chunks. <code>pki::leaf_key</code> is the software device key: P-384, signing only enrolment proofs and TLS handshakes, with its PKCS#8 document handed to the caller once (wiped on drop) to protect at rest until the TPM-backed key of <a href="https://github.com/jusso-dev/palisade/issues/220">#220</a> replaces it.</p>
 </li>
 <li>
-<p><code>update</code>: agent self-update metadata (<a href="https://github.com/jusso-dev/palisade/issues/66">#66</a>, <a href="https://github.com/jusso-dev/palisade/issues/226">#226</a>). <code>UpdateRoot</code> lists the <code>update-signing</code> keys and how many must sign, and opens only if its bytes hash to the trust set's update-root pointer, so the server can serve it but not choose it. <code>SignedManifest</code> carries the exact manifest JSON and its signatures over the new <code>palisade-update-v1</code> domain; <code>verify</code> needs the root's threshold of distinct valid signatures, treats a bad signature from a listed key as tampering, and checks the <code>issued_at</code>/<code>expires_at</code> window. <code>decide</code> refuses another version than offered, another architecture, a downgrade without an authorised token, and a running version below <code>min_from_version</code>. <code>in_rollout</code> gives each device a stable percentage bucket per rollout. The update-root format is provisional until #226.</p>
+<p><code>update</code>: agent self-update metadata (<a href="https://github.com/jusso-dev/palisade/issues/66">#66</a>, <a href="https://github.com/jusso-dev/palisade/issues/226">#226</a>). <code>UpdateRoot</code> lists the <code>update-signing</code> keys and how many must sign, and opens only if its bytes hash to the trust set's update-root pointer, so the server can serve it but not choose it. <code>SignedManifest</code> carries the exact manifest JSON and its signatures over the new <code>palisade-update-v1</code> domain; <code>verify</code> needs the root's threshold of distinct valid signatures, treats a bad signature from a listed key as tampering, checks the <code>issued_at</code>/<code>expires_at</code> window, and refuses a manifest older than the last one accepted or a different one at its <code>manifest_version</code> (<code>Accepted</code>). <code>SignedManifest::decode</code> refuses an envelope over 64 KiB before parsing. <code>UpdateManifest::check_package</code> checks a package's size, SHA-256 and SHA-512. <code>pal update</code> (palisade-cli) signs and checks these manifests in the release workflow. <code>decide</code> refuses another version than offered, another architecture, a downgrade without an authorised token, and a running version below <code>min_from_version</code>. <code>in_rollout</code> gives each device a stable percentage bucket per rollout. The update-root format is provisional until #226.</p>
 </li>
 <li>
 <p><code>policy_bundle</code>: the pure decision logic for policy bundle integrity (part of <a href="https://github.com/jusso-dev/palisade/issues/225">#225</a>). The decisions see only the bundle's tenant, target, <code>policy_version</code> and SHA-256. <code>envelope</code> has the signed bundle envelope (<a href="https://github.com/jusso-dev/palisade/issues/325">#325</a>): its canonical binary encoding, <code>Envelope::sign_bundle</code> and <code>sign_delta</code> for the server, <code>verify</code>, which runs the #225 check order against the agent's trust set and produces the <code>Examined</code> the decisions take, and <code>rebuild</code>, which turns a delta envelope into the full bundle's envelope so only full bundles are ever verified. <code>record</code> has the anti-rollback record (floor and one-step fallback, per ADR 0007 as proposed in #234). Each copy is sealed with HMAC-SHA-256 and bound to its target, and the copies are compared under the copy-mismatch rule. <code>SignatureMode</code> and <code>EffectiveMode</code> have the <code>audit</code>/<code>warn</code>/<code>enforce</code> gate. <code>select::startup</code> picks <code>active</code>, then <code>previous</code>, then the emergency policy, then first-install audit, as ADR 0018's failure table (revising ADR 0012) lays out. <code>select::pending</code> decides activation and the record writes around the rename. <code>stale</code> reports staleness without changing what runs. Each rejection maps to exactly one event type. No storage, no OS calls, and <code>now</code> is a parameter.</p>
@@ -8029,7 +8030,8 @@ the console events above on Windows.</p>
 <h1 id="palisade-cli"><a class="header" href="#palisade-cli">palisade-cli</a></h1>
 <p>The <code>pal</code> command-line tool for policy-as-code and administration.</p>
 <p><strong>Status:</strong> early. <code>pal fileid</code> (alias <code>pal file</code>) inspects file identities
-(<a href="https://github.com/jusso-dev/palisade/issues/55">#55</a>). The policy-as-code
+(<a href="https://github.com/jusso-dev/palisade/issues/55">#55</a>), and <code>pal update</code> signs and checks update
+manifests (<a href="https://github.com/jusso-dev/palisade/issues/226">#226</a>). The policy-as-code
 and administration commands are tracked in
 <a href="https://github.com/jusso-dev/palisade/issues/15">#15</a>.</p>
 <h2 id="commands-1"><a class="header" href="#commands-1">Commands</a></h2>
@@ -8039,7 +8041,21 @@ pal fileid hash    &lt;path&gt; --alg sha256,authenticode-sha256,page-sha256,...
 pal fileid certs   &lt;path|dir|catalog&gt; [--which all|leaf|root | --leaf | --root] --out &lt;dir&gt; [--pem]
 pal fileid compare &lt;a&gt; &lt;b&gt; [--json] [--anchor &lt;cert&gt;]...
 pal fileid explain &lt;path&gt; [--json] [--anchor &lt;cert&gt;]...
+pal update keygen  --private &lt;file&gt; --public &lt;file.pem&gt;
+pal update sign    &lt;dir&gt; --version &lt;v&gt; --manifest-version &lt;n&gt; [--expires-days 7]
+                         [--channel stable|lts|preview] [--min-from-version &lt;v&gt;]
+                         [--requires-reboot] [--release-notes-url &lt;https url&gt;]
+pal update verify  &lt;manifest.json&gt;... --key &lt;update-signing.pem&gt;... [--threshold N] [--require-all]
 </code></pre>
+<p><code>pal update</code> writes, signs and checks the signed update manifests of a release, one per
+architecture (<code>palisade-&lt;version&gt;-&lt;x64|arm64&gt;-update.json</code>), in the
+<code>palisade_proto::update::SignedManifest</code> format the agent's self-update reads
+(<a href="https://github.com/jusso-dev/palisade/issues/226">#226</a>,
+<a href="https://github.com/jusso-dev/palisade/issues/66">#66</a>; <code>docs/releasing.md#update-manifest</code>).
+<code>sign</code> reads the key only from the <code>PALISADE_UPDATE_SIGNING_KEY</code> environment variable (base64
+PKCS#8, P-384), never from a file or the command line. <code>verify</code> treats the <code>--key</code> files as the
+update root (<code>--threshold</code> of them must sign) and exits non-zero on a bad or missing signature,
+an expired manifest, or a package whose length, SHA-256 or SHA-512 differs.</p>
 <ul>
 <li><code>inspect</code> prints the full <code>palisade_fileid::identity::FileIdentity</code>
 record (schema <code>fileid.v1</code>): one line per attribute by default, pretty
@@ -13079,7 +13095,7 @@ enforcing (<a href="#0012-fail-open-versus-fail-closed-defaults">ADR 0012</a>); 
 <tr><td>T-db-07</td><td>Monthly partitions, retention jobs that drop partitions, capacity alerts.</td><td>#127, #228, #138</td><td>TEST-retention (#228)</td></tr>
 <tr><td>T-db-08</td><td>The runtime role owns nothing and is <code>NOSUPERUSER NOBYPASSRLS</code>, as is every role it can reach through membership; <code>serve</code> refuses to start and readiness reports <code>database_role_unsafe</code> otherwise. Migrations use a separate owner role and secret, and refuse to run as the wrong role.</td><td>#127, #227</td><td>TEST: <code>palisade-server</code> <code>the_runtime_role_cannot_disable_or_bypass_row_level_security</code>, <code>an_unsafe_runtime_role_is_reported</code>, <code>role_checks_follow_membership_and_function_ownership</code>, <code>migrations_refuse_the_wrong_role_without_changing_anything</code>; CI: <code>cargo nextest run -p palisade-server --test postgres --locked --profile ci</code> (<code>postgres</code> job)</td></tr>
 <tr><td>T-signer-01</td><td>Hardware or KMS back ends, dual control before high-impact bundles are signed, signing volume and kid monitoring, every signature audited.</td><td>#224, #142, #229</td><td>RT-signer-01</td></tr>
-<tr><td>T-signer-02</td><td>Domain-separation prefix in every signed structure (<code>palisade-trustset-v1</code>, <code>palisade-policy-v1</code>, <code>palisade-unlock-v1</code>), and separate keys per purpose that the signer enforces (ADR 0008).</td><td>#225, #222</td><td>TEST: <code>palisade-proto</code> <code>pki::tests::domain_prefixes_are_distinct_and_nul_terminated</code>, <code>pki::tests::independent_signatures_verify_and_only_in_their_domain</code>, <code>pki::tests::a_signature_from_another_domain_does_not_count</code>, <code>pki::tests::signer_refuses_cross_purpose_signing</code>; TEST-domain-separation (#225)</td></tr>
+<tr><td>T-signer-02</td><td>Domain-separation prefix in every signed structure (<code>palisade-trustset-v1</code>, <code>palisade-policy-v1</code>, <code>palisade-unlock-v1</code>, <code>palisade-update-v1</code>), and separate keys per purpose that the signer enforces (ADR 0008).</td><td>#225, #222</td><td>TEST: <code>palisade-proto</code> <code>pki::tests::domain_prefixes_are_distinct_and_nul_terminated</code>, <code>pki::tests::independent_signatures_verify_and_only_in_their_domain</code>, <code>pki::tests::a_signature_from_another_domain_does_not_count</code>, <code>pki::tests::signer_refuses_cross_purpose_signing</code>; TEST-domain-separation (#225)</td></tr>
 <tr><td>T-signer-03</td><td>Each signing is audited with kid and digest; agents report applied bundle kid and hash at check-in.</td><td>#224</td><td>TEST-audit-chain (#229)</td></tr>
 <tr><td>T-signer-04</td><td>PKCS#11 or KMS keys that cannot be exported; file keys are encrypted PKCS#8 with a passphrase from a secret source.</td><td>#224, #227</td><td>RT-signer-02</td></tr>
 <tr><td>T-signer-05</td><td>Endpoints keep enforcing their current policy (ADR 0012); health checks and high-availability guidance.</td><td>#138</td><td>TEST-ha (#138)</td></tr>
@@ -13469,7 +13485,9 @@ bad signature never relaxes a decision). Bundles the attacker managed to install
 stay active until replaced, so push the re-signed policy at once.</li>
 </ul>
 <h3 id="update-signing"><a class="header" href="#update-signing">update-signing</a></h3>
-<p>Signs release metadata. Held in the release pipeline, not on the server (#226).</p>
+<p>Signs release metadata: the update manifests (<code>palisade-update-v1</code> domain,
+<a href="#update-manifest">releasing.md</a>). Held in the release pipeline as
+<code>PALISADE_UPDATE_SIGNING_KEY</code> in the <code>release-signing</code> environment, not on the server (#226).</p>
 <ul>
 <li><strong>Containment:</strong> stop releases. Rotate the key under the update metadata's own root (#226) and
 update the update-root pointer in the next trust set.</li>
@@ -15819,9 +15837,9 @@ published only after <code>verify</code> passes.</p>
 <tr><td><code>check-tag</code></td><td>ubuntu-latest</td><td>none</td><td>Checks the tag (above) and that <code>CHANGELOG.md</code> has its section, fails unless signing is configured, creates the draft</td></tr>
 <tr><td><code>build</code></td><td>windows-latest (x64), windows-11-arm (ARM64)</td><td>none</td><td><code>cargo xtask dist --locked</code> release builds, natively; uploads the unsigned executables, the symbols archive and the size report, warning about binaries more than 10% larger than in the previous release</td></tr>
 <tr><td><code>server</code></td><td>ubuntu-latest</td><td>none</td><td>The Linux server binary</td></tr>
-<tr><td><code>sign</code></td><td>windows-latest</td><td><code>release-signing</code> environment</td><td>After a reviewer approves: signs every executable, builds each architecture's package from the <strong>signed</strong> executables (<code>dist --from</code>, which first checks they are this version's), signs each package, writes <code>SHA256SUMS</code> over the final files and signs it; replaces the unsigned files in the draft</td></tr>
-<tr><td><code>verify</code></td><td>windows-latest (x64), windows-11-arm (ARM64)</td><td>none</td><td>Checks <code>SHA256SUMS</code>, then each architecture's package, on its own architecture's runner, and every executable <strong>inside</strong> it (unpacked with an administrative install) with the OS signing tool's default policy, every signature, SHA-256, and an RFC 3161 timestamp. Any unsigned, invalid or untimestamped file fails the release</td></tr>
-<tr><td><code>provenance</code></td><td>ubuntu-latest</td><td>none</td><td>The hook for the SBOM, build provenance and signed update manifest (#18, #226); see <a href="#provenance">Provenance</a></td></tr>
+<tr><td><code>sign</code></td><td>windows-latest</td><td><code>release-signing</code> environment</td><td>After a reviewer approves: signs every executable, builds each architecture's package from the <strong>signed</strong> executables (<code>dist --from</code>, which first checks they are this version's), signs each package, signs the <a href="#update-manifest">update manifests</a>, writes <code>SHA256SUMS</code> over the final files and signs it; replaces the unsigned files in the draft</td></tr>
+<tr><td><code>verify</code></td><td>windows-latest (x64), windows-11-arm (ARM64)</td><td>none</td><td>Checks <code>SHA256SUMS</code>, then each architecture's package, on its own architecture's runner, and every executable <strong>inside</strong> it (unpacked with an administrative install) with the OS signing tool's default policy, every signature, SHA-256, and an RFC 3161 timestamp, and the architecture's <a href="#update-manifest">update manifest</a> and the package it names. Any unsigned, invalid or untimestamped file fails the release</td></tr>
+<tr><td><code>provenance</code></td><td>ubuntu-latest</td><td>none</td><td>Checks the SBOMs and attests build provenance and the SBOMs (#18, #226); see <a href="#provenance">Provenance</a></td></tr>
 <tr><td><code>publish</code></td><td>ubuntu-latest</td><td>none</td><td>The <code>CHANGELOG.md</code> section as release notes, the pre-release flag for <code>-alpha</code>, <code>-beta</code> and <code>-rc</code>, and publishes the draft</td></tr>
 </tbody>
 </table>
@@ -15842,6 +15860,8 @@ executables inside;</li>
 comparison;</li>
 <li><code>palisade-&lt;version&gt;-x64.cdx.json</code>, <code>palisade-&lt;version&gt;-arm64.cdx.json</code> and
 <code>palisade-server-&lt;version&gt;-linux-x64.cdx.json</code>, the <a href="#sbom">SBOMs</a>;</li>
+<li><code>palisade-&lt;version&gt;-x64-update.json</code> and <code>palisade-&lt;version&gt;-arm64-update.json</code>, the signed
+<a href="#update-manifest">update manifests</a>, for release versions once their key is set up;</li>
 <li><code>SHA256SUMS</code> and <code>SHA256SUMS.sig</code>, covering every file above.</li>
 </ul>
 <p>Every file also has a <a href="#build-provenance">build provenance attestation</a> on GitHub.</p>
@@ -15927,6 +15947,7 @@ gh api -X POST repos/jusso-dev/palisade/environments/release-signing/deployment-
 <tr><td><code>PALISADE_SIGN_PFX_PASSWORD</code></td><td><code>pfx</code></td><td>Its password</td></tr>
 <tr><td><code>PALISADE_SIGN_COMMAND</code></td><td><code>cloud-hsm</code></td><td>The client command that signs one file in place, with <code>{file}</code> where the path goes, for example <code>remote-sign --profile palisade --digest sha256 --timestamp {file}</code>. It is split on spaces and run without a shell. The client reads its own credentials from further environment secrets, which the maintainer adds to the <code>sign</code> job's <code>env</code></td></tr>
 <tr><td><code>RELEASE_CHECKSUM_KEY</code></td><td>all</td><td>The Ed25519 SSH private key that signs <code>SHA256SUMS</code> (<a href="#checksum-signing-key">below</a>)</td></tr>
+<tr><td><code>PALISADE_UPDATE_SIGNING_KEY</code></td><td>all</td><td>The base64 PKCS#8 P-384 <code>update-signing</code> key that signs the <a href="#update-manifest">update manifests</a></td></tr>
 </tbody>
 </table>
 </div>
@@ -15969,6 +15990,8 @@ creation); the release workflow does that against the committed keys (below).</p
 <li><code>packaging/sign/allowed_tag_signers</code>: one line per SSH key that may sign tags,
 <code>&lt;email&gt; namespaces="git" &lt;public key&gt;</code> (<code>git config gpg.ssh.allowedSignersFile</code> format); or
 <code>packaging/sign/tag-signers.asc</code>: the armoured public GPG keys that may sign tags.</li>
+<li><code>packaging/sign/update-signing.pem</code>: the public half of <code>PALISADE_UPDATE_SIGNING_KEY</code>
+(<a href="#update-manifest">Update manifest</a>). Releases sign update manifests once it is there.</li>
 <li><code>packaging/sign/release-checksum.pub</code>: the public half of <code>RELEASE_CHECKSUM_KEY</code>
 (<a href="#checksum-signing-key">below</a>). <code>verify</code> checks <code>SHA256SUMS.sig</code> against it and fails if
 it is missing.</li>
@@ -16022,6 +16045,48 @@ ssh-keygen -Y verify -f allowed_signers -I palisade-release -n palisade-release 
 </code></pre>
 <p>Install it only if the last line prints. <code>release-checksum.pub</code> is
 <code>packaging/sign/release-checksum.pub</code> in the repository, once the maintainer has committed it.</p>
+<h3 id="update-manifest"><a class="header" href="#update-manifest">Update manifest</a></h3>
+<p>Each release version (not <code>-alpha</code>, <code>-beta</code> or <code>-rc</code>: the agent updates only to releases)
+carries <code>palisade-&lt;version&gt;-x64-update.json</code> and <code>palisade-&lt;version&gt;-arm64-update.json</code>. These
+are the signed manifests the agent's self-update (#66) checks before it installs anything, in
+the one format <code>palisade_proto::update</code> defines (<code>SignedManifest</code> around an <code>UpdateManifest</code>).
+Each names its package by version and architecture, with its exact size, SHA-256 and SHA-512,
+the channel (<code>stable</code> unless <code>--channel</code> says otherwise), <code>min_from_version</code>, whether a
+restart is needed, the release notes URL, the issue and expiry times (7 days), and a
+<code>manifest_version</code>. The <code>manifest_version</code> is the signing time in seconds, so it rises with
+every signing, re-runs included.</p>
+<p>The manifests are signed with an <code>update-signing</code> key (ECDSA P-384, ADR 0008) in the
+<code>palisade-update-v1</code> domain. Only the release pipeline holds that key; the server never does
+(threat model AC-08). The <code>sign</code> job writes and signs them after the packages are signed and
+before <code>SHA256SUMS</code> is written, so the checksum signature and the build provenance cover them
+too. <code>verify</code> then checks each architecture's manifest and the package it names.</p>
+<p>The agent accepts a manifest only when (<code>SignedManifest::verify</code>, in this order): the
+envelope is at most 64 KiB and parses strictly (unknown or duplicate fields refused); a
+threshold of the update root's keys signed it, and no listed key's signature is bad; the
+payload parses strictly; it is inside its <code>issued_at</code>/<code>expires_at</code> window (freeze protection);
+and its <code>manifest_version</code> is not below the last one the agent accepted, nor the same version
+with different bytes (rollback and replay protection). It then installs only a package whose
+size, SHA-256 and SHA-512 all match (<code>UpdateManifest::check_package</code>). The update root, the
+key list and threshold, is named by the trust set's update-root pointer; until a trust set
+carries one, agents install nothing.</p>
+<p><strong>One-time setup.</strong> Until it is done, releases ship without update manifests and the <code>sign</code>
+job warns. After it is done, a missing key fails the release.</p>
+<pre><code class="language-sh">cargo run -p palisade-cli -- update keygen --private update-signing.b64 --public update-signing.pem
+# Secret: the contents of update-signing.b64, as PALISADE_UPDATE_SIGNING_KEY in the
+#         release-signing environment (never a repository secret). Keep an offline backup;
+#         delete the file.
+# Public key: commit update-signing.pem as packaging/sign/update-signing.pem.
+</code></pre>
+<p>A P-384 PKCS#8 key from another tool works too: <code>openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-384 -outform DER | base64</code>.</p>
+<p>To check a download, with the committed public key:</p>
+<pre><code class="language-sh">pal update verify palisade-0.2.0-x64-update.json --key update-signing.pem
+</code></pre>
+<p>This checks the signature and expiry, and the package the manifest names if it is in the same
+folder. Add <code>--require-all</code> to fail if the package is missing. With several <code>--key</code> files,
+<code>--threshold</code> sets how many must have signed.</p>
+<p>The full TUF-style chain (offline root with a 2-of-3 threshold, targets, snapshot and a
+scheduled timestamp role), root rotation, publishing the update root and its pointer in trust
+sets, and pinning the Authenticode publisher in the agent are later #226 work.</p>
 <h2 id="release-checklist"><a class="header" href="#release-checklist">Release checklist</a></h2>
 <h3 id="pre-flight"><a class="header" href="#pre-flight">Pre-flight</a></h3>
 <ol>
@@ -16149,7 +16214,7 @@ download the bundle once with <code>gh attestation download</code> and pass <cod
 Authenticode signature. <code>pal verify</code>, which will run all of them, is later work in #226.</p>
 <h2 id="not-covered-here-1"><a class="header" href="#not-covered-here-1">Not covered here</a></h2>
 <ul>
-<li>The signed update metadata the agent checks, <code>pal verify</code>, publisher pinning in the agent,
+<li>The full TUF role chain for update metadata, <code>pal verify</code>, publisher pinning in the agent,
 and a nightly re-check of the last release's attestations: #226.</li>
 <li>Signing the server's container image: #18.</li>
 <li>Installing a release on clean VMs as part of the release: #26.</li>

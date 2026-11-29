@@ -36,7 +36,7 @@
             const path_to_root = "../../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../../searchindex-6919ab28.js";
+            window.path_to_searchindex_js = "../../searchindex-8d4a0974.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../../toc-46f65d55.js"></script>
@@ -2124,7 +2124,7 @@ enforcing (<a href="../adr/0012-fail-open-vs-fail-closed-defaults.html">ADR 0012
 <tr><td>T-db-07</td><td>Monthly partitions, retention jobs that drop partitions, capacity alerts.</td><td>#127, #228, #138</td><td>TEST-retention (#228)</td></tr>
 <tr><td>T-db-08</td><td>The runtime role owns nothing and is <code>NOSUPERUSER NOBYPASSRLS</code>, as is every role it can reach through membership; <code>serve</code> refuses to start and readiness reports <code>database_role_unsafe</code> otherwise. Migrations use a separate owner role and secret, and refuse to run as the wrong role.</td><td>#127, #227</td><td>TEST: <code>palisade-server</code> <code>the_runtime_role_cannot_disable_or_bypass_row_level_security</code>, <code>an_unsafe_runtime_role_is_reported</code>, <code>role_checks_follow_membership_and_function_ownership</code>, <code>migrations_refuse_the_wrong_role_without_changing_anything</code>; CI: <code>cargo nextest run -p palisade-server --test postgres --locked --profile ci</code> (<code>postgres</code> job)</td></tr>
 <tr><td>T-signer-01</td><td>Hardware or KMS back ends, dual control before high-impact bundles are signed, signing volume and kid monitoring, every signature audited.</td><td>#224, #142, #229</td><td>RT-signer-01</td></tr>
-<tr><td>T-signer-02</td><td>Domain-separation prefix in every signed structure (<code>palisade-trustset-v1</code>, <code>palisade-policy-v1</code>, <code>palisade-unlock-v1</code>), and separate keys per purpose that the signer enforces (ADR 0008).</td><td>#225, #222</td><td>TEST: <code>palisade-proto</code> <code>pki::tests::domain_prefixes_are_distinct_and_nul_terminated</code>, <code>pki::tests::independent_signatures_verify_and_only_in_their_domain</code>, <code>pki::tests::a_signature_from_another_domain_does_not_count</code>, <code>pki::tests::signer_refuses_cross_purpose_signing</code>; TEST-domain-separation (#225)</td></tr>
+<tr><td>T-signer-02</td><td>Domain-separation prefix in every signed structure (<code>palisade-trustset-v1</code>, <code>palisade-policy-v1</code>, <code>palisade-unlock-v1</code>, <code>palisade-update-v1</code>), and separate keys per purpose that the signer enforces (ADR 0008).</td><td>#225, #222</td><td>TEST: <code>palisade-proto</code> <code>pki::tests::domain_prefixes_are_distinct_and_nul_terminated</code>, <code>pki::tests::independent_signatures_verify_and_only_in_their_domain</code>, <code>pki::tests::a_signature_from_another_domain_does_not_count</code>, <code>pki::tests::signer_refuses_cross_purpose_signing</code>; TEST-domain-separation (#225)</td></tr>
 <tr><td>T-signer-03</td><td>Each signing is audited with kid and digest; agents report applied bundle kid and hash at check-in.</td><td>#224</td><td>TEST-audit-chain (#229)</td></tr>
 <tr><td>T-signer-04</td><td>PKCS#11 or KMS keys that cannot be exported; file keys are encrypted PKCS#8 with a passphrase from a secret source.</td><td>#224, #227</td><td>RT-signer-02</td></tr>
 <tr><td>T-signer-05</td><td>Endpoints keep enforcing their current policy (ADR 0012); health checks and high-availability guidance.</td><td>#138</td><td>TEST-ha (#138)</td></tr>

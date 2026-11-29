@@ -36,7 +36,7 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-6919ab28.js";
+            window.path_to_searchindex_js = "../searchindex-8d4a0974.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-46f65d55.js"></script>
@@ -221,9 +221,9 @@ published only after <code>verify</code> passes.</p>
 <tr><td><code>check-tag</code></td><td>ubuntu-latest</td><td>none</td><td>Checks the tag (above) and that <code>CHANGELOG.md</code> has its section, fails unless signing is configured, creates the draft</td></tr>
 <tr><td><code>build</code></td><td>windows-latest (x64), windows-11-arm (ARM64)</td><td>none</td><td><code>cargo xtask dist --locked</code> release builds, natively; uploads the unsigned executables, the symbols archive and the size report, warning about binaries more than 10% larger than in the previous release</td></tr>
 <tr><td><code>server</code></td><td>ubuntu-latest</td><td>none</td><td>The Linux server binary</td></tr>
-<tr><td><code>sign</code></td><td>windows-latest</td><td><code>release-signing</code> environment</td><td>After a reviewer approves: signs every executable, builds each architecture's package from the <strong>signed</strong> executables (<code>dist --from</code>, which first checks they are this version's), signs each package, writes <code>SHA256SUMS</code> over the final files and signs it; replaces the unsigned files in the draft</td></tr>
-<tr><td><code>verify</code></td><td>windows-latest (x64), windows-11-arm (ARM64)</td><td>none</td><td>Checks <code>SHA256SUMS</code>, then each architecture's package, on its own architecture's runner, and every executable <strong>inside</strong> it (unpacked with an administrative install) with the OS signing tool's default policy, every signature, SHA-256, and an RFC 3161 timestamp. Any unsigned, invalid or untimestamped file fails the release</td></tr>
-<tr><td><code>provenance</code></td><td>ubuntu-latest</td><td>none</td><td>The hook for the SBOM, build provenance and signed update manifest (#18, #226); see <a href="#provenance">Provenance</a></td></tr>
+<tr><td><code>sign</code></td><td>windows-latest</td><td><code>release-signing</code> environment</td><td>After a reviewer approves: signs every executable, builds each architecture's package from the <strong>signed</strong> executables (<code>dist --from</code>, which first checks they are this version's), signs each package, signs the <a href="#update-manifest">update manifests</a>, writes <code>SHA256SUMS</code> over the final files and signs it; replaces the unsigned files in the draft</td></tr>
+<tr><td><code>verify</code></td><td>windows-latest (x64), windows-11-arm (ARM64)</td><td>none</td><td>Checks <code>SHA256SUMS</code>, then each architecture's package, on its own architecture's runner, and every executable <strong>inside</strong> it (unpacked with an administrative install) with the OS signing tool's default policy, every signature, SHA-256, and an RFC 3161 timestamp, and the architecture's <a href="#update-manifest">update manifest</a> and the package it names. Any unsigned, invalid or untimestamped file fails the release</td></tr>
+<tr><td><code>provenance</code></td><td>ubuntu-latest</td><td>none</td><td>Checks the SBOMs and attests build provenance and the SBOMs (#18, #226); see <a href="#provenance">Provenance</a></td></tr>
 <tr><td><code>publish</code></td><td>ubuntu-latest</td><td>none</td><td>The <code>CHANGELOG.md</code> section as release notes, the pre-release flag for <code>-alpha</code>, <code>-beta</code> and <code>-rc</code>, and publishes the draft</td></tr>
 </tbody>
 </table>
@@ -244,6 +244,8 @@ executables inside;</li>
 comparison;</li>
 <li><code>palisade-&lt;version&gt;-x64.cdx.json</code>, <code>palisade-&lt;version&gt;-arm64.cdx.json</code> and
 <code>palisade-server-&lt;version&gt;-linux-x64.cdx.json</code>, the <a href="#sbom">SBOMs</a>;</li>
+<li><code>palisade-&lt;version&gt;-x64-update.json</code> and <code>palisade-&lt;version&gt;-arm64-update.json</code>, the signed
+<a href="#update-manifest">update manifests</a>, for release versions once their key is set up;</li>
 <li><code>SHA256SUMS</code> and <code>SHA256SUMS.sig</code>, covering every file above.</li>
 </ul>
 <p>Every file also has a <a href="#build-provenance">build provenance attestation</a> on GitHub.</p>
@@ -329,6 +331,7 @@ gh api -X POST repos/jusso-dev/palisade/environments/release-signing/deployment-
 <tr><td><code>PALISADE_SIGN_PFX_PASSWORD</code></td><td><code>pfx</code></td><td>Its password</td></tr>
 <tr><td><code>PALISADE_SIGN_COMMAND</code></td><td><code>cloud-hsm</code></td><td>The client command that signs one file in place, with <code>{file}</code> where the path goes, for example <code>remote-sign --profile palisade --digest sha256 --timestamp {file}</code>. It is split on spaces and run without a shell. The client reads its own credentials from further environment secrets, which the maintainer adds to the <code>sign</code> job's <code>env</code></td></tr>
 <tr><td><code>RELEASE_CHECKSUM_KEY</code></td><td>all</td><td>The Ed25519 SSH private key that signs <code>SHA256SUMS</code> (<a href="#checksum-signing-key">below</a>)</td></tr>
+<tr><td><code>PALISADE_UPDATE_SIGNING_KEY</code></td><td>all</td><td>The base64 PKCS#8 P-384 <code>update-signing</code> key that signs the <a href="#update-manifest">update manifests</a></td></tr>
 </tbody>
 </table>
 </div>
@@ -371,6 +374,8 @@ creation); the release workflow does that against the committed keys (below).</p
 <li><code>packaging/sign/allowed_tag_signers</code>: one line per SSH key that may sign tags,
 <code>&lt;email&gt; namespaces="git" &lt;public key&gt;</code> (<code>git config gpg.ssh.allowedSignersFile</code> format); or
 <code>packaging/sign/tag-signers.asc</code>: the armoured public GPG keys that may sign tags.</li>
+<li><code>packaging/sign/update-signing.pem</code>: the public half of <code>PALISADE_UPDATE_SIGNING_KEY</code>
+(<a href="#update-manifest">Update manifest</a>). Releases sign update manifests once it is there.</li>
 <li><code>packaging/sign/release-checksum.pub</code>: the public half of <code>RELEASE_CHECKSUM_KEY</code>
 (<a href="#checksum-signing-key">below</a>). <code>verify</code> checks <code>SHA256SUMS.sig</code> against it and fails if
 it is missing.</li>
@@ -424,6 +429,48 @@ ssh-keygen -Y verify -f allowed_signers -I palisade-release -n palisade-release 
 </code></pre>
 <p>Install it only if the last line prints. <code>release-checksum.pub</code> is
 <code>packaging/sign/release-checksum.pub</code> in the repository, once the maintainer has committed it.</p>
+<h3 id="update-manifest"><a class="header" href="#update-manifest">Update manifest</a></h3>
+<p>Each release version (not <code>-alpha</code>, <code>-beta</code> or <code>-rc</code>: the agent updates only to releases)
+carries <code>palisade-&lt;version&gt;-x64-update.json</code> and <code>palisade-&lt;version&gt;-arm64-update.json</code>. These
+are the signed manifests the agent's self-update (#66) checks before it installs anything, in
+the one format <code>palisade_proto::update</code> defines (<code>SignedManifest</code> around an <code>UpdateManifest</code>).
+Each names its package by version and architecture, with its exact size, SHA-256 and SHA-512,
+the channel (<code>stable</code> unless <code>--channel</code> says otherwise), <code>min_from_version</code>, whether a
+restart is needed, the release notes URL, the issue and expiry times (7 days), and a
+<code>manifest_version</code>. The <code>manifest_version</code> is the signing time in seconds, so it rises with
+every signing, re-runs included.</p>
+<p>The manifests are signed with an <code>update-signing</code> key (ECDSA P-384, ADR 0008) in the
+<code>palisade-update-v1</code> domain. Only the release pipeline holds that key; the server never does
+(threat model AC-08). The <code>sign</code> job writes and signs them after the packages are signed and
+before <code>SHA256SUMS</code> is written, so the checksum signature and the build provenance cover them
+too. <code>verify</code> then checks each architecture's manifest and the package it names.</p>
+<p>The agent accepts a manifest only when (<code>SignedManifest::verify</code>, in this order): the
+envelope is at most 64 KiB and parses strictly (unknown or duplicate fields refused); a
+threshold of the update root's keys signed it, and no listed key's signature is bad; the
+payload parses strictly; it is inside its <code>issued_at</code>/<code>expires_at</code> window (freeze protection);
+and its <code>manifest_version</code> is not below the last one the agent accepted, nor the same version
+with different bytes (rollback and replay protection). It then installs only a package whose
+size, SHA-256 and SHA-512 all match (<code>UpdateManifest::check_package</code>). The update root, the
+key list and threshold, is named by the trust set's update-root pointer; until a trust set
+carries one, agents install nothing.</p>
+<p><strong>One-time setup.</strong> Until it is done, releases ship without update manifests and the <code>sign</code>
+job warns. After it is done, a missing key fails the release.</p>
+<pre><code class="language-sh">cargo run -p palisade-cli -- update keygen --private update-signing.b64 --public update-signing.pem
+# Secret: the contents of update-signing.b64, as PALISADE_UPDATE_SIGNING_KEY in the
+#         release-signing environment (never a repository secret). Keep an offline backup;
+#         delete the file.
+# Public key: commit update-signing.pem as packaging/sign/update-signing.pem.
+</code></pre>
+<p>A P-384 PKCS#8 key from another tool works too: <code>openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-384 -outform DER | base64</code>.</p>
+<p>To check a download, with the committed public key:</p>
+<pre><code class="language-sh">pal update verify palisade-0.2.0-x64-update.json --key update-signing.pem
+</code></pre>
+<p>This checks the signature and expiry, and the package the manifest names if it is in the same
+folder. Add <code>--require-all</code> to fail if the package is missing. With several <code>--key</code> files,
+<code>--threshold</code> sets how many must have signed.</p>
+<p>The full TUF-style chain (offline root with a 2-of-3 threshold, targets, snapshot and a
+scheduled timestamp role), root rotation, publishing the update root and its pointer in trust
+sets, and pinning the Authenticode publisher in the agent are later #226 work.</p>
 <h2 id="release-checklist"><a class="header" href="#release-checklist">Release checklist</a></h2>
 <h3 id="pre-flight"><a class="header" href="#pre-flight">Pre-flight</a></h3>
 <ol>
@@ -551,7 +598,7 @@ download the bundle once with <code>gh attestation download</code> and pass <cod
 Authenticode signature. <code>pal verify</code>, which will run all of them, is later work in #226.</p>
 <h2 id="not-covered-here"><a class="header" href="#not-covered-here">Not covered here</a></h2>
 <ul>
-<li>The signed update metadata the agent checks, <code>pal verify</code>, publisher pinning in the agent,
+<li>The full TUF role chain for update metadata, <code>pal verify</code>, publisher pinning in the agent,
 and a nightly re-check of the last release's attestations: #226.</li>
 <li>Signing the server's container image: #18.</li>
 <li>Installing a release on clean VMs as part of the release: #26.</li>

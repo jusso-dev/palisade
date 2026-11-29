@@ -36,7 +36,7 @@
             const path_to_root = "../../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../../searchindex-6919ab28.js";
+            window.path_to_searchindex_js = "../../searchindex-8d4a0974.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../../toc-46f65d55.js"></script>
@@ -188,7 +188,8 @@
                         <h1 id="palisade-cli"><a class="header" href="#palisade-cli">palisade-cli</a></h1>
 <p>The <code>pal</code> command-line tool for policy-as-code and administration.</p>
 <p><strong>Status:</strong> early. <code>pal fileid</code> (alias <code>pal file</code>) inspects file identities
-(<a href="https://github.com/jusso-dev/palisade/issues/55">#55</a>). The policy-as-code
+(<a href="https://github.com/jusso-dev/palisade/issues/55">#55</a>), and <code>pal update</code> signs and checks update
+manifests (<a href="https://github.com/jusso-dev/palisade/issues/226">#226</a>). The policy-as-code
 and administration commands are tracked in
 <a href="https://github.com/jusso-dev/palisade/issues/15">#15</a>.</p>
 <h2 id="commands"><a class="header" href="#commands">Commands</a></h2>
@@ -198,7 +199,21 @@ pal fileid hash    &lt;path&gt; --alg sha256,authenticode-sha256,page-sha256,...
 pal fileid certs   &lt;path|dir|catalog&gt; [--which all|leaf|root | --leaf | --root] --out &lt;dir&gt; [--pem]
 pal fileid compare &lt;a&gt; &lt;b&gt; [--json] [--anchor &lt;cert&gt;]...
 pal fileid explain &lt;path&gt; [--json] [--anchor &lt;cert&gt;]...
+pal update keygen  --private &lt;file&gt; --public &lt;file.pem&gt;
+pal update sign    &lt;dir&gt; --version &lt;v&gt; --manifest-version &lt;n&gt; [--expires-days 7]
+                         [--channel stable|lts|preview] [--min-from-version &lt;v&gt;]
+                         [--requires-reboot] [--release-notes-url &lt;https url&gt;]
+pal update verify  &lt;manifest.json&gt;... --key &lt;update-signing.pem&gt;... [--threshold N] [--require-all]
 </code></pre>
+<p><code>pal update</code> writes, signs and checks the signed update manifests of a release, one per
+architecture (<code>palisade-&lt;version&gt;-&lt;x64|arm64&gt;-update.json</code>), in the
+<code>palisade_proto::update::SignedManifest</code> format the agent's self-update reads
+(<a href="https://github.com/jusso-dev/palisade/issues/226">#226</a>,
+<a href="https://github.com/jusso-dev/palisade/issues/66">#66</a>; <code>docs/releasing.md#update-manifest</code>).
+<code>sign</code> reads the key only from the <code>PALISADE_UPDATE_SIGNING_KEY</code> environment variable (base64
+PKCS#8, P-384), never from a file or the command line. <code>verify</code> treats the <code>--key</code> files as the
+update root (<code>--threshold</code> of them must sign) and exits non-zero on a bad or missing signature,
+an expired manifest, or a package whose length, SHA-256 or SHA-512 differs.</p>
 <ul>
 <li><code>inspect</code> prints the full <code>palisade_fileid::identity::FileIdentity</code>
 record (schema <code>fileid.v1</code>): one line per attribute by default, pretty
