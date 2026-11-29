@@ -109,6 +109,12 @@ pub trait FileRepository: Send + Sync + std::fmt::Debug {
         sha256: &Sha256Hex,
     ) -> Option<Observation>;
 
+    /// Every observation `device` reported, by hash. Partial: a device
+    /// uploads an identity, and its observation with it, only for a hash
+    /// the repository lacked, so files another device reported first are
+    /// not listed (#77 reads this as a partial inventory).
+    fn device_files(&self, tenant: TenantId, device: HostId) -> Vec<(Sha256Hex, Observation)>;
+
     /// Queues a command for `device`. A file request is opened at once, so
     /// chunks for it are accepted from then on.
     fn queue_command(&self, tenant: TenantId, device: HostId, command: Command);
@@ -297,6 +303,15 @@ impl FileRepository for MemoryRepository {
             .observations
             .get(&(tenant, device, *sha256))
             .cloned()
+    }
+
+    fn device_files(&self, tenant: TenantId, device: HostId) -> Vec<(Sha256Hex, Observation)> {
+        self.lock()
+            .observations
+            .range((tenant, device, Sha256Hex::from_bytes([0; 32]))..)
+            .take_while(|((t, d, _), _)| *t == tenant && *d == device)
+            .map(|((_, _, s), o)| (*s, o.clone()))
+            .collect()
     }
 
     fn queue_command(&self, tenant: TenantId, device: HostId, command: Command) {
@@ -745,6 +760,35 @@ mod tests {
 
     fn lib(v: &str) -> LibVersion {
         LibVersion::new(v).unwrap()
+    }
+
+    #[test]
+    fn each_device_lists_only_its_own_observations() {
+        let repo = MemoryRepository::default();
+        let a = repo::content_sha256(b"a");
+        let b = repo::content_sha256(b"b");
+        for (d, sha) in [(1, a), (2, a), (2, b)] {
+            repo.put_identity(
+                tenant(),
+                device(d),
+                &upload(sha, "0.1.0"),
+                lib("0.1.0"),
+                now(),
+            );
+        }
+        let listed = |d| {
+            repo.device_files(tenant(), device(d))
+                .into_iter()
+                .map(|(s, _)| s)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(listed(1), [a]);
+        let mut both = vec![a, b];
+        both.sort_unstable();
+        assert_eq!(listed(2), both);
+        assert!(listed(3).is_empty());
+        let other = TenantId(Uuid7::from_str("01900000-0000-7000-8000-000000000077").unwrap());
+        assert!(repo.device_files(other, device(1)).is_empty());
     }
 
     #[test]

@@ -3,6 +3,7 @@
 
 pub mod analytics;
 pub mod apps;
+pub mod baseline;
 pub mod catalogue;
 pub mod cli;
 pub mod clock;

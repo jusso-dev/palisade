@@ -324,6 +324,26 @@ impl DevServer {
         .routes()
     }
 
+    /// The development baseline and drift routes (#77), over the
+    /// development tenant's devices, events and repository, with
+    /// baselines and reports in memory ([`crate::baseline::routes`]). Like
+    /// [`Self::dev_routes`], they have no authentication.
+    pub fn baseline_routes(&self) -> axum::Router {
+        let Some(tenant) = dev_tenant() else {
+            return axum::Router::new();
+        };
+        crate::baseline::routes::DevBaselines {
+            tenant,
+            store: Arc::new(crate::baseline::store::MemoryBaselines::default()),
+            devices: Arc::clone(&self.store),
+            events: Arc::clone(&self.events),
+            repo: Arc::clone(&self.repo),
+            clock: Arc::clone(&self.clock),
+            limits: palisade_proto::discovery::Limits::DEFAULT,
+        }
+        .routes()
+    }
+
     /// Signs `bundle` and publishes it for the development group.
     ///
     /// # Errors

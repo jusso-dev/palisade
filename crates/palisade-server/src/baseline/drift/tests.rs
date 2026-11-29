@@ -1,0 +1,887 @@
+use std::collections::BTreeMap;
+
+use palisade_proto::events::{HostId, Timestamp, Uuid7};
+
+use super::*;
+use crate::apps::fixture::{at, device, sha, uuid};
+use crate::apps::{Member, Role, Source};
+use crate::baseline::{BaselineSource, Capture, Filter, InventoryFile, Meta, capture, source};
+use crate::recommend::Identity;
+use crate::recommend::guard::{self, Destination, Settings};
+
+fn file(n: u8, path: &str, kind: FileKind) -> InventoryFile {
+    let mut f = InventoryFile::new(sha(n));
+    f.path = Some(path.to_owned());
+    f.facts.kind = Some(kind);
+    f
+}
+
+fn signed(mut f: InventoryFile, publisher: &str) -> InventoryFile {
+    f.facts.publisher = Some(publisher.to_owned());
+    f.facts.signer_product = Some("Product".to_owned());
+    f.facts.product_name = Some("Product".to_owned());
+    f.facts.file_version = Some("1.0.0.0".to_owned());
+    f
+}
+
+fn inv(n: u32, files: Vec<InventoryFile>) -> Inventory {
+    Inventory {
+        device: device(n),
+        name: Some(format!("D{n}")),
+        group: Some(uuid(0xbb)),
+        files,
+        partial: false,
+    }
+}
+
+fn entries(files: &[InventoryFile]) -> Vec<Entry> {
+    files.iter().map(Entry::from_file).collect()
+}
+
+fn run(reference: &[Entry], i: &Inventory, o: &Options) -> DeviceDrift {
+    let f = Filter::default();
+    compare(
+        Reference {
+            entries: reference,
+            filter: &f,
+        },
+        i,
+        o,
+    )
+}
+
+fn changes(d: &DeviceDrift) -> Vec<(Change, Sha256Hex)> {
+    let mut v: Vec<_> = d
+        .findings
+        .iter()
+        .map(|f| (f.change, f.entry().unwrap().sha256))
+        .collect();
+    v.sort();
+    v
+}
+
+fn base() -> Vec<InventoryFile> {
+    vec![
+        signed(file(1, r"C:\Windows\System32\a.dll", FileKind::Dll), "OS"),
+        signed(file(2, r"C:\Windows\b.exe", FileKind::Exe), "OS"),
+        file(3, r"C:\Program Files\App\c.exe", FileKind::Exe),
+        file(4, r"C:\Program Files\App\readme.txt", FileKind::Other),
+    ]
+}
+
+#[test]
+fn every_change_is_found() {
+    let reference = entries(&base());
+    let mut files = base();
+    // 1: unchanged. 2: replaced at its path. 3: moved. 4: removed.
+    files[1] = file(20, r"C:\Windows\b.exe", FileKind::Exe);
+    files[2].path = Some(r"C:\Program Files\App2\c.exe".into());
+    files.remove(3);
+    // 5: new.
+    files.push(file(5, r"C:\Tools\new.exe", FileKind::Exe));
+    let d = run(&reference, &inv(1, files), &Options::default());
+    assert_eq!(
+        changes(&d),
+        [
+            (Change::Added, sha(5)),
+            (Change::Changed, sha(20)),
+            (Change::Missing, sha(4)),
+            (Change::Moved, sha(3)),
+        ]
+    );
+    assert_eq!((d.added, d.changed, d.missing, d.moved), (1, 1, 1, 1));
+    // Moves do not count as drift.
+    assert_eq!(d.metrics.drift, 3);
+    // Weighted by kind: exe 5 + exe 5 + other 1.
+    assert_eq!(d.metrics.weighted_drift, 11);
+    let changed = d
+        .findings
+        .iter()
+        .find(|f| f.change == Change::Changed)
+        .unwrap();
+    assert_eq!(changed.reference.as_ref().unwrap().sha256, sha(2));
+    let moved = d
+        .findings
+        .iter()
+        .find(|f| f.change == Change::Moved)
+        .unwrap();
+    assert_eq!(
+        moved.reference.as_ref().unwrap().path.as_deref(),
+        Some(r"%programfiles%\app\c.exe")
+    );
+    assert!(!d.missing_unknown);
+}
+
+#[test]
+fn duplicate_copies_count_once_and_run_if_any_ran() {
+    let mut ran = file(9, r"C:\T\x.exe", FileKind::Exe);
+    ran.executed = true;
+    let idle = file(9, r"c:\t\X.EXE", FileKind::Exe);
+    let d = run(
+        &entries(&base()),
+        &inv(1, [base(), vec![idle, ran]].concat()),
+        &Options::default(),
+    );
+    assert_eq!(d.added, 1);
+    assert!(d.findings[0].executed);
+}
+
+#[test]
+fn an_unchanged_device_has_no_drift() {
+    let d = run(&entries(&base()), &inv(1, base()), &Options::default());
+    assert!(d.findings.is_empty());
+    assert_eq!(d.metrics, Metrics::default());
+}
+
+#[test]
+fn match_modes_change_what_is_reported() {
+    let reference = entries(&base());
+    let mut files = base();
+    files[1] = file(20, r"C:\Windows\b.exe", FileKind::Exe);
+    files[2].path = Some(r"C:\Program Files\App2\c.exe".into());
+    let i = inv(1, files);
+    // By content: the move is no change; the replacement is added plus a
+    // missing original.
+    let content = run(
+        &reference,
+        &i,
+        &Options {
+            match_by: MatchBy::Content,
+            ..Options::default()
+        },
+    );
+    assert_eq!(
+        changes(&content),
+        [(Change::Added, sha(20)), (Change::Missing, sha(2))]
+    );
+    // By location: the move is added at its new path and missing at its
+    // old one.
+    let location = run(
+        &reference,
+        &i,
+        &Options {
+            match_by: MatchBy::Location,
+            ..Options::default()
+        },
+    );
+    assert_eq!(
+        changes(&location),
+        [
+            (Change::Added, sha(3)),
+            (Change::Changed, sha(20)),
+            (Change::Missing, sha(3)),
+        ]
+    );
+}
+
+#[test]
+fn entries_without_paths_match_by_content() {
+    let mut r = base();
+    r[0].path = None;
+    let mut files = base();
+    files[0].path = None;
+    let mut extra = file(9, "x", FileKind::Exe);
+    extra.path = None;
+    files.push(extra);
+    let d = run(&entries(&r), &inv(1, files), &Options::default());
+    assert_eq!(changes(&d), [(Change::Added, sha(9))]);
+    // A path-less reference entry absent from the device is missing.
+    let d = run(
+        &entries(&r),
+        &inv(1, base()[1..].to_vec()),
+        &Options::default(),
+    );
+    assert_eq!(changes(&d), [(Change::Missing, sha(1))]);
+}
+
+#[test]
+fn a_partial_inventory_never_claims_missing_files() {
+    let mut i = inv(1, Vec::new());
+    i.partial = true;
+    let d = run(&entries(&base()), &i, &Options::default());
+    assert!(d.findings.is_empty());
+    assert!(d.missing_unknown);
+}
+
+#[test]
+fn the_capture_filter_applies_to_the_device() {
+    let mut files = base();
+    files.push(file(
+        9,
+        r"C:\Users\bob\AppData\Local\Temp\x.exe",
+        FileKind::Exe,
+    ));
+    let d = run(&entries(&base()), &inv(1, files), &Options::default());
+    assert!(d.findings.is_empty());
+}
+
+#[test]
+fn severity_ranks_unsigned_code_in_protected_locations_highest() {
+    let reference = entries(&base());
+    let cases = [
+        (
+            file(10, r"C:\Windows\System32\evil.dll", FileKind::Dll),
+            Severity::Critical,
+        ),
+        (
+            file(11, r"C:\Windows\System32\drivers\x.sys", FileKind::Driver),
+            Severity::Critical,
+        ),
+        (
+            file(12, r"D:\Tools\x.sys", FileKind::Driver),
+            Severity::Critical,
+        ),
+        (
+            signed(file(13, r"D:\Tools\y.sys", FileKind::Driver), "V"),
+            Severity::High,
+        ),
+        (
+            file(14, r"D:\Tools\tool.exe", FileKind::Exe),
+            Severity::High,
+        ),
+        (
+            signed(file(15, r"D:\Tools\s.exe", FileKind::Exe), "V"),
+            Severity::Medium,
+        ),
+        (
+            file(16, r"C:\Windows\x.txt", FileKind::Other),
+            Severity::Info,
+        ),
+        (
+            file(17, r"C:\Windows\Tasks\x.exe", FileKind::Exe),
+            Severity::Critical,
+        ),
+    ];
+    for (f, want) in cases {
+        let path = f.path.clone();
+        let d = run(
+            &reference,
+            &inv(1, [base(), vec![f]].concat()),
+            &Options::default(),
+        );
+        assert_eq!(d.findings.len(), 1, "{path:?}");
+        assert_eq!(d.findings[0].severity, want, "{path:?}");
+    }
+    // A masquerade is critical wherever it is.
+    let mut m = signed(file(18, r"D:\x.txt", FileKind::Other), "V");
+    m.facts.masquerade = 90;
+    let d = run(
+        &reference,
+        &inv(1, [base(), vec![m]].concat()),
+        &Options::default(),
+    );
+    assert_eq!(d.findings[0].severity, Severity::Critical);
+    assert!(
+        d.findings[0]
+            .reasons
+            .iter()
+            .any(|r| r.contains("masquerade"))
+    );
+    // Missing code is low; a moved unsigned program medium, a moved signed
+    // one low.
+    let d = run(
+        &reference,
+        &inv(1, base()[1..].to_vec()),
+        &Options::default(),
+    );
+    assert_eq!(d.findings[0].severity, Severity::Low);
+    let mut files = base();
+    files[2].path = Some(r"D:\c.exe".into());
+    files[1].path = Some(r"D:\b.exe".into());
+    let d = run(&reference, &inv(1, files), &Options::default());
+    let sev: BTreeMap<Sha256Hex, Severity> = d
+        .findings
+        .iter()
+        .map(|f| (f.entry().unwrap().sha256, f.severity))
+        .collect();
+    assert_eq!(sev[&sha(3)], Severity::Medium);
+    assert_eq!(sev[&sha(2)], Severity::Low);
+}
+
+#[test]
+fn risk_and_ordering() {
+    let mut w = file(10, r"D:\a.exe", FileKind::Exe);
+    w.user_writable = Some(true);
+    w.executed = true;
+    let s = signed(file(11, r"D:\b.exe", FileKind::Exe), "V");
+    let d = run(&[], &inv(1, vec![s, w]), &Options::default());
+    // Unsigned (4) + writable (3) + executed (2) + 1.
+    assert_eq!(d.findings[0].risk, 10);
+    assert_eq!(d.findings[0].current.as_ref().unwrap().sha256, sha(10));
+    assert_eq!(d.findings[1].risk, 1);
+    assert_eq!(d.metrics.risk_drift, 11);
+    let o = Options {
+        risk: RiskWeights {
+            unsigned: 0,
+            user_writable: 0,
+            masquerade: 0,
+            executed: 0,
+        },
+        weights: Weights {
+            exe: 7,
+            ..Weights::default()
+        },
+        ..Options::default()
+    };
+    let d = run(&[], &inv(1, vec![file(10, r"D:\a.exe", FileKind::Exe)]), &o);
+    assert_eq!(d.metrics.risk_drift, 1);
+    assert_eq!(d.metrics.weighted_drift, 7);
+    let w = Weights::default();
+    assert_eq!(
+        [
+            FileKind::Driver,
+            FileKind::Exe,
+            FileKind::Dll,
+            FileKind::Script,
+            FileKind::Installer,
+            FileKind::Package,
+            FileKind::Other
+        ]
+        .map(|k| w.of(k)),
+        [10, 5, 3, 3, 2, 2, 1]
+    );
+}
+
+#[test]
+fn filters_narrow_the_findings() {
+    let reference = entries(&base());
+    let mut ran = file(10, r"C:\Tools\ran.exe", FileKind::Exe);
+    ran.executed = true;
+    let files = vec![
+        base()[0].clone(),
+        ran,
+        file(11, r"C:\Tools\lib.dll", FileKind::Dll),
+        signed(file(12, r"C:\Other\s.exe", FileKind::Exe), "V"),
+    ];
+    let i = inv(1, files);
+    let with = |filters: Filters| {
+        let mut v: Vec<Sha256Hex> = run(
+            &reference,
+            &i,
+            &Options {
+                filters,
+                ..Options::default()
+            },
+        )
+        .findings
+        .iter()
+        .map(|f| f.entry().unwrap().sha256)
+        .collect();
+        v.sort();
+        v
+    };
+    assert_eq!(
+        with(Filters::default()),
+        [sha(2), sha(3), sha(4), sha(10), sha(11), sha(12)]
+    );
+    assert_eq!(
+        with(Filters {
+            executed_only: true,
+            ..Filters::default()
+        }),
+        [sha(10)]
+    );
+    assert_eq!(
+        with(Filters {
+            include_removals: false,
+            ..Filters::default()
+        }),
+        [sha(10), sha(11), sha(12)]
+    );
+    assert_eq!(
+        with(Filters {
+            kinds: [FileKind::Dll].into(),
+            ..Filters::default()
+        }),
+        [sha(11)]
+    );
+    assert_eq!(
+        with(Filters {
+            changes: [Change::Missing].into(),
+            ..Filters::default()
+        }),
+        [sha(2), sha(3), sha(4)]
+    );
+    assert_eq!(
+        with(Filters {
+            signed: Some(true),
+            include_removals: false,
+            ..Filters::default()
+        }),
+        [sha(12)]
+    );
+    assert_eq!(
+        with(Filters {
+            signed: Some(false),
+            include_removals: false,
+            ..Filters::default()
+        }),
+        [sha(10), sha(11)]
+    );
+    assert_eq!(
+        with(Filters {
+            path_prefixes: vec![r"C:\Tools\".into()],
+            ..Filters::default()
+        }),
+        [sha(10), sha(11)]
+    );
+    assert_eq!(
+        with(Filters {
+            exclude_paths: vec![r"C:\Tools".into(), r"C:\Program Files".into()],
+            include_removals: false,
+            ..Filters::default()
+        }),
+        [sha(12)]
+    );
+}
+
+#[test]
+fn consensus_keeps_files_on_enough_devices() {
+    let common = file(1, r"C:\Windows\a.exe", FileKind::Exe);
+    let invs: Vec<Inventory> = (1..=10)
+        .map(|n| {
+            let mut files = vec![common.clone()];
+            if n <= 9 {
+                files.push(file(2, r"C:\Windows\b.exe", FileKind::Exe));
+            }
+            if n <= 8 {
+                files.push(file(3, r"C:\Windows\c.exe", FileKind::Exe));
+            }
+            // Listed twice on one device: counted once.
+            if n == 1 {
+                files.push(file(4, r"C:\x.exe", FileKind::Exe));
+                files.push(file(4, r"C:\x.exe", FileKind::Exe));
+            }
+            inv(n, files)
+        })
+        .collect();
+    let shas = |p: u8| -> Vec<Sha256Hex> { consensus(&invs, p).iter().map(|e| e.sha256).collect() };
+    assert_eq!(shas(90), [sha(1), sha(2)]);
+    assert_eq!(shas(80), [sha(1), sha(2), sha(3)]);
+    assert_eq!(shas(100), [sha(1)]);
+    // Out-of-range shares are clamped, and one device is always enough
+    // at the lowest share.
+    assert_eq!(shas(0).len(), 4);
+    assert!(consensus(&[], 90).is_empty());
+}
+
+fn baseline(id: u32, version: u32, files: &[InventoryFile]) -> Baseline {
+    let m = Meta {
+        name: "img".into(),
+        ..Meta::default()
+    };
+    let f = Filter::default();
+    capture(
+        &Capture {
+            id: uuid(id),
+            version,
+            meta: &m,
+            source: BaselineSource::TemplateImage,
+            source_ref: "d".into(),
+            at: at(0),
+            by: "a",
+            filter: &f,
+        },
+        &inv(1, files.to_vec()),
+    )
+    .unwrap()
+}
+
+#[test]
+fn two_baselines_are_diffed() {
+    let v1 = baseline(0x10, 1, &base());
+    let mut files = base();
+    files[1] = signed(file(20, r"C:\Windows\b.exe", FileKind::Exe), "OS");
+    files.push(file(21, r"C:\Windows\new.exe", FileKind::Exe));
+    let v2 = baseline(0x11, 2, &files);
+    let d = diff(&v1, &v2, &Options::default());
+    assert_eq!(
+        changes(&d),
+        [(Change::Added, sha(21)), (Change::Changed, sha(20))]
+    );
+    assert_eq!(d.name.as_deref(), Some("img v2"));
+    // Removed from the image.
+    let v3 = baseline(0x12, 3, &base()[1..]);
+    assert_eq!(
+        changes(&diff(&v1, &v3, &Options::default())),
+        [(Change::Missing, sha(1))]
+    );
+    let back = as_inventory(&v1);
+    assert_eq!(back.files.len(), v1.entries.len());
+    assert_eq!(back.files[0].facts.publisher, v1.entries[0].signer);
+}
+
+fn definition(target: Target, thresholds: Thresholds) -> Definition {
+    Definition {
+        id: uuid(0x600),
+        name: "r".into(),
+        target,
+        reference: ReferenceSpec::Baseline { id: uuid(0x10) },
+        options: Options::default(),
+        schedule: None,
+        thresholds,
+        created_at: at(0),
+        created_by: "a".into(),
+    }
+}
+
+#[test]
+fn evaluate_totals_targets_and_alerts() {
+    let reference = entries(&base());
+    let f = Filter::default();
+    let r = Reference {
+        entries: &reference,
+        filter: &f,
+    };
+    let clean = inv(1, base());
+    let drifted = inv(
+        2,
+        [base(), vec![file(9, r"C:\T\x.exe", FileKind::Exe)]].concat(),
+    );
+    let mut elsewhere = inv(3, Vec::new());
+    elsewhere.group = Some(uuid(0xcc));
+    let all = [clean.clone(), drifted.clone(), elsewhere.clone()];
+    let th = Thresholds {
+        device: [(Metric::Drift, 0), (Metric::WeightedDrift, 100)].into(),
+        total: [(Metric::RiskDrift, 1)].into(),
+    };
+    let run = evaluate(
+        &definition(Target::Group { group: uuid(0xbb) }, th),
+        r,
+        false,
+        &all,
+        uuid(0x700),
+        at(5),
+    );
+    assert_eq!(run.devices.len(), 2);
+    assert_eq!(run.devices[0].device, device(2));
+    assert_eq!(run.totals.drift, 1);
+    assert_eq!(run.reference_entries, 4);
+    assert!(!run.partial);
+    assert_eq!(
+        run.alerts,
+        [
+            Alert {
+                device: Some(device(2)),
+                metric: Metric::Drift,
+                value: 1,
+                threshold: 0
+            },
+            Alert {
+                device: None,
+                metric: Metric::RiskDrift,
+                value: 5,
+                threshold: 1
+            },
+        ]
+    );
+    let only = evaluate(
+        &definition(
+            Target::Devices {
+                devices: [device(3)].into(),
+            },
+            Thresholds::default(),
+        ),
+        r,
+        true,
+        &all,
+        uuid(0x701),
+        at(5),
+    );
+    assert_eq!(only.devices.len(), 1);
+    assert!(only.partial);
+    assert!(only.alerts.is_empty());
+    let every = evaluate(
+        &definition(Target::All, Thresholds::default()),
+        r,
+        false,
+        &all,
+        uuid(0x702),
+        at(5),
+    );
+    assert_eq!(every.devices.len(), 3);
+}
+
+#[test]
+fn definitions_are_checked() {
+    let ok = definition(Target::All, Thresholds::default());
+    assert!(ok.check().is_ok());
+    let bad = |f: &dyn Fn(&mut Definition)| {
+        let mut d = ok.clone();
+        f(&mut d);
+        d.check().unwrap_err()
+    };
+    assert!(bad(&|d| d.name = " ".into()).contains("name"));
+    assert!(bad(&|d| d.name = "a\u{0}".into()).contains("name"));
+    assert!(bad(&|d| d.created_by = String::new()).contains("creator"));
+    assert!(bad(&|d| d.schedule = Some(Schedule { every_hours: 0 })).contains("schedule"));
+    assert!(
+        bad(&|d| d.schedule = Some(Schedule {
+            every_hours: MAX_EVERY_HOURS + 1
+        }))
+        .contains("schedule")
+    );
+    assert!(bad(&|d| d.reference = ReferenceSpec::Consensus { percent: 0 }).contains("consensus"));
+    assert!(
+        bad(&|d| d.target = Target::Devices {
+            devices: Default::default()
+        })
+        .contains("device")
+    );
+    assert!(
+        bad(&|d| d.options.filters.exclude_paths = vec!["x".into(); 65]).contains("path filters")
+    );
+}
+
+#[test]
+fn due_reports_follow_their_schedule() {
+    let mut a = definition(Target::All, Thresholds::default());
+    a.schedule = Some(Schedule { every_hours: 6 });
+    let mut b = a.clone();
+    b.id = uuid(0x601);
+    let mut never = a.clone();
+    never.id = uuid(0x602);
+    let mut manual = a.clone();
+    manual.id = uuid(0x603);
+    manual.schedule = None;
+    let last: BTreeMap<Uuid7, Timestamp> =
+        [(a.id, at(0)), (b.id, at(6 * 3600 - 1)), (manual.id, at(0))].into();
+    let defs = [a.clone(), b.clone(), never.clone(), manual];
+    assert_eq!(due(&defs, &last, at(6 * 3600)), [a.id, never.id]);
+    assert_eq!(due(&defs, &last, at(12 * 3600)), [a.id, b.id, never.id]);
+}
+
+#[test]
+fn presets_are_daily_drift_and_new_executables() {
+    let b = baseline(0x10, 1, &base());
+    let mut n = 0;
+    let mut next = || {
+        n += 1;
+        uuid(0x900 + n)
+    };
+    let p = presets(&b.summary(), &Target::All, at(0), "a", &mut next);
+    assert_eq!(p.len(), 2);
+    assert!(
+        p.iter()
+            .all(|d| d.schedule == Some(Schedule { every_hours: 24 }))
+    );
+    assert!(p.iter().all(|d| d.check().is_ok()));
+    assert!(p[0].name.starts_with("Daily drift"));
+    assert!(p[1].options.filters.executed_only);
+    assert_eq!(p[1].options.filters.changes, [Change::Added].into());
+}
+
+#[test]
+fn views_by_file_and_application_and_csv() {
+    let reference = entries(&base());
+    let f = Filter::default();
+    let r = Reference {
+        entries: &reference,
+        filter: &f,
+    };
+    let mut odd = file(9, r"C:\T\x.exe", FileKind::Exe);
+    let a = inv(1, [base(), vec![odd.clone()]].concat());
+    odd.path = Some(r"C:\U\x.exe".into());
+    let b = inv(
+        2,
+        [
+            base(),
+            vec![odd, file(8, r"C:\T\=cmd,\x.exe", FileKind::Exe)],
+        ]
+        .concat(),
+    );
+    let run = evaluate(
+        &definition(Target::All, Thresholds::default()),
+        r,
+        false,
+        &[a, b],
+        uuid(0x700),
+        at(0),
+    );
+    let files = by_file(&run);
+    assert_eq!(files.len(), 2);
+    let nine = files.iter().find(|x| x.sha256 == sha(9)).unwrap();
+    assert_eq!(nine.devices[&Change::Added], 2);
+    // Two paths: none named.
+    assert_eq!(nine.path, None);
+
+    let app = Application {
+        id: uuid(0x42),
+        keys: Vec::new(),
+        name: "Tool".into(),
+        custom_name: false,
+        vendor: None,
+        version_range: None,
+        members: vec![Member {
+            sha256: sha(9),
+            role: Role::Exe,
+            confidence: 100,
+            version: None,
+            pinned: false,
+        }],
+        publishers: Vec::new(),
+        install_locations: Vec::new(),
+        product_codes: Vec::new(),
+        pfns: Vec::new(),
+        source: Source::Heuristic,
+        confidence: 100,
+        shared_component: false,
+        first_seen: None,
+        last_active: None,
+        last_seen: None,
+        device_count: 2,
+        user_count: 0,
+        tags: Vec::new(),
+        category: None,
+        excluded: Vec::new(),
+    };
+    let apps = by_application(&run, &[app]);
+    assert_eq!(apps.len(), 2);
+    let tool = apps.iter().find(|a| a.name == "Tool").unwrap();
+    assert_eq!((tool.files, tool.devices), (1, 2));
+    assert!(apps.iter().any(|a| a.application.is_none()));
+
+    let text = csv(&run);
+    let mut lines = text.lines();
+    assert!(
+        lines
+            .next()
+            .unwrap()
+            .starts_with("device,device_name,change")
+    );
+    assert_eq!(text.lines().count(), 4);
+    // Commas are quoted; nothing starts with a formula character.
+    assert!(text.contains(r#""c:\t\=cmd,\x.exe""#));
+    assert_eq!(csv_field("=1+1"), "'=1+1");
+    assert_eq!(csv_field("a\"b"), "\"a\"\"b\"");
+    assert_eq!(csv_field("plain"), "plain");
+}
+
+#[test]
+fn a_changed_file_has_its_reference_sha_in_the_csv() {
+    let reference = entries(&base());
+    let mut files = base();
+    files[1] = file(20, r"C:\Windows\b.exe", FileKind::Exe);
+    let f = Filter::default();
+    let run = evaluate(
+        &definition(Target::All, Thresholds::default()),
+        Reference {
+            entries: &reference,
+            filter: &f,
+        },
+        false,
+        &[inv(1, files)],
+        uuid(0x700),
+        at(0),
+    );
+    assert!(csv(&run).contains(&format!("{},{}", sha(20), sha(2))));
+}
+
+#[test]
+fn an_agent_baseline_proposes_signer_rules_and_a_hash_remainder() {
+    let mut files: Vec<InventoryFile> = (1..=6)
+        .map(|n| {
+            signed(
+                file(n, &format!(r"C:\Windows\System32\f{n}.dll"), FileKind::Dll),
+                "OS Vendor",
+            )
+        })
+        .collect();
+    files.push(file(7, r"C:\Program Files\App\tool.exe", FileKind::Exe));
+    files.push(file(
+        8,
+        r"C:\Windows\System32\drivers\d.sys",
+        FileKind::Driver,
+    ));
+    let b = baseline(0x10, 1, &files);
+    let mut n = 0;
+    let mut next = || {
+        n += 1;
+        uuid(0x1000 + n)
+    };
+    let (props, ev) = source::propose(&b, None, at(0), &mut next);
+    let ids: Vec<Identity> = props
+        .iter()
+        .map(|p| p.recommendation.chosen.identity)
+        .collect();
+    assert!(ids.contains(&Identity::PublisherProductVersion), "{ids:?}");
+    assert!(ids.contains(&Identity::Hash), "{ids:?}");
+    assert!(!ids.contains(&Identity::Path));
+    // The six signed libraries are one rule, not six hashes.
+    let signer = props
+        .iter()
+        .find(|p| p.recommendation.chosen.identity == Identity::PublisherProductVersion)
+        .unwrap();
+    assert_eq!(signer.recommendation.evidence.files.len(), 6);
+    assert!(
+        props
+            .iter()
+            .all(|p| p.auto_approvable && p.confidence == 100)
+    );
+    let destination = Destination::default();
+    let ctx = guard::Context {
+        evidence: &ev,
+        current: None,
+        destination: &destination,
+        simulation: None,
+        catalogue: None,
+    };
+    let g = source::guardrails(signer, &ctx, &Settings::default());
+    assert!(
+        !g.iter()
+            .any(|r| r.message.contains("never approved automatically"))
+    );
+}
+
+#[test]
+fn a_partial_or_imported_baseline_is_never_auto_approvable() {
+    let mut b = baseline(
+        0x10,
+        1,
+        &[signed(file(1, r"C:\Windows\a.exe", FileKind::Exe), "V")],
+    );
+    b.partial = true;
+    let mut next = || uuid(0x2000);
+    let (props, ev) = source::propose(&b, None, at(0), &mut next);
+    assert!(!props.is_empty());
+    let destination = Destination::default();
+    let ctx = guard::Context {
+        evidence: &ev,
+        current: None,
+        destination: &destination,
+        simulation: None,
+        catalogue: None,
+    };
+    for p in &props {
+        assert!(!p.auto_approvable);
+        let g = source::guardrails(p, &ctx, &Settings::default());
+        assert!(g.iter().any(|r| r.severity == guard::Severity::Hold
+            && r.message.contains("never approved automatically")));
+    }
+    // An imported baseline's signer is ignored even if an entry has one.
+    b.partial = false;
+    b.source = BaselineSource::OfflineScan;
+    let (props, _) = source::propose(&b, None, at(0), &mut next);
+    assert!(props.iter().all(|p| !p.auto_approvable));
+    assert!(
+        props
+            .iter()
+            .all(|p| p.recommendation.chosen.identity == Identity::Hash)
+    );
+}
+
+#[test]
+fn a_baseline_script_gets_its_kind_from_the_path() {
+    let b = baseline(0x10, 1, &[file(1, r"C:\Windows\a.ps1", FileKind::Script)]);
+    let (ev, app) = source::evidence(&b);
+    assert_eq!(
+        ev.files[&sha(1)].script_kind.as_deref(),
+        Some("power_shell")
+    );
+    assert_eq!(app.members.len(), 1);
+    assert_eq!(app.members[0].role, Role::Script);
+    // Non-code files are not members.
+    let b = baseline(0x10, 1, &[file(1, r"C:\Windows\a.txt", FileKind::Other)]);
+    assert!(source::evidence(&b).1.members.is_empty());
+    let _ = HostId(uuid(1));
+}

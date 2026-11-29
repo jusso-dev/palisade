@@ -2287,3 +2287,188 @@ async fn the_inbox_is_tenant_scoped_and_append_only() {
     conn.close().await.unwrap();
     database.close().await;
 }
+
+/// A stored baseline (#77) with two entries.
+fn baseline(id_n: u128, version: u32) -> palisade_server::baseline::Baseline {
+    use palisade_proto::events::{Sha256Hex, Timestamp, Uuid7};
+    use palisade_server::apps::FileKind;
+    use palisade_server::baseline::{Baseline, BaselineSource, Entry, Filter, digest};
+    let entry = |n: u8| Entry {
+        sha256: Sha256Hex::from_bytes([n; 32]),
+        authenticode_sha256: None,
+        path: Some(format!("%windir%\\{n}.exe")),
+        kind: FileKind::Exe,
+        signer: None,
+        product: Some("P".into()),
+        version: None,
+        size: Some(10),
+        user_writable: Some(false),
+        masquerade: 0,
+    };
+    let entries = vec![entry(1), entry(2)];
+    Baseline {
+        id: Uuid7::from_bytes(*id(id_n).as_bytes()).unwrap(),
+        name: "Gold".into(),
+        version,
+        description: Some("image".into()),
+        source: BaselineSource::TemplateImage,
+        source_ref: "device".into(),
+        os: Some("Windows 11".into()),
+        os_build: None,
+        arch: Some("x64".into()),
+        tags: vec!["vdi".into()],
+        created_at: Timestamp::from_unix_micros(1_764_201_600_000_000).unwrap(),
+        created_by: "admin".into(),
+        digest: digest(&entries),
+        confidence: 100,
+        partial: true,
+        filter: Filter::default(),
+        entries,
+    }
+}
+
+#[tokio::test]
+async fn baselines_and_drift_reports_are_tenant_scoped() {
+    use palisade_proto::events::{TenantId, Timestamp, Uuid7};
+    use palisade_server::baseline::drift::{
+        Definition, Metrics, Options, ReferenceSpec, Run, Target, Thresholds,
+    };
+    use palisade_server::baseline::store::{BaselineStore, PgBaselines};
+    let Some(f) = Fixture::new("baseline").await else {
+        return;
+    };
+    f.migrate().await;
+    let (root, a, b) = (id(1), id(0xa), id(0xb));
+    seed(&f, root, a, id(0xa1), "tenant-a").await;
+    seed(&f, root, b, id(0xb1), "tenant-b").await;
+    let tenant = |u: Uuid| TenantId(Uuid7::from_bytes(*u.as_bytes()).unwrap());
+    let uuid7 = |n: u128| Uuid7::from_bytes(*id(n).as_bytes()).unwrap();
+    let database = Database::connect_runtime(&f.settings).unwrap();
+    let store = PgBaselines::new(database.clone());
+
+    let v1 = baseline(0x100, 1);
+    store.save(tenant(a), &v1).await.unwrap();
+    assert_eq!(
+        store.get(tenant(a), v1.id).await.unwrap().as_ref(),
+        Some(&v1)
+    );
+    assert_eq!(store.list(tenant(a)).await.unwrap(), [v1.summary()]);
+    assert_eq!(store.latest_version(tenant(a), "Gold").await.unwrap(), 1);
+    assert_eq!(store.latest_version(tenant(a), "Other").await.unwrap(), 0);
+    // The same ID, or the same name and version, again is refused.
+    assert!(store.save(tenant(a), &v1).await.is_err());
+    let mut same = baseline(0x101, 1);
+    same.entries.clear();
+    assert!(store.save(tenant(a), &same).await.is_err());
+    let v2 = baseline(0x102, 2);
+    store.save(tenant(a), &v2).await.unwrap();
+    assert_eq!(store.latest_version(tenant(a), "Gold").await.unwrap(), 2);
+    // B sees none of it.
+    assert_eq!(store.get(tenant(b), v1.id).await.unwrap(), None);
+    assert!(store.list(tenant(b)).await.unwrap().is_empty());
+    assert_eq!(store.latest_version(tenant(b), "Gold").await.unwrap(), 0);
+
+    let def = Definition {
+        id: uuid7(0x200),
+        name: "drift".into(),
+        target: Target::All,
+        reference: ReferenceSpec::Baseline { id: v1.id },
+        options: Options::default(),
+        schedule: None,
+        thresholds: Thresholds::default(),
+        created_at: Timestamp::from_unix_micros(1_764_201_600_000_000).unwrap(),
+        created_by: "admin".into(),
+    };
+    let run = |n: u128, secs: i64| Run {
+        id: uuid7(n),
+        report: def.id,
+        at: Timestamp::from_unix_micros(secs * 1_000_000).unwrap(),
+        reference_entries: 2,
+        devices: Vec::new(),
+        totals: Metrics::default(),
+        alerts: Vec::new(),
+        partial: true,
+    };
+    // A run needs its report, in the same tenant.
+    assert!(
+        store
+            .save_run(tenant(a), &run(0x300, 1_764_201_600))
+            .await
+            .is_err()
+    );
+    store.save_report(tenant(a), &def).await.unwrap();
+    assert!(
+        store
+            .save_run(tenant(b), &run(0x300, 1_764_201_600))
+            .await
+            .is_err()
+    );
+    store
+        .save_run(tenant(a), &run(0x300, 1_764_201_600))
+        .await
+        .unwrap();
+    store
+        .save_run(tenant(a), &run(0x301, 1_764_205_200))
+        .await
+        .unwrap();
+    let mut renamed = def.clone();
+    renamed.name = "renamed".into();
+    store.save_report(tenant(a), &renamed).await.unwrap();
+    assert_eq!(
+        store.report(tenant(a), def.id).await.unwrap(),
+        Some(renamed.clone())
+    );
+    assert_eq!(store.reports(tenant(a)).await.unwrap(), [renamed.clone()]);
+    // B can neither read A's report nor overwrite it by ID.
+    assert_eq!(store.report(tenant(b), def.id).await.unwrap(), None);
+    assert!(store.save_report(tenant(b), &def).await.is_err());
+    assert_eq!(
+        store.report(tenant(a), def.id).await.unwrap(),
+        Some(renamed)
+    );
+    let runs = store.runs(tenant(a), def.id, 10).await.unwrap();
+    assert_eq!(
+        runs.iter().map(|r| r.id).collect::<Vec<_>>(),
+        [uuid7(0x301), uuid7(0x300)]
+    );
+    assert!(store.runs(tenant(b), def.id, 10).await.unwrap().is_empty());
+    assert_eq!(
+        store.last_runs(tenant(a)).await.unwrap()[&def.id].unix_micros(),
+        1_764_205_200_000_000
+    );
+    assert!(store.last_runs(tenant(b)).await.unwrap().is_empty());
+    assert!(!store.remove_report(tenant(b), def.id).await.unwrap());
+    assert!(store.remove_report(tenant(a), def.id).await.unwrap());
+    assert!(store.runs(tenant(a), def.id, 10).await.unwrap().is_empty());
+
+    // Baselines are immutable, and A cannot write into B.
+    for sql in [
+        "UPDATE palisade.baseline SET name = 'x'",
+        "DELETE FROM palisade.baseline",
+        "UPDATE palisade.baseline_entry SET path = 'x'",
+        "DELETE FROM palisade.baseline_entry",
+    ] {
+        let mut tx = database.tenant_tx(&TenantScope::one(a)).await.unwrap();
+        let e = sqlx::query(sql).execute(tx.conn()).await.unwrap_err();
+        assert_sqlstate(&e, "42501");
+        tx.rollback().await.unwrap();
+    }
+    let mut tx = database.tenant_tx(&TenantScope::one(a)).await.unwrap();
+    let e = sqlx::query(
+        "INSERT INTO palisade.baseline_entry (tenant_id, baseline_id, ordinal, sha256, entry)
+         VALUES ($1, $2, 9, $3, '{}')",
+    )
+    .bind(b)
+    .bind(id(0x100))
+    .bind(vec![0_u8; 32])
+    .execute(tx.conn())
+    .await
+    .unwrap_err();
+    assert_sqlstate(&e, "42501");
+    tx.rollback().await.unwrap();
+
+    let mut conn = f.owner_conn().await;
+    assert!(db::verify_structure(&mut conn).await.unwrap().is_empty());
+    conn.close().await.unwrap();
+    database.close().await;
+}

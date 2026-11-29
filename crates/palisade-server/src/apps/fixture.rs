@@ -168,6 +168,11 @@ impl Rec {
     pub fn map(&self) -> &serde_json::Map<String, Value> {
         &self.0
     }
+
+    /// A record from a JSON object.
+    pub fn from_map(m: serde_json::Map<String, Value>) -> Self {
+        Self(m)
+    }
 }
 
 /// Evidence builder.

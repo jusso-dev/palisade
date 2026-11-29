@@ -625,6 +625,50 @@ change). The development server serves `POST /dev/v1/inbox/refresh`, `GET /dev/v
 `GET /dev/v1/inbox/coverage`, `GET /dev/v1/inbox/{id}` and `POST /dev/v1/inbox/actions`
 (single or bulk), unauthenticated and on loopback only like the other dev routes.
 
+## Baselines and drift reports
+
+The `baseline` module ([#77](https://github.com/jusso-dev/palisade/issues/77)) keeps named,
+versioned, immutable snapshots of file identities, and reports how far devices have drifted from
+them.
+
+- **Capture**: a baseline is captured from an enrolled device's inventory (`device_snapshot`, or
+  `template_image` for a sealed golden image from #68), or imported from a
+  `palisade.offline-scan.v1` file (`offline_scan`). A new capture under the same name is the next
+  version. Paths are normalised with variables (`%system32%`, `%windir%`, `%programfiles%`,
+  `%programdata%`, `%public%`, `%userprofile%`, `%appdata%`, `%localappdata%`, `%temp%`). By
+  default the capture filter leaves out user profiles and temporary folders.
+- **Drift**: a device or group is compared with a baseline, another device, or the group's
+  consensus (files on at least 90% of its devices). The results are `added`, `changed` (same path,
+  other content), `missing` and `moved`. Each one has both identities and a severity: an unsigned
+  program, library, script or driver that appears in the Windows or program-files folders, or
+  anything that looks like a masquerade, is `critical`. The metrics are `drift`, `weighted_drift`
+  (by kind: driver 10, exe 5, dll 3, script 3, installer 2, other 1) and `risk_drift` (unsigned,
+  user-writable, masquerade, executed). Matching is by content, by location, or by both. Filters
+  cover kind, executed only, removals, change type, signed state and paths. Two baselines can be
+  diffed to see what an image update changes. Results can be viewed by device, by file or by
+  application (#72), or exported as CSV.
+- **Reports**: a saved definition has a target, a reference, filters, a schedule (every N hours)
+  and per-device or total thresholds. Every capture stores two daily presets: drift against the
+  baseline, and new executables (added and executed). `drift::due` is the scheduling hook for the
+  job runner (#126). Exceeded thresholds are recorded on the run and logged, because the alert
+  routes (E16) do not exist yet.
+- **Recommendations**: `baseline::source` turns a baseline into rule proposals through the
+  recommendation engine (#74), preferring publisher, product and version rules for signed files,
+  so a stock image yields mostly signer rules plus a hash remainder. Path rules are never offered.
+  Proposals go through review (#75), and nothing is applied.
+- **Imported baselines are weaker.** An offline-scan baseline has confidence 60, below the agent's
+  100, and never records a trusted signer. Its proposals, like those from a partial baseline, are
+  never auto-approvable and always get a `hold` guardrail result.
+- **Inventories are partial today.** The server reads a device's files from the file repository's
+  observations (#64) and from events. A device sends an observation only with an identity the
+  repository lacked, so drift never reports `missing` for such an inventory
+  (`missing_unknown: true`).
+
+Baselines, report definitions and runs are kept behind `BaselineStore`: in memory, or in Postgres
+in `baseline`, `baseline_entry`, `drift_report` and `drift_run` (migration `0008`, row-level
+security). Baselines and runs are never updated. The development server serves `/dev/v1/baselines`
+and `/dev/v1/drift` (unauthenticated, loopback only, like the other dev routes).
+
 ## Allowed dependencies
 
 `palisade-core`, `palisade-fileid`, `palisade-policy`, `palisade-proto`. The rules are enforced by
