@@ -85,17 +85,39 @@ fn pem(label: &str, der: &[u8]) -> String {
 }
 
 fn write(path: &Path, contents: &str, secret: bool) -> Result<(), AuthorityError> {
-    std::fs::write(path, contents)
-        .map_err(|e| AuthorityError(format!("cannot write {}: {e}", path.display())))?;
-    #[cfg(unix)]
-    if secret {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
-            .map_err(|e| AuthorityError(format!("cannot restrict {}: {e}", path.display())))?;
+    use std::io::Write as _;
+    let err = |what: &str, e: std::io::Error| {
+        AuthorityError(format!("cannot {what} {}: {e}", path.display()))
+    };
+    if !secret {
+        return std::fs::write(path, contents).map_err(|e| err("write", e));
     }
-    #[cfg(not(unix))]
-    let _ = secret;
+    let mut file = create_secret(path).map_err(|e| err("create", e))?;
+    file.write_all(contents.as_bytes())
+        .map_err(|e| err("write", e))?;
     Ok(())
+}
+
+/// Creates `path` empty for a private key, readable by its owner only
+/// before a byte is written. A file already there (a restart reuses the
+/// directory) is removed first rather than truncated: its mode, or a
+/// symbolic link put in its place, would otherwise carry over. On Windows
+/// the file takes the directory's inherited ACL; the dev server is a
+/// development tool, run in a directory of the developer's own.
+fn create_secret(path: &Path) -> std::io::Result<std::fs::File> {
+    match std::fs::remove_file(path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    options.open(path)
 }
 
 impl DevServer {
@@ -403,6 +425,44 @@ mod tests {
     use palisade_proto::pki::unlock::{Operation, Operations, UnlockToken};
     use palisade_proto::pki::{FixedClock, SkewTolerance, TrustAnchor};
     use std::str::FromStr as _;
+
+    #[cfg(unix)]
+    #[test]
+    fn private_keys_are_never_readable_by_others() {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+        let dir = std::env::temp_dir().join(format!("palisade-dev-key-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        // Owner-only from creation, before anything is written.
+        let key = dir.join("a.key");
+        let file = create_secret(&key).unwrap();
+        assert_eq!((mode(&key), file.metadata().unwrap().len()), (0o600, 0));
+        drop(file);
+        // A key left world-readable by an earlier run is replaced.
+        std::fs::write(&key, "old").unwrap();
+        std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o644)).unwrap();
+        write(&key, "secret", true).unwrap();
+        assert_eq!(mode(&key), 0o600);
+        assert_eq!(std::fs::read_to_string(&key).unwrap(), "secret");
+        // A link in the key's place is replaced, not written through.
+        let elsewhere = dir.join("elsewhere");
+        std::fs::write(&elsewhere, "").unwrap();
+        std::fs::set_permissions(&elsewhere, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let linked = dir.join("b.key");
+        symlink(&elsewhere, &linked).unwrap();
+        write(&linked, "secret", true).unwrap();
+        let through = std::fs::read_to_string(&elsewhere).unwrap();
+        let is_link = std::fs::symlink_metadata(&linked)
+            .unwrap()
+            .file_type()
+            .is_symlink();
+        let linked_mode = mode(&linked);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(through, "", "the key went through the link");
+        assert!(!is_link);
+        assert_eq!(linked_mode, 0o600);
+    }
 
     #[test]
     fn development_unlock_tokens_verify_against_the_trust_set() {
