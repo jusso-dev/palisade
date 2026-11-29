@@ -52,6 +52,9 @@ use super::os_ids::EVENT_NS;
 pub struct Decoded {
     /// The provider name.
     pub provider: String,
+    /// `System/Computer`: the name of the device that wrote the record, if
+    /// it says. Imports (#73) report it as the device name.
+    pub computer: Option<String>,
     /// The record, ready for mapping.
     pub record: Record,
 }
@@ -198,8 +201,12 @@ pub fn decode(text: &[u8]) -> Result<Decoded, DecodeError> {
             }
         }
     }
+    let computer = child(system, "Computer")
+        .map(|e| e.text.trim().to_owned())
+        .filter(|c| !c.is_empty());
     Ok(Decoded {
         provider,
+        computer,
         record: Record {
             event_id,
             time_created,
@@ -232,6 +239,7 @@ mod tests {
              <Correlation ActivityID=\"{activity}\"/>\
              <Execution ProcessID=\"4\" ThreadID=\"8\"/>\
              <Channel>X-Windows-CodeIntegrity/Operational</Channel>\
+             <Computer>host-1.example.test</Computer>\
              <Security UserID=\"S-1-5-18\"/>\
              </System><EventData>{data}</EventData></Event>"
         )
@@ -250,6 +258,7 @@ mod tests {
         );
         let d = decode(x.as_bytes()).unwrap();
         assert_eq!(d.provider, "X-Windows-CodeIntegrity");
+        assert_eq!(d.computer.as_deref(), Some("host-1.example.test"));
         let r = d.record;
         assert_eq!(r.event_id, 3076);
         assert_eq!(r.record_id, Some(42));

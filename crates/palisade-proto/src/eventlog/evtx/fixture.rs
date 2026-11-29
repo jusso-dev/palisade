@@ -45,6 +45,8 @@ pub struct Record {
     pub provider: String,
     /// `System/Channel`.
     pub channel: String,
+    /// `System/Computer`.
+    pub computer: String,
     /// `System/Correlation/@ActivityID`.
     pub activity: Option<[u8; 16]>,
     /// `System/Execution/@ProcessID`.
@@ -217,6 +219,7 @@ fn binxml(r: &Record, base: usize) -> Vec<u8> {
         encode(&r.activity.map_or(Value::Null, Value::Guid)),
         encode(&Value::U32(r.pid)),
         encode(&Value::Str(r.channel.clone())),
+        encode(&Value::Str(r.computer.clone())),
         r.user_sid.clone().map_or((0x00, Vec::new()), |s| (0x13, s)),
     ];
     let mut w = W {
@@ -249,7 +252,8 @@ fn binxml(r: &Record, base: usize) -> Vec<u8> {
     w.empty_with_sub("Correlation", "ActivityID", 4, 0x0f);
     w.empty_with_sub("Execution", "ProcessID", 5, 0x08);
     w.element_sub("Channel", 6, 0x01);
-    w.empty_with_sub("Security", "UserID", 7, 0x13);
+    w.element_sub("Computer", 7, 0x01);
+    w.empty_with_sub("Security", "UserID", 8, 0x13);
     w.u8(0x04);
     w.open("EventData", false);
     w.u8(0x02);
@@ -381,6 +385,7 @@ pub fn audit_pair(record_id: u64, unix_secs: u64, sha256: [u8; 32], path: &str) 
         record_id,
         provider: "X-Windows-CodeIntegrity".to_owned(),
         channel: "X-Windows-CodeIntegrity/Operational".to_owned(),
+        computer: "host-1.example.test".to_owned(),
         activity: Some(activity),
         pid: 4,
         user_sid: Some(nt_sid(&[21, 1, 2, 3, 1001])),

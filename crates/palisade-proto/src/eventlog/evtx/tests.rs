@@ -37,6 +37,10 @@ fn a_written_file_renders_to_the_xml_decode_reads() {
     assert_eq!(audit.record_id, 7);
     let r = &audit.decoded.record;
     assert_eq!(audit.decoded.provider, "X-Windows-CodeIntegrity");
+    assert_eq!(
+        audit.decoded.computer.as_deref(),
+        Some("host-1.example.test")
+    );
     assert_eq!(r.event_id, 3076);
     assert_eq!(r.record_id, Some(7));
     assert_eq!(
