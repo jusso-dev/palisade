@@ -1437,6 +1437,21 @@
         }
       ]
     },
+    "GenerationStyle": {
+      "description": "What the recommendations made from a window look like (#74).",
+      "oneOf": [
+        {
+          "const": "recommended_rules",
+          "description": "Publisher and path rules where the location allows them, hashes\notherwise. The default.",
+          "type": "string"
+        },
+        {
+          "const": "hashes_only",
+          "description": "Hash rules only.",
+          "type": "string"
+        }
+      ]
+    },
     "GovernanceSettings": {
       "additionalProperties": false,
       "description": "The tenant's governance settings (#40). Every field is optional.",
@@ -1522,6 +1537,124 @@
         }
       },
       "type": "object"
+    },
+    "LearningScope": {
+      "additionalProperties": false,
+      "description": "What a learning window learns from. Every filter is optional, and the\nfilters that are set must all hold. Any one trigger is enough: with any\ntrigger set, learning starts only once one fires, and lasts\n`post_trigger_secs`.",
+      "properties": {
+        "capture_modules": {
+          "description": "Also learn the libraries a learned process loads, so an allowed\nprogram does not have its own libraries blocked. Unset means `true`.",
+          "type": "boolean"
+        },
+        "extra_denied": {
+          "description": "More locations that are never learned, as `path.full` wildcard\npatterns: an object there goes to the not-learned queue. They can\nonly add to the built-in list of denied locations.",
+          "items": {
+            "maxLength": 2048,
+            "minLength": 1,
+            "type": "string"
+          },
+          "maxItems": 64,
+          "type": "array"
+        },
+        "generation_style": {
+          "$ref": "#/$defs/GenerationStyle",
+          "default": "recommended_rules",
+          "description": "What the recommendations made from the window look like (#74)."
+        },
+        "object_types": {
+          "description": "Only objects of these types.",
+          "items": {
+            "$ref": "#/$defs/ObjectType"
+          },
+          "maxItems": 21,
+          "type": "array"
+        },
+        "paths": {
+          "description": "Only objects whose path matches one of these `path.full` wildcard\npatterns, with path variables (`%PROGRAMFILES%\\Vendor\\*`).",
+          "items": {
+            "maxLength": 2048,
+            "minLength": 1,
+            "type": "string"
+          },
+          "maxItems": 64,
+          "type": "array"
+        },
+        "post_trigger_secs": {
+          "description": "How long learning lasts after a trigger, in seconds: 300 to 604800.\nUnset means 3600. Only with `triggers`.",
+          "format": "uint32",
+          "maximum": 604800,
+          "minimum": 300,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "processes": {
+          "description": "Only objects run or loaded by one of these processes, or, with\n`descendants`, by a process they started.",
+          "items": {
+            "$ref": "#/$defs/ProcessScope"
+          },
+          "maxItems": 64,
+          "type": "array"
+        },
+        "signed_only": {
+          "description": "Only objects with a signature that verified.",
+          "type": "boolean"
+        },
+        "triggers": {
+          "description": "Learning waits until one of these happens.",
+          "items": {
+            "$ref": "#/$defs/LearningTrigger"
+          },
+          "maxItems": 64,
+          "type": "array"
+        },
+        "users": {
+          "description": "Only objects run by one of these users, as SIDs.",
+          "items": {
+            "type": "string"
+          },
+          "maxItems": 64,
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
+    "LearningTrigger": {
+      "description": "What starts learning in a window that has triggers.",
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "description": "A process whose image matches this `path.full` wildcard pattern\nstarts.",
+          "properties": {
+            "process_start": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "process_start"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "A file matching this `path.full` wildcard pattern is written.",
+          "properties": {
+            "path_write": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "path_write"
+          ],
+          "type": "object"
+        },
+        {
+          "const": "install_detected",
+          "description": "An installer starts: the Windows Installer service's process.",
+          "type": "string"
+        }
+      ]
     },
     "Level": {
       "description": "How an unknown object is handled. The variants are declared from least\nto most restrictive, so `Ord` is the restrictiveness order.",
@@ -1933,6 +2066,17 @@
             "integer",
             "null"
           ]
+        },
+        "learning": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/LearningScope"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "What learning mode learns from (#70): paths, process trees, users,\nobject types and triggers. Unset means every learning candidate,\nwith the built-in location rules ([`crate::learning`])."
         },
         "mode_by_type": {
           "additionalProperties": false,
@@ -2977,6 +3121,26 @@
           "type": "string"
         }
       ]
+    },
+    "ProcessScope": {
+      "additionalProperties": false,
+      "description": "A process whose tree is learned from.",
+      "properties": {
+        "descendants": {
+          "description": "Also the processes it starts, and theirs. Unset means `true`.",
+          "type": "boolean"
+        },
+        "path": {
+          "description": "The process's image, as a `path.full` wildcard pattern, such as\n`**\\setup.exe` or `%PROGRAMFILES%\\Vendor\\updater.exe`.",
+          "maxLength": 2048,
+          "minLength": 1,
+          "type": "string"
+        }
+      },
+      "required": [
+        "path"
+      ],
+      "type": "object"
     },
     "PromptOption": {
       "description": "An answer the user may give to a prompt.",

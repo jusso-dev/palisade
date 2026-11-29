@@ -1,0 +1,679 @@
+//! Scoped learning and location heuristics (#70): which learning
+//! candidates are learned, how, and which go to the not-learned queue.
+//!
+//! A learning candidate is an object that only the implicit deny would
+//! block while the device is in `learning` mode
+//! ([`Decision::learning_candidate`](crate::decision::Decision::learning_candidate)).
+//! [`CompiledScope`] compiles a policy's [`LearningScope`] and decides
+//! each candidate in two steps:
+//!
+//! 1. **Scope** ([`CompiledScope::in_scope`]): the filters the admin set
+//!    (paths, process trees, users, object types, signed only). A
+//!    candidate outside them is ignored: neither learned nor queued.
+//! 2. **Location** ([`location`]): where the file is decides whether it
+//!    can be learned at all, and how.
+//!
+//! # Location rules
+//!
+//! The location classes come from the stage-6 classifier
+//! ([`crate::unknown::location::classify`]), which is three-valued: a
+//! missing fact makes a class unknown, never absent. The rules, in order:
+//!
+//! | Where | Result |
+//! |---|---|
+//! | a removable, optical or network volume, an alternate data stream, a temporary folder, a user's profile (except per-user program folders), a drive root, or an `extra_denied` pattern | not learned: `denied_location` |
+//! | the Windows or program-files folders, on a fixed volume, where no standard user can write | learned; a path rule is allowed |
+//! | the Windows or program-files folders where users can write, or where that is not known | learned as hash or publisher only |
+//! | a per-user program folder (`%LOCALAPPDATA%\Programs`) | learned as hash or publisher only |
+//! | anywhere else on a fixed volume, with every class known | learned as hash or publisher only |
+//! | anything a missing fact leaves open | not learned: `unknown_location` |
+//!
+//! **A path rule is never learned where a standard user can write, or might
+//! (ADR 0018, ISM-1392).** A file learned as hash or publisher only that has
+//! neither a SHA-256 nor a verified signature is `no_identity`, not learned.
+//!
+//! # Triggers
+//!
+//! A scope with triggers learns nothing until one fires
+//! ([`CompiledScope::fires`]), and then for `post_trigger_secs`
+//! ([`TriggerState`]). Times are trusted time, as for the time box (#69):
+//! without it a trigger neither fires nor keeps learning open.
+//!
+//! Everything here is pure: the agent supplies the facts and the time.
+
+use std::collections::BTreeSet;
+
+use palisade_core::path::{NormalizedPath, PathKind, VolumeMap};
+use serde::Serialize;
+
+use crate::context::{EvaluationContext, normalize_sid};
+use crate::facts::{ObjectFacts, PathFact, PathVariable, PathVariables, SignerStatus};
+use crate::model::{
+    ActionKind, Criterion, Field, LearningScope, LearningTrigger, LocationClass, ObjectType,
+    Operator,
+};
+use crate::ops::{CompiledCriterion, EvalContext, Tri};
+use crate::unknown::location::{Hints, classify_with};
+
+/// How a learned file may be allowed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LearnAs {
+    /// By path, publisher or hash: the location is one standard users
+    /// cannot write.
+    PathPublisherOrHash,
+    /// By hash or publisher only, never by path.
+    HashOrPublisher,
+}
+
+impl LearnAs {
+    /// The stable `snake_case` name.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::PathPublisherOrHash => "path_publisher_or_hash",
+            Self::HashOrPublisher => "hash_or_publisher",
+        }
+    }
+}
+
+/// Why a candidate in scope was not learned: it goes to the not-learned
+/// queue for an explicit decision.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NotLearnedReason {
+    /// A location that is never learned (see the module docs).
+    DeniedLocation,
+    /// A missing fact leaves the location open.
+    UnknownLocation,
+    /// It could only be learned by hash or publisher, and has neither.
+    NoIdentity,
+}
+
+impl NotLearnedReason {
+    /// The stable `snake_case` name.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::DeniedLocation => "denied_location",
+            Self::UnknownLocation => "unknown_location",
+            Self::NoIdentity => "no_identity",
+        }
+    }
+}
+
+/// Where a file is, for learning.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Location {
+    /// The Windows or program-files folders, admin-only.
+    Protected,
+    /// The Windows or program-files folders, but users can or might write.
+    ProtectedWritable,
+    /// A per-user program folder.
+    PerUserPrograms,
+    /// Elsewhere on a fixed volume.
+    Other,
+    /// A location that is never learned, by its class.
+    Denied(Denied),
+    /// A missing fact leaves it open.
+    Unknown,
+}
+
+/// Which never-learned location.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Denied {
+    /// A removable, optical or network volume.
+    Volume,
+    /// An alternate data stream.
+    Stream,
+    /// A temporary or cache folder.
+    Temp,
+    /// A user's profile.
+    UserProfile,
+    /// A drive or share root.
+    Root,
+    /// An `extra_denied` pattern.
+    Policy,
+}
+
+impl Location {
+    /// The stable `snake_case` name, for events.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Protected => "protected",
+            Self::ProtectedWritable => "protected_writable",
+            Self::PerUserPrograms => "per_user_programs",
+            Self::Other => "other",
+            Self::Denied(Denied::Volume) => "denied_volume",
+            Self::Denied(Denied::Stream) => "denied_stream",
+            Self::Denied(Denied::Temp) => "denied_temp",
+            Self::Denied(Denied::UserProfile) => "denied_user_profile",
+            Self::Denied(Denied::Root) => "denied_root",
+            Self::Denied(Denied::Policy) => "denied_policy",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+/// What to do with one candidate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Assessment {
+    /// Outside the scope's filters: neither learned nor queued.
+    OutOfScope,
+    /// Learned.
+    Learn {
+        /// How it may be allowed.
+        how: LearnAs,
+        /// Where it is.
+        location: Location,
+    },
+    /// In scope but not learned: the not-learned queue.
+    NotLearned {
+        /// Why.
+        reason: NotLearnedReason,
+        /// Where it is.
+        location: Location,
+    },
+}
+
+/// One learning candidate, as the agent saw it.
+#[derive(Clone, Copy, Debug)]
+pub struct Candidate<'a> {
+    /// What kind of object.
+    pub object_type: ObjectType,
+    /// Its facts: path, hashes and signers as far as they are known.
+    pub facts: &'a ObjectFacts,
+    /// The path variables, for the user it ran as.
+    pub variables: &'a PathVariables,
+    /// The user it ran as, as a SID, if known.
+    pub user_sid: Option<&'a str>,
+    /// The image paths of the processes above it, nearest first: for an
+    /// executable, its parent first; for a library, the process that loaded
+    /// it first. `None` when the chain is not known.
+    pub ancestors: Option<&'a [String]>,
+}
+
+/// Something that can fire a trigger.
+#[derive(Clone, Copy, Debug)]
+pub enum TriggerEvent<'a> {
+    /// A process started, with this image path.
+    ProcessStart(&'a str),
+    /// A file was written at this path.
+    PathWrite(&'a str),
+}
+
+/// A pattern that did not compile.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScopeError {
+    /// A JSON Pointer below `/policy/mode_options/learning`.
+    pub path: String,
+    /// What is wrong.
+    pub message: String,
+}
+
+#[derive(Clone, Debug)]
+enum CompiledTrigger {
+    ProcessStart(CompiledCriterion),
+    PathWrite(CompiledCriterion),
+    InstallDetected,
+}
+
+/// A learning scope, compiled.
+#[derive(Clone, Debug)]
+pub struct CompiledScope {
+    paths: Vec<CompiledCriterion>,
+    processes: Vec<(CompiledCriterion, bool)>,
+    users: BTreeSet<String>,
+    object_types: BTreeSet<ObjectType>,
+    signed_only: bool,
+    triggers: Vec<CompiledTrigger>,
+    post_trigger_secs: u32,
+    capture_modules: bool,
+    extra_denied: Vec<CompiledCriterion>,
+}
+
+impl Default for CompiledScope {
+    /// The scope of a policy with no `learning`: every candidate, with the
+    /// location rules.
+    fn default() -> Self {
+        Self::compile(&LearningScope::default()).unwrap_or_else(|_| unreachable_scope())
+    }
+}
+
+/// An empty scope can always compile; this is never reached.
+fn unreachable_scope() -> CompiledScope {
+    CompiledScope {
+        paths: Vec::new(),
+        processes: Vec::new(),
+        users: BTreeSet::new(),
+        object_types: BTreeSet::new(),
+        signed_only: false,
+        triggers: Vec::new(),
+        post_trigger_secs: crate::model::learning::limits::POST_TRIGGER_DEFAULT_SECS,
+        capture_modules: true,
+        extra_denied: Vec::new(),
+    }
+}
+
+fn pattern(value: &str, path: String) -> Result<CompiledCriterion, ScopeError> {
+    let c = Criterion::new(Field::PathFull, Operator::Wildcard, [value]);
+    CompiledCriterion::compile(&c).map_err(|e| ScopeError {
+        path,
+        message: e
+            .first()
+            .map_or_else(|| "not a path pattern".to_owned(), |e| e.kind.to_string()),
+    })
+}
+
+impl CompiledScope {
+    /// Compiles `scope`.
+    ///
+    /// # Errors
+    ///
+    /// Every pattern that is not a valid `path.full` wildcard, and every
+    /// user that is not a SID.
+    pub fn compile(scope: &LearningScope) -> Result<Self, Vec<ScopeError>> {
+        let mut errors = Vec::new();
+        let mut each = |values: &[String], at: &str| -> Vec<CompiledCriterion> {
+            values
+                .iter()
+                .enumerate()
+                .filter_map(|(i, v)| match pattern(v, format!("/{at}/{i}")) {
+                    Ok(c) => Some(c),
+                    Err(e) => {
+                        errors.push(e);
+                        None
+                    }
+                })
+                .collect()
+        };
+        let paths = each(&scope.paths, "paths");
+        let extra_denied = each(&scope.extra_denied, "extra_denied");
+        let mut processes = Vec::new();
+        for (i, p) in scope.processes.iter().enumerate() {
+            match pattern(&p.path, format!("/processes/{i}/path")) {
+                Ok(c) => processes.push((c, p.descendants)),
+                Err(e) => errors.push(e),
+            }
+        }
+        let mut users = BTreeSet::new();
+        for (i, u) in scope.users.iter().enumerate() {
+            match normalize_sid(u) {
+                Some(s) => {
+                    users.insert(s);
+                }
+                None => errors.push(ScopeError {
+                    path: format!("/users/{i}"),
+                    message: format!("`{u}` is not a SID"),
+                }),
+            }
+        }
+        let mut triggers = Vec::new();
+        for (i, t) in scope.triggers.iter().enumerate() {
+            let at = format!("/triggers/{i}");
+            match t {
+                LearningTrigger::ProcessStart(p) => match pattern(p, at) {
+                    Ok(c) => triggers.push(CompiledTrigger::ProcessStart(c)),
+                    Err(e) => errors.push(e),
+                },
+                LearningTrigger::PathWrite(p) => match pattern(p, at) {
+                    Ok(c) => triggers.push(CompiledTrigger::PathWrite(c)),
+                    Err(e) => errors.push(e),
+                },
+                LearningTrigger::InstallDetected => {
+                    triggers.push(CompiledTrigger::InstallDetected);
+                }
+            }
+        }
+        if !errors.is_empty() {
+            return Err(errors);
+        }
+        Ok(Self {
+            paths,
+            processes,
+            users,
+            object_types: scope.object_types.iter().copied().collect(),
+            signed_only: scope.signed_only,
+            triggers,
+            post_trigger_secs: scope.post_trigger(),
+            capture_modules: scope.capture_modules,
+            extra_denied,
+        })
+    }
+
+    /// Whether learning waits for a trigger.
+    #[must_use]
+    pub fn has_triggers(&self) -> bool {
+        !self.triggers.is_empty()
+    }
+
+    /// How long learning lasts after a trigger, in seconds.
+    #[must_use]
+    pub const fn post_trigger_secs(&self) -> u32 {
+        self.post_trigger_secs
+    }
+
+    /// Whether the libraries a learned process loads are learned too.
+    #[must_use]
+    pub const fn capture_modules(&self) -> bool {
+        self.capture_modules
+    }
+
+    /// Whether `event` fires one of the triggers. An installer is the
+    /// Windows Installer's own process, `msiexec.exe`.
+    #[must_use]
+    pub fn fires(&self, event: TriggerEvent<'_>, variables: &PathVariables) -> bool {
+        self.triggers.iter().any(|t| match (t, event) {
+            (CompiledTrigger::ProcessStart(c), TriggerEvent::ProcessStart(p))
+            | (CompiledTrigger::PathWrite(c), TriggerEvent::PathWrite(p)) => {
+                matches(c, p, variables) == Tri::Match
+            }
+            (CompiledTrigger::InstallDetected, TriggerEvent::ProcessStart(p)) => {
+                palisade_core::path::normalize(p)
+                    .file_name()
+                    .is_some_and(|n| n.eq_ignore_ascii_case("msiexec.exe"))
+            }
+            _ => false,
+        })
+    }
+
+    /// Whether `c` is inside the scope's filters. A filter whose fact is
+    /// not known excludes the candidate: learning never widens on a guess.
+    #[must_use]
+    pub fn in_scope(&self, c: &Candidate<'_>) -> bool {
+        if !self.object_types.is_empty() && !self.object_types.contains(&c.object_type) {
+            return false;
+        }
+        if !self.users.is_empty()
+            && !c
+                .user_sid
+                .and_then(normalize_sid)
+                .is_some_and(|s| self.users.contains(&s))
+        {
+            return false;
+        }
+        if self.signed_only && !signed(c.facts) {
+            return false;
+        }
+        if !self.paths.is_empty() {
+            let Some(path) = &c.facts.path else {
+                return false;
+            };
+            if !self
+                .paths
+                .iter()
+                .any(|p| eval(p, path.clone(), c.variables) == Tri::Match)
+            {
+                return false;
+            }
+        }
+        self.processes.is_empty() || self.in_process_tree(c)
+    }
+
+    /// The object itself is the root process, its nearest ancestor is, or,
+    /// with `descendants`, any ancestor is.
+    fn in_process_tree(&self, c: &Candidate<'_>) -> bool {
+        let own = c.object_type == ObjectType::Executable;
+        self.processes.iter().any(|(p, descendants)| {
+            if own
+                && let Some(path) = &c.facts.path
+                && eval(p, path.clone(), c.variables) == Tri::Match
+            {
+                return true;
+            }
+            let Some(chain) = c.ancestors else {
+                return false;
+            };
+            let take = if *descendants { chain.len() } else { 1 };
+            chain
+                .iter()
+                .take(take)
+                .any(|a| matches(p, a, c.variables) == Tri::Match)
+        })
+    }
+
+    /// Where `facts`' file is, for learning.
+    #[must_use]
+    pub fn location(&self, facts: &ObjectFacts, variables: &PathVariables) -> Location {
+        location(facts.path.as_ref(), variables, &self.extra_denied)
+    }
+
+    /// What to do with candidate `c`.
+    #[must_use]
+    pub fn assess(&self, c: &Candidate<'_>) -> Assessment {
+        if !self.in_scope(c) {
+            return Assessment::OutOfScope;
+        }
+        let location = self.location(c.facts, c.variables);
+        let how = match location {
+            Location::Protected => LearnAs::PathPublisherOrHash,
+            Location::ProtectedWritable | Location::PerUserPrograms | Location::Other => {
+                LearnAs::HashOrPublisher
+            }
+            Location::Denied(_) => {
+                return Assessment::NotLearned {
+                    reason: NotLearnedReason::DeniedLocation,
+                    location,
+                };
+            }
+            Location::Unknown => {
+                return Assessment::NotLearned {
+                    reason: NotLearnedReason::UnknownLocation,
+                    location,
+                };
+            }
+        };
+        if how == LearnAs::HashOrPublisher && !has_identity(c.facts) {
+            return Assessment::NotLearned {
+                reason: NotLearnedReason::NoIdentity,
+                location,
+            };
+        }
+        Assessment::Learn { how, location }
+    }
+}
+
+/// Where learning stands after triggers, at trusted time.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize)]
+pub struct TriggerState {
+    /// When a trigger last fired, in trusted seconds.
+    pub fired_at: Option<i64>,
+}
+
+impl TriggerState {
+    /// Records that a trigger fired at trusted time `now`. Without trusted
+    /// time nothing is recorded.
+    pub const fn fire(&mut self, now: Option<i64>) {
+        if let Some(t) = now {
+            self.fired_at = Some(t);
+        }
+    }
+
+    /// Whether learning is open at trusted time `now` under `scope`: always
+    /// without triggers, else from a trigger for `post_trigger_secs`.
+    #[must_use]
+    pub fn open(&self, scope: &CompiledScope, now: Option<i64>) -> bool {
+        if !scope.has_triggers() {
+            return true;
+        }
+        match (self.fired_at, now) {
+            (Some(at), Some(t)) => {
+                t >= at && t < at.saturating_add(i64::from(scope.post_trigger_secs))
+            }
+            _ => false,
+        }
+    }
+}
+
+fn eval(c: &CompiledCriterion, path: PathFact, variables: &PathVariables) -> Tri {
+    let mut facts = ObjectFacts::new();
+    facts.path = Some(path);
+    let context = EvaluationContext::default();
+    // As an `audit` rule: a plain match, with no path trust, so an
+    // unknown fold or short name stays unknown.
+    let ctx = EvalContext {
+        action: ActionKind::Audit,
+        variables,
+        context: &context,
+    };
+    c.eval(&facts, &ctx).result
+}
+
+fn matches(c: &CompiledCriterion, path: &str, variables: &PathVariables) -> Tri {
+    eval(c, PathFact::new(path, &VolumeMap::new()), variables)
+}
+
+fn signed(facts: &ObjectFacts) -> bool {
+    facts.signers.as_ref().is_some_and(|s| {
+        s.iter().any(|x| {
+            matches!(
+                x.status,
+                SignerStatus::Valid
+                    | SignerStatus::ValidExpiredTimestamped
+                    | SignerStatus::CatalogSigned
+            )
+        })
+    })
+}
+
+fn has_identity(facts: &ObjectFacts) -> bool {
+    let hash = facts
+        .get(Field::HashSha256)
+        .is_some_and(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()));
+    hash || (signed(facts)
+        && facts.signers.as_ref().is_some_and(|s| {
+            s.iter()
+                .any(|x| x.publisher.as_deref().is_some_and(|p| !p.is_empty()))
+        }))
+}
+
+/// Where a file is, for learning (see the module docs). `extra_denied` are
+/// compiled `path.full` wildcards; an unknown result on one counts as
+/// denied.
+#[must_use]
+pub fn location(
+    path: Option<&PathFact>,
+    variables: &PathVariables,
+    extra_denied: &[CompiledCriterion],
+) -> Location {
+    use LocationClass as L;
+    let Some(path) = path else {
+        return Location::Unknown;
+    };
+    if extra_denied
+        .iter()
+        .any(|p| eval(p, path.clone(), variables) != Tri::NoMatch)
+    {
+        return Location::Denied(Denied::Policy);
+    }
+    let classes = classify_with(
+        path,
+        variables,
+        &Hints {
+            volume: path.volume,
+            writable_dirs: &[],
+            temp_dirs: &[],
+        },
+    )
+    .classes;
+    let any = |list: &[L]| {
+        list.iter()
+            .map(|c| classes.get(*c))
+            .fold(Tri::NoMatch, Tri::or)
+    };
+    let p = &path.path;
+    // Denied by a fact: these win over everything.
+    if any(&[L::Removable, L::Optical, L::Network]) == Tri::Match {
+        return Location::Denied(Denied::Volume);
+    }
+    if classes.get(L::Ads) == Tri::Match {
+        return Location::Denied(Denied::Stream);
+    }
+    if classes.get(L::Temp) == Tri::Match {
+        return Location::Denied(Denied::Temp);
+    }
+    if p.is_resolved() && at_root(p) {
+        return Location::Denied(Denied::Root);
+    }
+    let per_user_programs = per_user_programs(p, variables);
+    if classes.get(L::UserProfile) == Tri::Match {
+        return if per_user_programs == Tri::Match
+            && any(&[L::Removable, L::Optical, L::Network]) == Tri::NoMatch
+            && path.volume.is_some()
+        {
+            Location::PerUserPrograms
+        } else {
+            Location::Denied(Denied::UserProfile)
+        };
+    }
+    // The system's folders on a fixed volume. A temporary folder below
+    // them was ruled out above; `%WINDIR%\Temp` is decided from `%WINDIR%`
+    // alone.
+    if any(&[L::ProgramFiles, L::Windows]) == Tri::Match {
+        return if classes.get(L::UserWritableOther) == Tri::NoMatch && path.acl_proven() {
+            Location::Protected
+        } else {
+            Location::ProtectedWritable
+        };
+    }
+    // Anywhere else, every denied class must be ruled out.
+    let open = any(&[
+        L::Removable,
+        L::Optical,
+        L::Network,
+        L::Ads,
+        L::Temp,
+        L::UserProfile,
+    ]);
+    if open == Tri::NoMatch && classes.get(L::OtherFixed) == Tri::Match {
+        Location::Other
+    } else {
+        Location::Unknown
+    }
+}
+
+/// Whether a drive or UNC path names a file directly in the volume's or
+/// share's root.
+fn at_root(p: &NormalizedPath) -> bool {
+    matches!(p.kind(), PathKind::Drive | PathKind::Unc) && p.directory() == Some(p.root())
+}
+
+/// Whether `p` is in a per-user program folder: `%LOCALAPPDATA%\Programs`
+/// when the variable is set, else `X:\Users\<name>\AppData\Local\Programs`.
+fn per_user_programs(p: &NormalizedPath, variables: &PathVariables) -> Tri {
+    let file = crate::ops::fold_path(p.without_stream(), false);
+    let under = |base: &str| {
+        let base = crate::ops::fold_path(base.trim_end_matches('\\'), false);
+        !base.is_empty()
+            && file
+                .strip_prefix(base.as_str())
+                .is_some_and(|rest| rest.starts_with('\\'))
+    };
+    let local = variables.get(PathVariable::LocalAppData);
+    if !local.is_empty() {
+        return Tri::from_bool(
+            local
+                .iter()
+                .any(|l| under(&format!("{}\\Programs", l.as_str().trim_end_matches('\\')))),
+        );
+    }
+    if p.kind() != PathKind::Drive {
+        return Tri::NoMatch;
+    }
+    let body = &file[p.root().len().min(file.len())..];
+    let parts: Vec<&str> = body.split('\\').filter(|s| !s.is_empty()).collect();
+    Tri::from_bool(
+        parts.len() > 5
+            && parts.first() == Some(&"USERS")
+            && parts.get(2) == Some(&"APPDATA")
+            && parts.get(3) == Some(&"LOCAL")
+            && parts.get(4) == Some(&"PROGRAMS"),
+    )
+}
+
+#[cfg(test)]
+mod tests;

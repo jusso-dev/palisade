@@ -25,6 +25,8 @@ Schema: [`schemas/policy/v1.json`](https://github.com/jusso-dev/palisade/blob/ma
 - [`DirectoryGroup`](directory-group.md): A directory group.
 - [`Effects`](effects.md): The effect flags of one rule. Unset fields take the action's default.
 - [`GovernanceSettings`](governance-settings.md): The tenant's governance settings (#40). Every field is optional.
+- [`LearningScope`](learning-scope.md): What a learning window learns from. Every filter is optional, and the filters that are set must all hold. Any one trigger is enough: with any trigger set, learning starts only once one fires, and lasts `post_trigger_secs`.
+- [`LearningTrigger`](learning-trigger.md): What starts learning in a window that has triggers.
 - [`LibraryRef`](library-ref.md): A reference to a library from a match tree or a hierarchy assignment.
 - [`LocationProfile`](location-profile.md): A named network location, such as `corporate`: every test must match (#38). The agent evaluates the profiles when the network changes and on every heartbeat, and scopes test the result with `location_profile`.
 - [`Match`](match.md): A condition tree (#33).
@@ -38,6 +40,7 @@ Schema: [`schemas/policy/v1.json`](https://github.com/jusso-dev/palisade/blob/ma
 - [`PolicySettings`](policy-settings.md): Settings that apply to the whole policy. Every field is optional in a document and has the default shown in the schema.
 - [`PrecedenceOptions`](precedence-options.md): Settings of the precedence models. Each is optional in a document.
 - [`PrincipalRef`](principal-ref.md): A user or group (#38). Each is an object with one key, the kind.
+- [`ProcessScope`](process-scope.md): A process whose tree is learned from.
 - [`PromptSettings`](prompt-settings.md): How the `prompt` level asks the user.
 - [`RefList`](ref-list.md): An `include` and an `exclude` list. An empty `include` means every entry; a match in `exclude` always wins.
 - [`RefList2`](ref-list2.md): An `include` and an `exclude` list. An empty `include` means every entry; a match in `exclude` always wins.

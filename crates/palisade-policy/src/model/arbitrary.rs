@@ -513,6 +513,7 @@ pub fn mode_options(mode: Mode) -> impl Strategy<Value = super::ModeOptions> {
                     mode_disconnected,
                     disconnected_after_secs,
                     time_box,
+                    learning: None,
                 }
             },
         )

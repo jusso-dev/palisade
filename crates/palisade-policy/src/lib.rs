@@ -13,6 +13,7 @@ pub mod evaluate;
 pub mod facts;
 pub mod hashset;
 pub mod hierarchy;
+pub mod learning;
 pub mod lenient;
 pub mod library;
 pub mod lifecycle;
