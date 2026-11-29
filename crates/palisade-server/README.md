@@ -242,7 +242,9 @@ a superuser or `BYPASSRLS`. New migrations must stay forward-only and avoid long
 `settings` object), `computer_group` (a tree per tenant), and `application` with
 `application_member` (see [Applications](#applications)), `readiness_report`, and the
 recommendation review tables `recommendation_item`, `recommendation_audit` and
-`recommendation_change`. The audit table is append-only and has its own identity key and
+`recommendation_change`, and the inbox tables `inbox_item` and `inbox_audit` (see
+[Application inbox and policy coverage](#application-inbox-and-policy-coverage)). The audit tables
+are append-only and have their own identity key and
 `created_at`; every other top-level table has `created_at`, `updated_at`
 and `revision`, maintained by a trigger: inserts start at revision 1 and every update adds 1, so
 a client can use the revision for optimistic concurrency (#185). A row's `id` and `tenant_id`
@@ -581,6 +583,47 @@ kept, rejected and skipped), behind `ImportStore`: in memory, or in Postgres in
 `discovery_import` and `discovery_item` (migration `0006`, row-level security). The development
 server serves `/dev/v1/discovery/{imports,files,recommendations}` (unauthenticated, loopback
 only, like the other dev routes).
+
+## Application inbox and policy coverage
+
+`palisade_server::inbox` ([#79](https://github.com/jusso-dev/palisade/issues/79)) lists every
+application no rule handles yet, and measures how much of the estate explicit rules decide.
+
+- **What is unhandled.** Every executable file in scope is evaluated against the policy in force.
+  A file is handled when an explicit rule decides it (allow, deny or another rule action), and
+  unhandled when only the default does (the unknown-application policy or the implicit deny).
+  Files roll up into one item per application (#72), falling back to the trusted publisher and
+  product, then to the file. A path rule counts only when every place the file was seen is a
+  fixed disk users cannot write. Without a policy, nothing is handled.
+- **Priority.** A documented integer formula (`inbox::score`) of devices, executions and
+  would-blocks (from the evidence and a lookback report, #71), plus risk signals: unsigned,
+  user-writable location, masquerade, propagation (#76) and the catalogue's rating, review
+  priority, end of life and known-malicious flag (#78). A catalogue-matched, low-risk item with
+  publisher and product identity gets a credit. Every weight and the `high`/`medium` bands can be
+  changed.
+- **Triage.** Approve, deny, ignore (with a reason, until a date at most 365 days ahead, and by
+  default reopened when new files or devices appear), snooze (at most 90 days), assign and
+  reopen. Every action is attributed and kept in an append-only history. **No action adds a
+  rule.** Approve links the item to recommendation review items (#74, #75) that cover every file
+  it lacks a rule for. The rules reach a policy only through review and the draft and publish
+  path. Deny stores validated deny-rule drafts for the policy editor. Both leave the item
+  `awaiting_policy` until the published policy decides it. A known malicious application cannot
+  be approved.
+- **Refresh.** Items rules now cover resolve on their own (`covered_by_rule` or `denied`), and
+  items whose files are gone resolve as `gone`. Expired snoozes and ignores reopen, and so does an
+  approval the review rejected, dismissed, reverted or lost. "No application stays unhandled":
+  an open item untriaged past its band's threshold (2, 7 and 30 days by default) is escalated
+  once, and escalated items list first.
+- **Coverage**, per group: applications detected, decided, denied and unmanaged, and
+  `coverage_pct`; files detected and decided; `executions_covered_pct` (executions in the last 30
+  days of files an explicit allow rule decides) and `executions_decided_pct`; and the devices
+  whose every execution is decided.
+
+Items are kept behind `InboxStore`: in memory, or in Postgres in `inbox_item` and `inbox_audit`
+(migration `0007`, row-level security; items are never deleted and their group and key never
+change). The development server serves `POST /dev/v1/inbox/refresh`, `GET /dev/v1/inbox`,
+`GET /dev/v1/inbox/coverage`, `GET /dev/v1/inbox/{id}` and `POST /dev/v1/inbox/actions`
+(single or bulk), unauthenticated and on loopback only like the other dev routes.
 
 ## Allowed dependencies
 

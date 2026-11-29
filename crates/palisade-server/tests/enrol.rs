@@ -66,6 +66,7 @@ async fn start() -> Env {
         .with_routes(config::ListenerKind::Admin, dev.service.admin_routes())
         .with_routes(config::ListenerKind::Admin, dev.dev_routes())
         .with_routes(config::ListenerKind::Admin, dev.readiness_routes())
+        .with_routes(config::ListenerKind::Admin, dev.inbox_routes())
         .with_routes(config::ListenerKind::Agent, dev.service.agent_routes())
         .start();
     for _ in 0..200 {
@@ -660,6 +661,12 @@ async fn identities_negotiate_once_and_requested_files_are_verified() {
 /// A bundle that allows one hash and leaves everything else to the
 /// implicit deny, in `audit` mode, for the development tenant and group.
 fn audit_bundle(allowed: &str) -> Vec<u8> {
+    audit_bundle_with(&[allowed])
+}
+
+/// An audit-mode bundle for the development group allowing `allowed` by
+/// hash.
+fn audit_bundle_with(allowed: &[&str]) -> Vec<u8> {
     use palisade_policy::bundle::compile::{Compiled, Source, compile};
     use palisade_policy::bundle::{BundleLimits, Header, SourceRevisions, Target, TargetScope};
     use palisade_policy::library::{Catalogue, Visibility};
@@ -671,7 +678,7 @@ fn audit_bundle(allowed: &str) -> Vec<u8> {
                        "kind": "allowlist", "rules": [
             {"id": "01936b2e-8c4a-7b3d-9f21-0a1b2c3e0001", "name": "known",
              "object_types": ["executable"],
-             "match": {"criterion": {"field": "hash.sha256", "operator": "equals", "values": [allowed]}},
+             "match": {"criterion": {"field": "hash.sha256", "operator": "equals", "values": allowed}},
              "action": {"type": "allow"}}]}],
     });
     let policy = palisade_policy::model::PolicyDocument::from_json(&doc.to_string())
@@ -874,6 +881,196 @@ async fn readiness_replays_ingested_events_against_the_published_policy() {
             "{}: {} {}",
             String::from_utf8_lossy(bad),
             r.status,
+            r.body
+        );
+    }
+    env.running.shutdown().await;
+}
+
+#[tokio::test]
+async fn the_inbox_lists_unhandled_applications_and_approval_goes_through_review() {
+    let env = start().await;
+    let allowed = "aa".repeat(32);
+    let unknown = "cc".repeat(32);
+    let admin = || client(&env, None);
+    let post_json = |path: &str, v: serde_json::Value| post(path, v.to_string().as_bytes());
+
+    env.dev.publish(&audit_bundle(&allowed), 3).unwrap();
+    let (mtls, device) = enrolled(&env, 41).await;
+    let mut events = Vec::new();
+    for d in 0..4 {
+        let seq = u64::try_from(d).unwrap() * 2;
+        events.push(audited(device, seq, d, &allowed));
+        events.push(audited(device, seq + 1, d, &unknown));
+    }
+    let body = palisade_proto::comms::ingest::write_batch(events.iter().map(String::as_bytes));
+    let r = send(mtls, env.agent, &post("/v1/events", &body))
+        .await
+        .unwrap();
+    assert_eq!(r.status, 200, "{}", r.body);
+
+    // Refresh: the unknown file is the one thing no rule handles.
+    let r = send(admin(), env.admin, &post("/dev/v1/inbox/refresh", b""))
+        .await
+        .unwrap();
+    assert_eq!(r.status, 200, "{}", r.body);
+    let v = r.json();
+    assert_eq!(v["opened"], 1, "{v}");
+    assert_eq!(v["coverage"]["files_detected"], 2);
+    assert_eq!(v["coverage"]["files_decided"], 1);
+    assert_eq!(v["coverage"]["executions_covered_pct"], 50.0);
+    let r = send(
+        admin(),
+        env.admin,
+        &get_request("/dev/v1/inbox?status=open"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(r.status, 200, "{}", r.body);
+    let items = r.json()["items"].as_array().unwrap().clone();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["files"], serde_json::json!([unknown]));
+    assert_eq!(items[0]["kind"], "would_block");
+    let id = items[0]["id"].as_str().unwrap().to_owned();
+    let r = send(admin(), env.admin, &get_request("/dev/v1/inbox/coverage"))
+        .await
+        .unwrap();
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(r.json()["apps_unmanaged"], 1);
+
+    // Assign, then approve: a review item is made and linked, no rule added.
+    let r = send(
+        admin(),
+        env.admin,
+        &post_json(
+            "/dev/v1/inbox/actions",
+            serde_json::json!({"items": [id], "actor": "ann",
+                               "action": {"type": "assign", "to": "bob"}}),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(r.json()["results"][0]["status"], 200, "{}", r.body);
+    assert_eq!(r.json()["results"][0]["item"]["assignee"], "bob");
+    let r = send(
+        admin(),
+        env.admin,
+        &post_json(
+            "/dev/v1/inbox/actions",
+            serde_json::json!({"items": [id], "actor": "ann", "reason": "pilot tool",
+                               "action": {"type": "approve"}}),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(r.status, 200, "{}", r.body);
+    let result = &r.json()["results"][0];
+    assert_eq!(result["status"], 200, "{}", r.body);
+    assert_eq!(result["item"]["status"], "awaiting_policy");
+    let r = send(
+        admin(),
+        env.admin,
+        &get_request(&format!("/dev/v1/inbox/{id}")),
+    )
+    .await
+    .unwrap();
+    assert_eq!(r.status, 200, "{}", r.body);
+    let v = r.json();
+    let linked = v["review_items"].as_array().unwrap();
+    assert_eq!(linked.len(), 1, "{v}");
+    assert_eq!(linked[0]["files"], serde_json::json!([unknown]));
+    assert!(
+        ["proposed", "held"].contains(&linked[0]["status"].as_str().unwrap()),
+        "{v}"
+    );
+    let actions: Vec<&str> = v["history"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["action"]["type"].as_str().unwrap())
+        .collect();
+    assert_eq!(actions, ["opened", "assign", "approve"]);
+    // Approving again is refused for that item.
+    let r = send(
+        admin(),
+        env.admin,
+        &post_json(
+            "/dev/v1/inbox/actions",
+            serde_json::json!({"items": [id], "actor": "ann", "action": {"type": "approve"}}),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(r.json()["results"][0]["status"], 409, "{}", r.body);
+    // Still waiting: the published policy has not changed.
+    let r = send(admin(), env.admin, &post("/dev/v1/inbox/refresh", b"{}"))
+        .await
+        .unwrap();
+    assert_eq!(r.json()["resolved"], 0, "{}", r.body);
+
+    // A policy that allows it is published: the item resolves.
+    env.dev
+        .publish(&audit_bundle_with(&[&allowed, &unknown]), 4)
+        .unwrap();
+    let r = send(admin(), env.admin, &post("/dev/v1/inbox/refresh", b"{}"))
+        .await
+        .unwrap();
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(r.json()["resolved"], 1, "{}", r.body);
+    assert_eq!(r.json()["coverage"]["coverage_pct"], 100.0);
+    let r = send(
+        admin(),
+        env.admin,
+        &get_request("/dev/v1/inbox?status=resolved"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        r.json()["items"][0]["resolution"]["type"],
+        "covered_by_rule",
+        "{}",
+        r.body
+    );
+
+    // Bad requests.
+    for (path, status) in [
+        ("/dev/v1/inbox?status=maybe".to_owned(), 400),
+        ("/dev/v1/inbox/nope".to_owned(), 400),
+        (
+            "/dev/v1/inbox/019a0000-0000-7000-8000-00000000dead".to_owned(),
+            404,
+        ),
+    ] {
+        let r = send(admin(), env.admin, &get_request(&path)).await.unwrap();
+        assert_eq!(r.status, status, "{path}: {}", r.body);
+    }
+    for (bad, status) in [
+        (&b"nope"[..], 400),
+        (br#"{"items": [], "actor": "ann", "action": {"type": "reopen"}}"#, 400),
+        (
+            br#"{"items": ["019a0000-0000-7000-8000-00000000dead"], "actor": "ann", "action": {"type": "reopen"}}"#,
+            404,
+        ),
+    ] {
+        let r = send(admin(), env.admin, &post("/dev/v1/inbox/actions", bad))
+            .await
+            .unwrap();
+        assert_eq!(r.status, status, "{}: {}", String::from_utf8_lossy(bad), r.body);
+    }
+    for (bad, status) in [
+        (&b"nope"[..], 400),
+        (br#"{"weights": {"devices": 5000}}"#, 422),
+        (br#"{"escalation": {"high_days": 0}}"#, 422),
+    ] {
+        let r = send(admin(), env.admin, &post("/dev/v1/inbox/refresh", bad))
+            .await
+            .unwrap();
+        assert_eq!(
+            r.status,
+            status,
+            "{}: {}",
+            String::from_utf8_lossy(bad),
             r.body
         );
     }

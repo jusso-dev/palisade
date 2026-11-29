@@ -2126,3 +2126,164 @@ async fn discovery_imports_are_tenant_scoped() {
     conn.close().await.unwrap();
     database.close().await;
 }
+
+/// An open inbox item (#79) of group `group`.
+fn inbox_item(n: u128, group: Option<Uuid>, key: &str) -> palisade_server::inbox::Item {
+    serde_json::from_value(serde_json::json!({
+        "id": id(n).to_string(),
+        "group": group.map(|g| g.to_string()),
+        "key": key,
+        "subject": {"type": "file", "sha256": "ab".repeat(32), "name": null},
+        "kind": "unmanaged",
+        "status": "open",
+        "files": ["ab".repeat(32)],
+        "decided_files": 0,
+        "devices": 2,
+        "users": 1,
+        "executions": 6,
+        "would_block": 0,
+        "first_seen": null,
+        "last_seen": null,
+        "signals": {"unsigned": true, "user_writable": false, "masquerade": false,
+                    "propagating": false, "publisher_product": false},
+        "catalogue": null,
+        "score": 35,
+        "band": "low",
+        "opened_at": "2026-11-02T00:00:00.000000Z",
+        "escalated_at": null,
+        "assignee": null,
+        "snoozed_until": null,
+        "ignore": null,
+        "decision": null,
+        "resolution": null,
+    }))
+    .unwrap()
+}
+
+#[tokio::test]
+async fn the_inbox_is_tenant_scoped_and_append_only() {
+    use palisade_proto::events::{TenantId, Timestamp, Uuid7};
+    use palisade_server::inbox::store::{GroupFilter, InboxStore, PgInbox, StoreError};
+    use palisade_server::inbox::{Triage, act};
+    let Some(f) = Fixture::new("inbox").await else {
+        return;
+    };
+    f.migrate().await;
+    let (root, a, b) = (id(1), id(0xa), id(0xb));
+    let (ga, gb) = (id(0xa1), id(0xb1));
+    seed(&f, root, a, ga, "tenant-a").await;
+    seed(&f, root, b, gb, "tenant-b").await;
+    let tenant = |u: Uuid| TenantId(Uuid7::from_bytes(*u.as_bytes()).unwrap());
+    let u7 = |u: Uuid| Uuid7::from_bytes(*u.as_bytes()).unwrap();
+    let database = Database::connect_runtime(&f.settings).unwrap();
+    let store = PgInbox::new(database.clone());
+    let now = Timestamp::from_unix_micros(1_793_577_600_000_000).unwrap();
+
+    let item = inbox_item(0x100, Some(ga), "file:x");
+    let wide = inbox_item(0x101, None, "file:x");
+    let entry = palisade_server::inbox::AuditEntry {
+        item: item.id,
+        key: item.key.clone(),
+        at: now,
+        actor: "engine".into(),
+        action: palisade_server::inbox::Action::Opened,
+        reason: None,
+        from: None,
+        to: palisade_server::inbox::Status::Open,
+    };
+    let saved = store
+        .commit(
+            tenant(a),
+            vec![item.clone(), wide.clone()],
+            vec![entry.clone()],
+        )
+        .await
+        .unwrap();
+    assert_eq!(saved[0].revision, 1);
+    assert_eq!(
+        store.item(tenant(a), item.id).await.unwrap(),
+        Some(saved[0].clone())
+    );
+    assert_eq!(store.history(tenant(a), item.id).await.unwrap(), [entry]);
+    let by = |g| store.items(tenant(a), g);
+    assert_eq!(
+        by(GroupFilter::Is(Some(u7(ga)))).await.unwrap(),
+        [saved[0].clone()]
+    );
+    assert_eq!(by(GroupFilter::Is(None)).await.unwrap(), [saved[1].clone()]);
+    assert_eq!(by(GroupFilter::Any).await.unwrap().len(), 2);
+    // Tenant B sees none of it.
+    assert_eq!(store.item(tenant(b), item.id).await.unwrap(), None);
+    assert!(
+        store
+            .items(tenant(b), GroupFilter::Any)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(store.history(tenant(b), item.id).await.unwrap().is_empty());
+
+    // A stale write loses; so does a second item with a taken key.
+    assert_eq!(
+        store.commit(tenant(a), vec![item.clone()], vec![]).await,
+        Err(StoreError::Stale(item.id))
+    );
+    let dup = inbox_item(0x102, Some(ga), "file:x");
+    assert_eq!(
+        store.commit(tenant(a), vec![dup.clone()], vec![]).await,
+        Err(StoreError::Stale(dup.id))
+    );
+    // A group of another tenant is refused by the foreign key.
+    assert!(
+        store
+            .commit(
+                tenant(a),
+                vec![inbox_item(0x103, Some(gb), "file:y")],
+                vec![]
+            )
+            .await
+            .is_err()
+    );
+
+    // A fresh read saves, with the triage action's history.
+    let mut fresh = saved[0].clone();
+    let e = act(
+        &mut fresh,
+        Triage::Assign {
+            to: Some("bob".into()),
+        },
+        "ann",
+        None,
+        now,
+    )
+    .unwrap();
+    let again = store.commit(tenant(a), vec![fresh], vec![e]).await.unwrap();
+    assert_eq!(again[0].revision, 2);
+    assert_eq!(again[0].assignee.as_deref(), Some("bob"));
+    assert_eq!(store.history(tenant(a), item.id).await.unwrap().len(), 2);
+
+    // History is append-only, items are never deleted, and an item's key
+    // and group never change.
+    let mut tx = database.tenant_tx(&TenantScope::one(a)).await.unwrap();
+    for sql in [
+        "UPDATE palisade.inbox_audit SET actor = 'x'",
+        "DELETE FROM palisade.inbox_audit",
+        "DELETE FROM palisade.inbox_item",
+        "UPDATE palisade.inbox_item SET key = 'other'",
+        "UPDATE palisade.inbox_item SET group_id = NULL",
+    ] {
+        sqlx::query("SAVEPOINT s").execute(tx.conn()).await.unwrap();
+        let err = sqlx::query(sql).execute(tx.conn()).await.unwrap_err();
+        assert_sqlstate(&err, "42501");
+        sqlx::query("ROLLBACK TO SAVEPOINT s")
+            .execute(tx.conn())
+            .await
+            .unwrap();
+    }
+    tx.rollback().await.unwrap();
+
+    let mut conn = f.owner_conn().await;
+    assert!(db::verify_structure(&mut conn).await.unwrap().is_empty());
+    conn.close().await.unwrap();
+    database.close().await;
+}

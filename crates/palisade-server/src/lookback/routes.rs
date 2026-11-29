@@ -80,29 +80,48 @@ impl DevReadiness {
     /// The policy published for the group, decoded and validated, with its
     /// library sets.
     fn published(&self) -> Result<(ValidatedPolicy, BundleSets), String> {
-        let published = self
-            .store
-            .published(self.tenant, self.group)
-            .ok_or("no policy is published for the group; send one as `policy`")?;
-        let limits = BundleLimits::DEFAULT;
-        let envelope = Envelope::decode(&published.envelope, &limits)
-            .map_err(|e| format!("the published envelope does not decode: {e}"))?;
-        let bundle = PolicyBundle::decode(envelope.payload(), &limits)
-            .map_err(|e| format!("the published bundle does not decode: {e}"))?;
-        let policy = bundle
-            .validate()
-            .map_err(|e| format!("the published policy is not valid: {} errors", e.len()))?;
-        Ok((policy, BundleSets::new(&bundle)))
+        published(&self.store, self.tenant, self.group)?
+            .ok_or_else(|| "no policy is published for the group; send one as `policy`".to_owned())
     }
 
     fn devices(&self) -> BTreeSet<HostId> {
-        self.store
-            .devices()
-            .into_iter()
-            .filter(|d| d.tenant == self.tenant && d.group == self.group && !d.revoked)
-            .map(|d| d.device)
-            .collect()
+        group_devices(&self.store, self.tenant, self.group)
     }
+}
+
+/// The policy published for `group`, decoded and validated, with its
+/// library sets; `None` when nothing is published.
+pub(crate) fn published(
+    store: &MemoryStore,
+    tenant: TenantId,
+    group: Uuid7,
+) -> Result<Option<(ValidatedPolicy, BundleSets)>, String> {
+    let Some(published) = store.published(tenant, group) else {
+        return Ok(None);
+    };
+    let limits = BundleLimits::DEFAULT;
+    let envelope = Envelope::decode(&published.envelope, &limits)
+        .map_err(|e| format!("the published envelope does not decode: {e}"))?;
+    let bundle = PolicyBundle::decode(envelope.payload(), &limits)
+        .map_err(|e| format!("the published bundle does not decode: {e}"))?;
+    let policy = bundle
+        .validate()
+        .map_err(|e| format!("the published policy is not valid: {} errors", e.len()))?;
+    Ok(Some((policy, BundleSets::new(&bundle))))
+}
+
+/// The enrolled, unrevoked devices of `group`.
+pub(crate) fn group_devices(
+    store: &MemoryStore,
+    tenant: TenantId,
+    group: Uuid7,
+) -> BTreeSet<HostId> {
+    store
+        .devices()
+        .into_iter()
+        .filter(|d| d.tenant == tenant && d.group == group && !d.revoked)
+        .map(|d| d.device)
+        .collect()
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -120,7 +139,7 @@ struct RunBody {
     params: ReadinessParams,
 }
 
-fn problem(status: StatusCode, detail: impl Into<String>) -> Response {
+pub(crate) fn problem(status: StatusCode, detail: impl Into<String>) -> Response {
     let mut p = Problem::for_status(status);
     p.detail = detail.into();
     p.into_response()
@@ -136,7 +155,7 @@ fn document(v: &serde_json::Value, what: &str) -> Result<PolicyDocument, Box<Res
 }
 
 /// A fresh UUIDv7: 48 bits of milliseconds, the version, and random bits.
-fn new_id(now_secs: i64) -> Option<Uuid7> {
+pub(crate) fn new_id(now_secs: i64) -> Option<Uuid7> {
     let mut bytes = [0u8; 16];
     crate::tls::fill_random(&mut bytes).ok()?;
     let ms = u64::try_from(now_secs.checked_mul(1000)?)

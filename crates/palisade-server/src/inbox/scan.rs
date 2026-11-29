@@ -1,0 +1,587 @@
+//! Finding what no rule handles: every executable file in scope evaluated
+//! against the policy in force, rolled up into subjects (applications,
+//! then publisher and product, then file), with the policy-coverage
+//! metric computed in the same pass.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use palisade_fileid::identity::MASQUERADE_THRESHOLD;
+use palisade_policy::context::EvaluationContext;
+use palisade_policy::decision::TraceId;
+use palisade_policy::evaluate::{Evaluator, Subject as EvalSubject};
+use palisade_policy::facts::PathVariables;
+use palisade_policy::model::{ActionKind, RuleId};
+use palisade_proto::events::{HostId, Sha256Hex, Timestamp, Uuid7};
+use serde::{Deserialize, Serialize};
+
+use super::score::{self, Band, Signals, Weights};
+use super::{CatalogueView, Kind, Subject};
+use crate::analytics::Propagating;
+use crate::apps::{Application, Evidence, FileFacts};
+use crate::catalogue::{Category, Matching};
+use crate::lookback;
+use crate::recommend::draft;
+
+const DAY: i64 = 86_400 * 1_000_000;
+
+/// The window executions are counted over, in days.
+pub const WINDOW_DAYS: i64 = 30;
+
+/// How the policy in force decides one file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "by", rename_all = "snake_case")]
+pub enum FileDecision {
+    /// An explicit allow rule decides it.
+    Allowed {
+        /// The rule.
+        rule: RuleId,
+    },
+    /// An explicit deny rule decides it.
+    Denied {
+        /// The rule.
+        rule: RuleId,
+    },
+    /// Another explicit rule (`ignore`, `audit` and so on) decides it.
+    Other {
+        /// The rule.
+        rule: RuleId,
+    },
+    /// No rule decides it: the default (unknown-application policy or the
+    /// implicit deny) does.
+    Unhandled,
+}
+
+impl FileDecision {
+    /// The deciding rule, if a rule decides.
+    #[must_use]
+    pub const fn rule(self) -> Option<RuleId> {
+        match self {
+            Self::Allowed { rule } | Self::Denied { rule } | Self::Other { rule } => Some(rule),
+            Self::Unhandled => None,
+        }
+    }
+}
+
+fn evaluate(e: &Evaluator<'_>, f: &FileFacts, path: Option<&str>) -> FileDecision {
+    let Some(object_type) = draft::object_type(f) else {
+        return FileDecision::Unhandled;
+    };
+    let facts = draft::object_facts(f, path);
+    let variables = PathVariables::default();
+    let context = EvaluationContext::default();
+    let d = e.evaluate(
+        &EvalSubject {
+            object_type,
+            facts: &facts,
+            variables: &variables,
+            context: &context,
+        },
+        TraceId([0; 16]),
+    );
+    match d.matched_rule() {
+        None => FileDecision::Unhandled,
+        Some(r) if d.action().permits() => FileDecision::Allowed { rule: r.rule_id },
+        Some(r) if d.action() == ActionKind::Deny => FileDecision::Denied { rule: r.rule_id },
+        Some(r) => FileDecision::Other { rule: r.rule_id },
+    }
+}
+
+/// How `current` decides the file. Without a policy every file is
+/// unhandled. The file is first evaluated without a path; if no rule
+/// decides it, and every place it was seen is a fixed disk users cannot
+/// write, it is evaluated at each place and is decided only if one rule
+/// kind decides it everywhere. A path that is not proven safe is never
+/// claimed, so a path rule only counts where its path is.
+#[must_use]
+pub fn decide(
+    current: Option<&Evaluator<'_>>,
+    f: &FileFacts,
+    sightings: &[crate::apps::Sighting],
+) -> FileDecision {
+    let Some(e) = current else {
+        return FileDecision::Unhandled;
+    };
+    let plain = evaluate(e, f, None);
+    if plain != FileDecision::Unhandled || sightings.is_empty() {
+        return plain;
+    }
+    let mut out: Option<FileDecision> = None;
+    for s in sightings {
+        let safe = s.user_writable == Some(false) && s.fixed_volume == Some(true);
+        let Some(path) = s.path.as_deref().filter(|_| safe) else {
+            return FileDecision::Unhandled;
+        };
+        let d = evaluate(e, f, Some(path));
+        let same_kind = |a: FileDecision, b: FileDecision| {
+            std::mem::discriminant(&a) == std::mem::discriminant(&b)
+        };
+        match out {
+            _ if d == FileDecision::Unhandled => return FileDecision::Unhandled,
+            Some(prev) if !same_kind(prev, d) => return FileDecision::Unhandled,
+            _ => out = Some(out.unwrap_or(d)),
+        }
+    }
+    out.unwrap_or(FileDecision::Unhandled)
+}
+
+/// The devices and time an inbox build looks at.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Scope {
+    /// The group, if the scope is one.
+    pub group: Option<Uuid7>,
+    /// Only these devices; every device when `None`.
+    pub devices: Option<BTreeSet<HostId>>,
+}
+
+impl Scope {
+    fn has(&self, d: HostId) -> bool {
+        self.devices.as_ref().is_none_or(|s| s.contains(&d))
+    }
+}
+
+/// Everything a scan reads besides the evidence.
+#[derive(Clone, Copy)]
+pub struct Inputs<'a> {
+    /// The grouped applications (#72).
+    pub applications: &'a [Application],
+    /// The policy in force for the scope, if any.
+    pub current: Option<&'a Evaluator<'a>>,
+    /// The catalogue's matching of the applications (#78), if any.
+    pub catalogue: Option<&'a Matching>,
+    /// Files spreading without approval (#76), if computed.
+    pub propagating: &'a [Propagating],
+    /// A lookback report for the scope (#71), if one ran: its top items'
+    /// would-blocks and blocks add to what the evidence shows.
+    pub lookback: Option<&'a lookback::Report>,
+    /// The score weights.
+    pub weights: &'a Weights,
+}
+
+/// A subject no rule fully handles: what the scan found, before it is
+/// merged with the stored inbox.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Candidate {
+    /// `app:<id>`, `product:<publisher>|<product>` or `file:<sha256>`.
+    pub key: String,
+    /// What it is.
+    pub subject: Subject,
+    /// What kind of item.
+    pub kind: Kind,
+    /// Its files no rule decides.
+    pub files: Vec<Sha256Hex>,
+    /// Its files a rule decides.
+    pub decided_files: usize,
+    /// Devices its files are on.
+    pub devices: u64,
+    /// Users who ran its files.
+    pub users: u64,
+    /// Executions and loads in the last 30 days.
+    pub executions: u64,
+    /// Blocked and would-block executions.
+    pub would_block: u64,
+    /// First seen.
+    pub first_seen: Option<Timestamp>,
+    /// Last seen.
+    pub last_seen: Option<Timestamp>,
+    /// What the score read.
+    pub signals: SignalView,
+    /// The catalogue's view, if it matched.
+    pub catalogue: Option<CatalogueView>,
+    /// The priority score.
+    pub score: u64,
+    /// Its band.
+    pub band: Band,
+}
+
+/// The risk flags behind a score, for display.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SignalView {
+    /// A file has no trusted publisher.
+    pub unsigned: bool,
+    /// A file was seen in a folder users can write.
+    pub user_writable: bool,
+    /// A file masquerades.
+    pub masquerade: bool,
+    /// A file is spreading without approval.
+    pub propagating: bool,
+    /// Every file has a trusted publisher and product name.
+    pub publisher_product: bool,
+}
+
+/// A subject every file of which a rule decides.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Decided {
+    /// The subject's key.
+    pub key: String,
+    /// The deciding rules.
+    pub rules: Vec<RuleId>,
+    /// Every file is denied.
+    pub denied: bool,
+}
+
+/// Policy coverage for one scope (#79): the share of applications,
+/// executions and devices explicit rules decide.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Coverage {
+    /// The group, if the scope is one.
+    pub group: Option<Uuid7>,
+    /// Whether a policy was given. Without one nothing is decided.
+    pub policy: bool,
+    /// Subjects (applications, publisher and product, files) seen.
+    pub apps_detected: usize,
+    /// Of those, every file decided by an explicit rule.
+    pub apps_decided: usize,
+    /// Of those decided, every file denied.
+    pub apps_denied: usize,
+    /// Subjects with a file no rule decides.
+    pub apps_unmanaged: usize,
+    /// `apps_decided` over `apps_detected`, in percent; 100 with nothing
+    /// detected.
+    pub coverage_pct: f64,
+    /// Executable files seen.
+    pub files_detected: usize,
+    /// Of those, decided by an explicit rule.
+    pub files_decided: usize,
+    /// Executions and loads in the last 30 days.
+    pub executions: u64,
+    /// Of those, of files an explicit allow rule decides.
+    pub executions_allowed: u64,
+    /// Of those, of files an explicit deny rule decides.
+    pub executions_denied: u64,
+    /// `executions_allowed` over `executions`, in percent: what runs
+    /// because a person decided it should (#79 `executions_covered_pct`).
+    pub executions_covered_pct: f64,
+    /// Executions of files any explicit rule decides, in percent.
+    pub executions_decided_pct: f64,
+    /// Devices with executions in the last 30 days.
+    pub devices: usize,
+    /// Of those, devices whose every execution is of a decided file.
+    pub devices_decided: usize,
+    /// `devices_decided` over `devices`, in percent.
+    pub devices_decided_pct: f64,
+}
+
+/// What a scan found.
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+pub struct Scan {
+    /// Subjects no rule fully handles, highest score first.
+    pub candidates: Vec<Candidate>,
+    /// Subjects rules fully handle.
+    pub decided: Vec<Decided>,
+    /// The coverage metric.
+    pub coverage: Coverage,
+}
+
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "a share for display; counts far below 2^52"
+)]
+fn pct(part: u64, whole: u64) -> f64 {
+    if whole == 0 {
+        100.0
+    } else {
+        part as f64 * 100.0 / whole as f64
+    }
+}
+
+fn usize64(n: usize) -> u64 {
+    u64::try_from(n).unwrap_or(u64::MAX)
+}
+
+fn within(t: Timestamp, now: Timestamp) -> bool {
+    t <= now && now.unix_micros() - t.unix_micros() < WINDOW_DAYS * DAY
+}
+
+#[derive(Default)]
+struct Tally {
+    devices: BTreeSet<HostId>,
+    users: BTreeSet<String>,
+    executions: u64,
+    would_block: u64,
+    first: Option<Timestamp>,
+    last: Option<Timestamp>,
+}
+
+impl Tally {
+    fn seen(&mut self, t: Option<Timestamp>) {
+        if let Some(t) = t {
+            self.first = Some(self.first.map_or(t, |f| f.min(t)));
+            self.last = Some(self.last.map_or(t, |l| l.max(t)));
+        }
+    }
+}
+
+/// Scans `evidence` within `scope`: every executable file's decision under
+/// the policy in force, rolled up into subjects. An application is one
+/// subject; a file in no application falls back to its trusted publisher
+/// and product, and then to the file itself.
+#[must_use]
+pub fn scan(evidence: &Evidence, scope: &Scope, inputs: &Inputs<'_>, now: Timestamp) -> Scan {
+    // Per file, in scope.
+    let mut tallies: BTreeMap<Sha256Hex, Tally> = BTreeMap::new();
+    let mut device_execs: BTreeMap<HostId, Vec<Sha256Hex>> = BTreeMap::new();
+    for (sha, list) in &evidence.sightings {
+        for s in list.iter().filter(|s| scope.has(s.device)) {
+            let t = tallies.entry(*sha).or_default();
+            t.devices.insert(s.device);
+            t.seen(s.first_seen);
+        }
+    }
+    for x in evidence.executions.iter().filter(|x| scope.has(x.device)) {
+        let t = tallies.entry(x.sha256).or_default();
+        t.devices.insert(x.device);
+        t.seen(Some(x.at));
+        if within(x.at, now) {
+            t.executions += 1;
+            device_execs.entry(x.device).or_default().push(x.sha256);
+            if let Some(u) = &x.user {
+                t.users.insert(u.clone());
+            }
+        }
+        if x.blocked {
+            t.would_block += 1;
+        }
+    }
+    let mut lookback_blocked: BTreeSet<Sha256Hex> = BTreeSet::new();
+    if let Some(r) = inputs.lookback {
+        for item in &r.top_items {
+            let Some(sha) = item
+                .key
+                .strip_prefix("sha256:")
+                .and_then(|h| h.parse::<Sha256Hex>().ok())
+            else {
+                continue;
+            };
+            if let Some(t) = tallies.get_mut(&sha) {
+                t.would_block = t
+                    .would_block
+                    .max(item.totals.would_block + item.totals.blocked);
+            }
+            if item.totals.blocked > 0 {
+                lookback_blocked.insert(sha);
+            }
+        }
+    }
+    // Only executable files, with a record.
+    let files: BTreeMap<Sha256Hex, &FileFacts> = tallies
+        .keys()
+        .filter_map(|s| evidence.files.get(s).map(|f| (*s, f)))
+        .filter(|(_, f)| !f.empty && draft::object_type(f).is_some())
+        .collect();
+    let empty = Vec::new();
+    let decisions: BTreeMap<Sha256Hex, FileDecision> = files
+        .iter()
+        .map(|(s, f)| {
+            let sightings = evidence.sightings.get(s).unwrap_or(&empty);
+            (*s, decide(inputs.current, f, sightings))
+        })
+        .collect();
+    let propagating: BTreeSet<Sha256Hex> = inputs.propagating.iter().map(|p| p.sha256).collect();
+
+    // Subjects.
+    let mut subjects: Vec<(String, Subject, Vec<Sha256Hex>, Option<Uuid7>)> = Vec::new();
+    let mut placed = BTreeSet::new();
+    for a in inputs.applications {
+        let members: Vec<Sha256Hex> = a
+            .members
+            .iter()
+            .map(|m| m.sha256)
+            .filter(|s| files.contains_key(s))
+            .collect();
+        if members.is_empty() {
+            continue;
+        }
+        placed.extend(members.iter().copied());
+        subjects.push((
+            format!("app:{}", a.id),
+            Subject::Application {
+                id: a.id,
+                name: a.name.clone(),
+            },
+            members,
+            Some(a.id),
+        ));
+    }
+    let mut products: BTreeMap<(String, String), Vec<Sha256Hex>> = BTreeMap::new();
+    for (sha, f) in files.iter().filter(|(s, _)| !placed.contains(*s)) {
+        match (f.publisher.as_deref(), f.product()) {
+            (Some(p), Some(n)) => products
+                .entry((p.to_owned(), n.to_owned()))
+                .or_default()
+                .push(*sha),
+            _ => subjects.push((
+                format!("file:{sha}"),
+                Subject::File {
+                    sha256: *sha,
+                    name: f.file_name.clone(),
+                },
+                vec![*sha],
+                None,
+            )),
+        }
+    }
+    for ((publisher, product), list) in products {
+        subjects.push((
+            format!("product:{publisher}|{product}"),
+            Subject::Product { publisher, product },
+            list,
+            None,
+        ));
+    }
+
+    let mut out = Scan::default();
+    for (key, subject, members, app) in subjects {
+        let undecided: Vec<Sha256Hex> = members
+            .iter()
+            .filter(|s| decisions.get(s).is_none_or(|d| d.rule().is_none()))
+            .copied()
+            .collect();
+        if undecided.is_empty() {
+            let rules: BTreeSet<RuleId> = members
+                .iter()
+                .filter_map(|s| decisions.get(s).and_then(|d| d.rule()))
+                .collect();
+            let denied = members
+                .iter()
+                .all(|s| matches!(decisions.get(s), Some(FileDecision::Denied { .. })));
+            out.decided.push(Decided {
+                key,
+                rules: rules.into_iter().collect(),
+                denied,
+            });
+            continue;
+        }
+        let mut t = Tally::default();
+        let mut signals = Signals::default();
+        let mut view = SignalView {
+            publisher_product: true,
+            ..SignalView::default()
+        };
+        for s in &members {
+            let Some(ft) = tallies.get(s) else { continue };
+            t.devices.extend(ft.devices.iter().copied());
+            t.users.extend(ft.users.iter().cloned());
+            t.executions += ft.executions;
+            t.would_block += ft.would_block;
+            t.seen(ft.first);
+            t.seen(ft.last);
+            let f = files.get(s);
+            view.unsigned |= f.is_some_and(|f| f.publisher.is_none());
+            view.publisher_product &=
+                f.is_some_and(|f| f.publisher.is_some() && f.product().is_some());
+            view.masquerade |= f.is_some_and(|f| f.masquerade >= MASQUERADE_THRESHOLD);
+            view.propagating |= propagating.contains(s);
+            view.user_writable |= evidence
+                .sightings
+                .get(s)
+                .into_iter()
+                .flatten()
+                .any(|x| scope.has(x.device) && x.user_writable == Some(true));
+        }
+        let catalogue = app.and_then(|id| {
+            inputs
+                .catalogue?
+                .assessed
+                .iter()
+                .find(|a| a.application == id)
+                .map(|a| CatalogueView {
+                    entry: a.entry.clone(),
+                    name: a.name.clone(),
+                    category: a.category,
+                    combined: a.combined,
+                    review_priority: a.review_priority,
+                    end_of_life: a.end_of_life,
+                    known_malicious: a.category == Category::KnownMalicious,
+                })
+        });
+        signals.devices = usize64(t.devices.len());
+        signals.executions = t.executions;
+        signals.would_block = t.would_block;
+        signals.unsigned = view.unsigned;
+        signals.user_writable = view.user_writable;
+        signals.masquerade = view.masquerade;
+        signals.propagating = view.propagating;
+        signals.publisher_product = view.publisher_product;
+        if let Some(c) = &catalogue {
+            signals.catalogue_combined = Some(c.combined);
+            signals.review_priority = c.review_priority;
+            signals.end_of_life = c.end_of_life;
+            signals.known_malicious = c.known_malicious;
+        }
+        let score = score::score(&signals, inputs.weights);
+        let kind = if members.iter().any(|s| lookback_blocked.contains(s)) {
+            Kind::Blocked
+        } else if view.propagating {
+            Kind::Propagating
+        } else if t.would_block > 0 {
+            Kind::WouldBlock
+        } else {
+            Kind::Unmanaged
+        };
+        out.candidates.push(Candidate {
+            key,
+            subject,
+            kind,
+            decided_files: members.len() - undecided.len(),
+            files: undecided,
+            devices: signals.devices,
+            users: usize64(t.users.len()),
+            executions: t.executions,
+            would_block: t.would_block,
+            first_seen: t.first,
+            last_seen: t.last,
+            signals: view,
+            catalogue,
+            score,
+            band: inputs.weights.band(score),
+        });
+    }
+    out.candidates
+        .sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.key.cmp(&b.key)));
+    out.decided.sort_by(|a, b| a.key.cmp(&b.key));
+
+    // Coverage.
+    let mut c = Coverage {
+        group: scope.group,
+        policy: inputs.current.is_some(),
+        apps_detected: out.candidates.len() + out.decided.len(),
+        apps_decided: out.decided.len(),
+        apps_denied: out.decided.iter().filter(|d| d.denied).count(),
+        apps_unmanaged: out.candidates.len(),
+        files_detected: decisions.len(),
+        files_decided: decisions.values().filter(|d| d.rule().is_some()).count(),
+        ..Coverage::default()
+    };
+    c.coverage_pct = pct(usize64(c.apps_decided), usize64(c.apps_detected));
+    for list in device_execs.values() {
+        let mut all_decided = true;
+        let mut counted = false;
+        for s in list {
+            let Some(d) = decisions.get(s) else { continue };
+            counted = true;
+            c.executions += 1;
+            match d {
+                FileDecision::Allowed { .. } => c.executions_allowed += 1,
+                FileDecision::Denied { .. } => c.executions_denied += 1,
+                FileDecision::Other { .. } => {}
+                FileDecision::Unhandled => all_decided = false,
+            }
+        }
+        if counted {
+            c.devices += 1;
+            c.devices_decided += usize::from(all_decided);
+        }
+    }
+    let decided_execs: u64 = device_execs
+        .values()
+        .flatten()
+        .filter(|s| decisions.get(s).is_some_and(|d| d.rule().is_some()))
+        .count()
+        .try_into()
+        .unwrap_or(u64::MAX);
+    c.executions_covered_pct = pct(c.executions_allowed, c.executions);
+    c.executions_decided_pct = pct(decided_execs, c.executions);
+    c.devices_decided_pct = pct(usize64(c.devices_decided), usize64(c.devices));
+    out.coverage = c;
+    out
+}

@@ -12,6 +12,7 @@ pub mod discovery;
 pub mod enrol;
 pub mod health;
 pub mod http;
+pub mod inbox;
 pub mod lookback;
 pub mod net;
 pub mod problem;
