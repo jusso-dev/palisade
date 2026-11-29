@@ -266,8 +266,15 @@ impl Outbox {
     /// Forgets which identities the server holds (`reset_uploaded`).
     pub fn reset_uploaded(&mut self) {
         self.uploaded.clear();
-        self.lacking.clear();
         self.unavailable.clear();
+        // Server requests waiting to go keep their bypass: the server asked
+        // for them, so they are uploaded without negotiation.
+        let pending = &self.pending;
+        self.lacking.retain(|h| {
+            pending
+                .get(h)
+                .is_some_and(|w| w.trigger == Trigger::ServerRequest)
+        });
     }
 
     /// Whether the server is known to hold `sha256` at this library version.
@@ -582,7 +589,8 @@ pub enum FileOutcome {
     Refused(RefusalReason),
     /// The server says the bytes it received have another hash.
     ServerMismatch,
-    /// Interrupted; the next attempt resumes.
+    /// Interrupted; it resumes on the next round, from where the server
+    /// stands.
     Interrupted(String),
 }
 
@@ -595,7 +603,14 @@ pub struct RepoSync<F> {
     pub policy: FileUploadPolicy,
     files: F,
     limit: HourlyLimit,
+    /// File requests cut off mid-upload, resumed on later rounds until they
+    /// complete or are refused.
+    interrupted: Vec<FileRequest>,
 }
+
+/// The most interrupted file requests kept for resumption; past it the
+/// oldest is abandoned (and logged).
+pub const MAX_INTERRUPTED: usize = 16;
 
 impl<F> std::fmt::Debug for RepoSync<F> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -620,6 +635,7 @@ impl<F: FileAccess> RepoSync<F> {
             policy,
             files,
             limit: HourlyLimit::default(),
+            interrupted: Vec::new(),
         }
     }
 
@@ -695,7 +711,14 @@ impl<F: FileAccess> RepoSync<F> {
         Ok(report)
     }
 
-    /// Handles the commands from a check-in reply.
+    /// The file requests waiting to resume.
+    #[must_use]
+    pub fn interrupted(&self) -> &[FileRequest] {
+        &self.interrupted
+    }
+
+    /// Handles the commands from a check-in reply, then resumes file
+    /// uploads interrupted in earlier rounds.
     pub async fn handle(
         &mut self,
         commands: &[Command],
@@ -703,6 +726,7 @@ impl<F: FileAccess> RepoSync<F> {
         now: Instant,
     ) -> Vec<(Command, Option<FileOutcome>)> {
         let mut out = Vec::new();
+        let retries = std::mem::take(&mut self.interrupted);
         for c in commands {
             let outcome = match c {
                 Command::ResetUploaded { .. } => {
@@ -734,6 +758,14 @@ impl<F: FileAccess> RepoSync<F> {
             };
             out.push((c.clone(), outcome));
         }
+        for request in retries {
+            // A request the server sent again this round was handled above.
+            if commands.iter().any(|c| c.id() == request.id) {
+                continue;
+            }
+            let outcome = self.upload_file(&request, transport, now).await;
+            out.push((Command::UploadFile(request), Some(outcome)));
+        }
         out
     }
 
@@ -757,6 +789,14 @@ impl<F: FileAccess> RepoSync<F> {
                 Err(e) => FileOutcome::Interrupted(e.to_string()),
             },
         };
+        self.interrupted.retain(|r| r.id != request.id);
+        if matches!(outcome, FileOutcome::Interrupted(_)) {
+            if self.interrupted.len() >= MAX_INTERRUPTED {
+                let dropped = self.interrupted.remove(0);
+                tracing::warn!(event = "repo.file.abandoned", request = %dropped.id, sha256 = %dropped.sha256, "too many interrupted file uploads; the oldest is abandoned");
+            }
+            self.interrupted.push(request.clone());
+        }
         match &outcome {
             FileOutcome::Uploaded { sent } => tracing::info!(
                 event = "repo.file.uploaded",

@@ -704,3 +704,89 @@ fn discovered_hashes_compute_records_only_when_the_server_lacks_them() {
         computed: std::sync::atomic::AtomicUsize::new(0),
     });
 }
+
+#[test]
+fn an_interrupted_upload_resumes_on_later_rounds_without_a_new_command() {
+    let mut body = b"MZ".to_vec();
+    body.extend((0..3 * 1024 * 1024u32).map(|i| (i % 249) as u8));
+    let s = repo::content_sha256(&body);
+    let server = FakeServer::default();
+    server.drop_after_chunks.set(Some(2));
+    let mut sync = RepoSync::new(
+        Outbox::new(lib()),
+        FileUploadPolicy::default(),
+        Files::with(r"C:\Tools\big.exe", &body),
+    );
+    let t = Instant::now();
+    let cmd = Command::UploadFile(request(s, None, repo::DEFAULT_MAX_FILE));
+    let out = block_on(sync.handle(std::slice::from_ref(&cmd), &server, t));
+    assert!(matches!(out[0].1, Some(FileOutcome::Interrupted(_))));
+    assert_eq!(sync.interrupted().len(), 1);
+    // The next round has no command; the upload resumes and completes.
+    let out = block_on(sync.handle(&[], &server, t));
+    assert!(
+        matches!(out[0].1, Some(FileOutcome::Uploaded { .. })),
+        "{out:?}"
+    );
+    assert_eq!(*server.bytes.borrow(), body);
+    assert!(sync.interrupted().is_empty());
+    assert!(block_on(sync.handle(&[], &server, t)).is_empty());
+
+    // The same request sent again in the round it would resume is handled
+    // once.
+    let server = FakeServer::default();
+    server.drop_after_chunks.set(Some(1));
+    block_on(sync.handle(std::slice::from_ref(&cmd), &server, t));
+    assert_eq!(sync.interrupted().len(), 1);
+    let out = block_on(sync.handle(std::slice::from_ref(&cmd), &server, t));
+    assert_eq!(out.len(), 1);
+    assert!(sync.interrupted().is_empty());
+}
+
+#[test]
+fn interrupted_requests_are_bounded() {
+    let body = b"MZ tool".to_vec();
+    let s = repo::content_sha256(&body);
+    let mut sync = RepoSync::new(
+        Outbox::new(lib()),
+        FileUploadPolicy {
+            max_files_per_hour: u32::MAX,
+            ..FileUploadPolicy::default()
+        },
+        Files::with(r"C:\T\t.exe", &body),
+    );
+    let t = Instant::now();
+    for n in 0..u32::try_from(MAX_INTERRUPTED + 3).unwrap() {
+        let server = FakeServer::default();
+        server.drop_after_chunks.set(Some(0));
+        let mut r = request(s, None, 100);
+        r.id = Uuid7::from_str(&format!("019a0000-0000-7000-8000-00000001{n:04x}")).unwrap();
+        block_on(sync.upload_file(&r, &server, t));
+    }
+    assert_eq!(sync.interrupted().len(), MAX_INTERRUPTED);
+}
+
+#[test]
+fn a_reset_keeps_pending_server_requests_uploadable() {
+    let server = FakeServer::default();
+    // The server already holds it, but asks for a recomputed record.
+    server.held.borrow_mut().insert(sha(1));
+    let mut sync = RepoSync::new(Outbox::new(lib()), FileUploadPolicy::default(), NoFiles);
+    sync.outbox
+        .offer(sha(1), pending(sha(1), Trigger::ServerRequest));
+    sync.outbox
+        .offer(sha(2), pending(sha(2), Trigger::Inventory));
+    sync.outbox.negotiated(&[sha(2)], &[sha(2)]);
+    sync.outbox.reset_uploaded();
+    let r = block_on(sync.sync(&server, false)).unwrap();
+    // sha(1) goes without negotiation; sha(2) negotiates again.
+    assert_eq!(r.negotiated, 1);
+    assert!(
+        server
+            .uploads
+            .borrow()
+            .iter()
+            .flatten()
+            .any(|h| *h == sha(1))
+    );
+}
