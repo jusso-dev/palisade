@@ -2,10 +2,13 @@
 
 use super::{ErrorCode, Validator, serde_name};
 use crate::mode::strictness;
+use crate::model::learning::limits::{MAX_ENTRIES, POST_TRIGGER_MAX_SECS, POST_TRIGGER_MIN_SECS};
 use crate::model::mode::limits::{
     DISCONNECTED_AFTER_MAX, DISCONNECTED_AFTER_MIN, TIME_BOX_MAX_SECS, TIME_BOX_MIN_SECS,
 };
-use crate::model::{Action, EnforcementOverride, Mode, ModeTimeBox, PolicyDocument, RuleSetKind};
+use crate::model::{
+    Action, EnforcementOverride, LearningScope, Mode, ModeTimeBox, PolicyDocument, RuleSetKind,
+};
 
 impl Validator {
     pub(super) fn modes(&mut self, doc: &PolicyDocument) {
@@ -59,6 +62,9 @@ impl Validator {
         }
         if let Some(b) = &o.time_box {
             self.time_box(policy.mode, b);
+        }
+        if let Some(l) = &o.learning {
+            self.learning(l);
         }
         for (i, set) in doc.rule_sets.iter().enumerate() {
             for (j, rule) in set.rules.iter().enumerate() {
@@ -148,9 +154,66 @@ impl Validator {
     }
 }
 
+impl Validator {
+    /// A learning scope (#70): patterns that compile, users that are SIDs,
+    /// at most 64 entries a list, unique object types, and
+    /// `post_trigger_secs` only with triggers, in range.
+    fn learning(&mut self, l: &LearningScope) {
+        const PATH: &str = "/policy/mode_options/learning";
+        for (name, len) in [
+            ("paths", l.paths.len()),
+            ("processes", l.processes.len()),
+            ("users", l.users.len()),
+            ("triggers", l.triggers.len()),
+            ("extra_denied", l.extra_denied.len()),
+        ] {
+            if len > MAX_ENTRIES {
+                self.push(
+                    ErrorCode::InvalidValueCount,
+                    &format!("{PATH}/{name}"),
+                    format!("at most {MAX_ENTRIES} entries"),
+                );
+            }
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        for (i, t) in l.object_types.iter().enumerate() {
+            if !seen.insert(*t) {
+                self.push(
+                    ErrorCode::DuplicateObjectType,
+                    &format!("{PATH}/object_types/{i}"),
+                    format!("`{t}` is listed twice"),
+                );
+            }
+        }
+        match l.post_trigger_secs {
+            Some(_) if l.triggers.is_empty() => self.push(
+                ErrorCode::OptionNotApplicable,
+                &format!("{PATH}/post_trigger_secs"),
+                "`post_trigger_secs` only applies with `triggers`",
+            ),
+            Some(s) if !(POST_TRIGGER_MIN_SECS..=POST_TRIGGER_MAX_SECS).contains(&s) => self.push(
+                ErrorCode::SettingOutOfRange,
+                &format!("{PATH}/post_trigger_secs"),
+                format!("{s} is outside {POST_TRIGGER_MIN_SECS}..={POST_TRIGGER_MAX_SECS}"),
+            ),
+            _ => {}
+        }
+        if let Err(errors) = crate::learning::CompiledScope::compile(l) {
+            for e in errors {
+                self.push(
+                    ErrorCode::InvalidValue,
+                    &format!("{PATH}{}", e.path),
+                    e.message,
+                );
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use crate::model::{Mode, ObjectType, PolicyDocument, RuleSetKind};
+    use crate::model::learning::limits::MAX_ENTRIES;
+    use crate::model::{LearningScope, Mode, ObjectType, PolicyDocument, RuleSetKind};
     use crate::validate::ErrorCode;
 
     fn doc(mode: Mode) -> PolicyDocument {
@@ -409,6 +472,56 @@ mod tests {
         b.ticket = Some("CHG-1".to_owned());
         let mut d = doc(Mode::Enforce);
         d.policy.mode_options.time_box = Some(b);
+        assert!(codes(d).is_empty());
+    }
+
+    #[test]
+    fn a_learning_scope_is_checked() {
+        const P: &str = "/policy/mode_options/learning";
+        let mut d = doc(Mode::Enforce);
+        d.policy.mode_options.learning = Some(
+            serde_json::from_value(serde_json::json!({
+                "paths": ["%PROGRAMFILES%\\Vendor\\*", "%NOPE%\\x"],
+                "processes": [{"path": "**\\setup.exe"}],
+                "users": ["S-1-5-21-1-2-3-1001", "nobody"],
+                "object_types": ["executable", "executable"],
+                "post_trigger_secs": 3600,
+            }))
+            .unwrap(),
+        );
+        let mut got = codes(d);
+        got.sort();
+        let mut want = vec![
+            (ErrorCode::InvalidValue, format!("{P}/paths/1")),
+            (ErrorCode::InvalidValue, format!("{P}/users/1")),
+            (
+                ErrorCode::DuplicateObjectType,
+                format!("{P}/object_types/1"),
+            ),
+            (
+                ErrorCode::OptionNotApplicable,
+                format!("{P}/post_trigger_secs"),
+            ),
+        ];
+        want.sort();
+        assert_eq!(got, want);
+
+        let mut d = doc(Mode::Enforce);
+        d.policy.mode_options.learning = Some(LearningScope {
+            triggers: vec![crate::model::LearningTrigger::InstallDetected],
+            post_trigger_secs: Some(60),
+            extra_denied: vec!["x".to_owned(); MAX_ENTRIES + 1],
+            ..LearningScope::default()
+        });
+        let got = codes(d);
+        assert!(got.contains(&(
+            ErrorCode::SettingOutOfRange,
+            format!("{P}/post_trigger_secs")
+        )));
+        assert!(got.contains(&(ErrorCode::InvalidValueCount, format!("{P}/extra_denied"))));
+
+        let mut d = doc(Mode::Enforce);
+        d.policy.mode_options.learning = Some(LearningScope::default());
         assert!(codes(d).is_empty());
     }
 }

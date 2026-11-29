@@ -1587,6 +1587,13 @@ impl<'a, 'h> Builder<'a, 'h> {
                 .into_iter()
                 .find_map(|(_, d)| d.policy.mode_options.time_box.clone())
         });
+        // So is a learning scope (#70): the nearest layer's applies whole,
+        // since mixing the filters of two layers could widen either.
+        out.learning = self.layers.iter().rev().find_map(|layer| {
+            self.policies(layer)
+                .into_iter()
+                .find_map(|(_, d)| d.policy.mode_options.learning.clone())
+        });
         (out, prov)
     }
 

@@ -16,6 +16,7 @@
 
 pub mod action;
 pub mod effects;
+pub mod learning;
 pub mod lifecycle;
 pub mod mode;
 pub mod precedence;
@@ -33,6 +34,7 @@ pub use action::{
     TrustSourceDirective, UnknownAs,
 };
 pub use effects::{Effects, EventSeverity, LogLevel, Notify, ResolvedEffects, Upload};
+pub use learning::{GenerationStyle, LearningScope, LearningTrigger, ProcessScope};
 pub use lifecycle::{
     Date, FindingSeverity, GovernanceSettings, OnExpire, RiskRating, RuleSource, Timestamp,
 };

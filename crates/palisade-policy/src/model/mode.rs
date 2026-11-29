@@ -59,6 +59,11 @@ pub struct ModeOptions {
     /// by itself, offline too. Unset means none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub time_box: Option<ModeTimeBox>,
+    /// What learning mode learns from (#70): paths, process trees, users,
+    /// object types and triggers. Unset means every learning candidate,
+    /// with the built-in location rules ([`crate::learning`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub learning: Option<super::LearningScope>,
 }
 
 /// A time-boxed base mode carried in the policy (#69, `mode_until`).

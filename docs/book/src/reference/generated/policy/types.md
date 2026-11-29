@@ -268,6 +268,15 @@ How serious a policy-assistant finding is (#40).
 | `warning` | Probably a mistake or a risk. |
 | `error` | Blocks publishing unless a tenant administrator overrides it. |
 
+## GenerationStyle
+
+What the recommendations made from a window look like (#74).
+
+| Value | Meaning |
+|---|---|
+| `recommended_rules` | Publisher and path rules where the location allows them, hashes otherwise. The default. |
+| `hashes_only` | Hash rules only. |
+
 ## Level
 
 How an unknown object is handled. The variants are declared from least
