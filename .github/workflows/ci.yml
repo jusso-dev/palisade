@@ -302,6 +302,22 @@ jobs:
         if: ${{ !cancelled() }}
         run: cargo xtask test-summary postgres target/nextest/ci/junit.xml
 
+  # The fake agent against a development server (#334): enrol, check in
+  # and upload events between the two real binaries, which may not link
+  # each other (ADR 0003).
+  e2e:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: cargo xtask e2e
+
   msrv:
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -647,7 +663,7 @@ jobs:
   # The single required check from this workflow for branch protection.
   ci-ok:
     if: always()
-    needs: [fmt, clippy, test, postgres, coverage, coverage-gate, snapshots, fixtures, fuzz-locks, fuzz, bench, msrv, docs, docs-book, spelling, banned-terms, deps, supply-chain, feature-powerset, runner-guard, doc-checks, workflow-lint, package, sign-test, installed-package, server-image]
+    needs: [fmt, clippy, test, postgres, e2e, coverage, coverage-gate, snapshots, fixtures, fuzz-locks, fuzz, bench, msrv, docs, docs-book, spelling, banned-terms, deps, supply-chain, feature-powerset, runner-guard, doc-checks, workflow-lint, package, sign-test, installed-package, server-image]
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:

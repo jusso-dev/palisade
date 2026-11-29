@@ -1,0 +1,393 @@
+//! Event ingest (#334, #63): `POST /v1/events` on the agent listener.
+//!
+//! This is the development ingest: it checks each event against the schema
+//! and the authenticated device, de-duplicates by `(tenant, host, seq)`,
+//! and keeps the events in an [`EventStore`]. The development server keeps
+//! them in memory and appends each new one to a JSON-lines file, so a
+//! developer can watch the fake agent's events arrive. The production
+//! ingest, with the database, chain verification (#202) and the server's
+//! `Throttle` answer, is the server's event pipeline (#126).
+//!
+//! The wire contract is `palisade_proto::comms::ingest`: the handler walks
+//! the batch in order and acknowledges the longest prefix whose sequence
+//! numbers it could read and that rise strictly. Every item in that prefix
+//! is stored, a duplicate, or rejected (invalid, or naming another device),
+//! and a rejected item is acknowledged so it cannot block the queue behind
+//! it.
+
+use std::collections::BTreeMap;
+use std::io::Write as _;
+use std::path::PathBuf;
+use std::sync::{Mutex, MutexGuard, PoisonError};
+
+use palisade_proto::comms::ingest::{
+    EventAck, Item, MAX_BATCH_EVENTS, RejectReason, Rejected, read_batch,
+};
+use palisade_proto::events::{BoundedVec, Event, HostId, TenantId};
+
+/// What storing one event did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stored {
+    /// It is new and is now stored.
+    New,
+    /// An event with the same `(tenant, host, seq)` was stored before.
+    Duplicate,
+}
+
+/// Where ingested events go. Implementations must make each call atomic.
+pub trait EventStore: Send + Sync + std::fmt::Debug {
+    /// Stores `event` for `device` of `tenant`, unless its sequence number
+    /// is already stored for that device.
+    ///
+    /// # Errors
+    ///
+    /// A message if it could not be stored; the batch is acknowledged only
+    /// up to the event before it.
+    fn store(&self, tenant: TenantId, device: HostId, event: &Event) -> Result<Stored, String>;
+}
+
+/// The development event store: in memory, and appended as canonical JSON
+/// lines to a file when one is given.
+#[derive(Debug, Default)]
+pub struct MemoryEvents {
+    inner: Mutex<Inner>,
+    file: Option<PathBuf>,
+}
+
+#[derive(Debug, Default)]
+struct Inner {
+    events: BTreeMap<(TenantId, HostId, u64), Event>,
+    /// Set when a failed append could not be rolled back: the file may end
+    /// in a partial line, so nothing more is appended to it.
+    broken: Option<String>,
+}
+
+impl MemoryEvents {
+    /// A store that also appends every new event to `file`.
+    #[must_use]
+    pub fn with_file(file: PathBuf) -> Self {
+        Self {
+            inner: Mutex::default(),
+            file: Some(file),
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Inner> {
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Every stored event, by tenant, device and sequence number.
+    #[must_use]
+    pub fn events(&self) -> Vec<Event> {
+        self.lock().events.values().cloned().collect()
+    }
+}
+
+impl EventStore for MemoryEvents {
+    fn store(&self, tenant: TenantId, device: HostId, event: &Event) -> Result<Stored, String> {
+        let mut inner = self.lock();
+        let key = (tenant, device, event.seq);
+        if inner.events.contains_key(&key) {
+            return Ok(Stored::Duplicate);
+        }
+        if let Some(why) = &inner.broken {
+            return Err(why.clone());
+        }
+        if let Some(path) = &self.file {
+            let mut line = event.to_canonical_json().map_err(|e| e.to_string())?;
+            line.push('\n');
+            if let Err(e) = append_line(path, line.as_bytes()) {
+                if let AppendError::Unrecoverable(why) = &e {
+                    inner.broken = Some(why.clone());
+                }
+                return Err(e.to_string());
+            }
+        }
+        inner.events.insert(key, event.clone());
+        Ok(Stored::New)
+    }
+}
+
+enum AppendError {
+    /// Nothing was left behind; the event may be stored again.
+    Clean(String),
+    /// A partial line may remain; the file is not appended to again.
+    Unrecoverable(String),
+}
+
+impl std::fmt::Display for AppendError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Clean(e) | Self::Unrecoverable(e) => f.write_str(e),
+        }
+    }
+}
+
+/// Appends `line` to `path`. If the write fails part-way, the file is cut
+/// back to its length before, so a retry never follows a partial line.
+fn append_line(path: &std::path::Path, line: &[u8]) -> Result<(), AppendError> {
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .map_err(|e| AppendError::Clean(format!("cannot open {}: {e}", path.display())))?;
+    let before = file
+        .metadata()
+        .map_err(|e| AppendError::Clean(format!("cannot read {}: {e}", path.display())))?
+        .len();
+    if let Err(e) = file.write_all(line) {
+        let what = format!("cannot append to {}: {e}", path.display());
+        return Err(match file.set_len(before) {
+            Ok(()) => AppendError::Clean(what),
+            Err(cut) => AppendError::Unrecoverable(format!(
+                "{what}; the partial line could not be removed ({cut}), so no more events are written to it"
+            )),
+        });
+    }
+    Ok(())
+}
+
+/// Why a whole batch was refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BatchRefusal {
+    /// The body is over the limit.
+    TooLarge,
+    /// The body is not a batch.
+    Malformed,
+}
+
+/// Ingests a batch body for `device` of `tenant`, and returns the
+/// acknowledgement.
+///
+/// # Errors
+///
+/// [`BatchRefusal`] when the envelope itself is unusable; nothing is
+/// stored then.
+pub fn ingest(
+    store: &dyn EventStore,
+    tenant: TenantId,
+    device: HostId,
+    body: &[u8],
+) -> Result<EventAck, BatchRefusal> {
+    let items = read_batch(body).map_err(|e| match e {
+        palisade_proto::comms::WireError::TooLarge => BatchRefusal::TooLarge,
+        _ => BatchRefusal::Malformed,
+    })?;
+    let mut ack = EventAck {
+        acked_seq: None,
+        stored: 0,
+        duplicates: 0,
+        rejected: BoundedVec::default(),
+    };
+    let mut rejected = Vec::new();
+    for item in &items {
+        let Some(seq) = item.seq() else { break };
+        if ack.acked_seq.is_some_and(|last| seq <= last) {
+            break;
+        }
+        match item {
+            Item::Event(event) if event.tenant_id != tenant || event.host.id != device => {
+                tracing::warn!(event = "events.rejected", device = %device.0, seq, reason = "wrong_device", "an event that names another device was refused");
+                rejected.push(Rejected {
+                    seq,
+                    reason: RejectReason::WrongDevice,
+                });
+            }
+            Item::Event(event) => match store.store(tenant, device, event) {
+                Ok(Stored::New) => {
+                    ack.stored = ack.stored.saturating_add(1);
+                    tracing::info!(
+                        event = "events.ingested",
+                        device = %device.0,
+                        seq,
+                        event_type = %event.event_type,
+                        outcome = ?event.outcome,
+                        "event"
+                    );
+                }
+                Ok(Stored::Duplicate) => ack.duplicates = ack.duplicates.saturating_add(1),
+                Err(e) => {
+                    tracing::error!(error = %e, device = %device.0, seq, "an event could not be stored");
+                    break;
+                }
+            },
+            Item::Invalid { .. } | Item::Unreadable => {
+                tracing::warn!(event = "events.rejected", device = %device.0, seq, reason = "invalid", "an event that is not valid was refused");
+                rejected.push(Rejected {
+                    seq,
+                    reason: RejectReason::Invalid,
+                });
+            }
+        }
+        ack.acked_seq = Some(seq);
+    }
+    rejected.truncate(MAX_BATCH_EVENTS);
+    ack.rejected = BoundedVec::new(rejected).unwrap_or_default();
+    Ok(ack)
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
+
+    use std::str::FromStr;
+
+    use palisade_proto::comms::ingest::write_batch;
+    use palisade_proto::events::Uuid7;
+
+    use super::*;
+
+    const ME: &str = "019a0000-0000-7000-8000-000000000001";
+    const OTHER: &str = "019a0000-0000-7000-8000-000000000002";
+    const TENANT: &str = "019a0000-0000-7000-8000-0000000000aa";
+
+    fn ids() -> (TenantId, HostId) {
+        (
+            TenantId(Uuid7::from_str(TENANT).unwrap()),
+            HostId(Uuid7::from_str(ME).unwrap()),
+        )
+    }
+
+    fn event(seq: u64, host: &str) -> String {
+        let prev = if seq == 0 {
+            String::new()
+        } else {
+            format!(",\"prev_hash\":\"{}\"", "ab".repeat(32))
+        };
+        format!(
+            "{{\"schema_version\":\"1.0.0\",\"event_id\":\"{ME}\",\"event_type\":\"agent.started\",\
+             \"category\":\"agent\",\"action\":\"start\",\"outcome\":\"info\",\"severity\":2,\
+             \"description\":\"Started.\",\"ts\":\"2026-11-24T03:15:22.123456Z\",\
+             \"clock_synced\":true,\"tenant_id\":\"{TENANT}\",\"host\":{{\"id\":\"{host}\"}},\
+             \"seq\":{seq}{prev}}}"
+        )
+    }
+
+    fn batch(events: &[String]) -> Vec<u8> {
+        write_batch(events.iter().map(String::as_bytes))
+    }
+
+    #[test]
+    fn a_batch_is_stored_once_and_acknowledged_to_its_last_event() {
+        let store = MemoryEvents::default();
+        let (tenant, device) = ids();
+        let body = batch(&[event(0, ME), event(1, ME), event(2, ME)]);
+        let ack = ingest(&store, tenant, device, &body).unwrap();
+        assert_eq!(ack.acked_seq, Some(2));
+        assert_eq!((ack.stored, ack.duplicates), (3, 0));
+        assert!(ack.rejected.is_empty());
+        // Sent again after a lost reply: de-duplicated, still acknowledged.
+        let ack = ingest(&store, tenant, device, &body).unwrap();
+        assert_eq!(ack.acked_seq, Some(2));
+        assert_eq!((ack.stored, ack.duplicates), (0, 3));
+        assert_eq!(store.events().len(), 3);
+    }
+
+    #[test]
+    fn invalid_and_foreign_events_are_acknowledged_but_not_stored() {
+        let store = MemoryEvents::default();
+        let (tenant, device) = ids();
+        let broken = event(1, ME).replace("\"category\":\"agent\"", "\"category\":\"process\"");
+        let body = batch(&[event(0, ME), broken, event(2, OTHER), event(3, ME)]);
+        let ack = ingest(&store, tenant, device, &body).unwrap();
+        assert_eq!(ack.acked_seq, Some(3));
+        assert_eq!(ack.stored, 2);
+        assert_eq!(
+            ack.rejected.as_slice(),
+            &[
+                Rejected {
+                    seq: 1,
+                    reason: RejectReason::Invalid
+                },
+                Rejected {
+                    seq: 2,
+                    reason: RejectReason::WrongDevice
+                },
+            ]
+        );
+        assert_eq!(store.events().len(), 2);
+    }
+
+    #[test]
+    fn the_acknowledgement_stops_at_an_unreadable_or_out_of_order_item() {
+        let store = MemoryEvents::default();
+        let (tenant, device) = ids();
+        let body = write_batch([
+            event(0, ME).as_bytes(),
+            event(1, ME).as_bytes(),
+            b"{\"nope\":true}",
+            event(2, ME).as_bytes(),
+        ]);
+        let ack = ingest(&store, tenant, device, &body).unwrap();
+        assert_eq!(ack.acked_seq, Some(1));
+        assert_eq!(store.events().len(), 2);
+
+        let body = batch(&[event(5, ME), event(4, ME)]);
+        let ack = ingest(&store, tenant, device, &body).unwrap();
+        assert_eq!(ack.acked_seq, Some(5));
+        assert_eq!(ack.stored, 1);
+
+        let ack = ingest(&store, tenant, device, b"{\"events\":[]}").unwrap();
+        assert_eq!(ack.acked_seq, None);
+        assert_eq!(
+            ingest(&store, tenant, device, b"nope").unwrap_err(),
+            BatchRefusal::Malformed
+        );
+        let big = vec![b' '; palisade_proto::comms::ingest::MAX_EVENTS_BODY + 1];
+        assert_eq!(
+            ingest(&store, tenant, device, &big).unwrap_err(),
+            BatchRefusal::TooLarge
+        );
+    }
+
+    #[derive(Debug)]
+    struct Failing;
+
+    impl EventStore for Failing {
+        fn store(&self, _: TenantId, _: HostId, event: &Event) -> Result<Stored, String> {
+            if event.seq >= 1 {
+                Err("disk full".into())
+            } else {
+                Ok(Stored::New)
+            }
+        }
+    }
+
+    #[test]
+    fn a_store_failure_ends_the_acknowledged_prefix() {
+        let (tenant, device) = ids();
+        let body = batch(&[event(0, ME), event(1, ME), event(2, ME)]);
+        let ack = ingest(&Failing, tenant, device, &body).unwrap();
+        assert_eq!(ack.acked_seq, Some(0));
+        assert_eq!(ack.stored, 1);
+    }
+
+    #[test]
+    fn the_file_gets_one_canonical_line_per_new_event() {
+        let dir = std::env::temp_dir().join(format!("palisade-events-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("events.jsonl");
+        let _ = std::fs::remove_file(&path);
+        let store = MemoryEvents::with_file(path.clone());
+        let (tenant, device) = ids();
+        let body = batch(&[event(0, ME), event(1, ME)]);
+        ingest(&store, tenant, device, &body).unwrap();
+        ingest(&store, tenant, device, &body).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(text.lines().count(), 2);
+        assert!(Event::from_json(text.lines().next().unwrap()).is_ok());
+
+        // A store that cannot write keeps nothing, so the event is sent
+        // again; one whose file could not be repaired refuses everything.
+        let broken = MemoryEvents::with_file(path.clone());
+        broken.lock().broken = Some("repair the file".into());
+        let ack = ingest(&broken, tenant, device, &batch(&[event(5, ME)])).unwrap();
+        assert_eq!(ack.acked_seq, None);
+        assert!(broken.events().is_empty());
+        assert!(append_line(&dir.join("missing").join("x"), b"x\n").is_err());
+        let unwritable = MemoryEvents::with_file(dir.join("missing").join("events.jsonl"));
+        let ack = ingest(&unwritable, tenant, device, &body).unwrap();
+        assert_eq!(ack.acked_seq, None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

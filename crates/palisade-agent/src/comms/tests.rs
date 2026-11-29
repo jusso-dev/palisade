@@ -157,6 +157,11 @@ struct State {
     policy: Option<(u64, Sha256Hex, Vec<u8>)>,
     /// Enrolments seen.
     enrolments: u32,
+    /// Event batch bodies received.
+    batches: Vec<Vec<u8>>,
+    /// The next answers to event batches, as (status, body); then a full
+    /// acknowledgement.
+    event_replies: std::collections::VecDeque<(u16, String)>,
 }
 
 struct Server {
@@ -306,6 +311,26 @@ impl Server {
                     Some(p) => (200, "application/octet-stream", p.2.clone()),
                     None => problem(404, ErrorCode::NotFound),
                 }
+            }
+            l if l.starts_with("POST /v1/events ") => {
+                if !self.known(cert) {
+                    return problem(403, ErrorCode::DeviceRejected);
+                }
+                let mut s = self.state.lock().unwrap();
+                s.batches.push(body.to_vec());
+                if let Some((status, reply)) = s.event_replies.pop_front() {
+                    return (status, "application/json", reply.into_bytes());
+                }
+                let items = palisade_proto::comms::ingest::read_batch(body).unwrap();
+                let ack = palisade_proto::comms::ingest::EventAck {
+                    acked_seq: items
+                        .last()
+                        .and_then(palisade_proto::comms::ingest::Item::seq),
+                    stored: u32::try_from(items.len()).unwrap(),
+                    duplicates: 0,
+                    rejected: BoundedVec::default(),
+                };
+                (200, "application/json", serde_json::to_vec(&ack).unwrap())
             }
             _ => problem(404, ErrorCode::NotFound),
         }
@@ -837,4 +862,81 @@ async fn a_refused_code_leaves_the_subsystem_unhealthy_without_retrying() {
     );
     stop();
     task.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn events_are_uploaded_over_mtls_and_resent_until_acknowledged() {
+    use super::events::{Delivered, EventUploader, UploadError, deliver_all};
+    let env = start("ABCDEFGHJKMN").await;
+    let dir = data_dir("events");
+    let config = CommsConfig {
+        data_dir: dir.clone(),
+        enrol: Some(enrol_config(&env, "ABCDEFGHJKMN", env.server.pki.pin())),
+        proxy: None,
+        no_proxy: Vec::new(),
+    };
+    let (identity, store) = load_or_enrol(
+        &config,
+        Box::new(MemoryProtector::new().unwrap()),
+        device_facts("ws-01").unwrap(),
+        now(),
+    )
+    .await
+    .unwrap();
+    let ctx = context(&identity, store, &config, None, None, now()).unwrap();
+    let uploader = EventUploader::new(ctx.client.clone());
+    let events: Vec<(u64, Vec<u8>)> = (0..5)
+        .map(|seq| (seq, format!("{{\"seq\":{seq}}}").into_bytes()))
+        .collect();
+
+    // One call: the stand-in acknowledges the whole batch.
+    let one: Vec<&[u8]> = events.iter().map(|(_, e)| e.as_slice()).collect();
+    assert!(matches!(
+        uploader.send(&one).await.unwrap(),
+        Delivered::UpTo { seq: 4, .. }
+    ));
+
+    // Partly acknowledged, then throttled: the rest is sent again.
+    env.server.state.lock().unwrap().event_replies.extend([
+        (
+            200,
+            r#"{"acked_seq":1,"stored":2,"duplicates":0}"#.to_owned(),
+        ),
+        (429, String::new()),
+    ]);
+    let report = deliver_all(&uploader, &events, 5).await.unwrap();
+    assert_eq!(report.batches, 3);
+    assert_eq!(report.stored, 2 + 3);
+    let batches = env.server.state.lock().unwrap().batches.clone();
+    let last = String::from_utf8(batches.last().unwrap().clone()).unwrap();
+    assert_eq!(last, r#"{"events":[{"seq":2},{"seq":3},{"seq":4}]}"#);
+
+    // A server that acknowledges nothing is given up on.
+    env.server
+        .state
+        .lock()
+        .unwrap()
+        .event_replies
+        .extend(std::iter::repeat_n(
+            (200, r#"{"stored":0,"duplicates":0}"#.to_owned()),
+            2,
+        ));
+    assert!(matches!(
+        deliver_all(&uploader, &events, 2).await,
+        Err(UploadError::Stalled)
+    ));
+
+    // A revoked device is refused at once.
+    env.server
+        .state
+        .lock()
+        .unwrap()
+        .devices
+        .values_mut()
+        .for_each(|d| d.2 = true);
+    assert!(matches!(
+        deliver_all(&uploader, &events, 5).await,
+        Err(UploadError::Refused(403))
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
 }

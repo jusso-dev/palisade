@@ -380,3 +380,91 @@ proptest! {
         }
     }
 }
+
+fn event_json(seq: u64) -> String {
+    let prev = if seq == 0 {
+        String::new()
+    } else {
+        format!(",\"prev_hash\":\"{}\"", "ab".repeat(32))
+    };
+    format!(
+        "{{\"schema_version\":\"1.0.0\",\"event_id\":\"01936b2e-8c4a-7b3d-9f21-0a1b2c3d4e5f\",\
+         \"event_type\":\"agent.started\",\"category\":\"agent\",\"action\":\"start\",\
+         \"outcome\":\"info\",\"severity\":2,\"description\":\"Started.\",\
+         \"ts\":\"2026-11-24T03:15:22.123456Z\",\"clock_synced\":true,\
+         \"tenant_id\":\"01936b2e-8c4a-7b3d-9f21-0a1b2c3d4e5f\",\
+         \"host\":{{\"id\":\"01936b2e-8c4a-7b3d-9f21-0a1b2c3d4e5f\"}},\"seq\":{seq}{prev}}}"
+    )
+}
+
+#[test]
+fn an_event_batch_is_written_from_canonical_json_and_read_item_by_item() {
+    let a = event_json(0);
+    let b = event_json(1);
+    // A valid shape with a broken chain rule: seq 2 without `prev_hash`.
+    let c = event_json(2).replace(&format!(",\"prev_hash\":\"{}\"", "ab".repeat(32)), "");
+    let body = ingest::write_batch([a.as_bytes(), b.as_bytes(), c.as_bytes(), b"{\"x\":1}"]);
+    let items = ingest::read_batch(&body).unwrap();
+    assert_eq!(items.len(), 4);
+    assert!(matches!(&items[0], ingest::Item::Event(e) if e.seq == 0));
+    assert_eq!(items[1].seq(), Some(1));
+    assert!(matches!(items[2], ingest::Item::Invalid { seq: 2 }));
+    assert!(matches!(items[3], ingest::Item::Unreadable));
+    assert_eq!(items[3].seq(), None);
+    assert_eq!(ingest::write_batch(std::iter::empty()), b"{\"events\":[]}");
+
+    // A future schema version is invalid, not unreadable.
+    let future = event_json(3).replace("\"1.0.0\"", "\"2.0.0\"");
+    let items = ingest::read_batch(&ingest::write_batch([future.as_bytes()])).unwrap();
+    assert!(matches!(items[0], ingest::Item::Invalid { seq: 3 }));
+}
+
+#[test]
+fn an_event_batch_envelope_is_strict_and_bounded() {
+    assert_eq!(
+        ingest::read_batch(b"{\"events\":[],\"more\":1}").unwrap_err(),
+        WireError::Malformed
+    );
+    assert_eq!(ingest::read_batch(b"[]").unwrap_err(), WireError::Malformed);
+    let big = vec![b' '; ingest::MAX_EVENTS_BODY + 1];
+    assert_eq!(ingest::read_batch(&big).unwrap_err(), WireError::TooLarge);
+    let many = ingest::write_batch(std::iter::repeat_n(
+        &b"{}"[..],
+        ingest::MAX_BATCH_EVENTS + 1,
+    ));
+    assert_eq!(ingest::read_batch(&many).unwrap_err(), WireError::Malformed);
+}
+
+#[test]
+fn an_event_ack_round_trips_and_refuses_unknown_fields() {
+    let ack = ingest::EventAck {
+        acked_seq: Some(9),
+        stored: 8,
+        duplicates: 1,
+        rejected: BoundedVec::new(vec![ingest::Rejected {
+            seq: 4,
+            reason: ingest::RejectReason::WrongDevice,
+        }])
+        .unwrap(),
+    };
+    let json = serde_json::to_string(&ack).unwrap();
+    assert!(json.contains("\"wrong_device\""));
+    assert_eq!(
+        serde_json::from_str::<ingest::EventAck>(&json).unwrap(),
+        ack
+    );
+    let empty = ingest::EventAck {
+        acked_seq: None,
+        stored: 0,
+        duplicates: 0,
+        rejected: BoundedVec::default(),
+    };
+    assert_eq!(
+        serde_json::to_string(&empty).unwrap(),
+        "{\"stored\":0,\"duplicates\":0}"
+    );
+    assert!(
+        serde_json::from_str::<ingest::EventAck>("{\"stored\":0,\"duplicates\":0,\"x\":1}")
+            .is_err()
+    );
+}

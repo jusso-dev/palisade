@@ -21,6 +21,9 @@ Modes:
   --simulate         Development only (built with the `test-util` feature):
                      replay a scripted scenario on the mock platform and
                      write its events to standard output as JSON lines.
+                     With PALISADE_SERVER, PALISADE_CA_PIN and
+                     PALISADE_REGCODE set, enrol with that server and
+                     upload the events to it instead.
   --stash-enroll-token=<token>
                      Run by the installer, as SYSTEM: protect the
                      enrolment token for this machine and store it for

@@ -1,19 +1,20 @@
 //! Fuzzes the agent-server message parsers (#223, #62): the server parses
 //! enrolment and check-in requests from the network, and the agent parses
 //! check-in and enrolment replies, HTTP response heads and its proxy's
-//! `CONNECT` reply. No input
+//! `CONNECT` reply; the server reads event batches and the agent their
+//! acknowledgements. No input
 //! may panic, an accepted proxy reply's head must lie inside the input, and
 //! an enrolment request only opens when its proof of possession verifies.
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use palisade_proto::comms::{self, CheckIn, CheckInResponse, EnrolRequest, EnrolResponse, proxy};
+use palisade_proto::comms::{self, CheckIn, CheckInResponse, EnrolRequest, EnrolResponse, ingest, proxy};
 
 fuzz_target!(|data: &[u8]| {
     let Some((&which, rest)) = data.split_first() else {
         return;
     };
-    match which % 6 {
+    match which % 8 {
         0 => {
             if let Ok(reply) = proxy::parse_reply(rest) {
                 assert!(reply.head_len <= rest.len());
@@ -40,6 +41,21 @@ fuzz_target!(|data: &[u8]| {
             if let Ok(head) = comms::http::parse_head(rest) {
                 assert!(head.head_len <= rest.len());
                 assert!((100..=599).contains(&head.status));
+            }
+        }
+        5 => {
+            if let Ok(items) = ingest::read_batch(rest) {
+                assert!(items.len() <= ingest::MAX_BATCH_EVENTS);
+                for item in items {
+                    if let ingest::Item::Event(event) = item {
+                        assert!(event.validate().is_ok());
+                    }
+                }
+            }
+        }
+        6 => {
+            if let Ok(ack) = serde_json::from_slice::<ingest::EventAck>(rest) {
+                assert!(ack.rejected.len() <= ingest::MAX_BATCH_EVENTS);
             }
         }
         _ => {

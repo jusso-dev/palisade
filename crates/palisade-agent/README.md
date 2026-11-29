@@ -82,8 +82,9 @@ Advanced settings (`agent.advanced.*`, delivered with policy) are checked agains
 - Enrolment (`comms::enrol`): generates a P-384 device key and posts the signed request. Before storing anything it checks three things: the issued certificate certifies this key, the root key hashes to the installed pin, and the trust set verifies under that root. A rejected code, a source outside the restrictions or a hardware-key requirement stops enrolment until an administrator acts. Rate limits and network failures are retried with backoff.
 - Identity (`comms::identity`): the device and tenant IDs, the chain, the pinned root, the last accepted trust set, the check-in URL and the device key's PKCS#8, sealed in one file by a `Protector` (machine-scope DPAPI on Windows). A missing file means not enrolled. A corrupt or foreign one is an error, never a silent re-enrolment.
 - Check-in (`comms::checkin`): posts versions and health over mTLS at the server's interval with ±20% jitter. Failures back off from 1 s up to four intervals, and `Retry-After` is honoured. It fetches a newer trust set and accepts it only through `TrustAnchor::accept`, then swaps it into the policy cache's `SharedTrust`. It fetches a newer or different bundle and hands it to `PolicyCache::activate`. A `device_rejected` reply stops check-in and reports unhealthy.
+- Event upload (`comms::events`): `EventUploader` posts a batch of canonical events to `/v1/events` over the same mTLS client and maps the reply onto the event pipeline's answers (`UpTo(seq)`, `Nothing`, `Throttle`), so the pipeline's `Uploader` (#63) plugs in on top. `deliver_all` sends a fixed list until the server acknowledges all of it; the fake agent uses it.
 - Subsystem (`comms::subsystem::CommsSubsystem`, non-critical): registered only when `PALISADE_SERVER` is set. Its inputs are `PALISADE_SERVER`, `PALISADE_CA_PIN`, `PALISADE_REGCODE`, and optionally `PALISADE_PROXY`, `NO_PROXY` and `PALISADE_DATA_DIR`, until the installer writes them into `agent.toml` (#57).
-- Not yet: handing the enrolled target and record key to a policy cache built for this device, which needs #220's protected store (`CommsSubsystem::with_cache` takes them once it exists); the fake agent posting its events (#334, after the event pipeline #63); gRPC and the fallback triggers, push, relays, commands, PAC/WPAD, NTLM/Negotiate proxies, metered networks and network-change check-ins (#62); certificate renewal (#223).
+- Not yet: handing the enrolled target and record key to a policy cache built for this device, which needs #220's protected store (`CommsSubsystem::with_cache` takes them once it exists); the event pipeline delivering through `EventUploader` (#63); gRPC and the fallback triggers, push, relays, commands, PAC/WPAD, NTLM/Negotiate proxies, metered networks and network-change check-ins (#62); certificate renewal (#223).
 
 ### Adding a subsystem
 
@@ -201,7 +202,13 @@ ancestry), user and session, image hash and signer, and the host. Every event pa
 `Event::validate`, is numbered (`seq`) and linked to the previous one (`prev_hash`; a plain
 SHA-256 placeholder until the keyed chain in #220 and #202), and the same scenario always gives the
 same events. Decisions are scripted, not evaluated (evaluation comes with the policy cache, #61).
-Sending the events to a server needs the agent endpoints and enrolment (#62, #126, #223).
+
+With `PALISADE_SERVER`, `PALISADE_CA_PIN` and `PALISADE_REGCODE` set, `--simulate` sends the events
+to that server instead of standard output (`simulate::online`, #334): it enrols, checks in once,
+replays the scenario with the device and tenant IDs the server assigned, and uploads the events
+until all are acknowledged. It exits non-zero if the server rejects any of them.
+`palisade-server dev-server` is the server to run it against, and `cargo xtask e2e` runs the two
+together.
 
 A scenario is strict TOML (unknown keys are errors, at most 1 MiB and 10,000 steps). The built-in
 one is [`scenarios/default.toml`](scenarios/default.toml).

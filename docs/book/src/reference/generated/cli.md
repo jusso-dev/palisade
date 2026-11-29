@@ -16,7 +16,7 @@ Commands:
   check-config  Validate the configuration, the TLS files and the certificate names, then print the effective configuration (secrets redacted)
   version       Print the version
   migrate       Manage the database schema. Uses the `[database.migration]` login (the schema owner) for `up`, and either login for the others
-  dev-server    Development only: generate a throwaway CA and TLS files in DIR, then serve enrolment (admin listener) and check-in (agent listener) on loopback with an in-memory store. Prints the registration code and the CA pin for the agent. Nothing survives a restart (#223, #334)
+  dev-server    Development only: generate a throwaway CA and TLS files in DIR, then serve enrolment (admin listener), check-in and event upload (agent listener) on loopback with an in-memory store. Prints the registration code and the CA pin for the agent, and appends uploaded events to DIR/events.jsonl. Nothing survives a restart (#223, #334)
   help          Print this message or the help of the given subcommand(s)
 
 Options:
@@ -131,6 +131,9 @@ Modes:
   --simulate         Development only (built with the `test-util` feature):
                      replay a scripted scenario on the mock platform and
                      write its events to standard output as JSON lines.
+                     With PALISADE_SERVER, PALISADE_CA_PIN and
+                     PALISADE_REGCODE set, enrol with that server and
+                     upload the events to it instead.
   --stash-enroll-token=<token>
                      Run by the installer, as SYSTEM: protect the
                      enrolment token for this machine and store it for

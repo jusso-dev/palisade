@@ -9,6 +9,8 @@
 //! - [`identity`]: the sealed identity file.
 //! - [`checkin`]: the check-in loop, with jitter and backoff, which
 //!   delivers signed trust sets and policy bundles into the policy cache.
+//! - [`events`]: event upload over the same mTLS client, the transport the
+//!   event pipeline (#63) delivers through.
 //!
 //! The messages are `palisade_proto::comms`, in the JSON encoding of ADR
 //! 0015's fallback. The gRPC transport, push, relays, commands and the
@@ -22,6 +24,7 @@
 
 pub mod checkin;
 pub mod enrol;
+pub mod events;
 pub mod identity;
 pub mod subsystem;
 pub mod tls;

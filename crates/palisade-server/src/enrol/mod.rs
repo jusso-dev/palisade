@@ -17,11 +17,16 @@
 //!   effect at once (#223). The device's tenant comes from that record,
 //!   never from the request (ADR 0016).
 //!
+//! - `POST /v1/events`, also on the agent listener and under the same
+//!   device check, ingests event batches into an [`EventStore`] when one is
+//!   configured ([`events`]; the development server's is in memory).
+//!
 //! State is behind [`EnrolStore`]; the development server uses
 //! [`MemoryStore`]. The certificate authority is [`Authority`].
 
 pub mod authority;
 pub mod dev;
+pub mod events;
 pub mod limit;
 pub mod store;
 
@@ -48,6 +53,7 @@ use crate::http::{ClientCert, Peer};
 use crate::problem::Problem;
 
 pub use authority::Authority;
+pub use events::{EventStore, MemoryEvents};
 pub use store::{CodeRecord, CodeRefusal, DeviceRecord, EnrolStore, IpNet, MemoryStore, Published};
 
 use limit::Limiter;
@@ -89,6 +95,7 @@ pub struct EnrolService {
     settings: EnrolSettings,
     by_source: Limiter<IpAddr>,
     by_code: Limiter<Sha256Hex>,
+    events: std::sync::OnceLock<Arc<dyn EventStore>>,
 }
 
 impl std::fmt::Debug for EnrolService {
@@ -118,7 +125,15 @@ impl EnrolService {
             settings,
             by_source: Limiter::new(SOURCE_LIMIT_PER_MINUTE, Duration::from_secs(60)),
             by_code: Limiter::new(CODE_LIMIT_PER_HOUR, Duration::from_secs(3600)),
+            events: std::sync::OnceLock::new(),
         })
+    }
+
+    /// Turns on event ingest into `events`. Until it is called,
+    /// `POST /v1/events` answers `not_found`. Returns `false`, changing
+    /// nothing, if ingest was already on.
+    pub fn set_events(&self, events: Arc<dyn EventStore>) -> bool {
+        self.events.set(events).is_ok()
     }
 
     /// The routes for the admin listener: enrolment.
@@ -134,6 +149,7 @@ impl EnrolService {
             .route(comms::PATH_CHECKIN, post(check_in))
             .route(comms::PATH_POLICY, get(policy))
             .route(comms::PATH_TRUST, get(trust))
+            .route(comms::ingest::PATH_EVENTS, post(ingest_events))
             .with_state(Arc::clone(self))
     }
 
@@ -428,4 +444,27 @@ async fn trust(
         return r.into_response();
     }
     binary_response(&svc.authority.trust_set())
+}
+
+async fn ingest_events(
+    State(svc): State<Arc<EnrolService>>,
+    cert: Option<Extension<ClientCert>>,
+    body: Bytes,
+) -> Response {
+    let device = match svc.device(cert.as_ref().map(|e| &e.0)) {
+        Ok(d) => d,
+        Err(r) => return r.into_response(),
+    };
+    let Some(store) = svc.events.get().map(Arc::as_ref) else {
+        return refuse(StatusCode::NOT_FOUND, ErrorCode::NotFound);
+    };
+    let tenant = device.tenant;
+    let id = device.device;
+    match events::ingest(store, tenant, id, &body) {
+        Ok(ack) => json_response(&ack),
+        Err(events::BatchRefusal::TooLarge) => StatusCode::PAYLOAD_TOO_LARGE.into_response(),
+        Err(events::BatchRefusal::Malformed) => {
+            refuse(StatusCode::BAD_REQUEST, ErrorCode::BadRequest)
+        }
+    }
 }

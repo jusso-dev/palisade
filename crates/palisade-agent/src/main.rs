@@ -62,7 +62,8 @@ fn stash(_: &cli::Args) -> ExitCode {
     ExitCode::FAILURE
 }
 
-/// `--simulate`: replays a scenario and prints its events as JSON lines.
+/// `--simulate`: replays a scenario and prints its events as JSON lines,
+/// or uploads them to the server in `PALISADE_SERVER`.
 #[cfg(feature = "test-util")]
 fn simulate(args: &cli::Args) -> ExitCode {
     use palisade_agent::simulate::{self, JsonLines, Scenario};
@@ -77,11 +78,48 @@ fn simulate(args: &cli::Args) -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    match palisade_agent::comms::config_from_env(|k| std::env::var(k).ok()) {
+        Ok(Some(config)) => return simulate_online(&scenario, &config),
+        Ok(None) => {}
+        Err(e) => {
+            eprintln!("palisade-agent: {e}");
+            return ExitCode::from(2);
+        }
+    }
     let stdout = std::io::stdout();
     let mut sink = JsonLines(stdout.lock());
     match simulate::run(&scenario, &mut sink) {
         Ok(count) => {
             eprintln!("palisade-agent: simulated {count} events");
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("palisade-agent: simulation failed: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// `--simulate` with `PALISADE_SERVER` set: enrol, check in and upload.
+#[cfg(feature = "test-util")]
+fn simulate_online(
+    scenario: &palisade_agent::simulate::Scenario,
+    config: &palisade_agent::comms::CommsConfig,
+) -> ExitCode {
+    match palisade_agent::simulate::online::run_online_blocking(scenario, config) {
+        Ok(report) => {
+            eprintln!(
+                "palisade-agent: enrolled as {}; uploaded {} events ({} stored, {} duplicates, {} rejected, {} batches)",
+                report.device,
+                report.simulated,
+                report.delivery.stored,
+                report.delivery.duplicates,
+                report.delivery.rejected,
+                report.delivery.batches
+            );
+            if report.delivery.rejected > 0 {
+                return ExitCode::FAILURE;
+            }
             ExitCode::SUCCESS
         }
         Err(e) => {

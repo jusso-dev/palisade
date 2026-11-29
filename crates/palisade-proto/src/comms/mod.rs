@@ -56,9 +56,16 @@
 //! envelope with `GET /v1/policy` and the signed trust set with
 //! `GET /v1/trust`, and checks both itself: neither is trusted because of
 //! the transport (ADR 0015).
+//!
+//! # Event upload
+//!
+//! `POST /v1/events` over mTLS carries a batch of canonical events, and the
+//! reply names the highest sequence number the server handled
+//! ([`ingest`]).
 
 pub mod code;
 pub mod http;
+pub mod ingest;
 pub mod proxy;
 
 #[cfg(test)]

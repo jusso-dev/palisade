@@ -51,9 +51,10 @@ enum Command {
         action: MigrateAction,
     },
     /// Development only: generate a throwaway CA and TLS files in DIR, then
-    /// serve enrolment (admin listener) and check-in (agent listener) on
-    /// loopback with an in-memory store. Prints the registration code and
-    /// the CA pin for the agent. Nothing survives a restart (#223, #334).
+    /// serve enrolment (admin listener), check-in and event upload (agent
+    /// listener) on loopback with an in-memory store. Prints the
+    /// registration code and the CA pin for the agent, and appends uploaded
+    /// events to DIR/events.jsonl. Nothing survives a restart (#223, #334).
     DevServer {
         /// Where to write the TLS files and the server configuration.
         dir: PathBuf,
@@ -243,6 +244,7 @@ fn dev_server(dir: &Path, admin_port: u16, agent_port: u16) -> ExitCode {
     println!("  enrol at:  https://localhost:{admin_port}");
     println!("  code:      {}", dev.code.expose());
     println!("  CA pin:    {}", dev.ca_pin);
+    println!("  events:    {}", dev.events_file.display());
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .thread_name("palisade-server")

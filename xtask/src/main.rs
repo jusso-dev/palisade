@@ -19,6 +19,7 @@ mod deps;
 mod devcontainer;
 mod dist;
 mod docs;
+mod e2e;
 mod fuzz;
 mod fuzz_locks;
 mod help;
@@ -94,6 +95,16 @@ fn main() -> ExitCode {
         C::Fixtures => fixtures().map_or_else(fail("fixtures"), |_| ExitCode::SUCCESS),
         C::Golden { update } => golden(update),
         C::Fuzz(args) => run_fuzz(&args.to_words()),
+        C::E2e => match e2e::run(&workspace_root()) {
+            Ok(summary) => {
+                println!("{summary}");
+                ExitCode::SUCCESS
+            }
+            Err(error) => {
+                eprintln!("e2e: error: {error}");
+                ExitCode::FAILURE
+            }
+        },
     }
 }
 

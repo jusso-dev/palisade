@@ -1,0 +1,11 @@
+---
+source: xtask/src/help.rs
+expression: help_for(&path)
+---
+Start a development server, run the fake agent against it (enrol, check in, upload its events) and check every event arrived; Linux and macOS (#334)
+
+Usage: cargo xtask e2e
+
+Options:
+  -h, --help
+          Print help

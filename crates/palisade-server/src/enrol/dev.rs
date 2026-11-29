@@ -1,6 +1,8 @@
 //! The development server path (#223, #334): a throwaway CA, files for the
 //! server's TLS identity and agent CA bundle, an in-memory store with one
-//! registration code, and the enrolment routes, ready to start.
+//! registration code, and the enrolment, check-in and event routes, ready
+//! to start. Ingested events are kept in memory and appended to
+//! `<dir>/events.jsonl` ([`EVENTS_FILE`]).
 //!
 //! `palisade-server dev-pki <dir>` and the end-to-end tests use it. Nothing
 //! here is fit for production: the root key lives in process memory and
@@ -14,6 +16,7 @@ use palisade_proto::events::{DnsName, TenantId, Timestamp, Uuid7};
 use palisade_proto::pki::{Clock, SystemClock};
 
 use super::authority::{Authority, AuthorityError};
+use super::events::MemoryEvents;
 use super::store::{CodeRecord, MemoryStore, Published};
 use super::{EnrolService, EnrolSettings};
 
@@ -21,6 +24,9 @@ use super::{EnrolService, EnrolSettings};
 pub const DEV_TENANT: &str = "019a0000-0000-7000-8000-0000000000aa";
 /// The development group.
 pub const DEV_GROUP: &str = "019a0000-0000-7000-8000-0000000000bb";
+/// The file in the development directory that ingested events are
+/// appended to, one canonical JSON event per line.
+pub const EVENTS_FILE: &str = "events.jsonl";
 
 /// What [`DevServer::create`] wrote and holds.
 pub struct DevServer {
@@ -29,6 +35,10 @@ pub struct DevServer {
     pub service: Arc<EnrolService>,
     /// The store, to publish policy or revoke devices.
     pub store: Arc<MemoryStore>,
+    /// The events agents uploaded.
+    pub events: Arc<MemoryEvents>,
+    /// Where they are appended ([`EVENTS_FILE`]).
+    pub events_file: PathBuf,
     /// The authority, to sign policy bundles.
     pub authority: Arc<Authority>,
     /// The registration code, to give the agent.
@@ -164,9 +174,15 @@ impl DevServer {
         let ca_pin = format!("sha256/{}", dev.authority.root_key().spki_sha256());
         let authority = Arc::new(dev.authority);
         let service = EnrolService::new(store.clone(), authority.clone(), pepper, clock, settings);
+        let events_file = dir.join(EVENTS_FILE);
+        write(&events_file, "", false)?;
+        let events = Arc::new(MemoryEvents::with_file(events_file.clone()));
+        service.set_events(events.clone());
         Ok(Self {
             service,
             store,
+            events,
+            events_file,
             authority,
             code,
             ca_pin,

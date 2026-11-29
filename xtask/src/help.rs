@@ -71,8 +71,8 @@ mod tests {
     #[test]
     fn every_command_help_is_snapshotted() {
         let paths = command_paths();
-        // The top level, 28 commands and 15 sub-commands.
-        assert_eq!(paths.len(), 44, "{paths:?}");
+        // The top level, 29 commands and 15 sub-commands.
+        assert_eq!(paths.len(), 45, "{paths:?}");
         for path in paths {
             let name = if path.is_empty() {
                 "help".to_owned()
@@ -117,6 +117,7 @@ mod tests {
             &["docs", "generate"],
             &["release", "provenance"],
             &["deps-report"],
+            &["e2e"],
         ] {
             assert!(parse(words).is_ok(), "{words:?}");
         }
