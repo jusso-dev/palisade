@@ -170,14 +170,21 @@ struct RepoState {
     /// Finished requests, so a retried final chunk whose reply was lost
     /// gets the same answer: (device, the final reply).
     receipts: BTreeMap<(TenantId, palisade_proto::events::Uuid7), (HostId, ChunkReply)>,
+    /// The keys of `receipts` in completion order, oldest first.
+    receipt_order: VecDeque<(TenantId, palisade_proto::events::Uuid7)>,
     files: BTreeMap<(TenantId, Sha256Hex), Arc<[u8]>>,
     /// Recomputations sent to a device and not yet answered, so its
     /// refreshed record may replace one from the same library version.
+    /// At most [`MAX_REFRESHES`]; none is ever evicted, so past it further
+    /// recomputation requests stay queued until one is answered.
     refreshes: BTreeSet<(TenantId, HostId, Sha256Hex)>,
 }
 
 /// The most completion receipts kept; past it the oldest go.
 const MAX_RECEIPTS: usize = 4096;
+
+/// The most outstanding recomputation authorisations kept.
+const MAX_REFRESHES: usize = 4096;
 
 impl RepoState {
     /// Forgets the upload state of a file command that will never be
@@ -295,6 +302,18 @@ impl FileRepository for MemoryRepository {
     fn queue_command(&self, tenant: TenantId, device: HostId, command: Command) {
         let mut s = self.lock();
         if let Command::UploadFile(request) = &command {
+            let queued = s
+                .commands
+                .get(&(tenant, device))
+                .is_some_and(|q| q.iter().any(|c| c.id() == request.id));
+            if queued
+                && s.uploads
+                    .get(&(tenant, request.id))
+                    .is_some_and(|u| u.device == device)
+            {
+                // Already queued, maybe partly received: kept as it is.
+                return;
+            }
             s.uploads.insert(
                 (tenant, request.id),
                 Upload {
@@ -326,7 +345,8 @@ impl FileRepository for MemoryRepository {
         budget: usize,
         identity_room: usize,
     ) -> Vec<Command> {
-        let mut s = self.lock();
+        let mut guard = self.lock();
+        let s = &mut *guard;
         let Some(queue) = s.commands.get_mut(&(tenant, device)) else {
             return Vec::new();
         };
@@ -338,9 +358,21 @@ impl FileRepository for MemoryRepository {
         while out.len() < max {
             let Some(next) = queue.get(i) else { break };
             let identity = matches!(next, Command::RequestIdentity { .. });
-            if identity && room == 0 {
-                // The agent has no room for it: it stays queued, and the
-                // commands behind it still go.
+            // A recomputation also needs an authorisation slot. None is ever
+            // evicted, so the request waits for an answer to free one.
+            let refresh = match next {
+                Command::RequestIdentity {
+                    sha256,
+                    recompute: true,
+                    ..
+                } => Some((tenant, device, *sha256)),
+                _ => None,
+            };
+            let no_slot = refresh
+                .is_some_and(|k| s.refreshes.len() >= MAX_REFRESHES && !s.refreshes.contains(&k));
+            if (identity && room == 0) || no_slot {
+                // No room for it: it stays queued, and the commands behind
+                // it still go.
                 i = i.saturating_add(1);
                 continue;
             }
@@ -360,25 +392,15 @@ impl FileRepository for MemoryRepository {
             if identity {
                 room = room.saturating_sub(1);
             }
+            if let Some(k) = refresh {
+                s.refreshes.insert(k);
+            }
             if let Some(c) = queue.remove(i) {
                 out.push(c);
             }
         }
         for c in &never_fit {
             s.drop_command(tenant, c);
-        }
-        for c in &out {
-            if let Command::RequestIdentity {
-                sha256,
-                recompute: true,
-                ..
-            } = c
-            {
-                if s.refreshes.len() >= MAX_RECEIPTS {
-                    s.refreshes.pop_first();
-                }
-                s.refreshes.insert((tenant, device, *sha256));
-            }
         }
         out
     }
@@ -449,10 +471,15 @@ impl FileRepository for MemoryRepository {
                 state: UploadState::HashMismatch,
             }
         };
-        if s.receipts.len() >= MAX_RECEIPTS {
-            s.receipts.pop_first();
+        if s.receipts.insert(key, (device, reply)).is_none() {
+            s.receipt_order.push_back(key);
         }
-        s.receipts.insert(key, (device, reply));
+        while s.receipts.len() > MAX_RECEIPTS {
+            let Some(oldest) = s.receipt_order.pop_front() else {
+                break;
+            };
+            s.receipts.remove(&oldest);
+        }
         Ok(reply)
     }
 
@@ -1070,5 +1097,139 @@ mod tests {
             repo.take_commands(tenant(), device(1), 16, COMMAND_BUDGET, 16)
                 .is_empty()
         );
+    }
+
+    fn big_id(n: u32) -> Uuid7 {
+        Uuid7::from_str(&format!("019a0000-0000-7000-8000-0000{n:08x}")).unwrap()
+    }
+
+    #[test]
+    fn a_duplicate_file_command_on_a_full_queue_keeps_the_upload() {
+        let repo = MemoryRepository::default();
+        let body = b"hello world";
+        let sha = repo::content_sha256(body);
+        repo.queue_command(tenant(), device(1), Command::UploadFile(request(sha, 100)));
+        for _ in 1..MAX_QUEUED {
+            repo.queue_command(tenant(), device(1), Command::ResetUploaded { id: id(2) });
+        }
+        let r = repo
+            .put_chunk(tenant(), device(1), &chunk(sha, 11, 0, b"hello"))
+            .unwrap();
+        assert_eq!(r.next_offset, 5);
+        // The same request again, on a full queue.
+        repo.queue_command(tenant(), device(1), Command::UploadFile(request(sha, 100)));
+        let r = repo
+            .put_chunk(tenant(), device(1), &chunk(sha, 11, 5, b" world"))
+            .unwrap();
+        assert_eq!((r.next_offset, r.state), (11, UploadState::Verified));
+        // It is queued once.
+        let mut files = 0;
+        loop {
+            let got = repo.take_commands(tenant(), device(1), 64, COMMAND_BUDGET, 64);
+            if got.is_empty() {
+                break;
+            }
+            files += got
+                .iter()
+                .filter(|c| matches!(c, Command::UploadFile(_)))
+                .count();
+        }
+        assert_eq!(files, 1);
+    }
+
+    #[test]
+    fn the_oldest_receipt_is_evicted_whatever_its_tenant() {
+        let repo = MemoryRepository::default();
+        let low = tenant();
+        let high = TenantId(Uuid7::from_str("019a0000-0000-7000-8000-0000000000cc").unwrap());
+        let body = b"x";
+        let sha = repo::content_sha256(body);
+        let finish = |t: TenantId, n: u32| {
+            let mut r = request(sha, 10);
+            r.id = big_id(n);
+            repo.queue_command(t, device(1), Command::UploadFile(r));
+            let mut c = chunk(sha, 1, 0, body);
+            c.request_id = big_id(n);
+            repo.put_chunk(t, device(1), &c).unwrap()
+        };
+        let n = u32::try_from(MAX_RECEIPTS).unwrap();
+        for i in 0..n - 1 {
+            finish(high, i);
+        }
+        finish(low, n);
+        // One more completion: the oldest receipt goes, not the newest.
+        finish(high, n + 1);
+        let mut retry = chunk(sha, 1, 0, body);
+        retry.request_id = big_id(n);
+        assert_eq!(
+            repo.put_chunk(low, device(1), &retry).map(|r| r.state),
+            Ok(UploadState::Verified)
+        );
+        retry.request_id = big_id(0);
+        assert_eq!(
+            repo.put_chunk(high, device(1), &retry),
+            Err(ChunkError::UnknownRequest)
+        );
+    }
+
+    #[test]
+    fn recomputations_wait_for_authorisation_room_and_none_is_evicted() {
+        let repo = MemoryRepository::default();
+        let total = u32::try_from(MAX_RECEIPTS).unwrap() + 1;
+        let sha = |n: u32| repo::content_sha256(&n.to_be_bytes());
+        let first = sha(0);
+        assert_eq!(
+            repo.put_identity(
+                tenant(),
+                device(1),
+                &upload(first, "0.1.0"),
+                lib("0.1.0"),
+                now()
+            ),
+            Stored::New
+        );
+        let mut delivered = 0u32;
+        let mut queued = 0u32;
+        while queued < total {
+            for _ in 0..128 {
+                if queued == total {
+                    break;
+                }
+                repo.queue_command(
+                    tenant(),
+                    device(1),
+                    Command::RequestIdentity {
+                        id: big_id(queued),
+                        sha256: sha(queued),
+                        recompute: true,
+                    },
+                );
+                queued += 1;
+            }
+            loop {
+                let got = repo.take_commands(tenant(), device(1), 64, COMMAND_BUDGET, 64);
+                if got.is_empty() {
+                    break;
+                }
+                delivered += u32::try_from(got.len()).unwrap();
+            }
+        }
+        // The one past the limit stays queued on the server.
+        assert_eq!(delivered, total - 1);
+        // The first authorisation is still there.
+        assert_eq!(
+            repo.put_identity(
+                tenant(),
+                device(1),
+                &refreshed(first, "new"),
+                lib("0.1.0"),
+                now()
+            ),
+            Stored::New
+        );
+        // Its answer made room: the waiting one goes now.
+        let got = repo.take_commands(tenant(), device(1), 64, COMMAND_BUDGET, 64);
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].id(), big_id(total - 1));
     }
 }

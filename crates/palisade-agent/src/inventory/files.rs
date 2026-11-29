@@ -319,7 +319,24 @@ mod tests {
         assert_eq!(&buf[..2], b"Z!");
         assert_eq!(opened.size().unwrap(), 3);
         let canonical = std::fs::canonicalize(&path).unwrap();
-        assert_eq!(opened.final_path().unwrap(), canonical.to_str().unwrap());
+        // Windows returns the plain form; `canonicalize` the `\\?\` one.
+        let key = |p: &str| {
+            #[cfg(windows)]
+            {
+                palisade_fileid::fsctx::normalize_win32(p)
+                    .unwrap()
+                    .match_key()
+                    .unwrap()
+            }
+            #[cfg(not(windows))]
+            {
+                p.to_owned()
+            }
+        };
+        assert_eq!(
+            key(&opened.final_path().unwrap()),
+            key(canonical.to_str().unwrap())
+        );
         assert!(files.open("relative").is_err());
         assert!(files.open(dir.to_str().unwrap()).is_err());
         // A link resolves to its target.

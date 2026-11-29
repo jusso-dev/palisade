@@ -237,10 +237,12 @@ impl Outbox {
         if let Some(existing) = self.pending.get_mut(&sha256) {
             existing.trigger = existing.trigger.min(trigger);
             if trigger == Trigger::ServerRequest {
-                // A recomputed record replaces the old one.
-                if record.is_some() {
+                // A recomputed record replaces the old one; a plain one
+                // replaces it only if no recomputation is waiting, as it
+                // may be cached content.
+                if record.is_some() && (refresh || !existing.refresh) {
                     existing.record = record;
-                    existing.refresh |= refresh;
+                    existing.refresh = refresh;
                 }
                 self.uploaded.remove(&sha256);
                 self.lacking.insert(sha256);
@@ -726,15 +728,24 @@ pub struct RepoSync<F> {
     interrupted: Vec<FileRequest>,
     /// Refusals the server has not heard yet.
     unreported: Vec<FileRefused>,
-    /// Server identity requests that did not fit a full outbox, tried again
-    /// next round: (hash, recompute). At most [`MAX_DEFERRED`]; the
-    /// check-in asks for no more than the room left ([`Self::identity_room`]),
-    /// so the server keeps the rest queued.
+    /// Server identity requests that did not fit a full outbox, or whose
+    /// record could not be computed yet, tried again next round: (hash,
+    /// recompute). At most [`MAX_DEFERRED`]; the check-in asks for no more
+    /// than the room left ([`Self::identity_room`]), so the server keeps
+    /// the rest queued.
     deferred: Vec<(Sha256Hex, bool)>,
+    /// Rounds in a row each deferred hash's record could not be computed,
+    /// up to [`MAX_IDENTITY_MISSES`].
+    misses: BTreeMap<Sha256Hex, u8>,
 }
 
 /// The most server identity requests held for a full outbox.
 pub const MAX_DEFERRED: usize = MAX_HAVE;
+
+/// Rounds a server identity request is kept while its record cannot be
+/// computed (the file may be busy or briefly gone); past it the request is
+/// given up and logged.
+pub const MAX_IDENTITY_MISSES: u8 = 3;
 
 /// The most interrupted file requests kept for resumption; past it the
 /// oldest is abandoned (and logged).
@@ -766,6 +777,7 @@ impl<F: FileAccess> RepoSync<F> {
             interrupted: Vec::new(),
             unreported: Vec::new(),
             deferred: Vec::new(),
+            misses: BTreeMap::new(),
         }
     }
 
@@ -865,7 +877,9 @@ impl<F: FileAccess> RepoSync<F> {
         now: Instant,
     ) -> Vec<(Command, Option<FileOutcome>)> {
         let mut out = Vec::new();
-        let retries = std::mem::take(&mut self.interrupted);
+        // Each request keeps its place, oldest first, until it completes or
+        // is abandoned.
+        let retries = self.interrupted.clone();
         for refused in std::mem::take(&mut self.unreported) {
             if let Err(e) = transport.refused(&refused).await {
                 tracing::warn!(error = %e, request = %refused.request_id, "the refusal could not be reported; retrying next round");
@@ -898,8 +912,11 @@ impl<F: FileAccess> RepoSync<F> {
             out.push((c.clone(), outcome));
         }
         for request in retries {
-            // A request the server sent again this round was handled above.
-            if commands.iter().any(|c| c.id() == request.id) {
+            // A request the server sent again this round was handled above,
+            // and one abandoned for a newer one is not tried again.
+            if commands.iter().any(|c| c.id() == request.id)
+                || !self.interrupted.iter().any(|r| r.id == request.id)
+            {
                 continue;
             }
             let outcome = self.upload_file(&request, transport, now).await;
@@ -909,30 +926,44 @@ impl<F: FileAccess> RepoSync<F> {
     }
 
     /// Queues the identity the server asked for, or defers the request to
-    /// the next round when the outbox is full of other server requests.
+    /// the next round: when the outbox is full of other server requests,
+    /// or when the record cannot be computed now (for at most
+    /// [`MAX_IDENTITY_MISSES`] rounds in a row, then it is given up).
     fn request_identity(&mut self, sha256: Sha256Hex, recompute: bool) {
-        match self
+        let found = self
             .files
             .identity(&sha256, recompute)
             .and_then(|r| PendingIdentity::from_record(r, Trigger::ServerRequest, None).ok())
-        {
-            Some(mut p) if p.content.sha256() == Some(sha256) => {
-                p.refresh = recompute;
-                if self.outbox.offer(sha256, p) {
-                    return;
-                }
-                if self.deferred.len() < MAX_DEFERRED {
-                    tracing::warn!(event = "repo.identity.deferred", sha256 = %sha256, "the outbox is full of server requests; this one waits for the next round");
-                    self.deferred.push((sha256, recompute));
-                } else {
-                    // Only a server that ignores `identity_room` gets here.
-                    tracing::error!(event = "repo.identity.dropped", sha256 = %sha256, "the server sent more identity requests than this agent has room for; this one is dropped");
-                }
+            .filter(|p| p.content.sha256() == Some(sha256));
+        let Some(mut p) = found else {
+            let misses = self.misses.remove(&sha256).unwrap_or(0).saturating_add(1);
+            if misses >= MAX_IDENTITY_MISSES {
+                tracing::warn!(event = "repo.identity.unavailable", sha256 = %sha256, misses, "the server asked for an identity this device cannot give");
+                return;
             }
-            _ => {
-                tracing::warn!(event = "repo.identity.unavailable", sha256 = %sha256, "the server asked for an identity this device cannot give");
+            if self.defer(sha256, recompute) {
+                self.misses.insert(sha256, misses);
             }
+            return;
+        };
+        self.misses.remove(&sha256);
+        p.refresh = recompute;
+        if !self.outbox.offer(sha256, p) {
+            self.defer(sha256, recompute);
         }
+    }
+
+    /// Holds a server identity request for the next round. Returns whether
+    /// it is held.
+    fn defer(&mut self, sha256: Sha256Hex, recompute: bool) -> bool {
+        if self.deferred.len() >= MAX_DEFERRED {
+            // Only a server that ignores `identity_room` gets here.
+            tracing::error!(event = "repo.identity.dropped", sha256 = %sha256, "the server sent more identity requests than this agent has room for; this one is dropped");
+            return false;
+        }
+        tracing::warn!(event = "repo.identity.deferred", sha256 = %sha256, "this identity request waits for the next round");
+        self.deferred.push((sha256, recompute));
+        true
     }
 
     /// The identity requests waiting for room in the outbox.
@@ -980,8 +1011,11 @@ impl<F: FileAccess> RepoSync<F> {
                 }
             }
         };
-        self.interrupted.retain(|r| r.id != request.id);
-        if matches!(outcome, FileOutcome::Interrupted(_)) {
+        let held = self.interrupted.iter().any(|r| r.id == request.id);
+        if !matches!(outcome, FileOutcome::Interrupted(_)) {
+            self.interrupted.retain(|r| r.id != request.id);
+        } else if !held {
+            // A request already held keeps its place (its age).
             if self.interrupted.len() >= MAX_INTERRUPTED {
                 let dropped = self.interrupted.remove(0);
                 tracing::warn!(event = "repo.file.abandoned", request = %dropped.id, sha256 = %dropped.sha256, "too many interrupted file uploads; the oldest is abandoned");

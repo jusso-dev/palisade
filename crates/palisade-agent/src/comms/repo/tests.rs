@@ -56,6 +56,8 @@ struct FakeServer {
     stall: Cell<bool>,
     /// Hashes uploaded with the refresh marker.
     refreshed: RefCell<BTreeSet<Sha256Hex>>,
+    /// The encoded size of each identity upload request.
+    upload_sizes: RefCell<Vec<usize>>,
 }
 
 impl RepoTransport for FakeServer {
@@ -78,6 +80,9 @@ impl RepoTransport for FakeServer {
     }
 
     async fn upload(&self, request: &UploadIdentities) -> Result<UploadReply, SyncError> {
+        self.upload_sizes
+            .borrow_mut()
+            .push(serde_json::to_vec(request).unwrap().len());
         let mut rejected = Vec::new();
         let mut stored = 0;
         for i in request.identities.iter() {
@@ -1013,6 +1018,9 @@ fn batches_are_bounded_by_encoded_size() {
     let uploads = server.uploads.borrow();
     assert!(uploads.len() >= 2, "{}", uploads.len());
     assert_eq!(uploads.iter().map(Vec::len).sum::<usize>(), 17);
+    let sizes = server.upload_sizes.borrow();
+    assert_eq!(sizes.len(), uploads.len());
+    assert!(sizes.iter().all(|n| *n <= repo::MAX_REPO_BODY), "{sizes:?}");
     assert!(sync.outbox.is_empty());
 }
 
@@ -1136,4 +1144,158 @@ fn unavailable_hashes_are_offered_again_after_they_age_out() {
     sync.outbox
         .offer(gone, pending(gone, Trigger::FirstExecution));
     assert!(!sync.outbox.is_empty());
+}
+
+#[test]
+fn a_plain_server_request_keeps_a_pending_recomputed_record() {
+    let with_trust = |trust: &str, refresh: bool| {
+        let mut r = record(sha(1), r"C:\a.exe");
+        r["trust"] = json!(trust);
+        let mut p = PendingIdentity::from_record(r, Trigger::ServerRequest, None).unwrap();
+        p.refresh = refresh;
+        p
+    };
+    let mut outbox = Outbox::new(lib());
+    assert!(outbox.offer(sha(1), with_trust("recomputed", true)));
+    assert!(outbox.offer(sha(1), with_trust("cached", false)));
+    let waiting = &outbox.pending[&sha(1)];
+    assert!(waiting.refresh);
+    assert_eq!(
+        waiting.record.as_ref().unwrap().0.as_map().get("trust"),
+        Some(&json!("recomputed"))
+    );
+    // A later recomputation still replaces it.
+    assert!(outbox.offer(sha(1), with_trust("again", true)));
+    assert_eq!(
+        outbox.pending[&sha(1)]
+            .record
+            .as_ref()
+            .unwrap()
+            .0
+            .as_map()
+            .get("trust"),
+        Some(&json!("again"))
+    );
+}
+
+/// A transport whose file endpoint is always down.
+struct ChunksDown(FakeServer);
+
+impl RepoTransport for ChunksDown {
+    async fn have(&self, r: &HaveIdentities) -> Result<HaveReply, SyncError> {
+        self.0.have(r).await
+    }
+    async fn upload(&self, r: &UploadIdentities) -> Result<UploadReply, SyncError> {
+        self.0.upload(r).await
+    }
+    async fn chunk(&self, _: &FileChunk) -> Result<ChunkReply, SyncError> {
+        Err(SyncError::Transport("down".into()))
+    }
+    async fn refused(&self, r: &FileRefused) -> Result<(), SyncError> {
+        self.0.refused(r).await
+    }
+}
+
+#[test]
+fn a_new_interrupted_request_evicts_the_oldest_not_itself() {
+    let body = b"MZ tool".to_vec();
+    let s = repo::content_sha256(&body);
+    let mut sync = RepoSync::new(
+        Outbox::new(lib()),
+        FileUploadPolicy {
+            max_files_per_hour: u32::MAX,
+            ..FileUploadPolicy::default()
+        },
+        Files::with(r"C:\T\t.exe", &body),
+    );
+    let server = ChunksDown(FakeServer::default());
+    let t = Instant::now();
+    let with_id = |n: u32| {
+        let mut r = request(s, None, 100);
+        r.id = Uuid7::from_str(&format!("019a0000-0000-7000-8000-00000002{n:04x}")).unwrap();
+        r
+    };
+    for n in 0..u32::try_from(MAX_INTERRUPTED).unwrap() {
+        block_on(sync.upload_file(&with_id(n), &server, t));
+    }
+    // A new request fails too, then every retry fails again.
+    let new = with_id(999);
+    block_on(sync.handle(&[Command::UploadFile(new.clone())], &server, t));
+    let ids: Vec<_> = sync.interrupted().iter().map(|r| r.id).collect();
+    assert_eq!(ids.len(), MAX_INTERRUPTED);
+    assert!(ids.contains(&new.id), "the new request lost its slot");
+    assert!(!ids.contains(&with_id(0).id), "the oldest was kept");
+    assert_eq!(ids.first(), Some(&with_id(1).id));
+}
+
+/// File access whose identity lookup misses a set number of times.
+struct FlakyIdentity {
+    files: Files,
+    misses: std::sync::atomic::AtomicUsize,
+}
+
+impl FileAccess for FlakyIdentity {
+    fn locate(&self, s: &Sha256Hex, h: Option<&str>) -> Option<Located> {
+        self.files.locate(s, h)
+    }
+    fn open(&self, p: &str) -> std::io::Result<Box<dyn OpenedFile>> {
+        self.files.open(p)
+    }
+    fn identity(&self, s: &Sha256Hex, r: bool) -> Option<serde_json::Value> {
+        use std::sync::atomic::Ordering::Relaxed;
+        if self
+            .misses
+            .try_update(Relaxed, Relaxed, |m| m.checked_sub(1))
+            .is_ok()
+        {
+            return None;
+        }
+        self.files.identity(s, r)
+    }
+}
+
+#[test]
+fn a_deferred_request_whose_lookup_misses_on_retry_stays_deferred() {
+    let a = b"MZ a".to_vec();
+    let sa = repo::content_sha256(&a);
+    let mut sync = RepoSync::new(
+        Outbox::new(lib()).with_max_pending(1),
+        FileUploadPolicy::default(),
+        FlakyIdentity {
+            files: Files::with(r"C:\T\a.exe", &a),
+            misses: std::sync::atomic::AtomicUsize::new(0),
+        },
+    );
+    sync.outbox
+        .offer(sha(9), pending(sha(9), Trigger::ServerRequest));
+    let server = FakeServer::default();
+    let ask = Command::RequestIdentity {
+        id: Uuid7::from_str("019a0000-0000-7000-8000-000000000003").unwrap(),
+        sha256: sa,
+        recompute: true,
+    };
+    block_on(sync.handle(std::slice::from_ref(&ask), &server, Instant::now()));
+    assert_eq!(sync.deferred(), &[(sa, true)]);
+    // The queue drains; the retry's lookup misses (the file is busy).
+    block_on(sync.sync(&server, false)).unwrap();
+    sync.files
+        .misses
+        .store(1, std::sync::atomic::Ordering::Relaxed);
+    block_on(sync.handle(&[], &server, Instant::now()));
+    assert_eq!(sync.deferred(), &[(sa, true)], "the request was lost");
+    // The next retry finds it, and the recomputation goes.
+    block_on(sync.handle(&[], &server, Instant::now()));
+    assert!(sync.deferred().is_empty());
+    block_on(sync.sync(&server, false)).unwrap();
+    assert!(server.refreshed.borrow().contains(&sa));
+    // A request that keeps missing is given up after a bounded number of
+    // rounds.
+    sync.files
+        .misses
+        .store(usize::MAX, std::sync::atomic::Ordering::Relaxed);
+    block_on(sync.handle(std::slice::from_ref(&ask), &server, Instant::now()));
+    for _ in 0..MAX_IDENTITY_MISSES {
+        block_on(sync.handle(&[], &server, Instant::now()));
+    }
+    assert!(sync.deferred().is_empty());
 }
