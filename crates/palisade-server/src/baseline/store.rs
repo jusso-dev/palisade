@@ -26,9 +26,31 @@ pub const MAX_RUNS: usize = 100;
 /// Baselines, drift reports and runs, per tenant. Implementations make
 /// each call atomic.
 pub trait BaselineStore: Send + Sync + std::fmt::Debug {
-    /// Stores a baseline. An ID, or a name and version, already stored is
-    /// refused.
-    fn save<'a>(&'a self, tenant: TenantId, b: &'a Baseline) -> BoxFuture<'a, Result<(), DbError>>;
+    /// Stores a baseline and the reports made for it together: all of them
+    /// or nothing. `Ok(false)`, with nothing written, when the name and
+    /// version are already taken (another capture got there first: take
+    /// the next version and retry). An ID already stored is an error.
+    fn save_capture<'a>(
+        &'a self,
+        tenant: TenantId,
+        b: &'a Baseline,
+        reports: &'a [Definition],
+    ) -> BoxFuture<'a, Result<bool, DbError>>;
+
+    /// Stores a baseline on its own. An ID, or a name and version, already
+    /// stored is refused.
+    fn save<'a>(&'a self, tenant: TenantId, b: &'a Baseline) -> BoxFuture<'a, Result<(), DbError>> {
+        Box::pin(async move {
+            if self.save_capture(tenant, b, &[]).await? {
+                Ok(())
+            } else {
+                Err(DbError(format!(
+                    "baseline {} v{} already exists",
+                    b.name, b.version
+                )))
+            }
+        })
+    }
 
     /// One baseline, entries and all.
     fn get(&self, tenant: TenantId, id: Uuid7) -> BoxFuture<'_, Result<Option<Baseline>, DbError>>;
@@ -103,21 +125,43 @@ fn sort_summaries(v: &mut [BaselineSummary]) {
     v.sort_by(|a, b| a.name.cmp(&b.name).then(b.version.cmp(&a.version)));
 }
 
+/// A report ID another tenant holds: like the Postgres primary key, IDs
+/// are unique across tenants.
+fn foreign_report(s: &State, tenant: TenantId, id: Uuid7) -> Result<(), DbError> {
+    if s.reports.keys().any(|(t, r)| *r == id && *t != tenant) {
+        return Err(DbError(format!("report {id} belongs to another tenant")));
+    }
+    Ok(())
+}
+
 impl BaselineStore for MemoryBaselines {
-    fn save<'a>(&'a self, tenant: TenantId, b: &'a Baseline) -> BoxFuture<'a, Result<(), DbError>> {
+    fn save_capture<'a>(
+        &'a self,
+        tenant: TenantId,
+        b: &'a Baseline,
+        reports: &'a [Definition],
+    ) -> BoxFuture<'a, Result<bool, DbError>> {
         Box::pin(async move {
             let mut s = self.lock();
-            let clash = s.baselines.iter().any(|((t, id), x)| {
-                *t == tenant && (*id == b.id || (x.name == b.name && x.version == b.version))
-            });
-            if clash {
-                return Err(DbError(format!(
-                    "baseline {} or {} v{} already exists",
-                    b.id, b.name, b.version
-                )));
+            // Everything is checked before anything is written.
+            if s.baselines.keys().any(|(_, id)| *id == b.id) {
+                return Err(DbError(format!("baseline {} already exists", b.id)));
+            }
+            for d in reports {
+                foreign_report(&s, tenant, d.id)?;
+            }
+            let taken = s
+                .baselines
+                .iter()
+                .any(|((t, _), x)| *t == tenant && x.name == b.name && x.version == b.version);
+            if taken {
+                return Ok(false);
             }
             s.baselines.insert((tenant, b.id), b.clone());
-            Ok(())
+            for d in reports {
+                s.reports.insert((tenant, d.id), d.clone());
+            }
+            Ok(true)
         })
     }
 
@@ -162,7 +206,9 @@ impl BaselineStore for MemoryBaselines {
         d: &'a Definition,
     ) -> BoxFuture<'a, Result<(), DbError>> {
         Box::pin(async move {
-            self.lock().reports.insert((tenant, d.id), d.clone());
+            let mut s = self.lock();
+            foreign_report(&s, tenant, d.id)?;
+            s.reports.insert((tenant, d.id), d.clone());
             Ok(())
         })
     }
@@ -223,16 +269,17 @@ impl BaselineStore for MemoryBaselines {
         limit: usize,
     ) -> BoxFuture<'_, Result<Vec<Run>, DbError>> {
         Box::pin(async move {
-            let mut v: Vec<Run> = self
-                .lock()
+            let s = self.lock();
+            // Chosen by time and ID first; only those are copied.
+            let mut v: Vec<&Run> = s
                 .runs
                 .iter()
                 .filter(|((t, _), r)| *t == tenant && r.report == report)
-                .map(|(_, r)| r.clone())
+                .map(|(_, r)| r)
                 .collect();
-            v.sort_by(|a, b| b.at.cmp(&a.at).then(b.id.cmp(&a.id)));
+            v.sort_unstable_by(|a, b| b.at.cmp(&a.at).then(b.id.cmp(&a.id)));
             v.truncate(limit.min(MAX_RUNS));
-            Ok(v)
+            Ok(v.into_iter().cloned().collect())
         })
     }
 
@@ -357,18 +404,48 @@ fn summary(r: Row) -> Result<(BaselineSummary, Filter), DbError> {
     ))
 }
 
+/// Stores or replaces a report definition, in `conn`'s transaction.
+async fn put_report(
+    conn: &mut sqlx::PgConnection,
+    tenant: TenantId,
+    d: &Definition,
+) -> Result<(), DbError> {
+    sqlx::query(
+        "INSERT INTO palisade.drift_report (id, tenant_id, name, definition)
+         VALUES ($1, $2, $3, $4)
+         ON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name,
+            definition = EXCLUDED.definition
+         WHERE drift_report.tenant_id = EXCLUDED.tenant_id",
+    )
+    .bind(uuid(d.id))
+    .bind(uuid(tenant.0))
+    .bind(&d.name)
+    .bind(json(d)?)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
 impl BaselineStore for PgBaselines {
-    fn save<'a>(&'a self, tenant: TenantId, b: &'a Baseline) -> BoxFuture<'a, Result<(), DbError>> {
+    fn save_capture<'a>(
+        &'a self,
+        tenant: TenantId,
+        b: &'a Baseline,
+        reports: &'a [Definition],
+    ) -> BoxFuture<'a, Result<bool, DbError>> {
         Box::pin(async move {
             let t = uuid(tenant.0);
             let mut tx = self.db.tenant_tx(&scope(tenant)).await?;
-            sqlx::query(
+            // A taken name and version inserts nothing; any other conflict
+            // (the ID) is an error.
+            let inserted = sqlx::query(
                 "INSERT INTO palisade.baseline (id, tenant_id, name, version, description, source,
                     source_ref, os, os_build, arch, tags, created_at, created_by, digest,
                     confidence, partial, filter, entry_count)
                  VALUES ($1, $2, $3, $4, $5, $6::palisade.baseline_source, $7, $8, $9, $10, $11,
                     'epoch'::timestamptz + $12 * interval '1 microsecond', $13, $14, $15, $16,
-                    $17, $18)",
+                    $17, $18)
+                 ON CONFLICT ON CONSTRAINT baseline_tenant_name_version_key DO NOTHING",
             )
             .bind(uuid(b.id))
             .bind(t)
@@ -392,7 +469,12 @@ impl BaselineStore for PgBaselines {
                     .map_err(|_| DbError("too many entries".to_owned()))?,
             )
             .execute(tx.conn())
-            .await?;
+            .await?
+            .rows_affected();
+            if inserted == 0 {
+                tx.rollback().await?;
+                return Ok(false);
+            }
             for (n, batch) in b.entries.chunks(1000).enumerate() {
                 let mut ords: Vec<i32> = Vec::with_capacity(batch.len());
                 let mut shas: Vec<Vec<u8>> = Vec::with_capacity(batch.len());
@@ -424,7 +506,11 @@ impl BaselineStore for PgBaselines {
                 .execute(tx.conn())
                 .await?;
             }
-            tx.commit().await
+            for d in reports {
+                put_report(tx.conn(), tenant, d).await?;
+            }
+            tx.commit().await?;
+            Ok(true)
         })
     }
 
@@ -452,6 +538,14 @@ impl BaselineStore for PgBaselines {
                 .into_iter()
                 .map(from_json)
                 .collect::<Result<_, _>>()?;
+            // Written once: the entries must be the ones the header counted
+            // and digested.
+            if entries.len() as u64 != s.entries || super::digest(&entries) != s.digest {
+                return Err(DbError(format!(
+                    "baseline {} does not match its recorded entry count and digest",
+                    s.id
+                )));
+            }
             Ok(Some(Baseline {
                 id: s.id,
                 name: s.name,
@@ -517,19 +611,7 @@ impl BaselineStore for PgBaselines {
     ) -> BoxFuture<'a, Result<(), DbError>> {
         Box::pin(async move {
             let mut tx = self.db.tenant_tx(&scope(tenant)).await?;
-            sqlx::query(
-                "INSERT INTO palisade.drift_report (id, tenant_id, name, definition)
-                 VALUES ($1, $2, $3, $4)
-                 ON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name,
-                    definition = EXCLUDED.definition
-                 WHERE drift_report.tenant_id = EXCLUDED.tenant_id",
-            )
-            .bind(uuid(d.id))
-            .bind(uuid(tenant.0))
-            .bind(&d.name)
-            .bind(json(d)?)
-            .execute(tx.conn())
-            .await?;
+            put_report(tx.conn(), tenant, d).await?;
             tx.commit().await
         })
     }

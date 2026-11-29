@@ -249,6 +249,10 @@ pub struct Execution {
     pub user: Option<String>,
     /// Whether it was blocked (or would have been, in audit).
     pub blocked: bool,
+    /// Enforcement stopped it, so it did not run (an audited block still
+    /// ran). Unlike `blocked`, never set in audit mode.
+    #[serde(default)]
+    pub prevented: bool,
 }
 
 impl Execution {
@@ -295,6 +299,7 @@ impl Execution {
                     .and_then(|u| u.sid.as_ref())
                     .map(|s| s.as_str().to_owned()),
                 blocked: matches!(e.outcome, Outcome::Blocked | Outcome::Audited),
+                prevented: e.outcome == Outcome::Blocked,
             },
             Some(sighting),
         ))

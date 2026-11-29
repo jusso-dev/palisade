@@ -82,6 +82,32 @@ CREATE INDEX baseline_entry_sha256_idx ON palisade.baseline_entry (tenant_id, ba
 CREATE TRIGGER baseline_entry_keep_tenant BEFORE UPDATE ON palisade.baseline_entry
     FOR EACH ROW EXECUTE FUNCTION palisade.keep_tenant();
 
+-- Written once: an entry's ordinal is below its baseline's entry_count. A capture fills every
+-- ordinal in its own transaction, so once it commits any further entry repeats an ordinal and the
+-- primary key refuses it, and the header's count and digest always describe the stored entries.
+CREATE FUNCTION palisade.baseline_entry_in_range() RETURNS trigger
+    LANGUAGE plpgsql
+    SET search_path = pg_catalog
+    AS $$
+BEGIN
+    -- Another tenant's row is row-level security's to refuse.
+    IF (NEW.tenant_id = ANY (palisade.current_tenant_ids())) IS NOT TRUE THEN
+        RETURN NEW;
+    END IF;
+    IF NOT EXISTS (
+        SELECT 1 FROM palisade.baseline b
+        WHERE b.tenant_id = NEW.tenant_id AND b.id = NEW.baseline_id AND NEW.ordinal < b.entry_count
+    ) THEN
+        RAISE EXCEPTION 'baseline_entry.ordinal % is outside its baseline', NEW.ordinal
+            USING ERRCODE = 'check_violation';
+    END IF;
+    RETURN NEW;
+END
+$$;
+
+CREATE TRIGGER baseline_entry_in_range BEFORE INSERT ON palisade.baseline_entry
+    FOR EACH ROW EXECUTE FUNCTION palisade.baseline_entry_in_range();
+
 ALTER TABLE palisade.baseline_entry ENABLE ROW LEVEL SECURITY;
 ALTER TABLE palisade.baseline_entry FORCE ROW LEVEL SECURITY;
 CREATE POLICY tenant_scope ON palisade.baseline_entry

@@ -34,9 +34,7 @@ use palisade_fileid::identity::MASQUERADE_THRESHOLD;
 use palisade_proto::events::{HostId, Sha256Hex, Timestamp, Uuid7};
 use serde::{Deserialize, Serialize};
 
-use super::{
-    Baseline, Entry, Filter, Inventory, InventoryFile, in_protected_location, normalise_path,
-};
+use super::{Baseline, Entry, Filter, Inventory, InventoryFile, in_protected_location, path_under};
 use crate::apps::{Application, FileKind};
 
 /// How a device's files are matched with the reference's.
@@ -194,15 +192,6 @@ impl Default for Filters {
     }
 }
 
-fn under(path: &str, prefix: &str) -> bool {
-    let p = normalise_path(prefix);
-    let p = p.trim_end_matches('\\');
-    path == p
-        || path
-            .strip_prefix(p)
-            .is_some_and(|rest| rest.starts_with('\\'))
-}
-
 impl Filters {
     fn keeps(&self, f: &Finding) -> bool {
         let e = f.current.as_ref().or(f.reference.as_ref());
@@ -216,8 +205,8 @@ impl Filters {
             && (self.changes.is_empty() || self.changes.contains(&f.change))
             && self.signed.is_none_or(|s| s == e.signer.is_some())
             && (self.path_prefixes.is_empty()
-                || path.is_some_and(|p| self.path_prefixes.iter().any(|x| under(p, x))))
-            && !path.is_some_and(|p| self.exclude_paths.iter().any(|x| under(p, x)))
+                || path.is_some_and(|p| self.path_prefixes.iter().any(|x| path_under(p, x))))
+            && !path.is_some_and(|p| self.exclude_paths.iter().any(|x| path_under(p, x)))
     }
 }
 
@@ -409,18 +398,38 @@ fn finding(
 /// Compares `inventory` with `reference`.
 #[must_use]
 pub fn compare(reference: Reference<'_>, inventory: &Inventory, o: &Options) -> DeviceDrift {
+    compare_in(reference, inventory, None, o)
+}
+
+/// [`compare`], looking for missing files only among the reference's
+/// entries `scope` keeps (when the device's side was itself captured with
+/// a filter, files outside it were never looked for).
+fn compare_in(
+    reference: Reference<'_>,
+    inventory: &Inventory,
+    scope: Option<&Filter>,
+    o: &Options,
+) -> DeviceDrift {
+    let content_only = o.match_by == MatchBy::Content;
     // The device's files, as entries, through the capture's filter.
-    // One per path and hash; executed if any copy ran.
+    // One per path and hash (per hash when matching by content only);
+    // executed if any copy ran.
     let mut by: BTreeMap<(Option<String>, Sha256Hex), (Entry, bool)> = BTreeMap::new();
     for f in &inventory.files {
         let e = Entry::from_file(f);
         if reference.filter.keeps(&e) {
-            by.entry((e.path.clone(), e.sha256)).or_insert((e, false)).1 |= f.executed;
+            let path = e.path.clone().filter(|_| !content_only);
+            by.entry((path, e.sha256)).or_insert((e, false)).1 |= f.executed;
         }
     }
     let current: Vec<(Entry, bool)> = by.into_values().collect();
 
-    let ref_hashes: BTreeSet<Sha256Hex> = reference.entries.iter().map(|e| e.sha256).collect();
+    // The first reference entry of each hash, for moved files.
+    let ref_by_hash: BTreeMap<Sha256Hex, &Entry> =
+        reference.entries.iter().fold(BTreeMap::new(), |mut m, e| {
+            m.entry(e.sha256).or_insert(e);
+            m
+        });
     let ref_paths: BTreeMap<&str, Vec<&Entry>> =
         reference.entries.iter().fold(BTreeMap::new(), |mut m, e| {
             if let Some(p) = e.path.as_deref() {
@@ -456,24 +465,25 @@ pub fn compare(reference: Reference<'_>, inventory: &Inventory, o: &Options) -> 
                 *executed,
                 o,
             ),
-            Some(None) if by_content && ref_hashes.contains(&e.sha256) => {
-                let from = reference
-                    .entries
-                    .iter()
-                    .find(|r| r.sha256 == e.sha256)
-                    .cloned();
+            Some(None) if by_content && ref_by_hash.contains_key(&e.sha256) => {
+                let from = ref_by_hash.get(&e.sha256).map(|r| (*r).clone());
                 finding(Change::Moved, Some(e.clone()), from, *executed, o)
             }
             Some(None) => finding(Change::Added, Some(e.clone()), None, *executed, o),
             // No path, or content only.
-            None if ref_hashes.contains(&e.sha256) => None,
+            None if ref_by_hash.contains_key(&e.sha256) => None,
             None => finding(Change::Added, Some(e.clone()), None, *executed, o),
         };
         out.extend(f);
     }
     let missing_unknown = inventory.partial;
     if !missing_unknown {
+        // Matching by content only, a hash goes missing once.
+        let mut gone_hashes = BTreeSet::new();
         for r in reference.entries {
+            if scope.is_some_and(|f| !f.keeps(r)) {
+                continue;
+            }
             let path_here = r
                 .path
                 .as_deref()
@@ -486,7 +496,7 @@ pub fn compare(reference: Reference<'_>, inventory: &Inventory, o: &Options) -> 
                 Some(false) => !by_content || !cur_hashes.contains(&r.sha256),
                 None => !cur_hashes.contains(&r.sha256),
             };
-            if gone {
+            if gone && (!content_only || gone_hashes.insert(r.sha256)) {
                 out.extend(finding(Change::Missing, None, Some(r.clone()), false, o));
             }
         }
@@ -556,15 +566,18 @@ pub fn as_inventory(b: &Baseline) -> Inventory {
 }
 
 /// What image `b` changes against image `a`: `b`'s files compared with
-/// `a`'s. `b` is captured with its own filter; `a`'s applies.
+/// `a`'s. `a`'s filter applies to `b`'s files, and only `a`'s files that
+/// `b`'s filter keeps can be missing: `b`'s capture never looked for the
+/// others.
 #[must_use]
 pub fn diff(a: &Baseline, b: &Baseline, o: &Options) -> DeviceDrift {
-    compare(
+    compare_in(
         Reference {
             entries: &a.entries,
             filter: &a.filter,
         },
         &as_inventory(b),
+        Some(&b.filter),
         o,
     )
 }
@@ -812,6 +825,17 @@ pub fn presets(
                 baseline.name, baseline.version
             ),
             Filters {
+                // Every kind that runs; an unclassified file is no
+                // executable.
+                kinds: [
+                    FileKind::Exe,
+                    FileKind::Dll,
+                    FileKind::Driver,
+                    FileKind::Script,
+                    FileKind::Installer,
+                    FileKind::Package,
+                ]
+                .into(),
                 changes: [Change::Added].into(),
                 executed_only: true,
                 ..Filters::default()
@@ -942,22 +966,40 @@ pub struct FileDrift {
 /// The run by file, most severe first.
 #[must_use]
 pub fn by_file(run: &Run) -> Vec<FileDrift> {
-    let mut by: BTreeMap<Sha256Hex, FileDrift> = BTreeMap::new();
-    for f in run.devices.iter().flat_map(|d| d.findings.iter()) {
-        let Some(e) = f.entry() else { continue };
-        let x = by.entry(e.sha256).or_insert_with(|| FileDrift {
-            sha256: e.sha256,
-            path: e.path.clone(),
-            severity: f.severity,
-            devices: BTreeMap::new(),
-        });
-        if x.path != e.path {
-            x.path = None;
+    let mut by: BTreeMap<Sha256Hex, (FileDrift, BTreeMap<Change, BTreeSet<HostId>>)> =
+        BTreeMap::new();
+    for d in &run.devices {
+        for f in &d.findings {
+            let Some(e) = f.entry() else { continue };
+            let (x, devices) = by.entry(e.sha256).or_insert_with(|| {
+                (
+                    FileDrift {
+                        sha256: e.sha256,
+                        path: e.path.clone(),
+                        severity: f.severity,
+                        devices: BTreeMap::new(),
+                    },
+                    BTreeMap::new(),
+                )
+            });
+            if x.path != e.path {
+                x.path = None;
+            }
+            x.severity = x.severity.max(f.severity);
+            // A device with the file at two paths is one device.
+            devices.entry(f.change).or_default().insert(d.device);
         }
-        x.severity = x.severity.max(f.severity);
-        *x.devices.entry(f.change).or_default() += 1;
     }
-    let mut out: Vec<FileDrift> = by.into_values().collect();
+    let mut out: Vec<FileDrift> = by
+        .into_values()
+        .map(|(mut x, devices)| {
+            x.devices = devices
+                .into_iter()
+                .map(|(c, set)| (c, set.len() as u64))
+                .collect();
+            x
+        })
+        .collect();
     out.sort_by(|a, b| b.severity.cmp(&a.severity).then(a.sha256.cmp(&b.sha256)));
     out
 }

@@ -126,6 +126,9 @@ pub struct Entry {
     pub path: Option<String>,
     /// The kind of file.
     pub kind: FileKind,
+    /// For a script, its language (`power_shell`, `batch`, ...), when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub script_kind: Option<String>,
     /// The trusted signer's publisher. Never set from an import.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signer: Option<String>,
@@ -172,11 +175,22 @@ impl Entry {
                 .as_deref()
                 .map_or(FileKind::Other, |p| discovery::kind_from_path(p).0)
         });
+        let script_kind = (map_kind == FileKind::Script)
+            .then(|| {
+                facts.script_kind.clone().or_else(|| {
+                    f.path
+                        .as_deref()
+                        .and_then(|p| discovery::kind_from_path(p).1)
+                        .map(str::to_owned)
+                })
+            })
+            .flatten();
         Self {
             sha256: f.sha256,
             authenticode_sha256: f.authenticode_sha256,
             path: f.path.as_deref().map(normalise_path),
             kind: map_kind,
+            script_kind,
             signer: facts.publisher.clone(),
             product: facts.product().map(str::to_owned),
             version: facts.file_version.clone(),
@@ -222,7 +236,9 @@ pub struct Inventory {
 }
 
 /// The inventory an offline scan describes. Its identities are unsigned,
-/// so no file gets a trusted signer, and every file is unexecuted.
+/// so no file gets a trusted signer, and every file is unexecuted. A scan
+/// that was cut short or had entries rejected is partial: the rejected
+/// files are on the device but not in the list.
 #[must_use]
 pub fn scan_inventory(tenant: palisade_proto::events::TenantId, scan: &Scan) -> Inventory {
     let device = discovery::virtual_device(
@@ -236,11 +252,12 @@ pub fn scan_inventory(tenant: palisade_proto::events::TenantId, scan: &Scan) -> 
         .iter()
         .filter_map(|it| {
             let facts = discovery::facts(it);
+            let size = it.identity.as_ref().and_then(|c| identity_extras(c).0);
             Some(InventoryFile {
                 sha256: it.sha256?,
                 authenticode_sha256: it.authenticode_sha256,
                 path: it.path.clone(),
-                size: None,
+                size,
                 user_writable: None,
                 executed: false,
                 facts,
@@ -252,7 +269,7 @@ pub fn scan_inventory(tenant: palisade_proto::events::TenantId, scan: &Scan) -> 
         name: Some(scan.device.name.clone()),
         group: None,
         files,
-        partial: scan.outcome.truncated,
+        partial: scan.outcome.truncated || scan.outcome.rejected_total > 0,
     }
 }
 
@@ -322,6 +339,52 @@ pub fn normalise_path(raw: &str) -> String {
         return format!("%userprofile%{after_user}");
     }
     p
+}
+
+/// What each variable stands for, without a drive, so that ancestry
+/// survives the substitution: `%system32%` is under `%windir%`, and every
+/// per-user folder is under `%userprofile%` (any user's, `%user%`).
+const EXPANSIONS: [(&str, &str); 9] = [
+    ("%system32%", "\\windows\\system32"),
+    ("%windir%", "\\windows"),
+    ("%programfiles%", "\\program files"),
+    ("%programdata%", "\\programdata"),
+    ("%public%", "\\users\\public"),
+    ("%temp%", "\\users\\%user%\\appdata\\local\\temp"),
+    ("%localappdata%", "\\users\\%user%\\appdata\\local"),
+    ("%appdata%", "\\users\\%user%\\appdata\\roaming"),
+    ("%userprofile%", "\\users\\%user%"),
+];
+
+/// A normalised path with its variable written out ([`EXPANSIONS`]), or
+/// `None` when it starts with none.
+fn expand(path: &str) -> Option<String> {
+    EXPANSIONS
+        .iter()
+        .find_map(|(var, folder)| below(path, var).map(|r| format!("{folder}{r}")))
+}
+
+/// Whether a normalised `path` is `prefix` or below it. `prefix` is
+/// normalised here, and both sides are compared with their variables
+/// written out, so `C:\Windows` covers `%system32%\x.dll` and `C:\Users`
+/// covers `%appdata%\x.exe`, while `C:\Windowsx` covers neither.
+#[must_use]
+pub fn path_under(path: &str, prefix: &str) -> bool {
+    let prefix = normalise_path(prefix);
+    let prefix = prefix.trim_end_matches('\\');
+    match (expand(path), expand(prefix)) {
+        (Some(p), Some(x)) => below(&p, &x).is_some(),
+        (None, None) => below(path, prefix).is_some(),
+        // A variable path has lost its drive: a drive prefix covers it by
+        // its folders alone.
+        (Some(p), None) => prefix
+            .get(2..)
+            .filter(|_| prefix.get(1..2) == Some(":"))
+            .is_some_and(|rest| below(&p, rest).is_some()),
+        // A drive path is never under a variable folder: normalising would
+        // have written it with the variable.
+        (None, Some(_)) => false,
+    }
 }
 
 /// A normalised path is in a user profile or the shared profile.
@@ -402,11 +465,7 @@ impl Filter {
         {
             return false;
         }
-        self.path_prefixes.is_empty()
-            || self
-                .path_prefixes
-                .iter()
-                .any(|x| below(p, normalise_path(x).trim_end_matches('\\')).is_some())
+        self.path_prefixes.is_empty() || self.path_prefixes.iter().any(|x| path_under(p, x))
     }
 }
 
@@ -708,6 +767,13 @@ pub fn identity_extras(
 /// on it (sightings and executions from events). `identity` looks up the
 /// stored identity of a hash. Always [`Inventory::partial`] (see the module
 /// docs).
+///
+/// A file is listed once per location it was seen at, so two copies of one
+/// file are two records sharing its identity facts. Writability belongs to
+/// a location and is never carried from one to another. A hash seen only
+/// without a path is listed once, without one. A file is `executed` when
+/// it ran or loaded and was not stopped by enforcement (an audited run
+/// still ran).
 pub fn device_inventory(
     device: HostId,
     name: Option<String>,
@@ -716,9 +782,12 @@ pub fn device_inventory(
     evidence: &crate::apps::Evidence,
     identity: &dyn Fn(&Sha256Hex) -> Option<palisade_proto::comms::repo::IdentityContent>,
 ) -> Inventory {
-    let mut files: BTreeMap<Sha256Hex, InventoryFile> = BTreeMap::new();
+    // The identity facts, once per hash.
+    let mut known: BTreeMap<Sha256Hex, InventoryFile> = BTreeMap::new();
+    // One record per hash and location (the normalised path).
+    let mut files: BTreeMap<(Sha256Hex, Option<String>), InventoryFile> = BTreeMap::new();
     let mut add = |sha: Sha256Hex, path: Option<String>, writable: Option<bool>| {
-        let f = files.entry(sha).or_insert_with(|| {
+        let base = known.entry(sha).or_insert_with(|| {
             let mut f = InventoryFile::new(sha);
             if let Some(c) = identity(&sha) {
                 f.facts = FileFacts::from_content(&c);
@@ -729,9 +798,13 @@ pub fn device_inventory(
             f.facts.sha256 = Some(sha);
             f
         });
-        if f.path.is_none() {
-            f.path = path;
-        }
+        let key = (sha, path.as_deref().map(normalise_path));
+        let f = files.entry(key).or_insert_with(|| InventoryFile {
+            path,
+            ..base.clone()
+        });
+        // The same location seen again: what it says about writability
+        // fills a gap, never another location's.
         if f.user_writable.is_none() {
             f.user_writable = writable;
         }
@@ -748,16 +821,19 @@ pub fn device_inventory(
             add(*sha, s.path.clone(), s.user_writable);
         }
     }
-    let ran: BTreeSet<Sha256Hex> = evidence
-        .executions
-        .iter()
-        .filter(|x| x.device == device)
-        .map(|x| x.sha256)
-        .collect();
-    for sha in &ran {
-        add(*sha, None, None);
+    let mine = || evidence.executions.iter().filter(|x| x.device == device);
+    for x in mine() {
+        add(x.sha256, None, None);
     }
-    for (sha, f) in &mut files {
+    let ran: BTreeSet<Sha256Hex> = mine().filter(|x| !x.prevented).map(|x| x.sha256).collect();
+    // A path-less record only stands for a hash no location is known for.
+    let located: BTreeSet<Sha256Hex> = files
+        .keys()
+        .filter(|(_, p)| p.is_some())
+        .map(|(sha, _)| *sha)
+        .collect();
+    files.retain(|(sha, p), _| p.is_some() || !located.contains(sha));
+    for ((sha, _), f) in &mut files {
         f.executed = ran.contains(sha);
     }
     Inventory {

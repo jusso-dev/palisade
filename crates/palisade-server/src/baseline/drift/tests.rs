@@ -862,6 +862,10 @@ fn a_partial_or_imported_baseline_is_never_auto_approvable() {
     b.partial = false;
     b.source = BaselineSource::OfflineScan;
     let (props, _) = source::propose(&b, None, at(0), &mut next);
+    assert!(
+        !props.is_empty(),
+        "the imported file still gets a hash rule"
+    );
     assert!(props.iter().all(|p| !p.auto_approvable));
     assert!(
         props
@@ -884,4 +888,205 @@ fn a_baseline_script_gets_its_kind_from_the_path() {
     let b = baseline(0x10, 1, &[file(1, r"C:\Windows\a.txt", FileKind::Other)]);
     assert!(source::evidence(&b).1.members.is_empty());
     let _ = HostId(uuid(1));
+}
+
+#[test]
+fn a_moved_file_names_the_first_reference_copy() {
+    // Two reference copies of one file; the device has it at a third path.
+    let reference = entries(&[
+        file(1, r"C:\Program Files\A\x.exe", FileKind::Exe),
+        file(1, r"C:\Program Files\B\x.exe", FileKind::Exe),
+    ]);
+    let i = inv(1, vec![file(1, r"C:\Program Files\C\x.exe", FileKind::Exe)]);
+    let d = run(&reference, &i, &Options::default());
+    assert_eq!(d.moved, 1);
+    let m = d
+        .findings
+        .iter()
+        .find(|f| f.change == Change::Moved)
+        .unwrap();
+    assert_eq!(
+        m.reference.as_ref().unwrap().path.as_deref(),
+        Some(r"%programfiles%\a\x.exe")
+    );
+    // Many moved files, each found against the index.
+    let many: Vec<InventoryFile> = (0..200u8)
+        .map(|n| file(n, &format!(r"C:\Program Files\Old\{n}.exe"), FileKind::Exe))
+        .collect();
+    let moved: Vec<InventoryFile> = (0..200u8)
+        .map(|n| file(n, &format!(r"C:\Program Files\New\{n}.exe"), FileKind::Exe))
+        .collect();
+    let d = run(&entries(&many), &inv(1, moved), &Options::default());
+    assert_eq!((d.moved, d.added, d.missing), (200, 0, 0));
+}
+
+#[test]
+fn a_baseline_diff_never_claims_files_outside_the_second_capture() {
+    let wide = baseline(
+        0x10,
+        1,
+        &[
+            file(1, r"C:\Windows\a.exe", FileKind::Exe),
+            file(2, r"C:\Program Files\App\b.exe", FileKind::Exe),
+            file(3, r"C:\Windows\gone.exe", FileKind::Exe),
+        ],
+    );
+    let mut narrow = baseline(0x11, 2, &[file(1, r"C:\Windows\a.exe", FileKind::Exe)]);
+    narrow.filter = Filter {
+        path_prefixes: vec![r"C:\Windows".into()],
+        ..Filter::default()
+    };
+    let d = diff(&wide, &narrow, &Options::default());
+    // b.exe was never looked for; gone.exe was, and is missing.
+    assert_eq!(changes(&d), [(Change::Missing, sha(3))]);
+    // Within the same scope, every removal is still reported.
+    let d = diff(
+        &wide,
+        &narrow,
+        &Options {
+            match_by: MatchBy::Content,
+            ..Options::default()
+        },
+    );
+    assert_eq!(changes(&d), [(Change::Missing, sha(3))]);
+}
+
+#[test]
+fn content_mode_counts_a_hash_once() {
+    let reference = entries(&[
+        file(1, r"C:\Windows\a.exe", FileKind::Exe),
+        file(2, r"C:\Windows\b.exe", FileKind::Exe),
+        file(2, r"C:\Windows\c.exe", FileKind::Exe),
+    ]);
+    let mut copy = file(9, r"C:\Tools\y.exe", FileKind::Exe);
+    copy.executed = true;
+    let i = inv(
+        1,
+        vec![
+            file(1, r"C:\Windows\a.exe", FileKind::Exe),
+            file(9, r"C:\Tools\x.exe", FileKind::Exe),
+            copy,
+        ],
+    );
+    let o = Options {
+        match_by: MatchBy::Content,
+        ..Options::default()
+    };
+    let d = run(&reference, &i, &o);
+    // One new content identity, and one gone, each counted once.
+    assert_eq!(
+        changes(&d),
+        [(Change::Added, sha(9)), (Change::Missing, sha(2))]
+    );
+    assert_eq!(d.metrics.drift, 2);
+    let added = d
+        .findings
+        .iter()
+        .find(|f| f.change == Change::Added)
+        .unwrap();
+    assert!(added.executed, "executed if any copy ran");
+    // Location-aware modes still see each path.
+    let d = run(&reference, &i, &Options::default());
+    assert_eq!(d.added, 2);
+}
+
+#[test]
+fn the_new_executables_preset_skips_unclassified_files() {
+    let b = baseline(0x10, 1, &base());
+    let mut next = || uuid(0x900);
+    let p = presets(&b.summary(), &Target::All, at(0), "a", &mut next);
+    let f = Filter::default();
+    let r = Reference {
+        entries: &b.entries,
+        filter: &f,
+    };
+    // A hash-only execution: no identity, no path.
+    let mut bare = InventoryFile::new(sha(30));
+    bare.executed = true;
+    let mut tool = file(31, r"C:\Tools\t.exe", FileKind::Exe);
+    tool.executed = true;
+    let d = compare(
+        r,
+        &inv(1, [base(), vec![bare, tool]].concat()),
+        &p[1].options,
+    );
+    assert_eq!(changes(&d), [(Change::Added, sha(31))]);
+}
+
+#[test]
+fn the_file_view_counts_devices_not_copies() {
+    let reference = entries(&base());
+    let f = Filter::default();
+    let r = Reference {
+        entries: &reference,
+        filter: &f,
+    };
+    let one = inv(
+        1,
+        [
+            base(),
+            vec![
+                file(9, r"C:\Tools\x.exe", FileKind::Exe),
+                file(9, r"C:\Other\x.exe", FileKind::Exe),
+            ],
+        ]
+        .concat(),
+    );
+    let run = evaluate(
+        &definition(Target::All, Thresholds::default()),
+        r,
+        false,
+        &[one],
+        uuid(0x700),
+        at(0),
+    );
+    assert_eq!(run.devices[0].added, 2, "the device view keeps both paths");
+    let nine = by_file(&run)
+        .into_iter()
+        .find(|x| x.sha256 == sha(9))
+        .unwrap();
+    assert_eq!(nine.devices[&Change::Added], 1);
+}
+
+#[test]
+fn a_pathless_script_keeps_its_language() {
+    let mut f = InventoryFile::new(sha(1));
+    f.facts.kind = Some(FileKind::Script);
+    f.facts.script_kind = Some("power_shell".into());
+    let b = baseline(0x10, 1, &[f.clone()]);
+    assert_eq!(b.entries[0].path, None);
+    assert_eq!(b.entries[0].script_kind.as_deref(), Some("power_shell"));
+    let (ev, _) = source::evidence(&b);
+    assert_eq!(
+        crate::recommend::draft::object_type(&ev.files[&sha(1)]),
+        crate::recommend::draft::object_type(&f.facts)
+    );
+}
+
+#[test]
+fn member_hashes_are_listed_once_in_order() {
+    let mut files: Vec<InventoryFile> = (0..50u8)
+        .map(|n| file(n, &format!(r"C:\Windows\{n}.exe"), FileKind::Exe))
+        .collect();
+    // The same file at a second path, and a non-code file.
+    files.push(file(7, r"C:\Windows\copy\7.exe", FileKind::Exe));
+    files.push(file(60, r"C:\Windows\readme.txt", FileKind::Other));
+    let b = baseline(0x10, 1, &files);
+    let (_, app) = source::evidence(&b);
+    let want: Vec<Sha256Hex> = b
+        .entries
+        .iter()
+        .filter(|e| e.kind != FileKind::Other)
+        .map(|e| e.sha256)
+        .fold(Vec::new(), |mut v, s| {
+            if !v.contains(&s) {
+                v.push(s);
+            }
+            v
+        });
+    assert_eq!(
+        app.members.iter().map(|m| m.sha256).collect::<Vec<_>>(),
+        want
+    );
+    assert_eq!(app.members.len(), 50);
 }

@@ -2298,6 +2298,7 @@ fn baseline(id_n: u128, version: u32) -> palisade_server::baseline::Baseline {
         authenticode_sha256: None,
         path: Some(format!("%windir%\\{n}.exe")),
         kind: FileKind::Exe,
+        script_kind: None,
         signer: None,
         product: Some("P".into()),
         version: None,
@@ -2466,6 +2467,68 @@ async fn baselines_and_drift_reports_are_tenant_scoped() {
     .unwrap_err();
     assert_sqlstate(&e, "42501");
     tx.rollback().await.unwrap();
+    // Nor can A add an entry to its own baseline once it is stored.
+    let mut tx = database.tenant_tx(&TenantScope::one(a)).await.unwrap();
+    let e = sqlx::query(
+        "INSERT INTO palisade.baseline_entry (tenant_id, baseline_id, ordinal, sha256, entry)
+         VALUES ($1, $2, 2, $3, '{}')",
+    )
+    .bind(a)
+    .bind(id(0x100))
+    .bind(vec![0_u8; 32])
+    .execute(tx.conn())
+    .await
+    .unwrap_err();
+    assert_sqlstate(&e, "23514");
+    tx.rollback().await.unwrap();
+
+    // A capture is stored with its reports, or not at all.
+    let theirs = Definition {
+        id: uuid7(0x201),
+        ..def.clone()
+    };
+    store.save_report(tenant(b), &theirs).await.unwrap();
+    let mine = Definition {
+        id: uuid7(0x202),
+        ..def.clone()
+    };
+    let v3 = baseline(0x103, 3);
+    assert!(
+        store
+            .save_capture(tenant(a), &v3, &[mine.clone(), theirs.clone()])
+            .await
+            .is_err()
+    );
+    assert_eq!(store.get(tenant(a), v3.id).await.unwrap(), None);
+    assert_eq!(store.report(tenant(a), mine.id).await.unwrap(), None);
+    // A taken name and version writes nothing and says so.
+    let taken = baseline(0x104, 2);
+    assert!(
+        !store
+            .save_capture(tenant(a), &taken, std::slice::from_ref(&mine))
+            .await
+            .unwrap()
+    );
+    assert_eq!(store.get(tenant(a), taken.id).await.unwrap(), None);
+    assert_eq!(store.report(tenant(a), mine.id).await.unwrap(), None);
+    assert!(
+        store
+            .save_capture(tenant(a), &v3, std::slice::from_ref(&mine))
+            .await
+            .unwrap()
+    );
+    assert_eq!(store.get(tenant(a), v3.id).await.unwrap(), Some(v3.clone()));
+    assert_eq!(store.report(tenant(a), mine.id).await.unwrap(), Some(mine));
+
+    // Entries changed behind the server's back no longer read.
+    let mut su = f.superuser_db_conn().await;
+    sqlx::query("DELETE FROM palisade.baseline_entry WHERE baseline_id = $1 AND ordinal = 1")
+        .bind(id(0x103))
+        .execute(&mut su)
+        .await
+        .unwrap();
+    su.close().await.unwrap();
+    assert!(store.get(tenant(a), v3.id).await.is_err());
 
     let mut conn = f.owner_conn().await;
     assert!(db::verify_structure(&mut conn).await.unwrap().is_empty());

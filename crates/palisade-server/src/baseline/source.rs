@@ -15,7 +15,9 @@
 //! must approve it. Nothing here publishes: proposals go through
 //! [`crate::recommend::review::intake`] like any other.
 
-use palisade_proto::events::{HostId, Timestamp, Uuid7};
+use std::collections::BTreeSet;
+
+use palisade_proto::events::{HostId, Sha256Hex, Timestamp, Uuid7};
 use serde::Serialize;
 
 use super::{Baseline, BaselineSource};
@@ -61,6 +63,7 @@ pub fn evidence(b: &Baseline) -> (Evidence, Application) {
     let mut ev = Evidence::default();
     let device = HostId(b.id);
     let mut members = Vec::new();
+    let mut member_hashes: BTreeSet<Sha256Hex> = BTreeSet::new();
     for e in &b.entries {
         let facts = ev.files.entry(e.sha256).or_insert_with(|| FileFacts {
             sha256: Some(e.sha256),
@@ -74,11 +77,13 @@ pub fn evidence(b: &Baseline) -> (Evidence, Application) {
             ..FileFacts::default()
         });
         if facts.kind == Some(FileKind::Script) && facts.script_kind.is_none() {
-            facts.script_kind = e
-                .path
-                .as_deref()
-                .and_then(|p| crate::discovery::kind_from_path(p).1)
-                .map(str::to_owned);
+            // The captured language, else the path's (older entries).
+            facts.script_kind = e.script_kind.clone().or_else(|| {
+                e.path
+                    .as_deref()
+                    .and_then(|p| crate::discovery::kind_from_path(p).1)
+                    .map(str::to_owned)
+            });
         }
         ev.add_sighting(
             e.sha256,
@@ -92,7 +97,7 @@ pub fn evidence(b: &Baseline) -> (Evidence, Application) {
             },
         );
         if let Some(role) = role(e.kind)
-            && !members.iter().any(|m: &Member| m.sha256 == e.sha256)
+            && member_hashes.insert(e.sha256)
         {
             members.push(Member {
                 sha256: e.sha256,

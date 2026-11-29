@@ -262,11 +262,51 @@ fn parse_id(s: &str) -> Result<Uuid7, Refusal> {
         .map_err(|_| Refusal::new(StatusCode::BAD_REQUEST, "the ID is not a UUIDv7"))
 }
 
-async fn store_baseline(s: &DevBaselines, b: &Baseline) -> Result<(), Refusal> {
-    s.store
-        .save(s.tenant, b)
-        .await
-        .map_err(|e| Refusal::db(&e))?;
+/// How many times a capture takes the next version when another capture
+/// under the same name got there first.
+const VERSION_ATTEMPTS: usize = 5;
+
+/// Captures and stores the next version under `c.meta.name`, with the
+/// reports `reports` makes for it, all in one write. Another capture taking
+/// the same version first is retried with the next one; past
+/// [`VERSION_ATTEMPTS`] it is a conflict.
+async fn store_capture(
+    s: &DevBaselines,
+    c: &mut Capture<'_>,
+    inventory: &Inventory,
+    mut reports: impl FnMut(&Baseline) -> Option<Vec<Definition>> + Send,
+) -> Result<(Baseline, Vec<Definition>), Refusal> {
+    for _ in 0..VERSION_ATTEMPTS {
+        c.version = s
+            .store
+            .latest_version(s.tenant, c.meta.name.trim())
+            .await
+            .map_err(|e| Refusal::db(&e))?
+            .saturating_add(1);
+        let b = capture(c, inventory)
+            .map_err(|e| Refusal::new(StatusCode::UNPROCESSABLE_ENTITY, e.to_string()))?;
+        let Some(defs) = reports(&b) else {
+            return Err(Refusal::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "no report IDs",
+            ));
+        };
+        if s.store
+            .save_capture(s.tenant, &b, &defs)
+            .await
+            .map_err(|e| Refusal::db(&e))?
+        {
+            log_stored(&b);
+            return Ok((b, defs));
+        }
+    }
+    Err(Refusal::new(
+        StatusCode::CONFLICT,
+        "other captures under this name took every version tried; retry",
+    ))
+}
+
+fn log_stored(b: &Baseline) {
     tracing::info!(
         baseline = %b.id,
         name = %b.name,
@@ -276,7 +316,6 @@ async fn store_baseline(s: &DevBaselines, b: &Baseline) -> Result<(), Refusal> {
         created_by = %b.created_by,
         "baseline stored"
     );
-    Ok(())
 }
 
 #[derive(Deserialize)]
@@ -305,17 +344,13 @@ async fn capture_device(
         return problem(StatusCode::NOT_FOUND, "no such device");
     };
     let by = creator(&headers);
-    let version = match s.store.latest_version(s.tenant, req.meta.name.trim()).await {
-        Ok(v) => v.saturating_add(1),
-        Err(e) => return internal(&e),
-    };
     let at = s.clock.now();
     let Some(id) = new_id(at) else {
         return problem(StatusCode::INTERNAL_SERVER_ERROR, "no baseline ID");
     };
-    let c = Capture {
+    let mut c = Capture {
         id,
-        version,
+        version: 1,
         meta: &req.meta,
         source: if req.template_image {
             BaselineSource::TemplateImage
@@ -327,27 +362,26 @@ async fn capture_device(
         by: &by,
         filter: &req.filter,
     };
-    let b = match capture(&c, &inv) {
-        Ok(b) => b,
-        Err(e) => return problem(StatusCode::UNPROCESSABLE_ENTITY, e.to_string()),
-    };
-    if let Err(r) = store_baseline(&s, &b).await {
-        return r.into_response();
-    }
-    // The preset reports, over the device's group.
+    // The preset reports, over the device's group, made before anything
+    // is written and stored with the baseline.
     let target = inv
         .group
         .map_or(Target::All, |group| Target::Group { group });
-    let Some(mut fresh) = ids(at, 2) else {
-        return problem(StatusCode::INTERNAL_SERVER_ERROR, "no report IDs");
+    let reports = |b: &Baseline| {
+        let mut fresh = ids(at, 2)?;
+        let mut next = || fresh.pop().unwrap_or(id);
+        Some(drift::presets(
+            &b.summary(),
+            &target,
+            at,
+            &b.created_by,
+            &mut next,
+        ))
     };
-    let mut next = || fresh.pop().unwrap_or(id);
-    let presets = drift::presets(&b.summary(), &target, at, &b.created_by, &mut next);
-    for p in &presets {
-        if let Err(e) = s.store.save_report(s.tenant, p).await {
-            return internal(&e);
-        }
-    }
+    let (b, presets) = match store_capture(&s, &mut c, &inv, reports).await {
+        Ok(x) => x,
+        Err(r) => return r.into_response(),
+    };
     (
         StatusCode::CREATED,
         axum::Json(json!({
@@ -396,19 +430,15 @@ async fn import_scan(
         arch: q.get("arch").cloned(),
         tags: Vec::new(),
     };
-    let version = match s.store.latest_version(s.tenant, meta.name.trim()).await {
-        Ok(v) => v.saturating_add(1),
-        Err(e) => return internal(&e),
-    };
     let at = s.clock.now();
     let Some(id) = new_id(at) else {
         return problem(StatusCode::INTERNAL_SERVER_ERROR, "no baseline ID");
     };
     let by = creator(&headers);
     let filter = Filter::default();
-    let c = Capture {
+    let mut c = Capture {
         id,
-        version,
+        version: 1,
         meta: &meta,
         source: BaselineSource::OfflineScan,
         source_ref: file_sha.to_string(),
@@ -416,13 +446,13 @@ async fn import_scan(
         by: &by,
         filter: &filter,
     };
-    let b = match capture(&c, &scan_inventory(s.tenant, &scan)) {
-        Ok(b) => b,
-        Err(e) => return problem(StatusCode::UNPROCESSABLE_ENTITY, e.to_string()),
+    // A scan with rejected entries is stored as partial (see
+    // `scan_inventory`): the rejected files are not in it.
+    let inv = scan_inventory(s.tenant, &scan);
+    let b = match store_capture(&s, &mut c, &inv, |_| Some(Vec::new())).await {
+        Ok((b, _)) => b,
+        Err(r) => return r.into_response(),
     };
-    if let Err(r) = store_baseline(&s, &b).await {
-        return r.into_response();
-    }
     (
         StatusCode::CREATED,
         axum::Json(json!({

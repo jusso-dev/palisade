@@ -635,8 +635,12 @@ them.
   `template_image` for a sealed golden image from #68), or imported from a
   `palisade.offline-scan.v1` file (`offline_scan`). A new capture under the same name is the next
   version. Paths are normalised with variables (`%system32%`, `%windir%`, `%programfiles%`,
-  `%programdata%`, `%public%`, `%userprofile%`, `%appdata%`, `%localappdata%`, `%temp%`). By
-  default the capture filter leaves out user profiles and temporary folders.
+  `%programdata%`, `%public%`, `%userprofile%`, `%appdata%`, `%localappdata%`, `%temp%`); a folder
+  filter such as `C:\Windows` still covers `%system32%`. By default the capture filter leaves out
+  user profiles and temporary folders. A file seen at two locations is two entries, each with its
+  own writability, and a run that enforcement blocked does not count as executed. An offline scan
+  with rejected entries is a partial baseline. The baseline and its two preset reports are stored
+  together or not at all, and a capture that loses a race for a version takes the next one.
 - **Drift**: a device or group is compared with a baseline, another device, or the group's
   consensus (files on at least 90% of its devices). The results are `added`, `changed` (same path,
   other content), `missing` and `moved`. Each one has both identities and a severity: an unsigned
@@ -645,11 +649,12 @@ them.
   (by kind: driver 10, exe 5, dll 3, script 3, installer 2, other 1) and `risk_drift` (unsigned,
   user-writable, masquerade, executed). Matching is by content, by location, or by both. Filters
   cover kind, executed only, removals, change type, signed state and paths. Two baselines can be
-  diffed to see what an image update changes. Results can be viewed by device, by file or by
+  diffed to see what an image update changes; files outside the newer capture's filter are never
+  reported missing. Results can be viewed by device, by file or by
   application (#72), or exported as CSV.
 - **Reports**: a saved definition has a target, a reference, filters, a schedule (every N hours)
   and per-device or total thresholds. Every capture stores two daily presets: drift against the
-  baseline, and new executables (added and executed). `drift::due` is the scheduling hook for the
+  baseline, and new executables (added and executed, of a kind that runs). `drift::due` is the scheduling hook for the
   job runner (#126). Exceeded thresholds are recorded on the run and logged, because the alert
   routes (E16) do not exist yet.
 - **Recommendations**: `baseline::source` turns a baseline into rule proposals through the
@@ -666,7 +671,8 @@ them.
 
 Baselines, report definitions and runs are kept behind `BaselineStore`: in memory, or in Postgres
 in `baseline`, `baseline_entry`, `drift_report` and `drift_run` (migration `0008`, row-level
-security). Baselines and runs are never updated. The development server serves `/dev/v1/baselines`
+security). Baselines and runs are never updated, and an entry cannot be added to a stored baseline;
+reading one checks its entries against the recorded count and digest. The development server serves `/dev/v1/baselines`
 and `/dev/v1/drift` (unauthenticated, loopback only, like the other dev routes).
 
 ## Allowed dependencies

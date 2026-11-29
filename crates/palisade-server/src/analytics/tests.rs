@@ -25,6 +25,7 @@ fn run(ev: &mut Evidence, sha: Sha256Hex, dev: u32, secs: i64, user: &str) {
         host: None,
         user: Some(user.to_owned()),
         blocked: false,
+        prevented: false,
     });
 }
 

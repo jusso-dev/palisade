@@ -433,6 +433,7 @@ pub fn merge<'a>(
                 host: None,
                 user: it.user.clone(),
                 blocked: matches!(it.action, Action::Audited | Action::Blocked),
+                prevented: it.action == Action::Blocked,
             });
         }
         let p = prov.entry(sha).or_default();

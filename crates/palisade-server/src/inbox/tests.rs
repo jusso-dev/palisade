@@ -369,6 +369,7 @@ fn signals_from_propagation_lookback_and_masquerade_raise_the_kind_and_score() {
         host: None,
         user: None,
         blocked: true,
+        prevented: false,
     });
     let a = apps(&ev);
     let w = Weights::default();
@@ -706,6 +707,7 @@ fn snoozes_and_ignores_end_and_ignores_reopen_on_change() {
             host: None,
             user: None,
             blocked: false,
+            prevented: false,
         });
     }
     let s2 = run_scan(&more, None, now);

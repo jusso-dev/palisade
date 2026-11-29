@@ -138,6 +138,51 @@ fn the_default_filter_drops_profiles_and_temp() {
 }
 
 #[test]
+fn a_folder_filter_keeps_what_normalising_renamed_below_it() {
+    let e = |p: &str| Entry::from_file(&file(1, p, FileKind::Exe, None));
+    let windows = Filter {
+        path_prefixes: vec![r"C:\Windows".into()],
+        ..Filter::default()
+    };
+    assert!(windows.keeps(&e(r"C:\Windows\System32\x.dll")));
+    assert!(windows.keeps(&e(r"C:\Windows\SysWOW64\x.dll")));
+    assert!(windows.keeps(&e(r"C:\Windows\notepad.exe")));
+    assert!(!windows.keeps(&e(r"C:\Windowsx\a.exe")));
+    assert!(!windows.keeps(&e(r"C:\Program Files\a.exe")));
+    // A trailing separator, and another drive, name the same folder.
+    let slash = Filter {
+        path_prefixes: vec![r"D:\WINDOWS\".into()],
+        ..Filter::default()
+    };
+    assert!(slash.keeps(&e(r"C:\Windows\System32\x.dll")));
+    // A narrower prefix keeps only its own subtree.
+    let sys = Filter {
+        path_prefixes: vec![r"C:\Windows\System32".into()],
+        ..Filter::default()
+    };
+    assert!(sys.keeps(&e(r"C:\Windows\System32\drivers\x.sys")));
+    assert!(!sys.keeps(&e(r"C:\Windows\notepad.exe")));
+    // Profiles: \Users covers every per-user folder when they are kept.
+    let users = Filter {
+        exclude_user_profiles: false,
+        exclude_temp: false,
+        path_prefixes: vec![r"C:\Users".into()],
+        ..Filter::default()
+    };
+    assert!(users.keeps(&e(r"C:\Users\bob\AppData\Roaming\x.exe")));
+    assert!(users.keeps(&e(r"C:\Users\Public\x.exe")));
+    assert!(!users.keeps(&e(r"C:\Tools\x.exe")));
+    // Plain folders still compare as before.
+    let tools = Filter {
+        path_prefixes: vec![r"C:\Tools".into()],
+        ..Filter::default()
+    };
+    assert!(tools.keeps(&e(r"C:\Tools\a\x.exe")));
+    assert!(!tools.keeps(&e(r"C:\Toolsx\x.exe")));
+    assert!(!tools.keeps(&e(r"C:\Windows\x.exe")));
+}
+
+#[test]
 fn capture_builds_a_sorted_deduplicated_baseline() {
     let m = Meta {
         name: "  Win11 image ".into(),
@@ -268,6 +313,69 @@ fn an_offline_scan_becomes_an_untrusted_inventory() {
 }
 
 #[test]
+fn a_scan_with_rejected_entries_is_partial() {
+    // `scan_json` has an entry without a SHA-256: rejected, so partial.
+    let scan =
+        palisade_proto::discovery::scan::import(scan_json().as_bytes(), Limits::DEFAULT).unwrap();
+    assert_eq!(scan.outcome.rejected_total, 1);
+    assert!(!scan.outcome.truncated);
+    assert!(scan_inventory(tenant(), &scan).partial);
+    let m = meta("lab");
+    let f = Filter::default();
+    let i = scan_inventory(tenant(), &scan);
+    assert!(
+        capture(&cap(&m, &f, BaselineSource::OfflineScan), &i)
+            .unwrap()
+            .partial
+    );
+    // Every entry read: complete.
+    let clean = serde_json::json!({
+        "schema": "palisade.offline-scan.v1",
+        "scanned_at": "2026-11-24T03:15:22Z",
+        "device": { "name": "LAB-07" },
+        "entries": [{ "path": r"C:\Windows\a.exe", "sha256": sha(1).to_string() }]
+    })
+    .to_string();
+    let scan = palisade_proto::discovery::scan::import(clean.as_bytes(), Limits::DEFAULT).unwrap();
+    assert!(!scan_inventory(tenant(), &scan).partial);
+}
+
+#[test]
+fn a_scan_identity_keeps_its_size() {
+    let mut r = Rec::pe(sha(2), "exe");
+    let mut map = r.map().clone();
+    map.insert(
+        "hashes".into(),
+        serde_json::json!({"status": "computed", "value": {
+            "size": 42, "sha256": sha(2).to_string(), "empty": false}}),
+    );
+    r = Rec::from_map(map);
+    let json = serde_json::json!({
+        "schema": "palisade.offline-scan.v1",
+        "scanned_at": "2026-11-24T03:15:22Z",
+        "device": { "name": "LAB-07" },
+        "entries": [
+            { "path": r"C:\Windows\b.exe", "sha256": sha(2).to_string(),
+              "identity": serde_json::Value::Object(r.map().clone()) },
+            { "path": r"C:\Windows\a.exe", "sha256": sha(1).to_string() }
+        ]
+    })
+    .to_string();
+    let scan = palisade_proto::discovery::scan::import(json.as_bytes(), Limits::DEFAULT).unwrap();
+    let i = scan_inventory(tenant(), &scan);
+    let size = |s| i.files.iter().find(|f| f.sha256 == s).unwrap().size;
+    assert_eq!(size(sha(2)), Some(42));
+    assert_eq!(size(sha(1)), None);
+    let m = meta("lab");
+    let f = Filter::default();
+    let b = capture(&cap(&m, &f, BaselineSource::OfflineScan), &i).unwrap();
+    assert_eq!(
+        b.entries.iter().find(|e| e.sha256 == sha(2)).unwrap().size,
+        Some(42)
+    );
+}
+
+#[test]
 fn identity_extras_read_size_and_a_conformant_authenticode_hash() {
     let mut r = Rec::pe(sha(1), "exe");
     let auth = "AB".repeat(32);
@@ -337,6 +445,7 @@ fn device_inventory_merges_observations_and_events() {
         host: None,
         user: None,
         blocked: false,
+        prevented: false,
     });
     ev.executions.push(Execution {
         device: device(1),
@@ -346,6 +455,7 @@ fn device_inventory_merges_observations_and_events() {
         host: None,
         user: None,
         blocked: false,
+        prevented: false,
     });
     ev.files.insert(
         sha(2),
@@ -367,6 +477,105 @@ fn device_inventory_merges_observations_and_events() {
     assert!(i.files[1].executed);
     assert_eq!(i.files[1].user_writable, Some(true));
     assert_eq!(i.files[2].path, None);
+}
+
+fn sighting(n: u32, path: &str, writable: Option<bool>) -> crate::apps::evidence::Sighting {
+    crate::apps::evidence::Sighting {
+        device: device(n),
+        path: Some(path.into()),
+        user_writable: writable,
+        fixed_volume: None,
+        first_seen: None,
+    }
+}
+
+#[test]
+fn every_location_of_a_file_is_kept_with_its_own_writability() {
+    // The repository has the file in a profile, writability unknown; an
+    // event saw the same file in Program Files, not user-writable.
+    let repo_files = vec![(
+        sha(1),
+        Observation {
+            path: Some(Text::new(r"C:\Users\alice\x.exe").unwrap()),
+            owner_sid: None,
+            user_writable: None,
+            first_seen: None,
+        },
+    )];
+    let mut ev = crate::apps::Evidence::default();
+    ev.add_sighting(
+        sha(1),
+        sighting(1, r"C:\Program Files\App\x.exe", Some(false)),
+    );
+    // The same location again, in other case: one record, gap filled.
+    ev.add_sighting(
+        sha(1),
+        sighting(1, r"c:\program files\app\X.EXE", Some(false)),
+    );
+    let id = Rec::pe(sha(1), "exe").signed("Pub", "P").content();
+    let lookup = move |s: &Sha256Hex| (*s == sha(1)).then(|| id.clone());
+    let i = device_inventory(device(1), None, None, &repo_files, &ev, &lookup);
+    let mut got: Vec<_> = i
+        .files
+        .iter()
+        .map(|f| (f.path.clone().unwrap(), f.user_writable))
+        .collect();
+    got.sort();
+    assert_eq!(
+        got,
+        [
+            (r"C:\Program Files\App\x.exe".to_owned(), Some(false)),
+            (r"C:\Users\alice\x.exe".to_owned(), None),
+        ]
+    );
+    // Both share the identity facts.
+    assert!(
+        i.files
+            .iter()
+            .all(|f| f.facts.publisher.as_deref() == Some("Pub"))
+    );
+    // The default filter drops the profile copy, not the file.
+    let m = meta("img");
+    let f = Filter::default();
+    let b = capture(&cap(&m, &f, BaselineSource::DeviceSnapshot), &inv(i.files)).unwrap();
+    assert_eq!(b.entries.len(), 1);
+    assert_eq!(
+        b.entries[0].path.as_deref(),
+        Some(r"%programfiles%\app\x.exe")
+    );
+    assert_eq!(b.entries[0].user_writable, Some(false));
+}
+
+#[test]
+fn an_enforced_block_is_not_an_execution() {
+    use crate::apps::evidence::Execution;
+    let mut ev = crate::apps::Evidence::default();
+    let exec = |sha, blocked, prevented| Execution {
+        device: device(1),
+        at: at(1),
+        sha256: sha,
+        load: false,
+        host: None,
+        user: None,
+        blocked,
+        prevented,
+    };
+    for n in 1..=3 {
+        ev.add_sighting(sha(n), sighting(1, &format!(r"C:\Tools\{n}.exe"), None));
+    }
+    ev.executions.push(exec(sha(1), false, false)); // allowed
+    ev.executions.push(exec(sha(2), true, false)); // audited: it ran
+    ev.executions.push(exec(sha(3), true, true)); // enforced: it did not
+    let i = device_inventory(device(1), None, None, &[], &ev, &|_| None);
+    let ran: Vec<_> = i
+        .files
+        .iter()
+        .filter(|f| f.executed)
+        .map(|f| f.sha256)
+        .collect();
+    assert_eq!(ran, [sha(1), sha(2)]);
+    // Only paths are listed: no extra path-less record for an execution.
+    assert!(i.files.iter().all(|f| f.path.is_some()));
 }
 
 #[tokio::test]
@@ -432,6 +641,78 @@ async fn the_memory_store_versions_and_scopes_baselines() {
     assert!(s.remove_report(tenant(), d.id).await.unwrap());
     assert!(!s.remove_report(tenant(), d.id).await.unwrap());
     assert!(s.runs(tenant(), d.id, 10).await.unwrap().is_empty());
+
+    // A capture is stored with its reports, or not at all.
+    let mut v3 = b.clone();
+    (v3.id, v3.version) = (uuid(0x502), 3);
+    let theirs = Definition {
+        id: uuid(0x601),
+        ..d.clone()
+    };
+    s.save_report(other, &theirs).await.unwrap();
+    let mine = Definition {
+        id: uuid(0x602),
+        ..d.clone()
+    };
+    let both = [mine.clone(), theirs.clone()];
+    assert!(s.save_capture(tenant(), &v3, &both).await.is_err());
+    assert_eq!(s.get(tenant(), v3.id).await.unwrap(), None);
+    assert_eq!(s.report(tenant(), mine.id).await.unwrap(), None);
+    assert_eq!(s.latest_version(tenant(), "img").await.unwrap(), 2);
+    // A taken version writes nothing and says so.
+    let mut taken = v3.clone();
+    taken.version = 2;
+    assert!(
+        !s.save_capture(tenant(), &taken, std::slice::from_ref(&mine))
+            .await
+            .unwrap()
+    );
+    assert_eq!(s.report(tenant(), mine.id).await.unwrap(), None);
+    assert!(
+        s.save_capture(tenant(), &v3, std::slice::from_ref(&mine))
+            .await
+            .unwrap()
+    );
+    assert_eq!(s.report(tenant(), mine.id).await.unwrap(), Some(mine));
+}
+
+#[tokio::test]
+async fn the_memory_store_limits_runs_before_copying() {
+    use super::drift::{Definition, ReferenceSpec, Run, Target};
+    let s = MemoryBaselines::default();
+    let d = Definition {
+        id: uuid(0x600),
+        name: "r".into(),
+        target: Target::All,
+        reference: ReferenceSpec::Consensus { percent: 90 },
+        options: drift::Options::default(),
+        schedule: None,
+        thresholds: drift::Thresholds::default(),
+        created_at: at(0),
+        created_by: "a".into(),
+    };
+    s.save_report(tenant(), &d).await.unwrap();
+    // Saved out of order; two at the same time differ by ID.
+    for (id, t) in [(0x700, 3), (0x701, 9), (0x702, 1), (0x704, 9), (0x703, 5)] {
+        let run = Run {
+            id: uuid(id),
+            report: d.id,
+            at: at(t),
+            reference_entries: 0,
+            devices: Vec::new(),
+            totals: drift::Metrics::default(),
+            alerts: Vec::new(),
+            partial: false,
+        };
+        s.save_run(tenant(), &run).await.unwrap();
+    }
+    let ids = |v: Vec<Run>| v.into_iter().map(|r| r.id).collect::<Vec<_>>();
+    assert_eq!(ids(s.runs(tenant(), d.id, 1).await.unwrap()), [uuid(0x704)]);
+    assert_eq!(
+        ids(s.runs(tenant(), d.id, 3).await.unwrap()),
+        [uuid(0x704), uuid(0x701), uuid(0x703)]
+    );
+    assert_eq!(s.runs(tenant(), d.id, 0).await.unwrap(), Vec::new());
 }
 
 #[derive(Debug)]
@@ -736,6 +1017,8 @@ async fn dev_routes_import_list_diff_and_recommend() {
     assert_eq!(v["baseline"]["version"], 1);
     assert_eq!(v["baseline"]["os"], "Windows 11");
     assert_eq!(v["rejected"].as_array().unwrap().len(), 1);
+    // A rejected entry is a file the baseline lacks: partial.
+    assert_eq!(v["baseline"]["partial"], true);
     let v1 = v["baseline"]["id"].as_str().unwrap().to_owned();
     let (_, v, _) = call(
         &app,
@@ -962,4 +1245,148 @@ async fn dev_reports_against_a_device_and_a_consensus() {
 fn routes_debug_hides_state() {
     let d = dev();
     assert!(format!("{:?}", d.routes).contains("DevBaselines"));
+}
+
+/// A store whose `latest_version` answers 0 the first `stale` times, as if
+/// another capture under the name committed in between.
+#[derive(Debug, Default)]
+struct Racing {
+    inner: MemoryBaselines,
+    stale: std::sync::Mutex<usize>,
+}
+
+impl BaselineStore for Racing {
+    fn save_capture<'a>(
+        &'a self,
+        tenant: TenantId,
+        b: &'a Baseline,
+        reports: &'a [drift::Definition],
+    ) -> crate::discovery::store::BoxFuture<'a, Result<bool, crate::db::DbError>> {
+        self.inner.save_capture(tenant, b, reports)
+    }
+    fn get(
+        &self,
+        tenant: TenantId,
+        id: palisade_proto::events::Uuid7,
+    ) -> crate::discovery::store::BoxFuture<'_, Result<Option<Baseline>, crate::db::DbError>> {
+        self.inner.get(tenant, id)
+    }
+    fn list(
+        &self,
+        tenant: TenantId,
+    ) -> crate::discovery::store::BoxFuture<'_, Result<Vec<BaselineSummary>, crate::db::DbError>>
+    {
+        self.inner.list(tenant)
+    }
+    fn latest_version<'a>(
+        &'a self,
+        tenant: TenantId,
+        name: &'a str,
+    ) -> crate::discovery::store::BoxFuture<'a, Result<u32, crate::db::DbError>> {
+        let stale = {
+            let mut n = self.stale.lock().unwrap();
+            let was = *n;
+            *n = was.saturating_sub(1);
+            was > 0
+        };
+        if stale {
+            Box::pin(async { Ok(0) })
+        } else {
+            self.inner.latest_version(tenant, name)
+        }
+    }
+    fn save_report<'a>(
+        &'a self,
+        tenant: TenantId,
+        d: &'a drift::Definition,
+    ) -> crate::discovery::store::BoxFuture<'a, Result<(), crate::db::DbError>> {
+        self.inner.save_report(tenant, d)
+    }
+    fn report(
+        &self,
+        tenant: TenantId,
+        id: palisade_proto::events::Uuid7,
+    ) -> crate::discovery::store::BoxFuture<'_, Result<Option<drift::Definition>, crate::db::DbError>>
+    {
+        self.inner.report(tenant, id)
+    }
+    fn reports(
+        &self,
+        tenant: TenantId,
+    ) -> crate::discovery::store::BoxFuture<'_, Result<Vec<drift::Definition>, crate::db::DbError>>
+    {
+        self.inner.reports(tenant)
+    }
+    fn remove_report(
+        &self,
+        tenant: TenantId,
+        id: palisade_proto::events::Uuid7,
+    ) -> crate::discovery::store::BoxFuture<'_, Result<bool, crate::db::DbError>> {
+        self.inner.remove_report(tenant, id)
+    }
+    fn save_run<'a>(
+        &'a self,
+        tenant: TenantId,
+        run: &'a drift::Run,
+    ) -> crate::discovery::store::BoxFuture<'a, Result<(), crate::db::DbError>> {
+        self.inner.save_run(tenant, run)
+    }
+    fn runs(
+        &self,
+        tenant: TenantId,
+        report: palisade_proto::events::Uuid7,
+        limit: usize,
+    ) -> crate::discovery::store::BoxFuture<'_, Result<Vec<drift::Run>, crate::db::DbError>> {
+        self.inner.runs(tenant, report, limit)
+    }
+    fn last_runs(
+        &self,
+        tenant: TenantId,
+    ) -> crate::discovery::store::BoxFuture<
+        '_,
+        Result<
+            std::collections::BTreeMap<palisade_proto::events::Uuid7, Timestamp>,
+            crate::db::DbError,
+        >,
+    > {
+        self.inner.last_runs(tenant)
+    }
+}
+
+#[tokio::test]
+async fn a_capture_racing_another_takes_the_next_version() {
+    let mut d = dev();
+    let store = Arc::new(Racing::default());
+    d.routes.store = Arc::clone(&store) as Arc<dyn BaselineStore>;
+    let app = d.routes.clone().routes();
+    let import = || post("/dev/v1/baselines/import?name=Lab", scan_json());
+    let (s, v, _) = call(&app, import()).await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    assert_eq!(v["baseline"]["version"], 1);
+    // The next import reads a stale latest version once: it retries.
+    *store.stale.lock().unwrap() = 1;
+    let (s, v, _) = call(&app, import()).await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    assert_eq!(v["baseline"]["version"], 2);
+    // A capture too, with its two reports stored once.
+    enrol(&d.devices, 1, tenant());
+    observe(&d.repo, 1, 1, r"C:\Windows\a.exe", Rec::pe(sha(1), "exe"));
+    let capture = || {
+        post(
+            "/dev/v1/baselines/capture",
+            serde_json::json!({"device": device(1).0.to_string(), "meta": {"name": "Lab"}})
+                .to_string(),
+        )
+    };
+    *store.stale.lock().unwrap() = 2;
+    let (s, v, _) = call(&app, capture()).await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    assert_eq!(v["baseline"]["version"], 3);
+    assert_eq!(store.reports(tenant()).await.unwrap().len(), 2);
+    // Always stale: a conflict, never a server error, and nothing written.
+    *store.stale.lock().unwrap() = usize::MAX;
+    let (s, v, _) = call(&app, capture()).await;
+    assert_eq!(s, StatusCode::CONFLICT, "{v}");
+    assert_eq!(store.list(tenant()).await.unwrap().len(), 3);
+    assert_eq!(store.reports(tenant()).await.unwrap().len(), 2);
 }
