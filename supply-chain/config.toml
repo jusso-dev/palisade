@@ -142,7 +142,7 @@ notes = "Added by #25 (the test fixture generator: throwaway RSA test-CA keys an
 [[exemptions.base64]]
 version = "0.23.1"
 criteria = "safe-to-deploy"
-notes = "0.22.1 is covered by imported audits (bytecode-alliance, isrg). Exempted at 0.23.1 for #PRNUM (replaces Dependabot #436-#438): the only new unsafe is the SIMD engines behind the default-on `simd-unsafe` feature, which the workspace turns off (default-features = false, features = [\"std\"]), so the compiled crate stays forbid(unsafe_code); no build script, no dependencies, MSRV 1.71. Audit the 0.22.1 -> 0.23.1 delta, or import an audit, before bumping."
+notes = "0.22.1 is covered by imported audits (bytecode-alliance, isrg). Exempted at 0.23.1 for #463 (replaces Dependabot #436-#438): the only new unsafe is the SIMD engines behind the default-on `simd-unsafe` feature, which the workspace turns off (default-features = false, features = [\"std\"]), so the compiled crate stays forbid(unsafe_code); no build script, no dependencies, MSRV 1.71. Audit the 0.22.1 -> 0.23.1 delta, or import an audit, before bumping."
 
 [[exemptions.base64ct]]
 version = "1.8.3"
