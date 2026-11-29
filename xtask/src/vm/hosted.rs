@@ -27,7 +27,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use super::{EnrolStep, Outcome, Scenario, ScenarioResult};
+use super::{EnrolStep, Outcome, Scenario, ScenarioResult, UpgradeStep};
 
 /// The service the package installs.
 const SERVICE: &str = "PalisadeAgent";
@@ -197,15 +197,29 @@ fn start_server(root: &Path, work: &Path) -> Result<DevServer, String> {
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
     let target =
         std::env::var_os("CARGO_TARGET_DIR").map_or_else(|| root.join("target"), PathBuf::from);
-    let status = Command::new(&cargo)
+    // Cargo reports where it put the executable: `CARGO_BUILD_TARGET`
+    // moves it under `<triple>`, so `target/debug` may hold a stale one.
+    let build = Command::new(&cargo)
         .current_dir(root)
-        .args(["build", "--locked", "-p", "palisade-server", "--target-dir"])
+        .args([
+            "build",
+            "--locked",
+            "-p",
+            "palisade-server",
+            "--bin",
+            "palisade-server",
+            "--message-format=json-render-diagnostics",
+            "--target-dir",
+        ])
         .arg(&target)
-        .status()
+        .stderr(Stdio::inherit())
+        .output()
         .map_err(|e| format!("cannot run cargo: {e}"))?;
-    if !status.success() {
+    if !build.status.success() {
         return Err("cargo build -p palisade-server failed".to_owned());
     }
+    let exe = super::built_executable(&String::from_utf8_lossy(&build.stdout), "palisade-server")
+        .ok_or("cargo build did not report the palisade-server executable")?;
     let (admin, agent) = crate::e2e::free_ports()?;
     // The dev server writes its TLS file paths into its configuration as
     // given, and the configuration resolves relative paths against its own
@@ -215,7 +229,7 @@ fn start_server(root: &Path, work: &Path) -> Result<DevServer, String> {
     let log = work.join("server.log");
     let log_file =
         std::fs::File::create(&log).map_err(|e| format!("cannot create {}: {e}", log.display()))?;
-    let mut child = Command::new(target.join("debug").join("palisade-server"))
+    let mut child = Command::new(&exe)
         .arg("dev-server")
         .arg(work.join("server"))
         .args(["--admin-port", &admin.to_string()])
@@ -382,7 +396,9 @@ struct Run<'a> {
     next: PathBuf,
     logs: PathBuf,
     server: DevServer,
-    checkins_before_upgrade: usize,
+    /// The dev server's `agent.checkin` count once the upgrade's installer
+    /// returned.
+    checkins_after_upgrade: usize,
 }
 
 impl Run<'_> {
@@ -427,7 +443,6 @@ impl Run<'_> {
                 if wait_for(CHECKIN_TIMEOUT, || {
                     server_events(&self.server, "agent.checkin") > 0
                 }) {
-                    self.checkins_before_upgrade = server_events(&self.server, "agent.checkin");
                     Ok(())
                 } else {
                     Err(self.with_agent_log("the dev server recorded no check-in"))
@@ -435,44 +450,16 @@ impl Run<'_> {
             }
             "policy-delivery" => Err(format!("skip: {}", super::POLICY_DELIVERY_PENDING)),
             "upgrade" => {
-                let msi = self.next.display().to_string();
-                let code = msiexec(&self.logs, "upgrade", &["/i", &msi])?;
-                if code != 0 {
-                    return Err(format!("msiexec upgrade exited {code}"));
-                }
-                if !wait_for(Duration::from_secs(60), || {
-                    service_state().as_deref() == Some("Running")
-                }) {
-                    return Err(format!(
-                        "after the upgrade the service is {:?}",
-                        service_state()
-                    ));
-                }
-                let want = self
-                    .next
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .and_then(super::package_version)
-                    .ok_or("cannot read the next package's version")?
-                    .to_owned();
-                // `--bump-patch` changes the version resource, not the
-                // crate version `--version` prints, so read the resource,
-                // as the package smoke test does.
-                let (ok, out) = powershell(&format!(
-                    "(Get-Item -LiteralPath '{}').VersionInfo.FileVersion",
-                    installed_pal().display()
-                ));
-                if !ok || out.trim() != format!("{want}.0") {
-                    return Err(format!(
-                        "pal.exe has FileVersion `{}`, expected {want}.0",
-                        out.trim()
-                    ));
+                for step in super::UPGRADE_STEPS {
+                    self.upgrade_step(*step)?;
                 }
                 Ok(())
             }
             "check-in-after-upgrade" => {
                 let enrolments = server_events(&self.server, "enrol.succeeded");
-                let before = self.checkins_before_upgrade;
+                // Counted once the upgrade's installer returned, when the
+                // old service had stopped.
+                let before = self.checkins_after_upgrade;
                 // The major upgrade deleted and recreated the service, and
                 // its `Environment` value with it: without the server URL
                 // the upgraded service would leave comms off.
@@ -545,15 +532,17 @@ impl Run<'_> {
             "uninstall" => {
                 let _ = set_service_env(None);
                 let msi = self.next.display().to_string();
-                let mut code = msiexec(&self.logs, "uninstall", &["/x", &msi])?;
-                if code == 1605 {
+                let code = msiexec(&self.logs, "uninstall", &["/x", &msi])?;
+                let current = if code == super::MSI_UNKNOWN_PRODUCT {
                     // The upgrade did not happen: remove the current package.
+                    // Neither being installed (an install that rolled back)
+                    // is fine if nothing is left behind, checked below.
                     let msi = self.current.display().to_string();
-                    code = msiexec(&self.logs, "uninstall-current", &["/x", &msi])?;
-                }
-                if code != 0 {
-                    return Err(format!("msiexec /x exited {code}"));
-                }
+                    Some(msiexec(&self.logs, "uninstall-current", &["/x", &msi])?)
+                } else {
+                    None
+                };
+                super::uninstall_codes_ok(code, current)?;
                 if service_state().is_some() {
                     return Err("the service is still registered".into());
                 }
@@ -621,6 +610,62 @@ impl Run<'_> {
         let _ = std::fs::write(self.logs.join("service-queryex.txt"), query);
     }
 
+    /// Saves the service's state when a scenario first fails, before
+    /// `uninstall` removes the service, so the evidence shows whether it
+    /// was running then.
+    fn save_failure_state(&self) {
+        let (_, query) = run("sc.exe", &["queryex", SERVICE]);
+        let _ = std::fs::write(self.logs.join("service-queryex-at-failure.txt"), query);
+    }
+
+    fn upgrade_step(&mut self, step: UpgradeStep) -> Result<(), String> {
+        match step {
+            UpgradeStep::RunInstaller => {
+                let msi = self.next.display().to_string();
+                let code = msiexec(&self.logs, "upgrade", &["/i", &msi])?;
+                if code != 0 {
+                    return Err(format!("msiexec upgrade exited {code}"));
+                }
+            }
+            UpgradeStep::RecordCheckinBaseline => {
+                self.checkins_after_upgrade = server_events(&self.server, "agent.checkin");
+            }
+            UpgradeStep::WaitForService => {
+                if !wait_for(Duration::from_secs(60), || {
+                    service_state().as_deref() == Some("Running")
+                }) {
+                    return Err(format!(
+                        "after the upgrade the service is {:?}",
+                        service_state()
+                    ));
+                }
+            }
+            UpgradeStep::CheckVersion => {
+                let want = self
+                    .next
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .and_then(super::package_version)
+                    .ok_or("cannot read the next package's version")?
+                    .to_owned();
+                // `--bump-patch` changes the version resource, not the
+                // crate version `--version` prints, so read the resource,
+                // as the package smoke test does.
+                let (ok, out) = powershell(&format!(
+                    "(Get-Item -LiteralPath '{}').VersionInfo.FileVersion",
+                    installed_pal().display()
+                ));
+                if !ok || out.trim() != format!("{want}.0") {
+                    return Err(format!(
+                        "pal.exe has FileVersion `{}`, expected {want}.0",
+                        out.trim()
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// A failure message with the end of the agent's log, so the job log
     /// says why without the collected files.
     fn with_agent_log(&self, why: &str) -> String {
@@ -651,14 +696,19 @@ impl Run<'_> {
         for channel in ["System", "Application"] {
             let text = std::fs::read_to_string(self.logs.join(format!("{channel}-palisade.txt")))
                 .unwrap_or_default();
-            let events = super::tail(&text, REPORT_LINES).join("\n");
+            // Newest first, as `wevtutil /rd:true` wrote them: keep the
+            // newest whole entries.
+            let events = super::newest_events(&text, REPORT_LINES);
             section(
                 &format!("{channel} event log entries for Palisade"),
                 &events,
             );
         }
+        let at_failure = std::fs::read_to_string(self.logs.join("service-queryex-at-failure.txt"))
+            .unwrap_or_default();
+        section("service state at the first failure", &at_failure);
         let (_, query) = run("sc.exe", &["queryex", SERVICE]);
-        section("service state", &query);
+        section("service state now", &query);
     }
 
     /// The program folder's security descriptor, as SDDL.
@@ -716,37 +766,50 @@ pub fn run_hosted(root: &Path, opts: &Options) -> Result<Vec<ScenarioResult>, St
         );
     }
     let plan = super::plan(&opts.scenarios)?;
-    let logs = opts.out.join("logs");
-    std::fs::create_dir_all(&logs).map_err(|e| format!("cannot create {}: {e}", logs.display()))?;
-    let current = package(&opts.current)?;
-    let next = package(&opts.next)?;
-    let server = start_server(root, &opts.out)?;
-    let mut state = Run {
-        opts,
-        current,
-        next,
-        logs,
-        server,
-        checkins_before_upgrade: 0,
-    };
+    std::fs::create_dir_all(&opts.out)
+        .map_err(|e| format!("cannot create {}: {e}", opts.out.display()))?;
     let mut results: Vec<ScenarioResult> = Vec::new();
-    for scenario in &plan {
-        results.push(run_one(&mut state, scenario, &results));
-        let last = results.last().map(|r| &r.outcome);
-        let label = match last {
-            Some(Outcome::Passed) => "passed".to_owned(),
-            Some(Outcome::Failed(why)) => format!("FAILED: {why}"),
-            Some(Outcome::Skipped(why)) => format!("skipped: {why}"),
-            None => String::new(),
+    if super::needs_server(&plan) {
+        let logs = opts.out.join("logs");
+        std::fs::create_dir_all(&logs)
+            .map_err(|e| format!("cannot create {}: {e}", logs.display()))?;
+        let current = package(&opts.current)?;
+        let next = package(&opts.next)?;
+        let server = start_server(root, &opts.out)?;
+        let mut state = Run {
+            opts,
+            current,
+            next,
+            logs,
+            server,
+            checkins_after_upgrade: 0,
         };
-        println!("vm: {:<24} {label}", scenario.name);
-    }
-    state.collect();
-    if results
-        .iter()
-        .any(|r| matches!(r.outcome, Outcome::Failed(_)))
-    {
-        state.report();
+        for scenario in &plan {
+            results.push(run_one(&mut state, scenario, &results));
+            if super::is_first_failure(&results) {
+                state.save_failure_state();
+            }
+            print_result(results.last());
+        }
+        state.collect();
+        if results
+            .iter()
+            .any(|r| matches!(r.outcome, Outcome::Failed(_)))
+        {
+            state.report();
+        }
+    } else {
+        // Only local-only scenarios: nothing to install, so no server.
+        for scenario in &plan {
+            let reason = super::blocked(scenario, &results)
+                .unwrap_or_else(|| "nothing to run here".to_owned());
+            results.push(ScenarioResult {
+                name: scenario.name,
+                outcome: Outcome::Skipped(reason),
+                seconds: 0.0,
+            });
+            print_result(results.last());
+        }
     }
     let arch = if cfg!(target_arch = "aarch64") {
         "arm64"
@@ -762,6 +825,16 @@ pub fn run_hosted(root: &Path, opts: &Options) -> Result<Vec<ScenarioResult>, St
     )
     .map_err(|e| e.to_string())?;
     Ok(results)
+}
+
+fn print_result(result: Option<&ScenarioResult>) {
+    let Some(r) = result else { return };
+    let label = match &r.outcome {
+        Outcome::Passed => "passed".to_owned(),
+        Outcome::Failed(why) => format!("FAILED: {why}"),
+        Outcome::Skipped(why) => format!("skipped: {why}"),
+    };
+    println!("vm: {:<24} {label}", r.name);
 }
 
 fn run_one(state: &mut Run<'_>, scenario: &Scenario, results: &[ScenarioResult]) -> ScenarioResult {

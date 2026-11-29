@@ -177,11 +177,14 @@ cargo xtask vm hosted --current target/dist/current --next target/dist/next --di
 | `enrol` | Pointed at the dev server, the service enrols: the server logs `enrol.succeeded`, and `%ProgramData%\Palisade\data\identity.bin` exists |
 | `check-in` | The server logs an `agent.checkin` from the service |
 | `policy-delivery` | Skipped for now: the dev server cannot publish a bundle from outside its process yet (#451) |
-| `upgrade` | The `--bump-patch` package upgrades it; the service runs and `pal --version` is the new version |
-| `check-in-after-upgrade` | The upgraded service checks in again without enrolling again, so its identity was kept |
+| `upgrade` | The `--bump-patch` package upgrades it; the service runs and `pal.exe`'s version resource (`VersionInfo.FileVersion`) is the new version. `--bump-patch` changes the resource, not the crate version `pal --version` prints |
+| `check-in-after-upgrade` | The upgraded service checks in again without enrolling again, so its identity was kept. Only check-ins after the upgrade's installer returned count, when the old service had stopped |
 | `uninstall-protection` | No allow entry gives standard users (`BU`, `IU`, `AU`, `WD`) the right to start, stop, pause, reconfigure, delete, re-ACL or take ownership of the service, and they cannot write to the program folder |
-| `corpus-check` | The OS-file corpus hook for #331 (below); skipped without `--corpus-command` |
-| `uninstall` | The package is removed, along with the service and the program files. It always runs once `install` was attempted, so a failure never leaves the runner dirty |
+| `corpus-check` | The OS-file corpus hook for #331 (below), against the upgraded package, so selecting it adds `upgrade`; skipped without `--corpus-command` |
+| `uninstall` | The package is removed, along with the service and the program files. It always runs once `install` was attempted, so a failure never leaves the runner dirty. If neither package is installed (an install that rolled back), it passes when no service or program file is left |
+
+A selection of local-only scenarios alone (`--scenario server-core`) only reports their skips: it
+builds and starts nothing and needs no packages.
 
 A scenario whose prerequisite did not pass is skipped with that reason; it is never run on a
 broken machine. The service reads its server settings from its environment until the installer
@@ -203,13 +206,15 @@ The results go to `--out` (default `target/vm-results/hosted`):
 - `logs/`: the installer logs, the agent's own logs, the dev server's log and events, the System
   and Application event logs (`.evtx`) with their Palisade entries as text
   (`System-palisade.txt`, `Application-palisade.txt`), the program folder's ACL, and the
-  service's configuration, state and security descriptor. The registration code is redacted
+  service's configuration, state (`service-queryex-at-failure.txt` is saved at the first
+  failure, before `uninstall` removes the service) and security descriptor. The registration code is redacted
   from every text file collected.
 
 No artefact action is on the CI allowlist ([ci.md](ci.md#runner-and-action-policy)), so CI shows
 the report in the job summary (`cargo xtask test-summary`) rather than uploading the logs. When a
 scenario fails, the harness also prints the end of the agent's log, the dev server's log, the
-Palisade event-log entries and the service state into the job log, in collapsible groups, with the
+newest Palisade event-log entries (whole entries) and the service state at the first failure
+and now into the job log, in collapsible groups, with the
 registration code redacted. An `enrol` or check-in failure message carries the agent's last log
 lines too. Run it on a disposable VM to keep the full files.
 

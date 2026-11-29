@@ -185,8 +185,9 @@ fn dev_server_starts_from_a_relative_directory() {
     }
     let _ = child.kill();
     let _ = child.wait();
-    assert_eq!(listening, 2, "both listeners must bind: {lines:#?}");
+    // Clean up first, so a failed assertion leaves nothing behind.
     let _ = std::fs::remove_dir_all(&cwd);
+    assert_eq!(listening, 2, "both listeners must bind: {lines:#?}");
 }
 
 #[cfg(unix)]

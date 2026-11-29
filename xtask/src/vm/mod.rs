@@ -110,8 +110,8 @@ pub const SCENARIOS: &[Scenario] = &[
     ),
     scenario(
         "corpus-check",
-        "The OS-file corpus command runs against the installed pal.exe (#331)",
-        &["install"],
+        "The OS-file corpus command runs against the upgraded pal.exe (#331)",
+        &["upgrade"],
     ),
     scenario(
         "uninstall",
@@ -469,6 +469,83 @@ pub const ENROL_STEPS: &[EnrolStep] = &[
     EnrolStep::WaitForIdentity,
 ];
 
+/// One step of the `upgrade` scenario.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpgradeStep {
+    /// Run the next package's installer.
+    RunInstaller,
+    /// Count the dev server's `agent.checkin` events so far. Once the
+    /// installer has returned, the old service has stopped, so every later
+    /// check-in comes from the upgraded one.
+    RecordCheckinBaseline,
+    /// Wait for the service to be running.
+    WaitForService,
+    /// Check `pal.exe`'s version resource.
+    CheckVersion,
+}
+
+/// The `upgrade` scenario's steps, in order. The check-in baseline is taken
+/// after the installer returns, never before: a check-in the old service
+/// made during the upgrade must not count as one from the new service.
+pub const UPGRADE_STEPS: &[UpgradeStep] = &[
+    UpgradeStep::RunInstaller,
+    UpgradeStep::RecordCheckinBaseline,
+    UpgradeStep::WaitForService,
+    UpgradeStep::CheckVersion,
+];
+
+/// Whether a plan has a scenario that runs here, and so needs the packages
+/// and the dev server. A plan of local-only scenarios only reports skips.
+pub fn needs_server(plan: &[&Scenario]) -> bool {
+    plan.iter().any(|s| s.local_only.is_none())
+}
+
+/// Whether the last result is the run's first failure: the moment to save
+/// the machine's state, before `uninstall` changes it.
+pub fn is_first_failure(results: &[ScenarioResult]) -> bool {
+    match results.split_last() {
+        Some((last, before)) => {
+            matches!(last.outcome, Outcome::Failed(_))
+                && !before
+                    .iter()
+                    .any(|r| matches!(r.outcome, Outcome::Failed(_)))
+        }
+        None => false,
+    }
+}
+
+/// `msiexec`'s "this product is not installed" (`ERROR_UNKNOWN_PRODUCT`).
+pub const MSI_UNKNOWN_PRODUCT: i32 = 1605;
+
+/// Whether the `uninstall` scenario's `msiexec /x` exit codes are fine: the
+/// next package's, then (only if that one was not installed) the current
+/// package's. Neither installed, as after an install that rolled back, is
+/// fine too; the residue checks that follow decide whether the machine is
+/// clean.
+pub fn uninstall_codes_ok(next: i32, current: Option<i32>) -> Result<(), String> {
+    match (next, current) {
+        (0, _) => Ok(()),
+        (MSI_UNKNOWN_PRODUCT, Some(0 | MSI_UNKNOWN_PRODUCT)) => Ok(()),
+        (MSI_UNKNOWN_PRODUCT, Some(code)) => {
+            Err(format!("msiexec /x of the current package exited {code}"))
+        }
+        (code, _) => Err(format!("msiexec /x exited {code}")),
+    }
+}
+
+/// The path of `bin`'s executable in `cargo build --message-format=json`
+/// output, wherever the build put it (`CARGO_BUILD_TARGET` adds a
+/// `<triple>` folder, for one).
+pub fn built_executable(cargo_json: &str, bin: &str) -> Option<std::path::PathBuf> {
+    cargo_json
+        .lines()
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .filter(|v| v.get("reason").and_then(|r| r.as_str()) == Some("compiler-artifact"))
+        .filter(|v| v.pointer("/target/name").and_then(|n| n.as_str()) == Some(bin))
+        .filter_map(|v| v.get("executable")?.as_str().map(std::path::PathBuf::from))
+        .next_back()
+}
+
 /// UTF-16LE text, with or without a byte-order mark (`icacls /save` writes
 /// none), or else UTF-8.
 pub fn decode_text(bytes: &[u8]) -> String {
@@ -538,6 +615,27 @@ pub fn events_mentioning<'a>(text: &'a str, needle: &str) -> Vec<&'a str> {
         .map(str::trim_end)
         .filter(|e| e.to_ascii_lowercase().contains(&needle))
         .collect()
+}
+
+/// The first whole events of newest-first `wevtutil` text (as
+/// [`events_mentioning`] splits it) that fit in `max_lines` non-empty
+/// lines, so the newest ones are kept, each with its header. An event
+/// longer than the limit on its own is cut to its first lines.
+pub fn newest_events(text: &str, max_lines: usize) -> String {
+    let mut kept: Vec<String> = Vec::new();
+    let mut used = 0;
+    for event in events_mentioning(text, "") {
+        let lines: Vec<&str> = event.lines().filter(|l| !l.trim().is_empty()).collect();
+        if used + lines.len() > max_lines {
+            if kept.is_empty() {
+                kept.push(lines[..max_lines.min(lines.len())].join("\n"));
+            }
+            break;
+        }
+        used += lines.len();
+        kept.push(lines.join("\n"));
+    }
+    kept.join("\n\n")
 }
 
 /// The last `n` non-empty lines of `text`.
@@ -655,6 +753,110 @@ mod tests {
                 .unwrap_err()
                 .contains("no scenario `nope`")
         );
+    }
+
+    #[test]
+    fn the_corpus_check_runs_against_the_upgraded_package() {
+        assert_eq!(
+            names(&plan(&["corpus-check".into()]).unwrap()),
+            ["install", "upgrade", "corpus-check", "uninstall"]
+        );
+    }
+
+    #[test]
+    fn the_upgrade_checkin_baseline_is_taken_after_the_installer_returns() {
+        let at = |step| UPGRADE_STEPS.iter().position(|s| *s == step).unwrap();
+        assert_eq!(UPGRADE_STEPS[0], UpgradeStep::RunInstaller);
+        assert_eq!(
+            at(UpgradeStep::RecordCheckinBaseline),
+            at(UpgradeStep::RunInstaller) + 1
+        );
+        assert!(at(UpgradeStep::RecordCheckinBaseline) < at(UpgradeStep::WaitForService));
+        assert!(at(UpgradeStep::WaitForService) < at(UpgradeStep::CheckVersion));
+    }
+
+    #[test]
+    fn local_only_plans_need_no_server() {
+        assert!(!needs_server(&plan(&["server-core".into()]).unwrap()));
+        assert!(!needs_server(
+            &plan(&["server-core".into(), "sysprep-clone".into()]).unwrap()
+        ));
+        assert!(needs_server(
+            &plan(&["server-core".into(), "check-in".into()]).unwrap()
+        ));
+        assert!(needs_server(&plan(&[]).unwrap()));
+    }
+
+    #[test]
+    fn the_state_is_saved_at_the_first_failure_only() {
+        let r = |name, outcome| ScenarioResult {
+            name,
+            outcome,
+            seconds: 0.0,
+        };
+        let failed = || Outcome::Failed("x".into());
+        assert!(!is_first_failure(&[]));
+        assert!(!is_first_failure(&[r("install", Outcome::Passed)]));
+        assert!(is_first_failure(&[
+            r("install", Outcome::Passed),
+            r("enrol", failed())
+        ]));
+        assert!(!is_first_failure(&[
+            r("install", Outcome::Passed),
+            r("enrol", failed()),
+            r("uninstall", failed())
+        ]));
+        assert!(!is_first_failure(&[
+            r("enrol", failed()),
+            r("check-in", Outcome::Skipped("needs".into()))
+        ]));
+    }
+
+    #[test]
+    fn uninstall_exit_codes() {
+        assert_eq!(uninstall_codes_ok(0, None), Ok(()));
+        assert_eq!(uninstall_codes_ok(1605, Some(0)), Ok(()));
+        // Neither package installed: an install that rolled back.
+        assert_eq!(uninstall_codes_ok(1605, Some(1605)), Ok(()));
+        assert_eq!(
+            uninstall_codes_ok(1605, Some(1603)).unwrap_err(),
+            "msiexec /x of the current package exited 1603"
+        );
+        assert_eq!(
+            uninstall_codes_ok(1603, None).unwrap_err(),
+            "msiexec /x exited 1603"
+        );
+    }
+
+    #[test]
+    fn the_newest_whole_events_are_kept() {
+        // Newest first, as `wevtutil /rd:true` writes them.
+        let text = "Event[0]:\n  Log Name: System\n  Description: newest failure\n\nEvent[1]:\n  Log Name: System\n  Description: older\n\nEvent[2]:\n  Log Name: System\n  Description: oldest\n";
+        let kept = newest_events(text, 7);
+        assert!(kept.starts_with("Event[0]:") && kept.contains("newest failure"));
+        assert!(kept.contains("Event[1]:") && kept.contains("older"));
+        assert!(!kept.contains("Event[2]") && !kept.contains("oldest"));
+        // A header is never kept without its body.
+        assert!(!newest_events(text, 4).contains("Event[1]"));
+        // One event over the limit on its own still shows its start.
+        assert_eq!(newest_events(text, 2), "Event[0]:\n  Log Name: System");
+        assert_eq!(newest_events("", 10), "");
+    }
+
+    #[test]
+    fn the_built_server_is_found_in_cargo_output() {
+        let json = r#"{"reason":"compiler-artifact","target":{"name":"palisade_core"},"executable":null}
+{"reason":"compiler-artifact","target":{"name":"palisade-server"},"executable":"/t/x86_64-pc-windows-msvc/debug/palisade-server.exe"}
+{"reason":"build-finished","success":true}
+"#;
+        assert_eq!(
+            built_executable(json, "palisade-server"),
+            Some(std::path::PathBuf::from(
+                "/t/x86_64-pc-windows-msvc/debug/palisade-server.exe"
+            ))
+        );
+        assert_eq!(built_executable(json, "pal"), None);
+        assert_eq!(built_executable("not json", "palisade-server"), None);
     }
 
     #[test]
