@@ -4,7 +4,7 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use palisade_proto::eventlog::evtx::{self, Limits};
+use palisade_proto::eventlog::evtx::{self, Limits, RecordError};
 
 fuzz_target!(|data: &[u8]| {
     let limits = Limits {
@@ -15,12 +15,18 @@ fuzz_target!(|data: &[u8]| {
     let Ok(records) = evtx::open(data, limits) else {
         return;
     };
-    let mut n = 0_usize;
+    // Records read count against the limit; chunk and layout diagnostics
+    // do not.
+    let mut read = 0_usize;
     for r in records {
-        n += 1;
-        assert!(n <= limits.max_records + limits.max_records);
-        if let Ok(r) = r {
-            assert!(r.xml.len() <= palisade_proto::eventlog::decode::MAX_XML);
+        match r {
+            Ok(r) => {
+                read += 1;
+                assert!(r.xml.len() <= palisade_proto::eventlog::decode::MAX_XML);
+            }
+            Err(RecordError::Render(..) | RecordError::Decode(..)) => read += 1,
+            Err(RecordError::Chunk(..) | RecordError::Layout(..)) => {}
         }
+        assert!(read <= limits.max_records);
     }
 });

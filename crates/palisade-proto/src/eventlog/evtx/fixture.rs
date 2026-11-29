@@ -82,7 +82,8 @@ pub fn nt_sid(subs: &[u32]) -> Vec<u8> {
     b
 }
 
-/// The bytes of a GUID written as text (`a244370e-44c9-...`).
+/// The bytes of a GUID written as text (`a244370e-44c9-...`), in text
+/// order.
 #[must_use]
 pub fn guid_bytes(text: &str) -> [u8; 16] {
     let hex: Vec<u8> = text
@@ -99,7 +100,13 @@ pub fn guid_bytes(text: &str) -> [u8; 16] {
     for (d, s) in t.iter_mut().zip(&hex) {
         *d = *s;
     }
-    // Stored little-endian in the first three groups.
+    t
+}
+
+/// A GUID's text-order bytes in the order the file stores them: the first
+/// three groups little-endian.
+#[allow(clippy::indexing_slicing, reason = "a fixed 16-byte array")]
+const fn guid_disk(t: [u8; 16]) -> [u8; 16] {
     [
         t[3], t[2], t[1], t[0], t[5], t[4], t[7], t[6], t[8], t[9], t[10], t[11], t[12], t[13],
         t[14], t[15],
@@ -151,8 +158,13 @@ impl W {
     }
 
     fn open(&mut self, name: &str, attrs: bool) {
+        self.open_dep(name, attrs, 0xffff);
+    }
+
+    /// An element start that is left out when value `dependency` is null.
+    fn open_dep(&mut self, name: &str, attrs: bool, dependency: u16) {
         self.u8(if attrs { 0x41 } else { 0x01 });
-        self.u16(0xffff);
+        self.u16(dependency);
         self.u32(0);
         self.name(name);
         if attrs {
@@ -202,7 +214,7 @@ fn encode(v: &Value) -> (u8, Vec<u8>) {
         Value::U32(n) => (0x08, n.to_le_bytes().to_vec()),
         Value::U64(n) => (0x0a, n.to_le_bytes().to_vec()),
         Value::Bin(b) => (0x0e, b.clone()),
-        Value::Guid(g) => (0x0f, g.to_vec()),
+        Value::Guid(g) => (0x0f, guid_disk(*g).to_vec()),
         Value::Hex32(n) => (0x14, n.to_le_bytes().to_vec()),
         Value::Bool(b) => (0x0d, u32::from(*b).to_le_bytes().to_vec()),
         Value::Null => (0x00, Vec::new()),
@@ -261,7 +273,9 @@ fn binxml(r: &Record, base: usize) -> Vec<u8> {
         let index = u16::try_from(values.len()).unwrap_or(u16::MAX);
         let (kind, bytes) = encode(v);
         values.push((kind, bytes));
-        w.open("Data", true);
+        // A null value leaves its `Data` element out, as the OS's
+        // templates do.
+        w.open_dep("Data", true, index);
         w.attr("Name");
         w.text(name);
         w.u8(0x02);

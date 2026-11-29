@@ -269,13 +269,23 @@ impl Records<'_> {
     /// Reads the next record of the current chunk, if there is one.
     fn next_record(&mut self) -> Option<Result<Rendered, RecordError>> {
         let (index, at, free) = self.current?;
-        if at.saturating_add(RECORD_HEADER_SIZE) > free {
-            self.current = None;
-            return None;
-        }
         let start = HEADER_SIZE.saturating_add(index.saturating_mul(CHUNK_SIZE));
         let chunk = self.data.get(start..start.saturating_add(CHUNK_SIZE))?;
         let layout = |why| Some(Err(RecordError::Layout(index, why)));
+        // The end of the records, or zero padding up to the free-space
+        // offset (archived logs pad the rest of a chunk with zeros).
+        if at >= free
+            || chunk
+                .get(at..free)
+                .is_some_and(|rest| rest.iter().all(|b| *b == 0))
+        {
+            self.current = None;
+            return None;
+        }
+        if at.saturating_add(RECORD_HEADER_SIZE) > free {
+            self.current = None;
+            return layout("a record header is cut short");
+        }
         if chunk.get(at..at + 4) != Some(RECORD_MAGIC.as_slice()) {
             self.current = None;
             return layout("no record signature");
@@ -306,6 +316,7 @@ impl Records<'_> {
             chunk,
             nodes: 0,
             max_nodes: self.limits.max_nodes,
+            bytes: 0,
         };
         let roots = match r.stream(at + RECORD_HEADER_SIZE, end - 4, None, 0) {
             Ok(n) => n,
@@ -491,6 +502,8 @@ struct Renderer<'a> {
     chunk: &'a [u8],
     nodes: usize,
     max_nodes: usize,
+    /// Text bytes kept so far, against [`decode::MAX_XML`].
+    bytes: usize,
 }
 
 /// A cursor over the chunk.
@@ -562,6 +575,16 @@ impl<'a> Renderer<'a> {
         Ok(())
     }
 
+    /// Charges `n` bytes of kept text (names, attribute values, content)
+    /// to the record's budget, before they are kept.
+    fn charge(&mut self, n: usize) -> Result<(), RenderError> {
+        self.bytes = self.bytes.saturating_add(n);
+        if self.bytes > decode::MAX_XML {
+            return fail(format!("renders to more than {} bytes", decode::MAX_XML));
+        }
+        Ok(())
+    }
+
     /// The name at chunk offset `offset`.
     fn name(&self, offset: u32) -> Result<String, RenderError> {
         let at = usize::try_from(offset).map_err(|_| RenderError("bad name offset".into()))?;
@@ -585,9 +608,11 @@ impl<'a> Renderer<'a> {
 
     /// Reads a name reference, skipping the name when it is stored right
     /// after the reference.
-    fn name_ref(&self, c: &mut Cursor<'a>) -> Result<String, RenderError> {
+    fn name_ref(&mut self, c: &mut Cursor<'a>) -> Result<String, RenderError> {
         let offset = c.u32()?;
         let name = self.name(offset)?;
+        // A name is written twice for an element, once for an attribute.
+        self.charge(name.len().saturating_mul(2).saturating_add(4))?;
         if usize::try_from(offset).ok() == Some(c.at) {
             let len = u16_at(self.chunk, c.at + 6).unwrap_or(0);
             c.skip(8 + usize::from(len) * 2 + 2)?;
@@ -763,6 +788,8 @@ impl<'a> Renderer<'a> {
             // Text outside any element is whitespace in practice; drop it.
             return Ok(());
         };
+        // Escaping at most sextuples a character (`"` becomes `&quot;`).
+        self.charge(text.len().saturating_mul(6))?;
         if let Some((_, value, only_null)) = top.attr.as_mut() {
             value.push_str(&text);
             *only_null &= null;
@@ -816,7 +843,13 @@ impl<'a> Renderer<'a> {
         for (size, kind) in descriptors {
             let at = c.at;
             let bytes = c.bytes(usize::from(size))?;
-            let kind = if size == 0 { NULL } else { kind };
+            // Only an explicit null, or empty text, binary or BinXML, is
+            // absent; an empty fixed-width value fails when it is rendered.
+            let kind = if size == 0 && matches!(kind, 0x01 | 0x02 | 0x0e | BINXML) {
+                NULL
+            } else {
+                kind
+            };
             values.push(Value { kind, bytes, at });
         }
         self.stream(body, body_end, Some(&values), depth + 1)
@@ -876,8 +909,13 @@ fn render_value(v: Value<'_>) -> Result<String, RenderError> {
     Ok(match v.kind {
         0x01 => utf16(b),
         0x02 => {
+            // The code page is not known: only ASCII is read exactly.
             let end = b.iter().rposition(|x| *x != 0).map_or(0, |i| i + 1);
-            String::from_utf8_lossy(b.get(..end).unwrap_or_default()).into_owned()
+            let t = b.get(..end).unwrap_or_default();
+            if !t.is_ascii() {
+                return fail("ANSI text outside ASCII, in an unknown code page");
+            }
+            String::from_utf8_lossy(t).into_owned()
         }
         0x03 => i8::from_le_bytes([fixed(1)?.first().copied().unwrap_or(0)]).to_string(),
         0x04 => le(1)?.to_string(),
@@ -946,6 +984,9 @@ fn filetime(ft: u64) -> Result<String, RenderError> {
 fn systime(b: &[u8]) -> Result<String, RenderError> {
     let f = |i: usize| u16_at(b, i * 2).unwrap_or(0);
     let (y, mo, d, h, mi, s, ms) = (f(0), f(1), f(3), f(4), f(5), f(6), f(7));
+    if ms > 999 {
+        return fail("bad time");
+    }
     let text = format!("{y:04}-{mo:02}-{d:02}T{h:02}:{mi:02}:{s:02}.{ms:03}Z");
     Timestamp::parse_utc(&text).map_err(|_| RenderError("bad time".into()))?;
     Ok(text)
@@ -983,7 +1024,12 @@ fn push_escaped(out: &mut String, text: &str, attr: bool) {
             '>' => out.push_str("&gt;"),
             '"' if attr => out.push_str("&quot;"),
             '\t' | '\n' | '\r' => out.push(ch),
-            c if c.is_control() || c == '\u{fffe}' || c == '\u{ffff}' => out.push('\u{fffd}'),
+            // Characters XML 1.0 excludes: C0 controls other than tab, line
+            // feed and carriage return, surrogates (never in a `char`), and
+            // U+FFFE and U+FFFF.
+            c if u32::from(c) < 0x20 || c == '\u{fffe}' || c == '\u{ffff}' => {
+                out.push('\u{fffd}');
+            }
             c => out.push(c),
         }
     }

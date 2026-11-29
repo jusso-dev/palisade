@@ -1,4 +1,4 @@
-#![allow(clippy::indexing_slicing)]
+#![allow(clippy::indexing_slicing, clippy::cast_possible_truncation)]
 
 use super::fixture::{self, Record, Value};
 use super::*;
@@ -279,9 +279,14 @@ fn the_node_limit_holds() {
         },
     )
     .unwrap()
-    .filter_map(Result::err)
     .collect();
-    assert!(matches!(&errs[0], RecordError::Render(_, m) if m.contains("nodes")));
+    assert_eq!(errs.len(), 2);
+    for e in &errs {
+        assert!(
+            matches!(e, Err(RecordError::Render(_, m)) if m.contains("nodes")),
+            "{e:?}"
+        );
+    }
 }
 
 #[test]
@@ -309,4 +314,117 @@ fn values_render_as_the_os_renders_them() {
     assert!(v(0x81, &[0, 0]).unwrap_err().contains("not read"));
     assert!(v(0x13, &[1, 9, 0]).is_err());
     assert!(v(0x11, &u64::MAX.to_le_bytes()).is_err());
+}
+
+#[test]
+fn zero_padding_up_to_the_free_offset_is_not_damage() {
+    // An archived chunk: free-space offset at the chunk end, zero padding
+    // after the last record, checksums recomputed.
+    let mut d = fixture::file(&pair());
+    let chunk = HEADER_SIZE;
+    d[chunk + 48..chunk + 52].copy_from_slice(&(CHUNK_SIZE as u32).to_le_bytes());
+    let data_crc = crc32(&d[chunk + CHUNK_HEADER_SIZE..chunk + CHUNK_SIZE]);
+    d[chunk + 52..chunk + 56].copy_from_slice(&data_crc.to_le_bytes());
+    let mut c = Crc32::new();
+    c.update(&d[chunk..chunk + 120]);
+    c.update(&d[chunk + 128..chunk + CHUNK_HEADER_SIZE]);
+    let h = c.finish();
+    d[chunk + 124..chunk + 128].copy_from_slice(&h.to_le_bytes());
+    let (ok, bad) = read_all(&d);
+    assert!(bad.is_empty(), "{bad:?}");
+    assert_eq!(ok.len(), 2);
+    // A non-zero byte after the last record is still damage.
+    let end = HEADER_SIZE + CHUNK_HEADER_SIZE;
+    let size = u32_at(&d, end + 4).unwrap() as usize;
+    let size2 = u32_at(&d, end + size + 4).unwrap() as usize;
+    let mut d2 = d.clone();
+    d2[chunk + 120] = 0x4;
+    d2[end + size + size2 + 10] = 1;
+    assert_eq!(
+        read_all(&d2).1,
+        [RecordError::Layout(0, "no record signature")]
+    );
+}
+
+#[test]
+fn a_cut_short_record_header_is_reported() {
+    let mut d = unchecked();
+    let chunk = HEADER_SIZE;
+    let end = HEADER_SIZE + CHUNK_HEADER_SIZE;
+    let size = u32_at(&d, end + 4).unwrap() as usize;
+    let size2 = u32_at(&d, end + size + 4).unwrap() as usize;
+    let free = CHUNK_HEADER_SIZE + size + size2 + 10;
+    d[chunk + 48..chunk + 52].copy_from_slice(&(free as u32).to_le_bytes());
+    d[end + size + size2] = 0x2a;
+    let (ok, bad) = read_all(&d);
+    assert_eq!(ok.len(), 2);
+    assert_eq!(
+        bad,
+        [RecordError::Layout(0, "a record header is cut short")]
+    );
+}
+
+#[test]
+fn null_data_is_left_out_and_guids_keep_their_order() {
+    let mut r = pair();
+    r[0].data.push(("Note".into(), Value::Null));
+    r[0].data.push((
+        "Id".into(),
+        Value::Guid(fixture::guid_bytes("00112233-4455-6677-8899-aabbccddeeff")),
+    ));
+    let (ok, bad) = read_all(&fixture::file(&r[..1]));
+    assert!(bad.is_empty(), "{bad:?}");
+    let f = &ok[0].decoded.record.fields;
+    assert!(!f.contains_key("Note"));
+    assert_eq!(f["Id"], "{00112233-4455-6677-8899-AABBCCDDEEFF}");
+}
+
+#[test]
+fn empty_fixed_width_values_fail_and_ansi_must_be_ascii() {
+    let v = |kind, bytes: &[u8]| render_value(super::Value { kind, bytes, at: 0 }).map_err(|e| e.0);
+    assert!(v(0x08, &[]).is_err());
+    assert!(v(0x02, &[0xe9]).unwrap_err().contains("ASCII"));
+    let mut st = Vec::new();
+    for n in [2026_u16, 11, 0, 24, 3, 15, 22, 1000] {
+        st.extend_from_slice(&n.to_le_bytes());
+    }
+    assert!(v(0x12, &st).is_err());
+}
+
+#[test]
+fn xml_keeps_what_xml_allows() {
+    let mut out = String::new();
+    push_escaped(&mut out, "a\u{85}b\u{1}\t\u{fffe}", false);
+    assert_eq!(out, "a\u{85}b\u{fffd}\t\u{fffd}");
+}
+
+#[test]
+fn attribute_text_is_charged_to_the_budget() {
+    // One value substituted into an attribute again and again (a template
+    // may reference a value any number of times) must hit the byte budget,
+    // though it adds no node.
+    let mut r = Renderer {
+        chunk: &[],
+        nodes: 0,
+        max_nodes: 10,
+        bytes: 0,
+    };
+    let mut stack = vec![Open {
+        element: Element::default(),
+        dependency: None,
+        started: false,
+        attr: Some(("a".into(), String::new(), true)),
+    }];
+    let piece = "x".repeat(60_000);
+    let mut failed = None;
+    for i in 0..100 {
+        if let Err(e) = r.text(&mut stack, piece.clone(), false) {
+            failed = Some((i, e.0));
+            break;
+        }
+    }
+    let (i, why) = failed.expect("the budget must stop it");
+    assert!(why.contains("bytes"), "{why}");
+    assert!(i * 60_000 * 6 <= decode::MAX_XML + 60_000 * 6);
+    assert_eq!(r.nodes, 0);
 }
