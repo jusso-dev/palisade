@@ -246,9 +246,48 @@ no token can be issued: discard the VM.
 `--corpus-command <powershell>` runs that command after the upgrade, on the runner, as
 `corpus-check`. It gets two environment variables: `PALISADE_PAL`, the installed `pal.exe`, and
 `PALISADE_CORPUS_OUT`, a folder inside `--out` for its output. A non-zero exit fails the
-scenario. A planned `cargo xtask gen-fileid-fixtures` command (#331, not available yet) will plug
-in here to read the OS's own values for the corpus with the OS tooling, and with osquery as a
-test-only cross-check.
+scenario. CI's `package` job passes `cargo xtask gen-fileid-fixtures --require-osquery`.
+
+### OS-file identity corpus (#331)
+
+`cargo xtask gen-fileid-fixtures` checks `palisade-fileid`, through the installed `pal.exe`,
+against the OS's own answers for 500+ OS files on the runner it runs on (Windows only):
+
+- **The corpus** (`xtask/src/os_corpus/select.rs`): System32 executables, DLLs and other PE kinds,
+  `SysWOW64` or `SysArm32`, kernel drivers, driver store files, language resource satellites
+  (`.mui`), PowerShell scripts and modules, cached Windows Installer packages, packaged-app
+  binaries and program files. Each category's quota is spread evenly over its folder, in name
+  order; categories the image lacks are made up from System32 DLLs.
+- **palisade-fileid**: one `pal fileid inspect --paths-from <list> --tiers t0,t1,t2,t3,t5` run,
+  with the machine's trusted roots as `--anchor`s and `System32\CatRoot` as `--catroot`. If pal
+  rejects some OS catalogs (it refuses a store it cannot fully verify), the run finds and reports
+  them and leaves them out.
+- **The OS** (`xtask/src/os_corpus/os-reference.ps1`): `Get-FileHash` (SHA-256, SHA-1),
+  `Get-AuthenticodeSignature` (status, catalog or embedded, signer thumbprint),
+  `[System.Diagnostics.FileVersionInfo]` (fixed version quads and the version strings),
+  `signtool verify /pa /a /all` when the SDK is installed, the Windows Installer `Property` table
+  (product and upgrade codes, version, manufacturer, name), and the code integrity policy
+  cmdlets (Authenticode SHA-256 and SHA-1, page hashes).
+- **osquery** as a third, independent source: its `hash`, `file` and `authenticode` tables.
+  Test-only: CI unpacks a pinned release archive, checked against its SHA-256
+  (`.github/scripts/install-osquery.ps1`), and osquery is never shipped with, or called from, the
+  agent (#370).
+
+Every field of every file is counted as one of: agree; palisade-fileid stricter (it rejects or
+distrusts what the OS accepts); palisade-fileid unknown (no value, or `unverified`); OS absent or
+inconclusive (an unknown error, a revocation server it could not reach, osquery's SHA-1-only
+catalog lookup); a version string the OS read from the `.mui` satellite; mismatch; and
+**palisade-fileid more permissive** (it trusts what the OS rejects). The run fails on any
+more-permissive answer, any mismatch of a hash, version quad or installer code, fewer than 500
+compared files, or osquery returning nothing with `--require-osquery`. Mismatches of free-text
+version strings and signer names are reported, not failed.
+
+The report goes to the job log and summary (no artefact upload is allowed), and `summary.json`
+to `--out`. The committed `testdata/os-corpus/windows-<arch>.json` is a run's summary, counts per
+field only, for regression tracking: each run prints how its counts moved, and `--update` rewrites
+it. Not yet covered: page hashes are compared only where the policy cmdlets emit them, packages
+(`.msix`) and their family names need the package APIs (`tests/package_installed.rs` covers one),
+and TBS hashes have no OS tool to read them from.
 
 ### What still needs real VMs
 

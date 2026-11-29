@@ -589,12 +589,22 @@ jobs:
         env:
           ARCH: ${{ matrix.arch }}
         run: ./packaging/wix/smoke-test.ps1 -Current target/dist/current -Next target/dist/next -Arch $env:ARCH
+      # osquery for the OS-file corpus check below, test-only (#331, never
+      # shipped with the agent, #370): a pinned release archive, checked
+      # against its SHA-256, unpacked under RUNNER_TEMP.
+      - name: Install osquery (pinned, checksum-verified, test-only)
+        shell: pwsh
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: ./.github/scripts/install-osquery.ps1 -Arch $env:ARCH
       # The integration harness on the same runner, after the smoke test
       # has removed its install (#26): install, enrol with a dev server,
-      # check in, upgrade, protection hooks, uninstall. Scenarios that need
-      # a real VM are skipped with a reason. No artefact action is allowed,
-      # so the report goes to the job summary rather than an upload.
-      - run: cargo xtask vm hosted --current target/dist/current --next target/dist/next --out target/vm-results/hosted
+      # check in, upgrade, protection hooks, the OS-file identity corpus
+      # against OS tooling and osquery (#331), uninstall. Scenarios that
+      # need a real VM are skipped with a reason. No artefact action is
+      # allowed, so the reports go to the job log and summary rather than
+      # an upload.
+      - run: cargo xtask vm hosted --current target/dist/current --next target/dist/next --out target/vm-results/hosted --corpus-command "cargo xtask gen-fileid-fixtures --require-osquery"
       - name: The harness report
         if: always()
         shell: bash

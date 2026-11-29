@@ -546,6 +546,95 @@ fn crafted_names_never_reach_the_terminal_raw() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// `--paths-from` inspects each listed file once, with one trust load,
+/// and prints a failure record for a listed path that cannot be read
+/// (#331's corpus run).
+#[test]
+fn inspect_paths_from_a_list() {
+    let dir = tempdir("paths-from");
+    let a = staged(&dir, "signed-tool.exe", "a.exe");
+    let b = staged(&dir, "rogue-signed.exe", "b.exe");
+    let list = dir.join("list.txt");
+    std::fs::write(
+        &list,
+        format!("\u{feff}{}\r\n\n  {}  \n", a.display(), b.display()),
+    )
+    .unwrap();
+    let o = run(&[
+        "fileid",
+        "inspect",
+        "--paths-from",
+        list.to_str().unwrap(),
+        "--json",
+        "--tiers",
+        "t0..t3",
+        "--anchor",
+        &anchor(),
+    ]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let lines: Vec<Value> = stdout(&o)
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 2);
+    assert_eq!(lines[0]["signing_state"]["value"]["state"], "trusted");
+    assert_eq!(lines[1]["name"]["file_name"], "b.exe");
+
+    // A missing file is a failure record, and the run fails, but the other
+    // files are still inspected.
+    std::fs::write(
+        &list,
+        format!("{}\n{}\n", dir.join("absent.exe").display(), a.display()),
+    )
+    .unwrap();
+    let o = run(&[
+        "fileid",
+        "inspect",
+        "--paths-from",
+        list.to_str().unwrap(),
+        "--json",
+        "--tiers",
+        "t0",
+    ]);
+    assert_eq!(o.status.code(), Some(1));
+    let lines: Vec<Value> = stdout(&o)
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 2);
+    assert!(
+        lines[0]["error"]
+            .as_str()
+            .unwrap()
+            .contains("not a readable file")
+    );
+    assert!(lines[1]["error"].is_null());
+
+    // A missing list is a usage error; a path and a list together, or
+    // neither, are refused.
+    let o = run(&["fileid", "inspect", "--paths-from", "/nonexistent/list.txt"]);
+    assert_eq!(o.status.code(), Some(2));
+    let o = run(&[
+        "fileid",
+        "inspect",
+        a.to_str().unwrap(),
+        "--paths-from",
+        list.to_str().unwrap(),
+    ]);
+    assert_eq!(o.status.code(), Some(2));
+    let o = run(&[
+        "fileid",
+        "inspect",
+        "--paths-from",
+        list.to_str().unwrap(),
+        "--recursive",
+    ]);
+    assert_eq!(o.status.code(), Some(2));
+    let o = run(&["fileid", "inspect"]);
+    assert_eq!(o.status.code(), Some(2));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// A bad `--catroot` is an error, not an empty store.
 #[test]
 fn bad_catroot_fails() {

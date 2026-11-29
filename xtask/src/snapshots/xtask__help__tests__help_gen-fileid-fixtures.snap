@@ -1,0 +1,33 @@
+---
+source: xtask/src/help.rs
+expression: help_for(&path)
+---
+Check palisade-fileid against the OS's own tooling and osquery over 500+ OS files, and write the summary (#331); Windows only
+
+Usage: cargo xtask gen-fileid-fixtures [OPTIONS]
+
+Options:
+      --pal <path>
+          The pal.exe to check (default: target/release/pal.exe)
+          
+          [env: PALISADE_PAL]
+
+      --out <dir>
+          Where to write summary.md, summary.json and the raw answers
+          
+          [env: PALISADE_CORPUS_OUT]
+          [default: target/os-corpus]
+
+      --osquery <path>
+          osqueryi.exe, the test-only third source (never shipped with the agent, #370)
+          
+          [env: PALISADE_OSQUERY]
+
+      --require-osquery
+          Fail when osquery is not given
+
+      --update
+          Also write the summary to testdata/os-corpus/windows-<arch>.json
+
+  -h, --help
+          Print help
