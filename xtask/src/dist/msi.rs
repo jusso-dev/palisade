@@ -506,6 +506,31 @@ mod tests {
         assert_eq!(wxs.matches("HideTarget=").count(), 3);
     }
 
+    /// The lines of a PowerShell script that wrap `MsiQuery` in `@()`.
+    fn nested_msi_queries(script: &str) -> Vec<usize> {
+        script
+            .lines()
+            .enumerate()
+            .filter(|(_, l)| {
+                l.match_indices("@(")
+                    .any(|(i, _)| l[i + 2..].trim_start().starts_with("MsiQuery"))
+            })
+            .map(|(n, _)| n + 1)
+            .collect()
+    }
+
+    #[test]
+    fn the_smoke_test_never_nests_msi_query_rows() {
+        // `MsiQuery` returns its rows as one array (`, $rows`); `@()` around
+        // it nests that array, so a filter sees one array instead of the
+        // rows, and an index gives the array (#434, and again in #452).
+        assert_eq!(nested_msi_queries(&source(SMOKE_TEST)), Vec::<usize>::new());
+        assert_eq!(
+            nested_msi_queries("$a = MsiQuery $m 'q'\n$b = @( MsiQuery $m 'q')\n$c = @($a)\n"),
+            [2]
+        );
+    }
+
     #[test]
     fn nothing_writes_the_install_script_before_the_old_version_is_removed() {
         let wxs = source(SOURCES[0]);

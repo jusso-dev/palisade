@@ -209,7 +209,9 @@ Check ([int]$schedule[0] -gt [int]$initialize[0] -and [int]$schedule[0] -lt [int
 # Windows Installer fails such an upgrade with error 2613. Only immediate
 # actions (no 0x400 in-script bit) may sit between InstallInitialize and
 # RemoveExistingProducts; ICE63 only warns about it.
-$between = @(MsiQuery $CurrentMsi "SELECT ``Action`` FROM ``InstallExecuteSequence`` WHERE ``Sequence`` > $([int]$initialize[0]) AND ``Sequence`` < $([int]$schedule[0])")
+# `MsiQuery` already returns one array (`, $rows`): `@()` around it would
+# nest it, and the filter would see one array, never an action name.
+$between = MsiQuery $CurrentMsi "SELECT ``Action`` FROM ``InstallExecuteSequence`` WHERE ``Sequence`` > $([int]$initialize[0]) AND ``Sequence`` < $([int]$schedule[0])"
 $scripted = @($between | Where-Object {
   $t = MsiQuery $CurrentMsi "SELECT ``Type`` FROM ``CustomAction`` WHERE ``Action`` = '$_'"
   $t.Count -eq 0 -or ([int]$t[0] -band 0x400) -ne 0
