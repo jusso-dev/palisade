@@ -36,7 +36,7 @@
             const path_to_root = "../../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../../searchindex-b3e67dad.js";
+            window.path_to_searchindex_js = "../../searchindex-8be68aa7.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../../toc-2f9a451d.js"></script>
@@ -256,6 +256,8 @@ file_size_mib = 10                    # 1..=1024; size limit of one log file
 <li>Subsystem (<code>comms::subsystem::CommsSubsystem</code>, non-critical): registered only when <code>PALISADE_SERVER</code> is set. Its inputs are <code>PALISADE_SERVER</code>, <code>PALISADE_CA_PIN</code>, <code>PALISADE_REGCODE</code>, and optionally <code>PALISADE_PROXY</code>, <code>NO_PROXY</code> and <code>PALISADE_DATA_DIR</code>, until the installer writes them into <code>agent.toml</code> (#57).</li>
 <li>Not yet: handing the enrolled target and record key to a policy cache built for this device, which needs #220's protected store (<code>CommsSubsystem::with_cache</code> takes them once it exists); the event pipeline delivering through <code>EventUploader</code> (#63); gRPC and the fallback triggers, push, relays, commands, PAC/WPAD, NTLM/Negotiate proxies, metered networks and network-change check-ins (#62); certificate renewal (#223).</li>
 </ul>
+<h3 id="self-update"><a class="header" href="#self-update">Self-update</a></h3>
+<p><code>update</code> (<a href="https://github.com/jusso-dev/palisade/issues/66">#66</a>) holds the portable decisions: the mode (<code>off</code>, <code>manual</code> by default until policy delivers <code>update.*</code>, <code>auto</code> with the rollout percentage), the signed metadata checks from <code>palisade_proto::update</code>, pre-flight (maintenance windows that may wrap past midnight, three times the package size free, battery floor unless on mains, no pending reboot, not in do-not-disturb), a resumable download that never goes past the manifest's size and deletes a package that does not hash right, a re-hash immediately before install, and the health-verified commit that rolls back when the new version is not running, checked in and self-tested within the commit window. The platform steps are the <code>Downloader</code>, <code>Staging</code> and <code>Installer</code> traits. No installer exists yet (<code>Unsupported</code> refuses every install), and nothing is wired into check-in: the updater helper, the MSI invocation under the watchdog, the tamper unlock, and the server's rollout and update endpoints are still to come.</p>
 <h3 id="adding-a-subsystem"><a class="header" href="#adding-a-subsystem">Adding a subsystem</a></h3>
 <p>Implement <code>Subsystem</code>, give it a stable <code>name</code>, choose its <code>criticality</code> and list the names it depends on in <code>dependencies</code> (usually at least <code>config</code>). Construct it in <code>host::builtin_subsystems</code> with what it needs, such as a <code>ConfigSubsystem::subscribe</code> receiver, after the subsystems it depends on. In <code>run</code>, subscribe to <code>ctx.host_events()</code> if it needs OS notifications, call <code>ctx.set_ready()</code> once initialised, and return by the deadline <code>ctx.stopped()</code> gives.</p>
 <h2 id="process-monitor-59"><a class="header" href="#process-monitor-59">Process monitor (#59)</a></h2>

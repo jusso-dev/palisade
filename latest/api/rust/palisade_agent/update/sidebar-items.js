@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["Blocked","Downloaded","Mode"],"fn":["commit","download","install","plan","preflight"],"struct":["DeviceState","Health","PlanInput","Unsupported","UpdatePolicy","Window"],"trait":["Downloader","Installer","Staging"]};
