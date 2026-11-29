@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["ChainError"],"fn":["chain_value","verify"],"struct":["Chainer","Stamped"]};

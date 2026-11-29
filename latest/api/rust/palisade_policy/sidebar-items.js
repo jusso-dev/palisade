@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"mod":["analysis","bundle","condition","context","decision","demand","dsl","engine","evaluate","facts","hierarchy","lenient","library","lifecycle","migrate","mode","model","ops","precedence","schema","scope","test_util","trace","unknown","validate"]};
+window.SIDEBAR_ITEMS = {"mod":["analysis","bundle","condition","context","decision","demand","dsl","engine","evaluate","facts","hashset","hierarchy","lenient","library","lifecycle","migrate","mode","model","ops","precedence","schema","scope","test_util","trace","unknown","validate"]};

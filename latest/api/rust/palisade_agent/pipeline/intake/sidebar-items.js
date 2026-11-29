@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["BULK_CAPACITY","PRIORITY_CAPACITY"],"fn":["channel","policy_event"],"struct":["Intake","Outlet","PolicySink"],"trait":["WallClock"]};

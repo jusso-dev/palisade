@@ -7,9 +7,8 @@ no <code>unsafe</code> code, and are tested (and fuzzed) on every OS:</p>
 time, so a reused process ID never corrupts ancestry.</li>
 <li><a href="cmdline/index.html" title="mod palisade_agent::telemetry::cmdline"><code>cmdline</code></a> captures, redacts and truncates command lines.</li>
 <li><a href="monitor/index.html" title="mod palisade_agent::telemetry::monitor"><code>monitor</code></a> is the state machine that turns records into events.</li>
-<li><a href="output/index.html" title="mod palisade_agent::telemetry::output"><code>output</code></a> is what it emits, and the seam to the event pipeline
-(#63): a <a href="output/trait.TelemetrySink.html" title="trait palisade_agent::telemetry::output::TelemetrySink"><code>TelemetrySink</code></a>, with a bounded,
-non-blocking <a href="output/struct.ChannelSink.html" title="struct palisade_agent::telemetry::output::ChannelSink"><code>ChannelSink</code></a>.</li>
+<li><a href="output/index.html" title="mod palisade_agent::telemetry::output"><code>output</code></a> is what it emits: a <a href="output/trait.TelemetrySink.html" title="trait palisade_agent::telemetry::output::TelemetrySink"><code>TelemetrySink</code></a>,
+which the event pipeline’s intake (#63) implements.</li>
 </ul>
 <p>On Windows, <code>windows</code> is the subsystem that runs the ETW session
 through <code>ffi::etw</code> (the agent’s allowlisted unsafe module, ADR 0011)
@@ -18,7 +17,6 @@ and feeds the monitor.</p>
 crash is stopped and started again.</dd></dl><h2 id="functions" class="section-header">Functions<a href="#functions" class="anchor">§</a></h2><dl class="item-table"><dt><a class="fn" href="fn.health_of.html" title="fn palisade_agent::telemetry::health_of">health_<wbr>of</a></dt><dd>The monitor’s health from its counters: degraded while the OS reports
 lost events, records are dropped or not decoded, or <code>status</code> reports a
 problem. Losses are always visible, never silent.</dd><dt><a class="fn" href="fn.os_subsystems.html" title="fn palisade_agent::telemetry::os_subsystems">os_<wbr>subsystems</a></dt><dd>The subsystems that read the OS, for the console and service runs. On
-Windows, the process monitor. Its events go to a
-<a href="output/struct.DiscardSink.html" title="struct palisade_agent::telemetry::output::DiscardSink"><code>DiscardSink</code></a> until the event pipeline (#63)
-takes them, so the sink-drop counter in its health shows the volume
-waiting for the pipeline.</dd></dl></section></div></main></body></html>
+Windows, the process monitor, whose events go into the event pipeline
+(#63) through <code>intake</code>; events its queue cannot take are counted in the
+monitor’s health and by the pipeline.</dd></dl></section></div></main></body></html>

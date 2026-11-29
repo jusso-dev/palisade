@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["TICK","UPLOAD_INTERVAL"],"fn":["spool_dir"],"struct":["ClockAdapter","EventPipeline"]};

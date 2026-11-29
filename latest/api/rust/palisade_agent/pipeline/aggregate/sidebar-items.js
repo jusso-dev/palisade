@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["AllowedMode","Disposition"],"fn":["classify"],"struct":["AggregateSettings","AggregateStats","Aggregator"]};

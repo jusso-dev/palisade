@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["Admit","Transition"],"struct":["Throttle","ThrottleSettings"]};

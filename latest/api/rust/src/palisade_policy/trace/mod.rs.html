@@ -747,7 +747,7 @@
 <a href=#747 id=747 data-nosnippet>747</a>                <span class="kw">continue</span>;
 <a href=#748 id=748 data-nosnippet>748</a>            };
 <a href=#749 id=749 data-nosnippet>749</a>            <span class="kw">for </span>rule <span class="kw">in </span><span class="kw-2">&amp;</span>set.rules {
-<a href=#750 id=750 data-nosnippet>750</a>                <span class="kw">if let </span><span class="prelude-val">Some</span>(traced) = TracedRule::build(policy, set, rule)<span class="question-mark">? </span>{
+<a href=#750 id=750 data-nosnippet>750</a>                <span class="kw">if let </span><span class="prelude-val">Some</span>(traced) = TracedRule::build(policy, set, rule, library)<span class="question-mark">? </span>{
 <a href=#751 id=751 data-nosnippet>751</a>                    rules.push(traced);
 <a href=#752 id=752 data-nosnippet>752</a>                }
 <a href=#753 id=753 data-nosnippet>753</a>            }
