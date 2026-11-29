@@ -36,7 +36,7 @@
             const path_to_root = "../../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../../searchindex-67815d5d.js";
+            window.path_to_searchindex_js = "../../searchindex-03d9b5ab.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../../toc-1a3b1b7a.js"></script>
@@ -777,6 +777,54 @@ whose every execution is decided.</li>
 change). The development server serves <code>POST /dev/v1/inbox/refresh</code>, <code>GET /dev/v1/inbox</code>,
 <code>GET /dev/v1/inbox/coverage</code>, <code>GET /dev/v1/inbox/{id}</code> and <code>POST /dev/v1/inbox/actions</code>
 (single or bulk), unauthenticated and on loopback only like the other dev routes.</p>
+<h2 id="baselines-and-drift-reports"><a class="header" href="#baselines-and-drift-reports">Baselines and drift reports</a></h2>
+<p>The <code>baseline</code> module (<a href="https://github.com/jusso-dev/palisade/issues/77">#77</a>) keeps named,
+versioned, immutable snapshots of file identities, and reports how far devices have drifted from
+them.</p>
+<ul>
+<li><strong>Capture</strong>: a baseline is captured from an enrolled device's inventory (<code>device_snapshot</code>, or
+<code>template_image</code> for a sealed golden image from #68), or imported from a
+<code>palisade.offline-scan.v1</code> file (<code>offline_scan</code>). A new capture under the same name is the next
+version. Paths are normalised with variables (<code>%system32%</code>, <code>%windir%</code>, <code>%programfiles%</code>,
+<code>%programdata%</code>, <code>%public%</code>, <code>%userprofile%</code>, <code>%appdata%</code>, <code>%localappdata%</code>, <code>%temp%</code>); a folder
+filter such as <code>C:\Windows</code> still covers <code>%system32%</code>. By default the capture filter leaves out
+user profiles and temporary folders. A file seen at two locations is two entries, each with its
+own writability, and a run that enforcement blocked does not count as executed. An offline scan
+with rejected entries is a partial baseline. The baseline and its two preset reports are stored
+together or not at all, and a capture that loses a race for a version takes the next one.</li>
+<li><strong>Drift</strong>: a device or group is compared with a baseline, another device, or the group's
+consensus (files on at least 90% of its devices). The results are <code>added</code>, <code>changed</code> (same path,
+other content), <code>missing</code> and <code>moved</code>. Each one has both identities and a severity: an unsigned
+program, library, script or driver that appears in the Windows or program-files folders, or
+anything that looks like a masquerade, is <code>critical</code>. The metrics are <code>drift</code>, <code>weighted_drift</code>
+(by kind: driver 10, exe 5, dll 3, script 3, installer 2, other 1) and <code>risk_drift</code> (unsigned,
+user-writable, masquerade, executed). Matching is by content, by location, or by both. Filters
+cover kind, executed only, removals, change type, signed state and paths. Two baselines can be
+diffed to see what an image update changes; files outside the newer capture's filter are never
+reported missing. Results can be viewed by device, by file or by
+application (#72), or exported as CSV.</li>
+<li><strong>Reports</strong>: a saved definition has a target, a reference, filters, a schedule (every N hours)
+and per-device or total thresholds. Every capture stores two daily presets: drift against the
+baseline, and new executables (added and executed, of a kind that runs). <code>drift::due</code> is the scheduling hook for the
+job runner (#126). Exceeded thresholds are recorded on the run and logged, because the alert
+routes (E16) do not exist yet.</li>
+<li><strong>Recommendations</strong>: <code>baseline::source</code> turns a baseline into rule proposals through the
+recommendation engine (#74), preferring publisher, product and version rules for signed files,
+so a stock image yields mostly signer rules plus a hash remainder. Path rules are never offered.
+Proposals go through review (#75), and nothing is applied.</li>
+<li><strong>Imported baselines are weaker.</strong> An offline-scan baseline has confidence 60, below the agent's
+100, and never records a trusted signer. Its proposals, like those from a partial baseline, are
+never auto-approvable and always get a <code>hold</code> guardrail result.</li>
+<li><strong>Inventories are partial today.</strong> The server reads a device's files from the file repository's
+observations (#64) and from events. A device sends an observation only with an identity the
+repository lacked, so drift never reports <code>missing</code> for such an inventory
+(<code>missing_unknown: true</code>).</li>
+</ul>
+<p>Baselines, report definitions and runs are kept behind <code>BaselineStore</code>: in memory, or in Postgres
+in <code>baseline</code>, <code>baseline_entry</code>, <code>drift_report</code> and <code>drift_run</code> (migration <code>0008</code>, row-level
+security). Baselines and runs are never updated, and an entry cannot be added to a stored baseline;
+reading one checks its entries against the recorded count and digest. The development server serves <code>/dev/v1/baselines</code>
+and <code>/dev/v1/drift</code> (unauthenticated, loopback only, like the other dev routes).</p>
 <h2 id="allowed-dependencies"><a class="header" href="#allowed-dependencies">Allowed dependencies</a></h2>
 <p><code>palisade-core</code>, <code>palisade-fileid</code>, <code>palisade-policy</code>, <code>palisade-proto</code>. The rules are enforced by
 <code>cargo xtask check-deps</code>.</p>
