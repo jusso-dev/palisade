@@ -59,3 +59,10 @@ path = "fuzz_targets/comms_messages.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "update_manifest"
+path = "fuzz_targets/update_manifest.rs"
+test = false
+doc = false
+bench = false
