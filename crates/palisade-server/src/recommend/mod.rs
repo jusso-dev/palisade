@@ -1,8 +1,9 @@
 //! Rule recommendations (#74): from grouped applications (#72) and observed
 //! executions, the allow rules that would cover what legitimately runs.
 //!
-//! Recommendations are proposals only. Nothing here changes a policy:
-//! accepting, guardrails, review and auto-apply are #75. Each
+//! Recommendations are proposals only. [`guard`] checks them against the
+//! guardrails and [`change`] turns accepted ones into a policy draft for
+//! the normal publish path (#75); nothing here publishes. Each
 //! [`Recommendation`] carries policy-model rule drafts that validate with
 //! `palisade-policy`, the evidence behind them, alternatives with what
 //! each would also allow, risk notes and a templated explanation.
@@ -35,9 +36,12 @@
 //!    identity that passes: never broader than the evidence. Under
 //!    [`Preference::UpdateTolerant`], publisher with product and version
 //!    comes first for signed files, so updates keep running. The other
-//!    identities are the alternatives.
+//!    identities are the alternatives. `Strongest` is the default rule
+//!    order (#75 settled #74's question); `UpdateTolerant` is an opt-in.
 
+pub mod change;
 pub mod draft;
+pub mod guard;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -51,13 +55,13 @@ use palisade_policy::model::{
 };
 use palisade_policy::ops::Version;
 use palisade_proto::events::{HostId, Sha256Hex, Timestamp, Uuid7};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::apps::{Application, Evidence, FileFacts, FileKind, Source};
 
 /// How firmly a recommended rule identifies the files, strongest first:
 /// the policy trace's draft order.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Identity {
     /// The exact content, by SHA-256.
@@ -400,7 +404,7 @@ pub fn recommend(
 
 /// The current policy's verdict that makes a recommendation pointless or
 /// wrong: already allowed, or explicitly denied.
-fn current_decision(e: &Evaluator<'_>, f: &FileFacts) -> Option<SkipReason> {
+pub(crate) fn current_decision(e: &Evaluator<'_>, f: &FileFacts) -> Option<SkipReason> {
     let object_type = draft::object_type(f)?;
     let facts = draft::object_facts(f, None);
     let variables = PathVariables::default();

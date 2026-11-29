@@ -391,8 +391,8 @@ capture files, catalogue matching (#78) and incremental regrouping.
 ## Rule recommendations
 
 The `recommend` module ([#74](https://github.com/jusso-dev/palisade/issues/74)) proposes allow
-rules for what legitimately runs. Proposals only: accepting, guardrails and auto-apply are
-[#75](https://github.com/jusso-dev/palisade/issues/75).
+rules for what legitimately runs. Proposals only: guardrails and applying are below, and the
+review workflow and auto-apply are [#75](https://github.com/jusso-dev/palisade/issues/75).
 
 - **Candidates**: executable files seen at least 3 times on at least 2 devices (1 in a
   single-device tenant), or placed by a capture or an administrator. Files the current policy
@@ -409,6 +409,49 @@ rules for what legitimately runs. Proposals only: accepting, guardrails and auto
   and version for signed files), alternatives, refused identities with why, the evidence, risk
   notes and a templated explanation. Drafts carry `source: recommendation` and a `review_by` date
   a year out (ISM-1582).
+- **Default rule order** (decided in #75): `Strongest`, hash first, stays the default, so a
+  recommended rule is never broader than its evidence. `UpdateTolerant` (publisher, product and a
+  version floor for signed files) is an opt-in per run or profile.
+
+### Guardrails and applying recommendations
+
+`recommend::guard` ([#75](https://github.com/jusso-dev/palisade/issues/75)) holds the checks a
+rule must pass before it can be applied. `check_rule` looks at one rule alone, so it runs for
+every origin (recommendation, learning, manual, import); `check` adds the recommendation's
+evidence, the policy in force and a lookback replay of the change. Each result has a stable ID,
+a severity (`block`, `hold` for a second approver, or `warn`) and a message. A tenant may raise a
+severity, or lower it to the guardrail's floor, never below: the floors are enforced when settings
+are set and again when they are read.
+
+| ID | Guardrail | Default | Floor |
+|---|---|---|---|
+| G001 | Path rule where users can write, or the ACL is not proven | block | block |
+| G002 | Wildcard or prefix near the root, a share no administrator vouched for, or off a fixed disk | block | hold |
+| G004 | Identity is only a name or version-resource text | block | block |
+| G005 | Publisher without product | hold | hold |
+| G005b | Publisher without product, for a restricted publisher | block | block |
+| G006 | A covered file looks like a masquerade | hold | hold |
+| G007 | Would allow something a deny rule in force blocks | block | block |
+| G008 | Allows more than 50 other repository files, or files of another product | hold | warn |
+| G009 | SHA-1 or MD5 only | block | block |
+| G010 | Revoked or expired signer | hold | hold |
+| G011 | Path rule that applies to drivers | block | block |
+| G012 | Global destination for evidence from under 10% of its devices | warn | warn |
+| G013 | Under 2 devices or 2 days of evidence, unless captured | hold | warn |
+| G014 | Files in build output folders | warn | warn |
+| G015 | Replayed events show the change allowing more than its own files, or blocking anything | block | block |
+| G016 | No recorded events could be replayed | hold | hold |
+
+Unknown facts count against the rule: an unproven ACL is user-writable, an unknown volume is
+removable, and a change that was not replayed is held. G003 (shell or interpreter parents) waits
+for parent criteria in the policy model; G006 reads only the masquerade score until advisory
+reputation (E16) exists.
+
+`recommend::change` turns accepted rules into a **draft**: a copy of the published policy at the
+next revision with the rules in a tagged "Recommended rules" allowlist, validated, to go through
+the normal publish path. A published policy is never edited in place. `revert` is the forward
+change that removes what an applied change added; reverting the latest change gives back the
+previous document exactly, apart from the revision.
 
 ## Allowed dependencies
 
