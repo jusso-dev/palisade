@@ -19,6 +19,7 @@
 //!   every import, grouped and recommended, each recommendation labelled
 //!   with its sources, confidence and whether it may be auto-approved.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use axum::Router;
@@ -28,7 +29,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use palisade_proto::discovery::csv::Profile;
-use palisade_proto::discovery::{DiscoveryItem, DiscoverySource, ImportError, Limits};
+use palisade_proto::discovery::{DiscoverySource, ImportError, Limits};
 use palisade_proto::events::{Sha256Hex, TenantId, Timestamp, Uuid7};
 use palisade_proto::mapping::MappingSet;
 use palisade_proto::pki::Clock;
@@ -268,11 +269,13 @@ async fn recommendations(State(s): State<DevDiscovery>) -> Response {
             evidence.add_event(&e);
         }
     }
-    let shas: Vec<_> = evidence
+    // One lookup per file. Only a whole-file SHA-256 names a stored
+    // identity: an Authenticode digest never does.
+    let shas: BTreeSet<Sha256Hex> = evidence
         .files
         .keys()
         .copied()
-        .chain(items.iter().filter_map(DiscoveryItem::key))
+        .chain(items.iter().filter_map(|i| i.sha256))
         .collect();
     for sha in shas {
         if let Some(i) = s.repo.identity(s.tenant, &sha) {

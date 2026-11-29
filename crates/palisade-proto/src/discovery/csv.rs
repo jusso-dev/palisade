@@ -167,6 +167,18 @@ impl Profile {
     }
 }
 
+/// Why a row could not be read.
+#[derive(Debug, PartialEq, Eq)]
+struct RowError {
+    /// The line the row started on.
+    line: u64,
+    /// Why.
+    reason: String,
+    /// The whole row was consumed, so the next row starts at a known
+    /// boundary and the read can go on.
+    recoverable: bool,
+}
+
 /// Splits `data` into rows of cells.
 struct Rows<'a> {
     data: &'a [u8],
@@ -176,12 +188,20 @@ struct Rows<'a> {
 
 impl Rows<'_> {
     /// The next row and the line it started on, or why it cannot be read.
-    /// A malformed row ends the file: its end is not known.
-    fn next_row(&mut self) -> Option<Result<(u64, Vec<String>), String>> {
+    /// A row that is not UTF-8 is consumed whole, so the read can go on; a
+    /// malformed row ends the file: its end is not known.
+    fn next_row(&mut self) -> Option<Result<(u64, Vec<String>), RowError>> {
         if self.at >= self.data.len() {
             return None;
         }
         let start_line = self.line + 1;
+        let fail = |reason: String| {
+            Some(Err(RowError {
+                line: start_line,
+                reason,
+                recoverable: false,
+            }))
+        };
         let mut cells = Vec::new();
         let mut cell: Vec<u8> = Vec::new();
         let mut quoted = false;
@@ -190,13 +210,13 @@ impl Rows<'_> {
         loop {
             let Some(&b) = self.data.get(self.at) else {
                 if quoted {
-                    return Some(Err("a quoted cell is not closed".to_owned()));
+                    return fail("a quoted cell is not closed".to_owned());
                 }
                 break;
             };
             self.at += 1;
             if self.at - line_start > MAX_LINE {
-                return Some(Err(format!("a row is longer than {MAX_LINE} bytes")));
+                return fail(format!("a row is longer than {MAX_LINE} bytes"));
             }
             if quoted {
                 if b == b'"' {
@@ -219,10 +239,12 @@ impl Rows<'_> {
                     quoted = true;
                     was_quoted = true;
                 }
-                b'"' => return Some(Err("a quote inside an unquoted cell".to_owned())),
+                b'"' => return fail("a quote inside an unquoted cell".to_owned()),
                 b',' => {
-                    if cells.len() >= MAX_CELLS {
-                        return Some(Err(format!("more than {MAX_CELLS} cells")));
+                    // This separator ends a cell and starts another: both
+                    // must fit.
+                    if cells.len() + 2 > MAX_CELLS {
+                        return fail(format!("more than {MAX_CELLS} cells"));
                     }
                     cells.push(std::mem::take(&mut cell));
                     was_quoted = false;
@@ -230,7 +252,7 @@ impl Rows<'_> {
                 b'\n' => break,
                 b'\r' if self.data.get(self.at) == Some(&b'\n') => {}
                 _ if was_quoted => {
-                    return Some(Err("text after a quoted cell".to_owned()));
+                    return fail("text after a quoted cell".to_owned());
                 }
                 _ => cell.push(b),
             }
@@ -241,7 +263,13 @@ impl Rows<'_> {
         for c in cells {
             match String::from_utf8(c) {
                 Ok(s) => out.push(s),
-                Err(_) => return Some(Err("not UTF-8".to_owned())),
+                Err(_) => {
+                    return Some(Err(RowError {
+                        line: start_line,
+                        reason: "not UTF-8".to_owned(),
+                        recoverable: true,
+                    }));
+                }
             }
         }
         Some(Ok((start_line, out)))
@@ -325,7 +353,9 @@ pub fn import(data: &[u8], profile: &Profile, limits: Limits) -> Result<Outcome,
     };
     let header = match rows.next_row() {
         Some(Ok((_, h))) => h,
-        Some(Err(e)) => return Err(ImportError::Format(format!("the header row: {e}"))),
+        Some(Err(e)) => {
+            return Err(ImportError::Format(format!("the header row: {}", e.reason)));
+        }
         None => return Err(ImportError::Format("the file is empty".to_owned())),
     };
     let columns: Vec<Option<Field>> = header
@@ -358,7 +388,10 @@ pub fn import(data: &[u8], profile: &Profile, limits: Limits) -> Result<Outcome,
         let (line, cells) = match r {
             Ok(r) => r,
             Err(e) => {
-                out.reject(&limits, rows.line + 1, e);
+                out.reject(&limits, e.line, e.reason);
+                if e.recoverable {
+                    continue;
+                }
                 break;
             }
         };
@@ -519,14 +552,50 @@ mod tests {
             at: 0,
             line: 0,
         };
-        assert_eq!(r.next_row().unwrap(), Err("not UTF-8".to_owned()));
-        let wide = ",".repeat(MAX_CELLS + 1);
-        let mut r = Rows {
-            data: wide.as_bytes(),
-            at: 0,
-            line: 0,
+        assert_eq!(
+            r.next_row().unwrap(),
+            Err(RowError {
+                line: 1,
+                reason: "not UTF-8".to_owned(),
+                recoverable: true,
+            })
+        );
+    }
+
+    #[test]
+    fn a_row_is_at_most_max_cells_wide() {
+        let row = |commas: usize| {
+            let data = ",".repeat(commas);
+            let mut r = Rows {
+                data: data.as_bytes(),
+                at: 0,
+                line: 0,
+            };
+            r.next_row().unwrap().map(|(_, c)| c.len())
         };
-        assert!(r.next_row().unwrap().is_err());
+        assert_eq!(row(MAX_CELLS - 1), Ok(MAX_CELLS));
+        assert!(row(MAX_CELLS).unwrap_err().reason.contains("more than"));
+        assert!(row(MAX_CELLS + 1).is_err());
+    }
+
+    #[test]
+    fn a_row_that_is_not_utf8_is_rejected_at_its_first_line_and_the_read_goes_on() {
+        let s = sha('a');
+        let mut csv = b"Timestamp,ActionType,SHA256\n".to_vec();
+        csv.extend_from_slice(b"2026-11-24T03:15:22Z,Blocked,\xff\n");
+        csv.extend_from_slice(format!("2026-11-24T03:15:22Z,Blocked,{s}\n").as_bytes());
+        // A quoted cell over two lines, not UTF-8, starting on line 4.
+        csv.extend_from_slice(b"2026-11-24T03:15:22Z,Blocked,\"\xff\n\"\n");
+        csv.extend_from_slice(format!("2026-11-24T03:15:23Z,Allowed,{s}\n").as_bytes());
+        let out = import(&csv, &Profile::builtin(), Limits::DEFAULT).unwrap();
+        let rejected: Vec<(u64, &str)> = out
+            .rejected
+            .iter()
+            .map(|r| (r.at, r.reason.as_str()))
+            .collect();
+        assert_eq!(rejected, [(2, "not UTF-8"), (4, "not UTF-8")]);
+        assert_eq!(out.items.len(), 2);
+        assert_eq!(out.items[1].action, Action::Allowed);
     }
 
     #[test]
@@ -538,6 +607,7 @@ mod tests {
         let out = import_builtin(&csv).unwrap();
         assert!(out.items.is_empty());
         assert_eq!(out.rejected_total, 1);
+        assert_eq!(out.rejected[0].at, 2);
     }
 
     #[test]

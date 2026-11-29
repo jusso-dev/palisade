@@ -41,7 +41,7 @@
 pub mod routes;
 pub mod store;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use palisade_proto::discovery::{
     self as parse, Action, DiscoveryItem, DiscoverySource, ImportError, InstalledProgram, Limits,
@@ -310,7 +310,10 @@ pub fn kind_from_path(path: &str) -> (FileKind, Option<&'static str>) {
 }
 
 /// The facts an imported item gives a file the repository does not know.
-fn facts(it: &DiscoveryItem, sha: Sha256Hex) -> FileFacts {
+/// Only the item's own file SHA-256 is the file's: an Authenticode digest
+/// covers part of the image, never the whole file, so an item known by it
+/// alone has no file SHA-256 and gets no hash rule.
+fn facts(it: &DiscoveryItem) -> FileFacts {
     let mut f = match &it.identity {
         Some(id) => FileFacts::from_content(id),
         None => FileFacts::default(),
@@ -319,7 +322,7 @@ fn facts(it: &DiscoveryItem, sha: Sha256Hex) -> FileFacts {
     f.publisher = None;
     f.signer_product = None;
     f.signer_tbs = None;
-    f.sha256 = Some(sha);
+    f.sha256 = it.sha256;
     if f.kind.is_none() {
         let (kind, script) = it
             .path
@@ -388,23 +391,36 @@ pub fn merge<'a>(
     for sha in evidence.files.keys() {
         prov.entry(*sha).or_default();
     }
+    // The sightings already held, per file, as a set: an import repeats a
+    // file many times, and a list scan per item would be quadratic.
+    let mut seen: HashMap<Sha256Hex, HashSet<Sighting>> = HashMap::new();
     for it in items {
         let Some(sha) = it.key() else {
             continue;
         };
         let device = virtual_device(tenant, it.source, it.device_name.as_deref());
-        evidence.files.entry(sha).or_insert_with(|| facts(it, sha));
-        evidence.add_sighting(
-            sha,
-            Sighting {
-                device,
-                path: it.path.clone(),
-                // Imports cannot say: path rules stay out of reach.
-                user_writable: None,
-                fixed_volume: None,
-                first_seen: it.time,
-            },
-        );
+        evidence.files.entry(sha).or_insert_with(|| facts(it));
+        let sighting = Sighting {
+            device,
+            path: it.path.clone(),
+            // Imports cannot say: path rules stay out of reach.
+            user_writable: None,
+            fixed_volume: None,
+            first_seen: it.time,
+        };
+        let held = seen.entry(sha).or_insert_with(|| {
+            evidence
+                .sightings
+                .get(&sha)
+                .into_iter()
+                .flatten()
+                .cloned()
+                .collect()
+        });
+        if !held.contains(&sighting) {
+            held.insert(sighting.clone());
+            evidence.sightings.entry(sha).or_default().push(sighting);
+        }
         if let (Some(at), true) = (it.time, it.action != Action::Observed) {
             evidence.executions.push(Execution {
                 device,
@@ -505,7 +521,9 @@ pub struct DiscoveredFile {
     pub first_seen: Option<Timestamp>,
     /// The last time.
     pub last_seen: Option<Timestamp>,
-    /// Whether every item lacks a full identity.
+    /// The repository has no identity for it. An identity an import
+    /// carries (an offline scan's) is unsigned and may be partial, so it
+    /// never clears this.
     pub identity_partial: bool,
 }
 
@@ -514,12 +532,14 @@ const MAX_LISTED: usize = 32;
 
 /// Deduplicates items by SHA-256 (else Authenticode SHA-256), with each
 /// source's count. `known` says which files the repository has an
-/// identity for: those are not partial.
+/// identity for: those are not partial. It is asked once per file, and
+/// only for a whole-file SHA-256 (the repository's key).
 pub fn files<'a>(
     items: impl IntoIterator<Item = &'a DiscoveryItem>,
     known: &dyn Fn(&Sha256Hex) -> bool,
 ) -> Vec<DiscoveredFile> {
     let mut by: BTreeMap<Sha256Hex, DiscoveredFile> = BTreeMap::new();
+    let mut asked: BTreeSet<Sha256Hex> = BTreeSet::new();
     for it in items {
         let Some(sha) = it.key() else {
             continue;
@@ -535,8 +555,11 @@ pub fn files<'a>(
             blocked: 0,
             first_seen: None,
             last_seen: None,
-            identity_partial: !known(&sha),
+            identity_partial: true,
         });
+        if it.sha256 == Some(sha) && asked.insert(sha) && known(&sha) {
+            f.identity_partial = false;
+        }
         *f.sources.entry(it.source).or_default() += 1;
         let add = |list: &mut Vec<String>, v: Option<String>| {
             if let Some(v) = v
@@ -554,9 +577,6 @@ pub fn files<'a>(
             Action::Audited => f.audited += 1,
             Action::Blocked => f.blocked += 1,
             Action::Observed => {}
-        }
-        if it.identity.is_some() {
-            f.identity_partial = false;
         }
         f.first_seen = match (f.first_seen, it.time) {
             (Some(a), Some(b)) => Some(a.min(b)),

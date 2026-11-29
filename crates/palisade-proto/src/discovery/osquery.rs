@@ -87,8 +87,8 @@ fn unix_time(m: &Map<String, Value>) -> Option<Timestamp> {
     Timestamp::from_unix_micros(secs.checked_mul(1_000_000)?)
 }
 
-/// The rows of one logger line.
-fn logger_line(line: &[u8], at: u64, out: &mut Outcome, limits: &Limits, rows: &mut Vec<Row>) {
+/// Folds the rows of one logger line into `acc`.
+fn logger_line(line: &[u8], at: u64, out: &mut Outcome, limits: &Limits, acc: &mut Acc<'_>) {
     let v: Value = match serde_json::from_slice(line) {
         Ok(v) => v,
         Err(e) => {
@@ -107,12 +107,16 @@ fn logger_line(line: &[u8], at: u64, out: &mut Outcome, limits: &Limits, rows: &
         .map(str::to_owned);
     let time = unix_time(m);
     let mut push = |cols: &Value, out: &mut Outcome| match columns(cols) {
-        Ok(c) => rows.push(Row {
-            at,
-            device: device.clone(),
-            time,
-            columns: c,
-        }),
+        Ok(c) => acc.add(
+            &Row {
+                at,
+                device: device.clone(),
+                time,
+                columns: c,
+            },
+            out,
+            limits,
+        ),
         Err(e) => out.reject(limits, at, e),
     };
     if let Some(cols) = m.get("columns") {
@@ -148,6 +152,43 @@ struct Facts {
     item: Option<DiscoveryItem>,
 }
 
+/// Rows folded as they are read: rows about the same file on the same
+/// device (a `hash` row and an `authenticode` row, say) are one item, and
+/// rows with no path stand alone. No row is kept once it is folded.
+struct Acc<'a> {
+    device: Option<&'a str>,
+    by: BTreeMap<(Option<String>, String), Facts>,
+    loose: Vec<(u64, DiscoveryItem)>,
+}
+
+impl Acc<'_> {
+    fn add(&mut self, r: &Row, out: &mut Outcome, limits: &Limits) {
+        match read_row(r, self.device) {
+            Ok(Read::Program(p)) => {
+                if out.programs.len() < limits.max_items {
+                    out.programs.push(p);
+                } else {
+                    out.truncated = true;
+                }
+            }
+            Ok(Read::Item(it)) => match it.path.as_ref().map(|p| p.to_lowercase()) {
+                Some(p) => {
+                    let f = self.by.entry((it.device_name.clone(), p)).or_insert(Facts {
+                        first_at: r.at,
+                        item: None,
+                    });
+                    match f.item.as_mut() {
+                        Some(into) => merge(into, *it),
+                        None => f.item = Some(*it),
+                    }
+                }
+                None => self.loose.push((r.at, *it)),
+            },
+            Err(e) => out.reject(limits, r.at, e),
+        }
+    }
+}
+
 fn merge(into: &mut DiscoveryItem, from: DiscoveryItem) {
     into.sha256 = into.sha256.or(from.sha256);
     into.sha1 = into.sha1.or(from.sha1);
@@ -181,6 +222,15 @@ fn read_row(r: &Row, device: Option<&str>) -> Result<Read, String> {
             bounded("filename", get("filename"), MAX_NAME_CHARS)?.as_deref(),
         ),
     };
+    // The folder and the name each fit; joined, they may not.
+    if path
+        .as_ref()
+        .is_some_and(|p| p.chars().count() > MAX_PATH_CHARS)
+    {
+        return Err(format!(
+            "the path (directory and filename) is longer than {MAX_PATH_CHARS} characters"
+        ));
+    }
     let sha256 = digest("sha256", get("sha256"))?;
     let has_name = text(get("name")).is_some();
     if path.is_none()
@@ -237,7 +287,11 @@ fn read_row(r: &Row, device: Option<&str>) -> Result<Read, String> {
 pub fn import(data: &[u8], device: Option<&str>, limits: Limits) -> Result<Outcome, ImportError> {
     check_size(data, &limits)?;
     let mut out = Outcome::default();
-    let mut rows = Vec::new();
+    let mut acc = Acc {
+        device,
+        by: BTreeMap::new(),
+        loose: Vec::new(),
+    };
     let trimmed = data.trim_ascii_start();
     if trimmed.starts_with(b"[") {
         let v: Value = serde_json::from_slice(trimmed)
@@ -248,12 +302,16 @@ pub fn import(data: &[u8], device: Option<&str>, limits: Limits) -> Result<Outco
         for (i, r) in list.iter().enumerate() {
             let at = u64::try_from(i).unwrap_or(u64::MAX).saturating_add(1);
             match columns(r) {
-                Ok(c) => rows.push(Row {
-                    at,
-                    device: None,
-                    time: None,
-                    columns: c,
-                }),
+                Ok(c) => acc.add(
+                    &Row {
+                        at,
+                        device: None,
+                        time: None,
+                        columns: c,
+                    },
+                    &mut out,
+                    &limits,
+                ),
                 Err(e) => out.reject(&limits, at, e),
             }
         }
@@ -272,42 +330,16 @@ pub fn import(data: &[u8], device: Option<&str>, limits: Limits) -> Result<Outco
                 );
                 continue;
             }
-            logger_line(line, at, &mut out, &limits, &mut rows);
+            logger_line(line, at, &mut out, &limits, &mut acc);
         }
     }
-    // Rows about the same file on the same device (a `hash` row and an
-    // `authenticode` row, say) are one item.
-    let mut by: BTreeMap<(Option<String>, String), Facts> = BTreeMap::new();
-    let mut loose: Vec<(u64, DiscoveryItem)> = Vec::new();
-    for r in &rows {
-        match read_row(r, device) {
-            Ok(Read::Program(p)) => {
-                if out.programs.len() < limits.max_items {
-                    out.programs.push(p);
-                } else {
-                    out.truncated = true;
-                }
-            }
-            Ok(Read::Item(it)) => match it.path.as_ref().map(|p| p.to_lowercase()) {
-                Some(p) => {
-                    let f = by.entry((it.device_name.clone(), p)).or_insert(Facts {
-                        first_at: r.at,
-                        item: None,
-                    });
-                    match f.item.as_mut() {
-                        Some(into) => merge(into, *it),
-                        None => f.item = Some(*it),
-                    }
-                }
-                None => loose.push((r.at, *it)),
-            },
-            Err(e) => out.reject(&limits, r.at, e),
-        }
-    }
-    let mut items: Vec<(u64, DiscoveryItem)> = by
+    // A later row can give an earlier one its sha256, so the check waits
+    // until every row is folded.
+    let mut items: Vec<(u64, DiscoveryItem)> = acc
+        .by
         .into_values()
         .filter_map(|f| Some((f.first_at, f.item?)))
-        .chain(loose)
+        .chain(acc.loose)
         .collect();
     items.sort_by_key(|(at, _)| *at);
     for (at, it) in items {
@@ -405,6 +437,58 @@ mod tests {
         assert!(reasons[4].contains("sha256"));
         assert!(reasons[5].contains("names no file"));
         assert!(reasons[6].contains("sha1 alone"));
+    }
+
+    #[test]
+    fn a_joined_fallback_path_is_bounded() {
+        let row = |dir_len: usize| {
+            format!(
+                r#"[{{"directory":"C:\\{}","filename":"a.exe","sha256":"{}"}}]"#,
+                "d".repeat(dir_len),
+                sha('a')
+            )
+        };
+        // `C:\` + dir + `\` + `a.exe`: exactly the cap is kept.
+        let fits = MAX_PATH_CHARS - 3 - 1 - 5;
+        let out = import(row(fits).as_bytes(), None, Limits::DEFAULT).unwrap();
+        assert!(out.rejected.is_empty(), "{:?}", out.rejected);
+        assert_eq!(
+            out.items[0].path.as_ref().unwrap().chars().count(),
+            MAX_PATH_CHARS
+        );
+        let out = import(row(fits + 1).as_bytes(), None, Limits::DEFAULT).unwrap();
+        assert!(out.items.is_empty());
+        assert!(
+            out.rejected[0].reason.contains("path"),
+            "{:?}",
+            out.rejected
+        );
+    }
+
+    #[test]
+    fn a_later_row_gives_an_earlier_one_its_hash_in_first_row_order() {
+        let lines = [
+            r#"{"hostIdentifier":"h","columns":{"path":"C:\\b.exe","pid":"1"}}"#.to_owned(),
+            format!(
+                r#"{{"hostIdentifier":"h","columns":{{"path":"C:\\a.exe","sha256":"{}"}}}}"#,
+                sha('a')
+            ),
+            format!(
+                r#"{{"hostIdentifier":"h","columns":{{"path":"c:\\B.EXE","sha256":"{}"}}}}"#,
+                sha('b')
+            ),
+        ];
+        let out = import(lines.join("\n").as_bytes(), None, Limits::DEFAULT).unwrap();
+        assert!(out.rejected.is_empty(), "{:?}", out.rejected);
+        let got: Vec<(String, Action)> = out
+            .items
+            .iter()
+            .map(|i| (i.sha256.unwrap().to_string(), i.action))
+            .collect();
+        assert_eq!(
+            got,
+            [(sha('b'), Action::Allowed), (sha('a'), Action::Observed)]
+        );
     }
 
     #[test]

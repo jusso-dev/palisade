@@ -19,7 +19,8 @@
 //!
 //! `identity` is optional: the content part of the file's `fileid.v1`
 //! record, as the file repository stores it (#64), and must name the same
-//! SHA-256 as the entry. Unknown members are refused.
+//! SHA-256 as the entry. An entry without `path` or `sha256` is rejected
+//! and the rest are read; unknown members refuse the file.
 //!
 //! Fail closed: #73 asks for the scan file to be signed by an ephemeral
 //! key and compressed; neither is defined yet, so a scan is unsigned and
@@ -56,8 +57,12 @@ pub struct ScanDevice {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Entry {
-    path: String,
-    sha256: String,
+    // Optional here so that an entry without one is a rejected entry, not
+    // a refused file.
+    #[serde(default)]
+    path: Option<String>,
+    #[serde(default)]
+    sha256: Option<String>,
     #[serde(default)]
     identity: Option<serde_json::Value>,
 }
@@ -83,9 +88,16 @@ pub struct Scan {
 }
 
 fn entry(e: Entry, device: &str, at: Timestamp) -> Result<DiscoveryItem, String> {
-    let path = bounded("path", &e.path, MAX_PATH_CHARS)?.ok_or("path is empty")?;
+    let path = bounded(
+        "path",
+        e.path.as_deref().ok_or("path is missing")?,
+        MAX_PATH_CHARS,
+    )?
+    .ok_or("path is empty")?;
     let sha256: Sha256Hex = e
         .sha256
+        .as_deref()
+        .ok_or("sha256 is missing")?
         .trim()
         .to_ascii_lowercase()
         .parse()
@@ -193,17 +205,26 @@ mod tests {
             r#"{{"path":"","sha256":"{a}"}},
                {{"path":"C:\\a.exe","sha256":"x"}},
                {{"path":"C:\\a.exe","sha256":"{a}","identity":{{"schema":"other"}}}},
-               {{"path":"C:\\a.exe","sha256":"{a}","identity":{{"schema":"fileid.v1","content_sha256":"{b}"}}}}"#,
+               {{"path":"C:\\a.exe","sha256":"{a}","identity":{{"schema":"fileid.v1","content_sha256":"{b}"}}}},
+               {{"sha256":"{a}"}},
+               {{"path":"C:\\c.exe"}},
+               {{"path":"C:\\d.exe","sha256":"{a}"}}"#,
             a = sha('a'),
             b = sha('b'),
         ));
         let o = import(s.as_bytes(), Limits::DEFAULT).unwrap().outcome;
         let r: Vec<&str> = o.rejected.iter().map(|r| r.reason.as_str()).collect();
-        assert_eq!(r.len(), 4);
+        assert_eq!(r.len(), 6, "{r:?}");
         assert!(r[0].contains("path"));
         assert!(r[1].contains("sha256"));
         assert!(r[2].contains("fileid.v1"));
         assert!(r[3].contains("another"));
+        assert_eq!(r[4], "path is missing");
+        assert_eq!(r[5], "sha256 is missing");
+        assert_eq!(o.rejected[5].at, 6);
+        // The entries after them are still read.
+        assert_eq!(o.items.len(), 1);
+        assert_eq!(o.items[0].path.as_deref(), Some("C:\\d.exe"));
     }
 
     #[test]

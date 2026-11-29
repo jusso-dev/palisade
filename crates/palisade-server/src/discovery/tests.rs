@@ -291,6 +291,129 @@ fn agent_evidence_keeps_its_facts_and_its_confidence() {
     assert_eq!(imported.confidence, confidence(DiscoverySource::Csv));
 }
 
+/// An Authenticode digest is not the file's SHA-256: a file known only by
+/// one must never get a `hash.sha256` rule built from it.
+#[test]
+fn an_authenticode_only_file_never_gets_a_file_hash_rule() {
+    let mut out =
+        vec!["Timestamp,DeviceName,ActionType,FileName,FolderPath,AuthenticodeHash".to_owned()];
+    for d in ["HOST-1", "HOST-2"] {
+        for i in 0..3 {
+            out.push(format!(
+                "2026-11-24T03:15:{i:02}Z,{d},AppControlCodeIntegrityPolicyBlocked,tool.exe,C:\\Tools,{}",
+                hex(7)
+            ));
+        }
+    }
+    let i = import_csv(&out.join("\n"));
+    assert_eq!(i.items.len(), 6);
+    assert!(i.items.iter().all(|x| x.sha256.is_none()));
+    let mut ev = Evidence::default();
+    let prov = merge(&mut ev, tenant(), &i.items);
+    // Still deduplicated, counted and grouped under the Authenticode key.
+    assert_eq!(prov[&sha(7)].imported[&DiscoverySource::Csv], 6);
+    assert_eq!(ev.files[&sha(7)].sha256, None);
+    let report = recommend_all(&ev);
+    let rule_text = serde_json::to_string(&report.recommendations).unwrap();
+    assert!(!rule_text.contains(&hex(7)), "{rule_text}");
+    assert!(
+        report
+            .skipped
+            .iter()
+            .any(|s| s.sha256 == sha(7) && s.reason == crate::recommend::SkipReason::NoIdentity),
+        "{:?}",
+        report.skipped
+    );
+}
+
+/// A whole-file SHA-256 alongside the Authenticode one still gets its rule.
+#[test]
+fn a_file_with_both_digests_gets_its_file_hash_rule() {
+    let mut out = vec![
+        "Timestamp,DeviceName,ActionType,FileName,FolderPath,SHA256,AuthenticodeHash".to_owned(),
+    ];
+    for d in ["HOST-1", "HOST-2"] {
+        for i in 0..3 {
+            out.push(format!(
+                "2026-11-24T03:15:{i:02}Z,{d},AppControlCodeIntegrityPolicyBlocked,tool.exe,C:\\Tools,{},{}",
+                hex(8),
+                hex(7)
+            ));
+        }
+    }
+    let i = import_csv(&out.join("\n"));
+    let mut ev = Evidence::default();
+    merge(&mut ev, tenant(), &i.items);
+    assert_eq!(ev.files[&sha(8)].sha256, Some(sha(8)));
+    let report = recommend_all(&ev);
+    assert_eq!(report.recommendations.len(), 1);
+    assert_eq!(report.recommendations[0].chosen.identity, Identity::Hash);
+    let rule_text = serde_json::to_string(&report.recommendations[0]).unwrap();
+    assert!(rule_text.contains(&hex(8)) && !rule_text.contains(&hex(7)));
+}
+
+/// Imported sightings stay distinct when their times differ, a repeat is
+/// kept once, and sightings already held are not duplicated.
+#[test]
+fn imported_sightings_deduplicate_without_losing_distinct_ones() {
+    let mut text = csv(1, &["HOST-1"], 3);
+    // The same row again: the same sighting.
+    let again = text.lines().nth(1).unwrap().to_owned();
+    text.push('\n');
+    text.push_str(&again);
+    let i = import_csv(&text);
+    assert_eq!(i.items.len(), 4);
+    let mut ev = Evidence::default();
+    merge(&mut ev, tenant(), &i.items);
+    assert_eq!(ev.sightings[&sha(1)].len(), 3);
+    // Merging the same items again adds no sighting.
+    merge(&mut ev, tenant(), &i.items);
+    assert_eq!(ev.sightings[&sha(1)].len(), 3);
+}
+
+#[test]
+fn a_scan_identity_alone_leaves_a_file_partial() {
+    let scan = serde_json::json!({
+        "schema": "palisade.offline-scan.v1",
+        "scanned_at": "2026-11-24T00:00:00Z",
+        "device": {"name": "LAB"},
+        "entries": [{"path": "C:\\s.exe", "sha256": hex(5),
+            "identity": {"schema": "fileid.v1", "content_sha256": hex(5)}}],
+    });
+    let i = run(
+        &upload(DiscoverySource::OfflineScan),
+        scan.to_string().as_bytes(),
+        &MappingSet::builtin().unwrap(),
+        Limits::DEFAULT,
+    )
+    .unwrap();
+    assert!(i.items[0].identity.is_some());
+    let f = files(&i.items, &|_| false);
+    assert!(f[0].identity_partial);
+    assert!(!files(&i.items, &|s| *s == sha(5))[0].identity_partial);
+}
+
+/// The repository is asked once per file, and never for an Authenticode
+/// digest.
+#[test]
+fn files_ask_the_repository_once_per_file_hash() {
+    let mut items = import_csv(&csv(1, &["A", "B"], 3)).items;
+    let mut auth = items[0].clone();
+    auth.sha256 = None;
+    auth.authenticode_sha256 = Some(sha(2));
+    items.push(auth);
+    let asked = std::cell::RefCell::new(Vec::new());
+    let known = |s: &Sha256Hex| {
+        asked.borrow_mut().push(*s);
+        true
+    };
+    let f = files(&items, &known);
+    assert_eq!(*asked.borrow(), [sha(1)]);
+    let by = |s: Sha256Hex| f.iter().find(|x| x.sha256 == s).unwrap();
+    assert!(!by(sha(1)).identity_partial);
+    assert!(by(sha(2)).identity_partial);
+}
+
 #[test]
 fn a_recommendation_with_unknown_provenance_fails_closed() {
     let i = import_csv(&csv(1, &["A", "B"], 3));
