@@ -153,7 +153,7 @@ pub const SCENARIOS: &[Scenario] = &[
 /// Why `policy-delivery` cannot run yet. The dev server has no way to
 /// publish a bundle from outside the process.
 pub const POLICY_DELIVERY_PENDING: &str =
-    "the dev server cannot publish a policy bundle yet; see the follow-up issue linked from #26";
+    "the dev server cannot publish a policy bundle from outside its process yet (#451)";
 
 /// Looks a scenario up by name.
 pub fn find(name: &str) -> Option<&'static Scenario> {

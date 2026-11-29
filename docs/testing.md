@@ -176,7 +176,7 @@ cargo xtask vm hosted --current target/dist/current --next target/dist/next --di
 | `install` | The package installs silently (`NO_TRAY=1 MODE=audit`), and the service is running |
 | `enrol` | Pointed at the dev server, the service enrols: the server logs `enrol.succeeded`, and `%ProgramData%\Palisade\data\identity.bin` exists |
 | `check-in` | The server logs an `agent.checkin` from the service |
-| `policy-delivery` | Skipped for now: the dev server cannot publish a bundle from outside its process yet |
+| `policy-delivery` | Skipped for now: the dev server cannot publish a bundle from outside its process yet (#451) |
 | `upgrade` | The `--bump-patch` package upgrades it; the service runs and `pal --version` is the new version |
 | `check-in-after-upgrade` | The upgraded service checks in again without enrolling again, so its identity was kept |
 | `uninstall-protection` | No allow entry gives standard users (`BU`, `IU`, `AU`, `WD`) the right to start, stop, pause, reconfigure, delete, re-ACL or take ownership of the service, and they cannot write to the program folder |
