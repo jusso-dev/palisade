@@ -37,7 +37,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-4b03c8d1.js";
+            window.path_to_searchindex_js = "searchindex-6f1841e4.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-d99f766a.js"></script>
@@ -8276,7 +8276,8 @@ manifests (<a href="https://github.com/jusso-dev/palisade/issues/226">#226</a>).
 and administration commands are tracked in
 <a href="https://github.com/jusso-dev/palisade/issues/15">#15</a>.</p>
 <h2 id="commands-1"><a class="header" href="#commands-1">Commands</a></h2>
-<pre><code class="language-text">pal fileid inspect &lt;path|dir&gt; [--tiers all|t0..t5] [--json|--yaml|--table] [--recursive]
+<pre><code class="language-text">pal fileid inspect &lt;path|dir&gt; | --paths-from &lt;list&gt;
+                              [--tiers all|t0..t5] [--json|--yaml|--table] [--recursive]
                               [--anchor &lt;cert&gt;]... [--well-known-root ID=HASH]... [--catroot &lt;dir&gt;]
 pal fileid hash    &lt;path&gt; --alg sha256,authenticode-sha256,page-sha256,... [--json]
 pal fileid certs   &lt;path|dir|catalog&gt; [--which all|leaf|root | --leaf | --root] --out &lt;dir&gt; [--pem]
@@ -8315,6 +8316,11 @@ TBS hash; protected binaries such as interpreters are expected to chain
 to one. <code>--catroot</code> loads every <code>*.cat</code> under a directory (such as the OS
 catalog root) and looks files up in it. Revocation is not fetched
 (offline).</li>
+<li><code>inspect --paths-from &lt;list&gt;</code> inspects every file named in a text file,
+one path per line, loading the trust anchors and catalogs once; output is
+one record per line, with a failure record for a path that is not a
+readable file. <code>cargo xtask gen-fileid-fixtures</code> uses it for the OS-file
+corpus (#331).</li>
 <li><code>inspect --include-ads</code> also identifies each alternate data stream that
 is not a well-known benign one, as its own record (<code>file:stream</code>). The
 streams are listed from the Windows file system; where they cannot be,
@@ -14968,9 +14974,45 @@ no token can be issued: discard the VM.</p>
 <p><code>--corpus-command &lt;powershell&gt;</code> runs that command after the upgrade, on the runner, as
 <code>corpus-check</code>. It gets two environment variables: <code>PALISADE_PAL</code>, the installed <code>pal.exe</code>, and
 <code>PALISADE_CORPUS_OUT</code>, a folder inside <code>--out</code> for its output. A non-zero exit fails the
-scenario. A planned <code>cargo xtask gen-fileid-fixtures</code> command (#331, not available yet) will plug
-in here to read the OS's own values for the corpus with the OS tooling, and with osquery as a
-test-only cross-check.</p>
+scenario. CI's <code>package</code> job passes <code>cargo xtask gen-fileid-fixtures --require-osquery</code>.</p>
+<h3 id="os-file-identity-corpus-331"><a class="header" href="#os-file-identity-corpus-331">OS-file identity corpus (#331)</a></h3>
+<p><code>cargo xtask gen-fileid-fixtures</code> checks <code>palisade-fileid</code>, through the installed <code>pal.exe</code>,
+against the OS's own answers for 500+ OS files on the runner it runs on (Windows only):</p>
+<ul>
+<li><strong>The corpus</strong> (<code>xtask/src/os_corpus/select.rs</code>): System32 executables, DLLs and other PE kinds,
+<code>SysWOW64</code> or <code>SysArm32</code>, kernel drivers, driver store files, language resource satellites
+(<code>.mui</code>), PowerShell scripts and modules, cached Windows Installer packages, packaged-app
+binaries and program files. Each category's quota is spread evenly over its folder, in name
+order; categories the image lacks are made up from System32 DLLs.</li>
+<li><strong>palisade-fileid</strong>: one <code>pal fileid inspect --paths-from &lt;list&gt; --tiers t0,t1,t2,t3,t5</code> run,
+with the machine's trusted roots as <code>--anchor</code>s and <code>System32\CatRoot</code> as <code>--catroot</code>. If pal
+rejects some OS catalogs (it refuses a store it cannot fully verify), the run finds and reports
+them and leaves them out.</li>
+<li><strong>The OS</strong> (<code>xtask/src/os_corpus/os-reference.ps1</code>): <code>Get-FileHash</code> (SHA-256, SHA-1),
+<code>Get-AuthenticodeSignature</code> (status, catalog or embedded, signer thumbprint),
+<code>[System.Diagnostics.FileVersionInfo]</code> (fixed version quads and the version strings),
+<code>signtool verify /pa /a /all</code> when the SDK is installed, the Windows Installer <code>Property</code> table
+(product and upgrade codes, version, manufacturer, name), and the code integrity policy
+cmdlets (Authenticode SHA-256 and SHA-1, page hashes).</li>
+<li><strong>osquery</strong> as a third, independent source: its <code>hash</code>, <code>file</code> and <code>authenticode</code> tables.
+Test-only: CI unpacks a pinned release archive, checked against its SHA-256
+(<code>.github/scripts/install-osquery.ps1</code>), and osquery is never shipped with, or called from, the
+agent (#370).</li>
+</ul>
+<p>Every field of every file is counted as one of: agree; palisade-fileid stricter (it rejects or
+distrusts what the OS accepts); palisade-fileid unknown (no value, or <code>unverified</code>); OS absent or
+inconclusive (an unknown error, a revocation server it could not reach, osquery's SHA-1-only
+catalog lookup); a version string the OS read from the <code>.mui</code> satellite; mismatch; and
+<strong>palisade-fileid more permissive</strong> (it trusts what the OS rejects). The run fails on any
+more-permissive answer, any mismatch of a hash, version quad or installer code, fewer than 500
+compared files, or osquery returning nothing with <code>--require-osquery</code>. Mismatches of free-text
+version strings and signer names are reported, not failed.</p>
+<p>The report goes to the job log and summary (no artefact upload is allowed), and <code>summary.json</code>
+to <code>--out</code>. The committed <code>testdata/os-corpus/windows-&lt;arch&gt;.json</code> is a run's summary, counts per
+field only, for regression tracking: each run prints how its counts moved, and <code>--update</code> rewrites
+it. Not yet covered: page hashes are compared only where the policy cmdlets emit them, packages
+(<code>.msix</code>) and their family names need the package APIs (<code>tests/package_installed.rs</code> covers one),
+and TBS hashes have no OS tool to read them from.</p>
 <h3 id="what-still-needs-real-vms"><a class="header" href="#what-still-needs-real-vms">What still needs real VMs</a></h3>
 <p>These scenarios are listed and always skipped on hosted runners, with the reason. They need the
 hypervisor back ends, image builds and scenario DSL that the rest of #26 describes:</p>
@@ -15280,7 +15322,7 @@ type.</p>
 <tr><td><code>runner-guard</code></td><td>ubuntu-latest</td><td><code>cargo xtask check-workflows</code> (<a href="#runner-and-action-policy">Runner and action policy</a>), <code>cargo xtask adr lint</code> (ADR format and index, <a href="#index-and-tooling">docs/adr/PROCESS.md</a>), and the tests of the snapshot script (<code>bash .github/scripts/main-snapshot.test.sh</code>)</td></tr>
 <tr><td><code>doc-checks</code></td><td>ubuntu-latest</td><td><code>cargo xtask threat-coverage</code>: the threat model's tables are complete and consistent, and every test, fuzz target and CI check it cites exists (<a href="#keeping-it-current">threat model</a>)</td></tr>
 <tr><td><code>workflow-lint</code></td><td>ubuntu-latest</td><td><code>actionlint</code> (checksum-verified release) and <code>zizmor --offline</code></td></tr>
-<tr><td><code>package</code></td><td>windows-latest (x64), windows-11-arm (ARM64, native)</td><td><code>cargo xtask dist --msi --sign none</code>, then the same with <code>--bump-patch</code>, then <code>packaging/wix/smoke-test.ps1</code>: install, upgrade, downgrade, repair and removal of the package on the runner (<a href="#tests-in-ci">packaging.md</a>); then <code>cargo xtask vm hosted</code>, the integration harness: install, enrol with a dev server, check in, upgrade, protection hooks, uninstall, with the report in the job summary (<a href="#windows-integration-harness">testing.md</a>)</td></tr>
+<tr><td><code>package</code></td><td>windows-latest (x64), windows-11-arm (ARM64, native)</td><td><code>cargo xtask dist --msi --sign none</code>, then the same with <code>--bump-patch</code>, then <code>packaging/wix/smoke-test.ps1</code>: install, upgrade, downgrade, repair and removal of the package on the runner (<a href="#tests-in-ci">packaging.md</a>); then <code>cargo xtask vm hosted</code>, the integration harness: install, enrol with a dev server, check in, upgrade, protection hooks, the OS-file identity corpus against OS tooling and osquery (<code>cargo xtask gen-fileid-fixtures</code>, after <code>.github/scripts/install-osquery.ps1</code> unpacks a pinned, checksum-verified osquery), uninstall, with the reports in the job log and summary (<a href="#os-file-identity-corpus-331">testing.md</a>)</td></tr>
 <tr><td><code>sign-test</code></td><td>windows-latest</td><td>Code signing end to end with throwaway certificates made on the runner and deleted: <code>cargo xtask dist --msi --sign test-ca</code>, <code>cargo xtask release verify</code> of every signature including inside the packages, then <code>packaging/sign/ci-test.ps1</code> (the <code>pfx</code> signer with a canary password that must not appear in the output, and a signed package of unsigned executables that verification must reject). No secrets (<a href="#dry-run-on-pull-requests">releasing.md</a>)</td></tr>
 <tr><td><code>installed-package</code></td><td>windows-latest</td><td><code>cargo test -p palisade-fileid --features os-trust --test package_installed</code> with <code>PALISADE_INSTALL_TEST_PACKAGE=1</code>: packs and signs a test package with a throwaway self-signed certificate made on the runner, trusts it in the machine's TrustedPeople store, installs it, checks every user's package listing (stub flag and users), executable mapping and app execution alias resolution, then removes the package and the certificate. Then the <code>win::package_manager</code> unit tests. No secrets (#333)</td></tr>
 <tr><td><code>server-image</code></td><td>ubuntu-latest</td><td><code>cargo xtask dist</code> (the Linux server binary), <code>podman build</code> of <code>packaging/server/Containerfile</code>, and <code>palisade-server version</code> in the image</td></tr>

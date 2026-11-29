@@ -36,7 +36,7 @@
             const path_to_root = "../../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../../searchindex-4b03c8d1.js";
+            window.path_to_searchindex_js = "../../searchindex-6f1841e4.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../../toc-d99f766a.js"></script>
@@ -193,7 +193,8 @@ manifests (<a href="https://github.com/jusso-dev/palisade/issues/226">#226</a>).
 and administration commands are tracked in
 <a href="https://github.com/jusso-dev/palisade/issues/15">#15</a>.</p>
 <h2 id="commands"><a class="header" href="#commands">Commands</a></h2>
-<pre><code class="language-text">pal fileid inspect &lt;path|dir&gt; [--tiers all|t0..t5] [--json|--yaml|--table] [--recursive]
+<pre><code class="language-text">pal fileid inspect &lt;path|dir&gt; | --paths-from &lt;list&gt;
+                              [--tiers all|t0..t5] [--json|--yaml|--table] [--recursive]
                               [--anchor &lt;cert&gt;]... [--well-known-root ID=HASH]... [--catroot &lt;dir&gt;]
 pal fileid hash    &lt;path&gt; --alg sha256,authenticode-sha256,page-sha256,... [--json]
 pal fileid certs   &lt;path|dir|catalog&gt; [--which all|leaf|root | --leaf | --root] --out &lt;dir&gt; [--pem]
@@ -232,6 +233,11 @@ TBS hash; protected binaries such as interpreters are expected to chain
 to one. <code>--catroot</code> loads every <code>*.cat</code> under a directory (such as the OS
 catalog root) and looks files up in it. Revocation is not fetched
 (offline).</li>
+<li><code>inspect --paths-from &lt;list&gt;</code> inspects every file named in a text file,
+one path per line, loading the trust anchors and catalogs once; output is
+one record per line, with a failure record for a path that is not a
+readable file. <code>cargo xtask gen-fileid-fixtures</code> uses it for the OS-file
+corpus (#331).</li>
 <li><code>inspect --include-ads</code> also identifies each alternate data stream that
 is not a well-known benign one, as its own record (<code>file:stream</code>). The
 streams are listed from the Windows file system; where they cannot be,
