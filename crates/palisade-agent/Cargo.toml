@@ -77,6 +77,9 @@ windows-sys = { workspace = true, features = [
     "Win32_NetworkManagement_NetManagement",
     "Win32_Networking_WinSock",
     "Win32_Security",
+    # Reading and repairing the security of the agent's folders, settings
+    # key and services, by name (#220).
+    "Win32_Security_Authorization",
     # Machine-scope DPAPI for the policy cache's data keys and
     # anti-rollback record copies (#326).
     "Win32_Security_Cryptography",

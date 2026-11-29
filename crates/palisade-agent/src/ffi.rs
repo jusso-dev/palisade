@@ -17,6 +17,7 @@
 #![allow(unsafe_code)]
 
 pub(crate) mod etw;
+pub(crate) mod security;
 pub(crate) mod snapshot;
 
 use std::io;

@@ -66,7 +66,23 @@ pub fn service_guard() -> Option<(Arc<dyn TamperGuard>, Option<GuardSubsystem>)>
         initial_floor,
     ));
     tracing::info!("tamper protection is on: stopping the service needs an unlock token");
-    Some((guard.clone(), Some(GuardSubsystem::new(guard))))
+    let reporter = Arc::clone(&guard);
+    let hardener: super::Hardener = Box::new(move || {
+        let pass = verify_and_repair(&targets(), |object, name, problems, repaired| {
+            tracing::warn!(
+                object = name,
+                problems,
+                repaired,
+                "protected object changed"
+            );
+            reporter.emit(super::TamperEventKind::Detected { object, repaired });
+        });
+        pass.repaired.len() + pass.settings.len()
+    });
+    Some((
+        guard.clone(),
+        Some(GuardSubsystem::new(guard).with_hardener(hardener)),
+    ))
 }
 
 /// `--unlock-stop=<token>` / `--unlock-uninstall=<token>`.
@@ -173,4 +189,226 @@ fn signal_service(wait: bool) -> bool {
         std::thread::sleep(std::time::Duration::from_millis(250));
     }
     false
+}
+
+// ---------------------------------------------------------------------------
+// Protected objects: verify and repair (#220)
+// ---------------------------------------------------------------------------
+
+use super::harden::{Problem, Protected, ServiceSetting, ServiceSettings};
+use crate::ffi::security::{self, ObjectType};
+
+/// The services whose security and configuration are checked.
+pub const SERVICES: &[&str] = &["PalisadeAgent", "PalisadeWatchdog"];
+
+/// One object to check: its name for the OS, its kind and its rules.
+#[derive(Debug, Clone)]
+pub struct Target {
+    /// The name `GetNamedSecurityInfoW` takes.
+    pub name: String,
+    kind: ObjectType,
+    /// The rules.
+    pub rules: Protected,
+}
+
+/// The agent's protected objects on this machine. Folders that do not
+/// exist (a development build, or the watchdog not shipped) are left out.
+pub fn targets() -> Vec<Target> {
+    let mut out = Vec::new();
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+        && dir
+            .file_name()
+            .is_some_and(|n| n.eq_ignore_ascii_case("Palisade"))
+    {
+        out.push(Target {
+            name: dir.display().to_string(),
+            kind: ObjectType::File,
+            rules: Protected::InstallDir,
+        });
+    }
+    if let Ok(Some(config)) = crate::config::default_path()
+        && let Some(data) = config.parent()
+    {
+        for sub in ["", "policy", "queue", "logs", "data"] {
+            let dir = if sub.is_empty() {
+                data.to_path_buf()
+            } else {
+                data.join(sub)
+            };
+            if dir.is_dir() {
+                out.push(Target {
+                    name: dir.display().to_string(),
+                    kind: ObjectType::File,
+                    rules: Protected::DataDir,
+                });
+            }
+        }
+    }
+    out.push(Target {
+        name: format!(r"MACHINE\{}", crate::bootstrap::SETTINGS_KEY),
+        kind: ObjectType::RegistryKey,
+        rules: Protected::SettingsKey,
+    });
+    for name in SERVICES {
+        out.push(Target {
+            name: (*name).to_owned(),
+            kind: ObjectType::Service,
+            rules: Protected::Service,
+        });
+    }
+    out
+}
+
+/// What one pass found and did.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Pass {
+    /// Objects found wrong, and whether the repair worked.
+    pub repaired: Vec<(String, bool)>,
+    /// Service settings found wrong, with whether they were repaired.
+    pub settings: Vec<(String, ServiceSetting, bool)>,
+}
+
+/// Checks every target, repairs what is wrong, and reports each through
+/// `report` (object kind, name, problems, repaired). Objects that do not
+/// exist are skipped.
+pub fn verify_and_repair(
+    targets: &[Target],
+    mut report: impl FnMut(super::events::Object, &str, &str, bool),
+) -> Pass {
+    let mut pass = Pass::default();
+    for t in targets {
+        let finding = match security::read(&t.name, t.kind) {
+            Ok(bytes) => {
+                match palisade_fileid::fsctx::acl::SecurityDescriptor::from_self_relative(&bytes) {
+                    Ok(sd) => t.rules.check(&sd),
+                    Err(_) => super::harden::Finding {
+                        problems: vec![Problem::Unreadable],
+                    },
+                }
+            }
+            // Not installed (the watchdog not shipped, a missing folder).
+            Err(e) if matches!(e.raw_os_error(), Some(2 | 3 | 1060)) => continue,
+            Err(_) => super::harden::Finding {
+                problems: vec![Problem::Unreadable],
+            },
+        };
+        if finding.ok() {
+            continue;
+        }
+        let repaired = match security::apply(&t.name, t.kind, t.rules.sddl()) {
+            Ok(()) => true,
+            Err(e) => {
+                tracing::error!(object = %t.name, error = %e, "cannot repair the security");
+                false
+            }
+        };
+        let object = match t.kind {
+            ObjectType::File => super::events::Object::File,
+            ObjectType::RegistryKey => super::events::Object::Registry,
+            ObjectType::Service => super::events::Object::Service,
+        };
+        report(object, &t.name, &finding.summary(), repaired);
+        pass.repaired.push((t.name.clone(), repaired));
+    }
+    for name in SERVICES {
+        let Some((actual, service)) = service_settings(name) else {
+            continue;
+        };
+        for setting in actual.differences() {
+            let repaired = setting.repairable() && repair_setting(&service, setting).is_ok();
+            report(
+                super::events::Object::Service,
+                name,
+                &setting.to_string(),
+                repaired,
+            );
+            pass.settings.push(((*name).to_owned(), setting, repaired));
+        }
+    }
+    pass
+}
+
+fn service_settings(name: &str) -> Option<(ServiceSettings, windows_service::service::Service)> {
+    use windows_service::service::{
+        ServiceActionType, ServiceFailureResetPeriod, ServiceStartType,
+    };
+    let manager =
+        ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT).ok()?;
+    let service = manager
+        .open_service(
+            name,
+            ServiceAccess::QUERY_CONFIG | ServiceAccess::CHANGE_CONFIG | ServiceAccess::START,
+        )
+        .ok()?;
+    let config = service.query_config().ok()?;
+    let actions = service.get_failure_actions().ok();
+    let restarts = actions
+        .as_ref()
+        .and_then(|a| a.actions.as_ref())
+        .map(|list| {
+            list.iter()
+                .map(|a| {
+                    (a.action_type == ServiceActionType::Restart)
+                        .then(|| u32::try_from(a.delay.as_millis()).unwrap_or(u32::MAX))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let reset_secs = actions.as_ref().and_then(|a| match a.reset_period {
+        ServiceFailureResetPeriod::After(d) => u32::try_from(d.as_secs()).ok(),
+        ServiceFailureResetPeriod::Never => None,
+    });
+    let account = config
+        .account_name
+        .as_ref()
+        .map(|a| a.to_string_lossy().to_ascii_lowercase());
+    Some((
+        ServiceSettings {
+            auto_start: config.start_type == ServiceStartType::AutoStart,
+            local_system: matches!(account.as_deref(), None | Some("localsystem")),
+            sid_unrestricted: service.get_config_service_sid_info().ok()
+                == Some(windows_service::service::ServiceSidType::Unrestricted),
+            restarts,
+            reset_secs,
+            non_crash: service
+                .get_failure_actions_on_non_crash_failures()
+                .unwrap_or(false),
+        },
+        service,
+    ))
+}
+
+fn repair_setting(
+    service: &windows_service::service::Service,
+    setting: ServiceSetting,
+) -> windows_service::Result<()> {
+    use std::time::Duration;
+    use windows_service::service::{
+        ServiceAction, ServiceActionType, ServiceFailureActions, ServiceFailureResetPeriod,
+        ServiceSidType,
+    };
+    match setting {
+        ServiceSetting::SidType => {
+            service.set_config_service_sid_info(ServiceSidType::Unrestricted)
+        }
+        ServiceSetting::FailureActions => service.update_failure_actions(ServiceFailureActions {
+            reset_period: ServiceFailureResetPeriod::After(Duration::from_secs(u64::from(
+                super::harden::RESET_SECS,
+            ))),
+            reboot_msg: None,
+            command: None,
+            actions: Some(
+                super::harden::RESTART_DELAYS_MS
+                    .iter()
+                    .map(|ms| ServiceAction {
+                        action_type: ServiceActionType::Restart,
+                        delay: Duration::from_millis(u64::from(*ms)),
+                    })
+                    .collect(),
+            ),
+        }),
+        ServiceSetting::NonCrashFailures => service.set_failure_actions_on_non_crash_failures(true),
+        ServiceSetting::StartType | ServiceSetting::Account => Ok(()),
+    }
 }

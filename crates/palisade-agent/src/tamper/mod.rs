@@ -41,6 +41,8 @@
 #![forbid(unsafe_code)]
 
 pub mod events;
+pub mod harden;
+pub mod keys;
 pub mod redeem;
 pub mod state;
 mod subsystem;
@@ -63,7 +65,7 @@ use tokio::sync::watch;
 use crate::control::TamperGuard;
 pub use events::{TamperEvent, TamperEventKind, TamperSink};
 pub use state::{State, StateStore};
-pub use subsystem::{GuardSubsystem, SESSION_CHECK_INTERVAL};
+pub use subsystem::{GuardSubsystem, HARDEN_INTERVAL, Hardener, SESSION_CHECK_INTERVAL};
 
 /// The user-defined service control code that tells the agent an unlock
 /// session was opened: 200 (user codes are 128 to 255).
@@ -139,7 +141,8 @@ impl Guard {
         self.running.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn emit(&self, kind: TamperEventKind) {
+    /// Reports a tamper event, stamped with the wall clock.
+    pub fn emit(&self, kind: TamperEventKind) {
         let _ = self.events.emit(TamperEvent {
             kind,
             at: self.clock.now_utc().0,

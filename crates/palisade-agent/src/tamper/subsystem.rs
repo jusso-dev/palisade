@@ -13,6 +13,14 @@ use crate::{
 /// How often the running session's end is checked.
 pub const SESSION_CHECK_INTERVAL: Duration = Duration::from_secs(1);
 
+/// How often the protected objects are verified and repaired (#220: every
+/// N minutes, default 5), besides at start.
+pub const HARDEN_INTERVAL: Duration = Duration::from_secs(5 * 60);
+
+/// Verifies and repairs the protected objects, returning how many were
+/// found wrong. On Windows, `tamper::windows::verify_and_repair`.
+pub type Hardener = Box<dyn Fn() -> usize + Send + Sync>;
+
 /// The `tamper` subsystem.
 ///
 /// At start it records a session a previous run left open as ended. Then
@@ -23,10 +31,19 @@ pub const SESSION_CHECK_INTERVAL: Duration = Duration::from_secs(1);
 ///
 /// It is non-critical: if it fails, the guard stays as it was, and it was
 /// locked unless a session was running, whose end the next start records.
-#[derive(Debug)]
 pub struct GuardSubsystem {
     guard: Arc<Guard>,
+    harden: Option<Arc<Hardener>>,
     health: std::sync::Mutex<Health>,
+}
+
+impl std::fmt::Debug for GuardSubsystem {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GuardSubsystem")
+            .field("guard", &self.guard)
+            .field("health", &self.health)
+            .finish_non_exhaustive()
+    }
 }
 
 impl GuardSubsystem {
@@ -37,7 +54,27 @@ impl GuardSubsystem {
     pub fn new(guard: Arc<Guard>) -> Self {
         Self {
             guard,
+            harden: None,
             health: std::sync::Mutex::new(Health::Healthy),
+        }
+    }
+
+    /// The same subsystem, also verifying and repairing the protected
+    /// objects at start and every [`HARDEN_INTERVAL`].
+    #[must_use]
+    pub fn with_hardener(mut self, harden: Hardener) -> Self {
+        self.harden = Some(Arc::new(harden));
+        self
+    }
+
+    async fn harden(&self) {
+        let Some(harden) = self.harden.clone() else {
+            return;
+        };
+        match tokio::task::spawn_blocking(move || harden()).await {
+            Ok(0) => {}
+            Ok(n) => tracing::warn!(objects = n, "protected objects were found changed"),
+            Err(e) => tracing::error!(error = %e, "the protected-object check did not finish"),
         }
     }
 
@@ -88,6 +125,12 @@ impl Subsystem for GuardSubsystem {
             self.blocking("cannot take up the unlock session", |g| g.claim().map(drop))
                 .await;
             ctx.set_ready();
+            self.harden().await;
+            let mut harden = tokio::time::interval_at(
+                tokio::time::Instant::now() + HARDEN_INTERVAL,
+                HARDEN_INTERVAL,
+            );
+            harden.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             let mut session = tokio::time::interval(SESSION_CHECK_INTERVAL);
             session.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             let mut floor = tokio::time::interval(FLOOR_INTERVAL);
@@ -100,6 +143,7 @@ impl Subsystem for GuardSubsystem {
                             self.report("cannot record the end of the unlock session", Err(e));
                         }
                     }
+                    _ = harden.tick() => self.harden().await,
                     _ = floor.tick() => {
                         self.blocking("cannot write the time floor", Guard::write_floor).await;
                     }

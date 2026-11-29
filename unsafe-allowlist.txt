@@ -19,6 +19,9 @@ crates/palisade-agent/src/ffi.rs
 crates/palisade-agent/src/ffi/etw.rs
 # The process monitor's process list and drive-to-device map (#59).
 crates/palisade-agent/src/ffi/snapshot.rs
+# The security of the agent's folders, settings key and services, read
+# and repaired by tamper protection (#220).
+crates/palisade-agent/src/ffi/security.rs
 # Security descriptors and the OS access check (#54).
 crates/palisade-fileid/src/win/security.rs
 # File and volume calls for the Windows backend (#46, #54).

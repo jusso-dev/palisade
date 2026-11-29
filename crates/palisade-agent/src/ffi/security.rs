@@ -1,0 +1,210 @@
+//! Reading and replacing the security of the agent's protected objects
+//! (#220): its folders, its settings key and its services, through
+//! `GetNamedSecurityInfoW` and `SetNamedSecurityInfoW`, which take an
+//! object by name and type. The checks and the expected descriptors are
+//! portable (`tamper::harden`); this file only moves bytes.
+
+#![allow(unsafe_code)]
+
+use std::io;
+
+use windows_sys::Win32::Foundation::LocalFree;
+use windows_sys::Win32::Security::Authorization::{
+    ConvertStringSecurityDescriptorToSecurityDescriptorW, GetNamedSecurityInfoW, SDDL_REVISION_1,
+    SE_FILE_OBJECT, SE_OBJECT_TYPE, SE_REGISTRY_KEY, SE_SERVICE, SetNamedSecurityInfoW,
+};
+use windows_sys::Win32::Security::{
+    ACL, DACL_SECURITY_INFORMATION, GROUP_SECURITY_INFORMATION, GetSecurityDescriptorDacl,
+    GetSecurityDescriptorLength, GetSecurityDescriptorOwner, OWNER_SECURITY_INFORMATION,
+    PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
+    UNPROTECTED_DACL_SECURITY_INFORMATION,
+};
+
+/// The kind of object a name refers to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ObjectType {
+    /// A file or folder path.
+    File,
+    /// A registry key, as `MACHINE\SOFTWARE\...`.
+    RegistryKey,
+    /// A service name.
+    Service,
+}
+
+impl ObjectType {
+    const fn raw(self) -> SE_OBJECT_TYPE {
+        match self {
+            Self::File => SE_FILE_OBJECT,
+            Self::RegistryKey => SE_REGISTRY_KEY,
+            Self::Service => SE_SERVICE,
+        }
+    }
+}
+
+/// The largest descriptor copied out: far above any real one.
+const MAX_DESCRIPTOR_BYTES: usize = 1 << 16;
+
+/// Memory the OS allocated with `LocalAlloc`, freed on drop.
+struct LocalBuf(*mut core::ffi::c_void);
+
+impl Drop for LocalBuf {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: `self.0` was allocated by the OS with `LocalAlloc`
+            // and ownership was handed to us; it is freed once, here.
+            let _ = unsafe { LocalFree(self.0) };
+        }
+    }
+}
+
+fn wide(name: &str) -> io::Result<Vec<u16>> {
+    let w: Vec<u16> = name.encode_utf16().collect();
+    if w.contains(&0) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "name contains a NUL",
+        ));
+    }
+    Ok(w.into_iter().chain([0]).collect())
+}
+
+fn win32(status: u32) -> io::Result<()> {
+    if status == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::from_raw_os_error(
+            i32::try_from(status).unwrap_or(i32::MAX),
+        ))
+    }
+}
+
+/// The owner, group and DACL of the named object, as self-relative bytes.
+pub(crate) fn read(name: &str, kind: ObjectType) -> io::Result<Vec<u8>> {
+    let name = wide(name)?;
+    let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+    // SAFETY: `name` is a NUL-terminated UTF-16 string alive for the call.
+    // The owner, group, DACL and SACL out-pointers are null, which the API
+    // allows when only the whole descriptor is wanted; `sd` is a live local
+    // the OS sets to a `LocalAlloc` buffer, owned by `_owned` below.
+    let status = unsafe {
+        GetNamedSecurityInfoW(
+            name.as_ptr(),
+            kind.raw(),
+            OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &raw mut sd,
+        )
+    };
+    let _owned = LocalBuf(sd);
+    win32(status)?;
+    if sd.is_null() {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "no descriptor"));
+    }
+    // SAFETY: `sd` is the valid self-relative descriptor the OS just
+    // returned, alive until `_owned` drops; the call reads its header.
+    let len = usize::try_from(unsafe { GetSecurityDescriptorLength(sd) }).unwrap_or(0);
+    if len == 0 || len > MAX_DESCRIPTOR_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "descriptor size",
+        ));
+    }
+    // SAFETY: a valid self-relative descriptor is `len` contiguous bytes at
+    // `sd`, alive until `_owned` drops; they are copied out at once.
+    Ok(unsafe { std::slice::from_raw_parts(sd.cast::<u8>().cast_const(), len) }.to_vec())
+}
+
+/// Replaces the named object's DACL with the one in `sddl`, and its owner
+/// when `sddl` names one. The DACL is protected from inheritance when
+/// `sddl` has `D:P`, and inherits otherwise.
+pub(crate) fn apply(name: &str, kind: ObjectType, sddl: &str) -> io::Result<()> {
+    let name = wide(name)?;
+    let text = wide(sddl)?;
+    let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+    // SAFETY: `text` is NUL-terminated UTF-16, alive for the call; `sd` is
+    // a live local the OS sets to a `LocalAlloc` buffer, owned below. The
+    // size out-pointer is null, which the API allows.
+    let ok = unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            text.as_ptr(),
+            SDDL_REVISION_1,
+            &raw mut sd,
+            std::ptr::null_mut(),
+        )
+    };
+    let _owned = LocalBuf(sd);
+    if ok == 0 || sd.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    let mut owner: PSID = std::ptr::null_mut();
+    let mut owner_defaulted = 0;
+    // SAFETY: `sd` is valid; the out-pointers are live locals. `owner`
+    // points inside `sd`'s buffer (or is null), alive until `_owned` drops.
+    if unsafe { GetSecurityDescriptorOwner(sd, &raw mut owner, &raw mut owner_defaulted) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let (mut present, mut defaulted) = (0, 0);
+    let mut dacl: *mut ACL = std::ptr::null_mut();
+    // SAFETY: as above; `dacl` points inside `sd`'s buffer.
+    let ok = unsafe {
+        GetSecurityDescriptorDacl(sd, &raw mut present, &raw mut dacl, &raw mut defaulted)
+    };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if present == 0 || dacl.is_null() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "SDDL has no DACL",
+        ));
+    }
+    let mut info = DACL_SECURITY_INFORMATION;
+    info |= if sddl.contains("D:P") {
+        PROTECTED_DACL_SECURITY_INFORMATION
+    } else {
+        UNPROTECTED_DACL_SECURITY_INFORMATION
+    };
+    if !owner.is_null() {
+        info |= OWNER_SECURITY_INFORMATION;
+    }
+    // SAFETY: `name` is NUL-terminated UTF-16 alive for the call; `owner`
+    // (when not null) and `dacl` point into `sd`'s live buffer; group and
+    // SACL are null and not set.
+    let status = unsafe {
+        SetNamedSecurityInfoW(
+            name.as_ptr(),
+            kind.raw(),
+            info,
+            owner,
+            std::ptr::null_mut(),
+            dacl,
+            std::ptr::null(),
+        )
+    };
+    win32(status)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_folder_round_trips_its_security() {
+        let dir = std::env::temp_dir().join(format!("palisade-ffi-sec-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let name = dir.to_str().unwrap();
+        // The test runs unelevated, so it keeps itself (the owner) in.
+        apply(name, ObjectType::File, "D:PAI(A;OICI;FA;;;WD)").unwrap();
+        let bytes = read(name, ObjectType::File).unwrap();
+        let sd =
+            palisade_fileid::fsctx::acl::SecurityDescriptor::from_self_relative(&bytes).unwrap();
+        assert_eq!(sd.dacl.unwrap().len(), 1);
+        assert!(read("C:\\no\\such\\palisade\\path", ObjectType::File).is_err());
+        assert!(apply(name, ObjectType::File, "not sddl").is_err());
+        assert!(apply(name, ObjectType::File, "O:SY").is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
