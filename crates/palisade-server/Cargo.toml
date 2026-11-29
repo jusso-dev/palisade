@@ -28,6 +28,9 @@ if-addrs = { workspace = true }
 palisade-proto = { workspace = true, features = ["issuance"] }
 # Reads the serial and key of a device's client certificate (#223).
 palisade-fileid = { workspace = true }
+# The version order and rule model for application grouping (#72) and rule
+# recommendations (#74).
+palisade-policy = { workspace = true }
 rustls = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

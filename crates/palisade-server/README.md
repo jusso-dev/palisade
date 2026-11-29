@@ -239,7 +239,8 @@ a superuser or `BYPASSRLS`. New migrations must stay forward-only and avoid long
 (expand/contract).
 
 **Tables so far.** `tenant` (a tree with one `root`, `organisation` and `template` kinds, a
-`settings` object) and `computer_group` (a tree per tenant). Each has `created_at`, `updated_at`
+`settings` object), `computer_group` (a tree per tenant), and `application` with
+`application_member` (see [Applications](#applications)). Each top-level table has `created_at`, `updated_at`
 and `revision`, maintained by a trigger: inserts start at revision 1 and every update adds 1, so
 a client can use the revision for optimistic concurrency (#185). A row's `id` and `tenant_id`
 never change. The rest of the schema arrives with the issues that use it.
@@ -351,10 +352,46 @@ checks ([#223](https://github.com/jusso-dev/palisade/issues/223)), agent RPCs
 ([#227](https://github.com/jusso-dev/palisade/issues/227)), server hardening
 ([#229](https://github.com/jusso-dev/palisade/issues/229)).
 
+## Applications
+
+The `apps` module ([#72](https://github.com/jusso-dev/palisade/issues/72)) groups the file
+repository's identities (#64) and the files seen in decision events into **applications**, the
+unit administrators approve, version and report on.
+
+- **Evidence.** The facts of each file come from the stored `fileid.v1` record: the trusted
+  signer's publisher and product, the version resource, Windows Installer codes, the package
+  family name, the kind and the masquerade score. A file seen only in an event is never treated
+  as signed. Devices' paths come from the repository's observations and the events.
+- **Grouping** is a pure function, re-run as evidence arrives. Strong signals (score at least
+  0.7) join files: the same `UpgradeCode` or `ProductCode` or package family (1.0), the same
+  install root under `Program Files` or `%LOCALAPPDATA%\Programs` (0.9, split per product
+  inside a vendor folder), the same trusted publisher and product (0.8), and a library loaded on
+  at least 80% of a program's runs (the ratio). Weak signals (an unsigned file's company and
+  product, a shared folder) only make suggestions to confirm. Libraries loaded by programs of
+  three or more otherwise unrelated applications, framework packages and files installed under
+  two roots are **shared components**, grouped on their own so a runtime never glues
+  applications together. Files with a masquerade score of 50 or more are held for review, never
+  grouped. Applications keep their ID across runs.
+- **Edits**: merge, split (by version or folder), move, rename, confirm and remove. Each pins
+  what it places, so the heuristics never undo it, and returns a record for the audit trail.
+  Per-version views show what each version adds and removes, and the dependency check lists the
+  libraries an application's programs load that are not members.
+- **Capture.** Every capture workflow (packaging machine, running process, folder or share)
+  produces one import format, `palisade.capture.v1`. Importing one makes an application of
+  pinned members, and a rescan after patching lists changed, unchanged, missing and new files,
+  with CSV export.
+- **Storage.** `ApplicationStore`, in memory or in Postgres (`0003_application.sql`): both
+  tables are tenant-scoped with row-level security, and a file is in at most one application per
+  tenant.
+
+Nothing here allows a file: rules come from recommendations (#74) an administrator accepts
+(#75). Not here yet: the admin API, agent capture sessions and `pal capture`, signed offline
+capture files, catalogue matching (#78) and incremental regrouping.
+
 ## Allowed dependencies
 
 `palisade-core`, `palisade-fileid`, `palisade-policy`, `palisade-proto`. The rules are enforced by
-`cargo xtask check-deps`. None are used yet.
+`cargo xtask check-deps`.
 
 ## Platform support
 
