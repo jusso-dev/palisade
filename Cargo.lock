@@ -1367,9 +1367,11 @@ dependencies = [
 name = "palisade-cli"
 version = "0.1.0"
 dependencies = [
+ "base64",
  "clap",
  "libc",
  "palisade-fileid",
+ "palisade-proto",
  "rand_core",
  "ring",
  "rsa",
@@ -1377,6 +1379,7 @@ dependencies = [
  "sha1",
  "sha2",
  "yaml-rust2",
+ "zeroize",
 ]
 
 [[package]]

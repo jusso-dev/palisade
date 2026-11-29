@@ -14,11 +14,11 @@
 #              artefact set; no secrets
 #   sign       environment `release-signing` (required reviewers, `v*` tags
 #              only): signs every executable, packages each architecture's
-#              MSI from the signed executables, signs the MSIs, writes and
-#              signs SHA256SUMS
+#              MSI from the signed executables, signs the MSIs, signs the
+#              update manifests (#226, #66), writes and signs SHA256SUMS
 #   verify     per architecture, on its own runner: the MSI and every
 #              executable inside it has a valid timestamped signature;
-#              SHA256SUMS matches
+#              SHA256SUMS matches; the update manifest verifies
 #   provenance after `verify`: checks every SBOM is present and covered by
 #              the signed SHA256SUMS, then GitHub artifact attestations:
 #              SLSA build provenance for every release file, and each
@@ -300,7 +300,32 @@ jobs:
           mkdir -p target/final
           cp target/signed/Palisade-*.msi target/final/
           gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern 'palisade-*-symbols.zip' --pattern 'palisade-server-*' --pattern 'sizes-*.json' --pattern '*.cdx.json' --dir target/final
-          cargo xtask release checksums target/final
+      # The signed update manifests the agent's self-update checks (#226,
+      # #66), one per architecture: the package's length, SHA-256 and
+      # SHA-512, signed with the update-signing key in the
+      # palisade-update-v1 domain. Skipped with a warning until its public
+      # key is committed (docs/releasing.md#update-manifest), required
+      # after. The manifest version is the signing time in seconds, so a
+      # re-run publishes a newer one. Only release versions are signed:
+      # the agent never updates to a pre-release.
+      - name: Sign the update manifests
+        shell: bash
+        env:
+          VERSION: ${{ needs.check-tag.outputs.version }}
+          PALISADE_UPDATE_SIGNING_KEY: ${{ secrets.PALISADE_UPDATE_SIGNING_KEY }}
+        run: |
+          if [ ! -s packaging/sign/update-signing.pem ]; then
+            echo "::warning title=No update manifest::Commit packaging/sign/update-signing.pem and add PALISADE_UPDATE_SIGNING_KEY to the release-signing environment to sign update manifests (docs/releasing.md#update-manifest)."
+            exit 0
+          fi
+          case "$VERSION" in *-*) echo "::notice::$VERSION is a pre-release; no update manifest"; exit 0 ;; esac
+          [ -n "$PALISADE_UPDATE_SIGNING_KEY" ] || { echo "::error title=Signing not configured::Add the PALISADE_UPDATE_SIGNING_KEY secret to the release-signing environment (docs/releasing.md#update-manifest)."; exit 1; }
+          cargo run --locked -p palisade-cli -- update sign target/final --version "$VERSION" --manifest-version "$(date -u +%s)" \
+            --release-notes-url "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/tag/v$VERSION"
+          cargo run --locked -p palisade-cli -- update verify target/final/palisade-"$VERSION"-*-update.json --key packaging/sign/update-signing.pem --require-all
+      - name: Write SHA256SUMS
+        shell: bash
+        run: cargo xtask release checksums target/final
       # An Ed25519 SSH key held in the environment signs the checksum file
       # (docs/releasing.md#checksum-signing-key). The key is written to a
       # file only this job can read and removed at the end.
@@ -321,7 +346,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
         run: |
-          gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber target/final/Palisade-*.msi target/final/SHA256SUMS target/final/SHA256SUMS.sig
+          shopt -s nullglob
+          gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber target/final/Palisade-*.msi target/final/palisade-*-update.json target/final/SHA256SUMS target/final/SHA256SUMS.sig
       - name: Remove the signing material
         if: always()
         shell: pwsh
@@ -367,6 +393,20 @@ jobs:
           ssh-keygen -Y verify -f "$RUNNER_TEMP/allowed_signers" -I palisade-release -n palisade-release \
             -s target/verify/SHA256SUMS.sig < target/verify/SHA256SUMS
       - run: cargo xtask release verify-checksums target/verify
+      # This architecture's update manifest: its signature, dates and the
+      # package it names.
+      - name: Check the update manifest
+        shell: bash
+        env:
+          VERSION: ${{ needs.check-tag.outputs.version }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          manifest="target/verify/palisade-$VERSION-$ARCH-update.json"
+          if [ -s packaging/sign/update-signing.pem ] && [ "${VERSION#*-}" = "$VERSION" ]; then
+            cargo run --locked -p palisade-cli -- update verify "$manifest" --key packaging/sign/update-signing.pem --require-all
+          elif [ -e "$manifest" ]; then
+            echo "::error::$manifest exists but no update manifest was expected"; exit 1
+          fi
       - name: Keep only this architecture's package
         shell: bash
         env:

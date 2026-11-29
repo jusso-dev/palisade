@@ -169,6 +169,7 @@ Usage: pal <COMMAND>
 
 Commands:
   fileid  Inspect file identities: hashes, signatures, version information and the masquerade assessment
+  update  Sign and verify the signed update manifest of a release
   help    Print this message or the help of the given subcommand(s)
 
 Options:

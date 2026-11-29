@@ -10,7 +10,8 @@
 //!    ([`in_rollout`]), so rings widen without reshuffling.
 //! 2. **Trust.** The update root must be the one the trust set's pointer
 //!    names, and the manifest must carry its threshold of `update-signing`
-//!    signatures and be inside its validity window
+//!    signatures, be inside its validity window, and be neither older than
+//!    the last manifest accepted nor a different one at its version
 //!    ([`palisade_proto::update`]). With no pointer (no signed releases yet,
 //!    #226) nothing is ever installed.
 //! 3. **Decision.** [`decide`]: the version offered, this architecture,
@@ -22,8 +23,8 @@
 //!    above the floor unless on mains, no pending reboot, not inside
 //!    do-not-disturb.
 //! 5. **Download** ([`Downloader`]): resumable from what the staging file
-//!    already holds, never past the manifest's size, then hashed in full;
-//!    a mismatch deletes the staged file.
+//!    already holds, never past the manifest's size, then checked in full
+//!    (length, SHA-256 and SHA-512); a mismatch deletes the staged file.
 //! 6. **Install** ([`Installer`]): the platform hands the verified package
 //!    to the updater helper, which runs the MSI under the watchdog. The
 //!    staged package is re-hashed just before (T-update-04).
@@ -39,11 +40,11 @@
 
 use std::time::Duration;
 
-use palisade_proto::events::{HostId, Sha256Hex, Timestamp};
+use palisade_proto::events::{HostId, Timestamp};
 use palisade_proto::pki::{SkewTolerance, UpdateRootPointer};
 use palisade_proto::update::{
-    AgentVersion, Arch, Decision, SignedManifest, UpdateError, UpdateManifest, UpdateOffer,
-    UpdateRoot, UpdateState, decide, in_rollout,
+    Accepted, AgentVersion, Arch, Decision, PackageDigests, SignedManifest, UpdateError,
+    UpdateManifest, UpdateOffer, UpdateRoot, UpdateState, decide, in_rollout,
 };
 
 #[cfg(test)]
@@ -225,6 +226,10 @@ pub struct PlanInput<'a> {
     pub root: &'a [u8],
     /// The signed manifest the server served.
     pub manifest: &'a SignedManifest,
+    /// The last manifest this device accepted, kept with the update state.
+    /// After [`plan`] returns a manifest, store
+    /// [`SignedManifest::accepted`] for it in its place.
+    pub previous: Option<Accepted>,
     /// Whether a verified #222 downgrade token authorises a downgrade.
     pub downgrade_authorised: bool,
     /// Trusted time.
@@ -257,7 +262,7 @@ pub fn plan(
     let root = UpdateRoot::open(input.root, input.pointer).map_err(Blocked::Refused)?;
     let manifest = input
         .manifest
-        .verify(&root, input.now, SkewTolerance::DEFAULT)
+        .verify(&root, input.now, SkewTolerance::DEFAULT, input.previous)
         .map_err(Blocked::Refused)?;
     match decide(
         &manifest,
@@ -300,12 +305,12 @@ pub trait Staging {
     ///
     /// The write failed.
     fn append(&mut self, bytes: &[u8]) -> std::io::Result<()>;
-    /// The SHA-256 of what is staged.
+    /// The length, SHA-256 and SHA-512 of what is staged.
     ///
     /// # Errors
     ///
     /// The read failed.
-    fn sha256(&self) -> std::io::Result<Sha256Hex>;
+    fn digests(&self) -> std::io::Result<PackageDigests>;
     /// Deletes what is staged.
     fn clear(&mut self);
 }
@@ -313,7 +318,7 @@ pub trait Staging {
 /// How a download ended.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Downloaded {
-    /// Every byte is staged and the SHA-256 matches.
+    /// Every byte is staged and the length and both digests match.
     Verified,
     /// Interrupted; the next attempt resumes.
     Interrupted(String),
@@ -352,8 +357,8 @@ pub async fn download(
             return Downloaded::Interrupted(e.to_string());
         }
     }
-    match staging.sha256() {
-        Ok(h) if h == manifest.sha256 => Downloaded::Verified,
+    match staging.digests() {
+        Ok(d) if manifest.check_package(&d).is_ok() => Downloaded::Verified,
         Ok(_) => {
             staging.clear();
             Downloaded::Corrupt
@@ -405,8 +410,8 @@ pub fn install(
     staging: &mut impl Staging,
     installer: &mut impl Installer,
 ) -> Result<(), (UpdateState, String)> {
-    match staging.sha256() {
-        Ok(h) if h == manifest.sha256 && staging.len() == manifest.size => {}
+    match staging.digests() {
+        Ok(d) if manifest.check_package(&d).is_ok() => {}
         _ => {
             staging.clear();
             return Err((

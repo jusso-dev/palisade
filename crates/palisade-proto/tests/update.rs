@@ -8,7 +8,9 @@ use std::path::Path;
 
 use palisade_proto::events::{Sha256Hex, Timestamp};
 use palisade_proto::pki::{KeyPurpose, SignatureAlgorithm, Signer as _, SoftwareSigner};
-use palisade_proto::update::{Arch, Channel, SignedManifest, UpdateManifest, UpdateRoot};
+use palisade_proto::update::{
+    Arch, Channel, Sha512Hex, SignedManifest, UpdateManifest, UpdateRoot,
+};
 
 fn seeds() -> Vec<(&'static str, Vec<u8>)> {
     let mut signer = SoftwareSigner::new();
@@ -23,12 +25,14 @@ fn seeds() -> Vec<(&'static str, Vec<u8>)> {
         .encode()
         .unwrap();
     let manifest = UpdateManifest {
+        manifest_version: 1,
         version: "0.2.0".parse().unwrap(),
         channel: Channel::Stable,
         arch: Arch::X86_64,
         min_from_version: "0.1.0".parse().unwrap(),
         requires_reboot: false,
         sha256: Sha256Hex::from_bytes([7; 32]),
+        sha512: Sha512Hex::from_bytes([7; 64]),
         size: 1024,
         release_notes_url: None,
         issued_at: Timestamp::from_unix_micros(1_800_000_000_000_000).unwrap(),

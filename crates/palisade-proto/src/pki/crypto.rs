@@ -45,6 +45,16 @@ pub(crate) fn sha256(data: &[u8]) -> [u8; 32] {
     out
 }
 
+/// SHA-512 of `data`.
+pub(crate) fn sha512(data: &[u8]) -> [u8; 64] {
+    let digest = ring::digest::digest(&ring::digest::SHA512, data);
+    let mut out = [0u8; 64];
+    for (o, b) in out.iter_mut().zip(digest.as_ref()) {
+        *o = *b;
+    }
+    out
+}
+
 /// An HMAC-SHA-256 key. `Debug` never prints it.
 pub(crate) struct MacKey(ring::hmac::Key);
 

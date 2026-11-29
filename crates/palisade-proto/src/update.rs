@@ -27,7 +27,18 @@
 //!    and fails the manifest; unknown keys are ignored (rotation);
 //! 3. `now` is inside `[issued_at - skew, expires_at + skew]`, so old
 //!    metadata cannot be replayed forever (T-update-02) and withheld
-//!    metadata shows up as expiry (T-update-03).
+//!    metadata shows up as expiry (T-update-03);
+//! 4. `manifest_version` is not below the last one the agent accepted
+//!    ([`Accepted`]), and a manifest at the same `manifest_version` is the
+//!    same bytes: an older manifest is a rollback, a different one at an
+//!    accepted version is equivocation (T-update-02).
+//!
+//! [`SignedManifest::decode`] refuses an envelope over
+//! [`MAX_MANIFEST_BYTES`] before parsing anything, and every wire type
+//! refuses unknown and duplicate fields.
+//!
+//! A downloaded package is accepted only if its length, SHA-256 and
+//! SHA-512 are all the manifest's ([`UpdateManifest::check_package`]).
 //!
 //! What to do with an accepted manifest (downgrade, upgrade path, ring) is
 //! decided by the agent ([`decide`]).
@@ -48,7 +59,7 @@ use std::str::FromStr;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::comms::Base64;
-use crate::events::{BoundedVec, HostId, Sha256Hex, Text, Timestamp, Uuid7};
+use crate::events::{BoundedVec, Hex, HostId, Sha256Hex, Text, Timestamp, Uuid7};
 use crate::pki::key::MAX_SPKI_LEN;
 use crate::pki::{
     Domain, KeyPurpose, Kid, PublicKey, Signature, SignatureAlgorithm, Signer, SignerError,
@@ -77,6 +88,9 @@ pub const MAX_MANIFEST_SIGNATURES: usize = 8;
 pub const PACKAGE_CHUNK: usize = 4 * 1024 * 1024;
 /// The largest package accepted, in bytes (512 MiB).
 pub const MAX_PACKAGE: u64 = 512 * 1024 * 1024;
+
+/// A SHA-512 digest.
+pub type Sha512Hex = Hex<64>;
 
 /// An agent version, `major.minor.patch`. Pre-release and build labels are
 /// not accepted: an update target is a release.
@@ -301,6 +315,29 @@ fn sha256(bytes: &[u8]) -> Sha256Hex {
     Sha256Hex::from_bytes(crate::pki::crypto::sha256(bytes))
 }
 
+/// What a package is: its length and both digests.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PackageDigests {
+    /// Its length, in bytes.
+    pub size: u64,
+    /// Its SHA-256.
+    pub sha256: Sha256Hex,
+    /// Its SHA-512.
+    pub sha512: Sha512Hex,
+}
+
+impl PackageDigests {
+    /// The digests of `bytes`.
+    #[must_use]
+    pub fn of(bytes: &[u8]) -> Self {
+        Self {
+            size: u64::try_from(bytes.len()).unwrap_or(u64::MAX),
+            sha256: sha256(bytes),
+            sha512: Sha512Hex::from_bytes(crate::pki::crypto::sha512(bytes)),
+        }
+    }
+}
+
 fn alg_of(key: &PublicKey) -> SignatureAlgorithm {
     match key.key_type() {
         crate::pki::KeyType::P384 => SignatureAlgorithm::EcdsaP384Sha384,
@@ -308,10 +345,15 @@ fn alg_of(key: &PublicKey) -> SignatureAlgorithm {
     }
 }
 
-/// What a release says about itself (#66 update package manifest).
+/// What a release says about one of its packages (#66 update package
+/// manifest). A release has one per architecture.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct UpdateManifest {
+    /// Rises with every manifest published, re-signings included. An agent
+    /// never accepts a lower one than it last accepted, nor a different
+    /// manifest at the same one ([`Accepted`]).
+    pub manifest_version: u64,
     /// The version the package installs.
     pub version: AgentVersion,
     /// Its channel.
@@ -324,6 +366,8 @@ pub struct UpdateManifest {
     pub requires_reboot: bool,
     /// The package's SHA-256.
     pub sha256: Sha256Hex,
+    /// The package's SHA-512.
+    pub sha512: Sha512Hex,
     /// The package's size, in bytes, at most [`MAX_PACKAGE`].
     pub size: u64,
     /// Where the release notes are.
@@ -333,6 +377,35 @@ pub struct UpdateManifest {
     pub issued_at: Timestamp,
     /// When it stops being valid; re-signed before then while current.
     pub expires_at: Timestamp,
+}
+
+impl UpdateManifest {
+    /// Checks a package against this manifest: its length, then both
+    /// digests.
+    ///
+    /// # Errors
+    ///
+    /// [`UpdateError::PackageMismatch`] if any of them differs.
+    pub fn check_package(&self, package: &PackageDigests) -> Result<(), UpdateError> {
+        if package.size != self.size
+            || package.sha256 != self.sha256
+            || package.sha512 != self.sha512
+        {
+            return Err(UpdateError::PackageMismatch);
+        }
+        Ok(())
+    }
+}
+
+/// What the agent keeps of the last manifest it accepted, for rollback and
+/// replay protection: its `manifest_version` and the SHA-256 of its exact
+/// payload.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Accepted {
+    /// Its `manifest_version`.
+    pub manifest_version: u64,
+    /// The SHA-256 of its payload bytes.
+    pub payload_sha256: Sha256Hex,
 }
 
 /// One manifest signature.
@@ -358,6 +431,39 @@ pub struct SignedManifest {
 }
 
 impl SignedManifest {
+    /// Reads a served envelope, refusing one over [`MAX_MANIFEST_BYTES`]
+    /// before parsing anything (endless-data protection).
+    ///
+    /// # Errors
+    ///
+    /// [`UpdateError::Malformed`] if it is too large or does not parse
+    /// strictly.
+    pub fn decode(bytes: &[u8]) -> Result<Self, UpdateError> {
+        if bytes.len() > MAX_MANIFEST_BYTES {
+            return Err(UpdateError::Malformed);
+        }
+        serde_json::from_slice(bytes).map_err(|_| UpdateError::Malformed)
+    }
+
+    /// The envelope as published.
+    ///
+    /// # Errors
+    ///
+    /// [`UpdateError::Malformed`] if it does not encode.
+    pub fn encode(&self) -> Result<Vec<u8>, UpdateError> {
+        serde_json::to_vec(self).map_err(|_| UpdateError::Malformed)
+    }
+
+    /// What to remember once `manifest`, verified from this envelope, is
+    /// acted on.
+    #[must_use]
+    pub fn accepted(&self, manifest: &UpdateManifest) -> Accepted {
+        Accepted {
+            manifest_version: manifest.manifest_version,
+            payload_sha256: sha256(self.payload.as_bytes()),
+        }
+    }
+
     /// Signs `manifest` with each of `kids` (release tooling; #226).
     ///
     /// # Errors
@@ -387,19 +493,23 @@ impl SignedManifest {
         })
     }
 
-    /// Verifies the signatures against `root`, then parses the payload and
-    /// checks its validity window at trusted time `now`.
+    /// Verifies the signatures against `root`, then parses the payload,
+    /// checks its validity window at trusted time `now`, and checks it
+    /// against `previous`, the last manifest accepted, if any.
     ///
     /// # Errors
     ///
     /// [`UpdateError`]: a bad or mislabelled signature from a listed key,
-    /// too few valid signatures, a malformed payload, or a manifest
-    /// outside its window.
+    /// too few valid signatures, a malformed payload, a manifest outside
+    /// its window, an older manifest than `previous`
+    /// ([`UpdateError::Rollback`]), or a different manifest at its
+    /// version ([`UpdateError::Equivocation`]).
     pub fn verify(
         &self,
         root: &UpdateRoot,
         now: Timestamp,
         skew: SkewTolerance,
+        previous: Option<Accepted>,
     ) -> Result<UpdateManifest, UpdateError> {
         let payload = self.payload.as_bytes();
         let mut valid: Vec<Kid> = Vec::new();
@@ -438,6 +548,17 @@ impl SignedManifest {
         }
         if now.unix_micros() > manifest.expires_at.unix_micros().saturating_add(skew) {
             return Err(UpdateError::Expired);
+        }
+        if let Some(previous) = previous {
+            let current = self.accepted(&manifest);
+            if current.manifest_version < previous.manifest_version {
+                return Err(UpdateError::Rollback);
+            }
+            if current.manifest_version == previous.manifest_version
+                && current.payload_sha256 != previous.payload_sha256
+            {
+                return Err(UpdateError::Equivocation);
+            }
         }
         Ok(manifest)
     }
@@ -570,6 +691,12 @@ pub enum UpdateError {
     Downgrade,
     /// The running version is older than the manifest's `min_from_version`.
     UpgradePath,
+    /// The manifest is older than the last one accepted.
+    Rollback,
+    /// A different manifest was accepted at the same `manifest_version`.
+    Equivocation,
+    /// A package's length or a digest is not the manifest's.
+    PackageMismatch,
     /// Signing failed.
     Sign(SignerError),
 }
@@ -589,6 +716,9 @@ impl fmt::Display for UpdateError {
             Self::WrongArch => "the package is for another architecture",
             Self::Downgrade => "a downgrade needs an authorised downgrade token",
             Self::UpgradePath => "this version cannot upgrade to it directly",
+            Self::Rollback => "the manifest is older than the last one accepted",
+            Self::Equivocation => "a different manifest was accepted at the same manifest version",
+            Self::PackageMismatch => "the package's length or digest does not match the manifest",
             Self::Sign(_) => "the manifest could not be signed",
         })
     }

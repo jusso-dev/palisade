@@ -19,11 +19,6 @@ fn v(s: &str) -> AgentVersion {
     s.parse().unwrap()
 }
 
-fn sha(b: &[u8]) -> Sha256Hex {
-    use sha2::Digest as _;
-    Sha256Hex::from_bytes(sha2::Sha256::digest(b).into())
-}
-
 struct Fixture {
     signer: SoftwareSigner,
     kid: Kid,
@@ -51,14 +46,17 @@ fn fixture() -> Fixture {
 }
 
 fn manifest(f: &Fixture, version: &str) -> UpdateManifest {
+    let d = PackageDigests::of(&f.package);
     UpdateManifest {
+        manifest_version: 1,
         version: v(version),
         channel: Channel::Stable,
         arch: Arch::X86_64,
         min_from_version: v("0.1.0"),
         requires_reboot: false,
-        sha256: sha(&f.package),
-        size: f.package.len() as u64,
+        sha256: d.sha256,
+        sha512: d.sha512,
+        size: d.size,
         release_notes_url: None,
         issued_at: ts(0),
         expires_at: ts(86_400),
@@ -122,6 +120,7 @@ fn run_plan(
             pointer,
             root: &f.root,
             manifest: signed,
+            previous: None,
             downgrade_authorised: false,
             now: ts(60),
         },
@@ -337,8 +336,8 @@ impl Staging for MemStaging {
         self.bytes.extend_from_slice(b);
         Ok(())
     }
-    fn sha256(&self) -> std::io::Result<Sha256Hex> {
-        Ok(sha(&self.bytes))
+    fn digests(&self) -> std::io::Result<PackageDigests> {
+        Ok(PackageDigests::of(&self.bytes))
     }
     fn clear(&mut self) {
         self.bytes.clear();
@@ -584,6 +583,7 @@ fn a_canary_ring_of_ten_promotes_and_a_broken_build_rolls_back_everywhere() {
                 pointer: Some(f.pointer),
                 root: &f.root,
                 manifest: &signed,
+                previous: None,
                 downgrade_authorised: false,
                 now: ts(60),
             };
@@ -616,4 +616,53 @@ fn a_canary_ring_of_ten_promotes_and_a_broken_build_rolls_back_everywhere() {
         }
         assert_eq!(rolled, if broken { 10 } else { 0 });
     }
+}
+
+#[test]
+fn plans_refuse_a_replayed_older_or_different_manifest() {
+    let f = fixture();
+    let first = manifest(&f, "0.2.0");
+    let signed = SignedManifest::sign(&first, &f.signer, &[f.kid]).unwrap();
+    let input = |manifest: &SignedManifest, previous| {
+        plan(
+            &auto(),
+            &state(),
+            &PlanInput {
+                offer: &offer("0.2.0", 100),
+                requested: false,
+                device: device(1),
+                running: v("0.1.0"),
+                arch: Some(Arch::X86_64),
+                pointer: Some(f.pointer),
+                root: &f.root,
+                manifest,
+                previous,
+                downgrade_authorised: false,
+                now: ts(60),
+            },
+        )
+    };
+    let m = input(&signed, None).unwrap().unwrap();
+    let accepted = signed.accepted(&m);
+    // The same manifest again goes ahead (a retry).
+    assert!(input(&signed, Some(accepted)).unwrap().is_some());
+    // A re-signed manifest with a higher version goes ahead.
+    let mut later = first.clone();
+    later.manifest_version = 2;
+    let later = SignedManifest::sign(&later, &f.signer, &[f.kid]).unwrap();
+    let m2 = input(&later, Some(accepted)).unwrap().unwrap();
+    let accepted2 = later.accepted(&m2);
+    // The first one replayed after it is a rollback.
+    assert_eq!(
+        input(&signed, Some(accepted2)),
+        Err(Blocked::Refused(UpdateError::Rollback))
+    );
+    // A different manifest reusing an accepted version is refused.
+    let mut other = first;
+    other.requires_reboot = true;
+    let other = SignedManifest::sign(&other, &f.signer, &[f.kid]).unwrap();
+    assert_eq!(
+        input(&other, Some(accepted)),
+        Err(Blocked::Refused(UpdateError::Equivocation))
+    );
 }
