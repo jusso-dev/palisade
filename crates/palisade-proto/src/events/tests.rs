@@ -358,11 +358,11 @@ fn versions_are_checked_before_fields() {
         Err(LoadError::UnsupportedSchemaVersion(_))
     ));
     assert!(matches!(
-        read("1.5.0"),
+        read("1.6.0"),
         Err(LoadError::NewerMinorVersion(_))
     ));
     for older_or_same in [
-        "1.0.0", "1.0.1", "1.1.0", "1.1.7", "1.2.0", "1.3.0", "1.4.0",
+        "1.0.0", "1.0.1", "1.1.0", "1.1.7", "1.2.0", "1.3.0", "1.4.0", "1.5.0",
     ] {
         assert!(
             matches!(read(older_or_same), Err(LoadError::Json(_))),
@@ -787,7 +787,7 @@ fn policy_kid_needs_a_1_3_label() {
         .map(|(p, _)| *p)
         .collect();
     assert_eq!(added, ["/policy/kid"]);
-    assert!(EventType::ALL.iter().all(|t| t.since() < V1_3));
+    assert!(EventType::ALL.iter().all(|t| t.since() != V1_3));
     let mut event = Event::from_json(
         &with(serde_json::json!({
             "schema_version": "1.3.0",
@@ -917,6 +917,16 @@ fn every_added_pointer_raises_the_minimum_version() {
         let keys: Vec<&str> = pointer.trim_start_matches('/').split('/').collect();
         let mut value = with(serde_json::json!({ "schema_version": "1.1.0" }));
         let leaf = match keys.as_slice() {
+            ["learning"] => {
+                value["learning"] = serde_json::json!({
+                    "status": "not_learned",
+                    "reason": "denied_location",
+                    "location": "denied_user_profile",
+                    "count": 1,
+                    "first_seen": "2026-11-24T03:15:22.123456Z"
+                });
+                "learning"
+            }
             ["aggregate"] => {
                 value["aggregate"] = serde_json::json!({
                     "kind": "repeat",
@@ -980,7 +990,7 @@ fn the_pipeline_counts_need_a_1_4_label() {
         .map(|(p, _)| *p)
         .collect();
     assert_eq!(added, ["/aggregate", "/agent/losses"]);
-    assert!(EventType::ALL.iter().all(|t| t.since() < V1_4));
+    assert!(EventType::ALL.iter().all(|t| t.since() != V1_4));
     let mut summary = Event::from_json(
         &with(serde_json::json!({
             "schema_version": "1.4.0",
@@ -1072,4 +1082,71 @@ fn pipeline_counts_reject_bad_values() {
     ] {
         assert!(aggregate(bad.clone()).is_err(), "{bad}");
     }
+}
+
+#[test]
+fn learning_needs_a_1_5_label() {
+    // #70: the `learning` field set and `learning.item` are the 1.5
+    // additions.
+    let added: Vec<&str> = ADDED
+        .iter()
+        .filter(|(_, v)| *v == V1_5)
+        .map(|(p, _)| *p)
+        .collect();
+    assert_eq!(added, ["/learning"]);
+    let types: Vec<EventType> = EventType::ALL
+        .iter()
+        .copied()
+        .filter(|t| t.since() == V1_5)
+        .collect();
+    assert_eq!(types, [EventType::LearningItem]);
+    assert_eq!(
+        EventType::LearningItem.required(),
+        &[FieldSet::File, FieldSet::Learning]
+    );
+    let item = |version: &str, learning: serde_json::Value| {
+        Event::from_json(
+            &with(serde_json::json!({
+                "schema_version": version,
+                "event_type": "learning.item",
+                "category": "policy",
+                "action": "learn",
+                "outcome": "info",
+                "file": { "path": "C:\\Users\\u\\Downloads\\tool.exe" },
+                "learning": learning,
+            }))
+            .to_string(),
+        )
+    };
+    let good = serde_json::json!({
+        "status": "not_learned", "reason": "denied_location",
+        "location": "denied_user_profile", "ancestry": ["C:\\Windows\\explorer.exe"],
+        "count": 3, "first_seen": "2026-11-24T03:15:22.123456Z", "window_revision": 7,
+    });
+    let event = item("1.5.0", good.clone()).unwrap();
+    assert_eq!(event.validate(), Ok(()));
+    assert_eq!(event.min_version(), V1_5);
+    let mut old = event.clone();
+    old.schema_version = V1_4;
+    assert!(old.validate().is_err(), "a 1.4 label cannot carry it");
+    // Round trip through the canonical form.
+    let again = Event::from_json(&event.to_canonical_json().unwrap()).unwrap();
+    assert_eq!(again, event);
+    // Bad values are refused.
+    for (field, value) in [
+        ("count", serde_json::json!(0)),
+        ("status", serde_json::json!("maybe")),
+        ("location", serde_json::json!("Not A Token")),
+        ("extra", serde_json::json!(1)),
+    ] {
+        let mut bad = good.clone();
+        bad[field] = value;
+        assert!(item("1.5.0", bad).is_err(), "{field}");
+    }
+    let mut missing = event.clone();
+    missing.learning = None;
+    assert!(
+        missing.validate().is_err(),
+        "learning.item requires learning"
+    );
 }

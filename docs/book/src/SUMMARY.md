@@ -78,6 +78,7 @@
     - [Hashes](reference/generated/events/hashes.md)
     - [Host](reference/generated/events/host.md)
     - [Identity](reference/generated/events/identity.md)
+    - [Learning](reference/generated/events/learning.md)
     - [Loss](reference/generated/events/loss.md)
     - [Native](reference/generated/events/native.md)
     - [Network](reference/generated/events/network.md)

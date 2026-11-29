@@ -1216,3 +1216,61 @@ pub struct Fim {
     )]
     pub watch: Option<Name>,
 }
+
+// ---------------------------------------------------------------------------
+// Learning (1.5)
+// ---------------------------------------------------------------------------
+
+/// What happened to a learning candidate (#70).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum LearningStatus {
+    /// Learned: it will be offered as a rule.
+    Learned,
+    /// Not learned: it waits in the not-learned queue for a decision.
+    NotLearned,
+}
+
+/// A learning candidate the agent saw while learning (#70): learned, or
+/// put in the not-learned queue. The file is [`super::Event::file`], the
+/// process that ran or loaded it [`super::Event::process`] and the user
+/// [`super::Event::user`]. Since 1.5.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Learning {
+    /// Learned or not.
+    pub status: LearningStatus,
+    /// How it may be allowed when learned: `path_publisher_or_hash` or
+    /// `hash_or_publisher`.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    pub learn_as: Option<Token>,
+    /// Why it was not learned: `denied_location`, `unknown_location`,
+    /// `no_identity` or `over_limit`.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    pub reason: Option<Token>,
+    /// Where it was, for learning: `protected`, `protected_writable`,
+    /// `per_user_programs`, `other`, `denied_*` or `unknown`.
+    pub location: Token,
+    /// The image paths of the processes above it, nearest first, at most 8.
+    #[serde(default, skip_serializing_if = "BoundedVec::is_empty")]
+    pub ancestry: BoundedVec<LongText, 8>,
+    /// How many times it was seen in this window, at least 1.
+    pub count: core::num::NonZeroU64,
+    /// When it was first seen in this window.
+    pub first_seen: super::Timestamp,
+    /// The policy revision whose learning window it was seen in.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    pub window_revision: Option<u64>,
+}

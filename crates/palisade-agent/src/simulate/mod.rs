@@ -168,6 +168,7 @@ impl Producer {
             probe: None,
             fim: None,
             aggregate: None,
+            learning: None,
         };
         Ok(event)
     }
