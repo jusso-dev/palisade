@@ -36,7 +36,13 @@ pub enum Command {
     /// directory (one JSON object per line with --json).
     Inspect {
         /// A file or a directory.
-        path: PathBuf,
+        #[arg(required_unless_present = "paths_from")]
+        path: Option<PathBuf>,
+        /// Inspect every file listed in this text file instead, one path per
+        /// line (blank lines are skipped). Output is one record per line, as
+        /// for a directory; trust anchors and catalogs are loaded once.
+        #[arg(long, value_name = "LIST", conflicts_with_all = ["path", "recursive"])]
+        paths_from: Option<PathBuf>,
         /// The tiers to compute: all, t0..t5, or a list such as t0,t2.
         #[arg(long, default_value = "all", value_parser = parse_tiers)]
         tiers: Tiers,
@@ -216,13 +222,14 @@ pub fn run(command: Command) -> ExitCode {
     let result = match command {
         Command::Inspect {
             path,
+            paths_from,
             tiers,
             recursive,
             include_ads,
             format,
             trust,
         } => inspect(
-            &path,
+            &Target::of(path, paths_from),
             tiers,
             Walk {
                 recursive,
@@ -512,21 +519,71 @@ struct Walk {
     include_ads: bool,
 }
 
+/// What `inspect` reads: one path (a file or a directory), or a list file.
+enum Target {
+    Path(PathBuf),
+    List(PathBuf),
+}
+
+impl Target {
+    /// clap guarantees exactly one of the two.
+    fn of(path: Option<PathBuf>, list: Option<PathBuf>) -> Self {
+        match (path, list) {
+            (_, Some(list)) => Self::List(list),
+            (Some(path), None) => Self::Path(path),
+            (None, None) => Self::Path(PathBuf::new()),
+        }
+    }
+}
+
+/// The paths in a `--paths-from` list: one per line, `\r` and surrounding
+/// blanks trimmed, blank lines skipped.
+fn read_list(list: &Path) -> Result<Vec<PathBuf>, Failure> {
+    let text = fs::read_to_string(list)
+        .map_err(|e| Failure::Usage(format!("cannot read {}: {e}", list.display())))?;
+    Ok(text
+        .lines()
+        .map(|l| l.trim_start_matches('\u{feff}').trim())
+        .filter(|l| !l.is_empty())
+        .map(PathBuf::from)
+        .collect())
+}
+
 fn inspect(
-    path: &Path,
+    target: &Target,
     mut tiers: Tiers,
     walk_opts: Walk,
     format: Format,
     args: &TrustArgs,
 ) -> Result<ExitCode, Failure> {
+    // A list is read before any trust is loaded, so a bad list fails fast.
+    let listed = match target {
+        Target::List(list) => Some(read_list(list)?),
+        Target::Path(_) => None,
+    };
     let trust = Trust::load(args)?;
     let ctx = trust.context();
-    let meta = fs::metadata(path)
-        .map_err(|e| Failure::Runtime(format!("cannot read {}: {e}", path.display())))?;
     if walk_opts.include_ads {
         // The context tier lists the streams.
         tiers.insert(Tier::Context);
     }
+    let path = match (target, listed) {
+        (_, Some(files)) => {
+            let files = files.into_iter().map(|f| {
+                if fs::metadata(&f).is_ok_and(|m| m.is_file()) {
+                    Ok(f)
+                } else {
+                    let e = io::Error::other("not a readable file");
+                    Err((f, e))
+                }
+            });
+            return Ok(inspect_many(files, tiers, walk_opts, format, &ctx));
+        }
+        (Target::Path(path), None) => path,
+        (Target::List(_), None) => return Err(Failure::Usage("no list was read".to_owned())),
+    };
+    let meta = fs::metadata(path)
+        .map_err(|e| Failure::Runtime(format!("cannot read {}: {e}", path.display())))?;
     if !meta.is_dir() {
         let id = identify(path, tiers, &ctx)
             .map_err(|e| Failure::Runtime(format!("{}: {e}", path.display())))?;
@@ -543,15 +600,33 @@ fn inspect(
             ExitCode::SUCCESS
         });
     }
+    Ok(inspect_many(
+        walk(path, walk_opts.recursive).into_iter(),
+        tiers,
+        walk_opts,
+        format,
+        &ctx,
+    ))
+}
+
+/// Identifies each file, printing one record per line, and failure records
+/// for the files that could not be read.
+fn inspect_many(
+    files: impl Iterator<Item = Result<PathBuf, (PathBuf, io::Error)>>,
+    tiers: Tiers,
+    walk_opts: Walk,
+    format: Format,
+    ctx: &IdentityContext<'_>,
+) -> ExitCode {
     let mut failed = false;
-    for file in walk(path, walk_opts.recursive) {
+    for file in files {
         match file {
-            Ok(file) => match identify(&file, tiers, &ctx) {
+            Ok(file) => match identify(&file, tiers, ctx) {
                 Ok(id) => {
                     failed |= !id.errors.is_empty();
                     print(&render(&to_value(&id), format, true));
                     if walk_opts.include_ads {
-                        failed |= inspect_streams(&file, &id, tiers, &ctx, format);
+                        failed |= inspect_streams(&file, &id, tiers, ctx, format);
                     }
                 }
                 Err(e) => {
@@ -565,11 +640,11 @@ fn inspect(
             }
         }
     }
-    Ok(if failed {
+    if failed {
         ExitCode::FAILURE
     } else {
         ExitCode::SUCCESS
-    })
+    }
 }
 
 /// Identifies each alternate data stream of `host` that is not a

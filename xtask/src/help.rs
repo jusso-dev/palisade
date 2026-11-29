@@ -71,8 +71,8 @@ mod tests {
     #[test]
     fn every_command_help_is_snapshotted() {
         let paths = command_paths();
-        // The top level, 30 commands and 17 sub-commands.
-        assert_eq!(paths.len(), 48, "{paths:?}");
+        // The top level, 31 commands and 17 sub-commands.
+        assert_eq!(paths.len(), 49, "{paths:?}");
         for path in paths {
             let name = if path.is_empty() {
                 "help".to_owned()
@@ -130,6 +130,7 @@ mod tests {
                 "target/vm-results/hosted",
             ],
             &["e2e"],
+            &["gen-fileid-fixtures", "--require-osquery"],
         ] {
             assert!(parse(words).is_ok(), "{words:?}");
         }

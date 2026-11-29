@@ -11,7 +11,8 @@ and administration commands are tracked in
 ## Commands
 
 ```text
-pal fileid inspect <path|dir> [--tiers all|t0..t5] [--json|--yaml|--table] [--recursive]
+pal fileid inspect <path|dir> | --paths-from <list>
+                              [--tiers all|t0..t5] [--json|--yaml|--table] [--recursive]
                               [--anchor <cert>]... [--well-known-root ID=HASH]... [--catroot <dir>]
 pal fileid hash    <path> --alg sha256,authenticode-sha256,page-sha256,... [--json]
 pal fileid certs   <path|dir|catalog> [--which all|leaf|root | --leaf | --root] --out <dir> [--pem]
@@ -51,6 +52,11 @@ an expired manifest, or a package whose length, SHA-256 or SHA-512 differs.
   to one. `--catroot` loads every `*.cat` under a directory (such as the OS
   catalog root) and looks files up in it. Revocation is not fetched
   (offline).
+- `inspect --paths-from <list>` inspects every file named in a text file,
+  one path per line, loading the trust anchors and catalogs once; output is
+  one record per line, with a failure record for a path that is not a
+  readable file. `cargo xtask gen-fileid-fixtures` uses it for the OS-file
+  corpus (#331).
 - `inspect --include-ads` also identifies each alternate data stream that
   is not a well-known benign one, as its own record (`file:stream`). The
   streams are listed from the Windows file system; where they cannot be,

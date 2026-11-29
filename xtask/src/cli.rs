@@ -147,6 +147,45 @@ pub enum Command {
     /// The Windows integration test harness (#26, docs/testing.md#windows-integration-harness)
     #[command(subcommand)]
     Vm(VmCommand),
+    /// Check palisade-fileid against the OS's own tooling and osquery over 500+ OS files, and
+    /// write the summary (#331); Windows only
+    GenFileidFixtures(GenFileidFixturesArgs),
+}
+
+/// `gen-fileid-fixtures` options.
+#[derive(Debug, Args)]
+pub struct GenFileidFixturesArgs {
+    /// The pal.exe to check (default: target/release/pal.exe)
+    #[arg(
+        long,
+        value_name = "path",
+        env = "PALISADE_PAL",
+        hide_env_values = true
+    )]
+    pub pal: Option<PathBuf>,
+    /// Where to write summary.md, summary.json and the raw answers
+    #[arg(
+        long,
+        value_name = "dir",
+        env = "PALISADE_CORPUS_OUT",
+        hide_env_values = true,
+        default_value = "target/os-corpus"
+    )]
+    pub out: PathBuf,
+    /// osqueryi.exe, the test-only third source (never shipped with the agent, #370)
+    #[arg(
+        long,
+        value_name = "path",
+        env = "PALISADE_OSQUERY",
+        hide_env_values = true
+    )]
+    pub osquery: Option<PathBuf>,
+    /// Fail when osquery is not given
+    #[arg(long)]
+    pub require_osquery: bool,
+    /// Also write the summary to testdata/os-corpus/windows-<arch>.json
+    #[arg(long)]
+    pub update: bool,
 }
 
 /// `vm` sub-commands.

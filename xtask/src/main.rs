@@ -26,6 +26,7 @@ mod help;
 mod hooks;
 mod junit;
 mod manifests;
+mod os_corpus;
 mod release;
 mod report;
 mod sbom;
@@ -102,6 +103,7 @@ fn main() -> ExitCode {
         C::Golden { update } => golden(update),
         C::Fuzz(args) => run_fuzz(&args.to_words()),
         C::Vm(command) => run_vm(command),
+        C::GenFileidFixtures(args) => gen_fileid_fixtures(&args),
         C::E2e => match e2e::run(&workspace_root()) {
             Ok(summary) => {
                 println!("{summary}");
@@ -376,6 +378,50 @@ fn run_sign(args: Result<release::sign::Args, String>) -> ExitCode {
         Err(error) => {
             println!("::error title=sign::{}", fuzz::escape_data(&error));
             eprintln!("sign: error: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// `cargo xtask gen-fileid-fixtures`: see `src/os_corpus/mod.rs`.
+fn gen_fileid_fixtures(args: &cli::GenFileidFixturesArgs) -> ExitCode {
+    let root = workspace_root();
+    let opts = os_corpus::Options {
+        pal: args.pal.clone(),
+        out: args.out.clone(),
+        osquery: args.osquery.clone(),
+        require_osquery: args.require_osquery,
+    };
+    match os_corpus::run(&root, &opts) {
+        Ok(outcome) => {
+            println!("{}", outcome.report);
+            let _ = write_step_summary(&outcome.report);
+            println!(
+                "summary.json:\n{}",
+                serde_json::to_string_pretty(&outcome.summary).unwrap_or_default()
+            );
+            if args.update {
+                let path = os_corpus::fixture_path(&root);
+                let text = format!(
+                    "{}\n",
+                    serde_json::to_string_pretty(&outcome.summary).unwrap_or_default()
+                );
+                if let Err(e) = std::fs::write(&path, text) {
+                    eprintln!("gen-fileid-fixtures: cannot write {}: {e}", path.display());
+                    return ExitCode::FAILURE;
+                }
+            }
+            if outcome.failures.is_empty() {
+                ExitCode::SUCCESS
+            } else {
+                for f in &outcome.failures {
+                    eprintln!("gen-fileid-fixtures: {f}");
+                }
+                ExitCode::FAILURE
+            }
+        }
+        Err(error) => {
+            eprintln!("gen-fileid-fixtures: error: {error}");
             ExitCode::FAILURE
         }
     }
