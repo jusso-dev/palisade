@@ -122,7 +122,7 @@ Still to come, tracked on #59: identity resolution and audit evaluation of each 
 
 ## Event-log ingestion (#58)
 
-`eventlog` turns the OS code integrity, legacy rule-collection and PowerShell logs into canonical events. Every step that reads record text is portable and fuzzed (target `eventlog_records`):
+`eventlog` turns the OS code integrity, legacy rule-collection and PowerShell logs into canonical events. Every step that reads record text is portable and fuzzed (target `eventlog_records`). `decode`, `correlate`, `os_ids` and the channel table live in `palisade_proto::eventlog` and are re-exported here, so the server's EVTX import (#73) runs the same decoders:
 
 - `eventlog::decode` reads rendered event XML (`EvtRenderEventXml`) with the bounded XML reader from `palisade_fileid::package::xml`, which refuses DTDs, undefined entities and oversized input. It produces a `palisade_proto::mapping::Record`, with field names normalised to the mapping files' form (`SHA256 Flat Hash` becomes `SHA256FlatHash`). A record without a parseable event ID or time, or with a repeated field, is an error.
 - `eventlog::correlate` holds each 3076/3077 (and each script host's 8028/8029) until its `TotalSignatureCount` signature records (3089, 8038) with the same activity ID arrive, or for 2 s. It then releases the group, marked incomplete if signatures are missing. Before correlation, a token bucket (2,000 records/s) bounds audit storms. Every drop is counted: rate-limited records, orphan and excess signatures, and groups evicted early.

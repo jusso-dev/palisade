@@ -149,6 +149,10 @@ const UPDATE_SEEDS: Seed = Seed {
     test: "update",
     name: "write_update_fuzz_seeds",
 };
+const EVTX_SEEDS: Seed = Seed {
+    test: "evtx",
+    name: "write_evtx_fuzz_seeds",
+};
 const UNLOCK_SEEDS: Seed = Seed {
     test: "unlock",
     name: "write_unlock_fuzz_seeds",
@@ -344,6 +348,11 @@ pub const PROJECTS: &[Project] = &[
                 name: "unlock_token_decode",
                 dict: None,
                 seeds: &[UNLOCK_SEEDS],
+            },
+            Target {
+                name: "evtx_file",
+                dict: None,
+                seeds: &[EVTX_SEEDS],
             },
         ],
     },

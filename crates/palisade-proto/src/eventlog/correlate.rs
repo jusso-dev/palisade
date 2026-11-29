@@ -27,8 +27,8 @@
 
 use std::collections::{BTreeMap, VecDeque};
 
-use palisade_proto::events::{Guid, MAX_SIGNERS};
-use palisade_proto::mapping::Record;
+use crate::events::{Guid, MAX_SIGNERS};
+use crate::mapping::Record;
 
 /// How long a decision waits for its signature records, in microseconds.
 pub const DEFAULT_WAIT: u64 = 2_000_000;
@@ -353,9 +353,11 @@ impl RateLimiter {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::indexing_slicing)]
+
     use std::collections::BTreeMap;
 
-    use palisade_proto::events::Timestamp;
+    use crate::events::Timestamp;
 
     use super::*;
 

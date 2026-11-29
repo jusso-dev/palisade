@@ -3,7 +3,7 @@
 //! The event-log subscription (Windows only) renders each record as XML
 //! (`EvtRender` with `EvtRenderEventXml`) and hands over the text. This
 //! module turns it into a [`Record`], the input of the data-driven mapping
-//! in `palisade_proto::mapping`. It has no `unsafe` code and no OS calls,
+//! in `crate::mapping`. It has no `unsafe` code and no OS calls,
 //! so it runs, is tested and is fuzzed on every OS.
 //!
 //! The XML is parsed by the bounded, namespace-aware reader in
@@ -36,9 +36,9 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
+use crate::events::{Guid, Timestamp};
+use crate::mapping::{MAX_RECORD_FIELDS, Record};
 use palisade_fileid::package::xml::{self, Element, XmlError};
-use palisade_proto::events::{Guid, Timestamp};
-use palisade_proto::mapping::{MAX_RECORD_FIELDS, Record};
 
 /// The largest rendered record accepted: 1 MiB. Event-log records are at
 /// most 64 KiB of user data; the rendered XML is larger, but not by this
@@ -212,11 +212,13 @@ pub fn decode(text: &[u8]) -> Result<Decoded, DecodeError> {
 }
 
 #[cfg(test)]
-pub(crate) mod tests {
+mod tests {
+    #![allow(clippy::indexing_slicing)]
+
     use super::*;
 
     /// A rendered code integrity record.
-    pub(crate) fn ci_xml(event_id: u32, activity: &str, data: &[(&str, &str)]) -> String {
+    fn ci_xml(event_id: u32, activity: &str, data: &[(&str, &str)]) -> String {
         let data: String = data
             .iter()
             .map(|(k, v)| format!("<Data Name=\"{k}\">{v}</Data>"))
