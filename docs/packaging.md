@@ -217,9 +217,12 @@ msiexec /x Palisade-0.1.0-x64.msi /qn UNLOCK_TOKEN=ABCDE-FGHJK-...
 msiexec /i Palisade-0.1.1-x64.msi /qn UNLOCK_TOKEN=ABCDE-FGHJK-...
 ```
 
-Before the services are stopped, a deferred custom action runs the installed agent as SYSTEM, with
-its target hidden from the log: `palisade-agent --unlock-uninstall=<token>` for removal, and
-`--unlock-stop=<token>` for an upgrade or repair. The agent:
+Before the services are stopped, a custom action runs the installed agent with its target hidden
+from the log: `palisade-agent --unlock-uninstall=<token>` for removal, deferred, as SYSTEM, and
+`--unlock-stop=<token>` for an upgrade or repair. The upgrade's action is immediate and runs before
+`InstallInitialize`, as the administrator running the installer, so run an upgrade from an elevated
+prompt: the old version is removed right after `InstallInitialize`, and Windows Installer fails an
+upgrade whose install script has anything before that removal (error 2613). The agent:
 
 1. verifies the token offline against the device's trust set: the signature by an `unlock-token`
    key, the device and tenant, the operation, and the validity window, whose end must also be after
@@ -333,7 +336,8 @@ enrolment and the event pipeline.
 | Package install, upgrade, repair, removal, service, ACLs, token hand-over | CI `package` job, Windows x64 (`windows-latest`, a Server edition with a desktop) and Windows 11 ARM64 (`windows-11-arm`), natively |
 | Notifier autostart left out on Server Core | Package table check in `xtask` tests; the smoke test follows the runner's installation type, which on the hosted runners is never Server Core |
 | Profile detection, device class, seal and clone states | Unit tests on the mock registry, on every OS |
-| Server Core, domain controller, session host, multi-session client, sysprep and clones on real machines | Not yet: the VM harness (#26). Until then they are verified only by the unit tests above |
+| Install, enrolment with a server, check-in, upgrade keeping the identity, service and program-folder protection, removal | CI `package` job, after the smoke test: `cargo xtask vm hosted` ([testing.md](testing.md#windows-integration-harness)) |
+| Server Core, domain controller, session host, multi-session client, sysprep and clones on real machines | Not yet: listed as local-only scenarios of the VM harness (#26). Until then they are verified only by the unit tests above |
 
 ## Tests in CI
 
@@ -346,7 +350,8 @@ the runner, which:
   custom actions set properties, stop with an error, run `sc.exe` on the two services, or hand
   the token to the agent (deferred, as SYSTEM, hidden target), that the unelevated
   user-interface sequence never reads the settings key or defaults `MODE`, and that the old
-  version is removed inside the install transaction;
+  version is removed inside the install transaction with nothing writing the install script
+  before it (error 2613; `cargo xtask dist` checks the sources for this too);
 - refuses an unknown `MODE` and a plain-HTTP `SERVER_URL`;
 - installs silently with every property set, then checks the service (state, start type,
   no delayed start, account, command line, recovery after 1, 5 and 30 seconds and on non-crash
@@ -362,7 +367,8 @@ the runner, which:
 - uninstalls and checks the service, files, settings and autostart entry are gone;
 - plants a data folder with a permissive, non-inheriting ACL, as a standard user could, then
   installs offline with `SKIP_ENROLL`, `NO_TRAY`, `ADD_TO_PATH` and `MODE=enforce` and checks the
-  planted folder's ACL was replaced; upgrades it; repairs it with the basic user interface and
+  planted folder's ACL was replaced; upgrades it with an `UNLOCK_TOKEN` (not enrolled, so the
+  agent allows it; the token must stay out of the log); repairs it with the basic user interface and
   checks the settings and `MODE` are kept; damages the stored `MODE` and checks it can still be
   removed. Windows Installer runs the user-interface sequence only with reduced or full UI, which
   need a person, so that sequence is checked through the package tables above;

@@ -155,6 +155,118 @@ and control panel item enforcement (#98, M2).
 `clippy.toml` allows `unwrap` and `expect` inside `#[test]` functions. Helpers outside them need
 `#![allow(clippy::unwrap_used)]` at the top of the test file, with a comment that says why.
 
+## Windows integration harness
+
+`cargo xtask vm` is the Windows integration test harness (#26). This first part runs on what
+GitHub-hosted Windows runners offer. They are disposable VMs themselves, so the harness installs
+Palisade straight onto the runner with no nested hypervisor. The CI `package` job runs it on
+`windows-latest` (x64) and `windows-11-arm` (ARM64), after the package smoke test.
+
+```sh
+cargo xtask vm scenarios          # every scenario, and which need a real VM
+cargo xtask vm hosted --current target/dist/current --next target/dist/next --disposable
+```
+
+`vm hosted` installs a service and changes HKLM, so it refuses to run unless it is given
+`--disposable` or `CI=true` is set. Only run it on a throwaway machine. It builds and starts
+`palisade-server dev-server` on free loopback ports, then runs these scenarios in order:
+
+| Scenario | Checks |
+|---|---|
+| `install` | The package installs silently (`NO_TRAY=1 MODE=audit`), and the service is running |
+| `enrol` | Pointed at the dev server, the service enrols: the server logs `enrol.succeeded`, and `%ProgramData%\Palisade\data\identity.bin` exists |
+| `check-in` | The server logs an `agent.checkin` from the service |
+| `policy-delivery` | Skipped for now: the dev server cannot publish a bundle from outside its process yet (#451) |
+| `upgrade` | The `--bump-patch` package upgrades it; the service runs and `pal.exe`'s version resource (`VersionInfo.FileVersion`) is the new version. `--bump-patch` changes the resource, not the crate version `pal --version` prints |
+| `check-in-after-upgrade` | The upgraded service checks in again without enrolling again, so its identity was kept. Only check-ins after the upgrade's installer returned count, when the old service had stopped |
+| `uninstall-protection` | No allow entry gives standard users (`BU`, `IU`, `AU`, `WD`) the right to start, stop, pause, reconfigure, delete, re-ACL or take ownership of the service, in any form (`RP`, generic `GX` or `GA`, or a numeric mask), and they cannot write to the program folder or to any installed executable |
+| `uninstall-needs-token` | On the enrolled device, `msiexec /x` without an unlock token fails, its log shows `UnlockForUninstall` refusing it (not some other failure, such as 1618), and the service and program files stay: stop and uninstall protection (#220, #222) holds |
+| `corpus-check` | The OS-file corpus hook for #331 (below), against the upgraded package, so selecting it adds `upgrade`; skipped without `--corpus-command` |
+| `uninstall` | The package is removed, along with the service and the program files. It is always attempted once `install` was attempted, but removal is not guaranteed: issuing the unlock token or `msiexec /x` can fail and leave the package installed. A hosted runner is discarded after the job; on your own machine, remove it by hand as an administrator (below) or discard the VM. If neither package is installed (an install that rolled back), it passes when no service or program file is left |
+
+A selection of local-only scenarios alone (`--scenario server-core`) only reports their skips: it
+builds and starts nothing and needs no packages.
+
+A scenario whose prerequisite did not pass is skipped with that reason; it is never run on a
+broken machine. The service reads its server settings from its environment until the installer
+writes them to the agent configuration (#57). The harness sets them in the service's
+`Environment` registry value, which only SYSTEM and Administrators can read, then restarts the
+service: the service control manager hands a service its environment only when it starts it. A
+major upgrade removes and recreates the service, and the value with it, so the harness writes it
+again after the upgrade. It passes the values to PowerShell through the environment, never on a
+command line, and removes them before uninstalling.
+
+Once the device has enrolled, the agent refuses `STOP` and the installer refuses to remove it
+without a break-glass unlock token (#220, #222). The dev server's trust set lists an
+`unlock-token` key, and `palisade-server dev-unlock <dir> --device <id> --op stop,uninstall`
+(development only) prints a single-use token signed with it, valid for an hour. The harness asks
+for one each time it needs one: a `stop` token, redeemed with
+`palisade-agent --unlock-stop=<token>`, before it restarts the upgraded service, and
+`UNLOCK_TOKEN=<token>` for the upgrade and the final removal. The tokens are redacted like the
+registration code. When an `msiexec` run fails, the job log shows its verbose log around the
+failed action (redacted the same way). It restarts the service with `sc.exe stop` and `sc.exe start`, because
+`Restart-Service` first lists dependent services, a right the hardened service DACL does not give
+Administrators. It runs Windows PowerShell 5.1 without
+`PSModulePath`, because a CI step started from PowerShell 7 leaves 7.x module folders there that
+5.1 cannot load. The program folder check reads the SDDL of the folder and of each installed executable with
+`icacls /save` rather than `Get-Acl`, and fails closed on rights it does not recognise. Removal is
+confirmed with `sc.exe query`: only error 1060 (no such service) counts as removed, never a
+query that failed. A dev server log that cannot be read fails the scenario rather than counting
+as no events.
+
+The results go to `--out` (default `target/vm-results/hosted`):
+
+- `junit.xml`, with one test case per scenario, a skip reason for every skipped one, and a
+  failure message for every failed one;
+- `summary.md`, which is also added to the job summary;
+- `logs/`: the installer logs, the agent's own logs, the dev server's log and events, the System
+  and Application event logs (`.evtx`) with their Palisade entries as text
+  (`System-palisade.txt`, `Application-palisade.txt`), the program folder's ACL, and the
+  service's configuration, state (`service-queryex-at-failure.txt` is saved at the first
+  failure, before `uninstall` removes the service) and security descriptor. The registration code is redacted
+  from every text file collected.
+
+No artefact action is on the CI allowlist ([ci.md](ci.md#runner-and-action-policy)), so CI shows
+the report in the job summary (`cargo xtask test-summary`) rather than uploading the logs. When a
+scenario fails, the harness also prints the end of the agent's log, the dev server's log, the
+newest Palisade event-log entries (whole entries) and the service state at the first failure
+and now into the job log, in collapsible groups, with the
+registration code redacted. An `enrol` or check-in failure message carries the agent's last log
+lines too. Run it on a disposable VM to keep the full files.
+
+If `uninstall` fails on your own machine, remove the package by hand from an elevated prompt,
+with a token for the enrolled device (the device ID is in the dev server's `enrol.succeeded` log
+line): `palisade-server dev-unlock <out>/server --device <id> --op uninstall`, then
+`msiexec /x <package>.msi UNLOCK_TOKEN=<token>`. Check that `sc.exe query PalisadeAgent` reports
+error 1060 and that `%ProgramFiles%\Palisade` is gone. If the dev server's directory is gone too,
+no token can be issued: discard the VM.
+
+### Corpus hook (#331)
+
+`--corpus-command <powershell>` runs that command after the upgrade, on the runner, as
+`corpus-check`. It gets two environment variables: `PALISADE_PAL`, the installed `pal.exe`, and
+`PALISADE_CORPUS_OUT`, a folder inside `--out` for its output. A non-zero exit fails the
+scenario. A planned `cargo xtask gen-fileid-fixtures` command (#331, not available yet) will plug
+in here to read the OS's own values for the corpus with the OS tooling, and with osquery as a
+test-only cross-check.
+
+### What still needs real VMs
+
+These scenarios are listed and always skipped on hosted runners, with the reason. They need the
+hypervisor back ends, image builds and scenario DSL that the rest of #26 describes:
+
+| Scenario | Why not on a hosted runner |
+|---|---|
+| `reboot-persistence` | A reboot ends the job |
+| `server-core` | Hosted images are Desktop Experience |
+| `domain-controller` | Needs a domain controller VM |
+| `rds-session-host` | Needs a multi-session host with several users |
+| `sysprep-clone` | Needs sysprep and a second VM |
+| `driver-test-signing` | Needs test signing on, Secure Boot off and a reboot (#8) |
+
+The E8 file-type by location matrix, run-as-user execution checks, ETW traces and the
+`VmBackend` trait are also still to come in #26.
+
 ## Property tests
 
 Property tests use [`proptest`](https://docs.rs/proptest). Use them for invariants that must hold

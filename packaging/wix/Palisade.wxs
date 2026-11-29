@@ -247,15 +247,21 @@
          (UnlockForUpgrade), before the old version is stopped and removed.
          The installed agent may predate this switch, so its exit code is
          not checked: the gate is the service itself, which refuses STOP
-         without a session, so the upgrade fails and rolls back. -->
+         without a session, so the upgrade fails and rolls back.
+         UnlockForUpgrade is immediate, before InstallInitialize, and runs
+         as the installing administrator: the old version is removed right
+         after InstallInitialize (MajorUpgrade, afterInstallInitialize), and
+         Windows Installer refuses an install script that writes anything
+         before RemoveExistingProducts (error 2613), so a deferred action
+         there failed every upgrade given a token (ICE63). -->
     <SetProperty Action="UnlockTokenFromAllowUninstall" Id="UNLOCK_TOKEN" Value="[ALLOW_UNINSTALL]" After="AppSearch" Sequence="execute" Condition="NOT UNLOCK_TOKEN AND ALLOW_UNINSTALL" />
     <CustomAction Id="UnlockForUninstall" Directory="INSTALLFOLDER" Execute="deferred" Impersonate="no" Return="check" HideTarget="yes"
                   ExeCommand="&quot;[INSTALLFOLDER]palisade-agent.exe&quot; --unlock-uninstall=[UNLOCK_TOKEN]" />
-    <CustomAction Id="UnlockForUpgrade" Directory="INSTALLFOLDER" Execute="deferred" Impersonate="no" Return="ignore" HideTarget="yes"
+    <CustomAction Id="UnlockForUpgrade" Directory="INSTALLFOLDER" Execute="immediate" Return="ignore" HideTarget="yes"
                   ExeCommand="&quot;[INSTALLFOLDER]palisade-agent.exe&quot; --unlock-stop=[UNLOCK_TOKEN]" />
     <InstallExecuteSequence>
       <Custom Action="UnlockForUninstall" Before="StopServices" Condition="REMOVE ~= &quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
-      <Custom Action="UnlockForUpgrade" Before="RemoveExistingProducts" Condition="UNLOCK_TOKEN AND NOT (REMOVE ~= &quot;ALL&quot;) AND (Installed OR WIX_UPGRADE_DETECTED)" />
+      <Custom Action="UnlockForUpgrade" Before="InstallInitialize" Condition="UNLOCK_TOKEN AND NOT (REMOVE ~= &quot;ALL&quot;) AND (Installed OR WIX_UPGRADE_DETECTED)" />
     </InstallExecuteSequence>
 
     <Component Id="Tray" Directory="INSTALLFOLDER">

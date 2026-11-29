@@ -144,6 +144,39 @@ pub enum Command {
     /// Start a development server, run the fake agent against it (enrol, check in, upload its
     /// events) and check every event arrived; Linux and macOS (#334)
     E2e,
+    /// The Windows integration test harness (#26, docs/testing.md#windows-integration-harness)
+    #[command(subcommand)]
+    Vm(VmCommand),
+}
+
+/// `vm` sub-commands.
+#[derive(Debug, Subcommand)]
+pub enum VmCommand {
+    /// List the scenarios, and which need a real VM
+    Scenarios,
+    /// Run the scenarios on this machine, a disposable hosted Windows runner: install the package,
+    /// enrol with a dev server, check in, upgrade, check protection and uninstall
+    Hosted {
+        /// The `dist --msi` output with the package to install
+        #[arg(long, value_name = "dir")]
+        current: PathBuf,
+        /// The `dist --msi --bump-patch` output with the package to upgrade to
+        #[arg(long, value_name = "dir")]
+        next: PathBuf,
+        /// Where to write junit.xml, summary.md and the collected logs
+        #[arg(long, value_name = "dir", default_value = "target/vm-results/hosted")]
+        out: PathBuf,
+        /// Only this scenario and what it needs (repeatable)
+        #[arg(long, value_name = "name")]
+        scenario: Vec<String>,
+        /// A PowerShell command for the corpus-check scenario (#331); it gets PALISADE_PAL and
+        /// PALISADE_CORPUS_OUT
+        #[arg(long, value_name = "command")]
+        corpus_command: Option<String>,
+        /// Confirm this machine is disposable (implied when CI=true)
+        #[arg(long)]
+        disposable: bool,
+    },
 }
 
 /// `--base <commit>`, required.

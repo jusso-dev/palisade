@@ -558,7 +558,8 @@ jobs:
   # (machine type, symbols, reproducible-build marker, version and
   # manifest), the symbols archive, the package with ICE validation, and an
   # install / upgrade / downgrade / repair / removal run of the package on
-  # the runner. Nothing is uploaded here; on main, `snapshot` publishes.
+  # the runner, then the integration harness (#26). Nothing is uploaded
+  # here; on main, `snapshot` publishes.
   package:
     strategy:
       fail-fast: false
@@ -569,7 +570,8 @@ jobs:
           - os: windows-11-arm
             arch: arm64
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 60
+    # Two package builds, the smoke test, then the harness (#26).
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -587,6 +589,18 @@ jobs:
         env:
           ARCH: ${{ matrix.arch }}
         run: ./packaging/wix/smoke-test.ps1 -Current target/dist/current -Next target/dist/next -Arch $env:ARCH
+      # The integration harness on the same runner, after the smoke test
+      # has removed its install (#26): install, enrol with a dev server,
+      # check in, upgrade, protection hooks, uninstall. Scenarios that need
+      # a real VM are skipped with a reason. No artefact action is allowed,
+      # so the report goes to the job summary rather than an upload.
+      - run: cargo xtask vm hosted --current target/dist/current --next target/dist/next --out target/vm-results/hosted
+      - name: The harness report
+        if: always()
+        shell: bash
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: cargo xtask test-summary "vm-hosted $ARCH" target/vm-results/hosted/junit.xml
 
   # Code signing, end to end, with throwaway certificates made on the runner
   # and deleted afterwards (#24): the packages built with every executable

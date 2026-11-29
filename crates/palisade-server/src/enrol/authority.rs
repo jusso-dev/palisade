@@ -41,6 +41,11 @@ pub struct DevPki {
     pub server_chain: Vec<Vec<u8>>,
     /// The server TLS key's PKCS#8 document.
     pub server_key: Pkcs8,
+    /// The `unlock-token` key's PKCS#8 document (P-384). The trust set
+    /// lists its public key, so agents accept break-glass tokens it signs
+    /// (#222). The development server writes it beside its TLS files for
+    /// `palisade-server dev-unlock`.
+    pub unlock_key: Pkcs8,
 }
 
 impl fmt::Debug for Authority {
@@ -96,6 +101,12 @@ impl Authority {
         let policy_kid = signer
             .generate(KeyPurpose::PolicySigning, p384)
             .map_err(|e| err("policy key")(&e))?;
+        // Generated outside the signer so the development server can keep
+        // a copy for `dev-unlock`; production servers have no such key yet.
+        let unlock_key = leaf_key::generate_pkcs8(p384).map_err(|e| err("unlock key")(&e))?;
+        let unlock_kid = signer
+            .import_pkcs8(KeyPurpose::UnlockToken, p384, unlock_key.expose())
+            .map_err(|e| err("unlock key")(&e))?;
         let root = CaCertificate::self_signed_root(
             &signer,
             &root_kid,
@@ -143,6 +154,20 @@ impl Authority {
             .map_err(|e| err("trust set")(&e))?,
         )
         .map_err(|e| err("trust set")(&e))?;
+        let unlock_public = signer
+            .public_key(&unlock_kid)
+            .ok_or_else(|| AuthorityError("the unlock key vanished".to_owned()))?;
+        set.add_unlock_key(
+            TrustedKey::new(
+                unlock_public,
+                KeyPurpose::UnlockToken,
+                p384,
+                KeyStatus::Active,
+                days(now, -1, 365)?,
+            )
+            .map_err(|e| err("trust set")(&e))?,
+        )
+        .map_err(|e| err("trust set")(&e))?;
         let trust_set = SignedTrustSet::sign(&set, &signer, &[root_kid])
             .map_err(|e| err("trust set")(&e))?
             .encode();
@@ -175,6 +200,7 @@ impl Authority {
             authority,
             server_chain,
             server_key: server_pkcs8,
+            unlock_key,
         })
     }
 
@@ -279,6 +305,7 @@ mod tests {
         let set = anchor.accept(&a.trust_set(), now()).unwrap();
         assert!(set.pins(a.root_key().spki_der()));
         assert_eq!(set.policy_keys().count(), 1);
+        assert_eq!(set.unlock_keys().count(), 1);
 
         let (key, _) = LeafKey::generate().unwrap();
         let device = HostId(Uuid7::from_str("019a0000-0000-7000-8000-000000000001").unwrap());

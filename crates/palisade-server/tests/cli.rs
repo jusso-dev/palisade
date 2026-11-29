@@ -137,6 +137,172 @@ fn missing_config_is_a_usage_error() {
     assert!(err.contains("--config"), "{err}");
 }
 
+#[test]
+fn dev_unlock_reports_a_bad_command_line_with_exit_two() {
+    // Exit 2 is an invalid command line; 1 is a failure to issue (no key).
+    let dir = temp_dir("dev-unlock-args");
+    let dir_arg = dir.to_str().unwrap();
+    let device = "019a0000-0000-7000-8000-000000000001";
+    let cases: [(&[&str], i32); 3] = [
+        (&["--device", "not-a-uuid", "--op", "stop"], 2),
+        (&["--device", device, "--op", "no-such-op"], 2),
+        (&["--device", device, "--op", "stop"], 1),
+    ];
+    let mut seen = Vec::new();
+    for (args, _) in &cases {
+        let mut all = vec!["dev-unlock", dir_arg];
+        all.extend_from_slice(args);
+        seen.push(run(&all, &[]));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    for ((args, want), (code, _, err)) in cases.iter().zip(&seen) {
+        assert_eq!(code, want, "{args:?}: {err}");
+    }
+}
+
+/// How one `dev-server` start ended.
+enum DevStart {
+    /// Both listeners logged `listening` and the process was still running.
+    Up,
+    /// A port was taken between choosing it and the server binding it.
+    PortTaken(Vec<String>),
+    /// Anything else: the lines it logged, and its exit status if it ended.
+    Failed(Vec<String>, Option<std::process::ExitStatus>),
+}
+
+/// A `listening` line counts only from the listener it names, so two lines
+/// from one listener (it binds two addresses) do not pass for both.
+fn listening_kind(line: &str) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_str(line).ok()?;
+    (v.pointer("/fields/message")?.as_str()? == "listening")
+        .then(|| v.pointer("/fields/listener")?.as_str().map(str::to_owned))?
+}
+
+/// Whether a log line reports a port already in use: `EADDRINUSE` on
+/// Linux (98) and macOS (48), `WSAEADDRINUSE` (10048) on Windows.
+fn addr_in_use(line: &str) -> bool {
+    ["(os error 98)", "(os error 48)", "(os error 10048)"]
+        .iter()
+        .any(|code| line.contains(code))
+}
+
+/// Starts `dev-server` in `cwd` on `ports`, waits for both listeners, and
+/// stops it. Never leaves the child running.
+fn start_dev_server(cwd: &std::path::Path, [admin, agent]: [u16; 2]) -> DevStart {
+    use std::collections::BTreeSet;
+    use std::io::{BufRead, BufReader};
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    let mut child = Command::new(BIN)
+        .current_dir(cwd)
+        .args(["dev-server", "rel/server"])
+        .args(["--admin-port", &admin.to_string()])
+        .args(["--agent-port", &agent.to_string()])
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let stderr = child.stderr.take().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel::<String>();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+            if tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    let mut lines = Vec::new();
+    let mut listening = BTreeSet::new();
+    let mut taken = false;
+    let mut exited = None;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while Instant::now() < deadline {
+        if let Ok(line) = rx.recv_timeout(Duration::from_millis(100)) {
+            listening.extend(listening_kind(&line));
+            // The server retries a port in use instead of exiting.
+            taken |= line.contains("listener not fully bound") && addr_in_use(&line);
+            lines.push(line);
+        }
+        // Checked after every line, so an exit right after the second
+        // `listening` line is still seen.
+        if let Some(status) = child.try_wait().unwrap() {
+            exited = Some(status);
+            while let Ok(line) = rx.recv_timeout(Duration::from_millis(200)) {
+                lines.push(line);
+            }
+            break;
+        }
+        if taken || listening.len() == 2 {
+            break;
+        }
+    }
+    // Still running once both are up: the server did not bind and then die.
+    if exited.is_none() && listening.len() == 2 {
+        std::thread::sleep(Duration::from_millis(300));
+        exited = child.try_wait().unwrap();
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    match (exited, listening.len(), taken) {
+        (None, 2, _) => DevStart::Up,
+        (None, _, true) => DevStart::PortTaken(lines),
+        (status, _, _) => DevStart::Failed(lines, status),
+    }
+}
+
+#[test]
+fn listening_lines_count_once_per_listener() {
+    let line = |kind: &str, msg: &str| {
+        format!(
+            r#"{{"level":"INFO","fields":{{"message":"{msg}","listener":"{kind}","address":"127.0.0.1:1"}}}}"#
+        )
+    };
+    assert_eq!(
+        listening_kind(&line("admin", "listening")).as_deref(),
+        Some("admin")
+    );
+    assert_eq!(
+        listening_kind(&line("agent", "listening")).as_deref(),
+        Some("agent")
+    );
+    assert_eq!(listening_kind(&line("admin", "listener fully bound")), None);
+    assert_eq!(listening_kind("not json"), None);
+    assert!(addr_in_use(
+        "127.0.0.1:1: Address already in use (os error 48)"
+    ));
+    assert!(!addr_in_use("127.0.0.1:1: Permission denied (os error 13)"));
+}
+
+#[test]
+fn dev_server_starts_from_a_relative_directory() {
+    // `cargo xtask vm hosted` passes a relative directory. The server once
+    // wrote it into its configuration as given, resolved it a second time
+    // against that file's folder, and exited without listening.
+    //
+    // The server takes fixed ports, so a free port can be taken by another
+    // test before the server binds it. Only that is retried, with fresh
+    // ports; any other failure fails the test.
+    let cwd = temp_dir("dev-rel");
+    let mut outcome = DevStart::PortTaken(Vec::new());
+    for _ in 0..3 {
+        outcome = start_dev_server(&cwd, free_ports());
+        if !matches!(outcome, DevStart::PortTaken(_)) {
+            break;
+        }
+        let _ = std::fs::remove_dir_all(cwd.join("rel"));
+    }
+    // Clean up first, so a failed assertion leaves nothing behind.
+    let _ = std::fs::remove_dir_all(&cwd);
+    match outcome {
+        DevStart::Up => {}
+        DevStart::PortTaken(lines) => panic!("ports stayed taken: {lines:#?}"),
+        DevStart::Failed(lines, status) => {
+            panic!("both listeners must bind and the server keep running ({status:?}): {lines:#?}")
+        }
+    }
+}
+
 #[cfg(unix)]
 fn send_signal(child: &std::process::Child, sig: &str) {
     let status = Command::new("kill")

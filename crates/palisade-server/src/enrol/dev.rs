@@ -28,6 +28,11 @@ pub const DEV_GROUP: &str = "019a0000-0000-7000-8000-0000000000bb";
 /// The file in the development directory that ingested events are
 /// appended to, one canonical JSON event per line.
 pub const EVENTS_FILE: &str = "events.jsonl";
+/// The file in the development directory that holds the `unlock-token`
+/// key (PEM, PKCS#8), for [`issue_unlock`].
+pub const UNLOCK_KEY_FILE: &str = "unlock-token.key";
+/// The administrator development unlock tokens name as their issuer.
+pub const DEV_ADMIN: &str = "019a0000-0000-7000-8000-0000000000cc";
 
 /// What [`DevServer::create`] wrote and holds.
 pub struct DevServer {
@@ -80,17 +85,39 @@ fn pem(label: &str, der: &[u8]) -> String {
 }
 
 fn write(path: &Path, contents: &str, secret: bool) -> Result<(), AuthorityError> {
-    std::fs::write(path, contents)
-        .map_err(|e| AuthorityError(format!("cannot write {}: {e}", path.display())))?;
-    #[cfg(unix)]
-    if secret {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
-            .map_err(|e| AuthorityError(format!("cannot restrict {}: {e}", path.display())))?;
+    use std::io::Write as _;
+    let err = |what: &str, e: std::io::Error| {
+        AuthorityError(format!("cannot {what} {}: {e}", path.display()))
+    };
+    if !secret {
+        return std::fs::write(path, contents).map_err(|e| err("write", e));
     }
-    #[cfg(not(unix))]
-    let _ = secret;
+    let mut file = create_secret(path).map_err(|e| err("create", e))?;
+    file.write_all(contents.as_bytes())
+        .map_err(|e| err("write", e))?;
     Ok(())
+}
+
+/// Creates `path` empty for a private key, readable by its owner only
+/// before a byte is written. A file already there (a restart reuses the
+/// directory) is removed first rather than truncated: its mode, or a
+/// symbolic link put in its place, would otherwise carry over. On Windows
+/// the file takes the directory's inherited ACL; the dev server is a
+/// development tool, run in a directory of the developer's own.
+fn create_secret(path: &Path) -> std::io::Result<std::fs::File> {
+    match std::fs::remove_file(path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    options.open(path)
 }
 
 impl DevServer {
@@ -128,6 +155,11 @@ impl DevServer {
         let key_file = dir.join("server.key");
         let agent_ca_file = dir.join("agent-ca.crt");
         let root_file = dir.join("root.crt");
+        write(
+            &dir.join(UNLOCK_KEY_FILE),
+            &pem("PRIVATE KEY", dev.unlock_key.expose()),
+            true,
+        )?;
         let chain: String = dev
             .server_chain
             .iter()
@@ -252,6 +284,75 @@ impl DevServer {
     }
 }
 
+/// Signs a single-use break-glass unlock token (#222) for `device` in the
+/// development tenant, allowing `ops` for an hour from `now`, with the key
+/// a development server wrote to `dir` ([`UNLOCK_KEY_FILE`]). Returns the
+/// token as text, for `UNLOCK_TOKEN=` or `palisade-agent --unlock-stop=`.
+/// `palisade-server dev-unlock` prints it; the Windows harness uses it to
+/// stop and remove an enrolled agent (#26). Development only.
+///
+/// # Errors
+///
+/// [`AuthorityError`] if the key cannot be read or the token not signed.
+pub fn issue_unlock(
+    dir: &Path,
+    device: palisade_proto::events::HostId,
+    ops: palisade_proto::pki::unlock::Operations,
+    now: Timestamp,
+) -> Result<String, AuthorityError> {
+    use base64::Engine as _;
+    use palisade_proto::pki::unlock::{Claims, UnlockToken};
+    use palisade_proto::pki::{KeyPurpose, SignatureAlgorithm, SoftwareSigner};
+    let path = dir.join(UNLOCK_KEY_FILE);
+    let text = zeroize::Zeroizing::new(
+        std::fs::read_to_string(&path)
+            .map_err(|e| AuthorityError(format!("cannot read {}: {e}", path.display())))?,
+    );
+    let b64: zeroize::Zeroizing<String> = zeroize::Zeroizing::new(
+        text.lines()
+            .filter(|l| !l.starts_with("-----"))
+            .collect::<String>(),
+    );
+    let der = zeroize::Zeroizing::new(
+        base64::engine::general_purpose::STANDARD
+            .decode(b64.as_bytes())
+            .map_err(|_| AuthorityError(format!("{} is not PEM", path.display())))?,
+    );
+    let mut signer = SoftwareSigner::new();
+    let kid = signer
+        .import_pkcs8(
+            KeyPurpose::UnlockToken,
+            SignatureAlgorithm::EcdsaP384Sha384,
+            &der,
+        )
+        .map_err(|e| AuthorityError(format!("the unlock key: {e:?}")))?;
+    let bad = |what: &str| AuthorityError(format!("bad development {what}"));
+    let tenant: Uuid7 = DEV_TENANT.parse().map_err(|_| bad("tenant"))?;
+    let issuer: Uuid7 = DEV_ADMIN.parse().map_err(|_| bad("administrator"))?;
+    let at = |offset: i64| {
+        Timestamp::from_unix_micros(now.unix_micros().saturating_add(offset))
+            .ok_or_else(|| bad("time"))
+    };
+    let mut nonce = [0u8; 16];
+    crate::tls::fill_random(&mut nonce).map_err(AuthorityError)?;
+    let claims = Claims {
+        kid,
+        device,
+        tenant: TenantId(tenant),
+        ops,
+        not_before: at(-60_000_000)?,
+        expires: at(3_600_000_000)?,
+        nonce,
+        issuer,
+        reason: "development unlock".to_owned(),
+        ticket: None,
+        single_use: true,
+    };
+    UnlockToken::sign(claims, &signer)
+        .map(|t| t.to_text())
+        .map_err(|e| AuthorityError(format!("cannot sign the unlock token: {e:?}")))
+}
+
 #[derive(Clone)]
 struct DevState {
     service: Arc<EnrolService>,
@@ -314,5 +415,86 @@ async fn dev_file(
     match state.repo.file(tenant, &sha) {
         Some(f) => super::binary_response(&f),
         None => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use palisade_proto::events::HostId;
+    use palisade_proto::pki::unlock::{Operation, Operations, UnlockToken};
+    use palisade_proto::pki::{FixedClock, SkewTolerance, TrustAnchor};
+    use std::str::FromStr as _;
+
+    #[cfg(unix)]
+    #[test]
+    fn private_keys_are_never_readable_by_others() {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+        let dir = std::env::temp_dir().join(format!("palisade-dev-key-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        // Owner-only from creation, before anything is written.
+        let key = dir.join("a.key");
+        let file = create_secret(&key).unwrap();
+        assert_eq!((mode(&key), file.metadata().unwrap().len()), (0o600, 0));
+        drop(file);
+        // A key left world-readable by an earlier run is replaced.
+        std::fs::write(&key, "old").unwrap();
+        std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o644)).unwrap();
+        write(&key, "secret", true).unwrap();
+        assert_eq!(mode(&key), 0o600);
+        assert_eq!(std::fs::read_to_string(&key).unwrap(), "secret");
+        // A link in the key's place is replaced, not written through.
+        let elsewhere = dir.join("elsewhere");
+        std::fs::write(&elsewhere, "").unwrap();
+        std::fs::set_permissions(&elsewhere, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let linked = dir.join("b.key");
+        symlink(&elsewhere, &linked).unwrap();
+        write(&linked, "secret", true).unwrap();
+        let through = std::fs::read_to_string(&elsewhere).unwrap();
+        let is_link = std::fs::symlink_metadata(&linked)
+            .unwrap()
+            .file_type()
+            .is_symlink();
+        let linked_mode = mode(&linked);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(through, "", "the key went through the link");
+        assert!(!is_link);
+        assert_eq!(linked_mode, 0o600);
+    }
+
+    #[test]
+    fn development_unlock_tokens_verify_against_the_trust_set() {
+        let now = Timestamp::from_str("2026-11-29T00:00:00.000000Z").unwrap();
+        let dir = std::env::temp_dir().join(format!("palisade-dev-unlock-{}", std::process::id()));
+        let dev = DevServer::create_with_clock(
+            &dir,
+            &["localhost".parse().unwrap()],
+            EnrolSettings::default(),
+            Arc::new(FixedClock(now)),
+        )
+        .unwrap();
+        let device = HostId(Uuid7::from_str("019a0000-0000-7000-8000-000000000001").unwrap());
+        let ops = Operations::new(&[Operation::Stop]).unwrap();
+        let text = issue_unlock(&dir, device, ops, now);
+        let _ = std::fs::remove_dir_all(&dir);
+        let token = UnlockToken::from_text(&text.unwrap()).unwrap();
+        let mut anchor =
+            TrustAnchor::new(dev.authority.root_key().clone(), SkewTolerance::DEFAULT).unwrap();
+        let trust = anchor.accept(&dev.authority.trust_set(), now).unwrap();
+        let tenant = TenantId(DEV_TENANT.parse().unwrap());
+        let claims = token
+            .verify(trust, device, tenant, now, SkewTolerance::DEFAULT)
+            .unwrap();
+        assert!(claims.single_use && claims.ops.contains(Operation::Stop));
+        // Bound to the one device.
+        let other = HostId(Uuid7::from_str("019a0000-0000-7000-8000-000000000002").unwrap());
+        assert!(
+            token
+                .verify(trust, other, tenant, now, SkewTolerance::DEFAULT)
+                .is_err()
+        );
+        assert!(issue_unlock(&dir, device, ops, now).is_err());
     }
 }

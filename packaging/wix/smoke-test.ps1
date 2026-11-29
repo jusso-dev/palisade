@@ -205,6 +205,18 @@ Check (@($kept | Where-Object { $exec -notcontains $_ }).Count -eq 0) 'every kep
 $schedule = MsiQuery $CurrentMsi "SELECT ``Sequence`` FROM ``InstallExecuteSequence`` WHERE ``Action`` = 'RemoveExistingProducts'"
 $initialize = MsiQuery $CurrentMsi "SELECT ``Sequence`` FROM ``InstallExecuteSequence`` WHERE ``Action`` = 'InstallInitialize'"
 Check ([int]$schedule[0] -gt [int]$initialize[0] -and [int]$schedule[0] -lt [int]$initialize[0] + 10) 'the old version is removed inside the install transaction'
+# Nothing may write the install script before the old version is removed:
+# Windows Installer fails such an upgrade with error 2613. Only immediate
+# actions (no 0x400 in-script bit) may sit between InstallInitialize and
+# RemoveExistingProducts; ICE63 only warns about it.
+# `MsiQuery` already returns one array (`, $rows`): `@()` around it would
+# nest it, and the filter would see one array, never an action name.
+$between = MsiQuery $CurrentMsi "SELECT ``Action`` FROM ``InstallExecuteSequence`` WHERE ``Sequence`` > $([int]$initialize[0]) AND ``Sequence`` < $([int]$schedule[0])"
+$scripted = @($between | Where-Object {
+  $t = MsiQuery $CurrentMsi "SELECT ``Type`` FROM ``CustomAction`` WHERE ``Action`` = '$_'"
+  $t.Count -eq 0 -or ([int]$t[0] -band 0x400) -ne 0
+})
+Check ($scripted.Count -eq 0) "nothing writes the install script before the old version is removed ($($between -join ', '))"
 $targets = @($serviceActions | ForEach-Object {
   (MsiQuery $CurrentMsi "SELECT ``Target`` FROM ``CustomAction`` WHERE ``Action`` = '$_'")[0]
 })
@@ -222,15 +234,18 @@ Check ($stash.Count -eq 1 -and $stash[0] -eq '"[INSTALLFOLDER]palisade-agent.exe
 # 0x2000 hide target, 0x0800 no impersonation, 0x0400 deferred, 0x40
 # ignore exit code must be clear.
 Check ($stashType.Count -eq 1 -and ([int]$stashType[0] -band 0x2c40) -eq 0x2c00) "the token hand-over is deferred, as SYSTEM, checked, with a hidden target (type $stashType)"
-# The break-glass unlock (#222): the installed agent, deferred, as SYSTEM,
-# with its target hidden. Removal checks the exit code (a refused token
-# blocks it); the upgrade one does not (an older agent may not know the
-# switch, and the service's stop gate is what blocks an upgrade).
-foreach ($u in @(@{ Name = 'UnlockForUninstall'; Switch = '--unlock-uninstall'; Mask = 0x2c00 }, @{ Name = 'UnlockForUpgrade'; Switch = '--unlock-stop'; Mask = 0x2c40 })) {
+# The break-glass unlock (#222): the installed agent, with its target
+# hidden. Removal's is deferred, as SYSTEM, and checks the exit code (a
+# refused token blocks it). The upgrade's is immediate, before
+# InstallInitialize (a deferred one before RemoveExistingProducts fails
+# the upgrade with error 2613), and ignores the exit code (an older agent
+# may not know the switch, and the service's stop gate is what blocks an
+# upgrade).
+foreach ($u in @(@{ Name = 'UnlockForUninstall'; Switch = '--unlock-uninstall'; Mask = 0x2c00 }, @{ Name = 'UnlockForUpgrade'; Switch = '--unlock-stop'; Mask = 0x2040 })) {
   $target = MsiQuery $CurrentMsi "SELECT ``Target`` FROM ``CustomAction`` WHERE ``Action`` = '$($u.Name)'"
   $type = MsiQuery $CurrentMsi "SELECT ``Type`` FROM ``CustomAction`` WHERE ``Action`` = '$($u.Name)'"
   Check ($target.Count -eq 1 -and $target[0] -eq "`"[INSTALLFOLDER]palisade-agent.exe`" $($u.Switch)=[UNLOCK_TOKEN]") "$($u.Name) runs the installed agent ($target)"
-  Check ($type.Count -eq 1 -and ([int]$type[0] -band 0x2c40) -eq $u.Mask) "$($u.Name) is deferred, as SYSTEM, with a hidden target (type $type)"
+  Check ($type.Count -eq 1 -and ([int]$type[0] -band 0x2c40) -eq $u.Mask) "$($u.Name) has the expected scheduling and a hidden target (type $type)"
 }
 $binaries = MsiQuery $CurrentMsi 'SELECT `Name` FROM `Binary`'
 Check ($binaries.Count -eq 0) "no binary (custom action code) is embedded ($($binaries -join ', '))"
@@ -400,8 +415,13 @@ CheckDataAcl (Join-Path $DataDir 'queue')
 Check ((Setting 'Mode') -eq 'enforce') 'MODE is stored as given'
 Check ($null -eq (RunValue)) 'NO_TRAY=1 leaves out the sign-in entry'
 Check ([bool]((MachinePath) -split ';' | Where-Object { $_.TrimEnd('\') -eq $InstallDir })) 'ADD_TO_PATH=1 puts the install folder on PATH'
-$r = Msiexec 'upgrade-offline' @('/i', "`"$NextMsi`"")
-Require ($r.Code -eq 0) 'upgrading the offline install succeeds' $r
+# With a break-glass token, as an administrator upgrading an enrolled
+# device would (#222). Nothing is enrolled, so the agent allows it; the
+# upgrade must still succeed (a deferred unlock before the old version's
+# removal failed every such upgrade with error 2613), and the token must
+# stay out of the log like the enrolment token.
+$r = Msiexec 'upgrade-offline' @('/i', "`"$NextMsi`"", "UNLOCK_TOKEN=$Canary")
+Require ($r.Code -eq 0) 'upgrading the offline install with an unlock token succeeds' $r
 Check ((Setting 'SkipEnroll') -eq '1' -and (Setting 'Mode') -eq 'enforce' -and $null -eq (RunValue)) 'the upgrade keeps SKIP_ENROLL, MODE and NO_TRAY'
 # A repair with the basic user interface. Windows Installer runs the
 # user-interface sequence only for reduced and full UI, which need a

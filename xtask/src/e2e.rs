@@ -107,7 +107,7 @@ pub fn parse_agent(stderr: &str) -> Option<(usize, String)> {
 
 /// Two distinct free loopback ports: both listeners are held until both
 /// ports are known, so the OS cannot hand out the same one twice.
-fn free_ports() -> Result<(u16, u16), String> {
+pub fn free_ports() -> Result<(u16, u16), String> {
     let bind =
         || TcpListener::bind("127.0.0.1:0").map_err(|e| format!("cannot find a free port: {e}"));
     let port = |l: &TcpListener| {
