@@ -159,7 +159,23 @@ struct RepoState {
     observations: BTreeMap<(TenantId, HostId, Sha256Hex), Observation>,
     commands: BTreeMap<(TenantId, HostId), VecDeque<Command>>,
     uploads: BTreeMap<(TenantId, palisade_proto::events::Uuid7), Upload>,
+    /// Finished requests, so a retried final chunk whose reply was lost
+    /// gets the same answer: (device, the final reply).
+    receipts: BTreeMap<(TenantId, palisade_proto::events::Uuid7), (HostId, ChunkReply)>,
     files: BTreeMap<(TenantId, Sha256Hex), Arc<[u8]>>,
+}
+
+/// The most completion receipts kept; past it the oldest go.
+const MAX_RECEIPTS: usize = 4096;
+
+impl RepoState {
+    /// Forgets the upload state of a file command that will never be
+    /// delivered.
+    fn drop_command(&mut self, tenant: TenantId, command: &Command) {
+        if let Command::UploadFile(r) = command {
+            self.uploads.remove(&(tenant, r.id));
+        }
+    }
 }
 
 /// The in-memory development repository. Everything is lost on restart.
@@ -269,10 +285,16 @@ impl FileRepository for MemoryRepository {
             );
         }
         let queue = s.commands.entry((tenant, device)).or_default();
-        if queue.len() >= MAX_QUEUED {
-            queue.pop_front();
-        }
+        let dropped = if queue.len() >= MAX_QUEUED {
+            queue.pop_front()
+        } else {
+            None
+        };
         queue.push_back(command);
+        if let Some(d) = dropped {
+            tracing::warn!(command = %d.id(), "the command queue is full; the oldest command was dropped");
+            s.drop_command(tenant, &d);
+        }
     }
 
     fn take_commands(
@@ -287,6 +309,7 @@ impl FileRepository for MemoryRepository {
             return Vec::new();
         };
         let mut out = Vec::new();
+        let mut never_fit = Vec::new();
         let mut used = 0usize;
         while out.len() < max {
             let Some(next) = queue.front() else { break };
@@ -294,7 +317,9 @@ impl FileRepository for MemoryRepository {
             let len = serde_json::to_vec(next).map_or(usize::MAX, |v| v.len().saturating_add(1));
             if len > budget {
                 tracing::error!(command = %next.id(), "a queued command can never fit a check-in reply; dropped");
-                queue.pop_front();
+                if let Some(c) = queue.pop_front() {
+                    never_fit.push(c);
+                }
                 continue;
             }
             if used.saturating_add(len) > budget {
@@ -304,6 +329,9 @@ impl FileRepository for MemoryRepository {
             if let Some(c) = queue.pop_front() {
                 out.push(c);
             }
+        }
+        for c in &never_fit {
+            s.drop_command(tenant, c);
         }
         out
     }
@@ -316,6 +344,13 @@ impl FileRepository for MemoryRepository {
     ) -> Result<ChunkReply, ChunkError> {
         let mut s = self.lock();
         let key = (tenant, chunk.request_id);
+        if let Some((owner, reply)) = s.receipts.get(&key)
+            && *owner == device
+            && !s.uploads.contains_key(&key)
+        {
+            // A retry after the final reply was lost.
+            return Ok(*reply);
+        }
         let upload = s
             .uploads
             .get_mut(&key)
@@ -354,19 +389,24 @@ impl FileRepository for MemoryRepository {
         let Some(done) = s.uploads.remove(&key) else {
             return Err(ChunkError::UnknownRequest);
         };
-        if repo::content_sha256(&done.bytes) == done.request.sha256 {
+        let reply = if repo::content_sha256(&done.bytes) == done.request.sha256 {
             s.files
                 .insert((tenant, done.request.sha256), Arc::from(done.bytes));
-            Ok(ChunkReply {
+            ChunkReply {
                 next_offset: held,
                 state: UploadState::Verified,
-            })
+            }
         } else {
-            Ok(ChunkReply {
+            ChunkReply {
                 next_offset: held,
                 state: UploadState::HashMismatch,
-            })
+            }
+        };
+        if s.receipts.len() >= MAX_RECEIPTS {
+            s.receipts.pop_first();
         }
+        s.receipts.insert(key, (device, reply));
+        Ok(reply)
     }
 
     fn refuse(
@@ -771,9 +811,14 @@ mod tests {
             .unwrap();
         assert_eq!((r.next_offset, r.state), (11, UploadState::Verified));
         assert_eq!(&*repo.file(tenant(), &sha).unwrap(), body);
-        // The request is closed.
+        // A retry of the final chunk, or a resume query, gets the same
+        // answer; another device still gets nothing.
+        for retry in [chunk(sha, 11, 5, b" world"), chunk(sha, 11, 0, b"")] {
+            let r = repo.put_chunk(tenant(), device(1), &retry).unwrap();
+            assert_eq!((r.next_offset, r.state), (11, UploadState::Verified));
+        }
         assert_eq!(
-            repo.put_chunk(tenant(), device(1), &chunk(sha, 11, 0, b"")),
+            repo.put_chunk(tenant(), device(2), &chunk(sha, 11, 0, b"")),
             Err(ChunkError::UnknownRequest)
         );
     }
@@ -817,6 +862,22 @@ mod tests {
             n += got.len();
         }
         assert_eq!(n, MAX_QUEUED);
+
+        // Dropped file commands take their upload state with them.
+        let fresh = MemoryRepository::default();
+        let sha = repo::content_sha256(b"x");
+        let mut first = request(sha, 10);
+        first.id = id(9);
+        fresh.queue_command(tenant(), device(1), Command::UploadFile(first));
+        for _ in 0..MAX_QUEUED {
+            fresh.queue_command(tenant(), device(1), Command::ResetUploaded { id: id(2) });
+        }
+        assert!(fresh.lock().uploads.is_empty());
+        let mut big = request(sha, 10);
+        big.id = id(8);
+        fresh.queue_command(tenant(), device(2), Command::UploadFile(big));
+        assert!(fresh.take_commands(tenant(), device(2), 16, 8).is_empty());
+        assert!(fresh.lock().uploads.is_empty());
 
         // The byte budget: two fit, the third waits, and one too big for
         // any reply is dropped.

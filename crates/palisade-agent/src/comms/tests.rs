@@ -1053,6 +1053,27 @@ async fn events_are_uploaded_over_mtls_and_resent_until_acknowledged() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A file read once from disk, reporting a Windows path.
+struct Disk {
+    path: String,
+    data: Vec<u8>,
+}
+
+impl repo::OpenedFile for Disk {
+    fn final_path(&self) -> Option<String> {
+        Some(self.path.clone())
+    }
+    fn size(&self) -> std::io::Result<u64> {
+        Ok(self.data.len() as u64)
+    }
+    fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> std::io::Result<usize> {
+        let start = usize::try_from(offset).unwrap().min(self.data.len());
+        let n = buf.len().min(self.data.len() - start);
+        buf[..n].copy_from_slice(&self.data[start..start + n]);
+        Ok(n)
+    }
+}
+
 /// File access with one executable on disk, found by discovery. It reports
 /// a Windows path (anything else counts as excluded) and reads the real
 /// file behind it.
@@ -1072,13 +1093,12 @@ impl repo::FileAccess for OneFile {
         })
     }
 
-    fn read_at(&self, path: &str, offset: u64, buf: &mut [u8]) -> std::io::Result<usize> {
+    fn open(&self, path: &str) -> std::io::Result<Box<dyn repo::OpenedFile>> {
         assert_eq!(path, self.path);
-        let data = std::fs::read(&self.real)?;
-        let start = usize::try_from(offset).unwrap().min(data.len());
-        let n = buf.len().min(data.len() - start);
-        buf[..n].copy_from_slice(&data[start..start + n]);
-        Ok(n)
+        Ok(Box::new(Disk {
+            path: self.path.clone(),
+            data: std::fs::read(&self.real)?,
+        }))
     }
 
     fn identity(&self, sha256: &Sha256Hex, _: bool) -> Option<serde_json::Value> {

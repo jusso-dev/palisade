@@ -138,6 +138,37 @@ struct Files {
     /// What `locate` reports, if not the truth (a file that changed).
     stale_size: Option<u64>,
     fail_reads: bool,
+    /// Paths that resolve somewhere else once opened (a link or junction).
+    aliases: BTreeMap<String, String>,
+    fail_open: bool,
+    /// Bytes the path holds after it is opened (swapped under the agent).
+    swapped: Option<Vec<u8>>,
+}
+
+/// An opened in-memory file: a snapshot taken at open, as a real handle
+/// keeps reading the object it opened.
+struct Mem {
+    data: Vec<u8>,
+    resolved: Option<String>,
+    fail: bool,
+}
+
+impl OpenedFile for Mem {
+    fn final_path(&self) -> Option<String> {
+        self.resolved.clone()
+    }
+    fn size(&self) -> std::io::Result<u64> {
+        Ok(self.data.len() as u64)
+    }
+    fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.fail {
+            return Err(std::io::ErrorKind::PermissionDenied.into());
+        }
+        let start = usize::try_from(offset).unwrap().min(self.data.len());
+        let n = buf.len().min(self.data.len() - start);
+        buf[..n].copy_from_slice(&self.data[start..start + n]);
+        Ok(n)
+    }
 }
 
 impl Files {
@@ -166,15 +197,21 @@ impl FileAccess for Files {
             .map(|(p, d)| pick(p, d))
     }
 
-    fn read_at(&self, path: &str, offset: u64, buf: &mut [u8]) -> std::io::Result<usize> {
-        if self.fail_reads {
+    fn open(&self, path: &str) -> std::io::Result<Box<dyn OpenedFile>> {
+        if self.fail_open {
             return Err(std::io::ErrorKind::PermissionDenied.into());
         }
         let d = self.by_path.get(path).ok_or(std::io::ErrorKind::NotFound)?;
-        let start = usize::try_from(offset).unwrap().min(d.len());
-        let n = buf.len().min(d.len() - start);
-        buf[..n].copy_from_slice(&d[start..start + n]);
-        Ok(n)
+        Ok(Box::new(Mem {
+            data: self.swapped.clone().unwrap_or_else(|| d.clone()),
+            resolved: Some(
+                self.aliases
+                    .get(path)
+                    .cloned()
+                    .unwrap_or_else(|| path.to_owned()),
+            ),
+            fail: self.fail_reads,
+        }))
     }
 
     fn identity(&self, sha256: &Sha256Hex, _recompute: bool) -> Option<serde_json::Value> {
@@ -351,7 +388,7 @@ fn a_server_request_replaces_the_record_and_skips_the_uploaded_set() {
     outbox.offer(sha(1), pending(sha(1), Trigger::Inventory));
     assert_eq!(outbox.pending[&sha(1)].trigger, Trigger::ServerRequest);
     // After upload, the server can still ask again.
-    outbox.uploaded(&[sha(1)]);
+    outbox.uploaded(&[sha(1)], &BTreeSet::new());
     assert!(outbox.offer(sha(1), pending(sha(1), Trigger::ServerRequest)));
 }
 
@@ -534,6 +571,16 @@ fn every_refusal_reason_is_reported() {
             "{size}"
         );
     }
+    let mut unopenable = Files::with(path, &exe);
+    unopenable.fail_open = true;
+    assert_eq!(
+        case(
+            FileUploadPolicy::default(),
+            unopenable,
+            request(s, None, 100)
+        ),
+        refused(RefusalReason::Unreadable)
+    );
     let mut unreadable = Files::with(path, &exe);
     unreadable.fail_reads = true;
     assert_eq!(
@@ -593,11 +640,16 @@ fn no_files_knows_nothing_and_the_library_version_parses() {
     let n = NoFiles;
     assert!(n.locate(&sha(1), None).is_none());
     assert!(n.identity(&sha(1), true).is_none());
-    assert!(n.read_at("x", 0, &mut [0; 1]).is_err());
+    assert!(n.open("x").is_err());
     let boxed: Box<dyn FileAccess> = Box::new(NoFiles);
     assert!(boxed.locate(&sha(1), Some("x")).is_none());
     assert!(boxed.identity(&sha(1), false).is_none());
-    assert!(boxed.read_at("x", 0, &mut [0; 1]).is_err());
+    assert!(boxed.open("x").is_err());
+    let arc: std::sync::Arc<dyn FileAccess> = std::sync::Arc::new(NoFiles);
+    assert!(arc.locate(&sha(1), None).is_none());
+    assert!(arc.identity(&sha(1), false).is_none());
+    assert!(arc.open("x").is_err());
+    assert!(arc.discover(&|_| false, 1).is_empty());
     assert!(fileid_lib_version().is_some());
     for e in [
         SyncError::Transport("x".into()),
@@ -622,8 +674,8 @@ impl FileAccess for Discovering {
     fn locate(&self, s: &Sha256Hex, h: Option<&str>) -> Option<Located> {
         self.files.locate(s, h)
     }
-    fn read_at(&self, p: &str, o: u64, b: &mut [u8]) -> std::io::Result<usize> {
-        self.files.read_at(p, o, b)
+    fn open(&self, p: &str) -> std::io::Result<Box<dyn OpenedFile>> {
+        self.files.open(p)
     }
     fn identity(&self, s: &Sha256Hex, r: bool) -> Option<serde_json::Value> {
         self.computed
@@ -693,7 +745,7 @@ fn discovered_hashes_compute_records_only_when_the_server_lacks_them() {
     sync.outbox.reset_uploaded();
     assert!(!sync.outbox.knows(&gone));
     let mut outbox = Outbox::new(lib()).with_max_pending(1);
-    outbox.unavailable.insert(sha(500));
+    outbox.unavailable.insert(sha(500), 0);
     assert!(outbox.offer_hash(sha(1), Trigger::Inventory));
     assert!(outbox.knows(&sha(1)));
     assert!(outbox.offer(sha(1), pending(sha(1), Trigger::Inventory)));
@@ -789,4 +841,183 @@ fn a_reset_keeps_pending_server_requests_uploadable() {
             .flatten()
             .any(|h| *h == sha(1))
     );
+}
+
+#[test]
+fn a_path_that_resolves_into_an_excluded_location_is_refused() {
+    let exe = b"MZ key".to_vec();
+    let s = repo::content_sha256(&exe);
+    let mut files = Files::with(r"C:\Tools\link.exe", &exe);
+    files.aliases.insert(
+        r"C:\Tools\link.exe".into(),
+        r"C:\Users\a\.ssh\helper.exe".into(),
+    );
+    let server = FakeServer::default();
+    let mut sync = RepoSync::new(Outbox::new(lib()), FileUploadPolicy::default(), files);
+    let out = block_on(sync.upload_file(&request(s, None, 100), &server, Instant::now()));
+    assert_eq!(out, FileOutcome::Refused(RefusalReason::Excluded));
+    assert_eq!(server.chunks.get(), 0);
+}
+
+#[test]
+fn bytes_swapped_after_the_open_are_never_sent() {
+    // The path is swapped before the open: the handle reads the new bytes,
+    // the hash differs, and nothing is sent.
+    let exe = b"MZ approved".to_vec();
+    let s = repo::content_sha256(&exe);
+    let mut files = Files::with(r"C:\Tools\a.exe", &exe);
+    files.swapped = Some(b"MZ secret!!".to_vec());
+    let server = FakeServer::default();
+    let mut sync = RepoSync::new(Outbox::new(lib()), FileUploadPolicy::default(), files);
+    let out = block_on(sync.upload_file(&request(s, None, 100), &server, Instant::now()));
+    assert_eq!(out, FileOutcome::Refused(RefusalReason::HashMismatch));
+    assert_eq!(server.chunks.get(), 0);
+    assert!(server.bytes.borrow().is_empty());
+}
+
+/// A transport whose refusal endpoint fails a set number of times.
+struct FlakyRefusals {
+    inner: FakeServer,
+    failures: Cell<usize>,
+}
+
+impl RepoTransport for FlakyRefusals {
+    async fn have(&self, r: &HaveIdentities) -> Result<HaveReply, SyncError> {
+        self.inner.have(r).await
+    }
+    async fn upload(&self, r: &UploadIdentities) -> Result<UploadReply, SyncError> {
+        self.inner.upload(r).await
+    }
+    async fn chunk(&self, c: &FileChunk) -> Result<ChunkReply, SyncError> {
+        self.inner.chunk(c).await
+    }
+    async fn refused(&self, r: &FileRefused) -> Result<(), SyncError> {
+        if self.failures.get() > 0 {
+            self.failures.set(self.failures.get() - 1);
+            return Err(SyncError::Transport("down".into()));
+        }
+        self.inner.refused(r).await
+    }
+}
+
+#[test]
+fn an_unreported_refusal_is_reported_on_the_next_round() {
+    let s = repo::content_sha256(b"missing");
+    let t = FlakyRefusals {
+        inner: FakeServer::default(),
+        failures: Cell::new(2),
+    };
+    let mut sync = RepoSync::new(Outbox::new(lib()), FileUploadPolicy::default(), NoFiles);
+    let out = block_on(sync.upload_file(&request(s, None, 100), &t, Instant::now()));
+    assert_eq!(out, FileOutcome::RefusalUnreported(RefusalReason::NotFound));
+    assert_eq!(sync.unreported().len(), 1);
+    // Still down next round: kept.
+    block_on(sync.handle(&[], &t, Instant::now()));
+    assert_eq!(sync.unreported().len(), 1);
+    // Up: reported, and the file was never looked for again.
+    block_on(sync.handle(&[], &t, Instant::now()));
+    assert!(sync.unreported().is_empty());
+    assert_eq!(t.inner.refused.borrow().len(), 1);
+}
+
+#[test]
+fn rejected_identities_are_not_counted_or_marked_as_held() {
+    let server = FakeServer::default();
+    server.reject.borrow_mut().insert(sha(1));
+    let mut sync = RepoSync::new(Outbox::new(lib()), FileUploadPolicy::default(), NoFiles);
+    sync.outbox
+        .offer(sha(1), pending(sha(1), Trigger::Inventory));
+    sync.outbox
+        .offer(sha(2), pending(sha(2), Trigger::Inventory));
+    let r = block_on(sync.sync(&server, false)).unwrap();
+    assert_eq!((r.uploaded, r.rejected), (1, 1));
+    assert!(!sync.outbox.is_uploaded(&sha(1)));
+    assert!(sync.outbox.is_rejected(&sha(1)));
+    assert!(sync.outbox.is_uploaded(&sha(2)));
+    // Not offered again unchanged, but the server can ask for it.
+    assert!(
+        !sync
+            .outbox
+            .offer(sha(1), pending(sha(1), Trigger::Inventory))
+    );
+    assert!(
+        sync.outbox
+            .offer(sha(1), pending(sha(1), Trigger::ServerRequest))
+    );
+    assert!(!sync.outbox.is_rejected(&sha(1)));
+}
+
+#[test]
+fn batches_are_bounded_by_encoded_size() {
+    let server = FakeServer::default();
+    let mut sync = RepoSync::new(Outbox::new(lib()), FileUploadPolicy::default(), NoFiles);
+    // 17 records of about 250 KiB: over the 4 MiB request limit together.
+    for n in 0..17u32 {
+        let mut r = record(sha(n), r"C:\a.exe");
+        r["blob"] = json!("a".repeat(250 * 1024));
+        sync.outbox.offer(
+            sha(n),
+            PendingIdentity::from_record(r, Trigger::Inventory, None).unwrap(),
+        );
+    }
+    block_on(sync.sync(&server, false)).unwrap();
+    let uploads = server.uploads.borrow();
+    assert!(uploads.len() >= 2, "{}", uploads.len());
+    assert_eq!(uploads.iter().map(Vec::len).sum::<usize>(), 17);
+    assert!(sync.outbox.is_empty());
+}
+
+#[test]
+fn a_full_outbox_defers_server_requests_to_the_next_round() {
+    let a = b"MZ a".to_vec();
+    let sa = repo::content_sha256(&a);
+    let mut sync = RepoSync::new(
+        Outbox::new(lib()).with_max_pending(1),
+        FileUploadPolicy::default(),
+        Files::with(r"C:\T\a.exe", &a),
+    );
+    sync.outbox
+        .offer(sha(9), pending(sha(9), Trigger::ServerRequest));
+    let server = FakeServer::default();
+    let ask = Command::RequestIdentity {
+        id: Uuid7::from_str("019a0000-0000-7000-8000-000000000003").unwrap(),
+        sha256: sa,
+        recompute: false,
+    };
+    block_on(sync.handle(std::slice::from_ref(&ask), &server, Instant::now()));
+    assert_eq!(sync.deferred(), &[(sa, false)]);
+    // The queue drains, and the deferred request gets in next round.
+    block_on(sync.sync(&server, false)).unwrap();
+    block_on(sync.handle(&[], &server, Instant::now()));
+    assert!(sync.deferred().is_empty());
+    block_on(sync.sync(&server, false)).unwrap();
+    assert!(server.held.borrow().contains(&sa));
+}
+
+#[test]
+fn unavailable_hashes_are_offered_again_after_they_age_out() {
+    let gone = sha(404);
+    let access = Discovering {
+        files: Files::default(),
+        hashes: vec![gone],
+        computed: std::sync::atomic::AtomicUsize::new(0),
+    };
+    let server = FakeServer::default();
+    let mut sync = RepoSync::new(Outbox::new(lib()), FileUploadPolicy::default(), access);
+    block_on(sync.sync(&server, false)).unwrap();
+    assert!(sync.outbox.knows(&gone));
+    for _ in 0..UNAVAILABLE_ROUNDS {
+        block_on(sync.sync(&server, false)).unwrap();
+    }
+    // Aged out on the last round, then offered and found missing again.
+    assert_eq!(
+        sync.files
+            .computed
+            .load(std::sync::atomic::Ordering::Relaxed),
+        2
+    );
+    // An explicit offer clears it at once.
+    sync.outbox
+        .offer(gone, pending(gone, Trigger::FirstExecution));
+    assert!(!sync.outbox.is_empty());
 }
