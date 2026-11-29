@@ -36,10 +36,10 @@
             const path_to_root = "../../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../../searchindex-263c5490.js";
+            window.path_to_searchindex_js = "../../searchindex-4b03c8d1.js";
         </script>
         <!-- Start loading toc.js asap -->
-        <script src="../../toc-2552358d.js"></script>
+        <script src="../../toc-d99f766a.js"></script>
     </head>
     <body>
     <div id="mdbook-help-container">
@@ -435,6 +435,19 @@ signer = "Example OS Publisher"         # optional: the image's signature publis
 </ul>
 <h2 id="stability"><a class="header" href="#stability">Stability</a></h2>
 <p>Unstable and not published. Anything may change.</p>
+<h2 id="scoped-learning"><a class="header" href="#scoped-learning">Scoped learning</a></h2>
+<p><code>learning::LearningRecorder</code> (#70) records what a learning window sees. For each execution or
+image load in <code>learning</code> mode it asks the running policy whether the file is a learning candidate
+(only the implicit deny would block it), applies the policy's learning scope and location rules
+(<code>palisade_policy::learning</code>), and reports each distinct file once per window as a <code>learning.item</code>
+event: learned (with whether a path rule is allowed) or not learned, with the reason
+(<code>denied_location</code>, <code>unknown_location</code>, <code>no_identity</code>, <code>over_limit</code>), its location class, its
+process ancestry and its user. A scope with triggers learns only after one fires, for
+<code>post_trigger_secs</code> of trusted time. Libraries loaded by a learned process are captured when
+<code>capture_modules</code> is on, still subject to the location rules. Items are bounded per window
+(50,000) and per hour (5,000); past either, learning pauses for the window and health says so.
+It only reports: no decision changes. Feeding it from the process monitor and the execution
+decision path is #59 and #113.</p>
 <hr>
 <p><small>Source: <a href="https://github.com/jusso-dev/palisade/blob/main/crates/palisade-agent/README.md"><code>crates/palisade-agent/README.md</code></a> on GitHub.</small></p>
 
