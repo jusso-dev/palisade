@@ -137,6 +137,58 @@ fn missing_config_is_a_usage_error() {
     assert!(err.contains("--config"), "{err}");
 }
 
+#[test]
+fn dev_server_starts_from_a_relative_directory() {
+    use std::io::{BufRead, BufReader};
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    // `cargo xtask vm hosted` passes a relative directory. The server once
+    // wrote it into its configuration as given, resolved it a second time
+    // against that file's folder, and exited without listening.
+    let cwd = temp_dir("dev-rel");
+    let [admin, agent] = free_ports();
+    let mut child = Command::new(BIN)
+        .current_dir(&cwd)
+        .args(["dev-server", "rel/server"])
+        .args(["--admin-port", &admin.to_string()])
+        .args(["--agent-port", &agent.to_string()])
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let stderr = child.stderr.take().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel::<String>();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+            if tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    let mut lines = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut listening = 0;
+    while listening < 2 && Instant::now() < deadline {
+        if let Ok(line) = rx.recv_timeout(Duration::from_millis(100)) {
+            if line.contains("\"listening\"") {
+                listening += 1;
+            }
+            lines.push(line);
+        }
+        if child.try_wait().unwrap().is_some() {
+            while let Ok(line) = rx.recv_timeout(Duration::from_millis(200)) {
+                lines.push(line);
+            }
+            break;
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    assert_eq!(listening, 2, "both listeners must bind: {lines:#?}");
+    let _ = std::fs::remove_dir_all(&cwd);
+}
+
 #[cfg(unix)]
 fn send_signal(child: &std::process::Child, sig: &str) {
     let status = Command::new("kill")

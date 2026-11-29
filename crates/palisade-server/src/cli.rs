@@ -203,6 +203,17 @@ fn dev_server(dir: &Path, admin_port: u16, agent_port: u16) -> ExitCode {
         eprintln!("error: {e}");
         return ExitCode::FAILURE;
     }
+    // The file paths go into server.toml, whose relative paths resolve
+    // against server.toml's own folder: a relative `dir` would be applied
+    // twice, and the server would not find its certificate.
+    let dir = match std::path::absolute(dir) {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("error: {}: {e}", dir.display());
+            return ExitCode::FAILURE;
+        }
+    };
+    let dir = dir.as_path();
     let Ok(localhost) = "localhost".parse::<DnsName>() else {
         return ExitCode::FAILURE;
     };

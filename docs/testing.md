@@ -186,9 +186,14 @@ cargo xtask vm hosted --current target/dist/current --next target/dist/next --di
 A scenario whose prerequisite did not pass is skipped with that reason; it is never run on a
 broken machine. The service reads its server settings from its environment until the installer
 writes them to the agent configuration (#57). The harness sets them in the service's
-`Environment` registry value, which only SYSTEM and Administrators can read. It passes them to
-PowerShell through the environment, never on a command line, and removes them before
-uninstalling.
+`Environment` registry value, which only SYSTEM and Administrators can read, then restarts the
+service: the service control manager hands a service its environment only when it starts it. A
+major upgrade removes and recreates the service, and the value with it, so the harness writes it
+again after the upgrade. It passes the values to PowerShell through the environment, never on a
+command line, and removes them before uninstalling. It runs Windows PowerShell 5.1 without
+`PSModulePath`, because a CI step started from PowerShell 7 leaves 7.x module folders there that
+5.1 cannot load. The program folder check reads the folder's SDDL with `icacls /save` rather than
+`Get-Acl`, and fails closed on rights it does not recognise.
 
 The results go to `--out` (default `target/vm-results/hosted`):
 
@@ -196,12 +201,17 @@ The results go to `--out` (default `target/vm-results/hosted`):
   failure message for every failed one;
 - `summary.md`, which is also added to the job summary;
 - `logs/`: the installer logs, the agent's own logs, the dev server's log and events, the System
-  and Application event logs (`.evtx`), and the service's configuration and security
-  descriptor. The registration code is redacted from every text file collected.
+  and Application event logs (`.evtx`) with their Palisade entries as text
+  (`System-palisade.txt`, `Application-palisade.txt`), the program folder's ACL, and the
+  service's configuration, state and security descriptor. The registration code is redacted
+  from every text file collected.
 
 No artefact action is on the CI allowlist ([ci.md](ci.md#runner-and-action-policy)), so CI shows
-the report in the job summary (`cargo xtask test-summary`) rather than uploading the logs. Run it
-on a disposable VM to keep them.
+the report in the job summary (`cargo xtask test-summary`) rather than uploading the logs. When a
+scenario fails, the harness also prints the end of the agent's log, the dev server's log, the
+Palisade event-log entries and the service state into the job log, in collapsible groups, with the
+registration code redacted. An `enrol` or check-in failure message carries the agent's last log
+lines too. Run it on a disposable VM to keep the full files.
 
 ### Corpus hook (#331)
 

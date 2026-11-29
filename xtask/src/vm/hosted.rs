@@ -10,7 +10,16 @@
 //! installer writes them to the agent's configuration (#57). The harness sets
 //! them as the service's own environment, in the `Environment` value of the
 //! service's registry key, which only SYSTEM and Administrators can read.
-//! It removes them again after the upgrade check.
+//! A running service reads its environment only when it starts, so the
+//! harness restarts it after writing the value ([`super::ENROL_STEPS`]).
+//! A major upgrade removes the service and creates it again, which drops
+//! the value, so the harness writes it again after the upgrade. It removes
+//! it before uninstalling.
+//!
+//! No artefact upload action is allowed in CI, so when a scenario fails the
+//! harness prints the end of the agent's log, the dev server's log and the
+//! service's event-log entries into the job log, with the registration code
+//! redacted. The full files are in `--out`/logs either way.
 
 use std::io::{BufRead as _, BufReader};
 use std::path::{Path, PathBuf};
@@ -18,7 +27,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use super::{Outcome, Scenario, ScenarioResult};
+use super::{EnrolStep, Outcome, Scenario, ScenarioResult};
 
 /// The service the package installs.
 const SERVICE: &str = "PalisadeAgent";
@@ -26,6 +35,12 @@ const SERVICE: &str = "PalisadeAgent";
 const ENROL_TIMEOUT: Duration = Duration::from_secs(180);
 /// How long a later check-in may take (the agent's interval is 60 s).
 const CHECKIN_TIMEOUT: Duration = Duration::from_secs(150);
+/// How long the dev server may take to start both listeners.
+const LISTEN_TIMEOUT: Duration = Duration::from_secs(60);
+/// Log lines a failure message carries, and lines the job log gets from
+/// each source after a failure.
+const MESSAGE_LINES: usize = 8;
+const REPORT_LINES: usize = 60;
 
 /// Parsed `vm hosted` options.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -60,18 +75,45 @@ fn run(program: &str, args: &[&str]) -> (bool, String) {
     }
 }
 
-fn powershell(script: &str) -> (bool, String) {
-    run(
-        "powershell.exe",
-        &[
+/// Windows PowerShell 5.1, ready for a `-Command` argument. `PSModulePath`
+/// is removed from its environment: a CI step run by PowerShell 7 leaves
+/// its own module folders there, and 5.1 then finds the 7.x modules first
+/// and cannot load them (`Get-Acl` failed with "the module could not be
+/// loaded"). Without the variable, 5.1 uses its default module path.
+fn powershell_command() -> Command {
+    let mut command = Command::new("powershell.exe");
+    command
+        .args([
             "-NoProfile",
             "-NonInteractive",
             "-ExecutionPolicy",
             "Bypass",
             "-Command",
-            script,
-        ],
-    )
+        ])
+        .env_remove("PSModulePath")
+        .stdin(Stdio::null());
+    command
+}
+
+/// Runs `command`; returns `(success, stdout + stderr)`.
+fn output(mut command: Command) -> (bool, String) {
+    match command.output() {
+        Ok(o) => (
+            o.status.success(),
+            format!(
+                "{}{}",
+                String::from_utf8_lossy(&o.stdout),
+                String::from_utf8_lossy(&o.stderr)
+            ),
+        ),
+        Err(e) => (false, format!("cannot run powershell: {e}")),
+    }
+}
+
+fn powershell(script: &str) -> (bool, String) {
+    let mut command = powershell_command();
+    command.arg(script);
+    output(command)
 }
 
 /// The service's state (`Running`, `Stopped`, …), or `None` if it does not
@@ -165,6 +207,11 @@ fn start_server(root: &Path, work: &Path) -> Result<DevServer, String> {
         return Err("cargo build -p palisade-server failed".to_owned());
     }
     let (admin, agent) = crate::e2e::free_ports()?;
+    // The dev server writes its TLS file paths into its configuration as
+    // given, and the configuration resolves relative paths against its own
+    // folder. With a relative `--out` the server printed its banner and
+    // exited, unable to find its certificate, so nothing ever enrolled.
+    let work = &std::path::absolute(work).map_err(|e| format!("{}: {e}", work.display()))?;
     let log = work.join("server.log");
     let log_file =
         std::fs::File::create(&log).map_err(|e| format!("cannot create {}: {e}", log.display()))?;
@@ -194,37 +241,76 @@ fn start_server(root: &Path, work: &Path) -> Result<DevServer, String> {
         Ok(b) => b,
         Err(_) => {
             let _ = child.kill();
-            return Err("the dev server did not print its registration code and CA pin".into());
+            return Err(format!(
+                "the dev server did not print its registration code and CA pin; its log ends:\n{}",
+                log_tail(&log, "", REPORT_LINES)
+            ));
         }
     };
-    Ok(DevServer {
+    let mut server = DevServer {
         child,
         admin_port: admin,
         pin: banner.pin,
         code: banner.code,
         events: banner.events,
         log,
-    })
+    };
+    // The banner comes before the listeners start, and a server that cannot
+    // start them exits: wait until both are up, or report why not.
+    let mut exited = None;
+    let up = wait_for(LISTEN_TIMEOUT, || {
+        if let Ok(Some(status)) = server.child.try_wait() {
+            exited = Some(status);
+            return true;
+        }
+        server_log(&server).is_some_and(|l| super::count_listening(&l) >= 2)
+    });
+    if let Some(status) = exited {
+        return Err(format!(
+            "the dev server exited ({status}); its log ends:\n{}",
+            log_tail(&server.log, &server.code, REPORT_LINES)
+        ));
+    }
+    if !up {
+        let _ = server.child.kill();
+        return Err(format!(
+            "the dev server did not start both listeners in {} s; its log ends:\n{}",
+            LISTEN_TIMEOUT.as_secs(),
+            log_tail(&server.log, &server.code, REPORT_LINES)
+        ));
+    }
+    Ok(server)
+}
+
+fn server_log(server: &DevServer) -> Option<String> {
+    std::fs::read_to_string(&server.log).ok()
+}
+
+/// The last `lines` non-empty lines of the file at `path`, redacted, or a
+/// note that it cannot be read.
+fn log_tail(path: &Path, code: &str, lines: usize) -> String {
+    match std::fs::read(path) {
+        Ok(bytes) => super::redact(&super::tail(&decode(&bytes), lines).join("\n"), code),
+        Err(e) => format!("({}: {e})", path.display()),
+    }
+}
+
+/// The agent's current log file.
+fn agent_log() -> PathBuf {
+    data_dir().join("logs").join("agent.log")
 }
 
 /// Sets (or with `None`, removes) the service's environment block. The
 /// values reach PowerShell through its own environment, never a command
 /// line, so the registration code does not show in a process listing.
-fn set_service_env(values: Option<&[(&str, &str)]>) -> (bool, String) {
+fn set_service_env(values: Option<&[(&str, String)]>) -> (bool, String) {
     let path = SERVICE_KEY;
     let Some(values) = values else {
         return powershell(&format!(
             "Remove-ItemProperty -Path '{path}' -Name Environment -ErrorAction SilentlyContinue; exit 0"
         ));
     };
-    let mut command = Command::new("powershell.exe");
-    command.args([
-        "-NoProfile",
-        "-NonInteractive",
-        "-ExecutionPolicy",
-        "Bypass",
-        "-Command",
-    ]);
+    let mut command = powershell_command();
     let mut items = Vec::new();
     for (i, (k, v)) in values.iter().enumerate() {
         let var = format!("PALISADE_VM_ENV_{i}");
@@ -235,13 +321,29 @@ fn set_service_env(values: Option<&[(&str, &str)]>) -> (bool, String) {
         "Set-ItemProperty -Path '{path}' -Name Environment -Type MultiString -Value @({}) -ErrorAction Stop",
         items.join(", ")
     ));
-    match command.stdin(Stdio::null()).output() {
-        Ok(o) => (
-            o.status.success(),
-            String::from_utf8_lossy(&o.stderr).into_owned(),
-        ),
-        Err(e) => (false, format!("cannot run powershell: {e}")),
+    output(command)
+}
+
+/// Writes the service's environment and restarts it, in
+/// [`super::ENROL_STEPS`] order, up to (not including) the waits.
+fn point_service_at(server: &DevServer) -> Result<(), String> {
+    let env = super::service_env(server.admin_port, &server.pin, &server.code);
+    for step in super::ENROL_STEPS {
+        match step {
+            EnrolStep::SetEnvironment => {
+                let (ok, out) = set_service_env(Some(&env[..]));
+                if !ok {
+                    return Err(format!(
+                        "cannot set the service environment: {}",
+                        out.trim()
+                    ));
+                }
+            }
+            EnrolStep::RestartService => restart_service()?,
+            EnrolStep::WaitForEnrolment | EnrolStep::WaitForIdentity => break,
+        }
     }
+    Ok(())
 }
 
 fn restart_service() -> Result<(), String> {
@@ -304,28 +406,20 @@ impl Run<'_> {
                 Ok(())
             }
             "enrol" => {
-                let server = format!("https://localhost:{}", self.server.admin_port);
-                let env = [
-                    ("PALISADE_SERVER", server.as_str()),
-                    ("PALISADE_CA_PIN", self.server.pin.as_str()),
-                    ("PALISADE_REGCODE", self.server.code.as_str()),
-                ];
-                let (ok, out) = set_service_env(Some(&env));
-                if !ok {
-                    return Err(format!(
-                        "cannot set the service environment: {}",
-                        out.trim()
-                    ));
-                }
-                restart_service()?;
+                point_service_at(&self.server)?;
                 if !wait_for(ENROL_TIMEOUT, || {
                     server_events(&self.server, "enrol.succeeded") > 0
                 }) {
-                    return Err("the dev server recorded no enrolment".into());
+                    return Err(self.with_agent_log(&format!(
+                        "the dev server recorded no enrolment in {} s",
+                        ENROL_TIMEOUT.as_secs()
+                    )));
                 }
                 let identity = data_dir().join("data").join("identity.bin");
                 if !wait_for(Duration::from_secs(30), || identity.is_file()) {
-                    return Err(format!("{} was not written", identity.display()));
+                    return Err(
+                        self.with_agent_log(&format!("{} was not written", identity.display()))
+                    );
                 }
                 Ok(())
             }
@@ -336,7 +430,7 @@ impl Run<'_> {
                     self.checkins_before_upgrade = server_events(&self.server, "agent.checkin");
                     Ok(())
                 } else {
-                    Err("the dev server recorded no check-in".into())
+                    Err(self.with_agent_log("the dev server recorded no check-in"))
                 }
             }
             "policy-delivery" => Err(format!("skip: {}", super::POLICY_DELIVERY_PENDING)),
@@ -379,10 +473,14 @@ impl Run<'_> {
             "check-in-after-upgrade" => {
                 let enrolments = server_events(&self.server, "enrol.succeeded");
                 let before = self.checkins_before_upgrade;
+                // The major upgrade deleted and recreated the service, and
+                // its `Environment` value with it: without the server URL
+                // the upgraded service would leave comms off.
+                point_service_at(&self.server)?;
                 if !wait_for(CHECKIN_TIMEOUT, || {
                     server_events(&self.server, "agent.checkin") > before
                 }) {
-                    return Err("no check-in after the upgrade".into());
+                    return Err(self.with_agent_log("no check-in after the upgrade"));
                 }
                 if server_events(&self.server, "enrol.succeeded") != enrolments {
                     return Err(
@@ -398,20 +496,19 @@ impl Run<'_> {
                     return Err(format!("sc sdshow failed: {}", sddl.trim()));
                 }
                 let mut problems = super::service_dacl_problems(sddl.trim());
-                // Standard users must not be able to change the program files.
-                let (ok, acl) = powershell(
-                    "(Get-Acl -Path (Join-Path $env:ProgramFiles 'Palisade')).Access | Where-Object { $_.AccessControlType -eq 'Allow' -and $_.IdentityReference -match 'Users|Everyone|Authenticated' -and $_.FileSystemRights -match 'Write|Modify|FullControl|Delete' } | ForEach-Object { $_.IdentityReference.Value + ': ' + $_.FileSystemRights }",
-                );
-                if !ok {
-                    problems.push(format!(
-                        "cannot read the program folder ACL: {}",
-                        acl.trim()
-                    ));
-                } else if !acl.trim().is_empty() {
-                    problems.push(format!("program folder: {}", acl.trim()));
-                }
                 std::fs::write(self.logs.join("service-sddl.txt"), sddl.as_bytes())
                     .map_err(|e| e.to_string())?;
+                // Standard users must not be able to change the program
+                // files. `icacls /save` writes the folder's descriptor as
+                // SDDL, with no PowerShell module involved.
+                match self.program_folder_sddl() {
+                    Ok(folder) => problems.extend(
+                        super::folder_dacl_problems(&folder)
+                            .into_iter()
+                            .map(|p| format!("program folder: {p}")),
+                    ),
+                    Err(e) => problems.push(format!("cannot read the program folder ACL: {e}")),
+                }
                 if problems.is_empty() {
                     Ok(())
                 } else {
@@ -506,24 +603,104 @@ impl Run<'_> {
                 &["epl", channel, &out.display().to_string(), "/ow:true"],
             );
         }
+        // The service control manager's and the agent's entries as text,
+        // which a job log can show, beside the `.evtx` files.
+        for (channel, name) in [("System", "System"), ("Application", "Application")] {
+            let text = recent_events(channel);
+            let _ = std::fs::write(
+                self.logs.join(format!("{name}-palisade.txt")),
+                super::redact(
+                    &super::events_mentioning(&text, "palisade").join("\n\n"),
+                    &code,
+                ),
+            );
+        }
         let (_, qc) = run("sc.exe", &["qc", SERVICE]);
         let _ = std::fs::write(self.logs.join("service-qc.txt"), qc);
+        let (_, query) = run("sc.exe", &["queryex", SERVICE]);
+        let _ = std::fs::write(self.logs.join("service-queryex.txt"), query);
+    }
+
+    /// A failure message with the end of the agent's log, so the job log
+    /// says why without the collected files.
+    fn with_agent_log(&self, why: &str) -> String {
+        format!(
+            "{why}; the agent's log ends:\n{}",
+            log_tail(&agent_log(), &self.server.code, MESSAGE_LINES)
+        )
+    }
+
+    /// Prints the evidence for a failed run into the job log: no artefact
+    /// action is allowed in CI, so this is the only way it leaves the
+    /// runner. Everything is redacted.
+    fn report(&self) {
+        let code = &self.server.code;
+        let section = |title: &str, body: &str| {
+            println!("::group::vm: {title}");
+            println!("{}", super::redact(body, code));
+            println!("::endgroup::");
+        };
+        section(
+            "the agent's log (last lines)",
+            &log_tail(&agent_log(), code, REPORT_LINES),
+        );
+        section(
+            "the dev server's log (last lines)",
+            &log_tail(&self.server.log, code, REPORT_LINES),
+        );
+        for channel in ["System", "Application"] {
+            let text = std::fs::read_to_string(self.logs.join(format!("{channel}-palisade.txt")))
+                .unwrap_or_default();
+            let events = super::tail(&text, REPORT_LINES).join("\n");
+            section(
+                &format!("{channel} event log entries for Palisade"),
+                &events,
+            );
+        }
+        let (_, query) = run("sc.exe", &["queryex", SERVICE]);
+        section("service state", &query);
+    }
+
+    /// The program folder's security descriptor, as SDDL.
+    fn program_folder_sddl(&self) -> Result<String, String> {
+        let folder = installed_pal()
+            .parent()
+            .map(Path::to_path_buf)
+            .ok_or("no program folder")?;
+        let saved = self.logs.join("program-folder-acl.txt");
+        let _ = std::fs::remove_file(&saved);
+        let (ok, out) = run(
+            "icacls.exe",
+            &[
+                &folder.display().to_string(),
+                "/save",
+                &saved.display().to_string(),
+            ],
+        );
+        if !ok {
+            return Err(format!("icacls /save failed: {}", out.trim()));
+        }
+        let bytes = std::fs::read(&saved).map_err(|e| format!("{}: {e}", saved.display()))?;
+        super::icacls_saved_sddl(&bytes).ok_or_else(|| {
+            format!(
+                "no SDDL in the icacls output: {:?}",
+                decode(&bytes).chars().take(200).collect::<String>()
+            )
+        })
     }
 }
 
-/// UTF-16LE (with a byte-order mark) or UTF-8.
+/// The newest events in `channel`, as `wevtutil` text.
+fn recent_events(channel: &str) -> String {
+    run(
+        "wevtutil.exe",
+        &["qe", channel, "/c:300", "/rd:true", "/f:text"],
+    )
+    .1
+}
+
 fn decode(bytes: &[u8]) -> String {
-    if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
-        let units: Vec<u16> = rest
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|c| u16::from_le_bytes(*c))
-            .collect();
-        String::from_utf16_lossy(&units)
-    } else {
-        String::from_utf8_lossy(bytes).into_owned()
-    }
+    super::decode_text(bytes)
 }
 
 /// Runs the plan; returns the results. Writes `junit.xml` and `summary.md`.
@@ -565,6 +742,12 @@ pub fn run_hosted(root: &Path, opts: &Options) -> Result<Vec<ScenarioResult>, St
         println!("vm: {:<24} {label}", scenario.name);
     }
     state.collect();
+    if results
+        .iter()
+        .any(|r| matches!(r.outcome, Outcome::Failed(_)))
+    {
+        state.report();
+    }
     let arch = if cfg!(target_arch = "aarch64") {
         "arm64"
     } else {

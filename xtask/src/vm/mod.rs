@@ -322,20 +322,30 @@ const NON_ADMIN_TRUSTEES: &[&str] = &[
     "S-1-1-0",
 ];
 
+/// The `(rights, trustee)` of each allow entry in the DACL of `sddl`.
+/// Deny entries and the SACL are left out.
+fn allow_aces(sddl: &str) -> Vec<(&str, &str)> {
+    let dacl = sddl
+        .split_once("D:")
+        .map_or("", |(_, rest)| rest.split("S:").next().unwrap_or(rest));
+    dacl.split(['(', ')'])
+        .filter_map(|ace| {
+            let fields: Vec<&str> = ace.split(';').collect();
+            match fields.as_slice() {
+                ["A", _flags, rights, _, _, trustee, ..] => Some((*rights, *trustee)),
+                _ => None,
+            }
+        })
+        .collect()
+}
+
 /// The allow entries in a service's SDDL (`sc.exe sdshow`) that give a
 /// standard user a right to stop, reconfigure or delete it. Empty when the
 /// service is protected.
 pub fn service_dacl_problems(sddl: &str) -> Vec<String> {
-    let dacl = sddl
-        .split_once("D:")
-        .map_or("", |(_, rest)| rest.split("S:").next().unwrap_or(rest));
     let mut problems = Vec::new();
-    for ace in dacl.split(['(', ')']).filter(|a| !a.is_empty()) {
-        let fields: Vec<&str> = ace.split(';').collect();
-        let [kind, _flags, rights, _, _, trustee, ..] = fields.as_slice() else {
-            continue;
-        };
-        if *kind != "A" || !NON_ADMIN_TRUSTEES.contains(trustee) {
+    for (rights, trustee) in allow_aces(sddl) {
+        if !NON_ADMIN_TRUSTEES.contains(&trustee) {
             continue;
         }
         let held: Vec<&str> = rights
@@ -349,6 +359,200 @@ pub fn service_dacl_problems(sddl: &str) -> Vec<String> {
         }
     }
     problems
+}
+
+/// File access bits that let a trustee change a folder or what is in it:
+/// add files or folders, write extended attributes or attributes, delete
+/// children, delete, change the DACL, take ownership, and generic all or
+/// write. Read and execute bits are not among them.
+const FILE_WRITE_RIGHTS: u32 =
+    0x2 | 0x4 | 0x10 | 0x40 | 0x100 | 0x1_0000 | 0x4_0000 | 0x8_0000 | 0x1000_0000 | 0x4000_0000;
+
+/// The access mask an SDDL rights string stands for: hex (`0x1200a9`),
+/// decimal, or two-letter codes (`FA`, `GXGR`, `CCDCLC…`). `None` for
+/// anything else, so an unexpected form is never read as "no rights".
+fn rights_mask(rights: &str) -> Option<u32> {
+    if let Some(hex) = rights
+        .strip_prefix("0x")
+        .or_else(|| rights.strip_prefix("0X"))
+    {
+        return u32::from_str_radix(hex, 16).ok();
+    }
+    if !rights.is_empty() && rights.bytes().all(|b| b.is_ascii_digit()) {
+        return rights.parse().ok();
+    }
+    if rights.is_empty() || !rights.len().is_multiple_of(2) {
+        return None;
+    }
+    let mut mask = 0u32;
+    for code in rights.as_bytes().chunks(2) {
+        mask |= match code {
+            b"FA" => 0x1F_01FF,
+            b"FR" => 0x12_0089,
+            b"FW" => 0x12_0116,
+            b"FX" => 0x12_00A0,
+            b"GA" => 0x1000_0000,
+            b"GX" => 0x2000_0000,
+            b"GW" => 0x4000_0000,
+            b"GR" => 0x8000_0000,
+            b"SD" => 0x1_0000,
+            b"RC" => 0x2_0000,
+            b"WD" => 0x4_0000,
+            b"WO" => 0x8_0000,
+            b"CC" => 0x1,
+            b"DC" => 0x2,
+            b"LC" => 0x4,
+            b"SW" => 0x8,
+            b"RP" => 0x10,
+            b"WP" => 0x20,
+            b"DT" => 0x40,
+            b"LO" => 0x80,
+            b"CR" => 0x100,
+            _ => return None,
+        };
+    }
+    Some(mask)
+}
+
+/// The allow entries in a folder's SDDL that let a standard user change
+/// the folder or its files (inherit-only entries included: the files get
+/// them). Empty when the folder is protected. A descriptor without a DACL,
+/// a null DACL, or rights in a form this does not know are problems too:
+/// the check fails closed.
+pub fn folder_dacl_problems(sddl: &str) -> Vec<String> {
+    let Some((_, dacl)) = sddl.trim().split_once("D:") else {
+        return vec![format!("no DACL in `{}`", sddl.trim())];
+    };
+    if dacl
+        .trim_start_matches(['P', 'A', 'I', 'R'])
+        .starts_with("NO_ACCESS_CONTROL")
+    {
+        return vec!["the folder has a null DACL: everyone has full control".to_owned()];
+    }
+    let mut problems = Vec::new();
+    for (rights, trustee) in allow_aces(sddl) {
+        if !NON_ADMIN_TRUSTEES.contains(&trustee) {
+            continue;
+        }
+        match rights_mask(rights) {
+            Some(mask) if mask & FILE_WRITE_RIGHTS != 0 => {
+                problems.push(format!("{trustee} can change it ({rights})"));
+            }
+            Some(_) => {}
+            None => problems.push(format!("{trustee} holds rights `{rights}` not understood")),
+        }
+    }
+    problems
+}
+
+/// One step of pointing the service at the dev server.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EnrolStep {
+    /// Write [`service_env`] to the service's `Environment` value.
+    SetEnvironment,
+    /// Restart the service. The service control manager hands a service
+    /// its `Environment` only when it starts the process, so a service that
+    /// was already running keeps running without the server settings.
+    RestartService,
+    /// Wait for the dev server to log `enrol.succeeded`.
+    WaitForEnrolment,
+    /// Wait for the identity file.
+    WaitForIdentity,
+}
+
+/// The `enrol` scenario's steps, in order. The restart comes after the
+/// environment is written and before any wait.
+pub const ENROL_STEPS: &[EnrolStep] = &[
+    EnrolStep::SetEnvironment,
+    EnrolStep::RestartService,
+    EnrolStep::WaitForEnrolment,
+    EnrolStep::WaitForIdentity,
+];
+
+/// UTF-16LE text, with or without a byte-order mark (`icacls /save` writes
+/// none), or else UTF-8.
+pub fn decode_text(bytes: &[u8]) -> String {
+    let utf16 = |b: &[u8]| {
+        let units: Vec<u16> = b
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_le_bytes(*c))
+            .collect();
+        String::from_utf16_lossy(&units)
+    };
+    if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
+        return utf16(rest);
+    }
+    // No mark: ASCII-range UTF-16LE has a zero in every odd byte.
+    let odd: Vec<u8> = bytes.iter().skip(1).step_by(2).copied().collect();
+    if bytes.len() >= 4 && bytes.len().is_multiple_of(2) && odd.iter().all(|b| *b == 0) {
+        return utf16(bytes);
+    }
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+/// The SDDL in an `icacls <path> /save <file>` file: each saved object is
+/// a name line followed by its descriptor line. Returns the first
+/// descriptor, the first line with a DACL or owner.
+pub fn icacls_saved_sddl(bytes: &[u8]) -> Option<String> {
+    decode_text(bytes)
+        .lines()
+        .map(|l| l.trim().trim_start_matches('\u{feff}'))
+        .find(|l| l.starts_with("O:") || l.starts_with("G:") || l.starts_with("D:"))
+        .map(str::to_owned)
+}
+
+/// The settings the harness gives the service, in its `Environment`
+/// registry value: the dev server's enrolment URL (the admin listener),
+/// its CA pin, and the registration code. The URL has the form the agent's
+/// `comms::config_from_env` accepts, `https://host:port` with nothing after
+/// it, and names `localhost`, which the dev server's certificate covers.
+pub fn service_env(admin_port: u16, pin: &str, code: &str) -> [(&'static str, String); 3] {
+    [
+        ("PALISADE_SERVER", format!("https://localhost:{admin_port}")),
+        ("PALISADE_CA_PIN", pin.to_owned()),
+        ("PALISADE_REGCODE", code.to_owned()),
+    ]
+}
+
+/// The events in `wevtutil qe … /f:text` output that mention `needle`
+/// (case-insensitively), newest first as `wevtutil /rd:true` gives them.
+pub fn events_mentioning<'a>(text: &'a str, needle: &str) -> Vec<&'a str> {
+    let needle = needle.to_ascii_lowercase();
+    let mut events = Vec::new();
+    let mut start = None;
+    for (i, _) in text.match_indices("Event[") {
+        if text[..i].is_empty() || text[..i].ends_with('\n') {
+            if let Some(s) = start {
+                events.push(&text[s..i]);
+            }
+            start = Some(i);
+        }
+    }
+    if let Some(s) = start {
+        events.push(&text[s..]);
+    }
+    events
+        .into_iter()
+        .map(str::trim_end)
+        .filter(|e| e.to_ascii_lowercase().contains(&needle))
+        .collect()
+}
+
+/// The last `n` non-empty lines of `text`.
+pub fn tail(text: &str, n: usize) -> Vec<&str> {
+    let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+    lines[lines.len().saturating_sub(n)..].to_vec()
+}
+
+/// How many lines of the dev server's JSON log have the message
+/// `listening`: one per listener that is up.
+pub fn count_listening(log: &str) -> usize {
+    log.lines()
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .filter(|v| v.pointer("/fields/message").and_then(|m| m.as_str()) == Some("listening"))
+        .count()
 }
 
 /// Replaces every occurrence of `secret` in `text`.
@@ -516,6 +720,125 @@ mod tests {
         assert_eq!(service_dacl_problems(open), ["BU holds RP,WP"]);
         // Deny entries and the SACL never count as grants.
         assert!(service_dacl_problems("D:(D;;RPWP;;;IU)S:(AU;FA;RPWP;;;WD)").is_empty());
+    }
+
+    #[test]
+    fn folder_dacls() {
+        // What the package gives Program Files\Palisade: inherited from
+        // Program Files, users read and execute only (FX/FR, GXGR).
+        let protected = "O:SYG:SYD:AI(A;OICIID;FA;;;S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464)(A;CIIOID;GA;;;S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464)(A;OICIID;FA;;;SY)(A;OICIIOID;GA;;;SY)(A;OICIID;FA;;;BA)(A;OICIIOID;GA;;;BA)(A;OICIID;0x1200a9;;;BU)(A;OICIIOID;GXGR;;;BU)(A;OICIIOID;GA;;;CO)(A;OICIID;0x1200a9;;;AC)(A;OICIIOID;GXGR;;;AC)";
+        assert_eq!(folder_dacl_problems(protected), Vec::<String>::new());
+        // Users may modify (0x1301bf), and generic write on what is inside.
+        let open = "O:BAD:(A;OICI;0x1301bf;;;BU)(A;OICIIO;GW;;;AU)(A;;FA;;;BA)";
+        assert_eq!(
+            folder_dacl_problems(open),
+            ["BU can change it (0x1301bf)", "AU can change it (GW)"]
+        );
+        assert_eq!(
+            folder_dacl_problems("D:(A;;FA;;;WD)"),
+            ["WD can change it (FA)"]
+        );
+        // Deny entries never count; unknown rights and odd descriptors fail
+        // closed.
+        assert!(folder_dacl_problems("D:(D;OICI;FA;;;BU)").is_empty());
+        assert_eq!(
+            folder_dacl_problems("D:(A;;ZZ;;;BU)"),
+            ["BU holds rights `ZZ` not understood"]
+        );
+        assert_eq!(folder_dacl_problems("O:SYG:SY").len(), 1);
+        assert_eq!(
+            folder_dacl_problems("D:NO_ACCESS_CONTROL"),
+            ["the folder has a null DACL: everyone has full control"]
+        );
+        assert_eq!(rights_mask("FA"), Some(0x1F_01FF));
+        assert_eq!(rights_mask("0x1200a9"), Some(0x12_00A9));
+        assert_eq!(rights_mask("1179817"), Some(0x12_00A9));
+        assert_eq!(rights_mask("GXGR"), Some(0xA000_0000));
+        assert_eq!(rights_mask("F"), None);
+        assert_eq!(rights_mask(""), None);
+        // Read and execute masks are not write rights; modify is.
+        assert_eq!(0x12_00A9 & FILE_WRITE_RIGHTS, 0);
+        assert_eq!(0xA000_0000 & FILE_WRITE_RIGHTS, 0);
+        assert_ne!(0x13_01BF & FILE_WRITE_RIGHTS, 0);
+    }
+
+    fn utf16le(text: &str, bom: bool) -> Vec<u8> {
+        let mut out = if bom { vec![0xFF, 0xFE] } else { Vec::new() };
+        for u in text.encode_utf16() {
+            out.extend_from_slice(&u.to_le_bytes());
+        }
+        out
+    }
+
+    #[test]
+    fn icacls_save_files_are_read() {
+        // `icacls <folder> /save <file>` writes UTF-16LE without a mark:
+        // the object's name, then its SDDL.
+        let sddl = "O:SYG:SYD:AI(A;OICIID;FA;;;SY)(A;OICIID;0x1200a9;;;BU)";
+        let saved = format!("Palisade\r\n{sddl}\r\n");
+        for bytes in [
+            utf16le(&saved, false),
+            utf16le(&saved, true),
+            saved.clone().into_bytes(),
+        ] {
+            assert_eq!(icacls_saved_sddl(&bytes).as_deref(), Some(sddl));
+        }
+        assert_eq!(icacls_saved_sddl(b"Palisade\r\n"), None);
+        assert_eq!(icacls_saved_sddl(b""), None);
+        assert_eq!(decode_text(&utf16le("héllo", false)), "héllo");
+        assert_eq!(decode_text(b"plain"), "plain");
+    }
+
+    #[test]
+    fn the_service_is_restarted_after_its_environment_is_set_and_before_any_wait() {
+        let at = |step| ENROL_STEPS.iter().position(|s| *s == step).unwrap();
+        assert_eq!(ENROL_STEPS[0], EnrolStep::SetEnvironment);
+        assert_eq!(
+            at(EnrolStep::RestartService),
+            at(EnrolStep::SetEnvironment) + 1
+        );
+        assert!(at(EnrolStep::RestartService) < at(EnrolStep::WaitForEnrolment));
+        assert!(at(EnrolStep::WaitForEnrolment) < at(EnrolStep::WaitForIdentity));
+    }
+
+    #[test]
+    fn the_service_environment_is_what_the_agent_reads() {
+        let env = service_env(50443, "sha256/00ff", "ABCD-EFGH-JKMN");
+        assert_eq!(
+            env,
+            [
+                ("PALISADE_SERVER", "https://localhost:50443".to_owned()),
+                ("PALISADE_CA_PIN", "sha256/00ff".to_owned()),
+                ("PALISADE_REGCODE", "ABCD-EFGH-JKMN".to_owned()),
+            ]
+        );
+        // The agent takes `https://host[:port]` with nothing after it, and
+        // the multi-string value takes NAME=value entries.
+        let url = &env[0].1;
+        let rest = url.strip_prefix("https://").unwrap();
+        assert!(!rest.contains(['/', '?', '#', '@']));
+        for (k, v) in &env {
+            assert!(!k.contains('=') && !v.contains(['\0', '\n']));
+        }
+    }
+
+    #[test]
+    fn failure_reports() {
+        assert_eq!(tail("a\n\nb\nc\n", 2), ["b", "c"]);
+        assert_eq!(tail("a\n", 5), ["a"]);
+        assert!(tail("", 3).is_empty());
+        let log = r#"{"fields":{"message":"listening","listener":"admin"}}
+{"fields":{"message":"listening","listener":"agent"}}
+{"fields":{"message":"cannot read server.crt"}}
+"#;
+        assert_eq!(count_listening(log), 2);
+        assert_eq!(count_listening("not json\n"), 0);
+        let events = "Event[0]:\r\n  Log Name: System\r\n  Description: \r\nThe Palisade Agent service entered the running state.\r\n\r\nEvent[1]:\r\n  Log Name: System\r\n  Description: Windows Update\r\n\r\nEvent[2]:\r\n  Description: palisade-agent: comms failed\r\n";
+        let found = events_mentioning(events, "Palisade");
+        assert_eq!(found.len(), 2);
+        assert!(found[0].starts_with("Event[0]:") && found[0].contains("running state"));
+        assert!(found[1].starts_with("Event[2]:"));
+        assert!(events_mentioning("", "palisade").is_empty());
     }
 
     #[test]
