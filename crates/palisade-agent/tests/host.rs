@@ -26,6 +26,7 @@ async fn run_until_starts_then_stops_on_request() {
             "config",
             "clock",
             "event-pipeline",
+            "resources",
             "inventory",
             "policy_cache"
         ]
@@ -44,6 +45,7 @@ async fn run_until_starts_then_stops_on_request() {
         [
             ("policy_cache", StopOutcome::Clean),
             ("inventory", StopOutcome::Clean),
+            ("resources", StopOutcome::Clean),
             ("event-pipeline", StopOutcome::Clean),
             ("clock", StopOutcome::Clean),
             ("config", StopOutcome::Clean)

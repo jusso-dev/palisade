@@ -323,7 +323,19 @@ fn with_events(
         )
         .with_clock_jumps(clock.subscribe()),
     );
-    let inventory = Arc::new(crate::inventory::subsystem::InventorySubsystem::for_platform());
+    // Resource budgets (#65): the device class from the platform profile
+    // (#68) picks the defaults; the inventory scan follows the governor.
+    let profile = crate::profile::Profile::current();
+    let resources = Arc::new(crate::perf::governor::ResourceGovernor::for_platform(
+        profile.device_class(),
+    ));
+    let inventory = Arc::new(
+        crate::inventory::subsystem::InventorySubsystem::for_platform().with_budgets(
+            resources.decision(),
+            resources.budgets().io_bytes_per_sec(),
+            Vec::new(),
+        ),
+    );
     // Not enrolled until #62: the first-install policy, and every bundle
     // refused. Enrolment supplies the target, store and record key.
     let policy = Arc::new(crate::policy_cache::PolicyCacheSubsystem::new(
@@ -334,7 +346,8 @@ fn with_events(
         Arc::new(SystemClock),
     ));
     let intake = events.intake();
-    let mut subsystems: Vec<Arc<dyn Subsystem>> = vec![config, clock, events, inventory, policy];
+    let mut subsystems: Vec<Arc<dyn Subsystem>> =
+        vec![config, clock, events, resources, inventory, policy];
     // Server communication (#223, #62), when an install-time server URL is
     // set. A bad value stops nothing else: it is logged and comms stays off.
     match crate::comms::config_from_env(|k| std::env::var(k).ok()) {

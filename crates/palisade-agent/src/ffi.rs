@@ -883,6 +883,132 @@ pub(crate) fn dpapi_unprotect(data: &[u8], entropy: &[u8]) -> io::Result<Vec<u8>
     take_blob(out)
 }
 
+// ---------------------------------------------------------------------------
+// Resources (#65)
+// ---------------------------------------------------------------------------
+
+/// What [`resource_sample`] read. `None` where a call failed.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct ResourceSample {
+    pub(crate) agent_cpu_us: Option<u64>,
+    pub(crate) system_cpu: Option<(u64, u64)>,
+    pub(crate) memory_bytes: Option<u64>,
+    pub(crate) free_disk_bytes: Option<u64>,
+    pub(crate) battery_pct: Option<u8>,
+}
+
+fn filetime_u64(t: FILETIME) -> u64 {
+    u64::from(t.dwHighDateTime) << 32 | u64::from(t.dwLowDateTime)
+}
+
+/// The agent's CPU time and memory, the system's CPU times, free space on
+/// the volume holding `data_dir`, and the battery charge when on battery,
+/// for the resource governor (#65).
+pub(crate) fn resource_sample(data_dir: Option<&std::path::Path>) -> ResourceSample {
+    use windows_sys::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
+    use windows_sys::Win32::System::ProcessStatus::{
+        K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS,
+    };
+    use windows_sys::Win32::System::Threading::GetSystemTimes;
+
+    let mut out = ResourceSample::default();
+    // SAFETY: no arguments; returns a pseudo-handle that needs no closing.
+    let me = unsafe { GetCurrentProcess() };
+    let mut times = [FILETIME::default(); 4];
+    let [created, exited, kernel, user] = &mut times;
+    // SAFETY: `me` is the current-process pseudo-handle, which has every
+    // access right; the four out pointers are distinct, live, writable
+    // `FILETIME`s.
+    let ok = unsafe {
+        GetProcessTimes(
+            me,
+            std::ptr::from_mut(created),
+            std::ptr::from_mut(exited),
+            std::ptr::from_mut(kernel),
+            std::ptr::from_mut(user),
+        )
+    };
+    if ok != 0 {
+        let [_, _, kernel, user] = times;
+        // 100 ns units to microseconds.
+        out.agent_cpu_us = Some((filetime_u64(kernel) + filetime_u64(user)) / 10);
+    }
+    let mut counters = PROCESS_MEMORY_COUNTERS {
+        cb: u32_len(size_of::<PROCESS_MEMORY_COUNTERS>()),
+        ..Default::default()
+    };
+    // SAFETY: `me` is the current-process pseudo-handle; `counters` is a
+    // live, writable structure whose size is passed and set in `cb`.
+    let ok = unsafe { K32GetProcessMemoryInfo(me, &raw mut counters, counters.cb) };
+    if ok != 0 {
+        out.memory_bytes = u64::try_from(counters.WorkingSetSize).ok();
+    }
+    let mut sys = [FILETIME::default(); 3];
+    let [idle, kernel, user] = &mut sys;
+    // SAFETY: three distinct, live, writable `FILETIME`s.
+    let ok = unsafe {
+        GetSystemTimes(
+            std::ptr::from_mut(idle),
+            std::ptr::from_mut(kernel),
+            std::ptr::from_mut(user),
+        )
+    };
+    if ok != 0 {
+        let [idle, kernel, user] = sys;
+        // Kernel time includes idle time.
+        let total = filetime_u64(kernel) + filetime_u64(user);
+        out.system_cpu = Some((total.saturating_sub(filetime_u64(idle)), total));
+    }
+    if let Some(dir) = data_dir
+        && let Ok(wide) = wide_path(dir)
+    {
+        let mut free = 0_u64;
+        // SAFETY: `wide` is a NUL-terminated UTF-16 path alive for the
+        // call; `free` is a live, writable local; the other two outputs
+        // are optional and passed as null.
+        let ok = unsafe {
+            windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW(
+                wide.as_ptr(),
+                &raw mut free,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        if ok != 0 {
+            out.free_disk_bytes = Some(free);
+        }
+    }
+    let mut power = SYSTEM_POWER_STATUS::default();
+    // SAFETY: `power` is a live, writable structure.
+    if unsafe { GetSystemPowerStatus(&raw mut power) } != 0
+        && power.ACLineStatus == 0
+        && power.BatteryLifePercent <= 100
+    {
+        out.battery_pct = Some(power.BatteryLifePercent);
+    }
+    out
+}
+
+/// Puts the calling thread in background mode (low CPU, I/O and memory
+/// priority) for background scans, or takes it out (#65).
+pub(crate) fn set_background_thread(on: bool) -> io::Result<()> {
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentThread, SetThreadPriority, THREAD_MODE_BACKGROUND_BEGIN,
+        THREAD_MODE_BACKGROUND_END,
+    };
+    let mode = if on {
+        THREAD_MODE_BACKGROUND_BEGIN
+    } else {
+        THREAD_MODE_BACKGROUND_END
+    };
+    // SAFETY: the current-thread pseudo-handle, which needs no closing, and
+    // a valid priority constant.
+    if unsafe { SetThreadPriority(GetCurrentThread(), mode) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -994,5 +1120,18 @@ mod tests {
             "{e:?}"
         );
         assert!(local_group_members("a\0b").is_err());
+    }
+
+    #[test]
+    fn the_resource_sample_reads_this_process() {
+        let dir = std::env::temp_dir();
+        let r = resource_sample(Some(&dir));
+        assert!(r.agent_cpu_us.is_some());
+        assert!(r.memory_bytes.is_some_and(|m| m > 0));
+        assert!(r.system_cpu.is_some_and(|(busy, total)| busy <= total));
+        assert!(r.free_disk_bytes.is_some());
+        assert!(resource_sample(None).free_disk_bytes.is_none());
+        set_background_thread(true).unwrap();
+        set_background_thread(false).unwrap();
     }
 }

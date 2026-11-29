@@ -7,9 +7,13 @@
 //! scanning` until every volume's first scan is complete, which the server
 //! shows as `WaitingForBaseline` (E05).
 //!
-//! The resource budgets are #65. Until then the [`PacedThrottle`] waits
-//! between batches at low priority, and every throttle stops at once when
-//! a stop is requested; the checkpoint lets the scan resume.
+//! The resource budgets (#65): with a [`crate::perf`] governor attached
+//! ([`InventorySubsystem::with_budgets`]), each tick's scan runs under a
+//! [`BudgetThrottle`] (CPU duty cycle, I/O token bucket, and the governor's
+//! pauses) on a background-mode thread, and the identifiers are metered.
+//! Without one, the [`PacedThrottle`] waits between batches at low
+//! priority. Every throttle stops at once when a stop is requested; the
+//! checkpoint lets the scan resume.
 
 #![forbid(unsafe_code)]
 
@@ -23,6 +27,7 @@ use super::engine::{Engine, Identifier, PollOutcome, Throttle, VolumeSource};
 use super::entry::Discovery;
 use super::scope::{InventoryScope, ScanPriority};
 use super::store::{InventoryStore, MemoryStore};
+use crate::perf::throttle::{BudgetThrottle, Meter, Metered, SharedDecision};
 use crate::platform::SystemClock;
 use crate::subsystem::{
     BoxFuture, Criticality, Health, Subsystem, SubsystemContext, SubsystemError,
@@ -96,6 +101,15 @@ pub struct InventorySubsystem {
     provider: Arc<dyn VolumeProvider>,
     store: Arc<Mutex<MemoryStore>>,
     health: Arc<Mutex<Health>>,
+    budget: Option<Budget>,
+}
+
+/// The resource budget a scan follows (#65).
+#[derive(Debug, Clone)]
+struct Budget {
+    decision: Arc<SharedDecision>,
+    meter: Arc<Meter>,
+    io_bytes_per_sec: u64,
 }
 
 impl std::fmt::Debug for InventorySubsystem {
@@ -117,7 +131,28 @@ impl InventorySubsystem {
             provider,
             store: Arc::new(Mutex::new(MemoryStore::default())),
             health: Arc::new(Mutex::new(Health::Degraded("Baseline: not started".into()))),
+            budget: None,
         }
+    }
+
+    /// Runs the scans under the resource budgets (#65): the governor's
+    /// `decision`, and at most `io_bytes_per_sec` read. `exclusions` are
+    /// validated inventory exclusions ([`crate::perf::exclusions`]) added
+    /// to the scope's excluded paths.
+    #[must_use]
+    pub fn with_budgets(
+        mut self,
+        decision: Arc<SharedDecision>,
+        io_bytes_per_sec: u64,
+        exclusions: Vec<String>,
+    ) -> Self {
+        self.scope.exclude_paths.extend(exclusions);
+        self.budget = Some(Budget {
+            decision,
+            meter: Arc::new(Meter::default()),
+            io_bytes_per_sec,
+        });
+        self
     }
 
     /// The subsystem for this platform: the Windows volumes on Windows,
@@ -143,6 +178,49 @@ impl InventorySubsystem {
     /// Whether the inventory is empty.
     pub fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+}
+
+/// A placeholder identifier, only while one is being wrapped.
+struct Unidentified;
+
+impl Identifier for Unidentified {
+    fn identify(&mut self, _key: super::entry::EntryKey) -> super::engine::Identified {
+        super::engine::Identified::Deferred
+    }
+}
+
+/// Background thread mode (low CPU, I/O and memory priority) for the
+/// current thread while it lives, on Windows (#65).
+struct BackgroundThread(bool);
+
+impl BackgroundThread {
+    fn enter() -> Self {
+        #[cfg(windows)]
+        {
+            match crate::ffi::set_background_thread(true) {
+                Ok(()) => Self(true),
+                Err(e) => {
+                    tracing::debug!(error = %e, "background thread mode unavailable");
+                    Self(false)
+                }
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            Self(false)
+        }
+    }
+}
+
+impl Drop for BackgroundThread {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        if self.0 {
+            let _ = crate::ffi::set_background_thread(false);
+        }
+        #[cfg(not(windows))]
+        let _ = self.0;
     }
 }
 
@@ -311,12 +389,41 @@ fn mark(
 /// the first, so listing the volumes stays off the async workers too.
 fn tick_once(this: &InventorySubsystem, worker: &Mutex<Option<Worker>>, stop: &Arc<AtomicBool>) {
     let mut slot = worker.lock().unwrap_or_else(PoisonError::into_inner);
-    let w =
-        slot.get_or_insert_with(|| Worker::new(&this.scope, this.provider.volumes(&this.scope)));
-    let mut throttle = PacedThrottle::new(Arc::clone(stop), this.scope.scan_priority);
+    let w = slot.get_or_insert_with(|| {
+        let mut volumes = this.provider.volumes(&this.scope);
+        if let Some(b) = &this.budget {
+            for v in &mut volumes {
+                let inner = std::mem::replace(&mut v.identifier, Box::new(Unidentified));
+                v.identifier = Box::new(Metered::new(inner, Arc::clone(&b.meter)));
+            }
+        }
+        Worker::new(&this.scope, volumes)
+    });
     let h = {
         let mut s = this.store.lock().unwrap_or_else(PoisonError::into_inner);
-        w.tick(&mut *s, &SystemClock, &mut throttle)
+        match &this.budget {
+            Some(b) => {
+                let _background = BackgroundThread::enter();
+                let mut throttle = BudgetThrottle::new(
+                    Arc::clone(stop),
+                    Arc::clone(&b.decision),
+                    Arc::clone(&b.meter),
+                    &SystemClock,
+                    b.io_bytes_per_sec,
+                );
+                let h = w.tick(&mut *s, &SystemClock, &mut throttle);
+                match (throttle.paused(), h) {
+                    (Some(reason), Health::Degraded(m)) => {
+                        Health::Degraded(format!("{m}; paused: {}", reason.as_str()))
+                    }
+                    (_, h) => h,
+                }
+            }
+            None => {
+                let mut throttle = PacedThrottle::new(Arc::clone(stop), this.scope.scan_priority);
+                w.tick(&mut *s, &SystemClock, &mut throttle)
+            }
+        }
     };
     set(&this.health, h);
 }
@@ -489,6 +596,61 @@ mod tests {
         assert_eq!(sub.dependencies(), ["config"]);
         assert!(NoVolumes.volumes(&InventoryScope::default()).is_empty());
         assert!(format!("{sub:?}").contains("InventorySubsystem"));
+    }
+
+    /// Gives the one test volume.
+    struct OneVolume;
+    impl VolumeProvider for OneVolume {
+        fn volumes(&self, _scope: &InventoryScope) -> Vec<Volume> {
+            vec![test_volume()]
+        }
+    }
+
+    #[test]
+    fn a_budgeted_tick_meters_the_scan_and_reports_a_pause() {
+        use crate::perf::schedule::{Decision, PauseReason};
+
+        let decision = Arc::new(SharedDecision::new(10_000));
+        let sub = InventorySubsystem::new(InventoryScope::default(), Arc::new(OneVolume))
+            .with_budgets(
+                Arc::clone(&decision),
+                u64::MAX,
+                vec![r"D:\Builds\obj".into()],
+            );
+        assert!(
+            sub.scope
+                .exclude_paths
+                .iter()
+                .any(|p| p == r"D:\Builds\obj")
+        );
+        let stop = Arc::new(AtomicBool::new(false));
+        // Paused: the scan does not start, and health says why.
+        decision.set(Decision::Pause(PauseReason::UserActive));
+        let worker = Mutex::new(None);
+        tick_once(&sub, &worker, &stop);
+        assert!(
+            matches!(sub.health(), Health::Degraded(m) if m.ends_with("paused: UserActive")),
+            "{:?}",
+            sub.health()
+        );
+        assert!(sub.is_empty());
+        // Running: the scan completes through the metered identifier.
+        decision.set(Decision::Run {
+            cpu_bp: 10_000,
+            shrink_caches: false,
+        });
+        tick_once(&sub, &worker, &stop);
+        assert_eq!(sub.health(), Health::Healthy);
+        assert_eq!(sub.len(), 1);
+        assert_eq!(
+            Unidentified.identify(crate::inventory::entry::EntryKey {
+                volume_serial: 0,
+                file_id: [0; 16]
+            }),
+            crate::inventory::engine::Identified::Deferred
+        );
+        // Background mode is entered and left without error.
+        drop(BackgroundThread::enter());
     }
 
     #[test]
