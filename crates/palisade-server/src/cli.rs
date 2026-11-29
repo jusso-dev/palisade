@@ -119,7 +119,7 @@ fn dev_unlock(dir: &Path, device: &str, ops: &[String]) -> ExitCode {
     use palisade_proto::pki::unlock::{Operation, Operations};
     let Ok(device) = device.parse::<Uuid7>() else {
         eprintln!("error: --device must be a device ID (a UUIDv7)");
-        return ExitCode::FAILURE;
+        return ExitCode::from(EXIT_CONFIG);
     };
     let mut parsed = Vec::new();
     for name in ops {
@@ -127,13 +127,13 @@ fn dev_unlock(dir: &Path, device: &str, ops: &[String]) -> ExitCode {
             Some(op) => parsed.push(*op),
             None => {
                 eprintln!("error: no operation `{name}`");
-                return ExitCode::FAILURE;
+                return ExitCode::from(EXIT_CONFIG);
             }
         }
     }
     let Some(ops) = Operations::new(&parsed) else {
         eprintln!("error: give at least one --op");
-        return ExitCode::FAILURE;
+        return ExitCode::from(EXIT_CONFIG);
     };
     let now = palisade_proto::pki::SystemClock.now();
     match crate::enrol::dev::issue_unlock(dir, HostId(device), ops, now) {
