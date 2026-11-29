@@ -36,7 +36,7 @@
             const path_to_root = "../../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../../searchindex-ee0e679a.js";
+            window.path_to_searchindex_js = "../../searchindex-a258b2fd.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../../toc-2f9a451d.js"></script>
@@ -252,8 +252,9 @@ file_size_mib = 10                    # 1..=1024; size limit of one log file
 <li>Enrolment (<code>comms::enrol</code>): generates a P-384 device key and posts the signed request. Before storing anything it checks three things: the issued certificate certifies this key, the root key hashes to the installed pin, and the trust set verifies under that root. A rejected code, a source outside the restrictions or a hardware-key requirement stops enrolment until an administrator acts. Rate limits and network failures are retried with backoff.</li>
 <li>Identity (<code>comms::identity</code>): the device and tenant IDs, the chain, the pinned root, the last accepted trust set, the check-in URL and the device key's PKCS#8, sealed in one file by a <code>Protector</code> (machine-scope DPAPI on Windows). A missing file means not enrolled. A corrupt or foreign one is an error, never a silent re-enrolment.</li>
 <li>Check-in (<code>comms::checkin</code>): posts versions and health over mTLS at the server's interval with ±20% jitter. Failures back off from 1 s up to four intervals, and <code>Retry-After</code> is honoured. It fetches a newer trust set and accepts it only through <code>TrustAnchor::accept</code>, then swaps it into the policy cache's <code>SharedTrust</code>. It fetches a newer or different bundle and hands it to <code>PolicyCache::activate</code>. A <code>device_rejected</code> reply stops check-in and reports unhealthy.</li>
+<li>Event upload (<code>comms::events</code>): <code>EventUploader</code> posts a batch of canonical events to <code>/v1/events</code> over the same mTLS client and maps the reply onto the event pipeline's answers (<code>UpTo(seq)</code>, <code>Nothing</code>, <code>Throttle</code>), so the pipeline's <code>Uploader</code> (#63) plugs in on top. <code>deliver_all</code> sends a fixed list until the server acknowledges all of it; the fake agent uses it.</li>
 <li>Subsystem (<code>comms::subsystem::CommsSubsystem</code>, non-critical): registered only when <code>PALISADE_SERVER</code> is set. Its inputs are <code>PALISADE_SERVER</code>, <code>PALISADE_CA_PIN</code>, <code>PALISADE_REGCODE</code>, and optionally <code>PALISADE_PROXY</code>, <code>NO_PROXY</code> and <code>PALISADE_DATA_DIR</code>, until the installer writes them into <code>agent.toml</code> (#57).</li>
-<li>Not yet: handing the enrolled target and record key to a policy cache built for this device, which needs #220's protected store (<code>CommsSubsystem::with_cache</code> takes them once it exists); the fake agent posting its events (#334, after the event pipeline #63); gRPC and the fallback triggers, push, relays, commands, PAC/WPAD, NTLM/Negotiate proxies, metered networks and network-change check-ins (#62); certificate renewal (#223).</li>
+<li>Not yet: handing the enrolled target and record key to a policy cache built for this device, which needs #220's protected store (<code>CommsSubsystem::with_cache</code> takes them once it exists); the event pipeline delivering through <code>EventUploader</code> (#63); gRPC and the fallback triggers, push, relays, commands, PAC/WPAD, NTLM/Negotiate proxies, metered networks and network-change check-ins (#62); certificate renewal (#223).</li>
 </ul>
 <h3 id="adding-a-subsystem"><a class="header" href="#adding-a-subsystem">Adding a subsystem</a></h3>
 <p>Implement <code>Subsystem</code>, give it a stable <code>name</code>, choose its <code>criticality</code> and list the names it depends on in <code>dependencies</code> (usually at least <code>config</code>). Construct it in <code>host::builtin_subsystems</code> with what it needs, such as a <code>ConfigSubsystem::subscribe</code> receiver, after the subsystems it depends on. In <code>run</code>, subscribe to <code>ctx.host_events()</code> if it needs OS notifications, call <code>ctx.set_ready()</code> once initialised, and return by the deadline <code>ctx.stopped()</code> gives.</p>
@@ -360,8 +361,13 @@ only through the platform traits: process, parent and grandparent (from the proc
 ancestry), user and session, image hash and signer, and the host. Every event passes
 <code>Event::validate</code>, is numbered (<code>seq</code>) and linked to the previous one (<code>prev_hash</code>; a plain
 SHA-256 placeholder until the keyed chain in #220 and #202), and the same scenario always gives the
-same events. Decisions are scripted, not evaluated (evaluation comes with the policy cache, #61).
-Sending the events to a server needs the agent endpoints and enrolment (#62, #126, #223).</p>
+same events. Decisions are scripted, not evaluated (evaluation comes with the policy cache, #61).</p>
+<p>With <code>PALISADE_SERVER</code>, <code>PALISADE_CA_PIN</code> and <code>PALISADE_REGCODE</code> set, <code>--simulate</code> sends the events
+to that server instead of standard output (<code>simulate::online</code>, #334): it enrols, checks in once,
+replays the scenario with the device and tenant IDs the server assigned, and uploads the events
+until all are acknowledged. It exits non-zero if the server rejects any of them.
+<code>palisade-server dev-server</code> is the server to run it against, and <code>cargo xtask e2e</code> runs the two
+together.</p>
 <p>A scenario is strict TOML (unknown keys are errors, at most 1 MiB and 10,000 steps). The built-in
 one is <a href="https://github.com/jusso-dev/palisade/blob/main/crates/palisade-agent/scenarios/default.toml"><code>scenarios/default.toml</code></a>.</p>
 <pre><code class="language-toml">start = "2026-01-05T09:00:00.000000Z"   # the simulated wall clock at start

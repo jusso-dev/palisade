@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"fn":["run"],"mod":["scenario"],"struct":["JsonLines","SimulateError"]};
+window.SIDEBAR_ITEMS = {"fn":["run"],"mod":["online","scenario"],"struct":["JsonLines","SimulateError"]};

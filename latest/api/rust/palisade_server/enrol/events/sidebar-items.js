@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["BatchRefusal","Stored"],"fn":["ingest"],"struct":["MemoryEvents"],"trait":["EventStore"]};

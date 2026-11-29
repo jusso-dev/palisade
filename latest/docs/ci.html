@@ -36,7 +36,7 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-ee0e679a.js";
+            window.path_to_searchindex_js = "../searchindex-a258b2fd.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-2f9a451d.js"></script>
@@ -213,6 +213,7 @@ type.</p>
 <tr><td><code>fuzz</code></td><td>ubuntu-latest, 6 shards</td><td>After <code>fuzz-locks</code>, <code>cargo xtask fuzz --shard I/6</code> in each of 6 parallel jobs: together, every cargo-fuzz target, seeded from the test fixtures, for 60 s each, on the pinned nightly</td></tr>
 <tr><td><code>bench</code></td><td>ubuntu-latest</td><td><code>cargo test --bench &lt;name&gt;</code> for every criterion bench: builds them and runs each benchmark once, without timing</td></tr>
 <tr><td><code>postgres</code></td><td>ubuntu-latest</td><td><code>cargo nextest run -p palisade-server --test postgres --locked --profile ci</code> against a Postgres 17 service container (official image, pinned by digest), with <code>PALISADE_TEST_DATABASE_ADMIN_URL</code> set. Elsewhere those tests skip themselves. <code>cargo xtask ci</code> runs this step only when that variable is set locally</td></tr>
+<tr><td><code>e2e</code></td><td>ubuntu-latest</td><td><code>cargo xtask e2e</code>: builds <code>palisade-server</code> and <code>palisade-agent</code> (with <code>test-util</code>), starts <code>palisade-server dev-server</code> on free loopback ports, runs <code>palisade-agent --simulate</code> against it, and checks that every simulated event reached the server's <code>events.jsonl</code> once, numbered without a gap, naming the enrolled device (<a href="https://github.com/jusso-dev/palisade/issues/334">#334</a>). The two binaries are separate processes because the agent may not link the server (ADR 0003). <code>cargo xtask ci</code> runs it on Linux and macOS</td></tr>
 <tr><td><code>msrv</code></td><td>ubuntu-latest</td><td><code>cargo +1.94.0 check --workspace --all-targets --all-features --locked</code>, after checking that the version matches <code>rust-version</code> in <code>Cargo.toml</code></td></tr>
 <tr><td><code>docs</code></td><td>ubuntu-latest</td><td><code>cargo doc --workspace --no-deps --all-features --locked</code> with <code>RUSTDOCFLAGS=-D warnings</code></td></tr>
 <tr><td><code>docs-book</code></td><td>ubuntu-latest</td><td><code>cargo xtask docs check</code>, then <code>cargo xtask docs build</code>: the documentation site, with every warning an error and every internal link checked (see <a href="#documentation-site">Documentation site</a>)</td></tr>

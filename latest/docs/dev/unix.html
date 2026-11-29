@@ -36,7 +36,7 @@
             const path_to_root = "../../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../../searchindex-ee0e679a.js";
+            window.path_to_searchindex_js = "../../searchindex-a258b2fd.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../../toc-2f9a451d.js"></script>
@@ -313,15 +313,29 @@ chain link, and is the same on every run. The built-in scenario is
 and the <a href="../../crates/palisade-agent/index.html#the-fake-agent">agent README</a> documents the format.</p>
 <pre><code class="language-sh">cargo run -q -p palisade-agent --features test-util -- --simulate | jq -c '{seq, event_type, outcome}'
 </code></pre>
-<p>The fake agent cannot send its events to a server yet: event upload comes with the event pipeline
-(<a href="https://github.com/jusso-dev/palisade/issues/63">#63</a>) and
-<a href="https://github.com/jusso-dev/palisade/issues/334">#334</a>. Until then, pipe its output into
-whatever you are building.</p>
-<p>An agent can already enrol with a development server and check in. Start the server, which prints a
-registration code and the CA pin:</p>
+<h3 id="the-fake-agent-and-a-development-server"><a class="header" href="#the-fake-agent-and-a-development-server">The fake agent and a development server</a></h3>
+<p>The fake agent can also enrol with a development server and upload its events to it
+(<a href="https://github.com/jusso-dev/palisade/issues/334">#334</a>), so server and console work needs no
+Windows machine. Start the server, which prints a registration code, the CA pin and where it writes
+the events it receives:</p>
 <pre><code class="language-sh">cargo run -p palisade-server -- dev-server /tmp/palisade-dev
 </code></pre>
-<p>Then run the agent in the foreground with those values:</p>
+<p>In another terminal, run the fake agent with those values:</p>
+<pre><code class="language-sh">PALISADE_SERVER=https://localhost:8443 PALISADE_CA_PIN=sha256/&lt;hex&gt; PALISADE_REGCODE=&lt;code&gt; \
+    cargo run -p palisade-agent --features test-util -- --simulate
+</code></pre>
+<p>It enrols (the server authenticated by the pin), checks in once over mTLS on port 8444, replays the
+scenario with the device and tenant IDs the server assigned, and uploads the events to
+<code>POST /v1/events</code>, sending again anything the server does not acknowledge. The server checks each
+event against the schema and the enrolled device, and appends every new one to
+<code>/tmp/palisade-dev/events.jsonl</code>:</p>
+<pre><code class="language-sh">jq -c '{seq, event_type, outcome}' /tmp/palisade-dev/events.jsonl
+</code></pre>
+<p>Each run enrols a new device (nothing persists). The code allows any number of enrolments while the
+server runs. <code>cargo xtask e2e</code> does all of this with free ports and checks that every event
+arrived; CI runs it on Linux.</p>
+<h3 id="the-real-agent-and-a-development-server"><a class="header" href="#the-real-agent-and-a-development-server">The real agent and a development server</a></h3>
+<p>The real agent enrols and checks in the same way. Run it in the foreground with the server's values:</p>
 <pre><code class="language-sh">PALISADE_SERVER=https://localhost:8443 PALISADE_CA_PIN=sha256/&lt;hex&gt; PALISADE_REGCODE=&lt;code&gt; \
     cargo run -p palisade-agent -- --console
 </code></pre>
