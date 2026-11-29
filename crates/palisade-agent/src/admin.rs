@@ -13,11 +13,13 @@
 //!
 //! - the configuration is rendered by [`crate::settings::Effective::render`], which shows
 //!   secret settings as `<redacted>`;
-//! - the server settings show the registration code as `<redacted>` and
-//!   the proxy without its credentials;
-//! - logs pass through [`redact`] (secret-looking arguments, `Bearer` and
-//!   `Basic` credentials, registration codes and tokens, PEM private keys)
-//!   before they are copied;
+//! - the server settings show the registration code as `<redacted>`, and
+//!   the server and proxy URLs only as the agent parses them, never with
+//!   credentials;
+//! - logs pass through [`redact`] (secret-looking arguments and quoted
+//!   JSON-style members, `Bearer` and `Basic` credentials, registration
+//!   codes and tokens, PEM private keys) before they are copied, and so do
+//!   the free-text fields of the health snapshot ([`redact_snapshot`]);
 //! - the identity file, device key and enrolment token are never read.
 //!
 //! The bundle is a plain directory. Packaging it as an archive encrypted to
@@ -60,6 +62,17 @@ pub const LOG_PATTERNS: &[&str] = &[
     r#"(?:regcode|reg[_-]?code|registration[_ -]?code|(?:enrol|enroll|enrolment|enrollment)[_ -]?token|authorization|private[_ -]?key)\s*[=:]\s*(?:"[^"]*"|'[^']*'|\S+)"#,
     // PEM private keys, whole.
     r"-----BEGIN[^-]*PRIVATE KEY-----[^-]*-----END[^-]*PRIVATE KEY-----",
+    // The same names as quoted keys, as in JSON (`{"authToken":"x"}`,
+    // `"password": "x"`, `'apiKey': 'x'`, or `\"token\":\"x\"` escaped
+    // inside a JSON string), with any prefix or suffix on the name. A
+    // quoted value is removed up to its closing quote, or to the end of the
+    // line when it is cut off.
+    concat!(
+        r#"\\?["'][A-Za-z0-9_.-]*"#,
+        r"(?:pass(?:word|wd|phrase)?|pwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|regcode|reg[_-]?code|registration[_-]?code|authorization|credentials?)",
+        r#"[A-Za-z0-9_.-]*\\?["']\s*[=:]\s*"#,
+        r#"(?:\\?"(?:[^"\\\n]|\\[^\n])*"?|'[^'\n]*'?|[^\s,;}\]]+)"#,
+    ),
 ];
 
 /// The redactor for logs and other text that goes into a bundle.
@@ -76,6 +89,49 @@ pub fn redactor() -> Redactor {
 #[must_use]
 pub fn redact(redactor: &Redactor, text: &str) -> String {
     redactor.redact(text)
+}
+
+/// `snapshot` with every free-text field passed through `redactor`, for
+/// the bundle: subsystem messages and degraded reasons are subsystem text
+/// and may quote a credential. The schema is unchanged; a field redaction
+/// would leave empty is left out, or becomes the marker if it is required.
+#[must_use]
+pub fn redact_snapshot(redactor: &Redactor, snapshot: &Snapshot) -> Snapshot {
+    use palisade_proto::comms::health::{HealthDetail, SubsystemHealth, clip};
+    use palisade_proto::events::{BoundedVec, Text};
+    fn scrub<const MAX: usize>(r: &Redactor, t: &Text<MAX>) -> Option<Text<MAX>> {
+        clip(&r.redact(t.as_str()))
+    }
+    let marker = || palisade_policy::trace::privacy::REDACTED;
+    let d = &snapshot.detail;
+    let reasons = d
+        .degraded_reasons
+        .iter()
+        .filter_map(|t| scrub(redactor, t))
+        .collect();
+    let rows = d
+        .subsystems
+        .iter()
+        .filter_map(|row| {
+            Some(SubsystemHealth {
+                name: scrub(redactor, &row.name).or_else(|| clip(marker()))?,
+                status: row.status,
+                message: row.message.as_ref().and_then(|m| scrub(redactor, m)),
+                restarts: row.restarts,
+            })
+        })
+        .collect();
+    Snapshot {
+        written_at: snapshot.written_at,
+        agent_version: redactor.redact(&snapshot.agent_version),
+        detail: HealthDetail {
+            state: d.state,
+            protection: d.protection,
+            // Never longer than the lists they come from.
+            degraded_reasons: BoundedVec::new(reasons).unwrap_or_default(),
+            subsystems: BoundedVec::new(rows).unwrap_or_default(),
+        },
+    }
 }
 
 /// The text `--status` prints for `snapshot`, and its exit code. `now` is
@@ -137,7 +193,8 @@ pub fn status_text(snapshot: Option<&Snapshot>, now_micros: i64) -> (String, u8)
 }
 
 /// The server settings, as `--show-config` prints them: the registration
-/// code redacted and the proxy without credentials.
+/// code redacted, and the server and proxy only as the agent parses them,
+/// so credentials in either URL are never shown.
 #[must_use]
 pub fn comms_settings(var: impl Fn(&str) -> Option<String>) -> String {
     let mut out = String::new();
@@ -146,7 +203,15 @@ pub fn comms_settings(var: impl Fn(&str) -> Option<String>) -> String {
             let _ = writeln!(out, "{key} = {v}  # environment");
         }
     };
-    line("PALISADE_SERVER", var("PALISADE_SERVER"));
+    // The agent refuses a server URL with anything but a host and port, so
+    // a value it would refuse (credentials included) is never shown.
+    line(
+        "PALISADE_SERVER",
+        var("PALISADE_SERVER").map(|v| match crate::comms::transport::Endpoint::parse(&v) {
+            Ok(endpoint) => endpoint.to_string(),
+            Err(_) => "<invalid; redacted>".to_owned(),
+        }),
+    );
     line("PALISADE_CA_PIN", var("PALISADE_CA_PIN"));
     line(
         "PALISADE_REGCODE",
@@ -260,10 +325,12 @@ pub fn support_bundle(
         &mut bundle,
     )?;
     match inputs.data_dir.as_deref().map(crate::health::read_snapshot) {
-        Some(Ok(Some(snapshot))) => match serde_json::to_string_pretty(&snapshot) {
-            Ok(json) => write("health.json", &json, &mut bundle)?,
-            Err(e) => bundle.skipped.push(format!("health.json: {e}")),
-        },
+        Some(Ok(Some(snapshot))) => {
+            match serde_json::to_string_pretty(&redact_snapshot(&redactor, &snapshot)) {
+                Ok(json) => write("health.json", &json, &mut bundle)?,
+                Err(e) => bundle.skipped.push(format!("health.json: {e}")),
+            }
+        }
         Some(Ok(None)) => bundle
             .skipped
             .push("health.json: no snapshot in the data directory".to_owned()),

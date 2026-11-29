@@ -110,7 +110,9 @@ pub fn agent_status(state: &AgentState) -> AgentStatus {
 
 /// The health detail for `report`, with `policy` if the agent has one.
 /// Text is cut to its bound and lists to [`MAX_HEALTH_ITEMS`], so building
-/// it never fails.
+/// it never fails. When there are more subsystems than rows, the last row
+/// stands for the ones left out, with the worst of their statuses, so the
+/// summary still counts every subsystem.
 #[must_use]
 pub fn detail(report: &HealthReport, policy: Option<&PolicyFacts>) -> HealthDetail {
     let reasons: Vec<_> = match &report.state {
@@ -118,10 +120,9 @@ pub fn detail(report: &HealthReport, policy: Option<&PolicyFacts>) -> HealthDeta
         AgentState::FailSafe(r) => clip(r).into_iter().collect(),
         _ => Vec::new(),
     };
-    let rows: Vec<SubsystemHealth> = report
+    let mut rows: Vec<SubsystemHealth> = report
         .subsystems
         .iter()
-        .take(MAX_HEALTH_ITEMS)
         .filter_map(|row| {
             let (status, message) = check_status(row);
             Some(SubsystemHealth {
@@ -132,12 +133,45 @@ pub fn detail(report: &HealthReport, policy: Option<&PolicyFacts>) -> HealthDeta
             })
         })
         .collect();
+    if rows.len() > MAX_HEALTH_ITEMS {
+        let rest = rows.split_off(MAX_HEALTH_ITEMS - 1);
+        rows.extend(omitted(&rest));
+    }
     HealthDetail {
         state: agent_status(&report.state),
         protection: protection(&report.state, policy),
         degraded_reasons: bounded(reasons),
         subsystems: bounded(rows),
     }
+}
+
+/// The row standing for `rest`, the subsystems past the row bound: the
+/// worst of their statuses and the sum of their restarts.
+fn omitted(rest: &[SubsystemHealth]) -> Option<SubsystemHealth> {
+    let rank = |s: CheckStatus| match s {
+        CheckStatus::Ok => 0,
+        CheckStatus::Warn => 1,
+        CheckStatus::Fail => 2,
+    };
+    let status = rest
+        .iter()
+        .map(|r| r.status)
+        .max_by_key(|s| rank(*s))
+        .unwrap_or(CheckStatus::Ok);
+    let worst = rest.iter().filter(|r| r.status == status).count();
+    let message = match status {
+        CheckStatus::Ok => None,
+        CheckStatus::Warn => Some(format!("{worst} of them warn")),
+        CheckStatus::Fail => Some(format!("{worst} of them fail")),
+    };
+    Some(SubsystemHealth {
+        name: clip(&format!("+{} more", rest.len()))?,
+        status,
+        message: message.as_deref().and_then(clip::<MAX_HEALTH_TEXT>),
+        restarts: rest
+            .iter()
+            .fold(0u32, |sum, r| sum.saturating_add(r.restarts)),
+    })
 }
 
 fn bounded<T>(mut items: Vec<T>) -> BoundedVec<T, MAX_HEALTH_ITEMS> {
@@ -151,11 +185,12 @@ pub fn policy_facts(
     cache: &crate::policy_cache::PolicyCache,
     now: palisade_proto::events::Timestamp,
 ) -> PolicyFacts {
+    // One status, so every fact describes the same policy.
     let status = cache.status(now);
     PolicyFacts {
         load: status.load,
         stale: status.staleness.is_some_and(|s| s.is_stale()),
-        mode: cache.current().policy().policy().document().policy.mode,
+        mode: status.mode,
     }
 }
 

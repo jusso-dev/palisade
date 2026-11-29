@@ -175,6 +175,9 @@ struct State {
     repo_refused: Vec<palisade_proto::comms::repo::RefusalReason>,
     /// Check-in bodies received.
     check_ins: Vec<palisade_proto::comms::CheckIn>,
+    /// The next answers to check-ins, as (status, `Retry-After`); then
+    /// success.
+    checkin_failures: std::collections::VecDeque<(u16, Option<u32>)>,
 }
 
 struct Server {
@@ -278,9 +281,11 @@ async fn serve(listener: TcpListener, acceptor: TlsAcceptor, server: Arc<Server>
                 String::from_utf8_lossy(&buf[..buf.iter().position(|&b| b == b'\r').unwrap()])
                     .into_owned();
             let body = &buf[head_end..head_end + len];
-            let (status, ctype, out) = server.handle(&line, body, cert.as_deref());
+            let (status, ctype, out, retry_after) = server.reply(&line, body, cert.as_deref());
+            let retry_after =
+                retry_after.map_or(String::new(), |s| format!("Retry-After: {s}\r\n"));
             let reply = format!(
-                "HTTP/1.1 {status} X\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                "HTTP/1.1 {status} X\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\n{retry_after}Connection: close\r\n\r\n",
                 out.len()
             );
             let _ = tls.write_all(reply.as_bytes()).await;
@@ -299,6 +304,24 @@ fn problem(status: u16, code: ErrorCode) -> (u16, &'static str, Vec<u8>) {
 }
 
 impl Server {
+    /// [`Self::handle`], or the next queued check-in failure.
+    fn reply(
+        &self,
+        line: &str,
+        body: &[u8],
+        cert: Option<&[u8]>,
+    ) -> (u16, &'static str, Vec<u8>, Option<u32>) {
+        if line.starts_with("POST /v1/checkin ") && self.known(cert) {
+            let mut s = self.state.lock().unwrap();
+            if let Some((status, after)) = s.checkin_failures.pop_front() {
+                s.check_ins.push(serde_json::from_slice(body).unwrap());
+                return (status, "application/json", Vec::new(), after);
+            }
+        }
+        let (status, ctype, out) = self.handle(line, body, cert);
+        (status, ctype, out, None)
+    }
+
     fn handle(&self, line: &str, body: &[u8], cert: Option<&[u8]>) -> (u16, &'static str, Vec<u8>) {
         match line {
             l if l.starts_with("POST /v1/enrol ") => self.enrol(body),
@@ -1250,8 +1273,9 @@ async fn check_ins_carry_health_and_a_nudge_checks_in_early() {
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
     assert_eq!(count(), 3);
-    nudge.notify_one();
+    // Timed from before the nudge, so the gap is measured in full.
     let started = std::time::Instant::now();
+    nudge.notify_one();
     for _ in 0..800 {
         if count() == 4 {
             break;
@@ -1261,6 +1285,71 @@ async fn check_ins_carry_health_and_a_nudge_checks_in_early() {
     assert_eq!(count(), 4);
     assert!(started.elapsed() >= checkin::MIN_NUDGE_GAP);
     assert!(started.elapsed() < std::time::Duration::from_secs(8));
+    stop_tx.send(()).unwrap();
+    task.await.unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_nudge_never_cuts_a_retry_wait_short() {
+    let env = start("ABCDEFGHJKMN").await;
+    let dir = data_dir("nudge-retry");
+    let config = CommsConfig {
+        data_dir: dir.clone(),
+        enrol: Some(enrol_config(&env, "ABCDEFGHJKMN", env.server.pki.pin())),
+        proxy: None,
+        no_proxy: Vec::new(),
+    };
+    let (identity, store) = load_or_enrol(
+        &config,
+        Box::new(MemoryProtector::new().unwrap()),
+        device_facts("ws-01").unwrap(),
+        now(),
+    )
+    .await
+    .unwrap();
+    let ctx = context(&identity, store, &config, None, None, now()).unwrap();
+
+    // The first round is refused with `Retry-After: 9`; a nudge right after
+    // must not start a round before those 9 s are up.
+    env.server
+        .state
+        .lock()
+        .unwrap()
+        .checkin_failures
+        .push_back((503, Some(9)));
+    let nudge = Arc::new(tokio::sync::Notify::new());
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let task = tokio::spawn(run(
+        ctx,
+        now,
+        async {
+            let _ = stop_rx.await;
+        },
+        Some(Arc::clone(&nudge)),
+    ));
+    let count = || env.server.state.lock().unwrap().check_ins.len();
+    for _ in 0..200 {
+        if count() == 1 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert_eq!(count(), 1);
+    let refused = std::time::Instant::now();
+    nudge.notify_one();
+    // A nudge would start a round after `MIN_NUDGE_GAP` (5 s).
+    tokio::time::sleep(checkin::MIN_NUDGE_GAP + std::time::Duration::from_secs(2)).await;
+    assert_eq!(count(), 1, "a nudge cut the Retry-After wait short");
+    // The retry itself still comes once the wait is over.
+    for _ in 0..600 {
+        if count() == 2 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert_eq!(count(), 2);
+    assert!(refused.elapsed() >= std::time::Duration::from_secs(8));
     stop_tx.send(()).unwrap();
     task.await.unwrap();
     let _ = std::fs::remove_dir_all(&dir);

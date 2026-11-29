@@ -386,6 +386,14 @@ fn first_install_runs_in_audit_mode_until_the_first_bundle() {
         health_of(&c.status(ts(T0))),
         Health::Degraded("PolicyMissing: no policy received yet".into())
     );
+    // The status carries the mode of the policy it describes, from the same
+    // snapshot as the load, so health never mixes two policies.
+    let status = c.status(ts(T0));
+    assert_eq!(status.load, Load::FirstInstall);
+    assert_eq!(
+        status.mode,
+        c.current().policy().policy().document().policy.mode
+    );
 
     let file = signed(1);
     assert_eq!(
@@ -416,6 +424,9 @@ fn first_install_runs_in_audit_mode_until_the_first_bundle() {
         Record::new(target(), 1, None).unwrap()
     );
     assert_eq!(health_of(&c.status(ts(T0))), Health::Healthy);
+    let status = c.status(ts(T0));
+    assert!(matches!(status.load, Load::Active { .. }));
+    assert_eq!(status.mode, Mode::Enforce);
 }
 
 #[test]

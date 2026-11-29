@@ -78,11 +78,18 @@ const SECRETS: &[&str] = &[
     "MIIEvQIBADANBgkqhkiG9w0BAQEFAASC",
     "proxyp4ss",
     "tok3n-value",
+    "jsonAuthT0ken",
+    "srvUs3rPass",
+    "HealthB3arer99",
+    "jsonPassw0rd",
+    "quotedApiK3y",
+    "escapedS3cret",
+    "reasonPassw0rd",
 ];
 
 fn env(k: &str) -> Option<String> {
     match k {
-        "PALISADE_SERVER" => Some("https://srv.example:8443".into()),
+        "PALISADE_SERVER" => Some(format!("https://admin:{}@srv.example:8443", SECRETS[8])),
         "PALISADE_CA_PIN" => Some(format!("sha256/{}", "ab".repeat(32))),
         "PALISADE_REGCODE" => Some(SECRETS[0].into()),
         "PALISADE_PROXY" => Some(format!("http://user:{}@proxy.example:3128", SECRETS[5])),
@@ -93,8 +100,15 @@ fn env(k: &str) -> Option<String> {
 #[test]
 fn server_settings_never_show_the_code_or_proxy_credentials() {
     let text = comms_settings(env);
-    assert!(text.contains("PALISADE_SERVER = https://srv.example:8443"));
+    // Credentials in the server URL are not accepted either.
+    assert!(
+        text.contains("PALISADE_SERVER = <invalid; redacted>"),
+        "{text}"
+    );
     assert!(text.contains("PALISADE_REGCODE = <redacted>"));
+    let plain =
+        comms_settings(|k| (k == "PALISADE_SERVER").then(|| "https://srv.example:8443".to_owned()));
+    assert!(plain.contains("PALISADE_SERVER = https://srv.example:8443  #"));
     // Credentials in the URL are not accepted, so the whole value is hidden.
     assert!(text.contains("PALISADE_PROXY = <invalid; redacted>"));
     let plain =
@@ -112,7 +126,9 @@ fn server_settings_never_show_the_code_or_proxy_credentials() {
     let text = config_text(&loaded, env);
     assert!(text.contains("log.level"));
     assert!(text.contains("# server communication"));
-    assert!(!text.contains(SECRETS[0]));
+    for s in SECRETS {
+        assert!(!text.contains(s), "{s} in {text}");
+    }
     assert!(!config_text(&loaded, |_| None).contains("# server communication"));
 }
 
@@ -125,8 +141,21 @@ fn log_redaction_removes_seeded_secrets() {
          Authorization: Bearer {}\n\
          proxy Basic {}\n\
          -----BEGIN PRIVATE KEY-----\n{}\n-----END PRIVATE KEY-----\n\
-         token={} done\n",
-        SECRETS[0], SECRETS[1], SECRETS[2], SECRETS[3], SECRETS[4], SECRETS[6]
+         token={} done\n\
+         {{\"authToken\":\"{}\",\"level\":\"info\"}}\n\
+         {{\"Password\": \"{}\"}}\n\
+         {{'apiKey': '{}'}}\n\
+         {{\"message\":\"body {{\\\"client_secret\\\":\\\"{}\\\"}}\"}}\n",
+        SECRETS[0],
+        SECRETS[1],
+        SECRETS[2],
+        SECRETS[3],
+        SECRETS[4],
+        SECRETS[6],
+        SECRETS[7],
+        SECRETS[10],
+        SECRETS[11],
+        SECRETS[12],
     );
     let out = redact(&r, &log);
     for s in SECRETS {
@@ -134,6 +163,8 @@ fn log_redaction_removes_seeded_secrets() {
     }
     assert!(out.contains("2026-11-29 INFO enrol"));
     assert!(out.contains("done"));
+    // Only the secret member goes; the rest of the line stays readable.
+    assert!(out.contains(r#""level":"info""#), "{out}");
 }
 
 #[test]
@@ -143,11 +174,26 @@ fn a_support_bundle_has_no_secrets_and_never_overwrites() {
     let data = root.join("data");
     let logs = root.join("logs");
     std::fs::create_dir_all(&logs).unwrap();
-    write_snapshot(
-        &data,
-        &snapshot(CheckStatus::Ok, ProtectionStatus::Protected, 0),
-    )
+    // Health text is free text from subsystems: it may carry credentials.
+    let mut health = snapshot(CheckStatus::Fail, ProtectionStatus::Protected, 0);
+    health.detail.subsystems = BoundedVec::new(vec![SubsystemHealth {
+        name: Text::new("comms").unwrap(),
+        status: CheckStatus::Fail,
+        message: Some(
+            Text::new(format!(
+                "proxy refused: Authorization: Bearer {}",
+                SECRETS[9]
+            ))
+            .unwrap(),
+        ),
+        restarts: 1,
+    }])
     .unwrap();
+    health.detail.degraded_reasons = BoundedVec::new(vec![
+        Text::new(format!("comms: {{\"password\":\"{}\"}}", SECRETS[13])).unwrap(),
+    ])
+    .unwrap();
+    write_snapshot(&data, &health).unwrap();
     // A device identity in the data directory must never be copied.
     std::fs::write(data.join("identity.bin"), SECRETS[4]).unwrap();
     std::fs::write(
@@ -160,7 +206,10 @@ fn a_support_bundle_has_no_secrets_and_never_overwrites() {
     .unwrap();
     std::fs::write(
         logs.join("agent.log.1"),
-        format!("old password={}\n", SECRETS[1]),
+        format!(
+            "old password={}\n{{\"authToken\":\"{}\"}}\n",
+            SECRETS[1], SECRETS[7]
+        ),
     )
     .unwrap();
 
@@ -207,6 +256,21 @@ fn a_support_bundle_has_no_secrets_and_never_overwrites() {
             }
         }
     }
+    // health.json keeps its schema: it still reads back as a snapshot.
+    let bundled = crate::health::read_snapshot(&out).unwrap().unwrap();
+    assert_eq!(bundled.detail.subsystems.len(), 1);
+    assert_eq!(
+        bundled.detail.subsystems.as_slice()[0].status,
+        CheckStatus::Fail
+    );
+    assert!(
+        bundled.detail.subsystems.as_slice()[0]
+            .message
+            .as_ref()
+            .unwrap()
+            .as_str()
+            .starts_with("proxy refused: ")
+    );
     let versions: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(out.join("versions.json")).unwrap()).unwrap();
     assert_eq!(versions["agent"], env!("CARGO_PKG_VERSION"));

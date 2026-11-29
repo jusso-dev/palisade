@@ -361,3 +361,38 @@ fn the_data_dir_comes_from_the_environment_or_program_data() {
         assert_eq!(data_dir(none), None);
     }
 }
+
+#[test]
+fn a_problem_past_the_row_bound_still_sets_the_summary() {
+    let n = palisade_proto::comms::health::MAX_HEALTH_ITEMS;
+    let report = |late: Health| HealthReport {
+        state: AgentState::Running,
+        subsystems: (0..n + 6)
+            .map(|i| {
+                let health = if i == n + 5 {
+                    late.clone()
+                } else {
+                    Health::Healthy
+                };
+                row("x", SubsystemStatus::Running, Some(health))
+            })
+            .collect(),
+    };
+    let active = Load::Active {
+        bundle: meta(),
+        signed: true,
+    };
+    let policy = facts(active, false, Mode::Enforce);
+
+    let d = detail(&report(Health::Unhealthy("late".into())), Some(&policy));
+    assert_eq!(d.subsystems.len(), n);
+    assert_eq!(d.protection, ProtectionStatus::Protected);
+    assert_eq!(d.summary(), HealthSummary::Unhealthy);
+
+    let d = detail(&report(Health::Degraded("late".into())), Some(&policy));
+    assert_eq!(d.subsystems.len(), n);
+    assert_eq!(d.summary(), HealthSummary::Degraded);
+
+    let d = detail(&report(Health::Healthy), Some(&policy));
+    assert_eq!(d.summary(), HealthSummary::Healthy);
+}
