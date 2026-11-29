@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"constant":["DEFAULT_INTERVAL","MAX_POLICY_BYTES"],"enum":["Round"],"fn":["backoff","jittered","random_unit"],"struct":["CheckInContext"],"type":["TrustSink"]};
+window.SIDEBAR_ITEMS = {"constant":["DEFAULT_INTERVAL","MAX_POLICY_BYTES"],"enum":["Round"],"fn":["backoff","cellular","jittered","random_unit"],"struct":["CheckInContext"],"type":["TrustSink"]};

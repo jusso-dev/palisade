@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["ChunkError","Stored"],"struct":["MemoryRepository","StoredIdentity"],"trait":["FileRepository"]};

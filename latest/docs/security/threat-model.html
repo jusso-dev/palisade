@@ -36,7 +36,7 @@
             const path_to_root = "../../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../../searchindex-6eeaf672.js";
+            window.path_to_searchindex_js = "../../searchindex-a207c18f.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../../toc-46f65d55.js"></script>
@@ -1059,7 +1059,7 @@ has a row in the mitigation table.</p>
 <tr><td><code>cache</code></td><td>11</td><td>10</td><td>1</td><td>0</td></tr>
 <tr><td><code>events</code></td><td>7</td><td>7</td><td>0</td><td>0</td></tr>
 <tr><td><code>update</code></td><td>8</td><td>8</td><td>0</td><td>0</td></tr>
-<tr><td><code>api</code></td><td>11</td><td>11</td><td>0</td><td>0</td></tr>
+<tr><td><code>api</code></td><td>12</td><td>11</td><td>1</td><td>0</td></tr>
 <tr><td><code>console</code></td><td>10</td><td>10</td><td>0</td><td>0</td></tr>
 <tr><td><code>db</code></td><td>8</td><td>6</td><td>2</td><td>0</td></tr>
 <tr><td><code>signer</code></td><td>6</td><td>4</td><td>2</td><td>0</td></tr>
@@ -1069,7 +1069,7 @@ has a row in the mitigation table.</p>
 <tr><td><code>script</code></td><td>8</td><td>8</td><td>0</td><td>0</td></tr>
 <tr><td><code>ci</code></td><td>11</td><td>6</td><td>5</td><td>0</td></tr>
 <tr><td><code>engine</code></td><td>16</td><td>8</td><td>8</td><td>0</td></tr>
-<tr><td><strong>Total</strong></td><td><strong>177</strong></td><td><strong>157</strong></td><td><strong>20</strong></td><td><strong>0</strong></td></tr>
+<tr><td><strong>Total</strong></td><td><strong>178</strong></td><td><strong>157</strong></td><td><strong>21</strong></td><td><strong>0</strong></td></tr>
 </tbody>
 </table>
 </div>
@@ -1276,6 +1276,7 @@ has a row in the mitigation table.</p>
 <tr><td>T-api-09</td><td>D</td><td>Crafted input (deep YAML, huge policy, catastrophic regex) consumes CPU or memory.</td><td>Authenticated caller, or anyone who can submit policy</td><td>M</td><td>M</td><td>#190, #229</td><td>planned</td><td>The policy YAML and regex limits are in place (T-engine-08), and every listener caps request bodies; the policy upload API and its caps come with #229.</td></tr>
 <tr><td>T-api-10</td><td>E</td><td>A user grants themselves or others permissions they do not hold.</td><td>Authenticated admin with some permissions</td><td>H</td><td>M</td><td>#131, #229</td><td>planned</td><td>None.</td></tr>
 <tr><td>T-api-11</td><td>E</td><td>SQL injection reaches the database.</td><td>Any caller</td><td>H</td><td>L</td><td>#127, #229</td><td>planned</td><td>None.</td></tr>
+<tr><td>T-api-12</td><td>I</td><td>A compromised server or console administrator uses on-demand file retrieval to pull secrets or personal files from endpoints.</td><td>Control of the server, or an administrator account</td><td>H</td><td>M</td><td>#64, #229</td><td>implemented</td><td>Executable content under any location outside the exclusions can be pulled until #62's signed commands and #229's audit and approval land.</td></tr>
 </tbody>
 </table>
 </div>
@@ -1999,6 +2000,7 @@ enforcing (<a href="../adr/0012-fail-open-vs-fail-closed-defaults.html">ADR 0012
 <tr><td>PV-06</td><td>Unawareness</td><td>Users do not know what is collected about them.</td><td>The tray "About this device" view shows the collection settings, the server and the organisation's notice.</td><td>#228</td></tr>
 <tr><td>PV-07</td><td>Non-compliance</td><td>Data is kept longer than needed, or cannot be exported or deleted on request.</td><td>Configurable retention with warnings below the ISM-1988 minimum; <code>pal privacy export</code> and <code>delete</code>; legal hold.</td><td>#228</td></tr>
 <tr><td>PV-08</td><td>Data disclosure</td><td>The project itself collects data through update checks, crash upload or analytics.</td><td>No phone-home: Palisade only contacts endpoints the operator configures, and a CI test checks it.</td><td>#228</td></tr>
+<tr><td>PV-09</td><td>Data disclosure</td><td>File identities and requested files reveal what a person keeps on their device.</td><td>Identities carry content-derived metadata only, with paths kept per device apart from the shared record; file contents only on request, executable content only by default, never from excluded locations (T-api-12).</td><td>#64, #228</td></tr>
 </tbody>
 </table>
 </div>
@@ -2102,6 +2104,7 @@ enforcing (<a href="../adr/0012-fail-open-vs-fail-closed-defaults.html">ADR 0012
 <tr><td>T-api-09</td><td>The policy YAML front end bounds input size, nesting depth, node count and lookahead; regular expressions are linear-time and size-capped; every server listener limits declared and streamed request bodies.</td><td>#190, #229</td><td>TEST: <code>palisade-policy</code> <code>dsl::tests::input_size_depth_and_node_count_are_bounded</code>, <code>ops::tests::oversized_patterns_are_rejected</code>, <code>palisade-server</code> <code>body_limits_apply_to_declared_and_streamed_bodies</code>; TEST-api-limits (#229)</td></tr>
 <tr><td>T-api-10</td><td>Privilege-escalation guard: a role can only grant permissions it holds; RBAC checks are server-side.</td><td>#131, #229</td><td>TEST-rbac-escalation (#131)</td></tr>
 <tr><td>T-api-11</td><td>Compile-time checked, parameterised <code>sqlx</code> queries only; CI check for string-built SQL; RLS limits the blast radius (ADR 0006).</td><td>#127, #229</td><td>TEST-sql-lint (#229)</td></tr>
+<tr><td>T-api-12</td><td>The agent decides, not the server: built-in exclusions for credential stores, browser profiles, profile dot-folders, registry hives and personal folders that no policy lifts; executable content only by default; size and hourly limits; a request needing a user notice is refused until the tray can show one; every request logged on both sides with who asked.</td><td>#64, #229</td><td>TEST: <code>palisade-agent</code> <code>comms::repo::tests::excluded_paths_are_refused_even_when_commanded_and_logged</code> <code>comms::repo::policy::tests::secret_and_personal_locations_are_excluded_on_any_drive_and_case</code>; fuzz: <code>comms_messages</code></td></tr>
 <tr><td>T-console-01</td><td>SSO with MFA, local accounts with TOTP, breached-password check, lockout and throttling, generic errors.</td><td>#130, #229</td><td>TEST-login-lockout (#229)</td></tr>
 <tr><td>T-console-02</td><td><code>__Host-</code> cookies with <code>Secure</code>, <code>HttpOnly</code> and <code>SameSite=Strict</code>, idle and absolute timeouts, optional address binding, re-authentication for sensitive actions.</td><td>#229</td><td>TEST-session (#229)</td></tr>
 <tr><td>T-console-03</td><td><code>SameSite=Strict</code> plus a synchroniser or double-submit token on state-changing requests.</td><td>#229</td><td>TEST-csrf (#229)</td></tr>
