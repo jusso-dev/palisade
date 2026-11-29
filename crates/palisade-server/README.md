@@ -388,6 +388,28 @@ Nothing here allows a file: rules come from recommendations (#74) an administrat
 (#75). Not here yet: the admin API, agent capture sessions and `pal capture`, signed offline
 capture files, catalogue matching (#78) and incremental regrouping.
 
+## Rule recommendations
+
+The `recommend` module ([#74](https://github.com/jusso-dev/palisade/issues/74)) proposes allow
+rules for what legitimately runs. Proposals only: accepting, guardrails and auto-apply are
+[#75](https://github.com/jusso-dev/palisade/issues/75).
+
+- **Candidates**: executable files seen at least 3 times on at least 2 devices (1 in a
+  single-device tenant), or placed by a capture or an administrator. Files the current policy
+  already allows, or explicitly denies, are skipped (a recommendation never works around a deny),
+  as are masquerades.
+- **Clusters**: one per application (#72), split by trusted publisher and product.
+- **Identities**, in the policy trace's draft order: hash, publisher + product + lowest observed
+  version, publisher + product, then path. A publisher rule needs a trusted signer and a product
+  name on every file (ISM-1471), so no bare publisher rule is ever made. A path rule needs every
+  sighting to be on a fixed disk with an ACL proving users cannot write it, and is never made for
+  drivers. Each identity's drafts are validated with `palisade-policy` and evaluated: they must
+  allow every file of the cluster, and every other repository file they would allow is reported.
+- **Output**: the chosen rules (strongest by default; `UpdateTolerant` prefers publisher, product
+  and version for signed files), alternatives, refused identities with why, the evidence, risk
+  notes and a templated explanation. Drafts carry `source: recommendation` and a `review_by` date
+  a year out (ISM-1582).
+
 ## Allowed dependencies
 
 `palisade-core`, `palisade-fileid`, `palisade-policy`, `palisade-proto`. The rules are enforced by

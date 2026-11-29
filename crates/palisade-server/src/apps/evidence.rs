@@ -43,6 +43,9 @@ pub struct FileFacts {
     pub sha256: Option<Sha256Hex>,
     /// The file's kind. `None` when the record does not say.
     pub kind: Option<FileKind>,
+    /// For a script, the classifier's script kind (`power_shell`,
+    /// `batch`, `vb_script` and so on).
+    pub script_kind: Option<String>,
     /// The publisher of the trusted signer, if one vouches for the file.
     pub publisher: Option<String>,
     /// The product name the trusted signer's rule would use.
@@ -119,6 +122,7 @@ impl FileFacts {
         Self {
             sha256: content_sha256(m),
             kind: file_kind,
+            script_kind: kind.and_then(|k| text(k.get("script_kind"))),
             publisher: signer.and_then(|s| text(s.get("publisher_name"))),
             signer_product: signer.and_then(|s| text(s.get("product_name"))),
             signer_tbs: signer
