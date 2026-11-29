@@ -92,323 +92,334 @@
 <a href=#92 id=92 data-nosnippet>92</a>    <span class="doccomment">/// Whether the connection is metered now (#62 caps): only server
 <a href=#93 id=93 data-nosnippet>93</a>    /// requests are uploaded then.
 <a href=#94 id=94 data-nosnippet>94</a>    </span><span class="kw">pub </span>metered: <span class="kw">fn</span>() -&gt; bool,
-<a href=#95 id=95 data-nosnippet>95</a>}
-<a href=#96 id=96 data-nosnippet>96</a>
-<a href=#97 id=97 data-nosnippet>97</a><span class="doccomment">/// Whether the primary connection is cellular, which is the only metered
-<a href=#98 id=98 data-nosnippet>98</a>/// kind the platform reports. Anything unknown counts as not metered: the
-<a href=#99 id=99 data-nosnippet>99</a>/// caps are about cost, not safety.
-<a href=#100 id=100 data-nosnippet>100</a></span><span class="attr">#[must_use]
-<a href=#101 id=101 data-nosnippet>101</a></span><span class="kw">pub fn </span>cellular() -&gt; bool {
-<a href=#102 id=102 data-nosnippet>102</a>    <span class="kw">use </span>palisade_core::platform::{ConnectionType, Environment <span class="kw">as _</span>};
-<a href=#103 id=103 data-nosnippet>103</a>    <span class="macro">matches!</span>(
-<a href=#104 id=104 data-nosnippet>104</a>        <span class="kw">crate</span>::platform::StdEnvironment::default().connection_type(),
-<a href=#105 id=105 data-nosnippet>105</a>        <span class="prelude-val">Ok</span>(ConnectionType::Cellular)
-<a href=#106 id=106 data-nosnippet>106</a>    )
-<a href=#107 id=107 data-nosnippet>107</a>}
-<a href=#108 id=108 data-nosnippet>108</a>
-<a href=#109 id=109 data-nosnippet>109</a><span class="kw">impl </span>std::fmt::Debug <span class="kw">for </span>CheckInContext {
-<a href=#110 id=110 data-nosnippet>110</a>    <span class="kw">fn </span>fmt(<span class="kw-2">&amp;</span><span class="self">self</span>, f: <span class="kw-2">&amp;mut </span>std::fmt::Formatter&lt;<span class="lifetime">'_</span>&gt;) -&gt; std::fmt::Result {
-<a href=#111 id=111 data-nosnippet>111</a>        f.debug_struct(<span class="string">"CheckInContext"</span>)
-<a href=#112 id=112 data-nosnippet>112</a>            .field(<span class="string">"client"</span>, <span class="kw-2">&amp;</span><span class="self">self</span>.client)
-<a href=#113 id=113 data-nosnippet>113</a>            .field(<span class="string">"trust_version"</span>, <span class="kw-2">&amp;</span><span class="self">self</span>.anchor.trust_version())
-<a href=#114 id=114 data-nosnippet>114</a>            .finish_non_exhaustive()
-<a href=#115 id=115 data-nosnippet>115</a>    }
-<a href=#116 id=116 data-nosnippet>116</a>}
-<a href=#117 id=117 data-nosnippet>117</a>
-<a href=#118 id=118 data-nosnippet>118</a><span class="kw">impl </span>CheckInContext {
-<a href=#119 id=119 data-nosnippet>119</a>    <span class="kw">fn </span>report(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; <span class="prelude-ty">Option</span>&lt;CheckIn&gt; {
-<a href=#120 id=120 data-nosnippet>120</a>        <span class="kw">let </span>(policy_version, bundle_hash) = <span class="kw">match </span><span class="self">self</span>.cache.as_ref().map(|c| c.current().load()) {
-<a href=#121 id=121 data-nosnippet>121</a>            <span class="prelude-val">Some</span>(Load::Active { bundle, .. } | Load::Previous(bundle)) =&gt; {
-<a href=#122 id=122 data-nosnippet>122</a>                (<span class="prelude-val">Some</span>(bundle.version), <span class="prelude-val">Some</span>(bundle.sha256))
-<a href=#123 id=123 data-nosnippet>123</a>            }
-<a href=#124 id=124 data-nosnippet>124</a>            <span class="kw">_ </span>=&gt; (<span class="prelude-val">None</span>, <span class="prelude-val">None</span>),
-<a href=#125 id=125 data-nosnippet>125</a>        };
-<a href=#126 id=126 data-nosnippet>126</a>        <span class="prelude-val">Some</span>(CheckIn {
-<a href=#127 id=127 data-nosnippet>127</a>            agent_version: Text::new(<span class="macro">env!</span>(<span class="string">"CARGO_PKG_VERSION"</span>)).ok()<span class="question-mark">?</span>,
-<a href=#128 id=128 data-nosnippet>128</a>            os_build: <span class="prelude-val">None</span>,
-<a href=#129 id=129 data-nosnippet>129</a>            uptime_s: <span class="self">self</span>.started.elapsed().as_secs(),
-<a href=#130 id=130 data-nosnippet>130</a>            policy_version,
-<a href=#131 id=131 data-nosnippet>131</a>            bundle_hash,
-<a href=#132 id=132 data-nosnippet>132</a>            trust_version: <span class="self">self</span>.anchor.trust_version(),
-<a href=#133 id=133 data-nosnippet>133</a>            health: HealthSummary::Healthy,
-<a href=#134 id=134 data-nosnippet>134</a>            ips: BoundedVec::default(),
-<a href=#135 id=135 data-nosnippet>135</a>            mode: <span class="self">self</span>.mode.as_ref().and_then(|m| m.report()),
-<a href=#136 id=136 data-nosnippet>136</a>            identity_room: <span class="self">self</span>.repo.as_ref().map(RepoSync::identity_room),
-<a href=#137 id=137 data-nosnippet>137</a>        })
-<a href=#138 id=138 data-nosnippet>138</a>    }
-<a href=#139 id=139 data-nosnippet>139</a>
-<a href=#140 id=140 data-nosnippet>140</a>    <span class="doccomment">/// Runs one check-in round at trusted time `now`.
-<a href=#141 id=141 data-nosnippet>141</a>    </span><span class="kw">pub async fn </span>round(<span class="kw-2">&amp;mut </span><span class="self">self</span>, now: Timestamp) -&gt; Round {
-<a href=#142 id=142 data-nosnippet>142</a>        <span class="kw">let </span><span class="prelude-val">Some</span>(body) = <span class="self">self</span>.report().and_then(|r| serde_json::to_vec(<span class="kw-2">&amp;</span>r).ok()) <span class="kw">else </span>{
-<a href=#143 id=143 data-nosnippet>143</a>            <span class="kw">return </span>Round::Retry {
-<a href=#144 id=144 data-nosnippet>144</a>                reason: <span class="string">"the check-in report could not be built"</span>.to_owned(),
-<a href=#145 id=145 data-nosnippet>145</a>                after: <span class="prelude-val">None</span>,
-<a href=#146 id=146 data-nosnippet>146</a>            };
-<a href=#147 id=147 data-nosnippet>147</a>        };
-<a href=#148 id=148 data-nosnippet>148</a>        <span class="kw">let </span>response = <span class="kw">match </span><span class="self">self
-<a href=#149 id=149 data-nosnippet>149</a>            </span>.client
-<a href=#150 id=150 data-nosnippet>150</a>            .request(
-<a href=#151 id=151 data-nosnippet>151</a>                <span class="string">"POST"</span>,
-<a href=#152 id=152 data-nosnippet>152</a>                comms::PATH_CHECKIN,
-<a href=#153 id=153 data-nosnippet>153</a>                <span class="prelude-val">Some</span>(<span class="kw-2">&amp;</span>body),
-<a href=#154 id=154 data-nosnippet>154</a>                comms::MAX_CHECKIN_BODY,
-<a href=#155 id=155 data-nosnippet>155</a>            )
-<a href=#156 id=156 data-nosnippet>156</a>            .<span class="kw">await
-<a href=#157 id=157 data-nosnippet>157</a>        </span>{
-<a href=#158 id=158 data-nosnippet>158</a>            <span class="prelude-val">Ok</span>(r) =&gt; r,
-<a href=#159 id=159 data-nosnippet>159</a>            <span class="prelude-val">Err</span>(TransportError::PinMismatch) =&gt; {
-<a href=#160 id=160 data-nosnippet>160</a>                <span class="macro">tracing::error!</span>(event = <span class="string">"transport.pin_mismatch"</span>, endpoint = %<span class="self">self</span>.client.endpoint(), <span class="string">"the server's certificate chain does not end in a pinned CA; possible interception"</span>);
-<a href=#161 id=161 data-nosnippet>161</a>                <span class="kw">return </span>Round::Retry {
-<a href=#162 id=162 data-nosnippet>162</a>                    reason: TransportError::PinMismatch.to_string(),
-<a href=#163 id=163 data-nosnippet>163</a>                    after: <span class="prelude-val">None</span>,
-<a href=#164 id=164 data-nosnippet>164</a>                };
-<a href=#165 id=165 data-nosnippet>165</a>            }
-<a href=#166 id=166 data-nosnippet>166</a>            <span class="prelude-val">Err</span>(e) =&gt; {
-<a href=#167 id=167 data-nosnippet>167</a>                <span class="kw">return </span>Round::Retry {
-<a href=#168 id=168 data-nosnippet>168</a>                    reason: e.to_string(),
-<a href=#169 id=169 data-nosnippet>169</a>                    after: <span class="prelude-val">None</span>,
-<a href=#170 id=170 data-nosnippet>170</a>                };
-<a href=#171 id=171 data-nosnippet>171</a>            }
-<a href=#172 id=172 data-nosnippet>172</a>        };
-<a href=#173 id=173 data-nosnippet>173</a>        <span class="kw">if </span>response.status != <span class="number">200 </span>{
-<a href=#174 id=174 data-nosnippet>174</a>            <span class="kw">return </span>refused(response.status, <span class="kw-2">&amp;</span>response.body, response.retry_after);
-<a href=#175 id=175 data-nosnippet>175</a>        }
-<a href=#176 id=176 data-nosnippet>176</a>        <span class="kw">let </span><span class="prelude-val">Ok</span>(reply) = serde_json::from_slice::&lt;CheckInResponse&gt;(<span class="kw-2">&amp;</span>response.body) <span class="kw">else </span>{
-<a href=#177 id=177 data-nosnippet>177</a>            <span class="kw">return </span>Round::Retry {
-<a href=#178 id=178 data-nosnippet>178</a>                reason: <span class="string">"the check-in reply is malformed"</span>.to_owned(),
-<a href=#179 id=179 data-nosnippet>179</a>                after: <span class="prelude-val">None</span>,
-<a href=#180 id=180 data-nosnippet>180</a>            };
-<a href=#181 id=181 data-nosnippet>181</a>        };
-<a href=#182 id=182 data-nosnippet>182</a>        <span class="comment">// The reply came over mTLS from the pinned server (ADR 0015), so its
-<a href=#183 id=183 data-nosnippet>183</a>        // time anchors trusted time (ADR 0018).
-<a href=#184 id=184 data-nosnippet>184</a>        </span><span class="kw">if let </span><span class="prelude-val">Some</span>(mode) = <span class="kw-2">&amp;</span><span class="self">self</span>.mode {
-<a href=#185 id=185 data-nosnippet>185</a>            mode.anchor(reply.server_time);
-<a href=#186 id=186 data-nosnippet>186</a>        }
-<a href=#187 id=187 data-nosnippet>187</a>        <span class="kw">let </span>trust_updated = <span class="self">self</span>.sync_trust(<span class="kw-2">&amp;</span>reply, now).<span class="kw">await</span>;
-<a href=#188 id=188 data-nosnippet>188</a>        <span class="kw">let </span>policy_updated = <span class="self">self</span>.sync_policy(<span class="kw-2">&amp;</span>reply, now).<span class="kw">await</span>;
-<a href=#189 id=189 data-nosnippet>189</a>        <span class="self">self</span>.sync_repo(<span class="kw-2">&amp;</span>reply).<span class="kw">await</span>;
-<a href=#190 id=190 data-nosnippet>190</a>        Round::Ok {
-<a href=#191 id=191 data-nosnippet>191</a>            interval: Duration::from_secs(u64::from(reply.interval_s())),
-<a href=#192 id=192 data-nosnippet>192</a>            server_time: reply.server_time,
-<a href=#193 id=193 data-nosnippet>193</a>            trust_updated,
-<a href=#194 id=194 data-nosnippet>194</a>            policy_updated,
-<a href=#195 id=195 data-nosnippet>195</a>        }
-<a href=#196 id=196 data-nosnippet>196</a>    }
-<a href=#197 id=197 data-nosnippet>197</a>
-<a href=#198 id=198 data-nosnippet>198</a>    <span class="kw">async fn </span>sync_repo(<span class="kw-2">&amp;mut </span><span class="self">self</span>, reply: <span class="kw-2">&amp;</span>CheckInResponse) {
-<a href=#199 id=199 data-nosnippet>199</a>        <span class="kw">let </span><span class="prelude-val">Some</span>(repo) = <span class="self">self</span>.repo.as_mut() <span class="kw">else </span>{
-<a href=#200 id=200 data-nosnippet>200</a>            <span class="kw">if </span>!reply.commands.is_empty() {
-<a href=#201 id=201 data-nosnippet>201</a>                <span class="macro">tracing::warn!</span>(
-<a href=#202 id=202 data-nosnippet>202</a>                    commands = reply.commands.len(),
-<a href=#203 id=203 data-nosnippet>203</a>                    <span class="string">"the server sent commands this agent does not run"
-<a href=#204 id=204 data-nosnippet>204</a>                </span>);
-<a href=#205 id=205 data-nosnippet>205</a>            }
-<a href=#206 id=206 data-nosnippet>206</a>            <span class="kw">return</span>;
-<a href=#207 id=207 data-nosnippet>207</a>        };
-<a href=#208 id=208 data-nosnippet>208</a>        <span class="kw">let </span>transport = ClientTransport(<span class="self">self</span>.client.clone());
-<a href=#209 id=209 data-nosnippet>209</a>        repo.handle(
-<a href=#210 id=210 data-nosnippet>210</a>            reply.commands.as_slice(),
-<a href=#211 id=211 data-nosnippet>211</a>            <span class="kw-2">&amp;</span>transport,
-<a href=#212 id=212 data-nosnippet>212</a>            std::time::Instant::now(),
-<a href=#213 id=213 data-nosnippet>213</a>        )
-<a href=#214 id=214 data-nosnippet>214</a>        .<span class="kw">await</span>;
-<a href=#215 id=215 data-nosnippet>215</a>        <span class="kw">match </span>repo.sync(<span class="kw-2">&amp;</span>transport, (<span class="self">self</span>.metered)()).<span class="kw">await </span>{
-<a href=#216 id=216 data-nosnippet>216</a>            <span class="prelude-val">Ok</span>(r) <span class="kw">if </span>r.uploaded &gt; <span class="number">0 </span>=&gt; <span class="macro">tracing::info!</span>(
-<a href=#217 id=217 data-nosnippet>217</a>                event = <span class="string">"repo.synced"</span>,
-<a href=#218 id=218 data-nosnippet>218</a>                negotiated = r.negotiated,
-<a href=#219 id=219 data-nosnippet>219</a>                uploaded = r.uploaded,
-<a href=#220 id=220 data-nosnippet>220</a>                rejected = r.rejected,
-<a href=#221 id=221 data-nosnippet>221</a>                <span class="string">"file identities uploaded"
-<a href=#222 id=222 data-nosnippet>222</a>            </span>),
-<a href=#223 id=223 data-nosnippet>223</a>            <span class="prelude-val">Ok</span>(<span class="kw">_</span>) =&gt; {}
-<a href=#224 id=224 data-nosnippet>224</a>            <span class="prelude-val">Err</span>(e) =&gt; {
-<a href=#225 id=225 data-nosnippet>225</a>                <span class="macro">tracing::warn!</span>(error = %e, <span class="string">"file repository sync failed; retrying next round"</span>)
-<a href=#226 id=226 data-nosnippet>226</a>            }
-<a href=#227 id=227 data-nosnippet>227</a>        }
-<a href=#228 id=228 data-nosnippet>228</a>    }
-<a href=#229 id=229 data-nosnippet>229</a>
-<a href=#230 id=230 data-nosnippet>230</a>    <span class="kw">async fn </span>sync_trust(<span class="kw-2">&amp;mut </span><span class="self">self</span>, reply: <span class="kw-2">&amp;</span>CheckInResponse, now: Timestamp) -&gt; bool {
-<a href=#231 id=231 data-nosnippet>231</a>        <span class="kw">if </span>reply.trust_version &lt;= <span class="self">self</span>.anchor.trust_version() {
-<a href=#232 id=232 data-nosnippet>232</a>            <span class="kw">return </span><span class="bool-val">false</span>;
-<a href=#233 id=233 data-nosnippet>233</a>        }
-<a href=#234 id=234 data-nosnippet>234</a>        <span class="kw">let </span>envelope = <span class="kw">match </span><span class="self">self
-<a href=#235 id=235 data-nosnippet>235</a>            </span>.client
-<a href=#236 id=236 data-nosnippet>236</a>            .request(
-<a href=#237 id=237 data-nosnippet>237</a>                <span class="string">"GET"</span>,
-<a href=#238 id=238 data-nosnippet>238</a>                comms::PATH_TRUST,
-<a href=#239 id=239 data-nosnippet>239</a>                <span class="prelude-val">None</span>,
-<a href=#240 id=240 data-nosnippet>240</a>                palisade_proto::pki::trust_set::MAX_ENVELOPE_LEN,
-<a href=#241 id=241 data-nosnippet>241</a>            )
-<a href=#242 id=242 data-nosnippet>242</a>            .<span class="kw">await
-<a href=#243 id=243 data-nosnippet>243</a>        </span>{
-<a href=#244 id=244 data-nosnippet>244</a>            <span class="prelude-val">Ok</span>(r) <span class="kw">if </span>r.status == <span class="number">200 </span>=&gt; r.body,
-<a href=#245 id=245 data-nosnippet>245</a>            <span class="prelude-val">Ok</span>(r) =&gt; {
-<a href=#246 id=246 data-nosnippet>246</a>                <span class="macro">tracing::warn!</span>(status = r.status, <span class="string">"trust set fetch refused"</span>);
-<a href=#247 id=247 data-nosnippet>247</a>                <span class="kw">return </span><span class="bool-val">false</span>;
-<a href=#248 id=248 data-nosnippet>248</a>            }
-<a href=#249 id=249 data-nosnippet>249</a>            <span class="prelude-val">Err</span>(e) =&gt; {
-<a href=#250 id=250 data-nosnippet>250</a>                <span class="macro">tracing::warn!</span>(error = %e, <span class="string">"trust set fetch failed"</span>);
-<a href=#251 id=251 data-nosnippet>251</a>                <span class="kw">return </span><span class="bool-val">false</span>;
-<a href=#252 id=252 data-nosnippet>252</a>            }
-<a href=#253 id=253 data-nosnippet>253</a>        };
-<a href=#254 id=254 data-nosnippet>254</a>        <span class="kw">match </span><span class="self">self</span>.anchor.accept(<span class="kw-2">&amp;</span>envelope, now) {
-<a href=#255 id=255 data-nosnippet>255</a>            <span class="prelude-val">Ok</span>(set) =&gt; {
-<a href=#256 id=256 data-nosnippet>256</a>                <span class="macro">tracing::info!</span>(
-<a href=#257 id=257 data-nosnippet>257</a>                    event = <span class="string">"trust.updated"</span>,
-<a href=#258 id=258 data-nosnippet>258</a>                    trust_version = set.trust_version(),
-<a href=#259 id=259 data-nosnippet>259</a>                    <span class="string">"new trust set accepted"
-<a href=#260 id=260 data-nosnippet>260</a>                </span>);
-<a href=#261 id=261 data-nosnippet>261</a>                <span class="self">self</span>.trust.store(Arc::new(set.clone()));
-<a href=#262 id=262 data-nosnippet>262</a>                (<span class="self">self</span>.on_trust)(<span class="kw-2">&amp;</span>envelope);
-<a href=#263 id=263 data-nosnippet>263</a>                <span class="bool-val">true
-<a href=#264 id=264 data-nosnippet>264</a>            </span>}
-<a href=#265 id=265 data-nosnippet>265</a>            <span class="prelude-val">Err</span>(e) =&gt; {
-<a href=#266 id=266 data-nosnippet>266</a>                <span class="macro">tracing::warn!</span>(event = <span class="string">"trust.rejected"</span>, error = %e, <span class="string">"a trust set from the server was refused"</span>);
-<a href=#267 id=267 data-nosnippet>267</a>                <span class="bool-val">false
-<a href=#268 id=268 data-nosnippet>268</a>            </span>}
-<a href=#269 id=269 data-nosnippet>269</a>        }
-<a href=#270 id=270 data-nosnippet>270</a>    }
-<a href=#271 id=271 data-nosnippet>271</a>
-<a href=#272 id=272 data-nosnippet>272</a>    <span class="kw">async fn </span>sync_policy(<span class="kw-2">&amp;mut </span><span class="self">self</span>, reply: <span class="kw-2">&amp;</span>CheckInResponse, now: Timestamp) -&gt; bool {
-<a href=#273 id=273 data-nosnippet>273</a>        <span class="kw">let </span><span class="prelude-val">Some</span>(cache) = <span class="self">self</span>.cache.clone() <span class="kw">else </span>{
-<a href=#274 id=274 data-nosnippet>274</a>            <span class="kw">return </span><span class="bool-val">false</span>;
-<a href=#275 id=275 data-nosnippet>275</a>        };
-<a href=#276 id=276 data-nosnippet>276</a>        <span class="kw">let </span><span class="prelude-val">Some</span>(want) = reply.policy_version <span class="kw">else </span>{
-<a href=#277 id=277 data-nosnippet>277</a>            <span class="kw">return </span><span class="bool-val">false</span>;
-<a href=#278 id=278 data-nosnippet>278</a>        };
-<a href=#279 id=279 data-nosnippet>279</a>        <span class="kw">let </span>current = <span class="kw">match </span>cache.current().load() {
-<a href=#280 id=280 data-nosnippet>280</a>            Load::Active { bundle, .. } | Load::Previous(bundle) =&gt; <span class="prelude-val">Some</span>(bundle),
-<a href=#281 id=281 data-nosnippet>281</a>            <span class="kw">_ </span>=&gt; <span class="prelude-val">None</span>,
-<a href=#282 id=282 data-nosnippet>282</a>        };
-<a href=#283 id=283 data-nosnippet>283</a>        <span class="kw">if </span>current.is_some_and(|b| b.version == want &amp;&amp; <span class="prelude-val">Some</span>(b.sha256) == reply.bundle_hash) {
-<a href=#284 id=284 data-nosnippet>284</a>            <span class="kw">return </span><span class="bool-val">false</span>;
-<a href=#285 id=285 data-nosnippet>285</a>        }
-<a href=#286 id=286 data-nosnippet>286</a>        <span class="kw">let </span>envelope = <span class="kw">match </span><span class="self">self
-<a href=#287 id=287 data-nosnippet>287</a>            </span>.client
-<a href=#288 id=288 data-nosnippet>288</a>            .request(<span class="string">"GET"</span>, comms::PATH_POLICY, <span class="prelude-val">None</span>, MAX_POLICY_BYTES)
-<a href=#289 id=289 data-nosnippet>289</a>            .<span class="kw">await
-<a href=#290 id=290 data-nosnippet>290</a>        </span>{
-<a href=#291 id=291 data-nosnippet>291</a>            <span class="prelude-val">Ok</span>(r) <span class="kw">if </span>r.status == <span class="number">200 </span>=&gt; r.body,
-<a href=#292 id=292 data-nosnippet>292</a>            <span class="prelude-val">Ok</span>(r) =&gt; {
-<a href=#293 id=293 data-nosnippet>293</a>                <span class="macro">tracing::warn!</span>(status = r.status, <span class="string">"policy fetch refused"</span>);
-<a href=#294 id=294 data-nosnippet>294</a>                <span class="kw">return </span><span class="bool-val">false</span>;
-<a href=#295 id=295 data-nosnippet>295</a>            }
-<a href=#296 id=296 data-nosnippet>296</a>            <span class="prelude-val">Err</span>(e) =&gt; {
-<a href=#297 id=297 data-nosnippet>297</a>                <span class="macro">tracing::warn!</span>(error = %e, <span class="string">"policy fetch failed"</span>);
-<a href=#298 id=298 data-nosnippet>298</a>                <span class="kw">return </span><span class="bool-val">false</span>;
-<a href=#299 id=299 data-nosnippet>299</a>            }
-<a href=#300 id=300 data-nosnippet>300</a>        };
-<a href=#301 id=301 data-nosnippet>301</a>        <span class="kw">let </span>result = tokio::task::spawn_blocking(<span class="kw">move </span>|| cache.activate(<span class="kw-2">&amp;</span>envelope, now)).<span class="kw">await</span>;
-<a href=#302 id=302 data-nosnippet>302</a>        <span class="kw">match </span>result {
-<a href=#303 id=303 data-nosnippet>303</a>            <span class="prelude-val">Ok</span>(<span class="prelude-val">Ok</span>(Activated::Activated(meta))) =&gt; {
-<a href=#304 id=304 data-nosnippet>304</a>                <span class="macro">tracing::info!</span>(policy_version = meta.version, <span class="string">"policy activated"</span>);
-<a href=#305 id=305 data-nosnippet>305</a>                <span class="bool-val">true
-<a href=#306 id=306 data-nosnippet>306</a>            </span>}
-<a href=#307 id=307 data-nosnippet>307</a>            <span class="prelude-val">Ok</span>(<span class="prelude-val">Ok</span>(Activated::AlreadyCurrent)) =&gt; <span class="bool-val">false</span>,
-<a href=#308 id=308 data-nosnippet>308</a>            <span class="prelude-val">Ok</span>(<span class="prelude-val">Err</span>(e)) =&gt; {
-<a href=#309 id=309 data-nosnippet>309</a>                <span class="macro">tracing::warn!</span>(error = %e, <span class="string">"a policy bundle from the server was not activated"</span>);
-<a href=#310 id=310 data-nosnippet>310</a>                <span class="bool-val">false
-<a href=#311 id=311 data-nosnippet>311</a>            </span>}
-<a href=#312 id=312 data-nosnippet>312</a>            <span class="prelude-val">Err</span>(e) =&gt; {
-<a href=#313 id=313 data-nosnippet>313</a>                <span class="macro">tracing::error!</span>(error = %e, <span class="string">"policy activation panicked"</span>);
-<a href=#314 id=314 data-nosnippet>314</a>                <span class="bool-val">false
-<a href=#315 id=315 data-nosnippet>315</a>            </span>}
-<a href=#316 id=316 data-nosnippet>316</a>        }
-<a href=#317 id=317 data-nosnippet>317</a>    }
-<a href=#318 id=318 data-nosnippet>318</a>}
-<a href=#319 id=319 data-nosnippet>319</a>
-<a href=#320 id=320 data-nosnippet>320</a><span class="doccomment">/// The largest policy envelope fetched, in bytes: the bundle format's own
-<a href=#321 id=321 data-nosnippet>321</a>/// limit.
-<a href=#322 id=322 data-nosnippet>322</a></span><span class="kw">pub const </span>MAX_POLICY_BYTES: usize = <span class="number">64 </span>&lt;&lt; <span class="number">20</span>;
-<a href=#323 id=323 data-nosnippet>323</a>
-<a href=#324 id=324 data-nosnippet>324</a><span class="kw">fn </span>refused(status: u16, body: <span class="kw-2">&amp;</span>[u8], retry_after: <span class="prelude-ty">Option</span>&lt;u32&gt;) -&gt; Round {
-<a href=#325 id=325 data-nosnippet>325</a>    <span class="kw">let </span>code = serde_json::from_slice::&lt;serde_json::Value&gt;(body)
-<a href=#326 id=326 data-nosnippet>326</a>        .ok()
-<a href=#327 id=327 data-nosnippet>327</a>        .and_then(|v| v.get(<span class="string">"code"</span>).cloned())
-<a href=#328 id=328 data-nosnippet>328</a>        .and_then(|c| serde_json::from_value::&lt;ErrorCode&gt;(c).ok());
-<a href=#329 id=329 data-nosnippet>329</a>    <span class="kw">if </span>code == <span class="prelude-val">Some</span>(ErrorCode::DeviceRejected) {
-<a href=#330 id=330 data-nosnippet>330</a>        <span class="macro">tracing::error!</span>(
-<a href=#331 id=331 data-nosnippet>331</a>            event = <span class="string">"device.rejected"</span>,
-<a href=#332 id=332 data-nosnippet>332</a>            <span class="string">"the server no longer accepts this device; re-enrolment is needed"
-<a href=#333 id=333 data-nosnippet>333</a>        </span>);
-<a href=#334 id=334 data-nosnippet>334</a>        <span class="kw">return </span>Round::Rejected;
-<a href=#335 id=335 data-nosnippet>335</a>    }
-<a href=#336 id=336 data-nosnippet>336</a>    Round::Retry {
-<a href=#337 id=337 data-nosnippet>337</a>        reason: <span class="macro">format!</span>(<span class="string">"the server answered {status}"</span>),
-<a href=#338 id=338 data-nosnippet>338</a>        after: retry_after.map(|s| Duration::from_secs(u64::from(s))),
-<a href=#339 id=339 data-nosnippet>339</a>    }
-<a href=#340 id=340 data-nosnippet>340</a>}
-<a href=#341 id=341 data-nosnippet>341</a>
-<a href=#342 id=342 data-nosnippet>342</a><span class="doccomment">/// The delay after `failures` consecutive failures: 1 s doubling, capped at
-<a href=#343 id=343 data-nosnippet>343</a>/// four check-in intervals, then jittered to between half and all of it.
-<a href=#344 id=344 data-nosnippet>344</a></span><span class="attr">#[must_use]
-<a href=#345 id=345 data-nosnippet>345</a></span><span class="kw">pub fn </span>backoff(failures: u32, interval: Duration, jitter: f64) -&gt; Duration {
-<a href=#346 id=346 data-nosnippet>346</a>    <span class="kw">let </span>cap = interval.saturating_mul(<span class="number">4</span>).max(Duration::from_secs(<span class="number">1</span>));
-<a href=#347 id=347 data-nosnippet>347</a>    <span class="kw">let </span>base = Duration::from_secs(<span class="number">1u64 </span>&lt;&lt; failures.min(<span class="number">20</span>)).min(cap);
-<a href=#348 id=348 data-nosnippet>348</a>    base.mul_f64(<span class="number">0.5 </span>+ <span class="number">0.5 </span>* jitter.clamp(<span class="number">0.0</span>, <span class="number">1.0</span>))
-<a href=#349 id=349 data-nosnippet>349</a>}
-<a href=#350 id=350 data-nosnippet>350</a>
-<a href=#351 id=351 data-nosnippet>351</a><span class="doccomment">/// The interval with ±20% jitter (#62 `jitter_pct`).
+<a href=#95 id=95 data-nosnippet>95</a>    <span class="doccomment">/// The health detail to report (#67). Without it, or when it returns
+<a href=#96 id=96 data-nosnippet>96</a>    /// `None`, the check-in reports `healthy` with no detail.
+<a href=#97 id=97 data-nosnippet>97</a>    </span><span class="kw">pub </span>health: <span class="prelude-ty">Option</span>&lt;<span class="kw">crate</span>::health::HealthSource&gt;,
+<a href=#98 id=98 data-nosnippet>98</a>}
+<a href=#99 id=99 data-nosnippet>99</a>
+<a href=#100 id=100 data-nosnippet>100</a><span class="doccomment">/// Whether the primary connection is cellular, which is the only metered
+<a href=#101 id=101 data-nosnippet>101</a>/// kind the platform reports. Anything unknown counts as not metered: the
+<a href=#102 id=102 data-nosnippet>102</a>/// caps are about cost, not safety.
+<a href=#103 id=103 data-nosnippet>103</a></span><span class="attr">#[must_use]
+<a href=#104 id=104 data-nosnippet>104</a></span><span class="kw">pub fn </span>cellular() -&gt; bool {
+<a href=#105 id=105 data-nosnippet>105</a>    <span class="kw">use </span>palisade_core::platform::{ConnectionType, Environment <span class="kw">as _</span>};
+<a href=#106 id=106 data-nosnippet>106</a>    <span class="macro">matches!</span>(
+<a href=#107 id=107 data-nosnippet>107</a>        <span class="kw">crate</span>::platform::StdEnvironment::default().connection_type(),
+<a href=#108 id=108 data-nosnippet>108</a>        <span class="prelude-val">Ok</span>(ConnectionType::Cellular)
+<a href=#109 id=109 data-nosnippet>109</a>    )
+<a href=#110 id=110 data-nosnippet>110</a>}
+<a href=#111 id=111 data-nosnippet>111</a>
+<a href=#112 id=112 data-nosnippet>112</a><span class="kw">impl </span>std::fmt::Debug <span class="kw">for </span>CheckInContext {
+<a href=#113 id=113 data-nosnippet>113</a>    <span class="kw">fn </span>fmt(<span class="kw-2">&amp;</span><span class="self">self</span>, f: <span class="kw-2">&amp;mut </span>std::fmt::Formatter&lt;<span class="lifetime">'_</span>&gt;) -&gt; std::fmt::Result {
+<a href=#114 id=114 data-nosnippet>114</a>        f.debug_struct(<span class="string">"CheckInContext"</span>)
+<a href=#115 id=115 data-nosnippet>115</a>            .field(<span class="string">"client"</span>, <span class="kw-2">&amp;</span><span class="self">self</span>.client)
+<a href=#116 id=116 data-nosnippet>116</a>            .field(<span class="string">"trust_version"</span>, <span class="kw-2">&amp;</span><span class="self">self</span>.anchor.trust_version())
+<a href=#117 id=117 data-nosnippet>117</a>            .finish_non_exhaustive()
+<a href=#118 id=118 data-nosnippet>118</a>    }
+<a href=#119 id=119 data-nosnippet>119</a>}
+<a href=#120 id=120 data-nosnippet>120</a>
+<a href=#121 id=121 data-nosnippet>121</a><span class="kw">impl </span>CheckInContext {
+<a href=#122 id=122 data-nosnippet>122</a>    <span class="kw">fn </span>report(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; <span class="prelude-ty">Option</span>&lt;CheckIn&gt; {
+<a href=#123 id=123 data-nosnippet>123</a>        <span class="kw">let </span>(policy_version, bundle_hash) = <span class="kw">match </span><span class="self">self</span>.cache.as_ref().map(|c| c.current().load()) {
+<a href=#124 id=124 data-nosnippet>124</a>            <span class="prelude-val">Some</span>(Load::Active { bundle, .. } | Load::Previous(bundle)) =&gt; {
+<a href=#125 id=125 data-nosnippet>125</a>                (<span class="prelude-val">Some</span>(bundle.version), <span class="prelude-val">Some</span>(bundle.sha256))
+<a href=#126 id=126 data-nosnippet>126</a>            }
+<a href=#127 id=127 data-nosnippet>127</a>            <span class="kw">_ </span>=&gt; (<span class="prelude-val">None</span>, <span class="prelude-val">None</span>),
+<a href=#128 id=128 data-nosnippet>128</a>        };
+<a href=#129 id=129 data-nosnippet>129</a>        <span class="kw">let </span>detail = <span class="self">self</span>.health.as_ref().and_then(|h| h());
+<a href=#130 id=130 data-nosnippet>130</a>        <span class="kw">let </span>health = detail
+<a href=#131 id=131 data-nosnippet>131</a>            .as_ref()
+<a href=#132 id=132 data-nosnippet>132</a>            .map_or(HealthSummary::Healthy, |d| d.summary());
+<a href=#133 id=133 data-nosnippet>133</a>        <span class="prelude-val">Some</span>(CheckIn {
+<a href=#134 id=134 data-nosnippet>134</a>            agent_version: Text::new(<span class="macro">env!</span>(<span class="string">"CARGO_PKG_VERSION"</span>)).ok()<span class="question-mark">?</span>,
+<a href=#135 id=135 data-nosnippet>135</a>            os_build: <span class="prelude-val">None</span>,
+<a href=#136 id=136 data-nosnippet>136</a>            uptime_s: <span class="self">self</span>.started.elapsed().as_secs(),
+<a href=#137 id=137 data-nosnippet>137</a>            policy_version,
+<a href=#138 id=138 data-nosnippet>138</a>            bundle_hash,
+<a href=#139 id=139 data-nosnippet>139</a>            trust_version: <span class="self">self</span>.anchor.trust_version(),
+<a href=#140 id=140 data-nosnippet>140</a>            health,
+<a href=#141 id=141 data-nosnippet>141</a>            ips: BoundedVec::default(),
+<a href=#142 id=142 data-nosnippet>142</a>            mode: <span class="self">self</span>.mode.as_ref().and_then(|m| m.report()),
+<a href=#143 id=143 data-nosnippet>143</a>            identity_room: <span class="self">self</span>.repo.as_ref().map(RepoSync::identity_room),
+<a href=#144 id=144 data-nosnippet>144</a>            detail,
+<a href=#145 id=145 data-nosnippet>145</a>        })
+<a href=#146 id=146 data-nosnippet>146</a>    }
+<a href=#147 id=147 data-nosnippet>147</a>
+<a href=#148 id=148 data-nosnippet>148</a>    <span class="doccomment">/// Runs one check-in round at trusted time `now`.
+<a href=#149 id=149 data-nosnippet>149</a>    </span><span class="kw">pub async fn </span>round(<span class="kw-2">&amp;mut </span><span class="self">self</span>, now: Timestamp) -&gt; Round {
+<a href=#150 id=150 data-nosnippet>150</a>        <span class="kw">let </span><span class="prelude-val">Some</span>(body) = <span class="self">self</span>.report().and_then(|r| serde_json::to_vec(<span class="kw-2">&amp;</span>r).ok()) <span class="kw">else </span>{
+<a href=#151 id=151 data-nosnippet>151</a>            <span class="kw">return </span>Round::Retry {
+<a href=#152 id=152 data-nosnippet>152</a>                reason: <span class="string">"the check-in report could not be built"</span>.to_owned(),
+<a href=#153 id=153 data-nosnippet>153</a>                after: <span class="prelude-val">None</span>,
+<a href=#154 id=154 data-nosnippet>154</a>            };
+<a href=#155 id=155 data-nosnippet>155</a>        };
+<a href=#156 id=156 data-nosnippet>156</a>        <span class="kw">let </span>response = <span class="kw">match </span><span class="self">self
+<a href=#157 id=157 data-nosnippet>157</a>            </span>.client
+<a href=#158 id=158 data-nosnippet>158</a>            .request(
+<a href=#159 id=159 data-nosnippet>159</a>                <span class="string">"POST"</span>,
+<a href=#160 id=160 data-nosnippet>160</a>                comms::PATH_CHECKIN,
+<a href=#161 id=161 data-nosnippet>161</a>                <span class="prelude-val">Some</span>(<span class="kw-2">&amp;</span>body),
+<a href=#162 id=162 data-nosnippet>162</a>                comms::MAX_CHECKIN_BODY,
+<a href=#163 id=163 data-nosnippet>163</a>            )
+<a href=#164 id=164 data-nosnippet>164</a>            .<span class="kw">await
+<a href=#165 id=165 data-nosnippet>165</a>        </span>{
+<a href=#166 id=166 data-nosnippet>166</a>            <span class="prelude-val">Ok</span>(r) =&gt; r,
+<a href=#167 id=167 data-nosnippet>167</a>            <span class="prelude-val">Err</span>(TransportError::PinMismatch) =&gt; {
+<a href=#168 id=168 data-nosnippet>168</a>                <span class="macro">tracing::error!</span>(event = <span class="string">"transport.pin_mismatch"</span>, endpoint = %<span class="self">self</span>.client.endpoint(), <span class="string">"the server's certificate chain does not end in a pinned CA; possible interception"</span>);
+<a href=#169 id=169 data-nosnippet>169</a>                <span class="kw">return </span>Round::Retry {
+<a href=#170 id=170 data-nosnippet>170</a>                    reason: TransportError::PinMismatch.to_string(),
+<a href=#171 id=171 data-nosnippet>171</a>                    after: <span class="prelude-val">None</span>,
+<a href=#172 id=172 data-nosnippet>172</a>                };
+<a href=#173 id=173 data-nosnippet>173</a>            }
+<a href=#174 id=174 data-nosnippet>174</a>            <span class="prelude-val">Err</span>(e) =&gt; {
+<a href=#175 id=175 data-nosnippet>175</a>                <span class="kw">return </span>Round::Retry {
+<a href=#176 id=176 data-nosnippet>176</a>                    reason: e.to_string(),
+<a href=#177 id=177 data-nosnippet>177</a>                    after: <span class="prelude-val">None</span>,
+<a href=#178 id=178 data-nosnippet>178</a>                };
+<a href=#179 id=179 data-nosnippet>179</a>            }
+<a href=#180 id=180 data-nosnippet>180</a>        };
+<a href=#181 id=181 data-nosnippet>181</a>        <span class="kw">if </span>response.status != <span class="number">200 </span>{
+<a href=#182 id=182 data-nosnippet>182</a>            <span class="kw">return </span>refused(response.status, <span class="kw-2">&amp;</span>response.body, response.retry_after);
+<a href=#183 id=183 data-nosnippet>183</a>        }
+<a href=#184 id=184 data-nosnippet>184</a>        <span class="kw">let </span><span class="prelude-val">Ok</span>(reply) = serde_json::from_slice::&lt;CheckInResponse&gt;(<span class="kw-2">&amp;</span>response.body) <span class="kw">else </span>{
+<a href=#185 id=185 data-nosnippet>185</a>            <span class="kw">return </span>Round::Retry {
+<a href=#186 id=186 data-nosnippet>186</a>                reason: <span class="string">"the check-in reply is malformed"</span>.to_owned(),
+<a href=#187 id=187 data-nosnippet>187</a>                after: <span class="prelude-val">None</span>,
+<a href=#188 id=188 data-nosnippet>188</a>            };
+<a href=#189 id=189 data-nosnippet>189</a>        };
+<a href=#190 id=190 data-nosnippet>190</a>        <span class="comment">// The reply came over mTLS from the pinned server (ADR 0015), so its
+<a href=#191 id=191 data-nosnippet>191</a>        // time anchors trusted time (ADR 0018).
+<a href=#192 id=192 data-nosnippet>192</a>        </span><span class="kw">if let </span><span class="prelude-val">Some</span>(mode) = <span class="kw-2">&amp;</span><span class="self">self</span>.mode {
+<a href=#193 id=193 data-nosnippet>193</a>            mode.anchor(reply.server_time);
+<a href=#194 id=194 data-nosnippet>194</a>        }
+<a href=#195 id=195 data-nosnippet>195</a>        <span class="kw">let </span>trust_updated = <span class="self">self</span>.sync_trust(<span class="kw-2">&amp;</span>reply, now).<span class="kw">await</span>;
+<a href=#196 id=196 data-nosnippet>196</a>        <span class="kw">let </span>policy_updated = <span class="self">self</span>.sync_policy(<span class="kw-2">&amp;</span>reply, now).<span class="kw">await</span>;
+<a href=#197 id=197 data-nosnippet>197</a>        <span class="self">self</span>.sync_repo(<span class="kw-2">&amp;</span>reply).<span class="kw">await</span>;
+<a href=#198 id=198 data-nosnippet>198</a>        Round::Ok {
+<a href=#199 id=199 data-nosnippet>199</a>            interval: Duration::from_secs(u64::from(reply.interval_s())),
+<a href=#200 id=200 data-nosnippet>200</a>            server_time: reply.server_time,
+<a href=#201 id=201 data-nosnippet>201</a>            trust_updated,
+<a href=#202 id=202 data-nosnippet>202</a>            policy_updated,
+<a href=#203 id=203 data-nosnippet>203</a>        }
+<a href=#204 id=204 data-nosnippet>204</a>    }
+<a href=#205 id=205 data-nosnippet>205</a>
+<a href=#206 id=206 data-nosnippet>206</a>    <span class="kw">async fn </span>sync_repo(<span class="kw-2">&amp;mut </span><span class="self">self</span>, reply: <span class="kw-2">&amp;</span>CheckInResponse) {
+<a href=#207 id=207 data-nosnippet>207</a>        <span class="kw">let </span><span class="prelude-val">Some</span>(repo) = <span class="self">self</span>.repo.as_mut() <span class="kw">else </span>{
+<a href=#208 id=208 data-nosnippet>208</a>            <span class="kw">if </span>!reply.commands.is_empty() {
+<a href=#209 id=209 data-nosnippet>209</a>                <span class="macro">tracing::warn!</span>(
+<a href=#210 id=210 data-nosnippet>210</a>                    commands = reply.commands.len(),
+<a href=#211 id=211 data-nosnippet>211</a>                    <span class="string">"the server sent commands this agent does not run"
+<a href=#212 id=212 data-nosnippet>212</a>                </span>);
+<a href=#213 id=213 data-nosnippet>213</a>            }
+<a href=#214 id=214 data-nosnippet>214</a>            <span class="kw">return</span>;
+<a href=#215 id=215 data-nosnippet>215</a>        };
+<a href=#216 id=216 data-nosnippet>216</a>        <span class="kw">let </span>transport = ClientTransport(<span class="self">self</span>.client.clone());
+<a href=#217 id=217 data-nosnippet>217</a>        repo.handle(
+<a href=#218 id=218 data-nosnippet>218</a>            reply.commands.as_slice(),
+<a href=#219 id=219 data-nosnippet>219</a>            <span class="kw-2">&amp;</span>transport,
+<a href=#220 id=220 data-nosnippet>220</a>            std::time::Instant::now(),
+<a href=#221 id=221 data-nosnippet>221</a>        )
+<a href=#222 id=222 data-nosnippet>222</a>        .<span class="kw">await</span>;
+<a href=#223 id=223 data-nosnippet>223</a>        <span class="kw">match </span>repo.sync(<span class="kw-2">&amp;</span>transport, (<span class="self">self</span>.metered)()).<span class="kw">await </span>{
+<a href=#224 id=224 data-nosnippet>224</a>            <span class="prelude-val">Ok</span>(r) <span class="kw">if </span>r.uploaded &gt; <span class="number">0 </span>=&gt; <span class="macro">tracing::info!</span>(
+<a href=#225 id=225 data-nosnippet>225</a>                event = <span class="string">"repo.synced"</span>,
+<a href=#226 id=226 data-nosnippet>226</a>                negotiated = r.negotiated,
+<a href=#227 id=227 data-nosnippet>227</a>                uploaded = r.uploaded,
+<a href=#228 id=228 data-nosnippet>228</a>                rejected = r.rejected,
+<a href=#229 id=229 data-nosnippet>229</a>                <span class="string">"file identities uploaded"
+<a href=#230 id=230 data-nosnippet>230</a>            </span>),
+<a href=#231 id=231 data-nosnippet>231</a>            <span class="prelude-val">Ok</span>(<span class="kw">_</span>) =&gt; {}
+<a href=#232 id=232 data-nosnippet>232</a>            <span class="prelude-val">Err</span>(e) =&gt; {
+<a href=#233 id=233 data-nosnippet>233</a>                <span class="macro">tracing::warn!</span>(error = %e, <span class="string">"file repository sync failed; retrying next round"</span>)
+<a href=#234 id=234 data-nosnippet>234</a>            }
+<a href=#235 id=235 data-nosnippet>235</a>        }
+<a href=#236 id=236 data-nosnippet>236</a>    }
+<a href=#237 id=237 data-nosnippet>237</a>
+<a href=#238 id=238 data-nosnippet>238</a>    <span class="kw">async fn </span>sync_trust(<span class="kw-2">&amp;mut </span><span class="self">self</span>, reply: <span class="kw-2">&amp;</span>CheckInResponse, now: Timestamp) -&gt; bool {
+<a href=#239 id=239 data-nosnippet>239</a>        <span class="kw">if </span>reply.trust_version &lt;= <span class="self">self</span>.anchor.trust_version() {
+<a href=#240 id=240 data-nosnippet>240</a>            <span class="kw">return </span><span class="bool-val">false</span>;
+<a href=#241 id=241 data-nosnippet>241</a>        }
+<a href=#242 id=242 data-nosnippet>242</a>        <span class="kw">let </span>envelope = <span class="kw">match </span><span class="self">self
+<a href=#243 id=243 data-nosnippet>243</a>            </span>.client
+<a href=#244 id=244 data-nosnippet>244</a>            .request(
+<a href=#245 id=245 data-nosnippet>245</a>                <span class="string">"GET"</span>,
+<a href=#246 id=246 data-nosnippet>246</a>                comms::PATH_TRUST,
+<a href=#247 id=247 data-nosnippet>247</a>                <span class="prelude-val">None</span>,
+<a href=#248 id=248 data-nosnippet>248</a>                palisade_proto::pki::trust_set::MAX_ENVELOPE_LEN,
+<a href=#249 id=249 data-nosnippet>249</a>            )
+<a href=#250 id=250 data-nosnippet>250</a>            .<span class="kw">await
+<a href=#251 id=251 data-nosnippet>251</a>        </span>{
+<a href=#252 id=252 data-nosnippet>252</a>            <span class="prelude-val">Ok</span>(r) <span class="kw">if </span>r.status == <span class="number">200 </span>=&gt; r.body,
+<a href=#253 id=253 data-nosnippet>253</a>            <span class="prelude-val">Ok</span>(r) =&gt; {
+<a href=#254 id=254 data-nosnippet>254</a>                <span class="macro">tracing::warn!</span>(status = r.status, <span class="string">"trust set fetch refused"</span>);
+<a href=#255 id=255 data-nosnippet>255</a>                <span class="kw">return </span><span class="bool-val">false</span>;
+<a href=#256 id=256 data-nosnippet>256</a>            }
+<a href=#257 id=257 data-nosnippet>257</a>            <span class="prelude-val">Err</span>(e) =&gt; {
+<a href=#258 id=258 data-nosnippet>258</a>                <span class="macro">tracing::warn!</span>(error = %e, <span class="string">"trust set fetch failed"</span>);
+<a href=#259 id=259 data-nosnippet>259</a>                <span class="kw">return </span><span class="bool-val">false</span>;
+<a href=#260 id=260 data-nosnippet>260</a>            }
+<a href=#261 id=261 data-nosnippet>261</a>        };
+<a href=#262 id=262 data-nosnippet>262</a>        <span class="kw">match </span><span class="self">self</span>.anchor.accept(<span class="kw-2">&amp;</span>envelope, now) {
+<a href=#263 id=263 data-nosnippet>263</a>            <span class="prelude-val">Ok</span>(set) =&gt; {
+<a href=#264 id=264 data-nosnippet>264</a>                <span class="macro">tracing::info!</span>(
+<a href=#265 id=265 data-nosnippet>265</a>                    event = <span class="string">"trust.updated"</span>,
+<a href=#266 id=266 data-nosnippet>266</a>                    trust_version = set.trust_version(),
+<a href=#267 id=267 data-nosnippet>267</a>                    <span class="string">"new trust set accepted"
+<a href=#268 id=268 data-nosnippet>268</a>                </span>);
+<a href=#269 id=269 data-nosnippet>269</a>                <span class="self">self</span>.trust.store(Arc::new(set.clone()));
+<a href=#270 id=270 data-nosnippet>270</a>                (<span class="self">self</span>.on_trust)(<span class="kw-2">&amp;</span>envelope);
+<a href=#271 id=271 data-nosnippet>271</a>                <span class="bool-val">true
+<a href=#272 id=272 data-nosnippet>272</a>            </span>}
+<a href=#273 id=273 data-nosnippet>273</a>            <span class="prelude-val">Err</span>(e) =&gt; {
+<a href=#274 id=274 data-nosnippet>274</a>                <span class="macro">tracing::warn!</span>(event = <span class="string">"trust.rejected"</span>, error = %e, <span class="string">"a trust set from the server was refused"</span>);
+<a href=#275 id=275 data-nosnippet>275</a>                <span class="bool-val">false
+<a href=#276 id=276 data-nosnippet>276</a>            </span>}
+<a href=#277 id=277 data-nosnippet>277</a>        }
+<a href=#278 id=278 data-nosnippet>278</a>    }
+<a href=#279 id=279 data-nosnippet>279</a>
+<a href=#280 id=280 data-nosnippet>280</a>    <span class="kw">async fn </span>sync_policy(<span class="kw-2">&amp;mut </span><span class="self">self</span>, reply: <span class="kw-2">&amp;</span>CheckInResponse, now: Timestamp) -&gt; bool {
+<a href=#281 id=281 data-nosnippet>281</a>        <span class="kw">let </span><span class="prelude-val">Some</span>(cache) = <span class="self">self</span>.cache.clone() <span class="kw">else </span>{
+<a href=#282 id=282 data-nosnippet>282</a>            <span class="kw">return </span><span class="bool-val">false</span>;
+<a href=#283 id=283 data-nosnippet>283</a>        };
+<a href=#284 id=284 data-nosnippet>284</a>        <span class="kw">let </span><span class="prelude-val">Some</span>(want) = reply.policy_version <span class="kw">else </span>{
+<a href=#285 id=285 data-nosnippet>285</a>            <span class="kw">return </span><span class="bool-val">false</span>;
+<a href=#286 id=286 data-nosnippet>286</a>        };
+<a href=#287 id=287 data-nosnippet>287</a>        <span class="kw">let </span>current = <span class="kw">match </span>cache.current().load() {
+<a href=#288 id=288 data-nosnippet>288</a>            Load::Active { bundle, .. } | Load::Previous(bundle) =&gt; <span class="prelude-val">Some</span>(bundle),
+<a href=#289 id=289 data-nosnippet>289</a>            <span class="kw">_ </span>=&gt; <span class="prelude-val">None</span>,
+<a href=#290 id=290 data-nosnippet>290</a>        };
+<a href=#291 id=291 data-nosnippet>291</a>        <span class="kw">if </span>current.is_some_and(|b| b.version == want &amp;&amp; <span class="prelude-val">Some</span>(b.sha256) == reply.bundle_hash) {
+<a href=#292 id=292 data-nosnippet>292</a>            <span class="kw">return </span><span class="bool-val">false</span>;
+<a href=#293 id=293 data-nosnippet>293</a>        }
+<a href=#294 id=294 data-nosnippet>294</a>        <span class="kw">let </span>envelope = <span class="kw">match </span><span class="self">self
+<a href=#295 id=295 data-nosnippet>295</a>            </span>.client
+<a href=#296 id=296 data-nosnippet>296</a>            .request(<span class="string">"GET"</span>, comms::PATH_POLICY, <span class="prelude-val">None</span>, MAX_POLICY_BYTES)
+<a href=#297 id=297 data-nosnippet>297</a>            .<span class="kw">await
+<a href=#298 id=298 data-nosnippet>298</a>        </span>{
+<a href=#299 id=299 data-nosnippet>299</a>            <span class="prelude-val">Ok</span>(r) <span class="kw">if </span>r.status == <span class="number">200 </span>=&gt; r.body,
+<a href=#300 id=300 data-nosnippet>300</a>            <span class="prelude-val">Ok</span>(r) =&gt; {
+<a href=#301 id=301 data-nosnippet>301</a>                <span class="macro">tracing::warn!</span>(status = r.status, <span class="string">"policy fetch refused"</span>);
+<a href=#302 id=302 data-nosnippet>302</a>                <span class="kw">return </span><span class="bool-val">false</span>;
+<a href=#303 id=303 data-nosnippet>303</a>            }
+<a href=#304 id=304 data-nosnippet>304</a>            <span class="prelude-val">Err</span>(e) =&gt; {
+<a href=#305 id=305 data-nosnippet>305</a>                <span class="macro">tracing::warn!</span>(error = %e, <span class="string">"policy fetch failed"</span>);
+<a href=#306 id=306 data-nosnippet>306</a>                <span class="kw">return </span><span class="bool-val">false</span>;
+<a href=#307 id=307 data-nosnippet>307</a>            }
+<a href=#308 id=308 data-nosnippet>308</a>        };
+<a href=#309 id=309 data-nosnippet>309</a>        <span class="kw">let </span>result = tokio::task::spawn_blocking(<span class="kw">move </span>|| cache.activate(<span class="kw-2">&amp;</span>envelope, now)).<span class="kw">await</span>;
+<a href=#310 id=310 data-nosnippet>310</a>        <span class="kw">match </span>result {
+<a href=#311 id=311 data-nosnippet>311</a>            <span class="prelude-val">Ok</span>(<span class="prelude-val">Ok</span>(Activated::Activated(meta))) =&gt; {
+<a href=#312 id=312 data-nosnippet>312</a>                <span class="macro">tracing::info!</span>(policy_version = meta.version, <span class="string">"policy activated"</span>);
+<a href=#313 id=313 data-nosnippet>313</a>                <span class="bool-val">true
+<a href=#314 id=314 data-nosnippet>314</a>            </span>}
+<a href=#315 id=315 data-nosnippet>315</a>            <span class="prelude-val">Ok</span>(<span class="prelude-val">Ok</span>(Activated::AlreadyCurrent)) =&gt; <span class="bool-val">false</span>,
+<a href=#316 id=316 data-nosnippet>316</a>            <span class="prelude-val">Ok</span>(<span class="prelude-val">Err</span>(e)) =&gt; {
+<a href=#317 id=317 data-nosnippet>317</a>                <span class="macro">tracing::warn!</span>(error = %e, <span class="string">"a policy bundle from the server was not activated"</span>);
+<a href=#318 id=318 data-nosnippet>318</a>                <span class="bool-val">false
+<a href=#319 id=319 data-nosnippet>319</a>            </span>}
+<a href=#320 id=320 data-nosnippet>320</a>            <span class="prelude-val">Err</span>(e) =&gt; {
+<a href=#321 id=321 data-nosnippet>321</a>                <span class="macro">tracing::error!</span>(error = %e, <span class="string">"policy activation panicked"</span>);
+<a href=#322 id=322 data-nosnippet>322</a>                <span class="bool-val">false
+<a href=#323 id=323 data-nosnippet>323</a>            </span>}
+<a href=#324 id=324 data-nosnippet>324</a>        }
+<a href=#325 id=325 data-nosnippet>325</a>    }
+<a href=#326 id=326 data-nosnippet>326</a>}
+<a href=#327 id=327 data-nosnippet>327</a>
+<a href=#328 id=328 data-nosnippet>328</a><span class="doccomment">/// The largest policy envelope fetched, in bytes: the bundle format's own
+<a href=#329 id=329 data-nosnippet>329</a>/// limit.
+<a href=#330 id=330 data-nosnippet>330</a></span><span class="kw">pub const </span>MAX_POLICY_BYTES: usize = <span class="number">64 </span>&lt;&lt; <span class="number">20</span>;
+<a href=#331 id=331 data-nosnippet>331</a>
+<a href=#332 id=332 data-nosnippet>332</a><span class="kw">fn </span>refused(status: u16, body: <span class="kw-2">&amp;</span>[u8], retry_after: <span class="prelude-ty">Option</span>&lt;u32&gt;) -&gt; Round {
+<a href=#333 id=333 data-nosnippet>333</a>    <span class="kw">let </span>code = serde_json::from_slice::&lt;serde_json::Value&gt;(body)
+<a href=#334 id=334 data-nosnippet>334</a>        .ok()
+<a href=#335 id=335 data-nosnippet>335</a>        .and_then(|v| v.get(<span class="string">"code"</span>).cloned())
+<a href=#336 id=336 data-nosnippet>336</a>        .and_then(|c| serde_json::from_value::&lt;ErrorCode&gt;(c).ok());
+<a href=#337 id=337 data-nosnippet>337</a>    <span class="kw">if </span>code == <span class="prelude-val">Some</span>(ErrorCode::DeviceRejected) {
+<a href=#338 id=338 data-nosnippet>338</a>        <span class="macro">tracing::error!</span>(
+<a href=#339 id=339 data-nosnippet>339</a>            event = <span class="string">"device.rejected"</span>,
+<a href=#340 id=340 data-nosnippet>340</a>            <span class="string">"the server no longer accepts this device; re-enrolment is needed"
+<a href=#341 id=341 data-nosnippet>341</a>        </span>);
+<a href=#342 id=342 data-nosnippet>342</a>        <span class="kw">return </span>Round::Rejected;
+<a href=#343 id=343 data-nosnippet>343</a>    }
+<a href=#344 id=344 data-nosnippet>344</a>    Round::Retry {
+<a href=#345 id=345 data-nosnippet>345</a>        reason: <span class="macro">format!</span>(<span class="string">"the server answered {status}"</span>),
+<a href=#346 id=346 data-nosnippet>346</a>        after: retry_after.map(|s| Duration::from_secs(u64::from(s))),
+<a href=#347 id=347 data-nosnippet>347</a>    }
+<a href=#348 id=348 data-nosnippet>348</a>}
+<a href=#349 id=349 data-nosnippet>349</a>
+<a href=#350 id=350 data-nosnippet>350</a><span class="doccomment">/// The delay after `failures` consecutive failures: 1 s doubling, capped at
+<a href=#351 id=351 data-nosnippet>351</a>/// four check-in intervals, then jittered to between half and all of it.
 <a href=#352 id=352 data-nosnippet>352</a></span><span class="attr">#[must_use]
-<a href=#353 id=353 data-nosnippet>353</a></span><span class="kw">pub fn </span>jittered(interval: Duration, jitter: f64) -&gt; Duration {
-<a href=#354 id=354 data-nosnippet>354</a>    interval.mul_f64(<span class="number">0.8 </span>+ <span class="number">0.4 </span>* jitter.clamp(<span class="number">0.0</span>, <span class="number">1.0</span>))
-<a href=#355 id=355 data-nosnippet>355</a>}
-<a href=#356 id=356 data-nosnippet>356</a>
-<a href=#357 id=357 data-nosnippet>357</a><span class="doccomment">/// A uniform draw in `[0, 1)` from the OS secure random source, or 0.5 if
-<a href=#358 id=358 data-nosnippet>358</a>/// it fails.
-<a href=#359 id=359 data-nosnippet>359</a></span><span class="attr">#[must_use]
-<a href=#360 id=360 data-nosnippet>360</a></span><span class="kw">pub fn </span>random_unit() -&gt; f64 {
-<a href=#361 id=361 data-nosnippet>361</a>    <span class="kw">let </span><span class="kw-2">mut </span>b = [<span class="number">0u8</span>; <span class="number">4</span>];
-<a href=#362 id=362 data-nosnippet>362</a>    <span class="kw">match </span><span class="kw">super</span>::tls::provider().secure_random.fill(<span class="kw-2">&amp;mut </span>b) {
-<a href=#363 id=363 data-nosnippet>363</a>        <span class="prelude-val">Ok</span>(()) =&gt; f64::from(u32::from_be_bytes(b)) / (f64::from(u32::MAX) + <span class="number">1.0</span>),
-<a href=#364 id=364 data-nosnippet>364</a>        <span class="prelude-val">Err</span>(<span class="kw">_</span>) =&gt; <span class="number">0.5</span>,
-<a href=#365 id=365 data-nosnippet>365</a>    }
-<a href=#366 id=366 data-nosnippet>366</a>}
-<a href=#367 id=367 data-nosnippet>367</a>
-<a href=#368 id=368 data-nosnippet>368</a><span class="doccomment">/// The interval before the first reply arrives.
-<a href=#369 id=369 data-nosnippet>369</a></span><span class="kw">pub const </span>DEFAULT_INTERVAL: Duration = Duration::from_secs(DEFAULT_CHECKIN_INTERVAL_S <span class="kw">as </span>u64);
-<a href=#370 id=370 data-nosnippet>370</a>
-<a href=#371 id=371 data-nosnippet>371</a><span class="attr">#[cfg(test)]
-<a href=#372 id=372 data-nosnippet>372</a></span><span class="kw">mod </span>tests {
-<a href=#373 id=373 data-nosnippet>373</a>    <span class="kw">use super</span>::<span class="kw-2">*</span>;
-<a href=#374 id=374 data-nosnippet>374</a>
-<a href=#375 id=375 data-nosnippet>375</a>    <span class="attr">#[test]
-<a href=#376 id=376 data-nosnippet>376</a>    </span><span class="kw">fn </span>backoff_doubles_to_a_cap_with_jitter() {
-<a href=#377 id=377 data-nosnippet>377</a>        <span class="kw">let </span>i = Duration::from_secs(<span class="number">60</span>);
-<a href=#378 id=378 data-nosnippet>378</a>        <span class="macro">assert_eq!</span>(backoff(<span class="number">0</span>, i, <span class="number">1.0</span>), Duration::from_secs(<span class="number">1</span>));
-<a href=#379 id=379 data-nosnippet>379</a>        <span class="macro">assert_eq!</span>(backoff(<span class="number">3</span>, i, <span class="number">1.0</span>), Duration::from_secs(<span class="number">8</span>));
-<a href=#380 id=380 data-nosnippet>380</a>        <span class="macro">assert_eq!</span>(backoff(<span class="number">30</span>, i, <span class="number">1.0</span>), Duration::from_secs(<span class="number">240</span>));
-<a href=#381 id=381 data-nosnippet>381</a>        <span class="macro">assert_eq!</span>(backoff(<span class="number">30</span>, i, <span class="number">0.0</span>), Duration::from_secs(<span class="number">120</span>));
-<a href=#382 id=382 data-nosnippet>382</a>        <span class="macro">assert_eq!</span>(backoff(<span class="number">0</span>, Duration::ZERO, <span class="number">1.0</span>), Duration::from_secs(<span class="number">1</span>));
-<a href=#383 id=383 data-nosnippet>383</a>    }
-<a href=#384 id=384 data-nosnippet>384</a>
-<a href=#385 id=385 data-nosnippet>385</a>    <span class="attr">#[test]
-<a href=#386 id=386 data-nosnippet>386</a>    </span><span class="kw">fn </span>jitter_spreads_twenty_percent_either_way() {
-<a href=#387 id=387 data-nosnippet>387</a>        <span class="kw">let </span>i = Duration::from_secs(<span class="number">100</span>);
-<a href=#388 id=388 data-nosnippet>388</a>        <span class="macro">assert_eq!</span>(jittered(i, <span class="number">0.0</span>), Duration::from_secs(<span class="number">80</span>));
-<a href=#389 id=389 data-nosnippet>389</a>        <span class="macro">assert_eq!</span>(jittered(i, <span class="number">1.0</span>), Duration::from_secs(<span class="number">120</span>));
-<a href=#390 id=390 data-nosnippet>390</a>        <span class="macro">assert_eq!</span>(jittered(i, <span class="number">0.5</span>), Duration::from_secs(<span class="number">100</span>));
-<a href=#391 id=391 data-nosnippet>391</a>        <span class="kw">let </span>r = random_unit();
-<a href=#392 id=392 data-nosnippet>392</a>        <span class="macro">assert!</span>((<span class="number">0.0</span>..<span class="number">1.0</span>).contains(<span class="kw-2">&amp;</span>r));
-<a href=#393 id=393 data-nosnippet>393</a>    }
-<a href=#394 id=394 data-nosnippet>394</a>
-<a href=#395 id=395 data-nosnippet>395</a>    <span class="attr">#[test]
-<a href=#396 id=396 data-nosnippet>396</a>    </span><span class="kw">fn </span>a_rejected_device_stops_and_other_refusals_retry() {
-<a href=#397 id=397 data-nosnippet>397</a>        <span class="macro">assert_eq!</span>(
-<a href=#398 id=398 data-nosnippet>398</a>            refused(<span class="number">403</span>, <span class="string">br#"{"code":"device_rejected"}"#</span>, <span class="prelude-val">None</span>),
-<a href=#399 id=399 data-nosnippet>399</a>            Round::Rejected
-<a href=#400 id=400 data-nosnippet>400</a>        );
-<a href=#401 id=401 data-nosnippet>401</a>        <span class="macro">assert_eq!</span>(
-<a href=#402 id=402 data-nosnippet>402</a>            refused(<span class="number">429</span>, <span class="string">br#"{"code":"rate_limited"}"#</span>, <span class="prelude-val">Some</span>(<span class="number">9</span>)),
-<a href=#403 id=403 data-nosnippet>403</a>            Round::Retry {
-<a href=#404 id=404 data-nosnippet>404</a>                reason: <span class="string">"the server answered 429"</span>.to_owned(),
-<a href=#405 id=405 data-nosnippet>405</a>                after: <span class="prelude-val">Some</span>(Duration::from_secs(<span class="number">9</span>))
-<a href=#406 id=406 data-nosnippet>406</a>            }
-<a href=#407 id=407 data-nosnippet>407</a>        );
-<a href=#408 id=408 data-nosnippet>408</a>        <span class="macro">assert!</span>(<span class="macro">matches!</span>(
-<a href=#409 id=409 data-nosnippet>409</a>            refused(<span class="number">500</span>, <span class="string">b""</span>, <span class="prelude-val">None</span>),
-<a href=#410 id=410 data-nosnippet>410</a>            Round::Retry { after: <span class="prelude-val">None</span>, .. }
-<a href=#411 id=411 data-nosnippet>411</a>        ));
-<a href=#412 id=412 data-nosnippet>412</a>    }
-<a href=#413 id=413 data-nosnippet>413</a>}
+<a href=#353 id=353 data-nosnippet>353</a></span><span class="kw">pub fn </span>backoff(failures: u32, interval: Duration, jitter: f64) -&gt; Duration {
+<a href=#354 id=354 data-nosnippet>354</a>    <span class="kw">let </span>cap = interval.saturating_mul(<span class="number">4</span>).max(Duration::from_secs(<span class="number">1</span>));
+<a href=#355 id=355 data-nosnippet>355</a>    <span class="kw">let </span>base = Duration::from_secs(<span class="number">1u64 </span>&lt;&lt; failures.min(<span class="number">20</span>)).min(cap);
+<a href=#356 id=356 data-nosnippet>356</a>    base.mul_f64(<span class="number">0.5 </span>+ <span class="number">0.5 </span>* jitter.clamp(<span class="number">0.0</span>, <span class="number">1.0</span>))
+<a href=#357 id=357 data-nosnippet>357</a>}
+<a href=#358 id=358 data-nosnippet>358</a>
+<a href=#359 id=359 data-nosnippet>359</a><span class="doccomment">/// The interval with ±20% jitter (#62 `jitter_pct`).
+<a href=#360 id=360 data-nosnippet>360</a></span><span class="attr">#[must_use]
+<a href=#361 id=361 data-nosnippet>361</a></span><span class="kw">pub fn </span>jittered(interval: Duration, jitter: f64) -&gt; Duration {
+<a href=#362 id=362 data-nosnippet>362</a>    interval.mul_f64(<span class="number">0.8 </span>+ <span class="number">0.4 </span>* jitter.clamp(<span class="number">0.0</span>, <span class="number">1.0</span>))
+<a href=#363 id=363 data-nosnippet>363</a>}
+<a href=#364 id=364 data-nosnippet>364</a>
+<a href=#365 id=365 data-nosnippet>365</a><span class="doccomment">/// A uniform draw in `[0, 1)` from the OS secure random source, or 0.5 if
+<a href=#366 id=366 data-nosnippet>366</a>/// it fails.
+<a href=#367 id=367 data-nosnippet>367</a></span><span class="attr">#[must_use]
+<a href=#368 id=368 data-nosnippet>368</a></span><span class="kw">pub fn </span>random_unit() -&gt; f64 {
+<a href=#369 id=369 data-nosnippet>369</a>    <span class="kw">let </span><span class="kw-2">mut </span>b = [<span class="number">0u8</span>; <span class="number">4</span>];
+<a href=#370 id=370 data-nosnippet>370</a>    <span class="kw">match </span><span class="kw">super</span>::tls::provider().secure_random.fill(<span class="kw-2">&amp;mut </span>b) {
+<a href=#371 id=371 data-nosnippet>371</a>        <span class="prelude-val">Ok</span>(()) =&gt; f64::from(u32::from_be_bytes(b)) / (f64::from(u32::MAX) + <span class="number">1.0</span>),
+<a href=#372 id=372 data-nosnippet>372</a>        <span class="prelude-val">Err</span>(<span class="kw">_</span>) =&gt; <span class="number">0.5</span>,
+<a href=#373 id=373 data-nosnippet>373</a>    }
+<a href=#374 id=374 data-nosnippet>374</a>}
+<a href=#375 id=375 data-nosnippet>375</a>
+<a href=#376 id=376 data-nosnippet>376</a><span class="doccomment">/// The shortest wait before a priority check-in (#67).
+<a href=#377 id=377 data-nosnippet>377</a></span><span class="kw">pub const </span>MIN_NUDGE_GAP: Duration = Duration::from_secs(<span class="number">5</span>);
+<a href=#378 id=378 data-nosnippet>378</a>
+<a href=#379 id=379 data-nosnippet>379</a><span class="doccomment">/// The interval before the first reply arrives.
+<a href=#380 id=380 data-nosnippet>380</a></span><span class="kw">pub const </span>DEFAULT_INTERVAL: Duration = Duration::from_secs(DEFAULT_CHECKIN_INTERVAL_S <span class="kw">as </span>u64);
+<a href=#381 id=381 data-nosnippet>381</a>
+<a href=#382 id=382 data-nosnippet>382</a><span class="attr">#[cfg(test)]
+<a href=#383 id=383 data-nosnippet>383</a></span><span class="kw">mod </span>tests {
+<a href=#384 id=384 data-nosnippet>384</a>    <span class="kw">use super</span>::<span class="kw-2">*</span>;
+<a href=#385 id=385 data-nosnippet>385</a>
+<a href=#386 id=386 data-nosnippet>386</a>    <span class="attr">#[test]
+<a href=#387 id=387 data-nosnippet>387</a>    </span><span class="kw">fn </span>backoff_doubles_to_a_cap_with_jitter() {
+<a href=#388 id=388 data-nosnippet>388</a>        <span class="kw">let </span>i = Duration::from_secs(<span class="number">60</span>);
+<a href=#389 id=389 data-nosnippet>389</a>        <span class="macro">assert_eq!</span>(backoff(<span class="number">0</span>, i, <span class="number">1.0</span>), Duration::from_secs(<span class="number">1</span>));
+<a href=#390 id=390 data-nosnippet>390</a>        <span class="macro">assert_eq!</span>(backoff(<span class="number">3</span>, i, <span class="number">1.0</span>), Duration::from_secs(<span class="number">8</span>));
+<a href=#391 id=391 data-nosnippet>391</a>        <span class="macro">assert_eq!</span>(backoff(<span class="number">30</span>, i, <span class="number">1.0</span>), Duration::from_secs(<span class="number">240</span>));
+<a href=#392 id=392 data-nosnippet>392</a>        <span class="macro">assert_eq!</span>(backoff(<span class="number">30</span>, i, <span class="number">0.0</span>), Duration::from_secs(<span class="number">120</span>));
+<a href=#393 id=393 data-nosnippet>393</a>        <span class="macro">assert_eq!</span>(backoff(<span class="number">0</span>, Duration::ZERO, <span class="number">1.0</span>), Duration::from_secs(<span class="number">1</span>));
+<a href=#394 id=394 data-nosnippet>394</a>    }
+<a href=#395 id=395 data-nosnippet>395</a>
+<a href=#396 id=396 data-nosnippet>396</a>    <span class="attr">#[test]
+<a href=#397 id=397 data-nosnippet>397</a>    </span><span class="kw">fn </span>jitter_spreads_twenty_percent_either_way() {
+<a href=#398 id=398 data-nosnippet>398</a>        <span class="kw">let </span>i = Duration::from_secs(<span class="number">100</span>);
+<a href=#399 id=399 data-nosnippet>399</a>        <span class="macro">assert_eq!</span>(jittered(i, <span class="number">0.0</span>), Duration::from_secs(<span class="number">80</span>));
+<a href=#400 id=400 data-nosnippet>400</a>        <span class="macro">assert_eq!</span>(jittered(i, <span class="number">1.0</span>), Duration::from_secs(<span class="number">120</span>));
+<a href=#401 id=401 data-nosnippet>401</a>        <span class="macro">assert_eq!</span>(jittered(i, <span class="number">0.5</span>), Duration::from_secs(<span class="number">100</span>));
+<a href=#402 id=402 data-nosnippet>402</a>        <span class="kw">let </span>r = random_unit();
+<a href=#403 id=403 data-nosnippet>403</a>        <span class="macro">assert!</span>((<span class="number">0.0</span>..<span class="number">1.0</span>).contains(<span class="kw-2">&amp;</span>r));
+<a href=#404 id=404 data-nosnippet>404</a>    }
+<a href=#405 id=405 data-nosnippet>405</a>
+<a href=#406 id=406 data-nosnippet>406</a>    <span class="attr">#[test]
+<a href=#407 id=407 data-nosnippet>407</a>    </span><span class="kw">fn </span>a_rejected_device_stops_and_other_refusals_retry() {
+<a href=#408 id=408 data-nosnippet>408</a>        <span class="macro">assert_eq!</span>(
+<a href=#409 id=409 data-nosnippet>409</a>            refused(<span class="number">403</span>, <span class="string">br#"{"code":"device_rejected"}"#</span>, <span class="prelude-val">None</span>),
+<a href=#410 id=410 data-nosnippet>410</a>            Round::Rejected
+<a href=#411 id=411 data-nosnippet>411</a>        );
+<a href=#412 id=412 data-nosnippet>412</a>        <span class="macro">assert_eq!</span>(
+<a href=#413 id=413 data-nosnippet>413</a>            refused(<span class="number">429</span>, <span class="string">br#"{"code":"rate_limited"}"#</span>, <span class="prelude-val">Some</span>(<span class="number">9</span>)),
+<a href=#414 id=414 data-nosnippet>414</a>            Round::Retry {
+<a href=#415 id=415 data-nosnippet>415</a>                reason: <span class="string">"the server answered 429"</span>.to_owned(),
+<a href=#416 id=416 data-nosnippet>416</a>                after: <span class="prelude-val">Some</span>(Duration::from_secs(<span class="number">9</span>))
+<a href=#417 id=417 data-nosnippet>417</a>            }
+<a href=#418 id=418 data-nosnippet>418</a>        );
+<a href=#419 id=419 data-nosnippet>419</a>        <span class="macro">assert!</span>(<span class="macro">matches!</span>(
+<a href=#420 id=420 data-nosnippet>420</a>            refused(<span class="number">500</span>, <span class="string">b""</span>, <span class="prelude-val">None</span>),
+<a href=#421 id=421 data-nosnippet>421</a>            Round::Retry { after: <span class="prelude-val">None</span>, .. }
+<a href=#422 id=422 data-nosnippet>422</a>        ));
+<a href=#423 id=423 data-nosnippet>423</a>    }
+<a href=#424 id=424 data-nosnippet>424</a>}
 </code></pre></div></section></main></body></html>

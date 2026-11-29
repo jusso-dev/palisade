@@ -36,7 +36,7 @@
             const path_to_root = "../../../../../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../../../../../searchindex-a207c18f.js";
+            window.path_to_searchindex_js = "../../../../../searchindex-6919ab28.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../../../../../toc-46f65d55.js"></script>
@@ -281,6 +281,8 @@ Options:
        palisade-agent --stash-enroll-token=&lt;token&gt;
        palisade-agent --seal-image
        palisade-agent --unlock-stop=&lt;token&gt; | --unlock-uninstall=&lt;token&gt;
+       palisade-agent --status | --show-config [--config &lt;path&gt;]
+       palisade-agent --support-bundle &lt;dir&gt; [--config &lt;path&gt;]
        palisade-agent --help | --version
 
 Modes:
@@ -307,6 +309,14 @@ Modes:
                      (or the product removed). The installer runs these
                      with its UNLOCK_TOKEN property. Without enrolment,
                      tamper protection is off and no token is needed.
+  --status           Print the agent's health from its last check (every
+                     minute) and exit 0 healthy, 1 degraded, 3 unhealthy
+                     or unprotected, 4 unknown (no recent check).
+  --show-config      Print the effective configuration, secrets redacted.
+  --support-bundle &lt;dir&gt;
+                     Write a support bundle into the new directory &lt;dir&gt;:
+                     versions, redacted configuration, health and redacted
+                     logs. Never secrets, tokens or keys.
 
 Options:
   --config &lt;path&gt;    Configuration file. Without it, the agent reads

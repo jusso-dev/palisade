@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["MAX_HEALTH_ITEMS","MAX_HEALTH_TEXT"],"enum":["AgentStatus","CheckStatus","ProtectionStatus"],"fn":["clip"],"struct":["HealthDetail","SubsystemHealth"]};

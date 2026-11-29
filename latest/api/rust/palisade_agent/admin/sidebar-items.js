@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["EXIT_DEGRADED","EXIT_HEALTHY","EXIT_UNHEALTHY","EXIT_UNKNOWN","LOG_PATTERNS","MAX_SNAPSHOT_AGE_S"],"fn":["comms_settings","config_text","now_micros","redact","redact_snapshot","redactor","status_text","support_bundle","versions_text"],"struct":["Bundle","BundleInputs"]};

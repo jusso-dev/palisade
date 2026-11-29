@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["CHECK_INTERVAL"],"fn":["worse"],"struct":["HealthSubsystem"]};
