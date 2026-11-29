@@ -24,7 +24,7 @@ Commands:
   release             The release pipeline's steps (docs/releasing.md)
   docs                The documentation site (docs/ci.md#documentation-site)
   deps-report         Print the dependency report: duplicates, third-party crates per crate, third-party unsafe counts and code that runs at build time
-  sbom                Reserved for the SBOM (#226); prints where it will be written and fails
+  sbom                Write the CycloneDX SBOM of each release artefact set (docs/releasing.md#provenance)
   check-workflows     Enforce the CI runner and action policy for .github/workflows, and that nothing under .github names a cloud-managed build service
   threat-coverage     Check the threat model's tables, and that every test, fuzz target and CI check it cites exists (docs/security/threat-model.md)
   test-summary        Summarise a nextest JUnit report for the GitHub job page

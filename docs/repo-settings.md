@@ -78,6 +78,7 @@ gh api -X PUT repos/jusso-dev/palisade/actions/permissions/selected-actions --in
   "github_owned_allowed": false,
   "verified_allowed": false,
   "patterns_allowed": [
+    "actions/attest@*",
     "actions/checkout@*",
     "Swatinem/rust-cache@*",
     "taiki-e/install-action@*"

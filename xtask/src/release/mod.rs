@@ -8,7 +8,7 @@
 //! cargo xtask release notes <version>      print the CHANGELOG.md section (the release notes)
 //! cargo xtask release checksums <dir>      write <dir>/SHA256SUMS
 //! cargo xtask release verify-checksums <dir>
-//! cargo xtask release provenance           the provenance hook (#18, #226)
+//! cargo xtask release provenance <dir>     every artefact set has its SBOM, listed in SHA256SUMS (#226)
 //! cargo xtask release verify <dir> [--allow-untimestamped]
 //!                                          every PE and package in <dir>, and every PE inside
 //!                                          each package, has a valid timestamped signature
@@ -305,33 +305,42 @@ pub fn newer(a: &Version, b: &Version) -> bool {
     }
 }
 
-/// `release provenance`: the slot for SBOM generation, build
-/// provenance and the signed update manifest (#18, #226). Until those land
-/// it does nothing. Once `enabled` (the `RELEASE_PROVENANCE` repository
-/// variable is `on`), it runs `cargo xtask sbom`, which must then exist and
-/// succeed.
-pub fn provenance(root: &Path, enabled: bool) -> Result<(), String> {
-    if !enabled {
-        println!(
-            "provenance: not enabled yet (#18, #226); set the RELEASE_PROVENANCE variable to `on` once `cargo xtask sbom` exists"
-        );
-        return Ok(());
+/// `release provenance <dir>`: the release files in `dir` carry what the
+/// provenance job attests (#226): the CycloneDX SBOM of every artefact set
+/// for `version`, each well formed and listed in `SHA256SUMS`, so the
+/// release key's signature covers it. Returns how many SBOMs it checked.
+pub fn provenance(dir: &Path, version: &str) -> Result<usize, String> {
+    let sums = read(&dir.join("SHA256SUMS"))?;
+    let listed: Vec<&str> = sums
+        .lines()
+        .filter_map(|l| l.split_once("  ").map(|(_, name)| name))
+        .collect();
+    let sets = crate::sbom::sets(version, &crate::dist::Target::ALL);
+    let mut problems = Vec::new();
+    for set in &sets {
+        let path = dir.join(&set.file);
+        let checked = read(&path).and_then(|text| {
+            let doc: serde_json::Value =
+                serde_json::from_str(&text).map_err(|e| format!("{}: {e}", set.file))?;
+            if doc["bomFormat"] != "CycloneDX" || doc["specVersion"] != "1.5" {
+                return Err(format!("{}: not a CycloneDX 1.5 SBOM", set.file));
+            }
+            if doc["metadata"]["component"]["version"] != version {
+                return Err(format!("{}: not the SBOM of version {version}", set.file));
+            }
+            crate::sbom::check(&doc).map_err(|e| format!("{}: {e}", set.file))
+        });
+        if let Err(error) = checked {
+            problems.push(error);
+        }
+        if !listed.contains(&set.file.as_str()) {
+            problems.push(format!("{}: not listed in SHA256SUMS", set.file));
+        }
     }
-    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
-    // `cargo xtask sbom` writes to its reserved directory (#226); the
-    // release attaches what it writes there once that issue defines it.
-    let status = Command::new(cargo)
-        .args(["xtask", "sbom"])
-        .current_dir(root)
-        .status()
-        .map_err(|e| format!("cannot run cargo xtask sbom: {e}"))?;
-    if status.success() {
-        Ok(())
+    if problems.is_empty() {
+        Ok(sets.len())
     } else {
-        Err(
-            "provenance is enabled, but `cargo xtask sbom` failed or does not exist yet (#226)"
-                .to_owned(),
-        )
+        Err(problems.join("\n"))
     }
 }
 
@@ -611,8 +620,40 @@ mod tests {
     }
 
     #[test]
-    fn provenance_is_a_no_op_until_enabled() {
-        assert!(provenance(Path::new("/nonexistent"), false).is_ok());
+    fn provenance_needs_every_sbom_listed() {
+        let dir = std::env::temp_dir().join(format!("xtask-provenance-{}", std::process::id()));
+        let _cleanup = RemoveOnDrop(dir.clone());
+        std::fs::create_dir_all(&dir).unwrap();
+        let sets = crate::sbom::sets("0.2.0", &crate::dist::Target::ALL);
+        let mut sums = String::new();
+        for set in &sets {
+            let doc = serde_json::json!({
+                "bomFormat": "CycloneDX",
+                "specVersion": "1.5",
+                "metadata": { "component": { "bom-ref": "p", "version": "0.2.0" } },
+                "components": [],
+                "dependencies": [{ "ref": "p", "dependsOn": [] }],
+            });
+            std::fs::write(dir.join(&set.file), doc.to_string()).unwrap();
+            sums.push_str(&format!("{}  {}\n", "0".repeat(64), set.file));
+        }
+        std::fs::write(dir.join("SHA256SUMS"), &sums).unwrap();
+        assert_eq!(provenance(&dir, "0.2.0").unwrap(), 3);
+        // Another version's SBOMs do not count.
+        assert!(provenance(&dir, "0.2.1").is_err());
+        // An SBOM missing from SHA256SUMS is refused.
+        let first = sums.lines().next().unwrap().to_owned();
+        std::fs::write(
+            dir.join("SHA256SUMS"),
+            sums.replace(&format!("{first}\n"), ""),
+        )
+        .unwrap();
+        let error = provenance(&dir, "0.2.0").unwrap_err();
+        assert!(error.contains("not listed"), "{error}");
+        // So is a missing SBOM.
+        std::fs::write(dir.join("SHA256SUMS"), &sums).unwrap();
+        std::fs::remove_file(dir.join(&sets[1].file)).unwrap();
+        assert!(provenance(&dir, "0.2.0").is_err());
     }
 }
 
@@ -722,6 +763,42 @@ mod workflow_tests {
         assert!(text(&w["jobs"]["publish"]).contains("--draft=false"));
         // Everything before publishing works on a draft.
         assert!(text(&w["jobs"]["check-tag"]).contains("--draft"));
+    }
+
+    /// Only `provenance` can mint an OIDC token or write attestations, it
+    /// attests only after `verify`, and it never sees a secret or writes to
+    /// the release. Every artefact set's SBOM is attested.
+    #[test]
+    fn only_the_provenance_job_attests() {
+        let w = workflow();
+        for (name, job) in jobs(&w) {
+            let permissions = text(&job["permissions"]);
+            let attests = permissions.contains("id-token") || permissions.contains("attestations");
+            assert_eq!(attests, name == "provenance", "{name}: {permissions}");
+        }
+        let job = &w["jobs"]["provenance"];
+        assert_eq!(job["permissions"]["id-token"].as_str(), Some("write"));
+        assert_eq!(job["permissions"]["attestations"].as_str(), Some("write"));
+        assert_eq!(job["permissions"]["contents"].as_str(), Some("read"));
+        let needs: Vec<&str> = job["needs"]
+            .as_vec()
+            .unwrap()
+            .iter()
+            .map(|n| n.as_str().unwrap())
+            .collect();
+        assert!(needs.contains(&"verify"));
+        let body = text(job);
+        assert!(!body.contains("secrets."));
+        assert!(body.contains("ssh-keygen -Y verify"));
+        assert!(body.contains("cargo xtask release provenance target/provenance"));
+        assert!(body.contains("subject-checksums: target/provenance/SHA256SUMS"));
+        for set in ["x64.cdx.json", "arm64.cdx.json", "linux-x64.cdx.json"] {
+            assert!(body.contains(set), "{set} is not attested");
+        }
+        // The SBOMs are written without secrets and signed via SHA256SUMS.
+        assert!(text(&w["jobs"]["server"]).contains("cargo xtask sbom"));
+        assert!(text(&w["jobs"]["sign"]).contains("'*.cdx.json'"));
+        assert!(text(&w["jobs"]["dry-run"]).contains("cargo xtask release provenance"));
     }
 
     /// The tag check refuses to go on without signing configured, and

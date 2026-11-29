@@ -115,7 +115,8 @@ mod tests {
             &["threat-coverage"],
             &["docs", "check"],
             &["docs", "generate"],
-            &["release", "provenance"],
+            &["release", "provenance", "target/final"],
+            &["sbom", "--target", "x86_64-pc-windows-msvc", "--out", "x"],
             &["deps-report"],
             &["e2e"],
         ] {

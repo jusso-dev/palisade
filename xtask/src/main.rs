@@ -28,6 +28,7 @@ mod junit;
 mod manifests;
 mod release;
 mod report;
+mod sbom;
 mod supply_chain;
 mod testdata;
 mod threat_coverage;
@@ -80,12 +81,16 @@ fn main() -> ExitCode {
         C::Release(command) => run_release(command),
         C::Docs(command) => run_docs(command),
         C::DepsReport { base } => deps_report(base.as_deref()),
-        C::Sbom => {
-            eprintln!(
-                "sbom: not implemented yet. CycloneDX output is reserved at {SBOM_DIR}/<crate>.cdx.json; \
-                 generating and attesting it is #226; the release pipeline's provenance job runs it once RELEASE_PROVENANCE is on (docs/releasing.md#provenance)."
-            );
-            ExitCode::FAILURE
+        C::Sbom { target, out } => {
+            let targets: Result<Vec<dist::Target>, String> =
+                target.iter().map(|t| dist::Target::parse(t)).collect();
+            match targets.and_then(|t| sbom::run(&workspace_root(), &t, out.as_deref())) {
+                Ok(_) => ExitCode::SUCCESS,
+                Err(error) => {
+                    eprintln!("sbom: error: {error}");
+                    ExitCode::FAILURE
+                }
+            }
         }
         C::CheckWorkflows => check("check-workflows", check_workflows),
         C::ThreatCoverage => check("threat-coverage", check_threat_coverage),
@@ -466,10 +471,12 @@ fn run_release(command: cli::ReleaseCommand) -> ExitCode {
                 }
             })()
         }
-        R::Provenance => {
-            let enabled = std::env::var("RELEASE_PROVENANCE").is_ok_and(|v| v == "on");
-            release::provenance(&root, enabled)
-        }
+        R::Provenance { dir } => read(&root.join("Cargo.toml"))
+            .and_then(|m| release::workspace_version(&m))
+            .and_then(|v| release::provenance(&dir, &v))
+            .map(|n| {
+                println!("provenance: {n} SBOMs present and listed in SHA256SUMS");
+            }),
         R::Verify {
             dir,
             allow_untimestamped,
@@ -741,9 +748,6 @@ fn check_unsafe(root: &Path) -> Result<Vec<String>, String> {
     }
     Ok(violations)
 }
-
-/// Where `cargo xtask sbom` will write CycloneDX files (#226).
-const SBOM_DIR: &str = "target/dist/sbom";
 
 fn check_supply_chain(root: &Path) -> Result<Vec<String>, String> {
     let metadata = cargo_metadata(root, &["--all-features"])?;

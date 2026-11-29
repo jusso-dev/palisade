@@ -2,9 +2,13 @@
 source: xtask/src/help.rs
 expression: help_for(&path)
 ---
-The provenance hook (does nothing until RELEASE_PROVENANCE is on)
+Check the release's provenance inputs: an SBOM for every artefact set, listed in SHA256SUMS
 
-Usage: cargo xtask release provenance
+Usage: cargo xtask release provenance <DIR>
+
+Arguments:
+  <DIR>
+          The directory with the release files
 
 Options:
   -h, --help

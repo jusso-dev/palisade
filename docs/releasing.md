@@ -26,7 +26,7 @@ the [`main-snapshot`](ci.md#main-snapshot) pre-release.
 ## The pipeline
 
 A pushed `v*` tag runs these jobs. Files move between jobs through a **draft** GitHub Release,
-because only three actions are allowed and none of them carries artefacts between jobs
+because no allowed action carries artefacts between jobs
 ([ci.md](ci.md#runner-and-action-policy)). Nobody sees a draft but maintainers, and it is
 published only after `verify` passes.
 
@@ -41,10 +41,11 @@ published only after `verify` passes.
 | `publish` | ubuntu-latest | none | The `CHANGELOG.md` section as release notes, the pre-release flag for `-alpha`, `-beta` and `-rc`, and publishes the draft |
 
 Only `check-tag`, `build`, `server`, `sign` and `publish` can write to releases
-(`contents: write`), only `sign` sees a secret, and nothing in this workflow uses a cache. A
-test in `xtask/src/release/mod.rs` keeps these rules: secrets only in the environment job,
-pull requests run only the dry run, releases are always timestamped, and publishing needs
-`verify`.
+(`contents: write`), only `sign` sees a secret, only `provenance` can mint an OIDC token or
+write attestations, and nothing in this workflow uses a cache. A test in
+`xtask/src/release/mod.rs` keeps these rules: secrets only in the environment job, pull
+requests run only the dry run, releases are always timestamped, publishing needs `verify`
+and `provenance`, and only `provenance` attests, after `verify`.
 
 A release contains:
 
@@ -54,15 +55,21 @@ A release contains:
 - `palisade-server-<version>-linux-x64`;
 - `sizes-x64.json`, `sizes-arm64.json` and `sizes-linux-x64.json`, for the next release's size
   comparison;
-- `SHA256SUMS` and `SHA256SUMS.sig`.
+- `palisade-<version>-x64.cdx.json`, `palisade-<version>-arm64.cdx.json` and
+  `palisade-server-<version>-linux-x64.cdx.json`, the [SBOMs](#sbom);
+- `SHA256SUMS` and `SHA256SUMS.sig`, covering every file above.
+
+Every file also has a [build provenance attestation](#build-provenance) on GitHub.
 
 ### Dry run on pull requests
 
-A pull request that changes `release.yml`, `xtask/src/dist/`, `xtask/src/release/` or
-`packaging/` runs the `dry-run` job instead: the same build, signed with a throwaway test CA
+A pull request that changes `release.yml`, `xtask/src/dist/`, `xtask/src/release/`,
+`xtask/src/sbom.rs` or `packaging/` runs the `dry-run` job instead: the same build, signed with a throwaway test CA
 created on the runner, packaged, signed again, every signature verified (timestamps aside, as
-there is no timestamp server in a test), and the checksums written and checked. It has no
-secrets, no environment, no write access and uploads nothing.
+there is no timestamp server in a test), the SBOMs written, and the checksums written and
+checked, with `release provenance` over the result. It has no secrets, no environment, no write
+access and uploads nothing, and it attests nothing: attestations need an OIDC token, which only
+the tag run's `provenance` job gets.
 
 In addition, CI's `sign-test` job ([ci.md](ci.md)) runs on every pull request: the test-CA build
 and verification, the `pfx` signer with a throwaway PFX whose password is a canary that must not
@@ -137,7 +144,6 @@ maintainer can do; everything else is in place.
    |---|---|
    | `RELEASE_SIGNER` | `pfx` or `cloud-hsm`. Until it is set, `check-tag` fails every release tag with "Signing not configured" |
    | `RELEASE_TSA_URLS` | One or more RFC 3161 timestamp server URLs, separated by spaces, tried in order. Use the certificate authority's own server first |
-   | `RELEASE_PROVENANCE` | Leave unset until #226 lands ([Provenance](#provenance)) |
 
 5. **Protect `v*` tags** with a tag ruleset, so only the maintainer can create, move or delete
    release tags:
@@ -292,15 +298,75 @@ merge commit as in the [checklist](#release-checklist). `check-tag` refuses a ta
 
 ## Provenance
 
-The `provenance` job is the slot for the SBOM, build provenance attestation and signed update
-manifest (#18, #226). It runs `cargo xtask release provenance`, which does nothing while the
-`RELEASE_PROVENANCE` variable is unset. Once #226 adds `cargo xtask sbom`, set the variable to
-`on`: from then on the job runs it and fails the release if it is missing or fails, so a release
-can never silently ship without provenance again.
+Every release carries a software bill of materials per artefact set and GitHub artifact
+attestations for every file (#226). Both are made on GitHub-hosted runners only.
+
+### SBOM
+
+`cargo xtask sbom` writes one CycloneDX 1.5 JSON SBOM per artefact set:
+
+| File | Describes |
+|---|---|
+| `palisade-<version>-x64.cdx.json` | The x64 package: the agent, the notifier and `pal` |
+| `palisade-<version>-arm64.cdx.json` | The ARM64 package |
+| `palisade-server-<version>-linux-x64.cdx.json` | The Linux server binary |
+
+Each lists every Rust crate compiled into, or run to build, that set's binaries for that target
+(`cargo tree --locked`, normal and build-time dependencies, so build scripts and proc-macros are
+in it), with the crate's SHA-256 from `Cargo.lock`, its licence as an SPDX expression, its
+repository and the dependency graph. The Windows SBOMs also list the pinned WiX toolset that
+builds the package, with the SHA-256 `dist` checks, as an excluded build tool. Only crates.io
+packages are accepted; a crate from anywhere else fails the command, as it fails `cargo deny`.
+
+The files are deterministic: the timestamp is `SOURCE_DATE_EPOCH` (or the commit time) and the
+serial number is derived from the content, so two runs on one commit write the same bytes. No
+generator tool is installed: the command reads `cargo tree` and `Cargo.lock`, so it adds no
+dependency to vet. Run it locally with `cargo xtask sbom` (output in `target/dist/sbom/`).
+
+The `server` job writes the SBOMs (nothing is compiled, so one Linux job covers every target),
+`sign` lists them in `SHA256SUMS`, which the release key signs, and `provenance` attests each
+one against its artefact. `cargo xtask release provenance <dir>` fails the release if an SBOM is
+missing, malformed, for another version, or not in `SHA256SUMS`.
+
+### Build provenance
+
+The `provenance` job runs after `verify`, with `id-token: write` and `attestations: write` and
+nothing else: no secrets, and no write access to the release. It downloads the release files,
+checks `SHA256SUMS.sig` against the committed key and every file against `SHA256SUMS`, then uses
+`actions/attest` (pinned by SHA, on the action allowlist) to attest:
+
+- SLSA build provenance (`https://slsa.dev/provenance/v1`) for every file `SHA256SUMS` lists;
+- each SBOM (`https://cyclonedx.org/bom`) against its package or server binary.
+
+The attestations are signed with a short-lived certificate that the public-good Sigstore
+instance issues for this workflow's OIDC identity, and stored on GitHub. No key is held anywhere,
+and no build step can forge them, because the build jobs cannot mint the token.
+
+### Verifying a download
+
+With `gh` 2.49 or later, for any release file:
+
+```sh
+gh attestation verify Palisade-0.2.0-x64.msi \
+  --repo jusso-dev/palisade \
+  --signer-workflow jusso-dev/palisade/.github/workflows/release.yml \
+  --source-ref refs/tags/v0.2.0 \
+  --deny-self-hosted-runners
+```
+
+It checks the file's SHA-256 against a provenance statement signed for `release.yml` running on
+the `v0.2.0` tag on a GitHub-hosted runner, and prints the commit it was built from. Check the
+SBOM attestation the same way with `--predicate-type https://cyclonedx.org/bom`. Offline,
+download the bundle once with `gh attestation download` and pass `--bundle` and
+`--custom-trusted-root` (from `gh attestation trusted-root`).
+
+These checks are in addition to the checksum signature ([above](#checksum-signing-key)) and the
+Authenticode signature. `pal verify`, which will run all of them, is later work in #226.
 
 ## Not covered here
 
-- Publishing the SBOM, provenance and the signed update manifest: #226 (hook above).
+- The signed update metadata the agent checks, `pal verify`, publisher pinning in the agent,
+  and a nightly re-check of the last release's attestations: #226.
 - Signing the server's container image: #18.
 - Installing a release on clean VMs as part of the release: #26.
 - Driver catalog signing: #8.
