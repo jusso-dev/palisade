@@ -1,0 +1,897 @@
+//! Prevalence, propagation, software metering and rule hygiene (#76).
+//!
+//! Everything here is a pure function of what the server already holds:
+//! the evidence (#72: stored identities, sightings, executions and module
+//! loads), the applications grouped from it, the policy in force, and the
+//! rule hit reports agents send (#40, `palisade_policy::lifecycle::counters`).
+//! The caller supplies the time, so results are deterministic and testable.
+//!
+//! - [`prevalence`]: per file, per publisher, per publisher and product,
+//!   and per application: devices present and executed (1, 7, 30 days and
+//!   all time), users, executions, first and last seen, prevalence and
+//!   rarity.
+//! - [`propagation`]: files with no allow coverage, or blocked, whose
+//!   device count grew past a threshold within a window, with the spread
+//!   timeline.
+//! - [`meter`]: executions over time for a file, a publisher and product,
+//!   an application or a file name, by day, user and device, with unique
+//!   users and peak concurrent users, and a CSV export.
+//! - [`hygiene`]: per rule, hits in 7, 30 and 90 days, devices hit and
+//!   last hit, merged across hit reports; and the rules that are unused
+//!   (no hits for N days), stale (past `review_by`), over-broad (the
+//!   policy assistant's findings), redundant (shadowed or duplicate) or
+//!   covering risky files.
+//!
+//! # Never automatic
+//!
+//! Hygiene only flags. An unused rule is listed for review with the date
+//! of its last hit; retiring, deleting or extending it is a person's bulk
+//! action through the policy lifecycle (`palisade_policy::lifecycle::bulk`),
+//! which records one change for the whole selection. Nothing here edits a
+//! policy.
+//!
+//! # Fail closed
+//!
+//! A rule with no hit report is unused, not "unknown": a rule nobody can
+//! show is used is the one to review. A file whose allow coverage cannot
+//! be decided (no policy given) counts as unapproved for propagation.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
+
+use palisade_policy::analysis::{self, FindingCode};
+use palisade_policy::evaluate::Evaluator;
+use palisade_policy::lifecycle::counters::HitReport;
+use palisade_policy::model::{Date, PolicyDocument, RuleId, RuleSetId};
+use palisade_proto::events::{HostId, Sha256Hex, Timestamp, Uuid7};
+use serde::{Deserialize, Serialize};
+
+use crate::apps::{Application, Evidence};
+
+const DAY: i64 = 86_400 * 1_000_000;
+
+fn age_days(t: Timestamp, now: Timestamp) -> i64 {
+    (now.unix_micros() - t.unix_micros()).div_euclid(DAY)
+}
+
+fn within(t: Timestamp, now: Timestamp, days: i64) -> bool {
+    t <= now && age_days(t, now) < days
+}
+
+/// Device counts by window.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Windows {
+    /// In the last day.
+    pub d1: usize,
+    /// In the last 7 days.
+    pub d7: usize,
+    /// In the last 30 days.
+    pub d30: usize,
+    /// Ever.
+    pub all: usize,
+}
+
+/// How rare something is in the tenant.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Rarity {
+    /// On one device.
+    Singleton,
+    /// On two devices at most ([`RARE_DEVICES`]).
+    Rare,
+    /// On more.
+    Common,
+}
+
+/// At most this many devices is rare.
+pub const RARE_DEVICES: usize = 2;
+
+impl Rarity {
+    /// The rarity of something on `devices` devices.
+    #[must_use]
+    pub const fn of(devices: usize) -> Self {
+        match devices {
+            0 | 1 => Self::Singleton,
+            n if n <= RARE_DEVICES => Self::Rare,
+            _ => Self::Common,
+        }
+    }
+}
+
+/// Prevalence of one subject: a file, a publisher, a publisher and
+/// product, or an application.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Prevalence {
+    /// What it is about: `sha256:…`, `publisher:…`, `product:<publisher>|<product>`
+    /// or `app:<id>`.
+    pub key: String,
+    /// Devices it is on (seen or ran).
+    pub devices_present: usize,
+    /// Devices it ran or loaded on, by window.
+    pub devices_executed: Windows,
+    /// Distinct users who ran it.
+    pub users: usize,
+    /// Executions and loads in the last 7 days.
+    pub executions_7d: usize,
+    /// Executions and loads in the last 30 days.
+    pub executions_30d: usize,
+    /// First seen anywhere in the tenant.
+    pub first_seen: Option<Timestamp>,
+    /// Last seen anywhere in the tenant.
+    pub last_seen: Option<Timestamp>,
+    /// `devices_present` over the active devices, in percent.
+    pub prevalence_pct: f64,
+    /// How rare it is.
+    pub rarity: Rarity,
+    /// Distinct files (publishers, products and applications only).
+    pub distinct_files: usize,
+    /// Distinct file versions (publishers, products and applications only).
+    pub distinct_versions: usize,
+    /// For an application: devices per version, by version text.
+    pub versions: BTreeMap<String, usize>,
+}
+
+/// The tenant's prevalence tables.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct PrevalenceReport {
+    /// Devices with any execution or sighting in the last 30 days.
+    pub active_devices: usize,
+    /// Per file, by hash.
+    pub files: Vec<Prevalence>,
+    /// Per trusted publisher.
+    pub publishers: Vec<Prevalence>,
+    /// Per trusted publisher and product.
+    pub products: Vec<Prevalence>,
+    /// Per application.
+    pub applications: Vec<Prevalence>,
+}
+
+#[derive(Default)]
+struct Tally {
+    present: BTreeSet<HostId>,
+    executed: BTreeMap<HostId, Timestamp>,
+    users: BTreeSet<String>,
+    e7: usize,
+    e30: usize,
+    first: Option<Timestamp>,
+    last: Option<Timestamp>,
+    files: BTreeSet<Sha256Hex>,
+    versions: BTreeSet<String>,
+    by_version: BTreeMap<String, BTreeSet<HostId>>,
+}
+
+impl Tally {
+    fn seen(&mut self, t: Option<Timestamp>) {
+        if let Some(t) = t {
+            self.first = Some(self.first.map_or(t, |f| f.min(t)));
+            self.last = Some(self.last.map_or(t, |l| l.max(t)));
+        }
+    }
+
+    fn finish(self, key: String, active: usize, now: Timestamp, group: bool) -> Prevalence {
+        let count = |days: i64| {
+            self.executed
+                .values()
+                .filter(|t| within(**t, now, days))
+                .count()
+        };
+        let devices_present = self.present.len();
+        Prevalence {
+            key,
+            devices_present,
+            devices_executed: Windows {
+                d1: count(1),
+                d7: count(7),
+                d30: count(30),
+                all: self.executed.len(),
+            },
+            users: self.users.len(),
+            executions_7d: self.e7,
+            executions_30d: self.e30,
+            first_seen: self.first,
+            last_seen: self.last,
+            #[expect(
+                clippy::cast_precision_loss,
+                reason = "device counts are far below 2^52"
+            )]
+            prevalence_pct: if active == 0 {
+                0.0
+            } else {
+                devices_present as f64 * 100.0 / active as f64
+            },
+            rarity: Rarity::of(devices_present),
+            distinct_files: if group { self.files.len() } else { 0 },
+            distinct_versions: if group { self.versions.len() } else { 0 },
+            versions: self
+                .by_version
+                .into_iter()
+                .map(|(v, d)| (v, d.len()))
+                .collect(),
+        }
+    }
+}
+
+/// Every device with an execution or sighting in the last 30 days.
+#[must_use]
+pub fn active_devices(evidence: &Evidence, now: Timestamp) -> BTreeSet<HostId> {
+    let mut out: BTreeSet<HostId> = evidence
+        .executions
+        .iter()
+        .filter(|x| within(x.at, now, 30))
+        .map(|x| x.device)
+        .collect();
+    out.extend(
+        evidence
+            .sightings
+            .values()
+            .flatten()
+            .filter(|s| s.first_seen.is_some_and(|t| within(t, now, 30)))
+            .map(|s| s.device),
+    );
+    out
+}
+
+/// The prevalence tables at `now`.
+#[must_use]
+pub fn prevalence(
+    evidence: &Evidence,
+    applications: &[Application],
+    now: Timestamp,
+) -> PrevalenceReport {
+    let active = active_devices(evidence, now).len();
+    let app_of: BTreeMap<Sha256Hex, &Application> = applications
+        .iter()
+        .flat_map(|a| a.members.iter().map(move |m| (m.sha256, a)))
+        .collect();
+    let mut files: BTreeMap<Sha256Hex, Tally> = BTreeMap::new();
+    let mut publishers: BTreeMap<String, Tally> = BTreeMap::new();
+    let mut products: BTreeMap<String, Tally> = BTreeMap::new();
+    let mut apps: BTreeMap<Uuid7, Tally> = BTreeMap::new();
+
+    let keys = |sha: &Sha256Hex| {
+        let f = evidence.files.get(sha);
+        let publisher = f.and_then(|f| f.publisher.clone());
+        let product = f.and_then(|f| {
+            Some(format!(
+                "{}|{}",
+                f.publisher.as_deref()?,
+                f.product()?.to_owned()
+            ))
+        });
+        let version = f.and_then(|f| f.file_version.clone());
+        (publisher, product, version, app_of.get(sha).map(|a| a.id))
+    };
+
+    let all: BTreeSet<Sha256Hex> = evidence
+        .files
+        .keys()
+        .chain(evidence.sightings.keys())
+        .chain(evidence.executions.iter().map(|x| &x.sha256))
+        .copied()
+        .collect();
+    for sha in &all {
+        let (publisher, product, version, app) = keys(sha);
+        let mut tallies: Vec<&mut Tally> = vec![files.entry(*sha).or_default()];
+        if let Some(p) = &publisher {
+            tallies.push(publishers.entry(p.clone()).or_default());
+        }
+        if let Some(p) = &product {
+            tallies.push(products.entry(p.clone()).or_default());
+        }
+        if let Some(a) = app {
+            tallies.push(apps.entry(a).or_default());
+        }
+        for t in tallies {
+            t.files.insert(*sha);
+            if let Some(v) = &version {
+                t.versions.insert(v.clone());
+            }
+        }
+    }
+    let mut each = |sha: &Sha256Hex, f: &mut dyn FnMut(&mut Tally)| {
+        let (publisher, product, _, app) = keys(sha);
+        f(files.entry(*sha).or_default());
+        if let Some(p) = publisher {
+            f(publishers.entry(p).or_default());
+        }
+        if let Some(p) = product {
+            f(products.entry(p).or_default());
+        }
+        if let Some(a) = app {
+            f(apps.entry(a).or_default());
+        }
+    };
+    for (sha, list) in &evidence.sightings {
+        let version = evidence.files.get(sha).and_then(|f| f.file_version.clone());
+        for s in list {
+            each(sha, &mut |t| {
+                t.present.insert(s.device);
+                t.seen(s.first_seen);
+                if let Some(v) = &version {
+                    t.by_version.entry(v.clone()).or_default().insert(s.device);
+                }
+            });
+        }
+    }
+    for x in &evidence.executions {
+        let version = evidence
+            .files
+            .get(&x.sha256)
+            .and_then(|f| f.file_version.clone());
+        each(&x.sha256, &mut |t| {
+            t.present.insert(x.device);
+            let last = t.executed.entry(x.device).or_insert(x.at);
+            *last = (*last).max(x.at);
+            if let Some(u) = &x.user {
+                t.users.insert(u.clone());
+            }
+            t.e7 += usize::from(within(x.at, now, 7));
+            t.e30 += usize::from(within(x.at, now, 30));
+            t.seen(Some(x.at));
+            if let Some(v) = &version {
+                t.by_version.entry(v.clone()).or_default().insert(x.device);
+            }
+        });
+    }
+    let sort = |mut v: Vec<Prevalence>| {
+        v.sort_by(|a, b| {
+            b.devices_present
+                .cmp(&a.devices_present)
+                .then_with(|| a.key.cmp(&b.key))
+        });
+        v
+    };
+    PrevalenceReport {
+        active_devices: active,
+        files: sort(
+            files
+                .into_iter()
+                .map(|(k, t)| {
+                    let mut p = t.finish(format!("sha256:{k}"), active, now, false);
+                    p.versions.clear();
+                    p
+                })
+                .collect(),
+        ),
+        publishers: sort(
+            publishers
+                .into_iter()
+                .map(|(k, t)| {
+                    let mut p = t.finish(format!("publisher:{k}"), active, now, true);
+                    p.versions.clear();
+                    p
+                })
+                .collect(),
+        ),
+        products: sort(
+            products
+                .into_iter()
+                .map(|(k, t)| t.finish(format!("product:{k}"), active, now, true))
+                .collect(),
+        ),
+        applications: sort(
+            apps.into_iter()
+                .map(|(k, t)| t.finish(format!("app:{k}"), active, now, true))
+                .collect(),
+        ),
+    }
+}
+
+/// Propagation thresholds (#76 defaults).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct PropagationParams {
+    /// Growth of at least this many devices within the window...
+    pub min_new_devices: usize,
+    /// ...or of at least this share of active devices, in percent.
+    pub min_new_percent: u8,
+    /// The window, in hours.
+    pub window_hours: u32,
+}
+
+impl Default for PropagationParams {
+    fn default() -> Self {
+        Self {
+            min_new_devices: 5,
+            min_new_percent: 2,
+            window_hours: 24,
+        }
+    }
+}
+
+/// A file spreading without approval.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Propagating {
+    /// The file.
+    pub sha256: Sha256Hex,
+    /// Its file name, if known.
+    pub file_name: Option<String>,
+    /// Devices it reached within the window.
+    pub new_devices: usize,
+    /// Devices it is on in total.
+    pub devices: usize,
+    /// Each device's first appearance, oldest first.
+    pub timeline: Vec<(Timestamp, HostId)>,
+    /// Whether the policy in force blocks it, rather than leaving it
+    /// unapproved.
+    pub blocked: bool,
+}
+
+/// Files with no allow coverage (or blocked) that reached at least the
+/// thresholds' number of new devices in the window ending at `now`.
+/// Without `current`, every file counts as unapproved.
+#[must_use]
+pub fn propagation(
+    evidence: &Evidence,
+    current: Option<&Evaluator<'_>>,
+    params: &PropagationParams,
+    now: Timestamp,
+) -> Vec<Propagating> {
+    let active = active_devices(evidence, now).len();
+    let window = i64::from(params.window_hours) * 3_600 * 1_000_000;
+    let from = now.unix_micros() - window;
+    let pct_devices = active.saturating_mul(usize::from(params.min_new_percent)) / 100;
+    let threshold = params.min_new_devices.min(pct_devices.max(1));
+    let mut first: BTreeMap<Sha256Hex, BTreeMap<HostId, Timestamp>> = BTreeMap::new();
+    let mut blocked: BTreeSet<Sha256Hex> = BTreeSet::new();
+    let mut note = |sha: Sha256Hex, d: HostId, t: Timestamp| {
+        let e = first.entry(sha).or_default().entry(d).or_insert(t);
+        *e = (*e).min(t);
+    };
+    for x in &evidence.executions {
+        note(x.sha256, x.device, x.at);
+        if x.blocked {
+            blocked.insert(x.sha256);
+        }
+    }
+    for (sha, list) in &evidence.sightings {
+        for s in list {
+            if let Some(t) = s.first_seen {
+                note(*sha, s.device, t);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for (sha, devices) in first {
+        let f = evidence.files.get(&sha);
+        let allowed = match (current, f) {
+            (Some(e), Some(f)) => crate::recommend::draft::allows(e, f, None),
+            _ => false,
+        };
+        let is_blocked = blocked.contains(&sha);
+        if allowed && !is_blocked {
+            continue;
+        }
+        let new_devices = devices
+            .values()
+            .filter(|t| t.unix_micros() >= from && **t <= now)
+            .count();
+        if new_devices < threshold.max(1) {
+            continue;
+        }
+        let mut timeline: Vec<(Timestamp, HostId)> =
+            devices.iter().map(|(d, t)| (*t, *d)).collect();
+        timeline.sort();
+        out.push(Propagating {
+            sha256: sha,
+            file_name: f.and_then(|f| f.file_name.clone()),
+            new_devices,
+            devices: devices.len(),
+            timeline,
+            blocked: is_blocked,
+        });
+    }
+    out.sort_by(|a, b| {
+        b.new_devices
+            .cmp(&a.new_devices)
+            .then(a.sha256.cmp(&b.sha256))
+    });
+    out
+}
+
+/// What a software meter counts.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "by", rename_all = "snake_case")]
+pub enum MeterTarget {
+    /// One file.
+    Hash {
+        /// Its SHA-256.
+        sha256: Sha256Hex,
+    },
+    /// A trusted publisher's product.
+    Product {
+        /// The publisher.
+        publisher: String,
+        /// The product name.
+        product: String,
+    },
+    /// An application's files.
+    Application {
+        /// Its ID.
+        id: Uuid7,
+    },
+    /// A file name, optionally under a directory (case-insensitive).
+    FileName {
+        /// The name.
+        name: String,
+        /// Only under this directory, if given.
+        directory: Option<String>,
+    },
+}
+
+/// A software meter's report over a window.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MeterReport {
+    /// The files the meter matched.
+    pub files: Vec<Sha256Hex>,
+    /// Executions in the window (module loads are not executions).
+    pub executions: usize,
+    /// Distinct users.
+    pub unique_users: usize,
+    /// The most users running it on one day.
+    pub peak_daily_users: usize,
+    /// Executions per day, by the day's first second (Unix seconds).
+    pub by_day: BTreeMap<i64, usize>,
+    /// Executions per user.
+    pub by_user: BTreeMap<String, usize>,
+    /// Executions per device.
+    pub by_device: BTreeMap<String, usize>,
+}
+
+fn meter_files(
+    target: &MeterTarget,
+    evidence: &Evidence,
+    applications: &[Application],
+) -> BTreeSet<Sha256Hex> {
+    match target {
+        MeterTarget::Hash { sha256 } => [*sha256].into(),
+        MeterTarget::Product { publisher, product } => evidence
+            .files
+            .iter()
+            .filter(|(_, f)| {
+                f.publisher.as_deref() == Some(publisher.as_str())
+                    && f.product() == Some(product.as_str())
+            })
+            .map(|(s, _)| *s)
+            .collect(),
+        MeterTarget::Application { id } => applications
+            .iter()
+            .filter(|a| a.id == *id)
+            .flat_map(|a| a.members.iter().map(|m| m.sha256))
+            .collect(),
+        MeterTarget::FileName { name, directory } => {
+            let name = name.to_lowercase();
+            let dir = directory
+                .as_deref()
+                .map(|d| d.trim_end_matches(['\\', '/']).to_lowercase());
+            evidence
+                .sightings
+                .iter()
+                .filter(|(_, list)| {
+                    list.iter().any(|s| {
+                        let Some(p) = s.path.as_deref() else {
+                            return false;
+                        };
+                        let p = p.to_lowercase();
+                        let file = p.rsplit(['\\', '/']).next().unwrap_or_default();
+                        file == name
+                            && dir.as_ref().is_none_or(|d| {
+                                s.folder()
+                                    .is_some_and(|f| f == *d || f.starts_with(&format!("{d}\\")))
+                            })
+                    })
+                })
+                .map(|(s, _)| *s)
+                .collect()
+        }
+    }
+}
+
+/// Meters `target` over `[from, until)`.
+#[must_use]
+pub fn meter(
+    target: &MeterTarget,
+    evidence: &Evidence,
+    applications: &[Application],
+    from: Timestamp,
+    until: Timestamp,
+) -> MeterReport {
+    let files = meter_files(target, evidence, applications);
+    let mut r = MeterReport {
+        files: files.iter().copied().collect(),
+        ..MeterReport::default()
+    };
+    let mut users = BTreeSet::new();
+    let mut daily: BTreeMap<i64, BTreeSet<String>> = BTreeMap::new();
+    for x in evidence
+        .executions
+        .iter()
+        .filter(|x| !x.load && files.contains(&x.sha256) && x.at >= from && x.at < until)
+    {
+        r.executions += 1;
+        let day = x.at.unix_micros().div_euclid(DAY) * 86_400;
+        *r.by_day.entry(day).or_default() += 1;
+        *r.by_device.entry(x.device.0.to_string()).or_default() += 1;
+        if let Some(u) = &x.user {
+            users.insert(u.clone());
+            *r.by_user.entry(u.clone()).or_default() += 1;
+            daily.entry(day).or_default().insert(u.clone());
+        }
+    }
+    r.unique_users = users.len();
+    r.peak_daily_users = daily.values().map(BTreeSet::len).max().unwrap_or(0);
+    r
+}
+
+fn csv_field(s: &str) -> String {
+    // Quote every field, double inner quotes, and keep spreadsheet formula
+    // characters from being interpreted.
+    let s = if s.starts_with(['=', '+', '-', '@', '\t', '\r']) {
+        format!("'{s}")
+    } else {
+        s.to_owned()
+    };
+    format!("\"{}\"", s.replace('"', "\"\""))
+}
+
+impl MeterReport {
+    /// The report as CSV: one row per day, user and device.
+    #[must_use]
+    pub fn to_csv(&self) -> String {
+        let mut out = String::from("\"dimension\",\"key\",\"executions\"\n");
+        for (d, n) in &self.by_day {
+            let _ = writeln!(out, "\"day\",\"{d}\",\"{n}\"");
+        }
+        for (u, n) in &self.by_user {
+            let _ = writeln!(out, "\"user\",{},\"{n}\"", csv_field(u));
+        }
+        for (d, n) in &self.by_device {
+            let _ = writeln!(out, "\"device\",{},\"{n}\"", csv_field(d));
+        }
+        out
+    }
+}
+
+/// One rule's usage, merged across devices and reports.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuleUsage {
+    /// The last match on any device.
+    pub last_hit: Option<Timestamp>,
+    /// Hits in the last 7 days.
+    pub hits_7d: u64,
+    /// Hits in the last 30 days.
+    pub hits_30d: u64,
+    /// Hits in the last 90 days.
+    pub hits_90d: u64,
+    /// Devices that reported a hit.
+    pub devices_hit: usize,
+}
+
+/// One device's hit report, as received.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeviceHits {
+    /// The device.
+    pub device: HostId,
+    /// Its report.
+    pub report: HitReport,
+}
+
+fn proto_time(t: palisade_policy::model::Timestamp) -> Option<Timestamp> {
+    Timestamp::from_unix_micros(t.0.checked_mul(1_000_000)?)
+}
+
+/// Merges hit reports into per-rule usage at `now`. Each report's
+/// `hits_since_report` is counted at the report's time; snapshots
+/// (restored counters, not new hits) are skipped.
+#[must_use]
+pub fn usage(reports: &[DeviceHits], now: Timestamp) -> BTreeMap<RuleId, RuleUsage> {
+    let mut out: BTreeMap<RuleId, RuleUsage> = BTreeMap::new();
+    let mut devices: BTreeMap<RuleId, BTreeSet<HostId>> = BTreeMap::new();
+    for r in reports.iter().filter(|r| !r.report.snapshot) {
+        let Some(at) = proto_time(r.report.at) else {
+            continue;
+        };
+        for h in &r.report.rules {
+            let u = out.entry(h.rule_id).or_default();
+            if within(at, now, 7) {
+                u.hits_7d += h.hits_since_report;
+            }
+            if within(at, now, 30) {
+                u.hits_30d += h.hits_since_report;
+            }
+            if within(at, now, 90) {
+                u.hits_90d += h.hits_since_report;
+            }
+            if let Some(t) = h.last_matched_at.and_then(proto_time) {
+                u.last_hit = Some(u.last_hit.map_or(t, |l| l.max(t)));
+            }
+            if h.hits_total > 0 {
+                devices.entry(h.rule_id).or_default().insert(r.device);
+            }
+        }
+    }
+    for (id, d) in devices {
+        if let Some(u) = out.get_mut(&id) {
+            u.devices_hit = d.len();
+        }
+    }
+    out
+}
+
+/// A hygiene flag.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Flag {
+    /// No hit for the unused threshold.
+    Unused,
+    /// Past its `review_by` date.
+    Stale,
+    /// The policy assistant finds it broad: a broad wildcard, a
+    /// restricted publisher, a user-writable path, a weak identity.
+    OverBroad,
+    /// Another rule always decides first, or it duplicates one.
+    Redundant,
+    /// It covers a file now flagged as risky.
+    RiskyCoverage,
+}
+
+/// Hygiene settings.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct HygieneParams {
+    /// A rule without a hit for this many days is unused.
+    pub unused_days: i64,
+}
+
+impl Default for HygieneParams {
+    fn default() -> Self {
+        Self { unused_days: 90 }
+    }
+}
+
+/// One rule's hygiene.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuleHygiene {
+    /// Its rule set.
+    pub rule_set_id: RuleSetId,
+    /// The rule.
+    pub rule_id: RuleId,
+    /// Its name.
+    pub name: String,
+    /// Its usage.
+    pub usage: RuleUsage,
+    /// Its flags; empty for a healthy rule.
+    pub flags: Vec<Flag>,
+    /// Why, one note per flag.
+    pub notes: Vec<String>,
+}
+
+/// The hygiene report: every enabled rule of the policy, flagged rules
+/// first. A report for review only; see the module docs.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HygieneReport {
+    /// The rules.
+    pub rules: Vec<RuleHygiene>,
+    /// How many are unused.
+    pub unused: usize,
+}
+
+/// The hygiene of `doc`'s enabled rules at `now`. `risky` is the set of
+/// files now flagged risky (a vulnerability match, a revoked signer, a
+/// reputation change or a catalogue risk rating at or over the tenant's
+/// threshold); `evidence` gives their facts, so the rules that would allow
+/// them can be found.
+#[must_use]
+pub fn hygiene(
+    doc: &PolicyDocument,
+    usage: &BTreeMap<RuleId, RuleUsage>,
+    risky: &BTreeSet<Sha256Hex>,
+    evidence: &Evidence,
+    params: &HygieneParams,
+    now: Timestamp,
+) -> HygieneReport {
+    let secs = now.unix_micros().div_euclid(1_000_000);
+    let findings = analysis::analyse(
+        doc,
+        &analysis::Facts::default(),
+        palisade_policy::model::Timestamp(secs),
+    );
+    let today = Date(now.unix_micros().div_euclid(DAY));
+    let mut flagged: BTreeMap<RuleId, Vec<(Flag, String)>> = BTreeMap::new();
+    for f in &findings {
+        let flag = match f.code {
+            FindingCode::BroadWildcard
+            | FindingCode::RestrictedPublisherBroad
+            | FindingCode::UserWritablePathAllow
+            | FindingCode::WeakIdentity => Flag::OverBroad,
+            FindingCode::Shadowed | FindingCode::DuplicateRule => Flag::Redundant,
+            _ => continue,
+        };
+        if let Some(r) = f.rule_refs.first() {
+            flagged
+                .entry(r.rule_id)
+                .or_default()
+                .push((flag, f.message.clone()));
+        }
+    }
+    // Risky coverage: evaluate each rule alone against each risky file.
+    for set in &doc.rule_sets {
+        for rule in set
+            .rules
+            .iter()
+            .filter(|r| r.enabled && r.action.kind().permits())
+        {
+            let Ok(validated) = crate::recommend::draft::validate(std::slice::from_ref(rule))
+            else {
+                continue;
+            };
+            let Ok(e) = Evaluator::new(&validated) else {
+                continue;
+            };
+            let hits: Vec<&Sha256Hex> = risky
+                .iter()
+                .filter(|s| {
+                    evidence
+                        .files
+                        .get(s)
+                        .is_some_and(|f| crate::recommend::draft::allows(&e, f, None))
+                })
+                .collect();
+            if let Some(first) = hits.first() {
+                flagged.entry(rule.id).or_default().push((
+                    Flag::RiskyCoverage,
+                    format!("allows {} risky file(s), such as {first}", hits.len()),
+                ));
+            }
+        }
+    }
+    let mut rules = Vec::new();
+    for set in &doc.rule_sets {
+        for rule in set.rules.iter().filter(|r| r.enabled) {
+            let u = usage.get(&rule.id).cloned().unwrap_or_default();
+            let mut notes: Vec<(Flag, String)> = flagged.remove(&rule.id).unwrap_or_default();
+            let unused = u
+                .last_hit
+                .is_none_or(|t| age_days(t, now) >= params.unused_days);
+            if unused {
+                notes.push((
+                    Flag::Unused,
+                    match u.last_hit {
+                        Some(t) => format!("last hit {} days ago", age_days(t, now)),
+                        None => "no hit reported".to_owned(),
+                    },
+                ));
+            }
+            if analysis::due(rule).is_some_and(|d| d < today) {
+                notes.push((Flag::Stale, "past its review date".to_owned()));
+            }
+            notes.sort();
+            notes.dedup_by(|a, b| a.0 == b.0);
+            rules.push(RuleHygiene {
+                rule_set_id: set.id,
+                rule_id: rule.id,
+                name: rule.name.clone(),
+                usage: u,
+                flags: notes.iter().map(|n| n.0).collect(),
+                notes: notes.into_iter().map(|n| n.1).collect(),
+            });
+        }
+    }
+    rules.sort_by(|a, b| {
+        b.flags
+            .len()
+            .cmp(&a.flags.len())
+            .then_with(|| a.name.cmp(&b.name))
+            .then_with(|| a.rule_id.cmp(&b.rule_id))
+    });
+    HygieneReport {
+        unused: rules
+            .iter()
+            .filter(|r| r.flags.contains(&Flag::Unused))
+            .count(),
+        rules,
+    }
+}
+
+#[cfg(test)]
+mod tests;

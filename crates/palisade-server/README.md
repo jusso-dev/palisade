@@ -516,6 +516,35 @@ of the YAML source; see [the example](../../docs/examples/catalogue/README.md)).
   overlay (category, risk, business value, disabled) survives updates. There is no network
   fetching.
 
+## Prevalence, metering and rule hygiene
+
+`palisade_server::analytics` ([#76](https://github.com/jusso-dev/palisade/issues/76)) computes,
+from the evidence, the applications, the policy and agents' rule hit reports, with the time given
+by the caller:
+
+- **Prevalence** per file, trusted publisher, publisher and product, and application:
+  - devices present;
+  - devices executed in the last 1, 7 and 30 days and ever;
+  - users and executions in the last 7 and 30 days;
+  - first and last seen;
+  - prevalence over the active devices (activity in the last 30 days), and rarity (`singleton`,
+    or `rare` at 2 devices or fewer);
+  - for applications, devices per version.
+- **Propagation**: unapproved or blocked files that reached at least 5 new devices, or 2% of
+  active devices (whichever is fewer), within 24 hours, with the spread timeline. A file counts
+  as unapproved when no policy is given.
+- **Software meters** by hash, publisher and product, application, or file name (optionally under
+  a directory): executions by day, user and device, unique users and peak daily users, and CSV
+  export with formula-safe quoting. Module loads are not executions.
+- **Rule hygiene**:
+  - hits in the last 7, 30 and 90 days, devices hit and last hit, merged across hit reports
+    (snapshots are skipped);
+  - flags: `unused` (no hit for 90 days; a rule with no report at all is unused), `stale` (past
+    `review_by`), `over_broad` and `redundant` (from the policy assistant), and `risky_coverage`
+    (allows a file the caller flags as risky).
+  - Hygiene **only flags**: retiring, deleting or extending is a person's bulk action through the
+    policy lifecycle, recorded as one change.
+
 ## Allowed dependencies
 
 `palisade-core`, `palisade-fileid`, `palisade-policy`, `palisade-proto`. The rules are enforced by
