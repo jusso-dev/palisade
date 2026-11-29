@@ -212,6 +212,53 @@ fn version_resource_prefers_neutral_language() {
     assert_eq!(v.get(VersionField::OriginalFileName), Some("neutral.exe"));
 }
 
+/// Without a neutral leaf, English (United States) wins over a language
+/// whose ID sorts first, as the loader picks for an English system (a
+/// driver with Chinese (Traditional) and English version resources, #331).
+#[test]
+fn version_resource_prefers_english_to_the_first_language() {
+    let leaf = |lang, name| Leaf {
+        type_id: resource_type::VERSION,
+        name_id: 1,
+        lang,
+        data: version_blob(name, (1, 0, 0, 0)),
+    };
+    let builder = PeBuilder {
+        resources: vec![leaf(0x0404, "zh-tw.dll"), leaf(0x0409, "en-us.dll")],
+        ..PeBuilder::default()
+    };
+    let info = pe::parse(&builder.build()).unwrap();
+    assert_eq!(info.resources.as_ref().unwrap().version_languages.len(), 2);
+    assert_eq!(original_name(&info), Some("en-us.dll"));
+    // English (neutral sublanguage) also beats the first language, but not
+    // English (United States).
+    let builder = PeBuilder {
+        resources: vec![leaf(0x0007, "de.dll"), leaf(0x0009, "en.dll")],
+        ..PeBuilder::default()
+    };
+    assert_eq!(
+        original_name(&pe::parse(&builder.build()).unwrap()),
+        Some("en.dll")
+    );
+    let builder = PeBuilder {
+        resources: vec![leaf(0x0009, "en.dll"), leaf(0x0409, "en-us.dll")],
+        ..PeBuilder::default()
+    };
+    assert_eq!(
+        original_name(&pe::parse(&builder.build()).unwrap()),
+        Some("en-us.dll")
+    );
+    // None of them: the first numeric language, as before.
+    let builder = PeBuilder {
+        resources: vec![leaf(0x0407, "de.dll"), leaf(0x040c, "fr.dll")],
+        ..PeBuilder::default()
+    };
+    assert_eq!(
+        original_name(&pe::parse(&builder.build()).unwrap()),
+        Some("de.dll")
+    );
+}
+
 /// Without an ID 1 leaf there is no version info, and that is reported.
 #[test]
 fn version_resource_without_id_1_is_reported() {

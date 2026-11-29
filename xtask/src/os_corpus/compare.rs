@@ -9,6 +9,18 @@
 //! palisade-fileid answering "unverified", or rejecting what the OS accepts,
 //! fails closed and is counted, not failed ([`Kind::FileidUnknown`],
 //! [`Kind::Stricter`]).
+//!
+//! osquery's `file.file_version` is not the file's own version for OS
+//! files. osquery reads `VS_FIXEDFILEINFO` through `GetFileVersionInfoW`,
+//! and its manifest (`tools/osquery.manifest.in`) declares no
+//! `supportedOS` compatibility, so Windows hands it the version a
+//! manifest-less process sees: `6.2` (Windows 8) for an OS file that is
+//! `10.0`, with the build and revision kept. `FileVersionInfo` in Windows
+//! PowerShell 5.1 (manifested) reads the real quad, and agrees with
+//! palisade-fileid. A `6.2` from osquery where palisade-fileid reads a
+//! later major.minor and the same build.revision is counted as
+//! [`Kind::OsCompatVersion`], not a mismatch; any other difference still
+//! fails.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -33,6 +45,9 @@ pub enum Kind {
     /// file's language resource satellite (`.mui`), and palisade-fileid
     /// from the file itself.
     MuiResource,
+    /// The OS reports the compatibility version (`6.2`) a manifest-less
+    /// process is shown for an OS file, with the same build and revision.
+    OsCompatVersion,
     /// palisade-fileid rejects or distrusts what the OS accepts.
     Stricter,
     /// Both have values and they differ.
@@ -51,6 +66,7 @@ impl Kind {
             Self::OsAbsent => "os_absent",
             Self::OsInconclusive => "os_inconclusive",
             Self::MuiResource => "mui_resource",
+            Self::OsCompatVersion => "os_compat_version",
             Self::Stricter => "fileid_stricter",
             Self::Mismatch => "mismatch",
             Self::Permissive => "fileid_more_permissive",
@@ -111,6 +127,9 @@ pub const MSI_PRODUCT_NAME: Field = info("installer.product_name (Windows Instal
 
 /// Examples kept per field and kind, for the report.
 const MAX_EXAMPLES: usize = 8;
+/// Examples kept for the signing verdict, so every file palisade-fileid
+/// could not verify is listed.
+const MAX_SIGNING_EXAMPLES: usize = 60;
 
 /// The counts, and a few examples of everything that is not agreement.
 #[derive(Debug, Default)]
@@ -132,7 +151,12 @@ impl Tally {
             .or_default() += 1;
         if !matches!(kind, Kind::Agree | Kind::BothAbsent) {
             let list = self.examples.entry((field, kind)).or_default();
-            if list.len() < MAX_EXAMPLES {
+            let cap = if field == SIGNING_PS {
+                MAX_SIGNING_EXAMPLES
+            } else {
+                MAX_EXAMPLES
+            };
+            if list.len() < cap {
                 list.push(format!("{path}: {}", detail()));
             }
         }
@@ -184,7 +208,7 @@ impl Tally {
                 n(Kind::Stricter),
                 n(Kind::FileidUnknown),
                 n(Kind::OsAbsent) + n(Kind::OsInconclusive),
-                n(Kind::BothAbsent) + n(Kind::MuiResource),
+                n(Kind::BothAbsent) + n(Kind::MuiResource) + n(Kind::OsCompatVersion),
                 n(Kind::Mismatch),
                 n(Kind::Permissive),
             );
@@ -224,6 +248,32 @@ fn values(fid: Option<&str>, os: Option<&str>, eq: impl Fn(&str, &str) -> bool) 
         (Some(_), None) => Kind::OsAbsent,
         (Some(a), Some(b)) if eq(a, b) => Kind::Agree,
         (Some(_), Some(_)) => Kind::Mismatch,
+    }
+}
+
+/// osquery's version quad against palisade-fileid's: equal, or the
+/// compatibility version Windows shows a manifest-less process (see the
+/// module docs).
+fn versions_osq(fid: Option<&str>, os: Option<&str>) -> Kind {
+    match values(fid, os, same) {
+        Kind::Mismatch if os.zip(fid).is_some_and(|(o, f)| compat_version(o, f)) => {
+            Kind::OsCompatVersion
+        }
+        k => k,
+    }
+}
+
+/// `os` is `6.2.<build>.<revision>` and `real` a later major.minor with the
+/// same build and revision.
+fn compat_version(os: &str, real: &str) -> bool {
+    let parts = |q: &str| -> Option<[u32; 4]> {
+        let mut it = q.split('.').map(|p| p.parse::<u32>().ok());
+        let quad = [it.next()??, it.next()??, it.next()??, it.next()??];
+        it.next().is_none().then_some(quad)
+    };
+    match (parts(os), parts(real)) {
+        (Some([6, 2, ob, or]), Some([rm, rn, rb, rr])) => (rm, rn) > (6, 2) && (ob, or) == (rb, rr),
+        _ => false,
     }
 }
 
@@ -496,7 +546,7 @@ pub fn file(t: &mut Tally, path: &str, fid: &Value, ps: Option<&Value>, osq: Opt
     }
     if osq.is_some() {
         let mut cmp = |field: Field, a: Option<String>, b: Option<String>| {
-            let kind = values(a.as_deref(), b.as_deref(), same);
+            let kind = versions_osq(a.as_deref(), b.as_deref());
             t.add(field, kind, path, || format!("fileid {a:?}, OS {b:?}"));
         };
         cmp(
@@ -518,6 +568,14 @@ pub fn file(t: &mut Tally, path: &str, fid: &Value, ps: Option<&Value>, osq: Opt
     let state = text(f, "/signing_state/value/state");
     let embedded = text(f, "/signing_state/value/embedded");
     let catalog = text(f, "/signing_state/value/catalog");
+    // Get-AuthenticodeSignature and osquery both name a catalog's signer
+    // first when a catalog lists the file, even when it also carries an
+    // embedded signature. Where palisade-fileid found no catalog listing
+    // (a script, whose catalog digest is not yet matched, #51), it cannot
+    // name that signer: unknown, not a different signer.
+    let os_catalog_unseen = ps.and_then(|p| p.get("sig_type")).and_then(Value::as_str)
+        == Some("Catalog")
+        && !catalog.as_deref().is_some_and(|c| c.starts_with("listed"));
     let detail = || format!("fileid {state:?} (embedded {embedded:?}, catalog {catalog:?})");
     if let Some(ps) = ps {
         let status = text(Some(ps), "/sig_status");
@@ -556,6 +614,7 @@ pub fn file(t: &mut Tally, path: &str, fid: &Value, ps: Option<&Value>, osq: Opt
             (None, false) => Kind::OsAbsent,
             (Some(_), true) => Kind::FileidUnknown,
             (Some(th), false) if seen.iter().any(|s| &s.0 == th) => Kind::Agree,
+            (Some(_), false) if os_catalog_unseen => Kind::FileidUnknown,
             (Some(_), false) => Kind::Mismatch,
         };
         t.add(SIGNER_THUMB_PS, k, path, || {
@@ -595,6 +654,7 @@ pub fn file(t: &mut Tally, path: &str, fid: &Value, ps: Option<&Value>, osq: Opt
                 (None, false) => Kind::OsAbsent,
                 (Some(_), true) => Kind::FileidUnknown,
                 (Some(o), false) if mine.contains(o) => Kind::Agree,
+                (Some(_), false) if os_catalog_unseen => Kind::FileidUnknown,
                 (Some(_), false) => Kind::Mismatch,
             };
             t.add(field, k, path, || format!("fileid {mine:?}, OS {os:?}"));
@@ -901,6 +961,54 @@ mod tests {
         assert_eq!(t.failures(), 1);
         let j = t.counts_json();
         assert_eq!(j[MSI_VERSION.name]["mismatch"], 1);
+    }
+
+    #[test]
+    fn osquery_compatibility_version_is_not_a_mismatch() {
+        let mut t = Tally::default();
+        let mut fid = record("trusted", "valid", "not_listed");
+        fid["pe"]["value"]["version"]["file_version_quad"] = json!("10.0.26100.9818");
+        let mut q = osq("trusted");
+        q["file_version"] = json!("6.2.26100.9818");
+        file(&mut t, "c:\\arp.exe", &fid, None, Some(&q));
+        assert_eq!(kind(&t, FILE_VERSION_OSQ), [Kind::OsCompatVersion]);
+        assert_eq!(t.failures(), 0);
+        // Any other difference still fails.
+        for other in ["6.2.26100.9817", "6.3.26100.9818", "10.0.26100.9817"] {
+            assert_eq!(
+                versions_osq(Some("10.0.26100.9818"), Some(other)),
+                Kind::Mismatch,
+                "{other}"
+            );
+        }
+        assert_eq!(
+            versions_osq(Some("6.1.7601.1"), Some("6.2.7601.1")),
+            Kind::Mismatch
+        );
+        assert_eq!(versions_osq(Some("x"), Some("6.2.1.2")), Kind::Mismatch);
+        assert_eq!(versions_osq(Some("6.2.1.2"), Some("6.2.1.2")), Kind::Agree);
+    }
+
+    #[test]
+    fn a_catalog_signer_fileid_did_not_look_up_is_unknown() {
+        let mut t = Tally::default();
+        // A signed script also listed in a catalog: palisade-fileid names
+        // the embedded signer, the OS the catalog's.
+        let fid = record("trusted", "valid", "not_checked");
+        let mut os = ps("Valid", "Catalog");
+        os["signer_thumb"] = json!("catalog-signer");
+        let mut q = osq("trusted");
+        q["serial_number"] = json!("99");
+        file(&mut t, "c:\\x.psm1", &fid, Some(&os), Some(&q));
+        assert_eq!(kind(&t, SIGNER_THUMB_PS), [Kind::FileidUnknown]);
+        assert_eq!(kind(&t, SIGNER_SERIAL_OSQ), [Kind::FileidUnknown]);
+        // Where palisade-fileid matched the catalog too, a different signer
+        // is a mismatch.
+        let mut t = Tally::default();
+        let fid = record("trusted", "valid", "listed_trusted");
+        file(&mut t, "c:\\x.dll", &fid, Some(&os), Some(&q));
+        assert_eq!(kind(&t, SIGNER_THUMB_PS), [Kind::Mismatch]);
+        assert_eq!(kind(&t, SIGNER_SERIAL_OSQ), [Kind::Mismatch]);
     }
 
     #[test]
