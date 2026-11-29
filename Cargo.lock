@@ -1483,6 +1483,7 @@ dependencies = [
  "hyper-util",
  "if-addrs",
  "palisade-fileid",
+ "palisade-policy",
  "palisade-proto",
  "ring",
  "rustls",

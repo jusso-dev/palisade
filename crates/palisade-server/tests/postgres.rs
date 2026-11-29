@@ -1605,3 +1605,120 @@ fn check_config_checks_the_database_files() {
     assert_eq!(out.status.code(), Some(2), "{err}");
     assert!(err.contains("PGOPTIONS"), "{err}");
 }
+
+/// An application with one member, for the store tests (#72).
+fn application(n: u128, files: &[u8]) -> palisade_server::apps::Application {
+    use palisade_proto::events::{Sha256Hex, Timestamp, Uuid7};
+    use palisade_server::apps::{Application, Member, Role, Source};
+    Application {
+        id: Uuid7::from_bytes(*id(n).as_bytes()).unwrap(),
+        keys: vec![format!("root:programfiles\\app{n}")],
+        name: format!("App {n}"),
+        custom_name: false,
+        vendor: Some("Org".into()),
+        version_range: Some(("1.0".into(), "2.0".into())),
+        members: files
+            .iter()
+            .map(|f| Member {
+                sha256: Sha256Hex::from_bytes([*f; 32]),
+                role: Role::Exe,
+                confidence: 90,
+                version: Some("1.0".into()),
+                pinned: *f % 2 == 0,
+            })
+            .collect(),
+        publishers: vec!["Vendor".into()],
+        install_locations: vec![r"c:\program files\app".into()],
+        product_codes: vec!["{P}".into()],
+        pfns: Vec::new(),
+        source: Source::Heuristic,
+        confidence: 90,
+        shared_component: false,
+        first_seen: Timestamp::from_unix_micros(1_793_491_200_123_456),
+        last_active: Timestamp::from_unix_micros(1_793_491_300_000_001),
+        last_seen: None,
+        device_count: 3,
+        user_count: 2,
+        tags: vec!["t".into()],
+        category: None,
+        excluded: vec![Sha256Hex::from_bytes([9; 32])],
+    }
+}
+
+#[tokio::test]
+async fn applications_round_trip_and_stay_in_their_tenant() {
+    use palisade_proto::events::{Sha256Hex, TenantId, Uuid7};
+    use palisade_server::apps::{ApplicationStore, PgApplications, StoreError};
+    let Some(f) = Fixture::new("apps").await else {
+        return;
+    };
+    f.migrate().await;
+    let (root, a, b) = (id(1), id(0xa), id(0xb));
+    seed(&f, root, a, id(0xa1), "tenant-a").await;
+    seed(&f, root, b, id(0xb1), "tenant-b").await;
+    let t = |u: Uuid| TenantId(Uuid7::from_bytes(*u.as_bytes()).unwrap());
+    let database = Database::connect_runtime(&f.settings).unwrap();
+    let store = PgApplications::new(database.clone());
+
+    let (one, two) = (application(0x100, &[1, 2]), application(0x200, &[3]));
+    store
+        .save(t(a), &[one.clone(), two.clone()], &[])
+        .await
+        .unwrap();
+    assert_eq!(store.list(t(a)).await.unwrap(), [one.clone(), two.clone()]);
+    assert_eq!(store.get(t(a), one.id).await.unwrap().as_ref(), Some(&one));
+    // Tenant B sees none of it, and may hold the same files.
+    assert!(store.list(t(b)).await.unwrap().is_empty());
+    assert_eq!(store.get(t(b), one.id).await.unwrap(), None);
+    store
+        .save(t(b), &[application(0x300, &[1])], &[])
+        .await
+        .unwrap();
+
+    // A file in two applications is refused, and nothing changes.
+    let mut dup = two.clone();
+    dup.members.insert(0, one.members[0].clone());
+    assert_eq!(
+        store.save(t(a), &[dup.clone()], &[]).await,
+        Err(StoreError::Conflict(Sha256Hex::from_bytes([1; 32])))
+    );
+    assert_eq!(store.list(t(a)).await.unwrap(), [one.clone(), two.clone()]);
+
+    // Moving it within one save works; an update replaces the members.
+    let mut emptied = one.clone();
+    emptied
+        .members
+        .retain(|m| m.sha256 != Sha256Hex::from_bytes([1; 32]));
+    emptied.name = "Renamed".into();
+    store
+        .save(t(a), &[emptied.clone(), dup.clone()], &[])
+        .await
+        .unwrap();
+    assert_eq!(
+        store.list(t(a)).await.unwrap(),
+        [emptied.clone(), dup.clone()]
+    );
+
+    // Removal deletes the members too.
+    store.save(t(a), &[], &[emptied.id]).await.unwrap();
+    assert_eq!(store.list(t(a)).await.unwrap(), [dup]);
+
+    // Tenant A cannot write into tenant B: RLS refuses the insert.
+    let mut tx = database.tenant_tx(&TenantScope::one(a)).await.unwrap();
+    let e = sqlx::query(
+        "INSERT INTO palisade.application (id, tenant_id, name, source, confidence)
+         VALUES ($1, $2, 'x', 'manual', 100)",
+    )
+    .bind(id(0x400))
+    .bind(b)
+    .execute(tx.conn())
+    .await
+    .unwrap_err();
+    assert_sqlstate(&e, "42501");
+    tx.rollback().await.unwrap();
+
+    let mut conn = f.owner_conn().await;
+    assert!(db::verify_structure(&mut conn).await.unwrap().is_empty());
+    conn.close().await.unwrap();
+    database.close().await;
+}

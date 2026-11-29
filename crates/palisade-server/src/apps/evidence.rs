@@ -1,0 +1,386 @@
+//! What grouping and recommendation read about one file: the identity the
+//! file repository stores (#64), every device's sighting of it, and the
+//! executions and module loads seen in events.
+//!
+//! [`FileFacts`] is read from the stored `fileid.v1` JSON, not a typed
+//! record: the repository keeps the JSON as the agent sent it, and readers
+//! ignore members they do not know (`fileid.v1` only ever adds fields). A
+//! member that is missing, of the wrong type, or not `computed` is simply
+//! not a fact, so a malformed record yields fewer facts and never a
+//! stronger identity than the evidence holds.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use palisade_proto::comms::repo::{IdentityContent, Observation};
+use palisade_proto::events::{DeviceType, Event, EventType, HostId, Outcome, Sha256Hex, Timestamp};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+
+/// The kind of file, as far as grouping and rules care.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FileKind {
+    /// A PE program.
+    Exe,
+    /// A PE library (including `.ocx` and `.cpl` images).
+    Dll,
+    /// A kernel driver.
+    Driver,
+    /// A script.
+    Script,
+    /// A Windows Installer package, patch, transform or merge module.
+    Installer,
+    /// A packaged app or bundle.
+    Package,
+    /// Anything else.
+    Other,
+}
+
+/// What the stored identity says about the content, for grouping and rules.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileFacts {
+    /// The content's SHA-256 (the repository key).
+    pub sha256: Option<Sha256Hex>,
+    /// The file's kind. `None` when the record does not say.
+    pub kind: Option<FileKind>,
+    /// The publisher of the trusted signer, if one vouches for the file.
+    pub publisher: Option<String>,
+    /// The product name the trusted signer's rule would use.
+    pub signer_product: Option<String>,
+    /// The leaf certificate's TBS hash (SHA-256), for the trusted signer.
+    pub signer_tbs: Option<String>,
+    /// The version resource's `ProductName`.
+    pub product_name: Option<String>,
+    /// The version resource's `CompanyName`: free text, never a publisher.
+    pub company_name: Option<String>,
+    /// `FileVersion`, preferring the numeric quad.
+    pub file_version: Option<String>,
+    /// `ProductVersion`, preferring the numeric quad.
+    pub product_version: Option<String>,
+    /// The effective file name (version-resource chain).
+    pub file_name: Option<String>,
+    /// The Windows Installer `ProductCode`.
+    pub product_code: Option<String>,
+    /// The Windows Installer `UpgradeCode`.
+    pub upgrade_code: Option<String>,
+    /// The packaged app's family name.
+    pub pfn: Option<String>,
+    /// The package is a framework package (a shared runtime).
+    pub framework_package: bool,
+    /// The masquerade score (0 to 100).
+    pub masquerade: u8,
+    /// The content is empty: its digests identify nothing.
+    pub empty: bool,
+}
+
+impl FileFacts {
+    /// Reads the facts from a stored identity.
+    #[must_use]
+    pub fn from_content(content: &IdentityContent) -> Self {
+        Self::from_map(content.as_map())
+    }
+
+    /// Reads the facts from a `fileid.v1` JSON object.
+    #[must_use]
+    pub fn from_map(m: &Map<String, Value>) -> Self {
+        let hashes = computed(m.get("hashes"));
+        let signer = computed(m.get("signing_state"))
+            .filter(|s| s.get("state").and_then(Value::as_str) == Some("trusted"))
+            .and_then(|s| s.get("signer"))
+            .and_then(Value::as_object);
+        let version = computed(m.get("pe"))
+            .and_then(|p| p.get("version"))
+            .and_then(Value::as_object);
+        let installer = computed(m.get("installer"));
+        let package = computed(m.get("package"));
+        let kind = computed(m.get("kind"));
+        let derived = m.get("derived").and_then(Value::as_object);
+        let pe_driver = computed(m.get("pe"))
+            .and_then(|p| p.get("is_kernel_driver"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let file_kind = kind.map(|k| {
+            let content = text(k.get("content_kind"));
+            let sub = text(k.get("pe_sub_kind"));
+            match (content.as_deref(), sub.as_deref()) {
+                (Some("pe"), _) if pe_driver => FileKind::Driver,
+                (Some("pe"), Some("driver")) => FileKind::Driver,
+                (Some("pe"), Some("exe" | "scr")) => FileKind::Exe,
+                (Some("pe"), Some("dll" | "ocx" | "cpl" | "resource_only")) => FileKind::Dll,
+                (Some("script"), _) => FileKind::Script,
+                (Some("msi" | "msp" | "mst" | "msm"), _) => FileKind::Installer,
+                (Some("msix" | "appx" | "msix_bundle" | "appx_bundle"), _) => FileKind::Package,
+                _ => FileKind::Other,
+            }
+        });
+        let quad = |v: Option<&Map<String, Value>>, quad: &str, plain: &str| {
+            v.and_then(|v| text(v.get(quad)).or_else(|| text(v.get(plain))))
+        };
+        Self {
+            sha256: content_sha256(m),
+            kind: file_kind,
+            publisher: signer.and_then(|s| text(s.get("publisher_name"))),
+            signer_product: signer.and_then(|s| text(s.get("product_name"))),
+            signer_tbs: signer
+                .and_then(|s| s.get("leaf"))
+                .and_then(|l| text(l.get("tbs_hash_sha256")))
+                .filter(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()))
+                .map(|h| h.to_ascii_lowercase()),
+            product_name: version.and_then(|v| text(v.get("product_name"))),
+            company_name: version.and_then(|v| text(v.get("company_name"))),
+            file_version: quad(version, "file_version_quad", "file_version"),
+            product_version: quad(version, "product_version_quad", "product_version")
+                .or_else(|| installer.and_then(|i| text(i.get("product_version")))),
+            file_name: derived
+                .and_then(|d| d.get("effective_file_name"))
+                .and_then(|e| text(e.get("value"))),
+            product_code: installer.and_then(|i| text(i.get("product_code"))),
+            upgrade_code: installer.and_then(|i| text(i.get("upgrade_code"))),
+            pfn: package.and_then(|p| text(p.get("pfn"))),
+            framework_package: package
+                .and_then(|p| p.get("is_framework"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            masquerade: m
+                .get("masquerade")
+                .and_then(|q| q.get("score"))
+                .and_then(Value::as_u64)
+                .map_or(0, |s| u8::try_from(s.min(100)).unwrap_or(100)),
+            empty: hashes
+                .and_then(|h| h.get("empty"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+        }
+    }
+
+    /// The product this file belongs to: the signer's product name when a
+    /// trusted signer vouches for it, else the version resource's.
+    #[must_use]
+    pub fn product(&self) -> Option<&str> {
+        self.signer_product
+            .as_deref()
+            .or(self.product_name.as_deref())
+    }
+}
+
+/// The value of a `{ "status": "computed", "value": ... }` member.
+fn computed(v: Option<&Value>) -> Option<&Map<String, Value>> {
+    let v = v?.as_object()?;
+    if v.get("status").and_then(Value::as_str) != Some("computed") {
+        return None;
+    }
+    v.get("value")?.as_object()
+}
+
+/// Non-blank text, trimmed.
+fn text(v: Option<&Value>) -> Option<String> {
+    let s = v?.as_str()?.trim();
+    (!s.is_empty()).then(|| s.to_owned())
+}
+
+fn content_sha256(m: &Map<String, Value>) -> Option<Sha256Hex> {
+    text(m.get("content_sha256"))
+        .or_else(|| {
+            computed(m.get("hashes"))
+                .and_then(|h| h.get("sha256"))
+                .and_then(|v| text(Some(v)))
+        })
+        .and_then(|s| s.parse().ok())
+}
+
+/// One device's copy of a file, from the repository's [`Observation`] or an
+/// event's `file` field set.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Sighting {
+    /// The device.
+    pub device: HostId,
+    /// The path on the device, as reported.
+    pub path: Option<String>,
+    /// Whether a non-administrator can write the file or a folder above it.
+    pub user_writable: Option<bool>,
+    /// The volume is a fixed local disk. `None` when not reported.
+    pub fixed_volume: Option<bool>,
+    /// When the device first saw it.
+    pub first_seen: Option<Timestamp>,
+}
+
+impl Sighting {
+    /// A sighting from the repository.
+    #[must_use]
+    pub fn from_observation(device: HostId, o: &Observation) -> Self {
+        Self {
+            device,
+            path: o.path.as_ref().map(|p| p.as_str().to_owned()),
+            user_writable: o.user_writable,
+            fixed_volume: None,
+            first_seen: o.first_seen,
+        }
+    }
+
+    /// The folder holding the file: the path without its last component,
+    /// lowercased (Windows paths compare case-insensitively).
+    #[must_use]
+    pub fn folder(&self) -> Option<String> {
+        let p = self.path.as_deref()?;
+        let cut = p.rfind(['\\', '/'])?;
+        Some(p.get(..cut)?.to_lowercase())
+    }
+}
+
+/// One execution or module load seen in an event.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Execution {
+    /// The device.
+    pub device: HostId,
+    /// When.
+    pub at: Timestamp,
+    /// The file that ran or loaded.
+    pub sha256: Sha256Hex,
+    /// `true` for a module load into `host`, `false` for a process start.
+    pub load: bool,
+    /// For a load, the process image it loaded into; for a start, the
+    /// parent process image.
+    pub host: Option<Sha256Hex>,
+    /// The user, by SID.
+    pub user: Option<String>,
+    /// Whether it was blocked (or would have been, in audit).
+    pub blocked: bool,
+}
+
+impl Execution {
+    /// The execution an event records, if it records one: an execution,
+    /// library, driver, script or installer decision with the file's
+    /// SHA-256. Other events give `None`.
+    #[must_use]
+    pub fn from_event(e: &Event) -> Option<(Self, Option<Sighting>)> {
+        let load = match e.event_type {
+            EventType::LibraryDecision => true,
+            EventType::ExecDecision
+            | EventType::DriverDecision
+            | EventType::InstallerDecision
+            | EventType::ScriptDecision => false,
+            _ => return None,
+        };
+        let file = e.file.as_ref()?;
+        let sha256 = file.hashes.sha256?;
+        let process = e.process.as_ref();
+        let host = if load {
+            process.and_then(|p| p.hashes.sha256)
+        } else {
+            process
+                .and_then(|p| p.parent.as_deref())
+                .and_then(|p| p.hashes.sha256)
+        };
+        let sighting = Sighting {
+            device: e.host.id,
+            path: file.path.as_ref().map(|p| p.as_str().to_owned()),
+            user_writable: file.user_writable_location,
+            fixed_volume: file.device_type.map(|d| d == DeviceType::Fixed),
+            first_seen: Some(e.ts),
+        };
+        Some((
+            Self {
+                device: e.host.id,
+                at: e.ts,
+                sha256,
+                load,
+                host,
+                user: e
+                    .user
+                    .as_ref()
+                    .and_then(|u| u.sid.as_ref())
+                    .map(|s| s.as_str().to_owned()),
+                blocked: matches!(e.outcome, Outcome::Blocked | Outcome::Audited),
+            },
+            Some(sighting),
+        ))
+    }
+}
+
+/// Everything grouping and recommendation know about one tenant's files.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Evidence {
+    /// The facts of each file, by SHA-256.
+    pub files: BTreeMap<Sha256Hex, FileFacts>,
+    /// Where each file was seen.
+    pub sightings: BTreeMap<Sha256Hex, Vec<Sighting>>,
+    /// Executions and loads, in any order.
+    pub executions: Vec<Execution>,
+}
+
+impl Evidence {
+    /// Adds a stored identity.
+    pub fn add_identity(&mut self, sha256: Sha256Hex, content: &IdentityContent) {
+        let mut facts = FileFacts::from_content(content);
+        facts.sha256 = Some(sha256);
+        self.files.insert(sha256, facts);
+    }
+
+    /// Adds a sighting.
+    pub fn add_sighting(&mut self, sha256: Sha256Hex, sighting: Sighting) {
+        let list = self.sightings.entry(sha256).or_default();
+        if !list.contains(&sighting) {
+            list.push(sighting);
+        }
+    }
+
+    /// Adds what an event records, if anything. A file seen only in events
+    /// gets a minimal record from the event's version info and signer, which
+    /// is never trusted as a publisher: only the repository's identity can
+    /// say a signer vouches for the file.
+    pub fn add_event(&mut self, e: &Event) {
+        let Some((exec, sighting)) = Execution::from_event(e) else {
+            return;
+        };
+        if let Some(f) = e.file.as_ref() {
+            self.files.entry(exec.sha256).or_insert_with(|| {
+                let v = &f.version_info;
+                let name = |t: &Option<palisade_proto::events::Name>| {
+                    t.as_ref().map(|n| n.as_str().to_owned())
+                };
+                FileFacts {
+                    sha256: Some(exec.sha256),
+                    kind: Some(match e.event_type {
+                        EventType::LibraryDecision => FileKind::Dll,
+                        EventType::DriverDecision => FileKind::Driver,
+                        EventType::ScriptDecision => FileKind::Script,
+                        EventType::InstallerDecision => FileKind::Installer,
+                        _ => FileKind::Exe,
+                    }),
+                    product_name: name(&v.product_name),
+                    company_name: name(&v.company),
+                    file_version: name(&v.file_version),
+                    product_version: name(&v.product_version),
+                    file_name: name(&v.original_filename),
+                    ..FileFacts::default()
+                }
+            });
+        }
+        if let Some(s) = sighting {
+            self.add_sighting(exec.sha256, s);
+        }
+        self.executions.push(exec);
+    }
+
+    /// The devices each file was seen or ran on.
+    #[must_use]
+    pub fn devices_of(&self, sha256: &Sha256Hex) -> BTreeSet<HostId> {
+        let mut out: BTreeSet<HostId> = self
+            .sightings
+            .get(sha256)
+            .into_iter()
+            .flatten()
+            .map(|s| s.device)
+            .collect();
+        out.extend(
+            self.executions
+                .iter()
+                .filter(|x| x.sha256 == *sha256)
+                .map(|x| x.device),
+        );
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests;
