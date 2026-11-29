@@ -737,54 +737,170 @@ fn the_locked_guard_never_allows_stop() {
     assert!(!*Locked::default().stop_permission().borrow());
 }
 
-// Real time, not paused: the subsystem does its file work on blocking
-// threads, and with paused time tokio auto-advances the clock past the 5 s
-// timeouts while that work is still running on a slow disk (it failed this
-// way on the Windows ARM runner). Nothing here waits on the subsystem's
-// own intervals, so real time keeps the test fast.
-#[tokio::test]
-async fn the_subsystem_takes_up_and_ends_sessions() {
-    // Generous: these only bound a hang. The waits finish in milliseconds,
-    // but an instrumented coverage build on a loaded Windows runner has
-    // been seen to take over 5 s for the blocking file work.
+#[test]
+fn a_guard_takes_nothing_up_before_it_starts() {
+    let rig = Rig::new("unstarted");
+    let g = Guard::new(rig.store(), rig.clock.clone(), rig.events.clone(), 0);
+    rig.unlock(
+        &rig.pki.token(&[Operation::Stop], 15, HOUR),
+        Operation::Stop,
+    )
+    .unwrap();
+    // Before the state is loaded, a session may be a previous run's: fail
+    // closed.
+    assert!(g.claim().is_err());
+    assert!(!stop_allowed(&g));
+    // Opened before this run started: ended, never taken up.
+    g.start().unwrap();
+    assert!(!g.claim().unwrap());
+    assert!(!stop_allowed(&g));
+    assert_eq!(
+        rig.kinds(),
+        [TamperEventKind::MaintenanceEnded {
+            ops: Operation::Stop.bit(),
+            reason: EndReason::Restart
+        }]
+    );
+}
+
+#[test]
+fn a_second_start_leaves_this_runs_session_alone() {
+    let rig = Rig::new("restart");
+    let g = rig.guard();
+    rig.unlock(
+        &rig.pki.token(&[Operation::Stop], 16, HOUR),
+        Operation::Stop,
+    )
+    .unwrap();
+    // Opened after this run started (the service starts the guard before it
+    // reports itself running), so this run's to take up.
+    g.start().unwrap();
+    assert!(g.claim().unwrap());
+    assert!(stop_allowed(&g));
+    g.start().unwrap();
+    assert!(stop_allowed(&g));
+    assert!(g.allows(Operation::Stop));
+}
+
+/// Waits for the stop permission to become `want`, failing with the
+/// subsystem's health and the tamper events if it does not.
+async fn wait_permission(
+    permission: &mut tokio::sync::watch::Receiver<bool>,
+    want: bool,
+    sub: &GuardSubsystem,
+    rig: &Rig,
+) {
+    use crate::subsystem::Subsystem as _;
+    // Generous: this only bounds a hang. The wait finishes in milliseconds,
+    // but an instrumented coverage build on a loaded runner has been seen
+    // to take over 5 s for the blocking file work.
     const WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+    let waited = tokio::time::timeout(WAIT, permission.wait_for(|a| *a == want)).await;
+    assert!(
+        matches!(waited, Ok(Ok(_))),
+        "the stop permission did not become {want}: health {:?}, events {:?}",
+        sub.health(),
+        rig.kinds(),
+    );
+}
+
+/// The subsystem under a supervisor, with its guard started as the service
+/// starts it: before the service reports itself running.
+fn started_subsystem(
+    rig: &Rig,
+) -> (
+    Arc<Guard>,
+    Arc<GuardSubsystem>,
+    crate::supervisor::Supervisor,
+) {
     use crate::{
-        control::{HostEvent, PowerChange},
         subsystem::Subsystem as _,
         supervisor::{RestartPolicy, Supervisor},
     };
-    let rig = Rig::new("subsystem");
     let guard = Arc::new(Guard::new(
         rig.store(),
         rig.clock.clone(),
         rig.events.clone(),
         0,
     ));
+    guard.start().unwrap();
     let sub = Arc::new(GuardSubsystem::new(guard.clone()));
     assert_eq!(sub.name(), GuardSubsystem::NAME);
     let supervisor = Supervisor::new(vec![sub.clone()], RestartPolicy::default()).unwrap();
+    (guard, sub, supervisor)
+}
+
+// Real time, not paused: the subsystem does its file work on blocking
+// threads, and with paused time tokio auto-advances the clock past the
+// timeouts while that work is still running on a slow disk. Nothing here
+// waits on the subsystem's own intervals, so real time keeps it fast.
+#[tokio::test]
+async fn the_subsystem_takes_up_and_ends_sessions() {
+    use crate::{
+        control::{HostEvent, PowerChange},
+        subsystem::Subsystem as _,
+    };
+    let rig = Rig::new("subsystem");
+    let (guard, sub, supervisor) = started_subsystem(&rig);
     let events = supervisor.host_events();
     let handle = supervisor.start();
     let mut permission = guard.stop_permission();
-    for _ in 0..50 {
-        tokio::task::yield_now().await;
-    }
     rig.unlock(
         &rig.pki.token(&[Operation::Stop], 14, HOUR),
         Operation::Stop,
     )
     .unwrap();
     events.publish(HostEvent::UnlockRequested);
-    tokio::time::timeout(WAIT, permission.wait_for(|a| *a))
-        .await
-        .unwrap()
-        .unwrap();
+    wait_permission(&mut permission, true, &sub, &rig).await;
     events.publish(HostEvent::Power(PowerChange::Resume));
-    tokio::time::timeout(WAIT, permission.wait_for(|a| !*a))
-        .await
-        .unwrap()
-        .unwrap();
+    wait_permission(&mut permission, false, &sub, &rig).await;
     assert_eq!(sub.health(), crate::subsystem::Health::Healthy);
-    let report = handle.shutdown(WAIT).await;
+    let report = handle.shutdown(std::time::Duration::from_secs(60)).await;
     assert!(report.is_clean(), "{report:?}");
+}
+
+// The race the Windows ARM and Linux runners hit: the unlock lands after
+// the service reported itself running but before the subsystem first read
+// the state, and its signal before the subsystem subscribed. Both orders
+// of the subsystem's first state read and the unlock are covered, on both
+// runtime flavours.
+async fn an_unlock_before_the_subsystem_runs_is_taken_up(tag: &str, yields: usize) {
+    use crate::control::HostEvent;
+    let rig = Rig::new(tag);
+    let (guard, sub, supervisor) = started_subsystem(&rig);
+    let events = supervisor.host_events();
+    let handle = supervisor.start();
+    let mut permission = guard.stop_permission();
+    for _ in 0..yields {
+        tokio::task::yield_now().await;
+    }
+    rig.unlock(
+        &rig.pki.token(&[Operation::Stop], 17, HOUR),
+        Operation::Stop,
+    )
+    .unwrap();
+    events.publish(HostEvent::UnlockRequested);
+    wait_permission(&mut permission, true, &sub, &rig).await;
+    assert_eq!(
+        rig.kinds(),
+        [TamperEventKind::MaintenanceStarted {
+            ops: Operation::Stop.bit()
+        }]
+    );
+    let report = handle.shutdown(std::time::Duration::from_secs(60)).await;
+    assert!(report.is_clean(), "{report:?}");
+}
+
+#[tokio::test]
+async fn an_unlock_before_the_subsystem_runs_is_taken_up_current_thread() {
+    for (n, yields) in [0, 1, 2, 5, 20].into_iter().enumerate() {
+        an_unlock_before_the_subsystem_runs_is_taken_up(&format!("early-ct-{n}"), yields).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unlock_before_the_subsystem_runs_is_taken_up_multi_thread() {
+    for (n, yields) in [0, 1, 2, 5, 20].into_iter().enumerate() {
+        an_unlock_before_the_subsystem_runs_is_taken_up(&format!("early-mt-{n}"), yields).await;
+    }
 }

@@ -23,8 +23,10 @@ pub type Hardener = Box<dyn Fn() -> usize + Send + Sync>;
 
 /// The `tamper` subsystem.
 ///
-/// At start it records a session a previous run left open as ended. Then
-/// it takes up a session the command-line unlock opened
+/// At start it records a session a previous run left open as ended, unless
+/// [`Guard::start`] already ran (the service runs it before it reports
+/// itself running, so a session opened after that is never mistaken for a
+/// previous run's). Then it takes up a session the command-line unlock opened
 /// ([`HostEvent::UnlockRequested`]), ends it when its time is up or the
 /// machine resumes from sleep, writes the floor every [`FLOOR_INTERVAL`],
 /// and ends any session when the agent stops.
@@ -78,6 +80,17 @@ impl GuardSubsystem {
         }
     }
 
+    /// Takes up the session the command-line unlock opened, starting the
+    /// guard first if no start has succeeded yet (a session found then is
+    /// recorded as ended, never taken up).
+    async fn take_up(&self) {
+        self.blocking("cannot take up the unlock session", |g| {
+            g.start()?;
+            g.claim().map(drop)
+        })
+        .await;
+    }
+
     fn report(&self, what: &str, result: std::io::Result<()>) {
         let mut health = self
             .health
@@ -116,14 +129,19 @@ impl Subsystem for GuardSubsystem {
 
     fn run(self: Arc<Self>, ctx: SubsystemContext) -> BoxFuture<Result<(), SubsystemError>> {
         Box::pin(async move {
+            // Subscribed before the state is read, so an unlock signalled
+            // from here on is seen either by this read or as an event.
             let mut events = ctx.host_events();
             self.blocking("cannot read the break-glass state; staying locked", |g| {
+                // A session a previous run of this subsystem took up (it
+                // panicked before ending it) ends here: a restart never
+                // resumes one. No I/O when none is running.
+                g.interrupt(EndReason::Restart)?;
                 g.start()
             })
             .await;
-            // A session opened while the agent was starting.
-            self.blocking("cannot take up the unlock session", |g| g.claim().map(drop))
-                .await;
+            // A session opened since the guard started, before this ran.
+            self.take_up().await;
             ctx.set_ready();
             self.harden().await;
             let mut harden = tokio::time::interval_at(
@@ -149,7 +167,7 @@ impl Subsystem for GuardSubsystem {
                     }
                     event = events.recv() => match event {
                         Ok(HostEvent::UnlockRequested) | Err(broadcast::error::RecvError::Lagged(_)) => {
-                            self.blocking("cannot take up the unlock session", |g| g.claim().map(drop)).await;
+                            self.take_up().await;
                         }
                         Ok(HostEvent::Power(PowerChange::Resume)) => {
                             self.blocking("cannot record the end of the unlock session", |g| {

@@ -54,7 +54,10 @@ pub mod windows;
 mod tests;
 
 use std::{
-    sync::{Arc, Mutex, PoisonError},
+    sync::{
+        Arc, Mutex, PoisonError,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
@@ -100,6 +103,9 @@ pub struct Guard {
     /// Monotonic time and floor at load, for advancing the floor by elapsed
     /// time only (never by boot uptime).
     base: Mutex<Option<(MonotonicTime, i64)>>,
+    /// Whether [`Guard::start`] has run: until it has, a session in the
+    /// state may be one a previous run left open, which is never taken up.
+    started: AtomicBool,
     stop: watch::Sender<bool>,
     /// A server-signed lower bound on real time known at construction (the
     /// trust set's issue time), which the stored floor is raised to.
@@ -132,6 +138,7 @@ impl Guard {
             running: Mutex::new(None),
             taken: Mutex::new(Vec::new()),
             base: Mutex::new(None),
+            started: AtomicBool::new(false),
             stop: watch::channel(false).0,
             initial_floor,
         }
@@ -163,11 +170,21 @@ impl Guard {
     /// At service start: loads the state, records a session a previous run
     /// left open as ended, and reports the command-line notices.
     ///
+    /// Call it before the service reports itself running: the command-line
+    /// unlock signals only a running service, so every session opened after
+    /// this is this run's to take up. Only the first successful call does
+    /// anything; later ones (a restarted subsystem) return `Ok` and leave a
+    /// session this run took up alone.
+    ///
     /// # Errors
     ///
     /// The I/O error if the state cannot be read or written. The guard
-    /// stays locked (fail closed).
+    /// stays locked (fail closed), and [`Guard::claim`] takes nothing up
+    /// until a call succeeds.
     pub fn start(&self) -> std::io::Result<()> {
+        if self.started() {
+            return Ok(());
+        }
         let mono = self.clock.monotonic();
         let initial = self.initial_floor;
         let (ended, notices, floor) = self.store.update(|s| {
@@ -188,7 +205,13 @@ impl Guard {
             self.emit(TamperEventKind::from_notice(notice));
         }
         self.publish(false);
+        self.started.store(true, Ordering::Release);
         Ok(())
+    }
+
+    /// Whether [`Guard::start`] has succeeded.
+    pub fn started(&self) -> bool {
+        self.started.load(Ordering::Acquire)
     }
 
     /// Takes up the session the command-line unlock opened, if there is
@@ -196,8 +219,15 @@ impl Guard {
     ///
     /// # Errors
     ///
-    /// The I/O error if the state cannot be read or written.
+    /// The I/O error if the state cannot be read or written, or if
+    /// [`Guard::start`] has not succeeded: a session found then may be one
+    /// a previous run left open, which is never taken up (fail closed).
     pub fn claim(&self) -> std::io::Result<bool> {
+        if !self.started() {
+            return Err(std::io::Error::other(
+                "the break-glass state was not loaded at start; no session is taken up",
+            ));
+        }
         let now = self.clock.monotonic();
         let floor = self.counted_floor().unwrap_or(i64::MIN);
         let (open, notices) = self
