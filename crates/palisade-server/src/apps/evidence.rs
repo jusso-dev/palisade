@@ -194,7 +194,7 @@ fn content_sha256(m: &Map<String, Value>) -> Option<Sha256Hex> {
 
 /// One device's copy of a file, from the repository's [`Observation`] or an
 /// event's `file` field set.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Sighting {
     /// The device.
     pub device: HostId,

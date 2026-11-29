@@ -2036,3 +2036,93 @@ async fn recommendation_review_is_tenant_scoped_and_append_only() {
     conn.close().await.unwrap();
     database.close().await;
 }
+
+/// A stored discovery import (#73) with two items.
+fn discovery_import(id_n: u128) -> palisade_server::discovery::Import {
+    use palisade_proto::discovery::{Action, DiscoveryItem, DiscoverySource, Rejected};
+    use palisade_proto::events::{Sha256Hex, Timestamp, Uuid7};
+    let item = |n: u8| {
+        let mut it = DiscoveryItem::new(DiscoverySource::Csv, Action::Blocked);
+        it.sha256 = Some(Sha256Hex::from_bytes([n; 32]));
+        it.path = Some(format!("C:\\t\\{n}.exe"));
+        it.device_name = Some("HOST-1".into());
+        it.time = Timestamp::from_unix_micros(1_764_000_000_000_000);
+        it
+    };
+    palisade_server::discovery::Import {
+        id: Uuid7::from_bytes(*id(id_n).as_bytes()).unwrap(),
+        source: DiscoverySource::Csv,
+        file_name: "export.csv".into(),
+        uploaded_by: "admin".into(),
+        uploaded_at: Timestamp::from_unix_micros(1_764_201_600_000_000).unwrap(),
+        bytes: 123,
+        sha256: Sha256Hex::from_bytes([7; 32]),
+        device_name: None,
+        items: vec![item(1), item(2)],
+        programs: Vec::new(),
+        rejected: vec![Rejected {
+            at: 3,
+            reason: "bad".into(),
+        }],
+        rejected_total: 1,
+        skipped: 0,
+        truncated: false,
+    }
+}
+
+#[tokio::test]
+async fn discovery_imports_are_tenant_scoped() {
+    use palisade_proto::events::{TenantId, Uuid7};
+    use palisade_server::discovery::store::{ImportStore, PgImports};
+    let Some(f) = Fixture::new("discovery").await else {
+        return;
+    };
+    f.migrate().await;
+    let (root, a, b) = (id(1), id(0xa), id(0xb));
+    seed(&f, root, a, id(0xa1), "tenant-a").await;
+    seed(&f, root, b, id(0xb1), "tenant-b").await;
+    let tenant = |u: Uuid| TenantId(Uuid7::from_bytes(*u.as_bytes()).unwrap());
+    let database = Database::connect_runtime(&f.settings).unwrap();
+    let store = PgImports::new(database.clone());
+
+    let one = discovery_import(0x100);
+    store.save(tenant(a), &one).await.unwrap();
+    assert_eq!(
+        store.get(tenant(a), one.id).await.unwrap().as_ref(),
+        Some(&one)
+    );
+    assert_eq!(store.list(tenant(a), 10).await.unwrap(), [one.summary()]);
+    assert_eq!(store.items(tenant(a)).await.unwrap(), one.items);
+    // B sees none of it; the same ID again is refused.
+    assert_eq!(store.get(tenant(b), one.id).await.unwrap(), None);
+    assert!(store.list(tenant(b), 10).await.unwrap().is_empty());
+    assert!(store.items(tenant(b)).await.unwrap().is_empty());
+    assert!(store.save(tenant(a), &one).await.is_err());
+
+    // Imports are never updated, and A cannot write into B.
+    let mut tx = database.tenant_tx(&TenantScope::one(a)).await.unwrap();
+    let e = sqlx::query("UPDATE palisade.discovery_import SET bytes = 0")
+        .execute(tx.conn())
+        .await
+        .unwrap_err();
+    assert_sqlstate(&e, "42501");
+    tx.rollback().await.unwrap();
+    let mut tx = database.tenant_tx(&TenantScope::one(a)).await.unwrap();
+    let e = sqlx::query(
+        "INSERT INTO palisade.discovery_item (tenant_id, import_id, ordinal, file_sha256, item)
+         VALUES ($1, $2, 9, $3, '{}')",
+    )
+    .bind(b)
+    .bind(id(0x100))
+    .bind(vec![0_u8; 32])
+    .execute(tx.conn())
+    .await
+    .unwrap_err();
+    assert_sqlstate(&e, "42501");
+    tx.rollback().await.unwrap();
+
+    let mut conn = f.owner_conn().await;
+    assert!(db::verify_structure(&mut conn).await.unwrap().is_empty());
+    conn.close().await.unwrap();
+    database.close().await;
+}

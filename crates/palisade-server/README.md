@@ -545,6 +545,43 @@ by the caller:
   - Hygiene **only flags**: retiring, deleting or extending is a person's bulk action through the
     policy lifecycle, recorded as one change.
 
+## Imported and offline discovery sources
+
+The `discovery` module ([#73](https://github.com/jusso-dev/palisade/issues/73)) learns from evidence
+that doesn't come from a live agent, and feeds it into application grouping (#72) and
+recommendations (#74). The parsers are in `palisade_proto::discovery`, and every one has a size
+cap and a fuzz target:
+
+- **EVTX**: an exported OS code integrity or rule-collection log. It goes through the same
+  decoder, 3076/3077 ↔ 3089 correlation and mapping files as the agent (#58).
+- **CSV**: a telemetry export, read through a column profile. The built-in profile is the
+  documented column set (`Timestamp`, `DeviceId`, `DeviceName`, `ActionType`, `FileName`,
+  `FolderPath`, `SHA1`, `SHA256`, `IssuerName`, `IssuerTBSHash`, `PublisherName`,
+  `PublisherTBSHash`, `AuthenticodeHash`, `PolicyId`, `PolicyName`). Columns can come in any
+  order, values are strict, and rejected rows are reported with reasons.
+- **osquery**: `file`, `hash`, `authenticode`, `processes` and `programs` results (or joins of
+  them), as JSON logger output or an `osqueryi --json` export. osquery is never part of the agent
+  (#370).
+- **Offline scan**: `palisade.offline-scan.v1`, defined here for the future `pal scan`.
+
+Imported evidence is weaker than agent evidence, and is labelled that way:
+
+- A file is keyed by SHA-256, falling back to the Authenticode SHA-256. SHA-1 is kept as evidence
+  only and never identifies a file (ADR 0008/0017).
+- Reported signers are never trusted publishers, and imports can't show a path is on a fixed disk
+  users can't write. So a recommendation built from imports alone can only be a hash rule.
+- Each source's confidence is below the agent's (EVTX 70, offline scan 60, osquery 50, CSV 40).
+  A labelled recommendation lists its `sources` and carries `confidence` and `auto_approvable`.
+  `auto_approvable` is `false` whenever a file has imported evidence only, and the guardrails of
+  #75 must honour it.
+- Devices named by an import become virtual devices: stable per tenant and name, never enrolled.
+
+Imports are stored once, with an audit line (who, which file, its size and SHA-256, and items
+kept, rejected and skipped), behind `ImportStore`: in memory, or in Postgres in
+`discovery_import` and `discovery_item` (migration `0006`, row-level security). The development
+server serves `/dev/v1/discovery/{imports,files,recommendations}` (unauthenticated, loopback
+only, like the other dev routes).
+
 ## Allowed dependencies
 
 `palisade-core`, `palisade-fileid`, `palisade-policy`, `palisade-proto`. The rules are enforced by

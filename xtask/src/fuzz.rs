@@ -153,6 +153,10 @@ const EVTX_SEEDS: Seed = Seed {
     test: "evtx",
     name: "write_evtx_fuzz_seeds",
 };
+const DISCOVERY_SEEDS: Seed = Seed {
+    test: "evtx",
+    name: "write_discovery_fuzz_seeds",
+};
 const UNLOCK_SEEDS: Seed = Seed {
     test: "unlock",
     name: "write_unlock_fuzz_seeds",
@@ -353,6 +357,11 @@ pub const PROJECTS: &[Project] = &[
                 name: "evtx_file",
                 dict: None,
                 seeds: &[EVTX_SEEDS],
+            },
+            Target {
+                name: "discovery_import",
+                dict: None,
+                seeds: &[DISCOVERY_SEEDS],
             },
         ],
     },

@@ -1,0 +1,249 @@
+//! Offline baseline import (#73): the inventory an offline scan of an
+//! air-gapped machine produces.
+//!
+//! The standalone `pal scan` tool does not exist yet, so this module
+//! defines the file it is to write, `palisade.offline-scan.v1`, as JSON:
+//!
+//! ```json
+//! {
+//!   "schema": "palisade.offline-scan.v1",
+//!   "scanned_at": "2026-11-24T03:15:22Z",
+//!   "device": { "name": "LAB-07", "os": "...", "os_build": "26100.2314" },
+//!   "entries": [
+//!     { "path": "C:\\Program Files\\Example\\app.exe",
+//!       "sha256": "<64 hex>",
+//!       "identity": { "schema": "fileid.v1", ... } }
+//!   ]
+//! }
+//! ```
+//!
+//! `identity` is optional: the content part of the file's `fileid.v1`
+//! record, as the file repository stores it (#64), and must name the same
+//! SHA-256 as the entry. An entry without `path` or `sha256` is rejected
+//! and the rest are read; unknown members refuse the file.
+//!
+//! Fail closed: #73 asks for the scan file to be signed by an ephemeral
+//! key and compressed; neither is defined yet, so a scan is unsigned and
+//! nothing in it is trusted. Its identities are kept as reported, and the
+//! server never takes a signer from them (see `palisade_server::discovery`).
+//! Every entry is [`Action::Observed`]: a scan sees files, not runs.
+
+use serde::Deserialize;
+
+use super::{
+    Action, DiscoveryItem, DiscoverySource, ImportError, Limits, MAX_NAME_CHARS, MAX_PATH_CHARS,
+    Outcome, bounded, check_size,
+};
+use crate::comms::repo::IdentityContent;
+use crate::events::{Sha256Hex, Timestamp};
+
+/// The `schema` of an offline scan.
+pub const SCAN_SCHEMA: &str = "palisade.offline-scan.v1";
+
+/// The scanned device.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScanDevice {
+    /// Its name.
+    pub name: String,
+    /// The OS, as text.
+    #[serde(default)]
+    pub os: Option<String>,
+    /// The OS build.
+    #[serde(default)]
+    pub os_build: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Entry {
+    // Optional here so that an entry without one is a rejected entry, not
+    // a refused file.
+    #[serde(default)]
+    path: Option<String>,
+    #[serde(default)]
+    sha256: Option<String>,
+    #[serde(default)]
+    identity: Option<serde_json::Value>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ScanFile {
+    schema: String,
+    scanned_at: String,
+    device: ScanDevice,
+    entries: Vec<Entry>,
+}
+
+/// What a scan file says about the device.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Scan {
+    /// The device.
+    pub device: ScanDevice,
+    /// When it was scanned.
+    pub scanned_at: Timestamp,
+    /// The entries read, and the rejected ones.
+    pub outcome: Outcome,
+}
+
+fn entry(e: Entry, device: &str, at: Timestamp) -> Result<DiscoveryItem, String> {
+    let path = bounded(
+        "path",
+        e.path.as_deref().ok_or("path is missing")?,
+        MAX_PATH_CHARS,
+    )?
+    .ok_or("path is empty")?;
+    let sha256: Sha256Hex = e
+        .sha256
+        .as_deref()
+        .ok_or("sha256 is missing")?
+        .trim()
+        .to_ascii_lowercase()
+        .parse()
+        .map_err(|_| "sha256 is not 64 hex digits".to_owned())?;
+    let identity = match e.identity {
+        Some(v) => {
+            let c = IdentityContent::from_record(v)
+                .map_err(|_| "identity is not a fileid.v1 record".to_owned())?;
+            if c.sha256() != Some(sha256) {
+                return Err("identity names another SHA-256".to_owned());
+            }
+            Some(c)
+        }
+        None => None,
+    };
+    let mut it = DiscoveryItem::new(DiscoverySource::OfflineScan, Action::Observed);
+    it.time = Some(at);
+    it.device_name = Some(device.to_owned());
+    it.path = Some(path);
+    it.sha256 = Some(sha256);
+    it.identity = identity;
+    Ok(it)
+}
+
+/// Imports an offline scan.
+///
+/// # Errors
+///
+/// [`ImportError`] when the upload is too large, is not this format, or
+/// names no device or time.
+pub fn import(data: &[u8], limits: Limits) -> Result<Scan, ImportError> {
+    check_size(data, &limits)?;
+    let f: ScanFile = serde_json::from_slice(data)
+        .map_err(|e| ImportError::Format(format!("not an offline scan: {e}")))?;
+    if f.schema != SCAN_SCHEMA {
+        return Err(ImportError::Format(format!(
+            "scan schema {:?} is not {SCAN_SCHEMA}",
+            f.schema
+        )));
+    }
+    let scanned_at = Timestamp::parse_utc(f.scanned_at.trim())
+        .map_err(|_| ImportError::Format("scanned_at is not RFC 3339 UTC".to_owned()))?;
+    let name = bounded("device.name", &f.device.name, MAX_NAME_CHARS)
+        .map_err(ImportError::Format)?
+        .ok_or_else(|| ImportError::Format("device.name is empty".to_owned()))?;
+    let mut out = Outcome::default();
+    for (i, e) in f.entries.into_iter().enumerate() {
+        let at = u64::try_from(i).unwrap_or(u64::MAX).saturating_add(1);
+        match entry(e, &name, scanned_at) {
+            Ok(it) => {
+                if !out.keep(&limits, it) {
+                    break;
+                }
+            }
+            Err(e) => out.reject(&limits, at, e),
+        }
+    }
+    Ok(Scan {
+        device: ScanDevice { name, ..f.device },
+        scanned_at,
+        outcome: out,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::indexing_slicing)]
+
+    use super::*;
+
+    fn sha(c: char) -> String {
+        c.to_string().repeat(64)
+    }
+
+    fn scan(entries: &str) -> String {
+        format!(
+            r#"{{"schema":"{SCAN_SCHEMA}","scanned_at":"2026-11-24T03:15:22Z","device":{{"name":"LAB-07","os_build":"26100"}},"entries":[{entries}]}}"#
+        )
+    }
+
+    #[test]
+    fn a_scan_imports_as_observed_items() {
+        let s = scan(&format!(
+            r#"{{"path":"C:\\a.exe","sha256":"{a}","identity":{{"schema":"fileid.v1","content_sha256":"{a}"}}}},
+               {{"path":"C:\\b.exe","sha256":"{b}"}}"#,
+            a = sha('a'),
+            b = sha('B'),
+        ));
+        let r = import(s.as_bytes(), Limits::DEFAULT).unwrap();
+        assert_eq!(r.device.name, "LAB-07");
+        assert_eq!(r.device.os_build.as_deref(), Some("26100"));
+        let o = &r.outcome;
+        assert!(o.rejected.is_empty(), "{:?}", o.rejected);
+        assert_eq!(o.items.len(), 2);
+        assert_eq!(o.items[0].source, DiscoverySource::OfflineScan);
+        assert_eq!(o.items[0].action, Action::Observed);
+        assert!(o.items[0].identity.is_some());
+        assert_eq!(o.items[1].sha256.unwrap().to_string(), "b".repeat(64));
+        assert!(o.items.iter().all(|i| i.identity_partial));
+    }
+
+    #[test]
+    fn bad_entries_are_rejected() {
+        let s = scan(&format!(
+            r#"{{"path":"","sha256":"{a}"}},
+               {{"path":"C:\\a.exe","sha256":"x"}},
+               {{"path":"C:\\a.exe","sha256":"{a}","identity":{{"schema":"other"}}}},
+               {{"path":"C:\\a.exe","sha256":"{a}","identity":{{"schema":"fileid.v1","content_sha256":"{b}"}}}},
+               {{"sha256":"{a}"}},
+               {{"path":"C:\\c.exe"}},
+               {{"path":"C:\\d.exe","sha256":"{a}"}}"#,
+            a = sha('a'),
+            b = sha('b'),
+        ));
+        let o = import(s.as_bytes(), Limits::DEFAULT).unwrap().outcome;
+        let r: Vec<&str> = o.rejected.iter().map(|r| r.reason.as_str()).collect();
+        assert_eq!(r.len(), 6, "{r:?}");
+        assert!(r[0].contains("path"));
+        assert!(r[1].contains("sha256"));
+        assert!(r[2].contains("fileid.v1"));
+        assert!(r[3].contains("another"));
+        assert_eq!(r[4], "path is missing");
+        assert_eq!(r[5], "sha256 is missing");
+        assert_eq!(o.rejected[5].at, 6);
+        // The entries after them are still read.
+        assert_eq!(o.items.len(), 1);
+        assert_eq!(o.items[0].path.as_deref(), Some("C:\\d.exe"));
+    }
+
+    #[test]
+    fn bad_files_are_refused() {
+        for (s, what) in [
+            ("{}".to_owned(), "not an offline scan"),
+            (scan("").replace(SCAN_SCHEMA, "x"), "schema"),
+            (
+                scan("").replace("2026-11-24T03:15:22Z", "now"),
+                "scanned_at",
+            ),
+            (scan("").replace("LAB-07", " "), "device.name"),
+            (
+                scan("").replace("\"entries\"", "\"extra\":1,\"entries\""),
+                "unknown field",
+            ),
+        ] {
+            let e = import(s.as_bytes(), Limits::DEFAULT).unwrap_err();
+            assert!(e.to_string().contains(what), "{e}");
+        }
+    }
+}
