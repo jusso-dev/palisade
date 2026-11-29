@@ -36,10 +36,10 @@
             const path_to_root = "../../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../../searchindex-ab9d9cf3.js";
+            window.path_to_searchindex_js = "../../searchindex-db2840ab.js";
         </script>
         <!-- Start loading toc.js asap -->
-        <script src="../../toc-d99f766a.js"></script>
+        <script src="../../toc-1a3b1b7a.js"></script>
     </head>
     <body>
     <div id="mdbook-help-container">
@@ -599,6 +599,8 @@ are set and again when they are read.</p>
 <tr><td>G014</td><td>Files in build output folders</td><td>warn</td><td>warn</td></tr>
 <tr><td>G015</td><td>Replayed events show the change allowing more than its own files, or blocking anything</td><td>block</td><td>block</td></tr>
 <tr><td>G016</td><td>No recorded events could be replayed</td><td>hold</td><td>hold</td></tr>
+<tr><td>G017</td><td>Catalogue: priority-review category, end of life, below the supported version, or combined rating 8 or more</td><td>hold</td><td>hold</td></tr>
+<tr><td>G018</td><td>Catalogue: a known malicious tool</td><td>block</td><td>block</td></tr>
 </tbody>
 </table>
 </div>
@@ -636,6 +638,35 @@ the next run, and applied rules stay until they are reverted.</p>
 (<code>0005_recommendation_review.sql</code>): items, an append-only history and the change records, all
 tenant-scoped with row-level security. A write is refused if the item changed since it was read,
 and a change can be reverted only once.</p>
+<h2 id="known-application-catalogue"><a class="header" href="#known-application-catalogue">Known-application catalogue</a></h2>
+<p><code>palisade_server::catalogue</code> (<a href="https://github.com/jusso-dev/palisade/issues/78">#78</a>) reads a
+community-maintained catalogue of well-known applications, <code>palisade.catalogue.v1</code> (the JSON form
+of the YAML source; see <a href="../../docs/examples/catalogue/index.html">the example</a>). The catalogue
+<strong>only suggests</strong>: a match never allows anything.</p>
+<ul>
+<li><strong>Entries</strong> carry an ID (reverse-DNS slug), name, vendor, a category from a fixed taxonomy,
+identification, member entries, rule templates (publisher + product, with or without a version
+floor, or package family; never a bare publisher), risk factors, a business value, CPE names
+and review metadata. Unknown fields are refused, and every problem is reported at once.</li>
+<li><strong>Identification</strong> is a trusted signer <strong>with</strong> one of the entry's products (optionally pinned
+to a leaf TBS hash), a package family with its publisher, or an installer upgrade code with its
+signer. A file name alone never matches. An application whose files match two entries is
+reported as ambiguous and left unassessed.</li>
+<li><strong>Risk</strong> is reproducible from the factors: <code>1 + round(9 · Σ wᵢ·(vᵢ/maxᵢ) / 24)</code>, with weights
+remote control 4, credential access 3, code execution surface 3, known exploited
+vulnerabilities 4 (capped at 3), end of life 3, update cadence 1, signing hygiene 2, data
+exfiltration 3 and admin required 1. Factors based on a vendor's country or ownership are not
+included. The combined rating is the risk if it is higher than the business value, else
+<code>0.8·risk + 0.2·business</code>.</li>
+<li><strong>Recommendations</strong> show the rating as a <code>catalogue</code> risk note. Guardrail <code>G017</code> holds
+recommendations for priority-review categories (remote access, file transfer, password
+managers, AI assistants, games, interpreters, admin tools), end-of-life entries, files below
+the supported version, and combined ratings of 8 or more. <code>G018</code> blocks known malicious tools.</li>
+<li><strong>Updates</strong> are imported offline and staged with a changelog (added, changed, removed). They
+take effect only once an administrator accepts them; older versions are refused. A tenant's
+overlay (category, risk, business value, disabled) survives updates. There is no network
+fetching.</li>
+</ul>
 <h2 id="allowed-dependencies"><a class="header" href="#allowed-dependencies">Allowed dependencies</a></h2>
 <p><code>palisade-core</code>, <code>palisade-fileid</code>, <code>palisade-policy</code>, <code>palisade-proto</code>. The rules are enforced by
 <code>cargo xtask check-deps</code>.</p>
