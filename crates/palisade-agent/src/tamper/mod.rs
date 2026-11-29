@@ -1,0 +1,352 @@
+//! Tamper protection (#220) and break-glass unlock (#222).
+//!
+//! This module has the platform-independent half, so the rules are tested
+//! on every OS:
+//!
+//! - [`state`]: the protected break-glass state: the trusted-time floor,
+//!   the redeemed token nonces, and the open unlock session.
+//! - [`redeem`]: verifying an unlock token (#222 mechanism A) against the
+//!   device's trust set, and redeeming it once.
+//! - [`Guard`]: the [`TamperGuard`] the service asks whether `STOP` is
+//!   allowed. Tamper protection is **on by default**: `STOP` is offered
+//!   only while a session opened with a `stop` token is running, and
+//!   never again after it ends.
+//! - [`events`]: the tamper and unlock events, through a bounded sink that
+//!   never blocks.
+//!
+//! # Sessions (ADR 0018 rule 3)
+//!
+//! A token is redeemed **before** it takes effect: its nonce and an
+//! open-session marker are written durably to the protected state, then
+//! the service takes the session up. The session is timed on the monotonic
+//! clock, lasts at most the token's duration (and what was left of it when
+//! it was redeemed), and ends at the first event after which the agent
+//! cannot count time itself: the service stopping, a crash, a reboot, or a
+//! resume from sleep. A session found open at start-up is recorded as
+//! ended and reported (`tamper.maintenance.ended`), never resumed.
+//!
+//! Tokens reach the running service through the command line:
+//! `palisade-agent --unlock <token>` (as an administrator) verifies and
+//! redeems the token, then signals the service (user control code
+//! [`UNLOCK_CONTROL`]), which reads the session from the protected state.
+//! The signal carries nothing: a forged signal finds no open session. The
+//! IPC pipe of #220 replaces this signal later.
+//!
+//! # What is not here
+//!
+//! The kernel-driver parts (handle stripping, the minifilter and registry
+//! callbacks) are #8. Mechanisms B to D of #222 (group stop code, daily
+//! codes, CLI password) and the server's token issuance are later work.
+
+#![forbid(unsafe_code)]
+
+pub mod events;
+pub mod redeem;
+pub mod state;
+mod subsystem;
+pub mod unlock_cli;
+#[cfg(windows)]
+pub mod windows;
+
+#[cfg(test)]
+mod tests;
+
+use std::{
+    sync::{Arc, Mutex, PoisonError},
+    time::Duration,
+};
+
+use palisade_core::platform::{Clock, MonotonicTime};
+use palisade_proto::pki::unlock::{Operation, Operations};
+use tokio::sync::watch;
+
+use crate::control::TamperGuard;
+pub use events::{TamperEvent, TamperEventKind, TamperSink};
+pub use state::{State, StateStore};
+pub use subsystem::{GuardSubsystem, SESSION_CHECK_INTERVAL};
+
+/// The user-defined service control code that tells the agent an unlock
+/// session was opened: 200 (user codes are 128 to 255).
+pub const UNLOCK_CONTROL: u32 = 200;
+
+/// How often the floor is written while the agent runs (ADR 0018).
+pub const FLOOR_INTERVAL: Duration = Duration::from_secs(60);
+
+/// The session the running service took up.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Running {
+    token: state::Redeemed,
+    ops: Operations,
+    /// Monotonic time at which it ends.
+    ends: MonotonicTime,
+}
+
+/// The break-glass guard (#220, #222): decides whether `STOP` is offered.
+///
+/// It starts locked. [`Guard::start`] records any session a previous run
+/// left open as ended. [`Guard::claim`] takes up the session the
+/// command-line unlock opened; [`Guard::expire`] ends it when its time is up
+/// or on [`Guard::interrupt`] (resume from sleep).
+pub struct Guard {
+    store: StateStore,
+    clock: Arc<dyn Clock + Send + Sync>,
+    events: Arc<dyn TamperSink>,
+    running: Mutex<Option<Running>>,
+    /// The nonces of every session this run has taken up, so a session is
+    /// taken up at most once, even if its end could not be written.
+    taken: Mutex<Vec<[u8; 16]>>,
+    /// Monotonic time and floor at load, for advancing the floor by elapsed
+    /// time only (never by boot uptime).
+    base: Mutex<Option<(MonotonicTime, i64)>>,
+    stop: watch::Sender<bool>,
+    /// A server-signed lower bound on real time known at construction (the
+    /// trust set's issue time), which the stored floor is raised to.
+    initial_floor: i64,
+}
+
+impl std::fmt::Debug for Guard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Guard")
+            .field("running", &self.running)
+            .field("stop", &*self.stop.borrow())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Guard {
+    /// A locked guard over `store`. `initial_floor` is a server-signed
+    /// lower bound on real time, in microseconds since the epoch (the
+    /// device's trust set's issue time), or 0 if none is known.
+    pub fn new(
+        store: StateStore,
+        clock: Arc<dyn Clock + Send + Sync>,
+        events: Arc<dyn TamperSink>,
+        initial_floor: i64,
+    ) -> Self {
+        Self {
+            store,
+            clock,
+            events,
+            running: Mutex::new(None),
+            taken: Mutex::new(Vec::new()),
+            base: Mutex::new(None),
+            stop: watch::channel(false).0,
+            initial_floor,
+        }
+    }
+
+    fn running(&self) -> std::sync::MutexGuard<'_, Option<Running>> {
+        self.running.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn emit(&self, kind: TamperEventKind) {
+        let _ = self.events.emit(TamperEvent {
+            kind,
+            at: self.clock.now_utc().0,
+        });
+    }
+
+    /// The floor as the agent has counted it: the stored floor at load (or
+    /// at the last anchor), advanced by the monotonic time since. The wall
+    /// clock never raises it (ADR 0018).
+    fn counted_floor(&self) -> Option<i64> {
+        let base = *self.base.lock().unwrap_or_else(PoisonError::into_inner);
+        base.map(|(mono, floor)| {
+            let elapsed = self.clock.monotonic().0.saturating_sub(mono.0);
+            floor.saturating_add(i64::try_from(elapsed).unwrap_or(i64::MAX))
+        })
+    }
+
+    /// At service start: loads the state, records a session a previous run
+    /// left open as ended, and reports the command-line notices.
+    ///
+    /// # Errors
+    ///
+    /// The I/O error if the state cannot be read or written. The guard
+    /// stays locked (fail closed).
+    pub fn start(&self) -> std::io::Result<()> {
+        let mono = self.clock.monotonic();
+        let initial = self.initial_floor;
+        let (ended, notices, floor) = self.store.update(|s| {
+            s.raise_floor(initial);
+            let ended = s.session.take();
+            let notices = std::mem::take(&mut s.notices);
+            Ok::<_, std::io::Error>((ended, notices, s.floor))
+        })?;
+        *self.base.lock().unwrap_or_else(PoisonError::into_inner) = Some((mono, floor));
+        if let Some(session) = ended {
+            tracing::warn!("an unlock session was open when the agent last stopped; it has ended");
+            self.emit(TamperEventKind::MaintenanceEnded {
+                ops: session.ops,
+                reason: events::EndReason::Restart,
+            });
+        }
+        for notice in notices {
+            self.emit(TamperEventKind::from_notice(notice));
+        }
+        self.publish(false);
+        Ok(())
+    }
+
+    /// Takes up the session the command-line unlock opened, if there is
+    /// one this run has not taken up. Returns whether one was taken up.
+    ///
+    /// # Errors
+    ///
+    /// The I/O error if the state cannot be read or written.
+    pub fn claim(&self) -> std::io::Result<bool> {
+        let now = self.clock.monotonic();
+        let floor = self.counted_floor().unwrap_or(i64::MIN);
+        let (open, notices) = self
+            .store
+            .update(|s| Ok::<_, std::io::Error>((s.session, std::mem::take(&mut s.notices))))?;
+        for notice in notices {
+            self.emit(TamperEventKind::from_notice(notice));
+        }
+        let Some(session) = open else {
+            return Ok(false);
+        };
+        {
+            let mut taken = self.taken.lock().unwrap_or_else(PoisonError::into_inner);
+            if taken.contains(&session.token.nonce) {
+                return Ok(false);
+            }
+            taken.push(session.token.nonce);
+        }
+        let ops = match Operations::from_bits(session.ops) {
+            Some(ops) if session.token.expires > floor => ops,
+            _ => return Ok(false),
+        };
+        let micros = u64::try_from(session.max_micros.max(0)).unwrap_or(0);
+        let previous = self.running().replace(Running {
+            token: session.token,
+            ops,
+            ends: MonotonicTime(now.0.saturating_add(micros)),
+        });
+        if let Some(previous) = previous {
+            self.emit(TamperEventKind::MaintenanceEnded {
+                ops: previous.ops.bits(),
+                reason: events::EndReason::Replaced,
+            });
+        }
+        tracing::warn!(ops = ?ops.iter().collect::<Vec<_>>(), "unlock session started");
+        self.emit(TamperEventKind::MaintenanceStarted { ops: session.ops });
+        self.publish(ops.contains(Operation::Stop) || ops.contains(Operation::Uninstall));
+        Ok(true)
+    }
+
+    /// Ends the running session if its time is up. No I/O unless it ends.
+    ///
+    /// # Errors
+    ///
+    /// The I/O error writing the state. A session whose time is up has
+    /// ended in memory either way.
+    pub fn expire(&self) -> std::io::Result<()> {
+        let expired = {
+            let mut running = self.running();
+            match *running {
+                Some(r) if self.clock.monotonic() >= r.ends => running.take(),
+                _ => None,
+            }
+        };
+        match expired {
+            Some(r) => self.end(r, events::EndReason::Expired),
+            None => Ok(()),
+        }
+    }
+
+    /// Ends the running session now: the machine resumed from a sleep the
+    /// monotonic clock may not have counted, or the agent is stopping.
+    ///
+    /// # Errors
+    ///
+    /// The I/O error writing the state.
+    pub fn interrupt(&self, reason: events::EndReason) -> std::io::Result<()> {
+        let taken = self.running().take();
+        match taken {
+            Some(r) => self.end(r, reason),
+            None => Ok(()),
+        }
+    }
+
+    fn end(&self, r: Running, reason: events::EndReason) -> std::io::Result<()> {
+        self.publish(false);
+        tracing::warn!(?reason, "unlock session ended");
+        self.emit(TamperEventKind::MaintenanceEnded {
+            ops: r.ops.bits(),
+            reason,
+        });
+        self.store.update(|s| {
+            if s.session.is_some_and(|open| open.token == r.token) {
+                s.session = None;
+            }
+            Ok::<_, std::io::Error>(())
+        })
+    }
+
+    /// Raises the stored floor to the time the agent has counted since it
+    /// loaded the state. A write never lowers it.
+    ///
+    /// # Errors
+    ///
+    /// The I/O error.
+    pub fn write_floor(&self) -> std::io::Result<()> {
+        let Some(floor) = self.counted_floor() else {
+            return Ok(());
+        };
+        self.store.update(|s| {
+            s.raise_floor(floor);
+            Ok::<_, std::io::Error>(())
+        })
+    }
+
+    /// Raises the floor to anchored time: server time from an
+    /// authenticated check-in (ADR 0018), and re-bases the counted floor
+    /// on it.
+    ///
+    /// # Errors
+    ///
+    /// The I/O error.
+    pub fn anchor(&self, server_micros: i64) -> std::io::Result<()> {
+        let mono = self.clock.monotonic();
+        let floor = self.store.update(|s| {
+            s.raise_floor(server_micros);
+            Ok::<_, std::io::Error>(s.floor)
+        })?;
+        *self.base.lock().unwrap_or_else(PoisonError::into_inner) = Some((mono, floor));
+        Ok(())
+    }
+
+    /// Whether the running session allows `op`.
+    pub fn allows(&self, op: Operation) -> bool {
+        self.running()
+            .is_some_and(|r| r.ops.contains(op) && self.clock.monotonic() < r.ends)
+    }
+
+    fn publish(&self, allowed: bool) {
+        self.stop.send_replace(allowed);
+    }
+}
+
+/// A guard that never allows `STOP`: used when the break-glass state
+/// cannot be opened (fail closed).
+#[derive(Debug)]
+pub struct Locked(watch::Sender<bool>);
+
+impl Default for Locked {
+    fn default() -> Self {
+        Self(watch::channel(false).0)
+    }
+}
+
+impl TamperGuard for Locked {
+    fn stop_permission(&self) -> watch::Receiver<bool> {
+        self.0.subscribe()
+    }
+}
+
+impl TamperGuard for Guard {
+    fn stop_permission(&self) -> watch::Receiver<bool> {
+        self.stop.subscribe()
+    }
+}

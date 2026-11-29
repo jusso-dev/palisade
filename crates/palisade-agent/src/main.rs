@@ -43,7 +43,25 @@ fn main() -> ExitCode {
             eprintln!("palisade-agent: --seal-image is only available on Windows");
             ExitCode::FAILURE
         }
+        Mode::UnlockStop => unlock(&args, palisade_proto::pki::unlock::Operation::Stop),
+        Mode::UnlockUninstall => unlock(&args, palisade_proto::pki::unlock::Operation::Uninstall),
     }
+}
+
+/// `--unlock-stop` / `--unlock-uninstall`: redeem an unlock token (#222).
+#[cfg(windows)]
+fn unlock(args: &cli::Args, op: palisade_proto::pki::unlock::Operation) -> ExitCode {
+    match &args.unlock_token {
+        Some(token) => palisade_agent::tamper::windows::run_unlock(op, token),
+        None => ExitCode::from(2),
+    }
+}
+
+/// The unlock modes off Windows.
+#[cfg(not(windows))]
+fn unlock(_: &cli::Args, _: palisade_proto::pki::unlock::Operation) -> ExitCode {
+    eprintln!("palisade-agent: --unlock-stop and --unlock-uninstall are only available on Windows");
+    ExitCode::FAILURE
 }
 
 /// `--stash-enroll-token=<token>`: the installer stores the token.

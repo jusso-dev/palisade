@@ -40,6 +40,7 @@
     <Property Id="NO_TRAY" Secure="yes" />
     <Property Id="SKIP_ENROLL" Secure="yes" />
     <Property Id="ALLOW_UNINSTALL" Secure="yes" Hidden="yes" />
+    <Property Id="UNLOCK_TOKEN" Secure="yes" Hidden="yes" />
     <Property Id="ADD_TO_PATH" Secure="yes" />
 
     <!-- Settings an upgrade or repair keeps when they are not given again:
@@ -229,6 +230,32 @@
                   ExeCommand="&quot;[INSTALLFOLDER]palisade-agent.exe&quot; --stash-enroll-token=[ENROLL_TOKEN]" />
     <InstallExecuteSequence>
       <Custom Action="StashEnrollToken" Before="StartServices" Condition="ENROLL_TOKEN AND NOT (REMOVE ~= &quot;ALL&quot;)" />
+    </InstallExecuteSequence>
+
+    <!-- Stop and uninstall protection (#220, #222). Once the device is
+         enrolled the agent does not offer STOP to the service control
+         manager, so the installer cannot stop it, and an upgrade, repair
+         or removal fails and rolls back, unless a break-glass unlock token
+         from the server is given: UNLOCK_TOKEN=<token> (ALLOW_UNINSTALL is
+         accepted as another name). The installed agent redeems it, as
+         SYSTEM, with its target hidden from the log, before the services
+         are stopped; the running service then offers STOP for the token's
+         session. On an unenrolled device nothing is protected and no token
+         is needed. A refused token fails the action and logs
+         uninstall.blocked or unlock.rejected on the device.
+         An upgrade or repair runs the installed agent with the token too
+         (UnlockForUpgrade), before the old version is stopped and removed.
+         The installed agent may predate this switch, so its exit code is
+         not checked: the gate is the service itself, which refuses STOP
+         without a session, so the upgrade fails and rolls back. -->
+    <SetProperty Action="UnlockTokenFromAllowUninstall" Id="UNLOCK_TOKEN" Value="[ALLOW_UNINSTALL]" After="AppSearch" Sequence="execute" Condition="NOT UNLOCK_TOKEN AND ALLOW_UNINSTALL" />
+    <CustomAction Id="UnlockForUninstall" Directory="INSTALLFOLDER" Execute="deferred" Impersonate="no" Return="check" HideTarget="yes"
+                  ExeCommand="&quot;[INSTALLFOLDER]palisade-agent.exe&quot; --unlock-uninstall=[UNLOCK_TOKEN]" />
+    <CustomAction Id="UnlockForUpgrade" Directory="INSTALLFOLDER" Execute="deferred" Impersonate="no" Return="ignore" HideTarget="yes"
+                  ExeCommand="&quot;[INSTALLFOLDER]palisade-agent.exe&quot; --unlock-stop=[UNLOCK_TOKEN]" />
+    <InstallExecuteSequence>
+      <Custom Action="UnlockForUninstall" Before="StopServices" Condition="REMOVE ~= &quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
+      <Custom Action="UnlockForUpgrade" Before="RemoveExistingProducts" Condition="UNLOCK_TOKEN AND NOT (REMOVE ~= &quot;ALL&quot;) AND (Installed OR WIX_UPGRADE_DETECTED)" />
     </InstallExecuteSequence>
 
     <Component Id="Tray" Directory="INSTALLFOLDER">

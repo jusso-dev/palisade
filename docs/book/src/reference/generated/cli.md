@@ -122,6 +122,7 @@ Usage: palisade-agent (--console | --service) [--config <path>]
        palisade-agent --simulate [--scenario <path>]
        palisade-agent --stash-enroll-token=<token>
        palisade-agent --seal-image
+       palisade-agent --unlock-stop=<token> | --unlock-uninstall=<token>
        palisade-agent --help | --version
 
 Modes:
@@ -142,6 +143,12 @@ Modes:
                      stopped: remove this device's identity before the
                      image is generalised and captured, so every clone
                      gets its own on first boot.
+  --unlock-stop=<token>, --unlock-uninstall=<token>
+                     Windows, as an administrator: redeem a break-glass
+                     unlock token (#222) so the service may be stopped
+                     (or the product removed). The installer runs these
+                     with its UNLOCK_TOKEN property. Without enrolment,
+                     tamper protection is off and no token is needed.
 
 Options:
   --config <path>    Configuration file. Without it, the agent reads

@@ -190,7 +190,8 @@ anything changes. Removal never checks them, so a damaged stored value cannot bl
 | `MODE` | Initial mode: `audit` (default), `monitor`, `learning`, `enforce` or `disabled` |
 | `NO_TRAY` | `1`: do not start the notifier at sign-in |
 | `SKIP_ENROLL` | `1`: offline install, no server |
-| `ALLOW_UNINSTALL` | Uninstall authorisation, for uninstall protection (#18). Hidden like the token |
+| `UNLOCK_TOKEN` | Break-glass unlock token from the server, needed to upgrade, repair or remove an enrolled agent ([Stop and uninstall protection](#stop-and-uninstall-protection)). Hidden like the enrolment token |
+| `ALLOW_UNINSTALL` | Another name for `UNLOCK_TOKEN`. Hidden |
 | `ADD_TO_PATH` | `1`: add the install folder (and `pal.exe`) to the system `PATH` |
 
 ```bat
@@ -199,10 +200,41 @@ msiexec /i Palisade-0.1.0-x64.msi /qn SKIP_ENROLL=1 MODE=audit
 msiexec /x Palisade-0.1.0-x64.msi /qn
 ```
 
-`ENROLL_TOKEN` and `ALLOW_UNINSTALL` are hidden properties (`MsiHiddenProperties`), so the
+`ENROLL_TOKEN`, `UNLOCK_TOKEN` and `ALLOW_UNINSTALL` are hidden properties (`MsiHiddenProperties`), so the
 installer does not log their values. One exception is outside the package's control: when the
 machine's installer logging policy is set to its most verbose debug level, Windows Installer writes
 command-line properties to the log regardless.
+
+### Stop and uninstall protection
+
+Once the device has enrolled, the agent stops offering `STOP` to the service control manager
+(#220, #222). Neither an administrator (`sc stop`, the Services console) nor the installer can stop
+it, so an upgrade, repair or removal fails and rolls back unless it carries a break-glass unlock
+token: a signed, time-limited token for this device, issued by the server (`palisade_proto::pki::unlock`).
+
+```bat
+msiexec /x Palisade-0.1.0-x64.msi /qn UNLOCK_TOKEN=ABCDE-FGHJK-...
+msiexec /i Palisade-0.1.1-x64.msi /qn UNLOCK_TOKEN=ABCDE-FGHJK-...
+```
+
+Before the services are stopped, a deferred custom action runs the installed agent as SYSTEM, with
+its target hidden from the log: `palisade-agent --unlock-uninstall=<token>` for removal, and
+`--unlock-stop=<token>` for an upgrade or repair. The agent:
+
+1. verifies the token offline against the device's trust set: the signature by an `unlock-token`
+   key, the device and tenant, the operation, and the validity window, whose end must also be after
+   the protected time floor, so setting the clock back cannot revive an expired token;
+2. records the token's nonce, and an open unlock session, in the protected break-glass state
+   (`%ProgramData%\Palisade\data\tamper.state`, sealed with machine-scope data protection)
+   **before** anything acts on it, so a token works once;
+3. signals the running service, which takes the session up and offers `STOP` for at most the
+   token's remaining lifetime, counted on the monotonic clock. The session ends early if the
+   service stops, the machine resumes from sleep, or the agent restarts. It is never resumed.
+
+A missing or refused token fails removal, and the device reports `uninstall.blocked` (with
+`unlock.rejected` or `unlock.replay_rejected`) at the agent's next start or signal. On a device
+that has not enrolled there is no trust set to verify a token against, so tamper protection is off,
+and no token is needed. An administrator can run the same switches by hand to stop the service.
 
 ### Enrolment token
 

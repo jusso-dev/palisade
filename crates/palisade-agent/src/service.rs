@@ -117,7 +117,11 @@ fn set_exit(code: ExitCode) {
 /// The exit code is stored first, and nothing else runs after `Stopped` is
 /// reported, because the process may exit at any point after that.
 fn service_main() {
-    let guard = control::default_guard();
+    // Tamper protection is on once the device is enrolled (#220, #222).
+    let (guard, tamper) = match crate::tamper::windows::service_guard() {
+        Some((guard, tamper)) => (guard, tamper),
+        None => (control::default_guard(), None),
+    };
     let gate = Arc::new(StatusGate::new(*guard.stop_permission().borrow()));
     let (tx, rx) = mpsc::unbounded_channel();
     let handler_gate = Arc::clone(&gate);
@@ -175,7 +179,7 @@ fn service_main() {
         0,
     );
     let exit = std::panic::catch_unwind(AssertUnwindSafe(|| {
-        run(&reporter, &gate, guard.as_ref(), rx)
+        run(&reporter, &gate, guard.as_ref(), tamper, rx)
     }))
     .unwrap_or(EXIT_PANICKED);
     set_exit(if exit == 0 {
@@ -199,6 +203,9 @@ fn host_event(control: &ServiceControl) -> Option<HostEvent> {
     match control {
         ServiceControl::ParamChange => Some(HostEvent::ParamChange),
         ServiceControl::TimeChange => Some(HostEvent::TimeChange),
+        ServiceControl::UserEvent(code) if code.to_raw() == crate::tamper::UNLOCK_CONTROL => {
+            Some(HostEvent::UnlockRequested)
+        }
         ServiceControl::PowerEvent(PowerEventParam::Suspend) => {
             Some(HostEvent::Power(PowerChange::Suspend))
         }
@@ -236,6 +243,7 @@ fn run(
     reporter: &Reporter,
     gate: &StatusGate,
     guard: &dyn control::TamperGuard,
+    tamper: Option<crate::tamper::GuardSubsystem>,
     rx: mpsc::UnboundedReceiver<Control>,
 ) -> u32 {
     let Some(args) = ARGS.get() else {
@@ -249,7 +257,11 @@ fn run(
     crate::bootstrap::on_start();
     // The platform profile and the golden-image identity state (#68).
     crate::image::on_start();
-    let supervisor = match host::agent_supervisor(&loaded) {
+    let extra: Vec<Arc<dyn crate::subsystem::Subsystem>> = tamper
+        .into_iter()
+        .map(|t| Arc::new(t) as Arc<dyn crate::subsystem::Subsystem>)
+        .collect();
+    let supervisor = match host::agent_supervisor_with(&loaded, extra) {
         Ok(supervisor) => supervisor,
         Err(e) => {
             tracing::error!(error = %e, "invalid subsystem set");

@@ -171,6 +171,7 @@ Check ([version]$NewVersion -gt [version]$OldVersion) 'the upgrade package has t
 $hidden = (MsiProperty $CurrentMsi 'MsiHiddenProperties') -split ';'
 Check ($hidden -contains 'ENROLL_TOKEN') 'ENROLL_TOKEN is in MsiHiddenProperties'
 Check ($hidden -contains 'ALLOW_UNINSTALL') 'ALLOW_UNINSTALL is in MsiHiddenProperties'
+Check ($hidden -contains 'UNLOCK_TOKEN') 'UNLOCK_TOKEN is in MsiHiddenProperties'
 $files = MsiQuery $CurrentMsi 'SELECT `FileName` FROM `File`'
 # File names are stored as `short|long`.
 Check (@($files | Where-Object { $_ -match '\.pdb$' }).Count -eq 0) 'no PDB is packaged'
@@ -182,12 +183,13 @@ $ca = MsiQuery $CurrentMsi 'SELECT `Action` FROM `CustomAction`'
 # The service-control custom actions: recovery actions and the
 # failure-actions flag, for the agent and, when it is shipped, the watchdog.
 $serviceActions = @($ca | Where-Object { $_ -like 'Configure*Recovery*' })
-$types = @($ca | Where-Object { $serviceActions -notcontains $_ -and $_ -ne 'StashEnrollToken' } | ForEach-Object {
+$unlockActions = @('UnlockForUninstall', 'UnlockForUpgrade')
+$types = @($ca | Where-Object { $serviceActions -notcontains $_ -and $_ -ne 'StashEnrollToken' -and $unlockActions -notcontains $_ } | ForEach-Object {
   (MsiQuery $CurrentMsi "SELECT ``Type`` FROM ``CustomAction`` WHERE ``Action`` = '$_'")[0]
 })
 # Type 51 sets a property and type 19 shows an error and stops; every custom
-# action but the service-control ones and the token hand-over must be one of
-# those.
+# action but the service-control ones, the token hand-over and the unlock
+# (#222) must be one of those.
 Check (@($types | Where-Object { ([int]$_ -band 0x3f) -notin 51, 19 }).Count -eq 0) "custom actions only set properties or stop with an error ($($ca -join ', '))"
 $uiSearch = MsiQuery $CurrentMsi "SELECT ``Action`` FROM ``InstallUISequence`` WHERE ``Action`` = 'AppSearch'"
 Check ($uiSearch.Count -eq 0) 'the unelevated user-interface sequence does not read the protected settings key'
@@ -220,6 +222,16 @@ Check ($stash.Count -eq 1 -and $stash[0] -eq '"[INSTALLFOLDER]palisade-agent.exe
 # 0x2000 hide target, 0x0800 no impersonation, 0x0400 deferred, 0x40
 # ignore exit code must be clear.
 Check ($stashType.Count -eq 1 -and ([int]$stashType[0] -band 0x2c40) -eq 0x2c00) "the token hand-over is deferred, as SYSTEM, checked, with a hidden target (type $stashType)"
+# The break-glass unlock (#222): the installed agent, deferred, as SYSTEM,
+# with its target hidden. Removal checks the exit code (a refused token
+# blocks it); the upgrade one does not (an older agent may not know the
+# switch, and the service's stop gate is what blocks an upgrade).
+foreach ($u in @(@{ Name = 'UnlockForUninstall'; Switch = '--unlock-uninstall'; Mask = 0x2c00 }, @{ Name = 'UnlockForUpgrade'; Switch = '--unlock-stop'; Mask = 0x2c40 })) {
+  $target = MsiQuery $CurrentMsi "SELECT ``Target`` FROM ``CustomAction`` WHERE ``Action`` = '$($u.Name)'"
+  $type = MsiQuery $CurrentMsi "SELECT ``Type`` FROM ``CustomAction`` WHERE ``Action`` = '$($u.Name)'"
+  Check ($target.Count -eq 1 -and $target[0] -eq "`"[INSTALLFOLDER]palisade-agent.exe`" $($u.Switch)=[UNLOCK_TOKEN]") "$($u.Name) runs the installed agent ($target)"
+  Check ($type.Count -eq 1 -and ([int]$type[0] -band 0x2c40) -eq $u.Mask) "$($u.Name) is deferred, as SYSTEM, with a hidden target (type $type)"
+}
 $binaries = MsiQuery $CurrentMsi 'SELECT `Name` FROM `Binary`'
 Check ($binaries.Count -eq 0) "no binary (custom action code) is embedded ($($binaries -join ', '))"
 
