@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["AUTO_ACTOR","MAX_ACTOR_CHARS","MAX_REASON_CHARS"],"enum":["Action","DismissScope","Mode","ReviewError","Status"],"fn":["act","apply","auto_apply","auto_approve","auto_select","edit","intake","revert"],"mod":["store"],"struct":["Approval","AuditEntry","AutoApply","ChangeRecord","Checked","Intake","Item","Selection"]};

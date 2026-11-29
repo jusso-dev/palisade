@@ -207,7 +207,10 @@ a superuser or <code>BYPASSRLS</code>. New migrations must stay forward-only and
 (expand/contract).</p>
 <p><strong>Tables so far.</strong> <code>tenant</code> (a tree with one <code>root</code>, <code>organisation</code> and <code>template</code> kinds, a
 <code>settings</code> object), <code>computer_group</code> (a tree per tenant), and <code>application</code> with
-<code>application_member</code> (see <a href="#applications">Applications</a>). Each top-level table has <code>created_at</code>, <code>updated_at</code>
+<code>application_member</code> (see <a href="#applications">Applications</a>), <code>readiness_report</code>, and the
+recommendation review tables <code>recommendation_item</code>, <code>recommendation_audit</code> and
+<code>recommendation_change</code>. The audit table is append-only and has its own identity key and
+<code>created_at</code>; every other top-level table has <code>created_at</code>, <code>updated_at</code>
 and <code>revision</code>, maintained by a trigger: inserts start at revision 1 and every update adds 1, so
 a client can use the revision for optimistic concurrency (#185). A row’s <code>id</code> and <code>tenant_id</code>
 never change. The rest of the schema arrives with the issues that use it.</p>
@@ -336,8 +339,8 @@ tenant.</li>
 capture files, catalogue matching (#78) and incremental regrouping.</p>
 <h3 id="rule-recommendations"><a class="doc-anchor" href="#rule-recommendations">§</a>Rule recommendations</h3>
 <p>The <code>recommend</code> module (<a href="https://github.com/jusso-dev/palisade/issues/74">#74</a>) proposes allow
-rules for what legitimately runs. Proposals only: guardrails and applying are below, and the
-review workflow and auto-apply are <a href="https://github.com/jusso-dev/palisade/issues/75">#75</a>.</p>
+rules for what legitimately runs. Proposals only: guardrails, review, applying and auto-apply
+(<a href="https://github.com/jusso-dev/palisade/issues/75">#75</a>) are below.</p>
 <ul>
 <li><strong>Candidates</strong>: executable files seen at least 3 times on at least 2 devices (1 in a
 single-device tenant), or placed by a capture or an administrator. Files the current policy
@@ -394,6 +397,31 @@ next revision with the rules in a tagged “Recommended rules” allowlist, vali
 the normal publish path. A published policy is never edited in place. <code>revert</code> is the forward
 change that removes what an applied change added; reverting the latest change gives back the
 previous document exactly, apart from the revision.</p>
+<p><code>recommend::review</code> is the review workflow. A run’s checked recommendations enter review as
+items (<code>intake</code>): <code>proposed</code>, or <code>held</code> when a guardrail holds them. Recommendations that a
+dismissal hides, or that were already decided, are left out. Reviewers <code>approve</code>, <code>reject</code>, <code>hold</code>,
+<code>dismiss</code> (scope: this recommendation, its cluster, or its files forever) and <code>restore</code>; reject,
+hold, dismiss and revert need a reason. An item with a <code>block</code> result can never be approved. A held
+item needs two approvals by different people. Editing an item clears its approvals. Every action
+returns an attributed history entry carrying the guardrail and replay summary at the time.
+<code>apply</code> puts approved items into one draft, with <code>approved_by</code>, <code>approved_at</code> and a justification
+on each rule; <code>revert</code> undoes a recorded change with a forward draft.</p>
+<p>Auto-apply is <strong>off by default</strong> (<code>Mode::Disabled</code>) and opt-in per group (<code>Mode::AutoApply</code>). It
+picks only items that:</p>
+<ul>
+<li>have no <code>block</code> or <code>hold</code> result (and no <code>warn</code> result, unless allowed);</li>
+<li>use hash or publisher + product + version rules (settings naming any weaker identity are
+refused);</li>
+<li>go to a named destination group (the global group only if allowed);</li>
+<li>were replayed against recorded events;</li>
+<li>fit <code>max_per_run</code> (25) and <code>max_per_day</code> (100).</li>
+</ul>
+<p>Auto-applied rules are tagged <code>created_by: auto</code> and <code>auto-applied</code>. Turning the mode off stops
+the next run, and applied rules stay until they are reverted.</p>
+<p>Review state is kept in <code>ReviewStore</code>, in memory or in Postgres
+(<code>0005_recommendation_review.sql</code>): items, an append-only history and the change records, all
+tenant-scoped with row-level security. A write is refused if the item changed since it was read,
+and a change can be reverted only once.</p>
 <h3 id="allowed-dependencies"><a class="doc-anchor" href="#allowed-dependencies">§</a>Allowed dependencies</h3>
 <p><code>palisade-core</code>, <code>palisade-fileid</code>, <code>palisade-policy</code>, <code>palisade-proto</code>. The rules are enforced by
 <code>cargo xtask check-deps</code>.</p>
