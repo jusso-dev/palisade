@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["Assessment","Denied","LearnAs","Location","NotLearnedReason","TriggerEvent"],"fn":["location"],"struct":["Candidate","CompiledScope","ScopeError","TriggerState"]};

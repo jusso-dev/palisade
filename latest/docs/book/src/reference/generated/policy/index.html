@@ -36,10 +36,10 @@
             const path_to_root = "../../../../../../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../../../../../../searchindex-4a8309e6.js";
+            window.path_to_searchindex_js = "../../../../../../searchindex-263c5490.js";
         </script>
         <!-- Start loading toc.js asap -->
-        <script src="../../../../../../toc-46f65d55.js"></script>
+        <script src="../../../../../../toc-2552358d.js"></script>
     </head>
     <body>
     <div id="mdbook-help-container">
@@ -213,6 +213,8 @@
 <li><a href="directory-group.html"><code>DirectoryGroup</code></a>: A directory group.</li>
 <li><a href="effects.html"><code>Effects</code></a>: The effect flags of one rule. Unset fields take the action's default.</li>
 <li><a href="governance-settings.html"><code>GovernanceSettings</code></a>: The tenant's governance settings (#40). Every field is optional.</li>
+<li><a href="learning-scope.html"><code>LearningScope</code></a>: What a learning window learns from. Every filter is optional, and the filters that are set must all hold. Any one trigger is enough: with any trigger set, learning starts only once one fires, and lasts <code>post_trigger_secs</code>.</li>
+<li><a href="learning-trigger.html"><code>LearningTrigger</code></a>: What starts learning in a window that has triggers.</li>
 <li><a href="library-ref.html"><code>LibraryRef</code></a>: A reference to a library from a match tree or a hierarchy assignment.</li>
 <li><a href="location-profile.html"><code>LocationProfile</code></a>: A named network location, such as <code>corporate</code>: every test must match (#38). The agent evaluates the profiles when the network changes and on every heartbeat, and scopes test the result with <code>location_profile</code>.</li>
 <li><a href="match.html"><code>Match</code></a>: A condition tree (#33).</li>
@@ -226,6 +228,7 @@
 <li><a href="policy-settings.html"><code>PolicySettings</code></a>: Settings that apply to the whole policy. Every field is optional in a document and has the default shown in the schema.</li>
 <li><a href="precedence-options.html"><code>PrecedenceOptions</code></a>: Settings of the precedence models. Each is optional in a document.</li>
 <li><a href="principal-ref.html"><code>PrincipalRef</code></a>: A user or group (#38). Each is an object with one key, the kind.</li>
+<li><a href="process-scope.html"><code>ProcessScope</code></a>: A process whose tree is learned from.</li>
 <li><a href="prompt-settings.html"><code>PromptSettings</code></a>: How the <code>prompt</code> level asks the user.</li>
 <li><a href="ref-list.html"><code>RefList</code></a>: An <code>include</code> and an <code>exclude</code> list. An empty <code>include</code> means every entry; a match in <code>exclude</code> always wins.</li>
 <li><a href="ref-list2.html"><code>RefList2</code></a>: An <code>include</code> and an <code>exclude</code> list. An empty <code>include</code> means every entry; a match in <code>exclude</code> always wins.</li>

@@ -36,10 +36,10 @@
             const path_to_root = "../../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../../searchindex-4a8309e6.js";
+            window.path_to_searchindex_js = "../../searchindex-263c5490.js";
         </script>
         <!-- Start loading toc.js asap -->
-        <script src="../../toc-46f65d55.js"></script>
+        <script src="../../toc-2552358d.js"></script>
     </head>
     <body>
     <div id="mdbook-help-container">
@@ -201,6 +201,7 @@
 <li><code>unknown</code>: stage 6, the unknown-application policy (#39). See <a href="#unknown-applications">Unknown applications</a>.</li>
 <li><code>lifecycle</code>: rule activity windows, exceptions, review campaigns, expiry notices, bulk change sets and per-rule hit counters (#40). See <a href="#rule-lifecycle">Rule lifecycle</a>.</li>
 <li><code>analysis</code>: the policy assistant, <code>analyse(policy, facts, now) -&gt; Vec&lt;Finding&gt;</code>, and the publish gate (#40). See <a href="#policy-assistant">Policy assistant</a>.</li>
+<li><code>learning</code>: scoped learning and location heuristics (#70). <code>mode_options.learning</code> (<code>LearningScope</code>) narrows what a learning window learns from: <code>paths</code>, <code>processes</code> (a process tree, with <code>descendants</code>), <code>users</code> (SIDs), <code>object_types</code> and <code>signed_only</code>, all required, and <code>triggers</code> (<code>process_start</code>, <code>path_write</code>, <code>install_detected</code>), any one of which opens learning for <code>post_trigger_secs</code> on trusted time. <code>CompiledScope::assess</code> sorts each learning candidate into out of scope, learned (<code>path_publisher_or_hash</code> only in admin-only system folders on a fixed volume, else <code>hash_or_publisher</code>) or not learned (<code>denied_location</code> for removable, optical and network volumes, streams, temporary folders, user profiles except per-user program folders, drive roots and <code>extra_denied</code>; <code>unknown_location</code> when a missing fact leaves it open; <code>no_identity</code> when it has neither a SHA-256 nor a verified publisher). A path rule is never learned where a standard user can write, or might (ADR 0018).</li>
 <li><code>mode</code>: enforcement modes (#36). <code>mode::resolve</code> gives the effective mode of one decision from the policy, the object type, the deciding rule and the device state (<code>DeviceState</code>: base mode, connectivity, override session, lockdown); <code>ProtectionStatus</code> reports a device's protection; <code>mode::machine</code> is the state machine of legal mode changes, with time boxes that revert on a monotonic and a wall clock.</li>
 <li><code>library</code>: reusable libraries (#37): rule sets, application definitions, match fragments, and hash, publisher, path, principal, device, network and schedule sets, and message templates. A <code>ref</code> node in a match tree names one by ID and pin (<code>latest</code> or a version). <code>Catalogue</code> checks every library version, resolves references and rejects reference cycles, naming the path. <code>Catalogue::expand</code> replaces each reference with its tree. Libraries are global (read-only to tenants) or one tenant's, have an owner, and can be duplicated into an editable copy that records <code>derived_from</code>.</li>
 <li><code>hierarchy</code>: the scope hierarchy (#37): global, tenant, nested groups (at most 8 deep), devices, dynamic groups and templates, with the built-in <code>unassigned</code>, <code>unmanaged</code> and <code>staging</code> groups. <code>HierarchyDocument::validate</code> checks a snapshot, and <code>ValidatedHierarchy::effective_policy</code> computes one device's effective policy: a pure function of the snapshot, the libraries at their resolved versions and the device's dynamic groups, with per-rule and per-setting provenance and a content hash. <code>place</code> runs the automatic placement rules. See <a href="#hierarchy">Hierarchy</a>.</li>

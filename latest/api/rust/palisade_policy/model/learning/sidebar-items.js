@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["GenerationStyle","LearningTrigger"],"mod":["limits"],"struct":["LearningScope","ProcessScope"]};

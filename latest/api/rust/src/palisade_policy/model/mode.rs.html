@@ -59,69 +59,74 @@
 <a href=#59 id=59 data-nosnippet>59</a>    /// by itself, offline too. Unset means none.
 <a href=#60 id=60 data-nosnippet>60</a>    </span><span class="attr">#[serde(default, skip_serializing_if = <span class="string">"Option::is_none"</span>)]
 <a href=#61 id=61 data-nosnippet>61</a>    </span><span class="kw">pub </span>time_box: <span class="prelude-ty">Option</span>&lt;ModeTimeBox&gt;,
-<a href=#62 id=62 data-nosnippet>62</a>}
-<a href=#63 id=63 data-nosnippet>63</a>
-<a href=#64 id=64 data-nosnippet>64</a><span class="doccomment">/// A time-boxed base mode carried in the policy (#69, `mode_until`).
-<a href=#65 id=65 data-nosnippet>65</a>///
-<a href=#66 id=66 data-nosnippet>66</a>/// While the box is active the device's base mode is [`Self::mode`]
-<a href=#67 id=67 data-nosnippet>67</a>/// instead of the policy's `mode`; when it ends, the device returns to the
-<a href=#68 id=68 data-nosnippet>68</a>/// policy's `mode` with no server involved. Whether it is active is
-<a href=#69 id=69 data-nosnippet>69</a>/// [`crate::mode::time_box`]: only trusted time can start or continue a box,
-<a href=#70 id=70 data-nosnippet>70</a>/// so a clock that cannot be trusted keeps the device in the policy's
-<a href=#71 id=71 data-nosnippet>71</a>/// `mode`, which validation requires to be at least as strict.
-<a href=#72 id=72 data-nosnippet>72</a></span><span class="attr">#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
-<a href=#73 id=73 data-nosnippet>73</a>#[serde(deny_unknown_fields)]
-<a href=#74 id=74 data-nosnippet>74</a></span><span class="kw">pub struct </span>ModeTimeBox {
-<a href=#75 id=75 data-nosnippet>75</a>    <span class="doccomment">/// The mode while the box is active: `learning` or `audit`, and no
-<a href=#76 id=76 data-nosnippet>76</a>    /// stricter than the policy's `mode`.
-<a href=#77 id=77 data-nosnippet>77</a>    </span><span class="kw">pub </span>mode: Mode,
-<a href=#78 id=78 data-nosnippet>78</a>    <span class="doccomment">/// When the box starts.
-<a href=#79 id=79 data-nosnippet>79</a>    </span><span class="kw">pub </span>from: <span class="kw">super</span>::Timestamp,
-<a href=#80 id=80 data-nosnippet>80</a>    <span class="doccomment">/// When it ends: 15 minutes to 90 days after `from`.
-<a href=#81 id=81 data-nosnippet>81</a>    </span><span class="kw">pub </span>until: <span class="kw">super</span>::Timestamp,
-<a href=#82 id=82 data-nosnippet>82</a>    <span class="doccomment">/// Why, for the change history and the device's events. 1 to 1024
-<a href=#83 id=83 data-nosnippet>83</a>    /// characters.
-<a href=#84 id=84 data-nosnippet>84</a>    </span><span class="attr">#[schemars(length(min = <span class="number">1</span>, max = <span class="number">1024</span>))]
-<a href=#85 id=85 data-nosnippet>85</a>    </span><span class="kw">pub </span>reason: String,
-<a href=#86 id=86 data-nosnippet>86</a>    <span class="doccomment">/// A change or ticket reference.
-<a href=#87 id=87 data-nosnippet>87</a>    </span><span class="attr">#[serde(default, skip_serializing_if = <span class="string">"Option::is_none"</span>)]
-<a href=#88 id=88 data-nosnippet>88</a>    #[schemars(length(min = <span class="number">1</span>, max = <span class="number">128</span>))]
-<a href=#89 id=89 data-nosnippet>89</a>    </span><span class="kw">pub </span>ticket: <span class="prelude-ty">Option</span>&lt;String&gt;,
-<a href=#90 id=90 data-nosnippet>90</a>}
-<a href=#91 id=91 data-nosnippet>91</a>
-<a href=#92 id=92 data-nosnippet>92</a><span class="kw">impl </span>ModeTimeBox {
-<a href=#93 id=93 data-nosnippet>93</a>    <span class="doccomment">/// How long the box lasts, in seconds.
-<a href=#94 id=94 data-nosnippet>94</a>    </span><span class="attr">#[must_use]
-<a href=#95 id=95 data-nosnippet>95</a>    </span><span class="kw">pub const fn </span>duration_secs(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; i64 {
-<a href=#96 id=96 data-nosnippet>96</a>        <span class="self">self</span>.until.<span class="number">0</span>.saturating_sub(<span class="self">self</span>.from.<span class="number">0</span>)
-<a href=#97 id=97 data-nosnippet>97</a>    }
-<a href=#98 id=98 data-nosnippet>98</a>}
-<a href=#99 id=99 data-nosnippet>99</a>
-<a href=#100 id=100 data-nosnippet>100</a><span class="kw">impl </span>ModeOptions {
-<a href=#101 id=101 data-nosnippet>101</a>    <span class="doccomment">/// Whether every option has its default.
-<a href=#102 id=102 data-nosnippet>102</a>    </span><span class="attr">#[must_use]
-<a href=#103 id=103 data-nosnippet>103</a>    </span><span class="kw">pub fn </span>is_default(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; bool {
-<a href=#104 id=104 data-nosnippet>104</a>        <span class="self">self </span>== <span class="kw-2">&amp;</span><span class="self">Self</span>::default()
-<a href=#105 id=105 data-nosnippet>105</a>    }
-<a href=#106 id=106 data-nosnippet>106</a>
-<a href=#107 id=107 data-nosnippet>107</a>    <span class="doccomment">/// How long after its last check-in a device counts as disconnected,
-<a href=#108 id=108 data-nosnippet>108</a>    /// in seconds, with the default applied for a check-in interval of
-<a href=#109 id=109 data-nosnippet>109</a>    /// `poll_interval_secs`.
-<a href=#110 id=110 data-nosnippet>110</a>    </span><span class="attr">#[must_use]
-<a href=#111 id=111 data-nosnippet>111</a>    </span><span class="kw">pub fn </span>disconnected_after(<span class="kw-2">&amp;</span><span class="self">self</span>, poll_interval_secs: u32) -&gt; u64 {
-<a href=#112 id=112 data-nosnippet>112</a>        <span class="self">self</span>.disconnected_after_secs.map_or_else(
-<a href=#113 id=113 data-nosnippet>113</a>            || u64::from(poll_interval_secs) * u64::from(DISCONNECTED_AFTER_POLLS),
-<a href=#114 id=114 data-nosnippet>114</a>            u64::from,
-<a href=#115 id=115 data-nosnippet>115</a>        )
-<a href=#116 id=116 data-nosnippet>116</a>    }
-<a href=#117 id=117 data-nosnippet>117</a>}
-<a href=#118 id=118 data-nosnippet>118</a>
-<a href=#119 id=119 data-nosnippet>119</a><span class="doccomment">/// The schema of `mode_by_type` keys: the object type names.
-<a href=#120 id=120 data-nosnippet>120</a></span><span class="kw">fn </span>object_type_keys(schema: <span class="kw-2">&amp;mut </span>schemars::Schema) {
-<a href=#121 id=121 data-nosnippet>121</a>    <span class="kw">let </span>names: Vec&lt;String&gt; = ObjectType::ALL.iter().map(ToString::to_string).collect();
-<a href=#122 id=122 data-nosnippet>122</a>    schema.insert(
-<a href=#123 id=123 data-nosnippet>123</a>        <span class="string">"propertyNames"</span>.to_owned(),
-<a href=#124 id=124 data-nosnippet>124</a>        <span class="macro">serde_json::json!</span>({ <span class="string">"enum"</span>: names }),
-<a href=#125 id=125 data-nosnippet>125</a>    );
-<a href=#126 id=126 data-nosnippet>126</a>}
+<a href=#62 id=62 data-nosnippet>62</a>    <span class="doccomment">/// What learning mode learns from (#70): paths, process trees, users,
+<a href=#63 id=63 data-nosnippet>63</a>    /// object types and triggers. Unset means every learning candidate,
+<a href=#64 id=64 data-nosnippet>64</a>    /// with the built-in location rules ([`crate::learning`]).
+<a href=#65 id=65 data-nosnippet>65</a>    </span><span class="attr">#[serde(default, skip_serializing_if = <span class="string">"Option::is_none"</span>)]
+<a href=#66 id=66 data-nosnippet>66</a>    </span><span class="kw">pub </span>learning: <span class="prelude-ty">Option</span>&lt;<span class="kw">super</span>::LearningScope&gt;,
+<a href=#67 id=67 data-nosnippet>67</a>}
+<a href=#68 id=68 data-nosnippet>68</a>
+<a href=#69 id=69 data-nosnippet>69</a><span class="doccomment">/// A time-boxed base mode carried in the policy (#69, `mode_until`).
+<a href=#70 id=70 data-nosnippet>70</a>///
+<a href=#71 id=71 data-nosnippet>71</a>/// While the box is active the device's base mode is [`Self::mode`]
+<a href=#72 id=72 data-nosnippet>72</a>/// instead of the policy's `mode`; when it ends, the device returns to the
+<a href=#73 id=73 data-nosnippet>73</a>/// policy's `mode` with no server involved. Whether it is active is
+<a href=#74 id=74 data-nosnippet>74</a>/// [`crate::mode::time_box`]: only trusted time can start or continue a box,
+<a href=#75 id=75 data-nosnippet>75</a>/// so a clock that cannot be trusted keeps the device in the policy's
+<a href=#76 id=76 data-nosnippet>76</a>/// `mode`, which validation requires to be at least as strict.
+<a href=#77 id=77 data-nosnippet>77</a></span><span class="attr">#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+<a href=#78 id=78 data-nosnippet>78</a>#[serde(deny_unknown_fields)]
+<a href=#79 id=79 data-nosnippet>79</a></span><span class="kw">pub struct </span>ModeTimeBox {
+<a href=#80 id=80 data-nosnippet>80</a>    <span class="doccomment">/// The mode while the box is active: `learning` or `audit`, and no
+<a href=#81 id=81 data-nosnippet>81</a>    /// stricter than the policy's `mode`.
+<a href=#82 id=82 data-nosnippet>82</a>    </span><span class="kw">pub </span>mode: Mode,
+<a href=#83 id=83 data-nosnippet>83</a>    <span class="doccomment">/// When the box starts.
+<a href=#84 id=84 data-nosnippet>84</a>    </span><span class="kw">pub </span>from: <span class="kw">super</span>::Timestamp,
+<a href=#85 id=85 data-nosnippet>85</a>    <span class="doccomment">/// When it ends: 15 minutes to 90 days after `from`.
+<a href=#86 id=86 data-nosnippet>86</a>    </span><span class="kw">pub </span>until: <span class="kw">super</span>::Timestamp,
+<a href=#87 id=87 data-nosnippet>87</a>    <span class="doccomment">/// Why, for the change history and the device's events. 1 to 1024
+<a href=#88 id=88 data-nosnippet>88</a>    /// characters.
+<a href=#89 id=89 data-nosnippet>89</a>    </span><span class="attr">#[schemars(length(min = <span class="number">1</span>, max = <span class="number">1024</span>))]
+<a href=#90 id=90 data-nosnippet>90</a>    </span><span class="kw">pub </span>reason: String,
+<a href=#91 id=91 data-nosnippet>91</a>    <span class="doccomment">/// A change or ticket reference.
+<a href=#92 id=92 data-nosnippet>92</a>    </span><span class="attr">#[serde(default, skip_serializing_if = <span class="string">"Option::is_none"</span>)]
+<a href=#93 id=93 data-nosnippet>93</a>    #[schemars(length(min = <span class="number">1</span>, max = <span class="number">128</span>))]
+<a href=#94 id=94 data-nosnippet>94</a>    </span><span class="kw">pub </span>ticket: <span class="prelude-ty">Option</span>&lt;String&gt;,
+<a href=#95 id=95 data-nosnippet>95</a>}
+<a href=#96 id=96 data-nosnippet>96</a>
+<a href=#97 id=97 data-nosnippet>97</a><span class="kw">impl </span>ModeTimeBox {
+<a href=#98 id=98 data-nosnippet>98</a>    <span class="doccomment">/// How long the box lasts, in seconds.
+<a href=#99 id=99 data-nosnippet>99</a>    </span><span class="attr">#[must_use]
+<a href=#100 id=100 data-nosnippet>100</a>    </span><span class="kw">pub const fn </span>duration_secs(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; i64 {
+<a href=#101 id=101 data-nosnippet>101</a>        <span class="self">self</span>.until.<span class="number">0</span>.saturating_sub(<span class="self">self</span>.from.<span class="number">0</span>)
+<a href=#102 id=102 data-nosnippet>102</a>    }
+<a href=#103 id=103 data-nosnippet>103</a>}
+<a href=#104 id=104 data-nosnippet>104</a>
+<a href=#105 id=105 data-nosnippet>105</a><span class="kw">impl </span>ModeOptions {
+<a href=#106 id=106 data-nosnippet>106</a>    <span class="doccomment">/// Whether every option has its default.
+<a href=#107 id=107 data-nosnippet>107</a>    </span><span class="attr">#[must_use]
+<a href=#108 id=108 data-nosnippet>108</a>    </span><span class="kw">pub fn </span>is_default(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; bool {
+<a href=#109 id=109 data-nosnippet>109</a>        <span class="self">self </span>== <span class="kw-2">&amp;</span><span class="self">Self</span>::default()
+<a href=#110 id=110 data-nosnippet>110</a>    }
+<a href=#111 id=111 data-nosnippet>111</a>
+<a href=#112 id=112 data-nosnippet>112</a>    <span class="doccomment">/// How long after its last check-in a device counts as disconnected,
+<a href=#113 id=113 data-nosnippet>113</a>    /// in seconds, with the default applied for a check-in interval of
+<a href=#114 id=114 data-nosnippet>114</a>    /// `poll_interval_secs`.
+<a href=#115 id=115 data-nosnippet>115</a>    </span><span class="attr">#[must_use]
+<a href=#116 id=116 data-nosnippet>116</a>    </span><span class="kw">pub fn </span>disconnected_after(<span class="kw-2">&amp;</span><span class="self">self</span>, poll_interval_secs: u32) -&gt; u64 {
+<a href=#117 id=117 data-nosnippet>117</a>        <span class="self">self</span>.disconnected_after_secs.map_or_else(
+<a href=#118 id=118 data-nosnippet>118</a>            || u64::from(poll_interval_secs) * u64::from(DISCONNECTED_AFTER_POLLS),
+<a href=#119 id=119 data-nosnippet>119</a>            u64::from,
+<a href=#120 id=120 data-nosnippet>120</a>        )
+<a href=#121 id=121 data-nosnippet>121</a>    }
+<a href=#122 id=122 data-nosnippet>122</a>}
+<a href=#123 id=123 data-nosnippet>123</a>
+<a href=#124 id=124 data-nosnippet>124</a><span class="doccomment">/// The schema of `mode_by_type` keys: the object type names.
+<a href=#125 id=125 data-nosnippet>125</a></span><span class="kw">fn </span>object_type_keys(schema: <span class="kw-2">&amp;mut </span>schemars::Schema) {
+<a href=#126 id=126 data-nosnippet>126</a>    <span class="kw">let </span>names: Vec&lt;String&gt; = ObjectType::ALL.iter().map(ToString::to_string).collect();
+<a href=#127 id=127 data-nosnippet>127</a>    schema.insert(
+<a href=#128 id=128 data-nosnippet>128</a>        <span class="string">"propertyNames"</span>.to_owned(),
+<a href=#129 id=129 data-nosnippet>129</a>        <span class="macro">serde_json::json!</span>({ <span class="string">"enum"</span>: names }),
+<a href=#130 id=130 data-nosnippet>130</a>    );
+<a href=#131 id=131 data-nosnippet>131</a>}
 </code></pre></div></section></main></body></html>
