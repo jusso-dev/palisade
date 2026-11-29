@@ -34,6 +34,7 @@ mod testdata;
 mod threat_coverage;
 mod tools;
 mod unsafe_code;
+mod vm;
 mod workflows;
 
 use std::{
@@ -100,6 +101,7 @@ fn main() -> ExitCode {
         C::Fixtures => fixtures().map_or_else(fail("fixtures"), |_| ExitCode::SUCCESS),
         C::Golden { update } => golden(update),
         C::Fuzz(args) => run_fuzz(&args.to_words()),
+        C::Vm(command) => run_vm(command),
         C::E2e => match e2e::run(&workspace_root()) {
             Ok(summary) => {
                 println!("{summary}");
@@ -375,6 +377,59 @@ fn run_sign(args: Result<release::sign::Args, String>) -> ExitCode {
             println!("::error title=sign::{}", fuzz::escape_data(&error));
             eprintln!("sign: error: {error}");
             ExitCode::FAILURE
+        }
+    }
+}
+
+/// `cargo xtask vm`: see `src/vm/mod.rs`.
+fn run_vm(command: cli::VmCommand) -> ExitCode {
+    match command {
+        cli::VmCommand::Scenarios => {
+            print!("{}", vm::list());
+            ExitCode::SUCCESS
+        }
+        cli::VmCommand::Hosted {
+            current,
+            next,
+            out,
+            scenario,
+            corpus_command,
+            disposable,
+        } => {
+            let opts = vm::hosted::Options {
+                current,
+                next,
+                out,
+                scenarios: scenario,
+                corpus_command,
+                disposable,
+            };
+            match vm::hosted::run_hosted(&workspace_root(), &opts) {
+                Ok(results) => {
+                    let suite = opts.out.join("summary.md");
+                    if let Ok(md) = std::fs::read_to_string(&suite) {
+                        let _ = write_step_summary(&md);
+                    }
+                    let failed = results
+                        .iter()
+                        .filter(|r| matches!(r.outcome, vm::Outcome::Failed(_)))
+                        .count();
+                    if failed == 0 {
+                        ExitCode::SUCCESS
+                    } else {
+                        eprintln!(
+                            "vm: {failed} scenario(s) failed; logs in {}",
+                            opts.out.display()
+                        );
+                        ExitCode::FAILURE
+                    }
+                }
+                Err(error) => {
+                    println!("::error title=vm::{}", fuzz::escape_data(&error));
+                    eprintln!("vm: error: {error}");
+                    ExitCode::FAILURE
+                }
+            }
         }
     }
 }

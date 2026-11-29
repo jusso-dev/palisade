@@ -333,7 +333,8 @@ enrolment and the event pipeline.
 | Package install, upgrade, repair, removal, service, ACLs, token hand-over | CI `package` job, Windows x64 (`windows-latest`, a Server edition with a desktop) and Windows 11 ARM64 (`windows-11-arm`), natively |
 | Notifier autostart left out on Server Core | Package table check in `xtask` tests; the smoke test follows the runner's installation type, which on the hosted runners is never Server Core |
 | Profile detection, device class, seal and clone states | Unit tests on the mock registry, on every OS |
-| Server Core, domain controller, session host, multi-session client, sysprep and clones on real machines | Not yet: the VM harness (#26). Until then they are verified only by the unit tests above |
+| Install, enrolment with a server, check-in, upgrade keeping the identity, service and program-folder protection, removal | CI `package` job, after the smoke test: `cargo xtask vm hosted` ([testing.md](testing.md#windows-integration-harness)) |
+| Server Core, domain controller, session host, multi-session client, sysprep and clones on real machines | Not yet: listed as local-only scenarios of the VM harness (#26). Until then they are verified only by the unit tests above |
 
 ## Tests in CI
 

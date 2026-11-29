@@ -155,6 +155,79 @@ and control panel item enforcement (#98, M2).
 `clippy.toml` allows `unwrap` and `expect` inside `#[test]` functions. Helpers outside them need
 `#![allow(clippy::unwrap_used)]` at the top of the test file, with a comment that says why.
 
+## Windows integration harness
+
+`cargo xtask vm` is the Windows integration test harness (#26). This first part runs on what
+GitHub-hosted Windows runners offer. They are disposable VMs themselves, so the harness installs
+Palisade straight onto the runner with no nested hypervisor. The CI `package` job runs it on
+`windows-latest` (x64) and `windows-11-arm` (ARM64), after the package smoke test.
+
+```sh
+cargo xtask vm scenarios          # every scenario, and which need a real VM
+cargo xtask vm hosted --current target/dist/current --next target/dist/next --disposable
+```
+
+`vm hosted` installs a service and changes HKLM, so it refuses to run unless it is given
+`--disposable` or `CI=true` is set. Only run it on a throwaway machine. It builds and starts
+`palisade-server dev-server` on free loopback ports, then runs these scenarios in order:
+
+| Scenario | Checks |
+|---|---|
+| `install` | The package installs silently (`NO_TRAY=1 MODE=audit`), and the service is running |
+| `enrol` | Pointed at the dev server, the service enrols: the server logs `enrol.succeeded`, and `%ProgramData%\Palisade\data\identity.bin` exists |
+| `check-in` | The server logs an `agent.checkin` from the service |
+| `policy-delivery` | Skipped for now: the dev server cannot publish a bundle from outside its process yet |
+| `upgrade` | The `--bump-patch` package upgrades it; the service runs and `pal --version` is the new version |
+| `check-in-after-upgrade` | The upgraded service checks in again without enrolling again, so its identity was kept |
+| `uninstall-protection` | No allow entry gives standard users (`BU`, `IU`, `AU`, `WD`) the right to start, stop, pause, reconfigure, delete, re-ACL or take ownership of the service, and they cannot write to the program folder |
+| `corpus-check` | The OS-file corpus hook for #331 (below); skipped without `--corpus-command` |
+| `uninstall` | The package is removed, along with the service and the program files. It always runs once `install` was attempted, so a failure never leaves the runner dirty |
+
+A scenario whose prerequisite did not pass is skipped with that reason; it is never run on a
+broken machine. The service reads its server settings from its environment until the installer
+writes them to the agent configuration (#57). The harness sets them in the service's
+`Environment` registry value, which only SYSTEM and Administrators can read. It passes them to
+PowerShell through the environment, never on a command line, and removes them before
+uninstalling.
+
+The results go to `--out` (default `target/vm-results/hosted`):
+
+- `junit.xml`, with one test case per scenario, a skip reason for every skipped one, and a
+  failure message for every failed one;
+- `summary.md`, which is also added to the job summary;
+- `logs/`: the installer logs, the agent's own logs, the dev server's log and events, the System
+  and Application event logs (`.evtx`), and the service's configuration and security
+  descriptor. The registration code is redacted from every text file collected.
+
+No artefact action is on the CI allowlist ([ci.md](ci.md#runner-and-action-policy)), so CI shows
+the report in the job summary (`cargo xtask test-summary`) rather than uploading the logs. Run it
+on a disposable VM to keep them.
+
+### Corpus hook (#331)
+
+`--corpus-command <powershell>` runs that command after the upgrade, on the runner, as
+`corpus-check`. It gets two environment variables: `PALISADE_PAL`, the installed `pal.exe`, and
+`PALISADE_CORPUS_OUT`, a folder inside `--out` for its output. A non-zero exit fails the
+scenario. `cargo xtask gen-fileid-fixtures` (#331) plugs in here to read the OS's own values for
+the corpus with the OS tooling, and with osquery as a test-only cross-check.
+
+### What still needs real VMs
+
+These scenarios are listed and always skipped on hosted runners, with the reason. They need the
+hypervisor back ends, image builds and scenario DSL that the rest of #26 describes:
+
+| Scenario | Why not on a hosted runner |
+|---|---|
+| `reboot-persistence` | A reboot ends the job |
+| `server-core` | Hosted images are Desktop Experience |
+| `domain-controller` | Needs a domain controller VM |
+| `rds-session-host` | Needs a multi-session host with several users |
+| `sysprep-clone` | Needs sysprep and a second VM |
+| `driver-test-signing` | Needs test signing on, Secure Boot off and a reboot (#8) |
+
+The E8 file-type by location matrix, run-as-user execution checks, ETW traces and the
+`VmBackend` trait are also still to come in #26.
+
 ## Property tests
 
 Property tests use [`proptest`](https://docs.rs/proptest). Use them for invariants that must hold

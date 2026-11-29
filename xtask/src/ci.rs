@@ -546,6 +546,8 @@ mod tests {
             || command.starts_with("exit ")
             // The package smoke test installs a service; CI runners only.
             || command.starts_with("./packaging/wix/smoke-test.ps1 ")
+            // The VM harness installs a service too (#26); CI runners only.
+            || command.starts_with("cargo xtask vm hosted ")
             // The main-only snapshot publishing jobs.
             || command.starts_with(".github/scripts/main-snapshot.sh ")
             || command == "cargo xtask dist --msi --sign none --out target/dist/snapshot"

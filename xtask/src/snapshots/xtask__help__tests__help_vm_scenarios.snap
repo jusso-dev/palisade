@@ -1,0 +1,11 @@
+---
+source: xtask/src/help.rs
+expression: help_for(&path)
+---
+List the scenarios, and which need a real VM
+
+Usage: cargo xtask vm scenarios
+
+Options:
+  -h, --help
+          Print help

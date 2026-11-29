@@ -335,7 +335,8 @@ to ship: tags are public.
 2. On a Windows machine, check a package: `Get-AuthenticodeSignature Palisade-0.2.0-x64.msi`.
    It should be valid and timestamped.
 3. Install it on a test machine or VM, silently, and check the service runs
-   ([packaging.md](packaging.md#properties)). The VM harness automates this (#26).
+   ([packaging.md](packaging.md#properties)). `cargo xtask vm hosted --disposable` automates
+   this on a throwaway machine ([testing.md](testing.md#windows-integration-harness)).
 4. Check the release is marked as a pre-release exactly when its version has `-alpha`, `-beta`
    or `-rc`.
 

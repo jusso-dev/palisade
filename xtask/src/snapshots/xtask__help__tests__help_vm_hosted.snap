@@ -1,0 +1,31 @@
+---
+source: xtask/src/help.rs
+expression: help_for(&path)
+---
+Run the scenarios on this machine, a disposable hosted Windows runner: install the package, enrol with a dev server, check in, upgrade, check protection and uninstall
+
+Usage: cargo xtask vm hosted [OPTIONS] --current <dir> --next <dir>
+
+Options:
+      --current <dir>
+          The `dist --msi` output with the package to install
+
+      --next <dir>
+          The `dist --msi --bump-patch` output with the package to upgrade to
+
+      --out <dir>
+          Where to write junit.xml, summary.md and the collected logs
+          
+          [default: target/vm-results/hosted]
+
+      --scenario <name>
+          Only this scenario and what it needs (repeatable)
+
+      --corpus-command <command>
+          A PowerShell command for the corpus-check scenario (#331); it gets PALISADE_PAL and PALISADE_CORPUS_OUT
+
+      --disposable
+          Confirm this machine is disposable (implied when CI=true)
+
+  -h, --help
+          Print help
