@@ -22,6 +22,7 @@ palisade-server migrate status  --config <PATH> # applied vs embedded migrations
 palisade-server migrate verify  --config <PATH> # checksums and row-level security checks
 palisade-server version
 palisade-server dev-server <DIR> [--admin-port 8443] [--agent-port 8444]   # development only
+palisade-server dev-unlock <DIR> --device <ID> --op stop[,uninstall]      # development only
 ```
 
 `--config` can also come from `PALISADE_CONFIG`. Exit codes: `0` success (including a
@@ -381,3 +382,5 @@ Devices enrol and check in through the routes in `src/enrol` ([#223](https://git
 State is behind the `EnrolStore` trait. Today the only store is `MemoryStore`, which keeps everything in memory. The Postgres tables (`registration_code`, `device`, `device_certificate` with RLS) are still to come under [#127](https://github.com/jusso-dev/palisade/issues/127), as is loading a production issuing CA from the ceremony (#15, #224). So `serve` does not mount these routes yet.
 
 `dev-server` is the development path for the fake agent ([#334](https://github.com/jusso-dev/palisade/issues/334)). It generates a throwaway CA, writes the TLS files and a `server.toml` into `<DIR>`, and serves enrolment, check-in and event upload on loopback. It prints a registration code and the CA pin (`sha256/<hex>` of the root key) to give the agent. The root certificate is written to `<DIR>/root.crt`. Uploaded events are kept in memory and appended to `<DIR>/events.jsonl`, one canonical event per line. `cargo xtask e2e` runs it with the fake agent ([docs/dev/unix.md](../../docs/dev/unix.md#the-fake-agent-and-a-development-server)). Its admin listener also has unauthenticated, loopback-only development routes for the file repository: `POST /dev/v1/devices/{device}/commands` queues a command (for example `{"type":"upload_file","id":"<uuidv7>","sha256":"<hex>","reason":"triage","max_size":1048576,"requested_by":"me"}`), and `GET /dev/v1/repo/identities/{sha256}` and `GET /dev/v1/repo/files/{sha256}` return what arrived. The real admin API, with access control and audit, is #229.
+
+The development trust set also lists an `unlock-token` key, written to `<DIR>/unlock-token.key` (mode 0600 on Unix). `dev-unlock <DIR> --device <ID> --op stop,uninstall` prints a single-use break-glass unlock token ([#222](https://github.com/jusso-dev/palisade/issues/222)) for that enrolled device, valid for an hour, which the agent accepts as `UNLOCK_TOKEN=` or `--unlock-stop=`. `cargo xtask vm hosted` uses it to stop and remove an enrolled agent. Production servers have no unlock key and no such command; issuance through the admin API is later work.

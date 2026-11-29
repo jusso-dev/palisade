@@ -65,6 +65,19 @@ enum Command {
         #[arg(long, default_value_t = 8444)]
         agent_port: u16,
     },
+    /// Development only: print a single-use break-glass unlock token (#222)
+    /// for DEVICE, valid for an hour, signed with the unlock key a
+    /// `dev-server` wrote to DIR. Its trust set lists that key.
+    DevUnlock {
+        /// The `dev-server` directory.
+        dir: PathBuf,
+        /// The enrolled device's ID.
+        #[arg(long)]
+        device: String,
+        /// What the token allows: `stop`, `uninstall`, ... (comma-separated).
+        #[arg(long, value_delimiter = ',', required = true)]
+        op: Vec<String>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, Subcommand)]
@@ -96,6 +109,42 @@ pub fn run() -> ExitCode {
             admin_port,
             agent_port,
         } => dev_server(&dir, admin_port, agent_port),
+        Command::DevUnlock { dir, device, op } => dev_unlock(&dir, &device, &op),
+    }
+}
+
+fn dev_unlock(dir: &Path, device: &str, ops: &[String]) -> ExitCode {
+    use palisade_proto::events::{HostId, Uuid7};
+    use palisade_proto::pki::Clock as _;
+    use palisade_proto::pki::unlock::{Operation, Operations};
+    let Ok(device) = device.parse::<Uuid7>() else {
+        eprintln!("error: --device must be a device ID (a UUIDv7)");
+        return ExitCode::FAILURE;
+    };
+    let mut parsed = Vec::new();
+    for name in ops {
+        match Operation::ALL.iter().find(|o| o.label() == name.trim()) {
+            Some(op) => parsed.push(*op),
+            None => {
+                eprintln!("error: no operation `{name}`");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+    let Some(ops) = Operations::new(&parsed) else {
+        eprintln!("error: give at least one --op");
+        return ExitCode::FAILURE;
+    };
+    let now = palisade_proto::pki::SystemClock.now();
+    match crate::enrol::dev::issue_unlock(dir, HostId(device), ops, now) {
+        Ok(token) => {
+            println!("{token}");
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("error: {e}");
+            ExitCode::FAILURE
+        }
     }
 }
 

@@ -179,6 +179,10 @@ fn msiexec(logs: &Path, name: &str, args: &[&str]) -> Result<i32, String> {
 /// The development server, killed when dropped.
 struct DevServer {
     child: Child,
+    /// The `palisade-server` executable, for `dev-unlock`.
+    exe: PathBuf,
+    /// The `dev-server` directory, which holds its unlock key.
+    dir: PathBuf,
     admin_port: u16,
     pin: String,
     code: String,
@@ -257,12 +261,14 @@ fn start_server(root: &Path, work: &Path) -> Result<DevServer, String> {
             let _ = child.kill();
             return Err(format!(
                 "the dev server did not print its registration code and CA pin; its log ends:\n{}",
-                log_tail(&log, "", REPORT_LINES)
+                log_tail(&log, &[], REPORT_LINES)
             ));
         }
     };
     let mut server = DevServer {
         child,
+        exe,
+        dir: work.join("server"),
         admin_port: admin,
         pin: banner.pin,
         code: banner.code,
@@ -282,7 +288,11 @@ fn start_server(root: &Path, work: &Path) -> Result<DevServer, String> {
     if let Some(status) = exited {
         return Err(format!(
             "the dev server exited ({status}); its log ends:\n{}",
-            log_tail(&server.log, &server.code, REPORT_LINES)
+            log_tail(
+                &server.log,
+                std::slice::from_ref(&server.code),
+                REPORT_LINES
+            )
         ));
     }
     if !up {
@@ -290,7 +300,11 @@ fn start_server(root: &Path, work: &Path) -> Result<DevServer, String> {
         return Err(format!(
             "the dev server did not start both listeners in {} s; its log ends:\n{}",
             LISTEN_TIMEOUT.as_secs(),
-            log_tail(&server.log, &server.code, REPORT_LINES)
+            log_tail(
+                &server.log,
+                std::slice::from_ref(&server.code),
+                REPORT_LINES
+            )
         ));
     }
     Ok(server)
@@ -302,9 +316,9 @@ fn server_log(server: &DevServer) -> Option<String> {
 
 /// The last `lines` non-empty lines of the file at `path`, redacted, or a
 /// note that it cannot be read.
-fn log_tail(path: &Path, code: &str, lines: usize) -> String {
+fn log_tail(path: &Path, secrets: &[String], lines: usize) -> String {
     match std::fs::read(path) {
-        Ok(bytes) => super::redact(&super::tail(&decode(&bytes), lines).join("\n"), code),
+        Ok(bytes) => super::redact_all(&super::tail(&decode(&bytes), lines).join("\n"), secrets),
         Err(e) => format!("({}: {e})", path.display()),
     }
 }
@@ -339,8 +353,11 @@ fn set_service_env(values: Option<&[(&str, String)]>) -> (bool, String) {
 }
 
 /// Writes the service's environment and restarts it, in
-/// [`super::ENROL_STEPS`] order, up to (not including) the waits.
-fn point_service_at(server: &DevServer) -> Result<(), String> {
+/// [`super::ENROL_STEPS`] order, up to (not including) the waits. A service
+/// that started enrolled refuses `STOP` (#220), so for one, `unlock` is a
+/// `stop` token redeemed just before the restart, as an administrator
+/// would.
+fn point_service_at(server: &DevServer, unlock: Option<&str>) -> Result<(), String> {
     let env = super::service_env(server.admin_port, &server.pin, &server.code);
     for step in super::ENROL_STEPS {
         match step {
@@ -353,22 +370,90 @@ fn point_service_at(server: &DevServer) -> Result<(), String> {
                     ));
                 }
             }
-            EnrolStep::RestartService => restart_service()?,
+            EnrolStep::RestartService => {
+                if let Some(token) = unlock {
+                    unlock_stop(token)?;
+                }
+                restart_service()?;
+            }
             EnrolStep::WaitForEnrolment | EnrolStep::WaitForIdentity => break,
         }
     }
     Ok(())
 }
 
+/// Stops and starts the service with `sc.exe`. Not `Restart-Service`: it
+/// enumerates dependent services first, a right the agent's hardened
+/// service DACL does not give Administrators (#220), so it failed with
+/// "Cannot access dependent services".
 fn restart_service() -> Result<(), String> {
-    let (ok, out) = powershell(&format!(
-        "Restart-Service -Name {SERVICE} -Force -ErrorAction Stop; (Get-Service {SERVICE}).WaitForStatus('Running', '00:01:00')"
-    ));
+    // 1062: the service was not running.
+    let (ok, out) = run("sc.exe", &["stop", SERVICE]);
+    if !ok && !out.contains("1062") {
+        return Err(format!("sc stop failed: {}", out.trim()));
+    }
+    if !wait_for(Duration::from_secs(60), || {
+        service_state().as_deref() == Some("Stopped")
+    }) {
+        return Err(format!(
+            "the service did not stop; it is {:?}",
+            service_state()
+        ));
+    }
+    let (ok, out) = run("sc.exe", &["start", SERVICE]);
+    if !ok {
+        return Err(format!("sc start failed: {}", out.trim()));
+    }
+    if !wait_for(Duration::from_secs(60), || {
+        service_state().as_deref() == Some("Running")
+    }) {
+        return Err(format!(
+            "the service did not start again; it is {:?}",
+            service_state()
+        ));
+    }
+    Ok(())
+}
+
+/// Redeems a `stop` token with the installed agent, which then lets the
+/// running service be stopped once. The output never holds the token.
+fn unlock_stop(token: &str) -> Result<(), String> {
+    let agent = installed_pal().with_file_name("palisade-agent.exe");
+    let (ok, out) = run(
+        &agent.display().to_string(),
+        &[&format!("--unlock-stop={token}")],
+    );
     if ok {
         Ok(())
     } else {
-        Err(format!("cannot restart the service: {}", out.trim()))
+        Err(format!(
+            "palisade-agent --unlock-stop failed: {}",
+            out.trim()
+        ))
     }
+}
+
+/// A single-use unlock token from the dev server for the enrolled device,
+/// allowing `op` (`stop`, `uninstall`), or `None` if nothing enrolled.
+fn issue_unlock(server: &DevServer, op: &str) -> Result<Option<String>, String> {
+    let Some(device) = server_log(server).and_then(|l| super::enrolled_device_id(&l)) else {
+        return Ok(None);
+    };
+    let out = Command::new(&server.exe)
+        .arg("dev-unlock")
+        .arg(&server.dir)
+        .args(["--device", &device, "--op", op])
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("cannot run palisade-server dev-unlock: {e}"))?;
+    let token = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    if !out.status.success() || token.is_empty() {
+        return Err(format!(
+            "palisade-server dev-unlock failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    Ok(Some(token))
 }
 
 fn server_events(server: &DevServer, event: &str) -> usize {
@@ -399,9 +484,29 @@ struct Run<'a> {
     /// The dev server's `agent.checkin` count once the upgrade's installer
     /// returned.
     checkins_after_upgrade: usize,
+    /// Every unlock token issued, redacted like the registration code.
+    tokens: Vec<String>,
 }
 
 impl Run<'_> {
+    /// What collected text must never show: the registration code and
+    /// every unlock token.
+    fn secrets(&self) -> Vec<String> {
+        let mut all = vec![self.server.code.clone()];
+        all.extend(self.tokens.iter().cloned());
+        all
+    }
+
+    /// An unlock token for `op` (see [`issue_unlock`]), remembered for
+    /// redaction.
+    fn unlock_token(&mut self, op: &str) -> Result<Option<String>, String> {
+        let token = issue_unlock(&self.server, op)?;
+        if let Some(t) = &token {
+            self.tokens.push(t.clone());
+        }
+        Ok(token)
+    }
+
     fn scenario(&mut self, name: &str) -> Result<(), String> {
         match name {
             "install" => {
@@ -422,7 +527,8 @@ impl Run<'_> {
                 Ok(())
             }
             "enrol" => {
-                point_service_at(&self.server)?;
+                // Not enrolled yet, so nothing is protected: no token.
+                point_service_at(&self.server, None)?;
                 if !wait_for(ENROL_TIMEOUT, || {
                     server_events(&self.server, "enrol.succeeded") > 0
                 }) {
@@ -462,8 +568,10 @@ impl Run<'_> {
                 let before = self.checkins_after_upgrade;
                 // The major upgrade deleted and recreated the service, and
                 // its `Environment` value with it: without the server URL
-                // the upgraded service would leave comms off.
-                point_service_at(&self.server)?;
+                // the upgraded service would leave comms off. It started
+                // enrolled, so it refuses `STOP` without a token (#220).
+                let token = self.unlock_token("stop")?;
+                point_service_at(&self.server, token.as_deref())?;
                 if !wait_for(CHECKIN_TIMEOUT, || {
                     server_events(&self.server, "agent.checkin") > before
                 }) {
@@ -502,6 +610,30 @@ impl Run<'_> {
                     Err(problems.join("; "))
                 }
             }
+            "uninstall-needs-token" => {
+                // No token: the installer's unlock step must refuse, and
+                // the removal roll back with the service still running.
+                let msi = self.next.display().to_string();
+                let code = msiexec(&self.logs, "uninstall-no-token", &["/x", &msi])?;
+                if code == 0 {
+                    return Err(
+                        "msiexec /x without an unlock token succeeded on an enrolled device".into(),
+                    );
+                }
+                if service_state().as_deref() != Some("Running") {
+                    return Err(format!(
+                        "after the refused removal (exit {code}) the service is {:?}",
+                        service_state()
+                    ));
+                }
+                if !installed_pal().exists() {
+                    return Err(format!(
+                        "after the refused removal (exit {code}) {} is gone",
+                        installed_pal().display()
+                    ));
+                }
+                Ok(())
+            }
             "corpus-check" => {
                 let Some(command) = &self.opts.corpus_command else {
                     return Err(
@@ -531,14 +663,27 @@ impl Run<'_> {
             }
             "uninstall" => {
                 let _ = set_service_env(None);
-                let msi = self.next.display().to_string();
-                let code = msiexec(&self.logs, "uninstall", &["/x", &msi])?;
+                // An enrolled device needs a break-glass token to be
+                // removed (#222). The installer reads it from its hidden
+                // UNLOCK_TOKEN property.
+                let token = self.unlock_token("uninstall")?;
+                let property = token.map(|t| format!("UNLOCK_TOKEN={t}"));
+                let with_token = |msi: String| {
+                    let mut args = vec!["/x".to_owned(), msi];
+                    args.extend(property.clone());
+                    args
+                };
+                let args = with_token(self.next.display().to_string());
+                let args: Vec<&str> = args.iter().map(String::as_str).collect();
+                let code = msiexec(&self.logs, "uninstall", &args)?;
                 let current = if code == super::MSI_UNKNOWN_PRODUCT {
                     // The upgrade did not happen: remove the current package.
                     // Neither being installed (an install that rolled back)
-                    // is fine if nothing is left behind, checked below.
-                    let msi = self.current.display().to_string();
-                    Some(msiexec(&self.logs, "uninstall-current", &["/x", &msi])?)
+                    // is fine if nothing is left behind, checked below. The
+                    // token was not used: nothing was installed to use it.
+                    let args = with_token(self.current.display().to_string());
+                    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+                    Some(msiexec(&self.logs, "uninstall-current", &args)?)
                 } else {
                     None
                 };
@@ -557,10 +702,10 @@ impl Run<'_> {
 
     /// Copies what a failed run needs into `logs`, redacting the code.
     fn collect(&self) {
-        let code = self.server.code.clone();
+        let secrets = self.secrets();
         let copy_text = |from: &Path, name: &str| {
             if let Ok(text) = std::fs::read_to_string(from) {
-                let _ = std::fs::write(self.logs.join(name), super::redact(&text, &code));
+                let _ = std::fs::write(self.logs.join(name), super::redact_all(&text, &secrets));
             }
         };
         copy_text(&self.server.log, "server.log");
@@ -581,7 +726,7 @@ impl Run<'_> {
                 {
                     // Verbose installer logs are UTF-16; read either.
                     let text = decode(&bytes);
-                    let _ = std::fs::write(&p, super::redact(&text, &code));
+                    let _ = std::fs::write(&p, super::redact_all(&text, &secrets));
                 }
             }
         }
@@ -598,9 +743,9 @@ impl Run<'_> {
             let text = recent_events(channel);
             let _ = std::fs::write(
                 self.logs.join(format!("{name}-palisade.txt")),
-                super::redact(
+                super::redact_all(
                     &super::events_mentioning(&text, "palisade").join("\n\n"),
-                    &code,
+                    &secrets,
                 ),
             );
         }
@@ -622,7 +767,15 @@ impl Run<'_> {
         match step {
             UpgradeStep::RunInstaller => {
                 let msi = self.next.display().to_string();
-                let code = msiexec(&self.logs, "upgrade", &["/i", &msi])?;
+                // A service that started enrolled refuses `STOP`; the
+                // installer redeems UNLOCK_TOKEN before stopping it. One
+                // that started before enrolment ignores the token.
+                let property = self
+                    .unlock_token("stop")?
+                    .map(|t| format!("UNLOCK_TOKEN={t}"));
+                let mut args = vec!["/i", msi.as_str()];
+                args.extend(property.as_deref());
+                let code = msiexec(&self.logs, "upgrade", &args)?;
                 if code != 0 {
                     return Err(format!("msiexec upgrade exited {code}"));
                 }
@@ -671,7 +824,7 @@ impl Run<'_> {
     fn with_agent_log(&self, why: &str) -> String {
         format!(
             "{why}; the agent's log ends:\n{}",
-            log_tail(&agent_log(), &self.server.code, MESSAGE_LINES)
+            log_tail(&agent_log(), &self.secrets(), MESSAGE_LINES)
         )
     }
 
@@ -679,19 +832,19 @@ impl Run<'_> {
     /// action is allowed in CI, so this is the only way it leaves the
     /// runner. Everything is redacted.
     fn report(&self) {
-        let code = &self.server.code;
+        let secrets = &self.secrets();
         let section = |title: &str, body: &str| {
             println!("::group::vm: {title}");
-            println!("{}", super::redact(body, code));
+            println!("{}", super::redact_all(body, secrets));
             println!("::endgroup::");
         };
         section(
             "the agent's log (last lines)",
-            &log_tail(&agent_log(), code, REPORT_LINES),
+            &log_tail(&agent_log(), secrets, REPORT_LINES),
         );
         section(
             "the dev server's log (last lines)",
-            &log_tail(&self.server.log, code, REPORT_LINES),
+            &log_tail(&self.server.log, secrets, REPORT_LINES),
         );
         for channel in ["System", "Application"] {
             let text = std::fs::read_to_string(self.logs.join(format!("{channel}-palisade.txt")))
@@ -783,6 +936,7 @@ pub fn run_hosted(root: &Path, opts: &Options) -> Result<Vec<ScenarioResult>, St
             logs,
             server,
             checkins_after_upgrade: 0,
+            tokens: Vec::new(),
         };
         for scenario in &plan {
             results.push(run_one(&mut state, scenario, &results));
@@ -856,7 +1010,7 @@ fn run_one(state: &mut Run<'_>, scenario: &Scenario, results: &[ScenarioResult])
         Ok(()) => Outcome::Passed,
         Err(why) => match why.strip_prefix("skip: ") {
             Some(reason) => Outcome::Skipped(reason.to_owned()),
-            None => Outcome::Failed(super::redact(&why, &state.server.code)),
+            None => Outcome::Failed(super::redact_all(&why, &state.secrets())),
         },
     };
     ScenarioResult {

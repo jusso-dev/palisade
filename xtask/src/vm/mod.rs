@@ -109,6 +109,11 @@ pub const SCENARIOS: &[Scenario] = &[
         &["install"],
     ),
     scenario(
+        "uninstall-needs-token",
+        "On an enrolled device, removal without an unlock token fails and the service keeps running (#222)",
+        &["check-in-after-upgrade"],
+    ),
+    scenario(
         "corpus-check",
         "The OS-file corpus command runs against the upgraded pal.exe (#331)",
         &["upgrade"],
@@ -653,6 +658,25 @@ pub fn count_listening(log: &str) -> usize {
         .count()
 }
 
+/// The device the dev server's JSON log last recorded enrolling
+/// (`enrol.succeeded`), if any.
+pub fn enrolled_device_id(log: &str) -> Option<String> {
+    log.lines()
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .filter(|v| v.pointer("/fields/event").and_then(|e| e.as_str()) == Some("enrol.succeeded"))
+        .filter_map(|v| {
+            v.pointer("/fields/device")
+                .and_then(|d| d.as_str())
+                .map(str::to_owned)
+        })
+        .next_back()
+}
+
+/// Replaces every occurrence of each of `secrets` in `text`.
+pub fn redact_all(text: &str, secrets: &[String]) -> String {
+    secrets.iter().fold(text.to_owned(), |t, s| redact(&t, s))
+}
+
 /// Replaces every occurrence of `secret` in `text`.
 pub fn redact(text: &str, secret: &str) -> String {
     if secret.is_empty() {
@@ -719,6 +743,7 @@ mod tests {
             "policy-delivery",
             "upgrade",
             "uninstall-protection",
+            "uninstall-needs-token",
             "uninstall",
             "corpus-check",
         ] {
@@ -1041,6 +1066,43 @@ mod tests {
         assert!(found[0].starts_with("Event[0]:") && found[0].contains("running state"));
         assert!(found[1].starts_with("Event[2]:"));
         assert!(events_mentioning("", "palisade").is_empty());
+    }
+
+    #[test]
+    fn the_enrolled_device_and_every_secret_are_found() {
+        let log = r#"{"fields":{"event":"agent.checkin","device":"019a-old"}}
+{"fields":{"device":"019a0000-0000-7000-8000-000000000001","event":"enrol.succeeded","message":"device enrolled"}}
+not json
+"#;
+        assert_eq!(
+            enrolled_device_id(log).as_deref(),
+            Some("019a0000-0000-7000-8000-000000000001")
+        );
+        assert_eq!(
+            enrolled_device_id("{\"fields\":{\"event\":\"agent.checkin\"}}"),
+            None
+        );
+        assert_eq!(
+            redact_all(
+                "code ABC token T0K-EN",
+                &["ABC".into(), "T0K-EN".into(), String::new()]
+            ),
+            "code <redacted> token <redacted>"
+        );
+        // Removal without a token is checked on a service that started
+        // enrolled: the one the post-upgrade check restarted.
+        assert_eq!(
+            names(&plan(&["uninstall-needs-token".into()]).unwrap()),
+            [
+                "install",
+                "enrol",
+                "check-in",
+                "upgrade",
+                "check-in-after-upgrade",
+                "uninstall-needs-token",
+                "uninstall"
+            ]
+        );
     }
 
     #[test]

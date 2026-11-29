@@ -180,6 +180,7 @@ cargo xtask vm hosted --current target/dist/current --next target/dist/next --di
 | `upgrade` | The `--bump-patch` package upgrades it; the service runs and `pal.exe`'s version resource (`VersionInfo.FileVersion`) is the new version. `--bump-patch` changes the resource, not the crate version `pal --version` prints |
 | `check-in-after-upgrade` | The upgraded service checks in again without enrolling again, so its identity was kept. Only check-ins after the upgrade's installer returned count, when the old service had stopped |
 | `uninstall-protection` | No allow entry gives standard users (`BU`, `IU`, `AU`, `WD`) the right to start, stop, pause, reconfigure, delete, re-ACL or take ownership of the service, and they cannot write to the program folder |
+| `uninstall-needs-token` | On the enrolled device, `msiexec /x` without an unlock token fails, and the service and program files stay: stop and uninstall protection (#220, #222) holds |
 | `corpus-check` | The OS-file corpus hook for #331 (below), against the upgraded package, so selecting it adds `upgrade`; skipped without `--corpus-command` |
 | `uninstall` | The package is removed, along with the service and the program files. It always runs once `install` was attempted, so a failure never leaves the runner dirty. If neither package is installed (an install that rolled back), it passes when no service or program file is left |
 
@@ -193,7 +194,18 @@ writes them to the agent configuration (#57). The harness sets them in the servi
 service: the service control manager hands a service its environment only when it starts it. A
 major upgrade removes and recreates the service, and the value with it, so the harness writes it
 again after the upgrade. It passes the values to PowerShell through the environment, never on a
-command line, and removes them before uninstalling. It runs Windows PowerShell 5.1 without
+command line, and removes them before uninstalling.
+
+Once the device has enrolled, the agent refuses `STOP` and the installer refuses to remove it
+without a break-glass unlock token (#220, #222). The dev server's trust set lists an
+`unlock-token` key, and `palisade-server dev-unlock <dir> --device <id> --op stop,uninstall`
+(development only) prints a single-use token signed with it, valid for an hour. The harness asks
+for one each time it needs one: a `stop` token, redeemed with
+`palisade-agent --unlock-stop=<token>`, before it restarts the upgraded service, and
+`UNLOCK_TOKEN=<token>` for the upgrade and the final removal. The tokens are redacted like the
+registration code. It restarts the service with `sc.exe stop` and `sc.exe start`, because
+`Restart-Service` first lists dependent services, a right the hardened service DACL does not give
+Administrators. It runs Windows PowerShell 5.1 without
 `PSModulePath`, because a CI step started from PowerShell 7 leaves 7.x module folders there that
 5.1 cannot load. The program folder check reads the folder's SDDL with `icacls /save` rather than
 `Get-Acl`, and fails closed on rights it does not recognise.
