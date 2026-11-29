@@ -7,6 +7,7 @@
 #   cargo +nightly fuzz run policy_envelope_decode
 #   cargo +nightly fuzz run policy_at_rest_open
 #   cargo +nightly fuzz run comms_messages
+#   cargo +nightly fuzz run unlock_token_decode
 [package]
 name = "palisade-proto-fuzz"
 version = "0.0.0"
@@ -63,6 +64,13 @@ bench = false
 [[bin]]
 name = "update_manifest"
 path = "fuzz_targets/update_manifest.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "unlock_token_decode"
+path = "fuzz_targets/unlock_token_decode.rs"
 test = false
 doc = false
 bench = false

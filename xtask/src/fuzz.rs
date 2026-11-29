@@ -149,6 +149,10 @@ const UPDATE_SEEDS: Seed = Seed {
     test: "update",
     name: "write_update_fuzz_seeds",
 };
+const UNLOCK_SEEDS: Seed = Seed {
+    test: "unlock",
+    name: "write_unlock_fuzz_seeds",
+};
 const POLICY_JSON_SEEDS: Seed = Seed {
     test: "fuzz_seeds",
     name: "write_policy_json_fuzz_seeds",
@@ -335,6 +339,11 @@ pub const PROJECTS: &[Project] = &[
                 name: "update_manifest",
                 dict: None,
                 seeds: &[UPDATE_SEEDS],
+            },
+            Target {
+                name: "unlock_token_decode",
+                dict: None,
+                seeds: &[UNLOCK_SEEDS],
             },
         ],
     },
