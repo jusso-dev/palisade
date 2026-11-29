@@ -59,8 +59,12 @@ pub const PUBLIC_PROPERTIES: &[(&str, &str)] = &[
     ("NO_TRAY", "1: do not start the user notifier at sign-in"),
     ("SKIP_ENROLL", "1: offline install, no server"),
     (
+        "UNLOCK_TOKEN",
+        "break-glass unlock token, needed to upgrade, repair or remove an enrolled agent (#222); hidden from installer logs",
+    ),
+    (
         "ALLOW_UNINSTALL",
-        "uninstall authorisation for uninstall protection (#18); hidden from installer logs",
+        "another name for UNLOCK_TOKEN; hidden from installer logs",
     ),
     (
         "ADD_TO_PATH",
@@ -69,7 +73,7 @@ pub const PUBLIC_PROPERTIES: &[(&str, &str)] = &[
 ];
 
 /// Properties the installer must never write to its log.
-pub const HIDDEN_PROPERTIES: &[&str] = &["ENROLL_TOKEN", "ALLOW_UNINSTALL"];
+pub const HIDDEN_PROPERTIES: &[&str] = &["ENROLL_TOKEN", "UNLOCK_TOKEN", "ALLOW_UNINSTALL"];
 
 /// The values `MODE` accepts: the snake_case names of `palisade_core::Mode`.
 pub const MODES: &[&str] = &["disabled", "monitor", "audit", "learning", "enforce"];
@@ -418,7 +422,34 @@ mod tests {
         // A condition is never logged with the value.
         let condition = r#"Condition="ENROLL_TOKEN AND NOT (REMOVE ~= &quot;ALL&quot;)""#;
         assert_eq!(wxs.matches(condition).count(), 1);
-        let rest = wxs.replace(stash, "").replace(condition, "");
+        // The unlock token (#222) is handed to the installed agent the same
+        // way: deferred, as SYSTEM, with its target hidden. ALLOW_UNINSTALL
+        // only feeds UNLOCK_TOKEN, through a property-to-property copy that
+        // logs neither value, and the conditions name it without its value.
+        let unlock_uninstall = r#"<CustomAction Id="UnlockForUninstall" Directory="INSTALLFOLDER" Execute="deferred" Impersonate="no" Return="check" HideTarget="yes"
+                  ExeCommand="&quot;[INSTALLFOLDER]palisade-agent.exe&quot; --unlock-uninstall=[UNLOCK_TOKEN]" />"#;
+        let unlock_upgrade = r#"<CustomAction Id="UnlockForUpgrade" Directory="INSTALLFOLDER" Execute="deferred" Impersonate="no" Return="ignore" HideTarget="yes"
+                  ExeCommand="&quot;[INSTALLFOLDER]palisade-agent.exe&quot; --unlock-stop=[UNLOCK_TOKEN]" />"#;
+        let alias = r#"<SetProperty Action="UnlockTokenFromAllowUninstall" Id="UNLOCK_TOKEN" Value="[ALLOW_UNINSTALL]" After="AppSearch" Sequence="execute" Condition="NOT UNLOCK_TOKEN AND ALLOW_UNINSTALL" />"#;
+        let upgrade_condition = r#"Condition="UNLOCK_TOKEN AND NOT (REMOVE ~= &quot;ALL&quot;) AND (Installed OR WIX_UPGRADE_DETECTED)""#;
+        for (what, text) in [
+            ("UnlockForUninstall", unlock_uninstall),
+            ("UnlockForUpgrade", unlock_upgrade),
+            ("the ALLOW_UNINSTALL alias", alias),
+            ("the upgrade unlock condition", upgrade_condition),
+        ] {
+            assert_eq!(wxs.matches(text).count(), 1, "{what}");
+        }
+        let mut rest = wxs.replace(stash, "").replace(condition, "");
+        for text in [unlock_uninstall, unlock_upgrade, alias, upgrade_condition] {
+            rest = rest.replace(text, "");
+        }
+        // What is left is the declaration, plus the comment that documents
+        // the unlock properties (comments are never logged).
+        let rest = rest
+            .split("<!--")
+            .map(|chunk| chunk.split_once("-->").map_or(chunk, |(_, after)| after))
+            .collect::<String>();
         for name in HIDDEN_PROPERTIES {
             assert_eq!(
                 rest.matches(name).count(),
@@ -426,10 +457,13 @@ mod tests {
                 "{name} must only be declared"
             );
         }
-        // The flag is the agent's, and only the hand-over hides its target.
+        // The flags are the agent's, and only these hand-overs hide their
+        // target.
         let agent = source("crates/palisade-agent/src/cli.rs");
         assert!(agent.contains(r#"const STASH_FLAG: &str = "--stash-enroll-token";"#));
-        assert_eq!(wxs.matches("HideTarget=").count(), 1);
+        assert!(agent.contains("--unlock-uninstall"));
+        assert!(agent.contains("--unlock-stop"));
+        assert_eq!(wxs.matches("HideTarget=").count(), 3);
     }
 
     #[test]
