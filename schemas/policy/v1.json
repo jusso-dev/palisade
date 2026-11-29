@@ -1651,7 +1651,7 @@
         },
         {
           "const": "install_detected",
-          "description": "An installer starts: the Windows Installer service's process.",
+          "description": "An installer starts: the Windows Installer, `msiexec.exe` in\n`%SYSTEM32%`.",
           "type": "string"
         }
       ]

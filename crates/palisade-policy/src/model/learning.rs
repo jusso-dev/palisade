@@ -125,7 +125,8 @@ pub enum LearningTrigger {
     ProcessStart(String),
     /// A file matching this `path.full` wildcard pattern is written.
     PathWrite(String),
-    /// An installer starts: the Windows Installer service's process.
+    /// An installer starts: the Windows Installer, `msiexec.exe` in
+    /// `%SYSTEM32%`.
     InstallDetected,
 }
 

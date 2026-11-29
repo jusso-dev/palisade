@@ -260,6 +260,12 @@ fn unreachable_scope() -> CompiledScope {
 }
 
 fn pattern(value: &str, path: String) -> Result<CompiledCriterion, ScopeError> {
+    if value.trim().is_empty() {
+        return Err(ScopeError {
+            path,
+            message: "a pattern must not be empty".to_owned(),
+        });
+    }
     let c = Criterion::new(Field::PathFull, Operator::Wildcard, [value]);
     CompiledCriterion::compile(&c).map_err(|e| ScopeError {
         path,
@@ -364,7 +370,9 @@ impl CompiledScope {
     }
 
     /// Whether `event` fires one of the triggers. An installer is the
-    /// Windows Installer's own process, `msiexec.exe`.
+    /// Windows Installer's own process: `msiexec.exe` in `%SYSTEM32%` (which
+    /// names `System32` and `SysWOW64`). A copy elsewhere, or a device whose
+    /// `%SYSTEM32%` is not known, fires nothing.
     #[must_use]
     pub fn fires(&self, event: TriggerEvent<'_>, variables: &PathVariables) -> bool {
         self.triggers.iter().any(|t| match (t, event) {
@@ -373,9 +381,7 @@ impl CompiledScope {
                 matches(c, p, variables) == Tri::Match
             }
             (CompiledTrigger::InstallDetected, TriggerEvent::ProcessStart(p)) => {
-                palisade_core::path::normalize(p)
-                    .file_name()
-                    .is_some_and(|n| n.eq_ignore_ascii_case("msiexec.exe"))
+                installer(p, variables)
             }
             _ => false,
         })
@@ -439,7 +445,12 @@ impl CompiledScope {
     /// Where `facts`' file is, for learning.
     #[must_use]
     pub fn location(&self, facts: &ObjectFacts, variables: &PathVariables) -> Location {
-        location(facts.path.as_ref(), variables, &self.extra_denied)
+        location(
+            facts.path.as_ref(),
+            variables,
+            &self.extra_denied,
+            facts.location_class.as_ref(),
+        )
     }
 
     /// What to do with candidate `c`.
@@ -509,6 +520,12 @@ impl TriggerState {
     }
 }
 
+/// Whether `image` is the Windows Installer in a system folder.
+fn installer(image: &str, variables: &PathVariables) -> bool {
+    pattern("%SYSTEM32%\\msiexec.exe", String::new())
+        .is_ok_and(|c| matches(&c, image, variables) == Tri::Match)
+}
+
 fn eval(c: &CompiledCriterion, path: PathFact, variables: &PathVariables) -> Tri {
     let mut facts = ObjectFacts::new();
     facts.path = Some(path);
@@ -527,28 +544,30 @@ fn matches(c: &CompiledCriterion, path: &str, variables: &PathVariables) -> Tri 
     eval(c, PathFact::new(path, &VolumeMap::new()), variables)
 }
 
-fn signed(facts: &ObjectFacts) -> bool {
-    facts.signers.as_ref().is_some_and(|s| {
-        s.iter().any(|x| {
-            matches!(
-                x.status,
-                SignerStatus::Valid
-                    | SignerStatus::ValidExpiredTimestamped
-                    | SignerStatus::CatalogSigned
-            )
-        })
-    })
+const fn trusted(status: SignerStatus) -> bool {
+    matches!(
+        status,
+        SignerStatus::Valid | SignerStatus::ValidExpiredTimestamped | SignerStatus::CatalogSigned
+    )
 }
 
+fn signed(facts: &ObjectFacts) -> bool {
+    facts
+        .signers
+        .as_ref()
+        .is_some_and(|s| s.iter().any(|x| trusted(x.status)))
+}
+
+/// A SHA-256, or one signature that both verified and names a publisher.
 fn has_identity(facts: &ObjectFacts) -> bool {
     let hash = facts
         .get(Field::HashSha256)
         .is_some_and(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()));
-    hash || (signed(facts)
-        && facts.signers.as_ref().is_some_and(|s| {
-            s.iter()
-                .any(|x| x.publisher.as_deref().is_some_and(|p| !p.is_empty()))
-        }))
+    hash || facts.signers.as_ref().is_some_and(|s| {
+        s.iter().any(|x| {
+            trusted(x.status) && x.publisher.as_deref().is_some_and(|p| !p.trim().is_empty())
+        })
+    })
 }
 
 /// Where a file is, for learning (see the module docs). `extra_denied` are
@@ -559,6 +578,7 @@ pub fn location(
     path: Option<&PathFact>,
     variables: &PathVariables,
     extra_denied: &[CompiledCriterion],
+    agent_classes: Option<&BTreeSet<LocationClass>>,
 ) -> Location {
     use LocationClass as L;
     let Some(path) = path else {
@@ -570,16 +590,7 @@ pub fn location(
     {
         return Location::Denied(Denied::Policy);
     }
-    let classes = classify_with(
-        path,
-        variables,
-        &Hints {
-            volume: path.volume,
-            writable_dirs: &[],
-            temp_dirs: &[],
-        },
-    )
-    .classes;
+    let classes = classes(path, variables, agent_classes);
     let any = |list: &[L]| {
         list.iter()
             .map(|c| classes.get(*c))
@@ -611,10 +622,13 @@ pub fn location(
         };
     }
     // The system's folders on a fixed volume. A temporary folder below
-    // them was ruled out above; `%WINDIR%\Temp` is decided from `%WINDIR%`
-    // alone.
+    // them was ruled out above; one that might be (`Temp` unknown) keeps
+    // the file to hash or publisher.
     if any(&[L::ProgramFiles, L::Windows]) == Tri::Match {
-        return if classes.get(L::UserWritableOther) == Tri::NoMatch && path.acl_proven() {
+        return if classes.get(L::UserWritableOther) == Tri::NoMatch
+            && classes.get(L::Temp) == Tri::NoMatch
+            && path.acl_proven()
+        {
             Location::Protected
         } else {
             Location::ProtectedWritable
@@ -633,6 +647,32 @@ pub fn location(
         Location::Other
     } else {
         Location::Unknown
+    }
+}
+
+/// The location classes of `path`: the agent's, when it set them, else the
+/// stage-6 classifier's. Where the agent set them they are facts, exactly
+/// as stage 6 reads them, so a class the agent established is never
+/// overridden by the path.
+fn classes(
+    path: &PathFact,
+    variables: &PathVariables,
+    agent: Option<&BTreeSet<LocationClass>>,
+) -> crate::unknown::Classes<LocationClass> {
+    match agent {
+        Some(set) if !set.is_empty() => crate::unknown::Classes::certain(&LocationClass::ALL, set),
+        _ => {
+            classify_with(
+                path,
+                variables,
+                &Hints {
+                    volume: path.volume,
+                    writable_dirs: &[],
+                    temp_dirs: &[],
+                },
+            )
+            .classes
+        }
     }
 }
 

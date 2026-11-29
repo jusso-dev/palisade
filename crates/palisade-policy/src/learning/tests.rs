@@ -407,9 +407,26 @@ fn triggers_open_learning_for_a_while_on_trusted_time() {
     assert!(!s.fires(TriggerEvent::ProcessStart("C:\\Windows\\notepad.exe"), &v));
     assert!(!s.fires(TriggerEvent::PathWrite("C:\\x\\setup.exe"), &v));
     assert!(s.fires(TriggerEvent::ProcessStart("C:\\Users\\u\\setup.exe"), &v));
+    // Only the system's own Windows Installer is an installer.
+    let v = v.with(
+        PathVariable::System32,
+        &["C:\\Windows\\System32", "C:\\Windows\\SysWOW64"],
+    );
     assert!(s.fires(
         TriggerEvent::ProcessStart("C:\\Windows\\System32\\MSIEXEC.EXE"),
         &v
+    ));
+    assert!(s.fires(
+        TriggerEvent::ProcessStart("C:\\Windows\\SysWOW64\\msiexec.exe"),
+        &v
+    ));
+    assert!(!s.fires(
+        TriggerEvent::ProcessStart("C:\\Users\\u\\Downloads\\msiexec.exe"),
+        &v
+    ));
+    assert!(!s.fires(
+        TriggerEvent::ProcessStart("C:\\Windows\\System32\\msiexec.exe"),
+        &PathVariables::new()
     ));
     // Without trusted time a trigger records nothing.
     t.fire(None);
@@ -499,4 +516,75 @@ fn a_scope_round_trips_through_json_with_defaults_left_out() {
         v,
         json!({"processes": [{"path": "**\\setup.exe"}], "generation_style": "hashes_only"})
     );
+}
+
+#[test]
+fn the_agents_location_classes_win_over_the_path() {
+    use crate::model::LocationClass as C;
+    let v = vars();
+    let s = CompiledScope::default();
+    // The path says admin-only Program Files; the agent knows the folder
+    // is a cache (temp) or writable.
+    let mut f = fact("C:\\Program Files\\V\\a.exe", FIXED, Some(false));
+    f.location_class = Some([C::ProgramFiles, C::Temp].into_iter().collect());
+    assert_eq!(s.location(&f, &v), Location::Denied(Denied::Temp));
+    f.location_class = Some(
+        [C::ProgramFiles, C::UserWritableOther]
+            .into_iter()
+            .collect(),
+    );
+    assert_eq!(s.location(&f, &v), Location::ProtectedWritable);
+    f.location_class = Some([C::Removable].into_iter().collect());
+    assert_eq!(s.location(&f, &v), Location::Denied(Denied::Volume));
+    // An empty set means the agent did not classify: the path decides.
+    f.location_class = Some(std::collections::BTreeSet::new());
+    assert_eq!(s.location(&f, &v), Location::Protected);
+}
+
+#[test]
+fn an_unknown_temp_class_keeps_system_folders_to_hash_or_publisher() {
+    // Without %TEMP%, a temporary folder below Program Files cannot be
+    // ruled out, so no path rule.
+    let v = PathVariables::new()
+        .with(PathVariable::Windir, &["C:\\Windows"])
+        .with(PathVariable::ProgramFiles, &["C:\\Program Files"]);
+    let f = fact("C:\\Program Files\\V\\a.exe", FIXED, Some(false));
+    assert_eq!(
+        CompiledScope::default().location(&f, &v),
+        Location::ProtectedWritable
+    );
+}
+
+#[test]
+fn a_publisher_identity_needs_one_verified_signer_with_a_name() {
+    let v = vars();
+    let s = CompiledScope::default();
+    let mut f = ObjectFacts::new();
+    f.path = fact("C:\\Tools\\a.exe", FIXED, Some(true)).path;
+    let valid_no_name = SignerFact::new(SignerStatus::Valid, SignatureSource::Embedded);
+    let mut revoked_named = SignerFact::new(SignerStatus::Revoked, SignatureSource::Embedded);
+    revoked_named.publisher = Some("Vendor".to_owned());
+    f.signers = Some(vec![valid_no_name, revoked_named]);
+    assert!(matches!(
+        s.assess(&candidate(&f, &v, None)),
+        Assessment::NotLearned {
+            reason: NotLearnedReason::NoIdentity,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn empty_patterns_are_refused() {
+    let l: LearningScope = serde_json::from_value(json!({
+        "paths": [" "],
+        "triggers": [{"process_start": ""}, {"path_write": ""}],
+    }))
+    .unwrap();
+    let paths: Vec<String> = CompiledScope::compile(&l)
+        .unwrap_err()
+        .into_iter()
+        .map(|e| e.path)
+        .collect();
+    assert_eq!(paths, ["/paths/0", "/triggers/0", "/triggers/1"]);
 }
