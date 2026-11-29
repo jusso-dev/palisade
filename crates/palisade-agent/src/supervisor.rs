@@ -106,6 +106,9 @@ impl RestartPolicy {
 /// A subsystem set that cannot be supervised.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SupervisorError {
+    /// A subsystem's name is empty, so it would have no row in the health
+    /// report.
+    EmptyName,
     /// Two subsystems have the same name.
     DuplicateName(&'static str),
     /// A subsystem depends on a name that is not registered.
@@ -122,6 +125,7 @@ pub enum SupervisorError {
 impl fmt::Display for SupervisorError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::EmptyName => f.write_str("a subsystem has an empty name"),
             Self::DuplicateName(name) => write!(f, "subsystem `{name}` is registered twice"),
             Self::UnknownDependency {
                 subsystem,
@@ -237,13 +241,17 @@ impl fmt::Debug for Supervisor {
 }
 
 impl Supervisor {
-    /// Validates names and dependencies and computes the start order.
+    /// Validates names (non-empty and unique) and dependencies and computes
+    /// the start order.
     pub fn new(
         subsystems: Vec<Arc<dyn Subsystem>>,
         policy: RestartPolicy,
     ) -> Result<Self, SupervisorError> {
         let names: Vec<&'static str> = subsystems.iter().map(|s| s.name()).collect();
         for (i, name) in names.iter().enumerate() {
+            if name.is_empty() {
+                return Err(SupervisorError::EmptyName);
+            }
             if names[..i].contains(name) {
                 return Err(SupervisorError::DuplicateName(name));
             }
@@ -365,40 +373,7 @@ impl SupervisorHandle {
 
     /// A health snapshot. Calls [`Subsystem::health`] on running subsystems.
     pub fn report(&self) -> HealthReport {
-        let (state, rows) = {
-            let shared = self.inner.lock();
-            let rows: Vec<_> = self
-                .inner
-                .order
-                .iter()
-                .map(|&i| (i, shared.slots[i].clone()))
-                .collect();
-            (shared.lifecycle.state().clone(), rows)
-        };
-        let now = Instant::now();
-        let subsystems = rows
-            .into_iter()
-            .map(|(i, slot)| {
-                let subsystem = &self.inner.slots[i].subsystem;
-                let health = (slot.status == SubsystemStatus::Running).then(|| {
-                    std::panic::catch_unwind(AssertUnwindSafe(|| subsystem.health()))
-                        .unwrap_or_else(|_| Health::Unhealthy("health check panicked".into()))
-                });
-                SubsystemReport {
-                    name: subsystem.name(),
-                    criticality: subsystem.criticality(),
-                    status: slot.status,
-                    restarts: slot.starts.saturating_sub(1),
-                    recent_panics: slot
-                        .panics
-                        .iter()
-                        .filter(|&&t| !self.inner.policy.expired(now, t))
-                        .count(),
-                    health,
-                }
-            })
-            .collect();
-        HealthReport { state, subsystems }
+        self.inner.report()
     }
 
     /// Stops every subsystem in reverse start order within `budget`.
@@ -517,6 +492,43 @@ enum Failure {
 }
 
 impl Inner {
+    /// A health snapshot: the agent state and one row per subsystem.
+    fn report(&self) -> HealthReport {
+        let (state, rows) = {
+            let shared = self.lock();
+            let rows: Vec<_> = self
+                .order
+                .iter()
+                .map(|&i| (i, shared.slots[i].clone()))
+                .collect();
+            (shared.lifecycle.state().clone(), rows)
+        };
+        let now = Instant::now();
+        let subsystems = rows
+            .into_iter()
+            .map(|(i, slot)| {
+                let subsystem = &self.slots[i].subsystem;
+                let health = (slot.status == SubsystemStatus::Running).then(|| {
+                    std::panic::catch_unwind(AssertUnwindSafe(|| subsystem.health()))
+                        .unwrap_or_else(|_| Health::Unhealthy("health check panicked".into()))
+                });
+                SubsystemReport {
+                    name: subsystem.name(),
+                    criticality: subsystem.criticality(),
+                    status: slot.status,
+                    restarts: slot.starts.saturating_sub(1),
+                    recent_panics: slot
+                        .panics
+                        .iter()
+                        .filter(|&&t| !self.policy.expired(now, t))
+                        .count(),
+                    health,
+                }
+            })
+            .collect();
+        HealthReport { state, subsystems }
+    }
+
     fn lock(&self) -> MutexGuard<'_, Shared> {
         // No code panics while holding the lock, but a poisoned lock must not
         // take the supervisor down with it.
@@ -825,7 +837,9 @@ async fn run_slot(sup: Arc<Inner>, i: usize) {
         }
         tracing::info!(subsystem = name, "starting subsystem");
         let (ready_tx, mut ready_rx) = watch::channel(false);
-        let ctx = SubsystemContext::new(name, ready_tx, slot.stop.subscribe(), sup.events.clone());
+        let weak = Arc::downgrade(&sup);
+        let ctx = SubsystemContext::new(name, ready_tx, slot.stop.subscribe(), sup.events.clone())
+            .with_report(Arc::new(move || weak.upgrade().map(|inner| inner.report())));
         let mut task = tokio::spawn(Arc::clone(&slot.subsystem).run(ctx));
         let start_deadline = after(Instant::now(), slot.subsystem.start_timeout());
         let mut ready_open = true;
@@ -944,5 +958,66 @@ mod tests {
         assert_eq!(secs, [1, 2, 4, 8, 16, 32, 64, 128, 256, 300, 300]);
         assert_eq!(p.backoff(0), Duration::from_secs(1));
         assert_eq!(p.backoff(u32::MAX), Duration::from_secs(300));
+    }
+
+    /// Reads the agent's health from inside a subsystem, then waits.
+    struct Reader(Arc<Mutex<Option<HealthReport>>>);
+
+    impl Subsystem for Reader {
+        fn name(&self) -> &'static str {
+            "reader"
+        }
+
+        fn criticality(&self) -> Criticality {
+            Criticality::NonCritical
+        }
+
+        fn run(
+            self: Arc<Self>,
+            ctx: SubsystemContext,
+        ) -> crate::subsystem::BoxFuture<Result<(), crate::subsystem::SubsystemError>> {
+            Box::pin(async move {
+                ctx.set_ready();
+                *self.0.lock().unwrap_or_else(PoisonError::into_inner) = ctx.health_report();
+                assert!(ctx.report_source().is_some());
+                ctx.stopped().await;
+                Ok(())
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn subsystems_read_the_agent_health_and_none_after_the_supervisor() {
+        let seen = Arc::new(Mutex::new(None));
+        let handle = Supervisor::new(
+            vec![Arc::new(Reader(Arc::clone(&seen)))],
+            RestartPolicy::default(),
+        )
+        .unwrap()
+        .start();
+        for _ in 0..200 {
+            if seen
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_some()
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let report = seen
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+            .unwrap();
+        assert_eq!(report.subsystems.len(), 1);
+        assert_eq!(report.subsystems[0].name, "reader");
+        let weak = Arc::downgrade(&handle.inner);
+        handle.shutdown(Duration::from_secs(1)).await;
+        let source: crate::subsystem::ReportSource =
+            Arc::new(move || weak.upgrade().map(|i| i.report()));
+        assert!(source().is_none());
+        let (ctx, _stop) = crate::subsystem::test_context("x");
+        assert!(ctx.health_report().is_none());
     }
 }

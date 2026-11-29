@@ -171,6 +171,7 @@ fn check_in_body() -> Vec<u8> {
         ips: BoundedVec::default(),
         mode: None,
         identity_room: None,
+        detail: None,
     })
     .unwrap()
 }

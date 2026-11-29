@@ -123,6 +123,8 @@ Usage: palisade-agent (--console | --service) [--config <path>]
        palisade-agent --stash-enroll-token=<token>
        palisade-agent --seal-image
        palisade-agent --unlock-stop=<token> | --unlock-uninstall=<token>
+       palisade-agent --status | --show-config [--config <path>]
+       palisade-agent --support-bundle <dir> [--config <path>]
        palisade-agent --help | --version
 
 Modes:
@@ -149,6 +151,14 @@ Modes:
                      (or the product removed). The installer runs these
                      with its UNLOCK_TOKEN property. Without enrolment,
                      tamper protection is off and no token is needed.
+  --status           Print the agent's health from its last check (every
+                     minute) and exit 0 healthy, 1 degraded, 3 unhealthy
+                     or unprotected, 4 unknown (no recent check).
+  --show-config      Print the effective configuration, secrets redacted.
+  --support-bundle <dir>
+                     Write a support bundle into the new directory <dir>:
+                     versions, redacted configuration, health and redacted
+                     logs. Never secrets, tokens or keys.
 
 Options:
   --config <path>    Configuration file. Without it, the agent reads

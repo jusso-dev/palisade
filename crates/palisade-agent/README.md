@@ -2,7 +2,7 @@
 
 The Windows endpoint agent: a Windows service that collects execution events, caches policy locally and drives enforcement.
 
-**Status:** service host only. The process, component model, supervisor, lifecycle states and configuration loading are in place ([#56](https://github.com/jusso-dev/palisade/issues/56)). The subsystems so far are `config`, `clock`, `inventory`, `policy_cache` (#61) and, on Windows, `process-monitor` (#59); see below. Server comms (#62), the installer (#57) and tamper protection (#220) come later. Parent epic: [#4](https://github.com/jusso-dev/palisade/issues/4).
+**Status:** service host only. The process, component model, supervisor, lifecycle states and configuration loading are in place ([#56](https://github.com/jusso-dev/palisade/issues/56)). The subsystems so far are `config`, `clock`, `inventory`, `policy_cache` (#61), `health` (#67), `comms` when a server is configured (#62) and, on Windows, `process-monitor` (#59); see below. Server comms (#62), the installer (#57) and tamper protection (#220) come later. Parent epic: [#4](https://github.com/jusso-dev/palisade/issues/4).
 
 ## Running
 
@@ -12,6 +12,9 @@ palisade-agent --service [--config <path>]   # Windows only, started by the serv
 palisade-agent --simulate [--scenario <path>] # development builds only: the fake agent, see below
 palisade-agent --stash-enroll-token=<token>  # Windows; run by the installer as SYSTEM (#57)
 palisade-agent --seal-image                  # Windows; seal a golden image before capture (#68)
+palisade-agent --status                      # the health from the running agent's last check (#67)
+palisade-agent --show-config [--config <path>]          # the effective configuration, secrets redacted
+palisade-agent --support-bundle <dir> [--config <path>] # a redacted support bundle in a new directory
 ```
 
 Without `--config`, the agent reads `%ProgramData%\Palisade\agent.toml` on Windows if it exists, and uses built-in defaults otherwise. If the file exists but is invalid, the agent does not start. The OS-native policy keeps enforcing while it is down ([ADR 0012](../../docs/adr/0012-fail-open-vs-fail-closed-defaults.md)).
@@ -91,6 +94,14 @@ Advanced settings (`agent.advanced.*`, delivered with policy) are checked agains
 ### Self-update
 
 `update` ([#66](https://github.com/jusso-dev/palisade/issues/66)) holds the portable decisions: the mode (`off`, `manual` by default until policy delivers `update.*`, `auto` with the rollout percentage), the signed metadata checks from `palisade_proto::update`, pre-flight (maintenance windows that may wrap past midnight, three times the package size free, battery floor unless on mains, no pending reboot, not in do-not-disturb), a resumable download that never goes past the manifest's size and deletes a package that does not hash right, a re-hash immediately before install, and the health-verified commit that rolls back when the new version is not running, checked in and self-tested within the commit window. The platform steps are the `Downloader`, `Staging` and `Installer` traits. No installer exists yet (`Unsupported` refuses every install), and nothing is wired into check-in: the updater helper, the MSI invocation under the watchdog, the tamper unlock, and the server's rollout and update endpoints are still to come.
+
+### Health and local diagnostics (#67)
+
+- Model (`health`): the supervisor's report and the policy status become a `HealthDetail` (`palisade_proto::comms::health`): the agent state and degraded reasons, one row per subsystem, up to 64 with the last standing for any beyond with their worst status (`ok`, `warn` when degraded, starting or restarting, `fail` when unhealthy or stopped by the circuit breaker, with its restart count), and a coarse `protection` status. Protection fails closed: `protected` only for an enforcing, current, active bundle; `audit_only` for the first-install defaults or a `monitor`, `audit` or `learning` policy; `out_of_date` for the emergency policy, a `previous` bundle or a stale one; `unprotected` when fail-safe, stopping or `disabled`; `unknown` otherwise.
+- Check-in: every check-in carries the detail, and its `health` summary is derived from it. Subsystems read the agent's health through `SubsystemContext::health_report`.
+- Subsystem (`health::subsystem::HealthSubsystem`, non-critical): checks every 60 s, logs `health.changed` when the summary or protection changes, asks the comms loop for a priority check-in when it gets worse (no more often than every 5 s, and never inside a failed round's backoff or `Retry-After` wait), and rewrites `health.json` in the data directory (`PALISADE_DATA_DIR`, or `%ProgramData%\Palisade\data` on Windows; none elsewhere).
+- Admin commands (`admin`): with no IPC to the running agent yet (#56), they read what it leaves on disk. `--status` prints the snapshot and exits 0 healthy, 1 degraded, 3 unhealthy or unprotected, 4 unknown (no snapshot, or one older than three minutes). `--show-config` prints the file-layer configuration through `Effective::render` (secret settings `<redacted>`) and the server settings with the registration code redacted and the server and proxy URLs shown only as the agent parses them, so credentials in either are never shown. `--support-bundle <dir>` creates `<dir>` (it must not exist; mode 0700 on Unix) with `versions.json`, `config.txt`, `health.json`, the rotated logs under `logs/` and `MANIFEST.txt`. Logs, configuration and the snapshot's free text (subsystem messages, degraded reasons) pass a redactor (the command-line patterns plus credentials, registration codes, tokens, quoted JSON-style members with those names, and PEM private keys) first; the identity file, device key and enrolment token are never read.
+- Not yet: the rest of #67's model (inventory, spool, comms counters, performance, clock skew, platform flags, tamper), self-tests, `palctl` over IPC with its access control and mutating commands, `explain`, time-boxed debug levels, and the encrypted bundle archive and server-commanded collection.
 
 ### Adding a subsystem
 

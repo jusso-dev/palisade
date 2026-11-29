@@ -294,6 +294,9 @@ impl std::error::Error for ActivateError {}
 pub struct PolicyStatus {
     /// What runs.
     pub load: Load,
+    /// The base mode of the policy that runs, from the same snapshot as
+    /// `load`.
+    pub mode: palisade_core::Mode,
     /// Staleness, for a bundle. `None` for a built-in policy.
     pub staleness: Option<Staleness>,
     /// The last bundle refused since startup, if any.
@@ -706,6 +709,7 @@ impl PolicyCache {
         };
         PolicyStatus {
             load: current.load,
+            mode: current.policy().policy().document().policy.mode,
             staleness,
             last_rejection: locked.last_rejection,
             enforcement: self.facts.enforcement,
@@ -880,6 +884,12 @@ impl Compiled {
             file,
         }
     }
+}
+
+/// `clock`'s UTC time as a [`Timestamp`], clamped to the representable
+/// years.
+pub fn clamp_now(clock: &dyn palisade_core::platform::Clock) -> Timestamp {
+    clamp_timestamp(clock.now_utc().0)
 }
 
 /// `micros` as a [`Timestamp`], clamped to the representable years. Only

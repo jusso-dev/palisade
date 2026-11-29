@@ -13,6 +13,8 @@ Usage: palisade-agent (--console | --service) [--config <path>]
        palisade-agent --stash-enroll-token=<token>
        palisade-agent --seal-image
        palisade-agent --unlock-stop=<token> | --unlock-uninstall=<token>
+       palisade-agent --status | --show-config [--config <path>]
+       palisade-agent --support-bundle <dir> [--config <path>]
        palisade-agent --help | --version
 
 Modes:
@@ -39,6 +41,14 @@ Modes:
                      (or the product removed). The installer runs these
                      with its UNLOCK_TOKEN property. Without enrolment,
                      tamper protection is off and no token is needed.
+  --status           Print the agent's health from its last check (every
+                     minute) and exit 0 healthy, 1 degraded, 3 unhealthy
+                     or unprotected, 4 unknown (no recent check).
+  --show-config      Print the effective configuration, secrets redacted.
+  --support-bundle <dir>
+                     Write a support bundle into the new directory <dir>:
+                     versions, redacted configuration, health and redacted
+                     logs. Never secrets, tokens or keys.
 
 Options:
   --config <path>    Configuration file. Without it, the agent reads
@@ -70,6 +80,12 @@ pub enum Mode {
     UnlockStop,
     /// Redeem an unlock token to uninstall (Windows).
     UnlockUninstall,
+    /// Print the health snapshot (#67).
+    Status,
+    /// Print the effective configuration, redacted (#67).
+    ShowConfig,
+    /// Write a support bundle (#67).
+    SupportBundle,
 }
 
 /// Parsed command line.
@@ -86,6 +102,8 @@ pub struct Args {
     /// The token of [`Mode::UnlockStop`] and [`Mode::UnlockUninstall`].
     /// Its `Debug` never prints it.
     pub unlock_token: Option<TokenText>,
+    /// The directory of [`Mode::SupportBundle`].
+    pub bundle: Option<PathBuf>,
 }
 
 /// A command line that could not be parsed.
@@ -114,9 +132,7 @@ impl fmt::Display for CliError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::NoMode => f.write_str("choose a mode: --console, --service or --simulate"),
-            Self::ConflictingModes => f.write_str(
-                "--console, --service, --simulate and --seal-image are mutually exclusive",
-            ),
+            Self::ConflictingModes => f.write_str("choose one mode only"),
             Self::MissingValue(opt) => write!(f, "{opt} needs a value"),
             Self::Duplicate(opt) => write!(f, "{opt} given more than once"),
             Self::Unknown(arg) => write!(f, "unrecognised argument `{arg}`"),
@@ -145,6 +161,7 @@ pub fn parse<I: IntoIterator<Item = OsString>>(args: I) -> Result<Args, CliError
     let mut mode = None;
     let mut config = None;
     let mut scenario = None;
+    let mut bundle = None;
     let mut args = args.into_iter().peekable();
     if let Some(first) = args.peek() {
         let first = first.to_string_lossy();
@@ -161,6 +178,12 @@ pub fn parse<I: IntoIterator<Item = OsString>>(args: I) -> Result<Args, CliError
             Some("--service") => set_mode(&mut mode, Mode::Service)?,
             Some("--simulate") => set_mode(&mut mode, Mode::Simulate)?,
             Some("--seal-image") => set_mode(&mut mode, Mode::SealImage)?,
+            Some("--status") => set_mode(&mut mode, Mode::Status)?,
+            Some("--show-config") => set_mode(&mut mode, Mode::ShowConfig)?,
+            Some("--support-bundle") => {
+                set_mode(&mut mode, Mode::SupportBundle)?;
+                set_path(&mut bundle, "--support-bundle", args.next())?;
+            }
             Some("-h" | "--help") => return Ok(only(Mode::Help)),
             Some("-V" | "--version") => return Ok(only(Mode::Version)),
             Some("--config") => set_path(&mut config, "--config", args.next())?,
@@ -191,6 +214,7 @@ pub fn parse<I: IntoIterator<Item = OsString>>(args: I) -> Result<Args, CliError
         scenario,
         enroll_token: None,
         unlock_token: None,
+        bundle,
     })
 }
 
@@ -252,6 +276,7 @@ fn stash(args: &mut impl Iterator<Item = OsString>) -> Result<Args, CliError> {
         scenario: None,
         enroll_token: Some(token),
         unlock_token: None,
+        bundle: None,
     })
 }
 
@@ -275,6 +300,7 @@ fn only(mode: Mode) -> Args {
         scenario: None,
         enroll_token: None,
         unlock_token: None,
+        bundle: None,
     }
 }
 
@@ -304,6 +330,7 @@ mod tests {
                 scenario: None,
                 enroll_token: None,
                 unlock_token: None,
+                bundle: None,
             }
         );
         assert_eq!(
@@ -417,6 +444,44 @@ mod tests {
             assert!(!format!("{e:?}").contains(secret));
         }
         assert!(USAGE.contains("--unlock-stop") && USAGE.contains("--unlock-uninstall"));
+    }
+
+    #[test]
+    fn admin_modes() {
+        assert_eq!(parse_strs(&["--status"]).unwrap(), only(Mode::Status));
+        assert_eq!(
+            parse_strs(&["--show-config", "--config", "a.toml"]).unwrap(),
+            Args {
+                config: Some(PathBuf::from("a.toml")),
+                ..only(Mode::ShowConfig)
+            }
+        );
+        assert_eq!(
+            parse_strs(&["--support-bundle", "out"]).unwrap(),
+            Args {
+                bundle: Some(PathBuf::from("out")),
+                ..only(Mode::SupportBundle)
+            }
+        );
+        assert_eq!(
+            parse_strs(&["--support-bundle"]),
+            Err(CliError::MissingValue("--support-bundle"))
+        );
+        assert_eq!(
+            parse_strs(&["--status", "--console"]),
+            Err(CliError::ConflictingModes)
+        );
+        assert_eq!(
+            parse_strs(&["--status", "--scenario", "s.toml"]),
+            Err(CliError::WrongMode("--scenario"))
+        );
+        for flag in ["--status", "--show-config", "--support-bundle"] {
+            assert!(USAGE.contains(flag));
+        }
+        assert_eq!(
+            CliError::ConflictingModes.to_string(),
+            "choose one mode only"
+        );
     }
 
     #[test]

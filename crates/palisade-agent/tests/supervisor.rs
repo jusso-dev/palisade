@@ -243,6 +243,11 @@ fn invalid_subsystem_sets_are_rejected() {
     .unwrap_err();
     assert_eq!(dup, SupervisorError::DuplicateName("a"));
 
+    // A subsystem with no name would have no row in the health report.
+    let empty = Supervisor::new(vec![arc(Probe::new("", Behaviour::Normal, &log))], p).unwrap_err();
+    assert_eq!(empty, SupervisorError::EmptyName);
+    assert_eq!(empty.to_string(), "a subsystem has an empty name");
+
     let unknown = Supervisor::new(
         vec![arc(Probe::new("a", Behaviour::Normal, &log).after(&["b"]))],
         p,

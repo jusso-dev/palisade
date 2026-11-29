@@ -134,6 +134,7 @@ fn check_in_round_trips_and_the_interval_is_clamped() {
         ips: BoundedVec::new(vec![IpAddress::from_str("192.0.2.1").unwrap()]).unwrap(),
         mode: None,
         identity_room: None,
+        detail: None,
     };
     let json = serde_json::to_string(&check_in).unwrap();
     assert!(!json.contains("\"mode\""), "{json}");
@@ -493,4 +494,64 @@ fn an_event_ack_round_trips_and_refuses_unknown_fields() {
         serde_json::from_str::<ingest::EventAck>("{\"stored\":0,\"duplicates\":0,\"x\":1}")
             .is_err()
     );
+}
+
+#[test]
+fn a_health_detail_round_trips_summarises_and_is_optional() {
+    use health::{
+        AgentStatus, CheckStatus, HealthDetail, MAX_HEALTH_TEXT, ProtectionStatus, SubsystemHealth,
+        clip,
+    };
+    let row = |status| SubsystemHealth {
+        name: Text::new("comms").unwrap(),
+        status,
+        message: None,
+        restarts: 0,
+    };
+    let mut d = HealthDetail {
+        state: AgentStatus::Running,
+        protection: ProtectionStatus::Protected,
+        degraded_reasons: BoundedVec::default(),
+        subsystems: BoundedVec::new(vec![row(CheckStatus::Ok)]).unwrap(),
+    };
+    assert_eq!(d.summary(), HealthSummary::Healthy);
+    let json = serde_json::to_string(&d).unwrap();
+    assert!(json.contains("\"protected\""));
+    assert_eq!(serde_json::from_str::<HealthDetail>(&json).unwrap(), d);
+    assert!(serde_json::from_str::<HealthDetail>(&json.replace("}]}", "}],\"x\":1}")).is_err());
+
+    d.state = AgentStatus::SafeMode;
+    assert_eq!(d.summary(), HealthSummary::Degraded);
+    d.state = AgentStatus::Running;
+    d.degraded_reasons = BoundedVec::new(vec![Text::new("why").unwrap()]).unwrap();
+    assert_eq!(d.summary(), HealthSummary::Degraded);
+    d.degraded_reasons = BoundedVec::default();
+    d.subsystems = BoundedVec::new(vec![row(CheckStatus::Warn)]).unwrap();
+    assert_eq!(d.summary(), HealthSummary::Degraded);
+    d.subsystems = BoundedVec::new(vec![row(CheckStatus::Fail)]).unwrap();
+    assert_eq!(d.summary(), HealthSummary::Unhealthy);
+    d.subsystems = BoundedVec::default();
+    d.protection = ProtectionStatus::Unprotected;
+    assert_eq!(d.summary(), HealthSummary::Unhealthy);
+
+    assert_eq!(clip::<4>("abcdef").unwrap().as_str(), "abcd");
+    assert!(clip::<4>("").is_none());
+    assert_eq!(
+        clip::<MAX_HEALTH_TEXT>(&"é".repeat(600))
+            .unwrap()
+            .as_str()
+            .chars()
+            .count(),
+        MAX_HEALTH_TEXT
+    );
+
+    // A check-in without `detail` still reads, and one with it round-trips.
+    let mut check_in: CheckIn = serde_json::from_str(
+        r#"{"agent_version":"0.1.0","uptime_s":1,"trust_version":1,"health":"healthy"}"#,
+    )
+    .unwrap();
+    assert!(check_in.detail.is_none());
+    check_in.detail = Some(d);
+    let json = serde_json::to_string(&check_in).unwrap();
+    assert_eq!(serde_json::from_str::<CheckIn>(&json).unwrap(), check_in);
 }

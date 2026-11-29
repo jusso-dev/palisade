@@ -353,7 +353,14 @@ fn with_events(
     ));
     let mode = Arc::new(crate::mode::ModeSubsystem::new(
         Arc::clone(&mode_controller),
-        cache,
+        Arc::clone(&cache),
+    ));
+    let nudge = Arc::new(tokio::sync::Notify::new());
+    let health = Arc::new(crate::health::subsystem::HealthSubsystem::new(
+        Some(Arc::clone(&cache)),
+        Arc::new(SystemClock),
+        crate::health::data_dir(|k| std::env::var(k).ok()),
+        Arc::clone(&nudge),
     ));
     let intake = events.intake();
     let mut subsystems: Vec<Arc<dyn Subsystem>> = vec![
@@ -364,6 +371,7 @@ fn with_events(
         inventory.clone(),
         policy,
         mode,
+        health,
     ];
     // Server communication (#223, #62), when an install-time server URL is
     // set. A bad value stops nothing else: it is logged and comms stays off.
@@ -371,7 +379,9 @@ fn with_events(
         Ok(Some(c)) => subsystems.push(Arc::new(
             crate::comms::subsystem::CommsSubsystem::for_platform(c)
                 .with_mode(mode_controller)
-                .with_files(Arc::new(inventory.files())),
+                .with_files(Arc::new(inventory.files()))
+                .reporting(cache)
+                .nudged_by(nudge),
         )),
         Ok(None) => {}
         Err(e) => {

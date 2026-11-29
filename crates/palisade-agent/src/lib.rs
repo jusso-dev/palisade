@@ -4,6 +4,7 @@
 // cannot be relaxed, so it keeps the workspace's `deny`, and every other
 // module forbids it at its own root.
 
+pub mod admin;
 pub mod boot;
 pub mod bootstrap;
 pub mod cli;
@@ -16,6 +17,7 @@ pub mod eventlog;
 pub mod facts;
 #[cfg(windows)]
 mod ffi;
+pub mod health;
 pub mod host;
 pub mod image;
 pub mod inventory;

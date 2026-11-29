@@ -43,6 +43,10 @@ pub struct CommsSubsystem {
     cache: Option<Arc<PolicyCache>>,
     mode: Option<Arc<ModeController>>,
     files: Option<Arc<dyn FileAccess>>,
+    /// The cache whose state the health report describes (#67). Read
+    /// only: bundles are delivered to [`Self::cache`].
+    reported: Option<Arc<PolicyCache>>,
+    nudge: Option<Arc<tokio::sync::Notify>>,
     health: Mutex<Health>,
 }
 
@@ -76,6 +80,8 @@ impl CommsSubsystem {
             cache: None,
             mode: None,
             files: None,
+            reported: None,
+            nudge: None,
             health: Mutex::new(Health::Degraded("not checked in yet".into())),
         }
     }
@@ -122,6 +128,33 @@ impl CommsSubsystem {
     pub fn with_mode(mut self, mode: Arc<ModeController>) -> Self {
         self.mode = Some(mode);
         self
+    }
+
+    /// Reports the state of `cache` in the check-in's health detail,
+    /// without delivering bundles to it.
+    #[must_use]
+    pub fn reporting(mut self, cache: Arc<PolicyCache>) -> Self {
+        self.reported = Some(cache);
+        self
+    }
+
+    /// Checks in early when `nudge` is notified (#67: health got worse).
+    #[must_use]
+    pub fn nudged_by(mut self, nudge: Arc<tokio::sync::Notify>) -> Self {
+        self.nudge = Some(nudge);
+        self
+    }
+
+    /// The health detail source for check-ins run under `ctx`.
+    fn health_source(self: &Arc<Self>, ctx: &SubsystemContext) -> crate::health::HealthSource {
+        let this = Arc::clone(self);
+        let report = ctx.report_source();
+        Arc::new(move || {
+            let report = report.as_ref().and_then(|r| r())?;
+            let cache = this.cache.as_ref().or(this.reported.as_ref());
+            let facts = cache.map(|c| crate::health::policy_facts(c, this.now()));
+            Some(crate::health::detail(&report, facts.as_ref()))
+        })
     }
 
     fn now(&self) -> Timestamp {
@@ -174,7 +207,8 @@ impl Subsystem for CommsSubsystem {
         Box::pin(async move {
             ctx.set_ready();
             let mut failures = 0u32;
-            let check_in = loop {
+            let health = self.health_source(&ctx);
+            let mut check_in = loop {
                 match self.start().await {
                     Ok(c) => break c,
                     Err(StartError::NotEnrolled) => {
@@ -207,11 +241,17 @@ impl Subsystem for CommsSubsystem {
                     }
                 }
             };
+            check_in.health = Some(health);
             self.set_health(Health::Healthy);
             let this = Arc::clone(&self);
-            let last = run(check_in, move || this.now(), async {
-                ctx.stopped().await;
-            })
+            let last = run(
+                check_in,
+                move || this.now(),
+                async {
+                    ctx.stopped().await;
+                },
+                self.nudge.clone(),
+            )
             .await;
             if last == Round::Rejected {
                 self.set_health(Health::Unhealthy(

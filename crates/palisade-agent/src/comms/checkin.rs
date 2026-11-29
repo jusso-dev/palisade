@@ -92,6 +92,9 @@ pub struct CheckInContext {
     /// Whether the connection is metered now (#62 caps): only server
     /// requests are uploaded then.
     pub metered: fn() -> bool,
+    /// The health detail to report (#67). Without it, or when it returns
+    /// `None`, the check-in reports `healthy` with no detail.
+    pub health: Option<crate::health::HealthSource>,
 }
 
 /// Whether the primary connection is cellular, which is the only metered
@@ -123,6 +126,10 @@ impl CheckInContext {
             }
             _ => (None, None),
         };
+        let detail = self.health.as_ref().and_then(|h| h());
+        let health = detail
+            .as_ref()
+            .map_or(HealthSummary::Healthy, |d| d.summary());
         Some(CheckIn {
             agent_version: Text::new(env!("CARGO_PKG_VERSION")).ok()?,
             os_build: None,
@@ -130,10 +137,11 @@ impl CheckInContext {
             policy_version,
             bundle_hash,
             trust_version: self.anchor.trust_version(),
-            health: HealthSummary::Healthy,
+            health,
             ips: BoundedVec::default(),
             mode: self.mode.as_ref().and_then(|m| m.report()),
             identity_room: self.repo.as_ref().map(RepoSync::identity_room),
+            detail,
         })
     }
 
@@ -364,6 +372,9 @@ pub fn random_unit() -> f64 {
         Err(_) => 0.5,
     }
 }
+
+/// The shortest wait before a priority check-in (#67).
+pub const MIN_NUDGE_GAP: Duration = Duration::from_secs(5);
 
 /// The interval before the first reply arrives.
 pub const DEFAULT_INTERVAL: Duration = Duration::from_secs(DEFAULT_CHECKIN_INTERVAL_S as u64);
