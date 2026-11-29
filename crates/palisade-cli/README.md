@@ -13,7 +13,7 @@ and administration commands are tracked in
 ```text
 pal fileid inspect <path|dir> | --paths-from <list>
                               [--tiers all|t0..t5] [--json|--yaml|--table] [--recursive]
-                              [--anchor <cert>]... [--well-known-root ID=HASH]... [--catroot <dir>]
+                              [--anchor <cert>]... [--anchor-dir <dir>]... [--well-known-root ID=HASH]... [--catroot <dir>]
 pal fileid hash    <path> --alg sha256,authenticode-sha256,page-sha256,... [--json]
 pal fileid certs   <path|dir|catalog> [--which all|leaf|root | --leaf | --root] --out <dir> [--pem]
 pal fileid compare <a> <b> [--json] [--anchor <cert>]...
@@ -47,7 +47,8 @@ an expired manifest, or a package whose length, SHA-256 or SHA-512 differs.
 - Trust comes only from the command line. With no `--anchor`, signatures
   are checked but no signer is trusted. `--anchor` adds a trust anchor
   certificate (DER or PEM) for code signers, catalog signers and
-  timestamping authorities. `--well-known-root` names an OS root by its
+  timestamping authorities; `--anchor-dir` adds every certificate file in
+  a folder. `--well-known-root` names an OS root by its
   TBS hash; protected binaries such as interpreters are expected to chain
   to one. `--catroot` loads every `*.cat` under a directory (such as the OS
   catalog root) and looks files up in it. Revocation is not fetched

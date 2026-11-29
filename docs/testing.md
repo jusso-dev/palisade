@@ -259,7 +259,7 @@ against the OS's own answers for 500+ OS files on the runner it runs on (Windows
   binaries and program files. Each category's quota is spread evenly over its folder, in name
   order; categories the image lacks are made up from System32 DLLs.
 - **palisade-fileid**: one `pal fileid inspect --paths-from <list> --tiers t0,t1,t2,t3,t5` run,
-  with the machine's trusted roots as `--anchor`s and `System32\CatRoot` as `--catroot`. If pal
+  with the machine's trusted roots exported to a folder for `--anchor-dir` and `System32\CatRoot` as `--catroot`. If pal
   rejects some OS catalogs (it refuses a store it cannot fully verify), the run finds and reports
   them and leaves them out.
 - **The OS** (`xtask/src/os_corpus/os-reference.ps1`): `Get-FileHash` (SHA-256, SHA-1),
