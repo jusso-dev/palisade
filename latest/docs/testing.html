@@ -36,7 +36,7 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-1d8b89d1.js";
+            window.path_to_searchindex_js = "../searchindex-ed3f4217.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-2f9a451d.js"></script>
@@ -425,9 +425,10 @@ them, and only they need a nightly toolchain. There are three projects:</p>
 <li><code>crates/palisade-proto/fuzz</code>, with three targets: <code>trust_set_decode</code>, <code>policy_envelope_decode</code>
 (the signed policy bundle envelope, its verification and delta rebuilding, #325) and
 <code>sntp_reply</code> (the SNTP reply checker behind the server's clock health check, #224).</li>
-<li><code>crates/palisade-agent/fuzz</code>, with two targets: <code>kernel_records</code> (the kernel process provider's
-ETW record decoder and the process monitor that consumes it, #59) and <code>eventlog_records</code> (the
-rendered event-log XML decoder and the ingest chain behind it, #58).</li>
+<li><code>crates/palisade-agent/fuzz</code>, with three targets: <code>kernel_records</code> (the kernel process
+provider's ETW record decoder and the process monitor that consumes it, #59),
+<code>eventlog_records</code> (the rendered event-log XML decoder and the ingest chain behind it, #58) and
+<code>spool_segment</code> (the event spool's segment reader and recovery, #63, #197).</li>
 <li><code>crates/palisade-policy/fuzz</code>, with five targets: <code>fuzz_policy_json</code> (the strict JSON reader,
 the migrating and lenient readers, validation and the evaluator build), <code>fuzz_policy_yaml</code>
 (the YAML reader),

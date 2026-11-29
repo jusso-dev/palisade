@@ -36,7 +36,7 @@
             const path_to_root = "../../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../../searchindex-1d8b89d1.js";
+            window.path_to_searchindex_js = "../../searchindex-ed3f4217.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../../toc-2f9a451d.js"></script>
@@ -278,6 +278,13 @@ file_size_mib = 10                    # 1..=1024; size limit of one log file
 <li><code>eventlog::CHANNEL_SUFFIXES</code> lists the channels by name suffix, marking which ones are optional (MSI and Script is absent on Server Core).</li>
 </ul>
 <p>Still to come, tracked on #58: the <code>EvtSubscribe</code> subscription with bookmarks persisted in the agent local store (ADR 0007), the first-start backfill, channel name resolution, the verbose channel and channel-size management, and the periodic policy store query.</p>
+<h2 id="event-spool-63-197"><a class="header" href="#event-spool-63-197">Event spool (#63, #197)</a></h2>
+<p><code>pipeline</code> holds the durable part of the event pipeline. The agent local store (ADR 0007) is still a proposal, so the spool is a small, auditable segment log behind the <code>pipeline::spool::Spool</code> trait:</p>
+<ul>
+<li><code>pipeline::segment</code> is the file format: a magic, then records of <code>len</code>, CRC-32C and a body (<code>seq</code>, class, time, the event's chain value, the canonical event). The reader is written for untrusted bytes and fuzzed (target <code>spool_segment</code>). It returns every record up to the first incomplete or bad one, and the valid length, so recovery truncates there.</li>
+<li><code>pipeline::storage</code> keeps segments as files (<code>FileStorage</code>, one directory, <code>&lt;class&gt;-&lt;first seq&gt;.seg</code>, and a <code>spool.state</code> file replaced atomically) or in memory (<code>MemoryStorage</code>, which also simulates crashes and full disks for tests).</li>
+<li><code>pipeline::spool::SegmentSpool</code> keeps one chain of segments per class (diagnostic, summary, allowed, info, audit, blocked, security). Segments are 4 MiB and the spool is capped at 512 MiB by default. Unprotected classes may fill 95% of it; to make room the spool deletes whole segments, oldest first, of the lowest class, and blocked and security events go only when the spool is physically full of them. Events older than 30 days are deleted, except blocked and security events. Every deletion and refused record is returned as a <code>Dropped</code> with its class, reason and sequence numbers, for an <code>agent.dropped</code> event; nothing is lost silently. The uploader reads a class in order (<code>pending</code>) and acknowledges up to a sequence number (<code>ack</code>), and wholly acknowledged segments are deleted. Recovery cuts torn or damaged tails and reports them. The state file (acknowledgements and the chain head) has its own CRC and is written only after the segments are synced, so a sequence number is never issued twice.</li>
+</ul>
 <h2 id="platform-layer"><a class="header" href="#platform-layer">Platform layer</a></h2>
 <p>The agent reads the OS only through the <code>palisade_core::platform</code> traits (#29), so its logic can be
 tested on any OS against the mocks in <code>palisade_core::test_util</code>. <code>palisade_agent::platform</code> holds

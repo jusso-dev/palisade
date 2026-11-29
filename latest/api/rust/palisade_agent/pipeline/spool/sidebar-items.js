@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["DropReason","SpoolError","StateStatus"],"struct":["Appended","Damaged","Dropped","Recovery","SegmentSpool","SpoolLimits","SpoolStats"],"trait":["Spool"]};

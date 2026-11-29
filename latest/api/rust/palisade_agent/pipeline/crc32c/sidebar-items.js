@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"fn":["crc32c"],"struct":["Crc32c"]};

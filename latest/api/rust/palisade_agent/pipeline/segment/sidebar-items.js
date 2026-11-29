@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["BODY_FIXED","MAGIC","MAX_PAYLOAD","RECORD_HEADER"],"enum":["Class","Tail"],"fn":["decode","encode"],"struct":["Decoded","StoredRecord","TooLarge"]};

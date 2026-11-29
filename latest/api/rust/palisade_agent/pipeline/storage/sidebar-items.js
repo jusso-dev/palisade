@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["MAX_SEGMENT_READ"],"struct":["FileStorage","MemoryStorage","SegmentId"],"trait":["Storage"]};
