@@ -1,0 +1,307 @@
+//! The development server's readiness routes (#71).
+//!
+//! Like the other `/dev/v1` routes they have **no authentication**: the
+//! development server binds to loopback only, and the real admin API, with
+//! RBAC and audit, is #229. They read the events the development ingest
+//! kept ([`MemoryEvents`]) and the policy published for the development
+//! group, and keep reports in a [`ReportStore`].
+//!
+//! - `POST /dev/v1/readiness` runs an analysis and stores its report. The
+//!   JSON body is optional and every field in it too: `policy` (a policy
+//!   document; default the published one), `candidate` (a document to
+//!   compare with), `devices` (default every enrolled, unrevoked device of
+//!   the group), `until` (seconds; default now) and `params`
+//!   ([`ReadinessParams`]). It answers `201` with the report and its `id`.
+//! - `GET /dev/v1/readiness` lists report summaries, newest first.
+//! - `GET /dev/v1/readiness/{id}` returns one report.
+//! - `GET /dev/v1/readiness/{id}/items?simulated=true|false|any` returns
+//!   the report's top items: those with simulated denies (`true`), those
+//!   blocked outright (`false`), or both (`any`, the default).
+
+use std::collections::BTreeSet;
+use std::sync::Arc;
+
+use axum::Router;
+use axum::body::Bytes;
+use axum::extract::{Path, RawQuery, State};
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use axum::routing::get;
+use palisade_policy::bundle::{BundleLimits, BundleSets, PolicyBundle};
+use palisade_policy::model::PolicyDocument;
+use palisade_policy::validate::ValidatedPolicy;
+use palisade_proto::events::{HostId, TenantId, Uuid7};
+use palisade_proto::pki::Clock;
+use palisade_proto::policy_bundle::envelope::Envelope;
+use serde::Deserialize;
+use serde_json::json;
+
+use super::store::{ReportStore, StoredReport, created_at};
+use super::{ReadinessParams, Report, Request, analyse};
+use crate::enrol::{EnrolStore, MemoryEvents, MemoryStore};
+use crate::problem::Problem;
+
+/// What the routes read and write.
+#[derive(Clone)]
+pub struct DevReadiness {
+    /// The tenant every request acts for.
+    pub tenant: TenantId,
+    /// The group the published policy and the default devices come from.
+    pub group: Uuid7,
+    /// Enrolled devices and published policy.
+    pub store: Arc<MemoryStore>,
+    /// The ingested events.
+    pub events: Arc<MemoryEvents>,
+    /// Where reports go.
+    pub reports: Arc<dyn ReportStore>,
+    /// The clock, for `until` and report times.
+    pub clock: Arc<dyn Clock + Send + Sync>,
+}
+
+impl std::fmt::Debug for DevReadiness {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DevReadiness")
+            .field("tenant", &self.tenant)
+            .field("group", &self.group)
+            .finish_non_exhaustive()
+    }
+}
+
+impl DevReadiness {
+    /// The routes.
+    pub fn routes(self) -> Router {
+        Router::new()
+            .route("/dev/v1/readiness", get(list).post(run))
+            .route("/dev/v1/readiness/{id}", get(one))
+            .route("/dev/v1/readiness/{id}/items", get(items))
+            .with_state(self)
+    }
+
+    /// The policy published for the group, decoded and validated, with its
+    /// library sets.
+    fn published(&self) -> Result<(ValidatedPolicy, BundleSets), String> {
+        let published = self
+            .store
+            .published(self.tenant, self.group)
+            .ok_or("no policy is published for the group; send one as `policy`")?;
+        let limits = BundleLimits::DEFAULT;
+        let envelope = Envelope::decode(&published.envelope, &limits)
+            .map_err(|e| format!("the published envelope does not decode: {e}"))?;
+        let bundle = PolicyBundle::decode(envelope.payload(), &limits)
+            .map_err(|e| format!("the published bundle does not decode: {e}"))?;
+        let policy = bundle
+            .validate()
+            .map_err(|e| format!("the published policy is not valid: {} errors", e.len()))?;
+        Ok((policy, BundleSets::new(&bundle)))
+    }
+
+    fn devices(&self) -> BTreeSet<HostId> {
+        self.store
+            .devices()
+            .into_iter()
+            .filter(|d| d.tenant == self.tenant && d.group == self.group && !d.revoked)
+            .map(|d| d.device)
+            .collect()
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RunBody {
+    #[serde(default)]
+    policy: Option<serde_json::Value>,
+    #[serde(default)]
+    candidate: Option<serde_json::Value>,
+    #[serde(default)]
+    devices: Option<Vec<HostId>>,
+    #[serde(default)]
+    until: Option<i64>,
+    #[serde(default)]
+    params: ReadinessParams,
+}
+
+fn problem(status: StatusCode, detail: impl Into<String>) -> Response {
+    let mut p = Problem::for_status(status);
+    p.detail = detail.into();
+    p.into_response()
+}
+
+fn document(v: &serde_json::Value, what: &str) -> Result<PolicyDocument, Box<Response>> {
+    PolicyDocument::from_json(&v.to_string()).map_err(|e| {
+        Box::new(problem(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            format!("`{what}` is not a policy document: {e}"),
+        ))
+    })
+}
+
+/// A fresh UUIDv7: 48 bits of milliseconds, the version, and random bits.
+fn new_id(now_secs: i64) -> Option<Uuid7> {
+    let mut bytes = [0u8; 16];
+    crate::tls::fill_random(&mut bytes).ok()?;
+    let ms = u64::try_from(now_secs.checked_mul(1000)?)
+        .ok()?
+        .to_be_bytes();
+    bytes.get_mut(..6)?.copy_from_slice(ms.get(2..)?);
+    if let Some(b) = bytes.get_mut(6) {
+        *b = 0x70 | (*b & 0x0f);
+    }
+    if let Some(b) = bytes.get_mut(8) {
+        *b = 0x80 | (*b & 0x3f);
+    }
+    Uuid7::from_bytes(bytes)
+}
+
+async fn run(State(s): State<DevReadiness>, body: Bytes) -> Response {
+    let body: RunBody = if body.is_empty() {
+        RunBody::default()
+    } else {
+        match serde_json::from_slice(&body) {
+            Ok(b) => b,
+            Err(e) => return problem(StatusCode::BAD_REQUEST, format!("bad body: {e}")),
+        }
+    };
+    let (policy, sets) = match &body.policy {
+        Some(v) => match document(v, "policy").map(|d| d.validate()) {
+            Ok(Ok(p)) => (p, None),
+            Ok(Err(errors)) => {
+                return problem(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    format!("`policy` is not valid: {} errors", errors.len()),
+                );
+            }
+            Err(r) => return *r,
+        },
+        None => match s.published() {
+            Ok((p, sets)) => (p, Some(sets)),
+            Err(e) => return problem(StatusCode::CONFLICT, e),
+        },
+    };
+    let candidate = match &body.candidate {
+        Some(v) => match document(v, "candidate") {
+            Ok(d) => Some(d),
+            Err(r) => return *r,
+        },
+        None => None,
+    };
+    let now = created_at(s.clock.now());
+    let devices = body
+        .devices
+        .map_or_else(|| s.devices(), |d| d.into_iter().collect());
+    let events: Vec<_> = s
+        .events
+        .events()
+        .into_iter()
+        .filter(|e| e.tenant_id == s.tenant)
+        .collect();
+    let until = body.until.unwrap_or(now);
+    let params = body.params;
+    let analysed = tokio::task::spawn_blocking(move || {
+        let req = Request {
+            policy: &policy,
+            library: sets.as_ref().map(|s| s as _),
+            candidate,
+            devices,
+            until,
+            params,
+        };
+        analyse(&req, &events)
+    })
+    .await;
+    let report: Report = match analysed {
+        Ok(Ok(r)) => r,
+        Ok(Err(e)) => return problem(StatusCode::UNPROCESSABLE_ENTITY, e.to_string()),
+        Err(_) => return problem(StatusCode::INTERNAL_SERVER_ERROR, "the analysis failed"),
+    };
+    let Some(id) = new_id(now) else {
+        return problem(StatusCode::INTERNAL_SERVER_ERROR, "no report ID");
+    };
+    let stored = match StoredReport::new(id, Some(s.group), now, &report) {
+        Ok(r) => r,
+        Err(e) => return problem(StatusCode::INTERNAL_SERVER_ERROR, e),
+    };
+    if let Err(e) = s.reports.save(s.tenant, stored.clone()).await {
+        tracing::error!(error = %e, "a readiness report could not be stored");
+        return problem(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "the report could not be stored",
+        );
+    }
+    (StatusCode::CREATED, axum::Json(stored)).into_response()
+}
+
+async fn list(State(s): State<DevReadiness>) -> Response {
+    match s.reports.list(s.tenant, None, super::store::MAX_LIST).await {
+        Ok(r) => axum::Json(json!({ "reports": r })).into_response(),
+        Err(e) => {
+            tracing::error!(error = %e, "readiness reports could not be listed");
+            problem(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "the reports could not be read",
+            )
+        }
+    }
+}
+
+async fn fetch(s: &DevReadiness, id: &str) -> Result<StoredReport, Box<Response>> {
+    let id: Uuid7 = id
+        .parse()
+        .map_err(|_| Box::new(problem(StatusCode::BAD_REQUEST, "the ID is not a UUIDv7")))?;
+    match s.reports.get(s.tenant, id).await {
+        Ok(Some(r)) => Ok(r),
+        Ok(None) => Err(Box::new(StatusCode::NOT_FOUND.into_response())),
+        Err(e) => {
+            tracing::error!(error = %e, "a readiness report could not be read");
+            Err(Box::new(problem(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "the report could not be read",
+            )))
+        }
+    }
+}
+
+async fn one(State(s): State<DevReadiness>, Path(id): Path<String>) -> Response {
+    match fetch(&s, &id).await {
+        Ok(r) => axum::Json(r).into_response(),
+        Err(r) => *r,
+    }
+}
+
+async fn items(
+    State(s): State<DevReadiness>,
+    Path(id): Path<String>,
+    RawQuery(q): RawQuery,
+) -> Response {
+    let field = match q.as_deref() {
+        None | Some("" | "simulated=any") => None,
+        Some("simulated=true") => Some("would_block"),
+        Some("simulated=false") => Some("blocked"),
+        Some(_) => {
+            return problem(
+                StatusCode::BAD_REQUEST,
+                "`simulated` is `true`, `false` or `any`",
+            );
+        }
+    };
+    let report = match fetch(&s, &id).await {
+        Ok(r) => r,
+        Err(r) => return *r,
+    };
+    let all = report
+        .report
+        .get("top_items")
+        .and_then(serde_json::Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let items: Vec<serde_json::Value> = all
+        .into_iter()
+        .filter(|i| {
+            field.is_none_or(|f| {
+                i.pointer(&format!("/totals/{f}"))
+                    .and_then(serde_json::Value::as_u64)
+                    .is_some_and(|n| n > 0)
+            })
+        })
+        .collect();
+    axum::Json(json!({ "items": items })).into_response()
+}

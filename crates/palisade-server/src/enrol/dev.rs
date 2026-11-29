@@ -49,6 +49,8 @@ pub struct DevServer {
     pub repo: Arc<MemoryRepository>,
     /// The authority, to sign policy bundles.
     pub authority: Arc<Authority>,
+    /// The clock the service runs on.
+    pub clock: Arc<dyn Clock + Send + Sync>,
     /// The registration code, to give the agent.
     pub code: Code,
     /// The CA pin agents are installed with: `sha256/<hex>` of the root key.
@@ -214,7 +216,7 @@ impl DevServer {
             repo.clone(),
             authority.clone(),
             pepper,
-            clock,
+            Arc::clone(&clock),
             settings,
         );
         let events_file = dir.join(EVENTS_FILE);
@@ -228,6 +230,7 @@ impl DevServer {
             events_file,
             repo,
             authority,
+            clock,
             code,
             ca_pin,
             cert_file,
@@ -256,6 +259,25 @@ impl DevServer {
                 service: Arc::clone(&self.service),
                 repo: Arc::clone(&self.repo),
             })
+    }
+
+    /// The development readiness routes (#71), over the development
+    /// tenant, group, devices and events, with reports in memory
+    /// ([`crate::lookback::routes`]). Like [`Self::dev_routes`], they have
+    /// no authentication.
+    pub fn readiness_routes(&self) -> axum::Router {
+        let (Some(tenant), Ok(group)) = (dev_tenant(), DEV_GROUP.parse::<Uuid7>()) else {
+            return axum::Router::new();
+        };
+        crate::lookback::routes::DevReadiness {
+            tenant,
+            group,
+            store: Arc::clone(&self.store),
+            events: Arc::clone(&self.events),
+            reports: Arc::new(crate::lookback::store::MemoryReports::default()),
+            clock: Arc::clone(&self.clock),
+        }
+        .routes()
     }
 
     /// Signs `bundle` and publishes it for the development group.
