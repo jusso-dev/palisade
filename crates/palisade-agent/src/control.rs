@@ -16,6 +16,7 @@
 //! | `SESSIONCHANGE` | [`HostEvent::Session`] | ETW (#59), multi-session support (#68) |
 //! | `PARAMCHANGE` | [`HostEvent::ParamChange`] | the `config` subsystem: reload the local file |
 //! | `TIMECHANGE` | [`HostEvent::TimeChange`] | the clock monitor (ISM-0988) |
+//! | user control [`UNLOCK_CONTROL`](crate::tamper::UNLOCK_CONTROL) | [`HostEvent::UnlockRequested`] | the `tamper` subsystem: take up the unlock session (#222) |
 //!
 //! Volume arrival and removal (`DEVICEEVENT`, for inventory #60) need a
 //! device-interface registration that the `windows-service` crate does not
@@ -87,6 +88,10 @@ pub enum HostEvent {
     ParamChange,
     /// The system time was changed.
     TimeChange,
+    /// `palisade-agent --unlock` opened an unlock session in the protected
+    /// state (#222). The event carries nothing; the session is read from
+    /// the state, so a forged control finds nothing to take up.
+    UnlockRequested,
 }
 
 /// Decides whether the service accepts `STOP` from the SCM (#56, #220).
@@ -103,14 +108,17 @@ pub enum HostEvent {
 /// calling freed memory (see `palisade_agent::service`). A `STOP` already in
 /// flight when the gate closes is therefore still honoured, and logged.
 ///
-/// Tamper protection (#220) and the break-glass unlock (#222) implement this.
-/// Until they land, [`AllowStop`] is used.
+/// Tamper protection (#220) and the break-glass unlock (#222) implement this
+/// with [`crate::tamper::Guard`] once the device is enrolled; before that
+/// (and in console mode) [`AllowStop`] is used.
 pub trait TamperGuard: Send + Sync + 'static {
     /// Whether a `STOP` is allowed now, and every later change of it.
     fn stop_permission(&self) -> watch::Receiver<bool>;
 }
 
-/// A [`TamperGuard`] that always allows `STOP`: the M1 default until #220.
+/// A [`TamperGuard`] that always allows `STOP`: used before enrolment, when
+/// no trust set exists to verify an unlock token against, and in console
+/// mode.
 #[derive(Debug)]
 pub struct AllowStop {
     allowed: watch::Sender<bool>,
@@ -139,7 +147,7 @@ pub enum Control {
     Event(HostEvent),
 }
 
-/// The default guard for this build.
+/// The guard that always allows `STOP` ([`AllowStop`]).
 pub fn default_guard() -> Arc<dyn TamperGuard> {
     Arc::new(AllowStop::default())
 }
