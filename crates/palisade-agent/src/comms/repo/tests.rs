@@ -1243,12 +1243,18 @@ impl FileAccess for FlakyIdentity {
     }
     fn identity(&self, s: &Sha256Hex, r: bool) -> Option<serde_json::Value> {
         use std::sync::atomic::Ordering::Relaxed;
-        if self
-            .misses
-            .try_update(Relaxed, Relaxed, |m| m.checked_sub(1))
-            .is_ok()
-        {
-            return None;
+        // A compare-exchange loop rather than `try_update`, which is not
+        // stable on the MSRV (and `fetch_update` is deprecated on the
+        // pinned toolchain).
+        let mut current = self.misses.load(Relaxed);
+        while let Some(next) = current.checked_sub(1) {
+            match self
+                .misses
+                .compare_exchange_weak(current, next, Relaxed, Relaxed)
+            {
+                Ok(_) => return None,
+                Err(actual) => current = actual,
+            }
         }
         self.files.identity(s, r)
     }

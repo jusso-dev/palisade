@@ -3433,7 +3433,7 @@ fn attribute_unknowns_are_reported_only_after_an_allow() {
     let deny = rule(
         2,
         "Narrow to admins",
-        { serde_json::json!({"not": crit("user.groups", "member_of", &[IT_ADMINS])}) },
+        serde_json::json!({"not": crit("user.groups", "member_of", &[IT_ADMINS])}),
         serde_json::json!({"type": "deny", "unknown_as": "match"}),
     );
     let o = object(
