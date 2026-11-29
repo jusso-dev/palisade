@@ -154,6 +154,12 @@ pub struct TrustArgs {
     /// signers and timestamping authorities. Repeatable.
     #[arg(long = "anchor", value_name = "CERT", action = ArgAction::Append)]
     anchors: Vec<PathBuf>,
+    /// Every certificate file (`*.cer`, `*.crt`, `*.der`, `*.pem`) directly
+    /// in this directory is a trust anchor, as with --anchor. Repeatable.
+    /// Keeps the command line short when there are many anchors, such as
+    /// an OS root store export.
+    #[arg(long = "anchor-dir", value_name = "DIR", action = ArgAction::Append)]
+    anchor_dirs: Vec<PathBuf>,
     /// A well-known OS root, as ID=TBS-HASH (hex). Repeatable. Protected
     /// binaries are expected to chain to one of these.
     #[arg(long = "well-known-root", value_name = "ID=HASH", action = ArgAction::Append)]
@@ -292,7 +298,11 @@ struct Trust {
 impl Trust {
     fn load(args: &TrustArgs) -> Result<Self, Failure> {
         let mut code = TrustConfig::new();
-        for path in &args.anchors {
+        let mut anchors = args.anchors.clone();
+        for dir in &args.anchor_dirs {
+            anchors.extend(anchor_files(dir)?);
+        }
+        for path in &anchors {
             let bytes = fs::read(path)
                 .map_err(|e| Failure::Usage(format!("cannot read {}: {e}", path.display())))?;
             let der = pem_or_der(&bytes);
@@ -468,6 +478,34 @@ fn resolve_folder(path: &str) -> Option<NormalizedPath> {
 #[cfg(not(windows))]
 const fn resolve_folder(_path: &str) -> Option<NormalizedPath> {
     None
+}
+
+/// The certificate files directly in `dir`, in name order.
+fn anchor_files(dir: &Path) -> Result<Vec<PathBuf>, Failure> {
+    let entries = fs::read_dir(dir)
+        .map_err(|e| Failure::Usage(format!("--anchor-dir {}: {e}", dir.display())))?;
+    let mut files: Vec<PathBuf> = entries
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .filter(|p| p.is_file())
+        .filter(|p| {
+            p.extension().and_then(|x| x.to_str()).is_some_and(|x| {
+                ["cer", "crt", "der", "pem"]
+                    .iter()
+                    .any(|c| x.eq_ignore_ascii_case(c))
+            })
+        })
+        .collect();
+    files.sort();
+    if files.is_empty() {
+        // An empty anchor directory trusts nothing, which is never what
+        // was meant.
+        return Err(Failure::Usage(format!(
+            "--anchor-dir {}: no certificate files there",
+            dir.display()
+        )));
+    }
+    Ok(files)
 }
 
 /// The DER of a PEM certificate, or `bytes` as they are.
@@ -805,6 +843,7 @@ fn walk(dir: &Path, recursive: bool) -> Vec<Result<PathBuf, (PathBuf, io::Error)
 fn hash(path: &Path, algs: &[HashKind], json_out: bool) -> Result<ExitCode, Failure> {
     let trust = Trust::load(&TrustArgs {
         anchors: Vec::new(),
+        anchor_dirs: Vec::new(),
         well_known_roots: Vec::new(),
         catroot: None,
         no_protected_list: true,

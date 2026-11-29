@@ -51,8 +51,12 @@ const VS_VERSION_INFO_ID: u16 = 1;
 /// The standard manifest IDs: process, isolation-aware DLL, and
 /// isolation-aware DLL without static imports.
 const STANDARD_MANIFEST_IDS: [u16; 3] = [1, 2, 3];
-/// `LANG_NEUTRAL`.
-const LANG_NEUTRAL: u16 = 0;
+/// The languages a standard lookup prefers, best first, as the loader
+/// tries them when no UI language matches: `LANG_NEUTRAL`, English (United
+/// States) and English. Identity must not depend on the machine's UI
+/// language, so that step is left out; a multi-language image with none of
+/// these falls back to its first numeric language, as the loader does.
+const PREFERRED_LANGUAGES: [u16; 3] = [0x0000, 0x0409, 0x0009];
 
 /// Well-known resource type IDs.
 pub mod resource_type {
@@ -120,10 +124,12 @@ pub struct ResourceSummary {
     /// [`version_resource`](Self::version_resource) for identity.
     pub version_entries: Vec<ResourceData>,
     /// The version resource the OS loads, found by loader-style lookup:
-    /// type 16 → name ID 1 (`VS_VERSION_INFO`) → the language-neutral leaf
-    /// if there is one, otherwise the first numeric language. Named
-    /// languages are never chosen. When an image carries several languages
-    /// the OS may pick another by UI language; all of them are in
+    /// type 16 → name ID 1 (`VS_VERSION_INFO`) → the language chosen as the
+    /// loader does on an English (United States) system: language-neutral,
+    /// then English (United States), then English, then the first numeric
+    /// language. Named languages are never chosen. The OS tries the user's
+    /// UI languages before English, so on another UI language it may pick
+    /// another; all of them are in
     /// [`version_languages`](Self::version_languages).
     pub version_resource: Option<ResourceData>,
     /// Every numeric-language leaf under type 16 → name ID 1, in directory
@@ -380,8 +386,9 @@ impl<'a> Tree<'a> {
     }
 
     /// Loader-style lookup of type `type_id` → name ID `name_id`. Returns
-    /// the chosen leaf (language-neutral first, otherwise the first numeric
-    /// language), the numeric-language leaves, at most
+    /// the chosen leaf (the first of [`PREFERRED_LANGUAGES`] present,
+    /// otherwise the first numeric language), the numeric-language leaves,
+    /// at most
     /// [`MAX_KEPT_RESOURCES`], and whether an entry for `name_id` may
     /// exist: `true` when it does (even one of the wrong shape, or with no
     /// readable leaf), and also when that cannot be ruled out, because the
@@ -414,7 +421,9 @@ impl<'a> Tree<'a> {
             return (None, Vec::new(), true);
         }
         let mut languages = Vec::new();
-        let mut neutral = None;
+        // The best preferred leaf so far, with its rank in
+        // `PREFERRED_LANGUAGES`.
+        let mut preferred: Option<(usize, ResourceData)> = None;
         for entry in self.id_entries(name_dir.target_offset(), warnings) {
             if entry.is_directory() {
                 continue;
@@ -426,13 +435,16 @@ impl<'a> Tree<'a> {
                 );
                 continue;
             };
-            // Once the list is full, only a first language-neutral leaf can
-            // still change the result, so other leaves are not mapped. The
-            // ID scan itself continues, so ordering is still checked and a
-            // later neutral entry can still win.
+            // Once the list is full, only a better preferred leaf can still
+            // change the result, so other leaves are not mapped. The ID scan
+            // itself continues, so ordering is still checked and a later
+            // preferred entry can still win.
             let keep = languages.len() < MAX_KEPT_RESOURCES;
-            let could_be_neutral = lang == LANG_NEUTRAL && neutral.is_none();
-            if !keep && !could_be_neutral {
+            let rank = PREFERRED_LANGUAGES
+                .iter()
+                .position(|p| *p == lang)
+                .filter(|r| preferred.as_ref().is_none_or(|(best, _)| r < best));
+            if !keep && rank.is_none() {
                 continue;
             }
             let path = [
@@ -443,14 +455,16 @@ impl<'a> Tree<'a> {
             let Some(leaf) = self.leaf(&entry, path, warnings) else {
                 continue;
             };
-            if could_be_neutral {
-                neutral = Some(leaf.clone());
+            if let Some(rank) = rank {
+                preferred = Some((rank, leaf.clone()));
             }
             if keep {
                 languages.push(leaf);
             }
         }
-        let chosen = neutral.or_else(|| languages.first().cloned());
+        let chosen = preferred
+            .map(|(_, leaf)| leaf)
+            .or_else(|| languages.first().cloned());
         (chosen, languages, true)
     }
 

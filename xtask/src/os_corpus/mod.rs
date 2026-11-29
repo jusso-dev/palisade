@@ -180,40 +180,37 @@ fn run_pal(
     Ok((records, err))
 }
 
-/// The anchor certificates `pal` accepts: it refuses to start on one it
-/// cannot parse, so those are dropped (and reported) one at a time.
+/// The `--anchor-dir` arguments for the exported roots. pal refuses to
+/// start on a certificate it cannot parse, so those are removed from the
+/// folder (and reported) one at a time.
 fn usable_anchors(
     pal: &Path,
     probe: &Path,
     roots: &Path,
 ) -> Result<(Vec<String>, Vec<String>), String> {
-    let mut certs: Vec<PathBuf> = std::fs::read_dir(roots)
-        .map_err(|e| format!("cannot list {}: {e}", roots.display()))?
-        .filter_map(Result::ok)
-        .map(|e| e.path())
-        .filter(|p| p.extension().is_some_and(|x| x == "cer"))
-        .collect();
-    certs.sort();
+    let args = vec!["--anchor-dir".to_owned(), roots.display().to_string()];
     let mut dropped = Vec::new();
     loop {
-        if certs.is_empty() {
-            return Err("pal accepts none of the machine's trusted roots".into());
-        }
-        let args: Vec<String> = certs
-            .iter()
-            .flat_map(|c| ["--anchor".to_owned(), c.display().to_string()])
-            .collect();
         let mut c = Command::new(pal);
         c.args(["fileid", "inspect", "--json", "--tiers", "t0"])
             .arg(probe)
             .args(&args)
             .stdin(Stdio::null());
         let (_, _, err) = output(c, "pal")?;
-        let bad = certs
-            .iter()
-            .position(|c| err.contains(&format!("{} is not a certificate", c.display())));
+        let bad = std::fs::read_dir(roots)
+            .map_err(|e| format!("cannot list {}: {e}", roots.display()))?
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .find(|p| err.contains(&format!("{} is not a certificate", p.display())));
         match bad {
-            Some(i) => dropped.push(certs.remove(i).display().to_string()),
+            Some(p) => {
+                std::fs::remove_file(&p)
+                    .map_err(|e| format!("cannot remove {}: {e}", p.display()))?;
+                dropped.push(p.display().to_string());
+            }
+            None if err.contains("--anchor-dir") => {
+                return Err(format!("pal refused the exported roots: {err}"));
+            }
             None => return Ok((args, dropped)),
         }
     }

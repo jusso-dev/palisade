@@ -259,7 +259,7 @@ against the OS's own answers for 500+ OS files on the runner it runs on (Windows
   binaries and program files. Each category's quota is spread evenly over its folder, in name
   order; categories the image lacks are made up from System32 DLLs.
 - **palisade-fileid**: one `pal fileid inspect --paths-from <list> --tiers t0,t1,t2,t3,t5` run,
-  with the machine's trusted roots as `--anchor`s and `System32\CatRoot` as `--catroot`. If pal
+  with the machine's trusted roots exported to a folder for `--anchor-dir` and `System32\CatRoot` as `--catroot`. If pal
   rejects some OS catalogs (it refuses a store it cannot fully verify), the run finds and reports
   them and leaves them out.
 - **The OS** (`xtask/src/os_corpus/os-reference.ps1`): `Get-FileHash` (SHA-256, SHA-1),
@@ -281,6 +281,25 @@ catalog lookup); a version string the OS read from the `.mui` satellite; mismatc
 more-permissive answer, any mismatch of a hash, version quad or installer code, fewer than 500
 compared files, or osquery returning nothing with `--require-osquery`. Mismatches of free-text
 version strings and signer names are reported, not failed.
+
+Two OS answers are not the file's own, and are counted apart rather than as mismatches:
+
+- **osquery's `file.file_version` on OS files.** osquery reads `VS_FIXEDFILEINFO` with
+  `GetFileVersionInfoW`, and its manifest declares no `supportedOS` compatibility, so Windows shows
+  it the version a manifest-less process sees: `6.2.<build>.<revision>` for an OS file that is
+  `10.0.<build>.<revision>`. `FileVersionInfo` reads the real quad, and is gated as before. A
+  `6.2` from osquery with the same build and revision as palisade-fileid's later version counts
+  as `os_compat_version`; any other difference still fails.
+- **A signer the OS takes from a catalog palisade-fileid did not match.** For a file listed in a
+  catalog, `Get-AuthenticodeSignature` and osquery name the catalog's signer even when the file
+  also carries an embedded signature. palisade-fileid does not yet match scripts against catalogs
+  (#51), so for a signed script listed in a catalog it names the embedded signer instead; that
+  counts as palisade-fileid unknown, not a signer mismatch.
+
+The version resource palisade-fileid reads is the one the loader picks on an English (United
+States) system: language-neutral, then English (United States), then English, then the first
+language. The user's UI languages come before English for the OS, so the machine's language does
+not change palisade-fileid's choice.
 
 The report goes to the job log and summary (no artefact upload is allowed), and `summary.json`
 to `--out`. The committed `testdata/os-corpus/windows-<arch>.json` is a run's summary, counts per

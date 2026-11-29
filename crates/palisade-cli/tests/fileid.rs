@@ -635,6 +635,46 @@ fn inspect_paths_from_a_list() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// `--anchor-dir` trusts every certificate file in a folder, like the same
+/// files given with `--anchor`; an empty or missing folder is refused.
+#[test]
+fn anchor_dir_trusts_the_certificates_in_it() {
+    let dir = tempdir("anchor-dir");
+    let roots = dir.join("roots");
+    std::fs::create_dir(&roots).unwrap();
+    std::fs::copy(corpus("ca.der"), roots.join("ca.CER")).unwrap();
+    std::fs::write(roots.join("notes.txt"), b"not a certificate").unwrap();
+    let file = staged(&dir, "signed-tool.exe", "a.exe");
+    let o = run(&[
+        "fileid",
+        "inspect",
+        file.to_str().unwrap(),
+        "--json",
+        "--tiers",
+        "t0..t3",
+        "--anchor-dir",
+        roots.to_str().unwrap(),
+    ]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let v: Value = serde_json::from_str(&stdout(&o)).unwrap();
+    assert_eq!(v["signing_state"]["value"]["state"], "trusted");
+
+    let empty = dir.join("empty");
+    std::fs::create_dir(&empty).unwrap();
+    for bad in [empty, dir.join("absent")] {
+        let o = run(&[
+            "fileid",
+            "inspect",
+            file.to_str().unwrap(),
+            "--anchor-dir",
+            bad.to_str().unwrap(),
+        ]);
+        assert_eq!(o.status.code(), Some(2));
+        assert!(String::from_utf8_lossy(&o.stderr).contains("--anchor-dir"));
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// A bad `--catroot` is an error, not an empty store.
 #[test]
 fn bad_catroot_fails() {
