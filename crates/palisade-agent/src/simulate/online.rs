@@ -16,7 +16,11 @@
 //!    acknowledged.
 //!
 //! The device key is sealed with a process-only key on every OS: the fake
-//! agent is a development tool, and enrols afresh on every run.
+//! agent is a development tool, and enrols afresh on every run. Each run
+//! keeps its identity in a fresh directory under the configured data
+//! directory, so an identity sealed by an earlier run (which no later
+//! process can open) never stops a new enrolment, and the real agent's
+//! identity is never touched.
 
 #![forbid(unsafe_code)]
 
@@ -63,6 +67,45 @@ pub async fn run_online(
     let facts = device_facts(&scenario.device.hostname)
         .ok_or_else(|| SimulateError("the scenario's hostname is not valid".into()))?;
     let protector = MemoryProtector::new().map_err(|e| SimulateError(e.to_string()))?;
+    let run_dir = fresh_dir(&config.data_dir)?;
+    let config = &CommsConfig {
+        data_dir: run_dir.clone(),
+        ..config.clone()
+    };
+    let result = enrol_and_upload(scenario, config, protector, facts).await;
+    let _ = std::fs::remove_dir_all(&run_dir);
+    result
+}
+
+/// A new, empty directory under `parent`.
+pub(crate) fn fresh_dir(parent: &std::path::Path) -> Result<std::path::PathBuf, SimulateError> {
+    std::fs::create_dir_all(parent)
+        .map_err(|e| SimulateError(format!("cannot create {}: {e}", parent.display())))?;
+    for n in 0u32..1000 {
+        let dir = parent.join(format!("simulate-{}-{n}", std::process::id()));
+        match std::fs::create_dir(&dir) {
+            Ok(()) => return Ok(dir),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => {
+                return Err(SimulateError(format!(
+                    "cannot create {}: {e}",
+                    dir.display()
+                )));
+            }
+        }
+    }
+    Err(SimulateError(format!(
+        "no free run directory under {}",
+        parent.display()
+    )))
+}
+
+async fn enrol_and_upload(
+    scenario: &Scenario,
+    config: &CommsConfig,
+    protector: MemoryProtector,
+    facts: palisade_proto::comms::DeviceFacts,
+) -> Result<OnlineReport, SimulateError> {
     let (identity, store) = load_or_enrol(config, Box::new(protector), facts, now())
         .await
         .map_err(|e| SimulateError(format!("enrolment: {e}")))?;

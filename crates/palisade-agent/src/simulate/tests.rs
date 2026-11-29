@@ -277,3 +277,20 @@ fn an_unsigned_step_does_not_inherit_an_earlier_signature() {
     assert_eq!(last.pid, Some(6345));
     assert!(last.signers.is_empty());
 }
+
+#[test]
+fn each_online_run_gets_a_fresh_directory() {
+    let parent = std::env::temp_dir().join(format!("palisade-sim-dirs-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&parent);
+    // An identity left by an earlier run (sealed by a key no process has
+    // any more) sits in the parent; runs never look there.
+    std::fs::create_dir_all(&parent).unwrap();
+    std::fs::write(parent.join("identity.bin"), b"sealed by a gone process").unwrap();
+    let a = super::online::fresh_dir(&parent).unwrap();
+    let b = super::online::fresh_dir(&parent).unwrap();
+    assert_ne!(a, b);
+    assert!(a.starts_with(&parent) && std::fs::read_dir(&a).unwrap().next().is_none());
+    let blocked = parent.join("identity.bin").join("x");
+    assert!(super::online::fresh_dir(&blocked).is_err());
+    let _ = std::fs::remove_dir_all(&parent);
+}

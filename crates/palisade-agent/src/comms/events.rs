@@ -50,6 +50,11 @@ pub enum UploadError {
     BadReply,
     /// The server acknowledged nothing for too many attempts in a row.
     Stalled,
+    /// One event is larger than a whole batch may be.
+    TooLarge {
+        /// Its sequence number.
+        seq: u64,
+    },
 }
 
 impl std::fmt::Display for UploadError {
@@ -59,6 +64,9 @@ impl std::fmt::Display for UploadError {
             Self::Refused(status) => write!(f, "the server refused the events ({status})"),
             Self::BadReply => f.write_str("the event upload reply is malformed"),
             Self::Stalled => f.write_str("the server acknowledged no events; giving up"),
+            Self::TooLarge { seq } => {
+                write!(f, "event {seq} alone is larger than an upload batch")
+            }
         }
     }
 }
@@ -153,11 +161,7 @@ pub async fn deliver_all(
     let mut rest = events;
     let mut failures = 0u32;
     while !rest.is_empty() {
-        let batch: Vec<&[u8]> = rest
-            .iter()
-            .take(ingest::MAX_BATCH_EVENTS)
-            .map(|(_, e)| e.as_slice())
-            .collect();
+        let batch = next_batch(rest)?;
         report.batches = report.batches.saturating_add(1);
         let (asked, error) = match uploader.send(&batch).await {
             Ok(Delivered::UpTo { seq, ack }) => {
@@ -191,6 +195,31 @@ pub async fn deliver_all(
         tokio::time::sleep(asked.unwrap_or(backoff)).await;
     }
     Ok(report)
+}
+
+/// The longest prefix of `events` that fits one batch: at most
+/// [`ingest::MAX_BATCH_EVENTS`] events, and a body (envelope and separators
+/// included) of at most [`ingest::MAX_EVENTS_BODY`] bytes.
+///
+/// # Errors
+///
+/// [`UploadError::TooLarge`] when the first event alone does not fit.
+fn next_batch(events: &[(u64, Vec<u8>)]) -> Result<Vec<&[u8]>, UploadError> {
+    // `{"events":[` and `]}`.
+    let mut size = ingest::write_batch(std::iter::empty()).len();
+    let mut batch = Vec::new();
+    for (seq, event) in events.iter().take(ingest::MAX_BATCH_EVENTS) {
+        let add = event.len() + usize::from(!batch.is_empty());
+        if size.saturating_add(add) > ingest::MAX_EVENTS_BODY {
+            if batch.is_empty() {
+                return Err(UploadError::TooLarge { seq: *seq });
+            }
+            break;
+        }
+        size += add;
+        batch.push(event.as_slice());
+    }
+    Ok(batch)
 }
 
 #[cfg(test)]
@@ -230,9 +259,40 @@ mod tests {
         assert!(refused.to_string().contains("403"));
         assert!(UploadError::BadReply.to_string().contains("malformed"));
         assert!(
+            UploadError::TooLarge { seq: 3 }
+                .to_string()
+                .contains("event 3")
+        );
+        assert!(
             UploadError::Transport(TransportError::Timeout)
                 .to_string()
                 .contains("timed out")
         );
+    }
+
+    #[test]
+    fn batches_are_cut_by_count_and_by_body_size() {
+        let small: Vec<(u64, Vec<u8>)> = (0..1500).map(|s| (s, b"{}".to_vec())).collect();
+        assert_eq!(next_batch(&small).unwrap().len(), ingest::MAX_BATCH_EVENTS);
+        assert!(next_batch(&[]).unwrap().is_empty());
+
+        // Each event a quarter of the limit: three fit with the envelope,
+        // a fourth would not.
+        let quarter = ingest::MAX_EVENTS_BODY / 4;
+        let big: Vec<(u64, Vec<u8>)> = (0..5).map(|s| (s, vec![b'x'; quarter])).collect();
+        let batch = next_batch(&big).unwrap();
+        assert_eq!(batch.len(), 3);
+        let body = ingest::write_batch(batch.iter().copied());
+        assert!(body.len() <= ingest::MAX_EVENTS_BODY);
+
+        // Exactly the limit fits; one byte more does not.
+        let envelope = ingest::write_batch(std::iter::empty()).len();
+        let exact = vec![(0, vec![b'x'; ingest::MAX_EVENTS_BODY - envelope])];
+        assert_eq!(next_batch(&exact).unwrap().len(), 1);
+        let over = vec![(7, vec![b'x'; ingest::MAX_EVENTS_BODY - envelope + 1])];
+        assert!(matches!(
+            next_batch(&over),
+            Err(UploadError::TooLarge { seq: 7 })
+        ));
     }
 }
