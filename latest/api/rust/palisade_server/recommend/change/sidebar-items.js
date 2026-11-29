@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["RECOMMENDED_SET","RECOMMENDED_TAG"],"enum":["ChangeError"],"fn":["revert","with_rules"],"struct":["PolicyChange"]};

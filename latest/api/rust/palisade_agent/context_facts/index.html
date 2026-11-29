@@ -3,10 +3,10 @@
 <code>settings.condition_budget_ms</code> and the criteria’s <code>evaluate:</code> cadences
 (#329, #411).</p>
 <p><code>palisade_policy</code> only evaluates the facts it is given
-(<a href="../../palisade_policy/context/struct.EvaluationContext.html" title="struct palisade_policy::context::EvaluationContext"><code>EvaluationContext</code></a>, <a href="../../palisade_policy/context/probe/enum.Probe.html" title="enum palisade_policy::context::probe::Probe"><code>Probe</code></a>); it never reads the system (ADR
+([<code>EvaluationContext</code>], [<code>Probe</code>]); it never reads the system (ADR
 0003). This module is the agent’s half: <a href="struct.ContextCollector.html#method.collect" title="method palisade_agent::context_facts::ContextCollector::collect"><code>ContextCollector::collect</code></a>
-fills an <a href="../../palisade_policy/context/struct.EvaluationContext.html" title="struct palisade_policy::context::EvaluationContext"><code>EvaluationContext</code></a> with exactly what the current policy’s
-rules reference (<a href="../../palisade_policy/context/probe/fn.probe_targets.html" title="fn palisade_policy::context::probe::probe_targets"><code>probe_targets</code></a>), before the decision.</p>
+fills an [<code>EvaluationContext</code>] with exactly what the current policy’s
+rules reference ([<code>probe_targets</code>]), before the decision.</p>
 <h2 id="the-budget"><a class="doc-anchor" href="#the-budget">§</a>The budget</h2>
 <p><code>condition_budget_ms</code> is the most time collecting one rule’s warm and
 cold facts may take. Every probe of a decision starts at once, from one
@@ -24,14 +24,14 @@ the same target waits for that read), and at most
 decision thread while the cold reads proceed. None starts after the
 deadline, and one that finishes after it is not used.</li>
 </ul>
-<p>A fact not collected by the deadline is <a href="../../palisade_policy/context/probe/enum.Probe.html#variant.TimedOut" title="variant palisade_policy::context::probe::Probe::TimedOut"><code>Probe::TimedOut</code></a>, never
+<p>A fact not collected by the deadline is [<code>Probe::TimedOut</code>], never
 absent or false, so every criterion on it is unknown with the trace note
 <code>condition_timeout</code>, and the decision is not cached (ADR 0018). A read
 that fails (access denied, a malformed path, an unreadable hive) is left
 out of the table, so its criteria are unknown too, without the note.</p>
 <h2 id="cadences"><a class="doc-anchor" href="#cadences">§</a>Cadences</h2>
 <p>A probe whose criteria name an <code>evaluate:</code> cadence is cached until the
-cadence says to refresh it (<a href="../../palisade_policy/model/tree/enum.Cadence.html" title="enum palisade_policy::model::tree::Cadence"><code>Cadence</code></a>):</p>
+cadence says to refresh it ([<code>Cadence</code>]):</p>
 <ul>
 <li><code>once_per_session</code>: per logon session. <a href="struct.ContextCollector.html#method.invalidate_session" title="method palisade_agent::context_facts::ContextCollector::invalidate_session"><code>ContextCollector::invalidate_session</code></a>
 drops a session’s entries at logoff, so a reused session ID starts
@@ -50,7 +50,7 @@ again.</p>
 <code>HKU\&lt;sid&gt;</code>. <code>HKCR</code> merges the user’s classes over the machine’s, as
 Windows does per key: if <code>HKU\&lt;sid&gt;\Software\Classes\&lt;key&gt;</code> exists, it
 answers; otherwise <code>HKLM\Software\Classes\&lt;key&gt;</code> does. Both need the
-user’s SID (<a href="../../palisade_policy/context/struct.UserContext.html" title="struct palisade_policy::context::UserContext"><code>UserContext::sid</code></a>),
+user’s SID (<a href="palisade_policy::context::UserContext"><code>UserContext::sid</code></a>),
 and without it their probes are left out.</p>
 <h2 id="where-the-agent-calls-it"><a class="doc-anchor" href="#where-the-agent-calls-it">§</a>Where the agent calls it</h2>
 <p>The execution path is not wired yet (#58, #59, #113). Its seam: before
@@ -61,6 +61,6 @@ registry (<a href="struct.Sources.html" title="struct palisade_agent::context_fa
 new policy’s probes are simply not in the table, so they are unknown.</p>
 </div></details><h2 id="structs" class="section-header">Structs<a href="#structs" class="anchor">§</a></h2><dl class="item-table"><dt><a class="struct" href="struct.Collected.html" title="struct palisade_agent::context_facts::Collected">Collected</a></dt><dd>What one <a href="struct.ContextCollector.html#method.collect" title="method palisade_agent::context_facts::ContextCollector::collect"><code>ContextCollector::collect</code></a> did.</dd><dt><a class="struct" href="struct.ContextCollector.html" title="struct palisade_agent::context_facts::ContextCollector">Context<wbr>Collector</a></dt><dd>Collects context facts for decisions. Shared by every decision thread.</dd><dt><a class="struct" href="struct.Files.html" title="struct palisade_agent::context_facts::Files">Files</a></dt><dd>A <a href="trait.FileProbe.html" title="trait palisade_agent::context_facts::FileProbe"><code>FileProbe</code></a> over a platform <a href="../../palisade_core/platform/trait.FileSystem.html" title="trait palisade_core::platform::FileSystem"><code>FileSystem</code></a>, such as
 <a href="../platform/struct.StdFileSystem.html" title="struct palisade_agent::platform::StdFileSystem"><code>StdFileSystem</code></a> or the Windows one.</dd><dt><a class="struct" href="struct.Sources.html" title="struct palisade_agent::context_facts::Sources">Sources</a></dt><dd>The warm sources of one decision.</dd></dl><h2 id="enums" class="section-header">Enums<a href="#enums" class="anchor">§</a></h2><dl class="item-table"><dt><a class="enum" href="enum.FsKind.html" title="enum palisade_agent::context_facts::FsKind">FsKind</a></dt><dd>What is at a file-system path.</dd></dl><h2 id="constants" class="section-header">Constants<a href="#constants" class="anchor">§</a></h2><dl class="item-table"><dt><a class="constant" href="constant.MAX_CACHED_PROBES.html" title="constant palisade_agent::context_facts::MAX_CACHED_PROBES">MAX_<wbr>CACHED_<wbr>PROBES</a></dt><dd>Most cached probes. When full, the cache is emptied and fills again.</dd><dt><a class="constant" href="constant.MAX_COLD_IN_FLIGHT.html" title="constant palisade_agent::context_facts::MAX_COLD_IN_FLIGHT">MAX_<wbr>COLD_<wbr>IN_<wbr>FLIGHT</a></dt><dd>Most cold reads in flight at once. A read that cannot start is
-<a href="../../palisade_policy/context/probe/enum.Probe.html#variant.TimedOut" title="variant palisade_policy::context::probe::Probe::TimedOut"><code>Probe::TimedOut</code></a>.</dd><dt><a class="constant" href="constant.MAX_PROBE_TEXT_BYTES.html" title="constant palisade_agent::context_facts::MAX_PROBE_TEXT_BYTES">MAX_<wbr>PROBE_<wbr>TEXT_<wbr>BYTES</a></dt><dd>Longest text a probe records, in bytes. A longer environment variable or
-registry value is <a href="../../palisade_policy/context/probe/enum.Probe.html#variant.Other" title="variant palisade_policy::context::probe::Probe::Other"><code>Probe::Other</code></a>: it exists, but no comparison applies.</dd></dl><h2 id="traits" class="section-header">Traits<a href="#traits" class="anchor">§</a></h2><dl class="item-table"><dt><a class="trait" href="trait.FileProbe.html" title="trait palisade_agent::context_facts::FileProbe">File<wbr>Probe</a></dt><dd>The cold reads: whether a file-system path exists. Runs on worker
+[<code>Probe::TimedOut</code>].</dd><dt><a class="constant" href="constant.MAX_PROBE_TEXT_BYTES.html" title="constant palisade_agent::context_facts::MAX_PROBE_TEXT_BYTES">MAX_<wbr>PROBE_<wbr>TEXT_<wbr>BYTES</a></dt><dd>Longest text a probe records, in bytes. A longer environment variable or
+registry value is [<code>Probe::Other</code>]: it exists, but no comparison applies.</dd></dl><h2 id="traits" class="section-header">Traits<a href="#traits" class="anchor">§</a></h2><dl class="item-table"><dt><a class="trait" href="trait.FileProbe.html" title="trait palisade_agent::context_facts::FileProbe">File<wbr>Probe</a></dt><dd>The cold reads: whether a file-system path exists. Runs on worker
 threads, so it is <code>Send + Sync</code>.</dd></dl></section></div></main></body></html>

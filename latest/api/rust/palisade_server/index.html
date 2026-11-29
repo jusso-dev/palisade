@@ -336,8 +336,8 @@ tenant.</li>
 capture files, catalogue matching (#78) and incremental regrouping.</p>
 <h3 id="rule-recommendations"><a class="doc-anchor" href="#rule-recommendations">§</a>Rule recommendations</h3>
 <p>The <code>recommend</code> module (<a href="https://github.com/jusso-dev/palisade/issues/74">#74</a>) proposes allow
-rules for what legitimately runs. Proposals only: accepting, guardrails and auto-apply are
-<a href="https://github.com/jusso-dev/palisade/issues/75">#75</a>.</p>
+rules for what legitimately runs. Proposals only: guardrails and applying are below, and the
+review workflow and auto-apply are <a href="https://github.com/jusso-dev/palisade/issues/75">#75</a>.</p>
 <ul>
 <li><strong>Candidates</strong>: executable files seen at least 3 times on at least 2 devices (1 in a
 single-device tenant), or placed by a capture or an administrator. Files the current policy
@@ -354,7 +354,46 @@ allow every file of the cluster, and every other repository file they would allo
 and version for signed files), alternatives, refused identities with why, the evidence, risk
 notes and a templated explanation. Drafts carry <code>source: recommendation</code> and a <code>review_by</code> date
 a year out (ISM-1582).</li>
+<li><strong>Default rule order</strong> (decided in #75): <code>Strongest</code>, hash first, stays the default, so a
+recommended rule is never broader than its evidence. <code>UpdateTolerant</code> (publisher, product and a
+version floor for signed files) is an opt-in per run or profile.</li>
 </ul>
+<h4 id="guardrails-and-applying-recommendations"><a class="doc-anchor" href="#guardrails-and-applying-recommendations">§</a>Guardrails and applying recommendations</h4>
+<p><code>recommend::guard</code> (<a href="https://github.com/jusso-dev/palisade/issues/75">#75</a>) holds the checks a
+rule must pass before it can be applied. <code>check_rule</code> looks at one rule alone, so it runs for
+every origin (recommendation, learning, manual, import); <code>check</code> adds the recommendation’s
+evidence, the policy in force and a lookback replay of the change. Each result has a stable ID,
+a severity (<code>block</code>, <code>hold</code> for a second approver, or <code>warn</code>) and a message. A tenant may raise a
+severity, or lower it to the guardrail’s floor, never below: the floors are enforced when settings
+are set and again when they are read.</p>
+<div class="table"><table><thead><tr><th>ID</th><th>Guardrail</th><th>Default</th><th>Floor</th></tr></thead><tbody>
+<tr><td>G001</td><td>Path rule where users can write, or the ACL is not proven</td><td>block</td><td>block</td></tr>
+<tr><td>G002</td><td>Wildcard or prefix near the root, a share no administrator vouched for, or off a fixed disk</td><td>block</td><td>hold</td></tr>
+<tr><td>G004</td><td>Identity is only a name or version-resource text</td><td>block</td><td>block</td></tr>
+<tr><td>G005</td><td>Publisher without product</td><td>hold</td><td>hold</td></tr>
+<tr><td>G005b</td><td>Publisher without product, for a restricted publisher</td><td>block</td><td>block</td></tr>
+<tr><td>G006</td><td>A covered file looks like a masquerade</td><td>hold</td><td>hold</td></tr>
+<tr><td>G007</td><td>Would allow something a deny rule in force blocks</td><td>block</td><td>block</td></tr>
+<tr><td>G008</td><td>Allows more than 50 other repository files, or files of another product</td><td>hold</td><td>warn</td></tr>
+<tr><td>G009</td><td>SHA-1 or MD5 only</td><td>block</td><td>block</td></tr>
+<tr><td>G010</td><td>Revoked or expired signer</td><td>hold</td><td>hold</td></tr>
+<tr><td>G011</td><td>Path rule that applies to drivers</td><td>block</td><td>block</td></tr>
+<tr><td>G012</td><td>Global destination for evidence from under 10% of its devices</td><td>warn</td><td>warn</td></tr>
+<tr><td>G013</td><td>Under 2 devices or 2 days of evidence, unless captured</td><td>hold</td><td>warn</td></tr>
+<tr><td>G014</td><td>Files in build output folders</td><td>warn</td><td>warn</td></tr>
+<tr><td>G015</td><td>Replayed events show the change allowing more than its own files, or blocking anything</td><td>block</td><td>block</td></tr>
+<tr><td>G016</td><td>No recorded events could be replayed</td><td>hold</td><td>hold</td></tr>
+</tbody></table>
+</div>
+<p>Unknown facts count against the rule: an unproven ACL is user-writable, an unknown volume is
+removable, and a change that was not replayed is held. G003 (shell or interpreter parents) waits
+for parent criteria in the policy model; G006 reads only the masquerade score until advisory
+reputation (E16) exists.</p>
+<p><code>recommend::change</code> turns accepted rules into a <strong>draft</strong>: a copy of the published policy at the
+next revision with the rules in a tagged “Recommended rules” allowlist, validated, to go through
+the normal publish path. A published policy is never edited in place. <code>revert</code> is the forward
+change that removes what an applied change added; reverting the latest change gives back the
+previous document exactly, apart from the revision.</p>
 <h3 id="allowed-dependencies"><a class="doc-anchor" href="#allowed-dependencies">§</a>Allowed dependencies</h3>
 <p><code>palisade-core</code>, <code>palisade-fileid</code>, <code>palisade-policy</code>, <code>palisade-proto</code>. The rules are enforced by
 <code>cargo xtask check-deps</code>.</p>

@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["KNOWN_WRITABLE","MAX_OUTSIDE"],"enum":["GuardId","SettingsError","Severity"],"fn":["auto_eligible_identity","check","check_proposal","check_rule","simulate","worst"],"struct":["Context","Destination","GuardrailResult","Settings","Simulation"]};
