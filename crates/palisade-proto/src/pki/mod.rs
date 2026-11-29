@@ -15,6 +15,8 @@
 //! - [`lifecycle`]: renewal, expiry-alert and rotation-overlap schedules,
 //!   and trust-version adoption.
 //! - [`time`]: validity windows with clock-skew tolerance, and the clock.
+//! - [`unlock`]: break-glass unlock tokens (#222): the signed format and
+//!   the agent's offline verification.
 //! - [`leaf_key`]: the software device key: enrolment proofs of possession
 //!   and TLS handshake signatures (#223).
 //! - `issue` (feature `issuance`): X.509 certificates and revocation lists
@@ -36,6 +38,7 @@ pub mod lifecycle;
 pub mod signer;
 pub mod time;
 pub mod trust_set;
+pub mod unlock;
 
 #[cfg(test)]
 mod tests;

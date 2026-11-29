@@ -235,7 +235,9 @@ them, and only they need a nightly toolchain. There are three projects:
   `content-rules` feature, for `fuzz_tags`.
 - `crates/palisade-proto/fuzz`, with three targets: `trust_set_decode`, `policy_envelope_decode`
   (the signed policy bundle envelope, its verification and delta rebuilding, #325) and
-  `sntp_reply` (the SNTP reply checker behind the server's clock health check, #224).
+  `sntp_reply` (the SNTP reply checker behind the server's clock health check, #224), and
+  `unlock_token_decode` (break-glass unlock tokens in binary and text form, and their offline
+  verification, #222).
 - `crates/palisade-agent/fuzz`, with three targets: `kernel_records` (the kernel process
   provider's ETW record decoder and the process monitor that consumes it, #59),
   `eventlog_records` (the rendered event-log XML decoder and the ingest chain behind it, #58) and
