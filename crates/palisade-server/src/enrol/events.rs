@@ -50,8 +50,16 @@ pub trait EventStore: Send + Sync + std::fmt::Debug {
 /// lines to a file when one is given.
 #[derive(Debug, Default)]
 pub struct MemoryEvents {
-    inner: Mutex<BTreeMap<(TenantId, HostId, u64), Event>>,
+    inner: Mutex<Inner>,
     file: Option<PathBuf>,
+}
+
+#[derive(Debug, Default)]
+struct Inner {
+    events: BTreeMap<(TenantId, HostId, u64), Event>,
+    /// Set when a failed append could not be rolled back: the file may end
+    /// in a partial line, so nothing more is appended to it.
+    broken: Option<String>,
 }
 
 impl MemoryEvents {
@@ -64,37 +72,79 @@ impl MemoryEvents {
         }
     }
 
-    fn lock(&self) -> MutexGuard<'_, BTreeMap<(TenantId, HostId, u64), Event>> {
+    fn lock(&self) -> MutexGuard<'_, Inner> {
         self.inner.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Every stored event, by tenant, device and sequence number.
     #[must_use]
     pub fn events(&self) -> Vec<Event> {
-        self.lock().values().cloned().collect()
+        self.lock().events.values().cloned().collect()
     }
 }
 
 impl EventStore for MemoryEvents {
     fn store(&self, tenant: TenantId, device: HostId, event: &Event) -> Result<Stored, String> {
-        let mut events = self.lock();
+        let mut inner = self.lock();
         let key = (tenant, device, event.seq);
-        if events.contains_key(&key) {
+        if inner.events.contains_key(&key) {
             return Ok(Stored::Duplicate);
+        }
+        if let Some(why) = &inner.broken {
+            return Err(why.clone());
         }
         if let Some(path) = &self.file {
             let mut line = event.to_canonical_json().map_err(|e| e.to_string())?;
             line.push('\n');
-            std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(path)
-                .and_then(|mut f| f.write_all(line.as_bytes()))
-                .map_err(|e| format!("cannot append to {}: {e}", path.display()))?;
+            if let Err(e) = append_line(path, line.as_bytes()) {
+                if let AppendError::Unrecoverable(why) = &e {
+                    inner.broken = Some(why.clone());
+                }
+                return Err(e.to_string());
+            }
         }
-        events.insert(key, event.clone());
+        inner.events.insert(key, event.clone());
         Ok(Stored::New)
     }
+}
+
+enum AppendError {
+    /// Nothing was left behind; the event may be stored again.
+    Clean(String),
+    /// A partial line may remain; the file is not appended to again.
+    Unrecoverable(String),
+}
+
+impl std::fmt::Display for AppendError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Clean(e) | Self::Unrecoverable(e) => f.write_str(e),
+        }
+    }
+}
+
+/// Appends `line` to `path`. If the write fails part-way, the file is cut
+/// back to its length before, so a retry never follows a partial line.
+fn append_line(path: &std::path::Path, line: &[u8]) -> Result<(), AppendError> {
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .map_err(|e| AppendError::Clean(format!("cannot open {}: {e}", path.display())))?;
+    let before = file
+        .metadata()
+        .map_err(|e| AppendError::Clean(format!("cannot read {}: {e}", path.display())))?
+        .len();
+    if let Err(e) = file.write_all(line) {
+        let what = format!("cannot append to {}: {e}", path.display());
+        return Err(match file.set_len(before) {
+            Ok(()) => AppendError::Clean(what),
+            Err(cut) => AppendError::Unrecoverable(format!(
+                "{what}; the partial line could not be removed ({cut}), so no more events are written to it"
+            )),
+        });
+    }
+    Ok(())
 }
 
 /// Why a whole batch was refused.
@@ -327,6 +377,14 @@ mod tests {
         assert_eq!(text.lines().count(), 2);
         assert!(Event::from_json(text.lines().next().unwrap()).is_ok());
 
+        // A store that cannot write keeps nothing, so the event is sent
+        // again; one whose file could not be repaired refuses everything.
+        let broken = MemoryEvents::with_file(path.clone());
+        broken.lock().broken = Some("repair the file".into());
+        let ack = ingest(&broken, tenant, device, &batch(&[event(5, ME)])).unwrap();
+        assert_eq!(ack.acked_seq, None);
+        assert!(broken.events().is_empty());
+        assert!(append_line(&dir.join("missing").join("x"), b"x\n").is_err());
         let unwritable = MemoryEvents::with_file(dir.join("missing").join("events.jsonl"));
         let ack = ingest(&unwritable, tenant, device, &body).unwrap();
         assert_eq!(ack.acked_seq, None);

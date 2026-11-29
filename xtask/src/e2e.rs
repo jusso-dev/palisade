@@ -105,11 +105,18 @@ pub fn parse_agent(stderr: &str) -> Option<(usize, String)> {
     Some((count, device))
 }
 
-fn free_port() -> Result<u16, String> {
-    TcpListener::bind("127.0.0.1:0")
-        .and_then(|l| l.local_addr())
-        .map(|a| a.port())
-        .map_err(|e| format!("cannot find a free port: {e}"))
+/// Two distinct free loopback ports: both listeners are held until both
+/// ports are known, so the OS cannot hand out the same one twice.
+fn free_ports() -> Result<(u16, u16), String> {
+    let bind =
+        || TcpListener::bind("127.0.0.1:0").map_err(|e| format!("cannot find a free port: {e}"));
+    let port = |l: &TcpListener| {
+        l.local_addr()
+            .map(|a| a.port())
+            .map_err(|e| format!("cannot find a free port: {e}"))
+    };
+    let (a, b) = (bind()?, bind()?);
+    Ok((port(&a)?, port(&b)?))
 }
 
 /// Kills the server when dropped, so a failed check never leaves it
@@ -125,6 +132,10 @@ impl Drop for Server {
 
 fn build(root: &Path) -> Result<PathBuf, String> {
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    // Build into a named directory and look the binaries up there, so a
+    // `build.target-dir` in Cargo configuration cannot split the two.
+    let target =
+        std::env::var_os("CARGO_TARGET_DIR").map_or_else(|| root.join("target"), PathBuf::from);
     let status = Command::new(&cargo)
         .current_dir(root)
         .args([
@@ -136,14 +147,14 @@ fn build(root: &Path) -> Result<PathBuf, String> {
             "palisade-agent",
             "--features",
             "palisade-agent/test-util",
+            "--target-dir",
         ])
+        .arg(&target)
         .status()
         .map_err(|e| format!("cannot run cargo: {e}"))?;
     if !status.success() {
         return Err("cargo build failed".to_owned());
     }
-    let target =
-        std::env::var_os("CARGO_TARGET_DIR").map_or_else(|| root.join("target"), PathBuf::from);
     Ok(target.join("debug"))
 }
 
@@ -159,8 +170,7 @@ pub fn run(root: &Path) -> Result<String, String> {
 }
 
 fn run_in(bin: &Path, dir: &Path) -> Result<String, String> {
-    let admin = free_port()?;
-    let agent_port = free_port()?;
+    let (admin, agent_port) = free_ports()?;
     let mut child = Command::new(bin.join("palisade-server"))
         .arg("dev-server")
         .arg(dir.join("server"))
@@ -257,6 +267,12 @@ mod tests {
             })
         );
         assert_eq!(parse_banner(&lines[..3]), None);
+    }
+
+    #[test]
+    fn the_two_ports_differ() {
+        let (a, b) = free_ports().unwrap();
+        assert_ne!(a, b);
     }
 
     #[test]
