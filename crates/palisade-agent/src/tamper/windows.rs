@@ -65,6 +65,13 @@ pub fn service_guard() -> Option<(Arc<dyn TamperGuard>, Option<GuardSubsystem>)>
         Arc::new(BoundedTamperSink::default()),
         initial_floor,
     ));
+    // Before the service reports itself running, which is when the
+    // command-line unlock starts signalling it: a session opened from here
+    // on is this run's, and one opened before is ended (never resumed). If
+    // this fails, the subsystem retries; until then nothing is taken up.
+    if let Err(e) = guard.start() {
+        tracing::error!(error = %e, "cannot read the break-glass state; stop stays locked");
+    }
     tracing::info!("tamper protection is on: stopping the service needs an unlock token");
     let reporter = Arc::clone(&guard);
     let hardener: super::Hardener = Box::new(move || {
