@@ -168,6 +168,7 @@ fn check_in_body() -> Vec<u8> {
         trust_version: 1,
         health: HealthSummary::Healthy,
         ips: BoundedVec::default(),
+        mode: None,
     })
     .unwrap()
 }

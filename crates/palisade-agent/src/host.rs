@@ -338,21 +338,31 @@ fn with_events(
     );
     // Not enrolled until #62: the first-install policy, and every bundle
     // refused. Enrolment supplies the target, store and record key.
+    let cache = Arc::new(crate::policy_cache::PolicyCache::unenrolled(
+        palisade_policy::engine::EngineConfig::default(),
+        Arc::new(events.policy_sink()),
+    ));
     let policy = Arc::new(crate::policy_cache::PolicyCacheSubsystem::new(
-        Arc::new(crate::policy_cache::PolicyCache::unenrolled(
-            palisade_policy::engine::EngineConfig::default(),
-            Arc::new(events.policy_sink()),
-        )),
+        Arc::clone(&cache),
         Arc::new(SystemClock),
+    ));
+    // The device's mode over time (#69), from the running policy.
+    let mode_controller = Arc::new(crate::mode::ModeController::new(
+        Arc::new(SystemClock),
+        Arc::new(crate::mode::LogModeSink),
+    ));
+    let mode = Arc::new(crate::mode::ModeSubsystem::new(
+        Arc::clone(&mode_controller),
+        cache,
     ));
     let intake = events.intake();
     let mut subsystems: Vec<Arc<dyn Subsystem>> =
-        vec![config, clock, events, resources, inventory, policy];
+        vec![config, clock, events, resources, inventory, policy, mode];
     // Server communication (#223, #62), when an install-time server URL is
     // set. A bad value stops nothing else: it is logged and comms stays off.
     match crate::comms::config_from_env(|k| std::env::var(k).ok()) {
         Ok(Some(c)) => subsystems.push(Arc::new(
-            crate::comms::subsystem::CommsSubsystem::for_platform(c),
+            crate::comms::subsystem::CommsSubsystem::for_platform(c).with_mode(mode_controller),
         )),
         Ok(None) => {}
         Err(e) => {

@@ -34,6 +34,7 @@ use palisade_proto::pki::TrustAnchor;
 use palisade_proto::policy_bundle::select::Load;
 
 use super::transport::{Client, TransportError};
+use crate::mode::ModeController;
 use crate::policy_cache::{Activated, PolicyCache, SharedTrust};
 
 /// What one round did.
@@ -78,6 +79,9 @@ pub struct CheckInContext {
     pub on_trust: TrustSink,
     /// The agent's start, for `uptime_s`.
     pub started: std::time::Instant,
+    /// The mode controller (#69): its report goes in each check-in, and
+    /// each authenticated reply anchors its trusted time.
+    pub mode: Option<Arc<ModeController>>,
 }
 
 impl std::fmt::Debug for CheckInContext {
@@ -106,6 +110,7 @@ impl CheckInContext {
             trust_version: self.anchor.trust_version(),
             health: HealthSummary::Healthy,
             ips: BoundedVec::default(),
+            mode: self.mode.as_ref().and_then(|m| m.report()),
         })
     }
 
@@ -151,6 +156,11 @@ impl CheckInContext {
                 after: None,
             };
         };
+        // The reply came over mTLS from the pinned server (ADR 0015), so its
+        // time anchors trusted time (ADR 0018).
+        if let Some(mode) = &self.mode {
+            mode.anchor(reply.server_time);
+        }
         let trust_updated = self.sync_trust(&reply, now).await;
         let policy_updated = self.sync_policy(&reply, now).await;
         Round::Ok {

@@ -177,6 +177,10 @@ pub enum ErrorCode {
     /// `mode_override` on a rule set that is not a blocklist, or on a
     /// mandatory blocklist (#36, ADR 0004).
     ModeOverrideNotAllowed,
+    /// `mode_options.time_box.mode` is the policy's `mode` or stricter,
+    /// so the box would change nothing, or its end would relax the device
+    /// (#69).
+    ModeTimeBoxNotWeaker,
     /// `enforcement_override` other than `inherit` on a rule that does not
     /// deny: only a block can be enforced or relaxed (#36).
     EnforcementOverrideNotDeny,
@@ -330,6 +334,7 @@ impl ErrorCode {
             Self::ModeNotAllowed => "mode_not_allowed",
             Self::ModeDisconnectedWeaker => "mode_disconnected_weaker",
             Self::ModeOverrideNotAllowed => "mode_override_not_allowed",
+            Self::ModeTimeBoxNotWeaker => "mode_time_box_not_weaker",
             Self::EnforcementOverrideNotDeny => "enforcement_override_not_deny",
             Self::UnresolvedRef => "unresolved_ref",
             Self::InvalidCategory => "invalid_category",

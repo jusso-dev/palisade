@@ -162,6 +162,8 @@ struct State {
     /// The next answers to event batches, as (status, body); then a full
     /// acknowledgement.
     event_replies: std::collections::VecDeque<(u16, String)>,
+    /// The last check-in body.
+    last_checkin: Option<palisade_proto::comms::CheckIn>,
 }
 
 struct Server {
@@ -281,7 +283,8 @@ impl Server {
                 if !self.known(cert) {
                     return problem(403, ErrorCode::DeviceRejected);
                 }
-                let s = self.state.lock().unwrap();
+                let mut s = self.state.lock().unwrap();
+                s.last_checkin = serde_json::from_slice(body).ok();
                 let reply = CheckInResponse {
                     server_time: now(),
                     policy_version: s.policy.as_ref().map(|p| p.0),
@@ -541,7 +544,28 @@ async fn the_agent_enrols_checks_in_and_takes_trust_sets_and_policy() {
     )
     .unwrap();
     assert_eq!(trust.load().trust_version(), 1);
+    // The mode controller (#69): its report rides on the check-in, and the
+    // authenticated reply anchors its trusted time.
+    let mode = Arc::new(crate::mode::ModeController::new(
+        Arc::new(crate::platform::SystemClock),
+        Arc::new(crate::mode::LogModeSink),
+    ));
+    let first = mode.tick(&policy_cache);
+    assert!(first.1.is_none());
+    assert_eq!(mode.trusted_now(), None);
+    ctx.mode = Some(Arc::clone(&mode));
     let round = ctx.round(now()).await;
+    assert!(mode.trusted_now().is_some());
+    let reported = env
+        .server
+        .state
+        .lock()
+        .unwrap()
+        .last_checkin
+        .clone()
+        .unwrap();
+    assert_eq!(reported.mode, mode.report());
+    assert!(reported.mode.is_some());
     assert!(
         matches!(
             round,

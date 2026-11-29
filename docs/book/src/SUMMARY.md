@@ -36,6 +36,7 @@
     - [Match](reference/generated/policy/match.md)
     - [Metadata](reference/generated/policy/metadata.md)
     - [ModeOptions](reference/generated/policy/mode-options.md)
+    - [ModeTimeBox](reference/generated/policy/mode-time-box.md)
     - [NetworkRef](reference/generated/policy/network-ref.md)
     - [OnExpire](reference/generated/policy/on-expire.md)
     - [OuRef](reference/generated/policy/ou-ref.md)

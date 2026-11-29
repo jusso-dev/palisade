@@ -22,6 +22,7 @@ use palisade_proto::events::Timestamp;
 use super::checkin::{self, Round};
 use super::enrol::EnrolError;
 use super::{CommsConfig, StartError, context, device_facts, load_or_enrol, run};
+use crate::mode::ModeController;
 use crate::policy_cache::{PolicyCache, Protector, SharedTrust};
 use crate::subsystem::{
     BoxFuture, Criticality, Health, Subsystem, SubsystemContext, SubsystemError,
@@ -39,6 +40,7 @@ pub struct CommsSubsystem {
     hostname: String,
     trust: Option<SharedTrust>,
     cache: Option<Arc<PolicyCache>>,
+    mode: Option<Arc<ModeController>>,
     health: Mutex<Health>,
 }
 
@@ -70,6 +72,7 @@ impl CommsSubsystem {
             hostname,
             trust: None,
             cache: None,
+            mode: None,
             health: Mutex::new(Health::Degraded("not checked in yet".into())),
         }
     }
@@ -103,6 +106,14 @@ impl CommsSubsystem {
         self
     }
 
+    /// Reports the device's mode in each check-in, and anchors the mode
+    /// controller's trusted time to each authenticated reply (#69).
+    #[must_use]
+    pub fn with_mode(mut self, mode: Arc<ModeController>) -> Self {
+        self.mode = Some(mode);
+        self
+    }
+
     fn now(&self) -> Timestamp {
         let micros = self.clock.now_utc().0;
         Timestamp::from_unix_micros(micros).unwrap_or(if micros < 0 {
@@ -124,14 +135,16 @@ impl CommsSubsystem {
             .ok_or_else(|| StartError::BadIdentity("the device facts are invalid".to_owned()))?;
         let protector = (self.protector)().map_err(StartError::Identity)?;
         let (identity, store) = load_or_enrol(&self.config, protector, facts, self.now()).await?;
-        context(
+        let mut ctx = context(
             &identity,
             store,
             &self.config,
             self.trust.clone(),
             self.cache.clone(),
             self.now(),
-        )
+        )?;
+        ctx.mode = self.mode.clone();
+        Ok(ctx)
     }
 }
 

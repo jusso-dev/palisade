@@ -46,6 +46,7 @@ fn seeds() -> Vec<(&'static str, Vec<u8>)> {
         trust_version: 1,
         health: HealthSummary::Healthy,
         ips: BoundedVec::default(),
+        mode: None,
     })
     .unwrap();
     let reply = serde_json::to_vec(&CheckInResponse {

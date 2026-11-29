@@ -30,6 +30,7 @@ Schema: [`schemas/policy/v1.json`](https://github.com/jusso-dev/palisade/blob/ma
 - [`Match`](match.md): A condition tree (#33).
 - [`Metadata`](metadata.md): Governance metadata (#40), on a policy, a rule set or a rule. Every field is optional. Metadata is not decision-relevant: it never changes what a rule decides (`PolicyDocument::decision_relevant`).
 - [`ModeOptions`](mode-options.md): Mode settings besides the base `mode`. Each is optional in a document.
+- [`ModeTimeBox`](mode-time-box.md): A time-boxed base mode carried in the policy (#69, `mode_until`).
 - [`NetworkRef`](network-ref.md): A network location test (#38). Address tests match when any local interface address does.
 - [`OnExpire`](on-expire.md): What happens when a rule expires.
 - [`OuRef`](ou-ref.md): A directory organisational unit.

@@ -364,6 +364,31 @@ pub struct CheckIn {
     /// The device's IP addresses.
     #[serde(default, skip_serializing_if = "BoundedVec::is_empty")]
     pub ips: BoundedVec<IpAddress, MAX_ADDRESSES>,
+    /// The enforcement mode the device applies (#69). An older agent
+    /// leaves it out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<ModeReport>,
+}
+
+/// The enforcement mode a device reports at check-in (#69), so device
+/// lists, health and evidence show Audit and Learning hosts as not
+/// effective.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModeReport {
+    /// The device's base mode now: the policy's `mode`, or its time box's
+    /// mode while the box is in force.
+    pub mode: crate::events::Mode,
+    /// The protection status, which accounts for per-type modes, override
+    /// sessions and lockdown.
+    pub status: palisade_policy::mode::ProtectionStatus,
+    /// When the time box in force ends, if one is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until: Option<Timestamp>,
+    /// The policy has a time box that is not in force because the agent
+    /// has no trusted time yet, so it applies the policy's stricter mode.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub time_box_held: bool,
 }
 
 /// The reply to a check-in.

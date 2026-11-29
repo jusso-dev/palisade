@@ -28,7 +28,8 @@ async fn run_until_starts_then_stops_on_request() {
             "event-pipeline",
             "resources",
             "inventory",
-            "policy_cache"
+            "policy_cache",
+            "mode"
         ]
     );
     let mut started = false;
@@ -43,6 +44,7 @@ async fn run_until_starts_then_stops_on_request() {
     assert_eq!(
         report.outcomes,
         [
+            ("mode", StopOutcome::Clean),
             ("policy_cache", StopOutcome::Clean),
             ("inventory", StopOutcome::Clean),
             ("resources", StopOutcome::Clean),

@@ -556,6 +556,10 @@
 552 base_version 2
 553 add 2
 554 remove 2
+555 time_box 2
+556 until 2
+557 reason 2
+558 ticket 2
 -1 description 1
 -2 hidden 1
 -3 category_path 1
