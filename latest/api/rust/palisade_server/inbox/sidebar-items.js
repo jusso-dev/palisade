@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["ENGINE_ACTOR","MAX_IGNORE_DAYS","MAX_SNOOZE_DAYS"],"enum":["Action","Decision","Kind","Resolution","Status","Subject","Triage","TriageError"],"fn":["act","approve","deny","rank","refresh"],"mod":["routes","scan","score","store"],"struct":["AuditEntry","CatalogueView","Escalation","Ignore","Item","Refresh"]};

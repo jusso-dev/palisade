@@ -36,7 +36,7 @@
             const path_to_root = "../../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../../searchindex-aedcb797.js";
+            window.path_to_searchindex_js = "../../searchindex-67815d5d.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../../toc-1a3b1b7a.js"></script>
@@ -416,7 +416,9 @@ a superuser or <code>BYPASSRLS</code>. New migrations must stay forward-only and
 <code>settings</code> object), <code>computer_group</code> (a tree per tenant), and <code>application</code> with
 <code>application_member</code> (see <a href="#applications">Applications</a>), <code>readiness_report</code>, and the
 recommendation review tables <code>recommendation_item</code>, <code>recommendation_audit</code> and
-<code>recommendation_change</code>. The audit table is append-only and has its own identity key and
+<code>recommendation_change</code>, and the inbox tables <code>inbox_item</code> and <code>inbox_audit</code> (see
+<a href="#application-inbox-and-policy-coverage">Application inbox and policy coverage</a>). The audit tables
+are append-only and have their own identity key and
 <code>created_at</code>; every other top-level table has <code>created_at</code>, <code>updated_at</code>
 and <code>revision</code>, maintained by a trigger: inserts start at revision 1 and every update adds 1, so
 a client can use the revision for optimistic concurrency (#185). A row's <code>id</code> and <code>tenant_id</code>
@@ -736,6 +738,45 @@ kept, rejected and skipped), behind <code>ImportStore</code>: in memory, or in P
 <code>discovery_import</code> and <code>discovery_item</code> (migration <code>0006</code>, row-level security). The development
 server serves <code>/dev/v1/discovery/{imports,files,recommendations}</code> (unauthenticated, loopback
 only, like the other dev routes).</p>
+<h2 id="application-inbox-and-policy-coverage"><a class="header" href="#application-inbox-and-policy-coverage">Application inbox and policy coverage</a></h2>
+<p><code>palisade_server::inbox</code> (<a href="https://github.com/jusso-dev/palisade/issues/79">#79</a>) lists every
+application no rule handles yet, and measures how much of the estate explicit rules decide.</p>
+<ul>
+<li><strong>What is unhandled.</strong> Every executable file in scope is evaluated against the policy in force.
+A file is handled when an explicit rule decides it (allow, deny or another rule action), and
+unhandled when only the default does (the unknown-application policy or the implicit deny).
+Files roll up into one item per application (#72), falling back to the trusted publisher and
+product, then to the file. A path rule counts only when every place the file was seen is a
+fixed disk users cannot write. Without a policy, nothing is handled.</li>
+<li><strong>Priority.</strong> A documented integer formula (<code>inbox::score</code>) of devices, executions and
+would-blocks (from the evidence and a lookback report, #71), plus risk signals: unsigned,
+user-writable location, masquerade, propagation (#76) and the catalogue's rating, review
+priority, end of life and known-malicious flag (#78). A catalogue-matched, low-risk item with
+publisher and product identity gets a credit. Every weight and the <code>high</code>/<code>medium</code> bands can be
+changed.</li>
+<li><strong>Triage.</strong> Approve, deny, ignore (with a reason, until a date at most 365 days ahead, and by
+default reopened when new files or devices appear), snooze (at most 90 days), assign and
+reopen. Every action is attributed and kept in an append-only history. <strong>No action adds a
+rule.</strong> Approve links the item to recommendation review items (#74, #75) that cover every file
+it lacks a rule for. The rules reach a policy only through review and the draft and publish
+path. Deny stores validated deny-rule drafts for the policy editor. Both leave the item
+<code>awaiting_policy</code> until the published policy decides it. A known malicious application cannot
+be approved.</li>
+<li><strong>Refresh.</strong> Items rules now cover resolve on their own (<code>covered_by_rule</code> or <code>denied</code>), and
+items whose files are gone resolve as <code>gone</code>. Expired snoozes and ignores reopen, and so does an
+approval the review rejected, dismissed, reverted or lost. "No application stays unhandled":
+an open item untriaged past its band's threshold (2, 7 and 30 days by default) is escalated
+once, and escalated items list first.</li>
+<li><strong>Coverage</strong>, per group: applications detected, decided, denied and unmanaged, and
+<code>coverage_pct</code>; files detected and decided; <code>executions_covered_pct</code> (executions in the last 30
+days of files an explicit allow rule decides) and <code>executions_decided_pct</code>; and the devices
+whose every execution is decided.</li>
+</ul>
+<p>Items are kept behind <code>InboxStore</code>: in memory, or in Postgres in <code>inbox_item</code> and <code>inbox_audit</code>
+(migration <code>0007</code>, row-level security; items are never deleted and their group and key never
+change). The development server serves <code>POST /dev/v1/inbox/refresh</code>, <code>GET /dev/v1/inbox</code>,
+<code>GET /dev/v1/inbox/coverage</code>, <code>GET /dev/v1/inbox/{id}</code> and <code>POST /dev/v1/inbox/actions</code>
+(single or bulk), unauthenticated and on loopback only like the other dev routes.</p>
 <h2 id="allowed-dependencies"><a class="header" href="#allowed-dependencies">Allowed dependencies</a></h2>
 <p><code>palisade-core</code>, <code>palisade-fileid</code>, <code>palisade-policy</code>, <code>palisade-proto</code>. The rules are enforced by
 <code>cargo xtask check-deps</code>.</p>

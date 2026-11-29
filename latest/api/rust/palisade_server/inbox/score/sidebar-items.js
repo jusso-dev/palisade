@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["LOW_RISK_COMBINED","MAX_WEIGHT"],"enum":["Band"],"fn":["score"],"struct":["Signals","Weights"]};

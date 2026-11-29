@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"mod":["analytics","apps","catalogue","cli","clock","config","db","discovery","enrol","health","http","lookback","net","problem","recommend","redact","secret","server","telemetry","tls"]};
+window.SIDEBAR_ITEMS = {"mod":["analytics","apps","catalogue","cli","clock","config","db","discovery","enrol","health","http","inbox","lookback","net","problem","recommend","redact","secret","server","telemetry","tls"]};

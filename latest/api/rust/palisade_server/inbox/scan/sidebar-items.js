@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["WINDOW_DAYS"],"enum":["FileDecision"],"fn":["decide","scan"],"struct":["Candidate","Coverage","Decided","Inputs","Scan","Scope","SignalView"]};

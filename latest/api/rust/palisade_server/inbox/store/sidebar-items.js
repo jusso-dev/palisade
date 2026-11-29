@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["MAX_LIST"],"enum":["GroupFilter","StoreError"],"struct":["MemoryInbox","PgInbox"],"trait":["InboxStore"]};
