@@ -1,0 +1,704 @@
+use palisade_policy::evaluate::Evaluator;
+use palisade_policy::model::PolicyDocument;
+use serde_json::json;
+
+use super::store::{MemoryReview, ReviewStore, Step};
+use super::*;
+use crate::apps::fixture::{Ev, Rec, at, ids, sha, uuid};
+use crate::apps::grouping::group;
+use crate::recommend::guard::{GuardId, GuardrailResult};
+use crate::recommend::{Config, recommend};
+
+const PF: &str = r"C:\Program Files";
+
+fn tenant() -> palisade_proto::events::TenantId {
+    palisade_proto::events::TenantId(uuid(0x7e00_0001))
+}
+
+fn group_id() -> Uuid7 {
+    uuid(0x6000_0001)
+}
+
+fn doc() -> PolicyDocument {
+    let v = json!({
+        "schema_version": "1.0.0",
+        "policy": {"id": "01936b2e-8c4a-7b3d-9f21-0a1b2c3d4e5f", "name": "P", "revision": 2,
+                   "mode": "enforce", "rule_sets": ["01936b2e-8c4a-7b3d-9f21-0a1b2c3d0001"]},
+        "rule_sets": [{"id": "01936b2e-8c4a-7b3d-9f21-0a1b2c3d0001", "name": "Deny", "kind": "blocklist",
+            "rules": [{"id": "01936b2e-8c4a-7b3d-9f21-0a1b2c3e0009", "name": "bad",
+                "match": {"criterion": {"field": "hash.sha256", "operator": "equals", "values": ["dd".repeat(32)]}},
+                "action": {"type": "deny"}}]}],
+    });
+    PolicyDocument::from_json(&v.to_string()).unwrap()
+}
+
+/// Three products, each signed and run on two devices.
+fn evidence() -> Evidence {
+    let mut b = Ev::default();
+    for n in 1..=3u8 {
+        b = b
+            .file(
+                &Rec::pe(sha(n), "exe")
+                    .signed("Vendor", &format!("Suite{n}"))
+                    .product("Vendor", &format!("Suite{n}"), "1.0.0.0")
+                    .name(&format!("s{n}.exe")),
+                &format!(r"{PF}\Suite{n}\s{n}.exe"),
+                &[1, 2],
+            )
+            .runs(sha(n), 1, 3)
+            .runs(sha(n), 2, 3);
+    }
+    b.build()
+}
+
+use crate::apps::Evidence;
+
+fn recs() -> Vec<Recommendation> {
+    let ev = evidence();
+    let apps = group(&ev, &[], &mut ids()).applications;
+    recommend(&ev, &apps, None, &Config::default(), at(0), &mut ids()).recommendations
+}
+
+fn clean() -> Simulation {
+    Simulation {
+        events: 6,
+        newly_allowed: 6,
+        ..Simulation::default()
+    }
+}
+
+fn dest() -> Destination {
+    Destination {
+        group: Some(group_id()),
+        global: false,
+        devices: 2,
+    }
+}
+
+fn checked(recs: &[Recommendation], g: Vec<GuardrailResult>) -> Vec<Checked<'_>> {
+    recs.iter()
+        .map(|r| Checked {
+            recommendation: r,
+            guardrails: g.clone(),
+            simulation: Some(clean()),
+            destination: dest(),
+        })
+        .collect()
+}
+
+fn hold() -> GuardrailResult {
+    GuardrailResult {
+        id: GuardId::LowEvidence,
+        severity: Severity::Hold,
+        message: "few".into(),
+    }
+}
+
+fn block() -> GuardrailResult {
+    GuardrailResult {
+        id: GuardId::UserWritablePath,
+        severity: Severity::Block,
+        message: "writable".into(),
+    }
+}
+
+fn items(g: Vec<GuardrailResult>) -> Vec<Item> {
+    let r = recs();
+    intake(&[], &checked(&r, g), uuid(900), at(10), &mut ids()).items
+}
+
+#[test]
+fn intake_proposes_new_recommendations_and_holds_held_ones() {
+    let r = recs();
+    assert_eq!(r.len(), 3);
+    let i = intake(&[], &checked(&r, vec![]), uuid(900), at(10), &mut ids());
+    assert_eq!(i.items.len(), 3);
+    assert!(i.items.iter().all(|x| x.status == Status::Proposed));
+    assert_eq!(i.entries.len(), 3);
+    assert!(i.entries.iter().all(|e| e.action == Action::Proposed));
+    let held = intake(
+        &[],
+        &checked(&r, vec![hold()]),
+        uuid(900),
+        at(10),
+        &mut ids(),
+    );
+    assert!(held.items.iter().all(|x| x.status == Status::Held));
+    assert!(held.entries[0].guardrails.contains(&"G013:hold".to_owned()));
+}
+
+#[test]
+fn a_blocked_item_can_never_be_approved() {
+    let mut i = items(vec![block()]).remove(0);
+    let e = act(&mut i, Action::Approve, "ann", None, at(20)).unwrap_err();
+    assert_eq!(e, ReviewError::Blocked(vec!["G001".into()]));
+    assert_eq!(i.status, Status::Proposed);
+    assert!(auto_approve(&mut i, at(20)).is_err());
+    // Apply refuses it too, even if its status were forced.
+    i.status = Status::Approved;
+    assert!(matches!(
+        apply(&doc(), &mut [i], "ann", at(30), &mut ids()),
+        Err(ReviewError::Blocked(_))
+    ));
+}
+
+#[test]
+fn a_held_item_needs_two_different_approvers() {
+    let mut i = items(vec![hold()]).remove(0);
+    let e1 = act(&mut i, Action::Approve, "ann", None, at(20)).unwrap();
+    assert_eq!((e1.from, e1.to), (Some(Status::Held), Status::Held));
+    assert_eq!(
+        act(&mut i, Action::Approve, "ANN", None, at(21)),
+        Err(ReviewError::SecondApprover)
+    );
+    let e2 = act(&mut i, Action::Approve, "bob", Some("checked"), at(22)).unwrap();
+    assert_eq!(e2.to, Status::Approved);
+    assert_eq!(e2.reason.as_deref(), Some("checked"));
+    assert_eq!(i.approvals.len(), 2);
+}
+
+#[test]
+fn a_clean_item_needs_one_approval_and_reviewers_are_attributed() {
+    let mut i = items(vec![]).remove(0);
+    let e = act(&mut i, Action::Approve, " ann ", None, at(20)).unwrap();
+    assert_eq!(e.actor, "ann");
+    assert_eq!(e.at, at(20));
+    assert_eq!(i.status, Status::Approved);
+    // Reserved and empty actors are refused.
+    let mut j = items(vec![]).remove(1);
+    for bad in ["", "  ", "auto", "engine", &"x".repeat(200)] {
+        assert_eq!(
+            act(&mut j, Action::Approve, bad, None, at(20)),
+            Err(ReviewError::Actor),
+            "{bad:?}"
+        );
+    }
+}
+
+#[test]
+fn reject_hold_and_dismiss_need_a_reason() {
+    let mut i = items(vec![]).remove(0);
+    for a in [
+        Action::Reject,
+        Action::Hold,
+        Action::Dismiss {
+            scope: DismissScope::Recommendation,
+        },
+    ] {
+        assert_eq!(
+            act(&mut i, a.clone(), "ann", None, at(20)),
+            Err(ReviewError::Reason)
+        );
+        assert_eq!(
+            act(&mut i, a, "ann", Some("  "), at(20)),
+            Err(ReviewError::Reason)
+        );
+    }
+    act(&mut i, Action::Hold, "ann", Some("look closer"), at(20)).unwrap();
+    assert_eq!(i.status, Status::Held);
+    act(&mut i, Action::Reject, "bob", Some("not ours"), at(21)).unwrap();
+    assert_eq!(i.status, Status::Rejected);
+    assert!(matches!(
+        act(&mut i, Action::Approve, "cat", None, at(22)),
+        Err(ReviewError::Transition { .. })
+    ));
+    act(&mut i, Action::Restore, "cat", None, at(23)).unwrap();
+    assert_eq!(i.status, Status::Proposed);
+}
+
+#[test]
+fn dismissed_items_stay_hidden_until_restored() {
+    let r = recs();
+    let mut first = intake(&[], &checked(&r, vec![]), uuid(900), at(10), &mut ids()).items;
+    act(
+        &mut first[0],
+        Action::Dismiss {
+            scope: DismissScope::Recommendation,
+        },
+        "ann",
+        Some("not wanted"),
+        at(20),
+    )
+    .unwrap();
+    // A later run: the dismissed key is hidden, nothing is re-proposed.
+    let again = intake(&first, &checked(&r, vec![]), uuid(901), at(30), &mut ids());
+    assert_eq!(again.hidden, [first[0].key.clone()]);
+    assert!(again.items.is_empty(), "{:#?}", again.items);
+    // Restored, it comes back into review.
+    act(&mut first[0], Action::Restore, "bob", None, at(40)).unwrap();
+    let back = intake(&first, &checked(&r, vec![]), uuid(902), at(50), &mut ids());
+    assert!(back.hidden.is_empty());
+}
+
+#[test]
+fn dismissing_files_forever_hides_every_recommendation_with_them() {
+    let r = recs();
+    let mut first = intake(&[], &checked(&r, vec![]), uuid(900), at(10), &mut ids()).items;
+    act(
+        &mut first[1],
+        Action::Dismiss {
+            scope: DismissScope::Files,
+        },
+        "ann",
+        Some("never"),
+        at(20),
+    )
+    .unwrap();
+    // A recommendation under another key with the same file is hidden.
+    let mut other = r[1].clone();
+    other.key = "app:other:signed:x".into();
+    let c = checked(std::slice::from_ref(&other), vec![]);
+    let i = intake(&first, &c, uuid(901), at(30), &mut ids());
+    assert_eq!(i.hidden, [other.key.clone()]);
+    // Cluster scope hides another part of the same application.
+    let mut first = intake(&[], &checked(&r, vec![]), uuid(900), at(10), &mut ids()).items;
+    act(
+        &mut first[2],
+        Action::Dismiss {
+            scope: DismissScope::Cluster,
+        },
+        "ann",
+        Some("never"),
+        at(20),
+    )
+    .unwrap();
+    let mut part = r[2].clone();
+    part.key = format!("{}:other", r[2].key);
+    part.evidence.files = vec![sha(99)];
+    let c = checked(std::slice::from_ref(&part), vec![]);
+    assert_eq!(
+        intake(&first, &c, uuid(901), at(30), &mut ids()).hidden,
+        [part.key.clone()]
+    );
+}
+
+#[test]
+fn a_refreshed_recommendation_with_new_rules_loses_its_approvals() {
+    let r = recs();
+    let mut first = intake(
+        &[],
+        &checked(&r, vec![hold()]),
+        uuid(900),
+        at(10),
+        &mut ids(),
+    )
+    .items;
+    act(&mut first[0], Action::Approve, "ann", None, at(20)).unwrap();
+    assert_eq!(first[0].approvals.len(), 1);
+    let mut changed = r.clone();
+    changed[0].chosen = changed[0].alternatives[0].clone();
+    let i = intake(
+        &first,
+        &checked(&changed, vec![hold()]),
+        uuid(901),
+        at(30),
+        &mut ids(),
+    );
+    let refreshed = i.items.iter().find(|x| x.id == first[0].id).unwrap();
+    assert!(refreshed.approvals.is_empty());
+    assert_eq!(refreshed.status, Status::Held);
+    assert_eq!(refreshed.run, Some(uuid(901)));
+    // Unchanged items are not rewritten.
+    assert!(i.items.iter().all(|x| x.key == first[0].key));
+    // Decided items are reported, not re-proposed.
+    let mut decided = first.clone();
+    decided[1].status = Status::Applied;
+    let i = intake(
+        &decided,
+        &checked(&r, vec![hold()]),
+        uuid(902),
+        at(40),
+        &mut ids(),
+    );
+    assert!(i.decided.contains(&decided[1].key));
+}
+
+#[test]
+fn edits_clear_approvals_and_take_the_new_guardrail_results() {
+    let mut i = items(vec![]).remove(0);
+    act(&mut i, Action::Approve, "ann", None, at(20)).unwrap();
+    let rules = i.rules.clone();
+    let e = edit(&mut i, rules, vec![hold()], Some(clean()), "bob", at(21)).unwrap();
+    assert_eq!(e.action, Action::Edit);
+    assert_eq!((e.from, e.to), (Some(Status::Approved), Status::Held));
+    assert!(i.approvals.is_empty());
+}
+
+#[test]
+fn applying_makes_one_attributed_draft_and_revert_restores_the_policy() {
+    let mut picked = items(vec![]);
+    for (n, i) in picked.iter_mut().enumerate() {
+        act(i, Action::Approve, &format!("rev{n}"), None, at(20)).unwrap();
+    }
+    let published = doc();
+    let (record, entries) = apply(&published, &mut picked, "ann", at(30), &mut ids()).unwrap();
+    assert_eq!(published, doc(), "the published policy is untouched");
+    assert_eq!(record.change.document.policy.revision, 3);
+    assert_eq!(record.items.len(), 3);
+    assert_eq!(entries.len(), 3);
+    assert!(picked.iter().all(|i| i.status == Status::Applied));
+    let added: Vec<&palisade_policy::model::Rule> = record
+        .change
+        .document
+        .rule_sets
+        .iter()
+        .flat_map(|s| &s.rules)
+        .filter(|r| record.change.added.contains(&r.id))
+        .collect();
+    assert_eq!(added.len(), 3);
+    for r in &added {
+        assert!(
+            r.metadata
+                .approved_by
+                .as_deref()
+                .unwrap()
+                .starts_with("rev")
+        );
+        assert!(r.metadata.approved_at.is_some());
+        assert!(
+            r.metadata
+                .justification
+                .as_deref()
+                .unwrap()
+                .starts_with("Recommendation app:")
+        );
+        assert_ne!(r.metadata.created_by.as_deref(), Some(AUTO_ACTOR));
+    }
+    // Applied again: refused.
+    assert!(apply(&published, &mut picked, "ann", at(31), &mut ids()).is_err());
+
+    // Revert needs a reason, the change's own items, and makes a forward
+    // draft equal to the published policy apart from the revision.
+    let draft = record.change.document.clone();
+    assert_eq!(
+        revert(
+            &draft,
+            &record,
+            &mut picked,
+            "ann",
+            None,
+            at(40),
+            &mut ids()
+        ),
+        Err(ReviewError::Reason)
+    );
+    assert!(
+        revert(
+            &draft,
+            &record,
+            &mut picked[..1],
+            "ann",
+            Some("x"),
+            at(40),
+            &mut ids()
+        )
+        .is_err()
+    );
+    let (back, original, entries) = revert(
+        &draft,
+        &record,
+        &mut picked,
+        "ann",
+        Some("broke the build"),
+        at(40),
+        &mut ids(),
+    )
+    .unwrap();
+    assert_eq!(original.reverted_by, Some(back.id));
+    assert_eq!(entries.len(), 3);
+    assert!(picked.iter().all(|i| i.status == Status::Reverted));
+    let mut expected = published;
+    expected.policy.revision = 4;
+    assert_eq!(back.change.document, expected);
+    assert!(
+        revert(
+            &back.change.document,
+            &original,
+            &mut picked,
+            "ann",
+            Some("again"),
+            at(41),
+            &mut ids()
+        )
+        .is_err()
+    );
+}
+
+fn auto_on() -> AutoApply {
+    AutoApply {
+        mode: Mode::AutoApply,
+        destinations: [group_id()].into(),
+        ..AutoApply::default()
+    }
+}
+
+#[test]
+fn auto_apply_is_off_by_default_and_picks_nothing() {
+    let i = items(vec![]);
+    let s = auto_select(&i, &AutoApply::default(), 0);
+    assert!(s.chosen.is_empty());
+    assert!(s.skipped.iter().all(|(_, w)| w == "auto-apply is off"));
+    let s = auto_select(
+        &i,
+        &AutoApply {
+            mode: Mode::RecommendOnly,
+            ..auto_on()
+        },
+        0,
+    );
+    assert!(s.chosen.is_empty());
+}
+
+#[test]
+fn auto_apply_takes_only_clean_strong_items_to_named_destinations() {
+    let mut i = items(vec![]);
+    assert_eq!(auto_select(&i, &auto_on(), 0).chosen.len(), 3);
+    i[0].guardrails = vec![hold()];
+    i[1].guardrails = vec![GuardrailResult {
+        id: GuardId::ExcessiveScope,
+        severity: Severity::Warn,
+        message: "w".into(),
+    }];
+    i[2].identity = Identity::PublisherProduct;
+    let s = auto_select(&i, &auto_on(), 0);
+    assert!(s.chosen.is_empty(), "{s:#?}");
+    let warn_ok = AutoApply {
+        allow_warnings: true,
+        ..auto_on()
+    };
+    assert_eq!(auto_select(&i, &warn_ok, 0).chosen, [i[1].id]);
+
+    let mut i = items(vec![]);
+    i[0].destination.group = Some(uuid(1));
+    i[1].destination.global = true;
+    i[2].simulation = None;
+    let s = auto_select(&i, &auto_on(), 0);
+    assert!(s.chosen.is_empty(), "{s:#?}");
+    let global = AutoApply {
+        allow_global: true,
+        ..auto_on()
+    };
+    assert_eq!(auto_select(&i, &global, 0).chosen, [i[1].id]);
+}
+
+#[test]
+fn auto_apply_respects_the_run_and_day_limits() {
+    let i = items(vec![]);
+    let s = AutoApply {
+        max_per_run: 2,
+        ..auto_on()
+    };
+    assert_eq!(auto_select(&i, &s, 0).chosen.len(), 2);
+    let s = AutoApply {
+        max_per_day: 10,
+        ..auto_on()
+    };
+    assert_eq!(auto_select(&i, &s, 9).chosen.len(), 1);
+    assert!(auto_select(&i, &s, 10).chosen.is_empty());
+    assert!(auto_select(&i, &s, 50).chosen.is_empty());
+}
+
+#[test]
+fn weaker_identities_can_never_be_configured_for_auto_apply() {
+    let s = AutoApply {
+        identities: [Identity::Path].into(),
+        ..auto_on()
+    };
+    assert!(s.check().is_err());
+    assert!(auto_select(&items(vec![]), &s, 0).chosen.is_empty());
+    let s = AutoApply {
+        identities: [Identity::PublisherProduct].into(),
+        ..auto_on()
+    };
+    assert!(s.check().is_err());
+    assert!(AutoApply::default().check().is_ok());
+}
+
+/// The issue's end-to-end test: run → auto-apply → simulate → revert →
+/// simulate, the decisions return to the original.
+#[tokio::test]
+async fn auto_apply_end_to_end_with_revert_restoring_the_decisions() {
+    let store = MemoryReview::default();
+    let published = doc();
+    let r = recs();
+    let intake = intake(&[], &checked(&r, vec![]), uuid(900), at(10), &mut ids());
+    store
+        .commit(
+            tenant(),
+            Step {
+                items: intake.items,
+                entries: intake.entries,
+                ..Step::default()
+            },
+        )
+        .await
+        .unwrap();
+    let mut pending = store
+        .items(tenant(), &[Status::Proposed, Status::Held])
+        .await
+        .unwrap();
+    let day = store.auto_applied_since(tenant(), at(0)).await.unwrap();
+    let settings = AutoApply {
+        max_per_run: 2,
+        ..auto_on()
+    };
+    let (selection, step) = auto_apply(
+        &published,
+        &mut pending,
+        &settings,
+        day,
+        at(100),
+        &mut ids(),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(selection.chosen.len(), 2);
+    let record = step.changes[0].clone();
+    store.commit(tenant(), step).await.unwrap();
+    assert_eq!(store.auto_applied_since(tenant(), at(0)).await.unwrap(), 2);
+    for r in record
+        .change
+        .document
+        .rule_sets
+        .iter()
+        .flat_map(|s| &s.rules)
+        .filter(|r| record.change.added.contains(&r.id))
+    {
+        assert_eq!(r.metadata.created_by.as_deref(), Some(AUTO_ACTOR));
+        assert_eq!(r.metadata.approved_by.as_deref(), Some(AUTO_ACTOR));
+        assert!(r.metadata.tags.iter().any(|t| t == "auto-applied"));
+    }
+
+    // Decisions before and after, by the real evaluator.
+    let ev = evidence();
+    let decide = |d: &PolicyDocument| -> Vec<bool> {
+        let v = d.clone().validate().unwrap();
+        let e = Evaluator::new(&v).unwrap();
+        (1..=3u8)
+            .map(|n| crate::recommend::draft::allows(&e, &ev.files[&sha(n)], None))
+            .collect()
+    };
+    let before = decide(&published);
+    assert_eq!(before, [false, false, false]);
+    let applied = decide(&record.change.document);
+    assert_eq!(applied.iter().filter(|a| **a).count(), 2);
+
+    // The history has proposed, approve and apply for each applied item.
+    let h = store.history(tenant(), record.items[0]).await.unwrap();
+    let actions: Vec<&Action> = h.iter().map(|e| &e.action).collect();
+    assert!(matches!(
+        actions[..],
+        [Action::Proposed, Action::Approve, Action::Apply { .. }]
+    ));
+    assert_eq!(h[1].actor, AUTO_ACTOR);
+
+    // The kill switch: with auto-apply off, the next run applies nothing.
+    let mut rest = store
+        .items(tenant(), &[Status::Proposed, Status::Held])
+        .await
+        .unwrap();
+    assert_eq!(rest.len(), 1);
+    assert!(
+        auto_apply(
+            &record.change.document,
+            &mut rest,
+            &AutoApply::default(),
+            2,
+            at(200),
+            &mut ids()
+        )
+        .unwrap()
+        .is_none()
+    );
+
+    // Revert the run.
+    let mut run_items = Vec::new();
+    for id in &record.items {
+        run_items.push(store.item(tenant(), *id).await.unwrap().unwrap());
+    }
+    let (back, original, entries) = revert(
+        &record.change.document,
+        &store.change(tenant(), record.id).await.unwrap().unwrap(),
+        &mut run_items,
+        "ann",
+        Some("full-run revert"),
+        at(300),
+        &mut ids(),
+    )
+    .unwrap();
+    store
+        .commit(
+            tenant(),
+            Step {
+                changes: vec![back.clone(), original],
+                items: run_items,
+                entries,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(decide(&back.change.document), before);
+    let mut expected = published;
+    expected.policy.revision = back.change.document.policy.revision;
+    assert_eq!(back.change.document, expected, "the diff is empty");
+    assert_eq!(
+        store
+            .change(tenant(), record.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .reverted_by,
+        Some(back.id)
+    );
+}
+
+#[tokio::test]
+async fn the_memory_store_refuses_stale_writes_and_keeps_tenants_apart() {
+    let store = MemoryReview::default();
+    let i = items(vec![]);
+    let saved = store
+        .commit(
+            tenant(),
+            Step {
+                items: i.clone(),
+                ..Step::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(saved.iter().all(|x| x.revision == 1));
+    // A second writer with the old revision loses.
+    assert_eq!(
+        store
+            .commit(
+                tenant(),
+                Step {
+                    items: vec![i[0].clone()],
+                    ..Step::default()
+                },
+            )
+            .await,
+        Err(super::store::StoreError::Stale(i[0].id))
+    );
+    let other = palisade_proto::events::TenantId(uuid(0x7e00_0002));
+    assert!(store.items(other, &[]).await.unwrap().is_empty());
+    assert_eq!(store.item(other, i[0].id).await.unwrap(), None);
+    assert_eq!(store.items(tenant(), &[Status::Applied]).await.unwrap(), []);
+}
+
+#[test]
+fn statuses_round_trip_by_name() {
+    for s in [
+        Status::Proposed,
+        Status::Held,
+        Status::Approved,
+        Status::Rejected,
+        Status::Dismissed,
+        Status::Applied,
+        Status::Reverted,
+    ] {
+        assert_eq!(Status::parse(s.as_str()), Some(s));
+        assert_eq!(serde_json::to_value(s).unwrap(), json!(s.as_str()));
+    }
+    assert_eq!(Status::parse("nope"), None);
+}

@@ -240,7 +240,10 @@ a superuser or `BYPASSRLS`. New migrations must stay forward-only and avoid long
 
 **Tables so far.** `tenant` (a tree with one `root`, `organisation` and `template` kinds, a
 `settings` object), `computer_group` (a tree per tenant), and `application` with
-`application_member` (see [Applications](#applications)). Each top-level table has `created_at`, `updated_at`
+`application_member` (see [Applications](#applications)), `readiness_report`, and the
+recommendation review tables `recommendation_item`, `recommendation_audit` and
+`recommendation_change`. The audit table is append-only and has its own identity key and
+`created_at`; every other top-level table has `created_at`, `updated_at`
 and `revision`, maintained by a trigger: inserts start at revision 1 and every update adds 1, so
 a client can use the revision for optimistic concurrency (#185). A row's `id` and `tenant_id`
 never change. The rest of the schema arrives with the issues that use it.
@@ -391,8 +394,8 @@ capture files, catalogue matching (#78) and incremental regrouping.
 ## Rule recommendations
 
 The `recommend` module ([#74](https://github.com/jusso-dev/palisade/issues/74)) proposes allow
-rules for what legitimately runs. Proposals only: guardrails and applying are below, and the
-review workflow and auto-apply are [#75](https://github.com/jusso-dev/palisade/issues/75).
+rules for what legitimately runs. Proposals only: guardrails, review, applying and auto-apply
+([#75](https://github.com/jusso-dev/palisade/issues/75)) are below.
 
 - **Candidates**: executable files seen at least 3 times on at least 2 devices (1 in a
   single-device tenant), or placed by a capture or an administrator. Files the current policy
@@ -452,6 +455,34 @@ next revision with the rules in a tagged "Recommended rules" allowlist, validate
 the normal publish path. A published policy is never edited in place. `revert` is the forward
 change that removes what an applied change added; reverting the latest change gives back the
 previous document exactly, apart from the revision.
+
+`recommend::review` is the review workflow. A run's checked recommendations enter review as
+items (`intake`): `proposed`, or `held` when a guardrail holds them. Recommendations that a
+dismissal hides, or that were already decided, are left out. Reviewers `approve`, `reject`, `hold`,
+`dismiss` (scope: this recommendation, its cluster, or its files forever) and `restore`; reject,
+hold, dismiss and revert need a reason. An item with a `block` result can never be approved. A held
+item needs two approvals by different people. Editing an item clears its approvals. Every action
+returns an attributed history entry carrying the guardrail and replay summary at the time.
+`apply` puts approved items into one draft, with `approved_by`, `approved_at` and a justification
+on each rule; `revert` undoes a recorded change with a forward draft.
+
+Auto-apply is **off by default** (`Mode::Disabled`) and opt-in per group (`Mode::AutoApply`). It
+picks only items that:
+
+- have no `block` or `hold` result (and no `warn` result, unless allowed);
+- use hash or publisher + product + version rules (settings naming any weaker identity are
+  refused);
+- go to a named destination group (the global group only if allowed);
+- were replayed against recorded events;
+- fit `max_per_run` (25) and `max_per_day` (100).
+
+Auto-applied rules are tagged `created_by: auto` and `auto-applied`. Turning the mode off stops
+the next run, and applied rules stay until they are reverted.
+
+Review state is kept in `ReviewStore`, in memory or in Postgres
+(`0005_recommendation_review.sql`): items, an append-only history and the change records, all
+tenant-scoped with row-level security. A write is refused if the item changed since it was read,
+and a change can be reverted only once.
 
 ## Allowed dependencies
 
