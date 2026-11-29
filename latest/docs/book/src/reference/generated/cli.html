@@ -36,7 +36,7 @@
             const path_to_root = "../../../../../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../../../../../searchindex-0c191aae.js";
+            window.path_to_searchindex_js = "../../../../../searchindex-6eeaf672.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../../../../../toc-46f65d55.js"></script>
@@ -280,6 +280,7 @@ Options:
        palisade-agent --simulate [--scenario &lt;path&gt;]
        palisade-agent --stash-enroll-token=&lt;token&gt;
        palisade-agent --seal-image
+       palisade-agent --unlock-stop=&lt;token&gt; | --unlock-uninstall=&lt;token&gt;
        palisade-agent --help | --version
 
 Modes:
@@ -300,6 +301,12 @@ Modes:
                      stopped: remove this device's identity before the
                      image is generalised and captured, so every clone
                      gets its own on first boot.
+  --unlock-stop=&lt;token&gt;, --unlock-uninstall=&lt;token&gt;
+                     Windows, as an administrator: redeem a break-glass
+                     unlock token (#222) so the service may be stopped
+                     (or the product removed). The installer runs these
+                     with its UNLOCK_TOKEN property. Without enrolment,
+                     tamper protection is off and no token is needed.
 
 Options:
   --config &lt;path&gt;    Configuration file. Without it, the agent reads

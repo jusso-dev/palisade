@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["EndReason","Object","TamperEventKind"],"struct":["BoundedTamperSink","TamperEvent"],"trait":["TamperSink"]};

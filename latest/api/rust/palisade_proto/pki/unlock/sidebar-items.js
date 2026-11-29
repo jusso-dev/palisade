@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["DEFAULT_LIFETIME","FORMAT_VERSION","MAX_LIFETIME","MAX_LIFETIME_MICROS","MAX_REASON","MAX_TEXT_LEN","MAX_TICKET","MAX_TOKEN_LEN"],"enum":["ClaimsError","DecodeError","IssueError","Operation","Rejection"],"mod":["crockford"],"struct":["Claims","Operations","UnlockToken"]};

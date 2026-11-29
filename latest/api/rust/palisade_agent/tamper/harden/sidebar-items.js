@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["RESET_SECS","RESTART_DELAYS_MS"],"enum":["Problem","Protected","ServiceSetting"],"struct":["Finding","ServiceSettings"]};

@@ -36,7 +36,7 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-0c191aae.js";
+            window.path_to_searchindex_js = "../searchindex-6eeaf672.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-46f65d55.js"></script>
@@ -364,7 +364,8 @@ anything changes. Removal never checks them, so a damaged stored value cannot bl
 <tr><td><code>MODE</code></td><td>Initial mode: <code>audit</code> (default), <code>monitor</code>, <code>learning</code>, <code>enforce</code> or <code>disabled</code></td></tr>
 <tr><td><code>NO_TRAY</code></td><td><code>1</code>: do not start the notifier at sign-in</td></tr>
 <tr><td><code>SKIP_ENROLL</code></td><td><code>1</code>: offline install, no server</td></tr>
-<tr><td><code>ALLOW_UNINSTALL</code></td><td>Uninstall authorisation, for uninstall protection (#18). Hidden like the token</td></tr>
+<tr><td><code>UNLOCK_TOKEN</code></td><td>Break-glass unlock token from the server, needed to upgrade, repair or remove an enrolled agent (<a href="#stop-and-uninstall-protection">Stop and uninstall protection</a>). Hidden like the enrolment token</td></tr>
+<tr><td><code>ALLOW_UNINSTALL</code></td><td>Another name for <code>UNLOCK_TOKEN</code>. Hidden</td></tr>
 <tr><td><code>ADD_TO_PATH</code></td><td><code>1</code>: add the install folder (and <code>pal.exe</code>) to the system <code>PATH</code></td></tr>
 </tbody>
 </table>
@@ -373,10 +374,36 @@ anything changes. Removal never checks them, so a damaged stored value cannot bl
 msiexec /i Palisade-0.1.0-x64.msi /qn SKIP_ENROLL=1 MODE=audit
 msiexec /x Palisade-0.1.0-x64.msi /qn
 </code></pre>
-<p><code>ENROLL_TOKEN</code> and <code>ALLOW_UNINSTALL</code> are hidden properties (<code>MsiHiddenProperties</code>), so the
+<p><code>ENROLL_TOKEN</code>, <code>UNLOCK_TOKEN</code> and <code>ALLOW_UNINSTALL</code> are hidden properties (<code>MsiHiddenProperties</code>), so the
 installer does not log their values. One exception is outside the package's control: when the
 machine's installer logging policy is set to its most verbose debug level, Windows Installer writes
 command-line properties to the log regardless.</p>
+<h3 id="stop-and-uninstall-protection"><a class="header" href="#stop-and-uninstall-protection">Stop and uninstall protection</a></h3>
+<p>Once the device has enrolled, the agent stops offering <code>STOP</code> to the service control manager
+(#220, #222). Neither an administrator (<code>sc stop</code>, the Services console) nor the installer can stop
+it, so an upgrade, repair or removal fails and rolls back unless it carries a break-glass unlock
+token: a signed, time-limited token for this device, issued by the server (<code>palisade_proto::pki::unlock</code>).</p>
+<pre><code class="language-bat">msiexec /x Palisade-0.1.0-x64.msi /qn UNLOCK_TOKEN=ABCDE-FGHJK-...
+msiexec /i Palisade-0.1.1-x64.msi /qn UNLOCK_TOKEN=ABCDE-FGHJK-...
+</code></pre>
+<p>Before the services are stopped, a deferred custom action runs the installed agent as SYSTEM, with
+its target hidden from the log: <code>palisade-agent --unlock-uninstall=&lt;token&gt;</code> for removal, and
+<code>--unlock-stop=&lt;token&gt;</code> for an upgrade or repair. The agent:</p>
+<ol>
+<li>verifies the token offline against the device's trust set: the signature by an <code>unlock-token</code>
+key, the device and tenant, the operation, and the validity window, whose end must also be after
+the protected time floor, so setting the clock back cannot revive an expired token;</li>
+<li>records the token's nonce, and an open unlock session, in the protected break-glass state
+(<code>%ProgramData%\Palisade\data\tamper.state</code>, sealed with machine-scope data protection)
+<strong>before</strong> anything acts on it, so a token works once;</li>
+<li>signals the running service, which takes the session up and offers <code>STOP</code> for at most the
+token's remaining lifetime, counted on the monotonic clock. The session ends early if the
+service stops, the machine resumes from sleep, or the agent restarts. It is never resumed.</li>
+</ol>
+<p>A missing or refused token fails removal, and the device reports <code>uninstall.blocked</code> (with
+<code>unlock.rejected</code> or <code>unlock.replay_rejected</code>) at the agent's next start or signal. On a device
+that has not enrolled there is no trust set to verify a token against, so tamper protection is off,
+and no token is needed. An administrator can run the same switches by hand to stop the service.</p>
 <h3 id="enrolment-token"><a class="header" href="#enrolment-token">Enrolment token</a></h3>
 <p>A verbose installer log records every registry value, file and command line the package writes,
 hidden property or not, so the package never writes <code>ENROLL_TOKEN</code> itself. Instead, a deferred

@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["LOCK_FILE","MAX_NOTICES","MAX_REDEEMED","STATE_FILE","STATE_PURPOSE"],"enum":["NoticeKind","StateError"],"struct":["Notice","OpenSession","Redeemed","State","StateStore"]};
