@@ -58,6 +58,13 @@ pub trait InventoryStore: Send {
     fn remove(&mut self, key: &EntryKey) -> Result<(), StoreError>;
     /// The keys of every entry on the volume `volume_serial`.
     fn keys_on(&self, volume_serial: u64) -> Result<Vec<EntryKey>, StoreError>;
+    /// Up to `max` entries after `after` (from the start when `None`), in
+    /// key order, so a caller can walk the inventory in pages.
+    fn entries_after(
+        &self,
+        after: Option<&EntryKey>,
+        max: usize,
+    ) -> Result<Vec<InvEntry>, StoreError>;
     /// The number of entries.
     fn len(&self) -> Result<usize, StoreError>;
     /// Whether there are no entries.
@@ -120,6 +127,21 @@ impl InventoryStore for MemoryStore {
             .range(from..)
             .map(|(k, _)| *k)
             .take_while(|k| k.volume_serial == volume_serial)
+            .collect())
+    }
+
+    fn entries_after(
+        &self,
+        after: Option<&EntryKey>,
+        max: usize,
+    ) -> Result<Vec<InvEntry>, StoreError> {
+        use std::ops::Bound;
+        let from = after.map_or(Bound::Unbounded, |k| Bound::Excluded(*k));
+        Ok(self
+            .entries
+            .range((from, Bound::Unbounded))
+            .take(max)
+            .map(|(_, e)| e.clone())
             .collect())
     }
 
@@ -192,6 +214,14 @@ mod tests {
             .unwrap();
         }
         assert_eq!(s.len().unwrap(), 4);
+        let page = s.entries_after(None, 2).unwrap();
+        assert_eq!(page.len(), 2);
+        let rest = s.entries_after(Some(&page[1].key), 10).unwrap();
+        assert_eq!(
+            rest.iter().map(|e| e.key).collect::<Vec<_>>(),
+            [key(2, 1), key(3, 0)]
+        );
+        assert!(s.entries_after(Some(&key(3, 0)), 10).unwrap().is_empty());
         assert_eq!(s.keys_on(1).unwrap(), [key(1, 1), key(1, 2)]);
         assert_eq!(s.keys_on(3).unwrap(), [key(3, 0)]);
         assert!(s.keys_on(9).unwrap().is_empty());

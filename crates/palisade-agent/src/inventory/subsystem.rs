@@ -166,6 +166,12 @@ impl InventorySubsystem {
         Self::new(InventoryScope::default(), provider)
     }
 
+    /// The inventory as the file repository's file access (#64).
+    #[must_use]
+    pub fn files(&self) -> super::files::InventoryFiles {
+        super::files::InventoryFiles::new(Arc::clone(&self.store))
+    }
+
     /// The number of entries, for diagnostics.
     pub fn len(&self) -> usize {
         self.store

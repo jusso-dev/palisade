@@ -62,11 +62,17 @@
 //! `POST /v1/events` over mTLS carries a batch of canonical events, and the
 //! reply names the highest sequence number the server handled
 //! ([`ingest`]).
+//! # File repository
+//!
+//! [`repo`]: identities uploaded once per content hash, and file contents
+//! the server asks for with a [`repo::Command`] in the check-in reply
+//! (#64).
 
 pub mod code;
 pub mod http;
 pub mod ingest;
 pub mod proxy;
+pub mod repo;
 
 #[cfg(test)]
 mod tests;
@@ -413,6 +419,10 @@ pub struct CheckInResponse {
     /// Seconds until the next check-in, clamped by the agent to
     /// [`MIN_CHECKIN_INTERVAL_S`]..=[`MAX_CHECKIN_INTERVAL_S`].
     pub next_checkin_s: u32,
+    /// Commands for the device (#64). Left out when there are none, so an
+    /// agent that predates commands still reads every reply without one.
+    #[serde(default, skip_serializing_if = "BoundedVec::is_empty")]
+    pub commands: BoundedVec<repo::Command, { repo::MAX_COMMANDS }>,
 }
 
 impl CheckInResponse {

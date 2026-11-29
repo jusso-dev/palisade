@@ -21,6 +21,7 @@ use palisade_proto::events::Timestamp;
 
 use super::checkin::{self, Round};
 use super::enrol::EnrolError;
+use super::repo::FileAccess;
 use super::{CommsConfig, StartError, context, device_facts, load_or_enrol, run};
 use crate::mode::ModeController;
 use crate::policy_cache::{PolicyCache, Protector, SharedTrust};
@@ -41,6 +42,7 @@ pub struct CommsSubsystem {
     trust: Option<SharedTrust>,
     cache: Option<Arc<PolicyCache>>,
     mode: Option<Arc<ModeController>>,
+    files: Option<Arc<dyn FileAccess>>,
     health: Mutex<Health>,
 }
 
@@ -73,6 +75,7 @@ impl CommsSubsystem {
             trust: None,
             cache: None,
             mode: None,
+            files: None,
             health: Mutex::new(Health::Degraded("not checked in yet".into())),
         }
     }
@@ -96,6 +99,13 @@ impl CommsSubsystem {
             Arc::new(crate::platform::SystemClock),
             hostname,
         )
+    }
+
+    /// Finds files for the file repository (#64) through `files`.
+    #[must_use]
+    pub fn with_files(mut self, files: Arc<dyn FileAccess>) -> Self {
+        self.files = Some(files);
+        self
     }
 
     /// Delivers trust sets into `trust` and bundles into `cache`.
@@ -144,6 +154,9 @@ impl CommsSubsystem {
             self.now(),
         )?;
         ctx.mode = self.mode.clone();
+        if let (Some(repo), Some(files)) = (ctx.repo.as_mut(), self.files.clone()) {
+            repo.set_files(Box::new(files));
+        }
         Ok(ctx)
     }
 }

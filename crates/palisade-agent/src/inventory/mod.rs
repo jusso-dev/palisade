@@ -13,6 +13,8 @@
 //! - [`engine`]: the initial scan with checkpoints and a throttling seam
 //!   (#65), journal polling, and reconciliation when the journal cursor is
 //!   lost.
+//! - [`files`]: the inventory as the file repository's file access (#64):
+//!   content hashes to offer, records to upload, files to read.
 //! - [`subsystem`]: the `inventory` subsystem, over the volumes a
 //!   [`subsystem::VolumeProvider`] gives: on Windows every fixed NTFS or
 //!   ReFS volume, read by file ID through `palisade_fileid::win::journal`.
@@ -25,6 +27,7 @@
 
 pub mod engine;
 pub mod entry;
+pub mod files;
 pub mod scope;
 pub mod store;
 pub mod subsystem;

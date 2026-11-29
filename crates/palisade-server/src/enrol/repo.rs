@@ -1,0 +1,843 @@
+//! The file repository (#64): one identity per content hash, file contents
+//! fetched on demand, and the commands that ask for them.
+//!
+//! The routes are on the agent listener and run the same per-request device
+//! check as check-in, so the tenant always comes from the device record
+//! (ADR 0016), never from a request:
+//!
+//! - `POST /v1/repo/have` answers which hashes the tenant's repository
+//!   lacks, or holds only from an older `palisade-fileid` library.
+//! - `POST /v1/repo/identities` stores identities. Each must name the hash
+//!   it is stored under; the content-derived record is kept once per
+//!   tenant and hash, and each device's [`Observation`] apart from it.
+//! - `POST /v1/repo/file` takes one chunk of a file the server asked this
+//!   device for. Only the next expected offset is taken, so a chunk sent
+//!   again is harmless and an interrupted upload resumes where the reply
+//!   says. The size may not exceed the request's limit or change between
+//!   chunks. When the last byte arrives the server hashes the whole file
+//!   and keeps it only if the SHA-256 is the one asked for.
+//! - `POST /v1/repo/file/refused` closes a request the agent declined.
+//!
+//! Commands queued for a device ([`FileRepository::queue_command`]) go out
+//! once, in its next check-in reply. Every file request, chunk outcome and
+//! refusal is logged with the request ID, the hash and who asked, for the
+//! admin audit (#229 stores it).
+//!
+//! State is behind [`FileRepository`]; the development server uses
+//! [`MemoryRepository`]. Its tables (`file_identity`, `file_observation`,
+//! `file_request`, `file_blob`, tenant-scoped with row-level security) are
+//! #127's.
+
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use axum::body::Bytes;
+use axum::extract::{Extension, State};
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use palisade_proto::comms::repo::{
+    self, ChunkReply, Command, FileChunk, FileRefused, FileRequest, HaveIdentities, HaveReply,
+    IdentityContent, IdentityRejection, IdentityUpload, LibVersion, Observation, RejectedIdentity,
+    UploadIdentities, UploadReply, UploadState,
+};
+use palisade_proto::comms::{ErrorCode, MAX_CHECKIN_BODY};
+use palisade_proto::events::{BoundedVec, HostId, Sha256Hex, TenantId, Timestamp};
+
+use super::{EnrolService, json_response, refuse};
+use crate::http::ClientCert;
+
+/// What storing one identity did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stored {
+    /// It is new, or replaced one from an older library.
+    New,
+    /// The repository already held it at that library version or newer.
+    AlreadyKnown,
+}
+
+/// Why a chunk was refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChunkError {
+    /// No open request with that ID for this device.
+    UnknownRequest,
+    /// The chunk names another hash, a size over the limit, a size that
+    /// changed, or bytes past the end.
+    Invalid,
+}
+
+/// One stored identity.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StoredIdentity {
+    /// The content-derived record.
+    pub content: IdentityContent,
+    /// The library version that made it.
+    pub lib_version: LibVersion,
+    /// When it was first stored.
+    pub first_stored: Timestamp,
+}
+
+/// The repository's storage. Implementations make each call atomic.
+pub trait FileRepository: Send + Sync + std::fmt::Debug {
+    /// The hashes in `hashes` the tenant has no identity for, or has only
+    /// from a library older than `lib`.
+    fn lacking(&self, tenant: TenantId, hashes: &[Sha256Hex], lib: &LibVersion) -> Vec<Sha256Hex>;
+
+    /// Stores an identity that has been checked to name `upload.sha256`,
+    /// made by library `lib`, with the device's observation.
+    fn put_identity(
+        &self,
+        tenant: TenantId,
+        device: HostId,
+        upload: &IdentityUpload,
+        lib: LibVersion,
+        now: Timestamp,
+    ) -> Stored;
+
+    /// The identity of `sha256`.
+    fn identity(&self, tenant: TenantId, sha256: &Sha256Hex) -> Option<StoredIdentity>;
+
+    /// What `device` reported about `sha256`.
+    fn observation(
+        &self,
+        tenant: TenantId,
+        device: HostId,
+        sha256: &Sha256Hex,
+    ) -> Option<Observation>;
+
+    /// Queues a command for `device`. A file request is opened at once, so
+    /// chunks for it are accepted from then on.
+    fn queue_command(&self, tenant: TenantId, device: HostId, command: Command);
+
+    /// Takes queued commands for `device`, oldest first: at most `max`, and
+    /// no more than fit in `budget` bytes of JSON. A command that would not
+    /// fit stays queued for the next reply; one that could never fit is
+    /// dropped and logged.
+    fn take_commands(
+        &self,
+        tenant: TenantId,
+        device: HostId,
+        max: usize,
+        budget: usize,
+    ) -> Vec<Command>;
+
+    /// Takes one chunk of an open request. Returns where the upload stands.
+    ///
+    /// # Errors
+    ///
+    /// [`ChunkError`].
+    fn put_chunk(
+        &self,
+        tenant: TenantId,
+        device: HostId,
+        chunk: &FileChunk,
+    ) -> Result<ChunkReply, ChunkError>;
+
+    /// Closes an open request the device refused. Returns the request, or
+    /// `None` if there was no such open request.
+    fn refuse(
+        &self,
+        tenant: TenantId,
+        device: HostId,
+        refused: &FileRefused,
+    ) -> Option<FileRequest>;
+
+    /// The verified contents of `sha256`, if a device uploaded them.
+    fn file(&self, tenant: TenantId, sha256: &Sha256Hex) -> Option<Arc<[u8]>>;
+}
+
+#[derive(Debug)]
+struct Upload {
+    device: HostId,
+    request: FileRequest,
+    total: Option<u64>,
+    bytes: Vec<u8>,
+}
+
+#[derive(Debug, Default)]
+struct RepoState {
+    identities: BTreeMap<(TenantId, Sha256Hex), StoredIdentity>,
+    observations: BTreeMap<(TenantId, HostId, Sha256Hex), Observation>,
+    commands: BTreeMap<(TenantId, HostId), VecDeque<Command>>,
+    uploads: BTreeMap<(TenantId, palisade_proto::events::Uuid7), Upload>,
+    files: BTreeMap<(TenantId, Sha256Hex), Arc<[u8]>>,
+}
+
+/// The in-memory development repository. Everything is lost on restart.
+#[derive(Debug, Default)]
+pub struct MemoryRepository(Mutex<RepoState>);
+
+/// The most commands queued per device; past it the oldest are dropped.
+const MAX_QUEUED: usize = 256;
+
+impl MemoryRepository {
+    fn lock(&self) -> MutexGuard<'_, RepoState> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// The number of identities stored, across tenants.
+    #[must_use]
+    pub fn identity_count(&self) -> usize {
+        self.lock().identities.len()
+    }
+}
+
+impl FileRepository for MemoryRepository {
+    fn lacking(&self, tenant: TenantId, hashes: &[Sha256Hex], lib: &LibVersion) -> Vec<Sha256Hex> {
+        let s = self.lock();
+        let mut out: Vec<Sha256Hex> = hashes
+            .iter()
+            .filter(|h| {
+                s.identities
+                    .get(&(tenant, **h))
+                    .is_none_or(|i| i.lib_version.cmp_numbers(lib) == std::cmp::Ordering::Less)
+            })
+            .copied()
+            .collect();
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+
+    fn put_identity(
+        &self,
+        tenant: TenantId,
+        device: HostId,
+        upload: &IdentityUpload,
+        lib: LibVersion,
+        now: Timestamp,
+    ) -> Stored {
+        let mut s = self.lock();
+        if let Some(o) = &upload.observation {
+            s.observations
+                .insert((tenant, device, upload.sha256), o.clone());
+        }
+        let key = (tenant, upload.sha256);
+        match s.identities.get_mut(&key) {
+            Some(existing)
+                if existing.lib_version.cmp_numbers(&lib) != std::cmp::Ordering::Less =>
+            {
+                Stored::AlreadyKnown
+            }
+            Some(existing) => {
+                existing.content = upload.content.clone();
+                existing.lib_version = lib;
+                Stored::New
+            }
+            None => {
+                s.identities.insert(
+                    key,
+                    StoredIdentity {
+                        content: upload.content.clone(),
+                        lib_version: lib,
+                        first_stored: now,
+                    },
+                );
+                Stored::New
+            }
+        }
+    }
+
+    fn identity(&self, tenant: TenantId, sha256: &Sha256Hex) -> Option<StoredIdentity> {
+        self.lock().identities.get(&(tenant, *sha256)).cloned()
+    }
+
+    fn observation(
+        &self,
+        tenant: TenantId,
+        device: HostId,
+        sha256: &Sha256Hex,
+    ) -> Option<Observation> {
+        self.lock()
+            .observations
+            .get(&(tenant, device, *sha256))
+            .cloned()
+    }
+
+    fn queue_command(&self, tenant: TenantId, device: HostId, command: Command) {
+        let mut s = self.lock();
+        if let Command::UploadFile(request) = &command {
+            s.uploads.insert(
+                (tenant, request.id),
+                Upload {
+                    device,
+                    request: request.clone(),
+                    total: None,
+                    bytes: Vec::new(),
+                },
+            );
+        }
+        let queue = s.commands.entry((tenant, device)).or_default();
+        if queue.len() >= MAX_QUEUED {
+            queue.pop_front();
+        }
+        queue.push_back(command);
+    }
+
+    fn take_commands(
+        &self,
+        tenant: TenantId,
+        device: HostId,
+        max: usize,
+        budget: usize,
+    ) -> Vec<Command> {
+        let mut s = self.lock();
+        let Some(queue) = s.commands.get_mut(&(tenant, device)) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        let mut used = 0usize;
+        while out.len() < max {
+            let Some(next) = queue.front() else { break };
+            // The comma between array members counts too.
+            let len = serde_json::to_vec(next).map_or(usize::MAX, |v| v.len().saturating_add(1));
+            if len > budget {
+                tracing::error!(command = %next.id(), "a queued command can never fit a check-in reply; dropped");
+                queue.pop_front();
+                continue;
+            }
+            if used.saturating_add(len) > budget {
+                break;
+            }
+            used = used.saturating_add(len);
+            if let Some(c) = queue.pop_front() {
+                out.push(c);
+            }
+        }
+        out
+    }
+
+    fn put_chunk(
+        &self,
+        tenant: TenantId,
+        device: HostId,
+        chunk: &FileChunk,
+    ) -> Result<ChunkReply, ChunkError> {
+        let mut s = self.lock();
+        let key = (tenant, chunk.request_id);
+        let upload = s
+            .uploads
+            .get_mut(&key)
+            .filter(|u| u.device == device)
+            .ok_or(ChunkError::UnknownRequest)?;
+        let limit = upload.request.size_limit();
+        if chunk.sha256 != upload.request.sha256
+            || chunk.total_size > limit
+            || upload.total.is_some_and(|t| t != chunk.total_size)
+        {
+            return Err(ChunkError::Invalid);
+        }
+        let data = chunk.data.as_bytes();
+        let end = chunk
+            .offset
+            .checked_add(u64::try_from(data.len()).map_err(|_| ChunkError::Invalid)?)
+            .ok_or(ChunkError::Invalid)?;
+        if end > chunk.total_size {
+            return Err(ChunkError::Invalid);
+        }
+        upload.total = Some(chunk.total_size);
+        let held = u64::try_from(upload.bytes.len()).map_err(|_| ChunkError::Invalid)?;
+        // Only the next expected bytes are taken; anything else is answered
+        // with where to resume.
+        if chunk.offset == held && !data.is_empty() {
+            upload.bytes.extend_from_slice(data);
+        }
+        let held = u64::try_from(upload.bytes.len()).map_err(|_| ChunkError::Invalid)?;
+        if held < chunk.total_size {
+            return Ok(ChunkReply {
+                next_offset: held,
+                state: UploadState::Partial,
+            });
+        }
+        // Complete: hash it here, whatever the agent said.
+        let Some(done) = s.uploads.remove(&key) else {
+            return Err(ChunkError::UnknownRequest);
+        };
+        if repo::content_sha256(&done.bytes) == done.request.sha256 {
+            s.files
+                .insert((tenant, done.request.sha256), Arc::from(done.bytes));
+            Ok(ChunkReply {
+                next_offset: held,
+                state: UploadState::Verified,
+            })
+        } else {
+            Ok(ChunkReply {
+                next_offset: held,
+                state: UploadState::HashMismatch,
+            })
+        }
+    }
+
+    fn refuse(
+        &self,
+        tenant: TenantId,
+        device: HostId,
+        refused: &FileRefused,
+    ) -> Option<FileRequest> {
+        let mut s = self.lock();
+        let key = (tenant, refused.request_id);
+        if s.uploads.get(&key).is_some_and(|u| u.device == device) {
+            s.uploads.remove(&key).map(|u| u.request)
+        } else {
+            None
+        }
+    }
+
+    fn file(&self, tenant: TenantId, sha256: &Sha256Hex) -> Option<Arc<[u8]>> {
+        self.lock().files.get(&(tenant, *sha256)).cloned()
+    }
+}
+
+/// Checks one upload and stores it, or says why not.
+fn store_one(
+    svc: &EnrolService,
+    tenant: TenantId,
+    device: HostId,
+    upload: &IdentityUpload,
+    now: Timestamp,
+) -> Result<Stored, IdentityRejection> {
+    if upload.content.sha256() != Some(upload.sha256) {
+        return Err(IdentityRejection::HashMismatch);
+    }
+    let lib = upload
+        .content
+        .lib_version()
+        .ok_or(IdentityRejection::Malformed)?;
+    Ok(svc.repo.put_identity(tenant, device, upload, lib, now))
+}
+
+pub(super) async fn have(
+    State(svc): State<Arc<EnrolService>>,
+    cert: Option<Extension<ClientCert>>,
+    body: Bytes,
+) -> Response {
+    let device = match svc.device(cert.as_ref().map(|e| &e.0)) {
+        Ok(d) => d,
+        Err(r) => return r.into_response(),
+    };
+    if body.len() > repo::MAX_REPO_BODY {
+        return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+    }
+    let Ok(request) = serde_json::from_slice::<HaveIdentities>(&body) else {
+        return refuse(StatusCode::BAD_REQUEST, ErrorCode::BadRequest);
+    };
+    let lacking = svc.repo.lacking(
+        device.tenant,
+        request.hashes.as_slice(),
+        &request.lib_version,
+    );
+    match BoundedVec::new(lacking) {
+        Ok(lacking) => json_response(&HaveReply { lacking }),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
+pub(super) async fn identities(
+    State(svc): State<Arc<EnrolService>>,
+    cert: Option<Extension<ClientCert>>,
+    body: Bytes,
+) -> Response {
+    let device = match svc.device(cert.as_ref().map(|e| &e.0)) {
+        Ok(d) => d,
+        Err(r) => return r.into_response(),
+    };
+    if body.len() > repo::MAX_REPO_BODY {
+        return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+    }
+    let Ok(request) = serde_json::from_slice::<UploadIdentities>(&body) else {
+        return refuse(StatusCode::BAD_REQUEST, ErrorCode::BadRequest);
+    };
+    let now = svc.clock.now();
+    let mut reply = UploadReply {
+        stored: 0,
+        already_known: 0,
+        rejected: BoundedVec::default(),
+    };
+    let mut rejected = Vec::new();
+    for upload in request.identities.iter() {
+        match store_one(&svc, device.tenant, device.device, upload, now) {
+            Ok(Stored::New) => reply.stored = reply.stored.saturating_add(1),
+            Ok(Stored::AlreadyKnown) => {
+                reply.already_known = reply.already_known.saturating_add(1);
+            }
+            Err(reason) => {
+                tracing::warn!(
+                    event = "repo.identity.rejected",
+                    device = %device.device.0,
+                    sha256 = %upload.sha256,
+                    ?reason,
+                    "an uploaded identity was refused"
+                );
+                rejected.push(RejectedIdentity {
+                    sha256: upload.sha256,
+                    reason,
+                });
+            }
+        }
+    }
+    // At most as many as the request held, which is bounded the same way.
+    reply.rejected = BoundedVec::new(rejected).unwrap_or_default();
+    tracing::info!(
+        event = "repo.identities",
+        device = %device.device.0,
+        stored = reply.stored,
+        already_known = reply.already_known,
+        rejected = reply.rejected.len(),
+        "identities uploaded"
+    );
+    json_response(&reply)
+}
+
+pub(super) async fn file_chunk(
+    State(svc): State<Arc<EnrolService>>,
+    cert: Option<Extension<ClientCert>>,
+    body: Bytes,
+) -> Response {
+    let device = match svc.device(cert.as_ref().map(|e| &e.0)) {
+        Ok(d) => d,
+        Err(r) => return r.into_response(),
+    };
+    if body.len() > repo::MAX_CHUNK_BODY {
+        return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+    }
+    let Ok(chunk) = serde_json::from_slice::<FileChunk>(&body) else {
+        return refuse(StatusCode::BAD_REQUEST, ErrorCode::BadRequest);
+    };
+    match svc.repo.put_chunk(device.tenant, device.device, &chunk) {
+        Ok(reply) => {
+            match reply.state {
+                UploadState::Partial => {}
+                UploadState::Verified => tracing::info!(
+                    event = "repo.file.verified",
+                    device = %device.device.0,
+                    request = %chunk.request_id,
+                    sha256 = %chunk.sha256,
+                    size = chunk.total_size,
+                    "a requested file arrived and its SHA-256 matches"
+                ),
+                UploadState::HashMismatch => tracing::warn!(
+                    event = "repo.file.hash_mismatch",
+                    device = %device.device.0,
+                    request = %chunk.request_id,
+                    sha256 = %chunk.sha256,
+                    "a requested file arrived with another SHA-256; it was discarded"
+                ),
+            }
+            json_response(&reply)
+        }
+        Err(ChunkError::UnknownRequest) => refuse(StatusCode::NOT_FOUND, ErrorCode::NotFound),
+        Err(ChunkError::Invalid) => refuse(StatusCode::BAD_REQUEST, ErrorCode::BadRequest),
+    }
+}
+
+pub(super) async fn file_refused(
+    State(svc): State<Arc<EnrolService>>,
+    cert: Option<Extension<ClientCert>>,
+    body: Bytes,
+) -> Response {
+    let device = match svc.device(cert.as_ref().map(|e| &e.0)) {
+        Ok(d) => d,
+        Err(r) => return r.into_response(),
+    };
+    if body.len() > repo::MAX_CHUNK_REPLY {
+        return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+    }
+    let Ok(refused) = serde_json::from_slice::<FileRefused>(&body) else {
+        return refuse(StatusCode::BAD_REQUEST, ErrorCode::BadRequest);
+    };
+    match svc.repo.refuse(device.tenant, device.device, &refused) {
+        Some(request) => {
+            tracing::info!(
+                event = "repo.file.refused",
+                device = %device.device.0,
+                request = %refused.request_id,
+                sha256 = %request.sha256,
+                requested_by = %request.requested_by,
+                reason = ?refused.reason,
+                "the device declined a file request"
+            );
+            StatusCode::NO_CONTENT.into_response()
+        }
+        None => refuse(StatusCode::NOT_FOUND, ErrorCode::NotFound),
+    }
+}
+
+/// Logs a newly queued file request for the admin audit.
+pub(super) fn log_request(device: HostId, request: &FileRequest) {
+    tracing::info!(
+        event = "repo.file.requested",
+        device = %device.0,
+        request = %request.id,
+        sha256 = %request.sha256,
+        max_size = request.size_limit(),
+        reason = %request.reason,
+        requested_by = %request.requested_by,
+        "a file was requested from a device"
+    );
+}
+
+/// The bytes of check-in reply left for commands: the agent reads at most
+/// `MAX_CHECKIN_BODY`, and the other members need well under 4 KiB.
+pub(super) const COMMAND_BUDGET: usize = MAX_CHECKIN_BODY - 4096;
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
+
+    use std::str::FromStr;
+
+    use palisade_proto::comms::Base64;
+    use palisade_proto::comms::repo::Trigger;
+    use palisade_proto::events::{Text, Uuid7};
+    use serde_json::json;
+
+    use super::*;
+    use palisade_proto::comms::repo::RefusalReason;
+
+    fn tenant() -> TenantId {
+        TenantId(Uuid7::from_str("019a0000-0000-7000-8000-0000000000aa").unwrap())
+    }
+
+    fn device(n: u8) -> HostId {
+        HostId(Uuid7::from_str(&format!("019a0000-0000-7000-8000-0000000000{n:02x}")).unwrap())
+    }
+
+    fn id(n: u8) -> Uuid7 {
+        Uuid7::from_str(&format!("019a0000-0000-7000-8000-0000000001{n:02x}")).unwrap()
+    }
+
+    fn now() -> Timestamp {
+        Timestamp::from_unix_micros(1_800_000_000_000_000).unwrap()
+    }
+
+    fn upload(sha: Sha256Hex, lib: &str) -> IdentityUpload {
+        IdentityUpload {
+            sha256: sha,
+            trigger: Trigger::Inventory,
+            content: IdentityContent::from_record(json!({
+                "schema": "fileid.v1",
+                "library_version": lib,
+                "content_sha256": sha.to_string(),
+            }))
+            .unwrap(),
+            observation: Some(Observation {
+                path: Some(Text::new("C:\\a.exe").unwrap()),
+                ..Observation::default()
+            }),
+        }
+    }
+
+    fn lib(v: &str) -> LibVersion {
+        LibVersion::new(v).unwrap()
+    }
+
+    #[test]
+    fn identities_are_kept_once_per_hash_and_replaced_by_newer_libraries() {
+        let repo = MemoryRepository::default();
+        let a = repo::content_sha256(b"a");
+        let b = repo::content_sha256(b"b");
+        assert_eq!(repo.lacking(tenant(), &[a, b, a], &lib("0.1.0")), {
+            let mut v = vec![a, b];
+            v.sort_unstable();
+            v
+        });
+        assert_eq!(
+            repo.put_identity(
+                tenant(),
+                device(1),
+                &upload(a, "0.1.0"),
+                lib("0.1.0"),
+                now()
+            ),
+            Stored::New
+        );
+        // A second device: the record is already there; its observation is
+        // its own.
+        assert_eq!(
+            repo.put_identity(
+                tenant(),
+                device(2),
+                &upload(a, "0.1.0"),
+                lib("0.1.0"),
+                now()
+            ),
+            Stored::AlreadyKnown
+        );
+        assert!(repo.observation(tenant(), device(2), &a).is_some());
+        assert!(repo.observation(tenant(), device(3), &a).is_none());
+        assert_eq!(repo.identity_count(), 1);
+        assert_eq!(repo.lacking(tenant(), &[a, b], &lib("0.1.0")), vec![b]);
+        // A newer library wants it again, and replaces it.
+        assert_eq!(repo.lacking(tenant(), &[a], &lib("0.2.0")), vec![a]);
+        assert_eq!(
+            repo.put_identity(
+                tenant(),
+                device(1),
+                &upload(a, "0.2.0"),
+                lib("0.2.0"),
+                now()
+            ),
+            Stored::New
+        );
+        assert_eq!(
+            repo.identity(tenant(), &a).unwrap().lib_version,
+            lib("0.2.0")
+        );
+        // Another tenant sees none of it.
+        let other = TenantId(Uuid7::from_str("019a0000-0000-7000-8000-0000000000cc").unwrap());
+        assert_eq!(repo.lacking(other, &[a], &lib("0.1.0")), vec![a]);
+    }
+
+    fn request(sha: Sha256Hex, max: u64) -> FileRequest {
+        FileRequest {
+            id: id(1),
+            sha256: sha,
+            path_hint: None,
+            reason: Text::new("triage").unwrap(),
+            max_size: max,
+            requested_by: Text::new("admin").unwrap(),
+        }
+    }
+
+    fn chunk(sha: Sha256Hex, total: u64, offset: u64, data: &[u8]) -> FileChunk {
+        FileChunk {
+            request_id: id(1),
+            sha256: sha,
+            total_size: total,
+            offset,
+            data: Base64::new(data.to_vec()).unwrap(),
+        }
+    }
+
+    #[test]
+    fn chunks_resume_and_the_server_checks_the_hash() {
+        let repo = MemoryRepository::default();
+        let body = b"hello world";
+        let sha = repo::content_sha256(body);
+        // Nothing open yet.
+        assert_eq!(
+            repo.put_chunk(tenant(), device(1), &chunk(sha, 11, 0, b"")),
+            Err(ChunkError::UnknownRequest)
+        );
+        repo.queue_command(tenant(), device(1), Command::UploadFile(request(sha, 100)));
+        let taken = repo.take_commands(tenant(), device(1), 16, COMMAND_BUDGET);
+        assert_eq!(taken.len(), 1);
+        assert!(
+            repo.take_commands(tenant(), device(1), 16, COMMAND_BUDGET)
+                .is_empty()
+        );
+        assert!(
+            repo.take_commands(tenant(), device(9), 16, COMMAND_BUDGET)
+                .is_empty()
+        );
+        // Another device may not answer it.
+        assert_eq!(
+            repo.put_chunk(tenant(), device(2), &chunk(sha, 11, 0, b"")),
+            Err(ChunkError::UnknownRequest)
+        );
+        // Where to start.
+        let r = repo
+            .put_chunk(tenant(), device(1), &chunk(sha, 11, 0, b""))
+            .unwrap();
+        assert_eq!((r.next_offset, r.state), (0, UploadState::Partial));
+        let r = repo
+            .put_chunk(tenant(), device(1), &chunk(sha, 11, 0, b"hello"))
+            .unwrap();
+        assert_eq!(r.next_offset, 5);
+        // The same chunk again, or one from the future: nothing taken.
+        for (offset, data) in [(0, &b"hello"[..]), (8, b"rld")] {
+            let r = repo
+                .put_chunk(tenant(), device(1), &chunk(sha, 11, offset, data))
+                .unwrap();
+            assert_eq!(r.next_offset, 5);
+        }
+        // Invalid: another hash, a changed size, past the end, over the limit.
+        let other = repo::content_sha256(b"x");
+        for bad in [
+            chunk(other, 11, 5, b" "),
+            chunk(sha, 12, 5, b" "),
+            chunk(sha, 11, 10, b"ab"),
+            chunk(sha, 101, 5, b" "),
+            chunk(sha, 11, u64::MAX, b"a"),
+        ] {
+            assert_eq!(
+                repo.put_chunk(tenant(), device(1), &bad),
+                Err(ChunkError::Invalid)
+            );
+        }
+        let r = repo
+            .put_chunk(tenant(), device(1), &chunk(sha, 11, 5, b" world"))
+            .unwrap();
+        assert_eq!((r.next_offset, r.state), (11, UploadState::Verified));
+        assert_eq!(&*repo.file(tenant(), &sha).unwrap(), body);
+        // The request is closed.
+        assert_eq!(
+            repo.put_chunk(tenant(), device(1), &chunk(sha, 11, 0, b"")),
+            Err(ChunkError::UnknownRequest)
+        );
+    }
+
+    #[test]
+    fn a_file_with_another_hash_is_discarded_and_refusals_close_requests() {
+        let repo = MemoryRepository::default();
+        let sha = repo::content_sha256(b"expected");
+        repo.queue_command(tenant(), device(1), Command::UploadFile(request(sha, 100)));
+        let r = repo
+            .put_chunk(tenant(), device(1), &chunk(sha, 3, 0, b"bad"))
+            .unwrap();
+        assert_eq!(r.state, UploadState::HashMismatch);
+        assert!(repo.file(tenant(), &sha).is_none());
+
+        repo.queue_command(tenant(), device(1), Command::UploadFile(request(sha, 100)));
+        let refused = FileRefused {
+            request_id: id(1),
+            reason: RefusalReason::Excluded,
+        };
+        assert!(repo.refuse(tenant(), device(2), &refused).is_none());
+        assert_eq!(
+            repo.refuse(tenant(), device(1), &refused).unwrap().sha256,
+            sha
+        );
+        assert!(repo.refuse(tenant(), device(1), &refused).is_none());
+    }
+
+    #[test]
+    fn the_command_queue_is_bounded() {
+        let repo = MemoryRepository::default();
+        for _ in 0..(MAX_QUEUED + 3) {
+            repo.queue_command(tenant(), device(1), Command::ResetUploaded { id: id(2) });
+        }
+        let mut n = 0;
+        loop {
+            let got = repo.take_commands(tenant(), device(1), 16, COMMAND_BUDGET);
+            if got.is_empty() {
+                break;
+            }
+            n += got.len();
+        }
+        assert_eq!(n, MAX_QUEUED);
+
+        // The byte budget: two fit, the third waits, and one too big for
+        // any reply is dropped.
+        for _ in 0..3 {
+            repo.queue_command(tenant(), device(1), Command::ResetUploaded { id: id(2) });
+        }
+        let one = serde_json::to_vec(&Command::ResetUploaded { id: id(2) })
+            .unwrap()
+            .len()
+            + 1;
+        assert_eq!(
+            repo.take_commands(tenant(), device(1), 16, 2 * one).len(),
+            2
+        );
+        assert_eq!(
+            repo.take_commands(tenant(), device(1), 16, one - 1).len(),
+            0
+        );
+        assert_eq!(
+            repo.take_commands(tenant(), device(1), 16, 2 * one).len(),
+            0
+        );
+    }
+}

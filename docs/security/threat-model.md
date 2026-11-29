@@ -476,7 +476,7 @@ Summary by status:
 | `cache` | 11 | 10 | 1 | 0 |
 | `events` | 7 | 7 | 0 | 0 |
 | `update` | 8 | 8 | 0 | 0 |
-| `api` | 11 | 11 | 0 | 0 |
+| `api` | 12 | 11 | 1 | 0 |
 | `console` | 10 | 10 | 0 | 0 |
 | `db` | 8 | 6 | 2 | 0 |
 | `signer` | 6 | 4 | 2 | 0 |
@@ -486,7 +486,7 @@ Summary by status:
 | `script` | 8 | 8 | 0 | 0 |
 | `ci` | 11 | 6 | 5 | 0 |
 | `engine` | 16 | 8 | 8 | 0 |
-| **Total** | **177** | **157** | **20** | **0** |
+| **Total** | **178** | **157** | **21** | **0** |
 
 ### Kernel driver (`palisade-driver`, optional minifilter)
 
@@ -653,6 +653,7 @@ gRPC and HTTPS fallback agent endpoints (ADR 0005), and the REST API used by the
 | T-api-09 | D | Crafted input (deep YAML, huge policy, catastrophic regex) consumes CPU or memory. | Authenticated caller, or anyone who can submit policy | M | M | #190, #229 | planned | The policy YAML and regex limits are in place (T-engine-08), and every listener caps request bodies; the policy upload API and its caps come with #229. |
 | T-api-10 | E | A user grants themselves or others permissions they do not hold. | Authenticated admin with some permissions | H | M | #131, #229 | planned | None. |
 | T-api-11 | E | SQL injection reaches the database. | Any caller | H | L | #127, #229 | planned | None. |
+| T-api-12 | I | A compromised server or console administrator uses on-demand file retrieval to pull secrets or personal files from endpoints. | Control of the server, or an administrator account | H | M | #64, #229 | implemented | Executable content under any location outside the exclusions can be pulled until #62's signed commands and #229's audit and approval land. |
 
 ### Web console (`palisade-console`)
 
@@ -1112,6 +1113,7 @@ Shared with #228, which owns the mitigations and the data inventory.
 | PV-06 | Unawareness | Users do not know what is collected about them. | The tray "About this device" view shows the collection settings, the server and the organisation's notice. | #228 |
 | PV-07 | Non-compliance | Data is kept longer than needed, or cannot be exported or deleted on request. | Configurable retention with warnings below the ISM-1988 minimum; `pal privacy export` and `delete`; legal hold. | #228 |
 | PV-08 | Data disclosure | The project itself collects data through update checks, crash upload or analytics. | No phone-home: Palisade only contacts endpoints the operator configures, and a CI test checks it. | #228 |
+| PV-09 | Data disclosure | File identities and requested files reveal what a person keeps on their device. | Identities carry content-derived metadata only, with paths kept per device apart from the shared record; file contents only on request, executable content only by default, never from excluded locations (T-api-12). | #64, #228 |
 
 ## Mitigation mapping
 
@@ -1211,6 +1213,7 @@ One row per threat, in the same order as the STRIDE tables. `N/A` rows are omitt
 | T-api-09 | The policy YAML front end bounds input size, nesting depth, node count and lookahead; regular expressions are linear-time and size-capped; every server listener limits declared and streamed request bodies. | #190, #229 | TEST: `palisade-policy` `dsl::tests::input_size_depth_and_node_count_are_bounded`, `ops::tests::oversized_patterns_are_rejected`, `palisade-server` `body_limits_apply_to_declared_and_streamed_bodies`; TEST-api-limits (#229) |
 | T-api-10 | Privilege-escalation guard: a role can only grant permissions it holds; RBAC checks are server-side. | #131, #229 | TEST-rbac-escalation (#131) |
 | T-api-11 | Compile-time checked, parameterised `sqlx` queries only; CI check for string-built SQL; RLS limits the blast radius (ADR 0006). | #127, #229 | TEST-sql-lint (#229) |
+| T-api-12 | The agent decides, not the server: built-in exclusions for credential stores, browser profiles, profile dot-folders, registry hives and personal folders that no policy lifts; executable content only by default; size and hourly limits; a request needing a user notice is refused until the tray can show one; every request logged on both sides with who asked. | #64, #229 | TEST: `palisade-agent` `comms::repo::tests::excluded_paths_are_refused_even_when_commanded_and_logged` `comms::repo::policy::tests::secret_and_personal_locations_are_excluded_on_any_drive_and_case`; fuzz: `comms_messages` |
 | T-console-01 | SSO with MFA, local accounts with TOTP, breached-password check, lockout and throttling, generic errors. | #130, #229 | TEST-login-lockout (#229) |
 | T-console-02 | `__Host-` cookies with `Secure`, `HttpOnly` and `SameSite=Strict`, idle and absolute timeouts, optional address binding, re-authentication for sensitive actions. | #229 | TEST-session (#229) |
 | T-console-03 | `SameSite=Strict` plus a synchroniser or double-submit token on state-changing requests. | #229 | TEST-csrf (#229) |

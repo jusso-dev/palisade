@@ -1,0 +1,706 @@
+//! Tests of the repository client against an in-process stand-in server.
+
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
+
+use std::cell::{Cell, RefCell};
+use std::collections::{BTreeMap, BTreeSet};
+use std::str::FromStr;
+use std::time::{Duration, Instant};
+
+use palisade_proto::comms::repo::{
+    self, ChunkReply, Command, FileChunk, FileRefused, FileRequest, HaveIdentities, HaveReply,
+    IdentityRejection, LibVersion, RefusalReason, RejectedIdentity, Trigger, UploadIdentities,
+    UploadReply, UploadState,
+};
+use palisade_proto::events::{BoundedVec, Sha256Hex, Text, Uuid7};
+use serde_json::json;
+
+use super::policy::FileUploadPolicy;
+use super::*;
+
+fn lib() -> LibVersion {
+    LibVersion::new("0.1.0").unwrap()
+}
+
+fn record(sha: Sha256Hex, path: &str) -> serde_json::Value {
+    json!({
+        "schema": "fileid.v1",
+        "library_version": "0.1.0",
+        "path": path,
+        "content_sha256": sha.to_string(),
+        "fs": {
+            "owner": {"status": "computed", "value": {"sid": "S-1-5-18"}},
+            "user_writable": {"status": "computed", "value": {"path_user_writable": false}},
+        },
+    })
+}
+
+fn pending(sha: Sha256Hex, trigger: Trigger) -> PendingIdentity {
+    PendingIdentity::from_record(record(sha, r"C:\a.exe"), trigger, None).unwrap()
+}
+
+/// A server that stores identities and file bytes, and can drop the
+/// connection once after a number of chunks.
+#[derive(Default)]
+struct FakeServer {
+    held: RefCell<BTreeSet<Sha256Hex>>,
+    have_calls: Cell<usize>,
+    uploads: RefCell<Vec<Vec<Sha256Hex>>>,
+    reject: RefCell<BTreeSet<Sha256Hex>>,
+    bytes: RefCell<Vec<u8>>,
+    drop_after_chunks: Cell<Option<usize>>,
+    chunks: Cell<usize>,
+    refused: RefCell<Vec<FileRefused>>,
+    fail_have: Cell<bool>,
+    claim_lacking: RefCell<Vec<Sha256Hex>>,
+    stall: Cell<bool>,
+}
+
+impl RepoTransport for FakeServer {
+    async fn have(&self, request: &HaveIdentities) -> Result<HaveReply, SyncError> {
+        if self.fail_have.get() {
+            return Err(SyncError::Transport("down".into()));
+        }
+        self.have_calls.set(self.have_calls.get() + 1);
+        let held = self.held.borrow();
+        let mut lacking: Vec<_> = request
+            .hashes
+            .iter()
+            .filter(|h| !held.contains(h))
+            .copied()
+            .collect();
+        lacking.extend(self.claim_lacking.borrow().iter().copied());
+        Ok(HaveReply {
+            lacking: BoundedVec::new(lacking).unwrap(),
+        })
+    }
+
+    async fn upload(&self, request: &UploadIdentities) -> Result<UploadReply, SyncError> {
+        let mut rejected = Vec::new();
+        let mut stored = 0;
+        for i in request.identities.iter() {
+            // The shared record never carries the path.
+            assert!(!i.content.as_map().contains_key("path"));
+            if self.reject.borrow().contains(&i.sha256) {
+                rejected.push(RejectedIdentity {
+                    sha256: i.sha256,
+                    reason: IdentityRejection::HashMismatch,
+                });
+            } else if self.held.borrow_mut().insert(i.sha256) {
+                stored += 1;
+            }
+        }
+        self.uploads
+            .borrow_mut()
+            .push(request.identities.iter().map(|i| i.sha256).collect());
+        Ok(UploadReply {
+            stored,
+            already_known: 0,
+            rejected: BoundedVec::new(rejected).unwrap(),
+        })
+    }
+
+    async fn chunk(&self, chunk: &FileChunk) -> Result<ChunkReply, SyncError> {
+        let n = self.chunks.get();
+        self.chunks.set(n + 1);
+        if self.drop_after_chunks.get() == Some(n) {
+            self.drop_after_chunks.set(None);
+            return Err(SyncError::Transport("connection reset".into()));
+        }
+        let mut bytes = self.bytes.borrow_mut();
+        if !self.stall.get() && chunk.offset == bytes.len() as u64 {
+            bytes.extend_from_slice(chunk.data.as_bytes());
+        }
+        let held = bytes.len() as u64;
+        let state = if held < chunk.total_size {
+            UploadState::Partial
+        } else if repo::content_sha256(&bytes) == chunk.sha256 {
+            UploadState::Verified
+        } else {
+            UploadState::HashMismatch
+        };
+        Ok(ChunkReply {
+            next_offset: held,
+            state,
+        })
+    }
+
+    async fn refused(&self, refused: &FileRefused) -> Result<(), SyncError> {
+        self.refused.borrow_mut().push(refused.clone());
+        Ok(())
+    }
+}
+
+/// Files by path.
+#[derive(Default)]
+struct Files {
+    by_path: BTreeMap<String, Vec<u8>>,
+    /// What `locate` reports, if not the truth (a file that changed).
+    stale_size: Option<u64>,
+    fail_reads: bool,
+}
+
+impl Files {
+    fn with(path: &str, data: &[u8]) -> Self {
+        let mut f = Self::default();
+        f.by_path.insert(path.to_owned(), data.to_vec());
+        f
+    }
+}
+
+impl FileAccess for Files {
+    fn locate(&self, sha256: &Sha256Hex, hint: Option<&str>) -> Option<Located> {
+        let pick = |p: &String, d: &Vec<u8>| Located {
+            path: p.clone(),
+            size: self.stale_size.unwrap_or(d.len() as u64),
+            executable: d.starts_with(b"MZ"),
+        };
+        if let Some(h) = hint
+            && let Some(d) = self.by_path.get(h)
+        {
+            return Some(pick(&h.to_owned(), d));
+        }
+        self.by_path
+            .iter()
+            .find(|(_, d)| repo::content_sha256(d) == *sha256 || self.stale_size.is_some())
+            .map(|(p, d)| pick(p, d))
+    }
+
+    fn read_at(&self, path: &str, offset: u64, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.fail_reads {
+            return Err(std::io::ErrorKind::PermissionDenied.into());
+        }
+        let d = self.by_path.get(path).ok_or(std::io::ErrorKind::NotFound)?;
+        let start = usize::try_from(offset).unwrap().min(d.len());
+        let n = buf.len().min(d.len() - start);
+        buf[..n].copy_from_slice(&d[start..start + n]);
+        Ok(n)
+    }
+
+    fn identity(&self, sha256: &Sha256Hex, _recompute: bool) -> Option<serde_json::Value> {
+        self.by_path
+            .iter()
+            .find(|(_, d)| repo::content_sha256(d) == *sha256)
+            .map(|(p, _)| record(*sha256, p))
+    }
+}
+
+fn block_on<T>(f: impl std::future::Future<Output = T>) -> T {
+    tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap()
+        .block_on(f)
+}
+
+fn sha(n: u32) -> Sha256Hex {
+    repo::content_sha256(&n.to_be_bytes())
+}
+
+#[test]
+fn records_split_into_shared_content_and_the_device_observation() {
+    let s = sha(1);
+    let p = pending(s, Trigger::Inventory);
+    assert!(!p.content.as_map().contains_key("path"));
+    assert!(!p.content.as_map().contains_key("fs"));
+    let o = p.observation.unwrap();
+    assert_eq!(o.path.unwrap().as_str(), r"C:\a.exe");
+    assert_eq!(o.owner_sid.unwrap().as_str(), "S-1-5-18");
+    assert_eq!(o.user_writable, Some(false));
+    // A record with nothing per-device has no observation.
+    let bare = json!({"schema": "fileid.v1", "library_version": "0.1.0"});
+    assert_eq!(
+        PendingIdentity::from_record(bare, Trigger::Inventory, None)
+            .unwrap()
+            .observation,
+        None
+    );
+    assert!(PendingIdentity::from_record(json!(1), Trigger::Inventory, None).is_err());
+}
+
+#[test]
+fn each_hash_is_negotiated_and_uploaded_once() {
+    let server = FakeServer::default();
+    server.held.borrow_mut().insert(sha(2));
+    let mut sync = RepoSync::new(Outbox::new(lib()), FileUploadPolicy::default(), NoFiles);
+    assert_eq!(sync.outbox.lib_version(), &lib());
+    // The same content on two paths queues once.
+    assert!(
+        sync.outbox
+            .offer(sha(1), pending(sha(1), Trigger::Inventory))
+    );
+    assert!(
+        sync.outbox
+            .offer(sha(1), pending(sha(1), Trigger::FirstExecution))
+    );
+    assert!(
+        sync.outbox
+            .offer(sha(2), pending(sha(2), Trigger::Inventory))
+    );
+    assert_eq!(sync.outbox.len(), 2);
+    let r = block_on(sync.sync(&server, false)).unwrap();
+    assert_eq!((r.negotiated, r.uploaded, r.rejected), (2, 1, 0));
+    assert_eq!(*server.uploads.borrow(), vec![vec![sha(1)]]);
+    assert!(sync.outbox.is_empty());
+    assert!(sync.outbox.is_uploaded(&sha(1)) && sync.outbox.is_uploaded(&sha(2)));
+    // Seen again: nothing is queued, so nothing is negotiated.
+    assert!(
+        !sync
+            .outbox
+            .offer(sha(1), pending(sha(1), Trigger::FirstExecution))
+    );
+    let r = block_on(sync.sync(&server, false)).unwrap();
+    assert_eq!(r, SyncReport::default());
+    assert_eq!(server.have_calls.get(), 1);
+    // The server resets its repository: everything negotiates again.
+    let t = Instant::now();
+    let reset = Command::ResetUploaded {
+        id: Uuid7::from_str("019a0000-0000-7000-8000-000000000009").unwrap(),
+    };
+    block_on(sync.handle(&[reset], &server, t));
+    assert!(
+        sync.outbox
+            .offer(sha(1), pending(sha(1), Trigger::Inventory))
+    );
+}
+
+#[test]
+fn a_fleet_with_overlapping_software_uploads_each_hash_about_once() {
+    // 100 devices, each with 50 files out of a pool of 200, overlapping.
+    let server = FakeServer::default();
+    for d in 0..100u32 {
+        let mut sync = RepoSync::new(Outbox::new(lib()), FileUploadPolicy::default(), NoFiles);
+        for f in 0..50u32 {
+            let s = sha((d * 7 + f * 3) % 200);
+            sync.outbox.offer(s, pending(s, Trigger::Inventory));
+        }
+        block_on(sync.sync(&server, false)).unwrap();
+    }
+    let mut counts: BTreeMap<Sha256Hex, usize> = BTreeMap::new();
+    for batch in server.uploads.borrow().iter() {
+        for h in batch {
+            *counts.entry(*h).or_default() += 1;
+        }
+    }
+    assert!(counts.values().all(|&n| n == 1), "{counts:?}");
+    assert_eq!(counts.len(), server.held.borrow().len());
+}
+
+#[test]
+fn batches_are_bounded_and_ordered_by_trigger() {
+    let server = FakeServer::default();
+    let mut sync = RepoSync::new(Outbox::new(lib()), FileUploadPolicy::default(), NoFiles);
+    for n in 0..1_050u32 {
+        sync.outbox
+            .offer(sha(n), pending(sha(n), Trigger::Inventory));
+    }
+    sync.outbox
+        .offer(sha(9_999), pending(sha(9_999), Trigger::OsDecision));
+    let r = block_on(sync.sync(&server, false)).unwrap();
+    assert_eq!(r.negotiated, repo::MAX_HAVE);
+    let uploads = server.uploads.borrow();
+    assert!(uploads.iter().all(|b| b.len() <= repo::MAX_UPLOAD));
+    // The OS decision goes before every inventory discovery.
+    assert_eq!(uploads[0][0], sha(9_999));
+    drop(uploads);
+    assert_eq!(sync.outbox.len(), 51);
+    block_on(sync.sync(&server, false)).unwrap();
+    assert!(sync.outbox.is_empty());
+}
+
+#[test]
+fn a_metered_connection_holds_all_but_server_requests() {
+    let server = FakeServer::default();
+    let files = Files::with(r"C:\Tools\a.exe", b"MZ a");
+    let s = repo::content_sha256(b"MZ a");
+    let mut sync = RepoSync::new(Outbox::new(lib()), FileUploadPolicy::default(), files);
+    sync.outbox
+        .offer(sha(1), pending(sha(1), Trigger::Inventory));
+    let ask = Command::RequestIdentity {
+        id: Uuid7::from_str("019a0000-0000-7000-8000-000000000001").unwrap(),
+        sha256: s,
+        recompute: true,
+    };
+    block_on(sync.handle(&[ask], &server, Instant::now()));
+    let r = block_on(sync.sync(&server, true)).unwrap();
+    // The server request needs no negotiation and goes even when metered.
+    assert_eq!((r.negotiated, r.uploaded), (0, 1));
+    assert_eq!(server.have_calls.get(), 0);
+    assert_eq!(sync.outbox.len(), 1);
+    let r = block_on(sync.sync(&server, false)).unwrap();
+    assert_eq!(r.uploaded, 1);
+    // A request for something the device does not have is logged, not queued.
+    let ask = Command::RequestIdentity {
+        id: Uuid7::from_str("019a0000-0000-7000-8000-000000000002").unwrap(),
+        sha256: sha(77),
+        recompute: false,
+    };
+    block_on(sync.handle(&[ask], &server, Instant::now()));
+    assert!(sync.outbox.is_empty());
+}
+
+#[test]
+fn a_server_request_replaces_the_record_and_skips_the_uploaded_set() {
+    let mut outbox = Outbox::new(lib());
+    outbox.offer(sha(1), pending(sha(1), Trigger::Inventory));
+    let mut newer = pending(sha(1), Trigger::ServerRequest);
+    newer.observation = None;
+    assert!(outbox.offer(sha(1), newer));
+    assert_eq!(outbox.pending[&sha(1)].trigger, Trigger::ServerRequest);
+    assert_eq!(outbox.pending[&sha(1)].record.as_ref().unwrap().1, None);
+    // A less urgent offer keeps the trigger.
+    outbox.offer(sha(1), pending(sha(1), Trigger::Inventory));
+    assert_eq!(outbox.pending[&sha(1)].trigger, Trigger::ServerRequest);
+    // After upload, the server can still ask again.
+    outbox.uploaded(&[sha(1)]);
+    assert!(outbox.offer(sha(1), pending(sha(1), Trigger::ServerRequest)));
+}
+
+#[test]
+fn the_outbox_is_capped_and_evicts_the_least_urgent() {
+    let mut outbox = Outbox::new(lib()).with_max_pending(2);
+    assert!(outbox.offer(sha(1), pending(sha(1), Trigger::Inventory)));
+    assert!(outbox.offer(sha(2), pending(sha(2), Trigger::FirstExecution)));
+    // Full: another inventory find has nothing less urgent to push out.
+    assert!(!outbox.offer(sha(3), pending(sha(3), Trigger::Inventory)));
+    // A first execution pushes out the inventory find.
+    assert!(outbox.offer(sha(4), pending(sha(4), Trigger::FirstExecution)));
+    assert!(!outbox.pending.contains_key(&sha(1)));
+    assert_eq!(outbox.len(), 2);
+}
+
+#[test]
+fn rejected_identities_are_dropped_and_failures_keep_the_queue() {
+    let server = FakeServer::default();
+    server.reject.borrow_mut().insert(sha(1));
+    let mut sync = RepoSync::new(Outbox::new(lib()), FileUploadPolicy::default(), NoFiles);
+    sync.outbox
+        .offer(sha(1), pending(sha(1), Trigger::Inventory));
+    let r = block_on(sync.sync(&server, false)).unwrap();
+    assert_eq!(r.rejected, 1);
+    assert!(sync.outbox.is_empty());
+
+    server.fail_have.set(true);
+    sync.outbox
+        .offer(sha(2), pending(sha(2), Trigger::Inventory));
+    assert!(block_on(sync.sync(&server, false)).is_err());
+    assert_eq!(sync.outbox.len(), 1);
+    // A server that names a hash it was not asked about changes nothing.
+    server.fail_have.set(false);
+    server.claim_lacking.borrow_mut().push(sha(50));
+    block_on(sync.sync(&server, false)).unwrap();
+    assert!(!sync.outbox.is_uploaded(&sha(50)));
+    assert!(sync.outbox.is_empty());
+}
+
+fn request(sha256: Sha256Hex, hint: Option<&str>, max: u64) -> FileRequest {
+    FileRequest {
+        id: Uuid7::from_str("019a0000-0000-7000-8000-00000000f001").unwrap(),
+        sha256,
+        path_hint: hint.map(|h| Text::new(h).unwrap()),
+        reason: Text::new("triage").unwrap(),
+        max_size: max,
+        requested_by: Text::new("admin@example").unwrap(),
+    }
+}
+
+#[test]
+fn a_30_mb_file_uploads_verified_and_resumes_after_a_drop() {
+    let mut body = b"MZ".to_vec();
+    body.extend((0..30 * 1024 * 1024u32).map(|i| (i % 251) as u8));
+    let s = repo::content_sha256(&body);
+    let server = FakeServer::default();
+    server.drop_after_chunks.set(Some(7));
+    let mut sync = RepoSync::new(
+        Outbox::new(lib()),
+        FileUploadPolicy::default(),
+        Files::with(r"C:\Tools\big.exe", &body),
+    );
+    let t = Instant::now();
+    let first = block_on(sync.upload_file(&request(s, None, repo::DEFAULT_MAX_FILE), &server, t));
+    assert!(matches!(first, FileOutcome::Interrupted(_)), "{first:?}");
+    let held = server.bytes.borrow().len();
+    assert!(held > 0 && held < body.len());
+    let second = block_on(sync.upload_file(&request(s, None, repo::DEFAULT_MAX_FILE), &server, t));
+    let FileOutcome::Uploaded { sent } = second else {
+        panic!("{second:?}")
+    };
+    // Only the rest went the second time.
+    assert_eq!(sent, (body.len() - held) as u64);
+    assert_eq!(*server.bytes.borrow(), body);
+}
+
+#[test]
+fn excluded_paths_are_refused_even_when_commanded_and_logged() {
+    let secret = r"C:\Users\a\.ssh\helper.exe";
+    let s = repo::content_sha256(b"MZ key helper");
+    let server = FakeServer::default();
+    let mut sync = RepoSync::new(
+        Outbox::new(lib()),
+        FileUploadPolicy::default(),
+        Files::with(secret, b"MZ key helper"),
+    );
+    let t = Instant::now();
+    // Named by the server.
+    let out = block_on(sync.upload_file(&request(s, Some(secret), 1 << 20), &server, t));
+    assert_eq!(out, FileOutcome::Refused(RefusalReason::Excluded));
+    // Found by hash, without a hint.
+    let out = block_on(sync.upload_file(&request(s, None, 1 << 20), &server, t));
+    assert_eq!(out, FileOutcome::Refused(RefusalReason::Excluded));
+    assert!(server.bytes.borrow().is_empty());
+    assert_eq!(server.chunks.get(), 0);
+    let refused = server.refused.borrow();
+    assert_eq!(refused.len(), 2);
+    assert!(refused.iter().all(|r| r.reason == RefusalReason::Excluded));
+}
+
+#[test]
+fn every_refusal_reason_is_reported() {
+    let t = Instant::now();
+    let exe = b"MZ tool".to_vec();
+    let s = repo::content_sha256(&exe);
+    let path = r"C:\Tools\tool.exe";
+    let case = |policy: FileUploadPolicy, files: Files, req: FileRequest| {
+        let server = FakeServer::default();
+        let mut sync = RepoSync::new(Outbox::new(lib()), policy, files);
+        let out = block_on(sync.upload_file(&req, &server, t));
+        let reported = server.refused.borrow().first().map(|r| r.reason);
+        (out, reported)
+    };
+    let refused = |r| (FileOutcome::Refused(r), Some(r));
+
+    assert_eq!(
+        case(
+            FileUploadPolicy::default(),
+            Files::default(),
+            request(s, None, 100)
+        ),
+        refused(RefusalReason::NotFound)
+    );
+    assert_eq!(
+        case(
+            FileUploadPolicy::default(),
+            Files::with(path, &exe),
+            request(s, None, 3)
+        ),
+        refused(RefusalReason::TooLarge)
+    );
+    let small = FileUploadPolicy {
+        max_size: 3,
+        ..FileUploadPolicy::default()
+    };
+    assert_eq!(
+        case(small, Files::with(path, &exe), request(s, None, 100)),
+        refused(RefusalReason::TooLarge)
+    );
+    let text = b"plain text".to_vec();
+    assert_eq!(
+        case(
+            FileUploadPolicy::default(),
+            Files::with(r"C:\Tools\a.txt", &text),
+            request(repo::content_sha256(&text), None, 100)
+        ),
+        refused(RefusalReason::NotAllowed)
+    );
+    let notice = FileUploadPolicy {
+        require_user_notice: true,
+        ..FileUploadPolicy::default()
+    };
+    assert_eq!(
+        case(notice, Files::with(path, &exe), request(s, None, 100)),
+        refused(RefusalReason::NoticeUnavailable)
+    );
+    let none = FileUploadPolicy {
+        max_files_per_hour: 0,
+        ..FileUploadPolicy::default()
+    };
+    assert_eq!(
+        case(none, Files::with(path, &exe), request(s, None, 100)),
+        refused(RefusalReason::RateLimited)
+    );
+    // The file changed after it was found: its bytes no longer hash right.
+    let mut changed = Files::with(path, b"MZ different");
+    changed.stale_size = Some(12);
+    assert_eq!(
+        case(FileUploadPolicy::default(), changed, request(s, None, 100)),
+        refused(RefusalReason::HashMismatch)
+    );
+    // Or it grew or shrank.
+    for size in [3, 100] {
+        let mut resized = Files::with(path, &exe);
+        resized.stale_size = Some(size);
+        assert_eq!(
+            case(FileUploadPolicy::default(), resized, request(s, None, 1000)),
+            refused(RefusalReason::HashMismatch),
+            "{size}"
+        );
+    }
+    let mut unreadable = Files::with(path, &exe);
+    unreadable.fail_reads = true;
+    assert_eq!(
+        case(
+            FileUploadPolicy::default(),
+            unreadable,
+            request(s, None, 100)
+        ),
+        refused(RefusalReason::Unreadable)
+    );
+}
+
+#[test]
+fn the_hourly_limit_counts_uploads_and_the_server_can_report_a_mismatch() {
+    let exe = b"MZ tool".to_vec();
+    let s = repo::content_sha256(&exe);
+    let policy = FileUploadPolicy {
+        max_files_per_hour: 1,
+        ..FileUploadPolicy::default()
+    };
+    let mut sync = RepoSync::new(Outbox::new(lib()), policy, Files::with(r"C:\T\t.exe", &exe));
+    let t = Instant::now();
+    let server = FakeServer::default();
+    let cmd = Command::UploadFile(request(s, Some(r"C:\T\t.exe"), 100));
+    let out = block_on(sync.handle(std::slice::from_ref(&cmd), &server, t));
+    assert!(matches!(out[0].1, Some(FileOutcome::Uploaded { sent: 7 })));
+    let server = FakeServer::default();
+    let out =
+        block_on(sync.upload_file(&request(s, None, 100), &server, t + Duration::from_secs(1)));
+    assert_eq!(out, FileOutcome::Refused(RefusalReason::RateLimited));
+    let out = block_on(sync.upload_file(
+        &request(s, None, 100),
+        &server,
+        t + Duration::from_secs(3601),
+    ));
+    assert!(matches!(out, FileOutcome::Uploaded { .. }));
+
+    // A server that already holds other bytes reports a mismatch.
+    let server = FakeServer::default();
+    *server.bytes.borrow_mut() = b"MZ toox".to_vec();
+    let mut sync = RepoSync::new(
+        Outbox::new(lib()),
+        FileUploadPolicy::default(),
+        Files::with(r"C:\T\t.exe", &exe),
+    );
+    let out = block_on(sync.upload_file(&request(s, None, 100), &server, t));
+    assert_eq!(out, FileOutcome::ServerMismatch);
+    // A server that makes no progress stops the upload.
+    let server = FakeServer::default();
+    server.stall.set(true);
+    let out = block_on(sync.upload_file(&request(s, None, 100), &server, t));
+    assert!(matches!(out, FileOutcome::Interrupted(_)));
+}
+
+#[test]
+fn no_files_knows_nothing_and_the_library_version_parses() {
+    let n = NoFiles;
+    assert!(n.locate(&sha(1), None).is_none());
+    assert!(n.identity(&sha(1), true).is_none());
+    assert!(n.read_at("x", 0, &mut [0; 1]).is_err());
+    let boxed: Box<dyn FileAccess> = Box::new(NoFiles);
+    assert!(boxed.locate(&sha(1), Some("x")).is_none());
+    assert!(boxed.identity(&sha(1), false).is_none());
+    assert!(boxed.read_at("x", 0, &mut [0; 1]).is_err());
+    assert!(fileid_lib_version().is_some());
+    for e in [
+        SyncError::Transport("x".into()),
+        SyncError::Status(500),
+        SyncError::BadReply,
+    ] {
+        assert!(!e.to_string().is_empty());
+    }
+    let sync = RepoSync::new(Outbox::new(lib()), FileUploadPolicy::default(), NoFiles);
+    assert!(format!("{sync:?}").contains("RepoSync"));
+}
+
+/// File access that offers hashes through discovery and computes records
+/// on demand.
+struct Discovering {
+    files: Files,
+    hashes: Vec<Sha256Hex>,
+    computed: std::sync::atomic::AtomicUsize,
+}
+
+impl FileAccess for Discovering {
+    fn locate(&self, s: &Sha256Hex, h: Option<&str>) -> Option<Located> {
+        self.files.locate(s, h)
+    }
+    fn read_at(&self, p: &str, o: u64, b: &mut [u8]) -> std::io::Result<usize> {
+        self.files.read_at(p, o, b)
+    }
+    fn identity(&self, s: &Sha256Hex, r: bool) -> Option<serde_json::Value> {
+        self.computed
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.files.identity(s, r)
+    }
+    fn discover(&self, known: &dyn Fn(&Sha256Hex) -> bool, max: usize) -> Vec<Sha256Hex> {
+        self.hashes
+            .iter()
+            .filter(|h| !known(h))
+            .take(max)
+            .copied()
+            .collect()
+    }
+}
+
+#[test]
+fn discovered_hashes_compute_records_only_when_the_server_lacks_them() {
+    let a = b"MZ a".to_vec();
+    let b = b"MZ b".to_vec();
+    let (sa, sb) = (repo::content_sha256(&a), repo::content_sha256(&b));
+    let mut files = Files::with(r"C:\T\a.exe", &a);
+    files.by_path.insert(r"C:\T\b.exe".into(), b.clone());
+    let gone = sha(404);
+    let access = Discovering {
+        files,
+        hashes: vec![sa, sb, gone],
+        computed: std::sync::atomic::AtomicUsize::new(0),
+    };
+    let server = FakeServer::default();
+    server.held.borrow_mut().insert(sb);
+    let mut sync = RepoSync::new(Outbox::new(lib()), FileUploadPolicy::default(), access);
+    let r = block_on(sync.sync(&server, false)).unwrap();
+    // b was held: never computed. The gone file's record cannot be made, so
+    // it is dropped.
+    assert_eq!((r.negotiated, r.uploaded), (3, 1));
+    assert_eq!(
+        sync.files
+            .computed
+            .load(std::sync::atomic::Ordering::Relaxed),
+        2
+    );
+    assert_eq!(*server.uploads.borrow(), vec![vec![sa]]);
+    assert!(sync.outbox.is_empty());
+    // Nothing new, and the gone file is remembered: no negotiation.
+    assert!(sync.outbox.knows(&gone));
+    assert_eq!(
+        block_on(sync.sync(&server, false)).unwrap(),
+        SyncReport::default()
+    );
+    // Metered: no discovery at all.
+    let mut sync2 = RepoSync::new(
+        Outbox::new(lib()),
+        FileUploadPolicy::default(),
+        Discovering {
+            files: Files::default(),
+            hashes: vec![sa],
+            computed: std::sync::atomic::AtomicUsize::new(0),
+        },
+    );
+    assert_eq!(
+        block_on(sync2.sync(&server, true)).unwrap(),
+        SyncReport::default()
+    );
+    assert!(sync2.outbox.is_empty());
+    // A hash queued alone keeps a record offered later.
+    sync.outbox.reset_uploaded();
+    assert!(!sync.outbox.knows(&gone));
+    let mut outbox = Outbox::new(lib()).with_max_pending(1);
+    outbox.unavailable.insert(sha(500));
+    assert!(outbox.offer_hash(sha(1), Trigger::Inventory));
+    assert!(outbox.knows(&sha(1)));
+    assert!(outbox.offer(sha(1), pending(sha(1), Trigger::Inventory)));
+    assert!(outbox.pending[&sha(1)].record.is_some());
+    sync2.set_files(Discovering {
+        files: Files::default(),
+        hashes: Vec::new(),
+        computed: std::sync::atomic::AtomicUsize::new(0),
+    });
+}

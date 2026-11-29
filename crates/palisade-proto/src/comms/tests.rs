@@ -166,6 +166,7 @@ fn check_in_round_trips_and_the_interval_is_clamped() {
         bundle_hash: None,
         trust_version: 1,
         next_checkin_s: 0,
+        commands: BoundedVec::default(),
     };
     assert_eq!(reply.interval_s(), MIN_CHECKIN_INTERVAL_S);
     reply.next_checkin_s = u32::MAX;

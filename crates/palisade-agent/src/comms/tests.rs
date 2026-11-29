@@ -33,6 +33,7 @@ use super::enrol::{self, EnrolConfig, EnrolError};
 use super::transport::{Endpoint, Proxy};
 use super::*;
 use crate::policy_cache::MemoryProtector;
+use palisade_proto::events::Text;
 
 const DAY: i64 = 86_400 * 1_000_000;
 
@@ -164,6 +165,14 @@ struct State {
     event_replies: std::collections::VecDeque<(u16, String)>,
     /// The last check-in body.
     last_checkin: Option<palisade_proto::comms::CheckIn>,
+    /// Commands for the next check-in (#64).
+    commands: Vec<palisade_proto::comms::repo::Command>,
+    /// Identities the repository holds.
+    repo_held: std::collections::BTreeSet<Sha256Hex>,
+    /// Bytes of the file being uploaded.
+    repo_file: Vec<u8>,
+    /// Refusals received.
+    repo_refused: Vec<palisade_proto::comms::repo::RefusalReason>,
 }
 
 struct Server {
@@ -171,6 +180,18 @@ struct Server {
     state: Mutex<State>,
     code: &'static str,
     checkin_port: Mutex<u16>,
+}
+
+/// Serialises any reply type for the stand-in server.
+mod erased {
+    pub trait Ser {
+        fn to_json(&self) -> Vec<u8>;
+    }
+    impl<T: serde::Serialize> Ser for T {
+        fn to_json(&self) -> Vec<u8> {
+            serde_json::to_vec(self).unwrap()
+        }
+    }
 }
 
 const TENANT: &str = "019a0000-0000-7000-8000-0000000000aa";
@@ -285,12 +306,14 @@ impl Server {
                 }
                 let mut s = self.state.lock().unwrap();
                 s.last_checkin = serde_json::from_slice(body).ok();
+                let commands = std::mem::take(&mut s.commands);
                 let reply = CheckInResponse {
                     server_time: now(),
                     policy_version: s.policy.as_ref().map(|p| p.0),
                     bundle_hash: s.policy.as_ref().map(|p| p.1),
                     trust_version: s.trust_version,
                     next_checkin_s: 10,
+                    commands: BoundedVec::new(commands).unwrap(),
                 };
                 (200, "application/json", serde_json::to_vec(&reply).unwrap())
             }
@@ -334,6 +357,68 @@ impl Server {
                     rejected: BoundedVec::default(),
                 };
                 (200, "application/json", serde_json::to_vec(&ack).unwrap())
+            }
+            l if l.starts_with("POST /v1/repo/") => {
+                if !self.known(cert) {
+                    return problem(403, ErrorCode::DeviceRejected);
+                }
+                self.repo(l, body)
+            }
+            _ => problem(404, ErrorCode::NotFound),
+        }
+    }
+
+    fn repo(&self, line: &str, body: &[u8]) -> (u16, &'static str, Vec<u8>) {
+        use palisade_proto::comms::repo::*;
+        let json = |v: &dyn erased::Ser| (200, "application/json", v.to_json());
+        let mut s = self.state.lock().unwrap();
+        match line.split(' ').nth(1).unwrap_or_default() {
+            PATH_REPO_HAVE => {
+                let r: HaveIdentities = serde_json::from_slice(body).unwrap();
+                let lacking = r
+                    .hashes
+                    .iter()
+                    .filter(|h| !s.repo_held.contains(h))
+                    .copied()
+                    .collect();
+                json(&HaveReply {
+                    lacking: BoundedVec::new(lacking).unwrap(),
+                })
+            }
+            PATH_REPO_IDENTITIES => {
+                let r: UploadIdentities = serde_json::from_slice(body).unwrap();
+                for i in r.identities.iter() {
+                    assert!(!i.content.as_map().contains_key("path"));
+                    s.repo_held.insert(i.sha256);
+                }
+                json(&UploadReply {
+                    stored: u32::try_from(r.identities.len()).unwrap(),
+                    already_known: 0,
+                    rejected: BoundedVec::default(),
+                })
+            }
+            PATH_REPO_FILE => {
+                let c: FileChunk = serde_json::from_slice(body).unwrap();
+                if c.offset == s.repo_file.len() as u64 {
+                    s.repo_file.extend_from_slice(c.data.as_bytes());
+                }
+                let held = s.repo_file.len() as u64;
+                let state = if held < c.total_size {
+                    UploadState::Partial
+                } else if content_sha256(&s.repo_file) == c.sha256 {
+                    UploadState::Verified
+                } else {
+                    UploadState::HashMismatch
+                };
+                json(&ChunkReply {
+                    next_offset: held,
+                    state,
+                })
+            }
+            PATH_REPO_FILE_REFUSED => {
+                let r: FileRefused = serde_json::from_slice(body).unwrap();
+                s.repo_refused.push(r.reason);
+                (204, "application/json", Vec::new())
             }
             _ => problem(404, ErrorCode::NotFound),
         }
@@ -965,5 +1050,117 @@ async fn events_are_uploaded_over_mtls_and_resent_until_acknowledged() {
         deliver_all(&uploader, &events, 5).await,
         Err(UploadError::Refused(403))
     ));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// File access with one executable on disk, found by discovery. It reports
+/// a Windows path (anything else counts as excluded) and reads the real
+/// file behind it.
+struct OneFile {
+    path: String,
+    real: std::path::PathBuf,
+    sha256: Sha256Hex,
+    size: u64,
+}
+
+impl repo::FileAccess for OneFile {
+    fn locate(&self, sha256: &Sha256Hex, _: Option<&str>) -> Option<repo::Located> {
+        (*sha256 == self.sha256).then(|| repo::Located {
+            path: self.path.clone(),
+            size: self.size,
+            executable: true,
+        })
+    }
+
+    fn read_at(&self, path: &str, offset: u64, buf: &mut [u8]) -> std::io::Result<usize> {
+        assert_eq!(path, self.path);
+        let data = std::fs::read(&self.real)?;
+        let start = usize::try_from(offset).unwrap().min(data.len());
+        let n = buf.len().min(data.len() - start);
+        buf[..n].copy_from_slice(&data[start..start + n]);
+        Ok(n)
+    }
+
+    fn identity(&self, sha256: &Sha256Hex, _: bool) -> Option<serde_json::Value> {
+        (*sha256 == self.sha256).then(|| {
+            serde_json::json!({
+                "schema": "fileid.v1",
+                "library_version": "0.1.0",
+                "path": self.path,
+                "content_sha256": self.sha256.to_string(),
+            })
+        })
+    }
+
+    fn discover(&self, known: &dyn Fn(&Sha256Hex) -> bool, _: usize) -> Vec<Sha256Hex> {
+        if known(&self.sha256) {
+            Vec::new()
+        } else {
+            vec![self.sha256]
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn check_in_uploads_identities_and_requested_files_over_mtls() {
+    use palisade_proto::comms::repo::{Command, FileRequest, RefusalReason};
+    let env = start("ABCDEFGHJKMN").await;
+    let dir = data_dir("repo");
+    let config = CommsConfig {
+        data_dir: dir.clone(),
+        enrol: Some(enrol_config(&env, "ABCDEFGHJKMN", env.server.pki.pin())),
+        proxy: None,
+        no_proxy: Vec::new(),
+    };
+    let (identity, store) = load_or_enrol(
+        &config,
+        Box::new(MemoryProtector::new().unwrap()),
+        device_facts("ws-01").unwrap(),
+        now(),
+    )
+    .await
+    .unwrap();
+    let file = dir.join("tool.exe");
+    let mut body = b"MZ".to_vec();
+    body.extend((0..3 * 1024 * 1024u32).map(|i| (i % 253) as u8));
+    std::fs::write(&file, &body).unwrap();
+    let sha256 = palisade_proto::comms::repo::content_sha256(&body);
+    let mut ctx = context(&identity, store, &config, None, None, now()).unwrap();
+    ctx.metered = || false;
+    ctx.repo.as_mut().unwrap().set_files(Box::new(OneFile {
+        path: r"C:\Tools\tool.exe".to_owned(),
+        real: file.clone(),
+        sha256,
+        size: body.len() as u64,
+    }));
+    let request = |id: &str, max_size| {
+        Command::UploadFile(FileRequest {
+            id: uuid(id),
+            sha256,
+            path_hint: None,
+            reason: Text::new("triage").unwrap(),
+            max_size,
+            requested_by: Text::new("admin@example").unwrap(),
+        })
+    };
+    env.server.state.lock().unwrap().commands = vec![
+        request("019a0000-0000-7000-8000-00000000f001", 64 << 20),
+        request("019a0000-0000-7000-8000-00000000f002", 10),
+    ];
+    assert!(matches!(ctx.round(now()).await, Round::Ok { .. }));
+    {
+        let s = env.server.state.lock().unwrap();
+        assert!(
+            s.repo_file == body,
+            "{} bytes, refused {:?}",
+            s.repo_file.len(),
+            s.repo_refused
+        );
+        assert_eq!(s.repo_refused, vec![RefusalReason::TooLarge]);
+        assert!(s.repo_held.contains(&sha256));
+    }
+    // Nothing left to do: the next round sends nothing more.
+    assert!(matches!(ctx.round(now()).await, Round::Ok { .. }));
+    assert!(ctx.repo.as_ref().unwrap().outbox.is_uploaded(&sha256));
     let _ = std::fs::remove_dir_all(&dir);
 }

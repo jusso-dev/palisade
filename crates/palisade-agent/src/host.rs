@@ -356,13 +356,22 @@ fn with_events(
         cache,
     ));
     let intake = events.intake();
-    let mut subsystems: Vec<Arc<dyn Subsystem>> =
-        vec![config, clock, events, resources, inventory, policy, mode];
+    let mut subsystems: Vec<Arc<dyn Subsystem>> = vec![
+        config,
+        clock,
+        events,
+        resources,
+        inventory.clone(),
+        policy,
+        mode,
+    ];
     // Server communication (#223, #62), when an install-time server URL is
     // set. A bad value stops nothing else: it is logged and comms stays off.
     match crate::comms::config_from_env(|k| std::env::var(k).ok()) {
         Ok(Some(c)) => subsystems.push(Arc::new(
-            crate::comms::subsystem::CommsSubsystem::for_platform(c).with_mode(mode_controller),
+            crate::comms::subsystem::CommsSubsystem::for_platform(c)
+                .with_mode(mode_controller)
+                .with_files(Arc::new(inventory.files())),
         )),
         Ok(None) => {}
         Err(e) => {
