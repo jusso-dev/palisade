@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["CHUNK_HEADER_SIZE","CHUNK_SIZE","HEADER_SIZE","MAX_NESTING"],"enum":["FileError","RecordError"],"fn":["crc32","open"],"mod":["fixture"],"struct":["Crc32","Limits","Records","Rendered"]};

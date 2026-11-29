@@ -36,7 +36,7 @@
             const path_to_root = "../../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../../searchindex-6f0bff6e.js";
+            window.path_to_searchindex_js = "../../searchindex-4ab603f5.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../../toc-1a3b1b7a.js"></script>
@@ -285,7 +285,7 @@ file_size_mib = 10                    # 1..=1024; size limit of one log file
 </ul>
 <p>Still to come, tracked on #59: identity resolution and audit evaluation of each image (they need the hash cache and policy cache, #61), image-hijack detection, masquerade signals (#55), directory group resolution, the file provider, the NT kernel logger fallback, and the Windows integration and stress tests.</p>
 <h2 id="event-log-ingestion-58"><a class="header" href="#event-log-ingestion-58">Event-log ingestion (#58)</a></h2>
-<p><code>eventlog</code> turns the OS code integrity, legacy rule-collection and PowerShell logs into canonical events. Every step that reads record text is portable and fuzzed (target <code>eventlog_records</code>):</p>
+<p><code>eventlog</code> turns the OS code integrity, legacy rule-collection and PowerShell logs into canonical events. Every step that reads record text is portable and fuzzed (target <code>eventlog_records</code>). <code>decode</code>, <code>correlate</code>, <code>os_ids</code> and the channel table live in <code>palisade_proto::eventlog</code> and are re-exported here, so the server's EVTX import (#73) runs the same decoders:</p>
 <ul>
 <li><code>eventlog::decode</code> reads rendered event XML (<code>EvtRenderEventXml</code>) with the bounded XML reader from <code>palisade_fileid::package::xml</code>, which refuses DTDs, undefined entities and oversized input. It produces a <code>palisade_proto::mapping::Record</code>, with field names normalised to the mapping files' form (<code>SHA256 Flat Hash</code> becomes <code>SHA256FlatHash</code>). A record without a parseable event ID or time, or with a repeated field, is an error.</li>
 <li><code>eventlog::correlate</code> holds each 3076/3077 (and each script host's 8028/8029) until its <code>TotalSignatureCount</code> signature records (3089, 8038) with the same activity ID arrive, or for 2 s. It then releases the group, marked incomplete if signatures are missing. Before correlation, a token bucket (2,000 records/s) bounds audit storms. Every drop is counted: rate-limited records, orphan and excess signatures, and groups evicted early.</li>
