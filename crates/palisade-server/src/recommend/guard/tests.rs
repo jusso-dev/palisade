@@ -272,6 +272,7 @@ fn ctx<'a>(
         current,
         destination: dest,
         simulation: sim,
+        catalogue: None,
     }
 }
 

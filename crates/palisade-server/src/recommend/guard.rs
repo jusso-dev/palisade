@@ -101,11 +101,18 @@ pub enum GuardId {
     SimulationRelaxes,
     /// `G016`: the change could not be replayed against recorded events.
     SimulationUnavailable,
+    /// `G017`: the catalogue (#78) rates the application risky: a
+    /// priority-review category, end of life, files below the supported
+    /// version, or a combined rating at or over the threshold.
+    CatalogueRisk,
+    /// `G018`: the catalogue lists the application as a known malicious
+    /// tool.
+    KnownMalicious,
 }
 
 impl GuardId {
     /// Every guardrail.
-    pub const ALL: [Self; 16] = [
+    pub const ALL: [Self; 18] = [
         Self::UserWritablePath,
         Self::BroadPath,
         Self::NameOnly,
@@ -122,6 +129,8 @@ impl GuardId {
         Self::DeveloperArtifacts,
         Self::SimulationRelaxes,
         Self::SimulationUnavailable,
+        Self::CatalogueRisk,
+        Self::KnownMalicious,
     ];
 
     /// The issue's short code, such as `G001`.
@@ -144,6 +153,8 @@ impl GuardId {
             Self::DeveloperArtifacts => "G014",
             Self::SimulationRelaxes => "G015",
             Self::SimulationUnavailable => "G016",
+            Self::CatalogueRisk => "G017",
+            Self::KnownMalicious => "G018",
         }
     }
 
@@ -158,13 +169,15 @@ impl GuardId {
             | Self::BlocklistConflict
             | Self::WeakHash
             | Self::KernelPath
-            | Self::SimulationRelaxes => Severity::Block,
+            | Self::SimulationRelaxes
+            | Self::KnownMalicious => Severity::Block,
             Self::BarePublisher
             | Self::ReputationRisk
             | Self::OverMatch
             | Self::RevokedOrExpiredSigner
             | Self::LowEvidence
-            | Self::SimulationUnavailable => Severity::Hold,
+            | Self::SimulationUnavailable
+            | Self::CatalogueRisk => Severity::Hold,
             Self::ExcessiveScope | Self::DeveloperArtifacts => Severity::Warn,
         }
     }
@@ -219,6 +232,8 @@ impl GuardId {
             Self::SimulationUnavailable => {
                 "no recorded events could show what the change would allow"
             }
+            Self::CatalogueRisk => "the catalogue rates this application for review first",
+            Self::KnownMalicious => "the catalogue lists this application as a malicious tool",
         }
     }
 }
@@ -327,6 +342,8 @@ pub struct Settings {
     /// A global destination whose evidence covers less than this share of
     /// its devices, in percent, is excessive (`G012`).
     pub excessive_scope_percent: u8,
+    /// A catalogue combined rating at or over this is held (`G017`).
+    pub catalogue_risk_threshold: u8,
 }
 
 impl Default for Settings {
@@ -342,6 +359,7 @@ impl Default for Settings {
             min_devices: 2,
             min_days_observed: 2,
             excessive_scope_percent: 10,
+            catalogue_risk_threshold: 8,
         }
     }
 }
@@ -611,6 +629,9 @@ pub struct Context<'a> {
     pub destination: &'a Destination,
     /// The replay of the change, if one ran.
     pub simulation: Option<&'a Simulation>,
+    /// The catalogue's assessment of the recommendation's application, if
+    /// it matched an entry (#78).
+    pub catalogue: Option<&'a crate::catalogue::Assessment>,
 }
 
 /// Checks the chosen rules of a recommendation.
@@ -770,6 +791,35 @@ pub fn check_proposal(
             GuardId::DeveloperArtifacts,
             "files were seen in a build output folder".to_owned(),
         ));
+    }
+
+    // G017 and G018.
+    if let Some(a) = ctx.catalogue {
+        if a.category == crate::catalogue::Category::KnownMalicious {
+            out.push(settings.result(
+                GuardId::KnownMalicious,
+                format!("the catalogue lists {} as a malicious tool", a.name),
+            ));
+        }
+        let mut why = Vec::new();
+        if a.review_priority {
+            why.push(format!("a priority-review category ({:?})", a.category));
+        }
+        if a.end_of_life {
+            why.push("end of life".to_owned());
+        }
+        if !a.below_min_version.is_empty() {
+            why.push("files below the supported version".to_owned());
+        }
+        if a.combined >= settings.catalogue_risk_threshold {
+            why.push(format!("a combined rating of {}/10", a.combined));
+        }
+        if !why.is_empty() {
+            out.push(settings.result(
+                GuardId::CatalogueRisk,
+                format!("catalogue entry {}: {}", a.entry, why.join(", ")),
+            ));
+        }
     }
 
     // G015 and G016.

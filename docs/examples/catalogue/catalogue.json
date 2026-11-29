@@ -1,0 +1,69 @@
+{
+  "format": "palisade.catalogue.v1",
+  "version": "0.1.0",
+  "date": "2026-11-29",
+  "entries": [
+    {
+      "id": "org.example.editor",
+      "name": "Example Editor",
+      "vendor": "Example Org",
+      "homepage": "https://editor.example.org",
+      "category": "productivity",
+      "platforms": ["x64", "arm64"],
+      "identification": {
+        "signers": [{ "publisher": "Example Org" }],
+        "products": ["Example Editor"],
+        "main_executables": ["editor.exe"],
+        "min_supported_version": "4.0.0.0"
+      },
+      "members": ["org.example.runtime"],
+      "recommended_rules": ["publisher_product_version"],
+      "risk": { "code_execution_surface": 2, "update_cadence": 1 },
+      "business_value": { "score": 7, "rationale": "Document editing for most staff." },
+      "cpe": ["cpe:2.3:a:example:editor:*:*:*:*:*:*:*:*"],
+      "maintainers": ["catalogue-maintainers"],
+      "last_reviewed": "2026-11-29"
+    },
+    {
+      "id": "org.example.runtime",
+      "name": "Example Runtime",
+      "vendor": "Example Org",
+      "category": "shared_runtime",
+      "identification": {
+        "signers": [{ "publisher": "Example Org" }],
+        "products": ["Example Runtime"],
+        "min_supported_version": "8.0.0.0"
+      },
+      "recommended_rules": ["publisher_product_version"],
+      "risk": { "code_execution_surface": 1 },
+      "business_value": { "score": 6, "rationale": "Needed by the editor." },
+      "last_reviewed": "2026-11-29"
+    },
+    {
+      "id": "net.example.remote-desk",
+      "name": "Example Remote Desk",
+      "vendor": "Example Remote Ltd",
+      "category": "remote_access",
+      "identification": {
+        "signers": [{ "publisher": "Example Remote Ltd" }],
+        "products": ["Example Remote Desk"],
+        "installers": [
+          {
+            "upgrade_codes": ["{00000000-0000-4000-8000-0000000000aa}"],
+            "publisher": "Example Remote Ltd"
+          }
+        ],
+        "min_supported_version": "15.0.0.0"
+      },
+      "recommended_rules": ["publisher_product_version"],
+      "risk": {
+        "remote_control_capability": 3,
+        "data_exfil_potential": 3,
+        "admin_required": true
+      },
+      "business_value": { "score": 4, "rationale": "IT support only." },
+      "notes": "A priority-review category: recommendations are held for a second approver.",
+      "last_reviewed": "2026-11-29"
+    }
+  ]
+}

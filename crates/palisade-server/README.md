@@ -444,6 +444,8 @@ are set and again when they are read.
 | G014 | Files in build output folders | warn | warn |
 | G015 | Replayed events show the change allowing more than its own files, or blocking anything | block | block |
 | G016 | No recorded events could be replayed | hold | hold |
+| G017 | Catalogue: priority-review category, end of life, below the supported version, or combined rating 8 or more | hold | hold |
+| G018 | Catalogue: a known malicious tool | block | block |
 
 Unknown facts count against the rule: an unproven ACL is user-writable, an unknown volume is
 removable, and a change that was not replayed is held. G003 (shell or interpreter parents) waits
@@ -483,6 +485,36 @@ Review state is kept in `ReviewStore`, in memory or in Postgres
 (`0005_recommendation_review.sql`): items, an append-only history and the change records, all
 tenant-scoped with row-level security. A write is refused if the item changed since it was read,
 and a change can be reverted only once.
+
+## Known-application catalogue
+
+`palisade_server::catalogue` ([#78](https://github.com/jusso-dev/palisade/issues/78)) reads a
+community-maintained catalogue of well-known applications, `palisade.catalogue.v1` (the JSON form
+of the YAML source; see [the example](../../docs/examples/catalogue/README.md)). The catalogue
+**only suggests**: a match never allows anything.
+
+- **Entries** carry an ID (reverse-DNS slug), name, vendor, a category from a fixed taxonomy,
+  identification, member entries, rule templates (publisher + product, with or without a version
+  floor, or package family; never a bare publisher), risk factors, a business value, CPE names
+  and review metadata. Unknown fields are refused, and every problem is reported at once.
+- **Identification** is a trusted signer **with** one of the entry's products (optionally pinned
+  to a leaf TBS hash), a package family with its publisher, or an installer upgrade code with its
+  signer. A file name alone never matches. An application whose files match two entries is
+  reported as ambiguous and left unassessed.
+- **Risk** is reproducible from the factors: `1 + round(9 · Σ wᵢ·(vᵢ/maxᵢ) / 24)`, with weights
+  remote control 4, credential access 3, code execution surface 3, known exploited
+  vulnerabilities 4 (capped at 3), end of life 3, update cadence 1, signing hygiene 2, data
+  exfiltration 3 and admin required 1. Factors based on a vendor's country or ownership are not
+  included. The combined rating is the risk if it is higher than the business value, else
+  `0.8·risk + 0.2·business`.
+- **Recommendations** show the rating as a `catalogue` risk note. Guardrail `G017` holds
+  recommendations for priority-review categories (remote access, file transfer, password
+  managers, AI assistants, games, interpreters, admin tools), end-of-life entries, files below
+  the supported version, and combined ratings of 8 or more. `G018` blocks known malicious tools.
+- **Updates** are imported offline and staged with a changelog (added, changed, removed). They
+  take effect only once an administrator accepts them; older versions are refused. A tenant's
+  overlay (category, risk, business value, disabled) survives updates. There is no network
+  fetching.
 
 ## Allowed dependencies
 
