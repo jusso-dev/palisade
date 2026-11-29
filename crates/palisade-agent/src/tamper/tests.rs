@@ -737,7 +737,12 @@ fn the_locked_guard_never_allows_stop() {
     assert!(!*Locked::default().stop_permission().borrow());
 }
 
-#[tokio::test(start_paused = true)]
+// Real time, not paused: the subsystem does its file work on blocking
+// threads, and with paused time tokio auto-advances the clock past the 5 s
+// timeouts while that work is still running on a slow disk (it failed this
+// way on the Windows ARM runner). Nothing here waits on the subsystem's
+// own intervals, so real time keeps the test fast.
+#[tokio::test]
 async fn the_subsystem_takes_up_and_ends_sessions() {
     use crate::{
         control::{HostEvent, PowerChange},
