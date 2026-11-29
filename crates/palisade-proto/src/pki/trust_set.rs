@@ -241,7 +241,9 @@ impl List {
             Domain::TrustSet => Some(Self::Trust),
             Domain::Policy => Some(Self::Policy),
             Domain::Unlock => Some(Self::Unlock),
-            Domain::Enrol => None,
+            // Update keys come from the update root the pointer names, and
+            // device keys are in no list.
+            Domain::Enrol | Domain::Update => None,
         }
     }
 }

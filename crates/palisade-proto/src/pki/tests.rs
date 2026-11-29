@@ -229,6 +229,9 @@ fn domain_prefixes_are_distinct_and_nul_terminated() {
     assert!(!Domain::Policy.signed_by(KeyPurpose::RootCa));
     assert!(Domain::Unlock.signed_by(KeyPurpose::UnlockToken));
     assert!(!Domain::Unlock.signed_by(KeyPurpose::TrustSet));
+    assert!(Domain::Update.signed_by(KeyPurpose::UpdateSigning));
+    assert!(!Domain::Update.signed_by(KeyPurpose::PolicySigning));
+    assert!(!Domain::Policy.signed_by(KeyPurpose::UpdateSigning));
     // Only device keys sign enrolment proofs, and they are not in the
     // inventory, so no purpose may.
     for purpose in KeyPurpose::ALL {
