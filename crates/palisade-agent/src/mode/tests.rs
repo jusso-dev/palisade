@@ -205,9 +205,12 @@ fn a_monotonic_clock_that_went_backwards_is_not_trusted() {
     let t = TrustedTime::new();
     assert_eq!(t.now_secs(MonotonicTime(5 * SEC)), None);
     t.anchor(server_time(T0), MonotonicTime(10 * SEC));
-    assert_eq!(t.now_secs(MonotonicTime(9 * SEC)), None);
     assert_eq!(t.now_secs(MonotonicTime(10 * SEC)), Some(T0));
     assert_eq!(t.now_secs(MonotonicTime(70 * SEC)), Some(T0 + 60));
+    // Backwards: the anchor is forgotten, also for later readings.
+    assert_eq!(t.now_secs(MonotonicTime(9 * SEC)), None);
+    assert_eq!(t.now_secs(MonotonicTime(70 * SEC)), None);
+    t.anchor(server_time(T0), MonotonicTime(10 * SEC));
     assert_eq!(
         t.now_secs(MonotonicTime(u64::MAX)).map(|s| s > T0),
         Some(true)
@@ -311,5 +314,51 @@ async fn the_subsystem_applies_the_cached_policy_and_stops() {
     assert_eq!(sink.take()[0].cause, ModeCause::Started);
     assert!(format!("{sub:?}").contains("ModeSubsystem"));
     stop();
+    run.await.unwrap().unwrap();
+}
+
+/// Unrelated host events never postpone the periodic tick, and lost events
+/// forget trusted time, since a resume may have been among them.
+#[tokio::test(start_paused = true)]
+async fn the_timer_survives_unrelated_events_and_lag_forgets_trusted_time() {
+    use crate::control::{HostEvent, SessionChange};
+
+    let cache = Arc::new(PolicyCache::unenrolled(
+        palisade_policy::engine::EngineConfig::default(),
+        Arc::new(crate::policy_cache::BoundedSink::default()),
+    ));
+    let (state, clock) = clock();
+    let controller = Arc::new(ModeController::new(
+        clock,
+        Arc::new(LogModeSink) as Arc<dyn ModeEventSink>,
+    ));
+    let sub = Arc::new(ModeSubsystem::new(Arc::clone(&controller), cache));
+    let (ready, _) = tokio::sync::watch::channel(false);
+    let (stop_tx, stop_rx) = tokio::sync::watch::channel(None);
+    let (events, _) = tokio::sync::broadcast::channel(2);
+    let ctx = SubsystemContext::new("mode", ready, stop_rx, events.clone());
+    let run = tokio::spawn(Arc::clone(&sub).run(ctx));
+    tokio::task::yield_now().await;
+    controller.anchor(server_time(T0));
+    // A session event every 5 s for longer than the tick interval: the
+    // health is recomputed by the periodic tick regardless.
+    *sub.health.lock().unwrap() = Health::Unhealthy("stale".into());
+    for _ in 0..12 {
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        let _ = events.send(HostEvent::Session {
+            change: SessionChange::ConsoleConnect,
+            session_id: 1,
+        });
+    }
+    assert_eq!(sub.health(), Health::Healthy, "the tick still ran");
+    assert!(controller.trusted_now().is_some());
+    // Overflow the channel: the receiver lags and trusted time is gone.
+    advance(&state, 1);
+    for _ in 0..5 {
+        let _ = events.send(HostEvent::TimeChange);
+    }
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    assert_eq!(controller.trusted_now(), None);
+    stop_tx.send_replace(Some(tokio::time::Instant::now()));
     run.await.unwrap().unwrap();
 }

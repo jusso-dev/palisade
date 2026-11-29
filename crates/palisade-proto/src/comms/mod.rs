@@ -365,7 +365,9 @@ pub struct CheckIn {
     #[serde(default, skip_serializing_if = "BoundedVec::is_empty")]
     pub ips: BoundedVec<IpAddress, MAX_ADDRESSES>,
     /// The enforcement mode the device applies (#69). An older agent
-    /// leaves it out.
+    /// leaves it out, and the server accepts that. A server built before
+    /// this field refuses a check-in that has it (`deny_unknown_fields`),
+    /// so, as for events, the server is upgraded before the agents.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mode: Option<ModeReport>,
 }

@@ -97,8 +97,15 @@ impl TrustedTime {
     /// backwards since the anchor.
     #[must_use]
     pub fn now_secs(&self, now: MonotonicTime) -> Option<i64> {
-        let a = (*self.slot())?;
-        let elapsed = now.0.checked_sub(a.monotonic.0)?;
+        let mut slot = self.slot();
+        let a = (*slot)?;
+        let Some(elapsed) = now.0.checked_sub(a.monotonic.0) else {
+            // The monotonic clock went backwards: the anchor no longer
+            // measures elapsed time, so it is forgotten until the next
+            // authenticated check-in.
+            *slot = None;
+            return None;
+        };
         let micros = a
             .server_micros
             .saturating_add(i64::try_from(elapsed).unwrap_or(i64::MAX));
@@ -421,29 +428,35 @@ impl Subsystem for ModeSubsystem {
     fn run(self: Arc<Self>, ctx: SubsystemContext) -> BoxFuture<Result<(), SubsystemError>> {
         Box::pin(async move {
             let mut events = ctx.host_events();
-            let mut wait = self.tick();
+            // One timer, reset only after a tick, so a stream of unrelated
+            // host events cannot postpone a time box's end.
+            let timer = tokio::time::sleep(self.tick());
+            tokio::pin!(timer);
             ctx.set_ready();
             loop {
-                tokio::select! {
+                let next = tokio::select! {
                     _ = ctx.stopped() => return Ok(()),
-                    () = tokio::time::sleep(wait) => wait = self.tick(),
+                    () = &mut timer => Some(self.tick()),
                     event = events.recv() => match event {
-                        Ok(HostEvent::Power(PowerChange::Resume)) => {
-                            // The monotonic clock may not have counted the
-                            // sleep: trusted time is gone until the next
-                            // check-in (ADR 0018).
+                        // The monotonic clock may not have counted the
+                        // sleep, and lost events may have held a resume:
+                        // trusted time is gone until the next check-in
+                        // (ADR 0018).
+                        Ok(HostEvent::Power(PowerChange::Resume))
+                        | Err(broadcast::error::RecvError::Lagged(_)) => {
                             self.controller.invalidate();
-                            wait = self.tick();
+                            Some(self.tick())
                         }
-                        Ok(HostEvent::TimeChange) | Err(broadcast::error::RecvError::Lagged(_)) => {
-                            wait = self.tick();
-                        }
-                        Ok(_) => {}
+                        Ok(HostEvent::TimeChange) => Some(self.tick()),
+                        Ok(_) => None,
                         Err(broadcast::error::RecvError::Closed) => {
                             ctx.stopped().await;
                             return Ok(());
                         }
                     },
+                };
+                if let Some(wait) = next {
+                    timer.as_mut().reset(tokio::time::Instant::now() + wait);
                 }
             }
         })
