@@ -36,7 +36,7 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-a258b2fd.js";
+            window.path_to_searchindex_js = "../searchindex-b3e67dad.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-2f9a451d.js"></script>
@@ -341,15 +341,16 @@ the preinstalled <code>gh</code> CLI; its tests (<code>main-snapshot.test.sh</co
 <code>runner-guard</code>. Pushes to <code>main</code> queue rather than cancel each other (<code>concurrency</code>), so two
 snapshots never interleave.</p>
 <p>The <code>snapshot</code> job builds the packages again instead of reusing the <code>package</code> job's: passing
-files between jobs needs an artefact action, and only three actions are allowed (see below).
+files between jobs needs an artefact action, and none is on the allowlist (see below).
 The packages are built from the same commit with the same command. Pull requests build and test
 the packages in <code>package</code> and publish nothing.</p>
 <h3 id="releaseyml-pushed-v-tags-pull-requests-that-change-release-tooling"><a class="header" href="#releaseyml-pushed-v-tags-pull-requests-that-change-release-tooling"><code>release.yml</code> (pushed <code>v*</code> tags; pull requests that change release tooling)</a></h3>
 <p>The release pipeline: <code>check-tag</code>, <code>build</code> (x64 and ARM64, natively), <code>server</code>, <code>sign</code> (the
 approval-gated <code>release-signing</code> environment), <code>verify</code>, <code>provenance</code> and <code>publish</code>. Files move
 between jobs through a draft release, using the preinstalled <code>gh</code>, because no artefact action is
-allowed; the draft is published only after <code>verify</code> passes. Pull requests that change
-<code>release.yml</code>, <code>xtask/src/dist/</code>, <code>xtask/src/release/</code> or <code>packaging/</code> run only <code>dry-run</code>: the
+allowed; the draft is published only after <code>verify</code> and <code>provenance</code> pass. <code>provenance</code> is the
+only job that can mint an OIDC token, to sign the SBOM and build provenance attestations. Pull requests that change
+<code>release.yml</code>, <code>xtask/src/dist/</code>, <code>xtask/src/release/</code>, <code>xtask/src/sbom.rs</code> or <code>packaging/</code> run only <code>dry-run</code>: the
 same build, signing with a throwaway test CA, packaging and verification, with no secrets, no
 write access and no upload. Details: <a href="releasing.html">releasing.md</a>.</p>
 <h3 id="fuzzyml-weekly-on-sunday-at-0441-utc-and-on-demand"><a class="header" href="#fuzzyml-weekly-on-sunday-at-0441-utc-and-on-demand"><code>fuzz.yml</code> (weekly on Sunday at 04:41 UTC, and on demand)</a></h3>
@@ -554,8 +555,8 @@ must be an allowed label. Matrix keys are matched case-insensitively, as
 GitHub does, and a matrix or <code>include:</code> entry built from an expression
 fails. Label lists, runner groups, and labels read from inputs or variables
 fail.</li>
-<li>Every action is on the allowlist (<code>actions/checkout</code>, <code>Swatinem/rust-cache</code>,
-<code>taiki-e/install-action</code>) and pinned to a full 40-character commit SHA, with
+<li>Every action is on the allowlist (<code>actions/attest</code>, <code>actions/checkout</code>,
+<code>Swatinem/rust-cache</code>, <code>taiki-e/install-action</code>) and pinned to a full 40-character commit SHA, with
 the version in a trailing comment. Container actions fail.</li>
 <li>No job calls a reusable workflow (<code>jobs.&lt;id&gt;.uses</code>), local or remote. None
 are needed yet.</li>

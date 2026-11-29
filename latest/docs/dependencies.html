@@ -36,7 +36,7 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-a258b2fd.js";
+            window.path_to_searchindex_js = "../searchindex-b3e67dad.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-2f9a451d.js"></script>
@@ -325,9 +325,9 @@ with that machine's permissions. <code>cargo xtask deps-report</code> lists ever
 pull request adds one. The aim for the agent's tree is that no build script touches the network.</p>
 <h2 id="not-done-yet"><a class="header" href="#not-done-yet">Not done yet</a></h2>
 <ul>
-<li>SBOM and provenance. <code>cargo xtask sbom</code> is reserved: it will write CycloneDX files to
-<code>target/dist/sbom/&lt;crate&gt;.cdx.json</code>. Generating them, attesting provenance, and deciding on
-<code>cargo-auditable</code> are in #226. The release pipeline that publishes them is #24.</li>
+<li>Embedding the dependency list in the binaries (<code>cargo-auditable</code>): undecided (#226). Each
+release already carries a CycloneDX SBOM per artefact set, and attestations
+(<a href="releasing.html#provenance">releasing.md</a>).</li>
 <li>Dependabot for npm (the console) and for the server's container image. These are added when
 those files exist: #136 and #126.</li>
 </ul>

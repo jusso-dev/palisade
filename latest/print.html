@@ -37,7 +37,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-a258b2fd.js";
+            window.path_to_searchindex_js = "searchindex-b3e67dad.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-2f9a451d.js"></script>
@@ -14947,15 +14947,16 @@ the preinstalled <code>gh</code> CLI; its tests (<code>main-snapshot.test.sh</co
 <code>runner-guard</code>. Pushes to <code>main</code> queue rather than cancel each other (<code>concurrency</code>), so two
 snapshots never interleave.</p>
 <p>The <code>snapshot</code> job builds the packages again instead of reusing the <code>package</code> job's: passing
-files between jobs needs an artefact action, and only three actions are allowed (see below).
+files between jobs needs an artefact action, and none is on the allowlist (see below).
 The packages are built from the same commit with the same command. Pull requests build and test
 the packages in <code>package</code> and publish nothing.</p>
 <h3 id="releaseyml-pushed-v-tags-pull-requests-that-change-release-tooling"><a class="header" href="#releaseyml-pushed-v-tags-pull-requests-that-change-release-tooling"><code>release.yml</code> (pushed <code>v*</code> tags; pull requests that change release tooling)</a></h3>
 <p>The release pipeline: <code>check-tag</code>, <code>build</code> (x64 and ARM64, natively), <code>server</code>, <code>sign</code> (the
 approval-gated <code>release-signing</code> environment), <code>verify</code>, <code>provenance</code> and <code>publish</code>. Files move
 between jobs through a draft release, using the preinstalled <code>gh</code>, because no artefact action is
-allowed; the draft is published only after <code>verify</code> passes. Pull requests that change
-<code>release.yml</code>, <code>xtask/src/dist/</code>, <code>xtask/src/release/</code> or <code>packaging/</code> run only <code>dry-run</code>: the
+allowed; the draft is published only after <code>verify</code> and <code>provenance</code> pass. <code>provenance</code> is the
+only job that can mint an OIDC token, to sign the SBOM and build provenance attestations. Pull requests that change
+<code>release.yml</code>, <code>xtask/src/dist/</code>, <code>xtask/src/release/</code>, <code>xtask/src/sbom.rs</code> or <code>packaging/</code> run only <code>dry-run</code>: the
 same build, signing with a throwaway test CA, packaging and verification, with no secrets, no
 write access and no upload. Details: <a href="#releasing">releasing.md</a>.</p>
 <h3 id="fuzzyml-weekly-on-sunday-at-0441-utc-and-on-demand"><a class="header" href="#fuzzyml-weekly-on-sunday-at-0441-utc-and-on-demand"><code>fuzz.yml</code> (weekly on Sunday at 04:41 UTC, and on demand)</a></h3>
@@ -15160,8 +15161,8 @@ must be an allowed label. Matrix keys are matched case-insensitively, as
 GitHub does, and a matrix or <code>include:</code> entry built from an expression
 fails. Label lists, runner groups, and labels read from inputs or variables
 fail.</li>
-<li>Every action is on the allowlist (<code>actions/checkout</code>, <code>Swatinem/rust-cache</code>,
-<code>taiki-e/install-action</code>) and pinned to a full 40-character commit SHA, with
+<li>Every action is on the allowlist (<code>actions/attest</code>, <code>actions/checkout</code>,
+<code>Swatinem/rust-cache</code>, <code>taiki-e/install-action</code>) and pinned to a full 40-character commit SHA, with
 the version in a trailing comment. Container actions fail.</li>
 <li>No job calls a reusable workflow (<code>jobs.&lt;id&gt;.uses</code>), local or remote. None
 are needed yet.</li>
@@ -15698,7 +15699,7 @@ file is there.</li>
 </ul>
 <h2 id="the-pipeline"><a class="header" href="#the-pipeline">The pipeline</a></h2>
 <p>A pushed <code>v*</code> tag runs these jobs. Files move between jobs through a <strong>draft</strong> GitHub Release,
-because only three actions are allowed and none of them carries artefacts between jobs
+because no allowed action carries artefacts between jobs
 (<a href="#runner-and-action-policy">ci.md</a>). Nobody sees a draft but maintainers, and it is
 published only after <code>verify</code> passes.</p>
 <div class="table-wrapper">
@@ -15718,10 +15719,11 @@ published only after <code>verify</code> passes.</p>
 </table>
 </div>
 <p>Only <code>check-tag</code>, <code>build</code>, <code>server</code>, <code>sign</code> and <code>publish</code> can write to releases
-(<code>contents: write</code>), only <code>sign</code> sees a secret, and nothing in this workflow uses a cache. A
-test in <code>xtask/src/release/mod.rs</code> keeps these rules: secrets only in the environment job,
-pull requests run only the dry run, releases are always timestamped, and publishing needs
-<code>verify</code>.</p>
+(<code>contents: write</code>), only <code>sign</code> sees a secret, only <code>provenance</code> can mint an OIDC token or
+write attestations, and nothing in this workflow uses a cache. A test in
+<code>xtask/src/release/mod.rs</code> keeps these rules: secrets only in the environment job, pull
+requests run only the dry run, releases are always timestamped, publishing needs <code>verify</code>
+and <code>provenance</code>, and only <code>provenance</code> attests, after <code>verify</code>.</p>
 <p>A release contains:</p>
 <ul>
 <li><code>Palisade-&lt;version&gt;-x64.msi</code> and <code>Palisade-&lt;version&gt;-arm64.msi</code>, signed, with signed
@@ -15730,14 +15732,19 @@ executables inside;</li>
 <li><code>palisade-server-&lt;version&gt;-linux-x64</code>;</li>
 <li><code>sizes-x64.json</code>, <code>sizes-arm64.json</code> and <code>sizes-linux-x64.json</code>, for the next release's size
 comparison;</li>
-<li><code>SHA256SUMS</code> and <code>SHA256SUMS.sig</code>.</li>
+<li><code>palisade-&lt;version&gt;-x64.cdx.json</code>, <code>palisade-&lt;version&gt;-arm64.cdx.json</code> and
+<code>palisade-server-&lt;version&gt;-linux-x64.cdx.json</code>, the <a href="#sbom">SBOMs</a>;</li>
+<li><code>SHA256SUMS</code> and <code>SHA256SUMS.sig</code>, covering every file above.</li>
 </ul>
+<p>Every file also has a <a href="#build-provenance">build provenance attestation</a> on GitHub.</p>
 <h3 id="dry-run-on-pull-requests"><a class="header" href="#dry-run-on-pull-requests">Dry run on pull requests</a></h3>
-<p>A pull request that changes <code>release.yml</code>, <code>xtask/src/dist/</code>, <code>xtask/src/release/</code> or
-<code>packaging/</code> runs the <code>dry-run</code> job instead: the same build, signed with a throwaway test CA
+<p>A pull request that changes <code>release.yml</code>, <code>xtask/src/dist/</code>, <code>xtask/src/release/</code>,
+<code>xtask/src/sbom.rs</code> or <code>packaging/</code> runs the <code>dry-run</code> job instead: the same build, signed with a throwaway test CA
 created on the runner, packaged, signed again, every signature verified (timestamps aside, as
-there is no timestamp server in a test), and the checksums written and checked. It has no
-secrets, no environment, no write access and uploads nothing.</p>
+there is no timestamp server in a test), the SBOMs written, and the checksums written and
+checked, with <code>release provenance</code> over the result. It has no secrets, no environment, no write
+access and uploads nothing, and it attests nothing: attestations need an OIDC token, which only
+the tag run's <code>provenance</code> job gets.</p>
 <p>In addition, CI's <code>sign-test</code> job (<a href="#continuous-integration">ci.md</a>) runs on every pull request: the test-CA build
 and verification, the <code>pfx</code> signer with a throwaway PFX whose password is a canary that must not
 appear in the output, and a signed package of unsigned executables, which <code>release verify</code> must
@@ -15826,7 +15833,6 @@ gh api -X POST repos/jusso-dev/palisade/environments/release-signing/deployment-
 <tbody>
 <tr><td><code>RELEASE_SIGNER</code></td><td><code>pfx</code> or <code>cloud-hsm</code>. Until it is set, <code>check-tag</code> fails every release tag with "Signing not configured"</td></tr>
 <tr><td><code>RELEASE_TSA_URLS</code></td><td>One or more RFC 3161 timestamp server URLs, separated by spaces, tried in order. Use the certificate authority's own server first</td></tr>
-<tr><td><code>RELEASE_PROVENANCE</code></td><td>Leave unset until #226 lands (<a href="#provenance">Provenance</a>)</td></tr>
 </tbody>
 </table>
 </div>
@@ -15976,14 +15982,67 @@ the tag: run <code>cargo xtask release prepare &lt;next version&gt;</code>, merg
 merge commit as in the <a href="#release-checklist">checklist</a>. <code>check-tag</code> refuses a tag whose
 <code>Cargo.toml</code> still has the old version.</p>
 <h2 id="provenance"><a class="header" href="#provenance">Provenance</a></h2>
-<p>The <code>provenance</code> job is the slot for the SBOM, build provenance attestation and signed update
-manifest (#18, #226). It runs <code>cargo xtask release provenance</code>, which does nothing while the
-<code>RELEASE_PROVENANCE</code> variable is unset. Once #226 adds <code>cargo xtask sbom</code>, set the variable to
-<code>on</code>: from then on the job runs it and fails the release if it is missing or fails, so a release
-can never silently ship without provenance again.</p>
+<p>Every release carries a software bill of materials per artefact set and GitHub artifact
+attestations for every file (#226). Both are made on GitHub-hosted runners only.</p>
+<h3 id="sbom"><a class="header" href="#sbom">SBOM</a></h3>
+<p><code>cargo xtask sbom</code> writes one CycloneDX 1.5 JSON SBOM per artefact set:</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>File</th><th>Describes</th></tr>
+</thead>
+<tbody>
+<tr><td><code>palisade-&lt;version&gt;-x64.cdx.json</code></td><td>The x64 package: the agent, the notifier and <code>pal</code></td></tr>
+<tr><td><code>palisade-&lt;version&gt;-arm64.cdx.json</code></td><td>The ARM64 package</td></tr>
+<tr><td><code>palisade-server-&lt;version&gt;-linux-x64.cdx.json</code></td><td>The Linux server binary</td></tr>
+</tbody>
+</table>
+</div>
+<p>Each lists every Rust crate compiled into, or run to build, that set's binaries for that target
+(<code>cargo tree --locked</code>, normal and build-time dependencies, so build scripts and proc-macros are
+in it), with the crate's SHA-256 from <code>Cargo.lock</code>, its licence as an SPDX expression, its
+repository and the dependency graph. The Windows SBOMs also list the pinned WiX toolset that
+builds the package, with the SHA-256 <code>dist</code> checks, as an excluded build tool. Only crates.io
+packages are accepted; a crate from anywhere else fails the command, as it fails <code>cargo deny</code>.</p>
+<p>The files are deterministic: the timestamp is <code>SOURCE_DATE_EPOCH</code> (or the commit time) and the
+serial number is derived from the content, so two runs on one commit write the same bytes. No
+generator tool is installed: the command reads <code>cargo tree</code> and <code>Cargo.lock</code>, so it adds no
+dependency to vet. Run it locally with <code>cargo xtask sbom</code> (output in <code>target/dist/sbom/</code>).</p>
+<p>The <code>server</code> job writes the SBOMs (nothing is compiled, so one Linux job covers every target),
+<code>sign</code> lists them in <code>SHA256SUMS</code>, which the release key signs, and <code>provenance</code> attests each
+one against its artefact. <code>cargo xtask release provenance &lt;dir&gt;</code> fails the release if an SBOM is
+missing, malformed, for another version, or not in <code>SHA256SUMS</code>.</p>
+<h3 id="build-provenance"><a class="header" href="#build-provenance">Build provenance</a></h3>
+<p>The <code>provenance</code> job runs after <code>verify</code>, with <code>id-token: write</code> and <code>attestations: write</code> and
+nothing else: no secrets, and no write access to the release. It downloads the release files,
+checks <code>SHA256SUMS.sig</code> against the committed key and every file against <code>SHA256SUMS</code>, then uses
+<code>actions/attest</code> (pinned by SHA, on the action allowlist) to attest:</p>
+<ul>
+<li>SLSA build provenance (<code>https://slsa.dev/provenance/v1</code>) for every file <code>SHA256SUMS</code> lists;</li>
+<li>each SBOM (<code>https://cyclonedx.org/bom</code>) against its package or server binary.</li>
+</ul>
+<p>The attestations are signed with a short-lived certificate that the public-good Sigstore
+instance issues for this workflow's OIDC identity, and stored on GitHub. No key is held anywhere,
+and no build step can forge them, because the build jobs cannot mint the token.</p>
+<h3 id="verifying-a-download"><a class="header" href="#verifying-a-download">Verifying a download</a></h3>
+<p>With <code>gh</code> 2.49 or later, for any release file:</p>
+<pre><code class="language-sh">gh attestation verify Palisade-0.2.0-x64.msi \
+  --repo jusso-dev/palisade \
+  --signer-workflow jusso-dev/palisade/.github/workflows/release.yml \
+  --source-ref refs/tags/v0.2.0 \
+  --deny-self-hosted-runners
+</code></pre>
+<p>It checks the file's SHA-256 against a provenance statement signed for <code>release.yml</code> running on
+the <code>v0.2.0</code> tag on a GitHub-hosted runner, and prints the commit it was built from. Check the
+SBOM attestation the same way with <code>--predicate-type https://cyclonedx.org/bom</code>. Offline,
+download the bundle once with <code>gh attestation download</code> and pass <code>--bundle</code> and
+<code>--custom-trusted-root</code> (from <code>gh attestation trusted-root</code>).</p>
+<p>These checks are in addition to the checksum signature (<a href="#checksum-signing-key">above</a>) and the
+Authenticode signature. <code>pal verify</code>, which will run all of them, is later work in #226.</p>
 <h2 id="not-covered-here-1"><a class="header" href="#not-covered-here-1">Not covered here</a></h2>
 <ul>
-<li>Publishing the SBOM, provenance and the signed update manifest: #226 (hook above).</li>
+<li>The signed update metadata the agent checks, <code>pal verify</code>, publisher pinning in the agent,
+and a nightly re-check of the last release's attestations: #226.</li>
 <li>Signing the server's container image: #18.</li>
 <li>Installing a release on clean VMs as part of the release: #26.</li>
 <li>Driver catalog signing: #8.</li>
@@ -16131,9 +16190,9 @@ with that machine's permissions. <code>cargo xtask deps-report</code> lists ever
 pull request adds one. The aim for the agent's tree is that no build script touches the network.</p>
 <h2 id="not-done-yet"><a class="header" href="#not-done-yet">Not done yet</a></h2>
 <ul>
-<li>SBOM and provenance. <code>cargo xtask sbom</code> is reserved: it will write CycloneDX files to
-<code>target/dist/sbom/&lt;crate&gt;.cdx.json</code>. Generating them, attesting provenance, and deciding on
-<code>cargo-auditable</code> are in #226. The release pipeline that publishes them is #24.</li>
+<li>Embedding the dependency list in the binaries (<code>cargo-auditable</code>): undecided (#226). Each
+release already carries a CycloneDX SBOM per artefact set, and attestations
+(<a href="#provenance">releasing.md</a>).</li>
 <li>Dependabot for npm (the console) and for the server's container image. These are added when
 those files exist: #136 and #126.</li>
 </ul>
@@ -16212,6 +16271,7 @@ gh api -X PUT repos/jusso-dev/palisade/actions/permissions/selected-actions --in
   "github_owned_allowed": false,
   "verified_allowed": false,
   "patterns_allowed": [
+    "actions/attest@*",
     "actions/checkout@*",
     "Swatinem/rust-cache@*",
     "taiki-e/install-action@*"
