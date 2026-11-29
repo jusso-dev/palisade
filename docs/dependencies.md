@@ -127,6 +127,7 @@ without its cryptography back end, and `time`, `yasna` and their helpers), behin
 Dependabot's `clap` 4.6.10, `toml` 1.2.3 (#406) and `miniz_oxide` 0.9.1 (#407) moved their exemptions, and those of `clap_builder` and `toml_parser`, to the new versions, with a note that names the PR.
 Enrolment and check-in (#223) made `base64` (already vetted through imported audits) and `zeroize`
 normal dependencies of `palisade-proto`, and so of the agent.
+`base64` 0.23.1 (#PRNUM, replacing Dependabot #436–#438) is exempted with a note: its new SIMD `unsafe` sits behind the default `simd-unsafe` feature, which the workspace leaves off; `sqlx-core` still pulls 0.22.1, so `base64` is in two versions until sqlx moves.
 The exemptions are the backlog.
 Each one is removed when the crate is audited, or when an imported audit covers it
 (`cargo vet prune` removes exemptions that are no longer needed).
