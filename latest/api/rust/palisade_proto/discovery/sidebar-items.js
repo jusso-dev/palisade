@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["MAX_NAME_CHARS","MAX_PATH_CHARS"],"enum":["Action","DiscoverySource","ImportError"],"mod":["csv","evtx","osquery","scan"],"struct":["DiscoveryItem","InstalledProgram","Limits","Outcome","Rejected","ReportedSigner"]};

@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["MAX_COLUMNS","MAX_LINE"],"fn":["import"]};

@@ -36,7 +36,7 @@
             const path_to_root = "../../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../../searchindex-4ab603f5.js";
+            window.path_to_searchindex_js = "../../searchindex-aedcb797.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../../toc-1a3b1b7a.js"></script>
@@ -701,6 +701,41 @@ policy lifecycle, recorded as one change.</li>
 </ul>
 </li>
 </ul>
+<h2 id="imported-and-offline-discovery-sources"><a class="header" href="#imported-and-offline-discovery-sources">Imported and offline discovery sources</a></h2>
+<p>The <code>discovery</code> module (<a href="https://github.com/jusso-dev/palisade/issues/73">#73</a>) learns from evidence
+that doesn't come from a live agent, and feeds it into application grouping (#72) and
+recommendations (#74). The parsers are in <code>palisade_proto::discovery</code>, and every one has a size
+cap and a fuzz target:</p>
+<ul>
+<li><strong>EVTX</strong>: an exported OS code integrity or rule-collection log. It goes through the same
+decoder, 3076/3077 ↔ 3089 correlation and mapping files as the agent (#58).</li>
+<li><strong>CSV</strong>: a telemetry export, read through a column profile. The built-in profile is the
+documented column set (<code>Timestamp</code>, <code>DeviceId</code>, <code>DeviceName</code>, <code>ActionType</code>, <code>FileName</code>,
+<code>FolderPath</code>, <code>SHA1</code>, <code>SHA256</code>, <code>IssuerName</code>, <code>IssuerTBSHash</code>, <code>PublisherName</code>,
+<code>PublisherTBSHash</code>, <code>AuthenticodeHash</code>, <code>PolicyId</code>, <code>PolicyName</code>). Columns can come in any
+order, values are strict, and rejected rows are reported with reasons.</li>
+<li><strong>osquery</strong>: <code>file</code>, <code>hash</code>, <code>authenticode</code>, <code>processes</code> and <code>programs</code> results (or joins of
+them), as JSON logger output or an <code>osqueryi --json</code> export. osquery is never part of the agent
+(#370).</li>
+<li><strong>Offline scan</strong>: <code>palisade.offline-scan.v1</code>, defined here for the future <code>pal scan</code>.</li>
+</ul>
+<p>Imported evidence is weaker than agent evidence, and is labelled that way:</p>
+<ul>
+<li>A file is keyed by SHA-256, falling back to the Authenticode SHA-256. SHA-1 is kept as evidence
+only and never identifies a file (ADR 0008/0017).</li>
+<li>Reported signers are never trusted publishers, and imports can't show a path is on a fixed disk
+users can't write. So a recommendation built from imports alone can only be a hash rule.</li>
+<li>Each source's confidence is below the agent's (EVTX 70, offline scan 60, osquery 50, CSV 40).
+A labelled recommendation lists its <code>sources</code> and carries <code>confidence</code> and <code>auto_approvable</code>.
+<code>auto_approvable</code> is <code>false</code> whenever a file has imported evidence only, and the guardrails of
+#75 must honour it.</li>
+<li>Devices named by an import become virtual devices: stable per tenant and name, never enrolled.</li>
+</ul>
+<p>Imports are stored once, with an audit line (who, which file, its size and SHA-256, and items
+kept, rejected and skipped), behind <code>ImportStore</code>: in memory, or in Postgres in
+<code>discovery_import</code> and <code>discovery_item</code> (migration <code>0006</code>, row-level security). The development
+server serves <code>/dev/v1/discovery/{imports,files,recommendations}</code> (unauthenticated, loopback
+only, like the other dev routes).</p>
 <h2 id="allowed-dependencies"><a class="header" href="#allowed-dependencies">Allowed dependencies</a></h2>
 <p><code>palisade-core</code>, <code>palisade-fileid</code>, <code>palisade-policy</code>, <code>palisade-proto</code>. The rules are enforced by
 <code>cargo xtask check-deps</code>.</p>

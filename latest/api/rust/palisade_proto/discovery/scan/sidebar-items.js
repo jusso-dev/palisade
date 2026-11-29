@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["SCAN_SCHEMA"],"fn":["import"],"struct":["Scan","ScanDevice"]};

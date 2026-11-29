@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["MAX_CELLS","MAX_LINE"],"enum":["Field"],"fn":["import"],"struct":["Profile"]};
