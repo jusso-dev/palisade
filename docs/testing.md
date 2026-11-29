@@ -179,10 +179,10 @@ cargo xtask vm hosted --current target/dist/current --next target/dist/next --di
 | `policy-delivery` | Skipped for now: the dev server cannot publish a bundle from outside its process yet (#451) |
 | `upgrade` | The `--bump-patch` package upgrades it; the service runs and `pal.exe`'s version resource (`VersionInfo.FileVersion`) is the new version. `--bump-patch` changes the resource, not the crate version `pal --version` prints |
 | `check-in-after-upgrade` | The upgraded service checks in again without enrolling again, so its identity was kept. Only check-ins after the upgrade's installer returned count, when the old service had stopped |
-| `uninstall-protection` | No allow entry gives standard users (`BU`, `IU`, `AU`, `WD`) the right to start, stop, pause, reconfigure, delete, re-ACL or take ownership of the service, and they cannot write to the program folder |
-| `uninstall-needs-token` | On the enrolled device, `msiexec /x` without an unlock token fails, and the service and program files stay: stop and uninstall protection (#220, #222) holds |
+| `uninstall-protection` | No allow entry gives standard users (`BU`, `IU`, `AU`, `WD`) the right to start, stop, pause, reconfigure, delete, re-ACL or take ownership of the service, in any form (`RP`, generic `GX` or `GA`, or a numeric mask), and they cannot write to the program folder or to any installed executable |
+| `uninstall-needs-token` | On the enrolled device, `msiexec /x` without an unlock token fails, its log shows `UnlockForUninstall` refusing it (not some other failure, such as 1618), and the service and program files stay: stop and uninstall protection (#220, #222) holds |
 | `corpus-check` | The OS-file corpus hook for #331 (below), against the upgraded package, so selecting it adds `upgrade`; skipped without `--corpus-command` |
-| `uninstall` | The package is removed, along with the service and the program files. It always runs once `install` was attempted, so a failure never leaves the runner dirty. If neither package is installed (an install that rolled back), it passes when no service or program file is left |
+| `uninstall` | The package is removed, along with the service and the program files. It is always attempted once `install` was attempted, but removal is not guaranteed: issuing the unlock token or `msiexec /x` can fail and leave the package installed. A hosted runner is discarded after the job; on your own machine, remove it by hand as an administrator (below) or discard the VM. If neither package is installed (an install that rolled back), it passes when no service or program file is left |
 
 A selection of local-only scenarios alone (`--scenario server-core`) only reports their skips: it
 builds and starts nothing and needs no packages.
@@ -208,8 +208,11 @@ failed action (redacted the same way). It restarts the service with `sc.exe stop
 `Restart-Service` first lists dependent services, a right the hardened service DACL does not give
 Administrators. It runs Windows PowerShell 5.1 without
 `PSModulePath`, because a CI step started from PowerShell 7 leaves 7.x module folders there that
-5.1 cannot load. The program folder check reads the folder's SDDL with `icacls /save` rather than
-`Get-Acl`, and fails closed on rights it does not recognise.
+5.1 cannot load. The program folder check reads the SDDL of the folder and of each installed executable with
+`icacls /save` rather than `Get-Acl`, and fails closed on rights it does not recognise. Removal is
+confirmed with `sc.exe query`: only error 1060 (no such service) counts as removed, never a
+query that failed. A dev server log that cannot be read fails the scenario rather than counting
+as no events.
 
 The results go to `--out` (default `target/vm-results/hosted`):
 
@@ -231,13 +234,21 @@ and now into the job log, in collapsible groups, with the
 registration code redacted. An `enrol` or check-in failure message carries the agent's last log
 lines too. Run it on a disposable VM to keep the full files.
 
+If `uninstall` fails on your own machine, remove the package by hand from an elevated prompt,
+with a token for the enrolled device (the device ID is in the dev server's `enrol.succeeded` log
+line): `palisade-server dev-unlock <out>/server --device <id> --op uninstall`, then
+`msiexec /x <package>.msi UNLOCK_TOKEN=<token>`. Check that `sc.exe query PalisadeAgent` reports
+error 1060 and that `%ProgramFiles%\Palisade` is gone. If the dev server's directory is gone too,
+no token can be issued: discard the VM.
+
 ### Corpus hook (#331)
 
 `--corpus-command <powershell>` runs that command after the upgrade, on the runner, as
 `corpus-check`. It gets two environment variables: `PALISADE_PAL`, the installed `pal.exe`, and
 `PALISADE_CORPUS_OUT`, a folder inside `--out` for its output. A non-zero exit fails the
-scenario. `cargo xtask gen-fileid-fixtures` (#331) plugs in here to read the OS's own values for
-the corpus with the OS tooling, and with osquery as a test-only cross-check.
+scenario. A planned `cargo xtask gen-fileid-fixtures` command (#331, not available yet) will plug
+in here to read the OS's own values for the corpus with the OS tooling, and with osquery as a
+test-only cross-check.
 
 ### What still needs real VMs
 

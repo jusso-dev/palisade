@@ -129,6 +129,27 @@ fn service_state() -> Option<String> {
     ok.then(|| out.trim().to_owned())
 }
 
+/// Whether the service is registered, from `sc.exe query`: `Ok(false)`
+/// only when the service control manager says it does not exist (1060). A
+/// query that fails any other way is an error, never "removed".
+fn service_registered() -> Result<bool, String> {
+    match Command::new("sc.exe")
+        .args(["query", SERVICE])
+        .stdin(Stdio::null())
+        .output()
+    {
+        Ok(o) => super::sc_query_presence(
+            o.status.code(),
+            &format!(
+                "{}{}",
+                String::from_utf8_lossy(&o.stdout),
+                String::from_utf8_lossy(&o.stderr)
+            ),
+        ),
+        Err(e) => Err(format!("cannot run sc.exe: {e}")),
+    }
+}
+
 fn wait_for(timeout: Duration, mut done: impl FnMut() -> bool) -> bool {
     let start = Instant::now();
     loop {
@@ -262,7 +283,10 @@ fn start_server(root: &Path, work: &Path) -> Result<DevServer, String> {
     let banner = match rx.recv_timeout(Duration::from_secs(120)) {
         Ok(b) => b,
         Err(_) => {
+            // Not owned by a `DevServer` yet, whose drop would do this:
+            // dropping a `Child` neither kills nor waits for it.
             let _ = child.kill();
+            let _ = child.wait();
             return Err(format!(
                 "the dev server did not print its registration code and CA pin; its log ends:\n{}",
                 log_tail(&log, &[], REPORT_LINES)
@@ -460,10 +484,35 @@ fn issue_unlock(server: &DevServer, op: &str) -> Result<Option<String>, String> 
     Ok(Some(token))
 }
 
-fn server_events(server: &DevServer, event: &str) -> usize {
+/// How many times the dev server's log records `event`. A log that cannot
+/// be read is an error, never zero events.
+fn server_events(server: &DevServer, event: &str) -> Result<usize, String> {
     std::fs::read_to_string(&server.log)
         .map(|log| super::count_server_events(&log, event))
-        .unwrap_or(0)
+        .map_err(|e| format!("cannot read {}: {e}", server.log.display()))
+}
+
+/// Waits up to `timeout` for the dev server's log to record `event` more
+/// than `after` times. `Ok(false)` on timeout; a read error ends the wait
+/// as an error.
+fn wait_for_events(
+    server: &DevServer,
+    event: &str,
+    after: usize,
+    timeout: Duration,
+) -> Result<bool, String> {
+    let mut failed = None;
+    let seen = wait_for(timeout, || match server_events(server, event) {
+        Ok(n) => n > after,
+        Err(e) => {
+            failed = Some(e);
+            true
+        }
+    });
+    match failed {
+        Some(e) => Err(e),
+        None => Ok(seen),
+    }
 }
 
 fn data_dir() -> PathBuf {
@@ -537,9 +586,7 @@ impl Run<'_> {
             "enrol" => {
                 // Not enrolled yet, so nothing is protected: no token.
                 point_service_at(&self.server, None)?;
-                if !wait_for(ENROL_TIMEOUT, || {
-                    server_events(&self.server, "enrol.succeeded") > 0
-                }) {
+                if !wait_for_events(&self.server, "enrol.succeeded", 0, ENROL_TIMEOUT)? {
                     return Err(self.with_agent_log(&format!(
                         "the dev server recorded no enrolment in {} s",
                         ENROL_TIMEOUT.as_secs()
@@ -554,9 +601,7 @@ impl Run<'_> {
                 Ok(())
             }
             "check-in" => {
-                if wait_for(CHECKIN_TIMEOUT, || {
-                    server_events(&self.server, "agent.checkin") > 0
-                }) {
+                if wait_for_events(&self.server, "agent.checkin", 0, CHECKIN_TIMEOUT)? {
                     Ok(())
                 } else {
                     Err(self.with_agent_log("the dev server recorded no check-in"))
@@ -570,7 +615,7 @@ impl Run<'_> {
                 Ok(())
             }
             "check-in-after-upgrade" => {
-                let enrolments = server_events(&self.server, "enrol.succeeded");
+                let enrolments = server_events(&self.server, "enrol.succeeded")?;
                 // Counted once the upgrade's installer returned, when the
                 // old service had stopped.
                 let before = self.checkins_after_upgrade;
@@ -580,12 +625,10 @@ impl Run<'_> {
                 // enrolled, so it refuses `STOP` without a token (#220).
                 let token = self.unlock_token("stop")?;
                 point_service_at(&self.server, token.as_deref())?;
-                if !wait_for(CHECKIN_TIMEOUT, || {
-                    server_events(&self.server, "agent.checkin") > before
-                }) {
+                if !wait_for_events(&self.server, "agent.checkin", before, CHECKIN_TIMEOUT)? {
                     return Err(self.with_agent_log("no check-in after the upgrade"));
                 }
-                if server_events(&self.server, "enrol.succeeded") != enrolments {
+                if server_events(&self.server, "enrol.succeeded")? != enrolments {
                     return Err(
                         "the upgraded service enrolled again instead of keeping its identity"
                             .into(),
@@ -604,13 +647,36 @@ impl Run<'_> {
                 // Standard users must not be able to change the program
                 // files. `icacls /save` writes the folder's descriptor as
                 // SDDL, with no PowerShell module involved.
-                match self.program_folder_sddl() {
-                    Ok(folder) => problems.extend(
-                        super::folder_dacl_problems(&folder)
+                let folder = installed_pal()
+                    .parent()
+                    .map(Path::to_path_buf)
+                    .ok_or("no program folder")?;
+                match self.saved_sddl(&folder, "program-folder-acl.txt") {
+                    Ok(sddl) => problems.extend(
+                        super::folder_dacl_problems(&sddl)
                             .into_iter()
                             .map(|p| format!("program folder: {p}")),
                     ),
                     Err(e) => problems.push(format!("cannot read the program folder ACL: {e}")),
+                }
+                // Each executable too: a file can carry a writable ACL of
+                // its own inside a protected folder.
+                for (exe, required) in super::INSTALLED_EXECUTABLES {
+                    let path = folder.join(exe);
+                    if !path.exists() {
+                        if *required {
+                            problems.push(format!("{} is not installed", path.display()));
+                        }
+                        continue;
+                    }
+                    match self.saved_sddl(&path, &format!("{exe}-acl.txt")) {
+                        Ok(sddl) => problems.extend(
+                            super::folder_dacl_problems(&sddl)
+                                .into_iter()
+                                .map(|p| format!("{exe}: {p}")),
+                        ),
+                        Err(e) => problems.push(format!("cannot read the ACL of {exe}: {e}")),
+                    }
                 }
                 if problems.is_empty() {
                     Ok(())
@@ -627,6 +693,19 @@ impl Run<'_> {
                     return Err(
                         "msiexec /x without an unlock token succeeded on an enrolled device".into(),
                     );
+                }
+                // Any failure leaves the service running; only the unlock
+                // step's refusal shows the protection held. 1618 (another
+                // installation in progress) fails before it ever runs.
+                let log = self.logs.join("msiexec-uninstall-no-token.log");
+                let text = std::fs::read(&log)
+                    .map(|b| decode(&b))
+                    .map_err(|e| format!("cannot read {}: {e}", log.display()))?;
+                if !super::msi_action_failed(&text, "UnlockForUninstall") {
+                    self.failed_msi.push("uninstall-no-token".into());
+                    return Err(format!(
+                        "msiexec /x exited {code}, but its log does not show UnlockForUninstall refusing it"
+                    ));
                 }
                 if service_state().as_deref() != Some("Running") {
                     return Err(format!(
@@ -702,7 +781,7 @@ impl Run<'_> {
                     }
                     return Err(e);
                 }
-                if service_state().is_some() {
+                if service_registered()? {
                     return Err("the service is still registered".into());
                 }
                 if installed_pal().exists() {
@@ -796,7 +875,9 @@ impl Run<'_> {
                 }
             }
             UpgradeStep::RecordCheckinBaseline => {
-                self.checkins_after_upgrade = server_events(&self.server, "agent.checkin");
+                // A log that cannot be read fails the step: a baseline of 0
+                // would let an old check-in pass for a new one.
+                self.checkins_after_upgrade = server_events(&self.server, "agent.checkin")?;
             }
             UpgradeStep::WaitForService => {
                 if !wait_for(Duration::from_secs(60), || {
@@ -893,18 +974,15 @@ impl Run<'_> {
         }
     }
 
-    /// The program folder's security descriptor, as SDDL.
-    fn program_folder_sddl(&self) -> Result<String, String> {
-        let folder = installed_pal()
-            .parent()
-            .map(Path::to_path_buf)
-            .ok_or("no program folder")?;
-        let saved = self.logs.join("program-folder-acl.txt");
+    /// The security descriptor of `path` (a folder or file), as SDDL,
+    /// saved in the logs as `name`.
+    fn saved_sddl(&self, path: &Path, name: &str) -> Result<String, String> {
+        let saved = self.logs.join(name);
         let _ = std::fs::remove_file(&saved);
         let (ok, out) = run(
             "icacls.exe",
             &[
-                &folder.display().to_string(),
+                &path.display().to_string(),
                 "/save",
                 &saved.display().to_string(),
             ],

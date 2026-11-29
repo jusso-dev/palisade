@@ -308,11 +308,43 @@ pub fn summary(suite: &str, results: &[ScenarioResult]) -> String {
     out
 }
 
-/// Rights a non-administrator must not have on the service: start (`RP`),
-/// stop (`WP`), pause (`DT`), change the configuration (`DC`), delete
-/// (`SD`), change the DACL (`WD`), take ownership (`WO`), and generic all
-/// or write (`GA`, `GW`).
-const SERVICE_CONTROL_RIGHTS: &[&str] = &["RP", "WP", "DT", "DC", "SD", "WD", "WO", "GA", "GW"];
+/// Service rights a non-administrator must not have, by bit: start
+/// (`RP`), stop (`WP`), pause (`DT`), change the configuration (`DC`),
+/// delete (`SD`), change the DACL (`WD`) and take ownership (`WO`).
+/// Query, enumerate, interrogate, read control and user-defined controls
+/// (`CC LC SW LO RC CR`) are allowed.
+const SERVICE_CONTROL_BITS: &[(u32, &str)] = &[
+    (0x10, "RP"),
+    (0x20, "WP"),
+    (0x40, "DT"),
+    (0x2, "DC"),
+    (0x1_0000, "SD"),
+    (0x4_0000, "WD"),
+    (0x8_0000, "WO"),
+];
+
+/// `mask` with its generic rights replaced by the service rights they
+/// stand for (the service control manager's generic mapping):
+/// `GENERIC_READ` queries, `GENERIC_WRITE` changes the configuration,
+/// `GENERIC_EXECUTE` starts, stops, pauses and sends controls, and
+/// `GENERIC_ALL` is `SERVICE_ALL_ACCESS`.
+fn map_service_generic(mask: u32) -> u32 {
+    const READ_CONTROL: u32 = 0x2_0000;
+    let mut mapped = mask & 0x0FFF_FFFF;
+    if mask & 0x8000_0000 != 0 {
+        mapped |= READ_CONTROL | 0x1 | 0x4 | 0x8 | 0x80;
+    }
+    if mask & 0x4000_0000 != 0 {
+        mapped |= READ_CONTROL | 0x2;
+    }
+    if mask & 0x2000_0000 != 0 {
+        mapped |= READ_CONTROL | 0x10 | 0x20 | 0x40 | 0x100;
+    }
+    if mask & 0x1000_0000 != 0 {
+        mapped |= 0xF_01FF;
+    }
+    mapped
+}
 
 /// Trustees that cover standard users: built-in Users, interactive,
 /// authenticated users, everyone, and the Users SID written out.
@@ -353,15 +385,26 @@ pub fn service_dacl_problems(sddl: &str) -> Vec<String> {
         if !NON_ADMIN_TRUSTEES.contains(&trustee) {
             continue;
         }
-        let held: Vec<&str> = rights
-            .as_bytes()
-            .chunks(2)
-            .filter_map(|c| std::str::from_utf8(c).ok())
-            .filter(|r| SERVICE_CONTROL_RIGHTS.contains(r))
+        // Symbolic, generic and numeric forms all reduce to one mask, so
+        // `GX` or `0x20` is caught like `WP`. A form not understood fails
+        // closed.
+        let Some(mask) = rights_mask(rights) else {
+            problems.push(format!("{trustee} holds rights `{rights}` not understood"));
+            continue;
+        };
+        let mapped = map_service_generic(mask);
+        let held: Vec<&str> = SERVICE_CONTROL_BITS
+            .iter()
+            .filter(|(bit, _)| mapped & bit != 0)
+            .map(|(_, name)| *name)
             .collect();
-        if !held.is_empty() {
-            problems.push(format!("{trustee} holds {}", held.join(",")));
+        if held.is_empty() {
+            continue;
         }
+        problems.push(format!(
+            "{trustee} holds {} (as `{rights}`)",
+            held.join(",")
+        ));
     }
     problems
 }
@@ -516,6 +559,48 @@ pub fn is_first_failure(results: &[ScenarioResult]) -> bool {
                     .any(|r| matches!(r.outcome, Outcome::Failed(_)))
         }
         None => false,
+    }
+}
+
+/// The executables the package installs into the program folder, each
+/// checked for its own ACL by `uninstall-protection`: a protected folder
+/// does not stop a file from carrying a writable ACL of its own. The
+/// watchdog is packaged only when it is built, so it is checked if present.
+pub const INSTALLED_EXECUTABLES: &[(&str, bool)] = &[
+    ("pal.exe", true),
+    ("palisade-agent.exe", true),
+    ("palisade-tray.exe", true),
+    ("palisade-watchdog.exe", false),
+];
+
+/// Whether a verbose `msiexec` log shows the custom action `action`
+/// failing the run: its "returned actual error code" line, or the 1722
+/// error ("a program run as part of the setup did not finish") naming it.
+/// Another failure, such as 1618 (another installation in progress), never
+/// reaches the action and does not match.
+pub fn msi_action_failed(log: &str, action: &str) -> bool {
+    let returned = format!("CustomAction {action} returned actual error code");
+    let named = format!("Action: {action},");
+    log.lines().any(|l| {
+        (l.contains(&returned) && !l.contains("error code 0 "))
+            || (l.contains("1722") && l.contains(&named))
+    })
+}
+
+/// What `sc.exe query <service>` says about the service: `Ok(true)` if it
+/// is registered, `Ok(false)` only for `ERROR_SERVICE_DOES_NOT_EXIST`
+/// (1060), and an error for anything else, so a failed query is never
+/// taken for a removed service.
+pub fn sc_query_presence(code: Option<i32>, output: &str) -> Result<bool, String> {
+    match code {
+        Some(0) if output.contains("STATE") => Ok(true),
+        Some(1060) => Ok(false),
+        _ if output.contains("FAILED 1060") => Ok(false),
+        _ => Err(format!(
+            "sc query failed ({}): {}",
+            code.map_or_else(|| "no exit code".to_owned(), |c| c.to_string()),
+            output.trim()
+        )),
     }
 }
 
@@ -982,6 +1067,64 @@ mod tests {
     }
 
     #[test]
+    fn every_packaged_executable_has_its_acl_checked() {
+        let wxs = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../packaging/wix/Palisade.wxs"),
+        )
+        .unwrap();
+        let packaged: Vec<&str> = wxs
+            .match_indices(r"$(var.BinDir)\")
+            .map(|(i, m)| {
+                let rest = &wxs[i + m.len()..];
+                &rest[..rest.find('"').unwrap()]
+            })
+            .collect();
+        assert!(packaged.len() >= 4, "{packaged:?}");
+        let checked: Vec<&str> = INSTALLED_EXECUTABLES.iter().map(|(n, _)| *n).collect();
+        for exe in &packaged {
+            assert!(
+                checked.contains(exe),
+                "{exe} is installed but its ACL is not checked"
+            );
+        }
+    }
+
+    #[test]
+    fn a_refused_removal_is_attributed_to_the_unlock_action() {
+        let refused = "Action start 10:00:01: UnlockForUninstall.\n\
+            CustomAction UnlockForUninstall returned actual error code 1 (note this may not be 100% accurate if translation happened inside sandbox)\n\
+            MSI (s) (A0:B4) [10:00:02:000]: Product: Palisade -- Error 1722. There is a problem with this Windows Installer package. A program run as part of the setup did not finish as expected. Contact your support personnel or package vendor.  Action: UnlockForUninstall, location: C:\\Program Files\\Palisade\\, command: \n\
+            Action ended 10:00:02: InstallFinalize. Return value 3.\n";
+        assert!(msi_action_failed(refused, "UnlockForUninstall"));
+        let only_1722 = "Error 1722. ... Action: UnlockForUninstall, location: C:\\, command:";
+        assert!(msi_action_failed(only_1722, "UnlockForUninstall"));
+        // Another installation in progress: the action never ran.
+        let busy = "MSI (s) (A0:B4): Error 1618. Another installation is already in progress.\n\
+            MSI (s): MainEngineThread is returning 1618\n";
+        assert!(!msi_action_failed(busy, "UnlockForUninstall"));
+        // The action ran and succeeded; something else failed.
+        let other = "CustomAction UnlockForUninstall returned actual error code 0 (note ...)\n\
+            Error 1722. ... Action: SomethingElse, location: x, command:\n";
+        assert!(!msi_action_failed(other, "UnlockForUninstall"));
+        assert!(!msi_action_failed(refused, "UnlockForUpgrade"));
+    }
+
+    #[test]
+    fn a_failed_service_query_is_not_a_removed_service() {
+        let running = "SERVICE_NAME: PalisadeAgent\n        TYPE               : 10  WIN32_OWN_PROCESS\n        STATE              : 4  RUNNING\n";
+        assert_eq!(sc_query_presence(Some(0), running), Ok(true));
+        let absent = "[SC] EnumQueryServicesStatus:OpenService FAILED 1060:\n\nThe specified service does not exist as an installed service.\n";
+        assert_eq!(sc_query_presence(Some(1060), absent), Ok(false));
+        assert_eq!(sc_query_presence(Some(1), absent), Ok(false));
+        // Access denied, a missing sc.exe, or output without a state.
+        assert!(
+            sc_query_presence(Some(5), "[SC] OpenService FAILED 5:\n\nAccess is denied.").is_err()
+        );
+        assert!(sc_query_presence(None, "cannot run sc.exe").is_err());
+        assert!(sc_query_presence(Some(0), "").is_err());
+    }
+
+    #[test]
     fn service_dacls() {
         // The default for a service installed by Windows Installer: only
         // SYSTEM and Administrators can control it; users may query and
@@ -989,9 +1132,33 @@ mod tests {
         let protected = "D:(A;;CCLCSWRPWPDTLOCRRC;;;SY)(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;BA)(A;;CCLCSWLOCRRC;;;IU)(A;;CCLCSWLOCRRC;;;SU)S:(AU;FA;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;WD)";
         assert_eq!(service_dacl_problems(protected), Vec::<String>::new());
         let open = "D:(A;;CCLCSWRPWPDTLOCRRC;;;SY)(A;;CCLCSWRPWPLOCRRC;;;BU)(D;;WP;;;WD)";
-        assert_eq!(service_dacl_problems(open), ["BU holds RP,WP"]);
+        assert_eq!(
+            service_dacl_problems(open),
+            ["BU holds RP,WP (as `CCLCSWRPWPLOCRRC`)"]
+        );
         // Deny entries and the SACL never count as grants.
         assert!(service_dacl_problems("D:(D;;RPWP;;;IU)S:(AU;FA;RPWP;;;WD)").is_empty());
+        // Every representation of a control right counts: generic execute
+        // (start, stop, pause), generic write (change the configuration),
+        // generic all, and numeric masks, in hex or decimal.
+        let one = |rights: &str| service_dacl_problems(&format!("D:(A;;{rights};;;BU)"));
+        assert_eq!(one("RP"), ["BU holds RP (as `RP`)"]);
+        assert_eq!(one("GX"), ["BU holds RP,WP,DT (as `GX`)"]);
+        assert_eq!(one("GW"), ["BU holds DC (as `GW`)"]);
+        assert_eq!(one("GA"), ["BU holds RP,WP,DT,DC,SD,WD,WO (as `GA`)"]);
+        assert_eq!(one("0x20"), ["BU holds WP (as `0x20`)"]);
+        assert_eq!(one("32"), ["BU holds WP (as `32`)"]);
+        assert_eq!(one("0x2"), ["BU holds DC (as `0x2`)"]);
+        assert_eq!(one("0x10000"), ["BU holds SD (as `0x10000`)"]);
+        assert_eq!(one("0x40000"), ["BU holds WD (as `0x40000`)"]);
+        assert_eq!(one("0x80000"), ["BU holds WO (as `0x80000`)"]);
+        assert_eq!(one("0x20000000"), ["BU holds RP,WP,DT (as `0x20000000`)"]);
+        assert_eq!(one("FA"), ["BU holds RP,WP,DT,DC,SD,WD,WO (as `FA`)"]);
+        // Query-only rights stay allowed, in any form.
+        for ok in ["CCLCSWLOCRRC", "GR", "0x2018d", "131469", "GRRC"] {
+            assert_eq!(one(ok), Vec::<String>::new(), "{ok}");
+        }
+        assert_eq!(one("ZZ"), ["BU holds rights `ZZ` not understood"]);
     }
 
     #[test]
