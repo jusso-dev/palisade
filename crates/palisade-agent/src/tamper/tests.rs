@@ -744,6 +744,10 @@ fn the_locked_guard_never_allows_stop() {
 // own intervals, so real time keeps the test fast.
 #[tokio::test]
 async fn the_subsystem_takes_up_and_ends_sessions() {
+    // Generous: these only bound a hang. The waits finish in milliseconds,
+    // but an instrumented coverage build on a loaded Windows runner has
+    // been seen to take over 5 s for the blocking file work.
+    const WAIT: std::time::Duration = std::time::Duration::from_secs(60);
     use crate::{
         control::{HostEvent, PowerChange},
         subsystem::Subsystem as _,
@@ -771,22 +775,16 @@ async fn the_subsystem_takes_up_and_ends_sessions() {
     )
     .unwrap();
     events.publish(HostEvent::UnlockRequested);
-    tokio::time::timeout(
-        std::time::Duration::from_secs(5),
-        permission.wait_for(|a| *a),
-    )
-    .await
-    .unwrap()
-    .unwrap();
+    tokio::time::timeout(WAIT, permission.wait_for(|a| *a))
+        .await
+        .unwrap()
+        .unwrap();
     events.publish(HostEvent::Power(PowerChange::Resume));
-    tokio::time::timeout(
-        std::time::Duration::from_secs(5),
-        permission.wait_for(|a| !*a),
-    )
-    .await
-    .unwrap()
-    .unwrap();
+    tokio::time::timeout(WAIT, permission.wait_for(|a| !*a))
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(sub.health(), crate::subsystem::Health::Healthy);
-    let report = handle.shutdown(std::time::Duration::from_secs(5)).await;
+    let report = handle.shutdown(WAIT).await;
     assert!(report.is_clean(), "{report:?}");
 }
