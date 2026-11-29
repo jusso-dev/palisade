@@ -106,6 +106,9 @@ impl RestartPolicy {
 /// A subsystem set that cannot be supervised.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SupervisorError {
+    /// A subsystem's name is empty, so it would have no row in the health
+    /// report.
+    EmptyName,
     /// Two subsystems have the same name.
     DuplicateName(&'static str),
     /// A subsystem depends on a name that is not registered.
@@ -122,6 +125,7 @@ pub enum SupervisorError {
 impl fmt::Display for SupervisorError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::EmptyName => f.write_str("a subsystem has an empty name"),
             Self::DuplicateName(name) => write!(f, "subsystem `{name}` is registered twice"),
             Self::UnknownDependency {
                 subsystem,
@@ -237,13 +241,17 @@ impl fmt::Debug for Supervisor {
 }
 
 impl Supervisor {
-    /// Validates names and dependencies and computes the start order.
+    /// Validates names (non-empty and unique) and dependencies and computes
+    /// the start order.
     pub fn new(
         subsystems: Vec<Arc<dyn Subsystem>>,
         policy: RestartPolicy,
     ) -> Result<Self, SupervisorError> {
         let names: Vec<&'static str> = subsystems.iter().map(|s| s.name()).collect();
         for (i, name) in names.iter().enumerate() {
+            if name.is_empty() {
+                return Err(SupervisorError::EmptyName);
+            }
             if names[..i].contains(name) {
                 return Err(SupervisorError::DuplicateName(name));
             }

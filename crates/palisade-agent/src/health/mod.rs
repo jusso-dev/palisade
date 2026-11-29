@@ -108,6 +108,9 @@ pub fn agent_status(state: &AgentState) -> AgentStatus {
     }
 }
 
+/// The row name of a subsystem without one.
+const UNNAMED: &str = "<unnamed>";
+
 /// The health detail for `report`, with `policy` if the agent has one.
 /// Text is cut to its bound and lists to [`MAX_HEALTH_ITEMS`], so building
 /// it never fails. When there are more subsystems than rows, the last row
@@ -126,7 +129,9 @@ pub fn detail(report: &HealthReport, policy: Option<&PolicyFacts>) -> HealthDeta
         .filter_map(|row| {
             let (status, message) = check_status(row);
             Some(SubsystemHealth {
-                name: clip(row.name)?,
+                // The supervisor refuses empty names; should one get here,
+                // its row still counts towards the summary.
+                name: clip(row.name).or_else(|| clip(UNNAMED))?,
                 status,
                 message: message.as_deref().and_then(clip::<MAX_HEALTH_TEXT>),
                 restarts: row.restarts,

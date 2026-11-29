@@ -396,3 +396,26 @@ fn a_problem_past_the_row_bound_still_sets_the_summary() {
     let d = detail(&report(Health::Healthy), Some(&policy));
     assert_eq!(d.summary(), HealthSummary::Healthy);
 }
+
+#[test]
+fn a_subsystem_without_a_name_still_counts() {
+    let report = HealthReport {
+        state: AgentState::Running,
+        subsystems: vec![
+            row("config", SubsystemStatus::Running, Some(Health::Healthy)),
+            row(
+                "",
+                SubsystemStatus::Running,
+                Some(Health::Unhealthy("down".into())),
+            ),
+        ],
+    };
+    let active = Load::Active {
+        bundle: meta(),
+        signed: true,
+    };
+    let d = detail(&report, Some(&facts(active, false, Mode::Enforce)));
+    assert_eq!(d.subsystems.len(), 2);
+    assert_eq!(d.subsystems.as_slice()[1].name.as_str(), "<unnamed>");
+    assert_eq!(d.summary(), HealthSummary::Unhealthy);
+}
