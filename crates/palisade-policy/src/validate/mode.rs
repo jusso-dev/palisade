@@ -2,8 +2,10 @@
 
 use super::{ErrorCode, Validator, serde_name};
 use crate::mode::strictness;
-use crate::model::mode::limits::{DISCONNECTED_AFTER_MAX, DISCONNECTED_AFTER_MIN};
-use crate::model::{Action, EnforcementOverride, Mode, PolicyDocument, RuleSetKind};
+use crate::model::mode::limits::{
+    DISCONNECTED_AFTER_MAX, DISCONNECTED_AFTER_MIN, TIME_BOX_MAX_SECS, TIME_BOX_MIN_SECS,
+};
+use crate::model::{Action, EnforcementOverride, Mode, ModeTimeBox, PolicyDocument, RuleSetKind};
 
 impl Validator {
     pub(super) fn modes(&mut self, doc: &PolicyDocument) {
@@ -55,6 +57,9 @@ impl Validator {
                 );
             }
         }
+        if let Some(b) = &o.time_box {
+            self.time_box(policy.mode, b);
+        }
         for (i, set) in doc.rule_sets.iter().enumerate() {
             for (j, rule) in set.rules.iter().enumerate() {
                 if rule.enforcement_override != EnforcementOverride::Inherit
@@ -84,6 +89,61 @@ impl Validator {
                     "a rule set cannot be `disabled`; leave it out of the policy instead",
                 );
             }
+        }
+    }
+
+    /// A time box (#69): `learning` or `audit`, no stricter than the
+    /// policy's `mode`, from 15 minutes to 90 days, with a reason.
+    fn time_box(&mut self, base: Mode, b: &ModeTimeBox) {
+        const PATH: &str = "/policy/mode_options/time_box";
+        if !matches!(b.mode, Mode::Learning | Mode::Audit) {
+            self.push(
+                ErrorCode::ModeNotAllowed,
+                &format!("{PATH}/mode"),
+                format!(
+                    "a time box is `learning` or `audit`, not `{}`",
+                    serde_name(&b.mode)
+                ),
+            );
+        } else if strictness(b.mode) > strictness(base) || b.mode == base {
+            // A box in the policy's own mode changes nothing, and one that
+            // is stricter would relax the device when it ends. `learning`
+            // under `audit` (equally strict) is allowed.
+            self.push(
+                ErrorCode::ModeTimeBoxNotWeaker,
+                &format!("{PATH}/mode"),
+                format!(
+                    "`{}` is the policy's mode `{}` or stricter; a time box relaxes a device for a while and then returns it to the policy's mode",
+                    serde_name(&b.mode),
+                    serde_name(&base)
+                ),
+            );
+        }
+        let len = b.duration_secs();
+        if !(TIME_BOX_MIN_SECS..=TIME_BOX_MAX_SECS).contains(&len) {
+            self.push(
+                ErrorCode::SettingOutOfRange,
+                &format!("{PATH}/until"),
+                format!(
+                    "the time box lasts {len} s; it must last {TIME_BOX_MIN_SECS} to {TIME_BOX_MAX_SECS} s (15 minutes to 90 days)"
+                ),
+            );
+        }
+        if b.reason.trim().is_empty() || b.reason.chars().count() > 1024 {
+            self.push(
+                ErrorCode::InvalidText,
+                &format!("{PATH}/reason"),
+                "a time box needs a reason of 1 to 1024 characters",
+            );
+        }
+        if let Some(t) = &b.ticket
+            && (t.trim().is_empty() || t.chars().count() > 128)
+        {
+            self.push(
+                ErrorCode::InvalidText,
+                &format!("{PATH}/ticket"),
+                "a ticket reference is 1 to 128 characters",
+            );
         }
     }
 }
@@ -243,5 +303,112 @@ mod tests {
                 "/policy/mode_options/mode_by_type/library".to_owned()
             )]
         );
+    }
+
+    fn time_box(mode: Mode, from: i64, until: i64) -> crate::model::ModeTimeBox {
+        crate::model::ModeTimeBox {
+            mode,
+            from: crate::model::Timestamp(from),
+            until: crate::model::Timestamp(until),
+            reason: "pilot".to_owned(),
+            ticket: None,
+        }
+    }
+
+    #[test]
+    fn a_time_box_is_learning_or_audit_and_weaker_than_the_policy() {
+        const P: &str = "/policy/mode_options/time_box/mode";
+        let cases = [
+            (Mode::Enforce, Mode::Learning, None),
+            (Mode::Enforce, Mode::Audit, None),
+            // Equally strict, but a different mode: allowed.
+            (Mode::Audit, Mode::Learning, None),
+            (Mode::Learning, Mode::Audit, None),
+            (
+                Mode::Audit,
+                Mode::Audit,
+                Some(ErrorCode::ModeTimeBoxNotWeaker),
+            ),
+            (
+                Mode::Monitor,
+                Mode::Audit,
+                Some(ErrorCode::ModeTimeBoxNotWeaker),
+            ),
+            (
+                Mode::Enforce,
+                Mode::Monitor,
+                Some(ErrorCode::ModeNotAllowed),
+            ),
+            (
+                Mode::Enforce,
+                Mode::Enforce,
+                Some(ErrorCode::ModeNotAllowed),
+            ),
+            (
+                Mode::Enforce,
+                Mode::Disabled,
+                Some(ErrorCode::ModeNotAllowed),
+            ),
+        ];
+        for (base, boxed, want) in cases {
+            let mut d = doc(base);
+            d.policy.mode_options.time_box = Some(time_box(boxed, 0, 3600));
+            let want: Vec<_> = want.into_iter().map(|c| (c, P.to_owned())).collect();
+            assert_eq!(codes(d), want, "{base:?} boxed {boxed:?}");
+        }
+    }
+
+    #[test]
+    fn a_time_box_lasts_15_minutes_to_90_days() {
+        const P: &str = "/policy/mode_options/time_box/until";
+        for (len, ok) in [
+            (899, false),
+            (900, true),
+            (90 * 86_400, true),
+            (90 * 86_400 + 1, false),
+            (0, false),
+            (-3600, false),
+        ] {
+            let mut d = doc(Mode::Enforce);
+            d.policy.mode_options.time_box = Some(time_box(Mode::Audit, 1_000, 1_000 + len));
+            let want = if ok {
+                Vec::new()
+            } else {
+                vec![(ErrorCode::SettingOutOfRange, P.to_owned())]
+            };
+            assert_eq!(codes(d), want, "{len}");
+        }
+    }
+
+    #[test]
+    fn a_time_box_needs_a_reason_and_a_sensible_ticket() {
+        let mut b = time_box(Mode::Audit, 0, 3600);
+        b.reason = "  ".to_owned();
+        b.ticket = Some(String::new());
+        let mut d = doc(Mode::Enforce);
+        d.policy.mode_options.time_box = Some(b.clone());
+        assert_eq!(
+            codes(d),
+            [
+                (
+                    ErrorCode::InvalidText,
+                    "/policy/mode_options/time_box/reason".to_owned()
+                ),
+                (
+                    ErrorCode::InvalidText,
+                    "/policy/mode_options/time_box/ticket".to_owned()
+                ),
+            ]
+        );
+        b.reason = "x".repeat(1025);
+        b.ticket = Some("T".repeat(129));
+        let mut d = doc(Mode::Enforce);
+        d.policy.mode_options.time_box = Some(b.clone());
+        assert_eq!(codes(d).len(), 2);
+        b.reason = "pilot".to_owned();
+        b.ticket = Some("CHG-1".to_owned());
+        let mut d = doc(Mode::Enforce);
+        d.policy.mode_options.time_box = Some(b);
+        assert!(codes(d).is_empty());
     }
 }

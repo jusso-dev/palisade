@@ -262,6 +262,7 @@ pub fn context(
             }
         }),
         started: std::time::Instant::now(),
+        mode: None,
     })
 }
 

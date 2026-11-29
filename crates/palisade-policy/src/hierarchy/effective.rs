@@ -690,6 +690,23 @@ impl<'a, 'h> Builder<'a, 'h> {
                 &mut settings_prov,
             );
         }
+        // A time box only ever relaxes the effective mode for a while: one
+        // that a floor forbids, or that is not weaker than the effective
+        // mode, is dropped (#69).
+        if let Some(b) = &mode_options.time_box {
+            let floor_forbids = mode
+                .floor
+                .is_some_and(|(f, _)| strictness(b.mode) < strictness(f));
+            let not_weaker = b.mode == mode.mode || strictness(b.mode) > strictness(mode.mode);
+            if floor_forbids || not_weaker {
+                adjustments.push(ModeAdjustment {
+                    path: "/policy/mode_options/time_box".to_owned(),
+                    from: serde_json::to_value(b).unwrap_or_default(),
+                    to: serde_json::Value::Null,
+                });
+                mode_options.time_box = None;
+            }
+        }
         // Unset `mode_disconnected` means the effective mode itself, so a
         // merged one that is not at least as strict is dropped.
         if let Some(offline) = mode_options.mode_disconnected
@@ -1563,6 +1580,13 @@ impl<'a, 'h> Builder<'a, 'h> {
                 out.disconnected_after_secs = serde_json::from_value(value).ok();
             }
         }
+        // A time box (#69) is not merged: the nearest layer that has one
+        // decides, and within a layer the lowest slot.
+        out.time_box = self.layers.iter().rev().find_map(|layer| {
+            self.policies(layer)
+                .into_iter()
+                .find_map(|(_, d)| d.policy.mode_options.time_box.clone())
+        });
         (out, prov)
     }
 

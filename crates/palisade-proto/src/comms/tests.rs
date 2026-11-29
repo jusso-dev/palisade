@@ -132,9 +132,33 @@ fn check_in_round_trips_and_the_interval_is_clamped() {
         trust_version: 1,
         health: HealthSummary::Healthy,
         ips: BoundedVec::new(vec![IpAddress::from_str("192.0.2.1").unwrap()]).unwrap(),
+        mode: None,
     };
     let json = serde_json::to_string(&check_in).unwrap();
+    assert!(!json.contains("\"mode\""), "{json}");
     assert_eq!(serde_json::from_str::<CheckIn>(&json).unwrap(), check_in);
+
+    // The mode report (#69): optional, and strict when present.
+    let with_mode = CheckIn {
+        mode: Some(ModeReport {
+            mode: crate::events::Mode::Learning,
+            status: palisade_policy::mode::ProtectionStatus::Learning,
+            until: Some(Timestamp::from_unix_micros(7_200_000_000).unwrap()),
+            time_box_held: false,
+        }),
+        ..check_in.clone()
+    };
+    let json = serde_json::to_value(&with_mode).unwrap();
+    assert_eq!(json["mode"]["mode"], "learning");
+    assert_eq!(json["mode"]["status"], "learning");
+    assert!(json["mode"].get("time_box_held").is_none());
+    assert_eq!(
+        serde_json::from_value::<CheckIn>(json.clone()).unwrap(),
+        with_mode
+    );
+    let mut bad = json;
+    bad["mode"]["extra"] = serde_json::json!(1);
+    assert!(serde_json::from_value::<CheckIn>(bad).is_err());
 
     let mut reply = CheckInResponse {
         server_time: Timestamp::from_unix_micros(0).unwrap(),

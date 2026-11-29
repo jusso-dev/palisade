@@ -3001,3 +3001,90 @@ fn the_effective_governance_is_the_stricter_of_the_layers() {
         Some(&crate::model::FindingSeverity::Error)
     );
 }
+
+/// A time box from the nearest layer applies; a `lock_mode` floor or an
+/// effective mode it does not relax drops it (#69).
+#[test]
+fn the_nearest_time_box_applies_unless_a_floor_or_the_mode_forbids_it() {
+    let boxed = |mode: &str, reason: &str| {
+        json!({"mode_options": {"time_box": {
+            "mode": mode,
+            "from": "2026-11-29T00:00:00Z",
+            "until": "2026-11-29T02:00:00Z",
+            "reason": reason,
+        }}})
+    };
+    let build = |device_extra: Value, group_mode: Option<&str>| {
+        let mut nodes = base_nodes();
+        set_node(&mut nodes, 10, json!({"assignments": assign(&[(50, 0)])}));
+        if let Some(m) = group_mode {
+            set_node(
+                &mut nodes,
+                10,
+                json!({"assignments": assign(&[(50, 0)]), "mode": m, "lock_mode": true}),
+            );
+        }
+        let mut device = json!({"assignments": assign(&[(51, 0)])});
+        for (k, v) in device_extra.as_object().unwrap() {
+            device[k] = v.clone();
+        }
+        set_node(&mut nodes, 20, device);
+        validated(&snapshot(
+            nodes,
+            vec![
+                policy_with(50, "enforce", vec![], boxed("audit", "group pilot")),
+                policy_with(51, "enforce", vec![], boxed("learning", "device pilot")),
+            ],
+            vec![],
+        ))
+    };
+    // The device's box is nearer than the group's.
+    let e = effective(&build(json!({}), None), 20);
+    let b = e
+        .policy()
+        .unwrap()
+        .document()
+        .policy
+        .mode_options
+        .time_box
+        .clone();
+    assert_eq!(
+        b.map(|b| (b.mode, b.reason)),
+        Some((Mode::Learning, "device pilot".to_owned()))
+    );
+    assert!(e.mode().unwrap().adjustments.is_empty());
+
+    // An enforce floor above forbids any box.
+    let e = effective(&build(json!({}), Some("enforce")), 20);
+    assert_eq!(
+        e.policy().unwrap().document().policy.mode_options.time_box,
+        None
+    );
+    let m = e.mode().unwrap();
+    assert_eq!(
+        m.adjustments
+            .iter()
+            .map(|a| a.path.as_str())
+            .collect::<Vec<_>>(),
+        ["/policy/mode_options/time_box"]
+    );
+
+    // A device whose effective mode is already audit gains nothing from an
+    // audit box, and a learning box is equally strict but different, so
+    // it stays.
+    let e = effective(&build(json!({"mode": "audit"}), None), 20);
+    let b = e
+        .policy()
+        .unwrap()
+        .document()
+        .policy
+        .mode_options
+        .time_box
+        .clone();
+    assert_eq!(b.map(|b| b.mode), Some(Mode::Learning));
+    let e = effective(&build(json!({"mode": "monitor"}), None), 20);
+    assert_eq!(
+        e.policy().unwrap().document().policy.mode_options.time_box,
+        None
+    );
+}

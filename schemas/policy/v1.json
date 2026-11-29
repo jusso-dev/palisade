@@ -2039,8 +2039,59 @@
             }
           ],
           "description": "The base mode while the device is disconnected: `mode` itself or a\nstricter mode, so losing the server never relaxes a device. It also\nraises a weaker `mode_by_type`. Unset means the same as `mode`."
+        },
+        "time_box": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ModeTimeBox"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "A weaker base mode for a limited time (#69): `learning` or `audit`\nfrom `from` until `until`, after which the device returns to `mode`\nby itself, offline too. Unset means none."
         }
       },
+      "type": "object"
+    },
+    "ModeTimeBox": {
+      "additionalProperties": false,
+      "description": "A time-boxed base mode carried in the policy (#69, `mode_until`).\n\nWhile the box is active the device's base mode is [`Self::mode`]\ninstead of the policy's `mode`; when it ends, the device returns to the\npolicy's `mode` with no server involved. Whether it is active is\n[`crate::mode::time_box`]: only trusted time can start or continue a box,\nso a clock that cannot be trusted keeps the device in the policy's\n`mode`, which validation requires to be at least as strict.",
+      "properties": {
+        "from": {
+          "$ref": "#/$defs/Timestamp",
+          "description": "When the box starts."
+        },
+        "mode": {
+          "$ref": "#/$defs/Mode",
+          "description": "The mode while the box is active: `learning` or `audit`, and no\nstricter than the policy's `mode`."
+        },
+        "reason": {
+          "description": "Why, for the change history and the device's events. 1 to 1024\ncharacters.",
+          "maxLength": 1024,
+          "minLength": 1,
+          "type": "string"
+        },
+        "ticket": {
+          "description": "A change or ticket reference.",
+          "maxLength": 128,
+          "minLength": 1,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "until": {
+          "$ref": "#/$defs/Timestamp",
+          "description": "When it ends: 15 minutes to 90 days after `from`."
+        }
+      },
+      "required": [
+        "mode",
+        "from",
+        "until",
+        "reason"
+      ],
       "type": "object"
     },
     "NetworkRef": {

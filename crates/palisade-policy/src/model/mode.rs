@@ -3,7 +3,8 @@
 //! The policy's `mode` is the base. [`ModeOptions`] adds the modes that
 //! apply per object type and while the device is disconnected, and each
 //! rule set may carry a `mode_override`. How these combine into the
-//! effective mode of one decision is [`crate::mode`].
+//! effective mode of one decision is [`crate::mode`]. A
+//! [`ModeTimeBox`] replaces the base mode for a limited time (#69).
 
 use std::collections::BTreeMap;
 
@@ -22,6 +23,10 @@ pub mod limits {
     /// The default `disconnected_after_secs` is this many check-in
     /// intervals.
     pub const DISCONNECTED_AFTER_POLLS: u32 = 3;
+    /// Shortest time box, in seconds (15 minutes, #69).
+    pub const TIME_BOX_MIN_SECS: i64 = 15 * 60;
+    /// Longest time box, in seconds (90 days, #69).
+    pub const TIME_BOX_MAX_SECS: i64 = 90 * 86_400;
 }
 
 use limits::{DISCONNECTED_AFTER_MAX, DISCONNECTED_AFTER_MIN, DISCONNECTED_AFTER_POLLS};
@@ -49,6 +54,47 @@ pub struct ModeOptions {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(range(min = DISCONNECTED_AFTER_MIN, max = DISCONNECTED_AFTER_MAX))]
     pub disconnected_after_secs: Option<u32>,
+    /// A weaker base mode for a limited time (#69): `learning` or `audit`
+    /// from `from` until `until`, after which the device returns to `mode`
+    /// by itself, offline too. Unset means none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub time_box: Option<ModeTimeBox>,
+}
+
+/// A time-boxed base mode carried in the policy (#69, `mode_until`).
+///
+/// While the box is active the device's base mode is [`Self::mode`]
+/// instead of the policy's `mode`; when it ends, the device returns to the
+/// policy's `mode` with no server involved. Whether it is active is
+/// [`crate::mode::time_box`]: only trusted time can start or continue a box,
+/// so a clock that cannot be trusted keeps the device in the policy's
+/// `mode`, which validation requires to be at least as strict.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ModeTimeBox {
+    /// The mode while the box is active: `learning` or `audit`, and no
+    /// stricter than the policy's `mode`.
+    pub mode: Mode,
+    /// When the box starts.
+    pub from: super::Timestamp,
+    /// When it ends: 15 minutes to 90 days after `from`.
+    pub until: super::Timestamp,
+    /// Why, for the change history and the device's events. 1 to 1024
+    /// characters.
+    #[schemars(length(min = 1, max = 1024))]
+    pub reason: String,
+    /// A change or ticket reference.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(length(min = 1, max = 128))]
+    pub ticket: Option<String>,
+}
+
+impl ModeTimeBox {
+    /// How long the box lasts, in seconds.
+    #[must_use]
+    pub const fn duration_secs(&self) -> i64 {
+        self.until.0.saturating_sub(self.from.0)
+    }
 }
 
 impl ModeOptions {

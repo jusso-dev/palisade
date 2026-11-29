@@ -36,7 +36,7 @@ pub use effects::{Effects, EventSeverity, LogLevel, Notify, ResolvedEffects, Upl
 pub use lifecycle::{
     Date, FindingSeverity, GovernanceSettings, OnExpire, RiskRating, RuleSource, Timestamp,
 };
-pub use mode::ModeOptions;
+pub use mode::{ModeOptions, ModeTimeBox};
 pub use palisade_core::{Mode, ObjectType, PolicyId, RuleId, RuleSetId, SchemaVersion, ScriptKind};
 pub use precedence::{AllowTiebreak, PrecedenceOptions, PriorityDirection, TierTiebreak};
 pub use settings::{AdvancedValue, ControlLevel, PolicySettings, TimeZoneBasis};

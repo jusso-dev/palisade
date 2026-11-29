@@ -504,14 +504,43 @@ pub fn mode_options(mode: Mode) -> impl Strategy<Value = super::ModeOptions> {
         proptest::option::of(proptest::sample::select(stricter)),
         // At least the longest check-in interval the generator uses.
         proptest::option::of(604_800u32..=2_592_000),
+        time_box(mode),
     )
         .prop_map(
-            |(mode_by_type, mode_disconnected, disconnected_after_secs)| super::ModeOptions {
-                mode_by_type,
-                mode_disconnected,
-                disconnected_after_secs,
+            |(mode_by_type, mode_disconnected, disconnected_after_secs, time_box)| {
+                super::ModeOptions {
+                    mode_by_type,
+                    mode_disconnected,
+                    disconnected_after_secs,
+                    time_box,
+                }
             },
         )
+}
+
+/// A valid time box for a base mode of `mode`: only under `enforce`, so
+/// both box modes are weaker.
+fn time_box(mode: Mode) -> BoxedStrategy<Option<super::ModeTimeBox>> {
+    use super::mode::limits::{TIME_BOX_MAX_SECS, TIME_BOX_MIN_SECS};
+    if mode != Mode::Enforce {
+        return Just(None).boxed();
+    }
+    proptest::option::of(
+        (
+            prop_oneof![Just(Mode::Audit), Just(Mode::Learning)],
+            0i64..4_000_000_000,
+            TIME_BOX_MIN_SECS..=TIME_BOX_MAX_SECS,
+            proptest::option::of("[A-Z]{3}-[0-9]{1,5}"),
+        )
+            .prop_map(|(mode, from, len, ticket)| super::ModeTimeBox {
+                mode,
+                from: super::Timestamp(from),
+                until: super::Timestamp(from + len),
+                reason: "pilot".to_owned(),
+                ticket,
+            }),
+    )
+    .boxed()
 }
 
 fn control() -> impl Strategy<Value = ControlLevel> {

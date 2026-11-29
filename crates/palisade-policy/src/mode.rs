@@ -7,7 +7,8 @@
 //! applies it. Everything here is a pure function of the policy and a
 //! [`DeviceState`] that the agent supplies; nothing reads a clock. The
 //! state machine that changes a device's mode over time is in
-//! [`machine`], and which decisions each mode reports is in [`events`].
+//! [`machine`], a time-boxed base mode carried in the policy is in
+//! [`time_box`], and which decisions each mode reports is in [`events`].
 //!
 //! # The modes
 //!
@@ -68,6 +69,7 @@
 
 pub mod events;
 pub mod machine;
+pub mod time_box;
 
 use crate::model::{
     Action, ControlLevel, EnforcementOverride, Mode, ObjectType, Policy, Rule, RuleSet, ScriptKind,
@@ -328,7 +330,7 @@ pub fn essential_eight_types() -> Vec<ObjectType> {
 
 /// A device's protection status, for device lists, health and evidence
 /// (#10, #17). The snake_case name is part of the API.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ProtectionStatus {
     /// Every Essential Eight type is enforced.
