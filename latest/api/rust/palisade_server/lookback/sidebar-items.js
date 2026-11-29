@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["MAX_DEVICE_BLOCKERS","MAX_DIFF_ITEMS","MAX_PERIOD_DAYS","MAX_TOP"],"enum":["AnalysisError","NotReady"],"fn":["analyse"],"mod":["replay","routes","store"],"struct":["CandidateDiff","DeviceReport","Group","Item","ReadinessParams","Report","Request","Totals"]};

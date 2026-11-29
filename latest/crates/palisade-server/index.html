@@ -36,7 +36,7 @@
             const path_to_root = "../../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../../searchindex-921712b9.js";
+            window.path_to_searchindex_js = "../../searchindex-fb0cbc01.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../../toc-46f65d55.js"></script>
@@ -571,6 +571,29 @@ the console events above on Windows.</p>
 <p>State is behind the <code>EnrolStore</code> trait. Today the only store is <code>MemoryStore</code>, which keeps everything in memory. The Postgres tables (<code>registration_code</code>, <code>device</code>, <code>device_certificate</code> with RLS) are still to come under <a href="https://github.com/jusso-dev/palisade/issues/127">#127</a>, as is loading a production issuing CA from the ceremony (#15, #224). So <code>serve</code> does not mount these routes yet.</p>
 <p><code>dev-server</code> is the development path for the fake agent (<a href="https://github.com/jusso-dev/palisade/issues/334">#334</a>). It generates a throwaway CA, writes the TLS files and a <code>server.toml</code> into <code>&lt;DIR&gt;</code>, and serves enrolment, check-in and event upload on loopback. It prints a registration code and the CA pin (<code>sha256/&lt;hex&gt;</code> of the root key) to give the agent. The root certificate is written to <code>&lt;DIR&gt;/root.crt</code>. Uploaded events are kept in memory and appended to <code>&lt;DIR&gt;/events.jsonl</code>, one canonical event per line. <code>cargo xtask e2e</code> runs it with the fake agent (<a href="../../docs/dev/unix.html#the-fake-agent-and-a-development-server">docs/dev/unix.md</a>). Its admin listener also has unauthenticated, loopback-only development routes for the file repository: <code>POST /dev/v1/devices/{device}/commands</code> queues a command (for example <code>{"type":"upload_file","id":"&lt;uuidv7&gt;","sha256":"&lt;hex&gt;","reason":"triage","max_size":1048576,"requested_by":"me"}</code>), and <code>GET /dev/v1/repo/identities/{sha256}</code> and <code>GET /dev/v1/repo/files/{sha256}</code> return what arrived. The real admin API, with access control and audit, is #229.</p>
 <p>The development trust set also lists an <code>unlock-token</code> key, written to <code>&lt;DIR&gt;/unlock-token.key</code> (mode 0600 on Unix). <code>dev-unlock &lt;DIR&gt; --device &lt;ID&gt; --op stop,uninstall</code> prints a single-use break-glass unlock token (<a href="https://github.com/jusso-dev/palisade/issues/222">#222</a>) for that enrolled device, valid for an hour, which the agent accepts as <code>UNLOCK_TOKEN=</code> or <code>--unlock-stop=</code>. <code>cargo xtask vm hosted</code> uses it to stop and remove an enrolled agent. Production servers have no unlock key and no such command; issuance through the admin API is later work.</p>
+<h2 id="lookback-and-enforcement-readiness"><a class="header" href="#lookback-and-enforcement-readiness">Lookback and enforcement readiness</a></h2>
+<p><code>palisade_server::lookback</code> (<a href="https://github.com/jusso-dev/palisade/issues/71">#71</a>) answers "what
+would enforce mode have blocked?" from recorded events. It turns each file decision event
+(<code>exec.decision</code>, <code>library.decision</code>, <code>script.decision</code> and the other file decisions) into the
+policy simulator's input, and replays it through the evaluator the agent runs, against the
+published policy or a draft. The report counts simulated denies (enforce would block, the device's
+mode let it run) apart from real blocks, groups them by item, publisher, directory and object
+class, and decides per device whether it is ready for enforce. The defaults are 14 days, at most 2
+would-blocks and 2 new items per observed day, and at least 7 observed days. A device with fewer
+days is <code>insufficient_data</code>, never ready. With a candidate policy it also lists the items the
+candidate newly blocks or allows. Events recorded under the same policy revision are compared with
+the replay, and mismatches are counted.</p>
+<p>The replay never guesses a fact the event did not record: path variables, device groups and
+signatures without a known verification result are unknown, so an allow rule that needs them does
+not apply and the event counts as a would-block. Reports are stored behind <code>ReportStore</code>: in
+memory for development, and in the tenant-scoped <code>palisade.readiness_report</code> table (migration
+<code>0003</code>, with row-level security) for production.</p>
+<p>The development server serves it on its admin listener, without authentication like its other
+<code>/dev/v1</code> routes: <code>POST /dev/v1/readiness</code> runs an analysis over the ingested events and stores
+the report (optional JSON body: <code>policy</code>, <code>candidate</code>, <code>devices</code>, <code>until</code>, <code>params</code>),
+<code>GET /dev/v1/readiness</code> lists reports, <code>GET /dev/v1/readiness/{id}</code> returns one, and
+<code>GET /dev/v1/readiness/{id}/items?simulated=true|false|any</code> returns its top items. The
+authenticated API is #229.</p>
 <hr>
 <p><small>Source: <a href="https://github.com/jusso-dev/palisade/blob/main/crates/palisade-server/README.md"><code>crates/palisade-server/README.md</code></a> on GitHub.</small></p>
 
