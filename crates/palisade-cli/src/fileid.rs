@@ -154,6 +154,12 @@ pub struct TrustArgs {
     /// signers and timestamping authorities. Repeatable.
     #[arg(long = "anchor", value_name = "CERT", action = ArgAction::Append)]
     anchors: Vec<PathBuf>,
+    /// A text file listing trust anchor certificates, one path per line
+    /// (blank lines are skipped), each taken as an `--anchor`. For more
+    /// anchors than fit on a command line, such as a machine's whole root
+    /// store.
+    #[arg(long, value_name = "LIST")]
+    anchors_from: Option<PathBuf>,
     /// A well-known OS root, as ID=TBS-HASH (hex). Repeatable. Protected
     /// binaries are expected to chain to one of these.
     #[arg(long = "well-known-root", value_name = "ID=HASH", action = ArgAction::Append)]
@@ -292,7 +298,11 @@ struct Trust {
 impl Trust {
     fn load(args: &TrustArgs) -> Result<Self, Failure> {
         let mut code = TrustConfig::new();
-        for path in &args.anchors {
+        let listed = match &args.anchors_from {
+            Some(list) => read_list(list)?,
+            None => Vec::new(),
+        };
+        for path in args.anchors.iter().chain(&listed) {
             let bytes = fs::read(path)
                 .map_err(|e| Failure::Usage(format!("cannot read {}: {e}", path.display())))?;
             let der = pem_or_der(&bytes);
@@ -805,6 +815,7 @@ fn walk(dir: &Path, recursive: bool) -> Vec<Result<PathBuf, (PathBuf, io::Error)
 fn hash(path: &Path, algs: &[HashKind], json_out: bool) -> Result<ExitCode, Failure> {
     let trust = Trust::load(&TrustArgs {
         anchors: Vec::new(),
+        anchors_from: None,
         well_known_roots: Vec::new(),
         catroot: None,
         no_protected_list: true,

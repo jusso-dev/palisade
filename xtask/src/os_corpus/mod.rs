@@ -181,11 +181,15 @@ fn run_pal(
 }
 
 /// The anchor certificates `pal` accepts: it refuses to start on one it
-/// cannot parse, so those are dropped (and reported) one at a time.
+/// cannot parse, so those are dropped (and reported) one at a time. The
+/// anchors are passed as an `--anchors-from` list written to `list`, not
+/// one `--anchor` each: a machine's root store does not fit on a Windows
+/// command line (#477). Returns the arguments that pass the list.
 fn usable_anchors(
     pal: &Path,
     probe: &Path,
     roots: &Path,
+    list: &Path,
 ) -> Result<(Vec<String>, Vec<String>), String> {
     let mut certs: Vec<PathBuf> = std::fs::read_dir(roots)
         .map_err(|e| format!("cannot list {}: {e}", roots.display()))?
@@ -194,15 +198,14 @@ fn usable_anchors(
         .filter(|p| p.extension().is_some_and(|x| x == "cer"))
         .collect();
     certs.sort();
+    let args = vec!["--anchors-from".to_owned(), list.display().to_string()];
     let mut dropped = Vec::new();
     loop {
         if certs.is_empty() {
             return Err("pal accepts none of the machine's trusted roots".into());
         }
-        let args: Vec<String> = certs
-            .iter()
-            .flat_map(|c| ["--anchor".to_owned(), c.display().to_string()])
-            .collect();
+        std::fs::write(list, anchor_list(&certs))
+            .map_err(|e| format!("cannot write {}: {e}", list.display()))?;
         let mut c = Command::new(pal);
         c.args(["fileid", "inspect", "--json", "--tiers", "t0"])
             .arg(probe)
@@ -217,6 +220,11 @@ fn usable_anchors(
             None => return Ok((args, dropped)),
         }
     }
+}
+
+/// The text of an `--anchors-from` list: one path per line.
+fn anchor_list(certs: &[PathBuf]) -> String {
+    certs.iter().map(|c| format!("{}\n", c.display())).collect()
 }
 
 /// Copies every catalog to `dir` once, so the probes can hard-link them
@@ -445,7 +453,7 @@ pub fn run(root: &Path, opts: &Options) -> Result<Outcome, String> {
         return Err(format!("exporting the trusted roots failed: {o}{e}"));
     }
     let probe = windir().join("System32").join("notepad.exe");
-    let (anchors, dropped_roots) = usable_anchors(&pal, &probe, &roots)?;
+    let (anchors, dropped_roots) = usable_anchors(&pal, &probe, &roots, &work.join("anchors.txt"))?;
     let catroot = windir().join("System32").join("CatRoot");
     let (mut records, mut err) = run_pal(&pal, &list, &catroot, &anchors)?;
     let mut rejected_catalogs = Vec::new();
@@ -701,6 +709,12 @@ mod tests {
         assert!(d.contains("- gone / agree: 1 -> 0"), "{d}");
         assert!(d.contains("- new / agree: 0 -> 2"), "{d}");
         assert!(drift(&old, &old).contains("- none"));
+    }
+
+    #[test]
+    fn anchor_list_is_one_path_per_line() {
+        let certs = [PathBuf::from("roots/a.cer"), PathBuf::from("roots/b.cer")];
+        assert_eq!(anchor_list(&certs), "roots/a.cer\nroots/b.cer\n");
     }
 
     #[test]

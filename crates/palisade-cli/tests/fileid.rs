@@ -546,6 +546,45 @@ fn crafted_names_never_reach_the_terminal_raw() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// `--anchors-from` reads the trust anchors from a list, so a root store
+/// too big for a Windows command line can still be passed (#477); a bad
+/// entry is reported as for `--anchor`.
+#[test]
+fn inspect_anchors_from_a_list() {
+    let dir = tempdir("anchors-from");
+    let file = staged(&dir, "signed-tool.exe", "a.exe");
+    let list = dir.join("anchors.txt");
+    std::fs::write(&list, format!("\u{feff}{}\r\n\n", anchor())).unwrap();
+    let o = run(&[
+        "fileid",
+        "inspect",
+        file.to_str().unwrap(),
+        "--json",
+        "--tiers",
+        "t0..t3",
+        "--anchors-from",
+        list.to_str().unwrap(),
+    ]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let v: Value = serde_json::from_str(&stdout(&o)).unwrap();
+    assert_eq!(v["signing_state"]["value"]["state"], "trusted");
+
+    let bad = dir.join("a.exe");
+    std::fs::write(&list, format!("{}\n", bad.display())).unwrap();
+    let o = run(&[
+        "fileid",
+        "inspect",
+        file.to_str().unwrap(),
+        "--tiers",
+        "t0",
+        "--anchors-from",
+        list.to_str().unwrap(),
+    ]);
+    assert_eq!(o.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&o.stderr).contains("is not a certificate"));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// `--paths-from` inspects each listed file once, with one trust load,
 /// and prints a failure record for a listed path that cannot be read
 /// (#331's corpus run).
