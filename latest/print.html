@@ -37,7 +37,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-613bb68f.js";
+            window.path_to_searchindex_js = "searchindex-4a8309e6.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-46f65d55.js"></script>
@@ -8033,6 +8033,27 @@ tenant.</li>
 <p>Nothing here allows a file: rules come from recommendations (#74) an administrator accepts
 (#75). Not here yet: the admin API, agent capture sessions and <code>pal capture</code>, signed offline
 capture files, catalogue matching (#78) and incremental regrouping.</p>
+<h2 id="rule-recommendations"><a class="header" href="#rule-recommendations">Rule recommendations</a></h2>
+<p>The <code>recommend</code> module (<a href="https://github.com/jusso-dev/palisade/issues/74">#74</a>) proposes allow
+rules for what legitimately runs. Proposals only: accepting, guardrails and auto-apply are
+<a href="https://github.com/jusso-dev/palisade/issues/75">#75</a>.</p>
+<ul>
+<li><strong>Candidates</strong>: executable files seen at least 3 times on at least 2 devices (1 in a
+single-device tenant), or placed by a capture or an administrator. Files the current policy
+already allows, or explicitly denies, are skipped (a recommendation never works around a deny),
+as are masquerades.</li>
+<li><strong>Clusters</strong>: one per application (#72), split by trusted publisher and product.</li>
+<li><strong>Identities</strong>, in the policy trace's draft order: hash, publisher + product + lowest observed
+version, publisher + product, then path. A publisher rule needs a trusted signer and a product
+name on every file (ISM-1471), so no bare publisher rule is ever made. A path rule needs every
+sighting to be on a fixed disk with an ACL proving users cannot write it, and is never made for
+drivers. Each identity's drafts are validated with <code>palisade-policy</code> and evaluated: they must
+allow every file of the cluster, and every other repository file they would allow is reported.</li>
+<li><strong>Output</strong>: the chosen rules (strongest by default; <code>UpdateTolerant</code> prefers publisher, product
+and version for signed files), alternatives, refused identities with why, the evidence, risk
+notes and a templated explanation. Drafts carry <code>source: recommendation</code> and a <code>review_by</code> date
+a year out (ISM-1582).</li>
+</ul>
 <h2 id="allowed-dependencies-5"><a class="header" href="#allowed-dependencies-5">Allowed dependencies</a></h2>
 <p><code>palisade-core</code>, <code>palisade-fileid</code>, <code>palisade-policy</code>, <code>palisade-proto</code>. The rules are enforced by
 <code>cargo xtask check-deps</code>.</p>

@@ -16,7 +16,7 @@ reads the running policy from the cache, works out the base mode with
 <code>palisade_policy::mode::time_box</code>, and when it changes emits a
 <a href="struct.ModeEvent.html" title="struct palisade_agent::mode::ModeEvent"><code>ModeEvent</code></a> through the <a href="trait.ModeEventSink.html" title="trait palisade_agent::mode::ModeEventSink"><code>ModeEventSink</code></a>, with the time box’s
 reason and ticket and whether a learning window ended. It keeps the
-<a href="../../palisade_policy/mode/struct.DeviceState.html" title="struct palisade_policy::mode::DeviceState"><code>DeviceState</code></a> that evaluation reads, and the <a href="../../palisade_proto/comms/struct.ModeReport.html" title="struct palisade_proto::comms::ModeReport"><code>ModeReport</code></a> that
+[<code>DeviceState</code>] that evaluation reads, and the <a href="../../palisade_proto/comms/struct.ModeReport.html" title="struct palisade_proto::comms::ModeReport"><code>ModeReport</code></a> that
 check-in sends.</li>
 <li><strong>The subsystem</strong> (<a href="struct.ModeSubsystem.html" title="struct palisade_agent::mode::ModeSubsystem"><code>ModeSubsystem</code></a>) ticks every
 <a href="constant.TICK_INTERVAL.html" title="constant palisade_agent::mode::TICK_INTERVAL"><code>TICK_INTERVAL</code></a>, and at once on a time change or a resume, so a

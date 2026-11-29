@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["Identity","Preference","SkipReason","Subject"],"fn":["recommend"],"mod":["draft"],"struct":["Config","EvidenceSummary","Proposal","Recommendation","Refused","Report","Risk","Skipped"]};
