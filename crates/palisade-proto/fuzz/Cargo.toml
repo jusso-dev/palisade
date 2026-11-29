@@ -8,6 +8,7 @@
 #   cargo +nightly fuzz run policy_at_rest_open
 #   cargo +nightly fuzz run comms_messages
 #   cargo +nightly fuzz run unlock_token_decode
+#   cargo +nightly fuzz run evtx_file
 [package]
 name = "palisade-proto-fuzz"
 version = "0.0.0"
@@ -71,6 +72,13 @@ bench = false
 [[bin]]
 name = "unlock_token_decode"
 path = "fuzz_targets/unlock_token_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "evtx_file"
+path = "fuzz_targets/evtx_file.rs"
 test = false
 doc = false
 bench = false

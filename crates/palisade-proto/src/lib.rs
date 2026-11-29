@@ -4,6 +4,7 @@
 #![warn(clippy::indexing_slicing)]
 
 pub mod comms;
+pub mod eventlog;
 pub mod events;
 pub mod mapping;
 pub mod pki;

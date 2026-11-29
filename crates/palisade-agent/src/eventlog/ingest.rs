@@ -297,9 +297,29 @@ mod tests {
         EventType, Host, HostId, Labels, Outcome, TenantId, Timestamp, Uuid7,
     };
 
-    use super::super::decode::tests::ci_xml;
     use super::*;
+    use crate::eventlog::os_ids::EVENT_NS;
     use crate::telemetry::tree::{CommandLine, ProcInfo};
+
+    /// A rendered code integrity record.
+    fn ci_xml(event_id: u32, activity: &str, data: &[(&str, &str)]) -> String {
+        let data: String = data
+            .iter()
+            .map(|(k, v)| format!("<Data Name=\"{k}\">{v}</Data>"))
+            .collect();
+        format!(
+            "<Event xmlns=\"{EVENT_NS}\"><System>\
+             <Provider Name=\"X-Windows-CodeIntegrity\" Guid=\"{{4ee76bd8-3cf4-44a0-a0ac-3937643e37a3}}\"/>\
+             <EventID>{event_id}</EventID><Version>5</Version>\
+             <TimeCreated SystemTime=\"2026-11-24T03:15:22.1234567Z\"/>\
+             <EventRecordID>42</EventRecordID>\
+             <Correlation ActivityID=\"{activity}\"/>\
+             <Execution ProcessID=\"4\" ThreadID=\"8\"/>\
+             <Channel>X-Windows-CodeIntegrity/Operational</Channel>\
+             <Security UserID=\"S-1-5-18\"/>\
+             </System><EventData>{data}</EventData></Event>"
+        )
+    }
 
     struct Envelopes(u64);
     impl EnvelopeSource for Envelopes {
@@ -550,7 +570,7 @@ mod tests {
         let ps = format!(
             "<Event xmlns=\"{}\"><System><EventID>16387</EventID>\
              <TimeCreated SystemTime=\"2026-11-24T03:15:22Z\"/></System></Event>",
-            super::super::os_ids::EVENT_NS
+            EVENT_NS
         );
         let sink = run(
             &mut ingest,
@@ -611,7 +631,7 @@ mod tests {
              <FullFilePathBuffer>C:\\t\\a.exe</FullFilePathBuffer>\
              <TargetUser>S-1-5-21-1-2-3-1001</TargetUser>\
              <TargetProcessId>77</TargetProcessId></RuleAndFileData></UserData></Event>",
-            super::super::os_ids::EVENT_NS
+            EVENT_NS
         );
         let sink = run(&mut ingest, None, &[(Source::RuleCollection, x, 0)]);
         assert_eq!(sink.0.len(), 1, "{:?}", ingest.stats());
