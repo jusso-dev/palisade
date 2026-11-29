@@ -1488,6 +1488,7 @@ dependencies = [
  "clap",
  "hyper-util",
  "if-addrs",
+ "palisade-core",
  "palisade-fileid",
  "palisade-policy",
  "palisade-proto",

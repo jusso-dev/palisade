@@ -23,6 +23,8 @@ base64 = { workspace = true }
 clap = { workspace = true }
 hyper-util = { workspace = true }
 if-addrs = { workspace = true }
+# Path normalisation for path rule drafts (#74).
+palisade-core = { workspace = true, features = ["std"] }
 # The SNTP codec for the clock health check (#224), the agent-server
 # messages and the CA issuance for enrolment (#223).
 palisade-proto = { workspace = true, features = ["issuance"] }

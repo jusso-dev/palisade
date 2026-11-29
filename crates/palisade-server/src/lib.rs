@@ -12,6 +12,7 @@ pub mod http;
 pub mod lookback;
 pub mod net;
 pub mod problem;
+pub mod recommend;
 pub mod redact;
 pub mod secret;
 pub mod server;
