@@ -313,7 +313,7 @@ pub fn kind_from_path(path: &str) -> (FileKind, Option<&'static str>) {
 /// Only the item's own file SHA-256 is the file's: an Authenticode digest
 /// covers part of the image, never the whole file, so an item known by it
 /// alone has no file SHA-256 and gets no hash rule.
-fn facts(it: &DiscoveryItem) -> FileFacts {
+pub(crate) fn facts(it: &DiscoveryItem) -> FileFacts {
     let mut f = match &it.identity {
         Some(id) => FileFacts::from_content(id),
         None => FileFacts::default(),
@@ -433,6 +433,7 @@ pub fn merge<'a>(
                 host: None,
                 user: it.user.clone(),
                 blocked: matches!(it.action, Action::Audited | Action::Blocked),
+                prevented: it.action == Action::Blocked,
             });
         }
         let p = prov.entry(sha).or_default();

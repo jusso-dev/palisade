@@ -168,6 +168,11 @@ impl Rec {
     pub fn map(&self) -> &serde_json::Map<String, Value> {
         &self.0
     }
+
+    /// A record from a JSON object.
+    pub fn from_map(m: serde_json::Map<String, Value>) -> Self {
+        Self(m)
+    }
 }
 
 /// Evidence builder.
@@ -206,6 +211,7 @@ impl Ev {
                 host: None,
                 user: Some(format!("S-1-5-21-1-{dev}")),
                 blocked: false,
+                prevented: false,
             });
         }
         self
@@ -222,6 +228,7 @@ impl Ev {
                 host: Some(host),
                 user: None,
                 blocked: false,
+                prevented: false,
             });
         }
         self
