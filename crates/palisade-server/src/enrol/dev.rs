@@ -302,6 +302,28 @@ impl DevServer {
         .routes()
     }
 
+    /// The development inbox routes (#79), over the development tenant,
+    /// group, devices, events and stored identities, with applications,
+    /// review items and the inbox in memory ([`crate::inbox::routes`]).
+    /// Like [`Self::dev_routes`], they have no authentication.
+    pub fn inbox_routes(&self) -> axum::Router {
+        let (Some(tenant), Ok(group)) = (dev_tenant(), DEV_GROUP.parse::<Uuid7>()) else {
+            return axum::Router::new();
+        };
+        crate::inbox::routes::DevInbox {
+            tenant,
+            group,
+            store: Arc::clone(&self.store),
+            events: Arc::clone(&self.events),
+            repo: Arc::clone(&self.repo),
+            applications: Arc::new(crate::apps::MemoryApplications::default()),
+            review: Arc::new(crate::recommend::review::store::MemoryReview::default()),
+            inbox: Arc::new(crate::inbox::store::MemoryInbox::default()),
+            clock: Arc::clone(&self.clock),
+        }
+        .routes()
+    }
+
     /// Signs `bundle` and publishes it for the development group.
     ///
     /// # Errors
