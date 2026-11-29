@@ -37,7 +37,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-347d2872.js";
+            window.path_to_searchindex_js = "searchindex-6f0bff6e.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-1a3b1b7a.js"></script>
@@ -8328,6 +8328,40 @@ the supported version, and combined ratings of 8 or more. <code>G018</code> bloc
 take effect only once an administrator accepts them; older versions are refused. A tenant's
 overlay (category, risk, business value, disabled) survives updates. There is no network
 fetching.</li>
+</ul>
+<h2 id="prevalence-metering-and-rule-hygiene"><a class="header" href="#prevalence-metering-and-rule-hygiene">Prevalence, metering and rule hygiene</a></h2>
+<p><code>palisade_server::analytics</code> (<a href="https://github.com/jusso-dev/palisade/issues/76">#76</a>) computes,
+from the evidence, the applications, the policy and agents' rule hit reports, with the time given
+by the caller:</p>
+<ul>
+<li><strong>Prevalence</strong> per file, trusted publisher, publisher and product, and application:
+<ul>
+<li>devices present;</li>
+<li>devices executed in the last 1, 7 and 30 days and ever;</li>
+<li>users and executions in the last 7 and 30 days;</li>
+<li>first and last seen;</li>
+<li>prevalence over the active devices (activity in the last 30 days), and rarity (<code>singleton</code>,
+or <code>rare</code> at 2 devices or fewer);</li>
+<li>for applications, devices per version.</li>
+</ul>
+</li>
+<li><strong>Propagation</strong>: unapproved or blocked files that reached at least 5 new devices, or 2% of
+active devices (whichever is fewer), within 24 hours, with the spread timeline. A file counts
+as unapproved when no policy is given.</li>
+<li><strong>Software meters</strong> by hash, publisher and product, application, or file name (optionally under
+a directory): executions by day, user and device, unique users and peak daily users, and CSV
+export with formula-safe quoting. Module loads are not executions.</li>
+<li><strong>Rule hygiene</strong>:
+<ul>
+<li>hits in the last 7, 30 and 90 days, devices hit and last hit, merged across hit reports
+(snapshots are skipped);</li>
+<li>flags: <code>unused</code> (no hit for 90 days; a rule with no report at all is unused), <code>stale</code> (past
+<code>review_by</code>), <code>over_broad</code> and <code>redundant</code> (from the policy assistant), and <code>risky_coverage</code>
+(allows a file the caller flags as risky).</li>
+<li>Hygiene <strong>only flags</strong>: retiring, deleting or extending is a person's bulk action through the
+policy lifecycle, recorded as one change.</li>
+</ul>
+</li>
 </ul>
 <h2 id="allowed-dependencies-5"><a class="header" href="#allowed-dependencies-5">Allowed dependencies</a></h2>
 <p><code>palisade-core</code>, <code>palisade-fileid</code>, <code>palisade-policy</code>, <code>palisade-proto</code>. The rules are enforced by

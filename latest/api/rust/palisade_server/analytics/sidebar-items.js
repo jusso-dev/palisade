@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["RARE_DEVICES"],"enum":["Flag","MeterTarget","Rarity"],"fn":["active_devices","hygiene","meter","prevalence","propagation","usage"],"struct":["DeviceHits","HygieneParams","HygieneReport","MeterReport","Prevalence","PrevalenceReport","Propagating","PropagationParams","RuleHygiene","RuleUsage","Windows"]};
