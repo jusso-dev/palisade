@@ -184,7 +184,9 @@ Signs policy bundles (#225).
 
 ### update-signing
 
-Signs release metadata. Held in the release pipeline, not on the server (#226).
+Signs release metadata: the update manifests (`palisade-update-v1` domain,
+[releasing.md](../releasing.md#update-manifest)). Held in the release pipeline as
+`PALISADE_UPDATE_SIGNING_KEY` in the `release-signing` environment, not on the server (#226).
 
 - **Containment:** stop releases. Rotate the key under the update metadata's own root (#226) and
   update the update-root pointer in the next trust set.

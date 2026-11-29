@@ -7,6 +7,7 @@ use clap::{Parser, Subcommand};
 
 mod fileid;
 mod output;
+mod update;
 
 /// Palisade command-line tool.
 #[derive(Debug, Parser)]
@@ -25,11 +26,17 @@ enum Command {
         #[command(subcommand)]
         command: fileid::Command,
     },
+    /// Sign and verify the signed update manifest of a release.
+    Update {
+        #[command(subcommand)]
+        command: update::Command,
+    },
 }
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
     match cli.command {
         Command::Fileid { command } => fileid::run(command),
+        Command::Update { command } => update::run(command),
     }
 }

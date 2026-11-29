@@ -35,8 +35,8 @@ fuzz_target!(|data: &[u8]| {
             assert_eq!(&opened, root());
         }
         let _ = UpdateRoot::open(rest, None);
-    } else if let Ok(signed) = serde_json::from_slice::<SignedManifest>(rest) {
+    } else if let Ok(signed) = SignedManifest::decode(rest) {
         let now = Timestamp::from_unix_micros(1_800_000_000_000_000).unwrap();
-        assert!(signed.verify(root(), now, SkewTolerance::DEFAULT).is_err());
+        assert!(signed.verify(root(), now, SkewTolerance::DEFAULT, None).is_err());
     }
 });

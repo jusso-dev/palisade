@@ -801,6 +801,27 @@ mod workflow_tests {
         assert!(text(&w["jobs"]["dry-run"]).contains("cargo xtask release provenance"));
     }
 
+    /// The update manifests are signed in the secret-holding job, before
+    /// SHA256SUMS is written, with the key only from the environment, and
+    /// checked again by `verify`.
+    #[test]
+    fn the_update_manifests_are_signed_and_verified() {
+        let w = workflow();
+        let sign = text(&w["jobs"]["sign"]);
+        let at = |needle: &str| sign.find(needle).unwrap_or_else(|| panic!("{needle}"));
+        assert!(at("update sign target/final") < at("release checksums target/final"));
+        assert!(sign.contains("secrets.PALISADE_UPDATE_SIGNING_KEY"));
+        assert!(sign.contains("update-signing.pem"));
+        assert!(sign.contains("palisade-*-update.json"));
+        assert_eq!(
+            w["jobs"]["sign"]["environment"].as_str(),
+            Some("release-signing")
+        );
+        let verify = text(&w["jobs"]["verify"]);
+        assert!(verify.contains("update verify") && verify.contains("--require-all"));
+        assert!(!verify.contains("secrets."));
+    }
+
     /// The tag check refuses to go on without signing configured, and
     /// verifies the tag signature against committed keys.
     #[test]

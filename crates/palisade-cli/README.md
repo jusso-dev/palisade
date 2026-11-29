@@ -3,7 +3,8 @@
 The `pal` command-line tool for policy-as-code and administration.
 
 **Status:** early. `pal fileid` (alias `pal file`) inspects file identities
-([#55](https://github.com/jusso-dev/palisade/issues/55)). The policy-as-code
+([#55](https://github.com/jusso-dev/palisade/issues/55)), and `pal update` signs and checks update
+manifests ([#226](https://github.com/jusso-dev/palisade/issues/226)). The policy-as-code
 and administration commands are tracked in
 [#15](https://github.com/jusso-dev/palisade/issues/15).
 
@@ -16,7 +17,22 @@ pal fileid hash    <path> --alg sha256,authenticode-sha256,page-sha256,... [--js
 pal fileid certs   <path|dir|catalog> [--which all|leaf|root | --leaf | --root] --out <dir> [--pem]
 pal fileid compare <a> <b> [--json] [--anchor <cert>]...
 pal fileid explain <path> [--json] [--anchor <cert>]...
+pal update keygen  --private <file> --public <file.pem>
+pal update sign    <dir> --version <v> --manifest-version <n> [--expires-days 7]
+                         [--channel stable|lts|preview] [--min-from-version <v>]
+                         [--requires-reboot] [--release-notes-url <https url>]
+pal update verify  <manifest.json>... --key <update-signing.pem>... [--threshold N] [--require-all]
 ```
+
+`pal update` writes, signs and checks the signed update manifests of a release, one per
+architecture (`palisade-<version>-<x64|arm64>-update.json`), in the
+`palisade_proto::update::SignedManifest` format the agent's self-update reads
+([#226](https://github.com/jusso-dev/palisade/issues/226),
+[#66](https://github.com/jusso-dev/palisade/issues/66); `docs/releasing.md#update-manifest`).
+`sign` reads the key only from the `PALISADE_UPDATE_SIGNING_KEY` environment variable (base64
+PKCS#8, P-384), never from a file or the command line. `verify` treats the `--key` files as the
+update root (`--threshold` of them must sign) and exits non-zero on a bad or missing signature,
+an expired manifest, or a package whose length, SHA-256 or SHA-512 differs.
 
 - `inspect` prints the full `palisade_fileid::identity::FileIdentity`
   record (schema `fileid.v1`): one line per attribute by default, pretty
