@@ -36,7 +36,7 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-db2840ab.js";
+            window.path_to_searchindex_js = "../searchindex-347d2872.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-1a3b1b7a.js"></script>
@@ -434,7 +434,7 @@ against the OS's own answers for 500+ OS files on the runner it runs on (Windows
 binaries and program files. Each category's quota is spread evenly over its folder, in name
 order; categories the image lacks are made up from System32 DLLs.</li>
 <li><strong>palisade-fileid</strong>: one <code>pal fileid inspect --paths-from &lt;list&gt; --tiers t0,t1,t2,t3,t5</code> run,
-with the machine's trusted roots as <code>--anchor</code>s and <code>System32\CatRoot</code> as <code>--catroot</code>. If pal
+with the machine's trusted roots exported to a folder for <code>--anchor-dir</code> and <code>System32\CatRoot</code> as <code>--catroot</code>. If pal
 rejects some OS catalogs (it refuses a store it cannot fully verify), the run finds and reports
 them and leaves them out.</li>
 <li><strong>The OS</strong> (<code>xtask/src/os_corpus/os-reference.ps1</code>): <code>Get-FileHash</code> (SHA-256, SHA-1),
@@ -456,6 +456,24 @@ catalog lookup); a version string the OS read from the <code>.mui</code> satelli
 more-permissive answer, any mismatch of a hash, version quad or installer code, fewer than 500
 compared files, or osquery returning nothing with <code>--require-osquery</code>. Mismatches of free-text
 version strings and signer names are reported, not failed.</p>
+<p>Two OS answers are not the file's own, and are counted apart rather than as mismatches:</p>
+<ul>
+<li><strong>osquery's <code>file.file_version</code> on OS files.</strong> osquery reads <code>VS_FIXEDFILEINFO</code> with
+<code>GetFileVersionInfoW</code>, and its manifest declares no <code>supportedOS</code> compatibility, so Windows shows
+it the version a manifest-less process sees: <code>6.2.&lt;build&gt;.&lt;revision&gt;</code> for an OS file that is
+<code>10.0.&lt;build&gt;.&lt;revision&gt;</code>. <code>FileVersionInfo</code> reads the real quad, and is gated as before. A
+<code>6.2</code> from osquery with the same build and revision as palisade-fileid's later version counts
+as <code>os_compat_version</code>; any other difference still fails.</li>
+<li><strong>A signer the OS takes from a catalog palisade-fileid did not match.</strong> For a file listed in a
+catalog, <code>Get-AuthenticodeSignature</code> and osquery name the catalog's signer even when the file
+also carries an embedded signature. palisade-fileid does not yet match scripts against catalogs
+(#51), so for a signed script listed in a catalog it names the embedded signer instead; that
+counts as palisade-fileid unknown, not a signer mismatch.</li>
+</ul>
+<p>The version resource palisade-fileid reads is the one the loader picks on an English (United
+States) system: language-neutral, then English (United States), then English, then the first
+language. The user's UI languages come before English for the OS, so the machine's language does
+not change palisade-fileid's choice.</p>
 <p>The report goes to the job log and summary (no artefact upload is allowed), and <code>summary.json</code>
 to <code>--out</code>. The committed <code>testdata/os-corpus/windows-&lt;arch&gt;.json</code> is a run's summary, counts per
 field only, for regression tracking: each run prints how its counts moved, and <code>--update</code> rewrites

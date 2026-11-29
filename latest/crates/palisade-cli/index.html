@@ -36,7 +36,7 @@
             const path_to_root = "../../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../../searchindex-db2840ab.js";
+            window.path_to_searchindex_js = "../../searchindex-347d2872.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../../toc-1a3b1b7a.js"></script>
@@ -195,7 +195,7 @@ and administration commands are tracked in
 <h2 id="commands"><a class="header" href="#commands">Commands</a></h2>
 <pre><code class="language-text">pal fileid inspect &lt;path|dir&gt; | --paths-from &lt;list&gt;
                               [--tiers all|t0..t5] [--json|--yaml|--table] [--recursive]
-                              [--anchor &lt;cert&gt;]... [--well-known-root ID=HASH]... [--catroot &lt;dir&gt;]
+                              [--anchor &lt;cert&gt;]... [--anchor-dir &lt;dir&gt;]... [--well-known-root ID=HASH]... [--catroot &lt;dir&gt;]
 pal fileid hash    &lt;path&gt; --alg sha256,authenticode-sha256,page-sha256,... [--json]
 pal fileid certs   &lt;path|dir|catalog&gt; [--which all|leaf|root | --leaf | --root] --out &lt;dir&gt; [--pem]
 pal fileid compare &lt;a&gt; &lt;b&gt; [--json] [--anchor &lt;cert&gt;]...
@@ -228,7 +228,8 @@ version information, <code>t2</code> hashes, <code>t3</code> signatures, chains 
 <li>Trust comes only from the command line. With no <code>--anchor</code>, signatures
 are checked but no signer is trusted. <code>--anchor</code> adds a trust anchor
 certificate (DER or PEM) for code signers, catalog signers and
-timestamping authorities. <code>--well-known-root</code> names an OS root by its
+timestamping authorities; <code>--anchor-dir</code> adds every certificate file in
+a folder. <code>--well-known-root</code> names an OS root by its
 TBS hash; protected binaries such as interpreters are expected to chain
 to one. <code>--catroot</code> loads every <code>*.cat</code> under a directory (such as the OS
 catalog root) and looks files up in it. Revocation is not fetched

@@ -4,13 +4,13 @@
     &amp;self,
     view: &amp;<a class="struct" href="struct.PolicyView.html" title="struct palisade_agent::learning::PolicyView">PolicyView</a>&lt;'_&gt;,
     image: &amp;<a class="primitive" href="https://doc.rust-lang.org/1.100.0/std/primitive.str.html">str</a>,
-    variables: &amp;PathVariables,
+    variables: &amp;<a class="struct" href="../../palisade_policy/facts/struct.PathVariables.html" title="struct palisade_policy::facts::PathVariables">PathVariables</a>,
 )</h4></section></summary><div class="docblock"><p>A process started: it may fire a trigger.</p>
 </div></details><details class="toggle method-toggle" open><summary><section id="method.path_written" class="method"><a class="src rightside" href="../../src/palisade_agent/learning.rs.html#237-248">Source</a><h4 class="code-header">pub fn <a href="#method.path_written" class="fn">path_written</a>(
     &amp;self,
     view: &amp;<a class="struct" href="struct.PolicyView.html" title="struct palisade_agent::learning::PolicyView">PolicyView</a>&lt;'_&gt;,
     path: &amp;<a class="primitive" href="https://doc.rust-lang.org/1.100.0/std/primitive.str.html">str</a>,
-    variables: &amp;PathVariables,
+    variables: &amp;<a class="struct" href="../../palisade_policy/facts/struct.PathVariables.html" title="struct palisade_policy::facts::PathVariables">PathVariables</a>,
 )</h4></section></summary><div class="docblock"><p>A file was written: it may fire a trigger.</p>
 </div></details><details class="toggle method-toggle" open><summary><section id="method.observe" class="method"><a class="src rightside" href="../../src/palisade_agent/learning.rs.html#251-335">Source</a><h4 class="code-header">pub fn <a href="#method.observe" class="fn">observe</a>(&amp;self, view: &amp;<a class="struct" href="struct.PolicyView.html" title="struct palisade_agent::learning::PolicyView">PolicyView</a>&lt;'_&gt;, o: &amp;<a class="struct" href="struct.Observation.html" title="struct palisade_agent::learning::Observation">Observation</a>) -&gt; <a class="enum" href="enum.Observed.html" title="enum palisade_agent::learning::Observed">Observed</a></h4></section></summary><div class="docblock"><p>Records one execution or image load (see the module docs).</p>
 </div></details><details class="toggle method-toggle" open><summary><section id="method.learned" class="method"><a class="src rightside" href="../../src/palisade_agent/learning.rs.html#340-342">Source</a><h4 class="code-header">pub fn <a href="#method.learned" class="fn">learned</a>(&amp;self, image: &amp;<a class="primitive" href="https://doc.rust-lang.org/1.100.0/std/primitive.str.html">str</a>) -&gt; <a class="primitive" href="https://doc.rust-lang.org/1.100.0/std/primitive.bool.html">bool</a></h4></section></summary><div class="docblock"><p>Whether <code>image</code> (a process) was learned in the current window, so
