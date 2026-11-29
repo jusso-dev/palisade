@@ -317,6 +317,12 @@ pub struct IdentityUpload {
     /// What this device saw.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub observation: Option<Observation>,
+    /// Recomputed because the server asked ([`Command::RequestIdentity`]
+    /// with `recompute`): it replaces a stored record from the same library
+    /// version, never one from a newer library. The server honours it only
+    /// for a recomputation it asked this device for.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub refresh: bool,
 }
 
 /// `POST /v1/repo/identities`.
@@ -616,6 +622,7 @@ mod tests {
                     path: Some(Text::new("C:\\x.exe").unwrap()),
                     ..Observation::default()
                 }),
+                refresh: true,
             }])
             .unwrap(),
         };
@@ -623,6 +630,15 @@ mod tests {
         assert_eq!(
             serde_json::from_str::<UploadIdentities>(&text).unwrap(),
             upload
+        );
+        // An ordinary upload leaves the marker out, and reads back without it.
+        let mut plain = upload.identities.as_slice()[0].clone();
+        plain.refresh = false;
+        let text = serde_json::to_string(&plain).unwrap();
+        assert!(!text.contains("refresh"));
+        assert_eq!(
+            serde_json::from_str::<IdentityUpload>(&text).unwrap(),
+            plain
         );
 
         let commands = vec![

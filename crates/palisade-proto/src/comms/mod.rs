@@ -376,6 +376,12 @@ pub struct CheckIn {
     /// so, as for events, the server is upgraded before the agents.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mode: Option<ModeReport>,
+    /// How many more [`repo::Command::RequestIdentity`] commands the agent
+    /// can hold now. The server sends no more than this and keeps the rest
+    /// queued, so a request it has taken off its queue is never dropped by
+    /// a full agent. `None` sets no limit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity_room: Option<u32>,
 }
 
 /// The enforcement mode a device reports at check-in (#69), so device

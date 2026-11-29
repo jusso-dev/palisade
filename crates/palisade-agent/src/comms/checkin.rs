@@ -133,6 +133,7 @@ impl CheckInContext {
             health: HealthSummary::Healthy,
             ips: BoundedVec::default(),
             mode: self.mode.as_ref().and_then(|m| m.report()),
+            identity_room: self.repo.as_ref().map(RepoSync::identity_room),
         })
     }
 

@@ -170,6 +170,7 @@ fn check_in_body() -> Vec<u8> {
         health: HealthSummary::Healthy,
         ips: BoundedVec::default(),
         mode: None,
+        identity_room: None,
     })
     .unwrap()
 }
@@ -417,6 +418,7 @@ async fn identities_negotiate_once_and_requested_files_are_verified() {
                 }))
                 .unwrap(),
                 observation: None,
+                refresh: false,
             }])
             .unwrap(),
         })

@@ -28,7 +28,7 @@
 //! `file_request`, `file_blob`, tenant-scoped with row-level security) are
 //! #127's.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use axum::body::Bytes;
@@ -83,7 +83,12 @@ pub trait FileRepository: Send + Sync + std::fmt::Debug {
     fn lacking(&self, tenant: TenantId, hashes: &[Sha256Hex], lib: &LibVersion) -> Vec<Sha256Hex>;
 
     /// Stores an identity that has been checked to name `upload.sha256`,
-    /// made by library `lib`, with the device's observation.
+    /// made by library `lib`, with the device's observation. A stored
+    /// record from the same library version or a newer one is kept, except
+    /// that an upload marked [`IdentityUpload::refresh`] replaces one from
+    /// the same version when this repository asked `device` to recompute
+    /// that hash (a [`Command::RequestIdentity`] with `recompute`, taken
+    /// by [`Self::take_commands`]).
     fn put_identity(
         &self,
         tenant: TenantId,
@@ -108,16 +113,19 @@ pub trait FileRepository: Send + Sync + std::fmt::Debug {
     /// chunks for it are accepted from then on.
     fn queue_command(&self, tenant: TenantId, device: HostId, command: Command);
 
-    /// Takes queued commands for `device`, oldest first: at most `max`, and
-    /// no more than fit in `budget` bytes of JSON. A command that would not
-    /// fit stays queued for the next reply; one that could never fit is
-    /// dropped and logged.
+    /// Takes queued commands for `device`, oldest first: at most `max`, no
+    /// more than fit in `budget` bytes of JSON, and no more than
+    /// `identity_room` identity requests (the agent's
+    /// [`CheckIn::identity_room`](palisade_proto::comms::CheckIn::identity_room)).
+    /// A command that would not fit stays queued for the next reply; one
+    /// that could never fit is dropped and logged.
     fn take_commands(
         &self,
         tenant: TenantId,
         device: HostId,
         max: usize,
         budget: usize,
+        identity_room: usize,
     ) -> Vec<Command>;
 
     /// Takes one chunk of an open request. Returns where the upload stands.
@@ -163,6 +171,9 @@ struct RepoState {
     /// gets the same answer: (device, the final reply).
     receipts: BTreeMap<(TenantId, palisade_proto::events::Uuid7), (HostId, ChunkReply)>,
     files: BTreeMap<(TenantId, Sha256Hex), Arc<[u8]>>,
+    /// Recomputations sent to a device and not yet answered, so its
+    /// refreshed record may replace one from the same library version.
+    refreshes: BTreeSet<(TenantId, HostId, Sha256Hex)>,
 }
 
 /// The most completion receipts kept; past it the oldest go.
@@ -230,7 +241,17 @@ impl FileRepository for MemoryRepository {
                 .insert((tenant, device, upload.sha256), o.clone());
         }
         let key = (tenant, upload.sha256);
+        // Only a recomputation this repository asked the device for.
+        let refresh = upload.refresh && s.refreshes.remove(&(tenant, device, upload.sha256));
         match s.identities.get_mut(&key) {
+            Some(existing)
+                if refresh
+                    && existing.lib_version.cmp_numbers(&lib) == std::cmp::Ordering::Equal =>
+            {
+                existing.content = upload.content.clone();
+                existing.lib_version = lib;
+                Stored::New
+            }
             Some(existing)
                 if existing.lib_version.cmp_numbers(&lib) != std::cmp::Ordering::Less =>
             {
@@ -303,6 +324,7 @@ impl FileRepository for MemoryRepository {
         device: HostId,
         max: usize,
         budget: usize,
+        identity_room: usize,
     ) -> Vec<Command> {
         let mut s = self.lock();
         let Some(queue) = s.commands.get_mut(&(tenant, device)) else {
@@ -311,13 +333,22 @@ impl FileRepository for MemoryRepository {
         let mut out = Vec::new();
         let mut never_fit = Vec::new();
         let mut used = 0usize;
+        let mut room = identity_room;
+        let mut i = 0usize;
         while out.len() < max {
-            let Some(next) = queue.front() else { break };
+            let Some(next) = queue.get(i) else { break };
+            let identity = matches!(next, Command::RequestIdentity { .. });
+            if identity && room == 0 {
+                // The agent has no room for it: it stays queued, and the
+                // commands behind it still go.
+                i = i.saturating_add(1);
+                continue;
+            }
             // The comma between array members counts too.
             let len = serde_json::to_vec(next).map_or(usize::MAX, |v| v.len().saturating_add(1));
             if len > budget {
                 tracing::error!(command = %next.id(), "a queued command can never fit a check-in reply; dropped");
-                if let Some(c) = queue.pop_front() {
+                if let Some(c) = queue.remove(i) {
                     never_fit.push(c);
                 }
                 continue;
@@ -326,12 +357,28 @@ impl FileRepository for MemoryRepository {
                 break;
             }
             used = used.saturating_add(len);
-            if let Some(c) = queue.pop_front() {
+            if identity {
+                room = room.saturating_sub(1);
+            }
+            if let Some(c) = queue.remove(i) {
                 out.push(c);
             }
         }
         for c in &never_fit {
             s.drop_command(tenant, c);
+        }
+        for c in &out {
+            if let Command::RequestIdentity {
+                sha256,
+                recompute: true,
+                ..
+            } = c
+            {
+                if s.refreshes.len() >= MAX_RECEIPTS {
+                    s.refreshes.pop_first();
+                }
+                s.refreshes.insert((tenant, device, *sha256));
+            }
         }
         out
     }
@@ -665,6 +712,7 @@ mod tests {
                 path: Some(Text::new("C:\\a.exe").unwrap()),
                 ..Observation::default()
             }),
+            refresh: false,
         }
     }
 
@@ -761,14 +809,14 @@ mod tests {
             Err(ChunkError::UnknownRequest)
         );
         repo.queue_command(tenant(), device(1), Command::UploadFile(request(sha, 100)));
-        let taken = repo.take_commands(tenant(), device(1), 16, COMMAND_BUDGET);
+        let taken = repo.take_commands(tenant(), device(1), 16, COMMAND_BUDGET, 16);
         assert_eq!(taken.len(), 1);
         assert!(
-            repo.take_commands(tenant(), device(1), 16, COMMAND_BUDGET)
+            repo.take_commands(tenant(), device(1), 16, COMMAND_BUDGET, 16)
                 .is_empty()
         );
         assert!(
-            repo.take_commands(tenant(), device(9), 16, COMMAND_BUDGET)
+            repo.take_commands(tenant(), device(9), 16, COMMAND_BUDGET, 16)
                 .is_empty()
         );
         // Another device may not answer it.
@@ -855,7 +903,7 @@ mod tests {
         }
         let mut n = 0;
         loop {
-            let got = repo.take_commands(tenant(), device(1), 16, COMMAND_BUDGET);
+            let got = repo.take_commands(tenant(), device(1), 16, COMMAND_BUDGET, 16);
             if got.is_empty() {
                 break;
             }
@@ -876,7 +924,11 @@ mod tests {
         let mut big = request(sha, 10);
         big.id = id(8);
         fresh.queue_command(tenant(), device(2), Command::UploadFile(big));
-        assert!(fresh.take_commands(tenant(), device(2), 16, 8).is_empty());
+        assert!(
+            fresh
+                .take_commands(tenant(), device(2), 16, 8, 16)
+                .is_empty()
+        );
         assert!(fresh.lock().uploads.is_empty());
 
         // The byte budget: two fit, the third waits, and one too big for
@@ -889,16 +941,134 @@ mod tests {
             .len()
             + 1;
         assert_eq!(
-            repo.take_commands(tenant(), device(1), 16, 2 * one).len(),
+            repo.take_commands(tenant(), device(1), 16, 2 * one, 16)
+                .len(),
             2
         );
         assert_eq!(
-            repo.take_commands(tenant(), device(1), 16, one - 1).len(),
+            repo.take_commands(tenant(), device(1), 16, one - 1, 16)
+                .len(),
             0
         );
         assert_eq!(
-            repo.take_commands(tenant(), device(1), 16, 2 * one).len(),
+            repo.take_commands(tenant(), device(1), 16, 2 * one, 16)
+                .len(),
             0
+        );
+    }
+
+    fn refreshed(sha: Sha256Hex, trust: &str) -> IdentityUpload {
+        let mut u = upload(sha, "0.1.0");
+        let mut record = serde_json::Value::Object(u.content.as_map().clone());
+        record["trust"] = json!(trust);
+        u.content = IdentityContent::from_record(record).unwrap();
+        u.trigger = Trigger::ServerRequest;
+        u.refresh = true;
+        u
+    }
+
+    #[test]
+    fn a_requested_recomputation_replaces_the_record_at_the_same_library() {
+        let repo = MemoryRepository::default();
+        let a = repo::content_sha256(b"a");
+        let put = |device: HostId, u: &IdentityUpload, v: &str| {
+            repo.put_identity(tenant(), device, u, lib(v), now())
+        };
+        let trust = |repo: &MemoryRepository| {
+            repo.identity(tenant(), &a)
+                .unwrap()
+                .content
+                .as_map()
+                .get("trust")
+                .cloned()
+        };
+        assert_eq!(put(device(1), &upload(a, "0.1.0"), "0.1.0"), Stored::New);
+        // Unasked, a refresh marker changes nothing.
+        assert_eq!(
+            put(device(1), &refreshed(a, "old"), "0.1.0"),
+            Stored::AlreadyKnown
+        );
+        assert_eq!(trust(&repo), None);
+        // Asked of device 1: only device 1's answer replaces it, and once.
+        repo.queue_command(
+            tenant(),
+            device(1),
+            Command::RequestIdentity {
+                id: id(3),
+                sha256: a,
+                recompute: true,
+            },
+        );
+        assert_eq!(
+            repo.take_commands(tenant(), device(1), 16, COMMAND_BUDGET, 16)
+                .len(),
+            1
+        );
+        assert_eq!(
+            put(device(2), &refreshed(a, "other"), "0.1.0"),
+            Stored::AlreadyKnown
+        );
+        assert_eq!(
+            put(device(1), &upload(a, "0.1.0"), "0.1.0"),
+            Stored::AlreadyKnown
+        );
+        assert_eq!(put(device(1), &refreshed(a, "new"), "0.1.0"), Stored::New);
+        assert_eq!(trust(&repo), Some(json!("new")));
+        assert_eq!(
+            put(device(1), &refreshed(a, "again"), "0.1.0"),
+            Stored::AlreadyKnown
+        );
+        assert_eq!(trust(&repo), Some(json!("new")));
+        // A refresh never replaces a record from a newer library.
+        let b = repo::content_sha256(b"b");
+        assert_eq!(put(device(1), &upload(b, "0.2.0"), "0.2.0"), Stored::New);
+        repo.queue_command(
+            tenant(),
+            device(1),
+            Command::RequestIdentity {
+                id: id(4),
+                sha256: b,
+                recompute: true,
+            },
+        );
+        repo.take_commands(tenant(), device(1), 16, COMMAND_BUDGET, 16);
+        assert_eq!(
+            put(device(1), &refreshed(b, "stale"), "0.1.0"),
+            Stored::AlreadyKnown
+        );
+        assert_eq!(
+            repo.identity(tenant(), &b).unwrap().lib_version,
+            lib("0.2.0")
+        );
+    }
+
+    #[test]
+    fn identity_requests_wait_for_room_on_the_agent() {
+        let repo = MemoryRepository::default();
+        let ask = |n: u8| Command::RequestIdentity {
+            id: id(n),
+            sha256: repo::content_sha256(&[n]),
+            recompute: false,
+        };
+        repo.queue_command(tenant(), device(1), ask(1));
+        repo.queue_command(tenant(), device(1), ask(2));
+        repo.queue_command(tenant(), device(1), Command::ResetUploaded { id: id(3) });
+        // No room: the requests stay queued, the command behind them goes.
+        assert_eq!(
+            repo.take_commands(tenant(), device(1), 16, COMMAND_BUDGET, 0),
+            vec![Command::ResetUploaded { id: id(3) }]
+        );
+        assert_eq!(
+            repo.take_commands(tenant(), device(1), 16, COMMAND_BUDGET, 1),
+            vec![ask(1)]
+        );
+        assert_eq!(
+            repo.take_commands(tenant(), device(1), 16, COMMAND_BUDGET, 1),
+            vec![ask(2)]
+        );
+        assert!(
+            repo.take_commands(tenant(), device(1), 16, COMMAND_BUDGET, 16)
+                .is_empty()
         );
     }
 }

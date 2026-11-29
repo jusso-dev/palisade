@@ -54,6 +54,8 @@ struct FakeServer {
     fail_have: Cell<bool>,
     claim_lacking: RefCell<Vec<Sha256Hex>>,
     stall: Cell<bool>,
+    /// Hashes uploaded with the refresh marker.
+    refreshed: RefCell<BTreeSet<Sha256Hex>>,
 }
 
 impl RepoTransport for FakeServer {
@@ -79,6 +81,9 @@ impl RepoTransport for FakeServer {
         let mut rejected = Vec::new();
         let mut stored = 0;
         for i in request.identities.iter() {
+            if i.refresh {
+                self.refreshed.borrow_mut().insert(i.sha256);
+            }
             // The shared record never carries the path.
             assert!(!i.content.as_map().contains_key("path"));
             if self.reject.borrow().contains(&i.sha256) {
@@ -141,8 +146,11 @@ struct Files {
     /// Paths that resolve somewhere else once opened (a link or junction).
     aliases: BTreeMap<String, String>,
     fail_open: bool,
-    /// Bytes the path holds after it is opened (swapped under the agent).
+    /// Bytes the path holds when it is opened (swapped before the open).
     swapped: Option<Vec<u8>>,
+    /// An in-place write to the opened file, at an offset, once the reader
+    /// has read to its end (after the hash pass).
+    written_after_end: Option<(usize, Vec<u8>)>,
 }
 
 /// An opened in-memory file: a snapshot taken at open, as a real handle
@@ -151,6 +159,7 @@ struct Mem {
     data: Vec<u8>,
     resolved: Option<String>,
     fail: bool,
+    written_after_end: Option<(usize, Vec<u8>)>,
 }
 
 impl OpenedFile for Mem {
@@ -165,6 +174,13 @@ impl OpenedFile for Mem {
             return Err(std::io::ErrorKind::PermissionDenied.into());
         }
         let start = usize::try_from(offset).unwrap().min(self.data.len());
+        if start == self.data.len()
+            && let Some((at, bytes)) = self.written_after_end.take()
+        {
+            // Same size, other bytes: a write through a shared handle.
+            self.data[at..at + bytes.len()].copy_from_slice(&bytes);
+            return Ok(0);
+        }
         let n = buf.len().min(self.data.len() - start);
         buf[..n].copy_from_slice(&self.data[start..start + n]);
         Ok(n)
@@ -211,6 +227,7 @@ impl FileAccess for Files {
                     .unwrap_or_else(|| path.to_owned()),
             ),
             fail: self.fail_reads,
+            written_after_end: self.written_after_end.clone(),
         }))
     }
 
@@ -860,7 +877,7 @@ fn a_path_that_resolves_into_an_excluded_location_is_refused() {
 }
 
 #[test]
-fn bytes_swapped_after_the_open_are_never_sent() {
+fn bytes_swapped_before_the_open_are_never_sent() {
     // The path is swapped before the open: the handle reads the new bytes,
     // the hash differs, and nothing is sent.
     let exe = b"MZ approved".to_vec();
@@ -873,6 +890,38 @@ fn bytes_swapped_after_the_open_are_never_sent() {
     assert_eq!(out, FileOutcome::Refused(RefusalReason::HashMismatch));
     assert_eq!(server.chunks.get(), 0);
     assert!(server.bytes.borrow().is_empty());
+}
+
+#[test]
+fn bytes_written_to_the_open_file_after_hashing_are_never_sent() {
+    // The opened file is rewritten in place, at the same size, after the
+    // hash pass read it: the write is caught and nothing of it is sent.
+    let exe = b"MZ approved".to_vec();
+    let s = repo::content_sha256(&exe);
+    let mut files = Files::with(r"C:\Tools\a.exe", &exe);
+    files.written_after_end = Some((3, b"secret!!".to_vec()));
+    let server = FakeServer::default();
+    let mut sync = RepoSync::new(Outbox::new(lib()), FileUploadPolicy::default(), files);
+    let out = block_on(sync.upload_file(&request(s, None, 100), &server, Instant::now()));
+    assert_eq!(out, FileOutcome::Refused(RefusalReason::HashMismatch));
+    assert!(server.bytes.borrow().is_empty());
+
+    // A larger file, written in its second chunk after hashing: only the
+    // first chunk, as hashed, reaches the server.
+    let mut body = b"MZ".to_vec();
+    body.extend((0..3 * 1024 * 1024u32).map(|i| (i % 251) as u8));
+    let s = repo::content_sha256(&body);
+    let mut files = Files::with(r"C:\Tools\big.exe", &body);
+    files.written_after_end = Some((repo::CHUNK_LEN + 10, b"secret".to_vec()));
+    let server = FakeServer::default();
+    let mut sync = RepoSync::new(Outbox::new(lib()), FileUploadPolicy::default(), files);
+    let out = block_on(sync.upload_file(
+        &request(s, None, repo::DEFAULT_MAX_FILE),
+        &server,
+        Instant::now(),
+    ));
+    assert_eq!(out, FileOutcome::Refused(RefusalReason::HashMismatch));
+    assert_eq!(*server.bytes.borrow(), body[..repo::CHUNK_LEN]);
 }
 
 /// A transport whose refusal endpoint fails a set number of times.
@@ -992,6 +1041,73 @@ fn a_full_outbox_defers_server_requests_to_the_next_round() {
     assert!(sync.deferred().is_empty());
     block_on(sync.sync(&server, false)).unwrap();
     assert!(server.held.borrow().contains(&sa));
+}
+
+#[test]
+fn a_full_deferred_list_leaves_no_room_so_the_server_keeps_requests() {
+    let mut files = Files::default();
+    let mut asks = Vec::new();
+    for n in 0..=MAX_DEFERRED {
+        let body = format!("MZ {n}").into_bytes();
+        let h = repo::content_sha256(&body);
+        files.by_path.insert(format!(r"C:\T\{n}.exe"), body);
+        asks.push(Command::RequestIdentity {
+            id: Uuid7::from_str("019a0000-0000-7000-8000-000000000003").unwrap(),
+            sha256: h,
+            recompute: false,
+        });
+    }
+    let mut sync = RepoSync::new(
+        Outbox::new(lib()).with_max_pending(1),
+        FileUploadPolicy::default(),
+        files,
+    );
+    sync.outbox
+        .offer(sha(9), pending(sha(9), Trigger::ServerRequest));
+    let server = FakeServer::default();
+    assert_eq!(sync.identity_room() as usize, MAX_DEFERRED);
+    block_on(sync.handle(&asks[..MAX_DEFERRED - 1], &server, Instant::now()));
+    assert_eq!(sync.identity_room(), 1);
+    block_on(sync.handle(
+        &asks[MAX_DEFERRED - 1..MAX_DEFERRED],
+        &server,
+        Instant::now(),
+    ));
+    // Full: the check-in asks for no more, so the server keeps the rest
+    // queued rather than sending what this agent would have to drop.
+    assert_eq!(sync.deferred().len(), MAX_DEFERRED);
+    assert_eq!(sync.identity_room(), 0);
+    // Every request taken so far is kept, none evicted.
+    let kept: BTreeSet<_> = sync.deferred().iter().map(|(h, _)| *h).collect();
+    let Command::RequestIdentity { sha256: first, .. } = &asks[0] else {
+        unreachable!()
+    };
+    assert!(kept.contains(first));
+    assert!(sync.outbox.knows(&sha(9)));
+    // Room comes back as the outbox drains.
+    block_on(sync.sync(&server, false)).unwrap();
+    block_on(sync.handle(&[], &server, Instant::now()));
+    assert_eq!(sync.identity_room(), 1);
+}
+
+#[test]
+fn a_requested_recomputation_is_uploaded_as_a_refresh() {
+    let a = b"MZ a".to_vec();
+    let b = b"MZ b".to_vec();
+    let (sa, sb) = (repo::content_sha256(&a), repo::content_sha256(&b));
+    let mut files = Files::with(r"C:\T\a.exe", &a);
+    files.by_path.insert(r"C:\T\b.exe".into(), b);
+    let mut sync = RepoSync::new(Outbox::new(lib()), FileUploadPolicy::default(), files);
+    let ask = |sha256, recompute| Command::RequestIdentity {
+        id: Uuid7::from_str("019a0000-0000-7000-8000-000000000003").unwrap(),
+        sha256,
+        recompute,
+    };
+    let server = FakeServer::default();
+    block_on(sync.handle(&[ask(sa, true), ask(sb, false)], &server, Instant::now()));
+    block_on(sync.sync(&server, false)).unwrap();
+    assert!(server.held.borrow().contains(&sb));
+    assert_eq!(*server.refreshed.borrow(), BTreeSet::from([sa]));
 }
 
 #[test]

@@ -450,6 +450,9 @@ async fn check_in(
         device.device,
         comms::repo::MAX_COMMANDS,
         repo::COMMAND_BUDGET,
+        report
+            .identity_room
+            .map_or(usize::MAX, |r| usize::try_from(r).unwrap_or(usize::MAX)),
     );
     json_response(&CheckInResponse {
         server_time: now,

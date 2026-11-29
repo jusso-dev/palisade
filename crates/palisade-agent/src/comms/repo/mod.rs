@@ -67,6 +67,9 @@ pub struct PendingIdentity {
     pub content: IdentityContent,
     /// What this device saw.
     pub observation: Option<Observation>,
+    /// Recomputed because the server asked: it replaces the server's
+    /// record at the same library version ([`IdentityUpload::refresh`]).
+    pub refresh: bool,
 }
 
 impl PendingIdentity {
@@ -87,6 +90,7 @@ impl PendingIdentity {
             trigger,
             content,
             observation,
+            refresh: false,
         })
     }
 }
@@ -133,6 +137,8 @@ fn observation_of(
 struct Waiting {
     trigger: Trigger,
     record: Option<(IdentityContent, Option<Observation>)>,
+    /// The record was recomputed at the server's request.
+    refresh: bool,
 }
 
 /// The identities waiting to go, by content hash, and the ones the server
@@ -202,13 +208,14 @@ impl Outbox {
             sha256,
             identity.trigger,
             Some((identity.content, identity.observation)),
+            identity.refresh,
         )
     }
 
     /// Queues a hash whose record is computed later, through
     /// [`FileAccess::identity`], only if the server lacks it.
     pub fn offer_hash(&mut self, sha256: Sha256Hex, trigger: Trigger) -> bool {
-        self.put(sha256, trigger, None)
+        self.put(sha256, trigger, None, false)
     }
 
     fn put(
@@ -216,6 +223,7 @@ impl Outbox {
         sha256: Sha256Hex,
         trigger: Trigger,
         record: Option<(IdentityContent, Option<Observation>)>,
+        refresh: bool,
     ) -> bool {
         if trigger != Trigger::ServerRequest
             && (self.uploaded.contains(&sha256) || self.rejected.contains(&sha256))
@@ -232,6 +240,7 @@ impl Outbox {
                 // A recomputed record replaces the old one.
                 if record.is_some() {
                     existing.record = record;
+                    existing.refresh |= refresh;
                 }
                 self.uploaded.remove(&sha256);
                 self.lacking.insert(sha256);
@@ -248,7 +257,14 @@ impl Outbox {
             self.uploaded.remove(&sha256);
             self.lacking.insert(sha256);
         }
-        self.pending.insert(sha256, Waiting { trigger, record });
+        self.pending.insert(
+            sha256,
+            Waiting {
+                trigger,
+                record,
+                refresh,
+            },
+        );
         true
     }
 
@@ -369,6 +385,7 @@ impl Outbox {
             if out.len() >= max {
                 break;
             }
+            let refresh = self.pending.get(&h).is_some_and(|w| w.refresh);
             let record = match self.pending.get(&h).and_then(|w| w.record.clone()) {
                 Some(r) => Some(r),
                 None => files
@@ -383,6 +400,7 @@ impl Outbox {
                         trigger,
                         content,
                         observation,
+                        refresh,
                     };
                     let len = upload_len(&h, &one).saturating_add(1);
                     if !out.is_empty() && bytes.saturating_add(len) > max_bytes {
@@ -454,6 +472,7 @@ fn upload_len(sha256: &Sha256Hex, p: &PendingIdentity) -> usize {
         trigger: p.trigger,
         content: p.content.clone(),
         observation: p.observation.clone(),
+        refresh: p.refresh,
     })
     .map_or(usize::MAX, |v| v.len())
 }
@@ -708,9 +727,14 @@ pub struct RepoSync<F> {
     /// Refusals the server has not heard yet.
     unreported: Vec<FileRefused>,
     /// Server identity requests that did not fit a full outbox, tried again
-    /// next round: (hash, recompute).
+    /// next round: (hash, recompute). At most [`MAX_DEFERRED`]; the
+    /// check-in asks for no more than the room left ([`Self::identity_room`]),
+    /// so the server keeps the rest queued.
     deferred: Vec<(Sha256Hex, bool)>,
 }
+
+/// The most server identity requests held for a full outbox.
+pub const MAX_DEFERRED: usize = MAX_HAVE;
 
 /// The most interrupted file requests kept for resumption; past it the
 /// oldest is abandoned (and logged).
@@ -804,6 +828,7 @@ impl<F: FileAccess> RepoSync<F> {
                     trigger: p.trigger,
                     content: p.content,
                     observation: p.observation,
+                    refresh: p.refresh,
                 })
                 .collect();
             let request = UploadIdentities {
@@ -891,12 +916,17 @@ impl<F: FileAccess> RepoSync<F> {
             .identity(&sha256, recompute)
             .and_then(|r| PendingIdentity::from_record(r, Trigger::ServerRequest, None).ok())
         {
-            Some(p) if p.content.sha256() == Some(sha256) => {
-                if !self.outbox.offer(sha256, p) {
+            Some(mut p) if p.content.sha256() == Some(sha256) => {
+                p.refresh = recompute;
+                if self.outbox.offer(sha256, p) {
+                    return;
+                }
+                if self.deferred.len() < MAX_DEFERRED {
                     tracing::warn!(event = "repo.identity.deferred", sha256 = %sha256, "the outbox is full of server requests; this one waits for the next round");
-                    if self.deferred.len() < MAX_HAVE {
-                        self.deferred.push((sha256, recompute));
-                    }
+                    self.deferred.push((sha256, recompute));
+                } else {
+                    // Only a server that ignores `identity_room` gets here.
+                    tracing::error!(event = "repo.identity.dropped", sha256 = %sha256, "the server sent more identity requests than this agent has room for; this one is dropped");
                 }
             }
             _ => {
@@ -909,6 +939,14 @@ impl<F: FileAccess> RepoSync<F> {
     #[must_use]
     pub fn deferred(&self) -> &[(Sha256Hex, bool)] {
         &self.deferred
+    }
+
+    /// How many more identity requests this client can hold now, for the
+    /// check-in's `identity_room`: the server sends no more, and keeps the
+    /// rest queued, so a request it sent is never dropped here.
+    #[must_use]
+    pub fn identity_room(&self) -> u32 {
+        u32::try_from(MAX_DEFERRED.saturating_sub(self.deferred.len())).unwrap_or(u32::MAX)
     }
 
     /// The refusals waiting to be reported.
@@ -1064,12 +1102,15 @@ impl<F: FileAccess> RepoSync<F> {
     ) -> Result<SendResult, SyncError> {
         // Hash every byte first, through the same open object the chunks
         // are read from: a file that changed since it was found is refused,
-        // never sent under the old hash.
-        match hash_file(file, found.size) {
-            Ok(Some(h)) if h == request.sha256 => {}
+        // never sent under the old hash. The pass also keeps a digest of
+        // each chunk, and every chunk read for sending is checked against
+        // it, so bytes written after the hash (the handle shares writes)
+        // are refused rather than sent.
+        let digests = match hash_file(file, found.size) {
+            Ok(Some((h, digests))) if h == request.sha256 => digests,
             Ok(_) => return Ok(SendResult::Refuse(RefusalReason::HashMismatch)),
             Err(_) => return Ok(SendResult::Refuse(RefusalReason::Unreadable)),
-        }
+        };
         let chunk = |offset: u64, data: Vec<u8>| -> Result<FileChunk, SyncError> {
             Ok(FileChunk {
                 request_id: request.id,
@@ -1095,14 +1136,26 @@ impl<F: FileAccess> RepoSync<F> {
                 // conforming server; stop rather than loop.
                 return Err(SyncError::BadReply);
             }
-            let want = usize::try_from((found.size - offset).min(CHUNK_LEN as u64))
+            // The whole hashed chunk holding `offset` is read and checked,
+            // and sent from `offset` on (the server may stand mid-chunk).
+            let index = offset / CHUNK_LEN as u64;
+            let start = index * CHUNK_LEN as u64;
+            let want = usize::try_from((found.size - start).min(CHUNK_LEN as u64))
                 .map_err(|_| SyncError::BadReply)?;
+            let skip = usize::try_from(offset - start).map_err(|_| SyncError::BadReply)?;
             let data = buf.get_mut(..want).ok_or(SyncError::BadReply)?;
-            let n = read_exact_at(file, offset, data)
+            read_exact_at(file, start, data)
                 .map_err(|_| SyncError::Transport("the file could not be read".to_owned()))?;
-            let next = transport
-                .chunk(&chunk(offset, data.get(..n).unwrap_or_default().to_vec())?)
-                .await?;
+            let expected = usize::try_from(index)
+                .ok()
+                .and_then(|i| digests.get(i))
+                .ok_or(SyncError::BadReply)?;
+            if repo::content_sha256(data) != *expected {
+                return Ok(SendResult::Refuse(RefusalReason::HashMismatch));
+            }
+            let data = data.get(skip..).ok_or(SyncError::BadReply)?;
+            let n = data.len();
+            let next = transport.chunk(&chunk(offset, data.to_vec())?).await?;
             if next.state == UploadState::Partial && next.next_offset <= offset {
                 // No progress: the server refuses to move forward.
                 return Err(SyncError::BadReply);
@@ -1126,32 +1179,39 @@ fn read_exact_at(file: &mut dyn OpenedFile, offset: u64, buf: &mut [u8]) -> std:
     Ok(filled)
 }
 
-/// The SHA-256 of the open file, or `None` if it is no longer `size`
-/// bytes.
-fn hash_file(file: &mut dyn OpenedFile, size: u64) -> std::io::Result<Option<Sha256Hex>> {
+/// The SHA-256 of the open file and of each [`CHUNK_LEN`] chunk of it, or
+/// `None` if it is no longer `size` bytes.
+fn hash_file(
+    file: &mut dyn OpenedFile,
+    size: u64,
+) -> std::io::Result<Option<(Sha256Hex, Vec<Sha256Hex>)>> {
     use sha2::Digest as _;
     if file.size()? != size {
         return Ok(None);
     }
     let mut h = sha2::Sha256::new();
-    let mut buf = vec![0u8; 64 * 1024];
+    let mut digests = Vec::new();
+    let mut buf = vec![0u8; CHUNK_LEN];
     let mut offset = 0u64;
-    loop {
-        let n = file.read_at(offset, &mut buf)?;
-        if n == 0 {
-            break;
+    while offset < size {
+        let want = usize::try_from((size - offset).min(CHUNK_LEN as u64))
+            .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
+        let data = buf.get_mut(..want).unwrap_or_default();
+        match read_exact_at(file, offset, data) {
+            Ok(_) => {}
+            // It shrank since it was found.
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
+            Err(e) => return Err(e),
         }
-        h.update(buf.get(..n).unwrap_or_default());
-        offset = offset.saturating_add(u64::try_from(n).unwrap_or(u64::MAX));
-        if offset > size {
-            // It grew since it was found.
-            return Ok(None);
-        }
+        h.update(&*data);
+        digests.push(repo::content_sha256(data));
+        offset = offset.saturating_add(want as u64);
     }
-    if offset != size {
+    if file.read_at(size, &mut [0u8; 1])? != 0 {
+        // It grew since it was found.
         return Ok(None);
     }
-    Ok(Some(Sha256Hex::from_bytes(h.finalize().into())))
+    Ok(Some((Sha256Hex::from_bytes(h.finalize().into()), digests)))
 }
 
 enum SendResult {

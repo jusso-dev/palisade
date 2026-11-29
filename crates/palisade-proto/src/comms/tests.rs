@@ -133,6 +133,7 @@ fn check_in_round_trips_and_the_interval_is_clamped() {
         health: HealthSummary::Healthy,
         ips: BoundedVec::new(vec![IpAddress::from_str("192.0.2.1").unwrap()]).unwrap(),
         mode: None,
+        identity_room: None,
     };
     let json = serde_json::to_string(&check_in).unwrap();
     assert!(!json.contains("\"mode\""), "{json}");
