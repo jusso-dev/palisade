@@ -17,6 +17,7 @@ use palisade_proto::pki::{Clock, SystemClock};
 
 use super::authority::{Authority, AuthorityError};
 use super::events::MemoryEvents;
+use super::repo::MemoryRepository;
 use super::store::{CodeRecord, MemoryStore, Published};
 use super::{EnrolService, EnrolSettings};
 
@@ -39,6 +40,8 @@ pub struct DevServer {
     pub events: Arc<MemoryEvents>,
     /// Where they are appended ([`EVENTS_FILE`]).
     pub events_file: PathBuf,
+    /// The file repository (#64), to look at identities and files.
+    pub repo: Arc<MemoryRepository>,
     /// The authority, to sign policy bundles.
     pub authority: Arc<Authority>,
     /// The registration code, to give the agent.
@@ -158,6 +161,7 @@ impl DevServer {
             .parse()
             .map_err(|_| AuthorityError("bad development group".to_owned()))?;
         let store = Arc::new(MemoryStore::default());
+        let repo = Arc::new(MemoryRepository::default());
         store.add_code(
             pepper.hash(&code),
             CodeRecord {
@@ -173,7 +177,14 @@ impl DevServer {
         );
         let ca_pin = format!("sha256/{}", dev.authority.root_key().spki_sha256());
         let authority = Arc::new(dev.authority);
-        let service = EnrolService::new(store.clone(), authority.clone(), pepper, clock, settings);
+        let service = EnrolService::new(
+            store.clone(),
+            repo.clone(),
+            authority.clone(),
+            pepper,
+            clock,
+            settings,
+        );
         let events_file = dir.join(EVENTS_FILE);
         write(&events_file, "", false)?;
         let events = Arc::new(MemoryEvents::with_file(events_file.clone()));
@@ -183,6 +194,7 @@ impl DevServer {
             store,
             events,
             events_file,
+            repo,
             authority,
             code,
             ca_pin,
@@ -191,6 +203,27 @@ impl DevServer {
             agent_ca_file,
             root_file,
         })
+    }
+
+    /// Development-only routes for the admin listener, to drive the file
+    /// repository (#64) by hand. They have **no authentication**: the
+    /// development server binds to loopback only, and the real admin API
+    /// with its access control and audit is #229.
+    ///
+    /// - `POST /dev/v1/devices/{device}/commands` queues a
+    ///   [`palisade_proto::comms::repo::Command`] (JSON) for a device.
+    /// - `GET /dev/v1/repo/identities/{sha256}` returns a stored identity.
+    /// - `GET /dev/v1/repo/files/{sha256}` returns a verified file.
+    pub fn dev_routes(&self) -> axum::Router {
+        use axum::routing::{get, post};
+        axum::Router::new()
+            .route("/dev/v1/devices/{device}/commands", post(dev_command))
+            .route("/dev/v1/repo/identities/{sha256}", get(dev_identity))
+            .route("/dev/v1/repo/files/{sha256}", get(dev_file))
+            .with_state(DevState {
+                service: Arc::clone(&self.service),
+                repo: Arc::clone(&self.repo),
+            })
     }
 
     /// Signs `bundle` and publishes it for the development group.
@@ -216,5 +249,70 @@ impl DevServer {
             },
         );
         Ok(())
+    }
+}
+
+#[derive(Clone)]
+struct DevState {
+    service: Arc<EnrolService>,
+    repo: Arc<MemoryRepository>,
+}
+
+fn dev_tenant() -> Option<TenantId> {
+    DEV_TENANT.parse().ok().map(TenantId)
+}
+
+async fn dev_command(
+    axum::extract::State(state): axum::extract::State<DevState>,
+    axum::extract::Path(device): axum::extract::Path<String>,
+    body: axum::body::Bytes,
+) -> axum::response::Response {
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse as _;
+    let Ok(device) = device.parse::<Uuid7>() else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    let Ok(command) = serde_json::from_slice::<palisade_proto::comms::repo::Command>(&body) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    if state
+        .service
+        .queue_command(palisade_proto::events::HostId(device), command)
+    {
+        StatusCode::ACCEPTED.into_response()
+    } else {
+        StatusCode::NOT_FOUND.into_response()
+    }
+}
+
+async fn dev_identity(
+    axum::extract::State(state): axum::extract::State<DevState>,
+    axum::extract::Path(sha256): axum::extract::Path<String>,
+) -> axum::response::Response {
+    use super::repo::FileRepository as _;
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse as _;
+    let (Ok(sha), Some(tenant)) = (sha256.parse(), dev_tenant()) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    match state.repo.identity(tenant, &sha) {
+        Some(i) => super::json_response(&i.content),
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+async fn dev_file(
+    axum::extract::State(state): axum::extract::State<DevState>,
+    axum::extract::Path(sha256): axum::extract::Path<String>,
+) -> axum::response::Response {
+    use super::repo::FileRepository as _;
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse as _;
+    let (Ok(sha), Some(tenant)) = (sha256.parse(), dev_tenant()) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    match state.repo.file(tenant, &sha) {
+        Some(f) => super::binary_response(&f),
+        None => StatusCode::NOT_FOUND.into_response(),
     }
 }

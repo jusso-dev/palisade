@@ -1,0 +1,374 @@
+//! The inventory as the file repository's file access (#64): which files
+//! the device has, by content hash, and their full identity records.
+//!
+//! [`InventoryFiles::discover`] walks the inventory's summaries in pages
+//! and offers the SHA-256 of each present, current, executable entry, so
+//! finding new content reads no file. Only when the server lacks a hash is
+//! its record computed ([`InventoryFiles::identity`]): the file is
+//! identified again with `palisade_fileid`, and the record is used only if
+//! its content still has that hash. An upload opens the file once, with the
+//! platform's shared open so programs and installers are never blocked, and
+//! reads the hash pass and every chunk through that one handle. The path the
+//! handle resolves to (links and junctions followed) is what the exclusions
+//! are checked against: on Windows from the handle itself, elsewhere by
+//! canonicalising, and the file must still be the one opened.
+
+#![forbid(unsafe_code)]
+
+use std::sync::{Arc, Mutex, PoisonError};
+
+use crate::comms::repo::OpenedFile;
+use palisade_core::platform::{Clock as _, FileSystem as _, OpenFile as _};
+use palisade_fileid::identity::{IdentityContext, Tier, Tiers, identify};
+use palisade_proto::events::Sha256Hex;
+
+use super::entry::{EntryKey, InvEntry};
+use super::store::{InventoryStore, MemoryStore};
+use crate::comms::repo::{FileAccess, Located};
+use crate::platform::{StdFileSystem, SystemClock};
+
+/// Entries read per page while discovering.
+const PAGE: usize = 1_000;
+
+/// [`FileAccess`] over the inventory store.
+#[derive(Debug, Clone)]
+pub struct InventoryFiles {
+    store: Arc<Mutex<MemoryStore>>,
+    /// Where the next discovery page starts.
+    cursor: Arc<Mutex<Option<EntryKey>>>,
+}
+
+impl InventoryFiles {
+    /// Access over `store`.
+    #[must_use]
+    pub fn new(store: Arc<Mutex<MemoryStore>>) -> Self {
+        Self {
+            store,
+            cursor: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    /// The first entry for `sha256`, or the one at `hint` if there is one;
+    /// stops at the first match without a hint, or at the hinted match.
+    fn find(&self, sha256: &Sha256Hex, hint: Option<&str>) -> Option<InvEntry> {
+        let store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut first = None;
+        let mut after = None;
+        loop {
+            let Ok(page) = store.entries_after(after.as_ref(), PAGE) else {
+                return first;
+            };
+            let Some(last) = page.last().map(|e| e.key) else {
+                return first;
+            };
+            for e in page {
+                let matches = e
+                    .current_identity()
+                    .and_then(|i| i.sha256.as_deref())
+                    .and_then(|s| s.parse::<Sha256Hex>().ok())
+                    == Some(*sha256);
+                if !matches {
+                    continue;
+                }
+                match hint {
+                    Some(h) if e.path.eq_ignore_ascii_case(h) => return Some(e),
+                    Some(_) => {
+                        first.get_or_insert(e);
+                    }
+                    None => return Some(e),
+                }
+            }
+            after = Some(last);
+        }
+    }
+
+    #[cfg(test)]
+    fn entries(&self, f: impl Fn(&InvEntry) -> bool, max: usize) -> Vec<InvEntry> {
+        let store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut out = Vec::new();
+        let mut after = None;
+        loop {
+            let Ok(page) = store.entries_after(after.as_ref(), PAGE) else {
+                return out;
+            };
+            let Some(last) = page.last().map(|e| e.key) else {
+                return out;
+            };
+            out.extend(page.into_iter().filter(|e| f(e)));
+            if out.len() >= max {
+                out.truncate(max);
+                return out;
+            }
+            after = Some(last);
+        }
+    }
+}
+
+/// The content hash of an entry, if it is present, current and can run
+/// code.
+fn executable_sha(e: &InvEntry) -> Option<Sha256Hex> {
+    let id = e.current_identity()?;
+    if id.executable_content != Some(true) {
+        return None;
+    }
+    id.sha256.as_deref()?.parse().ok()
+}
+
+impl FileAccess for InventoryFiles {
+    fn locate(&self, sha256: &Sha256Hex, hint: Option<&str>) -> Option<Located> {
+        let pick = self.find(sha256, hint)?;
+        let id = pick.current_identity()?;
+        Some(Located {
+            path: pick.path.clone(),
+            size: id.size?,
+            executable: id.executable_content == Some(true),
+        })
+    }
+
+    fn open(&self, path: &str) -> std::io::Result<Box<dyn OpenedFile>> {
+        let f = StdFileSystem
+            .open(path)
+            .map_err(|e| std::io::Error::other(e.to_string()))?;
+        if f.metadata()
+            .map_err(|e| std::io::Error::other(e.to_string()))?
+            .is_dir
+        {
+            return Err(std::io::ErrorKind::InvalidInput.into());
+        }
+        Ok(Box::new(Opened {
+            path: path.to_owned(),
+            file: f,
+        }))
+    }
+
+    fn identity(&self, sha256: &Sha256Hex, _recompute: bool) -> Option<serde_json::Value> {
+        // Every record here is computed fresh, so `recompute` changes
+        // nothing.
+        let located = self.locate(sha256, None)?;
+        // The trust anchors and catalogs come with the policy cache (#61);
+        // until then nothing is trusted, which only fails closed.
+        let ctx = IdentityContext::untrusted(SystemClock.now_utc().unix_secs());
+        let tiers = Tiers::only(Tier::Classify)
+            .union(Tiers::only(Tier::Hash))
+            .union(Tiers::only(Tier::Trust))
+            .union(Tiers::only(Tier::Context));
+        let id = identify(std::path::Path::new(&located.path), tiers, &ctx).ok()?;
+        // The file may have changed since the inventory saw it.
+        if id.content_sha256.as_deref() != Some(sha256.to_string().as_str()) {
+            return None;
+        }
+        serde_json::to_value(&id).ok()
+    }
+
+    fn discover(&self, known: &dyn Fn(&Sha256Hex) -> bool, max: usize) -> Vec<Sha256Hex> {
+        let store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut cursor = self.cursor.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut out: Vec<Sha256Hex> = Vec::new();
+        // One pass at most: start where the last call stopped, wrap once.
+        let mut wrapped = cursor.is_none();
+        while out.len() < max {
+            let Ok(page) = store.entries_after(cursor.as_ref(), PAGE) else {
+                break;
+            };
+            let Some(last) = page.last().map(|e| e.key) else {
+                if wrapped {
+                    break;
+                }
+                wrapped = true;
+                *cursor = None;
+                continue;
+            };
+            for h in page.iter().filter_map(executable_sha) {
+                if out.len() < max && !known(&h) && !out.contains(&h) {
+                    out.push(h);
+                }
+            }
+            *cursor = Some(last);
+        }
+        out
+    }
+}
+
+/// One file opened for an upload.
+struct Opened {
+    path: String,
+    file: crate::platform::StdFile,
+}
+
+impl OpenedFile for Opened {
+    fn final_path(&self) -> Option<String> {
+        #[cfg(windows)]
+        {
+            let _ = &self.path;
+            palisade_fileid::win::links::final_path_of(self.file.file())
+                .ok()
+                .map(|p| p.to_win32_string())
+        }
+        #[cfg(not(windows))]
+        {
+            // No handle query here: canonicalise, then make sure the path
+            // still names the object that is open.
+            use std::os::unix::fs::MetadataExt as _;
+            let canonical = std::fs::canonicalize(&self.path).ok()?;
+            let named = std::fs::metadata(&canonical).ok()?;
+            let open = self.file.file().metadata().ok()?;
+            (named.dev() == open.dev() && named.ino() == open.ino())
+                .then(|| canonical.to_string_lossy().into_owned())
+        }
+    }
+
+    fn size(&self) -> std::io::Result<u64> {
+        self.file
+            .metadata()
+            .map(|m| m.size)
+            .map_err(|e| std::io::Error::other(e.to_string()))
+    }
+
+    fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.file
+            .read_at(offset, buf)
+            .map_err(|e| std::io::Error::other(e.to_string()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
+
+    use palisade_core::platform::UtcTime;
+
+    use super::*;
+    use crate::inventory::entry::{Discovery, EntryState, IdentitySummary};
+
+    fn entry(n: u8, path: &str, sha: &str, executable: bool) -> InvEntry {
+        let mut e = InvEntry::new(
+            EntryKey {
+                volume_serial: 1,
+                file_id: [n; 16],
+            },
+            path.into(),
+            UtcTime(0),
+            Discovery::InitialScan,
+        );
+        e.stale = false;
+        e.identity = Some(IdentitySummary {
+            executable_content: Some(executable),
+            sha256: Some(sha.into()),
+            size: Some(3),
+            ..IdentitySummary::default()
+        });
+        e
+    }
+
+    fn sha(n: u8) -> String {
+        format!("{n:02x}").repeat(32)
+    }
+
+    #[test]
+    fn discovery_offers_present_executable_content_once_in_pages() {
+        let store = Arc::new(Mutex::new(MemoryStore::default()));
+        {
+            let mut s = store.lock().unwrap();
+            for n in 0..10u8 {
+                s.put(entry(n, &format!("C:\\a{n}.exe"), &sha(n % 5), true))
+                    .unwrap();
+            }
+            s.put(entry(20, "C:\\b.txt", &sha(20), false)).unwrap();
+            let mut gone = entry(21, "C:\\gone.exe", &sha(21), true);
+            gone.state = EntryState::Deleted;
+            s.put(gone).unwrap();
+            s.put(entry(22, "C:\\bad.exe", "not hex", true)).unwrap();
+        }
+        let files = InventoryFiles::new(store.clone());
+        let known = |h: &Sha256Hex| h.to_string() == sha(0);
+        let mut found = files.discover(&known, 2);
+        found.extend(files.discover(&known, 100));
+        let mut found: Vec<String> = found.iter().map(ToString::to_string).collect();
+        found.sort();
+        found.dedup();
+        assert_eq!(found, (1..5u8).map(sha).collect::<Vec<_>>());
+        assert!(files.discover(&known, 0).is_empty());
+        // An empty store finds nothing and stops.
+        let empty = InventoryFiles::new(Arc::new(Mutex::new(MemoryStore::default())));
+        assert!(empty.discover(&|_| false, 10).is_empty());
+    }
+
+    #[test]
+    fn locate_prefers_the_hint_and_reads_real_files() {
+        let dir = std::env::temp_dir().join(format!("palisade-invfiles-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("tool.exe");
+        std::fs::write(&path, b"MZ!").unwrap();
+        let p = path.to_str().unwrap().to_owned();
+        let store = Arc::new(Mutex::new(MemoryStore::default()));
+        {
+            let mut s = store.lock().unwrap();
+            s.put(entry(1, "C:\\other.exe", &sha(1), true)).unwrap();
+            s.put(entry(2, &p, &sha(1), true)).unwrap();
+        }
+        let files = InventoryFiles::new(store);
+        let s1: Sha256Hex = sha(1).parse().unwrap();
+        assert_eq!(files.locate(&s1, None).unwrap().path, "C:\\other.exe");
+        let hinted = files.locate(&s1, Some(&p.to_uppercase())).unwrap();
+        assert_eq!(hinted.path, p);
+        assert_eq!((hinted.size, hinted.executable), (3, true));
+        assert!(files.locate(&sha(9).parse().unwrap(), None).is_none());
+        let mut buf = [0u8; 8];
+        let mut opened = files.open(&p).unwrap();
+        assert_eq!(opened.read_at(1, &mut buf).unwrap(), 2);
+        assert_eq!(&buf[..2], b"Z!");
+        assert_eq!(opened.size().unwrap(), 3);
+        let canonical = std::fs::canonicalize(&path).unwrap();
+        // Windows returns the plain form; `canonicalize` the `\\?\` one.
+        let key = |p: &str| {
+            #[cfg(windows)]
+            {
+                palisade_fileid::fsctx::normalize_win32(p)
+                    .unwrap()
+                    .match_key()
+                    .unwrap()
+            }
+            #[cfg(not(windows))]
+            {
+                p.to_owned()
+            }
+        };
+        assert_eq!(
+            key(&opened.final_path().unwrap()),
+            key(canonical.to_str().unwrap())
+        );
+        assert!(files.open("relative").is_err());
+        assert!(files.open(dir.to_str().unwrap()).is_err());
+        // A link resolves to its target.
+        #[cfg(unix)]
+        {
+            let link = dir.join("link.exe");
+            std::os::unix::fs::symlink(&path, &link).unwrap();
+            let via = files.open(link.to_str().unwrap()).unwrap();
+            assert_eq!(via.final_path().unwrap(), canonical.to_str().unwrap());
+            // Replaced after opening: the path names another object.
+            std::fs::remove_file(&path).unwrap();
+            std::fs::write(&path, b"MZ?").unwrap();
+            assert_eq!(via.final_path(), None);
+        }
+        // The hinted match and the fallback when the hint matches nothing.
+        assert_eq!(
+            files.locate(&s1, Some("C:\\nowhere.exe")).unwrap().path,
+            "C:\\other.exe"
+        );
+        assert_eq!(files.entries(|_| true, 1).len(), 1);
+        // The record names other content than the inventory said: none.
+        assert!(files.identity(&s1, false).is_none());
+        // With the right hash, the record comes back.
+        std::fs::write(&path, b"MZ!").unwrap();
+        let real = palisade_proto::comms::repo::content_sha256(b"MZ!");
+        {
+            let mut s = files.store.lock().unwrap();
+            s.put(entry(3, &p, &real.to_string(), true)).unwrap();
+        }
+        let r = files.identity(&real, true).unwrap();
+        assert_eq!(r["schema"], "fileid.v1");
+        assert!(files.identity(&sha(9).parse().unwrap(), false).is_none());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}

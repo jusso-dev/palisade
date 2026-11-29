@@ -1,7 +1,8 @@
 //! Seed inputs for the `comms_messages` fuzz target
 //! (`fuzz/fuzz_targets/comms_messages.rs`). The first byte of each seed
 //! picks the parser: 0 proxy reply, 1 enrolment request, 2 check-in,
-//! 3 check-in reply, 4 HTTP response head, 5 enrolment reply.
+//! 3 check-in reply, 4 HTTP response head, 5 enrolment reply, 8 the file
+//! repository's small messages, 9 an identity upload (#64).
 
 #![allow(clippy::unwrap_used)]
 
@@ -47,6 +48,7 @@ fn seeds() -> Vec<(&'static str, Vec<u8>)> {
         health: HealthSummary::Healthy,
         ips: BoundedVec::default(),
         mode: None,
+        identity_room: None,
     })
     .unwrap();
     let reply = serde_json::to_vec(&CheckInResponse {
@@ -55,6 +57,7 @@ fn seeds() -> Vec<(&'static str, Vec<u8>)> {
         bundle_hash: None,
         trust_version: 1,
         next_checkin_s: 60,
+        commands: BoundedVec::default(),
     })
     .unwrap();
     let tag = |t: u8, body: &[u8]| {
@@ -79,6 +82,18 @@ fn seeds() -> Vec<(&'static str, Vec<u8>)> {
             tag(4, b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}"),
         ),
         ("enrol-reply-empty", tag(5, b"{}")),
+        (
+            "repo-have",
+            tag(8, br#"{"lib_version":"0.1.0","hashes":["aa00000000000000000000000000000000000000000000000000000000000001"]}"#),
+        ),
+        (
+            "repo-chunk",
+            tag(8, br#"{"request_id":"019a0000-0000-7000-8000-000000000001","sha256":"aa00000000000000000000000000000000000000000000000000000000000001","total_size":3,"offset":0,"data":"AQID"}"#),
+        ),
+        (
+            "repo-upload",
+            tag(9, br#"{"identities":[{"sha256":"aa00000000000000000000000000000000000000000000000000000000000001","trigger":"inventory","content":{"schema":"fileid.v1","library_version":"0.1.0"}}]}"#),
+        ),
     ]
 }
 

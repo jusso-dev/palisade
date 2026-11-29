@@ -62,11 +62,17 @@
 //! `POST /v1/events` over mTLS carries a batch of canonical events, and the
 //! reply names the highest sequence number the server handled
 //! ([`ingest`]).
+//! # File repository
+//!
+//! [`repo`]: identities uploaded once per content hash, and file contents
+//! the server asks for with a [`repo::Command`] in the check-in reply
+//! (#64).
 
 pub mod code;
 pub mod http;
 pub mod ingest;
 pub mod proxy;
+pub mod repo;
 
 #[cfg(test)]
 mod tests;
@@ -370,6 +376,12 @@ pub struct CheckIn {
     /// so, as for events, the server is upgraded before the agents.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mode: Option<ModeReport>,
+    /// How many more [`repo::Command::RequestIdentity`] commands the agent
+    /// can hold now. The server sends no more than this and keeps the rest
+    /// queued, so a request it has taken off its queue is never dropped by
+    /// a full agent. `None` sets no limit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity_room: Option<u32>,
 }
 
 /// The enforcement mode a device reports at check-in (#69), so device
@@ -413,6 +425,10 @@ pub struct CheckInResponse {
     /// Seconds until the next check-in, clamped by the agent to
     /// [`MIN_CHECKIN_INTERVAL_S`]..=[`MAX_CHECKIN_INTERVAL_S`].
     pub next_checkin_s: u32,
+    /// Commands for the device (#64). Left out when there are none, so an
+    /// agent that predates commands still reads every reply without one.
+    #[serde(default, skip_serializing_if = "BoundedVec::is_empty")]
+    pub commands: BoundedVec<repo::Command, { repo::MAX_COMMANDS }>,
 }
 
 impl CheckInResponse {

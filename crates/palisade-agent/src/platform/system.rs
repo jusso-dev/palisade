@@ -200,7 +200,6 @@ pub(crate) fn open_shared(path: &Path) -> std::io::Result<File> {
 
 impl StdFile {
     /// The open file.
-    #[cfg_attr(not(windows), allow(dead_code))]
     pub(crate) const fn file(&self) -> &File {
         &self.file
     }

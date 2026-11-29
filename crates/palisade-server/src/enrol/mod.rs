@@ -21,13 +21,18 @@
 //!   device check, ingests event batches into an [`EventStore`] when one is
 //!   configured ([`events`]; the development server's is in memory).
 //!
-//! State is behind [`EnrolStore`]; the development server uses
-//! [`MemoryStore`]. The certificate authority is [`Authority`].
+//! - The file repository routes (#64) are in [`repo`], on the agent
+//!   listener with the same device check.
+//!
+//! State is behind [`EnrolStore`] and [`FileRepository`]; the development
+//! server uses [`MemoryStore`] and [`MemoryRepository`]. The certificate
+//! authority is [`Authority`].
 
 pub mod authority;
 pub mod dev;
 pub mod events;
 pub mod limit;
+pub mod repo;
 pub mod store;
 
 use std::net::IpAddr;
@@ -54,6 +59,7 @@ use crate::problem::Problem;
 
 pub use authority::Authority;
 pub use events::{EventStore, MemoryEvents};
+pub use repo::{FileRepository, MemoryRepository};
 pub use store::{CodeRecord, CodeRefusal, DeviceRecord, EnrolStore, IpNet, MemoryStore, Published};
 
 use limit::Limiter;
@@ -89,6 +95,7 @@ impl Default for EnrolSettings {
 /// Everything the handlers share.
 pub struct EnrolService {
     store: Arc<dyn EnrolStore>,
+    repo: Arc<dyn FileRepository>,
     authority: Arc<Authority>,
     pepper: code::Pepper,
     clock: Arc<dyn Clock + Send + Sync>,
@@ -102,6 +109,7 @@ impl std::fmt::Debug for EnrolService {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("EnrolService")
             .field("store", &self.store)
+            .field("repo", &self.repo)
             .field("authority", &self.authority)
             .field("settings", &self.settings)
             .finish_non_exhaustive()
@@ -109,9 +117,10 @@ impl std::fmt::Debug for EnrolService {
 }
 
 impl EnrolService {
-    /// A service over `store` and `authority`.
+    /// A service over `store`, `repo` and `authority`.
     pub fn new(
         store: Arc<dyn EnrolStore>,
+        repo: Arc<dyn FileRepository>,
         authority: Arc<Authority>,
         pepper: code::Pepper,
         clock: Arc<dyn Clock + Send + Sync>,
@@ -119,6 +128,7 @@ impl EnrolService {
     ) -> Arc<Self> {
         Arc::new(Self {
             store,
+            repo,
             authority,
             pepper,
             clock,
@@ -143,14 +153,36 @@ impl EnrolService {
             .with_state(Arc::clone(self))
     }
 
-    /// The routes for the agent listener: check-in, policy and trust set.
+    /// The routes for the agent listener: check-in, policy, trust set and
+    /// the file repository (#64).
     pub fn agent_routes(self: &Arc<Self>) -> Router {
         Router::new()
             .route(comms::PATH_CHECKIN, post(check_in))
             .route(comms::PATH_POLICY, get(policy))
             .route(comms::PATH_TRUST, get(trust))
             .route(comms::ingest::PATH_EVENTS, post(ingest_events))
+            .route(comms::repo::PATH_REPO_HAVE, post(repo::have))
+            .route(comms::repo::PATH_REPO_IDENTITIES, post(repo::identities))
+            .route(comms::repo::PATH_REPO_FILE, post(repo::file_chunk))
+            .route(
+                comms::repo::PATH_REPO_FILE_REFUSED,
+                post(repo::file_refused),
+            )
             .with_state(Arc::clone(self))
+    }
+
+    /// Queues a command for `device`, delivered with its next check-in.
+    /// Returns `false` if the device is not enrolled or is revoked. File
+    /// requests are logged for the admin audit.
+    pub fn queue_command(&self, device: HostId, command: comms::repo::Command) -> bool {
+        let Some(record) = self.store.device(device).filter(|d| !d.revoked) else {
+            return false;
+        };
+        if let comms::repo::Command::UploadFile(request) = &command {
+            repo::log_request(device, request);
+        }
+        self.repo.queue_command(record.tenant, device, command);
+        true
     }
 
     /// The device this request's client certificate belongs to.
@@ -413,12 +445,23 @@ async fn check_in(
         "check-in"
     );
     let published = svc.store.published(device.tenant, device.group);
+    let commands = svc.repo.take_commands(
+        device.tenant,
+        device.device,
+        comms::repo::MAX_COMMANDS,
+        repo::COMMAND_BUDGET,
+        report
+            .identity_room
+            .map_or(usize::MAX, |r| usize::try_from(r).unwrap_or(usize::MAX)),
+    );
     json_response(&CheckInResponse {
         server_time: now,
         policy_version: published.as_ref().map(|p| p.version),
         bundle_hash: published.as_ref().map(|p| p.bundle_hash),
         trust_version: svc.authority.trust_version(),
         next_checkin_s: svc.settings.checkin_interval_s,
+        // Taken at most `MAX_COMMANDS`, so this cannot fail.
+        commands: BoundedVec::new(commands).unwrap_or_default(),
     })
 }
 

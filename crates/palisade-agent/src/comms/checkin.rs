@@ -14,6 +14,10 @@
 //!   trust set and applies anti-rollback. The transport is never trusted
 //!   for either (ADR 0015).
 //!
+//! - runs the file repository (#64): handles the reply's commands, then
+//!   negotiates and uploads waiting identities ([`super::repo`]). A failure
+//!   there is logged and retried next round; it never fails the check-in.
+//!
 //! The next round is the server's interval with ±20% jitter, so a fleet
 //! does not synchronise. Failures back off exponentially with jitter, from
 //! 1 s up to four check-in intervals (#62). A `Retry-After` from the server
@@ -33,6 +37,7 @@ use palisade_proto::events::{BoundedVec, Text, Timestamp};
 use palisade_proto::pki::TrustAnchor;
 use palisade_proto::policy_bundle::select::Load;
 
+use super::repo::{ClientTransport, FileAccess, RepoSync};
 use super::transport::{Client, TransportError};
 use crate::mode::ModeController;
 use crate::policy_cache::{Activated, PolicyCache, SharedTrust};
@@ -82,6 +87,23 @@ pub struct CheckInContext {
     /// The mode controller (#69): its report goes in each check-in, and
     /// each authenticated reply anchors its trusted time.
     pub mode: Option<Arc<ModeController>>,
+    /// The file repository client (#64), if the agent runs one.
+    pub repo: Option<RepoSync<Box<dyn FileAccess>>>,
+    /// Whether the connection is metered now (#62 caps): only server
+    /// requests are uploaded then.
+    pub metered: fn() -> bool,
+}
+
+/// Whether the primary connection is cellular, which is the only metered
+/// kind the platform reports. Anything unknown counts as not metered: the
+/// caps are about cost, not safety.
+#[must_use]
+pub fn cellular() -> bool {
+    use palisade_core::platform::{ConnectionType, Environment as _};
+    matches!(
+        crate::platform::StdEnvironment::default().connection_type(),
+        Ok(ConnectionType::Cellular)
+    )
 }
 
 impl std::fmt::Debug for CheckInContext {
@@ -111,6 +133,7 @@ impl CheckInContext {
             health: HealthSummary::Healthy,
             ips: BoundedVec::default(),
             mode: self.mode.as_ref().and_then(|m| m.report()),
+            identity_room: self.repo.as_ref().map(RepoSync::identity_room),
         })
     }
 
@@ -163,11 +186,44 @@ impl CheckInContext {
         }
         let trust_updated = self.sync_trust(&reply, now).await;
         let policy_updated = self.sync_policy(&reply, now).await;
+        self.sync_repo(&reply).await;
         Round::Ok {
             interval: Duration::from_secs(u64::from(reply.interval_s())),
             server_time: reply.server_time,
             trust_updated,
             policy_updated,
+        }
+    }
+
+    async fn sync_repo(&mut self, reply: &CheckInResponse) {
+        let Some(repo) = self.repo.as_mut() else {
+            if !reply.commands.is_empty() {
+                tracing::warn!(
+                    commands = reply.commands.len(),
+                    "the server sent commands this agent does not run"
+                );
+            }
+            return;
+        };
+        let transport = ClientTransport(self.client.clone());
+        repo.handle(
+            reply.commands.as_slice(),
+            &transport,
+            std::time::Instant::now(),
+        )
+        .await;
+        match repo.sync(&transport, (self.metered)()).await {
+            Ok(r) if r.uploaded > 0 => tracing::info!(
+                event = "repo.synced",
+                negotiated = r.negotiated,
+                uploaded = r.uploaded,
+                rejected = r.rejected,
+                "file identities uploaded"
+            ),
+            Ok(_) => {}
+            Err(e) => {
+                tracing::warn!(error = %e, "file repository sync failed; retrying next round")
+            }
         }
     }
 

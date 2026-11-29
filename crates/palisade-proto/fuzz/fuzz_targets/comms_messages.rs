@@ -5,16 +5,22 @@
 //! acknowledgements. No input
 //! may panic, an accepted proxy reply's head must lie inside the input, and
 //! an enrolment request only opens when its proof of possession verifies.
+//! The file repository messages (#64) are parsed by both sides: an accepted
+//! identity never carries a per-device member.
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
+use palisade_proto::comms::repo::{
+    ChunkReply, FileChunk, FileRefused, HaveIdentities, HaveReply, PER_DEVICE_KEYS,
+    UploadIdentities, UploadReply,
+};
 use palisade_proto::comms::{self, CheckIn, CheckInResponse, EnrolRequest, EnrolResponse, ingest, proxy};
 
 fuzz_target!(|data: &[u8]| {
     let Some((&which, rest)) = data.split_first() else {
         return;
     };
-    match which % 8 {
+    match which % 10 {
         0 => {
             if let Ok(reply) = proxy::parse_reply(rest) {
                 assert!(reply.head_len <= rest.len());
@@ -56,6 +62,25 @@ fuzz_target!(|data: &[u8]| {
         6 => {
             if let Ok(ack) = serde_json::from_slice::<ingest::EventAck>(rest) {
                 assert!(ack.rejected.len() <= ingest::MAX_BATCH_EVENTS);
+            }
+        }
+        8 => {
+            let _ = serde_json::from_slice::<HaveIdentities>(rest);
+            let _ = serde_json::from_slice::<HaveReply>(rest);
+            let _ = serde_json::from_slice::<UploadReply>(rest);
+            let _ = serde_json::from_slice::<ChunkReply>(rest);
+            let _ = serde_json::from_slice::<FileRefused>(rest);
+            if let Ok(chunk) = serde_json::from_slice::<FileChunk>(rest) {
+                assert!(chunk.data.as_bytes().len() <= palisade_proto::comms::repo::CHUNK_LEN);
+            }
+        }
+        9 => {
+            if let Ok(upload) = serde_json::from_slice::<UploadIdentities>(rest) {
+                for i in upload.identities.iter() {
+                    for k in PER_DEVICE_KEYS {
+                        assert!(!i.content.as_map().contains_key(*k));
+                    }
+                }
             }
         }
         _ => {

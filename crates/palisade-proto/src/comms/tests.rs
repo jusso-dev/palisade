@@ -133,6 +133,7 @@ fn check_in_round_trips_and_the_interval_is_clamped() {
         health: HealthSummary::Healthy,
         ips: BoundedVec::new(vec![IpAddress::from_str("192.0.2.1").unwrap()]).unwrap(),
         mode: None,
+        identity_room: None,
     };
     let json = serde_json::to_string(&check_in).unwrap();
     assert!(!json.contains("\"mode\""), "{json}");
@@ -166,6 +167,7 @@ fn check_in_round_trips_and_the_interval_is_clamped() {
         bundle_hash: None,
         trust_version: 1,
         next_checkin_s: 0,
+        commands: BoundedVec::default(),
     };
     assert_eq!(reply.interval_s(), MIN_CHECKIN_INTERVAL_S);
     reply.next_checkin_s = u32::MAX;

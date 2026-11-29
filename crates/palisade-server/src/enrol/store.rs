@@ -188,6 +188,9 @@ pub trait EnrolStore: Send + Sync + std::fmt::Debug {
     /// Stores a newly enrolled device.
     fn add_device(&self, device: DeviceRecord);
 
+    /// The device with this ID, revoked or not.
+    fn device(&self, device: HostId) -> Option<DeviceRecord>;
+
     /// The device whose current certificate has `serial` and certifies the
     /// key with hash `key_sha256`, if it is enrolled and not revoked.
     fn device_by_certificate(&self, serial: &[u8], key_sha256: &Sha256Hex) -> Option<DeviceRecord>;
@@ -300,6 +303,10 @@ impl EnrolStore for MemoryStore {
 
     fn add_device(&self, device: DeviceRecord) {
         self.lock().devices.insert(device.device, device);
+    }
+
+    fn device(&self, device: HostId) -> Option<DeviceRecord> {
+        self.lock().devices.get(&device).cloned()
     }
 
     fn device_by_certificate(&self, serial: &[u8], key_sha256: &Sha256Hex) -> Option<DeviceRecord> {
