@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 
 pub mod apps;
+pub mod catalogue;
 pub mod cli;
 pub mod clock;
 pub mod config;
