@@ -421,3 +421,30 @@ State is behind the `EnrolStore` trait. Today the only store is `MemoryStore`, w
 `dev-server` is the development path for the fake agent ([#334](https://github.com/jusso-dev/palisade/issues/334)). It generates a throwaway CA, writes the TLS files and a `server.toml` into `<DIR>`, and serves enrolment, check-in and event upload on loopback. It prints a registration code and the CA pin (`sha256/<hex>` of the root key) to give the agent. The root certificate is written to `<DIR>/root.crt`. Uploaded events are kept in memory and appended to `<DIR>/events.jsonl`, one canonical event per line. `cargo xtask e2e` runs it with the fake agent ([docs/dev/unix.md](../../docs/dev/unix.md#the-fake-agent-and-a-development-server)). Its admin listener also has unauthenticated, loopback-only development routes for the file repository: `POST /dev/v1/devices/{device}/commands` queues a command (for example `{"type":"upload_file","id":"<uuidv7>","sha256":"<hex>","reason":"triage","max_size":1048576,"requested_by":"me"}`), and `GET /dev/v1/repo/identities/{sha256}` and `GET /dev/v1/repo/files/{sha256}` return what arrived. The real admin API, with access control and audit, is #229.
 
 The development trust set also lists an `unlock-token` key, written to `<DIR>/unlock-token.key` (mode 0600 on Unix). `dev-unlock <DIR> --device <ID> --op stop,uninstall` prints a single-use break-glass unlock token ([#222](https://github.com/jusso-dev/palisade/issues/222)) for that enrolled device, valid for an hour, which the agent accepts as `UNLOCK_TOKEN=` or `--unlock-stop=`. `cargo xtask vm hosted` uses it to stop and remove an enrolled agent. Production servers have no unlock key and no such command; issuance through the admin API is later work.
+
+## Lookback and enforcement readiness
+
+`palisade_server::lookback` ([#71](https://github.com/jusso-dev/palisade/issues/71)) answers "what
+would enforce mode have blocked?" from recorded events. It turns each file decision event
+(`exec.decision`, `library.decision`, `script.decision` and the other file decisions) into the
+policy simulator's input, and replays it through the evaluator the agent runs, against the
+published policy or a draft. The report counts simulated denies (enforce would block, the device's
+mode let it run) apart from real blocks, groups them by item, publisher, directory and object
+class, and decides per device whether it is ready for enforce. The defaults are 14 days, at most 2
+would-blocks and 2 new items per observed day, and at least 7 observed days. A device with fewer
+days is `insufficient_data`, never ready. With a candidate policy it also lists the items the
+candidate newly blocks or allows. Events recorded under the same policy revision are compared with
+the replay, and mismatches are counted.
+
+The replay never guesses a fact the event did not record: path variables, device groups and
+signatures without a known verification result are unknown, so an allow rule that needs them does
+not apply and the event counts as a would-block. Reports are stored behind `ReportStore`: in
+memory for development, and in the tenant-scoped `palisade.readiness_report` table (migration
+`0003`, with row-level security) for production.
+
+The development server serves it on its admin listener, without authentication like its other
+`/dev/v1` routes: `POST /dev/v1/readiness` runs an analysis over the ingested events and stores
+the report (optional JSON body: `policy`, `candidate`, `devices`, `until`, `params`),
+`GET /dev/v1/readiness` lists reports, `GET /dev/v1/readiness/{id}` returns one, and
+`GET /dev/v1/readiness/{id}/items?simulated=true|false|any` returns its top items. The
+authenticated API is #229.

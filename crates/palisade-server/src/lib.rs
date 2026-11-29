@@ -9,6 +9,7 @@ pub mod db;
 pub mod enrol;
 pub mod health;
 pub mod http;
+pub mod lookback;
 pub mod net;
 pub mod problem;
 pub mod redact;

@@ -1722,3 +1722,100 @@ async fn applications_round_trip_and_stay_in_their_tenant() {
     conn.close().await.unwrap();
     database.close().await;
 }
+
+/// A stored readiness report (#71) for `group` of the tenant, minimal but
+/// well formed.
+fn readiness_report(
+    id_n: u128,
+    group: Option<Uuid>,
+    would_block: u64,
+) -> palisade_server::lookback::store::StoredReport {
+    use palisade_proto::events::Uuid7;
+    let id7 = |u: Uuid| Uuid7::from_bytes(*u.as_bytes()).unwrap();
+    palisade_server::lookback::store::StoredReport {
+        id: id7(id(id_n)),
+        group: group.map(id7),
+        created_at: 1_764_201_600,
+        policy: (id(0x9).to_string(), 3),
+        window: (1_764_201_600 - 14 * 86_400, 1_764_201_600),
+        devices: 2,
+        devices_ready: 1,
+        would_block,
+        report: serde_json::json!({"totals": {"would_block": would_block}}),
+    }
+}
+
+#[tokio::test]
+async fn readiness_reports_are_tenant_scoped() {
+    use palisade_proto::events::{TenantId, Uuid7};
+    use palisade_server::lookback::store::{PgReports, ReportStore};
+    let Some(f) = Fixture::new("readiness").await else {
+        return;
+    };
+    f.migrate().await;
+    let (root, a, b) = (id(1), id(0xa), id(0xb));
+    let (group_a, group_b) = (id(0xa1), id(0xb1));
+    seed(&f, root, a, group_a, "tenant-a").await;
+    seed(&f, root, b, group_b, "tenant-b").await;
+    let tenant = |u: Uuid| TenantId(Uuid7::from_bytes(*u.as_bytes()).unwrap());
+    let store = PgReports::new(Database::connect_runtime(&f.settings).unwrap());
+
+    let first = readiness_report(0x100, Some(group_a), 5);
+    store.save(tenant(a), first.clone()).await.unwrap();
+    let second = readiness_report(0x101, None, 0);
+    store.save(tenant(a), second.clone()).await.unwrap();
+    store
+        .save(tenant(b), readiness_report(0x102, Some(group_b), 1))
+        .await
+        .unwrap();
+
+    // A reads its own, newest first, and never B's.
+    // The database sets `created_at` itself (touch_row): the caller's value
+    // is not stored.
+    let got = store.get(tenant(a), first.id).await.unwrap().unwrap();
+    assert_ne!(got.created_at, first.created_at);
+    assert_eq!(
+        palisade_server::lookback::store::StoredReport {
+            created_at: first.created_at,
+            ..got
+        },
+        first
+    );
+    let list = store.list(tenant(a), None, 10).await.unwrap();
+    assert_eq!(
+        list.iter().map(|r| r.id).collect::<Vec<_>>(),
+        vec![second.id, first.id]
+    );
+    assert!(list.iter().all(|r| r.report.is_null()));
+    assert_eq!(
+        store.list(tenant(a), first.group, 10).await.unwrap().len(),
+        1
+    );
+    let b_report = readiness_report(0x102, Some(group_b), 1).id;
+    assert_eq!(store.get(tenant(a), b_report).await.unwrap(), None);
+    // The same ID again is refused, not replaced.
+    assert!(store.save(tenant(a), first.clone()).await.is_err());
+    // A report in A cannot name B's group: the foreign key includes
+    // tenant_id.
+    assert!(
+        store
+            .save(tenant(a), readiness_report(0x103, Some(group_b), 0))
+            .await
+            .is_err()
+    );
+
+    // The runtime role cannot update a report, even its own.
+    let database = Database::connect_runtime(&f.settings).unwrap();
+    let mut tx = database.tenant_tx(&TenantScope::one(a)).await.unwrap();
+    let e = sqlx::query("UPDATE palisade.readiness_report SET would_block = 0")
+        .execute(tx.conn())
+        .await
+        .unwrap_err();
+    assert_sqlstate(&e, "42501");
+    tx.rollback().await.unwrap();
+
+    // The structure check covers the new table.
+    let mut conn = f.owner_conn().await;
+    assert!(db::verify_structure(&mut conn).await.unwrap().is_empty());
+    conn.close().await.unwrap();
+}

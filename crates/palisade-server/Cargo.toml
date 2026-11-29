@@ -29,7 +29,8 @@ palisade-proto = { workspace = true, features = ["issuance"] }
 # Reads the serial and key of a device's client certificate (#223).
 palisade-fileid = { workspace = true }
 # The version order and rule model for application grouping (#72) and rule
-# recommendations (#74).
+# recommendations (#74), and the evaluator that replays recorded events for
+# the lookback and readiness report (#71).
 palisade-policy = { workspace = true }
 rustls = { workspace = true }
 serde = { workspace = true }

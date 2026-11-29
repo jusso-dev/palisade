@@ -65,6 +65,7 @@ async fn start() -> Env {
         })
         .with_routes(config::ListenerKind::Admin, dev.service.admin_routes())
         .with_routes(config::ListenerKind::Admin, dev.dev_routes())
+        .with_routes(config::ListenerKind::Admin, dev.readiness_routes())
         .with_routes(config::ListenerKind::Agent, dev.service.agent_routes())
         .start();
     for _ in 0..200 {
@@ -652,6 +653,229 @@ async fn identities_negotiate_once_and_requested_files_are_verified() {
     for path in [repo::PATH_REPO_HAVE, repo::PATH_REPO_IDENTITIES] {
         let r = send(a.clone(), env.agent, &post(path, &big)).await.unwrap();
         assert_eq!(r.status, 413, "{path}");
+    }
+    env.running.shutdown().await;
+}
+
+/// A bundle that allows one hash and leaves everything else to the
+/// implicit deny, in `audit` mode, for the development tenant and group.
+fn audit_bundle(allowed: &str) -> Vec<u8> {
+    use palisade_policy::bundle::compile::{Compiled, Source, compile};
+    use palisade_policy::bundle::{BundleLimits, Header, SourceRevisions, Target, TargetScope};
+    use palisade_policy::library::{Catalogue, Visibility};
+    let doc = serde_json::json!({
+        "schema_version": "1.0.0",
+        "policy": {"id": "01936b2e-8c4a-7b3d-9f21-0a1b2c3d4e5f", "name": "Pilot", "revision": 3,
+                   "mode": "audit", "rule_sets": ["01936b2e-8c4a-7b3d-9f21-0a1b2c3d0001"]},
+        "rule_sets": [{"id": "01936b2e-8c4a-7b3d-9f21-0a1b2c3d0001", "name": "Allow",
+                       "kind": "allowlist", "rules": [
+            {"id": "01936b2e-8c4a-7b3d-9f21-0a1b2c3e0001", "name": "known",
+             "object_types": ["executable"],
+             "match": {"criterion": {"field": "hash.sha256", "operator": "equals", "values": [allowed]}},
+             "action": {"type": "allow"}}]}],
+    });
+    let policy = palisade_policy::model::PolicyDocument::from_json(&doc.to_string())
+        .unwrap()
+        .validate()
+        .unwrap();
+    let cat = Catalogue::new(Vec::new()).unwrap();
+    let p = &policy.document().policy;
+    let source = Source {
+        policy: &policy,
+        catalogue: &cat,
+        from: Visibility::Global,
+        sources: SourceRevisions {
+            policies: vec![(p.id, p.revision)],
+            libraries: Vec::new(),
+        },
+        facts: palisade_policy::analysis::Facts::default(),
+        admin: None,
+    };
+    let tenant =
+        palisade_proto::events::Uuid7::from_str(palisade_server::enrol::dev::DEV_TENANT).unwrap();
+    let group =
+        palisade_proto::events::Uuid7::from_str(palisade_server::enrol::dev::DEV_GROUP).unwrap();
+    let header = Header::new(
+        Target {
+            tenant,
+            scope: TargetScope::Group(group),
+        },
+        3,
+        now().unix_micros(),
+    );
+    let Compiled { bytes, .. } = compile(&source, header, &BundleLimits::DEFAULT).unwrap();
+    bytes
+}
+
+/// An audited execution of `sha` on `device`, `days_ago` days back.
+fn audited(device: palisade_proto::events::HostId, seq: u64, days_ago: i64, sha: &str) -> String {
+    let ts =
+        Timestamp::from_unix_micros(now().unix_micros() - days_ago * 86_400_000_000 - 1_000_000)
+            .unwrap();
+    let prev = if seq == 0 {
+        String::new()
+    } else {
+        format!(",\"prev_hash\":\"{}\"", "ab".repeat(32))
+    };
+    format!(
+        "{{\"schema_version\":\"1.4.0\",\"event_id\":\"019a0000-0000-7000-8000-{seq:012x}\",\
+         \"event_type\":\"exec.decision\",\"category\":\"execution\",\"action\":\"execute\",\
+         \"outcome\":\"audited\",\"mode\":\"audit\",\"severity\":3,\"description\":\"Audited.\",\
+         \"ts\":\"{ts}\",\"clock_synced\":true,\"tenant_id\":\"{}\",\"host\":{{\"id\":\"{}\"}},\
+         \"file\":{{\"hashes\":{{\"sha256\":\"{sha}\"}},\"path_normalised\":\"C:\\\\Tools\\\\t.exe\"}},\
+         \"seq\":{seq}{prev}}}",
+        palisade_server::enrol::dev::DEV_TENANT,
+        device.0,
+    )
+}
+
+#[tokio::test]
+async fn readiness_replays_ingested_events_against_the_published_policy() {
+    let env = start().await;
+    let allowed = "aa".repeat(32);
+    let unknown = "cc".repeat(32);
+    let admin = || client(&env, None);
+
+    // Nothing published yet: the analysis says so.
+    let r = send(admin(), env.admin, &post("/dev/v1/readiness", b""))
+        .await
+        .unwrap();
+    assert_eq!(r.status, 409, "{}", r.body);
+
+    env.dev.publish(&audit_bundle(&allowed), 3).unwrap();
+    let (mtls, device) = enrolled(&env, 40).await;
+    // Eight days of one allowed run and one would-block each.
+    let mut events = Vec::new();
+    for d in 0..8 {
+        let seq = u64::try_from(d).unwrap() * 2;
+        events.push(audited(device, seq, d, &allowed));
+        events.push(audited(device, seq + 1, d, &unknown));
+    }
+    let body = palisade_proto::comms::ingest::write_batch(events.iter().map(String::as_bytes));
+    let r = send(mtls, env.agent, &post("/v1/events", &body))
+        .await
+        .unwrap();
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(r.json()["stored"], 16, "{}", r.body);
+
+    let r = send(admin(), env.admin, &post("/dev/v1/readiness", b"{}"))
+        .await
+        .unwrap();
+    assert_eq!(r.status, 201, "{}", r.body);
+    let stored = r.json();
+    let id = stored["id"].as_str().unwrap().to_owned();
+    assert_eq!(stored["would_block"], 8);
+    assert_eq!(stored["devices"], 1);
+    assert_eq!(stored["devices_ready"], 1, "1 a day is within 2 a day");
+    let report = &stored["report"];
+    assert_eq!(report["policy"][1], 3);
+    assert_eq!(report["totals"]["events"], 16);
+    assert_eq!(report["coverage"], 0.5);
+    assert_eq!(report["top_items"][0]["key"], format!("sha256:{unknown}"));
+
+    // Stricter thresholds: not ready, with the reason.
+    let strict = serde_json::json!({"params": {"max_would_blocks_per_device_per_day": 0}});
+    let r = send(
+        admin(),
+        env.admin,
+        &post("/dev/v1/readiness", strict.to_string().as_bytes()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(r.status, 201, "{}", r.body);
+    assert_eq!(
+        r.json()["report"]["devices"][0]["reasons"],
+        serde_json::json!(["too_many_would_blocks"])
+    );
+
+    // A draft that allows the unknown file too: nothing would block.
+    let mut draft: serde_json::Value = serde_json::from_slice(
+        &serde_json::to_vec(
+            &palisade_policy::bundle::PolicyBundle::decode(
+                &audit_bundle(&allowed),
+                &palisade_policy::bundle::BundleLimits::DEFAULT,
+            )
+            .unwrap()
+            .validate()
+            .unwrap()
+            .document(),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    draft["rule_sets"][0]["rules"][0]["match"]["criterion"]["values"] =
+        serde_json::json!([allowed, unknown]);
+    let body = serde_json::json!({"candidate": draft});
+    let r = send(
+        admin(),
+        env.admin,
+        &post("/dev/v1/readiness", body.to_string().as_bytes()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(r.status, 201, "{}", r.body);
+    assert_eq!(
+        r.json()["report"]["candidate"]["newly_allowed"],
+        serde_json::json!([])
+    );
+    assert_eq!(
+        r.json()["report"]["candidate"]["summary"]["changed_outcome"],
+        8,
+        "audit to allowed is not a block either way"
+    );
+
+    // Read back: the list has summaries, the report its items.
+    let r = send(admin(), env.admin, &get_request("/dev/v1/readiness"))
+        .await
+        .unwrap();
+    assert_eq!(r.status, 200);
+    assert_eq!(r.json()["reports"].as_array().unwrap().len(), 3);
+    assert!(r.json()["reports"][0]["report"].is_null());
+    let r = send(
+        admin(),
+        env.admin,
+        &get_request(&format!("/dev/v1/readiness/{id}/items?simulated=true")),
+    )
+    .await
+    .unwrap();
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(r.json()["items"].as_array().unwrap().len(), 1);
+    let r = send(
+        admin(),
+        env.admin,
+        &get_request(&format!("/dev/v1/readiness/{id}/items?simulated=false")),
+    )
+    .await
+    .unwrap();
+    assert!(r.json()["items"].as_array().unwrap().is_empty());
+    for (path, status) in [
+        (format!("/dev/v1/readiness/{id}"), 200),
+        (format!("/dev/v1/readiness/{id}/items?simulated=maybe"), 400),
+        ("/dev/v1/readiness/nope".to_owned(), 400),
+        (
+            "/dev/v1/readiness/019a0000-0000-7000-8000-00000000dead".to_owned(),
+            404,
+        ),
+    ] {
+        let r = send(admin(), env.admin, &get_request(&path)).await.unwrap();
+        assert_eq!(r.status, status, "{path}: {}", r.body);
+    }
+    for bad in [
+        &b"nope"[..],
+        br#"{"params": {"period_days": 0}}"#,
+        br#"{"policy": {"schema_version": "1.0.0"}}"#,
+        br#"{"candidate": 3}"#,
+    ] {
+        let r = send(admin(), env.admin, &post("/dev/v1/readiness", bad))
+            .await
+            .unwrap();
+        assert!(
+            r.status == 400 || r.status == 422,
+            "{}: {} {}",
+            String::from_utf8_lossy(bad),
+            r.status,
+            r.body
+        );
     }
     env.running.shutdown().await;
 }
