@@ -36,7 +36,7 @@
             const path_to_root = "../../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../../searchindex-8d4a0974.js";
+            window.path_to_searchindex_js = "../../searchindex-3126ea31.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../../toc-46f65d55.js"></script>
@@ -204,6 +204,7 @@ palisade-server migrate status  --config &lt;PATH&gt; # applied vs embedded migr
 palisade-server migrate verify  --config &lt;PATH&gt; # checksums and row-level security checks
 palisade-server version
 palisade-server dev-server &lt;DIR&gt; [--admin-port 8443] [--agent-port 8444]   # development only
+palisade-server dev-unlock &lt;DIR&gt; --device &lt;ID&gt; --op stop[,uninstall]      # development only
 </code></pre>
 <p><code>--config</code> can also come from <code>PALISADE_CONFIG</code>. Exit codes: <code>0</code> success (including a
 completed shutdown), <code>1</code> runtime failure, <code>2</code> invalid configuration or command line. <code>migrate status</code> exits <code>3</code> when migrations are pending.</p>
@@ -534,6 +535,7 @@ the console events above on Windows.</p>
 </ul>
 <p>State is behind the <code>EnrolStore</code> trait. Today the only store is <code>MemoryStore</code>, which keeps everything in memory. The Postgres tables (<code>registration_code</code>, <code>device</code>, <code>device_certificate</code> with RLS) are still to come under <a href="https://github.com/jusso-dev/palisade/issues/127">#127</a>, as is loading a production issuing CA from the ceremony (#15, #224). So <code>serve</code> does not mount these routes yet.</p>
 <p><code>dev-server</code> is the development path for the fake agent (<a href="https://github.com/jusso-dev/palisade/issues/334">#334</a>). It generates a throwaway CA, writes the TLS files and a <code>server.toml</code> into <code>&lt;DIR&gt;</code>, and serves enrolment, check-in and event upload on loopback. It prints a registration code and the CA pin (<code>sha256/&lt;hex&gt;</code> of the root key) to give the agent. The root certificate is written to <code>&lt;DIR&gt;/root.crt</code>. Uploaded events are kept in memory and appended to <code>&lt;DIR&gt;/events.jsonl</code>, one canonical event per line. <code>cargo xtask e2e</code> runs it with the fake agent (<a href="../../docs/dev/unix.html#the-fake-agent-and-a-development-server">docs/dev/unix.md</a>). Its admin listener also has unauthenticated, loopback-only development routes for the file repository: <code>POST /dev/v1/devices/{device}/commands</code> queues a command (for example <code>{"type":"upload_file","id":"&lt;uuidv7&gt;","sha256":"&lt;hex&gt;","reason":"triage","max_size":1048576,"requested_by":"me"}</code>), and <code>GET /dev/v1/repo/identities/{sha256}</code> and <code>GET /dev/v1/repo/files/{sha256}</code> return what arrived. The real admin API, with access control and audit, is #229.</p>
+<p>The development trust set also lists an <code>unlock-token</code> key, written to <code>&lt;DIR&gt;/unlock-token.key</code> (mode 0600 on Unix). <code>dev-unlock &lt;DIR&gt; --device &lt;ID&gt; --op stop,uninstall</code> prints a single-use break-glass unlock token (<a href="https://github.com/jusso-dev/palisade/issues/222">#222</a>) for that enrolled device, valid for an hour, which the agent accepts as <code>UNLOCK_TOKEN=</code> or <code>--unlock-stop=</code>. <code>cargo xtask vm hosted</code> uses it to stop and remove an enrolled agent. Production servers have no unlock key and no such command; issuance through the admin API is later work.</p>
 <hr>
 <p><small>Source: <a href="https://github.com/jusso-dev/palisade/blob/main/crates/palisade-server/README.md"><code>crates/palisade-server/README.md</code></a> on GitHub.</small></p>
 

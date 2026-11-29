@@ -36,7 +36,7 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-8d4a0974.js";
+            window.path_to_searchindex_js = "../searchindex-3126ea31.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-46f65d55.js"></script>
@@ -518,7 +518,8 @@ to ship: tags are public.</p>
 <li>On a Windows machine, check a package: <code>Get-AuthenticodeSignature Palisade-0.2.0-x64.msi</code>.
 It should be valid and timestamped.</li>
 <li>Install it on a test machine or VM, silently, and check the service runs
-(<a href="packaging.html#properties">packaging.md</a>). The VM harness automates this (#26).</li>
+(<a href="packaging.html#properties">packaging.md</a>). <code>cargo xtask vm hosted --disposable</code> automates
+this on a throwaway machine (<a href="testing.html#windows-integration-harness">testing.md</a>).</li>
 <li>Check the release is marked as a pre-release exactly when its version has <code>-alpha</code>, <code>-beta</code>
 or <code>-rc</code>.</li>
 </ol>

@@ -37,7 +37,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-8d4a0974.js";
+            window.path_to_searchindex_js = "searchindex-3126ea31.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-46f65d55.js"></script>
@@ -5347,6 +5347,7 @@ Commands:
   version       Print the version
   migrate       Manage the database schema. Uses the `[database.migration]` login (the schema owner) for `up`, and either login for the others
   dev-server    Development only: generate a throwaway CA and TLS files in DIR, then serve enrolment (admin listener), check-in and event upload (agent listener) on loopback with an in-memory store. Prints the registration code and the CA pin for the agent, and appends uploaded events to DIR/events.jsonl. Nothing survives a restart (#223, #334)
+  dev-unlock    Development only: print a single-use break-glass unlock token (#222) for DEVICE, valid for an hour, signed with the unlock key a `dev-server` wrote to DIR. Its trust set lists that key
   help          Print this message or the help of the given subcommand(s)
 
 Options:
@@ -7694,6 +7695,7 @@ palisade-server migrate status  --config &lt;PATH&gt; # applied vs embedded migr
 palisade-server migrate verify  --config &lt;PATH&gt; # checksums and row-level security checks
 palisade-server version
 palisade-server dev-server &lt;DIR&gt; [--admin-port 8443] [--agent-port 8444]   # development only
+palisade-server dev-unlock &lt;DIR&gt; --device &lt;ID&gt; --op stop[,uninstall]      # development only
 </code></pre>
 <p><code>--config</code> can also come from <code>PALISADE_CONFIG</code>. Exit codes: <code>0</code> success (including a
 completed shutdown), <code>1</code> runtime failure, <code>2</code> invalid configuration or command line. <code>migrate status</code> exits <code>3</code> when migrations are pending.</p>
@@ -8024,6 +8026,7 @@ the console events above on Windows.</p>
 </ul>
 <p>State is behind the <code>EnrolStore</code> trait. Today the only store is <code>MemoryStore</code>, which keeps everything in memory. The Postgres tables (<code>registration_code</code>, <code>device</code>, <code>device_certificate</code> with RLS) are still to come under <a href="https://github.com/jusso-dev/palisade/issues/127">#127</a>, as is loading a production issuing CA from the ceremony (#15, #224). So <code>serve</code> does not mount these routes yet.</p>
 <p><code>dev-server</code> is the development path for the fake agent (<a href="https://github.com/jusso-dev/palisade/issues/334">#334</a>). It generates a throwaway CA, writes the TLS files and a <code>server.toml</code> into <code>&lt;DIR&gt;</code>, and serves enrolment, check-in and event upload on loopback. It prints a registration code and the CA pin (<code>sha256/&lt;hex&gt;</code> of the root key) to give the agent. The root certificate is written to <code>&lt;DIR&gt;/root.crt</code>. Uploaded events are kept in memory and appended to <code>&lt;DIR&gt;/events.jsonl</code>, one canonical event per line. <code>cargo xtask e2e</code> runs it with the fake agent (<a href="#the-fake-agent-and-a-development-server">docs/dev/unix.md</a>). Its admin listener also has unauthenticated, loopback-only development routes for the file repository: <code>POST /dev/v1/devices/{device}/commands</code> queues a command (for example <code>{"type":"upload_file","id":"&lt;uuidv7&gt;","sha256":"&lt;hex&gt;","reason":"triage","max_size":1048576,"requested_by":"me"}</code>), and <code>GET /dev/v1/repo/identities/{sha256}</code> and <code>GET /dev/v1/repo/files/{sha256}</code> return what arrived. The real admin API, with access control and audit, is #229.</p>
+<p>The development trust set also lists an <code>unlock-token</code> key, written to <code>&lt;DIR&gt;/unlock-token.key</code> (mode 0600 on Unix). <code>dev-unlock &lt;DIR&gt; --device &lt;ID&gt; --op stop,uninstall</code> prints a single-use break-glass unlock token (<a href="https://github.com/jusso-dev/palisade/issues/222">#222</a>) for that enrolled device, valid for an hour, which the agent accepts as <code>UNLOCK_TOKEN=</code> or <code>--unlock-stop=</code>. <code>cargo xtask vm hosted</code> uses it to stop and remove an enrolled agent. Production servers have no unlock key and no such command; issuance through the admin API is later work.</p>
 <hr>
 <p><small>Source: <a href="https://github.com/jusso-dev/palisade/blob/main/crates/palisade-server/README.md"><code>crates/palisade-server/README.md</code></a> on GitHub.</small></p>
 <div style="break-before: page; page-break-before: always;"></div>
@@ -14641,6 +14644,115 @@ let decision = subject(&amp;facts().sha256('a')).decide(&amp;policy);</code></pr
 <h3 id="unwrap-in-tests"><a class="header" href="#unwrap-in-tests">Unwrap in tests</a></h3>
 <p><code>clippy.toml</code> allows <code>unwrap</code> and <code>expect</code> inside <code>#[test]</code> functions. Helpers outside them need
 <code>#![allow(clippy::unwrap_used)]</code> at the top of the test file, with a comment that says why.</p>
+<h2 id="windows-integration-harness"><a class="header" href="#windows-integration-harness">Windows integration harness</a></h2>
+<p><code>cargo xtask vm</code> is the Windows integration test harness (#26). This first part runs on what
+GitHub-hosted Windows runners offer. They are disposable VMs themselves, so the harness installs
+Palisade straight onto the runner with no nested hypervisor. The CI <code>package</code> job runs it on
+<code>windows-latest</code> (x64) and <code>windows-11-arm</code> (ARM64), after the package smoke test.</p>
+<pre><code class="language-sh">cargo xtask vm scenarios          # every scenario, and which need a real VM
+cargo xtask vm hosted --current target/dist/current --next target/dist/next --disposable
+</code></pre>
+<p><code>vm hosted</code> installs a service and changes HKLM, so it refuses to run unless it is given
+<code>--disposable</code> or <code>CI=true</code> is set. Only run it on a throwaway machine. It builds and starts
+<code>palisade-server dev-server</code> on free loopback ports, then runs these scenarios in order:</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Scenario</th><th>Checks</th></tr>
+</thead>
+<tbody>
+<tr><td><code>install</code></td><td>The package installs silently (<code>NO_TRAY=1 MODE=audit</code>), and the service is running</td></tr>
+<tr><td><code>enrol</code></td><td>Pointed at the dev server, the service enrols: the server logs <code>enrol.succeeded</code>, and <code>%ProgramData%\Palisade\data\identity.bin</code> exists</td></tr>
+<tr><td><code>check-in</code></td><td>The server logs an <code>agent.checkin</code> from the service</td></tr>
+<tr><td><code>policy-delivery</code></td><td>Skipped for now: the dev server cannot publish a bundle from outside its process yet (#451)</td></tr>
+<tr><td><code>upgrade</code></td><td>The <code>--bump-patch</code> package upgrades it; the service runs and <code>pal.exe</code>'s version resource (<code>VersionInfo.FileVersion</code>) is the new version. <code>--bump-patch</code> changes the resource, not the crate version <code>pal --version</code> prints</td></tr>
+<tr><td><code>check-in-after-upgrade</code></td><td>The upgraded service checks in again without enrolling again, so its identity was kept. Only check-ins after the upgrade's installer returned count, when the old service had stopped</td></tr>
+<tr><td><code>uninstall-protection</code></td><td>No allow entry gives standard users (<code>BU</code>, <code>IU</code>, <code>AU</code>, <code>WD</code>) the right to start, stop, pause, reconfigure, delete, re-ACL or take ownership of the service, in any form (<code>RP</code>, generic <code>GX</code> or <code>GA</code>, or a numeric mask), and they cannot write to the program folder or to any installed executable</td></tr>
+<tr><td><code>uninstall-needs-token</code></td><td>On the enrolled device, <code>msiexec /x</code> without an unlock token fails, its log shows <code>UnlockForUninstall</code> refusing it (not some other failure, such as 1618), and the service and program files stay: stop and uninstall protection (#220, #222) holds</td></tr>
+<tr><td><code>corpus-check</code></td><td>The OS-file corpus hook for #331 (below), against the upgraded package, so selecting it adds <code>upgrade</code>; skipped without <code>--corpus-command</code></td></tr>
+<tr><td><code>uninstall</code></td><td>The package is removed, along with the service and the program files. It is always attempted once <code>install</code> was attempted, but removal is not guaranteed: issuing the unlock token or <code>msiexec /x</code> can fail and leave the package installed. A hosted runner is discarded after the job; on your own machine, remove it by hand as an administrator (below) or discard the VM. If neither package is installed (an install that rolled back), it passes when no service or program file is left</td></tr>
+</tbody>
+</table>
+</div>
+<p>A selection of local-only scenarios alone (<code>--scenario server-core</code>) only reports their skips: it
+builds and starts nothing and needs no packages.</p>
+<p>A scenario whose prerequisite did not pass is skipped with that reason; it is never run on a
+broken machine. The service reads its server settings from its environment until the installer
+writes them to the agent configuration (#57). The harness sets them in the service's
+<code>Environment</code> registry value, which only SYSTEM and Administrators can read, then restarts the
+service: the service control manager hands a service its environment only when it starts it. A
+major upgrade removes and recreates the service, and the value with it, so the harness writes it
+again after the upgrade. It passes the values to PowerShell through the environment, never on a
+command line, and removes them before uninstalling.</p>
+<p>Once the device has enrolled, the agent refuses <code>STOP</code> and the installer refuses to remove it
+without a break-glass unlock token (#220, #222). The dev server's trust set lists an
+<code>unlock-token</code> key, and <code>palisade-server dev-unlock &lt;dir&gt; --device &lt;id&gt; --op stop,uninstall</code>
+(development only) prints a single-use token signed with it, valid for an hour. The harness asks
+for one each time it needs one: a <code>stop</code> token, redeemed with
+<code>palisade-agent --unlock-stop=&lt;token&gt;</code>, before it restarts the upgraded service, and
+<code>UNLOCK_TOKEN=&lt;token&gt;</code> for the upgrade and the final removal. The tokens are redacted like the
+registration code. When an <code>msiexec</code> run fails, the job log shows its verbose log around the
+failed action (redacted the same way). It restarts the service with <code>sc.exe stop</code> and <code>sc.exe start</code>, because
+<code>Restart-Service</code> first lists dependent services, a right the hardened service DACL does not give
+Administrators. It runs Windows PowerShell 5.1 without
+<code>PSModulePath</code>, because a CI step started from PowerShell 7 leaves 7.x module folders there that
+5.1 cannot load. The program folder check reads the SDDL of the folder and of each installed executable with
+<code>icacls /save</code> rather than <code>Get-Acl</code>, and fails closed on rights it does not recognise. Removal is
+confirmed with <code>sc.exe query</code>: only error 1060 (no such service) counts as removed, never a
+query that failed. A dev server log that cannot be read fails the scenario rather than counting
+as no events.</p>
+<p>The results go to <code>--out</code> (default <code>target/vm-results/hosted</code>):</p>
+<ul>
+<li><code>junit.xml</code>, with one test case per scenario, a skip reason for every skipped one, and a
+failure message for every failed one;</li>
+<li><code>summary.md</code>, which is also added to the job summary;</li>
+<li><code>logs/</code>: the installer logs, the agent's own logs, the dev server's log and events, the System
+and Application event logs (<code>.evtx</code>) with their Palisade entries as text
+(<code>System-palisade.txt</code>, <code>Application-palisade.txt</code>), the program folder's ACL, and the
+service's configuration, state (<code>service-queryex-at-failure.txt</code> is saved at the first
+failure, before <code>uninstall</code> removes the service) and security descriptor. The registration code is redacted
+from every text file collected.</li>
+</ul>
+<p>No artefact action is on the CI allowlist (<a href="#runner-and-action-policy">ci.md</a>), so CI shows
+the report in the job summary (<code>cargo xtask test-summary</code>) rather than uploading the logs. When a
+scenario fails, the harness also prints the end of the agent's log, the dev server's log, the
+newest Palisade event-log entries (whole entries) and the service state at the first failure
+and now into the job log, in collapsible groups, with the
+registration code redacted. An <code>enrol</code> or check-in failure message carries the agent's last log
+lines too. Run it on a disposable VM to keep the full files.</p>
+<p>If <code>uninstall</code> fails on your own machine, remove the package by hand from an elevated prompt,
+with a token for the enrolled device (the device ID is in the dev server's <code>enrol.succeeded</code> log
+line): <code>palisade-server dev-unlock &lt;out&gt;/server --device &lt;id&gt; --op uninstall</code>, then
+<code>msiexec /x &lt;package&gt;.msi UNLOCK_TOKEN=&lt;token&gt;</code>. Check that <code>sc.exe query PalisadeAgent</code> reports
+error 1060 and that <code>%ProgramFiles%\Palisade</code> is gone. If the dev server's directory is gone too,
+no token can be issued: discard the VM.</p>
+<h3 id="corpus-hook-331"><a class="header" href="#corpus-hook-331">Corpus hook (#331)</a></h3>
+<p><code>--corpus-command &lt;powershell&gt;</code> runs that command after the upgrade, on the runner, as
+<code>corpus-check</code>. It gets two environment variables: <code>PALISADE_PAL</code>, the installed <code>pal.exe</code>, and
+<code>PALISADE_CORPUS_OUT</code>, a folder inside <code>--out</code> for its output. A non-zero exit fails the
+scenario. A planned <code>cargo xtask gen-fileid-fixtures</code> command (#331, not available yet) will plug
+in here to read the OS's own values for the corpus with the OS tooling, and with osquery as a
+test-only cross-check.</p>
+<h3 id="what-still-needs-real-vms"><a class="header" href="#what-still-needs-real-vms">What still needs real VMs</a></h3>
+<p>These scenarios are listed and always skipped on hosted runners, with the reason. They need the
+hypervisor back ends, image builds and scenario DSL that the rest of #26 describes:</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Scenario</th><th>Why not on a hosted runner</th></tr>
+</thead>
+<tbody>
+<tr><td><code>reboot-persistence</code></td><td>A reboot ends the job</td></tr>
+<tr><td><code>server-core</code></td><td>Hosted images are Desktop Experience</td></tr>
+<tr><td><code>domain-controller</code></td><td>Needs a domain controller VM</td></tr>
+<tr><td><code>rds-session-host</code></td><td>Needs a multi-session host with several users</td></tr>
+<tr><td><code>sysprep-clone</code></td><td>Needs sysprep and a second VM</td></tr>
+<tr><td><code>driver-test-signing</code></td><td>Needs test signing on, Secure Boot off and a reboot (#8)</td></tr>
+</tbody>
+</table>
+</div>
+<p>The E8 file-type by location matrix, run-as-user execution checks, ETW traces and the
+<code>VmBackend</code> trait are also still to come in #26.</p>
 <h2 id="property-tests"><a class="header" href="#property-tests">Property tests</a></h2>
 <p>Property tests use <a href="https://docs.rs/proptest"><code>proptest</code></a>. Use them for invariants that must hold
 for every input: parsers never panic and respect their limits, serialisation round-trips, and
@@ -14930,7 +15042,7 @@ type.</p>
 <tr><td><code>runner-guard</code></td><td>ubuntu-latest</td><td><code>cargo xtask check-workflows</code> (<a href="#runner-and-action-policy">Runner and action policy</a>), <code>cargo xtask adr lint</code> (ADR format and index, <a href="#index-and-tooling">docs/adr/PROCESS.md</a>), and the tests of the snapshot script (<code>bash .github/scripts/main-snapshot.test.sh</code>)</td></tr>
 <tr><td><code>doc-checks</code></td><td>ubuntu-latest</td><td><code>cargo xtask threat-coverage</code>: the threat model's tables are complete and consistent, and every test, fuzz target and CI check it cites exists (<a href="#keeping-it-current">threat model</a>)</td></tr>
 <tr><td><code>workflow-lint</code></td><td>ubuntu-latest</td><td><code>actionlint</code> (checksum-verified release) and <code>zizmor --offline</code></td></tr>
-<tr><td><code>package</code></td><td>windows-latest (x64), windows-11-arm (ARM64, native)</td><td><code>cargo xtask dist --msi --sign none</code>, then the same with <code>--bump-patch</code>, then <code>packaging/wix/smoke-test.ps1</code>: install, upgrade, downgrade, repair and removal of the package on the runner (<a href="#tests-in-ci">packaging.md</a>)</td></tr>
+<tr><td><code>package</code></td><td>windows-latest (x64), windows-11-arm (ARM64, native)</td><td><code>cargo xtask dist --msi --sign none</code>, then the same with <code>--bump-patch</code>, then <code>packaging/wix/smoke-test.ps1</code>: install, upgrade, downgrade, repair and removal of the package on the runner (<a href="#tests-in-ci">packaging.md</a>); then <code>cargo xtask vm hosted</code>, the integration harness: install, enrol with a dev server, check in, upgrade, protection hooks, uninstall, with the report in the job summary (<a href="#windows-integration-harness">testing.md</a>)</td></tr>
 <tr><td><code>sign-test</code></td><td>windows-latest</td><td>Code signing end to end with throwaway certificates made on the runner and deleted: <code>cargo xtask dist --msi --sign test-ca</code>, <code>cargo xtask release verify</code> of every signature including inside the packages, then <code>packaging/sign/ci-test.ps1</code> (the <code>pfx</code> signer with a canary password that must not appear in the output, and a signed package of unsigned executables that verification must reject). No secrets (<a href="#dry-run-on-pull-requests">releasing.md</a>)</td></tr>
 <tr><td><code>installed-package</code></td><td>windows-latest</td><td><code>cargo test -p palisade-fileid --features os-trust --test package_installed</code> with <code>PALISADE_INSTALL_TEST_PACKAGE=1</code>: packs and signs a test package with a throwaway self-signed certificate made on the runner, trusts it in the machine's TrustedPeople store, installs it, checks every user's package listing (stub flag and users), executable mapping and app execution alias resolution, then removes the package and the certificate. Then the <code>win::package_manager</code> unit tests. No secrets (#333)</td></tr>
 <tr><td><code>server-image</code></td><td>ubuntu-latest</td><td><code>cargo xtask dist</code> (the Linux server binary), <code>podman build</code> of <code>packaging/server/Containerfile</code>, and <code>palisade-server version</code> in the image</td></tr>
@@ -15289,7 +15401,8 @@ or an action is a reviewed change to <code>xtask/src/workflows.rs</code>.</p>
 builds, including forks, cannot poison them.</li>
 <li>Superseded PR runs are cancelled; pushes to <code>main</code> always finish.</li>
 <li>Every job has a <code>timeout-minutes</code> (30, or 60 for the test and coverage
-matrices and the weekly fuzz jobs).</li>
+matrices and the weekly fuzz jobs, or 90 for <code>package</code>, which also runs
+the integration harness).</li>
 <li>CI sets <code>CARGO_TERM_COLOR=always</code>, <code>CARGO_INCREMENTAL=0</code> and
 <code>RUST_BACKTRACE=1</code>.</li>
 <li>Every Cargo command uses <code>--locked</code>, so CI builds exactly <code>Cargo.lock</code>.
@@ -15603,9 +15716,12 @@ token: a signed, time-limited token for this device, issued by the server (<code
 <pre><code class="language-bat">msiexec /x Palisade-0.1.0-x64.msi /qn UNLOCK_TOKEN=ABCDE-FGHJK-...
 msiexec /i Palisade-0.1.1-x64.msi /qn UNLOCK_TOKEN=ABCDE-FGHJK-...
 </code></pre>
-<p>Before the services are stopped, a deferred custom action runs the installed agent as SYSTEM, with
-its target hidden from the log: <code>palisade-agent --unlock-uninstall=&lt;token&gt;</code> for removal, and
-<code>--unlock-stop=&lt;token&gt;</code> for an upgrade or repair. The agent:</p>
+<p>Before the services are stopped, a custom action runs the installed agent with its target hidden
+from the log: <code>palisade-agent --unlock-uninstall=&lt;token&gt;</code> for removal, deferred, as SYSTEM, and
+<code>--unlock-stop=&lt;token&gt;</code> for an upgrade or repair. The upgrade's action is immediate and runs before
+<code>InstallInitialize</code>, as the administrator running the installer, so run an upgrade from an elevated
+prompt: the old version is removed right after <code>InstallInitialize</code>, and Windows Installer fails an
+upgrade whose install script has anything before that removal (error 2613). The agent:</p>
 <ol>
 <li>verifies the token offline against the device's trust set: the signature by an <code>unlock-token</code>
 key, the device and tenant, the operation, and the validity window, whose end must also be after
@@ -15717,7 +15833,8 @@ enrolment and the event pipeline.</p>
 <tr><td>Package install, upgrade, repair, removal, service, ACLs, token hand-over</td><td>CI <code>package</code> job, Windows x64 (<code>windows-latest</code>, a Server edition with a desktop) and Windows 11 ARM64 (<code>windows-11-arm</code>), natively</td></tr>
 <tr><td>Notifier autostart left out on Server Core</td><td>Package table check in <code>xtask</code> tests; the smoke test follows the runner's installation type, which on the hosted runners is never Server Core</td></tr>
 <tr><td>Profile detection, device class, seal and clone states</td><td>Unit tests on the mock registry, on every OS</td></tr>
-<tr><td>Server Core, domain controller, session host, multi-session client, sysprep and clones on real machines</td><td>Not yet: the VM harness (#26). Until then they are verified only by the unit tests above</td></tr>
+<tr><td>Install, enrolment with a server, check-in, upgrade keeping the identity, service and program-folder protection, removal</td><td>CI <code>package</code> job, after the smoke test: <code>cargo xtask vm hosted</code> (<a href="#windows-integration-harness">testing.md</a>)</td></tr>
+<tr><td>Server Core, domain controller, session host, multi-session client, sysprep and clones on real machines</td><td>Not yet: listed as local-only scenarios of the VM harness (#26). Until then they are verified only by the unit tests above</td></tr>
 </tbody>
 </table>
 </div>
@@ -15731,7 +15848,8 @@ properties, no PDBs, exactly the shipped executables, no custom action code, tha
 custom actions set properties, stop with an error, run <code>sc.exe</code> on the two services, or hand
 the token to the agent (deferred, as SYSTEM, hidden target), that the unelevated
 user-interface sequence never reads the settings key or defaults <code>MODE</code>, and that the old
-version is removed inside the install transaction;</li>
+version is removed inside the install transaction with nothing writing the install script
+before it (error 2613; <code>cargo xtask dist</code> checks the sources for this too);</li>
 <li>refuses an unknown <code>MODE</code> and a plain-HTTP <code>SERVER_URL</code>;</li>
 <li>installs silently with every property set, then checks the service (state, start type,
 no delayed start, account, command line, recovery after 1, 5 and 30 seconds and on non-crash
@@ -15747,7 +15865,8 @@ the service runs the new binaries;</li>
 <li>uninstalls and checks the service, files, settings and autostart entry are gone;</li>
 <li>plants a data folder with a permissive, non-inheriting ACL, as a standard user could, then
 installs offline with <code>SKIP_ENROLL</code>, <code>NO_TRAY</code>, <code>ADD_TO_PATH</code> and <code>MODE=enforce</code> and checks the
-planted folder's ACL was replaced; upgrades it; repairs it with the basic user interface and
+planted folder's ACL was replaced; upgrades it with an <code>UNLOCK_TOKEN</code> (not enrolled, so the
+agent allows it; the token must stay out of the log); repairs it with the basic user interface and
 checks the settings and <code>MODE</code> are kept; damages the stored <code>MODE</code> and checks it can still be
 removed. Windows Installer runs the user-interface sequence only with reduced or full UI, which
 need a person, so that sequence is checked through the package tables above;</li>
@@ -16134,7 +16253,8 @@ to ship: tags are public.</p>
 <li>On a Windows machine, check a package: <code>Get-AuthenticodeSignature Palisade-0.2.0-x64.msi</code>.
 It should be valid and timestamped.</li>
 <li>Install it on a test machine or VM, silently, and check the service runs
-(<a href="#properties">packaging.md</a>). The VM harness automates this (#26).</li>
+(<a href="#properties">packaging.md</a>). <code>cargo xtask vm hosted --disposable</code> automates
+this on a throwaway machine (<a href="#windows-integration-harness">testing.md</a>).</li>
 <li>Check the release is marked as a pre-release exactly when its version has <code>-alpha</code>, <code>-beta</code>
 or <code>-rc</code>.</li>
 </ol>

@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"constant":["DEV_GROUP","DEV_TENANT","EVENTS_FILE"],"struct":["DevServer"]};
+window.SIDEBAR_ITEMS = {"constant":["DEV_ADMIN","DEV_GROUP","DEV_TENANT","EVENTS_FILE","UNLOCK_KEY_FILE"],"fn":["issue_unlock"],"struct":["DevServer"]};

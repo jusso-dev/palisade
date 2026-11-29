@@ -36,7 +36,7 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-8d4a0974.js";
+            window.path_to_searchindex_js = "../searchindex-3126ea31.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-46f65d55.js"></script>
@@ -337,6 +337,115 @@ let decision = subject(&amp;facts().sha256('a')).decide(&amp;policy);</code></pr
 <h3 id="unwrap-in-tests"><a class="header" href="#unwrap-in-tests">Unwrap in tests</a></h3>
 <p><code>clippy.toml</code> allows <code>unwrap</code> and <code>expect</code> inside <code>#[test]</code> functions. Helpers outside them need
 <code>#![allow(clippy::unwrap_used)]</code> at the top of the test file, with a comment that says why.</p>
+<h2 id="windows-integration-harness"><a class="header" href="#windows-integration-harness">Windows integration harness</a></h2>
+<p><code>cargo xtask vm</code> is the Windows integration test harness (#26). This first part runs on what
+GitHub-hosted Windows runners offer. They are disposable VMs themselves, so the harness installs
+Palisade straight onto the runner with no nested hypervisor. The CI <code>package</code> job runs it on
+<code>windows-latest</code> (x64) and <code>windows-11-arm</code> (ARM64), after the package smoke test.</p>
+<pre><code class="language-sh">cargo xtask vm scenarios          # every scenario, and which need a real VM
+cargo xtask vm hosted --current target/dist/current --next target/dist/next --disposable
+</code></pre>
+<p><code>vm hosted</code> installs a service and changes HKLM, so it refuses to run unless it is given
+<code>--disposable</code> or <code>CI=true</code> is set. Only run it on a throwaway machine. It builds and starts
+<code>palisade-server dev-server</code> on free loopback ports, then runs these scenarios in order:</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Scenario</th><th>Checks</th></tr>
+</thead>
+<tbody>
+<tr><td><code>install</code></td><td>The package installs silently (<code>NO_TRAY=1 MODE=audit</code>), and the service is running</td></tr>
+<tr><td><code>enrol</code></td><td>Pointed at the dev server, the service enrols: the server logs <code>enrol.succeeded</code>, and <code>%ProgramData%\Palisade\data\identity.bin</code> exists</td></tr>
+<tr><td><code>check-in</code></td><td>The server logs an <code>agent.checkin</code> from the service</td></tr>
+<tr><td><code>policy-delivery</code></td><td>Skipped for now: the dev server cannot publish a bundle from outside its process yet (#451)</td></tr>
+<tr><td><code>upgrade</code></td><td>The <code>--bump-patch</code> package upgrades it; the service runs and <code>pal.exe</code>'s version resource (<code>VersionInfo.FileVersion</code>) is the new version. <code>--bump-patch</code> changes the resource, not the crate version <code>pal --version</code> prints</td></tr>
+<tr><td><code>check-in-after-upgrade</code></td><td>The upgraded service checks in again without enrolling again, so its identity was kept. Only check-ins after the upgrade's installer returned count, when the old service had stopped</td></tr>
+<tr><td><code>uninstall-protection</code></td><td>No allow entry gives standard users (<code>BU</code>, <code>IU</code>, <code>AU</code>, <code>WD</code>) the right to start, stop, pause, reconfigure, delete, re-ACL or take ownership of the service, in any form (<code>RP</code>, generic <code>GX</code> or <code>GA</code>, or a numeric mask), and they cannot write to the program folder or to any installed executable</td></tr>
+<tr><td><code>uninstall-needs-token</code></td><td>On the enrolled device, <code>msiexec /x</code> without an unlock token fails, its log shows <code>UnlockForUninstall</code> refusing it (not some other failure, such as 1618), and the service and program files stay: stop and uninstall protection (#220, #222) holds</td></tr>
+<tr><td><code>corpus-check</code></td><td>The OS-file corpus hook for #331 (below), against the upgraded package, so selecting it adds <code>upgrade</code>; skipped without <code>--corpus-command</code></td></tr>
+<tr><td><code>uninstall</code></td><td>The package is removed, along with the service and the program files. It is always attempted once <code>install</code> was attempted, but removal is not guaranteed: issuing the unlock token or <code>msiexec /x</code> can fail and leave the package installed. A hosted runner is discarded after the job; on your own machine, remove it by hand as an administrator (below) or discard the VM. If neither package is installed (an install that rolled back), it passes when no service or program file is left</td></tr>
+</tbody>
+</table>
+</div>
+<p>A selection of local-only scenarios alone (<code>--scenario server-core</code>) only reports their skips: it
+builds and starts nothing and needs no packages.</p>
+<p>A scenario whose prerequisite did not pass is skipped with that reason; it is never run on a
+broken machine. The service reads its server settings from its environment until the installer
+writes them to the agent configuration (#57). The harness sets them in the service's
+<code>Environment</code> registry value, which only SYSTEM and Administrators can read, then restarts the
+service: the service control manager hands a service its environment only when it starts it. A
+major upgrade removes and recreates the service, and the value with it, so the harness writes it
+again after the upgrade. It passes the values to PowerShell through the environment, never on a
+command line, and removes them before uninstalling.</p>
+<p>Once the device has enrolled, the agent refuses <code>STOP</code> and the installer refuses to remove it
+without a break-glass unlock token (#220, #222). The dev server's trust set lists an
+<code>unlock-token</code> key, and <code>palisade-server dev-unlock &lt;dir&gt; --device &lt;id&gt; --op stop,uninstall</code>
+(development only) prints a single-use token signed with it, valid for an hour. The harness asks
+for one each time it needs one: a <code>stop</code> token, redeemed with
+<code>palisade-agent --unlock-stop=&lt;token&gt;</code>, before it restarts the upgraded service, and
+<code>UNLOCK_TOKEN=&lt;token&gt;</code> for the upgrade and the final removal. The tokens are redacted like the
+registration code. When an <code>msiexec</code> run fails, the job log shows its verbose log around the
+failed action (redacted the same way). It restarts the service with <code>sc.exe stop</code> and <code>sc.exe start</code>, because
+<code>Restart-Service</code> first lists dependent services, a right the hardened service DACL does not give
+Administrators. It runs Windows PowerShell 5.1 without
+<code>PSModulePath</code>, because a CI step started from PowerShell 7 leaves 7.x module folders there that
+5.1 cannot load. The program folder check reads the SDDL of the folder and of each installed executable with
+<code>icacls /save</code> rather than <code>Get-Acl</code>, and fails closed on rights it does not recognise. Removal is
+confirmed with <code>sc.exe query</code>: only error 1060 (no such service) counts as removed, never a
+query that failed. A dev server log that cannot be read fails the scenario rather than counting
+as no events.</p>
+<p>The results go to <code>--out</code> (default <code>target/vm-results/hosted</code>):</p>
+<ul>
+<li><code>junit.xml</code>, with one test case per scenario, a skip reason for every skipped one, and a
+failure message for every failed one;</li>
+<li><code>summary.md</code>, which is also added to the job summary;</li>
+<li><code>logs/</code>: the installer logs, the agent's own logs, the dev server's log and events, the System
+and Application event logs (<code>.evtx</code>) with their Palisade entries as text
+(<code>System-palisade.txt</code>, <code>Application-palisade.txt</code>), the program folder's ACL, and the
+service's configuration, state (<code>service-queryex-at-failure.txt</code> is saved at the first
+failure, before <code>uninstall</code> removes the service) and security descriptor. The registration code is redacted
+from every text file collected.</li>
+</ul>
+<p>No artefact action is on the CI allowlist (<a href="ci.html#runner-and-action-policy">ci.md</a>), so CI shows
+the report in the job summary (<code>cargo xtask test-summary</code>) rather than uploading the logs. When a
+scenario fails, the harness also prints the end of the agent's log, the dev server's log, the
+newest Palisade event-log entries (whole entries) and the service state at the first failure
+and now into the job log, in collapsible groups, with the
+registration code redacted. An <code>enrol</code> or check-in failure message carries the agent's last log
+lines too. Run it on a disposable VM to keep the full files.</p>
+<p>If <code>uninstall</code> fails on your own machine, remove the package by hand from an elevated prompt,
+with a token for the enrolled device (the device ID is in the dev server's <code>enrol.succeeded</code> log
+line): <code>palisade-server dev-unlock &lt;out&gt;/server --device &lt;id&gt; --op uninstall</code>, then
+<code>msiexec /x &lt;package&gt;.msi UNLOCK_TOKEN=&lt;token&gt;</code>. Check that <code>sc.exe query PalisadeAgent</code> reports
+error 1060 and that <code>%ProgramFiles%\Palisade</code> is gone. If the dev server's directory is gone too,
+no token can be issued: discard the VM.</p>
+<h3 id="corpus-hook-331"><a class="header" href="#corpus-hook-331">Corpus hook (#331)</a></h3>
+<p><code>--corpus-command &lt;powershell&gt;</code> runs that command after the upgrade, on the runner, as
+<code>corpus-check</code>. It gets two environment variables: <code>PALISADE_PAL</code>, the installed <code>pal.exe</code>, and
+<code>PALISADE_CORPUS_OUT</code>, a folder inside <code>--out</code> for its output. A non-zero exit fails the
+scenario. A planned <code>cargo xtask gen-fileid-fixtures</code> command (#331, not available yet) will plug
+in here to read the OS's own values for the corpus with the OS tooling, and with osquery as a
+test-only cross-check.</p>
+<h3 id="what-still-needs-real-vms"><a class="header" href="#what-still-needs-real-vms">What still needs real VMs</a></h3>
+<p>These scenarios are listed and always skipped on hosted runners, with the reason. They need the
+hypervisor back ends, image builds and scenario DSL that the rest of #26 describes:</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Scenario</th><th>Why not on a hosted runner</th></tr>
+</thead>
+<tbody>
+<tr><td><code>reboot-persistence</code></td><td>A reboot ends the job</td></tr>
+<tr><td><code>server-core</code></td><td>Hosted images are Desktop Experience</td></tr>
+<tr><td><code>domain-controller</code></td><td>Needs a domain controller VM</td></tr>
+<tr><td><code>rds-session-host</code></td><td>Needs a multi-session host with several users</td></tr>
+<tr><td><code>sysprep-clone</code></td><td>Needs sysprep and a second VM</td></tr>
+<tr><td><code>driver-test-signing</code></td><td>Needs test signing on, Secure Boot off and a reboot (#8)</td></tr>
+</tbody>
+</table>
+</div>
+<p>The E8 file-type by location matrix, run-as-user execution checks, ETW traces and the
+<code>VmBackend</code> trait are also still to come in #26.</p>
 <h2 id="property-tests"><a class="header" href="#property-tests">Property tests</a></h2>
 <p>Property tests use <a href="https://docs.rs/proptest"><code>proptest</code></a>. Use them for invariants that must hold
 for every input: parsers never panic and respect their limits, serialisation round-trips, and

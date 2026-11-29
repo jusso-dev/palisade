@@ -36,7 +36,7 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-8d4a0974.js";
+            window.path_to_searchindex_js = "../searchindex-3126ea31.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-46f65d55.js"></script>
@@ -386,9 +386,12 @@ token: a signed, time-limited token for this device, issued by the server (<code
 <pre><code class="language-bat">msiexec /x Palisade-0.1.0-x64.msi /qn UNLOCK_TOKEN=ABCDE-FGHJK-...
 msiexec /i Palisade-0.1.1-x64.msi /qn UNLOCK_TOKEN=ABCDE-FGHJK-...
 </code></pre>
-<p>Before the services are stopped, a deferred custom action runs the installed agent as SYSTEM, with
-its target hidden from the log: <code>palisade-agent --unlock-uninstall=&lt;token&gt;</code> for removal, and
-<code>--unlock-stop=&lt;token&gt;</code> for an upgrade or repair. The agent:</p>
+<p>Before the services are stopped, a custom action runs the installed agent with its target hidden
+from the log: <code>palisade-agent --unlock-uninstall=&lt;token&gt;</code> for removal, deferred, as SYSTEM, and
+<code>--unlock-stop=&lt;token&gt;</code> for an upgrade or repair. The upgrade's action is immediate and runs before
+<code>InstallInitialize</code>, as the administrator running the installer, so run an upgrade from an elevated
+prompt: the old version is removed right after <code>InstallInitialize</code>, and Windows Installer fails an
+upgrade whose install script has anything before that removal (error 2613). The agent:</p>
 <ol>
 <li>verifies the token offline against the device's trust set: the signature by an <code>unlock-token</code>
 key, the device and tenant, the operation, and the validity window, whose end must also be after
@@ -500,7 +503,8 @@ enrolment and the event pipeline.</p>
 <tr><td>Package install, upgrade, repair, removal, service, ACLs, token hand-over</td><td>CI <code>package</code> job, Windows x64 (<code>windows-latest</code>, a Server edition with a desktop) and Windows 11 ARM64 (<code>windows-11-arm</code>), natively</td></tr>
 <tr><td>Notifier autostart left out on Server Core</td><td>Package table check in <code>xtask</code> tests; the smoke test follows the runner's installation type, which on the hosted runners is never Server Core</td></tr>
 <tr><td>Profile detection, device class, seal and clone states</td><td>Unit tests on the mock registry, on every OS</td></tr>
-<tr><td>Server Core, domain controller, session host, multi-session client, sysprep and clones on real machines</td><td>Not yet: the VM harness (#26). Until then they are verified only by the unit tests above</td></tr>
+<tr><td>Install, enrolment with a server, check-in, upgrade keeping the identity, service and program-folder protection, removal</td><td>CI <code>package</code> job, after the smoke test: <code>cargo xtask vm hosted</code> (<a href="testing.html#windows-integration-harness">testing.md</a>)</td></tr>
+<tr><td>Server Core, domain controller, session host, multi-session client, sysprep and clones on real machines</td><td>Not yet: listed as local-only scenarios of the VM harness (#26). Until then they are verified only by the unit tests above</td></tr>
 </tbody>
 </table>
 </div>
@@ -514,7 +518,8 @@ properties, no PDBs, exactly the shipped executables, no custom action code, tha
 custom actions set properties, stop with an error, run <code>sc.exe</code> on the two services, or hand
 the token to the agent (deferred, as SYSTEM, hidden target), that the unelevated
 user-interface sequence never reads the settings key or defaults <code>MODE</code>, and that the old
-version is removed inside the install transaction;</li>
+version is removed inside the install transaction with nothing writing the install script
+before it (error 2613; <code>cargo xtask dist</code> checks the sources for this too);</li>
 <li>refuses an unknown <code>MODE</code> and a plain-HTTP <code>SERVER_URL</code>;</li>
 <li>installs silently with every property set, then checks the service (state, start type,
 no delayed start, account, command line, recovery after 1, 5 and 30 seconds and on non-crash
@@ -530,7 +535,8 @@ the service runs the new binaries;</li>
 <li>uninstalls and checks the service, files, settings and autostart entry are gone;</li>
 <li>plants a data folder with a permissive, non-inheriting ACL, as a standard user could, then
 installs offline with <code>SKIP_ENROLL</code>, <code>NO_TRAY</code>, <code>ADD_TO_PATH</code> and <code>MODE=enforce</code> and checks the
-planted folder's ACL was replaced; upgrades it; repairs it with the basic user interface and
+planted folder's ACL was replaced; upgrades it with an <code>UNLOCK_TOKEN</code> (not enrolled, so the
+agent allows it; the token must stay out of the log); repairs it with the basic user interface and
 checks the settings and <code>MODE</code> are kept; damages the stored <code>MODE</code> and checks it can still be
 removed. Windows Installer runs the user-interface sequence only with reduced or full UI, which
 need a person, so that sequence is checked through the package tables above;</li>
