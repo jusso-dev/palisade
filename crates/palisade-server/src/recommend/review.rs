@@ -1,0 +1,1027 @@
+//! The review workflow and auto-apply for recommendations (#75).
+//!
+//! A recommendation enters review as an [`Item`] ([`intake`]), with its
+//! chosen rules, its guardrail results ([`super::guard`]) and the replay
+//! of the change. Every action on an item ([`act`]) is attributed, needs a
+//! reason where the issue asks for one, and returns an [`AuditEntry`] for
+//! the change history:
+//!
+//! ```text
+//! proposed ──approve──▶ approved ──apply──▶ applied ──revert──▶ reverted
+//!    │  ▲                  │
+//!    │  └──restore── dismissed / rejected
+//!    └──hold──▶ held ──approve (a second, different approver)──▶ approved
+//! ```
+//!
+//! - An item with a `block` guardrail result can never be approved.
+//! - An item with a `hold` result needs two approvals by different people.
+//! - Dismissing takes a [`DismissScope`]: this recommendation, its whole
+//!   cluster, or its files forever. Dismissed items stay hidden from later
+//!   runs ([`intake`]) until restored.
+//! - Editing an item's rules ([`edit`]) clears its approvals, and the
+//!   caller re-runs the guardrails.
+//!
+//! [`apply`] turns approved items into one policy draft
+//! ([`super::change::with_rules`]) that goes through the normal publish
+//! path, and records it as a [`ChangeRecord`]. [`revert`] undoes a
+//! recorded change with a forward draft and marks its items reverted.
+//!
+//! # Auto-apply
+//!
+//! Off unless a tenant turns it on for a group ([`Mode::AutoApply`]).
+//! [`auto_select`] then picks only items that have no `block` or `hold`
+//! result (and no `warn` unless allowed), use the strongest identities,
+//! go to a destination the settings name (never the global group unless
+//! allowed), and fit the per-run and per-day limits. Turning the mode off
+//! stops the next run at once; applied rules stay until reverted. The
+//! opt-in setting is the human decision: auto-applied rules are tagged
+//! `created_by: auto` and carry the item's guardrail and replay summary.
+
+use std::collections::BTreeSet;
+
+use palisade_policy::model::{Metadata, PolicyDocument, Rule, RuleMetadata};
+use palisade_proto::events::{Sha256Hex, Timestamp, Uuid7};
+use serde::{Deserialize, Serialize};
+
+use super::change::{self, ChangeError, PolicyChange};
+use super::guard::{self, Destination, GuardrailResult, Severity, Simulation};
+use super::{Identity, Recommendation, Subject};
+
+pub mod store;
+
+/// The actor auto-apply acts as.
+pub const AUTO_ACTOR: &str = "auto";
+
+/// The longest actor name.
+pub const MAX_ACTOR_CHARS: usize = 128;
+
+/// The longest reason.
+pub const MAX_REASON_CHARS: usize = 1000;
+
+/// Where an item is in review.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Status {
+    /// Waiting for review.
+    Proposed,
+    /// Held: a guardrail or a reviewer asked for a second approver.
+    Held,
+    /// Approved, not yet in a policy draft.
+    Approved,
+    /// Rejected by a reviewer.
+    Rejected,
+    /// Dismissed: hidden from later runs until restored.
+    Dismissed,
+    /// In a policy draft ([`ChangeRecord`]).
+    Applied,
+    /// Its rules were removed again by a forward change.
+    Reverted,
+}
+
+impl Status {
+    /// The `snake_case` name.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Proposed => "proposed",
+            Self::Held => "held",
+            Self::Approved => "approved",
+            Self::Rejected => "rejected",
+            Self::Dismissed => "dismissed",
+            Self::Applied => "applied",
+            Self::Reverted => "reverted",
+        }
+    }
+
+    /// The status named `s`.
+    #[must_use]
+    pub fn parse(s: &str) -> Option<Self> {
+        [
+            Self::Proposed,
+            Self::Held,
+            Self::Approved,
+            Self::Rejected,
+            Self::Dismissed,
+            Self::Applied,
+            Self::Reverted,
+        ]
+        .into_iter()
+        .find(|x| x.as_str() == s)
+    }
+}
+
+/// How far a dismissal reaches.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DismissScope {
+    /// This recommendation (its key).
+    Recommendation,
+    /// Every recommendation for the same application or file.
+    Cluster,
+    /// Every recommendation that covers any of its files, forever.
+    Files,
+}
+
+/// One approval.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Approval {
+    /// Who.
+    pub actor: String,
+    /// When.
+    pub at: Timestamp,
+}
+
+/// A recommendation in review.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Item {
+    /// The item's ID.
+    pub id: Uuid7,
+    /// The recommendation's stable key.
+    pub key: String,
+    /// The application or file it is for: `app:<id>` or `file:<sha256>`.
+    pub cluster: String,
+    /// The files it covers.
+    pub files: Vec<Sha256Hex>,
+    /// The identity of its rules.
+    pub identity: Identity,
+    /// The rules, as they will be added.
+    pub rules: Vec<Rule>,
+    /// The templated explanation.
+    pub explanation: String,
+    /// The guardrail results for these rules.
+    pub guardrails: Vec<GuardrailResult>,
+    /// The replay of the change, if one ran.
+    pub simulation: Option<Simulation>,
+    /// Where the rules go.
+    pub destination: Destination,
+    /// Where it is in review.
+    pub status: Status,
+    /// Approvals so far.
+    pub approvals: Vec<Approval>,
+    /// The reach of a dismissal.
+    pub dismiss_scope: Option<DismissScope>,
+    /// The change that applied it, then the one that reverted it.
+    pub change: Option<Uuid7>,
+    /// The run it was proposed by.
+    pub run: Option<Uuid7>,
+    /// When it entered review.
+    pub created_at: Timestamp,
+    /// The stored revision: 0 until first saved, then the database's.
+    #[serde(default)]
+    pub revision: u64,
+}
+
+impl Item {
+    /// The most severe guardrail result.
+    #[must_use]
+    pub fn worst(&self) -> Option<Severity> {
+        guard::worst(&self.guardrails)
+    }
+}
+
+/// What a reviewer or auto-apply did.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Action {
+    /// Entered review.
+    Proposed,
+    /// Approved (one approval of two for a held item).
+    Approve,
+    /// Rejected.
+    Reject,
+    /// Held for a second approver.
+    Hold,
+    /// Dismissed.
+    Dismiss {
+        /// How far.
+        scope: DismissScope,
+    },
+    /// Back to review from dismissed or rejected.
+    Restore,
+    /// The rules were edited; approvals were cleared.
+    Edit,
+    /// Put in a policy draft.
+    Apply {
+        /// The change.
+        change: Uuid7,
+    },
+    /// Removed again by a forward change.
+    Revert {
+        /// The forward change.
+        change: Uuid7,
+    },
+}
+
+/// One entry of an item's history, for the policy change history (E10).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuditEntry {
+    /// The item.
+    pub item: Uuid7,
+    /// The recommendation's key.
+    pub key: String,
+    /// When.
+    pub at: Timestamp,
+    /// Who: a person, or [`AUTO_ACTOR`].
+    pub actor: String,
+    /// What.
+    pub action: Action,
+    /// Why, when given.
+    pub reason: Option<String>,
+    /// The status before.
+    pub from: Option<Status>,
+    /// The status after.
+    pub to: Status,
+    /// The guardrail results at the time, as `G001:block` and so on.
+    pub guardrails: Vec<String>,
+    /// The replay at the time: events, newly allowed, outside the scope.
+    pub simulation: Option<(u64, u64, usize)>,
+}
+
+/// Why an action was refused. Nothing changes then.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ReviewError {
+    /// The action does not apply in this status.
+    Transition {
+        /// The status.
+        from: Status,
+        /// The action's name.
+        action: &'static str,
+    },
+    /// A `block` guardrail result: never approved.
+    Blocked(Vec<String>),
+    /// The same person cannot give both approvals of a held item.
+    SecondApprover,
+    /// The actor is empty or too long, or reserved.
+    Actor,
+    /// A reason is required, or it is too long.
+    Reason,
+    /// Building the policy draft failed.
+    Change(ChangeError),
+    /// The items of one apply do not belong together, or none were given.
+    Items(String),
+}
+
+impl std::fmt::Display for ReviewError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Transition { from, action } => {
+                write!(f, "cannot {action} an item that is {}", from.as_str())
+            }
+            Self::Blocked(g) => write!(f, "blocked by guardrails: {}", g.join(", ")),
+            Self::SecondApprover => {
+                f.write_str("a held item needs a second approval by someone else")
+            }
+            Self::Actor => write!(f, "an actor is 1 to {MAX_ACTOR_CHARS} characters"),
+            Self::Reason => write!(
+                f,
+                "a reason is required here, at most {MAX_REASON_CHARS} characters"
+            ),
+            Self::Change(e) => e.fmt(f),
+            Self::Items(m) => f.write_str(m),
+        }
+    }
+}
+
+impl std::error::Error for ReviewError {}
+
+fn cluster_of(subject: &Subject) -> String {
+    match subject {
+        Subject::Application { id, .. } => format!("app:{id}"),
+        Subject::File { sha256 } => format!("file:{sha256}"),
+    }
+}
+
+fn summary(item: &Item) -> (Vec<String>, Option<(u64, u64, usize)>) {
+    let g = item
+        .guardrails
+        .iter()
+        .map(|r| {
+            let s = match r.severity {
+                Severity::Block => "block",
+                Severity::Hold => "hold",
+                Severity::Warn => "warn",
+            };
+            format!("{}:{s}", r.id.code())
+        })
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let s = item
+        .simulation
+        .as_ref()
+        .map(|s| (s.events, s.newly_allowed, s.outside.len()));
+    (g, s)
+}
+
+fn entry(
+    item: &Item,
+    at: Timestamp,
+    actor: &str,
+    action: Action,
+    reason: Option<&str>,
+    from: Option<Status>,
+) -> AuditEntry {
+    let (guardrails, simulation) = summary(item);
+    AuditEntry {
+        item: item.id,
+        key: item.key.clone(),
+        at,
+        actor: actor.to_owned(),
+        action,
+        reason: reason.map(str::to_owned),
+        from,
+        to: item.status,
+        guardrails,
+        simulation,
+    }
+}
+
+/// Whether a dismissed item hides `rec`.
+fn hides(item: &Item, rec: &Recommendation) -> bool {
+    if item.status != Status::Dismissed {
+        return false;
+    }
+    match item.dismiss_scope {
+        Some(DismissScope::Recommendation) | None => item.key == rec.key,
+        Some(DismissScope::Cluster) => item.cluster == cluster_of(&rec.subject),
+        Some(DismissScope::Files) => rec.evidence.files.iter().any(|f| item.files.contains(f)),
+    }
+}
+
+/// A recommendation ready for review: what the caller worked out for it.
+#[derive(Clone, Debug)]
+pub struct Checked<'a> {
+    /// The recommendation.
+    pub recommendation: &'a Recommendation,
+    /// Its guardrail results ([`guard::check`]).
+    pub guardrails: Vec<GuardrailResult>,
+    /// The replay ([`guard::simulate`]), if one ran.
+    pub simulation: Option<Simulation>,
+    /// Where its rules would go.
+    pub destination: Destination,
+}
+
+/// What [`intake`] did with a run's recommendations.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Intake {
+    /// New items, and items still in review whose recommendation was
+    /// refreshed, to save.
+    pub items: Vec<Item>,
+    /// Their history entries.
+    pub entries: Vec<AuditEntry>,
+    /// Keys hidden by a dismissal.
+    pub hidden: Vec<String>,
+    /// Keys already decided (approved, applied, rejected or reverted).
+    pub decided: Vec<String>,
+}
+
+/// Takes a run's checked recommendations into review against the
+/// `existing` items: new keys become `proposed` (or `held` when a
+/// guardrail holds them), items still in review are refreshed with the new
+/// rules and results (their approvals cleared if the rules changed), and
+/// recommendations a dismissal hides or a decision covers are left out.
+#[must_use]
+pub fn intake(
+    existing: &[Item],
+    checked: &[Checked<'_>],
+    run: Uuid7,
+    now: Timestamp,
+    new_id: &mut dyn FnMut() -> Uuid7,
+) -> Intake {
+    let mut out = Intake::default();
+    for c in checked {
+        let rec = c.recommendation;
+        if existing.iter().any(|i| hides(i, rec)) {
+            out.hidden.push(rec.key.clone());
+            continue;
+        }
+        let status = match guard::worst(&c.guardrails) {
+            Some(Severity::Hold) => Status::Held,
+            _ => Status::Proposed,
+        };
+        match existing.iter().find(|i| i.key == rec.key) {
+            Some(i) if matches!(i.status, Status::Proposed | Status::Held) => {
+                let mut item = i.clone();
+                let changed = item.rules != rec.chosen.rules;
+                item.identity = rec.chosen.identity;
+                item.rules.clone_from(&rec.chosen.rules);
+                item.files.clone_from(&rec.evidence.files);
+                item.explanation.clone_from(&rec.explanation);
+                item.guardrails.clone_from(&c.guardrails);
+                item.simulation.clone_from(&c.simulation);
+                item.destination = c.destination.clone();
+                if changed {
+                    item.approvals.clear();
+                    item.status = status;
+                }
+                // Only a change in content rewrites the item: a new run on
+                // its own is not one.
+                if &item != i {
+                    item.run = Some(run);
+                    let from = i.status;
+                    out.entries.push(entry(
+                        &item,
+                        now,
+                        "engine",
+                        Action::Edit,
+                        Some("refreshed by a new run"),
+                        Some(from),
+                    ));
+                    out.items.push(item);
+                }
+            }
+            Some(i) if i.status == Status::Dismissed => {
+                // A dismissal of another reach that does not hide it any
+                // more: leave it dismissed until restored.
+                out.hidden.push(rec.key.clone());
+            }
+            Some(_) => out.decided.push(rec.key.clone()),
+            None => {
+                let item = Item {
+                    id: new_id(),
+                    key: rec.key.clone(),
+                    cluster: cluster_of(&rec.subject),
+                    files: rec.evidence.files.clone(),
+                    identity: rec.chosen.identity,
+                    rules: rec.chosen.rules.clone(),
+                    explanation: rec.explanation.clone(),
+                    guardrails: c.guardrails.clone(),
+                    simulation: c.simulation.clone(),
+                    destination: c.destination.clone(),
+                    status,
+                    approvals: Vec::new(),
+                    dismiss_scope: None,
+                    change: None,
+                    run: Some(run),
+                    created_at: now,
+                    revision: 0,
+                };
+                out.entries
+                    .push(entry(&item, now, "engine", Action::Proposed, None, None));
+                out.items.push(item);
+            }
+        }
+    }
+    out
+}
+
+fn check_actor(actor: &str) -> Result<(), ReviewError> {
+    let n = actor.trim().chars().count();
+    if n == 0 || n > MAX_ACTOR_CHARS || actor.chars().any(char::is_control) {
+        return Err(ReviewError::Actor);
+    }
+    Ok(())
+}
+
+fn check_reason(reason: Option<&str>, required: bool) -> Result<(), ReviewError> {
+    match reason.map(str::trim) {
+        Some(r) if r.chars().count() > MAX_REASON_CHARS => Err(ReviewError::Reason),
+        Some(r) if !r.is_empty() => Ok(()),
+        _ if required => Err(ReviewError::Reason),
+        _ => Ok(()),
+    }
+}
+
+fn blocked(item: &Item) -> Option<ReviewError> {
+    let b: Vec<String> = item
+        .guardrails
+        .iter()
+        .filter(|r| r.severity == Severity::Block)
+        .map(|r| r.id.code().to_owned())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    (!b.is_empty()).then_some(ReviewError::Blocked(b))
+}
+
+/// Applies a reviewer's `action` to `item` (approve, reject, hold, dismiss
+/// or restore; applying and reverting go through [`apply`] and
+/// [`revert`]). People act through this; auto-apply through
+/// [`auto_approve`].
+///
+/// # Errors
+///
+/// [`ReviewError`]; `item` is unchanged then.
+pub fn act(
+    item: &mut Item,
+    action: Action,
+    actor: &str,
+    reason: Option<&str>,
+    now: Timestamp,
+) -> Result<AuditEntry, ReviewError> {
+    check_actor(actor)?;
+    if actor.trim().eq_ignore_ascii_case(AUTO_ACTOR) || actor.trim() == "engine" {
+        return Err(ReviewError::Actor);
+    }
+    let from = item.status;
+    let refuse = |name: &'static str| ReviewError::Transition { from, action: name };
+    let mut next = item.clone();
+    match &action {
+        Action::Approve => {
+            if !matches!(from, Status::Proposed | Status::Held) {
+                return Err(refuse("approve"));
+            }
+            if let Some(e) = blocked(item) {
+                return Err(e);
+            }
+            check_reason(reason, false)?;
+            let needs_two = from == Status::Held || item.worst() == Some(Severity::Hold);
+            if item
+                .approvals
+                .iter()
+                .any(|a| a.actor.eq_ignore_ascii_case(actor.trim()))
+            {
+                return Err(ReviewError::SecondApprover);
+            }
+            next.approvals.push(Approval {
+                actor: actor.trim().to_owned(),
+                at: now,
+            });
+            next.status = if needs_two && next.approvals.len() < 2 {
+                Status::Held
+            } else {
+                Status::Approved
+            };
+        }
+        Action::Reject => {
+            if !matches!(from, Status::Proposed | Status::Held | Status::Approved) {
+                return Err(refuse("reject"));
+            }
+            check_reason(reason, true)?;
+            next.status = Status::Rejected;
+            next.approvals.clear();
+        }
+        Action::Hold => {
+            if !matches!(from, Status::Proposed | Status::Approved) {
+                return Err(refuse("hold"));
+            }
+            check_reason(reason, true)?;
+            next.status = Status::Held;
+            next.approvals.clear();
+        }
+        Action::Dismiss { scope } => {
+            if !matches!(from, Status::Proposed | Status::Held) {
+                return Err(refuse("dismiss"));
+            }
+            check_reason(reason, true)?;
+            next.status = Status::Dismissed;
+            next.dismiss_scope = Some(*scope);
+            next.approvals.clear();
+        }
+        Action::Restore => {
+            if !matches!(from, Status::Dismissed | Status::Rejected) {
+                return Err(refuse("restore"));
+            }
+            check_reason(reason, false)?;
+            next.status = match next.worst() {
+                Some(Severity::Hold) => Status::Held,
+                _ => Status::Proposed,
+            };
+            next.dismiss_scope = None;
+        }
+        Action::Proposed | Action::Edit | Action::Apply { .. } | Action::Revert { .. } => {
+            return Err(refuse("do that to"));
+        }
+    }
+    *item = next;
+    Ok(entry(item, now, actor.trim(), action, reason, Some(from)))
+}
+
+/// Replaces an item's rules after an administrator edited them ("accept
+/// with edits"), with the guardrail results the caller re-ran for the new
+/// rules. Approvals are cleared and the item goes back to review.
+///
+/// # Errors
+///
+/// [`ReviewError::Transition`] unless the item is in review, or a bad
+/// actor.
+pub fn edit(
+    item: &mut Item,
+    rules: Vec<Rule>,
+    guardrails: Vec<GuardrailResult>,
+    simulation: Option<Simulation>,
+    actor: &str,
+    now: Timestamp,
+) -> Result<AuditEntry, ReviewError> {
+    check_actor(actor)?;
+    let from = item.status;
+    if !matches!(from, Status::Proposed | Status::Held | Status::Approved) {
+        return Err(ReviewError::Transition {
+            from,
+            action: "edit",
+        });
+    }
+    item.rules = rules;
+    item.guardrails = guardrails;
+    item.simulation = simulation;
+    item.approvals.clear();
+    item.status = match item.worst() {
+        Some(Severity::Hold) => Status::Held,
+        _ => Status::Proposed,
+    };
+    Ok(entry(
+        item,
+        now,
+        actor.trim(),
+        Action::Edit,
+        None,
+        Some(from),
+    ))
+}
+
+/// A recorded policy change made from approved items.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChangeRecord {
+    /// The change's ID.
+    pub id: Uuid7,
+    /// Who applied it: a person, or [`AUTO_ACTOR`].
+    pub actor: String,
+    /// When.
+    pub at: Timestamp,
+    /// The items it applied.
+    pub items: Vec<Uuid7>,
+    /// The draft.
+    pub change: PolicyChange,
+    /// The change that reverted it, if one did.
+    pub reverted_by: Option<Uuid7>,
+}
+
+fn policy_time(t: Timestamp) -> palisade_policy::model::Timestamp {
+    palisade_policy::model::Timestamp(t.unix_micros().div_euclid(1_000_000))
+}
+
+fn stamped(item: &Item, actor: &str, now: Timestamp) -> Vec<Rule> {
+    let approvers: Vec<&str> = if actor == AUTO_ACTOR {
+        vec![AUTO_ACTOR]
+    } else {
+        item.approvals.iter().map(|a| a.actor.as_str()).collect()
+    };
+    let approved_by: String = approvers.join(", ").chars().take(MAX_ACTOR_CHARS).collect();
+    let (guardrails, _) = summary(item);
+    let mut justification = format!("Recommendation {}: {}", item.key, item.explanation);
+    if !guardrails.is_empty() {
+        justification.push_str(" Guardrails: ");
+        justification.push_str(&guardrails.join(", "));
+        justification.push('.');
+    }
+    let justification: String = justification
+        .chars()
+        .take(palisade_policy::model::limits::MAX_TEXT_CHARS)
+        .collect();
+    item.rules
+        .iter()
+        .map(|r| {
+            let mut m: Metadata = (*r.metadata).clone();
+            m.approved_by = Some(approved_by.clone());
+            m.approved_at = Some(policy_time(now));
+            if actor == AUTO_ACTOR {
+                m.created_by = Some(AUTO_ACTOR.to_owned());
+                if !m.tags.iter().any(|t| t == "auto-applied") {
+                    m.tags.push("auto-applied".to_owned());
+                }
+            }
+            m.justification.get_or_insert(justification.clone());
+            let mut r = r.clone();
+            r.metadata = RuleMetadata::from(m);
+            r
+        })
+        .collect()
+}
+
+/// Puts `items`, all approved, into one policy draft of `doc` (the
+/// published policy) and marks them applied. Returns the record of the
+/// change and the history entries.
+///
+/// # Errors
+///
+/// [`ReviewError`] if an item is not approved, is blocked, or the draft
+/// does not validate; nothing changes then.
+pub fn apply(
+    doc: &PolicyDocument,
+    items: &mut [Item],
+    actor: &str,
+    now: Timestamp,
+    new_id: &mut dyn FnMut() -> Uuid7,
+) -> Result<(ChangeRecord, Vec<AuditEntry>), ReviewError> {
+    check_actor(actor)?;
+    if items.is_empty() {
+        return Err(ReviewError::Items("nothing to apply".to_owned()));
+    }
+    let mut rules = Vec::new();
+    for i in items.iter() {
+        if i.status != Status::Approved {
+            return Err(ReviewError::Transition {
+                from: i.status,
+                action: "apply",
+            });
+        }
+        if let Some(e) = blocked(i) {
+            return Err(e);
+        }
+        rules.extend(stamped(i, actor.trim(), now));
+    }
+    let change = change::with_rules(doc, &rules, &[], new_id).map_err(ReviewError::Change)?;
+    let id = new_id();
+    let mut entries = Vec::new();
+    for i in items.iter_mut() {
+        let from = i.status;
+        i.status = Status::Applied;
+        i.change = Some(id);
+        entries.push(entry(
+            i,
+            now,
+            actor.trim(),
+            Action::Apply { change: id },
+            None,
+            Some(from),
+        ));
+    }
+    Ok((
+        ChangeRecord {
+            id,
+            actor: actor.trim().to_owned(),
+            at: now,
+            items: items.iter().map(|i| i.id).collect(),
+            change,
+            reverted_by: None,
+        },
+        entries,
+    ))
+}
+
+/// Reverts a recorded change on `doc` (the policy in force) with a forward
+/// draft, and marks `items` (the change's items) reverted. Returns the
+/// record of the forward change, the updated original record and the
+/// history entries.
+///
+/// # Errors
+///
+/// [`ReviewError`] if the change was already reverted, `items` are not
+/// the change's applied items, the reason is missing, or the draft does
+/// not validate; nothing changes then.
+pub fn revert(
+    doc: &PolicyDocument,
+    record: &ChangeRecord,
+    items: &mut [Item],
+    actor: &str,
+    reason: Option<&str>,
+    now: Timestamp,
+    new_id: &mut dyn FnMut() -> Uuid7,
+) -> Result<(ChangeRecord, ChangeRecord, Vec<AuditEntry>), ReviewError> {
+    check_actor(actor)?;
+    check_reason(reason, true)?;
+    if record.reverted_by.is_some() {
+        return Err(ReviewError::Items(
+            "the change was already reverted".to_owned(),
+        ));
+    }
+    let ids: BTreeSet<Uuid7> = items.iter().map(|i| i.id).collect();
+    let want: BTreeSet<Uuid7> = record.items.iter().copied().collect();
+    if ids != want
+        || items
+            .iter()
+            .any(|i| i.status != Status::Applied || i.change != Some(record.id))
+    {
+        return Err(ReviewError::Items(
+            "the items are not the change's applied items".to_owned(),
+        ));
+    }
+    let back = change::revert(doc, &record.change, new_id).map_err(ReviewError::Change)?;
+    let id = new_id();
+    let mut entries = Vec::new();
+    for i in items.iter_mut() {
+        let from = i.status;
+        i.status = Status::Reverted;
+        i.change = Some(id);
+        entries.push(entry(
+            i,
+            now,
+            actor.trim(),
+            Action::Revert { change: id },
+            reason,
+            Some(from),
+        ));
+    }
+    let mut original = record.clone();
+    original.reverted_by = Some(id);
+    Ok((
+        ChangeRecord {
+            id,
+            actor: actor.trim().to_owned(),
+            at: now,
+            items: record.items.clone(),
+            change: back,
+            reverted_by: None,
+        },
+        original,
+        entries,
+    ))
+}
+
+/// A group's recommendation mode (`recommend.mode`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Mode {
+    /// No recommendations (the default).
+    #[default]
+    Disabled,
+    /// Recommendations go to review only.
+    RecommendOnly,
+    /// Eligible recommendations are applied without review.
+    AutoApply,
+}
+
+/// Auto-apply settings for a group.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AutoApply {
+    /// The mode. Anything but [`Mode::AutoApply`] applies nothing.
+    pub mode: Mode,
+    /// The groups rules may be applied to. Empty applies nothing.
+    pub destinations: BTreeSet<Uuid7>,
+    /// Whether the global group may be a destination.
+    pub allow_global: bool,
+    /// Whether items with only `warn` results are eligible.
+    pub allow_warnings: bool,
+    /// The identities that are eligible: a subset of hash and publisher,
+    /// product and version ([`guard::auto_eligible_identity`]).
+    pub identities: BTreeSet<Identity>,
+    /// The most items one run applies.
+    pub max_per_run: usize,
+    /// The most items applied in any 24 hours.
+    pub max_per_day: usize,
+}
+
+impl Default for AutoApply {
+    fn default() -> Self {
+        Self {
+            mode: Mode::Disabled,
+            destinations: BTreeSet::new(),
+            allow_global: false,
+            allow_warnings: false,
+            identities: [Identity::Hash, Identity::PublisherProductVersion].into(),
+            max_per_run: 25,
+            max_per_day: 100,
+        }
+    }
+}
+
+impl AutoApply {
+    /// Checks settings before they are stored or used.
+    ///
+    /// # Errors
+    ///
+    /// A message naming the problem.
+    pub fn check(&self) -> Result<(), String> {
+        if let Some(i) = self
+            .identities
+            .iter()
+            .find(|i| !guard::auto_eligible_identity(**i))
+        {
+            return Err(format!("{i:?} rules are never auto-applied"));
+        }
+        if self.max_per_run > 1000 || self.max_per_day > 10_000 {
+            return Err("auto-apply limits are at most 1000 per run and 10000 per day".to_owned());
+        }
+        Ok(())
+    }
+}
+
+/// What [`auto_select`] picked.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Selection {
+    /// Items to approve and apply, in order.
+    pub chosen: Vec<Uuid7>,
+    /// Items in review that were not picked, with why.
+    pub skipped: Vec<(Uuid7, String)>,
+}
+
+/// Picks the items auto-apply may apply now. `applied_last_day` is how
+/// many items auto-apply applied in the last 24 hours. Settings that do
+/// not [`AutoApply::check`] pick nothing.
+#[must_use]
+pub fn auto_select(items: &[Item], settings: &AutoApply, applied_last_day: usize) -> Selection {
+    let mut out = Selection::default();
+    let ok = settings.mode == Mode::AutoApply && settings.check().is_ok();
+    let budget = settings
+        .max_per_run
+        .min(settings.max_per_day.saturating_sub(applied_last_day));
+    for i in items
+        .iter()
+        .filter(|i| matches!(i.status, Status::Proposed | Status::Held))
+    {
+        let why = if !ok {
+            Some("auto-apply is off".to_owned())
+        } else if let Some(s) = i
+            .worst()
+            .filter(|s| *s >= Severity::Hold || (*s == Severity::Warn && !settings.allow_warnings))
+        {
+            Some(format!("a guardrail result of {s:?}"))
+        } else if !settings.identities.contains(&i.identity) {
+            Some(format!("{:?} rules are not auto-applied", i.identity))
+        } else if i.destination.global && !settings.allow_global {
+            Some("the global group is not an auto-apply destination".to_owned())
+        } else if !i
+            .destination
+            .group
+            .is_some_and(|g| settings.destinations.contains(&g))
+        {
+            Some("the destination is not an auto-apply destination".to_owned())
+        } else if i.simulation.as_ref().is_none_or(|s| s.events == 0) {
+            Some("the change was not replayed".to_owned())
+        } else if out.chosen.len() >= budget {
+            Some("over the auto-apply limit".to_owned())
+        } else {
+            None
+        };
+        match why {
+            Some(w) => out.skipped.push((i.id, w)),
+            None => out.chosen.push(i.id),
+        }
+    }
+    out
+}
+
+/// Approves an item [`auto_select`] picked, as [`AUTO_ACTOR`].
+///
+/// # Errors
+///
+/// [`ReviewError`] if the item is not in review or has a `block` or
+/// `hold` result.
+pub fn auto_approve(item: &mut Item, now: Timestamp) -> Result<AuditEntry, ReviewError> {
+    let from = item.status;
+    if !matches!(from, Status::Proposed | Status::Held) {
+        return Err(ReviewError::Transition {
+            from,
+            action: "auto-approve",
+        });
+    }
+    if let Some(e) = blocked(item) {
+        return Err(e);
+    }
+    if item.worst() == Some(Severity::Hold) {
+        return Err(ReviewError::SecondApprover);
+    }
+    item.approvals.push(Approval {
+        actor: AUTO_ACTOR.to_owned(),
+        at: now,
+    });
+    item.status = Status::Approved;
+    Ok(entry(
+        item,
+        now,
+        AUTO_ACTOR,
+        Action::Approve,
+        Some("auto-apply"),
+        Some(from),
+    ))
+}
+
+/// One auto-apply run: picks eligible items ([`auto_select`]), approves
+/// them as [`AUTO_ACTOR`] and puts them in one policy draft of `doc`.
+/// Returns `None` when nothing is eligible. `items` is updated in place;
+/// the returned [`store::Step`] holds what to commit.
+///
+/// # Errors
+///
+/// [`ReviewError`] if the draft cannot be made; `items` is unchanged then.
+pub fn auto_apply(
+    doc: &PolicyDocument,
+    items: &mut [Item],
+    settings: &AutoApply,
+    applied_last_day: usize,
+    now: Timestamp,
+    new_id: &mut dyn FnMut() -> Uuid7,
+) -> Result<Option<(Selection, store::Step)>, ReviewError> {
+    let selection = auto_select(items, settings, applied_last_day);
+    if selection.chosen.is_empty() {
+        return Ok(None);
+    }
+    let mut picked: Vec<Item> = items
+        .iter()
+        .filter(|i| selection.chosen.contains(&i.id))
+        .cloned()
+        .collect();
+    let mut entries = Vec::new();
+    for i in &mut picked {
+        entries.push(auto_approve(i, now)?);
+    }
+    let (record, applied) = apply(doc, &mut picked, AUTO_ACTOR, now, new_id)?;
+    entries.extend(applied);
+    for p in &picked {
+        if let Some(i) = items.iter_mut().find(|i| i.id == p.id) {
+            *i = p.clone();
+        }
+    }
+    Ok(Some((
+        selection,
+        store::Step {
+            changes: vec![record],
+            items: picked,
+            entries,
+        },
+    )))
+}
+
+#[cfg(test)]
+mod tests;

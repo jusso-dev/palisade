@@ -1819,3 +1819,220 @@ async fn readiness_reports_are_tenant_scoped() {
     assert!(db::verify_structure(&mut conn).await.unwrap().is_empty());
     conn.close().await.unwrap();
 }
+
+/// A review item (#75) of the tenant, minimal but well formed.
+fn review_item(n: u128) -> palisade_server::recommend::review::Item {
+    serde_json::from_value(serde_json::json!({
+        "id": id(n).to_string(),
+        "key": format!("file:{n}"),
+        "cluster": format!("file:{n}"),
+        "files": [],
+        "identity": "hash",
+        "rules": [],
+        "explanation": "x",
+        "guardrails": [],
+        "simulation": null,
+        "destination": {"group": null, "global": false, "devices": 0},
+        "status": "approved",
+        "approvals": [{"actor": "ann", "at": "2026-11-02T00:00:00.000000Z"}],
+        "dismiss_scope": null,
+        "change": null,
+        "run": null,
+        "created_at": "2026-11-02T00:00:00.000000Z",
+    }))
+    .unwrap()
+}
+
+#[tokio::test]
+async fn recommendation_review_is_tenant_scoped_and_append_only() {
+    use palisade_proto::events::{TenantId, Timestamp, Uuid7};
+    use palisade_server::recommend::review::store::{PgReview, ReviewStore, Step, StoreError};
+    use palisade_server::recommend::review::{
+        AUTO_ACTOR, Action, AuditEntry, ChangeRecord, Status,
+    };
+    let Some(f) = Fixture::new("review").await else {
+        return;
+    };
+    f.migrate().await;
+    let (root, a, b) = (id(1), id(0xa), id(0xb));
+    seed(&f, root, a, id(0xa1), "tenant-a").await;
+    seed(&f, root, b, id(0xb1), "tenant-b").await;
+    let tenant = |u: Uuid| TenantId(Uuid7::from_bytes(*u.as_bytes()).unwrap());
+    let u7 = |u: Uuid| Uuid7::from_bytes(*u.as_bytes()).unwrap();
+    let database = Database::connect_runtime(&f.settings).unwrap();
+    let store = PgReview::new(database.clone());
+    let now = Timestamp::from_unix_micros(1_793_491_200_000_000).unwrap();
+
+    let item = review_item(0x100);
+    let entry = AuditEntry {
+        item: item.id,
+        key: item.key.clone(),
+        at: now,
+        actor: "ann".into(),
+        action: Action::Approve,
+        reason: None,
+        from: Some(Status::Proposed),
+        to: Status::Approved,
+        guardrails: vec![],
+        simulation: None,
+    };
+    let saved = store
+        .commit(
+            tenant(a),
+            Step {
+                items: vec![item.clone()],
+                entries: vec![entry.clone()],
+                ..Step::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(saved[0].revision, 1);
+    assert_eq!(
+        store.item(tenant(a), item.id).await.unwrap(),
+        Some(saved[0].clone())
+    );
+    assert_eq!(store.history(tenant(a), item.id).await.unwrap(), [entry]);
+    assert_eq!(
+        store
+            .items(tenant(a), &[Status::Approved])
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(
+        store
+            .items(tenant(a), &[Status::Held])
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    // Tenant B sees none of it.
+    assert_eq!(store.item(tenant(b), item.id).await.unwrap(), None);
+    assert!(store.items(tenant(b), &[]).await.unwrap().is_empty());
+    assert!(store.history(tenant(b), item.id).await.unwrap().is_empty());
+
+    // A stale write loses and changes nothing.
+    assert_eq!(
+        store
+            .commit(
+                tenant(a),
+                Step {
+                    items: vec![item.clone()],
+                    ..Step::default()
+                },
+            )
+            .await,
+        Err(StoreError::Stale(item.id))
+    );
+
+    // An auto-applied change with the item, then its revert.
+    let doc: palisade_policy::model::PolicyDocument = serde_json::from_value(serde_json::json!({
+        "schema_version": "1.0.0",
+        "policy": {"id": id(0x9).to_string(), "name": "P", "revision": 2, "mode": "audit"},
+    }))
+    .unwrap();
+    let change = palisade_server::recommend::change::PolicyChange {
+        base_revision: 1,
+        document: doc,
+        added: vec![],
+        removed: vec![],
+        created_set: None,
+    };
+    let record = ChangeRecord {
+        id: u7(id(0x200)),
+        actor: AUTO_ACTOR.into(),
+        at: now,
+        items: vec![item.id],
+        change: change.clone(),
+        reverted_by: None,
+    };
+    let mut applied = saved[0].clone();
+    applied.status = Status::Applied;
+    applied.change = Some(record.id);
+    let saved = store
+        .commit(
+            tenant(a),
+            Step {
+                changes: vec![record.clone()],
+                items: vec![applied],
+                ..Step::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(saved[0].revision, 2);
+    // Counted by the change's own time, as the memory store does.
+    let later = Timestamp::from_unix_micros(now.unix_micros() + 1).unwrap();
+    assert_eq!(store.auto_applied_since(tenant(a), now).await.unwrap(), 1);
+    assert_eq!(store.auto_applied_since(tenant(a), later).await.unwrap(), 0);
+    assert_eq!(store.auto_applied_since(tenant(b), now).await.unwrap(), 0);
+    assert_eq!(
+        store.change(tenant(a), record.id).await.unwrap(),
+        Some(record.clone())
+    );
+    assert_eq!(store.change(tenant(b), record.id).await.unwrap(), None);
+    let back = ChangeRecord {
+        id: u7(id(0x201)),
+        actor: "ann".into(),
+        items: vec![item.id],
+        change,
+        ..record.clone()
+    };
+    let original = ChangeRecord {
+        reverted_by: Some(back.id),
+        ..record.clone()
+    };
+    store
+        .commit(
+            tenant(a),
+            Step {
+                changes: vec![back.clone(), original.clone()],
+                ..Step::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        store.change(tenant(a), record.id).await.unwrap(),
+        Some(original.clone())
+    );
+    // A change is reverted once.
+    assert_eq!(
+        store
+            .commit(
+                tenant(a),
+                Step {
+                    changes: vec![original],
+                    ..Step::default()
+                },
+            )
+            .await,
+        Err(StoreError::Stale(record.id))
+    );
+
+    // History is append-only, items are never deleted, and a change's
+    // record cannot be rewritten.
+    let mut tx = database.tenant_tx(&TenantScope::one(a)).await.unwrap();
+    for sql in [
+        "UPDATE palisade.recommendation_audit SET actor = 'x'",
+        "DELETE FROM palisade.recommendation_audit",
+        "DELETE FROM palisade.recommendation_item",
+        "UPDATE palisade.recommendation_change SET record = '{}'",
+    ] {
+        sqlx::query("SAVEPOINT s").execute(tx.conn()).await.unwrap();
+        let err = sqlx::query(sql).execute(tx.conn()).await.unwrap_err();
+        assert_sqlstate(&err, "42501");
+        sqlx::query("ROLLBACK TO SAVEPOINT s")
+            .execute(tx.conn())
+            .await
+            .unwrap();
+    }
+    tx.rollback().await.unwrap();
+
+    let mut conn = f.owner_conn().await;
+    assert!(db::verify_structure(&mut conn).await.unwrap().is_empty());
+    conn.close().await.unwrap();
+    database.close().await;
+}

@@ -1,0 +1,470 @@
+//! Where review items, their history and applied changes are kept:
+//! [`ReviewStore`], in memory for development and tests, and in Postgres
+//! ([`PgReview`], migration `0005_recommendation_review.sql`, with
+//! row-level security per tenant like every tenant table, ADR 0016).
+//!
+//! [`ReviewStore::commit`] writes one review step at once: the items it
+//! changed, their history entries and the changes it made or updated. An
+//! item is saved only if its stored revision is still the one it was read
+//! at, so two reviewers acting on one item cannot both win.
+
+use std::collections::BTreeMap;
+use std::sync::{Mutex, MutexGuard, PoisonError};
+
+use palisade_proto::events::{TenantId, Timestamp, Uuid7};
+use sqlx::types::Uuid;
+
+use super::{AUTO_ACTOR, AuditEntry, ChangeRecord, Item, Status};
+use crate::db::{Database, DbError, TenantScope};
+use crate::lookback::store::BoxFuture;
+
+/// The most items one list returns.
+pub const MAX_LIST: usize = 1000;
+
+/// Why a store call failed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StoreError {
+    /// An item changed since it was read; read it again.
+    Stale(Uuid7),
+    /// The database failed, or returned a row this version cannot read.
+    Database(String),
+}
+
+impl std::fmt::Display for StoreError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Stale(id) => write!(f, "item {id} changed since it was read"),
+            Self::Database(m) => write!(f, "review store: {m}"),
+        }
+    }
+}
+
+impl std::error::Error for StoreError {}
+
+impl From<DbError> for StoreError {
+    fn from(e: DbError) -> Self {
+        Self::Database(e.0)
+    }
+}
+
+impl From<sqlx::Error> for StoreError {
+    fn from(e: sqlx::Error) -> Self {
+        Self::from(DbError::from(e))
+    }
+}
+
+/// One review step to write.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Step {
+    /// Changes made or updated (a reverted change's `reverted_by`).
+    pub changes: Vec<ChangeRecord>,
+    /// Items changed, each with the revision it was read at (0 for new).
+    pub items: Vec<Item>,
+    /// History entries.
+    pub entries: Vec<AuditEntry>,
+}
+
+/// Review state, per tenant. Each call is atomic.
+pub trait ReviewStore: Send + Sync + std::fmt::Debug {
+    /// The items of `tenant` with one of `statuses` (every status when
+    /// empty), oldest first, at most [`MAX_LIST`].
+    fn items<'a>(
+        &'a self,
+        tenant: TenantId,
+        statuses: &'a [Status],
+    ) -> BoxFuture<'a, Result<Vec<Item>, StoreError>>;
+
+    /// One item.
+    fn item(&self, tenant: TenantId, id: Uuid7) -> BoxFuture<'_, Result<Option<Item>, StoreError>>;
+
+    /// An item's history, oldest first.
+    fn history(
+        &self,
+        tenant: TenantId,
+        id: Uuid7,
+    ) -> BoxFuture<'_, Result<Vec<AuditEntry>, StoreError>>;
+
+    /// One change.
+    fn change(
+        &self,
+        tenant: TenantId,
+        id: Uuid7,
+    ) -> BoxFuture<'_, Result<Option<ChangeRecord>, StoreError>>;
+
+    /// How many items auto-apply applied since `since`, by each change's
+    /// own time.
+    fn auto_applied_since(
+        &self,
+        tenant: TenantId,
+        since: Timestamp,
+    ) -> BoxFuture<'_, Result<usize, StoreError>>;
+
+    /// Writes `step`. Saved items come back with their new revisions.
+    fn commit(&self, tenant: TenantId, step: Step) -> BoxFuture<'_, Result<Vec<Item>, StoreError>>;
+}
+
+#[derive(Debug, Default)]
+struct Tenant {
+    items: BTreeMap<Uuid7, Item>,
+    history: Vec<AuditEntry>,
+    changes: BTreeMap<Uuid7, ChangeRecord>,
+}
+
+/// Review state in memory.
+#[derive(Debug, Default)]
+pub struct MemoryReview {
+    tenants: Mutex<BTreeMap<TenantId, Tenant>>,
+}
+
+impl MemoryReview {
+    fn lock(&self) -> MutexGuard<'_, BTreeMap<TenantId, Tenant>> {
+        self.tenants.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+fn wanted(statuses: &[Status], s: Status) -> bool {
+    statuses.is_empty() || statuses.contains(&s)
+}
+
+impl ReviewStore for MemoryReview {
+    fn items<'a>(
+        &'a self,
+        tenant: TenantId,
+        statuses: &'a [Status],
+    ) -> BoxFuture<'a, Result<Vec<Item>, StoreError>> {
+        Box::pin(async move {
+            let t = self.lock();
+            let mut v: Vec<Item> = t
+                .get(&tenant)
+                .map(|t| {
+                    t.items
+                        .values()
+                        .filter(|i| wanted(statuses, i.status))
+                        .cloned()
+                        .collect()
+                })
+                .unwrap_or_default();
+            v.sort_by_key(|i| (i.created_at, i.id));
+            v.truncate(MAX_LIST);
+            Ok(v)
+        })
+    }
+
+    fn item(&self, tenant: TenantId, id: Uuid7) -> BoxFuture<'_, Result<Option<Item>, StoreError>> {
+        Box::pin(async move {
+            Ok(self
+                .lock()
+                .get(&tenant)
+                .and_then(|t| t.items.get(&id).cloned()))
+        })
+    }
+
+    fn history(
+        &self,
+        tenant: TenantId,
+        id: Uuid7,
+    ) -> BoxFuture<'_, Result<Vec<AuditEntry>, StoreError>> {
+        Box::pin(async move {
+            Ok(self
+                .lock()
+                .get(&tenant)
+                .map(|t| t.history.iter().filter(|e| e.item == id).cloned().collect())
+                .unwrap_or_default())
+        })
+    }
+
+    fn change(
+        &self,
+        tenant: TenantId,
+        id: Uuid7,
+    ) -> BoxFuture<'_, Result<Option<ChangeRecord>, StoreError>> {
+        Box::pin(async move {
+            Ok(self
+                .lock()
+                .get(&tenant)
+                .and_then(|t| t.changes.get(&id).cloned()))
+        })
+    }
+
+    fn auto_applied_since(
+        &self,
+        tenant: TenantId,
+        since: Timestamp,
+    ) -> BoxFuture<'_, Result<usize, StoreError>> {
+        Box::pin(async move {
+            Ok(self
+                .lock()
+                .get(&tenant)
+                .map(|t| {
+                    t.changes
+                        .values()
+                        .filter(|c| c.actor == AUTO_ACTOR && c.at >= since)
+                        .map(|c| c.items.len())
+                        .sum()
+                })
+                .unwrap_or(0))
+        })
+    }
+
+    fn commit(&self, tenant: TenantId, step: Step) -> BoxFuture<'_, Result<Vec<Item>, StoreError>> {
+        Box::pin(async move {
+            let mut all = self.lock();
+            let t = all.entry(tenant).or_default();
+            for i in &step.items {
+                let stored = t.items.get(&i.id).map_or(0, |s| s.revision);
+                if stored != i.revision {
+                    return Err(StoreError::Stale(i.id));
+                }
+            }
+            for c in step.changes {
+                t.changes.insert(c.id, c);
+            }
+            let mut saved = Vec::new();
+            for mut i in step.items {
+                i.revision += 1;
+                t.items.insert(i.id, i.clone());
+                saved.push(i);
+            }
+            t.history.extend(step.entries);
+            Ok(saved)
+        })
+    }
+}
+
+/// Review state in Postgres.
+#[derive(Debug, Clone)]
+pub struct PgReview {
+    db: Database,
+}
+
+impl PgReview {
+    /// A store over `db`, which must be migrated to `0005` or later.
+    #[must_use]
+    pub const fn new(db: Database) -> Self {
+        Self { db }
+    }
+}
+
+fn uuid(id: Uuid7) -> Uuid {
+    Uuid::from_bytes(*id.as_bytes())
+}
+
+fn scope(tenant: TenantId) -> TenantScope {
+    TenantScope::one(uuid(tenant.0))
+}
+
+fn json<T: serde::Serialize>(v: &T) -> Result<serde_json::Value, StoreError> {
+    serde_json::to_value(v).map_err(|e| StoreError::Database(e.to_string()))
+}
+
+fn item_of(v: serde_json::Value, revision: i64) -> Result<Item, StoreError> {
+    let mut i: Item =
+        serde_json::from_value(v).map_err(|e| StoreError::Database(format!("an item: {e}")))?;
+    i.revision = u64::try_from(revision).unwrap_or(0);
+    Ok(i)
+}
+
+impl ReviewStore for PgReview {
+    fn items<'a>(
+        &'a self,
+        tenant: TenantId,
+        statuses: &'a [Status],
+    ) -> BoxFuture<'a, Result<Vec<Item>, StoreError>> {
+        Box::pin(async move {
+            let names: Vec<String> = statuses.iter().map(|s| s.as_str().to_owned()).collect();
+            let mut tx = self.db.tenant_tx(&scope(tenant)).await?;
+            let rows: Vec<(serde_json::Value, i64)> = sqlx::query_as(
+                "SELECT item, revision FROM palisade.recommendation_item
+                 WHERE cardinality($1::text[]) = 0 OR status::text = ANY ($1)
+                 ORDER BY created_at, id LIMIT $2",
+            )
+            .bind(&names)
+            .bind(i64::try_from(MAX_LIST).unwrap_or(i64::MAX))
+            .fetch_all(tx.conn())
+            .await?;
+            tx.commit().await?;
+            rows.into_iter().map(|(v, r)| item_of(v, r)).collect()
+        })
+    }
+
+    fn item(&self, tenant: TenantId, id: Uuid7) -> BoxFuture<'_, Result<Option<Item>, StoreError>> {
+        Box::pin(async move {
+            let mut tx = self.db.tenant_tx(&scope(tenant)).await?;
+            let row: Option<(serde_json::Value, i64)> = sqlx::query_as(
+                "SELECT item, revision FROM palisade.recommendation_item WHERE id = $1",
+            )
+            .bind(uuid(id))
+            .fetch_optional(tx.conn())
+            .await?;
+            tx.commit().await?;
+            row.map(|(v, r)| item_of(v, r)).transpose()
+        })
+    }
+
+    fn history(
+        &self,
+        tenant: TenantId,
+        id: Uuid7,
+    ) -> BoxFuture<'_, Result<Vec<AuditEntry>, StoreError>> {
+        Box::pin(async move {
+            let mut tx = self.db.tenant_tx(&scope(tenant)).await?;
+            let rows: Vec<(serde_json::Value,)> = sqlx::query_as(
+                "SELECT entry FROM palisade.recommendation_audit WHERE item_id = $1 ORDER BY id",
+            )
+            .bind(uuid(id))
+            .fetch_all(tx.conn())
+            .await?;
+            tx.commit().await?;
+            rows.into_iter()
+                .map(|(v,)| {
+                    serde_json::from_value(v)
+                        .map_err(|e| StoreError::Database(format!("a history entry: {e}")))
+                })
+                .collect()
+        })
+    }
+
+    fn change(
+        &self,
+        tenant: TenantId,
+        id: Uuid7,
+    ) -> BoxFuture<'_, Result<Option<ChangeRecord>, StoreError>> {
+        Box::pin(async move {
+            let mut tx = self.db.tenant_tx(&scope(tenant)).await?;
+            let row: Option<(serde_json::Value, Option<Uuid>)> = sqlx::query_as(
+                "SELECT record, reverted_by FROM palisade.recommendation_change WHERE id = $1",
+            )
+            .bind(uuid(id))
+            .fetch_optional(tx.conn())
+            .await?;
+            tx.commit().await?;
+            row.map(|(v, reverted)| {
+                let mut c: ChangeRecord = serde_json::from_value(v)
+                    .map_err(|e| StoreError::Database(format!("a change: {e}")))?;
+                c.reverted_by = reverted
+                    .map(|u| {
+                        Uuid7::from_bytes(*u.as_bytes())
+                            .ok_or_else(|| StoreError::Database(format!("{u} is not a UUIDv7")))
+                    })
+                    .transpose()?;
+                Ok(c)
+            })
+            .transpose()
+        })
+    }
+
+    fn auto_applied_since(
+        &self,
+        tenant: TenantId,
+        since: Timestamp,
+    ) -> BoxFuture<'_, Result<usize, StoreError>> {
+        Box::pin(async move {
+            let mut tx = self.db.tenant_tx(&scope(tenant)).await?;
+            let n: Option<i64> = sqlx::query_scalar(
+                "SELECT sum(jsonb_array_length(record->'items'))::bigint
+                 FROM palisade.recommendation_change
+                 WHERE auto AND (record->>'at')::timestamptz
+                       >= 'epoch'::timestamptz + $1 * interval '1 microsecond'",
+            )
+            .bind(since.unix_micros())
+            .fetch_one(tx.conn())
+            .await?;
+            tx.commit().await?;
+            Ok(n.and_then(|n| usize::try_from(n).ok()).unwrap_or(0))
+        })
+    }
+
+    fn commit(&self, tenant: TenantId, step: Step) -> BoxFuture<'_, Result<Vec<Item>, StoreError>> {
+        Box::pin(async move {
+            let t = uuid(tenant.0);
+            let mut tx = self.db.tenant_tx(&scope(tenant)).await?;
+            for c in &step.changes {
+                let mut record = c.clone();
+                let reverted = record.reverted_by.take();
+                sqlx::query(
+                    "INSERT INTO palisade.recommendation_change (id, tenant_id, actor, auto, record)
+                     VALUES ($1, $2, $3, $4, $5) ON CONFLICT (id) DO NOTHING",
+                )
+                .bind(uuid(c.id))
+                .bind(t)
+                .bind(&c.actor)
+                .bind(c.actor == AUTO_ACTOR)
+                .bind(json(&record)?)
+                .execute(tx.conn())
+                .await?;
+                if let Some(r) = reverted {
+                    // The forward change is in the same step, inserted
+                    // first when it is listed first.
+                    let done = sqlx::query(
+                        "UPDATE palisade.recommendation_change SET reverted_by = $2
+                         WHERE id = $1 AND reverted_by IS NULL",
+                    )
+                    .bind(uuid(c.id))
+                    .bind(uuid(r))
+                    .execute(tx.conn())
+                    .await?;
+                    if done.rows_affected() != 1 {
+                        tx.rollback().await?;
+                        return Err(StoreError::Stale(c.id));
+                    }
+                }
+            }
+            let mut saved = Vec::new();
+            for i in step.items {
+                let mut stored = i.clone();
+                stored.revision = 0;
+                let body = json(&stored)?;
+                let revision: Option<i64> = if i.revision == 0 {
+                    sqlx::query_scalar(
+                        "INSERT INTO palisade.recommendation_item
+                            (id, tenant_id, key, status, change_id, item)
+                         VALUES ($1, $2, $3, $4::palisade.review_status, $5, $6)
+                         ON CONFLICT DO NOTHING RETURNING revision",
+                    )
+                    .bind(uuid(i.id))
+                    .bind(t)
+                    .bind(&i.key)
+                    .bind(i.status.as_str())
+                    .bind(i.change.map(uuid))
+                    .bind(&body)
+                    .fetch_optional(tx.conn())
+                    .await?
+                } else {
+                    sqlx::query_scalar(
+                        "UPDATE palisade.recommendation_item
+                         SET status = $3::palisade.review_status, change_id = $4, item = $5
+                         WHERE id = $1 AND revision = $2 RETURNING revision",
+                    )
+                    .bind(uuid(i.id))
+                    .bind(i64::try_from(i.revision).unwrap_or(-1))
+                    .bind(i.status.as_str())
+                    .bind(i.change.map(uuid))
+                    .bind(&body)
+                    .fetch_optional(tx.conn())
+                    .await?
+                };
+                let Some(rev) = revision else {
+                    tx.rollback().await?;
+                    return Err(StoreError::Stale(i.id));
+                };
+                stored.revision = u64::try_from(rev).unwrap_or(0);
+                saved.push(stored);
+            }
+            for e in &step.entries {
+                sqlx::query(
+                    "INSERT INTO palisade.recommendation_audit (tenant_id, item_id, at, actor, entry)
+                     VALUES ($1, $2, 'epoch'::timestamptz + $3 * interval '1 microsecond', $4, $5)",
+                )
+                .bind(t)
+                .bind(uuid(e.item))
+                .bind(e.at.unix_micros())
+                .bind(&e.actor)
+                .bind(json(e)?)
+                .execute(tx.conn())
+                .await?;
+            }
+            tx.commit().await?;
+            Ok(saved)
+        })
+    }
+}
