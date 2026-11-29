@@ -37,7 +37,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-fb0cbc01.js";
+            window.path_to_searchindex_js = "searchindex-613bb68f.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-46f65d55.js"></script>
@@ -16522,6 +16522,7 @@ without its cryptography back end, and <code>time</code>, <code>yasna</code> and
 Dependabot's <code>clap</code> 4.6.10, <code>toml</code> 1.2.3 (#406) and <code>miniz_oxide</code> 0.9.1 (#407) moved their exemptions, and those of <code>clap_builder</code> and <code>toml_parser</code>, to the new versions, with a note that names the PR.
 Enrolment and check-in (#223) made <code>base64</code> (already vetted through imported audits) and <code>zeroize</code>
 normal dependencies of <code>palisade-proto</code>, and so of the agent.
+<code>base64</code> 0.23.1 (#463, replacing Dependabot #436–#438) is exempted with a note: its new SIMD <code>unsafe</code> sits behind the default <code>simd-unsafe</code> feature, which the workspace leaves off; <code>sqlx-core</code> still pulls 0.22.1, so <code>base64</code> is in two versions until sqlx moves.
 The exemptions are the backlog.
 Each one is removed when the crate is audited, or when an imported audit covers it
 (<code>cargo vet prune</code> removes exemptions that are no longer needed).</p>
