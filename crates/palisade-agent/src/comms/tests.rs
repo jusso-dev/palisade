@@ -765,10 +765,13 @@ fn the_install_time_settings_parse_strictly() {
     assert_eq!(c.no_proxy, vec![".corp".to_owned(), "localhost".to_owned()]);
     assert!(c.proxy.is_some());
     assert_eq!(c.enrol.unwrap().server.port, 8443);
-    // Enrolled devices need no code.
+    // Enrolled devices need no code. The data directory is set: without it
+    // the default comes from `ProgramData`, which this fake environment
+    // does not have, so the case would fail on Windows.
     let c = config_from_env(env(&[
         ("PALISADE_SERVER", "https://p"),
         ("PALISADE_CA_PIN", &pin),
+        ("PALISADE_DATA_DIR", "/tmp/x"),
     ]))
     .unwrap()
     .unwrap();
