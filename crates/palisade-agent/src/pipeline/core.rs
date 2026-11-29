@@ -305,6 +305,7 @@ pub fn new_event(
         probe: None,
         fim: None,
         aggregate: None,
+        learning: None,
     })
 }
 

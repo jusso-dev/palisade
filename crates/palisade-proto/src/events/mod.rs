@@ -65,6 +65,10 @@
 //!   sequence numbers it spanned, for `agent.dropped`. Both come after
 //!   every older field, so the canonical form of an older event is
 //!   unchanged.
+//! - **1.5.0**: learning (#70). The `learning` field set and the
+//!   `learning.item` type: a candidate the agent learned, or put in the
+//!   not-learned queue, during a learning window. It comes after every
+//!   older field, so the canonical form of an older event is unchanged.
 //!
 //! Readers are strict. They reject unknown fields and unknown enum values,
 //! because events are hash-chained (`seq`, `prev_hash`) and a reader that
@@ -114,9 +118,9 @@ pub use fieldsets::{
     Account, Admin, AdminChannel, Approval, ApprovalChannel, ApprovalDecision, ApprovalKind,
     ApprovalScope, AuditCategory, AuditPolicy, AuditPolicyChange, Change, ChangeOp, Device,
     DeviceClass, DeviceInterface, Direction, Elevation, ElevationMethod, EncryptionState, Fim,
-    FimChange, GroupScope, Identity, Network, Principal, PrincipalKind, Probe, ProbeStatus,
-    Registry, RegistryData, RegistryOperation, RegistryValueType, Remark, ResolutionMethod,
-    Restriction,
+    FimChange, GroupScope, Identity, Learning, LearningStatus, Network, Principal, PrincipalKind,
+    Probe, ProbeStatus, Registry, RegistryData, RegistryOperation, RegistryValueType, Remark,
+    ResolutionMethod, Restriction,
 };
 pub use palisade_core::{Mode, ObjectType, PolicyId, RuleId, SchemaVersion, ScriptKind, Uuid7};
 pub use registry_gen::EventType;
@@ -128,7 +132,7 @@ pub use value::{
 };
 
 /// The event schema version this crate writes, and the newest it reads.
-pub const CURRENT: SchemaVersion = SchemaVersion::new(1, 4, 0);
+pub const CURRENT: SchemaVersion = SchemaVersion::new(1, 5, 0);
 
 /// The first version of the current major: every part of the schema that
 /// has no later `since` version is in it.
@@ -149,6 +153,9 @@ pub const V1_3: SchemaVersion = SchemaVersion::new(1, 3, 0);
 /// Schema version 1.4: `aggregate` and `agent.losses`, the event
 /// pipeline's counts (#63, #197).
 pub const V1_4: SchemaVersion = SchemaVersion::new(1, 4, 0);
+
+/// Schema version 1.5: the `learning` field set and `learning.item` (#70).
+pub const V1_5: SchemaVersion = SchemaVersion::new(1, 5, 0);
 
 /// Most signatures recorded for one file or process image.
 pub const MAX_SIGNERS: usize = 64;
@@ -308,11 +315,13 @@ pub enum FieldSet {
     Probe,
     /// [`Event::fim`]. Since 1.1.
     Fim,
+    /// [`Event::learning`]. Since 1.5.
+    Learning,
 }
 
 impl FieldSet {
     /// Every field set, in envelope order.
-    pub const ALL: [Self; 18] = [
+    pub const ALL: [Self; 19] = [
         Self::User,
         Self::Policy,
         Self::Process,
@@ -331,6 +340,7 @@ impl FieldSet {
         Self::Restriction,
         Self::Probe,
         Self::Fim,
+        Self::Learning,
     ];
 
     /// The field name in the envelope.
@@ -355,6 +365,7 @@ impl FieldSet {
             Self::Restriction => "restriction",
             Self::Probe => "probe",
             Self::Fim => "fim",
+            Self::Learning => "learning",
         }
     }
 
@@ -380,6 +391,7 @@ impl FieldSet {
             Self::Restriction => "/restriction",
             Self::Probe => "/probe",
             Self::Fim => "/fim",
+            Self::Learning => "/learning",
         }
     }
 
@@ -405,6 +417,7 @@ impl FieldSet {
             | Self::Restriction
             | Self::Probe
             | Self::Fim => V1_1,
+            Self::Learning => V1_5,
         }
     }
 }
@@ -434,6 +447,7 @@ pub const ADDED: &[(&str, SchemaVersion)] = &[
     ("/policy/kid", V1_3),
     ("/aggregate", V1_4),
     ("/agent/losses", V1_4),
+    ("/learning", V1_5),
 ];
 
 /// The schema version that added the field at `pointer`: the newest entry
@@ -712,6 +726,13 @@ pub struct Event {
         deserialize_with = "present"
     )]
     pub aggregate: Option<Aggregate>,
+    /// A learning candidate and what happened to it. Since 1.5.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    pub learning: Option<Learning>,
 }
 
 /// The device an event is about.
@@ -2353,6 +2374,7 @@ impl Event {
             FieldSet::Restriction => self.restriction.is_some(),
             FieldSet::Probe => self.probe.is_some(),
             FieldSet::Fim => self.fim.is_some(),
+            FieldSet::Learning => self.learning.is_some(),
         }
     }
 

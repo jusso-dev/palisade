@@ -292,3 +292,18 @@ The service host is platform-independent and builds and tests on Linux, other de
 ## Stability
 
 Unstable and not published. Anything may change.
+
+## Scoped learning
+
+`learning::LearningRecorder` (#70) records what a learning window sees. For each execution or
+image load in `learning` mode it asks the running policy whether the file is a learning candidate
+(only the implicit deny would block it), applies the policy's learning scope and location rules
+(`palisade_policy::learning`), and reports each distinct file once per window as a `learning.item`
+event: learned (with whether a path rule is allowed) or not learned, with the reason
+(`denied_location`, `unknown_location`, `no_identity`, `over_limit`), its location class, its
+process ancestry and its user. A scope with triggers learns only after one fires, for
+`post_trigger_secs` of trusted time. Libraries loaded by a learned process are captured when
+`capture_modules` is on, still subject to the location rules. Items are bounded per window
+(50,000) and per hour (5,000); past either, learning pauses for the window and health says so.
+It only reports: no decision changes. Feeding it from the process monitor and the execution
+decision path is #59 and #113.

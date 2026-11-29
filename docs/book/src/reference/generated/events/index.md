@@ -7,7 +7,7 @@ One canonical event.
 Field order here is the serialisation order, so `Event::to_canonical_json`
 is deterministic.
 
-Schema: [`schemas/events/v1.json`](https://github.com/jusso-dev/palisade/blob/main/schemas/events/v1.json) (`$id` `https://github.com/jusso-dev/palisade/schemas/events/v1.json`), version 1.4.0. Regenerate the schema with `PALISADE_BLESS=1 cargo test -p palisade-proto --test events_schema`, then these pages with `cargo xtask docs generate`.
+Schema: [`schemas/events/v1.json`](https://github.com/jusso-dev/palisade/blob/main/schemas/events/v1.json) (`$id` `https://github.com/jusso-dev/palisade/schemas/events/v1.json`), version 1.5.0. Regenerate the schema with `PALISADE_BLESS=1 cargo test -p palisade-proto --test events_schema`, then these pages with `cargo xtask docs generate`.
 
 ## Fields
 
@@ -32,6 +32,7 @@ Schema: [`schemas/events/v1.json`](https://github.com/jusso-dev/palisade/blob/ma
 | `host` | [`Host`](host.md) | yes |  |  | 1.0.0 | The device the event is about (ISM-0585: IT equipment). |
 | `identity` | [`Identity`](identity.md) | no |  |  | 1.1.0 | Logon and group membership details. Since 1.1. |
 | `labels` | [`Labels`](types.md#labels) | no |  |  | 1.0.0 | Labels from policy tags. |
+| `learning` | [`Learning`](learning.md) | no |  |  | 1.5.0 | A learning candidate and what happened to it. Since 1.5. |
 | `mode` | [`EventMode`](types.md#eventmode) | no |  |  | 1.0.0 | The enforcement mode, where one applies. |
 | `native` | [`Native`](native.md) | no |  |  | 1.0.0 | OS-native enforcement details. |
 | `network` | [`Network`](network.md) | no |  |  | 1.1.0 | The network connection or request. Since 1.1. |
@@ -42,7 +43,7 @@ Schema: [`schemas/events/v1.json`](https://github.com/jusso-dev/palisade/blob/ma
 | `process` | [`Process`](process.md) | no |  |  | 1.0.0 | The process that acted. |
 | `registry` | [`Registry`](registry.md) | no |  |  | 1.1.0 | The registry key or value. Since 1.1. |
 | `restriction` | [`Restriction`](restriction.md) | no |  |  | 1.1.0 | The script language restriction. Since 1.1. |
-| `schema_version` | [`SchemaVersion`](types.md#schemaversion) | yes |  | matches `^1\.(0\|1\|2\|3\|4)\.(0\|[1-9][0-9]*)$` | 1.0.0 | The schema version of this event. |
+| `schema_version` | [`SchemaVersion`](types.md#schemaversion) | yes |  | matches `^1\.(0\|1\|2\|3\|4\|5)\.(0\|[1-9][0-9]*)$` | 1.0.0 | The schema version of this event. |
 | `script` | [`Script`](script.md) | no |  |  | 1.0.0 | The script, for script events. |
 | `seq` | integer | yes |  | at least 0; format `uint64` | 1.0.0 | The producer's sequence number, starting at 0. |
 | `severity` | [`Severity`](types.md#severity) | yes |  |  | 1.0.0 | 0 to 10. See `Severity::syslog` for the syslog mapping. |
@@ -52,7 +53,7 @@ Schema: [`schemas/events/v1.json`](https://github.com/jusso-dev/palisade/blob/ma
 | `ts_agent_monotonic` | integer | no |  | at least 0; format `uint64` | 1.0.0 | The producer's monotonic clock when the event was recorded, in microseconds since the agent started. It orders events even when the wall clock jumps. |
 | `user` | [`User`](user.md) | no |  |  | 1.0.0 | The user, if any. |
 
-The schema also has 82 cross-field rules (`allOf`), for example which field sets each event type requires and which fields an older `schema_version` may not use.
+The schema also has 85 cross-field rules (`allOf`), for example which field sets each event type requires and which fields an older `schema_version` may not use.
 
 ## Object types
 
@@ -71,6 +72,7 @@ The schema also has 82 cross-field rules (`allOf`), for example which field sets
 - [`Hashes`](hashes.md): The digests of a file.
 - [`Host`](host.md): The device an event is about.
 - [`Identity`](identity.md): Identity details: logons and group membership changes. The account that logged on, or that made a change, is `super::Event::user`.
+- [`Learning`](learning.md): A learning candidate the agent saw while learning (#70): learned, or put in the not-learned queue. The file is `super::Event::file`, the process that ran or loaded it `super::Event::process` and the user `super::Event::user`. Since 1.5.
 - [`Loss`](loss.md): One kind of loss.
 - [`Native`](native.md): Details from OS-native enforcement: the OS code integrity and legacy rule-collection engines.
 - [`Network`](network.md): A network connection or request.

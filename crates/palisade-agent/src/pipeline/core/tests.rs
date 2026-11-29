@@ -81,7 +81,7 @@ fn events_are_stamped_chained_and_spooled_by_class() {
         summary.aggregate.as_ref().unwrap().kind,
         palisade_proto::events::AggregateKind::Summary
     );
-    assert_eq!(summary.schema_version, palisade_proto::events::V1_4);
+    assert_eq!(summary.schema_version, palisade_proto::events::CURRENT);
     assert!(chain::verify(None, &events));
     assert!(format!("{p:?}").contains("Pipeline"));
 }

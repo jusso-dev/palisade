@@ -1176,7 +1176,8 @@
         "policy.lkg_loaded",
         "policy.emergency_loaded",
         "policy.schema_unsupported",
-        "tamper.policy.rollback_suspected"
+        "tamper.policy.rollback_suspected",
+        "learning.item"
       ],
       "type": "string"
     },
@@ -1652,6 +1653,76 @@
         {
           "const": "no_language",
           "description": "No language.",
+          "type": "string"
+        }
+      ]
+    },
+    "Learning": {
+      "additionalProperties": false,
+      "description": "A learning candidate the agent saw while learning (#70): learned, or\nput in the not-learned queue. The file is [`super::Event::file`], the\nprocess that ran or loaded it [`super::Event::process`] and the user\n[`super::Event::user`]. Since 1.5.",
+      "properties": {
+        "ancestry": {
+          "description": "The image paths of the processes above it, nearest first, at most 8.",
+          "items": {
+            "maxLength": 32767,
+            "minLength": 1,
+            "type": "string"
+          },
+          "maxItems": 8,
+          "type": "array"
+        },
+        "count": {
+          "description": "How many times it was seen in this window, at least 1.",
+          "format": "uint64",
+          "minimum": 1,
+          "type": "integer"
+        },
+        "first_seen": {
+          "$ref": "#/$defs/Timestamp",
+          "description": "When it was first seen in this window."
+        },
+        "learn_as": {
+          "$ref": "#/$defs/Token",
+          "description": "How it may be allowed when learned: `path_publisher_or_hash` or\n`hash_or_publisher`."
+        },
+        "location": {
+          "$ref": "#/$defs/Token",
+          "description": "Where it was, for learning: `protected`, `protected_writable`,\n`per_user_programs`, `other`, `denied_*` or `unknown`."
+        },
+        "reason": {
+          "$ref": "#/$defs/Token",
+          "description": "Why it was not learned: `denied_location`, `unknown_location`,\n`no_identity` or `over_limit`."
+        },
+        "status": {
+          "$ref": "#/$defs/LearningStatus",
+          "description": "Learned or not."
+        },
+        "window_revision": {
+          "description": "The policy revision whose learning window it was seen in.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "status",
+        "location",
+        "count",
+        "first_seen"
+      ],
+      "type": "object"
+    },
+    "LearningStatus": {
+      "description": "What happened to a learning candidate (#70).",
+      "oneOf": [
+        {
+          "const": "learned",
+          "description": "Learned: it will be offered as a rule.",
+          "type": "string"
+        },
+        {
+          "const": "not_learned",
+          "description": "Not learned: it waits in the not-learned queue for a decision.",
           "type": "string"
         }
       ]
@@ -4425,6 +4496,29 @@
       }
     },
     {
+      "if": {
+        "properties": {
+          "event_type": {
+            "const": "learning.item"
+          }
+        },
+        "required": [
+          "event_type"
+        ]
+      },
+      "then": {
+        "properties": {
+          "category": {
+            "const": "policy"
+          }
+        },
+        "required": [
+          "file",
+          "learning"
+        ]
+      }
+    },
+    {
       "else": {
         "required": [
           "prev_hash"
@@ -4828,6 +4922,25 @@
       "if": {
         "properties": {
           "schema_version": {
+            "pattern": "^1\\.(0|1|2|3|4)\\.(0|[1-9][0-9]*)$"
+          }
+        },
+        "required": [
+          "schema_version"
+        ]
+      },
+      "then": {
+        "not": {
+          "required": [
+            "learning"
+          ]
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "schema_version": {
             "pattern": "^1\\.(0)\\.(0|[1-9][0-9]*)$"
           }
         },
@@ -4902,6 +5015,29 @@
                 "policy.emergency_loaded",
                 "policy.schema_unsupported",
                 "tamper.policy.rollback_suspected"
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "schema_version": {
+            "pattern": "^1\\.(0|1|2|3|4)\\.(0|[1-9][0-9]*)$"
+          }
+        },
+        "required": [
+          "schema_version"
+        ]
+      },
+      "then": {
+        "properties": {
+          "event_type": {
+            "not": {
+              "enum": [
+                "learning.item"
               ]
             }
           }
@@ -5125,6 +5261,10 @@
       "$ref": "#/$defs/Labels",
       "description": "Labels from policy tags."
     },
+    "learning": {
+      "$ref": "#/$defs/Learning",
+      "description": "A learning candidate and what happened to it. Since 1.5."
+    },
     "mode": {
       "$ref": "#/$defs/EventMode",
       "description": "The enforcement mode, where one applies."
@@ -5169,7 +5309,7 @@
     "schema_version": {
       "$ref": "#/$defs/SchemaVersion",
       "description": "The schema version of this event.",
-      "pattern": "^1\\.(0|1|2|3|4)\\.(0|[1-9][0-9]*)$"
+      "pattern": "^1\\.(0|1|2|3|4|5)\\.(0|[1-9][0-9]*)$"
     },
     "script": {
       "$ref": "#/$defs/Script",
@@ -5225,5 +5365,5 @@
   ],
   "title": "Palisade canonical event",
   "type": "object",
-  "x-schema-version": "1.4.0"
+  "x-schema-version": "1.5.0"
 }

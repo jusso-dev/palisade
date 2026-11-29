@@ -21,6 +21,7 @@ pub mod health;
 pub mod host;
 pub mod image;
 pub mod inventory;
+pub mod learning;
 pub mod lifecycle;
 pub mod logfile;
 pub mod mode;

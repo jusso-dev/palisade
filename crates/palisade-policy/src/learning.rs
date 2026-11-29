@@ -459,6 +459,14 @@ impl CompiledScope {
         if !self.in_scope(c) {
             return Assessment::OutOfScope;
         }
+        self.place(c)
+    }
+
+    /// What to do with candidate `c` once it is known to be in scope, such
+    /// as a library loaded by a process that was learned
+    /// (`capture_modules`): the location rules only.
+    #[must_use]
+    pub fn place(&self, c: &Candidate<'_>) -> Assessment {
         let location = self.location(c.facts, c.variables);
         let how = match location {
             Location::Protected => LearnAs::PathPublisherOrHash,

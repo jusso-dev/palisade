@@ -1142,6 +1142,32 @@ fn probe() -> BoxedStrategy<Probe> {
         .boxed()
 }
 
+fn learning() -> BoxedStrategy<Learning> {
+    (
+        select(vec![LearningStatus::Learned, LearningStatus::NotLearned]),
+        of(token()),
+        of(token()),
+        token(),
+        vec(long(), 0..=3),
+        1u64..,
+        timestamp(),
+        of(any::<u64>()),
+    )
+        .prop_map(
+            |(status, learn_as, reason, location, ancestry, count, first_seen, rev)| Learning {
+                status,
+                learn_as,
+                reason,
+                location,
+                ancestry: BoundedVec::new(ancestry).unwrap(),
+                count: core::num::NonZeroU64::new(count).unwrap(),
+                first_seen,
+                window_revision: rev,
+            },
+        )
+        .boxed()
+}
+
 fn fim() -> BoxedStrategy<Fim> {
     (
         of(select(vec![
@@ -1302,6 +1328,7 @@ pub fn event() -> BoxedStrategy<Event> {
             any::<bool>(),
             of(prop_oneof![aggregate(true), aggregate(false)]),
         ),
+        (proptest::option::weighted(0.2, learning()), learning()),
     )
         .prop_map(
             |(
@@ -1311,6 +1338,7 @@ pub fn event() -> BoxedStrategy<Event> {
                 (user, policy, process, file, script, native, agent),
                 (u2, p2, pr2, f2, s2, n2, a2),
                 (sets, full, script_text, label_oldest, aggregate),
+                (learning, full_learning),
             )| {
                 let mut event = Event {
                     schema_version: CURRENT,
@@ -1351,6 +1379,7 @@ pub fn event() -> BoxedStrategy<Event> {
                     probe: sets.probe,
                     fim: sets.fim,
                     aggregate,
+                    learning,
                 };
                 // Only allowed decisions of a summarisable type are
                 // summarised.
@@ -1430,6 +1459,9 @@ pub fn event() -> BoxedStrategy<Event> {
                         }
                         FieldSet::Fim => {
                             event.fim.get_or_insert(full.fim.clone().unwrap());
+                        }
+                        FieldSet::Learning => {
+                            event.learning.get_or_insert(full_learning.clone());
                         }
                     }
                 }
