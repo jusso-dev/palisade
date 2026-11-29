@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["CAPTURE_SCHEMA","MAX_CAPTURE_FILES"],"enum":["CaptureError","CaptureKind","RescanStatus"],"fn":["application","rescan","rescan_csv"],"struct":["CaptureFile","CapturedFile","RescanLine"]};

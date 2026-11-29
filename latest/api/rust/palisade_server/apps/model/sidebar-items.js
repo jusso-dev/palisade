@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["ACTIVE_DAYS","MAX_NAME_CHARS","MEMBERSHIP_THRESHOLD","NEW_DAYS"],"enum":["Role","Source"],"fn":["check_name"],"struct":["Application","Member","Status"]};

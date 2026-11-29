@@ -36,7 +36,7 @@
             const path_to_root = "../../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../../searchindex-3126ea31.js";
+            window.path_to_searchindex_js = "../../searchindex-921712b9.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../../toc-46f65d55.js"></script>
@@ -413,7 +413,8 @@ policy and <code>tenant_id uuid NOT NULL</code>, every foreign key between tenan
 a superuser or <code>BYPASSRLS</code>. New migrations must stay forward-only and avoid long table rewrites
 (expand/contract).</p>
 <p><strong>Tables so far.</strong> <code>tenant</code> (a tree with one <code>root</code>, <code>organisation</code> and <code>template</code> kinds, a
-<code>settings</code> object) and <code>computer_group</code> (a tree per tenant). Each has <code>created_at</code>, <code>updated_at</code>
+<code>settings</code> object), <code>computer_group</code> (a tree per tenant), and <code>application</code> with
+<code>application_member</code> (see <a href="#applications">Applications</a>). Each top-level table has <code>created_at</code>, <code>updated_at</code>
 and <code>revision</code>, maintained by a trigger: inserts start at revision 1 and every update adds 1, so
 a client can use the revision for optimistic concurrency (#185). A row's <code>id</code> and <code>tenant_id</code>
 never change. The rest of the schema arrives with the issues that use it.</p>
@@ -507,9 +508,43 @@ checks (<a href="https://github.com/jusso-dev/palisade/issues/223">#223</a>), ag
 (<a href="https://github.com/jusso-dev/palisade/issues/224">#224</a>), secrets hardening
 (<a href="https://github.com/jusso-dev/palisade/issues/227">#227</a>), server hardening
 (<a href="https://github.com/jusso-dev/palisade/issues/229">#229</a>).</p>
+<h2 id="applications"><a class="header" href="#applications">Applications</a></h2>
+<p>The <code>apps</code> module (<a href="https://github.com/jusso-dev/palisade/issues/72">#72</a>) groups the file
+repository's identities (#64) and the files seen in decision events into <strong>applications</strong>, the
+unit administrators approve, version and report on.</p>
+<ul>
+<li><strong>Evidence.</strong> The facts of each file come from the stored <code>fileid.v1</code> record: the trusted
+signer's publisher and product, the version resource, Windows Installer codes, the package
+family name, the kind and the masquerade score. A file seen only in an event is never treated
+as signed. Devices' paths come from the repository's observations and the events.</li>
+<li><strong>Grouping</strong> is a pure function, re-run as evidence arrives. Strong signals (score at least
+0.7) join files: the same <code>UpgradeCode</code> or <code>ProductCode</code> or package family (1.0), the same
+install root under <code>Program Files</code> or <code>%LOCALAPPDATA%\Programs</code> (0.9, split per product
+inside a vendor folder), the same trusted publisher and product (0.8), and a library loaded on
+at least 80% of a program's runs (the ratio). Weak signals (an unsigned file's company and
+product, a shared folder) only make suggestions to confirm. Libraries loaded by programs of
+three or more otherwise unrelated applications, framework packages and files installed under
+two roots are <strong>shared components</strong>, grouped on their own so a runtime never glues
+applications together. Files with a masquerade score of 50 or more are held for review, never
+grouped. Applications keep their ID across runs.</li>
+<li><strong>Edits</strong>: merge, split (by version or folder), move, rename, confirm and remove. Each pins
+what it places, so the heuristics never undo it, and returns a record for the audit trail.
+Per-version views show what each version adds and removes, and the dependency check lists the
+libraries an application's programs load that are not members.</li>
+<li><strong>Capture.</strong> Every capture workflow (packaging machine, running process, folder or share)
+produces one import format, <code>palisade.capture.v1</code>. Importing one makes an application of
+pinned members, and a rescan after patching lists changed, unchanged, missing and new files,
+with CSV export.</li>
+<li><strong>Storage.</strong> <code>ApplicationStore</code>, in memory or in Postgres (<code>0003_application.sql</code>): both
+tables are tenant-scoped with row-level security, and a file is in at most one application per
+tenant.</li>
+</ul>
+<p>Nothing here allows a file: rules come from recommendations (#74) an administrator accepts
+(#75). Not here yet: the admin API, agent capture sessions and <code>pal capture</code>, signed offline
+capture files, catalogue matching (#78) and incremental regrouping.</p>
 <h2 id="allowed-dependencies"><a class="header" href="#allowed-dependencies">Allowed dependencies</a></h2>
 <p><code>palisade-core</code>, <code>palisade-fileid</code>, <code>palisade-policy</code>, <code>palisade-proto</code>. The rules are enforced by
-<code>cargo xtask check-deps</code>. None are used yet.</p>
+<code>cargo xtask check-deps</code>.</p>
 <h2 id="platform-support"><a class="header" href="#platform-support">Platform support</a></h2>
 <p>All platforms. Secret-file permission checks apply on Unix; SIGTERM handling is Unix-only, with
 the console events above on Windows.</p>

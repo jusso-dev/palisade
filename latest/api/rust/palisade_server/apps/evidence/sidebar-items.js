@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["FileKind"],"struct":["Evidence","Execution","FileFacts","Sighting"]};

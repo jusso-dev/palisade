@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["LOAD_RATIO_PERCENT","SHARED_MIN_HOSTS"],"fn":["describe","group"],"struct":["Grouping","Suggestion"]};

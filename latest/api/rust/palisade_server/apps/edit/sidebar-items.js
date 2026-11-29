@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["EditError","SplitBy"],"fn":["confirm","is_consistent","merge","missing_dependencies","move_members","remove_member","rename","split","versions"],"struct":["EditRecord","MissingDependency","VersionView"]};

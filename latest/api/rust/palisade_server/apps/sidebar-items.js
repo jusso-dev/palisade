@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"fn":["regroup"],"mod":["capture","edit","evidence","grouping","model","store"]};
