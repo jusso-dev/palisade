@@ -98,8 +98,15 @@ pub enum Command {
         #[arg(long, value_name = "commit")]
         base: Option<String>,
     },
-    /// Reserved for the SBOM (#226); prints where it will be written and fails
-    Sbom,
+    /// Write the CycloneDX SBOM of each release artefact set (docs/releasing.md#provenance)
+    Sbom {
+        /// Only this target triple (repeatable; default: every release target)
+        #[arg(long, value_name = "triple")]
+        target: Vec<String>,
+        /// Where to write the SBOMs (default: target/dist/sbom)
+        #[arg(long, value_name = "dir")]
+        out: Option<PathBuf>,
+    },
     /// Enforce the CI runner and action policy for .github/workflows, and that nothing under
     /// .github names a cloud-managed build service
     CheckWorkflows,
@@ -292,8 +299,11 @@ pub enum ReleaseCommand {
         /// The directory
         dir: PathBuf,
     },
-    /// The provenance hook (does nothing until RELEASE_PROVENANCE is on)
-    Provenance,
+    /// Check the release's provenance inputs: an SBOM for every artefact set, listed in SHA256SUMS
+    Provenance {
+        /// The directory with the release files
+        dir: PathBuf,
+    },
     /// Verify every signature in a directory, including inside packages
     Verify {
         /// The directory

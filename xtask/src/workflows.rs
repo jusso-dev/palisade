@@ -50,6 +50,9 @@ pub const ALLOWED_RUNNERS: &[&str] = &[
 /// `owner/repo` of every action that workflows may use. Adding one is a
 /// reviewed change to this file.
 pub const ALLOWED_ACTIONS: &[&str] = &[
+    // Release artifact attestations only (#226): signs SLSA provenance and
+    // SBOM attestations with the workflow's OIDC identity.
+    "actions/attest",
     "actions/checkout",
     "Swatinem/rust-cache",
     "taiki-e/install-action",

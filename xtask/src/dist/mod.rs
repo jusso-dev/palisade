@@ -856,7 +856,7 @@ fn git_commit(root: &Path) -> Option<String> {
 
 /// `SOURCE_DATE_EPOCH` if set, otherwise the commit time of `HEAD`, so a
 /// rebuild of the same commit gets the same timestamps.
-fn source_date_epoch(root: &Path) -> i64 {
+pub fn source_date_epoch(root: &Path) -> i64 {
     if let Some(epoch) = std::env::var("SOURCE_DATE_EPOCH")
         .ok()
         .and_then(|s| s.trim().parse().ok())

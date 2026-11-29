@@ -2,15 +2,16 @@
 # docs/releasing.md.
 #
 # A pushed `v*` tag runs every job. Files move between jobs through a
-# DRAFT GitHub Release (only three actions are allowed, so there is no
-# artefact action); the draft is published only after `verify` passes.
+# DRAFT GitHub Release (no artefact action is on the allowlist); the
+# draft is published only after `verify` and `provenance` pass.
 #
 #   check-tag  the tag is vX.Y.Z[-alpha.N|-beta.N|-rc.N], annotated and
 #              signed, matches Cargo.toml and has a CHANGELOG.md section;
 #              signing is configured; creates the draft
 #   build      unsigned executables, symbols and size reports per
 #              architecture, natively; no secrets
-#   server     the Linux server binary; no secrets
+#   server     the Linux server binary, and the CycloneDX SBOM of every
+#              artefact set; no secrets
 #   sign       environment `release-signing` (required reviewers, `v*` tags
 #              only): signs every executable, packages each architecture's
 #              MSI from the signed executables, signs the MSIs, writes and
@@ -18,7 +19,11 @@
 #   verify     per architecture, on its own runner: the MSI and every
 #              executable inside it has a valid timestamped signature;
 #              SHA256SUMS matches
-#   provenance SBOM and provenance hook (#18, #226): a no-op until enabled
+#   provenance after `verify`: checks every SBOM is present and covered by
+#              the signed SHA256SUMS, then GitHub artifact attestations:
+#              SLSA build provenance for every release file, and each
+#              SBOM attested against its artefact (#226). The only job
+#              with `id-token: write` and `attestations: write`
 #   publish    release notes from CHANGELOG.md, the pre-release flag, and
 #              publishes the draft
 #
@@ -35,6 +40,7 @@ on:
       - .github/workflows/release.yml
       - xtask/src/dist/**
       - xtask/src/release/**
+      - xtask/src/sbom.rs
       - xtask/src/main.rs
       - packaging/**
 
@@ -64,6 +70,8 @@ jobs:
       # No cache in this workflow: release builds start from scratch.
       - name: Build, sign with a throwaway test CA, package and sign
         run: cargo xtask dist --msi --sign test-ca --out target/release-dry-run
+      - name: The SBOM of every artefact set
+        run: cargo xtask sbom --out target/release-dry-run
       - name: Trust the throwaway root on this runner only
         shell: pwsh
         run: ./packaging/sign/sign.ps1 -Action trust
@@ -71,6 +79,7 @@ jobs:
         run: cargo xtask release verify target/release-dry-run --allow-untimestamped
       - run: cargo xtask release checksums target/release-dry-run
       - run: cargo xtask release verify-checksums target/release-dry-run
+      - run: cargo xtask release provenance target/release-dry-run
       - name: Remove the test certificates
         if: always()
         shell: pwsh
@@ -225,14 +234,18 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: gh release download --repo "$GITHUB_REPOSITORY" --pattern sizes-linux-x64.json --dir target/previous || echo "No previous release to compare with."
       - run: cargo xtask dist --out target/release --compare-sizes target/previous/sizes-linux-x64.json
-      - name: Upload the server binary
+      # From Cargo.lock and `cargo tree`, for every target; nothing is
+      # compiled, so one Linux job writes the Windows SBOMs too
+      # (docs/releasing.md#provenance).
+      - run: cargo xtask sbom --out target/sbom
+      - name: Upload the server binary and the SBOMs
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
           VERSION: ${{ needs.check-tag.outputs.version }}
         run: |
           cp target/release/palisade-server "target/release/palisade-server-$VERSION-linux-x64"
-          gh release upload "$TAG" --clobber "target/release/palisade-server-$VERSION-linux-x64" target/release/sizes-linux-x64.json
+          gh release upload "$TAG" --clobber "target/release/palisade-server-$VERSION-linux-x64" target/release/sizes-linux-x64.json target/sbom/*.cdx.json
 
   # The only job with signing secrets. It runs after a reviewer approves the
   # `release-signing` environment, and does all signing in one go: every
@@ -286,7 +299,7 @@ jobs:
         run: |
           mkdir -p target/final
           cp target/signed/Palisade-*.msi target/final/
-          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern 'palisade-*-symbols.zip' --pattern 'palisade-server-*' --pattern 'sizes-*.json' --dir target/final
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern 'palisade-*-symbols.zip' --pattern 'palisade-server-*' --pattern 'sizes-*.json' --pattern '*.cdx.json' --dir target/final
           cargo xtask release checksums target/final
       # An Ed25519 SSH key held in the environment signs the checksum file
       # (docs/releasing.md#checksum-signing-key). The key is written to a
@@ -385,20 +398,62 @@ jobs:
             fi
           done
 
+  # GitHub artifact attestations (#226), signed with a short-lived
+  # certificate for this workflow's OIDC identity, so no build step can
+  # forge them. Only files that `verify` has passed, and whose SHA256SUMS
+  # signature checks out against the committed key, are attested. This is
+  # the only job that can mint an OIDC token or write attestations, and it
+  # has no secrets and cannot write to the release.
   provenance:
-    needs: [check-tag, verify]
+    needs: [check-tag, verify, remove-unsigned]
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - run: rustup toolchain install
-      # A no-op until the RELEASE_PROVENANCE variable is `on`; then it runs
-      # `cargo xtask sbom` and fails if that is missing or fails (#18, #226).
-      - env:
-          RELEASE_PROVENANCE: ${{ vars.RELEASE_PROVENANCE }}
-        run: cargo xtask release provenance
+      - name: Download the release files
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir target/provenance
+          rm -f target/provenance/unsigned-*.zip
+      - name: Check the checksum signature
+        run: |
+          key=packaging/sign/release-checksum.pub
+          [ -s "$key" ] || { echo "::error title=Signing not configured::Commit the checksum signing public key as $key (docs/releasing.md#checksum-signing-key)."; exit 1; }
+          echo "palisade-release $(cat "$key")" > "$RUNNER_TEMP/allowed_signers"
+          ssh-keygen -Y verify -f "$RUNNER_TEMP/allowed_signers" -I palisade-release -n palisade-release \
+            -s target/provenance/SHA256SUMS.sig < target/provenance/SHA256SUMS
+      - run: cargo xtask release verify-checksums target/provenance
+      # Every artefact set has its SBOM, for this version, listed in SHA256SUMS.
+      - run: cargo xtask release provenance target/provenance
+      # SLSA build provenance for every file SHA256SUMS lists.
+      - name: Attest build provenance
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-checksums: target/provenance/SHA256SUMS
+      - name: Attest the x64 package's SBOM
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: target/provenance/Palisade-${{ needs.check-tag.outputs.version }}-x64.msi
+          sbom-path: target/provenance/palisade-${{ needs.check-tag.outputs.version }}-x64.cdx.json
+      - name: Attest the ARM64 package's SBOM
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: target/provenance/Palisade-${{ needs.check-tag.outputs.version }}-arm64.msi
+          sbom-path: target/provenance/palisade-${{ needs.check-tag.outputs.version }}-arm64.cdx.json
+      - name: Attest the server's SBOM
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: target/provenance/palisade-server-${{ needs.check-tag.outputs.version }}-linux-x64
+          sbom-path: target/provenance/palisade-server-${{ needs.check-tag.outputs.version }}-linux-x64.cdx.json
 
   publish:
     needs: [check-tag, verify, provenance, remove-unsigned]

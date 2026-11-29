@@ -150,8 +150,8 @@ pull request adds one. The aim for the agent's tree is that no build script touc
 
 ## Not done yet
 
-- SBOM and provenance. `cargo xtask sbom` is reserved: it will write CycloneDX files to
-  `target/dist/sbom/<crate>.cdx.json`. Generating them, attesting provenance, and deciding on
-  `cargo-auditable` are in #226. The release pipeline that publishes them is #24.
+- Embedding the dependency list in the binaries (`cargo-auditable`): undecided (#226). Each
+  release already carries a CycloneDX SBOM per artefact set, and attestations
+  ([releasing.md](releasing.md#provenance)).
 - Dependabot for npm (the console) and for the server's container image. These are added when
   those files exist: #136 and #126.

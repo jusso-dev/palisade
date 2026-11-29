@@ -151,7 +151,7 @@ the preinstalled `gh` CLI; its tests (`main-snapshot.test.sh`, a fake `gh`) run 
 snapshots never interleave.
 
 The `snapshot` job builds the packages again instead of reusing the `package` job's: passing
-files between jobs needs an artefact action, and only three actions are allowed (see below).
+files between jobs needs an artefact action, and none is on the allowlist (see below).
 The packages are built from the same commit with the same command. Pull requests build and test
 the packages in `package` and publish nothing.
 
@@ -160,8 +160,9 @@ the packages in `package` and publish nothing.
 The release pipeline: `check-tag`, `build` (x64 and ARM64, natively), `server`, `sign` (the
 approval-gated `release-signing` environment), `verify`, `provenance` and `publish`. Files move
 between jobs through a draft release, using the preinstalled `gh`, because no artefact action is
-allowed; the draft is published only after `verify` passes. Pull requests that change
-`release.yml`, `xtask/src/dist/`, `xtask/src/release/` or `packaging/` run only `dry-run`: the
+allowed; the draft is published only after `verify` and `provenance` pass. `provenance` is the
+only job that can mint an OIDC token, to sign the SBOM and build provenance attestations. Pull requests that change
+`release.yml`, `xtask/src/dist/`, `xtask/src/release/`, `xtask/src/sbom.rs` or `packaging/` run only `dry-run`: the
 same build, signing with a throwaway test CA, packaging and verification, with no secrets, no
 write access and no upload. Details: [releasing.md](releasing.md).
 
@@ -341,8 +342,8 @@ file against allowlists in `xtask/src/workflows.rs`:
   GitHub does, and a matrix or `include:` entry built from an expression
   fails. Label lists, runner groups, and labels read from inputs or variables
   fail.
-- Every action is on the allowlist (`actions/checkout`, `Swatinem/rust-cache`,
-  `taiki-e/install-action`) and pinned to a full 40-character commit SHA, with
+- Every action is on the allowlist (`actions/attest`, `actions/checkout`,
+  `Swatinem/rust-cache`, `taiki-e/install-action`) and pinned to a full 40-character commit SHA, with
   the version in a trailing comment. Container actions fail.
 - No job calls a reusable workflow (`jobs.<id>.uses`), local or remote. None
   are needed yet.
