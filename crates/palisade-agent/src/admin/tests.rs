@@ -1,0 +1,247 @@
+#![allow(clippy::unwrap_used, clippy::indexing_slicing)]
+
+use palisade_proto::comms::health::{
+    AgentStatus, CheckStatus, HealthDetail, ProtectionStatus, SubsystemHealth,
+};
+use palisade_proto::events::{BoundedVec, Text, Timestamp};
+
+use super::*;
+use crate::config::AgentConfig;
+use crate::health::{Snapshot, write_snapshot};
+
+const NOW: i64 = 1_800_000_000_000_000;
+
+fn snapshot(status: CheckStatus, protection: ProtectionStatus, age_s: i64) -> Snapshot {
+    Snapshot {
+        written_at: Timestamp::from_unix_micros(NOW - age_s * 1_000_000).unwrap(),
+        agent_version: "0.1.0".into(),
+        detail: HealthDetail {
+            state: AgentStatus::Running,
+            protection,
+            degraded_reasons: BoundedVec::default(),
+            subsystems: BoundedVec::new(vec![SubsystemHealth {
+                name: Text::new("comms").unwrap(),
+                status,
+                message: (status != CheckStatus::Ok).then(|| Text::new("server down").unwrap()),
+                restarts: 1,
+            }])
+            .unwrap(),
+        },
+    }
+}
+
+#[test]
+fn status_text_and_exit_codes() {
+    let (text, code) = status_text(None, NOW);
+    assert!(text.contains("unknown"));
+    assert_eq!(code, EXIT_UNKNOWN);
+
+    let ok = snapshot(CheckStatus::Ok, ProtectionStatus::Protected, 10);
+    let (text, code) = status_text(Some(&ok), NOW);
+    assert_eq!(code, EXIT_HEALTHY, "{text}");
+    assert!(text.contains("protection: Protected"));
+    assert!(text.contains("comms"));
+
+    let warn = snapshot(CheckStatus::Warn, ProtectionStatus::Protected, 10);
+    let (text, code) = status_text(Some(&warn), NOW);
+    assert_eq!(code, EXIT_DEGRADED);
+    assert!(text.contains("server down"));
+
+    let fail = snapshot(CheckStatus::Fail, ProtectionStatus::Protected, 10);
+    assert_eq!(status_text(Some(&fail), NOW).1, EXIT_UNHEALTHY);
+    let unprotected = snapshot(CheckStatus::Ok, ProtectionStatus::Unprotected, 10);
+    assert_eq!(status_text(Some(&unprotected), NOW).1, EXIT_UNHEALTHY);
+
+    // Too old, or from the future: the agent may not be running.
+    let old = snapshot(CheckStatus::Ok, ProtectionStatus::Protected, 600);
+    let (text, code) = status_text(Some(&old), NOW);
+    assert_eq!(code, EXIT_UNKNOWN);
+    assert!(text.contains("may not be running"));
+    let future = snapshot(CheckStatus::Ok, ProtectionStatus::Protected, -600);
+    assert_eq!(status_text(Some(&future), NOW).1, EXIT_UNKNOWN);
+
+    let mut reasons = ok.clone();
+    reasons.detail.degraded_reasons = BoundedVec::new(vec![Text::new("why").unwrap()]).unwrap();
+    assert!(
+        status_text(Some(&reasons), NOW)
+            .0
+            .contains("reason:     why")
+    );
+}
+
+/// Fake secrets seeded into every input, none of which may reach the output.
+const SECRETS: &[&str] = &[
+    "S3cretRegCode99",
+    "hunter2pass",
+    "eyJhbGciOiJIUzI1NiJ9.fake.tok",
+    "QmFzaWMgdXNlcjpwYXNz",
+    "MIIEvQIBADANBgkqhkiG9w0BAQEFAASC",
+    "proxyp4ss",
+    "tok3n-value",
+];
+
+fn env(k: &str) -> Option<String> {
+    match k {
+        "PALISADE_SERVER" => Some("https://srv.example:8443".into()),
+        "PALISADE_CA_PIN" => Some(format!("sha256/{}", "ab".repeat(32))),
+        "PALISADE_REGCODE" => Some(SECRETS[0].into()),
+        "PALISADE_PROXY" => Some(format!("http://user:{}@proxy.example:3128", SECRETS[5])),
+        _ => None,
+    }
+}
+
+#[test]
+fn server_settings_never_show_the_code_or_proxy_credentials() {
+    let text = comms_settings(env);
+    assert!(text.contains("PALISADE_SERVER = https://srv.example:8443"));
+    assert!(text.contains("PALISADE_REGCODE = <redacted>"));
+    // Credentials in the URL are not accepted, so the whole value is hidden.
+    assert!(text.contains("PALISADE_PROXY = <invalid; redacted>"));
+    let plain =
+        comms_settings(|k| (k == "PALISADE_PROXY").then(|| "http://proxy.example:3128".to_owned()));
+    assert!(plain.contains("PALISADE_PROXY = http://proxy.example:3128  #"));
+    for s in SECRETS {
+        assert!(!text.contains(s), "{s} in {text}");
+    }
+    assert!(comms_settings(|_| None).is_empty());
+
+    let loaded = LoadedConfig {
+        config: AgentConfig::default(),
+        source: None,
+    };
+    let text = config_text(&loaded, env);
+    assert!(text.contains("log.level"));
+    assert!(text.contains("# server communication"));
+    assert!(!text.contains(SECRETS[0]));
+    assert!(!config_text(&loaded, |_| None).contains("# server communication"));
+}
+
+#[test]
+fn log_redaction_removes_seeded_secrets() {
+    let r = redactor();
+    let log = format!(
+        "2026-11-29 INFO enrol PALISADE_REGCODE={}\n\
+         cmd: tool.exe --password {} -x\n\
+         Authorization: Bearer {}\n\
+         proxy Basic {}\n\
+         -----BEGIN PRIVATE KEY-----\n{}\n-----END PRIVATE KEY-----\n\
+         token={} done\n",
+        SECRETS[0], SECRETS[1], SECRETS[2], SECRETS[3], SECRETS[4], SECRETS[6]
+    );
+    let out = redact(&r, &log);
+    for s in SECRETS {
+        assert!(!out.contains(s), "{s} in {out}");
+    }
+    assert!(out.contains("2026-11-29 INFO enrol"));
+    assert!(out.contains("done"));
+}
+
+#[test]
+fn a_support_bundle_has_no_secrets_and_never_overwrites() {
+    let root = std::env::temp_dir().join(format!("palisade-bundle-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let data = root.join("data");
+    let logs = root.join("logs");
+    std::fs::create_dir_all(&logs).unwrap();
+    write_snapshot(
+        &data,
+        &snapshot(CheckStatus::Ok, ProtectionStatus::Protected, 0),
+    )
+    .unwrap();
+    // A device identity in the data directory must never be copied.
+    std::fs::write(data.join("identity.bin"), SECRETS[4]).unwrap();
+    std::fs::write(
+        logs.join("agent.log"),
+        format!(
+            "start\nAuthorization: Bearer {}\nregcode={}\n",
+            SECRETS[2], SECRETS[0]
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        logs.join("agent.log.1"),
+        format!("old password={}\n", SECRETS[1]),
+    )
+    .unwrap();
+
+    let loaded = LoadedConfig {
+        config: AgentConfig::default(),
+        source: None,
+    };
+    let inputs = BundleInputs {
+        loaded: &loaded,
+        data_dir: Some(data.clone()),
+        log_dir: Some(logs.clone()),
+        log_files: 3,
+    };
+    let out = root.join("bundle");
+    let bundle = support_bundle(&out, &inputs, env).unwrap();
+    for f in [
+        "versions.json",
+        "config.txt",
+        "health.json",
+        "logs/agent.log",
+        "logs/agent.log.1",
+        "MANIFEST.txt",
+    ] {
+        assert!(
+            bundle.files.iter().any(|x| x == f),
+            "{f}: {:?}",
+            bundle.files
+        );
+    }
+    assert!(!out.join("identity.bin").exists());
+
+    // The secret scan: no seeded secret in any bundled file.
+    let mut stack = vec![out.clone()];
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                stack.push(path);
+                continue;
+            }
+            let text = std::fs::read_to_string(&path).unwrap();
+            for s in SECRETS {
+                assert!(!text.contains(s), "{s} in {}", path.display());
+            }
+        }
+    }
+    let versions: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(out.join("versions.json")).unwrap()).unwrap();
+    assert_eq!(versions["agent"], env!("CARGO_PKG_VERSION"));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = std::fs::metadata(&out).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
+    }
+
+    // An existing directory is refused.
+    assert!(
+        support_bundle(&out, &inputs, env)
+            .unwrap_err()
+            .contains("cannot create")
+    );
+
+    // Without a data or log directory, what is missing is listed.
+    let bare = BundleInputs {
+        loaded: &loaded,
+        data_dir: None,
+        log_dir: None,
+        log_files: 1,
+    };
+    let b = support_bundle(&root.join("bare"), &bare, |_| None).unwrap();
+    assert_eq!(b.skipped.len(), 2);
+    let manifest = std::fs::read_to_string(root.join("bare/MANIFEST.txt")).unwrap();
+    assert!(manifest.contains("skipped:"));
+    let empty = BundleInputs {
+        loaded: &loaded,
+        data_dir: Some(root.join("nothing")),
+        log_dir: None,
+        log_files: 1,
+    };
+    let b = support_bundle(&root.join("empty"), &empty, |_| None).unwrap();
+    assert!(b.skipped[0].contains("no snapshot"));
+    let _ = std::fs::remove_dir_all(&root);
+}

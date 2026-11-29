@@ -29,7 +29,8 @@ async fn run_until_starts_then_stops_on_request() {
             "resources",
             "inventory",
             "policy_cache",
-            "mode"
+            "mode",
+            "health"
         ]
     );
     let mut started = false;
@@ -44,6 +45,7 @@ async fn run_until_starts_then_stops_on_request() {
     assert_eq!(
         report.outcomes,
         [
+            ("health", StopOutcome::Clean),
             ("mode", StopOutcome::Clean),
             ("policy_cache", StopOutcome::Clean),
             ("inventory", StopOutcome::Clean),

@@ -1,0 +1,342 @@
+//! Local admin commands (#67): `palisade-agent --status`, `--show-config`
+//! and `--support-bundle <dir>`.
+//!
+//! There is no IPC to the running agent yet (#56), so these read what the
+//! agent leaves on disk: the health snapshot the `health` subsystem
+//! rewrites every minute ([`crate::health::SNAPSHOT_FILE`]), the
+//! configuration file and the log files. On Windows those live under
+//! `%ProgramData%\Palisade`, which the installer restricts to SYSTEM and
+//! administrators, so only an administrator can run the commands
+//! usefully; nothing here changes the agent.
+//!
+//! Nothing secret is ever printed or bundled:
+//!
+//! - the configuration is rendered by [`crate::settings::Effective::render`], which shows
+//!   secret settings as `<redacted>`;
+//! - the server settings show the registration code as `<redacted>` and
+//!   the proxy without its credentials;
+//! - logs pass through [`redact`] (secret-looking arguments, `Bearer` and
+//!   `Basic` credentials, registration codes and tokens, PEM private keys)
+//!   before they are copied;
+//! - the identity file, device key and enrolment token are never read.
+//!
+//! The bundle is a plain directory. Packaging it as an archive encrypted to
+//! the tenant's support key, and collecting on the server's command, are
+//! still #67's.
+
+#![forbid(unsafe_code)]
+
+use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
+
+use palisade_core::platform::Clock as _;
+use palisade_policy::trace::privacy::Redactor;
+use palisade_proto::comms::HealthSummary;
+use palisade_proto::comms::health::CheckStatus;
+
+use crate::config::LoadedConfig;
+use crate::health::{Snapshot, subsystem::CHECK_INTERVAL};
+
+/// `--status` exit code: healthy.
+pub const EXIT_HEALTHY: u8 = 0;
+/// `--status` exit code: degraded.
+pub const EXIT_DEGRADED: u8 = 1;
+/// `--status` exit code: unhealthy or unprotected.
+pub const EXIT_UNHEALTHY: u8 = 3;
+/// `--status` exit code: no current health snapshot (the agent is not
+/// running, has not checked its health yet, or its snapshot is too old).
+pub const EXIT_UNKNOWN: u8 = 4;
+
+/// How old a snapshot may be before `--status` calls it unknown: three
+/// checks.
+pub const MAX_SNAPSHOT_AGE_S: i64 = 3 * 60;
+
+/// The secret patterns removed from logs: the command-line defaults, plus
+/// credentials and tokens in headers and settings.
+pub const LOG_PATTERNS: &[&str] = &[
+    // HTTP credentials.
+    r"(?:bearer|basic)\s+[A-Za-z0-9+/=._~-]+",
+    // Registration codes, enrolment tokens and other named secrets.
+    r#"(?:regcode|reg[_-]?code|registration[_ -]?code|(?:enrol|enroll|enrolment|enrollment)[_ -]?token|authorization|private[_ -]?key)\s*[=:]\s*(?:"[^"]*"|'[^']*'|\S+)"#,
+    // PEM private keys, whole.
+    r"-----BEGIN[^-]*PRIVATE KEY-----[^-]*-----END[^-]*PRIVATE KEY-----",
+];
+
+/// The redactor for logs and other text that goes into a bundle.
+#[must_use]
+pub fn redactor() -> Redactor {
+    let mut patterns: Vec<&str> = crate::telemetry::cmdline::DEFAULT_PATTERNS.to_vec();
+    patterns.extend(LOG_PATTERNS);
+    // The patterns are fixed and tested; if they ever failed to compile,
+    // nothing would be safe to copy, so the bundle leaves logs out.
+    Redactor::new(&patterns).unwrap_or_default()
+}
+
+/// `text` with every secret-looking value replaced.
+#[must_use]
+pub fn redact(redactor: &Redactor, text: &str) -> String {
+    redactor.redact(text)
+}
+
+/// The text `--status` prints for `snapshot`, and its exit code. `now` is
+/// the current time in microseconds since the Unix epoch.
+#[must_use]
+pub fn status_text(snapshot: Option<&Snapshot>, now_micros: i64) -> (String, u8) {
+    let Some(s) = snapshot else {
+        return (
+            "status: unknown (no health snapshot: is the agent running?)\n".to_owned(),
+            EXIT_UNKNOWN,
+        );
+    };
+    let age_s = now_micros.saturating_sub(s.written_at.unix_micros()) / 1_000_000;
+    let mut out = String::new();
+    let summary = s.detail.summary();
+    let _ = writeln!(out, "agent:      {}", s.agent_version);
+    let _ = writeln!(out, "state:      {:?}", s.detail.state);
+    let _ = writeln!(out, "health:     {summary:?}");
+    let _ = writeln!(out, "protection: {:?}", s.detail.protection);
+    let _ = writeln!(out, "checked:    {} ({age_s} s ago)", s.written_at);
+    for reason in s.detail.degraded_reasons.iter() {
+        let _ = writeln!(out, "reason:     {reason}");
+    }
+    let _ = writeln!(
+        out,
+        "\n{:<16} {:<5} {:>8}  message",
+        "subsystem", "check", "restarts"
+    );
+    for row in s.detail.subsystems.iter() {
+        let check = match row.status {
+            CheckStatus::Ok => "ok",
+            CheckStatus::Warn => "warn",
+            CheckStatus::Fail => "FAIL",
+        };
+        let _ = writeln!(
+            out,
+            "{:<16} {:<5} {:>8}  {}",
+            row.name.as_str(),
+            check,
+            row.restarts,
+            row.message.as_ref().map_or("", |m| m.as_str())
+        );
+    }
+    let stale = age_s > MAX_SNAPSHOT_AGE_S
+        || age_s < -i64::try_from(CHECK_INTERVAL.as_secs()).unwrap_or(i64::MAX);
+    if stale {
+        let _ = writeln!(
+            out,
+            "\nThe snapshot is {age_s} s old: the agent may not be running."
+        );
+        return (out, EXIT_UNKNOWN);
+    }
+    let code = match summary {
+        HealthSummary::Healthy => EXIT_HEALTHY,
+        HealthSummary::Degraded => EXIT_DEGRADED,
+        HealthSummary::Unhealthy => EXIT_UNHEALTHY,
+    };
+    (out, code)
+}
+
+/// The server settings, as `--show-config` prints them: the registration
+/// code redacted and the proxy without credentials.
+#[must_use]
+pub fn comms_settings(var: impl Fn(&str) -> Option<String>) -> String {
+    let mut out = String::new();
+    let mut line = |key: &str, value: Option<String>| {
+        if let Some(v) = value {
+            let _ = writeln!(out, "{key} = {v}  # environment");
+        }
+    };
+    line("PALISADE_SERVER", var("PALISADE_SERVER"));
+    line("PALISADE_CA_PIN", var("PALISADE_CA_PIN"));
+    line(
+        "PALISADE_REGCODE",
+        var("PALISADE_REGCODE").map(|_| "<redacted>".to_owned()),
+    );
+    line(
+        "PALISADE_PROXY",
+        var("PALISADE_PROXY").map(|p| match crate::comms::transport::Proxy::parse(&p) {
+            Ok(proxy) => format!(
+                "http://{}:{}{}",
+                proxy.host,
+                proxy.port,
+                if proxy.authorization.is_some() {
+                    "  (credentials <redacted>)"
+                } else {
+                    ""
+                }
+            ),
+            Err(_) => "<invalid; redacted>".to_owned(),
+        }),
+    );
+    line("NO_PROXY", var("NO_PROXY").or_else(|| var("no_proxy")));
+    line("PALISADE_DATA_DIR", var("PALISADE_DATA_DIR"));
+    out
+}
+
+/// The text `--show-config` prints: the effective configuration from the
+/// file layer (the policy layer lives in the running agent), then the
+/// server settings.
+#[must_use]
+pub fn config_text(loaded: &LoadedConfig, var: impl Fn(&str) -> Option<String>) -> String {
+    let effective = crate::settings::resolve(loaded, None, None);
+    let mut out = effective.render();
+    let comms = comms_settings(var);
+    if !comms.is_empty() {
+        out.push_str("\n# server communication\n");
+        out.push_str(&comms);
+    }
+    out
+}
+
+/// The versions in a bundle.
+#[must_use]
+pub fn versions_text() -> String {
+    format!(
+        "{{\n  \"agent\": \"{}\",\n  \"event_schema\": \"{}\",\n  \"os\": \"{}\",\n  \"arch\": \"{}\"\n}}\n",
+        env!("CARGO_PKG_VERSION"),
+        palisade_proto::events::CURRENT,
+        std::env::consts::OS,
+        std::env::consts::ARCH
+    )
+}
+
+/// What [`support_bundle`] wrote.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Bundle {
+    /// Every file written, relative to the bundle directory.
+    pub files: Vec<String>,
+    /// What was left out and why.
+    pub skipped: Vec<String>,
+}
+
+/// The inputs of a support bundle.
+#[derive(Debug, Clone)]
+pub struct BundleInputs<'a> {
+    /// The configuration.
+    pub loaded: &'a LoadedConfig,
+    /// The data directory, for the health snapshot.
+    pub data_dir: Option<PathBuf>,
+    /// The log directory.
+    pub log_dir: Option<PathBuf>,
+    /// How many rotated log files to look for.
+    pub log_files: usize,
+}
+
+/// Writes a support bundle into `out`, a directory that must not exist
+/// yet (so an earlier bundle, or anything else, is never overwritten):
+/// `versions.json`, `config.txt`, `health.json` if there is a snapshot,
+/// and the redacted logs under `logs/`, then `MANIFEST.txt`.
+///
+/// # Errors
+///
+/// A message when `out` exists or a file cannot be written. A missing or
+/// unreadable source is skipped and listed in the manifest instead.
+pub fn support_bundle(
+    out: &Path,
+    inputs: &BundleInputs<'_>,
+    var: impl Fn(&str) -> Option<String>,
+) -> Result<Bundle, String> {
+    create_private_dir(out)?;
+    let mut bundle = Bundle {
+        files: Vec::new(),
+        skipped: Vec::new(),
+    };
+    let write = |name: &str, text: &str, bundle: &mut Bundle| -> Result<(), String> {
+        let path = out.join(name);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+        }
+        std::fs::write(&path, text).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+        bundle.files.push(name.to_owned());
+        Ok(())
+    };
+    let redactor = redactor();
+
+    write("versions.json", &versions_text(), &mut bundle)?;
+    write(
+        "config.txt",
+        &redact(&redactor, &config_text(inputs.loaded, &var)),
+        &mut bundle,
+    )?;
+    match inputs.data_dir.as_deref().map(crate::health::read_snapshot) {
+        Some(Ok(Some(snapshot))) => match serde_json::to_string_pretty(&snapshot) {
+            Ok(json) => write("health.json", &json, &mut bundle)?,
+            Err(e) => bundle.skipped.push(format!("health.json: {e}")),
+        },
+        Some(Ok(None)) => bundle
+            .skipped
+            .push("health.json: no snapshot in the data directory".to_owned()),
+        Some(Err(e)) => bundle.skipped.push(format!("health.json: {e}")),
+        None => bundle
+            .skipped
+            .push("health.json: no data directory on this OS".to_owned()),
+    }
+    match &inputs.log_dir {
+        Some(dir) => {
+            for index in 0..inputs.log_files.max(1) {
+                let path = crate::logfile::RotatingFile::path(dir, index);
+                let name = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                match std::fs::read(&path) {
+                    Ok(bytes) => {
+                        let text = String::from_utf8_lossy(&bytes);
+                        write(
+                            &format!("logs/{name}"),
+                            &redact(&redactor, &text),
+                            &mut bundle,
+                        )?;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => bundle.skipped.push(format!("logs/{name}: {e}")),
+                }
+            }
+        }
+        None => bundle
+            .skipped
+            .push("logs: the agent logs to standard error only on this OS".to_owned()),
+    }
+
+    let mut manifest = String::from(
+        "Palisade support bundle. Secrets, tokens and keys are removed; the device identity and key are never included.\n\nfiles:\n",
+    );
+    for f in &bundle.files {
+        let _ = writeln!(manifest, "  {f}");
+    }
+    if !bundle.skipped.is_empty() {
+        manifest.push_str("\nskipped:\n");
+        for s in &bundle.skipped {
+            let _ = writeln!(manifest, "  {s}");
+        }
+    }
+    write("MANIFEST.txt", &manifest, &mut bundle)?;
+    Ok(bundle)
+}
+
+/// Creates `dir`, which must not exist, readable only by its owner on
+/// Unix. On Windows it inherits the parent's ACL.
+fn create_private_dir(dir: &Path) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt as _;
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(dir)
+            .map_err(|e| format!("cannot create {}: {e}", dir.display()))
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))
+    }
+}
+
+/// The current time for `--status`.
+#[must_use]
+pub fn now_micros() -> i64 {
+    crate::platform::SystemClock.now_utc().0
+}
+
+#[cfg(test)]
+mod tests;

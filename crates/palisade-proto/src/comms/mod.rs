@@ -69,6 +69,7 @@
 //! (#64).
 
 pub mod code;
+pub mod health;
 pub mod http;
 pub mod ingest;
 pub mod proxy;
@@ -382,6 +383,10 @@ pub struct CheckIn {
     /// a full agent. `None` sets no limit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub identity_room: Option<u32>,
+    /// The health report behind [`Self::health`] (#67). Optional, so a
+    /// check-in without it reads as before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<health::HealthDetail>,
 }
 
 /// The enforcement mode a device reports at check-in (#69), so device

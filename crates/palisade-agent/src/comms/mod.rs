@@ -285,16 +285,20 @@ pub fn context(
             )
         }),
         metered: checkin::cellular,
+        health: None,
     })
 }
 
 /// Checks in until `stop` resolves, sleeping between rounds. `now` gives
-/// trusted time.
+/// trusted time. A `nudge` cuts the wait short for a priority check-in
+/// (#67: health got worse), at most once per [`checkin::MIN_NUDGE_GAP`].
 pub async fn run(
     mut ctx: CheckInContext,
     now: impl Fn() -> Timestamp,
     stop: impl std::future::Future<Output = ()>,
+    nudge: Option<Arc<tokio::sync::Notify>>,
 ) -> Round {
+    let nudge = nudge.unwrap_or_default();
     tokio::pin!(stop);
     let mut interval = checkin::DEFAULT_INTERVAL;
     let mut failures = 0u32;
@@ -314,8 +318,16 @@ pub async fn run(
             }
             Round::Rejected => return round,
         };
+        let sleep = tokio::time::sleep(wait);
+        tokio::pin!(sleep);
         tokio::select! {
-            () = tokio::time::sleep(wait) => {}
+            () = &mut sleep => {}
+            () = async {
+                nudge.notified().await;
+                // Never more often than the gap, so a flapping subsystem
+                // cannot turn check-ins into a flood.
+                tokio::time::sleep(checkin::MIN_NUDGE_GAP).await;
+            } => {}
             () = &mut stop => return round,
         }
     }

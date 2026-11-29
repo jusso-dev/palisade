@@ -173,6 +173,8 @@ struct State {
     repo_file: Vec<u8>,
     /// Refusals received.
     repo_refused: Vec<palisade_proto::comms::repo::RefusalReason>,
+    /// Check-in bodies received.
+    check_ins: Vec<palisade_proto::comms::CheckIn>,
 }
 
 struct Server {
@@ -306,6 +308,7 @@ impl Server {
                 }
                 let mut s = self.state.lock().unwrap();
                 s.last_checkin = serde_json::from_slice(body).ok();
+                s.check_ins.push(serde_json::from_slice(body).unwrap());
                 let commands = std::mem::take(&mut s.commands);
                 let reply = CheckInResponse {
                     server_time: now(),
@@ -1182,5 +1185,83 @@ async fn check_in_uploads_identities_and_requested_files_over_mtls() {
     // Nothing left to do: the next round sends nothing more.
     assert!(matches!(ctx.round(now()).await, Round::Ok { .. }));
     assert!(ctx.repo.as_ref().unwrap().outbox.is_uploaded(&sha256));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn check_ins_carry_health_and_a_nudge_checks_in_early() {
+    use palisade_proto::comms::HealthSummary;
+    use palisade_proto::comms::health::{AgentStatus, HealthDetail, ProtectionStatus};
+    let env = start("ABCDEFGHJKMN").await;
+    let dir = data_dir("health");
+    let config = CommsConfig {
+        data_dir: dir.clone(),
+        enrol: Some(enrol_config(&env, "ABCDEFGHJKMN", env.server.pki.pin())),
+        proxy: None,
+        no_proxy: Vec::new(),
+    };
+    let (identity, store) = load_or_enrol(
+        &config,
+        Box::new(MemoryProtector::new().unwrap()),
+        device_facts("ws-01").unwrap(),
+        now(),
+    )
+    .await
+    .unwrap();
+    let mut ctx = context(&identity, store, &config, None, None, now()).unwrap();
+
+    // Without a source: healthy, no detail.
+    assert!(matches!(ctx.round(now()).await, Round::Ok { .. }));
+    let degraded = HealthDetail {
+        state: AgentStatus::Degraded,
+        protection: ProtectionStatus::AuditOnly,
+        degraded_reasons: BoundedVec::default(),
+        subsystems: BoundedVec::default(),
+    };
+    let sent = degraded.clone();
+    ctx.health = Some(Arc::new(move || Some(sent.clone())));
+    assert!(matches!(ctx.round(now()).await, Round::Ok { .. }));
+    {
+        let s = env.server.state.lock().unwrap();
+        assert_eq!(s.check_ins[0].health, HealthSummary::Healthy);
+        assert!(s.check_ins[0].detail.is_none());
+        assert_eq!(s.check_ins[1].health, HealthSummary::Degraded);
+        assert_eq!(s.check_ins[1].detail.as_ref(), Some(&degraded));
+    }
+
+    // The loop: the first round runs at once; the server's interval is
+    // 10 s (jittered to at least 8 s), so a third round within that comes
+    // only from the nudge.
+    let nudge = Arc::new(tokio::sync::Notify::new());
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let task = tokio::spawn(run(
+        ctx,
+        now,
+        async {
+            let _ = stop_rx.await;
+        },
+        Some(Arc::clone(&nudge)),
+    ));
+    let count = || env.server.state.lock().unwrap().check_ins.len();
+    for _ in 0..200 {
+        if count() == 3 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert_eq!(count(), 3);
+    nudge.notify_one();
+    let started = std::time::Instant::now();
+    for _ in 0..800 {
+        if count() == 4 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert_eq!(count(), 4);
+    assert!(started.elapsed() >= checkin::MIN_NUDGE_GAP);
+    assert!(started.elapsed() < std::time::Duration::from_secs(8));
+    stop_tx.send(()).unwrap();
+    task.await.unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }

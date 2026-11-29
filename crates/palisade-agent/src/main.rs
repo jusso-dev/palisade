@@ -35,6 +35,9 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
         Mode::Simulate => simulate(&args),
+        Mode::Status => status(),
+        Mode::ShowConfig => show_config(&args),
+        Mode::SupportBundle => support_bundle(&args),
         Mode::StashToken => stash(&args),
         #[cfg(windows)]
         Mode::SealImage => palisade_agent::image::run_seal(),
@@ -62,6 +65,81 @@ fn unlock(args: &cli::Args, op: palisade_proto::pki::unlock::Operation) -> ExitC
 fn unlock(_: &cli::Args, _: palisade_proto::pki::unlock::Operation) -> ExitCode {
     eprintln!("palisade-agent: --unlock-stop and --unlock-uninstall are only available on Windows");
     ExitCode::FAILURE
+}
+
+/// `--status`: prints the health snapshot.
+fn status() -> ExitCode {
+    use palisade_agent::{admin, health};
+    let snapshot = match health::data_dir(|k| std::env::var(k).ok()) {
+        Some(dir) => match health::read_snapshot(&dir) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("palisade-agent: cannot read the health snapshot: {e}");
+                return ExitCode::from(admin::EXIT_UNKNOWN);
+            }
+        },
+        None => None,
+    };
+    let (text, code) = admin::status_text(snapshot.as_ref(), admin::now_micros());
+    print!("{text}");
+    ExitCode::from(code)
+}
+
+/// Loads the configuration for an admin command, without starting logging.
+fn admin_config(args: &cli::Args) -> Result<palisade_agent::config::LoadedConfig, ExitCode> {
+    palisade_agent::config::load(args.config.as_deref()).map_err(|e| {
+        eprintln!("palisade-agent: {e}");
+        ExitCode::FAILURE
+    })
+}
+
+/// `--show-config`: prints the effective configuration, redacted.
+fn show_config(args: &cli::Args) -> ExitCode {
+    match admin_config(args) {
+        Ok(loaded) => {
+            print!(
+                "{}",
+                palisade_agent::admin::config_text(&loaded, |k| std::env::var(k).ok())
+            );
+            ExitCode::SUCCESS
+        }
+        Err(code) => code,
+    }
+}
+
+/// `--support-bundle <dir>`: writes a redacted support bundle.
+fn support_bundle(args: &cli::Args) -> ExitCode {
+    use palisade_agent::admin::{BundleInputs, support_bundle};
+    let loaded = match admin_config(args) {
+        Ok(l) => l,
+        Err(code) => return code,
+    };
+    let Some(out) = &args.bundle else {
+        return ExitCode::from(2);
+    };
+    let inputs = BundleInputs {
+        loaded: &loaded,
+        data_dir: palisade_agent::health::data_dir(|k| std::env::var(k).ok()),
+        log_dir: palisade_agent::config::log_dir().ok().flatten(),
+        log_files: loaded.config.log_files.files,
+    };
+    match support_bundle(out, &inputs, |k| std::env::var(k).ok()) {
+        Ok(bundle) => {
+            println!(
+                "palisade-agent: wrote {} files to {}",
+                bundle.files.len(),
+                out.display()
+            );
+            for s in &bundle.skipped {
+                println!("  skipped {s}");
+            }
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("palisade-agent: {e}");
+            ExitCode::FAILURE
+        }
+    }
 }
 
 /// `--stash-enroll-token=<token>`: the installer stores the token.

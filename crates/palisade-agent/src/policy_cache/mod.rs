@@ -882,6 +882,12 @@ impl Compiled {
     }
 }
 
+/// `clock`'s UTC time as a [`Timestamp`], clamped to the representable
+/// years.
+pub fn clamp_now(clock: &dyn palisade_core::platform::Clock) -> Timestamp {
+    clamp_timestamp(clock.now_utc().0)
+}
+
 /// `micros` as a [`Timestamp`], clamped to the representable years. Only
 /// moves a staleness report, never what runs.
 fn clamp_timestamp(micros: i64) -> Timestamp {

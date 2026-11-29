@@ -132,13 +132,25 @@ pub trait Subsystem: Send + Sync + 'static {
     }
 }
 
+/// Reads a health snapshot of the whole agent, or `None` once the
+/// supervisor is gone.
+pub type ReportSource = Arc<dyn Fn() -> Option<crate::supervisor::HealthReport> + Send + Sync>;
+
 /// What a subsystem run gets from the supervisor.
-#[derive(Debug)]
 pub struct SubsystemContext {
     name: &'static str,
     ready: watch::Sender<bool>,
     stop: watch::Receiver<Option<Instant>>,
     events: broadcast::Sender<HostEvent>,
+    report: Option<ReportSource>,
+}
+
+impl fmt::Debug for SubsystemContext {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SubsystemContext")
+            .field("name", &self.name)
+            .finish_non_exhaustive()
+    }
 }
 
 impl SubsystemContext {
@@ -153,7 +165,28 @@ impl SubsystemContext {
             ready,
             stop,
             events,
+            report: None,
         }
+    }
+
+    /// The same context, able to read the agent's health
+    /// ([`Self::health_report`]).
+    #[must_use]
+    pub(crate) fn with_report(mut self, report: ReportSource) -> Self {
+        self.report = Some(report);
+        self
+    }
+
+    /// The source of [`Self::health_report`], to read it from another
+    /// task.
+    pub fn report_source(&self) -> Option<ReportSource> {
+        self.report.clone()
+    }
+
+    /// A health snapshot of the whole agent (#67): what the comms subsystem
+    /// reports at check-in. `None` outside a supervisor.
+    pub fn health_report(&self) -> Option<crate::supervisor::HealthReport> {
+        self.report.as_ref().and_then(|r| r())
     }
 
     /// A receiver for OS notifications published from now on. Subscribe

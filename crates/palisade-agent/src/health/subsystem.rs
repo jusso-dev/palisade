@@ -1,0 +1,169 @@
+//! The `health` subsystem (#67): every [`CHECK_INTERVAL`] it builds the
+//! health detail, logs `health.changed` when the summary or protection
+//! status moves, asks for a priority check-in when it gets worse, and
+//! writes the snapshot file the local admin commands read
+//! ([`super::SNAPSHOT_FILE`]).
+
+#![forbid(unsafe_code)]
+
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
+
+use palisade_core::platform::Clock;
+use palisade_proto::comms::HealthSummary;
+use palisade_proto::comms::health::{HealthDetail, ProtectionStatus};
+use tokio::sync::Notify;
+
+use super::{Snapshot, detail, policy_facts, write_snapshot};
+use crate::policy_cache::PolicyCache;
+use crate::subsystem::{BoxFuture, Criticality, Subsystem, SubsystemContext, SubsystemError};
+
+/// How often health is checked (#67: every 60 s).
+pub const CHECK_INTERVAL: Duration = Duration::from_secs(60);
+
+/// The `health` subsystem.
+pub struct HealthSubsystem {
+    cache: Option<Arc<PolicyCache>>,
+    clock: Arc<dyn Clock + Send + Sync>,
+    dir: Option<PathBuf>,
+    nudge: Arc<Notify>,
+    last: Mutex<Option<HealthDetail>>,
+}
+
+impl std::fmt::Debug for HealthSubsystem {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HealthSubsystem")
+            .field("dir", &self.dir)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Whether moving from `before` to `after` is worse: a higher summary
+/// severity, or a protection status further from `protected`.
+#[must_use]
+pub fn worse(before: Option<&HealthDetail>, after: &HealthDetail) -> bool {
+    fn rank(s: HealthSummary) -> u8 {
+        match s {
+            HealthSummary::Healthy => 0,
+            HealthSummary::Degraded => 1,
+            HealthSummary::Unhealthy => 2,
+        }
+    }
+    fn protection(p: ProtectionStatus) -> u8 {
+        match p {
+            ProtectionStatus::Protected => 0,
+            ProtectionStatus::AuditOnly | ProtectionStatus::Unknown => 1,
+            ProtectionStatus::OutOfDate => 2,
+            ProtectionStatus::Unprotected => 3,
+        }
+    }
+    before.is_some_and(|b| {
+        rank(after.summary()) > rank(b.summary())
+            || protection(after.protection) > protection(b.protection)
+    })
+}
+
+impl HealthSubsystem {
+    /// The subsystem's name.
+    pub const NAME: &'static str = "health";
+
+    /// Reports `cache`'s policy state, writes the snapshot into `dir` (if
+    /// any), and wakes `nudge` when health gets worse.
+    pub fn new(
+        cache: Option<Arc<PolicyCache>>,
+        clock: Arc<dyn Clock + Send + Sync>,
+        dir: Option<PathBuf>,
+        nudge: Arc<Notify>,
+    ) -> Self {
+        Self {
+            cache,
+            clock,
+            dir,
+            nudge,
+            last: Mutex::new(None),
+        }
+    }
+
+    /// The last detail built, if any.
+    pub fn last(&self) -> Option<HealthDetail> {
+        self.last
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// One check: build, compare, log, nudge and write.
+    pub fn check(&self, report: &crate::supervisor::HealthReport) -> HealthDetail {
+        let now = crate::policy_cache::clamp_now(self.clock.as_ref());
+        let facts = self.cache.as_ref().map(|c| policy_facts(c, now));
+        let next = detail(report, facts.as_ref());
+        let previous = self
+            .last
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .replace(next.clone());
+        let changed = previous
+            .as_ref()
+            .is_none_or(|p| p.summary() != next.summary() || p.protection != next.protection);
+        if changed {
+            if worse(previous.as_ref(), &next) {
+                tracing::warn!(
+                    event = "health.changed",
+                    health = ?next.summary(),
+                    protection = ?next.protection,
+                    state = ?next.state,
+                    "agent health got worse; requesting a check-in"
+                );
+                self.nudge.notify_one();
+            } else {
+                tracing::info!(
+                    event = "health.changed",
+                    health = ?next.summary(),
+                    protection = ?next.protection,
+                    state = ?next.state,
+                    "agent health"
+                );
+            }
+        }
+        if let Some(dir) = &self.dir {
+            let snapshot = Snapshot {
+                written_at: now,
+                agent_version: env!("CARGO_PKG_VERSION").to_owned(),
+                detail: next.clone(),
+            };
+            if let Err(e) = write_snapshot(dir, &snapshot) {
+                tracing::warn!(error = %e, dir = %dir.display(), "the health snapshot could not be written");
+            }
+        }
+        next
+    }
+}
+
+impl Subsystem for HealthSubsystem {
+    fn name(&self) -> &'static str {
+        Self::NAME
+    }
+
+    fn criticality(&self) -> Criticality {
+        Criticality::NonCritical
+    }
+
+    fn run(self: Arc<Self>, ctx: SubsystemContext) -> BoxFuture<Result<(), SubsystemError>> {
+        Box::pin(async move {
+            ctx.set_ready();
+            let mut ticks = tokio::time::interval(CHECK_INTERVAL);
+            ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tokio::select! {
+                    _ = ctx.stopped() => return Ok(()),
+                    _ = ticks.tick() => {
+                        if let Some(report) = ctx.health_report() {
+                            self.check(&report);
+                        }
+                    }
+                }
+            }
+        })
+    }
+}
