@@ -643,6 +643,23 @@ pub fn newest_events(text: &str, max_lines: usize) -> String {
     kept.join("\n\n")
 }
 
+/// The part of a verbose `msiexec /l*vx` log that says why it failed: the
+/// lines before and just after the first action that returned 3 (failed),
+/// which hold the action's own errors, or else the first internal error
+/// (`Note: 1: <code>`, such as 2613), or else the last lines. At most
+/// `before + after + 1` non-empty lines.
+pub fn msi_failure_excerpt(text: &str, before: usize, after: usize) -> Vec<&str> {
+    let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+    let at = lines
+        .iter()
+        .position(|l| l.contains("Return value 3"))
+        .or_else(|| lines.iter().position(|l| l.contains("Note: 1: ")));
+    match at {
+        Some(i) => lines[i.saturating_sub(before)..lines.len().min(i + after + 1)].to_vec(),
+        None => lines[lines.len().saturating_sub(before + after + 1)..].to_vec(),
+    }
+}
+
 /// The last `n` non-empty lines of `text`.
 pub fn tail(text: &str, n: usize) -> Vec<&str> {
     let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
@@ -720,6 +737,34 @@ pub fn list() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_msi_excerpt_shows_the_failed_action() {
+        let log = "MSI (s) start\n\nAction start 1: InstallInitialize.\nMSI (s) Note: 1: 2613\nDEBUG: Error 2613\nAction ended 1: InstallInitialize. Return value 3.\nrollback 1\nrollback 2\nrollback 3\n";
+        assert_eq!(
+            msi_failure_excerpt(log, 2, 1),
+            [
+                "MSI (s) Note: 1: 2613",
+                "DEBUG: Error 2613",
+                "Action ended 1: InstallInitialize. Return value 3.",
+                "rollback 1",
+            ]
+        );
+        // No failed action: the first internal error.
+        let log = "a\nb\nMSI (c) Note: 1: 2205 2:  3: Error\nc\nd\n";
+        assert_eq!(
+            msi_failure_excerpt(log, 1, 0),
+            ["b", "MSI (c) Note: 1: 2205 2:  3: Error"]
+        );
+        // Neither: the last lines.
+        assert_eq!(msi_failure_excerpt("a\nb\nc\n", 1, 0), ["b", "c"]);
+        assert!(msi_failure_excerpt("", 5, 5).is_empty());
+        // The start of the log, with fewer lines than asked for before it.
+        assert_eq!(
+            msi_failure_excerpt("x Return value 3.\ny\n", 10, 10),
+            ["x Return value 3.", "y"]
+        );
+    }
 
     fn names(plan: &[&Scenario]) -> Vec<&'static str> {
         plan.iter().map(|s| s.name).collect()

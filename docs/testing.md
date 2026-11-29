@@ -203,7 +203,8 @@ without a break-glass unlock token (#220, #222). The dev server's trust set list
 for one each time it needs one: a `stop` token, redeemed with
 `palisade-agent --unlock-stop=<token>`, before it restarts the upgraded service, and
 `UNLOCK_TOKEN=<token>` for the upgrade and the final removal. The tokens are redacted like the
-registration code. It restarts the service with `sc.exe stop` and `sc.exe start`, because
+registration code. When an `msiexec` run fails, the job log shows its verbose log around the
+failed action (redacted the same way). It restarts the service with `sc.exe stop` and `sc.exe start`, because
 `Restart-Service` first lists dependent services, a right the hardened service DACL does not give
 Administrators. It runs Windows PowerShell 5.1 without
 `PSModulePath`, because a CI step started from PowerShell 7 leaves 7.x module folders there that

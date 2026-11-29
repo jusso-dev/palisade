@@ -193,7 +193,47 @@ pub fn check_sources(wxs: &str) -> Vec<String> {
             problems.push(format!("{}: the MODE check must accept {mode}", SOURCES[0]));
         }
     }
+    for action in script_actions_before_removal(wxs) {
+        problems.push(format!(
+            "{}: {action} writes the install script before RemoveExistingProducts, which fails \
+             every major upgrade that runs it with error 2613; make it immediate or move it",
+            SOURCES[0]
+        ));
+    }
     problems
+}
+
+/// Custom actions scheduled `Before="RemoveExistingProducts"` that write
+/// the install script (deferred, rollback or commit). The old version is
+/// removed right after `InstallInitialize` (`afterInstallInitialize`), and
+/// Windows Installer refuses a script action before it with error 2613;
+/// WiX only warns (ICE63), so an upgrade that runs one fails at install
+/// time, with exit code 1603.
+pub fn script_actions_before_removal(wxs: &str) -> Vec<String> {
+    let attr = |tag: &str, name: &str| -> Option<String> {
+        let start = tag.find(&format!(" {name}=\""))? + name.len() + 3;
+        let len = tag[start..].find('"')?;
+        Some(tag[start..start + len].to_owned())
+    };
+    let tags = |element: &str| -> Vec<String> {
+        wxs.split(&format!("<{element} "))
+            .skip(1)
+            .filter_map(|rest| rest.split_once('>').map(|(tag, _)| format!(" {tag}")))
+            .collect()
+    };
+    let definitions = tags("CustomAction");
+    tags("Custom")
+        .iter()
+        .filter(|t| attr(t, "Before").as_deref() == Some("RemoveExistingProducts"))
+        .filter_map(|t| attr(t, "Action"))
+        .filter(|id| {
+            definitions
+                .iter()
+                .find(|d| attr(d, "Id").as_deref() == Some(id.as_str()))
+                .and_then(|d| attr(d, "Execute"))
+                .is_some_and(|e| matches!(e.as_str(), "deferred" | "rollback" | "commit"))
+        })
+        .collect()
 }
 
 /// The tools the package build runs: the .NET runtime that runs WiX (the
@@ -428,7 +468,7 @@ mod tests {
         // logs neither value, and the conditions name it without its value.
         let unlock_uninstall = r#"<CustomAction Id="UnlockForUninstall" Directory="INSTALLFOLDER" Execute="deferred" Impersonate="no" Return="check" HideTarget="yes"
                   ExeCommand="&quot;[INSTALLFOLDER]palisade-agent.exe&quot; --unlock-uninstall=[UNLOCK_TOKEN]" />"#;
-        let unlock_upgrade = r#"<CustomAction Id="UnlockForUpgrade" Directory="INSTALLFOLDER" Execute="deferred" Impersonate="no" Return="ignore" HideTarget="yes"
+        let unlock_upgrade = r#"<CustomAction Id="UnlockForUpgrade" Directory="INSTALLFOLDER" Execute="immediate" Return="ignore" HideTarget="yes"
                   ExeCommand="&quot;[INSTALLFOLDER]palisade-agent.exe&quot; --unlock-stop=[UNLOCK_TOKEN]" />"#;
         let alias = r#"<SetProperty Action="UnlockTokenFromAllowUninstall" Id="UNLOCK_TOKEN" Value="[ALLOW_UNINSTALL]" After="AppSearch" Sequence="execute" Condition="NOT UNLOCK_TOKEN AND ALLOW_UNINSTALL" />"#;
         let upgrade_condition = r#"Condition="UNLOCK_TOKEN AND NOT (REMOVE ~= &quot;ALL&quot;) AND (Installed OR WIX_UPGRADE_DETECTED)""#;
@@ -464,6 +504,32 @@ mod tests {
         assert!(agent.contains("--unlock-uninstall"));
         assert!(agent.contains("--unlock-stop"));
         assert_eq!(wxs.matches("HideTarget=").count(), 3);
+    }
+
+    #[test]
+    fn nothing_writes_the_install_script_before_the_old_version_is_removed() {
+        let wxs = source(SOURCES[0]);
+        assert!(wxs.contains(r#"Schedule="afterInstallInitialize""#));
+        assert_eq!(script_actions_before_removal(&wxs), Vec::<String>::new());
+        assert!(check_sources(&wxs).is_empty(), "{:?}", check_sources(&wxs));
+        // The shape that failed every upgrade given UNLOCK_TOKEN (#452).
+        let bad = r#"<CustomAction Id="Unlock" Directory="D" Execute="deferred" Impersonate="no" ExeCommand="x" />
+            <CustomAction Id="Fine" Directory="D" Execute="immediate" ExeCommand="x" />
+            <CustomAction Id="Late" Directory="D" Execute="commit" ExeCommand="x" />
+            <InstallExecuteSequence>
+              <Custom Action="Unlock" Before="RemoveExistingProducts" Condition="A" />
+              <Custom Action="Fine" Before="RemoveExistingProducts" />
+              <Custom Action="Late" After="RemoveExistingProducts" />
+            </InstallExecuteSequence>"#;
+        assert_eq!(
+            script_actions_before_removal(bad),
+            vec!["Unlock".to_owned()]
+        );
+        assert!(
+            check_sources(bad)
+                .iter()
+                .any(|p| p.contains("Unlock writes the install script"))
+        );
     }
 
     #[test]

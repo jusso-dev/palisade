@@ -41,6 +41,10 @@ const LISTEN_TIMEOUT: Duration = Duration::from_secs(60);
 /// each source after a failure.
 const MESSAGE_LINES: usize = 8;
 const REPORT_LINES: usize = 60;
+/// Lines of a failed `msiexec` run's verbose log the report prints before
+/// and after the failed action.
+const MSI_BEFORE: usize = 80;
+const MSI_AFTER: usize = 10;
 
 /// Parsed `vm hosted` options.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -486,6 +490,9 @@ struct Run<'a> {
     checkins_after_upgrade: usize,
     /// Every unlock token issued, redacted like the registration code.
     tokens: Vec<String>,
+    /// The `msiexec` runs (log names) that failed unexpectedly, whose
+    /// verbose logs the report quotes.
+    failed_msi: Vec<String>,
 }
 
 impl Run<'_> {
@@ -517,6 +524,7 @@ impl Run<'_> {
                     &["/i", &msi, "NO_TRAY=1", "MODE=audit"],
                 )?;
                 if code != 0 {
+                    self.failed_msi.push("install".into());
                     return Err(format!("msiexec /i exited {code}"));
                 }
                 if !wait_for(Duration::from_secs(60), || {
@@ -687,7 +695,13 @@ impl Run<'_> {
                 } else {
                     None
                 };
-                super::uninstall_codes_ok(code, current)?;
+                if let Err(e) = super::uninstall_codes_ok(code, current) {
+                    self.failed_msi.push("uninstall".into());
+                    if current.is_some() {
+                        self.failed_msi.push("uninstall-current".into());
+                    }
+                    return Err(e);
+                }
                 if service_state().is_some() {
                     return Err("the service is still registered".into());
                 }
@@ -777,6 +791,7 @@ impl Run<'_> {
                 args.extend(property.as_deref());
                 let code = msiexec(&self.logs, "upgrade", &args)?;
                 if code != 0 {
+                    self.failed_msi.push("upgrade".into());
                     return Err(format!("msiexec upgrade exited {code}"));
                 }
             }
@@ -862,6 +877,20 @@ impl Run<'_> {
         section("service state at the first failure", &at_failure);
         let (_, query) = run("sc.exe", &["queryex", SERVICE]);
         section("service state now", &query);
+        // `collect` already redacted these logs in place.
+        for name in &self.failed_msi {
+            let path = self.logs.join(format!("msiexec-{name}.log"));
+            let body = match std::fs::read(&path) {
+                Ok(bytes) => {
+                    super::msi_failure_excerpt(&decode(&bytes), MSI_BEFORE, MSI_AFTER).join("\n")
+                }
+                Err(e) => format!("({}: {e})", path.display()),
+            };
+            section(
+                &format!("msiexec {name}: the verbose log around the failure"),
+                &body,
+            );
+        }
     }
 
     /// The program folder's security descriptor, as SDDL.
@@ -937,6 +966,7 @@ pub fn run_hosted(root: &Path, opts: &Options) -> Result<Vec<ScenarioResult>, St
             server,
             checkins_after_upgrade: 0,
             tokens: Vec::new(),
+            failed_msi: Vec::new(),
         };
         for scenario in &plan {
             results.push(run_one(&mut state, scenario, &results));
