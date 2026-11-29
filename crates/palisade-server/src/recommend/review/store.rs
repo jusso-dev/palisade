@@ -238,7 +238,7 @@ pub struct PgReview {
 }
 
 impl PgReview {
-    /// A store over `db`, which must be migrated to `0005` or later.
+    /// A store over `db`, which must be migrated to `0006` or later.
     #[must_use]
     pub const fn new(db: Database) -> Self {
         Self { db }

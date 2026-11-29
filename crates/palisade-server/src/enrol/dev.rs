@@ -280,6 +280,28 @@ impl DevServer {
         .routes()
     }
 
+    /// The development discovery import routes (#73), over the development
+    /// tenant's events and repository, with imports in memory
+    /// ([`crate::discovery::routes`]). Like [`Self::dev_routes`], they have
+    /// no authentication.
+    pub fn discovery_routes(&self) -> axum::Router {
+        let (Some(tenant), Ok(mappings)) =
+            (dev_tenant(), palisade_proto::mapping::MappingSet::builtin())
+        else {
+            return axum::Router::new();
+        };
+        crate::discovery::routes::DevDiscovery {
+            tenant,
+            imports: Arc::new(crate::discovery::store::MemoryImports::default()),
+            events: Arc::clone(&self.events),
+            repo: Arc::clone(&self.repo),
+            clock: Arc::clone(&self.clock),
+            mappings: Arc::new(mappings),
+            limits: palisade_proto::discovery::Limits::DEFAULT,
+        }
+        .routes()
+    }
+
     /// Signs `bundle` and publishes it for the development group.
     ///
     /// # Errors

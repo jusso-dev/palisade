@@ -1,4 +1,5 @@
-//! The exported event-log reader's fuzz seeds (#73).
+//! The exported event-log reader's and the discovery importers' fuzz
+//! seeds (#73).
 
 #![allow(clippy::unwrap_used, clippy::expect_used, missing_docs)]
 
@@ -32,4 +33,85 @@ fn the_seed_files_read() {
         .filter(Result::is_ok)
         .count();
     assert_eq!(n, 2);
+}
+
+/// Seeds for the `discovery_import` fuzz target: one byte picks the
+/// importer (0 CSV, 1 osquery, 2 offline scan), then the upload.
+///
+/// ```sh
+/// PALISADE_FUZZ_SEED_DIR="$PWD/fuzz/corpus/discovery_import" \
+///     cargo test -p palisade-proto --test evtx -- --ignored write_discovery_fuzz_seeds
+/// ```
+#[test]
+#[ignore = "writes files; run on demand to seed the fuzz corpus"]
+fn write_discovery_fuzz_seeds() {
+    let dir = std::env::var_os("PALISADE_FUZZ_SEED_DIR").expect("set PALISADE_FUZZ_SEED_DIR");
+    let dir = Path::new(&dir);
+    std::fs::create_dir_all(dir).unwrap();
+    let sha = "ab".repeat(32);
+    let seeds: [(u8, String); 4] = [
+        (
+            0,
+            format!(
+                "Timestamp,DeviceName,ActionType,FileName,FolderPath,SHA1,SHA256,PublisherName,PublisherTBSHash,AuthenticodeHash\r\n\
+                 2026-11-24T03:15:22Z,HOST,AppControlCodeIntegrityPolicyAudited,a.exe,\"C:\\t\",{},{sha},\"P, Inc\",{sha},{sha}\r\n",
+                "1".repeat(40)
+            ),
+        ),
+        (
+            1,
+            format!(
+                "{{\"hostIdentifier\":\"h\",\"unixTime\":1764000000,\"columns\":{{\"path\":\"C:\\\\a.exe\",\"sha256\":\"{sha}\",\"result\":\"trusted\",\"subject_name\":\"P\"}}}}\n\
+                 {{\"snapshot\":[{{\"name\":\"App\",\"version\":\"1\"}}]}}"
+            ),
+        ),
+        (
+            1,
+            format!("[{{\"path\":\"C:\\\\a.exe\",\"sha256\":\"{sha}\",\"pid\":\"4\"}}]"),
+        ),
+        (
+            2,
+            format!(
+                "{{\"schema\":\"palisade.offline-scan.v1\",\"scanned_at\":\"2026-11-24T00:00:00Z\",\"device\":{{\"name\":\"LAB\"}},\"entries\":[{{\"path\":\"C:\\\\a.exe\",\"sha256\":\"{sha}\"}}]}}"
+            ),
+        ),
+    ];
+    for (i, (pick, body)) in seeds.iter().enumerate() {
+        let mut bytes = vec![*pick];
+        bytes.extend_from_slice(body.as_bytes());
+        std::fs::write(dir.join(format!("seed-{i}")), bytes).unwrap();
+    }
+}
+
+#[test]
+fn the_discovery_seeds_import() {
+    use palisade_proto::discovery::{Limits, csv, osquery, scan};
+    let sha = "ab".repeat(32);
+    let c = format!("Timestamp,ActionType,SHA256\n2026-11-24T03:15:22Z,Blocked,{sha}\n");
+    assert_eq!(
+        csv::import(c.as_bytes(), &csv::Profile::builtin(), Limits::DEFAULT)
+            .unwrap()
+            .items
+            .len(),
+        1
+    );
+    let o = format!("[{{\"path\":\"a.exe\",\"sha256\":\"{sha}\"}}]");
+    assert_eq!(
+        osquery::import(o.as_bytes(), None, Limits::DEFAULT)
+            .unwrap()
+            .items
+            .len(),
+        1
+    );
+    let s = format!(
+        "{{\"schema\":\"palisade.offline-scan.v1\",\"scanned_at\":\"2026-11-24T00:00:00Z\",\"device\":{{\"name\":\"L\"}},\"entries\":[{{\"path\":\"a\",\"sha256\":\"{sha}\"}}]}}"
+    );
+    assert_eq!(
+        scan::import(s.as_bytes(), Limits::DEFAULT)
+            .unwrap()
+            .outcome
+            .items
+            .len(),
+        1
+    );
 }

@@ -8,6 +8,7 @@ pub mod cli;
 pub mod clock;
 pub mod config;
 pub mod db;
+pub mod discovery;
 pub mod enrol;
 pub mod health;
 pub mod http;
