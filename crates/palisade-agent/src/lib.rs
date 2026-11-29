@@ -32,4 +32,5 @@ pub mod settings;
 pub mod simulate;
 pub mod subsystem;
 pub mod supervisor;
+pub mod tamper;
 pub mod telemetry;

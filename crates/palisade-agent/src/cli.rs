@@ -4,7 +4,7 @@
 
 use std::{ffi::OsString, fmt, path::PathBuf};
 
-use crate::bootstrap::EnrollToken;
+use crate::{bootstrap::EnrollToken, tamper::unlock_cli::TokenText};
 
 /// Usage text printed by `--help` and after a usage error.
 pub const USAGE: &str = "\
@@ -12,6 +12,7 @@ Usage: palisade-agent (--console | --service) [--config <path>]
        palisade-agent --simulate [--scenario <path>]
        palisade-agent --stash-enroll-token=<token>
        palisade-agent --seal-image
+       palisade-agent --unlock-stop=<token> | --unlock-uninstall=<token>
        palisade-agent --help | --version
 
 Modes:
@@ -32,6 +33,12 @@ Modes:
                      stopped: remove this device's identity before the
                      image is generalised and captured, so every clone
                      gets its own on first boot.
+  --unlock-stop=<token>, --unlock-uninstall=<token>
+                     Windows, as an administrator: redeem a break-glass
+                     unlock token (#222) so the service may be stopped
+                     (or the product removed). The installer runs these
+                     with its UNLOCK_TOKEN property. Without enrolment,
+                     tamper protection is off and no token is needed.
 
 Options:
   --config <path>    Configuration file. Without it, the agent reads
@@ -59,6 +66,10 @@ pub enum Mode {
     StashToken,
     /// Seal a golden image (Windows).
     SealImage,
+    /// Redeem an unlock token to stop the service (Windows).
+    UnlockStop,
+    /// Redeem an unlock token to uninstall (Windows).
+    UnlockUninstall,
 }
 
 /// Parsed command line.
@@ -72,6 +83,9 @@ pub struct Args {
     pub scenario: Option<PathBuf>,
     /// The token of [`Mode::StashToken`]. Its `Debug` never prints it.
     pub enroll_token: Option<EnrollToken>,
+    /// The token of [`Mode::UnlockStop`] and [`Mode::UnlockUninstall`].
+    /// Its `Debug` never prints it.
+    pub unlock_token: Option<TokenText>,
 }
 
 /// A command line that could not be parsed.
@@ -91,6 +105,9 @@ pub enum CliError {
     WrongMode(&'static str),
     /// The enrolment token is not a valid token. The text is not kept.
     BadToken,
+    /// The unlock token holds characters no token has. The text is not
+    /// kept.
+    BadUnlockToken,
 }
 
 impl fmt::Display for CliError {
@@ -107,6 +124,9 @@ impl fmt::Display for CliError {
             Self::BadToken => f.write_str(
                 "--stash-enroll-token needs a token of ASCII letters, digits and -._~+/=:",
             ),
+            Self::BadUnlockToken => {
+                f.write_str("an unlock token has only letters, digits, hyphens and spaces")
+            }
         }
     }
 }
@@ -126,10 +146,14 @@ pub fn parse<I: IntoIterator<Item = OsString>>(args: I) -> Result<Args, CliError
     let mut config = None;
     let mut scenario = None;
     let mut args = args.into_iter().peekable();
-    if let Some(first) = args.peek()
-        && first.to_string_lossy().starts_with(STASH_FLAG)
-    {
-        return stash(&mut args);
+    if let Some(first) = args.peek() {
+        let first = first.to_string_lossy();
+        if first.starts_with(STASH_FLAG) {
+            return stash(&mut args);
+        }
+        if let Some((flag, mode)) = unlock_flag(&first) {
+            return unlock(&mut args, flag, mode);
+        }
     }
     while let Some(arg) = args.next() {
         match arg.to_str() {
@@ -144,7 +168,13 @@ pub fn parse<I: IntoIterator<Item = OsString>>(args: I) -> Result<Args, CliError
             _ if arg.to_string_lossy().starts_with(STASH_FLAG) => {
                 return Err(CliError::WrongMode(STASH_FLAG));
             }
-            _ => return Err(CliError::Unknown(arg.to_string_lossy().into_owned())),
+            _ => {
+                let text = arg.to_string_lossy();
+                return Err(match unlock_flag(&text) {
+                    Some((flag, _)) => CliError::WrongMode(flag),
+                    None => CliError::Unknown(text.into_owned()),
+                });
+            }
         }
     }
     let mode = mode.ok_or(CliError::NoMode)?;
@@ -160,6 +190,45 @@ pub fn parse<I: IntoIterator<Item = OsString>>(args: I) -> Result<Args, CliError
         config,
         scenario,
         enroll_token: None,
+        unlock_token: None,
+    })
+}
+
+const UNLOCK_STOP_FLAG: &str = "--unlock-stop";
+const UNLOCK_UNINSTALL_FLAG: &str = "--unlock-uninstall";
+
+/// The unlock flag `arg` starts with, and its mode.
+fn unlock_flag(arg: &str) -> Option<(&'static str, Mode)> {
+    [
+        (UNLOCK_STOP_FLAG, Mode::UnlockStop),
+        (UNLOCK_UNINSTALL_FLAG, Mode::UnlockUninstall),
+    ]
+    .into_iter()
+    .find(|(flag, _)| arg.starts_with(flag))
+}
+
+/// `--unlock-stop=<token>` or `--unlock-uninstall=<token>`, alone on the
+/// line. The token may be empty: the installer passes its property whether
+/// or not it was set, and an empty token is refused later only if the
+/// device is protected.
+fn unlock(
+    args: &mut impl Iterator<Item = OsString>,
+    flag: &'static str,
+    mode: Mode,
+) -> Result<Args, CliError> {
+    let first = args.next().ok_or(CliError::NoMode)?;
+    if args.next().is_some() {
+        return Err(CliError::WrongMode(flag));
+    }
+    let text = first.into_string().map_err(|_| CliError::BadUnlockToken)?;
+    let token = text
+        .strip_prefix(flag)
+        .and_then(|rest| rest.strip_prefix('='))
+        .ok_or(CliError::MissingValue(flag))?;
+    let token = TokenText::new(token).ok_or(CliError::BadUnlockToken)?;
+    Ok(Args {
+        unlock_token: Some(token),
+        ..only(mode)
     })
 }
 
@@ -182,6 +251,7 @@ fn stash(args: &mut impl Iterator<Item = OsString>) -> Result<Args, CliError> {
         config: None,
         scenario: None,
         enroll_token: Some(token),
+        unlock_token: None,
     })
 }
 
@@ -204,6 +274,7 @@ fn only(mode: Mode) -> Args {
         config: None,
         scenario: None,
         enroll_token: None,
+        unlock_token: None,
     }
 }
 
@@ -232,6 +303,7 @@ mod tests {
                 config: Some(PathBuf::from("C:\\x\\agent.toml")),
                 scenario: None,
                 enroll_token: None,
+                unlock_token: None,
             }
         );
         assert_eq!(
@@ -309,6 +381,42 @@ mod tests {
             assert!(!format!("{e:?}").contains(secret));
         }
         assert!(USAGE.contains("--stash-enroll-token"));
+    }
+
+    #[test]
+    fn unlock_modes_alone_and_never_echoed() {
+        let args = parse_strs(&["--unlock-stop=ABCDE-12345"]).unwrap();
+        assert_eq!(args.mode, Mode::UnlockStop);
+        assert_eq!(args.unlock_token.as_ref().unwrap().expose(), "ABCDE-12345");
+        assert!(!format!("{args:?}").contains("ABCDE"));
+        let args = parse_strs(&["--unlock-uninstall="]).unwrap();
+        assert_eq!(args.mode, Mode::UnlockUninstall);
+        assert_eq!(args.unlock_token.as_ref().unwrap().expose(), "");
+        let secret = "SECRET-TOKEN";
+        for (line, want) in [
+            (
+                vec![format!("--unlock-stop={secret}"), "--console".into()],
+                CliError::WrongMode(UNLOCK_STOP_FLAG),
+            ),
+            (
+                vec!["--console".into(), format!("--unlock-uninstall={secret}")],
+                CliError::WrongMode(UNLOCK_UNINSTALL_FLAG),
+            ),
+            (
+                vec![format!("--unlock-stop{secret}")],
+                CliError::MissingValue(UNLOCK_STOP_FLAG),
+            ),
+            (
+                vec![format!("--unlock-stop={secret}\"")],
+                CliError::BadUnlockToken,
+            ),
+        ] {
+            let e = parse(line.iter().map(OsString::from)).unwrap_err();
+            assert_eq!(e, want, "{line:?}");
+            assert!(!e.to_string().contains(secret));
+            assert!(!format!("{e:?}").contains(secret));
+        }
+        assert!(USAGE.contains("--unlock-stop") && USAGE.contains("--unlock-uninstall"));
     }
 
     #[test]

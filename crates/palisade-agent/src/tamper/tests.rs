@@ -1,0 +1,787 @@
+// Tests may index: a panic is a test failure.
+#![allow(clippy::indexing_slicing)]
+
+use std::{
+    path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering},
+    },
+};
+
+use palisade_core::platform::{Clock, MonotonicTime, UtcTime};
+use palisade_proto::{
+    events::{HostId, TenantId, Timestamp, Uuid7},
+    pki::{
+        KeyPurpose, KeyStatus, Kid, SignatureAlgorithm, Signer as _, SoftwareSigner, TrustSet,
+        TrustedKey, Validity,
+        unlock::{Claims, Operation, Operations, Rejection, UnlockToken},
+    },
+};
+
+use super::{
+    events::{BoundedTamperSink, EndReason, TamperEventKind},
+    redeem::{Device, RedeemError, redeem},
+    state::{
+        MAX_NOTICES, MAX_REDEEMED, Notice, NoticeKind, OpenSession, Redeemed, State, StateError,
+        StateStore,
+    },
+    unlock_cli::{Outcome, TokenText, UnlockError, unlock},
+    *,
+};
+use crate::policy_cache::MemoryProtector;
+
+const SECOND: i64 = 1_000_000;
+const MINUTE: i64 = 60 * SECOND;
+const HOUR: i64 = 60 * MINUTE;
+const DAY: i64 = 24 * HOUR;
+/// 2026-11-24T00:00:00Z.
+const NOW: i64 = 1_795_478_400_000_000;
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(tag: &str) -> Self {
+        static N: AtomicUsize = AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "palisade-tamper-{tag}-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// A clock the tests move, shareable across threads.
+#[derive(Debug, Default)]
+struct TestClock {
+    utc: AtomicI64,
+    mono: AtomicU64,
+}
+
+impl TestClock {
+    fn at(utc: i64) -> Arc<Self> {
+        Arc::new(Self {
+            utc: AtomicI64::new(utc),
+            mono: AtomicU64::new(1_000),
+        })
+    }
+
+    fn advance(&self, micros: i64) {
+        self.utc.fetch_add(micros, Ordering::Relaxed);
+        self.mono
+            .fetch_add(u64::try_from(micros).unwrap(), Ordering::Relaxed);
+    }
+
+    fn set_utc(&self, utc: i64) {
+        self.utc.store(utc, Ordering::Relaxed);
+    }
+}
+
+impl Clock for TestClock {
+    fn now_utc(&self) -> UtcTime {
+        UtcTime(self.utc.load(Ordering::Relaxed))
+    }
+
+    fn monotonic(&self) -> MonotonicTime {
+        MonotonicTime(self.mono.load(Ordering::Relaxed))
+    }
+}
+
+/// A protector shared between stores, as DPAPI is between processes.
+#[derive(Debug, Clone)]
+struct Shared(Arc<MemoryProtector>);
+
+impl crate::policy_cache::Protector for Shared {
+    fn protect(&self, d: &[u8], p: &[u8]) -> std::io::Result<Vec<u8>> {
+        self.0.protect(d, p)
+    }
+
+    fn unprotect(&self, d: &[u8], p: &[u8]) -> std::io::Result<Vec<u8>> {
+        self.0.unprotect(d, p)
+    }
+}
+
+fn uuid(n: u8) -> Uuid7 {
+    let mut b = [n; 16];
+    b[6] = 0x70 | (n & 0x0f);
+    b[8] = 0x80 | (n & 0x3f);
+    Uuid7::from_bytes(b).unwrap()
+}
+
+fn ts(micros: i64) -> Timestamp {
+    Timestamp::from_unix_micros(micros).unwrap()
+}
+
+struct Pki {
+    signer: SoftwareSigner,
+    unlock: Kid,
+    device: Device,
+}
+
+fn pki() -> Pki {
+    let mut signer = SoftwareSigner::new();
+    let p384 = SignatureAlgorithm::EcdsaP384Sha384;
+    let ed = SignatureAlgorithm::Ed25519;
+    let root = signer.generate(KeyPurpose::RootCa, p384).unwrap();
+    let unlock = signer.generate(KeyPurpose::UnlockToken, ed).unwrap();
+    let year = Validity::new(ts(NOW - 180 * DAY), ts(NOW + 180 * DAY)).unwrap();
+    let listed = |kid, alg| {
+        TrustedKey::new(
+            signer.public_key(&kid).unwrap(),
+            signer.purpose(&kid).unwrap(),
+            alg,
+            KeyStatus::Active,
+            year,
+        )
+        .unwrap()
+    };
+    let mut trust = TrustSet::new(1, ts(NOW - DAY), &[p384, ed]).unwrap();
+    trust.add_trust_key(listed(root, p384)).unwrap();
+    trust.add_unlock_key(listed(unlock, ed)).unwrap();
+    Pki {
+        signer,
+        unlock,
+        device: Device {
+            device: HostId(uuid(1)),
+            tenant: TenantId(uuid(2)),
+            trust,
+        },
+    }
+}
+
+impl Pki {
+    fn token(&self, ops: &[Operation], nonce: u8, lifetime: i64) -> String {
+        self.token_with(ops, nonce, NOW - MINUTE, lifetime, true)
+    }
+
+    fn token_with(
+        &self,
+        ops: &[Operation],
+        nonce: u8,
+        nbf: i64,
+        lifetime: i64,
+        single_use: bool,
+    ) -> String {
+        UnlockToken::sign(
+            Claims {
+                kid: self.unlock,
+                device: self.device.device,
+                tenant: self.device.tenant,
+                ops: Operations::new(ops).unwrap(),
+                not_before: ts(nbf),
+                expires: ts(nbf + lifetime),
+                nonce: [nonce; 16],
+                issuer: uuid(3),
+                reason: "maintenance".to_owned(),
+                ticket: None,
+                single_use,
+            },
+            &self.signer,
+        )
+        .unwrap()
+        .to_text()
+    }
+}
+
+fn store(dir: &Path, protector: &Shared) -> StateStore {
+    StateStore::in_dir(dir, Box::new(protector.clone())).unwrap()
+}
+
+struct Rig {
+    _dir: TempDir,
+    protector: Shared,
+    dir: PathBuf,
+    clock: Arc<TestClock>,
+    events: Arc<BoundedTamperSink>,
+    pki: Pki,
+}
+
+impl Rig {
+    fn new(tag: &str) -> Self {
+        let dir = TempDir::new(tag);
+        Self {
+            dir: dir.path().to_path_buf(),
+            _dir: dir,
+            protector: Shared(Arc::new(MemoryProtector::new().unwrap())),
+            clock: TestClock::at(NOW),
+            events: Arc::new(BoundedTamperSink::default()),
+            pki: pki(),
+        }
+    }
+
+    fn store(&self) -> StateStore {
+        store(&self.dir, &self.protector)
+    }
+
+    /// A new service run.
+    fn guard(&self) -> Guard {
+        let g = Guard::new(
+            self.store(),
+            self.clock.clone(),
+            self.events.clone(),
+            NOW - DAY,
+        );
+        g.start().unwrap();
+        g
+    }
+
+    fn unlock(&self, text: &str, op: Operation) -> Result<Outcome, UnlockError> {
+        unlock(
+            &self.store(),
+            Ok(Some(self.pki.device.clone())),
+            &TokenText::new(text).unwrap(),
+            op,
+            ts(self.clock.now_utc().0),
+        )
+    }
+
+    fn kinds(&self) -> Vec<TamperEventKind> {
+        self.events.drain().into_iter().map(|e| e.kind).collect()
+    }
+}
+
+fn stop_allowed(g: &Guard) -> bool {
+    *g.stop_permission().borrow()
+}
+
+// ---------------------------------------------------------------------------
+// State
+// ---------------------------------------------------------------------------
+
+fn sample_state() -> State {
+    State {
+        floor: NOW,
+        redeemed: vec![Redeemed {
+            nonce: [1; 16],
+            expires: NOW + HOUR,
+        }],
+        session: Some(OpenSession {
+            token: Redeemed {
+                nonce: [1; 16],
+                expires: NOW + HOUR,
+            },
+            ops: Operation::Stop.bit(),
+            max_micros: HOUR,
+        }),
+        notices: vec![Notice {
+            kind: NoticeKind::Replay,
+            detail: 0,
+            at: NOW,
+        }],
+    }
+}
+
+#[test]
+fn the_state_round_trips_and_rejects_anything_else() {
+    for state in [State::default(), sample_state()] {
+        let bytes = state.encode();
+        assert_eq!(State::decode(&bytes).unwrap(), state);
+        for cut in 0..bytes.len() {
+            assert_eq!(
+                State::decode(&bytes[..cut]),
+                Err(StateError::Malformed),
+                "cut {cut}"
+            );
+        }
+        let mut trailing = bytes.clone();
+        trailing.push(0);
+        assert_eq!(State::decode(&trailing), Err(StateError::Malformed));
+    }
+    let mut v2 = State::default().encode();
+    v2[0] = 2;
+    assert_eq!(State::decode(&v2), Err(StateError::Malformed));
+    // Too many redeemed entries, an unknown session flag, an unknown notice.
+    let mut many = State::default().encode();
+    many[9..11].copy_from_slice(&u16::try_from(MAX_REDEEMED + 1).unwrap().to_be_bytes());
+    assert_eq!(State::decode(&many), Err(StateError::Malformed));
+    let mut flag = State::default().encode();
+    flag[11] = 2;
+    assert_eq!(State::decode(&flag), Err(StateError::Malformed));
+    let mut notice = State::default().encode();
+    *notice.last_mut().unwrap() = 1;
+    notice.extend_from_slice(&[9, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    assert_eq!(State::decode(&notice), Err(StateError::Malformed));
+    let mut notices = State::default().encode();
+    *notices.last_mut().unwrap() = u8::try_from(MAX_NOTICES + 1).unwrap();
+    assert_eq!(State::decode(&notices), Err(StateError::Malformed));
+    assert!(!StateError::Full.to_string().is_empty());
+}
+
+#[test]
+fn the_floor_only_rises_and_pruning_follows_the_stored_floor() {
+    let mut s = sample_state();
+    assert!(!s.raise_floor(NOW - 1));
+    assert!(s.raise_floor(NOW + 1));
+    assert_eq!(s.floor, NOW + 1);
+    s.prune(NOW + HOUR - 1);
+    assert!(s.was_redeemed(&[1; 16]));
+    s.prune(NOW + HOUR);
+    assert!(!s.was_redeemed(&[1; 16]));
+    // A full list refuses another redemption.
+    let mut full = State::default();
+    let session = sample_state().session.unwrap();
+    for _ in 0..MAX_REDEEMED {
+        full.redeem(session).unwrap();
+    }
+    assert_eq!(full.redeem(session), Err(StateError::Full));
+    // Notices are bounded, keeping the first.
+    let mut s = State::default();
+    for i in 0..MAX_NOTICES + 3 {
+        s.notice(Notice {
+            kind: NoticeKind::Rejected,
+            detail: 0,
+            at: i64::try_from(i).unwrap(),
+        });
+    }
+    assert_eq!(s.notices.len(), MAX_NOTICES);
+    assert_eq!(s.notices[0].at, 0);
+}
+
+#[test]
+fn the_store_is_sealed_and_a_damaged_state_is_an_error_not_a_reset() {
+    let rig = Rig::new("store");
+    let store = rig.store();
+    assert_eq!(store.load().unwrap(), State::default());
+    store
+        .update(|s| {
+            *s = sample_state();
+            Ok::<_, std::io::Error>(())
+        })
+        .unwrap();
+    let raw = std::fs::read(rig.dir.join(state::STATE_FILE)).unwrap();
+    assert!(!raw.windows(16).any(|w| w == [1; 16]));
+    assert_eq!(store.load().unwrap(), sample_state());
+    // A change that fails writes nothing.
+    let failed: Result<(), std::io::Error> = store.update(|s| {
+        s.floor = 0;
+        Err(std::io::Error::other("no"))
+    });
+    assert!(failed.is_err());
+    assert_eq!(store.load().unwrap().floor, NOW);
+    // Another machine's key, or garbage: an error.
+    let other = Shared(Arc::new(MemoryProtector::new().unwrap()));
+    assert!(
+        super::state::StateStore::in_dir(&rig.dir, Box::new(other))
+            .unwrap()
+            .load()
+            .is_err()
+    );
+    std::fs::write(rig.dir.join(state::STATE_FILE), b"junk").unwrap();
+    assert!(store.load().is_err());
+    let blocked: Result<(), std::io::Error> = store.update(|_| Ok(()));
+    assert!(blocked.is_err());
+}
+
+// ---------------------------------------------------------------------------
+// Redeem
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_token_is_redeemed_once_and_only_for_its_operations() {
+    let p = pki();
+    let mut s = State::default();
+    let text = p.token(&[Operation::Stop], 1, 4 * HOUR);
+    let session = redeem(&mut s, &text, &p.device, ts(NOW), Operation::Stop).unwrap();
+    assert_eq!(session.ops, Operation::Stop.bit());
+    // Left: 4 h from nbf, one minute gone.
+    assert_eq!(session.max_micros, 4 * HOUR - MINUTE);
+    assert!(s.was_redeemed(&[1; 16]));
+    assert_eq!(s.session, Some(session));
+    assert_eq!(
+        redeem(&mut s, &text, &p.device, ts(NOW), Operation::Stop),
+        Err(RedeemError::Replay)
+    );
+    let mut fresh = State::default();
+    assert_eq!(
+        redeem(&mut fresh, &text, &p.device, ts(NOW), Operation::Uninstall),
+        Err(RedeemError::NotAllowed(Operation::Uninstall))
+    );
+    assert_eq!(fresh, State::default());
+    assert!(matches!(
+        redeem(
+            &mut fresh,
+            "not a token!",
+            &p.device,
+            ts(NOW),
+            Operation::Stop
+        ),
+        Err(RedeemError::Malformed(_))
+    ));
+}
+
+#[test]
+fn clock_rollback_cannot_revive_an_expired_token() {
+    let p = pki();
+    let text = p.token(&[Operation::Stop], 2, HOUR);
+    // The floor is past the token's end: setting the clock back does not
+    // help.
+    let mut s = State {
+        floor: NOW + 2 * HOUR,
+        ..State::default()
+    };
+    assert_eq!(
+        redeem(&mut s, &text, &p.device, ts(NOW), Operation::Stop),
+        Err(RedeemError::Rejected(Rejection::Expired))
+    );
+    // Expired by the clock itself.
+    let mut s = State::default();
+    assert_eq!(
+        redeem(
+            &mut s,
+            &text,
+            &p.device,
+            ts(NOW + 2 * HOUR),
+            Operation::Stop
+        ),
+        Err(RedeemError::Rejected(Rejection::Expired))
+    );
+}
+
+#[test]
+fn a_token_for_another_device_is_refused() {
+    let p = pki();
+    let text = p.token(&[Operation::Stop], 3, HOUR);
+    let other = Device {
+        device: HostId(uuid(9)),
+        ..p.device.clone()
+    };
+    assert_eq!(
+        redeem(
+            &mut State::default(),
+            &text,
+            &other,
+            ts(NOW),
+            Operation::Stop
+        ),
+        Err(RedeemError::Rejected(Rejection::OtherDevice))
+    );
+}
+
+#[test]
+fn a_reusable_diagnostics_token_is_not_recorded() {
+    let p = pki();
+    let text = p.token_with(&[Operation::Diagnostics], 4, NOW - MINUTE, HOUR, false);
+    let mut s = State::default();
+    redeem(&mut s, &text, &p.device, ts(NOW), Operation::Diagnostics).unwrap();
+    assert!(s.redeemed.is_empty());
+    redeem(&mut s, &text, &p.device, ts(NOW), Operation::Diagnostics).unwrap();
+    for e in [
+        RedeemError::Replay,
+        RedeemError::NotAllowed(Operation::Stop),
+        RedeemError::State(StateError::Full),
+        RedeemError::Rejected(Rejection::Expired),
+    ] {
+        assert!(!e.to_string().is_empty());
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Guard
+// ---------------------------------------------------------------------------
+
+#[test]
+fn stop_is_locked_by_default_and_opens_only_for_a_stop_session() {
+    let rig = Rig::new("default");
+    let g = rig.guard();
+    assert!(!stop_allowed(&g));
+    // Nothing to take up.
+    assert!(!g.claim().unwrap());
+    assert!(!stop_allowed(&g));
+    // A diagnostics-only session does not open stop.
+    rig.unlock(
+        &rig.pki
+            .token_with(&[Operation::Diagnostics], 5, NOW - MINUTE, HOUR, true),
+        Operation::Diagnostics,
+    )
+    .unwrap();
+    assert!(g.claim().unwrap());
+    assert!(!stop_allowed(&g));
+    assert!(g.allows(Operation::Diagnostics));
+    // A stop session does.
+    assert_eq!(
+        rig.unlock(&rig.pki.token(&[Operation::Stop], 6, HOUR), Operation::Stop)
+            .unwrap(),
+        Outcome::Unlocked
+    );
+    assert!(g.claim().unwrap());
+    assert!(stop_allowed(&g));
+    // The same session is not taken up twice.
+    assert!(!g.claim().unwrap());
+    let kinds = rig.kinds();
+    assert_eq!(
+        kinds,
+        [
+            TamperEventKind::MaintenanceStarted {
+                ops: Operation::Diagnostics.bit()
+            },
+            TamperEventKind::MaintenanceEnded {
+                ops: Operation::Diagnostics.bit(),
+                reason: EndReason::Replaced
+            },
+            TamperEventKind::MaintenanceStarted {
+                ops: Operation::Stop.bit()
+            },
+        ]
+    );
+}
+
+#[test]
+fn a_session_ends_on_monotonic_time_not_the_wall_clock() {
+    let rig = Rig::new("expiry");
+    let g = rig.guard();
+    rig.unlock(&rig.pki.token(&[Operation::Stop], 7, HOUR), Operation::Stop)
+        .unwrap();
+    g.claim().unwrap();
+    assert!(stop_allowed(&g));
+    // Setting the wall clock back changes nothing.
+    rig.clock.set_utc(NOW - 30 * DAY);
+    rig.clock.advance(HOUR - MINUTE - 1);
+    g.expire().unwrap();
+    assert!(stop_allowed(&g));
+    rig.clock.advance(1);
+    g.expire().unwrap();
+    assert!(!stop_allowed(&g));
+    assert!(!g.allows(Operation::Stop));
+    assert_eq!(rig.store().load().unwrap().session, None);
+    assert!(rig.kinds().contains(&TamperEventKind::MaintenanceEnded {
+        ops: Operation::Stop.bit(),
+        reason: EndReason::Expired
+    }));
+}
+
+#[test]
+fn a_resume_ends_the_session_and_a_restart_never_resumes_it() {
+    let rig = Rig::new("restart");
+    let g = rig.guard();
+    rig.unlock(&rig.pki.token(&[Operation::Stop], 8, HOUR), Operation::Stop)
+        .unwrap();
+    g.claim().unwrap();
+    g.interrupt(EndReason::Resume).unwrap();
+    assert!(!stop_allowed(&g));
+    // Nothing left to take up, in this run or the next.
+    assert!(!g.claim().unwrap());
+    let next = rig.guard();
+    assert!(!next.claim().unwrap());
+
+    // A crash with a session open: the next start records it as ended.
+    rig.unlock(&rig.pki.token(&[Operation::Stop], 9, HOUR), Operation::Stop)
+        .unwrap();
+    rig.kinds();
+    let crashed = rig.guard();
+    assert!(!stop_allowed(&crashed));
+    assert!(!crashed.claim().unwrap());
+    assert_eq!(
+        rig.kinds(),
+        [TamperEventKind::MaintenanceEnded {
+            ops: Operation::Stop.bit(),
+            reason: EndReason::Restart
+        }]
+    );
+    // And the token stays redeemed.
+    assert!(matches!(
+        rig.unlock(&rig.pki.token(&[Operation::Stop], 9, HOUR), Operation::Stop),
+        Err(UnlockError::Refused(RedeemError::Replay))
+    ));
+}
+
+#[test]
+fn the_floor_advances_by_counted_time_and_by_anchors_only() {
+    let rig = Rig::new("floor");
+    let g = rig.guard();
+    // The initial floor is the trust set's issue time.
+    assert_eq!(rig.store().load().unwrap().floor, NOW - DAY);
+    rig.clock.advance(10 * MINUTE);
+    g.write_floor().unwrap();
+    assert_eq!(rig.store().load().unwrap().floor, NOW - DAY + 10 * MINUTE);
+    // A wall-clock jump forward does not raise it.
+    rig.clock.set_utc(NOW + 300 * DAY);
+    g.write_floor().unwrap();
+    assert_eq!(rig.store().load().unwrap().floor, NOW - DAY + 10 * MINUTE);
+    // Anchored time does, and counting goes on from there.
+    g.anchor(NOW + 10 * MINUTE).unwrap();
+    rig.clock.advance(MINUTE);
+    g.write_floor().unwrap();
+    assert_eq!(rig.store().load().unwrap().floor, NOW + 11 * MINUTE);
+    // An older anchor never lowers it.
+    g.anchor(NOW).unwrap();
+    assert_eq!(rig.store().load().unwrap().floor, NOW + 11 * MINUTE);
+}
+
+#[test]
+fn a_session_past_the_floor_is_not_taken_up() {
+    let rig = Rig::new("stale-session");
+    let g = rig.guard();
+    rig.unlock(
+        &rig.pki.token(&[Operation::Stop], 10, HOUR),
+        Operation::Stop,
+    )
+    .unwrap();
+    g.anchor(NOW + 2 * HOUR).unwrap();
+    assert!(!g.claim().unwrap());
+    assert!(!stop_allowed(&g));
+}
+
+// ---------------------------------------------------------------------------
+// Command line
+// ---------------------------------------------------------------------------
+
+#[test]
+fn an_unenrolled_device_needs_no_token() {
+    let rig = Rig::new("unenrolled");
+    let out = unlock(
+        &rig.store(),
+        Ok(None),
+        &TokenText::new("").unwrap(),
+        Operation::Uninstall,
+        ts(NOW),
+    );
+    assert_eq!(out.unwrap(), Outcome::NotProtected);
+    // An identity that cannot be read fails closed.
+    let out = unlock(
+        &rig.store(),
+        Err(std::io::Error::other("damaged")),
+        &TokenText::new("").unwrap(),
+        Operation::Uninstall,
+        ts(NOW),
+    );
+    assert!(matches!(out, Err(UnlockError::Io(_))));
+}
+
+#[test]
+fn refusals_are_left_for_the_service_to_report() {
+    let rig = Rig::new("notices");
+    assert!(matches!(
+        rig.unlock("", Operation::Uninstall),
+        Err(UnlockError::NoToken)
+    ));
+    let other_device = {
+        let mut p = pki();
+        p.device.device = HostId(uuid(9));
+        p.token(&[Operation::Uninstall], 11, HOUR)
+    };
+    // Signed by a key this device does not trust, for another device.
+    assert!(matches!(
+        rig.unlock(&other_device, Operation::Uninstall),
+        Err(UnlockError::Refused(RedeemError::Rejected(_)))
+    ));
+    let ok = rig.pki.token(&[Operation::Uninstall], 12, HOUR);
+    rig.unlock(&ok, Operation::Uninstall).unwrap();
+    assert!(matches!(
+        rig.unlock(&ok, Operation::Uninstall),
+        Err(UnlockError::Refused(RedeemError::Replay))
+    ));
+    let g = rig.guard();
+    let kinds = rig.kinds();
+    assert_eq!(
+        kinds,
+        [
+            // The uninstall session was opened while no service ran: the
+            // start records it as ended, never takes it up.
+            TamperEventKind::MaintenanceEnded {
+                ops: Operation::Uninstall.bit(),
+                reason: EndReason::Restart
+            },
+            TamperEventKind::UninstallBlocked,
+            TamperEventKind::UnlockRejected(None),
+            TamperEventKind::UninstallBlocked,
+            TamperEventKind::ReplayRejected,
+            TamperEventKind::UninstallBlocked,
+        ]
+    );
+    assert!(!g.claim().unwrap());
+    for k in kinds {
+        assert!(!k.name().is_empty());
+    }
+    assert!(!UnlockError::NoToken.to_string().is_empty());
+}
+
+#[test]
+fn an_uninstall_session_offers_stop() {
+    let rig = Rig::new("uninstall");
+    let g = rig.guard();
+    rig.unlock(
+        &rig.pki.token(&[Operation::Uninstall], 13, HOUR),
+        Operation::Uninstall,
+    )
+    .unwrap();
+    assert!(g.claim().unwrap());
+    assert!(stop_allowed(&g));
+    assert!(g.allows(Operation::Uninstall));
+    assert!(!g.allows(Operation::Stop));
+}
+
+#[test]
+fn token_text_is_bounded_and_never_printed() {
+    assert!(TokenText::new("ABCDE-12345 67890").is_some());
+    assert!(TokenText::new("a=b").is_none());
+    assert!(TokenText::new(&"A".repeat(unlock_cli::MAX_TOKEN_TEXT + 1)).is_none());
+    let t = TokenText::new("SECRET").unwrap();
+    assert!(!format!("{t:?}").contains("SECRET"));
+}
+
+#[test]
+fn the_locked_guard_never_allows_stop() {
+    assert!(!*Locked::default().stop_permission().borrow());
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_subsystem_takes_up_and_ends_sessions() {
+    use crate::{
+        control::{HostEvent, PowerChange},
+        subsystem::Subsystem as _,
+        supervisor::{RestartPolicy, Supervisor},
+    };
+    let rig = Rig::new("subsystem");
+    let guard = Arc::new(Guard::new(
+        rig.store(),
+        rig.clock.clone(),
+        rig.events.clone(),
+        0,
+    ));
+    let sub = Arc::new(GuardSubsystem::new(guard.clone()));
+    assert_eq!(sub.name(), GuardSubsystem::NAME);
+    let supervisor = Supervisor::new(vec![sub.clone()], RestartPolicy::default()).unwrap();
+    let events = supervisor.host_events();
+    let handle = supervisor.start();
+    let mut permission = guard.stop_permission();
+    for _ in 0..50 {
+        tokio::task::yield_now().await;
+    }
+    rig.unlock(
+        &rig.pki.token(&[Operation::Stop], 14, HOUR),
+        Operation::Stop,
+    )
+    .unwrap();
+    events.publish(HostEvent::UnlockRequested);
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        permission.wait_for(|a| *a),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    events.publish(HostEvent::Power(PowerChange::Resume));
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        permission.wait_for(|a| !*a),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(sub.health(), crate::subsystem::Health::Healthy);
+    let report = handle.shutdown(std::time::Duration::from_secs(5)).await;
+    assert!(report.is_clean(), "{report:?}");
+}

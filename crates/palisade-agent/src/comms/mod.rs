@@ -80,17 +80,7 @@ pub fn config_from_env(
         .or_else(|| var("no_proxy"))
         .map(|v| v.split(',').map(str::to_owned).collect())
         .unwrap_or_default();
-    let data_dir = match var("PALISADE_DATA_DIR") {
-        Some(d) => PathBuf::from(d),
-        None if cfg!(windows) => {
-            crate::config::install_path(var("ProgramData").as_deref().map(std::ffi::OsStr::new))
-                .map_err(|e| e.to_string())?
-                .parent()
-                .map(|p| p.join("data"))
-                .ok_or_else(|| "no data directory".to_owned())?
-        }
-        None => std::env::temp_dir().join(format!("palisade-agent-{}", std::process::id())),
-    };
+    let data_dir = data_dir(&var)?;
     let enrol = var("PALISADE_REGCODE").map(|code| EnrolConfig {
         server: server.clone(),
         code,
@@ -103,6 +93,27 @@ pub fn config_from_env(
         proxy,
         no_proxy,
     }))
+}
+
+/// Where the device identity (and the break-glass state, #222) lives:
+/// `PALISADE_DATA_DIR`, else `%ProgramData%\Palisade\data` on Windows, else
+/// a fresh directory under the system temp directory.
+///
+/// # Errors
+///
+/// A `ProgramData` that is not an absolute path.
+pub fn data_dir(var: impl Fn(&str) -> Option<String>) -> Result<PathBuf, String> {
+    Ok(match var("PALISADE_DATA_DIR") {
+        Some(d) => PathBuf::from(d),
+        None if cfg!(windows) => {
+            crate::config::install_path(var("ProgramData").as_deref().map(std::ffi::OsStr::new))
+                .map_err(|e| e.to_string())?
+                .parent()
+                .map(|p| p.join("data"))
+                .ok_or_else(|| "no data directory".to_owned())?
+        }
+        None => std::env::temp_dir().join(format!("palisade-agent-{}", std::process::id())),
+    })
 }
 
 /// What the comms subsystem is configured with.

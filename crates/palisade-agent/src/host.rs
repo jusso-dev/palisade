@@ -459,12 +459,22 @@ fn supervisor_with(
 /// (#59). Kept apart from [`supervisor`] so tests never start the
 /// machine-wide trace session.
 pub fn agent_supervisor(loaded: &LoadedConfig) -> Result<Supervisor, SupervisorError> {
+    agent_supervisor_with(loaded, Vec::new())
+}
+
+/// [`agent_supervisor`] plus `extra` subsystems the caller built, such as
+/// the service's tamper guard (#220).
+pub fn agent_supervisor_with(
+    loaded: &LoadedConfig,
+    extra: Vec<Arc<dyn Subsystem>>,
+) -> Result<Supervisor, SupervisorError> {
     let spool_dir = crate::pipeline::subsystem::spool_dir().unwrap_or_else(|e| {
         tracing::error!(error = %e, "no spool directory; events are kept in memory");
         None
     });
     let (mut subsystems, intake) = with_events(loaded, spool_dir);
     subsystems.extend(crate::telemetry::os_subsystems(intake));
+    subsystems.extend(extra);
     supervisor_with(subsystems, loaded, boot::current())
 }
 
