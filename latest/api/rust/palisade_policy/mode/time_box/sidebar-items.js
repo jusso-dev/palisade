@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["BoxState"],"fn":["base_mode","next_change","state"]};

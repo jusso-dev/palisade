@@ -36,10 +36,10 @@
             const path_to_root = "../../../../../../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../../../../../../searchindex-8be68aa7.js";
+            window.path_to_searchindex_js = "../../../../../../searchindex-0c191aae.js";
         </script>
         <!-- Start loading toc.js asap -->
-        <script src="../../../../../../toc-2f9a451d.js"></script>
+        <script src="../../../../../../toc-46f65d55.js"></script>
     </head>
     <body>
     <div id="mdbook-help-container">
@@ -199,6 +199,7 @@
 <tr><td><code>disconnected_after_secs</code></td><td>integer</td><td>no</td><td></td><td>60 to 2592000; format <code>uint32</code></td><td>1.0.0</td><td>How long after its last successful check-in a device counts as disconnected, in seconds: 60 to 2592000, and at least the check-in interval. Unset means three check-in intervals.</td></tr>
 <tr><td><code>mode_by_type</code></td><td>object</td><td>no</td><td></td><td>keys: one of <code>executable</code>, <code>library</code>, <code>driver</code>, <code>script.powershell</code>, <code>script.batch</code>, <code>script.cmd</code>, <code>script.vbscript</code>, <code>script.jscript</code>, <code>script.wsf</code>, <code>script.wsc</code>, <code>script.python</code>, <code>script.java</code>, <code>script.reg</code>, <code>script.other</code>, <code>installer</code>, <code>compiled_html</code>, <code>html_application</code>, <code>control_panel_applet</code>, <code>packaged_app</code>, <code>command</code>, <code>com_object</code></td><td>1.0.0</td><td>The mode per object type, replacing the base mode for that type: for example <code>script.powershell: audit</code> while everything else is enforced. <code>disabled</code> is not allowed here: only a whole device can be disabled.</td></tr>
 <tr><td><code>mode_disconnected</code></td><td><a href="types.html#mode"><code>Mode</code></a></td><td>no</td><td></td><td></td><td>1.0.0</td><td>The base mode while the device is disconnected: <code>mode</code> itself or a stricter mode, so losing the server never relaxes a device. It also raises a weaker <code>mode_by_type</code>. Unset means the same as <code>mode</code>.</td></tr>
+<tr><td><code>time_box</code></td><td><a href="mode-time-box.html"><code>ModeTimeBox</code></a></td><td>no</td><td></td><td></td><td>1.0.0</td><td>A weaker base mode for a limited time (#69): <code>learning</code> or <code>audit</code> from <code>from</code> until <code>until</code>, after which the device returns to <code>mode</code> by itself, offline too. Unset means none.</td></tr>
 </tbody>
 </table>
 </div>
@@ -214,7 +215,7 @@
                                 <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M41.4 233.4c-12.5 12.5-12.5 32.8 0 45.3l160 160c12.5 12.5 32.8 12.5 45.3 0s12.5-32.8 0-45.3L109.3 256 246.6 118.6c12.5-12.5 12.5-32.8 0-45.3s-32.8-12.5-45.3 0l-160 160z"/></svg></span>
                             </a>
 
-                            <a rel="next prefetch" href="../../../../../../docs/book/src/reference/generated/policy/network-ref.html" class="mobile-nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
+                            <a rel="next prefetch" href="../../../../../../docs/book/src/reference/generated/policy/mode-time-box.html" class="mobile-nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
                                 <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M278.6 233.4c12.5 12.5 12.5 32.8 0 45.3l-160 160c-12.5 12.5-32.8 12.5-45.3 0s-12.5-32.8 0-45.3L210.7 256 73.4 118.6c-12.5-12.5-12.5-32.8 0-45.3s32.8-12.5 45.3 0l160 160z"/></svg></span>
                             </a>
 
@@ -228,7 +229,7 @@
                         <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M41.4 233.4c-12.5 12.5-12.5 32.8 0 45.3l160 160c12.5 12.5 32.8 12.5 45.3 0s12.5-32.8 0-45.3L109.3 256 246.6 118.6c12.5-12.5 12.5-32.8 0-45.3s-32.8-12.5-45.3 0l-160 160z"/></svg></span>
                     </a>
 
-                    <a rel="next prefetch" href="../../../../../../docs/book/src/reference/generated/policy/network-ref.html" class="nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
+                    <a rel="next prefetch" href="../../../../../../docs/book/src/reference/generated/policy/mode-time-box.html" class="nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
                         <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M278.6 233.4c12.5 12.5 12.5 32.8 0 45.3l-160 160c-12.5 12.5-32.8 12.5-45.3 0s-12.5-32.8 0-45.3L210.7 256 73.4 118.6c-12.5-12.5-12.5-32.8 0-45.3s32.8-12.5 45.3 0l160 160z"/></svg></span>
                     </a>
             </nav>

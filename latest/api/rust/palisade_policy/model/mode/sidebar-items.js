@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"mod":["limits"],"struct":["ModeOptions"]};
+window.SIDEBAR_ITEMS = {"mod":["limits"],"struct":["ModeOptions","ModeTimeBox"]};

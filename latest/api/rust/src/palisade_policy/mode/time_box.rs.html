@@ -1,0 +1,156 @@
+<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"><meta name="generator" content="rustdoc"><meta name="description" content="Source of the Rust file `crates/palisade-policy/src/mode/time_box.rs`."><title>time_box.rs - source</title><script>if(window.location.protocol!=="file:")document.head.insertAdjacentHTML("beforeend","SourceSerif4-Regular-6b053e98.ttf.woff2,FiraSans-Italic-81dc35de.woff2,FiraSans-Regular-0fe48ade.woff2,FiraSans-MediumItalic-ccf7e434.woff2,FiraSans-Medium-e1aa3f0a.woff2,SourceCodePro-Regular-8badfe75.ttf.woff2,SourceCodePro-Semibold-aa29a496.ttf.woff2".split(",").map(f=>`<link rel="preload" as="font" type="font/woff2"href="../../../static.files/${f}">`).join(""))</script><link rel="stylesheet" href="../../../static.files/normalize-9960930a.css"><link rel="stylesheet" href="../../../static.files/rustdoc-203241e4.css"><meta name="rustdoc-vars" data-root-path="../../../" data-static-root-path="../../../static.files/" data-current-crate="palisade_policy" data-themes="" data-resource-suffix="" data-rustdoc-version="1.100.0 (0ef1bc386 2026-11-09)" data-channel="1.100.0" data-search-js="search-b167f383.js" data-stringdex-js="stringdex-b5109af9.js" data-settings-js="settings-170eb4bf.js" ><script src="../../../static.files/storage-41dd4d93.js"></script><script defer src="../../../static.files/src-script-813739b1.js"></script><script defer src="../../../src-files.js"></script><script defer src="../../../static.files/main-1814ead3.js"></script><noscript><link rel="stylesheet" href="../../../static.files/noscript-9f56287d.css"></noscript><link rel="alternate icon" type="image/png" href="../../../static.files/favicon-32x32-eab170b8.png"><link rel="icon" type="image/svg+xml" href="../../../static.files/favicon-044be391.svg"></head><body class="rustdoc src"><a class="skip-main-content" href="#main-content">Skip to main content</a><!--[if lte IE 11]><div class="warning">This old browser is unsupported and will most likely display funky things.</div><![endif]--><nav class="sidebar"><div class="src-sidebar-title"><h2>Files</h2></div></nav><div class="sidebar-resizer" title="Drag to resize sidebar"></div><main><section id="main-content" class="content" tabindex="-1"><div class="main-heading"><h1><div class="sub-heading">palisade_policy/mode/</div>time_box.rs</h1><rustdoc-toolbar></rustdoc-toolbar></div><div class="example-wrap digits-3"><pre class="rust"><code><a href=#1 id=1 data-nosnippet>1</a><span class="doccomment">//! Whether a policy's time box is in force (#69).
+<a href=#2 id=2 data-nosnippet>2</a>//!
+<a href=#3 id=3 data-nosnippet>3</a>//! A [`ModeTimeBox`] in `mode_options.time_box` replaces the policy's
+<a href=#4 id=4 data-nosnippet>4</a>//! `mode` with a weaker one (`learning` or `audit`) from `from` until
+<a href=#5 id=5 data-nosnippet>5</a>//! `until`. When it ends the device is back in the policy's `mode`, with no
+<a href=#6 id=6 data-nosnippet>6</a>//! server involved, so a device that is offline reverts too.
+<a href=#7 id=7 data-nosnippet>7</a>//!
+<a href=#8 id=8 data-nosnippet>8</a>//! The box is a grant scheduled in the policy bundle, so it follows the
+<a href=#9 id=9 data-nosnippet>9</a>//! time rules of ADR 0018: it is in force only while the agent holds
+<a href=#10 id=10 data-nosnippet>10</a>//! **trusted time** (anchored time: the server time of its last
+<a href=#11 id=11 data-nosnippet>11</a>//! authenticated check-in, advanced by the monotonic clock) and
+<a href=#12 id=12 data-nosnippet>12</a>//! `from &lt;= trusted time &lt; until`. The wall clock plays no part, so setting
+<a href=#13 id=13 data-nosnippet>13</a>//! it back cannot extend a box, and setting it forward cannot start one.
+<a href=#14 id=14 data-nosnippet>14</a>//! Without trusted time (after a restart or an uncounted sleep, before the
+<a href=#15 id=15 data-nosnippet>15</a>//! next check-in) the box is not in force and the device is in the
+<a href=#16 id=16 data-nosnippet>16</a>//! policy's `mode`, which validation requires to be stricter. A time box
+<a href=#17 id=17 data-nosnippet>17</a>//! that cannot be evaluated therefore never relaxes a device.
+<a href=#18 id=18 data-nosnippet>18</a>//!
+<a href=#19 id=19 data-nosnippet>19</a>//! Everything here is a pure function of the policy and the time the
+<a href=#20 id=20 data-nosnippet>20</a>//! caller passes.
+<a href=#21 id=21 data-nosnippet>21</a>
+<a href=#22 id=22 data-nosnippet>22</a></span><span class="kw">use </span><span class="kw">crate</span>::model::{Mode, ModeTimeBox, Policy};
+<a href=#23 id=23 data-nosnippet>23</a>
+<a href=#24 id=24 data-nosnippet>24</a><span class="doccomment">/// Where a policy's time box stands at one instant.
+<a href=#25 id=25 data-nosnippet>25</a></span><span class="attr">#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+<a href=#26 id=26 data-nosnippet>26</a></span><span class="kw">pub enum </span>BoxState {
+<a href=#27 id=27 data-nosnippet>27</a>    <span class="doccomment">/// The policy has no time box.
+<a href=#28 id=28 data-nosnippet>28</a>    </span><span class="prelude-val">None</span>,
+<a href=#29 id=29 data-nosnippet>29</a>    <span class="doccomment">/// It has not started yet.
+<a href=#30 id=30 data-nosnippet>30</a>    </span>Pending,
+<a href=#31 id=31 data-nosnippet>31</a>    <span class="doccomment">/// It is in force.
+<a href=#32 id=32 data-nosnippet>32</a>    </span>Active,
+<a href=#33 id=33 data-nosnippet>33</a>    <span class="doccomment">/// It has ended.
+<a href=#34 id=34 data-nosnippet>34</a>    </span>Ended,
+<a href=#35 id=35 data-nosnippet>35</a>    <span class="doccomment">/// There is no trusted time, so it is not in force.
+<a href=#36 id=36 data-nosnippet>36</a>    </span>Untrusted,
+<a href=#37 id=37 data-nosnippet>37</a>}
+<a href=#38 id=38 data-nosnippet>38</a>
+<a href=#39 id=39 data-nosnippet>39</a><span class="doccomment">/// The state of `time_box` at trusted time `now` (seconds since the
+<a href=#40 id=40 data-nosnippet>40</a>/// epoch), or with no trusted time when `now` is `None`.
+<a href=#41 id=41 data-nosnippet>41</a></span><span class="attr">#[must_use]
+<a href=#42 id=42 data-nosnippet>42</a></span><span class="kw">pub const fn </span>state(time_box: <span class="kw-2">&amp;</span>ModeTimeBox, now: <span class="prelude-ty">Option</span>&lt;i64&gt;) -&gt; BoxState {
+<a href=#43 id=43 data-nosnippet>43</a>    <span class="kw">match </span>now {
+<a href=#44 id=44 data-nosnippet>44</a>        <span class="prelude-val">None </span>=&gt; BoxState::Untrusted,
+<a href=#45 id=45 data-nosnippet>45</a>        <span class="prelude-val">Some</span>(t) <span class="kw">if </span>t &lt; time_box.from.<span class="number">0 </span>=&gt; BoxState::Pending,
+<a href=#46 id=46 data-nosnippet>46</a>        <span class="prelude-val">Some</span>(t) <span class="kw">if </span>t &lt; time_box.until.<span class="number">0 </span>=&gt; BoxState::Active,
+<a href=#47 id=47 data-nosnippet>47</a>        <span class="prelude-val">Some</span>(<span class="kw">_</span>) =&gt; BoxState::Ended,
+<a href=#48 id=48 data-nosnippet>48</a>    }
+<a href=#49 id=49 data-nosnippet>49</a>}
+<a href=#50 id=50 data-nosnippet>50</a>
+<a href=#51 id=51 data-nosnippet>51</a><span class="doccomment">/// The device's base mode under `policy` at trusted time `now`: the time
+<a href=#52 id=52 data-nosnippet>52</a>/// box's mode while it is [`BoxState::Active`], and the policy's `mode`
+<a href=#53 id=53 data-nosnippet>53</a>/// otherwise. Also returns the box's state.
+<a href=#54 id=54 data-nosnippet>54</a></span><span class="attr">#[must_use]
+<a href=#55 id=55 data-nosnippet>55</a></span><span class="kw">pub fn </span>base_mode(policy: <span class="kw-2">&amp;</span>Policy, now: <span class="prelude-ty">Option</span>&lt;i64&gt;) -&gt; (Mode, BoxState) {
+<a href=#56 id=56 data-nosnippet>56</a>    <span class="kw">match </span><span class="kw-2">&amp;</span>policy.mode_options.time_box {
+<a href=#57 id=57 data-nosnippet>57</a>        <span class="prelude-val">None </span>=&gt; (policy.mode, BoxState::None),
+<a href=#58 id=58 data-nosnippet>58</a>        <span class="prelude-val">Some</span>(b) =&gt; {
+<a href=#59 id=59 data-nosnippet>59</a>            <span class="kw">let </span>s = state(b, now);
+<a href=#60 id=60 data-nosnippet>60</a>            <span class="kw">if </span>s == BoxState::Active {
+<a href=#61 id=61 data-nosnippet>61</a>                (b.mode, s)
+<a href=#62 id=62 data-nosnippet>62</a>            } <span class="kw">else </span>{
+<a href=#63 id=63 data-nosnippet>63</a>                (policy.mode, s)
+<a href=#64 id=64 data-nosnippet>64</a>            }
+<a href=#65 id=65 data-nosnippet>65</a>        }
+<a href=#66 id=66 data-nosnippet>66</a>    }
+<a href=#67 id=67 data-nosnippet>67</a>}
+<a href=#68 id=68 data-nosnippet>68</a>
+<a href=#69 id=69 data-nosnippet>69</a><span class="doccomment">/// Seconds from trusted time `now` until the box next changes state (it
+<a href=#70 id=70 data-nosnippet>70</a>/// starts or ends), or `None` if it never will again or there is no
+<a href=#71 id=71 data-nosnippet>71</a>/// trusted time.
+<a href=#72 id=72 data-nosnippet>72</a></span><span class="attr">#[must_use]
+<a href=#73 id=73 data-nosnippet>73</a></span><span class="kw">pub fn </span>next_change(policy: <span class="kw-2">&amp;</span>Policy, now: <span class="prelude-ty">Option</span>&lt;i64&gt;) -&gt; <span class="prelude-ty">Option</span>&lt;u64&gt; {
+<a href=#74 id=74 data-nosnippet>74</a>    <span class="kw">let </span>b = policy.mode_options.time_box.as_ref()<span class="question-mark">?</span>;
+<a href=#75 id=75 data-nosnippet>75</a>    <span class="kw">let </span>now = now<span class="question-mark">?</span>;
+<a href=#76 id=76 data-nosnippet>76</a>    <span class="kw">let </span>at = <span class="kw">match </span>state(b, <span class="prelude-val">Some</span>(now)) {
+<a href=#77 id=77 data-nosnippet>77</a>        BoxState::Pending =&gt; b.from.<span class="number">0</span>,
+<a href=#78 id=78 data-nosnippet>78</a>        BoxState::Active =&gt; b.until.<span class="number">0</span>,
+<a href=#79 id=79 data-nosnippet>79</a>        <span class="kw">_ </span>=&gt; <span class="kw">return </span><span class="prelude-val">None</span>,
+<a href=#80 id=80 data-nosnippet>80</a>    };
+<a href=#81 id=81 data-nosnippet>81</a>    u64::try_from(at.saturating_sub(now)).ok()
+<a href=#82 id=82 data-nosnippet>82</a>}
+<a href=#83 id=83 data-nosnippet>83</a>
+<a href=#84 id=84 data-nosnippet>84</a><span class="attr">#[cfg(test)]
+<a href=#85 id=85 data-nosnippet>85</a></span><span class="kw">mod </span>tests {
+<a href=#86 id=86 data-nosnippet>86</a>    <span class="kw">use super</span>::<span class="kw-2">*</span>;
+<a href=#87 id=87 data-nosnippet>87</a>    <span class="kw">use </span><span class="kw">crate</span>::model::{PolicyDocument, Timestamp};
+<a href=#88 id=88 data-nosnippet>88</a>
+<a href=#89 id=89 data-nosnippet>89</a>    <span class="kw">fn </span>policy(time_box: <span class="prelude-ty">Option</span>&lt;ModeTimeBox&gt;) -&gt; Policy {
+<a href=#90 id=90 data-nosnippet>90</a>        <span class="kw">let </span>json = <span class="macro">serde_json::json!</span>({
+<a href=#91 id=91 data-nosnippet>91</a>            <span class="string">"schema_version"</span>: <span class="string">"1.0.0"</span>,
+<a href=#92 id=92 data-nosnippet>92</a>            <span class="string">"policy"</span>: {
+<a href=#93 id=93 data-nosnippet>93</a>                <span class="string">"id"</span>: <span class="string">"01936b2e-8c4a-7b3d-9f21-0a1b2c3d4e5f"</span>,
+<a href=#94 id=94 data-nosnippet>94</a>                <span class="string">"name"</span>: <span class="string">"Boxed"</span>,
+<a href=#95 id=95 data-nosnippet>95</a>                <span class="string">"revision"</span>: <span class="number">1</span>,
+<a href=#96 id=96 data-nosnippet>96</a>                <span class="string">"mode"</span>: <span class="string">"enforce"</span>,
+<a href=#97 id=97 data-nosnippet>97</a>            },
+<a href=#98 id=98 data-nosnippet>98</a>        });
+<a href=#99 id=99 data-nosnippet>99</a>        <span class="kw">let </span><span class="kw-2">mut </span>p = PolicyDocument::from_json(<span class="kw-2">&amp;</span>json.to_string()).unwrap().policy;
+<a href=#100 id=100 data-nosnippet>100</a>        p.mode_options.time_box = time_box;
+<a href=#101 id=101 data-nosnippet>101</a>        p
+<a href=#102 id=102 data-nosnippet>102</a>    }
+<a href=#103 id=103 data-nosnippet>103</a>
+<a href=#104 id=104 data-nosnippet>104</a>    <span class="kw">fn </span>boxed(mode: Mode) -&gt; ModeTimeBox {
+<a href=#105 id=105 data-nosnippet>105</a>        ModeTimeBox {
+<a href=#106 id=106 data-nosnippet>106</a>            mode,
+<a href=#107 id=107 data-nosnippet>107</a>            from: Timestamp(<span class="number">1_000</span>),
+<a href=#108 id=108 data-nosnippet>108</a>            until: Timestamp(<span class="number">8_200</span>),
+<a href=#109 id=109 data-nosnippet>109</a>            reason: <span class="string">"pilot"</span>.to_owned(),
+<a href=#110 id=110 data-nosnippet>110</a>            ticket: <span class="prelude-val">None</span>,
+<a href=#111 id=111 data-nosnippet>111</a>        }
+<a href=#112 id=112 data-nosnippet>112</a>    }
+<a href=#113 id=113 data-nosnippet>113</a>
+<a href=#114 id=114 data-nosnippet>114</a>    <span class="attr">#[test]
+<a href=#115 id=115 data-nosnippet>115</a>    </span><span class="kw">fn </span>the_box_is_in_force_only_between_from_and_until_on_trusted_time() {
+<a href=#116 id=116 data-nosnippet>116</a>        <span class="kw">let </span>p = policy(<span class="prelude-val">Some</span>(boxed(Mode::Learning)));
+<a href=#117 id=117 data-nosnippet>117</a>        <span class="kw">let </span>cases = [
+<a href=#118 id=118 data-nosnippet>118</a>            (<span class="prelude-val">Some</span>(<span class="number">999</span>), Mode::Enforce, BoxState::Pending, <span class="prelude-val">Some</span>(<span class="number">1</span>)),
+<a href=#119 id=119 data-nosnippet>119</a>            (<span class="prelude-val">Some</span>(<span class="number">1_000</span>), Mode::Learning, BoxState::Active, <span class="prelude-val">Some</span>(<span class="number">7_200</span>)),
+<a href=#120 id=120 data-nosnippet>120</a>            (<span class="prelude-val">Some</span>(<span class="number">8_199</span>), Mode::Learning, BoxState::Active, <span class="prelude-val">Some</span>(<span class="number">1</span>)),
+<a href=#121 id=121 data-nosnippet>121</a>            (<span class="prelude-val">Some</span>(<span class="number">8_200</span>), Mode::Enforce, BoxState::Ended, <span class="prelude-val">None</span>),
+<a href=#122 id=122 data-nosnippet>122</a>            (<span class="prelude-val">Some</span>(i64::MAX), Mode::Enforce, BoxState::Ended, <span class="prelude-val">None</span>),
+<a href=#123 id=123 data-nosnippet>123</a>            (
+<a href=#124 id=124 data-nosnippet>124</a>                <span class="prelude-val">Some</span>(i64::MIN),
+<a href=#125 id=125 data-nosnippet>125</a>                Mode::Enforce,
+<a href=#126 id=126 data-nosnippet>126</a>                BoxState::Pending,
+<a href=#127 id=127 data-nosnippet>127</a>                <span class="prelude-val">Some</span>(<span class="number">9_223_372_036_854_775_807</span>),
+<a href=#128 id=128 data-nosnippet>128</a>            ),
+<a href=#129 id=129 data-nosnippet>129</a>            <span class="comment">// No trusted time: never the weaker mode.
+<a href=#130 id=130 data-nosnippet>130</a>            </span>(<span class="prelude-val">None</span>, Mode::Enforce, BoxState::Untrusted, <span class="prelude-val">None</span>),
+<a href=#131 id=131 data-nosnippet>131</a>        ];
+<a href=#132 id=132 data-nosnippet>132</a>        <span class="kw">for </span>(now, mode, s, next) <span class="kw">in </span>cases {
+<a href=#133 id=133 data-nosnippet>133</a>            <span class="macro">assert_eq!</span>(base_mode(<span class="kw-2">&amp;</span>p, now), (mode, s), <span class="string">"{now:?}"</span>);
+<a href=#134 id=134 data-nosnippet>134</a>            <span class="macro">assert_eq!</span>(next_change(<span class="kw-2">&amp;</span>p, now), next, <span class="string">"{now:?}"</span>);
+<a href=#135 id=135 data-nosnippet>135</a>        }
+<a href=#136 id=136 data-nosnippet>136</a>    }
+<a href=#137 id=137 data-nosnippet>137</a>
+<a href=#138 id=138 data-nosnippet>138</a>    <span class="attr">#[test]
+<a href=#139 id=139 data-nosnippet>139</a>    </span><span class="kw">fn </span>without_a_box_the_policy_mode_applies() {
+<a href=#140 id=140 data-nosnippet>140</a>        <span class="kw">let </span>p = policy(<span class="prelude-val">None</span>);
+<a href=#141 id=141 data-nosnippet>141</a>        <span class="kw">for </span>now <span class="kw">in </span>[<span class="prelude-val">None</span>, <span class="prelude-val">Some</span>(<span class="number">0</span>), <span class="prelude-val">Some</span>(i64::MAX)] {
+<a href=#142 id=142 data-nosnippet>142</a>            <span class="macro">assert_eq!</span>(base_mode(<span class="kw-2">&amp;</span>p, now), (Mode::Enforce, BoxState::None));
+<a href=#143 id=143 data-nosnippet>143</a>            <span class="macro">assert_eq!</span>(next_change(<span class="kw-2">&amp;</span>p, now), <span class="prelude-val">None</span>);
+<a href=#144 id=144 data-nosnippet>144</a>        }
+<a href=#145 id=145 data-nosnippet>145</a>    }
+<a href=#146 id=146 data-nosnippet>146</a>
+<a href=#147 id=147 data-nosnippet>147</a>    <span class="attr">#[test]
+<a href=#148 id=148 data-nosnippet>148</a>    </span><span class="kw">fn </span>an_untrusted_clock_never_gives_a_weaker_mode() {
+<a href=#149 id=149 data-nosnippet>149</a>        <span class="kw">for </span>mode <span class="kw">in </span>[Mode::Learning, Mode::Audit] {
+<a href=#150 id=150 data-nosnippet>150</a>            <span class="kw">let </span>p = policy(<span class="prelude-val">Some</span>(boxed(mode)));
+<a href=#151 id=151 data-nosnippet>151</a>            <span class="kw">let </span>(m, <span class="kw">_</span>) = base_mode(<span class="kw-2">&amp;</span>p, <span class="prelude-val">None</span>);
+<a href=#152 id=152 data-nosnippet>152</a>            <span class="macro">assert!</span>(<span class="kw">crate</span>::mode::strictness(m) &gt;= <span class="kw">crate</span>::mode::strictness(p.mode));
+<a href=#153 id=153 data-nosnippet>153</a>        }
+<a href=#154 id=154 data-nosnippet>154</a>    }
+<a href=#155 id=155 data-nosnippet>155</a>}
+</code></pre></div></section></main></body></html>

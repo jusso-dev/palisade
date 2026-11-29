@@ -364,92 +364,119 @@
 <a href=#364 id=364 data-nosnippet>364</a>    <span class="doccomment">/// The device's IP addresses.
 <a href=#365 id=365 data-nosnippet>365</a>    </span><span class="attr">#[serde(default, skip_serializing_if = <span class="string">"BoundedVec::is_empty"</span>)]
 <a href=#366 id=366 data-nosnippet>366</a>    </span><span class="kw">pub </span>ips: BoundedVec&lt;IpAddress, MAX_ADDRESSES&gt;,
-<a href=#367 id=367 data-nosnippet>367</a>}
-<a href=#368 id=368 data-nosnippet>368</a>
-<a href=#369 id=369 data-nosnippet>369</a><span class="doccomment">/// The reply to a check-in.
-<a href=#370 id=370 data-nosnippet>370</a></span><span class="attr">#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-<a href=#371 id=371 data-nosnippet>371</a>#[serde(deny_unknown_fields)]
-<a href=#372 id=372 data-nosnippet>372</a></span><span class="kw">pub struct </span>CheckInResponse {
-<a href=#373 id=373 data-nosnippet>373</a>    <span class="doccomment">/// The server's time, for clock-skew detection (#62: a skew over five
-<a href=#374 id=374 data-nosnippet>374</a>    /// minutes raises a health alert).
-<a href=#375 id=375 data-nosnippet>375</a>    </span><span class="kw">pub </span>server_time: Timestamp,
-<a href=#376 id=376 data-nosnippet>376</a>    <span class="doccomment">/// The policy version the device should run. `None` while no bundle is
-<a href=#377 id=377 data-nosnippet>377</a>    /// published for it.
-<a href=#378 id=378 data-nosnippet>378</a>    </span><span class="attr">#[serde(default, skip_serializing_if = <span class="string">"Option::is_none"</span>)]
-<a href=#379 id=379 data-nosnippet>379</a>    </span><span class="kw">pub </span>policy_version: <span class="prelude-ty">Option</span>&lt;u64&gt;,
-<a href=#380 id=380 data-nosnippet>380</a>    <span class="doccomment">/// The SHA-256 of that bundle, so the agent can tell a re-signed bundle
-<a href=#381 id=381 data-nosnippet>381</a>    /// from the one it runs.
-<a href=#382 id=382 data-nosnippet>382</a>    </span><span class="attr">#[serde(default, skip_serializing_if = <span class="string">"Option::is_none"</span>)]
-<a href=#383 id=383 data-nosnippet>383</a>    </span><span class="kw">pub </span>bundle_hash: <span class="prelude-ty">Option</span>&lt;Sha256Hex&gt;,
-<a href=#384 id=384 data-nosnippet>384</a>    <span class="doccomment">/// The current trust version.
-<a href=#385 id=385 data-nosnippet>385</a>    </span><span class="kw">pub </span>trust_version: u64,
-<a href=#386 id=386 data-nosnippet>386</a>    <span class="doccomment">/// Seconds until the next check-in, clamped by the agent to
-<a href=#387 id=387 data-nosnippet>387</a>    /// [`MIN_CHECKIN_INTERVAL_S`]..=[`MAX_CHECKIN_INTERVAL_S`].
-<a href=#388 id=388 data-nosnippet>388</a>    </span><span class="kw">pub </span>next_checkin_s: u32,
-<a href=#389 id=389 data-nosnippet>389</a>}
-<a href=#390 id=390 data-nosnippet>390</a>
-<a href=#391 id=391 data-nosnippet>391</a><span class="kw">impl </span>CheckInResponse {
-<a href=#392 id=392 data-nosnippet>392</a>    <span class="doccomment">/// [`Self::next_checkin_s`] within the allowed range.
-<a href=#393 id=393 data-nosnippet>393</a>    </span><span class="attr">#[must_use]
-<a href=#394 id=394 data-nosnippet>394</a>    </span><span class="kw">pub fn </span>interval_s(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; u32 {
-<a href=#395 id=395 data-nosnippet>395</a>        <span class="self">self</span>.next_checkin_s
-<a href=#396 id=396 data-nosnippet>396</a>            .clamp(MIN_CHECKIN_INTERVAL_S, MAX_CHECKIN_INTERVAL_S)
-<a href=#397 id=397 data-nosnippet>397</a>    }
-<a href=#398 id=398 data-nosnippet>398</a>}
-<a href=#399 id=399 data-nosnippet>399</a>
-<a href=#400 id=400 data-nosnippet>400</a><span class="doccomment">/// Why the server refused a request, in the problem document's `code`
-<a href=#401 id=401 data-nosnippet>401</a>/// member. The agent acts on these; it never relies on the free text.
-<a href=#402 id=402 data-nosnippet>402</a></span><span class="attr">#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-<a href=#403 id=403 data-nosnippet>403</a>#[serde(rename_all = <span class="string">"snake_case"</span>)]
-<a href=#404 id=404 data-nosnippet>404</a></span><span class="kw">pub enum </span>ErrorCode {
-<a href=#405 id=405 data-nosnippet>405</a>    <span class="doccomment">/// The code is unknown, revoked, expired or used up
-<a href=#406 id=406 data-nosnippet>406</a>    /// (`enrol.rejected.code`). The agent stops retrying until it is given
-<a href=#407 id=407 data-nosnippet>407</a>    /// a new code.
-<a href=#408 id=408 data-nosnippet>408</a>    </span>CodeRejected,
-<a href=#409 id=409 data-nosnippet>409</a>    <span class="doccomment">/// The source address is outside the register restrictions
-<a href=#410 id=410 data-nosnippet>410</a>    /// (`enrol.rejected.source`).
-<a href=#411 id=411 data-nosnippet>411</a>    </span>SourceRejected,
-<a href=#412 id=412 data-nosnippet>412</a>    <span class="doccomment">/// Too many requests (`enrol.rejected.ratelimit`). Retry after the
-<a href=#413 id=413 data-nosnippet>413</a>    /// `Retry-After` delay.
-<a href=#414 id=414 data-nosnippet>414</a>    </span>RateLimited,
-<a href=#415 id=415 data-nosnippet>415</a>    <span class="doccomment">/// The policy requires a hardware key (`enrol.rejected.hardware_key`).
-<a href=#416 id=416 data-nosnippet>416</a>    </span>HardwareKeyRequired,
-<a href=#417 id=417 data-nosnippet>417</a>    <span class="doccomment">/// The request is malformed, its proof of possession does not verify,
-<a href=#418 id=418 data-nosnippet>418</a>    /// it was replayed, or it is too old.
-<a href=#419 id=419 data-nosnippet>419</a>    </span>BadRequest,
-<a href=#420 id=420 data-nosnippet>420</a>    <span class="doccomment">/// The device certificate is unknown, revoked or does not match the
-<a href=#421 id=421 data-nosnippet>421</a>    /// device record. The agent must re-enrol.
-<a href=#422 id=422 data-nosnippet>422</a>    </span>DeviceRejected,
-<a href=#423 id=423 data-nosnippet>423</a>    <span class="doccomment">/// Nothing is published for this device yet.
-<a href=#424 id=424 data-nosnippet>424</a>    </span>NotFound,
+<a href=#367 id=367 data-nosnippet>367</a>    <span class="doccomment">/// The enforcement mode the device applies (#69). An older agent
+<a href=#368 id=368 data-nosnippet>368</a>    /// leaves it out, and the server accepts that. A server built before
+<a href=#369 id=369 data-nosnippet>369</a>    /// this field refuses a check-in that has it (`deny_unknown_fields`),
+<a href=#370 id=370 data-nosnippet>370</a>    /// so, as for events, the server is upgraded before the agents.
+<a href=#371 id=371 data-nosnippet>371</a>    </span><span class="attr">#[serde(default, skip_serializing_if = <span class="string">"Option::is_none"</span>)]
+<a href=#372 id=372 data-nosnippet>372</a>    </span><span class="kw">pub </span>mode: <span class="prelude-ty">Option</span>&lt;ModeReport&gt;,
+<a href=#373 id=373 data-nosnippet>373</a>}
+<a href=#374 id=374 data-nosnippet>374</a>
+<a href=#375 id=375 data-nosnippet>375</a><span class="doccomment">/// The enforcement mode a device reports at check-in (#69), so device
+<a href=#376 id=376 data-nosnippet>376</a>/// lists, health and evidence show Audit and Learning hosts as not
+<a href=#377 id=377 data-nosnippet>377</a>/// effective.
+<a href=#378 id=378 data-nosnippet>378</a></span><span class="attr">#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+<a href=#379 id=379 data-nosnippet>379</a>#[serde(deny_unknown_fields)]
+<a href=#380 id=380 data-nosnippet>380</a></span><span class="kw">pub struct </span>ModeReport {
+<a href=#381 id=381 data-nosnippet>381</a>    <span class="doccomment">/// The device's base mode now: the policy's `mode`, or its time box's
+<a href=#382 id=382 data-nosnippet>382</a>    /// mode while the box is in force.
+<a href=#383 id=383 data-nosnippet>383</a>    </span><span class="kw">pub </span>mode: <span class="kw">crate</span>::events::Mode,
+<a href=#384 id=384 data-nosnippet>384</a>    <span class="doccomment">/// The protection status, which accounts for per-type modes, override
+<a href=#385 id=385 data-nosnippet>385</a>    /// sessions and lockdown.
+<a href=#386 id=386 data-nosnippet>386</a>    </span><span class="kw">pub </span>status: palisade_policy::mode::ProtectionStatus,
+<a href=#387 id=387 data-nosnippet>387</a>    <span class="doccomment">/// When the time box in force ends, if one is.
+<a href=#388 id=388 data-nosnippet>388</a>    </span><span class="attr">#[serde(default, skip_serializing_if = <span class="string">"Option::is_none"</span>)]
+<a href=#389 id=389 data-nosnippet>389</a>    </span><span class="kw">pub </span>until: <span class="prelude-ty">Option</span>&lt;Timestamp&gt;,
+<a href=#390 id=390 data-nosnippet>390</a>    <span class="doccomment">/// The policy has a time box that is not in force because the agent
+<a href=#391 id=391 data-nosnippet>391</a>    /// has no trusted time yet, so it applies the policy's stricter mode.
+<a href=#392 id=392 data-nosnippet>392</a>    </span><span class="attr">#[serde(default, skip_serializing_if = <span class="string">"std::ops::Not::not"</span>)]
+<a href=#393 id=393 data-nosnippet>393</a>    </span><span class="kw">pub </span>time_box_held: bool,
+<a href=#394 id=394 data-nosnippet>394</a>}
+<a href=#395 id=395 data-nosnippet>395</a>
+<a href=#396 id=396 data-nosnippet>396</a><span class="doccomment">/// The reply to a check-in.
+<a href=#397 id=397 data-nosnippet>397</a></span><span class="attr">#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+<a href=#398 id=398 data-nosnippet>398</a>#[serde(deny_unknown_fields)]
+<a href=#399 id=399 data-nosnippet>399</a></span><span class="kw">pub struct </span>CheckInResponse {
+<a href=#400 id=400 data-nosnippet>400</a>    <span class="doccomment">/// The server's time, for clock-skew detection (#62: a skew over five
+<a href=#401 id=401 data-nosnippet>401</a>    /// minutes raises a health alert).
+<a href=#402 id=402 data-nosnippet>402</a>    </span><span class="kw">pub </span>server_time: Timestamp,
+<a href=#403 id=403 data-nosnippet>403</a>    <span class="doccomment">/// The policy version the device should run. `None` while no bundle is
+<a href=#404 id=404 data-nosnippet>404</a>    /// published for it.
+<a href=#405 id=405 data-nosnippet>405</a>    </span><span class="attr">#[serde(default, skip_serializing_if = <span class="string">"Option::is_none"</span>)]
+<a href=#406 id=406 data-nosnippet>406</a>    </span><span class="kw">pub </span>policy_version: <span class="prelude-ty">Option</span>&lt;u64&gt;,
+<a href=#407 id=407 data-nosnippet>407</a>    <span class="doccomment">/// The SHA-256 of that bundle, so the agent can tell a re-signed bundle
+<a href=#408 id=408 data-nosnippet>408</a>    /// from the one it runs.
+<a href=#409 id=409 data-nosnippet>409</a>    </span><span class="attr">#[serde(default, skip_serializing_if = <span class="string">"Option::is_none"</span>)]
+<a href=#410 id=410 data-nosnippet>410</a>    </span><span class="kw">pub </span>bundle_hash: <span class="prelude-ty">Option</span>&lt;Sha256Hex&gt;,
+<a href=#411 id=411 data-nosnippet>411</a>    <span class="doccomment">/// The current trust version.
+<a href=#412 id=412 data-nosnippet>412</a>    </span><span class="kw">pub </span>trust_version: u64,
+<a href=#413 id=413 data-nosnippet>413</a>    <span class="doccomment">/// Seconds until the next check-in, clamped by the agent to
+<a href=#414 id=414 data-nosnippet>414</a>    /// [`MIN_CHECKIN_INTERVAL_S`]..=[`MAX_CHECKIN_INTERVAL_S`].
+<a href=#415 id=415 data-nosnippet>415</a>    </span><span class="kw">pub </span>next_checkin_s: u32,
+<a href=#416 id=416 data-nosnippet>416</a>}
+<a href=#417 id=417 data-nosnippet>417</a>
+<a href=#418 id=418 data-nosnippet>418</a><span class="kw">impl </span>CheckInResponse {
+<a href=#419 id=419 data-nosnippet>419</a>    <span class="doccomment">/// [`Self::next_checkin_s`] within the allowed range.
+<a href=#420 id=420 data-nosnippet>420</a>    </span><span class="attr">#[must_use]
+<a href=#421 id=421 data-nosnippet>421</a>    </span><span class="kw">pub fn </span>interval_s(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; u32 {
+<a href=#422 id=422 data-nosnippet>422</a>        <span class="self">self</span>.next_checkin_s
+<a href=#423 id=423 data-nosnippet>423</a>            .clamp(MIN_CHECKIN_INTERVAL_S, MAX_CHECKIN_INTERVAL_S)
+<a href=#424 id=424 data-nosnippet>424</a>    }
 <a href=#425 id=425 data-nosnippet>425</a>}
 <a href=#426 id=426 data-nosnippet>426</a>
-<a href=#427 id=427 data-nosnippet>427</a><span class="doccomment">/// Errors building or opening a message.
-<a href=#428 id=428 data-nosnippet>428</a></span><span class="attr">#[derive(Clone, Debug, PartialEq, Eq)]
-<a href=#429 id=429 data-nosnippet>429</a></span><span class="kw">pub enum </span>WireError {
-<a href=#430 id=430 data-nosnippet>430</a>    <span class="doccomment">/// A value is longer than its bound.
-<a href=#431 id=431 data-nosnippet>431</a>    </span>TooLarge,
-<a href=#432 id=432 data-nosnippet>432</a>    <span class="doccomment">/// A message could not be encoded.
-<a href=#433 id=433 data-nosnippet>433</a>    </span>Encode,
-<a href=#434 id=434 data-nosnippet>434</a>    <span class="doccomment">/// A message is not valid.
-<a href=#435 id=435 data-nosnippet>435</a>    </span>Malformed,
-<a href=#436 id=436 data-nosnippet>436</a>    <span class="doccomment">/// The proof of possession does not verify.
-<a href=#437 id=437 data-nosnippet>437</a>    </span>BadProof,
-<a href=#438 id=438 data-nosnippet>438</a>    <span class="doccomment">/// The device key could not sign.
-<a href=#439 id=439 data-nosnippet>439</a>    </span>Sign(<span class="kw">crate</span>::pki::SignerError),
-<a href=#440 id=440 data-nosnippet>440</a>}
-<a href=#441 id=441 data-nosnippet>441</a>
-<a href=#442 id=442 data-nosnippet>442</a><span class="kw">impl </span>fmt::Display <span class="kw">for </span>WireError {
-<a href=#443 id=443 data-nosnippet>443</a>    <span class="kw">fn </span>fmt(<span class="kw-2">&amp;</span><span class="self">self</span>, f: <span class="kw-2">&amp;mut </span>fmt::Formatter&lt;<span class="lifetime">'_</span>&gt;) -&gt; fmt::Result {
-<a href=#444 id=444 data-nosnippet>444</a>        <span class="kw">match </span><span class="self">self </span>{
-<a href=#445 id=445 data-nosnippet>445</a>            <span class="self">Self</span>::TooLarge =&gt; f.write_str(<span class="string">"a value is longer than its bound"</span>),
-<a href=#446 id=446 data-nosnippet>446</a>            <span class="self">Self</span>::Encode =&gt; f.write_str(<span class="string">"the message could not be encoded"</span>),
-<a href=#447 id=447 data-nosnippet>447</a>            <span class="self">Self</span>::Malformed =&gt; f.write_str(<span class="string">"the message is malformed"</span>),
-<a href=#448 id=448 data-nosnippet>448</a>            <span class="self">Self</span>::BadProof =&gt; f.write_str(<span class="string">"the proof of possession does not verify"</span>),
-<a href=#449 id=449 data-nosnippet>449</a>            <span class="self">Self</span>::Sign(e) =&gt; <span class="macro">write!</span>(f, <span class="string">"the device key could not sign: {e}"</span>),
-<a href=#450 id=450 data-nosnippet>450</a>        }
-<a href=#451 id=451 data-nosnippet>451</a>    }
+<a href=#427 id=427 data-nosnippet>427</a><span class="doccomment">/// Why the server refused a request, in the problem document's `code`
+<a href=#428 id=428 data-nosnippet>428</a>/// member. The agent acts on these; it never relies on the free text.
+<a href=#429 id=429 data-nosnippet>429</a></span><span class="attr">#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+<a href=#430 id=430 data-nosnippet>430</a>#[serde(rename_all = <span class="string">"snake_case"</span>)]
+<a href=#431 id=431 data-nosnippet>431</a></span><span class="kw">pub enum </span>ErrorCode {
+<a href=#432 id=432 data-nosnippet>432</a>    <span class="doccomment">/// The code is unknown, revoked, expired or used up
+<a href=#433 id=433 data-nosnippet>433</a>    /// (`enrol.rejected.code`). The agent stops retrying until it is given
+<a href=#434 id=434 data-nosnippet>434</a>    /// a new code.
+<a href=#435 id=435 data-nosnippet>435</a>    </span>CodeRejected,
+<a href=#436 id=436 data-nosnippet>436</a>    <span class="doccomment">/// The source address is outside the register restrictions
+<a href=#437 id=437 data-nosnippet>437</a>    /// (`enrol.rejected.source`).
+<a href=#438 id=438 data-nosnippet>438</a>    </span>SourceRejected,
+<a href=#439 id=439 data-nosnippet>439</a>    <span class="doccomment">/// Too many requests (`enrol.rejected.ratelimit`). Retry after the
+<a href=#440 id=440 data-nosnippet>440</a>    /// `Retry-After` delay.
+<a href=#441 id=441 data-nosnippet>441</a>    </span>RateLimited,
+<a href=#442 id=442 data-nosnippet>442</a>    <span class="doccomment">/// The policy requires a hardware key (`enrol.rejected.hardware_key`).
+<a href=#443 id=443 data-nosnippet>443</a>    </span>HardwareKeyRequired,
+<a href=#444 id=444 data-nosnippet>444</a>    <span class="doccomment">/// The request is malformed, its proof of possession does not verify,
+<a href=#445 id=445 data-nosnippet>445</a>    /// it was replayed, or it is too old.
+<a href=#446 id=446 data-nosnippet>446</a>    </span>BadRequest,
+<a href=#447 id=447 data-nosnippet>447</a>    <span class="doccomment">/// The device certificate is unknown, revoked or does not match the
+<a href=#448 id=448 data-nosnippet>448</a>    /// device record. The agent must re-enrol.
+<a href=#449 id=449 data-nosnippet>449</a>    </span>DeviceRejected,
+<a href=#450 id=450 data-nosnippet>450</a>    <span class="doccomment">/// Nothing is published for this device yet.
+<a href=#451 id=451 data-nosnippet>451</a>    </span>NotFound,
 <a href=#452 id=452 data-nosnippet>452</a>}
 <a href=#453 id=453 data-nosnippet>453</a>
-<a href=#454 id=454 data-nosnippet>454</a><span class="kw">impl </span>std::error::Error <span class="kw">for </span>WireError {}
+<a href=#454 id=454 data-nosnippet>454</a><span class="doccomment">/// Errors building or opening a message.
+<a href=#455 id=455 data-nosnippet>455</a></span><span class="attr">#[derive(Clone, Debug, PartialEq, Eq)]
+<a href=#456 id=456 data-nosnippet>456</a></span><span class="kw">pub enum </span>WireError {
+<a href=#457 id=457 data-nosnippet>457</a>    <span class="doccomment">/// A value is longer than its bound.
+<a href=#458 id=458 data-nosnippet>458</a>    </span>TooLarge,
+<a href=#459 id=459 data-nosnippet>459</a>    <span class="doccomment">/// A message could not be encoded.
+<a href=#460 id=460 data-nosnippet>460</a>    </span>Encode,
+<a href=#461 id=461 data-nosnippet>461</a>    <span class="doccomment">/// A message is not valid.
+<a href=#462 id=462 data-nosnippet>462</a>    </span>Malformed,
+<a href=#463 id=463 data-nosnippet>463</a>    <span class="doccomment">/// The proof of possession does not verify.
+<a href=#464 id=464 data-nosnippet>464</a>    </span>BadProof,
+<a href=#465 id=465 data-nosnippet>465</a>    <span class="doccomment">/// The device key could not sign.
+<a href=#466 id=466 data-nosnippet>466</a>    </span>Sign(<span class="kw">crate</span>::pki::SignerError),
+<a href=#467 id=467 data-nosnippet>467</a>}
+<a href=#468 id=468 data-nosnippet>468</a>
+<a href=#469 id=469 data-nosnippet>469</a><span class="kw">impl </span>fmt::Display <span class="kw">for </span>WireError {
+<a href=#470 id=470 data-nosnippet>470</a>    <span class="kw">fn </span>fmt(<span class="kw-2">&amp;</span><span class="self">self</span>, f: <span class="kw-2">&amp;mut </span>fmt::Formatter&lt;<span class="lifetime">'_</span>&gt;) -&gt; fmt::Result {
+<a href=#471 id=471 data-nosnippet>471</a>        <span class="kw">match </span><span class="self">self </span>{
+<a href=#472 id=472 data-nosnippet>472</a>            <span class="self">Self</span>::TooLarge =&gt; f.write_str(<span class="string">"a value is longer than its bound"</span>),
+<a href=#473 id=473 data-nosnippet>473</a>            <span class="self">Self</span>::Encode =&gt; f.write_str(<span class="string">"the message could not be encoded"</span>),
+<a href=#474 id=474 data-nosnippet>474</a>            <span class="self">Self</span>::Malformed =&gt; f.write_str(<span class="string">"the message is malformed"</span>),
+<a href=#475 id=475 data-nosnippet>475</a>            <span class="self">Self</span>::BadProof =&gt; f.write_str(<span class="string">"the proof of possession does not verify"</span>),
+<a href=#476 id=476 data-nosnippet>476</a>            <span class="self">Self</span>::Sign(e) =&gt; <span class="macro">write!</span>(f, <span class="string">"the device key could not sign: {e}"</span>),
+<a href=#477 id=477 data-nosnippet>477</a>        }
+<a href=#478 id=478 data-nosnippet>478</a>    }
+<a href=#479 id=479 data-nosnippet>479</a>}
+<a href=#480 id=480 data-nosnippet>480</a>
+<a href=#481 id=481 data-nosnippet>481</a><span class="kw">impl </span>std::error::Error <span class="kw">for </span>WireError {}
 </code></pre></div></section></main></body></html>

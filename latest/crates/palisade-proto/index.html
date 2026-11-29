@@ -36,10 +36,10 @@
             const path_to_root = "../../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../../searchindex-8be68aa7.js";
+            window.path_to_searchindex_js = "../../searchindex-0c191aae.js";
         </script>
         <!-- Start loading toc.js asap -->
-        <script src="../../toc-2f9a451d.js"></script>
+        <script src="../../toc-46f65d55.js"></script>
     </head>
     <body>
     <div id="mdbook-help-container">
@@ -187,7 +187,7 @@
                     <main>
                         <h1 id="palisade-proto"><a class="header" href="#palisade-proto">palisade-proto</a></h1>
 <p>Wire types between agent and server: messages, the event schema and schema versioning.</p>
-<p><strong>Status:</strong> the canonical event schema (version 1.4.0) and the OS event-ID mappings are in place (<a href="https://github.com/jusso-dev/palisade/issues/196">#196</a>). The decision trace waits for the policy engine's trace (#41). The PKI key inventory and signed trust sets are in place (part of <a href="https://github.com/jusso-dev/palisade/issues/224">#224</a>). The agent-server messages for enrolment and check-in are in place, in the JSON encoding ADR 0015 names for the fallback (<a href="https://github.com/jusso-dev/palisade/issues/223">#223</a>); the gRPC service definition is still to come (<a href="https://github.com/jusso-dev/palisade/issues/62">#62</a>). Overall work is tracked in <a href="https://github.com/jusso-dev/palisade/issues/4">#4</a> and <a href="https://github.com/jusso-dev/palisade/issues/10">#10</a>.</p>
+<p><strong>Status:</strong> the canonical event schema (version 1.4.0) and the OS event-ID mappings are in place (<a href="https://github.com/jusso-dev/palisade/issues/196">#196</a>). The decision trace waits for the policy engine's trace (#41). The PKI key inventory and signed trust sets are in place (part of <a href="https://github.com/jusso-dev/palisade/issues/224">#224</a>). The agent-server messages for enrolment and check-in are in place, in the JSON encoding ADR 0015 names for the fallback (<a href="https://github.com/jusso-dev/palisade/issues/223">#223</a>); the gRPC service definition is still to come (<a href="https://github.com/jusso-dev/palisade/issues/62">#62</a>). A check-in may carry the device's enforcement mode (<code>CheckIn.mode</code>, <a href="https://github.com/jusso-dev/palisade/issues/69">#69</a>); the messages are strict, so upgrade the server before the agents. Overall work is tracked in <a href="https://github.com/jusso-dev/palisade/issues/4">#4</a> and <a href="https://github.com/jusso-dev/palisade/issues/10">#10</a>.</p>
 <h2 id="modules"><a class="header" href="#modules">Modules</a></h2>
 <ul>
 <li>

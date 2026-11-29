@@ -262,39 +262,40 @@
 <a href=#262 id=262 data-nosnippet>262</a>            }
 <a href=#263 id=263 data-nosnippet>263</a>        }),
 <a href=#264 id=264 data-nosnippet>264</a>        started: std::time::Instant::now(),
-<a href=#265 id=265 data-nosnippet>265</a>    })
-<a href=#266 id=266 data-nosnippet>266</a>}
-<a href=#267 id=267 data-nosnippet>267</a>
-<a href=#268 id=268 data-nosnippet>268</a><span class="doccomment">/// Checks in until `stop` resolves, sleeping between rounds. `now` gives
-<a href=#269 id=269 data-nosnippet>269</a>/// trusted time.
-<a href=#270 id=270 data-nosnippet>270</a></span><span class="kw">pub async fn </span>run(
-<a href=#271 id=271 data-nosnippet>271</a>    <span class="kw-2">mut </span>ctx: CheckInContext,
-<a href=#272 id=272 data-nosnippet>272</a>    now: <span class="kw">impl </span>Fn() -&gt; Timestamp,
-<a href=#273 id=273 data-nosnippet>273</a>    stop: <span class="kw">impl </span>std::future::Future&lt;Output = ()&gt;,
-<a href=#274 id=274 data-nosnippet>274</a>) -&gt; Round {
-<a href=#275 id=275 data-nosnippet>275</a>    <span class="macro">tokio::pin!</span>(stop);
-<a href=#276 id=276 data-nosnippet>276</a>    <span class="kw">let </span><span class="kw-2">mut </span>interval = checkin::DEFAULT_INTERVAL;
-<a href=#277 id=277 data-nosnippet>277</a>    <span class="kw">let </span><span class="kw-2">mut </span>failures = <span class="number">0u32</span>;
-<a href=#278 id=278 data-nosnippet>278</a>    <span class="kw">loop </span>{
-<a href=#279 id=279 data-nosnippet>279</a>        <span class="kw">let </span>round = ctx.round(now()).<span class="kw">await</span>;
-<a href=#280 id=280 data-nosnippet>280</a>        <span class="kw">let </span>wait = <span class="kw">match </span><span class="kw-2">&amp;</span>round {
-<a href=#281 id=281 data-nosnippet>281</a>            Round::Ok { interval: i, .. } =&gt; {
-<a href=#282 id=282 data-nosnippet>282</a>                failures = <span class="number">0</span>;
-<a href=#283 id=283 data-nosnippet>283</a>                interval = <span class="kw-2">*</span>i;
-<a href=#284 id=284 data-nosnippet>284</a>                checkin::jittered(interval, checkin::random_unit())
-<a href=#285 id=285 data-nosnippet>285</a>            }
-<a href=#286 id=286 data-nosnippet>286</a>            Round::Retry { reason, after } =&gt; {
-<a href=#287 id=287 data-nosnippet>287</a>                <span class="macro">tracing::warn!</span>(reason, failures, <span class="string">"check-in failed"</span>);
-<a href=#288 id=288 data-nosnippet>288</a>                <span class="kw">let </span>backoff = checkin::backoff(failures, interval, checkin::random_unit());
-<a href=#289 id=289 data-nosnippet>289</a>                failures = failures.saturating_add(<span class="number">1</span>);
-<a href=#290 id=290 data-nosnippet>290</a>                after.map_or(backoff, |a| a.max(backoff).min(interval.saturating_mul(<span class="number">4</span>)))
-<a href=#291 id=291 data-nosnippet>291</a>            }
-<a href=#292 id=292 data-nosnippet>292</a>            Round::Rejected =&gt; <span class="kw">return </span>round,
-<a href=#293 id=293 data-nosnippet>293</a>        };
-<a href=#294 id=294 data-nosnippet>294</a>        <span class="macro">tokio::select!</span> {
-<a href=#295 id=295 data-nosnippet>295</a>            () = tokio::time::sleep(wait) =&gt; {}
-<a href=#296 id=296 data-nosnippet>296</a>            () = <span class="kw-2">&amp;mut </span>stop =&gt; <span class="kw">return </span>round,
-<a href=#297 id=297 data-nosnippet>297</a>        }
-<a href=#298 id=298 data-nosnippet>298</a>    }
-<a href=#299 id=299 data-nosnippet>299</a>}
+<a href=#265 id=265 data-nosnippet>265</a>        mode: <span class="prelude-val">None</span>,
+<a href=#266 id=266 data-nosnippet>266</a>    })
+<a href=#267 id=267 data-nosnippet>267</a>}
+<a href=#268 id=268 data-nosnippet>268</a>
+<a href=#269 id=269 data-nosnippet>269</a><span class="doccomment">/// Checks in until `stop` resolves, sleeping between rounds. `now` gives
+<a href=#270 id=270 data-nosnippet>270</a>/// trusted time.
+<a href=#271 id=271 data-nosnippet>271</a></span><span class="kw">pub async fn </span>run(
+<a href=#272 id=272 data-nosnippet>272</a>    <span class="kw-2">mut </span>ctx: CheckInContext,
+<a href=#273 id=273 data-nosnippet>273</a>    now: <span class="kw">impl </span>Fn() -&gt; Timestamp,
+<a href=#274 id=274 data-nosnippet>274</a>    stop: <span class="kw">impl </span>std::future::Future&lt;Output = ()&gt;,
+<a href=#275 id=275 data-nosnippet>275</a>) -&gt; Round {
+<a href=#276 id=276 data-nosnippet>276</a>    <span class="macro">tokio::pin!</span>(stop);
+<a href=#277 id=277 data-nosnippet>277</a>    <span class="kw">let </span><span class="kw-2">mut </span>interval = checkin::DEFAULT_INTERVAL;
+<a href=#278 id=278 data-nosnippet>278</a>    <span class="kw">let </span><span class="kw-2">mut </span>failures = <span class="number">0u32</span>;
+<a href=#279 id=279 data-nosnippet>279</a>    <span class="kw">loop </span>{
+<a href=#280 id=280 data-nosnippet>280</a>        <span class="kw">let </span>round = ctx.round(now()).<span class="kw">await</span>;
+<a href=#281 id=281 data-nosnippet>281</a>        <span class="kw">let </span>wait = <span class="kw">match </span><span class="kw-2">&amp;</span>round {
+<a href=#282 id=282 data-nosnippet>282</a>            Round::Ok { interval: i, .. } =&gt; {
+<a href=#283 id=283 data-nosnippet>283</a>                failures = <span class="number">0</span>;
+<a href=#284 id=284 data-nosnippet>284</a>                interval = <span class="kw-2">*</span>i;
+<a href=#285 id=285 data-nosnippet>285</a>                checkin::jittered(interval, checkin::random_unit())
+<a href=#286 id=286 data-nosnippet>286</a>            }
+<a href=#287 id=287 data-nosnippet>287</a>            Round::Retry { reason, after } =&gt; {
+<a href=#288 id=288 data-nosnippet>288</a>                <span class="macro">tracing::warn!</span>(reason, failures, <span class="string">"check-in failed"</span>);
+<a href=#289 id=289 data-nosnippet>289</a>                <span class="kw">let </span>backoff = checkin::backoff(failures, interval, checkin::random_unit());
+<a href=#290 id=290 data-nosnippet>290</a>                failures = failures.saturating_add(<span class="number">1</span>);
+<a href=#291 id=291 data-nosnippet>291</a>                after.map_or(backoff, |a| a.max(backoff).min(interval.saturating_mul(<span class="number">4</span>)))
+<a href=#292 id=292 data-nosnippet>292</a>            }
+<a href=#293 id=293 data-nosnippet>293</a>            Round::Rejected =&gt; <span class="kw">return </span>round,
+<a href=#294 id=294 data-nosnippet>294</a>        };
+<a href=#295 id=295 data-nosnippet>295</a>        <span class="macro">tokio::select!</span> {
+<a href=#296 id=296 data-nosnippet>296</a>            () = tokio::time::sleep(wait) =&gt; {}
+<a href=#297 id=297 data-nosnippet>297</a>            () = <span class="kw-2">&amp;mut </span>stop =&gt; <span class="kw">return </span>round,
+<a href=#298 id=298 data-nosnippet>298</a>        }
+<a href=#299 id=299 data-nosnippet>299</a>    }
+<a href=#300 id=300 data-nosnippet>300</a>}
 </code></pre></div></section></main></body></html>
