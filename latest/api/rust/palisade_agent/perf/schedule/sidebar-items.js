@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["LOW_BATTERY_PCT","SYSTEM_BUSY_PCT","SYSTEM_BUSY_SECS"],"enum":["Decision","PauseReason"],"fn":["decide"],"struct":["Signals"]};

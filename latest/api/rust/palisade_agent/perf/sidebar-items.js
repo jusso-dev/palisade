@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["OnBattery"],"mod":["exclusions","governor","schedule","throttle"],"struct":["BudgetError","Budgets"]};

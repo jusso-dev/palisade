@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["CPU_WINDOW","SAMPLE_INTERVAL"],"fn":["health_of"],"struct":["Governor","NoProbe","ResourceGovernor","Sample"],"trait":["Probe"]};
