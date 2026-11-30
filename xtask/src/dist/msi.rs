@@ -603,11 +603,12 @@ mod tests {
     #[test]
     fn the_watchdog_is_registered_only_when_it_is_shipped() {
         let wxs = source(SOURCES[0]);
-        let guarded = wxs
+        let guarded: String = wxs
             .split(r#"<?if $(var.Watchdog) = "yes" ?>"#)
-            .nth(1)
-            .and_then(|rest| rest.split("<?endif?>").next())
-            .unwrap();
+            .skip(1)
+            .filter_map(|rest| rest.split("<?endif?>").next())
+            .collect();
+        assert!(!guarded.is_empty());
         // Everything about the watchdog is inside the guard.
         assert_eq!(
             wxs.matches(WATCHDOG_SERVICE_NAME).count(),
