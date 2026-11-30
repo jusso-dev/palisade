@@ -43,7 +43,7 @@ use std::time::Duration;
 
 use axum::Router;
 use axum::body::Bytes;
-use axum::extract::{Extension, State};
+use axum::extract::{Extension, RawQuery, State};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -112,6 +112,7 @@ pub struct EnrolService {
     events: std::sync::OnceLock<Arc<dyn EventStore>>,
     inventory: std::sync::OnceLock<Arc<dyn DeviceInventoryStore>>,
     unlock: std::sync::OnceLock<Arc<crate::unlock::UnlockService>>,
+    updates: std::sync::OnceLock<Arc<crate::update::MemoryUpdateStore>>,
 }
 
 impl std::fmt::Debug for EnrolService {
@@ -147,6 +148,7 @@ impl EnrolService {
             events: std::sync::OnceLock::new(),
             inventory: std::sync::OnceLock::new(),
             unlock: std::sync::OnceLock::new(),
+            updates: std::sync::OnceLock::new(),
         })
     }
 
@@ -170,6 +172,13 @@ impl EnrolService {
         self.unlock.set(unlock).is_ok()
     }
 
+    /// Attaches the signed agent update store (#66) so check-ins exchange
+    /// update offers/reports and `/v1/update/{root,manifest,package}` serve
+    /// verified artefacts to authenticated devices.
+    pub fn set_updates(&self, updates: Arc<crate::update::MemoryUpdateStore>) -> bool {
+        self.updates.set(updates).is_ok()
+    }
+
     pub(super) fn inventory_store(&self) -> Option<&Arc<dyn DeviceInventoryStore>> {
         self.inventory.get()
     }
@@ -181,14 +190,23 @@ impl EnrolService {
             .with_state(Arc::clone(self))
     }
 
-    /// The routes for the agent listener: check-in, renewal, policy, trust set
-    /// and the file repository (#64).
+    /// The routes for the agent listener: check-in, renewal, policy, trust set,
+    /// signed update artefacts (#66) and the file repository (#64).
     pub fn agent_routes(self: &Arc<Self>) -> Router {
         Router::new()
             .route(comms::PATH_CHECKIN, post(check_in))
             .route(comms::PATH_RENEW, post(renew))
             .route(comms::PATH_POLICY, get(policy))
             .route(comms::PATH_TRUST, get(trust))
+            .route(palisade_proto::update::PATH_UPDATE_ROOT, get(update_root))
+            .route(
+                palisade_proto::update::PATH_UPDATE_MANIFEST,
+                get(update_manifest),
+            )
+            .route(
+                palisade_proto::update::PATH_UPDATE_PACKAGE,
+                get(update_package),
+            )
             .route(comms::ingest::PATH_EVENTS, post(ingest_events))
             .route(comms::inventory::PATH_INVENTORY, post(inventory::ingest))
             .route(comms::repo::PATH_REPO_HAVE, post(repo::have))
@@ -611,6 +629,40 @@ async fn check_in(
     } else {
         BoundedVec::default()
     };
+    let update_offer = if let Some(updates) = svc.updates.get() {
+        if let Some(ur) = report.update_report.as_ref() {
+            let outcome = updates.record_report(device.tenant, device.device, ur, now);
+            tracing::info!(
+                event = "agent.update_report",
+                device = %device.device.0,
+                version = %ur.version,
+                state = ?ur.state,
+                rollout_halted = outcome.halted_reason.is_some(),
+                "agent update report recorded"
+            );
+        }
+        if let (Some(arch), Ok(running_version)) = (
+            report.arch,
+            report
+                .agent_version
+                .as_str()
+                .parse::<palisade_proto::update::AgentVersion>(),
+        ) {
+            updates.offer_for_device(&crate::update::DeviceOfferContext {
+                tenant: device.tenant,
+                device: device.device,
+                group: Some(device.group),
+                running_version,
+                arch,
+                fleet_size: svc.store.active_device_count(device.tenant),
+                now,
+            })
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     let published = svc.store.published(device.tenant, device.group);
     let commands = svc.repo.take_commands(
         device.tenant,
@@ -630,7 +682,49 @@ async fn check_in(
         // Taken at most `MAX_COMMANDS`, so this cannot fail.
         commands: BoundedVec::new(commands).unwrap_or_default(),
         revoked_unlock_nonces,
+        update_offer,
     })
+}
+
+async fn update_root(
+    State(svc): State<Arc<EnrolService>>,
+    cert: Option<Extension<ClientCert>>,
+) -> Response {
+    if let Err(r) = svc.device(cert.as_ref().map(|e| &e.0)) {
+        return r.into_response();
+    }
+    let Some(store) = svc.updates.get() else {
+        return refuse(StatusCode::NOT_FOUND, ErrorCode::NotFound);
+    };
+    crate::update::routes::serve_root(store)
+}
+
+async fn update_manifest(
+    State(svc): State<Arc<EnrolService>>,
+    cert: Option<Extension<ClientCert>>,
+    RawQuery(query): RawQuery,
+) -> Response {
+    if let Err(r) = svc.device(cert.as_ref().map(|e| &e.0)) {
+        return r.into_response();
+    }
+    let Some(store) = svc.updates.get() else {
+        return refuse(StatusCode::NOT_FOUND, ErrorCode::NotFound);
+    };
+    crate::update::routes::serve_manifest(store, query.as_deref())
+}
+
+async fn update_package(
+    State(svc): State<Arc<EnrolService>>,
+    cert: Option<Extension<ClientCert>>,
+    RawQuery(query): RawQuery,
+) -> Response {
+    if let Err(r) = svc.device(cert.as_ref().map(|e| &e.0)) {
+        return r.into_response();
+    }
+    let Some(store) = svc.updates.get() else {
+        return refuse(StatusCode::NOT_FOUND, ErrorCode::NotFound);
+    };
+    crate::update::routes::serve_package(store, query.as_deref())
 }
 
 async fn policy(

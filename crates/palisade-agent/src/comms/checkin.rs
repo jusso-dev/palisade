@@ -205,6 +205,11 @@ impl CheckInContext {
             identity_room: self.repo.as_ref().map(RepoSync::identity_room),
             detail,
             confirmed_unlock_revocations,
+            // Leave `arch` unset until check-in consumes `update_offer` and sends
+            // `update_report`, so the server does not reserve rollout capacity for
+            // agents that cannot yet act on offers (#66).
+            arch: None,
+            update_report: None,
         })
     }
 

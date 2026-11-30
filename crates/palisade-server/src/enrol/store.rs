@@ -221,6 +221,12 @@ pub trait EnrolStore: Send + Sync + std::fmt::Debug {
 
     /// The policy published for a group, if any.
     fn published(&self, tenant: TenantId, group: Uuid7) -> Option<Published>;
+
+    /// Number of enrolled, non-revoked devices in `tenant` (at least `1`).
+    /// Used to compute percentage-based update rollout concurrency caps (#66).
+    fn active_device_count(&self, _tenant: TenantId) -> usize {
+        1
+    }
 }
 
 #[derive(Debug, Default)]
@@ -372,6 +378,15 @@ impl EnrolStore for MemoryStore {
 
     fn published(&self, tenant: TenantId, group: Uuid7) -> Option<Published> {
         self.lock().policies.get(&(tenant, group)).cloned()
+    }
+
+    fn active_device_count(&self, tenant: TenantId) -> usize {
+        self.lock()
+            .devices
+            .values()
+            .filter(|d| d.tenant == tenant && !d.revoked)
+            .count()
+            .max(1)
     }
 }
 

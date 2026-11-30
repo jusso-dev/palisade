@@ -54,6 +54,16 @@ pub struct DevServer {
     pub unlock: Arc<crate::unlock::UnlockService>,
     /// In-memory admin token store protecting [`Self::unlock_routes`].
     pub unlock_tokens: Arc<crate::token::MemoryTokenStore>,
+    /// Shared grouped applications store (#74, #76, #79).
+    pub applications: Arc<crate::apps::MemoryApplications>,
+    /// Shared recommendation review store (#74, #75, #79).
+    pub review: Arc<crate::recommend::review::store::MemoryReview>,
+    /// Shared application inbox store (#79).
+    pub inbox: Arc<crate::inbox::store::MemoryInbox>,
+    /// Shared rule hit-report store for analytics hygiene (#76).
+    pub hits: Arc<crate::analytics::routes::MemoryHitStore>,
+    /// Shared signed agent update release & rollout store (#66).
+    pub updates: Arc<crate::update::MemoryUpdateStore>,
     /// The authority, to sign policy bundles.
     pub authority: Arc<Authority>,
     /// The clock the service runs on.
@@ -256,6 +266,12 @@ impl DevServer {
         let inventory = Arc::new(MemoryDeviceInventory::default());
         service.set_inventory(inventory.clone());
         service.set_unlock(Arc::clone(&unlock));
+        let applications = Arc::new(crate::apps::MemoryApplications::default());
+        let review = Arc::new(crate::recommend::review::store::MemoryReview::default());
+        let inbox = Arc::new(crate::inbox::store::MemoryInbox::default());
+        let hits = Arc::new(crate::analytics::routes::MemoryHitStore::default());
+        let updates = Arc::new(crate::update::MemoryUpdateStore::default());
+        service.set_updates(Arc::clone(&updates));
         Ok(Self {
             service,
             store,
@@ -265,6 +281,11 @@ impl DevServer {
             inventory,
             unlock,
             unlock_tokens,
+            applications,
+            review,
+            inbox,
+            hits,
+            updates,
             authority,
             clock,
             code,
@@ -359,9 +380,63 @@ impl DevServer {
             store: Arc::clone(&self.store),
             events: Arc::clone(&self.events),
             repo: Arc::clone(&self.repo),
-            applications: Arc::new(crate::apps::MemoryApplications::default()),
-            review: Arc::new(crate::recommend::review::store::MemoryReview::default()),
-            inbox: Arc::new(crate::inbox::store::MemoryInbox::default()),
+            applications: Arc::clone(&self.applications),
+            review: Arc::clone(&self.review)
+                as Arc<dyn crate::recommend::review::store::ReviewStore>,
+            inbox: Arc::clone(&self.inbox) as Arc<dyn crate::inbox::store::InboxStore>,
+            clock: Arc::clone(&self.clock),
+        }
+        .routes()
+    }
+
+    /// The development recommendation run and review routes (#74, #75),
+    /// sharing [`Self::applications`], [`Self::review`], and [`Self::events`].
+    /// Like [`Self::dev_routes`], they have no authentication.
+    pub fn recommendation_routes(&self) -> axum::Router {
+        let Some(tenant) = dev_tenant() else {
+            return axum::Router::new();
+        };
+        crate::recommend::routes::DevRecommendations {
+            tenant,
+            store: Arc::clone(&self.review)
+                as Arc<dyn crate::recommend::review::store::ReviewStore>,
+            applications: Arc::clone(&self.applications),
+            events: Arc::clone(&self.events),
+            clock: Arc::clone(&self.clock),
+        }
+        .routes()
+    }
+
+    /// The development staged update rollout and history routes (#66), backed
+    /// by the same [`Self::updates`] store wired into [`Self::service`].
+    /// Like [`Self::dev_routes`], they have no authentication.
+    pub fn update_routes(&self) -> axum::Router {
+        let Some(tenant) = dev_tenant() else {
+            return axum::Router::new();
+        };
+        crate::update::routes::DevUpdateRoutes {
+            tenant,
+            store: Arc::clone(&self.updates),
+            clock: Arc::clone(&self.clock),
+        }
+        .routes()
+    }
+
+    /// The development analytics routes (#76) for prevalence, propagation,
+    /// software metering (JSON/CSV), hit-report ingestion, and rule hygiene.
+    /// Like [`Self::dev_routes`], they have no authentication.
+    pub fn analytics_routes(&self) -> axum::Router {
+        let (Some(tenant), Ok(group)) = (dev_tenant(), DEV_GROUP.parse::<Uuid7>()) else {
+            return axum::Router::new();
+        };
+        crate::analytics::routes::DevAnalytics {
+            tenant,
+            group,
+            store: Arc::clone(&self.store),
+            events: Arc::clone(&self.events),
+            repo: Arc::clone(&self.repo),
+            applications: Arc::clone(&self.applications),
+            hits: Arc::clone(&self.hits),
             clock: Arc::clone(&self.clock),
         }
         .routes()

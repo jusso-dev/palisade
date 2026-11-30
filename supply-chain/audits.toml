@@ -1,4 +1,8 @@
 
 # cargo-vet audits file
 
-[audits]
+[[audits.sha2]]
+who = "Palisade maintainers"
+criteria = "safe-to-deploy"
+delta = "0.11.2 -> 0.11.3"
+notes = "Reviewed full diff of sha2 0.11.2 -> 0.11.3 (replacing yanked 0.11.2): big-endian aarch64_sha2/aarch64_sha3 load_block cfg guards, aarch64-sha2 compress signature typo fix, and riscv32 asm inout constraint fix; no new dependencies."

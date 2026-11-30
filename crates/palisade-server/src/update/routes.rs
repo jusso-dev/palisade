@@ -1,11 +1,10 @@
 //! HTTP routes for serving signed agent update artefacts (`/v1/update/*`)
 //! and managing staged rollouts (`/dev/v1/updates/*`) (#66).
 //!
-//! Note: mounting [`UpdateAgentRoutes`] and [`DevUpdateRoutes`] into the
-//! top-level `EnrolService` / `DevServer` router (and wiring check-in
-//! `UpdateOffer` / `UpdateReport` exchange) is completed in the follow-up
-//! server integration pass so these routes can be tested and landed
-//! independently.
+//! [`crate::enrol::EnrolService::agent_routes`] mounts the `/v1/update/*`
+//! handlers behind mTLS device authentication once [`crate::enrol::EnrolService::set_updates`]
+//! is configured, and [`crate::enrol::dev::DevServer::update_routes`] mounts
+//! [`DevUpdateRoutes`] on the development admin listener.
 
 #![forbid(unsafe_code)]
 
@@ -170,8 +169,9 @@ fn select_release(
     }
 }
 
-async fn get_root(State(s): State<UpdateAgentRoutes>) -> Response {
-    let Some(bytes) = s.store.root_bytes() else {
+/// Serves the published update-root JSON bytes from `store`.
+pub(crate) fn serve_root(store: &MemoryUpdateStore) -> Response {
+    let Some(bytes) = store.root_bytes() else {
         return problem(StatusCode::NOT_FOUND, "no update root published");
     };
     (
@@ -185,12 +185,14 @@ async fn get_root(State(s): State<UpdateAgentRoutes>) -> Response {
         .into_response()
 }
 
-async fn get_manifest(State(s): State<UpdateAgentRoutes>, RawQuery(query): RawQuery) -> Response {
-    let params = match parse_query(query.as_deref()) {
+/// Serves a signed manifest matching the optional `version` and `arch` query
+/// parameters from `store`.
+pub(crate) fn serve_manifest(store: &MemoryUpdateStore, query: Option<&str>) -> Response {
+    let params = match parse_query(query) {
         Ok(p) => p,
         Err(msg) => return problem(StatusCode::BAD_REQUEST, msg),
     };
-    let rel = match select_release(&s.store, &params) {
+    let rel = match select_release(store, &params) {
         Ok(r) => r,
         Err((status, msg)) => return problem(status, msg),
     };
@@ -205,8 +207,10 @@ async fn get_manifest(State(s): State<UpdateAgentRoutes>, RawQuery(query): RawQu
         .into_response()
 }
 
-async fn get_package(State(s): State<UpdateAgentRoutes>, RawQuery(query): RawQuery) -> Response {
-    let params = match parse_query(query.as_deref()) {
+/// Serves a resumable package chunk (`?offset=N`) matching the optional
+/// `version` and `arch` query parameters from `store`.
+pub(crate) fn serve_package(store: &MemoryUpdateStore, query: Option<&str>) -> Response {
+    let params = match parse_query(query) {
         Ok(p) => p,
         Err(msg) => return problem(StatusCode::BAD_REQUEST, msg),
     };
@@ -220,7 +224,7 @@ async fn get_package(State(s): State<UpdateAgentRoutes>, RawQuery(query): RawQue
             Err(_) => return problem(StatusCode::BAD_REQUEST, "invalid package offset"),
         },
     };
-    let rel = match select_release(&s.store, &params) {
+    let rel = match select_release(store, &params) {
         Ok(r) => r,
         Err((status, msg)) => return problem(status, msg),
     };
@@ -250,6 +254,18 @@ async fn get_package(State(s): State<UpdateAgentRoutes>, RawQuery(query): RawQue
         chunk,
     )
         .into_response()
+}
+
+async fn get_root(State(s): State<UpdateAgentRoutes>) -> Response {
+    serve_root(&s.store)
+}
+
+async fn get_manifest(State(s): State<UpdateAgentRoutes>, RawQuery(query): RawQuery) -> Response {
+    serve_manifest(&s.store, query.as_deref())
+}
+
+async fn get_package(State(s): State<UpdateAgentRoutes>, RawQuery(query): RawQuery) -> Response {
+    serve_package(&s.store, query.as_deref())
 }
 
 #[derive(Debug, Deserialize)]

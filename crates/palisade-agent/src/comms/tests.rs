@@ -341,6 +341,7 @@ impl Server {
                     next_checkin_s: 10,
                     commands: BoundedVec::new(commands).unwrap(),
                     revoked_unlock_nonces: BoundedVec::default(),
+                    update_offer: None,
                 };
                 (200, "application/json", serde_json::to_vec(&reply).unwrap())
             }
