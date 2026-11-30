@@ -1,0 +1,871 @@
+//! Inbound syslog listeners over UDP, TCP, and TLS (RFC 5425) (#207).
+//!
+//! Accepts RFC 5424 and RFC 3164 messages carrying CEF, LEEF, or `key=value`
+//! network logs, enforces a CIDR source allowlist and per-source token-bucket
+//! rate limiter, frames TCP/TLS streams using either RFC 6587 octet-counting
+//! (`<len> <payload>`) or newline framing with strict size bounds and idle
+//! timeouts, normalises messages into canonical hash-chained
+//! `network.host.decision` (`SourceKind::ThirdParty`) events, and persists
+//! them into [`EventStore`].
+
+#![forbid(unsafe_code)]
+
+use std::net::IpAddr;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
+
+use palisade_proto::events::{
+    BoundedVec, Host, HostId, Labels, Sha256Hex, TenantId, Timestamp, Uuid7,
+};
+use palisade_proto::mapping::Envelope;
+use palisade_proto::pki::Clock;
+use palisade_proto::syslog::{
+    CidrAllowlist, MAX_SYSLOG_BYTES, SourceRateLimiter, normalize_network_event, parse_syslog,
+};
+use sha2::{Digest as _, Sha256};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt as _, AsyncReadExt as _, BufReader};
+use tokio::net::{TcpListener, UdpSocket};
+use tokio::sync::{Semaphore, watch};
+use tokio::task::JoinHandle;
+use tokio_rustls::TlsAcceptor;
+
+use crate::enrol::EventStore;
+
+/// Default maximum concurrent TCP/TLS syslog connections.
+pub const DEFAULT_MAX_CONNECTIONS: usize = 128;
+/// Default per-read idle timeout for TCP/TLS syslog connections.
+pub const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+/// Maximum length of the RFC 6587 octet-count decimal prefix (`16384` is 5 digits).
+const MAX_OCTET_DIGITS: usize = 6;
+
+/// Configuration for [`SyslogIngestor`] and its UDP/TCP/TLS listeners.
+#[derive(Clone, Debug)]
+pub struct SyslogListenerConfig {
+    /// Tenant under which normalised third-party events are stored.
+    pub tenant: TenantId,
+    /// Collector host identifier stamped onto normalised events.
+    pub collector_host_id: HostId,
+    /// Allowed sender CIDRs (fail-closed when empty).
+    pub allowlist: CidrAllowlist,
+    /// Sustained messages per second admitted per source IP (1-second burst).
+    pub rate_limit_per_sec: u32,
+    /// Maximum accepted message size in bytes (clamped to [`MAX_SYSLOG_BYTES`]).
+    pub max_message_bytes: usize,
+    /// Maximum concurrent TCP/TLS client connections.
+    pub max_connections: usize,
+    /// Idle read timeout per TCP/TLS client connection.
+    pub idle_timeout: Duration,
+}
+
+impl SyslogListenerConfig {
+    /// Creates a configuration with safe defaults and the given CIDR allowlist.
+    #[must_use]
+    pub fn new(tenant: TenantId, collector_host_id: HostId, allowlist: CidrAllowlist) -> Self {
+        Self {
+            tenant,
+            collector_host_id,
+            allowlist,
+            rate_limit_per_sec: 100,
+            max_message_bytes: MAX_SYSLOG_BYTES,
+            max_connections: DEFAULT_MAX_CONNECTIONS,
+            idle_timeout: DEFAULT_IDLE_TIMEOUT,
+        }
+    }
+
+    fn effective_max_bytes(&self) -> usize {
+        self.max_message_bytes.clamp(1, MAX_SYSLOG_BYTES)
+    }
+}
+
+/// Snapshot of [`SyslogIngestor`] counters.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SyslogStatsSnapshot {
+    /// Total frames received (including dropped ones).
+    pub received: u64,
+    /// Events newly stored in [`EventStore`].
+    pub stored: u64,
+    /// Duplicate events reported by [`EventStore`].
+    pub duplicates: u64,
+    /// Frames dropped by the CIDR source allowlist.
+    pub dropped_allowlist: u64,
+    /// Frames dropped by the per-source rate limiter.
+    pub dropped_rate_limit: u64,
+    /// Frames dropped for exceeding the maximum byte length.
+    pub dropped_oversized: u64,
+    /// Frames dropped due to malformed syslog/CEF/LEEF syntax.
+    pub dropped_parse: u64,
+    /// Parsed frames dropped because they carried insufficient network fields.
+    pub dropped_normalize: u64,
+    /// Events dropped because [`EventStore::store`] returned an error.
+    pub dropped_store_error: u64,
+    /// Currently open TCP/TLS client connections.
+    pub active_connections: usize,
+}
+
+/// Atomic counters for an inbound syslog ingestor.
+#[derive(Debug, Default)]
+pub struct SyslogStats {
+    received: AtomicU64,
+    stored: AtomicU64,
+    duplicates: AtomicU64,
+    dropped_allowlist: AtomicU64,
+    dropped_rate_limit: AtomicU64,
+    dropped_oversized: AtomicU64,
+    dropped_parse: AtomicU64,
+    dropped_normalize: AtomicU64,
+    dropped_store_error: AtomicU64,
+    active_connections: AtomicUsize,
+}
+
+impl SyslogStats {
+    /// Takes a consistent-enough point-in-time snapshot of every counter.
+    #[must_use]
+    pub fn snapshot(&self) -> SyslogStatsSnapshot {
+        SyslogStatsSnapshot {
+            received: self.received.load(Ordering::Relaxed),
+            stored: self.stored.load(Ordering::Relaxed),
+            duplicates: self.duplicates.load(Ordering::Relaxed),
+            dropped_allowlist: self.dropped_allowlist.load(Ordering::Relaxed),
+            dropped_rate_limit: self.dropped_rate_limit.load(Ordering::Relaxed),
+            dropped_oversized: self.dropped_oversized.load(Ordering::Relaxed),
+            dropped_parse: self.dropped_parse.load(Ordering::Relaxed),
+            dropped_normalize: self.dropped_normalize.load(Ordering::Relaxed),
+            dropped_store_error: self.dropped_store_error.load(Ordering::Relaxed),
+            active_connections: self.active_connections.load(Ordering::Relaxed),
+        }
+    }
+}
+
+/// Outcome of processing one inbound syslog frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IngestOutcome {
+    /// Normalised and newly persisted.
+    Stored,
+    /// Normalised but already present in the store.
+    Duplicate,
+    /// Rejected because the peer IP is not in the allowlist.
+    DroppedAllowlist,
+    /// Rejected because the peer exceeded its rate limit.
+    DroppedRateLimit,
+    /// Rejected because the frame was empty or oversized.
+    DroppedOversized,
+    /// Rejected because syslog parsing failed.
+    DroppedParse,
+    /// Rejected because network event normalisation failed.
+    DroppedNormalize,
+    /// Rejected because event storage failed.
+    DroppedStoreError,
+}
+
+#[derive(Default)]
+struct ChainHead {
+    head: Option<(u64, [u8; 32])>,
+}
+
+/// Shared inbound syslog pipeline used by UDP, TCP, and TLS listeners (#207).
+pub struct SyslogIngestor {
+    config: SyslogListenerConfig,
+    store: Arc<dyn EventStore>,
+    clock: Arc<dyn Clock + Send + Sync>,
+    limiter: Mutex<SourceRateLimiter>,
+    chain: Mutex<ChainHead>,
+    conn_limit: Arc<Semaphore>,
+    stats: SyslogStats,
+}
+
+impl std::fmt::Debug for SyslogIngestor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SyslogIngestor")
+            .field("tenant", &self.config.tenant)
+            .field("collector_host_id", &self.config.collector_host_id)
+            .field("stats", &self.stats.snapshot())
+            .finish_non_exhaustive()
+    }
+}
+
+impl SyslogIngestor {
+    /// Builds a new ingestor backed by `store` and `clock`.
+    #[must_use]
+    pub fn new(
+        config: SyslogListenerConfig,
+        store: Arc<dyn EventStore>,
+        clock: Arc<dyn Clock + Send + Sync>,
+    ) -> Self {
+        let limiter = SourceRateLimiter::new(config.rate_limit_per_sec);
+        let max_conns = config.max_connections.max(1);
+        Self {
+            config,
+            store,
+            clock,
+            limiter: Mutex::new(limiter),
+            chain: Mutex::new(ChainHead::default()),
+            conn_limit: Arc::new(Semaphore::new(max_conns)),
+            stats: SyslogStats::default(),
+        }
+    }
+
+    /// Returns a snapshot of the ingestor's counters.
+    #[must_use]
+    pub fn stats(&self) -> SyslogStatsSnapshot {
+        self.stats.snapshot()
+    }
+
+    /// Checks whether `peer_ip` is permitted by the configured CIDR allowlist.
+    #[must_use]
+    pub fn is_allowed(&self, peer_ip: IpAddr) -> bool {
+        self.config.allowlist.is_allowed(peer_ip)
+    }
+
+    /// Processes a single syslog message frame from `peer_ip`.
+    pub fn ingest_frame(&self, peer_ip: IpAddr, frame: &[u8]) -> IngestOutcome {
+        self.stats.received.fetch_add(1, Ordering::Relaxed);
+        if !self.config.allowlist.is_allowed(peer_ip) {
+            self.stats.dropped_allowlist.fetch_add(1, Ordering::Relaxed);
+            return IngestOutcome::DroppedAllowlist;
+        }
+        let now = self.clock.now();
+        let now_micros = u64::try_from(now.unix_micros()).unwrap_or(0);
+        {
+            let mut limiter = lock_unpoison(&self.limiter);
+            if !limiter.allow(peer_ip, now_micros) {
+                self.stats
+                    .dropped_rate_limit
+                    .fetch_add(1, Ordering::Relaxed);
+                return IngestOutcome::DroppedRateLimit;
+            }
+        }
+        let max_len = self.config.effective_max_bytes();
+        if frame.is_empty() || frame.len() > max_len {
+            self.stats.dropped_oversized.fetch_add(1, Ordering::Relaxed);
+            return IngestOutcome::DroppedOversized;
+        }
+        let Ok(parsed) = parse_syslog(frame, now) else {
+            self.stats.dropped_parse.fetch_add(1, Ordering::Relaxed);
+            return IngestOutcome::DroppedParse;
+        };
+        let Some(event_id) = new_uuid7(now) else {
+            self.stats
+                .dropped_store_error
+                .fetch_add(1, Ordering::Relaxed);
+            return IngestOutcome::DroppedStoreError;
+        };
+
+        // Hold the chain mutex while stamping `(seq, prev_hash)` and storing so
+        // concurrent UDP/TCP/TLS senders always produce a contiguous chain.
+        let mut chain = lock_unpoison(&self.chain);
+        let (seq, prev_hash) = match chain.head {
+            None => (0, None),
+            Some((prev_seq, prev_digest)) => {
+                let Some(next_seq) = prev_seq.checked_add(1) else {
+                    self.stats
+                        .dropped_store_error
+                        .fetch_add(1, Ordering::Relaxed);
+                    return IngestOutcome::DroppedStoreError;
+                };
+                (next_seq, Some(Sha256Hex::from_bytes(prev_digest)))
+            }
+        };
+        let envelope = Envelope {
+            event_id,
+            tenant_id: self.config.tenant,
+            host: Host {
+                id: self.config.collector_host_id,
+                name: None,
+                fqdn: None,
+                domain: None,
+                os: None,
+                os_build: None,
+                arch: None,
+                agent_version: None,
+                ips: BoundedVec::default(),
+                groups: BoundedVec::default(),
+            },
+            seq,
+            prev_hash,
+            clock_synced: true,
+            ts_agent_monotonic: None,
+            clock_skew_ms: None,
+            labels: Labels::default(),
+        };
+        let Ok(event) = normalize_network_event(&parsed, &envelope, now) else {
+            self.stats.dropped_normalize.fetch_add(1, Ordering::Relaxed);
+            return IngestOutcome::DroppedNormalize;
+        };
+        let Ok(canonical) = event.to_canonical_json() else {
+            self.stats
+                .dropped_store_error
+                .fetch_add(1, Ordering::Relaxed);
+            return IngestOutcome::DroppedStoreError;
+        };
+        match self
+            .store
+            .store(self.config.tenant, self.config.collector_host_id, &event)
+        {
+            Ok(crate::enrol::events::Stored::New) => {
+                let digest: [u8; 32] = Sha256::digest(canonical.as_bytes()).into();
+                chain.head = Some((seq, digest));
+                self.stats.stored.fetch_add(1, Ordering::Relaxed);
+                IngestOutcome::Stored
+            }
+            Ok(crate::enrol::events::Stored::Duplicate) => {
+                self.stats.duplicates.fetch_add(1, Ordering::Relaxed);
+                IngestOutcome::Duplicate
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "syslog event store failed");
+                self.stats
+                    .dropped_store_error
+                    .fetch_add(1, Ordering::Relaxed);
+                IngestOutcome::DroppedStoreError
+            }
+        }
+    }
+}
+
+/// Errors returned while reading one framed message from a TCP/TLS stream.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FrameError {
+    /// The remote peer closed the stream cleanly at a frame boundary.
+    Eof,
+    /// A single frame exceeded `max_bytes` or declared an invalid octet count.
+    Oversized,
+    /// An I/O error occurred on the underlying stream.
+    Io,
+}
+
+/// Reads one syslog frame from `reader`, supporting both RFC 6587
+/// octet-counting (`<len> <bytes>`) and non-transparent newline framing
+/// (`...\n` / `...\r\n`) within `max_bytes`.
+///
+/// # Errors
+///
+/// [`FrameError::Eof`] on clean end-of-stream, [`FrameError::Oversized`] when a
+/// frame exceeds `max_bytes` (or has an invalid octet-count header), or
+/// [`FrameError::Io`] on underlying read errors.
+pub async fn read_framed_message<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> Result<Vec<u8>, FrameError> {
+    let max_bytes = max_bytes.clamp(1, MAX_SYSLOG_BYTES);
+    loop {
+        let buf = reader.fill_buf().await.map_err(|_| FrameError::Io)?;
+        if buf.is_empty() {
+            return Err(FrameError::Eof);
+        }
+        // Skip empty leading CR/LF bytes between newline-delimited frames.
+        let first = buf[0];
+        if first == b'\r' || first == b'\n' {
+            reader.consume(1);
+            continue;
+        }
+        if first.is_ascii_digit() {
+            return read_octet_counted(reader, max_bytes).await;
+        }
+        return read_newline_delimited(reader, max_bytes).await;
+    }
+}
+
+async fn read_octet_counted<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> Result<Vec<u8>, FrameError> {
+    let mut digits = Vec::with_capacity(MAX_OCTET_DIGITS);
+    loop {
+        let mut byte = [0u8; 1];
+        match reader.read_exact(&mut byte).await {
+            Ok(_) => {}
+            Err(_) => return Err(FrameError::Eof),
+        }
+        let b = byte[0];
+        if b == b' ' {
+            break;
+        }
+        if !b.is_ascii_digit() || digits.len() >= MAX_OCTET_DIGITS {
+            return Err(FrameError::Oversized);
+        }
+        digits.push(b);
+    }
+    let Ok(len_str) = std::str::from_utf8(&digits) else {
+        return Err(FrameError::Oversized);
+    };
+    let Ok(len) = len_str.parse::<usize>() else {
+        return Err(FrameError::Oversized);
+    };
+    if len == 0 || len > max_bytes {
+        return Err(FrameError::Oversized);
+    }
+    let mut frame = vec![0u8; len];
+    reader
+        .read_exact(&mut frame)
+        .await
+        .map_err(|_| FrameError::Io)?;
+    Ok(frame)
+}
+
+async fn read_newline_delimited<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> Result<Vec<u8>, FrameError> {
+    let mut out = Vec::new();
+    let mut oversized = false;
+    loop {
+        let buf = reader.fill_buf().await.map_err(|_| FrameError::Io)?;
+        if buf.is_empty() {
+            if oversized {
+                return Err(FrameError::Oversized);
+            }
+            if out.is_empty() {
+                return Err(FrameError::Eof);
+            }
+            break;
+        }
+        if let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+            if !oversized {
+                if out.len().saturating_add(pos) > max_bytes {
+                    oversized = true;
+                } else {
+                    out.extend_from_slice(&buf[..pos]);
+                }
+            }
+            reader.consume(pos + 1);
+            if oversized {
+                return Err(FrameError::Oversized);
+            }
+            break;
+        }
+        let n = buf.len();
+        if !oversized {
+            if out.len().saturating_add(n) > max_bytes {
+                oversized = true;
+                out.clear();
+            } else {
+                out.extend_from_slice(buf);
+            }
+        }
+        reader.consume(n);
+    }
+    while out.last() == Some(&b'\r') {
+        out.pop();
+    }
+    Ok(out)
+}
+
+/// Spawns an async UDP syslog listener until `shutdown` signals `true` or drops.
+pub fn spawn_udp_listener(
+    socket: UdpSocket,
+    ingestor: Arc<SyslogIngestor>,
+    mut shutdown: watch::Receiver<bool>,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        // Allocate one extra byte so datagrams larger than MAX_SYSLOG_BYTES are
+        // detected as oversized instead of silently truncated.
+        let mut buf = vec![0u8; MAX_SYSLOG_BYTES + 1];
+        loop {
+            tokio::select! {
+                changed = shutdown.changed() => {
+                    if changed.is_err() || *shutdown.borrow() {
+                        break;
+                    }
+                }
+                recv = socket.recv_from(&mut buf) => {
+                    match recv {
+                        Ok((n, peer)) => {
+                            let _ = ingestor.ingest_frame(peer.ip(), &buf[..n]);
+                        }
+                        Err(err) => {
+                            tracing::warn!(error = %err, "udp syslog recv_from failed");
+                        }
+                    }
+                }
+            }
+        }
+    })
+}
+
+/// Spawns an async TCP syslog listener (RFC 6587 octet-counting & newline
+/// framing) until `shutdown` signals `true` or drops.
+pub fn spawn_tcp_listener(
+    listener: TcpListener,
+    ingestor: Arc<SyslogIngestor>,
+    mut shutdown: watch::Receiver<bool>,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                changed = shutdown.changed() => {
+                    if changed.is_err() || *shutdown.borrow() {
+                        break;
+                    }
+                }
+                accepted = listener.accept() => {
+                    let Ok((stream, peer)) = accepted else {
+                        continue;
+                    };
+                    if !ingestor.is_allowed(peer.ip()) {
+                        ingestor.stats.received.fetch_add(1, Ordering::Relaxed);
+                        ingestor.stats.dropped_allowlist.fetch_add(1, Ordering::Relaxed);
+                        continue;
+                    }
+                    let Ok(permit) = Arc::clone(&ingestor.conn_limit).try_acquire_owned() else {
+                        continue;
+                    };
+                    let ing = Arc::clone(&ingestor);
+                    let conn_shutdown = shutdown.clone();
+                    tokio::spawn(async move {
+                        let _permit = permit;
+                        ing.stats.active_connections.fetch_add(1, Ordering::Relaxed);
+                        serve_stream(BufReader::new(stream), peer.ip(), &ing, conn_shutdown).await;
+                        ing.stats.active_connections.fetch_sub(1, Ordering::Relaxed);
+                    });
+                }
+            }
+        }
+    })
+}
+
+/// Spawns an async TLS syslog listener (RFC 5425, supporting mTLS when the
+/// `TlsAcceptor`'s `ServerConfig` enforces client authentication) until
+/// `shutdown` signals `true` or drops.
+pub fn spawn_tls_listener(
+    listener: TcpListener,
+    acceptor: TlsAcceptor,
+    ingestor: Arc<SyslogIngestor>,
+    mut shutdown: watch::Receiver<bool>,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                changed = shutdown.changed() => {
+                    if changed.is_err() || *shutdown.borrow() {
+                        break;
+                    }
+                }
+                accepted = listener.accept() => {
+                    let Ok((stream, peer)) = accepted else {
+                        continue;
+                    };
+                    if !ingestor.is_allowed(peer.ip()) {
+                        ingestor.stats.received.fetch_add(1, Ordering::Relaxed);
+                        ingestor.stats.dropped_allowlist.fetch_add(1, Ordering::Relaxed);
+                        continue;
+                    }
+                    let Ok(permit) = Arc::clone(&ingestor.conn_limit).try_acquire_owned() else {
+                        continue;
+                    };
+                    let ing = Arc::clone(&ingestor);
+                    let acc = acceptor.clone();
+                    let conn_shutdown = shutdown.clone();
+                    tokio::spawn(async move {
+                        let _permit = permit;
+                        ing.stats.active_connections.fetch_add(1, Ordering::Relaxed);
+                        let handshake = tokio::time::timeout(
+                            ing.config.idle_timeout,
+                            acc.accept(stream),
+                        )
+                        .await;
+                        if let Ok(Ok(tls_stream)) = handshake {
+                            serve_stream(BufReader::new(tls_stream), peer.ip(), &ing, conn_shutdown)
+                                .await;
+                        }
+                        ing.stats.active_connections.fetch_sub(1, Ordering::Relaxed);
+                    });
+                }
+            }
+        }
+    })
+}
+
+async fn serve_stream<R: AsyncBufRead + Unpin>(
+    mut reader: R,
+    peer_ip: IpAddr,
+    ingestor: &SyslogIngestor,
+    mut shutdown: watch::Receiver<bool>,
+) {
+    let max_bytes = ingestor.config.effective_max_bytes();
+    let idle = ingestor.config.idle_timeout;
+    loop {
+        let next = tokio::select! {
+            changed = shutdown.changed() => {
+                if changed.is_err() || *shutdown.borrow() {
+                    break;
+                }
+                continue;
+            }
+            res = tokio::time::timeout(idle, read_framed_message(&mut reader, max_bytes)) => res,
+        };
+        match next {
+            Ok(Ok(frame)) => {
+                let _ = ingestor.ingest_frame(peer_ip, &frame);
+            }
+            Ok(Err(FrameError::Oversized)) => {
+                ingestor.stats.received.fetch_add(1, Ordering::Relaxed);
+                ingestor
+                    .stats
+                    .dropped_oversized
+                    .fetch_add(1, Ordering::Relaxed);
+                break;
+            }
+            Ok(Err(FrameError::Eof | FrameError::Io)) | Err(_) => break,
+        }
+    }
+}
+
+fn lock_unpoison<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn new_uuid7(now: Timestamp) -> Option<Uuid7> {
+    let mut bytes = [0u8; 16];
+    crate::tls::fill_random(&mut bytes).ok()?;
+    let ms = u64::try_from(now.unix_micros().div_euclid(1_000))
+        .ok()?
+        .to_be_bytes();
+    bytes[..6].copy_from_slice(&ms[2..]);
+    bytes[6] = 0x70 | (bytes[6] & 0x0f);
+    bytes[8] = 0x80 | (bytes[8] & 0x3f);
+    Uuid7::from_bytes(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use palisade_proto::events::{EventType, SourceKind};
+    use palisade_proto::pki::FixedClock;
+    use tokio::io::AsyncWriteExt as _;
+    use tokio::net::TcpStream;
+
+    use super::*;
+    use crate::enrol::MemoryEvents;
+
+    fn uuid(n: u8) -> Uuid7 {
+        let mut b = [0u8; 16];
+        b[15] = n;
+        b[6] = 0x70;
+        b[8] = 0x80;
+        Uuid7::from_bytes(b).unwrap()
+    }
+
+    fn ts() -> Timestamp {
+        Timestamp::parse_utc("2026-11-30T12:00:00Z").unwrap()
+    }
+
+    fn loopback_allowlist() -> CidrAllowlist {
+        CidrAllowlist::from_strs(["127.0.0.0/8", "::1/128"]).unwrap()
+    }
+
+    const SAMPLE_CEF: &str = "<134>1 2026-11-30T12:00:00Z fw-edge-1 edge-fw - - - \
+        CEF:0|EdgeNet|Gateway|1.0|100|Outbound Block|7|\
+        src=10.1.2.3 dst=198.51.100.10 spt=51234 dpt=443 proto=TCP act=deny";
+
+    const SAMPLE_LEEF: &str = "<134>1 2026-11-30T12:00:01Z fw-edge-2 edge-fw - - - \
+        LEEF:1.0|EdgeNet|Gateway|2.0|AllowConn|\
+        src=10.1.2.4\tdst=203.0.113.5\tsrcPort=55000\tdstPort=80\tproto=TCP\taction=allow";
+
+    #[tokio::test]
+    async fn udp_listener_ingests_cef_and_leef_and_maintains_hash_chain() {
+        let events = Arc::new(MemoryEvents::default());
+        let cfg =
+            SyslogListenerConfig::new(TenantId(uuid(1)), HostId(uuid(2)), loopback_allowlist());
+        let ingestor = Arc::new(SyslogIngestor::new(
+            cfg,
+            Arc::clone(&events) as Arc<dyn EventStore>,
+            Arc::new(FixedClock(ts())),
+        ));
+
+        let server_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = server_sock.local_addr().unwrap();
+        let (tx, rx) = watch::channel(false);
+        let handle = spawn_udp_listener(server_sock, Arc::clone(&ingestor), rx);
+
+        let sender = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        sender.send_to(SAMPLE_CEF.as_bytes(), addr).await.unwrap();
+        sender.send_to(SAMPLE_LEEF.as_bytes(), addr).await.unwrap();
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while ingestor.stats().stored < 2 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        let _ = tx.send(true);
+        handle.await.unwrap();
+
+        let stored = events.events();
+        assert_eq!(stored.len(), 2);
+        assert_eq!(stored[0].event_type, EventType::NetworkHostDecision);
+        assert_eq!(
+            stored[0].source.as_ref().map(|s| s.kind),
+            Some(SourceKind::ThirdParty)
+        );
+        assert_eq!(stored[0].seq, 0);
+        assert!(stored[0].prev_hash.is_none());
+        assert_eq!(stored[1].seq, 1);
+        let expected_prev: [u8; 32] =
+            Sha256::digest(stored[0].to_canonical_json().unwrap().as_bytes()).into();
+        assert_eq!(
+            stored[1].prev_hash,
+            Some(Sha256Hex::from_bytes(expected_prev))
+        );
+    }
+
+    #[tokio::test]
+    async fn tcp_listener_handles_octet_counted_and_newline_frames() {
+        let events = Arc::new(MemoryEvents::default());
+        let cfg =
+            SyslogListenerConfig::new(TenantId(uuid(1)), HostId(uuid(2)), loopback_allowlist());
+        let ingestor = Arc::new(SyslogIngestor::new(
+            cfg,
+            Arc::clone(&events) as Arc<dyn EventStore>,
+            Arc::new(FixedClock(ts())),
+        ));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = watch::channel(false);
+        let handle = spawn_tcp_listener(listener, Arc::clone(&ingestor), rx);
+
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        // Frame 1: RFC 6587 octet-counted.
+        let octet = format!("{} {}", SAMPLE_CEF.len(), SAMPLE_CEF);
+        client.write_all(octet.as_bytes()).await.unwrap();
+        // Frame 2: newline-delimited.
+        client
+            .write_all(format!("{SAMPLE_LEEF}\r\n").as_bytes())
+            .await
+            .unwrap();
+        client.flush().await.unwrap();
+        drop(client);
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while ingestor.stats().stored < 2 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        let _ = tx.send(true);
+        handle.await.unwrap();
+        assert_eq!(events.events().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn allowlist_and_rate_limit_drop_disallowed_or_excess_frames() {
+        let events = Arc::new(MemoryEvents::default());
+        let allow = CidrAllowlist::from_strs(["10.0.0.0/8"]).unwrap();
+        let mut cfg = SyslogListenerConfig::new(TenantId(uuid(1)), HostId(uuid(2)), allow);
+        cfg.rate_limit_per_sec = 1;
+        let ingestor = SyslogIngestor::new(
+            cfg,
+            Arc::clone(&events) as Arc<dyn EventStore>,
+            Arc::new(FixedClock(ts())),
+        );
+
+        let denied_ip: IpAddr = "192.0.2.5".parse().unwrap();
+        assert_eq!(
+            ingestor.ingest_frame(denied_ip, SAMPLE_CEF.as_bytes()),
+            IngestOutcome::DroppedAllowlist
+        );
+        let allowed_ip: IpAddr = "10.2.3.4".parse().unwrap();
+        assert_eq!(
+            ingestor.ingest_frame(allowed_ip, SAMPLE_CEF.as_bytes()),
+            IngestOutcome::Stored
+        );
+        assert_eq!(
+            ingestor.ingest_frame(allowed_ip, SAMPLE_CEF.as_bytes()),
+            IngestOutcome::DroppedRateLimit
+        );
+        let stats = ingestor.stats();
+        assert_eq!(stats.stored, 1);
+        assert_eq!(stats.dropped_allowlist, 1);
+        assert_eq!(stats.dropped_rate_limit, 1);
+    }
+
+    #[tokio::test]
+    async fn tls_listener_accepts_rfc5425_octet_counted_syslog_over_tls() {
+        use std::sync::Arc as StdArc;
+
+        use palisade_proto::events::DnsName;
+        use rustls::pki_types::{CertificateDer, ServerName};
+        use rustls::{ClientConfig, RootCertStore};
+        use tokio_rustls::TlsConnector;
+
+        use crate::config::{CryptoProfile, TlsSettings, TlsVersion};
+        use crate::enrol::dev::DevServer;
+        use crate::tls::{Identity, provider, server_config};
+
+        let dir = std::env::temp_dir().join(format!("palisade-syslog-tls-{}", uuid(77)));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let dev = DevServer::create(
+            &dir,
+            &[DnsName::normalise("localhost").unwrap()],
+            crate::enrol::EnrolSettings::default(),
+        )
+        .unwrap();
+
+        let tls_settings = TlsSettings {
+            cert_file: dev.cert_file.clone(),
+            key_file: dev.key_file.clone(),
+            min_version: TlsVersion::Tls13,
+            profile: CryptoProfile::Default,
+        };
+        let id = Identity::load(&tls_settings).unwrap();
+        let srv_cfg = server_config(&tls_settings, &id, None, &[]).unwrap();
+        let acceptor = TlsAcceptor::from(srv_cfg);
+
+        // Client trusts the dev root CA.
+        let root_pem = std::fs::read(&dev.root_file).unwrap();
+        let mut roots = RootCertStore::empty();
+        for cert in rustls::pki_types::pem::PemObject::pem_slice_iter(&root_pem) {
+            let c: CertificateDer<'static> = cert.unwrap();
+            roots.add(c).unwrap();
+        }
+        let client_cfg =
+            ClientConfig::builder_with_provider(StdArc::new(provider(CryptoProfile::Default)))
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_root_certificates(roots)
+                .with_no_client_auth();
+        let connector = TlsConnector::from(StdArc::new(client_cfg));
+
+        let events = Arc::new(MemoryEvents::default());
+        let cfg =
+            SyslogListenerConfig::new(TenantId(uuid(1)), HostId(uuid(2)), loopback_allowlist());
+        let ingestor = Arc::new(SyslogIngestor::new(
+            cfg,
+            Arc::clone(&events) as Arc<dyn EventStore>,
+            Arc::new(FixedClock(ts())),
+        ));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = watch::channel(false);
+        let handle = spawn_tls_listener(listener, acceptor, Arc::clone(&ingestor), rx);
+
+        let tcp = TcpStream::connect(addr).await.unwrap();
+        let mut tls = connector
+            .connect(ServerName::try_from("localhost").unwrap(), tcp)
+            .await
+            .unwrap();
+        let framed = format!("{} {}", SAMPLE_CEF.len(), SAMPLE_CEF);
+        tls.write_all(framed.as_bytes()).await.unwrap();
+        tls.flush().await.unwrap();
+        tls.shutdown().await.unwrap();
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while ingestor.stats().stored < 1 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        let _ = tx.send(true);
+        handle.await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(events.events().len(), 1);
+    }
+}
