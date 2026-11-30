@@ -169,6 +169,10 @@ const ADMIN_TOKEN_SEEDS: Seed = Seed {
     test: "secrets",
     name: "write_admin_token_fuzz_seeds",
 };
+const SYSLOG_SEEDS: Seed = Seed {
+    test: "syslog",
+    name: "write_syslog_fuzz_seeds",
+};
 const POLICY_JSON_SEEDS: Seed = Seed {
     test: "fuzz_seeds",
     name: "write_policy_json_fuzz_seeds",
@@ -380,6 +384,11 @@ pub const PROJECTS: &[Project] = &[
                 name: "admin_token_parse",
                 dict: None,
                 seeds: &[ADMIN_TOKEN_SEEDS],
+            },
+            Target {
+                name: "syslog_parse",
+                dict: None,
+                seeds: &[SYSLOG_SEEDS],
             },
         ],
     },

@@ -23,8 +23,10 @@
 
 #![forbid(unsafe_code)]
 
+use std::collections::VecDeque;
+
 use palisade_core::platform::UtcTime;
-use palisade_proto::events::{Event, Process, SourceKind};
+use palisade_proto::events::{Event, EventType, Process, Sha256Hex, SourceKind};
 use palisade_proto::mapping::{Envelope, MapError, MappingSet};
 
 use super::Source;
@@ -33,8 +35,15 @@ use super::correlate::{
 };
 use super::decode::decode;
 use super::inventory::PolicyInventory;
+use super::script_block::{DEFAULT_SCRIPT_WAIT_MICROS, ScriptBlockAssembler};
 use crate::telemetry::output::process_fields;
 use crate::telemetry::tree::ProcessTree;
+
+/// Window within which an OS-native decision matching a Palisade engine
+/// decision `(pid, sha256)` is suppressed as a duplicate (#207): ±2 seconds.
+pub const DUPLICATE_WINDOW_MICROS: i64 = 2_000_000;
+/// Maximum number of recent engine decisions kept for duplicate suppression.
+const MAX_RECENT_ENGINE_DECISIONS: usize = 4096;
 
 /// Supplies the envelope of each new event.
 pub trait EnvelopeSource {
@@ -65,6 +74,22 @@ pub struct IngestStats {
     pub emitted: u64,
     /// Events emitted with signature records missing.
     pub incomplete: u64,
+    /// OS-native decision events suppressed because Palisade's own engine
+    /// already produced a decision for the same launch within 2 s (#207).
+    pub suppressed_duplicates: u64,
+}
+
+#[derive(Clone, Debug)]
+struct EngineDecisionKey {
+    pid: u32,
+    sha256: Sha256Hex,
+    at_utc_micros: i64,
+}
+
+struct PendingEmit {
+    kind: SourceKind,
+    group: Group,
+    script_sha256: Option<Sha256Hex>,
 }
 
 /// The ingest chain.
@@ -73,7 +98,11 @@ pub struct Ingest {
     limiter: RateLimiter,
     code_integrity: Correlator,
     script_hosts: Correlator,
+    script_blocks: ScriptBlockAssembler,
     inventory: PolicyInventory,
+    recent_engine: VecDeque<EngineDecisionKey>,
+    dedup_retain_micros: i64,
+    keep_os_duplicates: bool,
     stats: IngestStats,
 }
 
@@ -116,14 +145,57 @@ impl Ingest {
     /// wait of `wait` microseconds.
     #[must_use]
     pub fn with(mappings: MappingSet, rate: u32, wait: u64) -> Self {
+        let dedup_retain_micros = i64::try_from(wait)
+            .unwrap_or(i64::MAX)
+            .saturating_add(DUPLICATE_WINDOW_MICROS);
         Self {
             mappings,
             limiter: RateLimiter::new(rate),
             code_integrity: Correlator::new(CODE_INTEGRITY, wait),
             script_hosts: Correlator::new(SCRIPT_HOSTS, wait),
+            script_blocks: ScriptBlockAssembler::new(DEFAULT_SCRIPT_WAIT_MICROS),
             inventory: PolicyInventory::default(),
+            recent_engine: VecDeque::new(),
+            dedup_retain_micros,
+            keep_os_duplicates: false,
             stats: IngestStats::default(),
         }
+    }
+
+    /// Configures whether OS-native decisions matching a recent Palisade engine
+    /// decision recorded via [`Self::record_engine_decision`] are kept (`true`)
+    /// or suppressed (`false`, the default; #207).
+    ///
+    /// Note: callers are responsible for forwarding Palisade engine decisions
+    /// into [`Self::record_engine_decision`]; live agent wiring from the
+    /// execution evaluator is tracked separately.
+    pub const fn set_keep_os_duplicates(&mut self, keep: bool) {
+        self.keep_os_duplicates = keep;
+    }
+
+    /// Records a decision produced by Palisade's own engine so matching
+    /// OS-native log decisions arriving within [`DUPLICATE_WINDOW_MICROS`] (2 s)
+    /// can be suppressed (#207).
+    ///
+    /// Entries are retained for the correlation wait plus
+    /// [`DUPLICATE_WINDOW_MICROS`] (capped at `4096`) so OS records buffered in
+    /// the correlator can still match when released.
+    pub fn record_engine_decision(&mut self, pid: u32, sha256: Sha256Hex, at_utc_micros: i64) {
+        while let Some(front) = self.recent_engine.front() {
+            if at_utc_micros.saturating_sub(front.at_utc_micros) > self.dedup_retain_micros {
+                self.recent_engine.pop_front();
+            } else {
+                break;
+            }
+        }
+        if self.recent_engine.len() >= MAX_RECENT_ENGINE_DECISIONS {
+            self.recent_engine.pop_front();
+        }
+        self.recent_engine.push_back(EngineDecisionKey {
+            pid,
+            sha256,
+            at_utc_micros,
+        });
     }
 
     /// What has been counted.
@@ -146,6 +218,12 @@ impl Ingest {
         [self.code_integrity.stats(), self.script_hosts.stats()]
     }
 
+    /// The PowerShell 4104 script-block assembler's counters.
+    #[must_use]
+    pub const fn script_block_stats(&self) -> super::script_block::ScriptBlockStats {
+        self.script_blocks.stats()
+    }
+
     /// Ingests one rendered record from a channel of `source`.
     pub fn push(&mut self, source: Source, xml: &[u8], ctx: &mut Context<'_>) {
         let groups = self.expire(ctx.now);
@@ -162,17 +240,53 @@ impl Ingest {
             return;
         }
         self.inventory.observe(&decoded.record);
-        let groups = match source {
-            Source::CodeIntegrity => self.code_integrity.push(decoded.record, ctx.now),
-            Source::RuleCollection => self.script_hosts.push(decoded.record, ctx.now),
-            Source::PowerShell => vec![Group {
-                record: decoded.record,
-                signatures: Vec::new(),
-                incomplete: false,
+        let kind = source_kind(source);
+        let items: Vec<PendingEmit> = match source {
+            Source::CodeIntegrity => self
+                .code_integrity
+                .push(decoded.record, ctx.now)
+                .into_iter()
+                .map(|group| PendingEmit {
+                    kind,
+                    group,
+                    script_sha256: None,
+                })
+                .collect(),
+            Source::RuleCollection => self
+                .script_hosts
+                .push(decoded.record, ctx.now)
+                .into_iter()
+                .map(|group| PendingEmit {
+                    kind,
+                    group,
+                    script_sha256: None,
+                })
+                .collect(),
+            Source::PowerShell => self
+                .script_blocks
+                .push(decoded.record, ctx.now)
+                .into_iter()
+                .map(|blk| PendingEmit {
+                    kind,
+                    group: Group {
+                        record: blk.record,
+                        signatures: Vec::new(),
+                        incomplete: blk.incomplete,
+                    },
+                    script_sha256: blk.content_sha256,
+                })
+                .collect(),
+            Source::Security => vec![PendingEmit {
+                kind,
+                group: Group {
+                    record: decoded.record,
+                    signatures: Vec::new(),
+                    incomplete: false,
+                },
+                script_sha256: None,
             }],
         };
-        let kind = source_kind(source);
-        self.emit_all(groups.into_iter().map(|g| (kind, g)).collect(), ctx);
+        self.emit_all(items, ctx);
     }
 
     /// Releases groups whose correlation wait has ended.
@@ -183,49 +297,123 @@ impl Ingest {
 
     /// Releases every waiting group (on shutdown).
     pub fn flush(&mut self, ctx: &mut Context<'_>) {
-        let mut groups: Vec<_> = self
+        let mut items: Vec<PendingEmit> = self
             .code_integrity
             .flush()
             .into_iter()
-            .map(|g| (SourceKind::OsCodeIntegrity, g))
+            .map(|group| PendingEmit {
+                kind: SourceKind::OsCodeIntegrity,
+                group,
+                script_sha256: None,
+            })
             .collect();
-        groups.extend(
+        items.extend(
             self.script_hosts
                 .flush()
                 .into_iter()
-                .map(|g| (SourceKind::OsLegacyRuleCollection, g)),
+                .map(|group| PendingEmit {
+                    kind: SourceKind::OsLegacyRuleCollection,
+                    group,
+                    script_sha256: None,
+                }),
         );
-        self.emit_all(groups, ctx);
+        items.extend(
+            self.script_blocks
+                .flush()
+                .into_iter()
+                .map(|blk| PendingEmit {
+                    kind: SourceKind::OsPowershell,
+                    group: Group {
+                        record: blk.record,
+                        signatures: Vec::new(),
+                        incomplete: blk.incomplete,
+                    },
+                    script_sha256: blk.content_sha256,
+                }),
+        );
+        self.emit_all(items, ctx);
     }
 
-    fn expire(&mut self, now: u64) -> Vec<(SourceKind, Group)> {
-        let mut out: Vec<_> = self
+    fn expire(&mut self, now: u64) -> Vec<PendingEmit> {
+        let mut out: Vec<PendingEmit> = self
             .code_integrity
             .expire(now)
             .into_iter()
-            .map(|g| (SourceKind::OsCodeIntegrity, g))
+            .map(|group| PendingEmit {
+                kind: SourceKind::OsCodeIntegrity,
+                group,
+                script_sha256: None,
+            })
             .collect();
         out.extend(
             self.script_hosts
                 .expire(now)
                 .into_iter()
-                .map(|g| (SourceKind::OsLegacyRuleCollection, g)),
+                .map(|group| PendingEmit {
+                    kind: SourceKind::OsLegacyRuleCollection,
+                    group,
+                    script_sha256: None,
+                }),
+        );
+        out.extend(
+            self.script_blocks
+                .expire(now)
+                .into_iter()
+                .map(|blk| PendingEmit {
+                    kind: SourceKind::OsPowershell,
+                    group: Group {
+                        record: blk.record,
+                        signatures: Vec::new(),
+                        incomplete: blk.incomplete,
+                    },
+                    script_sha256: blk.content_sha256,
+                }),
         );
         out
     }
 
-    fn emit_all(&mut self, groups: Vec<(SourceKind, Group)>, ctx: &mut Context<'_>) {
-        for (kind, group) in groups {
-            self.emit(kind, &group, ctx);
+    fn emit_all(&mut self, items: Vec<PendingEmit>, ctx: &mut Context<'_>) {
+        for item in items {
+            self.emit(&item, ctx);
         }
     }
 
-    fn emit(&mut self, kind: SourceKind, group: &Group, ctx: &mut Context<'_>) {
-        let envelope = ctx.envelopes.next();
-        let mapped = match self
-            .mappings
-            .map(kind, &group.record, &group.signatures, &envelope)
+    fn is_engine_duplicate(&self, event: &Event) -> bool {
+        if self.keep_os_duplicates
+            || !matches!(
+                event.event_type,
+                EventType::ExecDecision
+                    | EventType::LibraryDecision
+                    | EventType::DriverDecision
+                    | EventType::ScriptDecision
+                    | EventType::InstallerDecision
+            )
         {
+            return false;
+        }
+        let Some(pid) = event.process.as_ref().and_then(|p| p.pid) else {
+            return false;
+        };
+        let Some(sha256) = event.file.as_ref().and_then(|f| f.hashes.sha256.as_ref()) else {
+            return false;
+        };
+        let ts = event.ts.unix_micros();
+        self.recent_engine.iter().any(|entry| {
+            entry.pid == pid
+                && &entry.sha256 == sha256
+                && ts.abs_diff(entry.at_utc_micros)
+                    <= u64::try_from(DUPLICATE_WINDOW_MICROS).unwrap_or(0)
+        })
+    }
+
+    fn emit(&mut self, item: &PendingEmit, ctx: &mut Context<'_>) {
+        let envelope = ctx.envelopes.next();
+        let mapped = match self.mappings.map(
+            item.kind,
+            &item.group.record,
+            &item.group.signatures,
+            &envelope,
+        ) {
             Ok(m) => m,
             Err(MapError::Unmapped { .. }) => {
                 self.stats.unmapped = self.stats.unmapped.saturating_add(1);
@@ -233,15 +421,25 @@ impl Ingest {
             }
             Err(e) => {
                 self.stats.map_failed = self.stats.map_failed.saturating_add(1);
-                tracing::debug!(error = %e, event_id = group.record.event_id, "event-log record not mapped");
+                tracing::debug!(error = %e, event_id = item.group.record.event_id, "event-log record not mapped");
                 return;
             }
         };
         let mut event = mapped.event;
+        if let Some(sha) = &item.script_sha256
+            && let Some(script) = event.script.as_mut()
+            && script.content_sha256.is_none()
+        {
+            script.content_sha256 = Some(*sha);
+        }
         if let Some(tree) = ctx.tree {
             enrich(&mut event, tree);
         }
-        if group.incomplete || mapped.signatures_incomplete.is_some() {
+        if self.is_engine_duplicate(&event) {
+            self.stats.suppressed_duplicates = self.stats.suppressed_duplicates.saturating_add(1);
+            return;
+        }
+        if item.group.incomplete || mapped.signatures_incomplete.is_some() {
             self.stats.incomplete = self.stats.incomplete.saturating_add(1);
         }
         if ctx.sink.offer(event) {
@@ -257,6 +455,7 @@ const fn source_kind(source: Source) -> SourceKind {
         Source::CodeIntegrity => SourceKind::OsCodeIntegrity,
         Source::RuleCollection => SourceKind::OsLegacyRuleCollection,
         Source::PowerShell => SourceKind::OsPowershell,
+        Source::Security => SourceKind::OsSecurity,
     }
 }
 
@@ -636,5 +835,243 @@ mod tests {
         let sink = run(&mut ingest, None, &[(Source::RuleCollection, x, 0)]);
         assert_eq!(sink.0.len(), 1, "{:?}", ingest.stats());
         assert_eq!(sink.0[0].outcome, Outcome::Blocked);
+    }
+
+    #[test]
+    fn security_channel_maps_process_logon_group_and_log_clear() {
+        let mut ingest = Ingest::new().unwrap();
+        let sec = |event_id: u32, data: &[(&str, &str)]| {
+            let body: String = data
+                .iter()
+                .map(|(k, v)| format!("<Data Name=\"{k}\">{v}</Data>"))
+                .collect();
+            format!(
+                "<Event xmlns=\"{EVENT_NS}\"><System>\
+                 <Provider Name=\"X-Windows-Security-Auditing\"/>\
+                 <EventID>{event_id}</EventID>\
+                 <TimeCreated SystemTime=\"2026-11-30T10:00:00Z\"/>\
+                 <EventRecordID>{event_id}</EventRecordID>\
+                 <Channel>Security</Channel>\
+                 </System><EventData>{body}</EventData></Event>"
+            )
+        };
+
+        let e4688 = sec(
+            4688,
+            &[
+                ("SubjectUserSid", "S-1-5-21-1-2-3-1001"),
+                ("SubjectUserName", "alice"),
+                ("SubjectDomainName", "CORP"),
+                ("NewProcessId", "0x4d2"),
+                ("NewProcessName", r"C:\Windows\System32\cmd.exe"),
+                ("CommandLine", "cmd.exe /c whoami"),
+                ("ProcessId", "0x100"),
+                ("ParentProcessName", r"C:\Windows\explorer.exe"),
+            ],
+        );
+        let e4624 = sec(
+            4624,
+            &[
+                ("TargetUserSid", "S-1-5-21-1-2-3-1001"),
+                ("TargetUserName", "alice"),
+                ("TargetDomainName", "CORP"),
+                ("LogonType", "2"),
+                ("ElevatedToken", "%%1842"),
+                ("IpAddress", "10.0.0.5"),
+                ("IpPort", "51234"),
+            ],
+        );
+        let e4732 = sec(
+            4732,
+            &[
+                ("SubjectUserSid", "S-1-5-21-1-2-3-500"),
+                ("SubjectUserName", "admin"),
+                ("MemberSid", "S-1-5-21-1-2-3-1001"),
+                ("TargetUserName", "Administrators"),
+                ("TargetSid", "S-1-5-32-544"),
+            ],
+        );
+        let e1102 = format!(
+            "<Event xmlns=\"{EVENT_NS}\"><System>\
+             <Provider Name=\"X-Windows-Eventlog\"/>\
+             <EventID>1102</EventID>\
+             <TimeCreated SystemTime=\"2026-11-30T10:00:01Z\"/>\
+             <EventRecordID>1102</EventRecordID>\
+             <Channel>Security</Channel>\
+             </System><UserData><LogFileCleared>\
+             <SubjectUserSid>S-1-5-21-1-2-3-500</SubjectUserSid>\
+             <SubjectUserName>admin</SubjectUserName>\
+             </LogFileCleared></UserData></Event>"
+        );
+
+        let sink = run(
+            &mut ingest,
+            None,
+            &[
+                (Source::Security, e4688, 0),
+                (Source::Security, e4624, 1),
+                (Source::Security, e4732, 2),
+                (Source::Security, e1102, 3),
+            ],
+        );
+        assert_eq!(sink.0.len(), 4, "{:?}", ingest.stats());
+        assert_eq!(sink.0[0].event_type, EventType::ProcessCreated);
+        assert_eq!(
+            sink.0[0]
+                .process
+                .as_ref()
+                .and_then(|p| p.cmdline.as_ref().map(|t| t.as_str())),
+            Some("cmd.exe /c whoami")
+        );
+        assert_eq!(sink.0[1].event_type, EventType::IdentityLogon);
+        assert_eq!(sink.0[2].event_type, EventType::IdentityLocalGroupChanged);
+        assert_eq!(sink.0[3].event_type, EventType::DetectionLogCleared);
+        for ev in &sink.0 {
+            assert!(ev.validate().is_ok(), "invalid event: {ev:?}");
+        }
+    }
+
+    #[test]
+    fn multipart_powershell_4104_reassembles_and_sets_content_sha256() {
+        let mut ingest = Ingest::new().unwrap();
+        let part = |num: u32, total: u32, text: &str| {
+            format!(
+                "<Event xmlns=\"{EVENT_NS}\"><System>\
+                 <Provider Name=\"X-Windows-PowerShell\"/>\
+                 <EventID>4104</EventID>\
+                 <TimeCreated SystemTime=\"2026-11-30T10:05:00Z\"/>\
+                 <EventRecordID>{num}</EventRecordID>\
+                 <Execution ProcessID=\"4242\" ThreadID=\"1\"/>\
+                 <Channel>X-Windows-PowerShell/Operational</Channel>\
+                 <Security UserID=\"S-1-5-21-1-2-3-1001\"/>\
+                 </System><EventData>\
+                 <Data Name=\"MessageNumber\">{num}</Data>\
+                 <Data Name=\"MessageTotal\">{total}</Data>\
+                 <Data Name=\"ScriptBlockId\">11111111-2222-3333-4444-555555555555</Data>\
+                 <Data Name=\"ScriptBlockText\">{text}</Data>\
+                 <Data Name=\"Path\">C:\\Scripts\\audit.ps1</Data>\
+                 </EventData></Event>"
+            )
+        };
+
+        let sink = run(
+            &mut ingest,
+            None,
+            &[
+                (Source::PowerShell, part(2, 2, "Get-Process"), 10),
+                (Source::PowerShell, part(1, 2, "$a = 1;"), 20),
+            ],
+        );
+        assert_eq!(sink.0.len(), 1, "{:?}", ingest.stats());
+        let ev = &sink.0[0];
+        assert_eq!(ev.event_type, EventType::ScriptBlockLogged);
+        let script = ev.script.as_ref().unwrap();
+        assert_eq!(
+            script.text.as_ref().map(|t| t.as_str()),
+            Some("$a = 1;Get-Process")
+        );
+        assert_eq!(
+            script.content_sha256,
+            Some(palisade_proto::secrets::sha256_hex(b"$a = 1;Get-Process"))
+        );
+        assert!(ev.validate().is_ok());
+    }
+
+    #[test]
+    fn duplicate_os_decision_within_two_seconds_is_suppressed_unless_kept() {
+        let mut ingest = Ingest::new().unwrap();
+        let sha_hex = "a".repeat(64);
+        let sha: Sha256Hex = sha_hex.parse().unwrap();
+        let ci_at = Timestamp::parse_utc("2026-11-24T03:15:22.1234567Z")
+            .unwrap()
+            .unix_micros();
+
+        // Record an engine decision 500 ms before the OS CI event for PID 4.
+        ingest.record_engine_decision(4, sha, ci_at - 500_000);
+        let ci_with_hash = ci_xml(
+            3076,
+            ACT,
+            &[
+                ("File Name", r"\Device\HarddiskVolume3\app\tool.exe"),
+                (
+                    "Process Name",
+                    r"\Device\HarddiskVolume3\Windows\explorer.exe",
+                ),
+                ("SI Signing Scenario", "1"),
+                ("TotalSignatureCount", "0"),
+                ("SHA256 Flat Hash", &sha_hex),
+            ],
+        );
+        let sink = run(
+            &mut ingest,
+            None,
+            &[(Source::CodeIntegrity, ci_with_hash.clone(), 0)],
+        );
+        assert!(sink.0.is_empty());
+        assert_eq!(ingest.stats().suppressed_duplicates, 1);
+
+        // When `keep_os_duplicates = true`, the same OS event is emitted.
+        ingest.set_keep_os_duplicates(true);
+        let sink = run(
+            &mut ingest,
+            None,
+            &[(Source::CodeIntegrity, ci_with_hash, 100)],
+        );
+        assert_eq!(sink.0.len(), 1);
+    }
+
+    #[test]
+    fn retains_engine_decision_while_os_record_is_buffered_in_correlator() {
+        let mut ingest = Ingest::new().unwrap();
+        let sha_hex = "b".repeat(64);
+        let sha: Sha256Hex = sha_hex.parse().unwrap();
+        let other_sha: Sha256Hex = "c".repeat(64).parse().unwrap();
+        let ci_at = Timestamp::parse_utc("2026-11-24T03:15:22.1234567Z")
+            .unwrap()
+            .unix_micros();
+
+        // Record engine decision for PID 4 at T, then a later decision at T + 2.5 s
+        // while a CI record with TotalSignatureCount=1 is still waiting for correlation.
+        ingest.record_engine_decision(4, sha, ci_at);
+        let ci_pending = ci_xml(
+            3076,
+            ACT,
+            &[
+                ("File Name", r"\Device\HarddiskVolume3\app\tool.exe"),
+                (
+                    "Process Name",
+                    r"\Device\HarddiskVolume3\Windows\explorer.exe",
+                ),
+                ("SI Signing Scenario", "1"),
+                ("TotalSignatureCount", "1"),
+                ("SHA256 Flat Hash", &sha_hex),
+            ],
+        );
+        let mut env = Envelopes(0);
+        let mut sink = Sink::default();
+        ingest.push(
+            Source::CodeIntegrity,
+            ci_pending.as_bytes(),
+            &mut Context {
+                now: 0,
+                tree: None,
+                envelopes: &mut env,
+                sink: &mut sink,
+            },
+        );
+        assert!(sink.0.is_empty());
+
+        // Another engine decision arrives >2 s later, before correlation expires at 5 s.
+        ingest.record_engine_decision(99, other_sha, ci_at + 2_500_000);
+
+        // Flush/expire the buffered CI record: it must still match and be suppressed.
+        ingest.flush(&mut Context {
+            now: DEFAULT_WAIT + 1,
+            tree: None,
+            envelopes: &mut env,
+            sink: &mut sink,
+        });
+        assert!(sink.0.is_empty());
+        assert_eq!(ingest.stats().suppressed_duplicates, 1);
     }
 }

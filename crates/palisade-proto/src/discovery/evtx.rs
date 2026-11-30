@@ -83,6 +83,7 @@ const fn kind_of(s: Source) -> SourceKind {
         Source::CodeIntegrity => SourceKind::OsCodeIntegrity,
         Source::RuleCollection => SourceKind::OsLegacyRuleCollection,
         Source::PowerShell => SourceKind::OsPowershell,
+        Source::Security => SourceKind::OsSecurity,
     }
 }
 
@@ -247,7 +248,7 @@ pub fn import(data: &[u8], mappings: &MappingSet, limits: Limits) -> Result<Outc
         let groups = match source {
             Source::CodeIntegrity => ci.push(record, now),
             Source::RuleCollection => scripts.push(record, now),
-            Source::PowerShell => vec![Group {
+            Source::PowerShell | Source::Security => vec![Group {
                 record,
                 signatures: Vec::new(),
                 incomplete: false,
@@ -388,6 +389,10 @@ mod tests {
             Some(Source::CodeIntegrity)
         );
         assert_eq!(source_of(None, "x", 8004), Some(Source::RuleCollection));
-        assert_eq!(source_of(Some("Security"), "x", 4688), None);
+        assert_eq!(
+            source_of(Some("Security"), "x", 4688),
+            Some(Source::Security)
+        );
+        assert_eq!(source_of(Some("Application"), "x", 1000), None);
     }
 }
