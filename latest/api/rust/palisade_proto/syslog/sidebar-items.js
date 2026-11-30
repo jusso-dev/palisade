@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["MAX_KV_PAIRS","MAX_RATE_SOURCES","MAX_SD_ELEMENTS","MAX_SYSLOG_BYTES"],"enum":["CidrPrefix","SyslogError","SyslogFormat","SyslogPayload"],"fn":["normalize_network_event","parse_kv_pairs","parse_payload","parse_syslog"],"struct":["CefPayload","CidrAllowlist","LeefPayload","SourceRateLimiter","StructuredData","SyslogMessage"]};

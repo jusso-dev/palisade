@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"struct":["Context","Ingest","IngestStats"],"trait":["EnvelopeSource","EventSink"]};
+window.SIDEBAR_ITEMS = {"constant":["DUPLICATE_WINDOW_MICROS"],"struct":["Context","Ingest","IngestStats"],"trait":["EnvelopeSource","EventSink"]};

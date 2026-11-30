@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"constant":["CHANNEL_SUFFIXES"],"enum":["Source"],"fn":["spec_for"],"mod":["correlate","decode","evtx","os_ids"],"struct":["ChannelSpec"]};
+window.SIDEBAR_ITEMS = {"constant":["CHANNEL_SUFFIXES"],"enum":["Source"],"fn":["spec_for"],"mod":["correlate","decode","evtx","os_ids","script_block"],"struct":["ChannelSpec"]};

@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["DEFAULT_SCRIPT_WAIT_MICROS","EVENT_SCRIPT_BLOCK","MAX_ASSEMBLED_BYTES","MAX_PARTS","MAX_PENDING_BLOCKS","MAX_SCRIPT_TEXT_CHARS"],"struct":["AssembledScriptBlock","ScriptBlockAssembler","ScriptBlockStats"]};
