@@ -173,11 +173,10 @@ pub fn propose(
     (out, ev)
 }
 
-/// The guardrail results of a proposal ([`guard::check`]), plus a `hold`
-/// for one that is not auto-approvable. The hold ignores the tenant's
-/// severity settings: an imported or partial baseline never auto-approves
-/// anything. (It reuses `G013`, low evidence, until #475 adds a guardrail
-/// of its own.)
+/// The guardrail results of a proposal ([`guard::check`]), plus a `G019`
+/// (`imported_only_evidence`, floor `hold`) result for one that is not
+/// auto-approvable. Because `G019` has floor `Hold`, an imported or partial
+/// baseline never auto-approves anything regardless of tenant settings.
 #[must_use]
 pub fn guardrails(
     p: &Proposal,
@@ -185,18 +184,17 @@ pub fn guardrails(
     settings: &Settings,
 ) -> Vec<GuardrailResult> {
     let mut out = guard::check(&p.recommendation, ctx, settings);
-    if !p.auto_approvable {
-        out.push(GuardrailResult {
-            id: GuardId::LowEvidence,
-            severity: guard::Severity::Hold,
-            message: format!(
+    if !p.auto_approvable && !out.iter().any(|r| r.id == GuardId::ImportedOnlyEvidence) {
+        out.push(settings.result(
+            GuardId::ImportedOnlyEvidence,
+            format!(
                 "from baseline {} v{} ({}, confidence {}): never approved automatically",
                 p.baseline,
                 p.version,
                 p.source.as_str(),
                 p.confidence
             ),
-        });
+        ));
     }
     out
 }

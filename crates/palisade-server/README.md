@@ -448,6 +448,7 @@ are set and again when they are read.
 | G016 | No recorded events could be replayed | hold | hold |
 | G017 | Catalogue: priority-review category, end of life, below the supported version, or combined rating 8 or more | hold | hold |
 | G018 | Catalogue: a known malicious tool | block | block |
+| G019 | Evidence comes only from imported or offline sources (no agent evidence) | hold | hold |
 
 Unknown facts count against the rule: an unproven ACL is user-writable, an unknown volume is
 removable, and a change that was not replayed is held. G003 (shell or interpreter parents) waits

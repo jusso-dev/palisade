@@ -383,6 +383,7 @@ fn recommendations_carry_the_rating_and_risky_ones_are_held() {
         destination: &dest,
         simulation: Some(&sim),
         catalogue: a,
+        provenance: None,
     };
     let a = m.assessed.first();
     assert!(
@@ -403,6 +404,7 @@ fn recommendations_carry_the_rating_and_risky_ones_are_held() {
         destination: &dest,
         simulation: Some(&sim),
         catalogue: m.assessed.first(),
+        provenance: None,
     };
     let g = guard::check(rec, &ctx2, &settings);
     assert!(
@@ -427,6 +429,7 @@ fn recommendations_carry_the_rating_and_risky_ones_are_held() {
         destination: &dest,
         simulation: Some(&sim),
         catalogue: m.assessed.first(),
+        provenance: None,
     };
     assert!(
         guard::check(rec, &ctx3, &settings)
@@ -460,6 +463,7 @@ fn a_known_malicious_match_is_blocked() {
         destination: &dest,
         simulation: Some(&sim),
         catalogue: m.assessed.first(),
+        provenance: None,
     };
     let g = guard::check(rec, &ctx, &Settings::default());
     assert!(

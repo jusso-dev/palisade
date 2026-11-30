@@ -273,6 +273,7 @@ fn ctx<'a>(
         destination: dest,
         simulation: sim,
         catalogue: None,
+        provenance: None,
     }
 }
 
@@ -582,4 +583,142 @@ fn the_replay_flags_an_allow_that_would_beat_a_deny() {
     let s = simulate(&p, &[hash], &own, &events, &mut ids()).unwrap();
     assert_eq!((s.newly_allowed, s.overrides_deny), (1, 1), "{s:?}");
     assert!(s.outside.is_empty());
+}
+
+#[test]
+fn g019_imported_only_evidence_is_held_and_skipped_by_auto_select() {
+    use crate::discovery::Provenance;
+    use crate::recommend::review::{AutoApply, Checked, Mode, auto_select, intake};
+    use palisade_proto::discovery::DiscoverySource;
+
+    // Two unsigned hash-identity files: sha(1) has only imported evidence,
+    // sha(2) has agent evidence. Both have enough devices/days and a clean replay.
+    let mut b = Ev::default()
+        .file(
+            &Rec::pe(sha(1), "exe").name("imported.exe"),
+            &format!(r"{PF}\Imported\imported.exe"),
+            &[1, 2],
+        )
+        .file(
+            &Rec::pe(sha(2), "exe").name("agent.exe"),
+            &format!(r"{PF}\Agent\agent.exe"),
+            &[1, 2],
+        );
+    for d in [1, 2] {
+        b = b.runs(sha(1), d, 2).runs(sha(2), d, 2);
+    }
+    let mut ev = b.build();
+    for x in &mut ev.executions {
+        if x.device == device(2) {
+            x.at = at(3 * 86_400);
+        }
+    }
+
+    let config = Config {
+        allowed: [crate::recommend::Identity::Hash].into(),
+        ..Config::default()
+    };
+    let apps = group(&ev, &[], &mut ids()).applications;
+    let report = recommend(&ev, &apps, None, &config, at(0), &mut ids());
+    let imported_rec = report
+        .recommendations
+        .iter()
+        .find(|r| r.evidence.files.contains(&sha(1)))
+        .unwrap();
+    let agent_rec = report
+        .recommendations
+        .iter()
+        .find(|r| r.evidence.files.contains(&sha(2)))
+        .unwrap();
+
+    let mut prov = BTreeMap::new();
+    prov.insert(
+        sha(1),
+        Provenance {
+            agent: 0,
+            imported: [(DiscoverySource::Csv, 4)].into(),
+        },
+    );
+    prov.insert(
+        sha(2),
+        Provenance {
+            agent: 4,
+            imported: BTreeMap::new(),
+        },
+    );
+
+    let group_id = uuid(0x900);
+    let dest = Destination {
+        group: Some(group_id),
+        global: false,
+        devices: 10,
+    };
+    let sim = replayed();
+    let mut check_ctx = ctx(&ev, &dest, Some(&sim), None);
+    check_ctx.provenance = Some(&prov);
+
+    let settings = Settings::default();
+    let imported_g = check(imported_rec, &check_ctx, &settings);
+    assert_eq!(ids_of(&imported_g), [GuardId::ImportedOnlyEvidence]);
+    assert_eq!(imported_g[0].severity, Severity::Hold);
+
+    let agent_g = check(agent_rec, &check_ctx, &settings);
+    assert!(agent_g.is_empty(), "{agent_g:#?}");
+
+    // Floor cannot be lowered below Hold.
+    let mut lowered = Settings::default();
+    assert_eq!(
+        lowered.set_severity(GuardId::ImportedOnlyEvidence, Severity::Warn),
+        Err(SettingsError::BelowFloor {
+            id: GuardId::ImportedOnlyEvidence,
+            floor: Severity::Hold,
+        })
+    );
+
+    // Put both through review intake and auto_select in an auto-apply group:
+    // the imported-only recommendation is skipped with a Hold reason, and the
+    // agent-evidenced one is picked.
+    let checked = vec![
+        Checked {
+            recommendation: imported_rec,
+            guardrails: imported_g,
+            simulation: Some(sim.clone()),
+            destination: dest.clone(),
+        },
+        Checked {
+            recommendation: agent_rec,
+            guardrails: agent_g,
+            simulation: Some(sim),
+            destination: dest,
+        },
+    ];
+    let mut next = ids();
+    let run = next();
+    let added = intake(&[], &checked, run, at(0), &mut next);
+    assert_eq!(added.items.len(), 2);
+
+    let auto = AutoApply {
+        mode: Mode::AutoApply,
+        destinations: [group_id].into(),
+        ..AutoApply::default()
+    };
+    let selection = auto_select(&added.items, &auto, 0);
+    let imported_item = added
+        .items
+        .iter()
+        .find(|i| i.files.contains(&sha(1)))
+        .unwrap();
+    let agent_item = added
+        .items
+        .iter()
+        .find(|i| i.files.contains(&sha(2)))
+        .unwrap();
+    assert_eq!(selection.chosen, [agent_item.id]);
+    assert!(
+        selection
+            .skipped
+            .iter()
+            .any(|(id, why)| *id == imported_item.id && why.contains("Hold")),
+        "{selection:?}"
+    );
 }
