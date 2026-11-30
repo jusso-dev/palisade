@@ -25,7 +25,7 @@
 #![forbid(unsafe_code)]
 
 pub use palisade_proto::eventlog::{
-    CHANNEL_SUFFIXES, ChannelSpec, Source, correlate, decode, os_ids, spec_for,
+    CHANNEL_SUFFIXES, ChannelSpec, Source, correlate, decode, os_ids, script_block, spec_for,
 };
 pub mod ingest;
 pub mod inventory;

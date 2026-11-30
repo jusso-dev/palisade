@@ -65,10 +65,11 @@ fuzz_target!(|data: &[u8]| {
     let Some((&pick, xml)) = data.split_first() else {
         return;
     };
-    let source = match pick % 3 {
+    let source = match pick % 4 {
         0 => Source::CodeIntegrity,
         1 => Source::RuleCollection,
-        _ => Source::PowerShell,
+        2 => Source::PowerShell,
+        _ => Source::Security,
     };
     let _ = decode(xml);
     let mut ingest = Ingest::with(mappings().clone(), 1000, 10);
