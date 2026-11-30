@@ -559,4 +559,122 @@ mod tests {
             });
         assert!(bad_life.validate().is_err());
     }
+
+    #[test]
+    fn cpu_percent_deserialisation_and_perf_range_errors_cover_all_bounds() {
+        // Deserialise from signed integers, floats, and invalid shapes.
+        assert_eq!(
+            serde_json::from_value::<CpuPercent>(serde_json::json!(12))
+                .unwrap()
+                .as_bp(),
+            1200
+        );
+        for bad_json in [
+            "-1", "0", "101", "0.0", "100.01", "0.001", "true", "[]", "\"1.\"", "\"1.a\"",
+            "\"1234\"", "\"a\"",
+        ] {
+            assert!(
+                serde_json::from_str::<CpuPercent>(bad_json).is_err(),
+                "{bad_json}"
+            );
+        }
+        assert!(serde_json::from_value::<CpuPercent>(serde_json::json!(-5)).is_err());
+        assert!(CpuPercent::from_bp(0).is_none());
+        assert!(CpuPercent::from_bp(10_001).is_none());
+        assert!(PerfBudgets::default().is_default());
+
+        // Exercise every range check on base and per-device-class overrides.
+        let mut bad = PolicyBuilder::new().build();
+        bad.policy.perf.cpu_avg_pct = Some("20".parse().unwrap());
+        bad.policy.perf.cpu_burst_pct = Some("10".parse().unwrap());
+        bad.policy.perf.memory_soft_mb = Some(8);
+        bad.policy.perf.memory_hard_mb = Some(8);
+        bad.policy.perf.io_read_mbps_background = Some(0);
+        bad.policy.perf.disk_space_min_free_mb = Some(2_000_000);
+        bad.policy.perf.by_device_class.insert(
+            PerfDeviceClass::MultiSession,
+            PerfBudgets {
+                cpu_avg_pct: Some("8".parse().unwrap()),
+                cpu_burst_pct: Some("4".parse().unwrap()),
+                memory_soft_mb: Some(500),
+                memory_hard_mb: Some(400),
+                io_read_mbps_background: Some(20_000),
+                disk_space_min_free_mb: None,
+                on_battery: Some(OnBattery::Normal),
+            },
+        );
+        let errs = bad.validate().unwrap_err();
+        let out_of_range = errs
+            .iter()
+            .filter(|e| e.code == ErrorCode::SettingOutOfRange)
+            .count();
+        assert!(out_of_range >= 9, "expected >=9 range errors, got {errs:?}");
+
+        // Effective memory_hard_mb <= memory_soft_mb when only soft is overridden.
+        let mut soft_only = PolicyBuilder::new().build();
+        soft_only.policy.perf.memory_soft_mb = Some(400);
+        let errs = soft_only.validate().unwrap_err();
+        assert!(errs.iter().any(|e| e.code == ErrorCode::SettingOutOfRange));
+    }
+
+    #[test]
+    fn exclusion_validation_checks_owner_reason_pattern_limits_and_root_dirs() {
+        let mut doc = PolicyBuilder::new().build();
+        // Empty owner, empty reason, empty pattern, and `expires_at <= created_at`.
+        doc.policy
+            .exclusions
+            .inventory_exclusions
+            .push(PerfExclusion {
+                pattern: String::new(),
+                owner: "   ".to_owned(),
+                reason: String::new(),
+                created_at: Some(Timestamp(1_800_000_000)),
+                expires_at: Timestamp(1_800_000_000),
+            });
+        // Drive-only `C:` and `.` component.
+        for bad_pat in ["C:", r"D:\Data\.\Builds", r"C:\Program Files\Palisade\bin"] {
+            doc.policy.exclusions.hash_skip_paths.push(PerfExclusion {
+                pattern: bad_pat.to_owned(),
+                owner: "ops".to_owned(),
+                reason: "test".to_owned(),
+                created_at: None,
+                expires_at: Timestamp(1_800_086_400),
+            });
+        }
+        // Valid hash_skip_paths entry and `C:\Program Files\Vendor\Data` (inside root dir).
+        doc.policy.exclusions.hash_skip_paths.push(PerfExclusion {
+            pattern: r"C:\Program Files\Vendor\Data".to_owned(),
+            owner: "ops".to_owned(),
+            reason: "vendor cache".to_owned(),
+            created_at: None,
+            expires_at: Timestamp(1_800_086_400),
+        });
+        let errs = doc.validate().unwrap_err();
+        let invalid = errs
+            .iter()
+            .filter(|e| e.code == ErrorCode::InvalidExclusion)
+            .count();
+        assert!(
+            invalid >= 7,
+            "expected >=7 invalid exclusion errors, got {errs:?}"
+        );
+
+        // Exceeding MAX_EXCLUSIONS (256) is rejected.
+        let mut too_many = PolicyBuilder::new().build();
+        for i in 0..=crate::model::perf::limits::MAX_EXCLUSIONS {
+            too_many
+                .policy
+                .exclusions
+                .inventory_exclusions
+                .push(PerfExclusion {
+                    pattern: format!(r"D:\Data\Dir{i}"),
+                    owner: "ops".to_owned(),
+                    reason: "bulk".to_owned(),
+                    created_at: None,
+                    expires_at: Timestamp(1_800_086_400),
+                });
+        }
+        let errs = too_many.validate().unwrap_err();
+        assert!(errs.iter().any(|e| e.code == ErrorCode::InvalidExclusion));
+    }
 }

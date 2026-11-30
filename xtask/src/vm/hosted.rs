@@ -621,6 +621,7 @@ impl Run<'_> {
                         "--silent",
                         "--show-error",
                         "--fail",
+                        "--ssl-no-revoke",
                         "--cacert",
                         &root_ca.display().to_string(),
                         "-H",
