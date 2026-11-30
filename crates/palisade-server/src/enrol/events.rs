@@ -44,6 +44,13 @@ pub trait EventStore: Send + Sync + std::fmt::Debug {
     /// A message if it could not be stored; the batch is acknowledged only
     /// up to the event before it.
     fn store(&self, tenant: TenantId, device: HostId, event: &Event) -> Result<Stored, String>;
+
+    /// Returns the highest stored sequence number and canonical SHA-256 chain
+    /// value for `(tenant, device)`, if any, so server-side producers can
+    /// continue an existing chain across restarts (#207).
+    fn latest_chain_head(&self, _tenant: TenantId, _device: HostId) -> Option<(u64, [u8; 32])> {
+        None
+    }
 }
 
 /// The development event store: in memory, and appended as canonical JSON
@@ -118,6 +125,19 @@ impl EventStore for MemoryEvents {
         }
         inner.events.insert(key, event.clone());
         Ok(Stored::New)
+    }
+
+    fn latest_chain_head(&self, tenant: TenantId, device: HostId) -> Option<(u64, [u8; 32])> {
+        use sha2::{Digest as _, Sha256};
+
+        let inner = self.lock();
+        let ((_, _, seq), ev) = inner
+            .events
+            .range((tenant, device, 0)..=(tenant, device, u64::MAX))
+            .next_back()?;
+        let canonical = ev.to_canonical_json().ok()?;
+        let digest: [u8; 32] = Sha256::digest(canonical.as_bytes()).into();
+        Some((*seq, digest))
     }
 }
 

@@ -185,7 +185,9 @@ impl std::fmt::Debug for SyslogIngestor {
 }
 
 impl SyslogIngestor {
-    /// Builds a new ingestor backed by `store` and `clock`.
+    /// Builds a new ingestor backed by `store` and `clock`, seeding the
+    /// hash-chain head from any events already persisted for
+    /// `(config.tenant, config.collector_host_id)`.
     #[must_use]
     pub fn new(
         config: SyslogListenerConfig,
@@ -194,12 +196,13 @@ impl SyslogIngestor {
     ) -> Self {
         let limiter = SourceRateLimiter::new(config.rate_limit_per_sec);
         let max_conns = config.max_connections.max(1);
+        let head = store.latest_chain_head(config.tenant, config.collector_host_id);
         Self {
             config,
             store,
             clock,
             limiter: Mutex::new(limiter),
-            chain: Mutex::new(ChainHead::default()),
+            chain: Mutex::new(ChainHead { head }),
             conn_limit: Arc::new(Semaphore::new(max_conns)),
             stats: SyslogStats::default(),
         }
@@ -253,73 +256,89 @@ impl SyslogIngestor {
 
         // Hold the chain mutex while stamping `(seq, prev_hash)` and storing so
         // concurrent UDP/TCP/TLS senders always produce a contiguous chain.
+        // If another producer advanced the shared store and caused a sequence
+        // collision (`Stored::Duplicate`), re-seed from `latest_chain_head` and
+        // retry once before reporting `Duplicate`.
         let mut chain = lock_unpoison(&self.chain);
-        let (seq, prev_hash) = match chain.head {
-            None => (0, None),
-            Some((prev_seq, prev_digest)) => {
-                let Some(next_seq) = prev_seq.checked_add(1) else {
+        for attempt in 0..2u8 {
+            let (seq, prev_hash) = match chain.head {
+                None => (0, None),
+                Some((prev_seq, prev_digest)) => {
+                    let Some(next_seq) = prev_seq.checked_add(1) else {
+                        self.stats
+                            .dropped_store_error
+                            .fetch_add(1, Ordering::Relaxed);
+                        return IngestOutcome::DroppedStoreError;
+                    };
+                    (next_seq, Some(Sha256Hex::from_bytes(prev_digest)))
+                }
+            };
+            let envelope = Envelope {
+                event_id,
+                tenant_id: self.config.tenant,
+                host: Host {
+                    id: self.config.collector_host_id,
+                    name: None,
+                    fqdn: None,
+                    domain: None,
+                    os: None,
+                    os_build: None,
+                    arch: None,
+                    agent_version: None,
+                    ips: BoundedVec::default(),
+                    groups: BoundedVec::default(),
+                },
+                seq,
+                prev_hash,
+                clock_synced: true,
+                ts_agent_monotonic: None,
+                clock_skew_ms: None,
+                labels: Labels::default(),
+            };
+            let Ok(event) = normalize_network_event(&parsed, &envelope, now) else {
+                self.stats.dropped_normalize.fetch_add(1, Ordering::Relaxed);
+                return IngestOutcome::DroppedNormalize;
+            };
+            let Ok(canonical) = event.to_canonical_json() else {
+                self.stats
+                    .dropped_store_error
+                    .fetch_add(1, Ordering::Relaxed);
+                return IngestOutcome::DroppedStoreError;
+            };
+            match self
+                .store
+                .store(self.config.tenant, self.config.collector_host_id, &event)
+            {
+                Ok(crate::enrol::events::Stored::New) => {
+                    let digest: [u8; 32] = Sha256::digest(canonical.as_bytes()).into();
+                    chain.head = Some((seq, digest));
+                    self.stats.stored.fetch_add(1, Ordering::Relaxed);
+                    return IngestOutcome::Stored;
+                }
+                Ok(crate::enrol::events::Stored::Duplicate) => {
+                    if let Some(latest) = self
+                        .store
+                        .latest_chain_head(self.config.tenant, self.config.collector_host_id)
+                        && attempt == 0
+                        && chain.head != Some(latest)
+                    {
+                        chain.head = Some(latest);
+                        continue;
+                    }
+                    self.stats.duplicates.fetch_add(1, Ordering::Relaxed);
+                    return IngestOutcome::Duplicate;
+                }
+                Err(err) => {
+                    tracing::warn!(error = %err, "syslog event store failed");
                     self.stats
                         .dropped_store_error
                         .fetch_add(1, Ordering::Relaxed);
                     return IngestOutcome::DroppedStoreError;
-                };
-                (next_seq, Some(Sha256Hex::from_bytes(prev_digest)))
-            }
-        };
-        let envelope = Envelope {
-            event_id,
-            tenant_id: self.config.tenant,
-            host: Host {
-                id: self.config.collector_host_id,
-                name: None,
-                fqdn: None,
-                domain: None,
-                os: None,
-                os_build: None,
-                arch: None,
-                agent_version: None,
-                ips: BoundedVec::default(),
-                groups: BoundedVec::default(),
-            },
-            seq,
-            prev_hash,
-            clock_synced: true,
-            ts_agent_monotonic: None,
-            clock_skew_ms: None,
-            labels: Labels::default(),
-        };
-        let Ok(event) = normalize_network_event(&parsed, &envelope, now) else {
-            self.stats.dropped_normalize.fetch_add(1, Ordering::Relaxed);
-            return IngestOutcome::DroppedNormalize;
-        };
-        let Ok(canonical) = event.to_canonical_json() else {
-            self.stats
-                .dropped_store_error
-                .fetch_add(1, Ordering::Relaxed);
-            return IngestOutcome::DroppedStoreError;
-        };
-        match self
-            .store
-            .store(self.config.tenant, self.config.collector_host_id, &event)
-        {
-            Ok(crate::enrol::events::Stored::New) => {
-                let digest: [u8; 32] = Sha256::digest(canonical.as_bytes()).into();
-                chain.head = Some((seq, digest));
-                self.stats.stored.fetch_add(1, Ordering::Relaxed);
-                IngestOutcome::Stored
-            }
-            Ok(crate::enrol::events::Stored::Duplicate) => {
-                self.stats.duplicates.fetch_add(1, Ordering::Relaxed);
-                IngestOutcome::Duplicate
-            }
-            Err(err) => {
-                tracing::warn!(error = %err, "syslog event store failed");
-                self.stats
-                    .dropped_store_error
-                    .fetch_add(1, Ordering::Relaxed);
-                IngestOutcome::DroppedStoreError
+                }
             }
         }
+        self.stats.duplicates.fetch_add(1, Ordering::Relaxed);
+        IngestOutcome::Duplicate
     }
 }
 
@@ -451,6 +470,15 @@ async fn read_newline_delimited<R: AsyncBufRead + Unpin>(
     Ok(out)
 }
 
+const ERROR_BACKOFF: Duration = Duration::from_millis(100);
+
+async fn sleep_or_shutdown(shutdown: &mut watch::Receiver<bool>) -> bool {
+    tokio::select! {
+        changed = shutdown.changed() => changed.is_err() || *shutdown.borrow(),
+        () = tokio::time::sleep(ERROR_BACKOFF) => false,
+    }
+}
+
 /// Spawns an async UDP syslog listener until `shutdown` signals `true` or drops.
 pub fn spawn_udp_listener(
     socket: UdpSocket,
@@ -475,6 +503,9 @@ pub fn spawn_udp_listener(
                         }
                         Err(err) => {
                             tracing::warn!(error = %err, "udp syslog recv_from failed");
+                            if sleep_or_shutdown(&mut shutdown).await {
+                                break;
+                            }
                         }
                     }
                 }
@@ -499,8 +530,15 @@ pub fn spawn_tcp_listener(
                     }
                 }
                 accepted = listener.accept() => {
-                    let Ok((stream, peer)) = accepted else {
-                        continue;
+                    let (stream, peer) = match accepted {
+                        Ok(v) => v,
+                        Err(err) => {
+                            tracing::warn!(error = %err, "tcp syslog accept failed");
+                            if sleep_or_shutdown(&mut shutdown).await {
+                                break;
+                            }
+                            continue;
+                        }
                     };
                     if !ingestor.is_allowed(peer.ip()) {
                         ingestor.stats.received.fetch_add(1, Ordering::Relaxed);
@@ -542,8 +580,15 @@ pub fn spawn_tls_listener(
                     }
                 }
                 accepted = listener.accept() => {
-                    let Ok((stream, peer)) = accepted else {
-                        continue;
+                    let (stream, peer) = match accepted {
+                        Ok(v) => v,
+                        Err(err) => {
+                            tracing::warn!(error = %err, "tls syslog accept failed");
+                            if sleep_or_shutdown(&mut shutdown).await {
+                                break;
+                            }
+                            continue;
+                        }
                     };
                     if !ingestor.is_allowed(peer.ip()) {
                         ingestor.stats.received.fetch_add(1, Ordering::Relaxed);
@@ -867,5 +912,47 @@ mod tests {
         handle.await.unwrap();
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(events.events().len(), 1);
+    }
+
+    #[test]
+    fn restarted_ingestor_resumes_hash_chain_from_existing_store() {
+        let events = Arc::new(MemoryEvents::default());
+        let tenant = TenantId(uuid(1));
+        let device = HostId(uuid(2));
+        let peer: IpAddr = "127.0.0.1".parse().unwrap();
+
+        let first = SyslogIngestor::new(
+            SyslogListenerConfig::new(tenant, device, loopback_allowlist()),
+            Arc::clone(&events) as Arc<dyn EventStore>,
+            Arc::new(FixedClock(ts())),
+        );
+        assert_eq!(
+            first.ingest_frame(peer, SAMPLE_CEF.as_bytes()),
+            IngestOutcome::Stored
+        );
+        drop(first);
+
+        // Construct a brand-new ingestor over the same non-empty EventStore.
+        let restarted = SyslogIngestor::new(
+            SyslogListenerConfig::new(tenant, device, loopback_allowlist()),
+            Arc::clone(&events) as Arc<dyn EventStore>,
+            Arc::new(FixedClock(ts())),
+        );
+        assert_eq!(
+            restarted.ingest_frame(peer, SAMPLE_LEEF.as_bytes()),
+            IngestOutcome::Stored
+        );
+
+        let stored = events.events();
+        assert_eq!(stored.len(), 2);
+        assert_eq!(stored[0].seq, 0);
+        assert!(stored[0].prev_hash.is_none());
+        assert_eq!(stored[1].seq, 1);
+        let expected_prev: [u8; 32] =
+            Sha256::digest(stored[0].to_canonical_json().unwrap().as_bytes()).into();
+        assert_eq!(
+            stored[1].prev_hash,
+            Some(Sha256Hex::from_bytes(expected_prev))
+        );
     }
 }

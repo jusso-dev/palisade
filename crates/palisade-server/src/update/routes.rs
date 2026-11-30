@@ -1,5 +1,11 @@
 //! HTTP routes for serving signed agent update artefacts (`/v1/update/*`)
 //! and managing staged rollouts (`/dev/v1/updates/*`) (#66).
+//!
+//! Note: mounting [`UpdateAgentRoutes`] and [`DevUpdateRoutes`] into the
+//! top-level `EnrolService` / `DevServer` router (and wiring check-in
+//! `UpdateOffer` / `UpdateReport` exchange) is completed in the follow-up
+//! server integration pass so these routes can be tested and landed
+//! independently.
 
 #![forbid(unsafe_code)]
 
@@ -130,9 +136,8 @@ fn parse_query(query: Option<&str>) -> Result<BTreeMap<String, String>, &'static
         return Ok(params);
     };
     for pair in q.split('&').filter(|p| !p.is_empty()) {
-        if let Some((k, v)) = pair.split_once('=') {
-            params.insert(percent_decode(k)?, percent_decode(v)?);
-        }
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        params.insert(percent_decode(k)?, percent_decode(v)?);
     }
     Ok(params)
 }
@@ -195,7 +200,7 @@ async fn get_manifest(State(s): State<UpdateAgentRoutes>, RawQuery(query): RawQu
             header::CONTENT_TYPE,
             HeaderValue::from_static("application/json"),
         )],
-        rel.manifest_bytes,
+        rel.manifest_bytes.as_ref().to_vec(),
     )
         .into_response()
 }
@@ -544,6 +549,7 @@ mod tests {
         );
 
         let p_oob = app
+            .clone()
             .oneshot(
                 Request::builder()
                     .uri(format!(
@@ -555,6 +561,31 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(p_oob.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+
+        // 4. Bare `?arch` without a value is rejected as 400 Bad Request, while omitting `arch`
+        //    continues to default to x86_64.
+        let m_bare_arch = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("{PATH_UPDATE_MANIFEST}?arch"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(m_bare_arch.status(), StatusCode::BAD_REQUEST);
+
+        let m_default_arch = app
+            .oneshot(
+                Request::builder()
+                    .uri(PATH_UPDATE_MANIFEST)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(m_default_arch.status(), StatusCode::OK);
     }
 
     #[tokio::test]
