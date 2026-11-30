@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"fn":["from_identity"],"struct":["Bridged"]};
+window.SIDEBAR_ITEMS = {"fn":["admin_sids_from_policy","from_identity"],"struct":["Bridged"]};
