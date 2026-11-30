@@ -37,6 +37,8 @@ fn main() -> ExitCode {
         Mode::Simulate => simulate(&args),
         Mode::Status => status(),
         Mode::ShowConfig => show_config(&args),
+        Mode::Explain => explain_cmd(&args),
+        Mode::PolicyImport => policy_import_cmd(&args),
         Mode::SupportBundle => support_bundle(&args),
         Mode::StashToken => stash(&args),
         #[cfg(windows)]
@@ -104,6 +106,83 @@ fn show_config(args: &cli::Args) -> ExitCode {
             ExitCode::SUCCESS
         }
         Err(code) => code,
+    }
+}
+
+/// `--explain <file> [--json]`: explains what the active policy decides for a file (#61, #67).
+fn explain_cmd(args: &cli::Args) -> ExitCode {
+    use palisade_agent::policy_cache::trace_store::DecisionTraceStore;
+    use palisade_agent::{admin, health};
+    use palisade_proto::events::Timestamp;
+
+    if let Err(code) = admin_config(args) {
+        return code;
+    }
+    let Some(file_path) = &args.bundle else {
+        return ExitCode::from(2);
+    };
+    let now = Timestamp::from_unix_micros(admin::now_micros()).unwrap_or(Timestamp::MIN);
+    let data_dir = health::data_dir(|k| std::env::var(k).ok());
+    let cache = match admin::open_local_policy_cache(data_dir.as_deref(), now) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("palisade-agent: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let traces = data_dir
+        .as_deref()
+        .and_then(|d| DecisionTraceStore::load_from_file(d, now).ok());
+    let active = cache.current();
+    match admin::explain_file(file_path, &active, traces.as_ref(), now, args.json) {
+        Ok(out) => {
+            print!("{out}");
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("palisade-agent: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// `--policy-import <bundle>`: verifies and activates a signed offline policy bundle (#61).
+fn policy_import_cmd(args: &cli::Args) -> ExitCode {
+    use palisade_agent::policy_cache::Activated;
+    use palisade_agent::{admin, health};
+    use palisade_proto::events::Timestamp;
+
+    if let Err(code) = admin_config(args) {
+        return code;
+    }
+    let Some(bundle_path) = &args.bundle else {
+        return ExitCode::from(2);
+    };
+    let now = Timestamp::from_unix_micros(admin::now_micros()).unwrap_or(Timestamp::MIN);
+    let data_dir = health::data_dir(|k| std::env::var(k).ok());
+    let cache = match admin::open_local_policy_cache(data_dir.as_deref(), now) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("palisade-agent: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    match admin::policy_import(bundle_path, &cache, now) {
+        Ok(Activated::Activated(meta)) => {
+            println!(
+                "palisade-agent: activated policy version {} ({})",
+                meta.version, meta.sha256
+            );
+            ExitCode::SUCCESS
+        }
+        Ok(Activated::AlreadyCurrent) => {
+            println!("palisade-agent: policy bundle is already active");
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("palisade-agent: {e}");
+            ExitCode::FAILURE
+        }
     }
 }
 

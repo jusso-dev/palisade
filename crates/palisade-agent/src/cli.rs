@@ -14,6 +14,8 @@ Usage: palisade-agent (--console | --service) [--config <path>]
        palisade-agent --seal-image
        palisade-agent --unlock-stop=<token> | --unlock-uninstall=<token>
        palisade-agent --status | --show-config [--config <path>]
+       palisade-agent --explain <file> [--json] [--config <path>]
+       palisade-agent --policy-import <bundle> [--config <path>]
        palisade-agent --support-bundle <dir> [--config <path>]
        palisade-agent --help | --version
 
@@ -45,15 +47,20 @@ Modes:
                      minute) and exit 0 healthy, 1 degraded, 3 unhealthy
                      or unprotected, 4 unknown (no recent check).
   --show-config      Print the effective configuration, secrets redacted.
+  --explain <file>   Explain what the active policy decides for <file>,
+                     including matching rules and recent 24h traces (#61, #67).
+  --policy-import <bundle>
+                     Verify and activate an offline signed policy bundle (#61).
   --support-bundle <dir>
                      Write a support bundle into the new directory <dir>:
-                     versions, redacted configuration, health and redacted
-                     logs. Never secrets, tokens or keys.
+                     versions, redacted configuration, health, redacted
+                     traces and redacted logs. Never secrets, tokens or keys.
 
 Options:
   --config <path>    Configuration file. Without it, the agent reads
                      %ProgramData%\\Palisade\\agent.toml on Windows if it
                      exists, and uses built-in defaults otherwise.
+  --json             Format --explain output as JSON.
   --scenario <path>  The scenario for --simulate. Without it, the built-in
                      scenario runs.
   -h, --help         Print this help.
@@ -84,6 +91,10 @@ pub enum Mode {
     Status,
     /// Print the effective configuration, redacted (#67).
     ShowConfig,
+    /// Explain what the policy decides for one file (#61, #67).
+    Explain,
+    /// Verify and activate an offline signed policy bundle (#61).
+    PolicyImport,
     /// Write a support bundle (#67).
     SupportBundle,
 }
@@ -102,8 +113,11 @@ pub struct Args {
     /// The token of [`Mode::UnlockStop`] and [`Mode::UnlockUninstall`].
     /// Its `Debug` never prints it.
     pub unlock_token: Option<TokenText>,
-    /// The directory of [`Mode::SupportBundle`].
+    /// The directory of [`Mode::SupportBundle`], file of [`Mode::Explain`],
+    /// or signed bundle file of [`Mode::PolicyImport`].
     pub bundle: Option<PathBuf>,
+    /// Format `--explain` output as JSON.
+    pub json: bool,
 }
 
 /// A command line that could not be parsed.
@@ -162,6 +176,7 @@ pub fn parse<I: IntoIterator<Item = OsString>>(args: I) -> Result<Args, CliError
     let mut config = None;
     let mut scenario = None;
     let mut bundle = None;
+    let mut json = false;
     let mut args = args.into_iter().peekable();
     if let Some(first) = args.peek() {
         let first = first.to_string_lossy();
@@ -180,9 +195,23 @@ pub fn parse<I: IntoIterator<Item = OsString>>(args: I) -> Result<Args, CliError
             Some("--seal-image") => set_mode(&mut mode, Mode::SealImage)?,
             Some("--status") => set_mode(&mut mode, Mode::Status)?,
             Some("--show-config") => set_mode(&mut mode, Mode::ShowConfig)?,
+            Some("--explain") => {
+                set_mode(&mut mode, Mode::Explain)?;
+                set_path(&mut bundle, "--explain", args.next())?;
+            }
+            Some("--policy-import") => {
+                set_mode(&mut mode, Mode::PolicyImport)?;
+                set_path(&mut bundle, "--policy-import", args.next())?;
+            }
             Some("--support-bundle") => {
                 set_mode(&mut mode, Mode::SupportBundle)?;
                 set_path(&mut bundle, "--support-bundle", args.next())?;
+            }
+            Some("--json") => {
+                if json {
+                    return Err(CliError::Duplicate("--json"));
+                }
+                json = true;
             }
             Some("-h" | "--help") => return Ok(only(Mode::Help)),
             Some("-V" | "--version") => return Ok(only(Mode::Version)),
@@ -204,6 +233,9 @@ pub fn parse<I: IntoIterator<Item = OsString>>(args: I) -> Result<Args, CliError
     if scenario.is_some() && mode != Mode::Simulate {
         return Err(CliError::WrongMode("--scenario"));
     }
+    if json && mode != Mode::Explain {
+        return Err(CliError::WrongMode("--json"));
+    }
     // The simulator and the seal read no agent configuration.
     if config.is_some() && matches!(mode, Mode::Simulate | Mode::SealImage) {
         return Err(CliError::WrongMode("--config"));
@@ -215,6 +247,7 @@ pub fn parse<I: IntoIterator<Item = OsString>>(args: I) -> Result<Args, CliError
         enroll_token: None,
         unlock_token: None,
         bundle,
+        json,
     })
 }
 
@@ -277,6 +310,7 @@ fn stash(args: &mut impl Iterator<Item = OsString>) -> Result<Args, CliError> {
         enroll_token: Some(token),
         unlock_token: None,
         bundle: None,
+        json: false,
     })
 }
 
@@ -301,6 +335,7 @@ fn only(mode: Mode) -> Args {
         enroll_token: None,
         unlock_token: None,
         bundle: None,
+        json: false,
     }
 }
 
@@ -331,6 +366,7 @@ mod tests {
                 enroll_token: None,
                 unlock_token: None,
                 bundle: None,
+                json: false,
             }
         );
         assert_eq!(
@@ -468,6 +504,37 @@ mod tests {
             Err(CliError::MissingValue("--support-bundle"))
         );
         assert_eq!(
+            parse_strs(&["--explain", "C:\\app.exe", "--json"]).unwrap(),
+            Args {
+                bundle: Some(PathBuf::from("C:\\app.exe")),
+                json: true,
+                ..only(Mode::Explain)
+            }
+        );
+        assert_eq!(
+            parse_strs(&["--explain"]),
+            Err(CliError::MissingValue("--explain"))
+        );
+        assert_eq!(
+            parse_strs(&["--status", "--json"]),
+            Err(CliError::WrongMode("--json"))
+        );
+        assert_eq!(
+            parse_strs(&["--explain", "a.exe", "--json", "--json"]),
+            Err(CliError::Duplicate("--json"))
+        );
+        assert_eq!(
+            parse_strs(&["--policy-import", "bundle.bin"]).unwrap(),
+            Args {
+                bundle: Some(PathBuf::from("bundle.bin")),
+                ..only(Mode::PolicyImport)
+            }
+        );
+        assert_eq!(
+            parse_strs(&["--policy-import"]),
+            Err(CliError::MissingValue("--policy-import"))
+        );
+        assert_eq!(
             parse_strs(&["--status", "--console"]),
             Err(CliError::ConflictingModes)
         );
@@ -475,7 +542,13 @@ mod tests {
             parse_strs(&["--status", "--scenario", "s.toml"]),
             Err(CliError::WrongMode("--scenario"))
         );
-        for flag in ["--status", "--show-config", "--support-bundle"] {
+        for flag in [
+            "--status",
+            "--show-config",
+            "--explain",
+            "--policy-import",
+            "--support-bundle",
+        ] {
             assert!(USAGE.contains(flag));
         }
         assert_eq!(
