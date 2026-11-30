@@ -351,37 +351,80 @@
 <a href=#351 id=351 data-nosnippet>351</a>        <span class="prelude-val">Ok</span>(())
 <a href=#352 id=352 data-nosnippet>352</a>    }
 <a href=#353 id=353 data-nosnippet>353</a>
-<a href=#354 id=354 data-nosnippet>354</a>    <span class="doccomment">/// Whether the running session allows `op`.
-<a href=#355 id=355 data-nosnippet>355</a>    </span><span class="kw">pub fn </span>allows(<span class="kw-2">&amp;</span><span class="self">self</span>, op: Operation) -&gt; bool {
-<a href=#356 id=356 data-nosnippet>356</a>        <span class="self">self</span>.running()
-<a href=#357 id=357 data-nosnippet>357</a>            .is_some_and(|r| r.ops.contains(op) &amp;&amp; <span class="self">self</span>.clock.monotonic() &lt; r.ends)
-<a href=#358 id=358 data-nosnippet>358</a>    }
-<a href=#359 id=359 data-nosnippet>359</a>
-<a href=#360 id=360 data-nosnippet>360</a>    <span class="kw">fn </span>publish(<span class="kw-2">&amp;</span><span class="self">self</span>, allowed: bool) {
-<a href=#361 id=361 data-nosnippet>361</a>        <span class="self">self</span>.stop.send_replace(allowed);
-<a href=#362 id=362 data-nosnippet>362</a>    }
-<a href=#363 id=363 data-nosnippet>363</a>}
-<a href=#364 id=364 data-nosnippet>364</a>
-<a href=#365 id=365 data-nosnippet>365</a><span class="doccomment">/// A guard that never allows `STOP`: used when the break-glass state
-<a href=#366 id=366 data-nosnippet>366</a>/// cannot be opened (fail closed).
-<a href=#367 id=367 data-nosnippet>367</a></span><span class="attr">#[derive(Debug)]
-<a href=#368 id=368 data-nosnippet>368</a></span><span class="kw">pub struct </span>Locked(watch::Sender&lt;bool&gt;);
-<a href=#369 id=369 data-nosnippet>369</a>
-<a href=#370 id=370 data-nosnippet>370</a><span class="kw">impl </span>Default <span class="kw">for </span>Locked {
-<a href=#371 id=371 data-nosnippet>371</a>    <span class="kw">fn </span>default() -&gt; <span class="self">Self </span>{
-<a href=#372 id=372 data-nosnippet>372</a>        <span class="self">Self</span>(watch::channel(<span class="bool-val">false</span>).<span class="number">0</span>)
-<a href=#373 id=373 data-nosnippet>373</a>    }
-<a href=#374 id=374 data-nosnippet>374</a>}
-<a href=#375 id=375 data-nosnippet>375</a>
-<a href=#376 id=376 data-nosnippet>376</a><span class="kw">impl </span>TamperGuard <span class="kw">for </span>Locked {
-<a href=#377 id=377 data-nosnippet>377</a>    <span class="kw">fn </span>stop_permission(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; watch::Receiver&lt;bool&gt; {
-<a href=#378 id=378 data-nosnippet>378</a>        <span class="self">self</span>.<span class="number">0</span>.subscribe()
-<a href=#379 id=379 data-nosnippet>379</a>    }
-<a href=#380 id=380 data-nosnippet>380</a>}
-<a href=#381 id=381 data-nosnippet>381</a>
-<a href=#382 id=382 data-nosnippet>382</a><span class="kw">impl </span>TamperGuard <span class="kw">for </span>Guard {
-<a href=#383 id=383 data-nosnippet>383</a>    <span class="kw">fn </span>stop_permission(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; watch::Receiver&lt;bool&gt; {
-<a href=#384 id=384 data-nosnippet>384</a>        <span class="self">self</span>.stop.subscribe()
-<a href=#385 id=385 data-nosnippet>385</a>    }
-<a href=#386 id=386 data-nosnippet>386</a>}
+<a href=#354 id=354 data-nosnippet>354</a>    <span class="doccomment">/// Persists server-revoked unlock token nonces into protected tamper state
+<a href=#355 id=355 data-nosnippet>355</a>    /// so they can never be redeemed offline, and immediately terminates any
+<a href=#356 id=356 data-nosnippet>356</a>    /// running unlock session opened by one of them (#222). Returns the nonces
+<a href=#357 id=357 data-nosnippet>357</a>    /// that were persisted or already recorded (so the caller can confirm them
+<a href=#358 id=358 data-nosnippet>358</a>    /// back to the server).
+<a href=#359 id=359 data-nosnippet>359</a>    ///
+<a href=#360 id=360 data-nosnippet>360</a>    /// # Errors
+<a href=#361 id=361 data-nosnippet>361</a>    ///
+<a href=#362 id=362 data-nosnippet>362</a>    /// The I/O error writing the protected tamper state.
+<a href=#363 id=363 data-nosnippet>363</a>    </span><span class="kw">pub fn </span>revoke_nonces(
+<a href=#364 id=364 data-nosnippet>364</a>        <span class="kw-2">&amp;</span><span class="self">self</span>,
+<a href=#365 id=365 data-nosnippet>365</a>        nonces: <span class="kw-2">&amp;</span>[[u8; <span class="number">16</span>]],
+<a href=#366 id=366 data-nosnippet>366</a>        retain_until: i64,
+<a href=#367 id=367 data-nosnippet>367</a>    ) -&gt; std::io::Result&lt;Vec&lt;[u8; <span class="number">16</span>]&gt;&gt; {
+<a href=#368 id=368 data-nosnippet>368</a>        <span class="kw">if </span>nonces.is_empty() {
+<a href=#369 id=369 data-nosnippet>369</a>            <span class="kw">return </span><span class="prelude-val">Ok</span>(Vec::new());
+<a href=#370 id=370 data-nosnippet>370</a>        }
+<a href=#371 id=371 data-nosnippet>371</a>        <span class="kw">let </span>applied = <span class="self">self</span>.store.update(|s| {
+<a href=#372 id=372 data-nosnippet>372</a>            <span class="kw">let </span>stored_floor = s.floor;
+<a href=#373 id=373 data-nosnippet>373</a>            s.prune(stored_floor);
+<a href=#374 id=374 data-nosnippet>374</a>            <span class="kw">let </span><span class="kw-2">mut </span>applied = Vec::with_capacity(nonces.len());
+<a href=#375 id=375 data-nosnippet>375</a>            <span class="kw">for </span><span class="kw-2">&amp;</span>nonce <span class="kw">in </span>nonces {
+<a href=#376 id=376 data-nosnippet>376</a>                <span class="kw">match </span>s.revoke_nonce(nonce, retain_until) {
+<a href=#377 id=377 data-nosnippet>377</a>                    <span class="prelude-val">Ok</span>(<span class="kw">_</span>) =&gt; applied.push(nonce),
+<a href=#378 id=378 data-nosnippet>378</a>                    <span class="prelude-val">Err</span>(state::StateError::Full) =&gt; <span class="kw">break</span>,
+<a href=#379 id=379 data-nosnippet>379</a>                    <span class="prelude-val">Err</span>(<span class="kw">_</span>) =&gt; <span class="kw">break</span>,
+<a href=#380 id=380 data-nosnippet>380</a>                }
+<a href=#381 id=381 data-nosnippet>381</a>            }
+<a href=#382 id=382 data-nosnippet>382</a>            <span class="prelude-val">Ok</span>::&lt;<span class="kw">_</span>, std::io::Error&gt;(applied)
+<a href=#383 id=383 data-nosnippet>383</a>        })<span class="question-mark">?</span>;
+<a href=#384 id=384 data-nosnippet>384</a>        <span class="kw">let </span>active_revoked = {
+<a href=#385 id=385 data-nosnippet>385</a>            <span class="kw">let </span><span class="kw-2">mut </span>running = <span class="self">self</span>.running();
+<a href=#386 id=386 data-nosnippet>386</a>            <span class="kw">match </span><span class="kw-2">*</span>running {
+<a href=#387 id=387 data-nosnippet>387</a>                <span class="prelude-val">Some</span>(r) <span class="kw">if </span>applied.contains(<span class="kw-2">&amp;</span>r.token.nonce) =&gt; running.take(),
+<a href=#388 id=388 data-nosnippet>388</a>                <span class="kw">_ </span>=&gt; <span class="prelude-val">None</span>,
+<a href=#389 id=389 data-nosnippet>389</a>            }
+<a href=#390 id=390 data-nosnippet>390</a>        };
+<a href=#391 id=391 data-nosnippet>391</a>        <span class="kw">if let </span><span class="prelude-val">Some</span>(r) = active_revoked {
+<a href=#392 id=392 data-nosnippet>392</a>            <span class="self">self</span>.end(r, events::EndReason::Revoked)<span class="question-mark">?</span>;
+<a href=#393 id=393 data-nosnippet>393</a>        }
+<a href=#394 id=394 data-nosnippet>394</a>        <span class="prelude-val">Ok</span>(applied)
+<a href=#395 id=395 data-nosnippet>395</a>    }
+<a href=#396 id=396 data-nosnippet>396</a>
+<a href=#397 id=397 data-nosnippet>397</a>    <span class="doccomment">/// Whether the running session allows `op`.
+<a href=#398 id=398 data-nosnippet>398</a>    </span><span class="kw">pub fn </span>allows(<span class="kw-2">&amp;</span><span class="self">self</span>, op: Operation) -&gt; bool {
+<a href=#399 id=399 data-nosnippet>399</a>        <span class="self">self</span>.running()
+<a href=#400 id=400 data-nosnippet>400</a>            .is_some_and(|r| r.ops.contains(op) &amp;&amp; <span class="self">self</span>.clock.monotonic() &lt; r.ends)
+<a href=#401 id=401 data-nosnippet>401</a>    }
+<a href=#402 id=402 data-nosnippet>402</a>
+<a href=#403 id=403 data-nosnippet>403</a>    <span class="kw">fn </span>publish(<span class="kw-2">&amp;</span><span class="self">self</span>, allowed: bool) {
+<a href=#404 id=404 data-nosnippet>404</a>        <span class="self">self</span>.stop.send_replace(allowed);
+<a href=#405 id=405 data-nosnippet>405</a>    }
+<a href=#406 id=406 data-nosnippet>406</a>}
+<a href=#407 id=407 data-nosnippet>407</a>
+<a href=#408 id=408 data-nosnippet>408</a><span class="doccomment">/// A guard that never allows `STOP`: used when the break-glass state
+<a href=#409 id=409 data-nosnippet>409</a>/// cannot be opened (fail closed).
+<a href=#410 id=410 data-nosnippet>410</a></span><span class="attr">#[derive(Debug)]
+<a href=#411 id=411 data-nosnippet>411</a></span><span class="kw">pub struct </span>Locked(watch::Sender&lt;bool&gt;);
+<a href=#412 id=412 data-nosnippet>412</a>
+<a href=#413 id=413 data-nosnippet>413</a><span class="kw">impl </span>Default <span class="kw">for </span>Locked {
+<a href=#414 id=414 data-nosnippet>414</a>    <span class="kw">fn </span>default() -&gt; <span class="self">Self </span>{
+<a href=#415 id=415 data-nosnippet>415</a>        <span class="self">Self</span>(watch::channel(<span class="bool-val">false</span>).<span class="number">0</span>)
+<a href=#416 id=416 data-nosnippet>416</a>    }
+<a href=#417 id=417 data-nosnippet>417</a>}
+<a href=#418 id=418 data-nosnippet>418</a>
+<a href=#419 id=419 data-nosnippet>419</a><span class="kw">impl </span>TamperGuard <span class="kw">for </span>Locked {
+<a href=#420 id=420 data-nosnippet>420</a>    <span class="kw">fn </span>stop_permission(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; watch::Receiver&lt;bool&gt; {
+<a href=#421 id=421 data-nosnippet>421</a>        <span class="self">self</span>.<span class="number">0</span>.subscribe()
+<a href=#422 id=422 data-nosnippet>422</a>    }
+<a href=#423 id=423 data-nosnippet>423</a>}
+<a href=#424 id=424 data-nosnippet>424</a>
+<a href=#425 id=425 data-nosnippet>425</a><span class="kw">impl </span>TamperGuard <span class="kw">for </span>Guard {
+<a href=#426 id=426 data-nosnippet>426</a>    <span class="kw">fn </span>stop_permission(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; watch::Receiver&lt;bool&gt; {
+<a href=#427 id=427 data-nosnippet>427</a>        <span class="self">self</span>.stop.subscribe()
+<a href=#428 id=428 data-nosnippet>428</a>    }
+<a href=#429 id=429 data-nosnippet>429</a>}
 </code></pre></div></section></main></body></html>

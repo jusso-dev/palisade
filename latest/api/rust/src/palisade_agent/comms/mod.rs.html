@@ -251,91 +251,102 @@
 <a href=#251 id=251 data-nosnippet>251</a>    <span class="kw">let </span>(anchor, set) = anchor_of(identity, now)<span class="question-mark">?</span>;
 <a href=#252 id=252 data-nosnippet>252</a>    <span class="kw">let </span><span class="kw-2">mut </span>pins: Vec&lt;<span class="kw">_</span>&gt; = set.server_pins().copied().collect();
 <a href=#253 id=253 data-nosnippet>253</a>    pins.push(spki_sha256(<span class="kw-2">&amp;</span>identity.root_key));
-<a href=#254 id=254 data-nosnippet>254</a>    <span class="kw">let </span>tls = tls::client_config(pins, <span class="prelude-val">Some</span>((identity.chain.clone(), identity.key.clone())))
-<a href=#255 id=255 data-nosnippet>255</a>        .map_err(StartError::BadIdentity)<span class="question-mark">?</span>;
-<a href=#256 id=256 data-nosnippet>256</a>    <span class="kw">let </span>endpoint = Endpoint::parse(<span class="kw-2">&amp;</span>identity.checkin_url).map_err(StartError::BadIdentity)<span class="question-mark">?</span>;
-<a href=#257 id=257 data-nosnippet>257</a>    <span class="kw">let </span>proxy = config
-<a href=#258 id=258 data-nosnippet>258</a>        .proxy
-<a href=#259 id=259 data-nosnippet>259</a>        .clone()
-<a href=#260 id=260 data-nosnippet>260</a>        .filter(|<span class="kw">_</span>| !transport::bypasses(<span class="kw-2">&amp;</span>config.no_proxy, <span class="kw-2">&amp;</span>endpoint.host));
-<a href=#261 id=261 data-nosnippet>261</a>    <span class="kw">let </span>trust = <span class="kw">match </span>trust {
-<a href=#262 id=262 data-nosnippet>262</a>        <span class="prelude-val">Some</span>(t) =&gt; {
-<a href=#263 id=263 data-nosnippet>263</a>            t.store(Arc::new(set));
-<a href=#264 id=264 data-nosnippet>264</a>            t
-<a href=#265 id=265 data-nosnippet>265</a>        }
-<a href=#266 id=266 data-nosnippet>266</a>        <span class="prelude-val">None </span>=&gt; Arc::new(ArcSwap::from_pointee(set)),
-<a href=#267 id=267 data-nosnippet>267</a>    };
-<a href=#268 id=268 data-nosnippet>268</a>    <span class="kw">let </span>store = Arc::new(store);
-<a href=#269 id=269 data-nosnippet>269</a>    <span class="prelude-val">Ok</span>(CheckInContext {
-<a href=#270 id=270 data-nosnippet>270</a>        client: Client::new(endpoint, tls, proxy),
-<a href=#271 id=271 data-nosnippet>271</a>        anchor,
-<a href=#272 id=272 data-nosnippet>272</a>        trust,
-<a href=#273 id=273 data-nosnippet>273</a>        cache,
-<a href=#274 id=274 data-nosnippet>274</a>        on_trust: Box::new(<span class="kw">move </span>|envelope| {
-<a href=#275 id=275 data-nosnippet>275</a>            <span class="kw">if let </span><span class="prelude-val">Err</span>(e) = store.update_trust_set(envelope) {
-<a href=#276 id=276 data-nosnippet>276</a>                <span class="macro">tracing::warn!</span>(error = %e, <span class="string">"the new trust set could not be stored"</span>);
-<a href=#277 id=277 data-nosnippet>277</a>            }
-<a href=#278 id=278 data-nosnippet>278</a>        }),
-<a href=#279 id=279 data-nosnippet>279</a>        started: std::time::Instant::now(),
-<a href=#280 id=280 data-nosnippet>280</a>        mode: <span class="prelude-val">None</span>,
-<a href=#281 id=281 data-nosnippet>281</a>        repo: repo::fileid_lib_version().map(|lib| {
-<a href=#282 id=282 data-nosnippet>282</a>            repo::RepoSync::new(
-<a href=#283 id=283 data-nosnippet>283</a>                repo::Outbox::new(lib),
-<a href=#284 id=284 data-nosnippet>284</a>                repo::policy::FileUploadPolicy::default(),
-<a href=#285 id=285 data-nosnippet>285</a>                Box::new(repo::NoFiles) <span class="kw">as </span>Box&lt;<span class="kw">dyn </span>repo::FileAccess&gt;,
-<a href=#286 id=286 data-nosnippet>286</a>            )
-<a href=#287 id=287 data-nosnippet>287</a>        }),
-<a href=#288 id=288 data-nosnippet>288</a>        inventory: <span class="prelude-val">None</span>,
-<a href=#289 id=289 data-nosnippet>289</a>        metered: checkin::cellular,
-<a href=#290 id=290 data-nosnippet>290</a>        health: <span class="prelude-val">None</span>,
-<a href=#291 id=291 data-nosnippet>291</a>    })
-<a href=#292 id=292 data-nosnippet>292</a>}
-<a href=#293 id=293 data-nosnippet>293</a>
-<a href=#294 id=294 data-nosnippet>294</a><span class="doccomment">/// Checks in until `stop` resolves, sleeping between rounds. `now` gives
-<a href=#295 id=295 data-nosnippet>295</a>/// trusted time. A `nudge` cuts the wait after a successful round short for
-<a href=#296 id=296 data-nosnippet>296</a>/// a priority check-in (#67: health got worse), at most once per
-<a href=#297 id=297 data-nosnippet>297</a>/// [`checkin::MIN_NUDGE_GAP`]. It never shortens the backoff or
-<a href=#298 id=298 data-nosnippet>298</a>/// `Retry-After` wait after a failed round; a nudge that arrives then is
-<a href=#299 id=299 data-nosnippet>299</a>/// kept for the wait after the next successful round.
-<a href=#300 id=300 data-nosnippet>300</a></span><span class="kw">pub async fn </span>run(
-<a href=#301 id=301 data-nosnippet>301</a>    <span class="kw-2">mut </span>ctx: CheckInContext,
-<a href=#302 id=302 data-nosnippet>302</a>    now: <span class="kw">impl </span>Fn() -&gt; Timestamp,
-<a href=#303 id=303 data-nosnippet>303</a>    stop: <span class="kw">impl </span>std::future::Future&lt;Output = ()&gt;,
-<a href=#304 id=304 data-nosnippet>304</a>    nudge: <span class="prelude-ty">Option</span>&lt;Arc&lt;tokio::sync::Notify&gt;&gt;,
-<a href=#305 id=305 data-nosnippet>305</a>) -&gt; Round {
-<a href=#306 id=306 data-nosnippet>306</a>    <span class="kw">let </span>nudge = nudge.unwrap_or_default();
-<a href=#307 id=307 data-nosnippet>307</a>    <span class="macro">tokio::pin!</span>(stop);
-<a href=#308 id=308 data-nosnippet>308</a>    <span class="kw">let </span><span class="kw-2">mut </span>interval = checkin::DEFAULT_INTERVAL;
-<a href=#309 id=309 data-nosnippet>309</a>    <span class="kw">let </span><span class="kw-2">mut </span>failures = <span class="number">0u32</span>;
-<a href=#310 id=310 data-nosnippet>310</a>    <span class="kw">loop </span>{
-<a href=#311 id=311 data-nosnippet>311</a>        <span class="kw">let </span>round = ctx.round(now()).<span class="kw">await</span>;
-<a href=#312 id=312 data-nosnippet>312</a>        <span class="kw">let </span>nudgeable = <span class="macro">matches!</span>(round, Round::Ok { .. });
-<a href=#313 id=313 data-nosnippet>313</a>        <span class="kw">let </span>wait = <span class="kw">match </span><span class="kw-2">&amp;</span>round {
-<a href=#314 id=314 data-nosnippet>314</a>            Round::Ok { interval: i, .. } =&gt; {
-<a href=#315 id=315 data-nosnippet>315</a>                failures = <span class="number">0</span>;
-<a href=#316 id=316 data-nosnippet>316</a>                interval = <span class="kw-2">*</span>i;
-<a href=#317 id=317 data-nosnippet>317</a>                checkin::jittered(interval, checkin::random_unit())
-<a href=#318 id=318 data-nosnippet>318</a>            }
-<a href=#319 id=319 data-nosnippet>319</a>            Round::Retry { reason, after } =&gt; {
-<a href=#320 id=320 data-nosnippet>320</a>                <span class="macro">tracing::warn!</span>(reason, failures, <span class="string">"check-in failed"</span>);
-<a href=#321 id=321 data-nosnippet>321</a>                <span class="kw">let </span>backoff = checkin::backoff(failures, interval, checkin::random_unit());
-<a href=#322 id=322 data-nosnippet>322</a>                failures = failures.saturating_add(<span class="number">1</span>);
-<a href=#323 id=323 data-nosnippet>323</a>                after.map_or(backoff, |a| a.max(backoff).min(interval.saturating_mul(<span class="number">4</span>)))
-<a href=#324 id=324 data-nosnippet>324</a>            }
-<a href=#325 id=325 data-nosnippet>325</a>            Round::Rejected =&gt; <span class="kw">return </span>round,
-<a href=#326 id=326 data-nosnippet>326</a>        };
-<a href=#327 id=327 data-nosnippet>327</a>        <span class="kw">let </span>sleep = tokio::time::sleep(wait);
-<a href=#328 id=328 data-nosnippet>328</a>        <span class="macro">tokio::pin!</span>(sleep);
-<a href=#329 id=329 data-nosnippet>329</a>        <span class="macro">tokio::select!</span> {
-<a href=#330 id=330 data-nosnippet>330</a>            () = <span class="kw-2">&amp;mut </span>sleep =&gt; {}
-<a href=#331 id=331 data-nosnippet>331</a>            () = <span class="kw">async </span>{
-<a href=#332 id=332 data-nosnippet>332</a>                nudge.notified().<span class="kw">await</span>;
-<a href=#333 id=333 data-nosnippet>333</a>                <span class="comment">// Never more often than the gap, so a flapping subsystem
-<a href=#334 id=334 data-nosnippet>334</a>                // cannot turn check-ins into a flood.
-<a href=#335 id=335 data-nosnippet>335</a>                </span>tokio::time::sleep(checkin::MIN_NUDGE_GAP).<span class="kw">await</span>;
-<a href=#336 id=336 data-nosnippet>336</a>            }, <span class="kw">if </span>nudgeable =&gt; {}
-<a href=#337 id=337 data-nosnippet>337</a>            () = <span class="kw-2">&amp;mut </span>stop =&gt; <span class="kw">return </span>round,
-<a href=#338 id=338 data-nosnippet>338</a>        }
-<a href=#339 id=339 data-nosnippet>339</a>    }
-<a href=#340 id=340 data-nosnippet>340</a>}
+<a href=#254 id=254 data-nosnippet>254</a>    <span class="kw">let </span>shared_cert = tls::SharedClientIdentity::new(identity.chain.clone(), identity.key.clone());
+<a href=#255 id=255 data-nosnippet>255</a>    <span class="kw">let </span>tls = tls::client_config_with_shared_identity(pins, <span class="prelude-val">Some</span>(shared_cert.clone()))
+<a href=#256 id=256 data-nosnippet>256</a>        .map_err(StartError::BadIdentity)<span class="question-mark">?</span>;
+<a href=#257 id=257 data-nosnippet>257</a>    <span class="kw">let </span>endpoint = Endpoint::parse(<span class="kw-2">&amp;</span>identity.checkin_url).map_err(StartError::BadIdentity)<span class="question-mark">?</span>;
+<a href=#258 id=258 data-nosnippet>258</a>    <span class="kw">let </span>proxy = config
+<a href=#259 id=259 data-nosnippet>259</a>        .proxy
+<a href=#260 id=260 data-nosnippet>260</a>        .clone()
+<a href=#261 id=261 data-nosnippet>261</a>        .filter(|<span class="kw">_</span>| !transport::bypasses(<span class="kw-2">&amp;</span>config.no_proxy, <span class="kw-2">&amp;</span>endpoint.host));
+<a href=#262 id=262 data-nosnippet>262</a>    <span class="kw">let </span>trust = <span class="kw">match </span>trust {
+<a href=#263 id=263 data-nosnippet>263</a>        <span class="prelude-val">Some</span>(t) =&gt; {
+<a href=#264 id=264 data-nosnippet>264</a>            t.store(Arc::new(set));
+<a href=#265 id=265 data-nosnippet>265</a>            t
+<a href=#266 id=266 data-nosnippet>266</a>        }
+<a href=#267 id=267 data-nosnippet>267</a>        <span class="prelude-val">None </span>=&gt; Arc::new(ArcSwap::from_pointee(set)),
+<a href=#268 id=268 data-nosnippet>268</a>    };
+<a href=#269 id=269 data-nosnippet>269</a>    <span class="kw">let </span>store = Arc::new(store);
+<a href=#270 id=270 data-nosnippet>270</a>    <span class="kw">let </span>renew_store = Arc::clone(<span class="kw-2">&amp;</span>store);
+<a href=#271 id=271 data-nosnippet>271</a>    <span class="prelude-val">Ok</span>(CheckInContext {
+<a href=#272 id=272 data-nosnippet>272</a>        client: Client::new(endpoint, tls, proxy),
+<a href=#273 id=273 data-nosnippet>273</a>        anchor,
+<a href=#274 id=274 data-nosnippet>274</a>        trust,
+<a href=#275 id=275 data-nosnippet>275</a>        cache,
+<a href=#276 id=276 data-nosnippet>276</a>        on_trust: Box::new(<span class="kw">move </span>|envelope| {
+<a href=#277 id=277 data-nosnippet>277</a>            <span class="kw">if let </span><span class="prelude-val">Err</span>(e) = store.update_trust_set(envelope) {
+<a href=#278 id=278 data-nosnippet>278</a>                <span class="macro">tracing::warn!</span>(error = %e, <span class="string">"the new trust set could not be stored"</span>);
+<a href=#279 id=279 data-nosnippet>279</a>            }
+<a href=#280 id=280 data-nosnippet>280</a>        }),
+<a href=#281 id=281 data-nosnippet>281</a>        started: std::time::Instant::now(),
+<a href=#282 id=282 data-nosnippet>282</a>        mode: <span class="prelude-val">None</span>,
+<a href=#283 id=283 data-nosnippet>283</a>        repo: repo::fileid_lib_version().map(|lib| {
+<a href=#284 id=284 data-nosnippet>284</a>            repo::RepoSync::new(
+<a href=#285 id=285 data-nosnippet>285</a>                repo::Outbox::new(lib),
+<a href=#286 id=286 data-nosnippet>286</a>                repo::policy::FileUploadPolicy::default(),
+<a href=#287 id=287 data-nosnippet>287</a>                Box::new(repo::NoFiles) <span class="kw">as </span>Box&lt;<span class="kw">dyn </span>repo::FileAccess&gt;,
+<a href=#288 id=288 data-nosnippet>288</a>            )
+<a href=#289 id=289 data-nosnippet>289</a>        }),
+<a href=#290 id=290 data-nosnippet>290</a>        inventory: <span class="prelude-val">None</span>,
+<a href=#291 id=291 data-nosnippet>291</a>        metered: checkin::cellular,
+<a href=#292 id=292 data-nosnippet>292</a>        health: <span class="prelude-val">None</span>,
+<a href=#293 id=293 data-nosnippet>293</a>        device_id: <span class="prelude-val">Some</span>(identity.device),
+<a href=#294 id=294 data-nosnippet>294</a>        current_leaf_der: identity.chain.first().cloned(),
+<a href=#295 id=295 data-nosnippet>295</a>        client_cert: <span class="prelude-val">Some</span>(shared_cert),
+<a href=#296 id=296 data-nosnippet>296</a>        on_renewed: <span class="prelude-val">Some</span>(Box::new(<span class="kw">move </span>|chain, pkcs8| {
+<a href=#297 id=297 data-nosnippet>297</a>            renew_store.update_certificate(chain, pkcs8)
+<a href=#298 id=298 data-nosnippet>298</a>        })),
+<a href=#299 id=299 data-nosnippet>299</a>        guard: <span class="prelude-val">None</span>,
+<a href=#300 id=300 data-nosnippet>300</a>        on_server_time: <span class="prelude-val">None</span>,
+<a href=#301 id=301 data-nosnippet>301</a>        pending_revocation_acks: Vec::new(),
+<a href=#302 id=302 data-nosnippet>302</a>    })
+<a href=#303 id=303 data-nosnippet>303</a>}
+<a href=#304 id=304 data-nosnippet>304</a>
+<a href=#305 id=305 data-nosnippet>305</a><span class="doccomment">/// Checks in until `stop` resolves, sleeping between rounds. `now` gives
+<a href=#306 id=306 data-nosnippet>306</a>/// trusted time. A `nudge` cuts the wait after a successful round short for
+<a href=#307 id=307 data-nosnippet>307</a>/// a priority check-in (#67: health got worse), at most once per
+<a href=#308 id=308 data-nosnippet>308</a>/// [`checkin::MIN_NUDGE_GAP`]. It never shortens the backoff or
+<a href=#309 id=309 data-nosnippet>309</a>/// `Retry-After` wait after a failed round; a nudge that arrives then is
+<a href=#310 id=310 data-nosnippet>310</a>/// kept for the wait after the next successful round.
+<a href=#311 id=311 data-nosnippet>311</a></span><span class="kw">pub async fn </span>run(
+<a href=#312 id=312 data-nosnippet>312</a>    <span class="kw-2">mut </span>ctx: CheckInContext,
+<a href=#313 id=313 data-nosnippet>313</a>    now: <span class="kw">impl </span>Fn() -&gt; Timestamp,
+<a href=#314 id=314 data-nosnippet>314</a>    stop: <span class="kw">impl </span>std::future::Future&lt;Output = ()&gt;,
+<a href=#315 id=315 data-nosnippet>315</a>    nudge: <span class="prelude-ty">Option</span>&lt;Arc&lt;tokio::sync::Notify&gt;&gt;,
+<a href=#316 id=316 data-nosnippet>316</a>) -&gt; Round {
+<a href=#317 id=317 data-nosnippet>317</a>    <span class="kw">let </span>nudge = nudge.unwrap_or_default();
+<a href=#318 id=318 data-nosnippet>318</a>    <span class="macro">tokio::pin!</span>(stop);
+<a href=#319 id=319 data-nosnippet>319</a>    <span class="kw">let </span><span class="kw-2">mut </span>interval = checkin::DEFAULT_INTERVAL;
+<a href=#320 id=320 data-nosnippet>320</a>    <span class="kw">let </span><span class="kw-2">mut </span>failures = <span class="number">0u32</span>;
+<a href=#321 id=321 data-nosnippet>321</a>    <span class="kw">loop </span>{
+<a href=#322 id=322 data-nosnippet>322</a>        <span class="kw">let </span>round = ctx.round(now()).<span class="kw">await</span>;
+<a href=#323 id=323 data-nosnippet>323</a>        <span class="kw">let </span>nudgeable = <span class="macro">matches!</span>(round, Round::Ok { .. });
+<a href=#324 id=324 data-nosnippet>324</a>        <span class="kw">let </span>wait = <span class="kw">match </span><span class="kw-2">&amp;</span>round {
+<a href=#325 id=325 data-nosnippet>325</a>            Round::Ok { interval: i, .. } =&gt; {
+<a href=#326 id=326 data-nosnippet>326</a>                failures = <span class="number">0</span>;
+<a href=#327 id=327 data-nosnippet>327</a>                interval = <span class="kw-2">*</span>i;
+<a href=#328 id=328 data-nosnippet>328</a>                checkin::jittered(interval, checkin::random_unit())
+<a href=#329 id=329 data-nosnippet>329</a>            }
+<a href=#330 id=330 data-nosnippet>330</a>            Round::Retry { reason, after } =&gt; {
+<a href=#331 id=331 data-nosnippet>331</a>                <span class="macro">tracing::warn!</span>(reason, failures, <span class="string">"check-in failed"</span>);
+<a href=#332 id=332 data-nosnippet>332</a>                <span class="kw">let </span>backoff = checkin::backoff(failures, interval, checkin::random_unit());
+<a href=#333 id=333 data-nosnippet>333</a>                failures = failures.saturating_add(<span class="number">1</span>);
+<a href=#334 id=334 data-nosnippet>334</a>                after.map_or(backoff, |a| a.max(backoff).min(interval.saturating_mul(<span class="number">4</span>)))
+<a href=#335 id=335 data-nosnippet>335</a>            }
+<a href=#336 id=336 data-nosnippet>336</a>            Round::Rejected =&gt; <span class="kw">return </span>round,
+<a href=#337 id=337 data-nosnippet>337</a>        };
+<a href=#338 id=338 data-nosnippet>338</a>        <span class="kw">let </span>sleep = tokio::time::sleep(wait);
+<a href=#339 id=339 data-nosnippet>339</a>        <span class="macro">tokio::pin!</span>(sleep);
+<a href=#340 id=340 data-nosnippet>340</a>        <span class="macro">tokio::select!</span> {
+<a href=#341 id=341 data-nosnippet>341</a>            () = <span class="kw-2">&amp;mut </span>sleep =&gt; {}
+<a href=#342 id=342 data-nosnippet>342</a>            () = <span class="kw">async </span>{
+<a href=#343 id=343 data-nosnippet>343</a>                nudge.notified().<span class="kw">await</span>;
+<a href=#344 id=344 data-nosnippet>344</a>                <span class="comment">// Never more often than the gap, so a flapping subsystem
+<a href=#345 id=345 data-nosnippet>345</a>                // cannot turn check-ins into a flood.
+<a href=#346 id=346 data-nosnippet>346</a>                </span>tokio::time::sleep(checkin::MIN_NUDGE_GAP).<span class="kw">await</span>;
+<a href=#347 id=347 data-nosnippet>347</a>            }, <span class="kw">if </span>nudgeable =&gt; {}
+<a href=#348 id=348 data-nosnippet>348</a>            () = <span class="kw-2">&amp;mut </span>stop =&gt; <span class="kw">return </span>round,
+<a href=#349 id=349 data-nosnippet>349</a>        }
+<a href=#350 id=350 data-nosnippet>350</a>    }
+<a href=#351 id=351 data-nosnippet>351</a>}
 </code></pre></div></section></main></body></html>

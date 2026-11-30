@@ -237,92 +237,104 @@
 <a href=#237 id=237 data-nosnippet>237</a>        }
 <a href=#238 id=238 data-nosnippet>238</a>        <span class="prelude-val">None </span>=&gt; server.to_string(),
 <a href=#239 id=239 data-nosnippet>239</a>    };
-<a href=#240 id=240 data-nosnippet>240</a>    <span class="prelude-val">Ok</span>(Identity {
-<a href=#241 id=241 data-nosnippet>241</a>        device: reply.device_id,
-<a href=#242 id=242 data-nosnippet>242</a>        tenant: reply.tenant_id,
-<a href=#243 id=243 data-nosnippet>243</a>        group: reply.group_id,
-<a href=#244 id=244 data-nosnippet>244</a>        chain: reply.chain.iter().map(|c| c.as_bytes().to_vec()).collect(),
-<a href=#245 id=245 data-nosnippet>245</a>        root_key: reply.root_key.into_bytes(),
-<a href=#246 id=246 data-nosnippet>246</a>        trust_set: reply.trust_set.into_bytes(),
-<a href=#247 id=247 data-nosnippet>247</a>        checkin_url,
-<a href=#248 id=248 data-nosnippet>248</a>        key: Arc::new(key),
-<a href=#249 id=249 data-nosnippet>249</a>    })
-<a href=#250 id=250 data-nosnippet>250</a>}
-<a href=#251 id=251 data-nosnippet>251</a>
-<a href=#252 id=252 data-nosnippet>252</a><span class="attr">#[cfg(test)]
-<a href=#253 id=253 data-nosnippet>253</a></span><span class="kw">mod </span>tests {
-<a href=#254 id=254 data-nosnippet>254</a>    <span class="kw">use super</span>::<span class="kw-2">*</span>;
-<a href=#255 id=255 data-nosnippet>255</a>
-<a href=#256 id=256 data-nosnippet>256</a>    <span class="attr">#[test]
-<a href=#257 id=257 data-nosnippet>257</a>    </span><span class="kw">fn </span>pins_parse_strictly() {
-<a href=#258 id=258 data-nosnippet>258</a>        <span class="kw">let </span>hex = <span class="string">"ab"</span>.repeat(<span class="number">32</span>);
-<a href=#259 id=259 data-nosnippet>259</a>        <span class="macro">assert!</span>(parse_pin(<span class="kw-2">&amp;</span><span class="macro">format!</span>(<span class="string">"sha256/{hex}"</span>)).is_ok());
-<a href=#260 id=260 data-nosnippet>260</a>        <span class="macro">assert!</span>(parse_pin(<span class="kw-2">&amp;</span>hex).is_err());
-<a href=#261 id=261 data-nosnippet>261</a>        <span class="macro">assert!</span>(parse_pin(<span class="kw-2">&amp;</span><span class="macro">format!</span>(<span class="string">"sha256/{}"</span>, <span class="string">"AB"</span>.repeat(<span class="number">32</span>))).is_err());
-<a href=#262 id=262 data-nosnippet>262</a>        <span class="macro">assert!</span>(parse_pin(<span class="string">"sha256/abc"</span>).is_err());
-<a href=#263 id=263 data-nosnippet>263</a>    }
-<a href=#264 id=264 data-nosnippet>264</a>
-<a href=#265 id=265 data-nosnippet>265</a>    <span class="attr">#[test]
-<a href=#266 id=266 data-nosnippet>266</a>    </span><span class="kw">fn </span>refusals_are_told_apart_from_retries() {
-<a href=#267 id=267 data-nosnippet>267</a>        <span class="kw">let </span>body = |c: <span class="kw-2">&amp;</span>str| <span class="macro">format!</span>(<span class="string">r#"{{"status":403,"code":"{c}"}}"#</span>).into_bytes();
-<a href=#268 id=268 data-nosnippet>268</a>        <span class="macro">assert!</span>(<span class="macro">matches!</span>(
-<a href=#269 id=269 data-nosnippet>269</a>            refusal(<span class="number">403</span>, <span class="kw-2">&amp;</span>body(<span class="string">"code_rejected"</span>), <span class="prelude-val">None</span>),
-<a href=#270 id=270 data-nosnippet>270</a>            EnrolError::Refused(ErrorCode::CodeRejected)
-<a href=#271 id=271 data-nosnippet>271</a>        ));
-<a href=#272 id=272 data-nosnippet>272</a>        <span class="macro">assert!</span>(<span class="macro">matches!</span>(
-<a href=#273 id=273 data-nosnippet>273</a>            refusal(<span class="number">403</span>, <span class="kw-2">&amp;</span>body(<span class="string">"source_rejected"</span>), <span class="prelude-val">None</span>),
-<a href=#274 id=274 data-nosnippet>274</a>            EnrolError::Refused(ErrorCode::SourceRejected)
-<a href=#275 id=275 data-nosnippet>275</a>        ));
-<a href=#276 id=276 data-nosnippet>276</a>        <span class="macro">assert!</span>(<span class="macro">matches!</span>(
-<a href=#277 id=277 data-nosnippet>277</a>            refusal(<span class="number">403</span>, <span class="kw-2">&amp;</span>body(<span class="string">"hardware_key_required"</span>), <span class="prelude-val">None</span>),
-<a href=#278 id=278 data-nosnippet>278</a>            EnrolError::Refused(ErrorCode::HardwareKeyRequired)
-<a href=#279 id=279 data-nosnippet>279</a>        ));
+<a href=#240 id=240 data-nosnippet>240</a>    <span class="kw">let </span>daily_code_secret = reply
+<a href=#241 id=241 data-nosnippet>241</a>        .daily_code_secret
+<a href=#242 id=242 data-nosnippet>242</a>        .map(|b| {
+<a href=#243 id=243 data-nosnippet>243</a>            <span class="kw">let </span>raw = zeroize::Zeroizing::new(b.into_bytes());
+<a href=#244 id=244 data-nosnippet>244</a>            <span class="kw">let </span>arr: [u8; <span class="number">32</span>] = raw
+<a href=#245 id=245 data-nosnippet>245</a>                .as_slice()
+<a href=#246 id=246 data-nosnippet>246</a>                .try_into()
+<a href=#247 id=247 data-nosnippet>247</a>                .map_err(|<span class="kw">_</span>| bad(<span class="string">"the daily-code secret must be 32 bytes"</span>))<span class="question-mark">?</span>;
+<a href=#248 id=248 data-nosnippet>248</a>            <span class="prelude-val">Ok</span>::&lt;<span class="kw">_</span>, EnrolError&gt;(zeroize::Zeroizing::new(arr))
+<a href=#249 id=249 data-nosnippet>249</a>        })
+<a href=#250 id=250 data-nosnippet>250</a>        .transpose()<span class="question-mark">?</span>;
+<a href=#251 id=251 data-nosnippet>251</a>    <span class="prelude-val">Ok</span>(Identity {
+<a href=#252 id=252 data-nosnippet>252</a>        device: reply.device_id,
+<a href=#253 id=253 data-nosnippet>253</a>        tenant: reply.tenant_id,
+<a href=#254 id=254 data-nosnippet>254</a>        group: reply.group_id,
+<a href=#255 id=255 data-nosnippet>255</a>        chain: reply.chain.iter().map(|c| c.as_bytes().to_vec()).collect(),
+<a href=#256 id=256 data-nosnippet>256</a>        root_key: reply.root_key.into_bytes(),
+<a href=#257 id=257 data-nosnippet>257</a>        trust_set: reply.trust_set.into_bytes(),
+<a href=#258 id=258 data-nosnippet>258</a>        checkin_url,
+<a href=#259 id=259 data-nosnippet>259</a>        key: Arc::new(key),
+<a href=#260 id=260 data-nosnippet>260</a>        daily_code_secret,
+<a href=#261 id=261 data-nosnippet>261</a>    })
+<a href=#262 id=262 data-nosnippet>262</a>}
+<a href=#263 id=263 data-nosnippet>263</a>
+<a href=#264 id=264 data-nosnippet>264</a><span class="attr">#[cfg(test)]
+<a href=#265 id=265 data-nosnippet>265</a></span><span class="kw">mod </span>tests {
+<a href=#266 id=266 data-nosnippet>266</a>    <span class="kw">use super</span>::<span class="kw-2">*</span>;
+<a href=#267 id=267 data-nosnippet>267</a>
+<a href=#268 id=268 data-nosnippet>268</a>    <span class="attr">#[test]
+<a href=#269 id=269 data-nosnippet>269</a>    </span><span class="kw">fn </span>pins_parse_strictly() {
+<a href=#270 id=270 data-nosnippet>270</a>        <span class="kw">let </span>hex = <span class="string">"ab"</span>.repeat(<span class="number">32</span>);
+<a href=#271 id=271 data-nosnippet>271</a>        <span class="macro">assert!</span>(parse_pin(<span class="kw-2">&amp;</span><span class="macro">format!</span>(<span class="string">"sha256/{hex}"</span>)).is_ok());
+<a href=#272 id=272 data-nosnippet>272</a>        <span class="macro">assert!</span>(parse_pin(<span class="kw-2">&amp;</span>hex).is_err());
+<a href=#273 id=273 data-nosnippet>273</a>        <span class="macro">assert!</span>(parse_pin(<span class="kw-2">&amp;</span><span class="macro">format!</span>(<span class="string">"sha256/{}"</span>, <span class="string">"AB"</span>.repeat(<span class="number">32</span>))).is_err());
+<a href=#274 id=274 data-nosnippet>274</a>        <span class="macro">assert!</span>(parse_pin(<span class="string">"sha256/abc"</span>).is_err());
+<a href=#275 id=275 data-nosnippet>275</a>    }
+<a href=#276 id=276 data-nosnippet>276</a>
+<a href=#277 id=277 data-nosnippet>277</a>    <span class="attr">#[test]
+<a href=#278 id=278 data-nosnippet>278</a>    </span><span class="kw">fn </span>refusals_are_told_apart_from_retries() {
+<a href=#279 id=279 data-nosnippet>279</a>        <span class="kw">let </span>body = |c: <span class="kw-2">&amp;</span>str| <span class="macro">format!</span>(<span class="string">r#"{{"status":403,"code":"{c}"}}"#</span>).into_bytes();
 <a href=#280 id=280 data-nosnippet>280</a>        <span class="macro">assert!</span>(<span class="macro">matches!</span>(
-<a href=#281 id=281 data-nosnippet>281</a>            refusal(<span class="number">400</span>, <span class="kw-2">&amp;</span>body(<span class="string">"bad_request"</span>), <span class="prelude-val">None</span>),
-<a href=#282 id=282 data-nosnippet>282</a>            EnrolError::Refused(ErrorCode::BadRequest)
+<a href=#281 id=281 data-nosnippet>281</a>            refusal(<span class="number">403</span>, <span class="kw-2">&amp;</span>body(<span class="string">"code_rejected"</span>), <span class="prelude-val">None</span>),
+<a href=#282 id=282 data-nosnippet>282</a>            EnrolError::Refused(ErrorCode::CodeRejected)
 <a href=#283 id=283 data-nosnippet>283</a>        ));
 <a href=#284 id=284 data-nosnippet>284</a>        <span class="macro">assert!</span>(<span class="macro">matches!</span>(
-<a href=#285 id=285 data-nosnippet>285</a>            refusal(<span class="number">429</span>, <span class="kw-2">&amp;</span>body(<span class="string">"rate_limited"</span>), <span class="prelude-val">Some</span>(<span class="number">30</span>)),
-<a href=#286 id=286 data-nosnippet>286</a>            EnrolError::Retry {
-<a href=#287 id=287 data-nosnippet>287</a>                after: <span class="prelude-val">Some</span>(<span class="number">30</span>),
-<a href=#288 id=288 data-nosnippet>288</a>                ..
-<a href=#289 id=289 data-nosnippet>289</a>            }
-<a href=#290 id=290 data-nosnippet>290</a>        ));
-<a href=#291 id=291 data-nosnippet>291</a>        <span class="macro">assert!</span>(<span class="macro">matches!</span>(
-<a href=#292 id=292 data-nosnippet>292</a>            refusal(<span class="number">503</span>, <span class="string">b"oops"</span>, <span class="prelude-val">None</span>),
-<a href=#293 id=293 data-nosnippet>293</a>            EnrolError::Retry { .. }
-<a href=#294 id=294 data-nosnippet>294</a>        ));
-<a href=#295 id=295 data-nosnippet>295</a>    }
-<a href=#296 id=296 data-nosnippet>296</a>
-<a href=#297 id=297 data-nosnippet>297</a>    <span class="attr">#[test]
-<a href=#298 id=298 data-nosnippet>298</a>    </span><span class="kw">fn </span>the_config_never_prints_the_code() {
-<a href=#299 id=299 data-nosnippet>299</a>        <span class="kw">let </span>c = EnrolConfig {
-<a href=#300 id=300 data-nosnippet>300</a>            server: Endpoint::parse(<span class="string">"https://localhost:8443"</span>).unwrap(),
-<a href=#301 id=301 data-nosnippet>301</a>            code: <span class="string">"SECRETCODE12"</span>.to_owned(),
-<a href=#302 id=302 data-nosnippet>302</a>            ca_pin: Sha256Hex::from_bytes([<span class="number">0</span>; <span class="number">32</span>]),
-<a href=#303 id=303 data-nosnippet>303</a>            proxy: <span class="prelude-val">None</span>,
-<a href=#304 id=304 data-nosnippet>304</a>        };
-<a href=#305 id=305 data-nosnippet>305</a>        <span class="macro">assert!</span>(!<span class="macro">format!</span>(<span class="string">"{c:?}"</span>).contains(<span class="string">"SECRETCODE12"</span>));
-<a href=#306 id=306 data-nosnippet>306</a>        <span class="kw">for </span>e <span class="kw">in </span>[
-<a href=#307 id=307 data-nosnippet>307</a>            EnrolError::Refused(ErrorCode::CodeRejected),
-<a href=#308 id=308 data-nosnippet>308</a>            EnrolError::Retry {
-<a href=#309 id=309 data-nosnippet>309</a>                reason: <span class="string">"x"</span>.to_owned(),
-<a href=#310 id=310 data-nosnippet>310</a>                after: <span class="prelude-val">None</span>,
-<a href=#311 id=311 data-nosnippet>311</a>            },
-<a href=#312 id=312 data-nosnippet>312</a>            EnrolError::PinMismatch,
-<a href=#313 id=313 data-nosnippet>313</a>            EnrolError::BadReply(<span class="string">"x"</span>.to_owned()),
-<a href=#314 id=314 data-nosnippet>314</a>            EnrolError::Local(<span class="string">"x"</span>.to_owned()),
-<a href=#315 id=315 data-nosnippet>315</a>        ] {
-<a href=#316 id=316 data-nosnippet>316</a>            <span class="macro">assert!</span>(!e.to_string().is_empty());
-<a href=#317 id=317 data-nosnippet>317</a>        }
-<a href=#318 id=318 data-nosnippet>318</a>        <span class="macro">assert!</span>(<span class="macro">matches!</span>(
-<a href=#319 id=319 data-nosnippet>319</a>            EnrolError::from(TransportError::PinMismatch),
-<a href=#320 id=320 data-nosnippet>320</a>            EnrolError::PinMismatch
-<a href=#321 id=321 data-nosnippet>321</a>        ));
-<a href=#322 id=322 data-nosnippet>322</a>        <span class="macro">assert!</span>(<span class="macro">matches!</span>(
-<a href=#323 id=323 data-nosnippet>323</a>            EnrolError::from(TransportError::Timeout),
-<a href=#324 id=324 data-nosnippet>324</a>            EnrolError::Retry { .. }
-<a href=#325 id=325 data-nosnippet>325</a>        ));
-<a href=#326 id=326 data-nosnippet>326</a>    }
-<a href=#327 id=327 data-nosnippet>327</a>}
+<a href=#285 id=285 data-nosnippet>285</a>            refusal(<span class="number">403</span>, <span class="kw-2">&amp;</span>body(<span class="string">"source_rejected"</span>), <span class="prelude-val">None</span>),
+<a href=#286 id=286 data-nosnippet>286</a>            EnrolError::Refused(ErrorCode::SourceRejected)
+<a href=#287 id=287 data-nosnippet>287</a>        ));
+<a href=#288 id=288 data-nosnippet>288</a>        <span class="macro">assert!</span>(<span class="macro">matches!</span>(
+<a href=#289 id=289 data-nosnippet>289</a>            refusal(<span class="number">403</span>, <span class="kw-2">&amp;</span>body(<span class="string">"hardware_key_required"</span>), <span class="prelude-val">None</span>),
+<a href=#290 id=290 data-nosnippet>290</a>            EnrolError::Refused(ErrorCode::HardwareKeyRequired)
+<a href=#291 id=291 data-nosnippet>291</a>        ));
+<a href=#292 id=292 data-nosnippet>292</a>        <span class="macro">assert!</span>(<span class="macro">matches!</span>(
+<a href=#293 id=293 data-nosnippet>293</a>            refusal(<span class="number">400</span>, <span class="kw-2">&amp;</span>body(<span class="string">"bad_request"</span>), <span class="prelude-val">None</span>),
+<a href=#294 id=294 data-nosnippet>294</a>            EnrolError::Refused(ErrorCode::BadRequest)
+<a href=#295 id=295 data-nosnippet>295</a>        ));
+<a href=#296 id=296 data-nosnippet>296</a>        <span class="macro">assert!</span>(<span class="macro">matches!</span>(
+<a href=#297 id=297 data-nosnippet>297</a>            refusal(<span class="number">429</span>, <span class="kw-2">&amp;</span>body(<span class="string">"rate_limited"</span>), <span class="prelude-val">Some</span>(<span class="number">30</span>)),
+<a href=#298 id=298 data-nosnippet>298</a>            EnrolError::Retry {
+<a href=#299 id=299 data-nosnippet>299</a>                after: <span class="prelude-val">Some</span>(<span class="number">30</span>),
+<a href=#300 id=300 data-nosnippet>300</a>                ..
+<a href=#301 id=301 data-nosnippet>301</a>            }
+<a href=#302 id=302 data-nosnippet>302</a>        ));
+<a href=#303 id=303 data-nosnippet>303</a>        <span class="macro">assert!</span>(<span class="macro">matches!</span>(
+<a href=#304 id=304 data-nosnippet>304</a>            refusal(<span class="number">503</span>, <span class="string">b"oops"</span>, <span class="prelude-val">None</span>),
+<a href=#305 id=305 data-nosnippet>305</a>            EnrolError::Retry { .. }
+<a href=#306 id=306 data-nosnippet>306</a>        ));
+<a href=#307 id=307 data-nosnippet>307</a>    }
+<a href=#308 id=308 data-nosnippet>308</a>
+<a href=#309 id=309 data-nosnippet>309</a>    <span class="attr">#[test]
+<a href=#310 id=310 data-nosnippet>310</a>    </span><span class="kw">fn </span>the_config_never_prints_the_code() {
+<a href=#311 id=311 data-nosnippet>311</a>        <span class="kw">let </span>c = EnrolConfig {
+<a href=#312 id=312 data-nosnippet>312</a>            server: Endpoint::parse(<span class="string">"https://localhost:8443"</span>).unwrap(),
+<a href=#313 id=313 data-nosnippet>313</a>            code: <span class="string">"SECRETCODE12"</span>.to_owned(),
+<a href=#314 id=314 data-nosnippet>314</a>            ca_pin: Sha256Hex::from_bytes([<span class="number">0</span>; <span class="number">32</span>]),
+<a href=#315 id=315 data-nosnippet>315</a>            proxy: <span class="prelude-val">None</span>,
+<a href=#316 id=316 data-nosnippet>316</a>        };
+<a href=#317 id=317 data-nosnippet>317</a>        <span class="macro">assert!</span>(!<span class="macro">format!</span>(<span class="string">"{c:?}"</span>).contains(<span class="string">"SECRETCODE12"</span>));
+<a href=#318 id=318 data-nosnippet>318</a>        <span class="kw">for </span>e <span class="kw">in </span>[
+<a href=#319 id=319 data-nosnippet>319</a>            EnrolError::Refused(ErrorCode::CodeRejected),
+<a href=#320 id=320 data-nosnippet>320</a>            EnrolError::Retry {
+<a href=#321 id=321 data-nosnippet>321</a>                reason: <span class="string">"x"</span>.to_owned(),
+<a href=#322 id=322 data-nosnippet>322</a>                after: <span class="prelude-val">None</span>,
+<a href=#323 id=323 data-nosnippet>323</a>            },
+<a href=#324 id=324 data-nosnippet>324</a>            EnrolError::PinMismatch,
+<a href=#325 id=325 data-nosnippet>325</a>            EnrolError::BadReply(<span class="string">"x"</span>.to_owned()),
+<a href=#326 id=326 data-nosnippet>326</a>            EnrolError::Local(<span class="string">"x"</span>.to_owned()),
+<a href=#327 id=327 data-nosnippet>327</a>        ] {
+<a href=#328 id=328 data-nosnippet>328</a>            <span class="macro">assert!</span>(!e.to_string().is_empty());
+<a href=#329 id=329 data-nosnippet>329</a>        }
+<a href=#330 id=330 data-nosnippet>330</a>        <span class="macro">assert!</span>(<span class="macro">matches!</span>(
+<a href=#331 id=331 data-nosnippet>331</a>            EnrolError::from(TransportError::PinMismatch),
+<a href=#332 id=332 data-nosnippet>332</a>            EnrolError::PinMismatch
+<a href=#333 id=333 data-nosnippet>333</a>        ));
+<a href=#334 id=334 data-nosnippet>334</a>        <span class="macro">assert!</span>(<span class="macro">matches!</span>(
+<a href=#335 id=335 data-nosnippet>335</a>            EnrolError::from(TransportError::Timeout),
+<a href=#336 id=336 data-nosnippet>336</a>            EnrolError::Retry { .. }
+<a href=#337 id=337 data-nosnippet>337</a>        ));
+<a href=#338 id=338 data-nosnippet>338</a>    }
+<a href=#339 id=339 data-nosnippet>339</a>}
 </code></pre></div></section></main></body></html>
