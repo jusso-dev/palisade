@@ -146,9 +146,9 @@ deferred, as SYSTEM.
   decision on #56 and #220. Its service SID type is unrestricted. Splitting privileges is
   evaluated in #18.
 - **Watchdog.** `PalisadeWatchdog` ("Palisade Watchdog", #56, #220) is registered the same way,
-  with the same recovery, but only by a build that ships `palisade-watchdog.exe`: `dist` defines
+  with the same recovery, whenever the build ships `palisade-watchdog.exe`: `dist` defines
   the WiX variable `Watchdog` from its list of binaries, so the package never registers a service
-  whose executable it does not install. The watchdog binary does not exist yet (#56).
+  whose executable it does not install.
 - **Data.** `%ProgramData%\Palisade\` with `policy`, `queue` and `logs` below it. Each of the
   four folders gets the same protected DACL and SYSTEM as owner, not only by inheritance: SYSTEM
   and Administrators have full control and nobody else has access, even if a user created one of
