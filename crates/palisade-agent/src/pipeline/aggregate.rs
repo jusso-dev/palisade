@@ -90,6 +90,7 @@ fn is_security(ty: EventType) -> bool {
             | EventType::TamperPolicyRollbackSuspected
             | EventType::PolicyEmergencyLoaded
             | EventType::PolicyLkgLoaded
+            | EventType::PolicyModeChanged
             | EventType::PolicySignatureInvalid
             | EventType::PolicyRollbackRejected
             | EventType::DetectionLogCleared

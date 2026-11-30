@@ -306,6 +306,7 @@ pub fn new_event(
         fim: None,
         aggregate: None,
         learning: None,
+        mode_change: None,
     })
 }
 

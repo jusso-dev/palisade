@@ -76,6 +76,12 @@ Whether a class of object is controlled.
 | `audit` | Evaluated, and would-block decisions are reported only. |
 | `enforce` | Evaluated and enforced. |
 
+## CpuPercent
+
+CPU share from `0.01` to `100` percent, with at most two decimal places (for example `"0.5"`, `"1"`, `"25"`).
+
+Type: string; matches `^(100(\.0{1,2})?\|[1-9][0-9]?(\.[0-9]{1,2})?\|0\.(0[1-9]\|[1-9][0-9]?))$`.
+
 ## Date
 
 A calendar date, `YYYY-MM-DD`.
@@ -339,6 +345,16 @@ Whether the user is shown a notification (#11).
 The class of object being evaluated. Scripts are `script.<kind>`.
 
 Values: `executable`, `library`, `driver`, `script.powershell`, `script.batch`, `script.cmd`, `script.vbscript`, `script.jscript`, `script.wsf`, `script.wsc`, `script.python`, `script.java`, `script.reg`, `script.other`, `installer`, `compiled_html`, `html_application`, `control_panel_applet`, `packaged_app`, `command`, `com_object`.
+
+## OnBattery
+
+What background work does when the device is on battery below 20%.
+
+| Value | Meaning |
+|---|---|
+| `pause` | Pause background work until the device is charging or above 20%. |
+| `reduce` | Run background work at a quarter of the burst budget. |
+| `normal` | Run background work as usual. |
 
 ## OnWindowClose
 

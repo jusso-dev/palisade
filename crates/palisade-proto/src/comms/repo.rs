@@ -58,6 +58,8 @@ pub const PATH_REPO_IDENTITIES: &str = "/v1/repo/identities";
 pub const PATH_REPO_FILE: &str = "/v1/repo/file";
 /// A refused file request (POST, mTLS).
 pub const PATH_REPO_FILE_REFUSED: &str = "/v1/repo/file/refused";
+/// An unavailable requested identity (POST, mTLS).
+pub const PATH_REPO_IDENTITY_UNAVAILABLE: &str = "/v1/repo/identities/unavailable";
 
 /// Most hashes in one [`HaveIdentities`].
 pub const MAX_HAVE: usize = 1_000;
@@ -502,6 +504,16 @@ pub struct FileRefused {
     pub reason: RefusalReason,
 }
 
+/// `POST /v1/repo/identities/unavailable`: the agent gave up computing a
+/// requested identity after retrying, so the server may retire any
+/// outstanding recomputation authorisation for it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IdentityUnavailable {
+    /// The content hash the device could not compute an identity for.
+    pub sha256: Sha256Hex,
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
@@ -697,5 +709,15 @@ mod tests {
         let text = serde_json::to_string(&refused).unwrap();
         assert!(text.contains("notice_unavailable"));
         assert_eq!(serde_json::from_str::<FileRefused>(&text).unwrap(), refused);
+        let unavailable = IdentityUnavailable { sha256: sha };
+        let text = serde_json::to_string(&unavailable).unwrap();
+        assert_eq!(
+            serde_json::from_str::<IdentityUnavailable>(&text).unwrap(),
+            unavailable
+        );
+        assert!(
+            serde_json::from_value::<IdentityUnavailable>(json!({"sha256": SHA, "extra": 1}))
+                .is_err()
+        );
     }
 }

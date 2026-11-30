@@ -825,6 +825,7 @@ fn an_agent_baseline_proposes_signer_rules_and_a_hash_remainder() {
         destination: &destination,
         simulation: None,
         catalogue: None,
+        provenance: None,
     };
     let g = source::guardrails(signer, &ctx, &Settings::default());
     assert!(
@@ -851,6 +852,7 @@ fn a_partial_or_imported_baseline_is_never_auto_approvable() {
         destination: &destination,
         simulation: None,
         catalogue: None,
+        provenance: None,
     };
     for p in &props {
         assert!(!p.auto_approvable);

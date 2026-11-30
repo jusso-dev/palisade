@@ -169,6 +169,7 @@ impl Producer {
             fim: None,
             aggregate: None,
             learning: None,
+            mode_change: None,
         };
         Ok(event)
     }

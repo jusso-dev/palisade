@@ -184,6 +184,12 @@ impl Engine {
         }
     }
 
+    /// Replaces the engine's excluded path prefixes, for live policy
+    /// updates (`exclusions.inventory_exclusions`).
+    pub fn set_exclude_paths(&mut self, paths: Vec<String>) {
+        self.scope.exclude_paths = paths;
+    }
+
     /// Scans `source` into `store`, resuming from a saved checkpoint.
     /// `discovery` is [`Discovery::InitialScan`] for the first scan and
     /// [`Discovery::Rescan`] for a reconciliation, which also marks entries

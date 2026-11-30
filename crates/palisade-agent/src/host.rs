@@ -323,19 +323,6 @@ fn with_events(
         )
         .with_clock_jumps(clock.subscribe()),
     );
-    // Resource budgets (#65): the device class from the platform profile
-    // (#68) picks the defaults; the inventory scan follows the governor.
-    let profile = crate::profile::Profile::current();
-    let resources = Arc::new(crate::perf::governor::ResourceGovernor::for_platform(
-        profile.device_class(),
-    ));
-    let inventory = Arc::new(
-        crate::inventory::subsystem::InventorySubsystem::for_platform().with_budgets(
-            resources.decision(),
-            resources.budgets().io_bytes_per_sec(),
-            Vec::new(),
-        ),
-    );
     // Not enrolled until #62: the first-install policy, and every bundle
     // refused. Enrolment supplies the target, store and record key.
     let cache = Arc::new(crate::policy_cache::PolicyCache::unenrolled(
@@ -346,10 +333,25 @@ fn with_events(
         Arc::clone(&cache),
         Arc::new(SystemClock),
     ));
-    // The device's mode over time (#69), from the running policy.
+    // Resource budgets (#65, #446): the device class from the platform profile
+    // (#68) picks the defaults; the policy cache overrides them and supplies
+    // validated performance exclusions.
+    let profile = crate::profile::Profile::current();
+    let resources = Arc::new(
+        crate::perf::governor::ResourceGovernor::for_platform(profile.device_class())
+            .with_policy_cache(Arc::clone(&cache)),
+    );
+    let inventory = Arc::new(
+        crate::inventory::subsystem::InventorySubsystem::for_platform().with_live_budgets(
+            resources.decision(),
+            resources.io_bytes_per_sec(),
+            resources.exclusions(),
+        ),
+    );
+    // The device's mode over time (#69, #447), from the running policy.
     let mode_controller = Arc::new(crate::mode::ModeController::new(
         Arc::new(SystemClock),
-        Arc::new(crate::mode::LogModeSink),
+        Arc::new(events.mode_sink()),
     ));
     let mode = Arc::new(crate::mode::ModeSubsystem::new(
         Arc::clone(&mode_controller),
@@ -380,7 +382,7 @@ fn with_events(
             crate::comms::subsystem::CommsSubsystem::for_platform(c)
                 .with_mode(mode_controller)
                 .with_files(Arc::new(inventory.files()))
-                .reporting(cache)
+                .with_enrolling_cache(cache)
                 .nudged_by(nudge),
         )),
         Ok(None) => {}

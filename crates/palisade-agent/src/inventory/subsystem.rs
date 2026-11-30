@@ -17,7 +17,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -27,6 +27,7 @@ use super::engine::{Engine, Identifier, PollOutcome, Throttle, VolumeSource};
 use super::entry::Discovery;
 use super::scope::{InventoryScope, ScanPriority};
 use super::store::{InventoryStore, MemoryStore};
+use crate::perf::exclusions::Exclusions;
 use crate::perf::throttle::{BudgetThrottle, Meter, Metered, SharedDecision};
 use crate::platform::SystemClock;
 use crate::subsystem::{
@@ -104,12 +105,13 @@ pub struct InventorySubsystem {
     budget: Option<Budget>,
 }
 
-/// The resource budget a scan follows (#65).
+/// The resource budget a scan follows (#65, #446).
 #[derive(Debug, Clone)]
 struct Budget {
     decision: Arc<SharedDecision>,
     meter: Arc<Meter>,
-    io_bytes_per_sec: u64,
+    io_bytes_per_sec: Arc<AtomicU64>,
+    exclusions: Option<Arc<Mutex<Exclusions>>>,
 }
 
 impl std::fmt::Debug for InventorySubsystem {
@@ -150,7 +152,26 @@ impl InventorySubsystem {
         self.budget = Some(Budget {
             decision,
             meter: Arc::new(Meter::default()),
+            io_bytes_per_sec: Arc::new(AtomicU64::new(io_bytes_per_sec)),
+            exclusions: None,
+        });
+        self
+    }
+
+    /// Runs the scans under live policy-backed resource budgets and
+    /// exclusions from [`crate::perf::governor::ResourceGovernor`] (#446).
+    #[must_use]
+    pub fn with_live_budgets(
+        mut self,
+        decision: Arc<SharedDecision>,
+        io_bytes_per_sec: Arc<AtomicU64>,
+        exclusions: Arc<Mutex<Exclusions>>,
+    ) -> Self {
+        self.budget = Some(Budget {
+            decision,
+            meter: Arc::new(Meter::default()),
             io_bytes_per_sec,
+            exclusions: Some(exclusions),
         });
         self
     }
@@ -409,13 +430,25 @@ fn tick_once(this: &InventorySubsystem, worker: &Mutex<Option<Worker>>, stop: &A
         let mut s = this.store.lock().unwrap_or_else(PoisonError::into_inner);
         match &this.budget {
             Some(b) => {
+                if let Some(ex) = &b.exclusions {
+                    let now = SystemClock.now_utc().0.div_euclid(1_000_000);
+                    let mut paths = this.scope.exclude_paths.clone();
+                    let extra = ex
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .inventory_paths(now);
+                    paths.extend(extra);
+                    for engine in &mut w.engines {
+                        engine.set_exclude_paths(paths.clone());
+                    }
+                }
                 let _background = BackgroundThread::enter();
                 let mut throttle = BudgetThrottle::new(
                     Arc::clone(stop),
                     Arc::clone(&b.decision),
                     Arc::clone(&b.meter),
                     &SystemClock,
-                    b.io_bytes_per_sec,
+                    b.io_bytes_per_sec.load(Ordering::Relaxed),
                 );
                 let h = w.tick(&mut *s, &SystemClock, &mut throttle);
                 match (throttle.paused(), h) {

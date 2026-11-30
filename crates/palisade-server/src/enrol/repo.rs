@@ -17,6 +17,9 @@
 //!   chunks. When the last byte arrives the server hashes the whole file
 //!   and keeps it only if the SHA-256 is the one asked for.
 //! - `POST /v1/repo/file/refused` closes a request the agent declined.
+//! - `POST /v1/repo/identities/unavailable` retires an outstanding
+//!   recomputation authorisation when the device gives up computing an
+//!   identity.
 //!
 //! Commands queued for a device ([`FileRepository::queue_command`]) go out
 //! once, in its next check-in reply. Every file request, chunk outcome and
@@ -37,8 +40,8 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use palisade_proto::comms::repo::{
     self, ChunkReply, Command, FileChunk, FileRefused, FileRequest, HaveIdentities, HaveReply,
-    IdentityContent, IdentityRejection, IdentityUpload, LibVersion, Observation, RejectedIdentity,
-    UploadIdentities, UploadReply, UploadState,
+    IdentityContent, IdentityRejection, IdentityUnavailable, IdentityUpload, LibVersion,
+    Observation, RejectedIdentity, UploadIdentities, UploadReply, UploadState,
 };
 use palisade_proto::comms::{ErrorCode, MAX_CHECKIN_BODY};
 use palisade_proto::events::{BoundedVec, HostId, Sha256Hex, TenantId, Timestamp};
@@ -155,6 +158,11 @@ pub trait FileRepository: Send + Sync + std::fmt::Debug {
         refused: &FileRefused,
     ) -> Option<FileRequest>;
 
+    /// Retires an outstanding recomputation authorisation for `(device, sha256)`
+    /// after the device reports that the identity cannot be computed. Returns
+    /// `true` if an authorisation was retired.
+    fn abandon_refresh(&self, tenant: TenantId, device: HostId, sha256: &Sha256Hex) -> bool;
+
     /// The verified contents of `sha256`, if a device uploaded them.
     fn file(&self, tenant: TenantId, sha256: &Sha256Hex) -> Option<Arc<[u8]>>;
 }
@@ -179,17 +187,18 @@ struct RepoState {
     /// The keys of `receipts` in completion order, oldest first.
     receipt_order: VecDeque<(TenantId, palisade_proto::events::Uuid7)>,
     files: BTreeMap<(TenantId, Sha256Hex), Arc<[u8]>>,
-    /// Recomputations sent to a device and not yet answered, so its
-    /// refreshed record may replace one from the same library version.
-    /// At most [`MAX_REFRESHES`]; none is ever evicted, so past it further
-    /// recomputation requests stay queued until one is answered.
-    refreshes: BTreeSet<(TenantId, HostId, Sha256Hex)>,
+    /// Recomputations sent to a device and not yet answered, per tenant, so
+    /// its refreshed record may replace one from the same library version.
+    /// At most [`MAX_REFRESHES`] per tenant; none is ever evicted, so past
+    /// it further recomputation requests for that tenant stay queued until
+    /// one is answered or reported unavailable.
+    refreshes: BTreeMap<TenantId, BTreeSet<(HostId, Sha256Hex)>>,
 }
 
 /// The most completion receipts kept; past it the oldest go.
 const MAX_RECEIPTS: usize = 4096;
 
-/// The most outstanding recomputation authorisations kept.
+/// The most outstanding recomputation authorisations kept per tenant.
 const MAX_REFRESHES: usize = 4096;
 
 impl RepoState {
@@ -255,7 +264,16 @@ impl FileRepository for MemoryRepository {
         }
         let key = (tenant, upload.sha256);
         // Only a recomputation this repository asked the device for.
-        let refresh = upload.refresh && s.refreshes.remove(&(tenant, device, upload.sha256));
+        let refresh = upload.refresh && {
+            let retired = s
+                .refreshes
+                .get_mut(&tenant)
+                .is_some_and(|set| set.remove(&(device, upload.sha256)));
+            if retired && s.refreshes.get(&tenant).is_some_and(BTreeSet::is_empty) {
+                s.refreshes.remove(&tenant);
+            }
+            retired
+        };
         match s.identities.get_mut(&key) {
             Some(existing)
                 if refresh
@@ -373,18 +391,22 @@ impl FileRepository for MemoryRepository {
         while out.len() < max {
             let Some(next) = queue.get(i) else { break };
             let identity = matches!(next, Command::RequestIdentity { .. });
-            // A recomputation also needs an authorisation slot. None is ever
-            // evicted, so the request waits for an answer to free one.
+            // A recomputation also needs an authorisation slot for this
+            // tenant. None is ever evicted, so the request waits for an
+            // answer or unavailability report to free one.
             let refresh = match next {
                 Command::RequestIdentity {
                     sha256,
                     recompute: true,
                     ..
-                } => Some((tenant, device, *sha256)),
+                } => Some((device, *sha256)),
                 _ => None,
             };
-            let no_slot = refresh
-                .is_some_and(|k| s.refreshes.len() >= MAX_REFRESHES && !s.refreshes.contains(&k));
+            let no_slot = refresh.is_some_and(|k| {
+                s.refreshes
+                    .get(&tenant)
+                    .is_some_and(|set| set.len() >= MAX_REFRESHES && !set.contains(&k))
+            });
             if (identity && room == 0) || no_slot {
                 // No room for it: it stays queued, and the commands behind
                 // it still go.
@@ -408,7 +430,7 @@ impl FileRepository for MemoryRepository {
                 room = room.saturating_sub(1);
             }
             if let Some(k) = refresh {
-                s.refreshes.insert(k);
+                s.refreshes.entry(tenant).or_default().insert(k);
             }
             if let Some(c) = queue.remove(i) {
                 out.push(c);
@@ -511,6 +533,18 @@ impl FileRepository for MemoryRepository {
         } else {
             None
         }
+    }
+
+    fn abandon_refresh(&self, tenant: TenantId, device: HostId, sha256: &Sha256Hex) -> bool {
+        let mut s = self.lock();
+        let retired = s
+            .refreshes
+            .get_mut(&tenant)
+            .is_some_and(|set| set.remove(&(device, *sha256)));
+        if retired && s.refreshes.get(&tenant).is_some_and(BTreeSet::is_empty) {
+            s.refreshes.remove(&tenant);
+        }
+        retired
     }
 
     fn file(&self, tenant: TenantId, sha256: &Sha256Hex) -> Option<Arc<[u8]>> {
@@ -690,6 +724,34 @@ pub(super) async fn file_refused(
         }
         None => refuse(StatusCode::NOT_FOUND, ErrorCode::NotFound),
     }
+}
+
+pub(super) async fn identity_unavailable(
+    State(svc): State<Arc<EnrolService>>,
+    cert: Option<Extension<ClientCert>>,
+    body: Bytes,
+) -> Response {
+    let device = match svc.device(cert.as_ref().map(|e| &e.0)) {
+        Ok(d) => d,
+        Err(r) => return r.into_response(),
+    };
+    if body.len() > repo::MAX_CHUNK_REPLY {
+        return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+    }
+    let Ok(unavailable) = serde_json::from_slice::<IdentityUnavailable>(&body) else {
+        return refuse(StatusCode::BAD_REQUEST, ErrorCode::BadRequest);
+    };
+    let retired = svc
+        .repo
+        .abandon_refresh(device.tenant, device.device, &unavailable.sha256);
+    tracing::info!(
+        event = "repo.identity.unavailable",
+        device = %device.device.0,
+        sha256 = %unavailable.sha256,
+        retired,
+        "the device reported a requested identity unavailable"
+    );
+    StatusCode::NO_CONTENT.into_response()
 }
 
 /// Logs a newly queued file request for the admin audit.
@@ -1272,6 +1334,88 @@ mod tests {
             Stored::New
         );
         // Its answer made room: the waiting one goes now.
+        let got = repo.take_commands(tenant(), device(1), 64, COMMAND_BUDGET, 64);
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].id(), big_id(total - 1));
+    }
+
+    #[test]
+    fn unavailable_identities_retire_refresh_authorisations_and_tenants_have_independent_caps() {
+        let repo = MemoryRepository::default();
+        let total = u32::try_from(MAX_REFRESHES).unwrap() + 1;
+        let sha = |n: u32| repo::content_sha256(&n.to_be_bytes());
+        let first = sha(0);
+        assert_eq!(
+            repo.put_identity(
+                tenant(),
+                device(1),
+                &upload(first, "0.1.0"),
+                lib("0.1.0"),
+                now()
+            ),
+            Stored::New
+        );
+        let mut delivered = 0u32;
+        let mut queued = 0u32;
+        while queued < total {
+            for _ in 0..128 {
+                if queued == total {
+                    break;
+                }
+                repo.queue_command(
+                    tenant(),
+                    device(1),
+                    Command::RequestIdentity {
+                        id: big_id(queued),
+                        sha256: sha(queued),
+                        recompute: true,
+                    },
+                );
+                queued += 1;
+            }
+            loop {
+                let got = repo.take_commands(tenant(), device(1), 64, COMMAND_BUDGET, 64);
+                if got.is_empty() {
+                    break;
+                }
+                delivered += u32::try_from(got.len()).unwrap();
+            }
+        }
+        assert_eq!(delivered, total - 1);
+
+        // Another tenant has its own cap and is never blocked by this one.
+        let other = TenantId(
+            palisade_proto::events::Uuid7::from_str("019a0000-0000-7000-8000-000000000099")
+                .unwrap(),
+        );
+        repo.queue_command(
+            other,
+            device(2),
+            Command::RequestIdentity {
+                id: big_id(99_999),
+                sha256: first,
+                recompute: true,
+            },
+        );
+        let other_got = repo.take_commands(other, device(2), 16, COMMAND_BUDGET, 16);
+        assert_eq!(other_got.len(), 1);
+        assert_eq!(other_got[0].id(), big_id(99_999));
+
+        // Reporting the first identity unavailable retires its authorisation
+        // (so a stale refresh upload can no longer overwrite) and frees a slot
+        // so the waiting recomputation proceeds.
+        assert!(repo.abandon_refresh(tenant(), device(1), &first));
+        assert!(!repo.abandon_refresh(tenant(), device(1), &first));
+        assert_eq!(
+            repo.put_identity(
+                tenant(),
+                device(1),
+                &refreshed(first, "stale"),
+                lib("0.1.0"),
+                now()
+            ),
+            Stored::AlreadyKnown
+        );
         let got = repo.take_commands(tenant(), device(1), 64, COMMAND_BUDGET, 64);
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].id(), big_id(total - 1));

@@ -125,11 +125,13 @@ pub enum EventType {
     TamperPolicyRollbackSuspected,
     /// `learning.item`: A file seen during a learning window was learned, or put in the not-learned queue for a decision.
     LearningItem,
+    /// `policy.mode_changed`: The device's enforcement mode changed.
+    PolicyModeChanged,
 }
 
 impl EventType {
     /// Every registered type, in registry order.
-    pub const ALL: [Self; 59] = [
+    pub const ALL: [Self; 60] = [
         Self::ExecDecision,
         Self::LibraryDecision,
         Self::DriverDecision,
@@ -189,6 +191,7 @@ impl EventType {
         Self::PolicySchemaUnsupported,
         Self::TamperPolicyRollbackSuspected,
         Self::LearningItem,
+        Self::PolicyModeChanged,
     ];
 
     /// The dotted name.
@@ -254,6 +257,7 @@ impl EventType {
             Self::PolicySchemaUnsupported => "policy.schema_unsupported",
             Self::TamperPolicyRollbackSuspected => "tamper.policy.rollback_suspected",
             Self::LearningItem => "learning.item",
+            Self::PolicyModeChanged => "policy.mode_changed",
         }
     }
 
@@ -320,6 +324,7 @@ impl EventType {
             Self::PolicySchemaUnsupported => Category::Policy,
             Self::TamperPolicyRollbackSuspected => Category::Agent,
             Self::LearningItem => Category::Policy,
+            Self::PolicyModeChanged => Category::Policy,
         }
     }
 
@@ -386,6 +391,7 @@ impl EventType {
             Self::PolicySchemaUnsupported => Severity::clamped(6),
             Self::TamperPolicyRollbackSuspected => Severity::clamped(9),
             Self::LearningItem => Severity::clamped(2),
+            Self::PolicyModeChanged => Severity::clamped(5),
         }
     }
 
@@ -452,6 +458,7 @@ impl EventType {
             Self::PolicySchemaUnsupported => &[FieldSet::Policy],
             Self::TamperPolicyRollbackSuspected => &[],
             Self::LearningItem => &[FieldSet::File, FieldSet::Learning],
+            Self::PolicyModeChanged => &[FieldSet::ModeChange],
         }
     }
 
@@ -518,6 +525,7 @@ impl EventType {
             Self::PolicySchemaUnsupported => false,
             Self::TamperPolicyRollbackSuspected => false,
             Self::LearningItem => false,
+            Self::PolicyModeChanged => false,
         }
     }
 
@@ -584,6 +592,7 @@ impl EventType {
             Self::PolicySchemaUnsupported => SchemaVersion::new(1, 2, 0),
             Self::TamperPolicyRollbackSuspected => SchemaVersion::new(1, 2, 0),
             Self::LearningItem => SchemaVersion::new(1, 5, 0),
+            Self::PolicyModeChanged => SchemaVersion::new(1, 6, 0),
         }
     }
 
@@ -650,6 +659,7 @@ impl EventType {
             Self::PolicySchemaUnsupported => "A policy bundle uses a schema this agent does not support. It was rejected and the last known good policy stays in force.",
             Self::TamperPolicyRollbackSuspected => "The copies of the policy anti-rollback record disagree, one is missing or corrupt, or no cached policy meets the recorded version.",
             Self::LearningItem => "A file seen during a learning window was learned, or put in the not-learned queue for a decision.",
+            Self::PolicyModeChanged => "The device's enforcement mode changed.",
         }
     }
 }

@@ -12,6 +12,7 @@ Appears at: `/policy`.
 |---|---|---|---|---|---|---|
 | `confirm_permit_all` | string | no |  | 1 to 128 characters | 1.0.0 | The confirmation a catch-all rule that lets objects run needs (#35, #329): exactly `CONFIRM_PERMIT_ALL`. Without it, such a rule is rejected (`permit_all_unconfirmed`). |
 | `description` | string | no |  | at most 4096 characters | 1.0.0 | Free-text description, at most 4096 characters. |
+| `exclusions` | [`PerfExclusions`](perf-exclusions.md) | no |  |  | 1.0.0 | Scoped background performance exclusions (`exclusions.*`) (#65, #446). No performance exclusion bypasses an execution decision. |
 | `governance` | [`GovernanceSettings`](governance-settings.md) | no |  |  | 1.0.0 | Governance settings: justification, review and expiry rules, the policy assistant's severities and counter reporting (#40). |
 | `id` | [`PolicyId`](types.md#policyid) | yes |  |  | 1.0.0 | Stable ID. Renaming the policy never changes it. |
 | `location_profiles` | array of [`LocationProfile`](location-profile.md) | no |  | at most 64 items | 1.0.0 | Named network locations that scopes test with `location_profile` (#38). |
@@ -19,6 +20,7 @@ Appears at: `/policy`.
 | `mode` | [`Mode`](types.md#mode) | yes |  |  | 1.0.0 | The base enforcement mode (#36). `disabled` is not allowed: only a device can be disabled, with a reason and an expiry. |
 | `mode_options` | [`ModeOptions`](mode-options.md) | no |  |  | 1.0.0 | The modes per object type and while disconnected (#36). |
 | `name` | string | yes |  | 1 to 128 characters | 1.0.0 | Display name: 1 to 128 characters, trimmed, no control characters. Uniqueness within a tenant is checked by the server (#10). |
+| `perf` | [`PerfSettings`](perf-settings.md) | no |  |  | 1.0.0 | Resource and performance budget overrides (`perf.*`) (#65, #446). |
 | `precedence_model` | [`PrecedenceModel`](types.md#precedencemodel) | no | `"deny_wins"` |  | 1.0.0 | How matching rules are combined (#35, ADR 0004). |
 | `precedence_options` | [`PrecedenceOptions`](precedence-options.md) | no |  |  | 1.0.0 | Settings of the precedence models (#35). An option the selected model does not use is ignored, with a warning. |
 | `revision` | integer | yes |  | at least 0; format `uint64` | 1.0.0 | Monotonic revision, raised by the server on every change (#10). |

@@ -521,6 +521,7 @@ async fn recommendations(State(s): State<DevBaselines>, Path(id): Path<String>) 
                     destination: &destination,
                     simulation: None,
                     catalogue: None,
+                    provenance: None,
                 };
                 json!({
                     "proposal": p,

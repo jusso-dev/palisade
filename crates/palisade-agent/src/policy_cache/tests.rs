@@ -376,6 +376,26 @@ fn an_unenrolled_device_runs_the_first_install_policy_and_refuses_bundles() {
 }
 
 #[test]
+fn unenrolled_cache_activates_bundles_once_attached() {
+    let dir = TempDir::new("attach");
+    let c = PolicyCache::unenrolled(EngineConfig::default(), Arc::new(BoundedSink::default()));
+    assert_eq!(c.load_startup(ts(T0)).load, Load::FirstInstall);
+    assert!(matches!(
+        c.activate(&signed(1), ts(T0)),
+        Err(ActivateError::NotEnrolled)
+    ));
+
+    let report = c.attach(
+        setup(dir.path(), files(dir.path()), EffectiveMode::ENFORCE),
+        ts(T0),
+    );
+    assert_eq!(report.load, Load::FirstInstall);
+    c.activate(&signed(1), ts(T0)).unwrap();
+    assert_eq!(version(&c), 1);
+    assert!(store(dir.path()).read(CacheFile::Active).unwrap().is_some());
+}
+
+#[test]
 fn first_install_runs_in_audit_mode_until_the_first_bundle() {
     let dir = TempDir::new("first");
     let (c, report) = started(dir.path());

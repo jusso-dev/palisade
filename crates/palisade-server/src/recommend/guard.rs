@@ -108,11 +108,14 @@ pub enum GuardId {
     /// `G018`: the catalogue lists the application as a known malicious
     /// tool.
     KnownMalicious,
+    /// `G019`: at least one file of the recommendation has imported or
+    /// offline evidence only, with no agent evidence (#475).
+    ImportedOnlyEvidence,
 }
 
 impl GuardId {
     /// Every guardrail.
-    pub const ALL: [Self; 18] = [
+    pub const ALL: [Self; 19] = [
         Self::UserWritablePath,
         Self::BroadPath,
         Self::NameOnly,
@@ -131,6 +134,7 @@ impl GuardId {
         Self::SimulationUnavailable,
         Self::CatalogueRisk,
         Self::KnownMalicious,
+        Self::ImportedOnlyEvidence,
     ];
 
     /// The issue's short code, such as `G001`.
@@ -155,6 +159,7 @@ impl GuardId {
             Self::SimulationUnavailable => "G016",
             Self::CatalogueRisk => "G017",
             Self::KnownMalicious => "G018",
+            Self::ImportedOnlyEvidence => "G019",
         }
     }
 
@@ -177,7 +182,8 @@ impl GuardId {
             | Self::RevokedOrExpiredSigner
             | Self::LowEvidence
             | Self::SimulationUnavailable
-            | Self::CatalogueRisk => Severity::Hold,
+            | Self::CatalogueRisk
+            | Self::ImportedOnlyEvidence => Severity::Hold,
             Self::ExcessiveScope | Self::DeveloperArtifacts => Severity::Warn,
         }
     }
@@ -234,6 +240,9 @@ impl GuardId {
             }
             Self::CatalogueRisk => "the catalogue rates this application for review first",
             Self::KnownMalicious => "the catalogue lists this application as a malicious tool",
+            Self::ImportedOnlyEvidence => {
+                "imported or offline evidence alone cannot authorise a rule automatically"
+            }
         }
     }
 }
@@ -410,7 +419,7 @@ impl Settings {
         Ok(())
     }
 
-    fn result(&self, id: GuardId, message: String) -> GuardrailResult {
+    pub(crate) fn result(&self, id: GuardId, message: String) -> GuardrailResult {
         GuardrailResult {
             id,
             severity: self.severity(id),
@@ -632,6 +641,10 @@ pub struct Context<'a> {
     /// The catalogue's assessment of the recommendation's application, if
     /// it matched an entry (#78).
     pub catalogue: Option<&'a crate::catalogue::Assessment>,
+    /// Per-file evidence provenance from [`crate::discovery::merge`], when
+    /// imported or offline discovery sources contributed to the evidence
+    /// (#73, #475).
+    pub provenance: Option<&'a BTreeMap<Sha256Hex, crate::discovery::Provenance>>,
 }
 
 /// Checks the chosen rules of a recommendation.
@@ -818,6 +831,26 @@ pub fn check_proposal(
             out.push(settings.result(
                 GuardId::CatalogueRisk,
                 format!("catalogue entry {}: {}", a.entry, why.join(", ")),
+            ));
+        }
+    }
+
+    // G019: imported-only evidence is held so auto-apply never picks it.
+    if let Some(provenance) = ctx.provenance {
+        let covered: Vec<Sha256Hex> = match &rec.subject {
+            super::Subject::File { sha256 } if rec.evidence.files.is_empty() => vec![*sha256],
+            _ => rec.evidence.files.clone(),
+        };
+        let imported_only = covered.is_empty()
+            || covered.iter().any(|s| {
+                provenance
+                    .get(s)
+                    .is_none_or(crate::discovery::Provenance::imported_only)
+            });
+        if imported_only {
+            out.push(settings.result(
+                GuardId::ImportedOnlyEvidence,
+                "evidence comes only from imported or offline sources; agent evidence is required for automatic approval".to_owned(),
             ));
         }
     }

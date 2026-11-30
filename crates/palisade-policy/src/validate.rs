@@ -14,6 +14,7 @@ mod catch_all;
 mod lifecycle;
 pub(crate) use lifecycle::{governance_mode, governance_problems};
 mod mode;
+mod perf;
 mod precedence;
 mod scope;
 mod unknown;
@@ -276,6 +277,13 @@ pub enum ErrorCode {
     /// An `attribute` rule does not deny or audit, is in a mandatory rule
     /// set, or is also a catch-all (#329).
     InvalidAttributeRule,
+    /// A performance exclusion (`exclusions.*`) has a missing owner or reason,
+    /// a lifetime over a year, a malformed pattern, or overlaps the agent's
+    /// folders or protected OS paths (#65, #446).
+    InvalidExclusion,
+    /// A performance exclusion (`exclusions.*`) narrows background scanning or
+    /// telemetry and therefore weakens visibility (#65, #446, #10). A warning.
+    ExclusionWeakensVisibility,
 }
 
 impl ErrorCode {
@@ -364,6 +372,8 @@ impl ErrorCode {
             Self::CatchAllMissing => "catch_all_missing",
             Self::UserControlledContext => "user_controlled_context",
             Self::InvalidAttributeRule => "invalid_attribute_rule",
+            Self::InvalidExclusion => "invalid_exclusion",
+            Self::ExclusionWeakensVisibility => "exclusion_weakens_visibility",
         }
     }
 
@@ -381,7 +391,8 @@ impl ErrorCode {
             | Self::SignatureStatusRelaxed
             | Self::UnindexedRules
             | Self::CatchAllMissing
-            | Self::UserControlledContext => Severity::Warning,
+            | Self::UserControlledContext
+            | Self::ExclusionWeakensVisibility => Severity::Warning,
             _ => Severity::Error,
         }
     }
@@ -598,6 +609,7 @@ impl Validator {
         self.modes(doc);
         self.unknown(doc);
         self.lifecycle(doc);
+        self.perf_and_exclusions(doc);
         if policy.precedence_model == PrecedenceModel::AllowWins {
             self.push(
                 ErrorCode::AllowWinsNotRecommended,

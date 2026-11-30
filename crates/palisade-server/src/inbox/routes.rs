@@ -486,6 +486,7 @@ async fn review_for(
             destination: &destination,
             simulation: simulation.as_ref(),
             catalogue: None,
+            provenance: None,
         };
         checked.push(review::Checked {
             recommendation: rec,

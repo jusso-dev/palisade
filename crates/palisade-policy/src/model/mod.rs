@@ -19,6 +19,7 @@ pub mod effects;
 pub mod learning;
 pub mod lifecycle;
 pub mod mode;
+pub mod perf;
 pub mod precedence;
 pub mod preset;
 pub(crate) mod settings;
@@ -40,6 +41,10 @@ pub use lifecycle::{
 };
 pub use mode::{ModeOptions, ModeTimeBox};
 pub use palisade_core::{Mode, ObjectType, PolicyId, RuleId, RuleSetId, SchemaVersion, ScriptKind};
+pub use perf::{
+    CpuPercent, OnBattery, PerfBudgets, PerfDeviceClass, PerfExclusion, PerfExclusions,
+    PerfSettings,
+};
 pub use precedence::{AllowTiebreak, PrecedenceOptions, PriorityDirection, TierTiebreak};
 pub use settings::{AdvancedValue, ControlLevel, PolicySettings, TimeZoneBasis};
 pub use tree::{
@@ -134,6 +139,13 @@ pub struct Policy {
     /// policy assistant's severities and counter reporting (#40).
     #[serde(default, skip_serializing_if = "GovernanceSettings::is_default")]
     pub governance: GovernanceSettings,
+    /// Resource and performance budget overrides (`perf.*`) (#65, #446).
+    #[serde(default, skip_serializing_if = "PerfSettings::is_default")]
+    pub perf: PerfSettings,
+    /// Scoped background performance exclusions (`exclusions.*`) (#65, #446).
+    /// No performance exclusion bypasses an execution decision.
+    #[serde(default, skip_serializing_if = "PerfExclusions::is_default")]
+    pub exclusions: PerfExclusions,
     /// The rule sets that apply, in order, by ID.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[schemars(length(max = 1000))]

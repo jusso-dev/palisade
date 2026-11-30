@@ -36,6 +36,10 @@ Schema: [`schemas/policy/v1.json`](https://github.com/jusso-dev/palisade/blob/ma
 - [`NetworkRef`](network-ref.md): A network location test (#38). Address tests match when any local interface address does.
 - [`OnExpire`](on-expire.md): What happens when a rule expires.
 - [`OuRef`](ou-ref.md): A directory organisational unit.
+- [`PerfBudgets`](perf-budgets.md): Optional overrides for the agent's resource budgets (#65, #446). Unset fields keep the device class's built-in defaults.
+- [`PerfExclusion`](perf-exclusion.md): One scoped, accountable performance exclusion (`exclusions.*`) (#65, #446).
+- [`PerfExclusions`](perf-exclusions.md): Scoped performance exclusions (`exclusions.*`) (#65, #446).
+- [`PerfSettings`](perf-settings.md): Resource and performance budget overrides (`perf.*`) (#65, #446).
 - [`Policy`](policy.md): The decision part of a policy: which rule sets apply, and how.
 - [`PolicySettings`](policy-settings.md): Settings that apply to the whole policy. Every field is optional in a document and has the default shown in the schema.
 - [`PrecedenceOptions`](precedence-options.md): Settings of the precedence models. Each is optional in a document.

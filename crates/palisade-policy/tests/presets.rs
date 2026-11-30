@@ -6,10 +6,12 @@
 
 #![allow(clippy::unwrap_used)]
 
+use palisade_core::RuleId;
 use palisade_policy::model::preset::{
-    MAX_METARULE_CONTEXT, PresetError, metarule, publisher_product_version, signed_in_directory,
+    MAX_METARULE_CONTEXT, PresetError, metarule, post_allow_attribute, publisher_product_version,
+    signed_in_directory,
 };
-use palisade_policy::model::{Criterion, Field, Match, Operator};
+use palisade_policy::model::{Action, Criterion, DenyOptions, Field, Match, Operator};
 
 fn settings() -> insta::Settings {
     let mut s = insta::Settings::clone_current();
@@ -124,4 +126,65 @@ fn publisher_product_version_expands_to_a_version_floor() {
     let tree = publisher_product_version("Example Ltd", "Example Editor", "2.0");
     validates(&tree);
     settings().bind(|| insta::assert_json_snapshot!("publisher_product_version", tree));
+}
+
+#[test]
+fn post_allow_attribute_expands_to_a_stage_five_rule() {
+    let id: RuleId = "01936b2e-8c4a-7b3d-9f21-0a1b2c3d4e62".parse().unwrap();
+    let tree = Match::All(vec![
+        Match::Criterion(Criterion::new(
+            Field::ProcessCommandLine,
+            Operator::Regex,
+            [r"(?i)-enc|iex"],
+        )),
+        Match::Criterion(no_values(Field::UserIsAdmin, Operator::IsFalse)),
+    ]);
+    let rule = post_allow_attribute(
+        id,
+        "Block encoded commands for non-admins",
+        tree,
+        Action::Deny(DenyOptions::default()),
+    )
+    .unwrap();
+    assert!(rule.attribute);
+    let json = serde_json::json!({
+        "schema_version": "1.0.0",
+        "policy": {
+            "id": "01936b2e-8c4a-7b3d-9f21-0a1b2c3d4e5f",
+            "name": "Presets",
+            "revision": 1,
+            "mode": "enforce",
+            "rule_sets": ["01936b2e-8c4a-7b3d-9f21-0a1b2c3d4e60"]
+        },
+        "rule_sets": [{
+            "id": "01936b2e-8c4a-7b3d-9f21-0a1b2c3d4e60",
+            "name": "Set",
+            "kind": "mixed",
+            "rules": [rule]
+        }]
+    });
+    let doc = palisade_policy::model::PolicyDocument::from_json(&json.to_string()).unwrap();
+    if let Err(e) = doc.validate() {
+        panic!("{e:#?}");
+    }
+    settings().bind(|| insta::assert_json_snapshot!("post_allow_attribute", rule));
+
+    // Audit is also allowed; allow is rejected.
+    let audit = post_allow_attribute(
+        id,
+        "Audit non-admin run",
+        Match::Criterion(no_values(Field::UserIsAdmin, Operator::IsFalse)),
+        Action::Audit {},
+    );
+    assert!(audit.is_ok());
+    assert_eq!(
+        post_allow_attribute(
+            id,
+            "Invalid allow",
+            Match::Criterion(no_values(Field::UserIsAdmin, Operator::IsFalse)),
+            Action::Allow {},
+        ),
+        Err(PresetError::InvalidAttributeAction)
+    );
+    assert!(!PresetError::InvalidAttributeAction.to_string().is_empty());
 }

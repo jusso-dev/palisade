@@ -168,6 +168,10 @@ impl EnrolService {
                 comms::repo::PATH_REPO_FILE_REFUSED,
                 post(repo::file_refused),
             )
+            .route(
+                comms::repo::PATH_REPO_IDENTITY_UNAVAILABLE,
+                post(repo::identity_unavailable),
+            )
             .with_state(Arc::clone(self))
     }
 

@@ -49,6 +49,17 @@ const WRITTEN_AS_TEXT: [&str; 1] = ["latest"];
 /// `doc` without governance metadata, as the bundle compiler writes it.
 pub(crate) fn without_metadata(mut doc: PolicyDocument) -> PolicyDocument {
     doc.policy.metadata = crate::model::Metadata::default();
+    for e in doc
+        .policy
+        .exclusions
+        .inventory_exclusions
+        .iter_mut()
+        .chain(&mut doc.policy.exclusions.hash_skip_paths)
+        .chain(&mut doc.policy.exclusions.monitoring_exclusions)
+    {
+        e.owner.clear();
+        e.created_at = None;
+    }
     for set in &mut doc.rule_sets {
         set.metadata = crate::model::Metadata::default();
         for rule in &mut set.rules {

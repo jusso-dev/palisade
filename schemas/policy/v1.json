@@ -371,6 +371,11 @@
         }
       ]
     },
+    "CpuPercent": {
+      "description": "CPU share from `0.01` to `100` percent, with at most two decimal places (for example `\"0.5\"`, `\"1\"`, `\"25\"`).",
+      "pattern": "^(100(\\.0{1,2})?|[1-9][0-9]?(\\.[0-9]{1,2})?|0\\.(0[1-9]|[1-9][0-9]?))$",
+      "type": "string"
+    },
     "Criterion": {
       "additionalProperties": false,
       "allOf": [
@@ -2381,6 +2386,26 @@
       ],
       "type": "string"
     },
+    "OnBattery": {
+      "description": "What background work does when the device is on battery below 20%.",
+      "oneOf": [
+        {
+          "const": "pause",
+          "description": "Pause background work until the device is charging or above 20%.",
+          "type": "string"
+        },
+        {
+          "const": "reduce",
+          "description": "Run background work at a quarter of the burst budget.",
+          "type": "string"
+        },
+        {
+          "const": "normal",
+          "description": "Run background work as usual.",
+          "type": "string"
+        }
+      ]
+    },
     "OnExpire": {
       "description": "What happens when a rule expires.",
       "oneOf": [
@@ -2650,6 +2675,251 @@
       ],
       "type": "object"
     },
+    "PerfBudgets": {
+      "additionalProperties": false,
+      "description": "Optional overrides for the agent's resource budgets (#65, #446).\nUnset fields keep the device class's built-in defaults.",
+      "properties": {
+        "cpu_avg_pct": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CpuPercent"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Steady-state average CPU target over 5 minutes, in percent (`0.01`\nto `100`)."
+        },
+        "cpu_burst_pct": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CpuPercent"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Maximum CPU share background work may use while running, in percent\n(`0.01` to `100`, at least `cpu_avg_pct`)."
+        },
+        "disk_space_min_free_mb": {
+          "description": "Minimum free space on the agent's data volume before background\nwork pauses, in MB (`0` to `1048576`).",
+          "format": "uint32",
+          "maximum": 1048576,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "io_read_mbps_background": {
+          "description": "Maximum background read rate for inventory and consistency scans,\nin MB/s (`1` to `10000`).",
+          "format": "uint32",
+          "maximum": 10000,
+          "minimum": 1,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "memory_hard_mb": {
+          "description": "Resident memory threshold above which background work pauses and an\nalert is raised, in MB (above `memory_soft_mb`).",
+          "format": "uint32",
+          "minimum": 17,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "memory_soft_mb": {
+          "description": "Resident memory threshold above which caches shrink, in MB (at\nleast 16, below `memory_hard_mb`).",
+          "format": "uint32",
+          "minimum": 16,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "on_battery": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/OnBattery"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Behaviour of background work when on battery below 20%."
+        }
+      },
+      "type": "object"
+    },
+    "PerfExclusion": {
+      "additionalProperties": false,
+      "description": "One scoped, accountable performance exclusion (`exclusions.*`) (#65,\n#446).",
+      "properties": {
+        "created_at": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Timestamp"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "When the exclusion was created, if recorded. When set, `expires_at`\nmust be after `created_at` and at most one year later."
+        },
+        "expires_at": {
+          "$ref": "#/$defs/Timestamp",
+          "description": "When the exclusion expires."
+        },
+        "owner": {
+          "description": "Who is accountable for this exclusion. Required by validation; stays\non the server (stripped into `metadata_digest` when compiling a\nbundle).",
+          "maxLength": 128,
+          "type": "string"
+        },
+        "pattern": {
+          "description": "An absolute path prefix (such as `D:\\Data\\Builds`), or for\n`monitoring_exclusions` an image path or `sha256:<64 hex>`.",
+          "maxLength": 2048,
+          "minLength": 1,
+          "type": "string"
+        },
+        "reason": {
+          "description": "Why this exclusion is needed.",
+          "maxLength": 1024,
+          "minLength": 1,
+          "type": "string"
+        }
+      },
+      "required": [
+        "pattern",
+        "reason",
+        "expires_at"
+      ],
+      "type": "object"
+    },
+    "PerfExclusions": {
+      "additionalProperties": false,
+      "description": "Scoped performance exclusions (`exclusions.*`) (#65, #446).\n\nOnly the three background-only kinds below are permitted; any other\nexclusion kind is rejected so no performance exclusion can bypass an\nexecution decision. Every exclusion weakens visibility and is flagged\nduring validation and in the console (#10).",
+      "properties": {
+        "hash_skip_paths": {
+          "description": "Large data paths whose non-executable files are classified by\nextension only. Executable files are still hashed.",
+          "items": {
+            "$ref": "#/$defs/PerfExclusion"
+          },
+          "maxItems": 256,
+          "type": "array"
+        },
+        "inventory_exclusions": {
+          "description": "Paths the background inventory and consistency scans do not visit.",
+          "items": {
+            "$ref": "#/$defs/PerfExclusion"
+          },
+          "maxItems": 256,
+          "type": "array"
+        },
+        "monitoring_exclusions": {
+          "description": "Processes (by image path or `sha256:<64 hex>`) whose child activity\nand image loads are not identity-resolved for events. Never bypasses\nenforcement decisions.",
+          "items": {
+            "$ref": "#/$defs/PerfExclusion"
+          },
+          "maxItems": 256,
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
+    "PerfSettings": {
+      "additionalProperties": false,
+      "description": "Resource and performance budget overrides (`perf.*`) (#65, #446).\n\nTop-level fields apply to every device class unless overridden in\n`by_device_class`. Unset fields keep the agent's built-in defaults for\nthe device's class.",
+      "properties": {
+        "by_device_class": {
+          "additionalProperties": {
+            "$ref": "#/$defs/PerfBudgets"
+          },
+          "description": "Per-device-class overrides, applied on top of the policy-wide\nfields above.",
+          "propertyNames": {
+            "enum": [
+              "workstation",
+              "server",
+              "multi_session"
+            ]
+          },
+          "type": "object"
+        },
+        "cpu_avg_pct": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CpuPercent"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Steady-state average CPU target over 5 minutes, in percent (`0.01`\nto `100`)."
+        },
+        "cpu_burst_pct": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CpuPercent"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Maximum CPU share background work may use while running, in percent\n(`0.01` to `100`, at least `cpu_avg_pct`)."
+        },
+        "disk_space_min_free_mb": {
+          "description": "Minimum free space on the agent's data volume before background\nwork pauses, in MB (`0` to `1048576`).",
+          "format": "uint32",
+          "maximum": 1048576,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "io_read_mbps_background": {
+          "description": "Maximum background read rate for inventory and consistency scans,\nin MB/s (`1` to `10000`).",
+          "format": "uint32",
+          "maximum": 10000,
+          "minimum": 1,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "memory_hard_mb": {
+          "description": "Resident memory threshold above which background work pauses and an\nalert is raised, in MB (above `memory_soft_mb`).",
+          "format": "uint32",
+          "minimum": 17,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "memory_soft_mb": {
+          "description": "Resident memory threshold above which caches shrink, in MB (at\nleast 16, below `memory_hard_mb`).",
+          "format": "uint32",
+          "minimum": 16,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "on_battery": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/OnBattery"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Behaviour of background work when on battery below 20%."
+        }
+      },
+      "type": "object"
+    },
     "Pin": {
       "description": "`latest` (the newest version) or one version number.",
       "oneOf": [
@@ -2684,6 +2954,10 @@
             "null"
           ]
         },
+        "exclusions": {
+          "$ref": "#/$defs/PerfExclusions",
+          "description": "Scoped background performance exclusions (`exclusions.*`) (#65, #446).\nNo performance exclusion bypasses an execution decision."
+        },
         "governance": {
           "$ref": "#/$defs/GovernanceSettings",
           "description": "Governance settings: justification, review and expiry rules, the\npolicy assistant's severities and counter reporting (#40)."
@@ -2717,6 +2991,10 @@
           "maxLength": 128,
           "minLength": 1,
           "type": "string"
+        },
+        "perf": {
+          "$ref": "#/$defs/PerfSettings",
+          "description": "Resource and performance budget overrides (`perf.*`) (#65, #446)."
         },
         "precedence_model": {
           "$ref": "#/$defs/PrecedenceModel",
