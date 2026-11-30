@@ -346,7 +346,7 @@ struct Locked {
 pub struct PolicyCache {
     active: ArcSwap<Active>,
     locked: Mutex<Locked>,
-    setup: Option<CacheSetup>,
+    setup: std::sync::OnceLock<CacheSetup>,
     engine: EngineConfig,
     stale_after: StaleAfter,
     facts: AgentFacts,
@@ -366,8 +366,8 @@ impl PolicyCache {
     }
 
     /// A cache for a device that is not enrolled: it runs the first-install
-    /// policy and refuses every bundle. Enrolment (#62) replaces it with
-    /// [`Self::new`].
+    /// policy and refuses every bundle until [`Self::attach`] supplies the
+    /// enrolled device's [`CacheSetup`].
     pub fn unenrolled(engine: EngineConfig, events: Arc<dyn PolicyEventSink>) -> Self {
         Self::with(
             None,
@@ -385,6 +385,10 @@ impl PolicyCache {
         facts: AgentFacts,
         events: Arc<dyn PolicyEventSink>,
     ) -> Self {
+        let cell = std::sync::OnceLock::new();
+        if let Some(s) = setup {
+            let _ = cell.set(s);
+        }
         Self {
             active: ArcSwap::from_pointee(Active::builtin(Builtin::Emergency, &facts, engine)),
             locked: Mutex::new(Locked {
@@ -393,12 +397,40 @@ impl PolicyCache {
                 last_received: None,
                 last_rejection: None,
             }),
-            setup,
+            setup: cell,
             engine,
             stale_after,
             facts,
             events,
         }
+    }
+
+    /// Attaches an enrolled device's [`CacheSetup`] to an unenrolled cache
+    /// and runs startup loading under the activation lock. If the cache is
+    /// already attached, keeps the existing setup and returns its current
+    /// load without replacing it. Blocking I/O: call from a blocking thread.
+    pub fn attach(&self, setup: CacheSetup, now: Timestamp) -> StartupReport {
+        let mut locked = self.lock();
+        if self.setup.set(setup).is_err() {
+            return StartupReport {
+                load: self.current().load,
+                findings: Vec::new(),
+                rapid_check_in: false,
+                io_errors: Vec::new(),
+            };
+        }
+        let Some(setup) = self.setup.get() else {
+            return StartupReport {
+                load: self.current().load,
+                findings: Vec::new(),
+                rapid_check_in: false,
+                io_errors: Vec::new(),
+            };
+        };
+        let report = self.startup_locked(setup, &mut locked, now);
+        drop(locked);
+        self.emit_findings(&report);
+        report
     }
 
     /// Where the cache's events go.
@@ -432,7 +464,7 @@ impl PolicyCache {
     /// Blocking I/O: call it from a blocking thread.
     pub fn load_startup(&self, now: Timestamp) -> StartupReport {
         let mut locked = self.lock();
-        let Some(setup) = &self.setup else {
+        let Some(setup) = self.setup.get() else {
             self.active.store(Arc::new(Active::builtin(
                 Builtin::FirstInstall,
                 &self.facts,
@@ -557,7 +589,7 @@ impl PolicyCache {
     ///
     /// [`ActivateError`]; the current policy then stays in force.
     pub fn activate(&self, file: &[u8], now: Timestamp) -> Result<Activated, ActivateError> {
-        let Some(setup) = &self.setup else {
+        let Some(setup) = self.setup.get() else {
             return Err(ActivateError::NotEnrolled);
         };
         let mut locked = self.lock();
@@ -728,7 +760,7 @@ impl PolicyCache {
     /// back. Each finding raises an event. Blocking I/O: call it from a
     /// blocking thread.
     pub fn reverify(&self, now: Timestamp) -> Reverified {
-        let Some(setup) = &self.setup else {
+        let Some(setup) = self.setup.get() else {
             return Reverified::Builtin;
         };
         let mut locked = self.lock();

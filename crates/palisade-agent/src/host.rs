@@ -380,7 +380,7 @@ fn with_events(
             crate::comms::subsystem::CommsSubsystem::for_platform(c)
                 .with_mode(mode_controller)
                 .with_files(Arc::new(inventory.files()))
-                .reporting(cache)
+                .with_enrolling_cache(cache)
                 .nudged_by(nudge),
         )),
         Ok(None) => {}

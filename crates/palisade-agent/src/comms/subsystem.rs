@@ -41,6 +41,9 @@ pub struct CommsSubsystem {
     hostname: String,
     trust: Option<SharedTrust>,
     cache: Option<Arc<PolicyCache>>,
+    /// Unenrolled cache attached once enrolment (or identity load) gives
+    /// the device its tenant, group and trust set (#61, #451).
+    enrolling_cache: Option<Arc<PolicyCache>>,
     mode: Option<Arc<ModeController>>,
     files: Option<Arc<dyn FileAccess>>,
     /// The cache whose state the health report describes (#67). Read
@@ -78,6 +81,7 @@ impl CommsSubsystem {
             hostname,
             trust: None,
             cache: None,
+            enrolling_cache: None,
             mode: None,
             files: None,
             reported: None,
@@ -122,6 +126,15 @@ impl CommsSubsystem {
         self
     }
 
+    /// Attaches an unenrolled [`PolicyCache`] once the device enrols or loads
+    /// its stored identity, then delivers policy bundles to it and reports
+    /// its status in check-in health (#61, #451).
+    #[must_use]
+    pub fn with_enrolling_cache(mut self, cache: Arc<PolicyCache>) -> Self {
+        self.enrolling_cache = Some(cache);
+        self
+    }
+
     /// Reports the device's mode in each check-in, and anchors the mode
     /// controller's trusted time to each authenticated reply (#69).
     #[must_use]
@@ -151,7 +164,11 @@ impl CommsSubsystem {
         let report = ctx.report_source();
         Arc::new(move || {
             let report = report.as_ref().and_then(|r| r())?;
-            let cache = this.cache.as_ref().or(this.reported.as_ref());
+            let cache = this
+                .cache
+                .as_ref()
+                .or(this.enrolling_cache.as_ref())
+                .or(this.reported.as_ref());
             let facts = cache.map(|c| crate::health::policy_facts(c, this.now()));
             Some(crate::health::detail(&report, facts.as_ref()))
         })
@@ -186,6 +203,59 @@ impl CommsSubsystem {
             self.cache.clone(),
             self.now(),
         )?;
+        if ctx.cache.is_none()
+            && let Some(cache) = self.enrolling_cache.clone()
+        {
+            let record_protector = (self.protector)().map_err(StartError::Identity)?;
+            let data_dir = self.config.data_dir.clone();
+            let target = palisade_proto::policy_bundle::Target {
+                tenant: identity.tenant,
+                scope: palisade_proto::policy_bundle::Scope::Group(identity.group),
+            };
+            let trust = Arc::clone(&ctx.trust);
+            let attach_cache = Arc::clone(&cache);
+            let now = self.now();
+            tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+                let key = crate::tamper::keys::record_key(&data_dir, record_protector.as_ref())?;
+                let store = crate::policy_cache::PolicyStore::open(data_dir.join("policy"))?;
+                let record_dir = data_dir.join("record");
+                let records = Box::new(crate::policy_cache::ProtectedRecordStore::new(
+                    vec![
+                        Box::new(crate::policy_cache::FileSlot::new(
+                            record_dir.join("record.1"),
+                        )?),
+                        Box::new(crate::policy_cache::FileSlot::new(
+                            record_dir.join("record.2"),
+                        )?),
+                    ],
+                    record_protector,
+                ));
+                let setup = crate::policy_cache::CacheSetup {
+                    target,
+                    store,
+                    records,
+                    key,
+                    verifier: Box::new(crate::policy_cache::SignedEnvelopes::new(trust)),
+                    facts: crate::policy_cache::AgentFacts::default(),
+                    events: Arc::clone(attach_cache.events()),
+                    mode: palisade_proto::policy_bundle::EffectiveMode::ENFORCE,
+                    stale_after: palisade_proto::policy_bundle::stale::StaleAfter::DEFAULT,
+                    engine: palisade_policy::engine::EngineConfig::default(),
+                };
+                let report = attach_cache.attach(setup, now);
+                tracing::info!(
+                    event = "policy.cache.attached",
+                    load = ?report.load,
+                    findings = report.findings.len(),
+                    "enrolled policy cache attached"
+                );
+                Ok(())
+            })
+            .await
+            .map_err(|e| StartError::Identity(std::io::Error::other(e.to_string())))?
+            .map_err(StartError::Identity)?;
+            ctx.cache = Some(cache);
+        }
         ctx.mode = self.mode.clone();
         if let (Some(repo), Some(files)) = (ctx.repo.as_mut(), self.files.clone()) {
             repo.set_files(Box::new(files));

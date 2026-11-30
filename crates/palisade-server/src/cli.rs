@@ -64,6 +64,10 @@ enum Command {
         /// The agent listener port (check-in).
         #[arg(long, default_value_t = 8444)]
         agent_port: u16,
+        /// Optional policy document (JSON) or canonical CBOR bundle to sign
+        /// and publish for the development group at startup (#451).
+        #[arg(long, value_name = "PATH")]
+        policy: Option<PathBuf>,
     },
     /// Development only: print a single-use break-glass unlock token (#222)
     /// for DEVICE, valid for an hour, signed with the unlock key a
@@ -108,7 +112,8 @@ pub fn run() -> ExitCode {
             dir,
             admin_port,
             agent_port,
-        } => dev_server(&dir, admin_port, agent_port),
+            policy,
+        } => dev_server(&dir, admin_port, agent_port, policy.as_deref()),
         Command::DevUnlock { dir, device, op } => dev_unlock(&dir, &device, &op),
     }
 }
@@ -245,7 +250,7 @@ fn serve(path: Option<&Path>) -> ExitCode {
     runtime.block_on(serve_async(config))
 }
 
-fn dev_server(dir: &Path, admin_port: u16, agent_port: u16) -> ExitCode {
+fn dev_server(dir: &Path, admin_port: u16, agent_port: u16, policy: Option<&Path>) -> ExitCode {
     use crate::enrol::{EnrolSettings, dev::DevServer};
     use palisade_proto::events::DnsName;
     if let Err(e) = telemetry::init_json(LevelFilter::INFO) {
@@ -280,6 +285,19 @@ fn dev_server(dir: &Path, admin_port: u16, agent_port: u16) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    if let Some(policy_path) = policy {
+        let bytes = match std::fs::read(policy_path) {
+            Ok(b) => b,
+            Err(e) => {
+                eprintln!("error: cannot read {}: {e}", policy_path.display());
+                return ExitCode::from(EXIT_CONFIG);
+            }
+        };
+        if let Err(e) = dev.publish_input(&bytes) {
+            eprintln!("error: cannot publish {}: {e}", policy_path.display());
+            return ExitCode::from(EXIT_CONFIG);
+        }
+    }
     let toml = format!(
         "# Written by `palisade-server dev-server`. Development only.\n\
          [tls]\ncert_file = {:?}\nkey_file = {:?}\n\

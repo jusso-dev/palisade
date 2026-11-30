@@ -155,11 +155,6 @@ pub const SCENARIOS: &[Scenario] = &[
     ),
 ];
 
-/// Why `policy-delivery` cannot run yet. The dev server has no way to
-/// publish a bundle from outside the process.
-pub const POLICY_DELIVERY_PENDING: &str =
-    "the dev server cannot publish a policy bundle from outside its process yet (#451)";
-
 /// Looks a scenario up by name.
 pub fn find(name: &str) -> Option<&'static Scenario> {
     SCENARIOS.iter().find(|s| s.name == name)
@@ -799,6 +794,40 @@ pub fn count_server_events(log: &str, event: &str) -> usize {
         .count()
 }
 
+/// Whether the dev server's JSON log contains an `agent.checkin` line whose
+/// `policy_version` equals `version` (#451).
+pub fn checkin_reported_policy_version(log: &str, version: u64) -> bool {
+    log.lines()
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .filter(|v| {
+            v.pointer("/fields/event").and_then(|e| e.as_str()) == Some("agent.checkin")
+                || v.get("event").and_then(|e| e.as_str()) == Some("agent.checkin")
+        })
+        .any(|v| {
+            v.pointer("/fields/policy_version")
+                .or_else(|| v.get("policy_version"))
+                .and_then(serde_json::Value::as_u64)
+                == Some(version)
+        })
+}
+
+/// A minimal valid audit-mode policy document (JSON) at `revision`, for
+/// `POST /dev/v1/policy` in the `policy-delivery` scenario (#451).
+pub fn dev_audit_policy_json(revision: u64) -> String {
+    serde_json::json!({
+        "schema_version": "1.0.0",
+        "policy": {
+            "id": "019a0000-0000-7000-8000-0000000000d1",
+            "name": "Hosted VM harness audit policy",
+            "revision": revision.max(1),
+            "mode": "audit",
+            "rule_sets": []
+        },
+        "rule_sets": []
+    })
+    .to_string()
+}
+
 /// The version in a package name, `Palisade-<version>-<arch>.msi`.
 pub fn package_version(file_name: &str) -> Option<&str> {
     let rest = file_name.strip_prefix("Palisade-")?.strip_suffix(".msi")?;
@@ -1331,6 +1360,16 @@ not json
 "#;
         assert_eq!(count_server_events(log, "agent.checkin"), 2);
         assert_eq!(count_server_events(log, "enrol.succeeded"), 1);
+        let policy_log = r#"{"fields":{"event":"agent.checkin","policy_version":0}}
+{"fields":{"event":"agent.checkin","policy_version":3}}
+"#;
+        assert!(checkin_reported_policy_version(policy_log, 0));
+        assert!(checkin_reported_policy_version(policy_log, 3));
+        assert!(!checkin_reported_policy_version(policy_log, 2));
+        let policy_doc: serde_json::Value =
+            serde_json::from_str(&dev_audit_policy_json(1)).unwrap();
+        assert_eq!(policy_doc["policy"]["mode"], "audit");
+        assert_eq!(policy_doc["policy"]["revision"], 1);
         assert_eq!(package_version("Palisade-0.1.1-arm64.msi"), Some("0.1.1"));
         assert_eq!(
             package_version("Palisade-0.2.0-rc.1-x64.msi"),

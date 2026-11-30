@@ -1076,3 +1076,73 @@ async fn the_inbox_lists_unhandled_applications_and_approval_goes_through_review
     }
     env.running.shutdown().await;
 }
+
+#[tokio::test]
+async fn dev_publish_policy_signs_json_and_raw_bundles_for_enrolled_agents() {
+    let env = start().await;
+    let admin = || client(&env, None);
+    let (mtls, _) = enrolled(&env, 42).await;
+
+    // 1. Minimal audit-mode policy JSON (same shape as xtask's policy-delivery).
+    let policy_json = serde_json::json!({
+        "schema_version": "1.0.0",
+        "policy": {
+            "id": "019a0000-0000-7000-8000-0000000000d1",
+            "name": "Hosted VM harness audit policy",
+            "revision": 1,
+            "mode": "audit",
+            "rule_sets": []
+        },
+        "rule_sets": []
+    });
+    let r = send(
+        admin(),
+        env.admin,
+        &post("/dev/v1/policy", policy_json.to_string().as_bytes()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(r.status, 200, "{}", r.body);
+    let published = r.json();
+    assert_eq!(published["policy_version"], 1);
+    let hash = published["bundle_hash"].as_str().unwrap().to_owned();
+
+    // Check-in advertises version 1 and the exact bundle hash.
+    let r = send(
+        mtls.clone(),
+        env.agent,
+        &post("/v1/checkin", &check_in_body()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(r.status, 200, "{}", r.body);
+    let ci: CheckInResponse = serde_json::from_str(&r.body).unwrap();
+    assert_eq!(ci.policy_version, Some(1));
+    assert_eq!(
+        ci.bundle_hash.map(|h| h.to_string()).as_deref(),
+        Some(hash.as_str())
+    );
+
+    // GET /v1/policy returns a non-empty signed envelope.
+    let r = send(mtls.clone(), env.agent, &get_request("/v1/policy"))
+        .await
+        .unwrap();
+    assert_eq!(r.status, 200);
+    assert!(!r.body.is_empty());
+
+    // 2. Raw canonical CBOR bundle at version 3.
+    let raw = audit_bundle(&"aa".repeat(32));
+    let r = send(admin(), env.admin, &post("/dev/v1/policy", &raw))
+        .await
+        .unwrap();
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(r.json()["policy_version"], 3);
+
+    // 3. Invalid payload is rejected with 400.
+    let r = send(admin(), env.admin, &post("/dev/v1/policy", b"not valid"))
+        .await
+        .unwrap();
+    assert_eq!(r.status, 400);
+
+    env.running.shutdown().await;
+}

@@ -249,15 +249,22 @@ impl DevServer {
     ///   [`palisade_proto::comms::repo::Command`] (JSON) for a device.
     /// - `GET /dev/v1/repo/identities/{sha256}` returns a stored identity.
     /// - `GET /dev/v1/repo/files/{sha256}` returns a verified file.
+    /// - `POST /dev/v1/policy` signs and publishes a policy bundle (raw
+    ///   canonical CBOR bundle or JSON `PolicyDocument`) for the development
+    ///   group (#451).
     pub fn dev_routes(&self) -> axum::Router {
         use axum::routing::{get, post};
         axum::Router::new()
             .route("/dev/v1/devices/{device}/commands", post(dev_command))
             .route("/dev/v1/repo/identities/{sha256}", get(dev_identity))
             .route("/dev/v1/repo/files/{sha256}", get(dev_file))
+            .route("/dev/v1/policy", post(dev_publish_policy))
             .with_state(DevState {
                 service: Arc::clone(&self.service),
                 repo: Arc::clone(&self.repo),
+                store: Arc::clone(&self.store),
+                authority: Arc::clone(&self.authority),
+                clock: Arc::clone(&self.clock),
             })
     }
 
@@ -368,6 +375,22 @@ impl DevServer {
         );
         Ok(())
     }
+
+    /// Publishes either a JSON `PolicyDocument` (compiled into a canonical
+    /// bundle targeting the development tenant and group) or a raw canonical
+    /// CBOR policy bundle, signing it with the development authority (#451).
+    /// Returns `(policy_version, bundle_hash)`.
+    ///
+    /// # Errors
+    ///
+    /// [`AuthorityError`] if the document or bundle is invalid, fails
+    /// compilation, or cannot be signed.
+    pub fn publish_input(
+        &self,
+        bytes: &[u8],
+    ) -> Result<(u64, palisade_proto::events::Sha256Hex), AuthorityError> {
+        publish_input_with(&self.store, &self.authority, self.clock.as_ref(), bytes)
+    }
 }
 
 /// Signs a single-use break-glass unlock token (#222) for `device` in the
@@ -443,10 +466,111 @@ pub fn issue_unlock(
 struct DevState {
     service: Arc<EnrolService>,
     repo: Arc<MemoryRepository>,
+    store: Arc<MemoryStore>,
+    authority: Arc<Authority>,
+    clock: Arc<dyn Clock + Send + Sync>,
 }
 
 fn dev_tenant() -> Option<TenantId> {
     DEV_TENANT.parse().ok().map(TenantId)
+}
+
+fn publish_input_with(
+    store: &MemoryStore,
+    authority: &Authority,
+    clock: &dyn Clock,
+    bytes: &[u8],
+) -> Result<(u64, palisade_proto::events::Sha256Hex), AuthorityError> {
+    let tenant: Uuid7 = DEV_TENANT
+        .parse()
+        .map_err(|_| AuthorityError("bad development tenant".to_owned()))?;
+    let group: Uuid7 = DEV_GROUP
+        .parse()
+        .map_err(|_| AuthorityError("bad development group".to_owned()))?;
+    let trimmed = bytes
+        .iter()
+        .position(|b| !b.is_ascii_whitespace())
+        .map_or(&[][..], |i| &bytes[i..]);
+    let (bundle, version): (Vec<u8>, u64) = if trimmed.starts_with(b"{") {
+        let json = std::str::from_utf8(bytes)
+            .map_err(|e| AuthorityError(format!("policy JSON is not UTF-8: {e}")))?;
+        let doc = palisade_policy::model::PolicyDocument::from_json(json)
+            .map_err(|e| AuthorityError(format!("invalid policy JSON: {e}")))?;
+        let version = doc.policy.revision.max(1);
+        let policy_id = doc.policy.id;
+        let schema_version = doc.schema_version;
+        let validated = doc
+            .validate()
+            .map_err(|e| AuthorityError(format!("policy validation failed: {e:?}")))?;
+        let mut header = palisade_policy::bundle::Header::new(
+            palisade_policy::bundle::Target {
+                tenant,
+                scope: palisade_policy::bundle::TargetScope::Group(group),
+            },
+            version,
+            clock.now().unix_micros(),
+        );
+        header.schema_version = schema_version;
+        let catalogue = palisade_policy::library::Catalogue::default();
+        let source = palisade_policy::bundle::Source {
+            policy: &validated,
+            catalogue: &catalogue,
+            from: palisade_policy::library::Visibility::Global,
+            sources: palisade_policy::bundle::SourceRevisions {
+                policies: vec![(policy_id, version)],
+                libraries: Vec::new(),
+            },
+            facts: palisade_policy::analysis::Facts::default(),
+            admin: None,
+        };
+        let compiled = palisade_policy::bundle::compile(
+            &source,
+            header,
+            &palisade_policy::bundle::BundleLimits::DEFAULT,
+        )
+        .map_err(|e| AuthorityError(format!("bundle compilation failed: {e}")))?;
+        (compiled.bytes, version)
+    } else {
+        let header = palisade_policy::bundle::decode_header(
+            bytes,
+            &palisade_policy::bundle::BundleLimits::DEFAULT,
+        )
+        .map_err(|e| AuthorityError(format!("invalid policy bundle: {e}")))?;
+        (bytes.to_vec(), header.policy_version)
+    };
+    let envelope = authority.sign_policy(&bundle)?;
+    let bundle_hash = palisade_proto::policy_bundle::content_hash(&bundle);
+    store.publish(
+        TenantId(tenant),
+        group,
+        Published {
+            version,
+            bundle_hash,
+            envelope: Arc::from(envelope),
+        },
+    );
+    tracing::info!(
+        event = "dev.policy.published",
+        policy_version = version,
+        bundle_hash = %bundle_hash,
+        "published development policy bundle"
+    );
+    Ok((version, bundle_hash))
+}
+
+async fn dev_publish_policy(
+    axum::extract::State(state): axum::extract::State<DevState>,
+    body: axum::body::Bytes,
+) -> axum::response::Response {
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse as _;
+    match publish_input_with(&state.store, &state.authority, state.clock.as_ref(), &body) {
+        Ok((policy_version, bundle_hash)) => super::json_response(&serde_json::json!({
+            "policy_version": policy_version,
+            "bundle_hash": bundle_hash,
+        })),
+        Err(e) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+    }
 }
 
 async fn dev_command(

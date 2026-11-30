@@ -607,7 +607,67 @@ impl Run<'_> {
                     Err(self.with_agent_log("the dev server recorded no check-in"))
                 }
             }
-            "policy-delivery" => Err(format!("skip: {}", super::POLICY_DELIVERY_PENDING)),
+            "policy-delivery" => {
+                const TARGET_VERSION: u64 = 1;
+                let policy_file = self.logs.join("dev-policy.json");
+                std::fs::write(&policy_file, super::dev_audit_policy_json(TARGET_VERSION))
+                    .map_err(|e| format!("cannot write {}: {e}", policy_file.display()))?;
+                let root_ca = self.server.dir.join("root.crt");
+                let url = format!("https://localhost:{}/dev/v1/policy", self.server.admin_port);
+                let data_arg = format!("@{}", policy_file.display());
+                let (ok, out) = run(
+                    "curl.exe",
+                    &[
+                        "--silent",
+                        "--show-error",
+                        "--fail",
+                        "--cacert",
+                        &root_ca.display().to_string(),
+                        "-H",
+                        "Content-Type: application/json",
+                        "--data-binary",
+                        &data_arg,
+                        &url,
+                    ],
+                );
+                if !ok {
+                    return Err(format!(
+                        "cannot publish development policy to {url}: {}",
+                        out.trim()
+                    ));
+                }
+                // Wait up to two check-in rounds: the first downloads and activates
+                // the bundle, and the next reports the activated policy_version.
+                let mut failed = None;
+                let reported = wait_for(CHECKIN_TIMEOUT * 2, || {
+                    match std::fs::read_to_string(&self.server.log) {
+                        Ok(log) => super::checkin_reported_policy_version(&log, TARGET_VERSION),
+                        Err(e) => {
+                            failed =
+                                Some(format!("cannot read {}: {e}", self.server.log.display()));
+                            true
+                        }
+                    }
+                });
+                if let Some(e) = failed {
+                    return Err(e);
+                }
+                if !reported {
+                    return Err(self.with_agent_log(&format!(
+                        "the agent did not report policy_version {TARGET_VERSION} at check-in in {} s",
+                        (CHECKIN_TIMEOUT * 2).as_secs()
+                    )));
+                }
+                let active = data_dir().join("data").join("policy").join("active");
+                let size = std::fs::metadata(&active).map(|m| m.len()).unwrap_or(0);
+                if size == 0 {
+                    return Err(self.with_agent_log(&format!(
+                        "policy cache file {} was not written",
+                        active.display()
+                    )));
+                }
+                Ok(())
+            }
             "upgrade" => {
                 for step in super::UPGRADE_STEPS {
                     self.upgrade_step(*step)?;
