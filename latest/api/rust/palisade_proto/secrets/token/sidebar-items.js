@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["GENERATED_SECRET_LEN","ID_LEN","MAX_AUTH_HEADER_LEN","MAX_ENV_LEN","MAX_SECRET_LEN","MAX_TOKEN_LEN","MIN_SECRET_LEN","SECRET_BYTES","TOKEN_PREFIX"],"enum":["TokenError"],"struct":["GeneratedToken","ParsedToken"]};

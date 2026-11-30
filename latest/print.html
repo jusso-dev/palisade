@@ -37,10 +37,10 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-a656f814.js";
+            window.path_to_searchindex_js = "searchindex-db29748f.js";
         </script>
         <!-- Start loading toc.js asap -->
-        <script src="toc-a3a1ed8c.js"></script>
+        <script src="toc-36291b1a.js"></script>
     </head>
     <body>
     <div id="mdbook-help-container">
@@ -11863,6 +11863,8 @@ steps in <a href="#repository-settings">docs/repo-settings.md</a> for making the
 bypass attack trees, mitigations mapped to issues, and the residual-risk register.</li>
 <li><a href="#key-compromise-and-emergency-re-key-runbook">Key compromise runbook</a>: what to do when one of
 Palisade's keys is, or may be, compromised, key by key.</li>
+<li><a href="#secret-rotation-runbook">Secret rotation runbook</a>: routine and emergency rotation
+for operational secrets, KEKs, admin API tokens and dual-valid webhook secrets.</li>
 <li><a href="#hardening-guide">Hardening guide</a>: how to run a Palisade lab safely today.</li>
 <li><a href="#security-policy">Reporting a vulnerability</a>: the private reporting process and what to
 expect.</li>
@@ -14311,6 +14313,143 @@ Until then, the parts that exist can be exercised through the <code>palisade-pro
 above.</p>
 <hr>
 <p><small>Source: <a href="https://github.com/jusso-dev/palisade/blob/main/docs/security/key-compromise-runbook.md"><code>docs/security/key-compromise-runbook.md</code></a> on GitHub.</small></p>
+<div style="break-before: page; page-break-before: always;"></div>
+<h1 id="secret-rotation-runbook"><a class="header" href="#secret-rotation-runbook">Secret rotation runbook</a></h1>
+<p>This runbook covers routine and emergency rotation of operational secrets in a Palisade
+deployment (#227). For compromise of the internal PKI signing keys (root CA, issuing CA,
+policy-signing, unlock-token, server TLS or device keys), see the
+<a href="#key-compromise-and-emergency-re-key-runbook">key compromise runbook</a>.</p>
+<h2 id="principles-1"><a class="header" href="#principles-1">Principles</a></h2>
+<ul>
+<li><strong>Never pass secrets on the command line.</strong> Command-line arguments appear in process listings,
+audit logs and shell histories. Today <code>palisade-server</code> reads deployed secrets from owner-only
+files (<code>database.password_file</code> / <code>PALISADE_DATABASE__PASSWORD_FILE</code> and <code>tls.key_file</code> /
+<code>PALISADE_TLS__KEY_FILE</code>, mode <code>0600</code> or stricter on Unix). The shared secret-resolution helper
+(<code>palisade_server::secret::resolve_secret</code>) also supports <code>PALISADE_&lt;NAME&gt;_FILE</code>,
+<code>PALISADE_&lt;NAME&gt;</code> and a pluggable <code>SecretProvider</code> for future server subsystems.</li>
+<li><strong>Zero-downtime overlap where supported.</strong> Rotating secrets that external callers verify
+(webhooks, integrations) or that wrap database columns (KEKs) keeps the previous secret active
+until every caller or row has moved over, then retires the old secret.</li>
+<li><strong>Backups and KEKs stay separate.</strong> Database backups contain envelope-encrypted rows whose
+per-row DEKs are wrapped by the KEK. Back up the KEK (or its HSM/KMS recovery shares)
+separately from database backups; restoring a database backup without the KEK that wrapped its
+rows makes those columns unrecoverable, and storing the KEK inside the backup defeats encryption
+at rest.</li>
+<li><strong>Fail closed.</strong> Missing or unreadable secret files (or Unix files with group/world permissions)
+refuse startup and name only the secret path or identifier, never its value. Where
+<code>resolve_secret</code> is used, empty or ambiguous (<code>PALISADE_&lt;NAME&gt;</code> and <code>PALISADE_&lt;NAME&gt;_FILE</code> both
+set) secrets also fail closed.</li>
+</ul>
+<h2 id="secret-inventory-and-rotation-procedures"><a class="header" href="#secret-inventory-and-rotation-procedures">Secret inventory and rotation procedures</a></h2>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Secret</th><th>Storage / supply</th><th>Overlap mechanism</th><th>Recommended cadence</th></tr>
+</thead>
+<tbody>
+<tr><td>Database runtime &amp; migration passwords</td><td><code>database.password_file</code> / <code>PALISADE_DATABASE__PASSWORD_FILE</code></td><td>Two database roles during switchover</td><td>90 days, or on operator departure</td></tr>
+<tr><td>Server TLS private key</td><td><code>tls.key_file</code> / <code>PALISADE_TLS__KEY_FILE</code> (mode <code>0600</code>)</td><td>New leaf certificate signed by active issuing CA; reload listeners</td><td>Yearly (or per CA policy)</td></tr>
+<tr><td>Encrypted <code>FileSigner</code> key passphrase</td><td>Passphrase file (<code>0600</code>)</td><td>Re-seal the <code>PLSK</code> file with a fresh salt and passphrase</td><td>Yearly, or on operator departure</td></tr>
+<tr><td>Row-encryption KEK <em>(planned integration)</em></td><td><code>KekProvider</code> (HSM / KMS / sealed key)</td><td>Multi-version <code>KekProvider</code> + background <code>EncryptedField::rewrap</code></td><td>Yearly, or before 2^32 wraps (ADR 0017)</td></tr>
+<tr><td>Admin API tokens (<code>pal_&lt;env&gt;_&lt;id&gt;_...</code>) <em>(planned integration)</em></td><td>Stored as SHA-256 hash only</td><td>Issue replacement token, update caller, revoke old token</td><td>90 days (set <code>expires_at</code>)</td></tr>
+<tr><td>Registration-code pepper <em>(planned integration)</em></td><td>Secret file (<code>0600</code>)</td><td>Issue fresh registration codes after rotation; revoke old codes</td><td>On suspected leak</td></tr>
+<tr><td>Webhook &amp; integration shared secrets <em>(planned integration)</em></td><td><code>DualSecret</code> (<code>current</code> + <code>previous</code>)</td><td>Stage new secret as <code>current</code>, keep old as <code>previous</code>, then retire</td><td>90 days</td></tr>
+</tbody>
+</table>
+</div>
+<h2 id="active-procedures"><a class="header" href="#active-procedures">Active procedures</a></h2>
+<h3 id="1-database-passwords"><a class="header" href="#1-database-passwords">1. Database passwords</a></h3>
+<ol>
+<li>Create a second least-privilege runtime database role with identical grants (keep migration
+and runtime roles separate per ADR 0016), or stage a new password on the target role.</li>
+<li>Write the new password to the secret file with owner-only permissions (<code>chmod 0600</code>),
+coordinate updating <code>database.user</code> (or <code>PALISADE_DATABASE__USER</code>) to the second role's
+username alongside atomically replacing the file at <code>database.password_file</code> while preserving
+<code>0600</code> permissions.</li>
+<li>Restart or roll server instances so every pool opens connections with the new role and
+credential.</li>
+<li>Confirm readiness probes pass and no authentication errors appear in server logs.</li>
+<li>Revoke or drop the old database role / credential.</li>
+</ol>
+<h3 id="2-passphrase-sealed-filesigner-key-files"><a class="header" href="#2-passphrase-sealed-filesigner-key-files">2. Passphrase-sealed <code>FileSigner</code> key files</a></h3>
+<blockquote>
+<p><strong>Important:</strong> If an attacker may have obtained <strong>both</strong> the passphrase and a copy of the sealed
+<code>PLSK</code> file, re-sealing the same private key is <strong>not</strong> sufficient because the attacker can
+still decrypt the copied file. Treat that event as a full signing-key compromise and follow the
+<a href="#key-compromise-and-emergency-re-key-runbook">key compromise runbook</a> to revoke and replace the key pair.</p>
+</blockquote>
+<p>For routine passphrase rotation where the <code>PLSK</code> file has not been exposed:</p>
+<ol>
+<li>Open the existing <code>PLSK</code> file with the current passphrase in memory (decrypted PKCS#8 bytes are
+held in a <code>Zeroizing</code> buffer).</li>
+<li>Seal the PKCS#8 key under the new passphrase with <code>sealed_key::seal_pkcs8</code>, which generates a
+fresh 16-byte random salt and 12-byte random nonce at at least 600,000 PBKDF2-HMAC-SHA256
+iterations.</li>
+<li>Verify the new file opens and produces the same <code>Kid</code> before atomically replacing the file on
+disk with mode <code>0600</code>.</li>
+<li>Update the passphrase secret file and destroy copies of the old passphrase.</li>
+</ol>
+<h2 id="planned-integrations-library-primitives-built-server-wiring-pending"><a class="header" href="#planned-integrations-library-primitives-built-server-wiring-pending">Planned integrations (library primitives built; server wiring pending)</a></h2>
+<p>The cryptographic and storage primitives for the three procedures below are implemented in
+<code>palisade-proto</code> and <code>palisade-server</code>, but the background re-wrap job, persistent admin token
+API and outbound webhook delivery subsystems are not yet deployed in <code>palisade-server serve</code>.</p>
+<h3 id="3-row-encryption-kek-rotation-background-re-wrap"><a class="header" href="#3-row-encryption-kek-rotation-background-re-wrap">3. Row-encryption KEK rotation (background re-wrap)</a></h3>
+<p><em>Status: <code>EncryptedField::rewrap</code> and <code>KekProvider</code> exist in <code>palisade-proto</code>; the server
+background re-wrap job and encrypted columns are not yet wired into <code>palisade-server</code>.</em></p>
+<p>Each encrypted database column is sealed with a fresh per-row AES-256-GCM DEK bound to
+<code>(tenant_id, table, column, row_id)</code> AAD. Rotating the KEK does not require re-encrypting the row
+payload:</p>
+<ol>
+<li>Provision a new KEK version (<code>kek_id</code>) in the configured <code>KekProvider</code> and mark it active while
+retaining the previous KEK version for unwrapping.</li>
+<li>Back up the new KEK separately from database backups before re-wrapping production rows.</li>
+<li>Run the background re-wrap job, which calls <code>EncryptedField::rewrap</code> for every row whose
+<code>kek_id</code> differs from the active KEK and writes the updated <code>PLEF</code> value back in a transaction.</li>
+<li>Verify zero rows remain wrapped under the retired <code>kek_id</code>.</li>
+<li>Retire the old KEK from the provider (<code>KekProvider</code> no longer unwraps with it). Retain an
+offline copy only as long as older database backups remain within the backup retention window.</li>
+</ol>
+<h3 id="4-admin-api-tokens"><a class="header" href="#4-admin-api-tokens">4. Admin API tokens</a></h3>
+<p><em>Status: token parsing, hashing and <code>MemoryTokenStore</code> exist in <code>palisade-proto</code> and
+<code>palisade-server</code>; Postgres token persistence and authenticated admin API routes are not yet
+shipped.</em></p>
+<ol>
+<li>Issue a replacement token with the minimum required scopes and an explicit <code>expires_at</code>.
+Record the full <code>pal_&lt;env&gt;_&lt;id&gt;_&lt;secret&gt;</code> value directly in the calling system's secret store;
+it is shown once and never stored in plaintext.</li>
+<li>Update the calling automation or service and verify successful authenticated requests (check
+<code>last_used_at</code> on the new token's summary).</li>
+<li>Revoke the superseded token immediately via its 8-character ID. Revocation takes effect on the
+next request.</li>
+</ol>
+<h3 id="5-webhook-and-integration-secrets-dualsecret"><a class="header" href="#5-webhook-and-integration-secrets-dualsecret">5. Webhook and integration secrets (<code>DualSecret</code>)</a></h3>
+<p><em>Status: <code>DualSecret</code> exists in <code>palisade-server::secret</code>; webhook signing and inbound
+verification routes are not yet wired into <code>palisade-server</code>.</em></p>
+<ol>
+<li>Generate a fresh 32-byte random secret in the secret manager.</li>
+<li>Configure the server with the new secret as <code>current</code> and the previous secret as <code>previous</code>
+(<code>DualSecret::rotate</code>). Outbound deliveries sign with <code>current</code>; inbound verification accepts
+both <code>current</code> and <code>previous</code> in constant time.</li>
+<li>Update the remote webhook receiver or integration peer to use the new secret.</li>
+<li>Confirm inbound requests match <code>SecretSlot::Current</code> only, then clear <code>previous</code>
+(<code>DualSecret::retire_previous</code>).</li>
+</ol>
+<h2 id="suspected-secret-exposure-checklist"><a class="header" href="#suspected-secret-exposure-checklist">Suspected secret exposure checklist</a></h2>
+<p>If any secret appears in logs, a crash dump, a support bundle, a commit or an unencrypted backup:</p>
+<ol>
+<li>Treat the secret as compromised immediately; do not wait for the next scheduled rotation.</li>
+<li>If a <code>FileSigner</code> passphrase <strong>and</strong> its <code>PLSK</code> file may both have been exposed, treat the
+signing key itself as compromised and follow the <a href="#key-compromise-and-emergency-re-key-runbook">key compromise runbook</a>
+rather than re-sealing the same key.</li>
+<li>Otherwise revoke or rotate the affected secret using the matching procedure above.</li>
+<li>Audit recent usage (token <code>last_used_at</code>, database connection logs, enrolment audit logs) over
+the exposure window.</li>
+<li>Check why redaction did not catch the leak (log redaction rules in <code>palisade-server::redact</code>,
+<code>Secret&lt;T&gt;</code> wrappers, or support-bundle scrubbers) and add a canary regression test before
+closing the incident.</li>
+</ol>
+<hr>
+<p><small>Source: <a href="https://github.com/jusso-dev/palisade/blob/main/docs/security/secret-rotation.md"><code>docs/security/secret-rotation.md</code></a> on GitHub.</small></p>
 <div style="break-before: page; page-break-before: always;"></div>
 <h1 id="hardening-guide"><a class="header" href="#hardening-guide">Hardening guide</a></h1>
 <p>Palisade is educational software and <strong>must not protect production systems</strong>. This page is about

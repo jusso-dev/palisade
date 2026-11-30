@@ -30,13 +30,13 @@ as it is. Hash values are compared as hex digits in either case.</p>
 instead (#399, <a href="fn.fold_path.html" title="fn palisade_policy::ops::fold_path"><code>fold_path</code></a>): the fact is not NFC-normalised, since
 the volume stores names as written and a composed and a decomposed
 spelling are two files, and both sides are upper-cased with the NTFS
-upcase table (<a href="../../palisade_core/upcase/index.html" title="mod palisade_core::upcase"><code>palisade_core::upcase</code></a>), which leaves <code>ı</code>, <code>ſ</code> and the
+upcase table ([<code>palisade_core::upcase</code>]), which leaves <code>ı</code>, <code>ſ</code> and the
 Kelvin sign apart from ASCII (<code>ſetup.exe</code> is not <code>SETUP.EXE</code>) and folds
 some characters Unicode does not (<code>ᾀ</code> is <code>ᾈ</code>). A rule’s value is read in
 NFC, the form a bundle stores text in, before it is upper-cased.</p>
 <h2 id="paths"><a class="doc-anchor" href="#paths">§</a>Paths</h2>
 <p>Path facts and path values pass through the same lexical normalisation
-(<a href="../../palisade_core/path/index.html" title="mod palisade_core::path"><code>palisade_core::path</code></a>). A path criterion evaluates to <code>Unknown</code> when
+([<code>palisade_core::path</code>]). A path criterion evaluates to <code>Unknown</code> when
 the path is missing, is not a drive or UNC path, or contains a short
 (8.3) name the agent could not expand. A mapped network drive matches in
 both its drive form and its UNC form (<a href="../facts/struct.PathFact.html#structfield.alias" title="field palisade_policy::facts::PathFact::alias"><code>PathFact::alias</code></a>).</p>
@@ -220,7 +220,7 @@ tested.</dd></dl><h2 id="structs" class="section-header">Structs<a href="#struct
 bytes. Larger patterns are rejected when the policy is validated.</dd></dl><h2 id="functions" class="section-header">Functions<a href="#functions" class="anchor">§</a></h2><dl class="item-table"><dt><a class="fn" href="fn.fold.html" title="fn palisade_policy::ops::fold">fold</a></dt><dd>NFC-normalises <code>s</code>, then folds it with the simple upper-case mapping
 unless <code>case_sensitive</code>.</dd><dt><a class="fn" href="fn.fold_path.html" title="fn palisade_policy::ops::fold_path">fold_<wbr>path</a></dt><dd>Folds a path fact, or a name in one, as NTFS compares names (#399):
 unless <code>case_sensitive</code>, each character is upper-cased with the
-volume’s upcase table (<a href="../../palisade_core/upcase/fn.fold.html" title="fn palisade_core::upcase::fold"><code>palisade_core::upcase::fold</code></a>). There is no
+volume’s upcase table ([<code>palisade_core::upcase::fold</code>]). There is no
 NFC: NTFS stores names as written, so a composed and a decomposed
 spelling are two names.</dd><dt><a class="fn" href="fn.fold_path_value.html" title="fn palisade_policy::ops::fold_path_value">fold_<wbr>path_<wbr>value</a></dt><dd>Folds a path value of a rule: NFC, the form a bundle stores text in
 (<a href="../bundle/index.html" title="mod palisade_policy::bundle"><code>crate::bundle</code></a>), so a value means the same whether it was compiled

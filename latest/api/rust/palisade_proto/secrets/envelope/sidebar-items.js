@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["FORMAT_VERSION","MAGIC","MAX_CONTEXT_PART_LEN","MAX_FIELD_LEN","MAX_KEK_ID_LEN","MAX_WRAPPED_DEK_LEN"],"enum":["EnvelopeError"],"struct":["EncryptedField","KekId","RowContext","SoftwareKekProvider"],"trait":["KekProvider"]};
