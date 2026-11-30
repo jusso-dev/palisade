@@ -187,6 +187,7 @@ Usage: pal <COMMAND>
 
 Commands:
   fileid  Inspect file identities: hashes, signatures, version information and the masquerade assessment
+  scan    Scan local files or directories and emit a `palisade.offline-scan.v1` offline inventory document for air-gapped discovery (#73)
   update  Sign and verify the signed update manifest of a release
   help    Print this message or the help of the given subcommand(s)
 
