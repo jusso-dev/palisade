@@ -143,7 +143,8 @@ move the tag), and they run only on `push` to `main`, never on pull requests, so
 never runs with it. `snapshot-prepare` creates the release on first use and marks it as being
 updated, `snapshot` builds and uploads each architecture's package on its own runner, and
 `snapshot-finish` checks that `main` still points at the commit (a re-run of an older run's
-job keeps that run's commit, and must not publish over a newer snapshot) and that all four
+job keeps that run's commit, and must not publish over a newer snapshot; if `main` has moved
+on, the job skips and succeeds, since a newer run publishes) and that all four
 files are there, then points the tag at the commit, removes older files and writes the notes.
 `snapshot-prepare` stops on any release lookup failure other than "not found", so an API error
 never creates a release or moves the tag. The commands are in `.github/scripts/main-snapshot.sh`, which uses
