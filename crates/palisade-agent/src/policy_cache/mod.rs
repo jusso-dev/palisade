@@ -40,9 +40,11 @@
 
 pub mod builtin;
 pub mod events;
+pub mod group_cache;
 pub mod protect;
 pub mod store;
 mod subsystem;
+pub mod trace_store;
 pub mod verify;
 
 #[cfg(test)]

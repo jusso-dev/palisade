@@ -365,6 +365,24 @@ pub fn support_bundle(
             .skipped
             .push("logs: the agent logs to standard error only on this OS".to_owned()),
     }
+    if let Some(dir) = inputs.data_dir.as_deref() {
+        let trace_path = crate::policy_cache::trace_store::DecisionTraceStore::file_path(dir);
+        match std::fs::read(&trace_path) {
+            Ok(bytes) => {
+                let text = String::from_utf8_lossy(&bytes);
+                write(
+                    crate::policy_cache::trace_store::TRACES_FILE,
+                    &redact(&redactor, &text),
+                    &mut bundle,
+                )?;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => bundle.skipped.push(format!(
+                "{}: {e}",
+                crate::policy_cache::trace_store::TRACES_FILE
+            )),
+        }
+    }
 
     let mut manifest = String::from(
         "Palisade support bundle. Secrets, tokens and keys are removed; the device identity and key are never included.\n\nfiles:\n",
@@ -380,6 +398,285 @@ pub fn support_bundle(
     }
     write("MANIFEST.txt", &manifest, &mut bundle)?;
     Ok(bundle)
+}
+
+/// Maximum size of an offline signed policy bundle accepted by
+/// [`policy_import`]: 32 MiB.
+pub const MAX_IMPORT_BUNDLE_BYTES: u64 = 32 * 1024 * 1024;
+
+/// Explains what `active` policy decides for `file_path`, optionally appending
+/// matching recent traces from `traces` (#61, #67).
+///
+/// When `json` is `true`, returns pretty-printed JSON containing the full
+/// redacted [`palisade_policy::trace::Trace`] and recent stored traces.
+/// Otherwise returns human-readable text rendered via
+/// [`palisade_policy::trace::render_text`].
+///
+/// # Errors
+///
+/// Returns a message if `file_path` cannot be identified, the tracer cannot be
+/// constructed, or JSON serialisation fails.
+pub fn explain_file(
+    file_path: &Path,
+    active: &crate::policy_cache::Active,
+    traces: Option<&crate::policy_cache::trace_store::DecisionTraceStore>,
+    now: palisade_proto::events::Timestamp,
+    json: bool,
+) -> Result<String, String> {
+    use palisade_core::path::VolumeMap;
+    use palisade_fileid::identity::{IdentityContext, Tiers, identify};
+    use palisade_policy::context::EvaluationContext;
+    use palisade_policy::decision::TraceId;
+    use palisade_policy::evaluate::Subject;
+    use palisade_policy::facts::PathVariables;
+    use palisade_policy::mode::DeviceState;
+    use palisade_policy::trace::{
+        Catalog, ObjectExtras, TraceLevel, TraceOptions, Tracer, Verbosity, explain, render_text,
+    };
+
+    let snapshot = active.policy();
+    let validated = snapshot.policy();
+    let policy = &validated.document().policy;
+    let admin_sids = crate::facts::admin_sids_from_policy(&policy.settings)
+        .map_err(|e| format!("invalid policy admin_sids: {e}"))?;
+    let mut id_ctx = IdentityContext::untrusted(now.unix_micros() / 1_000_000);
+    id_ctx.admin_sids = Some(&admin_sids);
+    let identity = identify(file_path, Tiers::ALL, &id_ctx)
+        .map_err(|e| format!("cannot identify {}: {e}", file_path.display()))?;
+    let volumes = VolumeMap::default();
+    let bridged = crate::facts::from_identity(&identity, &volumes);
+    let object_type = infer_object_type(file_path);
+
+    let tracer = Tracer::new(validated).map_err(|e| format!("cannot build policy tracer: {e}"))?;
+    let variables = PathVariables::default();
+    let eval_ctx = EvaluationContext::default();
+    let device_state = DeviceState::of(policy);
+    let subject = Subject {
+        object_type,
+        facts: &bridged.facts,
+        variables: &variables,
+        context: &eval_ctx,
+    };
+    let mut options = TraceOptions::at(TraceLevel::Full);
+    options.bundle_hash = active.bundle_sha256().map(|h| h.to_string());
+    let trace = tracer.trace(
+        &subject,
+        &ObjectExtras::default(),
+        &device_state,
+        TraceId([0u8; 16]),
+        &options,
+    );
+
+    let sha256: Option<palisade_proto::events::Sha256Hex> = identity
+        .hashes
+        .computed()
+        .and_then(|h| h.sha256.as_deref())
+        .and_then(|s| s.parse().ok());
+    let path_str = file_path.to_string_lossy();
+    let mut recent: Vec<&crate::policy_cache::trace_store::StoredTrace> = Vec::new();
+    if let Some(store) = traces {
+        recent.extend(store.find_by_path(&path_str, now).into_iter().take(5));
+        if recent.is_empty()
+            && let Some(hash) = sha256
+        {
+            recent.extend(store.find_by_sha256(hash, now).into_iter().take(5));
+        }
+    }
+
+    let r = redactor();
+    if json {
+        let payload = serde_json::json!({
+            "path": r.redact(&path_str),
+            "sha256": sha256.map(|h| h.to_string()),
+            "object_type": format!("{object_type:?}"),
+            "policy_version": active.policy_version(),
+            "policy_hash": active.bundle_sha256().map(|h| h.to_string()),
+            "trace": trace,
+            "recent_traces": recent,
+        });
+        let raw = serde_json::to_string_pretty(&payload)
+            .map_err(|e| format!("serialise explain output: {e}"))?;
+        return Ok(format!("{}\n", redact(&r, &raw)));
+    }
+
+    let doc = explain(&trace, Verbosity::Detailed);
+    let rendered = render_text(&doc, &Catalog::english());
+    let mut out = String::new();
+    let _ = writeln!(out, "file:           {}", r.redact(&path_str));
+    if let Some(hash) = sha256 {
+        let _ = writeln!(out, "sha256:         {hash}");
+    }
+    let _ = writeln!(out, "policy_version: {}", active.policy_version());
+    if let Some(hash) = active.bundle_sha256() {
+        let _ = writeln!(out, "policy_hash:    {hash}");
+    }
+    out.push('\n');
+    out.push_str(&redact(&r, &rendered));
+    if !out.ends_with('\n') {
+        out.push('\n');
+    }
+    if !recent.is_empty() {
+        let _ = writeln!(
+            out,
+            "\nrecent decision traces (last 24h, {} matching):",
+            recent.len()
+        );
+        for t in recent {
+            let _ = writeln!(
+                out,
+                "  {}  outcome={}  policy_v={}  rule={}",
+                t.recorded_at,
+                t.outcome,
+                t.policy_version,
+                t.rule_name
+                    .as_deref()
+                    .or(t.rule_id.as_deref())
+                    .unwrap_or("<default>")
+            );
+        }
+    }
+    Ok(out)
+}
+
+/// Imports and activates a signed offline policy bundle file through `cache`
+/// (#61), enforcing signature verification, target binding and anti-rollback.
+///
+/// # Errors
+///
+/// Returns a message if the file cannot be read, exceeds
+/// [`MAX_IMPORT_BUNDLE_BYTES`], or fails [`crate::policy_cache::PolicyCache::activate`].
+pub fn policy_import(
+    bundle_path: &Path,
+    cache: &crate::policy_cache::PolicyCache,
+    now: palisade_proto::events::Timestamp,
+) -> Result<crate::policy_cache::Activated, String> {
+    let meta = std::fs::metadata(bundle_path)
+        .map_err(|e| format!("cannot read {}: {e}", bundle_path.display()))?;
+    if !meta.is_file() {
+        return Err(format!("{} is not a regular file", bundle_path.display()));
+    }
+    if meta.len() > MAX_IMPORT_BUNDLE_BYTES {
+        return Err(format!(
+            "{} exceeds maximum bundle size of {} bytes",
+            bundle_path.display(),
+            MAX_IMPORT_BUNDLE_BYTES
+        ));
+    }
+    let bytes = std::fs::read(bundle_path)
+        .map_err(|e| format!("cannot read {}: {e}", bundle_path.display()))?;
+    cache
+        .activate(&bytes, now)
+        .map_err(|e| format!("policy import refused: {e}"))
+}
+
+/// Opens the local [`crate::policy_cache::PolicyCache`] from `data_dir` for
+/// administrative commands (`--explain`, `--policy-import`), loading the
+/// enrolled cache if an identity exists on disk or falling back to an
+/// unenrolled cache otherwise.
+///
+/// # Errors
+///
+/// Returns a message if an enrolled identity exists on disk but cannot be
+/// verified or its policy cache files cannot be opened.
+pub fn open_local_policy_cache(
+    data_dir: Option<&Path>,
+    now: palisade_proto::events::Timestamp,
+) -> Result<crate::policy_cache::PolicyCache, String> {
+    use std::sync::Arc;
+
+    use arc_swap::ArcSwap;
+    use palisade_policy::engine::EngineConfig;
+    use palisade_proto::policy_bundle::{EffectiveMode, Scope, Target, stale::StaleAfter};
+
+    use crate::comms::identity::IdentityStore;
+    use crate::policy_cache::{
+        AgentFacts, BoundedSink, CacheSetup, FileSlot, PolicyCache, PolicyStore,
+        ProtectedRecordStore, Protector, SignedEnvelopes,
+    };
+
+    let events: Arc<dyn crate::policy_cache::PolicyEventSink> = Arc::new(BoundedSink::default());
+    let Some(dir) = data_dir else {
+        return Ok(PolicyCache::unenrolled(EngineConfig::default(), events));
+    };
+
+    #[cfg(windows)]
+    let make_protector =
+        || -> Result<Box<dyn Protector>, String> { Ok(crate::policy_cache::protect::platform()) };
+    #[cfg(not(windows))]
+    let make_protector = || -> Result<Box<dyn Protector>, String> {
+        crate::policy_cache::MemoryProtector::new()
+            .map(|p| Box::new(p) as Box<dyn Protector>)
+            .map_err(|e| format!("cannot initialise protector: {e}"))
+    };
+
+    let id_store = IdentityStore::new(dir, make_protector()?);
+    let identity = match id_store.load() {
+        Ok(Some(id)) => id,
+        Ok(None) => return Ok(PolicyCache::unenrolled(EngineConfig::default(), events)),
+        Err(e) => return Err(format!("cannot load enrolled device identity: {e}")),
+    };
+    let (_, trust_set) = crate::comms::anchor_of(&identity, now)
+        .map_err(|e| format!("cannot verify stored trust set: {e}"))?;
+    let trust = Arc::new(ArcSwap::from_pointee(trust_set));
+    let record_protector = make_protector()?;
+    let key = crate::tamper::keys::record_key(dir, record_protector.as_ref())
+        .map_err(|e| format!("cannot load policy record key: {e}"))?;
+    let store = PolicyStore::open(dir.join("policy"))
+        .map_err(|e| format!("cannot open policy store: {e}"))?;
+    let record_dir = dir.join("record");
+    let records = Box::new(ProtectedRecordStore::new(
+        vec![
+            Box::new(
+                FileSlot::new(record_dir.join("record.1"))
+                    .map_err(|e| format!("cannot open policy record slot 1: {e}"))?,
+            ),
+            Box::new(
+                FileSlot::new(record_dir.join("record.2"))
+                    .map_err(|e| format!("cannot open policy record slot 2: {e}"))?,
+            ),
+        ],
+        record_protector,
+    ));
+    let cache = PolicyCache::new(CacheSetup {
+        target: Target {
+            tenant: identity.tenant,
+            scope: Scope::Group(identity.group),
+        },
+        store,
+        records,
+        key,
+        verifier: Box::new(SignedEnvelopes::new(trust)),
+        facts: AgentFacts::default(),
+        events,
+        mode: EffectiveMode::ENFORCE,
+        stale_after: StaleAfter::DEFAULT,
+        engine: EngineConfig::default(),
+    });
+    let _ = cache.load_startup(now);
+    Ok(cache)
+}
+
+fn infer_object_type(path: &Path) -> palisade_policy::model::ObjectType {
+    use palisade_core::ScriptKind;
+    use palisade_policy::model::ObjectType;
+    match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("dll" | "ocx" | "cpl" | "so" | "dylib") => ObjectType::Library,
+        Some("sys" | "drv") => ObjectType::Driver,
+        Some("ps1" | "psm1" | "psd1") => ObjectType::Script(ScriptKind::Powershell),
+        Some("bat") => ObjectType::Script(ScriptKind::Batch),
+        Some("cmd") => ObjectType::Script(ScriptKind::Cmd),
+        Some("vbs") => ObjectType::Script(ScriptKind::Vbscript),
+        Some("js") => ObjectType::Script(ScriptKind::Jscript),
+        Some("wsf") => ObjectType::Script(ScriptKind::Wsf),
+        Some("py") => ObjectType::Script(ScriptKind::Python),
+        Some("msi" | "msp" | "msix" | "appx") => ObjectType::Installer,
+        _ => ObjectType::Executable,
+    }
 }
 
 /// Creates `dir`, which must not exist, readable only by its owner on

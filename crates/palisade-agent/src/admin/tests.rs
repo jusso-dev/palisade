@@ -309,3 +309,123 @@ fn a_support_bundle_has_no_secrets_and_never_overwrites() {
     assert!(b.skipped[0].contains("no snapshot"));
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn explain_file_renders_text_and_json_with_recent_traces() {
+    use crate::policy_cache::trace_store::{DecisionTraceStore, StoredTrace, normalise_path};
+    use crate::policy_cache::{BoundedSink, PolicyCache};
+    use palisade_policy::engine::EngineConfig;
+    use std::sync::Arc;
+
+    let root = std::env::temp_dir().join(format!("palisade-admin-explain-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let sample_file = root.join("hello.ps1");
+    std::fs::write(&sample_file, "Write-Output 'hi'\n").unwrap();
+
+    let cache = PolicyCache::unenrolled(EngineConfig::default(), Arc::new(BoundedSink::default()));
+    let active = cache.current();
+    let now = Timestamp::from_unix_micros(NOW).unwrap();
+
+    let mut traces = DecisionTraceStore::default();
+    let path_str = sample_file.to_string_lossy().into_owned();
+    traces.record(
+        StoredTrace {
+            event_id: Some("evt-explain-1".to_owned()),
+            recorded_at: now,
+            path: path_str.clone(),
+            path_normalised: normalise_path(&path_str),
+            sha256: None,
+            policy_version: 0,
+            policy_hash: None,
+            outcome: "audit".to_owned(),
+            rule_id: None,
+            rule_name: None,
+            trace: serde_json::json!({"note": "recent"}),
+        },
+        now,
+    );
+
+    let text = explain_file(&sample_file, &active, Some(&traces), now, false).unwrap();
+    assert!(text.contains("policy_version: 0"), "{text}");
+    assert!(text.contains("recent decision traces"), "{text}");
+    assert!(text.contains("outcome=audit"), "{text}");
+
+    let json_text = explain_file(&sample_file, &active, Some(&traces), now, true).unwrap();
+    let parsed: serde_json::Value = serde_json::from_str(&json_text).unwrap();
+    assert_eq!(parsed["policy_version"], 0);
+    assert_eq!(parsed["recent_traces"].as_array().unwrap().len(), 1);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn policy_import_rejects_unenrolled_and_missing_files() {
+    use crate::policy_cache::{BoundedSink, PolicyCache};
+    use palisade_policy::engine::EngineConfig;
+    use std::sync::Arc;
+
+    let root = std::env::temp_dir().join(format!("palisade-admin-import-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let bundle = root.join("offline.bundle");
+    std::fs::write(&bundle, b"not-a-valid-signed-bundle").unwrap();
+
+    let cache = PolicyCache::unenrolled(EngineConfig::default(), Arc::new(BoundedSink::default()));
+    let now = Timestamp::from_unix_micros(NOW).unwrap();
+
+    let err = policy_import(&bundle, &cache, now).unwrap_err();
+    assert!(err.contains("not enrolled"), "{err}");
+
+    let missing = policy_import(&root.join("missing.bundle"), &cache, now).unwrap_err();
+    assert!(missing.contains("cannot read"), "{missing}");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn support_bundle_includes_redacted_decision_traces() {
+    use crate::policy_cache::trace_store::{DecisionTraceStore, StoredTrace, normalise_path};
+
+    let root = std::env::temp_dir().join(format!("palisade-admin-traces-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let data = root.join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let now = Timestamp::from_unix_micros(NOW).unwrap();
+    let entry = StoredTrace {
+        event_id: Some("evt-bundle-1".to_owned()),
+        recorded_at: now,
+        path: format!("--password={} C:\\tool.exe", SECRETS[1]),
+        path_normalised: normalise_path("C:\\tool.exe"),
+        sha256: None,
+        policy_version: 2,
+        policy_hash: None,
+        outcome: "block".to_owned(),
+        rule_id: None,
+        rule_name: None,
+        trace: serde_json::json!({"cmdline": format!("Bearer {}", SECRETS[2])}),
+    };
+    DecisionTraceStore::append_to_file(&data, &entry).unwrap();
+
+    let loaded = LoadedConfig {
+        config: AgentConfig::default(),
+        source: None,
+    };
+    let out = root.join("bundle");
+    let inputs = BundleInputs {
+        loaded: &loaded,
+        data_dir: Some(data),
+        log_dir: None,
+        log_files: 1,
+    };
+    let bundle = support_bundle(&out, &inputs, |_| None).unwrap();
+    assert!(
+        bundle
+            .files
+            .iter()
+            .any(|f| f == crate::policy_cache::trace_store::TRACES_FILE)
+    );
+    let content =
+        std::fs::read_to_string(out.join(crate::policy_cache::trace_store::TRACES_FILE)).unwrap();
+    assert!(!content.contains(SECRETS[1]), "{content}");
+    assert!(!content.contains(SECRETS[2]), "{content}");
+    let _ = std::fs::remove_dir_all(&root);
+}

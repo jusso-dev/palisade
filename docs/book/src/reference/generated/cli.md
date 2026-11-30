@@ -125,6 +125,8 @@ Usage: palisade-agent (--console | --service) [--config <path>]
        palisade-agent --seal-image
        palisade-agent --unlock-stop=<token> | --unlock-uninstall=<token>
        palisade-agent --status | --show-config [--config <path>]
+       palisade-agent --explain <file> [--json] [--config <path>]
+       palisade-agent --policy-import <bundle> [--config <path>]
        palisade-agent --support-bundle <dir> [--config <path>]
        palisade-agent --help | --version
 
@@ -156,15 +158,20 @@ Modes:
                      minute) and exit 0 healthy, 1 degraded, 3 unhealthy
                      or unprotected, 4 unknown (no recent check).
   --show-config      Print the effective configuration, secrets redacted.
+  --explain <file>   Explain what the active policy decides for <file>,
+                     including matching rules and recent 24h traces (#61, #67).
+  --policy-import <bundle>
+                     Verify and activate an offline signed policy bundle (#61).
   --support-bundle <dir>
                      Write a support bundle into the new directory <dir>:
-                     versions, redacted configuration, health and redacted
-                     logs. Never secrets, tokens or keys.
+                     versions, redacted configuration, health, redacted
+                     traces and redacted logs. Never secrets, tokens or keys.
 
 Options:
   --config <path>    Configuration file. Without it, the agent reads
                      %ProgramData%\Palisade\agent.toml on Windows if it
                      exists, and uses built-in defaults otherwise.
+  --json             Format --explain output as JSON.
   --scenario <path>  The scenario for --simulate. Without it, the built-in
                      scenario runs.
   -h, --help         Print this help.
