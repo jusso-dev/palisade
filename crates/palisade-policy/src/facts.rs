@@ -152,6 +152,12 @@ pub struct PathFact {
     /// lets the object run, trusts it or excludes it. `false` when the
     /// agent knows the table is the standard one, or did not say.
     pub fold_unknown: bool,
+    /// Whether any component of the path lies in a case-sensitive directory
+    /// (`FILE_CS_FLAG_CASE_SENSITIVE_DIR`, #328, #360). When `true`, path
+    /// name criteria always compare with exact case regardless of
+    /// `settings.case_sensitivity_defaults` or a criterion's own
+    /// `case_sensitive` flag.
+    pub case_sensitive_dir: bool,
     /// Whether any non-administrative principal can write the file or any
     /// directory above it, or change their permissions (#3, #4). `None`
     /// means it was not determined. A path only identifies an object
@@ -186,6 +192,7 @@ impl PathFact {
             alias: None,
             short_name_unresolved: false,
             fold_unknown: false,
+            case_sensitive_dir: false,
             user_writable: None,
             volume: None,
             drive_type: None,
@@ -209,13 +216,25 @@ impl PathFact {
         self
     }
 
+    /// The same fact, in a case-sensitive directory
+    /// ([`Self::case_sensitive_dir`]).
+    #[must_use]
+    pub const fn with_case_sensitive_dir(mut self) -> Self {
+        self.case_sensitive_dir = true;
+        self
+    }
+
     /// Whether path names can be compared by their folded keys: the short
-    /// name was expanded, the path is a drive or UNC path, and the
-    /// volume's case folding is the standard one. A path that is an
-    /// identity anchor (a draft allow, a cached decision key) needs this.
+    /// name was expanded, the path is a drive or UNC path, the volume's
+    /// case folding is the standard one, and no component is in a
+    /// case-sensitive directory. A path that is an identity anchor (a draft
+    /// allow, a cached decision key) needs this.
     #[must_use]
     pub fn keys_reliable(&self) -> bool {
-        !self.short_name_unresolved && !self.fold_unknown && self.path.is_resolved()
+        !self.short_name_unresolved
+            && !self.fold_unknown
+            && !self.case_sensitive_dir
+            && self.path.is_resolved()
     }
 
     /// The same fact, with `user_writable` set.

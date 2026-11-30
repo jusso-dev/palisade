@@ -610,6 +610,8 @@ fn settings() -> impl Strategy<Value = PolicySettings> {
                 max_tree_depth: super::settings::ranges::TREE_DEPTH_MAX,
                 max_values_per_criterion: super::settings::ranges::VALUES_PER_CRITERION_MAX,
                 condition_budget_ms: super::settings::ranges::CONDITION_BUDGET_DEFAULT,
+                case_sensitivity_defaults: std::collections::BTreeMap::new(),
+                admin_sids: Vec::new(),
                 // Unknown keys are only valid with the opt-in.
                 allow_unknown_advanced: !advanced.is_empty(),
                 advanced,

@@ -166,12 +166,15 @@ impl<'p> TracedRule<'p> {
         let Some(stage) = RuleStage::of(set, rule) else {
             return Ok(None);
         };
+        let case_defaults = &policy.settings.case_sensitivity_defaults;
         // The same compilation and limits as the evaluator, so a tree the
         // evaluator accepts is within the depth that `add` recurses to.
-        CompiledMatch::compile(&rule.match_).map_err(|errors| BuildError {
-            rule_id: rule.id,
-            errors,
-        })?;
+        CompiledMatch::compile_with_case_defaults(&rule.match_, case_defaults).map_err(
+            |errors| BuildError {
+                rule_id: rule.id,
+                errors,
+            },
+        )?;
         let (unknown_as, unparseable) = match &rule.action {
             Action::Deny(o) => (
                 o.unknown_as,
@@ -193,11 +196,17 @@ impl<'p> TracedRule<'p> {
             nodes: Vec::new(),
             leaves: Vec::new(),
         };
-        out.add(&rule.match_, "/match".to_owned(), false, sets)
-            .map_err(|errors| BuildError {
-                rule_id: rule.id,
-                errors,
-            })?;
+        out.add(
+            &rule.match_,
+            "/match".to_owned(),
+            false,
+            sets,
+            case_defaults,
+        )
+        .map_err(|errors| BuildError {
+            rule_id: rule.id,
+            errors,
+        })?;
         Ok(Some(out))
     }
 
@@ -207,6 +216,7 @@ impl<'p> TracedRule<'p> {
         pointer: String,
         negated: bool,
         sets: &dyn crate::scope::ScopeLibrary,
+        case_defaults: &std::collections::BTreeMap<crate::model::CaseSensitivityFamily, bool>,
     ) -> Result<u32, Vec<crate::condition::TreeError>> {
         let entry = match node {
             Match::All(items) | Match::Any(items) => {
@@ -217,7 +227,13 @@ impl<'p> TracedRule<'p> {
                 };
                 let mut ids = Vec::with_capacity(items.len());
                 for (i, child) in items.iter().enumerate() {
-                    ids.push(self.add(child, format!("{pointer}/{key}/{i}"), negated, sets)?);
+                    ids.push(self.add(
+                        child,
+                        format!("{pointer}/{key}/{i}"),
+                        negated,
+                        sets,
+                        case_defaults,
+                    )?);
                 }
                 if matches!(node, Match::All(_)) {
                     Node::All(ids)
@@ -225,9 +241,13 @@ impl<'p> TracedRule<'p> {
                     Node::Any(ids)
                 }
             }
-            Match::Not(child) => {
-                Node::Not(self.add(child, format!("{pointer}/not"), !negated, sets)?)
-            }
+            Match::Not(child) => Node::Not(self.add(
+                child,
+                format!("{pointer}/not"),
+                !negated,
+                sets,
+                case_defaults,
+            )?),
             // As the evaluator: the hierarchy resolves every reference
             // before evaluation (#37), and validation rejects one left over.
             Match::Ref(_) => {
@@ -236,12 +256,13 @@ impl<'p> TracedRule<'p> {
                 }]);
             }
             Match::Criterion(c) => {
-                let mut compiled = CompiledCriterion::compile(c).map_err(|errors| {
-                    vec![crate::condition::TreeError::Criterion {
-                        pointer: format!("{pointer}/criterion"),
-                        errors,
-                    }]
-                })?;
+                let mut compiled = CompiledCriterion::compile_with_defaults(c, case_defaults)
+                    .map_err(|errors| {
+                        vec![crate::condition::TreeError::Criterion {
+                            pointer: format!("{pointer}/criterion"),
+                            errors,
+                        }]
+                    })?;
                 compiled.bind_set(sets);
                 self.leaves.push(Leaf {
                     criterion: c,

@@ -1523,3 +1523,143 @@ fn a_policy_can_tighten_the_tree_limits_but_not_raise_them() {
         );
     }
 }
+
+#[test]
+fn case_family_matches_has_case_for_every_field() {
+    for f in Field::ALL {
+        assert_eq!(
+            f.case_family().is_some(),
+            f.class().has_case(),
+            "field {f:?} case_family disagrees with FieldClass::has_case"
+        );
+    }
+}
+
+#[test]
+fn admin_sids_validation_accepts_valid_and_rejects_malformed_or_excess() {
+    let mut doc = minimal();
+    doc.policy.settings.admin_sids = vec![
+        "S-1-5-21-3623811015-3361044348-30300820-1013".to_owned(),
+        "s-1-5-32-544".to_owned(),
+    ];
+    assert!(doc.clone().validate().is_ok());
+
+    doc.policy.settings.admin_sids = vec![
+        "S-1-5-32-544".to_owned(),
+        "not-a-sid".to_owned(),
+        "S-2-5-32-544".to_owned(),
+    ];
+    let errs = doc.clone().validate().unwrap_err();
+    let got = codes(&errs);
+    assert!(
+        got.contains(&(ErrorCode::InvalidValue, "/policy/settings/admin_sids/1")),
+        "{got:?}"
+    );
+    assert!(
+        got.contains(&(ErrorCode::InvalidValue, "/policy/settings/admin_sids/2")),
+        "{got:?}"
+    );
+
+    doc.policy.settings.admin_sids = vec!["S-1-5-32-544".to_owned(); 65];
+    let errs = doc.validate().unwrap_err();
+    assert!(
+        errs.iter()
+            .any(|e| e.code == ErrorCode::SettingOutOfRange
+                && e.path == "/policy/settings/admin_sids"),
+        "{errs:?}"
+    );
+}
+
+#[test]
+fn case_sensitivity_defaults_rule_override_and_case_sensitive_dir() {
+    use crate::context::EvaluationContext;
+    use crate::decision::{Outcome, TraceId};
+    use crate::evaluate::{Evaluator, Subject};
+    use crate::facts::{ObjectFacts, PathFact, PathVariables};
+    use crate::model::{CaseSensitivityFamily, ObjectType};
+    use crate::unknown::VolumeKind;
+    use palisade_core::path::VolumeMap;
+
+    // Policy sets `meta: true`, `path: true`; rule criterion 1 explicitly
+    // overrides `case_sensitive: false` on `path.full`, while criterion 2
+    // inherits `meta: true` on `meta.product_name`.
+    let mut path_crit = Criterion::new(Field::PathFull, Operator::Equals, [r"C:\Apps\Tool.exe"]);
+    path_crit.case_sensitive = Some(false);
+    let meta_crit = Criterion::new(Field::MetaProductName, Operator::Equals, ["ExactProduct"]);
+
+    let mut doc = with_rule(
+        Match::All(vec![
+            Match::Criterion(path_crit),
+            Match::Criterion(meta_crit),
+        ]),
+        Action::Allow {},
+    );
+    doc.policy
+        .settings
+        .case_sensitivity_defaults
+        .insert(CaseSensitivityFamily::Meta, true);
+    doc.policy
+        .settings
+        .case_sensitivity_defaults
+        .insert(CaseSensitivityFamily::Path, true);
+
+    let validated = doc.validate().unwrap();
+    let eval = Evaluator::new(&validated).unwrap();
+    let volumes = VolumeMap::new();
+    let vars = PathVariables::new();
+    let ctx = EvaluationContext::default();
+    let trace_id = TraceId([1; 16]);
+
+    let decide = |path: &str, cs_dir: bool, product: &str| {
+        let mut p = PathFact::new(path, &volumes)
+            .with_volume(VolumeKind::Fixed)
+            .with_user_writable(false);
+        if cs_dir {
+            p = p.with_case_sensitive_dir();
+        }
+        let mut f = ObjectFacts::new().with_path(p);
+        f.set(Field::MetaProductName, product);
+        eval.evaluate(
+            &Subject {
+                object_type: ObjectType::Executable,
+                facts: &f,
+                variables: &vars,
+                context: &ctx,
+            },
+            trace_id,
+        )
+        .outcome()
+    };
+
+    // Exact path + exact product -> Allowed.
+    assert_eq!(
+        decide(r"C:\Apps\Tool.exe", false, "ExactProduct"),
+        Outcome::Allowed
+    );
+
+    // Differing path case in normal dir -> STILL Allowed because rule set `case_sensitive: false`,
+    // overriding `case_sensitivity_defaults.path = true`.
+    assert_eq!(
+        decide(r"C:\Apps\tool.exe", false, "ExactProduct"),
+        Outcome::Allowed
+    );
+
+    // Differing product case -> Blocked because `case_sensitivity_defaults.meta = true` applies.
+    assert_eq!(
+        decide(r"C:\Apps\Tool.exe", false, "exactproduct"),
+        Outcome::Blocked
+    );
+
+    // Differing path case in a case-sensitive directory -> Blocked even though the rule
+    // explicitly set `case_sensitive: false`!
+    assert_eq!(
+        decide(r"C:\Apps\tool.exe", true, "ExactProduct"),
+        Outcome::Blocked
+    );
+
+    // Exact path case in a case-sensitive directory -> Allowed.
+    assert_eq!(
+        decide(r"C:\Apps\Tool.exe", true, "ExactProduct"),
+        Outcome::Allowed
+    );
+}

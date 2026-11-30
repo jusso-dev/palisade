@@ -868,6 +868,17 @@ impl AdminSids {
         self
     }
 
+    /// Built-in administrators ([`Self::default`]) plus `extra` SIDs (#328).
+    ///
+    /// Additive only: the built-in set (SYSTEM, Administrators,
+    /// TrustedInstaller, etc.) always applies.
+    #[must_use]
+    pub fn with_extra(extra: impl IntoIterator<Item = Sid>) -> Self {
+        let mut set = Self::default();
+        set.0.extend(extra);
+        set
+    }
+
     /// True if `sid` is in the set.
     #[must_use]
     pub fn contains(&self, sid: &Sid) -> bool {

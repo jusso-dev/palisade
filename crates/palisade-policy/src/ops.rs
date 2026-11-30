@@ -605,6 +605,10 @@ pub struct CompiledCriterion {
     /// The library hash set it tests (#368).
     set: Option<crate::library::LibraryRef>,
     values: Values,
+    /// Exact-case compiled values for path-name fields compiled with
+    /// `case_sensitive == false`, used when [`PathFact::case_sensitive_dir`]
+    /// forces exact case matching (#328, #360).
+    exact_values: Option<Box<Values>>,
 }
 
 #[derive(Clone, Debug)]
@@ -686,20 +690,54 @@ struct PathValue<T> {
     names_stream: bool,
 }
 
+/// Resolves the effective case sensitivity of `c` given a policy's
+/// `settings.case_sensitivity_defaults` (#328): a criterion's own
+/// `case_sensitive` overrides its family default; otherwise the family default
+/// applies, defaulting to `false`.
+#[must_use]
+pub fn effective_case_sensitive(
+    c: &Criterion,
+    defaults: &std::collections::BTreeMap<crate::model::CaseSensitivityFamily, bool>,
+) -> bool {
+    c.case_sensitive.unwrap_or_else(|| {
+        c.field
+            .case_family()
+            .and_then(|family| defaults.get(&family).copied())
+            .unwrap_or(false)
+    })
+}
+
 impl CompiledCriterion {
-    /// Compiles a criterion. Policy validation compiles every criterion, so
-    /// a validated policy always compiles. Compiling also enforces the rules
-    /// that validation checks on the criterion's shape, so a criterion that
-    /// was never validated cannot compile past them: the operator must fit
-    /// the field, the number of values must fit the operator, values are at
-    /// most [`MAX_VALUE_BYTES`] bytes, and `case_sensitive` may only be set
-    /// on a field with a case ([`FieldClass::has_case`]).
+    /// Compiles a criterion with default (case-insensitive) family defaults.
+    /// See [`Self::compile_with_defaults`] to apply a policy's
+    /// `settings.case_sensitivity_defaults` (#328).
     ///
     /// # Errors
     ///
     /// Returns every problem found: one for the criterion as a whole, or one
     /// per value at fault.
     pub fn compile(c: &Criterion) -> Result<Self, Vec<CompileError>> {
+        Self::compile_with_defaults(c, &std::collections::BTreeMap::new())
+    }
+
+    /// Compiles a criterion using `defaults` for any criterion that does not
+    /// set its own `case_sensitive` (#328). Policy validation compiles every
+    /// criterion, so a validated policy always compiles. Compiling also
+    /// enforces the rules that validation checks on the criterion's shape, so
+    /// a criterion that was never validated cannot compile past them: the
+    /// operator must fit the field, the number of values must fit the
+    /// operator, values are at most [`MAX_VALUE_BYTES`] bytes, and
+    /// `case_sensitive` may only be set on a field with a case
+    /// ([`FieldClass::has_case`]).
+    ///
+    /// # Errors
+    ///
+    /// Returns every problem found: one for the criterion as a whole, or one
+    /// per value at fault.
+    pub fn compile_with_defaults(
+        c: &Criterion,
+        defaults: &std::collections::BTreeMap<crate::model::CaseSensitivityFamily, bool>,
+    ) -> Result<Self, Vec<CompileError>> {
         let whole = |kind| vec![CompileError { value: None, kind }];
         let class = c.field.class();
         if !c.operator_fits() {
@@ -740,12 +778,19 @@ impl CompiledCriterion {
             return Err(oversized);
         }
         let operator = c.operator.positive();
-        let case_sensitive = c.case_sensitive.unwrap_or(false);
+        let case_sensitive = effective_case_sensitive(c, defaults);
         let anchored = c.anchored.unwrap_or(true);
         let values = if c.set.is_some() {
             Values::Set(None)
         } else {
             compile_values(c.field, operator, case_sensitive, anchored, &c.values)?
+        };
+        let exact_values = if !case_sensitive && is_path_name(c.field) && c.set.is_none() {
+            Some(Box::new(compile_values(
+                c.field, operator, true, anchored, &c.values,
+            )?))
+        } else {
+            None
         };
         let probe = match (c.field.is_probe(), c.target.as_deref()) {
             (false, _) => None,
@@ -778,6 +823,7 @@ impl CompiledCriterion {
             arg_index: c.arg_index,
             set: c.set,
             values,
+            exact_values,
         })
     }
 
@@ -792,7 +838,21 @@ impl CompiledCriterion {
     ///
     /// Returns what is wrong with the value.
     pub fn check_value(c: &Criterion, value: &str) -> Result<(), CompileErrorKind> {
-        let case_sensitive = c.case_sensitive.unwrap_or(false);
+        Self::check_value_with_defaults(c, value, &std::collections::BTreeMap::new())
+    }
+
+    /// Like [`Self::check_value`], applying `defaults` when `c.case_sensitive`
+    /// is unset (#328).
+    ///
+    /// # Errors
+    ///
+    /// Returns what is wrong with the value.
+    pub fn check_value_with_defaults(
+        c: &Criterion,
+        value: &str,
+        defaults: &std::collections::BTreeMap<crate::model::CaseSensitivityFamily, bool>,
+    ) -> Result<(), CompileErrorKind> {
+        let case_sensitive = effective_case_sensitive(c, defaults);
         compile_values(
             c.field,
             c.operator.positive(),
@@ -1163,17 +1223,34 @@ impl CompiledCriterion {
     /// Runs `f` with `fact` folded as this criterion's field compares it:
     /// as NTFS compares names on a path field ([`fold_path`]), otherwise
     /// with NFC and the simple upper-case mapping ([`fold`]).
-    fn with_fact_folded<R>(&self, fact: &str, f: impl FnOnce(&str) -> R) -> R {
+    fn with_fact_folded_as<R>(&self, fact: &str, exact: bool, f: impl FnOnce(&str) -> R) -> R {
         if is_path_name(self.field) {
-            with_path_folded(fact, self.case_sensitive, f)
+            with_path_folded(fact, exact, f)
         } else {
-            with_folded(fact, self.case_sensitive, f)
+            with_folded(fact, exact, f)
+        }
+    }
+
+    /// The compiled values to match against: exact-case values when a
+    /// case-sensitive directory forces exact matching on a folded criterion.
+    fn path_values(&self, exact: bool) -> &Values {
+        if exact && !self.case_sensitive {
+            self.exact_values.as_deref().unwrap_or(&self.values)
+        } else {
+            &self.values
         }
     }
 
     /// A hash, text or version fact.
     fn eval_value(&self, fact: &str, notes: &mut Notes) -> Tri {
-        match &self.values {
+        self.eval_value_with(fact, &self.values, self.case_sensitive, notes)
+    }
+
+    /// A hash, text or version fact, using an explicit `values` set and
+    /// `exact` case sensitivity (used to force exact case in case-sensitive
+    /// directories).
+    fn eval_value_with(&self, fact: &str, values: &Values, exact: bool, notes: &mut Notes) -> Tri {
+        match values {
             Values::Hash(values, hex_len) => {
                 // A malformed digest is a fault in whoever computed it, not
                 // evidence that the object differs.
@@ -1224,10 +1301,10 @@ impl CompiledCriterion {
             Values::Regex(patterns) => with_nfc(fact, |text| {
                 Tri::from_bool(patterns.iter().any(|p| p.is_match(text)))
             }),
-            Values::Wildcard(patterns) => self.with_fact_folded(fact, |text| {
+            Values::Wildcard(patterns) => self.with_fact_folded_as(fact, exact, |text| {
                 Tri::from_bool(patterns.iter().any(|p| p.is_match(text)))
             }),
-            Values::Text(values) => self.with_fact_folded(fact, |fact| {
+            Values::Text(values) => self.with_fact_folded_as(fact, exact, |fact| {
                 Tri::from_bool(values.iter().any(|v| self.text_op(fact, v)))
             }),
             // Only built for path fields, which `eval_path_form` handles,
@@ -1321,9 +1398,10 @@ impl CompiledCriterion {
             notes.insert(Note::PathUnresolved);
             return Tri::Unknown;
         }
-        let mut result = self.eval_path_form(&path.path, ctx, notes);
+        let exact = self.case_sensitive || path.case_sensitive_dir;
+        let mut result = self.eval_path_form(&path.path, exact, ctx, notes);
         if let Some(alias) = path.alias.as_ref().filter(|a| a.is_resolved()) {
-            result = result.or(self.eval_path_form(alias, ctx, notes));
+            result = result.or(self.eval_path_form(alias, exact, ctx, notes));
         }
         result
     }
@@ -1332,6 +1410,7 @@ impl CompiledCriterion {
     fn eval_path_form(
         &self,
         path: &NormalizedPath,
+        exact: bool,
         ctx: &EvalContext<'_>,
         notes: &mut Notes,
     ) -> Tri {
@@ -1344,8 +1423,22 @@ impl CompiledCriterion {
         }
         let raw = match self.field {
             // A file with no extension has the empty extension.
-            Field::PathFileName => return self.eval_value(path.file_name().unwrap_or(""), notes),
-            Field::PathExtension => return self.eval_value(path.extension().unwrap_or(""), notes),
+            Field::PathFileName => {
+                return self.eval_value_with(
+                    path.file_name().unwrap_or(""),
+                    self.path_values(exact),
+                    exact,
+                    notes,
+                );
+            }
+            Field::PathExtension => {
+                return self.eval_value_with(
+                    path.extension().unwrap_or(""),
+                    self.path_values(exact),
+                    exact,
+                    notes,
+                );
+            }
             Field::PathDirectory => path.directory().unwrap_or(""),
             _ => path.as_str(),
         };
@@ -1355,13 +1448,14 @@ impl CompiledCriterion {
         // With `match_ads`, a value that names no stream also matches the
         // streams of a file it matches: it is tested against the file.
         if fact_stream && self.match_ads {
-            let mut result = self.eval_path_text(path.as_str(), true, ctx, notes);
+            let mut result = self.eval_path_text(path.as_str(), true, exact, ctx, notes);
             if result != Tri::Match {
-                result = result.or(self.eval_path_text(path.without_stream(), false, ctx, notes));
+                result =
+                    result.or(self.eval_path_text(path.without_stream(), false, exact, ctx, notes));
             }
             return result;
         }
-        self.eval_path_text(raw, fact_stream, ctx, notes)
+        self.eval_path_text(raw, fact_stream, exact, ctx, notes)
     }
 
     /// A path test of `raw` (the whole path, or for `path.directory` the
@@ -1370,11 +1464,13 @@ impl CompiledCriterion {
         &self,
         raw: &str,
         fact_stream: bool,
+        exact: bool,
         ctx: &EvalContext<'_>,
         notes: &mut Notes,
     ) -> Tri {
-        match &self.values {
-            Values::PathLiteral(values) => with_path_folded(raw, self.case_sensitive, |fact| {
+        let values = self.path_values(exact);
+        match values {
+            Values::PathLiteral(values) => with_path_folded(raw, exact, |fact| {
                 let mut result = Tri::NoMatch;
                 for value in values {
                     // On `path.full`, a value that names a stream only
@@ -1383,7 +1479,7 @@ impl CompiledCriterion {
                     if value.names_stream != fact_stream {
                         continue;
                     }
-                    result = result.or(self.with_base(value.variable, ctx, notes, |base| {
+                    result = result.or(self.with_base(value.variable, exact, ctx, notes, |base| {
                         let (want_base, want_rest) = joined(base, &value.rest);
                         match self.operator {
                             Operator::StartsWith => strip_joined(fact, want_base, want_rest)
@@ -1400,13 +1496,13 @@ impl CompiledCriterion {
                 }
                 result
             }),
-            Values::PathWildcard(values) => with_path_folded(raw, self.case_sensitive, |fact| {
+            Values::PathWildcard(values) => with_path_folded(raw, exact, |fact| {
                 let mut result = Tri::NoMatch;
                 for value in values {
                     if value.names_stream != fact_stream {
                         continue;
                     }
-                    result = result.or(self.with_base(value.variable, ctx, notes, |base| {
+                    result = result.or(self.with_base(value.variable, exact, ctx, notes, |base| {
                         fact.strip_prefix(base).is_some_and(|rest| {
                             // A drive root (`C:\`) is the variable itself.
                             let rest = if rest == "\\" && base.len() == 2 && base.ends_with(':') {
@@ -1427,7 +1523,7 @@ impl CompiledCriterion {
             // stream when the fact is one, and only values that do not when
             // it is not.
             Values::Text(values) if self.field == Field::PathFull => {
-                with_path_folded(raw, self.case_sensitive, |fact| {
+                with_path_folded(raw, exact, |fact| {
                     Tri::from_bool(
                         values
                             .iter()
@@ -1435,7 +1531,7 @@ impl CompiledCriterion {
                     )
                 })
             }
-            _ => self.eval_value(raw, notes),
+            _ => self.eval_value_with(raw, values, exact, notes),
         }
     }
 
@@ -1445,6 +1541,7 @@ impl CompiledCriterion {
     fn with_base(
         &self,
         variable: Option<PathVariable>,
+        exact: bool,
         ctx: &EvalContext<'_>,
         notes: &mut Notes,
         test: impl Fn(&str) -> bool,
@@ -1457,13 +1554,11 @@ impl CompiledCriterion {
             notes.insert(Note::UnknownVariable);
             return Tri::Unknown;
         }
-        Tri::from_bool(bases.iter().any(|base| {
-            with_path_folded(
-                base.as_str().trim_end_matches('\\'),
-                self.case_sensitive,
-                &test,
-            )
-        }))
+        Tri::from_bool(
+            bases
+                .iter()
+                .any(|base| with_path_folded(base.as_str().trim_end_matches('\\'), exact, &test)),
+        )
     }
 }
 

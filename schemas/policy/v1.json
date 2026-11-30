@@ -3075,6 +3075,14 @@
       "additionalProperties": false,
       "description": "Settings that apply to the whole policy. Every field is optional in a\ndocument and has the default shown in the schema.",
       "properties": {
+        "admin_sids": {
+          "description": "Additional Windows SIDs treated as administrators by path-ACL checks\non top of the built-in OS administrator set (SYSTEM, Administrators,\nTrustedInstaller, etc.) (#328). Additive only: the built-in set\nalways applies. At most 64 SIDs; malformed SIDs fail validation.",
+          "items": {
+            "type": "string"
+          },
+          "maxItems": 64,
+          "type": "array"
+        },
         "advanced": {
           "additionalProperties": {
             "$ref": "#/$defs/AdvancedValue"
@@ -3095,6 +3103,28 @@
           "default": false,
           "description": "Whether the agent records process command lines. Off by default for\nprivacy (#18).",
           "type": "boolean"
+        },
+        "case_sensitivity_defaults": {
+          "additionalProperties": {
+            "type": "boolean"
+          },
+          "description": "Default case sensitivity per field family (#328). A rule criterion's\nown `case_sensitive` overrides its family default. A path in a\ncase-sensitive directory always forces exact matching regardless of\neither setting.",
+          "propertyNames": {
+            "enum": [
+              "path",
+              "signer",
+              "meta",
+              "msi",
+              "user",
+              "device",
+              "session",
+              "net",
+              "process",
+              "env",
+              "reg"
+            ]
+          },
+          "type": "object"
         },
         "condition_budget_ms": {
           "description": "The most time, in milliseconds, the agent spends collecting the\nwarm and cold facts of one rule (#33, #329): 1 to 10000, default\n50. A fact not collected in time is unknown, with the trace note\n`condition_timeout`. Separate from the per-decision watchdog (#42).",

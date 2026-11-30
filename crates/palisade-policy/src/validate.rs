@@ -529,6 +529,8 @@ struct Validator {
     /// The tree limits the policy sets (#33), within the fixed maximums:
     /// criteria per rule, depth, and values per criterion.
     limits: (usize, usize, usize),
+    /// Per-family case sensitivity defaults from `policy.settings` (#328).
+    case_defaults: BTreeMap<crate::model::CaseSensitivityFamily, bool>,
 }
 
 impl Default for Validator {
@@ -542,6 +544,7 @@ impl Default for Validator {
                 MAX_TREE_DEPTH,
                 MAX_VALUES_PER_CRITERION,
             ),
+            case_defaults: BTreeMap::new(),
         }
     }
 }
@@ -606,6 +609,7 @@ impl Validator {
             tighter(s.max_tree_depth, MAX_TREE_DEPTH),
             tighter(s.max_values_per_criterion, MAX_VALUES_PER_CRITERION),
         );
+        self.case_defaults = s.case_sensitivity_defaults.clone();
         self.modes(doc);
         self.unknown(doc);
         self.lifecycle(doc);
@@ -1093,7 +1097,9 @@ impl Validator {
                 all_ok = false;
             } else if !self.compile_values {
                 // Compiled when the document it came from was validated.
-            } else if let Err(kind) = CompiledCriterion::check_value(c, value) {
+            } else if let Err(kind) =
+                CompiledCriterion::check_value_with_defaults(c, value, &self.case_defaults)
+            {
                 self.compile_error(&path, &kind);
                 all_ok = false;
             }
@@ -1132,7 +1138,7 @@ impl Validator {
                 };
                 &without_options
             };
-            if let Err(errors) = CompiledCriterion::compile(c) {
+            if let Err(errors) = CompiledCriterion::compile_with_defaults(c, &self.case_defaults) {
                 for e in errors {
                     let path = match e.value {
                         Some(i) => format!("{base}/values/{i}"),
@@ -1280,6 +1286,26 @@ impl Validator {
                 0,
                 ranges::OVERRIDE_MINUTES_MAX.into(),
             );
+        }
+        if s.admin_sids.len() > ranges::ADMIN_SIDS_MAX {
+            self.push(
+                ErrorCode::SettingOutOfRange,
+                &format!("{base}/admin_sids"),
+                format!(
+                    "{} SIDs; at most {} are allowed",
+                    s.admin_sids.len(),
+                    ranges::ADMIN_SIDS_MAX
+                ),
+            );
+        }
+        for (i, sid) in s.admin_sids.iter().enumerate() {
+            if crate::context::normalize_sid(sid).is_none() {
+                self.push(
+                    ErrorCode::InvalidValue,
+                    &format!("{base}/admin_sids/{i}"),
+                    format!("`{sid}` is not a valid Windows SID (expected `S-1-<authority>-<sub-authority>...`)"),
+                );
+            }
         }
         if s.advanced.len() > ranges::ADVANCED_KEYS_MAX {
             self.push(

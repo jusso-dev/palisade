@@ -82,6 +82,9 @@ pub struct IdentityContext<'a> {
     /// context built field by field compiles however a dependency graph
     /// unifies them; without `content-rules` it can only be `None`.
     pub content_rules: Option<&'a ContentRules>,
+    /// Administrator SIDs treated as non-user principals by path-ACL
+    /// writability checks (#328). `None` uses [`crate::fsctx::AdminSids::default`].
+    pub admin_sids: Option<&'a crate::fsctx::AdminSids>,
 }
 
 /// The compiled content tagging rules (#44).
@@ -119,6 +122,7 @@ impl IdentityContext<'_> {
             hash_options: HashOptions::default(),
             max_in_memory: MAX_IN_MEMORY,
             content_rules: builtin_content_rules(),
+            admin_sids: None,
         }
     }
 }
@@ -1255,9 +1259,13 @@ fn read_fs_details(id: &mut FileIdentity, file: &std::fs::File) {
     // The access check reads the target's descriptor through the open
     // handle, and its folders from the handle's own final path, so the
     // verdict is about this file even if its path is swapped meanwhile.
+    let eval_options = crate::fsctx::EvaluationOptions {
+        admins: ctx.admin_sids.cloned().unwrap_or_default(),
+        ..crate::fsctx::EvaluationOptions::default()
+    };
     id.fs.user_writable = match access::assess_open_file(
         file,
-        &crate::fsctx::EvaluationOptions::default(),
+        &eval_options,
         AssessOptions::default(),
         &mut WritabilityCache::default(),
     ) {
