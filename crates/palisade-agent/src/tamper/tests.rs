@@ -904,3 +904,29 @@ async fn an_unlock_before_the_subsystem_runs_is_taken_up_multi_thread() {
         an_unlock_before_the_subsystem_runs_is_taken_up(&format!("early-mt-{n}"), yields).await;
     }
 }
+
+#[test]
+fn server_revoked_nonces_end_active_session_and_block_offline_redemption() {
+    let rig = Rig::new("revoke-nonces");
+    let guard = rig.guard();
+    let active_tok = rig.pki.token(&[Operation::Stop], 41, HOUR);
+    let unused_tok = rig.pki.token(&[Operation::Stop], 42, HOUR);
+
+    rig.unlock(&active_tok, Operation::Stop).unwrap();
+    assert!(guard.claim().unwrap());
+    assert!(guard.allows(Operation::Stop));
+
+    // Server revokes both the active session's nonce (41) and an unused token (42).
+    let applied = guard
+        .revoke_nonces(&[[41; 16], [42; 16]], NOW + 31 * DAY)
+        .unwrap();
+    assert_eq!(applied, vec![[41; 16], [42; 16]]);
+    assert!(!guard.allows(Operation::Stop));
+    assert!(rig.kinds().contains(&TamperEventKind::MaintenanceEnded {
+        ops: Operation::Stop.bit(),
+        reason: EndReason::Revoked,
+    }));
+
+    // Presenting the unused revoked token offline is now rejected as replay/revoked.
+    assert!(rig.unlock(&unused_tok, Operation::Stop).is_err());
+}

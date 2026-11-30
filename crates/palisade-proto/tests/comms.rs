@@ -50,6 +50,7 @@ fn seeds() -> Vec<(&'static str, Vec<u8>)> {
         mode: None,
         identity_room: None,
         detail: None,
+        confirmed_unlock_revocations: BoundedVec::default(),
     })
     .unwrap();
     let reply = serde_json::to_vec(&CheckInResponse {
@@ -59,6 +60,7 @@ fn seeds() -> Vec<(&'static str, Vec<u8>)> {
         trust_version: 1,
         next_checkin_s: 60,
         commands: BoundedVec::default(),
+        revoked_unlock_nonces: BoundedVec::default(),
     })
     .unwrap();
     let tag = |t: u8, body: &[u8]| {

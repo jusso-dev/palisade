@@ -340,6 +340,7 @@ impl Server {
                     trust_version: s.trust_version,
                     next_checkin_s: 10,
                     commands: BoundedVec::new(commands).unwrap(),
+                    revoked_unlock_nonces: BoundedVec::default(),
                 };
                 (200, "application/json", serde_json::to_vec(&reply).unwrap())
             }
@@ -508,6 +509,7 @@ impl Server {
             root_key: Base64::new(self.pki.root.public_key().spki_der().to_vec()).unwrap(),
             trust_set: Base64::new(self.pki.trust_sets[0].clone()).unwrap(),
             checkin_url: Some(palisade_proto::events::Text::new(self.checkin_url()).unwrap()),
+            daily_code_secret: None,
         };
         (200, "application/json", serde_json::to_vec(&reply).unwrap())
     }
@@ -856,6 +858,7 @@ fn a_tampered_reply_is_refused_before_anything_is_stored() {
         root_key: Base64::new(root).unwrap(),
         trust_set: Base64::new(pki.trust_sets[0].clone()).unwrap(),
         checkin_url: None,
+        daily_code_secret: None,
     };
     let server = Endpoint::parse("https://localhost:1").unwrap();
     // A certificate for another key.
@@ -1353,4 +1356,35 @@ async fn a_nudge_never_cuts_a_retry_wait_short() {
     stop_tx.send(()).unwrap();
     task.await.unwrap();
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn needs_renewal_triggers_at_two_thirds_and_live_uploader_starts_offline() {
+    use crate::pipeline::segment::Class;
+    use crate::pipeline::upload::{Batch, UploadError as PipeErr, Uploader};
+
+    let pki = Pki::new();
+    let (key, _) = LeafKey::generate().unwrap();
+    let cert = palisade_proto::pki::issue::LeafCertificate::device(
+        &pki.signer,
+        &pki.issuing,
+        key.public_key(),
+        HostId(uuid(DEVICE)),
+        TenantId(uuid(TENANT)),
+        window(0, 30),
+    )
+    .unwrap();
+    let start_s = now().unix_micros() / 1_000_000;
+    let day_19 = Timestamp::from_unix_micros((start_s + 19 * 86_400) * 1_000_000).unwrap();
+    assert!(!checkin::needs_renewal(cert.der(), day_19));
+    let day_20 = Timestamp::from_unix_micros((start_s + 20 * 86_400) * 1_000_000).unwrap();
+    assert!(checkin::needs_renewal(cert.der(), day_20));
+
+    let live = events::LiveEventUploader::new();
+    assert!(!live.is_attached());
+    let empty_batch = Batch {
+        class: Class::Audit,
+        events: Vec::new(),
+    };
+    assert!(matches!(live.upload(&empty_batch), Err(PipeErr::Offline)));
 }

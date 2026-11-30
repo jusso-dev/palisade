@@ -135,6 +135,7 @@ fn check_in_round_trips_and_the_interval_is_clamped() {
         mode: None,
         identity_room: None,
         detail: None,
+        confirmed_unlock_revocations: BoundedVec::default(),
     };
     let json = serde_json::to_string(&check_in).unwrap();
     assert!(!json.contains("\"mode\""), "{json}");
@@ -169,6 +170,7 @@ fn check_in_round_trips_and_the_interval_is_clamped() {
         trust_version: 1,
         next_checkin_s: 0,
         commands: BoundedVec::default(),
+        revoked_unlock_nonces: BoundedVec::default(),
     };
     assert_eq!(reply.interval_s(), MIN_CHECKIN_INTERVAL_S);
     reply.next_checkin_s = u32::MAX;
@@ -554,4 +556,45 @@ fn a_health_detail_round_trips_summarises_and_is_optional() {
     check_in.detail = Some(d);
     let json = serde_json::to_string(&check_in).unwrap();
     assert_eq!(serde_json::from_str::<CheckIn>(&json).unwrap(), check_in);
+}
+
+#[test]
+fn renew_request_signs_opens_and_separates_domains() {
+    use crate::pki::leaf_key::LeafKey;
+
+    let (key, _) = LeafKey::generate().unwrap();
+    let payload = RenewPayload {
+        public_key: Base64::new(key.public_key().spki_der().to_vec()).unwrap(),
+        key_protection: KeyProtection::Software,
+        nonce: Base64::new(vec![7u8; 32]).unwrap(),
+        created_at: Timestamp::from_unix_micros(1_764_201_600_000_000).unwrap(),
+    };
+    let req = RenewRequest::sign(&payload, &key).unwrap();
+    let (opened, pubkey) = req.open().unwrap();
+    assert_eq!(opened, payload);
+    assert_eq!(pubkey, *key.public_key());
+
+    // An enrolment signature over the same payload bytes must NOT pass renewal
+    // verification (Domain::Enrol vs Domain::Renew separation).
+    let wrong_domain_sig = key.sign_enrolment(req.payload.as_bytes()).unwrap();
+    let forged = RenewRequest {
+        payload: req.payload.clone(),
+        signature: Base64::new(wrong_domain_sig).unwrap(),
+    };
+    assert_eq!(forged.open().unwrap_err(), WireError::BadProof);
+
+    // Check-in revocation fields are omitted when empty and round-trip when set.
+    let nonce = Base64::new(vec![0xAB; 16]).unwrap();
+    let resp = CheckInResponse {
+        server_time: Timestamp::from_unix_micros(1_764_201_600_000_000).unwrap(),
+        policy_version: None,
+        bundle_hash: None,
+        trust_version: 1,
+        next_checkin_s: 60,
+        commands: BoundedVec::default(),
+        revoked_unlock_nonces: BoundedVec::new(vec![nonce.clone()]).unwrap(),
+    };
+    let raw = serde_json::to_string(&resp).unwrap();
+    assert!(raw.contains("revoked_unlock_nonces"), "{raw}");
+    assert_eq!(serde_json::from_str::<CheckInResponse>(&raw).unwrap(), resp);
 }

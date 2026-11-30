@@ -30,18 +30,23 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use palisade_fileid::authenticode::CertSummary;
 use palisade_proto::comms::{
-    self, CheckIn, CheckInResponse, DEFAULT_CHECKIN_INTERVAL_S, ErrorCode, HealthSummary,
+    self, Base64, CheckIn, CheckInResponse, DEFAULT_CHECKIN_INTERVAL_S, ErrorCode, HealthSummary,
+    KeyProtection, MAX_UNLOCK_REVOCATIONS, RenewPayload, RenewRequest, RenewResponse,
 };
-use palisade_proto::events::{BoundedVec, Text, Timestamp};
-use palisade_proto::pki::TrustAnchor;
+use palisade_proto::events::{BoundedVec, HostId, Text, Timestamp};
+use palisade_proto::pki::leaf_key::{LeafKey, Pkcs8};
+use palisade_proto::pki::{TrustAnchor, spki_sha256};
 use palisade_proto::policy_bundle::select::Load;
 
 use super::inventory::{ClientInventoryTransport, InventorySync};
 use super::repo::{ClientTransport, FileAccess, RepoSync};
+use super::tls::SharedClientIdentity;
 use super::transport::{Client, TransportError};
 use crate::mode::ModeController;
 use crate::policy_cache::{Activated, PolicyCache, SharedTrust};
+use crate::tamper::Guard;
 
 /// What one round did.
 #[derive(Debug, PartialEq, Eq)]
@@ -71,6 +76,35 @@ pub enum Round {
 /// Stores a newly accepted trust set envelope.
 pub type TrustSink = Box<dyn Fn(&[u8]) + Send + Sync>;
 
+/// Persists a newly renewed device certificate chain and rotated private key.
+pub type RenewSink = Box<dyn Fn(&[Vec<u8>], &Pkcs8) -> std::io::Result<()> + Send + Sync>;
+
+/// Notified with the authenticated server timestamp on every check-in reply.
+pub type ServerTimeSink = Box<dyn Fn(Timestamp) + Send + Sync>;
+
+/// Retention horizon added to server time for revoked unlock token nonces
+/// (31 days in microseconds, exceeding the 30-day maximum unlock lifetime).
+const REVOKED_NONCE_RETENTION_MICROS: i64 = 31 * 86_400 * 1_000_000;
+
+/// Returns `true` when `now` has reached two-thirds of the leaf certificate's
+/// validity lifetime (`not_before + 2 * (not_after - not_before) / 3`), or
+/// when the certificate's validity window is non-positive (#223, #224).
+#[must_use]
+pub fn needs_renewal(leaf_der: &[u8], now: Timestamp) -> bool {
+    let Ok(summary) = CertSummary::from_der(leaf_der) else {
+        return false;
+    };
+    let lifetime = summary.not_after.saturating_sub(summary.not_before);
+    if lifetime <= 0 {
+        return true;
+    }
+    let now_secs = now.unix_micros().div_euclid(1_000_000);
+    let threshold = summary
+        .not_before
+        .saturating_add(lifetime.saturating_mul(2) / 3);
+    now_secs >= threshold
+}
+
 /// What the loop needs from the rest of the agent.
 pub struct CheckInContext {
     /// The mTLS client for the check-in endpoint.
@@ -98,6 +132,23 @@ pub struct CheckInContext {
     /// The health detail to report (#67). Without it, or when it returns
     /// `None`, the check-in reports `healthy` with no detail.
     pub health: Option<crate::health::HealthSource>,
+    /// The enrolled device ID, used to verify renewed certificates.
+    pub device_id: Option<HostId>,
+    /// The currently active leaf certificate DER bytes, checked for 2/3-lifetime
+    /// renewal (#223, #224).
+    pub current_leaf_der: Option<Vec<u8>>,
+    /// Hot-swappable TLS client identity updated after certificate renewal.
+    pub client_cert: Option<SharedClientIdentity>,
+    /// Persists renewed certificate chains and rotated keys into sealed storage.
+    pub on_renewed: Option<RenewSink>,
+    /// Break-glass tamper guard (#220, #222): anchored to authenticated server
+    /// time and fed server-revoked unlock nonces on each check-in.
+    pub guard: Option<Arc<Guard>>,
+    /// Optional hook receiving authenticated server time on each check-in.
+    pub on_server_time: Option<ServerTimeSink>,
+    /// Unlock-token revocation nonces applied locally and awaiting confirmation
+    /// to the server on the next check-in (#222).
+    pub pending_revocation_acks: Vec<[u8; 16]>,
 }
 
 /// Whether the primary connection is cellular, which is the only metered
@@ -133,6 +184,14 @@ impl CheckInContext {
         let health = detail
             .as_ref()
             .map_or(HealthSummary::Healthy, |d| d.summary());
+        let confirmed_unlock_revocations = BoundedVec::new(
+            self.pending_revocation_acks
+                .iter()
+                .take(MAX_UNLOCK_REVOCATIONS)
+                .filter_map(|n| Base64::new(n.to_vec()).ok())
+                .collect(),
+        )
+        .unwrap_or_default();
         Some(CheckIn {
             agent_version: Text::new(env!("CARGO_PKG_VERSION")).ok()?,
             os_build: None,
@@ -145,11 +204,16 @@ impl CheckInContext {
             mode: self.mode.as_ref().and_then(|m| m.report()),
             identity_room: self.repo.as_ref().map(RepoSync::identity_room),
             detail,
+            confirmed_unlock_revocations,
         })
     }
 
     /// Runs one check-in round at trusted time `now`.
     pub async fn round(&mut self, now: Timestamp) -> Round {
+        let sent_acks = self
+            .pending_revocation_acks
+            .len()
+            .min(MAX_UNLOCK_REVOCATIONS);
         let Some(body) = self.report().and_then(|r| serde_json::to_vec(&r).ok()) else {
             return Round::Retry {
                 reason: "the check-in report could not be built".to_owned(),
@@ -190,21 +254,171 @@ impl CheckInContext {
                 after: None,
             };
         };
+        if sent_acks > 0 {
+            self.pending_revocation_acks.drain(..sent_acks);
+        }
         // The reply came over mTLS from the pinned server (ADR 0015), so its
         // time anchors trusted time (ADR 0018).
         if let Some(mode) = &self.mode {
             mode.anchor(reply.server_time);
         }
+        if let Some(guard) = &self.guard {
+            if let Err(e) = guard.anchor(reply.server_time.unix_micros()) {
+                tracing::warn!(error = %e, "could not anchor tamper guard floor to server time");
+            }
+            let nonces: Vec<[u8; 16]> = reply
+                .revoked_unlock_nonces
+                .iter()
+                .filter_map(|b| <[u8; 16]>::try_from(b.as_bytes()).ok())
+                .collect();
+            if !nonces.is_empty() {
+                let retain_until = reply
+                    .server_time
+                    .unix_micros()
+                    .saturating_add(REVOKED_NONCE_RETENTION_MICROS);
+                match guard.revoke_nonces(&nonces, retain_until) {
+                    Ok(applied) => {
+                        for n in applied {
+                            if !self.pending_revocation_acks.contains(&n)
+                                && self.pending_revocation_acks.len() < MAX_UNLOCK_REVOCATIONS
+                            {
+                                self.pending_revocation_acks.push(n);
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, "could not persist unlock token revocations");
+                    }
+                }
+            }
+        }
+        if let Some(sink) = &self.on_server_time {
+            sink(reply.server_time);
+        }
         let trust_updated = self.sync_trust(&reply, now).await;
         let policy_updated = self.sync_policy(&reply, now).await;
         self.sync_repo(&reply).await;
         self.sync_inventory(now).await;
+        let _ = self.maybe_renew(reply.server_time).await;
         Round::Ok {
             interval: Duration::from_secs(u64::from(reply.interval_s())),
             server_time: reply.server_time,
             trust_updated,
             policy_updated,
         }
+    }
+
+    /// Renews the device certificate via `POST /v1/renew` once two-thirds of
+    /// its validity period has elapsed (#223, #224). Returns `true` if a new
+    /// certificate was issued and activated.
+    pub async fn maybe_renew(&mut self, now: Timestamp) -> bool {
+        let Some(leaf_der) = self.current_leaf_der.as_deref() else {
+            return false;
+        };
+        if !needs_renewal(leaf_der, now) {
+            return false;
+        }
+        let Some(shared_cert) = self.client_cert.as_ref() else {
+            return false;
+        };
+        let Ok((new_key, pkcs8)) = LeafKey::generate() else {
+            tracing::warn!("could not generate replacement device key for renewal");
+            return false;
+        };
+        let mut nonce = vec![0u8; 32];
+        if super::tls::provider()
+            .secure_random
+            .fill(&mut nonce)
+            .is_err()
+        {
+            tracing::warn!("secure random source failed during certificate renewal");
+            return false;
+        }
+        let Ok(public_key) = Base64::new(new_key.public_key().spki_der().to_vec()) else {
+            return false;
+        };
+        let Ok(nonce_b64) = Base64::new(nonce) else {
+            return false;
+        };
+        let payload = RenewPayload {
+            public_key,
+            key_protection: KeyProtection::Software,
+            nonce: nonce_b64,
+            created_at: now,
+        };
+        let Ok(request) = RenewRequest::sign(&payload, &new_key) else {
+            tracing::warn!("could not sign certificate renewal request");
+            return false;
+        };
+        let Ok(body) = serde_json::to_vec(&request) else {
+            return false;
+        };
+        let response = match self
+            .client
+            .request(
+                "POST",
+                comms::PATH_RENEW,
+                Some(&body),
+                comms::MAX_ENROL_RESPONSE,
+            )
+            .await
+        {
+            Ok(r) if r.status == 200 => r,
+            Ok(r) => {
+                tracing::warn!(
+                    status = r.status,
+                    "certificate renewal refused; retrying next check-in"
+                );
+                return false;
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "certificate renewal request failed; retrying next check-in");
+                return false;
+            }
+        };
+        let Ok(reply) = serde_json::from_slice::<RenewResponse>(&response.body) else {
+            tracing::warn!("certificate renewal reply is malformed");
+            return false;
+        };
+        let Some(new_leaf) = reply.chain.iter().next() else {
+            tracing::warn!("certificate renewal reply contained an empty chain");
+            return false;
+        };
+        let Ok(summary) = CertSummary::from_der(new_leaf.as_bytes()) else {
+            tracing::warn!("renewed device certificate does not parse");
+            return false;
+        };
+        let expected_key = spki_sha256(new_key.public_key().spki_der()).to_string();
+        if summary.spki_sha256 != expected_key {
+            tracing::warn!("renewed certificate does not certify the replacement device key");
+            return false;
+        }
+        if let Some(device_id) = self.device_id
+            && summary.subject.common_name() != Some(device_id.0.to_string().as_str())
+        {
+            tracing::warn!("renewed certificate common name does not match this device ID");
+            return false;
+        }
+        let chain: Vec<Vec<u8>> = reply.chain.iter().map(|c| c.as_bytes().to_vec()).collect();
+        if let Some(on_renewed) = &self.on_renewed
+            && let Err(e) = on_renewed(&chain, &pkcs8)
+        {
+            tracing::error!(error = %e, "failed to persist renewed device certificate");
+        }
+        let new_leaf_der = chain.first().cloned();
+        shared_cert.update(chain, Arc::new(new_key));
+        self.current_leaf_der = new_leaf_der;
+        if let Some(trust_set) = reply.trust_set
+            && let Ok(set) = self.anchor.accept(trust_set.as_bytes(), now)
+        {
+            self.trust.store(Arc::new(set.clone()));
+            (self.on_trust)(trust_set.as_bytes());
+        }
+        tracing::info!(
+            event = "device.cert_renewed",
+            "device certificate renewed and activated"
+        );
+        true
     }
 
     async fn sync_repo(&mut self, reply: &CheckInResponse) {

@@ -314,12 +314,14 @@ fn with_events(
 ) -> (Vec<Arc<dyn Subsystem>>, crate::pipeline::intake::Intake) {
     let config = Arc::new(ConfigSubsystem::new(loaded.clone()));
     let clock = Arc::new(ClockMonitor::new(SystemClock));
-    // No server connection until #62: everything stays in the spool.
+    // Live uploader bridge (#62, #63): stays offline (spooling locally) until
+    // CommsSubsystem enrols/loads the device identity and attaches its mTLS client.
+    let live_uploader = crate::comms::events::LiveEventUploader::new();
     let events = Arc::new(
         crate::pipeline::subsystem::EventPipeline::new(
             SystemClock,
             spool_dir,
-            Arc::new(crate::pipeline::upload::OfflineUploader),
+            Arc::new(live_uploader.clone()),
         )
         .with_clock_jumps(clock.subscribe()),
     );
@@ -386,6 +388,7 @@ fn with_events(
                     .with_files(Arc::clone(&files) as Arc<dyn crate::comms::repo::FileAccess>)
                     .with_inventory(files)
                     .with_enrolling_cache(cache)
+                    .with_event_uploader(live_uploader)
                     .nudged_by(nudge),
             ));
         }

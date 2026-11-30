@@ -29,6 +29,7 @@
 use std::fmt;
 use std::sync::Arc;
 
+use arc_swap::ArcSwap;
 use palisade_proto::events::Sha256Hex;
 use palisade_proto::pki::leaf_key::LeafKey;
 use palisade_proto::pki::spki_sha256;
@@ -209,6 +210,35 @@ impl Signer for DeviceSigner {
     }
 }
 
+/// Hot-swappable client certificate and signing key for mTLS (#223, #224).
+///
+/// Rotating the device certificate via [`Self::update`] immediately takes
+/// effect on all subsequent TLS handshakes made by any [`super::transport::Client`]
+/// sharing the same [`ClientConfig`].
+#[derive(Clone, Debug)]
+pub struct SharedClientIdentity(Arc<ArcSwap<CertifiedKey>>);
+
+impl SharedClientIdentity {
+    /// Creates a shared identity from `chain` (DER, leaf first) and `key`.
+    #[must_use]
+    pub fn new(chain: Vec<Vec<u8>>, key: Arc<LeafKey>) -> Self {
+        let certified = CertifiedKey::new(
+            chain.into_iter().map(CertificateDer::from).collect(),
+            Arc::new(DeviceSigningKey(key)),
+        );
+        Self(Arc::new(ArcSwap::from_pointee(certified)))
+    }
+
+    /// Replaces the client certificate chain and signing key atomically.
+    pub fn update(&self, chain: Vec<Vec<u8>>, key: Arc<LeafKey>) {
+        let certified = CertifiedKey::new(
+            chain.into_iter().map(CertificateDer::from).collect(),
+            Arc::new(DeviceSigningKey(key)),
+        );
+        self.0.store(Arc::new(certified));
+    }
+}
+
 /// A client configuration: `pins` authenticate the server, and `identity`
 /// (the device chain and key), when given, authenticates the client.
 ///
@@ -219,6 +249,21 @@ pub fn client_config(
     pins: Vec<Sha256Hex>,
     identity: Option<(Vec<Vec<u8>>, Arc<LeafKey>)>,
 ) -> Result<Arc<ClientConfig>, String> {
+    let shared = identity.map(|(chain, key)| SharedClientIdentity::new(chain, key));
+    client_config_with_shared_identity(pins, shared)
+}
+
+/// As [`client_config`], accepting a [`SharedClientIdentity`] so certificate
+/// renewal can swap the client certificate in place without rebuilding the
+/// TLS configuration (#223, #224).
+///
+/// # Errors
+///
+/// A message if `rustls` refuses the protocol versions.
+pub fn client_config_with_shared_identity(
+    pins: Vec<Sha256Hex>,
+    identity: Option<SharedClientIdentity>,
+) -> Result<Arc<ClientConfig>, String> {
     let provider = Arc::new(provider());
     let builder = ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
@@ -227,25 +272,19 @@ pub fn client_config(
         .with_custom_certificate_verifier(Arc::new(PinnedVerifier::new(pins)));
     let config = match identity {
         None => builder.with_no_client_auth(),
-        Some((chain, key)) => {
-            let certified = CertifiedKey::new(
-                chain.into_iter().map(CertificateDer::from).collect(),
-                Arc::new(DeviceSigningKey(key)),
-            );
-            builder.with_client_cert_resolver(Arc::new(Resolver(Arc::new(certified))))
-        }
+        Some(shared) => builder.with_client_cert_resolver(Arc::new(Resolver(shared.0))),
     };
     Ok(Arc::new(config))
 }
 
 #[derive(Debug)]
-struct Resolver(Arc<CertifiedKey>);
+struct Resolver(Arc<ArcSwap<CertifiedKey>>);
 
 impl rustls::client::ResolvesClientCert for Resolver {
     fn resolve(&self, _: &[&[u8]], schemes: &[SignatureScheme]) -> Option<Arc<CertifiedKey>> {
         schemes
             .contains(&SignatureScheme::ECDSA_NISTP384_SHA384)
-            .then(|| self.0.clone())
+            .then(|| self.0.load_full())
     }
 
     fn has_certs(&self) -> bool {

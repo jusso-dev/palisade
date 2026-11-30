@@ -50,6 +50,10 @@ pub struct DevServer {
     pub repo: Arc<MemoryRepository>,
     /// Full per-device file inventories (#480), for complete baseline drift.
     pub inventory: Arc<MemoryDeviceInventory>,
+    /// Break-glass unlock service (#222), wired into enrolment & check-in.
+    pub unlock: Arc<crate::unlock::UnlockService>,
+    /// In-memory admin token store protecting [`Self::unlock_routes`].
+    pub unlock_tokens: Arc<crate::token::MemoryTokenStore>,
     /// The authority, to sign policy bundles.
     pub authority: Arc<Authority>,
     /// The clock the service runs on.
@@ -222,12 +226,36 @@ impl DevServer {
             Arc::clone(&clock),
             settings,
         );
+        let mut unlock_signer = palisade_proto::pki::SoftwareSigner::new();
+        let unlock_kid = unlock_signer
+            .import_pkcs8(
+                palisade_proto::pki::KeyPurpose::UnlockToken,
+                palisade_proto::pki::SignatureAlgorithm::EcdsaP384Sha384,
+                dev.unlock_key.expose(),
+            )
+            .map_err(|e| AuthorityError(format!("cannot import dev unlock key: {e:?}")))?;
+        let kek_id = palisade_proto::secrets::envelope::KekId::new("dev-unlock-kek-1")
+            .map_err(|e| AuthorityError(format!("dev unlock kek id: {e}")))?;
+        let kek = Arc::new(
+            palisade_proto::secrets::envelope::SoftwareKekProvider::generate(kek_id)
+                .map_err(|e| AuthorityError(format!("dev unlock kek: {e}")))?,
+        );
+        let unlock = Arc::new(crate::unlock::UnlockService::new(
+            Arc::new(unlock_signer),
+            unlock_kid,
+            kek,
+            Arc::new(crate::unlock::MemoryUnlockStore::default()),
+            Arc::clone(&clock),
+            crate::unlock::UnlockPolicy::default(),
+        ));
+        let unlock_tokens = Arc::new(crate::token::MemoryTokenStore::default());
         let events_file = dir.join(EVENTS_FILE);
         write(&events_file, "", false)?;
         let events = Arc::new(MemoryEvents::with_file(events_file.clone()));
         service.set_events(events.clone());
         let inventory = Arc::new(MemoryDeviceInventory::default());
         service.set_inventory(inventory.clone());
+        service.set_unlock(Arc::clone(&unlock));
         Ok(Self {
             service,
             store,
@@ -235,6 +263,8 @@ impl DevServer {
             events_file,
             repo,
             inventory,
+            unlock,
+            unlock_tokens,
             authority,
             clock,
             code,
@@ -355,6 +385,20 @@ impl DevServer {
                 as Arc<dyn crate::enrol::inventory::DeviceInventoryStore>),
             clock: Arc::clone(&self.clock),
             limits: palisade_proto::discovery::Limits::DEFAULT,
+        }
+        .routes()
+    }
+
+    /// Authenticated break-glass unlock API routes (#222):
+    /// `/api/v1/devices/{id}/unlock-tokens`, `/api/v1/unlock-tokens/{id}/approve`,
+    /// `/api/v1/unlock-tokens/{id}`, `/api/v1/unlock-tokens`,
+    /// `/api/v1/unlock-usage`, `/api/v1/groups/{id}/stop-code`, and
+    /// `/api/v1/devices/{id}/daily-code`, authenticated via [`Self::unlock_tokens`].
+    pub fn unlock_routes(&self) -> axum::Router {
+        crate::unlock::UnlockRoutes {
+            service: Arc::clone(&self.unlock),
+            tokens: Arc::clone(&self.unlock_tokens) as Arc<dyn crate::token::TokenStore>,
+            clock: Arc::clone(&self.clock),
         }
         .routes()
     }

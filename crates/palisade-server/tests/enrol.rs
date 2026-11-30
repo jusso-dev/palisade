@@ -67,6 +67,7 @@ async fn start() -> Env {
         .with_routes(config::ListenerKind::Admin, dev.dev_routes())
         .with_routes(config::ListenerKind::Admin, dev.readiness_routes())
         .with_routes(config::ListenerKind::Admin, dev.inbox_routes())
+        .with_routes(config::ListenerKind::Admin, dev.unlock_routes())
         .with_routes(config::ListenerKind::Agent, dev.service.agent_routes())
         .start();
     for _ in 0..200 {
@@ -174,6 +175,7 @@ fn check_in_body() -> Vec<u8> {
         mode: None,
         identity_room: None,
         detail: None,
+        confirmed_unlock_revocations: BoundedVec::default(),
     })
     .unwrap()
 }
@@ -1158,6 +1160,185 @@ async fn dev_publish_policy_signs_json_and_raw_bundles_for_enrolled_agents() {
         .await
         .unwrap();
     assert_eq!(r.status, 400);
+
+    env.running.shutdown().await;
+}
+
+#[tokio::test]
+async fn certificate_renewal_rotates_mtls_and_unlock_wiring_flows_over_checkin() {
+    use palisade_proto::comms::{RenewPayload, RenewRequest, RenewResponse};
+    use palisade_proto::events::Uuid7;
+    use palisade_proto::pki::daily_code::{DailyCode, DeviceSecret, UtcDay};
+    use palisade_proto::pki::unlock::{Operation, Operations};
+    use palisade_server::unlock::{IssueOutcome, IssueTokenRequest, TokenStatus};
+
+    let env = start().await;
+    let (key1, pkcs8_1) = LeafKey::generate().unwrap();
+    let code = env.dev.code.expose().to_lowercase();
+
+    // 1. Enrol: server provisions a 32-byte per-device daily-code secret.
+    let r = send(
+        client(&env, None),
+        env.admin,
+        &post("/v1/enrol", &request(&key1, &code, 71, now())),
+    )
+    .await
+    .unwrap();
+    assert_eq!(r.status, 200, "{}", r.body);
+    let enrolled: EnrolResponse = serde_json::from_str(&r.body).unwrap();
+    let secret_bytes = enrolled
+        .daily_code_secret
+        .as_ref()
+        .expect("DevServer wires UnlockService and provisions daily_code_secret");
+    assert_eq!(secret_bytes.as_bytes().len(), 32);
+
+    // Derive today's daily code locally from the provisioned secret and verify
+    // it matches the server's escrowed derivation via UnlockService.
+    let local_secret = DeviceSecret::from_bytes(secret_bytes.as_bytes().try_into().unwrap());
+    let day = UtcDay::from_timestamp(now());
+    let ops = Operations::new(&[Operation::Stop]).unwrap();
+    let local_code = DailyCode::derive(&local_secret, day, ops);
+    let admin_id = Uuid7::from_str(palisade_server::enrol::dev::DEV_ADMIN).unwrap();
+    let (server_day, server_code) = env
+        .dev
+        .unlock
+        .view_daily_code(
+            enrolled.tenant_id,
+            enrolled.device_id,
+            admin_id,
+            ops,
+            Some(day),
+            "incident recovery".to_owned(),
+            None,
+        )
+        .unwrap();
+    assert_eq!(server_day, day);
+    assert_eq!(server_code.expose().as_str(), local_code.to_text());
+
+    let chain1: Vec<Vec<u8>> = enrolled
+        .chain
+        .iter()
+        .map(|c| c.as_bytes().to_vec())
+        .collect();
+    let mtls1 = client(&env, Some((chain1, &pkcs8_1)));
+
+    // 2. Issue an unlock token, revoke it on the server, verify check-in delivers
+    // its nonce, then confirm revocation on the next check-in.
+    let IssueOutcome::Issued(issued) = env
+        .dev
+        .unlock
+        .issue_token(IssueTokenRequest {
+            tenant: enrolled.tenant_id,
+            device: enrolled.device_id,
+            issuer: admin_id,
+            ops,
+            reason: "emergency stop".to_owned(),
+            ticket: None,
+            lifetime_secs: None,
+            single_use: true,
+        })
+        .unwrap()
+    else {
+        panic!("expected immediate issuance under default policy");
+    };
+    let revoked = env
+        .dev
+        .unlock
+        .revoke_token(
+            enrolled.tenant_id,
+            issued.record.id,
+            admin_id,
+            Some("cancelled".to_owned()),
+        )
+        .unwrap();
+    assert_eq!(revoked.status, TokenStatus::RevokedPendingCheckin);
+
+    let r = send(
+        mtls1.clone(),
+        env.agent,
+        &post("/v1/checkin", &check_in_body()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(r.status, 200, "{}", r.body);
+    let ci1: CheckInResponse = serde_json::from_str(&r.body).unwrap();
+    assert_eq!(ci1.revoked_unlock_nonces.len(), 1);
+    assert_eq!(
+        ci1.revoked_unlock_nonces.as_slice()[0].as_bytes(),
+        &issued.record.nonce
+    );
+
+    // Send confirmation back on the next check-in.
+    let confirm_body = serde_json::to_vec(&CheckIn {
+        agent_version: Text::new("0.1.0").unwrap(),
+        os_build: None,
+        uptime_s: 2,
+        policy_version: None,
+        bundle_hash: None,
+        trust_version: 1,
+        health: HealthSummary::Healthy,
+        ips: BoundedVec::default(),
+        mode: None,
+        identity_room: None,
+        detail: None,
+        confirmed_unlock_revocations: BoundedVec::new(vec![
+            Base64::new(issued.record.nonce.to_vec()).unwrap(),
+        ])
+        .unwrap(),
+    })
+    .unwrap();
+    let r = send(
+        mtls1.clone(),
+        env.agent,
+        &post("/v1/checkin", &confirm_body),
+    )
+    .await
+    .unwrap();
+    assert_eq!(r.status, 200, "{}", r.body);
+    let ci2: CheckInResponse = serde_json::from_str(&r.body).unwrap();
+    assert!(ci2.revoked_unlock_nonces.is_empty());
+    let tokens = env
+        .dev
+        .unlock
+        .list_tokens(enrolled.tenant_id, Some(enrolled.device_id));
+    assert_eq!(tokens[0].status, TokenStatus::Revoked);
+
+    // 3. Renew the device certificate with a fresh P-384 key over mTLS.
+    let (key2, pkcs8_2) = LeafKey::generate().unwrap();
+    let renew_payload = RenewPayload {
+        public_key: Base64::new(key2.public_key().spki_der().to_vec()).unwrap(),
+        key_protection: KeyProtection::Software,
+        nonce: Base64::new(vec![72u8; 32]).unwrap(),
+        created_at: now(),
+    };
+    let renew_body =
+        serde_json::to_vec(&RenewRequest::sign(&renew_payload, &key2).unwrap()).unwrap();
+    let r = send(mtls1.clone(), env.agent, &post("/v1/renew", &renew_body))
+        .await
+        .unwrap();
+    assert_eq!(r.status, 200, "{}", r.body);
+    let renewed: RenewResponse = serde_json::from_str(&r.body).unwrap();
+    assert!(!renewed.chain.is_empty());
+    assert!(renewed.trust_set.is_some());
+
+    // The superseded certificate is rejected immediately on the agent listener.
+    let r = send(mtls1, env.agent, &post("/v1/checkin", &check_in_body()))
+        .await
+        .unwrap();
+    assert_eq!(r.status, 403);
+    assert_eq!(code_of(&r), "device_rejected");
+
+    // The newly issued certificate succeeds immediately on check-in.
+    let chain2: Vec<Vec<u8>> = renewed
+        .chain
+        .iter()
+        .map(|c| c.as_bytes().to_vec())
+        .collect();
+    let mtls2 = client(&env, Some((chain2, &pkcs8_2)));
+    let r = send(mtls2, env.agent, &post("/v1/checkin", &check_in_body()))
+        .await
+        .unwrap();
+    assert_eq!(r.status, 200, "{}", r.body);
 
     env.running.shutdown().await;
 }

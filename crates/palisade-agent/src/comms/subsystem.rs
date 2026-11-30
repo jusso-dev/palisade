@@ -21,6 +21,7 @@ use palisade_proto::events::Timestamp;
 
 use super::checkin::{self, Round};
 use super::enrol::EnrolError;
+use super::events::LiveEventUploader;
 use super::inventory::{InventorySource, InventorySync};
 use super::repo::FileAccess;
 use super::{CommsConfig, StartError, context, device_facts, load_or_enrol, run};
@@ -29,6 +30,7 @@ use crate::policy_cache::{PolicyCache, Protector, SharedTrust};
 use crate::subsystem::{
     BoxFuture, Criticality, Health, Subsystem, SubsystemContext, SubsystemError,
 };
+use crate::tamper::Guard;
 
 /// Builds a fresh [`Protector`] for each attempt (the identity store owns
 /// one).
@@ -52,6 +54,8 @@ pub struct CommsSubsystem {
     /// only: bundles are delivered to [`Self::cache`].
     reported: Option<Arc<PolicyCache>>,
     nudge: Option<Arc<tokio::sync::Notify>>,
+    event_uploader: Option<LiveEventUploader>,
+    guard: Option<Arc<Guard>>,
     health: Mutex<Health>,
 }
 
@@ -89,6 +93,8 @@ impl CommsSubsystem {
             inventory: None,
             reported: None,
             nudge: None,
+            event_uploader: None,
+            guard: None,
             health: Mutex::new(Health::Degraded("not checked in yet".into())),
         }
     }
@@ -165,6 +171,23 @@ impl CommsSubsystem {
     #[must_use]
     pub fn nudged_by(mut self, nudge: Arc<tokio::sync::Notify>) -> Self {
         self.nudge = Some(nudge);
+        self
+    }
+
+    /// Attaches the live event uploader bridge so [`crate::pipeline::subsystem::EventPipeline`]
+    /// starts sending batches over `POST /v1/events` as soon as this device is
+    /// enrolled (#62, #63).
+    #[must_use]
+    pub fn with_event_uploader(mut self, uploader: LiveEventUploader) -> Self {
+        self.event_uploader = Some(uploader);
+        self
+    }
+
+    /// Anchors the break-glass tamper guard's trusted time floor and applies
+    /// server-revoked unlock nonces on every authenticated check-in (#220, #222).
+    #[must_use]
+    pub fn with_guard(mut self, guard: Arc<Guard>) -> Self {
+        self.guard = Some(guard);
         self
     }
 
@@ -267,6 +290,10 @@ impl CommsSubsystem {
             ctx.cache = Some(cache);
         }
         ctx.mode = self.mode.clone();
+        ctx.guard = self.guard.clone();
+        if let Some(uploader) = &self.event_uploader {
+            uploader.attach(ctx.client.clone(), tokio::runtime::Handle::current());
+        }
         if let (Some(repo), Some(files)) = (ctx.repo.as_mut(), self.files.clone()) {
             repo.set_files(Box::new(files));
         }
@@ -341,6 +368,9 @@ impl Subsystem for CommsSubsystem {
             )
             .await;
             if last == Round::Rejected {
+                if let Some(uploader) = &self.event_uploader {
+                    uploader.detach();
+                }
                 self.set_health(Health::Unhealthy(
                     "the server no longer accepts this device".into(),
                 ));

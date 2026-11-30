@@ -353,6 +353,7 @@ fn dev_server(dir: &Path, admin_port: u16, agent_port: u16, policy: Option<&Path
             .with_routes(ListenerKind::Admin, dev.discovery_routes())
             .with_routes(ListenerKind::Admin, dev.inbox_routes())
             .with_routes(ListenerKind::Admin, dev.baseline_routes())
+            .with_routes(ListenerKind::Admin, dev.unlock_routes())
             .with_routes(ListenerKind::Agent, dev.service.agent_routes())
             .start();
         signals.next().await;

@@ -158,6 +158,27 @@ impl State {
         Ok(())
     }
 
+    /// Marks `nonce` as revoked (recorded in the redeemed-nonce list until
+    /// `retain_until` so it cannot be redeemed offline later, #222). Returns
+    /// `Ok(true)` if newly added, `Ok(false)` if already present.
+    ///
+    /// # Errors
+    ///
+    /// [`StateError::Full`] if [`MAX_REDEEMED`] entries are already stored.
+    pub fn revoke_nonce(&mut self, nonce: [u8; 16], retain_until: i64) -> Result<bool, StateError> {
+        if self.was_redeemed(&nonce) {
+            return Ok(false);
+        }
+        if self.redeemed.len() >= MAX_REDEEMED {
+            return Err(StateError::Full);
+        }
+        self.redeemed.push(Redeemed {
+            nonce,
+            expires: retain_until,
+        });
+        Ok(true)
+    }
+
     /// Queues a notice for the service; the oldest are kept when full.
     pub fn notice(&mut self, notice: Notice) {
         if self.notices.len() < MAX_NOTICES {

@@ -94,6 +94,12 @@ fn prefix_match(net: &[u8], ip: &[u8], prefix: u8) -> bool {
     true
 }
 
+impl std::fmt::Display for IpNet {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}/{}", self.addr, self.prefix)
+    }
+}
+
 impl std::str::FromStr for IpNet {
     type Err = String;
 
@@ -194,6 +200,18 @@ pub trait EnrolStore: Send + Sync + std::fmt::Debug {
     /// The device whose current certificate has `serial` and certifies the
     /// key with hash `key_sha256`, if it is enrolled and not revoked.
     fn device_by_certificate(&self, serial: &[u8], key_sha256: &Sha256Hex) -> Option<DeviceRecord>;
+
+    /// Atomically rotates an unrevoked device's active certificate to
+    /// `new_serial` / `new_key_sha256`. Returns `false` if the device is
+    /// unknown or revoked.
+    fn rotate_certificate(
+        &self,
+        device: HostId,
+        new_key_sha256: Sha256Hex,
+        new_serial: Vec<u8>,
+        key_protection: KeyProtection,
+        now: Timestamp,
+    ) -> bool;
 
     /// Records a check-in.
     fn touch(&self, device: HostId, now: Timestamp);
@@ -315,6 +333,27 @@ impl EnrolStore for MemoryStore {
             .values()
             .find(|d| !d.revoked && d.serial == serial && d.key_sha256 == *key_sha256)
             .cloned()
+    }
+
+    fn rotate_certificate(
+        &self,
+        device: HostId,
+        new_key_sha256: Sha256Hex,
+        new_serial: Vec<u8>,
+        key_protection: KeyProtection,
+        _now: Timestamp,
+    ) -> bool {
+        let mut state = self.lock();
+        let Some(d) = state.devices.get_mut(&device) else {
+            return false;
+        };
+        if d.revoked {
+            return false;
+        }
+        d.key_sha256 = new_key_sha256;
+        d.serial = new_serial;
+        d.key_protection = key_protection;
+        true
     }
 
     fn touch(&self, device: HostId, now: Timestamp) {
