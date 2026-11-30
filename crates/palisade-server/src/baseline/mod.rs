@@ -136,6 +136,12 @@ pub struct Entry {
     /// The product name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub product: Option<String>,
+    /// The version-resource `ProductName` when it differs from [`Self::product`]
+    /// (including `Some("")` when only the Authenticode signer product was set
+    /// and the file has no version-resource `ProductName`), so trust-source rule
+    /// compilation matches `Field::MetaProductName` on the live evaluator.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version_product: Option<String>,
     /// The file version.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
@@ -198,6 +204,11 @@ impl Entry {
             script_kind,
             signer: facts.publisher.clone(),
             product: facts.product().map(str::to_owned),
+            version_product: match (facts.product(), facts.product_name.as_deref()) {
+                (Some(p), Some(vp)) if p != vp => Some(vp.to_owned()),
+                (Some(_), None) => Some(String::new()),
+                _ => None,
+            },
             version: facts.file_version.clone(),
             size: f.size,
             fixed_volume: f.fixed_volume,

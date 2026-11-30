@@ -195,25 +195,78 @@ fn parse_alg_label(raw: &str) -> Result<SignatureAlgorithm, SignedBaselineError>
     }
 }
 
-/// Canonical byte sequence signed for a [`Baseline`].
-fn signing_payload(b: &Baseline) -> Vec<u8> {
-    let mut out = Vec::with_capacity(256);
+fn push_str(out: &mut Vec<u8>, s: &str) {
+    let len = u32::try_from(s.len()).unwrap_or(u32::MAX);
+    out.extend_from_slice(&len.to_be_bytes());
+    out.extend_from_slice(s.as_bytes());
+}
+
+fn push_opt_str(out: &mut Vec<u8>, s: Option<&str>) {
+    match s {
+        Some(v) => {
+            out.push(1);
+            push_str(out, v);
+        }
+        None => out.push(0),
+    }
+}
+
+/// Canonical byte sequence signed for a [`Baseline`] and envelope `signed_at`.
+///
+/// Authenticates every field of [`Baseline`] (including `filter`, `source_ref`,
+/// `created_by`, `created_at`, `description`, `os`, `os_build`, `tags`) plus
+/// `signed_at` using length-prefixed framing so no metadata can be modified
+/// after signing.
+fn signing_payload(b: &Baseline, signed_at: Timestamp) -> Vec<u8> {
+    let mut out = Vec::with_capacity(512);
     out.extend_from_slice(SIGNED_PAYLOAD_PREFIX);
-    out.extend_from_slice(b.digest.to_string().as_bytes());
-    out.push(0);
-    out.extend_from_slice(b.id.to_string().as_bytes());
-    out.push(0);
-    out.extend_from_slice(b.name.as_bytes());
-    out.push(0);
+    out.extend_from_slice(&signed_at.unix_micros().to_be_bytes());
+    out.extend_from_slice(b.digest.as_bytes());
+    out.extend_from_slice(b.id.as_bytes());
+    push_str(&mut out, &b.name);
     out.extend_from_slice(&b.version.to_be_bytes());
-    out.push(0);
-    out.extend_from_slice(b.source.as_str().as_bytes());
-    out.push(0);
-    out.extend_from_slice(b.arch.as_deref().unwrap_or("").as_bytes());
-    out.push(0);
+    push_opt_str(&mut out, b.description.as_deref());
+    push_str(&mut out, b.source.as_str());
+    push_str(&mut out, &b.source_ref);
+    push_opt_str(&mut out, b.os.as_deref());
+    push_opt_str(&mut out, b.os_build.as_deref());
+    push_opt_str(&mut out, b.arch.as_deref());
+    let tag_count = u32::try_from(b.tags.len()).unwrap_or(u32::MAX);
+    out.extend_from_slice(&tag_count.to_be_bytes());
+    for tag in &b.tags {
+        push_str(&mut out, tag);
+    }
+    out.extend_from_slice(&b.created_at.unix_micros().to_be_bytes());
+    push_str(&mut out, &b.created_by);
     out.push(b.confidence);
     out.push(u8::from(b.partial));
+    out.push(u8::from(b.filter.exclude_user_profiles));
+    out.push(u8::from(b.filter.exclude_temp));
+    out.push(u8::from(b.filter.exclude_data));
+    let kind_count = u32::try_from(b.filter.kinds.len()).unwrap_or(u32::MAX);
+    out.extend_from_slice(&kind_count.to_be_bytes());
+    for kind in &b.filter.kinds {
+        push_str(&mut out, file_kind_label(*kind));
+    }
+    let prefix_count = u32::try_from(b.filter.path_prefixes.len()).unwrap_or(u32::MAX);
+    out.extend_from_slice(&prefix_count.to_be_bytes());
+    for prefix in &b.filter.path_prefixes {
+        push_str(&mut out, prefix);
+    }
     out
+}
+
+const fn file_kind_label(kind: crate::apps::evidence::FileKind) -> &'static str {
+    use crate::apps::evidence::FileKind;
+    match kind {
+        FileKind::Exe => "exe",
+        FileKind::Dll => "dll",
+        FileKind::Driver => "driver",
+        FileKind::Script => "script",
+        FileKind::Installer => "installer",
+        FileKind::Package => "package",
+        FileKind::Other => "other",
+    }
 }
 
 /// Signs `baseline` with `kid` from `signer`, returning a [`SignedBaseline`]
@@ -232,7 +285,7 @@ pub fn sign_baseline(
     if digest(&baseline.entries) != baseline.digest {
         return Err(SignedBaselineError::DigestMismatch);
     }
-    let payload = signing_payload(&baseline);
+    let payload = signing_payload(&baseline, signed_at);
     let sig = signer
         .sign(kid, Domain::Policy, &payload)
         .map_err(|e| SignedBaselineError::Signing(e.to_string()))?;
@@ -287,7 +340,7 @@ pub fn verify_signed_baseline(
     if key.key_type() != alg.key_algorithm().key_type() {
         return Err(SignedBaselineError::AlgorithmMismatch);
     }
-    let payload = signing_payload(&signed.baseline);
+    let payload = signing_payload(&signed.baseline, signed.signed_at);
     if !key.verify(alg, Domain::Policy, &payload, signed.signature.as_bytes()) {
         return Err(SignedBaselineError::InvalidSignature);
     }
@@ -393,13 +446,22 @@ pub fn compile_trust_source(
             skipped_entries = skipped_entries.saturating_add(1);
             continue;
         };
+        // Match against the PE version-resource `ProductName` that the live
+        // evaluator checks via `Field::MetaProductName`. When `signer_product`
+        // differed from `product_name` (stored in `version_product`), use the
+        // version-resource value; when the file has no version-resource
+        // `ProductName` (`version_product == Some("")`), fall back to SHA-256
+        // so the file is never blocked.
+        let eval_product = match entry.version_product.as_deref() {
+            Some(vp) => (!vp.trim().is_empty()).then_some(vp),
+            None => entry.product.as_deref().filter(|p| !p.trim().is_empty()),
+        };
         if entry.kind != FileKind::Driver
-            && let (Some(signer), Some(product)) = (&entry.signer, &entry.product)
+            && let (Some(signer), Some(product)) = (&entry.signer, eval_product)
             && !signer.trim().is_empty()
-            && !product.trim().is_empty()
         {
             signer_groups
-                .entry((signer.clone(), product.clone()))
+                .entry((signer.clone(), product.to_owned()))
                 .or_default()
                 .insert(obj_type);
         } else {
@@ -671,19 +733,141 @@ mod tests {
             Err(SignedBaselineError::DigestMismatch)
         );
 
-        // Tampering with metadata (same entries/digest) is rejected by signature check.
-        let mut meta_tampered = signed.clone();
-        meta_tampered.baseline.name = "Renamed".to_owned();
-        assert_eq!(
-            verify_signed_baseline(&meta_tampered, &trusted),
-            Err(SignedBaselineError::InvalidSignature)
-        );
+        // Tampering with any metadata field or signed_at is rejected by signature check.
+        let mut cases: Vec<(&str, SignedBaseline)> = Vec::new();
+        let mut c = signed.clone();
+        c.baseline.name = "Renamed".to_owned();
+        cases.push(("name", c));
+        let mut c = signed.clone();
+        c.baseline.source_ref = "other-device".to_owned();
+        cases.push(("source_ref", c));
+        let mut c = signed.clone();
+        c.baseline.created_by = "attacker".to_owned();
+        cases.push(("created_by", c));
+        let mut c = signed.clone();
+        c.baseline.filter.exclude_user_profiles = false;
+        cases.push(("filter", c));
+        let mut c = signed.clone();
+        c.baseline.description = Some("tampered".to_owned());
+        cases.push(("description", c));
+        let mut c = signed.clone();
+        c.baseline.os = Some("Other OS".to_owned());
+        cases.push(("os", c));
+        let mut c = signed.clone();
+        c.baseline.os_build = Some("99999".to_owned());
+        cases.push(("os_build", c));
+        let mut c = signed.clone();
+        c.baseline.tags.push("injected".to_owned());
+        cases.push(("tags", c));
+        let mut c = signed.clone();
+        c.baseline.created_at = Timestamp::parse_utc("2026-12-01T00:00:00Z").unwrap();
+        cases.push(("created_at", c));
+        let mut c = signed.clone();
+        c.signed_at = Timestamp::parse_utc("2026-12-01T00:00:00Z").unwrap();
+        cases.push(("signed_at", c));
+
+        for (field, case) in cases {
+            assert_eq!(
+                verify_signed_baseline(&case, &trusted),
+                Err(SignedBaselineError::InvalidSignature),
+                "tampering with `{field}` must fail signature verification"
+            );
+        }
 
         // Untrusted key is rejected.
         assert_eq!(
             verify_signed_baseline(&signed, &BTreeMap::new()),
             Err(SignedBaselineError::UnknownKey(kid))
         );
+    }
+
+    #[test]
+    fn trust_source_handles_signer_product_and_missing_version_product_mismatch() {
+        let mut inv = Inventory {
+            device: HostId(uuid(1)),
+            name: Some("golden-mismatch".to_owned()),
+            group: None,
+            files: vec![
+                // Signed file whose Authenticode signer_product differs from PE version ProductName.
+                InventoryFile {
+                    sha256: Sha256Hex::from_bytes([0xA1; 32]),
+                    authenticode_sha256: None,
+                    path: Some(r"C:\Program Files\Vendor\mismatch.exe".to_owned()),
+                    facts: FileFacts {
+                        kind: Some(FileKind::Exe),
+                        publisher: Some("Vendor Corp".to_owned()),
+                        signer_product: Some("Signer Suite Name".to_owned()),
+                        product_name: Some("Version Resource Name".to_owned()),
+                        ..FileFacts::default()
+                    },
+                    size: Some(4096),
+                    fixed_volume: Some(true),
+                    user_writable: Some(false),
+                    executed: true,
+                },
+                // Signed file with signer_product only (no PE version ProductName).
+                InventoryFile {
+                    sha256: Sha256Hex::from_bytes([0xA2; 32]),
+                    authenticode_sha256: None,
+                    path: Some(r"C:\Program Files\Vendor\no-ver-prod.exe".to_owned()),
+                    facts: FileFacts {
+                        kind: Some(FileKind::Exe),
+                        publisher: Some("Vendor Corp".to_owned()),
+                        signer_product: Some("Signer Only Product".to_owned()),
+                        product_name: None,
+                        ..FileFacts::default()
+                    },
+                    size: Some(4096),
+                    fixed_volume: Some(true),
+                    user_writable: Some(false),
+                    executed: true,
+                },
+            ],
+            partial: false,
+        };
+        let meta = Meta {
+            name: "Mismatch Test".to_owned(),
+            ..Meta::default()
+        };
+        let filter = Filter::default();
+        let baseline = capture(
+            &Capture {
+                id: uuid(5),
+                version: 1,
+                meta: &meta,
+                source: BaselineSource::TemplateImage,
+                source_ref: uuid(1).to_string(),
+                at: ts(),
+                by: "admin",
+                filter: &filter,
+            },
+            &inv,
+        )
+        .unwrap();
+        let mut seq = 30u8;
+        let compiled = compile_trust_source(&baseline, &mut || {
+            seq += 1;
+            uuid(seq)
+        })
+        .unwrap();
+        let validated = draft::validate(&compiled.rules).unwrap();
+        let evaluator = Evaluator::new(&validated).unwrap();
+
+        // Live evaluator populates MetaProductName ONLY from facts.product_name (never signer_product).
+        for file in inv.files.drain(..) {
+            let live_facts = FileFacts {
+                sha256: Some(file.sha256),
+                kind: file.facts.kind,
+                publisher: file.facts.publisher.clone(),
+                product_name: file.facts.product_name.clone(),
+                ..FileFacts::default()
+            };
+            assert!(
+                draft::allows(&evaluator, &live_facts, file.path.as_deref()),
+                "file {} was blocked under live MetaProductName evaluation",
+                file.sha256
+            );
+        }
     }
 
     #[test]
