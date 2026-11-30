@@ -81,6 +81,7 @@
     - [Identity](reference/generated/events/identity.md)
     - [Learning](reference/generated/events/learning.md)
     - [Loss](reference/generated/events/loss.md)
+    - [ModeChange](reference/generated/events/mode-change.md)
     - [Native](reference/generated/events/native.md)
     - [Network](reference/generated/events/network.md)
     - [Origin](reference/generated/events/origin.md)

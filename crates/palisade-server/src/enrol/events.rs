@@ -81,6 +81,19 @@ impl MemoryEvents {
     pub fn events(&self) -> Vec<Event> {
         self.lock().events.values().cloned().collect()
     }
+
+    /// Every `policy.mode_changed` event stored for `device` of `tenant`, in
+    /// sequence order (#447).
+    #[must_use]
+    pub fn mode_history(&self, tenant: TenantId, device: HostId) -> Vec<Event> {
+        self.lock()
+            .events
+            .range((tenant, device, 0)..=(tenant, device, u64::MAX))
+            .map(|(_, e)| e)
+            .filter(|e| e.event_type == palisade_proto::events::EventType::PolicyModeChanged)
+            .cloned()
+            .collect()
+    }
 }
 
 impl EventStore for MemoryEvents {
@@ -389,5 +402,54 @@ mod tests {
         let ack = ingest(&unwritable, tenant, device, &body).unwrap();
         assert_eq!(ack.acked_seq, None);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mode_changed_events_appear_in_the_devices_mode_history() {
+        let store = MemoryEvents::default();
+        let (tenant, device) = ids();
+        let other = HostId(Uuid7::from_str(OTHER).unwrap());
+        let mode_event = |seq: u64, host: &str, old: &str, new: &str, cause: &str| {
+            let prev = if seq == 0 {
+                String::new()
+            } else {
+                format!(",\"prev_hash\":\"{}\"", "ab".repeat(32))
+            };
+            format!(
+                "{{\"schema_version\":\"1.6.0\",\"event_id\":\"{ME}\",\"event_type\":\"policy.mode_changed\",\
+                 \"category\":\"policy\",\"action\":\"change_mode\",\"outcome\":\"info\",\"severity\":5,\
+                 \"description\":\"Mode changed.\",\"ts\":\"2026-11-24T03:15:22.123456Z\",\
+                 \"clock_synced\":true,\"tenant_id\":\"{TENANT}\",\"host\":{{\"id\":\"{host}\"}},\
+                 \"policy\":{{\"version\":4}},\
+                 \"mode_change\":{{\"old\":\"{old}\",\"new\":\"{new}\",\"cause\":\"{cause}\"}},\
+                 \"seq\":{seq}{prev}}}"
+            )
+        };
+        let body = batch(&[
+            event(0, ME),
+            mode_event(1, ME, "audit", "learning", "time_box_started"),
+            mode_event(2, ME, "learning", "enforce", "time_box_ended"),
+        ]);
+        let ack = ingest(&store, tenant, device, &body).unwrap();
+        assert_eq!(ack.stored, 3);
+        assert!(ack.rejected.is_empty());
+
+        let other_body = batch(&[mode_event(0, OTHER, "enforce", "audit", "policy_changed")]);
+        let other_ack = ingest(&store, tenant, other, &other_body).unwrap();
+        assert_eq!(other_ack.stored, 1);
+
+        let history = store.mode_history(tenant, device);
+        assert_eq!(history.len(), 2);
+        assert_eq!(history[0].seq, 1);
+        assert_eq!(
+            history[0].mode_change.as_ref().unwrap().new,
+            palisade_policy::model::Mode::Learning
+        );
+        assert_eq!(history[1].seq, 2);
+        assert_eq!(
+            history[1].mode_change.as_ref().unwrap().new,
+            palisade_policy::model::Mode::Enforce
+        );
+        assert_eq!(store.mode_history(tenant, other).len(), 1);
     }
 }

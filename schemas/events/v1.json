@@ -1177,7 +1177,8 @@
         "policy.emergency_loaded",
         "policy.schema_unsupported",
         "tamper.policy.rollback_suspected",
-        "learning.item"
+        "learning.item",
+        "policy.mode_changed"
       ],
       "type": "string"
     },
@@ -1891,6 +1892,111 @@
         {
           "const": "corrupt",
           "description": "Their spool records failed the integrity check on recovery, or\ncould not be written.",
+          "type": "string"
+        }
+      ]
+    },
+    "Mode": {
+      "description": "How a policy's decisions take effect (#36).\n\nThe variants are declared from weakest to strongest, so the derived\nordering ranks them. The \"strictest\" merge in #36 treats `learning` and\n`audit` as equally strong; that rule belongs to the merge code, not to this\nordering.",
+      "oneOf": [
+        {
+          "const": "disabled",
+          "description": "The engine is not consulted. The device is reported as unprotected.",
+          "type": "string"
+        },
+        {
+          "const": "monitor",
+          "description": "Evaluate fully, allow everything, and report would-block decisions.",
+          "type": "string"
+        },
+        {
+          "const": "audit",
+          "description": "Like `monitor`, with a full event for every decision.",
+          "type": "string"
+        },
+        {
+          "const": "learning",
+          "description": "Audit, and report every would-block object as a learning candidate.",
+          "type": "string"
+        },
+        {
+          "const": "enforce",
+          "description": "Decisions take effect: blocked means blocked.",
+          "type": "string"
+        }
+      ]
+    },
+    "ModeChange": {
+      "additionalProperties": false,
+      "description": "A change of the device's base enforcement mode (#69, #447). Since 1.6.",
+      "properties": {
+        "cause": {
+          "$ref": "#/$defs/ModeChangeCause",
+          "description": "Why it changed."
+        },
+        "learning_ended": {
+          "const": true,
+          "description": "True when the device left `learning`, so a learning-ended summary is due.",
+          "type": "boolean"
+        },
+        "new": {
+          "$ref": "#/$defs/Mode",
+          "description": "The mode after the change."
+        },
+        "old": {
+          "$ref": "#/$defs/Mode",
+          "description": "The mode before the change."
+        },
+        "reason": {
+          "description": "The time box's reason, when a box started or ended.",
+          "maxLength": 1024,
+          "minLength": 1,
+          "type": "string"
+        },
+        "ticket": {
+          "description": "The time box's ticket reference.",
+          "maxLength": 256,
+          "minLength": 1,
+          "type": "string"
+        },
+        "until": {
+          "$ref": "#/$defs/Timestamp",
+          "description": "When the new mode ends, if it is time-boxed."
+        }
+      },
+      "required": [
+        "old",
+        "new",
+        "cause"
+      ],
+      "type": "object"
+    },
+    "ModeChangeCause": {
+      "description": "Why the device's base enforcement mode changed (#69, #447).",
+      "oneOf": [
+        {
+          "const": "started",
+          "description": "The agent started and applied the policy's mode.",
+          "type": "string"
+        },
+        {
+          "const": "policy_changed",
+          "description": "A new policy was activated with another mode.",
+          "type": "string"
+        },
+        {
+          "const": "time_box_started",
+          "description": "A time box started.",
+          "type": "string"
+        },
+        {
+          "const": "time_box_ended",
+          "description": "A time box ended on schedule.",
+          "type": "string"
+        },
+        {
+          "const": "time_box_held",
+          "description": "Trusted time was lost, so a running time box no longer applies.",
           "type": "string"
         }
       ]
@@ -4519,6 +4625,28 @@
       }
     },
     {
+      "if": {
+        "properties": {
+          "event_type": {
+            "const": "policy.mode_changed"
+          }
+        },
+        "required": [
+          "event_type"
+        ]
+      },
+      "then": {
+        "properties": {
+          "category": {
+            "const": "policy"
+          }
+        },
+        "required": [
+          "mode_change"
+        ]
+      }
+    },
+    {
       "else": {
         "required": [
           "prev_hash"
@@ -4941,6 +5069,25 @@
       "if": {
         "properties": {
           "schema_version": {
+            "pattern": "^1\\.(0|1|2|3|4|5)\\.(0|[1-9][0-9]*)$"
+          }
+        },
+        "required": [
+          "schema_version"
+        ]
+      },
+      "then": {
+        "not": {
+          "required": [
+            "mode_change"
+          ]
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "schema_version": {
             "pattern": "^1\\.(0)\\.(0|[1-9][0-9]*)$"
           }
         },
@@ -5038,6 +5185,29 @@
             "not": {
               "enum": [
                 "learning.item"
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "schema_version": {
+            "pattern": "^1\\.(0|1|2|3|4|5)\\.(0|[1-9][0-9]*)$"
+          }
+        },
+        "required": [
+          "schema_version"
+        ]
+      },
+      "then": {
+        "properties": {
+          "event_type": {
+            "not": {
+              "enum": [
+                "policy.mode_changed"
               ]
             }
           }
@@ -5269,6 +5439,10 @@
       "$ref": "#/$defs/EventMode",
       "description": "The enforcement mode, where one applies."
     },
+    "mode_change": {
+      "$ref": "#/$defs/ModeChange",
+      "description": "A change of the device's base enforcement mode. Since 1.6."
+    },
     "native": {
       "$ref": "#/$defs/Native",
       "description": "OS-native enforcement details."
@@ -5309,7 +5483,7 @@
     "schema_version": {
       "$ref": "#/$defs/SchemaVersion",
       "description": "The schema version of this event.",
-      "pattern": "^1\\.(0|1|2|3|4|5)\\.(0|[1-9][0-9]*)$"
+      "pattern": "^1\\.(0|1|2|3|4|5|6)\\.(0|[1-9][0-9]*)$"
     },
     "script": {
       "$ref": "#/$defs/Script",
@@ -5365,5 +5539,5 @@
   ],
   "title": "Palisade canonical event",
   "type": "object",
-  "x-schema-version": "1.5.0"
+  "x-schema-version": "1.6.0"
 }

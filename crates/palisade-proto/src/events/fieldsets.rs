@@ -1274,3 +1274,64 @@ pub struct Learning {
     )]
     pub window_revision: Option<u64>,
 }
+
+// ---------------------------------------------------------------------------
+// ModeChange (1.6)
+// ---------------------------------------------------------------------------
+
+/// Why the device's base enforcement mode changed (#69, #447).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ModeChangeCause {
+    /// The agent started and applied the policy's mode.
+    Started,
+    /// A new policy was activated with another mode.
+    PolicyChanged,
+    /// A time box started.
+    TimeBoxStarted,
+    /// A time box ended on schedule.
+    TimeBoxEnded,
+    /// Trusted time was lost, so a running time box no longer applies.
+    TimeBoxHeld,
+}
+
+/// A change of the device's base enforcement mode (#69, #447). Since 1.6.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ModeChange {
+    /// The mode before the change.
+    pub old: super::Mode,
+    /// The mode after the change.
+    pub new: super::Mode,
+    /// Why it changed.
+    pub cause: ModeChangeCause,
+    /// The time box's reason, when a box started or ended.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    pub reason: Option<Remark>,
+    /// The time box's ticket reference.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    pub ticket: Option<Name>,
+    /// When the new mode ends, if it is time-boxed.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    pub until: Option<super::Timestamp>,
+    /// True when the device left `learning`, so a learning-ended summary is due.
+    #[serde(
+        default,
+        skip_serializing_if = "super::is_false",
+        deserialize_with = "super::flag"
+    )]
+    #[schemars(schema_with = "super::value::flag_schema")]
+    pub learning_ended: bool,
+}

@@ -195,3 +195,79 @@ fn policy_events_become_canonical_events() {
     assert_eq!(e.event_type, EventType::AgentTamper);
     assert_eq!(classify(&e), Class::Security);
 }
+
+#[test]
+fn mode_events_become_canonical_policy_mode_changed_events() {
+    use palisade_policy::model::Mode;
+
+    let ts = Timestamp::from_unix_micros(Fixed.now_micros()).unwrap();
+    for cause in [
+        ModeCause::Started,
+        ModeCause::PolicyChanged,
+        ModeCause::TimeBoxStarted,
+        ModeCause::TimeBoxEnded,
+        ModeCause::TimeBoxHeld,
+    ] {
+        let me = ModeEvent {
+            old: Mode::Learning,
+            new: Mode::Enforce,
+            cause,
+            reason: Some("learning window finished".into()),
+            ticket: Some("CHG-447".into()),
+            until: Some(1_700_003_600),
+            learning_ended: matches!(cause, ModeCause::TimeBoxEnded),
+            policy_version: 9,
+            at: Some(1_700_000_123),
+        };
+        let e = mode_event(&me, ts).unwrap();
+        assert_eq!(e.event_type, EventType::PolicyModeChanged);
+        assert_eq!(e.validate(), Ok(()), "{cause:?}");
+        assert_eq!(classify(&e), Class::Security);
+        let mc = e.mode_change.as_ref().unwrap();
+        assert_eq!(mc.old, Mode::Learning);
+        assert_eq!(mc.new, Mode::Enforce);
+        assert_eq!(
+            mc.reason.as_ref().unwrap().as_str(),
+            "learning window finished"
+        );
+        assert_eq!(mc.ticket.as_ref().unwrap().as_str(), "CHG-447");
+        assert_eq!(mc.until.unwrap().unix_micros(), 1_700_003_600_000_000);
+        assert_eq!(mc.learning_ended, matches!(cause, ModeCause::TimeBoxEnded));
+        assert_eq!(e.policy.as_ref().unwrap().version, Some(9));
+    }
+
+    // ModeSink uses the trusted timestamp when present, otherwise WallClock,
+    // and places events on the priority queue.
+    let (intake, outlet) = channel(2, 1);
+    let sink = ModeSink::new(intake, Box::new(Fixed));
+    assert!(sink.emit(ModeEvent {
+        old: Mode::Audit,
+        new: Mode::Enforce,
+        cause: ModeCause::TimeBoxEnded,
+        reason: Some("end of pilot".into()),
+        ticket: None,
+        until: None,
+        learning_ended: false,
+        policy_version: 4,
+        at: Some(1_700_000_500),
+    }));
+    let first = outlet.recv(Duration::ZERO).unwrap();
+    assert_eq!(first.event_type, EventType::PolicyModeChanged);
+    assert_eq!(first.ts.unix_micros(), 1_700_000_500_000_000);
+    assert_eq!(first.validate(), Ok(()));
+
+    assert!(sink.emit(ModeEvent {
+        old: Mode::Enforce,
+        new: Mode::Audit,
+        cause: ModeCause::Started,
+        reason: None,
+        ticket: None,
+        until: None,
+        learning_ended: false,
+        policy_version: 1,
+        at: None,
+    }));
+    let second = outlet.recv(Duration::ZERO).unwrap();
+    assert_eq!(second.ts.unix_micros(), Fixed.now_micros());
+    assert_eq!(second.validate(), Ok(()));
+}

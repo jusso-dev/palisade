@@ -346,10 +346,10 @@ fn with_events(
         Arc::clone(&cache),
         Arc::new(SystemClock),
     ));
-    // The device's mode over time (#69), from the running policy.
+    // The device's mode over time (#69, #447), from the running policy.
     let mode_controller = Arc::new(crate::mode::ModeController::new(
         Arc::new(SystemClock),
-        Arc::new(crate::mode::LogModeSink),
+        Arc::new(events.mode_sink()),
     ));
     let mode = Arc::new(crate::mode::ModeSubsystem::new(
         Arc::clone(&mode_controller),

@@ -25,7 +25,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
 
-use palisade_proto::events::{Event, EventType, Labels, Outcome, PolicyRef, Sid, Timestamp, User};
+use palisade_proto::events::{
+    Event, EventType, Labels, ModeChange, ModeChangeCause, Outcome, PolicyRef, Sid, Text,
+    Timestamp, User,
+};
 use palisade_proto::mapping::Envelope;
 use palisade_proto::policy_bundle::select::{Finding, Load};
 
@@ -33,6 +36,7 @@ use super::aggregate::classify;
 use super::core::{Identity, new_event};
 use super::segment::Class;
 use crate::eventlog::ingest::{EnvelopeSource, EventSink};
+use crate::mode::{ModeCause, ModeEvent, ModeEventSink};
 use crate::policy_cache::{Detail, PolicyEvent, PolicyEventSink, Tamper};
 use crate::telemetry::output::{TelemetryEvent, TelemetrySink, start_fields};
 
@@ -306,6 +310,109 @@ impl PolicyEventSink for PolicySink {
             "policy event"
         );
         let Some(e) = policy_event(&event, timestamp(self.clock.now_micros())) else {
+            return false;
+        };
+        self.intake.offer(e)
+    }
+}
+
+/// The mode controller's sink (#447): converts each [`ModeEvent`] to a
+/// canonical `policy.mode_changed` event and offers it to the pipeline.
+#[derive(Debug)]
+pub struct ModeSink {
+    intake: Intake,
+    clock: Box<dyn WallClock>,
+}
+
+impl ModeSink {
+    /// A sink offering to `intake`, timed by `clock` when the mode event has
+    /// no trusted timestamp.
+    #[must_use]
+    pub fn new(intake: Intake, clock: Box<dyn WallClock>) -> Self {
+        Self { intake, clock }
+    }
+}
+
+fn bounded_text<const MAX: usize>(raw: &str) -> Option<Text<MAX>> {
+    if let Ok(t) = Text::new(raw) {
+        return Some(t);
+    }
+    let cleaned: String = raw.chars().filter(|c| !c.is_control()).take(MAX).collect();
+    Text::new(cleaned).ok()
+}
+
+fn seconds_timestamp(secs: i64) -> Option<Timestamp> {
+    secs.checked_mul(1_000_000)
+        .and_then(Timestamp::from_unix_micros)
+}
+
+/// The canonical `policy.mode_changed` form of a [`ModeEvent`] (#447).
+#[must_use]
+pub fn mode_event(event: &ModeEvent, ts: Timestamp) -> Option<Event> {
+    let (cause, description) = match event.cause {
+        ModeCause::Started => (
+            ModeChangeCause::Started,
+            "The agent applied the policy's enforcement mode at start.",
+        ),
+        ModeCause::PolicyChanged => (
+            ModeChangeCause::PolicyChanged,
+            "The device's enforcement mode changed with the policy.",
+        ),
+        ModeCause::TimeBoxStarted => (
+            ModeChangeCause::TimeBoxStarted,
+            "A time-boxed enforcement mode started.",
+        ),
+        ModeCause::TimeBoxEnded => (
+            ModeChangeCause::TimeBoxEnded,
+            "A time-boxed enforcement mode ended.",
+        ),
+        ModeCause::TimeBoxHeld => (
+            ModeChangeCause::TimeBoxHeld,
+            "A time-boxed enforcement mode was held because trusted time was lost.",
+        ),
+    };
+    let mut e = new_event(
+        EventType::PolicyModeChanged,
+        Outcome::Info,
+        "change_mode",
+        description,
+        ts,
+    )?;
+    e.policy = Some(PolicyRef {
+        version: Some(event.policy_version),
+        ..PolicyRef::default()
+    });
+    e.mode_change = Some(ModeChange {
+        old: event.old,
+        new: event.new,
+        cause,
+        reason: event.reason.as_deref().and_then(bounded_text::<1024>),
+        ticket: event.ticket.as_deref().and_then(bounded_text::<256>),
+        until: event.until.and_then(seconds_timestamp),
+        learning_ended: event.learning_ended,
+    });
+    Some(e)
+}
+
+impl ModeEventSink for ModeSink {
+    fn emit(&self, event: ModeEvent) -> bool {
+        tracing::warn!(
+            event = "policy.mode_changed",
+            old = ?event.old,
+            new = ?event.new,
+            cause = event.cause.as_str(),
+            reason = event.reason.as_deref(),
+            ticket = event.ticket.as_deref(),
+            until = event.until,
+            learning_ended = event.learning_ended,
+            policy_version = event.policy_version,
+            "the device's enforcement mode changed"
+        );
+        let ts = event
+            .at
+            .and_then(seconds_timestamp)
+            .unwrap_or_else(|| timestamp(self.clock.now_micros()));
+        let Some(e) = mode_event(&event, ts) else {
             return false;
         };
         self.intake.offer(e)

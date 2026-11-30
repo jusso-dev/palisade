@@ -20,7 +20,7 @@
 # `since`, and `schema_version` below becomes that version. Removing a type,
 # or changing an existing type's category or required field sets, is a
 # major change. The test `released_types_are_unchanged` holds the 1.0 list.
-schema_version: 1.5.0
+schema_version: 1.6.0
 types:
   - type: exec.decision
     category: execution
@@ -435,3 +435,10 @@ types:
     summarisable: false
     since: 1.5.0
     description: A file seen during a learning window was learned, or put in the not-learned queue for a decision.
+  - type: policy.mode_changed
+    category: policy
+    severity: 5
+    required: [mode_change]
+    summarisable: false
+    since: 1.6.0
+    description: The device's enforcement mode changed.

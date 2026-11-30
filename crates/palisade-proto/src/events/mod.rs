@@ -69,6 +69,11 @@
 //!   `learning.item` type: a candidate the agent learned, or put in the
 //!   not-learned queue, during a learning window. It comes after every
 //!   older field, so the canonical form of an older event is unchanged.
+//! - **1.6.0**: mode changes (#69, #447). The `mode_change` field set and the
+//!   `policy.mode_changed` type: a change of the device's base enforcement
+//!   mode, with its cause, time-box reason, ticket, end time and
+//!   `learning_ended` flag. It comes after every older field, so the
+//!   canonical form of an older event is unchanged.
 //!
 //! Readers are strict. They reject unknown fields and unknown enum values,
 //! because events are hash-chained (`seq`, `prev_hash`) and a reader that
@@ -118,9 +123,9 @@ pub use fieldsets::{
     Account, Admin, AdminChannel, Approval, ApprovalChannel, ApprovalDecision, ApprovalKind,
     ApprovalScope, AuditCategory, AuditPolicy, AuditPolicyChange, Change, ChangeOp, Device,
     DeviceClass, DeviceInterface, Direction, Elevation, ElevationMethod, EncryptionState, Fim,
-    FimChange, GroupScope, Identity, Learning, LearningStatus, Network, Principal, PrincipalKind,
-    Probe, ProbeStatus, Registry, RegistryData, RegistryOperation, RegistryValueType, Remark,
-    ResolutionMethod, Restriction,
+    FimChange, GroupScope, Identity, Learning, LearningStatus, ModeChange, ModeChangeCause,
+    Network, Principal, PrincipalKind, Probe, ProbeStatus, Registry, RegistryData,
+    RegistryOperation, RegistryValueType, Remark, ResolutionMethod, Restriction,
 };
 pub use palisade_core::{Mode, ObjectType, PolicyId, RuleId, SchemaVersion, ScriptKind, Uuid7};
 pub use registry_gen::EventType;
@@ -132,7 +137,7 @@ pub use value::{
 };
 
 /// The event schema version this crate writes, and the newest it reads.
-pub const CURRENT: SchemaVersion = SchemaVersion::new(1, 5, 0);
+pub const CURRENT: SchemaVersion = SchemaVersion::new(1, 6, 0);
 
 /// The first version of the current major: every part of the schema that
 /// has no later `since` version is in it.
@@ -156,6 +161,10 @@ pub const V1_4: SchemaVersion = SchemaVersion::new(1, 4, 0);
 
 /// Schema version 1.5: the `learning` field set and `learning.item` (#70).
 pub const V1_5: SchemaVersion = SchemaVersion::new(1, 5, 0);
+
+/// Schema version 1.6: the `mode_change` field set and `policy.mode_changed`
+/// (#69, #447).
+pub const V1_6: SchemaVersion = SchemaVersion::new(1, 6, 0);
 
 /// Most signatures recorded for one file or process image.
 pub const MAX_SIGNERS: usize = 64;
@@ -317,11 +326,13 @@ pub enum FieldSet {
     Fim,
     /// [`Event::learning`]. Since 1.5.
     Learning,
+    /// [`Event::mode_change`]. Since 1.6.
+    ModeChange,
 }
 
 impl FieldSet {
     /// Every field set, in envelope order.
-    pub const ALL: [Self; 19] = [
+    pub const ALL: [Self; 20] = [
         Self::User,
         Self::Policy,
         Self::Process,
@@ -341,6 +352,7 @@ impl FieldSet {
         Self::Probe,
         Self::Fim,
         Self::Learning,
+        Self::ModeChange,
     ];
 
     /// The field name in the envelope.
@@ -366,6 +378,7 @@ impl FieldSet {
             Self::Probe => "probe",
             Self::Fim => "fim",
             Self::Learning => "learning",
+            Self::ModeChange => "mode_change",
         }
     }
 
@@ -392,6 +405,7 @@ impl FieldSet {
             Self::Probe => "/probe",
             Self::Fim => "/fim",
             Self::Learning => "/learning",
+            Self::ModeChange => "/mode_change",
         }
     }
 
@@ -418,6 +432,7 @@ impl FieldSet {
             | Self::Probe
             | Self::Fim => V1_1,
             Self::Learning => V1_5,
+            Self::ModeChange => V1_6,
         }
     }
 }
@@ -448,6 +463,7 @@ pub const ADDED: &[(&str, SchemaVersion)] = &[
     ("/aggregate", V1_4),
     ("/agent/losses", V1_4),
     ("/learning", V1_5),
+    ("/mode_change", V1_6),
 ];
 
 /// The schema version that added the field at `pointer`: the newest entry
@@ -733,6 +749,13 @@ pub struct Event {
         deserialize_with = "present"
     )]
     pub learning: Option<Learning>,
+    /// A change of the device's base enforcement mode. Since 1.6.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    pub mode_change: Option<ModeChange>,
 }
 
 /// The device an event is about.
@@ -2375,6 +2398,7 @@ impl Event {
             FieldSet::Probe => self.probe.is_some(),
             FieldSet::Fim => self.fim.is_some(),
             FieldSet::Learning => self.learning.is_some(),
+            FieldSet::ModeChange => self.mode_change.is_some(),
         }
     }
 

@@ -172,6 +172,13 @@ impl<C: Clock + Clone + Send + Sync + std::fmt::Debug + 'static> EventPipeline<C
         intake::PolicySink::new(self.intake(), Box::new(ClockAdapter(self.clock.clone())))
     }
 
+    /// A mode-event sink offering `policy.mode_changed` events to this
+    /// pipeline (#447).
+    #[must_use]
+    pub fn mode_sink(&self) -> intake::ModeSink {
+        intake::ModeSink::new(self.intake(), Box::new(ClockAdapter(self.clock.clone())))
+    }
+
     /// The pipeline's counters.
     #[must_use]
     pub fn stats(&self) -> (PipelineStats, SpoolStats) {

@@ -250,7 +250,7 @@ agent can be in. `EventMode::from_policy_mode` converts.
 
 A registered event type (`crates/palisade-proto/events/registry.yaml`).
 
-Values: `exec.decision`, `library.decision`, `driver.decision`, `script.decision`, `installer.decision`, `packaged_app.decision`, `com.decision`, `exec.origin_check`, `policy.applied`, `policy.failed`, `policy.activated`, `agent.started`, `agent.stopped`, `agent.health`, `agent.tamper`, `agent.throttled`, `agent.dropped`, `agent.clock_unsynced`, `process.created`, `script.block_logged`, `script.language_audit`, `containment.decision`, `device.attached`, `device.detached`, `storage.decision`, `network.app.decision`, `network.host.decision`, `web.decision`, `elevation.requested`, `elevation.decision`, `elevation.ended`, `approval.requested`, `approval.decided`, `exception.created`, `exception.changed`, `exception.removed`, `exception.expired`, `otp.session.started`, `otp.session.ended`, `admin.action`, `admin.login`, `admin.login_failed`, `identity.logon`, `identity.logon_failed`, `identity.local_group.changed`, `identity.group.changed`, `detection.log_cleared`, `detection.audit_policy_changed`, `integrity.fim.changed`, `compliance.probe.result`, `policy.signature.invalid`, `policy.rollback_rejected`, `policy.target_mismatch`, `policy.stale`, `policy.lkg_loaded`, `policy.emergency_loaded`, `policy.schema_unsupported`, `tamper.policy.rollback_suspected`, `learning.item`.
+Values: `exec.decision`, `library.decision`, `driver.decision`, `script.decision`, `installer.decision`, `packaged_app.decision`, `com.decision`, `exec.origin_check`, `policy.applied`, `policy.failed`, `policy.activated`, `agent.started`, `agent.stopped`, `agent.health`, `agent.tamper`, `agent.throttled`, `agent.dropped`, `agent.clock_unsynced`, `process.created`, `script.block_logged`, `script.language_audit`, `containment.decision`, `device.attached`, `device.detached`, `storage.decision`, `network.app.decision`, `network.host.decision`, `web.decision`, `elevation.requested`, `elevation.decision`, `elevation.ended`, `approval.requested`, `approval.decided`, `exception.created`, `exception.changed`, `exception.removed`, `exception.expired`, `otp.session.started`, `otp.session.ended`, `admin.action`, `admin.login`, `admin.login_failed`, `identity.logon`, `identity.logon_failed`, `identity.local_group.changed`, `identity.group.changed`, `detection.log_cleared`, `detection.audit_policy_changed`, `integrity.fim.changed`, `compliance.probe.result`, `policy.signature.invalid`, `policy.rollback_rejected`, `policy.target_mismatch`, `policy.stale`, `policy.lkg_loaded`, `policy.emergency_loaded`, `policy.schema_unsupported`, `tamper.policy.rollback_suspected`, `learning.item`, `policy.mode_changed`.
 
 ## FimChange
 
@@ -401,6 +401,35 @@ Why events were lost.
 | `spool_full` | The spool reached its size cap and evicted them. |
 | `expired` | They were older than the spool's age cap. |
 | `corrupt` | Their spool records failed the integrity check on recovery, or could not be written. |
+
+## Mode
+
+How a policy's decisions take effect (#36).
+
+The variants are declared from weakest to strongest, so the derived
+ordering ranks them. The "strictest" merge in #36 treats `learning` and
+`audit` as equally strong; that rule belongs to the merge code, not to this
+ordering.
+
+| Value | Meaning |
+|---|---|
+| `disabled` | The engine is not consulted. The device is reported as unprotected. |
+| `monitor` | Evaluate fully, allow everything, and report would-block decisions. |
+| `audit` | Like `monitor`, with a full event for every decision. |
+| `learning` | Audit, and report every would-block object as a learning candidate. |
+| `enforce` | Decisions take effect: blocked means blocked. |
+
+## ModeChangeCause
+
+Why the device's base enforcement mode changed (#69, #447).
+
+| Value | Meaning |
+|---|---|
+| `started` | The agent started and applied the policy's mode. |
+| `policy_changed` | A new policy was activated with another mode. |
+| `time_box_started` | A time box started. |
+| `time_box_ended` | A time box ended on schedule. |
+| `time_box_held` | Trusted time was lost, so a running time box no longer applies. |
 
 ## ObjectType
 

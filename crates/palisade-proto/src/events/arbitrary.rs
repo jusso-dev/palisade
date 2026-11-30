@@ -1168,6 +1168,47 @@ fn learning() -> BoxedStrategy<Learning> {
         .boxed()
 }
 
+fn policy_mode() -> BoxedStrategy<Mode> {
+    select(vec![
+        Mode::Disabled,
+        Mode::Monitor,
+        Mode::Audit,
+        Mode::Learning,
+        Mode::Enforce,
+    ])
+    .boxed()
+}
+
+fn mode_change() -> BoxedStrategy<ModeChange> {
+    (
+        policy_mode(),
+        policy_mode(),
+        select(vec![
+            ModeChangeCause::Started,
+            ModeChangeCause::PolicyChanged,
+            ModeChangeCause::TimeBoxStarted,
+            ModeChangeCause::TimeBoxEnded,
+            ModeChangeCause::TimeBoxHeld,
+        ]),
+        of(text()),
+        of(name()),
+        of(timestamp()),
+        any::<bool>(),
+    )
+        .prop_map(
+            |(old, new, cause, reason, ticket, until, learning_ended)| ModeChange {
+                old,
+                new,
+                cause,
+                reason,
+                ticket,
+                until,
+                learning_ended,
+            },
+        )
+        .boxed()
+}
+
 fn fim() -> BoxedStrategy<Fim> {
     (
         of(select(vec![
@@ -1328,7 +1369,12 @@ pub fn event() -> BoxedStrategy<Event> {
             any::<bool>(),
             of(prop_oneof![aggregate(true), aggregate(false)]),
         ),
-        (proptest::option::weighted(0.2, learning()), learning()),
+        (
+            proptest::option::weighted(0.2, learning()),
+            learning(),
+            proptest::option::weighted(0.2, mode_change()),
+            mode_change(),
+        ),
     )
         .prop_map(
             |(
@@ -1338,7 +1384,7 @@ pub fn event() -> BoxedStrategy<Event> {
                 (user, policy, process, file, script, native, agent),
                 (u2, p2, pr2, f2, s2, n2, a2),
                 (sets, full, script_text, label_oldest, aggregate),
-                (learning, full_learning),
+                (learning, full_learning, mode_change, full_mode_change),
             )| {
                 let mut event = Event {
                     schema_version: CURRENT,
@@ -1380,6 +1426,7 @@ pub fn event() -> BoxedStrategy<Event> {
                     fim: sets.fim,
                     aggregate,
                     learning,
+                    mode_change,
                 };
                 // Only allowed decisions of a summarisable type are
                 // summarised.
@@ -1462,6 +1509,9 @@ pub fn event() -> BoxedStrategy<Event> {
                         }
                         FieldSet::Learning => {
                             event.learning.get_or_insert(full_learning.clone());
+                        }
+                        FieldSet::ModeChange => {
+                            event.mode_change.get_or_insert(full_mode_change.clone());
                         }
                     }
                 }
