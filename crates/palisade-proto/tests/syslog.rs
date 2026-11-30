@@ -11,7 +11,7 @@ use palisade_proto::syslog::{CidrAllowlist, normalize_network_event, parse_syslo
 /// Writes seed inputs for `syslog_parse`.
 ///
 /// ```text
-/// PALISADE_FUZZ_SEED_DIR="$PWD/fuzz/corpus/syslog_parse" \
+/// PALISADE_FUZZ_SEED_DIR="$PWD/crates/palisade-proto/fuzz/corpus/syslog_parse" \
 ///     cargo test -p palisade-proto --test syslog -- --ignored write_syslog_fuzz_seeds
 /// ```
 #[test]

@@ -374,6 +374,11 @@ fn parse_structured_data(input: &str) -> Result<(Vec<StructuredData>, &str), Sys
             params,
         });
     }
+    if elements.is_empty() {
+        return Err(SyslogError::InvalidHeader(
+            "missing RFC 5424 structured data",
+        ));
+    }
     if cursor.is_empty() {
         Ok((elements, ""))
     } else if let Some(msg) = cursor.strip_prefix(' ') {
@@ -396,7 +401,12 @@ fn parse_sd_quoted_value(input: &str) -> Result<(String, &str), SyslogError> {
                 let Some((_, escaped)) = chars.next() else {
                     return Err(SyslogError::InvalidPayload("dangling escape in SD-PARAM"));
                 };
-                out.push(escaped);
+                if matches!(escaped, '"' | '\\' | ']') {
+                    out.push(escaped);
+                } else {
+                    out.push('\\');
+                    out.push(escaped);
+                }
             }
             other => out.push(other),
         }
@@ -420,7 +430,9 @@ fn parse_rfc3164(
 
     let (hostname, after_host) = if timestamp.is_some() {
         match next_token(after_ts) {
-            Some((h, tail)) if !h.contains(':') => (nil_value(h), tail),
+            Some((h, tail)) if !h.contains(':') || h.parse::<Ipv6Addr>().is_ok() => {
+                (nil_value(h), tail)
+            }
             _ => (None, after_ts),
         }
     } else {
@@ -521,7 +533,7 @@ fn parse_rfc3164_tag(input: &str) -> (Option<String>, Option<String>, &str) {
     if input.starts_with("CEF:") || input.starts_with("LEEF:") {
         return (None, None, input);
     }
-    let Some(colon) = input.find(": ") else {
+    let Some(colon) = input.find(':') else {
         return (None, None, input);
     };
     let Some(tag) = input.get(..colon) else {
@@ -530,7 +542,8 @@ fn parse_rfc3164_tag(input: &str) -> (Option<String>, Option<String>, &str) {
     if tag.is_empty() || tag.len() > 64 || tag.contains(' ') || tag.contains('=') {
         return (None, None, input);
     }
-    let body = input.get(colon + 2..).unwrap_or("");
+    let after_colon = input.get(colon + 1..).unwrap_or("");
+    let body = after_colon.strip_prefix(' ').unwrap_or(after_colon);
     if let Some(open) = tag.find('[')
         && let Some(close) = tag.strip_suffix(']')
     {
@@ -543,6 +556,30 @@ fn parse_rfc3164_tag(input: &str) -> (Option<String>, Option<String>, &str) {
         );
     }
     (Some(tag.to_owned()), None, body)
+}
+
+/// Returns `true` when `kv` contains at least one recognised network endpoint
+/// key so single-pair network logs (for example `src=192.0.2.10`) stay
+/// structured for [`normalize_network_event`].
+fn has_network_endpoint_key(kv: &BTreeMap<String, String>) -> bool {
+    const ENDPOINT_KEYS: &[&str] = &[
+        "src",
+        "srcip",
+        "src_ip",
+        "source_ip",
+        "saddr",
+        "dst",
+        "dstip",
+        "dst_ip",
+        "dest_ip",
+        "daddr",
+        "remote_ip",
+        "dhost",
+        "dstHost",
+        "remote_host",
+        "hostname",
+    ];
+    ENDPOINT_KEYS.iter().any(|k| kv.contains_key(*k))
 }
 
 /// Parses a structured payload (CEF, LEEF, generic `key=value`, or raw text).
@@ -559,7 +596,7 @@ pub fn parse_payload(message: &str) -> Result<SyslogPayload, SyslogError> {
         return parse_leef(rest).map(SyslogPayload::Leef);
     }
     let kv = parse_kv_pairs(trimmed);
-    if kv.len() >= 2 {
+    if kv.len() >= 2 || (kv.len() == 1 && has_network_endpoint_key(&kv)) {
         Ok(SyslogPayload::KeyValue(kv))
     } else {
         Ok(SyslogPayload::Text(trimmed.to_owned()))
@@ -656,7 +693,9 @@ fn parse_cef_extensions(input: &str) -> BTreeMap<String, String> {
                     .is_some_and(|c| c.is_ascii_whitespace());
             if preceded_by_ws && kstart < i {
                 eq_positions.push((kstart, i));
-                if eq_positions.len() >= MAX_KV_PAIRS {
+                // Scan one past `MAX_KV_PAIRS` so the last retained field's value
+                // terminates cleanly at the start of field `MAX_KV_PAIRS + 1`.
+                if eq_positions.len() > MAX_KV_PAIRS {
                     break;
                 }
             }
@@ -664,7 +703,7 @@ fn parse_cef_extensions(input: &str) -> BTreeMap<String, String> {
         i += 1;
     }
 
-    for (idx, &(kstart, eq_pos)) in eq_positions.iter().enumerate() {
+    for (idx, &(kstart, eq_pos)) in eq_positions.iter().take(MAX_KV_PAIRS).enumerate() {
         let Some(key) = input.get(kstart..eq_pos) else {
             continue;
         };
@@ -769,6 +808,14 @@ fn parse_leef_delimiter(spec: &str) -> Result<char, SyslogError> {
     if spec.is_empty() {
         return Ok('\t');
     }
+    let mut chars = spec.chars();
+    let first = chars
+        .next()
+        .ok_or(SyslogError::InvalidPayload("empty LEEF delimiter"))?;
+    // A single-character delimiter spec (including literal `x`/`X`) is literal.
+    if chars.next().is_none() {
+        return Ok(first);
+    }
     if let Some(hex) = spec
         .strip_prefix("0x")
         .or_else(|| spec.strip_prefix("0X"))
@@ -780,16 +827,9 @@ fn parse_leef_delimiter(spec: &str) -> Result<char, SyslogError> {
         return char::from_u32(code)
             .ok_or(SyslogError::InvalidPayload("invalid LEEF delimiter char"));
     }
-    let mut chars = spec.chars();
-    let ch = chars
-        .next()
-        .ok_or(SyslogError::InvalidPayload("empty LEEF delimiter"))?;
-    if chars.next().is_some() {
-        return Err(SyslogError::InvalidPayload(
-            "LEEF delimiter must be a single char or hex code",
-        ));
-    }
-    Ok(ch)
+    Err(SyslogError::InvalidPayload(
+        "LEEF delimiter must be a single char or hex code",
+    ))
 }
 
 /// Parses generic `key=value` and `key="quoted value"` pairs from a syslog body.
@@ -857,7 +897,7 @@ pub fn normalize_network_event(
     envelope: &Envelope,
     received_at: Timestamp,
 ) -> Result<Event, SyslogError> {
-    let (format_tag, rule_name, description_raw, fields, cef_sev) = match &msg.payload {
+    let (format_tag, rule_name, description_raw, fields, payload_sev) = match &msg.payload {
         SyslogPayload::Cef(c) => (
             "cef",
             (!c.name.is_empty()).then_some(c.name.as_str()),
@@ -867,7 +907,7 @@ pub fn normalize_network_event(
                 "Inbound CEF network event".to_owned()
             },
             &c.extensions,
-            Some(c.severity.as_str()),
+            parse_cef_severity(&c.severity),
         ),
         SyslogPayload::Leef(l) => (
             "leef",
@@ -878,7 +918,7 @@ pub fn normalize_network_event(
                 "Inbound LEEF network event".to_owned()
             },
             &l.attributes,
-            None,
+            l.attributes.get("sev").and_then(|s| parse_leef_severity(s)),
         ),
         SyslogPayload::KeyValue(kv) => (
             "syslog",
@@ -892,15 +932,25 @@ pub fn normalize_network_event(
         SyslogPayload::Text(_) => return Err(SyslogError::InsufficientNetworkFields),
     };
 
-    let src_ip = lookup_first(fields, &["src", "src_ip", "source_ip", "saddr"])
+    let src_ip = lookup_first(fields, &["src", "srcip", "src_ip", "source_ip", "saddr"])
         .and_then(|s| IpAddress::from_str(s).ok());
-    let dst_ip = lookup_first(fields, &["dst", "dst_ip", "dest_ip", "daddr", "remote_ip"])
-        .and_then(|s| IpAddress::from_str(s).ok());
-    let src_port = lookup_first(fields, &["spt", "srcPort", "src_port", "sport"])
+    let dst_ip = lookup_first(
+        fields,
+        &["dst", "dstip", "dst_ip", "dest_ip", "daddr", "remote_ip"],
+    )
+    .and_then(|s| IpAddress::from_str(s).ok());
+    let src_port = lookup_first(fields, &["spt", "srcPort", "srcport", "src_port", "sport"])
         .and_then(|s| s.parse::<u16>().ok());
     let dst_port = lookup_first(
         fields,
-        &["dpt", "dstPort", "dst_port", "dport", "remote_port"],
+        &[
+            "dpt",
+            "dstPort",
+            "dstport",
+            "dst_port",
+            "dport",
+            "remote_port",
+        ],
     )
     .and_then(|s| s.parse::<u16>().ok());
     let protocol = lookup_first(fields, &["proto", "protocol"]).and_then(parse_ip_protocol);
@@ -919,18 +969,26 @@ pub fn normalize_network_event(
         lookup_first(fields, &["act", "action", "disposition", "verdict"]).unwrap_or("info");
     let (outcome, mode) = map_network_outcome(action_str);
 
-    let severity = cef_sev
-        .and_then(parse_cef_severity)
+    let severity = payload_sev
         .or_else(|| map_syslog_severity(msg.severity, outcome))
         .ok_or_else(|| SyslogError::SchemaValidation("invalid severity".to_owned()))?;
+
+    // `Network` defines `local_*` as the device's endpoint and `remote_*` as
+    // the peer. For inbound traffic, the source is the remote peer and the
+    // destination is the local device.
+    let (local_ip, local_port, remote_ip, remote_port) = if direction == Some(Direction::Inbound) {
+        (dst_ip, dst_port, src_ip, src_port)
+    } else {
+        (src_ip, src_port, dst_ip, dst_port)
+    };
 
     let network = Network {
         direction,
         protocol,
-        local_ip: src_ip,
-        local_port: src_port,
-        remote_ip: dst_ip,
-        remote_port: dst_port,
+        local_ip,
+        local_port,
+        remote_ip,
+        remote_port,
         resolution: remote_hostname
             .as_ref()
             .map(|_| ResolutionMethod::Requested),
@@ -1076,6 +1134,16 @@ fn parse_cef_severity(raw: &str) -> Option<Severity> {
     Severity::new(mapped)
 }
 
+/// Parses an IBM LEEF `sev` attribute (integer on the 1..=10 scale).
+fn parse_leef_severity(raw: &str) -> Option<Severity> {
+    let n: u8 = raw.trim().parse().ok()?;
+    if (1..=10).contains(&n) {
+        Severity::new(n)
+    } else {
+        None
+    }
+}
+
 fn map_syslog_severity(syslog_sev: u8, outcome: Outcome) -> Option<Severity> {
     let val = match syslog_sev {
         0 => 10,
@@ -1164,6 +1232,9 @@ impl CidrPrefix {
     }
 
     /// Whether `ip` falls within this CIDR prefix.
+    ///
+    /// Out-of-range prefix lengths (`> 32` for IPv4 or `> 128` for IPv6)
+    /// defensively return `false` without panicking.
     #[must_use]
     pub fn contains(&self, ip: IpAddr) -> bool {
         match (*self, ip) {
@@ -1173,14 +1244,20 @@ impl CidrPrefix {
                     prefix_len,
                 },
                 IpAddr::V4(v4),
-            ) => (u32::from(v4) & v4_mask(prefix_len)) == u32::from(network),
+            ) if prefix_len <= 32 => {
+                let mask = v4_mask(prefix_len);
+                (u32::from(v4) & mask) == (u32::from(network) & mask)
+            }
             (
                 Self::V6 {
                     network,
                     prefix_len,
                 },
                 IpAddr::V6(v6),
-            ) => (u128::from(v6) & v6_mask(prefix_len)) == u128::from(network),
+            ) if prefix_len <= 128 => {
+                let mask = v6_mask(prefix_len);
+                (u128::from(v6) & mask) == (u128::from(network) & mask)
+            }
             _ => false,
         }
     }
@@ -1189,6 +1266,8 @@ impl CidrPrefix {
 const fn v4_mask(prefix_len: u8) -> u32 {
     if prefix_len == 0 {
         0
+    } else if prefix_len >= 32 {
+        u32::MAX
     } else {
         u32::MAX << (32 - prefix_len)
     }
@@ -1197,6 +1276,8 @@ const fn v4_mask(prefix_len: u8) -> u32 {
 const fn v6_mask(prefix_len: u8) -> u128 {
     if prefix_len == 0 {
         0
+    } else if prefix_len >= 128 {
+        u128::MAX
     } else {
         u128::MAX << (128 - prefix_len)
     }
@@ -1235,9 +1316,13 @@ impl CidrAllowlist {
     }
 }
 
+/// Fixed-point token scale: `1_000_000` micro-tokens equal 1 whole token, so
+/// fractional refill credit is preserved losslessly across calls.
+const MICRO_TOKEN_SCALE: u128 = 1_000_000;
+
 #[derive(Debug)]
 struct Bucket {
-    tokens: u64,
+    micro_tokens: u128,
     last_micros: u64,
 }
 
@@ -1270,6 +1355,17 @@ impl SourceRateLimiter {
         self.dropped
     }
 
+    fn capacity_micro_tokens(&self) -> u128 {
+        u128::from(self.burst).saturating_mul(MICRO_TOKEN_SCALE)
+    }
+
+    fn refilled_micro_tokens(&self, bucket: &Bucket, now_micros: u64) -> u128 {
+        let cap = self.capacity_micro_tokens();
+        let elapsed = u128::from(now_micros.saturating_sub(bucket.last_micros));
+        let added = elapsed.saturating_mul(u128::from(self.rate_per_sec));
+        bucket.micro_tokens.saturating_add(added).min(cap)
+    }
+
     /// Returns `true` if `source` is permitted to send a message at monotonic
     /// time `now_micros`.
     pub fn allow(&mut self, source: IpAddr, now_micros: u64) -> bool {
@@ -1277,32 +1373,35 @@ impl SourceRateLimiter {
             self.dropped = self.dropped.saturating_add(1);
             return false;
         }
+        let cap = self.capacity_micro_tokens();
         if !self.buckets.contains_key(&source) && self.buckets.len() >= MAX_RATE_SOURCES {
-            // Evict the stalest bucket so unbounded source IPs cannot exhaust memory.
-            if let Some(oldest_ip) = self
+            // Only evict a bucket that has fully refilled to `burst`, so we
+            // never clear an active rate quota early. If every slot carries an
+            // active quota, reject untracked sources fail-closed.
+            let full_oldest = self
                 .buckets
                 .iter()
+                .filter(|(_, b)| self.refilled_micro_tokens(b, now_micros) >= cap)
                 .min_by_key(|(_, b)| b.last_micros)
-                .map(|(ip, _)| *ip)
-            {
-                self.buckets.remove(&oldest_ip);
+                .map(|(ip, _)| *ip);
+            if let Some(evict_ip) = full_oldest {
+                self.buckets.remove(&evict_ip);
+            } else {
+                self.dropped = self.dropped.saturating_add(1);
+                return false;
             }
         }
-        let burst = self.burst;
-        let rate = self.rate_per_sec;
+        let rate = u128::from(self.rate_per_sec);
         let bucket = self.buckets.entry(source).or_insert(Bucket {
-            tokens: burst,
+            micro_tokens: cap,
             last_micros: now_micros,
         });
-        let elapsed = now_micros.saturating_sub(bucket.last_micros);
-        let added =
-            u64::try_from(u128::from(elapsed) * u128::from(rate) / 1_000_000).unwrap_or(u64::MAX);
-        if added > 0 {
-            bucket.tokens = bucket.tokens.saturating_add(added).min(burst);
-            bucket.last_micros = now_micros;
-        }
-        if bucket.tokens > 0 {
-            bucket.tokens -= 1;
+        let elapsed = u128::from(now_micros.saturating_sub(bucket.last_micros));
+        let added = elapsed.saturating_mul(rate);
+        bucket.micro_tokens = bucket.micro_tokens.saturating_add(added).min(cap);
+        bucket.last_micros = now_micros;
+        if bucket.micro_tokens >= MICRO_TOKEN_SCALE {
+            bucket.micro_tokens -= MICRO_TOKEN_SCALE;
             true
         } else {
             self.dropped = self.dropped.saturating_add(1);
@@ -1456,5 +1555,142 @@ mod tests {
         assert_eq!(rl.dropped(), 1);
         // After 1 second, tokens refill.
         assert!(rl.allow(src, 1_000_200));
+    }
+
+    #[test]
+    fn rfc5424_sd_validation_and_escape_preservation() {
+        // Missing structured-data field must be rejected.
+        assert!(parse_syslog(b"<14>1 - - - - - ", ts()).is_err());
+        // `-` and SD-only remain valid.
+        assert!(parse_syslog(b"<14>1 - - - - - -", ts()).is_ok());
+        let sd_only = parse_syslog(
+            br#"<14>1 - - - - - [meta@32473 path="C:\temp" q="a\"b\\c\]"]"#,
+            ts(),
+        )
+        .unwrap();
+        let sd = sd_only.structured_data.first().unwrap();
+        assert_eq!(sd.params.get("path").map(String::as_str), Some(r"C:\temp"));
+        assert_eq!(sd.params.get("q").map(String::as_str), Some(r#"a"b\c]"#));
+    }
+
+    #[test]
+    fn rfc3164_ipv6_hostname_and_no_space_tag() {
+        let ipv6 = parse_syslog(b"<14>Nov 30 11:59:59 2001:db8::1 fw: hello", ts()).unwrap();
+        assert_eq!(ipv6.hostname.as_deref(), Some("2001:db8::1"));
+        assert_eq!(ipv6.app_name.as_deref(), Some("fw"));
+        assert_eq!(ipv6.raw_message, "hello");
+
+        let tight = parse_syslog(b"<14>Nov 30 11:59:59 gw fw:hello", ts()).unwrap();
+        assert_eq!(tight.hostname.as_deref(), Some("gw"));
+        assert_eq!(tight.app_name.as_deref(), Some("fw"));
+        assert_eq!(tight.raw_message, "hello");
+    }
+
+    #[test]
+    fn cef_overflow_boundary_and_inbound_direction_swap() {
+        let mut ext = String::new();
+        for idx in 0..127 {
+            ext.push_str(&format!("k{idx}=v{idx} "));
+        }
+        ext.push_str("src=192.0.2.1 msg=closed");
+        let line = format!("<14>1 - fw - - - - CEF:0|V|P|1|1|In|5|{ext}");
+        let parsed = parse_syslog(line.as_bytes(), ts()).unwrap();
+        if let SyslogPayload::Cef(c) = &parsed.payload {
+            assert_eq!(
+                c.extensions.get("src").map(String::as_str),
+                Some("192.0.2.1")
+            );
+            assert!(!c.extensions.contains_key("msg"));
+        } else {
+            panic!("expected CEF payload");
+        }
+
+        // Inbound direction swaps src -> remote and dst -> local.
+        let inbound = parse_syslog(
+            b"<14>1 - fw - - - - CEF:0|V|P|1|1|In|5|src=198.51.100.9 spt=55555 dst=10.0.0.8 dpt=443 deviceDirection=0 act=block",
+            ts(),
+        )
+        .unwrap();
+        let ev = normalize_network_event(&inbound, &test_envelope(), ts()).unwrap();
+        let net = ev.network.as_ref().unwrap();
+        assert_eq!(net.direction, Some(Direction::Inbound));
+        assert_eq!(net.local_ip, IpAddress::from_str("10.0.0.8").ok());
+        assert_eq!(net.local_port, Some(443));
+        assert_eq!(net.remote_ip, IpAddress::from_str("198.51.100.9").ok());
+        assert_eq!(net.remote_port, Some(55555));
+    }
+
+    #[test]
+    fn leef_literal_x_delimiter_sev_and_firewall_aliases_and_single_endpoint() {
+        // Literal `x` delimiter and `sev=10` override PRI 14.
+        let leef = parse_syslog(
+            b"<14>1 - fw - - - - LEEF:2.0|V|P|1|ALLOW|x|src=10.0.0.1xdst=198.51.100.2xaction=allowxsev=10",
+            ts(),
+        )
+        .unwrap();
+        let ev = normalize_network_event(&leef, &test_envelope(), ts()).unwrap();
+        assert_eq!(ev.severity.get(), 10);
+
+        // Hex `x78` delimiter also splits on `x`.
+        let leef_hex = parse_syslog(
+            b"<14>1 - fw - - - - LEEF:2.0|V|P|1|ALLOW|x78|src=10.0.0.1xaction=allow",
+            ts(),
+        )
+        .unwrap();
+        assert!(normalize_network_event(&leef_hex, &test_envelope(), ts()).is_ok());
+
+        // Raw firewall endpoint aliases (`srcip`/`dstip`/`srcport`/`dstport`).
+        let fw = parse_syslog(
+            b"<14>1 - fw - - - - action=\"accept\" srcip=10.1.1.2 dstip=198.51.100.4 srcport=12345 dstport=8443",
+            ts(),
+        )
+        .unwrap();
+        let fw_ev = normalize_network_event(&fw, &test_envelope(), ts()).unwrap();
+        let net = fw_ev.network.as_ref().unwrap();
+        assert_eq!(net.local_port, Some(12345));
+        assert_eq!(net.remote_port, Some(8443));
+
+        // Single recognized endpoint key stays structured.
+        let single = parse_syslog(b"<14>1 - gw - - - - src=192.0.2.10", ts()).unwrap();
+        assert!(normalize_network_event(&single, &test_envelope(), ts()).is_ok());
+    }
+
+    #[test]
+    fn cidr_invalid_len_does_not_panic_and_rate_limiter_preserves_credit_and_active_quotas() {
+        let bad_v4 = CidrPrefix::V4 {
+            network: Ipv4Addr::new(10, 0, 0, 0),
+            prefix_len: 33,
+        };
+        assert!(!bad_v4.contains(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))));
+        let bad_v6 = CidrPrefix::V6 {
+            network: Ipv6Addr::LOCALHOST,
+            prefix_len: 129,
+        };
+        assert!(!bad_v6.contains(IpAddr::V6(Ipv6Addr::LOCALHOST)));
+
+        // Fractional refill credit preserved across calls at rate 2.
+        let mut rl = SourceRateLimiter::new(2);
+        let src = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1));
+        assert!(rl.allow(src, 0));
+        assert!(rl.allow(src, 0));
+        assert!(!rl.allow(src, 0));
+        // After 750ms, 1.5 tokens earned -> 1 allowed, 0.5 remaining.
+        assert!(rl.allow(src, 750_000));
+        // 250ms later (t=1s), +0.5 -> 1.0 token earned -> 2nd call allowed!
+        assert!(rl.allow(src, 1_000_000));
+
+        // Active quotas are never evicted when MAX_RATE_SOURCES is full.
+        let mut cap_rl = SourceRateLimiter::new(1);
+        let first = IpAddr::V4(Ipv4Addr::from(0x0a00_0000_u32));
+        for idx in 0..u32::try_from(MAX_RATE_SOURCES).unwrap() {
+            let ip = IpAddr::V4(Ipv4Addr::from(0x0a00_0000_u32 + idx));
+            assert!(cap_rl.allow(ip, 0));
+        }
+        // Extra untracked source at t=500ms must be rejected rather than evicting `first`.
+        let extra = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1));
+        assert!(!cap_rl.allow(extra, 500_000));
+        assert!(!cap_rl.allow(first, 500_000));
+        // Once `first` refills fully at t=1s, `extra` can evict an idle full bucket.
+        assert!(cap_rl.allow(extra, 1_000_000));
     }
 }

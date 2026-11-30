@@ -152,6 +152,13 @@ impl ScriptBlockAssembler {
             // Valid multi-part fragment.
             (Some(id), Some(num), Some(tot)) if tot <= MAX_PARTS && num <= tot => {
                 let id_owned = id.to_owned();
+                if let Some(existing) = self.pending.get(&id_owned)
+                    && existing.total != tot
+                {
+                    self.stats.malformed = self.stats.malformed.saturating_add(1);
+                    out.push(self.finalize_single(record, true));
+                    return out;
+                }
                 if !self.pending.contains_key(&id_owned)
                     && self.pending.len() >= MAX_PENDING_BLOCKS
                     && let Some(evicted) = self.evict_oldest()
@@ -194,6 +201,7 @@ impl ScriptBlockAssembler {
                 }
                 let ready = entry.parts.len() == entry.total || entry.capped;
                 if ready && let Some(done) = self.pending.remove(&id_owned) {
+                    self.order.retain(|(_, pending_id)| pending_id != &id_owned);
                     let incomplete = done.parts.len() != done.total || done.capped;
                     out.push(self.finalize_pending(done, incomplete));
                 }
@@ -398,5 +406,31 @@ mod tests {
         assert_eq!(expired.len(), 1);
         assert!(expired.first().unwrap().incomplete);
         assert_eq!(asm.stats().timed_out, 1);
+    }
+
+    #[test]
+    fn rejects_mismatched_total_and_cleans_order_queue() {
+        let mut asm = ScriptBlockAssembler::new(10_000);
+        let id = "aaaaaaaa-1111-2222-3333-444444444444";
+        assert!(asm.push(block_part(id, 1, 2, "part1"), 100).is_empty());
+        // Mismatched total (3 vs pending 2) must be rejected as malformed.
+        let bad = asm.push(block_part(id, 3, 3, "part3"), 150);
+        assert_eq!(bad.len(), 1);
+        assert!(bad.first().unwrap().incomplete);
+        assert_eq!(asm.stats().malformed, 1);
+        // Completing with the real 2/2 succeeds and cleans the order queue.
+        let ok = asm.push(block_part(id, 2, 2, "part2"), 200);
+        assert_eq!(ok.len(), 1);
+        assert!(!ok.first().unwrap().incomplete);
+        assert_eq!(
+            ok.first()
+                .unwrap()
+                .record
+                .fields
+                .get("ScriptBlockText")
+                .map(String::as_str),
+            Some("part1part2")
+        );
+        assert!(asm.order.is_empty());
     }
 }

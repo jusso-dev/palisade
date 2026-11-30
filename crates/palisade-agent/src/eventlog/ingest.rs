@@ -101,6 +101,7 @@ pub struct Ingest {
     script_blocks: ScriptBlockAssembler,
     inventory: PolicyInventory,
     recent_engine: VecDeque<EngineDecisionKey>,
+    dedup_retain_micros: i64,
     keep_os_duplicates: bool,
     stats: IngestStats,
 }
@@ -144,6 +145,9 @@ impl Ingest {
     /// wait of `wait` microseconds.
     #[must_use]
     pub fn with(mappings: MappingSet, rate: u32, wait: u64) -> Self {
+        let dedup_retain_micros = i64::try_from(wait)
+            .unwrap_or(i64::MAX)
+            .saturating_add(DUPLICATE_WINDOW_MICROS);
         Self {
             mappings,
             limiter: RateLimiter::new(rate),
@@ -152,13 +156,19 @@ impl Ingest {
             script_blocks: ScriptBlockAssembler::new(DEFAULT_SCRIPT_WAIT_MICROS),
             inventory: PolicyInventory::default(),
             recent_engine: VecDeque::new(),
+            dedup_retain_micros,
             keep_os_duplicates: false,
             stats: IngestStats::default(),
         }
     }
 
     /// Configures whether OS-native decisions matching a recent Palisade engine
-    /// decision are kept (`true`) or suppressed (`false`, the default; #207).
+    /// decision recorded via [`Self::record_engine_decision`] are kept (`true`)
+    /// or suppressed (`false`, the default; #207).
+    ///
+    /// Note: callers are responsible for forwarding Palisade engine decisions
+    /// into [`Self::record_engine_decision`]; live agent wiring from the
+    /// execution evaluator is tracked separately.
     pub const fn set_keep_os_duplicates(&mut self, keep: bool) {
         self.keep_os_duplicates = keep;
     }
@@ -166,9 +176,13 @@ impl Ingest {
     /// Records a decision produced by Palisade's own engine so matching
     /// OS-native log decisions arriving within [`DUPLICATE_WINDOW_MICROS`] (2 s)
     /// can be suppressed (#207).
+    ///
+    /// Entries are retained for the correlation wait plus
+    /// [`DUPLICATE_WINDOW_MICROS`] (capped at `4096`) so OS records buffered in
+    /// the correlator can still match when released.
     pub fn record_engine_decision(&mut self, pid: u32, sha256: Sha256Hex, at_utc_micros: i64) {
         while let Some(front) = self.recent_engine.front() {
-            if at_utc_micros.saturating_sub(front.at_utc_micros) > DUPLICATE_WINDOW_MICROS {
+            if at_utc_micros.saturating_sub(front.at_utc_micros) > self.dedup_retain_micros {
                 self.recent_engine.pop_front();
             } else {
                 break;
@@ -1004,5 +1018,60 @@ mod tests {
             &[(Source::CodeIntegrity, ci_with_hash, 100)],
         );
         assert_eq!(sink.0.len(), 1);
+    }
+
+    #[test]
+    fn retains_engine_decision_while_os_record_is_buffered_in_correlator() {
+        let mut ingest = Ingest::new().unwrap();
+        let sha_hex = "b".repeat(64);
+        let sha: Sha256Hex = sha_hex.parse().unwrap();
+        let other_sha: Sha256Hex = "c".repeat(64).parse().unwrap();
+        let ci_at = Timestamp::parse_utc("2026-11-24T03:15:22.1234567Z")
+            .unwrap()
+            .unix_micros();
+
+        // Record engine decision for PID 4 at T, then a later decision at T + 2.5 s
+        // while a CI record with TotalSignatureCount=1 is still waiting for correlation.
+        ingest.record_engine_decision(4, sha, ci_at);
+        let ci_pending = ci_xml(
+            3076,
+            ACT,
+            &[
+                ("File Name", r"\Device\HarddiskVolume3\app\tool.exe"),
+                (
+                    "Process Name",
+                    r"\Device\HarddiskVolume3\Windows\explorer.exe",
+                ),
+                ("SI Signing Scenario", "1"),
+                ("TotalSignatureCount", "1"),
+                ("SHA256 Flat Hash", &sha_hex),
+            ],
+        );
+        let mut env = Envelopes(0);
+        let mut sink = Sink::default();
+        ingest.push(
+            Source::CodeIntegrity,
+            ci_pending.as_bytes(),
+            &mut Context {
+                now: 0,
+                tree: None,
+                envelopes: &mut env,
+                sink: &mut sink,
+            },
+        );
+        assert!(sink.0.is_empty());
+
+        // Another engine decision arrives >2 s later, before correlation expires at 5 s.
+        ingest.record_engine_decision(99, other_sha, ci_at + 2_500_000);
+
+        // Flush/expire the buffered CI record: it must still match and be suppressed.
+        ingest.flush(&mut Context {
+            now: DEFAULT_WAIT + 1,
+            tree: None,
+            envelopes: &mut env,
+            sink: &mut sink,
+        });
+        assert!(sink.0.is_empty());
+        assert_eq!(ingest.stats().suppressed_duplicates, 1);
     }
 }
