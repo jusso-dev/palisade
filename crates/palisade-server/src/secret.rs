@@ -291,8 +291,8 @@ pub fn resolve_secret(
 ) -> Result<Secret<Vec<u8>>, SecretError> {
     let env_var = spec.env_var();
     let file_env_var = spec.file_env_var();
-    let direct = env(&env_var).filter(|v| !v.is_empty());
-    let file_path = env(&file_env_var).filter(|v| !v.is_empty());
+    let direct = env(&env_var);
+    let file_path = env(&file_env_var);
 
     if direct.is_some() && file_path.is_some() {
         // Wipe `direct` immediately before returning.
@@ -307,6 +307,11 @@ pub fn resolve_secret(
     }
 
     let mut value = if let Some(path) = file_path {
+        if path.is_empty() {
+            return Err(SecretError::Empty {
+                name: spec.name.to_owned(),
+            });
+        }
         read_secret_file(Path::new(&path), spec.max_len).map_err(|detail| SecretError::File {
             name: spec.name.to_owned(),
             detail,
@@ -665,6 +670,18 @@ mod tests {
         let msg = ambiguous.to_string();
         assert!(matches!(ambiguous, SecretError::Ambiguous { .. }));
         assert!(!msg.contains("canary"), "{msg}");
+
+        // Explicit empty direct env var fails closed instead of falling back to provider.
+        let mut map = std::collections::BTreeMap::new();
+        map.insert("DB_PASSWORD".to_owned(), b"from-provider".to_vec());
+        let provider = MapProvider(map);
+        let empty = resolve_secret(
+            &spec,
+            |k| (k == "PALISADE_DB_PASSWORD").then(String::new),
+            Some(&provider),
+        )
+        .unwrap_err();
+        assert!(matches!(empty, SecretError::Empty { .. }));
     }
 
     #[test]

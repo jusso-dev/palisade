@@ -470,14 +470,24 @@ impl FileSigner {
         path: &Path,
         passphrase: &[u8],
     ) -> Result<Kid, SealedKeyError> {
-        let meta = std::fs::metadata(path).map_err(|e| SealedKeyError::Io(e.to_string()))?;
+        use std::io::Read as _;
+        let file = std::fs::File::open(path).map_err(|e| SealedKeyError::Io(e.to_string()))?;
+        let meta = file
+            .metadata()
+            .map_err(|e| SealedKeyError::Io(e.to_string()))?;
         if !meta.is_file() {
             return Err(SealedKeyError::Io("not a regular file".to_owned()));
         }
         if meta.len() > MAX_SEALED_LEN as u64 {
             return Err(SealedKeyError::Malformed("exceeds maximum size"));
         }
-        let bytes = std::fs::read(path).map_err(|e| SealedKeyError::Io(e.to_string()))?;
+        let mut bytes = Vec::new();
+        file.take(MAX_SEALED_LEN.saturating_add(1) as u64)
+            .read_to_end(&mut bytes)
+            .map_err(|e| SealedKeyError::Io(e.to_string()))?;
+        if bytes.len() > MAX_SEALED_LEN {
+            return Err(SealedKeyError::Malformed("exceeds maximum size"));
+        }
         self.add_sealed_bytes(&bytes, passphrase)
     }
 
@@ -753,5 +763,9 @@ mod tests {
         let ha = decode_header_with_floor(&a, FAST_ITERS).unwrap();
         let hb = decode_header_with_floor(&b, FAST_ITERS).unwrap();
         assert_ne!(ha.salt, hb.salt);
+        assert_ne!(
+            a.get(HEADER_LEN..HEADER_LEN + NONCE_LEN),
+            b.get(HEADER_LEN..HEADER_LEN + NONCE_LEN)
+        );
     }
 }

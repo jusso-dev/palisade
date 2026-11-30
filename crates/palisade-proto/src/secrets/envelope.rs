@@ -236,12 +236,17 @@ pub trait KekProvider: Send + Sync {
 
 struct KekSlot {
     key: AeadKey,
+    fingerprint: [u8; 32],
     seals: AtomicU64,
     limit: u64,
 }
 
 /// An in-memory AES-256-GCM [`KekProvider`] supporting multi-version KEKs,
-/// rotation and ADR 0017 seal counting. `Debug` never prints key bytes.
+/// rotation and ADR 0017 seal counting within one process lifetime.
+///
+/// For production deployments where a KEK survives restarts, wrap a durable
+/// HSM, KMS or persisted seal-count store behind [`KekProvider`]. `Debug`
+/// never prints key bytes.
 pub struct SoftwareKekProvider {
     active: KekId,
     keys: BTreeMap<KekId, KekSlot>,
@@ -262,6 +267,7 @@ impl SoftwareKekProvider {
             kek_id.clone(),
             KekSlot {
                 key: AeadKey::new(raw_key).map_err(|e| EnvelopeError::Crypto(e.0))?,
+                fingerprint: crypto::sha256(raw_key),
                 seals: AtomicU64::new(0),
                 limit: Self::SEAL_LIMIT,
             },
@@ -286,19 +292,34 @@ impl SoftwareKekProvider {
     /// Adds a new KEK and makes it active while retaining older KEKs so
     /// existing rows can still be opened and re-wrapped.
     ///
+    /// Refuses reusing key material already present under another `KekId`,
+    /// so rotating cannot reset a key's ADR 0017 seal count.
+    ///
     /// # Errors
     ///
-    /// [`EnvelopeError::Backend`] if `kek_id` already exists.
+    /// [`EnvelopeError::Backend`] if `kek_id` already exists or `raw_key`
+    /// duplicates an existing KEK.
     pub fn rotate(&mut self, kek_id: KekId, raw_key: &[u8; 32]) -> Result<(), EnvelopeError> {
         if self.keys.contains_key(&kek_id) {
             return Err(EnvelopeError::Backend(format!(
                 "KEK `{kek_id}` already exists"
             )));
         }
+        let fingerprint = crypto::sha256(raw_key);
+        if self
+            .keys
+            .values()
+            .any(|slot| crypto::constant_time_eq(&slot.fingerprint, &fingerprint))
+        {
+            return Err(EnvelopeError::Backend(
+                "rotation must use fresh KEK key material".to_owned(),
+            ));
+        }
         self.keys.insert(
             kek_id.clone(),
             KekSlot {
                 key: AeadKey::new(raw_key).map_err(|e| EnvelopeError::Crypto(e.0))?,
+                fingerprint,
                 seals: AtomicU64::new(0),
                 limit: Self::SEAL_LIMIT,
             },
@@ -427,6 +448,21 @@ impl EncryptedField {
         let kek_id = provider.active_kek_id();
         let wrap_aad = ctx.wrap_aad(&kek_id)?;
 
+        // Pre-check minimum encoded PLEF size (at least 1 byte of wrapped DEK)
+        // before encrypting or consuming a KEK seal.
+        let min_encoded = 4usize
+            .saturating_add(1)
+            .saturating_add(1)
+            .saturating_add(kek_id.as_str().len())
+            .saturating_add(2)
+            .saturating_add(1)
+            .saturating_add(NONCE_LEN)
+            .saturating_add(plaintext.len())
+            .saturating_add(TAG_LEN);
+        if min_encoded > MAX_FIELD_LEN {
+            return Err(EnvelopeError::Malformed("encrypted field exceeds limit"));
+        }
+
         let mut dek = Zeroizing::new([0u8; DEK_LEN]);
         crypto::random(&mut *dek).map_err(|e| EnvelopeError::Crypto(e.0))?;
         let aead = AeadKey::new(&dek).map_err(|e| EnvelopeError::Crypto(e.0))?;
@@ -434,8 +470,8 @@ impl EncryptedField {
             .seal(&val_aad, plaintext)
             .map_err(|e| EnvelopeError::Crypto(e.0))?;
         let wrapped_dek = provider.wrap_dek(&kek_id, &wrap_aad, &dek)?;
-        if wrapped_dek.len() > MAX_WRAPPED_DEK_LEN {
-            return Err(EnvelopeError::Malformed("wrapped DEK exceeds limit"));
+        if wrapped_dek.is_empty() || wrapped_dek.len() > MAX_WRAPPED_DEK_LEN {
+            return Err(EnvelopeError::Malformed("invalid wrapped DEK length"));
         }
 
         let field = Self {
@@ -491,14 +527,18 @@ impl EncryptedField {
         let new_wrap_aad = ctx.wrap_aad(&next_kek)?;
         let dek = provider.unwrap_dek(&self.kek_id, &old_wrap_aad, &self.wrapped_dek)?;
         let wrapped_dek = provider.wrap_dek(&next_kek, &new_wrap_aad, &dek)?;
-        if wrapped_dek.len() > MAX_WRAPPED_DEK_LEN {
-            return Err(EnvelopeError::Malformed("wrapped DEK exceeds limit"));
+        if wrapped_dek.is_empty() || wrapped_dek.len() > MAX_WRAPPED_DEK_LEN {
+            return Err(EnvelopeError::Malformed("invalid wrapped DEK length"));
         }
-        Ok(Self {
+        let field = Self {
             kek_id: next_kek,
             wrapped_dek,
             ciphertext: self.ciphertext.clone(),
-        })
+        };
+        if field.encoded_len() > MAX_FIELD_LEN {
+            return Err(EnvelopeError::Malformed("encrypted field exceeds limit"));
+        }
+        Ok(field)
     }
 
     /// The KEK ID that wraps this field's DEK.
@@ -706,12 +746,29 @@ mod tests {
         provider.set_limit_for_test(&kek1, 2);
         let row = ctx(1, "r1");
 
+        // Oversized plaintext fails before consuming a KEK seal.
+        let huge = vec![0u8; MAX_FIELD_LEN];
+        assert!(matches!(
+            EncryptedField::seal(&row, &huge, &provider),
+            Err(EnvelopeError::Malformed(_))
+        ));
+
         assert!(EncryptedField::seal(&row, b"a", &provider).is_ok());
         assert!(EncryptedField::seal(&row, b"b", &provider).is_ok());
         assert_eq!(
             EncryptedField::seal(&row, b"c", &provider).unwrap_err(),
             EnvelopeError::SealLimitReached("kek-limited".to_owned())
         );
+    }
+
+    #[test]
+    fn rotate_rejects_reused_key_material() {
+        let key = [0x42u8; 32];
+        let mut provider = SoftwareKekProvider::new(KekId::new("kek-a").unwrap(), &key).unwrap();
+        assert!(matches!(
+            provider.rotate(KekId::new("kek-b").unwrap(), &key),
+            Err(EnvelopeError::Backend(_))
+        ));
     }
 
     #[test]
