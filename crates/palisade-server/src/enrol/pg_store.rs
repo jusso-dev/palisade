@@ -1,0 +1,715 @@
+//! Postgres-backed enrolment, device certificate and published policy store
+//! (migration `0010_enrolment.sql`, #223, #127).
+//!
+//! Every tenant-owned query runs inside [`Database::tenant_tx`] so Postgres
+//! enforces row-level security on `palisade.registration_code`,
+//! `palisade.device`, `palisade.device_certificate`, and
+//! `palisade.published_policy`.
+
+#![forbid(unsafe_code)]
+
+use std::net::IpAddr;
+use std::str::FromStr;
+use std::sync::Arc;
+
+use palisade_proto::comms::KeyProtection;
+use palisade_proto::events::{HostId, Sha256Hex, TenantId, Timestamp, Uuid7};
+use sqlx::FromRow;
+use sqlx::types::Uuid;
+
+use super::store::{CodeRecord, CodeRefusal, DeviceRecord, IpNet, Published};
+use crate::db::{Database, DbError, TenantScope};
+
+/// A certificate lifecycle entry from `palisade.device_certificate`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeviceCertificateRecord {
+    /// Device ID.
+    pub device: HostId,
+    /// Certificate serial number bytes.
+    pub serial: Vec<u8>,
+    /// SHA-256 of the certified key's SPKI.
+    pub key_sha256: Sha256Hex,
+    /// How the certified key is protected.
+    pub key_protection: KeyProtection,
+    /// When the certificate was issued.
+    pub issued_at: Timestamp,
+    /// When a newer certificate superseded this one, if any.
+    pub superseded_at: Option<Timestamp>,
+    /// When this certificate was revoked, if any.
+    pub revoked_at: Option<Timestamp>,
+}
+
+/// Postgres-backed enrolment and device certificate store.
+#[derive(Clone, Debug)]
+pub struct PgEnrolStore {
+    db: Database,
+}
+
+fn uuid(u: Uuid7) -> Uuid {
+    Uuid::from_bytes(*u.as_bytes())
+}
+
+fn uuid7(u: Uuid, field: &str) -> Result<Uuid7, DbError> {
+    Uuid7::from_bytes(*u.as_bytes()).ok_or_else(|| DbError(format!("invalid {field} UUIDv7")))
+}
+
+fn scope(tenant: TenantId) -> TenantScope {
+    TenantScope::one(uuid(tenant.0))
+}
+
+fn ts(micros: i64, field: &str) -> Result<Timestamp, DbError> {
+    Timestamp::from_unix_micros(micros)
+        .ok_or_else(|| DbError(format!("out-of-range {field} timestamp")))
+}
+
+fn sha256(bytes: &[u8], field: &str) -> Result<Sha256Hex, DbError> {
+    let arr: [u8; 32] = bytes
+        .try_into()
+        .map_err(|_| DbError(format!("invalid {field} digest length")))?;
+    Ok(Sha256Hex::from_bytes(arr))
+}
+
+fn protection_str(p: KeyProtection) -> &'static str {
+    match p {
+        KeyProtection::Hardware => "hardware",
+        KeyProtection::Software => "software",
+    }
+}
+
+fn parse_protection(s: &str) -> Result<KeyProtection, DbError> {
+    match s {
+        "hardware" => Ok(KeyProtection::Hardware),
+        "software" => Ok(KeyProtection::Software),
+        other => Err(DbError(format!("unknown key_protection `{other}`"))),
+    }
+}
+
+#[derive(FromRow)]
+struct CodeRow {
+    group_id: Uuid,
+    expires_at_micros: Option<i64>,
+    max_uses: Option<i32>,
+    uses: i32,
+    revoked: bool,
+    allowed_sources: Vec<String>,
+    require_hardware_key: bool,
+}
+
+#[derive(FromRow)]
+struct DeviceRow {
+    tenant_id: Uuid,
+    id: Uuid,
+    group_id: Uuid,
+    key_sha256: Vec<u8>,
+    cert_serial: Vec<u8>,
+    key_protection: String,
+    hostname: String,
+    enrolled_at_micros: i64,
+    last_seen_micros: Option<i64>,
+    revoked: bool,
+}
+
+impl DeviceRow {
+    fn into_record(self) -> Result<DeviceRecord, DbError> {
+        Ok(DeviceRecord {
+            device: HostId(uuid7(self.id, "device.id")?),
+            tenant: TenantId(uuid7(self.tenant_id, "device.tenant_id")?),
+            group: uuid7(self.group_id, "device.group_id")?,
+            key_sha256: sha256(&self.key_sha256, "device.key_sha256")?,
+            serial: self.cert_serial,
+            key_protection: parse_protection(&self.key_protection)?,
+            hostname: self.hostname,
+            enrolled_at: ts(self.enrolled_at_micros, "device.enrolled_at")?,
+            last_seen: self
+                .last_seen_micros
+                .map(|m| ts(m, "device.last_seen"))
+                .transpose()?,
+            revoked: self.revoked,
+        })
+    }
+}
+
+#[derive(FromRow)]
+struct CertRow {
+    device_id: Uuid,
+    serial: Vec<u8>,
+    key_sha256: Vec<u8>,
+    key_protection: String,
+    issued_at_micros: i64,
+    superseded_at_micros: Option<i64>,
+    revoked_at_micros: Option<i64>,
+}
+
+#[derive(FromRow)]
+struct PublishedRow {
+    version: i64,
+    bundle_hash: Vec<u8>,
+    envelope: Vec<u8>,
+}
+
+impl PgEnrolStore {
+    /// Creates a store backed by `db` (runtime role).
+    #[must_use]
+    pub fn new(db: Database) -> Self {
+        Self { db }
+    }
+
+    /// Inserts or replaces a registration code inside `record.tenant`.
+    ///
+    /// # Errors
+    ///
+    /// [`DbError`] on database or constraint failure.
+    pub async fn add_code(&self, hash: Sha256Hex, record: &CodeRecord) -> Result<(), DbError> {
+        let max_uses = record
+            .max_uses
+            .map(|m| i32::try_from(m).map_err(|_| DbError("max_uses overflows i32".to_owned())))
+            .transpose()?;
+        let uses =
+            i32::try_from(record.uses).map_err(|_| DbError("uses overflows i32".to_owned()))?;
+        let sources: Vec<String> = record
+            .allowed_sources
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        let mut tx = self.db.tenant_tx(&scope(record.tenant)).await?;
+        sqlx::query(
+            "INSERT INTO palisade.registration_code
+                (tenant_id, code_hash, group_id, expires_at, max_uses, uses,
+                 revoked, allowed_sources, require_hardware_key)
+             VALUES ($1, $2, $3,
+                 CASE WHEN $4::bigint IS NULL THEN NULL
+                      ELSE 'epoch'::timestamptz + $4 * interval '1 microsecond' END,
+                 $5, $6, $7, $8, $9)
+             ON CONFLICT (tenant_id, code_hash)
+             DO UPDATE SET
+                 group_id = EXCLUDED.group_id,
+                 expires_at = EXCLUDED.expires_at,
+                 max_uses = EXCLUDED.max_uses,
+                 uses = EXCLUDED.uses,
+                 revoked = EXCLUDED.revoked,
+                 allowed_sources = EXCLUDED.allowed_sources,
+                 require_hardware_key = EXCLUDED.require_hardware_key,
+                 updated_at = now()",
+        )
+        .bind(uuid(record.tenant.0))
+        .bind(hash.as_bytes().to_vec())
+        .bind(uuid(record.group))
+        .bind(record.expires_at.map(Timestamp::unix_micros))
+        .bind(max_uses)
+        .bind(uses)
+        .bind(record.revoked)
+        .bind(&sources)
+        .bind(record.require_hardware_key)
+        .execute(tx.conn())
+        .await?;
+        tx.commit().await
+    }
+
+    /// Revokes a registration code within `tenant`. Returns `true` if a row
+    /// was updated.
+    ///
+    /// # Errors
+    ///
+    /// [`DbError`] on database failure.
+    pub async fn revoke_code(&self, tenant: TenantId, hash: &Sha256Hex) -> Result<bool, DbError> {
+        let mut tx = self.db.tenant_tx(&scope(tenant)).await?;
+        let res = sqlx::query(
+            "UPDATE palisade.registration_code
+             SET revoked = true, updated_at = now()
+             WHERE tenant_id = $1 AND code_hash = $2",
+        )
+        .bind(uuid(tenant.0))
+        .bind(hash.as_bytes().to_vec())
+        .execute(tx.conn())
+        .await?;
+        tx.commit().await?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    /// Atomically checks and consumes one use of `hash` inside `tenant` using
+    /// `SELECT ... FOR UPDATE`.
+    ///
+    /// # Errors
+    ///
+    /// `Err(Ok(refusal))` when the code was refused (no use taken), or
+    /// `Err(Err(db_err))` on database failure.
+    pub async fn consume_code(
+        &self,
+        tenant: TenantId,
+        hash: &Sha256Hex,
+        source: IpAddr,
+        protection: KeyProtection,
+        now: Timestamp,
+    ) -> Result<CodeRecord, Result<CodeRefusal, DbError>> {
+        let mut tx = self.db.tenant_tx(&scope(tenant)).await.map_err(Err)?;
+        let row: Option<CodeRow> = sqlx::query_as(
+            "SELECT group_id,
+                    (EXTRACT(EPOCH FROM expires_at) * 1000000)::bigint AS expires_at_micros,
+                    max_uses, uses, revoked, allowed_sources, require_hardware_key
+             FROM palisade.registration_code
+             WHERE tenant_id = $1 AND code_hash = $2
+             FOR UPDATE",
+        )
+        .bind(uuid(tenant.0))
+        .bind(hash.as_bytes().to_vec())
+        .fetch_optional(tx.conn())
+        .await
+        .map_err(|e| Err(DbError::from(e)))?;
+
+        let Some(row) = row else {
+            return Err(Ok(CodeRefusal::Rejected));
+        };
+        let expires_at = row
+            .expires_at_micros
+            .map(|m| ts(m, "registration_code.expires_at"))
+            .transpose()
+            .map_err(Err)?;
+        let max_uses = row
+            .max_uses
+            .map(|m| u32::try_from(m).map_err(|_| DbError("negative max_uses".to_owned())))
+            .transpose()
+            .map_err(Err)?;
+        let uses = u32::try_from(row.uses).map_err(|_| Err(DbError("negative uses".to_owned())))?;
+        let allowed_sources = row
+            .allowed_sources
+            .iter()
+            .map(|s| IpNet::from_str(s).map_err(DbError))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(Err)?;
+
+        if row.revoked
+            || expires_at.is_some_and(|e| now >= e)
+            || max_uses.is_some_and(|m| uses >= m)
+        {
+            return Err(Ok(CodeRefusal::Rejected));
+        }
+        if !allowed_sources.is_empty() && !allowed_sources.iter().any(|n| n.contains(source)) {
+            return Err(Ok(CodeRefusal::Source));
+        }
+        if row.require_hardware_key && protection != KeyProtection::Hardware {
+            return Err(Ok(CodeRefusal::HardwareKey));
+        }
+        let next_uses = uses.saturating_add(1);
+        let next_uses_i32 =
+            i32::try_from(next_uses).map_err(|_| Err(DbError("uses overflows i32".to_owned())))?;
+        sqlx::query(
+            "UPDATE palisade.registration_code
+             SET uses = $3, updated_at = now()
+             WHERE tenant_id = $1 AND code_hash = $2",
+        )
+        .bind(uuid(tenant.0))
+        .bind(hash.as_bytes().to_vec())
+        .bind(next_uses_i32)
+        .execute(tx.conn())
+        .await
+        .map_err(|e| Err(DbError::from(e)))?;
+
+        let group = uuid7(row.group_id, "registration_code.group_id").map_err(Err)?;
+        tx.commit().await.map_err(Err)?;
+        Ok(CodeRecord {
+            tenant,
+            group,
+            expires_at,
+            max_uses,
+            uses: next_uses,
+            revoked: false,
+            allowed_sources,
+            require_hardware_key: row.require_hardware_key,
+        })
+    }
+
+    /// Records a replay-protection nonce until `expires`, pruning expired
+    /// entries first. Returns `false` if the nonce is still active (replay).
+    ///
+    /// # Errors
+    ///
+    /// [`DbError`] on database failure.
+    pub async fn remember_nonce(
+        &self,
+        nonce: &[u8],
+        now: Timestamp,
+        expires: Timestamp,
+    ) -> Result<bool, DbError> {
+        let mut tx = self.db.pool().begin().await?;
+        sqlx::query(
+            "DELETE FROM palisade.enrol_nonce
+             WHERE expires_at <= 'epoch'::timestamptz + $1 * interval '1 microsecond'",
+        )
+        .bind(now.unix_micros())
+        .execute(&mut *tx)
+        .await?;
+        let res = sqlx::query(
+            "INSERT INTO palisade.enrol_nonce (nonce, expires_at)
+             VALUES ($1, 'epoch'::timestamptz + $2 * interval '1 microsecond')
+             ON CONFLICT (nonce) DO NOTHING",
+        )
+        .bind(nonce)
+        .bind(expires.unix_micros())
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(res.rows_affected() == 1)
+    }
+
+    /// Stores a newly enrolled device and its initial certificate record in
+    /// one tenant-scoped transaction.
+    ///
+    /// # Errors
+    ///
+    /// [`DbError`] on database or constraint failure.
+    pub async fn add_device(&self, device: &DeviceRecord) -> Result<(), DbError> {
+        let mut tx = self.db.tenant_tx(&scope(device.tenant)).await?;
+        let t = uuid(device.tenant.0);
+        let d = uuid(device.device.0);
+        let g = uuid(device.group);
+        let prot = protection_str(device.key_protection);
+        sqlx::query(
+            "INSERT INTO palisade.device
+                (tenant_id, id, group_id, key_sha256, cert_serial, key_protection,
+                 hostname, enrolled_at, last_seen, revoked)
+             VALUES ($1, $2, $3, $4, $5, $6, $7,
+                 'epoch'::timestamptz + $8 * interval '1 microsecond',
+                 CASE WHEN $9::bigint IS NULL THEN NULL
+                      ELSE 'epoch'::timestamptz + $9 * interval '1 microsecond' END,
+                 $10)",
+        )
+        .bind(t)
+        .bind(d)
+        .bind(g)
+        .bind(device.key_sha256.as_bytes().to_vec())
+        .bind(&device.serial)
+        .bind(prot)
+        .bind(&device.hostname)
+        .bind(device.enrolled_at.unix_micros())
+        .bind(device.last_seen.map(Timestamp::unix_micros))
+        .bind(device.revoked)
+        .execute(tx.conn())
+        .await?;
+
+        sqlx::query(
+            "INSERT INTO palisade.device_certificate
+                (tenant_id, device_id, serial, key_sha256, key_protection, issued_at)
+             VALUES ($1, $2, $3, $4, $5,
+                 'epoch'::timestamptz + $6 * interval '1 microsecond')",
+        )
+        .bind(t)
+        .bind(d)
+        .bind(&device.serial)
+        .bind(device.key_sha256.as_bytes().to_vec())
+        .bind(prot)
+        .bind(device.enrolled_at.unix_micros())
+        .execute(tx.conn())
+        .await?;
+        tx.commit().await
+    }
+
+    /// Loads one device inside `tenant`.
+    ///
+    /// # Errors
+    ///
+    /// [`DbError`] on database failure.
+    pub async fn device(
+        &self,
+        tenant: TenantId,
+        device: HostId,
+    ) -> Result<Option<DeviceRecord>, DbError> {
+        let mut tx = self.db.tenant_tx(&scope(tenant)).await?;
+        let row: Option<DeviceRow> = sqlx::query_as(
+            "SELECT tenant_id, id, group_id, key_sha256, cert_serial, key_protection,
+                    hostname,
+                    (EXTRACT(EPOCH FROM enrolled_at) * 1000000)::bigint AS enrolled_at_micros,
+                    (EXTRACT(EPOCH FROM last_seen) * 1000000)::bigint AS last_seen_micros,
+                    revoked
+             FROM palisade.device
+             WHERE tenant_id = $1 AND id = $2",
+        )
+        .bind(uuid(tenant.0))
+        .bind(uuid(device.0))
+        .fetch_optional(tx.conn())
+        .await?;
+        tx.commit().await?;
+        row.map(DeviceRow::into_record).transpose()
+    }
+
+    /// Looks up an active (non-revoked) device by its current certificate
+    /// serial and SPKI SHA-256 within `tenant`.
+    ///
+    /// # Errors
+    ///
+    /// [`DbError`] on database failure.
+    pub async fn device_by_certificate(
+        &self,
+        tenant: TenantId,
+        serial: &[u8],
+        key_sha256: &Sha256Hex,
+    ) -> Result<Option<DeviceRecord>, DbError> {
+        let mut tx = self.db.tenant_tx(&scope(tenant)).await?;
+        let row: Option<DeviceRow> = sqlx::query_as(
+            "SELECT tenant_id, id, group_id, key_sha256, cert_serial, key_protection,
+                    hostname,
+                    (EXTRACT(EPOCH FROM enrolled_at) * 1000000)::bigint AS enrolled_at_micros,
+                    (EXTRACT(EPOCH FROM last_seen) * 1000000)::bigint AS last_seen_micros,
+                    revoked
+             FROM palisade.device
+             WHERE tenant_id = $1 AND cert_serial = $2 AND key_sha256 = $3 AND NOT revoked",
+        )
+        .bind(uuid(tenant.0))
+        .bind(serial)
+        .bind(key_sha256.as_bytes().to_vec())
+        .fetch_optional(tx.conn())
+        .await?;
+        tx.commit().await?;
+        row.map(DeviceRow::into_record).transpose()
+    }
+
+    /// Atomically rotates an unrevoked device's active certificate, marking
+    /// the previous certificate as superseded and inserting the new
+    /// `device_certificate` row. Returns `false` if the device is unknown or
+    /// revoked.
+    ///
+    /// # Errors
+    ///
+    /// [`DbError`] on database failure.
+    pub async fn rotate_certificate(
+        &self,
+        tenant: TenantId,
+        device: HostId,
+        new_key_sha256: Sha256Hex,
+        new_serial: &[u8],
+        key_protection: KeyProtection,
+        now: Timestamp,
+    ) -> Result<bool, DbError> {
+        let mut tx = self.db.tenant_tx(&scope(tenant)).await?;
+        let t = uuid(tenant.0);
+        let d = uuid(device.0);
+        let prot = protection_str(key_protection);
+        let res = sqlx::query(
+            "UPDATE palisade.device
+             SET key_sha256 = $3, cert_serial = $4, key_protection = $5
+             WHERE tenant_id = $1 AND id = $2 AND NOT revoked",
+        )
+        .bind(t)
+        .bind(d)
+        .bind(new_key_sha256.as_bytes().to_vec())
+        .bind(new_serial)
+        .bind(prot)
+        .execute(tx.conn())
+        .await?;
+        if res.rows_affected() == 0 {
+            tx.rollback().await?;
+            return Ok(false);
+        }
+        sqlx::query(
+            "UPDATE palisade.device_certificate
+             SET superseded_at = 'epoch'::timestamptz + $3 * interval '1 microsecond'
+             WHERE tenant_id = $1 AND device_id = $2
+               AND superseded_at IS NULL AND revoked_at IS NULL",
+        )
+        .bind(t)
+        .bind(d)
+        .bind(now.unix_micros())
+        .execute(tx.conn())
+        .await?;
+        sqlx::query(
+            "INSERT INTO palisade.device_certificate
+                (tenant_id, device_id, serial, key_sha256, key_protection, issued_at)
+             VALUES ($1, $2, $3, $4, $5,
+                 'epoch'::timestamptz + $6 * interval '1 microsecond')",
+        )
+        .bind(t)
+        .bind(d)
+        .bind(new_serial)
+        .bind(new_key_sha256.as_bytes().to_vec())
+        .bind(prot)
+        .bind(now.unix_micros())
+        .execute(tx.conn())
+        .await?;
+        tx.commit().await?;
+        Ok(true)
+    }
+
+    /// Updates `last_seen` for `device`.
+    ///
+    /// # Errors
+    ///
+    /// [`DbError`] on database failure.
+    pub async fn touch(
+        &self,
+        tenant: TenantId,
+        device: HostId,
+        now: Timestamp,
+    ) -> Result<bool, DbError> {
+        let mut tx = self.db.tenant_tx(&scope(tenant)).await?;
+        let res = sqlx::query(
+            "UPDATE palisade.device
+             SET last_seen = 'epoch'::timestamptz + $3 * interval '1 microsecond'
+             WHERE tenant_id = $1 AND id = $2",
+        )
+        .bind(uuid(tenant.0))
+        .bind(uuid(device.0))
+        .bind(now.unix_micros())
+        .execute(tx.conn())
+        .await?;
+        tx.commit().await?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    /// Revokes `device` and stamps `revoked_at` on its active certificate row.
+    ///
+    /// # Errors
+    ///
+    /// [`DbError`] on database failure.
+    pub async fn revoke_device(
+        &self,
+        tenant: TenantId,
+        device: HostId,
+        now: Timestamp,
+    ) -> Result<bool, DbError> {
+        let mut tx = self.db.tenant_tx(&scope(tenant)).await?;
+        let t = uuid(tenant.0);
+        let d = uuid(device.0);
+        let res = sqlx::query(
+            "UPDATE palisade.device
+             SET revoked = true
+             WHERE tenant_id = $1 AND id = $2",
+        )
+        .bind(t)
+        .bind(d)
+        .execute(tx.conn())
+        .await?;
+        if res.rows_affected() == 0 {
+            tx.rollback().await?;
+            return Ok(false);
+        }
+        sqlx::query(
+            "UPDATE palisade.device_certificate
+             SET revoked_at = 'epoch'::timestamptz + $3 * interval '1 microsecond'
+             WHERE tenant_id = $1 AND device_id = $2
+               AND superseded_at IS NULL AND revoked_at IS NULL",
+        )
+        .bind(t)
+        .bind(d)
+        .bind(now.unix_micros())
+        .execute(tx.conn())
+        .await?;
+        tx.commit().await?;
+        Ok(true)
+    }
+
+    /// Lists certificate history for `device` in issue order.
+    ///
+    /// # Errors
+    ///
+    /// [`DbError`] on database failure.
+    pub async fn certificates(
+        &self,
+        tenant: TenantId,
+        device: HostId,
+    ) -> Result<Vec<DeviceCertificateRecord>, DbError> {
+        let mut tx = self.db.tenant_tx(&scope(tenant)).await?;
+        let rows: Vec<CertRow> = sqlx::query_as(
+            "SELECT device_id, serial, key_sha256, key_protection,
+                    (EXTRACT(EPOCH FROM issued_at) * 1000000)::bigint AS issued_at_micros,
+                    (EXTRACT(EPOCH FROM superseded_at) * 1000000)::bigint AS superseded_at_micros,
+                    (EXTRACT(EPOCH FROM revoked_at) * 1000000)::bigint AS revoked_at_micros
+             FROM palisade.device_certificate
+             WHERE tenant_id = $1 AND device_id = $2
+             ORDER BY issued_at ASC, serial ASC",
+        )
+        .bind(uuid(tenant.0))
+        .bind(uuid(device.0))
+        .fetch_all(tx.conn())
+        .await?;
+        tx.commit().await?;
+        rows.into_iter()
+            .map(|r| {
+                Ok(DeviceCertificateRecord {
+                    device: HostId(uuid7(r.device_id, "device_certificate.device_id")?),
+                    serial: r.serial,
+                    key_sha256: sha256(&r.key_sha256, "device_certificate.key_sha256")?,
+                    key_protection: parse_protection(&r.key_protection)?,
+                    issued_at: ts(r.issued_at_micros, "device_certificate.issued_at")?,
+                    superseded_at: r
+                        .superseded_at_micros
+                        .map(|m| ts(m, "device_certificate.superseded_at"))
+                        .transpose()?,
+                    revoked_at: r
+                        .revoked_at_micros
+                        .map(|m| ts(m, "device_certificate.revoked_at"))
+                        .transpose()?,
+                })
+            })
+            .collect()
+    }
+
+    /// Publishes (upserts) a signed policy bundle envelope for `(tenant, group)`.
+    ///
+    /// # Errors
+    ///
+    /// [`DbError`] on database failure.
+    pub async fn publish(
+        &self,
+        tenant: TenantId,
+        group: Uuid7,
+        published: &Published,
+        now: Timestamp,
+    ) -> Result<(), DbError> {
+        let version = i64::try_from(published.version)
+            .map_err(|_| DbError("policy version overflows i64".to_owned()))?;
+        let mut tx = self.db.tenant_tx(&scope(tenant)).await?;
+        sqlx::query(
+            "INSERT INTO palisade.published_policy
+                (tenant_id, group_id, version, bundle_hash, envelope, published_at)
+             VALUES ($1, $2, $3, $4, $5,
+                 'epoch'::timestamptz + $6 * interval '1 microsecond')
+             ON CONFLICT (tenant_id, group_id)
+             DO UPDATE SET
+                 version = EXCLUDED.version,
+                 bundle_hash = EXCLUDED.bundle_hash,
+                 envelope = EXCLUDED.envelope,
+                 published_at = EXCLUDED.published_at",
+        )
+        .bind(uuid(tenant.0))
+        .bind(uuid(group))
+        .bind(version)
+        .bind(published.bundle_hash.as_bytes().to_vec())
+        .bind(published.envelope.as_ref())
+        .bind(now.unix_micros())
+        .execute(tx.conn())
+        .await?;
+        tx.commit().await
+    }
+
+    /// Reads the published policy bundle envelope for `(tenant, group)`.
+    ///
+    /// # Errors
+    ///
+    /// [`DbError`] on database failure.
+    pub async fn published(
+        &self,
+        tenant: TenantId,
+        group: Uuid7,
+    ) -> Result<Option<Published>, DbError> {
+        let mut tx = self.db.tenant_tx(&scope(tenant)).await?;
+        let row: Option<PublishedRow> = sqlx::query_as(
+            "SELECT version, bundle_hash, envelope
+             FROM palisade.published_policy
+             WHERE tenant_id = $1 AND group_id = $2",
+        )
+        .bind(uuid(tenant.0))
+        .bind(uuid(group))
+        .fetch_optional(tx.conn())
+        .await?;
+        tx.commit().await?;
+        row.map(|r| {
+            let version = u64::try_from(r.version)
+                .map_err(|_| DbError("negative published policy version".to_owned()))?;
+            Ok(Published {
+                version,
+                bundle_hash: sha256(&r.bundle_hash, "published_policy.bundle_hash")?,
+                envelope: Arc::from(r.envelope),
+            })
+        })
+        .transpose()
+    }
+}

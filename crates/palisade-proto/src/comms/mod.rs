@@ -89,6 +89,8 @@ use crate::events::{
 
 /// The enrolment endpoint (POST, TLS without a client certificate).
 pub const PATH_ENROL: &str = "/v1/enrol";
+/// The certificate renewal endpoint (POST, mTLS) (#223, #224).
+pub const PATH_RENEW: &str = "/v1/renew";
 /// The check-in endpoint (POST, mTLS).
 pub const PATH_CHECKIN: &str = "/v1/checkin";
 /// The policy endpoint (GET, mTLS): the device's current signed bundle
@@ -97,6 +99,9 @@ pub const PATH_POLICY: &str = "/v1/policy";
 /// The trust-set endpoint (GET, mTLS): the current signed trust set, as
 /// `application/octet-stream`.
 pub const PATH_TRUST: &str = "/v1/trust";
+
+/// Most unlock-token revocation nonces carried in one check-in exchange (#222).
+pub const MAX_UNLOCK_REVOCATIONS: usize = 64;
 
 /// The longest an enrolment payload may have been created before the server
 /// receives it, in seconds. Also how far in the future it may be dated.
@@ -334,6 +339,96 @@ pub struct EnrolResponse {
     /// Where to check in, if not the URL enrolment used.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checkin_url: Option<Text<2048>>,
+    /// Per-device 256-bit offline daily-code secret (#222 Mechanism C), when
+    /// provisioned by the server at enrolment. The agent seals it in protected
+    /// storage and never logs it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daily_code_secret: Option<Base64<32>>,
+}
+
+/// The signed part of a certificate renewal request (`POST /v1/renew`,
+/// #223, #224). Travels as the exact JSON bytes signed by the new device key
+/// ([`RenewRequest::payload`]).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RenewPayload {
+    /// The new device key's DER `SubjectPublicKeyInfo`.
+    pub public_key: Base64<{ crate::pki::key::MAX_SPKI_LEN }>,
+    /// How the new key is protected.
+    pub key_protection: KeyProtection,
+    /// A fresh random value so each renewal request is single-use.
+    pub nonce: Base64<32>,
+    /// When the device made this request, by its own clock.
+    pub created_at: Timestamp,
+}
+
+/// `POST /v1/renew`: device certificate renewal over mTLS (#223, #224).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RenewRequest {
+    /// The JSON of a [`RenewPayload`], exactly as signed.
+    pub payload: Base64<4096>,
+    /// The new device key's proof of possession: its `r ‖ s` ECDSA P-384
+    /// signature over `palisade-renew-v1\0` followed by `payload`.
+    pub signature: Base64<96>,
+}
+
+impl RenewRequest {
+    /// Builds a renewal request: encodes `payload` as JSON and signs those
+    /// bytes with `key`.
+    ///
+    /// # Errors
+    ///
+    /// [`WireError::TooLarge`] if the payload exceeds 4 KiB,
+    /// [`WireError::Encode`] if JSON serialisation fails, and
+    /// [`WireError::Sign`] if signing fails.
+    pub fn sign(
+        payload: &RenewPayload,
+        key: &crate::pki::leaf_key::LeafKey,
+    ) -> Result<Self, WireError> {
+        let bytes = serde_json::to_vec(payload).map_err(|_| WireError::Encode)?;
+        let signature = key.sign_renewal(&bytes).map_err(WireError::Sign)?;
+        Ok(Self {
+            payload: Base64::new(bytes)?,
+            signature: Base64::new(signature)?,
+        })
+    }
+
+    /// Checks the proof of possession over the received payload bytes, then
+    /// returns the parsed payload and new public key.
+    ///
+    /// # Errors
+    ///
+    /// [`WireError::Malformed`] if the payload is not a [`RenewPayload`] or
+    /// its key is not an accepted P-384 key, and [`WireError::BadProof`] if
+    /// the signature does not verify.
+    pub fn open(&self) -> Result<(RenewPayload, crate::pki::PublicKey), WireError> {
+        let payload: RenewPayload =
+            serde_json::from_slice(self.payload.as_bytes()).map_err(|_| WireError::Malformed)?;
+        let key = crate::pki::PublicKey::from_spki_der(payload.public_key.as_bytes())
+            .map_err(|_| WireError::Malformed)?;
+        if key.key_type() != crate::pki::KeyType::P384 {
+            return Err(WireError::Malformed);
+        }
+        crate::pki::leaf_key::verify_renewal(
+            &key,
+            self.payload.as_bytes(),
+            self.signature.as_bytes(),
+        )
+        .map_err(|_| WireError::BadProof)?;
+        Ok((payload, key))
+    }
+}
+
+/// The reply to a successful certificate renewal (`POST /v1/renew`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RenewResponse {
+    /// The freshly issued device certificate first, then the issuing CA, DER.
+    pub chain: BoundedVec<Base64<MAX_CERT_DER>, MAX_CHAIN>,
+    /// Optional refreshed signed trust set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trust_set: Option<Base64<{ crate::pki::trust_set::MAX_ENVELOPE_LEN }>>,
 }
 
 /// A health summary sent with each check-in (#67 refines it).
@@ -388,6 +483,11 @@ pub struct CheckIn {
     /// check-in without it reads as before.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<health::HealthDetail>,
+    /// 16-byte unlock token nonces whose revocation this device has recorded
+    /// in its protected tamper state and is confirming back to the server
+    /// (#222). Left out when empty.
+    #[serde(default, skip_serializing_if = "BoundedVec::is_empty")]
+    pub confirmed_unlock_revocations: BoundedVec<Base64<16>, MAX_UNLOCK_REVOCATIONS>,
 }
 
 /// The enforcement mode a device reports at check-in (#69), so device
@@ -435,6 +535,10 @@ pub struct CheckInResponse {
     /// agent that predates commands still reads every reply without one.
     #[serde(default, skip_serializing_if = "BoundedVec::is_empty")]
     pub commands: BoundedVec<repo::Command, { repo::MAX_COMMANDS }>,
+    /// 16-byte unlock token nonces revoked on the server awaiting check-in
+    /// confirmation by this device (#222). Left out when empty.
+    #[serde(default, skip_serializing_if = "BoundedVec::is_empty")]
+    pub revoked_unlock_nonces: BoundedVec<Base64<16>, MAX_UNLOCK_REVOCATIONS>,
 }
 
 impl CheckInResponse {

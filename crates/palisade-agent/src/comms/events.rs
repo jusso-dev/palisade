@@ -12,11 +12,13 @@
 
 #![forbid(unsafe_code)]
 
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use palisade_proto::comms::ingest::{self, EventAck};
 
 use super::transport::{Client, TransportError};
+use crate::pipeline::upload::{Ack, Batch, UploadError as PipelineUploadError, Uploader};
 
 /// The server's answer to one batch, in the pipeline's terms.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -72,6 +74,75 @@ impl std::fmt::Display for UploadError {
 }
 
 impl std::error::Error for UploadError {}
+
+/// Swappable [`Uploader`] bridge between [`crate::pipeline::subsystem::EventPipeline`]
+/// (which runs on a dedicated OS thread) and [`super::subsystem::CommsSubsystem`]
+/// (which attaches the mTLS [`Client`] once enrolled, #62, #63).
+///
+/// Before enrolment completes, [`Uploader::upload`] returns
+/// [`PipelineUploadError::Offline`] so events remain safely spooled on disk.
+/// Once attached, batches are sent over `POST /v1/events` via [`EventUploader`]
+/// using the attached tokio runtime handle.
+#[derive(Debug, Clone, Default)]
+pub struct LiveEventUploader {
+    inner: Arc<RwLock<Option<(EventUploader, tokio::runtime::Handle)>>>,
+}
+
+impl LiveEventUploader {
+    /// Creates an initially offline uploader handle.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Attaches an authenticated mTLS [`Client`] and tokio runtime handle.
+    pub fn attach(&self, client: Client, handle: tokio::runtime::Handle) {
+        let mut guard = self
+            .inner
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = Some((EventUploader::new(client), handle));
+    }
+
+    /// Detaches the client (returning to offline mode, e.g. on device rejection).
+    pub fn detach(&self) {
+        let mut guard = self
+            .inner
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = None;
+    }
+
+    /// Whether an authenticated client is currently attached.
+    #[must_use]
+    pub fn is_attached(&self) -> bool {
+        self.inner
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some()
+    }
+}
+
+impl Uploader for LiveEventUploader {
+    fn upload(&self, batch: &Batch) -> Result<Ack, PipelineUploadError> {
+        let target = self
+            .inner
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let Some((uploader, handle)) = target else {
+            return Err(PipelineUploadError::Offline);
+        };
+        let payloads: Vec<&[u8]> = batch.events.iter().map(|r| r.payload.as_slice()).collect();
+        match handle.block_on(uploader.send(&payloads)) {
+            Ok(Delivered::UpTo { seq, .. }) => Ok(Ack::UpTo(seq)),
+            Ok(Delivered::Nothing) => Ok(Ack::Nothing),
+            Ok(Delivered::Throttle { retry_after }) => Ok(Ack::Throttle { retry_after }),
+            Err(UploadError::Transport(e)) => Err(PipelineUploadError::Transport(e.to_string())),
+            Err(e) => Err(PipelineUploadError::Transport(e.to_string())),
+        }
+    }
+}
 
 /// Sends event batches over an mTLS [`Client`] to the check-in endpoint.
 #[derive(Debug, Clone)]

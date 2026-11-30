@@ -33,6 +33,7 @@ pub mod dev;
 pub mod events;
 pub mod inventory;
 pub mod limit;
+pub mod pg_store;
 pub mod repo;
 pub mod store;
 
@@ -49,7 +50,7 @@ use axum::routing::{get, post};
 use palisade_fileid::authenticode::CertSummary;
 use palisade_proto::comms::{
     self, Base64, CheckIn, CheckInResponse, ENROL_MAX_AGE, EnrolRequest, EnrolResponse, ErrorCode,
-    code,
+    RenewRequest, RenewResponse, code,
 };
 use palisade_proto::events::{BoundedVec, HostId, Sha256Hex, Text, Timestamp, Uuid7};
 use palisade_proto::pki::{Clock, spki_sha256};
@@ -64,6 +65,7 @@ pub use inventory::{
     DeviceInventoryEntry, DeviceInventorySnapshot, DeviceInventoryStore, MemoryDeviceInventory,
     PgDeviceInventory,
 };
+pub use pg_store::{DeviceCertificateRecord, PgEnrolStore};
 pub use repo::{FileRepository, MemoryRepository};
 pub use store::{CodeRecord, CodeRefusal, DeviceRecord, EnrolStore, IpNet, MemoryStore, Published};
 
@@ -109,6 +111,7 @@ pub struct EnrolService {
     by_code: Limiter<Sha256Hex>,
     events: std::sync::OnceLock<Arc<dyn EventStore>>,
     inventory: std::sync::OnceLock<Arc<dyn DeviceInventoryStore>>,
+    unlock: std::sync::OnceLock<Arc<crate::unlock::UnlockService>>,
 }
 
 impl std::fmt::Debug for EnrolService {
@@ -143,6 +146,7 @@ impl EnrolService {
             by_code: Limiter::new(CODE_LIMIT_PER_HOUR, Duration::from_secs(3600)),
             events: std::sync::OnceLock::new(),
             inventory: std::sync::OnceLock::new(),
+            unlock: std::sync::OnceLock::new(),
         })
     }
 
@@ -159,6 +163,13 @@ impl EnrolService {
         self.inventory.set(store).is_ok()
     }
 
+    /// Attaches the break-glass unlock service (#222) so enrolment provisions
+    /// per-device offline daily-code secrets and check-ins deliver and confirm
+    /// unlock-token revocations.
+    pub fn set_unlock(&self, unlock: Arc<crate::unlock::UnlockService>) -> bool {
+        self.unlock.set(unlock).is_ok()
+    }
+
     pub(super) fn inventory_store(&self) -> Option<&Arc<dyn DeviceInventoryStore>> {
         self.inventory.get()
     }
@@ -170,11 +181,12 @@ impl EnrolService {
             .with_state(Arc::clone(self))
     }
 
-    /// The routes for the agent listener: check-in, policy, trust set and
-    /// the file repository (#64).
+    /// The routes for the agent listener: check-in, renewal, policy, trust set
+    /// and the file repository (#64).
     pub fn agent_routes(self: &Arc<Self>) -> Router {
         Router::new()
             .route(comms::PATH_CHECKIN, post(check_in))
+            .route(comms::PATH_RENEW, post(renew))
             .route(comms::PATH_POLICY, get(policy))
             .route(comms::PATH_TRUST, get(trust))
             .route(comms::ingest::PATH_EVENTS, post(ingest_events))
@@ -412,6 +424,23 @@ async fn enrol(
         %source,
         "device enrolled"
     );
+    let daily_code_secret = match svc.unlock.get() {
+        Some(unlock) => match unlock.enroll_device_daily_secret(record.tenant, device, device.0) {
+            Ok(secret) => match Base64::new(secret.as_bytes().to_vec()) {
+                Ok(encoded) => Some(encoded),
+                Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+            },
+            Err(e) => {
+                tracing::error!(
+                    error = %e,
+                    device = %device.0,
+                    "failed to escrow per-device daily-code secret at enrolment"
+                );
+                return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+            }
+        },
+        None => None,
+    };
     let mut chain = vec![cert.der().to_vec()];
     chain.extend(svc.authority.chain());
     let response = (|| {
@@ -433,6 +462,103 @@ async fn enrol(
                 Some(u) => Some(Text::new(u.clone()).ok()?),
                 None => None,
             },
+            daily_code_secret,
+        })
+    })();
+    match response {
+        Some(r) => json_response(&r),
+        None => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
+async fn renew(
+    State(svc): State<Arc<EnrolService>>,
+    cert: Option<Extension<ClientCert>>,
+    body: Bytes,
+) -> Response {
+    let device = match svc.device(cert.as_ref().map(|e| &e.0)) {
+        Ok(d) => d,
+        Err(r) => return r.into_response(),
+    };
+    if body.len() > comms::MAX_ENROL_BODY {
+        return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+    }
+    let Ok(request) = serde_json::from_slice::<RenewRequest>(&body) else {
+        return refuse(StatusCode::BAD_REQUEST, ErrorCode::BadRequest);
+    };
+    let Ok((payload, key)) = request.open() else {
+        tracing::warn!(
+            event = "renew.rejected.proof",
+            device = %device.device.0,
+            "certificate renewal refused: malformed request or bad proof of possession"
+        );
+        return refuse(StatusCode::BAD_REQUEST, ErrorCode::BadRequest);
+    };
+    let now = svc.clock.now();
+    let age = now
+        .unix_micros()
+        .saturating_sub(payload.created_at.unix_micros());
+    if age.abs() > ENROL_MAX_AGE * 1_000_000 {
+        return refuse(StatusCode::BAD_REQUEST, ErrorCode::BadRequest);
+    }
+    let Some(nonce_expiry) = Timestamp::from_unix_micros(
+        now.unix_micros()
+            .saturating_add(2 * ENROL_MAX_AGE * 1_000_000),
+    ) else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    if !svc
+        .store
+        .remember_nonce(payload.nonce.as_bytes(), now, nonce_expiry)
+    {
+        tracing::warn!(
+            event = "renew.rejected.replay",
+            device = %device.device.0,
+            "certificate renewal refused: replayed request"
+        );
+        return refuse(StatusCode::BAD_REQUEST, ErrorCode::BadRequest);
+    }
+    let cert = match svc.authority.issue_device(
+        &key,
+        device.device,
+        device.tenant,
+        now,
+        svc.settings.cert_days,
+    ) {
+        Ok(c) => c,
+        Err(e) => {
+            tracing::error!(error = %e, device = %device.device.0, "device certificate renewal failed");
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
+    };
+    if !svc.store.rotate_certificate(
+        device.device,
+        spki_sha256(key.spki_der()),
+        cert.serial().to_vec(),
+        payload.key_protection,
+        now,
+    ) {
+        return refuse(StatusCode::FORBIDDEN, ErrorCode::DeviceRejected);
+    }
+    tracing::info!(
+        event = "device.cert_renewed",
+        device = %device.device.0,
+        tenant = %device.tenant.0,
+        "device certificate renewed"
+    );
+    let mut chain = vec![cert.der().to_vec()];
+    chain.extend(svc.authority.chain());
+    let response = (|| {
+        Some(RenewResponse {
+            chain: BoundedVec::new(
+                chain
+                    .into_iter()
+                    .map(Base64::new)
+                    .collect::<Result<Vec<_>, _>>()
+                    .ok()?,
+            )
+            .ok()?,
+            trust_set: Some(Base64::new(svc.authority.trust_set().to_vec()).ok()?),
         })
     })();
     match response {
@@ -466,6 +592,25 @@ async fn check_in(
         health = ?report.health,
         "check-in"
     );
+    let revoked_unlock_nonces = if let Some(unlock) = svc.unlock.get() {
+        let confirmed: Vec<[u8; 16]> = report
+            .confirmed_unlock_revocations
+            .iter()
+            .filter_map(|b| <[u8; 16]>::try_from(b.as_bytes()).ok())
+            .collect();
+        if !confirmed.is_empty() {
+            let _ = unlock.confirm_revocations(device.tenant, device.device, &confirmed);
+        }
+        let pending: Vec<Base64<16>> = unlock
+            .pending_revocations(device.tenant, device.device)
+            .into_iter()
+            .take(comms::MAX_UNLOCK_REVOCATIONS)
+            .filter_map(|n| Base64::new(n.to_vec()).ok())
+            .collect();
+        BoundedVec::new(pending).unwrap_or_default()
+    } else {
+        BoundedVec::default()
+    };
     let published = svc.store.published(device.tenant, device.group);
     let commands = svc.repo.take_commands(
         device.tenant,
@@ -484,6 +629,7 @@ async fn check_in(
         next_checkin_s: svc.settings.checkin_interval_s,
         // Taken at most `MAX_COMMANDS`, so this cannot fail.
         commands: BoundedVec::new(commands).unwrap_or_default(),
+        revoked_unlock_nonces,
     })
 }
 

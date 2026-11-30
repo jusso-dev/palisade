@@ -251,7 +251,8 @@ pub fn context(
     let (anchor, set) = anchor_of(identity, now)?;
     let mut pins: Vec<_> = set.server_pins().copied().collect();
     pins.push(spki_sha256(&identity.root_key));
-    let tls = tls::client_config(pins, Some((identity.chain.clone(), identity.key.clone())))
+    let shared_cert = tls::SharedClientIdentity::new(identity.chain.clone(), identity.key.clone());
+    let tls = tls::client_config_with_shared_identity(pins, Some(shared_cert.clone()))
         .map_err(StartError::BadIdentity)?;
     let endpoint = Endpoint::parse(&identity.checkin_url).map_err(StartError::BadIdentity)?;
     let proxy = config
@@ -266,6 +267,7 @@ pub fn context(
         None => Arc::new(ArcSwap::from_pointee(set)),
     };
     let store = Arc::new(store);
+    let renew_store = Arc::clone(&store);
     Ok(CheckInContext {
         client: Client::new(endpoint, tls, proxy),
         anchor,
@@ -288,6 +290,15 @@ pub fn context(
         inventory: None,
         metered: checkin::cellular,
         health: None,
+        device_id: Some(identity.device),
+        current_leaf_der: identity.chain.first().cloned(),
+        client_cert: Some(shared_cert),
+        on_renewed: Some(Box::new(move |chain, pkcs8| {
+            renew_store.update_certificate(chain, pkcs8)
+        })),
+        guard: None,
+        on_server_time: None,
+        pending_revocation_acks: Vec::new(),
     })
 }
 

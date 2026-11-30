@@ -351,6 +351,49 @@ impl Guard {
         Ok(())
     }
 
+    /// Persists server-revoked unlock token nonces into protected tamper state
+    /// so they can never be redeemed offline, and immediately terminates any
+    /// running unlock session opened by one of them (#222). Returns the nonces
+    /// that were persisted or already recorded (so the caller can confirm them
+    /// back to the server).
+    ///
+    /// # Errors
+    ///
+    /// The I/O error writing the protected tamper state.
+    pub fn revoke_nonces(
+        &self,
+        nonces: &[[u8; 16]],
+        retain_until: i64,
+    ) -> std::io::Result<Vec<[u8; 16]>> {
+        if nonces.is_empty() {
+            return Ok(Vec::new());
+        }
+        let applied = self.store.update(|s| {
+            let stored_floor = s.floor;
+            s.prune(stored_floor);
+            let mut applied = Vec::with_capacity(nonces.len());
+            for &nonce in nonces {
+                match s.revoke_nonce(nonce, retain_until) {
+                    Ok(_) => applied.push(nonce),
+                    Err(state::StateError::Full) => break,
+                    Err(_) => break,
+                }
+            }
+            Ok::<_, std::io::Error>(applied)
+        })?;
+        let active_revoked = {
+            let mut running = self.running();
+            match *running {
+                Some(r) if applied.contains(&r.token.nonce) => running.take(),
+                _ => None,
+            }
+        };
+        if let Some(r) = active_revoked {
+            self.end(r, events::EndReason::Revoked)?;
+        }
+        Ok(applied)
+    }
+
     /// Whether the running session allows `op`.
     pub fn allows(&self, op: Operation) -> bool {
         self.running()

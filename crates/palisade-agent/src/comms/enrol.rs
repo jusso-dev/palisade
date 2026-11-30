@@ -237,6 +237,17 @@ pub(super) fn check_reply(
         }
         None => server.to_string(),
     };
+    let daily_code_secret = reply
+        .daily_code_secret
+        .map(|b| {
+            let raw = zeroize::Zeroizing::new(b.into_bytes());
+            let arr: [u8; 32] = raw
+                .as_slice()
+                .try_into()
+                .map_err(|_| bad("the daily-code secret must be 32 bytes"))?;
+            Ok::<_, EnrolError>(zeroize::Zeroizing::new(arr))
+        })
+        .transpose()?;
     Ok(Identity {
         device: reply.device_id,
         tenant: reply.tenant_id,
@@ -246,6 +257,7 @@ pub(super) fn check_reply(
         trust_set: reply.trust_set.into_bytes(),
         checkin_url,
         key: Arc::new(key),
+        daily_code_secret,
     })
 }
 

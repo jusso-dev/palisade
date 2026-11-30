@@ -2659,3 +2659,269 @@ async fn pg_device_inventory_enforces_rls_and_tombstones() {
     conn.close().await.unwrap();
     database.close().await;
 }
+
+#[tokio::test]
+async fn pg_enrol_store_enforces_rls_cert_rotation_and_nonces() {
+    use std::net::IpAddr;
+    use std::str::FromStr;
+    use std::sync::Arc;
+
+    use palisade_proto::comms::KeyProtection;
+    use palisade_proto::events::{HostId, Sha256Hex, TenantId, Timestamp, Uuid7};
+    use palisade_server::enrol::{
+        CodeRecord, CodeRefusal, DeviceRecord, IpNet, PgEnrolStore, Published,
+    };
+
+    let Some(f) = Fixture::new("enrol_store").await else {
+        return;
+    };
+    f.migrate().await;
+    let (root, a, b) = (id(1), id(0xa), id(0xb));
+    let (ga, gb) = (id(0xa1), id(0xb1));
+    seed(&f, root, a, ga, "tenant-a").await;
+    seed(&f, root, b, gb, "tenant-b").await;
+    let tenant = |u: Uuid| TenantId(Uuid7::from_bytes(*u.as_bytes()).unwrap());
+    let group = |u: Uuid| Uuid7::from_bytes(*u.as_bytes()).unwrap();
+    let ts = |s: i64| Timestamp::from_unix_micros(s * 1_000_000).unwrap();
+
+    let database = Database::connect_runtime(&f.settings).unwrap();
+    let store = PgEnrolStore::new(database.clone());
+
+    let code_hash = Sha256Hex::from_bytes([0x11; 32]);
+    let code = CodeRecord {
+        tenant: tenant(a),
+        group: group(ga),
+        expires_at: Some(ts(500)),
+        max_uses: Some(1),
+        uses: 0,
+        revoked: false,
+        allowed_sources: vec![IpNet::from_str("10.0.0.0/8").unwrap()],
+        require_hardware_key: true,
+    };
+    store.add_code(code_hash, &code).await.unwrap();
+    let outside: IpAddr = "192.0.2.5".parse().unwrap();
+    let inside: IpAddr = "10.1.2.3".parse().unwrap();
+    assert_eq!(
+        store
+            .consume_code(
+                tenant(a),
+                &code_hash,
+                outside,
+                KeyProtection::Hardware,
+                ts(10)
+            )
+            .await
+            .unwrap_err()
+            .unwrap(),
+        CodeRefusal::Source
+    );
+    assert_eq!(
+        store
+            .consume_code(
+                tenant(a),
+                &code_hash,
+                inside,
+                KeyProtection::Software,
+                ts(10)
+            )
+            .await
+            .unwrap_err()
+            .unwrap(),
+        CodeRefusal::HardwareKey
+    );
+    assert_eq!(
+        store
+            .consume_code(
+                tenant(b),
+                &code_hash,
+                inside,
+                KeyProtection::Hardware,
+                ts(10)
+            )
+            .await
+            .unwrap_err()
+            .unwrap(),
+        CodeRefusal::Rejected
+    );
+    let used = store
+        .consume_code(
+            tenant(a),
+            &code_hash,
+            inside,
+            KeyProtection::Hardware,
+            ts(10),
+        )
+        .await
+        .unwrap();
+    assert_eq!(used.uses, 1);
+    assert_eq!(
+        store
+            .consume_code(
+                tenant(a),
+                &code_hash,
+                inside,
+                KeyProtection::Hardware,
+                ts(11)
+            )
+            .await
+            .unwrap_err()
+            .unwrap(),
+        CodeRefusal::Rejected
+    );
+
+    assert!(
+        store
+            .remember_nonce(b"nonce-1", ts(10), ts(100))
+            .await
+            .unwrap()
+    );
+    assert!(
+        !store
+            .remember_nonce(b"nonce-1", ts(20), ts(100))
+            .await
+            .unwrap()
+    );
+    assert!(
+        store
+            .remember_nonce(b"nonce-1", ts(100), ts(200))
+            .await
+            .unwrap()
+    );
+
+    let dev_id = HostId(Uuid7::from_bytes(*id(0xd1).as_bytes()).unwrap());
+    let k1 = Sha256Hex::from_bytes([0x21; 32]);
+    let k2 = Sha256Hex::from_bytes([0x22; 32]);
+    let rec = DeviceRecord {
+        device: dev_id,
+        tenant: tenant(a),
+        group: group(ga),
+        key_sha256: k1,
+        serial: vec![1, 2, 3],
+        key_protection: KeyProtection::Software,
+        hostname: "ws-pg-01".to_owned(),
+        enrolled_at: ts(10),
+        last_seen: None,
+        revoked: false,
+    };
+    store.add_device(&rec).await.unwrap();
+    assert_eq!(
+        store
+            .device_by_certificate(tenant(a), &[1, 2, 3], &k1)
+            .await
+            .unwrap(),
+        Some(rec.clone())
+    );
+    assert!(
+        store
+            .device_by_certificate(tenant(b), &[1, 2, 3], &k1)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(store.touch(tenant(a), dev_id, ts(20)).await.unwrap());
+    assert!(!store.touch(tenant(b), dev_id, ts(25)).await.unwrap());
+    assert_eq!(
+        store
+            .device(tenant(a), dev_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .last_seen,
+        Some(ts(20))
+    );
+
+    assert!(
+        !store
+            .rotate_certificate(
+                tenant(b),
+                dev_id,
+                k2,
+                &[4, 5, 6],
+                KeyProtection::Hardware,
+                ts(30)
+            )
+            .await
+            .unwrap()
+    );
+    assert!(
+        store
+            .rotate_certificate(
+                tenant(a),
+                dev_id,
+                k2,
+                &[4, 5, 6],
+                KeyProtection::Hardware,
+                ts(30)
+            )
+            .await
+            .unwrap()
+    );
+    assert!(
+        store
+            .device_by_certificate(tenant(a), &[1, 2, 3], &k1)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        store
+            .device_by_certificate(tenant(a), &[4, 5, 6], &k2)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    let certs = store.certificates(tenant(a), dev_id).await.unwrap();
+    assert_eq!(certs.len(), 2);
+    assert_eq!(certs[0].superseded_at, Some(ts(30)));
+    assert_eq!(certs[1].superseded_at, None);
+    assert!(
+        store
+            .certificates(tenant(b), dev_id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    assert!(
+        !store
+            .revoke_device(tenant(b), dev_id, ts(40))
+            .await
+            .unwrap()
+    );
+    assert!(
+        store
+            .revoke_device(tenant(a), dev_id, ts(40))
+            .await
+            .unwrap()
+    );
+    assert!(
+        store
+            .device_by_certificate(tenant(a), &[4, 5, 6], &k2)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let certs = store.certificates(tenant(a), dev_id).await.unwrap();
+    assert_eq!(certs[1].revoked_at, Some(ts(40)));
+
+    let published = Published {
+        version: 3,
+        bundle_hash: Sha256Hex::from_bytes([0x33; 32]),
+        envelope: Arc::from(&b"signed-envelope"[..]),
+    };
+    store
+        .publish(tenant(a), group(ga), &published, ts(50))
+        .await
+        .unwrap();
+    assert_eq!(
+        store.published(tenant(a), group(ga)).await.unwrap(),
+        Some(published)
+    );
+    assert_eq!(store.published(tenant(b), group(ga)).await.unwrap(), None);
+    assert_eq!(store.published(tenant(b), group(gb)).await.unwrap(), None);
+
+    let mut conn = f.owner_conn().await;
+    assert!(db::verify_structure(&mut conn).await.unwrap().is_empty());
+    conn.close().await.unwrap();
+    database.close().await;
+}

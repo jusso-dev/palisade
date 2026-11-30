@@ -15,7 +15,10 @@ use palisade_proto::comms::repo::{
     ChunkReply, FileChunk, FileRefused, HaveIdentities, HaveReply, IdentityUnavailable,
     PER_DEVICE_KEYS, UploadIdentities, UploadReply,
 };
-use palisade_proto::comms::{self, CheckIn, CheckInResponse, EnrolRequest, EnrolResponse, ingest, proxy};
+use palisade_proto::comms::{
+    self, CheckIn, CheckInResponse, EnrolRequest, EnrolResponse, RenewRequest, RenewResponse,
+    ingest, proxy,
+};
 
 fuzz_target!(|data: &[u8]| {
     let Some((&which, rest)) = data.split_first() else {
@@ -91,6 +94,14 @@ fuzz_target!(|data: &[u8]| {
         }
         _ => {
             if let Ok(reply) = serde_json::from_slice::<EnrolResponse>(rest) {
+                assert!(reply.chain.len() <= comms::MAX_CHAIN);
+            }
+            if let Ok(request) = serde_json::from_slice::<RenewRequest>(rest) {
+                if let Ok((payload, key)) = request.open() {
+                    assert_eq!(payload.public_key.as_bytes(), key.spki_der());
+                }
+            }
+            if let Ok(reply) = serde_json::from_slice::<RenewResponse>(rest) {
                 assert!(reply.chain.len() <= comms::MAX_CHAIN);
             }
         }

@@ -136,6 +136,19 @@ impl LeafKey {
             .map_err(|e| SignerError::Failed(e.0))
     }
 
+    /// Signs a certificate renewal request payload: the fixed-length `r ‖ s`
+    /// signature over the [`Domain::Renew`] prefix and `payload`. Check it
+    /// with [`verify_renewal`].
+    ///
+    /// # Errors
+    ///
+    /// [`SignerError::Failed`] if the back end fails.
+    pub fn sign_renewal(&self, payload: &[u8]) -> Result<Vec<u8>, SignerError> {
+        self.private
+            .sign(&self.rng, &Domain::Renew.message(payload))
+            .map_err(|e| SignerError::Failed(e.0))
+    }
+
     /// Signs a TLS handshake message: a DER `ECDSA-Sig-Value` over the
     /// SHA-384 of `message`, the `ecdsa_secp384r1_sha384` scheme.
     ///
@@ -179,6 +192,29 @@ pub fn verify_enrolment(
         return Err(KeyError::KeyTypeMismatch);
     }
     if public_key.verify(ALGORITHM, Domain::Enrol, payload, signature) {
+        Ok(())
+    } else {
+        Err(KeyError::UnsupportedPublicKey)
+    }
+}
+
+/// Checks a certificate renewal proof of possession: `signature` is
+/// `public_key`'s `r ‖ s` signature over the [`Domain::Renew`] prefix and
+/// `payload`.
+///
+/// # Errors
+///
+/// [`KeyError::KeyTypeMismatch`] unless the key is P-384, and
+/// [`KeyError::UnsupportedPublicKey`] if the signature does not verify.
+pub fn verify_renewal(
+    public_key: &PublicKey,
+    payload: &[u8],
+    signature: &[u8],
+) -> Result<(), KeyError> {
+    if public_key.key_type() != KeyType::P384 {
+        return Err(KeyError::KeyTypeMismatch);
+    }
+    if public_key.verify(ALGORITHM, Domain::Renew, payload, signature) {
         Ok(())
     } else {
         Err(KeyError::UnsupportedPublicKey)

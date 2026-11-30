@@ -82,6 +82,10 @@ pub enum Domain {
     /// Signed by a device key ([`leaf_key::LeafKey`]), never by a key
     /// in a [`Signer`].
     Enrol,
+    /// A certificate renewal request's proof of possession of the new device
+    /// key (#223, #224). Signed by a device key ([`leaf_key::LeafKey`]),
+    /// never by a key in a [`Signer`].
+    Renew,
     /// An agent update manifest (#66, #226). Signed by `update-signing`
     /// keys, which the trust set names only through its update-root pointer
     /// ([`crate::update`]).
@@ -95,6 +99,7 @@ impl Domain {
         Self::Policy,
         Self::Unlock,
         Self::Enrol,
+        Self::Renew,
         Self::Update,
     ];
 
@@ -106,6 +111,7 @@ impl Domain {
             Self::Policy => b"palisade-policy-v1\0",
             Self::Unlock => b"palisade-unlock-v1\0",
             Self::Enrol => b"palisade-enrol-v1\0",
+            Self::Renew => b"palisade-renew-v1\0",
             Self::Update => b"palisade-update-v1\0",
         }
     }
@@ -118,6 +124,7 @@ impl Domain {
             Self::Policy => "palisade-policy-v1",
             Self::Unlock => "palisade-unlock-v1",
             Self::Enrol => "palisade-enrol-v1",
+            Self::Renew => "palisade-renew-v1",
             Self::Update => "palisade-update-v1",
         }
     }

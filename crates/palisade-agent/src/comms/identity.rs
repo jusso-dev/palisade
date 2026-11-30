@@ -53,6 +53,9 @@ pub struct Identity {
     pub checkin_url: String,
     /// The device key.
     pub key: Arc<LeafKey>,
+    /// Per-device 256-bit offline daily-code secret (#222 Mechanism C), if
+    /// provisioned at enrolment. Never printed in `Debug`.
+    pub daily_code_secret: Option<Zeroizing<[u8; 32]>>,
 }
 
 impl fmt::Debug for Identity {
@@ -63,6 +66,10 @@ impl fmt::Debug for Identity {
             .field("group", &self.group)
             .field("checkin_url", &self.checkin_url)
             .field("key", &self.key)
+            .field(
+                "daily_code_secret",
+                &self.daily_code_secret.as_ref().map(|_| "[REDACTED]"),
+            )
             .finish_non_exhaustive()
     }
 }
@@ -79,6 +86,8 @@ struct Stored {
     trust_set: Base64<{ palisade_proto::pki::trust_set::MAX_ENVELOPE_LEN }>,
     checkin_url: String,
     key: Base64<4096>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    daily_code_secret: Option<Base64<32>>,
 }
 
 /// Reads and writes the sealed identity file.
@@ -131,6 +140,17 @@ impl IdentityStore {
         }
         let key = LeafKey::from_pkcs8(&Pkcs8::new(stored.key.into_bytes()))
             .map_err(|_| invalid("the identity file holds no usable device key"))?;
+        let daily_code_secret = stored
+            .daily_code_secret
+            .map(|b| {
+                let raw = Zeroizing::new(b.into_bytes());
+                let arr: [u8; 32] = raw
+                    .as_slice()
+                    .try_into()
+                    .map_err(|_| invalid("the daily-code secret must be 32 bytes"))?;
+                Ok::<_, io::Error>(Zeroizing::new(arr))
+            })
+            .transpose()?;
         Ok(Some(Identity {
             device: stored.device,
             tenant: stored.tenant,
@@ -140,6 +160,7 @@ impl IdentityStore {
             trust_set: stored.trust_set.into_bytes(),
             checkin_url: stored.checkin_url,
             key: Arc::new(key),
+            daily_code_secret,
         }))
     }
 
@@ -167,6 +188,11 @@ impl IdentityStore {
             trust_set: b64(&identity.trust_set)?,
             checkin_url: identity.checkin_url.clone(),
             key: b64(pkcs8.expose())?,
+            daily_code_secret: identity
+                .daily_code_secret
+                .as_ref()
+                .map(|s| b64(s.as_slice()))
+                .transpose()?,
         };
         let plain = Zeroizing::new(serde_json::to_vec(&stored).map_err(io::Error::other)?);
         let sealed = self.protector.protect(&plain, IDENTITY_PURPOSE)?;
@@ -190,6 +216,30 @@ impl IdentityStore {
             .map_err(|_| invalid("the identity file is malformed"))?;
         stored.trust_set =
             Base64::new(trust_set.to_vec()).map_err(|_| invalid("the trust set is too large"))?;
+        let plain = Zeroizing::new(serde_json::to_vec(&stored).map_err(io::Error::other)?);
+        let sealed = self.protector.protect(&plain, IDENTITY_PURPOSE)?;
+        let tmp = self.path.with_extension("tmp");
+        std::fs::write(&tmp, &sealed)?;
+        std::fs::rename(&tmp, &self.path)
+    }
+
+    /// Atomically updates the stored certificate chain and rotated device key
+    /// after a successful certificate renewal (`POST /v1/renew`, #223, #224).
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::load`] and [`Self::save`].
+    pub fn update_certificate(&self, chain: &[Vec<u8>], pkcs8: &Pkcs8) -> io::Result<()> {
+        let sealed = std::fs::read(&self.path)?;
+        let plain = Zeroizing::new(self.protector.unprotect(&sealed, IDENTITY_PURPOSE)?);
+        let mut stored: Stored = serde_json::from_slice(&plain)
+            .map_err(|_| invalid("the identity file is malformed"))?;
+        stored.chain = chain
+            .iter()
+            .map(|c| Base64::new(c.clone()).map_err(|_| invalid("a certificate is too large")))
+            .collect::<io::Result<_>>()?;
+        stored.key = Base64::new(pkcs8.expose().to_vec())
+            .map_err(|_| invalid("the device key is too large"))?;
         let plain = Zeroizing::new(serde_json::to_vec(&stored).map_err(io::Error::other)?);
         let sealed = self.protector.protect(&plain, IDENTITY_PURPOSE)?;
         let tmp = self.path.with_extension("tmp");
@@ -222,6 +272,7 @@ mod tests {
             trust_set: vec![9],
             checkin_url: "https://localhost:8444".to_owned(),
             key,
+            daily_code_secret: None,
         }
     }
 

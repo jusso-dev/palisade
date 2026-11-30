@@ -37,6 +37,8 @@ pub enum EndReason {
     Resume,
     /// A newer token opened another session.
     Replaced,
+    /// The server revoked the unlock token that opened this session (#222).
+    Revoked,
 }
 
 /// What happened.
