@@ -36,7 +36,7 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-e928bb58.js";
+            window.path_to_searchindex_js = "../searchindex-04bb1670.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-36291b1a.js"></script>
@@ -318,9 +318,9 @@ crashing (the failure-actions flag), and the failure count resets after a day: t
 decision on #56 and #220. Its service SID type is unrestricted. Splitting privileges is
 evaluated in #18.</li>
 <li><strong>Watchdog.</strong> <code>PalisadeWatchdog</code> ("Palisade Watchdog", #56, #220) is registered the same way,
-with the same recovery, but only by a build that ships <code>palisade-watchdog.exe</code>: <code>dist</code> defines
+with the same recovery, whenever the build ships <code>palisade-watchdog.exe</code>: <code>dist</code> defines
 the WiX variable <code>Watchdog</code> from its list of binaries, so the package never registers a service
-whose executable it does not install. The watchdog binary does not exist yet (#56).</li>
+whose executable it does not install.</li>
 <li><strong>Data.</strong> <code>%ProgramData%\Palisade\</code> with <code>policy</code>, <code>queue</code> and <code>logs</code> below it. Each of the
 four folders gets the same protected DACL and SYSTEM as owner, not only by inheritance: SYSTEM
 and Administrators have full control and nobody else has access, even if a user created one of
