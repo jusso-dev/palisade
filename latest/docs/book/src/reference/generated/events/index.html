@@ -36,10 +36,10 @@
             const path_to_root = "../../../../../../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../../../../../../searchindex-03d9b5ab.js";
+            window.path_to_searchindex_js = "../../../../../../searchindex-a656f814.js";
         </script>
         <!-- Start loading toc.js asap -->
-        <script src="../../../../../../toc-1a3b1b7a.js"></script>
+        <script src="../../../../../../toc-a3a1ed8c.js"></script>
     </head>
     <body>
     <div id="mdbook-help-container">
@@ -190,7 +190,7 @@
 <p>One canonical event.</p>
 <p>Field order here is the serialisation order, so <code>Event::to_canonical_json</code>
 is deterministic.</p>
-<p>Schema: <a href="https://github.com/jusso-dev/palisade/blob/main/schemas/events/v1.json"><code>schemas/events/v1.json</code></a> (<code>$id</code> <code>https://github.com/jusso-dev/palisade/schemas/events/v1.json</code>), version 1.5.0. Regenerate the schema with <code>PALISADE_BLESS=1 cargo test -p palisade-proto --test events_schema</code>, then these pages with <code>cargo xtask docs generate</code>.</p>
+<p>Schema: <a href="https://github.com/jusso-dev/palisade/blob/main/schemas/events/v1.json"><code>schemas/events/v1.json</code></a> (<code>$id</code> <code>https://github.com/jusso-dev/palisade/schemas/events/v1.json</code>), version 1.6.0. Regenerate the schema with <code>PALISADE_BLESS=1 cargo test -p palisade-proto --test events_schema</code>, then these pages with <code>cargo xtask docs generate</code>.</p>
 <h2 id="fields"><a class="header" href="#fields">Fields</a></h2>
 <div class="table-wrapper">
 <table>
@@ -219,6 +219,7 @@ is deterministic.</p>
 <tr><td><code>labels</code></td><td><a href="types.html#labels"><code>Labels</code></a></td><td>no</td><td></td><td></td><td>1.0.0</td><td>Labels from policy tags.</td></tr>
 <tr><td><code>learning</code></td><td><a href="learning.html"><code>Learning</code></a></td><td>no</td><td></td><td></td><td>1.5.0</td><td>A learning candidate and what happened to it. Since 1.5.</td></tr>
 <tr><td><code>mode</code></td><td><a href="types.html#eventmode"><code>EventMode</code></a></td><td>no</td><td></td><td></td><td>1.0.0</td><td>The enforcement mode, where one applies.</td></tr>
+<tr><td><code>mode_change</code></td><td><a href="mode-change.html"><code>ModeChange</code></a></td><td>no</td><td></td><td></td><td>1.6.0</td><td>A change of the device's base enforcement mode. Since 1.6.</td></tr>
 <tr><td><code>native</code></td><td><a href="native.html"><code>Native</code></a></td><td>no</td><td></td><td></td><td>1.0.0</td><td>OS-native enforcement details.</td></tr>
 <tr><td><code>network</code></td><td><a href="network.html"><code>Network</code></a></td><td>no</td><td></td><td></td><td>1.1.0</td><td>The network connection or request. Since 1.1.</td></tr>
 <tr><td><code>outcome</code></td><td><a href="types.html#outcome"><code>Outcome</code></a></td><td>yes</td><td></td><td></td><td>1.0.0</td><td>What happened.</td></tr>
@@ -228,7 +229,7 @@ is deterministic.</p>
 <tr><td><code>process</code></td><td><a href="process.html"><code>Process</code></a></td><td>no</td><td></td><td></td><td>1.0.0</td><td>The process that acted.</td></tr>
 <tr><td><code>registry</code></td><td><a href="registry.html"><code>Registry</code></a></td><td>no</td><td></td><td></td><td>1.1.0</td><td>The registry key or value. Since 1.1.</td></tr>
 <tr><td><code>restriction</code></td><td><a href="restriction.html"><code>Restriction</code></a></td><td>no</td><td></td><td></td><td>1.1.0</td><td>The script language restriction. Since 1.1.</td></tr>
-<tr><td><code>schema_version</code></td><td><a href="types.html#schemaversion"><code>SchemaVersion</code></a></td><td>yes</td><td></td><td>matches <code>^1\.(0|1|2|3|4|5)\.(0|[1-9][0-9]*)$</code></td><td>1.0.0</td><td>The schema version of this event.</td></tr>
+<tr><td><code>schema_version</code></td><td><a href="types.html#schemaversion"><code>SchemaVersion</code></a></td><td>yes</td><td></td><td>matches <code>^1\.(0|1|2|3|4|5|6)\.(0|[1-9][0-9]*)$</code></td><td>1.0.0</td><td>The schema version of this event.</td></tr>
 <tr><td><code>script</code></td><td><a href="script.html"><code>Script</code></a></td><td>no</td><td></td><td></td><td>1.0.0</td><td>The script, for script events.</td></tr>
 <tr><td><code>seq</code></td><td>integer</td><td>yes</td><td></td><td>at least 0; format <code>uint64</code></td><td>1.0.0</td><td>The producer's sequence number, starting at 0.</td></tr>
 <tr><td><code>severity</code></td><td><a href="types.html#severity"><code>Severity</code></a></td><td>yes</td><td></td><td></td><td>1.0.0</td><td>0 to 10. See <code>Severity::syslog</code> for the syslog mapping.</td></tr>
@@ -240,7 +241,7 @@ is deterministic.</p>
 </tbody>
 </table>
 </div>
-<p>The schema also has 85 cross-field rules (<code>allOf</code>), for example which field sets each event type requires and which fields an older <code>schema_version</code> may not use.</p>
+<p>The schema also has 88 cross-field rules (<code>allOf</code>), for example which field sets each event type requires and which fields an older <code>schema_version</code> may not use.</p>
 <h2 id="object-types"><a class="header" href="#object-types">Object types</a></h2>
 <ul>
 <li><a href="account.html"><code>Account</code></a>: An account or group in a directory or on the device.</li>
@@ -260,6 +261,7 @@ is deterministic.</p>
 <li><a href="identity.html"><code>Identity</code></a>: Identity details: logons and group membership changes. The account that logged on, or that made a change, is <code>super::Event::user</code>.</li>
 <li><a href="learning.html"><code>Learning</code></a>: A learning candidate the agent saw while learning (#70): learned, or put in the not-learned queue. The file is <code>super::Event::file</code>, the process that ran or loaded it <code>super::Event::process</code> and the user <code>super::Event::user</code>. Since 1.5.</li>
 <li><a href="loss.html"><code>Loss</code></a>: One kind of loss.</li>
+<li><a href="mode-change.html"><code>ModeChange</code></a>: A change of the device's base enforcement mode (#69, #447). Since 1.6.</li>
 <li><a href="native.html"><code>Native</code></a>: Details from OS-native enforcement: the OS code integrity and legacy rule-collection engines.</li>
 <li><a href="network.html"><code>Network</code></a>: A network connection or request.</li>
 <li><a href="origin.html"><code>Origin</code></a>: Where a file came from.</li>

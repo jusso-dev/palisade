@@ -1274,4 +1274,65 @@
 <a href=#1274 id=1274 data-nosnippet>1274</a>    </span>)]
 <a href=#1275 id=1275 data-nosnippet>1275</a>    </span><span class="kw">pub </span>window_revision: <span class="prelude-ty">Option</span>&lt;u64&gt;,
 <a href=#1276 id=1276 data-nosnippet>1276</a>}
+<a href=#1277 id=1277 data-nosnippet>1277</a>
+<a href=#1278 id=1278 data-nosnippet>1278</a><span class="comment">// ---------------------------------------------------------------------------
+<a href=#1279 id=1279 data-nosnippet>1279</a>// ModeChange (1.6)
+<a href=#1280 id=1280 data-nosnippet>1280</a>// ---------------------------------------------------------------------------
+<a href=#1281 id=1281 data-nosnippet>1281</a>
+<a href=#1282 id=1282 data-nosnippet>1282</a></span><span class="doccomment">/// Why the device's base enforcement mode changed (#69, #447).
+<a href=#1283 id=1283 data-nosnippet>1283</a></span><span class="attr">#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+<a href=#1284 id=1284 data-nosnippet>1284</a>#[serde(rename_all = <span class="string">"snake_case"</span>)]
+<a href=#1285 id=1285 data-nosnippet>1285</a></span><span class="kw">pub enum </span>ModeChangeCause {
+<a href=#1286 id=1286 data-nosnippet>1286</a>    <span class="doccomment">/// The agent started and applied the policy's mode.
+<a href=#1287 id=1287 data-nosnippet>1287</a>    </span>Started,
+<a href=#1288 id=1288 data-nosnippet>1288</a>    <span class="doccomment">/// A new policy was activated with another mode.
+<a href=#1289 id=1289 data-nosnippet>1289</a>    </span>PolicyChanged,
+<a href=#1290 id=1290 data-nosnippet>1290</a>    <span class="doccomment">/// A time box started.
+<a href=#1291 id=1291 data-nosnippet>1291</a>    </span>TimeBoxStarted,
+<a href=#1292 id=1292 data-nosnippet>1292</a>    <span class="doccomment">/// A time box ended on schedule.
+<a href=#1293 id=1293 data-nosnippet>1293</a>    </span>TimeBoxEnded,
+<a href=#1294 id=1294 data-nosnippet>1294</a>    <span class="doccomment">/// Trusted time was lost, so a running time box no longer applies.
+<a href=#1295 id=1295 data-nosnippet>1295</a>    </span>TimeBoxHeld,
+<a href=#1296 id=1296 data-nosnippet>1296</a>}
+<a href=#1297 id=1297 data-nosnippet>1297</a>
+<a href=#1298 id=1298 data-nosnippet>1298</a><span class="doccomment">/// A change of the device's base enforcement mode (#69, #447). Since 1.6.
+<a href=#1299 id=1299 data-nosnippet>1299</a></span><span class="attr">#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+<a href=#1300 id=1300 data-nosnippet>1300</a>#[serde(deny_unknown_fields)]
+<a href=#1301 id=1301 data-nosnippet>1301</a></span><span class="kw">pub struct </span>ModeChange {
+<a href=#1302 id=1302 data-nosnippet>1302</a>    <span class="doccomment">/// The mode before the change.
+<a href=#1303 id=1303 data-nosnippet>1303</a>    </span><span class="kw">pub </span>old: <span class="kw">super</span>::Mode,
+<a href=#1304 id=1304 data-nosnippet>1304</a>    <span class="doccomment">/// The mode after the change.
+<a href=#1305 id=1305 data-nosnippet>1305</a>    </span><span class="kw">pub </span>new: <span class="kw">super</span>::Mode,
+<a href=#1306 id=1306 data-nosnippet>1306</a>    <span class="doccomment">/// Why it changed.
+<a href=#1307 id=1307 data-nosnippet>1307</a>    </span><span class="kw">pub </span>cause: ModeChangeCause,
+<a href=#1308 id=1308 data-nosnippet>1308</a>    <span class="doccomment">/// The time box's reason, when a box started or ended.
+<a href=#1309 id=1309 data-nosnippet>1309</a>    </span><span class="attr">#[serde(
+<a href=#1310 id=1310 data-nosnippet>1310</a>        default,
+<a href=#1311 id=1311 data-nosnippet>1311</a>        skip_serializing_if = <span class="string">"Option::is_none"</span>,
+<a href=#1312 id=1312 data-nosnippet>1312</a>        deserialize_with = <span class="string">"present"
+<a href=#1313 id=1313 data-nosnippet>1313</a>    </span>)]
+<a href=#1314 id=1314 data-nosnippet>1314</a>    </span><span class="kw">pub </span>reason: <span class="prelude-ty">Option</span>&lt;Remark&gt;,
+<a href=#1315 id=1315 data-nosnippet>1315</a>    <span class="doccomment">/// The time box's ticket reference.
+<a href=#1316 id=1316 data-nosnippet>1316</a>    </span><span class="attr">#[serde(
+<a href=#1317 id=1317 data-nosnippet>1317</a>        default,
+<a href=#1318 id=1318 data-nosnippet>1318</a>        skip_serializing_if = <span class="string">"Option::is_none"</span>,
+<a href=#1319 id=1319 data-nosnippet>1319</a>        deserialize_with = <span class="string">"present"
+<a href=#1320 id=1320 data-nosnippet>1320</a>    </span>)]
+<a href=#1321 id=1321 data-nosnippet>1321</a>    </span><span class="kw">pub </span>ticket: <span class="prelude-ty">Option</span>&lt;Name&gt;,
+<a href=#1322 id=1322 data-nosnippet>1322</a>    <span class="doccomment">/// When the new mode ends, if it is time-boxed.
+<a href=#1323 id=1323 data-nosnippet>1323</a>    </span><span class="attr">#[serde(
+<a href=#1324 id=1324 data-nosnippet>1324</a>        default,
+<a href=#1325 id=1325 data-nosnippet>1325</a>        skip_serializing_if = <span class="string">"Option::is_none"</span>,
+<a href=#1326 id=1326 data-nosnippet>1326</a>        deserialize_with = <span class="string">"present"
+<a href=#1327 id=1327 data-nosnippet>1327</a>    </span>)]
+<a href=#1328 id=1328 data-nosnippet>1328</a>    </span><span class="kw">pub </span>until: <span class="prelude-ty">Option</span>&lt;<span class="kw">super</span>::Timestamp&gt;,
+<a href=#1329 id=1329 data-nosnippet>1329</a>    <span class="doccomment">/// True when the device left `learning`, so a learning-ended summary is due.
+<a href=#1330 id=1330 data-nosnippet>1330</a>    </span><span class="attr">#[serde(
+<a href=#1331 id=1331 data-nosnippet>1331</a>        default,
+<a href=#1332 id=1332 data-nosnippet>1332</a>        skip_serializing_if = <span class="string">"super::is_false"</span>,
+<a href=#1333 id=1333 data-nosnippet>1333</a>        deserialize_with = <span class="string">"super::flag"
+<a href=#1334 id=1334 data-nosnippet>1334</a>    </span>)]
+<a href=#1335 id=1335 data-nosnippet>1335</a>    #[schemars(schema_with = <span class="string">"super::value::flag_schema"</span>)]
+<a href=#1336 id=1336 data-nosnippet>1336</a>    </span><span class="kw">pub </span>learning_ended: bool,
+<a href=#1337 id=1337 data-nosnippet>1337</a>}
 </code></pre></div></section></main></body></html>

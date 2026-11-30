@@ -173,31 +173,29 @@
 <a href=#173 id=173 data-nosnippet>173</a>    (out, ev)
 <a href=#174 id=174 data-nosnippet>174</a>}
 <a href=#175 id=175 data-nosnippet>175</a>
-<a href=#176 id=176 data-nosnippet>176</a><span class="doccomment">/// The guardrail results of a proposal ([`guard::check`]), plus a `hold`
-<a href=#177 id=177 data-nosnippet>177</a>/// for one that is not auto-approvable. The hold ignores the tenant's
-<a href=#178 id=178 data-nosnippet>178</a>/// severity settings: an imported or partial baseline never auto-approves
-<a href=#179 id=179 data-nosnippet>179</a>/// anything. (It reuses `G013`, low evidence, until #475 adds a guardrail
-<a href=#180 id=180 data-nosnippet>180</a>/// of its own.)
-<a href=#181 id=181 data-nosnippet>181</a></span><span class="attr">#[must_use]
-<a href=#182 id=182 data-nosnippet>182</a></span><span class="kw">pub fn </span>guardrails(
-<a href=#183 id=183 data-nosnippet>183</a>    p: <span class="kw-2">&amp;</span>Proposal,
-<a href=#184 id=184 data-nosnippet>184</a>    ctx: <span class="kw-2">&amp;</span>guard::Context&lt;<span class="lifetime">'_</span>&gt;,
-<a href=#185 id=185 data-nosnippet>185</a>    settings: <span class="kw-2">&amp;</span>Settings,
-<a href=#186 id=186 data-nosnippet>186</a>) -&gt; Vec&lt;GuardrailResult&gt; {
-<a href=#187 id=187 data-nosnippet>187</a>    <span class="kw">let </span><span class="kw-2">mut </span>out = guard::check(<span class="kw-2">&amp;</span>p.recommendation, ctx, settings);
-<a href=#188 id=188 data-nosnippet>188</a>    <span class="kw">if </span>!p.auto_approvable {
-<a href=#189 id=189 data-nosnippet>189</a>        out.push(GuardrailResult {
-<a href=#190 id=190 data-nosnippet>190</a>            id: GuardId::LowEvidence,
-<a href=#191 id=191 data-nosnippet>191</a>            severity: guard::Severity::Hold,
-<a href=#192 id=192 data-nosnippet>192</a>            message: <span class="macro">format!</span>(
-<a href=#193 id=193 data-nosnippet>193</a>                <span class="string">"from baseline {} v{} ({}, confidence {}): never approved automatically"</span>,
-<a href=#194 id=194 data-nosnippet>194</a>                p.baseline,
-<a href=#195 id=195 data-nosnippet>195</a>                p.version,
-<a href=#196 id=196 data-nosnippet>196</a>                p.source.as_str(),
-<a href=#197 id=197 data-nosnippet>197</a>                p.confidence
-<a href=#198 id=198 data-nosnippet>198</a>            ),
-<a href=#199 id=199 data-nosnippet>199</a>        });
-<a href=#200 id=200 data-nosnippet>200</a>    }
-<a href=#201 id=201 data-nosnippet>201</a>    out
-<a href=#202 id=202 data-nosnippet>202</a>}
+<a href=#176 id=176 data-nosnippet>176</a><span class="doccomment">/// The guardrail results of a proposal ([`guard::check`]), plus a `G019`
+<a href=#177 id=177 data-nosnippet>177</a>/// (`imported_only_evidence`, floor `hold`) result for one that is not
+<a href=#178 id=178 data-nosnippet>178</a>/// auto-approvable. Because `G019` has floor `Hold`, an imported or partial
+<a href=#179 id=179 data-nosnippet>179</a>/// baseline never auto-approves anything regardless of tenant settings.
+<a href=#180 id=180 data-nosnippet>180</a></span><span class="attr">#[must_use]
+<a href=#181 id=181 data-nosnippet>181</a></span><span class="kw">pub fn </span>guardrails(
+<a href=#182 id=182 data-nosnippet>182</a>    p: <span class="kw-2">&amp;</span>Proposal,
+<a href=#183 id=183 data-nosnippet>183</a>    ctx: <span class="kw-2">&amp;</span>guard::Context&lt;<span class="lifetime">'_</span>&gt;,
+<a href=#184 id=184 data-nosnippet>184</a>    settings: <span class="kw-2">&amp;</span>Settings,
+<a href=#185 id=185 data-nosnippet>185</a>) -&gt; Vec&lt;GuardrailResult&gt; {
+<a href=#186 id=186 data-nosnippet>186</a>    <span class="kw">let </span><span class="kw-2">mut </span>out = guard::check(<span class="kw-2">&amp;</span>p.recommendation, ctx, settings);
+<a href=#187 id=187 data-nosnippet>187</a>    <span class="kw">if </span>!p.auto_approvable &amp;&amp; !out.iter().any(|r| r.id == GuardId::ImportedOnlyEvidence) {
+<a href=#188 id=188 data-nosnippet>188</a>        out.push(settings.result(
+<a href=#189 id=189 data-nosnippet>189</a>            GuardId::ImportedOnlyEvidence,
+<a href=#190 id=190 data-nosnippet>190</a>            <span class="macro">format!</span>(
+<a href=#191 id=191 data-nosnippet>191</a>                <span class="string">"from baseline {} v{} ({}, confidence {}): never approved automatically"</span>,
+<a href=#192 id=192 data-nosnippet>192</a>                p.baseline,
+<a href=#193 id=193 data-nosnippet>193</a>                p.version,
+<a href=#194 id=194 data-nosnippet>194</a>                p.source.as_str(),
+<a href=#195 id=195 data-nosnippet>195</a>                p.confidence
+<a href=#196 id=196 data-nosnippet>196</a>            ),
+<a href=#197 id=197 data-nosnippet>197</a>        ));
+<a href=#198 id=198 data-nosnippet>198</a>    }
+<a href=#199 id=199 data-nosnippet>199</a>    out
+<a href=#200 id=200 data-nosnippet>200</a>}
 </code></pre></div></section></main></body></html>

@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["OnBattery","PerfDeviceClass"],"mod":["limits"],"struct":["CpuPercent","PerfBudgets","PerfExclusion","PerfExclusions","PerfSettings"]};

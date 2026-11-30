@@ -36,10 +36,10 @@
             const path_to_root = "../../../../../../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../../../../../../searchindex-03d9b5ab.js";
+            window.path_to_searchindex_js = "../../../../../../searchindex-a656f814.js";
         </script>
         <!-- Start loading toc.js asap -->
-        <script src="../../../../../../toc-1a3b1b7a.js"></script>
+        <script src="../../../../../../toc-a3a1ed8c.js"></script>
     </head>
     <body>
     <div id="mdbook-help-container">
@@ -278,6 +278,9 @@ Ordered from the least to the most demanding.</p>
 </tbody>
 </table>
 </div>
+<h2 id="cpupercent"><a class="header" href="#cpupercent">CpuPercent</a></h2>
+<p>CPU share from <code>0.01</code> to <code>100</code> percent, with at most two decimal places (for example <code>"0.5"</code>, <code>"1"</code>, <code>"25"</code>).</p>
+<p>Type: string; matches <code>^(100(\.0{1,2})?\|[1-9][0-9]?(\.[0-9]{1,2})?\|0\.(0[1-9]\|[1-9][0-9]?))$</code>.</p>
 <h2 id="date"><a class="header" href="#date">Date</a></h2>
 <p>A calendar date, <code>YYYY-MM-DD</code>.</p>
 <p>Type: string; matches <code>^[0-9]{4}-[0-9]{2}-[0-9]{2}$</code>.</p>
@@ -583,6 +586,20 @@ ordering.</p>
 <h2 id="objecttype"><a class="header" href="#objecttype">ObjectType</a></h2>
 <p>The class of object being evaluated. Scripts are <code>script.&lt;kind&gt;</code>.</p>
 <p>Values: <code>executable</code>, <code>library</code>, <code>driver</code>, <code>script.powershell</code>, <code>script.batch</code>, <code>script.cmd</code>, <code>script.vbscript</code>, <code>script.jscript</code>, <code>script.wsf</code>, <code>script.wsc</code>, <code>script.python</code>, <code>script.java</code>, <code>script.reg</code>, <code>script.other</code>, <code>installer</code>, <code>compiled_html</code>, <code>html_application</code>, <code>control_panel_applet</code>, <code>packaged_app</code>, <code>command</code>, <code>com_object</code>.</p>
+<h2 id="onbattery"><a class="header" href="#onbattery">OnBattery</a></h2>
+<p>What background work does when the device is on battery below 20%.</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Value</th><th>Meaning</th></tr>
+</thead>
+<tbody>
+<tr><td><code>pause</code></td><td>Pause background work until the device is charging or above 20%.</td></tr>
+<tr><td><code>reduce</code></td><td>Run background work at a quarter of the burst budget.</td></tr>
+<tr><td><code>normal</code></td><td>Run background work as usual.</td></tr>
+</tbody>
+</table>
+</div>
 <h2 id="onwindowclose"><a class="header" href="#onwindowclose">OnWindowClose</a></h2>
 <p>What happens to processes a scheduled allow let run, when its schedule
 closes. The engine sends a directive; the agent and the tray act on it

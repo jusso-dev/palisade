@@ -36,10 +36,10 @@
             const path_to_root = "../../../../../../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../../../../../../searchindex-03d9b5ab.js";
+            window.path_to_searchindex_js = "../../../../../../searchindex-a656f814.js";
         </script>
         <!-- Start loading toc.js asap -->
-        <script src="../../../../../../toc-1a3b1b7a.js"></script>
+        <script src="../../../../../../toc-a3a1ed8c.js"></script>
     </head>
     <body>
     <div id="mdbook-help-container">
@@ -496,7 +496,7 @@ agent can be in. <code>EventMode::from_policy_mode</code> converts.</p>
 </div>
 <h2 id="eventtype"><a class="header" href="#eventtype">EventType</a></h2>
 <p>A registered event type (<code>crates/palisade-proto/events/registry.yaml</code>).</p>
-<p>Values: <code>exec.decision</code>, <code>library.decision</code>, <code>driver.decision</code>, <code>script.decision</code>, <code>installer.decision</code>, <code>packaged_app.decision</code>, <code>com.decision</code>, <code>exec.origin_check</code>, <code>policy.applied</code>, <code>policy.failed</code>, <code>policy.activated</code>, <code>agent.started</code>, <code>agent.stopped</code>, <code>agent.health</code>, <code>agent.tamper</code>, <code>agent.throttled</code>, <code>agent.dropped</code>, <code>agent.clock_unsynced</code>, <code>process.created</code>, <code>script.block_logged</code>, <code>script.language_audit</code>, <code>containment.decision</code>, <code>device.attached</code>, <code>device.detached</code>, <code>storage.decision</code>, <code>network.app.decision</code>, <code>network.host.decision</code>, <code>web.decision</code>, <code>elevation.requested</code>, <code>elevation.decision</code>, <code>elevation.ended</code>, <code>approval.requested</code>, <code>approval.decided</code>, <code>exception.created</code>, <code>exception.changed</code>, <code>exception.removed</code>, <code>exception.expired</code>, <code>otp.session.started</code>, <code>otp.session.ended</code>, <code>admin.action</code>, <code>admin.login</code>, <code>admin.login_failed</code>, <code>identity.logon</code>, <code>identity.logon_failed</code>, <code>identity.local_group.changed</code>, <code>identity.group.changed</code>, <code>detection.log_cleared</code>, <code>detection.audit_policy_changed</code>, <code>integrity.fim.changed</code>, <code>compliance.probe.result</code>, <code>policy.signature.invalid</code>, <code>policy.rollback_rejected</code>, <code>policy.target_mismatch</code>, <code>policy.stale</code>, <code>policy.lkg_loaded</code>, <code>policy.emergency_loaded</code>, <code>policy.schema_unsupported</code>, <code>tamper.policy.rollback_suspected</code>, <code>learning.item</code>.</p>
+<p>Values: <code>exec.decision</code>, <code>library.decision</code>, <code>driver.decision</code>, <code>script.decision</code>, <code>installer.decision</code>, <code>packaged_app.decision</code>, <code>com.decision</code>, <code>exec.origin_check</code>, <code>policy.applied</code>, <code>policy.failed</code>, <code>policy.activated</code>, <code>agent.started</code>, <code>agent.stopped</code>, <code>agent.health</code>, <code>agent.tamper</code>, <code>agent.throttled</code>, <code>agent.dropped</code>, <code>agent.clock_unsynced</code>, <code>process.created</code>, <code>script.block_logged</code>, <code>script.language_audit</code>, <code>containment.decision</code>, <code>device.attached</code>, <code>device.detached</code>, <code>storage.decision</code>, <code>network.app.decision</code>, <code>network.host.decision</code>, <code>web.decision</code>, <code>elevation.requested</code>, <code>elevation.decision</code>, <code>elevation.ended</code>, <code>approval.requested</code>, <code>approval.decided</code>, <code>exception.created</code>, <code>exception.changed</code>, <code>exception.removed</code>, <code>exception.expired</code>, <code>otp.session.started</code>, <code>otp.session.ended</code>, <code>admin.action</code>, <code>admin.login</code>, <code>admin.login_failed</code>, <code>identity.logon</code>, <code>identity.logon_failed</code>, <code>identity.local_group.changed</code>, <code>identity.group.changed</code>, <code>detection.log_cleared</code>, <code>detection.audit_policy_changed</code>, <code>integrity.fim.changed</code>, <code>compliance.probe.result</code>, <code>policy.signature.invalid</code>, <code>policy.rollback_rejected</code>, <code>policy.target_mismatch</code>, <code>policy.stale</code>, <code>policy.lkg_loaded</code>, <code>policy.emergency_loaded</code>, <code>policy.schema_unsupported</code>, <code>tamper.policy.rollback_suspected</code>, <code>learning.item</code>, <code>policy.mode_changed</code>.</p>
 <h2 id="fimchange"><a class="header" href="#fimchange">FimChange</a></h2>
 <p>What happened to a monitored file.</p>
 <div class="table-wrapper">
@@ -662,6 +662,42 @@ room.</p>
 <tr><td><code>spool_full</code></td><td>The spool reached its size cap and evicted them.</td></tr>
 <tr><td><code>expired</code></td><td>They were older than the spool's age cap.</td></tr>
 <tr><td><code>corrupt</code></td><td>Their spool records failed the integrity check on recovery, or could not be written.</td></tr>
+</tbody>
+</table>
+</div>
+<h2 id="mode"><a class="header" href="#mode">Mode</a></h2>
+<p>How a policy's decisions take effect (#36).</p>
+<p>The variants are declared from weakest to strongest, so the derived
+ordering ranks them. The "strictest" merge in #36 treats <code>learning</code> and
+<code>audit</code> as equally strong; that rule belongs to the merge code, not to this
+ordering.</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Value</th><th>Meaning</th></tr>
+</thead>
+<tbody>
+<tr><td><code>disabled</code></td><td>The engine is not consulted. The device is reported as unprotected.</td></tr>
+<tr><td><code>monitor</code></td><td>Evaluate fully, allow everything, and report would-block decisions.</td></tr>
+<tr><td><code>audit</code></td><td>Like <code>monitor</code>, with a full event for every decision.</td></tr>
+<tr><td><code>learning</code></td><td>Audit, and report every would-block object as a learning candidate.</td></tr>
+<tr><td><code>enforce</code></td><td>Decisions take effect: blocked means blocked.</td></tr>
+</tbody>
+</table>
+</div>
+<h2 id="modechangecause"><a class="header" href="#modechangecause">ModeChangeCause</a></h2>
+<p>Why the device's base enforcement mode changed (#69, #447).</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Value</th><th>Meaning</th></tr>
+</thead>
+<tbody>
+<tr><td><code>started</code></td><td>The agent started and applied the policy's mode.</td></tr>
+<tr><td><code>policy_changed</code></td><td>A new policy was activated with another mode.</td></tr>
+<tr><td><code>time_box_started</code></td><td>A time box started.</td></tr>
+<tr><td><code>time_box_ended</code></td><td>A time box ended on schedule.</td></tr>
+<tr><td><code>time_box_held</code></td><td>Trusted time was lost, so a running time box no longer applies.</td></tr>
 </tbody>
 </table>
 </div>

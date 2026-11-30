@@ -16,463 +16,780 @@
 <a href=#16 id=16 data-nosnippet>16</a>//! operation and stay `Healthy`.
 <a href=#17 id=17 data-nosnippet>17</a>
 <a href=#18 id=18 data-nosnippet>18</a></span><span class="kw">use </span>std::collections::VecDeque;
-<a href=#19 id=19 data-nosnippet>19</a><span class="kw">use </span>std::sync::{Arc, Mutex, PoisonError};
-<a href=#20 id=20 data-nosnippet>20</a><span class="kw">use </span>std::time::Duration;
-<a href=#21 id=21 data-nosnippet>21</a>
-<a href=#22 id=22 data-nosnippet>22</a><span class="kw">use </span>palisade_core::platform::{Clock, MonotonicTime};
-<a href=#23 id=23 data-nosnippet>23</a>
-<a href=#24 id=24 data-nosnippet>24</a><span class="kw">use </span><span class="kw">super</span>::Budgets;
-<a href=#25 id=25 data-nosnippet>25</a><span class="kw">use </span><span class="kw">super</span>::schedule::{<span class="self">self</span>, Decision, PauseReason, Signals};
-<a href=#26 id=26 data-nosnippet>26</a><span class="kw">use </span><span class="kw">super</span>::throttle::SharedDecision;
-<a href=#27 id=27 data-nosnippet>27</a><span class="kw">use </span><span class="kw">crate</span>::subsystem::{
-<a href=#28 id=28 data-nosnippet>28</a>    BoxFuture, Criticality, Health, Subsystem, SubsystemContext, SubsystemError,
-<a href=#29 id=29 data-nosnippet>29</a>};
-<a href=#30 id=30 data-nosnippet>30</a>
-<a href=#31 id=31 data-nosnippet>31</a><span class="doccomment">/// How often the governor samples.
-<a href=#32 id=32 data-nosnippet>32</a></span><span class="kw">pub const </span>SAMPLE_INTERVAL: Duration = Duration::from_secs(<span class="number">5</span>);
-<a href=#33 id=33 data-nosnippet>33</a><span class="doccomment">/// The window of the CPU average (#65: 5 minutes).
-<a href=#34 id=34 data-nosnippet>34</a></span><span class="kw">pub const </span>CPU_WINDOW: Duration = Duration::from_secs(<span class="number">5 </span>* <span class="number">60</span>);
+<a href=#19 id=19 data-nosnippet>19</a><span class="kw">use </span>std::sync::atomic::{AtomicU64, Ordering};
+<a href=#20 id=20 data-nosnippet>20</a><span class="kw">use </span>std::sync::{Arc, Mutex, PoisonError};
+<a href=#21 id=21 data-nosnippet>21</a><span class="kw">use </span>std::time::Duration;
+<a href=#22 id=22 data-nosnippet>22</a>
+<a href=#23 id=23 data-nosnippet>23</a><span class="kw">use </span>palisade_core::platform::{Clock, MonotonicTime};
+<a href=#24 id=24 data-nosnippet>24</a><span class="kw">use </span>palisade_proto::policy_bundle::select::Load;
+<a href=#25 id=25 data-nosnippet>25</a>
+<a href=#26 id=26 data-nosnippet>26</a><span class="kw">use </span><span class="kw">super</span>::Budgets;
+<a href=#27 id=27 data-nosnippet>27</a><span class="kw">use </span><span class="kw">super</span>::exclusions::{<span class="self">self</span>, Exclusions, Protected};
+<a href=#28 id=28 data-nosnippet>28</a><span class="kw">use </span><span class="kw">super</span>::schedule::{<span class="self">self</span>, Decision, PauseReason, Signals};
+<a href=#29 id=29 data-nosnippet>29</a><span class="kw">use </span><span class="kw">super</span>::throttle::SharedDecision;
+<a href=#30 id=30 data-nosnippet>30</a><span class="kw">use </span><span class="kw">crate</span>::policy_cache::PolicyCache;
+<a href=#31 id=31 data-nosnippet>31</a><span class="kw">use </span><span class="kw">crate</span>::profile::DeviceClass;
+<a href=#32 id=32 data-nosnippet>32</a><span class="kw">use </span><span class="kw">crate</span>::subsystem::{
+<a href=#33 id=33 data-nosnippet>33</a>    BoxFuture, Criticality, Health, Subsystem, SubsystemContext, SubsystemError,
+<a href=#34 id=34 data-nosnippet>34</a>};
 <a href=#35 id=35 data-nosnippet>35</a>
-<a href=#36 id=36 data-nosnippet>36</a><span class="doccomment">/// One reading. `None` where the platform cannot tell.
-<a href=#37 id=37 data-nosnippet>37</a></span><span class="attr">#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-<a href=#38 id=38 data-nosnippet>38</a></span><span class="kw">pub struct </span>Sample {
-<a href=#39 id=39 data-nosnippet>39</a>    <span class="doccomment">/// The agent's total CPU time (user and kernel, all threads), in
-<a href=#40 id=40 data-nosnippet>40</a>    /// microseconds.
-<a href=#41 id=41 data-nosnippet>41</a>    </span><span class="kw">pub </span>agent_cpu_us: <span class="prelude-ty">Option</span>&lt;u64&gt;,
-<a href=#42 id=42 data-nosnippet>42</a>    <span class="doccomment">/// The system's busy and total CPU time, in any common unit.
-<a href=#43 id=43 data-nosnippet>43</a>    </span><span class="kw">pub </span>system_cpu: <span class="prelude-ty">Option</span>&lt;(u64, u64)&gt;,
-<a href=#44 id=44 data-nosnippet>44</a>    <span class="doccomment">/// The agent's resident memory, in bytes.
-<a href=#45 id=45 data-nosnippet>45</a>    </span><span class="kw">pub </span>memory_bytes: <span class="prelude-ty">Option</span>&lt;u64&gt;,
-<a href=#46 id=46 data-nosnippet>46</a>    <span class="doccomment">/// Free space on the agent's data volume, in bytes.
-<a href=#47 id=47 data-nosnippet>47</a>    </span><span class="kw">pub </span>free_disk_bytes: <span class="prelude-ty">Option</span>&lt;u64&gt;,
-<a href=#48 id=48 data-nosnippet>48</a>    <span class="doccomment">/// On battery, with this charge in percent. `None` on AC power or
-<a href=#49 id=49 data-nosnippet>49</a>    /// when unknown.
-<a href=#50 id=50 data-nosnippet>50</a>    </span><span class="kw">pub </span>battery_pct: <span class="prelude-ty">Option</span>&lt;u8&gt;,
-<a href=#51 id=51 data-nosnippet>51</a>}
-<a href=#52 id=52 data-nosnippet>52</a>
-<a href=#53 id=53 data-nosnippet>53</a><span class="doccomment">/// Reads the resources. Called off the async workers.
-<a href=#54 id=54 data-nosnippet>54</a></span><span class="kw">pub trait </span>Probe: Send + Sync {
-<a href=#55 id=55 data-nosnippet>55</a>    <span class="doccomment">/// One reading now.
-<a href=#56 id=56 data-nosnippet>56</a>    </span><span class="kw">fn </span>sample(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; Sample;
-<a href=#57 id=57 data-nosnippet>57</a>}
-<a href=#58 id=58 data-nosnippet>58</a>
-<a href=#59 id=59 data-nosnippet>59</a><span class="doccomment">/// Measures nothing: the probe where the platform has none.
-<a href=#60 id=60 data-nosnippet>60</a></span><span class="attr">#[derive(Debug, Default, Clone, Copy)]
-<a href=#61 id=61 data-nosnippet>61</a></span><span class="kw">pub struct </span>NoProbe;
-<a href=#62 id=62 data-nosnippet>62</a>
-<a href=#63 id=63 data-nosnippet>63</a><span class="kw">impl </span>Probe <span class="kw">for </span>NoProbe {
-<a href=#64 id=64 data-nosnippet>64</a>    <span class="kw">fn </span>sample(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; Sample {
-<a href=#65 id=65 data-nosnippet>65</a>        Sample::default()
-<a href=#66 id=66 data-nosnippet>66</a>    }
-<a href=#67 id=67 data-nosnippet>67</a>}
-<a href=#68 id=68 data-nosnippet>68</a>
-<a href=#69 id=69 data-nosnippet>69</a><span class="doccomment">/// The pure governor: turns samples into a decision.
-<a href=#70 id=70 data-nosnippet>70</a></span><span class="attr">#[derive(Debug, Clone)]
-<a href=#71 id=71 data-nosnippet>71</a></span><span class="kw">pub struct </span>Governor {
-<a href=#72 id=72 data-nosnippet>72</a>    budgets: Budgets,
-<a href=#73 id=73 data-nosnippet>73</a>    cpus: u32,
-<a href=#74 id=74 data-nosnippet>74</a>    <span class="doccomment">/// (monotonic µs, agent CPU µs), oldest first, spanning the window.
-<a href=#75 id=75 data-nosnippet>75</a>    </span>cpu: VecDeque&lt;(u64, u64)&gt;,
-<a href=#76 id=76 data-nosnippet>76</a>    last_system: <span class="prelude-ty">Option</span>&lt;(u64, u64)&gt;,
-<a href=#77 id=77 data-nosnippet>77</a>    busy_since: <span class="prelude-ty">Option</span>&lt;u64&gt;,
-<a href=#78 id=78 data-nosnippet>78</a>}
-<a href=#79 id=79 data-nosnippet>79</a>
-<a href=#80 id=80 data-nosnippet>80</a><span class="kw">impl </span>Governor {
-<a href=#81 id=81 data-nosnippet>81</a>    <span class="doccomment">/// A governor for `budgets` on a machine with `cpus` logical CPUs.
-<a href=#82 id=82 data-nosnippet>82</a>    </span><span class="attr">#[must_use]
-<a href=#83 id=83 data-nosnippet>83</a>    </span><span class="kw">pub fn </span>new(budgets: Budgets, cpus: u32) -&gt; <span class="self">Self </span>{
-<a href=#84 id=84 data-nosnippet>84</a>        <span class="self">Self </span>{
-<a href=#85 id=85 data-nosnippet>85</a>            budgets,
-<a href=#86 id=86 data-nosnippet>86</a>            cpus: cpus.max(<span class="number">1</span>),
-<a href=#87 id=87 data-nosnippet>87</a>            cpu: VecDeque::new(),
-<a href=#88 id=88 data-nosnippet>88</a>            last_system: <span class="prelude-val">None</span>,
-<a href=#89 id=89 data-nosnippet>89</a>            busy_since: <span class="prelude-val">None</span>,
-<a href=#90 id=90 data-nosnippet>90</a>        }
-<a href=#91 id=91 data-nosnippet>91</a>    }
-<a href=#92 id=92 data-nosnippet>92</a>
-<a href=#93 id=93 data-nosnippet>93</a>    <span class="doccomment">/// The budgets.
-<a href=#94 id=94 data-nosnippet>94</a>    </span><span class="attr">#[must_use]
-<a href=#95 id=95 data-nosnippet>95</a>    </span><span class="kw">pub const fn </span>budgets(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; <span class="kw-2">&amp;</span>Budgets {
-<a href=#96 id=96 data-nosnippet>96</a>        <span class="kw-2">&amp;</span><span class="self">self</span>.budgets
-<a href=#97 id=97 data-nosnippet>97</a>    }
-<a href=#98 id=98 data-nosnippet>98</a>
-<a href=#99 id=99 data-nosnippet>99</a>    <span class="doccomment">/// Records `s`, taken at `now`, and returns the decision and the
-<a href=#100 id=100 data-nosnippet>100</a>    /// signals it was made from.
-<a href=#101 id=101 data-nosnippet>101</a>    </span><span class="kw">pub fn </span>observe(<span class="kw-2">&amp;mut </span><span class="self">self</span>, s: <span class="kw-2">&amp;</span>Sample, now: MonotonicTime) -&gt; (Decision, Signals) {
-<a href=#102 id=102 data-nosnippet>102</a>        <span class="kw">let </span>window = u64::try_from(CPU_WINDOW.as_micros()).unwrap_or(u64::MAX);
-<a href=#103 id=103 data-nosnippet>103</a>        <span class="kw">if let </span><span class="prelude-val">Some</span>(cpu) = s.agent_cpu_us {
-<a href=#104 id=104 data-nosnippet>104</a>            <span class="comment">// A counter that went backwards (a new process) starts again.
-<a href=#105 id=105 data-nosnippet>105</a>            </span><span class="kw">if </span><span class="self">self</span>.cpu.back().is_some_and(|<span class="kw-2">&amp;</span>(t, c)| c &gt; cpu || t &gt; now.<span class="number">0</span>) {
-<a href=#106 id=106 data-nosnippet>106</a>                <span class="self">self</span>.cpu.clear();
-<a href=#107 id=107 data-nosnippet>107</a>            }
-<a href=#108 id=108 data-nosnippet>108</a>            <span class="self">self</span>.cpu.push_back((now.<span class="number">0</span>, cpu));
-<a href=#109 id=109 data-nosnippet>109</a>            <span class="kw">while </span><span class="self">self
-<a href=#110 id=110 data-nosnippet>110</a>                </span>.cpu
-<a href=#111 id=111 data-nosnippet>111</a>                .get(<span class="number">1</span>)
-<a href=#112 id=112 data-nosnippet>112</a>                .is_some_and(|<span class="kw-2">&amp;</span>(t, <span class="kw">_</span>)| now.<span class="number">0</span>.saturating_sub(t) &gt;= window)
-<a href=#113 id=113 data-nosnippet>113</a>            {
-<a href=#114 id=114 data-nosnippet>114</a>                <span class="self">self</span>.cpu.pop_front();
-<a href=#115 id=115 data-nosnippet>115</a>            }
-<a href=#116 id=116 data-nosnippet>116</a>        }
-<a href=#117 id=117 data-nosnippet>117</a>        <span class="kw">let </span>cpu_avg_bp = <span class="kw">match </span>(<span class="self">self</span>.cpu.front(), <span class="self">self</span>.cpu.back()) {
-<a href=#118 id=118 data-nosnippet>118</a>            (<span class="prelude-val">Some</span>(<span class="kw-2">&amp;</span>(t0, c0)), <span class="prelude-val">Some</span>(<span class="kw-2">&amp;</span>(t1, c1))) <span class="kw">if </span>t1 &gt; t0 =&gt; {
-<a href=#119 id=119 data-nosnippet>119</a>                <span class="kw">let </span>wall = u128::from(t1 - t0) * u128::from(<span class="self">self</span>.cpus);
-<a href=#120 id=120 data-nosnippet>120</a>                u32::try_from(u128::from(c1 - c0) * <span class="number">10_000 </span>/ wall).ok()
-<a href=#121 id=121 data-nosnippet>121</a>            }
-<a href=#122 id=122 data-nosnippet>122</a>            <span class="kw">_ </span>=&gt; <span class="prelude-val">None</span>,
-<a href=#123 id=123 data-nosnippet>123</a>        };
-<a href=#124 id=124 data-nosnippet>124</a>        <span class="kw">let </span><span class="kw-2">mut </span>system_busy_secs = <span class="number">0</span>;
-<a href=#125 id=125 data-nosnippet>125</a>        <span class="kw">if let </span><span class="prelude-val">Some</span>((busy, total)) = s.system_cpu {
-<a href=#126 id=126 data-nosnippet>126</a>            <span class="kw">if let </span><span class="prelude-val">Some</span>((b0, t0)) = <span class="self">self</span>.last_system
-<a href=#127 id=127 data-nosnippet>127</a>                &amp;&amp; total &gt; t0
-<a href=#128 id=128 data-nosnippet>128</a>                &amp;&amp; busy &gt;= b0
-<a href=#129 id=129 data-nosnippet>129</a>            {
-<a href=#130 id=130 data-nosnippet>130</a>                <span class="kw">let </span>pct = (busy - b0).saturating_mul(<span class="number">100</span>) / (total - t0);
-<a href=#131 id=131 data-nosnippet>131</a>                <span class="kw">if </span>pct &gt; u64::from(schedule::SYSTEM_BUSY_PCT) {
-<a href=#132 id=132 data-nosnippet>132</a>                    <span class="kw">let </span>since = <span class="kw-2">*</span><span class="self">self</span>.busy_since.get_or_insert(now.<span class="number">0</span>);
-<a href=#133 id=133 data-nosnippet>133</a>                    system_busy_secs = now.<span class="number">0</span>.saturating_sub(since) / <span class="number">1_000_000</span>;
-<a href=#134 id=134 data-nosnippet>134</a>                } <span class="kw">else </span>{
-<a href=#135 id=135 data-nosnippet>135</a>                    <span class="self">self</span>.busy_since = <span class="prelude-val">None</span>;
-<a href=#136 id=136 data-nosnippet>136</a>                }
-<a href=#137 id=137 data-nosnippet>137</a>            }
-<a href=#138 id=138 data-nosnippet>138</a>            <span class="self">self</span>.last_system = <span class="prelude-val">Some</span>((busy, total));
-<a href=#139 id=139 data-nosnippet>139</a>        }
-<a href=#140 id=140 data-nosnippet>140</a>        <span class="kw">let </span>mb = |b: u64| b / (<span class="number">1 </span>&lt;&lt; <span class="number">20</span>);
-<a href=#141 id=141 data-nosnippet>141</a>        <span class="kw">let </span>signals = Signals {
-<a href=#142 id=142 data-nosnippet>142</a>            memory_mb: s
-<a href=#143 id=143 data-nosnippet>143</a>                .memory_bytes
-<a href=#144 id=144 data-nosnippet>144</a>                .map(|b| u32::try_from(mb(b)).unwrap_or(u32::MAX)),
-<a href=#145 id=145 data-nosnippet>145</a>            free_disk_mb: s.free_disk_bytes.map(mb),
-<a href=#146 id=146 data-nosnippet>146</a>            cpu_avg_bp,
-<a href=#147 id=147 data-nosnippet>147</a>            system_busy_secs,
-<a href=#148 id=148 data-nosnippet>148</a>            battery_pct: s.battery_pct,
-<a href=#149 id=149 data-nosnippet>149</a>            user_active: <span class="bool-val">false</span>,
-<a href=#150 id=150 data-nosnippet>150</a>            presentation: <span class="bool-val">false</span>,
-<a href=#151 id=151 data-nosnippet>151</a>        };
-<a href=#152 id=152 data-nosnippet>152</a>        (schedule::decide(<span class="kw-2">&amp;</span><span class="self">self</span>.budgets, <span class="kw-2">&amp;</span>signals), signals)
-<a href=#153 id=153 data-nosnippet>153</a>    }
-<a href=#154 id=154 data-nosnippet>154</a>}
-<a href=#155 id=155 data-nosnippet>155</a>
-<a href=#156 id=156 data-nosnippet>156</a><span class="doccomment">/// The health for a decision.
-<a href=#157 id=157 data-nosnippet>157</a></span><span class="attr">#[must_use]
-<a href=#158 id=158 data-nosnippet>158</a></span><span class="kw">pub fn </span>health_of(d: Decision) -&gt; Health {
-<a href=#159 id=159 data-nosnippet>159</a>    <span class="kw">match </span>d {
-<a href=#160 id=160 data-nosnippet>160</a>        Decision::Pause(PauseReason::LowDisk) =&gt; Health::Degraded(
-<a href=#161 id=161 data-nosnippet>161</a>            <span class="string">"LowDisk: free space is below disk_space_min_free_mb; background scans are paused"
-<a href=#162 id=162 data-nosnippet>162</a>                </span>.into(),
-<a href=#163 id=163 data-nosnippet>163</a>        ),
-<a href=#164 id=164 data-nosnippet>164</a>        Decision::Pause(PauseReason::MemoryHard) =&gt; Health::Degraded(
-<a href=#165 id=165 data-nosnippet>165</a>            <span class="string">"MemoryHard: agent memory is above memory_hard_mb; background scans are paused"</span>.into(),
-<a href=#166 id=166 data-nosnippet>166</a>        ),
-<a href=#167 id=167 data-nosnippet>167</a>        <span class="kw">_ </span>=&gt; Health::Healthy,
-<a href=#168 id=168 data-nosnippet>168</a>    }
-<a href=#169 id=169 data-nosnippet>169</a>}
-<a href=#170 id=170 data-nosnippet>170</a>
-<a href=#171 id=171 data-nosnippet>171</a><span class="doccomment">/// The `resources` subsystem.
-<a href=#172 id=172 data-nosnippet>172</a></span><span class="kw">pub struct </span>ResourceGovernor {
-<a href=#173 id=173 data-nosnippet>173</a>    governor: Mutex&lt;Governor&gt;,
-<a href=#174 id=174 data-nosnippet>174</a>    probe: Arc&lt;<span class="kw">dyn </span>Probe&gt;,
-<a href=#175 id=175 data-nosnippet>175</a>    clock: Arc&lt;<span class="kw">dyn </span>Clock + Send + Sync&gt;,
-<a href=#176 id=176 data-nosnippet>176</a>    decision: Arc&lt;SharedDecision&gt;,
-<a href=#177 id=177 data-nosnippet>177</a>    health: Mutex&lt;Health&gt;,
-<a href=#178 id=178 data-nosnippet>178</a>}
-<a href=#179 id=179 data-nosnippet>179</a>
-<a href=#180 id=180 data-nosnippet>180</a><span class="kw">impl </span>std::fmt::Debug <span class="kw">for </span>ResourceGovernor {
-<a href=#181 id=181 data-nosnippet>181</a>    <span class="kw">fn </span>fmt(<span class="kw-2">&amp;</span><span class="self">self</span>, f: <span class="kw-2">&amp;mut </span>std::fmt::Formatter&lt;<span class="lifetime">'_</span>&gt;) -&gt; std::fmt::Result {
-<a href=#182 id=182 data-nosnippet>182</a>        f.debug_struct(<span class="string">"ResourceGovernor"</span>)
-<a href=#183 id=183 data-nosnippet>183</a>            .field(<span class="string">"decision"</span>, <span class="kw-2">&amp;</span><span class="self">self</span>.decision.get())
-<a href=#184 id=184 data-nosnippet>184</a>            .finish_non_exhaustive()
-<a href=#185 id=185 data-nosnippet>185</a>    }
-<a href=#186 id=186 data-nosnippet>186</a>}
-<a href=#187 id=187 data-nosnippet>187</a>
-<a href=#188 id=188 data-nosnippet>188</a><span class="kw">impl </span>ResourceGovernor {
-<a href=#189 id=189 data-nosnippet>189</a>    <span class="doccomment">/// The subsystem's name.
-<a href=#190 id=190 data-nosnippet>190</a>    </span><span class="kw">pub const </span>NAME: <span class="kw-2">&amp;</span><span class="lifetime">'static </span>str = <span class="string">"resources"</span>;
-<a href=#191 id=191 data-nosnippet>191</a>
-<a href=#192 id=192 data-nosnippet>192</a>    <span class="doccomment">/// A governor for `budgets`, reading `probe` on `clock`.
-<a href=#193 id=193 data-nosnippet>193</a>    </span><span class="kw">pub fn </span>new(
-<a href=#194 id=194 data-nosnippet>194</a>        budgets: Budgets,
-<a href=#195 id=195 data-nosnippet>195</a>        probe: Arc&lt;<span class="kw">dyn </span>Probe&gt;,
-<a href=#196 id=196 data-nosnippet>196</a>        clock: Arc&lt;<span class="kw">dyn </span>Clock + Send + Sync&gt;,
-<a href=#197 id=197 data-nosnippet>197</a>    ) -&gt; <span class="self">Self </span>{
-<a href=#198 id=198 data-nosnippet>198</a>        <span class="kw">let </span>cpus = std::thread::available_parallelism()
-<a href=#199 id=199 data-nosnippet>199</a>            .map_or(<span class="number">1</span>, |n| u32::try_from(n.get()).unwrap_or(u32::MAX));
-<a href=#200 id=200 data-nosnippet>200</a>        <span class="self">Self </span>{
-<a href=#201 id=201 data-nosnippet>201</a>            governor: Mutex::new(Governor::new(budgets, cpus)),
-<a href=#202 id=202 data-nosnippet>202</a>            probe,
-<a href=#203 id=203 data-nosnippet>203</a>            clock,
-<a href=#204 id=204 data-nosnippet>204</a>            decision: Arc::new(SharedDecision::new(budgets.cpu_burst_bp)),
-<a href=#205 id=205 data-nosnippet>205</a>            health: Mutex::new(Health::Healthy),
-<a href=#206 id=206 data-nosnippet>206</a>        }
-<a href=#207 id=207 data-nosnippet>207</a>    }
-<a href=#208 id=208 data-nosnippet>208</a>
-<a href=#209 id=209 data-nosnippet>209</a>    <span class="doccomment">/// The governor for this platform, with the budgets of `class`.
-<a href=#210 id=210 data-nosnippet>210</a>    </span><span class="attr">#[must_use]
-<a href=#211 id=211 data-nosnippet>211</a>    </span><span class="kw">pub fn </span>for_platform(class: <span class="kw">crate</span>::profile::DeviceClass) -&gt; <span class="self">Self </span>{
-<a href=#212 id=212 data-nosnippet>212</a>        <span class="attr">#[cfg(windows)]
-<a href=#213 id=213 data-nosnippet>213</a>        </span><span class="kw">let </span>probe: Arc&lt;<span class="kw">dyn </span>Probe&gt; = Arc::new(WindowsProbe::new());
-<a href=#214 id=214 data-nosnippet>214</a>        <span class="attr">#[cfg(not(windows))]
-<a href=#215 id=215 data-nosnippet>215</a>        </span><span class="kw">let </span>probe: Arc&lt;<span class="kw">dyn </span>Probe&gt; = Arc::new(NoProbe);
-<a href=#216 id=216 data-nosnippet>216</a>        <span class="self">Self</span>::new(
-<a href=#217 id=217 data-nosnippet>217</a>            Budgets::for_class(class),
-<a href=#218 id=218 data-nosnippet>218</a>            probe,
-<a href=#219 id=219 data-nosnippet>219</a>            Arc::new(<span class="kw">crate</span>::platform::SystemClock),
-<a href=#220 id=220 data-nosnippet>220</a>        )
-<a href=#221 id=221 data-nosnippet>221</a>    }
-<a href=#222 id=222 data-nosnippet>222</a>
-<a href=#223 id=223 data-nosnippet>223</a>    <span class="doccomment">/// The decision the background throttles follow.
-<a href=#224 id=224 data-nosnippet>224</a>    </span><span class="attr">#[must_use]
-<a href=#225 id=225 data-nosnippet>225</a>    </span><span class="kw">pub fn </span>decision(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; Arc&lt;SharedDecision&gt; {
-<a href=#226 id=226 data-nosnippet>226</a>        Arc::clone(<span class="kw-2">&amp;</span><span class="self">self</span>.decision)
-<a href=#227 id=227 data-nosnippet>227</a>    }
-<a href=#228 id=228 data-nosnippet>228</a>
-<a href=#229 id=229 data-nosnippet>229</a>    <span class="doccomment">/// The budgets.
-<a href=#230 id=230 data-nosnippet>230</a>    </span><span class="attr">#[must_use]
-<a href=#231 id=231 data-nosnippet>231</a>    </span><span class="kw">pub fn </span>budgets(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; Budgets {
-<a href=#232 id=232 data-nosnippet>232</a>        <span class="kw-2">*</span><span class="self">self
-<a href=#233 id=233 data-nosnippet>233</a>            </span>.governor
-<a href=#234 id=234 data-nosnippet>234</a>            .lock()
-<a href=#235 id=235 data-nosnippet>235</a>            .unwrap_or_else(PoisonError::into_inner)
-<a href=#236 id=236 data-nosnippet>236</a>            .budgets()
-<a href=#237 id=237 data-nosnippet>237</a>    }
-<a href=#238 id=238 data-nosnippet>238</a>
-<a href=#239 id=239 data-nosnippet>239</a>    <span class="doccomment">/// Takes one sample and publishes the decision.
-<a href=#240 id=240 data-nosnippet>240</a>    </span><span class="kw">pub fn </span>sample(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; Decision {
-<a href=#241 id=241 data-nosnippet>241</a>        <span class="kw">let </span>s = <span class="self">self</span>.probe.sample();
-<a href=#242 id=242 data-nosnippet>242</a>        <span class="kw">let </span>(d, signals) = <span class="self">self
-<a href=#243 id=243 data-nosnippet>243</a>            </span>.governor
-<a href=#244 id=244 data-nosnippet>244</a>            .lock()
-<a href=#245 id=245 data-nosnippet>245</a>            .unwrap_or_else(PoisonError::into_inner)
-<a href=#246 id=246 data-nosnippet>246</a>            .observe(<span class="kw-2">&amp;</span>s, <span class="self">self</span>.clock.monotonic());
-<a href=#247 id=247 data-nosnippet>247</a>        <span class="kw">if </span><span class="self">self</span>.decision.get() != d {
-<a href=#248 id=248 data-nosnippet>248</a>            <span class="macro">tracing::info!</span>(decision = <span class="question-mark">?</span>d, <span class="question-mark">?</span>signals, <span class="string">"background work schedule changed"</span>);
-<a href=#249 id=249 data-nosnippet>249</a>        }
-<a href=#250 id=250 data-nosnippet>250</a>        <span class="self">self</span>.decision.set(d);
-<a href=#251 id=251 data-nosnippet>251</a>        <span class="kw-2">*</span><span class="self">self</span>.health.lock().unwrap_or_else(PoisonError::into_inner) = health_of(d);
-<a href=#252 id=252 data-nosnippet>252</a>        d
+<a href=#36 id=36 data-nosnippet>36</a><span class="doccomment">/// How often the governor samples.
+<a href=#37 id=37 data-nosnippet>37</a></span><span class="kw">pub const </span>SAMPLE_INTERVAL: Duration = Duration::from_secs(<span class="number">5</span>);
+<a href=#38 id=38 data-nosnippet>38</a><span class="doccomment">/// The window of the CPU average (#65: 5 minutes).
+<a href=#39 id=39 data-nosnippet>39</a></span><span class="kw">pub const </span>CPU_WINDOW: Duration = Duration::from_secs(<span class="number">5 </span>* <span class="number">60</span>);
+<a href=#40 id=40 data-nosnippet>40</a>
+<a href=#41 id=41 data-nosnippet>41</a><span class="doccomment">/// One reading. `None` where the platform cannot tell.
+<a href=#42 id=42 data-nosnippet>42</a></span><span class="attr">#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+<a href=#43 id=43 data-nosnippet>43</a></span><span class="kw">pub struct </span>Sample {
+<a href=#44 id=44 data-nosnippet>44</a>    <span class="doccomment">/// The agent's total CPU time (user and kernel, all threads), in
+<a href=#45 id=45 data-nosnippet>45</a>    /// microseconds.
+<a href=#46 id=46 data-nosnippet>46</a>    </span><span class="kw">pub </span>agent_cpu_us: <span class="prelude-ty">Option</span>&lt;u64&gt;,
+<a href=#47 id=47 data-nosnippet>47</a>    <span class="doccomment">/// The system's busy and total CPU time, in any common unit.
+<a href=#48 id=48 data-nosnippet>48</a>    </span><span class="kw">pub </span>system_cpu: <span class="prelude-ty">Option</span>&lt;(u64, u64)&gt;,
+<a href=#49 id=49 data-nosnippet>49</a>    <span class="doccomment">/// The agent's resident memory, in bytes.
+<a href=#50 id=50 data-nosnippet>50</a>    </span><span class="kw">pub </span>memory_bytes: <span class="prelude-ty">Option</span>&lt;u64&gt;,
+<a href=#51 id=51 data-nosnippet>51</a>    <span class="doccomment">/// Free space on the agent's data volume, in bytes.
+<a href=#52 id=52 data-nosnippet>52</a>    </span><span class="kw">pub </span>free_disk_bytes: <span class="prelude-ty">Option</span>&lt;u64&gt;,
+<a href=#53 id=53 data-nosnippet>53</a>    <span class="doccomment">/// On battery, with this charge in percent. `None` on AC power or
+<a href=#54 id=54 data-nosnippet>54</a>    /// when unknown.
+<a href=#55 id=55 data-nosnippet>55</a>    </span><span class="kw">pub </span>battery_pct: <span class="prelude-ty">Option</span>&lt;u8&gt;,
+<a href=#56 id=56 data-nosnippet>56</a>}
+<a href=#57 id=57 data-nosnippet>57</a>
+<a href=#58 id=58 data-nosnippet>58</a><span class="doccomment">/// Reads the resources. Called off the async workers.
+<a href=#59 id=59 data-nosnippet>59</a></span><span class="kw">pub trait </span>Probe: Send + Sync {
+<a href=#60 id=60 data-nosnippet>60</a>    <span class="doccomment">/// One reading now.
+<a href=#61 id=61 data-nosnippet>61</a>    </span><span class="kw">fn </span>sample(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; Sample;
+<a href=#62 id=62 data-nosnippet>62</a>}
+<a href=#63 id=63 data-nosnippet>63</a>
+<a href=#64 id=64 data-nosnippet>64</a><span class="doccomment">/// Measures nothing: the probe where the platform has none.
+<a href=#65 id=65 data-nosnippet>65</a></span><span class="attr">#[derive(Debug, Default, Clone, Copy)]
+<a href=#66 id=66 data-nosnippet>66</a></span><span class="kw">pub struct </span>NoProbe;
+<a href=#67 id=67 data-nosnippet>67</a>
+<a href=#68 id=68 data-nosnippet>68</a><span class="kw">impl </span>Probe <span class="kw">for </span>NoProbe {
+<a href=#69 id=69 data-nosnippet>69</a>    <span class="kw">fn </span>sample(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; Sample {
+<a href=#70 id=70 data-nosnippet>70</a>        Sample::default()
+<a href=#71 id=71 data-nosnippet>71</a>    }
+<a href=#72 id=72 data-nosnippet>72</a>}
+<a href=#73 id=73 data-nosnippet>73</a>
+<a href=#74 id=74 data-nosnippet>74</a><span class="doccomment">/// The pure governor: turns samples into a decision.
+<a href=#75 id=75 data-nosnippet>75</a></span><span class="attr">#[derive(Debug, Clone)]
+<a href=#76 id=76 data-nosnippet>76</a></span><span class="kw">pub struct </span>Governor {
+<a href=#77 id=77 data-nosnippet>77</a>    budgets: Budgets,
+<a href=#78 id=78 data-nosnippet>78</a>    cpus: u32,
+<a href=#79 id=79 data-nosnippet>79</a>    <span class="doccomment">/// (monotonic µs, agent CPU µs), oldest first, spanning the window.
+<a href=#80 id=80 data-nosnippet>80</a>    </span>cpu: VecDeque&lt;(u64, u64)&gt;,
+<a href=#81 id=81 data-nosnippet>81</a>    last_system: <span class="prelude-ty">Option</span>&lt;(u64, u64)&gt;,
+<a href=#82 id=82 data-nosnippet>82</a>    busy_since: <span class="prelude-ty">Option</span>&lt;u64&gt;,
+<a href=#83 id=83 data-nosnippet>83</a>}
+<a href=#84 id=84 data-nosnippet>84</a>
+<a href=#85 id=85 data-nosnippet>85</a><span class="kw">impl </span>Governor {
+<a href=#86 id=86 data-nosnippet>86</a>    <span class="doccomment">/// A governor for `budgets` on a machine with `cpus` logical CPUs.
+<a href=#87 id=87 data-nosnippet>87</a>    </span><span class="attr">#[must_use]
+<a href=#88 id=88 data-nosnippet>88</a>    </span><span class="kw">pub fn </span>new(budgets: Budgets, cpus: u32) -&gt; <span class="self">Self </span>{
+<a href=#89 id=89 data-nosnippet>89</a>        <span class="self">Self </span>{
+<a href=#90 id=90 data-nosnippet>90</a>            budgets,
+<a href=#91 id=91 data-nosnippet>91</a>            cpus: cpus.max(<span class="number">1</span>),
+<a href=#92 id=92 data-nosnippet>92</a>            cpu: VecDeque::new(),
+<a href=#93 id=93 data-nosnippet>93</a>            last_system: <span class="prelude-val">None</span>,
+<a href=#94 id=94 data-nosnippet>94</a>            busy_since: <span class="prelude-val">None</span>,
+<a href=#95 id=95 data-nosnippet>95</a>        }
+<a href=#96 id=96 data-nosnippet>96</a>    }
+<a href=#97 id=97 data-nosnippet>97</a>
+<a href=#98 id=98 data-nosnippet>98</a>    <span class="doccomment">/// The budgets.
+<a href=#99 id=99 data-nosnippet>99</a>    </span><span class="attr">#[must_use]
+<a href=#100 id=100 data-nosnippet>100</a>    </span><span class="kw">pub const fn </span>budgets(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; <span class="kw-2">&amp;</span>Budgets {
+<a href=#101 id=101 data-nosnippet>101</a>        <span class="kw-2">&amp;</span><span class="self">self</span>.budgets
+<a href=#102 id=102 data-nosnippet>102</a>    }
+<a href=#103 id=103 data-nosnippet>103</a>
+<a href=#104 id=104 data-nosnippet>104</a>    <span class="doccomment">/// Replaces the active budgets (#446).
+<a href=#105 id=105 data-nosnippet>105</a>    </span><span class="kw">pub fn </span>set_budgets(<span class="kw-2">&amp;mut </span><span class="self">self</span>, budgets: Budgets) {
+<a href=#106 id=106 data-nosnippet>106</a>        <span class="self">self</span>.budgets = budgets;
+<a href=#107 id=107 data-nosnippet>107</a>    }
+<a href=#108 id=108 data-nosnippet>108</a>
+<a href=#109 id=109 data-nosnippet>109</a>    <span class="doccomment">/// Records `s`, taken at `now`, and returns the decision and the
+<a href=#110 id=110 data-nosnippet>110</a>    /// signals it was made from.
+<a href=#111 id=111 data-nosnippet>111</a>    </span><span class="kw">pub fn </span>observe(<span class="kw-2">&amp;mut </span><span class="self">self</span>, s: <span class="kw-2">&amp;</span>Sample, now: MonotonicTime) -&gt; (Decision, Signals) {
+<a href=#112 id=112 data-nosnippet>112</a>        <span class="kw">let </span>window = u64::try_from(CPU_WINDOW.as_micros()).unwrap_or(u64::MAX);
+<a href=#113 id=113 data-nosnippet>113</a>        <span class="kw">if let </span><span class="prelude-val">Some</span>(cpu) = s.agent_cpu_us {
+<a href=#114 id=114 data-nosnippet>114</a>            <span class="comment">// A counter that went backwards (a new process) starts again.
+<a href=#115 id=115 data-nosnippet>115</a>            </span><span class="kw">if </span><span class="self">self</span>.cpu.back().is_some_and(|<span class="kw-2">&amp;</span>(t, c)| c &gt; cpu || t &gt; now.<span class="number">0</span>) {
+<a href=#116 id=116 data-nosnippet>116</a>                <span class="self">self</span>.cpu.clear();
+<a href=#117 id=117 data-nosnippet>117</a>            }
+<a href=#118 id=118 data-nosnippet>118</a>            <span class="self">self</span>.cpu.push_back((now.<span class="number">0</span>, cpu));
+<a href=#119 id=119 data-nosnippet>119</a>            <span class="kw">while </span><span class="self">self
+<a href=#120 id=120 data-nosnippet>120</a>                </span>.cpu
+<a href=#121 id=121 data-nosnippet>121</a>                .get(<span class="number">1</span>)
+<a href=#122 id=122 data-nosnippet>122</a>                .is_some_and(|<span class="kw-2">&amp;</span>(t, <span class="kw">_</span>)| now.<span class="number">0</span>.saturating_sub(t) &gt;= window)
+<a href=#123 id=123 data-nosnippet>123</a>            {
+<a href=#124 id=124 data-nosnippet>124</a>                <span class="self">self</span>.cpu.pop_front();
+<a href=#125 id=125 data-nosnippet>125</a>            }
+<a href=#126 id=126 data-nosnippet>126</a>        }
+<a href=#127 id=127 data-nosnippet>127</a>        <span class="kw">let </span>cpu_avg_bp = <span class="kw">match </span>(<span class="self">self</span>.cpu.front(), <span class="self">self</span>.cpu.back()) {
+<a href=#128 id=128 data-nosnippet>128</a>            (<span class="prelude-val">Some</span>(<span class="kw-2">&amp;</span>(t0, c0)), <span class="prelude-val">Some</span>(<span class="kw-2">&amp;</span>(t1, c1))) <span class="kw">if </span>t1 &gt; t0 =&gt; {
+<a href=#129 id=129 data-nosnippet>129</a>                <span class="kw">let </span>wall = u128::from(t1 - t0) * u128::from(<span class="self">self</span>.cpus);
+<a href=#130 id=130 data-nosnippet>130</a>                u32::try_from(u128::from(c1 - c0) * <span class="number">10_000 </span>/ wall).ok()
+<a href=#131 id=131 data-nosnippet>131</a>            }
+<a href=#132 id=132 data-nosnippet>132</a>            <span class="kw">_ </span>=&gt; <span class="prelude-val">None</span>,
+<a href=#133 id=133 data-nosnippet>133</a>        };
+<a href=#134 id=134 data-nosnippet>134</a>        <span class="kw">let </span><span class="kw-2">mut </span>system_busy_secs = <span class="number">0</span>;
+<a href=#135 id=135 data-nosnippet>135</a>        <span class="kw">if let </span><span class="prelude-val">Some</span>((busy, total)) = s.system_cpu {
+<a href=#136 id=136 data-nosnippet>136</a>            <span class="kw">if let </span><span class="prelude-val">Some</span>((b0, t0)) = <span class="self">self</span>.last_system
+<a href=#137 id=137 data-nosnippet>137</a>                &amp;&amp; total &gt; t0
+<a href=#138 id=138 data-nosnippet>138</a>                &amp;&amp; busy &gt;= b0
+<a href=#139 id=139 data-nosnippet>139</a>            {
+<a href=#140 id=140 data-nosnippet>140</a>                <span class="kw">let </span>pct = (busy - b0).saturating_mul(<span class="number">100</span>) / (total - t0);
+<a href=#141 id=141 data-nosnippet>141</a>                <span class="kw">if </span>pct &gt; u64::from(schedule::SYSTEM_BUSY_PCT) {
+<a href=#142 id=142 data-nosnippet>142</a>                    <span class="kw">let </span>since = <span class="kw-2">*</span><span class="self">self</span>.busy_since.get_or_insert(now.<span class="number">0</span>);
+<a href=#143 id=143 data-nosnippet>143</a>                    system_busy_secs = now.<span class="number">0</span>.saturating_sub(since) / <span class="number">1_000_000</span>;
+<a href=#144 id=144 data-nosnippet>144</a>                } <span class="kw">else </span>{
+<a href=#145 id=145 data-nosnippet>145</a>                    <span class="self">self</span>.busy_since = <span class="prelude-val">None</span>;
+<a href=#146 id=146 data-nosnippet>146</a>                }
+<a href=#147 id=147 data-nosnippet>147</a>            }
+<a href=#148 id=148 data-nosnippet>148</a>            <span class="self">self</span>.last_system = <span class="prelude-val">Some</span>((busy, total));
+<a href=#149 id=149 data-nosnippet>149</a>        }
+<a href=#150 id=150 data-nosnippet>150</a>        <span class="kw">let </span>mb = |b: u64| b / (<span class="number">1 </span>&lt;&lt; <span class="number">20</span>);
+<a href=#151 id=151 data-nosnippet>151</a>        <span class="kw">let </span>signals = Signals {
+<a href=#152 id=152 data-nosnippet>152</a>            memory_mb: s
+<a href=#153 id=153 data-nosnippet>153</a>                .memory_bytes
+<a href=#154 id=154 data-nosnippet>154</a>                .map(|b| u32::try_from(mb(b)).unwrap_or(u32::MAX)),
+<a href=#155 id=155 data-nosnippet>155</a>            free_disk_mb: s.free_disk_bytes.map(mb),
+<a href=#156 id=156 data-nosnippet>156</a>            cpu_avg_bp,
+<a href=#157 id=157 data-nosnippet>157</a>            system_busy_secs,
+<a href=#158 id=158 data-nosnippet>158</a>            battery_pct: s.battery_pct,
+<a href=#159 id=159 data-nosnippet>159</a>            user_active: <span class="bool-val">false</span>,
+<a href=#160 id=160 data-nosnippet>160</a>            presentation: <span class="bool-val">false</span>,
+<a href=#161 id=161 data-nosnippet>161</a>        };
+<a href=#162 id=162 data-nosnippet>162</a>        (schedule::decide(<span class="kw-2">&amp;</span><span class="self">self</span>.budgets, <span class="kw-2">&amp;</span>signals), signals)
+<a href=#163 id=163 data-nosnippet>163</a>    }
+<a href=#164 id=164 data-nosnippet>164</a>}
+<a href=#165 id=165 data-nosnippet>165</a>
+<a href=#166 id=166 data-nosnippet>166</a><span class="doccomment">/// The health for a decision.
+<a href=#167 id=167 data-nosnippet>167</a></span><span class="attr">#[must_use]
+<a href=#168 id=168 data-nosnippet>168</a></span><span class="kw">pub fn </span>health_of(d: Decision) -&gt; Health {
+<a href=#169 id=169 data-nosnippet>169</a>    <span class="kw">match </span>d {
+<a href=#170 id=170 data-nosnippet>170</a>        Decision::Pause(PauseReason::LowDisk) =&gt; Health::Degraded(
+<a href=#171 id=171 data-nosnippet>171</a>            <span class="string">"LowDisk: free space is below disk_space_min_free_mb; background scans are paused"
+<a href=#172 id=172 data-nosnippet>172</a>                </span>.into(),
+<a href=#173 id=173 data-nosnippet>173</a>        ),
+<a href=#174 id=174 data-nosnippet>174</a>        Decision::Pause(PauseReason::MemoryHard) =&gt; Health::Degraded(
+<a href=#175 id=175 data-nosnippet>175</a>            <span class="string">"MemoryHard: agent memory is above memory_hard_mb; background scans are paused"</span>.into(),
+<a href=#176 id=176 data-nosnippet>176</a>        ),
+<a href=#177 id=177 data-nosnippet>177</a>        <span class="kw">_ </span>=&gt; Health::Healthy,
+<a href=#178 id=178 data-nosnippet>178</a>    }
+<a href=#179 id=179 data-nosnippet>179</a>}
+<a href=#180 id=180 data-nosnippet>180</a>
+<a href=#181 id=181 data-nosnippet>181</a><span class="kw">fn </span>combine_health(base: Health, refusals: <span class="kw-2">&amp;</span>[String]) -&gt; Health {
+<a href=#182 id=182 data-nosnippet>182</a>    <span class="kw">if </span>refusals.is_empty() {
+<a href=#183 id=183 data-nosnippet>183</a>        <span class="kw">return </span>base;
+<a href=#184 id=184 data-nosnippet>184</a>    }
+<a href=#185 id=185 data-nosnippet>185</a>    <span class="kw">let </span>summary = <span class="macro">format!</span>(
+<a href=#186 id=186 data-nosnippet>186</a>        <span class="string">"PerfPolicyRefused: {} item(s) refused ({})"</span>,
+<a href=#187 id=187 data-nosnippet>187</a>        refusals.len(),
+<a href=#188 id=188 data-nosnippet>188</a>        refusals.join(<span class="string">"; "</span>)
+<a href=#189 id=189 data-nosnippet>189</a>    );
+<a href=#190 id=190 data-nosnippet>190</a>    <span class="kw">match </span>base {
+<a href=#191 id=191 data-nosnippet>191</a>        Health::Healthy =&gt; Health::Degraded(summary),
+<a href=#192 id=192 data-nosnippet>192</a>        Health::Degraded(m) =&gt; Health::Degraded(<span class="macro">format!</span>(<span class="string">"{m}; {summary}"</span>)),
+<a href=#193 id=193 data-nosnippet>193</a>        Health::Unhealthy(m) =&gt; Health::Unhealthy(<span class="macro">format!</span>(<span class="string">"{m}; {summary}"</span>)),
+<a href=#194 id=194 data-nosnippet>194</a>    }
+<a href=#195 id=195 data-nosnippet>195</a>}
+<a href=#196 id=196 data-nosnippet>196</a>
+<a href=#197 id=197 data-nosnippet>197</a><span class="attr">#[derive(Debug, Default)]
+<a href=#198 id=198 data-nosnippet>198</a></span><span class="kw">struct </span>PolicyState {
+<a href=#199 id=199 data-nosnippet>199</a>    last_applied: <span class="prelude-ty">Option</span>&lt;(u64, Load)&gt;,
+<a href=#200 id=200 data-nosnippet>200</a>    refusals: Vec&lt;String&gt;,
+<a href=#201 id=201 data-nosnippet>201</a>}
+<a href=#202 id=202 data-nosnippet>202</a>
+<a href=#203 id=203 data-nosnippet>203</a><span class="doccomment">/// The `resources` subsystem.
+<a href=#204 id=204 data-nosnippet>204</a></span><span class="kw">pub struct </span>ResourceGovernor {
+<a href=#205 id=205 data-nosnippet>205</a>    class: DeviceClass,
+<a href=#206 id=206 data-nosnippet>206</a>    governor: Mutex&lt;Governor&gt;,
+<a href=#207 id=207 data-nosnippet>207</a>    probe: Arc&lt;<span class="kw">dyn </span>Probe&gt;,
+<a href=#208 id=208 data-nosnippet>208</a>    clock: Arc&lt;<span class="kw">dyn </span>Clock + Send + Sync&gt;,
+<a href=#209 id=209 data-nosnippet>209</a>    decision: Arc&lt;SharedDecision&gt;,
+<a href=#210 id=210 data-nosnippet>210</a>    io_bytes_per_sec: Arc&lt;AtomicU64&gt;,
+<a href=#211 id=211 data-nosnippet>211</a>    exclusions: Arc&lt;Mutex&lt;Exclusions&gt;&gt;,
+<a href=#212 id=212 data-nosnippet>212</a>    protected: Protected,
+<a href=#213 id=213 data-nosnippet>213</a>    cache: <span class="prelude-ty">Option</span>&lt;Arc&lt;PolicyCache&gt;&gt;,
+<a href=#214 id=214 data-nosnippet>214</a>    policy_state: Mutex&lt;PolicyState&gt;,
+<a href=#215 id=215 data-nosnippet>215</a>    health: Mutex&lt;Health&gt;,
+<a href=#216 id=216 data-nosnippet>216</a>}
+<a href=#217 id=217 data-nosnippet>217</a>
+<a href=#218 id=218 data-nosnippet>218</a><span class="kw">impl </span>std::fmt::Debug <span class="kw">for </span>ResourceGovernor {
+<a href=#219 id=219 data-nosnippet>219</a>    <span class="kw">fn </span>fmt(<span class="kw-2">&amp;</span><span class="self">self</span>, f: <span class="kw-2">&amp;mut </span>std::fmt::Formatter&lt;<span class="lifetime">'_</span>&gt;) -&gt; std::fmt::Result {
+<a href=#220 id=220 data-nosnippet>220</a>        f.debug_struct(<span class="string">"ResourceGovernor"</span>)
+<a href=#221 id=221 data-nosnippet>221</a>            .field(<span class="string">"class"</span>, <span class="kw-2">&amp;</span><span class="self">self</span>.class)
+<a href=#222 id=222 data-nosnippet>222</a>            .field(<span class="string">"decision"</span>, <span class="kw-2">&amp;</span><span class="self">self</span>.decision.get())
+<a href=#223 id=223 data-nosnippet>223</a>            .finish_non_exhaustive()
+<a href=#224 id=224 data-nosnippet>224</a>    }
+<a href=#225 id=225 data-nosnippet>225</a>}
+<a href=#226 id=226 data-nosnippet>226</a>
+<a href=#227 id=227 data-nosnippet>227</a><span class="kw">impl </span>ResourceGovernor {
+<a href=#228 id=228 data-nosnippet>228</a>    <span class="doccomment">/// The subsystem's name.
+<a href=#229 id=229 data-nosnippet>229</a>    </span><span class="kw">pub const </span>NAME: <span class="kw-2">&amp;</span><span class="lifetime">'static </span>str = <span class="string">"resources"</span>;
+<a href=#230 id=230 data-nosnippet>230</a>
+<a href=#231 id=231 data-nosnippet>231</a>    <span class="doccomment">/// A governor for `budgets`, reading `probe` on `clock`.
+<a href=#232 id=232 data-nosnippet>232</a>    </span><span class="kw">pub fn </span>new(
+<a href=#233 id=233 data-nosnippet>233</a>        budgets: Budgets,
+<a href=#234 id=234 data-nosnippet>234</a>        probe: Arc&lt;<span class="kw">dyn </span>Probe&gt;,
+<a href=#235 id=235 data-nosnippet>235</a>        clock: Arc&lt;<span class="kw">dyn </span>Clock + Send + Sync&gt;,
+<a href=#236 id=236 data-nosnippet>236</a>    ) -&gt; <span class="self">Self </span>{
+<a href=#237 id=237 data-nosnippet>237</a>        <span class="kw">let </span>cpus = std::thread::available_parallelism()
+<a href=#238 id=238 data-nosnippet>238</a>            .map_or(<span class="number">1</span>, |n| u32::try_from(n.get()).unwrap_or(u32::MAX));
+<a href=#239 id=239 data-nosnippet>239</a>        <span class="kw">let </span>io = budgets.io_bytes_per_sec();
+<a href=#240 id=240 data-nosnippet>240</a>        <span class="self">Self </span>{
+<a href=#241 id=241 data-nosnippet>241</a>            class: DeviceClass::Workstation,
+<a href=#242 id=242 data-nosnippet>242</a>            governor: Mutex::new(Governor::new(budgets, cpus)),
+<a href=#243 id=243 data-nosnippet>243</a>            probe,
+<a href=#244 id=244 data-nosnippet>244</a>            clock,
+<a href=#245 id=245 data-nosnippet>245</a>            decision: Arc::new(SharedDecision::new(budgets.cpu_burst_bp)),
+<a href=#246 id=246 data-nosnippet>246</a>            io_bytes_per_sec: Arc::new(AtomicU64::new(io)),
+<a href=#247 id=247 data-nosnippet>247</a>            exclusions: Arc::new(Mutex::new(Exclusions::default())),
+<a href=#248 id=248 data-nosnippet>248</a>            protected: Protected::current(<span class="kw-2">&amp;</span>[]),
+<a href=#249 id=249 data-nosnippet>249</a>            cache: <span class="prelude-val">None</span>,
+<a href=#250 id=250 data-nosnippet>250</a>            policy_state: Mutex::new(PolicyState::default()),
+<a href=#251 id=251 data-nosnippet>251</a>            health: Mutex::new(Health::Healthy),
+<a href=#252 id=252 data-nosnippet>252</a>        }
 <a href=#253 id=253 data-nosnippet>253</a>    }
-<a href=#254 id=254 data-nosnippet>254</a>}
-<a href=#255 id=255 data-nosnippet>255</a>
-<a href=#256 id=256 data-nosnippet>256</a><span class="kw">impl </span>Subsystem <span class="kw">for </span>ResourceGovernor {
-<a href=#257 id=257 data-nosnippet>257</a>    <span class="kw">fn </span>name(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; <span class="kw-2">&amp;</span><span class="lifetime">'static </span>str {
-<a href=#258 id=258 data-nosnippet>258</a>        <span class="self">Self</span>::NAME
-<a href=#259 id=259 data-nosnippet>259</a>    }
-<a href=#260 id=260 data-nosnippet>260</a>
-<a href=#261 id=261 data-nosnippet>261</a>    <span class="kw">fn </span>criticality(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; Criticality {
-<a href=#262 id=262 data-nosnippet>262</a>        Criticality::NonCritical
-<a href=#263 id=263 data-nosnippet>263</a>    }
-<a href=#264 id=264 data-nosnippet>264</a>
-<a href=#265 id=265 data-nosnippet>265</a>    <span class="kw">fn </span>run(<span class="self">self</span>: Arc&lt;<span class="self">Self</span>&gt;, ctx: SubsystemContext) -&gt; BoxFuture&lt;<span class="prelude-ty">Result</span>&lt;(), SubsystemError&gt;&gt; {
-<a href=#266 id=266 data-nosnippet>266</a>        Box::pin(<span class="kw">async move </span>{
-<a href=#267 id=267 data-nosnippet>267</a>            ctx.set_ready();
-<a href=#268 id=268 data-nosnippet>268</a>            <span class="kw">let </span><span class="kw-2">mut </span>tick = tokio::time::interval(SAMPLE_INTERVAL);
-<a href=#269 id=269 data-nosnippet>269</a>            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-<a href=#270 id=270 data-nosnippet>270</a>            <span class="kw">loop </span>{
-<a href=#271 id=271 data-nosnippet>271</a>                <span class="macro">tokio::select!</span> {
-<a href=#272 id=272 data-nosnippet>272</a>                    <span class="kw">_ </span>= ctx.stopped() =&gt; <span class="kw">return </span><span class="prelude-val">Ok</span>(()),
-<a href=#273 id=273 data-nosnippet>273</a>                    <span class="kw">_ </span>= tick.tick() =&gt; {
-<a href=#274 id=274 data-nosnippet>274</a>                        <span class="kw">let </span>this = Arc::clone(<span class="kw-2">&amp;</span><span class="self">self</span>);
-<a href=#275 id=275 data-nosnippet>275</a>                        tokio::task::spawn_blocking(<span class="kw">move </span>|| this.sample())
-<a href=#276 id=276 data-nosnippet>276</a>                            .<span class="kw">await
-<a href=#277 id=277 data-nosnippet>277</a>                            </span>.map_err(|e| SubsystemError::new(<span class="macro">format!</span>(<span class="string">"resource sample: {e}"</span>)))<span class="question-mark">?</span>;
-<a href=#278 id=278 data-nosnippet>278</a>                    }
-<a href=#279 id=279 data-nosnippet>279</a>                }
-<a href=#280 id=280 data-nosnippet>280</a>            }
-<a href=#281 id=281 data-nosnippet>281</a>        })
-<a href=#282 id=282 data-nosnippet>282</a>    }
-<a href=#283 id=283 data-nosnippet>283</a>
-<a href=#284 id=284 data-nosnippet>284</a>    <span class="kw">fn </span>health(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; Health {
-<a href=#285 id=285 data-nosnippet>285</a>        <span class="self">self</span>.health
-<a href=#286 id=286 data-nosnippet>286</a>            .lock()
-<a href=#287 id=287 data-nosnippet>287</a>            .unwrap_or_else(PoisonError::into_inner)
-<a href=#288 id=288 data-nosnippet>288</a>            .clone()
-<a href=#289 id=289 data-nosnippet>289</a>    }
-<a href=#290 id=290 data-nosnippet>290</a>}
-<a href=#291 id=291 data-nosnippet>291</a>
-<a href=#292 id=292 data-nosnippet>292</a><span class="doccomment">/// The Windows probe, through `crate::ffi`.
-<a href=#293 id=293 data-nosnippet>293</a></span><span class="attr">#[cfg(windows)]
-<a href=#294 id=294 data-nosnippet>294</a>#[derive(Debug)]
-<a href=#295 id=295 data-nosnippet>295</a></span><span class="kw">pub struct </span>WindowsProbe {
-<a href=#296 id=296 data-nosnippet>296</a>    data_dir: <span class="prelude-ty">Option</span>&lt;std::path::PathBuf&gt;,
-<a href=#297 id=297 data-nosnippet>297</a>}
-<a href=#298 id=298 data-nosnippet>298</a>
-<a href=#299 id=299 data-nosnippet>299</a><span class="attr">#[cfg(windows)]
-<a href=#300 id=300 data-nosnippet>300</a></span><span class="kw">impl </span>WindowsProbe {
-<a href=#301 id=301 data-nosnippet>301</a>    <span class="doccomment">/// A probe measuring free space where the agent keeps its data.
-<a href=#302 id=302 data-nosnippet>302</a>    </span><span class="attr">#[must_use]
-<a href=#303 id=303 data-nosnippet>303</a>    </span><span class="kw">pub fn </span>new() -&gt; <span class="self">Self </span>{
-<a href=#304 id=304 data-nosnippet>304</a>        <span class="self">Self </span>{
-<a href=#305 id=305 data-nosnippet>305</a>            data_dir: <span class="kw">crate</span>::config::default_path()
-<a href=#306 id=306 data-nosnippet>306</a>                .ok()
-<a href=#307 id=307 data-nosnippet>307</a>                .flatten()
-<a href=#308 id=308 data-nosnippet>308</a>                .and_then(|p| p.parent().map(std::path::Path::to_path_buf)),
-<a href=#309 id=309 data-nosnippet>309</a>        }
-<a href=#310 id=310 data-nosnippet>310</a>    }
-<a href=#311 id=311 data-nosnippet>311</a>}
-<a href=#312 id=312 data-nosnippet>312</a>
-<a href=#313 id=313 data-nosnippet>313</a><span class="attr">#[cfg(windows)]
-<a href=#314 id=314 data-nosnippet>314</a></span><span class="kw">impl </span>Default <span class="kw">for </span>WindowsProbe {
-<a href=#315 id=315 data-nosnippet>315</a>    <span class="kw">fn </span>default() -&gt; <span class="self">Self </span>{
-<a href=#316 id=316 data-nosnippet>316</a>        <span class="self">Self</span>::new()
-<a href=#317 id=317 data-nosnippet>317</a>    }
-<a href=#318 id=318 data-nosnippet>318</a>}
-<a href=#319 id=319 data-nosnippet>319</a>
-<a href=#320 id=320 data-nosnippet>320</a><span class="attr">#[cfg(windows)]
-<a href=#321 id=321 data-nosnippet>321</a></span><span class="kw">impl </span>Probe <span class="kw">for </span>WindowsProbe {
-<a href=#322 id=322 data-nosnippet>322</a>    <span class="kw">fn </span>sample(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; Sample {
-<a href=#323 id=323 data-nosnippet>323</a>        <span class="kw">let </span>r = <span class="kw">crate</span>::ffi::resource_sample(<span class="self">self</span>.data_dir.as_deref());
-<a href=#324 id=324 data-nosnippet>324</a>        Sample {
-<a href=#325 id=325 data-nosnippet>325</a>            agent_cpu_us: r.agent_cpu_us,
-<a href=#326 id=326 data-nosnippet>326</a>            system_cpu: r.system_cpu,
-<a href=#327 id=327 data-nosnippet>327</a>            memory_bytes: r.memory_bytes,
-<a href=#328 id=328 data-nosnippet>328</a>            free_disk_bytes: r.free_disk_bytes,
-<a href=#329 id=329 data-nosnippet>329</a>            battery_pct: r.battery_pct,
-<a href=#330 id=330 data-nosnippet>330</a>        }
-<a href=#331 id=331 data-nosnippet>331</a>    }
-<a href=#332 id=332 data-nosnippet>332</a>}
-<a href=#333 id=333 data-nosnippet>333</a>
-<a href=#334 id=334 data-nosnippet>334</a><span class="attr">#[cfg(test)]
-<a href=#335 id=335 data-nosnippet>335</a></span><span class="kw">mod </span>tests {
-<a href=#336 id=336 data-nosnippet>336</a>    <span class="kw">use super</span>::<span class="kw-2">*</span>;
-<a href=#337 id=337 data-nosnippet>337</a>    <span class="kw">use </span><span class="kw">crate</span>::profile::DeviceClass;
-<a href=#338 id=338 data-nosnippet>338</a>
-<a href=#339 id=339 data-nosnippet>339</a>    <span class="kw">const </span>S: u64 = <span class="number">1_000_000</span>;
-<a href=#340 id=340 data-nosnippet>340</a>
-<a href=#341 id=341 data-nosnippet>341</a>    <span class="kw">fn </span>ws() -&gt; Budgets {
-<a href=#342 id=342 data-nosnippet>342</a>        Budgets::for_class(DeviceClass::Workstation)
-<a href=#343 id=343 data-nosnippet>343</a>    }
-<a href=#344 id=344 data-nosnippet>344</a>
-<a href=#345 id=345 data-nosnippet>345</a>    <span class="attr">#[test]
-<a href=#346 id=346 data-nosnippet>346</a>    </span><span class="kw">fn </span>the_cpu_average_spans_five_minutes_on_every_cpu() {
-<a href=#347 id=347 data-nosnippet>347</a>        <span class="kw">let </span><span class="kw-2">mut </span>g = Governor::new(ws(), <span class="number">4</span>);
-<a href=#348 id=348 data-nosnippet>348</a>        <span class="kw">let </span><span class="kw-2">mut </span>d = Decision::Pause(PauseReason::LowDisk);
-<a href=#349 id=349 data-nosnippet>349</a>        <span class="comment">// 2% of 4 CPUs is 80 ms of CPU per second.
-<a href=#350 id=350 data-nosnippet>350</a>        </span><span class="kw">for </span>i <span class="kw">in </span><span class="number">0</span>..=<span class="number">120u64 </span>{
-<a href=#351 id=351 data-nosnippet>351</a>            <span class="kw">let </span>s = Sample {
-<a href=#352 id=352 data-nosnippet>352</a>                agent_cpu_us: <span class="prelude-val">Some</span>(i * <span class="number">5 </span>* <span class="number">80_000</span>),
-<a href=#353 id=353 data-nosnippet>353</a>                ..Sample::default()
-<a href=#354 id=354 data-nosnippet>354</a>            };
-<a href=#355 id=355 data-nosnippet>355</a>            <span class="kw">let </span>(next, signals) = g.observe(<span class="kw-2">&amp;</span>s, MonotonicTime(i * <span class="number">5 </span>* S));
-<a href=#356 id=356 data-nosnippet>356</a>            d = next;
-<a href=#357 id=357 data-nosnippet>357</a>            <span class="kw">if </span>i &gt; <span class="number">0 </span>{
-<a href=#358 id=358 data-nosnippet>358</a>                <span class="macro">assert_eq!</span>(signals.cpu_avg_bp, <span class="prelude-val">Some</span>(<span class="number">200</span>), <span class="string">"{i}"</span>);
-<a href=#359 id=359 data-nosnippet>359</a>            }
-<a href=#360 id=360 data-nosnippet>360</a>        }
-<a href=#361 id=361 data-nosnippet>361</a>        <span class="comment">// Over the 1% average: background work drops to the average budget.
-<a href=#362 id=362 data-nosnippet>362</a>        </span><span class="macro">assert_eq!</span>(
-<a href=#363 id=363 data-nosnippet>363</a>            d,
-<a href=#364 id=364 data-nosnippet>364</a>            Decision::Run {
-<a href=#365 id=365 data-nosnippet>365</a>                cpu_bp: <span class="number">100</span>,
-<a href=#366 id=366 data-nosnippet>366</a>                shrink_caches: <span class="bool-val">false
-<a href=#367 id=367 data-nosnippet>367</a>            </span>}
-<a href=#368 id=368 data-nosnippet>368</a>        );
-<a href=#369 id=369 data-nosnippet>369</a>        <span class="comment">// The window keeps about 5 minutes.
-<a href=#370 id=370 data-nosnippet>370</a>        </span><span class="macro">assert!</span>(g.cpu.len() &lt;= <span class="number">62</span>, <span class="string">"{}"</span>, g.cpu.len());
-<a href=#371 id=371 data-nosnippet>371</a>        <span class="comment">// A counter that goes backwards starts again.
-<a href=#372 id=372 data-nosnippet>372</a>        </span><span class="kw">let </span>(<span class="kw">_</span>, s) = g.observe(
-<a href=#373 id=373 data-nosnippet>373</a>            <span class="kw-2">&amp;</span>Sample {
-<a href=#374 id=374 data-nosnippet>374</a>                agent_cpu_us: <span class="prelude-val">Some</span>(<span class="number">1</span>),
-<a href=#375 id=375 data-nosnippet>375</a>                ..Sample::default()
-<a href=#376 id=376 data-nosnippet>376</a>            },
-<a href=#377 id=377 data-nosnippet>377</a>            MonotonicTime(<span class="number">700 </span>* S),
-<a href=#378 id=378 data-nosnippet>378</a>        );
-<a href=#379 id=379 data-nosnippet>379</a>        <span class="macro">assert_eq!</span>(s.cpu_avg_bp, <span class="prelude-val">None</span>);
-<a href=#380 id=380 data-nosnippet>380</a>        <span class="macro">assert_eq!</span>(g.budgets().cpu_avg_bp, <span class="number">100</span>);
-<a href=#381 id=381 data-nosnippet>381</a>    }
-<a href=#382 id=382 data-nosnippet>382</a>
-<a href=#383 id=383 data-nosnippet>383</a>    <span class="attr">#[test]
-<a href=#384 id=384 data-nosnippet>384</a>    </span><span class="kw">fn </span>a_busy_system_pauses_after_thirty_seconds() {
-<a href=#385 id=385 data-nosnippet>385</a>        <span class="kw">let </span><span class="kw-2">mut </span>g = Governor::new(ws(), <span class="number">1</span>);
-<a href=#386 id=386 data-nosnippet>386</a>        <span class="kw">let </span>busy = |n: u64| Sample {
-<a href=#387 id=387 data-nosnippet>387</a>            system_cpu: <span class="prelude-val">Some</span>((n * <span class="number">90</span>, n * <span class="number">100</span>)),
-<a href=#388 id=388 data-nosnippet>388</a>            ..Sample::default()
-<a href=#389 id=389 data-nosnippet>389</a>        };
-<a href=#390 id=390 data-nosnippet>390</a>        <span class="macro">assert!</span>(g.observe(<span class="kw-2">&amp;</span>busy(<span class="number">0</span>), MonotonicTime(<span class="number">0</span>)).<span class="number">0</span>.runs());
-<a href=#391 id=391 data-nosnippet>391</a>        <span class="macro">assert!</span>(g.observe(<span class="kw-2">&amp;</span>busy(<span class="number">1</span>), MonotonicTime(<span class="number">5 </span>* S)).<span class="number">0</span>.runs());
-<a href=#392 id=392 data-nosnippet>392</a>        <span class="macro">assert!</span>(g.observe(<span class="kw-2">&amp;</span>busy(<span class="number">2</span>), MonotonicTime(<span class="number">20 </span>* S)).<span class="number">0</span>.runs());
-<a href=#393 id=393 data-nosnippet>393</a>        <span class="macro">assert_eq!</span>(
-<a href=#394 id=394 data-nosnippet>394</a>            g.observe(<span class="kw-2">&amp;</span>busy(<span class="number">3</span>), MonotonicTime(<span class="number">35 </span>* S)).<span class="number">0</span>,
-<a href=#395 id=395 data-nosnippet>395</a>            Decision::Pause(PauseReason::SystemBusy)
-<a href=#396 id=396 data-nosnippet>396</a>        );
-<a href=#397 id=397 data-nosnippet>397</a>        <span class="comment">// Calm again: runs.
-<a href=#398 id=398 data-nosnippet>398</a>        </span><span class="kw">let </span>calm = Sample {
-<a href=#399 id=399 data-nosnippet>399</a>            system_cpu: <span class="prelude-val">Some</span>((<span class="number">3 </span>* <span class="number">90 </span>+ <span class="number">10</span>, <span class="number">4 </span>* <span class="number">100</span>)),
-<a href=#400 id=400 data-nosnippet>400</a>            ..Sample::default()
-<a href=#401 id=401 data-nosnippet>401</a>        };
-<a href=#402 id=402 data-nosnippet>402</a>        <span class="macro">assert!</span>(g.observe(<span class="kw-2">&amp;</span>calm, MonotonicTime(<span class="number">40 </span>* S)).<span class="number">0</span>.runs());
-<a href=#403 id=403 data-nosnippet>403</a>    }
-<a href=#404 id=404 data-nosnippet>404</a>
-<a href=#405 id=405 data-nosnippet>405</a>    <span class="attr">#[test]
-<a href=#406 id=406 data-nosnippet>406</a>    </span><span class="kw">fn </span>disk_memory_and_battery_reach_the_decision_and_health() {
-<a href=#407 id=407 data-nosnippet>407</a>        <span class="kw">let </span><span class="kw-2">mut </span>g = Governor::new(ws(), <span class="number">1</span>);
-<a href=#408 id=408 data-nosnippet>408</a>        <span class="kw">let </span>low_disk = Sample {
-<a href=#409 id=409 data-nosnippet>409</a>            free_disk_bytes: <span class="prelude-val">Some</span>(<span class="number">512 </span>&lt;&lt; <span class="number">20</span>),
-<a href=#410 id=410 data-nosnippet>410</a>            ..Sample::default()
-<a href=#411 id=411 data-nosnippet>411</a>        };
-<a href=#412 id=412 data-nosnippet>412</a>        <span class="kw">let </span>(d, s) = g.observe(<span class="kw-2">&amp;</span>low_disk, MonotonicTime(<span class="number">0</span>));
-<a href=#413 id=413 data-nosnippet>413</a>        <span class="macro">assert_eq!</span>(s.free_disk_mb, <span class="prelude-val">Some</span>(<span class="number">512</span>));
-<a href=#414 id=414 data-nosnippet>414</a>        <span class="macro">assert_eq!</span>(d, Decision::Pause(PauseReason::LowDisk));
-<a href=#415 id=415 data-nosnippet>415</a>        <span class="macro">assert!</span>(<span class="macro">matches!</span>(health_of(d), Health::Degraded(m) <span class="kw">if </span>m.starts_with(<span class="string">"LowDisk"</span>)));
-<a href=#416 id=416 data-nosnippet>416</a>        <span class="kw">let </span>big = Sample {
-<a href=#417 id=417 data-nosnippet>417</a>            memory_bytes: <span class="prelude-val">Some</span>(<span class="number">401 </span>&lt;&lt; <span class="number">20</span>),
-<a href=#418 id=418 data-nosnippet>418</a>            ..Sample::default()
-<a href=#419 id=419 data-nosnippet>419</a>        };
-<a href=#420 id=420 data-nosnippet>420</a>        <span class="kw">let </span>d = g.observe(<span class="kw-2">&amp;</span>big, MonotonicTime(S)).<span class="number">0</span>;
-<a href=#421 id=421 data-nosnippet>421</a>        <span class="macro">assert!</span>(<span class="macro">matches!</span>(health_of(d), Health::Degraded(m) <span class="kw">if </span>m.starts_with(<span class="string">"MemoryHard"</span>)));
-<a href=#422 id=422 data-nosnippet>422</a>        <span class="kw">let </span>soft = Sample {
-<a href=#423 id=423 data-nosnippet>423</a>            memory_bytes: <span class="prelude-val">Some</span>(<span class="number">200 </span>&lt;&lt; <span class="number">20</span>),
-<a href=#424 id=424 data-nosnippet>424</a>            battery_pct: <span class="prelude-val">Some</span>(<span class="number">50</span>),
-<a href=#425 id=425 data-nosnippet>425</a>            ..Sample::default()
-<a href=#426 id=426 data-nosnippet>426</a>        };
-<a href=#427 id=427 data-nosnippet>427</a>        <span class="macro">assert_eq!</span>(
-<a href=#428 id=428 data-nosnippet>428</a>            g.observe(<span class="kw-2">&amp;</span>soft, MonotonicTime(<span class="number">2 </span>* S)).<span class="number">0</span>,
-<a href=#429 id=429 data-nosnippet>429</a>            Decision::Run {
-<a href=#430 id=430 data-nosnippet>430</a>                cpu_bp: <span class="number">2_500</span>,
-<a href=#431 id=431 data-nosnippet>431</a>                shrink_caches: <span class="bool-val">true
-<a href=#432 id=432 data-nosnippet>432</a>            </span>}
-<a href=#433 id=433 data-nosnippet>433</a>        );
-<a href=#434 id=434 data-nosnippet>434</a>        <span class="kw">let </span>flat = Sample {
-<a href=#435 id=435 data-nosnippet>435</a>            battery_pct: <span class="prelude-val">Some</span>(<span class="number">5</span>),
-<a href=#436 id=436 data-nosnippet>436</a>            ..Sample::default()
-<a href=#437 id=437 data-nosnippet>437</a>        };
-<a href=#438 id=438 data-nosnippet>438</a>        <span class="kw">let </span>d = g.observe(<span class="kw-2">&amp;</span>flat, MonotonicTime(<span class="number">3 </span>* S)).<span class="number">0</span>;
-<a href=#439 id=439 data-nosnippet>439</a>        <span class="macro">assert_eq!</span>(d, Decision::Pause(PauseReason::Battery));
-<a href=#440 id=440 data-nosnippet>440</a>        <span class="macro">assert_eq!</span>(health_of(d), Health::Healthy);
+<a href=#254 id=254 data-nosnippet>254</a>
+<a href=#255 id=255 data-nosnippet>255</a>    <span class="doccomment">/// The governor for this platform, with the budgets of `class`.
+<a href=#256 id=256 data-nosnippet>256</a>    </span><span class="attr">#[must_use]
+<a href=#257 id=257 data-nosnippet>257</a>    </span><span class="kw">pub fn </span>for_platform(class: DeviceClass) -&gt; <span class="self">Self </span>{
+<a href=#258 id=258 data-nosnippet>258</a>        <span class="attr">#[cfg(windows)]
+<a href=#259 id=259 data-nosnippet>259</a>        </span><span class="kw">let </span>probe: Arc&lt;<span class="kw">dyn </span>Probe&gt; = Arc::new(WindowsProbe::new());
+<a href=#260 id=260 data-nosnippet>260</a>        <span class="attr">#[cfg(not(windows))]
+<a href=#261 id=261 data-nosnippet>261</a>        </span><span class="kw">let </span>probe: Arc&lt;<span class="kw">dyn </span>Probe&gt; = Arc::new(NoProbe);
+<a href=#262 id=262 data-nosnippet>262</a>        <span class="kw">let </span><span class="kw-2">mut </span>g = <span class="self">Self</span>::new(
+<a href=#263 id=263 data-nosnippet>263</a>            Budgets::for_class(class),
+<a href=#264 id=264 data-nosnippet>264</a>            probe,
+<a href=#265 id=265 data-nosnippet>265</a>            Arc::new(<span class="kw">crate</span>::platform::SystemClock),
+<a href=#266 id=266 data-nosnippet>266</a>        );
+<a href=#267 id=267 data-nosnippet>267</a>        g.class = class;
+<a href=#268 id=268 data-nosnippet>268</a>        g
+<a href=#269 id=269 data-nosnippet>269</a>    }
+<a href=#270 id=270 data-nosnippet>270</a>
+<a href=#271 id=271 data-nosnippet>271</a>    <span class="doccomment">/// Uses `class` as the base device class when applying policy overrides.
+<a href=#272 id=272 data-nosnippet>272</a>    </span><span class="attr">#[must_use]
+<a href=#273 id=273 data-nosnippet>273</a>    </span><span class="kw">pub const fn </span>with_device_class(<span class="kw-2">mut </span><span class="self">self</span>, class: DeviceClass) -&gt; <span class="self">Self </span>{
+<a href=#274 id=274 data-nosnippet>274</a>        <span class="self">self</span>.class = class;
+<a href=#275 id=275 data-nosnippet>275</a>        <span class="self">self
+<a href=#276 id=276 data-nosnippet>276</a>    </span>}
+<a href=#277 id=277 data-nosnippet>277</a>
+<a href=#278 id=278 data-nosnippet>278</a>    <span class="doccomment">/// Uses `protected` when validating policy exclusions.
+<a href=#279 id=279 data-nosnippet>279</a>    </span><span class="attr">#[must_use]
+<a href=#280 id=280 data-nosnippet>280</a>    </span><span class="kw">pub fn </span>with_protected(<span class="kw-2">mut </span><span class="self">self</span>, protected: Protected) -&gt; <span class="self">Self </span>{
+<a href=#281 id=281 data-nosnippet>281</a>        <span class="self">self</span>.protected = protected;
+<a href=#282 id=282 data-nosnippet>282</a>        <span class="self">self
+<a href=#283 id=283 data-nosnippet>283</a>    </span>}
+<a href=#284 id=284 data-nosnippet>284</a>
+<a href=#285 id=285 data-nosnippet>285</a>    <span class="doccomment">/// Reads `perf.*` budget overrides and `exclusions.*` from `cache` (#446),
+<a href=#286 id=286 data-nosnippet>286</a>    /// applying the active policy immediately and re-applying whenever it
+<a href=#287 id=287 data-nosnippet>287</a>    /// changes.
+<a href=#288 id=288 data-nosnippet>288</a>    </span><span class="attr">#[must_use]
+<a href=#289 id=289 data-nosnippet>289</a>    </span><span class="kw">pub fn </span>with_policy_cache(<span class="kw-2">mut </span><span class="self">self</span>, cache: Arc&lt;PolicyCache&gt;) -&gt; <span class="self">Self </span>{
+<a href=#290 id=290 data-nosnippet>290</a>        <span class="self">self</span>.cache = <span class="prelude-val">Some</span>(cache);
+<a href=#291 id=291 data-nosnippet>291</a>        <span class="self">self</span>.apply_policy();
+<a href=#292 id=292 data-nosnippet>292</a>        <span class="self">self
+<a href=#293 id=293 data-nosnippet>293</a>    </span>}
+<a href=#294 id=294 data-nosnippet>294</a>
+<a href=#295 id=295 data-nosnippet>295</a>    <span class="doccomment">/// The decision the background throttles follow.
+<a href=#296 id=296 data-nosnippet>296</a>    </span><span class="attr">#[must_use]
+<a href=#297 id=297 data-nosnippet>297</a>    </span><span class="kw">pub fn </span>decision(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; Arc&lt;SharedDecision&gt; {
+<a href=#298 id=298 data-nosnippet>298</a>        Arc::clone(<span class="kw-2">&amp;</span><span class="self">self</span>.decision)
+<a href=#299 id=299 data-nosnippet>299</a>    }
+<a href=#300 id=300 data-nosnippet>300</a>
+<a href=#301 id=301 data-nosnippet>301</a>    <span class="doccomment">/// The live background read rate in bytes per second, updated when a
+<a href=#302 id=302 data-nosnippet>302</a>    /// policy overrides `perf.io_read_mbps_background` (#446).
+<a href=#303 id=303 data-nosnippet>303</a>    </span><span class="attr">#[must_use]
+<a href=#304 id=304 data-nosnippet>304</a>    </span><span class="kw">pub fn </span>io_bytes_per_sec(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; Arc&lt;AtomicU64&gt; {
+<a href=#305 id=305 data-nosnippet>305</a>        Arc::clone(<span class="kw-2">&amp;</span><span class="self">self</span>.io_bytes_per_sec)
+<a href=#306 id=306 data-nosnippet>306</a>    }
+<a href=#307 id=307 data-nosnippet>307</a>
+<a href=#308 id=308 data-nosnippet>308</a>    <span class="doccomment">/// The live validated performance exclusions from the running policy
+<a href=#309 id=309 data-nosnippet>309</a>    /// (#446).
+<a href=#310 id=310 data-nosnippet>310</a>    </span><span class="attr">#[must_use]
+<a href=#311 id=311 data-nosnippet>311</a>    </span><span class="kw">pub fn </span>exclusions(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; Arc&lt;Mutex&lt;Exclusions&gt;&gt; {
+<a href=#312 id=312 data-nosnippet>312</a>        Arc::clone(<span class="kw-2">&amp;</span><span class="self">self</span>.exclusions)
+<a href=#313 id=313 data-nosnippet>313</a>    }
+<a href=#314 id=314 data-nosnippet>314</a>
+<a href=#315 id=315 data-nosnippet>315</a>    <span class="doccomment">/// The budgets.
+<a href=#316 id=316 data-nosnippet>316</a>    </span><span class="attr">#[must_use]
+<a href=#317 id=317 data-nosnippet>317</a>    </span><span class="kw">pub fn </span>budgets(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; Budgets {
+<a href=#318 id=318 data-nosnippet>318</a>        <span class="kw-2">*</span><span class="self">self
+<a href=#319 id=319 data-nosnippet>319</a>            </span>.governor
+<a href=#320 id=320 data-nosnippet>320</a>            .lock()
+<a href=#321 id=321 data-nosnippet>321</a>            .unwrap_or_else(PoisonError::into_inner)
+<a href=#322 id=322 data-nosnippet>322</a>            .budgets()
+<a href=#323 id=323 data-nosnippet>323</a>    }
+<a href=#324 id=324 data-nosnippet>324</a>
+<a href=#325 id=325 data-nosnippet>325</a>    <span class="doccomment">/// Applies `perf.*` and `exclusions.*` from the attached [`PolicyCache`],
+<a href=#326 id=326 data-nosnippet>326</a>    /// recording any refused budgets or exclusions in health (#446).
+<a href=#327 id=327 data-nosnippet>327</a>    </span><span class="kw">pub fn </span>apply_policy(<span class="kw-2">&amp;</span><span class="self">self</span>) {
+<a href=#328 id=328 data-nosnippet>328</a>        <span class="kw">let </span><span class="prelude-val">Some</span>(cache) = <span class="kw-2">&amp;</span><span class="self">self</span>.cache <span class="kw">else </span>{
+<a href=#329 id=329 data-nosnippet>329</a>            <span class="kw">return</span>;
+<a href=#330 id=330 data-nosnippet>330</a>        };
+<a href=#331 id=331 data-nosnippet>331</a>        <span class="kw">let </span>active = cache.current();
+<a href=#332 id=332 data-nosnippet>332</a>        <span class="kw">let </span>key = (active.policy_version(), active.load());
+<a href=#333 id=333 data-nosnippet>333</a>        <span class="kw">let </span>handle = active.policy();
+<a href=#334 id=334 data-nosnippet>334</a>        <span class="kw">let </span>policy = <span class="kw-2">&amp;</span>handle.policy().document().policy;
+<a href=#335 id=335 data-nosnippet>335</a>        <span class="kw">let </span>now = <span class="self">self</span>.clock.now_utc().<span class="number">0</span>.div_euclid(<span class="number">1_000_000</span>);
+<a href=#336 id=336 data-nosnippet>336</a>        <span class="kw">let </span>generated_at = active
+<a href=#337 id=337 data-nosnippet>337</a>            .header()
+<a href=#338 id=338 data-nosnippet>338</a>            .map(|h| h.generated_at.div_euclid(<span class="number">1_000_000</span>));
+<a href=#339 id=339 data-nosnippet>339</a>        <span class="self">self</span>.apply_policy_inner(policy, generated_at, now, <span class="prelude-val">Some</span>(key));
+<a href=#340 id=340 data-nosnippet>340</a>    }
+<a href=#341 id=341 data-nosnippet>341</a>
+<a href=#342 id=342 data-nosnippet>342</a>    <span class="doccomment">/// Applies `perf.*` and `exclusions.*` from an explicit [`palisade_policy::model::Policy`]
+<a href=#343 id=343 data-nosnippet>343</a>    /// at `now` (seconds since epoch), recording any refused budgets or
+<a href=#344 id=344 data-nosnippet>344</a>    /// exclusions in health (#446).
+<a href=#345 id=345 data-nosnippet>345</a>    </span><span class="kw">pub fn </span>apply_policy_document(
+<a href=#346 id=346 data-nosnippet>346</a>        <span class="kw-2">&amp;</span><span class="self">self</span>,
+<a href=#347 id=347 data-nosnippet>347</a>        policy: <span class="kw-2">&amp;</span>palisade_policy::model::Policy,
+<a href=#348 id=348 data-nosnippet>348</a>        generated_at: <span class="prelude-ty">Option</span>&lt;i64&gt;,
+<a href=#349 id=349 data-nosnippet>349</a>        now: i64,
+<a href=#350 id=350 data-nosnippet>350</a>    ) {
+<a href=#351 id=351 data-nosnippet>351</a>        <span class="self">self</span>.apply_policy_inner(policy, generated_at, now, <span class="prelude-val">None</span>);
+<a href=#352 id=352 data-nosnippet>352</a>    }
+<a href=#353 id=353 data-nosnippet>353</a>
+<a href=#354 id=354 data-nosnippet>354</a>    <span class="kw">fn </span>apply_policy_inner(
+<a href=#355 id=355 data-nosnippet>355</a>        <span class="kw-2">&amp;</span><span class="self">self</span>,
+<a href=#356 id=356 data-nosnippet>356</a>        policy: <span class="kw-2">&amp;</span>palisade_policy::model::Policy,
+<a href=#357 id=357 data-nosnippet>357</a>        generated_at: <span class="prelude-ty">Option</span>&lt;i64&gt;,
+<a href=#358 id=358 data-nosnippet>358</a>        now: i64,
+<a href=#359 id=359 data-nosnippet>359</a>        key: <span class="prelude-ty">Option</span>&lt;(u64, palisade_proto::policy_bundle::select::Load)&gt;,
+<a href=#360 id=360 data-nosnippet>360</a>    ) {
+<a href=#361 id=361 data-nosnippet>361</a>        <span class="kw">let </span><span class="kw-2">mut </span>refusals = Vec::new();
+<a href=#362 id=362 data-nosnippet>362</a>        <span class="kw">match </span>Budgets::from_policy(<span class="self">self</span>.class, policy) {
+<a href=#363 id=363 data-nosnippet>363</a>            <span class="prelude-val">Ok</span>(budgets) =&gt; {
+<a href=#364 id=364 data-nosnippet>364</a>                <span class="self">self</span>.io_bytes_per_sec
+<a href=#365 id=365 data-nosnippet>365</a>                    .store(budgets.io_bytes_per_sec(), Ordering::Relaxed);
+<a href=#366 id=366 data-nosnippet>366</a>                <span class="self">self</span>.governor
+<a href=#367 id=367 data-nosnippet>367</a>                    .lock()
+<a href=#368 id=368 data-nosnippet>368</a>                    .unwrap_or_else(PoisonError::into_inner)
+<a href=#369 id=369 data-nosnippet>369</a>                    .set_budgets(budgets);
+<a href=#370 id=370 data-nosnippet>370</a>            }
+<a href=#371 id=371 data-nosnippet>371</a>            <span class="prelude-val">Err</span>(err) =&gt; {
+<a href=#372 id=372 data-nosnippet>372</a>                <span class="macro">tracing::error!</span>(error = %err, <span class="string">"policy perf budgets refused; keeping previous budgets"</span>);
+<a href=#373 id=373 data-nosnippet>373</a>                refusals.push(<span class="macro">format!</span>(<span class="string">"perf budget: {err}"</span>));
+<a href=#374 id=374 data-nosnippet>374</a>            }
+<a href=#375 id=375 data-nosnippet>375</a>        }
+<a href=#376 id=376 data-nosnippet>376</a>
+<a href=#377 id=377 data-nosnippet>377</a>        <span class="kw">let </span>candidates = exclusions::from_policy(policy, generated_at, now);
+<a href=#378 id=378 data-nosnippet>378</a>        <span class="kw">let </span>(built, refused) = Exclusions::build(candidates, <span class="kw-2">&amp;</span><span class="self">self</span>.protected, now);
+<a href=#379 id=379 data-nosnippet>379</a>        <span class="kw-2">*</span><span class="self">self
+<a href=#380 id=380 data-nosnippet>380</a>            </span>.exclusions
+<a href=#381 id=381 data-nosnippet>381</a>            .lock()
+<a href=#382 id=382 data-nosnippet>382</a>            .unwrap_or_else(PoisonError::into_inner) = built;
+<a href=#383 id=383 data-nosnippet>383</a>        <span class="kw">for </span>(ex, err) <span class="kw">in </span>refused {
+<a href=#384 id=384 data-nosnippet>384</a>            refusals.push(<span class="macro">format!</span>(<span class="string">"{} ({err})"</span>, ex.pattern));
+<a href=#385 id=385 data-nosnippet>385</a>        }
+<a href=#386 id=386 data-nosnippet>386</a>
+<a href=#387 id=387 data-nosnippet>387</a>        {
+<a href=#388 id=388 data-nosnippet>388</a>            <span class="kw">let </span><span class="kw-2">mut </span>st = <span class="self">self
+<a href=#389 id=389 data-nosnippet>389</a>                </span>.policy_state
+<a href=#390 id=390 data-nosnippet>390</a>                .lock()
+<a href=#391 id=391 data-nosnippet>391</a>                .unwrap_or_else(PoisonError::into_inner);
+<a href=#392 id=392 data-nosnippet>392</a>            <span class="kw">if let </span><span class="prelude-val">Some</span>(k) = key {
+<a href=#393 id=393 data-nosnippet>393</a>                st.last_applied = <span class="prelude-val">Some</span>(k);
+<a href=#394 id=394 data-nosnippet>394</a>            }
+<a href=#395 id=395 data-nosnippet>395</a>            st.refusals.clone_from(<span class="kw-2">&amp;</span>refusals);
+<a href=#396 id=396 data-nosnippet>396</a>        }
+<a href=#397 id=397 data-nosnippet>397</a>        <span class="kw">let </span>d = <span class="self">self</span>.decision.get();
+<a href=#398 id=398 data-nosnippet>398</a>        <span class="kw-2">*</span><span class="self">self</span>.health.lock().unwrap_or_else(PoisonError::into_inner) =
+<a href=#399 id=399 data-nosnippet>399</a>            combine_health(health_of(d), <span class="kw-2">&amp;</span>refusals);
+<a href=#400 id=400 data-nosnippet>400</a>    }
+<a href=#401 id=401 data-nosnippet>401</a>
+<a href=#402 id=402 data-nosnippet>402</a>    <span class="kw">fn </span>sync_policy(<span class="kw-2">&amp;</span><span class="self">self</span>) {
+<a href=#403 id=403 data-nosnippet>403</a>        <span class="kw">let </span><span class="prelude-val">Some</span>(cache) = <span class="kw-2">&amp;</span><span class="self">self</span>.cache <span class="kw">else </span>{
+<a href=#404 id=404 data-nosnippet>404</a>            <span class="kw">return</span>;
+<a href=#405 id=405 data-nosnippet>405</a>        };
+<a href=#406 id=406 data-nosnippet>406</a>        <span class="kw">let </span>active = cache.current();
+<a href=#407 id=407 data-nosnippet>407</a>        <span class="kw">let </span>key = (active.policy_version(), active.load());
+<a href=#408 id=408 data-nosnippet>408</a>        <span class="kw">let </span>changed = <span class="self">self
+<a href=#409 id=409 data-nosnippet>409</a>            </span>.policy_state
+<a href=#410 id=410 data-nosnippet>410</a>            .lock()
+<a href=#411 id=411 data-nosnippet>411</a>            .unwrap_or_else(PoisonError::into_inner)
+<a href=#412 id=412 data-nosnippet>412</a>            .last_applied
+<a href=#413 id=413 data-nosnippet>413</a>            != <span class="prelude-val">Some</span>(key);
+<a href=#414 id=414 data-nosnippet>414</a>        <span class="kw">if </span>changed {
+<a href=#415 id=415 data-nosnippet>415</a>            <span class="self">self</span>.apply_policy();
+<a href=#416 id=416 data-nosnippet>416</a>        }
+<a href=#417 id=417 data-nosnippet>417</a>    }
+<a href=#418 id=418 data-nosnippet>418</a>
+<a href=#419 id=419 data-nosnippet>419</a>    <span class="doccomment">/// Takes one sample and publishes the decision.
+<a href=#420 id=420 data-nosnippet>420</a>    </span><span class="kw">pub fn </span>sample(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; Decision {
+<a href=#421 id=421 data-nosnippet>421</a>        <span class="self">self</span>.sync_policy();
+<a href=#422 id=422 data-nosnippet>422</a>        <span class="kw">let </span>s = <span class="self">self</span>.probe.sample();
+<a href=#423 id=423 data-nosnippet>423</a>        <span class="kw">let </span>(d, signals) = <span class="self">self
+<a href=#424 id=424 data-nosnippet>424</a>            </span>.governor
+<a href=#425 id=425 data-nosnippet>425</a>            .lock()
+<a href=#426 id=426 data-nosnippet>426</a>            .unwrap_or_else(PoisonError::into_inner)
+<a href=#427 id=427 data-nosnippet>427</a>            .observe(<span class="kw-2">&amp;</span>s, <span class="self">self</span>.clock.monotonic());
+<a href=#428 id=428 data-nosnippet>428</a>        <span class="kw">if </span><span class="self">self</span>.decision.get() != d {
+<a href=#429 id=429 data-nosnippet>429</a>            <span class="macro">tracing::info!</span>(decision = <span class="question-mark">?</span>d, <span class="question-mark">?</span>signals, <span class="string">"background work schedule changed"</span>);
+<a href=#430 id=430 data-nosnippet>430</a>        }
+<a href=#431 id=431 data-nosnippet>431</a>        <span class="self">self</span>.decision.set(d);
+<a href=#432 id=432 data-nosnippet>432</a>        <span class="kw">let </span>refusals = <span class="self">self
+<a href=#433 id=433 data-nosnippet>433</a>            </span>.policy_state
+<a href=#434 id=434 data-nosnippet>434</a>            .lock()
+<a href=#435 id=435 data-nosnippet>435</a>            .unwrap_or_else(PoisonError::into_inner)
+<a href=#436 id=436 data-nosnippet>436</a>            .refusals
+<a href=#437 id=437 data-nosnippet>437</a>            .clone();
+<a href=#438 id=438 data-nosnippet>438</a>        <span class="kw-2">*</span><span class="self">self</span>.health.lock().unwrap_or_else(PoisonError::into_inner) =
+<a href=#439 id=439 data-nosnippet>439</a>            combine_health(health_of(d), <span class="kw-2">&amp;</span>refusals);
+<a href=#440 id=440 data-nosnippet>440</a>        d
 <a href=#441 id=441 data-nosnippet>441</a>    }
-<a href=#442 id=442 data-nosnippet>442</a>
-<a href=#443 id=443 data-nosnippet>443</a>    <span class="attr">#[tokio::test(start_paused = <span class="bool-val">true</span>)]
-<a href=#444 id=444 data-nosnippet>444</a>    </span><span class="kw">async fn </span>the_subsystem_publishes_decisions_and_stops() {
-<a href=#445 id=445 data-nosnippet>445</a>        <span class="attr">#[derive(Debug)]
-<a href=#446 id=446 data-nosnippet>446</a>        </span><span class="kw">struct </span>LowDisk;
-<a href=#447 id=447 data-nosnippet>447</a>        <span class="kw">impl </span>Probe <span class="kw">for </span>LowDisk {
-<a href=#448 id=448 data-nosnippet>448</a>            <span class="kw">fn </span>sample(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; Sample {
-<a href=#449 id=449 data-nosnippet>449</a>                Sample {
-<a href=#450 id=450 data-nosnippet>450</a>                    free_disk_bytes: <span class="prelude-val">Some</span>(<span class="number">0</span>),
-<a href=#451 id=451 data-nosnippet>451</a>                    ..Sample::default()
-<a href=#452 id=452 data-nosnippet>452</a>                }
-<a href=#453 id=453 data-nosnippet>453</a>            }
-<a href=#454 id=454 data-nosnippet>454</a>        }
-<a href=#455 id=455 data-nosnippet>455</a>        <span class="kw">let </span>g = Arc::new(ResourceGovernor::new(
-<a href=#456 id=456 data-nosnippet>456</a>            ws(),
-<a href=#457 id=457 data-nosnippet>457</a>            Arc::new(LowDisk),
-<a href=#458 id=458 data-nosnippet>458</a>            Arc::new(<span class="kw">crate</span>::platform::SystemClock),
-<a href=#459 id=459 data-nosnippet>459</a>        ));
-<a href=#460 id=460 data-nosnippet>460</a>        <span class="macro">assert_eq!</span>(g.name(), <span class="string">"resources"</span>);
-<a href=#461 id=461 data-nosnippet>461</a>        <span class="macro">assert_eq!</span>(g.criticality(), Criticality::NonCritical);
-<a href=#462 id=462 data-nosnippet>462</a>        <span class="macro">assert_eq!</span>(g.budgets(), ws());
-<a href=#463 id=463 data-nosnippet>463</a>        <span class="kw">let </span>decision = g.decision();
-<a href=#464 id=464 data-nosnippet>464</a>        <span class="macro">assert!</span>(decision.get().runs());
-<a href=#465 id=465 data-nosnippet>465</a>        <span class="kw">let </span>(ctx, stop) = <span class="kw">crate</span>::subsystem::test_context(<span class="string">"resources"</span>);
-<a href=#466 id=466 data-nosnippet>466</a>        <span class="kw">let </span>run = tokio::spawn(Arc::clone(<span class="kw-2">&amp;</span>g).run(ctx));
-<a href=#467 id=467 data-nosnippet>467</a>        tokio::time::sleep(SAMPLE_INTERVAL * <span class="number">2</span>).<span class="kw">await</span>;
-<a href=#468 id=468 data-nosnippet>468</a>        <span class="macro">assert_eq!</span>(decision.get(), Decision::Pause(PauseReason::LowDisk));
-<a href=#469 id=469 data-nosnippet>469</a>        <span class="macro">assert!</span>(<span class="macro">matches!</span>(g.health(), Health::Degraded(<span class="kw">_</span>)));
-<a href=#470 id=470 data-nosnippet>470</a>        <span class="macro">assert!</span>(<span class="macro">format!</span>(<span class="string">"{g:?}"</span>).contains(<span class="string">"LowDisk"</span>));
-<a href=#471 id=471 data-nosnippet>471</a>        stop();
-<a href=#472 id=472 data-nosnippet>472</a>        run.<span class="kw">await</span>.unwrap().unwrap();
-<a href=#473 id=473 data-nosnippet>473</a>        <span class="macro">assert_eq!</span>(NoProbe.sample(), Sample::default());
-<a href=#474 id=474 data-nosnippet>474</a>        <span class="kw">let </span>p = ResourceGovernor::for_platform(DeviceClass::Server);
-<a href=#475 id=475 data-nosnippet>475</a>        <span class="macro">assert_eq!</span>(p.budgets().cpu_burst_bp, <span class="number">1_000</span>);
-<a href=#476 id=476 data-nosnippet>476</a>    }
-<a href=#477 id=477 data-nosnippet>477</a>}
+<a href=#442 id=442 data-nosnippet>442</a>}
+<a href=#443 id=443 data-nosnippet>443</a>
+<a href=#444 id=444 data-nosnippet>444</a><span class="kw">impl </span>Subsystem <span class="kw">for </span>ResourceGovernor {
+<a href=#445 id=445 data-nosnippet>445</a>    <span class="kw">fn </span>name(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; <span class="kw-2">&amp;</span><span class="lifetime">'static </span>str {
+<a href=#446 id=446 data-nosnippet>446</a>        <span class="self">Self</span>::NAME
+<a href=#447 id=447 data-nosnippet>447</a>    }
+<a href=#448 id=448 data-nosnippet>448</a>
+<a href=#449 id=449 data-nosnippet>449</a>    <span class="kw">fn </span>criticality(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; Criticality {
+<a href=#450 id=450 data-nosnippet>450</a>        Criticality::NonCritical
+<a href=#451 id=451 data-nosnippet>451</a>    }
+<a href=#452 id=452 data-nosnippet>452</a>
+<a href=#453 id=453 data-nosnippet>453</a>    <span class="kw">fn </span>run(<span class="self">self</span>: Arc&lt;<span class="self">Self</span>&gt;, ctx: SubsystemContext) -&gt; BoxFuture&lt;<span class="prelude-ty">Result</span>&lt;(), SubsystemError&gt;&gt; {
+<a href=#454 id=454 data-nosnippet>454</a>        Box::pin(<span class="kw">async move </span>{
+<a href=#455 id=455 data-nosnippet>455</a>            ctx.set_ready();
+<a href=#456 id=456 data-nosnippet>456</a>            <span class="kw">let </span><span class="kw-2">mut </span>tick = tokio::time::interval(SAMPLE_INTERVAL);
+<a href=#457 id=457 data-nosnippet>457</a>            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+<a href=#458 id=458 data-nosnippet>458</a>            <span class="kw">loop </span>{
+<a href=#459 id=459 data-nosnippet>459</a>                <span class="macro">tokio::select!</span> {
+<a href=#460 id=460 data-nosnippet>460</a>                    <span class="kw">_ </span>= ctx.stopped() =&gt; <span class="kw">return </span><span class="prelude-val">Ok</span>(()),
+<a href=#461 id=461 data-nosnippet>461</a>                    <span class="kw">_ </span>= tick.tick() =&gt; {
+<a href=#462 id=462 data-nosnippet>462</a>                        <span class="kw">let </span>this = Arc::clone(<span class="kw-2">&amp;</span><span class="self">self</span>);
+<a href=#463 id=463 data-nosnippet>463</a>                        tokio::task::spawn_blocking(<span class="kw">move </span>|| this.sample())
+<a href=#464 id=464 data-nosnippet>464</a>                            .<span class="kw">await
+<a href=#465 id=465 data-nosnippet>465</a>                            </span>.map_err(|e| SubsystemError::new(<span class="macro">format!</span>(<span class="string">"resource sample: {e}"</span>)))<span class="question-mark">?</span>;
+<a href=#466 id=466 data-nosnippet>466</a>                    }
+<a href=#467 id=467 data-nosnippet>467</a>                }
+<a href=#468 id=468 data-nosnippet>468</a>            }
+<a href=#469 id=469 data-nosnippet>469</a>        })
+<a href=#470 id=470 data-nosnippet>470</a>    }
+<a href=#471 id=471 data-nosnippet>471</a>
+<a href=#472 id=472 data-nosnippet>472</a>    <span class="kw">fn </span>health(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; Health {
+<a href=#473 id=473 data-nosnippet>473</a>        <span class="self">self</span>.health
+<a href=#474 id=474 data-nosnippet>474</a>            .lock()
+<a href=#475 id=475 data-nosnippet>475</a>            .unwrap_or_else(PoisonError::into_inner)
+<a href=#476 id=476 data-nosnippet>476</a>            .clone()
+<a href=#477 id=477 data-nosnippet>477</a>    }
+<a href=#478 id=478 data-nosnippet>478</a>}
+<a href=#479 id=479 data-nosnippet>479</a>
+<a href=#480 id=480 data-nosnippet>480</a><span class="doccomment">/// The Windows probe, through `crate::ffi`.
+<a href=#481 id=481 data-nosnippet>481</a></span><span class="attr">#[cfg(windows)]
+<a href=#482 id=482 data-nosnippet>482</a>#[derive(Debug)]
+<a href=#483 id=483 data-nosnippet>483</a></span><span class="kw">pub struct </span>WindowsProbe {
+<a href=#484 id=484 data-nosnippet>484</a>    data_dir: <span class="prelude-ty">Option</span>&lt;std::path::PathBuf&gt;,
+<a href=#485 id=485 data-nosnippet>485</a>}
+<a href=#486 id=486 data-nosnippet>486</a>
+<a href=#487 id=487 data-nosnippet>487</a><span class="attr">#[cfg(windows)]
+<a href=#488 id=488 data-nosnippet>488</a></span><span class="kw">impl </span>WindowsProbe {
+<a href=#489 id=489 data-nosnippet>489</a>    <span class="doccomment">/// A probe measuring free space where the agent keeps its data.
+<a href=#490 id=490 data-nosnippet>490</a>    </span><span class="attr">#[must_use]
+<a href=#491 id=491 data-nosnippet>491</a>    </span><span class="kw">pub fn </span>new() -&gt; <span class="self">Self </span>{
+<a href=#492 id=492 data-nosnippet>492</a>        <span class="self">Self </span>{
+<a href=#493 id=493 data-nosnippet>493</a>            data_dir: <span class="kw">crate</span>::config::default_path()
+<a href=#494 id=494 data-nosnippet>494</a>                .ok()
+<a href=#495 id=495 data-nosnippet>495</a>                .flatten()
+<a href=#496 id=496 data-nosnippet>496</a>                .and_then(|p| p.parent().map(std::path::Path::to_path_buf)),
+<a href=#497 id=497 data-nosnippet>497</a>        }
+<a href=#498 id=498 data-nosnippet>498</a>    }
+<a href=#499 id=499 data-nosnippet>499</a>}
+<a href=#500 id=500 data-nosnippet>500</a>
+<a href=#501 id=501 data-nosnippet>501</a><span class="attr">#[cfg(windows)]
+<a href=#502 id=502 data-nosnippet>502</a></span><span class="kw">impl </span>Default <span class="kw">for </span>WindowsProbe {
+<a href=#503 id=503 data-nosnippet>503</a>    <span class="kw">fn </span>default() -&gt; <span class="self">Self </span>{
+<a href=#504 id=504 data-nosnippet>504</a>        <span class="self">Self</span>::new()
+<a href=#505 id=505 data-nosnippet>505</a>    }
+<a href=#506 id=506 data-nosnippet>506</a>}
+<a href=#507 id=507 data-nosnippet>507</a>
+<a href=#508 id=508 data-nosnippet>508</a><span class="attr">#[cfg(windows)]
+<a href=#509 id=509 data-nosnippet>509</a></span><span class="kw">impl </span>Probe <span class="kw">for </span>WindowsProbe {
+<a href=#510 id=510 data-nosnippet>510</a>    <span class="kw">fn </span>sample(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; Sample {
+<a href=#511 id=511 data-nosnippet>511</a>        <span class="kw">let </span>r = <span class="kw">crate</span>::ffi::resource_sample(<span class="self">self</span>.data_dir.as_deref());
+<a href=#512 id=512 data-nosnippet>512</a>        Sample {
+<a href=#513 id=513 data-nosnippet>513</a>            agent_cpu_us: r.agent_cpu_us,
+<a href=#514 id=514 data-nosnippet>514</a>            system_cpu: r.system_cpu,
+<a href=#515 id=515 data-nosnippet>515</a>            memory_bytes: r.memory_bytes,
+<a href=#516 id=516 data-nosnippet>516</a>            free_disk_bytes: r.free_disk_bytes,
+<a href=#517 id=517 data-nosnippet>517</a>            battery_pct: r.battery_pct,
+<a href=#518 id=518 data-nosnippet>518</a>        }
+<a href=#519 id=519 data-nosnippet>519</a>    }
+<a href=#520 id=520 data-nosnippet>520</a>}
+<a href=#521 id=521 data-nosnippet>521</a>
+<a href=#522 id=522 data-nosnippet>522</a><span class="attr">#[cfg(test)]
+<a href=#523 id=523 data-nosnippet>523</a></span><span class="kw">mod </span>tests {
+<a href=#524 id=524 data-nosnippet>524</a>    <span class="kw">use super</span>::<span class="kw-2">*</span>;
+<a href=#525 id=525 data-nosnippet>525</a>    <span class="kw">use </span><span class="kw">crate</span>::profile::DeviceClass;
+<a href=#526 id=526 data-nosnippet>526</a>
+<a href=#527 id=527 data-nosnippet>527</a>    <span class="kw">const </span>S: u64 = <span class="number">1_000_000</span>;
+<a href=#528 id=528 data-nosnippet>528</a>
+<a href=#529 id=529 data-nosnippet>529</a>    <span class="kw">fn </span>ws() -&gt; Budgets {
+<a href=#530 id=530 data-nosnippet>530</a>        Budgets::for_class(DeviceClass::Workstation)
+<a href=#531 id=531 data-nosnippet>531</a>    }
+<a href=#532 id=532 data-nosnippet>532</a>
+<a href=#533 id=533 data-nosnippet>533</a>    <span class="attr">#[test]
+<a href=#534 id=534 data-nosnippet>534</a>    </span><span class="kw">fn </span>the_cpu_average_spans_five_minutes_on_every_cpu() {
+<a href=#535 id=535 data-nosnippet>535</a>        <span class="kw">let </span><span class="kw-2">mut </span>g = Governor::new(ws(), <span class="number">4</span>);
+<a href=#536 id=536 data-nosnippet>536</a>        <span class="kw">let </span><span class="kw-2">mut </span>d = Decision::Pause(PauseReason::LowDisk);
+<a href=#537 id=537 data-nosnippet>537</a>        <span class="comment">// 2% of 4 CPUs is 80 ms of CPU per second.
+<a href=#538 id=538 data-nosnippet>538</a>        </span><span class="kw">for </span>i <span class="kw">in </span><span class="number">0</span>..=<span class="number">120u64 </span>{
+<a href=#539 id=539 data-nosnippet>539</a>            <span class="kw">let </span>s = Sample {
+<a href=#540 id=540 data-nosnippet>540</a>                agent_cpu_us: <span class="prelude-val">Some</span>(i * <span class="number">5 </span>* <span class="number">80_000</span>),
+<a href=#541 id=541 data-nosnippet>541</a>                ..Sample::default()
+<a href=#542 id=542 data-nosnippet>542</a>            };
+<a href=#543 id=543 data-nosnippet>543</a>            <span class="kw">let </span>(next, signals) = g.observe(<span class="kw-2">&amp;</span>s, MonotonicTime(i * <span class="number">5 </span>* S));
+<a href=#544 id=544 data-nosnippet>544</a>            d = next;
+<a href=#545 id=545 data-nosnippet>545</a>            <span class="kw">if </span>i &gt; <span class="number">0 </span>{
+<a href=#546 id=546 data-nosnippet>546</a>                <span class="macro">assert_eq!</span>(signals.cpu_avg_bp, <span class="prelude-val">Some</span>(<span class="number">200</span>), <span class="string">"{i}"</span>);
+<a href=#547 id=547 data-nosnippet>547</a>            }
+<a href=#548 id=548 data-nosnippet>548</a>        }
+<a href=#549 id=549 data-nosnippet>549</a>        <span class="comment">// Over the 1% average: background work drops to the average budget.
+<a href=#550 id=550 data-nosnippet>550</a>        </span><span class="macro">assert_eq!</span>(
+<a href=#551 id=551 data-nosnippet>551</a>            d,
+<a href=#552 id=552 data-nosnippet>552</a>            Decision::Run {
+<a href=#553 id=553 data-nosnippet>553</a>                cpu_bp: <span class="number">100</span>,
+<a href=#554 id=554 data-nosnippet>554</a>                shrink_caches: <span class="bool-val">false
+<a href=#555 id=555 data-nosnippet>555</a>            </span>}
+<a href=#556 id=556 data-nosnippet>556</a>        );
+<a href=#557 id=557 data-nosnippet>557</a>        <span class="comment">// The window keeps about 5 minutes.
+<a href=#558 id=558 data-nosnippet>558</a>        </span><span class="macro">assert!</span>(g.cpu.len() &lt;= <span class="number">62</span>, <span class="string">"{}"</span>, g.cpu.len());
+<a href=#559 id=559 data-nosnippet>559</a>        <span class="comment">// A counter that goes backwards starts again.
+<a href=#560 id=560 data-nosnippet>560</a>        </span><span class="kw">let </span>(<span class="kw">_</span>, s) = g.observe(
+<a href=#561 id=561 data-nosnippet>561</a>            <span class="kw-2">&amp;</span>Sample {
+<a href=#562 id=562 data-nosnippet>562</a>                agent_cpu_us: <span class="prelude-val">Some</span>(<span class="number">1</span>),
+<a href=#563 id=563 data-nosnippet>563</a>                ..Sample::default()
+<a href=#564 id=564 data-nosnippet>564</a>            },
+<a href=#565 id=565 data-nosnippet>565</a>            MonotonicTime(<span class="number">700 </span>* S),
+<a href=#566 id=566 data-nosnippet>566</a>        );
+<a href=#567 id=567 data-nosnippet>567</a>        <span class="macro">assert_eq!</span>(s.cpu_avg_bp, <span class="prelude-val">None</span>);
+<a href=#568 id=568 data-nosnippet>568</a>        <span class="macro">assert_eq!</span>(g.budgets().cpu_avg_bp, <span class="number">100</span>);
+<a href=#569 id=569 data-nosnippet>569</a>    }
+<a href=#570 id=570 data-nosnippet>570</a>
+<a href=#571 id=571 data-nosnippet>571</a>    <span class="attr">#[test]
+<a href=#572 id=572 data-nosnippet>572</a>    </span><span class="kw">fn </span>a_busy_system_pauses_after_thirty_seconds() {
+<a href=#573 id=573 data-nosnippet>573</a>        <span class="kw">let </span><span class="kw-2">mut </span>g = Governor::new(ws(), <span class="number">1</span>);
+<a href=#574 id=574 data-nosnippet>574</a>        <span class="kw">let </span>busy = |n: u64| Sample {
+<a href=#575 id=575 data-nosnippet>575</a>            system_cpu: <span class="prelude-val">Some</span>((n * <span class="number">90</span>, n * <span class="number">100</span>)),
+<a href=#576 id=576 data-nosnippet>576</a>            ..Sample::default()
+<a href=#577 id=577 data-nosnippet>577</a>        };
+<a href=#578 id=578 data-nosnippet>578</a>        <span class="macro">assert!</span>(g.observe(<span class="kw-2">&amp;</span>busy(<span class="number">0</span>), MonotonicTime(<span class="number">0</span>)).<span class="number">0</span>.runs());
+<a href=#579 id=579 data-nosnippet>579</a>        <span class="macro">assert!</span>(g.observe(<span class="kw-2">&amp;</span>busy(<span class="number">1</span>), MonotonicTime(<span class="number">5 </span>* S)).<span class="number">0</span>.runs());
+<a href=#580 id=580 data-nosnippet>580</a>        <span class="macro">assert!</span>(g.observe(<span class="kw-2">&amp;</span>busy(<span class="number">2</span>), MonotonicTime(<span class="number">20 </span>* S)).<span class="number">0</span>.runs());
+<a href=#581 id=581 data-nosnippet>581</a>        <span class="macro">assert_eq!</span>(
+<a href=#582 id=582 data-nosnippet>582</a>            g.observe(<span class="kw-2">&amp;</span>busy(<span class="number">3</span>), MonotonicTime(<span class="number">35 </span>* S)).<span class="number">0</span>,
+<a href=#583 id=583 data-nosnippet>583</a>            Decision::Pause(PauseReason::SystemBusy)
+<a href=#584 id=584 data-nosnippet>584</a>        );
+<a href=#585 id=585 data-nosnippet>585</a>        <span class="comment">// Calm again: runs.
+<a href=#586 id=586 data-nosnippet>586</a>        </span><span class="kw">let </span>calm = Sample {
+<a href=#587 id=587 data-nosnippet>587</a>            system_cpu: <span class="prelude-val">Some</span>((<span class="number">3 </span>* <span class="number">90 </span>+ <span class="number">10</span>, <span class="number">4 </span>* <span class="number">100</span>)),
+<a href=#588 id=588 data-nosnippet>588</a>            ..Sample::default()
+<a href=#589 id=589 data-nosnippet>589</a>        };
+<a href=#590 id=590 data-nosnippet>590</a>        <span class="macro">assert!</span>(g.observe(<span class="kw-2">&amp;</span>calm, MonotonicTime(<span class="number">40 </span>* S)).<span class="number">0</span>.runs());
+<a href=#591 id=591 data-nosnippet>591</a>    }
+<a href=#592 id=592 data-nosnippet>592</a>
+<a href=#593 id=593 data-nosnippet>593</a>    <span class="attr">#[test]
+<a href=#594 id=594 data-nosnippet>594</a>    </span><span class="kw">fn </span>disk_memory_and_battery_reach_the_decision_and_health() {
+<a href=#595 id=595 data-nosnippet>595</a>        <span class="kw">let </span><span class="kw-2">mut </span>g = Governor::new(ws(), <span class="number">1</span>);
+<a href=#596 id=596 data-nosnippet>596</a>        <span class="kw">let </span>low_disk = Sample {
+<a href=#597 id=597 data-nosnippet>597</a>            free_disk_bytes: <span class="prelude-val">Some</span>(<span class="number">512 </span>&lt;&lt; <span class="number">20</span>),
+<a href=#598 id=598 data-nosnippet>598</a>            ..Sample::default()
+<a href=#599 id=599 data-nosnippet>599</a>        };
+<a href=#600 id=600 data-nosnippet>600</a>        <span class="kw">let </span>(d, s) = g.observe(<span class="kw-2">&amp;</span>low_disk, MonotonicTime(<span class="number">0</span>));
+<a href=#601 id=601 data-nosnippet>601</a>        <span class="macro">assert_eq!</span>(s.free_disk_mb, <span class="prelude-val">Some</span>(<span class="number">512</span>));
+<a href=#602 id=602 data-nosnippet>602</a>        <span class="macro">assert_eq!</span>(d, Decision::Pause(PauseReason::LowDisk));
+<a href=#603 id=603 data-nosnippet>603</a>        <span class="macro">assert!</span>(<span class="macro">matches!</span>(health_of(d), Health::Degraded(m) <span class="kw">if </span>m.starts_with(<span class="string">"LowDisk"</span>)));
+<a href=#604 id=604 data-nosnippet>604</a>        <span class="kw">let </span>big = Sample {
+<a href=#605 id=605 data-nosnippet>605</a>            memory_bytes: <span class="prelude-val">Some</span>(<span class="number">401 </span>&lt;&lt; <span class="number">20</span>),
+<a href=#606 id=606 data-nosnippet>606</a>            ..Sample::default()
+<a href=#607 id=607 data-nosnippet>607</a>        };
+<a href=#608 id=608 data-nosnippet>608</a>        <span class="kw">let </span>d = g.observe(<span class="kw-2">&amp;</span>big, MonotonicTime(S)).<span class="number">0</span>;
+<a href=#609 id=609 data-nosnippet>609</a>        <span class="macro">assert!</span>(<span class="macro">matches!</span>(health_of(d), Health::Degraded(m) <span class="kw">if </span>m.starts_with(<span class="string">"MemoryHard"</span>)));
+<a href=#610 id=610 data-nosnippet>610</a>        <span class="kw">let </span>soft = Sample {
+<a href=#611 id=611 data-nosnippet>611</a>            memory_bytes: <span class="prelude-val">Some</span>(<span class="number">200 </span>&lt;&lt; <span class="number">20</span>),
+<a href=#612 id=612 data-nosnippet>612</a>            battery_pct: <span class="prelude-val">Some</span>(<span class="number">50</span>),
+<a href=#613 id=613 data-nosnippet>613</a>            ..Sample::default()
+<a href=#614 id=614 data-nosnippet>614</a>        };
+<a href=#615 id=615 data-nosnippet>615</a>        <span class="macro">assert_eq!</span>(
+<a href=#616 id=616 data-nosnippet>616</a>            g.observe(<span class="kw-2">&amp;</span>soft, MonotonicTime(<span class="number">2 </span>* S)).<span class="number">0</span>,
+<a href=#617 id=617 data-nosnippet>617</a>            Decision::Run {
+<a href=#618 id=618 data-nosnippet>618</a>                cpu_bp: <span class="number">2_500</span>,
+<a href=#619 id=619 data-nosnippet>619</a>                shrink_caches: <span class="bool-val">true
+<a href=#620 id=620 data-nosnippet>620</a>            </span>}
+<a href=#621 id=621 data-nosnippet>621</a>        );
+<a href=#622 id=622 data-nosnippet>622</a>        <span class="kw">let </span>flat = Sample {
+<a href=#623 id=623 data-nosnippet>623</a>            battery_pct: <span class="prelude-val">Some</span>(<span class="number">5</span>),
+<a href=#624 id=624 data-nosnippet>624</a>            ..Sample::default()
+<a href=#625 id=625 data-nosnippet>625</a>        };
+<a href=#626 id=626 data-nosnippet>626</a>        <span class="kw">let </span>d = g.observe(<span class="kw-2">&amp;</span>flat, MonotonicTime(<span class="number">3 </span>* S)).<span class="number">0</span>;
+<a href=#627 id=627 data-nosnippet>627</a>        <span class="macro">assert_eq!</span>(d, Decision::Pause(PauseReason::Battery));
+<a href=#628 id=628 data-nosnippet>628</a>        <span class="macro">assert_eq!</span>(health_of(d), Health::Healthy);
+<a href=#629 id=629 data-nosnippet>629</a>    }
+<a href=#630 id=630 data-nosnippet>630</a>
+<a href=#631 id=631 data-nosnippet>631</a>    <span class="attr">#[tokio::test(start_paused = <span class="bool-val">true</span>)]
+<a href=#632 id=632 data-nosnippet>632</a>    </span><span class="kw">async fn </span>the_subsystem_publishes_decisions_and_stops() {
+<a href=#633 id=633 data-nosnippet>633</a>        <span class="attr">#[derive(Debug)]
+<a href=#634 id=634 data-nosnippet>634</a>        </span><span class="kw">struct </span>LowDisk;
+<a href=#635 id=635 data-nosnippet>635</a>        <span class="kw">impl </span>Probe <span class="kw">for </span>LowDisk {
+<a href=#636 id=636 data-nosnippet>636</a>            <span class="kw">fn </span>sample(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; Sample {
+<a href=#637 id=637 data-nosnippet>637</a>                Sample {
+<a href=#638 id=638 data-nosnippet>638</a>                    free_disk_bytes: <span class="prelude-val">Some</span>(<span class="number">0</span>),
+<a href=#639 id=639 data-nosnippet>639</a>                    ..Sample::default()
+<a href=#640 id=640 data-nosnippet>640</a>                }
+<a href=#641 id=641 data-nosnippet>641</a>            }
+<a href=#642 id=642 data-nosnippet>642</a>        }
+<a href=#643 id=643 data-nosnippet>643</a>        <span class="kw">let </span>g = Arc::new(ResourceGovernor::new(
+<a href=#644 id=644 data-nosnippet>644</a>            ws(),
+<a href=#645 id=645 data-nosnippet>645</a>            Arc::new(LowDisk),
+<a href=#646 id=646 data-nosnippet>646</a>            Arc::new(<span class="kw">crate</span>::platform::SystemClock),
+<a href=#647 id=647 data-nosnippet>647</a>        ));
+<a href=#648 id=648 data-nosnippet>648</a>        <span class="macro">assert_eq!</span>(g.name(), <span class="string">"resources"</span>);
+<a href=#649 id=649 data-nosnippet>649</a>        <span class="macro">assert_eq!</span>(g.criticality(), Criticality::NonCritical);
+<a href=#650 id=650 data-nosnippet>650</a>        <span class="macro">assert_eq!</span>(g.budgets(), ws());
+<a href=#651 id=651 data-nosnippet>651</a>        <span class="kw">let </span>decision = g.decision();
+<a href=#652 id=652 data-nosnippet>652</a>        <span class="macro">assert!</span>(decision.get().runs());
+<a href=#653 id=653 data-nosnippet>653</a>        <span class="kw">let </span>(ctx, stop) = <span class="kw">crate</span>::subsystem::test_context(<span class="string">"resources"</span>);
+<a href=#654 id=654 data-nosnippet>654</a>        <span class="kw">let </span>run = tokio::spawn(Arc::clone(<span class="kw-2">&amp;</span>g).run(ctx));
+<a href=#655 id=655 data-nosnippet>655</a>        tokio::time::sleep(SAMPLE_INTERVAL * <span class="number">2</span>).<span class="kw">await</span>;
+<a href=#656 id=656 data-nosnippet>656</a>        <span class="macro">assert_eq!</span>(decision.get(), Decision::Pause(PauseReason::LowDisk));
+<a href=#657 id=657 data-nosnippet>657</a>        <span class="macro">assert!</span>(<span class="macro">matches!</span>(g.health(), Health::Degraded(<span class="kw">_</span>)));
+<a href=#658 id=658 data-nosnippet>658</a>        <span class="macro">assert!</span>(<span class="macro">format!</span>(<span class="string">"{g:?}"</span>).contains(<span class="string">"LowDisk"</span>));
+<a href=#659 id=659 data-nosnippet>659</a>        stop();
+<a href=#660 id=660 data-nosnippet>660</a>        run.<span class="kw">await</span>.unwrap().unwrap();
+<a href=#661 id=661 data-nosnippet>661</a>        <span class="macro">assert_eq!</span>(NoProbe.sample(), Sample::default());
+<a href=#662 id=662 data-nosnippet>662</a>        <span class="kw">let </span>p = ResourceGovernor::for_platform(DeviceClass::Server);
+<a href=#663 id=663 data-nosnippet>663</a>        <span class="macro">assert_eq!</span>(p.budgets().cpu_burst_bp, <span class="number">1_000</span>);
+<a href=#664 id=664 data-nosnippet>664</a>    }
+<a href=#665 id=665 data-nosnippet>665</a>
+<a href=#666 id=666 data-nosnippet>666</a>    <span class="attr">#[test]
+<a href=#667 id=667 data-nosnippet>667</a>    </span><span class="kw">fn </span>policy_perf_overrides_and_exclusions_apply_and_report_refusals() {
+<a href=#668 id=668 data-nosnippet>668</a>        <span class="kw">use </span>palisade_policy::bundle::{
+<a href=#669 id=669 data-nosnippet>669</a>            Body, BundleLimits, Header, PolicyBundle, SourceRevisions, Target, TargetScope,
+<a href=#670 id=670 data-nosnippet>670</a>        };
+<a href=#671 id=671 data-nosnippet>671</a>        <span class="kw">use </span>palisade_policy::model::{PerfBudgets, PerfDeviceClass, PerfExclusion, Timestamp};
+<a href=#672 id=672 data-nosnippet>672</a>
+<a href=#673 id=673 data-nosnippet>673</a>        <span class="kw">const </span>NOW: i64 = <span class="number">1_800_000_000</span>;
+<a href=#674 id=674 data-nosnippet>674</a>
+<a href=#675 id=675 data-nosnippet>675</a>        <span class="attr">#[derive(Debug)]
+<a href=#676 id=676 data-nosnippet>676</a>        </span><span class="kw">struct </span>FixedClock(i64);
+<a href=#677 id=677 data-nosnippet>677</a>        <span class="kw">impl </span>Clock <span class="kw">for </span>FixedClock {
+<a href=#678 id=678 data-nosnippet>678</a>            <span class="kw">fn </span>now_utc(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; palisade_core::platform::UtcTime {
+<a href=#679 id=679 data-nosnippet>679</a>                palisade_core::platform::UtcTime(<span class="self">self</span>.<span class="number">0 </span>* <span class="number">1_000_000</span>)
+<a href=#680 id=680 data-nosnippet>680</a>            }
+<a href=#681 id=681 data-nosnippet>681</a>            <span class="kw">fn </span>monotonic(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; MonotonicTime {
+<a href=#682 id=682 data-nosnippet>682</a>                MonotonicTime(<span class="number">0</span>)
+<a href=#683 id=683 data-nosnippet>683</a>            }
+<a href=#684 id=684 data-nosnippet>684</a>        }
+<a href=#685 id=685 data-nosnippet>685</a>
+<a href=#686 id=686 data-nosnippet>686</a>        <span class="kw">let </span>facts = <span class="kw">crate</span>::policy_cache::builtin::AgentFacts::default();
+<a href=#687 id=687 data-nosnippet>687</a>        <span class="kw">let </span><span class="kw-2">mut </span>doc = <span class="kw">crate</span>::policy_cache::builtin::Builtin::FirstInstall.document(<span class="kw-2">&amp;</span>facts);
+<a href=#688 id=688 data-nosnippet>688</a>        doc.policy.perf.io_read_mbps_background = <span class="prelude-val">Some</span>(<span class="number">42</span>);
+<a href=#689 id=689 data-nosnippet>689</a>        doc.policy.perf.by_device_class.insert(
+<a href=#690 id=690 data-nosnippet>690</a>            PerfDeviceClass::Server,
+<a href=#691 id=691 data-nosnippet>691</a>            PerfBudgets {
+<a href=#692 id=692 data-nosnippet>692</a>                cpu_burst_pct: <span class="prelude-val">Some</span>(<span class="string">"5"</span>.parse().unwrap()),
+<a href=#693 id=693 data-nosnippet>693</a>                ..PerfBudgets::default()
+<a href=#694 id=694 data-nosnippet>694</a>            },
+<a href=#695 id=695 data-nosnippet>695</a>        );
+<a href=#696 id=696 data-nosnippet>696</a>        doc.policy
+<a href=#697 id=697 data-nosnippet>697</a>            .exclusions
+<a href=#698 id=698 data-nosnippet>698</a>            .inventory_exclusions
+<a href=#699 id=699 data-nosnippet>699</a>            .push(PerfExclusion {
+<a href=#700 id=700 data-nosnippet>700</a>                pattern: <span class="string">r"D:\Data\Builds"</span>.to_owned(),
+<a href=#701 id=701 data-nosnippet>701</a>                owner: <span class="string">"build-team"</span>.to_owned(),
+<a href=#702 id=702 data-nosnippet>702</a>                reason: <span class="string">"ephemeral build output"</span>.to_owned(),
+<a href=#703 id=703 data-nosnippet>703</a>                created_at: <span class="prelude-val">Some</span>(Timestamp(NOW - <span class="number">60</span>)),
+<a href=#704 id=704 data-nosnippet>704</a>                expires_at: Timestamp(NOW + <span class="number">30 </span>* <span class="number">86_400</span>),
+<a href=#705 id=705 data-nosnippet>705</a>            });
+<a href=#706 id=706 data-nosnippet>706</a>        doc.policy
+<a href=#707 id=707 data-nosnippet>707</a>            .exclusions
+<a href=#708 id=708 data-nosnippet>708</a>            .inventory_exclusions
+<a href=#709 id=709 data-nosnippet>709</a>            .push(PerfExclusion {
+<a href=#710 id=710 data-nosnippet>710</a>                pattern: <span class="string">r"C:\Windows\System32"</span>.to_owned(),
+<a href=#711 id=711 data-nosnippet>711</a>                owner: <span class="string">"ops"</span>.to_owned(),
+<a href=#712 id=712 data-nosnippet>712</a>                reason: <span class="string">"should be refused"</span>.to_owned(),
+<a href=#713 id=713 data-nosnippet>713</a>                created_at: <span class="prelude-val">Some</span>(Timestamp(NOW - <span class="number">60</span>)),
+<a href=#714 id=714 data-nosnippet>714</a>                expires_at: Timestamp(NOW + <span class="number">30 </span>* <span class="number">86_400</span>),
+<a href=#715 id=715 data-nosnippet>715</a>            });
+<a href=#716 id=716 data-nosnippet>716</a>        doc.policy.exclusions.hash_skip_paths.push(PerfExclusion {
+<a href=#717 id=717 data-nosnippet>717</a>            pattern: <span class="string">r"D:\BigData\Raw"</span>.to_owned(),
+<a href=#718 id=718 data-nosnippet>718</a>            owner: <span class="string">"data-team"</span>.to_owned(),
+<a href=#719 id=719 data-nosnippet>719</a>            reason: <span class="string">"large binary blobs"</span>.to_owned(),
+<a href=#720 id=720 data-nosnippet>720</a>            created_at: <span class="prelude-val">Some</span>(Timestamp(NOW - <span class="number">60</span>)),
+<a href=#721 id=721 data-nosnippet>721</a>            expires_at: Timestamp(NOW + <span class="number">30 </span>* <span class="number">86_400</span>),
+<a href=#722 id=722 data-nosnippet>722</a>        });
+<a href=#723 id=723 data-nosnippet>723</a>        doc.policy
+<a href=#724 id=724 data-nosnippet>724</a>            .exclusions
+<a href=#725 id=725 data-nosnippet>725</a>            .monitoring_exclusions
+<a href=#726 id=726 data-nosnippet>726</a>            .push(PerfExclusion {
+<a href=#727 id=727 data-nosnippet>727</a>                pattern: <span class="string">r"C:\Program Files\Db\worker.exe"</span>.to_owned(),
+<a href=#728 id=728 data-nosnippet>728</a>                owner: <span class="string">"dba-team"</span>.to_owned(),
+<a href=#729 id=729 data-nosnippet>729</a>                reason: <span class="string">"noisy worker process"</span>.to_owned(),
+<a href=#730 id=730 data-nosnippet>730</a>                created_at: <span class="prelude-val">Some</span>(Timestamp(NOW - <span class="number">60</span>)),
+<a href=#731 id=731 data-nosnippet>731</a>                expires_at: Timestamp(NOW + <span class="number">30 </span>* <span class="number">86_400</span>),
+<a href=#732 id=732 data-nosnippet>732</a>            });
+<a href=#733 id=733 data-nosnippet>733</a>
+<a href=#734 id=734 data-nosnippet>734</a>        <span class="comment">// Round-trip through a compiled bundle so server-only owner/created_at
+<a href=#735 id=735 data-nosnippet>735</a>        // stripping is exercised end to end.
+<a href=#736 id=736 data-nosnippet>736</a>        </span><span class="kw">let </span><span class="kw-2">mut </span>raw = [<span class="number">0u8</span>; <span class="number">16</span>];
+<a href=#737 id=737 data-nosnippet>737</a>        raw[<span class="number">0</span>] = <span class="number">1</span>;
+<a href=#738 id=738 data-nosnippet>738</a>        raw[<span class="number">6</span>] = <span class="number">0x70</span>;
+<a href=#739 id=739 data-nosnippet>739</a>        raw[<span class="number">8</span>] = <span class="number">0x80</span>;
+<a href=#740 id=740 data-nosnippet>740</a>        <span class="kw">let </span>tenant = palisade_core::Uuid7::from_bytes(raw).unwrap();
+<a href=#741 id=741 data-nosnippet>741</a>        <span class="kw">let </span>header = Header::new(
+<a href=#742 id=742 data-nosnippet>742</a>            Target {
+<a href=#743 id=743 data-nosnippet>743</a>                tenant,
+<a href=#744 id=744 data-nosnippet>744</a>                scope: TargetScope::Group(tenant),
+<a href=#745 id=745 data-nosnippet>745</a>            },
+<a href=#746 id=746 data-nosnippet>746</a>            <span class="number">1</span>,
+<a href=#747 id=747 data-nosnippet>747</a>            (NOW - <span class="number">120</span>) * <span class="number">1_000_000</span>,
+<a href=#748 id=748 data-nosnippet>748</a>        );
+<a href=#749 id=749 data-nosnippet>749</a>        <span class="kw">let </span>sources = SourceRevisions {
+<a href=#750 id=750 data-nosnippet>750</a>            policies: <span class="macro">vec!</span>[(doc.policy.id, doc.policy.revision)],
+<a href=#751 id=751 data-nosnippet>751</a>            libraries: Vec::new(),
+<a href=#752 id=752 data-nosnippet>752</a>        };
+<a href=#753 id=753 data-nosnippet>753</a>        <span class="kw">let </span>bundle = PolicyBundle::new(header, Body::new(doc, Vec::new(), sources).unwrap());
+<a href=#754 id=754 data-nosnippet>754</a>        <span class="kw">let </span>decoded =
+<a href=#755 id=755 data-nosnippet>755</a>            PolicyBundle::decode(<span class="kw-2">&amp;</span>bundle.to_bytes().unwrap(), <span class="kw-2">&amp;</span>BundleLimits::DEFAULT).unwrap();
+<a href=#756 id=756 data-nosnippet>756</a>        <span class="kw">let </span>gen_secs = decoded.header.generated_at.div_euclid(<span class="number">1_000_000</span>);
+<a href=#757 id=757 data-nosnippet>757</a>
+<a href=#758 id=758 data-nosnippet>758</a>        <span class="kw">let </span>g = ResourceGovernor::new(
+<a href=#759 id=759 data-nosnippet>759</a>            Budgets::for_class(DeviceClass::Server),
+<a href=#760 id=760 data-nosnippet>760</a>            Arc::new(NoProbe),
+<a href=#761 id=761 data-nosnippet>761</a>            Arc::new(FixedClock(NOW)),
+<a href=#762 id=762 data-nosnippet>762</a>        )
+<a href=#763 id=763 data-nosnippet>763</a>        .with_device_class(DeviceClass::Server);
+<a href=#764 id=764 data-nosnippet>764</a>
+<a href=#765 id=765 data-nosnippet>765</a>        g.apply_policy_document(<span class="kw-2">&amp;</span>decoded.body.document().policy, <span class="prelude-val">Some</span>(gen_secs), NOW);
+<a href=#766 id=766 data-nosnippet>766</a>        <span class="macro">assert_eq!</span>(g.budgets().cpu_burst_bp, <span class="number">500</span>);
+<a href=#767 id=767 data-nosnippet>767</a>        <span class="macro">assert_eq!</span>(g.budgets().io_read_mbps_background, <span class="number">42</span>);
+<a href=#768 id=768 data-nosnippet>768</a>        <span class="macro">assert_eq!</span>(g.io_bytes_per_sec().load(Ordering::Relaxed), <span class="number">42 </span>* <span class="number">1_000_000</span>);
+<a href=#769 id=769 data-nosnippet>769</a>        {
+<a href=#770 id=770 data-nosnippet>770</a>            <span class="kw">let </span>ex = g.exclusions();
+<a href=#771 id=771 data-nosnippet>771</a>            <span class="kw">let </span>guard = ex.lock().unwrap();
+<a href=#772 id=772 data-nosnippet>772</a>            <span class="macro">assert_eq!</span>(
+<a href=#773 id=773 data-nosnippet>773</a>                guard.inventory_paths(NOW),
+<a href=#774 id=774 data-nosnippet>774</a>                <span class="macro">vec!</span>[<span class="string">r"D:\Data\Builds"</span>.to_owned()]
+<a href=#775 id=775 data-nosnippet>775</a>            );
+<a href=#776 id=776 data-nosnippet>776</a>            <span class="macro">assert!</span>(guard.skip_hash(<span class="string">r"D:\BigData\Raw\shard.dat"</span>, <span class="bool-val">false</span>, NOW));
+<a href=#777 id=777 data-nosnippet>777</a>            <span class="macro">assert!</span>(!guard.skip_hash(<span class="string">r"D:\BigData\Raw\evil.exe"</span>, <span class="bool-val">true</span>, NOW));
+<a href=#778 id=778 data-nosnippet>778</a>            <span class="macro">assert!</span>(guard.skip_monitoring(<span class="string">r"C:\Program Files\Db\worker.exe"</span>, <span class="prelude-val">None</span>, NOW));
+<a href=#779 id=779 data-nosnippet>779</a>        }
+<a href=#780 id=780 data-nosnippet>780</a>        g.sample();
+<a href=#781 id=781 data-nosnippet>781</a>        <span class="macro">assert!</span>(
+<a href=#782 id=782 data-nosnippet>782</a>            <span class="macro">matches!</span>(g.health(), Health::Degraded(<span class="kw-2">ref </span>m) <span class="kw">if </span>m.contains(<span class="string">"PerfPolicyRefused"</span>)),
+<a href=#783 id=783 data-nosnippet>783</a>            <span class="string">"expected refused exclusion to surface in health, got {:?}"</span>,
+<a href=#784 id=784 data-nosnippet>784</a>            g.health()
+<a href=#785 id=785 data-nosnippet>785</a>        );
+<a href=#786 id=786 data-nosnippet>786</a>
+<a href=#787 id=787 data-nosnippet>787</a>        <span class="comment">// Replacing with a clean policy clears the degraded status.
+<a href=#788 id=788 data-nosnippet>788</a>        </span><span class="kw">let </span>clean = <span class="kw">crate</span>::policy_cache::builtin::Builtin::FirstInstall.document(<span class="kw-2">&amp;</span>facts);
+<a href=#789 id=789 data-nosnippet>789</a>        g.apply_policy_document(<span class="kw-2">&amp;</span>clean.policy, <span class="prelude-val">Some</span>(gen_secs), NOW);
+<a href=#790 id=790 data-nosnippet>790</a>        <span class="macro">assert_eq!</span>(g.budgets(), Budgets::for_class(DeviceClass::Server));
+<a href=#791 id=791 data-nosnippet>791</a>        g.sample();
+<a href=#792 id=792 data-nosnippet>792</a>        <span class="macro">assert_eq!</span>(g.health(), Health::Healthy);
+<a href=#793 id=793 data-nosnippet>793</a>    }
+<a href=#794 id=794 data-nosnippet>794</a>}
 </code></pre></div></section></main></body></html>

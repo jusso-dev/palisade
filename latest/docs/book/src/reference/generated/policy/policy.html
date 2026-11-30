@@ -36,10 +36,10 @@
             const path_to_root = "../../../../../../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../../../../../../searchindex-03d9b5ab.js";
+            window.path_to_searchindex_js = "../../../../../../searchindex-a656f814.js";
         </script>
         <!-- Start loading toc.js asap -->
-        <script src="../../../../../../toc-1a3b1b7a.js"></script>
+        <script src="../../../../../../toc-a3a1ed8c.js"></script>
     </head>
     <body>
     <div id="mdbook-help-container">
@@ -198,6 +198,7 @@
 <tbody>
 <tr><td><code>confirm_permit_all</code></td><td>string</td><td>no</td><td></td><td>1 to 128 characters</td><td>1.0.0</td><td>The confirmation a catch-all rule that lets objects run needs (#35, #329): exactly <code>CONFIRM_PERMIT_ALL</code>. Without it, such a rule is rejected (<code>permit_all_unconfirmed</code>).</td></tr>
 <tr><td><code>description</code></td><td>string</td><td>no</td><td></td><td>at most 4096 characters</td><td>1.0.0</td><td>Free-text description, at most 4096 characters.</td></tr>
+<tr><td><code>exclusions</code></td><td><a href="perf-exclusions.html"><code>PerfExclusions</code></a></td><td>no</td><td></td><td></td><td>1.0.0</td><td>Scoped background performance exclusions (<code>exclusions.*</code>) (#65, #446). No performance exclusion bypasses an execution decision.</td></tr>
 <tr><td><code>governance</code></td><td><a href="governance-settings.html"><code>GovernanceSettings</code></a></td><td>no</td><td></td><td></td><td>1.0.0</td><td>Governance settings: justification, review and expiry rules, the policy assistant's severities and counter reporting (#40).</td></tr>
 <tr><td><code>id</code></td><td><a href="types.html#policyid"><code>PolicyId</code></a></td><td>yes</td><td></td><td></td><td>1.0.0</td><td>Stable ID. Renaming the policy never changes it.</td></tr>
 <tr><td><code>location_profiles</code></td><td>array of <a href="location-profile.html"><code>LocationProfile</code></a></td><td>no</td><td></td><td>at most 64 items</td><td>1.0.0</td><td>Named network locations that scopes test with <code>location_profile</code> (#38).</td></tr>
@@ -205,6 +206,7 @@
 <tr><td><code>mode</code></td><td><a href="types.html#mode"><code>Mode</code></a></td><td>yes</td><td></td><td></td><td>1.0.0</td><td>The base enforcement mode (#36). <code>disabled</code> is not allowed: only a device can be disabled, with a reason and an expiry.</td></tr>
 <tr><td><code>mode_options</code></td><td><a href="mode-options.html"><code>ModeOptions</code></a></td><td>no</td><td></td><td></td><td>1.0.0</td><td>The modes per object type and while disconnected (#36).</td></tr>
 <tr><td><code>name</code></td><td>string</td><td>yes</td><td></td><td>1 to 128 characters</td><td>1.0.0</td><td>Display name: 1 to 128 characters, trimmed, no control characters. Uniqueness within a tenant is checked by the server (#10).</td></tr>
+<tr><td><code>perf</code></td><td><a href="perf-settings.html"><code>PerfSettings</code></a></td><td>no</td><td></td><td></td><td>1.0.0</td><td>Resource and performance budget overrides (<code>perf.*</code>) (#65, #446).</td></tr>
 <tr><td><code>precedence_model</code></td><td><a href="types.html#precedencemodel"><code>PrecedenceModel</code></a></td><td>no</td><td><code>"deny_wins"</code></td><td></td><td>1.0.0</td><td>How matching rules are combined (#35, ADR 0004).</td></tr>
 <tr><td><code>precedence_options</code></td><td><a href="precedence-options.html"><code>PrecedenceOptions</code></a></td><td>no</td><td></td><td></td><td>1.0.0</td><td>Settings of the precedence models (#35). An option the selected model does not use is ignored, with a warning.</td></tr>
 <tr><td><code>revision</code></td><td>integer</td><td>yes</td><td></td><td>at least 0; format <code>uint64</code></td><td>1.0.0</td><td>Monotonic revision, raised by the server on every change (#10).</td></tr>

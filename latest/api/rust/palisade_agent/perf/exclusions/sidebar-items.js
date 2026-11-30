@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"constant":["MAX_LIFETIME_SECS"],"enum":["ExclusionError","ExclusionKind"],"struct":["Exclusion","Exclusions","Protected"]};
+window.SIDEBAR_ITEMS = {"constant":["MAX_LIFETIME_SECS"],"enum":["ExclusionError","ExclusionKind"],"fn":["from_policy"],"struct":["Exclusion","Exclusions","Protected"]};
