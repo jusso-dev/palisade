@@ -1136,7 +1136,7 @@ fn context_tier(
     }
     // The Palisade provenance tag has no reader yet (#54).
     id.fs.provenance = Field::pending(&[54]);
-    read_fs_details(id, file);
+    read_fs_details(id, file, ctx);
     // The stream is read for the opened file itself: by the handle's final
     // path, and kept only if that path still names the same file, so the
     // record never pairs this file's content with another file's mark.
@@ -1208,7 +1208,7 @@ fn read_motw(_file: &std::fs::File) -> Field<Option<MotwSummary>> {
 /// of the path the handle's own final path names, so nothing describes
 /// another file. A read that fails leaves its field unavailable.
 #[cfg(all(windows, feature = "os-trust"))]
-fn read_fs_details(id: &mut FileIdentity, file: &std::fs::File) {
+fn read_fs_details(id: &mut FileIdentity, file: &std::fs::File, ctx: &IdentityContext<'_>) {
     use crate::fsctx::writable::{AssessOptions, WritabilityCache};
     use crate::win::{access, links, security::NameCache, volume};
     let unavailable = |e: &io::Error| e.to_string();
@@ -1342,7 +1342,7 @@ fn unavailable_reason<T>(f: &Field<T>) -> Option<String> {
 }
 
 #[cfg(not(all(windows, feature = "os-trust")))]
-fn read_fs_details(id: &mut FileIdentity, _file: &std::fs::File) {
+fn read_fs_details(id: &mut FileIdentity, _file: &std::fs::File, _ctx: &IdentityContext<'_>) {
     let why = if cfg!(windows) {
         "built without the os-trust feature"
     } else {
