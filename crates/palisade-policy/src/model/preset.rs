@@ -3,7 +3,12 @@
 //! A preset builds an ordinary match tree, so a policy that uses one is
 //! validated, evaluated and ranked by precedence like any other.
 
-use super::{Criterion, Field, Match, Operator};
+use palisade_core::RuleId;
+
+use super::{
+    Action, Criterion, Effects, EnforcementOverride, Field, Match, OnExpire, Operator, Rule,
+    RuleMetadata,
+};
 
 /// The publisher rule `publisher_product` (#31, ISM-1471): a signer's
 /// publisher **and** a product name, optionally narrowed by the original
@@ -117,6 +122,8 @@ pub enum PresetError {
     TooManyContextCriteria(usize),
     /// A `metarule`'s other criteria must be context criteria.
     NotContext(usize),
+    /// A `post_allow_attribute` rule only denies or audits (#329).
+    InvalidAttributeAction,
 }
 
 impl core::fmt::Display for PresetError {
@@ -130,6 +137,9 @@ impl core::fmt::Display for PresetError {
                 "{n} context criteria; a metarule takes at most {MAX_METARULE_CONTEXT}"
             ),
             Self::NotContext(i) => write!(f, "criterion {i} is not a context criterion"),
+            Self::InvalidAttributeAction => {
+                f.write_str("a post-allow attribute rule must deny or audit")
+            }
         }
     }
 }
@@ -224,4 +234,48 @@ pub fn publisher_product_version(
     PublisherProduct::new(publisher, product_name)
         .min_version(min_version)
         .into_match()
+}
+
+/// The preset `post_allow_attribute` (#33, #35, #329): a stage-5 attribute
+/// rule that runs only after stage 4 has allowed an object, narrowing that
+/// allow with `deny` or annotating it with `audit`.
+///
+/// The tree needs no identity anchor: it can match only context criteria
+/// (for example a command-line test and `user.is_admin is_false`), or also
+/// narrow an identity. `action` must be [`Action::Deny`] or [`Action::Audit`].
+///
+/// # Errors
+///
+/// [`PresetError::InvalidAttributeAction`] if `action` is not `deny` or
+/// `audit`.
+pub fn post_allow_attribute(
+    id: RuleId,
+    name: impl Into<String>,
+    match_: Match,
+    action: Action,
+) -> Result<Rule, PresetError> {
+    if !matches!(action, Action::Deny(_) | Action::Audit {}) {
+        return Err(PresetError::InvalidAttributeAction);
+    }
+    Ok(Rule {
+        id,
+        display_id: None,
+        name: name.into(),
+        description: None,
+        enabled: true,
+        activates_at: None,
+        expires_at: None,
+        on_expire: OnExpire::default(),
+        object_types: Vec::new(),
+        match_,
+        catch_all: false,
+        attribute: true,
+        action,
+        effects: Effects::default(),
+        order: None,
+        priority: None,
+        enforcement_override: EnforcementOverride::default(),
+        scope: None,
+        metadata: RuleMetadata::default(),
+    })
 }
