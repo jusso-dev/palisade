@@ -102,6 +102,7 @@ pub struct InventorySubsystem {
     provider: Arc<dyn VolumeProvider>,
     store: Arc<Mutex<MemoryStore>>,
     health: Arc<Mutex<Health>>,
+    baseline_complete: Arc<AtomicBool>,
     budget: Option<Budget>,
 }
 
@@ -133,6 +134,7 @@ impl InventorySubsystem {
             provider,
             store: Arc::new(Mutex::new(MemoryStore::default())),
             health: Arc::new(Mutex::new(Health::Degraded("Baseline: not started".into()))),
+            baseline_complete: Arc::new(AtomicBool::new(false)),
             budget: None,
         }
     }
@@ -187,10 +189,14 @@ impl InventorySubsystem {
         Self::new(InventoryScope::default(), provider)
     }
 
-    /// The inventory as the file repository's file access (#64).
+    /// The inventory as the file repository's file access (#64) and full
+    /// device inventory upload source (#480).
     #[must_use]
     pub fn files(&self) -> super::files::InventoryFiles {
-        super::files::InventoryFiles::new(Arc::clone(&self.store))
+        super::files::InventoryFiles::with_ready(
+            Arc::clone(&self.store),
+            Arc::clone(&self.baseline_complete),
+        )
     }
 
     /// The number of entries, for diagnostics.
@@ -464,6 +470,8 @@ fn tick_once(this: &InventorySubsystem, worker: &Mutex<Option<Worker>>, stop: &A
             }
         }
     };
+    this.baseline_complete
+        .store(matches!(h, Health::Healthy), Ordering::Release);
     set(&this.health, h);
 }
 

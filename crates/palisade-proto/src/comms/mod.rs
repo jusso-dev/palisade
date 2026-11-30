@@ -72,6 +72,7 @@ pub mod code;
 pub mod health;
 pub mod http;
 pub mod ingest;
+pub mod inventory;
 pub mod proxy;
 pub mod repo;
 

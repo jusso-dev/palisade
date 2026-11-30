@@ -557,6 +557,7 @@ pub fn as_inventory(b: &Baseline) -> Inventory {
                     ..crate::apps::FileFacts::default()
                 },
                 size: e.size,
+                fixed_volume: e.fixed_volume,
                 user_writable: e.user_writable,
                 executed: false,
             })

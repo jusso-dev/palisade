@@ -31,6 +31,7 @@
 pub mod authority;
 pub mod dev;
 pub mod events;
+pub mod inventory;
 pub mod limit;
 pub mod repo;
 pub mod store;
@@ -59,6 +60,10 @@ use crate::problem::Problem;
 
 pub use authority::Authority;
 pub use events::{EventStore, MemoryEvents};
+pub use inventory::{
+    DeviceInventoryEntry, DeviceInventorySnapshot, DeviceInventoryStore, MemoryDeviceInventory,
+    PgDeviceInventory,
+};
 pub use repo::{FileRepository, MemoryRepository};
 pub use store::{CodeRecord, CodeRefusal, DeviceRecord, EnrolStore, IpNet, MemoryStore, Published};
 
@@ -103,6 +108,7 @@ pub struct EnrolService {
     by_source: Limiter<IpAddr>,
     by_code: Limiter<Sha256Hex>,
     events: std::sync::OnceLock<Arc<dyn EventStore>>,
+    inventory: std::sync::OnceLock<Arc<dyn DeviceInventoryStore>>,
 }
 
 impl std::fmt::Debug for EnrolService {
@@ -136,6 +142,7 @@ impl EnrolService {
             by_source: Limiter::new(SOURCE_LIMIT_PER_MINUTE, Duration::from_secs(60)),
             by_code: Limiter::new(CODE_LIMIT_PER_HOUR, Duration::from_secs(3600)),
             events: std::sync::OnceLock::new(),
+            inventory: std::sync::OnceLock::new(),
         })
     }
 
@@ -144,6 +151,16 @@ impl EnrolService {
     /// nothing, if ingest was already on.
     pub fn set_events(&self, events: Arc<dyn EventStore>) -> bool {
         self.events.set(events).is_ok()
+    }
+
+    /// Turns on full per-device inventory ingest (#480). Until it is called,
+    /// `POST /v1/inventory` answers `not_found`.
+    pub fn set_inventory(&self, store: Arc<dyn DeviceInventoryStore>) -> bool {
+        self.inventory.set(store).is_ok()
+    }
+
+    pub(super) fn inventory_store(&self) -> Option<&Arc<dyn DeviceInventoryStore>> {
+        self.inventory.get()
     }
 
     /// The routes for the admin listener: enrolment.
@@ -161,6 +178,7 @@ impl EnrolService {
             .route(comms::PATH_POLICY, get(policy))
             .route(comms::PATH_TRUST, get(trust))
             .route(comms::ingest::PATH_EVENTS, post(ingest_events))
+            .route(comms::inventory::PATH_INVENTORY, post(inventory::ingest))
             .route(comms::repo::PATH_REPO_HAVE, post(repo::have))
             .route(comms::repo::PATH_REPO_IDENTITIES, post(repo::identities))
             .route(comms::repo::PATH_REPO_FILE, post(repo::file_chunk))

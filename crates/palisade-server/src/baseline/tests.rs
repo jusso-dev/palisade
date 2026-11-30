@@ -776,6 +776,7 @@ fn dev() -> Dev {
             devices: Arc::clone(&devices),
             events: Arc::new(crate::enrol::MemoryEvents::default()),
             repo: Arc::clone(&repo),
+            device_inventories: None,
             clock: Arc::new(Fixed),
             limits: Limits::DEFAULT,
         },
@@ -1389,4 +1390,173 @@ async fn a_capture_racing_another_takes_the_next_version() {
     assert_eq!(s, StatusCode::CONFLICT, "{v}");
     assert_eq!(store.list(tenant()).await.unwrap().len(), 3);
     assert_eq!(store.reports(tenant()).await.unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn full_device_inventory_enables_complete_baseline_and_missing_drift() {
+    use crate::enrol::{DeviceInventoryStore, MemoryDeviceInventory};
+    use palisade_proto::comms::inventory::{BatchKind, DeltaOp, InventoryBatch, InventoryDelta};
+    use palisade_proto::events::BoundedVec;
+
+    let mut d = dev();
+    let inv_store = Arc::new(MemoryDeviceInventory::default());
+    d.routes.device_inventories = Some(Arc::clone(&inv_store) as Arc<dyn DeviceInventoryStore>);
+
+    enrol(&d.devices, 1, tenant());
+    enrol(&d.devices, 2, tenant());
+    // Seed content identities once in the repository (only device 1 uploaded them).
+    observe(
+        &d.repo,
+        1,
+        1,
+        r"C:\Program Files\App\a.exe",
+        Rec::pe(sha(1), "exe"),
+    );
+    observe(
+        &d.repo,
+        1,
+        2,
+        r"C:\Program Files\App\b.exe",
+        Rec::pe(sha(2), "exe"),
+    );
+    observe(
+        &d.repo,
+        1,
+        3,
+        r"C:\Program Files\App\extra.exe",
+        Rec::pe(sha(3), "exe"),
+    );
+
+    // Template device (device 1) uploads full snapshot with a.exe and b.exe.
+    let template_snap = InventoryBatch {
+        generation: 1,
+        seq: 1,
+        kind: BatchKind::Snapshot { final_batch: true },
+        entries: BoundedVec::new(vec![
+            InventoryDelta {
+                op: DeltaOp::Present,
+                path: Text::new(r"C:\Program Files\App\a.exe").unwrap(),
+                sha256: Some(sha(1)),
+                authenticode_sha256: None,
+                size: Some(100),
+                fixed_volume: Some(true),
+                user_writable: Some(false),
+                observed_at: at(10),
+            },
+            InventoryDelta {
+                op: DeltaOp::Present,
+                path: Text::new(r"C:\Program Files\App\b.exe").unwrap(),
+                sha256: Some(sha(2)),
+                authenticode_sha256: None,
+                size: Some(200),
+                fixed_volume: Some(true),
+                user_writable: Some(false),
+                observed_at: at(10),
+            },
+        ])
+        .unwrap(),
+    };
+    let r = inv_store
+        .apply_batch(tenant(), device(1), &template_snap, at(10))
+        .await
+        .unwrap();
+    assert!(r.complete);
+
+    // Clone device (device 2) starts identical, then removes b.exe (tombstone) and adds extra.exe.
+    let r = inv_store
+        .apply_batch(tenant(), device(2), &template_snap, at(11))
+        .await
+        .unwrap();
+    assert!(r.complete);
+    let clone_delta = InventoryBatch {
+        generation: 1,
+        seq: 2,
+        kind: BatchKind::Delta,
+        entries: BoundedVec::new(vec![
+            InventoryDelta {
+                op: DeltaOp::Removed,
+                path: Text::new(r"C:\Program Files\App\b.exe").unwrap(),
+                sha256: None,
+                authenticode_sha256: None,
+                size: None,
+                fixed_volume: None,
+                user_writable: None,
+                observed_at: at(12),
+            },
+            InventoryDelta {
+                op: DeltaOp::Present,
+                path: Text::new(r"C:\Program Files\App\extra.exe").unwrap(),
+                sha256: Some(sha(3)),
+                authenticode_sha256: None,
+                size: Some(300),
+                fixed_volume: Some(true),
+                user_writable: Some(false),
+                observed_at: at(12),
+            },
+        ])
+        .unwrap(),
+    };
+    let r = inv_store
+        .apply_batch(tenant(), device(2), &clone_delta, at(12))
+        .await
+        .unwrap();
+    assert!(r.complete);
+
+    let app = d.routes.clone().routes();
+    // Capture template baseline: must be complete (partial = false) and carry fixed_volume.
+    let (s, cap, _) = call(
+        &app,
+        post(
+            "/dev/v1/baselines/capture",
+            serde_json::json!({
+                "device": device(1).0.to_string(),
+                "template_image": true,
+                "meta": {"name": "FullGold"}
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{cap}");
+    assert_eq!(cap["baseline"]["partial"], false);
+    let baseline_id = cap["baseline"]["id"].as_str().unwrap().to_owned();
+
+    // Verify stored baseline carries fixed_volume and user_writable for #75 guardrails.
+    let stored = d
+        .routes
+        .store
+        .get(tenant(), baseline_id.parse().unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!stored.partial);
+    assert!(stored.entries.iter().all(|e| e.fixed_volume == Some(true)));
+    assert!(
+        stored
+            .entries
+            .iter()
+            .all(|e| e.user_writable == Some(false))
+    );
+
+    // Drift of device 2 against template baseline reports both Added (extra.exe) and Missing (b.exe)
+    // with missing_unknown == false.
+    let (s, drift_resp, _) = call(
+        &app,
+        get(&format!(
+            "/dev/v1/baselines/{baseline_id}/drift?device={}",
+            device(2).0
+        )),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{drift_resp}");
+    let dev_drift = &drift_resp["devices"][0];
+    assert_eq!(dev_drift["missing_unknown"], false, "{dev_drift}");
+    let changes: Vec<&str> = dev_drift["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["change"].as_str().unwrap())
+        .collect();
+    assert!(changes.contains(&"added"), "{dev_drift}");
+    assert!(changes.contains(&"missing"), "{dev_drift}");
 }

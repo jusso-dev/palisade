@@ -21,6 +21,7 @@ use palisade_proto::events::Timestamp;
 
 use super::checkin::{self, Round};
 use super::enrol::EnrolError;
+use super::inventory::{InventorySource, InventorySync};
 use super::repo::FileAccess;
 use super::{CommsConfig, StartError, context, device_facts, load_or_enrol, run};
 use crate::mode::ModeController;
@@ -46,6 +47,7 @@ pub struct CommsSubsystem {
     enrolling_cache: Option<Arc<PolicyCache>>,
     mode: Option<Arc<ModeController>>,
     files: Option<Arc<dyn FileAccess>>,
+    inventory: Option<Arc<dyn InventorySource>>,
     /// The cache whose state the health report describes (#67). Read
     /// only: bundles are delivered to [`Self::cache`].
     reported: Option<Arc<PolicyCache>>,
@@ -84,6 +86,7 @@ impl CommsSubsystem {
             enrolling_cache: None,
             mode: None,
             files: None,
+            inventory: None,
             reported: None,
             nudge: None,
             health: Mutex::new(Health::Degraded("not checked in yet".into())),
@@ -115,6 +118,13 @@ impl CommsSubsystem {
     #[must_use]
     pub fn with_files(mut self, files: Arc<dyn FileAccess>) -> Self {
         self.files = Some(files);
+        self
+    }
+
+    /// Uploads full per-device file inventories (#480) from `source`.
+    #[must_use]
+    pub fn with_inventory(mut self, source: Arc<dyn InventorySource>) -> Self {
+        self.inventory = Some(source);
         self
     }
 
@@ -259,6 +269,13 @@ impl CommsSubsystem {
         ctx.mode = self.mode.clone();
         if let (Some(repo), Some(files)) = (ctx.repo.as_mut(), self.files.clone()) {
             repo.set_files(Box::new(files));
+        }
+        if let Some(source) = self.inventory.clone() {
+            // Seed a fresh monotonic generation from the current clock so a
+            // restarted agent never reuses a prior snapshot generation after
+            // losing in-memory upload state (#480).
+            let gen_seed = u64::try_from(self.now().unix_micros()).unwrap_or(1).max(1);
+            ctx.inventory = Some(InventorySync::new(source).with_initial_generation(gen_seed));
         }
         Ok(ctx)
     }

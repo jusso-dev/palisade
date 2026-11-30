@@ -66,7 +66,9 @@ impl VolumeProvider for FixedVolumes {
             };
             match JournalVolume::of_file(&dir) {
                 Ok(v) => {
-                    roots.entry(v.root().to_owned()).or_insert((v, serial));
+                    roots
+                        .entry(v.root().to_owned())
+                        .or_insert((v, serial, fixed));
                 }
                 Err(e) => {
                     tracing::warn!(%root, error = %e, "cannot open the volume for the inventory")
@@ -75,12 +77,13 @@ impl VolumeProvider for FixedVolumes {
         }
         roots
             .into_values()
-            .map(|(v, serial)| {
+            .map(|(v, serial, fixed_volume)| {
                 let v = std::sync::Arc::new(v);
                 Volume {
                     source: Box::new(JournalSource {
                         volume: std::sync::Arc::clone(&v),
                         serial,
+                        fixed_volume,
                     }),
                     identifier: Box::new(FileidIdentifier { volume: v }),
                 }
@@ -93,6 +96,7 @@ impl VolumeProvider for FixedVolumes {
 struct JournalSource {
     volume: std::sync::Arc<JournalVolume>,
     serial: u64,
+    fixed_volume: bool,
 }
 
 fn other(e: &std::io::Error) -> SourceError {
@@ -102,6 +106,10 @@ fn other(e: &std::io::Error) -> SourceError {
 impl VolumeSource for JournalSource {
     fn serial(&self) -> u64 {
         self.serial
+    }
+
+    fn is_fixed_volume(&self) -> Option<bool> {
+        Some(self.fixed_volume)
     }
 
     fn journal(&mut self) -> Result<Option<JournalData>, SourceError> {

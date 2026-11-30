@@ -141,6 +141,9 @@ pub struct Entry {
     /// The size in bytes, when known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub size: Option<u64>,
+    /// Whether the file resides on a fixed local volume (#480).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fixed_volume: Option<bool>,
     /// Whether a non-administrator can write it, when the device said.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub user_writable: Option<bool>,
@@ -159,6 +162,7 @@ impl InventoryFile {
             path: None,
             facts: FileFacts::default(),
             size: None,
+            fixed_volume: None,
             user_writable: None,
             executed: false,
         }
@@ -195,6 +199,7 @@ impl Entry {
             product: facts.product().map(str::to_owned),
             version: facts.file_version.clone(),
             size: f.size,
+            fixed_volume: f.fixed_volume,
             user_writable: f.user_writable,
             masquerade: facts.masquerade,
         }
@@ -214,6 +219,8 @@ pub struct InventoryFile {
     pub facts: FileFacts,
     /// Its size, when known.
     pub size: Option<u64>,
+    /// Whether the file resides on a fixed local volume (#480).
+    pub fixed_volume: Option<bool>,
     /// Whether a non-administrator can write it.
     pub user_writable: Option<bool>,
     /// It ran or loaded on the device.
@@ -258,6 +265,7 @@ pub fn scan_inventory(tenant: palisade_proto::events::TenantId, scan: &Scan) -> 
                 authenticode_sha256: it.authenticode_sha256,
                 path: it.path.clone(),
                 size,
+                fixed_volume: None,
                 user_writable: None,
                 executed: false,
                 facts,
@@ -842,6 +850,63 @@ pub fn device_inventory(
         group,
         files: files.into_values().collect(),
         partial: true,
+    }
+}
+
+/// Builds a complete (`partial: false`) [`Inventory`] for `device` from its
+/// uploaded [`crate::enrol::DeviceInventorySnapshot`] (#480), enriching each
+/// file's identity from `identity` (the content-keyed file repository) and
+/// `evidence`, and marking `executed` from non-prevented executions.
+///
+/// Tombstoned (removed) files are absent from `snapshot.files`, so baseline
+/// drift can report `missing` accurately (`missing_unknown: false`).
+pub fn full_device_inventory(
+    device: HostId,
+    name: Option<String>,
+    group: Option<Uuid7>,
+    snapshot: &crate::enrol::DeviceInventorySnapshot,
+    evidence: &crate::apps::Evidence,
+    identity: &dyn Fn(&Sha256Hex) -> Option<palisade_proto::comms::repo::IdentityContent>,
+) -> Inventory {
+    let mut known: BTreeMap<Sha256Hex, InventoryFile> = BTreeMap::new();
+    let ran: BTreeSet<Sha256Hex> = evidence
+        .executions
+        .iter()
+        .filter(|x| x.device == device && !x.prevented)
+        .map(|x| x.sha256)
+        .collect();
+    let mut files = Vec::with_capacity(snapshot.files.len());
+    for entry in &snapshot.files {
+        let base = known.entry(entry.sha256).or_insert_with(|| {
+            let mut f = InventoryFile::new(entry.sha256);
+            if let Some(c) = identity(&entry.sha256) {
+                f.facts = FileFacts::from_content(&c);
+                (f.size, f.authenticode_sha256) = identity_extras(&c);
+            } else if let Some(facts) = evidence.files.get(&entry.sha256) {
+                f.facts = facts.clone();
+            }
+            f.facts.sha256 = Some(entry.sha256);
+            f
+        });
+        let mut f = base.clone();
+        f.path = Some(entry.path.clone());
+        if entry.authenticode_sha256.is_some() {
+            f.authenticode_sha256 = entry.authenticode_sha256;
+        }
+        if entry.size.is_some() {
+            f.size = entry.size;
+        }
+        f.fixed_volume = entry.fixed_volume;
+        f.user_writable = entry.user_writable;
+        f.executed = ran.contains(&entry.sha256);
+        files.push(f);
+    }
+    Inventory {
+        device,
+        name,
+        group,
+        files,
+        partial: !snapshot.complete,
     }
 }
 

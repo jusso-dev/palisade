@@ -37,6 +37,7 @@ use palisade_proto::events::{BoundedVec, Text, Timestamp};
 use palisade_proto::pki::TrustAnchor;
 use palisade_proto::policy_bundle::select::Load;
 
+use super::inventory::{ClientInventoryTransport, InventorySync};
 use super::repo::{ClientTransport, FileAccess, RepoSync};
 use super::transport::{Client, TransportError};
 use crate::mode::ModeController;
@@ -89,6 +90,8 @@ pub struct CheckInContext {
     pub mode: Option<Arc<ModeController>>,
     /// The file repository client (#64), if the agent runs one.
     pub repo: Option<RepoSync<Box<dyn FileAccess>>>,
+    /// Full per-device file inventory uploader (#480), if enabled.
+    pub inventory: Option<InventorySync>,
     /// Whether the connection is metered now (#62 caps): only server
     /// requests are uploaded then.
     pub metered: fn() -> bool,
@@ -195,6 +198,7 @@ impl CheckInContext {
         let trust_updated = self.sync_trust(&reply, now).await;
         let policy_updated = self.sync_policy(&reply, now).await;
         self.sync_repo(&reply).await;
+        self.sync_inventory(now).await;
         Round::Ok {
             interval: Duration::from_secs(u64::from(reply.interval_s())),
             server_time: reply.server_time,
@@ -231,6 +235,26 @@ impl CheckInContext {
             Ok(_) => {}
             Err(e) => {
                 tracing::warn!(error = %e, "file repository sync failed; retrying next round")
+            }
+        }
+    }
+
+    async fn sync_inventory(&mut self, now: Timestamp) {
+        let Some(inventory) = self.inventory.as_mut() else {
+            return;
+        };
+        let transport = ClientInventoryTransport(self.client.clone());
+        match inventory.sync(&transport, now, (self.metered)()).await {
+            Ok(r) if r.batches_sent > 0 => tracing::info!(
+                event = "inventory.synced",
+                batches = r.batches_sent,
+                entries = r.entries_sent,
+                complete = r.complete,
+                "device file inventory uploaded"
+            ),
+            Ok(_) => {}
+            Err(e) => {
+                tracing::warn!(error = %e, "device inventory upload failed; retrying next round")
             }
         }
     }

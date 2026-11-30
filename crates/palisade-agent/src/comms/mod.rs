@@ -28,6 +28,7 @@ pub mod checkin;
 pub mod enrol;
 pub mod events;
 pub mod identity;
+pub mod inventory;
 pub mod repo;
 pub mod subsystem;
 pub mod tls;
@@ -284,6 +285,7 @@ pub fn context(
                 Box::new(repo::NoFiles) as Box<dyn repo::FileAccess>,
             )
         }),
+        inventory: None,
         metered: checkin::cellular,
         health: None,
     })

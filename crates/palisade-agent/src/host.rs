@@ -378,13 +378,17 @@ fn with_events(
     // Server communication (#223, #62), when an install-time server URL is
     // set. A bad value stops nothing else: it is logged and comms stays off.
     match crate::comms::config_from_env(|k| std::env::var(k).ok()) {
-        Ok(Some(c)) => subsystems.push(Arc::new(
-            crate::comms::subsystem::CommsSubsystem::for_platform(c)
-                .with_mode(mode_controller)
-                .with_files(Arc::new(inventory.files()))
-                .with_enrolling_cache(cache)
-                .nudged_by(nudge),
-        )),
+        Ok(Some(c)) => {
+            let files = Arc::new(inventory.files());
+            subsystems.push(Arc::new(
+                crate::comms::subsystem::CommsSubsystem::for_platform(c)
+                    .with_mode(mode_controller)
+                    .with_files(Arc::clone(&files) as Arc<dyn crate::comms::repo::FileAccess>)
+                    .with_inventory(files)
+                    .with_enrolling_cache(cache)
+                    .nudged_by(nudge),
+            ));
+        }
         Ok(None) => {}
         Err(e) => {
             tracing::error!(error = %e, "server communication is misconfigured; it stays off")

@@ -53,10 +53,11 @@ use super::drift::{self, Definition, Options, Reference, ReferenceSpec, Target};
 use super::store::BaselineStore;
 use super::{
     Baseline, BaselineSource, Capture, Filter, Inventory, Meta, capture, device_inventory,
-    scan_inventory, source,
+    full_device_inventory, scan_inventory, source,
 };
 use crate::apps::{Evidence, grouping};
 use crate::enrol::MemoryEvents;
+use crate::enrol::inventory::DeviceInventoryStore;
 use crate::enrol::repo::{FileRepository, MemoryRepository};
 use crate::enrol::store::{EnrolStore, MemoryStore};
 use crate::problem::Problem;
@@ -75,6 +76,8 @@ pub struct DevBaselines {
     pub events: Arc<MemoryEvents>,
     /// The file repository.
     pub repo: Arc<MemoryRepository>,
+    /// Full per-device uploaded inventories (#480), when enabled.
+    pub device_inventories: Option<Arc<dyn DeviceInventoryStore>>,
     /// The clock.
     pub clock: Arc<dyn Clock + Send + Sync>,
     /// The offline-scan import limits.
@@ -122,16 +125,28 @@ impl DevBaselines {
         ev
     }
 
-    fn inventory(&self, device: HostId, evidence: &Evidence) -> Option<Inventory> {
+    async fn inventory(&self, device: HostId, evidence: &Evidence) -> Option<Inventory> {
         let d = self.devices.device(device)?;
         // A revoked device is never a source or a target: fail closed.
         if d.tenant != self.tenant || d.revoked {
             return None;
         }
-        let observed = self.repo.device_files(self.tenant, device);
         let repo = Arc::clone(&self.repo);
         let tenant = self.tenant;
         let identity = move |s: &Sha256Hex| repo.identity(tenant, s).map(|i| i.content);
+        if let Some(store) = self.device_inventories.as_ref()
+            && let Ok(Some(snap)) = store.device_inventory(self.tenant, device).await
+        {
+            return Some(full_device_inventory(
+                device,
+                Some(d.hostname),
+                Some(d.group),
+                &snap,
+                evidence,
+                &identity,
+            ));
+        }
+        let observed = self.repo.device_files(self.tenant, device);
         Some(device_inventory(
             device,
             Some(d.hostname),
@@ -142,13 +157,15 @@ impl DevBaselines {
         ))
     }
 
-    fn inventories(&self) -> Vec<Inventory> {
+    async fn inventories(&self) -> Vec<Inventory> {
         let ev = self.evidence();
-        self.devices
-            .devices()
-            .into_iter()
-            .filter_map(|d| self.inventory(d.device, &ev))
-            .collect()
+        let mut out = Vec::new();
+        for d in self.devices.devices() {
+            if let Some(inv) = self.inventory(d.device, &ev).await {
+                out.push(inv);
+            }
+        }
+        out
     }
 }
 
@@ -340,7 +357,7 @@ async fn capture_device(
     };
     let device = HostId(req.device);
     let ev = s.evidence();
-    let Some(inv) = s.inventory(device, &ev) else {
+    let Some(inv) = s.inventory(device, &ev).await else {
         return problem(StatusCode::NOT_FOUND, "no such device");
     };
     let by = creator(&headers);
@@ -554,12 +571,12 @@ async fn drift_now(
             let Ok(d) = d.parse::<Uuid7>() else {
                 return problem(StatusCode::BAD_REQUEST, "`device` is not a UUIDv7");
             };
-            match s.inventory(HostId(d), &s.evidence()) {
+            match s.inventory(HostId(d), &s.evidence()).await {
                 Some(i) => vec![i],
                 None => return problem(StatusCode::NOT_FOUND, "no such device"),
             }
         }
-        None => s.inventories(),
+        None => s.inventories().await,
     };
     let r = Reference {
         entries: &b.entries,
@@ -644,7 +661,7 @@ async fn remove_report(State(s): State<DevBaselines>, Path(id): Path<String>) ->
 
 /// Runs one report now and stores the run.
 async fn execute(s: &DevBaselines, d: &Definition) -> Result<drift::Run, Refusal> {
-    let inventories = s.inventories();
+    let inventories = s.inventories().await;
     let at = s.clock.now();
     let Some(id) = new_id(at) else {
         return Err(Refusal::new(StatusCode::INTERNAL_SERVER_ERROR, "no run ID"));
