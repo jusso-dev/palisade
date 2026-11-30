@@ -192,6 +192,11 @@ impl CheckInContext {
                 .collect(),
         )
         .unwrap_or_default();
+        let arch = match std::env::consts::ARCH {
+            "x86_64" => Some(palisade_proto::update::Arch::X86_64),
+            "aarch64" => Some(palisade_proto::update::Arch::Aarch64),
+            _ => None,
+        };
         Some(CheckIn {
             agent_version: Text::new(env!("CARGO_PKG_VERSION")).ok()?,
             os_build: None,
@@ -205,6 +210,8 @@ impl CheckInContext {
             identity_room: self.repo.as_ref().map(RepoSync::identity_room),
             detail,
             confirmed_unlock_revocations,
+            arch,
+            update_report: None,
         })
     }
 

@@ -67,6 +67,9 @@ async fn start() -> Env {
         .with_routes(config::ListenerKind::Admin, dev.dev_routes())
         .with_routes(config::ListenerKind::Admin, dev.readiness_routes())
         .with_routes(config::ListenerKind::Admin, dev.inbox_routes())
+        .with_routes(config::ListenerKind::Admin, dev.recommendation_routes())
+        .with_routes(config::ListenerKind::Admin, dev.analytics_routes())
+        .with_routes(config::ListenerKind::Admin, dev.update_routes())
         .with_routes(config::ListenerKind::Admin, dev.unlock_routes())
         .with_routes(config::ListenerKind::Agent, dev.service.agent_routes())
         .start();
@@ -176,6 +179,8 @@ fn check_in_body() -> Vec<u8> {
         identity_room: None,
         detail: None,
         confirmed_unlock_revocations: BoundedVec::default(),
+        arch: None,
+        update_report: None,
     })
     .unwrap()
 }
@@ -1285,6 +1290,8 @@ async fn certificate_renewal_rotates_mtls_and_unlock_wiring_flows_over_checkin()
             Base64::new(issued.record.nonce.to_vec()).unwrap(),
         ])
         .unwrap(),
+        arch: None,
+        update_report: None,
     })
     .unwrap();
     let r = send(
@@ -1339,6 +1346,301 @@ async fn certificate_renewal_rotates_mtls_and_unlock_wiring_flows_over_checkin()
         .await
         .unwrap();
     assert_eq!(r.status, 200, "{}", r.body);
+
+    env.running.shutdown().await;
+}
+
+#[tokio::test]
+async fn update_rollout_offers_on_checkin_serves_mtls_artefacts_and_records_history() {
+    use palisade_proto::pki::{
+        KeyPurpose, SignatureAlgorithm, Signer as _, SoftwareSigner, UpdateRootPointer,
+    };
+    use palisade_proto::update::{
+        Arch, Channel, PATH_UPDATE_MANIFEST, PATH_UPDATE_PACKAGE, PATH_UPDATE_ROOT, PackageDigests,
+        SignedManifest, UpdateManifest, UpdateReport, UpdateRoot, UpdateState,
+    };
+    use palisade_server::enrol::EnrolStore as _;
+
+    let env = start().await;
+    let admin = || client(&env, None);
+    let (mtls, device) = enrolled(&env, 81).await;
+
+    // 1. Publish a signed update root, manifest, and installer package into DevServer.updates.
+    let mut signer = SoftwareSigner::new();
+    let kid = signer
+        .generate(
+            KeyPurpose::UpdateSigning,
+            SignatureAlgorithm::EcdsaP384Sha384,
+        )
+        .unwrap();
+    let root = UpdateRoot::new(1, 1, vec![signer.public_key(&kid).unwrap()]).unwrap();
+    let root_bytes = root.encode().unwrap();
+    let root_hash = palisade_proto::comms::repo::content_sha256(&root_bytes);
+    let ptr = UpdateRootPointer {
+        version: 1,
+        sha256: root_hash,
+    };
+    env.dev.updates.set_root(root_bytes, &ptr).unwrap();
+
+    let pkg = vec![0x5Au8; 1024];
+    let digests = PackageDigests::of(&pkg);
+    let current = now();
+    let issued_at = Timestamp::from_unix_micros(current.unix_micros() - 3_600_000_000).unwrap();
+    let expires_at =
+        Timestamp::from_unix_micros(current.unix_micros() + 30 * 86_400 * 1_000_000).unwrap();
+    let manifest = UpdateManifest {
+        manifest_version: 1,
+        version: "0.2.0".parse().unwrap(),
+        channel: Channel::Stable,
+        arch: Arch::X86_64,
+        min_from_version: "0.1.0".parse().unwrap(),
+        requires_reboot: false,
+        size: digests.size,
+        sha256: digests.sha256,
+        sha512: digests.sha512,
+        issued_at,
+        expires_at,
+        release_notes_url: None,
+    };
+    let signed = SignedManifest::sign(&manifest, &signer, &[kid]).unwrap();
+    env.dev
+        .updates
+        .publish_release(serde_json::to_vec(&signed).unwrap(), pkg.clone(), current)
+        .unwrap();
+
+    // 2. Start a staged rollout via the mounted admin HTTP route.
+    let create_body = serde_json::json!({
+        "target_version": "0.2.0",
+        "arch": "x86_64",
+        "schedule": { "canary_percent": 100, "early_percent": 100, "broad_percent": 100 }
+    });
+    let r = send(
+        admin(),
+        env.admin,
+        &post(
+            "/dev/v1/updates/rollouts",
+            create_body.to_string().as_bytes(),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(r.status, 201, "{}", r.body);
+
+    // 3. Enrolled agent checks in with arch=x86_64 at 0.1.0 -> receives UpdateOffer for 0.2.0.
+    let ci_req = serde_json::to_vec(&CheckIn {
+        agent_version: Text::new("0.1.0").unwrap(),
+        os_build: None,
+        uptime_s: 10,
+        policy_version: None,
+        bundle_hash: None,
+        trust_version: 1,
+        health: HealthSummary::Healthy,
+        ips: BoundedVec::default(),
+        mode: None,
+        identity_room: None,
+        detail: None,
+        confirmed_unlock_revocations: BoundedVec::default(),
+        arch: Some(Arch::X86_64),
+        update_report: None,
+    })
+    .unwrap();
+    let r = send(mtls.clone(), env.agent, &post("/v1/checkin", &ci_req))
+        .await
+        .unwrap();
+    assert_eq!(r.status, 200, "{}", r.body);
+    let ci_resp: CheckInResponse = serde_json::from_str(&r.body).unwrap();
+    let offer = ci_resp.update_offer.expect("expected staged update offer");
+    assert_eq!(offer.version.to_string(), "0.2.0");
+
+    // 4. Enrolled agent downloads and verifies update root, manifest, and package over mTLS.
+    let r_root = send(mtls.clone(), env.agent, &get_request(PATH_UPDATE_ROOT))
+        .await
+        .unwrap();
+    assert_eq!(r_root.status, 200, "{}", r_root.body);
+    let verified_root = UpdateRoot::open(r_root.body.as_bytes(), Some(ptr)).unwrap();
+
+    let r_manifest = send(
+        mtls.clone(),
+        env.agent,
+        &get_request(&format!("{PATH_UPDATE_MANIFEST}?version=0.2.0&arch=x86_64")),
+    )
+    .await
+    .unwrap();
+    assert_eq!(r_manifest.status, 200, "{}", r_manifest.body);
+    let decoded = SignedManifest::decode(r_manifest.body.as_bytes()).unwrap();
+    let verified_manifest = decoded
+        .verify(&verified_root, now(), SkewTolerance::DEFAULT, None)
+        .unwrap();
+    assert_eq!(verified_manifest.version.to_string(), "0.2.0");
+
+    let r_pkg = send(
+        mtls.clone(),
+        env.agent,
+        &get_request(&format!(
+            "{PATH_UPDATE_PACKAGE}?version=0.2.0&arch=x86_64&offset=0"
+        )),
+    )
+    .await
+    .unwrap();
+    assert_eq!(r_pkg.status, 200);
+    verified_manifest
+        .check_package(&PackageDigests::of(r_pkg.body.as_bytes()))
+        .unwrap();
+
+    // 5. Agent reports Succeeded at 0.2.0 -> offer clears and history is visible on admin route.
+    let report_req = serde_json::to_vec(&CheckIn {
+        agent_version: Text::new("0.2.0").unwrap(),
+        os_build: None,
+        uptime_s: 2,
+        policy_version: None,
+        bundle_hash: None,
+        trust_version: 1,
+        health: HealthSummary::Healthy,
+        ips: BoundedVec::default(),
+        mode: None,
+        identity_room: None,
+        detail: None,
+        confirmed_unlock_revocations: BoundedVec::default(),
+        arch: Some(Arch::X86_64),
+        update_report: Some(UpdateReport {
+            version: "0.2.0".parse().unwrap(),
+            state: UpdateState::Succeeded,
+            reason: None,
+        }),
+    })
+    .unwrap();
+    let r = send(mtls.clone(), env.agent, &post("/v1/checkin", &report_req))
+        .await
+        .unwrap();
+    assert_eq!(r.status, 200, "{}", r.body);
+    let ci_done: CheckInResponse = serde_json::from_str(&r.body).unwrap();
+    assert!(ci_done.update_offer.is_none());
+
+    let r_hist = send(
+        admin(),
+        env.admin,
+        &get_request(&format!("/dev/v1/updates/devices/{}/history", device.0)),
+    )
+    .await
+    .unwrap();
+    assert_eq!(r_hist.status, 200, "{}", r_hist.body);
+    let hist = r_hist.json();
+    assert_eq!(hist["history"].as_array().unwrap().len(), 1);
+    assert_eq!(hist["history"][0]["state"], "succeeded");
+    assert_eq!(hist["history"][0]["version"], "0.2.0");
+
+    // 6. Revoking the device immediately blocks update artefact endpoints on the agent listener.
+    assert!(env.dev.store.revoke_device(device));
+    for path in [
+        PATH_UPDATE_ROOT.to_owned(),
+        format!("{PATH_UPDATE_MANIFEST}?version=0.2.0&arch=x86_64"),
+        format!("{PATH_UPDATE_PACKAGE}?version=0.2.0&arch=x86_64&offset=0"),
+    ] {
+        let r = send(mtls.clone(), env.agent, &get_request(&path))
+            .await
+            .unwrap();
+        assert_eq!(r.status, 403, "{path}: {}", r.body);
+        assert_eq!(code_of(&r), "device_rejected");
+    }
+
+    env.running.shutdown().await;
+}
+
+#[tokio::test]
+async fn capture_recommend_approve_analytics_and_readiness_end_to_end() {
+    let env = start().await;
+    let admin = || client(&env, None);
+    let allowed = "aa".repeat(32);
+    let candidate = "bb".repeat(32);
+
+    // 1. Publish initial audit policy and enrol a device.
+    env.dev.publish(&audit_bundle(&allowed), 1).unwrap();
+    let (mtls, device) = enrolled(&env, 82).await;
+
+    // 2. Capture execution events over mTLS /v1/events.
+    let mut events = Vec::new();
+    for d in 0..4 {
+        let seq = u64::try_from(d).unwrap() * 2;
+        events.push(audited(device, seq, d, &allowed));
+        events.push(audited(device, seq + 1, d, &candidate));
+    }
+    let body = palisade_proto::comms::ingest::write_batch(events.iter().map(String::as_bytes));
+    let r = send(mtls, env.agent, &post("/v1/events", &body))
+        .await
+        .unwrap();
+    assert_eq!(r.status, 200, "{}", r.body);
+
+    // 3. Run recommendations over the captured events, list them, and approve one.
+    let run_body = serde_json::json!({ "min_executions": 1, "min_devices": 1 });
+    let r = send(
+        admin(),
+        env.admin,
+        &post(
+            "/dev/v1/recommendations/run",
+            run_body.to_string().as_bytes(),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(r.status, 200, "{}", r.body);
+    let run_json = r.json();
+    let recs = run_json["stored_items"].as_array().unwrap();
+    assert!(!recs.is_empty(), "expected recommendations: {run_json}");
+    let rec_id = recs[0]["id"].as_str().unwrap().to_owned();
+
+    let r = send(admin(), env.admin, &get_request("/dev/v1/recommendations"))
+        .await
+        .unwrap();
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert!(!r.json()["items"].as_array().unwrap().is_empty());
+
+    let act_path = format!("/dev/v1/recommendations/{rec_id}/act");
+    let act_body = serde_json::json!({
+        "action": "approve",
+        "reason": "verified line-of-business tool"
+    })
+    .to_string();
+    let r = send(admin(), env.admin, &post(&act_path, act_body.as_bytes()))
+        .await
+        .unwrap();
+    assert_eq!(r.status, 200, "{}", r.body);
+    let first_status = r.json()["item"]["status"].as_str().unwrap().to_owned();
+    if first_status == "held" {
+        // Guardrail requires two-person approval: second distinct actor completes approval.
+        let mut req2 = format!(
+            "POST {act_path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\nx-palisade-actor: dev-admin-2\r\nContent-Length: {}\r\n\r\n",
+            act_body.len()
+        )
+        .into_bytes();
+        req2.extend_from_slice(act_body.as_bytes());
+        let r2 = send(admin(), env.admin, &req2).await.unwrap();
+        assert_eq!(r2.status, 200, "{}", r2.body);
+        assert_eq!(r2.json()["item"]["status"], "approved");
+    } else {
+        assert_eq!(first_status, "approved");
+    }
+
+    // 4. Query mounted analytics prevalence route over the same live events & applications.
+    let r = send(
+        admin(),
+        env.admin,
+        &get_request("/dev/v1/analytics/prevalence"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert!(
+        r.json()["files"].as_array().unwrap().len() >= 2,
+        "{}",
+        r.body
+    );
+
+    // 5. Run enforcement readiness simulation over the same live events & published policy.
+    let r = send(admin(), env.admin, &post("/dev/v1/readiness", b"{}"))
+        .await
+        .unwrap();
+    assert_eq!(r.status, 201, "{}", r.body);
+    assert_eq!(r.json()["report"]["devices"].as_array().unwrap().len(), 1);
 
     env.running.shutdown().await;
 }

@@ -136,6 +136,8 @@ fn check_in_round_trips_and_the_interval_is_clamped() {
         identity_room: None,
         detail: None,
         confirmed_unlock_revocations: BoundedVec::default(),
+        arch: None,
+        update_report: None,
     };
     let json = serde_json::to_string(&check_in).unwrap();
     assert!(!json.contains("\"mode\""), "{json}");
@@ -171,6 +173,7 @@ fn check_in_round_trips_and_the_interval_is_clamped() {
         next_checkin_s: 0,
         commands: BoundedVec::default(),
         revoked_unlock_nonces: BoundedVec::default(),
+        update_offer: None,
     };
     assert_eq!(reply.interval_s(), MIN_CHECKIN_INTERVAL_S);
     reply.next_checkin_s = u32::MAX;
@@ -593,8 +596,58 @@ fn renew_request_signs_opens_and_separates_domains() {
         next_checkin_s: 60,
         commands: BoundedVec::default(),
         revoked_unlock_nonces: BoundedVec::new(vec![nonce.clone()]).unwrap(),
+        update_offer: None,
     };
     let raw = serde_json::to_string(&resp).unwrap();
     assert!(raw.contains("revoked_unlock_nonces"), "{raw}");
+    assert!(!raw.contains("update_offer"), "{raw}");
+    assert_eq!(serde_json::from_str::<CheckInResponse>(&raw).unwrap(), resp);
+}
+
+#[test]
+fn check_in_update_fields_round_trip_and_omit_when_none() {
+    use crate::update::{Arch, UpdateOffer, UpdateReport, UpdateState};
+
+    let ci = CheckIn {
+        agent_version: Text::new("0.1.0").unwrap(),
+        os_build: None,
+        uptime_s: 5,
+        policy_version: None,
+        bundle_hash: None,
+        trust_version: 1,
+        health: HealthSummary::Healthy,
+        ips: BoundedVec::default(),
+        mode: None,
+        identity_room: None,
+        detail: None,
+        confirmed_unlock_revocations: BoundedVec::default(),
+        arch: Some(Arch::Aarch64),
+        update_report: Some(UpdateReport {
+            version: "0.2.0".parse().unwrap(),
+            state: UpdateState::Downloading,
+            reason: None,
+        }),
+    };
+    let raw = serde_json::to_string(&ci).unwrap();
+    assert!(raw.contains("\"arch\":\"aarch64\""), "{raw}");
+    assert!(raw.contains("\"update_report\""), "{raw}");
+    assert_eq!(serde_json::from_str::<CheckIn>(&raw).unwrap(), ci);
+
+    let resp = CheckInResponse {
+        server_time: Timestamp::from_unix_micros(1_764_201_600_000_000).unwrap(),
+        policy_version: None,
+        bundle_hash: None,
+        trust_version: 1,
+        next_checkin_s: 60,
+        commands: BoundedVec::default(),
+        revoked_unlock_nonces: BoundedVec::default(),
+        update_offer: Some(UpdateOffer {
+            version: "0.2.0".parse().unwrap(),
+            rollout: "019a0000-0000-7000-8000-000000000099".parse().unwrap(),
+            percent: 25,
+        }),
+    };
+    let raw = serde_json::to_string(&resp).unwrap();
+    assert!(raw.contains("\"update_offer\""), "{raw}");
     assert_eq!(serde_json::from_str::<CheckInResponse>(&raw).unwrap(), resp);
 }

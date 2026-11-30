@@ -488,6 +488,14 @@ pub struct CheckIn {
     /// (#222). Left out when empty.
     #[serde(default, skip_serializing_if = "BoundedVec::is_empty")]
     pub confirmed_unlock_revocations: BoundedVec<Base64<16>, MAX_UNLOCK_REVOCATIONS>,
+    /// CPU architecture of the checking-in agent, used to match staged update
+    /// rollouts (#66). Optional for backwards compatibility with older agents.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arch: Option<crate::update::Arch>,
+    /// Agent self-update progress or completion report (#66). Left out when
+    /// no update status is being reported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub update_report: Option<crate::update::UpdateReport>,
 }
 
 /// The enforcement mode a device reports at check-in (#69), so device
@@ -539,6 +547,10 @@ pub struct CheckInResponse {
     /// confirmation by this device (#222). Left out when empty.
     #[serde(default, skip_serializing_if = "BoundedVec::is_empty")]
     pub revoked_unlock_nonces: BoundedVec<Base64<16>, MAX_UNLOCK_REVOCATIONS>,
+    /// Staged agent update offer when a rollout targets this device (#66).
+    /// Left out when no update is offered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub update_offer: Option<crate::update::UpdateOffer>,
 }
 
 impl CheckInResponse {
