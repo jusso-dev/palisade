@@ -7,6 +7,7 @@ use clap::{Parser, Subcommand};
 
 mod fileid;
 mod output;
+mod scan;
 mod update;
 
 /// Palisade command-line tool.
@@ -26,6 +27,9 @@ enum Command {
         #[command(subcommand)]
         command: fileid::Command,
     },
+    /// Scan local files or directories and emit a `palisade.offline-scan.v1`
+    /// offline inventory document for air-gapped discovery (#73).
+    Scan(scan::ScanArgs),
     /// Sign and verify the signed update manifest of a release.
     Update {
         #[command(subcommand)]
@@ -37,6 +41,7 @@ fn main() -> ExitCode {
     let cli = Cli::parse();
     match cli.command {
         Command::Fileid { command } => fileid::run(command),
+        Command::Scan(args) => scan::run(args),
         Command::Update { command } => update::run(command),
     }
 }
