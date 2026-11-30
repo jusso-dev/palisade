@@ -127,6 +127,9 @@
 
     <Feature Id="Main" Title="Palisade" Level="1" AllowAbsent="no">
       <ComponentRef Id="Agent" />
+<?if $(var.Watchdog) = "yes" ?>
+      <ComponentRef Id="Watchdog" />
+<?endif?>
       <ComponentRef Id="Tray" />
       <ComponentRef Id="TrayAutostart" />
       <ComponentRef Id="Cli" />
@@ -186,9 +189,6 @@
          Watchdog to yes once palisade-watchdog is one of the shipped
          binaries. Same account, start type and recovery as the agent. -->
 <?if $(var.Watchdog) = "yes" ?>
-    <FeatureRef Id="Main">
-      <ComponentRef Id="Watchdog" />
-    </FeatureRef>
     <Component Id="Watchdog" Directory="INSTALLFOLDER">
       <File Id="WatchdogExe" Source="$(var.BinDir)\palisade-watchdog.exe" KeyPath="yes" />
       <ServiceInstall Name="PalisadeWatchdog"

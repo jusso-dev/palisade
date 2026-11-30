@@ -13,6 +13,10 @@ publish.workspace = true
 name = "palisade-agent"
 path = "src/main.rs"
 
+[[bin]]
+name = "palisade-watchdog"
+path = "src/bin/watchdog.rs"
+
 [features]
 # `--simulate`: the fake agent, built on the platform mocks in
 # `palisade-core`'s `test-util`. For development builds only; never in a

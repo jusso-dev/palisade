@@ -40,3 +40,4 @@ pub mod supervisor;
 pub mod tamper;
 pub mod telemetry;
 pub mod update;
+pub mod watchdog;

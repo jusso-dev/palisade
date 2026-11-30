@@ -84,7 +84,12 @@ pub fn service_guard() -> Option<(Arc<dyn TamperGuard>, Option<GuardSubsystem>)>
             );
             reporter.emit(super::TamperEventKind::Detected { object, repaired });
         });
-        pass.repaired.len() + pass.settings.len()
+        let stop_authorized = *reporter.stop_permission().borrow();
+        let revived = usize::from(matches!(
+            crate::watchdog::windows::ensure_watchdog_running(stop_authorized),
+            crate::watchdog::WatchdogAction::Restarted { .. }
+        ));
+        pass.repaired.len() + pass.settings.len() + revived
     });
     Some((
         guard.clone(),
@@ -148,18 +153,26 @@ const STOP_WAIT: std::time::Duration = std::time::Duration::from_secs(15);
 /// that is not running reads the state when it starts, and records any
 /// session in it as ended: a session is never resumed by a later run.
 fn signal_service(wait: bool) -> bool {
+    // Signal the watchdog first so it observes the break-glass session and
+    // suppresses agent restarts before the agent stops (#56, #220).
+    let watchdog_ok = signal_one_service(crate::watchdog::WATCHDOG_SERVICE_NAME, wait);
+    let agent_ok = signal_one_service(crate::service::SERVICE_NAME, wait);
+    watchdog_ok && agent_ok
+}
+
+fn signal_one_service(name: &str, wait: bool) -> bool {
     use windows_service::service::{ServiceControlAccept, ServiceState};
     let service = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)
         .and_then(|m| {
             m.open_service(
-                crate::service::SERVICE_NAME,
+                name,
                 ServiceAccess::USER_DEFINED_CONTROL | ServiceAccess::QUERY_STATUS,
             )
         });
     let service = match service {
         Ok(service) => service,
         Err(e) => {
-            eprintln!("palisade-agent: the service is not installed or cannot be opened: {e}");
+            eprintln!("palisade-agent: service {name} is not installed or cannot be opened: {e}");
             return true;
         }
     };
@@ -176,7 +189,7 @@ fn signal_service(wait: bool) -> bool {
         return false;
     };
     if let Err(e) = service.notify(code) {
-        eprintln!("palisade-agent: the service was not told: {e}");
+        eprintln!("palisade-agent: service {name} was not told: {e}");
         return false;
     }
     if !wait {
