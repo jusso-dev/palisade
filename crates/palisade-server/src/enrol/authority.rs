@@ -27,6 +27,7 @@ const MICROS_PER_DAY: i64 = 86_400 * 1_000_000;
 pub struct Authority {
     signer: SoftwareSigner,
     policy_kid: Kid,
+    unlock_kid: Kid,
     root: CaCertificate,
     issuing: CaCertificate,
     trust_set: Arc<[u8]>,
@@ -175,6 +176,7 @@ impl Authority {
         let authority = Self {
             signer,
             policy_kid,
+            unlock_kid,
             root,
             issuing,
             trust_set: Arc::from(trust_set),
@@ -275,6 +277,26 @@ impl Authority {
     #[must_use]
     pub const fn trust_version(&self) -> u64 {
         self.trust_version
+    }
+
+    /// The active `unlock-token` signing key ID listed in the trust set (#222).
+    #[must_use]
+    pub const fn unlock_kid(&self) -> Kid {
+        self.unlock_kid
+    }
+
+    /// Signs a break-glass unlock token with this authority's `unlock-token`
+    /// key (#222).
+    ///
+    /// # Errors
+    ///
+    /// [`palisade_proto::pki::unlock::IssueError`] if claims or signing fail.
+    pub fn sign_unlock_token(
+        &self,
+        claims: palisade_proto::pki::unlock::Claims,
+    ) -> Result<palisade_proto::pki::unlock::UnlockToken, palisade_proto::pki::unlock::IssueError>
+    {
+        palisade_proto::pki::unlock::UnlockToken::sign(claims, &self.signer)
     }
 }
 

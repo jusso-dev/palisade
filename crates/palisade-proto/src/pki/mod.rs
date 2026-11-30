@@ -15,8 +15,12 @@
 //! - [`lifecycle`]: renewal, expiry-alert and rotation-overlap schedules,
 //!   and trust-version adoption.
 //! - [`time`]: validity windows with clock-skew tolerance, and the clock.
-//! - [`unlock`]: break-glass unlock tokens (#222): the signed format and
-//!   the agent's offline verification.
+//! - [`unlock`]: break-glass unlock tokens (#222, mechanism A): the signed
+//!   format and the agent's offline verification.
+//! - [`secret_code`]: hashed break-glass stop codes and local CLI passwords
+//!   (#222, mechanisms B and D).
+//! - [`daily_code`]: offline rotating daily break-glass codes (#222,
+//!   mechanism C).
 //! - [`leaf_key`]: the software device key: enrolment proofs of possession
 //!   and TLS handshake signatures (#223).
 //! - `issue` (feature `issuance`): X.509 certificates and revocation lists
@@ -30,12 +34,14 @@
 #![forbid(unsafe_code)]
 
 pub(crate) mod crypto;
+pub mod daily_code;
 #[cfg(feature = "issuance")]
 pub mod issue;
 pub mod key;
 pub mod leaf_key;
 pub mod lifecycle;
 pub mod sealed_key;
+pub mod secret_code;
 pub mod signer;
 pub mod time;
 pub mod trust_set;

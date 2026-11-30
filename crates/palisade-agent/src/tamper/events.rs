@@ -69,6 +69,31 @@ pub enum TamperEventKind {
         /// Whether it was repaired.
         repaired: bool,
     },
+    /// Local CLI break-glass verification was locked out after repeated
+    /// failures (`unlock.cli_locked_out`, #222 mechanism D).
+    CliLockedOut {
+        /// Number of failures in the window that triggered lockout.
+        failures: u32,
+        /// Duration of the lockout in seconds.
+        duration_secs: u64,
+    },
+    /// An offline daily code was redeemed (`unlock.daily_code_used`, #222 C).
+    DailyCodeUsed {
+        /// The operations it authorised.
+        ops: u16,
+    },
+    /// A per-group stop/uninstall code was used (`unlock.group_stop_code_used`,
+    /// #222 B).
+    GroupStopCodeUsed {
+        /// The operations it authorised.
+        ops: u16,
+    },
+    /// A local CLI break-glass password was used (`unlock.cli_password_used`,
+    /// #222 D).
+    CliPasswordUsed {
+        /// The operations it authorised.
+        ops: u16,
+    },
 }
 
 /// The kind of protected object a [`TamperEventKind::Detected`] is about.
@@ -92,6 +117,10 @@ impl TamperEventKind {
             Self::ReplayRejected => "unlock.replay_rejected",
             Self::UninstallBlocked => "uninstall.blocked",
             Self::Detected { .. } => "tamper.detected",
+            Self::CliLockedOut { .. } => "unlock.cli_locked_out",
+            Self::DailyCodeUsed { .. } => "unlock.daily_code_used",
+            Self::GroupStopCodeUsed { .. } => "unlock.group_stop_code_used",
+            Self::CliPasswordUsed { .. } => "unlock.cli_password_used",
         }
     }
 

@@ -155,6 +155,23 @@ impl Operation {
             Self::Diagnostics => "diagnostics",
         }
     }
+
+    /// Parses an operation name produced by [`Self::label`].
+    #[must_use]
+    pub fn from_label(label: &str) -> Option<Self> {
+        Self::ALL.iter().copied().find(|op| op.label() == label)
+    }
+}
+
+/// Generates a random 128-bit unlock token nonce from the OS CSPRNG.
+///
+/// # Errors
+///
+/// [`SignerError::Failed`] if the OS secure random source fails.
+pub fn random_nonce() -> Result<[u8; 16], SignerError> {
+    let mut nonce = [0u8; 16];
+    super::crypto::random(&mut nonce).map_err(|e| SignerError::Failed(e.0))?;
+    Ok(nonce)
 }
 
 impl fmt::Display for Operation {
