@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"constant":["NAME","SESSION_NAME"],"fn":["health_of","os_subsystems"],"mod":["cmdline","kernel","monitor","output","tree"]};
+window.SIDEBAR_ITEMS = {"constant":["NAME","SESSION_NAME"],"fn":["health_of","os_subsystems","os_subsystems_with_sink"],"mod":["cmdline","eval","kernel","monitor","output","tree"]};
