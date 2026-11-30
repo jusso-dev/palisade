@@ -10,6 +10,7 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
+use palisade_proto::comms::inventory::{InventoryBatch, InventoryReply};
 use palisade_proto::comms::repo::{
     ChunkReply, FileChunk, FileRefused, HaveIdentities, HaveReply, IdentityUnavailable,
     PER_DEVICE_KEYS, UploadIdentities, UploadReply,
@@ -71,6 +72,10 @@ fuzz_target!(|data: &[u8]| {
             let _ = serde_json::from_slice::<ChunkReply>(rest);
             let _ = serde_json::from_slice::<FileRefused>(rest);
             let _ = serde_json::from_slice::<IdentityUnavailable>(rest);
+            if let Ok(batch) = serde_json::from_slice::<InventoryBatch>(rest) {
+                let _ = batch.validate();
+            }
+            let _ = serde_json::from_slice::<InventoryReply>(rest);
             if let Ok(chunk) = serde_json::from_slice::<FileChunk>(rest) {
                 assert!(chunk.data.as_bytes().len() <= palisade_proto::comms::repo::CHUNK_LEN);
             }

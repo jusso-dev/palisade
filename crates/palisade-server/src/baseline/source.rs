@@ -91,8 +91,7 @@ pub fn evidence(b: &Baseline) -> (Evidence, Application) {
                 device,
                 path: e.path.clone(),
                 user_writable: e.user_writable,
-                // Never shown: path identities stay out of reach.
-                fixed_volume: None,
+                fixed_volume: e.fixed_volume.filter(|_| b.source.agent_collected()),
                 first_seen: Some(b.created_at),
             },
         );

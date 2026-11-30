@@ -189,6 +189,41 @@ impl FileAccess for InventoryFiles {
     }
 }
 
+impl crate::comms::inventory::InventorySource for InventoryFiles {
+    fn snapshot(&self) -> Vec<crate::comms::inventory::SnapshotItem> {
+        let store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut out = Vec::new();
+        let mut after = None;
+        while let Ok(page) = store.entries_after(after.as_ref(), PAGE) {
+            let Some(last) = page.last().map(|e| e.key) else {
+                break;
+            };
+            for e in page {
+                let Some(id) = e.current_identity() else {
+                    continue;
+                };
+                let Some(sha256) = id.sha256.as_deref().and_then(|s| s.parse().ok()) else {
+                    continue;
+                };
+                let authenticode_sha256 = id
+                    .authenticode_sha256
+                    .as_deref()
+                    .and_then(|s| s.parse().ok());
+                out.push(crate::comms::inventory::SnapshotItem {
+                    path: e.path.clone(),
+                    sha256,
+                    authenticode_sha256,
+                    size: id.size,
+                    fixed_volume: e.fixed_volume,
+                    user_writable: e.user_writable_location,
+                });
+            }
+            after = Some(last);
+        }
+        out
+    }
+}
+
 /// One file opened for an upload.
 struct Opened {
     path: String,

@@ -17,6 +17,7 @@ use palisade_proto::pki::{Clock, SystemClock};
 
 use super::authority::{Authority, AuthorityError};
 use super::events::MemoryEvents;
+use super::inventory::MemoryDeviceInventory;
 use super::repo::MemoryRepository;
 use super::store::{CodeRecord, MemoryStore, Published};
 use super::{EnrolService, EnrolSettings};
@@ -47,6 +48,8 @@ pub struct DevServer {
     pub events_file: PathBuf,
     /// The file repository (#64), to look at identities and files.
     pub repo: Arc<MemoryRepository>,
+    /// Full per-device file inventories (#480), for complete baseline drift.
+    pub inventory: Arc<MemoryDeviceInventory>,
     /// The authority, to sign policy bundles.
     pub authority: Arc<Authority>,
     /// The clock the service runs on.
@@ -223,12 +226,15 @@ impl DevServer {
         write(&events_file, "", false)?;
         let events = Arc::new(MemoryEvents::with_file(events_file.clone()));
         service.set_events(events.clone());
+        let inventory = Arc::new(MemoryDeviceInventory::default());
+        service.set_inventory(inventory.clone());
         Ok(Self {
             service,
             store,
             events,
             events_file,
             repo,
+            inventory,
             authority,
             clock,
             code,
@@ -345,6 +351,7 @@ impl DevServer {
             devices: Arc::clone(&self.store),
             events: Arc::clone(&self.events),
             repo: Arc::clone(&self.repo),
+            device_inventories: Some(Arc::clone(&self.inventory)),
             clock: Arc::clone(&self.clock),
             limits: palisade_proto::discovery::Limits::DEFAULT,
         }

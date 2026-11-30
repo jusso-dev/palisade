@@ -53,10 +53,11 @@ use super::drift::{self, Definition, Options, Reference, ReferenceSpec, Target};
 use super::store::BaselineStore;
 use super::{
     Baseline, BaselineSource, Capture, Filter, Inventory, Meta, capture, device_inventory,
-    scan_inventory, source,
+    full_device_inventory, scan_inventory, source,
 };
 use crate::apps::{Evidence, grouping};
 use crate::enrol::MemoryEvents;
+use crate::enrol::inventory::MemoryDeviceInventory;
 use crate::enrol::repo::{FileRepository, MemoryRepository};
 use crate::enrol::store::{EnrolStore, MemoryStore};
 use crate::problem::Problem;
@@ -75,6 +76,8 @@ pub struct DevBaselines {
     pub events: Arc<MemoryEvents>,
     /// The file repository.
     pub repo: Arc<MemoryRepository>,
+    /// Full per-device uploaded inventories (#480), when enabled.
+    pub device_inventories: Option<Arc<MemoryDeviceInventory>>,
     /// The clock.
     pub clock: Arc<dyn Clock + Send + Sync>,
     /// The offline-scan import limits.
@@ -128,10 +131,24 @@ impl DevBaselines {
         if d.tenant != self.tenant || d.revoked {
             return None;
         }
-        let observed = self.repo.device_files(self.tenant, device);
         let repo = Arc::clone(&self.repo);
         let tenant = self.tenant;
         let identity = move |s: &Sha256Hex| repo.identity(tenant, s).map(|i| i.content);
+        if let Some(snap) = self
+            .device_inventories
+            .as_ref()
+            .and_then(|s| s.snapshot(self.tenant, device))
+        {
+            return Some(full_device_inventory(
+                device,
+                Some(d.hostname),
+                Some(d.group),
+                &snap,
+                evidence,
+                &identity,
+            ));
+        }
+        let observed = self.repo.device_files(self.tenant, device);
         Some(device_inventory(
             device,
             Some(d.hostname),

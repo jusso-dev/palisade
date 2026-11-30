@@ -2303,6 +2303,7 @@ fn baseline(id_n: u128, version: u32) -> palisade_server::baseline::Baseline {
         product: Some("P".into()),
         version: None,
         size: Some(10),
+        fixed_volume: Some(true),
         user_writable: Some(false),
         masquerade: 0,
     };
@@ -2529,6 +2530,129 @@ async fn baselines_and_drift_reports_are_tenant_scoped() {
         .unwrap();
     su.close().await.unwrap();
     assert!(store.get(tenant(a), v3.id).await.is_err());
+
+    let mut conn = f.owner_conn().await;
+    assert!(db::verify_structure(&mut conn).await.unwrap().is_empty());
+    conn.close().await.unwrap();
+    database.close().await;
+}
+
+#[tokio::test]
+async fn pg_device_inventory_enforces_rls_and_tombstones() {
+    use palisade_proto::comms::inventory::{BatchKind, DeltaOp, InventoryBatch, InventoryDelta};
+    use palisade_proto::events::{BoundedVec, HostId, Sha256Hex, TenantId, Text, Timestamp, Uuid7};
+    use palisade_server::enrol::{DeviceInventoryStore, PgDeviceInventory};
+
+    let Some(f) = Fixture::new("device_inventory").await else {
+        return;
+    };
+    f.migrate().await;
+    let (root, a, b) = (id(1), id(0xa), id(0xb));
+    seed(&f, root, a, id(0xa1), "tenant-a").await;
+    seed(&f, root, b, id(0xb1), "tenant-b").await;
+    let tenant = |u: Uuid| TenantId(Uuid7::from_bytes(*u.as_bytes()).unwrap());
+    let dev = HostId(Uuid7::from_bytes(*id(0xd1).as_bytes()).unwrap());
+    let ts = |s: i64| Timestamp::from_unix_micros(s * 1_000_000).unwrap();
+
+    let database = Database::connect_runtime(&f.settings).unwrap();
+    let store = PgDeviceInventory::new(database.clone());
+
+    let b1 = InventoryBatch {
+        generation: 1,
+        seq: 1,
+        kind: BatchKind::Snapshot { final_batch: false },
+        entries: BoundedVec::new(vec![InventoryDelta {
+            op: DeltaOp::Present,
+            path: Text::new(r"C:\Program Files\App\a.exe").unwrap(),
+            sha256: Some(Sha256Hex::from_bytes([1; 32])),
+            authenticode_sha256: None,
+            size: Some(100),
+            fixed_volume: Some(true),
+            user_writable: Some(false),
+            observed_at: ts(10),
+        }])
+        .unwrap(),
+    };
+    let r1 = store
+        .apply_batch(tenant(a), dev, &b1, ts(10))
+        .await
+        .unwrap();
+    assert!(!r1.complete);
+    assert_eq!(r1.acked_seq, 1);
+    assert!(
+        store
+            .device_inventory(tenant(a), dev)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    let b2 = InventoryBatch {
+        generation: 1,
+        seq: 2,
+        kind: BatchKind::Snapshot { final_batch: true },
+        entries: BoundedVec::new(vec![InventoryDelta {
+            op: DeltaOp::Present,
+            path: Text::new(r"C:\Program Files\App\b.exe").unwrap(),
+            sha256: Some(Sha256Hex::from_bytes([2; 32])),
+            authenticode_sha256: None,
+            size: Some(200),
+            fixed_volume: Some(true),
+            user_writable: Some(false),
+            observed_at: ts(11),
+        }])
+        .unwrap(),
+    };
+    let r2 = store
+        .apply_batch(tenant(a), dev, &b2, ts(11))
+        .await
+        .unwrap();
+    assert!(r2.complete);
+    assert_eq!(r2.acked_seq, 2);
+
+    // Tenant B sees nothing (RLS isolation).
+    assert!(
+        store
+            .device_inventory(tenant(b), dev)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    // Delta tombstone removes a.exe so drift can report missing.
+    let d3 = InventoryBatch {
+        generation: 1,
+        seq: 3,
+        kind: BatchKind::Delta,
+        entries: BoundedVec::new(vec![InventoryDelta {
+            op: DeltaOp::Removed,
+            path: Text::new(r"C:\Program Files\App\a.exe").unwrap(),
+            sha256: None,
+            authenticode_sha256: None,
+            size: None,
+            fixed_volume: None,
+            user_writable: None,
+            observed_at: ts(12),
+        }])
+        .unwrap(),
+    };
+    let r3 = store
+        .apply_batch(tenant(a), dev, &d3, ts(12))
+        .await
+        .unwrap();
+    assert!(r3.complete);
+    assert_eq!(r3.acked_seq, 3);
+
+    let snap = store
+        .device_inventory(tenant(a), dev)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(snap.complete);
+    assert_eq!(snap.files.len(), 1);
+    assert_eq!(snap.files[0].sha256, Sha256Hex::from_bytes([2; 32]));
+    assert_eq!(snap.files[0].fixed_volume, Some(true));
+    assert_eq!(snap.files[0].user_writable, Some(false));
 
     let mut conn = f.owner_conn().await;
     assert!(db::verify_structure(&mut conn).await.unwrap().is_empty());

@@ -70,6 +70,10 @@ impl std::fmt::Display for SourceError {
 pub trait VolumeSource {
     /// The volume's serial number.
     fn serial(&self) -> u64;
+    /// Whether this volume is a fixed local volume (#480). `None` if unknown.
+    fn is_fixed_volume(&self) -> Option<bool> {
+        None
+    }
     /// The journal's state, or `None` if the volume keeps no journal (FAT,
     /// exFAT, network): it is then rescanned on a schedule instead.
     fn journal(&mut self) -> Result<Option<JournalData>, SourceError>;
@@ -259,7 +263,16 @@ impl Engine {
                     continue;
                 }
                 seen.insert(key);
-                self.record_listed(store, identifier, key, item, now, discovery, &mut report)?;
+                self.record_listed(
+                    store,
+                    identifier,
+                    key,
+                    item,
+                    source.is_fixed_volume(),
+                    now,
+                    discovery,
+                    &mut report,
+                )?;
             }
             checkpoint.next_reference = next;
             let (_, mono) = clock();
@@ -308,6 +321,7 @@ impl Engine {
         identifier: &mut dyn Identifier,
         key: EntryKey,
         item: Listed,
+        fixed_volume: Option<bool>,
         now: UtcTime,
         discovery: Discovery,
         report: &mut ScanReport,
@@ -343,6 +357,7 @@ impl Engine {
             }
             None => {
                 let mut e = InvEntry::new(key, path, now, discovery);
+                e.fixed_volume = fixed_volume;
                 identify_into(&mut e, identifier);
                 // Phase 1: a file whose content cannot run code is not kept.
                 if e.identity

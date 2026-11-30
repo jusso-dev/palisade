@@ -1,0 +1,888 @@
+//! Full per-device file inventory upload and storage (#480).
+//!
+//! Stores each enrolled device's complete file inventory (initial multi-batch
+//! snapshot + incremental deltas with removal tombstones), keyed by tenant,
+//! device and normalised path. Both [`MemoryDeviceInventory`] (for dev server
+//! and tests) and [`PgDeviceInventory`] (migration `0009_device_inventory.sql`,
+//! FORCE RLS per ADR 0016) implement [`DeviceInventoryStore`].
+
+#![forbid(unsafe_code)]
+
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+use axum::body::Bytes;
+use axum::extract::{Extension, State};
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use palisade_proto::comms::ErrorCode;
+use palisade_proto::comms::inventory::{
+    BatchKind, DeltaOp, InventoryBatch, InventoryReply, MAX_INVENTORY_BODY,
+};
+use palisade_proto::events::{HostId, Sha256Hex, TenantId, Timestamp, Uuid7};
+use sqlx::types::Uuid;
+
+use super::{EnrolService, refuse};
+use crate::baseline::normalise_path;
+use crate::db::{Database, DbError, TenantScope};
+use crate::discovery::store::BoxFuture;
+use crate::http::ClientCert;
+
+/// Maximum live files stored per device, matching `baseline::MAX_ENTRIES`.
+pub const MAX_DEVICE_FILES: usize = crate::baseline::MAX_ENTRIES;
+
+/// One live file in a device's uploaded inventory.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeviceInventoryEntry {
+    /// Original on-disk path reported by the agent.
+    pub path: String,
+    /// Normalised path key used for deduplication and tombstone matching.
+    pub path_key: String,
+    /// Flat SHA-256 of the file's contents.
+    pub sha256: Sha256Hex,
+    /// Conformant Authenticode SHA-256, when computed.
+    pub authenticode_sha256: Option<Sha256Hex>,
+    /// File size in bytes, when known.
+    pub size: Option<u64>,
+    /// Whether the file sits on a fixed local volume.
+    pub fixed_volume: Option<bool>,
+    /// Whether a non-administrator can write the file or a parent folder.
+    pub user_writable: Option<bool>,
+    /// When the agent last observed this file state.
+    pub observed_at: Timestamp,
+}
+
+/// A device's complete (or in-progress) uploaded inventory as stored on the
+/// server.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeviceInventorySnapshot {
+    /// Active snapshot generation.
+    pub generation: u64,
+    /// Highest contiguous batch sequence applied in `generation`.
+    pub acked_seq: u64,
+    /// `true` once a full snapshot has committed (`partial == false` in drift).
+    pub complete: bool,
+    /// Live (non-tombstoned) files on the device.
+    pub files: Vec<DeviceInventoryEntry>,
+}
+
+/// Tenant-scoped storage for full per-device file inventories (#480).
+pub trait DeviceInventoryStore: Send + Sync + std::fmt::Debug {
+    /// Applies one resumable snapshot or delta batch for `device` under
+    /// `tenant` at `now`.
+    fn apply_batch<'a>(
+        &'a self,
+        tenant: TenantId,
+        device: HostId,
+        batch: &'a InventoryBatch,
+        now: Timestamp,
+    ) -> BoxFuture<'a, Result<InventoryReply, DbError>>;
+
+    /// Reads the active inventory snapshot for `device` under `tenant`, or
+    /// `None` if the device has never committed a snapshot.
+    fn device_inventory(
+        &self,
+        tenant: TenantId,
+        device: HostId,
+    ) -> BoxFuture<'_, Result<Option<DeviceInventorySnapshot>, DbError>>;
+}
+
+/// Synchronous reader helper for contexts (like [`crate::baseline::routes::DevBaselines`])
+/// backed directly by [`MemoryDeviceInventory`].
+impl MemoryDeviceInventory {
+    /// Synchronously reads the active inventory snapshot for `device` under
+    /// `tenant`, if one has committed.
+    #[must_use]
+    pub fn snapshot(&self, tenant: TenantId, device: HostId) -> Option<DeviceInventorySnapshot> {
+        let state = self.lock();
+        let dev = state.devices.get(&(tenant, device))?;
+        if !dev.complete {
+            return None;
+        }
+        Some(DeviceInventorySnapshot {
+            generation: dev.active_generation,
+            acked_seq: dev.active_seq,
+            complete: true,
+            files: dev.active.values().cloned().collect(),
+        })
+    }
+}
+
+#[derive(Debug, Default)]
+struct DeviceState {
+    active_generation: u64,
+    active_seq: u64,
+    complete: bool,
+    active: BTreeMap<String, DeviceInventoryEntry>,
+    staging_generation: u64,
+    staging_seq: u64,
+    staging: BTreeMap<String, DeviceInventoryEntry>,
+}
+
+#[derive(Debug, Default)]
+struct MemoryState {
+    devices: BTreeMap<(TenantId, HostId), DeviceState>,
+}
+
+/// In-memory [`DeviceInventoryStore`] for development and tests.
+#[derive(Debug, Default)]
+pub struct MemoryDeviceInventory(Mutex<MemoryState>);
+
+impl MemoryDeviceInventory {
+    fn lock(&self) -> MutexGuard<'_, MemoryState> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+fn entry_from_delta(
+    d: &palisade_proto::comms::inventory::InventoryDelta,
+) -> Option<DeviceInventoryEntry> {
+    let sha256 = d.sha256?;
+    let path = d.path.as_str().to_owned();
+    let path_key = normalise_path(&path);
+    Some(DeviceInventoryEntry {
+        path,
+        path_key,
+        sha256,
+        authenticode_sha256: d.authenticode_sha256,
+        size: d.size,
+        fixed_volume: d.fixed_volume,
+        user_writable: d.user_writable,
+        observed_at: d.observed_at,
+    })
+}
+
+impl DeviceInventoryStore for MemoryDeviceInventory {
+    fn apply_batch<'a>(
+        &'a self,
+        tenant: TenantId,
+        device: HostId,
+        batch: &'a InventoryBatch,
+        _now: Timestamp,
+    ) -> BoxFuture<'a, Result<InventoryReply, DbError>> {
+        Box::pin(async move {
+            let mut guard = self.lock();
+            let dev = guard.devices.entry((tenant, device)).or_default();
+
+            match batch.kind {
+                BatchKind::Snapshot { final_batch } => {
+                    // Already superseded generation: ask the agent to resync at a higher one.
+                    if batch.generation < dev.active_generation {
+                        return Ok(InventoryReply {
+                            generation: dev.active_generation,
+                            acked_seq: dev.active_seq,
+                            complete: dev.complete,
+                            resync_required: true,
+                        });
+                    }
+                    // Duplicate retry of already-committed active snapshot batch.
+                    if batch.generation == dev.active_generation && dev.complete {
+                        return Ok(InventoryReply {
+                            generation: dev.active_generation,
+                            acked_seq: dev.active_seq,
+                            complete: true,
+                            resync_required: false,
+                        });
+                    }
+                    // Newer snapshot generation replaces any earlier incomplete staging.
+                    if batch.generation > dev.staging_generation {
+                        dev.staging_generation = batch.generation;
+                        dev.staging_seq = 0;
+                        dev.staging.clear();
+                    } else if batch.generation < dev.staging_generation {
+                        return Ok(InventoryReply {
+                            generation: dev.staging_generation,
+                            acked_seq: dev.staging_seq,
+                            complete: dev.complete,
+                            resync_required: true,
+                        });
+                    }
+
+                    // Idempotent retry of an already-applied staging batch.
+                    if batch.seq <= dev.staging_seq {
+                        return Ok(InventoryReply {
+                            generation: dev.staging_generation,
+                            acked_seq: dev.staging_seq,
+                            complete: dev.complete,
+                            resync_required: false,
+                        });
+                    }
+                    // Gap in staging sequence: tell the agent where to resume.
+                    if batch.seq > dev.staging_seq + 1 {
+                        return Ok(InventoryReply {
+                            generation: dev.staging_generation,
+                            acked_seq: dev.staging_seq,
+                            complete: dev.complete,
+                            resync_required: false,
+                        });
+                    }
+
+                    // Stage into a scratch map first so an error leaves staging untouched.
+                    let mut next = dev.staging.clone();
+                    for delta in batch.entries.as_slice() {
+                        match delta.op {
+                            DeltaOp::Present => {
+                                if let Some(entry) = entry_from_delta(delta) {
+                                    next.insert(entry.path_key.clone(), entry);
+                                }
+                            }
+                            DeltaOp::Removed => {
+                                let key = normalise_path(delta.path.as_str());
+                                next.remove(&key);
+                            }
+                        }
+                    }
+                    if next.len() > MAX_DEVICE_FILES {
+                        return Err(DbError(format!(
+                            "device inventory exceeds limit of {MAX_DEVICE_FILES} files"
+                        )));
+                    }
+                    dev.staging = next;
+                    dev.staging_seq = batch.seq;
+
+                    if final_batch {
+                        dev.active = std::mem::take(&mut dev.staging);
+                        dev.active_generation = dev.staging_generation;
+                        dev.active_seq = dev.staging_seq;
+                        dev.complete = true;
+                        dev.staging_generation = 0;
+                        dev.staging_seq = 0;
+                        return Ok(InventoryReply {
+                            generation: dev.active_generation,
+                            acked_seq: dev.active_seq,
+                            complete: true,
+                            resync_required: false,
+                        });
+                    }
+
+                    Ok(InventoryReply {
+                        generation: dev.staging_generation,
+                        acked_seq: dev.staging_seq,
+                        complete: dev.complete,
+                        resync_required: false,
+                    })
+                }
+                BatchKind::Delta => {
+                    if !dev.complete || batch.generation != dev.active_generation {
+                        return Ok(InventoryReply {
+                            generation: dev.active_generation,
+                            acked_seq: dev.active_seq,
+                            complete: dev.complete,
+                            resync_required: true,
+                        });
+                    }
+                    if batch.seq <= dev.active_seq {
+                        return Ok(InventoryReply {
+                            generation: dev.active_generation,
+                            acked_seq: dev.active_seq,
+                            complete: true,
+                            resync_required: false,
+                        });
+                    }
+                    if batch.seq > dev.active_seq + 1 {
+                        return Ok(InventoryReply {
+                            generation: dev.active_generation,
+                            acked_seq: dev.active_seq,
+                            complete: true,
+                            resync_required: false,
+                        });
+                    }
+
+                    let mut next = dev.active.clone();
+                    for delta in batch.entries.as_slice() {
+                        match delta.op {
+                            DeltaOp::Present => {
+                                if let Some(entry) = entry_from_delta(delta) {
+                                    next.insert(entry.path_key.clone(), entry);
+                                }
+                            }
+                            DeltaOp::Removed => {
+                                let key = normalise_path(delta.path.as_str());
+                                next.remove(&key);
+                            }
+                        }
+                    }
+                    if next.len() > MAX_DEVICE_FILES {
+                        return Err(DbError(format!(
+                            "device inventory exceeds limit of {MAX_DEVICE_FILES} files"
+                        )));
+                    }
+                    dev.active = next;
+                    dev.active_seq = batch.seq;
+                    Ok(InventoryReply {
+                        generation: dev.active_generation,
+                        acked_seq: dev.active_seq,
+                        complete: true,
+                        resync_required: false,
+                    })
+                }
+            }
+        })
+    }
+
+    fn device_inventory(
+        &self,
+        tenant: TenantId,
+        device: HostId,
+    ) -> BoxFuture<'_, Result<Option<DeviceInventorySnapshot>, DbError>> {
+        Box::pin(async move { Ok(self.snapshot(tenant, device)) })
+    }
+}
+
+/// Postgres-backed [`DeviceInventoryStore`] (migration `0009_device_inventory.sql`,
+/// FORCE RLS per ADR 0016).
+#[derive(Clone, Debug)]
+pub struct PgDeviceInventory {
+    db: Database,
+}
+
+impl PgDeviceInventory {
+    /// Wraps `db`.
+    #[must_use]
+    pub const fn new(db: Database) -> Self {
+        Self { db }
+    }
+}
+
+fn uuid(id: Uuid7) -> Uuid {
+    Uuid::from_bytes(*id.as_bytes())
+}
+
+fn scope(tenant: TenantId) -> TenantScope {
+    TenantScope::one(uuid(tenant.0))
+}
+
+fn to_i64(n: u64, what: &str) -> Result<i64, DbError> {
+    i64::try_from(n).map_err(|_| DbError(format!("{what} overflows BIGINT")))
+}
+
+fn to_u64(n: i64, what: &str) -> Result<u64, DbError> {
+    u64::try_from(n).map_err(|_| DbError(format!("{what} is negative in database")))
+}
+
+#[derive(sqlx::FromRow)]
+struct StateRow {
+    active_generation: i64,
+    active_seq: i64,
+    staging_generation: i64,
+    staging_seq: i64,
+    complete: bool,
+}
+
+#[derive(sqlx::FromRow)]
+struct FileRow {
+    path: String,
+    path_key: String,
+    sha256: Vec<u8>,
+    authenticode_sha256: Option<Vec<u8>>,
+    size_bytes: Option<i64>,
+    fixed_volume: Option<bool>,
+    user_writable: Option<bool>,
+    observed_at_micros: i64,
+}
+
+async fn apply_entries_pg(
+    conn: &mut sqlx::PgConnection,
+    t: Uuid,
+    d: Uuid,
+    generation: i64,
+    batch: &InventoryBatch,
+) -> Result<(), DbError> {
+    for delta in batch.entries.as_slice() {
+        let path = delta.path.as_str();
+        let path_key = normalise_path(path);
+        match delta.op {
+            DeltaOp::Present => {
+                let Some(sha256) = delta.sha256 else {
+                    continue;
+                };
+                let size_bytes = delta.size.map(|s| to_i64(s, "size_bytes")).transpose()?;
+                sqlx::query(
+                    "INSERT INTO palisade.device_inventory_file
+                        (tenant_id, device_id, generation, path_key, path, sha256,
+                         authenticode_sha256, size_bytes, fixed_volume, user_writable,
+                         observed_at, removed_at)
+                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10,
+                         'epoch'::timestamptz + $11 * interval '1 microsecond', NULL)
+                     ON CONFLICT (tenant_id, device_id, generation, path_key)
+                     DO UPDATE SET
+                         path = EXCLUDED.path,
+                         sha256 = EXCLUDED.sha256,
+                         authenticode_sha256 = EXCLUDED.authenticode_sha256,
+                         size_bytes = EXCLUDED.size_bytes,
+                         fixed_volume = EXCLUDED.fixed_volume,
+                         user_writable = EXCLUDED.user_writable,
+                         observed_at = EXCLUDED.observed_at,
+                         removed_at = NULL",
+                )
+                .bind(t)
+                .bind(d)
+                .bind(generation)
+                .bind(&path_key)
+                .bind(path)
+                .bind(sha256.as_bytes().to_vec())
+                .bind(delta.authenticode_sha256.map(|h| h.as_bytes().to_vec()))
+                .bind(size_bytes)
+                .bind(delta.fixed_volume)
+                .bind(delta.user_writable)
+                .bind(delta.observed_at.unix_micros())
+                .execute(&mut *conn)
+                .await?;
+            }
+            DeltaOp::Removed => {
+                sqlx::query(
+                    "UPDATE palisade.device_inventory_file
+                     SET removed_at = 'epoch'::timestamptz + $5 * interval '1 microsecond'
+                     WHERE tenant_id = $1 AND device_id = $2
+                       AND generation = $3 AND path_key = $4",
+                )
+                .bind(t)
+                .bind(d)
+                .bind(generation)
+                .bind(&path_key)
+                .bind(delta.observed_at.unix_micros())
+                .execute(&mut *conn)
+                .await?;
+            }
+        }
+    }
+    let live: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM palisade.device_inventory_file
+         WHERE tenant_id = $1 AND device_id = $2
+           AND generation = $3 AND removed_at IS NULL",
+    )
+    .bind(t)
+    .bind(d)
+    .bind(generation)
+    .fetch_one(&mut *conn)
+    .await?;
+    if to_u64(live, "live count")? > MAX_DEVICE_FILES as u64 {
+        return Err(DbError(format!(
+            "device inventory exceeds limit of {MAX_DEVICE_FILES} files"
+        )));
+    }
+    Ok(())
+}
+
+impl DeviceInventoryStore for PgDeviceInventory {
+    fn apply_batch<'a>(
+        &'a self,
+        tenant: TenantId,
+        device: HostId,
+        batch: &'a InventoryBatch,
+        now: Timestamp,
+    ) -> BoxFuture<'a, Result<InventoryReply, DbError>> {
+        Box::pin(async move {
+            let t = uuid(tenant.0);
+            let d = uuid(device.0);
+            let batch_gen = to_i64(batch.generation, "generation")?;
+            let batch_seq = to_i64(batch.seq, "seq")?;
+
+            let mut tx = self.db.tenant_tx(&scope(tenant)).await?;
+            // Ensure the state row exists and lock it for this device.
+            sqlx::query(
+                "INSERT INTO palisade.device_inventory_state
+                    (tenant_id, device_id, updated_at)
+                 VALUES ($1, $2, 'epoch'::timestamptz + $3 * interval '1 microsecond')
+                 ON CONFLICT (tenant_id, device_id) DO NOTHING",
+            )
+            .bind(t)
+            .bind(d)
+            .bind(now.unix_micros())
+            .execute(tx.conn())
+            .await?;
+
+            let row: StateRow = sqlx::query_as(
+                "SELECT active_generation, active_seq, staging_generation, staging_seq, complete
+                 FROM palisade.device_inventory_state
+                 WHERE tenant_id = $1 AND device_id = $2
+                 FOR UPDATE",
+            )
+            .bind(t)
+            .bind(d)
+            .fetch_one(tx.conn())
+            .await?;
+
+            let active_gen = to_u64(row.active_generation, "active_generation")?;
+            let active_seq = to_u64(row.active_seq, "active_seq")?;
+            let mut staging_gen = to_u64(row.staging_generation, "staging_generation")?;
+            let mut staging_seq = to_u64(row.staging_seq, "staging_seq")?;
+
+            let reply = match batch.kind {
+                BatchKind::Snapshot { final_batch } => {
+                    if batch.generation < active_gen {
+                        InventoryReply {
+                            generation: active_gen,
+                            acked_seq: active_seq,
+                            complete: row.complete,
+                            resync_required: true,
+                        }
+                    } else if batch.generation == active_gen && row.complete {
+                        InventoryReply {
+                            generation: active_gen,
+                            acked_seq: active_seq,
+                            complete: true,
+                            resync_required: false,
+                        }
+                    } else if batch.generation < staging_gen {
+                        InventoryReply {
+                            generation: staging_gen,
+                            acked_seq: staging_seq,
+                            complete: row.complete,
+                            resync_required: true,
+                        }
+                    } else {
+                        if batch.generation > staging_gen {
+                            if staging_gen > 0 && staging_gen != active_gen {
+                                sqlx::query(
+                                    "DELETE FROM palisade.device_inventory_file
+                                     WHERE tenant_id = $1 AND device_id = $2 AND generation = $3",
+                                )
+                                .bind(t)
+                                .bind(d)
+                                .bind(row.staging_generation)
+                                .execute(tx.conn())
+                                .await?;
+                            }
+                            staging_gen = batch.generation;
+                            staging_seq = 0;
+                        }
+                        if batch.seq <= staging_seq || batch.seq > staging_seq + 1 {
+                            InventoryReply {
+                                generation: staging_gen,
+                                acked_seq: staging_seq,
+                                complete: row.complete,
+                                resync_required: false,
+                            }
+                        } else {
+                            apply_entries_pg(tx.conn(), t, d, batch_gen, batch).await?;
+                            if final_batch {
+                                sqlx::query(
+                                    "UPDATE palisade.device_inventory_state
+                                     SET active_generation = $3,
+                                         active_seq = $4,
+                                         staging_generation = 0,
+                                         staging_seq = 0,
+                                         complete = true,
+                                         updated_at = 'epoch'::timestamptz + $5 * interval '1 microsecond'
+                                     WHERE tenant_id = $1 AND device_id = $2",
+                                )
+                                .bind(t)
+                                .bind(d)
+                                .bind(batch_gen)
+                                .bind(batch_seq)
+                                .bind(now.unix_micros())
+                                .execute(tx.conn())
+                                .await?;
+                                sqlx::query(
+                                    "DELETE FROM palisade.device_inventory_file
+                                     WHERE tenant_id = $1 AND device_id = $2 AND generation <> $3",
+                                )
+                                .bind(t)
+                                .bind(d)
+                                .bind(batch_gen)
+                                .execute(tx.conn())
+                                .await?;
+                                InventoryReply {
+                                    generation: batch.generation,
+                                    acked_seq: batch.seq,
+                                    complete: true,
+                                    resync_required: false,
+                                }
+                            } else {
+                                sqlx::query(
+                                    "UPDATE palisade.device_inventory_state
+                                     SET staging_generation = $3,
+                                         staging_seq = $4,
+                                         updated_at = 'epoch'::timestamptz + $5 * interval '1 microsecond'
+                                     WHERE tenant_id = $1 AND device_id = $2",
+                                )
+                                .bind(t)
+                                .bind(d)
+                                .bind(batch_gen)
+                                .bind(batch_seq)
+                                .bind(now.unix_micros())
+                                .execute(tx.conn())
+                                .await?;
+                                InventoryReply {
+                                    generation: batch.generation,
+                                    acked_seq: batch.seq,
+                                    complete: row.complete,
+                                    resync_required: false,
+                                }
+                            }
+                        }
+                    }
+                }
+                BatchKind::Delta => {
+                    if !row.complete || batch.generation != active_gen {
+                        InventoryReply {
+                            generation: active_gen,
+                            acked_seq: active_seq,
+                            complete: row.complete,
+                            resync_required: true,
+                        }
+                    } else if batch.seq <= active_seq || batch.seq > active_seq + 1 {
+                        InventoryReply {
+                            generation: active_gen,
+                            acked_seq: active_seq,
+                            complete: true,
+                            resync_required: false,
+                        }
+                    } else {
+                        apply_entries_pg(tx.conn(), t, d, batch_gen, batch).await?;
+                        sqlx::query(
+                            "UPDATE palisade.device_inventory_state
+                             SET active_seq = $3,
+                                 updated_at = 'epoch'::timestamptz + $4 * interval '1 microsecond'
+                             WHERE tenant_id = $1 AND device_id = $2",
+                        )
+                        .bind(t)
+                        .bind(d)
+                        .bind(batch_seq)
+                        .bind(now.unix_micros())
+                        .execute(tx.conn())
+                        .await?;
+                        InventoryReply {
+                            generation: active_gen,
+                            acked_seq: batch.seq,
+                            complete: true,
+                            resync_required: false,
+                        }
+                    }
+                }
+            };
+
+            tx.commit().await?;
+            Ok(reply)
+        })
+    }
+
+    fn device_inventory(
+        &self,
+        tenant: TenantId,
+        device: HostId,
+    ) -> BoxFuture<'_, Result<Option<DeviceInventorySnapshot>, DbError>> {
+        Box::pin(async move {
+            let t = uuid(tenant.0);
+            let d = uuid(device.0);
+            let mut tx = self.db.tenant_tx(&scope(tenant)).await?;
+            let state: Option<StateRow> = sqlx::query_as(
+                "SELECT active_generation, active_seq, staging_generation, staging_seq, complete
+                 FROM palisade.device_inventory_state
+                 WHERE tenant_id = $1 AND device_id = $2",
+            )
+            .bind(t)
+            .bind(d)
+            .fetch_optional(tx.conn())
+            .await?;
+            let Some(state) = state.filter(|s| s.complete) else {
+                tx.commit().await?;
+                return Ok(None);
+            };
+            let rows: Vec<FileRow> = sqlx::query_as(
+                "SELECT path, path_key, sha256, authenticode_sha256, size_bytes,
+                        fixed_volume, user_writable,
+                        FLOOR(EXTRACT(EPOCH FROM observed_at) * 1000000)::bigint AS observed_at_micros
+                 FROM palisade.device_inventory_file
+                 WHERE tenant_id = $1 AND device_id = $2
+                   AND generation = $3 AND removed_at IS NULL
+                 ORDER BY path_key ASC",
+            )
+            .bind(t)
+            .bind(d)
+            .bind(state.active_generation)
+            .fetch_all(tx.conn())
+            .await?;
+            tx.commit().await?;
+
+            let mut files = Vec::with_capacity(rows.len());
+            for r in rows {
+                let sha: [u8; 32] = r
+                    .sha256
+                    .try_into()
+                    .map_err(|_| DbError("stored inventory sha256 is not 32 bytes".to_owned()))?;
+                let auth = r
+                    .authenticode_sha256
+                    .map(|b| {
+                        let arr: [u8; 32] = b.try_into().map_err(|_| {
+                            DbError(
+                                "stored inventory authenticode_sha256 is not 32 bytes".to_owned(),
+                            )
+                        })?;
+                        Ok::<_, DbError>(Sha256Hex::from_bytes(arr))
+                    })
+                    .transpose()?;
+                let size = r.size_bytes.map(|s| to_u64(s, "size_bytes")).transpose()?;
+                let observed_at = Timestamp::from_unix_micros(r.observed_at_micros)
+                    .ok_or_else(|| DbError("stored observed_at is out of range".to_owned()))?;
+                files.push(DeviceInventoryEntry {
+                    path: r.path,
+                    path_key: r.path_key,
+                    sha256: Sha256Hex::from_bytes(sha),
+                    authenticode_sha256: auth,
+                    size,
+                    fixed_volume: r.fixed_volume,
+                    user_writable: r.user_writable,
+                    observed_at,
+                });
+            }
+            Ok(Some(DeviceInventorySnapshot {
+                generation: to_u64(state.active_generation, "active_generation")?,
+                acked_seq: to_u64(state.active_seq, "active_seq")?,
+                complete: true,
+                files,
+            }))
+        })
+    }
+}
+
+/// `POST /v1/inventory` on the mTLS agent listener (#480).
+pub(super) async fn ingest(
+    State(svc): State<Arc<EnrolService>>,
+    cert: Option<Extension<ClientCert>>,
+    body: Bytes,
+) -> Response {
+    let device = match svc.device(cert.as_ref().map(|Extension(c)| c)) {
+        Ok(d) => d,
+        Err(r) => return r.into_response(),
+    };
+    let Some(store) = svc.inventory_store() else {
+        return refuse(StatusCode::NOT_FOUND, ErrorCode::NotFound);
+    };
+    if body.len() > MAX_INVENTORY_BODY {
+        return refuse(StatusCode::PAYLOAD_TOO_LARGE, ErrorCode::BadRequest);
+    }
+    let Ok(batch) = serde_json::from_slice::<InventoryBatch>(&body) else {
+        return refuse(StatusCode::BAD_REQUEST, ErrorCode::BadRequest);
+    };
+    if batch.validate().is_err() {
+        return refuse(StatusCode::BAD_REQUEST, ErrorCode::BadRequest);
+    }
+    let now = svc.clock.now();
+    match store
+        .apply_batch(device.tenant, device.device, &batch, now)
+        .await
+    {
+        Ok(reply) => (StatusCode::OK, axum::Json(reply)).into_response(),
+        Err(e) => {
+            tracing::error!(error = %e, "failed to store device inventory batch");
+            crate::problem::Problem::for_status(StatusCode::INTERNAL_SERVER_ERROR).into_response()
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use palisade_proto::comms::inventory::InventoryDelta;
+    use palisade_proto::events::{BoundedVec, Text};
+
+    fn id(b: u8) -> Uuid7 {
+        let mut raw = [b; 16];
+        raw[6] = 0x70 | (b & 0x0f);
+        raw[8] = 0x80 | (b & 0x3f);
+        Uuid7::from_bytes(raw).unwrap()
+    }
+
+    fn ts(s: i64) -> Timestamp {
+        Timestamp::from_unix_micros(s * 1_000_000).unwrap()
+    }
+
+    fn present(path: &str, h: u8, fixed: bool, writable: bool) -> InventoryDelta {
+        InventoryDelta {
+            op: DeltaOp::Present,
+            path: Text::new(path).unwrap(),
+            sha256: Some(Sha256Hex::from_bytes([h; 32])),
+            authenticode_sha256: None,
+            size: Some(1024),
+            fixed_volume: Some(fixed),
+            user_writable: Some(writable),
+            observed_at: ts(100),
+        }
+    }
+
+    fn removed(path: &str) -> InventoryDelta {
+        InventoryDelta {
+            op: DeltaOp::Removed,
+            path: Text::new(path).unwrap(),
+            sha256: None,
+            authenticode_sha256: None,
+            size: None,
+            fixed_volume: None,
+            user_writable: None,
+            observed_at: ts(200),
+        }
+    }
+
+    #[tokio::test]
+    async fn snapshot_commits_atomically_and_deltas_apply_tombstones() {
+        let store = MemoryDeviceInventory::default();
+        let tenant = TenantId(id(1));
+        let device = HostId(id(2));
+
+        // Delta before any snapshot asks for resync.
+        let early = InventoryBatch {
+            generation: 1,
+            seq: 1,
+            kind: BatchKind::Delta,
+            entries: BoundedVec::new(vec![present(r"C:\Program Files\a.exe", 1, true, false)])
+                .unwrap(),
+        };
+        let r = store
+            .apply_batch(tenant, device, &early, ts(1))
+            .await
+            .unwrap();
+        assert!(r.resync_required);
+        assert!(!r.complete);
+        assert!(store.snapshot(tenant, device).is_none());
+
+        // Multi-batch snapshot: batch 1 staged, not complete yet.
+        let b1 = InventoryBatch {
+            generation: 1,
+            seq: 1,
+            kind: BatchKind::Snapshot { final_batch: false },
+            entries: BoundedVec::new(vec![present(r"C:\Program Files\a.exe", 1, true, false)])
+                .unwrap(),
+        };
+        let r1 = store.apply_batch(tenant, device, &b1, ts(2)).await.unwrap();
+        assert_eq!(r1.acked_seq, 1);
+        assert!(!r1.complete);
+        assert!(store.snapshot(tenant, device).is_none());
+
+        // Final batch commits atomically.
+        let b2 = InventoryBatch {
+            generation: 1,
+            seq: 2,
+            kind: BatchKind::Snapshot { final_batch: true },
+            entries: BoundedVec::new(vec![present(r"C:\Program Files\b.exe", 2, true, false)])
+                .unwrap(),
+        };
+        let r2 = store.apply_batch(tenant, device, &b2, ts(3)).await.unwrap();
+        assert_eq!(r2.acked_seq, 2);
+        assert!(r2.complete);
+        let snap = store.snapshot(tenant, device).unwrap();
+        assert_eq!(snap.files.len(), 2);
+
+        // Delta removes a.exe (tombstone) and updates b.exe.
+        let d3 = InventoryBatch {
+            generation: 1,
+            seq: 3,
+            kind: BatchKind::Delta,
+            entries: BoundedVec::new(vec![
+                removed(r"C:\Program Files\a.exe"),
+                present(r"C:\Program Files\b.exe", 3, true, true),
+            ])
+            .unwrap(),
+        };
+        let r3 = store.apply_batch(tenant, device, &d3, ts(4)).await.unwrap();
+        assert_eq!(r3.acked_seq, 3);
+        assert!(r3.complete);
+
+        let snap = store.snapshot(tenant, device).unwrap();
+        assert_eq!(snap.files.len(), 1);
+        assert_eq!(snap.files[0].sha256, Sha256Hex::from_bytes([3; 32]));
+        assert_eq!(snap.files[0].fixed_volume, Some(true));
+        assert_eq!(snap.files[0].user_writable, Some(true));
+    }
+}

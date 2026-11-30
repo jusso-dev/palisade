@@ -136,6 +136,9 @@ pub struct InvEntry {
     /// It was found by the initial scan, so it existed at install (E05's
     /// implicit baseline).
     pub existing_at_install: bool,
+    /// Whether the file resides on a fixed local volume (#480). `None` when
+    /// not known.
+    pub fixed_volume: Option<bool>,
     /// Whether a non-administrator can write the file or a folder above
     /// it. `None` when not assessed; see
     /// [`InvEntry::in_user_writable_location`].
@@ -163,6 +166,7 @@ impl InvEntry {
             last_executed: None,
             discovery,
             existing_at_install: discovery == Discovery::InitialScan,
+            fixed_volume: None,
             user_writable_location: None,
             state: EntryState::Present,
             deleted_at: None,
