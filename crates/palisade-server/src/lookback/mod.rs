@@ -46,6 +46,7 @@ pub mod store;
 use std::collections::{BTreeMap, BTreeSet};
 
 use palisade_policy::decision::{Decision, Outcome, ReasonCode};
+use palisade_policy::mode::machine::Governance;
 use palisade_policy::model::PolicyDocument;
 use palisade_policy::scope::{NoLibrary, ScopeLibrary};
 use palisade_policy::trace::simulate::{
@@ -54,6 +55,9 @@ use palisade_policy::trace::simulate::{
 use palisade_policy::validate::ValidatedPolicy;
 use palisade_proto::events::{Event, HostId};
 use serde::{Deserialize, Serialize};
+
+use crate::apps::Evidence;
+use crate::inbox::{self, scan::Coverage};
 
 /// The most items listed in each top list.
 pub const MAX_TOP: usize = 25;
@@ -80,6 +84,11 @@ pub struct ReadinessParams {
     pub max_distinct_new_items_per_day: u32,
     /// A device with events on fewer days is `insufficient_data`.
     pub min_observation_days: u32,
+    /// Optional cap on unresolved inbox triage items per device (#71, #79).
+    /// When set, any device above this limit is marked
+    /// [`NotReady::UnresolvedTriageItems`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_unresolved_triage_items: Option<u64>,
 }
 
 impl Default for ReadinessParams {
@@ -89,6 +98,7 @@ impl Default for ReadinessParams {
             max_would_blocks_per_device_per_day: 2,
             max_distinct_new_items_per_day: 2,
             min_observation_days: 7,
+            max_unresolved_triage_items: None,
         }
     }
 }
@@ -133,6 +143,10 @@ pub struct Request<'a> {
     pub until: i64,
     /// The thresholds.
     pub params: ReadinessParams,
+    /// Optional per-device count of unresolved inbox triage items (#71, #79).
+    pub unresolved_triage_by_device: BTreeMap<HostId, u64>,
+    /// Optional application-inbox policy coverage snapshot (#79).
+    pub inbox_coverage: Option<Coverage>,
 }
 
 /// Would-blocks and blocks.
@@ -192,6 +206,8 @@ pub enum NotReady {
     TooManyWouldBlocks,
     /// More distinct would-block items per observed day than allowed.
     TooManyNewItems,
+    /// More unresolved inbox triage items than `max_unresolved_triage_items` (#71, #79).
+    UnresolvedTriageItems,
 }
 
 /// One device.
@@ -211,6 +227,8 @@ pub struct DeviceReport {
     pub coverage: f64,
     /// The items with the most would-blocks.
     pub top_blockers: Vec<String>,
+    /// Unresolved inbox triage items affecting this device (#71, #79).
+    pub unresolved_triage_items: u64,
     /// Every condition holds.
     pub ready: bool,
     /// The conditions that do not.
@@ -267,6 +285,9 @@ pub struct Report {
     pub ready_share: f64,
     /// The share of events an explicit allow rule decided, 0 to 1.
     pub coverage: f64,
+    /// Optional application-inbox policy coverage snapshot (#79).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inbox_coverage: Option<Coverage>,
     /// The diff against the candidate, if one was given.
     pub candidate: Option<CandidateDiff>,
 }
@@ -279,6 +300,72 @@ impl Report {
             && !self.devices.is_empty()
             && self.devices.iter().all(|d| d.ready)
     }
+
+    /// Whether a move to `enforce` mode requires an explicit `readiness_ack`
+    /// under the #69 mode transition machine.
+    #[must_use]
+    pub fn readiness_ack_required(&self) -> bool {
+        !self.all_ready()
+    }
+
+    /// Projects this readiness report onto a #69 mode-transition [`Governance`]
+    /// configuration.
+    ///
+    /// Monotonically fail-closed: if `base.readiness_ack_required` is already
+    /// `true`, it remains `true` even when this report is ready.
+    #[must_use]
+    pub fn governance(&self, base: Governance) -> Governance {
+        Governance {
+            readiness_ack_required: base.readiness_ack_required || self.readiness_ack_required(),
+            ..base
+        }
+    }
+}
+
+/// Counts unresolved inbox triage items (`Open`, `AwaitingPolicy`, or
+/// `Snoozed`) affecting each device in `evidence` (#71, #79).
+///
+/// Each unresolved inbox item is counted at most once per device, even if the
+/// device has multiple files belonging to that item.
+#[must_use]
+pub fn unresolved_triage_by_device(
+    items: &[inbox::Item],
+    evidence: &Evidence,
+) -> BTreeMap<HostId, u64> {
+    let mut file_devices: BTreeMap<palisade_proto::events::Sha256Hex, BTreeSet<HostId>> =
+        BTreeMap::new();
+    for (sha, sightings) in &evidence.sightings {
+        let entry = file_devices.entry(*sha).or_default();
+        for s in sightings {
+            entry.insert(s.device);
+        }
+    }
+    for exec in &evidence.executions {
+        file_devices
+            .entry(exec.sha256)
+            .or_default()
+            .insert(exec.device);
+    }
+
+    let mut counts: BTreeMap<HostId, u64> = BTreeMap::new();
+    for item in items {
+        if !matches!(
+            item.status,
+            inbox::Status::Open | inbox::Status::AwaitingPolicy | inbox::Status::Snoozed
+        ) {
+            continue;
+        }
+        let mut affected: BTreeSet<HostId> = BTreeSet::new();
+        for sha in &item.files {
+            if let Some(devs) = file_devices.get(sha) {
+                affected.extend(devs.iter().copied());
+            }
+        }
+        for dev in affected {
+            *counts.entry(dev).or_default() += 1;
+        }
+    }
+    counts
 }
 
 impl ReadinessParams {
@@ -433,7 +520,12 @@ pub fn analyse(req: &Request<'_>, events: &[Event]) -> Result<Report, AnalysisEr
         }
     }
 
-    let device_reports = device_reports(devices, &req.params);
+    let unresolved_by_id: BTreeMap<String, u64> = req
+        .unresolved_triage_by_device
+        .iter()
+        .map(|(h, &count)| (h.0.to_string(), count))
+        .collect();
+    let device_reports = device_reports(devices, &req.params, &unresolved_by_id);
     let devices_without_events: Vec<String> = req
         .devices
         .iter()
@@ -472,6 +564,7 @@ pub fn analyse(req: &Request<'_>, events: &[Event]) -> Result<Report, AnalysisEr
         top_items: top_items(items),
         ready_share: share(devices_ready, req.devices.len() as u64),
         coverage: share(allowed_by_rule, totals.events),
+        inbox_coverage: req.inbox_coverage.clone(),
         devices: device_reports,
         devices_without_events,
         devices_ready,
@@ -530,12 +623,14 @@ fn share(part: u64, whole: u64) -> f64 {
 fn device_reports(
     devices: BTreeMap<String, DeviceTally>,
     params: &ReadinessParams,
+    unresolved_triage: &BTreeMap<String, u64>,
 ) -> Vec<DeviceReport> {
     devices
         .into_iter()
         .map(|(device_id, d)| {
             let days = u32::try_from(d.days.len()).unwrap_or(u32::MAX);
             let distinct = d.items.len() as u64;
+            let unresolved = unresolved_triage.get(&device_id).copied().unwrap_or(0);
             let mut reasons = Vec::new();
             if days < params.min_observation_days {
                 reasons.push(NotReady::InsufficientData);
@@ -549,6 +644,12 @@ fn device_reports(
             if distinct > max(params.max_distinct_new_items_per_day) {
                 reasons.push(NotReady::TooManyNewItems);
             }
+            if params
+                .max_unresolved_triage_items
+                .is_some_and(|limit| unresolved > limit)
+            {
+                reasons.push(NotReady::UnresolvedTriageItems);
+            }
             let mut blockers: Vec<(String, u64)> = d.items.into_iter().collect();
             blockers.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
             blockers.truncate(MAX_DEVICE_BLOCKERS);
@@ -560,6 +661,7 @@ fn device_reports(
                 distinct_items: distinct,
                 coverage: share(d.allowed_by_rule, d.totals.events),
                 top_blockers: blockers.into_iter().map(|(k, _)| k).collect(),
+                unresolved_triage_items: unresolved,
                 ready: reasons.is_empty(),
                 reasons,
             }
