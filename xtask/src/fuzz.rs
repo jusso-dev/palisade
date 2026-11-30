@@ -161,6 +161,14 @@ const UNLOCK_SEEDS: Seed = Seed {
     test: "unlock",
     name: "write_unlock_fuzz_seeds",
 };
+const SEALED_KEY_SEEDS: Seed = Seed {
+    test: "secrets",
+    name: "write_sealed_key_fuzz_seeds",
+};
+const ADMIN_TOKEN_SEEDS: Seed = Seed {
+    test: "secrets",
+    name: "write_admin_token_fuzz_seeds",
+};
 const POLICY_JSON_SEEDS: Seed = Seed {
     test: "fuzz_seeds",
     name: "write_policy_json_fuzz_seeds",
@@ -362,6 +370,16 @@ pub const PROJECTS: &[Project] = &[
                 name: "discovery_import",
                 dict: None,
                 seeds: &[DISCOVERY_SEEDS],
+            },
+            Target {
+                name: "sealed_key_open",
+                dict: None,
+                seeds: &[SEALED_KEY_SEEDS],
+            },
+            Target {
+                name: "admin_token_parse",
+                dict: None,
+                seeds: &[ADMIN_TOKEN_SEEDS],
             },
         ],
     },

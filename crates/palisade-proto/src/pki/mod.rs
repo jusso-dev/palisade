@@ -35,6 +35,7 @@ pub mod issue;
 pub mod key;
 pub mod leaf_key;
 pub mod lifecycle;
+pub mod sealed_key;
 pub mod signer;
 pub mod time;
 pub mod trust_set;
@@ -53,6 +54,7 @@ pub use lifecycle::{
     Adoption, ExpiryAlert, ExpiryAlerts, LifecycleError, RenewalPolicy, RenewalStatus,
     RotationPhase, RotationPlan,
 };
+pub use sealed_key::{FileSigner, SealedKeyError, SealedKeyHeader};
 pub use signer::{Signature, Signer, SignerError, SoftwareSigner, signs_x509};
 pub use time::{Clock, FixedClock, SkewTolerance, SystemClock, TimeError, Validity};
 pub use trust_set::{

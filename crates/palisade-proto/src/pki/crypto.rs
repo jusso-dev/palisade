@@ -111,6 +111,36 @@ pub(crate) fn random(out: &mut [u8]) -> Result<(), CryptoError> {
         .map_err(|_| CryptoError("the secure random source failed"))
 }
 
+/// Derives a 32-byte key from `passphrase` and `salt` using
+/// PBKDF2-HMAC-SHA256 with `iterations` rounds.
+pub(crate) fn pbkdf2_hmac_sha256(
+    passphrase: &[u8],
+    salt: &[u8],
+    iterations: std::num::NonZeroU32,
+    out: &mut [u8; 32],
+) {
+    ring::pbkdf2::derive(
+        ring::pbkdf2::PBKDF2_HMAC_SHA256,
+        iterations,
+        salt,
+        passphrase,
+        out,
+    );
+}
+
+/// Compares two byte slices in constant time via HMAC-SHA-256 under a
+/// per-process random key (`ring::hmac::verify`).
+pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    static KEY: std::sync::OnceLock<ring::hmac::Key> = std::sync::OnceLock::new();
+    let key = KEY.get_or_init(|| {
+        ring::hmac::Key::generate(ring::hmac::HMAC_SHA256, &SystemRandom::new())
+            .unwrap_or_else(|_| ring::hmac::Key::new(ring::hmac::HMAC_SHA256, b"palisade-ct-eq"))
+    });
+    let tag = ring::hmac::sign(key, b);
+    let mac_eq = ring::hmac::verify(key, a, tag.as_ref()).is_ok();
+    mac_eq && a.len() == b.len()
+}
+
 /// The AES-GCM nonce length.
 pub(crate) const NONCE_LEN: usize = ring::aead::NONCE_LEN;
 /// The AES-GCM tag length.

@@ -90,3 +90,17 @@ path = "fuzz_targets/discovery_import.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "sealed_key_open"
+path = "fuzz_targets/sealed_key_open.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "admin_token_parse"
+path = "fuzz_targets/admin_token_parse.rs"
+test = false
+doc = false
+bench = false
