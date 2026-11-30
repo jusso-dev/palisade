@@ -258,8 +258,14 @@ fn check_decl(d: &quick_xml::events::BytesDecl<'_>) -> Result<(), XmlError> {
         names.push(rest[..eq].trim().to_owned());
         let after = rest[eq + 1..].trim_start();
         let quote = after.chars().next().ok_or_else(bad)?;
+        if !matches!(quote, '"' | '\'') {
+            return Err(bad());
+        }
         let close = after[1..].find(quote).ok_or_else(bad)?;
         rest = &after[close + 2..];
+    }
+    if !rest.trim().is_empty() {
+        return Err(bad());
     }
     let order = ["version", "encoding", "standalone"];
     let mut last = None;
@@ -407,6 +413,12 @@ mod tests {
             b"<?xml version=\"1.0\" standalone=\"maybe\"?><a/>",
             b"<?xml version=\"1.0\" standalone=\"yes\" encoding=\"UTF-8\"?><a/>",
             b"<?xml version=\"1.0\" foo=\"bar\"?><a/>",
+            // Regression (#476): multi-byte UTF-8 or non-quote after `=` must
+            // fail cleanly instead of panicking on a char-boundary slice.
+            "<?xml version=\"1.0\" x=\u{00e9}\u{00e9}?><a/>".as_bytes(),
+            "<?xml version=\u{00e9}1.0\u{00e9}?><a/>".as_bytes(),
+            b"<?xml version=\"1.0\" x=y?><a/>",
+            b"<?xml version=\"1.0\" trailing?><a/>",
         ] {
             assert!(parse(bad).is_err(), "{}", String::from_utf8_lossy(bad));
         }
