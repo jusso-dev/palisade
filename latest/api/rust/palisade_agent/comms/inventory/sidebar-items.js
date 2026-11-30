@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["MAX_BATCHES_PER_ROUND"],"struct":["ClientInventoryTransport","InventoryListing","InventorySync","SnapshotItem","SyncOutcome"],"trait":["InventorySource","InventoryTransport"]};

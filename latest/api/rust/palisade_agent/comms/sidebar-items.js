@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"enum":["StartError"],"fn":["anchor_of","config_from_env","context","data_dir","device_facts","load_or_enrol","run"],"mod":["checkin","enrol","events","identity","repo","subsystem","tls","transport"],"struct":["CommsConfig"]};
+window.SIDEBAR_ITEMS = {"enum":["StartError"],"fn":["anchor_of","config_from_env","context","data_dir","device_facts","load_or_enrol","run"],"mod":["checkin","enrol","events","identity","inventory","repo","subsystem","tls","transport"],"struct":["CommsConfig"]};

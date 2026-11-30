@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["MAX_DEVICE_FILES"],"fn":["device_path_key"],"struct":["DeviceInventoryEntry","DeviceInventorySnapshot","MemoryDeviceInventory","PgDeviceInventory"],"trait":["DeviceInventoryStore"]};
