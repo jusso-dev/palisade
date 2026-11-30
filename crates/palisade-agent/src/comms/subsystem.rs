@@ -56,6 +56,7 @@ pub struct CommsSubsystem {
     nudge: Option<Arc<tokio::sync::Notify>>,
     event_uploader: Option<LiveEventUploader>,
     guard: Option<Arc<Guard>>,
+    server_time: Option<Arc<dyn Fn(Timestamp) + Send + Sync>>,
     health: Mutex<Health>,
 }
 
@@ -95,6 +96,7 @@ impl CommsSubsystem {
             nudge: None,
             event_uploader: None,
             guard: None,
+            server_time: None,
             health: Mutex::new(Health::Degraded("not checked in yet".into())),
         }
     }
@@ -188,6 +190,14 @@ impl CommsSubsystem {
     #[must_use]
     pub fn with_guard(mut self, guard: Arc<Guard>) -> Self {
         self.guard = Some(guard);
+        self
+    }
+
+    /// Forwards authenticated check-in `server_time` values to `sink`
+    /// (for example, the event pipeline's clock-skew monitor, #62/#63).
+    #[must_use]
+    pub fn with_server_time(mut self, sink: Arc<dyn Fn(Timestamp) + Send + Sync>) -> Self {
+        self.server_time = Some(sink);
         self
     }
 
@@ -291,6 +301,9 @@ impl CommsSubsystem {
         }
         ctx.mode = self.mode.clone();
         ctx.guard = self.guard.clone();
+        if let Some(sink) = self.server_time.clone() {
+            ctx.on_server_time = Some(Box::new(move |ts| sink(ts)));
+        }
         if let Some(uploader) = &self.event_uploader {
             uploader.attach(ctx.client.clone(), tokio::runtime::Handle::current());
         }

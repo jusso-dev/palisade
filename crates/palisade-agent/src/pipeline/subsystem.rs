@@ -67,6 +67,9 @@ struct Status {
     storage: Option<String>,
     state_damaged: bool,
     offline: bool,
+    /// Present when server-anchored check-in time shows clock skew over the
+    /// threshold (`#62`, `#63`).
+    clock_skew_ms: Option<i64>,
 }
 
 /// The `event-pipeline` subsystem.
@@ -81,6 +84,7 @@ pub struct EventPipeline<C> {
     outlet: Arc<Mutex<Outlet>>,
     status: Arc<Mutex<Status>>,
     clock_jumps: Option<tokio::sync::watch::Receiver<Option<ClockJump>>>,
+    server_time: Option<tokio::sync::watch::Receiver<Option<Timestamp>>>,
 }
 
 impl<C> std::fmt::Debug for EventPipeline<C> {
@@ -111,6 +115,7 @@ impl<C: Clock + Clone + Send + Sync + std::fmt::Debug + 'static> EventPipeline<C
             outlet: Arc::new(Mutex::new(outlet)),
             status: Arc::new(Mutex::new(Status::default())),
             clock_jumps: None,
+            server_time: None,
         }
     }
 
@@ -157,6 +162,18 @@ impl<C: Clock + Clone + Send + Sync + std::fmt::Debug + 'static> EventPipeline<C
         jumps: tokio::sync::watch::Receiver<Option<ClockJump>>,
     ) -> Self {
         self.clock_jumps = Some(jumps);
+        self
+    }
+
+    /// Follows authenticated server timestamps from check-in replies (#62, #63):
+    /// updates clock skew state, emits `agent.clock_unsynced` when skew exceeds
+    /// 5 minutes, and surfaces clock skew in subsystem health.
+    #[must_use]
+    pub fn with_server_time(
+        mut self,
+        server_time: tokio::sync::watch::Receiver<Option<Timestamp>>,
+    ) -> Self {
+        self.server_time = Some(server_time);
         self
     }
 
@@ -291,6 +308,8 @@ struct Worker<C> {
     status: Arc<Mutex<Status>>,
     stop: Arc<AtomicBool>,
     jumps: Option<tokio::sync::watch::Receiver<Option<ClockJump>>>,
+    server_time: Option<tokio::sync::watch::Receiver<Option<Timestamp>>>,
+    last_server_time: Option<Timestamp>,
 }
 
 impl<C: Clock> Worker<C> {
@@ -350,10 +369,31 @@ impl<C: Clock> Worker<C> {
             && let Some(jump) = *jumps.borrow_and_update()
         {
             // Until a check-in measures the offset again (#62).
+            let skew_ms = jump.skew_micros / 1000;
             self.pipeline.set_clock(ClockState {
                 synced: false,
-                skew_ms: Some(jump.skew_micros / 1000),
+                skew_ms: Some(skew_ms),
             });
+            self.status
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clock_skew_ms = Some(skew_ms);
+        }
+        if let Some(server_time) = &mut self.server_time {
+            let changed = server_time.has_changed().unwrap_or(false);
+            let current = *server_time.borrow_and_update();
+            if let Some(server_ts) = current
+                && (changed || self.last_server_time != Some(server_ts))
+            {
+                self.last_server_time = Some(server_ts);
+                let state = self
+                    .pipeline
+                    .apply_server_time(now_ts(&self.clock), server_ts, mono);
+                self.status
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .clock_skew_ms = if state.synced { None } else { state.skew_ms };
+            }
         }
         self.pipeline.tick(now_ts(&self.clock), mono);
         self.publish(None);
@@ -412,6 +452,9 @@ impl<C: Clock + Clone + Send + Sync + std::fmt::Debug + 'static> Subsystem for E
         if let Some(e) = &s.pipeline.last_error {
             reasons.push(format!("spool error: {e}"));
         }
+        if let Some(skew_ms) = s.clock_skew_ms {
+            reasons.push(format!("clock out of sync with server ({skew_ms} ms skew)"));
+        }
         if reasons.is_empty() {
             Health::Healthy
         } else {
@@ -458,6 +501,8 @@ impl<C: Clock + Clone + Send + Sync + std::fmt::Debug + 'static> Subsystem for E
                 status: Arc::clone(&self.status),
                 stop: Arc::clone(&stop),
                 jumps: self.clock_jumps.clone(),
+                server_time: self.server_time.clone(),
+                last_server_time: None,
             };
             let handle = std::thread::Builder::new()
                 .name("palisade-events".into())
@@ -493,4 +538,85 @@ fn salt<C: Clock>(clock: &C) -> [u8; 4] {
     let mixed = clock.monotonic().0.rotate_left(17) ^ clock.now_utc().0.cast_unsigned();
     let h = super::chain::chain_value(&mixed.to_le_bytes());
     [h[0], h[1], h[2], h[3]]
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use palisade_core::platform::{Clock, MonotonicTime, UtcTime};
+    use palisade_proto::events::Timestamp;
+    use tokio::sync::watch;
+
+    use super::*;
+
+    #[derive(Clone, Debug)]
+    struct FixedTestClock {
+        utc: i64,
+        mono: Arc<std::sync::atomic::AtomicU64>,
+    }
+
+    impl Clock for FixedTestClock {
+        fn now_utc(&self) -> UtcTime {
+            UtcTime(self.utc)
+        }
+        fn monotonic(&self) -> MonotonicTime {
+            MonotonicTime(self.mono.fetch_add(300_000, Ordering::Relaxed))
+        }
+    }
+
+    #[tokio::test]
+    async fn server_time_skew_degrades_pipeline_health_and_recovers() {
+        let base_utc = 1_764_000_000_000_000i64;
+        let clock = FixedTestClock {
+            utc: base_utc,
+            mono: Arc::new(std::sync::atomic::AtomicU64::new(1_000_000)),
+        };
+        let (tx, rx) = watch::channel(None);
+        let pipeline = Arc::new(
+            EventPipeline::new(clock, None, Arc::new(OfflineUploader)).with_server_time(rx),
+        );
+
+        let (ready_tx, mut ready_rx) = watch::channel(false);
+        let (stop_tx, stop_rx) = watch::channel(None);
+        let (host_tx, _host_rx) = tokio::sync::broadcast::channel(4);
+        let ctx = SubsystemContext::new("event-pipeline", ready_tx, stop_rx, host_tx);
+        let handle = tokio::spawn(Arc::clone(&pipeline).run(ctx));
+        ready_rx.wait_for(|&r| r).await.unwrap();
+
+        // Initially healthy.
+        assert_eq!(pipeline.health(), Health::Healthy);
+
+        // Send a server timestamp skewed by 10 minutes (> 5 min threshold).
+        let skewed = Timestamp::from_unix_micros(base_utc + 600 * 1_000_000).unwrap();
+        tx.send(Some(skewed)).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if matches!(pipeline.health(), Health::Degraded(ref msg) if msg.contains("clock out of sync")) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("pipeline health should report server clock skew");
+
+        // Send an in-sync server timestamp -> health recovers.
+        let in_sync = Timestamp::from_unix_micros(base_utc + 1_000_000).unwrap();
+        tx.send(Some(in_sync)).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if pipeline.health() == Health::Healthy {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("pipeline health should recover when clock is back in sync");
+
+        let _ = stop_tx.send(Some(tokio::time::Instant::now()));
+        handle.await.unwrap().unwrap();
+    }
 }
