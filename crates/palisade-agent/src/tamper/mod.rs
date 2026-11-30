@@ -43,6 +43,7 @@
 pub mod events;
 pub mod harden;
 pub mod keys;
+pub mod lockout;
 pub mod redeem;
 pub mod state;
 mod subsystem;

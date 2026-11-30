@@ -8,6 +8,8 @@
 
 use libfuzzer_sys::fuzz_target;
 use palisade_proto::events::{HostId, TenantId, Timestamp};
+use palisade_proto::pki::daily_code::{DailyCode, UtcDay};
+use palisade_proto::pki::secret_code::SecretCodeHash;
 use palisade_proto::pki::unlock::UnlockToken;
 use palisade_proto::pki::{
     KeyPurpose, KeyStatus, SignatureAlgorithm, Signer, SkewTolerance, SoftwareSigner, TrustSet,
@@ -67,9 +69,18 @@ fuzz_target!(|data: &[u8]| {
         assert_eq!(UnlockToken::from_text(&token.to_text()).unwrap(), token);
         check(&token);
     }
-    if let Ok(text) = std::str::from_utf8(data)
-        && let Ok(token) = UnlockToken::from_text(text)
-    {
-        check(&token);
+    if let Ok(text) = std::str::from_utf8(data) {
+        if let Ok(token) = UnlockToken::from_text(text) {
+            check(&token);
+        }
+        if let Ok(code) = DailyCode::parse(text) {
+            assert_eq!(DailyCode::parse(&code.to_text()), Ok(code));
+        }
+        if let Ok(day) = UtcDay::parse_iso(text) {
+            assert_eq!(UtcDay::parse_iso(&day.format_iso()), Ok(day));
+        }
+        if let Ok(hash) = SecretCodeHash::parse(text) {
+            assert_eq!(SecretCodeHash::parse(&hash.to_encoded()), Ok(hash));
+        }
     }
 });
