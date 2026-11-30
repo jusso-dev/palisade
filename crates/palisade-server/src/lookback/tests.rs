@@ -146,6 +146,8 @@ fn request<'a>(policy: &'a ValidatedPolicy, hosts: &[u8]) -> Request<'a> {
         devices: hosts.iter().map(|h| host(*h)).collect(),
         until: DAY0 + 14 * 86_400,
         params: ReadinessParams::default(),
+        unresolved_triage_by_device: BTreeMap::new(),
+        inbox_coverage: None,
     }
 }
 
@@ -515,4 +517,145 @@ fn the_window_ends_at_until() {
         ..ReadinessParams::default()
     };
     assert_eq!(p.window(100 * 86_400), (98 * 86_400, 100 * 86_400));
+}
+
+#[test]
+fn unresolved_triage_and_coverage_gate_enforce_transition() {
+    use palisade_policy::mode::machine::{
+        Governance, ModeMachine, Now, Request as ModeRequest, TransitionError,
+    };
+    use palisade_policy::model::Mode;
+    use palisade_proto::events::{Sha256Hex, Timestamp};
+
+    use crate::apps::{Evidence, Sighting};
+    use crate::inbox::scan::{Coverage, SignalView};
+    use crate::inbox::score::Band;
+    use crate::inbox::{Item as InboxItem, Kind, Status, Subject};
+
+    let p = policy("audit");
+    // 7 days of clean allowed executions on host(1) -> otherwise ready.
+    let events: Vec<Event> = (0..7)
+        .map(|day| event(&ev(u64::try_from(day).unwrap(), 1, day, ALLOWED)))
+        .collect();
+
+    let sha_a = Sha256Hex::from_bytes([0xaa; 32]);
+    let sha_b = Sha256Hex::from_bytes([0xbb; 32]);
+    let sha_c = Sha256Hex::from_bytes([0xcc; 32]);
+    let mut evidence = Evidence::default();
+    for sha in [sha_a, sha_b, sha_c] {
+        evidence.add_sighting(
+            sha,
+            Sighting {
+                device: host(1),
+                path: Some(r"C:\Apps\tool.exe".to_owned()),
+                user_writable: Some(false),
+                fixed_volume: Some(true),
+                first_seen: None,
+            },
+        );
+    }
+
+    let make_item = |n: u8, status: Status, files: Vec<Sha256Hex>| InboxItem {
+        id: Uuid7::from_str(&format!("019a0000-0000-7000-8000-0000000003{n:02x}")).unwrap(),
+        group: None,
+        key: format!("file:{n}"),
+        subject: Subject::File {
+            sha256: files[0],
+            name: None,
+        },
+        kind: Kind::Unmanaged,
+        status,
+        files,
+        decided_files: 0,
+        devices: 1,
+        users: 1,
+        executions: 1,
+        would_block: 0,
+        first_seen: None,
+        last_seen: None,
+        signals: SignalView::default(),
+        catalogue: None,
+        score: 10,
+        band: Band::Medium,
+        opened_at: Timestamp::parse_utc("2026-11-20T00:00:00Z").unwrap(),
+        escalated_at: None,
+        assignee: None,
+        snoozed_until: None,
+        ignore: None,
+        decision: None,
+        resolution: None,
+        revision: 1,
+    };
+
+    // Multi-file Open item counts once; Resolved and Ignored items do not count.
+    let items = vec![
+        make_item(1, Status::Open, vec![sha_a, sha_b]),
+        make_item(2, Status::Resolved, vec![sha_c]),
+        make_item(3, Status::Ignored, vec![sha_c]),
+    ];
+    let counts = unresolved_triage_by_device(&items, &evidence);
+    assert_eq!(counts.get(&host(1)), Some(&1));
+
+    let cov = Coverage {
+        policy: true,
+        apps_detected: 2,
+        apps_decided: 1,
+        apps_unmanaged: 1,
+        coverage_pct: 50.0,
+        ..Coverage::default()
+    };
+
+    let mut req = request(&p, &[1]);
+    req.params.max_unresolved_triage_items = Some(0);
+    req.unresolved_triage_by_device = counts;
+    req.inbox_coverage = Some(cov.clone());
+    let report = analyse(&req, &events).unwrap();
+
+    assert_eq!(report.inbox_coverage.as_ref(), Some(&cov));
+    assert_eq!(report.devices[0].unresolved_triage_items, 1);
+    assert!(!report.devices[0].ready);
+    assert_eq!(
+        report.devices[0].reasons,
+        vec![NotReady::UnresolvedTriageItems]
+    );
+    assert!(report.readiness_ack_required());
+
+    // Gate enforces readiness_ack on audit -> enforce transition.
+    let gov = report.governance(Governance::default());
+    assert!(gov.readiness_ack_required);
+    let mut machine = ModeMachine::new(Mode::Audit);
+    let now = Now {
+        wall_secs: DAY0 + 14 * 86_400,
+        monotonic_secs: 100,
+    };
+    let mut move_req = ModeRequest::new(Mode::Enforce, "admin@example.test");
+    assert_eq!(
+        machine.transition(&move_req, &gov, now),
+        Err(TransitionError::ReadinessAckRequired)
+    );
+    move_req.readiness_ack = true;
+    let changes = machine.transition(&move_req, &gov, now).unwrap();
+    assert_eq!(changes.len(), 1);
+    assert!(changes[0].readiness_acked);
+
+    // Once triage items are resolved (count <= 0), the report is ready and
+    // does not require readiness_ack unless base governance already required it.
+    let mut ready_req = request(&p, &[1]);
+    ready_req.params.max_unresolved_triage_items = Some(0);
+    let ready_report = analyse(&ready_req, &events).unwrap();
+    assert!(ready_report.all_ready());
+    assert!(!ready_report.readiness_ack_required());
+    assert!(
+        !ready_report
+            .governance(Governance::default())
+            .readiness_ack_required
+    );
+    assert!(
+        ready_report
+            .governance(Governance {
+                readiness_ack_required: true,
+                ..Governance::default()
+            })
+            .readiness_ack_required
+    );
 }

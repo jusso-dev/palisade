@@ -445,6 +445,7 @@ fn lookback_report(blocked: Sha256Hex) -> crate::lookback::Report {
         devices_insufficient_data: 0,
         ready_share: 0.0,
         coverage: 0.0,
+        inbox_coverage: None,
         candidate: None,
     }
 }

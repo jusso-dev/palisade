@@ -223,6 +223,8 @@ fn scan_world(w: &World, weights: &Weights, now: Timestamp) -> Result<Scan, Fail
             devices: w.devices.clone(),
             until: now.unix_micros().div_euclid(1_000_000),
             params: crate::lookback::ReadinessParams::default(),
+            unresolved_triage_by_device: BTreeMap::new(),
+            inbox_coverage: None,
         };
         crate::lookback::analyse(&req, &w.events).ok()
     });

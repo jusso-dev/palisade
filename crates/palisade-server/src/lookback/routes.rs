@@ -18,7 +18,7 @@
 //!   the report's top items: those with simulated denies (`true`), those
 //!   blocked outright (`false`), or both (`any`, the default).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use axum::Router;
@@ -137,6 +137,10 @@ struct RunBody {
     until: Option<i64>,
     #[serde(default)]
     params: ReadinessParams,
+    #[serde(default)]
+    unresolved_triage_by_device: BTreeMap<HostId, u64>,
+    #[serde(default)]
+    inbox_coverage: Option<crate::inbox::scan::Coverage>,
 }
 
 pub(crate) fn problem(status: StatusCode, detail: impl Into<String>) -> Response {
@@ -215,6 +219,8 @@ async fn run(State(s): State<DevReadiness>, body: Bytes) -> Response {
         .collect();
     let until = body.until.unwrap_or(now);
     let params = body.params;
+    let unresolved_triage_by_device = body.unresolved_triage_by_device;
+    let inbox_coverage = body.inbox_coverage;
     let analysed = tokio::task::spawn_blocking(move || {
         let req = Request {
             policy: &policy,
@@ -223,6 +229,8 @@ async fn run(State(s): State<DevReadiness>, body: Bytes) -> Response {
             devices,
             until,
             params,
+            unresolved_triage_by_device,
+            inbox_coverage,
         };
         analyse(&req, &events)
     })
