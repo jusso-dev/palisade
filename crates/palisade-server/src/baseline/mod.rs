@@ -41,6 +41,7 @@
 
 pub mod drift;
 pub mod routes;
+pub mod signed;
 pub mod source;
 pub mod store;
 
