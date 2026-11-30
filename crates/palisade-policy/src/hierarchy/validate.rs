@@ -1303,6 +1303,8 @@ fn wrap(set: RuleSet) -> PolicyDocument {
             settings: PolicySettings::default(),
             unknown: crate::model::UnknownPolicy::default(),
             governance: crate::model::GovernanceSettings::default(),
+            perf: crate::model::PerfSettings::default(),
+            exclusions: crate::model::PerfExclusions::default(),
             rule_sets: vec![set.id],
             scope: None,
             rule_set_scopes: Vec::new(),

@@ -773,6 +773,8 @@ impl<'a, 'h> Builder<'a, 'h> {
                 settings,
                 unknown: self.unknown(),
                 governance: self.governance(),
+                perf: self.perf(),
+                exclusions: self.exclusions(),
                 rule_sets: sets.keys().copied().collect(),
                 scope: None,
                 rule_set_scopes,
@@ -1332,6 +1334,35 @@ impl<'a, 'h> Builder<'a, 'h> {
             }
         }
         acc.unwrap_or_default()
+    }
+
+    /// The performance budget overrides (#446): the nearest layer that sets
+    /// any applies whole, so partial overrides from different layers cannot
+    /// combine into an inconsistent budget.
+    fn perf(&self) -> crate::model::PerfSettings {
+        self.layers
+            .iter()
+            .rev()
+            .find_map(|layer| {
+                self.policies(layer)
+                    .into_iter()
+                    .find_map(|(_, d)| (!d.policy.perf.is_default()).then(|| d.policy.perf.clone()))
+            })
+            .unwrap_or_default()
+    }
+
+    /// The performance exclusions (#446): the nearest layer that sets any
+    /// applies whole.
+    fn exclusions(&self) -> crate::model::PerfExclusions {
+        self.layers
+            .iter()
+            .rev()
+            .find_map(|layer| {
+                self.policies(layer).into_iter().find_map(|(_, d)| {
+                    (!d.policy.exclusions.is_default()).then(|| d.policy.exclusions.clone())
+                })
+            })
+            .unwrap_or_default()
     }
 
     /// The merged settings and their provenance.

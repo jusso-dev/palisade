@@ -402,10 +402,39 @@ impl Body {
 pub fn metadata_digest(doc: &PolicyDocument) -> Sha256Digest {
     use std::collections::BTreeMap;
     #[derive(Serialize)]
+    struct ExclusionMeta<'a> {
+        kind: &'static str,
+        pattern: &'a str,
+        #[serde(skip_serializing_if = "str::is_empty")]
+        owner: &'a str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        created_at: Option<crate::model::Timestamp>,
+    }
+    #[derive(Serialize)]
     struct All<'a> {
         policy: &'a Metadata,
         rule_sets: BTreeMap<String, &'a Metadata>,
         rules: BTreeMap<String, &'a Metadata>,
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        exclusions: Vec<ExclusionMeta<'a>>,
+    }
+    let ex = &doc.policy.exclusions;
+    let mut exclusions = Vec::new();
+    for (kind, items) in [
+        ("inventory", ex.inventory_exclusions.as_slice()),
+        ("hash_skip", ex.hash_skip_paths.as_slice()),
+        ("monitoring", ex.monitoring_exclusions.as_slice()),
+    ] {
+        for e in items {
+            if !e.owner.is_empty() || e.created_at.is_some() {
+                exclusions.push(ExclusionMeta {
+                    kind,
+                    pattern: &e.pattern,
+                    owner: &e.owner,
+                    created_at: e.created_at,
+                });
+            }
+        }
     }
     let all = All {
         policy: &doc.policy.metadata,
@@ -422,6 +451,7 @@ pub fn metadata_digest(doc: &PolicyDocument) -> Sha256Digest {
             .filter(|r| !r.metadata.is_empty())
             .map(|r| (r.id.to_string(), &*r.metadata))
             .collect(),
+        exclusions,
     };
     let json = serde_json::to_vec(&all).unwrap_or_default();
     Sha256::digest(&json).into()
@@ -430,6 +460,17 @@ pub fn metadata_digest(doc: &PolicyDocument) -> Sha256Digest {
 fn take_metadata(doc: &mut PolicyDocument) -> Sha256Digest {
     let digest = metadata_digest(doc);
     doc.policy.metadata = Metadata::default();
+    for e in doc
+        .policy
+        .exclusions
+        .inventory_exclusions
+        .iter_mut()
+        .chain(&mut doc.policy.exclusions.hash_skip_paths)
+        .chain(&mut doc.policy.exclusions.monitoring_exclusions)
+    {
+        e.owner.clear();
+        e.created_at = None;
+    }
     for set in &mut doc.rule_sets {
         set.metadata = Metadata::default();
         for rule in &mut set.rules {
@@ -464,6 +505,8 @@ fn decision_view(doc: &PolicyDocument) -> PolicyDocument {
     p.name.clear();
     p.description = None;
     p.revision = 0;
+    p.perf = Default::default();
+    p.exclusions = Default::default();
     for set in &mut doc.rule_sets {
         set.name.clear();
         set.description = None;

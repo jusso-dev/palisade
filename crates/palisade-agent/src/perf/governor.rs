@@ -16,14 +16,19 @@
 //! operation and stay `Healthy`.
 
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use palisade_core::platform::{Clock, MonotonicTime};
+use palisade_proto::policy_bundle::select::Load;
 
 use super::Budgets;
+use super::exclusions::{self, Exclusions, Protected};
 use super::schedule::{self, Decision, PauseReason, Signals};
 use super::throttle::SharedDecision;
+use crate::policy_cache::PolicyCache;
+use crate::profile::DeviceClass;
 use crate::subsystem::{
     BoxFuture, Criticality, Health, Subsystem, SubsystemContext, SubsystemError,
 };
@@ -94,6 +99,11 @@ impl Governor {
     #[must_use]
     pub const fn budgets(&self) -> &Budgets {
         &self.budgets
+    }
+
+    /// Replaces the active budgets (#446).
+    pub fn set_budgets(&mut self, budgets: Budgets) {
+        self.budgets = budgets;
     }
 
     /// Records `s`, taken at `now`, and returns the decision and the
@@ -168,18 +178,47 @@ pub fn health_of(d: Decision) -> Health {
     }
 }
 
+fn combine_health(base: Health, refusals: &[String]) -> Health {
+    if refusals.is_empty() {
+        return base;
+    }
+    let summary = format!(
+        "PerfPolicyRefused: {} item(s) refused ({})",
+        refusals.len(),
+        refusals.join("; ")
+    );
+    match base {
+        Health::Healthy => Health::Degraded(summary),
+        Health::Degraded(m) => Health::Degraded(format!("{m}; {summary}")),
+        Health::Unhealthy(m) => Health::Unhealthy(format!("{m}; {summary}")),
+    }
+}
+
+#[derive(Debug, Default)]
+struct PolicyState {
+    last_applied: Option<(u64, Load)>,
+    refusals: Vec<String>,
+}
+
 /// The `resources` subsystem.
 pub struct ResourceGovernor {
+    class: DeviceClass,
     governor: Mutex<Governor>,
     probe: Arc<dyn Probe>,
     clock: Arc<dyn Clock + Send + Sync>,
     decision: Arc<SharedDecision>,
+    io_bytes_per_sec: Arc<AtomicU64>,
+    exclusions: Arc<Mutex<Exclusions>>,
+    protected: Protected,
+    cache: Option<Arc<PolicyCache>>,
+    policy_state: Mutex<PolicyState>,
     health: Mutex<Health>,
 }
 
 impl std::fmt::Debug for ResourceGovernor {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ResourceGovernor")
+            .field("class", &self.class)
             .field("decision", &self.decision.get())
             .finish_non_exhaustive()
     }
@@ -197,33 +236,80 @@ impl ResourceGovernor {
     ) -> Self {
         let cpus = std::thread::available_parallelism()
             .map_or(1, |n| u32::try_from(n.get()).unwrap_or(u32::MAX));
+        let io = budgets.io_bytes_per_sec();
         Self {
+            class: DeviceClass::Workstation,
             governor: Mutex::new(Governor::new(budgets, cpus)),
             probe,
             clock,
             decision: Arc::new(SharedDecision::new(budgets.cpu_burst_bp)),
+            io_bytes_per_sec: Arc::new(AtomicU64::new(io)),
+            exclusions: Arc::new(Mutex::new(Exclusions::default())),
+            protected: Protected::current(&[]),
+            cache: None,
+            policy_state: Mutex::new(PolicyState::default()),
             health: Mutex::new(Health::Healthy),
         }
     }
 
     /// The governor for this platform, with the budgets of `class`.
     #[must_use]
-    pub fn for_platform(class: crate::profile::DeviceClass) -> Self {
+    pub fn for_platform(class: DeviceClass) -> Self {
         #[cfg(windows)]
         let probe: Arc<dyn Probe> = Arc::new(WindowsProbe::new());
         #[cfg(not(windows))]
         let probe: Arc<dyn Probe> = Arc::new(NoProbe);
-        Self::new(
+        let mut g = Self::new(
             Budgets::for_class(class),
             probe,
             Arc::new(crate::platform::SystemClock),
-        )
+        );
+        g.class = class;
+        g
+    }
+
+    /// Uses `class` as the base device class when applying policy overrides.
+    #[must_use]
+    pub const fn with_device_class(mut self, class: DeviceClass) -> Self {
+        self.class = class;
+        self
+    }
+
+    /// Uses `protected` when validating policy exclusions.
+    #[must_use]
+    pub fn with_protected(mut self, protected: Protected) -> Self {
+        self.protected = protected;
+        self
+    }
+
+    /// Reads `perf.*` budget overrides and `exclusions.*` from `cache` (#446),
+    /// applying the active policy immediately and re-applying whenever it
+    /// changes.
+    #[must_use]
+    pub fn with_policy_cache(mut self, cache: Arc<PolicyCache>) -> Self {
+        self.cache = Some(cache);
+        self.apply_policy();
+        self
     }
 
     /// The decision the background throttles follow.
     #[must_use]
     pub fn decision(&self) -> Arc<SharedDecision> {
         Arc::clone(&self.decision)
+    }
+
+    /// The live background read rate in bytes per second, updated when a
+    /// policy overrides `perf.io_read_mbps_background` (#446).
+    #[must_use]
+    pub fn io_bytes_per_sec(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.io_bytes_per_sec)
+    }
+
+    /// The live validated performance exclusions from the running policy
+    /// (#446).
+    #[must_use]
+    pub fn exclusions(&self) -> Arc<Mutex<Exclusions>> {
+        Arc::clone(&self.exclusions)
     }
 
     /// The budgets.
@@ -236,8 +322,103 @@ impl ResourceGovernor {
             .budgets()
     }
 
+    /// Applies `perf.*` and `exclusions.*` from the attached [`PolicyCache`],
+    /// recording any refused budgets or exclusions in health (#446).
+    pub fn apply_policy(&self) {
+        let Some(cache) = &self.cache else {
+            return;
+        };
+        let active = cache.current();
+        let key = (active.policy_version(), active.load());
+        let handle = active.policy();
+        let policy = &handle.policy().document().policy;
+        let now = self.clock.now_utc().0.div_euclid(1_000_000);
+        let generated_at = active
+            .header()
+            .map(|h| h.generated_at.div_euclid(1_000_000));
+        self.apply_policy_inner(policy, generated_at, now, Some(key));
+    }
+
+    /// Applies `perf.*` and `exclusions.*` from an explicit [`palisade_policy::model::Policy`]
+    /// at `now` (seconds since epoch), recording any refused budgets or
+    /// exclusions in health (#446).
+    pub fn apply_policy_document(
+        &self,
+        policy: &palisade_policy::model::Policy,
+        generated_at: Option<i64>,
+        now: i64,
+    ) {
+        self.apply_policy_inner(policy, generated_at, now, None);
+    }
+
+    fn apply_policy_inner(
+        &self,
+        policy: &palisade_policy::model::Policy,
+        generated_at: Option<i64>,
+        now: i64,
+        key: Option<(u64, palisade_proto::policy_bundle::select::Load)>,
+    ) {
+        let mut refusals = Vec::new();
+        match Budgets::from_policy(self.class, policy) {
+            Ok(budgets) => {
+                self.io_bytes_per_sec
+                    .store(budgets.io_bytes_per_sec(), Ordering::Relaxed);
+                self.governor
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .set_budgets(budgets);
+            }
+            Err(err) => {
+                tracing::error!(error = %err, "policy perf budgets refused; keeping previous budgets");
+                refusals.push(format!("perf budget: {err}"));
+            }
+        }
+
+        let candidates = exclusions::from_policy(policy, generated_at, now);
+        let (built, refused) = Exclusions::build(candidates, &self.protected, now);
+        *self
+            .exclusions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = built;
+        for (ex, err) in refused {
+            refusals.push(format!("{} ({err})", ex.pattern));
+        }
+
+        {
+            let mut st = self
+                .policy_state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if let Some(k) = key {
+                st.last_applied = Some(k);
+            }
+            st.refusals.clone_from(&refusals);
+        }
+        let d = self.decision.get();
+        *self.health.lock().unwrap_or_else(PoisonError::into_inner) =
+            combine_health(health_of(d), &refusals);
+    }
+
+    fn sync_policy(&self) {
+        let Some(cache) = &self.cache else {
+            return;
+        };
+        let active = cache.current();
+        let key = (active.policy_version(), active.load());
+        let changed = self
+            .policy_state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .last_applied
+            != Some(key);
+        if changed {
+            self.apply_policy();
+        }
+    }
+
     /// Takes one sample and publishes the decision.
     pub fn sample(&self) -> Decision {
+        self.sync_policy();
         let s = self.probe.sample();
         let (d, signals) = self
             .governor
@@ -248,7 +429,14 @@ impl ResourceGovernor {
             tracing::info!(decision = ?d, ?signals, "background work schedule changed");
         }
         self.decision.set(d);
-        *self.health.lock().unwrap_or_else(PoisonError::into_inner) = health_of(d);
+        let refusals = self
+            .policy_state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .refusals
+            .clone();
+        *self.health.lock().unwrap_or_else(PoisonError::into_inner) =
+            combine_health(health_of(d), &refusals);
         d
     }
 }
@@ -473,5 +661,134 @@ mod tests {
         assert_eq!(NoProbe.sample(), Sample::default());
         let p = ResourceGovernor::for_platform(DeviceClass::Server);
         assert_eq!(p.budgets().cpu_burst_bp, 1_000);
+    }
+
+    #[test]
+    fn policy_perf_overrides_and_exclusions_apply_and_report_refusals() {
+        use palisade_policy::bundle::{
+            Body, BundleLimits, Header, PolicyBundle, SourceRevisions, Target, TargetScope,
+        };
+        use palisade_policy::model::{PerfBudgets, PerfDeviceClass, PerfExclusion, Timestamp};
+
+        const NOW: i64 = 1_800_000_000;
+
+        #[derive(Debug)]
+        struct FixedClock(i64);
+        impl Clock for FixedClock {
+            fn now_utc(&self) -> palisade_core::platform::UtcTime {
+                palisade_core::platform::UtcTime(self.0 * 1_000_000)
+            }
+            fn monotonic(&self) -> MonotonicTime {
+                MonotonicTime(0)
+            }
+        }
+
+        let facts = crate::policy_cache::builtin::AgentFacts::default();
+        let mut doc = crate::policy_cache::builtin::Builtin::FirstInstall.document(&facts);
+        doc.policy.perf.io_read_mbps_background = Some(42);
+        doc.policy.perf.by_device_class.insert(
+            PerfDeviceClass::Server,
+            PerfBudgets {
+                cpu_burst_pct: Some("5".parse().unwrap()),
+                ..PerfBudgets::default()
+            },
+        );
+        doc.policy
+            .exclusions
+            .inventory_exclusions
+            .push(PerfExclusion {
+                pattern: r"D:\Data\Builds".to_owned(),
+                owner: "build-team".to_owned(),
+                reason: "ephemeral build output".to_owned(),
+                created_at: Some(Timestamp(NOW - 60)),
+                expires_at: Timestamp(NOW + 30 * 86_400),
+            });
+        doc.policy
+            .exclusions
+            .inventory_exclusions
+            .push(PerfExclusion {
+                pattern: r"C:\Windows\System32".to_owned(),
+                owner: "ops".to_owned(),
+                reason: "should be refused".to_owned(),
+                created_at: Some(Timestamp(NOW - 60)),
+                expires_at: Timestamp(NOW + 30 * 86_400),
+            });
+        doc.policy.exclusions.hash_skip_paths.push(PerfExclusion {
+            pattern: r"D:\BigData\Raw".to_owned(),
+            owner: "data-team".to_owned(),
+            reason: "large binary blobs".to_owned(),
+            created_at: Some(Timestamp(NOW - 60)),
+            expires_at: Timestamp(NOW + 30 * 86_400),
+        });
+        doc.policy
+            .exclusions
+            .monitoring_exclusions
+            .push(PerfExclusion {
+                pattern: r"C:\Program Files\Db\worker.exe".to_owned(),
+                owner: "dba-team".to_owned(),
+                reason: "noisy worker process".to_owned(),
+                created_at: Some(Timestamp(NOW - 60)),
+                expires_at: Timestamp(NOW + 30 * 86_400),
+            });
+
+        // Round-trip through a compiled bundle so server-only owner/created_at
+        // stripping is exercised end to end.
+        let mut raw = [0u8; 16];
+        raw[0] = 1;
+        raw[6] = 0x70;
+        raw[8] = 0x80;
+        let tenant = palisade_core::Uuid7::from_bytes(raw).unwrap();
+        let header = Header::new(
+            Target {
+                tenant,
+                scope: TargetScope::Group(tenant),
+            },
+            1,
+            (NOW - 120) * 1_000_000,
+        );
+        let sources = SourceRevisions {
+            policies: vec![(doc.policy.id, doc.policy.revision)],
+            libraries: Vec::new(),
+        };
+        let bundle = PolicyBundle::new(header, Body::new(doc, Vec::new(), sources).unwrap());
+        let decoded =
+            PolicyBundle::decode(&bundle.to_bytes().unwrap(), &BundleLimits::DEFAULT).unwrap();
+        let gen_secs = decoded.header.generated_at.div_euclid(1_000_000);
+
+        let g = ResourceGovernor::new(
+            Budgets::for_class(DeviceClass::Server),
+            Arc::new(NoProbe),
+            Arc::new(FixedClock(NOW)),
+        )
+        .with_device_class(DeviceClass::Server);
+
+        g.apply_policy_document(&decoded.body.document().policy, Some(gen_secs), NOW);
+        assert_eq!(g.budgets().cpu_burst_bp, 500);
+        assert_eq!(g.budgets().io_read_mbps_background, 42);
+        assert_eq!(g.io_bytes_per_sec().load(Ordering::Relaxed), 42 * 1_000_000);
+        {
+            let ex = g.exclusions();
+            let guard = ex.lock().unwrap();
+            assert_eq!(
+                guard.inventory_paths(NOW),
+                vec![r"D:\Data\Builds".to_owned()]
+            );
+            assert!(guard.skip_hash(r"D:\BigData\Raw\shard.dat", false, NOW));
+            assert!(!guard.skip_hash(r"D:\BigData\Raw\evil.exe", true, NOW));
+            assert!(guard.skip_monitoring(r"C:\Program Files\Db\worker.exe", None, NOW));
+        }
+        g.sample();
+        assert!(
+            matches!(g.health(), Health::Degraded(ref m) if m.contains("PerfPolicyRefused")),
+            "expected refused exclusion to surface in health, got {:?}",
+            g.health()
+        );
+
+        // Replacing with a clean policy clears the degraded status.
+        let clean = crate::policy_cache::builtin::Builtin::FirstInstall.document(&facts);
+        g.apply_policy_document(&clean.policy, Some(gen_secs), NOW);
+        assert_eq!(g.budgets(), Budgets::for_class(DeviceClass::Server));
+        g.sample();
+        assert_eq!(g.health(), Health::Healthy);
     }
 }

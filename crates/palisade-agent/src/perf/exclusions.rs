@@ -380,6 +380,50 @@ impl Exclusions {
     }
 }
 
+/// Converts the policy's `exclusions.*` lists into candidate [`Exclusion`]
+/// items for [`Exclusions::build`] (#446).
+///
+/// Entries without an explicit `created_at` fall back to `generated_at`
+/// (the bundle's generation time in seconds) or `now`. Entries whose
+/// `owner` was stripped into the bundle's `metadata_digest` receive
+/// `"policy-bundle"` as their local accountability tag.
+#[must_use]
+pub fn from_policy(
+    policy: &palisade_policy::model::Policy,
+    generated_at: Option<i64>,
+    now: i64,
+) -> Vec<Exclusion> {
+    let default_created = generated_at.unwrap_or(now);
+    let ex = &policy.exclusions;
+    let mut out = Vec::with_capacity(
+        ex.inventory_exclusions.len() + ex.hash_skip_paths.len() + ex.monitoring_exclusions.len(),
+    );
+    for (kind, src) in [
+        (ExclusionKind::Inventory, ex.inventory_exclusions.as_slice()),
+        (ExclusionKind::HashSkip, ex.hash_skip_paths.as_slice()),
+        (
+            ExclusionKind::Monitoring,
+            ex.monitoring_exclusions.as_slice(),
+        ),
+    ] {
+        for e in src {
+            out.push(Exclusion {
+                kind,
+                pattern: e.pattern.clone(),
+                owner: if e.owner.is_empty() {
+                    "policy-bundle".to_owned()
+                } else {
+                    e.owner.clone()
+                },
+                reason: e.reason.clone(),
+                created_at: e.created_at.map_or(default_created, |t| t.0),
+                expires_at: e.expires_at.0,
+            });
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

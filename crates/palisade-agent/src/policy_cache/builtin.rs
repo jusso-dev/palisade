@@ -164,6 +164,8 @@ impl Builtin {
                 // and enforce mode applies.
                 unknown: UnknownPolicy::default(),
                 governance: GovernanceSettings::default(),
+                perf: palisade_policy::model::PerfSettings::default(),
+                exclusions: palisade_policy::model::PerfExclusions::default(),
                 rule_sets: rule_sets.iter().map(|s| s.id).collect(),
                 scope: None,
                 rule_set_scopes: Vec::new(),

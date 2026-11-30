@@ -986,6 +986,8 @@ pub fn document() -> BoxedStrategy<PolicyDocument> {
                             stale_after_days: 30 + u16::try_from(revision % 300).unwrap_or(0),
                             ..super::GovernanceSettings::default()
                         },
+                        perf: super::PerfSettings::default(),
+                        exclusions: super::PerfExclusions::default(),
                         rule_sets,
                         scope: None,
                         rule_set_scopes: Vec::new(),

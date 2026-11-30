@@ -147,6 +147,51 @@ impl Budgets {
     pub const fn io_bytes_per_sec(&self) -> u64 {
         self.io_read_mbps_background as u64 * 1_000_000
     }
+
+    /// The budgets for `class` with `policy.perf` overrides applied through
+    /// [`Self::with`] (#446).
+    ///
+    /// # Errors
+    ///
+    /// [`BudgetError`] if the merged policy overrides are out of range.
+    pub fn from_policy(
+        class: DeviceClass,
+        policy: &palisade_policy::model::Policy,
+    ) -> Result<Self, BudgetError> {
+        let perf_class = match class {
+            DeviceClass::Workstation => palisade_policy::model::PerfDeviceClass::Workstation,
+            DeviceClass::Server => palisade_policy::model::PerfDeviceClass::Server,
+            DeviceClass::MultiSession => palisade_policy::model::PerfDeviceClass::MultiSession,
+        };
+        let eff = policy.perf.effective(perf_class);
+        Self::for_class(class).with(|b| {
+            if let Some(v) = eff.cpu_avg_pct {
+                b.cpu_avg_bp = u32::from(v.as_bp());
+            }
+            if let Some(v) = eff.cpu_burst_pct {
+                b.cpu_burst_bp = u32::from(v.as_bp());
+            }
+            if let Some(v) = eff.memory_soft_mb {
+                b.memory_soft_mb = v;
+            }
+            if let Some(v) = eff.memory_hard_mb {
+                b.memory_hard_mb = v;
+            }
+            if let Some(v) = eff.io_read_mbps_background {
+                b.io_read_mbps_background = v;
+            }
+            if let Some(v) = eff.disk_space_min_free_mb {
+                b.disk_space_min_free_mb = v;
+            }
+            if let Some(v) = eff.on_battery {
+                b.on_battery = match v {
+                    palisade_policy::model::OnBattery::Pause => OnBattery::Pause,
+                    palisade_policy::model::OnBattery::Reduce => OnBattery::Reduce,
+                    palisade_policy::model::OnBattery::Normal => OnBattery::Normal,
+                };
+            }
+        })
+    }
 }
 
 /// A budget value out of range.

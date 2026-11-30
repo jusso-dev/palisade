@@ -301,6 +301,8 @@ impl PolicyBuilder {
                 settings: crate::model::PolicySettings::default(),
                 unknown: crate::model::UnknownPolicy::default(),
                 governance: crate::model::GovernanceSettings::default(),
+                perf: crate::model::PerfSettings::default(),
+                exclusions: crate::model::PerfExclusions::default(),
                 rule_sets: Vec::new(),
                 scope: None,
                 rule_set_scopes: Vec::new(),
