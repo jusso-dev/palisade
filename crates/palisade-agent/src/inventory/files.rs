@@ -15,6 +15,7 @@
 
 #![forbid(unsafe_code)]
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::comms::repo::OpenedFile;
@@ -22,7 +23,7 @@ use palisade_core::platform::{Clock as _, FileSystem as _, OpenFile as _};
 use palisade_fileid::identity::{IdentityContext, Tier, Tiers, identify};
 use palisade_proto::events::Sha256Hex;
 
-use super::entry::{EntryKey, InvEntry};
+use super::entry::{EntryKey, EntryState, InvEntry};
 use super::store::{InventoryStore, MemoryStore};
 use crate::comms::repo::{FileAccess, Located};
 use crate::platform::{StdFileSystem, SystemClock};
@@ -36,15 +37,26 @@ pub struct InventoryFiles {
     store: Arc<Mutex<MemoryStore>>,
     /// Where the next discovery page starts.
     cursor: Arc<Mutex<Option<EntryKey>>>,
+    /// Set once every volume's initial baseline scan has finished (#480).
+    ready: Arc<AtomicBool>,
 }
 
 impl InventoryFiles {
-    /// Access over `store`.
+    /// Access over `store` (already ready for tests and callers without a
+    /// live [`InventorySubsystem`](super::subsystem::InventorySubsystem)).
     #[must_use]
     pub fn new(store: Arc<Mutex<MemoryStore>>) -> Self {
+        Self::with_ready(store, Arc::new(AtomicBool::new(true)))
+    }
+
+    /// Access over `store` gated on `ready` for full-device inventory uploads
+    /// (#480).
+    #[must_use]
+    pub fn with_ready(store: Arc<Mutex<MemoryStore>>, ready: Arc<AtomicBool>) -> Self {
         Self {
             store,
             cursor: Arc::new(Mutex::new(None)),
+            ready,
         }
     }
 
@@ -190,37 +202,51 @@ impl FileAccess for InventoryFiles {
 }
 
 impl crate::comms::inventory::InventorySource for InventoryFiles {
-    fn snapshot(&self) -> Vec<crate::comms::inventory::SnapshotItem> {
+    fn ready(&self) -> bool {
+        self.ready.load(Ordering::Acquire)
+    }
+
+    fn snapshot(&self) -> Result<crate::comms::inventory::InventoryListing, String> {
         let store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
-        let mut out = Vec::new();
+        let mut listing = crate::comms::inventory::InventoryListing::default();
         let mut after = None;
-        while let Ok(page) = store.entries_after(after.as_ref(), PAGE) {
+        loop {
+            let page = store
+                .entries_after(after.as_ref(), PAGE)
+                .map_err(|e| format!("inventory store read failed: {e}"))?;
             let Some(last) = page.last().map(|e| e.key) else {
                 break;
             };
             for e in page {
-                let Some(id) = e.current_identity() else {
+                if e.state == EntryState::Deleted {
                     continue;
-                };
-                let Some(sha256) = id.sha256.as_deref().and_then(|s| s.parse().ok()) else {
-                    continue;
-                };
-                let authenticode_sha256 = id
-                    .authenticode_sha256
-                    .as_deref()
-                    .and_then(|s| s.parse().ok());
-                out.push(crate::comms::inventory::SnapshotItem {
-                    path: e.path.clone(),
-                    sha256,
-                    authenticode_sha256,
-                    size: id.size,
-                    fixed_volume: e.fixed_volume,
-                    user_writable: e.user_writable_location,
-                });
+                }
+                if let Some(id) = e.current_identity()
+                    && let Some(sha256) = id.sha256.as_deref().and_then(|s| s.parse().ok())
+                {
+                    let authenticode_sha256 = id
+                        .authenticode_sha256
+                        .as_deref()
+                        .and_then(|s| s.parse().ok());
+                    listing
+                        .identified
+                        .push(crate::comms::inventory::SnapshotItem {
+                            path: e.path.clone(),
+                            sha256,
+                            authenticode_sha256,
+                            size: id.size,
+                            fixed_volume: e.fixed_volume,
+                            user_writable: e.user_writable_location,
+                        });
+                } else {
+                    // Present on disk (or unreadable/stale), not confirmed deleted:
+                    // keep it out of removal tombstones until absence is confirmed.
+                    listing.present_unidentified.push(e.path.clone());
+                }
             }
             after = Some(last);
         }
-        out
+        Ok(listing)
     }
 }
 

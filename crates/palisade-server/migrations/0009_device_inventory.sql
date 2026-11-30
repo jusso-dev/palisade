@@ -40,7 +40,7 @@ CREATE TABLE palisade.device_inventory_file (
     tenant_id uuid NOT NULL,
     device_id uuid NOT NULL,
     generation bigint NOT NULL,
-    path_key text NOT NULL,
+    path_hash bytea NOT NULL,
     path text NOT NULL,
     sha256 bytea NOT NULL,
     authenticode_sha256 bytea,
@@ -49,14 +49,12 @@ CREATE TABLE palisade.device_inventory_file (
     user_writable boolean,
     observed_at timestamptz NOT NULL,
     removed_at timestamptz,
-    CONSTRAINT device_inventory_file_pkey PRIMARY KEY (tenant_id, device_id, generation, path_key),
+    CONSTRAINT device_inventory_file_pkey PRIMARY KEY (tenant_id, device_id, generation, path_hash),
     CONSTRAINT device_inventory_file_tenant_fkey FOREIGN KEY (tenant_id)
         REFERENCES palisade.tenant (id),
     CONSTRAINT device_inventory_file_generation CHECK (generation >= 1),
-    CONSTRAINT device_inventory_file_path_length CHECK (
-        char_length(path_key) BETWEEN 1 AND 32767
-        AND char_length(path) BETWEEN 1 AND 32767
-    ),
+    CONSTRAINT device_inventory_file_path_hash_length CHECK (octet_length(path_hash) = 32),
+    CONSTRAINT device_inventory_file_path_length CHECK (char_length(path) BETWEEN 1 AND 32767),
     CONSTRAINT device_inventory_file_sha256_length CHECK (octet_length(sha256) = 32),
     CONSTRAINT device_inventory_file_auth_length CHECK (
         authenticode_sha256 IS NULL OR octet_length(authenticode_sha256) = 32

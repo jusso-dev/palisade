@@ -175,13 +175,24 @@ impl DeviceInventoryStore for MemoryDeviceInventory {
                             resync_required: true,
                         });
                     }
-                    // Duplicate retry of already-committed active snapshot batch.
+                    // Duplicate retry of the already-committed final snapshot batch.
+                    // Any other snapshot batch for an already-committed generation
+                    // (for example, a restarted uploader reusing the same generation
+                    // for a new snapshot) triggers a resync at a higher generation.
                     if batch.generation == dev.active_generation && dev.complete {
+                        if final_batch && batch.seq == dev.active_seq {
+                            return Ok(InventoryReply {
+                                generation: dev.active_generation,
+                                acked_seq: dev.active_seq,
+                                complete: true,
+                                resync_required: false,
+                            });
+                        }
                         return Ok(InventoryReply {
                             generation: dev.active_generation,
                             acked_seq: dev.active_seq,
                             complete: true,
-                            resync_required: false,
+                            resync_required: true,
                         });
                     }
                     // Newer snapshot generation replaces any earlier incomplete staging.
@@ -372,7 +383,6 @@ struct StateRow {
 #[derive(sqlx::FromRow)]
 struct FileRow {
     path: String,
-    path_key: String,
     sha256: Vec<u8>,
     authenticode_sha256: Option<Vec<u8>>,
     size_bytes: Option<i64>,
@@ -391,6 +401,7 @@ async fn apply_entries_pg(
     for delta in batch.entries.as_slice() {
         let path = delta.path.as_str();
         let path_key = normalise_path(path);
+        let path_hash = palisade_proto::comms::inventory::path_key_hash(&path_key);
         match delta.op {
             DeltaOp::Present => {
                 let Some(sha256) = delta.sha256 else {
@@ -399,12 +410,12 @@ async fn apply_entries_pg(
                 let size_bytes = delta.size.map(|s| to_i64(s, "size_bytes")).transpose()?;
                 sqlx::query(
                     "INSERT INTO palisade.device_inventory_file
-                        (tenant_id, device_id, generation, path_key, path, sha256,
+                        (tenant_id, device_id, generation, path_hash, path, sha256,
                          authenticode_sha256, size_bytes, fixed_volume, user_writable,
                          observed_at, removed_at)
                      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10,
                          'epoch'::timestamptz + $11 * interval '1 microsecond', NULL)
-                     ON CONFLICT (tenant_id, device_id, generation, path_key)
+                     ON CONFLICT (tenant_id, device_id, generation, path_hash)
                      DO UPDATE SET
                          path = EXCLUDED.path,
                          sha256 = EXCLUDED.sha256,
@@ -418,7 +429,7 @@ async fn apply_entries_pg(
                 .bind(t)
                 .bind(d)
                 .bind(generation)
-                .bind(&path_key)
+                .bind(path_hash.as_slice())
                 .bind(path)
                 .bind(sha256.as_bytes().to_vec())
                 .bind(delta.authenticode_sha256.map(|h| h.as_bytes().to_vec()))
@@ -434,12 +445,12 @@ async fn apply_entries_pg(
                     "UPDATE palisade.device_inventory_file
                      SET removed_at = 'epoch'::timestamptz + $5 * interval '1 microsecond'
                      WHERE tenant_id = $1 AND device_id = $2
-                       AND generation = $3 AND path_key = $4",
+                       AND generation = $3 AND path_hash = $4",
                 )
                 .bind(t)
                 .bind(d)
                 .bind(generation)
-                .bind(&path_key)
+                .bind(path_hash.as_slice())
                 .bind(delta.observed_at.unix_micros())
                 .execute(&mut *conn)
                 .await?;
@@ -522,7 +533,7 @@ impl DeviceInventoryStore for PgDeviceInventory {
                             generation: active_gen,
                             acked_seq: active_seq,
                             complete: true,
-                            resync_required: false,
+                            resync_required: !(final_batch && batch.seq == active_seq),
                         }
                     } else if batch.generation < staging_gen {
                         InventoryReply {
@@ -681,13 +692,13 @@ impl DeviceInventoryStore for PgDeviceInventory {
                 return Ok(None);
             };
             let rows: Vec<FileRow> = sqlx::query_as(
-                "SELECT path, path_key, sha256, authenticode_sha256, size_bytes,
+                "SELECT path, sha256, authenticode_sha256, size_bytes,
                         fixed_volume, user_writable,
                         FLOOR(EXTRACT(EPOCH FROM observed_at) * 1000000)::bigint AS observed_at_micros
                  FROM palisade.device_inventory_file
                  WHERE tenant_id = $1 AND device_id = $2
                    AND generation = $3 AND removed_at IS NULL
-                 ORDER BY path_key ASC",
+                 ORDER BY path ASC",
             )
             .bind(t)
             .bind(d)
@@ -716,9 +727,10 @@ impl DeviceInventoryStore for PgDeviceInventory {
                 let size = r.size_bytes.map(|s| to_u64(s, "size_bytes")).transpose()?;
                 let observed_at = Timestamp::from_unix_micros(r.observed_at_micros)
                     .ok_or_else(|| DbError("stored observed_at is out of range".to_owned()))?;
+                let path_key = normalise_path(&r.path);
                 files.push(DeviceInventoryEntry {
                     path: r.path,
-                    path_key: r.path_key,
+                    path_key,
                     sha256: Sha256Hex::from_bytes(sha),
                     authenticode_sha256: auth,
                     size,
@@ -727,6 +739,7 @@ impl DeviceInventoryStore for PgDeviceInventory {
                     observed_at,
                 });
             }
+            files.sort_by(|a, b| a.path_key.cmp(&b.path_key));
             Ok(Some(DeviceInventorySnapshot {
                 generation: to_u64(state.active_generation, "active_generation")?,
                 acked_seq: to_u64(state.active_seq, "active_seq")?,

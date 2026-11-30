@@ -271,7 +271,11 @@ impl CommsSubsystem {
             repo.set_files(Box::new(files));
         }
         if let Some(source) = self.inventory.clone() {
-            ctx.inventory = Some(InventorySync::new(source));
+            // Seed a fresh monotonic generation from the current clock so a
+            // restarted agent never reuses a prior snapshot generation after
+            // losing in-memory upload state (#480).
+            let gen_seed = u64::try_from(self.now().unix_micros()).unwrap_or(1).max(1);
+            ctx.inventory = Some(InventorySync::new(source).with_initial_generation(gen_seed));
         }
         Ok(ctx)
     }

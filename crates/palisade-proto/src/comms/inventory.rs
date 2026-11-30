@@ -31,6 +31,13 @@ use crate::events::{BoundedVec, Sha256Hex, Text, Timestamp};
 
 /// Full per-device file inventory upload endpoint (POST, mTLS).
 pub const PATH_INVENTORY: &str = "/v1/inventory";
+/// Fixed-size 32-byte SHA-256 digest of a normalised inventory path key, used
+/// by database indexes so paths up to `MAX_PATH` never exceed B-tree key size
+/// limits (#480).
+#[must_use]
+pub fn path_key_hash(normalised_path_key: &str) -> [u8; 32] {
+    crate::pki::crypto::sha256(normalised_path_key.as_bytes())
+}
 /// Most entries in one [`InventoryBatch`].
 pub const MAX_INVENTORY_BATCH: usize = 1_000;
 /// Largest [`InventoryBatch`] request body accepted by the server, in bytes.
