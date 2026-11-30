@@ -31,9 +31,15 @@ use palisade_proto::events::{
 
 use super::aggregate::{AggregateSettings, Aggregator, Disposition, classify};
 use super::chain::Chainer;
+use super::filter::{EventFilter, RedactionProfile, RuleHitCounts, RuleHits};
 use super::segment::{Class, StoredRecord};
 use super::spool::{DropReason, Dropped, Recovery, Spool, SpoolStats};
 use super::throttle::{Admit, Throttle, ThrottleSettings, Transition};
+
+/// Maximum tolerated difference between local wall clock and server check-in
+/// time before marking `clock_synced = false` and raising `agent.clock_unsynced`
+/// (5 minutes, #62 / #220).
+pub const MAX_CLOCK_SKEW_MS: i64 = 5 * 60 * 1000;
 
 /// What the agent stamps on every event it produces.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -116,6 +122,20 @@ pub struct ClockState {
     pub skew_ms: Option<i64>,
 }
 
+impl ClockState {
+    /// Computes the clock state from local wall time vs server check-in time
+    /// (`skew_ms = local_ms - server_ms`), marking `synced = false` if
+    /// `|skew_ms| > MAX_CLOCK_SKEW_MS` (5 minutes; #62, #220).
+    #[must_use]
+    pub fn from_server_time(local: Timestamp, server: Timestamp) -> Self {
+        let skew_ms = (local.unix_micros().saturating_sub(server.unix_micros())) / 1000;
+        Self {
+            synced: skew_ms.abs() <= MAX_CLOCK_SKEW_MS,
+            skew_ms: Some(skew_ms),
+        }
+    }
+}
+
 /// Pipeline settings.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PipelineSettings {
@@ -136,6 +156,8 @@ pub struct PipelineStats {
     pub lost: u64,
     /// Events not reported because allowed mode is `off`.
     pub suppressed: u64,
+    /// Non-security events excluded by configured event/extension filters.
+    pub filtered: u64,
     /// Whether the throttle is above its high watermark.
     pub throttling: bool,
     /// Spool errors since start.
@@ -315,6 +337,9 @@ pub struct Pipeline {
     identity: Identity,
     ids: EventIds,
     clock: ClockState,
+    redaction: RedactionProfile,
+    filter: EventFilter,
+    rule_hits: RuleHitCounts,
     aggregator: Aggregator,
     throttle: Throttle,
     chainer: Chainer,
@@ -351,6 +376,9 @@ impl Pipeline {
                 synced: true,
                 skew_ms: None,
             },
+            redaction: RedactionProfile::default(),
+            filter: EventFilter::default(),
+            rule_hits: RuleHitCounts::default(),
             aggregator: Aggregator::new(settings.aggregate),
             throttle: Throttle::new(settings.throttle),
             chainer: Chainer::resume(spool.head()),
@@ -384,6 +412,61 @@ impl Pipeline {
     /// Sets the clock state stamped on later events.
     pub fn set_clock(&mut self, clock: ClockState) {
         self.clock = clock;
+    }
+
+    /// Updates clock state from an authenticated server check-in timestamp
+    /// (`#62`, `#220`). Emits `agent.clock_unsynced` if the skew exceeds
+    /// [`MAX_CLOCK_SKEW_MS`] (5 minutes) and the clock was previously synced.
+    /// Returns the updated [`ClockState`].
+    pub fn apply_server_time(
+        &mut self,
+        local_now: Timestamp,
+        server_time: Timestamp,
+        monotonic: u64,
+    ) -> ClockState {
+        let was_synced = self.clock.synced;
+        let next = ClockState::from_server_time(local_now, server_time);
+        self.clock = next;
+        if was_synced && !next.synced {
+            let skew_ms = next.skew_ms.unwrap_or(0);
+            let desc = format!(
+                "Local wall clock differs from server check-in time by {skew_ms} ms (threshold {} ms).",
+                MAX_CLOCK_SKEW_MS
+            );
+            if let Some(mut e) = self.agent_event(
+                EventType::AgentClockUnsynced,
+                local_now,
+                &desc,
+                AgentInfo::default(),
+            ) {
+                e.clock_skew_ms = Some(skew_ms);
+                let e = self.envelope(e, monotonic);
+                self.keep(e, local_now);
+            }
+        }
+        next
+    }
+
+    /// Installs the privacy/redaction profile applied before spooling (#63).
+    pub fn set_redaction(&mut self, redaction: RedactionProfile) {
+        self.redaction = redaction;
+    }
+
+    /// Installs event-type, file-extension, and per-rule `log_allowed` filters
+    /// (#63, #197).
+    pub fn set_filter(&mut self, filter: EventFilter) {
+        self.filter = filter;
+    }
+
+    /// Snapshot of accumulated per-rule hit counts (#63).
+    #[must_use]
+    pub const fn rule_hit_counts(&self) -> &RuleHitCounts {
+        &self.rule_hits
+    }
+
+    /// Drains and returns accumulated per-rule hit counts for check-in upload.
+    pub fn take_rule_hit_counts(&mut self) -> BTreeMap<palisade_proto::events::RuleId, RuleHits> {
+        self.rule_hits.take()
     }
 
     /// Sets the identity stamped on later events (enrolment, #62).
@@ -425,16 +508,27 @@ impl Pipeline {
     /// Takes one event from a producer, at monotonic time `monotonic`
     /// (microseconds since the agent started).
     pub fn submit(&mut self, event: Event, monotonic: u64) {
-        let event = self.envelope(event, monotonic);
+        let mut event = self.envelope(event, monotonic);
+        self.rule_hits.record(&event);
         let class = classify(&event);
         *self.stats.submitted.entry(class).or_default() += 1;
+        if self.filter.should_drop(&event, class) {
+            self.stats.filtered = self.stats.filtered.saturating_add(1);
+            return;
+        }
+        let allowed_override = self.filter.allowed_mode_override(&event);
+        self.redaction.apply(&mut event, self.identity.tenant);
         let ts = event.ts;
         if self.throttle.admit(class, ts.unix_micros()) == Admit::Drop {
             self.losses.add(class, LossReason::Throttled, 1, None);
             self.stats.lost = self.stats.lost.saturating_add(1);
             return;
         }
-        match self.aggregator.offer(event, self.throttle.is_throttling()) {
+        match self.aggregator.offer_with_override(
+            event,
+            self.throttle.is_throttling(),
+            allowed_override,
+        ) {
             Disposition::Forward(event) => self.keep(*event, ts),
             Disposition::Folded => {}
             Disposition::Suppressed => {

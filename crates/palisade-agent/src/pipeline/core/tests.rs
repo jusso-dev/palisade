@@ -318,3 +318,150 @@ fn event_ids_are_valid_and_distinct() {
     assert!(a.as_bytes()[..6] < b.as_bytes()[..6]);
     assert!(new_event(EventType::AgentStarted, Outcome::Info, "Bad", "x", at(0)).is_none());
 }
+
+#[test]
+fn redaction_strips_secrets_hashes_usernames_and_drops_selected_fields() {
+    use crate::pipeline::filter::DropField;
+    use palisade_proto::events::{LongText, Name, Process, User};
+    use std::collections::BTreeSet;
+
+    let storage = MemoryStorage::default();
+    let mut p = pipeline(&storage);
+    let mut drops = BTreeSet::new();
+    drops.insert(DropField::UserDomain);
+    drops.insert(DropField::HostName);
+    let profile =
+        RedactionProfile::new(&[r"corp-secret-\d+"], true, "salt-1".to_owned(), drops).unwrap();
+    p.set_redaction(profile);
+
+    let mut ev = exec(Outcome::Blocked, 0, r"C:\Apps\tool.exe");
+    ev.host.name = Some(Name::new("laptop-01").unwrap());
+    ev.process = Some(Process {
+        cmdline: Some(LongText::new("tool.exe password=supersecret corp-secret-999 --ok").unwrap()),
+        ..Process::default()
+    });
+    ev.user = Some(User {
+        name: Some(Name::new("Alice").unwrap()),
+        domain: Some(Name::new("CORP").unwrap()),
+        ..User::default()
+    });
+    p.submit(ev, 1);
+
+    let events = spooled(&mut p);
+    assert_eq!(events.len(), 1);
+    let out = &events[0];
+    let cmd = out
+        .process
+        .as_ref()
+        .and_then(|pr| pr.cmdline.as_ref())
+        .map(palisade_proto::events::Text::as_str)
+        .unwrap();
+    assert!(!cmd.contains("supersecret"), "default secret leaked: {cmd}");
+    assert!(
+        !cmd.contains("corp-secret-999"),
+        "policy secret leaked: {cmd}"
+    );
+    assert!(cmd.contains("--ok"));
+
+    let user = out.user.as_ref().unwrap();
+    let hashed = user.name.as_ref().unwrap().as_str();
+    assert!(hashed.starts_with("sha256:"));
+    assert_ne!(hashed, "Alice");
+    assert!(user.domain.is_none());
+    assert!(out.host.name.is_none());
+}
+
+#[test]
+fn event_filter_per_rule_log_allowed_and_rule_hit_counts() {
+    use palisade_proto::events::{PolicyId, PolicyRef, RuleId, Sha256Hex};
+
+    let storage = MemoryStorage::default();
+    let mut settings = PipelineSettings::default();
+    settings.aggregate.allowed = AllowedMode::Summary;
+    let mut p = pipeline_with(&storage, settings, SpoolLimits::default());
+
+    let rule_complete = RuleId(crate::pipeline::fixed_uuid(10));
+    let rule_ignore = RuleId(crate::pipeline::fixed_uuid(11));
+
+    let mut filter = EventFilter::default();
+    filter.exclude_extension(".tmp");
+    filter
+        .per_rule_log_allowed
+        .insert(rule_complete, AllowedMode::Complete);
+    filter.ignore_filters_rules.insert(rule_ignore);
+    filter
+        .per_rule_log_allowed
+        .insert(rule_ignore, AllowedMode::Complete);
+    p.set_filter(filter);
+
+    let with_rule = |mut ev: Event, rule: RuleId| {
+        ev.policy = Some(PolicyRef {
+            id: Some(PolicyId(crate::pipeline::fixed_uuid(1))),
+            version: Some(1),
+            hash: Some(Sha256Hex::from_bytes([1u8; 32])),
+            rule_id: Some(rule),
+            ..PolicyRef::default()
+        });
+        ev
+    };
+
+    // 1. Allowed `.tmp` file is filtered out (counted in `filtered` and `rule_hits`).
+    let tmp_allowed = with_rule(
+        exec(Outcome::Allowed, 0, r"C:\Temp\scratch.tmp"),
+        rule_complete,
+    );
+    p.submit(tmp_allowed, 1);
+    assert_eq!(p.stats().filtered, 1);
+    assert!(spooled(&mut p).is_empty());
+
+    // 2. Blocked `.tmp` file is NEVER filtered out (hard security invariant).
+    let tmp_blocked = with_rule(
+        exec(Outcome::Blocked, 1, r"C:\Temp\evil.tmp"),
+        rule_complete,
+    );
+    p.submit(tmp_blocked, 2);
+
+    // 3. Allowed `.tmp` matching an `ignore_filters` rule with `Complete`
+    // override bypasses extension filter AND global `Summary` mode.
+    let kept = with_rule(
+        exec(Outcome::Allowed, 2, r"C:\Temp\critical.tmp"),
+        rule_ignore,
+    );
+    p.submit(kept, 3);
+
+    let events = spooled(&mut p);
+    assert_eq!(events.len(), 2);
+
+    // Rule hit counts recorded every decision accurately (including filtered ones).
+    let hits = p.take_rule_hit_counts();
+    assert_eq!(hits[&rule_complete].allowed, 1);
+    assert_eq!(hits[&rule_complete].blocked, 1);
+    assert_eq!(hits[&rule_ignore].allowed, 1);
+    assert!(p.rule_hit_counts().counts().is_empty());
+}
+
+#[test]
+fn server_time_skew_over_five_minutes_emits_clock_unsynced() {
+    let storage = MemoryStorage::default();
+    let mut p = pipeline(&storage);
+
+    // Within 5 minutes stays synced and emits no alert.
+    let state = p.apply_server_time(at(100), at(100 + 60), 10);
+    assert!(state.synced);
+    assert_eq!(state.skew_ms, Some(-60_000));
+    assert!(spooled(&mut p).is_empty());
+
+    // 10 minutes skew flips synced -> false and emits `agent.clock_unsynced`.
+    let state = p.apply_server_time(at(700), at(100), 20);
+    assert!(!state.synced);
+    assert_eq!(state.skew_ms, Some(600_000));
+
+    // Subsequent events carry `clock_synced = false` and `clock_skew_ms = Some(600_000)`.
+    p.submit(exec(Outcome::Blocked, 701, r"C:\Apps\a.exe"), 30);
+
+    let events = spooled(&mut p);
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0].event_type, EventType::AgentClockUnsynced);
+    assert!(!events[1].clock_synced);
+    assert_eq!(events[1].clock_skew_ms, Some(600_000));
+}
