@@ -46,14 +46,82 @@ pub mod ranges {
     pub const CONDITION_BUDGET_MAX: u16 = 10_000;
     /// The default per-rule budget, in milliseconds.
     pub const CONDITION_BUDGET_DEFAULT: u16 = 50;
+    /// Most extra administrator SIDs in `admin_sids` (#328).
+    pub const ADMIN_SIDS_MAX: usize = 64;
 }
 
 use ranges::{
-    ADVANCED_KEYS_MAX, ANCESTOR_DEPTH_MAX, ANCESTOR_DEPTH_MIN, CONDITION_BUDGET_DEFAULT,
-    CONDITION_BUDGET_MAX, CONDITION_BUDGET_MIN, CRITERIA_PER_RULE_MAX, DECISION_CACHE_TTL_MAX,
-    GROUP_CACHE_MAX_AGE_MAX, GROUP_CACHE_MAX_AGE_MIN, OVERRIDE_MINUTES_MAX, OVERRIDE_SLOTS_MAX,
-    POLL_INTERVAL_MAX, POLL_INTERVAL_MIN, TREE_DEPTH_MAX, VALUES_PER_CRITERION_MAX,
+    ADMIN_SIDS_MAX, ADVANCED_KEYS_MAX, ANCESTOR_DEPTH_MAX, ANCESTOR_DEPTH_MIN,
+    CONDITION_BUDGET_DEFAULT, CONDITION_BUDGET_MAX, CONDITION_BUDGET_MIN, CRITERIA_PER_RULE_MAX,
+    DECISION_CACHE_TTL_MAX, GROUP_CACHE_MAX_AGE_MAX, GROUP_CACHE_MAX_AGE_MIN, OVERRIDE_MINUTES_MAX,
+    OVERRIDE_SLOTS_MAX, POLL_INTERVAL_MAX, POLL_INTERVAL_MIN, TREE_DEPTH_MAX,
+    VALUES_PER_CRITERION_MAX,
 };
+
+/// A family of cased policy fields for [`PolicySettings::case_sensitivity_defaults`] (#328).
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum CaseSensitivityFamily {
+    /// Path fields (`path.*`, including file names, extensions and shares).
+    Path,
+    /// Signer text fields (`signer.publisher`, `signer.issuer`, `signer.pca`).
+    Signer,
+    /// File metadata text fields (`meta.*`).
+    Meta,
+    /// MSI text fields (`msi.product_name`, `msi.manufacturer`).
+    Msi,
+    /// User name fields (`user.name`).
+    User,
+    /// Device text and tag fields (`device.*`).
+    Device,
+    /// Session text fields (`session.client_hostname`).
+    Session,
+    /// Network name fields (`net.dns_suffix`, `net.location`).
+    Net,
+    /// Process command-line and argument fields (`process.command_line`, `process.argv`).
+    Process,
+    /// Environment variable value probes (`env.var`).
+    Env,
+    /// Registry value probes (`reg.value`).
+    Reg,
+}
+
+impl CaseSensitivityFamily {
+    /// Every family, in declaration order.
+    pub const ALL: [Self; 11] = [
+        Self::Path,
+        Self::Signer,
+        Self::Meta,
+        Self::Msi,
+        Self::User,
+        Self::Device,
+        Self::Session,
+        Self::Net,
+        Self::Process,
+        Self::Env,
+        Self::Reg,
+    ];
+
+    /// The `snake_case` name used in policy documents and bundles.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Path => "path",
+            Self::Signer => "signer",
+            Self::Meta => "meta",
+            Self::Msi => "msi",
+            Self::User => "user",
+            Self::Device => "device",
+            Self::Session => "session",
+            Self::Net => "net",
+            Self::Process => "process",
+            Self::Env => "env",
+            Self::Reg => "reg",
+        }
+    }
+}
 
 /// Settings that apply to the whole policy. Every field is optional in a
 /// document and has the default shown in the schema.
@@ -118,6 +186,21 @@ pub struct PolicySettings {
     #[schemars(range(min = CONDITION_BUDGET_MIN, max = CONDITION_BUDGET_MAX))]
     #[serde(skip_serializing_if = "is_condition_budget_default")]
     pub condition_budget_ms: u16,
+    /// Default case sensitivity per field family (#328). A rule criterion's
+    /// own `case_sensitive` overrides its family default. A path in a
+    /// case-sensitive directory always forces exact matching regardless of
+    /// either setting.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(deserialize_with = "unique_keys")]
+    #[schemars(transform = case_sensitivity_family_keys)]
+    pub case_sensitivity_defaults: BTreeMap<CaseSensitivityFamily, bool>,
+    /// Additional Windows SIDs treated as administrators by path-ACL checks
+    /// on top of the built-in OS administrator set (SYSTEM, Administrators,
+    /// TrustedInstaller, etc.) (#328). Additive only: the built-in set
+    /// always applies. At most 64 SIDs; malformed SIDs fail validation.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[schemars(length(max = ADMIN_SIDS_MAX))]
+    pub admin_sids: Vec<String>,
     /// Engineering settings, checked against a registry of known keys. The
     /// registry is empty in this version, so any key is rejected unless
     /// `allow_unknown_advanced` is set. Keys are added only with the feature
@@ -197,6 +280,17 @@ fn script_kind_keys(schema: &mut schemars::Schema) {
     );
 }
 
+fn case_sensitivity_family_keys(schema: &mut schemars::Schema) {
+    let names: Vec<&str> = CaseSensitivityFamily::ALL
+        .iter()
+        .map(|k| k.as_str())
+        .collect();
+    schema.insert(
+        "propertyNames".to_owned(),
+        serde_json::json!({ "enum": names }),
+    );
+}
+
 fn advanced_keys(schema: &mut schemars::Schema) {
     schema.insert("maxProperties".to_owned(), ADVANCED_KEYS_MAX.into());
     schema.insert(
@@ -223,6 +317,8 @@ impl Default for PolicySettings {
             max_tree_depth: TREE_DEPTH_MAX,
             max_values_per_criterion: VALUES_PER_CRITERION_MAX,
             condition_budget_ms: CONDITION_BUDGET_DEFAULT,
+            case_sensitivity_defaults: BTreeMap::new(),
+            admin_sids: Vec::new(),
             advanced: BTreeMap::new(),
             allow_unknown_advanced: false,
         }

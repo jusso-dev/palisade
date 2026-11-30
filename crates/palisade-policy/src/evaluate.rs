@@ -241,6 +241,7 @@ impl Tree<'_> {
     fn compile<'p>(
         rule: &'p Rule,
         sets: &dyn ScopeLibrary,
+        case_defaults: &std::collections::BTreeMap<crate::model::CaseSensitivityFamily, bool>,
     ) -> Result<Tree<'p>, Vec<crate::condition::TreeError>> {
         use crate::model::{FieldClass, Match, Operator};
         if let Match::Criterion(c) = &rule.match_ {
@@ -268,7 +269,7 @@ impl Tree<'_> {
                 }
             }
         }
-        CompiledMatch::compile_with(&rule.match_, sets).map(Tree::Compiled)
+        CompiledMatch::compile_with_defaults(&rule.match_, sets, case_defaults).map(Tree::Compiled)
     }
 
     /// The tree's result. `mandatory` is whether the rule is a mandatory
@@ -564,10 +565,12 @@ impl<'p> Evaluator<'p> {
                         None => continue,
                     },
                 };
-                let tree = Tree::compile(rule, library).map_err(|errors| BuildError {
-                    rule_id: rule.id,
-                    errors,
-                })?;
+                let case_defaults = &policy.settings.case_sensitivity_defaults;
+                let tree =
+                    Tree::compile(rule, library, case_defaults).map_err(|errors| BuildError {
+                        rule_id: rule.id,
+                        errors,
+                    })?;
                 let (unknown_as, unparseable) = match &rule.action {
                     Action::Deny(o) => (
                         o.unknown_as,
@@ -609,9 +612,11 @@ impl<'p> Evaluator<'p> {
                     twins.push(Compiled {
                         set,
                         rule,
-                        tree: Tree::compile(rule, library).map_err(|errors| BuildError {
-                            rule_id: rule.id,
-                            errors,
+                        tree: Tree::compile(rule, library, case_defaults).map_err(|errors| {
+                            BuildError {
+                                rule_id: rule.id,
+                                errors,
+                            }
                         })?,
                         // An attribute rule's twin stays post-allow: it
                         // annotates only an object stage 4 allowed (#329).

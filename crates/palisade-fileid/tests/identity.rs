@@ -743,6 +743,7 @@ fn a_context_built_field_by_field_compiles_with_any_features() {
         hash_options: HashOptions::default(),
         max_in_memory: MAX_IN_MEMORY,
         content_rules: None,
+        admin_sids: None,
     };
     let id = identify_bytes(&tool_image((1, 0, 0, 0)), Some("a.exe"), Tiers::ALL, &c);
     assert!(matches!(id.content_tags, Field::Unavailable(_)));

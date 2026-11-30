@@ -574,23 +574,19 @@ fn path_facts_map_from_the_context_tier() {
     assert_eq!(p.drive_type, None);
 
     // A claimed path, a path with no final form, or one with no rule key
-    // because a component is in a case-sensitive directory, is no path.
+    // and neither unknown-fold nor case-sensitive directories, is no path.
     for change in [
         (|p: &mut PathInfo| p.claimed = true) as fn(&mut PathInfo),
         |p| p.final_path = None,
         |p| p.rule_key = None,
         |p| {
             p.rule_key = None;
-            p.final_case_sensitive = vec![1];
+            p.final_fold_unknown = true;
+            p.claimed = true;
         },
         |p| {
             p.rule_key = None;
             p.final_case_sensitive = vec![1];
-            p.final_fold_unknown = true;
-        },
-        |p| {
-            p.rule_key = None;
-            p.final_fold_unknown = true;
             p.claimed = true;
         },
     ] {
@@ -600,6 +596,18 @@ fn path_facts_map_from_the_context_tier() {
         }
         assert!(bridge(&id).facts.path.is_none());
     }
+    // A file in a case-sensitive directory (#328, #360) has no rule key,
+    // is kept with `case_sensitive_dir` set, is not `keys_reliable`, and
+    // forces exact case matching even when the rule is case-insensitive.
+    let mut cs_id = with_fs(base.clone(), "os_volume", false);
+    if let Field::Computed(p) = &mut cs_id.fs.path {
+        p.rule_key = None;
+        p.final_case_sensitive = vec![1];
+    }
+    let cs_path = bridge(&cs_id).facts.path.unwrap();
+    assert!(cs_path.case_sensitive_dir);
+    assert!(!cs_path.keys_reliable());
+    assert_eq!(cs_path.path.as_str(), r"C:\Tools\signed.exe");
     // On a volume whose case folding is not known (#399), fileid gives no
     // rule key; the path is kept, marked, so policy can still apply a deny
     // that matches by key and never lets a path allow match.
@@ -1123,4 +1131,71 @@ fn removing_any_one_fact_never_relaxes_a_decision() {
             }
         }
     }
+}
+
+#[test]
+fn admin_sids_from_policy_is_additive_and_fails_closed() {
+    use palisade_agent::facts::admin_sids_from_policy;
+    use palisade_fileid::fsctx::Sid;
+    use palisade_policy::model::PolicySettings;
+
+    let custom = "S-1-5-21-3623811015-3361044348-30300820-1013";
+    let settings = PolicySettings {
+        admin_sids: vec![custom.to_owned()],
+        ..PolicySettings::default()
+    };
+    let admins = admin_sids_from_policy(&settings).unwrap();
+    // Built-in SIDs (SYSTEM, Administrators, TrustedInstaller) always apply.
+    for builtin in [
+        "S-1-5-18",
+        "S-1-5-32-544",
+        "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464",
+    ] {
+        let sid: Sid = builtin.parse().unwrap();
+        assert!(admins.contains(&sid), "missing built-in {builtin}");
+    }
+    // Custom SID added.
+    let parsed: Sid = custom.parse().unwrap();
+    assert!(admins.contains(&parsed));
+
+    // Malformed SID fails closed.
+    let bad = PolicySettings {
+        admin_sids: vec!["not-a-sid".to_owned()],
+        ..PolicySettings::default()
+    };
+    assert!(admin_sids_from_policy(&bad).is_err());
+}
+
+#[test]
+fn case_sensitive_dir_forces_exact_match_through_facts_bridge() {
+    let mut id = with_fs(
+        signed_record("authenticode/rsa2048-sha256.p7", true, None),
+        "os_volume",
+        false,
+    );
+    if let Field::Computed(p) = &mut id.fs.path {
+        p.rule_key = None;
+        p.final_case_sensitive = vec![1];
+    }
+    let bridged = bridge(&id);
+    assert!(bridged.facts.path.as_ref().unwrap().case_sensitive_dir);
+
+    let make_policy = |path_val: &str| {
+        let mut c = criterion(P::PathFull, Operator::Equals, &[path_val]);
+        if let palisade_policy::model::Match::Criterion(crit) = &mut c {
+            crit.case_sensitive = Some(false);
+        }
+        PolicyBuilder::new()
+            .rule_set(RuleSetBuilder::allowlist(1).rule(RuleBuilder::allow(1, c)))
+            .validate()
+    };
+
+    assert_eq!(
+        decide(&bridged.facts, &make_policy(r"C:\Tools\SIGNED.EXE")),
+        Outcome::Blocked
+    );
+    assert_eq!(
+        decide(&bridged.facts, &make_policy(r"C:\Tools\signed.exe")),
+        Outcome::Allowed
+    );
 }

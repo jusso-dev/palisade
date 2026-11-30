@@ -567,6 +567,7 @@ pub fn object_key(
                 p.path.as_str(),
                 p.short_name_unresolved,
                 p.fold_unknown,
+                p.case_sensitive_dir,
                 p.user_writable,
             )
                 .hash(&mut h);

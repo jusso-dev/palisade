@@ -400,6 +400,7 @@ impl Trust {
             hash_options: HashOptions::default(),
             max_in_memory: identity::MAX_IN_MEMORY,
             content_rules: Some(builtin_rules()),
+            admin_sids: None,
         }
     }
 }

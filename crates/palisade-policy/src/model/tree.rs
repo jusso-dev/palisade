@@ -1104,6 +1104,51 @@ impl Field {
         self.strength().is_none()
     }
 
+    /// The field family used to look up [`super::PolicySettings::case_sensitivity_defaults`]
+    /// (#328), or `None` when the field has no case (`!self.class().has_case()`).
+    #[must_use]
+    pub const fn case_family(self) -> Option<super::CaseSensitivityFamily> {
+        use super::CaseSensitivityFamily as F;
+        match self {
+            Self::PathFull
+            | Self::PathDirectory
+            | Self::PathFileName
+            | Self::PathExtension
+            | Self::PathDriveType
+            | Self::PathBus
+            | Self::PathShare => Some(F::Path),
+            Self::SignerPublisher | Self::SignerIssuer | Self::SignerPca => Some(F::Signer),
+            Self::MetaOriginalFilename
+            | Self::MetaInternalName
+            | Self::MetaFileDescription
+            | Self::MetaProductName
+            | Self::MetaCompanyName
+            | Self::MetaLegalCopyright
+            | Self::MetaLanguage
+            | Self::MetaFileNameFallback
+            | Self::MetaPeMachine
+            | Self::MetaPeSubsystem
+            | Self::MetaDetectedType
+            | Self::MetaExtensionType => Some(F::Meta),
+            Self::MsiProductName | Self::MsiManufacturer => Some(F::Msi),
+            Self::UserName => Some(F::User),
+            Self::DeviceHostname
+            | Self::DeviceFqdn
+            | Self::DeviceDomain
+            | Self::DeviceNetbios
+            | Self::DeviceAdSite
+            | Self::DeviceTags
+            | Self::DeviceOsEdition
+            | Self::DeviceArch => Some(F::Device),
+            Self::SessionClientHostname => Some(F::Session),
+            Self::NetDnsSuffix | Self::NetLocation => Some(F::Net),
+            Self::ProcessCommandLine | Self::ProcessArgv => Some(F::Process),
+            Self::EnvVar => Some(F::Env),
+            Self::RegValue => Some(F::Reg),
+            _ => None,
+        }
+    }
+
     /// The type of this field's value.
     #[must_use]
     pub const fn class(self) -> FieldClass {

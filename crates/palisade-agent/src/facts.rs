@@ -36,7 +36,10 @@
 //!   to it, so nothing it names is known.
 //! - **Paths.** The path is the opened file's final path, never the name as
 //!   written (which a link may point elsewhere), and never a claimed name
-//!   hint. A path in a case-sensitive directory is absent. One on a volume
+//!   hint. A path with a component in a case-sensitive directory is kept with
+//!   [`PathFact::case_sensitive_dir`] set (#328, #360), so path criteria
+//!   always force exact case matching regardless of policy or rule defaults.
+//!   One on a volume
 //!   whose case folding is not known to be the standard table is kept with
 //!   [`PathFact::fold_unknown`] set (#399), so a path test on it is unknown
 //!   whenever its result would relax a rule. Its volume is `fixed` only for fileid's `os_volume` and
@@ -77,6 +80,7 @@
 use palisade_core::VerificationError;
 use palisade_core::path::VolumeMap;
 use palisade_fileid::authenticode::{DigestAlgorithm as FileidDigest, KeyAlgorithm};
+use palisade_fileid::fsctx::{AdminSids, Sid};
 use palisade_fileid::identity::{
     CatalogMatchSummary, CatalogState, CertBrief, Field, FileIdentity, SignatureSummary,
 };
@@ -88,6 +92,33 @@ use palisade_policy::facts::{
 };
 use palisade_policy::model::Field as PolicyField;
 use palisade_policy::unknown::VolumeKind;
+
+/// Builds the [`AdminSids`] passed to `palisade-fileid`'s path-ACL check from
+/// a policy's `settings.admin_sids` (#328).
+///
+/// The built-in administrator set (`SYSTEM`, `Administrators`,
+/// `TrustedInstaller`, etc.) always applies; policy entries are strictly
+/// additive. Returns an error if any configured SID is malformed so callers
+/// fail closed rather than silently skipping invalid entries.
+///
+/// # Errors
+///
+/// Returns a description naming the malformed SID if any entry in
+/// `settings.admin_sids` is not a valid Windows SID.
+pub fn admin_sids_from_policy(
+    settings: &palisade_policy::model::PolicySettings,
+) -> Result<AdminSids, String> {
+    let mut extra = Vec::with_capacity(settings.admin_sids.len());
+    for raw in &settings.admin_sids {
+        let canonical = palisade_policy::context::normalize_sid(raw)
+            .ok_or_else(|| format!("malformed admin SID in policy: `{raw}`"))?;
+        let sid: Sid = canonical
+            .parse()
+            .map_err(|e| format!("invalid admin SID `{raw}`: {e}"))?;
+        extra.push(sid);
+    }
+    Ok(AdminSids::with_extra(extra))
+}
 
 /// The facts of one file, and which fact classes they cover.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -517,16 +548,15 @@ fn path(id: &FileIdentity, volumes: &VolumeMap, out: &mut Bridged) {
         out.computed |= FactSet::PATH_ACL;
     }
     // The opened file's final path, never a claimed name. A component in a
-    // case-sensitive directory leaves no rule key: names that differ only
-    // in case may be different files, which policy's case-insensitive
-    // comparison cannot tell apart, so no path. On a volume whose case
-    // folding is not known to be the standard table (every network share
-    // among them) fileid gives no rule key either; the path is kept,
-    // marked, and policy reads a path test there as unknown whenever its
-    // result would relax a rule (#399).
+    // case-sensitive directory leaves no rule key, so it is kept with
+    // `case_sensitive_dir` set (#328, #360) and policy forces exact case
+    // matching regardless of defaults. On a volume whose case folding is not
+    // known to be the standard table (every network share among them) fileid
+    // gives no rule key either; the path is kept, marked, and policy reads a
+    // path test there as unknown whenever its result would relax a rule (#399).
     let Some(info) = id.fs.path.computed().filter(|p| {
         !p.claimed
-            && (p.rule_key.is_some() || (p.final_fold_unknown && p.final_case_sensitive.is_empty()))
+            && (p.rule_key.is_some() || p.final_fold_unknown || !p.final_case_sensitive.is_empty())
     }) else {
         return;
     };
@@ -536,6 +566,7 @@ fn path(id: &FileIdentity, volumes: &VolumeMap, out: &mut Bridged) {
     // The OS expands every short name in a final path.
     let mut fact = PathFact::new(final_path, volumes);
     fact.fold_unknown = info.final_fold_unknown;
+    fact.case_sensitive_dir = !info.final_case_sensitive.is_empty();
     // A stream whose final path lost its stream would read as its host.
     if id.name.stream.is_some() && fact.path.stream().is_none() {
         return;

@@ -178,6 +178,19 @@ impl CompiledMatch {
     /// Returns every problem: the limits first, and if the tree is within
     /// them, each empty group and each criterion that does not compile.
     pub fn compile(tree: &Match) -> Result<Self, Vec<TreeError>> {
+        Self::compile_with_case_defaults(tree, &std::collections::BTreeMap::new())
+    }
+
+    /// Compiles a tree using `defaults` for any criterion whose own
+    /// `case_sensitive` is unset (#328).
+    ///
+    /// # Errors
+    ///
+    /// As [`compile`](Self::compile).
+    pub fn compile_with_case_defaults(
+        tree: &Match,
+        defaults: &std::collections::BTreeMap<crate::model::CaseSensitivityFamily, bool>,
+    ) -> Result<Self, Vec<TreeError>> {
         let mut errors = Vec::new();
         if tree.depth() > MAX_TREE_DEPTH {
             errors.push(TreeError::TooDeep);
@@ -194,7 +207,7 @@ impl CompiledMatch {
             leaves: Vec::new(),
         };
         // The depth was checked, so this recursion is bounded.
-        out.add(tree, String::new(), &mut errors);
+        out.add(tree, String::new(), defaults, &mut errors);
         if errors.is_empty() {
             Ok(out)
         } else {
@@ -203,7 +216,13 @@ impl CompiledMatch {
     }
 
     /// Adds `node` and everything below it, and returns its index.
-    fn add(&mut self, node: &Match, pointer: String, errors: &mut Vec<TreeError>) -> u32 {
+    fn add(
+        &mut self,
+        node: &Match,
+        pointer: String,
+        defaults: &std::collections::BTreeMap<crate::model::CaseSensitivityFamily, bool>,
+        errors: &mut Vec<TreeError>,
+    ) -> u32 {
         let entry = match node {
             Match::All(items) | Match::Any(items) => {
                 let key = if matches!(node, Match::All(_)) {
@@ -223,7 +242,9 @@ impl CompiledMatch {
                 let ids: Vec<u32> = items
                     .iter()
                     .enumerate()
-                    .map(|(i, child)| self.add(child, format!("{pointer}/{key}/{i}"), errors))
+                    .map(|(i, child)| {
+                        self.add(child, format!("{pointer}/{key}/{i}"), defaults, errors)
+                    })
                     .collect();
                 let start = index(self.children.len());
                 let len = index(ids.len());
@@ -234,14 +255,16 @@ impl CompiledMatch {
                     Node::Any { start, len }
                 }
             }
-            Match::Not(child) => Node::Not(self.add(child, format!("{pointer}/not"), errors)),
+            Match::Not(child) => {
+                Node::Not(self.add(child, format!("{pointer}/not"), defaults, errors))
+            }
             Match::Ref(_) => {
                 errors.push(TreeError::UnresolvedRef {
                     pointer: format!("{pointer}/ref"),
                 });
                 Node::Leaf(u32::MAX)
             }
-            Match::Criterion(c) => match CompiledCriterion::compile(c) {
+            Match::Criterion(c) => match CompiledCriterion::compile_with_defaults(c, defaults) {
                 Ok(compiled) => {
                     self.leaves.push(compiled);
                     Node::Leaf(index(self.leaves.len() - 1))
@@ -274,7 +297,20 @@ impl CompiledMatch {
         tree: &Match,
         sets: &dyn crate::scope::ScopeLibrary,
     ) -> Result<Self, Vec<TreeError>> {
-        let mut out = Self::compile(tree)?;
+        Self::compile_with_defaults(tree, sets, &std::collections::BTreeMap::new())
+    }
+
+    /// Compiles `tree` with `defaults` and binds its library hash sets (#368, #328).
+    ///
+    /// # Errors
+    ///
+    /// As [`compile`](Self::compile).
+    pub fn compile_with_defaults(
+        tree: &Match,
+        sets: &dyn crate::scope::ScopeLibrary,
+        defaults: &std::collections::BTreeMap<crate::model::CaseSensitivityFamily, bool>,
+    ) -> Result<Self, Vec<TreeError>> {
+        let mut out = Self::compile_with_case_defaults(tree, defaults)?;
         out.bind_sets(sets);
         Ok(out)
     }

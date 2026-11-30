@@ -82,6 +82,9 @@ pub struct IdentityContext<'a> {
     /// context built field by field compiles however a dependency graph
     /// unifies them; without `content-rules` it can only be `None`.
     pub content_rules: Option<&'a ContentRules>,
+    /// Administrator SIDs treated as non-user principals by path-ACL
+    /// writability checks (#328). `None` uses [`crate::fsctx::AdminSids::default`].
+    pub admin_sids: Option<&'a crate::fsctx::AdminSids>,
 }
 
 /// The compiled content tagging rules (#44).
@@ -119,6 +122,7 @@ impl IdentityContext<'_> {
             hash_options: HashOptions::default(),
             max_in_memory: MAX_IN_MEMORY,
             content_rules: builtin_content_rules(),
+            admin_sids: None,
         }
     }
 }
@@ -1132,7 +1136,7 @@ fn context_tier(
     }
     // The Palisade provenance tag has no reader yet (#54).
     id.fs.provenance = Field::pending(&[54]);
-    read_fs_details(id, file);
+    read_fs_details(id, file, ctx);
     // The stream is read for the opened file itself: by the handle's final
     // path, and kept only if that path still names the same file, so the
     // record never pairs this file's content with another file's mark.
@@ -1204,7 +1208,7 @@ fn read_motw(_file: &std::fs::File) -> Field<Option<MotwSummary>> {
 /// of the path the handle's own final path names, so nothing describes
 /// another file. A read that fails leaves its field unavailable.
 #[cfg(all(windows, feature = "os-trust"))]
-fn read_fs_details(id: &mut FileIdentity, file: &std::fs::File) {
+fn read_fs_details(id: &mut FileIdentity, file: &std::fs::File, ctx: &IdentityContext<'_>) {
     use crate::fsctx::writable::{AssessOptions, WritabilityCache};
     use crate::win::{access, links, security::NameCache, volume};
     let unavailable = |e: &io::Error| e.to_string();
@@ -1255,9 +1259,13 @@ fn read_fs_details(id: &mut FileIdentity, file: &std::fs::File) {
     // The access check reads the target's descriptor through the open
     // handle, and its folders from the handle's own final path, so the
     // verdict is about this file even if its path is swapped meanwhile.
+    let eval_options = crate::fsctx::EvaluationOptions {
+        admins: ctx.admin_sids.cloned().unwrap_or_default(),
+        ..crate::fsctx::EvaluationOptions::default()
+    };
     id.fs.user_writable = match access::assess_open_file(
         file,
-        &crate::fsctx::EvaluationOptions::default(),
+        &eval_options,
         AssessOptions::default(),
         &mut WritabilityCache::default(),
     ) {
@@ -1334,7 +1342,7 @@ fn unavailable_reason<T>(f: &Field<T>) -> Option<String> {
 }
 
 #[cfg(not(all(windows, feature = "os-trust")))]
-fn read_fs_details(id: &mut FileIdentity, _file: &std::fs::File) {
+fn read_fs_details(id: &mut FileIdentity, _file: &std::fs::File, _ctx: &IdentityContext<'_>) {
     let why = if cfg!(windows) {
         "built without the os-trust feature"
     } else {
