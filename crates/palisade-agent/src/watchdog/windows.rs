@@ -167,7 +167,9 @@ impl StopAuthorizer {
         if self.ignored_initial_nonce == Some(open.token.nonce) {
             return;
         }
-        let ops = Operations::from_bits(open.ops);
+        let Some(ops) = Operations::from_bits(open.ops) else {
+            return;
+        };
         if !ops.contains(Operation::Stop) && !ops.contains(Operation::Uninstall) {
             return;
         }
