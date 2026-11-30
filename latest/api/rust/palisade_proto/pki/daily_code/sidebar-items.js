@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["DAILY_CODE_DIGITS","DAILY_CODE_DOMAIN","DEVICE_SECRET_LEN","MAX_INPUT_LEN","MAX_TOLERANCE_DAYS"],"enum":["DailyCodeError"],"struct":["DailyCode","DeviceSecret","UtcDay"]};

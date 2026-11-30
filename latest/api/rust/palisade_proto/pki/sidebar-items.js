@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"enum":["Domain"],"mod":["issue","key","leaf_key","lifecycle","sealed_key","signer","time","trust_set","unlock"]};
+window.SIDEBAR_ITEMS = {"enum":["Domain"],"mod":["daily_code","issue","key","leaf_key","lifecycle","sealed_key","secret_code","signer","time","trust_set","unlock"]};

@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"constant":["FLOOR_INTERVAL","HARDEN_INTERVAL","SESSION_CHECK_INTERVAL","UNLOCK_CONTROL"],"mod":["events","harden","keys","redeem","state","unlock_cli"],"struct":["Guard","GuardSubsystem","Locked"],"type":["Hardener"]};
+window.SIDEBAR_ITEMS = {"constant":["FLOOR_INTERVAL","HARDEN_INTERVAL","SESSION_CHECK_INTERVAL","UNLOCK_CONTROL"],"mod":["events","harden","keys","lockout","redeem","state","unlock_cli"],"struct":["Guard","GuardSubsystem","Locked"],"type":["Hardener"]};

@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["DEFAULT_ITERATIONS","HASH_LEN","MAX_ENCODED_LEN","MAX_ITERATIONS","MAX_SECRET_LEN","MIN_ITERATIONS","MIN_SECRET_LEN","REDACTED_CODE","SALT_LEN","SCHEME_PBKDF2_SHA256"],"enum":["SecretCodeError"],"fn":["validate_secret"],"struct":["SecretCodeHash"]};

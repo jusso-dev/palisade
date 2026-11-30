@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["DEFAULT_FAILURE_WINDOW","DEFAULT_LOCKOUT_DURATION","DEFAULT_MAX_FAILURES","MAX_DAILY_USES"],"enum":["FailureOutcome","LocalUnlockError","SecretMechanism"],"fn":["redeem_daily_code","verify_secret_code"],"struct":["CliLockout","DailyCodeTracker","LockoutActive","LockoutPolicy"]};
