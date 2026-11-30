@@ -23,13 +23,23 @@ use palisade_proto::events::{HostId, Sha256Hex, TenantId, Timestamp, Uuid7};
 use sqlx::types::Uuid;
 
 use super::{EnrolService, refuse};
-use crate::baseline::normalise_path;
 use crate::db::{Database, DbError, TenantScope};
 use crate::discovery::store::BoxFuture;
 use crate::http::ClientCert;
 
-/// Maximum live files stored per device, matching `baseline::MAX_ENTRIES`.
-pub const MAX_DEVICE_FILES: usize = crate::baseline::MAX_ENTRIES;
+/// Maximum live files stored per device, matching `palisade_proto::comms::inventory::MAX_DEVICE_FILES`.
+pub const MAX_DEVICE_FILES: usize = palisade_proto::comms::inventory::MAX_DEVICE_FILES;
+
+/// Physical per-device path key preserving volume and user-profile identity
+/// (unlike baseline cross-device template normalisation, `C:\Users\Alice\a.exe`
+/// and `C:\Users\Bob\a.exe` stay distinct so removing one never tombstones
+/// the other).
+#[must_use]
+pub fn device_path_key(path: &str) -> String {
+    palisade_core::path::normalize(path.trim())
+        .as_str()
+        .to_lowercase()
+}
 
 /// One live file in a device's uploaded inventory.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -139,7 +149,7 @@ fn entry_from_delta(
 ) -> Option<DeviceInventoryEntry> {
     let sha256 = d.sha256?;
     let path = d.path.as_str().to_owned();
-    let path_key = normalise_path(&path);
+    let path_key = device_path_key(&path);
     Some(DeviceInventoryEntry {
         path,
         path_key,
@@ -150,6 +160,53 @@ fn entry_from_delta(
         user_writable: d.user_writable,
         observed_at: d.observed_at,
     })
+}
+
+/// Applies `batch` entries to `target` in-place in `O(batch_len)` without
+/// cloning `target`, validating `MAX_DEVICE_FILES` up front so an over-limit
+/// batch leaves `target` untouched.
+fn apply_entries_in_place(
+    target: &mut BTreeMap<String, DeviceInventoryEntry>,
+    batch: &InventoryBatch,
+) -> Result<(), DbError> {
+    // Deduplicate final state per key within this batch first.
+    let mut staged: BTreeMap<String, Option<DeviceInventoryEntry>> = BTreeMap::new();
+    for delta in batch.entries.as_slice() {
+        match delta.op {
+            DeltaOp::Present => {
+                if let Some(entry) = entry_from_delta(delta) {
+                    staged.insert(entry.path_key.clone(), Some(entry));
+                }
+            }
+            DeltaOp::Removed => {
+                staged.insert(device_path_key(delta.path.as_str()), None);
+            }
+        }
+    }
+    let mut projected = target.len();
+    for (key, next) in &staged {
+        match (target.contains_key(key), next.is_some()) {
+            (false, true) => projected = projected.saturating_add(1),
+            (true, false) => projected = projected.saturating_sub(1),
+            _ => {}
+        }
+    }
+    if projected > MAX_DEVICE_FILES {
+        return Err(DbError(format!(
+            "device inventory exceeds limit of {MAX_DEVICE_FILES} files"
+        )));
+    }
+    for (key, next) in staged {
+        match next {
+            Some(entry) => {
+                target.insert(key, entry);
+            }
+            None => {
+                target.remove(&key);
+            }
+        }
+    }
+    Ok(())
 }
 
 impl DeviceInventoryStore for MemoryDeviceInventory {
@@ -195,8 +252,19 @@ impl DeviceInventoryStore for MemoryDeviceInventory {
                             resync_required: true,
                         });
                     }
-                    // Newer snapshot generation replaces any earlier incomplete staging.
+                    // Newer snapshot generation replaces any earlier incomplete
+                    // staging ONLY when starting cleanly at seq == 1, so an
+                    // out-of-order batch for a higher generation never discards
+                    // the current staging state.
                     if batch.generation > dev.staging_generation {
+                        if batch.seq != 1 {
+                            return Ok(InventoryReply {
+                                generation: dev.staging_generation,
+                                acked_seq: dev.staging_seq,
+                                complete: dev.complete,
+                                resync_required: true,
+                            });
+                        }
                         dev.staging_generation = batch.generation;
                         dev.staging_seq = 0;
                         dev.staging.clear();
@@ -228,27 +296,7 @@ impl DeviceInventoryStore for MemoryDeviceInventory {
                         });
                     }
 
-                    // Stage into a scratch map first so an error leaves staging untouched.
-                    let mut next = dev.staging.clone();
-                    for delta in batch.entries.as_slice() {
-                        match delta.op {
-                            DeltaOp::Present => {
-                                if let Some(entry) = entry_from_delta(delta) {
-                                    next.insert(entry.path_key.clone(), entry);
-                                }
-                            }
-                            DeltaOp::Removed => {
-                                let key = normalise_path(delta.path.as_str());
-                                next.remove(&key);
-                            }
-                        }
-                    }
-                    if next.len() > MAX_DEVICE_FILES {
-                        return Err(DbError(format!(
-                            "device inventory exceeds limit of {MAX_DEVICE_FILES} files"
-                        )));
-                    }
-                    dev.staging = next;
+                    apply_entries_in_place(&mut dev.staging, batch)?;
                     dev.staging_seq = batch.seq;
 
                     if final_batch {
@@ -299,26 +347,7 @@ impl DeviceInventoryStore for MemoryDeviceInventory {
                         });
                     }
 
-                    let mut next = dev.active.clone();
-                    for delta in batch.entries.as_slice() {
-                        match delta.op {
-                            DeltaOp::Present => {
-                                if let Some(entry) = entry_from_delta(delta) {
-                                    next.insert(entry.path_key.clone(), entry);
-                                }
-                            }
-                            DeltaOp::Removed => {
-                                let key = normalise_path(delta.path.as_str());
-                                next.remove(&key);
-                            }
-                        }
-                    }
-                    if next.len() > MAX_DEVICE_FILES {
-                        return Err(DbError(format!(
-                            "device inventory exceeds limit of {MAX_DEVICE_FILES} files"
-                        )));
-                    }
-                    dev.active = next;
+                    apply_entries_in_place(&mut dev.active, batch)?;
                     dev.active_seq = batch.seq;
                     Ok(InventoryReply {
                         generation: dev.active_generation,
@@ -375,8 +404,10 @@ fn to_u64(n: i64, what: &str) -> Result<u64, DbError> {
 struct StateRow {
     active_generation: i64,
     active_seq: i64,
+    active_count: i64,
     staging_generation: i64,
     staging_seq: i64,
+    staging_count: i64,
     complete: bool,
 }
 
@@ -391,16 +422,19 @@ struct FileRow {
     observed_at_micros: i64,
 }
 
+/// Applies `batch` entries in `O(batch_len)` and returns the updated live file
+/// count (rejecting before commit if it would exceed [`MAX_DEVICE_FILES`]).
 async fn apply_entries_pg(
     conn: &mut sqlx::PgConnection,
     t: Uuid,
     d: Uuid,
     generation: i64,
+    mut live_count: u64,
     batch: &InventoryBatch,
-) -> Result<(), DbError> {
+) -> Result<i64, DbError> {
     for delta in batch.entries.as_slice() {
         let path = delta.path.as_str();
-        let path_key = normalise_path(path);
+        let path_key = device_path_key(path);
         let path_hash = palisade_proto::comms::inventory::path_key_hash(&path_key);
         match delta.op {
             DeltaOp::Present => {
@@ -408,6 +442,18 @@ async fn apply_entries_pg(
                     continue;
                 };
                 let size_bytes = delta.size.map(|s| to_i64(s, "size_bytes")).transpose()?;
+                let was_live: Option<bool> = sqlx::query_scalar(
+                    "SELECT (removed_at IS NULL)
+                     FROM palisade.device_inventory_file
+                     WHERE tenant_id = $1 AND device_id = $2
+                       AND generation = $3 AND path_hash = $4",
+                )
+                .bind(t)
+                .bind(d)
+                .bind(generation)
+                .bind(path_hash.as_slice())
+                .fetch_optional(&mut *conn)
+                .await?;
                 sqlx::query(
                     "INSERT INTO palisade.device_inventory_file
                         (tenant_id, device_id, generation, path_hash, path, sha256,
@@ -439,13 +485,17 @@ async fn apply_entries_pg(
                 .bind(delta.observed_at.unix_micros())
                 .execute(&mut *conn)
                 .await?;
+                if was_live != Some(true) {
+                    live_count = live_count.saturating_add(1);
+                }
             }
             DeltaOp::Removed => {
-                sqlx::query(
+                let res = sqlx::query(
                     "UPDATE palisade.device_inventory_file
                      SET removed_at = 'epoch'::timestamptz + $5 * interval '1 microsecond'
                      WHERE tenant_id = $1 AND device_id = $2
-                       AND generation = $3 AND path_hash = $4",
+                       AND generation = $3 AND path_hash = $4
+                       AND removed_at IS NULL",
                 )
                 .bind(t)
                 .bind(d)
@@ -454,25 +504,18 @@ async fn apply_entries_pg(
                 .bind(delta.observed_at.unix_micros())
                 .execute(&mut *conn)
                 .await?;
+                if res.rows_affected() > 0 {
+                    live_count = live_count.saturating_sub(res.rows_affected());
+                }
             }
         }
     }
-    let live: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM palisade.device_inventory_file
-         WHERE tenant_id = $1 AND device_id = $2
-           AND generation = $3 AND removed_at IS NULL",
-    )
-    .bind(t)
-    .bind(d)
-    .bind(generation)
-    .fetch_one(&mut *conn)
-    .await?;
-    if to_u64(live, "live count")? > MAX_DEVICE_FILES as u64 {
+    if live_count > MAX_DEVICE_FILES as u64 {
         return Err(DbError(format!(
             "device inventory exceeds limit of {MAX_DEVICE_FILES} files"
         )));
     }
-    Ok(())
+    to_i64(live_count, "live count")
 }
 
 impl DeviceInventoryStore for PgDeviceInventory {
@@ -504,7 +547,8 @@ impl DeviceInventoryStore for PgDeviceInventory {
             .await?;
 
             let row: StateRow = sqlx::query_as(
-                "SELECT active_generation, active_seq, staging_generation, staging_seq, complete
+                "SELECT active_generation, active_seq, active_count,
+                        staging_generation, staging_seq, staging_count, complete
                  FROM palisade.device_inventory_state
                  WHERE tenant_id = $1 AND device_id = $2
                  FOR UPDATE",
@@ -516,8 +560,10 @@ impl DeviceInventoryStore for PgDeviceInventory {
 
             let active_gen = to_u64(row.active_generation, "active_generation")?;
             let active_seq = to_u64(row.active_seq, "active_seq")?;
+            let active_count = to_u64(row.active_count, "active_count")?;
             let mut staging_gen = to_u64(row.staging_generation, "staging_generation")?;
             let mut staging_seq = to_u64(row.staging_seq, "staging_seq")?;
+            let mut staging_count = to_u64(row.staging_count, "staging_count")?;
 
             let reply = match batch.kind {
                 BatchKind::Snapshot { final_batch } => {
@@ -542,6 +588,15 @@ impl DeviceInventoryStore for PgDeviceInventory {
                             complete: row.complete,
                             resync_required: true,
                         }
+                    } else if batch.generation > staging_gen && batch.seq != 1 {
+                        // Reject out-of-order new generation BEFORE discarding
+                        // the existing staging rows and cursor.
+                        InventoryReply {
+                            generation: staging_gen,
+                            acked_seq: staging_seq,
+                            complete: row.complete,
+                            resync_required: true,
+                        }
                     } else {
                         if batch.generation > staging_gen {
                             if staging_gen > 0 && staging_gen != active_gen {
@@ -557,6 +612,7 @@ impl DeviceInventoryStore for PgDeviceInventory {
                             }
                             staging_gen = batch.generation;
                             staging_seq = 0;
+                            staging_count = 0;
                         }
                         if batch.seq <= staging_seq || batch.seq > staging_seq + 1 {
                             InventoryReply {
@@ -566,22 +622,27 @@ impl DeviceInventoryStore for PgDeviceInventory {
                                 resync_required: false,
                             }
                         } else {
-                            apply_entries_pg(tx.conn(), t, d, batch_gen, batch).await?;
+                            let new_count =
+                                apply_entries_pg(tx.conn(), t, d, batch_gen, staging_count, batch)
+                                    .await?;
                             if final_batch {
                                 sqlx::query(
                                     "UPDATE palisade.device_inventory_state
                                      SET active_generation = $3,
                                          active_seq = $4,
+                                         active_count = $5,
                                          staging_generation = 0,
                                          staging_seq = 0,
+                                         staging_count = 0,
                                          complete = true,
-                                         updated_at = 'epoch'::timestamptz + $5 * interval '1 microsecond'
+                                         updated_at = 'epoch'::timestamptz + $6 * interval '1 microsecond'
                                      WHERE tenant_id = $1 AND device_id = $2",
                                 )
                                 .bind(t)
                                 .bind(d)
                                 .bind(batch_gen)
                                 .bind(batch_seq)
+                                .bind(new_count)
                                 .bind(now.unix_micros())
                                 .execute(tx.conn())
                                 .await?;
@@ -605,13 +666,15 @@ impl DeviceInventoryStore for PgDeviceInventory {
                                     "UPDATE palisade.device_inventory_state
                                      SET staging_generation = $3,
                                          staging_seq = $4,
-                                         updated_at = 'epoch'::timestamptz + $5 * interval '1 microsecond'
+                                         staging_count = $5,
+                                         updated_at = 'epoch'::timestamptz + $6 * interval '1 microsecond'
                                      WHERE tenant_id = $1 AND device_id = $2",
                                 )
                                 .bind(t)
                                 .bind(d)
                                 .bind(batch_gen)
                                 .bind(batch_seq)
+                                .bind(new_count)
                                 .bind(now.unix_micros())
                                 .execute(tx.conn())
                                 .await?;
@@ -641,16 +704,20 @@ impl DeviceInventoryStore for PgDeviceInventory {
                             resync_required: false,
                         }
                     } else {
-                        apply_entries_pg(tx.conn(), t, d, batch_gen, batch).await?;
+                        let new_count =
+                            apply_entries_pg(tx.conn(), t, d, batch_gen, active_count, batch)
+                                .await?;
                         sqlx::query(
                             "UPDATE palisade.device_inventory_state
                              SET active_seq = $3,
-                                 updated_at = 'epoch'::timestamptz + $4 * interval '1 microsecond'
+                                 active_count = $4,
+                                 updated_at = 'epoch'::timestamptz + $5 * interval '1 microsecond'
                              WHERE tenant_id = $1 AND device_id = $2",
                         )
                         .bind(t)
                         .bind(d)
                         .bind(batch_seq)
+                        .bind(new_count)
                         .bind(now.unix_micros())
                         .execute(tx.conn())
                         .await?;
@@ -679,9 +746,11 @@ impl DeviceInventoryStore for PgDeviceInventory {
             let d = uuid(device.0);
             let mut tx = self.db.tenant_tx(&scope(tenant)).await?;
             let state: Option<StateRow> = sqlx::query_as(
-                "SELECT active_generation, active_seq, staging_generation, staging_seq, complete
+                "SELECT active_generation, active_seq, active_count,
+                        staging_generation, staging_seq, staging_count, complete
                  FROM palisade.device_inventory_state
-                 WHERE tenant_id = $1 AND device_id = $2",
+                 WHERE tenant_id = $1 AND device_id = $2
+                 FOR SHARE",
             )
             .bind(t)
             .bind(d)
@@ -727,7 +796,7 @@ impl DeviceInventoryStore for PgDeviceInventory {
                 let size = r.size_bytes.map(|s| to_u64(s, "size_bytes")).transpose()?;
                 let observed_at = Timestamp::from_unix_micros(r.observed_at_micros)
                     .ok_or_else(|| DbError("stored observed_at is out of range".to_owned()))?;
-                let path_key = normalise_path(&r.path);
+                let path_key = device_path_key(&r.path);
                 files.push(DeviceInventoryEntry {
                     path: r.path,
                     path_key,
@@ -897,5 +966,87 @@ mod tests {
         assert_eq!(snap.files[0].sha256, Sha256Hex::from_bytes([3; 32]));
         assert_eq!(snap.files[0].fixed_volume, Some(true));
         assert_eq!(snap.files[0].user_writable, Some(true));
+    }
+
+    #[tokio::test]
+    async fn distinct_user_profiles_keep_distinct_keys_and_gap_preserves_staging() {
+        let store = MemoryDeviceInventory::default();
+        let tenant = TenantId(id(1));
+        let device = HostId(id(2));
+
+        // Two users with the same relative path stay distinct entries.
+        let snap = InventoryBatch {
+            generation: 1,
+            seq: 1,
+            kind: BatchKind::Snapshot { final_batch: true },
+            entries: BoundedVec::new(vec![
+                present(r"C:\Users\Alice\tool.exe", 1, true, true),
+                present(r"C:\Users\Bob\tool.exe", 2, true, true),
+            ])
+            .unwrap(),
+        };
+        assert!(
+            store
+                .apply_batch(tenant, device, &snap, ts(1))
+                .await
+                .unwrap()
+                .complete
+        );
+        assert_eq!(store.snapshot(tenant, device).unwrap().files.len(), 2);
+
+        // Removing Alice's file leaves Bob's intact.
+        let rm = InventoryBatch {
+            generation: 1,
+            seq: 2,
+            kind: BatchKind::Delta,
+            entries: BoundedVec::new(vec![removed(r"C:\Users\Alice\tool.exe")]).unwrap(),
+        };
+        store.apply_batch(tenant, device, &rm, ts(2)).await.unwrap();
+        let after = store.snapshot(tenant, device).unwrap();
+        assert_eq!(after.files.len(), 1);
+        assert_eq!(after.files[0].path, r"C:\Users\Bob\tool.exe");
+
+        // Stage generation 2 batch 1, then send an out-of-order generation 3 batch 2:
+        // generation 2 staging must remain intact so generation 2 batch 2 commits both files.
+        let g2_b1 = InventoryBatch {
+            generation: 2,
+            seq: 1,
+            kind: BatchKind::Snapshot { final_batch: false },
+            entries: BoundedVec::new(vec![present(r"C:\Apps\one.exe", 10, true, false)]).unwrap(),
+        };
+        assert_eq!(
+            store
+                .apply_batch(tenant, device, &g2_b1, ts(3))
+                .await
+                .unwrap()
+                .acked_seq,
+            1
+        );
+        let g3_b2 = InventoryBatch {
+            generation: 3,
+            seq: 2,
+            kind: BatchKind::Snapshot { final_batch: true },
+            entries: BoundedVec::new(vec![present(r"C:\Apps\bad.exe", 99, true, false)]).unwrap(),
+        };
+        let gap = store
+            .apply_batch(tenant, device, &g3_b2, ts(4))
+            .await
+            .unwrap();
+        assert!(gap.resync_required);
+        assert_eq!(gap.generation, 2);
+        assert_eq!(gap.acked_seq, 1);
+
+        let g2_b2 = InventoryBatch {
+            generation: 2,
+            seq: 2,
+            kind: BatchKind::Snapshot { final_batch: true },
+            entries: BoundedVec::new(vec![present(r"C:\Apps\two.exe", 20, true, false)]).unwrap(),
+        };
+        let done = store
+            .apply_batch(tenant, device, &g2_b2, ts(5))
+            .await
+            .unwrap();
+        assert!(done.complete);
+        assert_eq!(store.snapshot(tenant, device).unwrap().files.len(), 2);
     }
 }

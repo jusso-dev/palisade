@@ -40,6 +40,8 @@ pub fn path_key_hash(normalised_path_key: &str) -> [u8; 32] {
 }
 /// Most entries in one [`InventoryBatch`].
 pub const MAX_INVENTORY_BATCH: usize = 1_000;
+/// Most live files tracked per device on the server (#480).
+pub const MAX_DEVICE_FILES: usize = 250_000;
 /// Largest [`InventoryBatch`] request body accepted by the server, in bytes.
 pub const MAX_INVENTORY_BODY: usize = 4 * 1024 * 1024;
 /// Largest [`InventoryReply`] response body accepted by the agent, in bytes.
@@ -129,6 +131,12 @@ impl InventoryBatch {
         if self.seq == 0 {
             return Err("inventory sequence number must be >= 1");
         }
+        if self.generation > i64::MAX.unsigned_abs() {
+            return Err("inventory generation must fit in a signed 64-bit integer");
+        }
+        if self.seq > i64::MAX.unsigned_abs() {
+            return Err("inventory sequence number must fit in a signed 64-bit integer");
+        }
         match self.kind {
             BatchKind::Snapshot { final_batch: true } => {}
             BatchKind::Snapshot { final_batch: false } | BatchKind::Delta => {
@@ -143,6 +151,9 @@ impl InventoryBatch {
             }
             if entry.op == DeltaOp::Present && entry.sha256.is_none() {
                 return Err("present inventory entry must carry sha256");
+            }
+            if entry.size.is_some_and(|s| s > i64::MAX.unsigned_abs()) {
+                return Err("inventory entry size must fit in a signed 64-bit integer");
             }
         }
         Ok(())

@@ -351,7 +351,8 @@ impl DevServer {
             devices: Arc::clone(&self.store),
             events: Arc::clone(&self.events),
             repo: Arc::clone(&self.repo),
-            device_inventories: Some(Arc::clone(&self.inventory)),
+            device_inventories: Some(Arc::clone(&self.inventory)
+                as Arc<dyn crate::enrol::inventory::DeviceInventoryStore>),
             clock: Arc::clone(&self.clock),
             limits: palisade_proto::discovery::Limits::DEFAULT,
         }

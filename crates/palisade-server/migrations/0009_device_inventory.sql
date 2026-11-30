@@ -12,16 +12,18 @@ CREATE TABLE palisade.device_inventory_state (
     device_id uuid NOT NULL,
     active_generation bigint NOT NULL DEFAULT 0,
     active_seq bigint NOT NULL DEFAULT 0,
+    active_count bigint NOT NULL DEFAULT 0,
     staging_generation bigint NOT NULL DEFAULT 0,
     staging_seq bigint NOT NULL DEFAULT 0,
+    staging_count bigint NOT NULL DEFAULT 0,
     complete boolean NOT NULL DEFAULT false,
     updated_at timestamptz NOT NULL,
     CONSTRAINT device_inventory_state_pkey PRIMARY KEY (tenant_id, device_id),
     CONSTRAINT device_inventory_state_tenant_fkey FOREIGN KEY (tenant_id)
         REFERENCES palisade.tenant (id),
     CONSTRAINT device_inventory_state_gens CHECK (
-        active_generation >= 0 AND active_seq >= 0
-        AND staging_generation >= 0 AND staging_seq >= 0
+        active_generation >= 0 AND active_seq >= 0 AND active_count >= 0
+        AND staging_generation >= 0 AND staging_seq >= 0 AND staging_count >= 0
     )
 );
 

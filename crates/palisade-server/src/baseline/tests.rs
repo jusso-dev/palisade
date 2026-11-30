@@ -1400,7 +1400,7 @@ async fn full_device_inventory_enables_complete_baseline_and_missing_drift() {
 
     let mut d = dev();
     let inv_store = Arc::new(MemoryDeviceInventory::default());
-    d.routes.device_inventories = Some(Arc::clone(&inv_store));
+    d.routes.device_inventories = Some(Arc::clone(&inv_store) as Arc<dyn DeviceInventoryStore>);
 
     enrol(&d.devices, 1, tenant());
     enrol(&d.devices, 2, tenant());

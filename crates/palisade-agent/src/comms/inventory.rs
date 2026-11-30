@@ -10,8 +10,8 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use palisade_proto::comms::inventory::{
-    BatchKind, DeltaOp, InventoryBatch, InventoryDelta, InventoryReply, MAX_INVENTORY_BATCH,
-    MAX_INVENTORY_BODY, MAX_INVENTORY_REPLY, PATH_INVENTORY,
+    BatchKind, DeltaOp, InventoryBatch, InventoryDelta, InventoryReply, MAX_DEVICE_FILES,
+    MAX_INVENTORY_BATCH, MAX_INVENTORY_BODY, MAX_INVENTORY_REPLY, PATH_INVENTORY,
 };
 use palisade_proto::events::{BoundedVec, Sha256Hex, Text, Timestamp};
 
@@ -336,6 +336,15 @@ impl InventorySync {
                     if !item.path.trim().is_empty() {
                         dedup.insert(path_key(&item.path), SyncedEntry::from_item(&item));
                     }
+                }
+                if dedup.len() > MAX_DEVICE_FILES {
+                    // Fail fast without freezing an unaccepted snapshot that
+                    // would stall every subsequent round. Do not truncate: an
+                    // incomplete listing must never be committed as complete.
+                    return Err(format!(
+                        "device inventory has {} files, exceeding server cap of {MAX_DEVICE_FILES}",
+                        dedup.len()
+                    ));
                 }
                 let sized: Vec<((SyncedEntry, InventoryDelta), usize)> = dedup
                     .into_values()
