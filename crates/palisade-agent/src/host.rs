@@ -317,13 +317,15 @@ fn with_events(
     // Live uploader bridge (#62, #63): stays offline (spooling locally) until
     // CommsSubsystem enrols/loads the device identity and attaches its mTLS client.
     let live_uploader = crate::comms::events::LiveEventUploader::new();
+    let (server_time_tx, server_time_rx) = watch::channel(None);
     let events = Arc::new(
         crate::pipeline::subsystem::EventPipeline::new(
             SystemClock,
             spool_dir,
             Arc::new(live_uploader.clone()),
         )
-        .with_clock_jumps(clock.subscribe()),
+        .with_clock_jumps(clock.subscribe())
+        .with_server_time(server_time_rx),
     );
     // Not enrolled until #62: the first-install policy, and every bundle
     // refused. Enrolment supplies the target, store and record key.
@@ -389,6 +391,9 @@ fn with_events(
                     .with_inventory(files)
                     .with_enrolling_cache(cache)
                     .with_event_uploader(live_uploader)
+                    .with_server_time(Arc::new(move |ts| {
+                        let _ = server_time_tx.send(Some(ts));
+                    }))
                     .nudged_by(nudge),
             ));
         }
