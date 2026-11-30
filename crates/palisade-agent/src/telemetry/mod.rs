@@ -18,6 +18,7 @@
 #![forbid(unsafe_code)]
 
 pub mod cmdline;
+pub mod eval;
 pub mod kernel;
 pub mod monitor;
 pub mod output;
@@ -44,16 +45,24 @@ pub const SESSION_NAME: &str = "Palisade-Agent-Trace";
 /// monitor's health and by the pipeline.
 #[must_use]
 pub fn os_subsystems(intake: crate::pipeline::intake::Intake) -> Vec<Arc<dyn Subsystem>> {
+    os_subsystems_with_sink(Arc::new(intake))
+}
+
+/// Like [`os_subsystems`], wiring any [`output::TelemetrySink`] (such as
+/// [`eval::EvaluatingSink`] for live identity resolution, policy evaluation,
+/// and learning).
+#[must_use]
+pub fn os_subsystems_with_sink(sink: Arc<dyn output::TelemetrySink>) -> Vec<Arc<dyn Subsystem>> {
     #[cfg(windows)]
     {
         vec![Arc::new(windows::EtwProcessMonitor::new(
-            Arc::new(intake),
+            sink,
             monitor::MonitorSettings::default(),
         ))]
     }
     #[cfg(not(windows))]
     {
-        drop(intake);
+        drop(sink);
         Vec::new()
     }
 }

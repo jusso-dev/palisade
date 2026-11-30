@@ -1,0 +1,543 @@
+//! End-to-end tests for the live execution-path evaluation, identity cache,
+//! `signer.spki_sha256` (#318), scoped learning (#70), and masquerade /
+//! `ImageMismatch` detection (#59).
+//!
+//! Built on real synthetic PE images + real Authenticode PKCS#7 fixtures from
+//! `palisade-fileid` and real signed `PolicyBundle` envelopes activated in
+//! `PolicyCache`. Runs on every OS.
+
+#![allow(clippy::unwrap_used, clippy::indexing_slicing)]
+
+#[path = "../../palisade-fileid/tests/common/mod.rs"]
+mod common;
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
+use arc_swap::ArcSwap;
+use common::PeBuilder;
+use palisade_agent::learning::{LearningRecorder, Limits};
+use palisade_agent::mode::TrustedTime;
+use palisade_agent::pipeline::intake::channel;
+use palisade_agent::policy_cache::{
+    AgentFacts, BoundedSink, CacheSetup, FileRecordStore, PolicyCache, PolicyStore, SignedEnvelopes,
+};
+use palisade_agent::telemetry::eval::{EvaluatingSink, ExecutionEvaluator, FileIdentifier};
+use palisade_agent::telemetry::output::{ImageKind, ImageLoad, TelemetryEvent, TelemetrySink};
+use palisade_agent::telemetry::tree::{ProcInfo, TokenFacts};
+use palisade_core::Uuid7;
+use palisade_core::path::VolumeMap;
+use palisade_core::platform::{Clock, MonotonicTime, ProcessKey, UtcTime};
+use palisade_fileid::authenticode::{CertSelection, TrustConfig, extract_certificates};
+use palisade_fileid::catalog::{CatalogStore, CatalogStoreBuilder, StoreLimits};
+use palisade_fileid::fsctx::AdminSids;
+use palisade_fileid::identity::{
+    Field, FileIdentity, IdentityContext, PathInfo, Tiers, VolumeSummary, WritableSummary,
+    identify_bytes,
+};
+use palisade_policy::bundle::{Body, Header, PolicyBundle, SourceRevisions, TargetScope};
+use palisade_policy::engine::EngineConfig;
+use palisade_policy::facts::PathVariables;
+use palisade_policy::model::{
+    Field as PolicyField, LearningScope, Mode, ModeOptions, Operator, PolicyDocument,
+    SignerOptions, TbsPosition,
+};
+use palisade_policy::test_util::{PolicyBuilder, RuleBuilder, RuleSetBuilder, criterion};
+use palisade_proto::events::{EventType, HostId, Outcome as EventOutcome, TenantId, Timestamp};
+use palisade_proto::pki::{
+    KeyPurpose, KeyStatus, SignatureAlgorithm, Signer as _, SoftwareSigner, TrustSet, TrustedKey,
+    Validity,
+};
+use palisade_proto::policy_bundle::envelope::Envelope;
+use palisade_proto::policy_bundle::record::RecordKey;
+use palisade_proto::policy_bundle::stale::StaleAfter;
+use palisade_proto::policy_bundle::{EffectiveMode, Scope, Target};
+
+const FILEID_FIXTURES: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../palisade-fileid/tests/fixtures/authenticode"
+);
+
+/// 2030-01-01T00:00:00Z — inside every Authenticode fixture's validity window.
+const Y2030_SECS: i64 = 1_893_456_000;
+const Y2030_MICROS: i64 = Y2030_SECS * 1_000_000;
+const DAY_MICROS: i64 = 86_400 * 1_000_000;
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(tag: &str) -> Self {
+        static N: AtomicUsize = AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "palisade-eval-test-{tag}-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+#[derive(Debug)]
+struct FixedTestClock {
+    utc: i64,
+    mono: u64,
+}
+
+impl Clock for FixedTestClock {
+    fn now_utc(&self) -> UtcTime {
+        UtcTime(self.utc)
+    }
+
+    fn monotonic(&self) -> MonotonicTime {
+        MonotonicTime(self.mono)
+    }
+}
+
+fn uuid(n: u8) -> Uuid7 {
+    let mut b = [n; 16];
+    b[6] = 0x70 | (n & 0x0f);
+    b[8] = 0x80 | (n & 0x3f);
+    Uuid7::from_bytes(b).unwrap()
+}
+
+fn fixture(name: &str) -> Vec<u8> {
+    fs::read(format!("{FILEID_FIXTURES}/{name}")).unwrap()
+}
+
+fn signed_image(pkcs7: &[u8]) -> Vec<u8> {
+    let mut entry = Vec::new();
+    entry.extend_from_slice(&(u32::try_from(pkcs7.len()).unwrap() + 8).to_le_bytes());
+    entry.extend_from_slice(&0x0200_u16.to_le_bytes());
+    entry.extend_from_slice(&2_u16.to_le_bytes());
+    entry.extend_from_slice(pkcs7);
+    while entry.len() % 8 != 0 {
+        entry.push(0);
+    }
+    PeBuilder {
+        certificate: Some(entry),
+        ..PeBuilder::default()
+    }
+    .build()
+}
+
+fn embedded_root(pkcs7: &[u8]) -> Vec<u8> {
+    extract_certificates(&signed_image(pkcs7), CertSelection::All)
+        .unwrap()
+        .certificates
+        .into_iter()
+        .find(|c| c.is_root)
+        .unwrap()
+        .cert
+        .der
+}
+
+fn empty_catalogs() -> CatalogStore {
+    CatalogStoreBuilder::new(StoreLimits::default()).build()
+}
+
+/// Real `palisade-fileid` identifier running over synthetic in-memory PE bytes
+/// for deterministic cross-OS verification of tier escalation & caching.
+#[derive(Debug)]
+struct SyntheticFileIdentifier {
+    files: BTreeMap<String, (Vec<u8>, Option<Vec<u8>>)>,
+    calls: AtomicUsize,
+}
+
+impl SyntheticFileIdentifier {
+    fn new() -> Self {
+        Self {
+            files: BTreeMap::new(),
+            calls: AtomicUsize::new(0),
+        }
+    }
+
+    fn add(&mut self, path: &str, bytes: Vec<u8>, trusted_root: Option<Vec<u8>>) {
+        self.files
+            .insert(path.to_ascii_lowercase(), (bytes, trusted_root));
+    }
+
+    fn calls(&self) -> usize {
+        self.calls.load(Ordering::Relaxed)
+    }
+}
+
+impl FileIdentifier for SyntheticFileIdentifier {
+    fn identify(&self, path: &str, tiers: Tiers, admin_sids: &AdminSids) -> Option<FileIdentity> {
+        self.calls.fetch_add(1, Ordering::Relaxed);
+        let (bytes, root) = self.files.get(&path.to_ascii_lowercase())?;
+        let mut trust = TrustConfig::new();
+        if let Some(root_der) = root {
+            trust.add_anchor("test root", root_der).unwrap();
+        }
+        let catalogs = empty_catalogs();
+        let mut ctx = IdentityContext::untrusted(Y2030_SECS);
+        ctx.code_trust = &trust;
+        ctx.tsa_trust = &trust;
+        ctx.catalogs = Some(&catalogs);
+        ctx.admin_sids = Some(admin_sids);
+
+        let file_name = path.rsplit('\\').next();
+        let mut id = identify_bytes(bytes, file_name, tiers, &ctx);
+        // Attach synthetic fixed-volume non-user-writable OS path info so
+        // location heuristics and path rules work identically across OSes.
+        id.fs.path = Field::Computed(PathInfo {
+            original: path.to_owned(),
+            claimed: false,
+            normalized: Some(path.to_owned()),
+            normalize_error: None,
+            final_path: Some(path.to_owned()),
+            lexical_key: Some(path.to_ascii_lowercase()),
+            rule_key: Some(path.to_ascii_lowercase()),
+            final_case_sensitive: Vec::new(),
+            final_fold_unknown: false,
+        });
+        id.fs.volume = Field::Computed(VolumeSummary {
+            fs_type: Some("ntfs".to_owned()),
+            location: "os_volume".to_owned(),
+            drive_type: Some("fixed".to_owned()),
+            bus_type: Some("nvme".to_owned()),
+            is_hotplug: Some(false),
+            is_os_volume: Some(true),
+            serial: Some(7),
+            supports_owner: true,
+        });
+        if tiers.contains(palisade_fileid::identity::Tier::Context) {
+            id.fs.user_writable = Field::Computed(WritableSummary {
+                path_user_writable: false,
+                file_user_writable: false,
+                first_user_writable_ancestor: None,
+                change_perms_by_non_admin: false,
+                principals_with_write: Vec::new(),
+            });
+        }
+        Some(id)
+    }
+}
+
+fn activate_policy(dir: &Path, doc: PolicyDocument, version: u64) -> Arc<PolicyCache> {
+    let mut signer = SoftwareSigner::new();
+    let kid = signer
+        .generate(KeyPurpose::PolicySigning, SignatureAlgorithm::Ed25519)
+        .unwrap();
+    let validity = Validity::new(
+        Timestamp::from_unix_micros(Y2030_MICROS - 365 * DAY_MICROS).unwrap(),
+        Timestamp::from_unix_micros(Y2030_MICROS + 365 * DAY_MICROS).unwrap(),
+    )
+    .unwrap();
+    let mut trust = TrustSet::new(
+        1,
+        Timestamp::from_unix_micros(Y2030_MICROS).unwrap(),
+        &[SignatureAlgorithm::Ed25519],
+    )
+    .unwrap();
+    trust
+        .add_policy_key(
+            TrustedKey::new(
+                signer.public_key(&kid).unwrap(),
+                KeyPurpose::PolicySigning,
+                SignatureAlgorithm::Ed25519,
+                KeyStatus::Active,
+                validity,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+
+    let header = Header::new(
+        palisade_policy::bundle::Target {
+            tenant: uuid(1),
+            scope: TargetScope::Device(uuid(2)),
+        },
+        version,
+        Y2030_MICROS,
+    );
+    let bundle = PolicyBundle::new(
+        header,
+        Body::new(doc, Vec::new(), SourceRevisions::default()).unwrap(),
+    );
+    let env = Envelope::sign_bundle(&bundle.to_bytes().unwrap(), &signer, &[kid])
+        .unwrap()
+        .encode();
+
+    let setup = CacheSetup {
+        target: Target {
+            tenant: TenantId(uuid(1)),
+            scope: Scope::Device(HostId(uuid(2))),
+        },
+        store: PolicyStore::open(dir.join("policy")).unwrap(),
+        records: Box::new(FileRecordStore::open(dir.join("record")).unwrap()),
+        key: RecordKey::from_bytes(&[9u8; 32]),
+        verifier: Box::new(SignedEnvelopes::new(Arc::new(ArcSwap::from_pointee(trust)))),
+        facts: AgentFacts::default(),
+        events: Arc::new(BoundedSink::default()),
+        mode: EffectiveMode::ENFORCE,
+        stale_after: StaleAfter::DEFAULT,
+        engine: EngineConfig::default(),
+    };
+    let cache = Arc::new(PolicyCache::new(setup));
+    let now = Timestamp::from_unix_micros(Y2030_MICROS).unwrap();
+    cache.load_startup(now);
+    cache.activate(&env, now).unwrap();
+    cache
+}
+
+fn proc_info(pid: u32, path: &str) -> ProcInfo {
+    let mut p = ProcInfo::new(
+        ProcessKey {
+            pid,
+            created: UtcTime(Y2030_MICROS),
+        },
+        4,
+        path.to_owned(),
+    );
+    p.image_path_normalised = Some(path.to_owned());
+    p.session_id = Some(1);
+    p.token = TokenFacts {
+        user_sid: Some("S-1-5-21-1-2-3-1001".to_owned()),
+        ..TokenFacts::default()
+    };
+    p
+}
+
+#[test]
+fn live_execution_path_evaluates_signer_spki_end_to_end_and_caches_tiers() {
+    let rsa_p7 = fixture("rsa2048-sha256.p7");
+    let p384_p7 = fixture("p384-sha384.p7");
+    let rsa_img = signed_image(&rsa_p7);
+    let p384_img = signed_image(&p384_p7);
+    let rsa_root = embedded_root(&rsa_p7);
+    let p384_root = embedded_root(&p384_p7);
+
+    // Extract the real leaf SPKI SHA-256 of the RSA-signed fixture.
+    let rsa_leaf_spki = extract_certificates(&rsa_img, CertSelection::All)
+        .unwrap()
+        .certificates
+        .into_iter()
+        .find(|c| c.is_signer)
+        .unwrap()
+        .cert
+        .spki_sha256
+        .to_string();
+
+    let mut spki_crit = criterion(
+        PolicyField::SignerSpkiSha256,
+        Operator::Equals,
+        &[rsa_leaf_spki.as_str()],
+    );
+    if let palisade_policy::model::Match::Criterion(ref mut c) = spki_crit {
+        c.signer = Some(Box::new(SignerOptions {
+            position: Some(TbsPosition::Leaf),
+            ..SignerOptions::default()
+        }));
+    }
+    let doc = PolicyBuilder::new()
+        .rule_set(RuleSetBuilder::allowlist(1).rule(RuleBuilder::allow(7, spki_crit)))
+        .build();
+
+    let dir = TempDir::new("spki");
+    let cache = activate_policy(dir.path(), doc, 5);
+
+    let allowed_path = r"C:\Program Files\Acme\tool.exe";
+    let other_path = r"C:\Program Files\Acme\other.exe";
+    let mut ident = SyntheticFileIdentifier::new();
+    ident.add(allowed_path, rsa_img, Some(rsa_root));
+    ident.add(other_path, p384_img, Some(p384_root));
+    let ident = Arc::new(ident);
+
+    let clock = Arc::new(FixedTestClock {
+        utc: Y2030_MICROS,
+        mono: 1_000_000,
+    });
+    let eval = Arc::new(ExecutionEvaluator::new(
+        cache,
+        ident.clone(),
+        clock,
+        VolumeMap::new(),
+        PathVariables::new(),
+    ));
+    let (intake, outlet) = channel(64, 64);
+    let sink = EvaluatingSink::new(eval.clone(), intake);
+
+    // First run escalates from T0 to T3 (Trust) and allows by real leaf SPKI (#318).
+    assert!(sink.offer(TelemetryEvent::ProcessStart {
+        process: Box::new(proc_info(100, allowed_path)),
+        ancestry: Vec::new(),
+    }));
+    let calls_after_first = ident.calls();
+    assert!(calls_after_first >= 2);
+
+    // Second run of the same image hits IdentityCache: zero extra identify() calls!
+    assert!(sink.offer(TelemetryEvent::ProcessStart {
+        process: Box::new(proc_info(101, allowed_path)),
+        ancestry: Vec::new(),
+    }));
+    assert_eq!(ident.calls(), calls_after_first);
+
+    // Different signer's SPKI is blocked (fail closed).
+    assert!(sink.offer(TelemetryEvent::ProcessStart {
+        process: Box::new(proc_info(102, other_path)),
+        ancestry: Vec::new(),
+    }));
+
+    let mut decisions = Vec::new();
+    while let Some(ev) = outlet.recv(Duration::from_millis(5)) {
+        if ev.event_type == EventType::ExecDecision {
+            decisions.push(ev);
+        }
+    }
+    assert_eq!(decisions.len(), 3);
+    assert_eq!(
+        decisions
+            .iter()
+            .filter(|e| e.outcome == EventOutcome::Allowed)
+            .count(),
+        2
+    );
+    assert_eq!(
+        decisions
+            .iter()
+            .filter(|e| e.outcome == EventOutcome::Blocked)
+            .count(),
+        1
+    );
+    let allowed_ev = decisions
+        .iter()
+        .find(|e| e.outcome == EventOutcome::Allowed)
+        .unwrap();
+    assert_eq!(allowed_ev.policy.as_ref().and_then(|p| p.version), Some(5));
+    assert!(allowed_ev.policy.as_ref().and_then(|p| p.rule_id).is_some());
+}
+
+#[test]
+fn learning_mode_propagates_learned_process_to_loaded_libraries_and_detects_image_mismatch() {
+    let rsa_p7 = fixture("rsa2048-sha256.p7");
+    let rsa_root = embedded_root(&rsa_p7);
+    let app_img = signed_image(&rsa_p7);
+    let dll_img = signed_image(&fixture("p384-sha384.p7"));
+    let dll_root = embedded_root(&fixture("p384-sha384.p7"));
+
+    let mut doc = PolicyBuilder::new().mode(Mode::Learning).build();
+    doc.policy.mode_options = ModeOptions {
+        learning: Some(LearningScope {
+            capture_modules: true,
+            ..LearningScope::default()
+        }),
+        ..ModeOptions::default()
+    };
+
+    let dir = TempDir::new("learn");
+    let cache = activate_policy(dir.path(), doc, 2);
+
+    let app_path = r"C:\Program Files\App\app.exe";
+    let dll_path = r"C:\Program Files\App\helper.dll";
+    let rogue_path = r"C:\Temp\hijack.exe";
+    let mut ident = SyntheticFileIdentifier::new();
+    ident.add(app_path, app_img.clone(), Some(rsa_root.clone()));
+    ident.add(dll_path, dll_img, Some(dll_root));
+    ident.add(rogue_path, app_img, Some(rsa_root));
+
+    let clock = Arc::new(FixedTestClock {
+        utc: Y2030_MICROS,
+        mono: 1_000_000,
+    });
+    let trusted = Arc::new(TrustedTime::new());
+    trusted.anchor(
+        Timestamp::from_unix_micros(Y2030_MICROS).unwrap(),
+        MonotonicTime(1_000_000),
+    );
+    let (intake, outlet) = channel(64, 64);
+    let learning = Arc::new(LearningRecorder::new(
+        Arc::new(intake.clone()),
+        Limits::default(),
+    ));
+    let eval = Arc::new(
+        ExecutionEvaluator::new(
+            cache,
+            Arc::new(ident),
+            clock,
+            VolumeMap::new(),
+            PathVariables::new(),
+        )
+        .with_trusted_time(trusted)
+        .with_learning(learning),
+    );
+    let sink = EvaluatingSink::new(eval.clone(), intake);
+
+    let proc = proc_info(42, app_path);
+    let proc_key = proc.key;
+    assert!(sink.offer(TelemetryEvent::ProcessStart {
+        process: Box::new(proc),
+        ancestry: Vec::new(),
+    }));
+
+    // Library loaded by the learned process is captured and reported (#70).
+    assert!(sink.offer(TelemetryEvent::ImageLoad(ImageLoad {
+        process: Some(proc_key),
+        kind: ImageKind::Library,
+        image_path: dll_path.to_owned(),
+        image_path_normalised: Some(dll_path.to_owned()),
+        base: 0x1000,
+        size: 4096,
+        checksum: 1,
+        time_date_stamp: 2,
+        time: UtcTime(Y2030_MICROS + 1_000_000),
+    })));
+
+    // Executable image load with a DIFFERENT path on the same ProcessKey -> ImageMismatch (#59).
+    assert!(sink.offer(TelemetryEvent::ImageLoad(ImageLoad {
+        process: Some(proc_key),
+        kind: ImageKind::Executable,
+        image_path: rogue_path.to_owned(),
+        image_path_normalised: Some(rogue_path.to_owned()),
+        base: 0x4000,
+        size: 4096,
+        checksum: 3,
+        time_date_stamp: 4,
+        time: UtcTime(Y2030_MICROS + 2_000_000),
+    })));
+
+    // ParentSpoof signal also emits AgentTamper.
+    assert!(sink.offer(TelemetryEvent::ParentSpoof {
+        child: proc_key,
+        parent_pid: 10,
+        creator: ProcessKey {
+            pid: 99,
+            created: UtcTime(Y2030_MICROS),
+        },
+    }));
+
+    assert_eq!(eval.counters().image_mismatches.load(Ordering::Relaxed), 1);
+    assert_eq!(eval.counters().parent_spoofs.load(Ordering::Relaxed), 1);
+
+    let mut learning_items = 0usize;
+    let mut tamper_events = 0usize;
+    while let Some(ev) = outlet.recv(Duration::from_millis(5)) {
+        if ev.event_type == EventType::LearningItem {
+            learning_items += 1;
+        }
+        if ev.event_type == EventType::AgentTamper {
+            tamper_events += 1;
+        }
+    }
+    assert!(
+        learning_items >= 2,
+        "expected app + library learning items, got {learning_items}"
+    );
+    assert_eq!(tamper_events, 2);
+}

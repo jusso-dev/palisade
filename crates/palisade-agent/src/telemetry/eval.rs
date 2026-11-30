@@ -1,0 +1,1058 @@
+//! Live execution-path identity resolution, policy evaluation, masquerade
+//! checks, and scoped learning bridge (#59, #70, #318, #328).
+//!
+//! Connects the process monitor's [`TelemetryEvent`] stream to:
+//!
+//! 1. **Bounded identity cache ([`IdentityCache`])** backed by a
+//!    [`FileIdentifier`] (`palisade-fileid`, T0–T5 on demand).
+//! 2. **The facts bridge ([`crate::facts::from_identity`])** populating
+//!    hashes, full certificate chains including `signer.spki_sha256` (#318),
+//!    path ACLs with additive `settings.admin_sids` (#328), per-directory
+//!    case sensitivity, metadata, and MSI fields.
+//! 3. **Demand-driven policy evaluation ([`PolicyCache::current`])** following
+//!    the lazy fact-demand protocol ([`FactSet::ROUNDS`]): only missing tiers
+//!    are computed and merged into the cached [`FileIdentity`].
+//! 4. **Scoped learning ([`LearningRecorder`])** (#70), tracking learned
+//!    processes so subsequently loaded libraries (`ImageKind::Library`)
+//!    automatically inherit `loaded_by_learned = true` for `capture_modules`.
+//! 5. **Canonical event emission** (`exec.decision`, `library.decision`,
+//!    `driver.decision`, `agent.tamper` for `ImageMismatch` / `ParentSpoof` /
+//!    masquerade signals) into the event pipeline [`Intake`].
+
+#![forbid(unsafe_code)]
+
+use std::collections::{BTreeMap, VecDeque};
+use std::fmt;
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+
+use palisade_core::path::VolumeMap;
+use palisade_core::platform::{Clock, ProcessKey};
+use palisade_fileid::authenticode::{RevocationSet, TrustConfig, ValidityPolicy};
+use palisade_fileid::fsctx::AdminSids;
+use palisade_fileid::hash::{AlgorithmSet, HashOptions};
+use palisade_fileid::identity::{
+    FileIdentity, IdentityContext, MASQUERADE_THRESHOLD, MAX_IN_MEMORY, ProtectedList, Tier, Tiers,
+    identify,
+};
+use palisade_policy::context::{EvaluationContext, UserContext};
+use palisade_policy::decision::{Decision, Outcome as PolicyOutcome, TraceId};
+use palisade_policy::demand::FactSet;
+use palisade_policy::engine::{self, Outcome as EngineOutcome};
+use palisade_policy::facts::PathVariables;
+use palisade_policy::mode::DeviceState;
+use palisade_policy::model::{Field as PolicyField, ObjectType};
+use palisade_proto::events::{
+    Event, EventMode, EventType, File, Hashes, LongText, Name, Outcome as EventOutcome, PolicyRef,
+    Sha256Hex, Sid, Timestamp, User,
+};
+
+use super::output::{ImageKind, ImageLoad, TelemetryEvent, TelemetrySink, start_fields};
+use crate::facts::{admin_sids_from_policy, from_identity};
+use crate::learning::{LearningRecorder, Observation, Observed, PolicyView};
+use crate::mode::{ModeController, TrustedTime};
+use crate::pipeline::core::new_event;
+use crate::pipeline::intake::Intake;
+use crate::policy_cache::{Active, PolicyCache};
+
+/// Default capacity of [`IdentityCache`].
+pub const DEFAULT_IDENTITY_CACHE_CAPACITY: usize = 16_384;
+
+/// Maximum active processes tracked for `ImageMismatch` and `capture_modules`.
+pub const MAX_TRACKED_PROCESSES: usize = 65_536;
+
+/// Maximum lazy fact-demand escalation rounds per evaluation (matches
+/// `FactSet::ROUNDS.len() + 1`).
+const MAX_EVAL_ROUNDS: usize = 4;
+
+/// Computes [`FileIdentity`] for a path at the requested `tiers` (#59).
+///
+/// The production implementation is [`FsFileIdentifier`]; tests inject fakes
+/// so every tier-escalation, caching, SPKI-hash, and learning path is verified
+/// deterministically on every OS.
+pub trait FileIdentifier: Send + Sync + fmt::Debug {
+    /// Computes `tiers` for `path`, passing `admin_sids` into path-ACL checks.
+    /// Returns `None` if the file cannot be opened or identified (fail closed).
+    fn identify(&self, path: &str, tiers: Tiers, admin_sids: &AdminSids) -> Option<FileIdentity>;
+}
+
+/// Production [`FileIdentifier`] calling [`palisade_fileid::identity::identify`].
+pub struct FsFileIdentifier {
+    clock: Arc<dyn Clock + Send + Sync>,
+    code_trust: TrustConfig,
+    tsa_trust: TrustConfig,
+    revocation: RevocationSet,
+    validity: ValidityPolicy,
+    protected: ProtectedList,
+}
+
+impl fmt::Debug for FsFileIdentifier {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FsFileIdentifier").finish_non_exhaustive()
+    }
+}
+
+impl FsFileIdentifier {
+    /// Creates an identifier backed by `clock` and default trust/protected
+    /// lists.
+    #[must_use]
+    pub fn new(clock: Arc<dyn Clock + Send + Sync>) -> Self {
+        Self {
+            clock,
+            code_trust: TrustConfig::default(),
+            tsa_trust: TrustConfig::default(),
+            revocation: RevocationSet::default(),
+            validity: ValidityPolicy::default(),
+            protected: ProtectedList::default(),
+        }
+    }
+
+    fn context<'a>(&'a self, now_secs: i64, admin_sids: &'a AdminSids) -> IdentityContext<'a> {
+        IdentityContext {
+            code_trust: &self.code_trust,
+            tsa_trust: &self.tsa_trust,
+            catalogs: None,
+            revocation: &self.revocation,
+            validity: &self.validity,
+            now: now_secs,
+            clock_floor: None,
+            protected: &self.protected,
+            known_folders: None,
+            flat_algorithms: AlgorithmSet::default(),
+            hash_options: HashOptions::default(),
+            max_in_memory: MAX_IN_MEMORY,
+            content_rules: None,
+            admin_sids: Some(admin_sids),
+        }
+    }
+}
+
+impl FileIdentifier for FsFileIdentifier {
+    fn identify(&self, path: &str, tiers: Tiers, admin_sids: &AdminSids) -> Option<FileIdentity> {
+        let now_secs = self.clock.now_utc().0.div_euclid(1_000_000);
+        let ctx = self.context(now_secs, admin_sids);
+        identify(Path::new(path), tiers, &ctx).ok()
+    }
+}
+
+/// Cache key combining normalised lowercase path with optional PE header
+/// fingerprint (`checksum`, `time_date_stamp`) from ETW `ImageLoad` records.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct IdentityCacheKey {
+    path_lower: String,
+    pe_hint: Option<(u32, u32)>,
+}
+
+impl IdentityCacheKey {
+    /// Builds a cache key for `path` and an optional PE `(checksum,
+    /// time_date_stamp)` hint.
+    #[must_use]
+    pub fn new(path: &str, pe_hint: Option<(u32, u32)>) -> Self {
+        Self {
+            path_lower: path.to_ascii_lowercase(),
+            pe_hint,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct CachedIdentity {
+    tiers: Tiers,
+    identity: FileIdentity,
+}
+
+/// Bounded in-memory cache of [`FileIdentity`] records keyed by
+/// [`IdentityCacheKey`], avoiding repeated hashing and Authenticode checks
+/// across executions of the same image.
+#[derive(Debug)]
+pub struct IdentityCache {
+    capacity: usize,
+    entries: BTreeMap<IdentityCacheKey, CachedIdentity>,
+    order: VecDeque<IdentityCacheKey>,
+    hits: u64,
+    misses: u64,
+}
+
+impl IdentityCache {
+    /// Creates a cache holding at most `capacity` entries (at least 1).
+    #[must_use]
+    pub fn new(capacity: usize) -> Self {
+        Self {
+            capacity: capacity.max(1),
+            entries: BTreeMap::new(),
+            order: VecDeque::new(),
+            hits: 0,
+            misses: 0,
+        }
+    }
+
+    /// Returns the cached `(tiers, identity)` for `key`, if present.
+    pub fn get(&mut self, key: &IdentityCacheKey) -> Option<(Tiers, FileIdentity)> {
+        if let Some(entry) = self.entries.get(key) {
+            self.hits = self.hits.saturating_add(1);
+            Some((entry.tiers, entry.identity.clone()))
+        } else {
+            self.misses = self.misses.saturating_add(1);
+            None
+        }
+    }
+
+    /// Inserts or updates `key` with `(tiers, identity)`, evicting the oldest
+    /// key when full.
+    pub fn insert(&mut self, key: IdentityCacheKey, tiers: Tiers, identity: FileIdentity) {
+        if let Some(existing) = self.entries.get_mut(&key) {
+            existing.tiers = existing.tiers.union(tiers);
+            existing.identity = identity;
+            return;
+        }
+        while self.entries.len() >= self.capacity {
+            if let Some(oldest) = self.order.pop_front() {
+                self.entries.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+        self.order.push_back(key.clone());
+        self.entries.insert(key, CachedIdentity { tiers, identity });
+    }
+
+    /// Number of cache hits.
+    #[must_use]
+    pub const fn hits(&self) -> u64 {
+        self.hits
+    }
+
+    /// Number of cache misses.
+    #[must_use]
+    pub const fn misses(&self) -> u64 {
+        self.misses
+    }
+
+    /// Current entry count.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Whether the cache is empty.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+}
+
+/// Maps the policy engine's demanded [`FactSet`] classes to the corresponding
+/// `palisade-fileid` [`Tiers`].
+#[must_use]
+pub fn tiers_for_fact_set(needed: FactSet) -> Tiers {
+    let mut tiers = Tiers::EMPTY;
+    if needed.intersects(FactSet::HASHES) {
+        tiers.insert(Tier::Hash);
+    }
+    if needed.intersects(FactSet::SIGNERS) {
+        tiers.insert(Tier::Classify);
+        tiers.insert(Tier::Hash);
+        tiers.insert(Tier::Trust);
+    }
+    if needed.intersects(FactSet::METADATA) {
+        tiers.insert(Tier::Classify);
+        tiers.insert(Tier::Deep);
+    }
+    if needed.intersects(FactSet::PATH_ACL) {
+        tiers.insert(Tier::Context);
+    }
+    tiers
+}
+
+fn missing_tiers(have: Tiers, want: Tiers) -> Tiers {
+    let mut out = Tiers::EMPTY;
+    for t in Tier::ALL {
+        if want.contains(t) && !have.contains(t) {
+            out.insert(t);
+        }
+    }
+    out
+}
+
+#[derive(Clone, Debug)]
+struct TrackedProcess {
+    image_path: String,
+    user_sid: Option<String>,
+    learned: bool,
+}
+
+/// Result of evaluating one [`TelemetryEvent`].
+#[derive(Clone, Debug, Default)]
+pub struct EvalOutput {
+    /// Canonical decision / tamper events produced for the event pipeline.
+    pub events: Vec<Event>,
+    /// Policy decision made, if any.
+    pub decision: Option<Decision>,
+    /// Learning outcome, if a [`LearningRecorder`] was attached and invoked.
+    pub learning: Option<Observed>,
+}
+
+/// Counters maintained by [`ExecutionEvaluator`].
+#[derive(Debug, Default)]
+pub struct EvalCounters {
+    /// Total execution / image-load evaluations performed.
+    pub evaluated: AtomicU64,
+    /// Decision events emitted to the sink.
+    pub emitted: AtomicU64,
+    /// Events refused by the sink.
+    pub dropped: AtomicU64,
+    /// `ImageMismatch` / masquerade tamper signals detected.
+    pub image_mismatches: AtomicU64,
+    /// `ParentSpoof` signals forwarded.
+    pub parent_spoofs: AtomicU64,
+}
+
+struct EngineClockAdapter<'a> {
+    clock: &'a dyn Clock,
+    trusted: bool,
+}
+
+impl engine::Clock for EngineClockAdapter<'_> {
+    fn monotonic_micros(&self) -> u64 {
+        self.clock.monotonic().0
+    }
+
+    fn trusted(&self) -> bool {
+        self.trusted
+    }
+}
+
+/// Evaluates live process starts and image loads against [`PolicyCache`] via
+/// [`FileIdentifier`] + [`from_identity`], feeding [`LearningRecorder`] (#70)
+/// and producing canonical decision/tamper events (#59, #318, #328).
+pub struct ExecutionEvaluator {
+    policy_cache: Arc<PolicyCache>,
+    mode: Option<Arc<ModeController>>,
+    trusted_time: Option<Arc<TrustedTime>>,
+    learning: Option<Arc<LearningRecorder>>,
+    identifier: Arc<dyn FileIdentifier>,
+    clock: Arc<dyn Clock + Send + Sync>,
+    volumes: VolumeMap,
+    variables: PathVariables,
+    cache: Mutex<IdentityCache>,
+    processes: Mutex<BTreeMap<ProcessKey, TrackedProcess>>,
+    trace_seq: AtomicU64,
+    counters: EvalCounters,
+}
+
+impl fmt::Debug for ExecutionEvaluator {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ExecutionEvaluator")
+            .field("counters", &self.counters)
+            .finish_non_exhaustive()
+    }
+}
+
+impl ExecutionEvaluator {
+    /// Creates a new [`ExecutionEvaluator`].
+    #[must_use]
+    pub fn new(
+        policy_cache: Arc<PolicyCache>,
+        identifier: Arc<dyn FileIdentifier>,
+        clock: Arc<dyn Clock + Send + Sync>,
+        volumes: VolumeMap,
+        variables: PathVariables,
+    ) -> Self {
+        Self {
+            policy_cache,
+            mode: None,
+            trusted_time: None,
+            learning: None,
+            identifier,
+            clock,
+            volumes,
+            variables,
+            cache: Mutex::new(IdentityCache::new(DEFAULT_IDENTITY_CACHE_CAPACITY)),
+            processes: Mutex::new(BTreeMap::new()),
+            trace_seq: AtomicU64::new(1),
+            counters: EvalCounters::default(),
+        }
+    }
+
+    /// Attaches a [`ModeController`] so evaluation uses its live [`DeviceState`].
+    #[must_use]
+    pub fn with_mode(mut self, mode: Arc<ModeController>) -> Self {
+        self.mode = Some(mode);
+        self
+    }
+
+    /// Attaches [`TrustedTime`] (ADR 0018) for trusted-time caching and
+    /// learning triggers.
+    #[must_use]
+    pub fn with_trusted_time(mut self, trusted: Arc<TrustedTime>) -> Self {
+        self.trusted_time = Some(trusted);
+        self
+    }
+
+    /// Attaches a [`LearningRecorder`] (#70) so executions and loaded modules
+    /// in learning mode produce `learning.item` events.
+    #[must_use]
+    pub fn with_learning(mut self, learning: Arc<LearningRecorder>) -> Self {
+        self.learning = Some(learning);
+        self
+    }
+
+    /// Evaluation counters.
+    #[must_use]
+    pub const fn counters(&self) -> &EvalCounters {
+        &self.counters
+    }
+
+    /// Cache statistics `(hits, misses, entries)`.
+    #[must_use]
+    pub fn cache_stats(&self) -> (u64, u64, usize) {
+        let g = self.cache.lock().unwrap_or_else(PoisonError::into_inner);
+        (g.hits(), g.misses(), g.len())
+    }
+
+    /// Evaluates one [`TelemetryEvent`] end-to-end and returns the resulting
+    /// canonical events, policy decision, and learning status.
+    pub fn evaluate_event(&self, event: &TelemetryEvent) -> EvalOutput {
+        match event {
+            TelemetryEvent::ProcessStart { process, ancestry } => {
+                self.handle_process_start(process, ancestry)
+            }
+            TelemetryEvent::ImageLoad(load) => self.handle_image_load(load),
+            TelemetryEvent::ProcessStop { process } => {
+                self.processes
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .remove(&process.key);
+                EvalOutput::default()
+            }
+            TelemetryEvent::ParentSpoof {
+                child,
+                parent_pid,
+                creator,
+            } => {
+                self.counters.parent_spoofs.fetch_add(1, Ordering::Relaxed);
+                let mut out = EvalOutput::default();
+                let at =
+                    Timestamp::from_unix_micros(self.clock.now_utc().0).unwrap_or(Timestamp::MIN);
+                let msg = format!(
+                    "Process pid={} was created by pid={} instead of recorded parent pid={}.",
+                    child.pid, creator.pid, parent_pid
+                );
+                if let Some(e) = new_event(
+                    EventType::AgentTamper,
+                    EventOutcome::Info,
+                    "parent_spoof",
+                    &msg,
+                    at,
+                ) {
+                    out.events.push(e);
+                }
+                out
+            }
+        }
+    }
+
+    fn handle_process_start(
+        &self,
+        process: &super::tree::ProcInfo,
+        ancestry: &[ProcessKey],
+    ) -> EvalOutput {
+        let path = process
+            .image_path_normalised
+            .as_deref()
+            .unwrap_or(&process.image_path);
+        let at = Timestamp::from_unix_micros(process.key.created.0).unwrap_or(Timestamp::MIN);
+        let active = self.policy_cache.current();
+        let state = self.device_state(&active);
+        let trusted_secs = self.trusted_now_secs();
+
+        // Arm trigger-based learning windows before evaluating (#70).
+        if let Some(learning) = &self.learning {
+            let snap = active.policy();
+            let view = PolicyView {
+                snapshot: &snap,
+                state: &state,
+                revision: active.policy_version(),
+                trusted_now: trusted_secs,
+            };
+            learning.process_started(&view, path, &self.variables);
+        }
+
+        let context = EvaluationContext {
+            user: UserContext {
+                sid: process.token.user_sid.clone(),
+                ..UserContext::default()
+            },
+            ..EvaluationContext::default()
+        };
+
+        let (identity, bridged, decision) = self.resolve_and_evaluate(
+            &active,
+            path,
+            None,
+            ObjectType::Executable,
+            &context,
+            &state,
+            trusted_secs.is_some(),
+        );
+
+        let mut out = EvalOutput {
+            events: Vec::new(),
+            decision: decision.clone(),
+            learning: None,
+        };
+
+        // Feed learning recorder with full bridged facts (#70).
+        let mut learned = false;
+        if let Some(learning) = &self.learning {
+            let snap = active.policy();
+            let view = PolicyView {
+                snapshot: &snap,
+                state: &state,
+                revision: active.policy_version(),
+                trusted_now: trusted_secs,
+            };
+            let obs = Observation {
+                object_type: ObjectType::Executable,
+                facts: bridged.facts.clone(),
+                variables: self.variables.clone(),
+                user_sid: process.token.user_sid.clone(),
+                ancestors: None,
+                loaded_by_learned: false,
+                at,
+            };
+            let status = learning.observe(&view, &obs);
+            learned = status == Observed::Learned;
+            out.learning = Some(status);
+        }
+
+        self.track_process(
+            process.key,
+            TrackedProcess {
+                image_path: path.to_owned(),
+                user_sid: process.token.user_sid.clone(),
+                learned,
+            },
+        );
+
+        if let Some(dec) = decision
+            && let Some(mut ev) = build_decision_event(
+                EventType::ExecDecision,
+                ObjectType::Executable,
+                &active,
+                &dec,
+                &bridged.facts,
+                Some(path),
+                at,
+            )
+        {
+            ev.process = Some(start_fields(process, ancestry.first().copied()));
+            ev.user = process
+                .token
+                .user_sid
+                .as_deref()
+                .and_then(|s| s.parse::<Sid>().ok())
+                .map(|sid| User {
+                    sid: Some(sid),
+                    session_id: process.session_id,
+                    elevated: process.token.elevated,
+                    ..User::default()
+                });
+            out.events.push(ev);
+        }
+
+        if identity
+            .as_ref()
+            .is_some_and(|id| id.masquerade.score >= MASQUERADE_THRESHOLD)
+        {
+            let msg = format!("Masquerade signal detected on executed image `{path}`.");
+            if let Some(ev) = new_event(
+                EventType::AgentTamper,
+                EventOutcome::Info,
+                "masquerade",
+                &msg,
+                at,
+            ) {
+                self.counters
+                    .image_mismatches
+                    .fetch_add(1, Ordering::Relaxed);
+                out.events.push(ev);
+            }
+        }
+
+        out
+    }
+
+    fn handle_image_load(&self, load: &ImageLoad) -> EvalOutput {
+        let path = load
+            .image_path_normalised
+            .as_deref()
+            .unwrap_or(&load.image_path);
+        let at = Timestamp::from_unix_micros(load.time.0).unwrap_or(Timestamp::MIN);
+        let mut out = EvalOutput::default();
+
+        let tracked = load.process.and_then(|key| {
+            self.processes
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get(&key)
+                .cloned()
+        });
+
+        // #59 image-hijack detection: an Executable image load whose path
+        // disagrees with the process's recorded start image path.
+        if load.kind == ImageKind::Executable
+            && let Some(ref proc_rec) = tracked
+            && !proc_rec.image_path.eq_ignore_ascii_case(path)
+        {
+            self.counters
+                .image_mismatches
+                .fetch_add(1, Ordering::Relaxed);
+            let msg = format!(
+                "Loaded executable image `{path}` disagrees with process start image `{}`.",
+                proc_rec.image_path
+            );
+            if let Some(ev) = new_event(
+                EventType::AgentTamper,
+                EventOutcome::Info,
+                "image_mismatch",
+                &msg,
+                at,
+            ) {
+                out.events.push(ev);
+            }
+        }
+
+        let (object_type, event_type) = match load.kind {
+            ImageKind::Driver => (ObjectType::Driver, EventType::DriverDecision),
+            ImageKind::Library => (ObjectType::Library, EventType::LibraryDecision),
+            ImageKind::Executable => (ObjectType::Executable, EventType::ExecDecision),
+        };
+
+        let active = self.policy_cache.current();
+        let state = self.device_state(&active);
+        let trusted_secs = self.trusted_now_secs();
+        let user_sid = tracked.as_ref().and_then(|p| p.user_sid.clone());
+        let context = EvaluationContext {
+            user: UserContext {
+                sid: user_sid.clone(),
+                ..UserContext::default()
+            },
+            ..EvaluationContext::default()
+        };
+        let pe_hint = if load.checksum != 0 || load.time_date_stamp != 0 {
+            Some((load.checksum, load.time_date_stamp))
+        } else {
+            None
+        };
+
+        let (_identity, bridged, decision) = self.resolve_and_evaluate(
+            &active,
+            path,
+            pe_hint,
+            object_type,
+            &context,
+            &state,
+            trusted_secs.is_some(),
+        );
+
+        if let Some(learning) = &self.learning {
+            let snap = active.policy();
+            let view = PolicyView {
+                snapshot: &snap,
+                state: &state,
+                revision: active.policy_version(),
+                trusted_now: trusted_secs,
+            };
+            let obs = Observation {
+                object_type,
+                facts: bridged.facts.clone(),
+                variables: self.variables.clone(),
+                user_sid,
+                ancestors: tracked.as_ref().map(|p| vec![p.image_path.clone()]),
+                loaded_by_learned: tracked.as_ref().is_some_and(|p| p.learned),
+                at,
+            };
+            out.learning = Some(learning.observe(&view, &obs));
+        }
+
+        if let Some(ref dec) = decision
+            && let Some(ev) = build_decision_event(
+                event_type,
+                object_type,
+                &active,
+                dec,
+                &bridged.facts,
+                Some(path),
+                at,
+            )
+        {
+            out.events.push(ev);
+        }
+        out.decision = decision;
+        out
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_and_evaluate(
+        &self,
+        active: &Active,
+        path: &str,
+        pe_hint: Option<(u32, u32)>,
+        object_type: ObjectType,
+        context: &EvaluationContext,
+        state: &DeviceState,
+        trusted: bool,
+    ) -> (
+        Option<FileIdentity>,
+        crate::facts::Bridged,
+        Option<Decision>,
+    ) {
+        self.counters.evaluated.fetch_add(1, Ordering::Relaxed);
+        let snap = active.policy();
+        let settings = &snap.policy().document().policy.settings;
+        let Ok(admin_sids) = admin_sids_from_policy(settings) else {
+            // Fail closed if policy has a malformed admin SID.
+            tracing::error!("malformed admin_sids in active policy; failing closed");
+            let empty = crate::facts::Bridged::default();
+            let req = empty.request(
+                object_type,
+                &self.variables,
+                context,
+                state,
+                self.next_trace_id(),
+            );
+            let adapter = EngineClockAdapter {
+                clock: self.clock.as_ref(),
+                trusted,
+            };
+            let decision = extract_decision(active.evaluate(&req, &adapter).outcome);
+            return (None, empty, decision);
+        };
+
+        let cache_key = IdentityCacheKey::new(path, pe_hint);
+        let (mut have_tiers, mut identity) = {
+            let mut cache = self.cache.lock().unwrap_or_else(PoisonError::into_inner);
+            match cache.get(&cache_key) {
+                Some((tiers, id)) => (tiers, Some(id)),
+                None => (Tiers::EMPTY, None),
+            }
+        };
+
+        // Initial T0 stat pass on cache miss so path facts are populated.
+        if identity.is_none() {
+            let initial = Tiers::only(Tier::Stat);
+            if let Some(id) = self.identifier.identify(path, initial, &admin_sids) {
+                have_tiers = initial;
+                identity = Some(id.clone());
+                self.cache
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .insert(cache_key.clone(), have_tiers, id);
+            }
+        }
+
+        let adapter = EngineClockAdapter {
+            clock: self.clock.as_ref(),
+            trusted,
+        };
+        let trace_id = self.next_trace_id();
+        let merge_ctx_trust = TrustConfig::default();
+        let merge_ctx_rev = RevocationSet::default();
+        let merge_ctx_val = ValidityPolicy::default();
+        let merge_ctx_prot = ProtectedList::default();
+
+        let mut bridged = identity
+            .as_ref()
+            .map(|id| from_identity(id, &self.volumes))
+            .unwrap_or_default();
+
+        for _ in 0..MAX_EVAL_ROUNDS {
+            let req = bridged.request(object_type, &self.variables, context, state, trace_id);
+            let verdict = active.evaluate(&req, &adapter);
+            match verdict.outcome {
+                EngineOutcome::Decided(decided) => {
+                    return (identity, bridged, decided.map(|d| (*d).clone()));
+                }
+                EngineOutcome::TimedOut { decision, .. } => {
+                    return (identity, bridged, Some(decision));
+                }
+                EngineOutcome::NeedFacts(need) => {
+                    let want = tiers_for_fact_set(need.0);
+                    let to_fetch = missing_tiers(have_tiers, want);
+                    if to_fetch == Tiers::EMPTY {
+                        // Already computed those tiers; mark them computed so
+                        // absent fields read as unknown (fail closed).
+                        bridged.computed |= need.0;
+                        continue;
+                    }
+                    let next_tiers = have_tiers.union(to_fetch);
+                    let fetched = self.identifier.identify(path, next_tiers, &admin_sids);
+                    have_tiers = next_tiers;
+                    match (identity.as_mut(), fetched) {
+                        (Some(existing), Some(newer)) => {
+                            let now_secs = self.clock.now_utc().0.div_euclid(1_000_000);
+                            let merge_ctx = IdentityContext {
+                                code_trust: &merge_ctx_trust,
+                                tsa_trust: &merge_ctx_trust,
+                                catalogs: None,
+                                revocation: &merge_ctx_rev,
+                                validity: &merge_ctx_val,
+                                now: now_secs,
+                                clock_floor: None,
+                                protected: &merge_ctx_prot,
+                                known_folders: None,
+                                flat_algorithms: AlgorithmSet::default(),
+                                hash_options: HashOptions::default(),
+                                max_in_memory: MAX_IN_MEMORY,
+                                content_rules: None,
+                                admin_sids: Some(&admin_sids),
+                            };
+                            if !existing.merge(newer.clone(), &merge_ctx) {
+                                // File changed between tiers: adopt the newer
+                                // record rather than blending two versions.
+                                *existing = newer;
+                            }
+                            let updated = existing.clone();
+                            self.cache
+                                .lock()
+                                .unwrap_or_else(PoisonError::into_inner)
+                                .insert(cache_key.clone(), have_tiers, updated);
+                            bridged = from_identity(existing, &self.volumes);
+                            bridged.computed |= need.0;
+                        }
+                        (None, Some(newer)) => {
+                            self.cache
+                                .lock()
+                                .unwrap_or_else(PoisonError::into_inner)
+                                .insert(cache_key.clone(), have_tiers, newer.clone());
+                            bridged = from_identity(&newer, &self.volumes);
+                            bridged.computed |= need.0;
+                            identity = Some(newer);
+                        }
+                        (_, None) => {
+                            // Unreadable / gone: mark requested classes as
+                            // attempted so missing facts fail closed as unknown.
+                            bridged.computed |= need.0;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Bounded-loop fallback: mark all remaining facts computed and decide
+        // once so we never spin and always fail closed.
+        bridged.computed = FactSet::ALL;
+        let req = bridged.request(object_type, &self.variables, context, state, trace_id);
+        let decision = extract_decision(active.evaluate(&req, &adapter).outcome);
+        (identity, bridged, decision)
+    }
+
+    fn device_state(&self, active: &Active) -> DeviceState {
+        if let Some(mode) = &self.mode {
+            return mode.device_state();
+        }
+        DeviceState::of(&active.policy().policy().document().policy)
+    }
+
+    fn trusted_now_secs(&self) -> Option<i64> {
+        self.trusted_time
+            .as_ref()
+            .and_then(|t| t.now_secs(self.clock.monotonic()))
+    }
+
+    fn next_trace_id(&self) -> TraceId {
+        let seq = self.trace_seq.fetch_add(1, Ordering::Relaxed);
+        let mut bytes = [0u8; 16];
+        bytes[8..16].copy_from_slice(&seq.to_be_bytes());
+        TraceId(bytes)
+    }
+
+    fn track_process(&self, key: ProcessKey, info: TrackedProcess) {
+        let mut procs = self
+            .processes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if procs.len() >= MAX_TRACKED_PROCESSES
+            && let Some(oldest) = procs.keys().next().copied()
+        {
+            procs.remove(&oldest);
+        }
+        procs.insert(key, info);
+    }
+}
+
+fn extract_decision(outcome: EngineOutcome) -> Option<Decision> {
+    match outcome {
+        EngineOutcome::Decided(d) => d.map(|dec| (*dec).clone()),
+        EngineOutcome::TimedOut { decision, .. } => Some(decision),
+        EngineOutcome::NeedFacts(_) => None,
+    }
+}
+
+fn build_decision_event(
+    event_type: EventType,
+    object_type: ObjectType,
+    active: &Active,
+    decision: &Decision,
+    facts: &palisade_policy::facts::ObjectFacts,
+    fallback_path: Option<&str>,
+    at: Timestamp,
+) -> Option<Event> {
+    if decision.outcome() == PolicyOutcome::Ignored {
+        return None;
+    }
+    let (outcome, action, summary) = match decision.outcome() {
+        PolicyOutcome::Allowed | PolicyOutcome::AllowedOverride => (
+            EventOutcome::Allowed,
+            "allow",
+            "Execution allowed by policy.",
+        ),
+        PolicyOutcome::Blocked | PolicyOutcome::PendingUser => (
+            EventOutcome::Blocked,
+            "block",
+            "Execution blocked by policy.",
+        ),
+        PolicyOutcome::AllowedAudit => (
+            EventOutcome::Audited,
+            "would_block",
+            "Execution allowed in non-enforcing mode; enforce mode would block.",
+        ),
+        PolicyOutcome::Ignored => return None,
+    };
+    let mut ev = new_event(event_type, outcome, action, summary, at)?;
+    ev.mode = EventMode::from_policy_mode(decision.mode());
+
+    let mut policy_ref = PolicyRef {
+        version: (active.policy_version() > 0).then_some(active.policy_version()),
+        hash: active.bundle_sha256(),
+        ..PolicyRef::default()
+    };
+    if let Some(matched) = decision.matched_rule() {
+        policy_ref.rule_id = Some(matched.rule_id);
+        policy_ref.rule_name = matched
+            .display_id
+            .as_ref()
+            .and_then(|d| Name::new(d.to_string()).ok());
+    }
+    ev.policy = Some(policy_ref);
+
+    let path_str = facts
+        .path
+        .as_ref()
+        .map(|p| p.path.as_str())
+        .or(fallback_path);
+    ev.file = Some(File {
+        path_normalised: path_str.and_then(|p| LongText::new(p).ok()),
+        object_type: Some(object_type),
+        hashes: Hashes {
+            sha256: facts
+                .get(PolicyField::HashSha256)
+                .and_then(|h| h.parse::<Sha256Hex>().ok()),
+            authenticode_sha256: facts
+                .get(PolicyField::HashAuthenticodeSha256)
+                .and_then(|h| h.parse::<Sha256Hex>().ok()),
+            ..Hashes::default()
+        },
+        user_writable_location: facts.path.as_ref().and_then(|p| p.user_writable),
+        ..File::default()
+    });
+    Some(ev)
+}
+
+/// A [`TelemetrySink`] that evaluates process starts and image loads through
+/// [`ExecutionEvaluator`] and forwards both raw `process.created` events and
+/// policy decision / tamper events to [`Intake`].
+#[derive(Clone, Debug)]
+pub struct EvaluatingSink {
+    evaluator: Arc<ExecutionEvaluator>,
+    intake: Intake,
+}
+
+impl EvaluatingSink {
+    /// Creates an evaluating sink backed by `evaluator` and `intake`.
+    #[must_use]
+    pub const fn new(evaluator: Arc<ExecutionEvaluator>, intake: Intake) -> Self {
+        Self { evaluator, intake }
+    }
+
+    /// The underlying evaluator.
+    #[must_use]
+    pub fn evaluator(&self) -> &Arc<ExecutionEvaluator> {
+        &self.evaluator
+    }
+}
+
+impl TelemetrySink for EvaluatingSink {
+    fn offer(&self, event: TelemetryEvent) -> bool {
+        let output = self.evaluator.evaluate_event(&event);
+        let mut all_ok = true;
+        if matches!(event, TelemetryEvent::ProcessStart { .. }) {
+            all_ok &= <Intake as TelemetrySink>::offer(&self.intake, event);
+        }
+        for ev in output.events {
+            if self.intake.offer(ev) {
+                self.evaluator
+                    .counters
+                    .emitted
+                    .fetch_add(1, Ordering::Relaxed);
+            } else {
+                self.evaluator
+                    .counters
+                    .dropped
+                    .fetch_add(1, Ordering::Relaxed);
+                all_ok = false;
+            }
+        }
+        all_ok
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use palisade_fileid::identity::identify_bytes;
+
+    fn empty_id() -> FileIdentity {
+        let ctx = IdentityContext::untrusted(0);
+        identify_bytes(b"", None, Tiers::EMPTY, &ctx)
+    }
+
+    #[test]
+    fn tiers_for_fact_set_maps_every_round() {
+        assert_eq!(tiers_for_fact_set(FactSet::HASHES), Tiers::only(Tier::Hash));
+        let sig = tiers_for_fact_set(FactSet::SIGNERS);
+        assert!(sig.contains(Tier::Classify));
+        assert!(sig.contains(Tier::Hash));
+        assert!(sig.contains(Tier::Trust));
+        let meta = tiers_for_fact_set(FactSet::METADATA);
+        assert!(meta.contains(Tier::Classify));
+        assert!(meta.contains(Tier::Deep));
+        assert_eq!(
+            tiers_for_fact_set(FactSet::PATH_ACL),
+            Tiers::only(Tier::Context)
+        );
+    }
+
+    #[test]
+    fn identity_cache_evicts_oldest_when_full() {
+        let mut cache = IdentityCache::new(2);
+        let k1 = IdentityCacheKey::new(r"C:\a.exe", None);
+        let k2 = IdentityCacheKey::new(r"C:\b.exe", None);
+        let k3 = IdentityCacheKey::new(r"C:\c.exe", None);
+
+        cache.insert(k1.clone(), Tiers::only(Tier::Stat), empty_id());
+        cache.insert(k2.clone(), Tiers::only(Tier::Stat), empty_id());
+        assert_eq!(cache.len(), 2);
+        assert!(cache.get(&k1).is_some());
+        assert_eq!(cache.hits(), 1);
+
+        cache.insert(k3.clone(), Tiers::only(Tier::Hash), empty_id());
+        assert_eq!(cache.len(), 2);
+        assert!(cache.get(&k1).is_none());
+        assert!(cache.get(&k2).is_some());
+        assert!(cache.get(&k3).is_some());
+        assert_eq!(cache.misses(), 1);
+    }
+}
