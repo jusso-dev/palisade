@@ -37,7 +37,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-04bb1670.js";
+            window.path_to_searchindex_js = "searchindex-702dc412.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-36291b1a.js"></script>
@@ -5779,6 +5779,8 @@ Options:
        palisade-agent --seal-image
        palisade-agent --unlock-stop=&lt;token&gt; | --unlock-uninstall=&lt;token&gt;
        palisade-agent --status | --show-config [--config &lt;path&gt;]
+       palisade-agent --explain &lt;file&gt; [--json] [--config &lt;path&gt;]
+       palisade-agent --policy-import &lt;bundle&gt; [--config &lt;path&gt;]
        palisade-agent --support-bundle &lt;dir&gt; [--config &lt;path&gt;]
        palisade-agent --help | --version
 
@@ -5810,15 +5812,20 @@ Modes:
                      minute) and exit 0 healthy, 1 degraded, 3 unhealthy
                      or unprotected, 4 unknown (no recent check).
   --show-config      Print the effective configuration, secrets redacted.
+  --explain &lt;file&gt;   Explain what the active policy decides for &lt;file&gt;,
+                     including matching rules and recent 24h traces (#61, #67).
+  --policy-import &lt;bundle&gt;
+                     Verify and activate an offline signed policy bundle (#61).
   --support-bundle &lt;dir&gt;
                      Write a support bundle into the new directory &lt;dir&gt;:
-                     versions, redacted configuration, health and redacted
-                     logs. Never secrets, tokens or keys.
+                     versions, redacted configuration, health, redacted
+                     traces and redacted logs. Never secrets, tokens or keys.
 
 Options:
   --config &lt;path&gt;    Configuration file. Without it, the agent reads
                      %ProgramData%\Palisade\agent.toml on Windows if it
                      exists, and uses built-in defaults otherwise.
+  --json             Format --explain output as JSON.
   --scenario &lt;path&gt;  The scenario for --simulate. Without it, the built-in
                      scenario runs.
   -h, --help         Print this help.

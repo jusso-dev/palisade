@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["DEFAULT_TTL_MICROS","MAX_CACHED_USERS","MAX_GROUPS_PER_USER"],"enum":["GroupOfflineBehavior","GroupResolution"],"struct":["GroupCache","GroupCacheStats"]};
