@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["MAX_RULE_HIT_ENTRIES"],"enum":["DropField"],"struct":["EventFilter","RedactionProfile","RuleHitCounts","RuleHits"]};

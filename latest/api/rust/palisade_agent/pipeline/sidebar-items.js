@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"fn":["fixed_uuid"],"mod":["aggregate","chain","core","crc32c","intake","segment","spool","storage","subsystem","throttle","upload"]};
+window.SIDEBAR_ITEMS = {"fn":["fixed_uuid"],"mod":["aggregate","chain","core","crc32c","filter","intake","segment","spool","storage","subsystem","throttle","upload"]};

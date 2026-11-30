@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"fn":["new_event"],"struct":["ClockState","EventIds","Identity","Pipeline","PipelineSettings","PipelineStats"]};
+window.SIDEBAR_ITEMS = {"constant":["MAX_CLOCK_SKEW_MS"],"fn":["new_event"],"struct":["ClockState","EventIds","Identity","Pipeline","PipelineSettings","PipelineStats"]};
