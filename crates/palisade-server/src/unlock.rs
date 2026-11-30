@@ -28,7 +28,7 @@ use std::str::FromStr;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use axum::extract::{Path, RawQuery, State};
-use axum::http::{HeaderMap, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
@@ -177,13 +177,13 @@ pub struct UnlockTokenRecord {
 }
 
 impl UnlockTokenRecord {
-    /// Effective status at `now` (treats an `Active` token whose `expires` has
-    /// passed as [`TokenStatus::Expired`]).
+    /// Effective status at `now` (treats an `Active` token — or a reusable
+    /// `Used` token — whose `expires` has passed as [`TokenStatus::Expired`]).
     #[must_use]
     pub const fn effective_status(&self, now: Timestamp) -> TokenStatus {
-        if matches!(self.status, TokenStatus::Active)
-            && now.unix_micros() >= self.expires.unix_micros()
-        {
+        let can_expire = matches!(self.status, TokenStatus::Active)
+            || (matches!(self.status, TokenStatus::Used) && !self.single_use);
+        if can_expire && now.unix_micros() >= self.expires.unix_micros() {
             TokenStatus::Expired
         } else {
             self.status
@@ -276,6 +276,24 @@ pub struct GroupStopCodeSummary {
     pub rotated_at: String,
     /// Administrator who last rotated the code.
     pub rotated_by: String,
+}
+
+/// Revealed per-group stop code paired with metadata from the same stored
+/// record. `Debug` never prints the secret code.
+pub struct RevealedGroupStopCode {
+    /// Non-secret metadata from the same record that was decrypted.
+    pub summary: GroupStopCodeSummary,
+    /// Decrypted plaintext stop code, wiped on drop.
+    pub code: Secret<String>,
+}
+
+impl fmt::Debug for RevealedGroupStopCode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RevealedGroupStopCode")
+            .field("summary", &self.summary)
+            .field("code", &REDACTED)
+            .finish()
+    }
 }
 
 /// Action recorded in the immutable unlock audit trail.
@@ -398,9 +416,14 @@ pub trait UnlockStore: Send + Sync + fmt::Debug {
     fn insert_token(&self, record: UnlockTokenRecord);
     /// Looks up a token record belonging to `tenant`.
     fn get_token(&self, tenant: TenantId, id: Uuid7) -> Option<UnlockTokenRecord>;
-    /// Updates an existing token record belonging to `tenant`. Returns `true`
-    /// if updated.
-    fn update_token(&self, record: UnlockTokenRecord) -> bool;
+    /// Conditionally updates an existing token record belonging to `tenant`
+    /// only if its stored status still equals `expected_status`. Returns
+    /// `true` if the transition was committed.
+    fn compare_and_update_token(
+        &self,
+        expected_status: TokenStatus,
+        record: UnlockTokenRecord,
+    ) -> bool;
     /// Lists all token records belonging to `tenant`, optionally filtered to
     /// `device`.
     fn list_tokens(&self, tenant: TenantId, device: Option<HostId>) -> Vec<UnlockTokenRecord>;
@@ -416,8 +439,14 @@ pub trait UnlockStore: Send + Sync + fmt::Debug {
         device: HostId,
         nonces: &[[u8; 16]],
     ) -> Vec<Uuid7>;
-    /// Marks the token matching `(tenant, device, nonce)` as
-    /// [`TokenStatus::Used`] at `used_at`. Returns its record if found.
+    /// Records redemption of the token matching `(tenant, device, nonce)` at
+    /// `used_at`.
+    ///
+    /// - Single-use tokens already recorded as used are a no-op (`None`).
+    /// - Revoked tokens (`RevokedPendingCheckin` / `Revoked`) keep their
+    ///   revocation status so pending revocations stay queued for check-in.
+    /// - Reusable (`!single_use`) tokens record `used_at` while remaining
+    ///   `Active` (and revocable) until expiry.
     fn mark_used(
         &self,
         tenant: TenantId,
@@ -425,8 +454,10 @@ pub trait UnlockStore: Send + Sync + fmt::Debug {
         nonce: &[u8; 16],
         used_at: Timestamp,
     ) -> Option<UnlockTokenRecord>;
-    /// Stores or replaces a group stop code record.
-    fn put_group_stop_code(&self, record: GroupStopCodeRecord);
+    /// Atomically stores a rotated group stop code record, assigning
+    /// `version = prev.version + 1` (or `1` on first insert) under the same
+    /// lock/transaction as the write, and returns the stored record.
+    fn rotate_group_stop_code(&self, record: GroupStopCodeRecord) -> GroupStopCodeRecord;
     /// Looks up a group stop code record for `(tenant, group_id)`.
     fn get_group_stop_code(&self, tenant: TenantId, group_id: Uuid7)
     -> Option<GroupStopCodeRecord>;
@@ -473,10 +504,15 @@ impl UnlockStore for MemoryUnlockStore {
             .cloned()
     }
 
-    fn update_token(&self, record: UnlockTokenRecord) -> bool {
+    fn compare_and_update_token(
+        &self,
+        expected_status: TokenStatus,
+        record: UnlockTokenRecord,
+    ) -> bool {
         let mut guard = self.lock();
         if let Some(existing) = guard.tokens.get_mut(&record.id)
             && existing.tenant == record.tenant
+            && existing.status == expected_status
         {
             *existing = record;
             return true;
@@ -537,18 +573,34 @@ impl UnlockStore for MemoryUnlockStore {
         let mut guard = self.lock();
         for rec in guard.tokens.values_mut() {
             if rec.tenant == tenant && rec.device == device && &rec.nonce == nonce {
-                rec.status = TokenStatus::Used;
+                if rec.single_use && rec.used_at.is_some() {
+                    return None;
+                }
                 rec.used_at = Some(used_at);
+                if rec.single_use
+                    && !matches!(
+                        rec.status,
+                        TokenStatus::RevokedPendingCheckin | TokenStatus::Revoked
+                    )
+                {
+                    rec.status = TokenStatus::Used;
+                }
                 return Some(rec.clone());
             }
         }
         None
     }
 
-    fn put_group_stop_code(&self, record: GroupStopCodeRecord) {
-        self.lock()
+    fn rotate_group_stop_code(&self, mut record: GroupStopCodeRecord) -> GroupStopCodeRecord {
+        let mut guard = self.lock();
+        let key = (record.tenant, record.group_id);
+        let next_version = guard
             .group_stop_codes
-            .insert((record.tenant, record.group_id), record);
+            .get(&key)
+            .map_or(1, |prev| prev.version.saturating_add(1));
+        record.version = next_version;
+        guard.group_stop_codes.insert(key, record.clone());
+        record
     }
 
     fn get_group_stop_code(
@@ -820,7 +872,14 @@ impl UnlockService {
         record.approver = Some(approver);
         record.approved_at = Some(now);
         record.status = TokenStatus::Active;
-        self.store.update_token(record.clone());
+        if !self
+            .store
+            .compare_and_update_token(TokenStatus::PendingApproval, record.clone())
+        {
+            return Err(UnlockError::InvalidState(
+                "unlock token is no longer pending approval",
+            ));
+        }
 
         self.store.append_audit(UnlockAuditEntry {
             at: now.to_string(),
@@ -860,6 +919,7 @@ impl UnlockService {
             .store
             .get_token(tenant, token_id)
             .ok_or(UnlockError::NotFound("unlock token"))?;
+        let expected_status = record.status;
         let next_status = match record.effective_status(now) {
             TokenStatus::PendingApproval => TokenStatus::Revoked,
             TokenStatus::Active => TokenStatus::RevokedPendingCheckin,
@@ -867,9 +927,13 @@ impl UnlockService {
                 return Err(UnlockError::InvalidState("unlock token is already revoked"));
             }
             TokenStatus::Used => {
-                return Err(UnlockError::InvalidState(
-                    "unlock token was already redeemed",
-                ));
+                if !record.single_use {
+                    TokenStatus::RevokedPendingCheckin
+                } else {
+                    return Err(UnlockError::InvalidState(
+                        "unlock token was already redeemed",
+                    ));
+                }
             }
             TokenStatus::Expired => {
                 return Err(UnlockError::InvalidState(
@@ -880,7 +944,14 @@ impl UnlockService {
         record.status = next_status;
         record.revoked_at = Some(now);
         record.revoked_by = Some(actor);
-        self.store.update_token(record.clone());
+        if !self
+            .store
+            .compare_and_update_token(expected_status, record.clone())
+        {
+            return Err(UnlockError::InvalidState(
+                "unlock token state changed concurrently",
+            ));
+        }
 
         self.store.append_audit(UnlockAuditEntry {
             at: now.to_string(),
@@ -1043,20 +1114,15 @@ impl UnlockService {
         } else {
             None
         };
-        let next_version = self
-            .store
-            .get_group_stop_code(tenant, group_id)
-            .map_or(1, |prev| prev.version.saturating_add(1));
-        let record = GroupStopCodeRecord {
+        let record = self.store.rotate_group_stop_code(GroupStopCodeRecord {
             tenant,
             group_id,
             hash,
             escrowed,
-            version: next_version,
+            version: 0,
             rotated_at: now,
             rotated_by: actor,
-        };
-        self.store.put_group_stop_code(record.clone());
+        });
         self.store.append_audit(UnlockAuditEntry {
             at: now.to_string(),
             tenant: tenant.0.to_string(),
@@ -1097,8 +1163,9 @@ impl UnlockService {
         })
     }
 
-    /// Reveals an escrowed per-group stop code and records an audit entry.
-    /// Callers MUST verify `agent.stopcode.read` permission first.
+    /// Reveals an escrowed per-group stop code and records an audit entry,
+    /// returning both the decrypted code and metadata from the same stored
+    /// record. Callers MUST verify `agent.stopcode.read` permission first.
     ///
     /// # Errors
     ///
@@ -1109,7 +1176,7 @@ impl UnlockService {
         tenant: TenantId,
         group_id: Uuid7,
         actor: Uuid7,
-    ) -> Result<Secret<String>, UnlockError> {
+    ) -> Result<RevealedGroupStopCode, UnlockError> {
         let now = self.clock.now();
         let rec = self
             .store
@@ -1140,7 +1207,17 @@ impl UnlockService {
             reason: None,
             ticket: None,
         });
-        Ok(Secret::new(plain))
+        Ok(RevealedGroupStopCode {
+            summary: GroupStopCodeSummary {
+                group_id: rec.group_id.to_string(),
+                code: REDACTED_CODE,
+                version: rec.version,
+                revealable: true,
+                rotated_at: rec.rotated_at.to_string(),
+                rotated_by: rec.rotated_by.to_string(),
+            },
+            code: Secret::new(plain),
+        })
     }
 
     /// Generates and escrows a per-device 256-bit daily-code secret (#222 C),
@@ -1202,6 +1279,11 @@ impl UnlockService {
         ticket: Option<String>,
     ) -> Result<(UtcDay, Secret<String>), UnlockError> {
         let now = self.clock.now();
+        if ops.iter().count() != 1 {
+            return Err(UnlockError::InvalidRequest(
+                "daily code must specify exactly one operation".to_owned(),
+            ));
+        }
         validate_reason_and_ticket(&reason, ticket.as_deref(), self.policy.require_ticket)?;
         let sealed = self
             .store
@@ -1358,7 +1440,7 @@ impl UnlockRoutes {
                     "invalid or expired admin credentials",
                 )),
             })?;
-        let actor = actor_uuid(headers, &verified)?;
+        let actor = actor_uuid(&verified)?;
         Ok((verified, actor))
     }
 }
@@ -1369,28 +1451,41 @@ fn problem(status: StatusCode, detail: impl Into<String>) -> Response {
     p.into_response()
 }
 
+fn no_store_json(status: StatusCode, body: serde_json::Value) -> Response {
+    let mut resp = (status, Json(body)).into_response();
+    resp.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    resp
+}
+
 fn query_param<'a>(raw_query: Option<&'a str>, key: &str) -> Option<&'a str> {
     raw_query?.split('&').find_map(|pair| {
-        let (k, v) = pair.split_once('=')?;
-        (k == key && !v.is_empty()).then_some(v)
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        (k == key).then_some(v)
     })
 }
 
-fn actor_uuid(headers: &HeaderMap, verified: &VerifiedToken) -> Result<Uuid7, Box<Response>> {
-    if let Some(raw) = headers
-        .get("x-palisade-actor-id")
-        .and_then(|v| v.to_str().ok())
-    {
-        return Uuid7::from_str(raw).map_err(|_| {
-            Box::new(problem(
-                StatusCode::BAD_REQUEST,
-                "invalid x-palisade-actor-id UUIDv7",
-            ))
-        });
+/// Derives the authenticated administrator's [`Uuid7`] strictly from the
+/// verified token principal (`created_by`, falling back to `id` if empty).
+/// Client-supplied headers are never trusted for audit identity or four-eyes
+/// checks.
+fn actor_uuid(verified: &VerifiedToken) -> Result<Uuid7, Box<Response>> {
+    let principal = verified.created_by.trim();
+    if let Ok(explicit) = Uuid7::from_str(principal) {
+        return Ok(explicit);
     }
-    // Derive a deterministic synthetic UUIDv7 from the verified admin token ID
-    // when no explicit actor UUID header is supplied.
-    let digest = palisade_proto::secrets::sha256_hex(verified.id.as_bytes());
+    let key = if principal.is_empty() {
+        format!(
+            "palisade-admin-token-v1\x00{}\x00{}",
+            verified.tenant.0, verified.id
+        )
+    } else {
+        format!(
+            "palisade-admin-principal-v1\x00{}\x00{principal}",
+            verified.tenant.0
+        )
+    };
+    let digest = palisade_proto::secrets::sha256_hex(key.as_bytes());
     let mut b = *digest
         .as_bytes()
         .split_first_chunk::<16>()
@@ -1504,14 +1599,13 @@ async fn http_issue_token(
         lifetime_secs: body.lifetime_secs,
         single_use: body.single_use,
     }) {
-        Ok(IssueOutcome::Issued(issued)) => (
+        Ok(IssueOutcome::Issued(issued)) => no_store_json(
             StatusCode::CREATED,
-            Json(json!({
+            json!({
                 "token": issued.token.expose(),
                 "record": token_record_json(&issued.record),
-            })),
-        )
-            .into_response(),
+            }),
+        ),
         Ok(IssueOutcome::PendingApproval(record)) => (
             StatusCode::ACCEPTED,
             Json(json!({
@@ -1537,14 +1631,13 @@ async fn http_approve_token(
         Err(resp) => return *resp,
     };
     match state.service.approve_token(tok.tenant, id, actor) {
-        Ok(issued) => (
+        Ok(issued) => no_store_json(
             StatusCode::OK,
-            Json(json!({
+            json!({
                 "token": issued.token.expose(),
                 "record": token_record_json(&issued.record),
-            })),
-        )
-            .into_response(),
+            }),
+        ),
         Err(err) => unlock_err_response(err),
     }
 }
@@ -1675,25 +1768,20 @@ async fn http_get_group_stop_code(
         Err(resp) => return *resp,
     };
     if reveal {
-        let summary = match state.service.group_stop_code_summary(tok.tenant, group_id) {
-            Ok(s) => s,
-            Err(err) => return unlock_err_response(err),
-        };
         match state
             .service
             .reveal_group_stop_code(tok.tenant, group_id, actor)
         {
-            Ok(code) => (
+            Ok(revealed) => no_store_json(
                 StatusCode::OK,
-                Json(json!({
-                    "group_id": summary.group_id,
-                    "code": code.expose(),
-                    "version": summary.version,
-                    "rotated_at": summary.rotated_at,
-                    "rotated_by": summary.rotated_by,
-                })),
-            )
-                .into_response(),
+                json!({
+                    "group_id": revealed.summary.group_id,
+                    "code": revealed.code.expose(),
+                    "version": revealed.summary.version,
+                    "rotated_at": revealed.summary.rotated_at,
+                    "rotated_by": revealed.summary.rotated_by,
+                }),
+            ),
             Err(err) => unlock_err_response(err),
         }
     } else {
@@ -1753,16 +1841,15 @@ async fn http_view_daily_code(
         body.reason,
         body.ticket,
     ) {
-        Ok((day, code)) => (
+        Ok((day, code)) => no_store_json(
             StatusCode::OK,
-            Json(json!({
+            json!({
                 "device_id": device.0.to_string(),
                 "day": day.format_iso(),
                 "ops": ops_labels(ops),
                 "code": code.expose(),
-            })),
-        )
-            .into_response(),
+            }),
+        ),
         Err(err) => unlock_err_response(err),
     }
 }
@@ -1862,7 +1949,12 @@ mod tests {
         }
     }
 
-    fn bearer(store: &MemoryTokenStore, tenant: TenantId, scopes: &[&str]) -> String {
+    fn bearer_as(
+        store: &MemoryTokenStore,
+        tenant: TenantId,
+        created_by: &str,
+        scopes: &[&str],
+    ) -> String {
         let issued = store
             .issue(
                 CreateTokenRequest {
@@ -1870,7 +1962,7 @@ mod tests {
                     env: "test".to_owned(),
                     scopes: scopes.iter().map(|s| (*s).to_owned()).collect(),
                     description: "test".to_owned(),
-                    created_by: "test".to_owned(),
+                    created_by: created_by.to_owned(),
                     expires_at: None,
                 },
                 now(),
@@ -2038,13 +2130,31 @@ mod tests {
             .service
             .reveal_group_stop_code(h.tenant, group, admin)
             .unwrap();
-        assert_eq!(revealed.expose().as_str(), "ProdGroup#99!");
+        assert_eq!(revealed.code.expose().as_str(), "ProdGroup#99!");
+        assert_eq!(revealed.summary.version, 1);
+        assert!(!format!("{revealed:?}").contains("ProdGroup#99!"));
 
-        // Enroll daily secret and verify server-derived daily code matches device-side verification.
+        // Multi-operation daily code requests are rejected because agents
+        // verify a single operation bit at a time.
         let device_secret = h
             .service
             .enroll_device_daily_secret(h.tenant, h.device, admin)
             .unwrap();
+        let multi_ops = Operations::new(&[Operation::Stop, Operation::Uninstall]).unwrap();
+        assert!(matches!(
+            h.service.view_daily_code(
+                h.tenant,
+                h.device,
+                admin,
+                multi_ops,
+                None,
+                "Multi-op rejected".to_owned(),
+                None,
+            ),
+            Err(UnlockError::InvalidRequest(_))
+        ));
+
+        // Server-derived single-op daily code matches device-side verification.
         let stop_ops = Operations::new(&[Operation::Stop]).unwrap();
         let (day, code) = h
             .service
@@ -2075,15 +2185,16 @@ mod tests {
             stop_code_iterations: MIN_ITERATIONS,
             ..UnlockPolicy::default()
         });
-        let admin_a_id = uuid(10).to_string();
-        let admin_b_id = uuid(11).to_string();
+        let admin_a = uuid(10).to_string();
+        let admin_b = uuid(11).to_string();
 
-        let issue_auth = bearer(&h.tokens, h.tenant, &[PERM_UNLOCK_ISSUE]);
-        let approve_auth = bearer(&h.tokens, h.tenant, &[PERM_UNLOCK_APPROVE]);
-        let audit_auth = bearer(&h.tokens, h.tenant, &[PERM_UNLOCK_AUDIT]);
-        let stop_write_auth = bearer(&h.tokens, h.tenant, &[PERM_STOPCODE_WRITE]);
-        let stop_read_auth = bearer(&h.tokens, h.tenant, &[PERM_STOPCODE_READ]);
-        let daily_auth = bearer(&h.tokens, h.tenant, &[PERM_DAILYCODE_VIEW]);
+        let issue_auth_a = bearer_as(&h.tokens, h.tenant, &admin_a, &[PERM_UNLOCK_ISSUE]);
+        let approve_auth_a = bearer_as(&h.tokens, h.tenant, &admin_a, &[PERM_UNLOCK_APPROVE]);
+        let approve_auth_b = bearer_as(&h.tokens, h.tenant, &admin_b, &[PERM_UNLOCK_APPROVE]);
+        let audit_auth = bearer_as(&h.tokens, h.tenant, &admin_a, &[PERM_UNLOCK_AUDIT]);
+        let stop_write_auth = bearer_as(&h.tokens, h.tenant, &admin_a, &[PERM_STOPCODE_WRITE]);
+        let stop_read_auth = bearer_as(&h.tokens, h.tenant, &admin_a, &[PERM_STOPCODE_READ]);
+        let daily_auth = bearer_as(&h.tokens, h.tenant, &admin_a, &[PERM_DAILYCODE_VIEW]);
 
         // Unauthenticated request gets 401.
         let resp = h
@@ -2106,7 +2217,7 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .uri("/api/v1/unlock-tokens")
-                    .header(header::AUTHORIZATION, &issue_auth)
+                    .header(header::AUTHORIZATION, &issue_auth_a)
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -2114,7 +2225,23 @@ mod tests {
             .unwrap();
         assert_eq!(resp.status(), StatusCode::FORBIDDEN);
 
-        // Issue Uninstall token -> 202 PendingApproval.
+        // Empty `device_id` query parameter is rejected with 400 rather than
+        // dropping the filter.
+        let resp = h
+            .router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/unlock-tokens?device_id=")
+                    .header(header::AUTHORIZATION, &audit_auth)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+        // Issue Uninstall token as admin A -> 202 PendingApproval.
         let resp = h
             .router
             .clone()
@@ -2122,8 +2249,7 @@ mod tests {
                 Request::builder()
                     .method("POST")
                     .uri(format!("/api/v1/devices/{}/unlock-tokens", h.device.0))
-                    .header(header::AUTHORIZATION, &issue_auth)
-                    .header("x-palisade-actor-id", &admin_a_id)
+                    .header(header::AUTHORIZATION, &issue_auth_a)
                     .header(header::CONTENT_TYPE, "application/json")
                     .body(Body::from(
                         r#"{"ops":["uninstall"],"reason":"Retire host","ticket":"CHG-7"}"#,
@@ -2137,7 +2263,8 @@ mod tests {
         let token_id = body["record"]["id"].as_str().unwrap().to_owned();
         assert!(body.get("token").is_none());
 
-        // Second admin approves -> 200 with signed token.
+        // Same admin A using a second token (even with a forged header) is
+        // blocked from self-approval -> 403.
         let resp = h
             .router
             .clone()
@@ -2145,14 +2272,37 @@ mod tests {
                 Request::builder()
                     .method("POST")
                     .uri(format!("/api/v1/unlock-tokens/{token_id}/approve"))
-                    .header(header::AUTHORIZATION, &approve_auth)
-                    .header("x-palisade-actor-id", &admin_b_id)
+                    .header(header::AUTHORIZATION, &approve_auth_a)
+                    .header("x-palisade-actor-id", &admin_b)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+        // Different authenticated admin B approves -> 200 with signed token
+        // and Cache-Control: no-store.
+        let resp = h
+            .router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/v1/unlock-tokens/{token_id}/approve"))
+                    .header(header::AUTHORIZATION, &approve_auth_b)
                     .body(Body::empty())
                     .unwrap(),
             )
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("no-store")
+        );
         let body = json_body(resp).await;
         assert!(body["token"].as_str().is_some());
 
@@ -2203,6 +2353,12 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("no-store")
+        );
         assert_eq!(json_body(resp).await["code"], "GroupSecret#42");
 
         // Enroll daily secret and fetch daily code over HTTP.
@@ -2227,6 +2383,12 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("no-store")
+        );
         let daily_json = json_body(resp).await;
         assert_eq!(daily_json["day"], "2026-11-30");
         assert_eq!(daily_json["code"].as_str().unwrap().len(), 11);
@@ -2249,5 +2411,109 @@ mod tests {
         assert_eq!(usage["active"], 1);
         assert_eq!(usage["stop_code_views"], 1);
         assert_eq!(usage["daily_code_views"], 1);
+    }
+
+    #[test]
+    fn late_redemption_preserves_revocation_and_reusable_tokens_stay_revocable() {
+        let h = harness(UnlockPolicy {
+            stop_code_iterations: MIN_ITERATIONS,
+            ..UnlockPolicy::default()
+        });
+        let admin = uuid(10);
+
+        // 1. Single-use token: repeated redemption report is a no-op.
+        let IssueOutcome::Issued(single) = h
+            .service
+            .issue_token(IssueTokenRequest {
+                tenant: h.tenant,
+                device: h.device,
+                issuer: admin,
+                ops: Operations::new(&[Operation::Stop]).unwrap(),
+                reason: "Single-use test".to_owned(),
+                ticket: None,
+                lifetime_secs: Some(3600),
+                single_use: true,
+            })
+            .unwrap()
+        else {
+            panic!("expected immediate issuance");
+        };
+        let first = h
+            .service
+            .record_token_used(h.tenant, h.device, &single.record.nonce)
+            .unwrap();
+        assert_eq!(first.status, TokenStatus::Used);
+        assert!(
+            h.service
+                .record_token_used(h.tenant, h.device, &single.record.nonce)
+                .is_none()
+        );
+        assert_eq!(
+            h.service
+                .revoke_token(h.tenant, single.record.id, admin, None)
+                .unwrap_err(),
+            UnlockError::InvalidState("unlock token was already redeemed")
+        );
+
+        // 2. Late redemption on a RevokedPendingCheckin token keeps its
+        // revocation state and pending nonce.
+        let IssueOutcome::Issued(rev_tok) = h
+            .service
+            .issue_token(IssueTokenRequest {
+                tenant: h.tenant,
+                device: h.device,
+                issuer: admin,
+                ops: Operations::new(&[Operation::Stop]).unwrap(),
+                reason: "Late redemption test".to_owned(),
+                ticket: None,
+                lifetime_secs: Some(3600),
+                single_use: true,
+            })
+            .unwrap()
+        else {
+            panic!("expected immediate issuance");
+        };
+        h.service
+            .revoke_token(h.tenant, rev_tok.record.id, admin, None)
+            .unwrap();
+        let late = h
+            .service
+            .record_token_used(h.tenant, h.device, &rev_tok.record.nonce)
+            .unwrap();
+        assert_eq!(late.status, TokenStatus::RevokedPendingCheckin);
+        assert!(late.used_at.is_some());
+        assert_eq!(
+            h.service.pending_revocations(h.tenant, h.device),
+            vec![rev_tok.record.nonce]
+        );
+
+        // 3. Reusable diagnostics token stays revocable after first use.
+        let IssueOutcome::Issued(reusable) = h
+            .service
+            .issue_token(IssueTokenRequest {
+                tenant: h.tenant,
+                device: h.device,
+                issuer: admin,
+                ops: Operations::new(&[Operation::Diagnostics]).unwrap(),
+                reason: "Reusable diagnostics".to_owned(),
+                ticket: None,
+                lifetime_secs: Some(3600),
+                single_use: false,
+            })
+            .unwrap()
+        else {
+            panic!("expected immediate issuance");
+        };
+        let used = h
+            .service
+            .record_token_used(h.tenant, h.device, &reusable.record.nonce)
+            .unwrap();
+        assert_eq!(used.status, TokenStatus::Active);
+        assert!(used.used_at.is_some());
+        let revoked = h
+            .service
+            .revoke_token(h.tenant, reusable.record.id, admin, None)
+            .unwrap();
+        assert_eq!(revoked.status, TokenStatus::RevokedPendingCheckin);
     }
 }

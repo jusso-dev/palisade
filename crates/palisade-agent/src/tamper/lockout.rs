@@ -169,9 +169,8 @@ impl CliLockout {
 
     fn prune_window(&mut self, now: MonotonicTime) {
         let win_us = duration_to_micros(self.policy.window);
-        let cutoff = now.0.saturating_sub(win_us);
         while let Some(front) = self.failures.front() {
-            if front.0 <= cutoff {
+            if now.0.saturating_sub(front.0) >= win_us {
                 self.failures.pop_front();
             } else {
                 break;
@@ -230,38 +229,63 @@ impl std::error::Error for LocalUnlockError {}
 
 /// Tracks redeemed `(UtcDay, Operation)` daily codes so each daily code is
 /// accepted at most once per day per operation (#222 mechanism C).
+///
+/// Tracks a monotonic high-water [`UtcDay`] so rolling the wall clock backward
+/// can never prune or permit replay of an already redeemed daily code.
 #[derive(Clone, Debug, Default)]
 pub struct DailyCodeTracker {
     used: Vec<(UtcDay, Operation)>,
+    high_water_day: Option<UtcDay>,
 }
 
 impl DailyCodeTracker {
-    /// Drops entries strictly older than `today - 2 days` (outside the maximum
-    /// `±1` day verification window).
+    /// Drops entries strictly older than `effective - 2 days` (outside the
+    /// maximum `±1` day verification window), where `effective` is the maximum
+    /// of `today` and the highest day seen so far.
     pub fn prune(&mut self, today: UtcDay) {
-        let cutoff = today.to_unix_days().saturating_sub(2);
+        let effective = match self.high_water_day {
+            Some(hw) if hw.to_unix_days() >= today.to_unix_days() => hw,
+            _ => {
+                self.high_water_day = Some(today);
+                today
+            }
+        };
+        let cutoff = effective.to_unix_days().saturating_sub(2);
         self.used.retain(|(day, _)| day.to_unix_days() > cutoff);
     }
 
-    /// Whether `(day, op)` has already been redeemed.
+    /// Whether `(day, op)` has already been redeemed or falls at or below the
+    /// pruned high-water cutoff (`high_water_day - 2 days`).
     #[must_use]
     pub fn was_used(&self, day: UtcDay, op: Operation) -> bool {
+        if let Some(hw) = self.high_water_day
+            && day.to_unix_days() <= hw.to_unix_days().saturating_sub(2)
+        {
+            return true;
+        }
         self.used.iter().any(|&(d, o)| d == day && o == op)
     }
 
-    /// Records `(day, op)` as redeemed, failing closed if the bounded set is
-    /// full.
+    /// Records `(day, op)` as redeemed, failing closed if already recorded,
+    /// behind the pruned high-water window, or if the bounded set is full.
     ///
     /// # Errors
     ///
-    /// [`LocalUnlockError::DailyCodeReplay`] if already recorded, or
-    /// [`LocalUnlockError::TrackerFull`] if at capacity.
+    /// [`LocalUnlockError::DailyCodeReplay`] if already recorded or older than
+    /// the pruned high-water window, or [`LocalUnlockError::TrackerFull`] if
+    /// at capacity.
     pub fn record(&mut self, day: UtcDay, op: Operation) -> Result<(), LocalUnlockError> {
         if self.was_used(day, op) {
             return Err(LocalUnlockError::DailyCodeReplay);
         }
         if self.used.len() >= MAX_DAILY_USES {
             return Err(LocalUnlockError::TrackerFull);
+        }
+        if self
+            .high_water_day
+            .is_none_or(|hw| day.to_unix_days() > hw.to_unix_days())
+        {
+            self.high_water_day = Some(day);
         }
         self.used.push((day, op));
         Ok(())
@@ -636,6 +660,78 @@ mod tests {
             TamperEventKind::GroupStopCodeUsed {
                 ops: Operation::Uninstall.bit(),
             }
+        );
+    }
+
+    #[test]
+    fn failures_at_monotonic_time_zero_count_toward_lockout() {
+        let mut lockout = CliLockout::with_defaults();
+        assert_eq!(
+            lockout.record_failure(MonotonicTime(0)),
+            FailureOutcome::Recorded {
+                attempts_in_window: 1,
+                remaining_attempts: 2,
+            }
+        );
+        assert_eq!(
+            lockout.record_failure(MonotonicTime(5 * MIN)),
+            FailureOutcome::Recorded {
+                attempts_in_window: 2,
+                remaining_attempts: 1,
+            }
+        );
+        assert!(matches!(
+            lockout.record_failure(MonotonicTime(10 * MIN)),
+            FailureOutcome::LockedOut { failures: 3, .. }
+        ));
+    }
+
+    #[test]
+    fn backward_clock_jump_cannot_replay_redeemed_daily_code() {
+        let sink = BoundedTamperSink::default();
+        let secret = DeviceSecret::from_bytes([0x5a; 32]);
+        let day1 = UtcDay::new(2026, 11, 30).unwrap();
+        let day5 = UtcDay::new(2026, 12, 4).unwrap();
+        let stop_ops = Operations::new(&[Operation::Stop]).unwrap();
+        let code = DailyCode::derive(&secret, day1, stop_ops).to_text();
+
+        let mut tracker = DailyCodeTracker::default();
+        let mut lockout = CliLockout::with_defaults();
+
+        // Redeem on day1.
+        assert_eq!(
+            redeem_daily_code(
+                &secret,
+                &code,
+                day1,
+                Operation::Stop,
+                1,
+                &mut tracker,
+                &mut lockout,
+                MonotonicTime(MIN),
+                100,
+                &sink,
+            ),
+            Ok(day1)
+        );
+
+        // Advance to day5 (prunes day1 from `used`), then jump wall clock back
+        // to day1: high-water mark must still block replay.
+        tracker.prune(day5);
+        assert_eq!(
+            redeem_daily_code(
+                &secret,
+                &code,
+                day1,
+                Operation::Stop,
+                1,
+                &mut tracker,
+                &mut lockout,
+                MonotonicTime(2 * MIN),
+                101,
+                &sink,
+            ),
+            Err(LocalUnlockError::DailyCodeReplay)
         );
     }
 }

@@ -93,6 +93,8 @@ pub struct VerifiedToken {
     pub id: String,
     /// Non-secret display prefix.
     pub prefix: String,
+    /// Authenticated principal who created / owns this token.
+    pub created_by: String,
     /// Granted permission scopes.
     pub scopes: Vec<String>,
 }
@@ -264,6 +266,7 @@ impl TokenStore for MemoryTokenStore {
             tenant: record.summary.tenant,
             id: record.summary.id.clone(),
             prefix: record.summary.prefix.clone(),
+            created_by: record.summary.created_by.clone(),
             scopes: record.summary.scopes.clone(),
         })
     }
