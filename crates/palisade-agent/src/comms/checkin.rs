@@ -192,11 +192,6 @@ impl CheckInContext {
                 .collect(),
         )
         .unwrap_or_default();
-        let arch = match std::env::consts::ARCH {
-            "x86_64" => Some(palisade_proto::update::Arch::X86_64),
-            "aarch64" => Some(palisade_proto::update::Arch::Aarch64),
-            _ => None,
-        };
         Some(CheckIn {
             agent_version: Text::new(env!("CARGO_PKG_VERSION")).ok()?,
             os_build: None,
@@ -210,7 +205,10 @@ impl CheckInContext {
             identity_room: self.repo.as_ref().map(RepoSync::identity_room),
             detail,
             confirmed_unlock_revocations,
-            arch,
+            // Leave `arch` unset until check-in consumes `update_offer` and sends
+            // `update_report`, so the server does not reserve rollout capacity for
+            // agents that cannot yet act on offers (#66).
+            arch: None,
             update_report: None,
         })
     }

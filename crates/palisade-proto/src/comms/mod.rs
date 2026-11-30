@@ -489,7 +489,10 @@ pub struct CheckIn {
     #[serde(default, skip_serializing_if = "BoundedVec::is_empty")]
     pub confirmed_unlock_revocations: BoundedVec<Base64<16>, MAX_UNLOCK_REVOCATIONS>,
     /// CPU architecture of the checking-in agent, used to match staged update
-    /// rollouts (#66). Optional for backwards compatibility with older agents.
+    /// rollouts (#66). Set only by agents capable of handling
+    /// [`CheckInResponse::update_offer`] and reporting [`Self::update_report`];
+    /// leaving it `None` prevents the server from reserving rollout capacity for
+    /// devices that cannot act on an offer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub arch: Option<crate::update::Arch>,
     /// Agent self-update progress or completion report (#66). Left out when
