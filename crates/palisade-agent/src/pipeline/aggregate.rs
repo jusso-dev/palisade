@@ -318,14 +318,27 @@ impl Aggregator {
     /// windows. With `force_summary` (the throttle is above its high
     /// watermark), allowed events are summarised whatever the mode.
     pub fn offer(&mut self, event: Event, force_summary: bool) -> Disposition {
+        self.offer_with_override(event, force_summary, None)
+    }
+
+    /// Like [`Self::offer`], applying a per-rule `log_allowed` override when
+    /// `allowed_override` is `Some` (#63). When `force_summary` is `true`,
+    /// non-`Off` allowed modes are still coerced to [`AllowedMode::Summary`].
+    pub fn offer_with_override(
+        &mut self,
+        event: Event,
+        force_summary: bool,
+        allowed_override: Option<AllowedMode>,
+    ) -> Disposition {
         self.stats.seen = self.stats.seen.saturating_add(1);
         let now = event.ts.unix_micros();
         let class = classify(&event);
         let summarisable = matches!(class, Class::Allowed) && event.outcome == Outcome::Allowed;
-        let mode = if force_summary && self.settings.allowed != AllowedMode::Off {
+        let base_mode = allowed_override.unwrap_or(self.settings.allowed);
+        let mode = if force_summary && base_mode != AllowedMode::Off {
             AllowedMode::Summary
         } else {
-            self.settings.allowed
+            base_mode
         };
         let (fold, window, first_in_full) = if summarisable {
             match mode {

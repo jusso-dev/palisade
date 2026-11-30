@@ -33,6 +33,7 @@ pub mod aggregate;
 pub mod chain;
 pub mod core;
 pub mod crc32c;
+pub mod filter;
 pub mod intake;
 pub mod segment;
 pub mod spool;
