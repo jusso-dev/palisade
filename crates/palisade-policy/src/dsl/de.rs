@@ -131,11 +131,16 @@ impl<'de> De<'de, '_> {
             Value::NegInt(n) => visitor.visit_i64(*n),
             Value::Float(f) => visitor.visit_f64(*f),
             // As serde_json does: an integer too large for 64 bits is read
-            // as the nearest float, which an integer field then rejects as
-            // a float, and a number too large for a float is an error.
-            Value::OutOfRange(text) => match text.parse::<f64>() {
-                Ok(f) if f.is_finite() => visitor.visit_f64(f),
-                _ => Err(de::Error::custom(format_args!(
+            // as the nearest float using serde_json's own parser so rounding
+            // matches identically; integer fields still reject it as a float,
+            // and a number too large for a float is an error (#190).
+            Value::OutOfRange(text) => match serde_json::from_str::<serde_json::Number>(text)
+                .ok()
+                .and_then(|n| n.as_f64())
+                .filter(|f| f.is_finite())
+            {
+                Some(f) => visitor.visit_f64(f),
+                None => Err(de::Error::custom(format_args!(
                     "the number `{text}` is out of range; quote the value if it is meant to be text"
                 ))),
             },

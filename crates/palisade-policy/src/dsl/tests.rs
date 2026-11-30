@@ -1320,6 +1320,19 @@ fn large_numbers_are_resolved_as_serde_json_resolves_them() {
             "n2: 18446744073709551616\n",
             "{\"n2\":18446744073709551616}",
         ),
+        // Regression (#190): must round identically to serde_json, not str::parse::<f64>.
+        (
+            "{\"n\":18446744073709553665}",
+            "{\"n\":18446744073709553665}",
+        ),
+        (
+            "n3: 18446744073709553665\n",
+            "{\"n3\":18446744073709553665}",
+        ),
+        (
+            "{\"n\":-18446744073709553665}",
+            "{\"n\":-18446744073709553665}",
+        ),
     ] {
         let expected: serde_json::Value = serde_json::from_str(expected).unwrap();
         assert_eq!(
