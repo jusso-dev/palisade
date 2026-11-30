@@ -320,13 +320,13 @@ mod tests {
         assert_eq!(opened.size().unwrap(), 3);
         let canonical = std::fs::canonicalize(&path).unwrap();
         // Windows returns the plain form; `canonicalize` the `\\?\` one.
+        // Compare normalized Win32 strings directly (case-folded) so temp
+        // directories containing 8.3-looking components (e.g. `FOO~1`) do not
+        // fail `match_key()`.
         let key = |p: &str| {
             #[cfg(windows)]
             {
-                palisade_fileid::fsctx::normalize_win32(p)
-                    .unwrap()
-                    .match_key()
-                    .unwrap()
+                normalize_for_test(p)
             }
             #[cfg(not(windows))]
             {
@@ -370,5 +370,25 @@ mod tests {
         assert_eq!(r["schema"], "fileid.v1");
         assert!(files.identity(&sha(9).parse().unwrap(), false).is_none());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn normalize_for_test(p: &str) -> String {
+        palisade_fileid::fsctx::normalize_win32(p)
+            .unwrap()
+            .to_win32_string()
+            .to_ascii_lowercase()
+    }
+
+    #[test]
+    fn win32_path_comparison_handles_short_name_components() {
+        let plain = r"C:\Users\FOO~1\AppData\Local\Temp\Tool.exe";
+        let verbatim = r"\\?\C:\Users\FOO~1\AppData\Local\Temp\tool.exe";
+        assert!(
+            palisade_fileid::fsctx::normalize_win32(plain)
+                .unwrap()
+                .match_key()
+                .is_err()
+        );
+        assert_eq!(normalize_for_test(plain), normalize_for_test(verbatim));
     }
 }

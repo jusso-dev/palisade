@@ -11,8 +11,8 @@
 
 use libfuzzer_sys::fuzz_target;
 use palisade_proto::comms::repo::{
-    ChunkReply, FileChunk, FileRefused, HaveIdentities, HaveReply, PER_DEVICE_KEYS,
-    UploadIdentities, UploadReply,
+    ChunkReply, FileChunk, FileRefused, HaveIdentities, HaveReply, IdentityUnavailable,
+    PER_DEVICE_KEYS, UploadIdentities, UploadReply,
 };
 use palisade_proto::comms::{self, CheckIn, CheckInResponse, EnrolRequest, EnrolResponse, ingest, proxy};
 
@@ -70,6 +70,7 @@ fuzz_target!(|data: &[u8]| {
             let _ = serde_json::from_slice::<UploadReply>(rest);
             let _ = serde_json::from_slice::<ChunkReply>(rest);
             let _ = serde_json::from_slice::<FileRefused>(rest);
+            let _ = serde_json::from_slice::<IdentityUnavailable>(rest);
             if let Ok(chunk) = serde_json::from_slice::<FileChunk>(rest) {
                 assert!(chunk.data.as_bytes().len() <= palisade_proto::comms::repo::CHUNK_LEN);
             }

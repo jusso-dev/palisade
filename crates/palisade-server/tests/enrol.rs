@@ -633,12 +633,23 @@ async fn identities_negotiate_once_and_requested_files_are_verified() {
             .unwrap();
         assert_eq!(r.status, 404, "{path}");
     }
+    // Unavailable identity report over mTLS is accepted (204, idempotent).
+    let unavailable = serde_json::to_vec(&repo::IdentityUnavailable { sha256: missing }).unwrap();
+    let r = send(
+        a.clone(),
+        env.agent,
+        &post(repo::PATH_REPO_IDENTITY_UNAVAILABLE, &unavailable),
+    )
+    .await
+    .unwrap();
+    assert_eq!(r.status, 204);
     // Malformed and oversized bodies on every repository route.
     for path in [
         repo::PATH_REPO_HAVE,
         repo::PATH_REPO_IDENTITIES,
         repo::PATH_REPO_FILE,
         repo::PATH_REPO_FILE_REFUSED,
+        repo::PATH_REPO_IDENTITY_UNAVAILABLE,
     ] {
         let r = send(a.clone(), env.agent, &post(path, b"{not json"))
             .await
@@ -646,7 +657,11 @@ async fn identities_negotiate_once_and_requested_files_are_verified() {
         assert_eq!(r.status, 400, "{path}");
     }
     let big = vec![b' '; repo::MAX_CHUNK_BODY + 1];
-    for path in [repo::PATH_REPO_FILE, repo::PATH_REPO_FILE_REFUSED] {
+    for path in [
+        repo::PATH_REPO_FILE,
+        repo::PATH_REPO_FILE_REFUSED,
+        repo::PATH_REPO_IDENTITY_UNAVAILABLE,
+    ] {
         let r = send(a.clone(), env.agent, &post(path, &big)).await.unwrap();
         assert_eq!(r.status, 413, "{path}");
     }

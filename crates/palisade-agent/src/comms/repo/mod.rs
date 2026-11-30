@@ -49,8 +49,8 @@ use std::time::Instant;
 
 use palisade_proto::comms::repo::{
     self, CHUNK_LEN, ChunkReply, Command, FileChunk, FileRefused, FileRequest, HaveIdentities,
-    HaveReply, IdentityContent, IdentityUpload, LibVersion, MAX_HAVE, MAX_UPLOAD, Observation,
-    RefusalReason, Trigger, UploadIdentities, UploadReply, UploadState,
+    HaveReply, IdentityContent, IdentityUnavailable, IdentityUpload, LibVersion, MAX_HAVE,
+    MAX_UPLOAD, Observation, RefusalReason, Trigger, UploadIdentities, UploadReply, UploadState,
 };
 use palisade_proto::comms::{Base64, WireError};
 use palisade_proto::events::{BoundedVec, Sha256Hex, Text, Timestamp};
@@ -517,6 +517,11 @@ pub trait RepoTransport {
     async fn chunk(&self, chunk: &FileChunk) -> Result<ChunkReply, SyncError>;
     /// `POST /v1/repo/file/refused`.
     async fn refused(&self, refused: &FileRefused) -> Result<(), SyncError>;
+    /// `POST /v1/repo/identities/unavailable`.
+    async fn identity_unavailable(
+        &self,
+        unavailable: &IdentityUnavailable,
+    ) -> Result<(), SyncError>;
 }
 
 /// [`RepoTransport`] over the check-in mTLS client.
@@ -569,6 +574,19 @@ impl RepoTransport for ClientTransport {
         self.post::<serde_json::Value>(repo::PATH_REPO_FILE_REFUSED, refused, repo::MAX_CHUNK_REPLY)
             .await
             .map(|_| ())
+    }
+
+    async fn identity_unavailable(
+        &self,
+        unavailable: &IdentityUnavailable,
+    ) -> Result<(), SyncError> {
+        self.post::<serde_json::Value>(
+            repo::PATH_REPO_IDENTITY_UNAVAILABLE,
+            unavailable,
+            repo::MAX_CHUNK_REPLY,
+        )
+        .await
+        .map(|_| ())
     }
 }
 
@@ -728,6 +746,8 @@ pub struct RepoSync<F> {
     interrupted: Vec<FileRequest>,
     /// Refusals the server has not heard yet.
     unreported: Vec<FileRefused>,
+    /// Unavailable identity reports the server has not heard yet.
+    unreported_unavailable: Vec<IdentityUnavailable>,
     /// Server identity requests that did not fit a full outbox, or whose
     /// record could not be computed yet, tried again next round: (hash,
     /// recompute). At most [`MAX_DEFERRED`]; the check-in asks for no more
@@ -744,7 +764,7 @@ pub const MAX_DEFERRED: usize = MAX_HAVE;
 
 /// Rounds a server identity request is kept while its record cannot be
 /// computed (the file may be busy or briefly gone); past it the request is
-/// given up and logged.
+/// given up, logged, and reported unavailable to the server.
 pub const MAX_IDENTITY_MISSES: u8 = 3;
 
 /// The most interrupted file requests kept for resumption; past it the
@@ -776,6 +796,7 @@ impl<F: FileAccess> RepoSync<F> {
             limit: HourlyLimit::default(),
             interrupted: Vec::new(),
             unreported: Vec::new(),
+            unreported_unavailable: Vec::new(),
             deferred: Vec::new(),
             misses: BTreeMap::new(),
         }
@@ -886,8 +907,41 @@ impl<F: FileAccess> RepoSync<F> {
                 self.unreported.push(refused);
             }
         }
+        for unavailable in std::mem::take(&mut self.unreported_unavailable) {
+            if let Err(e) = transport.identity_unavailable(&unavailable).await {
+                tracing::warn!(error = %e, sha256 = %unavailable.sha256, "the unavailable identity could not be reported; retrying next round");
+                self.unreported_unavailable.push(unavailable);
+            }
+        }
+        // Coalesce deferred requests and this round's `RequestIdentity`
+        // commands by hash, keeping `recompute = true` if any asks for it, so
+        // duplicate requests in one round do not double-count misses or drop a
+        // recomputation.
+        let mut identity_work: Vec<(Sha256Hex, bool)> = Vec::new();
+        let mut seen: BTreeMap<Sha256Hex, usize> = BTreeMap::new();
+        let mut push_identity = |sha256: Sha256Hex, recompute: bool| {
+            if let Some(&idx) = seen.get(&sha256) {
+                if let Some((_, flag)) = identity_work.get_mut(idx) {
+                    *flag |= recompute;
+                }
+            } else {
+                seen.insert(sha256, identity_work.len());
+                identity_work.push((sha256, recompute));
+            }
+        };
         for (sha256, recompute) in std::mem::take(&mut self.deferred) {
-            self.request_identity(sha256, recompute);
+            push_identity(sha256, recompute);
+        }
+        for c in commands {
+            if let Command::RequestIdentity {
+                sha256, recompute, ..
+            } = c
+            {
+                push_identity(*sha256, *recompute);
+            }
+        }
+        for (sha256, recompute) in identity_work {
+            self.request_identity(sha256, recompute, transport).await;
         }
         for c in commands {
             let outcome = match c {
@@ -899,12 +953,7 @@ impl<F: FileAccess> RepoSync<F> {
                     self.outbox.reset_uploaded();
                     None
                 }
-                Command::RequestIdentity {
-                    sha256, recompute, ..
-                } => {
-                    self.request_identity(*sha256, *recompute);
-                    None
-                }
+                Command::RequestIdentity { .. } => None,
                 Command::UploadFile(request) => {
                     Some(self.upload_file(request, transport, now).await)
                 }
@@ -928,8 +977,14 @@ impl<F: FileAccess> RepoSync<F> {
     /// Queues the identity the server asked for, or defers the request to
     /// the next round: when the outbox is full of other server requests,
     /// or when the record cannot be computed now (for at most
-    /// [`MAX_IDENTITY_MISSES`] rounds in a row, then it is given up).
-    fn request_identity(&mut self, sha256: Sha256Hex, recompute: bool) {
+    /// [`MAX_IDENTITY_MISSES`] rounds in a row, then it is given up and
+    /// reported unavailable to the server).
+    async fn request_identity(
+        &mut self,
+        sha256: Sha256Hex,
+        recompute: bool,
+        transport: &impl RepoTransport,
+    ) {
         let found = self
             .files
             .identity(&sha256, recompute)
@@ -939,23 +994,45 @@ impl<F: FileAccess> RepoSync<F> {
             let misses = self.misses.remove(&sha256).unwrap_or(0).saturating_add(1);
             if misses >= MAX_IDENTITY_MISSES {
                 tracing::warn!(event = "repo.identity.unavailable", sha256 = %sha256, misses, "the server asked for an identity this device cannot give");
+                self.report_unavailable(sha256, transport).await;
                 return;
             }
             if self.defer(sha256, recompute) {
                 self.misses.insert(sha256, misses);
+            } else if recompute {
+                self.report_unavailable(sha256, transport).await;
             }
             return;
         };
         self.misses.remove(&sha256);
         p.refresh = recompute;
-        if !self.outbox.offer(sha256, p) {
-            self.defer(sha256, recompute);
+        if !self.outbox.offer(sha256, p) && !self.defer(sha256, recompute) && recompute {
+            self.report_unavailable(sha256, transport).await;
+        }
+    }
+
+    async fn report_unavailable(&mut self, sha256: Sha256Hex, transport: &impl RepoTransport) {
+        let msg = IdentityUnavailable { sha256 };
+        if let Err(e) = transport.identity_unavailable(&msg).await {
+            tracing::warn!(error = %e, sha256 = %sha256, "the unavailable identity could not be reported; retrying next round");
+            if self.unreported_unavailable.len() < MAX_DEFERRED
+                && !self
+                    .unreported_unavailable
+                    .iter()
+                    .any(|u| u.sha256 == sha256)
+            {
+                self.unreported_unavailable.push(msg);
+            }
         }
     }
 
     /// Holds a server identity request for the next round. Returns whether
     /// it is held.
     fn defer(&mut self, sha256: Sha256Hex, recompute: bool) -> bool {
+        if let Some((_, flag)) = self.deferred.iter_mut().find(|(h, _)| *h == sha256) {
+            *flag |= recompute;
+            return true;
+        }
         if self.deferred.len() >= MAX_DEFERRED {
             // Only a server that ignores `identity_room` gets here.
             tracing::error!(event = "repo.identity.dropped", sha256 = %sha256, "the server sent more identity requests than this agent has room for; this one is dropped");
@@ -984,6 +1061,12 @@ impl<F: FileAccess> RepoSync<F> {
     #[must_use]
     pub fn unreported(&self) -> &[FileRefused] {
         &self.unreported
+    }
+
+    /// The unavailable-identity reports waiting to be retried.
+    #[must_use]
+    pub fn unreported_unavailable(&self) -> &[IdentityUnavailable] {
+        &self.unreported_unavailable
     }
 
     /// Decides on one file request and, if allowed, sends the file.

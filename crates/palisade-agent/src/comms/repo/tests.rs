@@ -51,7 +51,9 @@ struct FakeServer {
     drop_after_chunks: Cell<Option<usize>>,
     chunks: Cell<usize>,
     refused: RefCell<Vec<FileRefused>>,
+    unavailable: RefCell<Vec<IdentityUnavailable>>,
     fail_have: Cell<bool>,
+    fail_unavailable: Cell<bool>,
     claim_lacking: RefCell<Vec<Sha256Hex>>,
     stall: Cell<bool>,
     /// Hashes uploaded with the refresh marker.
@@ -137,6 +139,17 @@ impl RepoTransport for FakeServer {
 
     async fn refused(&self, refused: &FileRefused) -> Result<(), SyncError> {
         self.refused.borrow_mut().push(refused.clone());
+        Ok(())
+    }
+
+    async fn identity_unavailable(
+        &self,
+        unavailable: &IdentityUnavailable,
+    ) -> Result<(), SyncError> {
+        if self.fail_unavailable.get() {
+            return Err(SyncError::Transport("down".into()));
+        }
+        self.unavailable.borrow_mut().push(unavailable.clone());
         Ok(())
     }
 }
@@ -952,6 +965,9 @@ impl RepoTransport for FlakyRefusals {
         }
         self.inner.refused(r).await
     }
+    async fn identity_unavailable(&self, u: &IdentityUnavailable) -> Result<(), SyncError> {
+        self.inner.identity_unavailable(u).await
+    }
 }
 
 #[test]
@@ -1194,6 +1210,9 @@ impl RepoTransport for ChunksDown {
     async fn refused(&self, r: &FileRefused) -> Result<(), SyncError> {
         self.0.refused(r).await
     }
+    async fn identity_unavailable(&self, u: &IdentityUnavailable) -> Result<(), SyncError> {
+        self.0.identity_unavailable(u).await
+    }
 }
 
 #[test]
@@ -1304,4 +1323,92 @@ fn a_deferred_request_whose_lookup_misses_on_retry_stays_deferred() {
         block_on(sync.handle(&[], &server, Instant::now()));
     }
     assert!(sync.deferred().is_empty());
+    assert_eq!(
+        *server.unavailable.borrow(),
+        vec![IdentityUnavailable { sha256: sa }]
+    );
+}
+
+#[test]
+fn recompute_and_plain_requests_in_one_checkin_coalesce_without_double_counting_misses() {
+    let a = b"MZ coalesce".to_vec();
+    let sa = repo::content_sha256(&a);
+    let mut sync = RepoSync::new(
+        Outbox::new(lib()),
+        FileUploadPolicy::default(),
+        FlakyIdentity {
+            files: Files::with(r"C:\T\a.exe", &a),
+            // Miss for the first two rounds, then succeed on the third
+            // (`MAX_IDENTITY_MISSES == 3`), proving the duplicate in round 1
+            // counted as only one miss.
+            misses: std::sync::atomic::AtomicUsize::new(usize::from(MAX_IDENTITY_MISSES - 1)),
+        },
+    );
+    let server = FakeServer::default();
+    let recompute = Command::RequestIdentity {
+        id: Uuid7::from_str("019a0000-0000-7000-8000-000000000010").unwrap(),
+        sha256: sa,
+        recompute: true,
+    };
+    let plain = Command::RequestIdentity {
+        id: Uuid7::from_str("019a0000-0000-7000-8000-000000000011").unwrap(),
+        sha256: sa,
+        recompute: false,
+    };
+
+    // Round 1: recompute request followed by plain request for the same hash,
+    // both missing in one check-in.
+    block_on(sync.handle(&[recompute, plain], &server, Instant::now()));
+    assert_eq!(sync.deferred(), &[(sa, true)]);
+    assert!(server.unavailable.borrow().is_empty());
+
+    // Round 2: still missing (miss 2 of 3), stays deferred with recompute=true.
+    block_on(sync.handle(&[], &server, Instant::now()));
+    assert_eq!(sync.deferred(), &[(sa, true)]);
+    assert!(server.unavailable.borrow().is_empty());
+
+    // Round 3: file is back; recomputation succeeds and uploads with refresh=true.
+    block_on(sync.handle(&[], &server, Instant::now()));
+    assert!(sync.deferred().is_empty());
+    block_on(sync.sync(&server, false)).unwrap();
+    assert!(server.refreshed.borrow().contains(&sa));
+    assert!(server.unavailable.borrow().is_empty());
+}
+
+#[test]
+fn given_up_identity_reports_unavailable_and_retries_if_offline() {
+    let sa = sha(42);
+    let mut sync = RepoSync::new(
+        Outbox::new(lib()),
+        FileUploadPolicy::default(),
+        Files::default(),
+    );
+    let server = FakeServer::default();
+    server.fail_unavailable.set(true);
+    let ask = Command::RequestIdentity {
+        id: Uuid7::from_str("019a0000-0000-7000-8000-000000000012").unwrap(),
+        sha256: sa,
+        recompute: true,
+    };
+
+    block_on(sync.handle(std::slice::from_ref(&ask), &server, Instant::now()));
+    for _ in 1..MAX_IDENTITY_MISSES {
+        assert_eq!(sync.deferred(), &[(sa, true)]);
+        block_on(sync.handle(&[], &server, Instant::now()));
+    }
+    assert!(sync.deferred().is_empty());
+    assert!(server.unavailable.borrow().is_empty());
+    assert_eq!(
+        sync.unreported_unavailable(),
+        &[IdentityUnavailable { sha256: sa }]
+    );
+
+    // Next round the transport recovers and delivers the report.
+    server.fail_unavailable.set(false);
+    block_on(sync.handle(&[], &server, Instant::now()));
+    assert!(sync.unreported_unavailable().is_empty());
+    assert_eq!(
+        *server.unavailable.borrow(),
+        vec![IdentityUnavailable { sha256: sa }]
+    );
 }
