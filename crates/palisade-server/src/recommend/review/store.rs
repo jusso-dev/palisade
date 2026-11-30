@@ -74,6 +74,11 @@ pub trait ReviewStore: Send + Sync + std::fmt::Debug {
         statuses: &'a [Status],
     ) -> BoxFuture<'a, Result<Vec<Item>, StoreError>>;
 
+    /// Every review item of `tenant` across all statuses without the
+    /// [`MAX_LIST`] UI cap, oldest first, so recommendation intake sees all
+    /// dismissals and decided keys.
+    fn all_items(&self, tenant: TenantId) -> BoxFuture<'_, Result<Vec<Item>, StoreError>>;
+
     /// One item.
     fn item(&self, tenant: TenantId, id: Uuid7) -> BoxFuture<'_, Result<Option<Item>, StoreError>>;
 
@@ -146,6 +151,18 @@ impl ReviewStore for MemoryReview {
                 .unwrap_or_default();
             v.sort_by_key(|i| (i.created_at, i.id));
             v.truncate(MAX_LIST);
+            Ok(v)
+        })
+    }
+
+    fn all_items(&self, tenant: TenantId) -> BoxFuture<'_, Result<Vec<Item>, StoreError>> {
+        Box::pin(async move {
+            let t = self.lock();
+            let mut v: Vec<Item> = t
+                .get(&tenant)
+                .map(|t| t.items.values().cloned().collect())
+                .unwrap_or_default();
+            v.sort_by_key(|i| (i.created_at, i.id));
             Ok(v)
         })
     }
@@ -280,6 +297,20 @@ impl ReviewStore for PgReview {
             )
             .bind(&names)
             .bind(i64::try_from(MAX_LIST).unwrap_or(i64::MAX))
+            .fetch_all(tx.conn())
+            .await?;
+            tx.commit().await?;
+            rows.into_iter().map(|(v, r)| item_of(v, r)).collect()
+        })
+    }
+
+    fn all_items(&self, tenant: TenantId) -> BoxFuture<'_, Result<Vec<Item>, StoreError>> {
+        Box::pin(async move {
+            let mut tx = self.db.tenant_tx(&scope(tenant)).await?;
+            let rows: Vec<(serde_json::Value, i64)> = sqlx::query_as(
+                "SELECT item, revision FROM palisade.recommendation_item
+                 ORDER BY created_at, id",
+            )
             .fetch_all(tx.conn())
             .await?;
             tx.commit().await?;

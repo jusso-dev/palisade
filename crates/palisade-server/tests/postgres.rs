@@ -2301,6 +2301,7 @@ fn baseline(id_n: u128, version: u32) -> palisade_server::baseline::Baseline {
         script_kind: None,
         signer: None,
         product: Some("P".into()),
+        version_product: None,
         version: None,
         size: Some(10),
         fixed_volume: Some(true),
