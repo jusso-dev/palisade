@@ -153,6 +153,8 @@ labelled_enum! {
         Escrow = (8, "escrow"),
         /// Anchors the admin audit hash chain (#229).
         AuditChain = (9, "audit-chain"),
+        /// Signs the public application catalogue, independently of executable or policy releases.
+        ContentSigning = (10, "content-signing"),
     }
 }
 
@@ -235,6 +237,7 @@ impl KeyPurpose {
             | Self::ServerTls
             | Self::TrustSet
             | Self::UpdateSigning
+            | Self::ContentSigning
             | Self::AuditChain => matches!(alg, KeyAlgorithm::EcdsaP384Sha384),
         }
     }

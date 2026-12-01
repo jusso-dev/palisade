@@ -658,6 +658,7 @@ pub const KEYS: &[Key] = &[
     k2(602, "group_resolution_offline"),
     k2(603, "use_cache"),
     k2(604, "treat_as_not_member"),
+    k2(621, "package.family_name"),
     k(-1, "description"),
     k(-2, "hidden"),
     k(-3, "category_path"),

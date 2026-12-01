@@ -492,6 +492,7 @@ pub fn scan(evidence: &Evidence, scope: &Scope, inputs: &Inputs<'_>, now: Timest
                     review_priority: a.review_priority,
                     end_of_life: a.end_of_life,
                     known_malicious: a.category == Category::KnownMalicious,
+                    version_risks: a.version_risks.clone(),
                 })
         });
         signals.devices = usize64(t.devices.len());
@@ -503,8 +504,8 @@ pub fn scan(evidence: &Evidence, scope: &Scope, inputs: &Inputs<'_>, now: Timest
         signals.propagating = view.propagating;
         signals.publisher_product = view.publisher_product;
         if let Some(c) = &catalogue {
-            signals.catalogue_combined = Some(c.combined);
-            signals.review_priority = c.review_priority;
+            signals.catalogue_combined = c.combined;
+            signals.review_priority = c.review_priority || c.combined.is_none();
             signals.end_of_life = c.end_of_life;
             signals.known_malicious = c.known_malicious;
         }

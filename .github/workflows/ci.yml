@@ -617,6 +617,12 @@ jobs:
         shell: pwsh
         run: |
           Get-Content -Encoding utf8 target/vm-results/hosted/corpus/os-reference.jsonl | ForEach-Object { Write-Output "os-reference: $_" }
+      - name: Collect the public catalogue pilot inventory
+        if: github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'catalogue-pilot')
+        shell: powershell
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: ./.github/scripts/hosted-catalogue-pilot.ps1
       - name: The harness report
         if: always()
         shell: bash

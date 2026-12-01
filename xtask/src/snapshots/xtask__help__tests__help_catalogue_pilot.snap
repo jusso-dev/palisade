@@ -1,0 +1,21 @@
+---
+source: xtask/src/help.rs
+expression: help_for(&path)
+---
+Measure coverage and score a 200-match sample against independent labels
+
+Usage: cargo xtask catalogue pilot <SOURCE> <INVENTORY> <LABELS>
+
+Arguments:
+  <SOURCE>
+          Catalogue YAML/JSON file or source tree
+
+  <INVENTORY>
+          Observed device/application inventory JSON
+
+  <LABELS>
+          Independent reference labels JSON
+
+Options:
+  -h, --help
+          Print help

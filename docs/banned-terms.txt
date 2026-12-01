@@ -78,4 +78,5 @@ allow crates/palisade-fileid/tests/fixtures/package/os_publisher_ids.txt Publish
 allow .github/scripts/corpus-store-source.json Exact upstream release URL and signed Store archive member name for the OS corpus (#331)
 allow testdata/os-corpus/windows-x64.jsonl Native version resources, installer properties and package family identifiers recorded verbatim on x64 Windows (#331)
 allow testdata/os-corpus/windows-arm64.jsonl Native version resources, installer properties and package family identifiers recorded verbatim on ARM64 Windows (#331)
+allow .github/scripts/collect-windows-pilot.ps1 The uninstall registry key and runtime registry type namespaces must match Windows exactly for the opt-in catalogue pilot (#78)
 allow crates/palisade-agent/src/policy_cache/windows-os-publisher.txt Exact certificate publisher for the operating system image baseline.

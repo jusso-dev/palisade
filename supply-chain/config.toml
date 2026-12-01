@@ -10,6 +10,9 @@ url = "https://raw.githubusercontent.com/bytecodealliance/wasmtime/main/supply-c
 [imports.isrg]
 url = "https://raw.githubusercontent.com/divviup/libprio-rs/main/supply-chain/audits.toml"
 
+[imports.mozilla]
+url = "https://raw.githubusercontent.com/mozilla/supply-chain/0b0f88f7f35f158a650c0d8f1891a75e8c4f26eb/audits.toml"
+
 [policy.palisade-agent]
 criteria = "safe-to-deploy"
 dev-criteria = "safe-to-run"

@@ -39,6 +39,8 @@
 //!    identities are the alternatives. `Strongest` is the default rule
 //!    order (#75 settled #74's question); `UpdateTolerant` is an opt-in.
 
+mod catalogue;
+pub(crate) use catalogue::select_template;
 pub mod change;
 pub mod draft;
 pub mod guard;
@@ -73,13 +75,24 @@ pub enum Identity {
     PublisherProductVersion,
     /// A trusted publisher and the product name, any version.
     PublisherProduct,
+    /// A verified package family and its trusted publisher.
+    PackageFamily,
     /// The full path, on a fixed disk users cannot write.
     Path,
 }
 
 impl Identity {
-    /// Every identity, strongest first.
-    pub const ALL: [Self; 4] = [
+    /// All available forms, including opt-in catalogue templates.
+    pub const ALL: [Self; 5] = [
+        Self::Hash,
+        Self::PublisherProductVersion,
+        Self::PublisherProduct,
+        Self::PackageFamily,
+        Self::Path,
+    ];
+
+    /// Forms considered for an ordinary inventory recommendation.
+    const AUTOMATIC: [Self; 4] = [
         Self::Hash,
         Self::PublisherProductVersion,
         Self::PublisherProduct,
@@ -91,6 +104,7 @@ impl Identity {
             Self::Hash => "hash",
             Self::PublisherProductVersion => "publisher, product and version",
             Self::PublisherProduct => "publisher and product",
+            Self::PackageFamily => "package family and publisher",
             Self::Path => "path",
         }
     }
@@ -585,6 +599,7 @@ impl Part<'_> {
                     min.as_deref(),
                 )])
             }
+            Identity::PackageFamily => Err("choose a signed catalogue package template".to_owned()),
             Identity::Path => {
                 if facts.iter().any(|f| f.kind == Some(FileKind::Driver)) {
                     return Err("path rules are never recommended for drivers".to_owned());
@@ -623,7 +638,15 @@ impl Part<'_> {
         identity: Identity,
         new_id: &mut dyn FnMut() -> Uuid7,
     ) -> Result<Proposal, String> {
-        let trees = self.trees(identity)?;
+        self.checked_option(identity, self.trees(identity)?, new_id)
+    }
+
+    fn checked_option(
+        &self,
+        identity: Identity,
+        trees: Vec<Match>,
+        new_id: &mut dyn FnMut() -> Uuid7,
+    ) -> Result<Proposal, String> {
         let rules: Vec<Rule> = trees
             .into_iter()
             .enumerate()
@@ -702,6 +725,10 @@ impl Part<'_> {
                 note: "allows every version of the product, older ones with known flaws included"
                     .to_owned(),
             }),
+            Identity::PackageFamily => out.push(Risk {
+                code: "package_updates",
+                note: "allows updates to the same signed package family".to_owned(),
+            }),
             Identity::Path => out.push(Risk {
                 code: "path_trust",
                 note: "anything an administrator puts at these paths runs; the ACL must stay locked down"
@@ -745,7 +772,7 @@ impl Part<'_> {
     ) -> Option<(Proposal, Vec<Proposal>, Vec<Refused>)> {
         let mut ok = Vec::new();
         let mut refused = Vec::new();
-        for identity in Identity::ALL {
+        for identity in Identity::AUTOMATIC {
             if !self.config.allowed.contains(&identity) {
                 refused.push(Refused {
                     identity,
@@ -836,6 +863,9 @@ fn explain(subject: &Subject, chosen: &Proposal, e: &EvidenceSummary) -> String 
             criteria(Field::SignerPublisher).unwrap_or_default(),
             criteria(Field::MetaProductName).unwrap_or_default(),
         ),
+        Identity::PackageFamily => {
+            format!("Allows {what} by verified package family and publisher.")
+        }
         Identity::Path => {
             format!("Allows {what} at their paths, on a fixed disk users cannot write.")
         }

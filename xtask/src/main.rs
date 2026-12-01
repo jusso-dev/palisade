@@ -62,6 +62,39 @@ fn main() -> ExitCode {
     match parsed.command {
         C::Adr(command) => run_adr(command),
         C::Audit => run_audit(),
+        C::Catalogue(action) => {
+            let (command, paths) = match action {
+                cli::CatalogueCommand::Sign { source, key } => ("sign", vec![source, key]),
+                cli::CatalogueCommand::Validate { source } => ("validate", vec![source]),
+                cli::CatalogueCommand::Build { source } => ("build", vec![source]),
+                cli::CatalogueCommand::Pilot {
+                    source,
+                    inventory,
+                    labels,
+                } => ("pilot", vec![source, inventory, labels]),
+            };
+            match Command::new("cargo")
+                .args([
+                    "run",
+                    "--locked",
+                    "--quiet",
+                    "-p",
+                    "palisade-server",
+                    "--",
+                    "catalogue",
+                    command,
+                ])
+                .args(paths)
+                .status()
+            {
+                Ok(status) if status.success() => ExitCode::SUCCESS,
+                Ok(_) => ExitCode::FAILURE,
+                Err(e) => {
+                    eprintln!("catalogue: {e}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
         C::Ci { fast } => run_ci(fast),
         C::BenchCompare(b) => bench_compare(&b.base),
         C::CheckCommitMsg { file } => check_commit_msg(&file),

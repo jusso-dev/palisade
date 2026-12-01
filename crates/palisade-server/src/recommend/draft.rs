@@ -62,9 +62,13 @@ pub fn object_facts(f: &FileFacts, path: Option<&str>) -> ObjectFacts {
     if let Some(v) = &f.file_version {
         o.set(Field::MetaFileVersion, v.clone());
     }
+    if let Some(pfn) = f.pfn.as_ref().filter(|_| f.package_verified) {
+        o.set(Field::PackageFamilyName, pfn.clone());
+    }
     o.signers = f.publisher.as_ref().map(|p| {
         let mut s = SignerFact::new(SignerStatus::Valid, SignatureSource::Embedded);
         s.publisher = Some(p.clone());
+        s.details.leaf_tbs_hash.clone_from(&f.signer_tbs);
         vec![s]
     });
     if let Some(p) = path {

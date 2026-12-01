@@ -90,6 +90,8 @@ pub enum Domain {
     /// keys, which the trust set names only through its update-root pointer
     /// ([`crate::update`]).
     Update,
+    /// A curated application catalogue signed by a dedicated content key.
+    Catalogue,
 }
 
 impl Domain {
@@ -101,6 +103,7 @@ impl Domain {
         Self::Enrol,
         Self::Renew,
         Self::Update,
+        Self::Catalogue,
     ];
 
     /// The domain-separation prefix, including its terminating NUL byte.
@@ -113,6 +116,7 @@ impl Domain {
             Self::Enrol => b"palisade-enrol-v1\0",
             Self::Renew => b"palisade-renew-v1\0",
             Self::Update => b"palisade-update-v1\0",
+            Self::Catalogue => b"palisade-catalogue-v1\0",
         }
     }
 
@@ -126,6 +130,7 @@ impl Domain {
             Self::Enrol => "palisade-enrol-v1",
             Self::Renew => "palisade-renew-v1",
             Self::Update => "palisade-update-v1",
+            Self::Catalogue => "palisade-catalogue-v1",
         }
     }
 
@@ -140,6 +145,7 @@ impl Domain {
                 | (Self::Policy, KeyPurpose::PolicySigning)
                 | (Self::Unlock, KeyPurpose::UnlockToken)
                 | (Self::Update, KeyPurpose::UpdateSigning)
+                | (Self::Catalogue, KeyPurpose::ContentSigning)
         )
     }
 
