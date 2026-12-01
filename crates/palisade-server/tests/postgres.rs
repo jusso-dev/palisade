@@ -2930,7 +2930,7 @@ async fn pg_enrol_store_enforces_rls_cert_rotation_and_nonces() {
 #[tokio::test]
 async fn catalogue_acceptance_is_durable_tenant_scoped_and_revision_checked() {
     use palisade_proto::events::{TenantId, Uuid7};
-    use palisade_server::catalogue::{Catalogue, Override, store::Store};
+    use palisade_server::catalogue::{AutoUpdate, Catalogue, Override, store::Store};
     let Some(f) = Fixture::new("catalogue").await else {
         return;
     };
@@ -2969,8 +2969,21 @@ async fn catalogue_acceptance_is_durable_tenant_scoped_and_revision_checked() {
     assert_eq!(store.save(tenant(a), accept).await.unwrap(), Some(2));
     assert_eq!(store.save(tenant(a), stale).await.unwrap(), None);
 
+    // A snapshot saved by an older server can still contain the retired update mode.
+    let mut tx = database.tenant_tx(&TenantScope::one(a)).await.unwrap();
+    let saved_mode: String = sqlx::query_scalar(
+        r#"UPDATE palisade.catalogue SET state = state || '{"auto_update":"auto_accept"}'::jsonb
+           WHERE tenant_id = $1 RETURNING state->>'auto_update'"#,
+    )
+    .bind(a)
+    .fetch_one(tx.conn())
+    .await
+    .unwrap();
+    assert_eq!(saved_mode, "auto_accept");
+    tx.commit().await.unwrap();
     let reopened = Store::postgres(database.clone());
     let current = reopened.read(tenant(a)).await.unwrap();
+    assert_eq!(current.state.auto_update, AutoUpdate::NotifyOnly);
     assert_eq!(current.state.accepted, Some(cat.clone()));
     assert_eq!(
         current.state.accepted_by.as_deref(),

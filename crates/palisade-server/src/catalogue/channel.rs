@@ -58,18 +58,17 @@ fn fetch(url: &str) -> Result<Release, String> {
     serde_json::from_slice(&bytes).map_err(|e| e.to_string())
 }
 
-async fn refresh(
+pub(super) async fn refresh(
     store: &Store,
     tenant: TenantId,
     keys: &[PublicKey],
-    url: &str,
+    fetch_release: impl FnOnce() -> Result<Release, String> + Send + 'static,
 ) -> Result<(), String> {
     let mut snapshot = store.read(tenant).await.map_err(|e| e.to_string())?;
     if snapshot.state.auto_update == AutoUpdate::Off {
         return Ok(());
     }
-    let url = url.to_owned();
-    let release = tokio::task::spawn_blocking(move || fetch(&url))
+    let release = tokio::task::spawn_blocking(fetch_release)
         .await
         .map_err(|e| e.to_string())??;
     // Daily fetches of the same signed document do not invalidate a reviewer's revision.
@@ -97,7 +96,8 @@ pub(crate) async fn run(store: Arc<Store>, tenant: TenantId, keys: Vec<PublicKey
     daily.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         daily.tick().await;
-        if let Err(e) = refresh(&store, tenant, &keys, &url).await {
+        let url = url.clone();
+        if let Err(e) = refresh(&store, tenant, &keys, move || fetch(&url)).await {
             tracing::warn!(error = %e, "catalogue refresh failed");
         }
     }

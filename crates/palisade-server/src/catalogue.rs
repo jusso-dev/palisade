@@ -792,9 +792,8 @@ pub enum AutoUpdate {
     Off,
     /// Updates are staged and wait for an administrator (the default).
     #[default]
+    #[serde(alias = "auto_accept")]
     NotifyOnly,
-    /// Automatically accept new releases verified with the configured content keys.
-    AutoAccept,
 }
 
 /// A tenant's catalogue: the accepted version, a staged one waiting for
