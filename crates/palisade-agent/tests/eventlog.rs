@@ -84,7 +84,7 @@ fn write_eventlog_fuzz_seeds() {
 /// Read-only comparison on Windows 11 22H2+ or Server 2025 with retained 3099 records.
 #[cfg(windows)]
 #[test]
-#[ignore = "requires CiTool and retained Code Integrity activation events"]
+#[ignore = "requires the OS policy tool and retained Code Integrity activation events"]
 fn native_policy_activation_inventory() {
     use palisade_agent::eventlog::{Source, decode, inventory::PolicyInventory, spec_for};
     use serde::Deserialize;
@@ -102,14 +102,18 @@ $ErrorActionPreference = 'Stop'
 $channel = Get-WinEvent -ListLog '*-Windows-CodeIntegrity/Operational'
 $records = @(Get-WinEvent -FilterHashtable @{LogName=$channel.LogName; Id=3099} -MaxEvents 128 |
     ForEach-Object { $_.ToXml() })
-$policies = CiTool.exe -lp -json
+$policies = & $env:PALISADE_TEST_POLICY_TOOL -lp -json
 if ($LASTEXITCODE -ne 0) { throw 'Policy enumeration failed' }
 $active = @(($policies | Out-String | ConvertFrom-Json).Policies |
     Where-Object { $_.IsEnforced -eq $true } |
     ForEach-Object { ([guid]$_.PolicyID).ToString() })
 [Console]::Write((ConvertTo-Json -Compress -InputObject @{records=$records; active=$active}))
 ";
+    let tool = std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap())
+        .join("System32")
+        .join(palisade_agent::eventlog::os_ids::POLICY_LIST_EXECUTABLE);
     let output = std::process::Command::new("powershell.exe")
+        .env("PALISADE_TEST_POLICY_TOOL", tool)
         .args(["-NoProfile", "-NonInteractive", "-Command", command])
         .output()
         .unwrap();

@@ -134,7 +134,7 @@ The same pilot measures process-start evaluation from strong NTFS file-version l
 - `eventlog::inventory` keeps the latest 3099 activation of each OS-native policy (ID, name, GUID, hash, option bits with names) for health (#67).
 - `eventlog::CHANNEL_SUFFIXES` lists the channels by name suffix, marking which ones are optional (MSI and Script is absent on Server Core).
 
-On a Windows host with CiTool and retained 3099 records, `cargo test -p palisade-agent --test eventlog native_policy_activation_inventory -- --ignored --nocapture` compares decoded activation GUIDs with the active OS policy list.
+On a Windows host with the OS policy management tool and retained 3099 records, `cargo test -p palisade-agent --test eventlog native_policy_activation_inventory -- --ignored --nocapture` compares decoded activation GUIDs with the active OS policy list.
 
 Still to come, tracked on #58: the `EvtSubscribe` subscription with bookmarks persisted in the agent local store (ADR 0007), the first-start backfill, channel name resolution, the verbose channel and channel-size management, and the periodic policy store query.
 
