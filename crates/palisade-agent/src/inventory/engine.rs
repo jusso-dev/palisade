@@ -176,6 +176,9 @@ pub struct Engine {
     pub scope: InventoryScope,
     /// Coalesces changes between polls.
     pub coalescer: Coalescer,
+    /// Read position may run ahead of the durable cursor while files are
+    /// still open or their coalescing window has not expired.
+    read_cursor: Option<JournalCursor>,
 }
 
 impl Engine {
@@ -185,6 +188,7 @@ impl Engine {
         Self {
             scope: scope.clone(),
             coalescer: Coalescer::default(),
+            read_cursor: None,
         }
     }
 
@@ -224,6 +228,7 @@ impl Engine {
                     },
                 };
                 let c = ScanCheckpoint {
+                    reconcile: discovery == Discovery::Rescan,
                     next_reference: 0,
                     start,
                     files_seen: 0,
@@ -233,7 +238,11 @@ impl Engine {
             }
         };
         let mut report = ScanReport::default();
-        let mut saved_at_files = checkpoint.files_seen;
+        let discovery = if checkpoint.reconcile {
+            Discovery::Rescan
+        } else {
+            discovery
+        };
         // A reconciliation that resumes has lost the set of IDs listed
         // before the restart, so it never marks deletions from a partial
         // view: it rescans from the start instead.
@@ -242,6 +251,7 @@ impl Engine {
             checkpoint.next_reference = 0;
             checkpoint.files_seen = 0;
         }
+        let mut saved_at_files = checkpoint.files_seen;
         loop {
             if !throttle.admit(1024) {
                 store.set_checkpoint(serial, Some(checkpoint))?;
@@ -262,7 +272,9 @@ impl Engine {
                 if item.directory {
                     continue;
                 }
-                seen.insert(key);
+                if discovery == Discovery::Rescan {
+                    seen.insert(key);
+                }
                 self.record_listed(
                     store,
                     identifier,
@@ -327,6 +339,12 @@ impl Engine {
         report: &mut ScanReport,
     ) -> Result<(), StoreError> {
         let Some(path) = item.path else {
+            if discovery == Discovery::Rescan
+                && let Some(mut entry) = store.get(&key)?
+            {
+                identify_into(&mut entry, identifier);
+                store.put(entry)?;
+            }
             return Ok(());
         };
         if self.scope.excludes(&path) {
@@ -352,6 +370,10 @@ impl Engine {
                 if moved {
                     e.user_writable_location = None;
                     report.deltas.push((key, DeltaKind::Renamed));
+                }
+                if discovery == Discovery::Rescan {
+                    // The old journal may have missed writes to this file.
+                    identify_into(&mut e, identifier);
                 }
                 store.put(e)
             }
@@ -400,7 +422,14 @@ impl Engine {
         if !resumable {
             return self.reconcile(source, store, identifier, throttle, clock);
         }
-        let (next, changes) = match source.changes(cursor) {
+        // After an error, replay from the store on the next poll. A crash
+        // also restarts from there, including any uncommitted change.
+        let read = self
+            .read_cursor
+            .take()
+            .filter(|r| r.journal_id == cursor.journal_id && r.next_usn >= cursor.next_usn)
+            .unwrap_or(cursor);
+        let (next, changes) = match source.changes(read) {
             Ok(c) => c,
             Err(SourceError::CursorLost) => {
                 return self.reconcile(source, store, identifier, throttle, clock);
@@ -410,18 +439,9 @@ impl Engine {
         let (now, mono) = clock();
         for change in changes {
             let key = change.key;
-            let invalidation = self.coalescer.push(change, mono);
+            let invalidation = self.coalescer.push_from(change, mono, read.next_usn);
             track::invalidate(store, &key, invalidation)?;
         }
-        // The cursor moves only once every change it covers is held or
-        // applied: the invalidations above are already in the store.
-        store.set_cursor(
-            serial,
-            JournalCursor {
-                journal_id: cursor.journal_id,
-                next_usn: next,
-            },
-        )?;
         let mut deltas = Vec::new();
         for mut c in self.coalescer.ready(mono) {
             if c.path.is_none() && !c.flags.contains(track::ChangeFlags::DELETED) {
@@ -433,6 +453,20 @@ impl Engine {
             }
             self.follow_up(source, store, identifier, &c, applied.action)?;
         }
+        let committed = self.coalescer.earliest_usn().unwrap_or(next);
+        if committed > cursor.next_usn {
+            store.set_cursor(
+                serial,
+                JournalCursor {
+                    next_usn: committed,
+                    ..cursor
+                },
+            )?;
+        }
+        self.read_cursor = Some(JournalCursor {
+            next_usn: next,
+            ..cursor
+        });
         Ok(PollOutcome::Applied { deltas })
     }
 
@@ -470,6 +504,7 @@ impl Engine {
         clock: &dyn Fn() -> (UtcTime, MonotonicTime),
     ) -> Result<PollOutcome, ScanError> {
         let serial = source.serial();
+        self.read_cursor = None;
         tracing::warn!(
             volume = serial,
             "change journal cursor lost; reconciling the volume"
@@ -489,16 +524,6 @@ impl Engine {
             clock,
             Discovery::Rescan,
         )?;
-        // A reconciliation re-reads known files whose stamps may have
-        // changed while the journal was not read.
-        for key in store.keys_on(serial)? {
-            if let Some(mut e) = store.get(&key)?
-                && e.state == EntryState::Present
-            {
-                identify_into(&mut e, identifier);
-                store.put(e)?;
-            }
-        }
         Ok(PollOutcome::Reconciled(report))
     }
 }

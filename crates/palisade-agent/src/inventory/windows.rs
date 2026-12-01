@@ -17,7 +17,7 @@ use palisade_fileid::fsctx::ntfs::JournalData;
 use palisade_fileid::hash::{HashPurpose, skip_for_inventory};
 use palisade_fileid::identity::{Field, IdentityContext, Tier, Tiers, identify};
 use palisade_fileid::win::journal::JournalVolume;
-use palisade_fileid::win::links::{final_path_of, read_meta};
+use palisade_fileid::win::links::{final_path_of, open_link_itself, read_meta};
 
 use super::changes_from_journal;
 use super::engine::{Identified, Identifier, Listed, SourceError, VolumeSource};
@@ -27,6 +27,9 @@ use super::store::JournalCursor;
 use super::subsystem::{Volume, VolumeProvider};
 use super::track::Change;
 use crate::platform::SystemClock;
+
+#[cfg(test)]
+mod tests;
 
 /// `ERROR_JOURNAL_DELETE_IN_PROGRESS`.
 const JOURNAL_DELETE_IN_PROGRESS: i32 = 1178;
@@ -44,18 +47,22 @@ impl VolumeProvider for FixedVolumes {
         let mut roots = BTreeMap::new();
         for letter in 'A'..='Z' {
             let root = format!(r"{letter}:\");
-            let Ok(dir) = std::fs::File::open(&root) else {
+            let Ok(dir) = open_link_itself(Path::new(&root)) else {
                 continue;
             };
             let info = palisade_fileid::win::volume::read_volume(&dir);
+            let location = info.location_class();
             let fixed = matches!(
-                info.location_class(),
+                location,
                 palisade_fileid::fsctx::volume::LocationClass::OsVolume
                     | palisade_fileid::fsctx::volume::LocationClass::OtherFixed
             );
             let wanted = match scope.volumes {
                 VolumeScope::OsOnly => info.is_os_volume == Some(true),
-                VolumeScope::AllFixed | VolumeScope::AllFixedAndRemovable => fixed,
+                VolumeScope::AllFixed => fixed,
+                VolumeScope::AllFixedAndRemovable => {
+                    fixed || location == palisade_fileid::fsctx::volume::LocationClass::Removable
+                }
                 VolumeScope::Custom => false,
             };
             if !wanted || info.supports_usn != Some(true) {

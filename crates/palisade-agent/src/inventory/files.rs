@@ -32,13 +32,19 @@ use crate::platform::{StdFileSystem, SystemClock};
 const PAGE: usize = 1_000;
 
 /// [`FileAccess`] over the inventory store.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct InventoryFiles {
-    store: Arc<Mutex<MemoryStore>>,
+    store: Arc<Mutex<dyn InventoryStore>>,
     /// Where the next discovery page starts.
     cursor: Arc<Mutex<Option<EntryKey>>>,
     /// Set once every volume's initial baseline scan has finished (#480).
     ready: Arc<AtomicBool>,
+}
+
+impl std::fmt::Debug for InventoryFiles {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("InventoryFiles").finish_non_exhaustive()
+    }
 }
 
 impl InventoryFiles {
@@ -53,6 +59,13 @@ impl InventoryFiles {
     /// (#480).
     #[must_use]
     pub fn with_ready(store: Arc<Mutex<MemoryStore>>, ready: Arc<AtomicBool>) -> Self {
+        Self::from_store(store, ready)
+    }
+
+    pub(super) fn from_store(
+        store: Arc<Mutex<dyn InventoryStore>>,
+        ready: Arc<AtomicBool>,
+    ) -> Self {
         Self {
             store,
             cursor: Arc::new(Mutex::new(None)),

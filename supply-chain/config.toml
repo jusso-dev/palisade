@@ -389,6 +389,16 @@ version = "5.4.2"
 criteria = "safe-to-deploy"
 notes = "Added by #127 (palisade-server Postgres layer: sqlx with the Postgres driver, migrations and rustls). Audit, or import an audit, before bumping."
 
+[[exemptions.fallible-iterator]]
+version = "0.3.0"
+criteria = "safe-to-deploy"
+notes = "Used by rusqlite for the durable inventory (#60). The configured audit imports lack a deploy audit for this version. Review before a version change."
+
+[[exemptions.fallible-streaming-iterator]]
+version = "0.1.9"
+criteria = "safe-to-deploy"
+notes = "Used by rusqlite to stream inventory rows and errors (#60). No matching deploy audit in the configured imports. Review before a version change."
+
 [[exemptions.fastrand]]
 version = "2.5.0"
 criteria = "safe-to-run"
@@ -948,6 +958,11 @@ notes = "Added by #247 (palisade-fileid Authenticode verification: ring and its 
 version = "0.10.0"
 criteria = "safe-to-run"
 notes = "Added by #25 (the test fixture generator: throwaway RSA test-CA keys and signatures, a dev-dependency of palisade-fileid only) when cargo-vet was already in place. Audit, or import an audit, before bumping."
+
+[[exemptions.rusqlite]]
+version = "0.43.0"
+criteria = "safe-to-deploy"
+notes = "SQLite WAL transactions and checked snapshot recovery for the rebuildable inventory (#60). This version uses the existing libsqlite3-sys 0.40.0. Neither configured audit import covers the wrapper version. Review before upgrading."
 
 [[exemptions.rustix]]
 version = "1.1.6"

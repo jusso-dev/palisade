@@ -77,6 +77,8 @@ jobs:
         with:
           tool: cargo-nextest@0.9.152
       - run: cargo nextest run --workspace --all-features --locked --profile ci
+        env:
+          PALISADE_REQUIRE_INVENTORY_JOURNAL: ${{ matrix.os == 'windows-latest' && 'true' || 'false' }}
       # nextest does not run doctests.
       - run: cargo test --workspace --all-features --locked --doc
       - name: Test summary
