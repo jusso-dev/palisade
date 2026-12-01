@@ -836,6 +836,7 @@ pub fn verify_script(data: &[u8], kind: ScriptKind, options: &ScriptOptions) -> 
         hashed_bytes: digests.sip.as_ref().map_or(0, |d| d.size),
         status: AuthenticodeStatus::Conformant,
         page_hashes: None,
+        policy_header: None,
     };
     report.sip_digests = digests.sip;
 
