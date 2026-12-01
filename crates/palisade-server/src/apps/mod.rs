@@ -32,6 +32,7 @@ pub mod evidence;
 pub(crate) mod fixture;
 pub(crate) mod folder;
 pub mod grouping;
+pub(crate) mod install;
 pub mod model;
 pub mod store;
 

@@ -116,8 +116,7 @@ pub struct ProcInfo {
     pub parent_pid: u32,
     /// The parent, when it is provably in the tree.
     pub parent: Option<ProcessKey>,
-    /// The process that created it, when that is not the recorded parent
-    /// (re-parenting, or parent process ID spoofing).
+    /// The process instance that created it, when resolved from the start record.
     pub creator: Option<ProcessKey>,
     /// The start identified a different creator PID but its incarnation was unknown.
     pub unresolved_creator: bool,
@@ -194,7 +193,7 @@ impl ProcInfo {
 /// The text form of a process key: `<pid>-<creation time in microseconds>`.
 #[must_use]
 pub fn key_text(key: ProcessKey) -> String {
-    format!("{}-{}", key.pid, key.created.0)
+    key.to_string()
 }
 
 /// The process tree.

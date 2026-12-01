@@ -857,6 +857,11 @@ impl ExecutionEvaluator {
                 at,
             )
         {
+            ev.process = load.process.map(|key| palisade_proto::events::Process {
+                pid: Some(key.pid),
+                process_key: Name::new(super::tree::key_text(key)).ok(),
+                ..Default::default()
+            });
             ev.user = load.user.as_deref().cloned();
             out.events.push(ev);
         }

@@ -207,7 +207,7 @@ impl CaptureFile {
 
 /// Paths under the Windows directory (any drive), which an install capture
 /// sees the OS load during the session.
-fn is_os_noise(path: &str) -> bool {
+pub(super) fn is_os_noise(path: &str) -> bool {
     let p = path.to_lowercase().replace('/', "\\");
     let p = p.strip_prefix("\\\\?\\").unwrap_or(&p);
     let p = match p.as_bytes() {

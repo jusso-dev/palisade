@@ -48,13 +48,13 @@ pub(crate) struct FolderArgs {
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
 // Interpret paths on the scanner, independent of the server's operating system.
-enum Root {
+pub(super) enum Root {
     Windows(String),
     Posix(String),
 }
 
 impl Root {
-    fn parse(raw: &str) -> Result<Self> {
+    pub(super) fn parse(raw: &str) -> Result<Self> {
         if raw.starts_with('/') && !raw.starts_with("//") {
             if raw.split('/').any(|p| matches!(p, "." | "..")) {
                 return Err("use an absolute folder without dot components".into());
@@ -74,7 +74,7 @@ impl Root {
         ))
     }
 
-    fn relative(&self, path: &str) -> Result<Option<String>> {
+    pub(super) fn relative(&self, path: &str) -> Result<Option<String>> {
         match self {
             Self::Windows(root) => {
                 if path.starts_with('/') && !path.starts_with("//") {
@@ -122,74 +122,83 @@ struct Report<'a> {
     changes: Option<Vec<super::capture::RescanLine>>,
 }
 
-impl FolderArgs {
-    fn capture(
-        &self,
-        path: &Path,
-        pin: Sha256Hex,
-        root: &Root,
-        name: &str,
-    ) -> Result<(String, CaptureFile)> {
-        let limits = Limits::DEFAULT;
-        let file = File::open(path)?;
-        let mut bytes = Vec::new();
-        file.take(limits.max_bytes as u64 + 1)
-            .read_to_end(&mut bytes)?;
-        let scan = scan::import_with_key(&bytes, limits, Some(pin))?;
-        if scan.partial || scan.outcome.truncated || scan.outcome.rejected_total != 0 {
-            return Err("capture needs a complete scan without rejected entries".into());
-        }
-        let mut files = Vec::new();
-        let mut paths = BTreeSet::new();
-        for item in scan.outcome.items {
-            let path = item.path.ok_or("missing scan path")?;
-            let Some(path) = root.relative(&path)? else {
-                continue;
-            };
-            if self.flat && path.contains('\\') {
-                continue;
-            }
-            let identity = item
-                .identity
-                .ok_or("capture needs full identities; repeat pal scan without --no-identity")?;
-            let facts = FileFacts::from_content(&identity);
-            let kind = facts.kind.ok_or("file identity has no computed kind")?;
-            if facts.empty || kind == FileKind::Other {
-                continue;
-            }
-            if !paths.insert(path.to_lowercase()) {
-                return Err(format!("ambiguous repeated capture path {path:?}").into());
-            }
-            if files.len() == MAX_CAPTURE_FILES {
-                return Err(format!("capture exceeds {MAX_CAPTURE_FILES} executable files").into());
-            }
-            files.push(CapturedFile {
-                sha256: item.sha256.ok_or("missing scan hash")?,
-                path,
-                identity,
-                written: false,
-            });
-        }
-        Ok((
-            scan.device.name,
-            CaptureFile {
-                schema: CAPTURE_SCHEMA.into(),
-                kind: CaptureKind::Folder,
-                name: name.into(),
-                root: Some(self.root.clone()),
-                captured_at: scan.scanned_at,
-                files,
-            },
-        ))
+pub(super) fn scan_folder(
+    path: &Path,
+    pin: Sha256Hex,
+    root_path: &str,
+    flat: bool,
+    root: &Root,
+    name: &str,
+) -> Result<(String, CaptureFile)> {
+    let limits = Limits::DEFAULT;
+    let file = File::open(path)?;
+    let mut bytes = Vec::new();
+    file.take(limits.max_bytes as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    let scan = scan::import_with_key(&bytes, limits, Some(pin))?;
+    if scan.partial || scan.outcome.truncated || scan.outcome.rejected_total != 0 {
+        return Err("capture needs a complete scan without rejected entries".into());
     }
+    let mut files = Vec::new();
+    let mut paths = BTreeSet::new();
+    for item in scan.outcome.items {
+        let path = item.path.ok_or("missing scan path")?;
+        let Some(path) = root.relative(&path)? else {
+            continue;
+        };
+        if flat && path.contains('\\') {
+            continue;
+        }
+        let identity = item
+            .identity
+            .ok_or("capture needs full identities; repeat pal scan without --no-identity")?;
+        let facts = FileFacts::from_content(&identity);
+        let kind = facts.kind.ok_or("file identity has no computed kind")?;
+        if facts.empty || kind == FileKind::Other {
+            continue;
+        }
+        if !paths.insert(path.to_lowercase()) {
+            return Err(format!("ambiguous repeated capture path {path:?}").into());
+        }
+        if files.len() == MAX_CAPTURE_FILES {
+            return Err(format!("capture exceeds {MAX_CAPTURE_FILES} executable files").into());
+        }
+        files.push(CapturedFile {
+            sha256: item.sha256.ok_or("missing scan hash")?,
+            path,
+            identity,
+            written: false,
+        });
+    }
+    Ok((
+        scan.device.name,
+        CaptureFile {
+            schema: CAPTURE_SCHEMA.into(),
+            kind: CaptureKind::Folder,
+            name: name.into(),
+            root: Some(root_path.to_owned()),
+            captured_at: scan.scanned_at,
+            files,
+        },
+    ))
+}
 
+impl FolderArgs {
     pub(crate) fn run(&self, mut out: impl Write) -> Result<()> {
         let name = model::check_name(&self.name)?;
         let root = Root::parse(&self.root)?;
-        let (device, now) = self.capture(&self.scan, self.key_sha256, &root, &name)?;
+        let (device, now) = scan_folder(
+            &self.scan,
+            self.key_sha256,
+            &self.root,
+            self.flat,
+            &root,
+            &name,
+        )?;
         let changes = if let Some((path, pin)) = self.before.as_deref().zip(self.before_key_sha256)
         {
-            let (previous_device, before) = self.capture(path, pin, &root, &name)?;
+            let (previous_device, before) =
+                scan_folder(path, pin, &self.root, self.flat, &root, &name)?;
             if !previous_device.eq_ignore_ascii_case(&device)
                 || before.captured_at > now.captured_at
             {

@@ -73,6 +73,75 @@ cargo build --locked -p palisade-cli -p palisade-server
 python3 .github/scripts/folder-capture-roundtrip.py --pal target/debug/pal --server target/debug/palisade-server
 ```
 
+## Capture an installer process tree offline
+
+Finish a signed baseline scan of the packaging folder. Run the installer,
+record the UTC session end, then scan the same folder again. Keep the two
+scan key fingerprints. Export canonical Palisade events for that device and
+time window from a trusted event store, for example the development server's
+`events.jsonl`. Supply the enrolled host ID and the installer's
+`process.process_key` from its `process.created` record.
+
+```text
+palisade-server capture-install after.palscan --key-sha256 <after-pin> --before before.palscan --before-key-sha256 <before-pin> --root "C:\Apps\Billing" --name Billing --events events.jsonl --host-id <host-uuid> --root-process <pid>-<unix-microseconds> --until <utc-timestamp> --catalog-os-attr 2:10.0
+```
+
+The session includes the root creation time and ends immediately before
+`--until`. Both signed inventories must cover the whole selected root.
+The root event must name the scanned device. The event export supplies
+the tenant and enrolled host identity. The scan signatures authenticate
+the inventories only. Keep the trusted export with the archives for replay.
+
+The report lists the installer, descendants and supporting event IDs.
+Upgrade event readers before rolling out agents that emit schema 1.9.
+These agents carry the creator's process key from the kernel process tracker. An older start without that field cannot establish a descendant.
+A file enters the application when an individual event for a scoped process
+names the same path and SHA-256 as the final scan. File integrity events
+with a creator or modifier as actor establish writes. Process starts and
+allowed or audited execution, module, installer and script observations
+establish runtime use. Loaded OS files under the Windows directory are
+filtered. Changes without a matching writer appear in `unresolved`.
+This includes writes seen only through inventory deltas. The standard
+process monitor supplies starts and image observations. Writer coverage
+requires a source of attributed `integrity.fim.changed` events.
+
+The JSON includes the existing application and capture formats. Requesting
+`--catalog-os-attr` also returns an unsigned DER catalog definition in
+`unsigned_catalog.der_base64` with PE image hashes and flat hashes for
+the other captured files. `inventory_changes` covers the whole selected
+folder. To check a patch, repeat the command with the original evidence
+and add `--rescan patched.palscan --rescan-key-sha256 <patch-pin>`.
+`rescan.member_changes` compares previously attributed paths. Newly
+appearing paths remain candidates in `rescan.unattributed_new_paths`.
+
+### Reproduce the bounded installation fixture
+
+```sh
+cargo build --locked -p palisade-cli -p palisade-server
+python3 .github/scripts/install-capture-roundtrip.py --pal target/debug/pal --server target/debug/palisade-server
+```
+
+The POSIX fixture requires Python 3, `ps` and MinGW-w64. A local Python
+installer and its child copy a locally built unsigned Windows EXE, a DLL
+and two scripts. An unrelated process writes a fifth file in the same
+directory. The harness records actual process IDs, creation times and
+content hashes at copy completion, then wraps those receipts as canonical
+test events. It replays the same inputs in reverse order and checks
+byte-identical output.
+
+| Replay | Known application files | Captured | Unrelated files included |
+| --- | ---: | ---: | ---: |
+| All writer receipts | 4 | 4 | 0 |
+| One child write receipt withheld | 4 | 3 | 0 |
+
+The complete catalog contains the four expected digests. Withholding
+the receipt leaves `unseen.cmd` unresolved. The patch rescan finds one
+changed member, one missing member, two unchanged members and one new
+candidate. These measurements cover one instrumented installation.
+Native Windows packaging with independently observed writer telemetry,
+and the labelled 20-device, roughly 150-application grouping pilot with
+a 90% correct-grouping target, still need qualification.
+
 ## Configuration
 
 A TOML file; [`config/server.example.toml`](config/server.example.toml) documents every key.

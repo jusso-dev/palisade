@@ -266,7 +266,7 @@ fn process() -> BoxedStrategy<Process> {
                 process_key: key,
                 image_path: image,
             });
-            build_process!(Process, own, { parent, grandparent, process_arch: None, emulated: None })
+            build_process!(Process, own, { parent, grandparent, process_arch: None, emulated: None, creator_key: None })
         })
         .boxed()
 }

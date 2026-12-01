@@ -230,7 +230,7 @@ impl FileFacts {
 }
 
 /// The value of a `{ "status": "computed", "value": ... }` member.
-fn computed(v: Option<&Value>) -> Option<&Map<String, Value>> {
+pub(super) fn computed(v: Option<&Value>) -> Option<&Map<String, Value>> {
     let v = v?.as_object()?;
     if v.get("status").and_then(Value::as_str) != Some("computed") {
         return None;

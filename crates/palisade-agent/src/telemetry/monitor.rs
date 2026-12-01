@@ -243,7 +243,11 @@ impl<S: TelemetrySink> ProcessMonitor<S> {
         info.sequence = s.sequence;
         info.machine = enrichment.machine;
         info.parent = parent;
-        info.creator = creator;
+        info.creator = if s.creator_pid == s.parent_pid && s.creator_pid != s.pid {
+            parent
+        } else {
+            creator
+        };
         info.unresolved_creator = different_creator && creator.is_none();
         info.image_path_normalised = self.normalise(&s.image_name);
         info.command_line = self
@@ -504,7 +508,7 @@ mod tests {
             Some("C:\\p30.exe")
         );
         assert_eq!(process.token.integrity, Some(IntegrityLevel::Medium));
-        assert_eq!(process.creator, None);
+        assert_eq!(process.creator, Some(key(20, 2)));
         assert!(process.observed_start);
         assert_eq!(Counters::get(&m.counters.emitted), 1);
     }

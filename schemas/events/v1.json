@@ -2621,6 +2621,12 @@
           "minLength": 1,
           "type": "string"
         },
+        "creator_key": {
+          "description": "Process key of the observed creator, when its instance could be resolved.",
+          "maxLength": 256,
+          "minLength": 1,
+          "type": "string"
+        },
         "emulated": {
           "description": "Whether the OS reported this process running under emulation.",
           "type": "boolean"
@@ -4907,6 +4913,29 @@
       "if": {
         "properties": {
           "schema_version": {
+            "pattern": "^1\\.(0|1|2|3|4|5|6|7|8)\\.(0|[1-9][0-9]*)$"
+          }
+        },
+        "required": [
+          "schema_version"
+        ]
+      },
+      "then": {
+        "properties": {
+          "process": {
+            "not": {
+              "required": [
+                "creator_key"
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "schema_version": {
             "pattern": "^1\\.(0)\\.(0|[1-9][0-9]*)$"
           }
         },
@@ -5775,7 +5804,7 @@
     "schema_version": {
       "$ref": "#/$defs/SchemaVersion",
       "description": "The schema version of this event.",
-      "pattern": "^1\\.(0|1|2|3|4|5|6|7|8)\\.(0|[1-9][0-9]*)$"
+      "pattern": "^1\\.(0|1|2|3|4|5|6|7|8|9)\\.(0|[1-9][0-9]*)$"
     },
     "script": {
       "$ref": "#/$defs/Script",
@@ -5831,5 +5860,5 @@
   ],
   "title": "Palisade canonical event",
   "type": "object",
-  "x-schema-version": "1.8.0"
+  "x-schema-version": "1.9.0"
 }
