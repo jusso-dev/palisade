@@ -166,14 +166,14 @@ files between jobs needs an artefact action, and none is on the allowlist (see b
 The packages are built from the same commit with the same command. Pull requests build and test
 the packages in `package` and publish nothing.
 
-### `release.yml` (pushed `v*` tags; pull requests that change release tooling)
+### `release.yml` (pushed `v*` tags and ready PRs that change release tooling)
 
 The release pipeline: `check-tag`, `build` (x64 and ARM64, natively), `server`, `sign` (the
 approval-gated `release-signing` environment), `verify`, `provenance` and `publish`. Files move
 between jobs through a draft release, using the preinstalled `gh`, because no artefact action is
 allowed; the draft is published only after `verify` and `provenance` pass. `provenance` is the
-only job that can mint an OIDC token, to sign the SBOM and build provenance attestations. Pull requests that change
-`release.yml`, `xtask/src/dist/`, `xtask/src/release/`, `xtask/src/sbom.rs` or `packaging/` run only `dry-run`: the
+only job that can mint an OIDC token, to sign the SBOM and build provenance attestations. Ready PRs that change
+`release.yml`, `xtask/src/dist/`, `xtask/src/release/`, `xtask/src/sbom.rs`, `xtask/src/main.rs` or `packaging/` run `dry-run`: the
 same build, signing with a throwaway test CA, packaging and verification, with no secrets, no
 write access and no upload. Details: [releasing.md](releasing.md).
 
@@ -282,7 +282,7 @@ not part of that mirror. See [Developing on Linux](dev/unix.md#the-dev-container
 ### `audit.yml` (daily at 03:17 UTC, and on demand)
 
 Runs `cargo deny check advisories` and `cargo xtask audit` (cargo-audit with the same ignores) against `main`, for the root workspace and every fuzz workspace's lockfile. Both
-also run on every PR (the `deps` job). A new advisory can affect `main`
+also run on every ready PR (the `deps` job). A new advisory can affect `main`
 without any change here, which is why this is also scheduled. On failure, a second job opens an issue titled "Scheduled advisory
 audit is failing" with the `area:security` label, or comments on the open
 one. That job, the `report` jobs in `fuzz.yml` and `links.yml`, and the `sync` job in
