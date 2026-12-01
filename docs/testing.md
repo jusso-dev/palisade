@@ -625,8 +625,8 @@ Windows launches during the native baseline, an eight-hour workstation run, and 
 server run with ETW loss counters.
 
 On Windows the governor samples every five seconds. It pauses background scans when any active
-interactive session recorded input in the past 30 seconds. It reads two timestamps without
-recording the input, session identity or usernames. See the [Microsoft WTSINFO documentation](https://learn.microsoft.com/en-us/windows/win32/api/wtsapi32/ns-wtsapi32-wtsinfow).
+interactive session recorded input in the past 30 seconds. The governor compares the
+`LastInputTime` and `CurrentTime` fields of `WTSINFO` and publishes one activity flag.
 
 ## Held-out native inventory triage
 
