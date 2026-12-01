@@ -529,6 +529,12 @@ fn path_facts_map_from_the_context_tier() {
     assert_eq!(p.bus.as_deref(), Some("nvme"));
     assert!(p.acl_proven());
     assert!(b.computed.contains(FactSet::PATH_ACL));
+    assert!(b.computed.contains(FactSet::VOLUME));
+    let mut partial = with_fs(base.clone(), "os_volume", false);
+    partial.fs.volume = Field::NotRequested;
+    assert!(!bridge(&partial).computed.contains(FactSet::VOLUME));
+    partial.fs.volume = Field::Unavailable("synthetic read failure".to_owned());
+    assert!(bridge(&partial).computed.contains(FactSet::VOLUME));
 
     for (location, want) in [
         ("other_fixed", Some(VolumeKind::Fixed)),

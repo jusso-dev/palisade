@@ -5,6 +5,11 @@
 //! JSON Pointer of the field (RFC 6901), and a message. A document with no
 //! `error`-severity findings becomes a [`ValidatedPolicy`], which is the only
 //! form later stages (compiler, evaluator) accept.
+//!
+//! A hard link gives one file more than one name. A validated path criterion
+//! applies to the final name used for this open. Validation cannot establish
+//! that every hard link to the content lies under that path. A hash or signer
+//! criterion follows the content across names.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;

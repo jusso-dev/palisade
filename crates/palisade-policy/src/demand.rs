@@ -16,7 +16,7 @@
 //! 1. the hashes ([`FactSet::HASHES`]),
 //! 2. the signatures and the version resource ([`FactSet::SIGNERS`],
 //!    [`FactSet::METADATA`]),
-//! 3. the path ACL ([`FactSet::PATH_ACL`]).
+//! 3. the path ACL and volume evidence ([`FactSet::PATH_ACL`], [`FactSet::VOLUME`]).
 //!
 //! So a decision takes at most three extra rounds. Within a computed class,
 //! a fact that is absent is unknown, as always ([`crate::facts`]).
@@ -61,18 +61,26 @@ impl FactSet {
     /// Rules that let an object run, trust it or exclude it need it for
     /// every path criterion.
     pub const PATH_ACL: Self = Self(1 << 14);
+    /// The opened file's volume, including its drive type, bus and network
+    /// classification. These are queried alongside the path ACL by fileid.
+    pub const VOLUME: Self = Self(1 << 15);
     /// What the agent knows when an event arrives. Always taken as
     /// computed.
     pub const CHEAP: Self = Self(Self::PATH.0 | Self::CONTEXT.0);
     /// Every class.
     pub const ALL: Self = Self(
-        Self::CHEAP.0 | Self::HASHES.0 | Self::SIGNERS.0 | Self::METADATA.0 | Self::PATH_ACL.0,
+        Self::CHEAP.0
+            | Self::HASHES.0
+            | Self::SIGNERS.0
+            | Self::METADATA.0
+            | Self::PATH_ACL.0
+            | Self::VOLUME.0,
     );
     /// The rounds of the protocol, in the order the engine asks for them.
     pub const ROUNDS: [Self; 3] = [
         Self::HASHES,
         Self(Self::SIGNERS.0 | Self::METADATA.0),
-        Self::PATH_ACL,
+        Self(Self::PATH_ACL.0 | Self::VOLUME.0),
     ];
 
     /// The set with exactly the classes of `bits`; bits that name no class
@@ -116,9 +124,14 @@ impl FactSet {
         if field.is_signer() {
             return Self::SIGNERS;
         }
-        // Where the path is: known with the path and its volume, except
-        // whether users may change its permissions, which the ACL check
-        // computes (#328).
+        // A final path alone cannot classify a drive letter or its bus.
+        // fileid queries those through the open handle in its context tier.
+        if matches!(
+            field,
+            Field::PathDriveType | Field::PathBus | Field::PathIsUnc | Field::PathShare
+        ) {
+            return Self::VOLUME;
+        }
         if matches!(field, Field::PathUserCanChangeAcl) {
             return Self::PATH_ACL;
         }

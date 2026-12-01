@@ -55,6 +55,8 @@ a path rule sees only the name it was started by. Only a hash or signer criterio
 content across its names. Write those rules for files that must never run, and do not rely on a
 path deny alone to stop a file that users can hard-link elsewhere.
 
+The policy matcher expands `%REMOVABLE%` and `%HOT%` from supplied mount roots. The agent still needs to collect those roots for live evaluations. A missing list gives an unknown result. Folder mounts matter here because a volume can be mounted beneath another volume’s drive letter.
+
 A workstation baseline with hash, publisher and path rules (ISM-0955), validated in CI:
 
 ```yaml

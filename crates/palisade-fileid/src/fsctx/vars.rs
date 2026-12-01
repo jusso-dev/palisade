@@ -169,9 +169,12 @@ pub fn path_variables_matched(
     let mut out = Vec::new();
     for v in PathVariable::ALL {
         let hit = match v {
-            PathVariable::Removable => {
-                volume.is_some_and(|vol| vol.location_class() == LocationClass::Removable)
-            }
+            PathVariable::Removable => volume.is_some_and(|vol| {
+                matches!(
+                    vol.location_class(),
+                    LocationClass::Removable | LocationClass::Optical
+                )
+            }),
             PathVariable::Hot => volume.is_some_and(|vol| vol.is_hotplug == Some(true)),
             PathVariable::Network => {
                 volume.is_some_and(|vol| vol.location_class() == LocationClass::Network)
@@ -292,6 +295,19 @@ mod tests {
         assert_eq!(
             path_variables_matched(&p(r"\\server\share\x.exe"), &f, None).unwrap(),
             [PathVariable::Network]
+        );
+    }
+
+    #[test]
+    fn optical_media_is_removable_without_a_hot_pluggable_device() {
+        let optical = VolumeInfo {
+            drive_type: Some(DriveType::CdRom),
+            is_hotplug: Some(false),
+            ..VolumeInfo::default()
+        };
+        assert_eq!(
+            path_variables_matched(&p(r"D:\setup.exe"), &folders(), Some(&optical)).unwrap(),
+            [PathVariable::Removable]
         );
     }
 

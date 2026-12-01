@@ -873,6 +873,15 @@ pub(super) fn available(facts: &ObjectFacts, declared: FactSet) -> FactSet {
     {
         set |= FactSet::METADATA;
     }
+    // An absent path has no volume to query. Hand-built subjects can also
+    // provide all three pieces of volume evidence up front.
+    if facts
+        .path
+        .as_ref()
+        .is_none_or(|p| p.volume.is_some() && p.drive_type.is_some() && p.bus.is_some())
+    {
+        set |= FactSet::VOLUME;
+    }
     // Without a path there is no path criterion to decide, so its ACL is
     // never needed.
     if facts
