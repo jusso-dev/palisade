@@ -104,7 +104,7 @@ fn bookmark_and_loss_commit_with_the_record_or_roll_back_together() {
     let mut j = files.journal();
     j.capture(&frame(&xml(45), "m45", owner(1))).unwrap();
     j.stale(CHANNEL).unwrap();
-    j.loss("native subscription interruptions").unwrap();
+    j.loss("native subscription interruptions", 1).unwrap();
     assert_eq!(j.bookmark(CHANNEL).unwrap(), None);
     j.capture(&frame(&xml(41), "m41", owner(1))).unwrap();
     j.capture(&frame(&xml(45), "m45", owner(1))).unwrap();

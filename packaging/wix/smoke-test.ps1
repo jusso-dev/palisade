@@ -288,6 +288,34 @@ if ($tokenStored) {
 $svc = Get-CimInstance Win32_Service -Filter "Name = '$Service'"
 Require ($null -ne $svc) 'the service is registered' $null
 Check ($svc.State -eq 'Running') "the service is running ($($svc.State))"
+if ($script:ServerCore) {
+  $channels = @(& (Join-Path $env:SystemRoot 'System32\wevtutil.exe') el)
+  Require ($LASTEXITCODE -eq 0) 'Server Core lists its registered event channels' $null
+  $msiChannels = @($channels -like '*/MSI and Script')
+  Write-Host "Server Core registered MSI and Script channels: $($msiChannels.Count)"
+  if ($msiChannels.Count -eq 0) {
+    $journal = Join-Path $DataDir 'eventlog.sqlite3'
+    $snapshotPath = Join-Path $DataDir 'health.json'
+    $pipeline = $null
+    $serviceReady = (Get-Process -Id $svc.ProcessId).StartTime.ToUniversalTime().AddSeconds(5)
+    $deadline = [DateTime]::UtcNow.AddSeconds(80)
+    do {
+      if ((Test-Path -LiteralPath $journal) -and (Test-Path -LiteralPath $snapshotPath)) {
+        $snapshot = Get-Content -LiteralPath $snapshotPath -Raw | ConvertFrom-Json
+        # Use a sample from this process after a complete discovery interval.
+        $sample = ([DateTimeOffset]$snapshot.written_at).UtcDateTime
+        $journalReady = (Get-Item -LiteralPath $journal).CreationTimeUtc.AddSeconds(5)
+        if ($sample -ge $serviceReady -and $sample -ge $journalReady) {
+          $pipeline = $snapshot.detail.subsystems | Where-Object { $_.name -eq 'event-pipeline' } | Select-Object -First 1
+        }
+      }
+      if ($null -eq $pipeline) { Start-Sleep -Milliseconds 250 }
+    } while ($null -eq $pipeline -and [DateTime]::UtcNow -lt $deadline)
+    Require ($null -ne $pipeline) 'Server Core starts the native journal and reports pipeline health with MSI and Script absent' $null
+    $message = $pipeline.PSObject.Properties['message']
+    Check ($pipeline.status -ne 'fail' -and ($null -eq $message -or $message.Value -notlike '*MSI and Script*')) 'the absent optional channel causes no pipeline startup error'
+  }
+}
 Check ($svc.StartMode -eq 'Auto') 'the service starts automatically'
 Check (-not $svc.DelayedAutoStart) 'the service does not use delayed start (#56)'
 Check ($svc.StartName -eq 'LocalSystem') "the service runs as LocalSystem ($($svc.StartName))"

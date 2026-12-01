@@ -19,7 +19,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{
-    ERROR_EVT_QUERY_RESULT_INVALID_POSITION, ERROR_EVT_QUERY_RESULT_STALE,
+    ERROR_EVT_CHANNEL_NOT_FOUND, ERROR_EVT_QUERY_RESULT_INVALID_POSITION,
+    ERROR_EVT_QUERY_RESULT_STALE,
 };
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -34,6 +35,13 @@ fn stale(e: &io::Error) -> bool {
         Some(ERROR_EVT_QUERY_RESULT_INVALID_POSITION | ERROR_EVT_QUERY_RESULT_STALE)
     )
 }
+/// Enumeration and subscription are separate Win32 calls. Only the explicit
+/// absence code for an optional channel is an expected first-start outcome.
+fn optional_channel_absent(channel: &str, error: &io::Error) -> bool {
+    super::spec_for(channel).is_some_and(|spec| spec.optional)
+        && error.raw_os_error().map(i32::cast_unsigned) == Some(ERROR_EVT_CHANNEL_NOT_FOUND)
+}
+
 fn open(path: &Path) -> io::Result<Journal> {
     Journal::open(path, Arc::from(crate::policy_cache::protect::platform()))
 }
@@ -144,8 +152,22 @@ impl Collection {
             return Ok(self.status.clone());
         }
         self.next_scan = now + Duration::from_secs(5);
-        let channels = eventlog::channels()?;
-        let (channels, mut issues) = capture_channels(&channels);
+        self.refresh_installed(&eventlog::channels()?)
+    }
+
+    fn refresh_installed(&mut self, installed: &[String]) -> io::Result<Option<String>> {
+        let (channels, mut issues) = capture_channels(installed);
+        // A previously live channel which vanishes has an observation gap.
+        // Record that interruption exactly once before retiring the handle.
+        let retired = self
+            .active
+            .keys()
+            .filter(|name| !channels.contains(&name.as_str()))
+            .count();
+        self.db.loss(
+            "native subscription interruptions",
+            u64::try_from(retired).map_err(io::Error::other)?,
+        )?;
         self.active
             .retain(|name, _| channels.contains(&name.as_str()));
         for name in channels {
@@ -159,7 +181,7 @@ impl Collection {
                 };
                 self.active.remove(name);
                 let mut c = lock(&self.capture);
-                c.db.loss("native subscription interruptions")?;
+                c.db.loss("native subscription interruptions", 1)?;
                 if was_stale {
                     c.db.stale(name)?;
                 }
@@ -169,12 +191,12 @@ impl Collection {
                 Ok(active) => {
                     self.active.insert(name.to_owned(), active);
                 }
+                Err(e) if optional_channel_absent(name, &e) => {}
                 Err(e) => {
                     if stale(&e) {
                         lock(&self.capture).db.stale(name)?;
                     }
-                    // Missing channels can be normal on some Windows editions.
-                    // An enumerated channel reporting an access or runtime fault is visible.
+                    // Access, disabled-channel and runtime errors remain visible.
                     issues.push(format!("{name}: {e}"));
                 }
             }
@@ -266,5 +288,91 @@ impl Runtime {
         }
         self.next = Instant::now() + Duration::from_millis(100);
         Ok(self.status.clone())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::comms::events::LiveEventUploader;
+    use crate::eventlog::{Source, spec_for};
+    use windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED;
+
+    #[test]
+    fn startup_tolerates_msi_channel_absence_at_the_native_open() {
+        let root = std::env::temp_dir().join(format!(
+            "palisade-channel-start-{}-{}",
+            std::process::id(),
+            utc()
+        ));
+        std::fs::create_dir(&root).unwrap();
+        let mut collection = Collection::new(
+            &root.join("journal.db"),
+            crate::config::EventLogConfig { backfill_days: 0 },
+            Arc::new(LiveEventUploader::new()),
+        )
+        .unwrap();
+        let prefix = format!("Palisade-{}-Missing", std::process::id());
+        let missing = format!("{prefix}/MSI and Script");
+        let required = format!("{prefix}/EXE and DLL");
+        let installed = eventlog::channels().unwrap();
+        assert!(!installed.iter().any(|n| n == &missing || n == &required));
+
+        let mut without_msi: Vec<_> = installed
+            .into_iter()
+            .filter(|name| {
+                spec_for(name).is_some_and(|spec| {
+                    !spec.optional
+                        && matches!(spec.source, Source::CodeIntegrity | Source::RuleCollection)
+                })
+            })
+            .collect();
+        let baseline = collection.refresh_installed(&without_msi).unwrap();
+        // The enumeration at startup succeeded, then the optional provider
+        // disappeared. EvtSubscribe below runs against the actual local OS.
+        let native_error = collection
+            .subscribe(&missing)
+            .err()
+            .expect("absent channel");
+        assert_eq!(
+            native_error.raw_os_error(),
+            Some(ERROR_EVT_CHANNEL_NOT_FOUND.cast_signed())
+        );
+        without_msi.push(missing.clone());
+        assert_eq!(
+            collection.refresh_installed(&without_msi).unwrap(),
+            baseline
+        );
+        assert!(!collection.active.contains_key(&missing));
+        assert!(!optional_channel_absent(&required, &native_error));
+        assert!(!optional_channel_absent(
+            &missing,
+            &io::Error::from_raw_os_error(ERROR_ACCESS_DENIED.cast_signed())
+        ));
+
+        // Use the built-in System log so the interruption test also runs on
+        // a minimal image without either of the two policy providers.
+        let live = collection.subscribe("System").unwrap();
+        collection.active.insert("System".into(), live);
+        for _ in 0..2 {
+            collection.refresh_installed(&without_msi).unwrap();
+        }
+        assert_eq!(
+            collection
+                .db
+                .losses()
+                .unwrap()
+                .into_iter()
+                .find(|(reason, _)| reason == "native subscription interruptions")
+                .map(|(_, count)| count),
+            Some(1)
+        );
+        without_msi.retain(|n| !n.to_ascii_lowercase().ends_with("/exe and dll"));
+        without_msi.push(required.clone());
+        let required_issue = collection.refresh_installed(&without_msi).unwrap().unwrap();
+        assert!(required_issue.contains(&required));
+        assert!(!required_issue.contains(&missing));
+        drop(collection);
+        std::fs::remove_dir_all(root).unwrap();
     }
 }
