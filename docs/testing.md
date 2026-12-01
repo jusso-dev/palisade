@@ -323,6 +323,8 @@ CI sets `PALISADE_CORPUS_APPX` to a signed Store framework archive from a pinned
 release. The generator compares its family name with `PackageFamilyNameFromId` and
 requires both the OS and fileid to verify the signature. To include a package on a
 local Windows VM, set that variable to the absolute path of a signed framework APPX.
+Fixture updates require a verified APPX row with its package family name. Diagnostic
+runs can omit the package.
 
 ### What still needs real VMs
 

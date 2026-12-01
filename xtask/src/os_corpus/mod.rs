@@ -61,6 +61,8 @@ pub struct Options {
     pub osquery: Option<PathBuf>,
     /// Fail without osquery.
     pub require_osquery: bool,
+    /// Require a verified APPX row before updating the committed fixtures.
+    pub require_verified_appx: bool,
 }
 
 /// The outcome: the report to print and whether it passed.
@@ -568,6 +570,11 @@ pub fn run(root: &Path, opts: &Options) -> Result<Outcome, String> {
             .filter(|fid| fid.get("error").is_none())
             .map(|_| os)
     }));
+    if opts.require_verified_appx && !golden.values().any(golden::verified_appx) {
+        failures.push(
+            "fixture updates require a verified APPX row with a package family name; set PALISADE_CORPUS_APPX to a signed .appx file".into(),
+        );
+    }
     let fixture = fixture_path(root).with_extension("jsonl");
     let known = match golden::check(&fixture, &golden) {
         Ok(n) => n,
@@ -760,6 +767,7 @@ mod tests {
             out: std::env::temp_dir(),
             osquery: None,
             require_osquery: false,
+            require_verified_appx: false,
         };
         assert!(
             run(Path::new("."), &opts)

@@ -29,6 +29,18 @@ pub(super) fn collect<'a>(native: impl Iterator<Item = &'a Value>) -> BTreeMap<S
     files
 }
 
+/// A signed APPX with its package family recorded on the same fixture row.
+pub(super) fn verified_appx(row: &Value) -> bool {
+    row["name"]
+        .as_str()
+        .and_then(|name| Path::new(name).extension())
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("appx"))
+        && row["package_verified"] == true
+        && row["pfn"]
+            .as_str()
+            .is_some_and(|pfn| !pfn.trim().is_empty())
+}
+
 /// JSON Lines in digest order keeps a changed file to one diff line.
 pub(super) fn encode(files: &BTreeMap<String, Value>) -> String {
     let mut output = String::new();
@@ -92,6 +104,22 @@ mod tests {
     use std::collections::BTreeSet;
 
     #[test]
+    fn fixture_updates_require_the_package_and_its_identity_on_one_row() {
+        let mut row = json!({"name":"Framework.APPX","pfn":"Example_id","package_verified":true});
+        assert!(verified_appx(&row));
+        row["name"] = json!("tool.exe");
+        assert!(!verified_appx(&row));
+        row["name"] = json!("Framework.appx");
+        row["package_verified"] = json!(false);
+        assert!(!verified_appx(&row));
+        row["package_verified"] = json!(true);
+        for missing in [Value::Null, json!("   ")] {
+            row["pfn"] = missing;
+            assert!(!verified_appx(&row));
+        }
+    }
+
+    #[test]
     fn committed_files_are_unique_native_observations_of_every_required_kind() {
         for arch in ["x64", "arm64"] {
             let path =
@@ -121,10 +149,7 @@ mod tests {
                     .iter()
                     .all(|kind| kinds.contains(*kind))
             );
-            assert!(
-                rows.iter()
-                    .any(|r| r["pfn"].is_string() && r["package_verified"] == true)
-            );
+            assert!(rows.iter().any(verified_appx));
             assert!(rows.iter().any(|r| r["msi"]["PackageCode"].is_string()));
             let editor = rows
                 .iter()

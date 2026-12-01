@@ -391,6 +391,7 @@ fn gen_fileid_fixtures(args: &cli::GenFileidFixturesArgs) -> ExitCode {
         out: args.out.clone(),
         osquery: args.osquery.clone(),
         require_osquery: args.require_osquery,
+        require_verified_appx: args.update,
     };
     match os_corpus::run(&root, &opts) {
         Ok(outcome) => {
