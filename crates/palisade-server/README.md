@@ -801,10 +801,16 @@ them.
 - **Imported baselines are weaker.** An offline-scan baseline has confidence 60, below the agent's
   100, and never records a trusted signer. Its proposals, like those from a partial baseline, are
   never auto-approvable and always get a `hold` guardrail result.
-- **Inventories are partial today.** The server reads a device's files from the file repository's
-  observations (#64) and from events. A device sends an observation only with an identity the
-  repository lacked, so drift never reports `missing` for such an inventory
-  (`missing_unknown: true`).
+- **Trust-source preview.** Set `meta.arch` when capturing an enrolled device or template. On
+  the development server, POST `{"target_arch":"x64"}` as JSON to
+  `/dev/v1/baselines/{id}/trust-source`. A complete capture of matching architecture returns
+  validated publisher-and-product rules, SHA-256 rules for the remaining files, counts of both,
+  skipped entries and a warning above 10,000 distinct remainder hashes. The response is a preview.
+  An administrator still chooses which rules to put in a policy draft.
+- **Inventory completeness.** A committed full upload can support a trust-source preview and
+  missing-file drift. With only repository observations or events, the server marks the capture
+  partial and reports `missing_unknown: true`. Partial captures and offline imports remain
+  available for recommendation review.
 
 Baselines, report definitions and runs are kept behind `BaselineStore`: in memory, or in Postgres
 in `baseline`, `baseline_entry`, `drift_report` and `drift_run` (migration `0008`, row-level

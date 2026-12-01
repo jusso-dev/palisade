@@ -792,6 +792,11 @@ fn dev() -> Dev {
 
 async fn call(app: &axum::Router, req: Request<Body>) -> (StatusCode, serde_json::Value, String) {
     let res = app.clone().oneshot(req).await.unwrap();
+    // Bare routes attach a Problem for the HTTP middleware to render.
+    let res = match res.extensions().get::<crate::problem::Problem>() {
+        Some(problem) => problem.render("baseline-test"),
+        None => res,
+    };
     let status = res.status();
     let body = axum::body::to_bytes(res.into_body(), 1 << 24)
         .await
@@ -813,6 +818,17 @@ fn post(uri: &str, body: impl Into<Body>) -> Request<Body> {
         .header("x-palisade-uploader", "alice")
         .body(body.into())
         .unwrap()
+}
+
+fn preview_trust(id: &str, arch: &str) -> Request<Body> {
+    let mut request = post(
+        &format!("/dev/v1/baselines/{id}/trust-source"),
+        serde_json::json!({"target_arch": arch}).to_string(),
+    );
+    request
+        .headers_mut()
+        .insert("content-type", "application/json".parse().unwrap());
+    request
 }
 
 /// The acceptance scenario of #77: capture a baseline from a template
@@ -858,6 +874,15 @@ async fn dev_routes_capture_drift_and_alert() {
     assert_eq!(v["baseline"]["partial"], true);
     assert_eq!(v["reports"].as_array().unwrap().len(), 2);
     let id = v["baseline"]["id"].as_str().unwrap().to_owned();
+
+    let (status, refused, _) = call(&app, preview_trust(&id, "x64")).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{refused}");
+    assert!(
+        refused["detail"]
+            .as_str()
+            .unwrap()
+            .contains("partial inventory")
+    );
 
     // Two clones install an unsigned tool.
     for n in [4, 7] {
@@ -1026,13 +1051,33 @@ async fn dev_routes_import_list_diff_and_recommend() {
     // A rejected entry is a file the baseline lacks: partial.
     assert_eq!(v["baseline"]["partial"], true);
     let v1 = v["baseline"]["id"].as_str().unwrap().to_owned();
+    let (status, missing_arch, _) = call(&app, preview_trust(&v1, "x64")).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(
+        missing_arch["detail"]
+            .as_str()
+            .unwrap()
+            .contains("no recorded architecture")
+    );
+
     let (_, v, _) = call(
         &app,
-        post("/dev/v1/baselines/import?name=Lab%20image", scan_json()),
+        post(
+            "/dev/v1/baselines/import?name=Lab%20image&arch=x64",
+            scan_json(),
+        ),
     )
     .await;
     assert_eq!(v["baseline"]["version"], 2);
     let v2 = v["baseline"]["id"].as_str().unwrap().to_owned();
+    let (status, imported, _) = call(&app, preview_trust(&v2, "x64")).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{imported}");
+    assert!(
+        imported["detail"]
+            .as_str()
+            .unwrap()
+            .contains("offline_scan")
+    );
 
     let (s, v, _) = call(&app, get("/dev/v1/baselines")).await;
     assert_eq!(s, StatusCode::OK);
@@ -1415,7 +1460,9 @@ async fn full_device_inventory_enables_complete_baseline_and_missing_drift() {
         1,
         1,
         r"C:\Program Files\App\a.exe",
-        Rec::pe(sha(1), "exe"),
+        Rec::pe(sha(1), "exe")
+            .version("product_name", "Editor")
+            .signed("Trusted Publisher", "Editor"),
     );
     observe(
         &d.repo,
@@ -1516,7 +1563,7 @@ async fn full_device_inventory_enables_complete_baseline_and_missing_drift() {
             serde_json::json!({
                 "device": device(1).0.to_string(),
                 "template_image": true,
-                "meta": {"name": "FullGold"}
+                "meta": {"name": "FullGold", "arch": "x86_64"}
             })
             .to_string(),
         ),
@@ -1525,6 +1572,47 @@ async fn full_device_inventory_enables_complete_baseline_and_missing_drift() {
     assert_eq!(s, StatusCode::CREATED, "{cap}");
     assert_eq!(cap["baseline"]["partial"], false);
     let baseline_id = cap["baseline"]["id"].as_str().unwrap().to_owned();
+
+    let (status, preview, _) = call(&app, preview_trust(&baseline_id, "AMD64")).await;
+    assert_eq!(status, StatusCode::OK, "{preview}");
+    assert_eq!(preview["target_arch"], "x64");
+    assert_eq!(preview["baseline"]["id"], baseline_id);
+    let compiled = &preview["compilation"];
+    assert_eq!(compiled["signer_rule_count"], 1);
+    assert_eq!(compiled["hash_remainder_count"], 1);
+    assert_eq!(compiled["large_hash_warning"], false);
+    let rules =
+        serde_json::from_value::<Vec<palisade_policy::model::Rule>>(compiled["rules"].clone())
+            .unwrap();
+    let policy = crate::recommend::draft::validate(&rules).unwrap();
+    let evaluator = palisade_policy::evaluate::Evaluator::new(&policy).unwrap();
+    for (n, expected) in [(1, true), (2, true), (3, false)] {
+        let content = d.repo.identity(tenant(), &sha(n)).unwrap().content;
+        let mut facts = crate::apps::FileFacts::from_content(&content);
+        facts.sha256 = Some(sha(n));
+        assert_eq!(
+            crate::recommend::draft::allows(&evaluator, &facts, None),
+            expected
+        );
+    }
+    let (status, mismatch, _) = call(&app, preview_trust(&baseline_id, "arm64")).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(
+        mismatch["detail"]
+            .as_str()
+            .unwrap()
+            .contains("does not match")
+    );
+    assert_eq!(
+        call(&app, preview_trust(&baseline_id, " ")).await.0,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        call(&app, preview_trust(&uuid(0x99).to_string(), "x64"))
+            .await
+            .0,
+        StatusCode::NOT_FOUND
+    );
 
     // Verify stored baseline carries fixed_volume and user_writable for #75 guardrails.
     let stored = d
