@@ -97,6 +97,21 @@ pub trait Uploader: Send + Sync {
     ///
     /// The batch was not delivered.
     fn upload(&self, batch: &Batch) -> Result<Ack, UploadError>;
+
+    /// Send during a pipeline run. Network implementations must interrupt an
+    /// in-flight request when the stop signal is set or its sender disappears.
+    /// Immediate local uploaders can use the default.
+    ///
+    /// # Errors
+    ///
+    /// The server did not acknowledge this batch.
+    fn upload_cancellable(
+        &self,
+        batch: &Batch,
+        _stop: &mut tokio::sync::watch::Receiver<bool>,
+    ) -> Result<Ack, UploadError> {
+        self.upload(batch)
+    }
 }
 
 /// The uploader until server communication (#62) exists: always offline,
@@ -191,7 +206,7 @@ impl Delivery {
     /// or the server is unavailable. `now` is monotonic time in
     /// microseconds.
     pub fn pump(&mut self, spool: &mut dyn Spool, uploader: &dyn Uploader, now: u64) -> Pumped {
-        self.pump_classes(spool, uploader, now, false)
+        self.pump_classes(spool, uploader, now, false, None)
     }
 
     pub(super) fn pump_classes(
@@ -200,6 +215,7 @@ impl Delivery {
         uploader: &dyn Uploader,
         now: u64,
         priority_only: bool,
+        mut stop: Option<&mut tokio::sync::watch::Receiver<bool>>,
     ) -> Pumped {
         let mut out = Pumped::default();
         if now < self.hold_until {
@@ -212,6 +228,12 @@ impl Delivery {
                 continue;
             }
             loop {
+                if stop
+                    .as_ref()
+                    .is_some_and(|signal| *signal.borrow() || signal.has_changed().is_err())
+                {
+                    return out;
+                }
                 let limited = !class.is_priority() && self.settings.replay_per_sec > 0;
                 let mut max = self.settings.batch_events.max(1);
                 if limited {
@@ -238,7 +260,11 @@ impl Delivery {
                 }
                 let batch = Batch { class, events };
                 out.batches = out.batches.saturating_add(1);
-                match uploader.upload(&batch) {
+                let reply = match stop.as_deref_mut() {
+                    Some(signal) => uploader.upload_cancellable(&batch, signal),
+                    None => uploader.upload(&batch),
+                };
+                match reply {
                     Ok(Ack::Nothing) => {
                         // Try later rather than loop on it.
                         out.offline = true;

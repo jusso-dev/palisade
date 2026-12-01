@@ -283,9 +283,9 @@ fn priority_delivery_leaves_normal_events_for_their_separate_timer() {
     let target = RecordingUploader::default();
     let mut delivery = Delivery::new(DeliverySettings::default());
     assert_eq!(target.normal_interval(), Duration::from_secs(30));
-    delivery.pump_classes(&mut spool, &target, 5 * SEC, true);
+    delivery.pump_classes(&mut spool, &target, 5 * SEC, true, None);
     assert_eq!(target.batches().len(), 1);
     assert_eq!(target.batches()[0].class, Class::Blocked);
-    delivery.pump_classes(&mut spool, &target, 30 * SEC, false);
+    delivery.pump_classes(&mut spool, &target, 30 * SEC, false, None);
     assert_eq!(target.batches()[1].class, Class::Allowed);
 }
