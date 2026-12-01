@@ -12,21 +12,22 @@
 //!    bucket.
 //!
 //! Within a page, reaching a quarter-second's worth of identified bytes
-//! triggers the same wait before the next file. A large file is identified
-//! atomically and its entire charge is paid before scanning another.
+//! triggers the same wait. Native scans grant only the remaining allowance
+//! before each content read, including reads within a large file.
 //!
-//! A new pause interrupts the current pacing wait and stops the scan between
-//! files. Outstanding I/O time carries over when the worker resumes.
-//!
-//! The bytes come from a [`Meter`] that [`Metered`] fills as it identifies
-//! files, so the engine itself needs no change. Execution-time identity
-//! never goes through either: they wrap only the inventory's identifiers.
+//! A new pause interrupts the current pacing wait or content read. The
+//! inventory worker retains outstanding I/O time when it resumes. Native
+//! inventory scans charge the [`Meter`] for actual reads. [`Metered`]
+//! estimates bytes for journal updates from completed identities. Execution
+//! uses its own identifier.
 
+use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use palisade_core::platform::{Clock, MonotonicTime};
+use palisade_fileid::identity::ContentReadBudget;
 
 use super::schedule::{Decision, PauseReason};
 use crate::inventory::engine::{Identified, Identifier, Throttle};
@@ -108,6 +109,16 @@ impl Metered {
 }
 
 impl Identifier for Metered {
+    fn identify_for_scan(
+        &mut self,
+        key: EntryKey,
+        budget: &mut dyn ContentReadBudget,
+    ) -> Option<Identified> {
+        // The scan charges through its read budget. Only the separate journal
+        // path below requires the completed-file estimate.
+        self.inner.identify_for_scan(key, budget)
+    }
+
     fn identify(&mut self, key: EntryKey) -> Identified {
         let r = self.inner.identify(key);
         if let Identified::Known { summary, .. } = &r
@@ -232,7 +243,36 @@ impl<'a> BudgetThrottle<'a> {
     }
 }
 
+impl ContentReadBudget for BudgetThrottle<'_> {
+    fn cancelled(&mut self) -> bool {
+        self.interrupted()
+    }
+
+    fn grant(&mut self, requested: NonZeroUsize) -> Option<NonZeroUsize> {
+        if !self.admit_file() {
+            return None;
+        }
+        let remaining = self
+            .io_bytes_per_sec
+            .div_ceil(4)
+            .saturating_sub(self.meter.bytes.load(Ordering::Relaxed));
+        NonZeroUsize::new(
+            requested
+                .get()
+                .min(usize::try_from(remaining).unwrap_or(usize::MAX)),
+        )
+    }
+
+    fn record(&mut self, bytes: u64) {
+        self.meter.add(bytes);
+    }
+}
+
 impl Throttle for BudgetThrottle<'_> {
+    fn read_budget(&mut self) -> Option<&mut dyn ContentReadBudget> {
+        Some(self)
+    }
+
     fn interrupted(&mut self) -> bool {
         self.budget().is_none()
     }

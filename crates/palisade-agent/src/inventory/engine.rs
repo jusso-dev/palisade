@@ -25,6 +25,7 @@ use std::time::Duration;
 
 use palisade_core::platform::{MonotonicTime, UtcTime};
 use palisade_fileid::fsctx::ntfs::JournalData;
+use palisade_fileid::identity::ContentReadBudget;
 
 use super::entry::{Discovery, EntryKey, EntryState, IdentitySummary, InvEntry};
 use super::scope::InventoryScope;
@@ -117,10 +118,32 @@ pub trait Identifier {
     /// Identifies the file with `key`: its content kind, hashes and trust,
     /// and its location's writability.
     fn identify(&mut self, key: EntryKey) -> Identified;
+
+    /// Background scan of one file. The native backend charges actual reads;
+    /// identifiers without a content reader account for the completed file.
+    /// A pause leaves this item uncommitted for replay.
+    fn identify_for_scan(
+        &mut self,
+        key: EntryKey,
+        budget: &mut dyn ContentReadBudget,
+    ) -> Option<Identified> {
+        let result = self.identify(key);
+        if let Identified::Known { summary, .. } = &result
+            && let Some(size) = summary.size
+        {
+            budget.record(size);
+        }
+        Some(result)
+    }
 }
 
 /// The seam for the resource budgets (#65).
 pub trait Throttle {
+    /// The optional per-read budget used during a listing scan.
+    fn read_budget(&mut self) -> Option<&mut dyn ContentReadBudget> {
+        None
+    }
+
     /// Waits, if needed, before the next batch of about `files` files.
     /// Returns `false` to stop the work for now (a stop was requested, or
     /// the budget says not now); the checkpoint lets it resume.
@@ -274,14 +297,11 @@ impl Engine {
                 break;
             };
             let files_before_page = checkpoint.files_seen;
+            let mut page_complete = true;
             for item in batch {
                 if !throttle.admit_file() {
-                    // The volume supplies an opaque cursor per page. Re-list this one
-                    // on resume. Already committed identities are reused, and the
-                    // durable count must include each listing only once.
-                    checkpoint.files_seen = files_before_page;
-                    store.set_checkpoint(serial, Some(checkpoint))?;
-                    return Ok(report);
+                    page_complete = false;
+                    break;
                 }
                 report.listed += 1;
                 checkpoint.files_seen += 1;
@@ -295,16 +315,26 @@ impl Engine {
                 if discovery == Discovery::Rescan {
                     seen.insert(key);
                 }
-                self.record_listed(
+                if !self.record_listed(
                     store,
                     identifier,
+                    throttle,
                     key,
                     item,
                     source.is_fixed_volume(),
                     now,
                     discovery,
                     &mut report,
-                )?;
+                )? {
+                    page_complete = false;
+                    break;
+                }
+            }
+            if !page_complete {
+                // Re-list this opaque page. A partial identity is never committed.
+                checkpoint.files_seen = files_before_page;
+                store.set_checkpoint(serial, Some(checkpoint))?;
+                return Ok(report);
             }
             checkpoint.next_reference = next;
             let (_, mono) = clock();
@@ -351,24 +381,39 @@ impl Engine {
         &self,
         store: &mut dyn InventoryStore,
         identifier: &mut dyn Identifier,
+        throttle: &mut dyn Throttle,
         key: EntryKey,
         item: Listed,
         fixed_volume: Option<bool>,
         now: UtcTime,
         discovery: Discovery,
         report: &mut ScanReport,
-    ) -> Result<(), StoreError> {
+    ) -> Result<bool, StoreError> {
+        let mut identify = |entry: &mut InvEntry| {
+            let result = match throttle.read_budget() {
+                Some(budget) => identifier.identify_for_scan(entry.key, budget),
+                None => Some(identifier.identify(entry.key)),
+            };
+            if let Some(result) = result {
+                apply_identity(entry, result);
+                true
+            } else {
+                false
+            }
+        };
         let Some(path) = item.path else {
             if discovery == Discovery::Rescan
                 && let Some(mut entry) = store.get(&key)?
             {
-                identify_into(&mut entry, identifier);
+                if !identify(&mut entry) {
+                    return Ok(false);
+                }
                 store.put(entry)?;
             }
-            return Ok(());
+            return Ok(true);
         };
         if self.scope.excludes(&path) {
-            return Ok(());
+            return Ok(true);
         }
         let existing = store.get(&key)?;
         let user_writable = existing
@@ -376,7 +421,7 @@ impl Engine {
             .is_none_or(InvEntry::in_user_writable_location);
         let name = path.rsplit('\\').next().unwrap_or(&path);
         if self.scope.candidate(name, user_writable).is_none() {
-            return Ok(());
+            return Ok(true);
         }
         match existing {
             Some(mut e) => {
@@ -389,29 +434,34 @@ impl Engine {
                 }
                 if moved {
                     e.user_writable_location = None;
+                }
+                // The old journal may have missed writes to this file.
+                if discovery == Discovery::Rescan && !identify(&mut e) {
+                    return Ok(false);
+                }
+                store.put(e)?;
+                if moved {
                     report.deltas.push((key, DeltaKind::Renamed));
                 }
-                if discovery == Discovery::Rescan {
-                    // The old journal may have missed writes to this file.
-                    identify_into(&mut e, identifier);
-                }
-                store.put(e)
+                Ok(true)
             }
             None => {
                 let mut e = InvEntry::new(key, path, now, discovery);
                 e.fixed_volume = fixed_volume;
-                identify_into(&mut e, identifier);
+                if !identify(&mut e) {
+                    return Ok(false);
+                }
                 // Phase 1: a file whose content cannot run code is not kept.
                 if e.identity
                     .as_ref()
                     .is_some_and(|i| i.executable_content == Some(false))
                 {
-                    return Ok(());
+                    return Ok(true);
                 }
                 store.put(e)?;
                 report.added += 1;
                 report.deltas.push((key, DeltaKind::Added));
-                Ok(())
+                Ok(true)
             }
         }
     }
@@ -550,7 +600,11 @@ impl Engine {
 
 /// Identifies `e` and records the result on it.
 fn identify_into(e: &mut InvEntry, identifier: &mut dyn Identifier) {
-    match identifier.identify(e.key) {
+    apply_identity(e, identifier.identify(e.key));
+}
+
+fn apply_identity(e: &mut InvEntry, result: Identified) {
+    match result {
         Identified::Known {
             summary,
             user_writable,

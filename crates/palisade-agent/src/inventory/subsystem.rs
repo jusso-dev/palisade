@@ -17,11 +17,13 @@
 
 #![forbid(unsafe_code)]
 
+use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use palisade_core::platform::{Clock, MonotonicTime, UtcTime};
+use palisade_fileid::identity::ContentReadBudget;
 
 use super::engine::{Engine, Identifier, PollOutcome, Throttle, VolumeSource};
 use super::entry::Discovery;
@@ -84,7 +86,23 @@ impl PacedThrottle {
     }
 }
 
+impl ContentReadBudget for PacedThrottle {
+    fn cancelled(&mut self) -> bool {
+        self.interrupted()
+    }
+
+    fn grant(&mut self, requested: NonZeroUsize) -> Option<NonZeroUsize> {
+        (!self.interrupted()).then_some(requested)
+    }
+
+    fn record(&mut self, _bytes: u64) {}
+}
+
 impl Throttle for PacedThrottle {
+    fn read_budget(&mut self) -> Option<&mut dyn ContentReadBudget> {
+        Some(self)
+    }
+
     fn interrupted(&mut self) -> bool {
         self.stop.load(Ordering::Relaxed)
     }

@@ -87,6 +87,7 @@
 mod compose;
 pub mod masquerade;
 pub mod protected;
+mod read_budget;
 mod recommend;
 mod record;
 pub mod strength;
@@ -94,12 +95,14 @@ mod tier;
 
 pub use compose::{
     ContentRules, IdentifyError, IdentityContext, MAX_IN_MEMORY, identify, identify_bytes,
-    identify_open, identify_open_with_hash_workers, identify_with_parallel_hashes,
+    identify_open, identify_open_with_hash_workers, identify_open_with_read_budget,
+    identify_with_parallel_hashes,
 };
 pub use protected::{
     DEFAULT_LIST_VERSION, ExpectedDir, ExpectedSigner, ProtectedBinary, ProtectedList,
     ProtectedVendor,
 };
+pub use read_budget::ContentReadBudget;
 pub use recommend::{MASQUERADE_THRESHOLD, Recommendation, RuleLevel, recommend};
 pub use record::{
     AuthenticodeSummary, CatalogMatchSummary, CatalogState, CertBrief, ChainSummary,

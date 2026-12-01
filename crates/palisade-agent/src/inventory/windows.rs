@@ -15,7 +15,10 @@ use std::path::Path;
 use palisade_core::platform::Clock as _;
 use palisade_fileid::fsctx::ntfs::JournalData;
 use palisade_fileid::hash::{HashPurpose, skip_for_inventory};
-use palisade_fileid::identity::{Field, IdentityContext, Tier, Tiers, identify};
+use palisade_fileid::identity::{
+    ContentReadBudget, Field, IdentifyError, IdentityContext, Tier, Tiers, identify_open,
+    identify_open_with_read_budget,
+};
 use palisade_fileid::win::journal::JournalVolume;
 use palisade_fileid::win::links::{final_path_of, open_link_itself, read_meta};
 
@@ -202,23 +205,40 @@ struct FileidIdentifier {
 
 impl Identifier for FileidIdentifier {
     fn identify(&mut self, key: EntryKey) -> Identified {
-        let file = match self.volume.open_file_by_id(key.file_id) {
+        self.identity(key, None).unwrap_or(Identified::Deferred)
+    }
+
+    fn identify_for_scan(
+        &mut self,
+        key: EntryKey,
+        budget: &mut dyn ContentReadBudget,
+    ) -> Option<Identified> {
+        self.identity(key, Some(budget))
+    }
+}
+
+impl FileidIdentifier {
+    fn identity(
+        &self,
+        key: EntryKey,
+        budget: Option<&mut dyn ContentReadBudget>,
+    ) -> Option<Identified> {
+        let mut file = match self.volume.open_file_by_id(key.file_id) {
             Ok(f) => f,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Identified::Gone,
-            Err(e) => return Identified::Unreadable(e.to_string()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(Identified::Gone),
+            Err(e) => return Some(Identified::Unreadable(e.to_string())),
         };
-        // A cloud placeholder is not read: `identify` reopens by path, which
-        // would download it.
+        // Leave cloud placeholders unhydrated.
         match read_meta(&file) {
             Ok(m) if skip_for_inventory(m.attributes.0, HashPurpose::Inventory).is_some() => {
-                return Identified::Deferred;
+                return Some(Identified::Deferred);
             }
             Ok(_) => {}
-            Err(e) => return Identified::Unreadable(e.to_string()),
+            Err(e) => return Some(Identified::Unreadable(e.to_string())),
         }
         let path = match final_path_of(&file) {
             Ok(p) => p.to_win32_string(),
-            Err(e) => return Identified::Unreadable(e.to_string()),
+            Err(e) => return Some(Identified::Unreadable(e.to_string())),
         };
         // The trust anchors and catalogs come with the policy cache (#61);
         // until then nothing is trusted, which only fails closed.
@@ -227,25 +247,31 @@ impl Identifier for FileidIdentifier {
             .union(Tiers::only(Tier::Hash))
             .union(Tiers::only(Tier::Trust))
             .union(Tiers::only(Tier::Context));
-        let id = match identify(Path::new(&path), tiers, &ctx) {
-            Ok(id) => id,
-            Err(e) => return Identified::Unreadable(e.to_string()),
+        let result = match budget {
+            Some(b) => identify_open_with_read_budget(Path::new(&path), &mut file, tiers, &ctx, b),
+            None => identify_open(Path::new(&path), &mut file, tiers, &ctx),
         };
-        // The identity must describe the file asked for: the path could
-        // have been swapped between the open by ID and `identify`.
+        let id = match result {
+            Ok(id) => id,
+            Err(IdentifyError::ReadPaused) => return None,
+            Err(e) => return Some(Identified::Unreadable(e.to_string())),
+        };
+        // Check the reported ID before associating this identity with the entry.
         let want: String = key.file_id.iter().map(|b| format!("{b:02x}")).collect();
         let same = match &id.fs.file_id {
             Field::Computed(f) => f.file_id.as_deref() == Some(want.as_str()),
             _ => false,
         };
         if !same {
-            return Identified::Unreadable("the path no longer names the file".into());
+            return Some(Identified::Unreadable(
+                "the path no longer names the file".into(),
+            ));
         }
         drop(file);
         let user_writable = id.fs.user_writable.computed().map(|w| w.path_user_writable);
-        Identified::Known {
+        Some(Identified::Known {
             summary: Box::new(IdentitySummary::from_identity(&id)),
             user_writable,
-        }
+        })
     }
 }

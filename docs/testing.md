@@ -702,10 +702,13 @@ Windows-specific filesystem and OS trust fields require a Windows run.
 The automated `one_inventory_page_paces_hash_reads_between_files` test lists 16
 files of 250,000 bytes on one inventory page. It counts bytes hashed between
 actual pacing waits at a 4 MB/s budget and verifies the SHA-256 records in
-SQLite. The scanner checks the pending byte count before each file. Once it
-reaches a quarter-second of the configured rate, the next file waits. A single
-large file can cross that threshold because identification finishes before
-its size is charged.
+SQLite. The companion `large_file_pause_replays_the_uncommitted_file_and_charges_each_read_once`
+test uses one 4,000,000-byte file. The production background reader at 4 MB/s
+reads at most 64 KiB at a time and waits 250 ms after each 1,000,000 bytes.
+The test interrupts the first wait and checks that SQLite retains the page's
+starting cursor. On replay it verifies the elapsed time, all four waits and
+the saved identity against ordinary inspection. Both tests use a fixture
+volume listing and real files, hashing, SQLite and pacing waits.
 
 Run the #65 workload on an idle machine with the same build profile for each comparison.
 
