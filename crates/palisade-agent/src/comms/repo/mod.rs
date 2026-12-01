@@ -834,6 +834,9 @@ impl<F: FileAccess> RepoSync<F> {
     ) -> Result<SyncReport, SyncError> {
         let mut report = SyncReport::default();
         self.outbox.next_round();
+        // Finish existing claims before asking for more. A busy negotiation
+        // can leave the new hashes queued while another device uploads them.
+        self.upload_ready(transport, metered, &mut report).await?;
         // New inventory finds, by hash only, while there is room.
         let room = MAX_HAVE.saturating_sub(self.outbox.len());
         if room > 0 && !metered {
@@ -859,7 +862,17 @@ impl<F: FileAccess> RepoSync<F> {
                 .collect();
             self.outbox.negotiated(&ask, &lacking);
             report.negotiated = ask.len();
+            self.upload_ready(transport, metered, &mut report).await?;
         }
+        Ok(report)
+    }
+
+    async fn upload_ready(
+        &mut self,
+        transport: &impl RepoTransport,
+        metered: bool,
+        report: &mut SyncReport,
+    ) -> Result<(), SyncError> {
         loop {
             let batch =
                 self.outbox
@@ -894,7 +907,7 @@ impl<F: FileAccess> RepoSync<F> {
                 .saturating_add(hashes.len().saturating_sub(rejected.len()));
             self.outbox.uploaded(&hashes, &rejected);
         }
-        Ok(report)
+        Ok(())
     }
 
     /// The file requests waiting to resume.

@@ -53,6 +53,7 @@ struct FakeServer {
     refused: RefCell<Vec<FileRefused>>,
     unavailable: RefCell<Vec<IdentityUnavailable>>,
     fail_have: Cell<bool>,
+    busy_have: Cell<bool>,
     fail_unavailable: Cell<bool>,
     claim_lacking: RefCell<Vec<Sha256Hex>>,
     stall: Cell<bool>,
@@ -64,6 +65,9 @@ struct FakeServer {
 
 impl RepoTransport for FakeServer {
     async fn have(&self, request: &HaveIdentities) -> Result<HaveReply, SyncError> {
+        if self.busy_have.get() {
+            return Err(SyncError::Status(503));
+        }
         if self.fail_have.get() {
             return Err(SyncError::Transport("down".into()));
         }
@@ -469,6 +473,29 @@ fn rejected_identities_are_dropped_and_failures_keep_the_queue() {
     server.claim_lacking.borrow_mut().push(sha(50));
     block_on(sync.sync(&server, false)).unwrap();
     assert!(!sync.outbox.is_uploaded(&sha(50)));
+    assert!(sync.outbox.is_empty());
+}
+
+#[test]
+fn busy_negotiation_allows_previous_claims_to_finish() {
+    let server = FakeServer::default();
+    let mut sync = RepoSync::new(Outbox::new(lib()), FileUploadPolicy::default(), NoFiles);
+    for hash in [sha(1), sha(2)] {
+        sync.outbox.offer(hash, pending(hash, Trigger::Inventory));
+    }
+    sync.outbox.negotiated(&[sha(1)], &[sha(1)]);
+    server.busy_have.set(true);
+    assert_eq!(
+        block_on(sync.sync(&server, false)),
+        Err(SyncError::Status(503))
+    );
+    assert_eq!(*server.uploads.borrow(), vec![vec![sha(1)]]);
+    assert_eq!(sync.outbox.len(), 1);
+
+    server.busy_have.set(false);
+    let report = block_on(sync.sync(&server, false)).unwrap();
+    assert_eq!((report.negotiated, report.uploaded), (1, 1));
+    assert_eq!(*server.uploads.borrow(), vec![vec![sha(1)], vec![sha(2)]]);
     assert!(sync.outbox.is_empty());
 }
 
