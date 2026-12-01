@@ -75,3 +75,4 @@ allow crates/palisade-fileid/src/package/os_ids.rs Package, bundle and block map
 allow crates/palisade-agent/src/profile/os_ids.rs Registry paths of the OS product type, edition and session host settings, which the OS matches byte for byte (#68)
 allow crates/palisade-proto/src/eventlog/os_ids.rs The rendered event-log XML namespace, which the OS matches byte for byte (#58)
 allow crates/palisade-fileid/tests/fixtures/package/os_publisher_ids.txt Publisher strings and IDs the OS reports for its own packages, the test vectors that pin the publisher ID algorithm (#53)
+allow crates/palisade-agent/src/policy_cache/windows-os-publisher.txt Exact certificate publisher for the operating system image baseline.
