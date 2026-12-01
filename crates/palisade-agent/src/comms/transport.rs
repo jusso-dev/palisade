@@ -221,6 +221,7 @@ pub struct Client {
     endpoint: Endpoint,
     tls: Arc<ClientConfig>,
     proxy: Option<Proxy>,
+    origin: Option<palisade_proto::comms::ImageOrigin>,
 }
 
 impl fmt::Debug for Client {
@@ -241,7 +242,16 @@ impl Client {
             endpoint,
             tls,
             proxy,
+            origin: None,
         }
+    }
+
+    pub(super) fn with_image_origin(
+        mut self,
+        origin: Option<palisade_proto::comms::ImageOrigin>,
+    ) -> Self {
+        self.origin = origin;
+        self
     }
 
     /// The endpoint.
@@ -302,6 +312,12 @@ impl Client {
             env!("CARGO_PKG_VERSION")
         )
         .into_bytes();
+        if path == palisade_proto::comms::PATH_CHECKIN
+            && let Some(origin) = self.origin
+        {
+            let header = palisade_proto::comms::IMAGE_ORIGIN_HEADER;
+            request.extend_from_slice(format!("{header}: {origin}\r\n").as_bytes());
+        }
         match body {
             Some(b) => {
                 request.extend_from_slice(

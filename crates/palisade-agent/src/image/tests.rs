@@ -222,13 +222,19 @@ fn interrupted_seal_blocks_identity_until_cleanup_finishes() {
     // Force a failure after cleanup has started.
     fs::create_dir(dir.0.join("device.crt")).unwrap();
     let template = machine(TEMPLATE);
-    assert!(seal(&template, &dir.0).is_err());
+    let id = HostId("019a0000-0000-7000-8000-000000000001".parse().unwrap());
+    let binding = DeviceBinding::new(&dir.0, &template);
+    assert_eq!(binding.origin().unwrap(), None);
+    assert!(seal_with_template(&template, &dir.0, &dir.0.join("data"), Some(id)).is_err());
+    assert_eq!(binding.origin().unwrap(), None);
     for registry in [&template, &machine(CLONE)] {
         let state = identity_state(registry, &dir.0).unwrap();
         assert!(!state.identity_usable() && !state.may_enrol());
     }
     fs::remove_dir(dir.0.join("device.crt")).unwrap();
     seal(&template, &dir.0).unwrap();
+    let clone = DeviceBinding::new(&dir.0, &machine(CLONE));
+    assert_eq!(clone.origin().unwrap(), Some(ImageOrigin::Template(id)));
     assert!(!dir.0.join(SEAL_IN_PROGRESS).exists());
     assert_eq!(
         identity_state(&template, &dir.0).unwrap(),

@@ -279,8 +279,12 @@ pub fn context(
     };
     let store = Arc::new(store);
     let renew_store = Arc::clone(&store);
+    let origin = store.image_origin().unwrap_or_else(|e| {
+        tracing::warn!(error=%e,"cannot read clone provenance");
+        None
+    });
     Ok(CheckInContext {
-        client: Client::new(endpoint, tls, proxy),
+        client: Client::new(endpoint, tls, proxy).with_image_origin(origin),
         anchor,
         trust,
         cache,

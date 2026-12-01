@@ -316,7 +316,10 @@ The seal records the current machine GUID in `image.sealed` at the install root 
 data directory. On a generalised image, Windows generates a new GUID on first boot. The agent
 checks the marker before opening the device key or contacting the enrolment server. When an
 existing installation upgrades, its first successful start binds the existing credential to its
-machine GUID.
+machine GUID. For an enrolled template, `image.template` retains its server-assigned device ID.
+Clones report that ID on their authenticated check-ins. The server records `vdi_clone` and links
+`template_id` only when both devices belong to the same tenant and group. Images sealed before
+enrolment report an unregistered template. Older servers ignore the optional header.
 
 At every start the agent decides its identity state (`image::identity_state`):
 

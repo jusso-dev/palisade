@@ -44,6 +44,8 @@ use std::{
 };
 
 use palisade_core::platform::{Hive, Registry, RegistryValue};
+use palisade_proto::comms::ImageOrigin;
+use palisade_proto::events::HostId;
 
 use crate::profile::os_ids as os_keys;
 
@@ -51,6 +53,8 @@ use crate::profile::os_ids as os_keys;
 pub const SEAL_FILE: &str = "image.sealed";
 /// During cleanup neither a template nor a copied image may enrol.
 const SEAL_IN_PROGRESS: &str = "image.sealing";
+/// Retained along with the template baseline on its clones.
+pub(crate) const TEMPLATE_FILE: &str = "image.template";
 /// The machine GUID the device identity was created on, in the data
 /// folder. Enrolment (#223) writes it with the identity
 /// ([`record_identity_machine`]).
@@ -217,6 +221,15 @@ impl DeviceBinding {
         Ok(self.guid.is_ok() && state_for_guid(&self.guid, &self.dir)?.identity_usable())
     }
 
+    pub(crate) fn origin(&self) -> io::Result<Option<ImageOrigin>> {
+        let (Ok(guid), Some(marker)) = (&self.guid, read_marker(&self.dir.join(TEMPLATE_FILE))?)
+        else {
+            return Ok(None);
+        };
+        let (sealed_on, origin) = parse_template_marker(&marker)?;
+        Ok((sealed_on != guid).then_some(origin))
+    }
+
     /// Claim this machine before enrolment. Remove a foreign credential
     /// before writing the local marker. A crash after saving a new credential
     /// can then resume with the same key and device ID.
@@ -233,6 +246,15 @@ impl DeviceBinding {
             ));
         }
         let marker = self.dir.join(IDENTITY_FILE);
+        if state == IdentityState::FirstBootClone && !self.dir.join(TEMPLATE_FILE).try_exists()? {
+            // Old sealed images had no server-assigned template marker.
+            if let Some(sealed_on) = read_marker(&self.dir.join(SEAL_FILE))? {
+                write_marker(
+                    &self.dir.join(TEMPLATE_FILE),
+                    &format!("{sealed_on}\n{}", ImageOrigin::Unregistered),
+                )?;
+            }
+        }
         if read_marker(&marker)?.as_ref() != Some(guid) {
             if !state.identity_usable() {
                 remove_if_exists(identity_path)?;
@@ -279,6 +301,15 @@ fn seal_with_data_dir(
     install: &Path,
     data: &Path,
 ) -> io::Result<SealReport> {
+    seal_with_template(registry, install, data, None)
+}
+
+pub(crate) fn seal_with_template(
+    registry: &dyn Registry,
+    install: &Path,
+    data: &Path,
+    template: Option<HostId>,
+) -> io::Result<SealReport> {
     let guid = machine_guid(registry).map_err(io::Error::other)?;
     let mut report = SealReport::default();
     let mut spool_dirs = Vec::new();
@@ -300,6 +331,17 @@ fn seal_with_data_dir(
     }
     let markers = marker_dir(install, data);
     fs::create_dir_all(markers)?;
+    let origin = markers.join(TEMPLATE_FILE);
+    let existing = read_marker(&origin)?;
+    let previous = existing
+        .as_deref()
+        .and_then(|text| parse_template_marker(text).ok());
+    if template.is_some() || previous.is_none_or(|(sealed_on, _)| sealed_on != guid) {
+        let source = template.map_or(ImageOrigin::Unregistered, ImageOrigin::Template);
+        write_marker(&origin, &format!("{guid}\n{source}"))?;
+    }
+    // Persist the enrolled template ID before barring credential access on a
+    // retry. A crash at this point cannot turn the template into its own clone.
     let pending = markers.join(SEAL_IN_PROGRESS);
     write_marker(&pending, &guid)?;
     // Include the old root-level identity files and the installer's token.
@@ -376,12 +418,18 @@ fn read_marker(path: &Path) -> io::Result<Option<String>> {
     Ok(Some(text.trim().to_ascii_lowercase()))
 }
 
-fn write_marker(path: &Path, guid: &str) -> io::Result<()> {
+fn parse_template_marker(text: &str) -> io::Result<(&str, ImageOrigin)> {
+    text.split_once('\n')
+        .and_then(|(machine, data)| Some((machine, ImageOrigin::parse(data)?)))
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid image template marker"))
+}
+
+fn write_marker(path: &Path, text: &str) -> io::Result<()> {
     use io::Write as _;
     let tmp = path.with_added_extension("tmp");
     {
         let mut file = fs::File::create(&tmp)?;
-        file.write_all(guid.as_bytes())?;
+        file.write_all(text.as_bytes())?;
         file.sync_all()?;
     }
     fs::rename(&tmp, path)
@@ -411,7 +459,21 @@ pub fn run_seal() -> std::process::ExitCode {
             return std::process::ExitCode::FAILURE;
         }
     };
-    match seal_with_data_dir(&crate::platform::windows::WindowsRegistry, &dir, &data) {
+    let store =
+        crate::comms::identity::IdentityStore::new(&data, crate::policy_cache::protect::platform());
+    let template = match store.load() {
+        Ok(identity) => identity.map(|identity| identity.device),
+        Err(e) => {
+            eprintln!("palisade-agent: cannot read the template device ID: {e}");
+            return std::process::ExitCode::FAILURE;
+        }
+    };
+    match seal_with_template(
+        &crate::platform::windows::WindowsRegistry,
+        &dir,
+        &data,
+        template,
+    ) {
         Ok(report) => {
             for item in &report.removed {
                 println!("removed {item}");

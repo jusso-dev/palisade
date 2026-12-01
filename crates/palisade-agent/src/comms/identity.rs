@@ -153,6 +153,12 @@ impl IdentityStore {
         Ok(())
     }
 
+    pub(super) fn image_origin(&self) -> io::Result<Option<palisade_proto::comms::ImageOrigin>> {
+        self.binding
+            .as_ref()
+            .map_or(Ok(None), crate::image::DeviceBinding::origin)
+    }
+
     #[cfg(test)]
     pub(super) fn with_binding(mut self, binding: crate::image::DeviceBinding) -> Self {
         self.binding = Some(binding);

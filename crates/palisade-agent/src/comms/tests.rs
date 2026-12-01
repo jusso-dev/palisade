@@ -175,6 +175,7 @@ struct State {
     repo_refused: Vec<palisade_proto::comms::repo::RefusalReason>,
     /// Check-in bodies received.
     check_ins: Vec<palisade_proto::comms::CheckIn>,
+    clone_reports: Vec<palisade_proto::comms::ImageOrigin>,
     /// The next answers to check-ins, as (status, `Retry-After`); then
     /// success.
     checkin_failures: std::collections::VecDeque<(u16, Option<u32>)>,
@@ -281,6 +282,17 @@ async fn serve(listener: TcpListener, acceptor: TlsAcceptor, server: Arc<Server>
                 String::from_utf8_lossy(&buf[..buf.iter().position(|&b| b == b'\r').unwrap()])
                     .into_owned();
             let body = &buf[head_end..head_end + len];
+            if cert.is_some() && line.starts_with("POST /v1/checkin ") {
+                let headers = String::from_utf8_lossy(&buf[..head_end]);
+                for header in headers.lines().skip(1) {
+                    if let Some((k, v)) = header.split_once(':')
+                        && k.eq_ignore_ascii_case(palisade_proto::comms::IMAGE_ORIGIN_HEADER)
+                        && let Some(origin) = palisade_proto::comms::ImageOrigin::parse(v.trim())
+                    {
+                        server.state.lock().unwrap().clone_reports.push(origin);
+                    }
+                }
+            }
             let (status, ctype, out, retry_after) = server.reply(&line, body, cert.as_deref());
             let retry_after =
                 retry_after.map_or(String::new(), |s| format!("Retry-After: {s}\r\n"));
@@ -789,7 +801,13 @@ async fn sealed_image_enrols_five_distinct_clones_and_recovers_their_identity() 
     let foreign = fs::read(&original_file).unwrap();
     fs::create_dir(source.join("spool")).unwrap();
     fs::write(source.join("spool/events"), b"template event").unwrap();
-    image::seal(&template, &source).unwrap();
+    image::seal_with_template(
+        &template,
+        &source,
+        &source.join("data"),
+        Some(original.device),
+    )
+    .unwrap();
     assert!(!original_file.exists());
     assert!(!source.join("spool/events").exists());
     let err = load_or_enrol_with_store(
@@ -809,6 +827,11 @@ async fn sealed_image_enrols_five_distinct_clones_and_recovers_their_identity() 
         let dir = root.join(format!("clone-{i}"));
         fs::create_dir_all(dir.join("data")).unwrap();
         fs::copy(source.join(image::SEAL_FILE), dir.join(image::SEAL_FILE)).unwrap();
+        fs::copy(
+            source.join(image::TEMPLATE_FILE),
+            dir.join(image::TEMPLATE_FILE),
+        )
+        .unwrap();
         // An image sealed by an older release may still contain the template's credential.
         fs::write(dir.join("data").join(identity::IDENTITY_FILE), &foreign).unwrap();
         let registry = machine(&format!("clone-{i}"));
@@ -823,15 +846,21 @@ async fn sealed_image_enrols_five_distinct_clones_and_recovers_their_identity() 
 
         // Recover the interval after saving the new key and before removing the seal.
         fs::copy(source.join(image::SEAL_FILE), dir.join(image::SEAL_FILE)).unwrap();
-        let (restarted, _) =
+        let (restarted, recovered) =
             load_or_enrol_with_store(&config_at(&dir), store, facts.clone(), now())
                 .await
                 .unwrap();
         assert_eq!(restarted.device, identity.device);
         assert!(!dir.join(image::SEAL_FILE).exists());
+        let mut ctx = context(&restarted, recovered, &config_at(&dir), None, None, now()).unwrap();
+        assert!(matches!(ctx.round(now()).await, checkin::Round::Ok { .. }));
     }
     let state = env.server.state.lock().unwrap();
     assert_eq!(state.enrolments, 6);
+    assert_eq!(
+        state.clone_reports,
+        vec![palisade_proto::comms::ImageOrigin::Template(original.device); 5]
+    );
     let keys: BTreeSet<_> = state.devices.values().map(|(_, key, _)| *key).collect();
     assert_eq!(keys.len(), 6);
     drop(state);
