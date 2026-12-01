@@ -398,6 +398,18 @@ fn unrequested_tiers_stay_untouched() {
 }
 
 #[test]
+fn buffered_content_keeps_its_binding_digest_when_hashing_is_deferred() {
+    let image = PeBuilder::default().build();
+    let mut c = ctx();
+    let all = identify_bytes(&image, None, Tiers::ALL, &c);
+    let expected = all.hashes.computed().unwrap().sha256.as_ref().unwrap();
+    c.hash_options.max_hash_size = 128;
+    let deferred = identify_bytes(&image, None, Tiers::ALL, &c);
+    assert!(matches!(deferred.hashes, Field::Unavailable(_)));
+    assert_eq!(deferred.content_sha256.as_ref(), Some(expected));
+}
+
+#[test]
 fn large_files_are_hashed_but_not_parsed() {
     let image = PeBuilder::default().build();
     let mut c = ctx();

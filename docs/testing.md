@@ -622,6 +622,37 @@ Bundle-loading benchmarks arrive with the code they measure (#43). The gate cove
 benchmarks (`policy_eval`, over whole policies and the decision cache) as it does every
 `crates/*/benches/*.rs`. The 100 MB and 1 GB file hashing runs stay local and on demand.
 
+### Full identity of a 50 MB PE
+
+Run the #3 workload locally with an optimized build. Set `PALISADE_BUDGET=enforce`
+to fail the test if the full identity takes 150 ms or more at p50, or if the
+cached record lookup takes 50 µs or more at p50.
+
+```sh
+cargo test --locked --release -p palisade-agent --features palisade-fileid/content-rules \
+  --test eval latency::full_identity_50mb_budget -- --ignored --exact --nocapture
+```
+
+The workload creates a 50,000,000-byte unsigned PE32+ with a file-backed code
+section. After a serial reference read, it measures 21 calls through the single-file
+`pal fileid inspect` identification path. All six tiers and all five flat digests
+are requested. The built-in content scanner uses its standard 32 MiB limit and tail
+scan. Each call reopens and reads the file with a warm OS file cache. The test
+checks the hashes, signing state and content tags against the serial result.
+The second measurement
+times 1,001 lookups of that complete record in the agent's in-memory identity
+cache, including cloning the returned record. The separate native execution
+workload includes the NTFS change-stamp lookup and policy evaluation.
+
+Single-file inspection can distribute independent digests across cores for
+files of at least 32 MiB on hosts with four or more available CPUs. Agent
+background scans, directory walks and file lists use serial hashing.
+
+On 2 December 2026, an 18-core Apple M5 Max running macOS 27.2.1 and Rust
+1.100.0 recorded **118.48 ms** at p50 for full identification and **0.75 µs**
+at p50 for the in-memory lookup. Both passed with the budgets enforced.
+Windows-specific filesystem and OS trust fields require a Windows run.
+
 ### Foreground process launches during an inventory scan
 
 Run the #65 workload on an idle machine with the same build profile for each comparison.

@@ -624,7 +624,7 @@ fn inspect(
     let meta = fs::metadata(path)
         .map_err(|e| Failure::Runtime(format!("cannot read {}: {e}", path.display())))?;
     if !meta.is_dir() {
-        let id = identify(path, tiers, &ctx)
+        let id = identity::identify_with_parallel_hashes(path, tiers, &ctx)
             .map_err(|e| Failure::Runtime(format!("{}: {e}", path.display())))?;
         print(&render(&to_value(&id), format, walk_opts.include_ads));
         // A record with errors is printed in full, but the run did not

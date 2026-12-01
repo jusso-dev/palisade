@@ -284,12 +284,13 @@ fn run_parallel<R: Read>(
         for mut sink in sinks {
             let (tx, rx) = mpsc::sync_channel::<Arc<[u8]>>(QUEUE_DEPTH);
             senders.push(tx);
-            workers.push(scope.spawn(move || {
+            let worker = std::thread::Builder::new().spawn_scoped(scope, move || {
                 for chunk in rx {
                     sink.update(&chunk);
                 }
                 sink
-            }));
+            })?;
+            workers.push(worker);
         }
         let send = |chunk: Arc<[u8]>| {
             for tx in &senders {

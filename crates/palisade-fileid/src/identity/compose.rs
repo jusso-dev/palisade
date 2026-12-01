@@ -180,6 +180,30 @@ pub fn identify(
     tiers: Tiers,
     ctx: &IdentityContext<'_>,
 ) -> Result<FileIdentity, IdentifyError> {
+    identify_path(path, tiers, ctx, false)
+}
+
+/// Identifies one foreground file, allowing independent digest workers for
+/// large inputs on multicore machines. The resulting fields and trust checks
+/// are the same as for [`identify`].
+///
+/// # Errors
+///
+/// Returns the same open and file-type errors as [`identify`].
+pub fn identify_with_parallel_hashes(
+    path: &Path,
+    tiers: Tiers,
+    ctx: &IdentityContext<'_>,
+) -> Result<FileIdentity, IdentifyError> {
+    identify_path(path, tiers, ctx, true)
+}
+
+fn identify_path(
+    path: &Path,
+    tiers: Tiers,
+    ctx: &IdentityContext<'_>,
+    parallel_hashes: bool,
+) -> Result<FileIdentity, IdentifyError> {
     if !std::fs::metadata(path)
         .map_err(IdentifyError::Open)?
         .is_file()
@@ -187,7 +211,7 @@ pub fn identify(
         return Err(IdentifyError::NotAFile);
     }
     let mut file = crate::hash::open_without_blocking(path).map_err(IdentifyError::Open)?;
-    identify_open(path, &mut file, tiers, ctx)
+    identify_handle(path, &mut file, tiers, ctx, parallel_hashes)
 }
 
 /// Identifies the open regular file, using `path` as its observed name. All
@@ -201,6 +225,16 @@ pub fn identify_open(
     file: &mut std::fs::File,
     tiers: Tiers,
     ctx: &IdentityContext<'_>,
+) -> Result<FileIdentity, IdentifyError> {
+    identify_handle(path, file, tiers, ctx, false)
+}
+
+fn identify_handle(
+    path: &Path,
+    file: &mut std::fs::File,
+    tiers: Tiers,
+    ctx: &IdentityContext<'_>,
+    parallel_hashes: bool,
 ) -> Result<FileIdentity, IdentifyError> {
     let meta = file.metadata().map_err(IdentifyError::Open)?;
     if !meta.is_file() {
@@ -220,7 +254,7 @@ pub fn identify_open(
     id.fs.path = Field::Computed(path_info(&text, false, Some(file)));
     id.computed_tiers.insert(Tier::Stat);
 
-    let content = Content::read(file, len, tiers, ctx, &mut id);
+    let content = Content::read(file, len, tiers, ctx, &mut id, parallel_hashes);
     let pe_report = compose(&mut id, content, tiers, ctx);
     if tiers.contains(Tier::Trust) {
         id.os_cross_check = os_cross_check(file, path, pe_report.as_ref());
@@ -249,7 +283,7 @@ pub fn identify_bytes(
     });
     id.computed_tiers.insert(Tier::Stat);
     let mut cursor = io::Cursor::new(bytes);
-    let content = Content::read(&mut cursor, len, tiers, ctx, &mut id);
+    let content = Content::read(&mut cursor, len, tiers, ctx, &mut id, false);
     let _ = compose(&mut id, content, tiers, ctx);
     if tiers.contains(Tier::Trust) {
         // The OS verifies files on disk, not uploads.
@@ -287,6 +321,7 @@ impl Content {
         tiers: Tiers,
         ctx: &IdentityContext<'_>,
         id: &mut FileIdentity,
+        parallel_hashes: bool,
     ) -> Self {
         let need_bytes = tiers.contains(Tier::Classify)
             || tiers.contains(Tier::Trust)
@@ -315,7 +350,6 @@ impl Content {
                     .and_then(|_| r.take(len.saturating_add(1)).read_to_end(&mut buf));
                 let failure = match read {
                     Ok(_) if u64::try_from(buf.len()).ok() == Some(len) => {
-                        id.content_sha256 = Some(sha256_hex(&buf));
                         out.bytes = Some(buf);
                         None
                     }
@@ -376,7 +410,9 @@ impl Content {
                     ..ctx.hash_options
                 },
                 authenticode_extra: revoked_algs,
-                parallel: false,
+                parallel: parallel_hashes
+                    && len >= 32 * 1024 * 1024
+                    && std::thread::available_parallelism().is_ok_and(|n| n.get() >= 4),
             };
             let result = match &out.bytes {
                 Some(bytes) => hash_image_reader(bytes.as_slice(), len, &options),
@@ -402,6 +438,11 @@ impl Content {
                     id.error(Tier::Hash, "hash_failed", e.to_string());
                 }
             }
+        }
+        // A completed hash pass already supplied the binding digest. Other
+        // tiers still need it when hashing was skipped, deferred or failed.
+        if id.content_sha256.is_none() {
+            id.content_sha256 = out.bytes.as_deref().map(sha256_hex);
         }
         out
     }
