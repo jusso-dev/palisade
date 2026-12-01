@@ -193,6 +193,18 @@ impl Session {
         }
     }
 
+    /// Stops the acceptance-test session and reads its final loss counters,
+    /// including the last flush.
+    #[cfg(test)]
+    pub(crate) fn stop_with_stats(&self) -> io::Result<SessionStats> {
+        let (status, stats) = control(&self.name, EVENT_TRACE_CONTROL_STOP);
+        if status == ERROR_SUCCESS {
+            Ok(stats)
+        } else {
+            Err(win32(status, "stop the trace session"))
+        }
+    }
+
     /// A handle that stops the session from another thread.
     pub(crate) fn stopper(&self) -> Stopper {
         Stopper {

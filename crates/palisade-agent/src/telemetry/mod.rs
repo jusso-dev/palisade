@@ -17,6 +17,8 @@
 
 #![forbid(unsafe_code)]
 
+#[cfg(test)]
+mod audit_storm;
 pub mod cmdline;
 pub mod eval;
 pub mod kernel;
