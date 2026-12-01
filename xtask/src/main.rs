@@ -513,7 +513,7 @@ fn run_vm(command: cli::VmCommand) -> ExitCode {
                 scenarios: scenario,
                 corpus_command,
                 offline_scan_script,
-                server_exe,
+                server_exe: server_exe.map(PathBuf::from),
                 disposable,
             };
             match vm::hosted::run_hosted(&workspace_root(), &opts) {
