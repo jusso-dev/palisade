@@ -70,7 +70,7 @@ impl<T: Zeroize> fmt::Display for Secret<T> {
 /// checks are part of the secrets work in #227.
 pub fn read_secret_file(path: &Path, max_len: usize) -> Result<Secret<Vec<u8>>, String> {
     let shown = path.display();
-    let mut file = std::fs::File::open(path).map_err(|e| {
+    let mut file = palisade_fileid::hash::open_without_blocking(path).map_err(|e| {
         // Windows cannot open a directory as a file, so the regular-file
         // check below never runs there. Report it the same way on every OS.
         if path.is_dir() {
@@ -222,7 +222,7 @@ pub enum SecretError {
     Provider {
         /// Secret logical name.
         name: String,
-        /// Safe backend error message.
+        /// Public failure detail, independent of the backend's error text.
         detail: String,
     },
 }
@@ -271,8 +271,8 @@ pub trait SecretProvider: Send + Sync {
     ///
     /// # Errors
     ///
-    /// Returns a safe error description (never containing secret bytes) on
-    /// backend failure.
+    /// Returns an error on backend failure. The resolver discards its text
+    /// because upstream error responses can contain credentials.
     fn load(&self, name: &str) -> Result<Option<Secret<Vec<u8>>>, String>;
 }
 
@@ -343,10 +343,11 @@ pub fn resolve_secret(
                     file_env_var,
                 });
             }
-            Err(detail) => {
+            Err(mut detail) => {
+                detail.zeroize();
                 return Err(SecretError::Provider {
                     name: spec.name.to_owned(),
-                    detail,
+                    detail: "backend lookup failed".into(),
                 });
             }
         }
@@ -605,6 +606,26 @@ mod tests {
     impl SecretProvider for MapProvider {
         fn load(&self, name: &str) -> Result<Option<Secret<Vec<u8>>>, String> {
             Ok(self.0.get(name).map(|v| Secret::new(v.clone())))
+        }
+    }
+
+    #[test]
+    fn provider_errors_cannot_expose_upstream_credentials() {
+        struct FailingProvider;
+        impl SecretProvider for FailingProvider {
+            fn load(&self, _: &str) -> Result<Option<Secret<Vec<u8>>>, String> {
+                Err("backend response containing canary-provider-value".into())
+            }
+        }
+        let spec = SecretSpec {
+            name: "DB_PASSWORD",
+            max_len: 64,
+            trim_trailing_newline: true,
+        };
+        let error = resolve_secret(&spec, |_| None, Some(&FailingProvider)).unwrap_err();
+        for shown in [error.to_string(), format!("{error:?}")] {
+            assert!(shown.contains(spec.name));
+            assert!(!shown.contains("canary-provider-value"));
         }
     }
 
