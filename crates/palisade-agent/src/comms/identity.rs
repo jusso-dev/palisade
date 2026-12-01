@@ -21,7 +21,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use palisade_proto::comms::Base64;
-use palisade_proto::events::{HostId, TenantId, Uuid7};
+use palisade_proto::events::{HostId, TenantId, Timestamp, Uuid7};
 use palisade_proto::pki::leaf_key::{LeafKey, Pkcs8};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
@@ -49,6 +49,8 @@ pub struct Identity {
     pub root_key: Vec<u8>,
     /// The last accepted signed trust set.
     pub trust_set: Vec<u8>,
+    /// Sealed predecessor used to verify the last accepted signature on restart.
+    pub(super) previous_trust: Option<PreviousTrust>,
     /// Where to check in.
     pub checkin_url: String,
     /// The device key.
@@ -74,6 +76,14 @@ impl fmt::Debug for Identity {
     }
 }
 
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct PreviousTrust {
+    pub(super) envelope: Base64<{ palisade_proto::pki::trust_set::MAX_ENVELOPE_LEN }>,
+    /// When the successor was accepted using this set's signers.
+    pub(super) replaced_at: Timestamp,
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Stored {
@@ -84,6 +94,8 @@ struct Stored {
     chain: Vec<Base64<{ palisade_proto::comms::MAX_CERT_DER }>>,
     root_key: Base64<{ palisade_proto::pki::key::MAX_SPKI_LEN }>,
     trust_set: Base64<{ palisade_proto::pki::trust_set::MAX_ENVELOPE_LEN }>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    previous_trust: Option<PreviousTrust>,
     checkin_url: String,
     key: Base64<4096>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -200,6 +212,7 @@ impl IdentityStore {
             chain: stored.chain.into_iter().map(Base64::into_bytes).collect(),
             root_key: stored.root_key.into_bytes(),
             trust_set: stored.trust_set.into_bytes(),
+            previous_trust: stored.previous_trust,
             checkin_url: stored.checkin_url,
             key: Arc::new(key),
             daily_code_secret,
@@ -228,6 +241,7 @@ impl IdentityStore {
                 .collect::<io::Result<_>>()?,
             root_key: b64(&identity.root_key)?,
             trust_set: b64(&identity.trust_set)?,
+            previous_trust: identity.previous_trust.clone(),
             checkin_url: identity.checkin_url.clone(),
             key: b64(pkcs8.expose())?,
             daily_code_secret: identity
@@ -236,14 +250,10 @@ impl IdentityStore {
                 .map(|s| b64(s.as_slice()))
                 .transpose()?,
         };
-        let plain = Zeroizing::new(serde_json::to_vec(&stored).map_err(io::Error::other)?);
-        let sealed = self.protector.protect(&plain, IDENTITY_PURPOSE)?;
         if let Some(dir) = self.path.parent() {
             std::fs::create_dir_all(dir)?;
         }
-        let tmp = self.path.with_extension("tmp");
-        std::fs::write(&tmp, &sealed)?;
-        std::fs::rename(&tmp, &self.path)
+        self.write_stored(&stored)
     }
 
     /// Updates the stored trust set after the agent accepted a newer one.
@@ -251,18 +261,26 @@ impl IdentityStore {
     /// # Errors
     ///
     /// As [`Self::load`] and [`Self::save`].
-    pub fn update_trust_set(&self, trust_set: &[u8]) -> io::Result<()> {
+    pub(super) fn update_trust_set(
+        &self,
+        previous: &[u8],
+        trust_set: &[u8],
+        now: Timestamp,
+    ) -> io::Result<()> {
         let sealed = std::fs::read(&self.path)?;
         let plain = Zeroizing::new(self.protector.unprotect(&sealed, IDENTITY_PURPOSE)?);
         let mut stored: Stored = serde_json::from_slice(&plain)
             .map_err(|_| invalid("the identity file is malformed"))?;
+        // Keep the exact set that authorised this update. A previous rename
+        // may have succeeded even if its directory flush failed.
+        stored.previous_trust = Some(PreviousTrust {
+            envelope: Base64::new(previous.to_vec())
+                .map_err(|_| invalid("the previous trust set is too large"))?,
+            replaced_at: now,
+        });
         stored.trust_set =
             Base64::new(trust_set.to_vec()).map_err(|_| invalid("the trust set is too large"))?;
-        let plain = Zeroizing::new(serde_json::to_vec(&stored).map_err(io::Error::other)?);
-        let sealed = self.protector.protect(&plain, IDENTITY_PURPOSE)?;
-        let tmp = self.path.with_extension("tmp");
-        std::fs::write(&tmp, &sealed)?;
-        std::fs::rename(&tmp, &self.path)
+        self.write_stored(&stored)
     }
 
     /// Atomically updates the stored certificate chain and rotated device key
@@ -282,11 +300,17 @@ impl IdentityStore {
             .collect::<io::Result<_>>()?;
         stored.key = Base64::new(pkcs8.expose().to_vec())
             .map_err(|_| invalid("the device key is too large"))?;
-        let plain = Zeroizing::new(serde_json::to_vec(&stored).map_err(io::Error::other)?);
+        self.write_stored(&stored)
+    }
+
+    fn write_stored(&self, stored: &Stored) -> io::Result<()> {
+        let plain = Zeroizing::new(serde_json::to_vec(stored).map_err(io::Error::other)?);
         let sealed = self.protector.protect(&plain, IDENTITY_PURPOSE)?;
-        let tmp = self.path.with_extension("tmp");
-        std::fs::write(&tmp, &sealed)?;
-        std::fs::rename(&tmp, &self.path)
+        crate::policy_cache::store::write_atomic(
+            self.path.parent().unwrap_or(Path::new(".")),
+            &self.path,
+            &sealed,
+        )
     }
 }
 
@@ -312,6 +336,7 @@ mod tests {
             chain: vec![vec![1, 2, 3]],
             root_key: key.public_key().spki_der().to_vec(),
             trust_set: vec![9],
+            previous_trust: None,
             checkin_url: "https://localhost:8444".to_owned(),
             key,
             daily_code_secret: None,
@@ -334,7 +359,13 @@ mod tests {
         let back = store.load().unwrap().unwrap();
         assert_eq!(back.key.public_key(), key.public_key());
         assert_eq!(back.chain, vec![vec![1, 2, 3]]);
-        store.update_trust_set(&[7, 7]).unwrap();
+        store
+            .update_trust_set(
+                &back.trust_set,
+                &[7, 7],
+                Timestamp::from_unix_micros(0).unwrap(),
+            )
+            .unwrap();
         assert_eq!(store.load().unwrap().unwrap().trust_set, vec![7, 7]);
         assert!(!format!("{back:?}").contains("PRIVATE"));
         let _ = std::fs::remove_dir_all(&d);

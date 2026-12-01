@@ -757,7 +757,7 @@ pub(super) fn read_limited(path: &Path, limit: u64) -> io::Result<Option<Vec<u8>
 }
 
 /// Writes `bytes` to `<path>.tmp`, flushes it, then renames it over `path`.
-pub(super) fn write_atomic(dir: &Path, path: &Path, bytes: &[u8]) -> io::Result<()> {
+pub(crate) fn write_atomic(dir: &Path, path: &Path, bytes: &[u8]) -> io::Result<()> {
     let tmp = path.with_extension("tmp");
     {
         let mut file = OpenOptions::new()

@@ -6,8 +6,7 @@
 //! - when the server's trust version is newer, fetches the signed trust set
 //!   and accepts it only through [`TrustAnchor::accept`] (signed by the
 //!   pinned root or a current trust key, newer, not from the future), then
-//!   swaps it into the [`SharedTrust`] the policy cache verifies against
-//!   and stores it;
+//!   persists it before publishing it to [`SharedTrust`] or reporting adoption;
 //! - when the server names a policy version or bundle hash that differs
 //!   from what runs, fetches the signed envelope and hands it to
 //!   [`PolicyCache::activate`], which verifies the signature against the
@@ -38,7 +37,7 @@ use palisade_proto::comms::{
 };
 use palisade_proto::events::{BoundedVec, HostId, Text, Timestamp};
 use palisade_proto::pki::leaf_key::{LeafKey, Pkcs8};
-use palisade_proto::pki::{TrustAnchor, spki_sha256};
+use palisade_proto::pki::{Rejection, TrustAnchor, spki_sha256};
 use palisade_proto::policy_bundle::select::Load;
 
 use super::inventory::{ClientInventoryTransport, InventorySync};
@@ -75,7 +74,7 @@ pub enum Round {
 }
 
 /// Stores a newly accepted trust set envelope.
-pub type TrustSink = Box<dyn Fn(&[u8]) + Send + Sync>;
+pub type TrustSink = Box<dyn FnMut(&[u8], Timestamp) -> std::io::Result<()> + Send + Sync>;
 
 /// Persists a newly renewed device certificate chain and rotated private key.
 pub type RenewSink = Box<dyn Fn(&[Vec<u8>], &Pkcs8) -> std::io::Result<()> + Send + Sync>;
@@ -570,11 +569,8 @@ impl CheckInContext {
         shared_cert.update(chain, Arc::new(new_key));
         self.current_leaf_der = new_leaf_der;
         self.certificate_generation = self.certificate_generation.saturating_add(1);
-        if let Some(trust_set) = reply.trust_set
-            && let Ok(set) = self.anchor.accept(trust_set.as_bytes(), now)
-        {
-            self.trust.store(Arc::new(set.clone()));
-            (self.on_trust)(trust_set.as_bytes());
+        if let Some(trust_set) = reply.trust_set {
+            self.install_trust(trust_set.as_bytes(), now);
         }
         tracing::info!(
             event = "device.cert_renewed",
@@ -679,17 +675,28 @@ impl CheckInContext {
                 return false;
             }
         };
-        match self.anchor.accept(&envelope, now) {
+        self.install_trust(&envelope, now)
+    }
+
+    fn install_trust(&mut self, envelope: &[u8], now: Timestamp) -> bool {
+        let mut candidate = self.anchor.clone();
+        match candidate.accept(envelope, now) {
             Ok(set) => {
+                if let Err(e) = (self.on_trust)(envelope, now) {
+                    tracing::warn!(error = %e, "could not persist the new trust set");
+                    return false;
+                }
                 tracing::info!(
                     event = "trust.updated",
                     trust_version = set.trust_version(),
                     "new trust set accepted"
                 );
                 self.trust.store(Arc::new(set.clone()));
-                (self.on_trust)(&envelope);
+                self.anchor = candidate;
                 true
             }
+            // Renewal can return the already-installed manifest.
+            Err(Rejection::NotNewer { current, offered }) if current == offered => false,
             Err(e) => {
                 tracing::warn!(event = "trust.rejected", error = %e, "a trust set from the server was refused");
                 false

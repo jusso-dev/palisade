@@ -258,6 +258,7 @@ pub(super) fn check_reply(
         chain: reply.chain.iter().map(|c| c.as_bytes().to_vec()).collect(),
         root_key: reply.root_key.into_bytes(),
         trust_set: reply.trust_set.into_bytes(),
+        previous_trust: None,
         checkin_url,
         key: Arc::new(key),
         daily_code_secret,

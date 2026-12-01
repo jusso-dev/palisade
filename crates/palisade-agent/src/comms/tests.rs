@@ -35,6 +35,8 @@ use super::*;
 use crate::policy_cache::MemoryProtector;
 use palisade_proto::events::Text;
 
+mod rotation;
+
 const DAY: i64 = 86_400 * 1_000_000;
 
 fn now() -> Timestamp {
@@ -112,6 +114,16 @@ impl Pki {
     }
 
     fn trust_set(&self, version: u64) -> Vec<u8> {
+        SignedTrustSet::sign(
+            &self.manifest(version, &[self.pin()]),
+            &self.signer,
+            &[self.root.kid()],
+        )
+        .unwrap()
+        .encode()
+    }
+
+    fn manifest(&self, version: u64, pins: &[Sha256Hex]) -> TrustSet {
         let p384 = SignatureAlgorithm::EcdsaP384Sha384;
         let mut set = TrustSet::new(version, now(), &[p384]).unwrap();
         set.add_trust_key(
@@ -125,8 +137,9 @@ impl Pki {
             .unwrap(),
         )
         .unwrap();
-        set.add_server_pin(self.root.public_key().spki_sha256())
-            .unwrap();
+        for pin in pins {
+            set.add_server_pin(*pin).unwrap();
+        }
         set.add_policy_key(
             TrustedKey::new(
                 self.signer.public_key(&self.policy_kid).unwrap(),
@@ -138,9 +151,7 @@ impl Pki {
             .unwrap(),
         )
         .unwrap();
-        SignedTrustSet::sign(&set, &self.signer, &[self.root.kid()])
-            .unwrap()
-            .encode()
+        set
     }
 
     fn pin(&self) -> Sha256Hex {
@@ -209,16 +220,14 @@ const TENANT: &str = "019a0000-0000-7000-8000-0000000000aa";
 const GROUP: &str = "019a0000-0000-7000-8000-0000000000bb";
 const DEVICE: &str = "019a0000-0000-7000-8000-000000000001";
 
-fn tls_config(pki: &Pki, client_auth: bool) -> Arc<ServerConfig> {
+fn tls_config(pki: &Pki, client_ca: Option<&CaCertificate>) -> Arc<ServerConfig> {
     let provider = Arc::new(tls::provider());
     let builder = ServerConfig::builder_with_provider(provider.clone())
         .with_safe_default_protocol_versions()
         .unwrap();
-    let builder = if client_auth {
+    let builder = if let Some(ca) = client_ca {
         let mut roots = RootCertStore::empty();
-        roots
-            .add(CertificateDer::from(pki.issuing.der().to_vec()))
-            .unwrap();
+        roots.add(CertificateDer::from(ca.der().to_vec())).unwrap();
         builder.with_client_cert_verifier(
             WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider)
                 .build()
@@ -242,12 +251,12 @@ fn tls_config(pki: &Pki, client_auth: bool) -> Arc<ServerConfig> {
 
 /// Serves HTTP/1.1 requests on `listener` with `handle`, one per
 /// connection.
-async fn serve(listener: TcpListener, acceptor: TlsAcceptor, server: Arc<Server>) {
+async fn serve(listener: TcpListener, config: Arc<ArcSwap<ServerConfig>>, server: Arc<Server>) {
     loop {
         let Ok((tcp, _)) = listener.accept().await else {
             return;
         };
-        let acceptor = acceptor.clone();
+        let acceptor = TlsAcceptor::from(config.load_full());
         let server = server.clone();
         tokio::spawn(async move {
             let Ok(mut tls) = acceptor.accept(tcp).await else {
@@ -619,12 +628,16 @@ impl Server {
 struct Env {
     server: Arc<Server>,
     enrol_addr: SocketAddr,
+    agent_tls: Arc<ArcSwap<ServerConfig>>,
 }
 
 async fn start(code: &'static str) -> Env {
-    let pki = Pki::new();
-    let enrol_tls = TlsAcceptor::from(tls_config(&pki, false));
-    let agent_tls = TlsAcceptor::from(tls_config(&pki, true));
+    start_with_pki(code, Pki::new()).await
+}
+
+async fn start_with_pki(code: &'static str, pki: Pki) -> Env {
+    let enrol_tls = Arc::new(ArcSwap::from(tls_config(&pki, None)));
+    let agent_tls = Arc::new(ArcSwap::from(tls_config(&pki, Some(&pki.issuing))));
     let server = Arc::new(Server {
         pki,
         state: Mutex::new(State::default()),
@@ -636,8 +649,12 @@ async fn start(code: &'static str) -> Env {
     let enrol_addr = enrol_listener.local_addr().unwrap();
     *server.checkin_port.lock().unwrap() = agent_listener.local_addr().unwrap().port();
     tokio::spawn(serve(enrol_listener, enrol_tls, server.clone()));
-    tokio::spawn(serve(agent_listener, agent_tls, server.clone()));
-    Env { server, enrol_addr }
+    tokio::spawn(serve(agent_listener, agent_tls.clone(), server.clone()));
+    Env {
+        server,
+        enrol_addr,
+        agent_tls,
+    }
 }
 
 fn enrol_config(env: &Env, code: &str, pin: Sha256Hex) -> EnrolConfig {
@@ -1196,8 +1213,7 @@ async fn an_unavailable_direct_endpoint_fails_over_to_the_relay_and_returns() {
         .unwrap();
     assert_eq!(first.status, 200);
     assert_eq!(seen.lock().unwrap().len(), 1);
-    let accept = TlsAcceptor::from(tls_config(&env.server.pki, true));
-    tokio::spawn(serve(direct, accept, env.server.clone()));
+    tokio::spawn(serve(direct, env.agent_tls.clone(), env.server.clone()));
     tokio::time::sleep(std::time::Duration::from_millis(5050)).await;
     let second = ctx
         .client

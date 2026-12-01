@@ -46,7 +46,7 @@ use std::sync::Arc;
 use arc_swap::ArcSwap;
 use palisade_proto::comms::DeviceFacts;
 use palisade_proto::events::{Name, Text, Timestamp};
-use palisade_proto::pki::{PublicKey, SkewTolerance, TrustAnchor, TrustSet};
+use palisade_proto::pki::{PublicKey, SignedTrustSet, SkewTolerance, TrustAnchor, TrustSet};
 
 use crate::policy_cache::{PolicyCache, Protector, SharedTrust};
 
@@ -240,19 +240,32 @@ pub fn anchor_of(
 ) -> Result<(TrustAnchor, TrustSet), StartError> {
     let root = PublicKey::from_spki_der(&identity.root_key)
         .map_err(|e| StartError::BadIdentity(e.to_string()))?;
-    let mut anchor = TrustAnchor::new(root, SkewTolerance::DEFAULT)
-        .map_err(|e| StartError::BadIdentity(e.to_string()))?;
-    // The stored set was accepted at enrolment or a later check-in; it is
-    // checked again here, at trusted time, rather than taken on trust.
+    // The machine-sealed predecessor was verified before it was superseded.
+    // It authenticates a successor signed by a delegated key, even after the
+    // signer expires. New network updates always use current trusted time.
+    let (anchor, verified_at) = match &identity.previous_trust {
+        Some(previous) => {
+            let envelope = SignedTrustSet::decode(previous.envelope.as_bytes())
+                .map_err(|e| StartError::BadIdentity(e.to_string()))?;
+            let set = TrustSet::decode(envelope.payload())
+                .map_err(|e| StartError::BadIdentity(e.to_string()))?;
+            (
+                TrustAnchor::with_current(root, set, SkewTolerance::DEFAULT),
+                now.min(previous.replaced_at),
+            )
+        }
+        None => (TrustAnchor::new(root, SkewTolerance::DEFAULT), now),
+    };
+    let mut anchor = anchor.map_err(|e| StartError::BadIdentity(e.to_string()))?;
     let set = anchor
-        .accept(&identity.trust_set, now)
+        .accept(&identity.trust_set, verified_at)
         .map_err(|e| StartError::BadIdentity(format!("the stored trust set: {e}")))?
         .clone();
     Ok((anchor, set))
 }
 
 /// The check-in context for `identity`: an mTLS client pinned to the trust
-/// set's server pins (and the root), the trust anchor, and the cache.
+/// set's server pins, the trust anchor, and the cache.
 ///
 /// # Errors
 ///
@@ -299,6 +312,7 @@ fn context_with_environment(
         .map_err(StartError::BadIdentity)?;
     let store = Arc::new(store);
     let renew_store = Arc::clone(&store);
+    let mut previous_trust = identity.trust_set.clone();
     let origin = store.image_origin().unwrap_or_else(|e| {
         tracing::warn!(error=%e,"cannot read clone provenance");
         None
@@ -315,10 +329,10 @@ fn context_with_environment(
         anchor,
         trust,
         cache,
-        on_trust: Box::new(move |envelope| {
-            if let Err(e) = store.update_trust_set(envelope) {
-                tracing::warn!(error = %e, "the new trust set could not be stored");
-            }
+        on_trust: Box::new(move |envelope, now| {
+            store.update_trust_set(&previous_trust, envelope, now)?;
+            previous_trust = envelope.to_vec();
+            Ok(())
         }),
         environment,
         clock_skew: false,
