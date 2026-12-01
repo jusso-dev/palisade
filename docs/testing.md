@@ -276,7 +276,7 @@ against the OS's own answers for 500+ OS files on the runner it runs on (Windows
   with the machine's trusted roots exported to a folder for `--anchor-dir` and `System32\CatRoot` as `--catroot`. If pal
   rejects some OS catalogs (it refuses a store it cannot fully verify), the run finds and reports
   them and leaves them out.
-- **The OS** (`xtask/src/os_corpus/os-reference.ps1`): `Get-FileHash` (SHA-256, SHA-1),
+- **The OS** (`xtask/src/os_corpus/os-reference.ps1`): `Get-FileHash` for all five flat digests,
   `Get-AuthenticodeSignature` (status, catalog or embedded, signer thumbprint),
   `[System.Diagnostics.FileVersionInfo]` (fixed version quads and the version strings),
   `signtool verify /pa /a /all` when the SDK is installed, the Windows Installer `Property` table
@@ -319,7 +319,10 @@ to `--out`. The committed `testdata/os-corpus/windows-<arch>.json` is a run's su
 field only, for regression tracking: each run prints how its counts moved, and `--update` rewrites
 it after a successful run. The adjacent `windows-<arch>.jsonl` records the expected
 values for each distinct flat SHA-256. The generator checks the pinned native values
-for recurring content and writes the current records to `--out/expected.jsonl`.
+for recurring content and fails if a recorded byte-derived value disappears. Native
+fixed-version presence distinguishes absent resources from a literal zero version. A
+satellite string difference needs an independent `FileVersionInfo` match on an
+isolated copy of the same bytes. The generator writes the current records to `--out/expected.jsonl`. Missing per-path CLI, OS or required osquery answers fail the run.
 The OS reference for each picked path is in
 `--out/os-reference.jsonl`. Each hosted package job also records these rows with the
 `os-reference: ` prefix for retrieval from the job log.
