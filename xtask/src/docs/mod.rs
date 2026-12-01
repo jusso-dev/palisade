@@ -112,7 +112,11 @@ pub const CLIS: &[(&str, &str, &[&[&str]])] = &[
         ],
     ),
     ("palisade-agent", "palisade-agent", &[&[]]),
-    ("palisade-cli", "pal", &[&[]]),
+    (
+        "palisade-cli",
+        "pal",
+        &[&[], &["explain"], &["policy"], &["policy", "import"]],
+    ),
 ];
 
 /// The event schema's `since` table, read from the `palisade-proto`

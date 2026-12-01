@@ -344,12 +344,19 @@ fn with_events(
         }
     });
     let cache = Arc::new(cache);
-    let policy = Arc::new(
+    let comms = crate::comms::config_from_env(|k| std::env::var(k).ok());
+    let data_dir = crate::health::data_dir(|k| std::env::var(k).ok());
+    let mut policy =
         crate::policy_cache::PolicyCacheSubsystem::new(Arc::clone(&cache), Arc::new(SystemClock))
             .with_reverify_interval(std::time::Duration::from_secs(u64::from(
                 loaded.config.policy.reverify_interval_secs,
-            ))),
-    );
+            )));
+    if !matches!(&comms, Ok(Some(_)))
+        && let Some(dir) = &data_dir
+    {
+        policy = policy.with_offline_store(dir.clone(), loaded.config.clone());
+    }
+    let policy = Arc::new(policy);
     // Resource budgets (#65, #446): the device class from the platform profile
     // (#68) picks the defaults; the policy cache overrides them and supplies
     // validated performance exclusions.
@@ -378,7 +385,7 @@ fn with_events(
     let health = Arc::new(crate::health::subsystem::HealthSubsystem::new(
         Some(Arc::clone(&cache)),
         Arc::new(SystemClock),
-        crate::health::data_dir(|k| std::env::var(k).ok()),
+        data_dir,
         Arc::clone(&nudge),
     ));
     let intake = events.intake();
@@ -394,7 +401,7 @@ fn with_events(
     ];
     // Server communication (#223, #62), when an install-time server URL is
     // set. A bad value stops nothing else: it is logged and comms stays off.
-    match crate::comms::config_from_env(|k| std::env::var(k).ok()) {
+    match comms {
         Ok(Some(c)) => {
             let files = Arc::new(inventory.files());
             subsystems.push(Arc::new(

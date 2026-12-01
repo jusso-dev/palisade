@@ -135,7 +135,14 @@ fn explain_cmd(args: &cli::Args) -> ExitCode {
         .as_deref()
         .and_then(|d| DecisionTraceStore::load_from_file(d, now).ok());
     let active = cache.current();
-    match admin::explain_file(file_path, &active, traces.as_ref(), now, args.json) {
+    match admin::explain_and_record(
+        file_path,
+        &active,
+        traces.as_ref(),
+        data_dir.as_deref(),
+        now,
+        args.json,
+    ) {
         Ok(out) => {
             print!("{out}");
             ExitCode::SUCCESS

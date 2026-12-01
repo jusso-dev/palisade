@@ -1,6 +1,5 @@
 //! [`IdentityProvider`] through the OS.
 
-use std::collections::BTreeMap;
 use std::sync::{PoisonError, RwLock};
 
 use palisade_core::platform::{
@@ -18,6 +17,7 @@ use super::os_error;
 use super::process::open_key;
 use crate::ffi::{self, MembersError, Process, Token};
 use crate::platform::nt::{self, Record};
+use crate::policy_cache::{group_cache::DirectorySnapshot, protect::Dpapi};
 
 /// Users, groups and sessions through the OS.
 ///
@@ -34,16 +34,37 @@ use crate::platform::nt::{self, Record};
 ///
 /// Directory groups (#38) come from a cache the directory sync fills
 /// through [`WindowsIdentity::cache_directory_groups`].
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct WindowsIdentity {
-    directory: RwLock<BTreeMap<Sid, DirectoryGroups>>,
+    store_dir: Option<std::path::PathBuf>,
+    directory: RwLock<DirectorySnapshot>,
 }
 
 impl WindowsIdentity {
-    /// An identity provider with an empty directory group cache.
+    /// An identity provider using the installed agent data directory.
     #[must_use]
     pub fn new() -> Self {
-        Self::default()
+        Self::with_directory_cache(crate::health::data_dir(|k| std::env::var(k).ok()))
+    }
+
+    /// Opens the machine-protected directory group cache in the chosen data directory.
+    /// An agent without a data directory can still read local tokens.
+    #[must_use]
+    pub fn with_directory_cache(store_dir: Option<std::path::PathBuf>) -> Self {
+        let directory = store_dir
+            .as_ref()
+            .and_then(|dir| match DirectorySnapshot::load(dir, &Dpapi) {
+                Ok(snapshot) => Some(snapshot),
+                Err(error) => {
+                    tracing::warn!(%error, "cannot load cached directory memberships");
+                    None
+                }
+            })
+            .unwrap_or_default();
+        Self {
+            store_dir,
+            directory: RwLock::new(directory),
+        }
     }
 
     /// Caches the directory groups of `user_sid`, replacing any cached
@@ -54,11 +75,29 @@ impl WindowsIdentity {
     /// [`ErrorKind::InvalidInput`] if `user_sid` is not a SID.
     pub fn cache_directory_groups(&self, user_sid: &str, groups: DirectoryGroups) -> Result<()> {
         let sid = nt::parse_sid(user_sid)?;
-        self.directory
+        let dir = self
+            .store_dir
+            .as_deref()
+            .ok_or_else(|| PlatformError::new(ErrorKind::Other, "no protected directory store"))?;
+        let mut cache = self
+            .directory
             .write()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(sid, groups);
+            .unwrap_or_else(PoisonError::into_inner);
+        *cache = DirectorySnapshot::update(
+            dir,
+            &Dpapi,
+            sid.to_string(),
+            groups,
+            crate::admin::now_micros(),
+        )
+        .map_err(|e| os_error(&e, "persist directory groups"))?;
         Ok(())
+    }
+}
+
+impl Default for WindowsIdentity {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -177,8 +216,7 @@ impl IdentityProvider for WindowsIdentity {
             .directory
             .read()
             .unwrap_or_else(PoisonError::into_inner)
-            .get(&sid)
-            .cloned())
+            .get(&sid.to_string(), crate::admin::now_micros()))
     }
 }
 

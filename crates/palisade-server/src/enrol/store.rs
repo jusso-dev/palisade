@@ -222,11 +222,28 @@ pub trait EnrolStore: Send + Sync + std::fmt::Debug {
     /// The policy published for a group, if any.
     fn published(&self, tenant: TenantId, group: Uuid7) -> Option<Published>;
 
+    /// The current signed full policy, or a smaller delta when the agent
+    /// names its exact base. A store without retained history serves full.
+    fn policy_bytes(
+        &self,
+        tenant: TenantId,
+        group: Uuid7,
+        _base: Option<Sha256Hex>,
+    ) -> Option<Arc<[u8]>> {
+        self.published(tenant, group).map(|p| p.envelope)
+    }
+
     /// Number of enrolled, non-revoked devices in `tenant` (at least `1`).
     /// Used to compute percentage-based update rollout concurrency caps (#66).
     fn active_device_count(&self, _tenant: TenantId) -> usize {
         1
     }
+}
+
+#[derive(Debug)]
+struct PublishedDelta {
+    base: Sha256Hex,
+    envelope: Arc<[u8]>,
 }
 
 #[derive(Debug, Default)]
@@ -235,6 +252,7 @@ struct State {
     nonces: BTreeMap<Vec<u8>, Timestamp>,
     devices: BTreeMap<HostId, DeviceRecord>,
     policies: BTreeMap<(TenantId, Uuid7), Published>,
+    deltas: BTreeMap<(TenantId, Uuid7), PublishedDelta>,
 }
 
 /// The in-memory development store.
@@ -268,7 +286,24 @@ impl MemoryStore {
 
     /// Publishes a policy envelope for a group.
     pub fn publish(&self, tenant: TenantId, group: Uuid7, published: Published) {
-        self.lock().policies.insert((tenant, group), published);
+        let key = (tenant, group);
+        let previous = self.published(tenant, group);
+        // Compile once at publication, outside the store lock. A concurrent
+        // publication can invalidate this optimization; the full envelope remains valid.
+        let delta = previous
+            .as_ref()
+            .and_then(|old| publication_delta(old, &published));
+        let mut state = self.lock();
+        state.deltas.remove(&key);
+        if let Some(delta) = delta
+            && state
+                .policies
+                .get(&key)
+                .is_some_and(|p| p.bundle_hash == delta.base)
+        {
+            state.deltas.insert(key, delta);
+        }
+        state.policies.insert(key, published);
     }
 
     /// Every enrolled device.
@@ -276,6 +311,41 @@ impl MemoryStore {
     pub fn devices(&self) -> Vec<DeviceRecord> {
         self.lock().devices.values().cloned().collect()
     }
+}
+
+fn publication_delta(old: &Published, new: &Published) -> Option<PublishedDelta> {
+    use palisade_policy::bundle::{BundleLimits, PolicyBundle, diff, worth_sending};
+    use palisade_proto::policy_bundle::envelope::{Envelope, Kind};
+    let limits = &BundleLimits::DEFAULT;
+    if old.version >= new.version {
+        return None;
+    }
+    let before = Envelope::decode(&old.envelope, limits).ok()?;
+    let after = Envelope::decode(&new.envelope, limits).ok()?;
+    if before.kind() != Kind::Bundle || after.kind() != Kind::Bundle {
+        return None;
+    }
+    let old_bundle = PolicyBundle::decode(before.payload(), limits).ok()?;
+    let new_bundle = PolicyBundle::decode(after.payload(), limits).ok()?;
+    let delta = diff(&old_bundle, &new_bundle).ok()?;
+    let wire = Envelope::from_parts(
+        Kind::Delta,
+        delta.to_bytes().ok()?,
+        after.signatures().to_vec(),
+        limits,
+    )
+    .ok()?
+    .encode();
+    worth_sending(
+        &delta,
+        wire.len(),
+        new.envelope.len(),
+        old.bundle_hash.as_bytes(),
+    )
+    .then(|| PublishedDelta {
+        base: old.bundle_hash,
+        envelope: Arc::from(wire),
+    })
 }
 
 impl EnrolStore for MemoryStore {
@@ -378,6 +448,22 @@ impl EnrolStore for MemoryStore {
 
     fn published(&self, tenant: TenantId, group: Uuid7) -> Option<Published> {
         self.lock().policies.get(&(tenant, group)).cloned()
+    }
+
+    fn policy_bytes(
+        &self,
+        tenant: TenantId,
+        group: Uuid7,
+        base: Option<Sha256Hex>,
+    ) -> Option<Arc<[u8]>> {
+        let state = self.lock();
+        let key = (tenant, group);
+        if let Some(delta) = state.deltas.get(&key)
+            && Some(delta.base) == base
+        {
+            return Some(Arc::clone(&delta.envelope));
+        }
+        state.policies.get(&key).map(|p| Arc::clone(&p.envelope))
     }
 
     fn active_device_count(&self, tenant: TenantId) -> usize {

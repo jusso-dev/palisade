@@ -186,12 +186,60 @@ The `pal` command-line tool for Palisade.
 Usage: pal <COMMAND>
 
 Commands:
-  fileid  Inspect file identities: hashes, signatures, version information and the masquerade assessment
-  scan    Scan local files or directories and emit a `palisade.offline-scan.v1` offline inventory document for air-gapped discovery (#73)
-  update  Sign and verify the signed update manifest of a release
-  help    Print this message or the help of the given subcommand(s)
+  fileid   Inspect file identities: hashes, signatures, version information and the masquerade assessment
+  scan     Scan local files or directories and emit a `palisade.offline-scan.v1` offline inventory document for air-gapped discovery (#73)
+  explain  Explain the active policy decision for a file and record its redacted trace
+  policy   Manage the installed agent's local policy
+  update   Sign and verify the signed update manifest of a release
+  help     Print this message or the help of the given subcommand(s)
 
 Options:
   -h, --help     Print help
   -V, --version  Print version
+```
+
+## `pal explain`
+
+```text
+Explain the active policy decision for a file and record its redacted trace
+
+Usage: pal explain [OPTIONS] <FILE>
+
+Arguments:
+  <FILE>  File to evaluate
+
+Options:
+      --json             Print a structured trace
+      --config <CONFIG>  Agent install-time configuration
+  -h, --help             Print help
+```
+
+## `pal policy`
+
+```text
+Manage the installed agent's local policy
+
+Usage: pal policy <COMMAND>
+
+Commands:
+  import  Verify and activate a signed policy bundle on the enrolled device
+  help    Print this message or the help of the given subcommand(s)
+
+Options:
+  -h, --help  Print help
+```
+
+## `pal policy import`
+
+```text
+Verify and activate a signed policy bundle on the enrolled device
+
+Usage: pal policy import [OPTIONS] <BUNDLE>
+
+Arguments:
+  <BUNDLE>  Signed policy envelope
+
+Options:
+      --config <CONFIG>  Agent install-time configuration
+  -h, --help             Print help
 ```

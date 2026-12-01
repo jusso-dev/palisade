@@ -173,6 +173,7 @@ fn check_in_body() -> Vec<u8> {
         policy_version: None,
         bundle_hash: None,
         signature_mode: None,
+        policy_status: None,
         trust_version: 1,
         health: HealthSummary::Healthy,
         ips: BoundedVec::default(),
@@ -1161,6 +1162,32 @@ async fn dev_publish_policy_signs_json_and_raw_bundles_for_enrolled_agents() {
     assert_eq!(r.status, 200, "{}", r.body);
     assert_eq!(r.json()["policy_version"], 3);
 
+    // A newly signed version of the same document can travel as a compact
+    // delta for the exact base. A different base receives the full bundle.
+    use palisade_policy::bundle::{BundleLimits, PolicyBundle};
+    use palisade_proto::policy_bundle::{content_hash, envelope::Kind};
+    let mut next = PolicyBundle::decode(&raw, &BundleLimits::DEFAULT).unwrap();
+    next.header.policy_version = 4;
+    let r = send(
+        admin(),
+        env.admin,
+        &post("/dev/v1/policy", &next.to_bytes().unwrap()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(r.status, 200, "{}", r.body);
+    for (base, kind) in [
+        (content_hash(&raw), Kind::Delta),
+        (content_hash(b"another base"), Kind::Bundle),
+    ] {
+        let path = format!("/v1/policy?base={base}");
+        let response = send(mtls.clone(), env.agent, &get_request(&path))
+            .await
+            .unwrap();
+        assert_eq!(response.status, 200);
+        assert_eq!(response.body.as_bytes().get(1), Some(&kind.code()));
+    }
+
     // 3. Invalid payload is rejected with 400.
     let r = send(admin(), env.admin, &post("/dev/v1/policy", b"not valid"))
         .await
@@ -1282,6 +1309,7 @@ async fn certificate_renewal_rotates_mtls_and_unlock_wiring_flows_over_checkin()
         policy_version: None,
         bundle_hash: None,
         signature_mode: None,
+        policy_status: None,
         trust_version: 1,
         health: HealthSummary::Healthy,
         ips: BoundedVec::default(),
@@ -1436,6 +1464,7 @@ async fn update_rollout_offers_on_checkin_serves_mtls_artefacts_and_records_hist
         policy_version: None,
         bundle_hash: None,
         signature_mode: None,
+        policy_status: None,
         trust_version: 1,
         health: HealthSummary::Healthy,
         ips: BoundedVec::default(),
@@ -1498,6 +1527,7 @@ async fn update_rollout_offers_on_checkin_serves_mtls_artefacts_and_records_hist
         policy_version: None,
         bundle_hash: None,
         signature_mode: None,
+        policy_status: None,
         trust_version: 1,
         health: HealthSummary::Healthy,
         ips: BoundedVec::default(),

@@ -1,7 +1,7 @@
 #![doc = include_str!("../README.md")]
 #![forbid(unsafe_code)]
 
-use std::process::ExitCode;
+use std::{path::PathBuf, process::ExitCode};
 
 use clap::{Parser, Subcommand};
 
@@ -30,6 +30,22 @@ enum Command {
     /// Scan local files or directories and emit a `palisade.offline-scan.v1`
     /// offline inventory document for air-gapped discovery (#73).
     Scan(scan::ScanArgs),
+    /// Explain the active policy decision for a file and record its redacted trace.
+    Explain {
+        /// File to evaluate.
+        file: PathBuf,
+        /// Print a structured trace.
+        #[arg(long)]
+        json: bool,
+        /// Agent install-time configuration.
+        #[arg(long)]
+        config: Option<PathBuf>,
+    },
+    /// Manage the installed agent's local policy.
+    Policy {
+        #[command(subcommand)]
+        command: PolicyCommand,
+    },
     /// Sign and verify the signed update manifest of a release.
     Update {
         #[command(subcommand)]
@@ -37,10 +53,57 @@ enum Command {
     },
 }
 
+#[derive(Debug, Subcommand)]
+enum PolicyCommand {
+    /// Verify and activate a signed policy bundle on the enrolled device.
+    Import {
+        /// Signed policy envelope.
+        bundle: PathBuf,
+        /// Agent install-time configuration.
+        #[arg(long)]
+        config: Option<PathBuf>,
+    },
+}
+
+fn agent_command(
+    flag: &str,
+    path: PathBuf,
+    config: Option<PathBuf>,
+    json: bool,
+) -> std::io::Result<ExitCode> {
+    let mut agent = std::env::current_exe()?;
+    agent.set_file_name(format!("palisade-agent{}", std::env::consts::EXE_SUFFIX));
+    let mut child = std::process::Command::new(agent);
+    child.arg(flag).arg(path);
+    if json {
+        child.arg("--json");
+    }
+    if let Some(path) = config {
+        child.arg("--config").arg(path);
+    }
+    Ok(
+        match child.status()?.code().and_then(|v| u8::try_from(v).ok()) {
+            Some(code) => ExitCode::from(code),
+            None => ExitCode::FAILURE,
+        },
+    )
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
     match cli.command {
         Command::Fileid { command } => fileid::run(command),
+        Command::Policy {
+            command: PolicyCommand::Import { bundle, config },
+        } => agent_command("--policy-import", bundle, config, false).unwrap_or_else(|error| {
+            eprintln!("Cannot run the installed policy importer: {error}");
+            ExitCode::FAILURE
+        }),
+        Command::Explain { file, config, json } => agent_command("--explain", file, config, json)
+            .unwrap_or_else(|error| {
+                eprintln!("Cannot run the installed agent: {error}");
+                ExitCode::FAILURE
+            }),
         Command::Scan(args) => scan::run(args),
         Command::Update { command } => update::run(command),
     }

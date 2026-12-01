@@ -283,6 +283,15 @@ What the recommendations made from a window look like (#74).
 | `recommended_rules` | Publisher and path rules where the location allows them, hashes otherwise. The default. |
 | `hashes_only` | Hash rules only. |
 
+## GroupResolutionOffline
+
+How an offline device uses directory memberships absent from the process token.
+
+| Value | Meaning |
+|---|---|
+| `use_cache` | Use cached memberships within the policy freshness window. |
+| `treat_as_not_member` | The user is treated as outside cloud directory groups while disconnected. |
+
 ## Level
 
 How an unknown object is handled. The variants are declared from least

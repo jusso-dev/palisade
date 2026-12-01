@@ -167,6 +167,8 @@ pub struct PolicyConfig {
     pub signature_mode: palisade_proto::policy_bundle::SignatureMode,
     /// Seconds between full policy integrity checks.
     pub reverify_interval_secs: u32,
+    /// Seconds without a confirmed current policy before reporting staleness.
+    pub stale_after_secs: u32,
 }
 
 impl Default for PolicyConfig {
@@ -175,11 +177,18 @@ impl Default for PolicyConfig {
             enforcement_strategy: Default::default(),
             signature_mode: Default::default(),
             reverify_interval_secs: 15 * 60,
+            stale_after_secs: 7 * 24 * 60 * 60,
         }
     }
 }
 
 impl PolicyConfig {
+    /// The staleness window shared by service and administrative imports.
+    pub fn stale_after(self) -> palisade_proto::policy_bundle::stale::StaleAfter {
+        palisade_proto::policy_bundle::stale::StaleAfter::new(std::time::Duration::from_secs(
+            u64::from(self.stale_after_secs),
+        ))
+    }
     /// Only development builds may opt into relaxed verification at install time.
     pub fn effective_mode(self) -> palisade_proto::policy_bundle::EffectiveMode {
         use palisade_proto::policy_bundle::{EffectiveMode, ModeGate};
@@ -242,6 +251,8 @@ pub struct PolicyLayer {
     pub signature_mode: Option<palisade_proto::policy_bundle::SignatureMode>,
     /// Seconds between full integrity checks.
     pub reverify_interval_secs: Option<u32>,
+    /// Seconds without a confirmed current policy before reporting staleness.
+    pub stale_after_secs: Option<u32>,
 }
 
 /// The `[tamper]` table.
@@ -293,6 +304,10 @@ impl ConfigLayer {
             if let Some(mode) = policy.signature_mode {
                 config.policy.signature_mode = mode;
                 set("policy.signature_mode");
+            }
+            if let Some(secs) = policy.stale_after_secs {
+                config.policy.stale_after_secs = secs;
+                set("policy.stale_after_secs");
             }
             if let Some(secs) = policy.reverify_interval_secs {
                 config.policy.reverify_interval_secs = secs;
@@ -350,6 +365,12 @@ impl AgentConfig {
 
     /// Checks value ranges.
     pub fn validate(&self) -> Result<(), ConfigError> {
+        if self.policy.stale_after_secs == 0 {
+            return Err(ConfigError::new(ConfigErrorKind::Invalid {
+                field: "policy.stale_after_secs",
+                message: "must be positive".to_owned(),
+            }));
+        }
         if self.policy.reverify_interval_secs == 0 {
             return Err(ConfigError::new(ConfigErrorKind::Invalid {
                 field: "policy.reverify_interval_secs",

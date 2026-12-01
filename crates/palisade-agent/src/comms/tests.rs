@@ -357,7 +357,7 @@ impl Server {
                     self.pki.trust_sets[index].clone(),
                 )
             }
-            l if l.starts_with("GET /v1/policy ") => {
+            l if l.starts_with("GET /v1/policy ") || l.starts_with("GET /v1/policy?base=") => {
                 if !self.known(cert) {
                     return problem(403, ErrorCode::DeviceRejected);
                 }
@@ -723,6 +723,20 @@ async fn the_agent_enrols_checks_in_and_takes_trust_sets_and_policy() {
             ..
         }
     ));
+    let status = env
+        .server
+        .state
+        .lock()
+        .unwrap()
+        .last_checkin
+        .clone()
+        .unwrap()
+        .policy_status
+        .unwrap();
+    assert!(!status.stale);
+    assert!(status.pending_version.is_none());
+    assert!(status.last_rejection.is_none());
+    assert!(status.sections.is_some());
 
     assert_eq!(env.server.state.lock().unwrap().enrolments, 1);
 

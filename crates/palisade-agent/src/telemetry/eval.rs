@@ -275,10 +275,77 @@ fn missing_tiers(have: Tiers, want: Tiers) -> Tiers {
     out
 }
 
+/// Preserve the OS token's deny-only flags for scope checks. Cloud facts
+/// retain the directory sync timestamp and are never refreshed by a logon.
+fn user_context(
+    facts: &super::tree::TokenFacts,
+    active: &Active,
+    state: DeviceState,
+    now: Option<i64>,
+) -> EvaluationContext {
+    use palisade_policy::{
+        mode::Connectivity,
+        model::GroupResolutionOffline,
+        scope::{ScopeFacts, Token, TrustedTime},
+    };
+    let snapshot = active.policy();
+    let settings = &snapshot.policy().document().policy.settings;
+    let absent = state.connectivity == Connectivity::Disconnected
+        && settings.group_resolution_offline == GroupResolutionOffline::TreatAsNotMember;
+    let mut token = Token::new().with_user(facts.user_sid.as_deref(), None);
+    if let Some(groups) = &facts.groups {
+        token = token.with_groups(groups.iter().map(|g| (g.sid.as_str(), g.deny_only)));
+    }
+    let mut groups = facts
+        .groups
+        .as_ref()
+        .map(|v| v.iter().map(|g| g.sid.clone()).collect::<Vec<_>>());
+    if !absent && facts.directory.is_none() {
+        groups = None;
+    }
+    if !absent && let Some(directory) = &facts.directory {
+        let at = directory.fetched_at.unix_secs();
+        token = token.with_directory_groups(at, &directory.groups);
+        // Stale or partial directory facts cannot establish that a user is
+        // outside a group in an arbitrary positive or negative criterion.
+        if now
+            .and_then(|t| t.checked_sub(at))
+            .is_some_and(|age| (0..=i64::from(settings.group_cache_max_age_secs)).contains(&age))
+        {
+            if let Some(groups) = &mut groups {
+                groups.extend(directory.groups.iter().map(|g| {
+                    g.split_once('/')
+                        .map_or(g.as_str(), |(_, object)| object)
+                        .to_owned()
+                }));
+            }
+        } else {
+            groups = None;
+        }
+    }
+    EvaluationContext {
+        user: UserContext {
+            sid: facts.user_sid.clone(),
+            groups,
+            ..UserContext::default()
+        },
+        scope: ScopeFacts {
+            process_token: Some(token),
+            offline_user_groups_absent: absent,
+            time: now.map(|unix_secs| TrustedTime {
+                unix_secs,
+                trusted: true,
+            }),
+            ..ScopeFacts::default()
+        },
+        ..EvaluationContext::default()
+    }
+}
+
 #[derive(Clone, Debug)]
 struct TrackedProcess {
     image_path: String,
-    user_sid: Option<String>,
+    token: Arc<super::tree::TokenFacts>,
     learned: bool,
 }
 
@@ -479,13 +546,7 @@ impl ExecutionEvaluator {
             learning.process_started(&view, path, &self.variables);
         }
 
-        let context = EvaluationContext {
-            user: UserContext {
-                sid: process.token.user_sid.clone(),
-                ..UserContext::default()
-            },
-            ..EvaluationContext::default()
-        };
+        let context = user_context(&process.token, &active, state, trusted_secs);
 
         let (identity, bridged, decision) = self.resolve_and_evaluate(
             &active,
@@ -531,7 +592,7 @@ impl ExecutionEvaluator {
             process.key,
             TrackedProcess {
                 image_path: path.to_owned(),
-                user_sid: process.token.user_sid.clone(),
+                token: Arc::new(process.token.clone()),
                 learned,
             },
         );
@@ -633,14 +694,12 @@ impl ExecutionEvaluator {
         let active = self.policy_cache.current();
         let state = self.device_state(&active);
         let trusted_secs = self.trusted_now_secs();
-        let user_sid = tracked.as_ref().and_then(|p| p.user_sid.clone());
-        let context = EvaluationContext {
-            user: UserContext {
-                sid: user_sid.clone(),
-                ..UserContext::default()
-            },
-            ..EvaluationContext::default()
-        };
+        let context = tracked
+            .as_ref()
+            .map_or_else(EvaluationContext::default, |process| {
+                user_context(&process.token, &active, state, trusted_secs)
+            });
+        let user_sid = context.user.sid.clone();
         let pe_hint = if load.checksum != 0 || load.time_date_stamp != 0 {
             Some((load.checksum, load.time_date_stamp))
         } else {

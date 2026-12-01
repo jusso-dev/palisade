@@ -10,12 +10,120 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-/// Default cache TTL for directory group memberships: 1 hour (in microseconds).
-pub const DEFAULT_TTL_MICROS: u64 = 3_600 * 1_000_000;
+/// Device retention for directory memberships (seven days). Signed policy
+/// scope freshness (#38) independently bounds which cached groups can grant access.
+pub const DEFAULT_TTL_MICROS: u64 = 7 * 24 * 3_600 * 1_000_000;
 /// Maximum number of distinct users cached in memory.
 pub const MAX_CACHED_USERS: usize = 4_096;
 /// Maximum number of group identifiers retained per user.
 pub const MAX_GROUPS_PER_USER: usize = 1_024;
+
+/// Directory sync's per-device snapshot. The file is machine-protected and
+/// lives beneath the installer's protected data directory.
+#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
+#[serde(transparent)]
+pub struct DirectorySnapshot(BTreeMap<String, (i64, Vec<String>)>);
+
+impl DirectorySnapshot {
+    const PURPOSE: &[u8] = b"palisade-directory-groups-v1";
+    const MAX_BYTES: u64 = 8 * 1024 * 1024;
+    const FILE: &str = "directory-groups.sealed";
+
+    /// Loads the last successful directory sync.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the machine protection or snapshot integrity fails.
+    pub fn load(dir: &std::path::Path, protector: &dyn super::Protector) -> std::io::Result<Self> {
+        let Some(bytes) = super::store::read_limited(&dir.join(Self::FILE), Self::MAX_BYTES)?
+        else {
+            return Ok(Self::default());
+        };
+        let clear = protector.unprotect(&bytes, Self::PURPOSE)?;
+        let result: Self = serde_json::from_slice(&clear).map_err(std::io::Error::other)?;
+        if result.0.len() > MAX_CACHED_USERS
+            || result
+                .0
+                .values()
+                .any(|(_, groups)| groups.len() > MAX_GROUPS_PER_USER)
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "directory snapshot exceeds membership bounds",
+            ));
+        }
+        Ok(result)
+    }
+
+    /// Commits one complete online result and expires previous users.
+    ///
+    /// # Errors
+    ///
+    /// Oversized lists are refused in full because silently dropping groups
+    /// would change deny decisions.
+    pub fn update(
+        dir: &std::path::Path,
+        protector: &dyn super::Protector,
+        sid: String,
+        entry: palisade_core::platform::DirectoryGroups,
+        now: i64,
+    ) -> std::io::Result<Self> {
+        use std::io::{Error, ErrorKind};
+        if entry.groups.len() > MAX_GROUPS_PER_USER || entry.groups.iter().any(|s| s.len() > 192) {
+            return Err(Error::new(
+                ErrorKind::InvalidData,
+                "directory groups exceed size limits",
+            ));
+        }
+        let _lock = super::store::exclusive(dir, "directory-groups.lock")?;
+        let mut result = Self::load(dir, protector)?;
+        result.0.retain(|_, (at, _)| Self::retained(*at, now));
+        if !Self::retained(entry.fetched_at.0, now) {
+            return Err(Error::new(
+                ErrorKind::InvalidInput,
+                "directory result outside retention",
+            ));
+        }
+        if result.0.len() == MAX_CACHED_USERS
+            && !result.0.contains_key(&sid)
+            && let Some(key) = result
+                .0
+                .iter()
+                .min_by_key(|(_, (at, _))| at)
+                .map(|(key, _)| key.clone())
+        {
+            result.0.remove(&key);
+        }
+        result.0.insert(sid, (entry.fetched_at.0, entry.groups));
+        let clear = serde_json::to_vec(&result).map_err(Error::other)?;
+        let bytes = protector.protect(&clear, Self::PURPOSE)?;
+        if bytes.len() as u64 > Self::MAX_BYTES {
+            return Err(Error::new(
+                ErrorKind::InvalidData,
+                "directory snapshot too large",
+            ));
+        }
+        super::store::write_atomic(dir, &dir.join(Self::FILE), &bytes)?;
+        Ok(result)
+    }
+
+    fn retained(at: i64, now: i64) -> bool {
+        now.checked_sub(at)
+            .and_then(|age| u64::try_from(age).ok())
+            .is_some_and(|age| age <= DEFAULT_TTL_MICROS)
+    }
+
+    /// Looks up a user within the device retention window. Scope evaluation
+    /// also applies the signed policy's shorter freshness limit.
+    #[must_use]
+    pub fn get(&self, sid: &str, now: i64) -> Option<palisade_core::platform::DirectoryGroups> {
+        let (at, groups) = self.0.get(sid)?;
+        Self::retained(*at, now).then(|| palisade_core::platform::DirectoryGroups {
+            fetched_at: palisade_core::platform::UtcTime(*at),
+            groups: groups.clone(),
+        })
+    }
+}
 
 /// How group-scoped conditions behave when directory resolution is offline and
 /// no fresh cached entry exists (#61 `group_resolution_offline`).
@@ -255,6 +363,29 @@ fn normalise_sid(sid: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn directory_results_survive_reopen_and_expire_with_original_time() {
+        use crate::policy_cache::{MemoryProtector, tests::TempDir};
+        use palisade_core::platform::{DirectoryGroups, UtcTime};
+        let dir = TempDir::new("directory-memberships");
+        let machine = MemoryProtector::new().unwrap();
+        let entry = DirectoryGroups {
+            groups: vec!["S-1-5-32-544".to_owned()],
+            fetched_at: UtcTime(20),
+        };
+        DirectorySnapshot::update(dir.path(), &machine, "S-1-5-18".into(), entry.clone(), 22)
+            .unwrap();
+        let reopened = DirectorySnapshot::load(dir.path(), &machine).unwrap();
+        assert_eq!(reopened.get("S-1-5-18", 30), Some(entry));
+        assert!(reopened.get("S-1-5-18", 19).is_none());
+        assert!(
+            reopened
+                .get("S-1-5-18", 21 + i64::try_from(DEFAULT_TTL_MICROS).unwrap())
+                .is_none()
+        );
+        assert!(DirectorySnapshot::load(dir.path(), &MemoryProtector::new().unwrap()).is_err());
+    }
 
     #[test]
     fn fresh_hit_and_online_expiry_miss() {

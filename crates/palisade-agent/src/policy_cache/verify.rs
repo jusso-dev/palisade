@@ -38,6 +38,8 @@ pub struct Examination {
     /// when `examined` is [`Examined::Parsed`]; the cache refuses a range
     /// outside the file.
     pub bundle: Range<usize>,
+    /// The strictly decoded body from this same envelope, when available.
+    pub decoded: Option<Box<palisade_policy::bundle::PolicyBundle>>,
 }
 
 impl Examination {
@@ -45,6 +47,7 @@ impl Examination {
     pub const UNREADABLE: Self = Self {
         examined: Examined::Unreadable,
         bundle: 0..0,
+        decoded: None,
     };
 }
 
@@ -120,7 +123,11 @@ impl EnvelopeVerifier for SignedEnvelopes {
         match verified.examined() {
             Examined::Unreadable => Examination::UNREADABLE,
             examined @ Examined::Parsed { .. } => match payload_range(file) {
-                Some(bundle) => Examination { examined, bundle },
+                Some(bundle) => Examination {
+                    examined,
+                    bundle,
+                    decoded: verified.into_bundle().map(Box::new),
+                },
                 // `verify` decoded the envelope, so this cannot happen;
                 // if it did, nothing loads.
                 None => Examination::UNREADABLE,

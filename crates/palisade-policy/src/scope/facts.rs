@@ -38,6 +38,9 @@ pub struct ScopeFacts {
     /// The device's cloud-directory device groups, cached on the device,
     /// for `cloud_device_group`.
     pub device_cloud_groups: Option<CachedGroups>,
+    /// The device is offline and its signed policy treats the user's cloud
+    /// memberships as absent. This never affects groups present in an OS token.
+    pub offline_user_groups_absent: bool,
 }
 
 impl ScopeFacts {
@@ -55,6 +58,7 @@ impl ScopeFacts {
         client_device_sets: None,
         instances_in_session: None,
         device_cloud_groups: None,
+        offline_user_groups_absent: false,
     };
 }
 
@@ -162,6 +166,25 @@ impl Token {
         groups: impl IntoIterator<Item = (&'a str, &'a str)>,
     ) -> Self {
         self.cloud = Some(CachedGroups::new(cached_at, groups));
+        self
+    }
+
+    /// Adds directory sync results. A bare object ID can match an unqualified
+    /// principal set. It cannot prove a tenant-qualified membership.
+    #[must_use]
+    pub fn with_directory_groups(mut self, cached_at: i64, groups: &[String]) -> Self {
+        let mut cached =
+            CachedGroups::new(cached_at, groups.iter().filter_map(|g| g.split_once('/')));
+        for id in groups.iter().filter(|g| !g.contains('/')) {
+            if let Some(object) = normalize_object_id(id) {
+                cached.groups.push((String::new(), object));
+            } else if normalize_sid(id).is_none() {
+                cached.malformed = true;
+            }
+        }
+        cached.groups.sort();
+        cached.groups.dedup();
+        self.cloud = Some(cached);
         self
     }
 
@@ -349,7 +372,12 @@ impl CachedGroups {
                 .is_ok(),
             None => self.groups.iter().any(|(_, o)| o == object),
         };
-        if !found && self.malformed {
+        let unattributed = tenant.is_some()
+            && self
+                .groups
+                .binary_search_by(|(gt, go)| (gt.as_str(), go.as_str()).cmp(&("", object)))
+                .is_ok();
+        if !found && (self.malformed || unattributed) {
             None
         } else {
             Some(found)
