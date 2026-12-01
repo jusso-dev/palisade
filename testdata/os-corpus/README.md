@@ -32,3 +32,25 @@ The generator compares byte-derived values for digests that recur across
 images. Signing trust and the selected catalog are evaluated against the
 current machine. `--update` replaces the two fixtures for this architecture
 after a passing run.
+
+## Signed package and installer observations
+
+The [x64](https://github.com/jusso-dev/palisade/actions/runs/46645682585/job/142698483912)
+and [ARM64](https://github.com/jusso-dev/palisade/actions/runs/46645682585/job/142698483634)
+jobs each compared 552 paths. Both verified the pinned framework's package signature
+and matched its family name. Both per-file fixtures record the exact family name,
+signer thumbprint and TBS hash. All six installer properties agreed on all 20 MSIs
+per architecture.
+
+The jobs also checked overall file trust. Both reported the framework as Windows
+`Valid` and fileid `untrusted`. Its signing certificates repeat their EKUs in a
+critical certificate application policies extension (MS-WCCE 2.2.2.7.7.3).
+With that encoding handled, a local replay of both APPX files verifies the signer
+chain to the OS vendor's 2011 root and the RFC 3161 timestamp to its 2010 root.
+Providing only the signer root leaves the signing time untrusted.
+
+Three cached MSI files also had Windows `Valid` and fileid `untrusted`. The
+x64 files were `123a6.msi` and `201093.msi`, and the ARM64 file was `1400a.msi`.
+Each publisher download matched its fixture SHA-256 and had a valid embedded
+signature with SHA-1 content and signer digests. Fileid records those signatures
+and requires SHA-2 for a trusted signer used in policy decisions.
