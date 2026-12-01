@@ -2951,15 +2951,10 @@ async fn pg_enrol_store_enforces_rls_cert_rotation_and_nonces() {
         .await
         .unwrap();
     store.touch(tenant(a), child_id, ts(26)).await.unwrap();
-    assert_eq!(
-        store
-            .device(tenant(a), child_id)
-            .await
-            .unwrap()
-            .unwrap()
-            .template_id,
-        Some(dev_id)
-    );
+    store.touch(tenant(a), child_id, ts(25)).await.unwrap();
+    let seen = store.device(tenant(a), child_id).await.unwrap().unwrap();
+    assert_eq!(seen.last_seen, Some(ts(26)));
+    assert_eq!(seen.template_id, Some(dev_id));
     assert_eq!(
         store
             .device(tenant(a), dev_id)
