@@ -50,17 +50,19 @@ pub enum Builtin {
 
 /// Who enforces Palisade's decisions on this device (ADR 0002's
 /// `enforcement_strategy`), which decides the emergency policy's mode.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Deserialize)]
 pub enum Enforcement {
     /// `layered` or `driver_only`: the Palisade driver enforces, so the
     /// emergency policy runs in enforce mode. The default, because it is
     /// the stricter reading.
     #[default]
+    #[serde(rename = "layered", alias = "driver_only")]
     Palisade,
     /// `native_only`: there is no Palisade pre-execution enforcer. The
     /// emergency policy runs in audit mode, so events show what it would
     /// block, and the device reports `PolicyEmergencyUnenforced`. The
     /// installed native policy keeps enforcing (ADR 0018).
+    #[serde(rename = "native_only")]
     NativeOnly,
 }
 
@@ -84,6 +86,88 @@ pub struct AgentFacts {
     pub self_pins: Vec<SelfPin>,
     /// Who enforces.
     pub enforcement: Enforcement,
+}
+
+impl AgentFacts {
+    /// Baseline for the installed agent. Rules additionally require a trusted
+    /// signer at evaluation time and the protected-directory checks of #39.
+    pub fn installed(enforcement: Enforcement) -> Self {
+        #[cfg(windows)]
+        {
+            Self {
+                baseline: Some(SystemBaseline {
+                    // Operating-system signer used in Microsoft's AppLocker CSP.
+                    // The broader Microsoft application publisher is excluded.
+                    publishers: vec!["Microsoft Windows".to_owned()],
+                    writable_dirs: Vec::new(),
+                }),
+                self_pins: std::env::current_exe()
+                    .ok()
+                    .map_or_else(Vec::new, |exe| installed_pins(&exe)),
+                enforcement,
+            }
+        }
+        #[cfg(not(windows))]
+        Self {
+            enforcement,
+            ..Default::default()
+        }
+    }
+}
+
+#[cfg(windows)]
+fn installed_pins(exe: &std::path::Path) -> Vec<SelfPin> {
+    use palisade_fileid::authenticode::{AttributeKind, CertSummary, VerifyOptions, verify_pe};
+    use std::io::Read;
+    // The running service image anchors the identity of its installed peers.
+    // Enrolment runs on a blocking thread. No file from the policy bundle or
+    // the current working directory can contribute a pin.
+    fn image(path: &std::path::Path) -> Option<(SelfPin, String)> {
+        const MAX_IMAGE: u64 = 128 << 20;
+        let file = std::fs::File::open(path).ok()?;
+        let metadata = file.metadata().ok()?;
+        if !metadata.is_file() || metadata.len() > MAX_IMAGE {
+            return None;
+        }
+        let mut bytes = Vec::new();
+        file.take(MAX_IMAGE + 1).read_to_end(&mut bytes).ok()?;
+        if bytes.len() as u64 > MAX_IMAGE {
+            return None;
+        }
+        let report = verify_pe(&bytes, &VerifyOptions::default()).ok()?;
+        let signature = report.primary_signature()?;
+        let der = signature
+            .certs_in_blob
+            .get(signature.signer.as_ref()?.signer_cert)?;
+        let cert = CertSummary::from_der(der).ok()?;
+        let mut names = cert.subject.values(AttributeKind::CommonName);
+        let name = names.next()?;
+        if name.lossy || names.next().is_some() {
+            return None;
+        }
+        let publisher = name.value.clone();
+        Some((
+            SelfPin {
+                publisher,
+                sha256: palisade_proto::policy_bundle::content_hash(&bytes).to_string(),
+            },
+            cert.spki_sha256.clone(),
+        ))
+    }
+    let Some((own, key)) = image(exe) else {
+        return Vec::new();
+    };
+    let mut pins = vec![own];
+    if let Some(dir) = exe.parent() {
+        for name in ["palisade-watchdog.exe", "palisade-tray.exe", "pal.exe"] {
+            if let Some((pin, signer)) = image(&dir.join(name))
+                && signer == key
+            {
+                pins.push(pin);
+            }
+        }
+    }
+    pins
 }
 
 /// The policy IDs of the built-in policies: fixed UUIDv7s, so events name

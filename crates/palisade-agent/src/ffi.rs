@@ -810,6 +810,41 @@ pub(crate) fn watch_directory(
     Ok(())
 }
 
+#[cfg(test)]
+#[test]
+fn policy_watcher_signals_a_real_directory_write() {
+    use std::{
+        sync::{
+            atomic::{AtomicBool, Ordering},
+            mpsc,
+        },
+        time::Duration,
+    };
+    let dir = std::env::temp_dir().join(format!("palisade-policy-watch-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let stop = AtomicBool::new(false);
+    let (send, changes) = mpsc::channel();
+    std::thread::scope(|scope| {
+        let watcher = scope.spawn(|| {
+            watch_directory(&dir, |changed| {
+                if changed {
+                    let _ = send.send(());
+                }
+                !stop.load(Ordering::Acquire)
+            })
+        });
+        let ready = changes.recv_timeout(Duration::from_secs(10));
+        let write = std::fs::write(dir.join("active"), b"fixture");
+        let notified = changes.recv_timeout(Duration::from_secs(10));
+        stop.store(true, Ordering::Release);
+        watcher.join().unwrap().unwrap();
+        ready.unwrap();
+        write.unwrap();
+        notified.unwrap();
+    });
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// Renames `from` over `to`, replacing it, and returns only once the rename
 /// is on disk (`MOVEFILE_WRITE_THROUGH`), for the policy cache's atomic
 /// activation (#61, ADR 0007 step 4).

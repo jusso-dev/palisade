@@ -22,7 +22,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use palisade_policy::bundle::format::DEFAULT_MAX_BYTES;
 use palisade_proto::policy_bundle::{
@@ -108,7 +108,8 @@ fn exclusive(dir: &Path, name: &str) -> io::Result<File> {
 #[derive(Debug, Clone)]
 pub struct PolicyStore {
     dir: PathBuf,
-    sealer: Option<Arc<Sealer>>,
+    sealer: OnceLock<Arc<Sealer>>,
+    enrolled_protector: Option<Arc<dyn Protector>>,
 }
 
 impl PolicyStore {
@@ -120,7 +121,11 @@ impl PolicyStore {
     pub fn open(dir: impl Into<PathBuf>) -> io::Result<Self> {
         let dir = dir.into();
         fs::create_dir_all(&dir)?;
-        Ok(Self { dir, sealer: None })
+        Ok(Self {
+            dir,
+            sealer: OnceLock::new(),
+            enrolled_protector: None,
+        })
     }
 
     /// Opens an enrolled cache at the configured protection level. Once sealed,
@@ -135,15 +140,17 @@ impl PolicyStore {
         require_encryption: bool,
         protector: Box<dyn Protector>,
     ) -> io::Result<Self> {
-        let store = Self::open(dir)?;
-        let _upgrade = exclusive(dir, "upgrade.lock")?;
+        let mut store = Self::open(dir)?;
+        let protector = Arc::from(protector);
+        store.enrolled_protector = Some(Arc::clone(&protector));
+        let _upgrade = store.transaction()?;
         if !require_encryption
             && !dir.join("keyring").try_exists()?
             && !dir.join("sealed-v1").try_exists()?
         {
             return Ok(store);
         }
-        let sealer = Arc::new(Sealer::open(dir, protector)?);
+        let sealer = Arc::new(Sealer::open_shared(dir.to_owned(), protector)?);
         let store = store.sealed(sealer);
         let migrated = dir.join("sealed-v1");
         if !migrated.try_exists()? {
@@ -156,10 +163,16 @@ impl PolicyStore {
                     Err(e) if e.kind() == io::ErrorKind::InvalidData => continue,
                     other => other?,
                 };
-                if let Some(bytes) = bytes
-                    && !looks_encrypted(&bytes)
-                {
-                    store.write(file, &bytes)?;
+                if let Some(bytes) = bytes {
+                    if at_rest::looks_sealed(&bytes) {
+                        // Previous versions could seal the entire envelope.
+                        // Preserve unreadable generations for normal fallback.
+                        if let Ok(Some(envelope)) = store.read(file) {
+                            store.write(file, &envelope)?;
+                        }
+                    } else if !looks_encrypted(&bytes) {
+                        store.write(file, &bytes)?;
+                    }
                 }
             }
             write_atomic(dir, &migrated, b"1")?;
@@ -173,8 +186,27 @@ impl PolicyStore {
     /// unreadable, never as trusted.
     #[must_use]
     pub fn sealed(mut self, sealer: Arc<Sealer>) -> Self {
-        self.sealer = Some(sealer);
+        self.sealer = OnceLock::from(sealer);
         self
+    }
+
+    // An administrative process may have enabled encryption after this service
+    // opened a plaintext cache. Never write plaintext back across that boundary.
+    fn current_sealer(&self) -> io::Result<Option<&Sealer>> {
+        if self.sealer.get().is_none()
+            && let Some(protector) = &self.enrolled_protector
+            && (self.dir.join("keyring").try_exists()?
+                || self.dir.join("sealed-v1").try_exists()?)
+        {
+            let sealer = Sealer::open_shared(self.dir.clone(), Arc::clone(protector))?;
+            let _ = self.sealer.set(Arc::new(sealer));
+        }
+        Ok(self.sealer.get().map(AsRef::as_ref))
+    }
+
+    /// Serialises service and administrative cache operations across processes.
+    pub(super) fn transaction(&self) -> io::Result<File> {
+        exclusive(&self.dir, "transaction.lock")
     }
 
     /// The directory.
@@ -203,7 +235,7 @@ impl PolicyStore {
         let Some(bytes) = read_limited(&self.path(file), limit)? else {
             return Ok(None);
         };
-        match &self.sealer {
+        match self.current_sealer()? {
             None => Ok(Some(bytes)),
             Some(sealer) => open_envelope(sealer, &bytes).map(Some),
         }
@@ -215,7 +247,7 @@ impl PolicyStore {
     ///
     /// The I/O error. The old file, if any, is then unchanged.
     pub fn write(&self, file: CacheFile, bytes: &[u8]) -> io::Result<()> {
-        match &self.sealer {
+        match self.current_sealer()? {
             None => write_atomic(&self.dir, &self.path(file), bytes),
             Some(sealer) => {
                 write_atomic(&self.dir, &self.path(file), &seal_envelope(sealer, bytes)?)
@@ -262,7 +294,7 @@ impl PolicyStore {
 pub struct Sealer {
     path: PathBuf,
     dir: PathBuf,
-    protector: Box<dyn Protector>,
+    protector: Arc<dyn Protector>,
     ring: Mutex<KeyRing>,
 }
 
@@ -274,7 +306,10 @@ impl Sealer {
     /// The I/O error if a new keyring cannot be written, or the secure
     /// random source fails.
     pub fn open(dir: impl Into<PathBuf>, protector: Box<dyn Protector>) -> io::Result<Self> {
-        let dir = dir.into();
+        Self::open_shared(dir.into(), Arc::from(protector))
+    }
+
+    fn open_shared(dir: PathBuf, protector: Arc<dyn Protector>) -> io::Result<Self> {
         fs::create_dir_all(&dir)?;
         let path = dir.join("keyring");
         let _lock = exclusive(&dir, "keyring.lock")?;
@@ -567,14 +602,33 @@ impl ProtectedRecordStore {
     ///
     /// Returns an error if the record directory cannot be prepared.
     pub fn for_enrolment(dir: &Path, protector: Box<dyn Protector>) -> io::Result<Self> {
+        let first = FileSlot::new(dir.join("record.1"))?;
+        let second = FileSlot::new(dir.join("record.2"))?;
+        #[cfg(windows)]
+        let mirror = {
+            let mirror = RegistrySlot::new(crate::bootstrap::SETTINGS_KEY, "PolicyRecord");
+            let _lock = exclusive(dir, "registry-migration.lock")?;
+            let migrated = dir.join("registry-v1");
+            if !migrated.try_exists()? {
+                // The old writer protected a record once and copied the exact
+                // blob to both slots. Seed only an absent new mirror with that
+                // agreement. Startup still authenticates its MAC and target.
+                if matches!(mirror.read(), Ok(None))
+                    && let (Ok(Some(one)), Ok(Some(two))) = (first.read(), second.read())
+                    && one == two
+                    && protector.unprotect(&one, RECORD_PURPOSE).is_ok()
+                {
+                    mirror.write(&one)?;
+                }
+                write_atomic(dir, &migrated, b"1")?;
+            }
+            mirror
+        };
         let slots: Vec<Box<dyn RecordSlot>> = vec![
-            Box::new(FileSlot::new(dir.join("record.1"))?),
-            Box::new(FileSlot::new(dir.join("record.2"))?),
+            Box::new(first),
+            Box::new(second),
             #[cfg(windows)]
-            Box::new(RegistrySlot::new(
-                crate::bootstrap::SETTINGS_KEY,
-                "PolicyRecord",
-            )),
+            Box::new(mirror),
         ];
         Ok(Self::new(slots, protector))
     }

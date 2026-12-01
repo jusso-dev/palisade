@@ -600,7 +600,7 @@ pub fn open_configured_policy_cache(
 
     use arc_swap::ArcSwap;
     use palisade_policy::engine::EngineConfig;
-    use palisade_proto::policy_bundle::{EffectiveMode, Scope, Target, stale::StaleAfter};
+    use palisade_proto::policy_bundle::{Scope, Target, stale::StaleAfter};
 
     use crate::comms::identity::IdentityStore;
     use crate::policy_cache::{
@@ -654,9 +654,9 @@ pub fn open_configured_policy_cache(
         records,
         key,
         verifier: Box::new(SignedEnvelopes::new(trust)),
-        facts: AgentFacts::default(),
+        facts: AgentFacts::installed(config.policy.enforcement_strategy),
         events,
-        mode: EffectiveMode::ENFORCE,
+        mode: config.policy.effective_mode(),
         stale_after: StaleAfter::DEFAULT,
         engine: EngineConfig::default(),
     });

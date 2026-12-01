@@ -364,7 +364,6 @@ fn enrolled_cache_migrates_both_generations_and_authenticates_the_detached_signa
     legacy.activate(&first, ts(T0)).unwrap();
     legacy.activate(&second, ts(T0)).unwrap();
     assert_eq!(std::fs::read(dir.join("active")).unwrap(), second);
-    drop(legacy);
     let cache = make_cache(true);
     assert!(
         matches!(cache.load_startup(ts(T0)).load, Load::Active { bundle, .. } if bundle.version == 2)
@@ -380,6 +379,13 @@ fn enrolled_cache_migrates_both_generations_and_authenticates_the_detached_signa
                 .any(|w| w == &envelope[range.clone()])
         );
     }
+    assert_eq!(legacy.reverify(ts(T0)), Reverified::Intact);
+    assert!(
+        std::fs::read(dir.join("active"))
+            .unwrap()
+            .starts_with(b"PLCE")
+    );
+    drop(legacy);
     // A valid unwrap cannot authenticate a changed publisher signature.
     let mut raw = std::fs::read(dir.join("active")).unwrap();
     let tail_len = usize::from(u16::from_be_bytes([raw[5], raw[6]]));
@@ -393,6 +399,67 @@ fn enrolled_cache_migrates_both_generations_and_authenticates_the_detached_signa
     // A later level change must not reopen newly injected plaintext.
     std::fs::write(dir.join("previous"), &first).unwrap();
     assert_eq!(make_cache(false).load_startup(ts(T0)).load, Load::Emergency);
+}
+
+#[test]
+fn live_reverification_observes_an_administrative_import() {
+    let dir = TempDir::new("import-shared-store");
+    let (service, _) = started(dir.path());
+    service.activate(&signed(1), ts(T0)).unwrap();
+    let (admin, _) = started(dir.path());
+    admin.activate(&signed(3), ts(T0)).unwrap();
+    assert!(matches!(service.reverify(ts(T0)), Reverified::Reloaded(_)));
+    assert_eq!(version(&service), 3);
+    admin.activate(&signed(5), ts(T0)).unwrap();
+    assert!(matches!(
+        service.activate(&signed(4), ts(T0)),
+        Err(ActivateError::Rejected(Rejection::Rollback))
+    ));
+    assert_eq!(version(&service), 5);
+}
+
+#[test]
+fn protected_storage_failure_remains_emergency_until_a_successful_attach() {
+    let dir = TempDir::new("failed-attach");
+    let c = PolicyCache::unenrolled(EngineConfig::default(), Arc::new(BoundedSink::default()));
+    assert_eq!(c.load_startup(ts(T0)).load, Load::FirstInstall);
+    c.storage_failed(Enforcement::NativeOnly);
+    assert_eq!(c.load_startup(ts(T0)).load, Load::Emergency);
+    assert_eq!(c.status(ts(T0)).enforcement, Enforcement::NativeOnly);
+    let mut setup = setup(dir.path(), files(dir.path()), EffectiveMode::ENFORCE);
+    setup.facts = emergency_facts(Enforcement::NativeOnly);
+    assert_eq!(c.attach(setup, ts(T0)).load, Load::FirstInstall);
+    c.activate(&signed(1), ts(T0)).unwrap();
+    c.storage_failed(Enforcement::Palisade);
+    assert_eq!(version(&c), 1);
+    assert_eq!(c.status(ts(T0)).enforcement, Enforcement::NativeOnly);
+}
+
+#[test]
+fn warn_notifies_for_an_unsigned_version_and_clears_on_a_signed_activation() {
+    use std::sync::atomic::AtomicU64;
+    static NOTICE: AtomicU64 = AtomicU64::new(0);
+    let dir = TempDir::new("signature-notice");
+    let mode = EffectiveMode::resolve(
+        SignatureMode::Warn,
+        ModeGate {
+            dev_build: true,
+            group_opt_in: false,
+        },
+    );
+    let cache = cache_with(dir.path(), files(dir.path()), mode).with_signature_notice(|version| {
+        NOTICE.store(version.unwrap_or(0), Ordering::SeqCst);
+    });
+    cache.load_startup(ts(T0));
+    cache
+        .activate(
+            &sign_with(&bundle(1).to_bytes().unwrap(), keys().unlisted),
+            ts(T0),
+        )
+        .unwrap();
+    assert_eq!(NOTICE.load(Ordering::SeqCst), 1);
+    cache.activate(&signed(2), ts(T0)).unwrap();
+    assert_eq!(NOTICE.load(Ordering::SeqCst), 0);
 }
 
 #[test]
