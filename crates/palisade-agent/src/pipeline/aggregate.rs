@@ -185,11 +185,11 @@ pub struct AggregateStats {
     pub table_full: u64,
 }
 
-/// The tuple an occurrence is grouped by. A 64-bit hash of the fields;
-/// a collision folds two tuples together, which only merges counts (and is
-/// vanishingly rare), never loses one.
+/// Compare ownership exactly; only the grouping fields within one owner
+/// use the compact 64-bit digest.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct Key {
+    owner: super::core::EventOwner,
     summary: bool,
     hash: u64,
 }
@@ -245,6 +245,7 @@ fn key_of(event: &Event, summary: bool) -> Key {
         bare.to_canonical_json().unwrap_or_default().hash(&mut h);
     }
     Key {
+        owner: super::core::EventOwner::of(event),
         summary,
         hash: h.finish(),
     }

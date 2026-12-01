@@ -347,6 +347,7 @@ pub struct Client {
     budget: Arc<UploadBudget>,
     routes: Arc<Mutex<Routes>>,
     pub(super) origin: Option<palisade_proto::comms::ImageOrigin>,
+    pub(super) event_owner: Option<crate::pipeline::core::EventOwner>,
 }
 
 impl fmt::Debug for Client {
@@ -368,6 +369,7 @@ impl Client {
             tls,
             proxy,
             origin: None,
+            event_owner: None,
             no_proxy: Vec::new(),
             #[cfg(windows)]
             system_proxy: Arc::default(),
@@ -379,6 +381,12 @@ impl Client {
             budget: Arc::default(),
             routes: Arc::default(),
         }
+    }
+
+    /// Bind the event uploader to the identity used to construct this mTLS client.
+    pub(crate) fn with_event_owner(mut self, owner: crate::pipeline::core::EventOwner) -> Self {
+        self.event_owner = Some(owner);
+        self
     }
 
     pub(super) fn with_bypass(mut self, hosts: Vec<String>) -> Self {

@@ -3,12 +3,9 @@
 //! highest sequence number the server handled
 //! (`palisade_proto::comms::ingest`).
 //!
-//! [`EventUploader`] is the transport half of the event pipeline's
-//! `Uploader` (#63, `pipeline::upload`, still in review when this landed).
-//! Its [`Delivered`] answer maps one to one onto the pipeline's `Ack`:
-//! `UpTo(seq)`, `Nothing`, and `Throttle { retry_after }`, so the pipeline
-//! wires it in with a `block_on` and a `match`. Until then the fake agent
-//! (`--simulate`) uses it directly.
+//! [`LiveEventUploader`] binds the event pipeline to the current authenticated
+//! client. Its delivery cursor advances over accepted records and terminal
+//! rejections. The simulator can send its own batches with [`EventUploader`].
 
 #![forbid(unsafe_code)]
 
@@ -18,6 +15,7 @@ use std::time::Duration;
 use palisade_proto::comms::ingest::{self, EventAck};
 
 use super::transport::{Client, TransportError};
+use crate::pipeline::core::EventOwner;
 use crate::pipeline::upload::{Ack, Batch, UploadError as PipelineUploadError, Uploader};
 
 /// The server's answer to one batch, in the pipeline's terms.
@@ -124,6 +122,14 @@ impl LiveEventUploader {
 }
 
 impl Uploader for LiveEventUploader {
+    fn event_owner(&self) -> Option<EventOwner> {
+        self.inner
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .and_then(|(uploader, _)| uploader.client.event_owner)
+    }
+
     fn normal_interval(&self) -> Duration {
         self.inner
             .read()
@@ -163,27 +169,33 @@ impl LiveEventUploader {
         let Some((uploader, handle)) = target else {
             return Err(PipelineUploadError::Offline);
         };
-        let payloads: Vec<&[u8]> = batch.events.iter().map(|r| r.payload.as_slice()).collect();
-        let reply = handle.block_on(async {
+        handle.block_on(async {
             tokio::select! {
                 biased;
-                () = stop => None,
-                reply = uploader.send(&payloads) => Some(reply),
+                // A cancelled request leaves its records available for replay.
+                () = stop => Err(PipelineUploadError::Offline),
+                reply = uploader.send_owned(batch) => reply,
             }
-        });
-        let Some(reply) = reply else {
-            // The server may already have stored this idempotent batch. Only
-            // an actual acknowledgement may advance the local spool cursor.
-            return Err(PipelineUploadError::Offline);
-        };
-        match reply {
-            Ok(Delivered::UpTo { seq, .. }) => Ok(Ack::UpTo(seq)),
-            Ok(Delivered::Nothing) => Ok(Ack::Nothing),
-            Ok(Delivered::Throttle { retry_after }) => Ok(Ack::Throttle { retry_after }),
-            Err(UploadError::Transport(e)) => Err(PipelineUploadError::Transport(e.to_string())),
-            Err(e) => Err(PipelineUploadError::Transport(e.to_string())),
-        }
+        })
     }
+}
+
+/// Read only the owner fields. Upload uses the original canonical bytes and chain.
+fn recorded_owner(bytes: &[u8]) -> Option<EventOwner> {
+    #[derive(serde::Deserialize)]
+    struct Envelope {
+        tenant_id: palisade_proto::events::TenantId,
+        host: Host,
+    }
+    #[derive(serde::Deserialize)]
+    struct Host {
+        id: palisade_proto::events::HostId,
+    }
+    let envelope: Envelope = serde_json::from_slice(bytes).ok()?;
+    Some(EventOwner {
+        tenant: envelope.tenant_id,
+        device: envelope.host.id,
+    })
 }
 
 /// Sends event batches over an mTLS [`Client`] to the check-in endpoint.
@@ -197,6 +209,91 @@ impl EventUploader {
     #[must_use]
     pub fn new(client: Client) -> Self {
         Self { client }
+    }
+
+    /// Handles one contiguous prefix at a time. Only records already naming
+    /// the attached identity can cross its connection. Retire a rejected
+    /// prefix locally so a different owner's later records cannot starve.
+    async fn send_owned(&self, batch: &Batch) -> Result<Ack, PipelineUploadError> {
+        let owner = self
+            .client
+            .event_owner
+            .ok_or(PipelineUploadError::Offline)?;
+        let mut payloads = Vec::new();
+        let mut unbound = 0_u64;
+        let mut foreign = 0_u64;
+        let mut invalid = 0_u64;
+        let mut through = None;
+        for record in &batch.events {
+            let recorded = recorded_owner(&record.payload);
+            if recorded == Some(owner) {
+                if through.is_some() {
+                    break;
+                }
+                payloads.push(record.payload.as_slice());
+            } else {
+                if !payloads.is_empty() {
+                    break;
+                }
+                match recorded {
+                    Some(EventOwner::UNENROLLED) => unbound += 1,
+                    Some(_) => foreign += 1,
+                    None => invalid += 1,
+                }
+                through = Some(record.seq);
+            }
+        }
+        if let Some(seq) = through {
+            tracing::warn!(
+                seq,
+                unbound,
+                foreign,
+                invalid,
+                "spooled records rejected before upload"
+            );
+            return Ok(Ack::WithRejections {
+                seq,
+                rejected: unbound + foreign + invalid,
+            });
+        }
+        if payloads.is_empty() {
+            return Ok(Ack::Nothing);
+        }
+        match self
+            .send(&payloads)
+            .await
+            .map_err(|e| PipelineUploadError::Transport(e.to_string()))?
+        {
+            Delivered::UpTo { seq, ack } => {
+                let sent = &batch.events[..payloads.len()];
+                let handled = sent.binary_search_by_key(&seq, |r| r.seq).map_err(|_| {
+                    PipelineUploadError::Transport(UploadError::BadReply.to_string())
+                })? + 1;
+                let accepted = u64::from(ack.stored) + u64::from(ack.duplicates);
+                let rejected = ack.rejected.len() as u64;
+                let mut rejected_seqs = std::collections::HashSet::new();
+                if accepted + rejected != handled as u64
+                    || ack.rejected.iter().any(|r| {
+                        !rejected_seqs.insert(r.seq)
+                            || sent[..handled]
+                                .binary_search_by_key(&r.seq, |e| e.seq)
+                                .is_err()
+                    })
+                {
+                    return Err(PipelineUploadError::Transport(
+                        UploadError::BadReply.to_string(),
+                    ));
+                }
+                if rejected == 0 {
+                    Ok(Ack::UpTo(seq))
+                } else {
+                    tracing::warn!(seq, rejected, "server rejected spooled records");
+                    Ok(Ack::WithRejections { seq, rejected })
+                }
+            }
+            Delivered::Nothing => Ok(Ack::Nothing),
+            Delivered::Throttle { retry_after } => Ok(Ack::Throttle { retry_after }),
+        }
     }
 
     /// Sends `events`, each already in canonical JSON, in ascending

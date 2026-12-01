@@ -288,10 +288,15 @@ pub fn context(
         .os_version()
         .ok()
         .and_then(|os| Text::new(os.to_string()).ok());
+    let client = Client::new(endpoint, tls, config.proxy.clone())
+        .with_bypass(config.no_proxy.clone())
+        .with_image_origin(origin)
+        .with_event_owner(crate::pipeline::core::EventOwner {
+            tenant: identity.tenant,
+            device: identity.device,
+        });
     Ok(CheckInContext {
-        client: Client::new(endpoint, tls, config.proxy.clone())
-            .with_bypass(config.no_proxy.clone())
-            .with_image_origin(origin),
+        client,
         anchor,
         trust,
         cache,

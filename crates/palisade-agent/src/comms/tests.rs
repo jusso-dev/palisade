@@ -443,14 +443,39 @@ impl Server {
                 if let Some((status, reply)) = s.event_replies.pop_front() {
                     return (status, "application/json", reply.into_bytes());
                 }
-                let items = palisade_proto::comms::ingest::read_batch(body).unwrap();
-                let ack = palisade_proto::comms::ingest::EventAck {
-                    acked_seq: items
-                        .last()
-                        .and_then(palisade_proto::comms::ingest::Item::seq),
-                    stored: u32::try_from(items.len()).unwrap(),
+                use palisade_proto::comms::ingest::{
+                    EventAck, Item, RejectReason, Rejected, read_batch,
+                };
+                let leaf =
+                    palisade_fileid::authenticode::CertSummary::from_der(cert.unwrap()).unwrap();
+                let device = HostId(uuid(leaf.subject.common_name().unwrap()));
+                let mut stored = 0;
+                let mut rejected = Vec::new();
+                let mut acked_seq = None;
+                for item in read_batch(body).unwrap() {
+                    let Some(seq) = item.seq() else { break };
+                    acked_seq = Some(seq);
+                    match item {
+                        Item::Event(e)
+                            if e.tenant_id == TenantId(uuid(TENANT)) && e.host.id == device =>
+                        {
+                            stored += 1
+                        }
+                        Item::Event(_) => rejected.push(Rejected {
+                            seq,
+                            reason: RejectReason::WrongDevice,
+                        }),
+                        Item::Invalid { .. } | Item::Unreadable => rejected.push(Rejected {
+                            seq,
+                            reason: RejectReason::Invalid,
+                        }),
+                    }
+                }
+                let ack = EventAck {
+                    acked_seq,
+                    stored,
                     duplicates: 0,
-                    rejected: BoundedVec::default(),
+                    rejected: BoundedVec::new(rejected).unwrap(),
                 };
                 (200, "application/json", serde_json::to_vec(&ack).unwrap())
             }
@@ -1343,12 +1368,25 @@ async fn the_subsystem_enrols_checks_in_and_stops_cleanly() {
     let protector: subsystem::ProtectorFactory = Box::new(|| {
         MemoryProtector::new().map(|p| Box::new(p) as Box<dyn crate::policy_cache::Protector>)
     });
-    let sub = Arc::new(CommsSubsystem::new(
-        config,
-        protector,
-        Arc::new(crate::platform::SystemClock),
-        "ws-01".to_owned(),
+    let live = events::LiveEventUploader::new();
+    let pipeline = Arc::new(crate::pipeline::subsystem::EventPipeline::new(
+        crate::platform::SystemClock,
+        None,
+        Arc::new(live.clone()),
     ));
+    let intake = pipeline.intake();
+    assert!(intake.offer(audit_event()));
+    let (pipeline_ctx, stop_pipeline) = crate::subsystem::test_context("event-pipeline");
+    let worker = tokio::spawn(Arc::clone(&pipeline).run(pipeline_ctx));
+    let sub = Arc::new(
+        CommsSubsystem::new(
+            config,
+            protector,
+            Arc::new(crate::platform::SystemClock),
+            "ws-01".to_owned(),
+        )
+        .with_event_uploader(live),
+    );
     assert!(matches!(sub.health(), Health::Degraded(_)));
     let (ctx, stop) = crate::subsystem::test_context("comms");
     let task = tokio::spawn(Arc::clone(&sub).run(ctx));
@@ -1359,7 +1397,33 @@ async fn the_subsystem_enrols_checks_in_and_stops_cleanly() {
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
     assert_eq!(sub.health(), Health::Healthy);
-    assert_eq!(env.server.state.lock().unwrap().enrolments, 1);
+    assert!(intake.offer(audit_event()));
+    tokio::time::timeout(std::time::Duration::from_secs(15), async {
+        loop {
+            if !env.server.state.lock().unwrap().batches.is_empty()
+                && matches!(pipeline.health(), Health::Degraded(reason) if reason.contains("events rejected during delivery (total 1)"))
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    }).await.unwrap();
+    {
+        use palisade_proto::comms::ingest::{Item, read_batch};
+        let state = env.server.state.lock().unwrap();
+        assert_eq!(state.enrolments, 1);
+        assert_eq!(state.batches.len(), 1);
+        let items = read_batch(&state.batches[0]).unwrap();
+        let [Item::Event(event)] = items.as_slice() else {
+            panic!("expected one enrolled audit event");
+        };
+        assert_eq!(event.seq, 1);
+        assert_eq!(event.tenant_id, TenantId(uuid(TENANT)));
+        assert!(state.devices.contains_key(&event.host.id));
+        assert!(event.prev_hash.is_some());
+    }
+    stop_pipeline();
+    worker.await.unwrap().unwrap();
     stop();
     task.await.unwrap().unwrap();
 }
@@ -1421,8 +1485,14 @@ async fn events_are_uploaded_over_mtls_and_resent_until_acknowledged() {
     .unwrap();
     let ctx = context(&identity, store, &config, None, None, now()).unwrap();
     let uploader = EventUploader::new(ctx.client.clone());
+    let mut chain = crate::pipeline::chain::Chainer::default();
     let events: Vec<(u64, Vec<u8>)> = (0..5)
-        .map(|seq| (seq, format!("{{\"seq\":{seq}}}").into_bytes()))
+        .map(|seq| {
+            let mut e = audit_event();
+            e.tenant_id = identity.tenant;
+            e.host.id = identity.device;
+            (seq, chain.stamp(e).unwrap().canonical)
+        })
         .collect();
 
     // One call: the stand-in acknowledges the whole batch.
@@ -1444,8 +1514,9 @@ async fn events_are_uploaded_over_mtls_and_resent_until_acknowledged() {
     assert_eq!(report.batches, 3);
     assert_eq!(report.stored, 2 + 3);
     let batches = env.server.state.lock().unwrap().batches.clone();
-    let last = String::from_utf8(batches.last().unwrap().clone()).unwrap();
-    assert_eq!(last, r#"{"events":[{"seq":2},{"seq":3},{"seq":4}]}"#);
+    let last =
+        palisade_proto::comms::ingest::write_batch(events[2..].iter().map(|(_, e)| e.as_slice()));
+    assert_eq!(batches.last().unwrap(), &last);
 
     // A server that acknowledges nothing is given up on.
     env.server
@@ -1475,6 +1546,153 @@ async fn events_are_uploaded_over_mtls_and_resent_until_acknowledged() {
         Err(UploadError::Refused(403))
     ));
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn audit_event() -> palisade_proto::events::Event {
+    use palisade_proto::events::{EventType, Outcome};
+    crate::pipeline::core::new_event(
+        EventType::AgentTamper,
+        Outcome::Info,
+        "observe",
+        "Audit observation.",
+        now(),
+    )
+    .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn enrolled_intake_preserves_original_records_and_does_not_starve_current_device() {
+    use crate::pipeline::{
+        chain,
+        core::{EventOwner, Pipeline},
+        intake,
+        segment::Class,
+        spool::{SegmentSpool, SpoolLimits},
+        storage::MemoryStorage,
+        upload::{Ack, Batch, Delivery, UploadError as PipelineUploadError, Uploader},
+    };
+    use palisade_proto::comms::ingest;
+    let env = start("ABCDEFGHJKMN").await;
+    let temp = data_dir("event-ownership");
+    let live = Arc::new(events::LiveEventUploader::new());
+    let (intake, outlet) = intake::channel(20, 20);
+    let intake = intake.with_uploader(live.clone());
+    assert!(intake.offer(audit_event()));
+    let mut devices = Vec::new();
+    for label in ["first", "second"] {
+        let config = CommsConfig {
+            data_dir: temp.join(label),
+            enrol: Some(enrol_config(&env, "ABCDEFGHJKMN", env.server.pki.pin())),
+            proxy: None,
+            no_proxy: Vec::new(),
+        };
+        let (identity, store) = load_or_enrol(
+            &config,
+            Box::new(MemoryProtector::new().unwrap()),
+            device_facts(label).unwrap(),
+            now(),
+        )
+        .await
+        .unwrap();
+        let ctx = context(&identity, store, &config, None, None, now()).unwrap();
+        live.attach(ctx.client.clone(), tokio::runtime::Handle::current());
+        assert_eq!(
+            live.event_owner(),
+            Some(EventOwner {
+                tenant: identity.tenant,
+                device: identity.device
+            })
+        );
+        devices.push(identity.device);
+        assert!(intake.offer(audit_event()));
+        if label == "first" {
+            live.detach();
+            assert_eq!(live.event_owner(), None);
+            assert!(intake.offer(audit_event()));
+        }
+    }
+    let mut foreign = audit_event();
+    foreign.tenant_id = TenantId(uuid(GROUP));
+    foreign.host.id = devices[1];
+    assert!(intake.offer(foreign));
+    assert!(intake.offer(audit_event()));
+    let (spool, recovery) =
+        SegmentSpool::open(MemoryStorage::default(), SpoolLimits::default()).unwrap();
+    let mut pipeline = Pipeline::new(
+        crate::pipeline::core::Identity::unenrolled(),
+        Default::default(),
+        Box::new(spool),
+        &recovery,
+        [1, 2, 3, 4],
+    );
+    for i in 0..6 {
+        pipeline.submit_captured(outlet.recv(std::time::Duration::ZERO).unwrap(), i);
+    }
+    pipeline.flush(now(), 7);
+    let original = pipeline
+        .spool_mut()
+        .pending(Class::Security, None, 10, usize::MAX)
+        .unwrap();
+    let parsed: Vec<_> = original
+        .iter()
+        .map(|r| {
+            palisade_proto::events::Event::from_json(std::str::from_utf8(&r.payload).unwrap())
+                .unwrap()
+        })
+        .collect();
+    assert_eq!(parsed.len(), 6);
+    assert_eq!(EventOwner::of(&parsed[0]), EventOwner::UNENROLLED);
+    assert_eq!(parsed[1].host.id, devices[0]);
+    assert_eq!(EventOwner::of(&parsed[2]), EventOwner::UNENROLLED);
+    assert_eq!(parsed[4].tenant_id, TenantId(uuid(GROUP)));
+    assert!(chain::verify(None, &parsed));
+    let retry = live.clone();
+    let (report, empty) = tokio::task::spawn_blocking(move || {
+        let mut delivery = Delivery::new(Default::default());
+        let report = delivery.pump(pipeline.spool_mut(), live.as_ref(), 10);
+        let empty = pipeline
+            .spool_mut()
+            .pending(Class::Security, None, 10, usize::MAX)
+            .unwrap()
+            .is_empty();
+        (report, empty)
+    })
+    .await
+    .unwrap();
+    assert_eq!(report.acked.get(&Class::Security), Some(&2));
+    assert_eq!(report.rejected.get(&Class::Security), Some(&4));
+    assert!(empty);
+    let received = env.server.state.lock().unwrap().batches.clone();
+    assert_eq!(
+        received,
+        [
+            ingest::write_batch([original[3].payload.as_slice()]),
+            ingest::write_batch([original[5].payload.as_slice()])
+        ]
+    );
+    // Only seq 3 belongs to the submitted prefix. An overreaching ACK cannot
+    // advance the cursor; an explicit rejection of the submitted seq can.
+    let mixed = Batch {
+        class: Class::Security,
+        events: original[3..].to_vec(),
+    };
+    env.server.state.lock().unwrap().event_replies.extend([
+        (200, r#"{"acked_seq":5,"stored":1,"duplicates":0}"#.into()),
+        (200, r#"{"acked_seq":3,"stored":0,"duplicates":0,"rejected":[{"seq":3,"reason":"wrong_device"}]}"#.into()),
+    ]);
+    let (overreach, refusal) =
+        tokio::task::spawn_blocking(move || (retry.upload(&mixed), retry.upload(&mixed)))
+            .await
+            .unwrap();
+    assert!(matches!(overreach, Err(PipelineUploadError::Transport(_))));
+    assert_eq!(
+        refusal.unwrap(),
+        Ack::WithRejections {
+            seq: 3,
+            rejected: 1
+        }
+    );
+    let _ = std::fs::remove_dir_all(&temp);
 }
 
 /// A file read once from disk, reporting a Windows path.

@@ -476,3 +476,54 @@ fn server_time_skew_over_five_minutes_emits_clock_unsynced() {
     assert!(!events[1].clock_synced);
     assert_eq!(events[1].clock_skew_ms, Some(600_000));
 }
+
+#[test]
+fn aggregate_flush_preserves_each_original_owner_across_enrolment() {
+    let mut pipeline = pipeline(&MemoryStorage::default());
+    let owners = [
+        EventOwner::UNENROLLED,
+        EventOwner {
+            tenant: TenantId(crate::pipeline::fixed_uuid(1)),
+            device: palisade_proto::events::HostId(crate::pipeline::fixed_uuid(2)),
+        },
+        EventOwner {
+            tenant: TenantId(crate::pipeline::fixed_uuid(3)),
+            device: palisade_proto::events::HostId(crate::pipeline::fixed_uuid(2)),
+        },
+    ];
+    let rule = palisade_proto::events::RuleId(crate::pipeline::fixed_uuid(11));
+    let mut previous = None;
+    for (i, owner) in owners.iter().enumerate() {
+        pipeline.set_owner(*owner);
+        assert!(pipeline.rule_hit_counts().counts().is_empty());
+        if let Some(stale) = previous.take() {
+            pipeline.submit_captured(stale, 0);
+            assert!(pipeline.rule_hit_counts().counts().is_empty());
+        }
+        let mut event = exec(Outcome::Allowed, i64::try_from(i).unwrap(), "same.exe");
+        event.tenant_id = owner.tenant;
+        event.host.id = owner.device;
+        event.policy = Some(palisade_proto::events::PolicyRef {
+            rule_id: Some(rule),
+            ..Default::default()
+        });
+        previous = Some(event.clone());
+        let monotonic = u64::try_from(i).unwrap();
+        pipeline.submit_captured(event.clone(), monotonic);
+        pipeline.submit_captured(event, monotonic);
+        assert_eq!(pipeline.rule_hit_counts().counts()[&rule].allowed, 2);
+    }
+    pipeline.flush(at(4), 4);
+    let records = spooled(&mut pipeline);
+    assert!(chain::verify(None, &records));
+    assert_eq!(
+        records.iter().map(EventOwner::of).collect::<Vec<_>>(),
+        owners
+    );
+    let counts: Vec<_> = records
+        .iter()
+        .map(|e| e.aggregate.as_ref().unwrap().count.get())
+        .collect();
+    // Late occurrences still belong to the first two owners' summaries.
+    assert_eq!(counts, [3, 3, 2]);
+}

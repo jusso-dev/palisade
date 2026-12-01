@@ -369,6 +369,11 @@ impl Subsystem for CommsSubsystem {
 
     fn run(self: Arc<Self>, ctx: SubsystemContext) -> BoxFuture<Result<(), SubsystemError>> {
         Box::pin(async move {
+            // A restarted subsystem must validate its current credential before
+            // accepting more producer events for a previously attached identity.
+            if let Some(uploader) = &self.event_uploader {
+                uploader.detach();
+            }
             ctx.set_ready();
             let mut failures = 0u32;
             let health = self.health_source(&ctx);
