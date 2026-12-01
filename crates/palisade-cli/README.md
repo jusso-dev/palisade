@@ -50,7 +50,7 @@ Use `{"type":"request_file","max_bytes":1048576}` with a reason to request the s
 
 Rows expose file sightings, decisions, learning, approval requests, held reviews and catalogue matches as their evidence supports them. Use `--filter source=learning` or `--filter server_device=true` to narrow a view.
 
-An approve action accepts an optional `identity` of `hash` or `publisher_product`. Supply an existing allowlist UUID in `allowlist` to place the proposed rules there. Preview, guardrail simulation and review use that same destination. For ignore actions, supply a reason. Omit `until` to ignore until an observed change, or also set `reopen_on_change: false` to ignore indefinitely. Ignored applications still count as unmanaged.
+An approve action accepts an optional `identity` of `hash`, `publisher_product`, or `installer_product`. An installer product requires a trusted signer and an exact ProductCode from its signature-verified database. Supply an existing allowlist UUID in `allowlist` to place the proposed rules there. Preview, guardrail simulation and review use that same destination. For ignore actions, supply a reason. Omit `until` to ignore until an observed change, or also set `reopen_on_change: false` to ignore indefinitely. Ignored applications still count as unmanaged.
 
 `pal update` writes, signs and checks the signed update manifests of a release, one per
 architecture (`palisade-<version>-<x64|arm64>-update.json`), in the

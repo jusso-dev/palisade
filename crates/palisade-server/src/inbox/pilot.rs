@@ -428,3 +428,40 @@ fn held_out_native_inventory_bulk_triage() {
         after.coverage.apps_unmanaged
     );
 }
+
+#[test]
+#[ignore = "requires the public native pilot archive; see docs/testing.md"]
+fn held_out_native_installer_product_qualification() {
+    use crate::recommend::Identity;
+    let ev = native_inventory();
+    let apps = apps(&ev);
+    assert!(ev.executions.is_empty());
+    let mut installers = 0;
+    let mut qualified = 0;
+    for (hash, file) in &ev.files {
+        if file.kind != Some(crate::apps::FileKind::Installer) {
+            continue;
+        }
+        installers += 1;
+        // An explicit single-file review, with the entire inventory as the
+        // comparison set. Each request keeps the normal recommendation cap.
+        let config = Config {
+            selected: Some([*hash].into()),
+            allowed: [Identity::InstallerProduct].into(),
+            ..Config::default()
+        };
+        let report = recommend(&ev, &apps, None, &config, at(0), &mut ids());
+        if file.publisher.is_none() || !file.installer_verified {
+            assert!(report.recommendations.is_empty());
+            continue;
+        }
+        let [rec] = &report.recommendations[..] else {
+            panic!("expected one draft for {hash}")
+        };
+        assert_eq!(rec.chosen.identity, Identity::InstallerProduct);
+        assert_eq!(rec.evidence.executions, 0);
+        assert!(rec.chosen.also_allows.is_empty());
+        qualified += 1;
+    }
+    assert_eq!((installers, qualified), (624, 598));
+}

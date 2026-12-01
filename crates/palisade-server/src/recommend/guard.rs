@@ -540,7 +540,7 @@ pub fn check_rule(rule: &Rule, settings: &Settings) -> Vec<GuardrailResult> {
         }
     }
     if weakest == Guaranteed::Publisher {
-        let has_product = requires_product(tree);
+        let has_product = requires_product(tree, rule.object_types == [ObjectType::Installer]);
         let publishers: Vec<&String> = cs
             .iter()
             .filter(|c| c.field == Field::SignerPublisher)
@@ -591,16 +591,20 @@ pub fn check_rule(rule: &Rule, settings: &Settings) -> Vec<GuardrailResult> {
     dedup(out)
 }
 
-/// Every alternative must constrain the publisher to a named product or verified family.
-fn requires_product(tree: &Match) -> bool {
+/// Every alternative must constrain the publisher to a product or package family.
+/// An exact MSI ProductCode scopes installer-only rules.
+fn requires_product(tree: &Match, installer_only: bool) -> bool {
     match tree {
         Match::Criterion(c) => {
-            matches!(c.field, Field::MetaProductName | Field::PackageFamilyName)
+            (matches!(c.field, Field::MetaProductName | Field::PackageFamilyName)
+                || (installer_only && c.field == Field::MsiProductCode))
                 && c.operator == Operator::Equals
                 && !c.values.is_empty()
         }
-        Match::All(children) => children.iter().any(requires_product),
-        Match::Any(children) => !children.is_empty() && children.iter().all(requires_product),
+        Match::All(children) => children.iter().any(|m| requires_product(m, installer_only)),
+        Match::Any(children) => {
+            !children.is_empty() && children.iter().all(|m| requires_product(m, installer_only))
+        }
         Match::Not(_) | Match::Ref(_) => false,
     }
 }
@@ -1017,9 +1021,18 @@ pub fn simulate(
         None,
         rules,
         own,
-        events,
+        Replay {
+            events,
+            evidence: None,
+        },
         new_id,
     )
+}
+
+/// A scoped event stream and, when available, identities keyed by content hash.
+pub(crate) struct Replay<'a> {
+    pub events: &'a [Event],
+    pub evidence: Option<&'a Evidence>,
 }
 
 /// Replay proposals using the same scope library as the published policy.
@@ -1029,20 +1042,36 @@ pub(crate) fn simulate_with_library(
     allowlist: Option<palisade_policy::model::RuleSetId>,
     rules: &[palisade_policy::model::Rule],
     own: &BTreeSet<Sha256Hex>,
-    events: &[Event],
+    replay: Replay<'_>,
     new_id: &mut dyn FnMut() -> Uuid7,
 ) -> Result<Simulation, String> {
     let mut snapshots: Vec<FactsSnapshot> = Vec::new();
     let mut seen = BTreeSet::new();
     let mut unreplayable = 0u64;
-    for e in events {
+    for e in replay.events {
         if !seen.insert(e.event_id) {
             continue;
         }
-        match crate::lookback::replay::snapshot(e) {
-            Some(s) if s.inputs().is_ok() => snapshots.push(s),
-            Some(_) => unreplayable += 1,
-            None => {}
+        let Some(mut snapshot) = crate::lookback::replay::snapshot(e) else {
+            continue;
+        };
+        // The event envelope has no MSI properties. The exact file hash can
+        // supply its ProductCode. Keep the signer's verdict at event time.
+        if snapshot.object_type == ObjectType::Installer
+            && let Some(hash) = e.file.as_ref().and_then(|f| f.hashes.sha256)
+            && let Some(file) = replay.evidence.and_then(|ev| ev.files.get(&hash))
+            && file.kind == Some(FileKind::Installer)
+            && let Some(code) = &file.product_code
+        {
+            snapshot
+                .facts
+                .values
+                .insert(Field::MsiProductCode, code.clone());
+        }
+        if snapshot.inputs().is_ok() {
+            snapshots.push(snapshot);
+        } else {
+            unreplayable += 1;
         }
     }
     let candidate: PolicyDocument =

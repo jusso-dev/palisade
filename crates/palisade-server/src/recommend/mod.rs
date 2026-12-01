@@ -23,9 +23,9 @@
 //! 3. **Identities.** For each part, the candidate identities in the
 //!    policy trace's draft order ([`palisade_policy::trace::DraftIdentity`]):
 //!    hash, then publisher with product and the lowest observed version,
-//!    then publisher with product, then path. A publisher identity needs a
-//!    trusted signer *and* a product name on every file of the part
-//!    (ISM-1471); a bare publisher is never offered. A path identity needs
+//!    then publisher with product. Installers can use the trusted publisher
+//!    and exact ProductCodes from signature-verified databases. Every
+//!    publisher rule is constrained to its products. A path identity needs
 //!    every sighting of every file to be on a fixed disk with an ACL that
 //!    proves users cannot write it, and is never offered for drivers.
 //! 4. **Checks.** Each identity's rules are validated in a throwaway
@@ -55,7 +55,8 @@ use palisade_policy::decision::{Outcome, ReasonCode, TraceId};
 use palisade_policy::evaluate::{self, Evaluator};
 use palisade_policy::facts::PathVariables;
 use palisade_policy::model::{
-    Action, Date, Field, Match, Metadata, ObjectType, Rule, RuleId, RuleMetadata, RuleSource,
+    Action, Criterion, Date, Field, Match, Metadata, ObjectType, Operator, Rule, RuleId,
+    RuleMetadata, RuleSource,
 };
 use palisade_policy::ops::Version;
 use palisade_proto::events::{HostId, Sha256Hex, Timestamp, Uuid7};
@@ -75,6 +76,8 @@ pub enum Identity {
     PublisherProductVersion,
     /// A trusted publisher and the product name, any version.
     PublisherProduct,
+    /// A trusted installer publisher and an exact, signed MSI ProductCode.
+    InstallerProduct,
     /// A verified package family and its trusted publisher.
     PackageFamily,
     /// The full path, on a fixed disk users cannot write.
@@ -83,19 +86,21 @@ pub enum Identity {
 
 impl Identity {
     /// All available forms, including opt-in catalogue templates.
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::Hash,
         Self::PublisherProductVersion,
         Self::PublisherProduct,
+        Self::InstallerProduct,
         Self::PackageFamily,
         Self::Path,
     ];
 
     /// Forms considered for an ordinary inventory recommendation.
-    const AUTOMATIC: [Self; 4] = [
+    const AUTOMATIC: [Self; 5] = [
         Self::Hash,
         Self::PublisherProductVersion,
         Self::PublisherProduct,
+        Self::InstallerProduct,
         Self::Path,
     ];
 
@@ -104,6 +109,7 @@ impl Identity {
             Self::Hash => "hash",
             Self::PublisherProductVersion => "publisher, product and version",
             Self::PublisherProduct => "publisher and product",
+            Self::InstallerProduct => "installer product and publisher",
             Self::PackageFamily => "package family and publisher",
             Self::Path => "path",
         }
@@ -119,7 +125,8 @@ pub enum Preference {
     #[default]
     Strongest,
     /// Publisher, product and version first for signed files, so updates
-    /// keep running; hash for the rest.
+    /// keep running. Prefer signer and ProductCode for verified installers,
+    /// then fall back to hash.
     UpdateTolerant,
 }
 
@@ -612,6 +619,41 @@ impl Part<'_> {
                     min.as_deref(),
                 )])
             }
+            Identity::InstallerProduct => {
+                let mut products = BTreeMap::<&str, BTreeSet<String>>::new();
+                for f in facts {
+                    if f.kind != Some(FileKind::Installer) || !f.installer_verified {
+                        return Err("a file lacks a signature-verified installer database".into());
+                    }
+                    let publisher = f
+                        .publisher
+                        .as_deref()
+                        .ok_or("missing trusted installer signer")?;
+                    let product = f
+                        .product_code
+                        .as_ref()
+                        .ok_or("missing installer ProductCode")?;
+                    products
+                        .entry(publisher)
+                        .or_default()
+                        .insert(product.clone());
+                }
+                let mut trees = Vec::new();
+                for (publisher, codes) in products {
+                    for code in draft::equals_chunks(Field::MsiProductCode, &Vec::from_iter(codes))
+                    {
+                        trees.push(Match::All(vec![
+                            Match::Criterion(Criterion::new(
+                                Field::SignerPublisher,
+                                Operator::Equals,
+                                [publisher],
+                            )),
+                            code,
+                        ]));
+                    }
+                }
+                Ok(trees)
+            }
             Identity::PackageFamily => Err("choose a signed catalogue package template".to_owned()),
             Identity::Path => {
                 if facts.iter().any(|f| f.kind == Some(FileKind::Driver)) {
@@ -738,6 +780,10 @@ impl Part<'_> {
                 note: "allows every version of the product, older ones with known flaws included"
                     .to_owned(),
             }),
+            Identity::InstallerProduct => out.push(Risk {
+                code: "same_installer_product",
+                note: "allows other packages this publisher signs with the same ProductCode".to_owned(),
+            }),
             Identity::PackageFamily => out.push(Risk {
                 code: "package_updates",
                 note: "allows updates to the same signed package family".to_owned(),
@@ -802,6 +848,10 @@ impl Part<'_> {
             Preference::UpdateTolerant => ok
                 .iter()
                 .position(|o| o.identity == Identity::PublisherProductVersion)
+                .or_else(|| {
+                    ok.iter()
+                        .position(|o| o.identity == Identity::InstallerProduct)
+                })
                 .or_else(|| ok.iter().position(|o| o.identity == Identity::Hash)),
             Preference::Strongest => None,
         }
@@ -876,6 +926,9 @@ fn explain(subject: &Subject, chosen: &Proposal, e: &EvidenceSummary) -> String 
             criteria(Field::SignerPublisher).unwrap_or_default(),
             criteria(Field::MetaProductName).unwrap_or_default(),
         ),
+        Identity::InstallerProduct => {
+            format!("Allows {what} by trusted publisher and exact Windows Installer ProductCode.")
+        }
         Identity::PackageFamily => {
             format!("Allows {what} by verified package family and publisher.")
         }

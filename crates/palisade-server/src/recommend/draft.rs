@@ -65,6 +65,11 @@ pub fn object_facts(f: &FileFacts, path: Option<&str>) -> ObjectFacts {
     if let Some(v) = &f.file_version {
         o.set(Field::MetaFileVersion, v.clone());
     }
+    // Mirror the agent: even an untrusted MSI can report a ProductCode.
+    // Every installer proposal separately requires a matching trusted signer.
+    if let Some(code) = &f.product_code {
+        o.set(Field::MsiProductCode, code.clone());
+    }
     if let Some(pfn) = f.pfn.as_ref().filter(|_| f.package_verified) {
         o.set(Field::PackageFamilyName, pfn.clone());
     }

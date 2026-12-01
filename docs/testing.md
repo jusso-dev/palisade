@@ -836,3 +836,35 @@ the pilot must also contain more eligible items than the configured budget.
 The [owner decision](https://github.com/jusso-dev/palisade/issues/75#issuecomment-7261711741)
 retains the strongest identities and the separate publish step. The development
 recommendation run endpoint supplies no replay and does not schedule auto-apply.
+
+## Windows execution and installer recommendation pilot
+
+The [Nextron Windows 10 goodware capture](https://github.com/NextronSystems/evtx-baseline/releases/tag/v0.8.5) includes Sysmon process starts during software installation and ordinary desktop use. The pilot treats the upstream goodware designation as the workload label. It includes every Event ID 1 in the pinned log. Event ID 7 supplies an independent signature label only when the SHA-256 matches and its signature observations agree. Company names, paths and load-event signatures cannot grant Palisade repository trust. The held-out Windows Server inventory above shares zero process-image hashes with this log.
+
+| Windows 10 process-start replay | Result |
+| --- | ---: |
+| Observed starts / distinct executable hashes / devices | 2,215 / 286 / 1 |
+| Starts newly allowed over an empty enforce policy | 1,967 / 2,215 (88.8%) |
+| Covered hashes | 84 / 286 |
+| Starts with a valid-signature label / unsigned label / unknown | 1,965 / 87 / 163 |
+| Covered starts and files with a valid-signature label | 1,756 / 1,965 starts and 80 / 253 files |
+| Publisher+product share of covered signed files | 0 / 80 |
+| Bare-publisher rules / extra observed files allowed | 0 / 0 |
+
+Both the default hash-first preference and the opt-in update-tolerant preference select hashes on this evidence. The 248 missed starts span 202 hashes observed fewer than three times. The project requires a trusted file identity before proposing a publisher rule. Neither the 98% execution target nor the 70% signed-file target is met here. The simulator compares the combined proposed rules with an empty enforce policy. These numbers describe proposed coverage before review.
+
+Reproduce using Python 3.11 or newer. The projection checks the SHA-256 of the raw log. The Rust test checks the projection digest before replay. No executable from the capture is needed.
+
+```sh
+curl -fL https://github.com/NextronSystems/evtx-baseline/releases/download/v0.8.5/win10-client.tgz -o win10-client.tgz
+tar -xOzf win10-client.tgz 'Logs_Client/Microsoft-Windows-Sysmon%4Operational.evtx' > sysmon.evtx
+uv run --no-project --python 3.12 --with evtx==0.15.0 python crates/palisade-server/tests/fixtures/recommend/project_sysmon.py sysmon.evtx > process.jsonl
+PAL_SYSMON_PILOT="$PWD/process.jsonl" cargo test -p palisade-server --lib observed_windows_process_start_coverage -- --ignored
+```
+
+The separate Windows Server inventory contains 624 MSI files among 653 files and records zero executions. Single-file review requests qualified 598 of the 624 for signer plus exact ProductCode. Each proposed rule matched zero additional files across all 653. Thirteen installers had untrusted signatures, eleven lacked a verified database signature, and two lacked installer properties. The positive overmatch test uses the committed MSI fixtures. Two independently signed variants share the same signer and ProductCode, so selecting one also allows the other. The unsigned variant stays blocked. This identity requires manual review.
+
+```sh
+PAL_INBOX_PILOT="$PWD/evaluator-inventory.json" cargo test -p palisade-server --lib held_out_native_installer_product_qualification -- --ignored
+cargo test -p palisade-server --lib signed_installer_product_uses_verified_bytes_and_requires_review
+```

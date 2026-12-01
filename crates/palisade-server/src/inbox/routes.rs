@@ -855,6 +855,7 @@ async fn one(State(s): State<DevInbox>, Path(id): Path<String>) -> Response {
 enum ApprovalIdentity {
     Hash,
     PublisherProduct,
+    InstallerProduct,
 }
 
 impl ApprovalIdentity {
@@ -862,6 +863,7 @@ impl ApprovalIdentity {
         match self {
             Self::Hash => recommend::Identity::Hash,
             Self::PublisherProduct => recommend::Identity::PublisherProduct,
+            Self::InstallerProduct => recommend::Identity::InstallerProduct,
         }
     }
 }
@@ -1041,7 +1043,10 @@ async fn review_for(
                 allowlist,
                 &rec.chosen.rules,
                 &own,
-                &w.events,
+                guard::Replay {
+                    events: &w.events,
+                    evidence: Some(&w.evidence),
+                },
                 &mut new,
             )
             .ok()
