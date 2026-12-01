@@ -700,7 +700,7 @@ fn publish_input_with(
         .iter()
         .position(|b| !b.is_ascii_whitespace())
         .map_or(&[][..], |i| &bytes[i..]);
-    let (bundle, version): (Vec<u8>, u64) = if trimmed.starts_with(b"{") {
+    let (bundle, version, authored) = if trimmed.starts_with(b"{") {
         let json = std::str::from_utf8(bytes)
             .map_err(|e| AuthorityError(format!("policy JSON is not UTF-8: {e}")))?;
         let doc = palisade_policy::model::PolicyDocument::from_json(json)
@@ -738,18 +738,18 @@ fn publish_input_with(
             &palisade_policy::bundle::BundleLimits::DEFAULT,
         )
         .map_err(|e| AuthorityError(format!("bundle compilation failed: {e}")))?;
-        (compiled.bytes, version)
+        (compiled.bytes, version, Some(validated.into_document()))
     } else {
         let header = palisade_policy::bundle::decode_header(
             bytes,
             &palisade_policy::bundle::BundleLimits::DEFAULT,
         )
         .map_err(|e| AuthorityError(format!("invalid policy bundle: {e}")))?;
-        (bytes.to_vec(), header.policy_version)
+        (bytes.to_vec(), header.policy_version, None)
     };
     let envelope = authority.sign_policy(&bundle)?;
     let bundle_hash = palisade_proto::policy_bundle::content_hash(&bundle);
-    store.publish(
+    store.publish_with_source(
         TenantId(tenant),
         group,
         Published {
@@ -757,6 +757,7 @@ fn publish_input_with(
             bundle_hash,
             envelope: Arc::from(envelope),
         },
+        authored,
     );
     tracing::info!(
         event = "dev.policy.published",

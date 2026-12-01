@@ -32,8 +32,8 @@
 //!
 //! # Fail closed
 //!
-//! A rule with no hit report is unused, not "unknown": a rule nobody can
-//! show is used is the one to review. A file whose allow coverage cannot
+//! Classifying a rule as unused requires a full observation window on every
+//! current group device. A file whose allow coverage cannot
 //! be decided (no policy given) counts as unapproved for propagation.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -847,6 +847,21 @@ pub struct RuleUsage {
     pub hits_90d: u64,
     /// Devices that reported a hit.
     pub devices_hit: usize,
+    /// The common observation window on all current group devices.
+    #[serde(default)]
+    pub coverage: Option<ObservationWindow>,
+    /// Latest report of positive counters without a usable match time.
+    #[serde(default)]
+    pub undated_hit_report: Option<Timestamp>,
+}
+
+/// Intersection of device counter lifetimes for this policy revision.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ObservationWindow {
+    /// Latest start among the devices.
+    pub since: Timestamp,
+    /// Earliest latest report among the devices.
+    pub through: Timestamp,
 }
 
 /// One device's hit report, as received.
@@ -864,12 +879,20 @@ fn proto_time(t: palisade_policy::model::Timestamp) -> Option<Timestamp> {
 
 /// Merges hit reports into per-rule usage at `now`. Each report's
 /// `hits_since_report` is counted at the report's time; snapshots
-/// (restored counters, not new hits) are skipped.
+/// (restored counters, not new hits) are skipped. Use [`group_usage`] to
+/// establish observation coverage for a hygiene review.
 #[must_use]
 pub fn usage(reports: &[DeviceHits], now: Timestamp) -> BTreeMap<RuleId, RuleUsage> {
+    usage_iter(reports.iter(), now)
+}
+
+fn usage_iter<'a>(
+    reports: impl Iterator<Item = &'a DeviceHits>,
+    now: Timestamp,
+) -> BTreeMap<RuleId, RuleUsage> {
     let mut out: BTreeMap<RuleId, RuleUsage> = BTreeMap::new();
     let mut devices: BTreeMap<RuleId, BTreeSet<HostId>> = BTreeMap::new();
-    for r in reports.iter().filter(|r| !r.report.snapshot) {
+    for r in reports.filter(|r| !r.report.snapshot) {
         let Some(at) = proto_time(r.report.at) else {
             continue;
         };
@@ -887,8 +910,10 @@ pub fn usage(reports: &[DeviceHits], now: Timestamp) -> BTreeMap<RuleId, RuleUsa
             if within(at, now, 90) {
                 u.hits_90d = u.hits_90d.saturating_add(h.hits_since_report);
             }
-            if let Some(t) = h.last_matched_at.and_then(proto_time) {
+            if let Some(t) = h.last_matched_at.and_then(proto_time).filter(|t| *t <= at) {
                 u.last_hit = Some(u.last_hit.map_or(t, |l| l.max(t)));
+            } else if h.hits_total > 0 || h.hits_since_report > 0 {
+                u.undated_hit_report = Some(u.undated_hit_report.map_or(at, |l| l.max(at)));
             }
             if h.hits_total > 0 {
                 devices.entry(h.rule_id).or_default().insert(r.device);
@@ -901,6 +926,77 @@ pub fn usage(reports: &[DeviceHits], now: Timestamp) -> BTreeMap<RuleId, RuleUsa
         }
     }
     out
+}
+
+/// Usage of one policy across revisions, and coverage from the most recent
+/// live report on every enrolled device. A newer restart snapshot or different
+/// policy/revision, ambiguous clock, stale device or legacy report breaks coverage.
+/// Supply all reports from this tenant and group, across policies and revisions.
+#[must_use]
+pub fn group_usage<'a>(
+    doc: &PolicyDocument,
+    reports: impl Iterator<Item = &'a DeviceHits> + Clone,
+    devices: &BTreeSet<HostId>,
+    now: Timestamp,
+) -> BTreeMap<RuleId, RuleUsage> {
+    let mut usage = usage_iter(
+        reports
+            .clone()
+            .filter(|r| r.report.policy_id == doc.policy.id),
+        now,
+    );
+    let mut latest = BTreeMap::new();
+    for r in reports.filter(|r| devices.contains(&r.device)) {
+        let entry = latest
+            .entry(r.device)
+            .or_insert((r.report.at, Some(&r.report)));
+        if r.report.at > entry.0 {
+            *entry = (r.report.at, Some(&r.report));
+        } else if r.report.at == entry.0 && entry.1 != Some(&r.report) {
+            entry.1 = None;
+        }
+    }
+    let cadence = i64::from(doc.policy.governance.counter_report_hours) * 3_600_000_000;
+    let mut since = None;
+    let mut through = now;
+    for device in devices {
+        let Some(report) = latest.get(device).and_then(|(_, report)| *report) else {
+            return usage;
+        };
+        let Some((start, end)) = report
+            .observed_since
+            .and_then(proto_time)
+            .zip(proto_time(report.at))
+        else {
+            return usage;
+        };
+        if report.snapshot
+            || report.policy_id != doc.policy.id
+            || report.revision != doc.policy.revision
+            || start > end
+            || end > now
+            || now.unix_micros() - end.unix_micros() > cadence
+        {
+            return usage;
+        }
+        since = Some(since.map_or(start, |t: Timestamp| t.max(start)));
+        through = through.min(end);
+    }
+    if let Some(since) = since.filter(|t| *t <= through) {
+        let window = ObservationWindow { since, through };
+        for set in &doc.rule_sets {
+            if doc.policy.rule_sets.contains(&set.id) {
+                for rule in &set.rules {
+                    if rule.enabled
+                        && !matches!(rule.action, palisade_policy::model::Action::Defer {})
+                    {
+                        usage.entry(rule.id).or_default().coverage = Some(window);
+                    }
+                }
+            }
+        }
+    }
+    usage
 }
 
 /// A hygiene flag.
@@ -947,10 +1043,45 @@ pub struct RuleHygiene {
     pub name: String,
     /// Its usage.
     pub usage: RuleUsage,
+    /// Whether there is sufficient evidence to classify the rule's use.
+    #[serde(default)]
+    pub activity: RuleActivity,
     /// Its flags; empty for a healthy rule.
     pub flags: Vec<Flag>,
     /// Why, one note per flag.
     pub notes: Vec<String>,
+}
+
+/// Activity during the requested lookback.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RuleActivity {
+    /// At least one confirmed match during the lookback.
+    Matched,
+    /// No match over the whole common observation window.
+    Unused,
+    /// Missing, short, stale or ambiguous history.
+    #[default]
+    Unknown,
+}
+
+impl RuleUsage {
+    fn activity(&self, days: i64, now: Timestamp) -> RuleActivity {
+        if self.last_hit.is_some_and(|t| within(t, now, days)) {
+            return RuleActivity::Matched;
+        }
+        if let Some(w) = self.coverage
+            && age_days(w.since, w.through) >= days
+            && self
+                .last_hit
+                .into_iter()
+                .chain(self.undated_hit_report)
+                .all(|t| age_days(t, w.through) >= days)
+        {
+            return RuleActivity::Unused;
+        }
+        RuleActivity::Unknown
+    }
 }
 
 /// The hygiene report: every enabled rule of the policy, flagged rules
@@ -1037,15 +1168,13 @@ pub fn hygiene(
         for rule in set.rules.iter().filter(|r| r.enabled) {
             let u = usage.get(&rule.id).cloned().unwrap_or_default();
             let mut notes: Vec<(Flag, String)> = flagged.remove(&rule.id).unwrap_or_default();
-            let unused = u
-                .last_hit
-                .is_none_or(|t| age_days(t, now) >= params.unused_days);
-            if unused {
+            let activity = u.activity(params.unused_days, now);
+            if activity == RuleActivity::Unused {
                 notes.push((
                     Flag::Unused,
                     match u.last_hit {
                         Some(t) => format!("last hit {} days ago", age_days(t, now)),
-                        None => "no hit reported".to_owned(),
+                        None => format!("no hit during {} observed days", params.unused_days),
                     },
                 ));
             }
@@ -1067,6 +1196,7 @@ pub fn hygiene(
                 rule_id: rule.id,
                 name: rule.name.clone(),
                 usage: u,
+                activity,
                 flags: notes.iter().map(|n| n.0).collect(),
                 notes: notes.into_iter().map(|n| n.1).collect(),
             });

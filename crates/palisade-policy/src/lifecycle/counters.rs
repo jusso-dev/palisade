@@ -30,6 +30,7 @@
 //!
 //! [`Evaluator`]: crate::evaluate::Evaluator
 
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU64, Ordering};
 
 use std::collections::BTreeMap;
@@ -209,6 +210,9 @@ pub struct Counters {
     /// Whether a snapshot was restored. Restoring adds, so a second
     /// restore would count the same hits twice.
     restored: AtomicBool,
+    // First report from this live counter generation. Serialise report and
+    // clear operations only. Recording a decision stays lock-free.
+    observed_since: Mutex<Option<Timestamp>>,
 }
 
 /// One rule's counters in a report.
@@ -246,6 +250,10 @@ pub struct HitReport {
     /// ([`Counters::report`]), whose were. Written only when `true`.
     #[serde(default, skip_serializing_if = "core::ops::Not::not")]
     pub snapshot: bool,
+    /// Beginning of known continuous observation by these live counters.
+    /// Legacy reports and restart snapshots provide no coverage guarantee.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed_since: Option<Timestamp>,
     /// Every rule with at least one hit, by rule ID.
     pub rules: Vec<RuleHits>,
 }
@@ -264,6 +272,7 @@ impl Counters {
             revision,
             index,
             restored: AtomicBool::new(false),
+            observed_since: Mutex::new(None),
             slots: rules
                 .into_iter()
                 .map(|rule| Slot {
@@ -346,6 +355,15 @@ impl Counters {
     }
 
     fn report_inner(&self, at: Timestamp, advance: bool) -> HitReport {
+        let mut start = self
+            .observed_since
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let observed_since = if advance {
+            Some(*start.get_or_insert(at))
+        } else {
+            None
+        };
         let mut rules: Vec<RuleHits> = self
             .slots
             .iter()
@@ -377,6 +395,7 @@ impl Counters {
             revision: self.revision,
             at,
             snapshot: !advance,
+            observed_since,
             rules,
         }
     }
@@ -439,6 +458,11 @@ impl Counters {
 
     /// Clears every counter.
     pub fn clear(&self) {
+        let mut start = self
+            .observed_since
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *start = None;
         for s in &self.slots {
             s.total.store(0, Ordering::Relaxed);
             s.reported.store(0, Ordering::Relaxed);
@@ -470,6 +494,31 @@ mod tests {
     fn counters(n: u8) -> Counters {
         let r = refs(n);
         Counters::new(r[0].policy_id, 4, r)
+    }
+
+    #[test]
+    fn coverage_restarts_after_clear_or_restore_and_legacy_reports_still_decode() {
+        let live = counters(2);
+        assert_eq!(
+            live.report(Timestamp(10)).observed_since,
+            Some(Timestamp(10))
+        );
+        let latest = live.report(Timestamp(100));
+        assert_eq!(latest.observed_since, Some(Timestamp(10)));
+        assert_eq!(live.snapshot(Timestamp(101)).observed_since, None);
+        let mut legacy = serde_json::to_value(&latest).unwrap();
+        legacy.as_object_mut().unwrap().remove("observed_since");
+        let restored = counters(2);
+        assert!(restored.restore(&serde_json::from_value(legacy).unwrap()));
+        assert_eq!(
+            restored.report(Timestamp(150)).observed_since,
+            Some(Timestamp(150))
+        );
+        live.clear();
+        assert_eq!(
+            live.report(Timestamp(200)).observed_since,
+            Some(Timestamp(200))
+        );
     }
 
     #[test]

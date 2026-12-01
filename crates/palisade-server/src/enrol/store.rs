@@ -272,6 +272,8 @@ struct State {
     devices: BTreeMap<HostId, DeviceRecord>,
     policies: BTreeMap<(TenantId, Uuid7), Published>,
     deltas: BTreeMap<(TenantId, Uuid7), PublishedDelta>,
+    // Authored JSON retains governance metadata stripped from agent bundles.
+    sources: BTreeMap<(TenantId, Uuid7), Arc<palisade_policy::model::PolicyDocument>>,
 }
 
 /// The in-memory development store.
@@ -308,6 +310,24 @@ impl MemoryStore {
 
     /// Publishes a policy envelope for a group.
     pub fn publish(&self, tenant: TenantId, group: Uuid7, published: Published) {
+        self.publish_with_source(tenant, group, published, None);
+    }
+
+    pub(crate) fn published_source(
+        &self,
+        tenant: TenantId,
+        group: Uuid7,
+    ) -> Option<Arc<palisade_policy::model::PolicyDocument>> {
+        self.lock().sources.get(&(tenant, group)).cloned()
+    }
+
+    pub(crate) fn publish_with_source(
+        &self,
+        tenant: TenantId,
+        group: Uuid7,
+        published: Published,
+        source: Option<palisade_policy::model::PolicyDocument>,
+    ) {
         let key = (tenant, group);
         let previous = self.published(tenant, group);
         // Compile once at publication, outside the store lock. A concurrent
@@ -324,6 +344,14 @@ impl MemoryStore {
                 .is_some_and(|p| p.bundle_hash == delta.base)
         {
             state.deltas.insert(key, delta);
+        }
+        match source {
+            Some(source) => {
+                state.sources.insert(key, Arc::new(source));
+            }
+            None => {
+                state.sources.remove(&key);
+            }
         }
         state.policies.insert(key, published);
         drop(state);

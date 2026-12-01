@@ -364,6 +364,7 @@ pub(super) fn hits(
             revision: 1,
             at: t(at_secs),
             snapshot,
+            observed_since: None,
             rules: rules
                 .iter()
                 .map(|(r, n, last)| RuleHits {
@@ -392,6 +393,58 @@ fn usage_merges_reports_across_devices_and_windows() {
     assert_eq!((r.hits_7d, r.hits_30d, r.hits_90d), (4, 10, 110));
     assert_eq!(r.devices_hit, 3, "a snapshot is not a new report");
     assert_eq!(r.last_hit, Some(at(39 * D)));
+}
+
+#[test]
+fn incomplete_or_ambiguous_device_history_cannot_establish_unused() {
+    let doc = hygiene_doc();
+    let devices = [device(1)].into();
+    let mut good = hits(1, 40 * D, &[], false);
+    good.report.policy_id = doc.policy.id;
+    good.report.observed_since = Some(palisade_policy::model::Timestamp(good.report.at.0 - 90 * D));
+    let id = doc.rule_sets[0].rules[0].id;
+    let activity = |reports: &[DeviceHits]| {
+        group_usage(&doc, reports.iter(), &devices, now())
+            .get(&id)
+            .cloned()
+            .unwrap_or_default()
+            .activity(90, now())
+    };
+    assert_eq!(activity(std::slice::from_ref(&good)), RuleActivity::Unused);
+    for reason in [
+        "legacy", "short", "stale", "future", "snapshot", "policy", "revision", "device", "undated",
+    ] {
+        let mut bad = good.clone();
+        match reason {
+            "legacy" => bad.report.observed_since = None,
+            "short" => bad.report.observed_since.as_mut().unwrap().0 += 1,
+            "stale" => bad.report.at.0 -= D + 1,
+            "future" => bad.report.at.0 += 1,
+            "snapshot" => bad.report.snapshot = true,
+            "policy" => bad.report.policy_id = palisade_policy::model::PolicyId(uuid(99)),
+            "revision" => bad.report.revision += 1,
+            "device" => bad.device = device(2),
+            "undated" => bad.report.rules = hits(1, 40 * D, &[(1, 1, None)], false).report.rules,
+            _ => unreachable!(),
+        }
+        assert_eq!(activity(&[bad]), RuleActivity::Unknown, "{reason}");
+    }
+    let mut conflicting = good.clone();
+    conflicting.report.observed_since = None;
+    for pair in [
+        [good.clone(), conflicting.clone()],
+        [conflicting, good.clone()],
+    ] {
+        assert_eq!(activity(&pair), RuleActivity::Unknown);
+    }
+    let mut checkpoint = good.clone();
+    checkpoint.report.snapshot = true;
+    assert_eq!(activity(&[good.clone(), checkpoint]), RuleActivity::Unknown);
+    // An out-of-order report from an older revision does not displace the latest one.
+    let mut older = good.clone();
+    older.report.at.0 -= 1;
+    older.report.revision = 0;
+    assert_eq!(activity(&[good, older]), RuleActivity::Unused);
 }
 
 pub(super) fn hygiene_doc() -> PolicyDocument {
@@ -429,8 +482,12 @@ fn hygiene_flags_unused_stale_and_risky_rules_and_changes_nothing() {
     let mut usage: BTreeMap<RuleId, RuleUsage> = BTreeMap::new();
     let used = |days_ago: i64| RuleUsage {
         last_hit: Some(at(40 * D - days_ago * D)),
-        hits_90d: 1,
+        hits_90d: u64::from(days_ago < 90),
         devices_hit: 1,
+        coverage: Some(ObservationWindow {
+            since: at(-90 * D),
+            through: now(),
+        }),
         ..RuleUsage::default()
     };
     usage.insert(RuleId(uuid(1)), used(1));
@@ -465,7 +522,7 @@ fn hygiene_flags_unused_stale_and_risky_rules_and_changes_nothing() {
         .unwrap();
     assert!(unused.notes.iter().any(|n| n == "last hit 120 days ago"));
 
-    // No usage at all: every enabled rule is unused (fail closed).
+    // No telemetry cannot establish inactivity.
     let r = hygiene(
         &doc,
         &BTreeMap::new(),
@@ -474,7 +531,8 @@ fn hygiene_flags_unused_stale_and_risky_rules_and_changes_nothing() {
         &HygieneParams::default(),
         now(),
     );
-    assert_eq!(r.unused, 4);
+    assert_eq!(r.unused, 0);
+    assert!(r.rules.iter().all(|r| r.activity == RuleActivity::Unknown));
     // A shorter threshold.
     let r = hygiene(
         &doc,
@@ -666,24 +724,14 @@ fn propagation_waits_for_the_whole_percentage_threshold() {
 }
 
 #[test]
-fn expired_temporary_allows_are_flagged_and_unused_retire_is_one_change() {
-    use palisade_policy::lifecycle::{BulkOp, RuleLocation, bulk};
+fn expired_temporary_allows_are_flagged_without_usage() {
     let mut doc = hygiene_doc();
     let at = palisade_policy::model::Timestamp(now().unix_micros().div_euclid(1_000_000));
     doc.rule_sets[0].rules[0].expires_at = Some(at);
     doc.rule_sets[0].rules[1].expires_at = Some(palisade_policy::model::Timestamp(at.0 + 1));
-    let used = &doc.rule_sets[0].rules[1];
-    let usage = [(
-        used.id,
-        RuleUsage {
-            last_hit: Some(now()),
-            ..RuleUsage::default()
-        },
-    )]
-    .into();
     let hygiene = hygiene(
         &doc,
-        &usage,
+        &BTreeMap::new(),
         &BTreeSet::new(),
         &fleet(),
         &HygieneParams::default(),
@@ -696,27 +744,7 @@ fn expired_temporary_allows_are_flagged_and_unused_retire_is_one_change() {
         .map(|r| r.rule_id)
         .collect();
     assert_eq!(expired, [doc.rule_sets[0].rules[0].id]);
-    let unused: Vec<_> = hygiene
-        .rules
-        .iter()
-        .filter(|r| r.flags.contains(&Flag::Unused))
-        .map(|r| RuleLocation {
-            rule_id: r.rule_id,
-            rule_set_id: r.rule_set_id,
-        })
-        .collect();
-    assert_eq!(unused.len(), 3);
-    let recorded = bulk(
-        &mut doc,
-        &unused,
-        &BulkOp::Retire,
-        "Reviewer",
-        "Quarterly validation",
-        at,
-    )
-    .unwrap();
-    assert_eq!(recorded.changes.len(), 3);
-    assert!(recorded.changes.iter().all(|c| c.enabled == (true, false)));
+    assert_eq!(hygiene.unused, 0);
 }
 
 #[test]
