@@ -702,9 +702,11 @@ by the caller:
 - **Software meters** by hash, publisher and product, application, or file name (optionally under
   a directory). Reports include executions by day, user, device and enrolled group, unique
   users, peak daily users and CSV export. Allowed summaries and repeats carry their reported
-  counts. A batch belongs to its last observation, and `boundary_occurrences` identifies counts
-  in batches crossing the requested interval. Enforced blocks, module loads and simulated
-  decisions contribute zero runs.
+  counts. The agent groups allowed Summary-mode decisions by UTC day. Meters assign each
+  batch to its last observation and report counts crossing the requested interval in
+  `boundary_occurrences`. Enforced blocks, module loads and simulated
+  decisions contribute zero runs. Run `cargo xtask analytics-fleet` for the replayed
+  Summary-mode meter and the 1,000- and 10,000-device in-memory file counts.
 - **Rule hygiene**:
   - hits in the last 7, 30 and 90 days, devices hit and last hit, merged across hit reports
     (snapshots are skipped);

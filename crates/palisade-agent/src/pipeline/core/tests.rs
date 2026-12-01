@@ -527,3 +527,69 @@ fn aggregate_flush_preserves_each_original_owner_across_enrolment() {
     // Late occurrences still belong to the first two owners' summaries.
     assert_eq!(counts, [3, 3, 2]);
 }
+
+/// Write canonical spool records for the xtask's independent server meter check.
+#[test]
+#[ignore = "run cargo xtask analytics-fleet"]
+fn spool_summary_meter_fixture() {
+    use std::io::Write as _;
+
+    let started = std::time::Instant::now();
+    let mut output =
+        std::fs::File::create_new(std::env::var_os("PALISADE_FLEET_RECORDS").unwrap()).unwrap();
+    // 2026-11-02 00:00:00 UTC
+    let midnight =
+        |offset: i64| Timestamp::from_unix_micros((1_793_577_600 + offset) * 1_000_000).unwrap();
+    for dev in 1..=4_u8 {
+        let mut raw = exec(Outcome::Allowed, 0, r"C:\app.exe");
+        raw.host.id = palisade_proto::events::HostId(crate::pipeline::fixed_uuid(dev));
+        raw.file.as_mut().unwrap().hashes.sha256 =
+            Some(palisade_proto::events::Sha256Hex::from_bytes([7; 32]));
+        raw.user = Some(
+            serde_json::from_value(serde_json::json!({
+                "sid": format!("S-1-5-21-{}", dev % 2)
+            }))
+            .unwrap(),
+        );
+        let (spool, recovery) =
+            SegmentSpool::open(MemoryStorage::default(), SpoolLimits::default()).unwrap();
+        let mut agent = Pipeline::new(
+            Identity {
+                tenant: raw.tenant_id,
+                host: raw.host.clone(),
+            },
+            PipelineSettings::default(),
+            Box::new(spool),
+            &recovery,
+            u32::from(dev).to_be_bytes(),
+        );
+        // 200 * dev launches each side of midnight, with a partial at
+        // -100s. No tick at midnight: offers alone must keep the days apart.
+        for (offset, count) in [(-400, 60), (-80, 100), (-1, 40), (0, 140), (1, 60)] {
+            raw.ts = midnight(offset);
+            let mono = u64::try_from(400 + offset).unwrap();
+            for _ in 0..count * u32::from(dev) {
+                agent.submit(raw.clone(), mono);
+            }
+            if offset == -400 {
+                agent.tick(midnight(-100), mono + 300);
+            }
+        }
+        agent.flush(midnight(2), 402);
+        assert_eq!(agent.stats().lost, 0);
+        assert_eq!(agent.stats().spooled, 3);
+        let records = agent
+            .spool_mut()
+            .pending(Class::Summary, None, usize::MAX, usize::MAX)
+            .unwrap();
+        assert_eq!(records.len(), 3);
+        for record in records {
+            output.write_all(&record.payload).unwrap();
+            output.write_all(b"\n").unwrap();
+        }
+    }
+    println!(
+        "Summary agent: 4000 allowed launches spooled in {:?}",
+        started.elapsed()
+    );
+}

@@ -597,66 +597,13 @@ fn sightings_count_as_presence_without_executions() {
     assert_eq!((f.devices_present, f.devices_executed.all), (1, 0));
 }
 
-/// The xtask runs this deterministic fixture at acceptance and performance sizes.
-/// All counts are synthetic and every expected value is independent of the tally.
+mod fleet;
+
 #[test]
 #[ignore = "run cargo xtask analytics-fleet for the 100k-hash fixture"]
 fn fleet_ground_truth_at_scale() {
-    const HASHES: u32 = 100_000;
-    for fleet_size in [1_000, 10_000] {
-        let devices: Vec<_> = (0..fleet_size).map(device).collect();
-        let mut ev = Evidence::default();
-        for file in 0..HASHES {
-            let mut bytes = [0; 32];
-            bytes[28..].copy_from_slice(&file.to_be_bytes());
-            let sha256 = Sha256Hex::from_bytes(bytes);
-            // 1/2/3 distinct hosts per file, each with one run. Two event
-            // windows also check 7-day, 30-day and all-time counters.
-            for offset in 0..=file % 3 {
-                let host = devices[((file + offset) % fleet_size) as usize];
-                ev.executions.push(Execution {
-                    device: host,
-                    at: if offset == 0 { now() } else { at(30 * D) },
-                    sha256,
-                    user: Some(format!("user-{offset}")),
-                    load: false,
-                    host: None,
-                    prevented: false,
-                    blocked: false,
-                    aggregate: None,
-                });
-            }
-        }
-        let started = std::time::Instant::now();
-        let result = prevalence(&ev, &[], now());
-        let elapsed = started.elapsed();
-        assert_eq!(result.active_devices, fleet_size as usize);
-        assert_eq!(result.files.len(), HASHES as usize);
-        for f in &result.files {
-            let file = u32::from_str_radix(&f.key[f.key.len() - 8..], 16).unwrap();
-            let n = (1 + file % 3) as usize;
-            assert_eq!(
-                (f.devices_present, f.users, f.first_seen_device.len()),
-                (n, n, n)
-            );
-            assert_eq!(
-                f.devices_executed,
-                Windows {
-                    d1: 1,
-                    d7: 1,
-                    d30: n,
-                    all: n
-                }
-            );
-            assert_eq!((f.executions_7d, f.executions_30d), (1, n as u64));
-            let expected = f64::from(1 + file % 3) * 100.0 / f64::from(fleet_size);
-            assert!((f.prevalence_pct - expected).abs() < f64::EPSILON);
-        }
-        println!(
-            "synthetic: {fleet_size} devices, {HASHES} hashes, {} executions; full prevalence calculation {elapsed:?}",
-            ev.executions.len()
-        );
-    }
+    fleet::check_summary_meter();
+    fleet::check_prevalence();
 }
 
 #[test]

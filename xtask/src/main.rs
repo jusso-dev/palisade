@@ -43,6 +43,58 @@ use std::{
     process::{Command, ExitCode},
 };
 
+/// Verify the server meter against canonical records from the agent spool.
+fn analytics_fleet() -> std::io::Result<()> {
+    let dir = std::env::temp_dir().join(format!("palisade-analytics-fleet-{}", std::process::id()));
+    std::fs::create_dir(&dir)?;
+    let records = dir.join("summary.jsonl");
+    let result = [
+        (
+            "palisade-agent",
+            "pipeline::core::tests::spool_summary_meter_fixture",
+        ),
+        (
+            "palisade-server",
+            "analytics::tests::fleet_ground_truth_at_scale",
+        ),
+    ]
+    .into_iter()
+    .try_for_each(|(package, test)| {
+        let output = Command::new("cargo")
+            .current_dir(workspace_root())
+            .env("PALISADE_FLEET_RECORDS", &records)
+            .args([
+                "test",
+                "--locked",
+                "-p",
+                package,
+                "--lib",
+                test,
+                "--",
+                "--ignored",
+                "--exact",
+                "--color=never",
+                "--nocapture",
+            ])
+            .stderr(std::process::Stdio::inherit())
+            .output()?;
+        let report = String::from_utf8_lossy(&output.stdout);
+        print!("{report}");
+        // Cargo exits successfully when a renamed test matches nothing.
+        if output.status.success()
+            && report
+                .lines()
+                .any(|l| l.starts_with("test result: ok. 1 passed;"))
+        {
+            Ok(())
+        } else {
+            Err(std::io::Error::other(format!("{test} did not pass")))
+        }
+    });
+    let cleanup = std::fs::remove_dir_all(dir);
+    result.and(cleanup)
+}
+
 fn main() -> ExitCode {
     use clap::Parser as _;
     use cli::Command as C;
@@ -62,26 +114,10 @@ fn main() -> ExitCode {
     match parsed.command {
         C::Adr(command) => run_adr(command),
         C::Audit => run_audit(),
-        C::AnalyticsFleet => match Command::new("cargo")
-            .current_dir(workspace_root())
-            .args([
-                "test",
-                "--locked",
-                "-p",
-                "palisade-server",
-                "--lib",
-                "analytics::tests::fleet_ground_truth_at_scale",
-                "--",
-                "--ignored",
-                "--exact",
-                "--nocapture",
-            ])
-            .status()
-        {
-            Ok(status) if status.success() => ExitCode::SUCCESS,
-            Ok(_) => ExitCode::FAILURE,
-            Err(e) => {
-                eprintln!("analytics-fleet: {e}");
+        C::AnalyticsFleet => match analytics_fleet() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("analytics-fleet: {err}");
                 ExitCode::FAILURE
             }
         },

@@ -10,7 +10,7 @@
 //! - **Summary** ([`AllowedMode::Summary`], the default): an allowed
 //!   decision of a summarisable type is folded into a summary per
 //!   (user, process image, parent image, object, outcome, rule, policy
-//!   version) over a window ([`AggregateSettings::summary_window`],
+//!   version, UTC day) over a window ([`AggregateSettings::summary_window`],
 //!   default 1 h, 5 min to 24 h). The first occurrence in a window is
 //!   kept as the summary's representative event. Up to 3 distinct command
 //!   lines are kept. At the window's end the summary is emitted with its
@@ -194,11 +194,20 @@ struct Key {
     hash: u64,
 }
 
-fn key_of(event: &Event, summary: bool) -> Key {
+fn key_of(event: &Event, allowed: Option<AllowedMode>) -> Key {
     fn text<const N: usize>(t: Option<&palisade_proto::events::Text<N>>) -> Option<&str> {
         t.map(palisade_proto::events::Text::as_str)
     }
     let mut h = DefaultHasher::new();
+    // Daily meters cannot split a count across midnight after upload. Keep
+    // Summary buckets within one UTC day, even for out-of-order arrivals.
+    if allowed == Some(AllowedMode::Summary) {
+        event
+            .ts
+            .unix_micros()
+            .div_euclid(86_400_000_000)
+            .hash(&mut h);
+    }
     event.event_type.as_str().hash(&mut h);
     event.outcome.hash(&mut h);
     event.mode.hash(&mut h);
@@ -246,7 +255,7 @@ fn key_of(event: &Event, summary: bool) -> Key {
     }
     Key {
         owner: super::core::EventOwner::of(event),
-        summary,
+        summary: allowed.is_some(),
         hash: h.finish(),
     }
 }
@@ -369,7 +378,7 @@ impl Aggregator {
         if !fold {
             return self.forward(event);
         }
-        let key = key_of(&event, summarisable);
+        let key = key_of(&event, summarisable.then_some(mode));
         let ts = event.ts;
         let cmdline = event.process.as_ref().and_then(|p| p.cmdline.clone());
         // A window that has passed but not been ticked yet is closed now,
@@ -388,9 +397,16 @@ impl Aggregator {
             }
         }
         if let Some(open) = self.open.get_mut(&key) {
+            // After a partial or a full first occurrence, only new observations
+            // belong to the next batch, including when the clock moves back.
+            if open.count == 0 {
+                open.first = ts;
+                open.last = ts;
+            } else {
+                open.first = open.first.min(ts);
+                open.last = open.last.max(ts);
+            }
             open.count = open.count.saturating_add(1);
-            open.last = open.last.max(ts);
-            open.first = open.first.min(ts);
             if let Some(c) = cmdline
                 && open.samples.len() < 3
                 && !open.samples.contains(&c)
@@ -510,7 +526,6 @@ fn emit(open: &mut Open, partial: bool, window_micros: i64) -> Option<Event> {
     // A repeat count of a non-summarisable event keeps its outcome; a
     // summary is only ever of allowed decisions.
     open.count = 0;
-    open.first = open.last;
     Some(event)
 }
 
