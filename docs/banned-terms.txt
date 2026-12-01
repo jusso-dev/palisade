@@ -76,3 +76,4 @@ allow crates/palisade-agent/src/profile/os_ids.rs Registry paths of the OS produ
 allow crates/palisade-proto/src/eventlog/os_ids.rs The rendered event-log XML namespace, which the OS matches byte for byte (#58)
 allow crates/palisade-fileid/tests/fixtures/package/os_publisher_ids.txt Publisher strings and IDs the OS reports for its own packages, the test vectors that pin the publisher ID algorithm (#53)
 allow .github/scripts/server-core-2022.image Exact upstream registry and digest for the Windows Server Core acceptance guest (#68)
+allow crates/palisade-agent/src/policy_cache/windows-os-publisher.txt Exact certificate publisher for the operating system image baseline.

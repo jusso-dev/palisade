@@ -598,7 +598,7 @@ mod windows {
         } else {
             // A container's writable layer need not expose a file USN.
             // If Windows can read one, the platform adapter must return it.
-            let native = std::process::Command::new("fsutil.exe")
+            let native = std::process::Command::new("fsutil")
                 .args(["usn", "readdata", &a])
                 .output()
                 .unwrap();
