@@ -332,9 +332,11 @@ mod tests {
         assert_eq!(read.case_sensitive_components(), [2]);
         assert!(read.fold_unknown());
         assert!(read.match_key().is_err());
-        // Without a final path: the normalised path as written.
         info.final_path = None;
         info.normalized = Some(r"C:\Src\x.exe".to_owned());
+        #[cfg(all(windows, feature = "os-trust"))]
+        assert!(info.rule_path().is_none());
+        info.claimed = true;
         assert!(!info.rule_path().unwrap().fold_unknown());
     }
 
@@ -1341,7 +1343,8 @@ pub struct PathInfo {
 impl PathInfo {
     /// The path rules about the opened file match: the final path when the
     /// OS gave one (its components are long names the OS expanded, so it
-    /// is marked as such), otherwise the normalised path as written.
+    /// is marked as such). A Windows opened file with no verified final
+    /// path has no rule path. A supplied name remains available for previews.
     pub(crate) fn rule_path(&self) -> Option<crate::fsctx::NormalizedPath> {
         if let Some(fp) = &self.final_path {
             let mut p = crate::fsctx::normalize_win32(fp).ok()?;
@@ -1354,6 +1357,10 @@ impl PathInfo {
                 p.mark_fold_unknown();
             }
             return Some(p);
+        }
+        #[cfg(all(windows, feature = "os-trust"))]
+        if !self.claimed {
+            return None;
         }
         crate::fsctx::normalize_win32(self.normalized.as_deref()?).ok()
     }
