@@ -640,7 +640,7 @@ jobs:
       # need a real VM are skipped with a reason. No artefact action is
       # allowed, so the reports go to the job log and summary rather than
       # an upload.
-      - run: cargo xtask vm hosted --current target/dist/current --next target/dist/next --out target/vm-results/hosted --corpus-command "cargo xtask gen-fileid-fixtures --require-osquery"
+      - run: cargo xtask vm hosted --current target/dist/current --next target/dist/next --out target/vm-results/hosted --offline-scan-script .github/scripts/offline-scan-roundtrip.py --corpus-command "cargo xtask gen-fileid-fixtures --require-osquery"
       - name: Record per-file OS reference fixtures
         if: ${{ !cancelled() && hashFiles('target/vm-results/hosted/corpus/os-reference.jsonl') != '' }}
         shell: pwsh

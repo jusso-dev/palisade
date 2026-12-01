@@ -248,6 +248,9 @@ pub enum VmCommand {
         /// PALISADE_CORPUS_OUT
         #[arg(long, value_name = "command")]
         corpus_command: Option<String>,
+        /// Python script to qualify the upgraded offline scanner against the dev server (#73)
+        #[arg(long, value_name = "file")]
+        offline_scan_script: Option<PathBuf>,
         /// Use this prebuilt dev server on a guest without a Rust toolchain
         #[arg(long, value_name = "exe")]
         server_exe: Option<PathBuf>,

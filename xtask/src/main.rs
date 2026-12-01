@@ -502,6 +502,7 @@ fn run_vm(command: cli::VmCommand) -> ExitCode {
             out,
             scenario,
             corpus_command,
+            offline_scan_script,
             server_exe,
             disposable,
         } => {
@@ -511,6 +512,7 @@ fn run_vm(command: cli::VmCommand) -> ExitCode {
                 out,
                 scenarios: scenario,
                 corpus_command,
+                offline_scan_script,
                 server_exe,
                 disposable,
             };
