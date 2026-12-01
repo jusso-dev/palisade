@@ -332,6 +332,20 @@ impl MemoryStore {
         }
     }
 
+    /// Latest check-in (or enrollment) for each unrevoked member of this group.
+    pub(crate) fn group_activity(
+        &self,
+        tenant: TenantId,
+        group: Uuid7,
+    ) -> BTreeMap<HostId, Timestamp> {
+        self.lock()
+            .devices
+            .values()
+            .filter(|d| d.tenant == tenant && d.group == group && !d.revoked)
+            .map(|d| (d.device, d.last_seen.unwrap_or(d.enrolled_at)))
+            .collect()
+    }
+
     /// Every enrolled device.
     #[must_use]
     pub fn devices(&self) -> Vec<DeviceRecord> {

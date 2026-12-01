@@ -303,7 +303,13 @@ impl DevServer {
         }
         let events_file = dir.join(EVENTS_FILE);
         write(&events_file, "", false)?;
-        let events = Arc::new(MemoryEvents::with_file(events_file.clone()));
+        let events = Arc::new(
+            MemoryEvents::with_file(events_file.clone()).with_propagation(
+                store.clone(),
+                repo.clone(),
+                clock.clone(),
+            ),
+        );
         service.set_events(events.clone());
         let inventory = Arc::new(MemoryDeviceInventory::default());
         service.set_inventory(inventory.clone());
