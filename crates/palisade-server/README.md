@@ -651,7 +651,9 @@ returns HTTP 404 for unknown devices, revoked devices, devices outside the
 granted group or tenant, and devices awaiting their first check-in.
 
 The JSON response contains the latest coarse `summary` and its server
-receipt time `received_at`. The `detail` and `detail_at` fields refer to
+receipt time `received_at`. The `mode` field contains the base mode, protection
+status and any time-box details from that same check-in. A missing mode report
+leaves `mode` null. The `detail` and `detail_at` fields refer to
 the latest check-in that included bounded diagnostics. Older agents can
 send just the summary. Both detail fields are null until the first detailed
 report arrives. The server scrubs diagnostic credentials before storage.

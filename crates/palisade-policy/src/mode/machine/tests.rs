@@ -507,6 +507,7 @@ fn a_gated_move_to_enforce_needs_a_readiness_ack() {
     let to_enforce = Request::new(Mode::Enforce, "admin");
     let acked = Request {
         readiness_ack: true,
+        reason: Some("Pilot devices have a staffed rollback window".into()),
         ..to_enforce.clone()
     };
     for from in [Mode::Disabled, Mode::Monitor, Mode::Audit, Mode::Learning] {
@@ -649,7 +650,7 @@ proptest! {
                             let gated = to == Mode::Enforce
                                 && governance.readiness_ack_required
                                 && !restores;
-                            prop_assert!(!gated || ack);
+                            prop_assert!(!gated || (ack && reason));
                             prop_assert_eq!(last.readiness_acked, gated);
                             changes
                         }

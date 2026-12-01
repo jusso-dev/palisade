@@ -717,12 +717,13 @@ async fn check_in(
         .and_then(comms::ImageOrigin::parse);
     // Health is diagnostic. Bound the wait even when the database stops
     // replying; the next full check-in carries current diagnostics again.
-    let health_write = svc.health().record(
+    let health_write = svc.health().record_with_mode(
         device.tenant,
         device.device,
         now,
         report.health,
         report.detail.as_ref(),
+        report.mode.as_ref(),
     );
     if !matches!(
         tokio::time::timeout(std::time::Duration::from_secs(1), health_write).await,

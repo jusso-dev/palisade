@@ -568,6 +568,7 @@ async fn authenticated_device_health_is_bounded_scrubbed_and_scoped() {
     assert!(initial["detail"].is_null() && initial["detail_at"].is_null());
     let mut wire: serde_json::Value = serde_json::from_slice(&check_in_body()).unwrap();
     wire["health"] = "degraded".into();
+    wire["mode"] = serde_json::json!({"mode":"audit", "status":"audit"});
     wire["detail"] = serde_json::json!({
         "state": "degraded", "protection": "audit_only",
         "degraded_reasons": ["retry after Bearer SensitiveHeader",
@@ -583,6 +584,7 @@ async fn authenticated_device_health_is_bounded_scrubbed_and_scoped() {
     assert!(!full.body.contains("Sensitive"));
     let full = full.json();
     assert_eq!(full["summary"], "degraded");
+    assert_eq!(full["mode"], wire["mode"]);
     assert_eq!(full["detail"]["subsystems"][0]["restarts"], 3);
     assert_eq!(
         full["detail"]["native_policies"]["policies"][0]["id"],
@@ -592,6 +594,7 @@ async fn authenticated_device_health_is_bounded_scrubbed_and_scoped() {
     assert_eq!(submit(check_in_body()).await.status, 200);
     let latest = get(tenant_reader.clone()).await.json();
     assert_eq!(latest["summary"], "healthy");
+    assert!(latest["mode"].is_null());
     assert_eq!(latest["detail"], full["detail"]);
     assert_eq!(latest["detail_at"], full["detail_at"]);
     let received: Timestamp = serde_json::from_value(latest["received_at"].clone()).unwrap();
@@ -1578,6 +1581,7 @@ async fn readiness_replays_ingested_events_against_the_published_policy() {
     assert_eq!(stored["would_block"], 8);
     assert_eq!(stored["devices"], 1);
     assert_eq!(stored["devices_ready"], 1, "1 a day is within 2 a day");
+    assert_eq!(stored["report"]["readiness_ack_required"], false);
     let report = &stored["report"];
     assert_eq!(report["policy"][1], 3);
     assert_eq!(report["totals"]["events"], 16);
@@ -1627,6 +1631,7 @@ async fn readiness_replays_ingested_events_against_the_published_policy() {
     .await
     .unwrap();
     assert_eq!(r.status, 201, "{}", r.body);
+    assert_eq!(r.json()["report"]["readiness_ack_required"], true);
     assert_eq!(
         r.json()["report"]["devices"][0]["reasons"],
         serde_json::json!(["too_many_would_blocks"])

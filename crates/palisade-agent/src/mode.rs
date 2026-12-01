@@ -97,6 +97,10 @@ impl TrustedTime {
     /// backwards since the anchor.
     #[must_use]
     pub fn now_secs(&self, now: MonotonicTime) -> Option<i64> {
+        self.now_micros(now).map(|us| us.div_euclid(1_000_000))
+    }
+
+    fn now_micros(&self, now: MonotonicTime) -> Option<i64> {
         let mut slot = self.slot();
         let a = (*slot)?;
         let Some(elapsed) = now.0.checked_sub(a.monotonic.0) else {
@@ -109,7 +113,7 @@ impl TrustedTime {
         let micros = a
             .server_micros
             .saturating_add(i64::try_from(elapsed).unwrap_or(i64::MAX));
-        Some(micros.div_euclid(1_000_000))
+        Some(micros)
     }
 }
 
@@ -299,7 +303,10 @@ impl ModeController {
     /// time `now`, and emits an event if the base mode changed. Returns
     /// the health to report.
     pub fn apply(&self, policy: &Policy, version: u64, now: MonotonicTime) -> Health {
-        let trusted = self.trusted.now_secs(now);
+        self.apply_at(policy, version, self.trusted.now_secs(now))
+    }
+
+    fn apply_at(&self, policy: &Policy, version: u64, trusted: Option<i64>) -> Health {
         let (mode, boxed) = time_box::base_mode(policy, trusted);
         let next = Applied {
             mode,
@@ -361,12 +368,27 @@ impl ModeController {
     /// Returns the health, and how long until the time box next starts or
     /// ends, if it will.
     pub fn tick(&self, cache: &PolicyCache) -> (Health, Option<u64>) {
+        let (health, next) = self.tick_with_deadline(cache);
+        (
+            health,
+            next.map(|wait| wait.as_secs() + u64::from(wait.subsec_nanos() != 0)),
+        )
+    }
+
+    fn tick_with_deadline(&self, cache: &PolicyCache) -> (Health, Option<Duration>) {
         let active = cache.current();
         let snapshot = active.policy();
         let policy = &snapshot.policy().document().policy;
-        let now = self.clock.monotonic();
-        let health = self.apply(policy, active.policy_version(), now);
-        let next = time_box::next_change(policy, self.trusted.now_secs(now));
+        let micros = self.trusted.now_micros(self.clock.monotonic());
+        let secs = micros.map(|us| us.div_euclid(1_000_000));
+        let health = self.apply_at(policy, active.policy_version(), secs);
+        let next = micros.and_then(|us| {
+            let seconds = time_box::next_change(policy, secs)?;
+            Some(
+                Duration::from_secs(seconds)
+                    - Duration::from_micros(us.rem_euclid(1_000_000).unsigned_abs()),
+            )
+        });
         (health, next)
     }
 }
@@ -415,12 +437,9 @@ impl ModeSubsystem {
     }
 
     fn tick(&self) -> Duration {
-        let (h, next) = self.controller.tick(&self.cache);
+        let (h, next) = self.controller.tick_with_deadline(&self.cache);
         *self.health.lock().unwrap_or_else(PoisonError::into_inner) = h;
-        next.map_or(TICK_INTERVAL, |s| {
-            // Wake just after the change, and never later than the tick.
-            Duration::from_secs(s.saturating_add(1)).min(TICK_INTERVAL)
-        })
+        next.unwrap_or(TICK_INTERVAL).min(TICK_INTERVAL)
     }
 }
 

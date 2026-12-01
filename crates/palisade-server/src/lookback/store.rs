@@ -63,6 +63,8 @@ impl StoredReport {
         created_at: i64,
         report: &super::Report,
     ) -> Result<Self, String> {
+        let mut evidence = serde_json::to_value(report).map_err(|e| e.to_string())?;
+        evidence["readiness_ack_required"] = serde_json::json!(report.readiness_ack_required());
         Ok(Self {
             id,
             group,
@@ -72,7 +74,7 @@ impl StoredReport {
             devices: (report.devices.len() + report.devices_without_events.len()) as u64,
             devices_ready: report.devices_ready,
             would_block: report.totals.would_block,
-            report: serde_json::to_value(report).map_err(|e| e.to_string())?,
+            report: evidence,
         })
     }
 

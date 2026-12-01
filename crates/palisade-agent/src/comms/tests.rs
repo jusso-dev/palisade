@@ -193,6 +193,7 @@ struct State {
     devices: BTreeMap<HostId, (Vec<u8>, Sha256Hex, bool)>,
     enrol_validity: Option<Validity>,
     renewal: Option<renewal::Receipt>,
+    server_time: Option<Timestamp>,
     /// The trust version the server offers.
     trust_version: u64,
     /// The policy envelope and version published for the device.
@@ -395,7 +396,7 @@ impl Server {
                 s.check_ins.push(serde_json::from_slice(body).unwrap());
                 let commands = std::mem::take(&mut s.commands);
                 let reply = CheckInResponse {
-                    server_time: now(),
+                    server_time: s.server_time.unwrap_or_else(now),
                     policy_version: s.policy.as_ref().map(|p| p.0),
                     bundle_hash: s.policy.as_ref().map(|p| p.1),
                     trust_version: s.trust_version,
@@ -760,14 +761,14 @@ fn policy_envelope_for(
     pki: &Pki,
     version: u64,
     scope: palisade_policy::bundle::TargetScope,
-    configure: impl FnOnce(&mut palisade_policy::model::PolicySettings),
+    configure: impl FnOnce(&mut palisade_policy::model::PolicyDocument),
 ) -> (Sha256Hex, Vec<u8>) {
     use palisade_policy::bundle::{Body, Header, PolicyBundle, SourceRevisions, Target};
     use palisade_policy::test_util::{PolicyBuilder, RuleBuilder, RuleSetBuilder, hash};
     let mut doc = PolicyBuilder::new()
         .rule_set(RuleSetBuilder::allowlist(1).rule(RuleBuilder::allow(1, hash('a'))))
         .build();
-    configure(&mut doc.policy.settings);
+    configure(&mut doc);
     let header = Header::new(
         Target {
             tenant: uuid(TENANT),
@@ -1901,7 +1902,7 @@ async fn check_in_uploads_identities_and_requested_files_over_mtls() {
             &env.server.pki,
             version,
             palisade_policy::bundle::TargetScope::Device(uuid(DEVICE)),
-            |s| s.file_upload = settings,
+            |doc| doc.policy.settings.file_upload = settings,
         );
         let mut state = env.server.state.lock().unwrap();
         state.trust_version = 2;
@@ -2253,7 +2254,7 @@ async fn a_non_push_agent_activates_a_publication_on_its_next_ten_second_poll() 
             &env.server.pki,
             version,
             palisade_policy::bundle::TargetScope::Device(uuid(DEVICE)),
-            |s| s.comms = Some(settings.clone()),
+            |doc| doc.policy.settings.comms = Some(settings.clone()),
         );
         let mut state = env.server.state.lock().unwrap();
         state.trust_version = 2;
@@ -2295,3 +2296,5 @@ async fn a_non_push_agent_activates_a_publication_on_its_next_ten_second_poll() 
     service.await.unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+mod mode_lifecycle;
