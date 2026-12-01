@@ -2655,6 +2655,39 @@ async fn pg_device_inventory_enforces_rls_and_tombstones() {
     assert_eq!(snap.files[0].fixed_volume, Some(true));
     assert_eq!(snap.files[0].user_writable, Some(false));
 
+    let clone = HostId(Uuid7::from_bytes(*id(0xc5).as_bytes()).unwrap());
+    assert!(
+        !store
+            .seed_template(tenant(b), clone, dev, (1, 3), 10, ts(15))
+            .await
+            .unwrap()
+    );
+    assert!(
+        !store
+            .seed_template(tenant(a), clone, dev, (1, 2), 10, ts(15))
+            .await
+            .unwrap()
+    );
+    assert!(
+        store
+            .seed_template(tenant(a), clone, dev, (1, 3), 10, ts(15))
+            .await
+            .unwrap()
+    );
+    assert!(
+        !store
+            .seed_template(tenant(a), clone, dev, (1, 3), 11, ts(15))
+            .await
+            .unwrap()
+    );
+    let copy = store
+        .device_inventory(tenant(a), clone)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!((copy.generation, copy.acked_seq), (10, 1));
+    assert_eq!(copy.files, snap.files);
+
     let mut conn = f.owner_conn().await;
     assert!(db::verify_structure(&mut conn).await.unwrap().is_empty());
     conn.close().await.unwrap();
@@ -2800,6 +2833,8 @@ async fn pg_enrol_store_enforces_rls_cert_rotation_and_nonces() {
         serial: vec![1, 2, 3],
         key_protection: KeyProtection::Software,
         hostname: "ws-pg-01".to_owned(),
+        vdi_clone: false,
+        template_id: None,
         enrolled_at: ts(10),
         last_seen: None,
         revoked: false,
@@ -2821,6 +2856,59 @@ async fn pg_enrol_store_enforces_rls_cert_rotation_and_nonces() {
     );
     assert!(store.touch(tenant(a), dev_id, ts(20)).await.unwrap());
     assert!(!store.touch(tenant(b), dev_id, ts(25)).await.unwrap());
+    let child_id = HostId(Uuid7::from_bytes(*id(0xd2).as_bytes()).unwrap());
+    let child = DeviceRecord {
+        device: child_id,
+        key_sha256: Sha256Hex::from_bytes([0x25; 32]),
+        serial: vec![8, 9, 1],
+        hostname: "clone".into(),
+        ..rec.clone()
+    };
+    store.add_device(&child).await.unwrap();
+    let foreign_id = HostId(group(id(0xd3)));
+    store
+        .add_device(&DeviceRecord {
+            device: foreign_id,
+            tenant: tenant(b),
+            group: group(gb),
+            ..child.clone()
+        })
+        .await
+        .unwrap();
+    let origin = Some(palisade_proto::comms::ImageOrigin::Template(dev_id));
+    assert!(
+        !store
+            .touch_with_origin(tenant(b), child_id, ts(25), origin)
+            .await
+            .unwrap()
+    );
+    for invalid in [child_id, foreign_id] {
+        store
+            .touch_with_origin(
+                tenant(a),
+                child_id,
+                ts(25),
+                Some(palisade_proto::comms::ImageOrigin::Template(invalid)),
+            )
+            .await
+            .unwrap();
+        let claim = store.device(tenant(a), child_id).await.unwrap().unwrap();
+        assert!(claim.vdi_clone && claim.template_id.is_none());
+    }
+    store
+        .touch_with_origin(tenant(a), child_id, ts(25), origin)
+        .await
+        .unwrap();
+    store.touch(tenant(a), child_id, ts(26)).await.unwrap();
+    assert_eq!(
+        store
+            .device(tenant(a), child_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .template_id,
+        Some(dev_id)
+    );
     assert_eq!(
         store
             .device(tenant(a), dev_id)

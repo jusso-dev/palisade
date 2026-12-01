@@ -31,24 +31,13 @@ impl AgentService for Service {
         &self,
         request: Request<CheckInReport>,
     ) -> Result<Response<CheckInReply>, Status> {
-        use axum::http::HeaderMap;
         self.authenticate_probe(&request)?;
         let cert = request
             .extensions()
             .get::<ClientCert>()
             .cloned()
             .map(Extension);
-        let mut headers = HeaderMap::new();
-        if request
-            .metadata()
-            .get("palisade-defer-uploads")
-            .is_some_and(|h| h == "1")
-        {
-            headers.insert(
-                "palisade-defer-uploads",
-                axum::http::HeaderValue::from_static("1"),
-            );
-        }
+        let headers = request.metadata().clone().into_headers();
         let body = serde_json::to_vec(&request.into_inner())
             .map_err(|_| Status::invalid_argument("invalid check-in report"))?;
         let reply = super::check_in(State(Arc::clone(&self.0)), cert, headers, body.into()).await;

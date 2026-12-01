@@ -36,7 +36,7 @@ use palisade_fileid::identity::{
     FileIdentity, IdentityContext, MASQUERADE_THRESHOLD, MAX_IN_MEMORY, ProtectedList, Tier, Tiers,
     identify,
 };
-use palisade_policy::context::{EvaluationContext, UserContext};
+use palisade_policy::context::{EvaluationContext, SessionContext, SessionType, UserContext};
 use palisade_policy::decision::{Decision, Outcome as PolicyOutcome, TraceId};
 use palisade_policy::demand::FactSet;
 use palisade_policy::engine::{self, Outcome as EngineOutcome};
@@ -45,7 +45,7 @@ use palisade_policy::mode::DeviceState;
 use palisade_policy::model::{Field as PolicyField, ObjectType};
 use palisade_proto::events::{
     Event, EventMode, EventType, File, Hashes, LongText, Name, Outcome as EventOutcome, PolicyRef,
-    Sha256Hex, Sid, Timestamp, User,
+    Sha256Hex, TerminalSessionKind, Timestamp, User,
 };
 
 use super::output::{ImageKind, ImageLoad, TelemetryEvent, TelemetrySink, start_fields};
@@ -342,10 +342,29 @@ fn user_context(
     }
 }
 
+fn session_context(user: Option<&User>) -> SessionContext {
+    let session = user.and_then(|u| u.session.as_ref());
+    let remote = session.filter(|s| s.kind == TerminalSessionKind::RemoteDesktop);
+    SessionContext {
+        id: user.and_then(|u| u.session_id),
+        session_type: session.map(|s| match s.kind {
+            TerminalSessionKind::Console => SessionType::Console,
+            TerminalSessionKind::RemoteDesktop => SessionType::Rdp,
+            TerminalSessionKind::Services => SessionType::Service,
+        }),
+        is_remote: session.map(|s| s.kind == TerminalSessionKind::RemoteDesktop),
+        client_hostname: remote
+            .and_then(|s| s.client_hostname.as_ref())
+            .map(ToString::to_string),
+        client_ip: remote.and_then(|s| s.client_ip).map(|ip| ip.0),
+    }
+}
+
 #[derive(Clone, Debug)]
 struct TrackedProcess {
     image_path: String,
     token: Arc<super::tree::TokenFacts>,
+    user: Option<User>,
     learned: bool,
 }
 
@@ -506,13 +525,19 @@ impl ExecutionEvaluator {
                     "Process pid={} was created by pid={} instead of recorded parent pid={}.",
                     child.pid, creator.pid, parent_pid
                 );
-                if let Some(e) = new_event(
+                if let Some(mut e) = new_event(
                     EventType::AgentTamper,
                     EventOutcome::Info,
                     "parent_spoof",
                     &msg,
                     at,
                 ) {
+                    e.user = self
+                        .processes
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .get(child)
+                        .and_then(|p| p.user.clone());
                     out.events.push(e);
                 }
                 out
@@ -546,7 +571,9 @@ impl ExecutionEvaluator {
             learning.process_started(&view, path, &self.variables);
         }
 
-        let context = user_context(&process.token, &active, state, trusted_secs);
+        let user = super::output::process_user(process, process.session.clone());
+        let mut context = user_context(&process.token, &active, state, trusted_secs);
+        context.session = session_context(user.as_ref());
 
         let (identity, bridged, decision) = self.resolve_and_evaluate(
             &active,
@@ -593,6 +620,7 @@ impl ExecutionEvaluator {
             TrackedProcess {
                 image_path: path.to_owned(),
                 token: Arc::new(process.token.clone()),
+                user: user.clone(),
                 learned,
             },
         );
@@ -609,17 +637,7 @@ impl ExecutionEvaluator {
             )
         {
             ev.process = Some(start_fields(process, ancestry.first().copied()));
-            ev.user = process
-                .token
-                .user_sid
-                .as_deref()
-                .and_then(|s| s.parse::<Sid>().ok())
-                .map(|sid| User {
-                    sid: Some(sid),
-                    session_id: process.session_id,
-                    elevated: process.token.elevated,
-                    ..User::default()
-                });
+            ev.user = user.clone();
             out.events.push(ev);
         }
 
@@ -628,7 +646,7 @@ impl ExecutionEvaluator {
             .is_some_and(|id| id.masquerade.score >= MASQUERADE_THRESHOLD)
         {
             let msg = format!("Masquerade signal detected on executed image `{path}`.");
-            if let Some(ev) = new_event(
+            if let Some(mut ev) = new_event(
                 EventType::AgentTamper,
                 EventOutcome::Info,
                 "masquerade",
@@ -638,6 +656,7 @@ impl ExecutionEvaluator {
                 self.counters
                     .image_mismatches
                     .fetch_add(1, Ordering::Relaxed);
+                ev.user = user;
                 out.events.push(ev);
             }
         }
@@ -674,13 +693,14 @@ impl ExecutionEvaluator {
                 "Loaded executable image `{path}` disagrees with process start image `{}`.",
                 proc_rec.image_path
             );
-            if let Some(ev) = new_event(
+            if let Some(mut ev) = new_event(
                 EventType::AgentTamper,
                 EventOutcome::Info,
                 "image_mismatch",
                 &msg,
                 at,
             ) {
+                ev.user = load.user.as_deref().cloned();
                 out.events.push(ev);
             }
         }
@@ -694,11 +714,25 @@ impl ExecutionEvaluator {
         let active = self.policy_cache.current();
         let state = self.device_state(&active);
         let trusted_secs = self.trusted_now_secs();
-        let context = tracked
+        let reported_sid = load
+            .user
+            .as_deref()
+            .and_then(|u| u.sid.as_ref())
+            .map(ToString::to_string);
+        let mut context = tracked
             .as_ref()
-            .map_or_else(EvaluationContext::default, |process| {
-                user_context(&process.token, &active, state, trusted_secs)
+            .filter(|p| {
+                reported_sid
+                    .as_ref()
+                    .is_none_or(|sid| p.token.user_sid.as_ref() == Some(sid))
+            })
+            .map_or_else(EvaluationContext::default, |p| {
+                user_context(&p.token, &active, state, trusted_secs)
             });
+        if let Some(sid) = reported_sid {
+            context.user.sid = Some(sid);
+        }
+        context.session = session_context(load.user.as_deref());
         let user_sid = context.user.sid.clone();
         let pe_hint = if load.checksum != 0 || load.time_date_stamp != 0 {
             Some((load.checksum, load.time_date_stamp))
@@ -737,7 +771,7 @@ impl ExecutionEvaluator {
         }
 
         if let Some(ref dec) = decision
-            && let Some(ev) = build_decision_event(
+            && let Some(mut ev) = build_decision_event(
                 event_type,
                 object_type,
                 &active,
@@ -747,6 +781,7 @@ impl ExecutionEvaluator {
                 at,
             )
         {
+            ev.user = load.user.as_deref().cloned();
             out.events.push(ev);
         }
         out.decision = decision;
@@ -1076,6 +1111,40 @@ mod tests {
     fn empty_id() -> FileIdentity {
         let ctx = IdentityContext::untrusted(0);
         identify_bytes(b"", None, Tiers::EMPTY, &ctx)
+    }
+
+    #[test]
+    fn policy_receives_remote_client_and_partial_session_facts() {
+        let user = User {
+            session_id: Some(42),
+            session: Some(palisade_proto::events::TerminalSession {
+                kind: TerminalSessionKind::RemoteDesktop,
+                client_hostname: Some(Name::new("CLIENT-42").unwrap()),
+                client_ip: Some("2001:db8::42".parse().unwrap()),
+                client_build: Some(20348),
+            }),
+            ..User::default()
+        };
+        assert_eq!(
+            session_context(Some(&user)),
+            SessionContext {
+                id: Some(42),
+                session_type: Some(SessionType::Rdp),
+                is_remote: Some(true),
+                client_hostname: Some("CLIENT-42".into()),
+                client_ip: "2001:db8::42".parse().ok(),
+            }
+        );
+        assert_eq!(
+            session_context(Some(&User {
+                session: None,
+                ..user
+            })),
+            SessionContext {
+                id: Some(42),
+                ..SessionContext::default()
+            }
+        );
     }
 
     #[test]

@@ -261,6 +261,7 @@ fn user(token: &TokenInfo, account: Option<&AccountName>) -> Result<User, Simula
             .map(name)
             .transpose()?,
         upn: None,
+        session: None,
         session_id: Some(token.session_id),
         logon_id: None,
         logon_type: Some(match token.session_kind {
@@ -549,6 +550,7 @@ fn add_process(
     platform.processes.start(ProcessRecord {
         key,
         parent_pid: parent,
+        machine: None,
         image_path: image.to_owned(),
         command_line: command_line.map(str::to_owned),
     });

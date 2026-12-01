@@ -380,7 +380,7 @@ async fn grpc_policy_nudge_reaches_the_enrolled_device_and_it_fetches_the_signed
         Subscribe, agent_service_client::AgentServiceClient, nudge::Kind,
     };
     let env = start().await;
-    let (mtls, _) = enrolled(&env, 80).await;
+    let (mtls, device) = enrolled(&env, 80).await;
     let mut config = (*mtls).clone();
     config.alpn_protocols = vec![b"h2".to_vec()];
     let config = Arc::new(config);
@@ -428,7 +428,13 @@ async fn grpc_policy_nudge_reaches_the_enrolled_device_and_it_fetches_the_signed
         rpc.check_in(probe).await.unwrap_err().code(),
         tonic::Code::InvalidArgument
     );
-    let reply = rpc.check_in(report).await.unwrap();
+    let mut request = tonic::Request::new(report);
+    request.metadata_mut().insert(
+        palisade_proto::comms::IMAGE_ORIGIN_HEADER,
+        tonic::metadata::MetadataValue::from_static("unregistered"),
+    );
+    let reply = rpc.check_in(request).await.unwrap();
+    assert!(env.dev.store.devices().iter().any(|d| d.device == device && d.vdi_clone));
     assert_eq!(reply.metadata().get("palisade-upload").unwrap(), "zstd");
     assert_eq!(reply.metadata().get("palisade-push").unwrap(), "grpc");
     let latest: CheckInResponse =

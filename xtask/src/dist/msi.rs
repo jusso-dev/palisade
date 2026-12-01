@@ -689,8 +689,11 @@ mod tests {
     /// Server Core has no desktop shell, so nothing starts the notifier
     /// there (#68), whatever `NO_TRAY` says.
     #[test]
-    fn server_core_never_starts_the_notifier() {
+    fn server_core_omits_the_notifier_and_its_autostart() {
         let wxs = source(SOURCES[0]);
+        assert!(wxs.contains(
+            r#"<Component Id="Tray" Directory="INSTALLFOLDER" Transitive="yes" Condition="NOT (INSTALLATION_TYPE = &quot;Server Core&quot;)">"#
+        ));
         assert!(wxs.contains(
             r#"<Component Id="TrayAutostart" Directory="INSTALLFOLDER" Transitive="yes" Condition="NOT (NO_TRAY = &quot;1&quot;) AND NOT (INSTALLATION_TYPE = &quot;Server Core&quot;)">"#
         ));

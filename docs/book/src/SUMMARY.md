@@ -103,6 +103,7 @@
     - [Script](reference/generated/events/script.md)
     - [Signer](reference/generated/events/signer.md)
     - [Source](reference/generated/events/source.md)
+    - [TerminalSession](reference/generated/events/terminal-session.md)
     - [Value types](reference/generated/events/types.md)
     - [User](reference/generated/events/user.md)
     - [VersionInfo](reference/generated/events/version-info.md)

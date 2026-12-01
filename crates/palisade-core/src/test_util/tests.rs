@@ -14,6 +14,7 @@ fn record(pid: u32, created: i64, parent: Option<u32>, image: &str) -> ProcessRe
             created: UtcTime(created),
         },
         parent_pid: parent,
+        machine: None,
         image_path: image.to_string(),
         command_line: None,
     }

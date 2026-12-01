@@ -266,7 +266,7 @@ fn process() -> BoxedStrategy<Process> {
                 process_key: key,
                 image_path: image,
             });
-            build_process!(Process, own, { parent, grandparent })
+            build_process!(Process, own, { parent, grandparent, process_arch: None, emulated: None })
         })
         .boxed()
 }
@@ -532,6 +532,7 @@ fn user() -> BoxedStrategy<User> {
                 name,
                 domain,
                 upn,
+                session: None,
                 session_id: session,
                 logon_id: logon,
                 logon_type: lt,

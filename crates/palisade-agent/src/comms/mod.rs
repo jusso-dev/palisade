@@ -198,7 +198,17 @@ pub async fn load_or_enrol(
     now: Timestamp,
 ) -> Result<(Identity, IdentityStore), StartError> {
     let store = IdentityStore::new(&config.data_dir, protector);
-    if let Some(identity) = store.load().map_err(StartError::Identity)? {
+    load_or_enrol_with_store(config, store, facts, now).await
+}
+
+async fn load_or_enrol_with_store(
+    config: &CommsConfig,
+    store: IdentityStore,
+    facts: DeviceFacts,
+    now: Timestamp,
+) -> Result<(Identity, IdentityStore), StartError> {
+    if let Some(identity) = store.prepare_enrol().map_err(StartError::Identity)? {
+        store.finish_enrol().map_err(StartError::Identity)?;
         return Ok((identity, store));
     }
     let enrol = config.enrol.as_ref().ok_or(StartError::NotEnrolled)?;
@@ -208,6 +218,7 @@ pub async fn load_or_enrol(
     store
         .save(&identity, &pkcs8)
         .map_err(StartError::Identity)?;
+    store.finish_enrol().map_err(StartError::Identity)?;
     tracing::info!(
         event = "enrol.succeeded",
         device = %identity.device.0,
@@ -268,6 +279,10 @@ pub fn context(
         .map_err(StartError::BadIdentity)?;
     let store = Arc::new(store);
     let renew_store = Arc::clone(&store);
+    let origin = store.image_origin().unwrap_or_else(|e| {
+        tracing::warn!(error=%e,"cannot read clone provenance");
+        None
+    });
     use palisade_core::platform::Environment as _;
     let os_build = crate::platform::StdEnvironment::default()
         .os_version()
@@ -275,7 +290,8 @@ pub fn context(
         .and_then(|os| Text::new(os.to_string()).ok());
     Ok(CheckInContext {
         client: Client::new(endpoint, tls, config.proxy.clone())
-            .with_bypass(config.no_proxy.clone()),
+            .with_bypass(config.no_proxy.clone())
+            .with_image_origin(origin),
         anchor,
         trust,
         cache,

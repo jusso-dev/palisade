@@ -57,6 +57,7 @@ struct CmdLine;
 impl Enricher for CmdLine {
     fn enrich(&self, key: ProcessKey) -> Enrichment {
         Enrichment {
+            machine: None,
             command_line: Some(format!("cmd /c echo {}", key.pid)),
             token: None,
         }

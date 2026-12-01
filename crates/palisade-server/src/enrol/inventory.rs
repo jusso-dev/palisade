@@ -17,7 +17,8 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use palisade_proto::comms::ErrorCode;
 use palisade_proto::comms::inventory::{
-    BatchKind, DeltaOp, InventoryBatch, InventoryReply, MAX_INVENTORY_BODY,
+    BatchKind, DeltaOp, InventoryBatch, InventoryReply, MAX_INVENTORY_BODY, TemplateInventory,
+    template_fingerprint,
 };
 use palisade_proto::events::{HostId, Sha256Hex, TenantId, Timestamp, Uuid7};
 use sqlx::types::Uuid;
@@ -78,6 +79,19 @@ pub struct DeviceInventorySnapshot {
 
 /// Tenant-scoped storage for full per-device file inventories (#480).
 pub trait DeviceInventoryStore: Send + Sync + std::fmt::Debug {
+    /// Atomically copies the exact active template generation and sequence
+    /// into a previously uninitialised clone. A concurrent template update or
+    /// existing clone state declines the copy.
+    fn seed_template(
+        &self,
+        tenant: TenantId,
+        child: HostId,
+        template: HostId,
+        revisions: (u64, u64),
+        generation: u64,
+        now: Timestamp,
+    ) -> BoxFuture<'_, Result<bool, DbError>>;
+
     /// Applies one resumable snapshot or delta batch for `device` under
     /// `tenant` at `now`.
     fn apply_batch<'a>(
@@ -210,6 +224,38 @@ fn apply_entries_in_place(
 }
 
 impl DeviceInventoryStore for MemoryDeviceInventory {
+    fn seed_template(
+        &self,
+        tenant: TenantId,
+        child: HostId,
+        template: HostId,
+        revisions: (u64, u64),
+        generation: u64,
+        _now: Timestamp,
+    ) -> BoxFuture<'_, Result<bool, DbError>> {
+        Box::pin(async move {
+            let mut state = self.lock();
+            let Some(parent) = state.devices.get(&(tenant, template)) else {
+                return Ok(false);
+            };
+            if state.devices.contains_key(&(tenant, child))
+                || !parent.complete
+                || (parent.active_generation, parent.active_seq) != revisions
+            {
+                return Ok(false);
+            }
+            let fresh = DeviceState {
+                active: parent.active.clone(),
+                active_generation: generation,
+                active_seq: 1,
+                complete: true,
+                ..DeviceState::default()
+            };
+            state.devices.insert((tenant, child), fresh);
+            Ok(true)
+        })
+    }
+
     fn apply_batch<'a>(
         &'a self,
         tenant: TenantId,
@@ -519,6 +565,70 @@ async fn apply_entries_pg(
 }
 
 impl DeviceInventoryStore for PgDeviceInventory {
+    fn seed_template(
+        &self,
+        tenant: TenantId,
+        child: HostId,
+        template: HostId,
+        revisions: (u64, u64),
+        generation: u64,
+        now: Timestamp,
+    ) -> BoxFuture<'_, Result<bool, DbError>> {
+        Box::pin(async move {
+            let (t, child, parent) = (uuid(tenant.0), uuid(child.0), uuid(template.0));
+            let generation = to_i64(generation, "clone generation")?;
+            let parent_generation = to_i64(revisions.0, "template generation")?;
+            let parent_seq = to_i64(revisions.1, "template sequence")?;
+            let mut tx = self.db.tenant_tx(&scope(tenant)).await?;
+            let count: Option<i64> = sqlx::query_scalar(
+                "SELECT active_count FROM palisade.device_inventory_state
+                 WHERE tenant_id=$1 AND device_id=$2 AND complete
+                   AND active_generation=$3 AND active_seq=$4 FOR SHARE",
+            )
+            .bind(t)
+            .bind(parent)
+            .bind(parent_generation)
+            .bind(parent_seq)
+            .fetch_optional(tx.conn())
+            .await?;
+            let Some(count) = count else { return Ok(false) };
+            let inserted = sqlx::query(
+                "INSERT INTO palisade.device_inventory_state
+                 (tenant_id,device_id,active_generation,active_seq,active_count,complete,updated_at)
+                 VALUES ($1,$2,$3,1,$4,true,'epoch'::timestamptz + $5 * interval '1 microsecond')
+                 ON CONFLICT (tenant_id,device_id) DO NOTHING",
+            )
+            .bind(t)
+            .bind(child)
+            .bind(generation)
+            .bind(count)
+            .bind(now.unix_micros())
+            .execute(tx.conn())
+            .await?;
+            if inserted.rows_affected() == 0 {
+                return Ok(false);
+            }
+            sqlx::query(
+                "INSERT INTO palisade.device_inventory_file
+                 (tenant_id,device_id,generation,path_hash,path,sha256,authenticode_sha256,
+                  size_bytes,fixed_volume,user_writable,observed_at)
+                 SELECT tenant_id,$2,$3,path_hash,path,sha256,authenticode_sha256,
+                        size_bytes,fixed_volume,user_writable,observed_at
+                 FROM palisade.device_inventory_file
+                 WHERE tenant_id=$1 AND device_id=$4 AND generation=$5 AND removed_at IS NULL",
+            )
+            .bind(t)
+            .bind(child)
+            .bind(generation)
+            .bind(parent)
+            .bind(parent_generation)
+            .execute(tx.conn())
+            .await?;
+            tx.commit().await?;
+            Ok(true)
+        })
+    }
+
     fn apply_batch<'a>(
         &'a self,
         tenant: TenantId,
@@ -819,6 +929,91 @@ impl DeviceInventoryStore for PgDeviceInventory {
     }
 }
 
+/// Seed only the authenticated device's inventory. Responses contain no file
+/// names, hashes or other data from its claimed template.
+pub(super) async fn seed(
+    State(svc): State<Arc<EnrolService>>,
+    cert: Option<Extension<ClientCert>>,
+    body: Bytes,
+) -> Response {
+    let child = match svc.device(cert.as_ref().map(|Extension(c)| c)) {
+        Ok(d) => d,
+        Err(r) => return r.into_response(),
+    };
+    let Some(store) = svc.inventory_store() else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let Some(template) = child
+        .template_id
+        .and_then(|id| svc.store.device(id))
+        .filter(|t| t.device != child.device && t.tenant == child.tenant && t.group == child.group)
+    else {
+        return StatusCode::CONFLICT.into_response();
+    };
+    if body.len() > 512 {
+        return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+    }
+    let Ok(request) = serde_json::from_slice::<TemplateInventory>(&body) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    if request.generation == 0 || request.generation > i64::MAX.unsigned_abs() {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    let result = seed_verified(
+        store.as_ref(),
+        child.tenant,
+        child.device,
+        template.device,
+        &request,
+        svc.clock.now(),
+    )
+    .await;
+    match result {
+        Ok(true) => StatusCode::NO_CONTENT.into_response(),
+        Ok(false) => StatusCode::CONFLICT.into_response(),
+        Err(e) => {
+            tracing::error!(error = %e, "cannot initialise clone inventory");
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
+    }
+}
+
+async fn seed_verified(
+    store: &dyn DeviceInventoryStore,
+    tenant: TenantId,
+    child: HostId,
+    template: HostId,
+    request: &TemplateInventory,
+    now: Timestamp,
+) -> Result<bool, DbError> {
+    let Some(snapshot) = store.device_inventory(tenant, template).await? else {
+        return Ok(false);
+    };
+    let fingerprint = template_fingerprint(snapshot.files.iter().map(|f| {
+        (
+            f.path.as_str(),
+            f.sha256,
+            f.authenticode_sha256,
+            f.size,
+            f.fixed_volume,
+            f.user_writable,
+        )
+    }));
+    if fingerprint != request.fingerprint {
+        return Ok(false);
+    }
+    store
+        .seed_template(
+            tenant,
+            child,
+            template,
+            (snapshot.generation, snapshot.acked_seq),
+            request.generation,
+            now,
+        )
+        .await
+}
+
 /// `POST /v1/inventory` on the mTLS agent listener (#480).
 pub(super) async fn ingest(
     State(svc): State<Arc<EnrolService>>,
@@ -895,6 +1090,55 @@ mod tests {
             user_writable: None,
             observed_at: ts(200),
         }
+    }
+
+    #[tokio::test]
+    async fn a_clone_must_prove_every_template_fact_before_copying() {
+        let store = MemoryDeviceInventory::default();
+        let tenant = TenantId(id(1));
+        let (parent, child) = (HostId(id(2)), HostId(id(3)));
+        let file = present(r"C:\service.exe", 4, true, false);
+        let batch = InventoryBatch {
+            generation: 7,
+            seq: 1,
+            kind: BatchKind::Snapshot { final_batch: true },
+            entries: BoundedVec::new(vec![file.clone()]).unwrap(),
+        };
+        store
+            .apply_batch(tenant, parent, &batch, ts(1))
+            .await
+            .unwrap();
+        let offer = |writable| TemplateInventory {
+            generation: 9,
+            fingerprint: template_fingerprint(std::iter::once((
+                file.path.as_str(),
+                file.sha256.unwrap(),
+                file.authenticode_sha256,
+                file.size,
+                file.fixed_volume,
+                Some(writable),
+            ))),
+        };
+        assert!(
+            !seed_verified(&store, tenant, child, parent, &offer(true), ts(2))
+                .await
+                .unwrap()
+        );
+        assert!(store.snapshot(tenant, child).is_none());
+        assert!(
+            seed_verified(&store, tenant, child, parent, &offer(false), ts(3))
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            store.snapshot(tenant, child).unwrap().files,
+            store.snapshot(tenant, parent).unwrap().files
+        );
+        assert!(
+            !seed_verified(&store, tenant, child, parent, &offer(false), ts(4))
+                .await
+                .unwrap()
+        );
     }
 
     #[tokio::test]

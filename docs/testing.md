@@ -334,7 +334,7 @@ hypervisor back ends, image builds and scenario DSL that the rest of #26 describ
 | Scenario | Why not on a hosted runner |
 |---|---|
 | `reboot-persistence` | A reboot ends the job |
-| `server-core` | Hosted images are Desktop Experience |
+| `server-core` | A full machine boot needs a VM. The hosted x64 package job separately runs the agent tests, MSI smoke test and service integration harness in a pinned Server Core 2022 container. |
 | `domain-controller` | Needs a domain controller VM |
 | `rds-session-host` | Needs a multi-session host with several users |
 | `sysprep-clone` | Needs sysprep and a second VM |

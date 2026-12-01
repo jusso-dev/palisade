@@ -110,6 +110,43 @@ pub const PATH_ENROL: &str = "/v1/enrol";
 pub const PATH_RENEW: &str = "/v1/renew";
 /// The check-in endpoint (POST, mTLS).
 pub const PATH_CHECKIN: &str = "/v1/checkin";
+
+/// Optional image provenance on an authenticated check-in. Legacy servers
+/// ignore the header and receive the same strict v1 JSON body.
+pub const IMAGE_ORIGIN_HEADER: &str = "palisade-image-origin";
+
+/// A clone's self-reported template. It grants no access to the template.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImageOrigin {
+    /// The image was sealed before it had a server-assigned device ID.
+    Unregistered,
+    /// Device ID of the enrolled template.
+    Template(crate::events::HostId),
+}
+
+impl std::fmt::Display for ImageOrigin {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unregistered => f.write_str("unregistered"),
+            Self::Template(host) => host.0.fmt(f),
+        }
+    }
+}
+
+impl ImageOrigin {
+    /// Parses the bounded, typed header or image marker.
+    #[must_use]
+    pub fn parse(value: &str) -> Option<Self> {
+        if value == "unregistered" {
+            Some(Self::Unregistered)
+        } else {
+            value
+                .parse()
+                .ok()
+                .map(|id| Self::Template(crate::events::HostId(id)))
+        }
+    }
+}
 /// The policy endpoint (GET, mTLS): the device's current signed bundle
 /// envelope, as `application/octet-stream`.
 pub const PATH_POLICY: &str = "/v1/policy";

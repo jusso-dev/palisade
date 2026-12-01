@@ -25,6 +25,22 @@ use palisade_proto::events::{
 
 use super::tree::{ProcInfo, ProcessTree, key_text};
 
+/// Maps the process token and the independently observed terminal connection.
+/// A missing token still leaves the kernel-provided session ID usable.
+pub(crate) fn process_user(
+    p: &ProcInfo,
+    connection: Option<events::TerminalSession>,
+) -> Option<events::User> {
+    let user = events::User {
+        sid: p.token.user_sid.as_deref().and_then(|sid| sid.parse().ok()),
+        session_id: p.session_id,
+        session: connection,
+        elevated: p.token.elevated,
+        ..events::User::default()
+    };
+    (user != events::User::default()).then_some(user)
+}
+
 /// The kind of an image load.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ImageKind {
@@ -42,6 +58,8 @@ pub struct ImageLoad {
     /// The process the image was mapped into; `None` for drivers and for
     /// processes not in the tree.
     pub process: Option<ProcessKey>,
+    /// Acting user and current terminal connection at image load.
+    pub user: Option<Box<events::User>>,
     /// The kind.
     pub kind: ImageKind,
     /// The path as the OS reported it.
@@ -216,6 +234,16 @@ fn parent_fields(p: &ProcInfo) -> ParentProcess {
     }
 }
 
+fn process_arch(p: &ProcInfo) -> Option<events::ProcessArch> {
+    use palisade_core::platform::Architecture;
+    match p.machine?.arch {
+        Architecture::X86 => Some(events::ProcessArch::X86),
+        Architecture::X64 => Some(events::ProcessArch::X64),
+        Architecture::Arm64 => Some(events::ProcessArch::Arm64),
+        Architecture::Other => None,
+    }
+}
+
 /// The canonical `process` field set of a process start, from the record
 /// the monitor emitted: the process, and its parent's key and ID when
 /// known. The pipeline (#63) uses it for `process.created`; the monitor's
@@ -225,6 +253,8 @@ pub fn start_fields(p: &ProcInfo, parent: Option<ProcessKey>) -> Process {
     let own = parent_fields(p);
     Process {
         pid: own.pid,
+        process_arch: process_arch(p),
+        emulated: p.machine.map(|m| m.emulated),
         process_key: own.process_key,
         image_path: own.image_path,
         image_path_normalised: own.image_path_normalised,
@@ -253,6 +283,8 @@ pub fn process_fields(tree: &ProcessTree, key: ProcessKey) -> Option<Process> {
     let grandparent = parent.and_then(|q| q.parent).and_then(|k| tree.get(k));
     Some(Process {
         pid: own.pid,
+        process_arch: process_arch(p),
+        emulated: p.machine.map(|m| m.emulated),
         process_key: own.process_key,
         image_path: own.image_path,
         image_path_normalised: own.image_path_normalised,
@@ -286,6 +318,7 @@ mod tests {
 
     #[test]
     fn process_fields_include_parent_and_grandparent() {
+        use palisade_core::platform::{Architecture, ProcessMachine};
         let mut t = ProcessTree::new(10, Duration::from_secs(1));
         let mut g = ProcInfo::new(key(1), 0, "C:\\g.exe".into());
         g.token.integrity = Some(IntegrityLevel::System);
@@ -316,9 +349,18 @@ mod tests {
             assert_eq!(integrity(level), want);
         }
         c.token.elevation = Some(Elevation::Limited);
+        c.machine = Some(ProcessMachine {
+            arch: Architecture::X64,
+            emulated: true,
+        });
+        let start = start_fields(&c, c.parent);
+        assert_eq!(start.process_arch, Some(events::ProcessArch::X64));
+        assert_eq!(start.emulated, Some(true));
         t.insert(c);
         let f = process_fields(&t, key(3)).unwrap();
         assert_eq!(f.pid, Some(3));
+        assert_eq!(f.process_arch, start.process_arch);
+        assert_eq!(f.emulated, start.emulated);
         assert_eq!(f.process_key.unwrap().as_str(), "3-3");
         assert_eq!(f.cmdline.unwrap().as_str(), "c.exe /x");
         assert_eq!(f.image_path_normalised.unwrap().as_str(), "C:\\c.exe");

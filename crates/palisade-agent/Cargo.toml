@@ -107,6 +107,8 @@ windows-sys = { workspace = true, features = [
     # memory for the resource governor (#65).
     "Win32_System_ProcessStatus",
     "Win32_System_RemoteDesktop",
+    # Resolve the optional process machine query at runtime on older systems.
+    "Win32_System_LibraryLoader",
     "Win32_System_Threading",
     # `EVENT_TRACE_LOGFILEW` (#59).
     "Win32_System_Time",

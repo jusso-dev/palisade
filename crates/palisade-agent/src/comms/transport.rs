@@ -346,6 +346,7 @@ pub struct Client {
     event_interval_s: Arc<AtomicU32>,
     budget: Arc<UploadBudget>,
     routes: Arc<Mutex<Routes>>,
+    pub(super) origin: Option<palisade_proto::comms::ImageOrigin>,
 }
 
 impl fmt::Debug for Client {
@@ -366,6 +367,7 @@ impl Client {
             endpoint,
             tls,
             proxy,
+            origin: None,
             no_proxy: Vec::new(),
             #[cfg(windows)]
             system_proxy: Arc::default(),
@@ -425,6 +427,14 @@ impl Client {
     pub(super) fn configure_uploads(&self, kbps: u32, paused: bool) {
         self.budget.kbps.store(kbps, Ordering::Release);
         self.budget.paused.store(paused, Ordering::Release);
+    }
+
+    pub(super) fn with_image_origin(
+        mut self,
+        origin: Option<palisade_proto::comms::ImageOrigin>,
+    ) -> Self {
+        self.origin = origin;
+        self
     }
 
     /// The endpoint.
@@ -525,6 +535,12 @@ impl Client {
             env!("CARGO_PKG_VERSION")
         )
         .into_bytes();
+        if path == palisade_proto::comms::PATH_CHECKIN
+            && let Some(origin) = self.origin
+        {
+            let header = palisade_proto::comms::IMAGE_ORIGIN_HEADER;
+            request.extend_from_slice(format!("{header}: {origin}\r\n").as_bytes());
+        }
         if path == palisade_proto::comms::PATH_CHECKIN && self.budget.paused.load(Ordering::Acquire)
         {
             request.extend_from_slice(b"Palisade-Defer-Uploads: 1\r\n");

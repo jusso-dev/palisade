@@ -45,7 +45,7 @@ use std::time::Duration;
 use axum::Router;
 use axum::body::Bytes;
 use axum::extract::{Extension, RawQuery, State};
-use axum::http::{HeaderValue, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use palisade_fileid::authenticode::CertSummary;
@@ -199,6 +199,10 @@ impl EnrolService {
         let uploads = Router::new()
             .route(comms::ingest::PATH_EVENTS, post(ingest_events))
             .route(comms::inventory::PATH_INVENTORY, post(inventory::ingest))
+            .route(
+                comms::inventory::PATH_TEMPLATE_INVENTORY,
+                post(inventory::seed),
+            )
             .route(comms::repo::PATH_REPO_HAVE, post(repo::have))
             .route(comms::repo::PATH_REPO_IDENTITIES, post(repo::identities))
             .route(comms::repo::PATH_REPO_FILE, post(repo::file_chunk))
@@ -465,6 +469,8 @@ async fn enrol(
         serial: cert.serial().to_vec(),
         key_protection: payload.key_protection,
         hostname: payload.facts.hostname.to_string(),
+        vdi_clone: false,
+        template_id: None,
         enrolled_at: now,
         last_seen: None,
         revoked: false,
@@ -623,7 +629,7 @@ async fn renew(
 async fn check_in(
     State(svc): State<Arc<EnrolService>>,
     cert: Option<Extension<ClientCert>>,
-    headers: axum::http::HeaderMap,
+    headers: HeaderMap,
     body: Bytes,
 ) -> Response {
     let device = match svc.device(cert.as_ref().map(|e| &e.0)) {
@@ -637,7 +643,11 @@ async fn check_in(
         return refuse(StatusCode::BAD_REQUEST, ErrorCode::BadRequest);
     };
     let now = svc.clock.now();
-    svc.store.touch(device.device, now);
+    let origin = headers
+        .get(comms::IMAGE_ORIGIN_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .and_then(comms::ImageOrigin::parse);
+    svc.store.touch_with_origin(device.device, now, origin);
     tracing::info!(
         event = "agent.checkin",
         device = %device.device.0,

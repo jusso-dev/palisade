@@ -21,7 +21,7 @@ use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use palisade_core::path::VolumeMap;
-use palisade_core::platform::{Clock, IdentityProvider, ProcessInfo, ProcessKey};
+use palisade_core::platform::{Clock, IdentityProvider, ProcessInfo, ProcessKey, SessionKind};
 
 use super::kernel::{KERNEL_PROCESS, KEYWORD_IMAGE, KEYWORD_PROCESS, RawEvent};
 use super::monitor::{Enricher, Enrichment, MonitorSettings, ProcessMonitor, SnapshotProcess};
@@ -60,6 +60,7 @@ fn token_facts(identity: &WindowsIdentity, key: ProcessKey) -> Option<TokenFacts
         directory: identity.directory_groups(&t.user_sid).ok().flatten(),
         user_sid: Some(t.user_sid),
         groups: Some(t.groups),
+        session_id: Some(t.session_id),
         session_kind: Some(t.session_kind),
         integrity: Some(t.integrity),
         elevation: Some(t.elevation),
@@ -68,9 +69,40 @@ fn token_facts(identity: &WindowsIdentity, key: ProcessKey) -> Option<TokenFacts
 }
 
 impl Enricher for OsEnricher {
+    fn session(
+        &self,
+        id: u32,
+        known: Option<SessionKind>,
+    ) -> Option<palisade_proto::events::TerminalSession> {
+        use palisade_proto::events::{TerminalSession, TerminalSessionKind};
+        let kind = if id == 0 {
+            SessionKind::Services
+        } else {
+            known.unwrap_or_else(|| {
+                crate::platform::nt::session_kind(id, crate::ffi::session_protocol(id).ok())
+            })
+        };
+        match kind {
+            SessionKind::RemoteDesktop => Some(crate::ffi::remote_session(id)),
+            SessionKind::Unknown => None,
+            SessionKind::Console | SessionKind::Services => Some(TerminalSession {
+                kind: if kind == SessionKind::Services {
+                    TerminalSessionKind::Services
+                } else {
+                    TerminalSessionKind::Console
+                },
+                client_hostname: None,
+                client_ip: None,
+                client_build: None,
+            }),
+        }
+    }
+
     fn enrich(&self, key: ProcessKey) -> Enrichment {
+        let record = self.processes.get(key).ok();
         Enrichment {
-            command_line: self.processes.get(key).ok().and_then(|r| r.command_line),
+            machine: record.as_ref().and_then(|r| r.machine),
+            command_line: record.and_then(|r| r.command_line),
             token: token_facts(&self.identity, key),
         }
     }

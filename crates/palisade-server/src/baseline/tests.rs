@@ -738,6 +738,8 @@ fn enrol(store: &MemoryStore, n: u32, t: TenantId) {
         serial: vec![u8::try_from(n).unwrap()],
         key_protection: KeyProtection::Software,
         hostname: format!("HOST-{n}"),
+        vdi_clone: false,
+        template_id: None,
         enrolled_at: at(0),
         last_seen: None,
         revoked: false,

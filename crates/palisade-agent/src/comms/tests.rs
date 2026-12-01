@@ -177,6 +177,10 @@ struct State {
     suggested_interval_s: Option<u32>,
     /// Check-in bodies received.
     check_ins: Vec<palisade_proto::comms::CheckIn>,
+    clone_reports: Vec<palisade_proto::comms::ImageOrigin>,
+    template_inventory: Option<Sha256Hex>,
+    inventory_request_bytes: usize,
+    inventory_deltas: Vec<palisade_proto::comms::inventory::InventoryBatch>,
     /// The next answers to check-ins, as (status, `Retry-After`); then
     /// success.
     checkin_failures: std::collections::VecDeque<(u16, Option<u32>)>,
@@ -283,6 +287,20 @@ async fn serve(listener: TcpListener, acceptor: TlsAcceptor, server: Arc<Server>
                 String::from_utf8_lossy(&buf[..buf.iter().position(|&b| b == b'\r').unwrap()])
                     .into_owned();
             let body = &buf[head_end..head_end + len];
+            if line.starts_with("POST /v1/inventory") {
+                server.state.lock().unwrap().inventory_request_bytes += head_end + len;
+            }
+            if cert.is_some() && line.starts_with("POST /v1/checkin ") {
+                let headers = String::from_utf8_lossy(&buf[..head_end]);
+                for header in headers.lines().skip(1) {
+                    if let Some((k, v)) = header.split_once(':')
+                        && k.eq_ignore_ascii_case(palisade_proto::comms::IMAGE_ORIGIN_HEADER)
+                        && let Some(origin) = palisade_proto::comms::ImageOrigin::parse(v.trim())
+                    {
+                        server.state.lock().unwrap().clone_reports.push(origin);
+                    }
+                }
+            }
             let (status, ctype, out, retry_after) = server.reply(&line, body, cert.as_deref());
             let retry_after =
                 retry_after.map_or(String::new(), |s| format!("Retry-After: {s}\r\n"));
@@ -367,6 +385,54 @@ impl Server {
                     Some(p) => (200, "application/octet-stream", p.2.clone()),
                     None => problem(404, ErrorCode::NotFound),
                 }
+            }
+            l if l.starts_with("POST /v1/inventory") && self.known(cert) => {
+                use palisade_proto::comms::inventory::*;
+                let mut s = self.state.lock().unwrap();
+                if l.starts_with("POST /v1/inventory/template ") {
+                    let request: TemplateInventory = serde_json::from_slice(body).unwrap();
+                    return (
+                        if s.template_inventory == Some(request.fingerprint) {
+                            204
+                        } else {
+                            409
+                        },
+                        "application/json",
+                        Vec::new(),
+                    );
+                }
+                let batch: InventoryBatch = serde_json::from_slice(body).unwrap();
+                batch.validate().unwrap();
+                match batch.kind {
+                    BatchKind::Snapshot { final_batch: true } => {
+                        s.template_inventory =
+                            Some(template_fingerprint(batch.entries.iter().map(|f| {
+                                (
+                                    f.path.as_str(),
+                                    f.sha256.unwrap(),
+                                    f.authenticode_sha256,
+                                    f.size,
+                                    f.fixed_volume,
+                                    f.user_writable,
+                                )
+                            })));
+                    }
+                    BatchKind::Delta => s.inventory_deltas.push(batch.clone()),
+                    BatchKind::Snapshot { final_batch: false } => {
+                        panic!("test template fits one batch")
+                    }
+                }
+                (
+                    200,
+                    "application/json",
+                    serde_json::to_vec(&InventoryReply {
+                        generation: batch.generation,
+                        acked_seq: batch.seq,
+                        complete: true,
+                        resync_required: false,
+                    })
+                    .unwrap(),
+                )
             }
             l if l.starts_with("POST /v1/events ") => {
                 if !self.known(cert) {
@@ -481,7 +547,12 @@ impl Server {
         if payload.code.as_str() != self.code {
             return problem(403, ErrorCode::CodeRejected);
         }
-        let device = HostId(uuid(DEVICE));
+        let mut s = self.state.lock().unwrap();
+        s.enrolments += 1;
+        let device = HostId(uuid(&format!(
+            "019a0000-0000-7000-8000-{:012x}",
+            s.enrolments
+        )));
         let tenant = TenantId(uuid(TENANT));
         let cert = LeafCertificate::device(
             &self.pki.signer,
@@ -492,8 +563,6 @@ impl Server {
             window(0, 30),
         )
         .unwrap();
-        let mut s = self.state.lock().unwrap();
-        s.enrolments += 1;
         s.trust_version = 1;
         s.devices.insert(
             device,
@@ -564,16 +633,21 @@ fn data_dir(tag: &str) -> std::path::PathBuf {
 
 /// A signed policy bundle for the enrolled device, version `version`.
 fn policy_envelope(pki: &Pki, version: u64) -> (Sha256Hex, Vec<u8>) {
-    policy_envelope_with_comms(pki, version, None)
+    policy_envelope_for(
+        pki,
+        version,
+        palisade_policy::bundle::TargetScope::Device(uuid(DEVICE)),
+        None,
+    )
 }
-fn policy_envelope_with_comms(
+
+fn policy_envelope_for(
     pki: &Pki,
     version: u64,
+    scope: palisade_policy::bundle::TargetScope,
     comms: Option<palisade_policy::model::CommsSettings>,
 ) -> (Sha256Hex, Vec<u8>) {
-    use palisade_policy::bundle::{
-        Body, Header, PolicyBundle, SourceRevisions, Target, TargetScope,
-    };
+    use palisade_policy::bundle::{Body, Header, PolicyBundle, SourceRevisions, Target};
     use palisade_policy::test_util::{PolicyBuilder, RuleBuilder, RuleSetBuilder, hash};
     let mut doc = PolicyBuilder::new()
         .rule_set(RuleSetBuilder::allowlist(1).rule(RuleBuilder::allow(1, hash('a'))))
@@ -582,7 +656,7 @@ fn policy_envelope_with_comms(
     let header = Header::new(
         Target {
             tenant: uuid(TENANT),
-            scope: TargetScope::Device(uuid(DEVICE)),
+            scope,
         },
         version,
         now().unix_micros(),
@@ -609,16 +683,28 @@ fn policy_envelope_with_comms(
 /// A started policy cache for the enrolled device that verifies against
 /// `trust`.
 fn cache(dir: &std::path::Path, trust: SharedTrust) -> Arc<PolicyCache> {
+    cache_for(
+        dir,
+        trust,
+        palisade_proto::policy_bundle::Scope::Device(HostId(uuid(DEVICE))),
+    )
+}
+
+fn cache_for(
+    dir: &std::path::Path,
+    trust: SharedTrust,
+    scope: palisade_proto::policy_bundle::Scope,
+) -> Arc<PolicyCache> {
     use crate::policy_cache::{
         AgentFacts, BoundedSink, CacheSetup, FileRecordStore, PolicyStore, SignedEnvelopes,
     };
     use palisade_proto::policy_bundle::{
-        EffectiveMode, Scope, Target, record::RecordKey, stale::StaleAfter,
+        EffectiveMode, Target, record::RecordKey, stale::StaleAfter,
     };
     let c = PolicyCache::new(CacheSetup {
         target: Target {
             tenant: TenantId(uuid(TENANT)),
-            scope: Scope::Device(HostId(uuid(DEVICE))),
+            scope,
         },
         store: PolicyStore::open(dir.join("policy")).unwrap(),
         records: Box::new(FileRecordStore::open(dir.join("record")).unwrap()),
@@ -761,6 +847,209 @@ async fn the_agent_enrols_checks_in_and_takes_trust_sets_and_policy() {
         .for_each(|d| d.2 = true);
     assert_eq!(ctx.round(now()).await, Round::Rejected);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sealed_image_enrols_five_distinct_clones_and_recovers_their_identity() {
+    use super::inventory::{InventoryListing, InventorySource, InventorySync, SnapshotItem};
+    use crate::image::{self, DeviceBinding};
+    use palisade_core::{
+        platform::{Hive, RegistryValue},
+        test_util::MockRegistry,
+    };
+    use std::{collections::BTreeSet, fs, path::Path};
+
+    #[derive(Debug)]
+    struct Files(InventoryListing);
+    impl InventorySource for Files {
+        fn snapshot(&self) -> Result<InventoryListing, String> {
+            Ok(self.0.clone())
+        }
+    }
+
+    fn machine(guid: &str) -> MockRegistry {
+        let mut registry = MockRegistry::new();
+        registry.set_value(
+            Hive::LocalMachine,
+            crate::profile::os_ids::CRYPTOGRAPHY,
+            "MachineGuid",
+            RegistryValue::String(guid.to_owned()),
+        );
+        registry
+    }
+
+    fn store(dir: &Path, registry: &MockRegistry) -> IdentityStore {
+        IdentityStore::new(&dir.join("data"), Box::new(MemoryProtector::new().unwrap()))
+            .with_binding(DeviceBinding::new(dir, registry))
+    }
+
+    let env = start("ABCDEFGHJKMN").await;
+    let root = data_dir("five-clones");
+    let source = root.join("template");
+    let config_at = |dir: &Path| CommsConfig {
+        data_dir: dir.join("data"),
+        enrol: Some(enrol_config(&env, "ABCDEFGHJKMN", env.server.pki.pin())),
+        no_proxy: vec![],
+        proxy: None,
+    };
+    let template = machine("template");
+    let facts = device_facts("desktop").unwrap();
+    let (original, original_store) = load_or_enrol_with_store(
+        &config_at(&source),
+        store(&source, &template),
+        facts.clone(),
+        now(),
+    )
+    .await
+    .unwrap();
+    let baseline = InventoryListing {
+        identified: (0_u16..800)
+            .map(|n| SnapshotItem {
+                path: format!(r"C:\Program Files\Template\component-{n}.exe"),
+                sha256: Sha256Hex::from_bytes([n.to_le_bytes()[0]; 32]),
+                authenticode_sha256: None,
+                size: Some(4096),
+                fixed_volume: Some(true),
+                user_writable: Some(false),
+            })
+            .collect(),
+        present_unidentified: Vec::new(),
+    };
+    let mut template_ctx = context(
+        &original,
+        original_store,
+        &config_at(&source),
+        None,
+        None,
+        now(),
+    )
+    .unwrap();
+    template_ctx.inventory = Some(InventorySync::new(Arc::new(Files(baseline.clone()))));
+    let group = palisade_proto::policy_bundle::Scope::Group(original.group);
+    let (_, envelope) = policy_envelope_for(
+        &env.server.pki,
+        12,
+        palisade_policy::bundle::TargetScope::Group(original.group),
+        None,
+    );
+    let template_cache = cache_for(&source.join("data"), Arc::clone(&template_ctx.trust), group);
+    template_cache.activate(&envelope, now()).unwrap();
+    assert!(matches!(
+        template_ctx.round(now()).await,
+        checkin::Round::Ok { .. }
+    ));
+    let template_bytes = env.server.state.lock().unwrap().inventory_request_bytes;
+    assert!(template_bytes > 0);
+    let original_file = source.join("data").join(identity::IDENTITY_FILE);
+    let foreign = fs::read(&original_file).unwrap();
+    fs::create_dir(source.join("spool")).unwrap();
+    fs::write(source.join("spool/events"), b"template event").unwrap();
+    image::seal_with_template(
+        &template,
+        &source,
+        &source.join("data"),
+        Some(original.device),
+    )
+    .unwrap();
+    assert!(!original_file.exists());
+    assert!(!source.join("spool/events").exists());
+    let err = load_or_enrol_with_store(
+        &config_at(&source),
+        store(&source, &template),
+        facts.clone(),
+        now(),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(err, StartError::Identity(e) if e.kind() == std::io::ErrorKind::PermissionDenied)
+    );
+
+    let mut devices = BTreeSet::from([original.device]);
+    for i in 0..5 {
+        let dir = root.join(format!("clone-{i}"));
+        fs::create_dir_all(dir.join("data")).unwrap();
+        for state in ["policy", "record"] {
+            let folder = dir.join("data").join(state);
+            fs::create_dir_all(&folder).unwrap();
+            for file in fs::read_dir(source.join("data").join(state)).unwrap() {
+                let file = file.unwrap();
+                if file.file_type().unwrap().is_file() {
+                    fs::copy(file.path(), folder.join(file.file_name())).unwrap();
+                }
+            }
+        }
+        fs::copy(source.join(image::SEAL_FILE), dir.join(image::SEAL_FILE)).unwrap();
+        fs::copy(
+            source.join(image::TEMPLATE_FILE),
+            dir.join(image::TEMPLATE_FILE),
+        )
+        .unwrap();
+        // An image sealed by an older release may still contain the template's credential.
+        fs::write(dir.join("data").join(identity::IDENTITY_FILE), &foreign).unwrap();
+        let registry = machine(&format!("clone-{i}"));
+        let store = store(&dir, &registry);
+        assert!(store.load().unwrap().is_none());
+        let (identity, store) =
+            load_or_enrol_with_store(&config_at(&dir), store, facts.clone(), now())
+                .await
+                .unwrap();
+        assert!(devices.insert(identity.device));
+        assert!(!dir.join(image::SEAL_FILE).exists());
+
+        // Recover the interval after saving the new key and before removing the seal.
+        fs::copy(source.join(image::SEAL_FILE), dir.join(image::SEAL_FILE)).unwrap();
+        let (restarted, recovered) =
+            load_or_enrol_with_store(&config_at(&dir), store, facts.clone(), now())
+                .await
+                .unwrap();
+        assert_eq!(restarted.device, identity.device);
+        assert!(!dir.join(image::SEAL_FILE).exists());
+        let mut ctx = context(&restarted, recovered, &config_at(&dir), None, None, now()).unwrap();
+        let inherited = cache_for(&dir.join("data"), Arc::clone(&ctx.trust), group);
+        let active = inherited.current();
+        assert_eq!(active.policy_version(), 12);
+        use palisade_policy::decision::Outcome;
+        assert_eq!(
+            crate::policy_cache::tests::decide(&active, 'a').0,
+            Outcome::Allowed
+        );
+        assert_eq!(
+            crate::policy_cache::tests::decide(&active, 'f').0,
+            Outcome::Blocked
+        );
+        ctx.cache = Some(inherited);
+        let mut changed = baseline.clone();
+        changed.identified.pop().unwrap();
+        changed.identified[i].sha256 = Sha256Hex::from_bytes([0xff; 32]);
+        ctx.inventory = Some(
+            InventorySync::new(Arc::new(Files(changed)))
+                .with_initial_generation(10)
+                .with_template(baseline.clone()),
+        );
+        let before = env.server.state.lock().unwrap().inventory_request_bytes;
+        assert!(matches!(ctx.round(now()).await, checkin::Round::Ok { .. }));
+        let state = env.server.state.lock().unwrap();
+        let delta = &state.inventory_deltas[i];
+        assert_eq!(delta.entries.len(), 2);
+        assert_eq!(delta.seq, 2);
+        let sent = state.inventory_request_bytes - before;
+        eprintln!("clone {i}: {sent} inventory request bytes, template {template_bytes}");
+        assert!(
+            sent * 100 < template_bytes,
+            "clone {i} sent {sent} vs {template_bytes} template bytes"
+        );
+    }
+    let state = env.server.state.lock().unwrap();
+    assert_eq!(state.enrolments, 6);
+    assert_eq!(
+        state.clone_reports,
+        vec![palisade_proto::comms::ImageOrigin::Template(original.device); 5]
+    );
+    let keys: BTreeSet<_> = state.devices.values().map(|(_, key, _)| *key).collect();
+    assert_eq!(keys.len(), 6);
+    drop(state);
+    fs::remove_dir_all(root).unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1557,8 +1846,12 @@ async fn a_non_push_agent_activates_a_publication_on_its_next_ten_second_poll() 
         ..Default::default()
     };
     let publish = |version| {
-        let (hash, envelope) =
-            policy_envelope_with_comms(&env.server.pki, version, Some(settings.clone()));
+        let (hash, envelope) = policy_envelope_for(
+            &env.server.pki,
+            version,
+            palisade_policy::bundle::TargetScope::Device(uuid(DEVICE)),
+            Some(settings.clone()),
+        );
         let mut state = env.server.state.lock().unwrap();
         state.trust_version = 2;
         state.suggested_interval_s = Some(300);

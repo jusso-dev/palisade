@@ -329,6 +329,8 @@ fn redaction_strips_secrets_hashes_usernames_and_drops_selected_fields() {
     let mut p = pipeline(&storage);
     let mut drops = BTreeSet::new();
     drops.insert(DropField::UserDomain);
+    drops.insert(DropField::ClientHostname);
+    drops.insert(DropField::ClientIp);
     drops.insert(DropField::HostName);
     let profile =
         RedactionProfile::new(&[r"corp-secret-\d+"], true, "salt-1".to_owned(), drops).unwrap();
@@ -342,6 +344,12 @@ fn redaction_strips_secrets_hashes_usernames_and_drops_selected_fields() {
     });
     ev.user = Some(User {
         name: Some(Name::new("Alice").unwrap()),
+        session: Some(palisade_proto::events::TerminalSession {
+            kind: palisade_proto::events::TerminalSessionKind::RemoteDesktop,
+            client_hostname: Some(Name::new("client-1").unwrap()),
+            client_ip: Some("192.0.2.1".parse().unwrap()),
+            client_build: Some(12),
+        }),
         domain: Some(Name::new("CORP").unwrap()),
         ..User::default()
     });
@@ -368,6 +376,9 @@ fn redaction_strips_secrets_hashes_usernames_and_drops_selected_fields() {
     assert!(hashed.starts_with("sha256:"));
     assert_ne!(hashed, "Alice");
     assert!(user.domain.is_none());
+    let session = user.session.as_ref().unwrap();
+    assert!(session.client_hostname.is_none() && session.client_ip.is_none());
+    assert_eq!(session.client_build, Some(12));
     assert!(out.host.name.is_none());
 }
 
