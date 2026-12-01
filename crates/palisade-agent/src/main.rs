@@ -142,18 +142,23 @@ fn explain_cmd(args: &cli::Args) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let traces = data_dir
-        .as_deref()
-        .and_then(|d| DecisionTraceStore::load_from_file(d, now).ok());
     let active = cache.current();
-    match admin::explain_and_record(
-        file_path,
-        &active,
-        traces.as_ref(),
-        data_dir.as_deref(),
-        now,
-        args.json,
-    ) {
+    let result = if let Some(user) = &args.user {
+        admin::explain_for_user(file_path, &active, user, now, args.json)
+    } else {
+        let traces = data_dir
+            .as_deref()
+            .and_then(|d| DecisionTraceStore::load_from_file(d, now).ok());
+        admin::explain_and_record(
+            file_path,
+            &active,
+            traces.as_ref(),
+            data_dir.as_deref(),
+            now,
+            args.json,
+        )
+    };
+    match result {
         Ok(out) => {
             print!("{out}");
             ExitCode::SUCCESS

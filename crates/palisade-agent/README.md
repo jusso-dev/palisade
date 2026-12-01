@@ -13,9 +13,15 @@ palisade-agent --simulate [--scenario <path>] # development builds only: the fak
 palisade-agent --stash-enroll-token=<token>  # Windows; run by the installer as SYSTEM (#57)
 palisade-agent --seal-image                  # Windows; seal a golden image before capture (#68)
 pal agent health [--json]                    # read the installed agent's latest health check (#67)
+pal agent explain <file> [--user <sid>] [--json] # evaluate a file with the installed policy
 palisade-agent --show-config [--config <path>]          # the effective configuration, secrets redacted
 palisade-agent --support-bundle <dir> [--config <path>] # a redacted support bundle in a new directory
 ```
+
+`pal explain` and `pal agent explain` accept the same options. Pass
+`--user S-1-5-21-1-2-3-1001` to preview the file for that SID. Other user
+and session facts stay unknown. The preview uses the current policy and
+leaves decision history untouched.
 
 Without `--config`, the agent reads `%ProgramData%\Palisade\agent.toml` on Windows if it exists, and uses built-in defaults otherwise. If the file exists but is invalid, the agent does not start. The OS-native policy keeps enforcing while it is down ([ADR 0012](../../docs/adr/0012-fail-open-vs-fail-closed-defaults.md)).
 
