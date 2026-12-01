@@ -1503,6 +1503,25 @@ pub enum MasqueradeReason {
     },
 }
 
+impl MasqueradeReason {
+    /// Stable reason identifier used in the identity record and event summaries.
+    #[must_use]
+    pub const fn kind(&self) -> &'static str {
+        match self {
+            Self::NameMismatch { .. } => "name_mismatch",
+            Self::ExtensionMismatch { .. } => "extension_mismatch",
+            Self::KnownBinaryRelocated { .. } => "known_binary_relocated",
+            Self::ProtectedNameClaimed { .. } => "protected_name_claimed",
+            Self::SignerImpersonation { .. } => "signer_impersonation",
+            Self::BidiControl { .. } => "bidi_control",
+            Self::Homoglyph { .. } => "homoglyph",
+            Self::DoubleExtension { .. } => "double_extension",
+            Self::AlternateDataStream { .. } => "alternate_data_stream",
+            Self::TrailingDotOrSpace { .. } => "trailing_dot_or_space",
+        }
+    }
+}
+
 /// A problem in one tier. The record still holds everything else.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct IdentityError {

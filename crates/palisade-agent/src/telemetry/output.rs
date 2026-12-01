@@ -243,6 +243,18 @@ pub fn start_fields(p: &ProcInfo, parent: Option<ProcessKey>) -> Process {
     }
 }
 
+/// Start fields with the verified ancestry carried by the monitor.
+#[must_use]
+pub(crate) fn start_with_ancestry(process: &ProcInfo, ancestry: &[ProcessKey]) -> Process {
+    let mut fields = start_fields(process, ancestry.first().copied());
+    fields.grandparent = ancestry.get(1).map(|key| ProcessSummary {
+        pid: Some(key.pid),
+        process_key: Name::new(key_text(*key)).ok(),
+        image_path: None,
+    });
+    fields
+}
+
 /// The canonical `process` field set for process `key`: the process, its
 /// parent and a summary of its grandparent, where the tree knows them.
 #[must_use]

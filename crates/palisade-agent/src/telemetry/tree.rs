@@ -8,7 +8,7 @@
 //! A parent is linked only when it is provably the parent:
 //!
 //! - its sequence number is the one the child's start event names; or
-//! - it has the parent ID the child names, was created no later than the
+//! - sequence data is missing on one side, it has the parent ID the child names, was created no later than the
 //!   child, and had not exited when the child was created.
 //!
 //! Otherwise the child has no parent in the tree. Unknown ancestry is
@@ -253,14 +253,20 @@ impl ProcessTree {
         if parent_pid == 0 {
             return None;
         }
-        if let Some(seq) = parent_sequence.filter(|&s| s != 0)
+        let sequence = parent_sequence.filter(|&s| s != 0);
+        if let Some(seq) = sequence
             && let Some(&key) = self.by_sequence.get(&seq)
         {
             // A sequence number is unique per boot; it still must agree
             // with the process ID, or the data is inconsistent.
             return (key.pid == parent_pid && key.created <= created).then_some(key);
         }
-        self.alive_at(parent_pid, created).map(|p| p.key)
+        let parent = self.alive_at(parent_pid, created)?;
+        // A snapshot can lack a sequence. A different recorded sequence proves PID reuse.
+        sequence
+            .zip(parent.sequence)
+            .is_none_or(|(child, parent)| child == parent)
+            .then_some(parent.key)
     }
 
     /// Records a process. Its `parent` and `creator` are kept as given; use
@@ -465,8 +471,10 @@ mod tests {
         assert_eq!(t.find_parent(101, Some(7), UtcTime(2)), None);
         // Or a process created later.
         assert_eq!(t.find_parent(100, Some(7), UtcTime(0)), None);
-        // An unknown sequence falls back to the time rule; 0 is "none".
-        assert_eq!(t.find_parent(100, Some(9), UtcTime(2)), Some(key(100, 1)));
+        // The PID and lifetime overlap, but the sequence named by the child differs.
+        assert_eq!(t.find_parent(100, Some(9), UtcTime(2)), None);
+        t.insert(proc(102, 1, 0));
+        assert_eq!(t.find_parent(102, Some(9), UtcTime(2)), Some(key(102, 1)));
         assert_eq!(t.find_parent(100, Some(0), UtcTime(2)), Some(key(100, 1)));
     }
 

@@ -21,7 +21,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -48,7 +48,7 @@ use palisade_proto::events::{
     Sha256Hex, Sid, Timestamp, User,
 };
 
-use super::output::{ImageKind, ImageLoad, TelemetryEvent, TelemetrySink, start_fields};
+use super::output::{ImageKind, ImageLoad, TelemetryEvent, TelemetrySink, start_with_ancestry};
 use crate::facts::{admin_sids_from_policy, from_identity};
 use crate::learning::{LearningRecorder, Observation, Observed, PolicyView};
 use crate::mode::{ModeController, TrustedTime};
@@ -599,7 +599,7 @@ impl ExecutionEvaluator {
                 at,
             )
         {
-            ev.process = Some(start_fields(process, ancestry.first().copied()));
+            ev.process = Some(start_with_ancestry(process, ancestry));
             ev.user = process
                 .token
                 .user_sid
@@ -614,18 +614,29 @@ impl ExecutionEvaluator {
             out.events.push(ev);
         }
 
-        if identity
+        if let Some(id) = identity
             .as_ref()
-            .is_some_and(|id| id.masquerade.score >= MASQUERADE_THRESHOLD)
+            .filter(|id| id.masquerade.score >= MASQUERADE_THRESHOLD)
         {
-            let msg = format!("Masquerade signal detected on executed image `{path}`.");
-            if let Some(ev) = new_event(
+            let kinds: BTreeSet<_> = id.masquerade.reasons.iter().map(|r| r.kind()).collect();
+            let reasons = kinds.into_iter().collect::<Vec<_>>().join(", ");
+            let message = format!(
+                "Image identity score {}/100. Findings: {reasons}.",
+                id.masquerade.score
+            );
+            if let Some(mut ev) = new_event(
                 EventType::AgentTamper,
                 EventOutcome::Info,
                 "masquerade",
-                &msg,
+                &message,
                 at,
             ) {
+                ev.process = Some(start_with_ancestry(process, ancestry));
+                ev.file = Some(File {
+                    path_normalised: LongText::new(path).ok(),
+                    object_type: Some(ObjectType::Executable),
+                    ..File::default()
+                });
                 self.counters
                     .image_mismatches
                     .fetch_add(1, Ordering::Relaxed);
@@ -1023,8 +1034,28 @@ impl TelemetrySink for EvaluatingSink {
     fn offer(&self, event: TelemetryEvent) -> bool {
         let output = self.evaluator.evaluate_event(&event);
         let mut all_ok = true;
-        if matches!(event, TelemetryEvent::ProcessStart { .. }) {
-            all_ok &= <Intake as TelemetrySink>::offer(&self.intake, event);
+        if let TelemetryEvent::ProcessStart { process, ancestry } = &event {
+            if let Some(mut created) = Intake::process_created(process, ancestry) {
+                let mut description = created.description.as_str().to_owned();
+                for observation in &output.events {
+                    if observation.event_type == EventType::ExecDecision {
+                        created.policy.clone_from(&observation.policy);
+                        created.file.clone_from(&observation.file);
+                        created.mode = observation.mode;
+                        description.push(' ');
+                        description.push_str(observation.description.as_str());
+                    } else if observation.action.as_str() == "masquerade" {
+                        description.push(' ');
+                        description.push_str(observation.description.as_str());
+                    }
+                }
+                if let Ok(summary) = palisade_proto::events::Description::new(description) {
+                    created.description = summary;
+                }
+                all_ok &= self.intake.offer(created);
+            } else {
+                all_ok = false;
+            }
         }
         for ev in output.events {
             if self.intake.offer(ev) {

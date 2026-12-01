@@ -38,7 +38,9 @@ use super::segment::Class;
 use crate::eventlog::ingest::{EnvelopeSource, EventSink};
 use crate::mode::{ModeCause, ModeEvent, ModeEventSink};
 use crate::policy_cache::{Detail, PolicyEvent, PolicyEventSink, Tamper};
-use crate::telemetry::output::{TelemetryEvent, TelemetrySink, start_fields};
+use crate::telemetry::output::{TelemetryEvent, TelemetrySink, start_with_ancestry};
+use crate::telemetry::tree::ProcInfo;
+use palisade_core::platform::ProcessKey;
 
 /// The default size of the priority queue.
 pub const PRIORITY_CAPACITY: usize = 10_000;
@@ -152,32 +154,36 @@ fn timestamp(micros: i64) -> Timestamp {
     Timestamp::from_unix_micros(micros).unwrap_or(Timestamp::MIN)
 }
 
+impl Intake {
+    pub(crate) fn process_created(process: &ProcInfo, ancestry: &[ProcessKey]) -> Option<Event> {
+        let mut e = new_event(
+            EventType::ProcessCreated,
+            Outcome::Info,
+            "create",
+            "A process was created.",
+            timestamp(process.key.created.0),
+        )?;
+        e.process = Some(start_with_ancestry(process, ancestry));
+        e.user = process
+            .token
+            .user_sid
+            .as_deref()
+            .and_then(|s| s.parse::<Sid>().ok())
+            .map(|sid| User {
+                sid: Some(sid),
+                session_id: process.session_id,
+                elevated: process.token.elevated,
+                ..User::default()
+            });
+        Some(e)
+    }
+}
+
 impl TelemetrySink for Intake {
     fn offer(&self, event: TelemetryEvent) -> bool {
         match event {
             TelemetryEvent::ProcessStart { process, ancestry } => {
-                let Some(mut e) = new_event(
-                    EventType::ProcessCreated,
-                    Outcome::Info,
-                    "create",
-                    "A process was created.",
-                    timestamp(process.key.created.0),
-                ) else {
-                    return false;
-                };
-                e.process = Some(start_fields(&process, ancestry.first().copied()));
-                e.user = process
-                    .token
-                    .user_sid
-                    .as_deref()
-                    .and_then(|s| s.parse::<Sid>().ok())
-                    .map(|sid| User {
-                        sid: Some(sid),
-                        session_id: process.session_id,
-                        elevated: process.token.elevated,
-                        ..User::default()
-                    });
-                Self::offer(self, e)
+                Self::process_created(&process, &ancestry).is_some_and(|e| Self::offer(self, e))
             }
             TelemetryEvent::ProcessStop { .. }
             | TelemetryEvent::ImageLoad(_)

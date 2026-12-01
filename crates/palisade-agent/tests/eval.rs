@@ -380,7 +380,7 @@ fn live_execution_path_evaluates_signer_spki_end_to_end_and_caches_tiers() {
     let cache = activate_policy(dir.path(), doc, 5);
 
     let allowed_path = r"C:\Program Files\Acme\tool.exe";
-    let other_path = r"C:\Program Files\Acme\other.exe";
+    let other_path = r"C:\Temp\fixture.pdf.exe";
     let mut ident = SyntheticFileIdentifier::new();
     ident.add(allowed_path, rsa_img, Some(rsa_root));
     ident.add(other_path, p384_img, Some(p384_root));
@@ -426,15 +426,36 @@ fn live_execution_path_evaluates_signer_spki_end_to_end_and_caches_tiers() {
     // Different signer's SPKI is blocked (fail closed).
     assert!(sink.offer(TelemetryEvent::ProcessStart {
         process: Box::new(proc_info(102, other_path)),
-        ancestry: Vec::new(),
+        ancestry: vec![proc_info(4, "parent").key, proc_info(3, "grandparent").key],
     }));
 
     let mut decisions = Vec::new();
+    let mut found_created = false;
+    let mut found_signal = false;
     while let Some(ev) = outlet.recv(Duration::from_millis(5)) {
+        if ev.process.as_ref().and_then(|p| p.pid) == Some(102) {
+            let process = ev.process.as_ref().unwrap();
+            assert_eq!(process.parent.as_ref().unwrap().pid, Some(4));
+            assert_eq!(process.grandparent.as_ref().unwrap().pid, Some(3));
+            if ev.event_type == EventType::ProcessCreated {
+                found_created = true;
+                assert!(ev.description.as_str().contains("double_extension"));
+                assert_eq!(ev.policy.as_ref().unwrap().version, Some(5));
+                assert!(
+                    ev.file
+                        .as_ref()
+                        .is_some_and(|file| file.hashes.sha256.is_some())
+                );
+            } else if ev.action.as_str() == "masquerade" {
+                found_signal = true;
+                assert!(ev.description.as_str().contains("double_extension"));
+            }
+        }
         if ev.event_type == EventType::ExecDecision {
             decisions.push(ev);
         }
     }
+    assert!(found_created && found_signal);
     assert_eq!(decisions.len(), 3);
     assert_eq!(
         decisions
