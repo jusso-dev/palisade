@@ -35,7 +35,7 @@ palisade-fileid = { workspace = true }
 # canonical process fields (#59) and the policy bundle decisions (#304).
 palisade-proto = { workspace = true, features = ["grpc"] }
 tonic = { workspace = true, features = ["channel"] }
-hyper-util = { workspace = true }
+hyper-util = { workspace = true, features = ["client-legacy"] }
 tower = { workspace = true, features = ["util"] }
 # Interface addresses for the environment backend, as in the server.
 if-addrs = { workspace = true }

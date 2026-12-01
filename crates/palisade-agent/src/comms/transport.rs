@@ -94,12 +94,37 @@ impl Endpoint {
     }
 
     fn authority(&self) -> String {
-        if self.host.contains(':') {
-            format!("[{}]:{}", self.host, self.port)
-        } else {
-            format!("{}:{}", self.host, self.port)
-        }
+        authority(&self.host, self.port)
     }
+}
+
+fn authority(host: &str, port: u16) -> String {
+    if host.contains(':') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    }
+}
+
+/// Start the other address family while the first is still connecting, so a
+/// slow IPv6 or IPv4 address cannot consume the entire route deadline.
+async fn connect_tcp(host: &str, port: u16) -> std::io::Result<TcpStream> {
+    use hyper_util::client::legacy::connect::HttpConnector;
+    use tower::ServiceExt;
+
+    // HttpConnector uses the URI only to open a TCP socket. For both direct
+    // and CONNECT routes, connect_route authenticates TLS to the origin.
+    let uri = tonic::transport::Uri::builder()
+        .scheme("http")
+        .authority(authority(host, port))
+        .path_and_query("/")
+        .build()
+        .map_err(std::io::Error::other)?;
+    let socket = HttpConnector::new()
+        .oneshot(uri)
+        .await
+        .map_err(std::io::Error::other)?;
+    Ok(socket.into_inner())
 }
 
 impl fmt::Display for Endpoint {
@@ -621,7 +646,7 @@ impl Client {
         config: Arc<ClientConfig>,
     ) -> Result<tokio_rustls::client::TlsStream<TcpStream>, TransportError> {
         let tcp = match proxy {
-            None => TcpStream::connect((server.host.as_str(), server.port))
+            None => connect_tcp(&server.host, server.port)
                 .await
                 .map_err(|e| TransportError::Connect(e.to_string()))?,
             Some(proxy) => Self::tunnel(server, proxy).await?,
@@ -641,7 +666,7 @@ impl Client {
     }
 
     async fn tunnel(server: &Endpoint, proxy: &Proxy) -> Result<TcpStream, TransportError> {
-        let mut tcp = TcpStream::connect((proxy.host.as_str(), proxy.port))
+        let mut tcp = connect_tcp(&proxy.host, proxy.port)
             .await
             .map_err(|e| TransportError::Connect(format!("proxy: {e}")))?;
         let request =

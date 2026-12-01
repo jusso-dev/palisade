@@ -849,12 +849,12 @@ async fn an_unavailable_direct_endpoint_fails_over_to_the_relay_and_returns() {
     let target: SocketAddr = ([127, 0, 0, 1], ctx.client.endpoint().port).into();
     let seen = Arc::new(Mutex::new(Vec::new()));
     let relay = proxy(target, seen.clone()).await;
-    let reserved = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let direct = reserved.local_addr().unwrap();
-    drop(reserved);
+    // The direct route accepts TCP but cannot finish TLS until recovery.
+    // Keep the port reserved throughout the test.
+    let direct = TcpListener::bind("127.0.0.1:0").await.unwrap();
     ctx.client.configure_routes(&[
         CommsEndpoint {
-            url: format!("https://localhost:{}", direct.port()),
+            url: format!("https://localhost:{}", direct.local_addr().unwrap().port()),
             priority: 0,
             mode: EndpointMode::Failover,
         },
@@ -871,9 +871,8 @@ async fn an_unavailable_direct_endpoint_fails_over_to_the_relay_and_returns() {
         .unwrap();
     assert_eq!(first.status, 200);
     assert_eq!(seen.lock().unwrap().len(), 1);
-    let recovered = TcpListener::bind(direct).await.unwrap();
     let accept = TlsAcceptor::from(tls_config(&env.server.pki, true));
-    tokio::spawn(serve(recovered, accept, env.server.clone()));
+    tokio::spawn(serve(direct, accept, env.server.clone()));
     tokio::time::sleep(std::time::Duration::from_millis(5050)).await;
     let second = ctx
         .client
