@@ -100,7 +100,9 @@ impl Throttle for PacedThrottle {
 pub struct InventorySubsystem {
     scope: InventoryScope,
     provider: Arc<dyn VolumeProvider>,
-    store: Arc<Mutex<MemoryStore>>,
+    store: Arc<Mutex<dyn InventoryStore>>,
+    store_error: Option<String>,
+    expect_volumes: bool,
     health: Arc<Mutex<Health>>,
     baseline_complete: Arc<AtomicBool>,
     budget: Option<Budget>,
@@ -133,6 +135,8 @@ impl InventorySubsystem {
             scope,
             provider,
             store: Arc::new(Mutex::new(MemoryStore::default())),
+            store_error: None,
+            expect_volumes: false,
             health: Arc::new(Mutex::new(Health::Degraded("Baseline: not started".into()))),
             baseline_complete: Arc::new(AtomicBool::new(false)),
             budget: None,
@@ -183,17 +187,36 @@ impl InventorySubsystem {
     #[must_use]
     pub fn for_platform() -> Self {
         #[cfg(windows)]
-        let provider: Arc<dyn VolumeProvider> = Arc::new(super::windows::FixedVolumes);
+        {
+            let mut this = Self::new(
+                InventoryScope::default(),
+                Arc::new(super::windows::FixedVolumes),
+            );
+            this.expect_volumes = true;
+            let opened = crate::comms::data_dir(|name| std::env::var(name).ok()).and_then(|dir| {
+                let dir = dir.join("inventory");
+                std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+                super::store::sqlite::SqliteStore::open(&dir.join("inventory.sqlite3"))
+                    .map_err(|e| e.to_string())
+            });
+            match opened {
+                Ok(store) => this.store = Arc::new(Mutex::new(store)),
+                Err(reason) => {
+                    set(&this.health, Health::Degraded(reason.clone()));
+                    this.store_error = Some(reason);
+                }
+            }
+            this
+        }
         #[cfg(not(windows))]
-        let provider: Arc<dyn VolumeProvider> = Arc::new(NoVolumes);
-        Self::new(InventoryScope::default(), provider)
+        Self::new(InventoryScope::default(), Arc::new(NoVolumes))
     }
 
     /// The inventory as the file repository's file access (#64) and full
     /// device inventory upload source (#480).
     #[must_use]
     pub fn files(&self) -> super::files::InventoryFiles {
-        super::files::InventoryFiles::with_ready(
+        super::files::InventoryFiles::from_store(
             Arc::clone(&self.store),
             Arc::clone(&self.baseline_complete),
         )
@@ -300,6 +323,7 @@ impl Worker {
         throttle: &mut dyn Throttle,
     ) -> Health {
         let now = || (clock.now_utc(), clock.monotonic());
+        let mut failure = None;
         let rescan_micros = u64::try_from(RESCAN_INTERVAL.as_micros()).unwrap_or(u64::MAX);
         for i in 0..self.volumes.len() {
             let (Some(v), Some(engine)) = (self.volumes.get_mut(i), self.engines.get_mut(i)) else {
@@ -324,6 +348,7 @@ impl Worker {
                 Ok(PollOutcome::NeedsScan) => Some(Discovery::InitialScan),
                 Ok(PollOutcome::NoJournal) if !done => Some(Discovery::InitialScan),
                 Ok(PollOutcome::NoJournal) if rescan_due => Some(Discovery::Rescan),
+                Ok(PollOutcome::NoJournal) => None,
                 Ok(PollOutcome::Reconciled(r)) => {
                     tracing::warn!(
                         volume = serial,
@@ -352,6 +377,7 @@ impl Worker {
                 }
                 Err(e) => {
                     tracing::warn!(volume = serial, error = %e, "inventory poll failed");
+                    failure = Some(e.to_string());
                     None
                 }
             };
@@ -382,15 +408,21 @@ impl Worker {
                             );
                         }
                     }
-                    Err(e) => tracing::warn!(volume = serial, error = %e, "inventory scan failed"),
+                    Err(e) => {
+                        tracing::warn!(volume = serial, error = %e, "inventory scan failed");
+                        failure = Some(e.to_string());
+                    }
                 }
             }
         }
         let retention = i64::from(self.scope.deleted_retention_days).saturating_mul(86_400_000_000);
         if let Err(e) = store.purge_deleted(UtcTime(clock.now_utc().0.saturating_sub(retention))) {
             tracing::warn!(error = %e, "inventory purge failed");
+            return Health::Degraded(e.to_string());
         }
-        if self.baseline_done.iter().all(|d| *d) {
+        if let Some(reason) = failure {
+            Health::Degraded(reason)
+        } else if self.baseline_done.iter().all(|d| *d) {
             Health::Healthy
         } else {
             let done = self.baseline_done.iter().filter(|d| **d).count();
@@ -414,7 +446,7 @@ fn mark(
         *d |= complete;
     }
     if complete && let Some(t) = last_rescan.get_mut(i) {
-        t.get_or_insert(clock.monotonic());
+        *t = Some(clock.monotonic());
     }
 }
 
@@ -432,6 +464,15 @@ fn tick_once(this: &InventorySubsystem, worker: &Mutex<Option<Worker>>, stop: &A
         }
         Worker::new(&this.scope, volumes)
     });
+    if w.volumes.is_empty() && this.expect_volumes {
+        *slot = None;
+        this.baseline_complete.store(false, Ordering::Release);
+        set(
+            &this.health,
+            Health::Degraded("no accessible inventory volumes".into()),
+        );
+        return;
+    }
     let h = {
         let mut s = this.store.lock().unwrap_or_else(PoisonError::into_inner);
         match &this.budget {
@@ -490,6 +531,9 @@ impl Subsystem for InventorySubsystem {
 
     fn run(self: Arc<Self>, ctx: SubsystemContext) -> BoxFuture<Result<(), SubsystemError>> {
         Box::pin(async move {
+            if let Some(error) = &self.store_error {
+                return Err(SubsystemError::new(error.clone()));
+            }
             let stop = Arc::new(AtomicBool::new(false));
             // Set on every way out of this future, including an abort at
             // the stop deadline, so a tick in progress stops at its next

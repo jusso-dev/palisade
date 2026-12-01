@@ -91,6 +91,7 @@ ring = { version = "0.17.14", default-features = false, features = ["alloc"] }
 # signatures for the generated test CA (#25). Not used by any shipped code.
 rsa = { version = "0.10.0", default-features = false, features = ["std", "pkcs1v15"] }
 rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
+rusqlite = { version = "0.43.0", default-features = false, features = ["bundled"] }
 schemars = { version = "1.2.3", default-features = false, features = ["derive"] }
 self_cell = { version = "1.3.0", default-features = false }
 serde = { version = "1.0.229", default-features = false, features = ["alloc", "derive"] }

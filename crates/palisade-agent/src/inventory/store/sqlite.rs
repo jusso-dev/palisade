@@ -1,0 +1,377 @@
+//! The installed agent's rebuildable file inventory. Entries and their
+//! scan/journal positions commit together in the SQLite write-ahead log.
+
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    time::{Duration, Instant},
+};
+
+use palisade_core::platform::UtcTime;
+use rusqlite::{Connection, OptionalExtension, Row, params};
+
+use super::{InventoryStore, JournalCursor, ScanCheckpoint, StoreError};
+use crate::inventory::entry::{Discovery, EntryKey, EntryState, InvEntry};
+
+mod backup;
+
+#[cfg(test)]
+pub(in crate::inventory) mod tests;
+
+/// A database owned by the inventory worker. The external store mutex also
+/// gives repository readers a consistent view of its current transaction.
+#[derive(Debug)]
+pub struct SqliteStore {
+    db: Connection,
+    path: PathBuf,
+    next_snapshot: Instant,
+    // Prevent a second service from racing a repair or backup rotation.
+    _ownership: fs::File,
+}
+
+const SCHEMA: &str = "
+    CREATE TABLE directories(id INTEGER PRIMARY KEY, prefix TEXT NOT NULL UNIQUE);
+    CREATE TABLE files(
+        volume BLOB NOT NULL, file_id BLOB NOT NULL, directory INTEGER NOT NULL REFERENCES directories(id),
+        name TEXT NOT NULL, history BLOB, identity BLOB, first_seen INTEGER NOT NULL,
+        modified INTEGER, executed INTEGER, discovery INTEGER NOT NULL, existing_install INTEGER NOT NULL,
+        fixed INTEGER, writable INTEGER, state INTEGER NOT NULL, deleted_at INTEGER, stale INTEGER NOT NULL,
+        PRIMARY KEY(volume, file_id)
+    ) WITHOUT ROWID;
+    CREATE INDEX retention ON files(deleted_at) WHERE deleted_at IS NOT NULL;
+    CREATE VIEW inventory AS SELECT volume, file_id, prefix || name AS path,
+        history, identity, first_seen, modified, executed, discovery, existing_install,
+        fixed, writable, state, deleted_at, stale
+        FROM files JOIN directories ON directories.id = files.directory;
+    CREATE TABLE positions(volume BLOB PRIMARY KEY, cursor BLOB, checkpoint BLOB) WITHOUT ROWID;
+    PRAGMA application_id=0x50494e56;
+    PRAGMA user_version=1;";
+
+const APPLICATION_ID: u32 = 0x5049_4e56;
+
+fn err(e: impl std::fmt::Display) -> StoreError {
+    StoreError(format!("inventory database: {e}"))
+}
+
+fn decode<T: serde::de::DeserializeOwned>(
+    row: &Row<'_>,
+    column: usize,
+) -> rusqlite::Result<Option<T>> {
+    row.get::<_, Option<Vec<u8>>>(column)?
+        .map(|bytes| {
+            serde_json::from_slice(&bytes).map_err(|e| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    column,
+                    rusqlite::types::Type::Blob,
+                    Box::new(e),
+                )
+            })
+        })
+        .transpose()
+}
+
+fn entry(row: &Row<'_>) -> rusqlite::Result<InvEntry> {
+    let discovery = match row.get::<_, u8>(8)? {
+        0 => Discovery::InitialScan,
+        1 => Discovery::Change,
+        2 => Discovery::Execution,
+        3 => Discovery::Removable,
+        4 => Discovery::Rescan,
+        n => return Err(rusqlite::Error::IntegralValueOutOfRange(8, i64::from(n))),
+    };
+    let state = match row.get::<_, u8>(12)? {
+        0 => EntryState::Present,
+        1 => EntryState::Deleted,
+        2 => EntryState::Unreadable,
+        3 => EntryState::Deferred,
+        n => return Err(rusqlite::Error::IntegralValueOutOfRange(12, i64::from(n))),
+    };
+    Ok(InvEntry {
+        key: EntryKey {
+            volume_serial: u64::from_be_bytes(row.get(0)?),
+            file_id: row.get(1)?,
+        },
+        path: row.get(2)?,
+        path_history: decode(row, 3)?.unwrap_or_default(),
+        identity: decode(row, 4)?,
+        first_seen: UtcTime(row.get(5)?),
+        last_modified: row.get::<_, Option<i64>>(6)?.map(UtcTime),
+        last_executed: row.get::<_, Option<i64>>(7)?.map(UtcTime),
+        discovery,
+        existing_at_install: row.get(9)?,
+        fixed_volume: row.get(10)?,
+        user_writable_location: row.get(11)?,
+        state,
+        deleted_at: row.get::<_, Option<i64>>(13)?.map(UtcTime),
+        stale: row.get(14)?,
+    })
+}
+
+impl SqliteStore {
+    /// Opens or creates a file inventory in an agent-owned directory.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for unreadable, damaged, or newer databases.
+    pub fn open(path: &Path) -> Result<Self, StoreError> {
+        let ownership = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path.with_added_extension("lock"))
+            .map_err(err)?;
+        ownership.try_lock().map_err(err)?;
+        let db = backup::open(path)?;
+        db.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA foreign_keys=ON")
+            .map_err(err)?;
+        let version: u32 = db
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .map_err(err)?;
+        let id: u32 = db
+            .query_row("PRAGMA application_id", [], |r| r.get(0))
+            .map_err(err)?;
+        match version {
+            0 if id == 0 => {
+                let occupied: bool = db
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%')",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .map_err(err)?;
+                if occupied {
+                    return Err(err("the file contains another database"));
+                }
+            }
+            1 if id == APPLICATION_ID => {}
+            _ => return Err(err(format!("unsupported schema version {version}"))),
+        }
+        db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL")
+            .map_err(err)?;
+        if version == 0 {
+            db.execute_batch("BEGIN IMMEDIATE").map_err(err)?;
+            db.execute_batch(SCHEMA).map_err(err)?;
+            db.execute_batch("COMMIT").map_err(err)?;
+        }
+        db.execute_batch("BEGIN").map_err(err)?;
+        let age = fs::metadata(backup::latest(path))
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .unwrap_or(Duration::MAX);
+        let next_snapshot = Instant::now() + backup::INTERVAL.saturating_sub(age);
+        Ok(Self {
+            db,
+            path: path.to_owned(),
+            next_snapshot,
+            _ownership: ownership,
+        })
+    }
+
+    /// Flush records before making the cursor covering them durable.
+    fn commit(&self) -> Result<(), StoreError> {
+        self.db.execute_batch("COMMIT; BEGIN").map_err(err)
+    }
+
+    fn positioned<T: serde::de::DeserializeOwned>(
+        &self,
+        query: &str,
+        serial: u64,
+    ) -> Result<Option<T>, StoreError> {
+        self.db
+            .query_row(query, [serial.to_be_bytes()], |row| decode(row, 0))
+            .optional()
+            .map(Option::flatten)
+            .map_err(err)
+    }
+}
+
+impl InventoryStore for SqliteStore {
+    fn get(&self, key: &EntryKey) -> Result<Option<InvEntry>, StoreError> {
+        self.db
+            .query_row(
+                "SELECT * FROM inventory WHERE volume=? AND file_id=?",
+                params![key.volume_serial.to_be_bytes(), key.file_id],
+                entry,
+            )
+            .optional()
+            .map_err(err)
+    }
+
+    fn put(&mut self, e: InvEntry) -> Result<(), StoreError> {
+        let (dir, name) = e
+            .path
+            .rfind(['\\', '/'])
+            .map_or(("", e.path.as_str()), |at| e.path.split_at(at + 1));
+        let history = if e.path_history.is_empty() {
+            None
+        } else {
+            Some(serde_json::to_vec(&e.path_history).map_err(err)?)
+        };
+        let identity = e
+            .identity
+            .as_ref()
+            .map(serde_json::to_vec)
+            .transpose()
+            .map_err(err)?;
+        let discovery = match e.discovery {
+            Discovery::InitialScan => 0,
+            Discovery::Change => 1,
+            Discovery::Execution => 2,
+            Discovery::Removable => 3,
+            Discovery::Rescan => 4,
+        };
+        let state = match e.state {
+            EntryState::Present => 0,
+            EntryState::Deleted => 1,
+            EntryState::Unreadable => 2,
+            EntryState::Deferred => 3,
+        };
+        self.db
+            .execute("INSERT OR IGNORE INTO directories(prefix) VALUES(?)", [dir])
+            .map_err(err)?;
+        self.db.execute(
+            "INSERT OR REPLACE INTO files VALUES(?1,?2,(SELECT id FROM directories WHERE prefix=?3),?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)",
+            params![e.key.volume_serial.to_be_bytes(), e.key.file_id, dir, name, history, identity,
+                e.first_seen.0, e.last_modified.map(|t|t.0), e.last_executed.map(|t|t.0),
+                discovery, e.existing_at_install, e.fixed_volume, e.user_writable_location, state,
+                e.deleted_at.map(|t|t.0), e.stale]).map_err(err)?;
+        Ok(())
+    }
+
+    fn remove(&mut self, key: &EntryKey) -> Result<(), StoreError> {
+        self.db
+            .execute(
+                "DELETE FROM files WHERE volume=? AND file_id=?",
+                params![key.volume_serial.to_be_bytes(), key.file_id],
+            )
+            .map_err(err)?;
+        Ok(())
+    }
+
+    fn keys_on(&self, volume_serial: u64) -> Result<Vec<EntryKey>, StoreError> {
+        let mut stmt = self
+            .db
+            .prepare("SELECT file_id FROM files WHERE volume=? ORDER BY file_id")
+            .map_err(err)?;
+        stmt.query_map([volume_serial.to_be_bytes()], |row| {
+            Ok(EntryKey {
+                volume_serial,
+                file_id: row.get(0)?,
+            })
+        })
+        .map_err(err)?
+        .collect::<Result<_, _>>()
+        .map_err(err)
+    }
+
+    fn entries_after(
+        &self,
+        after: Option<&EntryKey>,
+        max: usize,
+    ) -> Result<Vec<InvEntry>, StoreError> {
+        let max = i64::try_from(max).unwrap_or(i64::MAX);
+        let (sql, params) = match after {
+            Some(key) => (
+                "SELECT * FROM inventory WHERE (volume,file_id)>(?2,?3) ORDER BY volume,file_id LIMIT ?1",
+                vec![
+                    rusqlite::types::Value::Integer(max),
+                    key.volume_serial.to_be_bytes().to_vec().into(),
+                    key.file_id.to_vec().into(),
+                ],
+            ),
+            None => (
+                "SELECT * FROM inventory ORDER BY volume,file_id LIMIT ?1",
+                vec![max.into()],
+            ),
+        };
+        self.db
+            .prepare(sql)
+            .map_err(err)?
+            .query_map(rusqlite::params_from_iter(params), entry)
+            .map_err(err)?
+            .collect::<Result<_, _>>()
+            .map_err(err)
+    }
+
+    fn len(&self) -> Result<usize, StoreError> {
+        let count: i64 = self
+            .db
+            .query_row("SELECT count(*) FROM files", [], |r| r.get(0))
+            .map_err(err)?;
+        usize::try_from(count).map_err(err)
+    }
+
+    fn cursor(&self, volume_serial: u64) -> Result<Option<JournalCursor>, StoreError> {
+        self.positioned("SELECT cursor FROM positions WHERE volume=?", volume_serial)
+    }
+
+    fn set_cursor(&mut self, volume_serial: u64, cursor: JournalCursor) -> Result<(), StoreError> {
+        self.db.execute("INSERT INTO positions(volume,cursor) VALUES(?,?) ON CONFLICT(volume) DO UPDATE SET cursor=excluded.cursor",
+            params![volume_serial.to_be_bytes(),serde_json::to_vec(&cursor).map_err(err)?]).map_err(err)?;
+        self.commit()
+    }
+
+    fn clear_cursor(&mut self, volume_serial: u64) -> Result<(), StoreError> {
+        self.db
+            .execute(
+                "UPDATE positions SET cursor=NULL WHERE volume=?",
+                [volume_serial.to_be_bytes()],
+            )
+            .map_err(err)?;
+        self.commit()
+    }
+
+    fn checkpoint(&self, volume_serial: u64) -> Result<Option<ScanCheckpoint>, StoreError> {
+        self.positioned(
+            "SELECT checkpoint FROM positions WHERE volume=?",
+            volume_serial,
+        )
+    }
+
+    fn set_checkpoint(
+        &mut self,
+        volume_serial: u64,
+        checkpoint: Option<ScanCheckpoint>,
+    ) -> Result<(), StoreError> {
+        let bytes = checkpoint
+            .as_ref()
+            .map(serde_json::to_vec)
+            .transpose()
+            .map_err(err)?;
+        self.db.execute("INSERT INTO positions(volume,checkpoint) VALUES(?,?) ON CONFLICT(volume) DO UPDATE SET checkpoint=excluded.checkpoint",
+            params![volume_serial.to_be_bytes(),bytes]).map_err(err)?;
+        self.commit()
+    }
+
+    fn purge_deleted(&mut self, before: UtcTime) -> Result<usize, StoreError> {
+        let n = self
+            .db
+            .execute(
+                "DELETE FROM files WHERE state=1 AND deleted_at < ?",
+                [before.0],
+            )
+            .map_err(err)?;
+        self.commit()?;
+        if Instant::now() >= self.next_snapshot {
+            let complete: bool = self.db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM files) AND NOT EXISTS(SELECT 1 FROM positions WHERE checkpoint IS NOT NULL)",
+                [], |r|r.get(0)).map_err(err)?;
+            if complete {
+                self.db.execute_batch("COMMIT").map_err(err)?;
+                let result = backup::save(&self.db, &self.path);
+                self.db.execute_batch("BEGIN").map_err(err)?;
+                // A transient failure should not cause a backup every poll.
+                self.next_snapshot = Instant::now()
+                    + if result.is_ok() {
+                        backup::INTERVAL
+                    } else {
+                        Duration::from_secs(300)
+                    };
+                result?;
+            }
+        }
+        Ok(n)
+    }
+}

@@ -234,6 +234,8 @@ impl Throttle for StopAfter {
 
 #[test]
 fn an_interrupted_scan_resumes_from_its_checkpoint() {
+    use crate::inventory::store::sqlite::{SqliteStore, tests::TestDb};
+    let db = TestDb::new("scan-restart");
     let scope = InventoryScope::default();
     let mut vol = FakeVolume::with_journal();
     for n in 1..=6 {
@@ -244,7 +246,7 @@ fn an_interrupted_scan_resumes_from_its_checkpoint() {
         files: &files,
         calls: 0,
     };
-    let mut store = MemoryStore::default();
+    let mut store = SqliteStore::open(&db.path()).unwrap();
     let mut engine = Engine::new(&scope);
     let clock = clock();
     let first = engine
@@ -262,6 +264,9 @@ fn an_interrupted_scan_resumes_from_its_checkpoint() {
     let cp = store.checkpoint(SERIAL).unwrap().unwrap();
     assert_eq!((cp.next_reference, cp.files_seen), (5, 4));
     assert_eq!(store.cursor(SERIAL).unwrap(), None, "not until complete");
+    drop(store);
+    let mut store = SqliteStore::open(&db.path()).unwrap();
+    let mut engine = Engine::new(&scope);
     // Polling before the scan finishes asks for the scan.
     assert_eq!(
         engine
@@ -381,7 +386,7 @@ fn polling_applies_coalesced_changes() {
     assert_eq!(out, PollOutcome::Applied { deltas: Vec::new() });
     // Seen at once: the rewritten file is stale already.
     assert!(store.get(&key(1)).unwrap().unwrap().stale);
-    assert_eq!(store.cursor(SERIAL).unwrap().unwrap().next_usn, 104);
+    assert_eq!(store.cursor(SERIAL).unwrap().unwrap().next_usn, 100);
 
     t.set(u64::try_from(COALESCE_WINDOW.as_micros()).unwrap());
     let PollOutcome::Applied { mut deltas } = engine
@@ -391,6 +396,7 @@ fn polling_applies_coalesced_changes() {
         panic!("applied")
     };
     deltas.sort_by_key(|(k, _)| *k);
+    assert_eq!(store.cursor(SERIAL).unwrap().unwrap().next_usn, 104);
     assert_eq!(
         deltas,
         [
@@ -534,9 +540,11 @@ fn a_reconciliation_never_marks_deletions_from_a_partial_listing() {
     let mut vol = FakeVolume::with_journal()
         .file(1, r"C:\p\a.exe")
         .file(2, r"C:\p\b.exe")
-        .file(3, r"C:\p\c.exe");
+        .file(3, r"C:\p\c.exe")
+        .file(4, r"C:\p\deleted.exe");
     let mut store = MemoryStore::default();
     scanned(&scope, &mut vol, &mut store);
+    vol.files.remove(&4);
     let files = ident(&vol);
     let mut id = FakeIdentifier {
         files: &files,
@@ -558,18 +566,24 @@ fn a_reconciliation_never_marks_deletions_from_a_partial_listing() {
     assert_eq!(partial.deleted, 0);
     // ...and resuming starts over, so it sees every file.
     let calls = vol.list_calls;
-    let done = engine
+    let done = Engine::new(&scope)
         .scan(
             &mut vol,
             &mut store,
             &mut id,
             &mut Unthrottled,
             &clock(),
-            Discovery::Rescan,
+            // Worker requests an initial scan when it finds a checkpoint.
+            // The saved mode must still reconcile deletions.
+            Discovery::InitialScan,
         )
         .unwrap();
     assert_eq!(done.listed, 3);
-    assert_eq!(done.deleted, 0);
+    assert_eq!(done.deleted, 1);
+    assert_eq!(
+        store.get(&key(4)).unwrap().unwrap().state,
+        EntryState::Deleted
+    );
     assert!(vol.list_calls - calls >= 2);
 }
 

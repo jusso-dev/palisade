@@ -52,31 +52,44 @@ pub enum EntryState {
 
 /// The identity facts the inventory keeps per file. The full record lives
 /// in the file repository cache (#64); this is the compact summary.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, serde::Deserialize, serde::Serialize)]
+#[serde(default)]
 pub struct IdentitySummary {
     /// The content kind (`pe`, `msi`, `script` and so on).
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub kind: Option<String>,
     /// Whether the content can run code. `None` if it was not classified.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub executable_content: Option<bool>,
     /// The size in bytes.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub size: Option<u64>,
     /// The flat SHA-256, hex.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub sha256: Option<String>,
     /// The Authenticode SHA-256 of a conformant PE image, hex.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub authenticode_sha256: Option<String>,
     /// The signing state (`trusted`, `unsigned` and so on).
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub signing_state: Option<String>,
     /// The trusted signer's publisher name.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub signer: Option<String>,
     /// The product name from the version resource.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub product: Option<String>,
     /// The file version from the version resource.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
     /// The original file name from the version resource.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub original_name: Option<String>,
     /// The package family name of an app package.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub package_family: Option<String>,
     /// The product code of an installer package.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub msi_product: Option<String>,
 }
 
