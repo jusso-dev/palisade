@@ -378,7 +378,7 @@ pub struct Intake {
 /// Takes a run's checked recommendations into review against the
 /// `existing` items: new keys become `proposed` (or `held` when a
 /// guardrail holds them), items still in review are refreshed with the new
-/// rules and results (their approvals cleared if the rules changed), and
+/// rules and results (a new destination, rule, guardrail or replay clears prior approvals), and
 /// recommendations a dismissal hides or a decision covers are left out.
 #[must_use]
 pub fn intake(
@@ -402,7 +402,10 @@ pub fn intake(
         match existing.iter().find(|i| i.key == rec.key) {
             Some(i) if matches!(i.status, Status::Proposed | Status::Held) => {
                 let mut item = i.clone();
-                let changed = item.rules != rec.chosen.rules;
+                let changed = item.rules != rec.chosen.rules
+                    || item.destination != c.destination
+                    || item.guardrails != c.guardrails
+                    || item.simulation != c.simulation;
                 item.identity = rec.chosen.identity;
                 item.rules.clone_from(&rec.chosen.rules);
                 item.files.clone_from(&rec.evidence.files);
@@ -708,6 +711,7 @@ pub fn apply(
         return Err(ReviewError::Items("nothing to apply".to_owned()));
     }
     let mut rules = Vec::new();
+    let mut allowlists = std::collections::BTreeMap::new();
     for i in items.iter() {
         if i.status != Status::Approved {
             return Err(ReviewError::Transition {
@@ -718,9 +722,19 @@ pub fn apply(
         if let Some(e) = blocked(i) {
             return Err(e);
         }
+        if let Some(id) = i.destination.allowlist {
+            allowlists.extend(i.rules.iter().map(|rule| (rule.id, id)));
+        }
         rules.extend(stamped(i, actor.trim(), now));
     }
-    let change = change::with_rules(doc, &rules, &[], new_id).map_err(ReviewError::Change)?;
+    let change = change::with_placement(
+        doc,
+        &rules,
+        &[],
+        |rule| allowlists.get(&rule).copied(),
+        new_id,
+    )
+    .map_err(ReviewError::Change)?;
     let id = new_id();
     let mut entries = Vec::new();
     for i in items.iter_mut() {

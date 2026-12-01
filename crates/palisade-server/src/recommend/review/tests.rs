@@ -70,6 +70,7 @@ fn clean() -> Simulation {
 fn dest() -> Destination {
     Destination {
         group: Some(group_id()),
+        allowlist: None,
         global: false,
         devices: 2,
     }
@@ -322,6 +323,56 @@ fn edits_clear_approvals_and_take_the_new_guardrail_results() {
     assert_eq!(e.action, Action::Edit);
     assert_eq!((e.from, e.to), (Some(Status::Approved), Status::Held));
     assert!(i.approvals.is_empty());
+}
+
+#[test]
+fn nominated_allowlists_survive_review_and_revert_and_must_remain_writable() {
+    let mut published = doc();
+    let mut set = published.rule_sets[0].clone();
+    set.id = palisade_policy::model::RuleSetId(uuid(0x4444));
+    set.kind = palisade_policy::model::RuleSetKind::Allowlist;
+    set.name = "Team allowlist".into();
+    set.rules.clear();
+    let target = set.id;
+    published.policy.rule_sets.push(target);
+    published.rule_sets.push(set);
+    let checks = recs();
+    let mut checked = checked(&checks, vec![hold()]);
+    let mut before = intake(&[], &checked, uuid(900), at(10), &mut ids()).items;
+    act(&mut before[0], Action::Approve, "first", None, at(11)).unwrap();
+    checked[0].destination.allowlist = Some(target);
+    let refreshed = intake(&before, &checked, uuid(902), at(12), &mut ids());
+    assert_eq!(refreshed.items.len(), 1);
+    let mut named = refreshed.items[0].clone();
+    assert!(named.approvals.is_empty());
+    for reviewer in ["one", "two"] {
+        act(&mut named, Action::Approve, reviewer, None, at(20)).unwrap();
+    }
+    let mut read_only = published.clone();
+    read_only.rule_sets[1].read_only = true;
+    assert!(
+        apply(
+            &read_only,
+            std::slice::from_mut(&mut named),
+            "ops",
+            at(30),
+            &mut ids()
+        )
+        .is_err()
+    );
+    assert_eq!(named.status, Status::Approved);
+    let mut ordinary = before.remove(1);
+    for reviewer in ["one", "two"] {
+        act(&mut ordinary, Action::Approve, reviewer, None, at(20)).unwrap();
+    }
+    let expected = named.rules[0].id;
+    let mut picked = [named, ordinary];
+    let (record, _) = apply(&published, &mut picked, "ops", at(30), &mut ids()).unwrap();
+    assert_eq!(record.change.document.rule_sets[1].rules[0].id, expected);
+    assert!(record.change.created_set.is_some());
+    let back = change::revert(&record.change.document, &record.change, &mut ids()).unwrap();
+    published.policy.revision = back.document.policy.revision;
+    assert_eq!(back.document, published);
 }
 
 #[test]

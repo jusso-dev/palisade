@@ -975,6 +975,7 @@ async fn the_inbox_lists_unhandled_applications_and_approval_goes_through_review
     assert_eq!(r.json()["groups"][&unknown], serde_json::json!([id]));
     for action in [
         serde_json::json!({"type":"approve","identity":"hash"}),
+        serde_json::json!({"type":"approve","identity":"hash","allowlist":"01936b2e-8c4a-7b3d-9f21-0a1b2c3d0001"}),
         serde_json::json!({"type":"deny"}),
     ] {
         let preview = send(admin(), env.admin, &post_json("/dev/v1/inbox/actions", serde_json::json!({
@@ -984,7 +985,17 @@ async fn the_inbox_lists_unhandled_applications_and_approval_goes_through_review
         assert_eq!(preview.json()["results"][0]["status"], 200);
         assert_eq!(preview.json()["simulation"]["available"], true);
         assert!(preview.json()["simulation"]["candidate"].is_object());
+        if let Some(target) = action.get("allowlist") {
+            assert_eq!(
+                &preview.json()["review_items"][0]["destination"]["allowlist"],
+                target
+            );
+        }
     }
+    let invalid_target = send(admin(), env.admin, &post_json("/dev/v1/inbox/actions", serde_json::json!({
+        "items":[id], "actor":"reviewer", "action":{"type":"approve","allowlist":"01936b2e-8c4a-7b3d-9f21-0a1b2c3d0002"}
+    }))).await.unwrap();
+    assert_eq!(invalid_target.status, 422);
     let before = send(
         admin(),
         env.admin,
