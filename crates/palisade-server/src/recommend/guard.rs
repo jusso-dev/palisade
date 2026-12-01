@@ -433,6 +433,9 @@ impl Settings {
 pub struct Destination {
     /// The group, if one.
     pub group: Option<Uuid7>,
+    /// Selected inline allowlist in the group's published policy; absent uses the recommended set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allowlist: Option<palisade_policy::model::RuleSetId>,
     /// The group is the tenant's global or root group.
     pub global: bool,
     /// Devices in the destination.
@@ -972,6 +975,7 @@ pub fn simulate(
     simulate_with_library(
         current,
         &palisade_policy::scope::NoLibrary,
+        None,
         rules,
         own,
         events,
@@ -983,6 +987,7 @@ pub fn simulate(
 pub(crate) fn simulate_with_library(
     current: &ValidatedPolicy,
     library: &dyn palisade_policy::scope::ScopeLibrary,
+    allowlist: Option<palisade_policy::model::RuleSetId>,
     rules: &[palisade_policy::model::Rule],
     own: &BTreeSet<Sha256Hex>,
     events: &[Event],
@@ -1002,7 +1007,7 @@ pub(crate) fn simulate_with_library(
         }
     }
     let candidate: PolicyDocument =
-        super::change::with_rules(current.document(), rules, &[], new_id)
+        super::change::with_placement(current.document(), rules, &[], |_| allowlist, new_id)
             .map_err(|e| e.to_string())?
             .document;
     let sim = Simulator::with_library(current, library).map_err(|e| e.to_string())?;

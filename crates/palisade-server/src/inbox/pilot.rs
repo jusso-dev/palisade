@@ -117,6 +117,7 @@ fn held_out_native_inventory_bulk_triage() {
     let recs = recommend(&ev, &apps, Some(&evaluator), &config, now, &mut fresh);
     let destination = Destination {
         group: Some(group_id()),
+        allowlist: None,
         global: false,
         devices: 1,
     };

@@ -927,6 +927,7 @@ fn review_items(ev: &Evidence, apps: &[Application]) -> Vec<review::Item> {
             }),
             destination: Destination {
                 group: Some(group_id()),
+                allowlist: None,
                 global: false,
                 devices: 2,
             },
@@ -1289,6 +1290,7 @@ async fn bulk_approval_through_review_drives_coverage_to_100_percent() {
     let recs = recommend(&ev, &a, Some(&e), &Config::default(), now, &mut ids()).recommendations;
     let destination = Destination {
         group: Some(group_id()),
+        allowlist: None,
         global: false,
         devices: 2,
     };

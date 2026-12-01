@@ -36,6 +36,7 @@ use axum::routing::{get, post};
 use axum::{Extension, Router};
 use palisade_policy::bundle::BundleSets;
 use palisade_policy::evaluate::Evaluator;
+use palisade_policy::model::RuleSetId;
 use palisade_policy::validate::ValidatedPolicy;
 use palisade_proto::events::{Event, HostId, Sha256Hex, TenantId, Timestamp, Uuid7};
 use palisade_proto::pki::Clock;
@@ -713,6 +714,8 @@ enum ActionBody {
     Approve {
         #[serde(default)]
         identity: Option<ApprovalIdentity>,
+        #[serde(default)]
+        allowlist: Option<RuleSetId>,
     },
     ApproveCatalogue {
         entry: String,
@@ -768,6 +771,20 @@ async fn review_for(
     preview: bool,
     now: Timestamp,
 ) -> Result<Vec<review::Item>, Fail> {
+    let allowlist = match action {
+        ActionBody::Approve { allowlist, .. } => *allowlist,
+        _ => None,
+    };
+    if let Some(target) = allowlist {
+        let (policy, _) = w.policy.as_ref().ok_or_else(|| {
+            Box::new(problem(
+                StatusCode::CONFLICT,
+                "no published policy contains the selected allowlist",
+            ))
+        })?;
+        recommend::change::allowlist_position(policy.document(), target)
+            .map_err(|e| Box::new(problem(StatusCode::UNPROCESSABLE_ENTITY, e.to_string())))?;
+    }
     let evaluator = w.evaluator()?;
     // An administrator asked for these files: the evidence thresholds do
     // not apply, and the low-evidence guardrail (G013) holds them instead.
@@ -783,6 +800,7 @@ async fn review_for(
     };
     if let ActionBody::Approve {
         identity: Some(identity),
+        ..
     } = action
     {
         config.allowed = [identity.identity()].into();
@@ -844,6 +862,7 @@ async fn review_for(
     let recs = report.recommendations;
     let destination = guard::Destination {
         group: Some(s.group),
+        allowlist,
         global: false,
         devices: w.devices.len(),
     };
@@ -852,8 +871,16 @@ async fn review_for(
     for rec in &recs {
         let simulation = w.policy.as_ref().and_then(|(p, library)| {
             let own: BTreeSet<Sha256Hex> = rec.evidence.files.iter().copied().collect();
-            guard::simulate_with_library(p, library, &rec.chosen.rules, &own, &w.events, &mut new)
-                .ok()
+            guard::simulate_with_library(
+                p,
+                library,
+                allowlist,
+                &rec.chosen.rules,
+                &own,
+                &w.events,
+                &mut new,
+            )
+            .ok()
         });
         let ctx = guard::Context {
             evidence: &w.evidence,
@@ -1225,18 +1252,26 @@ fn combined_preview(
             None => {}
         }
     }
-    let allow: Vec<_> = linked
-        .iter()
-        .filter(|r| approvals.contains(&r.id))
-        .flat_map(|r| r.rules.iter().cloned())
-        .collect();
+    let mut allow = Vec::new();
+    let mut destinations = BTreeMap::new();
+    for review in linked.iter().filter(|r| approvals.contains(&r.id)) {
+        if let Some(set) = review.destination.allowlist {
+            destinations.extend(review.rules.iter().map(|r| (r.id, set)));
+        }
+        allow.extend(review.rules.iter().cloned());
+    }
     if allow.is_empty() && denies.is_empty() {
         return Ok(json!({ "policy_change": false }));
     }
-    let mut candidate =
-        recommend::change::with_rules(policy.document(), &allow, &[], &mut || ids.next())
-            .map_err(|e| e.to_string())?
-            .document;
+    let mut candidate = recommend::change::with_placement(
+        policy.document(),
+        &allow,
+        &[],
+        |id| destinations.get(&id).copied(),
+        &mut || ids.next(),
+    )
+    .map_err(|e| e.to_string())?
+    .document;
     super::append_denies(&mut candidate, ids.next(), denies)?;
     let req = crate::lookback::Request {
         policy,

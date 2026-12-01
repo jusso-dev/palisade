@@ -324,6 +324,7 @@ fn g012_a_global_destination_for_narrow_evidence_warns() {
     let sim = replayed();
     let dest = Destination {
         group: None,
+        allowlist: None,
         global: true,
         devices: 100,
     };
@@ -650,6 +651,7 @@ fn g019_imported_only_evidence_is_held_and_skipped_by_auto_select() {
     let group_id = uuid(0x900);
     let dest = Destination {
         group: Some(group_id),
+        allowlist: None,
         global: false,
         devices: 10,
     };
