@@ -49,6 +49,18 @@ enum Command {
         #[command(subcommand)]
         action: CatalogueAction,
     },
+    /// Show the most prevalent files in completed inventories using the configured runtime database login.
+    InventoryTop {
+        /// Tenant whose inventory to query.
+        #[arg(long)]
+        tenant: palisade_proto::events::Uuid7,
+        /// Limit results to enrolled devices in this group.
+        #[arg(long)]
+        group: Option<palisade_proto::events::Uuid7>,
+        /// Number of rows, between 1 and 100.
+        #[arg(long, default_value_t = 20, value_parser = clap::value_parser!(u16).range(1..=100))]
+        limit: u16,
+    },
     /// Manage the database schema. Uses the `[database.migration]` login
     /// (the schema owner) for `up`, and either login for the others.
     Migrate {
@@ -204,7 +216,30 @@ pub fn run() -> ExitCode {
         } => catalogue_source(&source, false),
         Command::CheckConfig => check_config(cli.config.as_deref()),
         Command::Serve => serve(cli.config.as_deref()),
-        Command::Migrate { action } => migrate(cli.config.as_deref(), action),
+        Command::Migrate { action } => database_command(cli.config.as_deref(), async |settings| {
+            migrate_async(settings, action).await
+        }),
+        Command::InventoryTop {
+            tenant,
+            group,
+            limit,
+        } => database_command(cli.config.as_deref(), async |settings| {
+            let mut settings = settings.clone();
+            settings.auto_migrate = false;
+            let db = db::start(&settings).await?;
+            let rows = crate::analytics::inventory::top_inventory_files(
+                &db,
+                palisade_proto::events::TenantId(tenant),
+                group,
+                limit,
+            )
+            .await;
+            db.close().await;
+            print_json(
+                &serde_json::json!({"tenant":tenant, "group":group,"inventory_files": rows?}),
+            );
+            Ok(ExitCode::SUCCESS)
+        }),
         Command::DevServer {
             dir,
             admin_port,
@@ -665,7 +700,10 @@ async fn serve_async(config: Config) -> ExitCode {
     }
 }
 
-fn migrate(path: Option<&Path>, action: MigrateAction) -> ExitCode {
+fn database_command(
+    path: Option<&Path>,
+    run: impl AsyncFnOnce(&DatabaseSettings) -> Result<ExitCode, DbError>,
+) -> ExitCode {
     let loaded = match load(path) {
         Ok(l) => l,
         Err(errors) => return report_plain(&errors),
@@ -690,7 +728,7 @@ fn migrate(path: Option<&Path>, action: MigrateAction) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    match runtime.block_on(migrate_async(&settings, action)) {
+    match runtime.block_on(run(&settings)) {
         Ok(code) => code,
         Err(e) => {
             eprintln!("error: {e}");

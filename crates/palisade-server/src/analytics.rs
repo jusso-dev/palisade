@@ -1082,6 +1082,7 @@ pub fn hygiene(
     }
 }
 
+pub mod inventory;
 pub mod routes;
 
 #[cfg(test)]
