@@ -883,8 +883,10 @@ them.
   the development server, POST `{"target_arch":"x64"}` as JSON to
   `/dev/v1/baselines/{id}/trust-source`. A complete capture of matching architecture returns
   validated publisher-and-product rules, SHA-256 rules for the remaining files, counts of both,
-  skipped entries and a warning above 10,000 distinct remainder hashes. The response is a preview.
-  An administrator still chooses which rules to put in a policy draft.
+  skipped entries and a warning above 10,000 distinct remainder hashes. The
+  `isolated_rule_simulation` replays the executable entries against these rules in enforce
+  mode. Counts include the deciding signer and hash rules. Non-executable entries have no
+  decision. Use the group preview below to include the group's policy and recorded context.
 - **Inventory completeness.** A committed full upload can support a trust-source preview and
   missing-file drift. With only repository observations or events, the server marks the capture
   partial and reports `missing_unknown: true`. Partial captures and offline imports remain
@@ -931,6 +933,33 @@ The development server uses its live enrolment, inventory, file observations and
 A complete upload supports missing-file findings. A partial inventory sets
 `drift.missing_unknown` to true. A missing reference or a device outside the active
 membership of that tenant and group returns 404.
+
+### Preview a TrustSource policy draft
+
+POST a versioned simulator facts file to `/api/v1/groups/{group}/baseline/trust-source` on
+the admin listener. The bearer needs baseline read access to this group and `policy:read`
+to see the authoring document. The service resolves the immutable TrustSource assignment and
+adds its validated rules to a draft of the group's published authoring document. A group
+without that source document gets HTTP 409.
+
+For example, a decision snapshot can contain only a digest and object type.
+
+```json
+{"facts_schema_version":"1.0.0","snapshots":[{"event_id":"file-1","object_type":"executable","facts":{"values":{"hash.sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}}]}
+```
+
+Use independently recorded publisher, product, path, user and device facts where available.
+`draft_simulation.evaluated` counts submitted snapshots. `outcomes` counts the simulator's
+actual decisions, `would_block` counts enforce-mode block decisions, and
+`signer_rule_allows` and `hash_rule_allows` count allows attributed to the proposed rules.
+Other rules, including mandatory denies, participate in the simulation. These counts describe
+the supplied sample. Missing facts and device modes affect the results.
+
+Preview leaves the published policy and assignment untouched. Review the returned
+`baseline.id` and `draft.base_revision` against the current assignment and publication
+before submitting `draft.document` to the normal publisher. Re-run preview if either changed.
+The local acceptance test signs the reviewed draft with the development authority and replays
+the decoded bundle. [Windows observations and scope](../../testdata/os-corpus/README.md#trustsource-replay)
 
 ## Allowed dependencies
 

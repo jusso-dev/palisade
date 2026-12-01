@@ -195,7 +195,7 @@ fn problem(status: StatusCode, detail: impl Into<String>) -> Response {
     detailed_problem(status, detail).into_response()
 }
 
-fn detailed_problem(status: StatusCode, detail: impl Into<String>) -> Problem {
+pub(super) fn detailed_problem(status: StatusCode, detail: impl Into<String>) -> Problem {
     let mut p = Problem::for_status(status);
     p.detail = detail.into();
     p
@@ -271,7 +271,7 @@ fn decode(s: &str) -> String {
 }
 
 /// A fresh UUIDv7: 48 bits of milliseconds, the version, and random bits.
-fn new_id(now: Timestamp) -> Option<Uuid7> {
+pub(super) fn new_id(now: Timestamp) -> Option<Uuid7> {
     let mut bytes = [0u8; 16];
     crate::tls::fill_random(&mut bytes).ok()?;
     let ms = u64::try_from(now.unix_micros().div_euclid(1000))
@@ -571,10 +571,13 @@ async fn trust_source(
         return e.into_response();
     }
     match compile_for_review(baseline, s.clock.now(), move |b, compilation| {
-        axum::Json(json!({
+        let simulation = super::simulation::inventory(b, &compilation)
+            .map_err(|e| detailed_problem(StatusCode::UNPROCESSABLE_ENTITY, e))?;
+        Ok(axum::Json(json!({
             "baseline": b.summary(), "target_arch": target_arch, "compilation": compilation,
+            "isolated_rule_simulation": simulation,
         }))
-        .into_response()
+        .into_response())
     })
     .await
     {
@@ -611,7 +614,9 @@ pub(super) fn check_capture_arch(capture_arch: Option<&str>, target: &str) -> Re
 pub(super) async fn compile_for_review<T: Send + 'static>(
     baseline: Baseline,
     now: Timestamp,
-    review: impl FnOnce(&Baseline, signed::TrustSourceCompilation) -> T + Send + 'static,
+    review: impl FnOnce(&Baseline, signed::TrustSourceCompilation) -> Result<T, Problem>
+    + Send
+    + 'static,
 ) -> Result<T, Problem> {
     tokio::task::spawn_blocking(move || {
         let mut failed = false;
@@ -628,8 +633,8 @@ pub(super) async fn compile_for_review<T: Send + 'static>(
             ));
         }
         compiled
-            .map(|compilation| review(&baseline, compilation))
             .map_err(|e| detailed_problem(StatusCode::UNPROCESSABLE_ENTITY, e.to_string()))
+            .and_then(|compilation| review(&baseline, compilation))
     })
     .await
     .map_err(|_| {

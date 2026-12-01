@@ -43,6 +43,7 @@ pub mod assignment;
 pub mod drift;
 pub mod routes;
 pub mod signed;
+mod simulation;
 pub mod source;
 pub mod store;
 

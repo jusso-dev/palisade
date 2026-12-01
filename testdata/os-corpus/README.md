@@ -70,3 +70,40 @@ the public 2011 signer root and 2010 timestamp root produces `trusted` on both.
 These logs include flat SHA-1 and SHA-256 per file, plus the agreement count
 for MD5 from osquery. The additional flat digests, fixed-version presence bit
 and isolated version strings are recorded by subsequent native collections.
+
+## TrustSource replay
+
+The server regression selects every distinct EXE, DLL and SYS row whose native PE product
+name equals the Windows operating-system product string. The fixtures contain 547 x64 and
+549 ARM64 digests, including development tools and installers. The selected 331 and 340 rows
+are stock-OS components observed on hosted images. This leaves 216 x64 and 209 ARM64
+rows outside the selection. Full-machine inventories, device
+execution traces and clone-fleet coverage remain unmeasured.
+[Frozen rows](https://github.com/jusso-dev/palisade/tree/609ee7f75b4ddeb506f07f6417b05fcb6172e8f9/testdata/os-corpus)
+
+The native rows record signature status, certificate thumbprint and TBS digest. They omit
+the subject common name. For six leaves, the test joins a Windows `Valid` row to the
+subject by both thumbprint and TBS digest. Each leaf record names a public kernel binary
+on the OS vendor’s symbol server and pins its flat SHA-256. To reproduce the mapping,
+verify the binary digest, extract the leaf from the PE
+certificate table's PKCS#7, read the subject CN, and compare SHA-1 of the certificate DER
+and SHA-256 of its DER TBSCertificate with the row. Other leaf subjects stay unknown.
+The mapping supplies test observations only. Production imports still require review.
+[Leaf identities and binary sources](trust-source-signers.json)
+
+| Recorded architecture | Selected files | Allowed by publisher + product | Driver hashes | Other hashes (unknown publisher) | Would block |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| x64 | 331 | 245 | 59 | 27 | 0 |
+| ARM64 | 340 | 265 | 72 | 3 | 0 |
+
+Each draft contains one publisher-and-product rule and five hash rules, chunked by file
+class at 25 hashes per rule. Drivers always use hashes. The x64 remainder includes 17
+DLLs and 10 EXEs, the ARM64 remainder one DLL and two EXEs. The read-only preview replays
+the native SHA-256, product and recovered leaf identity at the recorded signature source.
+The fixture supplies Windows signature observations and simulates the enrolled inventory
+boundary in the test. It does not establish live agent trust on another device.
+The service test replays the same samples from signed, decoded bundles. A separate synthetic
+control keeps a covered publisher and product and changes the hash to match a mandatory
+deny. That control is outside both sample counts. Run the PostgreSQL integration test
+`trust_source::windows_corpus_assigned_draft_and_signed_publication` with the database fixture
+described in the server test guide.

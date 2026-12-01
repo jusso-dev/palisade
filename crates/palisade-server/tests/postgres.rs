@@ -4352,3 +4352,6 @@ async fn assigned_reference_drift_uses_the_pin_and_live_group_membership() {
     assert_eq!(get(group, device.0, read).await.0, StatusCode::NOT_FOUND);
     db.close().await;
 }
+
+#[path = "postgres/trust_source.rs"]
+mod trust_source;

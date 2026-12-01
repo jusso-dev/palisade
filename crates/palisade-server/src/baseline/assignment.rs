@@ -8,8 +8,9 @@ use axum::{
     Json, Router,
     extract::{Path, State},
     http::{HeaderMap, StatusCode, header},
-    routing::get,
+    routing::{get, post},
 };
+use palisade_policy::trace::simulate::read_snapshots;
 use palisade_proto::{
     events::{HostId, Uuid7},
     pki::Clock,
@@ -20,7 +21,10 @@ use sqlx::types::Uuid;
 
 use super::{
     drift::{self, Options, Reference},
-    routes::{DevBaselines, check_capture_arch, compile_for_review, parse_target_arch},
+    routes::{
+        DevBaselines, check_capture_arch, compile_for_review, detailed_problem, new_id,
+        parse_target_arch,
+    },
     signed::BaselineUsageMode,
     store::{BaselineStore, PgBaselines},
 };
@@ -51,8 +55,8 @@ pub fn admin_routes(
         .with_state(Api { db, tokens, clock })
 }
 
-/// Compares a live device inventory with the group's assigned reference on the admin listener.
-pub(crate) fn assigned_drift_routes(
+/// Read-only reports and policy drafts based on the group's pinned capture.
+pub(crate) fn assigned_preview_routes(
     db: Database,
     tokens: Arc<dyn TokenStore>,
     live: DevBaselines,
@@ -67,6 +71,10 @@ pub(crate) fn assigned_drift_routes(
             "/api/v1/groups/{group}/baseline/drift/{device}",
             get(assigned_drift),
         )
+        .route(
+            "/api/v1/groups/{group}/baseline/trust-source",
+            post(assigned_trust_source),
+        )
         .with_state((api, live))
 }
 
@@ -80,25 +88,7 @@ async fn assigned_drift(
     if caller.tenant != live.tenant {
         return Err(missing());
     }
-    let tenant = uuid(caller.tenant.0);
-    let mut tx = api
-        .db
-        .tenant_tx(&TenantScope::one(tenant))
-        .await
-        .map_err(db_error)?;
-    let id: Option<Uuid> = sqlx::query_scalar(
-        "SELECT baseline_id FROM palisade.group_baseline
-         WHERE tenant_id=$1 AND group_id=$2 AND mode='reference_only'",
-    )
-    .bind(tenant)
-    .bind(uuid(group))
-    .fetch_optional(tx.conn())
-    .await
-    .map_err(db_error)?;
-    tx.commit().await.map_err(db_error)?;
-    let id = id.ok_or_else(missing)?;
-    let id = Uuid7::from_bytes(*id.as_bytes())
-        .ok_or_else(|| db_error(DbError("invalid assigned baseline UUID".into())))?;
+    let id = assigned_id(&api, &caller, group, "reference_only").await?;
     let inventory = live
         .group_inventory(group, HostId(device))
         .await
@@ -118,6 +108,101 @@ async fn assigned_drift(
     })
     .await
     .map_err(|_| Problem::for_status(StatusCode::INTERNAL_SERVER_ERROR))
+}
+
+async fn assigned_id(
+    api: &Api,
+    caller: &VerifiedToken,
+    group: Uuid7,
+    mode: &str,
+) -> Result<Uuid7, Problem> {
+    let tenant = uuid(caller.tenant.0);
+    let mut tx = api
+        .db
+        .tenant_tx(&TenantScope::one(tenant))
+        .await
+        .map_err(db_error)?;
+    let id: Option<Uuid> = sqlx::query_scalar(
+        "SELECT baseline_id FROM palisade.group_baseline
+         WHERE tenant_id=$1 AND group_id=$2 AND mode::text=$3",
+    )
+    .bind(tenant)
+    .bind(uuid(group))
+    .bind(mode)
+    .fetch_optional(tx.conn())
+    .await
+    .map_err(db_error)?;
+    tx.commit().await.map_err(db_error)?;
+    let id = id.ok_or_else(|| Problem::for_status(StatusCode::NOT_FOUND))?;
+    Uuid7::from_bytes(*id.as_bytes())
+        .ok_or_else(|| db_error(DbError("invalid assigned baseline UUID".into())))
+}
+
+async fn assigned_trust_source(
+    State((api, live)): State<(Api, DevBaselines)>,
+    Path(group): Path<Uuid7>,
+    headers: HeaderMap,
+    snapshots: String,
+) -> Result<Json<Value>, Problem> {
+    let caller = api.caller(&headers, group, "read")?;
+    if !caller.has_scope("policy:read") {
+        return Err(Problem::for_status(StatusCode::FORBIDDEN));
+    }
+    let missing = || Problem::for_status(StatusCode::NOT_FOUND);
+    if caller.tenant != live.tenant {
+        return Err(missing());
+    }
+    let id = assigned_id(&api, &caller, group, "trust_source").await?;
+    let source = live
+        .devices
+        .published_source(caller.tenant, group)
+        .ok_or_else(|| {
+            detailed_problem(
+                StatusCode::CONFLICT,
+                "The group needs a published authoring document.",
+            )
+        })?;
+    let baseline = PgBaselines::new(api.db)
+        .get(caller.tenant, id)
+        .await
+        .map_err(db_error)?
+        .ok_or_else(missing)?;
+    let now = api.clock.now();
+    compile_for_review(baseline, now, move |b, compilation| {
+        let file = read_snapshots(&snapshots)
+            .map_err(|e| detailed_problem(StatusCode::BAD_REQUEST, e.to_string()))?;
+        if file.snapshots.is_empty() {
+            return Err(detailed_problem(
+                StatusCode::BAD_REQUEST,
+                "Supply at least one recorded facts snapshot.",
+            ));
+        }
+        let set_id =
+            new_id(now).ok_or_else(|| Problem::for_status(StatusCode::INTERNAL_SERVER_ERROR))?;
+        let draft =
+            crate::recommend::change::with_rules(&source, &compilation.rules, &[], &mut || set_id)
+                .map_err(|e| detailed_problem(StatusCode::UNPROCESSABLE_ENTITY, e.to_string()))?;
+        let policy = draft
+            .document
+            .clone()
+            .validate()
+            .map_err(|_| Problem::for_status(StatusCode::INTERNAL_SERVER_ERROR))?;
+        let simulation =
+            super::simulation::Coverage::replay(&policy, &compilation, [file.snapshots])
+                .map_err(|e| detailed_problem(StatusCode::UNPROCESSABLE_ENTITY, e))?;
+        Ok(Json(json!({
+            "group_id": group,
+            "baseline": b.summary(),
+            "draft": draft,
+            "signer_rule_count": compilation.signer_rule_count,
+            "hash_rule_count": compilation.hash_rule_count,
+            "hash_remainder_count": compilation.hash_remainder_count,
+            "large_hash_warning": compilation.large_hash_warning,
+            "skipped_entries": compilation.skipped_entries,
+            "draft_simulation": simulation,
+        })))
+    })
+    .await
 }
 
 impl Api {
@@ -237,7 +322,7 @@ async fn assign(
                 .await
                 .map_err(db_error)?
                 .ok_or_else(|| Problem::for_status(StatusCode::NOT_FOUND))?;
-            compile_for_review(baseline, api.clock.now(), |_, _| ()).await?;
+            compile_for_review(baseline, api.clock.now(), |_, _| Ok(())).await?;
             "trust_source"
         }
         BaselineUsageMode::Implicit => {

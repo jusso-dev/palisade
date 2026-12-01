@@ -534,7 +534,7 @@ pub fn compile_trust_source(
     })
 }
 
-fn entry_object_type(entry: &Entry) -> Option<ObjectType> {
+pub(super) fn entry_object_type(entry: &Entry) -> Option<ObjectType> {
     let facts = FileFacts {
         sha256: Some(entry.sha256),
         kind: Some(entry.kind),

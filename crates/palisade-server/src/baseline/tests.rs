@@ -1632,6 +1632,13 @@ async fn full_device_inventory_enables_complete_baseline_and_missing_drift() {
     assert_eq!(status, StatusCode::OK, "{preview}");
     assert_eq!(preview["target_arch"], "x64");
     assert_eq!(preview["baseline"]["id"], baseline_id);
+    assert_eq!(
+        preview["isolated_rule_simulation"],
+        serde_json::json!({
+            "evaluated":2, "outcomes":{"allowed":2}, "would_block":0,
+            "signer_rule_allows":1, "hash_rule_allows":1
+        })
+    );
     let compiled = &preview["compilation"];
     assert_eq!(compiled["signer_rule_count"], 1);
     assert_eq!(compiled["hash_remainder_count"], 1);

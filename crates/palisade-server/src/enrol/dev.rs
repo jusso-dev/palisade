@@ -288,7 +288,11 @@ impl DevServer {
             (
                 "baseline",
                 "Development group baseline administrator",
-                &["baseline:tenant_read", "baseline:tenant_write"][..],
+                &[
+                    "baseline:tenant_read",
+                    "baseline:tenant_write",
+                    "policy:read",
+                ][..],
             ),
             (
                 "health",
@@ -561,7 +565,7 @@ impl DevServer {
         let routes =
             assignment::admin_routes(db.clone(), self.unlock_tokens.clone(), self.clock.clone());
         match self.baseline_state() {
-            Some(live) => routes.merge(assignment::assigned_drift_routes(
+            Some(live) => routes.merge(assignment::assigned_preview_routes(
                 db,
                 self.unlock_tokens.clone(),
                 live,
