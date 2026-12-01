@@ -135,6 +135,26 @@ impl Uploader for LiveEventUploader {
     }
 
     fn upload(&self, batch: &Batch) -> Result<Ack, PipelineUploadError> {
+        self.send_until(batch, std::future::pending())
+    }
+
+    fn upload_cancellable(
+        &self,
+        batch: &Batch,
+        stop: &mut tokio::sync::watch::Receiver<bool>,
+    ) -> Result<Ack, PipelineUploadError> {
+        self.send_until(batch, async {
+            let _ = stop.wait_for(|requested| *requested).await;
+        })
+    }
+}
+
+impl LiveEventUploader {
+    fn send_until(
+        &self,
+        batch: &Batch,
+        stop: impl std::future::Future<Output = ()>,
+    ) -> Result<Ack, PipelineUploadError> {
         let target = self
             .inner
             .read()
@@ -144,7 +164,19 @@ impl Uploader for LiveEventUploader {
             return Err(PipelineUploadError::Offline);
         };
         let payloads: Vec<&[u8]> = batch.events.iter().map(|r| r.payload.as_slice()).collect();
-        match handle.block_on(uploader.send(&payloads)) {
+        let reply = handle.block_on(async {
+            tokio::select! {
+                biased;
+                () = stop => None,
+                reply = uploader.send(&payloads) => Some(reply),
+            }
+        });
+        let Some(reply) = reply else {
+            // The server may already have stored this idempotent batch. Only
+            // an actual acknowledgement may advance the local spool cursor.
+            return Err(PipelineUploadError::Offline);
+        };
+        match reply {
             Ok(Delivered::UpTo { seq, .. }) => Ok(Ack::UpTo(seq)),
             Ok(Delivered::Nothing) => Ok(Ack::Nothing),
             Ok(Delivered::Throttle { retry_after }) => Ok(Ack::Throttle { retry_after }),

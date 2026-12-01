@@ -7,7 +7,8 @@
 //! the async workers). The thread drains the [`Intake`] queues, ticks the
 //! pipeline every [`TICK`] (so a batch is synced at least every 250 ms,
 //! #63), and pumps delivery through the [`Uploader`] every
-//! [`UPLOAD_INTERVAL`]. On stop it flushes open aggregates and syncs.
+//! [`UPLOAD_INTERVAL`]. On stop it cancels network delivery, drains incoming
+//! events, flushes aggregates, and syncs the spool for replay on the next run.
 //!
 //! Producers get an [`Intake`] from [`EventPipeline::intake`] when the
 //! host builds them, so they can be constructed before the pipeline runs;
@@ -16,7 +17,6 @@
 #![forbid(unsafe_code)]
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -309,7 +309,7 @@ struct Worker<C> {
     delivery: Delivery,
     uploader: Arc<dyn Uploader>,
     status: Arc<Mutex<Status>>,
-    stop: Arc<AtomicBool>,
+    stop: tokio::sync::watch::Receiver<bool>,
     jumps: Option<tokio::sync::watch::Receiver<Option<ClockJump>>>,
     server_time: Option<tokio::sync::watch::Receiver<Option<Timestamp>>>,
     last_server_time: Option<Timestamp>,
@@ -323,7 +323,7 @@ impl<C: Clock> Worker<C> {
         let tick = u64::try_from(TICK.as_micros()).unwrap_or(u64::MAX);
         let priority_interval = u64::try_from(UPLOAD_INTERVAL.as_micros()).unwrap_or(u64::MAX);
         loop {
-            let stopping = self.stop.load(Ordering::Acquire);
+            let stopping = *self.stop.borrow() || self.stop.has_changed().is_err();
             let wait = if stopping { Duration::ZERO } else { TICK };
             let next = self
                 .outlet
@@ -334,6 +334,11 @@ impl<C: Clock> Worker<C> {
                 self.pipeline.submit(event, self.clock.monotonic().0);
             } else if stopping {
                 break;
+            }
+            if stopping {
+                // Persist everything the producers already offered. A later run
+                // resumes delivery from the durable per-class acknowledgement.
+                continue;
             }
             let mono = self.clock.monotonic().0;
             if mono.saturating_sub(last_tick) >= tick {
@@ -361,7 +366,6 @@ impl<C: Clock> Worker<C> {
             self.pipeline.record_queue_loss(class, n);
         }
         self.pipeline.flush(now_ts(&self.clock), mono);
-        self.upload(mono, false);
         self.publish(None);
     }
 
@@ -415,6 +419,7 @@ impl<C: Clock> Worker<C> {
             self.uploader.as_ref(),
             mono,
             priority_only,
+            Some(&mut self.stop),
         );
         self.publish(Some(pumped.offline));
     }
@@ -504,7 +509,7 @@ impl<C: Clock + Clone + Send + Sync + std::fmt::Debug + 'static> Subsystem for E
                 &recovery,
                 salt,
             );
-            let stop = Arc::new(AtomicBool::new(false));
+            let (stop, stopping) = tokio::sync::watch::channel(false);
             let worker = Worker {
                 clock: self.clock.clone(),
                 pipeline,
@@ -512,7 +517,7 @@ impl<C: Clock + Clone + Send + Sync + std::fmt::Debug + 'static> Subsystem for E
                 delivery: Delivery::new(self.delivery),
                 uploader: Arc::clone(&self.uploader),
                 status: Arc::clone(&self.status),
-                stop: Arc::clone(&stop),
+                stop: stopping,
                 jumps: self.clock_jumps.clone(),
                 server_time: self.server_time.clone(),
                 last_server_time: None,
@@ -533,7 +538,7 @@ impl<C: Clock + Clone + Send + Sync + std::fmt::Debug + 'static> Subsystem for E
                     }
                 }
             }
-            stop.store(true, Ordering::Release);
+            stop.send_replace(true);
             let joined = tokio::task::spawn_blocking(move || handle.join()).await;
             match joined {
                 Ok(Ok(())) => Ok(()),
@@ -556,6 +561,7 @@ fn salt<C: Clock>(clock: &C) -> [u8; 4] {
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
+    use std::sync::atomic::Ordering;
     use std::time::Duration;
 
     use palisade_core::platform::{Clock, MonotonicTime, UtcTime};
@@ -577,6 +583,91 @@ mod tests {
         fn monotonic(&self) -> MonotonicTime {
             MonotonicTime(self.mono.fetch_add(300_000, Ordering::Relaxed))
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stop_cancels_a_stalled_upload_and_replays_durable_events_after_restart() {
+        use crate::comms::{
+            events::LiveEventUploader,
+            transport::{Client, Endpoint, Proxy},
+        };
+        use crate::pipeline::testing::{at, event};
+        use crate::pipeline::upload::RecordingUploader;
+        use palisade_proto::events::{EventType, Outcome};
+        use tokio::io::AsyncReadExt as _;
+
+        // The local proxy accepts CONNECT but withholds its response. The transport
+        // therefore cannot acknowledge this upload before its normal 30s deadline.
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let proxy = Proxy::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+        let tls = rustls::ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(rustls::RootCertStore::empty())
+        .with_no_client_auth();
+        let uploader = Arc::new(LiveEventUploader::new());
+        uploader.attach(
+            Client::new(
+                Endpoint::parse("https://test.invalid").unwrap(),
+                Arc::new(tls),
+                Some(proxy),
+            ),
+            tokio::runtime::Handle::current(),
+        );
+        let clock = FixedTestClock {
+            utc: at(1).unix_micros(),
+            mono: Arc::new(std::sync::atomic::AtomicU64::new(40_000_000)),
+        };
+        let dir =
+            std::env::temp_dir().join(format!("palisade-pipeline-stop-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let pipeline = Arc::new(EventPipeline::new(clock, Some(dir.clone()), uploader));
+        let intake = pipeline.intake();
+        assert!(intake.offer(event(EventType::AgentTamper, Outcome::Info, 0)));
+        let (ctx, stop) = crate::subsystem::test_context("event-pipeline");
+        let running = tokio::spawn(pipeline.run(ctx));
+        let (mut socket, _) = tokio::time::timeout(Duration::from_secs(10), listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut prefix = [0; 8];
+        tokio::time::timeout(Duration::from_secs(5), socket.read_exact(&mut prefix))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&prefix, b"CONNECT ");
+        // This record is still queued behind the in-flight request when STOP arrives.
+        assert!(intake.offer(event(EventType::ProcessCreated, Outcome::Info, 1)));
+        stop();
+        tokio::time::timeout(crate::subsystem::DEFAULT_STOP_TIMEOUT, running)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+
+        let (mut spool, recovered) =
+            SegmentSpool::open(FileStorage::open(&dir).unwrap(), SpoolLimits::default()).unwrap();
+        assert_eq!(recovered.pending, 2);
+        let backend = RecordingUploader::default();
+        let mut delivery = Delivery::new(DeliverySettings::default());
+        let replay = delivery.pump(&mut spool, &backend, 0);
+        assert_eq!(replay.acked.values().sum::<u64>(), 2);
+        let mut seq: Vec<_> = backend
+            .batches()
+            .iter()
+            .flat_map(|b| b.events.iter().map(|e| e.seq))
+            .collect();
+        seq.sort_unstable();
+        assert_eq!(seq, [0, 1]);
+        drop(spool);
+        let (_, recovered) =
+            SegmentSpool::open(FileStorage::open(&dir).unwrap(), SpoolLimits::default()).unwrap();
+        assert_eq!(recovered.pending, 0);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]
