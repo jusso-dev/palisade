@@ -571,8 +571,21 @@ pub fn run(root: &Path, opts: &Options) -> Result<Outcome, String> {
     }
 
     let probe_key = probe.to_string_lossy().to_lowercase();
-    if let Err(reason) = compare::notepad(records.get(&probe_key), ps.get(&probe_key)) {
+    if let Err(reason) = compare::notepad(records.get(&probe_key), ps.get(&probe_key), true) {
         failures.push(format!("{}: {reason}", probe.display()));
+    }
+    // Exercise the literal public diagnostic separately from the corpus run,
+    // which supplies anchors and the verified catalog directory explicitly.
+    let mut normal = Command::new(&pal);
+    normal.args(["fileid", "inspect"]).arg(&probe).arg("--json");
+    let (ok, stdout, stderr) = output(normal, "pal fileid inspect notepad")?;
+    if !ok {
+        failures.push(format!("plain editor inspection failed: {stderr}"));
+    } else {
+        let result = serde_json::from_str(&stdout).map_err(|e| format!("editor JSON: {e}"))?;
+        if let Err(reason) = compare::notepad(Some(&result), ps.get(&probe_key), false) {
+            failures.push(format!("plain editor inspection: {reason}"));
+        }
     }
     if let Some(path) = package {
         let key = path.to_string_lossy().to_lowercase();

@@ -64,6 +64,7 @@ windows-sys = { workspace = true, optional = true, features = [
     "Win32_Security",
     "Win32_Security_Authorization",
     "Win32_Security_Cryptography",
+    "Win32_Security_Cryptography_Catalog",
     "Win32_Security_WinTrust",
     "Win32_Storage_DistributedFileSystem",
     "Win32_Storage_FileSystem",

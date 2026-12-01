@@ -624,7 +624,7 @@ fn inspect(
     let meta = fs::metadata(path)
         .map_err(|e| Failure::Runtime(format!("cannot read {}: {e}", path.display())))?;
     if !meta.is_dir() {
-        let id = identify(path, tiers, &ctx)
+        let id = inspect_identity(path, tiers, &ctx)
             .map_err(|e| Failure::Runtime(format!("{}: {e}", path.display())))?;
         print(&render(&to_value(&id), format, walk_opts.include_ads));
         // A record with errors is printed in full, but the run did not
@@ -648,6 +648,62 @@ fn inspect(
     ))
 }
 
+/// The unconfigured Windows diagnostic discovers candidate catalogs for the
+/// opened file but grants no trust to their signers. An explicitly configured
+/// trust context continues to use exactly its caller-supplied inputs.
+fn inspect_identity(
+    path: &Path,
+    tiers: Tiers,
+    ctx: &IdentityContext<'_>,
+) -> Result<FileIdentity, identity::IdentifyError> {
+    #[cfg(windows)]
+    if tiers.contains(Tier::Trust) && ctx.catalogs.is_none() && ctx.code_trust.anchors().is_empty()
+    {
+        use palisade_fileid::win::{file::open_for_hashing, trust::catalog_candidates};
+        if !fs::metadata(path)
+            .map_err(identity::IdentifyError::Open)?
+            .is_file()
+        {
+            return Err(identity::IdentifyError::NotAFile);
+        }
+        let mut file = open_for_hashing(path).map_err(identity::IdentifyError::Open)?;
+        if !file
+            .metadata()
+            .map_err(identity::IdentifyError::Open)?
+            .is_file()
+        {
+            return Err(identity::IdentifyError::NotAFile);
+        }
+        let result = catalog_candidates(&mut file).and_then(|paths| {
+            let mut builder = CatalogStoreBuilder::new(StoreLimits::default());
+            for path in paths {
+                let report = builder.add_file(CatalogSource::System, &path);
+                if report.valid == 0 || !report.errors.is_empty() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "cannot verify the registered catalog's signed contents",
+                    ));
+                }
+            }
+            Ok(builder.build())
+        });
+        let context = IdentityContext {
+            catalogs: result.as_ref().ok(),
+            ..ctx.clone()
+        };
+        let mut record = identity::identify_open(path, &mut file, tiers, &context)?;
+        if let Err(error) = result {
+            record.errors.push(identity::IdentityError {
+                tier: Tier::Trust,
+                code: "system_catalog_lookup",
+                message: error.to_string(),
+            });
+        }
+        return Ok(record);
+    }
+    identify(path, tiers, ctx)
+}
+
 /// Identifies each file, printing one record per line, and failure records
 /// for the files that could not be read.
 fn inspect_many(
@@ -660,7 +716,7 @@ fn inspect_many(
     let mut failed = false;
     for file in files {
         match file {
-            Ok(file) => match identify(&file, tiers, ctx) {
+            Ok(file) => match inspect_identity(&file, tiers, ctx) {
                 Ok(id) => {
                     failed |= !id.errors.is_empty();
                     print(&render(&to_value(&id), format, true));
@@ -724,7 +780,7 @@ fn inspect_streams(
         name.push(":");
         name.push(&stream.name);
         let path = PathBuf::from(name);
-        match identify(&path, tiers, ctx) {
+        match inspect_identity(&path, tiers, ctx) {
             Ok(sid) => {
                 failed |= !sid.errors.is_empty();
                 print(&render(&to_value(&sid), format, true));

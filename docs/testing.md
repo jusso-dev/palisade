@@ -327,8 +327,10 @@ The OS reference for each picked path is in
 `--out/os-reference.jsonl`. Each hosted package job also records these rows with the
 `os-reference: ` prefix for retrieval from the job log.
 
-The editor in System32 is always in the corpus. Its Authenticode SHA-1 and SHA-256
-and its verified signer must agree with the OS. A catalog signer must come from a
+The editor in System32 is always in the corpus. A second invocation runs the literal
+`pal fileid inspect <editor> --json`. Both invocations check its original name,
+version, Authenticode hashes and OS-selected signer. The explicit anchor set is
+required to report a trusted signer. An OS-selected catalog signer must come from a
 matching catalog. The policy cmdlets emit one hash rule for identical copies. The
 collector joins that rule back to each original by the full SHA-256 of the scanned bytes.
 Page hashes are compared wherever the policy cmdlets emit them.
