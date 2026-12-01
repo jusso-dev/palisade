@@ -17,6 +17,8 @@
 crates/palisade-agent/src/ffi.rs
 # The process monitor's ETW session (#59).
 crates/palisade-agent/src/ffi/etw.rs
+# Event Log push subscriptions, channel discovery and rendering (#58).
+crates/palisade-agent/src/ffi/eventlog.rs
 # Windows interface notifications and machine WinHTTP proxy resolution (#62).
 crates/palisade-agent/src/ffi/network.rs
 crates/palisade-agent/src/ffi/proxy.rs

@@ -318,15 +318,16 @@ fn with_events(
     // CommsSubsystem enrols/loads the device identity and attaches its mTLS client.
     let live_uploader = crate::comms::events::LiveEventUploader::new();
     let (server_time_tx, server_time_rx) = watch::channel(None);
-    let events = Arc::new(
-        crate::pipeline::subsystem::EventPipeline::new(
-            SystemClock,
-            spool_dir,
-            Arc::new(live_uploader.clone()),
-        )
-        .with_clock_jumps(clock.subscribe())
-        .with_server_time(server_time_rx),
-    );
+    let events = crate::pipeline::subsystem::EventPipeline::new(
+        SystemClock,
+        spool_dir,
+        Arc::new(live_uploader.clone()),
+    )
+    .with_clock_jumps(clock.subscribe())
+    .with_server_time(server_time_rx);
+    #[cfg(windows)]
+    let events = events.with_native_channels(monitor_os, loaded.config.eventlog);
+    let events = Arc::new(events);
     // Not enrolled until #62: the first-install policy, and every bundle
     // refused. Enrolment supplies the target, store and record key.
     let cache = crate::policy_cache::PolicyCache::unenrolled(

@@ -136,7 +136,11 @@ The same pilot measures process-start evaluation from strong NTFS file-version l
 
 On a Windows host with the OS policy management tool and retained 3099 records, `cargo test -p palisade-agent --test eventlog native_policy_activation_inventory -- --ignored --nocapture` compares decoded activation GUIDs with the active OS policy list.
 
-Still to come, tracked on #58: the `EvtSubscribe` subscription with bookmarks persisted in the agent local store (ADR 0007), the first-start backfill, channel name resolution, the verbose channel and channel-size management, and the periodic policy store query.
+The Windows service enumerates channel names by suffix and subscribes to the operational code integrity and available legacy rule-collection channels. Set `eventlog.backfill_days` in the agent configuration to choose the first-start history. The default reads seven days. Zero subscribes to future events. A strict per-channel bookmark then resumes delivery. A stale bookmark triggers a retained-history scan. A bounded replay index recognizes the most recent 65,536 record fingerprints across channels.
+
+The service commits rendered XML and its bookmark in the same SQLite transaction in `%ProgramData%\Palisade\eventlog.sqlite3`. Machine-bound protection seals XML and mapped events. A 64 MiB backlog pauses the affected subscription. Collection resumes from its last committed bookmark. Health reports interruptions, unavailable channel record IDs, malformed records, incomplete signature groups and spool loss. A prepared record retains its exact sequence, bytes and hash across a crash between segment sync and journal acknowledgement. The native path flushes summary-mode allowed records individually. Each record retains its captured owner. Historical records that predate the current credential binding use the unenrolled identity.
+
+The portable restart test injects faults before bookmark commit and after segment sync. The Windows unit suite also resubscribes from a real System log bookmark. The unsigned-binary audit-policy test, live process-tree enrichment, optional verbose and analytic channel configuration, channel-size management and periodic policy store reconciliation remain tracked in #58.
 
 ## Event pipeline (#63, #197)
 

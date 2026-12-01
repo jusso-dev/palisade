@@ -97,6 +97,12 @@ pub trait Uploader: Send + Sync {
         None
     }
 
+    /// Certified owner and the UTC microsecond at which its current continuous
+    /// attachment began. Native backfill needs both from the same lock.
+    fn event_owner_since(&self) -> Option<(super::core::EventOwner, i64)> {
+        None
+    }
+
     /// Time between normal batches. Priority records use the faster priority timer.
     fn normal_interval(&self) -> Duration {
         Duration::from_secs(30)

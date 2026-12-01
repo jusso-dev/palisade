@@ -83,7 +83,14 @@ impl std::error::Error for UploadError {}
 /// using the attached tokio runtime handle.
 #[derive(Debug, Clone, Default)]
 pub struct LiveEventUploader {
-    inner: Arc<RwLock<Option<(EventUploader, tokio::runtime::Handle)>>>,
+    inner: Arc<RwLock<Option<Attachment>>>,
+}
+
+#[derive(Clone, Debug)]
+struct Attachment {
+    uploader: EventUploader,
+    handle: tokio::runtime::Handle,
+    owner_since: i64,
 }
 
 impl LiveEventUploader {
@@ -99,7 +106,19 @@ impl LiveEventUploader {
             .inner
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        *guard = Some((EventUploader::new(client), handle));
+        use palisade_core::platform::Clock;
+        let owner_since = guard
+            .as_ref()
+            .filter(|prior| prior.uploader.client.event_owner == client.event_owner)
+            .map_or_else(
+                || crate::platform::SystemClock.now_utc().0,
+                |prior| prior.owner_since,
+            );
+        *guard = Some(Attachment {
+            uploader: EventUploader::new(client),
+            handle,
+            owner_since,
+        });
     }
 
     /// Detaches the client (returning to offline mode, e.g. on device rejection).
@@ -127,7 +146,16 @@ impl Uploader for LiveEventUploader {
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .as_ref()
-            .and_then(|(uploader, _)| uploader.client.event_owner)
+            .and_then(|target| target.uploader.client.event_owner)
+    }
+
+    fn event_owner_since(&self) -> Option<(EventOwner, i64)> {
+        let guard = self
+            .inner
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let target = guard.as_ref()?;
+        Some((target.uploader.client.event_owner?, target.owner_since))
     }
 
     fn normal_interval(&self) -> Duration {
@@ -135,8 +163,8 @@ impl Uploader for LiveEventUploader {
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .as_ref()
-            .map_or(Duration::from_secs(30), |(uploader, _)| {
-                uploader.client.event_interval()
+            .map_or(Duration::from_secs(30), |target| {
+                target.uploader.client.event_interval()
             })
     }
 
@@ -166,7 +194,10 @@ impl LiveEventUploader {
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
-        let Some((uploader, handle)) = target else {
+        let Some(Attachment {
+            uploader, handle, ..
+        }) = target
+        else {
             return Err(PipelineUploadError::Offline);
         };
         handle.block_on(async {
@@ -477,6 +508,60 @@ mod tests {
             UploadError::Transport(TransportError::Timeout)
                 .to_string()
                 .contains("timed out")
+        );
+    }
+
+    #[tokio::test]
+    async fn native_history_binding_survives_same_device_refresh_and_resets_on_reassignment() {
+        use crate::comms::transport::Endpoint;
+        let endpoint = Endpoint::parse("https://test.invalid").unwrap();
+        let tls = Arc::new(
+            rustls::ClientConfig::builder_with_provider(Arc::new(
+                rustls::crypto::ring::default_provider(),
+            ))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(rustls::RootCertStore::empty())
+            .with_no_client_auth(),
+        );
+        let bridge = LiveEventUploader::new();
+        let attach = |n| {
+            let owner = EventOwner {
+                tenant: palisade_proto::events::TenantId(crate::pipeline::fixed_uuid(n)),
+                device: palisade_proto::events::HostId(crate::pipeline::fixed_uuid(n)),
+            };
+            bridge.attach(
+                Client::new(endpoint.clone(), Arc::clone(&tls), None).with_event_owner(owner),
+                tokio::runtime::Handle::current(),
+            );
+            owner
+        };
+        let a = attach(1);
+        // Distinguish continuity from reattachment without relying on the
+        // system clock advancing between two fast calls in this test.
+        bridge.inner.write().unwrap().as_mut().unwrap().owner_since = 42;
+        attach(1);
+        assert_eq!(bridge.event_owner_since(), Some((a, 42)));
+        let b = attach(2);
+        assert!(
+            bridge
+                .event_owner_since()
+                .is_some_and(|(o, t)| o == b && t > 42)
+        );
+        attach(1);
+        assert!(
+            bridge
+                .event_owner_since()
+                .is_some_and(|(o, t)| o == a && t > 42)
+        );
+        bridge.inner.write().unwrap().as_mut().unwrap().owner_since = 42;
+        bridge.detach();
+        assert_eq!(bridge.event_owner_since(), None);
+        attach(1);
+        assert!(
+            bridge
+                .event_owner_since()
+                .is_some_and(|(o, t)| o == a && t > 42)
         );
     }
 

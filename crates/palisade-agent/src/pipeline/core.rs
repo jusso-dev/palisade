@@ -548,25 +548,10 @@ impl Pipeline {
 
     /// A queued event already carries its owner, even across enrolment changes.
     pub(crate) fn submit_captured(&mut self, event: Event, monotonic: u64) {
-        let mut event = self.envelope(event, monotonic);
-        if event.tenant_id == self.identity.tenant && event.host.id == self.identity.host.id {
-            self.rule_hits.record(&event);
-        }
-        let class = classify(&event);
-        *self.stats.submitted.entry(class).or_default() += 1;
-        if self.filter.should_drop(&event, class) {
-            self.stats.filtered = self.stats.filtered.saturating_add(1);
+        let Ok((event, allowed_override)) = self.admit_captured(event, monotonic) else {
             return;
-        }
-        let allowed_override = self.filter.allowed_mode_override(&event);
-        let tenant = event.tenant_id;
-        self.redaction.apply(&mut event, tenant);
+        };
         let ts = event.ts;
-        if self.throttle.admit(class, ts.unix_micros()) == Admit::Drop {
-            self.losses.add(class, LossReason::Throttled, 1, None);
-            self.stats.lost = self.stats.lost.saturating_add(1);
-            return;
-        }
         match self.aggregator.offer_with_override(
             event,
             self.throttle.is_throttling(),
@@ -578,6 +563,110 @@ impl Pipeline {
                 self.stats.suppressed = self.stats.suppressed.saturating_add(1);
             }
         }
+    }
+
+    fn admit_captured(
+        &mut self,
+        event: Event,
+        monotonic: u64,
+    ) -> Result<(Event, Option<super::aggregate::AllowedMode>), &'static str> {
+        let mut event = self.envelope(event, monotonic);
+        if event.tenant_id == self.identity.tenant && event.host.id == self.identity.host.id {
+            self.rule_hits.record(&event);
+        }
+        let class = classify(&event);
+        *self.stats.submitted.entry(class).or_default() += 1;
+        if self.filter.should_drop(&event, class) {
+            self.stats.filtered = self.stats.filtered.saturating_add(1);
+            return Err("native records filtered by policy");
+        }
+        let allowed_override = self.filter.allowed_mode_override(&event);
+        let tenant = event.tenant_id;
+        self.redaction.apply(&mut event, tenant);
+        let ts = event.ts;
+        if self.throttle.admit(class, ts.unix_micros()) == Admit::Drop {
+            self.losses.add(class, LossReason::Throttled, 1, None);
+            self.stats.lost = self.stats.lost.saturating_add(1);
+            return Err("rate-limited pipeline events");
+        }
+        Ok((event, allowed_override))
+    }
+
+    /// Prepare a durable single-record handoff. Flush a one-record summary for
+    /// summary-mode decisions so acknowledging this source never depends on an
+    /// in-memory aggregation window surviving a crash.
+    #[cfg(any(windows, test))]
+    pub(crate) fn prepare_native(
+        &mut self,
+        event: Event,
+        monotonic: u64,
+    ) -> std::io::Result<Result<StoredRecord, &'static str>> {
+        let (event, mode) = match self.admit_captured(event, monotonic) {
+            Ok(parts) => parts,
+            Err(reason) => return Ok(Err(reason)),
+        };
+        let mut aggregate = self.aggregator.empty_with_same_settings();
+        let event = match aggregate.offer_with_override(event, self.throttle.is_throttling(), mode)
+        {
+            Disposition::Forward(event) => *event,
+            Disposition::Folded => aggregate
+                .flush_all()
+                .pop()
+                .ok_or_else(|| std::io::Error::other("native summary missing"))?,
+            Disposition::Suppressed => {
+                self.stats.suppressed = self.stats.suppressed.saturating_add(1);
+                return Ok(Err("native records suppressed by policy"));
+            }
+        };
+        let mut chainer = self.chainer;
+        let stamped = chainer.stamp(event).map_err(std::io::Error::other)?;
+        Ok(Ok(StoredRecord {
+            seq: stamped.event.seq,
+            class: classify(&stamped.event),
+            time: stamped.event.ts.unix_micros(),
+            chain: stamped.chain,
+            payload: stamped.canonical,
+        }))
+    }
+
+    /// Complete the exact prepared record, including a restart between file
+    /// sync and journal acknowledgement. The worker serializes other appends
+    /// and uploads until this handoff completes.
+    #[cfg(any(windows, test))]
+    pub(crate) fn commit_native(&mut self, record: StoredRecord) -> std::io::Result<bool> {
+        let err = std::io::Error::other;
+        if self.spool.head() == Some((record.seq, record.chain)) {
+            self.spool.sync().map_err(err)?;
+            let pending = self
+                .spool
+                .pending(record.class, record.seq.checked_sub(1), 1, usize::MAX)
+                .map_err(err)?;
+            return match pending.first() {
+                Some(existing) if existing.seq == record.seq && existing != &record => Err(
+                    std::io::Error::other("native prepared bytes differ from the stored sequence"),
+                ),
+                Some(existing) => Ok(existing == &record),
+                None => Ok(false),
+            };
+        }
+        let e =
+            Event::from_json(std::str::from_utf8(&record.payload).map_err(std::io::Error::other)?)
+                .map_err(std::io::Error::other)?;
+        if !super::chain::verify(self.spool.head(), std::slice::from_ref(&e)) {
+            return Err(std::io::Error::other(
+                "native journal and canonical spool chain disagree",
+            ));
+        }
+        let appended = self.spool.append(record).map_err(err)?;
+        self.chainer = Chainer::resume(self.spool.head());
+        for d in &appended.dropped {
+            self.spool_dropped(d);
+        }
+        self.spool.sync().map_err(err)?;
+        if appended.stored {
+            self.stats.spooled = self.stats.spooled.saturating_add(1);
+        }
+        Ok(appended.stored)
     }
 
     /// Numbers, chains and spools one event.
