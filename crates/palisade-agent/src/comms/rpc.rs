@@ -429,11 +429,11 @@ async fn unary(
                 }
             };
             let mut req = tonic::Request::new(report);
-            if let Some(origin) = client.origin {
-                // ImageOrigin formats only a UUID or the fixed unregistered token.
-                if let Ok(value) = origin.to_string().parse() {
-                    req.metadata_mut().insert(comms::IMAGE_ORIGIN_HEADER, value);
-                }
+            // ImageOrigin formats only a UUID or the fixed unregistered token.
+            if let Some(origin) = client.origin
+                && let Ok(value) = origin.to_string().parse()
+            {
+                req.metadata_mut().insert(comms::IMAGE_ORIGIN_HEADER, value);
             }
             if client.uploads_paused() {
                 req.metadata_mut().insert(
