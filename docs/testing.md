@@ -310,7 +310,9 @@ it after a successful run. The OS reference for each picked file is in
 
 The editor in System32 is always in the corpus. Its Authenticode SHA-1 and SHA-256
 and its verified signer must agree with the OS. A catalog signer must come from a
-matching catalog. Page hashes are compared wherever the policy cmdlets emit them.
+matching catalog. The policy cmdlets emit one hash rule for identical copies. The
+collector joins that rule back to each original by the full SHA-256 of the scanned bytes.
+Page hashes are compared wherever the policy cmdlets emit them.
 For the signer's TBS hash the reference script asks Crypt32 for
 `CERT_SIGNATURE_HASH_PROP_ID`. The comparison uses the certificate with the same
 thumbprint. The installer comparison includes the package code from summary property 9.

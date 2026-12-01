@@ -142,11 +142,21 @@ $culture = (Get-UICulture).Name
 $ciDir = Join-Path $Work 'ci'
 New-Item -ItemType Directory -Force -Path $ciDir | Out-Null
 $isPe = @{}
+$indexBySha256 = @{}
 for ($i = 0; $i -lt $paths.Count; $i++) {
     try {
         if (IsPe $paths[$i]) {
             $ext = [System.IO.Path]::GetExtension($paths[$i])
-            Copy-Item -LiteralPath $paths[$i] -Destination (Join-Path $ciDir ("palisade-corpus-{0:d5}{1}" -f $i, $ext))
+            $copy = Join-Path $ciDir ("palisade-corpus-{0:d5}{1}" -f $i, $ext)
+            Copy-Item -LiteralPath $paths[$i] -Destination $copy
+            # New-CIPolicy emits a single rule for byte-identical copies. Map
+            # the scanned bytes back to every original with that flat digest.
+            $digest = (Get-FileHash -LiteralPath $copy -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($indexBySha256.ContainsKey($digest)) {
+                Remove-Item -LiteralPath $copy
+            } else {
+                $indexBySha256[$digest] = $i
+            }
             $isPe[$i] = $true
         }
     } catch { Write-Warning ("cannot copy {0}: {1}" -f $paths[$i], $_.Exception.Message) }
@@ -216,7 +226,9 @@ for ($i = 0; $i -lt $paths.Count; $i++) {
         }
         $o.ci = $null
         if ($isPe.ContainsKey($i) -and -not $ciError) {
-            $o.ci = if ($ci.ContainsKey($i)) { $ci[$i] } else { [ordered]@{ auth_sha256 = $null; auth_sha1 = $null; page_sha256 = $null; page_sha1 = $null } }
+            $o.ci = if ($indexBySha256.ContainsKey($o.sha256) -and $ci.ContainsKey($indexBySha256[$o.sha256])) {
+                $ci[$indexBySha256[$o.sha256]]
+            } else { [ordered]@{ auth_sha256 = $null; auth_sha1 = $null; page_sha256 = $null; page_sha1 = $null } }
         }
     } catch {
         $o.error = $_.Exception.Message
