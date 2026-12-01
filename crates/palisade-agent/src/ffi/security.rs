@@ -98,13 +98,18 @@ pub(crate) fn read(name: &str, kind: ObjectType) -> io::Result<Vec<u8>> {
             &raw mut sd,
         )
     };
-    let _owned = LocalBuf(sd);
+    let owned = LocalBuf(sd);
     win32(status)?;
+    descriptor_bytes(&owned)
+}
+
+fn descriptor_bytes(owned: &LocalBuf) -> io::Result<Vec<u8>> {
+    let sd = owned.0;
     if sd.is_null() {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "no descriptor"));
     }
     // SAFETY: `sd` is the valid self-relative descriptor the OS just
-    // returned, alive until `_owned` drops; the call reads its header.
+    // returned, borrowed from its owning LocalBuf; the call reads its header.
     let len = usize::try_from(unsafe { GetSecurityDescriptorLength(sd) }).unwrap_or(0);
     if len == 0 || len > MAX_DESCRIPTOR_BYTES {
         return Err(io::Error::new(
@@ -113,15 +118,11 @@ pub(crate) fn read(name: &str, kind: ObjectType) -> io::Result<Vec<u8>> {
         ));
     }
     // SAFETY: a valid self-relative descriptor is `len` contiguous bytes at
-    // `sd`, alive until `_owned` drops; they are copied out at once.
+    // `sd`, borrowed from its owning LocalBuf; they are copied out at once.
     Ok(unsafe { std::slice::from_raw_parts(sd.cast::<u8>().cast_const(), len) }.to_vec())
 }
 
-/// Replaces the named object's DACL with the one in `sddl`, and its owner
-/// when `sddl` names one. The DACL is protected from inheritance when
-/// `sddl` has `D:P`, and inherits otherwise.
-pub(crate) fn apply(name: &str, kind: ObjectType, sddl: &str) -> io::Result<()> {
-    let name = wide(name)?;
+fn descriptor(sddl: &str) -> io::Result<LocalBuf> {
     let text = wide(sddl)?;
     let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
     // SAFETY: `text` is NUL-terminated UTF-16, alive for the call; `sd` is
@@ -135,10 +136,51 @@ pub(crate) fn apply(name: &str, kind: ObjectType, sddl: &str) -> io::Result<()> 
             std::ptr::null_mut(),
         )
     };
-    let _owned = LocalBuf(sd);
+    let owned = LocalBuf(sd);
     if ok == 0 || sd.is_null() {
         return Err(io::Error::last_os_error());
     }
+    Ok(owned)
+}
+
+const PIPE_SDDL: &str = "O:SYG:SYD:P(A;;GA;;;SY)(A;;0x00100003;;;IU)";
+
+/// Creates the service endpoint under the local-only, connect-only DACL.
+/// Interactive clients open with FILE_READ_DATA | FILE_WRITE_DATA | SYNCHRONIZE.
+/// FILE_APPEND_DATA aliases FILE_CREATE_PIPE_INSTANCE and must never be granted.
+pub(crate) fn diagnostic_pipe(
+    first: bool,
+) -> io::Result<tokio::net::windows::named_pipe::NamedPipeServer> {
+    use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
+    let sd = descriptor(PIPE_SDDL)?;
+    let mut attrs = SECURITY_ATTRIBUTES {
+        nLength: super::u32_len(size_of::<SECURITY_ATTRIBUTES>()),
+        lpSecurityDescriptor: sd.0,
+        bInheritHandle: 0,
+    };
+    let mut options = tokio::net::windows::named_pipe::ServerOptions::new();
+    options
+        .first_pipe_instance(first)
+        .reject_remote_clients(true)
+        .in_buffer_size(256)
+        .out_buffer_size(8192);
+    // SAFETY: attrs and its converted descriptor are valid and live until
+    // CreateNamedPipeW returns; Windows copies the descriptor on creation.
+    unsafe {
+        options.create_with_security_attributes_raw(
+            palisade_proto::local::PIPE,
+            (&raw mut attrs).cast(),
+        )
+    }
+}
+
+/// Replaces the named object's DACL with the one in `sddl`, and its owner
+/// when `sddl` names one. The DACL is protected from inheritance when
+/// `sddl` has `D:P`, and inherits otherwise.
+pub(crate) fn apply(name: &str, kind: ObjectType, sddl: &str) -> io::Result<()> {
+    let name = wide(name)?;
+    let owned = descriptor(sddl)?;
+    let sd = owned.0;
     let mut owner: PSID = std::ptr::null_mut();
     let mut owner_defaulted = 0;
     // SAFETY: `sd` is valid; the out-pointers are live locals. `owner`
@@ -190,6 +232,25 @@ pub(crate) fn apply(name: &str, kind: ObjectType, sddl: &str) -> io::Result<()> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn diagnostic_pipe_acl_grants_only_system_and_interactive_data_access() {
+        use palisade_fileid::fsctx::{acl::SecurityDescriptor, sid::well_known};
+        let bytes = descriptor_bytes(&descriptor(PIPE_SDDL).unwrap()).unwrap();
+        let sd = SecurityDescriptor::from_self_relative(&bytes).unwrap();
+        assert_eq!(sd.owner, Some(well_known::LOCAL_SYSTEM));
+        assert_ne!(sd.control & 0x1000, 0); // SE_DACL_PROTECTED
+        let acl = sd.dacl.unwrap();
+        assert_eq!(acl.len(), 2);
+        assert!(
+            acl.iter()
+                .all(|ace| ace.kind == palisade_fileid::fsctx::acl::AceKind::Allow)
+        );
+        assert_eq!(acl[0].sid, Some(well_known::LOCAL_SYSTEM));
+        assert_eq!(acl[0].mask, 0x1000_0000); // GENERIC_ALL
+        assert_eq!(acl[1].sid, Some(well_known::INTERACTIVE));
+        assert_eq!(acl[1].mask, 0x0010_0003);
+    }
 
     #[test]
     fn a_folder_round_trips_its_security() {

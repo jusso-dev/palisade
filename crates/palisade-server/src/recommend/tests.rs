@@ -507,3 +507,6 @@ fn object_types_follow_the_file_kind() {
     assert_eq!(draft::safe_path(r"relative\x.exe"), None);
     assert!(draft::safe_path(r"C:\Tools\x.exe").is_some());
 }
+
+#[path = "pilot.rs"]
+mod pilot;

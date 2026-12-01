@@ -17,6 +17,10 @@
 //!   effect at once (#223). The device's tenant comes from that record,
 //!   never from the request (ADR 0016).
 //!
+//! - A retired leaf can only repeat its last renewal, with a fresh nonce and
+//!   proof of the same replacement key, for up to 24 hours or its expiry.
+//!   The server returns the original issuance. Revocation ends recovery.
+//!
 //! - `POST /v1/events`, also on the agent listener and under the same
 //!   device check, ingests event batches into an [`EventStore`] when one is
 //!   configured ([`events`]; the development server's is in memory).
@@ -79,6 +83,8 @@ pub const SOURCE_LIMIT_PER_MINUTE: u32 = 10;
 pub const CODE_LIMIT_PER_HOUR: u32 = 100;
 /// The default device certificate lifetime, in days (#223).
 pub const DEFAULT_CERT_DAYS: u16 = 30;
+/// Time for an interrupted renewal to recover its already-issued certificate.
+const RENEWAL_RECOVERY_MICROS: i64 = 24 * 60 * 60 * 1_000_000;
 
 /// Settings for the enrolment service.
 #[derive(Debug, Clone)]
@@ -290,32 +296,48 @@ impl EnrolService {
 
     /// The device this request's client certificate belongs to.
     fn device(&self, cert: Option<&ClientCert>) -> Result<DeviceRecord, Refusal> {
-        let cert = cert.ok_or(Refusal(StatusCode::UNAUTHORIZED, ErrorCode::DeviceRejected))?;
-        let summary = CertSummary::from_der(&cert.0)
-            .map_err(|_| Refusal(StatusCode::UNAUTHORIZED, ErrorCode::DeviceRejected))?;
-        let serial = decode_hex(&summary.serial)
-            .ok_or(Refusal(StatusCode::UNAUTHORIZED, ErrorCode::DeviceRejected))?;
-        let key: Sha256Hex = summary
-            .spki_sha256
-            .parse()
-            .map_err(|_| Refusal(StatusCode::UNAUTHORIZED, ErrorCode::DeviceRejected))?;
-        let device = self
-            .store
-            .device_by_certificate(&serial, &key)
-            .ok_or_else(|| {
-                tracing::warn!(
-                    event = "device.rejected",
-                    "a certificate that is not a current device certificate was refused"
-                );
-                Refusal(StatusCode::FORBIDDEN, ErrorCode::DeviceRejected)
-            })?;
-        // The common name is the device ID; a mismatch means the record and
-        // the certificate disagree, so refuse.
-        if summary.subject.common_name() != Some(device.device.0.to_string().as_str()) {
-            return Err(Refusal(StatusCode::FORBIDDEN, ErrorCode::DeviceRejected));
-        }
-        Ok(device)
+        let (presented, _) = presented_certificate(cert)?;
+        self.current_device(&presented).inspect_err(|_| {
+            tracing::warn!(
+                event = "device.rejected",
+                "a certificate that is not a current device certificate was refused"
+            );
+        })
     }
+
+    fn current_device(
+        &self,
+        presented: &store::PresentedCertificate,
+    ) -> Result<DeviceRecord, Refusal> {
+        self.store
+            .device_by_certificate(&presented.serial, &presented.key_sha256)
+            .filter(|d| d.device == presented.device)
+            .ok_or(Refusal(StatusCode::FORBIDDEN, ErrorCode::DeviceRejected))
+    }
+}
+
+fn presented_certificate(
+    cert: Option<&ClientCert>,
+) -> Result<(store::PresentedCertificate, i64), Refusal> {
+    let invalid = || Refusal(StatusCode::UNAUTHORIZED, ErrorCode::DeviceRejected);
+    let cert = cert.ok_or_else(invalid)?;
+    let summary = CertSummary::from_der(&cert.0).map_err(|_| invalid())?;
+    let device = summary
+        .subject
+        .common_name()
+        .and_then(|cn| cn.parse().ok())
+        .map(HostId)
+        .ok_or_else(invalid)?;
+    let serial = decode_hex(&summary.serial).ok_or_else(invalid)?;
+    let key_sha256 = summary.spki_sha256.parse().map_err(|_| invalid())?;
+    Ok((
+        store::PresentedCertificate {
+            device,
+            serial,
+            key_sha256,
+        },
+        summary.not_after,
+    ))
 }
 
 fn decode_hex(s: &str) -> Option<Vec<u8>> {
@@ -547,8 +569,8 @@ async fn renew(
     cert: Option<Extension<ClientCert>>,
     body: Bytes,
 ) -> Response {
-    let device = match svc.device(cert.as_ref().map(|e| &e.0)) {
-        Ok(d) => d,
+    let (presented, not_after) = match presented_certificate(cert.as_ref().map(|e| &e.0)) {
+        Ok(cert) => cert,
         Err(r) => return r.into_response(),
     };
     if body.len() > comms::MAX_ENROL_BODY {
@@ -560,7 +582,7 @@ async fn renew(
     let Ok((payload, key)) = request.open() else {
         tracing::warn!(
             event = "renew.rejected.proof",
-            device = %device.device.0,
+            device = %presented.device.0,
             "certificate renewal refused: malformed request or bad proof of possession"
         );
         return refuse(StatusCode::BAD_REQUEST, ErrorCode::BadRequest);
@@ -572,6 +594,23 @@ async fn renew(
     if age.abs() > ENROL_MAX_AGE * 1_000_000 {
         return refuse(StatusCode::BAD_REQUEST, ErrorCode::BadRequest);
     }
+    if now.unix_micros() >= not_after.saturating_mul(1_000_000) {
+        return refuse(StatusCode::FORBIDDEN, ErrorCode::DeviceRejected);
+    }
+    let replacement = spki_sha256(key.spki_der());
+    let current = svc.current_device(&presented);
+    let recover = || {
+        svc.store
+            .recover_renewal(&presented, &replacement, payload.key_protection, now)
+    };
+    let recovered = if current.is_err() {
+        match recover() {
+            Some(reply) => Some(reply),
+            None => return refuse(StatusCode::FORBIDDEN, ErrorCode::DeviceRejected),
+        }
+    } else {
+        None
+    };
     let Some(nonce_expiry) = Timestamp::from_unix_micros(
         now.unix_micros()
             .saturating_add(2 * ENROL_MAX_AGE * 1_000_000),
@@ -584,11 +623,18 @@ async fn renew(
     {
         tracing::warn!(
             event = "renew.rejected.replay",
-            device = %device.device.0,
+            device = %presented.device.0,
             "certificate renewal refused: replayed request"
         );
         return refuse(StatusCode::BAD_REQUEST, ErrorCode::BadRequest);
     }
+    if let Some(reply) = recovered {
+        return json_response(reply.as_ref());
+    }
+    let device = match current {
+        Ok(d) => d,
+        Err(r) => return r.into_response(),
+    };
     let cert = match svc.authority.issue_device(
         &key,
         device.device,
@@ -602,21 +648,6 @@ async fn renew(
             return StatusCode::INTERNAL_SERVER_ERROR.into_response();
         }
     };
-    if !svc.store.rotate_certificate(
-        device.device,
-        spki_sha256(key.spki_der()),
-        cert.serial().to_vec(),
-        payload.key_protection,
-        now,
-    ) {
-        return refuse(StatusCode::FORBIDDEN, ErrorCode::DeviceRejected);
-    }
-    tracing::info!(
-        event = "device.cert_renewed",
-        device = %device.device.0,
-        tenant = %device.tenant.0,
-        "device certificate renewed"
-    );
     let mut chain = vec![cert.der().to_vec()];
     chain.extend(svc.authority.chain());
     let response = (|| {
@@ -632,10 +663,35 @@ async fn renew(
             trust_set: Some(Base64::new(svc.authority.trust_set().to_vec()).ok()?),
         })
     })();
-    match response {
-        Some(r) => json_response(&r),
-        None => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    let Some(response) = response.map(Arc::new) else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    // Never extend the predecessor's TLS validity, including on an already
+    // established connection. Retries cannot refresh this one-day window.
+    let Some(expires) = Timestamp::from_unix_micros(
+        now.unix_micros()
+            .saturating_add(RENEWAL_RECOVERY_MICROS)
+            .min(not_after.saturating_mul(1_000_000)),
+    ) else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    if !svc.store.rotate_certificate(
+        &device,
+        replacement,
+        cert.serial().to_vec(),
+        payload.key_protection,
+        expires,
+        response.clone(),
+    ) {
+        // A concurrent retry with a fresh nonce may have committed first.
+        return match recover() {
+            Some(winner) => json_response(winner.as_ref()),
+            None => refuse(StatusCode::FORBIDDEN, ErrorCode::DeviceRejected),
+        };
     }
+    tracing::info!(event = "device.cert_renewed", device = %device.device.0,
+        tenant = %device.tenant.0, "device certificate renewed");
+    json_response(response.as_ref())
 }
 
 async fn check_in(

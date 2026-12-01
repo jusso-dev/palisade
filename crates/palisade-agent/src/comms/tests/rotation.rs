@@ -2,33 +2,6 @@
 
 use super::*;
 
-#[derive(Clone, Debug)]
-struct Machine(Arc<MemoryProtector>);
-
-impl Protector for Machine {
-    fn protect(&self, data: &[u8], purpose: &[u8]) -> std::io::Result<Vec<u8>> {
-        self.0.protect(data, purpose)
-    }
-
-    fn unprotect(&self, data: &[u8], purpose: &[u8]) -> std::io::Result<Vec<u8>> {
-        self.0.unprotect(data, purpose)
-    }
-}
-
-async fn boot(config: &CommsConfig, machine: &Machine) -> CheckInContext {
-    let (identity, store) = load_or_enrol(
-        config,
-        Box::new(machine.clone()),
-        device_facts("rotation-test").unwrap(),
-        now(),
-    )
-    .await
-    .unwrap();
-    let mut ctx = context(&identity, store, config, None, None, now()).unwrap();
-    ctx.repo = None;
-    ctx
-}
-
 async fn checkin(ctx: &mut CheckInContext, changed: bool) {
     let result = ctx.round(now()).await;
     assert!(

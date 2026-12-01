@@ -21,6 +21,9 @@ use palisade_proto::comms::{
 };
 
 fuzz_target!(|data: &[u8]| {
+    if let Some(request) = palisade_proto::local::Request::decode(data) {
+        assert_eq!(data, request.encode());
+    }
     let _ = palisade_proto::comms::compression::decode(data, 65_536);
     let Some((&which, rest)) = data.split_first() else {
         return;

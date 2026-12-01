@@ -326,6 +326,7 @@ const BUILD_FOLDERS: &[&str] = &["bin", "obj", "target", "node_modules", "build"
 pub struct Settings {
     /// Severities changed from the default. Set through
     /// [`Settings::set_severity`] or checked with [`Settings::check`].
+    #[serde(deserialize_with = "read_severities")]
     pub severities: BTreeMap<GuardId, Severity>,
     /// Publishers a bare publisher rule may name without a hold (`G005`).
     pub broad_trust_publishers: BTreeSet<String>,
@@ -353,6 +354,26 @@ pub struct Settings {
     pub excessive_scope_percent: u8,
     /// A catalogue combined rating at or over this is held (`G017`).
     pub catalogue_risk_threshold: u8,
+}
+
+fn read_severities<'de, D: serde::Deserializer<'de>>(
+    input: D,
+) -> Result<BTreeMap<GuardId, Severity>, D::Error> {
+    let values = BTreeMap::deserialize(input)?;
+    check_floors(&values).map_err(serde::de::Error::custom)?;
+    Ok(values)
+}
+
+fn check_floors(values: &BTreeMap<GuardId, Severity>) -> Result<(), SettingsError> {
+    for (&id, &severity) in values {
+        if severity < id.floor() {
+            return Err(SettingsError::BelowFloor {
+                id,
+                floor: id.floor(),
+            });
+        }
+    }
+    Ok(())
 }
 
 impl Default for Settings {
@@ -408,15 +429,7 @@ impl Settings {
     ///
     /// The first [`SettingsError`].
     pub fn check(&self) -> Result<(), SettingsError> {
-        for (id, s) in &self.severities {
-            if *s < id.floor() {
-                return Err(SettingsError::BelowFloor {
-                    id: *id,
-                    floor: id.floor(),
-                });
-            }
-        }
-        Ok(())
+        check_floors(&self.severities)
     }
 
     pub(crate) fn result(&self, id: GuardId, message: String) -> GuardrailResult {
@@ -527,7 +540,7 @@ pub fn check_rule(rule: &Rule, settings: &Settings) -> Vec<GuardrailResult> {
         }
     }
     if weakest == Guaranteed::Publisher {
-        let has_product = requires_product(tree);
+        let has_product = requires_product(tree, rule.object_types == [ObjectType::Installer]);
         let publishers: Vec<&String> = cs
             .iter()
             .filter(|c| c.field == Field::SignerPublisher)
@@ -578,16 +591,20 @@ pub fn check_rule(rule: &Rule, settings: &Settings) -> Vec<GuardrailResult> {
     dedup(out)
 }
 
-/// Every alternative must constrain the publisher to a named product or verified family.
-fn requires_product(tree: &Match) -> bool {
+/// Every alternative must constrain the publisher to a product or package family.
+/// An exact MSI ProductCode scopes installer-only rules.
+fn requires_product(tree: &Match, installer_only: bool) -> bool {
     match tree {
         Match::Criterion(c) => {
-            matches!(c.field, Field::MetaProductName | Field::PackageFamilyName)
+            (matches!(c.field, Field::MetaProductName | Field::PackageFamilyName)
+                || (installer_only && c.field == Field::MsiProductCode))
                 && c.operator == Operator::Equals
                 && !c.values.is_empty()
         }
-        Match::All(children) => children.iter().any(requires_product),
-        Match::Any(children) => !children.is_empty() && children.iter().all(requires_product),
+        Match::All(children) => children.iter().any(|m| requires_product(m, installer_only)),
+        Match::Any(children) => {
+            !children.is_empty() && children.iter().all(|m| requires_product(m, installer_only))
+        }
         Match::Not(_) | Match::Ref(_) => false,
     }
 }
@@ -607,7 +624,7 @@ fn path_value(
         return;
     };
     let exact_file = field == Field::PathFull && operator == Operator::Equals;
-    if !exact_file && depth <= 2 {
+    if depth == 0 || (!exact_file && depth <= 2) {
         out.push(settings.result(
             GuardId::BroadPath,
             format!("the path {value} matches near the root"),
@@ -696,19 +713,23 @@ pub fn check_proposal(
     // G001 and G002 from the sightings of a path rule's own files.
     if proposal.identity == super::Identity::Path {
         for s in &rec.evidence.files {
-            for x in ctx.evidence.sightings.get(s).into_iter().flatten() {
-                if x.user_writable != Some(false) {
-                    out.push(settings.result(
-                        GuardId::UserWritablePath,
-                        format!("{s} was seen where users can write, or the ACL is not proven"),
-                    ));
-                }
-                if x.fixed_volume != Some(true) {
-                    out.push(settings.result(
-                        GuardId::BroadPath,
-                        format!("{s} was seen off a known fixed disk"),
-                    ));
-                }
+            let sightings = ctx
+                .evidence
+                .sightings
+                .get(s)
+                .map(Vec::as_slice)
+                .unwrap_or_default();
+            if sightings.is_empty() || sightings.iter().any(|x| x.user_writable != Some(false)) {
+                out.push(settings.result(
+                    GuardId::UserWritablePath,
+                    format!("{s} was seen where users can write, or the ACL is not proven"),
+                ));
+            }
+            if sightings.is_empty() || sightings.iter().any(|x| x.fixed_volume != Some(true)) {
+                out.push(settings.result(
+                    GuardId::BroadPath,
+                    format!("{s} has no proven fixed-disk location"),
+                ));
             }
         }
     }
@@ -903,6 +924,12 @@ pub fn check_proposal(
             "no recorded events could be replayed".to_owned(),
         )),
         Some(s) => {
+            if s.unreplayable > 0 {
+                out.push(settings.result(
+                    GuardId::SimulationUnavailable,
+                    format!("{} event(s) could not be replayed", s.unreplayable),
+                ));
+            }
             if s.overrides_deny > 0 {
                 out.push(settings.result(
                     GuardId::BlocklistConflict,
@@ -994,9 +1021,18 @@ pub fn simulate(
         None,
         rules,
         own,
-        events,
+        Replay {
+            events,
+            evidence: None,
+        },
         new_id,
     )
+}
+
+/// A scoped event stream and, when available, identities keyed by content hash.
+pub(crate) struct Replay<'a> {
+    pub events: &'a [Event],
+    pub evidence: Option<&'a Evidence>,
 }
 
 /// Replay proposals using the same scope library as the published policy.
@@ -1006,20 +1042,36 @@ pub(crate) fn simulate_with_library(
     allowlist: Option<palisade_policy::model::RuleSetId>,
     rules: &[palisade_policy::model::Rule],
     own: &BTreeSet<Sha256Hex>,
-    events: &[Event],
+    replay: Replay<'_>,
     new_id: &mut dyn FnMut() -> Uuid7,
 ) -> Result<Simulation, String> {
     let mut snapshots: Vec<FactsSnapshot> = Vec::new();
     let mut seen = BTreeSet::new();
     let mut unreplayable = 0u64;
-    for e in events {
+    for e in replay.events {
         if !seen.insert(e.event_id) {
             continue;
         }
-        match crate::lookback::replay::snapshot(e) {
-            Some(s) if s.inputs().is_ok() => snapshots.push(s),
-            Some(_) => unreplayable += 1,
-            None => {}
+        let Some(mut snapshot) = crate::lookback::replay::snapshot(e) else {
+            continue;
+        };
+        // The event envelope has no MSI properties. The exact file hash can
+        // supply its ProductCode. Keep the signer's verdict at event time.
+        if snapshot.object_type == ObjectType::Installer
+            && let Some(hash) = e.file.as_ref().and_then(|f| f.hashes.sha256)
+            && let Some(file) = replay.evidence.and_then(|ev| ev.files.get(&hash))
+            && file.kind == Some(FileKind::Installer)
+            && let Some(code) = &file.product_code
+        {
+            snapshot
+                .facts
+                .values
+                .insert(Field::MsiProductCode, code.clone());
+        }
+        if snapshot.inputs().is_ok() {
+            snapshots.push(snapshot);
+        } else {
+            unreplayable += 1;
         }
     }
     let candidate: PolicyDocument =

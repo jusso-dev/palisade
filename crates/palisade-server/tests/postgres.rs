@@ -2099,6 +2099,7 @@ async fn recommendation_review_is_tenant_scoped_and_append_only() {
         .commit(
             tenant(a),
             Step {
+                max_per_day: Some(1),
                 changes: vec![record.clone()],
                 items: vec![applied],
                 ..Step::default()
@@ -2117,6 +2118,32 @@ async fn recommendation_review_is_tenant_scoped_and_append_only() {
         Some(record.clone())
     );
     assert_eq!(store.change(tenant(b), record.id).await.unwrap(), None);
+    // Two workers each see one slot left. Only one new draft may commit.
+    let next_step = |n: u128| {
+        let mut item = review_item(n);
+        let change = u7(id(n + 0x10));
+        item.status = Status::Applied;
+        item.change = Some(change);
+        Step {
+            max_per_day: Some(2),
+            changes: vec![ChangeRecord {
+                id: change,
+                items: vec![item.id],
+                ..record.clone()
+            }],
+            items: vec![item],
+            ..Step::default()
+        }
+    };
+    let (one, two) = tokio::join!(
+        store.commit(tenant(a), next_step(0x210)),
+        store.commit(tenant(a), next_step(0x211))
+    );
+    assert!(matches!(
+        (one, two),
+        (Ok(_), Err(StoreError::AutoApplyLimit)) | (Err(StoreError::AutoApplyLimit), Ok(_))
+    ));
+    assert_eq!(store.auto_applied_since(tenant(a), now).await.unwrap(), 2);
     let back = ChangeRecord {
         id: u7(id(0x201)),
         actor: "ann".into(),

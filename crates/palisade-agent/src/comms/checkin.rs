@@ -151,6 +151,8 @@ pub struct CheckInContext {
     pub current_leaf_der: Option<Vec<u8>>,
     /// Hot-swappable TLS client identity updated after certificate renewal.
     pub client_cert: Option<SharedClientIdentity>,
+    pub(super) pending_key: Option<Arc<Pkcs8>>,
+    pub(super) renewal_store: Arc<super::IdentityStore>,
     /// Persists renewed certificate chains and rotated keys into sealed storage.
     pub on_renewed: Option<RenewSink>,
     /// Break-glass tamper guard (#220, #222): anchored to authenticated server
@@ -331,6 +333,17 @@ impl CheckInContext {
             }
         }
         let (settings, paused) = self.configure_uploads();
+        // A lost reply or failed install leaves the predecessor on disk. Its
+        // only remaining permission may be to recover the issued chain.
+        let recovery = if self.pending_key.is_some() {
+            match self.renew(now).await {
+                Err(Round::Rejected) => return Round::Rejected,
+                Err(retry) => Some(retry),
+                Ok(()) => None,
+            }
+        } else {
+            None
+        };
         let minimal = settings.as_ref().is_some_and(|s| {
             s.heartbeat_only || (s.on_metered == MeteredPolicy::HeartbeatOnly && paused)
         });
@@ -373,7 +386,11 @@ impl CheckInContext {
             }
         };
         if response.status != 200 {
-            return refused(response.status, &response.body, response.retry_after);
+            // If the first renewal never reached the issuer, our current
+            // certificate can still check in while renewal is unavailable.
+            // If it was retired, keep retrying the interrupted installation.
+            return recovery
+                .unwrap_or_else(|| refused(response.status, &response.body, response.retry_after));
         }
         let Ok(reply) = serde_json::from_slice::<CheckInResponse>(&response.body) else {
             return Round::Retry {
@@ -457,7 +474,9 @@ impl CheckInContext {
             // new signed policy. Keep them on its existing retry paths.
             self.sync_repo(&reply, false).await;
         }
-        let _ = self.maybe_renew(reply.server_time).await;
+        if recovery.is_none() {
+            let _ = self.maybe_renew(reply.server_time).await;
+        }
         Round::Ok {
             interval: Duration::from_secs(u64::from(
                 settings.map_or_else(|| reply.interval_s(), |s| s.checkin_interval_s),
@@ -472,48 +491,68 @@ impl CheckInContext {
     /// its validity period has elapsed (#223, #224). Returns `true` if a new
     /// certificate was issued and activated.
     pub async fn maybe_renew(&mut self, now: Timestamp) -> bool {
-        let Some(leaf_der) = self.current_leaf_der.as_deref() else {
-            return false;
-        };
-        if !needs_renewal(leaf_der, now) {
+        if self.pending_key.is_none()
+            && !self
+                .current_leaf_der
+                .as_ref()
+                .is_some_and(|leaf| needs_renewal(leaf, now))
+        {
             return false;
         }
-        let Some(shared_cert) = self.client_cert.as_ref() else {
-            return false;
+        match self.renew(now).await {
+            Ok(()) => true,
+            Err(outcome) => {
+                tracing::warn!(?outcome, "certificate renewal failed");
+                false
+            }
+        }
+    }
+
+    async fn renew(&mut self, now: Timestamp) -> Result<(), Round> {
+        let retry = |message: &str| Round::Retry {
+            reason: message.to_owned(),
+            after: None,
         };
-        let Ok((new_key, pkcs8)) = LeafKey::generate() else {
-            tracing::warn!("could not generate replacement device key for renewal");
-            return false;
+        let shared_cert = self
+            .client_cert
+            .as_ref()
+            .ok_or_else(|| retry("missing TLS identity"))?;
+        let on_renewed = self
+            .on_renewed
+            .as_ref()
+            .ok_or_else(|| retry("missing identity store"))?;
+        let (new_key, pkcs8) = match &self.pending_key {
+            Some(pending) => (
+                LeafKey::from_pkcs8(pending).map_err(|e| retry(&e.to_string()))?,
+                pending.clone(),
+            ),
+            None => {
+                let (key, pkcs8) = LeafKey::generate().map_err(|e| retry(&e.to_string()))?;
+                self.renewal_store
+                    .stage_renewal(&pkcs8)
+                    .map_err(|e| retry(&e.to_string()))?;
+                let pending = Arc::new(pkcs8);
+                self.pending_key = Some(pending.clone());
+                (key, pending)
+            }
         };
         let mut nonce = vec![0u8; 32];
-        if super::tls::provider()
+        super::tls::provider()
             .secure_random
             .fill(&mut nonce)
-            .is_err()
-        {
-            tracing::warn!("secure random source failed during certificate renewal");
-            return false;
-        }
-        let Ok(public_key) = Base64::new(new_key.public_key().spki_der().to_vec()) else {
-            return false;
-        };
-        let Ok(nonce_b64) = Base64::new(nonce) else {
-            return false;
-        };
+            .map_err(|_| retry("secure random source failed during certificate renewal"))?;
+        let public_key = Base64::new(new_key.public_key().spki_der().to_vec())
+            .map_err(|_| retry("replacement public key too large"))?;
+        let nonce_b64 = Base64::new(nonce).map_err(|_| retry("renewal nonce too large"))?;
         let payload = RenewPayload {
             public_key,
             key_protection: KeyProtection::Software,
             nonce: nonce_b64,
             created_at: now,
         };
-        let Ok(request) = RenewRequest::sign(&payload, &new_key) else {
-            tracing::warn!("could not sign certificate renewal request");
-            return false;
-        };
-        let Ok(body) = serde_json::to_vec(&request) else {
-            return false;
-        };
-        let response = match self
+        let request = RenewRequest::sign(&payload, &new_key).map_err(|e| retry(&e.to_string()))?;
+        let body = serde_json::to_vec(&request).map_err(|e| retry(&e.to_string()))?;
+        let response = self
             .client
             .request(
                 "POST",
@@ -522,49 +561,40 @@ impl CheckInContext {
                 comms::MAX_ENROL_RESPONSE,
             )
             .await
-        {
-            Ok(r) if r.status == 200 => r,
-            Ok(r) => {
-                tracing::warn!(
-                    status = r.status,
-                    "certificate renewal refused; retrying next check-in"
-                );
-                return false;
-            }
-            Err(e) => {
-                tracing::warn!(error = %e, "certificate renewal request failed; retrying next check-in");
-                return false;
-            }
-        };
-        let Ok(reply) = serde_json::from_slice::<RenewResponse>(&response.body) else {
-            tracing::warn!("certificate renewal reply is malformed");
-            return false;
-        };
-        let Some(new_leaf) = reply.chain.iter().next() else {
-            tracing::warn!("certificate renewal reply contained an empty chain");
-            return false;
-        };
-        let Ok(summary) = CertSummary::from_der(new_leaf.as_bytes()) else {
-            tracing::warn!("renewed device certificate does not parse");
-            return false;
-        };
+            .map_err(|e| retry(&e.to_string()))?;
+        if response.status != 200 {
+            return Err(refused(
+                response.status,
+                &response.body,
+                response.retry_after,
+            ));
+        }
+        let reply: RenewResponse = serde_json::from_slice(&response.body)
+            .map_err(|_| retry("malformed certificate renewal reply"))?;
+        let new_leaf = reply
+            .chain
+            .iter()
+            .next()
+            .ok_or_else(|| retry("empty renewed certificate chain"))?;
+        let summary = CertSummary::from_der(new_leaf.as_bytes())
+            .map_err(|_| retry("malformed renewed device certificate"))?;
         let expected_key = spki_sha256(new_key.public_key().spki_der()).to_string();
         if summary.spki_sha256 != expected_key {
-            tracing::warn!("renewed certificate does not certify the replacement device key");
-            return false;
+            return Err(retry(
+                "renewed certificate does not certify the replacement device key",
+            ));
         }
         if let Some(device_id) = self.device_id
             && summary.subject.common_name() != Some(device_id.0.to_string().as_str())
         {
-            tracing::warn!("renewed certificate common name does not match this device ID");
-            return false;
+            return Err(retry(
+                "renewed certificate common name does not match this device ID",
+            ));
         }
         let chain: Vec<Vec<u8>> = reply.chain.iter().map(|c| c.as_bytes().to_vec()).collect();
-        if let Some(on_renewed) = &self.on_renewed
-            && let Err(e) = on_renewed(&chain, &pkcs8)
-        {
-            tracing::error!(error = %e, "failed to persist renewed device certificate");
-        }
+        on_renewed(&chain, &pkcs8)
+            .map_err(|e| retry(&format!("cannot persist renewed certificate: {e}")))?;
+        self.pending_key = None;
         let new_leaf_der = chain.first().cloned();
         shared_cert.update(chain, Arc::new(new_key));
         self.current_leaf_der = new_leaf_der;
@@ -576,7 +606,7 @@ impl CheckInContext {
             event = "device.cert_renewed",
             "device certificate renewed and activated"
         );
-        true
+        Ok(())
     }
 
     async fn sync_repo(&mut self, reply: &CheckInResponse, scheduled: bool) {

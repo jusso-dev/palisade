@@ -205,6 +205,7 @@ impl DevAnalytics {
                 && devices.is_none_or(|ids| ids.contains(&event.host.id))
             {
                 ev.add_event(&event);
+                ev.add_learning_sighting(&event);
             }
         }
         let enrolled = self

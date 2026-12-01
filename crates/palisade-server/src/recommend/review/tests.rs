@@ -712,6 +712,18 @@ fn auto_apply_takes_only_clean_strong_items_to_named_destinations() {
 }
 
 #[test]
+fn edited_rules_and_historical_replays_are_checked_before_auto_apply() {
+    let mut pending = items(vec![]);
+    let tree = super::super::draft::publisher_tree("Vendor", "Suite", None);
+    pending[0].rules[0].match_ = tree;
+    pending[1].simulation.as_mut().unwrap().unreplayable = 1;
+    pending[2].rules[0].match_ =
+        super::super::draft::publisher_tree("Vendor", "Suite", Some("1.0.0.0"));
+    pending[2].identity = Identity::PublisherProductVersion;
+    assert_eq!(auto_select(&pending, &auto_on(), 0).chosen, [pending[2].id]);
+}
+
+#[test]
 fn auto_apply_respects_the_run_and_day_limits() {
     let i = items(vec![]);
     let s = AutoApply {
@@ -750,8 +762,65 @@ fn weaker_identities_can_never_be_configured_for_auto_apply() {
 async fn auto_apply_end_to_end_with_revert_restoring_the_decisions() {
     let store = MemoryReview::default();
     let published = doc();
-    let r = recs();
-    let intake = intake(&[], &checked(&r, vec![]), uuid(900), at(10), &mut ids());
+    let validated = published.clone().validate().unwrap();
+    let evaluator = Evaluator::new(&validated).unwrap();
+    let mut ev = Evidence::default();
+    let mut events = Vec::new();
+    let mut fresh = ids();
+    // Deterministic protocol fixtures. The public inventory supplies no execution telemetry.
+    for n in 1..=3u8 {
+        for day in 0..=2 {
+            let e = crate::apps::fixture::event(
+                "exec.decision",
+                1 + day % 2,
+                json!({
+                    "event_id": fresh(), "ts": at(i64::from(day) * 86_400),
+                    "file": {"path_normalised": format!(r"{PF}\Suite{n}\s{n}.exe"), "hashes": {"sha256": sha(n)}}
+                }),
+            );
+            ev.add_event(&e);
+            events.push(e);
+        }
+    }
+    let now = at(3 * 86_400);
+    let apps = group(&ev, &[], &mut fresh).applications;
+    let report = recommend(
+        &ev,
+        &apps,
+        Some(&evaluator),
+        &Config::default(),
+        now,
+        &mut fresh,
+    );
+    let destination = dest();
+    let checked: Vec<_> = report
+        .recommendations
+        .iter()
+        .map(|r| {
+            let own = r.evidence.files.iter().copied().collect();
+            let simulation =
+                guard::simulate(&validated, &r.chosen.rules, &own, &events, &mut fresh).unwrap();
+            assert_eq!((simulation.events, simulation.newly_allowed), (9, 3));
+            let context = guard::Context {
+                evidence: &ev,
+                current: Some(&evaluator),
+                destination: &destination,
+                simulation: Some(&simulation),
+                catalogue: None,
+                malicious_files: None,
+                provenance: None,
+            };
+            let guardrails = guard::check(r, &context, &guard::Settings::default());
+            assert!(guardrails.is_empty(), "{guardrails:?}");
+            Checked {
+                recommendation: r,
+                guardrails,
+                simulation: Some(simulation),
+                destination: destination.clone(),
+            }
+        })
+        .collect();
+    let intake = intake(&[], &checked, uuid(900), now, &mut fresh);
     store
         .commit(
             tenant(),
@@ -770,18 +839,12 @@ async fn auto_apply_end_to_end_with_revert_restoring_the_decisions() {
     let day = store.auto_applied_since(tenant(), at(0)).await.unwrap();
     let settings = AutoApply {
         max_per_run: 2,
+        max_per_day: 2,
         ..auto_on()
     };
-    let (selection, step) = auto_apply(
-        &published,
-        &mut pending,
-        &settings,
-        day,
-        at(100),
-        &mut ids(),
-    )
-    .unwrap()
-    .unwrap();
+    let (selection, step) = auto_apply(&published, &mut pending, &settings, day, now, &mut fresh)
+        .unwrap()
+        .unwrap();
     assert_eq!(selection.chosen.len(), 2);
     let record = step.changes[0].clone();
     store.commit(tenant(), step).await.unwrap();
@@ -800,7 +863,6 @@ async fn auto_apply_end_to_end_with_revert_restoring_the_decisions() {
     }
 
     // Decisions before and after, by the real evaluator.
-    let ev = evidence();
     let decide = |d: &PolicyDocument| -> Vec<bool> {
         let v = d.clone().validate().unwrap();
         let e = Evaluator::new(&v).unwrap();
@@ -814,14 +876,21 @@ async fn auto_apply_end_to_end_with_revert_restoring_the_decisions() {
     assert_eq!(applied.iter().filter(|a| **a).count(), 2);
 
     // The history has proposed, approve and apply for each applied item.
-    let h = store.history(tenant(), record.items[0]).await.unwrap();
-    let actions: Vec<&Action> = h.iter().map(|e| &e.action).collect();
-    assert!(matches!(
-        actions[..],
-        [Action::Proposed, Action::Approve, Action::Apply { .. }]
-    ));
-    assert_eq!(h[1].actor, AUTO_ACTOR);
-
+    for id in &record.items {
+        let h = store.history(tenant(), *id).await.unwrap();
+        assert_eq!(h.len(), 3);
+        assert_eq!(h[0].action, Action::Proposed);
+        assert_eq!(h[1].action, Action::Approve);
+        assert_eq!(h[2].action, Action::Apply { change: record.id });
+        for action in &h[1..] {
+            assert_eq!(action.actor, AUTO_ACTOR);
+            assert_eq!(action.item, *id);
+            assert!(!action.key.is_empty());
+            assert_eq!(action.at, now);
+            assert!(action.guardrails.is_empty());
+            assert_eq!(action.simulation, Some((9, 3, 0)));
+        }
+    }
     // The kill switch: with auto-apply off, the next run applies nothing.
     let mut rest = store
         .items(tenant(), &[Status::Proposed, Status::Held])
@@ -834,11 +903,36 @@ async fn auto_apply_end_to_end_with_revert_restoring_the_decisions() {
             &mut rest,
             &AutoApply::default(),
             2,
-            at(200),
+            now,
             &mut ids()
         )
         .unwrap()
         .is_none()
+    );
+
+    // A second run selected a different item against a stale daily count.
+    let (_, stale_step) = auto_apply(
+        &record.change.document,
+        &mut rest,
+        &settings,
+        0,
+        now,
+        &mut fresh,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        store.commit(tenant(), stale_step).await,
+        Err(store::StoreError::AutoApplyLimit)
+    );
+    assert_eq!(
+        store
+            .item(tenant(), rest[0].id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        Status::Proposed
     );
 
     // Revert the run.
@@ -852,14 +946,15 @@ async fn auto_apply_end_to_end_with_revert_restoring_the_decisions() {
         &mut run_items,
         "ann",
         Some("full-run revert"),
-        at(300),
-        &mut ids(),
+        now,
+        &mut fresh,
     )
     .unwrap();
     store
         .commit(
             tenant(),
             Step {
+                max_per_day: None,
                 changes: vec![back.clone(), original],
                 items: run_items,
                 entries,
@@ -868,9 +963,20 @@ async fn auto_apply_end_to_end_with_revert_restoring_the_decisions() {
         .await
         .unwrap();
     assert_eq!(decide(&back.change.document), before);
+    assert_eq!(
+        back.change.document.policy.revision,
+        published.policy.revision + 2
+    );
+    assert_ne!(
+        back.change.document.to_json_pretty().unwrap(),
+        published.to_json_pretty().unwrap()
+    );
     let mut expected = published;
     expected.policy.revision = back.change.document.policy.revision;
-    assert_eq!(back.change.document, expected, "the diff is empty");
+    assert_eq!(
+        back.change.document.to_json_pretty().unwrap().as_bytes(),
+        expected.to_json_pretty().unwrap().as_bytes()
+    );
     assert_eq!(
         store
             .change(tenant(), record.id)

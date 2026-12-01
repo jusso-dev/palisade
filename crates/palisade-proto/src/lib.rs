@@ -7,6 +7,7 @@ pub mod comms;
 pub mod discovery;
 pub mod eventlog;
 pub mod events;
+pub mod local;
 pub mod mapping;
 pub mod pki;
 pub mod policy_bundle;

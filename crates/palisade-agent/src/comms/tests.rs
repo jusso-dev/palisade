@@ -35,7 +35,35 @@ use super::*;
 use crate::policy_cache::MemoryProtector;
 use palisade_proto::events::Text;
 
+mod renewal;
 mod rotation;
+
+#[derive(Clone, Debug)]
+struct Machine(Arc<MemoryProtector>);
+
+impl Protector for Machine {
+    fn protect(&self, data: &[u8], purpose: &[u8]) -> std::io::Result<Vec<u8>> {
+        self.0.protect(data, purpose)
+    }
+
+    fn unprotect(&self, data: &[u8], purpose: &[u8]) -> std::io::Result<Vec<u8>> {
+        self.0.unprotect(data, purpose)
+    }
+}
+
+async fn boot(config: &CommsConfig, machine: &Machine) -> CheckInContext {
+    let (identity, store) = load_or_enrol(
+        config,
+        Box::new(machine.clone()),
+        device_facts("rotation-test").unwrap(),
+        now(),
+    )
+    .await
+    .unwrap();
+    let mut ctx = context(&identity, store, config, None, None, now()).unwrap();
+    ctx.repo = None;
+    ctx
+}
 
 const DAY: i64 = 86_400 * 1_000_000;
 
@@ -163,6 +191,8 @@ impl Pki {
 struct State {
     /// Device ID → (serial, key hash, revoked).
     devices: BTreeMap<HostId, (Vec<u8>, Sha256Hex, bool)>,
+    enrol_validity: Option<Validity>,
+    renewal: Option<renewal::Receipt>,
     /// The trust version the server offers.
     trust_version: u64,
     /// The policy envelope and version published for the device.
@@ -355,6 +385,7 @@ impl Server {
     fn handle(&self, line: &str, body: &[u8], cert: Option<&[u8]>) -> (u16, &'static str, Vec<u8>) {
         match line {
             l if l.starts_with("POST /v1/enrol ") => self.enrol(body),
+            l if l.starts_with("POST /v1/renew ") => self.renew(body, cert),
             l if l.starts_with("POST /v1/checkin ") => {
                 if !self.known(cert) {
                     return problem(403, ErrorCode::DeviceRejected);
@@ -596,7 +627,7 @@ impl Server {
             &key,
             device,
             tenant,
-            window(0, 30),
+            s.enrol_validity.unwrap_or_else(|| window(0, 30)),
         )
         .unwrap();
         s.trust_version = 1;

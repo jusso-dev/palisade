@@ -1991,6 +1991,108 @@ async fn inbox_signed_filters_use_all_scoped_members_and_preserve_missing_eviden
 }
 
 #[tokio::test]
+async fn inbox_approval_respects_a_file_dismissal_beyond_the_review_list_limit() {
+    use palisade_server::recommend::review::store::{MAX_LIST, ReviewStore as _, Step};
+    use palisade_server::recommend::review::{self, Action, DismissScope, Item};
+    use serde_json::json;
+
+    let env = start().await;
+    let (mtls, device) = enrolled(&env, 41).await;
+    let ev = audited(device, 0, 0, &"cc".repeat(32));
+    let batch = palisade_proto::comms::ingest::write_batch([ev.as_bytes()]);
+    assert_eq!(
+        send(mtls, env.agent, &post("/v1/events", &batch))
+            .await
+            .unwrap()
+            .status,
+        200
+    );
+    let admin = || client(&env, None);
+    let refresh = send(admin(), env.admin, &post("/dev/v1/inbox/refresh", b""))
+        .await
+        .unwrap();
+    assert_eq!(refresh.json()["opened"], 1);
+    let list = send(admin(), env.admin, &get_request("/dev/v1/inbox"))
+        .await
+        .unwrap()
+        .json();
+    let id = &list["items"][0]["id"];
+    let request = |preview| {
+        let body = json!({"items": [id], "actor": "operator", "preview": preview, "action": {"type": "approve"}});
+        post("/dev/v1/inbox/actions", body.to_string().as_bytes())
+    };
+    let preview = send(admin(), env.admin, &request(true))
+        .await
+        .unwrap()
+        .json();
+    let live: Item = serde_json::from_value(preview["review_items"][0].clone()).unwrap();
+    let tenant = TenantId(palisade_server::enrol::dev::DEV_TENANT.parse().unwrap());
+    let mut seed = Vec::new();
+    for n in 0..MAX_LIST {
+        let mut filler = live.clone();
+        filler.id = format!("01900000-0000-7000-8000-{n:012x}").parse().unwrap();
+        filler.key = format!("unrelated-{n}");
+        filler.files.clear();
+        filler.created_at = Timestamp::MIN;
+        seed.push(filler);
+    }
+    // A previously proposed item still exists when a different key covering its file is dismissed.
+    seed.push(live.clone());
+    let mut dismissal = live.clone();
+    dismissal.id = "01910000-0000-7000-8000-000000000001".parse().unwrap();
+    dismissal.key = "earlier-file-recommendation".into();
+    let now = dismissal.created_at;
+    let audit = review::act(
+        &mut dismissal,
+        Action::Dismiss {
+            scope: DismissScope::Files,
+        },
+        "ann",
+        Some("defer"),
+        now,
+    )
+    .unwrap();
+    seed.push(dismissal.clone());
+    env.dev
+        .review
+        .commit(
+            tenant,
+            Step {
+                items: seed,
+                entries: vec![audit],
+                ..Step::default()
+            },
+        )
+        .await
+        .unwrap();
+    for preview in [true, false] {
+        let response = send(admin(), env.admin, &request(preview))
+            .await
+            .unwrap()
+            .json();
+        assert_eq!(response["results"][0]["status"], 422, "{response}");
+    }
+    let restore = post(
+        &format!("/dev/v1/recommendations/{}/act", dismissal.id),
+        br#"{"action":"restore"}"#,
+    );
+    assert_eq!(
+        send(admin(), env.admin, &restore).await.unwrap().status,
+        200
+    );
+    let response = send(admin(), env.admin, &request(false))
+        .await
+        .unwrap()
+        .json();
+    assert_eq!(response["results"][0]["status"], 200, "{response}");
+    assert_eq!(
+        response["results"][0]["item"]["decision"]["review_items"],
+        json!([live.id])
+    );
+    env.running.shutdown().await;
+}
+
+#[tokio::test]
 async fn the_inbox_lists_unhandled_applications_and_approval_goes_through_review() {
     let env = start().await;
     let allowed = "aa".repeat(32);
@@ -2803,26 +2905,59 @@ async fn certificate_renewal_rotates_mtls_and_unlock_wiring_flows_over_checkin()
 
     // 3. Renew the device certificate with a fresh P-384 key over mTLS.
     let (key2, pkcs8_2) = LeafKey::generate().unwrap();
-    let renew_payload = RenewPayload {
-        public_key: Base64::new(key2.public_key().spki_der().to_vec()).unwrap(),
-        key_protection: KeyProtection::Software,
-        nonce: Base64::new(vec![72u8; 32]).unwrap(),
-        created_at: now(),
+    let renewal_request = |key: &LeafKey, nonce: u8| {
+        let payload = RenewPayload {
+            public_key: Base64::new(key.public_key().spki_der().to_vec()).unwrap(),
+            key_protection: KeyProtection::Software,
+            nonce: Base64::new(vec![nonce; 32]).unwrap(),
+            created_at: now(),
+        };
+        post(
+            "/v1/renew",
+            &serde_json::to_vec(&RenewRequest::sign(&payload, key).unwrap()).unwrap(),
+        )
     };
-    let renew_body =
-        serde_json::to_vec(&RenewRequest::sign(&renew_payload, &key2).unwrap()).unwrap();
-    let r = send(mtls1.clone(), env.agent, &post("/v1/renew", &renew_body))
-        .await
-        .unwrap();
+    let first = renewal_request(&key2, 72);
+    let retry = renewal_request(&key2, 73);
+    let (first_result, retry_result) = tokio::join!(
+        send(mtls1.clone(), env.agent, &first),
+        send(mtls1.clone(), env.agent, &retry)
+    );
+    let r = first_result.unwrap();
     assert_eq!(r.status, 200, "{}", r.body);
     let renewed: RenewResponse = serde_json::from_str(&r.body).unwrap();
     assert!(!renewed.chain.is_empty());
     assert!(renewed.trust_set.is_some());
-
-    // The superseded certificate is rejected immediately on the agent listener.
-    let r = send(mtls1, env.agent, &post("/v1/checkin", &check_in_body()))
+    let retried = retry_result.unwrap();
+    assert_eq!(retried.status, 200);
+    assert_eq!(r.body, retried.body);
+    // Lost response: the same sealed key, with fresh proof, gets the same serial.
+    let recovered = send(mtls1.clone(), env.agent, &renewal_request(&key2, 74))
         .await
         .unwrap();
+    assert_eq!(recovered.status, 200);
+    assert_eq!(r.body, recovered.body);
+    assert_eq!(
+        send(mtls1.clone(), env.agent, &first).await.unwrap().status,
+        400
+    );
+    let (other, _) = LeafKey::generate().unwrap();
+    assert_eq!(
+        send(mtls1.clone(), env.agent, &renewal_request(&other, 75))
+            .await
+            .unwrap()
+            .status,
+        403
+    );
+
+    // The superseded certificate is rejected immediately on the agent listener.
+    let r = send(
+        mtls1.clone(),
+        env.agent,
+        &post("/v1/checkin", &check_in_body()),
+    )
+    .await
+    .unwrap();
     assert_eq!(r.status, 403);
     assert_eq!(code_of(&r), "device_rejected");
 
@@ -2833,10 +2968,31 @@ async fn certificate_renewal_rotates_mtls_and_unlock_wiring_flows_over_checkin()
         .map(|c| c.as_bytes().to_vec())
         .collect();
     let mtls2 = client(&env, Some((chain2, &pkcs8_2)));
-    let r = send(mtls2, env.agent, &post("/v1/checkin", &check_in_body()))
-        .await
-        .unwrap();
+    let r = send(
+        mtls2.clone(),
+        env.agent,
+        &post("/v1/checkin", &check_in_body()),
+    )
+    .await
+    .unwrap();
     assert_eq!(r.status, 200, "{}", r.body);
+
+    use palisade_server::enrol::EnrolStore as _;
+    assert!(env.dev.store.revoke_device(enrolled.device_id));
+    assert_eq!(
+        send(mtls1, env.agent, &renewal_request(&key2, 76))
+            .await
+            .unwrap()
+            .status,
+        403
+    );
+    assert_eq!(
+        send(mtls2, env.agent, &post("/v1/checkin", &check_in_body()))
+            .await
+            .unwrap()
+            .status,
+        403
+    );
 
     env.running.shutdown().await;
 }
@@ -3926,7 +4082,7 @@ async fn inbox_requests_an_inventory_only_file_on_its_observed_device() {
     let (mtls, device) = enrolled(&env, 61).await;
     let (_, other_device) = enrolled(&env, 62).await;
     let hash = repo::content_sha256(b"inventory-only test file");
-    let path = r"C:\\Apps\\observed.exe";
+    let path = r"C:\Program Files\Observed\observed.exe";
     let post_json =
         |path: &str, value: serde_json::Value| post(path, &serde_json::to_vec(&value).unwrap());
     let identities = json!({"identities":[{"sha256":hash,"trigger":"inventory","content":{
@@ -3963,6 +4119,21 @@ async fn inbox_requests_an_inventory_only_file_on_its_observed_device() {
         .unwrap()
         .json();
     let id = list["items"][0]["id"].clone();
+    // The same group anchors inbox review keys even if a recommendation run sees no executions.
+    use palisade_server::apps::ApplicationStore as _;
+    let tenant = TenantId(palisade_server::enrol::dev::DEV_TENANT.parse().unwrap());
+    let before = env.dev.applications.list(tenant).await.unwrap();
+    assert_eq!(before.len(), 1);
+    let run = send(
+        admin(),
+        env.admin,
+        &post_json("/dev/v1/recommendations/run", json!({})),
+    )
+    .await
+    .unwrap();
+    assert_eq!(run.status, 200);
+    assert_eq!(run.json()["generated"], 0);
+    assert_eq!(env.dev.applications.list(tenant).await.unwrap(), before);
     let action = |preview, host| {
         post_json(
             "/dev/v1/inbox/actions",

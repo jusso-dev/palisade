@@ -368,7 +368,7 @@ async fn grouped_evidence(
     let mut evidence = Evidence::default();
     for e in events {
         evidence.add_event(e);
-        super::context::add_learning_sighting(&mut evidence, e);
+        evidence.add_learning_sighting(e);
     }
     let devices = s
         .store
@@ -518,7 +518,7 @@ async fn project_refresh(
         Ok(i) => i,
         Err(e) => return Err(Box::new(store_error(&e))),
     };
-    let reviews = match s.review.items(s.tenant, &[]).await {
+    let reviews = match s.review.all_items(s.tenant).await {
         Ok(r) => r,
         Err(e) => return Err(Box::new(internal("the review items could not be read", &e))),
     };
@@ -855,6 +855,7 @@ async fn one(State(s): State<DevInbox>, Path(id): Path<String>) -> Response {
 enum ApprovalIdentity {
     Hash,
     PublisherProduct,
+    InstallerProduct,
 }
 
 impl ApprovalIdentity {
@@ -862,6 +863,7 @@ impl ApprovalIdentity {
         match self {
             Self::Hash => recommend::Identity::Hash,
             Self::PublisherProduct => recommend::Identity::PublisherProduct,
+            Self::InstallerProduct => recommend::Identity::InstallerProduct,
         }
     }
 }
@@ -1041,7 +1043,10 @@ async fn review_for(
                 allowlist,
                 &rec.chosen.rules,
                 &own,
-                &w.events,
+                guard::Replay {
+                    events: &w.events,
+                    evidence: Some(&w.evidence),
+                },
                 &mut new,
             )
             .ok()
@@ -1064,7 +1069,7 @@ async fn review_for(
     }
     let existing = s
         .review
-        .items(s.tenant, &[])
+        .all_items(s.tenant)
         .await
         .map_err(|e| Box::new(internal("the review items could not be read", &e)))?;
     let run = new();
@@ -1099,7 +1104,7 @@ async fn review_for(
             .await
             .map_err(|e| Box::new(internal("the review items could not be saved", &e)))?;
         s.review
-            .items(s.tenant, &[])
+            .all_items(s.tenant)
             .await
             .map_err(|e| Box::new(internal("the review items could not be read", &e)))?
     };
@@ -1107,6 +1112,7 @@ async fn review_for(
         .into_iter()
         .filter(|r| {
             r.destination == destination
+                && !intake.hidden.contains(&r.key)
                 && checked.iter().any(|current| {
                     let candidate = current.recommendation;
                     // A prior decision must have reviewed the current provenance.

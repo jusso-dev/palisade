@@ -8,7 +8,7 @@
 //! item is saved only if its stored revision is still the one it was read
 //! at, so two reviewers acting on one item cannot both win.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use palisade_proto::events::{TenantId, Timestamp, Uuid7};
@@ -26,6 +26,8 @@ pub const MAX_LIST: usize = 1000;
 pub enum StoreError {
     /// An item changed since it was read; read it again.
     Stale(Uuid7),
+    /// The current daily budget cannot cover this auto-apply step.
+    AutoApplyLimit,
     /// The database failed, or returned a row this version cannot read.
     Database(String),
 }
@@ -34,6 +36,7 @@ impl std::fmt::Display for StoreError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Stale(id) => write!(f, "item {id} changed since it was read"),
+            Self::AutoApplyLimit => f.write_str("auto-apply daily limit exceeded or missing"),
             Self::Database(m) => write!(f, "review store: {m}"),
         }
     }
@@ -56,12 +59,37 @@ impl From<sqlx::Error> for StoreError {
 /// One review step to write.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Step {
+    /// Rolling daily item limit for a new automatic draft, rechecked atomically at commit.
+    pub max_per_day: Option<usize>,
     /// Changes made or updated (a reverted change's `reverted_by`).
     pub changes: Vec<ChangeRecord>,
     /// Items changed, each with the revision it was read at (0 for new).
     pub items: Vec<Item>,
     /// History entries.
     pub entries: Vec<AuditEntry>,
+}
+
+impl Step {
+    // A forward revert updates the original auto record but consumes no new budget.
+    fn auto_budget(&self) -> Result<Option<(Timestamp, usize)>, StoreError> {
+        let mut applying = self
+            .changes
+            .iter()
+            .filter(|c| c.actor == AUTO_ACTOR && c.reverted_by.is_none());
+        let Some(change) = applying.next() else {
+            return Ok(None);
+        };
+        let remaining = self
+            .max_per_day
+            .and_then(|n| n.checked_sub(change.items.len()))
+            .ok_or(StoreError::AutoApplyLimit)?;
+        if applying.next().is_some() {
+            return Err(StoreError::AutoApplyLimit);
+        }
+        let since = Timestamp::from_unix_micros(change.at.unix_micros() - 86_400_000_000)
+            .unwrap_or(Timestamp::MIN);
+        Ok(Some((since, remaining)))
+    }
 }
 
 /// Review state, per tenant. Each call is atomic.
@@ -113,6 +141,16 @@ struct Tenant {
     items: BTreeMap<Uuid7, Item>,
     history: Vec<AuditEntry>,
     changes: BTreeMap<Uuid7, ChangeRecord>,
+}
+
+impl Tenant {
+    fn auto_applied_since(&self, since: Timestamp) -> usize {
+        self.changes
+            .values()
+            .filter(|c| c.actor == AUTO_ACTOR && c.at >= since)
+            .map(|c| c.items.len())
+            .sum()
+    }
 }
 
 /// Review state in memory.
@@ -212,13 +250,7 @@ impl ReviewStore for MemoryReview {
             Ok(self
                 .lock()
                 .get(&tenant)
-                .map(|t| {
-                    t.changes
-                        .values()
-                        .filter(|c| c.actor == AUTO_ACTOR && c.at >= since)
-                        .map(|c| c.items.len())
-                        .sum()
-                })
+                .map(|t| t.auto_applied_since(since))
                 .unwrap_or(0))
         })
     }
@@ -227,7 +259,17 @@ impl ReviewStore for MemoryReview {
         Box::pin(async move {
             let mut all = self.lock();
             let t = all.entry(tenant).or_default();
+            if let Some((since, available)) = step.auto_budget()?
+                && t.auto_applied_since(since) > available
+            {
+                return Err(StoreError::AutoApplyLimit);
+            }
+            // Concurrent intake of one stable key must have one winner, as in Postgres.
+            let mut keys: BTreeSet<_> = t.items.values().map(|i| i.key.as_str()).collect();
             for i in &step.items {
+                if i.revision == 0 && !keys.insert(&i.key) {
+                    return Err(StoreError::Stale(i.id));
+                }
                 let stored = t.items.get(&i.id).map_or(0, |s| s.revision);
                 if stored != i.revision {
                     return Err(StoreError::Stale(i.id));
@@ -327,6 +369,22 @@ fn item_of(
     Ok(i)
 }
 
+async fn pg_auto_applied_since(
+    conn: &mut sqlx::PgConnection,
+    since: Timestamp,
+) -> Result<usize, StoreError> {
+    let n: Option<i64> = sqlx::query_scalar(
+        "SELECT sum(jsonb_array_length(record->'items'))::bigint
+                 FROM palisade.recommendation_change
+                 WHERE auto AND (record->>'at')::timestamptz
+                       >= 'epoch'::timestamptz + $1 * interval '1 microsecond'",
+    )
+    .bind(since.unix_micros())
+    .fetch_one(conn)
+    .await?;
+    usize::try_from(n.unwrap_or(0)).map_err(|e| StoreError::Database(e.to_string()))
+}
+
 impl ReviewStore for PgReview {
     fn items<'a>(
         &'a self,
@@ -408,17 +466,9 @@ impl ReviewStore for PgReview {
     ) -> BoxFuture<'_, Result<usize, StoreError>> {
         Box::pin(async move {
             let mut tx = self.db.tenant_tx(&scope(tenant)).await?;
-            let n: Option<i64> = sqlx::query_scalar(
-                "SELECT sum(jsonb_array_length(record->'items'))::bigint
-                 FROM palisade.recommendation_change
-                 WHERE auto AND (record->>'at')::timestamptz
-                       >= 'epoch'::timestamptz + $1 * interval '1 microsecond'",
-            )
-            .bind(since.unix_micros())
-            .fetch_one(tx.conn())
-            .await?;
+            let n = pg_auto_applied_since(tx.conn(), since).await?;
             tx.commit().await?;
-            Ok(n.and_then(|n| usize::try_from(n).ok()).unwrap_or(0))
+            Ok(n)
         })
     }
 
@@ -426,6 +476,16 @@ impl ReviewStore for PgReview {
         Box::pin(async move {
             let t = uuid(tenant.0);
             let mut tx = self.db.tenant_tx(&scope(tenant)).await?;
+            if let Some((since, available)) = step.auto_budget()? {
+                // Serialize the count and insert even when runs select disjoint items.
+                sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1::uuid::text, 75))")
+                    .bind(t)
+                    .execute(tx.conn())
+                    .await?;
+                if pg_auto_applied_since(tx.conn(), since).await? > available {
+                    return Err(StoreError::AutoApplyLimit);
+                }
+            }
             for c in &step.changes {
                 let mut record = c.clone();
                 let reverted = record.reverted_by.take();

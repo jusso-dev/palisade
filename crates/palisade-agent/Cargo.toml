@@ -89,6 +89,7 @@ windows-sys = { workspace = true, features = [
     "Win32_Networking_WinSock",
     "Win32_Networking_WinHttp",
     "Win32_System_Memory",
+    "Win32_System_Pipes",
     "Win32_Security",
     # Reading and repairing the security of the agent's folders, settings
     # key and services, by name (#220).

@@ -501,6 +501,8 @@ impl DevServer {
         };
         crate::recommend::routes::DevRecommendations {
             tenant,
+            devices: Arc::clone(&self.store),
+            inventory: Arc::clone(&self.inventory),
             repo: Arc::clone(&self.repo),
             catalogues: Arc::clone(&self.catalogues),
             store: Arc::clone(&self.review)

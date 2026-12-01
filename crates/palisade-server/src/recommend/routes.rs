@@ -33,7 +33,9 @@ use super::review::store::{ReviewStore, Step, StoreError};
 use super::review::{self, Action, Checked, DismissScope, Status};
 use super::{Config, Preference, recommend};
 use crate::apps::{Evidence, MemoryApplications};
-use crate::enrol::{FileRepository as _, MemoryEvents, MemoryRepository};
+use crate::enrol::{
+    FileRepository as _, MemoryDeviceInventory, MemoryEvents, MemoryRepository, MemoryStore,
+};
 use crate::problem::Problem;
 
 /// Shared state for [`DevRecommendations::routes`].
@@ -50,6 +52,10 @@ pub struct DevRecommendations {
     pub repo: Arc<MemoryRepository>,
     /// Accepted tenant catalogue and local overrides.
     pub catalogues: Arc<crate::catalogue::store::Store>,
+    /// Enrolled devices contributing inventory to the shared application groups.
+    pub devices: Arc<MemoryStore>,
+    /// Latest completed per-device snapshots.
+    pub inventory: Arc<MemoryDeviceInventory>,
     /// Agent event stream.
     pub events: Arc<MemoryEvents>,
     /// Server clock.
@@ -81,15 +87,22 @@ impl DevRecommendations {
     fn evidence(&self) -> Evidence {
         let mut ev = Evidence::default();
         for e in self.events.events() {
-            if e.tenant_id == self.tenant {
+            if e.tenant_id == self.tenant
+                && e.mode != Some(palisade_proto::events::EventMode::Simulate)
+            {
                 ev.add_event(&e);
+                ev.add_learning_sighting(&e);
             }
         }
-        for sha in ev.files.keys().copied().collect::<Vec<_>>() {
-            if let Some(identity) = self.repo.identity(self.tenant, &sha) {
-                ev.add_identity(sha, &identity.content);
-            }
-        }
+        // Regrouping replaces heuristic groups. Include inventory-only applications
+        // so an event-only run cannot delete the IDs used by their dismissals.
+        let devices = self
+            .devices
+            .devices()
+            .into_iter()
+            .filter(|d| d.tenant == self.tenant && !d.revoked)
+            .map(|d| d.device);
+        ev.add_inventory(self.tenant, devices, &self.inventory, &*self.repo);
         ev
     }
 }
@@ -242,6 +255,7 @@ async fn run_recommendations(
             .collect();
         let intake = review::intake(&existing, &checked, run_id, now, &mut next);
         let step = Step {
+            max_per_day: None,
             changes: Vec::new(),
             items: intake.items.clone(),
             entries: intake.entries.clone(),
@@ -395,6 +409,7 @@ async fn act_on_recommendation(
         Err(e) => return problem(StatusCode::CONFLICT, e.to_string()),
     };
     let step = Step {
+        max_per_day: None,
         changes: Vec::new(),
         items: vec![item.clone()],
         entries: vec![entry.clone()],
@@ -465,6 +480,7 @@ fn parse_status_filter(query: Option<&str>) -> Result<Vec<Status>, String> {
 
 fn store_err(err: StoreError) -> Response {
     match err {
+        StoreError::AutoApplyLimit => problem(StatusCode::CONFLICT, err.to_string()),
         StoreError::Stale(id) => problem(StatusCode::CONFLICT, format!("stale item {id}")),
         StoreError::Database(msg) => {
             tracing::error!(error = %msg, "recommendation review store failed");
@@ -520,6 +536,8 @@ mod tests {
             applications: Arc::new(MemoryApplications::default()),
             repo: Arc::new(MemoryRepository::default()),
             catalogues: Arc::default(),
+            devices: Arc::default(),
+            inventory: Arc::default(),
             events,
             clock: Arc::new(FixedClock(ts())),
         }
@@ -651,6 +669,8 @@ mod tests {
             applications: Arc::new(MemoryApplications::default()),
             repo: Arc::new(MemoryRepository::default()),
             catalogues: Arc::default(),
+            devices: Arc::default(),
+            inventory: Arc::default(),
             events,
             clock: Arc::new(FixedClock(ts())),
         }

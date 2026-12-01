@@ -492,7 +492,7 @@ are set and again when they are read.
 | G013 | Under 2 devices or 2 days of evidence, unless captured | hold | warn |
 | G014 | Files in build output folders | warn | warn |
 | G015 | Replayed events show the change allowing more than its own files, or blocking anything | block | block |
-| G016 | No recorded events could be replayed | hold | hold |
+| G016 | Replay missing, empty or incomplete | hold | hold |
 | G017 | Catalogue: priority-review category, end of life, below the supported version, or combined rating 8 or more | hold | hold |
 | G018 | Catalogue: a known malicious tool | block | block |
 | G019 | Evidence comes only from imported or offline sources (no agent evidence) | hold | hold |
