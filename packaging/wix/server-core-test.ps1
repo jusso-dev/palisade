@@ -13,7 +13,7 @@ foreach ($test in $tests) {
 }
 $current = Join-Path $PSScriptRoot 'current'
 $next = Join-Path $PSScriptRoot 'next'
-powershell.exe -NoProfile -NonInteractive -File "$PSScriptRoot\smoke-test.ps1" -Current $current -Next $next -Arch x64 -RequireServerCore2022
+powershell.exe -NoProfile -NonInteractive -File "$PSScriptRoot\smoke-test.ps1" -Current $current -Next $next -Arch x64 -RequireServerCore2022 -ContainerLayer
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 & "$PSScriptRoot\xtask.exe" vm hosted --disposable --server-exe "$PSScriptRoot\palisade-server.exe" --current $current --next $next --out C:\palisade-vm-results
 exit $LASTEXITCODE
