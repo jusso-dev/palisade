@@ -21,7 +21,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -31,7 +31,7 @@ use palisade_core::path::VolumeMap;
 use palisade_core::platform::{Clock, ProcessKey};
 use palisade_fileid::authenticode::{RevocationSet, TrustConfig, ValidityPolicy};
 use palisade_fileid::fsctx::AdminSids;
-use palisade_fileid::hash::{AlgorithmSet, HashOptions};
+use palisade_fileid::hash::{AlgorithmSet, FileKey, HashOptions};
 use palisade_fileid::identity::{
     FileIdentity, IdentityContext, MASQUERADE_THRESHOLD, MAX_IN_MEMORY, ProtectedList, Tier, Tiers,
     identify,
@@ -48,7 +48,7 @@ use palisade_proto::events::{
     Sha256Hex, TerminalSessionKind, Timestamp, User,
 };
 
-use super::output::{ImageKind, ImageLoad, TelemetryEvent, TelemetrySink, start_fields};
+use super::output::{ImageKind, ImageLoad, TelemetryEvent, TelemetrySink, start_with_ancestry};
 use crate::facts::{admin_sids_from_policy, from_identity};
 use crate::learning::{LearningRecorder, Observation, Observed, PolicyView};
 use crate::mode::{ModeController, TrustedTime};
@@ -75,6 +75,27 @@ pub trait FileIdentifier: Send + Sync + fmt::Debug {
     /// Computes `tiers` for `path`, passing `admin_sids` into path-ACL checks.
     /// Returns `None` if the file cannot be opened or identified (fail closed).
     fn identify(&self, path: &str, tiers: Tiers, admin_sids: &AdminSids) -> Option<FileIdentity>;
+
+    /// A strong file version for caching, when this provider can identify that
+    /// exact version. Providers without change detection always re-read the file.
+    fn file_version(&self, _path: &str) -> Option<FileKey> {
+        None
+    }
+
+    /// Reads this version of the file. A provider that supplies file versions
+    /// must verify the expected version on the same object it reads.
+    fn identify_version(
+        &self,
+        path: &str,
+        tiers: Tiers,
+        admin_sids: &AdminSids,
+        version: Option<&FileKey>,
+    ) -> Option<FileIdentity> {
+        if version.is_some() {
+            return None;
+        }
+        self.identify(path, tiers, admin_sids)
+    }
 }
 
 /// Production [`FileIdentifier`] calling [`palisade_fileid::identity::identify`].
@@ -134,14 +155,44 @@ impl FileIdentifier for FsFileIdentifier {
         let ctx = self.context(now_secs, admin_sids);
         identify(Path::new(path), tiers, &ctx).ok()
     }
+
+    #[cfg(windows)]
+    fn file_version(&self, path: &str) -> Option<FileKey> {
+        use palisade_fileid::{hash::FileStamp, win::file::WinStamps};
+        let file = WinStamps.open(path).ok()?;
+        WinStamps.stamp(&file).ok().filter(|stamp| !stamp.is_weak())
+    }
+
+    #[cfg(windows)]
+    fn identify_version(
+        &self,
+        path: &str,
+        tiers: Tiers,
+        admin_sids: &AdminSids,
+        version: Option<&FileKey>,
+    ) -> Option<FileIdentity> {
+        use palisade_fileid::{hash::FileStamp, identity::identify_open, win::file::WinStamps};
+        let Some(expected) = version else {
+            return self.identify(path, tiers, admin_sids);
+        };
+        let mut file = WinStamps.open(path).ok()?;
+        if &WinStamps.stamp(&file).ok()? != expected {
+            return None;
+        }
+        let ctx = self.context(self.clock.now_utc().0.div_euclid(1_000_000), admin_sids);
+        let id = identify_open(Path::new(path), &mut file, tiers, &ctx).ok()?;
+        (&WinStamps.stamp(&file).ok()? == expected).then_some(id)
+    }
 }
 
-/// Cache key combining normalised lowercase path with optional PE header
-/// fingerprint (`checksum`, `time_date_stamp`) from ETW `ImageLoad` records.
+/// Identifies the observed path and optional PE header hint. The live evaluator
+/// also binds entries to a strong file stamp, policy revision and verification time.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct IdentityCacheKey {
-    path_lower: String,
+    path: String,
     pe_hint: Option<(u32, u32)>,
+    /// Active policy revision and verification second guard policy-dependent facts and expiry.
+    version: Option<(FileKey, u64, i64)>,
 }
 
 impl IdentityCacheKey {
@@ -150,8 +201,9 @@ impl IdentityCacheKey {
     #[must_use]
     pub fn new(path: &str, pe_hint: Option<(u32, u32)>) -> Self {
         Self {
-            path_lower: path.to_ascii_lowercase(),
+            path: path.to_owned(),
             pe_hint,
+            version: None,
         }
     }
 }
@@ -636,23 +688,34 @@ impl ExecutionEvaluator {
                 at,
             )
         {
-            ev.process = Some(start_fields(process, ancestry.first().copied()));
+            ev.process = Some(start_with_ancestry(process, ancestry));
             ev.user = user.clone();
             out.events.push(ev);
         }
 
-        if identity
+        if let Some(id) = identity
             .as_ref()
-            .is_some_and(|id| id.masquerade.score >= MASQUERADE_THRESHOLD)
+            .filter(|id| id.masquerade.score >= MASQUERADE_THRESHOLD)
         {
-            let msg = format!("Masquerade signal detected on executed image `{path}`.");
+            let kinds: BTreeSet<_> = id.masquerade.reasons.iter().map(|r| r.kind()).collect();
+            let reasons = kinds.into_iter().collect::<Vec<_>>().join(", ");
+            let message = format!(
+                "Image identity score {}/100. Findings: {reasons}.",
+                id.masquerade.score
+            );
             if let Some(mut ev) = new_event(
                 EventType::AgentTamper,
                 EventOutcome::Info,
                 "masquerade",
-                &msg,
+                &message,
                 at,
             ) {
+                ev.process = Some(start_with_ancestry(process, ancestry));
+                ev.file = Some(File {
+                    path_normalised: LongText::new(path).ok(),
+                    object_type: Some(ObjectType::Executable),
+                    ..File::default()
+                });
                 self.counters
                     .image_mismatches
                     .fetch_add(1, Ordering::Relaxed);
@@ -825,121 +888,100 @@ impl ExecutionEvaluator {
             return (None, empty, decision);
         };
 
-        let cache_key = IdentityCacheKey::new(path, pe_hint);
-        let (mut have_tiers, mut identity) = {
-            let mut cache = self.cache.lock().unwrap_or_else(PoisonError::into_inner);
-            match cache.get(&cache_key) {
-                Some((tiers, id)) => (tiers, Some(id)),
-                None => (Tiers::EMPTY, None),
-            }
+        let version = self
+            .identifier
+            .file_version(path)
+            .filter(|key| !key.is_weak());
+        let cache_key = version.as_ref().map(|stamp| IdentityCacheKey {
+            path: path.to_owned(),
+            pe_hint,
+            version: Some((
+                stamp.clone(),
+                active.policy_version(),
+                self.clock.now_utc().0.div_euclid(1_000_000),
+            )),
+        });
+        let cached = cache_key.as_ref().and_then(|key| {
+            self.cache
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get(key)
+        });
+        let mut dirty = cached.is_none();
+        let (mut have_tiers, mut identity) = match cached {
+            Some((tiers, id)) => (tiers, Some(id)),
+            None => (
+                Tiers::only(Tier::Stat),
+                self.identifier.identify_version(
+                    path,
+                    Tiers::only(Tier::Stat),
+                    &admin_sids,
+                    version.as_ref(),
+                ),
+            ),
         };
-
-        // Initial T0 stat pass on cache miss so path facts are populated.
-        if identity.is_none() {
-            let initial = Tiers::only(Tier::Stat);
-            if let Some(id) = self.identifier.identify(path, initial, &admin_sids) {
-                have_tiers = initial;
-                identity = Some(id.clone());
-                self.cache
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .insert(cache_key.clone(), have_tiers, id);
-            }
-        }
-
         let adapter = EngineClockAdapter {
             clock: self.clock.as_ref(),
             trusted,
         };
         let trace_id = self.next_trace_id();
-        let merge_ctx_trust = TrustConfig::default();
-        let merge_ctx_rev = RevocationSet::default();
-        let merge_ctx_val = ValidityPolicy::default();
-        let merge_ctx_prot = ProtectedList::default();
-
         let mut bridged = identity
             .as_ref()
             .map(|id| from_identity(id, &self.volumes))
             .unwrap_or_default();
 
-        for _ in 0..MAX_EVAL_ROUNDS {
-            let req = bridged.request(object_type, &self.variables, context, state, trace_id);
-            let verdict = active.evaluate(&req, &adapter);
-            match verdict.outcome {
-                EngineOutcome::Decided(decided) => {
-                    return (identity, bridged, decided.map(|d| (*d).clone()));
-                }
-                EngineOutcome::TimedOut { decision, .. } => {
-                    return (identity, bridged, Some(decision));
-                }
-                EngineOutcome::NeedFacts(need) => {
-                    let want = tiers_for_fact_set(need.0);
-                    let to_fetch = missing_tiers(have_tiers, want);
-                    if to_fetch == Tiers::EMPTY {
-                        // Already computed those tiers; mark them computed so
-                        // absent fields read as unknown (fail closed).
-                        bridged.computed |= need.0;
-                        continue;
+        let decision = 'evaluate: {
+            for _ in 0..MAX_EVAL_ROUNDS {
+                let req = bridged.request(object_type, &self.variables, context, state, trace_id);
+                let verdict = active.evaluate(&req, &adapter);
+                match verdict.outcome {
+                    EngineOutcome::Decided(decided) => {
+                        break 'evaluate decided.map(|d| (*d).clone());
                     }
-                    let next_tiers = have_tiers.union(to_fetch);
-                    let fetched = self.identifier.identify(path, next_tiers, &admin_sids);
-                    have_tiers = next_tiers;
-                    match (identity.as_mut(), fetched) {
-                        (Some(existing), Some(newer)) => {
-                            let now_secs = self.clock.now_utc().0.div_euclid(1_000_000);
-                            let merge_ctx = IdentityContext {
-                                code_trust: &merge_ctx_trust,
-                                tsa_trust: &merge_ctx_trust,
-                                catalogs: None,
-                                revocation: &merge_ctx_rev,
-                                validity: &merge_ctx_val,
-                                now: now_secs,
-                                clock_floor: None,
-                                protected: &merge_ctx_prot,
-                                known_folders: None,
-                                flat_algorithms: AlgorithmSet::default(),
-                                hash_options: HashOptions::default(),
-                                max_in_memory: MAX_IN_MEMORY,
-                                content_rules: None,
-                                admin_sids: Some(&admin_sids),
-                            };
-                            if !existing.merge(newer.clone(), &merge_ctx) {
-                                // File changed between tiers: adopt the newer
-                                // record rather than blending two versions.
-                                *existing = newer;
-                            }
-                            let updated = existing.clone();
-                            self.cache
-                                .lock()
-                                .unwrap_or_else(PoisonError::into_inner)
-                                .insert(cache_key.clone(), have_tiers, updated);
-                            bridged = from_identity(existing, &self.volumes);
+                    EngineOutcome::TimedOut { decision, .. } => {
+                        break 'evaluate Some(decision);
+                    }
+                    EngineOutcome::NeedFacts(need) => {
+                        let want = tiers_for_fact_set(need.0);
+                        let to_fetch = missing_tiers(have_tiers, want);
+                        if to_fetch == Tiers::EMPTY {
+                            // Already computed those tiers; mark them computed so
+                            // absent fields read as unknown (fail closed).
                             bridged.computed |= need.0;
+                            continue;
                         }
-                        (None, Some(newer)) => {
-                            self.cache
-                                .lock()
-                                .unwrap_or_else(PoisonError::into_inner)
-                                .insert(cache_key.clone(), have_tiers, newer.clone());
-                            bridged = from_identity(&newer, &self.volumes);
-                            bridged.computed |= need.0;
-                            identity = Some(newer);
-                        }
-                        (_, None) => {
-                            // Unreadable / gone: mark requested classes as
-                            // attempted so missing facts fail closed as unknown.
-                            bridged.computed |= need.0;
-                        }
+                        let next_tiers = have_tiers.union(to_fetch);
+                        // Every escalation requests the cumulative set of tiers from the
+                        // same file version. Drop prior facts if that object disappears.
+                        identity = self.identifier.identify_version(
+                            path,
+                            next_tiers,
+                            &admin_sids,
+                            version.as_ref(),
+                        );
+                        have_tiers = next_tiers;
+                        bridged = identity
+                            .as_ref()
+                            .map(|id| from_identity(id, &self.volumes))
+                            .unwrap_or_default();
+                        bridged.computed |= need.0;
+                        dirty = true;
                     }
                 }
             }
-        }
 
-        // Bounded-loop fallback: mark all remaining facts computed and decide
-        // once so we never spin and always fail closed.
-        bridged.computed = FactSet::ALL;
-        let req = bridged.request(object_type, &self.variables, context, state, trace_id);
-        let decision = extract_decision(active.evaluate(&req, &adapter).outcome);
+            // Bounded-loop fallback: mark all remaining facts computed and decide
+            // once so we never spin and always fail closed.
+            bridged.computed = FactSet::ALL;
+            let req = bridged.request(object_type, &self.variables, context, state, trace_id);
+            extract_decision(active.evaluate(&req, &adapter).outcome)
+        };
+        if dirty && let (Some(key), Some(id)) = (cache_key, &identity) {
+            self.cache
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(key, have_tiers, id.clone());
+        }
         (identity, bridged, decision)
     }
 
@@ -951,9 +993,13 @@ impl ExecutionEvaluator {
     }
 
     fn trusted_now_secs(&self) -> Option<i64> {
-        self.trusted_time
-            .as_ref()
-            .and_then(|t| t.now_secs(self.clock.monotonic()))
+        match &self.mode {
+            Some(mode) => mode.trusted_now(),
+            None => self
+                .trusted_time
+                .as_ref()
+                .and_then(|t| t.now_secs(self.clock.monotonic())),
+        }
     }
 
     fn next_trace_id(&self) -> TraceId {
@@ -994,29 +1040,33 @@ fn build_decision_event(
     fallback_path: Option<&str>,
     at: Timestamp,
 ) -> Option<Event> {
-    if decision.outcome() == PolicyOutcome::Ignored {
-        return None;
-    }
-    let (outcome, action, summary) = match decision.outcome() {
-        PolicyOutcome::Allowed | PolicyOutcome::AllowedOverride => (
+    // A process-start or image-load record is observed after it occurred.
+    // Keep the engine's decision for its callers, and describe only the
+    // effect this observation actually established in the event stream.
+    let (outcome, action, summary) = match (decision.outcome(), decision.would_have_been()) {
+        (PolicyOutcome::Allowed | PolicyOutcome::AllowedOverride, _) => (
             EventOutcome::Allowed,
             "allow",
-            "Execution allowed by policy.",
+            "Observed image permitted by policy.",
         ),
-        PolicyOutcome::Blocked | PolicyOutcome::PendingUser => (
-            EventOutcome::Blocked,
-            "block",
-            "Execution blocked by policy.",
+        (PolicyOutcome::PendingUser, _)
+        | (PolicyOutcome::AllowedAudit, PolicyOutcome::PendingUser) => (
+            EventOutcome::Audited,
+            "would_prompt",
+            "Image observed. Policy would require user approval.",
         ),
-        PolicyOutcome::AllowedAudit => (
+        (PolicyOutcome::Blocked | PolicyOutcome::AllowedAudit, _) => (
             EventOutcome::Audited,
             "would_block",
-            "Execution allowed in non-enforcing mode; enforce mode would block.",
+            "Image observed. Policy would block it.",
         ),
-        PolicyOutcome::Ignored => return None,
+        (PolicyOutcome::Ignored, _) => return None,
     };
     let mut ev = new_event(event_type, outcome, action, summary, at)?;
-    ev.mode = EventMode::from_policy_mode(decision.mode());
+    ev.mode = match EventMode::from_policy_mode(decision.mode()) {
+        Some(EventMode::Enforce) => Some(EventMode::Audit),
+        mode => mode,
+    };
 
     let mut policy_ref = PolicyRef {
         version: (active.policy_version() > 0).then_some(active.policy_version()),
@@ -1082,8 +1132,28 @@ impl TelemetrySink for EvaluatingSink {
     fn offer(&self, event: TelemetryEvent) -> bool {
         let output = self.evaluator.evaluate_event(&event);
         let mut all_ok = true;
-        if matches!(event, TelemetryEvent::ProcessStart { .. }) {
-            all_ok &= <Intake as TelemetrySink>::offer(&self.intake, event);
+        if let TelemetryEvent::ProcessStart { process, ancestry } = &event {
+            if let Some(mut created) = Intake::process_created(process, ancestry) {
+                let mut description = created.description.as_str().to_owned();
+                for observation in &output.events {
+                    if observation.event_type == EventType::ExecDecision {
+                        created.policy.clone_from(&observation.policy);
+                        created.file.clone_from(&observation.file);
+                        created.mode = observation.mode;
+                        description.push(' ');
+                        description.push_str(observation.description.as_str());
+                    } else if observation.action.as_str() == "masquerade" {
+                        description.push(' ');
+                        description.push_str(observation.description.as_str());
+                    }
+                }
+                if let Ok(summary) = palisade_proto::events::Description::new(description) {
+                    created.description = summary;
+                }
+                all_ok &= self.intake.offer(created);
+            } else {
+                all_ok = false;
+            }
         }
         for ev in output.events {
             if self.intake.offer(ev) {

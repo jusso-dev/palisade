@@ -40,7 +40,7 @@ use std::fmt;
 pub struct FileTime(pub u64);
 
 /// The identity and change markers of one version of one file.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[non_exhaustive]
 pub enum FileKey {
     /// From a volume with a change journal.

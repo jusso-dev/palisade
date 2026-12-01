@@ -301,16 +301,17 @@ impl Subsystem for ConfigSubsystem {
 /// The service and console select the platform inventory in [`agent_supervisor_with`].
 pub fn builtin_subsystems(loaded: &LoadedConfig) -> Vec<Arc<dyn Subsystem>> {
     let inventory = InventorySubsystem::new(Default::default(), Arc::new(NoVolumes));
-    with_events(loaded, None, inventory).0
+    with_events(loaded, None, inventory, false)
 }
 
-/// Wires the supplied inventory into the host and returns the event pipeline's
-/// intake for OS subsystems. The pipeline spools to `spool_dir` when set.
+/// The service and console use the platform inventory and attach the OS monitor
+/// to the same policy cache, mode controller and event pipeline as check-in.
 fn with_events(
     loaded: &LoadedConfig,
     spool_dir: Option<std::path::PathBuf>,
     inventory: InventorySubsystem,
-) -> (Vec<Arc<dyn Subsystem>>, crate::pipeline::intake::Intake) {
+    monitor_os: bool,
+) -> Vec<Arc<dyn Subsystem>> {
     let config = Arc::new(ConfigSubsystem::new(loaded.clone()));
     let clock = Arc::new(ClockMonitor::new(SystemClock));
     // Live uploader bridge (#62, #63): stays offline (spooling locally) until
@@ -396,6 +397,13 @@ fn with_events(
         mode,
         health,
     ];
+    if monitor_os {
+        subsystems.extend(crate::telemetry::evaluating_subsystems(
+            intake,
+            Arc::clone(&cache),
+            Arc::clone(&mode_controller),
+        ));
+    }
     // Server communication (#223, #62), when an install-time server URL is
     // set. A bad value stops nothing else: it is logged and comms stays off.
     match comms {
@@ -423,7 +431,7 @@ fn with_events(
             tracing::error!(error = %e, "server communication is misconfigured; it stays off")
         }
     }
-    (subsystems, intake)
+    subsystems
 }
 
 /// Starts `supervisor`, runs until `stop` resolves, then shuts down within the
@@ -549,9 +557,7 @@ pub fn agent_supervisor_with(
         tracing::error!(error = %e, "no spool directory; events are kept in memory");
         None
     });
-    let (mut subsystems, intake) =
-        with_events(loaded, spool_dir, InventorySubsystem::for_platform());
-    subsystems.extend(crate::telemetry::os_subsystems(intake));
+    let mut subsystems = with_events(loaded, spool_dir, InventorySubsystem::for_platform(), true);
     subsystems.extend(extra);
     supervisor_with(subsystems, loaded, boot::current())
 }

@@ -94,6 +94,7 @@ mod tier;
 
 pub use compose::{
     ContentRules, IdentifyError, IdentityContext, MAX_IN_MEMORY, identify, identify_bytes,
+    identify_open,
 };
 pub use protected::{
     DEFAULT_LIST_VERSION, ExpectedDir, ExpectedSigner, ProtectedBinary, ProtectedList,

@@ -552,6 +552,10 @@ mod tests {
             || command == "./.github/scripts/test-arm-emulation.ps1"
             // The VM harness installs a service too (#26); CI runners only.
             || command.starts_with("cargo xtask vm hosted ")
+            // Exercises a machine-wide kernel trace and real process storm on the hosted VM.
+            || command == "cargo test -p palisade-agent --locked --lib telemetry::windows::tests::native_spawn_storm -- --exact --ignored --nocapture"
+            // Measures real file identity on the hosted runner's journalled NTFS volume.
+            || command == "cargo test -p palisade-agent --locked --test eval latency::native_identity_latency -- --exact --ignored --nocapture"
             // Inputs and per-file output for the hosted corpus check (#331).
             || command.starts_with("./.github/scripts/install-osquery.ps1 ")
             || command.starts_with("./.github/scripts/corpus-store-package.ps1 ")

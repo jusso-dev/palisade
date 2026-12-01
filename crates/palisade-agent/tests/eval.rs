@@ -11,11 +11,14 @@
 #[path = "../../palisade-fileid/tests/common/mod.rs"]
 mod common;
 
+#[path = "eval/latency.rs"]
+mod latency;
+
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use arc_swap::ArcSwap;
@@ -47,7 +50,9 @@ use palisade_policy::model::{
     SignerOptions, TbsPosition,
 };
 use palisade_policy::test_util::{PolicyBuilder, RuleBuilder, RuleSetBuilder, criterion};
-use palisade_proto::events::{EventType, HostId, Outcome as EventOutcome, TenantId, Timestamp};
+use palisade_proto::events::{
+    EventMode, EventType, HostId, Outcome as EventOutcome, TenantId, Timestamp,
+};
 use palisade_proto::pki::{
     KeyPurpose, KeyStatus, SignatureAlgorithm, Signer as _, SoftwareSigner, TrustSet, TrustedKey,
     Validity,
@@ -154,6 +159,7 @@ fn empty_catalogs() -> CatalogStore {
 struct SyntheticFileIdentifier {
     files: BTreeMap<String, (Vec<u8>, Option<Vec<u8>>)>,
     calls: AtomicUsize,
+    journal_usn: AtomicI64,
 }
 
 impl SyntheticFileIdentifier {
@@ -161,6 +167,7 @@ impl SyntheticFileIdentifier {
         Self {
             files: BTreeMap::new(),
             calls: AtomicUsize::new(0),
+            journal_usn: AtomicI64::new(1),
         }
     }
 
@@ -175,6 +182,30 @@ impl SyntheticFileIdentifier {
 }
 
 impl FileIdentifier for SyntheticFileIdentifier {
+    fn file_version(&self, path: &str) -> Option<palisade_fileid::hash::FileKey> {
+        let (bytes, _) = self.files.get(&path.to_ascii_lowercase())?;
+        Some(palisade_fileid::hash::FileKey::Strong {
+            volume_serial: 1,
+            file_id: [1; 16],
+            usn_journal_id: 1,
+            usn: self.journal_usn.load(Ordering::Relaxed),
+            last_write: palisade_fileid::hash::FileTime(0),
+            size: bytes.len() as u64,
+        })
+    }
+
+    fn identify_version(
+        &self,
+        path: &str,
+        tiers: Tiers,
+        admin_sids: &AdminSids,
+        version: Option<&palisade_fileid::hash::FileKey>,
+    ) -> Option<FileIdentity> {
+        if self.file_version(path).as_ref() != version {
+            return None;
+        }
+        self.identify(path, tiers, admin_sids)
+    }
     fn identify(&self, path: &str, tiers: Tiers, admin_sids: &AdminSids) -> Option<FileIdentity> {
         self.calls.fetch_add(1, Ordering::Relaxed);
         let (bytes, root) = self.files.get(&path.to_ascii_lowercase())?;
@@ -351,7 +382,7 @@ fn live_execution_path_evaluates_signer_spki_end_to_end_and_caches_tiers() {
     let cache = activate_policy(dir.path(), doc, 5);
 
     let allowed_path = r"C:\Program Files\Acme\tool.exe";
-    let other_path = r"C:\Program Files\Acme\other.exe";
+    let other_path = r"C:\Temp\fixture.pdf.exe";
     let mut ident = SyntheticFileIdentifier::new();
     ident.add(allowed_path, rsa_img, Some(rsa_root));
     ident.add(other_path, p384_img, Some(p384_root));
@@ -386,18 +417,64 @@ fn live_execution_path_evaluates_signer_spki_end_to_end_and_caches_tiers() {
     }));
     assert_eq!(ident.calls(), calls_after_first);
 
-    // Different signer's SPKI is blocked (fail closed).
-    assert!(sink.offer(TelemetryEvent::ProcessStart {
-        process: Box::new(proc_info(102, other_path)),
+    // Replacing the same path invalidates its previous signing and hash facts.
+    ident.journal_usn.fetch_add(1, Ordering::Relaxed);
+    let _ = eval.evaluate_event(&TelemetryEvent::ProcessStart {
+        process: Box::new(proc_info(103, allowed_path)),
         ancestry: Vec::new(),
+    });
+    assert!(ident.calls() > calls_after_first);
+
+    // A different signer is an audited denial. Terminal Services facts
+    // remain available even if the agent could not read the process token.
+    let mut remote = proc_info(102, other_path);
+    remote.token.user_sid = None;
+    remote.session_id = Some(9);
+    let session = palisade_proto::events::TerminalSession {
+        kind: palisade_proto::events::TerminalSessionKind::RemoteDesktop,
+        client_hostname: Some(palisade_proto::events::Name::new("desk-9").unwrap()),
+        client_ip: Some("192.0.2.9".parse().unwrap()),
+        client_build: Some(24000),
+    };
+    remote.session = Some(session.clone());
+    assert!(sink.offer(TelemetryEvent::ProcessStart {
+        process: Box::new(remote),
+        ancestry: vec![proc_info(4, "parent").key, proc_info(3, "grandparent").key],
     }));
 
     let mut decisions = Vec::new();
+    let mut found_created = false;
+    let mut found_signal = false;
     while let Some(ev) = outlet.recv(Duration::from_millis(5)) {
+        if ev.process.as_ref().and_then(|p| p.pid) == Some(102) {
+            let user = ev.user.as_ref().unwrap();
+            assert!(user.sid.is_none());
+            assert_eq!(user.session_id, Some(9));
+            assert_eq!(user.session.as_ref(), Some(&session));
+            let process = ev.process.as_ref().unwrap();
+            assert_eq!(process.parent.as_ref().unwrap().pid, Some(4));
+            assert_eq!(process.grandparent.as_ref().unwrap().pid, Some(3));
+            if ev.event_type == EventType::ProcessCreated {
+                found_created = true;
+                assert!(ev.description.as_str().contains("double_extension"));
+                assert!(ev.description.as_str().contains("would block"));
+                assert_eq!(ev.mode, Some(EventMode::Audit));
+                assert_eq!(ev.policy.as_ref().unwrap().version, Some(5));
+                assert!(
+                    ev.file
+                        .as_ref()
+                        .is_some_and(|file| file.hashes.sha256.is_some())
+                );
+            } else if ev.action.as_str() == "masquerade" {
+                found_signal = true;
+                assert!(ev.description.as_str().contains("double_extension"));
+            }
+        }
         if ev.event_type == EventType::ExecDecision {
             decisions.push(ev);
         }
     }
+    assert!(found_created && found_signal);
     assert_eq!(decisions.len(), 3);
     assert_eq!(
         decisions
@@ -406,13 +483,13 @@ fn live_execution_path_evaluates_signer_spki_end_to_end_and_caches_tiers() {
             .count(),
         2
     );
-    assert_eq!(
-        decisions
-            .iter()
-            .filter(|e| e.outcome == EventOutcome::Blocked)
-            .count(),
-        1
-    );
+    let denied = decisions
+        .iter()
+        .find(|e| e.action.as_str() == "would_block")
+        .unwrap();
+    assert_eq!(denied.outcome, EventOutcome::Audited);
+    assert_eq!(denied.mode, Some(EventMode::Audit));
+    assert!(decisions.iter().all(|e| e.outcome != EventOutcome::Blocked));
     let allowed_ev = decisions
         .iter()
         .find(|e| e.outcome == EventOutcome::Allowed)
