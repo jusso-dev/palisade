@@ -130,6 +130,12 @@ pub trait Throttle {
     fn interrupted(&mut self) -> bool {
         false
     }
+
+    /// Before the next file in a listing page, pay any read budget due.
+    /// The default only checks whether the scan should stop.
+    fn admit_file(&mut self) -> bool {
+        !self.interrupted()
+    }
 }
 
 /// A throttle that admits everything.
@@ -269,7 +275,7 @@ impl Engine {
             };
             let files_before_page = checkpoint.files_seen;
             for item in batch {
-                if throttle.interrupted() {
+                if !throttle.admit_file() {
                     // The volume supplies an opaque cursor per page. Re-list this one
                     // on resume. Already committed identities are reused, and the
                     // durable count must include each listing only once.

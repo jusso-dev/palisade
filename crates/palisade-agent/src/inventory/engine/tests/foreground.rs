@@ -1,11 +1,11 @@
-//! Manual foreground-launch workload for #65. The files, hashing, process launches,
-//! scheduler, scan engine, SQLite inventory and checkpoints are real. Session input
-//! and the volume listing are supplied as fixtures so this also runs off Windows.
+//! Background read pacing and foreground-launch workloads for #65. The files,
+//! hashing, process launches, scheduler, scan engine, SQLite inventory and
+//! checkpoints are real. Session input and volume listings are fixtures.
 
 use super::*;
 use crate::inventory::store::sqlite::{SqliteStore, tests::TestDb};
 use crate::perf::governor::{Governor, Sample};
-use crate::perf::throttle::{BudgetThrottle, Meter, Metered, SharedDecision};
+use crate::perf::throttle::{BudgetThrottle, Meter, Metered, SharedDecision, Sleeper};
 use crate::platform::SystemClock;
 use palisade_core::platform::Clock as _;
 use std::process::{Command, Stdio};
@@ -14,7 +14,7 @@ use std::time::Instant;
 
 struct DiskHashes {
     dir: std::path::PathBuf,
-    started: Option<mpsc::Sender<()>>,
+    reads: mpsc::Sender<usize>,
 }
 
 impl Identifier for DiskHashes {
@@ -22,9 +22,7 @@ impl Identifier for DiskHashes {
         let n = u32::from_le_bytes(key.file_id[..4].try_into().unwrap());
         let bytes = std::fs::read(self.dir.join(format!("fixture-{n}.exe"))).unwrap();
         let hash = palisade_proto::comms::repo::content_sha256(&bytes);
-        if let Some(tx) = self.started.take() {
-            tx.send(()).unwrap();
-        }
+        self.reads.send(bytes.len()).unwrap();
         Identified::Known {
             summary: Box::new(IdentitySummary {
                 size: Some(bytes.len() as u64),
@@ -35,6 +33,92 @@ impl Identifier for DiskHashes {
             user_writable: None,
         }
     }
+}
+
+#[test]
+fn one_inventory_page_paces_hash_reads_between_files() {
+    const FILES: u32 = 16;
+    const BYTES: usize = 250_000;
+    const RATE: u64 = 4_000_000;
+
+    struct ObserveWaits<'a> {
+        reads: mpsc::Receiver<usize>,
+        bursts: &'a mut Vec<usize>,
+    }
+    impl Sleeper for ObserveWaits<'_> {
+        fn sleep(&mut self, d: Duration) {
+            let bytes = self.reads.try_iter().sum();
+            if bytes > 0 {
+                self.bursts.push(bytes);
+            }
+            std::thread::sleep(d);
+        }
+    }
+
+    let temp = TestDb::new("scan-read-bursts");
+    let db = temp.path();
+    let dir = db.parent().unwrap();
+    let mut volume = FakeVolume::with_journal();
+    volume.batch = FILES as usize;
+    let mut expected = BTreeSet::new();
+    for n in 1..=FILES {
+        let body = vec![u8::try_from(n).unwrap(); BYTES];
+        expected.insert(palisade_proto::comms::repo::content_sha256(&body).to_string());
+        std::fs::write(dir.join(format!("fixture-{n}.exe")), body).unwrap();
+        volume = volume.file(n, &format!(r"C:\Build\fixture-{n}.exe"));
+    }
+    let mut store = SqliteStore::open(&db).unwrap();
+    let meter = Arc::new(Meter::default());
+    let (tx, rx) = mpsc::channel();
+    let mut hashes = Metered::new(
+        Box::new(DiskHashes {
+            dir: dir.into(),
+            reads: tx,
+        }),
+        meter.clone(),
+    );
+    let mut bursts = Vec::new();
+    let mut throttle = BudgetThrottle::new(
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(SharedDecision::new(10_000)),
+        meter,
+        &SystemClock,
+        RATE,
+    )
+    .with_sleeper(
+        Box::new(ObserveWaits {
+            reads: rx,
+            bursts: &mut bursts,
+        }),
+        1,
+    );
+    let start = Instant::now();
+    let scan = Engine::new(&InventoryScope::default())
+        .scan(
+            &mut volume,
+            &mut store,
+            &mut hashes,
+            &mut throttle,
+            &|| (SystemClock.now_utc(), SystemClock.monotonic()),
+            Discovery::InitialScan,
+        )
+        .unwrap();
+    drop(throttle);
+    eprintln!(
+        "bytes hashed between waits {bursts:?}, elapsed {:?}",
+        start.elapsed()
+    );
+    assert!(scan.complete);
+    assert_eq!(scan.added, u64::from(FILES));
+    let observed = store
+        .entries_after(None, FILES as usize)
+        .unwrap()
+        .into_iter()
+        .map(|entry| entry.current_identity().unwrap().sha256.clone().unwrap())
+        .collect::<BTreeSet<_>>();
+    assert_eq!(observed, expected);
+    assert_eq!(bursts.iter().sum::<usize>(), FILES as usize * BYTES);
+    assert!(bursts.iter().all(|&n| n <= 1_000_000));
 }
 
 /// Same executable and arguments for every fresh foreground process.
@@ -84,7 +168,7 @@ fn foreground_launches_during_an_initial_scan() {
     let mut identifier = Metered::new(
         Box::new(DiskHashes {
             dir: dir.into(),
-            started: Some(tx),
+            reads: tx,
         }),
         meter.clone(),
     );
