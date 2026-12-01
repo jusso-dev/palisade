@@ -1914,7 +1914,16 @@ async fn check_ins_carry_health_and_a_nudge_checks_in_early() {
     )
     .await
     .unwrap();
-    let mut ctx = context(&identity, store, &config, None, None, now()).unwrap();
+    let mut ctx = context_with_environment(
+        &identity,
+        store,
+        &config,
+        None,
+        None,
+        now(),
+        Box::new(palisade_core::test_util::MockEnvironment::default()),
+    )
+    .unwrap();
 
     // Without a source: healthy, no detail.
     assert!(matches!(ctx.round(now()).await, Round::Ok { .. }));
@@ -1922,7 +1931,10 @@ async fn check_ins_carry_health_and_a_nudge_checks_in_early() {
         native_policies: None,
         state: AgentStatus::Degraded,
         protection: ProtectionStatus::AuditOnly,
-        degraded_reasons: BoundedVec::default(),
+        degraded_reasons: BoundedVec::new(vec![
+            Text::new("native probe: Bearer dummyWireCredential").unwrap(),
+        ])
+        .unwrap(),
         subsystems: BoundedVec::default(),
     };
     let sent = degraded.clone();
@@ -1933,7 +1945,23 @@ async fn check_ins_carry_health_and_a_nudge_checks_in_early() {
         assert_eq!(s.check_ins[0].health, HealthSummary::Healthy);
         assert!(s.check_ins[0].detail.is_none());
         assert_eq!(s.check_ins[1].health, HealthSummary::Degraded);
-        assert_eq!(s.check_ins[1].detail.as_ref(), Some(&degraded));
+        let received = s.check_ins[1].detail.as_ref().unwrap();
+        assert_eq!(received.state, degraded.state);
+        assert_eq!(received.protection, degraded.protection);
+        assert!(
+            received
+                .degraded_reasons
+                .iter()
+                .next()
+                .unwrap()
+                .as_str()
+                .contains("native probe")
+        );
+        assert!(
+            !serde_json::to_string(&s.check_ins[1])
+                .unwrap()
+                .contains("dummyWireCredential")
+        );
     }
 
     // The loop: the first round runs at once; the server's interval is

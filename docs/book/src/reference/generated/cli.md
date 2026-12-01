@@ -141,7 +141,7 @@ Usage: palisade-agent (--console | --service) [--config <path>]
        palisade-agent --stash-enroll-token=<token>
        palisade-agent --seal-image
        palisade-agent --unlock-stop=<token> | --unlock-uninstall=<token>
-       palisade-agent --status | --show-config [--config <path>]
+       palisade-agent --status [--json] | --show-config [--config <path>]
        palisade-agent --explain <file> [--json] [--config <path>]
        palisade-agent --policy-import <bundle> [--config <path>]
        palisade-agent --support-bundle <dir> [--config <path>]
@@ -188,7 +188,7 @@ Options:
   --config <path>    Configuration file. Without it, the agent reads
                      %ProgramData%\Palisade\agent.toml on Windows if it
                      exists, and uses built-in defaults otherwise.
-  --json             Format --explain output as JSON.
+  --json             Format --status or --explain output as JSON.
   --scenario <path>  The scenario for --simulate. Without it, the built-in
                      scenario runs.
   -h, --help         Print this help.
@@ -206,6 +206,7 @@ Commands:
   fileid   Inspect file identities: hashes, signatures, version information and the masquerade assessment
   scan     Scan local files or directories and emit a `palisade.offline-scan.v1` offline inventory document for air-gapped discovery (#73)
   explain  Explain the active policy decision for a file and record its redacted trace
+  agent    Read diagnostics from the installed endpoint agent
   policy   Manage the installed agent's local policy
   inbox    List, inspect and triage applications on the admin listener
   update   Sign and verify the signed update manifest of a release
@@ -214,6 +215,33 @@ Commands:
 Options:
   -h, --help     Print help
   -V, --version  Print version
+```
+
+## `pal agent`
+
+```text
+Read diagnostics from the installed endpoint agent
+
+Usage: pal agent <COMMAND>
+
+Commands:
+  health  Show the latest redacted health snapshot and return its health exit code
+  help    Print this message or the help of the given subcommand(s)
+
+Options:
+  -h, --help  Print help
+```
+
+## `pal agent health`
+
+```text
+Show the latest redacted health snapshot and return its health exit code
+
+Usage: pal agent health [OPTIONS]
+
+Options:
+      --json  Print the exit code and snapshot as JSON
+  -h, --help  Print help
 ```
 
 ## `pal explain`

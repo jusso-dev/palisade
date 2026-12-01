@@ -265,6 +265,26 @@ pub fn context(
     cache: Option<Arc<PolicyCache>>,
     now: Timestamp,
 ) -> Result<CheckInContext, StartError> {
+    context_with_environment(
+        identity,
+        store,
+        config,
+        trust,
+        cache,
+        now,
+        Box::new(crate::platform::StdEnvironment::for_check_in()),
+    )
+}
+
+fn context_with_environment(
+    identity: &Identity,
+    store: IdentityStore,
+    config: &CommsConfig,
+    trust: Option<SharedTrust>,
+    cache: Option<Arc<PolicyCache>>,
+    now: Timestamp,
+    environment: Box<dyn palisade_core::platform::Environment + Send + Sync>,
+) -> Result<CheckInContext, StartError> {
     let (anchor, set) = anchor_of(identity, now)?;
     let endpoint = Endpoint::parse(&identity.checkin_url).map_err(StartError::BadIdentity)?;
     let trust = match trust {
@@ -283,11 +303,6 @@ pub fn context(
         tracing::warn!(error=%e,"cannot read clone provenance");
         None
     });
-    use palisade_core::platform::Environment as _;
-    let os_build = crate::platform::StdEnvironment::default()
-        .os_version()
-        .ok()
-        .and_then(|os| Text::new(os.to_string()).ok());
     let client = Client::new(endpoint, tls, config.proxy.clone())
         .with_bypass(config.no_proxy.clone())
         .with_image_origin(origin)
@@ -305,7 +320,7 @@ pub fn context(
                 tracing::warn!(error = %e, "the new trust set could not be stored");
             }
         }),
-        os_build,
+        environment,
         clock_skew: false,
         certificate_generation: 0,
         started: std::time::Instant::now(),

@@ -13,7 +13,7 @@ Usage: palisade-agent (--console | --service) [--config <path>]
        palisade-agent --stash-enroll-token=<token>
        palisade-agent --seal-image
        palisade-agent --unlock-stop=<token> | --unlock-uninstall=<token>
-       palisade-agent --status | --show-config [--config <path>]
+       palisade-agent --status [--json] | --show-config [--config <path>]
        palisade-agent --explain <file> [--json] [--config <path>]
        palisade-agent --policy-import <bundle> [--config <path>]
        palisade-agent --support-bundle <dir> [--config <path>]
@@ -60,7 +60,7 @@ Options:
   --config <path>    Configuration file. Without it, the agent reads
                      %ProgramData%\\Palisade\\agent.toml on Windows if it
                      exists, and uses built-in defaults otherwise.
-  --json             Format --explain output as JSON.
+  --json             Format --status or --explain output as JSON.
   --scenario <path>  The scenario for --simulate. Without it, the built-in
                      scenario runs.
   -h, --help         Print this help.
@@ -116,7 +116,7 @@ pub struct Args {
     /// The directory of [`Mode::SupportBundle`], file of [`Mode::Explain`],
     /// or signed bundle file of [`Mode::PolicyImport`].
     pub bundle: Option<PathBuf>,
-    /// Format `--explain` output as JSON.
+    /// Format status or explain output as JSON.
     pub json: bool,
 }
 
@@ -233,7 +233,7 @@ pub fn parse<I: IntoIterator<Item = OsString>>(args: I) -> Result<Args, CliError
     if scenario.is_some() && mode != Mode::Simulate {
         return Err(CliError::WrongMode("--scenario"));
     }
-    if json && mode != Mode::Explain {
+    if json && !matches!(mode, Mode::Explain | Mode::Status) {
         return Err(CliError::WrongMode("--json"));
     }
     // The simulator and the seal read no agent configuration.
@@ -516,7 +516,7 @@ mod tests {
             Err(CliError::MissingValue("--explain"))
         );
         assert_eq!(
-            parse_strs(&["--status", "--json"]),
+            parse_strs(&["--show-config", "--json"]),
             Err(CliError::WrongMode("--json"))
         );
         assert_eq!(

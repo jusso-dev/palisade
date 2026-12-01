@@ -64,8 +64,8 @@ pub const LOG_PATTERNS: &[&str] = &[
     r#"https?://[^\s/"'?#@]+@"#,
     // Registration codes, enrolment tokens and other named secrets.
     r#"(?:regcode|reg[_-]?code|registration[_ -]?code|(?:enrol|enroll|enrolment|enrollment)[_ -]?token|authorization|private[_ -]?key)\s*[=:]\s*(?:"[^"]*"|'[^']*'|\S+)"#,
-    // PEM private keys, whole.
-    r"-----BEGIN[^-]*PRIVATE KEY-----[^-]*-----END[^-]*PRIVATE KEY-----",
+    // A size-bounded diagnostic or a rotated log may end before the footer.
+    r"-----BEGIN[^-\r\n]*PRIVATE KEY-----(?s:.*?)(?:-----END[^-\r\n]*PRIVATE KEY-----|\z)",
     // The same names as quoted keys, as in JSON (`{"authToken":"x"}`,
     // `"password": "x"`, `'apiKey': 'x'`, or `\"token\":\"x\"` escaped
     // inside a JSON string), with any prefix or suffix on the name. A
@@ -102,6 +102,27 @@ pub fn redact(redactor: &Redactor, text: &str) -> String {
 /// would leave empty is left out, or becomes the marker if it is required.
 #[must_use]
 pub fn redact_snapshot(redactor: &Redactor, snapshot: &Snapshot) -> Snapshot {
+    Snapshot {
+        written_at: snapshot.written_at,
+        agent_version: redactor.redact(&snapshot.agent_version),
+        detail: redact_health_detail(redactor, &snapshot.detail),
+    }
+}
+
+/// Compile the built-in diagnostic redaction rules once for periodic checks.
+pub(crate) fn health_redactor() -> std::io::Result<&'static Redactor> {
+    static RULES: std::sync::LazyLock<Result<Redactor, String>> =
+        std::sync::LazyLock::new(redactor);
+    RULES
+        .as_ref()
+        .map_err(|_| std::io::Error::other("diagnostic redaction unavailable"))
+}
+
+/// The same privacy policy applies to check-ins and locally collected snapshots.
+pub(crate) fn redact_health_detail(
+    redactor: &Redactor,
+    d: &palisade_proto::comms::health::HealthDetail,
+) -> palisade_proto::comms::health::HealthDetail {
     use palisade_proto::comms::health::{
         HealthDetail, NativePolicy, NativePolicyInventory, SubsystemHealth, clip,
     };
@@ -118,7 +139,6 @@ pub fn redact_snapshot(redactor: &Redactor, snapshot: &Snapshot) -> Snapshot {
         scrub(r, t)
     }
     let marker = || palisade_policy::trace::privacy::REDACTED;
-    let d = &snapshot.detail;
     let reasons = d
         .degraded_reasons
         .iter()
@@ -136,37 +156,33 @@ pub fn redact_snapshot(redactor: &Redactor, snapshot: &Snapshot) -> Snapshot {
             })
         })
         .collect();
-    Snapshot {
-        written_at: snapshot.written_at,
-        agent_version: redactor.redact(&snapshot.agent_version),
-        detail: HealthDetail {
-            native_policies: d
-                .native_policies
-                .as_ref()
-                .map(|inventory| NativePolicyInventory {
-                    policies: BoundedVec::new(
-                        inventory
-                            .policies
-                            .iter()
-                            .map(|policy| NativePolicy {
-                                name: policy.name.as_ref().and_then(|s| native_text(redactor, s)),
-                                ..policy.clone()
-                            })
-                            .collect(),
-                    )
-                    .unwrap_or_default(),
-                    detail: inventory
-                        .detail
-                        .as_ref()
-                        .and_then(|s| native_text(redactor, s)),
-                    ..inventory.clone()
-                }),
-            state: d.state,
-            protection: d.protection,
-            // Never longer than the lists they come from.
-            degraded_reasons: BoundedVec::new(reasons).unwrap_or_default(),
-            subsystems: BoundedVec::new(rows).unwrap_or_default(),
-        },
+    HealthDetail {
+        native_policies: d
+            .native_policies
+            .as_ref()
+            .map(|inventory| NativePolicyInventory {
+                policies: BoundedVec::new(
+                    inventory
+                        .policies
+                        .iter()
+                        .map(|policy| NativePolicy {
+                            name: policy.name.as_ref().and_then(|s| native_text(redactor, s)),
+                            ..policy.clone()
+                        })
+                        .collect(),
+                )
+                .unwrap_or_default(),
+                detail: inventory
+                    .detail
+                    .as_ref()
+                    .and_then(|s| native_text(redactor, s)),
+                ..inventory.clone()
+            }),
+        state: d.state,
+        protection: d.protection,
+        // Never longer than the lists they come from.
+        degraded_reasons: BoundedVec::new(reasons).unwrap_or_default(),
+        subsystems: BoundedVec::new(rows).unwrap_or_default(),
     }
 }
 
@@ -365,14 +381,12 @@ fn collect_bundle(
         &redact(&redactor, &config_text(inputs.loaded, &var)),
     )?;
     match inputs.data_dir.as_deref().map(crate::health::read_snapshot) {
-        Some(Ok(Some(snapshot))) => {
-            match serde_json::to_string_pretty(&redact_snapshot(&redactor, &snapshot)) {
-                Ok(json) => bundle.write("health.json", &json)?,
-                Err(_) => bundle
-                    .skipped
-                    .push("health.json: cannot serialise snapshot".to_owned()),
-            }
-        }
+        Some(Ok(Some(snapshot))) => match serde_json::to_string_pretty(&snapshot) {
+            Ok(json) => bundle.write("health.json", &json)?,
+            Err(_) => bundle
+                .skipped
+                .push("health.json: cannot serialise snapshot".to_owned()),
+        },
         Some(Ok(None)) => bundle
             .skipped
             .push("health.json: no snapshot in the data directory".to_owned()),

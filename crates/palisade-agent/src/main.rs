@@ -35,7 +35,7 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
         Mode::Simulate => simulate(&args),
-        Mode::Status => status(),
+        Mode::Status => status(args.json),
         Mode::ShowConfig => show_config(&args),
         Mode::Explain => explain_cmd(&args),
         Mode::PolicyImport => policy_import_cmd(&args),
@@ -70,20 +70,31 @@ fn unlock(_: &cli::Args, _: palisade_proto::pki::unlock::Operation) -> ExitCode 
 }
 
 /// `--status`: prints the health snapshot.
-fn status() -> ExitCode {
+fn status(json: bool) -> ExitCode {
     use palisade_agent::{admin, health};
     let snapshot = match health::data_dir(|k| std::env::var(k).ok()) {
         Some(dir) => match health::read_snapshot(&dir) {
             Ok(s) => s,
             Err(e) => {
-                eprintln!("palisade-agent: cannot read the health snapshot: {e}");
-                return ExitCode::from(admin::EXIT_UNKNOWN);
+                // A JSON decoding error can quote the rejected field verbatim.
+                eprintln!(
+                    "palisade-agent: cannot read the health snapshot ({})",
+                    e.kind()
+                );
+                None
             }
         },
         None => None,
     };
     let (text, code) = admin::status_text(snapshot.as_ref(), admin::now_micros());
-    print!("{text}");
+    if json {
+        println!(
+            "{}",
+            serde_json::json!({ "exit_code": code, "snapshot": snapshot })
+        );
+    } else {
+        print!("{text}");
+    }
     ExitCode::from(code)
 }
 
