@@ -7,3 +7,9 @@ how its counts moved against these, and `cargo xtask gen-fileid-fixtures
 --update` rewrites the one for its architecture. The runner image changes, so a
 moved count is a prompt to look, not a failure; the run fails only on the rules
 in [docs/testing.md](../../docs/testing.md#os-file-identity-corpus-331).
+
+Both initial summaries come from the successful package jobs in [CI run
+46274599760](https://github.com/jusso-dev/palisade/actions/runs/46274599760).
+Each compared 550 files with zero gated failures. Subsequent runs also require
+the installed CLI to match both OS Authenticode hashes for `System32/notepad.exe`
+and the thumbprint of the signer selected by the OS.

@@ -424,7 +424,18 @@ pub fn run(root: &Path, opts: &Options) -> Result<Outcome, String> {
     let script = root.join("xtask/src/os_corpus/os-reference.ps1");
 
     // 1. The corpus.
-    let picks = pick();
+    let probe = windir().join("System32").join("notepad.exe");
+    let mut picks = pick();
+    if !picks
+        .iter()
+        .any(|(_, path)| path.as_os_str().eq_ignore_ascii_case(probe.as_os_str()))
+    {
+        picks.push(("system32-exe", probe.clone()));
+    }
+    let package = std::env::var_os("PALISADE_CORPUS_APPX").map(PathBuf::from);
+    if let Some(path) = &package {
+        picks.push(("store-package", path.clone()));
+    }
     let list = out.join("corpus.txt");
     let text: String = picks
         .iter()
@@ -441,7 +452,6 @@ pub fn run(root: &Path, opts: &Options) -> Result<Outcome, String> {
     if !ok {
         return Err(format!("exporting the trusted roots failed: {o}{e}"));
     }
-    let probe = windir().join("System32").join("notepad.exe");
     let (anchors, dropped_roots) = usable_anchors(&pal, &probe, &roots)?;
     let catroot = windir().join("System32").join("CatRoot");
     let (mut records, mut err) = run_pal(&pal, &list, &catroot, &anchors)?;
@@ -537,6 +547,41 @@ pub fn run(root: &Path, opts: &Options) -> Result<Outcome, String> {
         entry.1 += 1;
     }
 
+    let mut failures = Vec::new();
+    let probe_key = probe.to_string_lossy().to_lowercase();
+    if let Err(reason) = compare::notepad(records.get(&probe_key), ps.get(&probe_key)) {
+        failures.push(format!("{}: {reason}", probe.display()));
+    }
+    if let Some(path) = package {
+        let key = path.to_string_lossy().to_lowercase();
+        if !compare::package_matches(records.get(&key), ps.get(&key)) {
+            failures.push(format!(
+                "{}: package family or verified signature differs from the OS",
+                path.display()
+            ));
+        }
+    }
+    if tally.failures() > 0 {
+        failures.push(format!(
+            "{} answers where palisade-fileid is more permissive than the OS, or disagrees on a gated field",
+            tally.failures()
+        ));
+    }
+    if compared - os_errors < MIN_FILES {
+        failures.push(format!(
+            "only {} files with both fileid and OS results; the corpus needs {MIN_FILES}",
+            compared - os_errors
+        ));
+    }
+    if os_errors * 20 > compared {
+        failures.push(format!(
+            "the OS reference failed for {os_errors} of {compared} files"
+        ));
+    }
+    if osquery_exe.is_some() && osq.is_empty() {
+        failures.push("osquery returned no rows".to_owned());
+    }
+
     let summary = json!({
         "schema": 1,
         "arch": arch(),
@@ -560,28 +605,8 @@ pub fn run(root: &Path, opts: &Options) -> Result<Outcome, String> {
         "fields": tally.counts_json(),
         "signing_matrix": tally.signing_matrix,
         "failures": tally.failures(),
+        "run_failures": failures,
     });
-
-    let mut failures = Vec::new();
-    if tally.failures() > 0 {
-        failures.push(format!(
-            "{} answers where palisade-fileid is more permissive than the OS, or disagrees on a gated field",
-            tally.failures()
-        ));
-    }
-    if compared < MIN_FILES {
-        failures.push(format!(
-            "only {compared} files compared; the corpus needs {MIN_FILES}"
-        ));
-    }
-    if os_errors * 20 > compared {
-        failures.push(format!(
-            "the OS reference failed for {os_errors} of {compared} files"
-        ));
-    }
-    if osquery_exe.is_some() && osq.is_empty() {
-        failures.push("osquery returned no rows".to_owned());
-    }
 
     let mut report = format!(
         "## OS-file identity corpus ({}, #331)\n\n{} files picked, {} compared, {} pal could not read, {} without an OS reference, osquery rows for {}.\n\n",

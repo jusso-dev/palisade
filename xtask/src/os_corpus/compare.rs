@@ -116,9 +116,11 @@ pub const SIGNING_OSQ: Field = info("signing_state (osquery authenticode)");
 pub const SIGNING_SIGNTOOL: Field = info("signing_state (signtool verify /pa /a)");
 pub const EMBEDDED_PS: Field = info("embedded_signature (Get-AuthenticodeSignature)");
 pub const SIG_KIND_PS: Field = info("signature_kind (Get-AuthenticodeSignature)");
+pub const SIGNER_TBS: Field = gated("signer TBS hash (Crypt32)");
 pub const SIGNER_THUMB_PS: Field = info("signer_sha1_thumbprint (Get-AuthenticodeSignature)");
 pub const SIGNER_CN_OSQ: Field = info("signer_subject_cn (osquery authenticode)");
 pub const SIGNER_SERIAL_OSQ: Field = info("signer_serial (osquery authenticode)");
+pub const MSI_PACKAGE_CODE: Field = gated("installer.package_code (Windows Installer)");
 pub const MSI_PRODUCT_CODE: Field = gated("installer.product_code (Windows Installer)");
 pub const MSI_UPGRADE_CODE: Field = gated("installer.upgrade_code (Windows Installer)");
 pub const MSI_VERSION: Field = gated("installer.product_version (Windows Installer)");
@@ -316,38 +318,33 @@ fn os_original(os: &str, fid: Option<&str>) -> String {
     }
 }
 
-/// The certificates palisade-fileid saw as signers: the leaf of each
-/// embedded signature and each matching catalog's signer, as
-/// `(sha1 thumbprint, subject CN, serial)`.
-fn signers(fid: &Value) -> Vec<(String, String, String)> {
-    let mut out = Vec::new();
-    let mut push = |c: &Value| {
-        let get = |k: &str| {
-            c.get(k)
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_ascii_lowercase()
-        };
-        out.push((get("sha1_thumbprint"), get("subject_cn"), get("serial")));
+/// Leaf certificates from embedded signatures and matching catalogs.
+fn signer_certificates(fid: &Value) -> impl Iterator<Item = &Value> {
+    let entries = |field: &str| {
+        fid.pointer(field)
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
     };
-    if let Some(sigs) = fid.pointer("/signatures/value").and_then(Value::as_array) {
-        for s in sigs {
-            if let Some(leaf) = s.pointer("/chain/leaf").filter(|l| l.is_object()) {
-                push(leaf);
-            }
-        }
-    }
-    if let Some(cats) = fid
-        .pointer("/catalog_matches/value")
-        .and_then(Value::as_array)
-    {
-        for c in cats {
-            if let Some(signer) = c.get("signer").filter(|l| l.is_object()) {
-                push(signer);
-            }
-        }
-    }
-    out
+    entries("/signatures/value")
+        .filter_map(|s| s.pointer("/chain/leaf"))
+        .chain(entries("/catalog_matches/value").filter_map(|c| c.get("signer")))
+        .filter(|v| v.is_object())
+}
+
+/// Signer thumbprints, subject common names and serial numbers for OS comparisons.
+fn signers(fid: &Value) -> Vec<(String, String, String)> {
+    signer_certificates(fid)
+        .map(|c| {
+            let get = |k: &str| {
+                c.get(k)
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_ascii_lowercase()
+            };
+            (get("sha1_thumbprint"), get("subject_cn"), get("serial"))
+        })
+        .collect()
 }
 
 /// palisade-fileid's verdict against Get-AuthenticodeSignature's status.
@@ -442,6 +439,71 @@ pub fn sig_kind_vs_ps(embedded: Option<&str>, catalog: Option<&str>, os: Option<
             (Some("unsigned") | Some("not_checked") | None, _) if !listed => Kind::FileidUnknown,
             _ => Kind::Mismatch,
         },
+    }
+}
+
+/// Check an actual signed Store framework archive against the OS package APIs.
+pub fn package_matches(fid: Option<&Value>, os: Option<&Value>) -> bool {
+    text(fid, "/package/value/pfn")
+        .zip(text(os, "/pfn"))
+        .is_some_and(|(a, b)| a == b)
+        && fid
+            .and_then(|f| f.pointer("/package/value/signature_valid"))
+            .and_then(Value::as_bool)
+            == Some(true)
+        && os
+            .and_then(|v| v.get("package_verified"))
+            .and_then(Value::as_bool)
+            == Some(true)
+}
+
+/// The installed CLI must identify the OS editor, even when a missing answer
+/// would only be informational for other files in the corpus (#55, #331).
+pub fn notepad(fid: Option<&Value>, os: Option<&Value>) -> Result<(), &'static str> {
+    for alg in ["sha1", "sha256"] {
+        let actual = text(fid, &format!("/hashes/value/authenticode/value/{alg}"));
+        let expected = text(os, &format!("/ci/auth_{alg}"));
+        if !actual
+            .zip(expected)
+            .is_some_and(|(a, b)| a.eq_ignore_ascii_case(&b))
+        {
+            return Err("missing or different Authenticode hash");
+        }
+    }
+    if text(os, "/sig_status").as_deref() != Some("Valid")
+        || text(fid, "/signing_state/value/state").as_deref() != Some("trusted")
+    {
+        return Err("the OS and fileid must both verify the editor");
+    }
+    let thumb = text(os, "/signer_thumb").ok_or("no OS signer thumbprint")?;
+    let (list, leaf, status, verified) = match text(os, "/sig_type").as_deref() {
+        Some("Catalog") => (
+            "/catalog_matches/value",
+            "/signer/sha1_thumbprint",
+            "/trusted",
+            json!(true),
+        ),
+        Some("Authenticode") => (
+            "/signatures/value",
+            "/chain/leaf/sha1_thumbprint",
+            "/status",
+            json!("valid"),
+        ),
+        _ => return Err("no OS signature source"),
+    };
+    if fid
+        .and_then(|v| v.pointer(list))
+        .and_then(Value::as_array)
+        .is_some_and(|matches| {
+            matches.iter().any(|m| {
+                m.pointer(status) == Some(&verified)
+                    && text(Some(m), leaf).is_some_and(|s| s.eq_ignore_ascii_case(&thumb))
+            })
+        })
+    {
+        Ok(())
+    } else {
+        Err("no matching verified signer from the OS signature source")
     }
 }
 
@@ -608,6 +670,25 @@ pub fn file(t: &mut Tally, path: &str, fid: &Value, ps: Option<&Value>, osq: Opt
             });
         }
         let os_thumb = text(Some(ps), "/signer_thumb").map(|s| s.to_ascii_lowercase());
+        if let Some(expected) = text(Some(ps), "/signer_tbs") {
+            // Compare only the certificate selected by the OS, which may be
+            // the catalog signer of a file that also has an embedded signature.
+            let actual = signer_certificates(fid)
+                .filter(|c| {
+                    text(Some(c), "/sha1_thumbprint").is_some_and(|s| {
+                        os_thumb.as_ref().is_some_and(|t| s.eq_ignore_ascii_case(t))
+                    })
+                })
+                .find_map(|cert| text(Some(cert), "/tbs_hash"));
+            let k = values(
+                actual.as_deref(),
+                Some(&expected),
+                str::eq_ignore_ascii_case,
+            );
+            t.add(SIGNER_TBS, k, path, || {
+                format!("fileid {actual:?}, OS {expected}")
+            });
+        }
         let seen = signers(fid);
         let k = match (&os_thumb, seen.is_empty()) {
             (None, true) => Kind::BothAbsent,
@@ -671,6 +752,7 @@ pub fn file(t: &mut Tally, path: &str, fid: &Value, ps: Option<&Value>, osq: Opt
             let kind = values(a.as_deref(), b.as_deref(), eq);
             t.add(field, kind, path, || format!("fileid {a:?}, OS {b:?}"));
         };
+        cmp(MSI_PACKAGE_CODE, "package_code", "PackageCode", same_guid);
         cmp(MSI_PRODUCT_CODE, "product_code", "ProductCode", same_guid);
         cmp(MSI_UPGRADE_CODE, "upgrade_code", "UpgradeCode", same_guid);
         cmp(MSI_VERSION, "product_version", "ProductVersion", same);
@@ -1009,6 +1091,45 @@ mod tests {
         file(&mut t, "c:\\x.dll", &fid, Some(&os), Some(&q));
         assert_eq!(kind(&t, SIGNER_THUMB_PS), [Kind::Mismatch]);
         assert_eq!(kind(&t, SIGNER_SERIAL_OSQ), [Kind::Mismatch]);
+    }
+
+    #[test]
+    fn tbs_is_checked_for_the_os_certificate() {
+        let mut fid = record("trusted", "valid", "not_listed");
+        fid["signatures"]["value"][0]["chain"]["leaf"]["tbs_hash"] = json!("ab");
+        let mut os = ps("Valid", "Authenticode");
+        os["signer_tbs"] = json!("AB");
+        let mut t = Tally::default();
+        file(&mut t, "x", &fid, Some(&os), None);
+        assert_eq!(kind(&t, SIGNER_TBS), [Kind::Agree]);
+        os["signer_tbs"] = json!("ff");
+        file(&mut t, "x", &fid, Some(&os), None);
+        assert_eq!(t.failures(), 1);
+    }
+
+    #[test]
+    fn store_package_requires_family_and_verified_signature() {
+        let fid = json!({"package":{"value":{"pfn":"Example_id","signature_valid":true}}});
+        let mut os = json!({"pfn":"Example_id","package_verified":true});
+        assert!(package_matches(Some(&fid), Some(&os)));
+        os["package_verified"] = json!(false);
+        assert!(!package_matches(Some(&fid), Some(&os)));
+        assert!(!package_matches(Some(&fid), None));
+    }
+
+    #[test]
+    fn editor_requires_hashes_and_the_os_selected_signer() {
+        let mut fid = record("trusted", "valid", "listed_trusted");
+        let os = ps("Valid", "Catalog");
+        // The embedded signer matches, but cannot stand in for a catalog.
+        assert!(notepad(Some(&fid), Some(&os)).is_err());
+        fid["catalog_matches"]["value"] =
+            json!([{"trusted": true, "signer": {"sha1_thumbprint": "T1"}}]);
+        assert_eq!(notepad(Some(&fid), Some(&os)), Ok(()));
+        assert!(notepad(Some(&fid), None).is_err());
+        let mut missing = os;
+        missing["ci"]["auth_sha1"] = Value::Null;
+        assert!(notepad(Some(&fid), Some(&missing)).is_err());
     }
 
     #[test]

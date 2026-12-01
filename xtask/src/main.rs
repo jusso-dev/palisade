@@ -400,7 +400,7 @@ fn gen_fileid_fixtures(args: &cli::GenFileidFixturesArgs) -> ExitCode {
                 "summary.json:\n{}",
                 serde_json::to_string_pretty(&outcome.summary).unwrap_or_default()
             );
-            if args.update {
+            if args.update && outcome.failures.is_empty() {
                 let path = os_corpus::fixture_path(&root);
                 let text = format!(
                     "{}\n",

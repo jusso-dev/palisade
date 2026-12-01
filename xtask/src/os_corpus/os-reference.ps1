@@ -43,6 +43,49 @@ if ($Action -eq 'anchors') {
     exit 0
 }
 
+# Use the same OS package APIs as the fileid integration suite. Read the
+# publisher and name independently from the archive the CLI is inspecting.
+Add-Type -Path (Join-Path $PSScriptRoot '../../../crates/palisade-fileid/tests/fixtures/package/PalisadePackageId.cs')
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+function PackageFamily([string]$path) {
+    $archive = [System.IO.Compression.ZipFile]::OpenRead($path)
+    try {
+        $stream = $archive.GetEntry('AppxManifest.xml').Open()
+        try {
+            $reader = [System.Xml.XmlReader]::Create($stream)
+            try {
+                $xml = New-Object System.Xml.XmlDocument
+                $xml.XmlResolver = $null
+                $xml.Load($reader)
+                $id = $xml.DocumentElement.Identity
+                [PalisadePackageId]::Family($id.Name, $id.Publisher)
+            } finally { $reader.Dispose() }
+        } finally { $stream.Dispose() }
+    } finally { $archive.Dispose() }
+}
+
+# CERT_SIGNATURE_HASH_PROP_ID returns the hash of the to-be-signed certificate
+# computed by Crypt32 with that certificate's signature digest algorithm.
+Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+using System.Security.Cryptography.X509Certificates;
+public static class CorpusCertificate {
+    [DllImport("crypt32.dll", SetLastError = true)]
+    private static extern bool CertGetCertificateContextProperty(IntPtr cert, uint id, [Out] byte[] data, ref uint size);
+    public static string SignatureHash(X509Certificate2 cert) {
+        uint size = 0;
+        if (!CertGetCertificateContextProperty(cert.Handle, 15, null, ref size))
+            throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+        byte[] bytes = new byte[size];
+        if (!CertGetCertificateContextProperty(cert.Handle, 15, bytes, ref size))
+            throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+        GC.KeepAlive(cert);
+        return BitConverter.ToString(bytes).Replace("-", "").ToLowerInvariant();
+    }
+}
+'@
+
 function SignTool {
     $arch = if ($env:PROCESSOR_ARCHITECTURE -eq 'ARM64') { 'arm64' } else { 'x64' }
     $kits = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10\bin'
@@ -59,7 +102,7 @@ function Invoke-Com($obj, [string]$name, [string]$kind, $argv) {
 # The identity properties of a Windows Installer package.
 function MsiProperties([string]$path) {
     $installer = New-Object -ComObject WindowsInstaller.Installer
-    $db = $null; $view = $null
+    $db = $null; $view = $null; $info = $null
     try {
         $db = Invoke-Com $installer 'OpenDatabase' 'InvokeMethod' @($path, 0)
         $view = Invoke-Com $db 'OpenView' 'InvokeMethod' @('SELECT `Property`, `Value` FROM `Property`')
@@ -72,9 +115,12 @@ function MsiProperties([string]$path) {
             if ($props.Contains($key)) { $props[$key] = Invoke-Com $rec 'StringData' 'GetProperty' @(2) }
             [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($rec)
         }
+        $info = Invoke-Com $db 'SummaryInformation' 'GetProperty' @(0)
+        $props.PackageCode = Invoke-Com $info 'Property' 'GetProperty' @(9)
         $props
     } finally {
         if ($view) { Invoke-Com $view 'Close' 'InvokeMethod' $null | Out-Null; [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($view) }
+        if ($info) { [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($info) }
         if ($db) { [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($db) }
         [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($installer)
     }
@@ -143,6 +189,11 @@ for ($i = 0; $i -lt $paths.Count; $i++) {
         $o.sig_status = [string]$sig.Status
         $o.sig_type = [string]$sig.SignatureType
         $o.signer_thumb = if ($sig.SignerCertificate) { $sig.SignerCertificate.Thumbprint.ToLowerInvariant() } else { $null }
+        if ($sig.SignerCertificate) { $o.signer_tbs = [CorpusCertificate]::SignatureHash($sig.SignerCertificate) }
+        if ($p -match '\.appx$') {
+            $o.pfn = PackageFamily $p
+            $o.package_verified = ([PalisadePackageId]::Verify($p) -eq 0)
+        }
         $v = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($p)
         $o.file_ver = '{0}.{1}.{2}.{3}' -f $v.FileMajorPart, $v.FileMinorPart, $v.FileBuildPart, $v.FilePrivatePart
         $o.prod_ver = '{0}.{1}.{2}.{3}' -f $v.ProductMajorPart, $v.ProductMinorPart, $v.ProductBuildPart, $v.ProductPrivatePart

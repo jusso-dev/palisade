@@ -304,9 +304,21 @@ not change palisade-fileid's choice.
 The report goes to the job log and summary (no artefact upload is allowed), and `summary.json`
 to `--out`. The committed `testdata/os-corpus/windows-<arch>.json` is a run's summary, counts per
 field only, for regression tracking: each run prints how its counts moved, and `--update` rewrites
-it. Not yet covered: page hashes are compared only where the policy cmdlets emit them, packages
-(`.msix`) and their family names need the package APIs (`tests/package_installed.rs` covers one),
-and TBS hashes have no OS tool to read them from.
+it after a successful run. The OS reference for each picked file is in
+`--out/os-reference.jsonl`. Each hosted package job also records these rows with the
+`os-reference: ` prefix for retrieval from the job log.
+
+The editor in System32 is always in the corpus. Its Authenticode SHA-1 and SHA-256
+and its verified signer must agree with the OS. A catalog signer must come from a
+matching catalog. Page hashes are compared wherever the policy cmdlets emit them.
+For the signer's TBS hash the reference script asks Crypt32 for
+`CERT_SIGNATURE_HASH_PROP_ID`. The comparison uses the certificate with the same
+thumbprint. The installer comparison includes the package code from summary property 9.
+
+CI sets `PALISADE_CORPUS_APPX` to a signed Store framework archive from a pinned
+release. The generator compares its family name with `PackageFamilyNameFromId` and
+requires both the OS and fileid to verify the signature. To include a package on a
+local Windows VM, set that variable to the absolute path of a signed framework APPX.
 
 ### What still needs real VMs
 
