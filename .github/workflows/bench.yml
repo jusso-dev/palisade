@@ -15,6 +15,11 @@ on:
     - cron: "23 5 * * 1"
   workflow_dispatch:
     inputs:
+      windows_foreground_only:
+        description: Run only the short native Windows foreground launch and agent resource benchmark
+        required: false
+        default: false
+        type: boolean
       base:
         description: Branch, tag or commit to compare against
         required: true
@@ -30,6 +35,7 @@ env:
 
 jobs:
   compare:
+    if: github.event_name != 'workflow_dispatch' || !inputs.windows_foreground_only
     runs-on: ubuntu-latest
     timeout-minutes: 120
     steps:
@@ -62,3 +68,21 @@ jobs:
       - env:
           BASE_SHA: ${{ steps.base.outputs.sha }}
         run: cargo xtask bench-compare --base "$BASE_SHA"
+
+  windows-foreground:
+    if: github.event_name == 'workflow_dispatch' && inputs.windows_foreground_only
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: false
+      - run: python.exe -I -B .github/scripts/test_windows_foreground_perf.py
+      - run: cargo build --release --locked --bin palisade-agent
+      - name: Measure native initial-scan foreground workload
+        shell: pwsh
+        run: python.exe -I .github/scripts/windows-foreground-perf.py --agent target/release/palisade-agent.exe --out target/foreground-perf.json --mode headless-smoke --disposable
