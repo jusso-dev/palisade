@@ -6,6 +6,7 @@ use std::process::ExitCode;
 use clap::{Parser, Subcommand};
 
 mod fileid;
+mod inbox;
 mod output;
 mod scan;
 mod update;
@@ -30,6 +31,8 @@ enum Command {
     /// Scan local files or directories and emit a `palisade.offline-scan.v1`
     /// offline inventory document for air-gapped discovery (#73).
     Scan(scan::ScanArgs),
+    /// List, inspect and triage applications on the admin listener.
+    Inbox(inbox::Inbox),
     /// Sign and verify the signed update manifest of a release.
     Update {
         #[command(subcommand)]
@@ -41,6 +44,7 @@ fn main() -> ExitCode {
     let cli = Cli::parse();
     match cli.command {
         Command::Fileid { command } => fileid::run(command),
+        Command::Inbox(args) => args.run(),
         Command::Scan(args) => scan::run(args),
         Command::Update { command } => update::run(command),
     }

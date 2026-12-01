@@ -28,12 +28,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use axum::Router;
 use axum::body::Bytes;
 use axum::extract::{Path, RawQuery, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
+use axum::{Extension, Router};
+use palisade_policy::bundle::BundleSets;
 use palisade_policy::evaluate::Evaluator;
 use palisade_policy::validate::ValidatedPolicy;
 use palisade_proto::events::{Event, HostId, Sha256Hex, TenantId, Timestamp, Uuid7};
@@ -50,6 +51,7 @@ use crate::enrol::{FileRepository, MemoryEvents, MemoryRepository, MemoryStore};
 use crate::lookback::routes::{group_devices, new_id, problem, published};
 use crate::recommend::review::store::{ReviewStore, Step};
 use crate::recommend::{self, guard, review};
+use crate::token::{TokenStore, VerifiedToken, VerifyRejection};
 
 /// What the routes read and write.
 #[derive(Clone)]
@@ -93,6 +95,48 @@ impl DevInbox {
             .route("/dev/v1/inbox/actions", post(actions))
             .route("/dev/v1/inbox/{id}", get(one))
             .with_state(self)
+    }
+
+    /// Inbox API for the configured tenant and group on the admin listener.
+    pub fn admin_routes(self, tokens: Arc<dyn TokenStore>) -> Router {
+        let auth = (self.tenant, Arc::clone(&self.clock), tokens);
+        Router::new()
+            .route("/api/v1/inbox", get(list))
+            .route("/api/v1/inbox/refresh", post(refresh))
+            .route("/api/v1/inbox/coverage", get(coverage))
+            .route("/api/v1/inbox/actions", post(actions))
+            .route("/api/v1/inbox/{id}", get(one))
+            .route_layer(axum::middleware::from_fn_with_state(auth, authenticate))
+            .with_state(self)
+    }
+}
+
+type InboxAuth = (TenantId, Arc<dyn Clock + Send + Sync>, Arc<dyn TokenStore>);
+
+async fn authenticate(
+    State((tenant, clock, tokens)): State<InboxAuth>,
+    mut request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let scope = if request.method() == axum::http::Method::POST {
+        "inbox:write"
+    } else {
+        "inbox:read"
+    };
+    let Some(header) = request
+        .headers()
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+    else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    match tokens.verify_authorization_header(header, Some(scope), clock.now()) {
+        Ok(caller) if caller.tenant == tenant => {
+            request.extensions_mut().insert(caller);
+            next.run(request).await
+        }
+        Ok(_) | Err(VerifyRejection::MissingScope) => StatusCode::FORBIDDEN.into_response(),
+        Err(_) => StatusCode::UNAUTHORIZED.into_response(),
     }
 }
 
@@ -151,9 +195,25 @@ fn internal(what: &str, e: &dyn std::fmt::Display) -> Response {
 struct World {
     evidence: Evidence,
     applications: Vec<Application>,
-    policy: Option<ValidatedPolicy>,
+    policy: Option<(ValidatedPolicy, BundleSets)>,
     events: Vec<Event>,
     devices: BTreeSet<HostId>,
+}
+
+impl World {
+    fn evaluator(&self) -> Result<Option<Evaluator<'_>>, Fail> {
+        self.policy
+            .as_ref()
+            .map(|(policy, library)| {
+                Evaluator::with_library(policy, library).map_err(|e| {
+                    Box::new(problem(
+                        StatusCode::CONFLICT,
+                        format!("the published policy cannot be evaluated: {e}"),
+                    ))
+                })
+            })
+            .transpose()
+    }
 }
 
 async fn world(s: &DevInbox, now: Timestamp) -> Result<World, Fail> {
@@ -163,8 +223,25 @@ async fn world(s: &DevInbox, now: Timestamp) -> Result<World, Fail> {
         .into_iter()
         .filter(|e| e.tenant_id == s.tenant)
         .collect();
+    let (evidence, applications) = grouped_evidence(s, &events, now).await?;
+    let policy = published(&s.store, s.tenant, s.group)
+        .map_err(|e| Box::new(problem(StatusCode::CONFLICT, e)))?;
+    Ok(World {
+        evidence,
+        applications,
+        policy,
+        events,
+        devices: group_devices(&s.store, s.tenant, s.group),
+    })
+}
+
+async fn grouped_evidence(
+    s: &DevInbox,
+    events: &[Event],
+    now: Timestamp,
+) -> Result<(Evidence, Vec<Application>), Fail> {
     let mut evidence = Evidence::default();
-    for e in &events {
+    for e in events {
         evidence.add_event(e);
     }
     let shas: Vec<Sha256Hex> = evidence.files.keys().copied().collect();
@@ -185,28 +262,11 @@ async fn world(s: &DevInbox, now: Timestamp) -> Result<World, Fail> {
     if ids.failed {
         return Err(Box::new(no_id()));
     }
-    let policy = published(&s.store, s.tenant, s.group)
-        .map_err(|e| Box::new(problem(StatusCode::CONFLICT, e)))?
-        .map(|(p, _)| p);
-    Ok(World {
-        evidence,
-        applications: grouping.applications,
-        policy,
-        events,
-        devices: group_devices(&s.store, s.tenant, s.group),
-    })
+    Ok((evidence, grouping.applications))
 }
 
-fn scan_world(w: &World, weights: &Weights, now: Timestamp) -> Result<Scan, Fail> {
-    let evaluator = match &w.policy {
-        Some(p) => Some(Evaluator::new(p).map_err(|e| {
-            Box::new(problem(
-                StatusCode::CONFLICT,
-                format!("the published policy cannot be evaluated: {e}"),
-            ))
-        })?),
-        None => None,
-    };
+fn scan_world(w: &World, group: Uuid7, weights: &Weights, now: Timestamp) -> Result<Scan, Fail> {
+    let evaluator = w.evaluator()?;
     let propagating = crate::analytics::propagation(
         &w.evidence,
         evaluator.as_ref(),
@@ -215,10 +275,10 @@ fn scan_world(w: &World, weights: &Weights, now: Timestamp) -> Result<Scan, Fail
     );
     // The lookback adds would-blocks replayed against the policy in force.
     // It is advisory here: without it scores only miss that signal.
-    let report = w.policy.as_ref().and_then(|p| {
+    let report = w.policy.as_ref().and_then(|(p, library)| {
         let req = crate::lookback::Request {
             policy: p,
-            library: None,
+            library: Some(library),
             candidate: None,
             devices: w.devices.clone(),
             until: now.unix_micros().div_euclid(1_000_000),
@@ -238,7 +298,10 @@ fn scan_world(w: &World, weights: &Weights, now: Timestamp) -> Result<Scan, Fail
     };
     Ok(super::scan::scan(
         &w.evidence,
-        &Scope::default(),
+        &Scope {
+            group: Some(group),
+            devices: Some(w.devices.clone()),
+        },
         &inputs,
         now,
     ))
@@ -283,32 +346,14 @@ async fn refresh(State(s): State<DevInbox>, b: Bytes) -> Response {
         Ok(w) => w,
         Err(r) => return *r,
     };
-    let scan = match scan_world(&w, &b.weights, now) {
+    let scan = match scan_world(&w, s.group, &b.weights, now) {
         Ok(x) => x,
         Err(r) => return *r,
     };
-    let group = Some(s.group);
-    let existing = match s.inbox.items(s.tenant, GroupFilter::Is(group)).await {
-        Ok(i) => i,
-        Err(e) => return store_error(&e),
+    let r = match project_refresh(&s, &scan, &b.escalation, now).await {
+        Ok((_, changes)) => changes,
+        Err(r) => return *r,
     };
-    let reviews = match s.review.items(s.tenant, &[]).await {
-        Ok(r) => r,
-        Err(e) => return internal("the review items could not be read", &e),
-    };
-    let mut ids = Ids::new(now);
-    let r = super::refresh(
-        &existing,
-        &scan,
-        &reviews,
-        group,
-        &b.escalation,
-        now,
-        &mut || ids.next(),
-    );
-    if ids.failed {
-        return no_id();
-    }
     let count =
         |f: &dyn Fn(&super::Action) -> bool| r.entries.iter().filter(|e| f(&e.action)).count();
     let opened = count(&|a| matches!(a, super::Action::Opened));
@@ -328,13 +373,86 @@ async fn refresh(State(s): State<DevInbox>, b: Bytes) -> Response {
     .into_response()
 }
 
+async fn project_refresh(
+    s: &DevInbox,
+    scan: &Scan,
+    escalation: &Escalation,
+    now: Timestamp,
+) -> Result<(Vec<Item>, super::Refresh), Fail> {
+    let group = Some(s.group);
+    let existing = match s.inbox.items(s.tenant, GroupFilter::Is(group)).await {
+        Ok(i) => i,
+        Err(e) => return Err(Box::new(store_error(&e))),
+    };
+    let reviews = match s.review.items(s.tenant, &[]).await {
+        Ok(r) => r,
+        Err(e) => return Err(Box::new(internal("the review items could not be read", &e))),
+    };
+    let mut ids = Ids::new(now);
+    let r = super::refresh(
+        &existing,
+        scan,
+        &reviews,
+        group,
+        escalation,
+        now,
+        &mut || ids.next(),
+    );
+    if ids.failed {
+        return Err(Box::new(no_id()));
+    }
+    Ok((existing, r))
+}
+
+/// Compute live group coverage from the same event and policy snapshot as readiness.
+/// Project current triage in memory so producing a report does not change the inbox.
+pub(crate) async fn readiness_snapshot(
+    s: &DevInbox,
+    events: &[Event],
+    policy: &ValidatedPolicy,
+    library: &BundleSets,
+    devices: &BTreeSet<HostId>,
+    now: Timestamp,
+) -> Result<(Coverage, BTreeMap<HostId, u64>), Fail> {
+    let (evidence, applications) = grouped_evidence(s, events, now).await?;
+    let scope = Scope {
+        group: Some(s.group),
+        devices: Some(devices.clone()),
+    };
+    let scan = {
+        let evaluator = Evaluator::with_library(policy, library)
+            .map_err(|e| Box::new(problem(StatusCode::CONFLICT, e.to_string())))?;
+        let inputs = Inputs {
+            applications: &applications,
+            current: Some(&evaluator),
+            catalogue: None,
+            propagating: &[],
+            lookback: None,
+            weights: &Weights::default(),
+        };
+        super::scan::scan(&evidence, &scope, &inputs, now)
+    };
+    let (existing, changes) = project_refresh(s, &scan, &Escalation::default(), now).await?;
+    let items: BTreeMap<_, _> = existing
+        .into_iter()
+        .chain(changes.items)
+        .map(|item| (item.id, item))
+        .collect();
+    let mut counts = crate::lookback::unresolved_triage_by_device(
+        &items.into_values().collect::<Vec<_>>(),
+        &evidence,
+    );
+    counts.retain(|device, _| devices.contains(device));
+    Ok((scan.coverage, counts))
+}
+
 async fn coverage(State(s): State<DevInbox>) -> Response {
     let now = now_of(&s);
     let w = match world(&s, now).await {
         Ok(w) => w,
         Err(r) => return *r,
     };
-    match scan_world(&w, &Weights::default(), now) {
+    match scan_world(&w, s.group, &Weights::default(), now) {
         Ok(scan) => {
             let c: Coverage = scan.coverage;
             axum::Json(c).into_response()
@@ -374,8 +492,8 @@ async fn fetch(s: &DevInbox, id: &str) -> Result<Item, Fail> {
         .parse()
         .map_err(|_| Box::new(problem(StatusCode::BAD_REQUEST, "the ID is not a UUIDv7")))?;
     match s.inbox.item(s.tenant, id).await {
-        Ok(Some(i)) => Ok(i),
-        Ok(None) => Err(Box::new(StatusCode::NOT_FOUND.into_response())),
+        Ok(Some(i)) if i.group == Some(s.group) => Ok(i),
+        Ok(_) => Err(Box::new(StatusCode::NOT_FOUND.into_response())),
         Err(e) => Err(Box::new(store_error(&e))),
     }
 }
@@ -415,6 +533,7 @@ enum ActionBody {
 #[serde(deny_unknown_fields)]
 struct ActionsBody {
     items: Vec<Uuid7>,
+    #[serde(default)]
     actor: String,
     #[serde(default)]
     reason: Option<String>,
@@ -439,15 +558,7 @@ async fn review_for(
     files: &BTreeSet<Sha256Hex>,
     now: Timestamp,
 ) -> Result<Vec<review::Item>, Fail> {
-    let evaluator = match &w.policy {
-        Some(p) => Some(Evaluator::new(p).map_err(|e| {
-            Box::new(problem(
-                StatusCode::CONFLICT,
-                format!("the published policy cannot be evaluated: {e}"),
-            ))
-        })?),
-        None => None,
-    };
+    let evaluator = w.evaluator()?;
     // An administrator asked for these files: the evidence thresholds do
     // not apply, and the low-evidence guardrail (G013) holds them instead.
     let config = recommend::Config {
@@ -478,7 +589,7 @@ async fn review_for(
     let settings = guard::Settings::default();
     let mut checked = Vec::new();
     for rec in &recs {
-        let simulation = w.policy.as_ref().and_then(|p| {
+        let simulation = w.policy.as_ref().and_then(|(p, _)| {
             let own: BTreeSet<Sha256Hex> = rec.evidence.files.iter().copied().collect();
             guard::simulate(p, &rec.chosen.rules, &own, &w.events, &mut new).ok()
         });
@@ -529,11 +640,30 @@ async fn review_for(
         .collect())
 }
 
-async fn actions(State(s): State<DevInbox>, b: Bytes) -> Response {
-    let b: ActionsBody = match serde_json::from_slice(&b) {
+async fn actions(
+    State(s): State<DevInbox>,
+    caller: Option<Extension<VerifiedToken>>,
+    b: Bytes,
+) -> Response {
+    let mut b: ActionsBody = match serde_json::from_slice(&b) {
         Ok(b) => b,
         Err(e) => return problem(StatusCode::BAD_REQUEST, format!("bad body: {e}")),
     };
+    if let Some(Extension(caller)) = caller {
+        if !b.actor.is_empty() && b.actor != caller.created_by {
+            return problem(
+                StatusCode::FORBIDDEN,
+                "the action actor must match the authenticated caller",
+            );
+        }
+        b.actor = caller.created_by;
+    }
+    if b.actor.trim().is_empty() {
+        return problem(StatusCode::BAD_REQUEST, "an action actor is required");
+    }
+    if b.items.iter().collect::<BTreeSet<_>>().len() != b.items.len() {
+        return problem(StatusCode::BAD_REQUEST, "duplicate inbox item");
+    }
     if b.items.is_empty() || b.items.len() > MAX_BULK {
         return problem(
             StatusCode::BAD_REQUEST,
@@ -544,8 +674,8 @@ async fn actions(State(s): State<DevInbox>, b: Bytes) -> Response {
     let mut items = Vec::new();
     for id in &b.items {
         match s.inbox.item(s.tenant, *id).await {
-            Ok(Some(i)) => items.push(i),
-            Ok(None) => return problem(StatusCode::NOT_FOUND, format!("no inbox item {id}")),
+            Ok(Some(i)) if i.group == Some(s.group) => items.push(i),
+            Ok(_) => return problem(StatusCode::NOT_FOUND, format!("no inbox item {id}")),
             Err(e) => return store_error(&e),
         }
     }

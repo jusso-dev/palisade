@@ -1182,17 +1182,47 @@ async fn the_memory_store_keeps_tenants_apart_and_refuses_stale_writes() {
 
 #[tokio::test]
 async fn bulk_approval_through_review_drives_coverage_to_100_percent() {
-    let ev = evidence();
+    let mut observations = Ev::default();
+    let mut events = Vec::new();
+    for n in 1..=50u8 {
+        let name = format!("Application {n}");
+        let vendor = format!("Vendor {n}");
+        let file = format!("application{n}.exe");
+        let path = format!(r"{PF}\App{n}\{file}");
+        let rec = Rec::pe(sha(n), "exe")
+            .name(&file)
+            .signed(&vendor, &name)
+            .product(&vendor, &name, "1.0.0.0");
+        observations = observations.file(&rec, &path, &[1, 2]);
+        for dev in [1u32, 2] {
+            observations = observations.runs(sha(n), dev, 3);
+            events.push(crate::apps::fixture::event("exec.decision", dev, json!({
+                "event_id": uuid(0x0e00_0000 + u32::from(n) * 2 + dev).to_string(),
+                "file": {"path_normalised":path,"hashes":{"sha256":sha(n)},
+                         "device_type":"fixed","user_writable_location":false,
+                         "signers":[{"publisher":vendor,"chain_valid":true}],
+                         "version_info":{"product_name":name,"original_filename":file,"file_version":"1.0.0.0"}}
+            })));
+        }
+    }
+    let mut ev = observations.build();
+    for execution in &mut ev.executions {
+        if execution.device == device(2) {
+            execution.at = at(3 * DAY_SECS);
+        }
+    }
     let a = apps(&ev);
-    let now = at(DAY_SECS);
-    let published = policy(&[], &[4]);
+    let now = at(4 * DAY_SECS);
+    let published = policy(&[], &[]);
     let inbox = MemoryInbox::default();
     let reviews = MemoryReview::default();
     let t = tenant(1);
 
-    // The inbox after learning: 1, 2 and 3 unmanaged, 4 denied.
+    // Each product appears once despite its sightings on two devices.
     let s = run_scan(&ev, Some(&published), now);
-    assert_eq!(s.coverage.apps_unmanaged, 3);
+    assert_eq!(s.coverage.apps_unmanaged, 50);
+    assert_eq!(s.candidates.len(), 50);
+    assert!(s.candidates.windows(2).all(|w| w[0].score >= w[1].score));
     let r = refreshed(&[], &s, now);
     inbox.commit(t, r.items, r.entries).await.unwrap();
 
@@ -1200,21 +1230,40 @@ async fn bulk_approval_through_review_drives_coverage_to_100_percent() {
     let validated = published.clone().validate().unwrap();
     let e = Evaluator::new(&validated).unwrap();
     let recs = recommend(&ev, &a, Some(&e), &Config::default(), now, &mut ids()).recommendations;
+    let destination = Destination {
+        group: Some(group_id()),
+        global: false,
+        devices: 2,
+    };
+    let settings = crate::recommend::guard::Settings::default();
     let checked: Vec<review::Checked<'_>> = recs
         .iter()
-        .map(|r| review::Checked {
-            recommendation: r,
-            guardrails: vec![],
-            simulation: Some(Simulation {
-                events: 6,
-                newly_allowed: 6,
-                ..Simulation::default()
-            }),
-            destination: Destination {
-                group: Some(group_id()),
-                global: false,
-                devices: 2,
-            },
+        .map(|rec| {
+            let files = rec.evidence.files.iter().copied().collect();
+            let simulation = crate::recommend::guard::simulate(
+                &validated,
+                &rec.chosen.rules,
+                &files,
+                &events,
+                &mut ids(),
+            )
+            .unwrap();
+            let context = crate::recommend::guard::Context {
+                evidence: &ev,
+                current: Some(&e),
+                destination: &destination,
+                simulation: Some(&simulation),
+                catalogue: None,
+                provenance: None,
+            };
+            let guardrails = crate::recommend::guard::check(rec, &context, &settings);
+            assert!(guardrails.is_empty(), "{guardrails:?}");
+            review::Checked {
+                recommendation: rec,
+                guardrails,
+                simulation: Some(simulation),
+                destination: destination.clone(),
+            }
         })
         .collect();
     let intake = review::intake(&[], &checked, uuid(900), now, &mut ids());
@@ -1280,7 +1329,7 @@ async fn bulk_approval_through_review_drives_coverage_to_100_percent() {
         now,
         &mut ids(),
     );
-    assert_eq!(r.items.len(), 3);
+    assert_eq!(r.items.len(), 50);
     assert!(
         r.items
             .iter()

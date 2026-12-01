@@ -259,6 +259,24 @@ impl DevServer {
             crate::unlock::UnlockPolicy::default(),
         ));
         let unlock_tokens = Arc::new(crate::token::MemoryTokenStore::default());
+        let inbox_token = crate::token::TokenStore::issue(
+            &*unlock_tokens,
+            crate::token::CreateTokenRequest {
+                tenant: TenantId(tenant),
+                env: "dev".into(),
+                scopes: vec!["inbox:read".into(), "inbox:write".into()],
+                description: "Development inbox operator".into(),
+                created_by: DEV_ADMIN.into(),
+                expires_at: None,
+            },
+            clock.now(),
+        )
+        .map_err(|e| AuthorityError(format!("cannot issue inbox credential: {e}")))?;
+        write(
+            &dir.join("inbox-admin.token"),
+            inbox_token.token.expose(),
+            true,
+        )?;
         let events_file = dir.join(EVENTS_FILE);
         write(&events_file, "", false)?;
         let events = Arc::new(MemoryEvents::with_file(events_file.clone()));
@@ -339,6 +357,7 @@ impl DevServer {
             store: Arc::clone(&self.store),
             events: Arc::clone(&self.events),
             reports: Arc::new(crate::lookback::store::MemoryReports::default()),
+            inbox: self.dev_inbox(tenant, group),
             clock: Arc::clone(&self.clock),
         }
         .routes()
@@ -374,6 +393,14 @@ impl DevServer {
         let (Some(tenant), Ok(group)) = (dev_tenant(), DEV_GROUP.parse::<Uuid7>()) else {
             return axum::Router::new();
         };
+        let inbox = self.dev_inbox(tenant, group);
+        inbox.clone().routes().merge(
+            inbox
+                .admin_routes(Arc::clone(&self.unlock_tokens) as Arc<dyn crate::token::TokenStore>),
+        )
+    }
+
+    fn dev_inbox(&self, tenant: TenantId, group: Uuid7) -> crate::inbox::routes::DevInbox {
         crate::inbox::routes::DevInbox {
             tenant,
             group,
@@ -386,7 +413,6 @@ impl DevServer {
             inbox: Arc::clone(&self.inbox) as Arc<dyn crate::inbox::store::InboxStore>,
             clock: Arc::clone(&self.clock),
         }
-        .routes()
     }
 
     /// The development recommendation run and review routes (#74, #75),

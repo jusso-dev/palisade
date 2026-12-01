@@ -18,12 +18,21 @@ pal fileid hash    <path> --alg sha256,authenticode-sha256,page-sha256,... [--js
 pal fileid certs   <path|dir|catalog> [--which all|leaf|root | --leaf | --root] --out <dir> [--pem]
 pal fileid compare <a> <b> [--json] [--anchor <cert>]...
 pal fileid explain <path> [--json] [--anchor <cert>]...
+pal inbox --token-file <file> [--server <https-origin>] [--ca <root.crt>] list [--status open]
+pal inbox --token-file <file> show <item-uuid>
+pal inbox --token-file <file> act --bulk-file <actions.json>
 pal update keygen  --private <file> --public <file.pem>
 pal update sign    <dir> --version <v> --manifest-version <n> [--expires-days 7]
                          [--channel stable|lts|preview] [--min-from-version <v>]
                          [--requires-reboot] [--release-notes-url <https url>]
 pal update verify  <manifest.json>... --key <update-signing.pem>... [--threshold N] [--require-all]
 ```
+
+`pal inbox` uses the admin HTTPS listener and the system `curl`. The development server
+writes `inbox-admin.token` and `root.crt` in its state directory. Use both files for a local
+session. List and show require `inbox:read`. Actions require `inbox:write`. For example,
+an assignment file contains `{"items":["<item-uuid>"],"action":{"type":"assign","to":"operator"}}`.
+The command prints JSON for each batch and exits with a failure if any item failed.
 
 `pal update` writes, signs and checks the signed update manifests of a release, one per
 architecture (`palisade-<version>-<x64|arm64>-update.json`), in the
