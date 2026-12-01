@@ -11,14 +11,15 @@
 //! at, for the portable decoders in `platform::nt`, which are tested on
 //! every OS. Nothing here interprets those records.
 //!
-//! Every handle is closed on drop. Every call uses the agent's own
-//! security context; no call follows a path.
+//! Every owned handle is closed on drop. Pipe authorization briefly uses
+//! the connected client's security context on the calling thread.
 
 #![allow(unsafe_code)]
 
 pub(crate) mod etw;
 pub(crate) mod eventlog;
 pub(crate) mod network;
+pub(crate) mod pipe;
 pub(crate) mod proxy;
 pub(crate) mod security;
 pub(crate) mod snapshot;
@@ -291,6 +292,10 @@ impl Process {
 
     /// The full Win32 path of the process's image.
     pub(crate) fn image_path(&self) -> io::Result<String> {
+        self.image_name(0)
+    }
+
+    fn image_name(&self, flags: u32) -> io::Result<String> {
         let mut units = 512_usize;
         loop {
             let mut buf = vec![0_u16; units];
@@ -300,7 +305,7 @@ impl Process {
             // writable buffer of `len` UTF-16 units, the size passed, and
             // `len` a live local the OS updates.
             let ok = unsafe {
-                QueryFullProcessImageNameW(self.handle, 0, buf.as_mut_ptr(), &raw mut len)
+                QueryFullProcessImageNameW(self.handle, flags, buf.as_mut_ptr(), &raw mut len)
             };
             if ok != 0 {
                 buf.truncate(usize::try_from(len).unwrap_or(0).min(buf.len()));
@@ -766,21 +771,20 @@ fn aligned_sid(sid: &[u8]) -> Vec<u32> {
 /// Checks the effective caller, including any restricting SIDs or
 /// impersonation token, for local administrator diagnostic access.
 pub(crate) fn has_admin_access() -> io::Result<bool> {
+    admin_membership(std::ptr::null_mut())
+}
+
+// A null token selects the effective caller. Pipe authorization supplies the
+// impersonation token explicitly so this can never fall back to LocalSystem.
+fn admin_membership(token: HANDLE) -> io::Result<bool> {
     use palisade_fileid::fsctx::sid::well_known::{ADMINISTRATORS, LOCAL_SYSTEM};
     for sid in [ADMINISTRATORS, LOCAL_SYSTEM] {
         let mut words = aligned_sid(&sid.to_bytes());
         let mut member = 0;
-        // SAFETY: null selects the calling thread's effective token. The
+        // SAFETY: token is null or a borrowed, live impersonation token. The
         // valid well-known SID is DWORD-aligned and alive throughout the
         // call, and the output is a writable BOOL.
-        if unsafe {
-            CheckTokenMembership(
-                std::ptr::null_mut(),
-                words.as_mut_ptr().cast(),
-                &raw mut member,
-            )
-        } == 0
-        {
+        if unsafe { CheckTokenMembership(token, words.as_mut_ptr().cast(), &raw mut member) } == 0 {
             return Err(io::Error::last_os_error());
         }
         if member != 0 {

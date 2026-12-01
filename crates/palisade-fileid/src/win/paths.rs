@@ -38,6 +38,11 @@ const VOLUME_NAME_DOS: u32 = 0;
 const VOLUME_NAME_GUID: u32 = 1;
 const VOLUME_NAME_NT: u32 = 2;
 
+/// Exact NT device path of an open file, for matching a kernel process image name.
+pub fn native_name(file: &std::fs::File) -> std::io::Result<String> {
+    sys::final_path_by_handle(file, VOLUME_NAME_NT)
+}
+
 /// Expands 8.3 short names with the file system's directory entries.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct OsShortNames;

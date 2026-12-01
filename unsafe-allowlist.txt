@@ -15,6 +15,8 @@
 # Process, token, session and local-group queries for the agent's
 # identity and process backends (#29).
 crates/palisade-agent/src/ffi.rs
+# Connected diagnostic pipe peer identity (#220).
+crates/palisade-agent/src/ffi/pipe.rs
 # The process monitor's ETW session (#59).
 crates/palisade-agent/src/ffi/etw.rs
 # Event Log push subscriptions, channel discovery and rendering (#58).
