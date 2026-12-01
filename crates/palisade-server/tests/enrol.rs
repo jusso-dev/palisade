@@ -2081,9 +2081,9 @@ async fn catalogue_inbox_action_checks_revision_and_creates_pinned_review_rules(
     let row = &rows["items"][0];
     assert_eq!(row["catalogue"]["entry"], "org.example.editor", "{rows}");
     let id = row["id"].as_str().unwrap();
-    let action = |revision: i64, template: &str| {
+    let action = |revision: i64, template: &str, preview: bool| {
         post("/dev/v1/inbox/actions", json!({
-        "items":[id], "actor":"reviewer",
+        "items":[id], "actor":"reviewer", "preview":preview,
         "action":{"type":"approve_catalogue","entry":"org.example.editor","template":template,"revision":revision}
     }).to_string().as_bytes())
     };
@@ -2091,7 +2091,7 @@ async fn catalogue_inbox_action_checks_revision_and_creates_pinned_review_rules(
         send(
             admin(),
             env.admin,
-            &action(revision - 1, "publisher_product_version")
+            &action(revision - 1, "publisher_product_version", false)
         )
         .await
         .unwrap()
@@ -2099,16 +2099,42 @@ async fn catalogue_inbox_action_checks_revision_and_creates_pinned_review_rules(
         409
     );
     assert_eq!(
-        send(admin(), env.admin, &action(revision, "publisher_product"))
-            .await
-            .unwrap()
-            .status,
+        send(
+            admin(),
+            env.admin,
+            &action(revision, "publisher_product", false)
+        )
+        .await
+        .unwrap()
+        .status,
         422
     );
+    let preview = send(
+        admin(),
+        env.admin,
+        &action(revision, "publisher_product_version", true),
+    )
+    .await
+    .unwrap();
+    assert_eq!(preview.status, 200, "{}", preview.body);
+    assert_eq!(
+        preview.json()["review_items"][0]["identity"],
+        "publisher_product_version"
+    );
+    let unchanged = send(
+        admin(),
+        env.admin,
+        &get_request(&format!("/dev/v1/inbox/{id}")),
+    )
+    .await
+    .unwrap()
+    .json();
+    assert_eq!(unchanged["item"]["status"], "open");
+    assert_eq!(unchanged["review_items"], json!([]));
     let reply = send(
         admin(),
         env.admin,
-        &action(revision, "publisher_product_version"),
+        &action(revision, "publisher_product_version", false),
     )
     .await
     .unwrap();

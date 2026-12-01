@@ -665,8 +665,7 @@ async fn review_for(
     s: &DevInbox,
     w: &World,
     files: &BTreeSet<Sha256Hex>,
-    selection: Option<(&str, crate::catalogue::RuleTemplate, i64)>,
-    identity: Option<ApprovalIdentity>,
+    action: &ActionBody,
     preview: bool,
     now: Timestamp,
 ) -> Result<Vec<review::Item>, Fail> {
@@ -683,7 +682,10 @@ async fn review_for(
         ),
         ..recommend::Config::default()
     };
-    if let Some(identity) = identity {
+    if let ActionBody::Approve {
+        identity: Some(identity),
+    } = action
+    {
         config.allowed = [identity.identity()].into();
     }
     let mut ids = Ids::new(now);
@@ -696,8 +698,14 @@ async fn review_for(
         now,
         &mut new,
     );
-    if let Some((entry_id, template, revision)) = selection {
-        if revision != w.catalogue_revision {
+    if let ActionBody::ApproveCatalogue {
+        entry,
+        template,
+        revision,
+    } = action
+    {
+        let entry_id = entry.as_str();
+        if *revision != w.catalogue_revision {
             return Err(Box::new(problem(
                 StatusCode::CONFLICT,
                 "the catalogue has changed",
@@ -729,7 +737,7 @@ async fn review_for(
                     "every proposed file must match the selected catalogue entry",
                 ));
             }
-            recommend::select_template(rec, entry, template, &w.evidence, &config, now, &mut new)
+            recommend::select_template(rec, entry, *template, &w.evidence, &config, now, &mut new)
                 .map_err(|message| fail(&message))?;
         }
     }
@@ -903,15 +911,6 @@ async fn actions(
     }
     let linked = match (&b.action, &w) {
         (action @ (ActionBody::Approve { .. } | ActionBody::ApproveCatalogue { .. }), Some(w)) => {
-            let (selection, identity) = match action {
-                ActionBody::ApproveCatalogue {
-                    entry,
-                    template,
-                    revision,
-                } => (Some((entry.as_str(), *template, *revision)), None),
-                ActionBody::Approve { identity } => (None, *identity),
-                _ => unreachable!(),
-            };
             let files: BTreeSet<Sha256Hex> = items
                 .iter()
                 .filter(|i| {
@@ -919,7 +918,7 @@ async fn actions(
                 })
                 .flat_map(|i| i.files.iter().copied())
                 .collect();
-            match review_for(&s, w, &files, selection, identity, b.preview, now).await {
+            match review_for(&s, w, &files, action, b.preview, now).await {
                 Ok(l) => l,
                 Err(r) => return *r,
             }

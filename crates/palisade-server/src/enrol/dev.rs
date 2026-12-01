@@ -264,8 +264,16 @@ impl DevServer {
         ));
         let unlock_tokens = Arc::new(crate::token::MemoryTokenStore::default());
         for (feature, description, scopes) in [
-            ("catalogue", "Development catalogue administrator", ["catalogue:read", "catalogue:write"]),
-            ("inbox", "Development inbox operator", ["inbox:read", "inbox:write"]),
+            (
+                "catalogue",
+                "Development catalogue administrator",
+                ["catalogue:read", "catalogue:write"],
+            ),
+            (
+                "inbox",
+                "Development inbox operator",
+                ["inbox:read", "inbox:write"],
+            ),
         ] {
             let issued = crate::token::TokenStore::issue(
                 &*unlock_tokens,
@@ -280,7 +288,11 @@ impl DevServer {
                 clock.now(),
             )
             .map_err(|e| AuthorityError(format!("cannot issue {feature} credential: {e}")))?;
-            write(&dir.join(format!("{feature}-admin.token")), issued.token.expose(), true)?;
+            write(
+                &dir.join(format!("{feature}-admin.token")),
+                issued.token.expose(),
+                true,
+            )?;
         }
         let events_file = dir.join(EVENTS_FILE);
         write(&events_file, "", false)?;
