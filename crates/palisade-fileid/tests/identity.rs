@@ -556,6 +556,7 @@ fn path_strength_follows_proven_writability() {
     drop(dir);
     let volume = |location: &str| {
         Field::Computed(palisade_fileid::identity::VolumeSummary {
+            mount_root: None,
             fs_type: Some("ntfs".to_owned()),
             location: location.to_owned(),
             drive_type: None,

@@ -31,6 +31,7 @@ use crate::fsctx::streams::{FsStreams, sniff_stream};
 /// `VOLUME_NAME_DOS` and `VOLUME_NAME_GUID` for `GetFinalPathNameByHandleW`.
 const VOLUME_NAME_DOS: u32 = 0;
 const VOLUME_NAME_GUID: u32 = 1;
+const ERROR_PATH_NOT_FOUND: i32 = 3;
 
 /// `FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT`, with
 /// anonymous impersonation if the path leads to a named pipe.
@@ -216,7 +217,13 @@ pub fn read_details(ctx: &mut FsContext, path: &Path, file: &File) {
 /// for any name on a volume whose upcase table is not known to be the
 /// standard one ([`super::volume::folds_as_standard`]).
 pub fn final_path_of(file: &File) -> io::Result<crate::fsctx::NormalizedPath> {
-    let text = sys::final_path_by_handle(file, VOLUME_NAME_DOS)?;
+    let text = match sys::final_path_by_handle(file, VOLUME_NAME_DOS) {
+        Ok(path) => path,
+        Err(e) if e.raw_os_error() == Some(ERROR_PATH_NOT_FOUND) => {
+            folder_mounted_final_path(file)?
+        }
+        Err(e) => return Err(e),
+    };
     let mut normalized = crate::fsctx::normalize_win32(&text)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     normalized.mark_long_names_verified();
@@ -225,6 +232,54 @@ pub fn final_path_of(file: &File) -> io::Result<crate::fsctx::NormalizedPath> {
         normalized.mark_fold_unknown();
     }
     Ok(normalized)
+}
+
+/// The relative suffix is returned by the kernel for this handle. A
+/// folder-mounted volume therefore yields its mount folder, not the host drive.
+pub(crate) fn mount_root_of(file: &File, final_name: &str) -> Option<String> {
+    let guid_name = sys::final_path_by_handle(file, VOLUME_NAME_GUID).ok()?;
+    let (root, guid_root) = crate::fsctx::vars::bound_mount_root(final_name, &guid_name)?;
+    let mounts = sys::volume_mount_paths(&guid_root).ok()?;
+    // Recheck membership so a renamed file or reassigned mount cannot
+    // publish a lexical prefix belonging to a different disk.
+    mounts
+        .into_iter()
+        .filter_map(|path| crate::fsctx::normalize_win32(&path).ok())
+        .any(|path| path.to_win32_string() == root)
+        .then_some(root)
+}
+
+/// A local volume may be mounted only in a folder. Bind an OS-listed mount
+/// name back to the original handle and stream before accepting its path.
+fn folder_mounted_final_path(file: &File) -> io::Result<String> {
+    let unavailable = || io::Error::other("no verified folder mount for open file");
+    let id = file_id(file).ok_or_else(unavailable)?;
+    let guid_name = sys::final_path_by_handle(file, VOLUME_NAME_GUID)?;
+    let volume = super::file::volume_root(file)?;
+    let relative = guid_name
+        .strip_prefix(&volume)
+        .filter(|r| r.starts_with('\\') && !r.starts_with(r"\\"))
+        .ok_or_else(unavailable)?;
+    let mut mounts = sys::volume_mount_paths(&format!("{volume}\\"))?;
+    mounts.sort();
+    for root in mounts {
+        if !crate::fsctx::normalize_win32(&root)
+            .is_ok_and(|p| matches!(p.root(), crate::fsctx::Root::Drive(_)) && p.stream().is_none())
+        {
+            continue;
+        }
+        let candidate = format!(r"\\?\{}{}", root.trim_end_matches('\\'), relative);
+        let Ok(again) = open_link_target(Path::new(&candidate)) else {
+            continue;
+        };
+        if file_id(&again) == Some(id)
+            && sys::final_path_by_handle(&again, VOLUME_NAME_GUID)
+                .is_ok_and(|name| name == guid_name)
+        {
+            return Ok(candidate);
+        }
+    }
+    Err(unavailable())
 }
 
 /// The mark of the web of the open `file`: its `Zone.Identifier` stream,
@@ -432,6 +487,21 @@ mod tests {
         let meta = ctx.meta.unwrap();
         assert!(meta.file_id.is_some() && meta.usn.is_some(), "{meta:?}");
         assert!(!meta.attributes.reparse_point());
+    }
+
+    #[test]
+    fn mount_manager_name_reopens_the_same_synthetic_file() {
+        let dir = scratch("mount");
+        let path = dir.0.join("sample.bin");
+        std::fs::write(&path, b"test fixture").unwrap();
+        let file = File::open(&path).unwrap();
+        let resolved = folder_mounted_final_path(&file).unwrap();
+        assert_eq!(
+            file_id(&open_link_target(Path::new(&resolved)).unwrap()),
+            file_id(&file)
+        );
+        let normalized = final_path_of(&file).unwrap().to_win32_string();
+        assert!(mount_root_of(&file, &normalized).is_some());
     }
 
     #[test]

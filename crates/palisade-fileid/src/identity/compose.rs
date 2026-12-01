@@ -1252,7 +1252,13 @@ fn read_fs_details(
     };
 
     let vol = volume::read_volume(file);
-    id.fs.volume = Field::Computed(volume_summary(&vol));
+    let mut summary = volume_summary(&vol);
+    if let Some(name) = id.fs.path.computed().and_then(|p| p.final_path.as_deref())
+        && final_path.as_deref().is_ok_and(|current| current == name)
+    {
+        summary.mount_root = links::mount_root_of(file, name);
+    }
+    id.fs.volume = Field::Computed(summary);
 
     let mut names = NameCache::default();
     let local = matches!(
@@ -1379,6 +1385,7 @@ fn read_fs_details(
 fn volume_summary(v: &crate::fsctx::VolumeInfo) -> super::record::VolumeSummary {
     use crate::fsctx::FsType;
     super::record::VolumeSummary {
+        mount_root: None,
         fs_type: v.fs_type.as_ref().map(|f| match f {
             FsType::Other(name) => name.clone(),
             other => snake(&format!("{other:?}")),

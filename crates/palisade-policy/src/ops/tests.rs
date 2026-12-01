@@ -1086,6 +1086,44 @@ fn removable_and_hot_variables() {
 }
 
 #[test]
+fn observed_media_mount_scopes_positive_and_negative_operators() {
+    use crate::facts::{MediaMount, PathVariable};
+    let vars = PathVariables::new().with(PathVariable::Removable, &[r"C:\Tools"]);
+    let ctx = deny_ctx(&vars);
+    let yes = compile(Field::PathFull, Operator::Equals, &[r"%REMOVABLE%\a.exe"]);
+    let no = compile(
+        Field::PathFull,
+        Operator::NotEquals,
+        &[r"%REMOVABLE%\a.exe"],
+    );
+    for (root, removable, positive, negative) in [
+        (Some(r"C:\Tools"), Some(true), Match, NoMatch),
+        (Some(r"C:\"), Some(true), NoMatch, Match),
+        (Some(r"C:\Tools"), Some(false), NoMatch, Match),
+        (None, Some(false), Unknown, Unknown),
+        (Some(r"C:\Tools"), None, Unknown, Unknown),
+    ] {
+        let mut path = PathFact::new(r"C:\Tools\a.exe", &VolumeMap::new());
+        path.media_mount = Some(MediaMount {
+            root: root.map(str::to_owned),
+            removable,
+            hot: None,
+        });
+        let facts = ObjectFacts::new().with_path(path);
+        assert_eq!(
+            yes.eval(&facts, &ctx).result,
+            positive,
+            "{root:?} {removable:?}"
+        );
+        assert_eq!(
+            no.eval(&facts, &ctx).result,
+            negative,
+            "{root:?} {removable:?}"
+        );
+    }
+}
+
+#[test]
 fn allow_rules_only_trust_paths_on_a_fixed_volume() {
     // #328: an ACL only protects a path on a local fixed disk.
     use crate::unknown::VolumeKind;

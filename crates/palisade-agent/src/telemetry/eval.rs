@@ -790,8 +790,18 @@ impl ExecutionEvaluator {
             return (None, empty, decision);
         };
 
+        let refresh_volume = snap
+            .evaluator()
+            .required_facts()
+            .reads
+            .intersects(FactSet::VOLUME);
         let cache_key = IdentityCacheKey::new(path, pe_hint);
-        let (mut have_tiers, mut identity) = {
+        // A drive or folder mount can be reassigned between two launches
+        // with the same name and PE header. Read volume-sensitive decisions
+        // from a fresh open, including after a failed read.
+        let (mut have_tiers, mut identity) = if refresh_volume {
+            (Tiers::EMPTY, None)
+        } else {
             let mut cache = self.cache.lock().unwrap_or_else(PoisonError::into_inner);
             match cache.get(&cache_key) {
                 Some((tiers, id)) => (tiers, Some(id)),
@@ -849,7 +859,7 @@ impl ExecutionEvaluator {
                     let next_tiers = have_tiers.union(to_fetch);
                     let fetched = self.identifier.identify(path, next_tiers, &admin_sids);
                     have_tiers = next_tiers;
-                    match (identity.as_mut(), fetched) {
+                    match (identity.as_mut().filter(|_| !refresh_volume), fetched) {
                         (Some(existing), Some(newer)) => {
                             let now_secs = self.clock.now_utc().0.div_euclid(1_000_000);
                             let merge_ctx = IdentityContext {

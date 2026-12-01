@@ -208,6 +208,7 @@ impl FileIdentifier for SyntheticFileIdentifier {
             final_fold_unknown: false,
         });
         id.fs.volume = Field::Computed(VolumeSummary {
+            mount_root: None,
             fs_type: Some("ntfs".to_owned()),
             location: "os_volume".to_owned(),
             drive_type: Some("fixed".to_owned()),
@@ -313,6 +314,124 @@ fn proc_info(pid: u32, path: &str) -> ProcInfo {
         ..TokenFacts::default()
     };
     p
+}
+
+#[test]
+fn live_evaluation_refreshes_media_mounted_in_a_folder() {
+    use palisade_policy::decision::ReasonCode;
+    use palisade_policy::test_util::all;
+
+    use palisade_policy::facts::PathVariable;
+    const ROOT: &str = r"C:\Media\External";
+    const OPTICAL: usize = 0;
+    const FIXED: usize = 1;
+    const NO_ROOT: usize = 2;
+    const UNREADABLE: usize = 3;
+    const PARENT_MOUNT: usize = 4;
+    const PATH: &str = r"C:\Media\External\Tools\sample.exe";
+
+    #[derive(Debug)]
+    struct MountedMedia {
+        files: SyntheticFileIdentifier,
+        generation: AtomicUsize,
+    }
+
+    impl FileIdentifier for MountedMedia {
+        fn identify(&self, path: &str, tiers: Tiers, admins: &AdminSids) -> Option<FileIdentity> {
+            let mut id = self.files.identify(path, tiers, admins)?;
+            if !tiers.contains(palisade_fileid::identity::Tier::Context) {
+                id.fs.volume = Field::NotRequested;
+            } else if let Field::Computed(v) = &mut id.fs.volume {
+                let generation = self.generation.load(Ordering::Relaxed);
+                if generation == UNREADABLE {
+                    return None;
+                }
+                v.location = if generation == FIXED {
+                    "other_fixed"
+                } else {
+                    "optical"
+                }
+                .into();
+                v.mount_root = match generation {
+                    NO_ROOT => None,
+                    PARENT_MOUNT => Some(r"C:\Media".into()),
+                    _ => Some(ROOT.into()),
+                };
+                v.is_hotplug = Some(generation != FIXED);
+            }
+            Some(id)
+        }
+    }
+
+    let doc = PolicyBuilder::new()
+        .rule_set(RuleSetBuilder::blocklist(1).rule(RuleBuilder::deny(
+            7,
+            all(vec![
+                criterion(
+                    PolicyField::PathDirectory,
+                    Operator::StartsWith,
+                    &[r"%HOT%\Tools"],
+                ),
+                criterion(
+                    PolicyField::PathFull,
+                    Operator::Wildcard,
+                    &[r"%REMOVABLE%\Tools\*.exe"],
+                ),
+            ]),
+        )))
+        .build();
+    let dir = TempDir::new("mounted-media");
+    let cache = activate_policy(dir.path(), doc, 7);
+    let mut files = SyntheticFileIdentifier::new();
+    files.add(PATH, PeBuilder::default().build(), None);
+    let id = Arc::new(MountedMedia {
+        files,
+        generation: AtomicUsize::new(OPTICAL),
+    });
+    let trusted = Arc::new(TrustedTime::new());
+    trusted.anchor(
+        Timestamp::from_unix_micros(Y2030_MICROS).unwrap(),
+        MonotonicTime(1_000_000),
+    );
+    let eval = ExecutionEvaluator::new(
+        cache,
+        id.clone(),
+        Arc::new(FixedTestClock {
+            utc: Y2030_MICROS,
+            mono: 1_000_000,
+        }),
+        VolumeMap::new(),
+        // Deliberately stale ambient roots must never restore missing or moved media.
+        PathVariables::new()
+            .with(PathVariable::Hot, &[ROOT])
+            .with(PathVariable::Removable, &[ROOT]),
+    )
+    .with_trusted_time(trusted);
+    for (i, expect) in [
+        (OPTICAL, true),
+        (FIXED, false),
+        (NO_ROOT, false),
+        (UNREADABLE, false),
+        (PARENT_MOUNT, false),
+        (OPTICAL, true),
+    ] {
+        id.generation.store(i, Ordering::Relaxed);
+        let before = id.files.calls();
+        let out = eval.evaluate_event(&TelemetryEvent::ProcessStart {
+            process: Box::new(proc_info(120, PATH)),
+            ancestry: vec![],
+        });
+        let reason = out.decision.unwrap().reason_code();
+        assert_eq!(
+            reason == ReasonCode::ExplicitDeny,
+            expect,
+            "generation {i}: {reason:?}"
+        );
+        assert!(
+            id.files.calls() >= before + 2,
+            "each launch requests fresh context"
+        );
+    }
 }
 
 #[test]

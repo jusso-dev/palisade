@@ -135,6 +135,7 @@ fn with_fs(mut id: FileIdentity, location: &str, path_user_writable: bool) -> Fi
         final_fold_unknown: false,
     });
     id.fs.volume = Field::Computed(VolumeSummary {
+        mount_root: None,
         fs_type: Some("ntfs".into()),
         location: location.into(),
         drive_type: Some("fixed".into()),
@@ -556,6 +557,23 @@ fn path_facts_map_from_the_context_tier() {
             want == Some(VolumeKind::Fixed),
             "{location}"
         );
+    }
+
+    // A mount must contain the opened final name on a component boundary.
+    for (root, bound) in [
+        (r"C:\", Some(r"C:\")),
+        (r"C:\Tools", Some(r"C:\Tools")),
+        (r"C:\Tool", None),
+        (r"C:\Other", None),
+        (r"D:\", None),
+        (r"\\server\Tools", None),
+    ] {
+        let mut id = with_fs(base.clone(), "removable", false);
+        if let Field::Computed(v) = &mut id.fs.volume {
+            v.mount_root = Some(root.to_owned());
+        }
+        let mount = bridge(&id).facts.path.unwrap().media_mount.unwrap();
+        assert_eq!(mount.root.as_deref(), bound, "{root}");
     }
 
     // User-writable, or a non-administrator can change the ACL: not proven.

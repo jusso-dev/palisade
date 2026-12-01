@@ -573,6 +573,7 @@ pub fn object_key(
                 p.volume,
                 p.drive_type.as_deref(),
                 p.bus.as_deref(),
+                &p.media_mount,
             )
                 .hash(&mut h);
             p.alias

@@ -578,6 +578,9 @@ fn path(id: &FileIdentity, volumes: &VolumeMap, out: &mut Bridged) {
     };
     // The OS expands every short name in a final path.
     let mut fact = PathFact::new(final_path, volumes);
+    // Endpoint media evidence belongs to this file. A failed or pending
+    // volume query must not inherit roots from another evaluation source.
+    fact.media_mount = Some(palisade_policy::facts::MediaMount::default());
     fact.fold_unknown = info.final_fold_unknown;
     fact.case_sensitive_dir = !info.final_case_sensitive.is_empty();
     // A stream whose final path lost its stream would read as its host.
@@ -596,6 +599,27 @@ fn path(id: &FileIdentity, volumes: &VolumeMap, out: &mut Bridged) {
             "network" => Some(VolumeKind::Network),
             _ => None,
         };
+        fact.media_mount = Some(palisade_policy::facts::MediaMount {
+            root: v.mount_root.as_deref().and_then(|root| {
+                let root = palisade_core::path::normalize(root);
+                let suffix = fact
+                    .path
+                    .as_str()
+                    .strip_prefix(root.as_str().trim_end_matches('\\'))?;
+                (root.kind() == palisade_core::path::PathKind::Drive
+                    && root.stream().is_none()
+                    && (suffix.is_empty() || suffix.starts_with('\\')))
+                .then(|| root.as_str().to_owned())
+            }),
+            removable: match v.location.as_str() {
+                "removable" | "optical" => Some(true),
+                "os_volume" | "other_fixed" | "ram_disk" | "virtual_disk" | "network" => {
+                    Some(false)
+                }
+                _ => None,
+            },
+            hot: v.is_hotplug,
+        });
         fact.drive_type = known(v.drive_type.as_deref());
         fact.bus = known(v.bus_type.as_deref());
     }
