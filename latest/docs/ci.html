@@ -36,7 +36,7 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-86a4253d.js";
+            window.path_to_searchindex_js = "../searchindex-c53a8c09.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-36291b1a.js"></script>
@@ -333,7 +333,8 @@ move the tag), and they run only on <code>push</code> to <code>main</code>, neve
 never runs with it. <code>snapshot-prepare</code> creates the release on first use and marks it as being
 updated, <code>snapshot</code> builds and uploads each architecture's package on its own runner, and
 <code>snapshot-finish</code> checks that <code>main</code> still points at the commit (a re-run of an older run's
-job keeps that run's commit, and must not publish over a newer snapshot) and that all four
+job keeps that run's commit, and must not publish over a newer snapshot; if <code>main</code> has moved
+on, the job skips and succeeds, since a newer run publishes) and that all four
 files are there, then points the tag at the commit, removes older files and writes the notes.
 <code>snapshot-prepare</code> stops on any release lookup failure other than "not found", so an API error
 never creates a release or moves the tag. The commands are in <code>.github/scripts/main-snapshot.sh</code>, which uses
