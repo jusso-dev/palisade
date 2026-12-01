@@ -1034,6 +1034,61 @@ async fn dev_routes_capture_drift_and_alert() {
 }
 
 #[tokio::test]
+async fn pinned_scan_import_previews_only_reviewable_hash_proposals() {
+    use palisade_proto::discovery::scan::archive;
+
+    let app = dev().routes.routes();
+    let scan = scan_json();
+    let signed = archive::pack(scan.as_bytes(), &Limits::DEFAULT).unwrap();
+    let pin = signed.key_sha256;
+    let endpoint = format!("/dev/v1/baselines/import?name=offline&scan_key_sha256={pin}");
+    assert_eq!(
+        call(&app, post(&endpoint, scan)).await.0,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    let unpinned = format!(
+        "/dev/v1/baselines/import?name=offline&scan_key_sha256={}",
+        sha(9)
+    );
+    assert_eq!(
+        call(&app, post(&unpinned, signed.bytes.clone())).await.0,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    let (status, body, _) = call(&app, post(&endpoint, signed.bytes)).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let baseline = &body["baseline"];
+    assert_eq!(baseline["source"], "offline_scan");
+    assert_eq!(baseline["confidence"], 60);
+    assert_eq!(baseline["version"], 1);
+    let id = baseline["id"].as_str().unwrap();
+    let (status, result, _) = call(
+        &app,
+        get(&format!(
+            "/dev/v1/baselines/{id}/recommendations?simulate=true"
+        )),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    assert_eq!(
+        result["inventory_preview"],
+        serde_json::json!({"would_allow": 2, "would_block": 0, "unsupported": 0})
+    );
+    let recs = result["recommendations"].as_array().unwrap();
+    assert!(!recs.is_empty());
+    for rec in recs {
+        assert_eq!(rec["proposal"]["chosen"]["identity"], "hash");
+        assert_eq!(rec["proposal"]["auto_approvable"], false);
+        assert!(
+            rec["guardrails"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|g| g["severity"] == "hold")
+        );
+    }
+}
+
+#[tokio::test]
 async fn dev_routes_import_list_diff_and_recommend() {
     let d = dev();
     let app = d.routes.clone().routes();

@@ -172,6 +172,41 @@ pub fn propose(
     (out, ev)
 }
 
+/// The chosen proposals evaluated in an isolated enforce-mode allowlist against
+/// the baseline's distinct file identities. This previews inventory coverage.
+#[derive(Default, Serialize)]
+pub(super) struct InventoryPreview {
+    would_allow: usize,
+    would_block: usize,
+    unsupported: usize,
+}
+
+pub(super) fn preview_inventory(
+    proposals: &[Proposal],
+    evidence: &Evidence,
+) -> Result<InventoryPreview, String> {
+    use crate::recommend::draft;
+    use palisade_policy::evaluate::Evaluator;
+
+    let rules = proposals
+        .iter()
+        .flat_map(|p| p.recommendation.chosen.rules.iter().cloned())
+        .collect::<Vec<_>>();
+    let policy = draft::validate(&rules).map_err(|e| e.join(", "))?;
+    let evaluator = Evaluator::new(&policy).map_err(|e| e.to_string())?;
+    let mut preview = InventoryPreview::default();
+    for file in evidence.files.values() {
+        if draft::object_type(file).is_none() {
+            preview.unsupported += 1;
+        } else if draft::allows(&evaluator, file, None) {
+            preview.would_allow += 1;
+        } else {
+            preview.would_block += 1;
+        }
+    }
+    Ok(preview)
+}
+
 /// The guardrail results of a proposal ([`guard::check`]), plus a `G019`
 /// (`imported_only_evidence`, floor `hold`) result for one that is not
 /// auto-approvable. Because `G019` has floor `Hold`, an imported or partial

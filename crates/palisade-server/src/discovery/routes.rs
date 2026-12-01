@@ -8,7 +8,9 @@
 //!
 //! - `POST /dev/v1/discovery/imports?source=evtx|csv|osquery|offline_scan&file_name=...[&device=...]`
 //!   with the file as the body: imports it and answers `201` with the
-//!   audit line, counts and the rejected rows. A CSV upload may name a
+//!   audit line, counts and the rejected rows. An offline scan accepts a
+//!   signed .palscan archive or inventory JSON. Optional `scan_key_sha256`
+//!   pins the scanner public key and requires an archive. A CSV upload may name a
 //!   column profile as JSON in the `x-palisade-csv-profile` header.
 //! - `GET /dev/v1/discovery/imports`: the audit lines, newest first.
 //! - `GET /dev/v1/discovery/imports/{id}`: one import, items and all.
@@ -181,6 +183,13 @@ async fn upload(
         return problem(StatusCode::INTERNAL_SERVER_ERROR, "no import ID");
     };
     let device = get("device");
+    let scan_key_sha256 = match get("scan_key_sha256")
+        .map(|pin| pin.parse::<Sha256Hex>())
+        .transpose()
+    {
+        Ok(pin) => pin,
+        Err(_) => return problem(StatusCode::BAD_REQUEST, "invalid scan_key_sha256"),
+    };
     let (mappings, limits) = (Arc::clone(&s.mappings), s.limits);
     let imported = tokio::task::spawn_blocking(move || {
         let up = Upload {
@@ -191,6 +200,7 @@ async fn upload(
             at,
             device_name: device.as_deref(),
             csv_profile: profile.as_ref(),
+            scan_key_sha256,
         };
         run(&up, &body, &mappings, limits)
     })

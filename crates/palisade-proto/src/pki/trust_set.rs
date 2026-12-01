@@ -243,7 +243,11 @@ impl List {
             Domain::Unlock => Some(Self::Unlock),
             // Update keys come from the update root the pointer names, and
             // device keys are in no list.
-            Domain::Enrol | Domain::Renew | Domain::Update | Domain::Catalogue => None,
+            Domain::Enrol
+            | Domain::Renew
+            | Domain::Update
+            | Domain::Catalogue
+            | Domain::OfflineScan => None,
         }
     }
 }

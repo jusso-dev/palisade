@@ -28,8 +28,8 @@ enum Command {
         #[command(subcommand)]
         command: fileid::Command,
     },
-    /// Scan local files or directories and emit a `palisade.offline-scan.v1`
-    /// offline inventory document for air-gapped discovery (#73).
+    /// Scan local files or directories for air-gapped discovery. Use --out scan.palscan
+    /// to sign and compress the inventory.
     Scan(scan::ScanArgs),
     /// Explain the active policy decision for a file and record its redacted trace.
     Explain {

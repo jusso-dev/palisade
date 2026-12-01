@@ -176,6 +176,8 @@ pub struct Upload<'a> {
     pub device_name: Option<&'a str>,
     /// A CSV column profile; `None` is the built-in one.
     pub csv_profile: Option<&'a parse::csv::Profile>,
+    /// Optional out-of-band pin for the public key of a signed offline scan.
+    pub scan_key_sha256: Option<Sha256Hex>,
 }
 
 /// The longest file name or uploader kept, in characters.
@@ -203,6 +205,11 @@ pub fn run(
     mappings: &MappingSet,
     limits: Limits,
 ) -> Result<Import, ImportError> {
+    if upload.scan_key_sha256.is_some() && upload.source != DiscoverySource::OfflineScan {
+        return Err(ImportError::Format(
+            "a scan key pin requires an offline scan".into(),
+        ));
+    }
     let file_name = label_text("the file name", upload.file_name)?;
     let uploaded_by = label_text("the uploader", upload.uploaded_by)?;
     let device_name = upload
@@ -227,7 +234,7 @@ pub fn run(
             device_name,
         ),
         DiscoverySource::OfflineScan => {
-            let scan = parse::scan::import(data, limits)?;
+            let scan = parse::scan::import_with_key(data, limits, upload.scan_key_sha256)?;
             (scan.outcome, Some(scan.device.name))
         }
     };

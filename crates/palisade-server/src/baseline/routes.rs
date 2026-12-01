@@ -15,13 +15,14 @@
 //!   and stores the two preset reports for it (daily drift of the device's
 //!   group, and new executables). `201` with the summary.
 //! - `POST /dev/v1/baselines/import?name=...` with a
-//!   `palisade.offline-scan.v1` file as the body: imports it as a baseline
-//!   at offline-scan confidence.
+//!   signed .palscan archive or inventory JSON as the body. Optional
+//!   `scan_key_sha256` pins the scanner public key and requires an archive.
 //! - `GET /dev/v1/baselines` and `GET /dev/v1/baselines/{id}`.
 //! - `GET /dev/v1/baselines/{a}/diff/{b}`: what image `b` changes against
 //!   image `a`.
 //! - `GET /dev/v1/baselines/{id}/recommendations`: the baseline's rule
-//!   proposals, with their guardrail results. Proposals only.
+//!   proposals and guardrail results. Add `?simulate=true` to preview the proposed
+//!   allowlist against the baseline's distinct file identities.
 //! - `POST /dev/v1/baselines/{id}/trust-source` with `{"target_arch":"x64"}`:
 //!   compile rules for review from a complete device capture of matching architecture.
 //! - `GET /dev/v1/baselines/{id}/drift?device=<id>`: one device against it
@@ -423,12 +424,22 @@ async fn import_scan(
         return problem(StatusCode::BAD_REQUEST, "`name` is required");
     };
     let limits = s.limits;
+    let scan_key_sha256 = match q
+        .get("scan_key_sha256")
+        .map(|pin| pin.parse::<Sha256Hex>())
+        .transpose()
+    {
+        Ok(pin) => pin,
+        Err(_) => return problem(StatusCode::BAD_REQUEST, "invalid scan_key_sha256"),
+    };
     let parsed = tokio::task::spawn_blocking(move || {
-        palisade_proto::discovery::scan::import(&body, limits).map(|scan| {
-            use sha2::Digest as _;
-            let digest: [u8; 32] = sha2::Sha256::digest(&body).into();
-            (scan, Sha256Hex::from_bytes(digest))
-        })
+        palisade_proto::discovery::scan::import_with_key(&body, limits, scan_key_sha256).map(
+            |scan| {
+                use sha2::Digest as _;
+                let digest: [u8; 32] = sha2::Sha256::digest(&body).into();
+                (scan, Sha256Hex::from_bytes(digest))
+            },
+        )
     })
     .await;
     let (scan, file_sha) = match parsed {
@@ -576,7 +587,16 @@ async fn trust_source(
     }
 }
 
-async fn recommendations(State(s): State<DevBaselines>, Path(id): Path<String>) -> Response {
+async fn recommendations(
+    State(s): State<DevBaselines>,
+    Path(id): Path<String>,
+    RawQuery(raw): RawQuery,
+) -> Response {
+    let simulate = match query(raw.as_deref()).get("simulate").map(String::as_str) {
+        None | Some("false") => false,
+        Some("true") => true,
+        Some(_) => return problem(StatusCode::BAD_REQUEST, "`simulate` must be true or false"),
+    };
     let b = match load(&s, &id).await {
         Ok(b) => b,
         Err(r) => return r.into_response(),
@@ -611,12 +631,19 @@ async fn recommendations(State(s): State<DevBaselines>, Path(id): Path<String>) 
                 })
             })
             .collect();
-        (!failed).then_some(out)
+        if failed {
+            return Err("no rule IDs".to_owned());
+        }
+        let mut response = json!({ "recommendations": out });
+        if simulate {
+            response["inventory_preview"] = json!(source::preview_inventory(&proposals, &ev)?);
+        }
+        Ok(response)
     })
     .await;
     match ran {
-        Ok(Some(out)) => axum::Json(json!({ "recommendations": out })).into_response(),
-        Ok(None) => problem(StatusCode::INTERNAL_SERVER_ERROR, "no rule IDs"),
+        Ok(Ok(response)) => axum::Json(response).into_response(),
+        Ok(Err(reason)) => problem(StatusCode::INTERNAL_SERVER_ERROR, reason),
         Err(_) => problem(StatusCode::INTERNAL_SERVER_ERROR, "the run failed"),
     }
 }

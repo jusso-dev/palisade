@@ -42,19 +42,23 @@ pub fn encode(body: &[u8], limit: usize) -> Option<Vec<u8>> {
 ///
 /// Refuses malformed, truncated, concatenated, oversized or trailing data.
 pub fn decode(wire: &[u8], limit: usize) -> io::Result<Vec<u8>> {
-    let limit = limit.min(MAX_UPLOAD);
+    decode_frame(wire, limit.min(MAX_UPLOAD), MAX_UPLOAD)
+}
+
+/// Read exactly one frame within a caller-specific byte limit and window budget.
+pub(crate) fn decode_frame(wire: &[u8], limit: usize, window: usize) -> io::Result<Vec<u8>> {
     if wire.len() > limit {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "encoded upload too large",
         ));
     }
-    let mut decoder = StreamingDecoder::new_with_max_window_size(wire, MAX_UPLOAD as u64)
+    let mut decoder = StreamingDecoder::new_with_max_window_size(wire, window as u64)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     let mut clear = Vec::new();
     decoder
         .by_ref()
-        .take(limit as u64 + 1)
+        .take((limit as u64).saturating_add(1))
         .read_to_end(&mut clear)?;
     let (trailing, frame) = decoder.into_parts();
     if clear.len() > limit
