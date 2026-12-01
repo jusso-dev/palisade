@@ -12,7 +12,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use palisade_proto::comms::repo::{IdentityContent, Observation};
-use palisade_proto::events::{DeviceType, Event, EventType, HostId, Outcome, Sha256Hex, Timestamp};
+use palisade_proto::events::{
+    DeviceType, Event, EventType, HostId, Outcome, Sha256Hex, Timestamp, Uuid7,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
@@ -266,6 +268,7 @@ impl Execution {
             EventType::ExecDecision
             | EventType::DriverDecision
             | EventType::InstallerDecision
+            | EventType::PackagedAppDecision
             | EventType::ScriptDecision => false,
             _ => return None,
         };
@@ -313,11 +316,21 @@ pub struct Evidence {
     pub files: BTreeMap<Sha256Hex, FileFacts>,
     /// Where each file was seen.
     pub sightings: BTreeMap<Sha256Hex, Vec<Sighting>>,
+    /// Server edition in each host's latest OS report, ordered by event time and ID.
+    server_os: BTreeMap<HostId, (Timestamp, Uuid7, bool)>,
     /// Executions and loads, in any order.
     pub executions: Vec<Execution>,
 }
 
 impl Evidence {
+    /// Whether the device's last reported OS identifies a Windows Server edition.
+    #[must_use]
+    pub fn is_server(&self, device: HostId) -> bool {
+        self.server_os
+            .get(&device)
+            .is_some_and(|(_, _, server)| *server)
+    }
+
     /// Adds a stored identity.
     pub fn add_identity(&mut self, sha256: Sha256Hex, content: &IdentityContent) {
         let mut facts = FileFacts::from_content(content);
@@ -338,6 +351,18 @@ impl Evidence {
     /// is never trusted as a publisher: only the repository's identity can
     /// say a signer vouches for the file.
     pub fn add_event(&mut self, e: &Event) {
+        if let Some(os) = &e.host.os {
+            let mut words = os.as_str().split_ascii_whitespace();
+            let server = words.any(|word| word.eq_ignore_ascii_case("windows"))
+                && words
+                    .next()
+                    .is_some_and(|w| w.eq_ignore_ascii_case("server"));
+            let sample = (e.ts, e.event_id, server);
+            let latest = self.server_os.entry(e.host.id).or_insert(sample);
+            if (e.ts, e.event_id) > (latest.0, latest.1) {
+                *latest = sample;
+            }
+        }
         let Some((exec, sighting)) = Execution::from_event(e) else {
             return;
         };
@@ -354,6 +379,7 @@ impl Evidence {
                         EventType::DriverDecision => FileKind::Driver,
                         EventType::ScriptDecision => FileKind::Script,
                         EventType::InstallerDecision => FileKind::Installer,
+                        EventType::PackagedAppDecision => FileKind::Package,
                         _ => FileKind::Exe,
                     }),
                     product_name: name(&v.product_name),

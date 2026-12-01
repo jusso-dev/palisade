@@ -211,6 +211,7 @@ async fn run(State(s): State<DevReadiness>, body: Bytes) -> Response {
     };
     let timestamp = s.clock.now();
     let now = created_at(timestamp);
+    let observed_policy = body.candidate.is_none();
     let live_group = body.until.is_none() && body.devices.is_none() && body.policy.is_none();
     let devices = body
         .devices
@@ -260,10 +261,13 @@ async fn run(State(s): State<DevReadiness>, body: Bytes) -> Response {
     let Some(id) = new_id(now) else {
         return problem(StatusCode::INTERNAL_SERVER_ERROR, "no report ID");
     };
-    let stored = match StoredReport::new(id, Some(s.group), now, &report) {
+    let mut stored = match StoredReport::new(id, Some(s.group), now, &report) {
         Ok(r) => r,
         Err(e) => return problem(StatusCode::INTERNAL_SERVER_ERROR, e),
     };
+    if live_group && observed_policy {
+        stored.report["inbox_coverage_source"] = json!("live_group");
+    }
     if let Err(e) = s.reports.save(s.tenant, stored.clone()).await {
         tracing::error!(error = %e, "a readiness report could not be stored");
         return problem(

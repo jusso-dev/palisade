@@ -60,6 +60,8 @@ pub struct DevServer {
     pub review: Arc<crate::recommend::review::store::MemoryReview>,
     /// Shared application inbox store (#79).
     pub inbox: Arc<crate::inbox::store::MemoryInbox>,
+    /// Shared readiness report history, including observed group coverage.
+    pub reports: Arc<crate::lookback::store::MemoryReports>,
     /// Shared rule hit-report store for analytics hygiene (#76).
     pub hits: Arc<crate::analytics::routes::MemoryHitStore>,
     /// Shared signed agent update release & rollout store (#66).
@@ -306,6 +308,7 @@ impl DevServer {
             applications,
             review,
             inbox,
+            reports: Arc::new(crate::lookback::store::MemoryReports::default()),
             hits,
             updates,
             authority,
@@ -360,7 +363,7 @@ impl DevServer {
             group,
             store: Arc::clone(&self.store),
             events: Arc::clone(&self.events),
-            reports: Arc::new(crate::lookback::store::MemoryReports::default()),
+            reports: self.reports.clone(),
             inbox: self.dev_inbox(tenant, group),
             clock: Arc::clone(&self.clock),
         }
@@ -416,6 +419,7 @@ impl DevServer {
             review: Arc::clone(&self.review)
                 as Arc<dyn crate::recommend::review::store::ReviewStore>,
             inbox: Arc::clone(&self.inbox) as Arc<dyn crate::inbox::store::InboxStore>,
+            reports: self.reports.clone(),
             clock: Arc::clone(&self.clock),
         }
     }

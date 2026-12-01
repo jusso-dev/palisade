@@ -1760,7 +1760,16 @@ async fn readiness_reports_are_tenant_scoped() {
     let tenant = |u: Uuid| TenantId(Uuid7::from_bytes(*u.as_bytes()).unwrap());
     let store = PgReports::new(Database::connect_runtime(&f.settings).unwrap());
 
-    let first = readiness_report(0x100, Some(group_a), 5);
+    let mut first = readiness_report(0x100, Some(group_a), 5);
+    first.report["inbox_coverage_source"] = "live_group".into();
+    first.report["inbox_coverage"] = serde_json::to_value(palisade_server::inbox::scan::Coverage {
+        group: first.group,
+        apps_detected: 4,
+        apps_decided: 2,
+        coverage_pct: 50.0,
+        ..Default::default()
+    })
+    .unwrap();
     store.save(tenant(a), first.clone()).await.unwrap();
     let second = readiness_report(0x101, None, 0);
     store.save(tenant(a), second.clone()).await.unwrap();
@@ -1790,6 +1799,20 @@ async fn readiness_reports_are_tenant_scoped() {
     assert_eq!(
         store.list(tenant(a), first.group, 10).await.unwrap().len(),
         1
+    );
+    let observed = store
+        .coverage_observations(tenant(a), first.group, first.window)
+        .await
+        .unwrap();
+    assert_eq!(observed.len(), 1);
+    assert_eq!(observed[0].report_id, first.id);
+    assert_eq!(observed[0].coverage.apps_decided, 2);
+    assert!(
+        store
+            .coverage_observations(tenant(b), None, first.window)
+            .await
+            .unwrap()
+            .is_empty()
     );
     let b_report = readiness_report(0x102, Some(group_b), 1).id;
     assert_eq!(store.get(tenant(a), b_report).await.unwrap(), None);

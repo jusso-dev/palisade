@@ -598,7 +598,7 @@ application no rule handles yet, and measures how much of the estate explicit ru
   fixed disk users cannot write. Without a policy, nothing is handled.
 - **Priority.** A documented integer formula (`inbox::score`) of devices, executions and
   would-blocks (from the evidence and a lookback report, #71), plus risk signals: unsigned,
-  user-writable location, masquerade, propagation (#76) and the catalogue's rating, review
+  user-writable location, masquerade, a reported server OS, propagation (#76) and the catalogue's rating, review
   priority, end of life and known-malicious flag (#78). A catalogue-matched, low-risk item with
   publisher and product identity gets a credit. Every weight and the `high`/`medium` bands can be
   changed.
@@ -623,6 +623,12 @@ application no rule handles yet, and measures how much of the estate explicit ru
   whose every execution is decided. Tenant coverage counts distinct subjects and files across
   enrolled groups. A subject is decided only when every group where it appears explicitly
   decides its observed members under that group’s own published policy.
+  The `trend` and `tenant-trend` routes replay the last 30 days against those published policies.
+  Each observed UTC day lists explicit allows, would-blocks, enforced blocks and replayable events.
+  The response identifies groups without a policy, counts unreadable events and supplies the 100%
+  application-coverage target. It also returns up to 200 timestamped group coverage observations
+  from live readiness runs in the window. Each links to its immutable report. Historical and
+  candidate simulations do not contribute observations.
 
 Items are kept behind `InboxStore`: in memory, or in Postgres in `inbox_item` and `inbox_audit`
 (migration `0007`, row-level security; items are never deleted and their group and key never

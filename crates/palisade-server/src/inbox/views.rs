@@ -1,5 +1,5 @@
 //! Projections of the same ranked inbox. A row ID always identifies the actionable item.
-use super::{Item, Kind, Status};
+use super::{EvidenceSource, Item, Kind, Status};
 use crate::catalogue::Category;
 use palisade_policy::model::LocationClass;
 use palisade_proto::events::{HostId, Sha256Hex, Timestamp, Uuid7};
@@ -34,7 +34,9 @@ pub(super) struct Filters {
     status: Option<Status>,
     kind: Option<Kind>,
     group: Option<Uuid7>,
+    source: Option<EvidenceSource>,
     signed: Option<bool>,
+    server_device: Option<bool>,
     reputation: Option<Reputation>,
     category: Option<Category>,
     location: Option<LocationClass>,
@@ -53,8 +55,12 @@ impl Filters {
             if value.is_empty() {
                 return Err(format!("empty filter {key}"));
             }
-            let value = if key == "signed" {
-                Value::Bool(value.parse().map_err(|_| "signed must be true or false")?)
+            let value = if matches!(key.as_str(), "signed" | "server_device") {
+                Value::Bool(
+                    value
+                        .parse()
+                        .map_err(|_| format!("{key} must be true or false"))?,
+                )
             } else {
                 Value::String(value)
             };
@@ -82,6 +88,9 @@ impl Filters {
             Reputation::Unknown
         };
         self.group.is_none_or(|g| i.group == Some(g))
+            && self
+                .source
+                .is_none_or(|v| i.dimensions.sources.contains(&v))
             && self.status.is_none_or(|v| i.status == v)
             && self.kind.is_none_or(|v| {
                 i.kind == v
@@ -91,6 +100,9 @@ impl Filters {
                         _ => false,
                     }
             })
+            && self
+                .server_device
+                .is_none_or(|v| v == i.signals.server_device)
             && self.signed.is_none_or(|v| v != i.signals.unsigned)
             && self.reputation.is_none_or(|v| v == reputation)
             && self

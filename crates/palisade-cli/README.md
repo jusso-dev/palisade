@@ -20,6 +20,7 @@ pal fileid compare <a> <b> [--json] [--anchor <cert>]...
 pal fileid explain <path> [--json] [--anchor <cert>]...
 pal inbox --token-file <file> [--server <https-origin>] [--ca <root.crt>] list [--status open]
 pal inbox --token-file <file> coverage [--tenant]
+pal inbox --token-file <file> trend [--tenant]
 pal inbox --token-file <file> show <item-uuid>
 pal inbox --token-file <file> act --bulk-file <actions.json>
 pal update keygen  --private <file> --public <file.pem>
@@ -41,6 +42,8 @@ Supported filters are `group`, `kind`, `status`, `signed` (all files have a trus
 Set `"preview": true` in an action file to preview per-item results without saving decisions. Approve and deny previews include a combined policy replay over group events.
 
 Use `{"type":"request_file","max_bytes":1048576}` with a reason to request the single undecided file on each selected item. For multi-file items, select the `sha256`. Optionally supply an observed `device` ID. The repository command goes to an enrolled device in the group and the agent enforces its own file-collection policy. The preview shows the proposed request. Repeating an in-flight request preserves its ID and any uploaded bytes.
+
+Rows expose file sightings, decisions, learning, approval requests, held reviews and catalogue matches as their evidence supports them. Use `--filter source=learning` or `--filter server_device=true` to narrow a view.
 
 An approve action accepts an optional `identity` of `hash` or `publisher_product`. Supply an existing allowlist UUID in `allowlist` to place the proposed rules there. Preview, guardrail simulation and review use that same destination. For ignore actions, supply a reason. Omit `until` to ignore until an observed change, or also set `reopen_on_change: false` to ignore indefinitely. Ignored applications still count as unmanaged.
 

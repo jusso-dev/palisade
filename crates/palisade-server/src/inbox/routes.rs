@@ -75,6 +75,8 @@ pub struct DevInbox {
     pub review: Arc<dyn ReviewStore>,
     /// The inbox.
     pub inbox: Arc<dyn InboxStore>,
+    /// Readiness reports with live coverage observations.
+    pub reports: Arc<dyn crate::lookback::store::ReportStore>,
     /// The clock.
     pub clock: Arc<dyn Clock + Send + Sync>,
 }
@@ -95,7 +97,9 @@ impl DevInbox {
             .route("/dev/v1/inbox", get(list))
             .route("/dev/v1/inbox/refresh", post(refresh))
             .route("/dev/v1/inbox/coverage", get(coverage))
+            .route("/dev/v1/inbox/trend", get(trend))
             .route("/dev/v1/inbox/tenant-coverage", get(tenant_coverage))
+            .route("/dev/v1/inbox/tenant-trend", get(tenant_trend))
             .route("/dev/v1/inbox/actions", post(actions))
             .route("/dev/v1/inbox/{id}", get(one))
             .with_state(self)
@@ -113,6 +117,7 @@ impl DevInbox {
         };
         let tenant = Router::new()
             .route("/api/v1/inbox/tenant-coverage", get(tenant_coverage))
+            .route("/api/v1/inbox/tenant-trend", get(tenant_trend))
             .route_layer(axum::middleware::from_fn_with_state(
                 auth("inbox:tenant_read"),
                 authenticate,
@@ -121,6 +126,7 @@ impl DevInbox {
             .route("/api/v1/inbox", get(list))
             .route("/api/v1/inbox/refresh", post(refresh))
             .route("/api/v1/inbox/coverage", get(coverage))
+            .route("/api/v1/inbox/trend", get(trend))
             .route("/api/v1/inbox/actions", post(actions))
             .route("/api/v1/inbox/{id}", get(one))
             .route_layer(axum::middleware::from_fn_with_state(
@@ -539,6 +545,22 @@ fn coverage_scan(
     ))
 }
 
+fn enrolled_groups(s: &DevInbox) -> BTreeMap<Uuid7, BTreeSet<HostId>> {
+    let mut groups: BTreeMap<Uuid7, BTreeSet<HostId>> = BTreeMap::new();
+    for device in s
+        .store
+        .devices()
+        .into_iter()
+        .filter(|d| d.tenant == s.tenant && !d.revoked)
+    {
+        groups
+            .entry(device.group)
+            .or_default()
+            .insert(device.device);
+    }
+    groups
+}
+
 async fn tenant_coverage(State(s): State<DevInbox>) -> Response {
     match tenant_snapshot(&s, now_of(&s)).await {
         Ok(coverage) => axum::Json(coverage).into_response(),
@@ -555,20 +577,8 @@ async fn tenant_snapshot(s: &DevInbox, now: Timestamp) -> Result<Coverage, Fail>
         .collect();
     // Group the tenant once so shared applications have the same identity in every group.
     let (evidence, applications) = grouped_evidence(s, &events, now, false).await?;
-    let mut groups: BTreeMap<Uuid7, BTreeSet<HostId>> = BTreeMap::new();
-    for device in s
-        .store
-        .devices()
-        .into_iter()
-        .filter(|d| d.tenant == s.tenant && !d.revoked)
-    {
-        groups
-            .entry(device.group)
-            .or_default()
-            .insert(device.device);
-    }
     let mut tenant = super::tenant::TenantCoverage::default();
-    for (group, devices) in groups {
+    for (group, devices) in enrolled_groups(s) {
         let policy = published(&s.store, s.tenant, group)
             .map_err(|e| Box::new(problem(StatusCode::CONFLICT, e)))?;
         let scope = Scope {
@@ -585,6 +595,100 @@ async fn tenant_snapshot(s: &DevInbox, now: Timestamp) -> Result<Coverage, Fail>
         tenant.include(scan);
     }
     Ok(tenant.finish())
+}
+
+async fn trend(State(s): State<DevInbox>) -> Response {
+    let devices = group_devices(&s.store, s.tenant, s.group);
+    let group = s.group;
+    replay_trend(s, Some(group), [(group, devices)].into()).await
+}
+
+async fn tenant_trend(State(s): State<DevInbox>) -> Response {
+    let groups = enrolled_groups(&s);
+    replay_trend(s, None, groups).await
+}
+
+async fn replay_trend(
+    s: DevInbox,
+    scope: Option<Uuid7>,
+    groups: BTreeMap<Uuid7, BTreeSet<HostId>>,
+) -> Response {
+    let until = now_of(&s).unix_micros().div_euclid(1_000_000);
+    let params = crate::lookback::ReadinessParams {
+        period_days: 30,
+        ..crate::lookback::ReadinessParams::default()
+    };
+    let history = match s
+        .reports
+        .coverage_observations(s.tenant, scope, params.window(until))
+        .await
+    {
+        Ok(points) => points,
+        Err(e) => return internal("historical coverage could not be read", &e),
+    };
+    // Policy simulation is CPU-bound, and a tenant query may replay several groups.
+    match tokio::task::spawn_blocking(move || trend_points(&s, groups, until, params)).await {
+        Ok(Ok(mut data)) => {
+            data["group_coverage_observations"] = json!(history);
+            data["observation_limit"] = json!(crate::lookback::store::MAX_LIST);
+            axum::Json(data).into_response()
+        }
+        Ok(Err(e)) => *e,
+        Err(e) => internal("the coverage trend could not be computed", &e),
+    }
+}
+
+fn trend_points(
+    s: &DevInbox,
+    groups: BTreeMap<Uuid7, BTreeSet<HostId>>,
+    until: i64,
+    params: crate::lookback::ReadinessParams,
+) -> Result<serde_json::Value, Fail> {
+    use crate::lookback::{Daily, Request};
+    let events: Vec<_> = s
+        .events
+        .events()
+        .into_iter()
+        .filter(|e| e.tenant_id == s.tenant)
+        .collect();
+    let mut days: BTreeMap<i64, Daily> = BTreeMap::new();
+    let mut without_policy = Vec::new();
+    let mut policies = BTreeMap::new();
+    let mut unreplayable = 0;
+    for (group, devices) in groups {
+        let policy = published(&s.store, s.tenant, group)
+            .map_err(|e| Box::new(problem(StatusCode::CONFLICT, e)))?;
+        let Some((policy, library)) = policy else {
+            without_policy.push(group);
+            continue;
+        };
+        let req = Request {
+            policy: &policy,
+            library: Some(&library),
+            candidate: None,
+            devices,
+            until,
+            params,
+            unresolved_triage_by_device: BTreeMap::new(),
+            inbox_coverage: None,
+        };
+        let report = crate::lookback::analyse(&req, &events)
+            .map_err(|e| Box::new(problem(StatusCode::UNPROCESSABLE_ENTITY, e.to_string())))?;
+        policies.insert(group, report.policy);
+        unreplayable += report.unreplayable;
+        for (start, day) in report.by_day {
+            let total = days.entry(start).or_default();
+            total.totals.events += day.totals.events;
+            total.totals.would_block += day.totals.would_block;
+            total.totals.blocked += day.totals.blocked;
+            total.allowed_by_rule += day.allowed_by_rule;
+        }
+    }
+    Ok(json!({
+        "basis":"replay_under_current_group_policy", "window":params.window(until),
+        "days":days, "groups_without_policy":without_policy, "policies":policies, "unreplayable":unreplayable,
+        "apps_decided_target_pct":100,
+    }))
 }
 
 async fn coverage(State(s): State<DevInbox>) -> Response {
