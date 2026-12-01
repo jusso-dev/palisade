@@ -465,12 +465,39 @@ SBOM attestation the same way with `--predicate-type https://cyclonedx.org/bom`.
 download the bundle once with `gh attestation download` and pass `--bundle` and
 `--custom-trusted-root` (from `gh attestation trusted-root`).
 
-These checks are in addition to the checksum signature ([above](#checksum-signing-key)) and the
-Authenticode signature. `pal verify`, which will run all of them, is later work in #226.
+#### Offline verification of a release MSI
+
+On a connected machine, download the MSI's attestations with
+`gh attestation download Palisade-0.2.0-x64.msi --repo jusso-dev/palisade`. Keep both
+predicate types in the resulting JSONL file. Obtain the update-signing public key from a
+trusted source and obtain the Sigstore trust roots independently with
+`gh attestation trusted-root > trusted-root.jsonl`. Trusting a root supplied by the
+package distributor alone would let that distributor choose the signer.
+
+On the offline machine, put the MSI, `palisade-0.2.0-x64-update.json` and
+`palisade-0.2.0-x64.cdx.json` together under their original release names. With a
+local GitHub CLI supporting the offline flags above, run:
+
+```sh
+pal verify Palisade-0.2.0-x64.msi --key update-signing.pem \
+  --bundle package.jsonl --trusted-root trusted-root.jsonl
+```
+
+Here `package.jsonl` is the downloaded attestation file. Repeat `--key` and set
+`--threshold N` for multiple trusted update signers. The command checks the signed
+manifest's time window against the local clock, package name, size, SHA-256 and SHA-512.
+It requires signed SLSA provenance covering the exact MSI and SBOM bytes, and compares
+the local SBOM with the signed CycloneDX predicate for that MSI. Both attestations must
+come from this repository's release workflow on the version tag and a GitHub-hosted runner.
+A missing file or failed check exits non-zero. Add `--json` for machine-readable results.
+
+Authenticode publisher and timestamp verification still require a separate check on
+Windows. Verify the detached checksum signature as described under
+[Checksum signing key](#checksum-signing-key).
 
 ## Not covered here
 
-- The full TUF role chain for update metadata, `pal verify`, publisher pinning in the agent,
+- The full TUF role chain for update metadata, publisher pinning in the agent,
   and a nightly re-check of the last release's attestations: #226.
 - Signing the server's container image: #18.
 - Installing a release on clean VMs as part of the release: #26.

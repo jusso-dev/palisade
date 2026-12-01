@@ -37,12 +37,17 @@ pal inbox --token-file <file> coverage [--tenant]
 pal inbox --token-file <file> trend [--tenant]
 pal inbox --token-file <file> show <item-uuid>
 pal inbox --token-file <file> act --bulk-file <actions.json>
+pal verify <release.msi> --key <update-signing.pem>... [--threshold N]
+                         --bundle <attestations.jsonl> --trusted-root <trusted-root.jsonl> [--json]
 pal update keygen  --private <file> --public <file.pem>
 pal update sign    <dir> --version <v> --manifest-version <n> [--expires-days 7]
                          [--channel stable|lts|preview] [--min-from-version <v>]
                          [--requires-reboot] [--release-notes-url <https url>]
 pal update verify  <manifest.json>... --key <update-signing.pem>... [--threshold N] [--require-all]
 ```
+
+`pal verify` checks a release MSI, signed update manifest, provenance and CycloneDX SBOM
+offline. For required files and trust anchors see [Verifying a download](../../docs/releasing.md#offline-verification-of-a-release-msi).
 
 `pal inbox` uses the admin HTTPS listener and the system `curl`. The development server
 writes `inbox-admin.token` and `root.crt` in its state directory. Use both files for a local

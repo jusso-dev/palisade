@@ -176,13 +176,13 @@ fn manifest_name(version: AgentVersion, arch: Arch) -> String {
 }
 
 /// The package a manifest describes, as `pal xtask dist` names it.
-fn package_name(version: AgentVersion, arch: Arch) -> String {
+pub(crate) fn package_name(version: AgentVersion, arch: Arch) -> String {
     format!("Palisade-{version}-{}.msi", arch_name(arch))
 }
 
 /// Trusted time for a one-shot CLI is the wall clock; the agent uses its
 /// own trusted time (#220).
-fn now() -> Result<Timestamp, String> {
+pub(crate) fn now() -> Result<Timestamp, String> {
     #[expect(
         clippy::disallowed_methods,
         reason = "a one-shot CLI reads the wall clock once; it has no Clock (#29)"
@@ -311,23 +311,27 @@ fn read_public_key(path: &Path) -> Result<PublicKey, String> {
     PublicKey::from_spki_der(&der).map_err(|e| format!("{}: {e}", path.display()))
 }
 
-fn verify(
-    manifests: &[PathBuf],
-    key_paths: &[PathBuf],
-    threshold: u8,
-    require_all: bool,
-) -> Result<(), String> {
+pub(crate) fn trusted_root(key_paths: &[PathBuf], threshold: u8) -> Result<UpdateRoot, String> {
     let keys = key_paths
         .iter()
         .map(|p| read_public_key(p))
         .collect::<Result<Vec<_>, _>>()?;
     // The keys given stand in for the update root that a trust set's
     // pointer will name (#226); its version does not matter here.
-    let root = UpdateRoot::new(1, threshold, keys).map_err(|e| {
+    UpdateRoot::new(1, threshold, keys).map_err(|e| {
         format!(
             "--key/--threshold: {e} (P-384 keys, no duplicates, threshold 1 to the number of keys)"
         )
-    })?;
+    })
+}
+
+fn verify(
+    manifests: &[PathBuf],
+    key_paths: &[PathBuf],
+    threshold: u8,
+    require_all: bool,
+) -> Result<(), String> {
+    let root = trusted_root(key_paths, threshold)?;
     let now = now()?;
     let mut failures = Vec::new();
     for path in manifests {
@@ -342,16 +346,25 @@ fn verify(
     }
 }
 
+pub(crate) fn verified_manifest(
+    path: &Path,
+    root: &UpdateRoot,
+    now: Timestamp,
+) -> Result<UpdateManifest, String> {
+    let envelope =
+        crate::local_file::read_bounded(path, palisade_proto::update::MAX_MANIFEST_BYTES as u64)?;
+    SignedManifest::decode(&envelope)
+        .and_then(|signed| signed.verify(root, now, SkewTolerance::DEFAULT, None))
+        .map_err(|e| e.to_string())
+}
+
 fn verify_one(
     path: &Path,
     root: &UpdateRoot,
     now: Timestamp,
     require_all: bool,
 ) -> Result<(), String> {
-    let envelope = fs::read(path).map_err(|e| e.to_string())?;
-    let m = SignedManifest::decode(&envelope)
-        .and_then(|signed| signed.verify(root, now, SkewTolerance::DEFAULT, None))
-        .map_err(|e| e.to_string())?;
+    let m = verified_manifest(path, root, now)?;
     println!(
         "manifest: Palisade {} {:?} ({:?}), manifest version {}, issued {}, expires {}",
         m.version, m.arch, m.channel, m.manifest_version, m.issued_at, m.expires_at

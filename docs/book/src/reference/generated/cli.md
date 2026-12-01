@@ -213,6 +213,7 @@ Commands:
   agent    Read diagnostics from the installed endpoint agent
   policy   Manage the installed agent's local policy
   inbox    List, inspect and triage applications on the admin listener
+  verify   Verify a release MSI against signed update metadata, provenance and its SBOM offline
   update   Sign and verify the signed update manifest of a release
   help     Print this message or the help of the given subcommand(s)
 

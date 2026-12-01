@@ -8,9 +8,11 @@ use clap::{Parser, Subcommand};
 mod diagnostics;
 mod fileid;
 mod inbox;
+mod local_file;
 mod output;
 mod scan;
 mod update;
+mod verify;
 
 /// Palisade command-line tool.
 #[derive(Debug, Parser)]
@@ -46,6 +48,8 @@ enum Command {
     },
     /// List, inspect and triage applications on the admin listener.
     Inbox(inbox::Inbox),
+    /// Verify a release MSI against signed update metadata, provenance and its SBOM offline.
+    Verify(verify::Args),
     /// Sign and verify the signed update manifest of a release.
     Update {
         #[command(subcommand)]
@@ -176,6 +180,7 @@ fn main() -> ExitCode {
         } => diagnostics::run(palisade_proto::local::Request::Subsystems, json),
         Command::Inbox(args) => args.run(),
         Command::Scan(args) => scan::run(args),
+        Command::Verify(args) => verify::run(args),
         Command::Update { command } => update::run(command),
     }
 }
