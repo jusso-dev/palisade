@@ -626,6 +626,12 @@ pub trait OpenedFile: Send {
 /// How the agent finds and reads files for the repository. On Windows it is
 /// the inventory and `palisade_fileid`; tests use a map.
 pub trait FileAccess: Send + Sync {
+    /// Displays the device's file retrieval notice to its interactive users.
+    /// Returns false when delivery is unavailable.
+    fn notify_upload(&self) -> bool {
+        false
+    }
+
     /// The file on the device with content `sha256`, trying `hint` first.
     /// `None` if none is known.
     fn locate(&self, sha256: &Sha256Hex, hint: Option<&str>) -> Option<Located>;
@@ -648,6 +654,10 @@ pub trait FileAccess: Send + Sync {
 }
 
 impl FileAccess for std::sync::Arc<dyn FileAccess> {
+    fn notify_upload(&self) -> bool {
+        (**self).notify_upload()
+    }
+
     fn locate(&self, sha256: &Sha256Hex, hint: Option<&str>) -> Option<Located> {
         (**self).locate(sha256, hint)
     }
@@ -666,6 +676,10 @@ impl FileAccess for std::sync::Arc<dyn FileAccess> {
 }
 
 impl FileAccess for Box<dyn FileAccess> {
+    fn notify_upload(&self) -> bool {
+        (**self).notify_upload()
+    }
+
     fn locate(&self, sha256: &Sha256Hex, hint: Option<&str>) -> Option<Located> {
         (**self).locate(sha256, hint)
     }
@@ -820,6 +834,9 @@ impl<F: FileAccess> RepoSync<F> {
     ) -> Result<SyncReport, SyncError> {
         let mut report = SyncReport::default();
         self.outbox.next_round();
+        // Finish existing claims before asking for more. A busy negotiation
+        // can leave the new hashes queued while another device uploads them.
+        self.upload_ready(transport, metered, &mut report).await?;
         // New inventory finds, by hash only, while there is room.
         let room = MAX_HAVE.saturating_sub(self.outbox.len());
         if room > 0 && !metered {
@@ -845,7 +862,17 @@ impl<F: FileAccess> RepoSync<F> {
                 .collect();
             self.outbox.negotiated(&ask, &lacking);
             report.negotiated = ask.len();
+            self.upload_ready(transport, metered, &mut report).await?;
         }
+        Ok(report)
+    }
+
+    async fn upload_ready(
+        &mut self,
+        transport: &impl RepoTransport,
+        metered: bool,
+        report: &mut SyncReport,
+    ) -> Result<(), SyncError> {
         loop {
             let batch =
                 self.outbox
@@ -880,7 +907,7 @@ impl<F: FileAccess> RepoSync<F> {
                 .saturating_add(hashes.len().saturating_sub(rejected.len()));
             self.outbox.uploaded(&hashes, &rejected);
         }
-        Ok(report)
+        Ok(())
     }
 
     /// The file requests waiting to resume.
@@ -1148,9 +1175,6 @@ impl<F: FileAccess> RepoSync<F> {
         request: &FileRequest,
         now: Instant,
     ) -> Result<(Located, Box<dyn OpenedFile>), RefusalReason> {
-        if let Some(r) = self.policy.pre_check() {
-            return Err(r);
-        }
         if !self.limit.allows(now, self.policy.max_files_per_hour) {
             return Err(RefusalReason::RateLimited);
         }
@@ -1228,6 +1252,13 @@ impl<F: FileAccess> RepoSync<F> {
             Ok(_) => return Ok(SendResult::Refuse(RefusalReason::HashMismatch)),
             Err(_) => return Ok(SendResult::Refuse(RefusalReason::Unreadable)),
         };
+        // Notify only for a verified, permitted file and before the first request.
+        // A resumed attempt may have different interactive users.
+        if let Some(reason) = self.policy.pre_check()
+            && !self.files.notify_upload()
+        {
+            return Ok(SendResult::Refuse(reason));
+        }
         let chunk = |offset: u64, data: Vec<u8>| -> Result<FileChunk, SyncError> {
             Ok(FileChunk {
                 request_id: request.id,

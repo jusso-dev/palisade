@@ -140,6 +140,11 @@ fn executable_sha(e: &InvEntry) -> Option<Sha256Hex> {
 }
 
 impl FileAccess for InventoryFiles {
+    #[cfg(windows)]
+    fn notify_upload(&self) -> bool {
+        crate::ffi::notify_file_upload()
+    }
+
     fn locate(&self, sha256: &Sha256Hex, hint: Option<&str>) -> Option<Located> {
         let pick = self.find(sha256, hint)?;
         let id = pick.current_identity()?;
