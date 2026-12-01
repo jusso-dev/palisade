@@ -396,7 +396,7 @@ pub mod agent_service_client {
                         format!("Service was not ready: {}", e.into()),
                     )
                 })?;
-            let codec = tonic_prost::ProstCodec::default();
+            let codec = crate::comms::strict::StrictCodec::default();
             let path = http::uri::PathAndQuery::from_static(
                 "/palisade.agent.v1.AgentService/CheckIn",
             );
@@ -417,7 +417,7 @@ pub mod agent_service_client {
                         format!("Service was not ready: {}", e.into()),
                     )
                 })?;
-            let codec = tonic_prost::ProstCodec::default();
+            let codec = crate::comms::strict::StrictCodec::default();
             let path = http::uri::PathAndQuery::from_static(
                 "/palisade.agent.v1.AgentService/GetPolicy",
             );
@@ -438,7 +438,7 @@ pub mod agent_service_client {
                         format!("Service was not ready: {}", e.into()),
                     )
                 })?;
-            let codec = tonic_prost::ProstCodec::default();
+            let codec = crate::comms::strict::StrictCodec::default();
             let path = http::uri::PathAndQuery::from_static(
                 "/palisade.agent.v1.AgentService/GetPolicyDelta",
             );
@@ -461,7 +461,7 @@ pub mod agent_service_client {
                         format!("Service was not ready: {}", e.into()),
                     )
                 })?;
-            let codec = tonic_prost::ProstCodec::default();
+            let codec = crate::comms::strict::StrictCodec::default();
             let path = http::uri::PathAndQuery::from_static(
                 "/palisade.agent.v1.AgentService/UploadEvents",
             );
@@ -487,7 +487,7 @@ pub mod agent_service_client {
                         format!("Service was not ready: {}", e.into()),
                     )
                 })?;
-            let codec = tonic_prost::ProstCodec::default();
+            let codec = crate::comms::strict::StrictCodec::default();
             let path = http::uri::PathAndQuery::from_static(
                 "/palisade.agent.v1.AgentService/UploadInventory",
             );
@@ -513,7 +513,7 @@ pub mod agent_service_client {
                         format!("Service was not ready: {}", e.into()),
                     )
                 })?;
-            let codec = tonic_prost::ProstCodec::default();
+            let codec = crate::comms::strict::StrictCodec::default();
             let path = http::uri::PathAndQuery::from_static(
                 "/palisade.agent.v1.AgentService/StreamPush",
             );
@@ -678,7 +678,7 @@ pub mod agent_service_server {
                     let inner = self.inner.clone();
                     let fut = async move {
                         let method = CheckInSvc(inner);
-                        let codec = tonic_prost::ProstCodec::default();
+                        let codec = crate::comms::strict::StrictCodec::default();
                         let mut grpc = tonic::server::Grpc::new(codec)
                             .apply_compression_config(
                                 accept_compression_encodings,
@@ -723,7 +723,7 @@ pub mod agent_service_server {
                     let inner = self.inner.clone();
                     let fut = async move {
                         let method = GetPolicySvc(inner);
-                        let codec = tonic_prost::ProstCodec::default();
+                        let codec = crate::comms::strict::StrictCodec::default();
                         let mut grpc = tonic::server::Grpc::new(codec)
                             .apply_compression_config(
                                 accept_compression_encodings,
@@ -768,7 +768,7 @@ pub mod agent_service_server {
                     let inner = self.inner.clone();
                     let fut = async move {
                         let method = GetPolicyDeltaSvc(inner);
-                        let codec = tonic_prost::ProstCodec::default();
+                        let codec = crate::comms::strict::StrictCodec::default();
                         let mut grpc = tonic::server::Grpc::new(codec)
                             .apply_compression_config(
                                 accept_compression_encodings,
@@ -811,7 +811,7 @@ pub mod agent_service_server {
                     let inner = self.inner.clone();
                     let fut = async move {
                         let method = UploadEventsSvc(inner);
-                        let codec = tonic_prost::ProstCodec::default();
+                        let codec = crate::comms::strict::StrictCodec::default();
                         let mut grpc = tonic::server::Grpc::new(codec)
                             .apply_compression_config(
                                 accept_compression_encodings,
@@ -854,7 +854,7 @@ pub mod agent_service_server {
                     let inner = self.inner.clone();
                     let fut = async move {
                         let method = UploadInventorySvc(inner);
-                        let codec = tonic_prost::ProstCodec::default();
+                        let codec = crate::comms::strict::StrictCodec::default();
                         let mut grpc = tonic::server::Grpc::new(codec)
                             .apply_compression_config(
                                 accept_compression_encodings,
@@ -900,7 +900,7 @@ pub mod agent_service_server {
                     let inner = self.inner.clone();
                     let fut = async move {
                         let method = StreamPushSvc(inner);
-                        let codec = tonic_prost::ProstCodec::default();
+                        let codec = crate::comms::strict::StrictCodec::default();
                         let mut grpc = tonic::server::Grpc::new(codec)
                             .apply_compression_config(
                                 accept_compression_encodings,

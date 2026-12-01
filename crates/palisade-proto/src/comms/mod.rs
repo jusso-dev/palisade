@@ -1,12 +1,10 @@
 //! Agent-server messages (#223, #62): enrolment, check-in and policy fetch.
 //!
-//! ADR 0015 picks gRPC as the primary transport with an HTTPS + JSON
-//! fallback that carries the same messages "encoded as JSON". This module
-//! defines those messages, with serde JSON as the encoding, and the paths
-//! they travel on over HTTP/1.1 or HTTP/2. The gRPC service definition
-//! (`AgentService` in `.proto` form) and its generated code are still owed
-//! to #62; when they land they carry these same message shapes, so the JSON
-//! form here stays the fallback encoding.
+//! The enrolled device uses gRPC over HTTP/2 for check-in, full and delta
+//! policy fetch, event and inventory upload, and push notifications (ADR 0015).
+//! The `grpc` feature provides the generated AgentService bindings and validates
+//! protobuf field numbers before decoding. The HTTPS fallback and the other
+//! enrolment and repository endpoints use the bounded JSON messages below.
 //!
 //! Every request and response type rejects unknown fields and bounds every
 //! string and list, because the server parses requests from the network
@@ -70,6 +68,8 @@
 
 pub mod code;
 pub mod compression;
+#[cfg(feature = "grpc")]
+mod strict;
 /// Generated agent gRPC service and protobuf wire messages (ADR 0015).
 #[cfg(feature = "grpc")]
 #[allow(
