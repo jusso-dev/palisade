@@ -123,26 +123,16 @@ fn write(path: &Path, contents: &str, secret: bool) -> Result<(), AuthorityError
     Ok(())
 }
 
-/// Creates `path` empty for a private key, readable by its owner only
-/// before a byte is written. A file already there (a restart reuses the
+/// Creates `path` with private-key permissions before a byte is written. A file already there (a restart reuses the
 /// directory) is removed first rather than truncated: its mode, or a
-/// symbolic link put in its place, would otherwise carry over. On Windows
-/// the file takes the directory's inherited ACL; the dev server is a
-/// development tool, run in a directory of the developer's own.
+/// symbolic link put in its place, would otherwise carry over.
 fn create_secret(path: &Path) -> std::io::Result<std::fs::File> {
     match std::fs::remove_file(path) {
         Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(e),
     }
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        options.mode(0o600);
-    }
-    options.open(path)
+    crate::secret::create_secret_file(path)
 }
 
 impl DevServer {
@@ -622,10 +612,9 @@ pub fn issue_unlock(
     use palisade_proto::pki::unlock::{Claims, UnlockToken};
     use palisade_proto::pki::{KeyPurpose, SignatureAlgorithm, SoftwareSigner};
     let path = dir.join(UNLOCK_KEY_FILE);
-    let text = zeroize::Zeroizing::new(
-        std::fs::read_to_string(&path)
-            .map_err(|e| AuthorityError(format!("cannot read {}: {e}", path.display())))?,
-    );
+    let bytes = crate::secret::read_secret_file(&path, 4096).map_err(AuthorityError)?;
+    let text = std::str::from_utf8(bytes.expose())
+        .map_err(|_| AuthorityError(format!("{} is not PEM", path.display())))?;
     let b64: zeroize::Zeroizing<String> = zeroize::Zeroizing::new(
         text.lines()
             .filter(|l| !l.starts_with("-----"))

@@ -95,8 +95,19 @@ access to the group or others (`chmod 600` or stricter); otherwise the server re
 The database password files (`database.password_file`, `database.migration.password_file`) follow
 the same rules, with a limit of 4 KiB; a trailing newline is not part of the password.
 Its contents are held in zeroising buffers while loading, and error messages name the path and
-the problem, never any content. Windows ACL checks, a redaction layer for log fields, and other
-secret kinds are part of [#227](https://github.com/jusso-dev/palisade/issues/227).
+the problem, never any content.
+
+On Windows, provision each secret on a volume with persistent ACLs, such as NTFS.
+Use a directory where only the service account, SYSTEM and built-in Administrators can
+create, replace or delete files. Before writing secret bytes, set the file owner to one of
+those three identities and grant the account running the server Read access. Use ordinary
+allow/deny entries. Remove any access grants to other accounts or groups, including
+inherited grants to Users, Authenticated Users or Everyone. Disable inheritance if needed.
+For example, an Administrators-owned file can grant the service account Read and
+SYSTEM and Administrators Full Control. Use the same ACL when staging a replacement.
+Inspect the owner with PowerShell `(Get-Acl -LiteralPath $path).Owner` and grants with
+`icacls $path`. Run `check-config` as the service account to verify its access.
+Development PKI creates both private keys with a protected DACL from the start.
 
 ## TLS
 
@@ -825,8 +836,8 @@ and `/dev/v1/drift` (unauthenticated, loopback only, like the other dev routes).
 
 ## Platform support
 
-All platforms. Secret-file permission checks apply on Unix; SIGTERM handling is Unix-only, with
-the console events above on Windows.
+Secret-file permissions are checked on Unix and Windows. Unix handles SIGTERM. Windows uses
+the console events above.
 
 ## Feature flags
 

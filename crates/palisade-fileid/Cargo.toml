@@ -16,7 +16,25 @@ workspace = true
 # OS-backed reads on Windows (`palisade_fileid::win`, ADR 0003). Off by
 # default. The agent enables it on Windows; the CLI turns it on for its
 # Windows builds, for diagnostics.
-os-trust = ["dep:windows", "dep:windows-sys"]
+os-trust = [
+    "dep:windows",
+    "file-security",
+    "windows-sys/Wdk_System_SystemServices",
+    "windows-sys/Win32_NetworkManagement_NetManagement",
+    "windows-sys/Win32_NetworkManagement_WNet",
+    "windows-sys/Win32_Security_Cryptography",
+    "windows-sys/Win32_Security_WinTrust",
+    "windows-sys/Win32_Storage_DistributedFileSystem",
+    "windows-sys/Win32_Storage_Packaging_Appx",
+    "windows-sys/Win32_System_IO",
+    "windows-sys/Win32_System_Ioctl",
+    "windows-sys/Win32_System_Memory",
+    "windows-sys/Win32_System_ProcessStatus",
+    "windows-sys/Win32_System_SystemInformation",
+    "windows-sys/Win32_System_Threading",
+]
+# Handle-based security descriptors without the OS trust or WinRT backends.
+file-security = ["dep:windows-sys"]
 # Content tagging (`palisade_fileid::tags`, #44): the built-in tag set and
 # organisation pattern rules. Off by default; the agent runs it off the
 # identity hot path.
@@ -45,7 +63,7 @@ unicode-normalization = { workspace = true }
 [target.'cfg(unix)'.dependencies]
 libc = { workspace = true }
 
-# The Windows API, for `palisade_fileid::win` only, so only with `os-trust`.
+# Optional native Windows APIs.
 [target.'cfg(windows)'.dependencies]
 # The package manager's WinRT interface (`PackageManager.FindPackages`,
 # `FindUsers`), for `win::package_manager` only: every user's packages, the
@@ -56,24 +74,11 @@ windows = { workspace = true, optional = true, features = [
     "Management_Deployment",
 ] }
 windows-sys = { workspace = true, optional = true, features = [
-    # `RtlUpcaseUnicodeChar`: the OS's upcase table (#332).
-    "Wdk_System_SystemServices",
     "Win32_Foundation",
-    "Win32_NetworkManagement_NetManagement",
-    "Win32_NetworkManagement_WNet",
     "Win32_Security",
     "Win32_Security_Authorization",
-    "Win32_Security_Cryptography",
-    "Win32_Security_WinTrust",
-    "Win32_Storage_DistributedFileSystem",
     "Win32_Storage_FileSystem",
-    "Win32_Storage_Packaging_Appx",
-    "Win32_System_IO",
-    "Win32_System_Ioctl",
-    "Win32_System_Memory",
-    "Win32_System_ProcessStatus",
-    "Win32_System_SystemInformation",
-    "Win32_System_Threading",
+    "Win32_System_SystemServices",
 ] }
 
 [dev-dependencies]

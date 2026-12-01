@@ -46,12 +46,12 @@ pub fn temp_dir(tag: &str) -> PathBuf {
 }
 
 pub fn write_secret(path: &Path, contents: &str) {
-    std::fs::write(path, contents).unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
-    }
+    use std::io::Write as _;
+    let _ = std::fs::remove_file(path);
+    palisade_server::secret::create_secret_file(path)
+        .unwrap()
+        .write_all(contents.as_bytes())
+        .unwrap();
 }
 
 /// A CA, a server certificate for `server_sans`, an agent CA with one

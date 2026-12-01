@@ -54,6 +54,10 @@ tracing = { workspace = true }
 tracing-subscriber = { workspace = true, features = ["json", "registry"] }
 zeroize = { workspace = true }
 
+[target.'cfg(windows)'.dependencies]
+# Inspect and create private files through their Windows security descriptors.
+palisade-fileid = { workspace = true, features = ["file-security"] }
+
 [dev-dependencies]
 tonic = { workspace = true, features = ["channel"] }
 ring = { workspace = true }

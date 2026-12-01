@@ -1113,7 +1113,8 @@ and their signatures. They are never in a shipped build.
 ## Platform support
 
 Portable parsing, hashing, signature verification and file-system context
-logic on all platforms. OS-backed reads live in the `win` module, compiled
+logic on all platforms. The server can opt into Windows descriptor operations with
+`file-security`. The full OS backends live in the `win` module, compiled
 only on Windows with the `os-trust` feature
 ([ADR 0003](../../docs/adr/0003-crate-boundaries-and-dependency-direction.md)).
 It holds the file-system context reads and the OS trust-verification
@@ -1129,6 +1130,9 @@ comment, and each wrapper is tested on the Windows runners.
   the calling thread with a cooperative time limit that cannot interrupt a
   blocking read; running it in a worker off the identity hot path is the
   caller's job, and the agent's worker is still to come (#4, #59, #60).
+- `file-security` (off by default) exposes handle-based Windows security descriptors
+  through `palisade_fileid::file_security`. The server uses it to verify secret-file
+  ownership and ACLs and to create protected private keys.
 - `os-trust` (off by default): builds `palisade_fileid::win` on Windows. It
   adds OS-backed reads and never changes what the portable code reports. It
   has no effect on other targets. The agent enables it on Windows (account
