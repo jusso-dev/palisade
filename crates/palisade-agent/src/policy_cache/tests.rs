@@ -408,7 +408,10 @@ fn live_reverification_observes_an_administrative_import() {
     service.activate(&signed(1), ts(T0)).unwrap();
     let (admin, _) = started(dir.path());
     admin.activate(&signed(3), ts(T0)).unwrap();
-    assert!(matches!(service.reverify(ts(T0)), Reverified::Reloaded(_)));
+    assert!(matches!(
+        service.reverify(ts(T0)),
+        Reverified::ExternalUpdate(_)
+    ));
     assert_eq!(version(&service), 3);
     admin.activate(&signed(5), ts(T0)).unwrap();
     assert!(matches!(
@@ -997,6 +1000,54 @@ fn a_failure_before_the_rename_keeps_the_old_policy_on_disk_and_in_memory() {
     let (c, report) = started(dir.path());
     assert_eq!(version(&c), 2);
     assert!(report.findings.is_empty(), "{:?}", report.findings);
+}
+
+#[test]
+fn a_live_cache_recovers_a_signed_external_promotion_before_any_floor_copy_advances() {
+    for check_first in [true, false] {
+        let dir = TempDir::new(if check_first {
+            "external-reverify"
+        } else {
+            "external-activate"
+        });
+        let (service, _) = started(dir.path());
+        service.activate(&signed(1), ts(T0)).unwrap();
+        let admin = failing(dir.path(), 2);
+        admin.load_startup(ts(T0));
+        admin.activate(&signed(3), ts(T0)).unwrap();
+        assert_eq!(record_of(dir.path()).floor(), 1);
+        assert_eq!(version(&service), 1);
+        if check_first {
+            assert!(matches!(
+                service.reverify(ts(T0)),
+                Reverified::ExternalUpdate(_)
+            ));
+        } else {
+            assert!(matches!(
+                service.activate(&signed(2), ts(T0)),
+                Err(ActivateError::Rejected(Rejection::Rollback))
+            ));
+        }
+        assert_eq!(version(&service), 3);
+        assert_eq!(record_of(dir.path()).floor(), 3);
+        assert_eq!(
+            store(dir.path()).read(CacheFile::Active).unwrap().unwrap(),
+            signed(3)
+        );
+        let wrong_target = bundle_for(TargetScope::Device(uuid(9)), 5, doc(5));
+        store(dir.path())
+            .write(CacheFile::Active, &sign(&wrong_target.to_bytes().unwrap()))
+            .unwrap();
+        assert_eq!(
+            service.reverify(ts(T0)),
+            Reverified::FileRestored(CacheFile::Active)
+        );
+        assert_eq!(record_of(dir.path()).floor(), 3);
+        assert_eq!(
+            store(dir.path()).read(CacheFile::Active).unwrap().unwrap(),
+            signed(3)
+        );
+    }
 }
 
 #[test]

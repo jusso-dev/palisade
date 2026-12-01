@@ -76,7 +76,10 @@ impl PolicyCacheSubsystem {
             .map_err(|e| {
                 SubsystemError::new(format!("policy re-verification did not finish: {e}"))
             })?;
-        if found != Reverified::Intact && found != Reverified::Builtin {
+        if !matches!(
+            found,
+            Reverified::Intact | Reverified::Builtin | Reverified::ExternalUpdate(_)
+        ) {
             tracing::error!(?found, "policy re-verification found a change");
         }
         self.refresh();

@@ -312,6 +312,9 @@ pub struct PolicyStatus {
 /// What [`PolicyCache::reverify`] found.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Reverified {
+    /// Another process committed or promoted a valid generation. Normal
+    /// startup recovery loaded it and completed the persisted rollback floor.
+    ExternalUpdate(StartupReport),
     /// Storage could not be locked. Keep the running policy and retry.
     StorageUnavailable,
     /// A built-in policy runs, or the device is not enrolled: nothing to
@@ -600,6 +603,68 @@ impl PolicyCache {
         RecordCopies::read(&refs, &setup.key, setup.target)
     }
 
+    /// Check both durable commit points under the transaction lock. An
+    /// importer can stop after promoting active but before raising any record.
+    fn needs_recovery(
+        &self,
+        setup: &CacheSetup,
+        state: &Locked,
+        disk: Option<&[u8]>,
+        now: Timestamp,
+    ) -> bool {
+        let Some(known) = state.record else {
+            return false;
+        };
+        let copies = Self::records(setup);
+        if copies.floor() > known.floor() {
+            return true;
+        }
+        let Some(active) = disk else {
+            return false;
+        };
+        let current = self.current();
+        if current
+            .file
+            .as_ref()
+            .is_some_and(|(file, _)| file.as_ref() == active)
+        {
+            return false;
+        }
+        // Step 3 clears the fallback in all authenticated copies *before*
+        // the rename. For a running signed policy step 2 also leaves the
+        // exact verified image in previous. An isolated replacement of
+        // active (even with another signed file) satisfies neither sequence.
+        if copies.any_missing()
+            || copies.any_corrupt()
+            || copies.disagree()
+            || copies.floor() != known.floor()
+            || copies.fallback().is_some()
+        {
+            return false;
+        }
+        if let Some((running, _)) = current.file.as_ref()
+            && matches!(
+                current.load,
+                Load::Active { signed: true, .. } | Load::Previous(_)
+            )
+            && !matches!(setup.store.read(CacheFile::Previous), Ok(Some(previous)) if previous.as_slice() == running.as_ref())
+        {
+            return false;
+        }
+        let candidate = Candidate::from_bytes(
+            Arc::from(active),
+            &*setup.verifier,
+            now,
+            EffectiveMode::ENFORCE,
+        );
+        matches!(select::pending(candidate.examination.examined, setup.target, known,
+            state.loadable_active, EffectiveMode::ENFORCE),
+            Ok(PendingOutcome::Activate(plan)) if plan.bundle.version > known.floor())
+            && candidate
+                .compile(self.engine, setup.facts.baseline.as_ref())
+                .is_ok()
+    }
+
     fn startup_locked(
         &self,
         setup: &CacheSetup,
@@ -702,9 +767,13 @@ impl PolicyCache {
         let _transaction = setup.store.transaction().map_err(ActivateError::Io)?;
         // An administrative import can commit a newer floor between service
         // check-ins. Use that verified generation as this activation's base.
-        if let Some(known) = locked.record
-            && Self::records(setup).floor() > known.floor()
-        {
+        let active = setup.store.read(CacheFile::Active);
+        if self.needs_recovery(
+            setup,
+            &locked,
+            active.as_ref().ok().and_then(Option::as_deref),
+            now,
+        ) {
             let report = self.startup_locked(setup, &mut locked, now);
             self.emit_findings(&report);
         }
@@ -892,13 +961,17 @@ impl PolicyCache {
                 return Reverified::StorageUnavailable;
             }
         };
-        if let Some(known) = locked.record
-            && Self::records(setup).floor() > known.floor()
-        {
+        let active = setup.store.read(CacheFile::Active);
+        if self.needs_recovery(
+            setup,
+            &locked,
+            active.as_ref().ok().and_then(Option::as_deref),
+            now,
+        ) {
             let report = self.startup_locked(setup, &mut locked, now);
             drop(locked);
             self.emit_findings(&report);
-            return Reverified::Reloaded(report);
+            return Reverified::ExternalUpdate(report);
         }
         let current = self.current();
         let (Some(meta), Some((bytes, range))) = (current.bundle(), current.file.as_ref()) else {
@@ -941,7 +1014,11 @@ impl PolicyCache {
             Load::Previous(_) => CacheFile::Previous,
             _ => CacheFile::Active,
         };
-        let on_disk = setup.store.read(file);
+        let on_disk = if file == CacheFile::Active {
+            active
+        } else {
+            setup.store.read(file)
+        };
         if matches!(&on_disk, Ok(Some(d)) if d.as_slice() == &bytes[..]) {
             return Reverified::Intact;
         }
