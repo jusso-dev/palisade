@@ -130,7 +130,7 @@ fn decode(s: &str) -> String {
 }
 
 /// A fresh UUIDv7: 48 bits of milliseconds, the version, and random bits.
-fn new_id(now: Timestamp) -> Option<Uuid7> {
+pub(crate) fn new_id(now: Timestamp) -> Option<Uuid7> {
     let mut bytes = [0u8; 16];
     crate::tls::fill_random(&mut bytes).ok()?;
     let ms = u64::try_from(now.unix_micros().div_euclid(1000))
