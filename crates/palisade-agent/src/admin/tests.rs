@@ -117,6 +117,9 @@ fn server_settings_never_show_the_code_or_proxy_credentials() {
     for s in SECRETS {
         assert!(!text.contains(s), "{s} in {text}");
     }
+    assert!(text.contains(&format!("sha256/{}", "ab".repeat(32))));
+    let bad_pin = comms_settings(|k| (k == "PALISADE_CA_PIN").then(|| SECRETS[0].to_owned()));
+    assert!(!bad_pin.contains(SECRETS[0]));
     assert!(comms_settings(|_| None).is_empty());
 
     let loaded = LoadedConfig {
@@ -134,7 +137,7 @@ fn server_settings_never_show_the_code_or_proxy_credentials() {
 
 #[test]
 fn log_redaction_removes_seeded_secrets() {
-    let r = redactor();
+    let r = redactor().unwrap();
     let log = format!(
         "2026-11-29 INFO enrol PALISADE_REGCODE={}\n\
          cmd: tool.exe --password {} -x\n\
@@ -207,8 +210,8 @@ fn a_support_bundle_has_no_secrets_and_never_overwrites() {
     std::fs::write(
         logs.join("agent.log.1"),
         format!(
-            "old password={}\n{{\"authToken\":\"{}\"}}\n",
-            SECRETS[1], SECRETS[7]
+            "old password={}\n{{\"authToken\":\"{}\"}}\nroute http://user:{}@proxy.example:3128/ failed\n",
+            SECRETS[1], SECRETS[7], SECRETS[5]
         ),
     )
     .unwrap();
@@ -311,6 +314,50 @@ fn a_support_bundle_has_no_secrets_and_never_overwrites() {
 }
 
 #[test]
+fn rejected_snapshot_content_is_omitted_from_bundle_errors() {
+    let root =
+        std::env::temp_dir().join(format!("palisade-rejected-snapshot-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let data = root.join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let loaded = LoadedConfig {
+        config: AgentConfig::default(),
+        source: None,
+    };
+    let inputs = BundleInputs {
+        loaded: &loaded,
+        data_dir: Some(data.clone()),
+        log_dir: None,
+        log_files: 1,
+    };
+    // A malformed snapshot can quote input in a parser error. Both the
+    // manifest and the CLI's skipped list must omit the rejected content.
+    std::fs::write(
+        data.join(crate::health::SNAPSHOT_FILE),
+        r#"{"fixture-private-field":1}"#,
+    )
+    .unwrap();
+    let broken_dir = root.join("bundle");
+    let broken = support_bundle(&broken_dir, &inputs, env).unwrap();
+    assert!(!broken.files.iter().any(|name| name == "health.json"));
+    assert!(
+        broken
+            .skipped
+            .iter()
+            .any(|note| note.starts_with("health.json:"))
+    );
+    assert!(
+        broken
+            .skipped
+            .iter()
+            .all(|note| !note.contains("fixture-private-field"))
+    );
+    let manifest = std::fs::read_to_string(broken_dir.join("MANIFEST.txt")).unwrap();
+    assert!(!manifest.contains("fixture-private-field"));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
 fn explain_file_renders_text_and_json_with_recent_traces() {
     use crate::policy_cache::trace_store::{DecisionTraceStore, StoredTrace, normalise_path};
     use crate::policy_cache::{BoundedSink, PolicyCache};
@@ -340,8 +387,8 @@ fn explain_file_renders_text_and_json_with_recent_traces() {
             policy_hash: None,
             outcome: "audit".to_owned(),
             rule_id: None,
-            rule_name: None,
-            trace: serde_json::json!({"note": "recent"}),
+            rule_name: Some(format!("token={}", SECRETS[6])),
+            trace: serde_json::json!({"note": format!("token={}", SECRETS[6]), "authToken": SECRETS[7]}),
         },
         now,
     );
@@ -350,11 +397,18 @@ fn explain_file_renders_text_and_json_with_recent_traces() {
     assert!(text.contains("policy_version: 0"), "{text}");
     assert!(text.contains("recent decision traces"), "{text}");
     assert!(text.contains("outcome=audit"), "{text}");
+    assert!(!text.contains(SECRETS[6]));
 
     let json_text = explain_file(&sample_file, &active, Some(&traces), now, true).unwrap();
+    assert!(!json_text.contains(SECRETS[6]));
+    assert!(!json_text.contains(SECRETS[7]));
     let parsed: serde_json::Value = serde_json::from_str(&json_text).unwrap();
     assert_eq!(parsed["policy_version"], 0);
     assert_eq!(parsed["recent_traces"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        parsed["recent_traces"][0]["trace"]["authToken"],
+        palisade_policy::trace::privacy::REDACTED
+    );
     let _ = std::fs::remove_dir_all(&root);
 }
 
@@ -389,7 +443,7 @@ fn support_bundle_includes_redacted_decision_traces() {
     let _ = std::fs::remove_dir_all(&root);
     let data = root.join("data");
     std::fs::create_dir_all(&data).unwrap();
-    let now = Timestamp::from_unix_micros(NOW).unwrap();
+    let now = Timestamp::from_unix_micros(now_micros()).unwrap();
     let entry = StoredTrace {
         event_id: Some("evt-bundle-1".to_owned()),
         recorded_at: now,
@@ -401,9 +455,28 @@ fn support_bundle_includes_redacted_decision_traces() {
         outcome: "block".to_owned(),
         rule_id: None,
         rule_name: None,
-        trace: serde_json::json!({"cmdline": format!("Bearer {}", SECRETS[2])}),
+        trace: serde_json::json!({
+            "cmdline": format!("Bearer {}", SECRETS[2]),
+            "nested": [{"clientSecret": {"value": SECRETS[7]}, "safe": "visible"}],
+        }),
     };
-    DecisionTraceStore::append_to_file(&data, &entry).unwrap();
+    // Simulate an older persisted file read for the first time after a day
+    // offline. Only the current row and its recognised fields may be exported.
+    let mut expired = entry.clone();
+    expired.recorded_at =
+        Timestamp::from_unix_micros(now.unix_micros() - 25 * 3_600_000_000).unwrap();
+    expired.event_id = Some("expired-fixture".to_owned());
+    let mut current = serde_json::to_value(&entry).unwrap();
+    current["obsolete_field"] = serde_json::json!("unexpected-fixture-value");
+    std::fs::write(
+        DecisionTraceStore::file_path(&data),
+        format!(
+            "{}\n{}\n",
+            serde_json::to_string(&expired).unwrap(),
+            current
+        ),
+    )
+    .unwrap();
 
     let loaded = LoadedConfig {
         config: AgentConfig::default(),
@@ -427,5 +500,15 @@ fn support_bundle_includes_redacted_decision_traces() {
         std::fs::read_to_string(out.join(crate::policy_cache::trace_store::TRACES_FILE)).unwrap();
     assert!(!content.contains(SECRETS[1]), "{content}");
     assert!(!content.contains(SECRETS[2]), "{content}");
+    assert!(!content.contains(SECRETS[7]));
+    assert!(!content.contains("unexpected-fixture-value"));
+    assert!(!content.contains("expired-fixture"));
+    let retained: StoredTrace = serde_json::from_str(content.trim_end()).unwrap();
+    assert_eq!(retained.event_id.as_deref(), Some("evt-bundle-1"));
+    assert_eq!(retained.trace["nested"][0]["safe"], "visible");
+    assert_eq!(
+        retained.trace["nested"][0]["clientSecret"],
+        palisade_policy::trace::privacy::REDACTED
+    );
     let _ = std::fs::remove_dir_all(&root);
 }
