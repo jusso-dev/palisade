@@ -525,6 +525,9 @@ pub fn scan(evidence: &Evidence, scope: &Scope, inputs: &Inputs<'_>, now: Timest
             if let Some(publisher) = f.and_then(|f| f.publisher.as_ref()) {
                 dimensions.publishers.insert(publisher.clone());
             }
+            dimensions
+                .signatures
+                .insert(f.map(|f| f.signature).unwrap_or_default());
             view.unsigned |= f.is_some_and(|f| f.publisher.is_none());
             view.publisher_product &=
                 f.is_some_and(|f| f.publisher.is_some() && f.product().is_some());

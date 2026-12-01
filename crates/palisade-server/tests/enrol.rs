@@ -1674,6 +1674,116 @@ async fn readiness_replays_ingested_events_against_the_published_policy() {
 }
 
 #[tokio::test]
+async fn inbox_signed_filters_use_all_scoped_members_and_preserve_missing_evidence() {
+    use palisade_proto::comms::repo::PATH_REPO_IDENTITIES;
+    use serde_json::json;
+    let env = start().await;
+    let hash = |n: u8| format!("{n:02x}").repeat(32);
+    // The unsigned member of Mixed already has an explicit allow.
+    env.dev.publish(&audit_bundle(&hash(2)), 3).unwrap();
+    let (mtls, device) = enrolled(&env, 43).await;
+    let signed = json!({"status":"computed","value":{"state":"trusted","signer":{"publisher_name":"Vendor"}}});
+    let unsigned = json!({"status":"computed","value":{"state":"unsigned"}});
+    let untrusted = json!({"status":"computed","value":{"state":"untrusted"}});
+    let unchecked = json!({"status":"not_requested"});
+    let records = [
+        (1, "Mixed", &signed),
+        (2, "Mixed", &unsigned),
+        (3, "Partial", &signed),
+        (4, "Partial", &unchecked),
+        (5, "Untrusted", &untrusted),
+        (6, "Trusted", &signed),
+    ];
+    let uploads: Vec<_> = records.iter().map(|&(n, folder, signing)| json!({
+        "sha256": hash(n), "trigger":"inventory",
+        "observation":{"path":format!(r"C:\Program Files\{folder}\{n}.exe")},
+        "content":{"schema":"fileid.v1", "library_version":"0.1.0", "content_sha256":hash(n),
+            "kind":{"status":"computed","value":{"content_kind":"pe","pe_sub_kind":"exe"}},
+            "signing_state":signing}
+    })).collect();
+    let r = send(
+        mtls.clone(),
+        env.agent,
+        &post(
+            PATH_REPO_IDENTITIES,
+            &serde_json::to_vec(&json!({"identities":uploads})).unwrap(),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(r.json()["stored"], 6, "{}", r.body);
+    // Execution-only evidence has no repository signing verdict.
+    let event = audited(device, 0, 0, &hash(7));
+    let batch = palisade_proto::comms::ingest::write_batch([event.as_bytes()]);
+    let r = send(mtls, env.agent, &post("/v1/events", &batch))
+        .await
+        .unwrap();
+    assert_eq!(r.status, 200, "{}", r.body);
+    let admin = || client(&env, None);
+    let r = send(admin(), env.admin, &post("/dev/v1/inbox/refresh", b""))
+        .await
+        .unwrap();
+    assert_eq!(r.json()["opened"], 5, "{}", r.body);
+    // Member hashes, observed signature states, and the filter each row matches.
+    let cases = [
+        (
+            json!([hash(1), hash(2)]),
+            json!(["signed", "unsigned"]),
+            Some(false),
+        ),
+        (
+            json!([hash(3), hash(4)]),
+            json!(["unknown", "signed"]),
+            None,
+        ),
+        (json!([hash(5)]), json!(["signed"]), Some(true)),
+        (json!([hash(6)]), json!(["signed"]), Some(true)),
+        (json!([hash(7)]), json!(["unknown"]), None),
+    ];
+    for (query, filter) in [
+        ("", None),
+        ("?signed=true", Some(true)),
+        ("?signed=false", Some(false)),
+    ] {
+        let r = send(
+            admin(),
+            env.admin,
+            &get_request(&format!("/dev/v1/inbox{query}")),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r.status, 200, "{}", r.body);
+        let response = r.json();
+        let rows = response["items"].as_array().unwrap();
+        let expected: Vec<_> = cases
+            .iter()
+            .filter(|(_, _, matches)| filter.is_none() || *matches == filter)
+            .collect();
+        assert_eq!(rows.len(), expected.len(), "{query}: {response}");
+        for (members, states, _) in expected {
+            let row = rows
+                .iter()
+                .find(|r| r["dimensions"]["files"] == *members)
+                .unwrap();
+            assert_eq!(row["dimensions"]["signatures"], *states);
+            assert_eq!(row["signals"]["unsigned"], *members != json!([hash(6)]));
+        }
+        if filter == Some(true) {
+            // The otherwise equal untrusted file retains its priority penalty.
+            assert_eq!(rows[0]["files"], json!([hash(5)]));
+            let penalty = palisade_server::inbox::score::Weights::default().unsigned;
+            assert_eq!(
+                rows[0]["score"].as_u64().unwrap(),
+                rows[1]["score"].as_u64().unwrap() + u64::from(penalty)
+            );
+        } else if filter == Some(false) {
+            assert_eq!(rows[0]["decided_files"], 1);
+        }
+    }
+    env.running.shutdown().await;
+}
+
+#[tokio::test]
 async fn the_inbox_lists_unhandled_applications_and_approval_goes_through_review() {
     let env = start().await;
     let allowed = "aa".repeat(32);

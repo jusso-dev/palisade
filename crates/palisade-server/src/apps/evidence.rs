@@ -38,6 +38,47 @@ pub enum FileKind {
     Other,
 }
 
+/// Evidence of an embedded signature or a listing in a signing catalog.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SignaturePresence {
+    /// Signature presence was not established.
+    #[default]
+    Unknown,
+    /// A signature or catalog listing was observed, irrespective of trust.
+    Signed,
+    /// Both embedded signatures and catalog listings were ruled out.
+    Unsigned,
+}
+
+impl SignaturePresence {
+    fn from_signing_state(state: Option<&Map<String, Value>>) -> Self {
+        let Some(state) = state else {
+            return Self::Unknown;
+        };
+        match state.get("state").and_then(Value::as_str) {
+            Some("trusted" | "untrusted") => Self::Signed,
+            Some("unsigned") => Self::Unsigned,
+            // A revoked hash can be invalid even without a signature. An incomplete
+            // embedded check can leave an observed catalog listing unverified.
+            Some("invalid" | "unverified") => {
+                let embedded = state.get("embedded").and_then(Value::as_str);
+                let catalog = state.get("catalog").and_then(Value::as_str);
+                match (embedded, catalog) {
+                    (Some("valid" | "invalid"), _)
+                    | (
+                        _,
+                        Some("listed_untrusted" | "listed_trusted_sha1_only" | "listed_trusted"),
+                    ) => Self::Signed,
+                    (Some("unsigned"), Some("not_listed")) => Self::Unsigned,
+                    _ => Self::Unknown,
+                }
+            }
+            _ => Self::Unknown,
+        }
+    }
+}
+
 /// What the stored identity says about the content, for grouping and rules.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileFacts {
@@ -48,6 +89,9 @@ pub struct FileFacts {
     /// For a script, the classifier's script kind (`power_shell`,
     /// `batch`, `vb_script` and so on).
     pub script_kind: Option<String>,
+    /// Signature presence from the computed signing state.
+    #[serde(default)]
+    pub signature: SignaturePresence,
     /// The publisher of the trusted signer, if one vouches for the file.
     pub publisher: Option<String>,
     /// The product name the trusted signer's rule would use.
@@ -95,7 +139,8 @@ impl FileFacts {
     #[must_use]
     pub fn from_map(m: &Map<String, Value>) -> Self {
         let hashes = computed(m.get("hashes"));
-        let signer = computed(m.get("signing_state"))
+        let signing = computed(m.get("signing_state"));
+        let signer = signing
             .filter(|s| s.get("state").and_then(Value::as_str) == Some("trusted"))
             .and_then(|s| s.get("signer"))
             .and_then(Value::as_object);
@@ -130,6 +175,7 @@ impl FileFacts {
         Self {
             sha256: content_sha256(m),
             kind: file_kind,
+            signature: SignaturePresence::from_signing_state(signing),
             script_kind: kind.and_then(|k| text(k.get("script_kind"))),
             publisher: signer.and_then(|s| text(s.get("publisher_name"))),
             signer_product: signer.and_then(|s| text(s.get("product_name"))),

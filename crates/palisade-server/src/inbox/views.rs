@@ -1,5 +1,6 @@
 //! Projections of the same ranked inbox. A row ID always identifies the actionable item.
 use super::{EvidenceSource, Item, Kind, Status};
+use crate::apps::evidence::SignaturePresence;
 use crate::catalogue::Category;
 use palisade_policy::model::LocationClass;
 use palisade_proto::events::{HostId, Sha256Hex, Timestamp, Uuid7};
@@ -103,7 +104,14 @@ impl Filters {
             && self
                 .server_device
                 .is_none_or(|v| v == i.signals.server_device)
-            && self.signed.is_none_or(|v| v != i.signals.unsigned)
+            && self.signed.is_none_or(|signed| {
+                let states = &i.dimensions.signatures;
+                if signed {
+                    states.len() == 1 && states.contains(&SignaturePresence::Signed)
+                } else {
+                    states.contains(&SignaturePresence::Unsigned)
+                }
+            })
             && self.reputation.is_none_or(|v| v == reputation)
             && self
                 .category
