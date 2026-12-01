@@ -302,16 +302,17 @@ impl Subsystem for ConfigSubsystem {
 /// [`ConfigSubsystem::subscribe`] receiver), declare their dependencies, and
 /// push them after the subsystems they depend on.
 pub fn builtin_subsystems(loaded: &LoadedConfig) -> Vec<Arc<dyn Subsystem>> {
-    with_events(loaded, None).0
+    with_events(loaded, None, false)
 }
 
 /// [`builtin_subsystems`] with the event pipeline (#63) spooling to
-/// `spool_dir` (in memory when `None`), and the pipeline's intake for the
-/// OS subsystems.
+/// `spool_dir` (in memory when `None`). The service and console attach the
+/// OS event monitor to the same policy cache, mode and pipeline as check-in.
 fn with_events(
     loaded: &LoadedConfig,
     spool_dir: Option<std::path::PathBuf>,
-) -> (Vec<Arc<dyn Subsystem>>, crate::pipeline::intake::Intake) {
+    monitor_os: bool,
+) -> Vec<Arc<dyn Subsystem>> {
     let config = Arc::new(ConfigSubsystem::new(loaded.clone()));
     let clock = Arc::new(ClockMonitor::new(SystemClock));
     // Live uploader bridge (#62, #63): stays offline (spooling locally) until
@@ -392,6 +393,13 @@ fn with_events(
         mode,
         health,
     ];
+    if monitor_os {
+        subsystems.extend(crate::telemetry::evaluating_subsystems(
+            intake,
+            Arc::clone(&cache),
+            Arc::clone(&mode_controller),
+        ));
+    }
     // Server communication (#223, #62), when an install-time server URL is
     // set. A bad value stops nothing else: it is logged and comms stays off.
     match crate::comms::config_from_env(|k| std::env::var(k).ok()) {
@@ -419,7 +427,7 @@ fn with_events(
             tracing::error!(error = %e, "server communication is misconfigured; it stays off")
         }
     }
-    (subsystems, intake)
+    subsystems
 }
 
 /// Starts `supervisor`, runs until `stop` resolves, then shuts down within the
@@ -545,8 +553,7 @@ pub fn agent_supervisor_with(
         tracing::error!(error = %e, "no spool directory; events are kept in memory");
         None
     });
-    let (mut subsystems, intake) = with_events(loaded, spool_dir);
-    subsystems.extend(crate::telemetry::os_subsystems(intake));
+    let mut subsystems = with_events(loaded, spool_dir, true);
     subsystems.extend(extra);
     supervisor_with(subsystems, loaded, boot::current())
 }

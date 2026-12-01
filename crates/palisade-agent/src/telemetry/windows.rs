@@ -75,7 +75,7 @@ impl Enricher for OsEnricher {
     }
 }
 
-fn volume_map() -> VolumeMap {
+pub(super) fn volume_map() -> VolumeMap {
     let mut map = VolumeMap::new();
     for letter in 'A'..='Z' {
         if let Some(device) = snapshot::drive_device(letter) {
@@ -130,14 +130,17 @@ impl EtwProcessMonitor {
     }
 }
 
-fn consumer(tx: SyncSender<RawEvent>, counters: Arc<Counters>) -> std::io::Result<()> {
-    etw::consume(SESSION_NAME, &mut |raw| match tx.try_send(raw) {
+fn consumer(name: &str, tx: SyncSender<RawEvent>, counters: &Counters) -> std::io::Result<()> {
+    etw::consume(name, &mut |raw| match tx.try_send(raw) {
         Ok(()) => {}
         Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) => {
             Counters::bump(&counters.queue_dropped);
         }
     })
 }
+
+#[cfg(test)]
+mod tests;
 
 fn worker(
     rx: Receiver<RawEvent>,
@@ -191,7 +194,7 @@ impl Subsystem for EtwProcessMonitor {
             let counters = Arc::clone(&self.counters);
             let consumer = std::thread::Builder::new()
                 .name("palisade-etw".into())
-                .spawn(move || consumer(tx, counters))
+                .spawn(move || consumer(SESSION_NAME, tx, &counters))
                 .map_err(|e| SubsystemError::new(format!("ETW consumer thread: {e}")))?;
 
             let enricher = OsEnricher {

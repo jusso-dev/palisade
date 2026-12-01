@@ -15,7 +15,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use arc_swap::ArcSwap;
@@ -157,6 +157,7 @@ fn empty_catalogs() -> CatalogStore {
 struct SyntheticFileIdentifier {
     files: BTreeMap<String, (Vec<u8>, Option<Vec<u8>>)>,
     calls: AtomicUsize,
+    journal_usn: AtomicI64,
 }
 
 impl SyntheticFileIdentifier {
@@ -164,6 +165,7 @@ impl SyntheticFileIdentifier {
         Self {
             files: BTreeMap::new(),
             calls: AtomicUsize::new(0),
+            journal_usn: AtomicI64::new(1),
         }
     }
 
@@ -178,6 +180,30 @@ impl SyntheticFileIdentifier {
 }
 
 impl FileIdentifier for SyntheticFileIdentifier {
+    fn file_version(&self, path: &str) -> Option<palisade_fileid::hash::FileKey> {
+        let (bytes, _) = self.files.get(&path.to_ascii_lowercase())?;
+        Some(palisade_fileid::hash::FileKey::Strong {
+            volume_serial: 1,
+            file_id: [1; 16],
+            usn_journal_id: 1,
+            usn: self.journal_usn.load(Ordering::Relaxed),
+            last_write: palisade_fileid::hash::FileTime(0),
+            size: bytes.len() as u64,
+        })
+    }
+
+    fn identify_version(
+        &self,
+        path: &str,
+        tiers: Tiers,
+        admin_sids: &AdminSids,
+        version: Option<&palisade_fileid::hash::FileKey>,
+    ) -> Option<FileIdentity> {
+        if self.file_version(path).as_ref() != version {
+            return None;
+        }
+        self.identify(path, tiers, admin_sids)
+    }
     fn identify(&self, path: &str, tiers: Tiers, admin_sids: &AdminSids) -> Option<FileIdentity> {
         self.calls.fetch_add(1, Ordering::Relaxed);
         let (bytes, root) = self.files.get(&path.to_ascii_lowercase())?;
@@ -388,6 +414,14 @@ fn live_execution_path_evaluates_signer_spki_end_to_end_and_caches_tiers() {
         ancestry: Vec::new(),
     }));
     assert_eq!(ident.calls(), calls_after_first);
+
+    // Replacing the same path invalidates its previous signing and hash facts.
+    ident.journal_usn.fetch_add(1, Ordering::Relaxed);
+    let _ = eval.evaluate_event(&TelemetryEvent::ProcessStart {
+        process: Box::new(proc_info(103, allowed_path)),
+        ancestry: Vec::new(),
+    });
+    assert!(ident.calls() > calls_after_first);
 
     // Different signer's SPKI is blocked (fail closed).
     assert!(sink.offer(TelemetryEvent::ProcessStart {

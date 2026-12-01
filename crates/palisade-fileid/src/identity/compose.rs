@@ -187,10 +187,26 @@ pub fn identify(
         return Err(IdentifyError::NotAFile);
     }
     let mut file = crate::hash::open_without_blocking(path).map_err(IdentifyError::Open)?;
+    identify_open(path, &mut file, tiers, ctx)
+}
+
+/// Identifies the open regular file, using `path` as its observed name. All
+/// content and file-stamp checks can share the caller's open object.
+///
+/// # Errors
+///
+/// Returns an open/read error or rejects a handle that is not a regular file.
+pub fn identify_open(
+    path: &Path,
+    file: &mut std::fs::File,
+    tiers: Tiers,
+    ctx: &IdentityContext<'_>,
+) -> Result<FileIdentity, IdentifyError> {
     let meta = file.metadata().map_err(IdentifyError::Open)?;
     if !meta.is_file() {
         return Err(IdentifyError::NotAFile);
     }
+    std::io::Seek::rewind(file).map_err(IdentifyError::Open)?;
     let text = path.to_string_lossy().into_owned();
     let mut id = FileIdentity::empty(Some(text.clone()), None, tiers);
     let len = meta.len();
@@ -201,15 +217,15 @@ pub fn identify(
     id.timestamps = Field::Computed(timestamps(&meta));
     // The final path is the open handle's, so it describes the file whose
     // content is read below even if the path is replaced meanwhile.
-    id.fs.path = Field::Computed(path_info(&text, false, Some(&file)));
+    id.fs.path = Field::Computed(path_info(&text, false, Some(file)));
     id.computed_tiers.insert(Tier::Stat);
 
-    let content = Content::read(&mut file, len, tiers, ctx, &mut id);
+    let content = Content::read(file, len, tiers, ctx, &mut id);
     let pe_report = compose(&mut id, content, tiers, ctx);
     if tiers.contains(Tier::Trust) {
-        id.os_cross_check = os_cross_check(&file, path, pe_report.as_ref());
+        id.os_cross_check = os_cross_check(file, path, pe_report.as_ref());
     }
-    context_tier(&mut id, &file, tiers, ctx);
+    context_tier(&mut id, file, tiers, ctx);
     finish(&mut id, ctx);
     Ok(id)
 }

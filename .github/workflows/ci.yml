@@ -605,6 +605,9 @@ jobs:
       # allowed, so the reports go to the job log and summary rather than
       # an upload.
       - run: cargo xtask vm hosted --current target/dist/current --next target/dist/next --out target/vm-results/hosted --corpus-command "cargo xtask gen-fileid-fixtures --require-osquery"
+      - name: Observe 1,000 real process starts on the hosted endpoint
+        if: github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'etw-pilot')
+        run: cargo test -p palisade-agent --locked --lib telemetry::windows::tests::native_spawn_storm -- --exact --ignored --nocapture
       - name: The harness report
         if: always()
         shell: bash

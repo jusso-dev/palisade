@@ -548,6 +548,8 @@ mod tests {
             || command.starts_with("./packaging/wix/smoke-test.ps1 ")
             // The VM harness installs a service too (#26); CI runners only.
             || command.starts_with("cargo xtask vm hosted ")
+            // Exercises a machine-wide kernel trace and real process storm on the hosted VM.
+            || command == "cargo test -p palisade-agent --locked --lib telemetry::windows::tests::native_spawn_storm -- --exact --ignored --nocapture"
             // Unpacks osquery for the harness's corpus check (#331).
             || command.starts_with("./.github/scripts/install-osquery.ps1 ")
             // The main-only snapshot publishing jobs.
