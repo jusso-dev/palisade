@@ -29,6 +29,7 @@
 //! moved, but does not fail on that, because the runner image changes.
 
 pub mod compare;
+mod golden;
 pub mod select;
 
 use std::collections::BTreeMap;
@@ -561,6 +562,28 @@ pub fn run(root: &Path, opts: &Options) -> Result<Outcome, String> {
             ));
         }
     }
+    let golden = golden::collect(ps.iter().filter_map(|(path, os)| {
+        records
+            .get(path)
+            .filter(|fid| fid.get("error").is_none())
+            .map(|_| os)
+    }));
+    let fixture = fixture_path(root).with_extension("jsonl");
+    let known = match golden::check(&fixture, &golden) {
+        Ok(n) => n,
+        Err(e) => {
+            failures.push(e);
+            0
+        }
+    };
+    if golden.len() < MIN_FILES {
+        failures.push(format!(
+            "only {} distinct OS file digests; the corpus needs {MIN_FILES}",
+            golden.len()
+        ));
+    }
+    std::fs::write(out.join("expected.jsonl"), golden::encode(&golden))
+        .map_err(|e| format!("cannot write the per-file reference fixture: {e}"))?;
     if tally.failures() > 0 {
         failures.push(format!(
             "{} answers where palisade-fileid is more permissive than the OS, or disagrees on a gated field",
@@ -589,6 +612,8 @@ pub fn run(root: &Path, opts: &Options) -> Result<Outcome, String> {
         "os_product_type": meta.get("os_product_type"),
         "files": {
             "picked": picks.len(),
+            "unique_os_files": golden.len(),
+            "present_in_fixture": known,
             "compared": compared,
             "pal_errors": pal_errors,
             "os_reference_errors": os_errors,

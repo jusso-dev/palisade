@@ -76,3 +76,5 @@ allow crates/palisade-agent/src/profile/os_ids.rs Registry paths of the OS produ
 allow crates/palisade-proto/src/eventlog/os_ids.rs The rendered event-log XML namespace, which the OS matches byte for byte (#58)
 allow crates/palisade-fileid/tests/fixtures/package/os_publisher_ids.txt Publisher strings and IDs the OS reports for its own packages, the test vectors that pin the publisher ID algorithm (#53)
 allow .github/scripts/corpus-store-source.json Exact upstream release URL and signed Store archive member name for the OS corpus (#331)
+allow testdata/os-corpus/windows-x64.jsonl Native version resources, installer properties and package family identifiers recorded verbatim on x64 Windows (#331)
+allow testdata/os-corpus/windows-arm64.jsonl Native version resources, installer properties and package family identifiers recorded verbatim on ARM64 Windows (#331)

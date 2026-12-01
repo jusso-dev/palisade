@@ -139,8 +139,8 @@ $signtool = SignTool
 $culture = (Get-UICulture).Name
 
 # The code integrity policy cmdlets' hashes, keyed by list index.
-$ciDir = Join-Path $Work 'ci'
-New-Item -ItemType Directory -Force -Path $ciDir | Out-Null
+$ciDir = Join-Path $Work ('ci-' + [Guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path $ciDir | Out-Null
 $isPe = @{}
 $indexBySha256 = @{}
 for ($i = 0; $i -lt $paths.Count; $i++) {
@@ -187,6 +187,9 @@ if (Get-Command New-CIPolicy -ErrorAction SilentlyContinue) {
 } else {
     $ciError = 'the code integrity policy cmdlets are not installed'
 }
+
+# Discard only this scan's copies. The XML keeps the native rule set.
+Remove-Item -LiteralPath $ciDir -Recurse -Force
 
 $lines = New-Object System.Collections.Generic.List[string]
 for ($i = 0; $i -lt $paths.Count; $i++) {

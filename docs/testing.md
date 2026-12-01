@@ -304,7 +304,10 @@ not change palisade-fileid's choice.
 The report goes to the job log and summary (no artefact upload is allowed), and `summary.json`
 to `--out`. The committed `testdata/os-corpus/windows-<arch>.json` is a run's summary, counts per
 field only, for regression tracking: each run prints how its counts moved, and `--update` rewrites
-it after a successful run. The OS reference for each picked file is in
+it after a successful run. The adjacent `windows-<arch>.jsonl` records the expected
+values for each distinct flat SHA-256. The generator checks the pinned native values
+for recurring content and writes the current records to `--out/expected.jsonl`.
+The OS reference for each picked path is in
 `--out/os-reference.jsonl`. Each hosted package job also records these rows with the
 `os-reference: ` prefix for retrieval from the job log.
 

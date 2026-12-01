@@ -406,6 +406,11 @@ fn gen_fileid_fixtures(args: &cli::GenFileidFixturesArgs) -> ExitCode {
                     "{}\n",
                     serde_json::to_string_pretty(&outcome.summary).unwrap_or_default()
                 );
+                let files = path.with_extension("jsonl");
+                if let Err(e) = std::fs::copy(opts.out.join("expected.jsonl"), &files) {
+                    eprintln!("gen-fileid-fixtures: cannot write {}: {e}", files.display());
+                    return ExitCode::FAILURE;
+                }
                 if let Err(e) = std::fs::write(&path, text) {
                     eprintln!("gen-fileid-fixtures: cannot write {}: {e}", path.display());
                     return ExitCode::FAILURE;
