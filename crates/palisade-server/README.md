@@ -697,12 +697,26 @@ by the caller:
 - **Rule hygiene**:
   - hits in the last 7, 30 and 90 days, devices hit and last hit, merged across hit reports
     (snapshots are skipped);
-  - flags: `unused` (no hit for 90 days; a rule with no report at all is unused), `stale` (past
-    `review_by`), `over_broad` and `redundant` (from the policy assistant), `exception_ageing`
-    (an enabled allow past expiry) and `risky_coverage` (covers a flagged file or an affected
-    catalogue version).
-  - Hygiene **only flags**: retiring, deleting or extending is a person's bulk action through the
-    policy lifecycle, recorded as one change.
+  - Each rule has an `activity` of `matched`, `unused` or `unknown`. The default
+    lookback is 90 days. To qualify as unused, the published revision needs
+    continuous counter coverage on every currently enrolled, unrevoked group
+    device. The window ends at the earliest of their latest reports. Each must
+    be within the policy's reporting interval. A match exactly at the cutoff
+    qualifies as old. Missing history, including legacy reports without
+    `observed_since`, cannot establish inactivity. A counter reset or restart
+    begins a new observation window.
+  - Other flags include `stale`, `over_broad`, `redundant`, `exception_ageing`
+    and `risky_coverage`.
+  - To review a retirement, POST `/dev/v1/analytics/hygiene/retire` with
+    `policy_id`, `base_revision`, selected rule IDs in `rules`, `actor` and
+    `reason`. Both hygiene routes accept `unused_days` from 1 through 3650.
+    The server checks every selection against current evidence and returns
+    `document` at the next revision plus one `change` with actor, time, reason
+    and before/after values. The server logs the receipt as one structured
+    `dev.policy.retirement_drafted` event per successful draft request. Submit
+    the reviewed document through the usual policy publication path to apply it.
+    Drafting uses the JSON authoring document retained by the development server.
+    An imported agent bundle omits governance metadata and cannot supply that source.
 
 ## Imported and offline discovery sources
 

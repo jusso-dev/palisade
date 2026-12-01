@@ -730,6 +730,8 @@ pub fn bulk(
             BulkOp::Extend(t) => rule.expires_at = Some(*t),
             BulkOp::Retire => {
                 rule.enabled = false;
+                rule.metadata.last_reviewed_at = Some(at);
+                rule.metadata.last_reviewed_by = Some(actor.to_owned());
                 // Kept within the text limit; the full reason is in the
                 // change set.
                 let note = format!("retired: {}", reason.trim());
