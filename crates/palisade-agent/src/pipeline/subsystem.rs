@@ -70,6 +70,7 @@ struct Status {
     storage: Option<String>,
     state_damaged: bool,
     offline: bool,
+    rejected: u64,
     /// Present when server-anchored check-in time shows clock skew over the
     /// threshold (`#62`, `#63`).
     clock_skew_ms: Option<i64>,
@@ -113,8 +114,8 @@ impl<C: Clock + Clone + Send + Sync + std::fmt::Debug + 'static> EventPipeline<C
             limits: SpoolLimits::default(),
             delivery: DeliverySettings::default(),
             dir,
+            intake: intake.with_uploader(Arc::clone(&uploader)),
             uploader,
-            intake,
             outlet: Arc::new(Mutex::new(outlet)),
             status: Arc::new(Mutex::new(Status::default())),
             clock_jumps: None,
@@ -331,7 +332,9 @@ impl<C: Clock> Worker<C> {
                 .unwrap_or_else(PoisonError::into_inner)
                 .recv(wait);
             if let Some(event) = next {
-                self.pipeline.submit(event, self.clock.monotonic().0);
+                self.sync_owner();
+                self.pipeline
+                    .submit_captured(event, self.clock.monotonic().0);
             } else if stopping {
                 break;
             }
@@ -360,12 +363,22 @@ impl<C: Clock> Worker<C> {
         for (class, n) in refused {
             self.pipeline.record_queue_loss(class, n);
         }
+        self.sync_owner();
         self.pipeline.flush(now_ts(&self.clock), mono);
         self.upload(mono, false);
         self.publish(None);
     }
 
+    fn sync_owner(&mut self) {
+        self.pipeline.set_owner(
+            self.uploader
+                .event_owner()
+                .unwrap_or(super::core::EventOwner::UNENROLLED),
+        );
+    }
+
     fn tick(&mut self, mono: u64) {
+        self.sync_owner();
         let refused = self
             .outlet
             .lock()
@@ -416,6 +429,11 @@ impl<C: Clock> Worker<C> {
             mono,
             priority_only,
         );
+        let rejected = pumped.rejected.values().copied().sum::<u64>();
+        if rejected > 0 {
+            let mut s = self.status.lock().unwrap_or_else(PoisonError::into_inner);
+            s.rejected = s.rejected.saturating_add(rejected);
+        }
         self.publish(Some(pumped.offline));
     }
 
@@ -457,6 +475,12 @@ impl<C: Clock + Clone + Send + Sync + std::fmt::Debug + 'static> Subsystem for E
             reasons.push(format!(
                 "{} events lost (reported in agent.dropped)",
                 s.pipeline.lost
+            ));
+        }
+        if s.rejected > 0 {
+            reasons.push(format!(
+                "events rejected during delivery (total {})",
+                s.rejected
             ));
         }
         if s.pipeline.throttling {

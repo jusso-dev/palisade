@@ -32,8 +32,9 @@ use palisade_proto::mapping::Envelope;
 use palisade_proto::policy_bundle::select::{Finding, Load};
 
 use super::aggregate::classify;
-use super::core::{Identity, new_event};
+use super::core::{EventOwner, Identity, new_event};
 use super::segment::Class;
+use super::upload::Uploader;
 use crate::eventlog::ingest::{EnvelopeSource, EventSink};
 use crate::mode::{ModeCause, ModeEvent, ModeEventSink};
 use crate::policy_cache::{Detail, PolicyEvent, PolicyEventSink, Tamper};
@@ -55,8 +56,17 @@ struct Shared {
 }
 
 /// The producers' handle on the pipeline.
-#[derive(Clone, Debug)]
-pub struct Intake(Arc<Shared>);
+#[derive(Clone)]
+pub struct Intake {
+    shared: Arc<Shared>,
+    uploader: Option<Arc<dyn Uploader>>,
+}
+
+impl std::fmt::Debug for Intake {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Intake").finish_non_exhaustive()
+    }
+}
 
 /// The pipeline's end of the queues.
 #[derive(Debug)]
@@ -78,7 +88,10 @@ pub fn channel(priority: usize, bulk: usize) -> (Intake, Outlet) {
         unmapped: AtomicU64::new(0),
     });
     (
-        Intake(Arc::clone(&shared)),
+        Intake {
+            shared: Arc::clone(&shared),
+            uploader: None,
+        },
         Outlet {
             priority: prx,
             bulk: brx,
@@ -88,19 +101,30 @@ pub fn channel(priority: usize, bulk: usize) -> (Intake, Outlet) {
 }
 
 impl Intake {
+    pub(crate) fn with_uploader(mut self, uploader: Arc<dyn Uploader>) -> Self {
+        self.uploader = Some(uploader);
+        self
+    }
+
     /// Offers a canonical event. Returns `false`, and counts it, if its
     /// queue is full or the pipeline has stopped.
-    pub fn offer(&self, event: Event) -> bool {
+    pub fn offer(&self, mut event: Event) -> bool {
+        if EventOwner::of(&event) == EventOwner::UNENROLLED
+            && let Some(owner) = self.uploader.as_ref().and_then(|u| u.event_owner())
+        {
+            event.tenant_id = owner.tenant;
+            event.host.id = owner.device;
+        }
         let class = classify(&event);
         let queue = if class.is_priority() {
-            &self.0.priority
+            &self.shared.priority
         } else {
-            &self.0.bulk
+            &self.shared.bulk
         };
         match queue.try_send(event) {
             Ok(()) => true,
             Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) => {
-                if let Some(c) = self.0.refused.get(usize::from(class.code())) {
+                if let Some(c) = self.shared.refused.get(usize::from(class.code())) {
                     c.fetch_add(1, Ordering::Relaxed);
                 }
                 false
@@ -111,7 +135,7 @@ impl Intake {
     /// Process-monitor events with no canonical type yet.
     #[must_use]
     pub fn unmapped(&self) -> u64 {
-        self.0.unmapped.load(Ordering::Relaxed)
+        self.shared.unmapped.load(Ordering::Relaxed)
     }
 }
 
@@ -177,7 +201,7 @@ impl TelemetrySink for Intake {
             TelemetryEvent::ProcessStop { .. }
             | TelemetryEvent::ImageLoad(_)
             | TelemetryEvent::ParentSpoof { .. } => {
-                self.0.unmapped.fetch_add(1, Ordering::Relaxed);
+                self.shared.unmapped.fetch_add(1, Ordering::Relaxed);
                 true
             }
         }
