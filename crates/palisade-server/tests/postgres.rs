@@ -1760,7 +1760,16 @@ async fn readiness_reports_are_tenant_scoped() {
     let tenant = |u: Uuid| TenantId(Uuid7::from_bytes(*u.as_bytes()).unwrap());
     let store = PgReports::new(Database::connect_runtime(&f.settings).unwrap());
 
-    let first = readiness_report(0x100, Some(group_a), 5);
+    let mut first = readiness_report(0x100, Some(group_a), 5);
+    first.report["inbox_coverage_source"] = "live_group".into();
+    first.report["inbox_coverage"] = serde_json::to_value(palisade_server::inbox::scan::Coverage {
+        group: first.group,
+        apps_detected: 4,
+        apps_decided: 2,
+        coverage_pct: 50.0,
+        ..Default::default()
+    })
+    .unwrap();
     store.save(tenant(a), first.clone()).await.unwrap();
     let second = readiness_report(0x101, None, 0);
     store.save(tenant(a), second.clone()).await.unwrap();
@@ -1790,6 +1799,20 @@ async fn readiness_reports_are_tenant_scoped() {
     assert_eq!(
         store.list(tenant(a), first.group, 10).await.unwrap().len(),
         1
+    );
+    let observed = store
+        .coverage_observations(tenant(a), first.group, first.window)
+        .await
+        .unwrap();
+    assert_eq!(observed.len(), 1);
+    assert_eq!(observed[0].report_id, first.id);
+    assert_eq!(observed[0].coverage.apps_decided, 2);
+    assert!(
+        store
+            .coverage_observations(tenant(b), None, first.window)
+            .await
+            .unwrap()
+            .is_empty()
     );
     let b_report = readiness_report(0x102, Some(group_b), 1).id;
     assert_eq!(store.get(tenant(a), b_report).await.unwrap(), None);
@@ -2655,6 +2678,39 @@ async fn pg_device_inventory_enforces_rls_and_tombstones() {
     assert_eq!(snap.files[0].fixed_volume, Some(true));
     assert_eq!(snap.files[0].user_writable, Some(false));
 
+    let clone = HostId(Uuid7::from_bytes(*id(0xc5).as_bytes()).unwrap());
+    assert!(
+        !store
+            .seed_template(tenant(b), clone, dev, (1, 3), 10, ts(15))
+            .await
+            .unwrap()
+    );
+    assert!(
+        !store
+            .seed_template(tenant(a), clone, dev, (1, 2), 10, ts(15))
+            .await
+            .unwrap()
+    );
+    assert!(
+        store
+            .seed_template(tenant(a), clone, dev, (1, 3), 10, ts(15))
+            .await
+            .unwrap()
+    );
+    assert!(
+        !store
+            .seed_template(tenant(a), clone, dev, (1, 3), 11, ts(15))
+            .await
+            .unwrap()
+    );
+    let copy = store
+        .device_inventory(tenant(a), clone)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!((copy.generation, copy.acked_seq), (10, 1));
+    assert_eq!(copy.files, snap.files);
+
     let mut conn = f.owner_conn().await;
     assert!(db::verify_structure(&mut conn).await.unwrap().is_empty());
     conn.close().await.unwrap();
@@ -2800,6 +2856,8 @@ async fn pg_enrol_store_enforces_rls_cert_rotation_and_nonces() {
         serial: vec![1, 2, 3],
         key_protection: KeyProtection::Software,
         hostname: "ws-pg-01".to_owned(),
+        vdi_clone: false,
+        template_id: None,
         enrolled_at: ts(10),
         last_seen: None,
         revoked: false,
@@ -2821,6 +2879,59 @@ async fn pg_enrol_store_enforces_rls_cert_rotation_and_nonces() {
     );
     assert!(store.touch(tenant(a), dev_id, ts(20)).await.unwrap());
     assert!(!store.touch(tenant(b), dev_id, ts(25)).await.unwrap());
+    let child_id = HostId(Uuid7::from_bytes(*id(0xd2).as_bytes()).unwrap());
+    let child = DeviceRecord {
+        device: child_id,
+        key_sha256: Sha256Hex::from_bytes([0x25; 32]),
+        serial: vec![8, 9, 1],
+        hostname: "clone".into(),
+        ..rec.clone()
+    };
+    store.add_device(&child).await.unwrap();
+    let foreign_id = HostId(group(id(0xd3)));
+    store
+        .add_device(&DeviceRecord {
+            device: foreign_id,
+            tenant: tenant(b),
+            group: group(gb),
+            ..child.clone()
+        })
+        .await
+        .unwrap();
+    let origin = Some(palisade_proto::comms::ImageOrigin::Template(dev_id));
+    assert!(
+        !store
+            .touch_with_origin(tenant(b), child_id, ts(25), origin)
+            .await
+            .unwrap()
+    );
+    for invalid in [child_id, foreign_id] {
+        store
+            .touch_with_origin(
+                tenant(a),
+                child_id,
+                ts(25),
+                Some(palisade_proto::comms::ImageOrigin::Template(invalid)),
+            )
+            .await
+            .unwrap();
+        let claim = store.device(tenant(a), child_id).await.unwrap().unwrap();
+        assert!(claim.vdi_clone && claim.template_id.is_none());
+    }
+    store
+        .touch_with_origin(tenant(a), child_id, ts(25), origin)
+        .await
+        .unwrap();
+    store.touch(tenant(a), child_id, ts(26)).await.unwrap();
+    assert_eq!(
+        store
+            .device(tenant(a), child_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .template_id,
+        Some(dev_id)
+    );
     assert_eq!(
         store
             .device(tenant(a), dev_id)
@@ -2992,4 +3103,506 @@ async fn catalogue_acceptance_is_durable_tenant_scoped_and_revision_checked() {
     assert_eq!(rows, 0);
     tx.commit().await.unwrap();
     database.close().await;
+}
+
+async fn prevalence_device(db: &Database, tenant: Uuid, device: Uuid, group: Uuid) {
+    let mut tx = db.tenant_tx(&TenantScope::one(tenant)).await.unwrap();
+    sqlx::query("INSERT INTO palisade.device
+        (tenant_id,id,group_id,key_sha256,cert_serial,key_protection,hostname,enrolled_at)
+        VALUES ($1,$2,$3,decode(repeat('00',32),'hex'),decode('01','hex'),'software','fixture',now())")
+        .bind(tenant).bind(device).bind(group).execute(tx.conn()).await.unwrap();
+    tx.commit().await.unwrap();
+}
+
+/// Exercises the production ranking query through its HTTP boundary against the
+/// same database used by the inventory fixture, including overlapping device IDs.
+async fn check_inventory_top_http(
+    db: &Database,
+    tenant: palisade_proto::events::TenantId,
+    other_tenant: palisade_proto::events::TenantId,
+    group: palisade_proto::events::Uuid7,
+    other_group: palisade_proto::events::Uuid7,
+) {
+    use axum::body::{Body, to_bytes};
+    use axum::http::{Request, StatusCode};
+    use palisade_proto::events::{Sha256Hex, Timestamp};
+    use palisade_proto::pki::FixedClock;
+    use palisade_server::analytics::inventory::{TENANT_READ, admin_routes, group_read_scope};
+    use palisade_server::token::{CreateTokenRequest, MemoryTokenStore, TokenStore};
+    use serde_json::{Value, json};
+    use std::sync::Arc;
+    use tower::ServiceExt as _;
+
+    let tokens = Arc::new(MemoryTokenStore::default());
+    let now = Timestamp::from_unix_micros(1_000_000).unwrap();
+    let issue = |tenant, scope: String| {
+        tokens
+            .issue(
+                CreateTokenRequest {
+                    tenant,
+                    env: "test".into(),
+                    scopes: vec![scope],
+                    description: "ranking test".into(),
+                    created_by: "fixture".into(),
+                    expires_at: None,
+                },
+                now,
+            )
+            .unwrap()
+    };
+    let group_token = issue(tenant, group_read_scope(group));
+    let wide = issue(tenant, TENANT_READ.into());
+    let other = issue(other_tenant, TENANT_READ.into());
+    let unrelated = issue(tenant, "inbox:read".into());
+    let router = admin_routes(db.clone(), tokens.clone(), Arc::new(FixedClock(now)));
+    let read = |query: String, token: Option<&str>| {
+        let mut req = Request::builder().uri(format!("/api/v1/analytics/inventory/top{query}"));
+        if let Some(token) = token {
+            req = req.header("authorization", format!("Bearer {token}"));
+        }
+        let req = req.body(Body::empty()).unwrap();
+        let app = router.clone();
+        async move {
+            let response = app.oneshot(req).await.unwrap();
+            let status = response.status();
+            let bytes = to_bytes(response.into_body(), 4096).await.unwrap();
+            (status, serde_json::from_slice::<Value>(&bytes).ok())
+        }
+    };
+    let row = |digest, count| {
+        json!({
+            "sha256": Sha256Hex::from_bytes([digest; 32]),
+            "devices_present": count,
+        })
+    };
+    let wide_bearer = Some(wide.token.expose().as_str());
+    let group_bearer = Some(group_token.token.expose().as_str());
+    let other_bearer = Some(other.token.expose().as_str());
+    assert_eq!(
+        read(String::new(), wide_bearer).await,
+        (StatusCode::OK, Some(json!([row(1, 2), row(2, 1)])))
+    );
+    assert_eq!(
+        read(format!("?group={group}&limit=1"), group_bearer).await,
+        (StatusCode::OK, Some(json!([row(1, 1)])))
+    );
+    assert_eq!(
+        read(format!("?%67roup={group}&limit=%31"), group_bearer).await,
+        (StatusCode::OK, Some(json!([row(1, 1)])))
+    );
+    assert_eq!(
+        read(format!("?group={other_group}"), wide_bearer).await,
+        (StatusCode::OK, Some(json!([row(1, 1)])))
+    );
+    assert_eq!(
+        read(String::new(), other_bearer).await,
+        (StatusCode::OK, Some(json!([row(3, 1)])))
+    );
+    assert_eq!(
+        read(format!("?group={group}"), other_bearer).await,
+        (StatusCode::OK, Some(json!([])))
+    );
+    for query in [String::new(), format!("?group={other_group}")] {
+        assert_eq!(read(query, group_bearer).await.0, StatusCode::FORBIDDEN);
+    }
+    for query in [
+        "?limit=0".into(),
+        "?limit=101".into(),
+        "?group=invalid".into(),
+        "?limit=1&%6cimit=2".into(),
+        "?limit".into(),
+        format!("?group={group}&group={other_group}"),
+        format!("?tenant={}", other_tenant.0),
+    ] {
+        assert_eq!(read(query, wide_bearer).await.0, StatusCode::BAD_REQUEST);
+    }
+    assert_eq!(read(String::new(), None).await.0, StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        read("?group=invalid".into(), None).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        read(String::new(), Some("invalid")).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        read(format!("?group={group}"), Some(unrelated.token.expose()))
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
+    assert!(tokens.revoke(tenant, &group_token.summary.id, now));
+    assert_eq!(
+        read(format!("?group={group}"), group_bearer).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+}
+
+#[tokio::test]
+async fn inventory_top_tracks_committed_snapshots_retries_group_changes_and_restart() {
+    use palisade_proto::comms::inventory::{BatchKind, DeltaOp, InventoryBatch, InventoryDelta};
+    use palisade_proto::events::{BoundedVec, HostId, Sha256Hex, TenantId, Text, Timestamp, Uuid7};
+    use palisade_server::analytics::inventory::top_inventory_files;
+    use palisade_server::enrol::{DeviceInventoryStore, PgDeviceInventory};
+    let Some(f) = Fixture::new("inventory_presence").await else {
+        return;
+    };
+    f.migrate().await;
+    let (a, b, g, h, j, d, e) = (id(10), id(20), id(11), id(12), id(21), id(31), id(32));
+    seed(&f, id(1), a, g, "first").await;
+    seed(&f, id(1), b, j, "second").await;
+    let db = Database::connect_runtime(&f.settings).unwrap();
+    let mut tx = db.tenant_tx(&TenantScope::one(a)).await.unwrap();
+    sqlx::query(
+        "INSERT INTO palisade.computer_group (tenant_id,id,name) VALUES ($1,$2,'another group')",
+    )
+    .bind(a)
+    .bind(h)
+    .execute(tx.conn())
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    prevalence_device(&db, a, d, g).await;
+    prevalence_device(&db, a, e, h).await;
+    prevalence_device(&db, b, d, j).await;
+    let uid = |v: Uuid| Uuid7::from_bytes(*v.as_bytes()).unwrap();
+    let (ta, tb, dev, peer) = (
+        TenantId(uid(a)),
+        TenantId(uid(b)),
+        HostId(uid(d)),
+        HostId(uid(e)),
+    );
+    let now = Timestamp::from_unix_micros(1_000_000).unwrap();
+    let hash = |n| Sha256Hex::from_bytes([n; 32]);
+    let entry = |path: &str, digest: Option<u8>| InventoryDelta {
+        op: if digest.is_some() {
+            DeltaOp::Present
+        } else {
+            DeltaOp::Removed
+        },
+        path: Text::new(path).unwrap(),
+        sha256: digest.map(hash),
+        authenticode_sha256: None,
+        size: None,
+        fixed_volume: Some(true),
+        user_writable: Some(false),
+        observed_at: now,
+    };
+    let batch = |generation, seq, kind, entries| InventoryBatch {
+        generation,
+        seq,
+        kind,
+        entries: BoundedVec::new(entries).unwrap(),
+    };
+    let stage = BatchKind::Snapshot { final_batch: false };
+    let publish = BatchKind::Snapshot { final_batch: true };
+    let initial = batch(
+        1,
+        1,
+        publish,
+        vec![
+            entry("x", Some(1)),
+            entry("copy", Some(1)),
+            entry("y", Some(2)),
+        ],
+    );
+    let store = PgDeviceInventory::new(db.clone());
+    for _ in 0..2 {
+        store.apply_batch(ta, dev, &initial, now).await.unwrap();
+    }
+    store
+        .apply_batch(
+            tb,
+            dev,
+            &batch(1, 1, publish, vec![entry("x", Some(3))]),
+            now,
+        )
+        .await
+        .unwrap();
+    let partial = batch(1, 1, stage, vec![entry("peer", Some(1))]);
+    store.apply_batch(ta, peer, &partial, now).await.unwrap();
+    let top = |rows: Vec<palisade_server::analytics::inventory::InventoryPrevalence>| {
+        rows.into_iter()
+            .map(|r| (r.sha256, r.devices_present))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        top(top_inventory_files(&db, ta, None, 10).await.unwrap()),
+        [(hash(1), 1), (hash(2), 1)]
+    );
+    assert!(
+        top_inventory_files(&db, ta, Some(uid(h)), 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    store
+        .apply_batch(ta, peer, &batch(1, 2, publish, vec![]), now)
+        .await
+        .unwrap();
+    assert_eq!(
+        top(top_inventory_files(&db, ta, None, 1).await.unwrap()),
+        [(hash(1), 2)]
+    );
+    assert_eq!(
+        top(top_inventory_files(&db, tb, None, 10).await.unwrap()),
+        [(hash(3), 1)]
+    );
+    assert!(
+        top_inventory_files(&db, ta, Some(uid(j)), 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    check_inventory_top_http(&db, ta, tb, uid(g), uid(h)).await;
+    assert!(top_inventory_files(&db, ta, None, 0).await.is_err());
+    assert!(top_inventory_files(&db, ta, None, 101).await.is_err());
+    // A replacement and removal in one batch remove both paths for hash 1.
+    let delta = batch(
+        1,
+        2,
+        BatchKind::Delta,
+        vec![entry("copy", None), entry("x", Some(2))],
+    );
+    for _ in 0..2 {
+        store.apply_batch(ta, dev, &delta, now).await.unwrap();
+    }
+    assert_eq!(
+        top(top_inventory_files(&db, ta, Some(uid(g)), 10)
+            .await
+            .unwrap()),
+        [(hash(2), 1)]
+    );
+    // A staging snapshot leaves the old active generation visible until publication.
+    store
+        .apply_batch(
+            ta,
+            dev,
+            &batch(2, 1, stage, vec![entry("new", Some(4))]),
+            now,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        top(top_inventory_files(&db, ta, None, 10).await.unwrap()),
+        [(hash(1), 1), (hash(2), 1)]
+    );
+    store
+        .apply_batch(ta, dev, &batch(2, 2, publish, vec![]), now)
+        .await
+        .unwrap();
+    // Independent devices report the same file concurrently. Both votes survive.
+    let left = batch(2, 3, BatchKind::Delta, vec![entry("copy", Some(4))]);
+    let right = batch(1, 3, BatchKind::Delta, vec![entry("copy", Some(4))]);
+    let (l, r) = tokio::join!(
+        store.apply_batch(ta, dev, &left, now),
+        store.apply_batch(ta, peer, &right, now)
+    );
+    l.unwrap();
+    r.unwrap();
+    assert_eq!(
+        top(top_inventory_files(&db, ta, None, 1).await.unwrap()),
+        [(hash(4), 2)]
+    );
+    let mut tx = db.tenant_tx(&TenantScope::one(a)).await.unwrap();
+    sqlx::query("UPDATE palisade.device SET group_id=$3 WHERE tenant_id=$1 AND id=$2")
+        .bind(a)
+        .bind(d)
+        .bind(h)
+        .execute(tx.conn())
+        .await
+        .unwrap();
+    sqlx::query("UPDATE palisade.device SET revoked=true WHERE tenant_id=$1 AND id=$2")
+        .bind(a)
+        .bind(e)
+        .execute(tx.conn())
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    db.close().await;
+    let restarted = Database::connect_runtime(&f.settings).unwrap();
+    assert!(
+        top_inventory_files(&restarted, ta, Some(uid(g)), 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        top(top_inventory_files(&restarted, ta, Some(uid(h)), 10)
+            .await
+            .unwrap()),
+        [(hash(4), 1)]
+    );
+    assert_eq!(
+        top(top_inventory_files(&restarted, ta, None, 10).await.unwrap()),
+        [(hash(4), 1)]
+    );
+    let output = Command::new(BIN)
+        .arg("--config")
+        .arg(&f.config_path)
+        .args([
+            "inventory-top",
+            "--tenant",
+            &a.to_string(),
+            "--group",
+            &h.to_string(),
+            "--limit",
+            "1",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        json["inventory_files"],
+        serde_json::json!([{"sha256":hash(4),"devices_present":1}])
+    );
+    // A linked template seeds inventory copies. Its two paths still contribute one vote.
+    let child = id(33);
+    prevalence_device(&restarted, a, child, g).await;
+    let store = PgDeviceInventory::new(restarted.clone());
+    for expected in [true, false] {
+        assert_eq!(
+            store
+                .seed_template(ta, HostId(uid(child)), dev, (2, 3), 10, now)
+                .await
+                .unwrap(),
+            expected
+        );
+    }
+    assert_eq!(
+        top(top_inventory_files(&restarted, ta, None, 10).await.unwrap()),
+        [(hash(4), 2)]
+    );
+    let mut pending = restarted.tenant_tx(&TenantScope::one(a)).await.unwrap();
+    sqlx::query("UPDATE palisade.device SET revoked=true WHERE tenant_id=$1 AND id=$2")
+        .bind(a)
+        .bind(child)
+        .execute(pending.conn())
+        .await
+        .unwrap();
+    drop(pending); // source and its projected count roll back together
+    assert_eq!(
+        top(top_inventory_files(&restarted, ta, Some(uid(g)), 10)
+            .await
+            .unwrap()),
+        [(hash(4), 1)]
+    );
+    restarted.close().await;
+}
+
+#[tokio::test]
+#[ignore = "large PostgreSQL backfill and query plan; requires PALISADE_TEST_DATABASE_ADMIN_URL"]
+async fn inventory_top_backfills_ten_thousand_devices_and_a_hundred_thousand_hashes() {
+    use palisade_proto::events::{TenantId, Uuid7};
+    use palisade_server::analytics::inventory::top_inventory_files;
+    let f = Fixture::new("inventory_scale")
+        .await
+        .expect("PALISADE_TEST_DATABASE_ADMIN_URL must name a disposable PostgreSQL instance");
+    let mut owner = f.owner_conn().await;
+    db::migrator().run_to(12, &mut owner).await.unwrap();
+    owner.close().await.unwrap();
+    let (a, g) = (id(10), id(11));
+    seed(&f, id(1), a, g, "scale").await;
+    let db = Database::connect_runtime(&f.settings).unwrap();
+    let mut tx = db.tenant_tx(&TenantScope::one(a)).await.unwrap();
+    sqlx::query("INSERT INTO palisade.device
+        (tenant_id,id,group_id,key_sha256,cert_serial,key_protection,hostname,enrolled_at)
+        SELECT $1, ('01900000-0000-7000-8000-' || lpad(to_hex(d),12,'0'))::uuid, $2,
+        decode(repeat('01',32),'hex'), int4send(d), 'software', 'fixture', now() FROM generate_series(1,10000) d")
+        .bind(a).bind(g).execute(tx.conn()).await.unwrap();
+    sqlx::query(
+        "INSERT INTO palisade.device_inventory_state
+        (tenant_id,device_id,active_generation,active_seq,active_count,complete,updated_at)
+        SELECT tenant_id,id,1,1,0,true,now() FROM palisade.device WHERE tenant_id=$1",
+    )
+    .bind(a)
+    .execute(tx.conn())
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO palisade.device_inventory_file
+        (tenant_id,device_id,generation,path_hash,path,sha256,observed_at)
+        SELECT $1, ('01900000-0000-7000-8000-' || lpad(to_hex(1+((file+spread_offset)%10000)),12,'0'))::uuid,
+               1, decode(lpad(to_hex(file),64,'0'),'hex'), file::text,
+               decode(lpad(to_hex(file),64,'0'),'hex'), now()
+        FROM generate_series(0,99999) file CROSS JOIN LATERAL generate_series(0,file%3) spread_offset",
+    )
+    .bind(a)
+    .execute(tx.conn())
+    .await
+    .unwrap();
+    sqlx::query("UPDATE palisade.device_inventory_state s SET active_count=c.n
+        FROM (SELECT device_id,count(*) n FROM palisade.device_inventory_file WHERE tenant_id=$1 GROUP BY device_id) c
+        WHERE s.tenant_id=$1 AND s.device_id=c.device_id")
+        .bind(a).execute(tx.conn()).await.unwrap();
+    tx.commit().await.unwrap();
+    f.migrate().await;
+    let mut admin = f.superuser_db_conn().await;
+    sqlx::query("ANALYZE palisade.inventory_presence_rank")
+        .execute(&mut admin)
+        .await
+        .unwrap();
+    admin.close().await.unwrap();
+    let mut tx = db.tenant_tx(&TenantScope::one(a)).await.unwrap();
+    let ground_truth: (i64, i64) = sqlx::query_as(
+        "SELECT count(*),sum(devices_present)::bigint
+        FROM palisade.inventory_presence_rank WHERE tenant_id=$1 AND group_id IS NULL",
+    )
+    .bind(a)
+    .fetch_one(tx.conn())
+    .await
+    .unwrap();
+    assert_eq!(ground_truth, (100_000, 199_999));
+    let incorrect: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM generate_series(0,99999) n
+        LEFT JOIN palisade.inventory_presence_rank r ON r.sha256 = decode(lpad(to_hex(n),64,'0'),'hex')
+          AND r.tenant_id=$1 AND r.group_id IS NULL
+        WHERE r.devices_present IS DISTINCT FROM (1+n%3)::bigint",
+    )
+    .bind(a)
+    .fetch_one(tx.conn())
+    .await
+    .unwrap();
+    assert_eq!(incorrect, 0);
+    for group in [None, Some(g)] {
+        let plan = match group {
+            None => sqlx::query_scalar::<_,String>("EXPLAIN (ANALYZE,BUFFERS) SELECT sha256,devices_present
+                FROM palisade.inventory_presence_rank WHERE tenant_id=$1 AND group_id IS NULL AND devices_present>0
+                ORDER BY devices_present DESC,sha256 LIMIT 20").bind(a).fetch_all(tx.conn()).await.unwrap(),
+            Some(group) => sqlx::query_scalar::<_,String>("EXPLAIN (ANALYZE,BUFFERS) SELECT sha256,devices_present
+                FROM palisade.inventory_presence_rank WHERE tenant_id=$1 AND group_id=$2 AND devices_present>0
+                ORDER BY devices_present DESC,sha256 LIMIT 20").bind(a).bind(group).fetch_all(tx.conn()).await.unwrap(),
+        }.join("\n");
+        assert!(
+            plan.contains(if group.is_some() {
+                "inventory_presence_top_group_idx"
+            } else {
+                "inventory_presence_top_tenant_idx"
+            }) && !plan.contains("Seq Scan")
+                && !plan.contains("Sort"),
+            "{plan}"
+        );
+        eprintln!("{plan}");
+        let uid = |id: Uuid| Uuid7::from_bytes(*id.as_bytes()).unwrap();
+        let started = std::time::Instant::now();
+        let rows = top_inventory_files(&db, TenantId(uid(a)), group.map(uid), 20)
+            .await
+            .unwrap();
+        eprintln!(
+            "local synthetic inventory top 20 including transaction: {:?}",
+            started.elapsed()
+        );
+        assert_eq!(rows.len(), 20);
+        for (index, row) in rows.iter().enumerate() {
+            assert_eq!(row.devices_present, 3);
+            assert_eq!(row.sha256.to_string(), format!("{:064x}", index * 3 + 2));
+        }
+    }
+    tx.commit().await.unwrap();
+    db.close().await;
 }

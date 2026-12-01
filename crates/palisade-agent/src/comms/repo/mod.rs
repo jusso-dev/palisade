@@ -1178,19 +1178,14 @@ impl<F: FileAccess> RepoSync<F> {
         if !self.limit.allows(now, self.policy.max_files_per_hour) {
             return Err(RefusalReason::RateLimited);
         }
-        // The hint is checked against the exclusions before it is opened.
-        let hint = request
-            .path_hint
-            .as_ref()
-            .map(Text::as_str)
-            .filter(|h| !self.policy.excluded(h));
-        let found = self.files.locate(&request.sha256, hint).ok_or(
-            if request.path_hint.is_some() && hint.is_none() {
-                RefusalReason::Excluded
-            } else {
-                RefusalReason::NotFound
-            },
-        )?;
+        let hint = request.path_hint.as_ref().map(Text::as_str);
+        if hint.is_some_and(|p| self.policy.excluded(p)) {
+            return Err(RefusalReason::Excluded);
+        }
+        let found = self
+            .files
+            .locate(&request.sha256, hint)
+            .ok_or(RefusalReason::NotFound)?;
         if self.policy.excluded(&found.path) {
             return Err(RefusalReason::Excluded);
         }
@@ -1204,11 +1199,16 @@ impl<F: FileAccess> RepoSync<F> {
             .files
             .open(&found.path)
             .map_err(|_| RefusalReason::Unreadable)?;
-        match file.final_path() {
-            Some(p) if !self.policy.excluded(&p) => {}
-            _ => return Err(RefusalReason::Excluded),
-        }
+        self.check_open_path(file.as_ref())?;
         Ok((found, file))
+    }
+
+    fn check_open_path(&self, file: &dyn OpenedFile) -> Result<(), RefusalReason> {
+        if file.final_path().is_some_and(|p| !self.policy.excluded(&p)) {
+            Ok(())
+        } else {
+            Err(RefusalReason::Excluded)
+        }
     }
 
     async fn refuse(
@@ -1252,6 +1252,10 @@ impl<F: FileAccess> RepoSync<F> {
             Ok(_) => return Ok(SendResult::Refuse(RefusalReason::HashMismatch)),
             Err(_) => return Ok(SendResult::Refuse(RefusalReason::Unreadable)),
         };
+        // A rename or new hard link during verification may change the privacy decision.
+        if let Err(reason) = self.check_open_path(file) {
+            return Ok(SendResult::Refuse(reason));
+        }
         // Notify only for a verified, permitted file and before the first request.
         // A resumed attempt may have different interactive users.
         if let Some(reason) = self.policy.pre_check()
@@ -1303,6 +1307,10 @@ impl<F: FileAccess> RepoSync<F> {
             }
             let data = data.get(skip..).ok_or(SyncError::BadReply)?;
             let n = data.len();
+            // Uploads can span several requests. Recheck the live handle before each send.
+            if let Err(reason) = self.check_open_path(file) {
+                return Ok(SendResult::Refuse(reason));
+            }
             let next = transport.chunk(&chunk(offset, data.to_vec())?).await?;
             if next.state == UploadState::Partial && next.next_offset <= offset {
                 // No progress: the server refuses to move forward.

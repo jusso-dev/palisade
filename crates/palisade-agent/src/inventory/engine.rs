@@ -125,6 +125,11 @@ pub trait Throttle {
     /// Returns `false` to stop the work for now (a stop was requested, or
     /// the budget says not now); the checkpoint lets it resume.
     fn admit(&mut self, files: usize) -> bool;
+
+    /// Check between files without charging another batch or sleeping.
+    fn interrupted(&mut self) -> bool {
+        false
+    }
 }
 
 /// A throttle that admits everything.
@@ -262,7 +267,16 @@ impl Engine {
             else {
                 break;
             };
+            let files_before_page = checkpoint.files_seen;
             for item in batch {
+                if throttle.interrupted() {
+                    // The volume supplies an opaque cursor per page. Re-list this one
+                    // on resume. Already committed identities are reused, and the
+                    // durable count must include each listing only once.
+                    checkpoint.files_seen = files_before_page;
+                    store.set_checkpoint(serial, Some(checkpoint))?;
+                    return Ok(report);
+                }
                 report.listed += 1;
                 checkpoint.files_seen += 1;
                 let key = EntryKey {

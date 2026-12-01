@@ -9,6 +9,7 @@
 //!        + user_writable   if a file was seen in a folder users can write
 //!        + masquerade      if a file's masquerade score is 50 or more
 //!        + propagating     if a file is spreading without approval (#76)
+//!        + server_device   if a scoped host reports a server OS
 //!        + catalogue_risk × the catalogue's combined rating, 1 to 10 (#78)
 //!        + review_priority if the catalogue category is reviewed first
 //!        + end_of_life     if the catalogue entry is past end of life
@@ -46,6 +47,8 @@ pub struct Weights {
     pub masquerade: u32,
     /// A file spreading without approval.
     pub propagating: u32,
+    /// A member file was observed on a server-class host.
+    pub server_device: u32,
     /// Per point of the catalogue's combined rating.
     pub catalogue_risk: u32,
     /// A catalogue category reviewed first.
@@ -73,6 +76,7 @@ impl Default for Weights {
             user_writable: 20,
             masquerade: 40,
             propagating: 30,
+            server_device: 15,
             catalogue_risk: 3,
             review_priority: 15,
             end_of_life: 10,
@@ -100,6 +104,7 @@ impl Weights {
             self.user_writable,
             self.masquerade,
             self.propagating,
+            self.server_device,
             self.catalogue_risk,
             self.review_priority,
             self.end_of_life,
@@ -159,6 +164,8 @@ pub struct Signals {
     pub masquerade: bool,
     /// A file is spreading without approval.
     pub propagating: bool,
+    /// A scoped host reported a server OS.
+    pub server_device: bool,
     /// The catalogue's combined rating, if it matched.
     pub catalogue_combined: Option<u8>,
     /// A catalogue category reviewed first.
@@ -189,6 +196,7 @@ pub fn score(s: &Signals, w: &Weights) -> u64 {
         + flag(s.user_writable, w.user_writable)
         + flag(s.masquerade, w.masquerade)
         + flag(s.propagating, w.propagating)
+        + flag(s.server_device, w.server_device)
         + u64::from(w.catalogue_risk) * u64::from(s.catalogue_combined.unwrap_or(0))
         + flag(s.review_priority, w.review_priority)
         + flag(s.end_of_life, w.end_of_life)

@@ -3,6 +3,8 @@
 
 #![forbid(unsafe_code)]
 
+pub(crate) mod diagnostics;
+
 use std::{
     future::Future,
     io,
@@ -94,9 +96,7 @@ pub fn build_runtime(runtime: &RuntimeConfig) -> io::Result<Runtime> {
 
 /// The handle that changes the log level of the subscriber
 /// [`init_logging`] installed.
-static LOG_LEVEL: OnceLock<
-    tracing_subscriber::reload::Handle<LevelFilter, tracing_subscriber::Registry>,
-> = OnceLock::new();
+static LOG_LEVEL: OnceLock<Arc<diagnostics::LogFilter>> = OnceLock::new();
 
 fn level_filter(level: LogLevel) -> LevelFilter {
     match level {
@@ -113,10 +113,10 @@ fn level_filter(level: LogLevel) -> LevelFilter {
 /// still to come (#56). Safe to call more than once; only the first call has
 /// an effect. The level can be changed later with [`set_log_level`].
 pub fn init_logging(level: LogLevel, file: Option<RotatingFile>) {
-    use tracing_subscriber::{fmt, layer::SubscriberExt, reload};
-    let (filter, handle) = reload::Layer::new(level_filter(level));
+    use tracing_subscriber::{fmt, layer::SubscriberExt};
+    let handle = Arc::new(diagnostics::LogFilter::new(level_filter(level)));
     let subscriber = tracing_subscriber::registry()
-        .with(filter)
+        .with(handle.layer())
         .with(fmt::layer().with_writer(io::stderr).with_ansi(false))
         .with(file.map(|file| fmt::layer().with_writer(file).with_ansi(false)));
     if tracing::subscriber::set_global_default(subscriber).is_ok() {
@@ -153,9 +153,11 @@ pub fn open_log_file(files: LogFiles) -> Option<RotatingFile> {
 /// time (a reloaded configuration, and later IPC or policy). Returns `false`
 /// if this process's subscriber was not installed by [`init_logging`].
 pub fn set_log_level(level: LogLevel) -> bool {
-    LOG_LEVEL
-        .get()
-        .is_some_and(|handle| handle.reload(level_filter(level)).is_ok())
+    let Some(handle) = LOG_LEVEL.get() else {
+        return false;
+    };
+    handle.set_base(level_filter(level));
+    true
 }
 
 /// Routes panics to the log, with a backtrace. Panics inside subsystem tasks
@@ -285,6 +287,11 @@ impl Subsystem for ConfigSubsystem {
                                 Err(e) => tracing::error!(error = %e, "configuration reload did not finish"),
                             }
                         }
+                        Ok(HostEvent::Power(crate::control::PowerChange::Resume)) => {
+                            if let Some(filter) = LOG_LEVEL.get() {
+                                filter.forget_server_time();
+                            }
+                        }
                         Ok(_) => {}
                         Err(broadcast::error::RecvError::Closed) => {
                             ctx.stopped().await;
@@ -301,31 +308,44 @@ impl Subsystem for ConfigSubsystem {
 /// The service and console select the platform inventory in [`agent_supervisor_with`].
 pub fn builtin_subsystems(loaded: &LoadedConfig) -> Vec<Arc<dyn Subsystem>> {
     let inventory = InventorySubsystem::new(Default::default(), Arc::new(NoVolumes));
-    with_events(loaded, None, inventory).0
+    with_events(loaded, None, inventory, false)
 }
 
-/// Wires the supplied inventory into the host and returns the event pipeline's
-/// intake for OS subsystems. The pipeline spools to `spool_dir` when set.
+/// The service and console use the platform inventory and attach the OS monitor
+/// to the same policy cache, mode controller and event pipeline as check-in.
 fn with_events(
     loaded: &LoadedConfig,
     spool_dir: Option<std::path::PathBuf>,
     inventory: InventorySubsystem,
-) -> (Vec<Arc<dyn Subsystem>>, crate::pipeline::intake::Intake) {
+    monitor_os: bool,
+) -> Vec<Arc<dyn Subsystem>> {
     let config = Arc::new(ConfigSubsystem::new(loaded.clone()));
     let clock = Arc::new(ClockMonitor::new(SystemClock));
     // Live uploader bridge (#62, #63): stays offline (spooling locally) until
     // CommsSubsystem enrols/loads the device identity and attaches its mTLS client.
     let live_uploader = crate::comms::events::LiveEventUploader::new();
     let (server_time_tx, server_time_rx) = watch::channel(None);
-    let events = Arc::new(
-        crate::pipeline::subsystem::EventPipeline::new(
-            SystemClock,
-            spool_dir,
-            Arc::new(live_uploader.clone()),
-        )
-        .with_clock_jumps(clock.subscribe())
-        .with_server_time(server_time_rx),
-    );
+    #[cfg(windows)]
+    let native = spool_dir
+        .as_deref()
+        .and_then(std::path::Path::parent)
+        .filter(|_| monitor_os)
+        .map(|p| {
+            Arc::new(crate::eventlog::reconcile::windows::Probe::new(
+                p.join("eventlog.sqlite3"),
+                live_uploader.clone(),
+            ))
+        });
+    let events = crate::pipeline::subsystem::EventPipeline::new(
+        SystemClock,
+        spool_dir,
+        Arc::new(live_uploader.clone()),
+    )
+    .with_clock_jumps(clock.subscribe())
+    .with_server_time(server_time_rx);
+    #[cfg(windows)]
+    let events = events.with_native_channels(monitor_os, loaded.config.eventlog);
+    let events = Arc::new(events);
     // Not enrolled until #62: the first-install policy, and every bundle
     // refused. Enrolment supplies the target, store and record key.
     let cache = crate::policy_cache::PolicyCache::unenrolled(
@@ -343,6 +363,10 @@ fn with_events(
         }
     });
     let cache = Arc::new(cache);
+    let diagnostics = Arc::new(diagnostics::DebugSource::new(&cache));
+    if let Some(filter) = LOG_LEVEL.get() {
+        filter.attach(Arc::clone(&diagnostics));
+    }
     let comms = crate::comms::config_from_env(|k| std::env::var(k).ok());
     let data_dir = crate::health::data_dir(|k| std::env::var(k).ok());
     let mut policy =
@@ -379,12 +403,15 @@ fn with_events(
         Arc::clone(&cache),
     ));
     let nudge = Arc::new(tokio::sync::Notify::new());
-    let health = Arc::new(crate::health::subsystem::HealthSubsystem::new(
+    let health = crate::health::subsystem::HealthSubsystem::new(
         Some(Arc::clone(&cache)),
         Arc::new(SystemClock),
         data_dir,
         Arc::clone(&nudge),
-    ));
+    );
+    #[cfg(windows)]
+    let health = health.with_native(native.clone());
+    let health = Arc::new(health);
     let intake = events.intake();
     let mut subsystems: Vec<Arc<dyn Subsystem>> = vec![
         config,
@@ -396,34 +423,43 @@ fn with_events(
         mode,
         health,
     ];
+    if monitor_os {
+        subsystems.extend(crate::telemetry::evaluating_subsystems(
+            intake,
+            Arc::clone(&cache),
+            Arc::clone(&mode_controller),
+        ));
+    }
     // Server communication (#223, #62), when an install-time server URL is
     // set. A bad value stops nothing else: it is logged and comms stays off.
     match comms {
         Ok(Some(c)) => {
             let files = Arc::new(inventory.files());
-            subsystems.push(Arc::new(
-                crate::comms::subsystem::CommsSubsystem::for_platform(c)
-                    .with_mode(mode_controller)
-                    .with_files(Arc::clone(&files) as Arc<dyn crate::comms::repo::FileAccess>)
-                    .with_inventory(files)
-                    .with_cache_protection(
-                        loaded.config.tamper.config_read_level == 2,
-                        loaded.config.policy,
-                    )
-                    .with_enrolling_cache(cache)
-                    .with_event_uploader(live_uploader)
-                    .with_server_time(Arc::new(move |ts| {
-                        let _ = server_time_tx.send(Some(ts));
-                    }))
-                    .nudged_by(nudge),
-            ));
+            let comms = crate::comms::subsystem::CommsSubsystem::for_platform(c)
+                .with_mode(mode_controller)
+                .with_files(Arc::clone(&files) as Arc<dyn crate::comms::repo::FileAccess>)
+                .with_inventory(files)
+                .with_cache_protection(
+                    loaded.config.tamper.config_read_level == 2,
+                    loaded.config.policy,
+                )
+                .with_enrolling_cache(cache)
+                .with_event_uploader(live_uploader)
+                .with_server_time(Arc::new(move |ts| {
+                    diagnostics.server_time(ts, std::time::Instant::now());
+                    let _ = server_time_tx.send(Some(ts));
+                }))
+                .nudged_by(nudge);
+            #[cfg(windows)]
+            let comms = comms.with_native(native);
+            subsystems.push(Arc::new(comms));
         }
         Ok(None) => {}
         Err(e) => {
             tracing::error!(error = %e, "server communication is misconfigured; it stays off")
         }
     }
-    (subsystems, intake)
+    subsystems
 }
 
 /// Starts `supervisor`, runs until `stop` resolves, then shuts down within the
@@ -549,9 +585,7 @@ pub fn agent_supervisor_with(
         tracing::error!(error = %e, "no spool directory; events are kept in memory");
         None
     });
-    let (mut subsystems, intake) =
-        with_events(loaded, spool_dir, InventorySubsystem::for_platform());
-    subsystems.extend(crate::telemetry::os_subsystems(intake));
+    let mut subsystems = with_events(loaded, spool_dir, InventorySubsystem::for_platform(), true);
     subsystems.extend(extra);
     supervisor_with(subsystems, loaded, boot::current())
 }

@@ -162,6 +162,16 @@ pub struct Totals {
     pub blocked: u64,
 }
 
+/// A UTC day's decision events replayed under the selected policy.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct Daily {
+    /// Number of replayable events, including simulated and enforced blocks.
+    #[serde(flatten)]
+    pub totals: Totals,
+    /// Events decided by an explicit allow rule.
+    pub allowed_by_rule: u64,
+}
+
 /// One item: a file, by its best identity.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Item {
@@ -259,6 +269,8 @@ pub struct Report {
     pub params: ReadinessParams,
     /// Every decision event replayed.
     pub totals: Totals,
+    /// UTC day starts in Unix seconds. Includes only days with replayable events.
+    pub by_day: BTreeMap<i64, Daily>,
     /// Per object class (`executable`, `library`, `script.powershell` ...).
     pub by_class: BTreeMap<String, Totals>,
     /// Events whose facts could not be read, not counted above.
@@ -459,6 +471,7 @@ pub fn analyse(req: &Request<'_>, events: &[Event]) -> Result<Report, AnalysisEr
     let doc = &req.policy.document().policy;
 
     let mut totals = Totals::default();
+    let mut by_day: BTreeMap<i64, Daily> = BTreeMap::new();
     let mut by_class: BTreeMap<String, Totals> = BTreeMap::new();
     let mut items: BTreeMap<String, ItemTally> = BTreeMap::new();
     let mut devices: BTreeMap<String, DeviceTally> = BTreeMap::new();
@@ -481,6 +494,9 @@ pub fn analyse(req: &Request<'_>, events: &[Event]) -> Result<Report, AnalysisEr
         let by_rule = d
             .as_ref()
             .is_some_and(|d| d.reason_code() == ReasonCode::ExplicitAllow);
+        let day = by_day.entry(t.div_euclid(DAY) * DAY).or_default();
+        add(&mut day.totals);
+        day.allowed_by_rule += u64::from(by_rule);
         dev.allowed_by_rule += u64::from(by_rule);
         allowed_by_rule += u64::from(by_rule);
         if recorded_policy.is_some_and(|p| p.version == Some(doc.revision))
@@ -547,6 +563,7 @@ pub fn analyse(req: &Request<'_>, events: &[Event]) -> Result<Report, AnalysisEr
         window: (from, until),
         params: req.params,
         totals,
+        by_day,
         by_class,
         unreplayable,
         replay_mismatches,

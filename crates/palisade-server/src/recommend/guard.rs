@@ -433,6 +433,9 @@ impl Settings {
 pub struct Destination {
     /// The group, if one.
     pub group: Option<Uuid7>,
+    /// Selected inline allowlist in the group's published policy; absent uses the recommended set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allowlist: Option<palisade_policy::model::RuleSetId>,
     /// The group is the tenant's global or root group.
     pub global: bool,
     /// Devices in the destination.
@@ -655,6 +658,8 @@ pub struct Context<'a> {
     /// The catalogue's assessment of the recommendation's application, if
     /// it matched an entry (#78).
     pub catalogue: Option<&'a crate::catalogue::Assessment>,
+    /// File-level known-malicious matches, including subjects without a unique app assessment.
+    pub malicious_files: Option<&'a BTreeSet<Sha256Hex>>,
     /// Per-file evidence provenance from [`crate::discovery::merge`], when
     /// imported or offline discovery sources contributed to the evidence
     /// (#73, #475).
@@ -853,6 +858,20 @@ pub fn check_proposal(
         }
     }
 
+    if ctx.malicious_files.is_some_and(|files| {
+        rec.evidence
+            .files
+            .iter()
+            .chain(&proposal.also_allows)
+            .any(|h| files.contains(h))
+    }) && !out.iter().any(|r| r.id == GuardId::KnownMalicious)
+    {
+        out.push(settings.result(
+            GuardId::KnownMalicious,
+            "the proposed rules cover a file identified by the catalogue as malicious".into(),
+        ));
+    }
+
     // G019: imported-only evidence is held so auto-apply never picks it.
     if let Some(provenance) = ctx.provenance {
         let covered: Vec<Sha256Hex> = match &rec.subject {
@@ -969,6 +988,27 @@ pub fn simulate(
     events: &[Event],
     new_id: &mut dyn FnMut() -> Uuid7,
 ) -> Result<Simulation, String> {
+    simulate_with_library(
+        current,
+        &palisade_policy::scope::NoLibrary,
+        None,
+        rules,
+        own,
+        events,
+        new_id,
+    )
+}
+
+/// Replay proposals using the same scope library as the published policy.
+pub(crate) fn simulate_with_library(
+    current: &ValidatedPolicy,
+    library: &dyn palisade_policy::scope::ScopeLibrary,
+    allowlist: Option<palisade_policy::model::RuleSetId>,
+    rules: &[palisade_policy::model::Rule],
+    own: &BTreeSet<Sha256Hex>,
+    events: &[Event],
+    new_id: &mut dyn FnMut() -> Uuid7,
+) -> Result<Simulation, String> {
     let mut snapshots: Vec<FactsSnapshot> = Vec::new();
     let mut seen = BTreeSet::new();
     let mut unreplayable = 0u64;
@@ -983,10 +1023,10 @@ pub fn simulate(
         }
     }
     let candidate: PolicyDocument =
-        super::change::with_rules(current.document(), rules, &[], new_id)
+        super::change::with_placement(current.document(), rules, &[], |_| allowlist, new_id)
             .map_err(|e| e.to_string())?
             .document;
-    let sim = Simulator::new(current).map_err(|e| e.to_string())?;
+    let sim = Simulator::with_library(current, library).map_err(|e| e.to_string())?;
     let report = sim
         .run(&snapshots, Some(&Candidate::Document(Box::new(candidate))))
         .map_err(|e| e.to_string())?;

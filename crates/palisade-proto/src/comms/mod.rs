@@ -1,12 +1,10 @@
 //! Agent-server messages (#223, #62): enrolment, check-in and policy fetch.
 //!
-//! ADR 0015 picks gRPC as the primary transport with an HTTPS + JSON
-//! fallback that carries the same messages "encoded as JSON". This module
-//! defines those messages, with serde JSON as the encoding, and the paths
-//! they travel on over HTTP/1.1 or HTTP/2. The gRPC service definition
-//! (`AgentService` in `.proto` form) and its generated code are still owed
-//! to #62; when they land they carry these same message shapes, so the JSON
-//! form here stays the fallback encoding.
+//! The enrolled device uses gRPC over HTTP/2 for check-in, full and delta
+//! policy fetch, event and inventory upload, and push notifications (ADR 0015).
+//! The `grpc` feature provides the generated AgentService bindings and validates
+//! protobuf field numbers before decoding. The HTTPS fallback and the other
+//! enrolment and repository endpoints use the bounded JSON messages below.
 //!
 //! Every request and response type rejects unknown fields and bounds every
 //! string and list, because the server parses requests from the network
@@ -69,6 +67,25 @@
 //! (#64).
 
 pub mod code;
+pub mod compression;
+#[cfg(feature = "grpc")]
+mod strict;
+/// Generated agent gRPC service and protobuf wire messages (ADR 0015).
+#[cfg(feature = "grpc")]
+#[allow(
+    missing_docs,
+    clippy::all,
+    clippy::pedantic,
+    clippy::nursery,
+    clippy::unwrap_used
+)]
+pub mod grpc {
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/grpc/palisade.agent.v1.rs"
+    ));
+}
+
 pub mod health;
 pub mod http;
 pub mod ingest;
@@ -93,6 +110,43 @@ pub const PATH_ENROL: &str = "/v1/enrol";
 pub const PATH_RENEW: &str = "/v1/renew";
 /// The check-in endpoint (POST, mTLS).
 pub const PATH_CHECKIN: &str = "/v1/checkin";
+
+/// Optional image provenance on an authenticated check-in. Legacy servers
+/// ignore the header and receive the same strict v1 JSON body.
+pub const IMAGE_ORIGIN_HEADER: &str = "palisade-image-origin";
+
+/// A clone's self-reported template. It grants no access to the template.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImageOrigin {
+    /// The image was sealed before it had a server-assigned device ID.
+    Unregistered,
+    /// Device ID of the enrolled template.
+    Template(crate::events::HostId),
+}
+
+impl std::fmt::Display for ImageOrigin {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unregistered => f.write_str("unregistered"),
+            Self::Template(host) => host.0.fmt(f),
+        }
+    }
+}
+
+impl ImageOrigin {
+    /// Parses the bounded, typed header or image marker.
+    #[must_use]
+    pub fn parse(value: &str) -> Option<Self> {
+        if value == "unregistered" {
+            Some(Self::Unregistered)
+        } else {
+            value
+                .parse()
+                .ok()
+                .map(|id| Self::Template(crate::events::HostId(id)))
+        }
+    }
+}
 /// The policy endpoint (GET, mTLS): the device's current signed bundle
 /// envelope, as `application/octet-stream`.
 pub const PATH_POLICY: &str = "/v1/policy";

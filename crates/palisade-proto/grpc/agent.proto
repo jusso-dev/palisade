@@ -1,0 +1,171 @@
+syntax = "proto3";
+package palisade.agent.v1;
+
+// Device identity and group come from the authenticated client certificate.
+service AgentService {
+  rpc CheckIn(CheckInReport) returns (CheckInReply);
+  rpc GetPolicy(PolicyRequest) returns (SignedPolicy);
+  rpc GetPolicyDelta(DeltaRequest) returns (SignedPolicy);
+  rpc UploadEvents(UploadBatch) returns (EventReceipt);
+  rpc UploadInventory(UploadBatch) returns (InventoryReceipt);
+  rpc StreamPush(Subscribe) returns (stream Nudge);
+}
+
+message Subscribe {
+  optional uint64 policy_version = 1;
+  // The SHA-256 of the currently applied bundle. Empty before first policy.
+  bytes bundle_sha256 = 2;
+}
+
+// A streamed message never carries a command, approval or policy payload.
+message Nudge {
+  enum Kind {
+    UNSPECIFIED = 0;
+    POLICY_AVAILABLE = 1;
+    COMMAND_AVAILABLE = 2;
+    RAPID_CHECK_IN = 3;
+    APPROVAL_GRANTED = 4;
+  }
+  Kind kind = 1;
+}
+
+
+// Values represented by canonical strings retain the JSON wire validator for
+// timestamps, hashes, bounded identifiers, versions and extensible status names.
+message CheckInReport {
+  string agent_version = 1;
+  optional string os_build = 2;
+  uint64 uptime_s = 3;
+  optional uint64 policy_version = 4;
+  optional string bundle_hash = 5;
+  optional string signature_mode = 6;
+  LocalPolicyStatus policy_status = 7;
+  uint64 trust_version = 8;
+  string health = 9;
+  repeated string ips = 10;
+  ModeReport mode = 11;
+  optional uint32 identity_room = 12;
+  HealthDetail detail = 13;
+  repeated string confirmed_unlock_revocations = 14;
+  optional string arch = 15;
+  UpdateReport update_report = 16;
+}
+
+message LocalPolicyStatus {
+  optional uint64 pending_version = 1;
+  optional string last_rejection = 2;
+  bool stale = 3;
+  PolicySectionHashes sections = 4;
+}
+
+message PolicySectionHashes {
+  string document = 1;
+  string libraries = 2;
+  string source_revisions = 3;
+  string metadata_digest = 4;
+}
+
+message ModeReport {
+  string mode = 1;
+  string status = 2;
+  optional string until = 3;
+  bool time_box_held = 4;
+}
+
+message HealthDetail {
+  string state = 1;
+  string protection = 2;
+  repeated string degraded_reasons = 3;
+  repeated SubsystemHealth subsystems = 4;
+  optional NativePolicyInventory native_policies = 5;
+}
+
+message NativePolicyInventory {
+  string checked_at = 1;
+  string source = 2;
+  repeated NativePolicy policies = 3;
+  uint32 omitted = 4;
+  optional string detail = 5;
+}
+
+message NativePolicy {
+  string id = 1;
+  optional string name = 2;
+  optional NativeActivation last_activation = 3;
+}
+
+message NativeActivation {
+  string observed_at = 1;
+  optional uint32 options = 2;
+  optional string sha256 = 3;
+}
+
+message SubsystemHealth {
+  string name = 1;
+  string status = 2;
+  optional string message = 3;
+  uint32 restarts = 4;
+}
+
+message UpdateReport {
+  string version = 1;
+  string state = 2;
+  optional string reason = 3;
+}
+
+message UpdateOffer {
+  string version = 1;
+  string rollout = 2;
+  uint32 percent = 3;
+}
+
+message CheckInReply {
+  string server_time = 1;
+  optional uint64 policy_version = 2;
+  optional string bundle_hash = 3;
+  uint64 trust_version = 4;
+  uint32 next_checkin_s = 5;
+  repeated RepositoryCommand commands = 6;
+  repeated string revoked_unlock_nonces = 7;
+  UpdateOffer update_offer = 8;
+}
+
+// The validated repository command union from the JSON contract. Required
+// fields depend on the type and are checked before dispatch on both transports.
+message RepositoryCommand {
+  string type = 1;
+  string id = 2;
+  optional string sha256 = 3;
+  optional bool recompute = 4;
+  optional string path_hint = 5;
+  optional string reason = 6;
+  optional uint64 max_size = 7;
+  optional string requested_by = 8;
+}
+
+message PolicyRequest {}
+message DeltaRequest { bytes base_sha256 = 1; }
+message SignedPolicy { bytes envelope = 1; }
+
+
+// Preserve the canonical signed/chained JSON inside each bounded batch.
+// Both transports pass exactly these bytes to the same ingestion validators.
+message UploadBatch {
+  oneof body {
+    bytes canonical_json = 1;
+    bytes zstd_json = 2;
+  }
+}
+message EventReceipt {
+  optional uint64 acked_seq = 1;
+  uint32 stored = 2;
+  uint32 duplicates = 3;
+  repeated RejectedEvent rejected = 4;
+}
+message RejectedEvent { uint64 seq = 1; string reason = 2; }
+message InventoryReceipt {
+  uint64 generation = 1;
+  uint64 acked_seq = 2;
+  bool complete = 3;
+  bool resync_required = 4;
+}

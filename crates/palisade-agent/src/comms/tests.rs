@@ -173,8 +173,14 @@ struct State {
     repo_file: Vec<u8>,
     /// Refusals received.
     repo_refused: Vec<palisade_proto::comms::repo::RefusalReason>,
+    /// The server's suggested check-in interval.
+    suggested_interval_s: Option<u32>,
     /// Check-in bodies received.
     check_ins: Vec<palisade_proto::comms::CheckIn>,
+    clone_reports: Vec<palisade_proto::comms::ImageOrigin>,
+    template_inventory: Option<Sha256Hex>,
+    inventory_request_bytes: usize,
+    inventory_deltas: Vec<palisade_proto::comms::inventory::InventoryBatch>,
     /// The next answers to check-ins, as (status, `Retry-After`); then
     /// success.
     checkin_failures: std::collections::VecDeque<(u16, Option<u32>)>,
@@ -281,6 +287,20 @@ async fn serve(listener: TcpListener, acceptor: TlsAcceptor, server: Arc<Server>
                 String::from_utf8_lossy(&buf[..buf.iter().position(|&b| b == b'\r').unwrap()])
                     .into_owned();
             let body = &buf[head_end..head_end + len];
+            if line.starts_with("POST /v1/inventory") {
+                server.state.lock().unwrap().inventory_request_bytes += head_end + len;
+            }
+            if cert.is_some() && line.starts_with("POST /v1/checkin ") {
+                let headers = String::from_utf8_lossy(&buf[..head_end]);
+                for header in headers.lines().skip(1) {
+                    if let Some((k, v)) = header.split_once(':')
+                        && k.eq_ignore_ascii_case(palisade_proto::comms::IMAGE_ORIGIN_HEADER)
+                        && let Some(origin) = palisade_proto::comms::ImageOrigin::parse(v.trim())
+                    {
+                        server.state.lock().unwrap().clone_reports.push(origin);
+                    }
+                }
+            }
             let (status, ctype, out, retry_after) = server.reply(&line, body, cert.as_deref());
             let retry_after =
                 retry_after.map_or(String::new(), |s| format!("Retry-After: {s}\r\n"));
@@ -338,7 +358,7 @@ impl Server {
                     policy_version: s.policy.as_ref().map(|p| p.0),
                     bundle_hash: s.policy.as_ref().map(|p| p.1),
                     trust_version: s.trust_version,
-                    next_checkin_s: 10,
+                    next_checkin_s: s.suggested_interval_s.unwrap_or(10),
                     commands: BoundedVec::new(commands).unwrap(),
                     revoked_unlock_nonces: BoundedVec::default(),
                     update_offer: None,
@@ -366,6 +386,54 @@ impl Server {
                     None => problem(404, ErrorCode::NotFound),
                 }
             }
+            l if l.starts_with("POST /v1/inventory") && self.known(cert) => {
+                use palisade_proto::comms::inventory::*;
+                let mut s = self.state.lock().unwrap();
+                if l.starts_with("POST /v1/inventory/template ") {
+                    let request: TemplateInventory = serde_json::from_slice(body).unwrap();
+                    return (
+                        if s.template_inventory == Some(request.fingerprint) {
+                            204
+                        } else {
+                            409
+                        },
+                        "application/json",
+                        Vec::new(),
+                    );
+                }
+                let batch: InventoryBatch = serde_json::from_slice(body).unwrap();
+                batch.validate().unwrap();
+                match batch.kind {
+                    BatchKind::Snapshot { final_batch: true } => {
+                        s.template_inventory =
+                            Some(template_fingerprint(batch.entries.iter().map(|f| {
+                                (
+                                    f.path.as_str(),
+                                    f.sha256.unwrap(),
+                                    f.authenticode_sha256,
+                                    f.size,
+                                    f.fixed_volume,
+                                    f.user_writable,
+                                )
+                            })));
+                    }
+                    BatchKind::Delta => s.inventory_deltas.push(batch.clone()),
+                    BatchKind::Snapshot { final_batch: false } => {
+                        panic!("test template fits one batch")
+                    }
+                }
+                (
+                    200,
+                    "application/json",
+                    serde_json::to_vec(&InventoryReply {
+                        generation: batch.generation,
+                        acked_seq: batch.seq,
+                        complete: true,
+                        resync_required: false,
+                    })
+                    .unwrap(),
+                )
+            }
             l if l.starts_with("POST /v1/events ") => {
                 if !self.known(cert) {
                     return problem(403, ErrorCode::DeviceRejected);
@@ -375,14 +443,39 @@ impl Server {
                 if let Some((status, reply)) = s.event_replies.pop_front() {
                     return (status, "application/json", reply.into_bytes());
                 }
-                let items = palisade_proto::comms::ingest::read_batch(body).unwrap();
-                let ack = palisade_proto::comms::ingest::EventAck {
-                    acked_seq: items
-                        .last()
-                        .and_then(palisade_proto::comms::ingest::Item::seq),
-                    stored: u32::try_from(items.len()).unwrap(),
+                use palisade_proto::comms::ingest::{
+                    EventAck, Item, RejectReason, Rejected, read_batch,
+                };
+                let leaf =
+                    palisade_fileid::authenticode::CertSummary::from_der(cert.unwrap()).unwrap();
+                let device = HostId(uuid(leaf.subject.common_name().unwrap()));
+                let mut stored = 0;
+                let mut rejected = Vec::new();
+                let mut acked_seq = None;
+                for item in read_batch(body).unwrap() {
+                    let Some(seq) = item.seq() else { break };
+                    acked_seq = Some(seq);
+                    match item {
+                        Item::Event(e)
+                            if e.tenant_id == TenantId(uuid(TENANT)) && e.host.id == device =>
+                        {
+                            stored += 1
+                        }
+                        Item::Event(_) => rejected.push(Rejected {
+                            seq,
+                            reason: RejectReason::WrongDevice,
+                        }),
+                        Item::Invalid { .. } | Item::Unreadable => rejected.push(Rejected {
+                            seq,
+                            reason: RejectReason::Invalid,
+                        }),
+                    }
+                }
+                let ack = EventAck {
+                    acked_seq,
+                    stored,
                     duplicates: 0,
-                    rejected: BoundedVec::default(),
+                    rejected: BoundedVec::new(rejected).unwrap(),
                 };
                 (200, "application/json", serde_json::to_vec(&ack).unwrap())
             }
@@ -479,7 +572,12 @@ impl Server {
         if payload.code.as_str() != self.code {
             return problem(403, ErrorCode::CodeRejected);
         }
-        let device = HostId(uuid(DEVICE));
+        let mut s = self.state.lock().unwrap();
+        s.enrolments += 1;
+        let device = HostId(uuid(&format!(
+            "019a0000-0000-7000-8000-{:012x}",
+            s.enrolments
+        )));
         let tenant = TenantId(uuid(TENANT));
         let cert = LeafCertificate::device(
             &self.pki.signer,
@@ -490,8 +588,6 @@ impl Server {
             window(0, 30),
         )
         .unwrap();
-        let mut s = self.state.lock().unwrap();
-        s.enrolments += 1;
         s.trust_version = 1;
         s.devices.insert(
             device,
@@ -550,6 +646,7 @@ fn enrol_config(env: &Env, code: &str, pin: Sha256Hex) -> EnrolConfig {
         code: code.to_owned(),
         ca_pin: pin,
         proxy: None,
+        no_proxy: Vec::new(),
     }
 }
 
@@ -561,17 +658,30 @@ fn data_dir(tag: &str) -> std::path::PathBuf {
 
 /// A signed policy bundle for the enrolled device, version `version`.
 fn policy_envelope(pki: &Pki, version: u64) -> (Sha256Hex, Vec<u8>) {
-    use palisade_policy::bundle::{
-        Body, Header, PolicyBundle, SourceRevisions, Target, TargetScope,
-    };
+    policy_envelope_for(
+        pki,
+        version,
+        palisade_policy::bundle::TargetScope::Device(uuid(DEVICE)),
+        |_| {},
+    )
+}
+
+fn policy_envelope_for(
+    pki: &Pki,
+    version: u64,
+    scope: palisade_policy::bundle::TargetScope,
+    configure: impl FnOnce(&mut palisade_policy::model::PolicySettings),
+) -> (Sha256Hex, Vec<u8>) {
+    use palisade_policy::bundle::{Body, Header, PolicyBundle, SourceRevisions, Target};
     use palisade_policy::test_util::{PolicyBuilder, RuleBuilder, RuleSetBuilder, hash};
-    let doc = PolicyBuilder::new()
+    let mut doc = PolicyBuilder::new()
         .rule_set(RuleSetBuilder::allowlist(1).rule(RuleBuilder::allow(1, hash('a'))))
         .build();
+    configure(&mut doc.policy.settings);
     let header = Header::new(
         Target {
             tenant: uuid(TENANT),
-            scope: TargetScope::Device(uuid(DEVICE)),
+            scope,
         },
         version,
         now().unix_micros(),
@@ -598,16 +708,28 @@ fn policy_envelope(pki: &Pki, version: u64) -> (Sha256Hex, Vec<u8>) {
 /// A started policy cache for the enrolled device that verifies against
 /// `trust`.
 fn cache(dir: &std::path::Path, trust: SharedTrust) -> Arc<PolicyCache> {
+    cache_for(
+        dir,
+        trust,
+        palisade_proto::policy_bundle::Scope::Device(HostId(uuid(DEVICE))),
+    )
+}
+
+fn cache_for(
+    dir: &std::path::Path,
+    trust: SharedTrust,
+    scope: palisade_proto::policy_bundle::Scope,
+) -> Arc<PolicyCache> {
     use crate::policy_cache::{
         AgentFacts, BoundedSink, CacheSetup, FileRecordStore, PolicyStore, SignedEnvelopes,
     };
     use palisade_proto::policy_bundle::{
-        EffectiveMode, Scope, Target, record::RecordKey, stale::StaleAfter,
+        EffectiveMode, Target, record::RecordKey, stale::StaleAfter,
     };
     let c = PolicyCache::new(CacheSetup {
         target: Target {
             tenant: TenantId(uuid(TENANT)),
-            scope: Scope::Device(HostId(uuid(DEVICE))),
+            scope,
         },
         store: PolicyStore::open(dir.join("policy")).unwrap(),
         records: Box::new(FileRecordStore::open(dir.join("record")).unwrap()),
@@ -753,6 +875,209 @@ async fn the_agent_enrols_checks_in_and_takes_trust_sets_and_policy() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sealed_image_enrols_five_distinct_clones_and_recovers_their_identity() {
+    use super::inventory::{InventoryListing, InventorySource, InventorySync, SnapshotItem};
+    use crate::image::{self, DeviceBinding};
+    use palisade_core::{
+        platform::{Hive, RegistryValue},
+        test_util::MockRegistry,
+    };
+    use std::{collections::BTreeSet, fs, path::Path};
+
+    #[derive(Debug)]
+    struct Files(InventoryListing);
+    impl InventorySource for Files {
+        fn snapshot(&self) -> Result<InventoryListing, String> {
+            Ok(self.0.clone())
+        }
+    }
+
+    fn machine(guid: &str) -> MockRegistry {
+        let mut registry = MockRegistry::new();
+        registry.set_value(
+            Hive::LocalMachine,
+            crate::profile::os_ids::CRYPTOGRAPHY,
+            "MachineGuid",
+            RegistryValue::String(guid.to_owned()),
+        );
+        registry
+    }
+
+    fn store(dir: &Path, registry: &MockRegistry) -> IdentityStore {
+        IdentityStore::new(&dir.join("data"), Box::new(MemoryProtector::new().unwrap()))
+            .with_binding(DeviceBinding::new(dir, registry))
+    }
+
+    let env = start("ABCDEFGHJKMN").await;
+    let root = data_dir("five-clones");
+    let source = root.join("template");
+    let config_at = |dir: &Path| CommsConfig {
+        data_dir: dir.join("data"),
+        enrol: Some(enrol_config(&env, "ABCDEFGHJKMN", env.server.pki.pin())),
+        no_proxy: vec![],
+        proxy: None,
+    };
+    let template = machine("template");
+    let facts = device_facts("desktop").unwrap();
+    let (original, original_store) = load_or_enrol_with_store(
+        &config_at(&source),
+        store(&source, &template),
+        facts.clone(),
+        now(),
+    )
+    .await
+    .unwrap();
+    let baseline = InventoryListing {
+        identified: (0_u16..800)
+            .map(|n| SnapshotItem {
+                path: format!(r"C:\Program Files\Template\component-{n}.exe"),
+                sha256: Sha256Hex::from_bytes([n.to_le_bytes()[0]; 32]),
+                authenticode_sha256: None,
+                size: Some(4096),
+                fixed_volume: Some(true),
+                user_writable: Some(false),
+            })
+            .collect(),
+        present_unidentified: Vec::new(),
+    };
+    let mut template_ctx = context(
+        &original,
+        original_store,
+        &config_at(&source),
+        None,
+        None,
+        now(),
+    )
+    .unwrap();
+    template_ctx.inventory = Some(InventorySync::new(Arc::new(Files(baseline.clone()))));
+    let group = palisade_proto::policy_bundle::Scope::Group(original.group);
+    let (_, envelope) = policy_envelope_for(
+        &env.server.pki,
+        12,
+        palisade_policy::bundle::TargetScope::Group(original.group),
+        |_| {},
+    );
+    let template_cache = cache_for(&source.join("data"), Arc::clone(&template_ctx.trust), group);
+    template_cache.activate(&envelope, now()).unwrap();
+    assert!(matches!(
+        template_ctx.round(now()).await,
+        checkin::Round::Ok { .. }
+    ));
+    let template_bytes = env.server.state.lock().unwrap().inventory_request_bytes;
+    assert!(template_bytes > 0);
+    let original_file = source.join("data").join(identity::IDENTITY_FILE);
+    let foreign = fs::read(&original_file).unwrap();
+    fs::create_dir(source.join("spool")).unwrap();
+    fs::write(source.join("spool/events"), b"template event").unwrap();
+    image::seal_with_template(
+        &template,
+        &source,
+        &source.join("data"),
+        Some(original.device),
+    )
+    .unwrap();
+    assert!(!original_file.exists());
+    assert!(!source.join("spool/events").exists());
+    let err = load_or_enrol_with_store(
+        &config_at(&source),
+        store(&source, &template),
+        facts.clone(),
+        now(),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(err, StartError::Identity(e) if e.kind() == std::io::ErrorKind::PermissionDenied)
+    );
+
+    let mut devices = BTreeSet::from([original.device]);
+    for i in 0..5 {
+        let dir = root.join(format!("clone-{i}"));
+        fs::create_dir_all(dir.join("data")).unwrap();
+        for state in ["policy", "record"] {
+            let folder = dir.join("data").join(state);
+            fs::create_dir_all(&folder).unwrap();
+            for file in fs::read_dir(source.join("data").join(state)).unwrap() {
+                let file = file.unwrap();
+                if file.file_type().unwrap().is_file() {
+                    fs::copy(file.path(), folder.join(file.file_name())).unwrap();
+                }
+            }
+        }
+        fs::copy(source.join(image::SEAL_FILE), dir.join(image::SEAL_FILE)).unwrap();
+        fs::copy(
+            source.join(image::TEMPLATE_FILE),
+            dir.join(image::TEMPLATE_FILE),
+        )
+        .unwrap();
+        // An image sealed by an older release may still contain the template's credential.
+        fs::write(dir.join("data").join(identity::IDENTITY_FILE), &foreign).unwrap();
+        let registry = machine(&format!("clone-{i}"));
+        let store = store(&dir, &registry);
+        assert!(store.load().unwrap().is_none());
+        let (identity, store) =
+            load_or_enrol_with_store(&config_at(&dir), store, facts.clone(), now())
+                .await
+                .unwrap();
+        assert!(devices.insert(identity.device));
+        assert!(!dir.join(image::SEAL_FILE).exists());
+
+        // Recover the interval after saving the new key and before removing the seal.
+        fs::copy(source.join(image::SEAL_FILE), dir.join(image::SEAL_FILE)).unwrap();
+        let (restarted, recovered) =
+            load_or_enrol_with_store(&config_at(&dir), store, facts.clone(), now())
+                .await
+                .unwrap();
+        assert_eq!(restarted.device, identity.device);
+        assert!(!dir.join(image::SEAL_FILE).exists());
+        let mut ctx = context(&restarted, recovered, &config_at(&dir), None, None, now()).unwrap();
+        let inherited = cache_for(&dir.join("data"), Arc::clone(&ctx.trust), group);
+        let active = inherited.current();
+        assert_eq!(active.policy_version(), 12);
+        use palisade_policy::decision::Outcome;
+        assert_eq!(
+            crate::policy_cache::tests::decide(&active, 'a').0,
+            Outcome::Allowed
+        );
+        assert_eq!(
+            crate::policy_cache::tests::decide(&active, 'f').0,
+            Outcome::Blocked
+        );
+        ctx.cache = Some(inherited);
+        let mut changed = baseline.clone();
+        changed.identified.pop().unwrap();
+        changed.identified[i].sha256 = Sha256Hex::from_bytes([0xff; 32]);
+        ctx.inventory = Some(
+            InventorySync::new(Arc::new(Files(changed)))
+                .with_initial_generation(10)
+                .with_template(baseline.clone()),
+        );
+        let before = env.server.state.lock().unwrap().inventory_request_bytes;
+        assert!(matches!(ctx.round(now()).await, checkin::Round::Ok { .. }));
+        let state = env.server.state.lock().unwrap();
+        let delta = &state.inventory_deltas[i];
+        assert_eq!(delta.entries.len(), 2);
+        assert_eq!(delta.seq, 2);
+        let sent = state.inventory_request_bytes - before;
+        eprintln!("clone {i}: {sent} inventory request bytes, template {template_bytes}");
+        assert!(
+            sent * 100 < template_bytes,
+            "clone {i} sent {sent} vs {template_bytes} template bytes"
+        );
+    }
+    let state = env.server.state.lock().unwrap();
+    assert_eq!(state.enrolments, 6);
+    assert_eq!(
+        state.clone_reports,
+        vec![palisade_proto::comms::ImageOrigin::Template(original.device); 5]
+    );
+    let keys: BTreeSet<_> = state.devices.values().map(|(_, key, _)| *key).collect();
+    assert_eq!(keys.len(), 6);
+    drop(state);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_wrong_pin_or_code_never_enrols() {
     let env = start("ABCDEFGHJKMN").await;
     let facts = device_facts("ws-01").unwrap();
@@ -824,6 +1149,86 @@ async fn proxy(target: SocketAddr, seen: Arc<Mutex<Vec<String>>>) -> SocketAddr 
         }
     });
     addr
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unavailable_direct_endpoint_fails_over_to_the_relay_and_returns() {
+    use palisade_policy::model::{CommsEndpoint, EndpointMode};
+    let env = start("ABCDEFGHJKMN").await;
+    let dir = data_dir("relay-failback");
+    let config = CommsConfig {
+        data_dir: dir.clone(),
+        enrol: Some(enrol_config(&env, "ABCDEFGHJKMN", env.server.pki.pin())),
+        proxy: None,
+        no_proxy: Vec::new(),
+    };
+    let (identity, store) = load_or_enrol(
+        &config,
+        Box::new(MemoryProtector::new().unwrap()),
+        device_facts("ws-01").unwrap(),
+        now(),
+    )
+    .await
+    .unwrap();
+    let ctx = context(&identity, store, &config, None, None, now()).unwrap();
+    let target: SocketAddr = ([127, 0, 0, 1], ctx.client.endpoint().port).into();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let relay = proxy(target, seen.clone()).await;
+    // The direct route accepts TCP but cannot finish TLS until recovery.
+    // Keep the port reserved throughout the test.
+    let direct = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    ctx.client.configure_routes(&[
+        CommsEndpoint {
+            url: format!("https://localhost:{}", direct.local_addr().unwrap().port()),
+            priority: 0,
+            mode: EndpointMode::Failover,
+        },
+        CommsEndpoint {
+            url: format!("http://localhost:{}", relay.port()),
+            priority: 1,
+            mode: EndpointMode::Failover,
+        },
+    ]);
+    let first = ctx
+        .client
+        .request("GET", palisade_proto::comms::PATH_TRUST, None, 65536)
+        .await
+        .unwrap();
+    assert_eq!(first.status, 200);
+    assert_eq!(seen.lock().unwrap().len(), 1);
+    let accept = TlsAcceptor::from(tls_config(&env.server.pki, true));
+    tokio::spawn(serve(direct, accept, env.server.clone()));
+    tokio::time::sleep(std::time::Duration::from_millis(5050)).await;
+    let second = ctx
+        .client
+        .request("GET", palisade_proto::comms::PATH_TRUST, None, 65536)
+        .await
+        .unwrap();
+    assert_eq!(second.status, 200);
+    assert_eq!(seen.lock().unwrap().len(), 1);
+    // Every connection observes the verified trust set shared with policy,
+    // including removal of a pin that the previous connection accepted.
+    let previous = ctx.trust.load_full();
+    ctx.trust.store(Arc::new(
+        TrustSet::new(99, now(), &[SignatureAlgorithm::EcdsaP384Sha384]).unwrap(),
+    ));
+    assert!(matches!(
+        ctx.client
+            .clone()
+            .request("GET", palisade_proto::comms::PATH_TRUST, None, 65536)
+            .await,
+        Err(transport::TransportError::PinMismatch)
+    ));
+    ctx.trust.store(previous);
+    assert_eq!(
+        ctx.client
+            .request("GET", palisade_proto::comms::PATH_TRUST, None, 65536)
+            .await
+            .unwrap()
+            .status,
+        200
+    );
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -963,12 +1368,25 @@ async fn the_subsystem_enrols_checks_in_and_stops_cleanly() {
     let protector: subsystem::ProtectorFactory = Box::new(|| {
         MemoryProtector::new().map(|p| Box::new(p) as Box<dyn crate::policy_cache::Protector>)
     });
-    let sub = Arc::new(CommsSubsystem::new(
-        config,
-        protector,
-        Arc::new(crate::platform::SystemClock),
-        "ws-01".to_owned(),
+    let live = events::LiveEventUploader::new();
+    let pipeline = Arc::new(crate::pipeline::subsystem::EventPipeline::new(
+        crate::platform::SystemClock,
+        None,
+        Arc::new(live.clone()),
     ));
+    let intake = pipeline.intake();
+    assert!(intake.offer(audit_event()));
+    let (pipeline_ctx, stop_pipeline) = crate::subsystem::test_context("event-pipeline");
+    let worker = tokio::spawn(Arc::clone(&pipeline).run(pipeline_ctx));
+    let sub = Arc::new(
+        CommsSubsystem::new(
+            config,
+            protector,
+            Arc::new(crate::platform::SystemClock),
+            "ws-01".to_owned(),
+        )
+        .with_event_uploader(live),
+    );
     assert!(matches!(sub.health(), Health::Degraded(_)));
     let (ctx, stop) = crate::subsystem::test_context("comms");
     let task = tokio::spawn(Arc::clone(&sub).run(ctx));
@@ -979,7 +1397,33 @@ async fn the_subsystem_enrols_checks_in_and_stops_cleanly() {
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
     assert_eq!(sub.health(), Health::Healthy);
-    assert_eq!(env.server.state.lock().unwrap().enrolments, 1);
+    assert!(intake.offer(audit_event()));
+    tokio::time::timeout(std::time::Duration::from_secs(15), async {
+        loop {
+            if !env.server.state.lock().unwrap().batches.is_empty()
+                && matches!(pipeline.health(), Health::Degraded(reason) if reason.contains("events rejected during delivery (total 1)"))
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    }).await.unwrap();
+    {
+        use palisade_proto::comms::ingest::{Item, read_batch};
+        let state = env.server.state.lock().unwrap();
+        assert_eq!(state.enrolments, 1);
+        assert_eq!(state.batches.len(), 1);
+        let items = read_batch(&state.batches[0]).unwrap();
+        let [Item::Event(event)] = items.as_slice() else {
+            panic!("expected one enrolled audit event");
+        };
+        assert_eq!(event.seq, 1);
+        assert_eq!(event.tenant_id, TenantId(uuid(TENANT)));
+        assert!(state.devices.contains_key(&event.host.id));
+        assert!(event.prev_hash.is_some());
+    }
+    stop_pipeline();
+    worker.await.unwrap().unwrap();
     stop();
     task.await.unwrap().unwrap();
 }
@@ -1041,8 +1485,14 @@ async fn events_are_uploaded_over_mtls_and_resent_until_acknowledged() {
     .unwrap();
     let ctx = context(&identity, store, &config, None, None, now()).unwrap();
     let uploader = EventUploader::new(ctx.client.clone());
+    let mut chain = crate::pipeline::chain::Chainer::default();
     let events: Vec<(u64, Vec<u8>)> = (0..5)
-        .map(|seq| (seq, format!("{{\"seq\":{seq}}}").into_bytes()))
+        .map(|seq| {
+            let mut e = audit_event();
+            e.tenant_id = identity.tenant;
+            e.host.id = identity.device;
+            (seq, chain.stamp(e).unwrap().canonical)
+        })
         .collect();
 
     // One call: the stand-in acknowledges the whole batch.
@@ -1064,8 +1514,9 @@ async fn events_are_uploaded_over_mtls_and_resent_until_acknowledged() {
     assert_eq!(report.batches, 3);
     assert_eq!(report.stored, 2 + 3);
     let batches = env.server.state.lock().unwrap().batches.clone();
-    let last = String::from_utf8(batches.last().unwrap().clone()).unwrap();
-    assert_eq!(last, r#"{"events":[{"seq":2},{"seq":3},{"seq":4}]}"#);
+    let last =
+        palisade_proto::comms::ingest::write_batch(events[2..].iter().map(|(_, e)| e.as_slice()));
+    assert_eq!(batches.last().unwrap(), &last);
 
     // A server that acknowledges nothing is given up on.
     env.server
@@ -1095,6 +1546,153 @@ async fn events_are_uploaded_over_mtls_and_resent_until_acknowledged() {
         Err(UploadError::Refused(403))
     ));
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn audit_event() -> palisade_proto::events::Event {
+    use palisade_proto::events::{EventType, Outcome};
+    crate::pipeline::core::new_event(
+        EventType::AgentTamper,
+        Outcome::Info,
+        "observe",
+        "Audit observation.",
+        now(),
+    )
+    .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn enrolled_intake_preserves_original_records_and_does_not_starve_current_device() {
+    use crate::pipeline::{
+        chain,
+        core::{EventOwner, Pipeline},
+        intake,
+        segment::Class,
+        spool::{SegmentSpool, SpoolLimits},
+        storage::MemoryStorage,
+        upload::{Ack, Batch, Delivery, UploadError as PipelineUploadError, Uploader},
+    };
+    use palisade_proto::comms::ingest;
+    let env = start("ABCDEFGHJKMN").await;
+    let temp = data_dir("event-ownership");
+    let live = Arc::new(events::LiveEventUploader::new());
+    let (intake, outlet) = intake::channel(20, 20);
+    let intake = intake.with_uploader(live.clone());
+    assert!(intake.offer(audit_event()));
+    let mut devices = Vec::new();
+    for label in ["first", "second"] {
+        let config = CommsConfig {
+            data_dir: temp.join(label),
+            enrol: Some(enrol_config(&env, "ABCDEFGHJKMN", env.server.pki.pin())),
+            proxy: None,
+            no_proxy: Vec::new(),
+        };
+        let (identity, store) = load_or_enrol(
+            &config,
+            Box::new(MemoryProtector::new().unwrap()),
+            device_facts(label).unwrap(),
+            now(),
+        )
+        .await
+        .unwrap();
+        let ctx = context(&identity, store, &config, None, None, now()).unwrap();
+        live.attach(ctx.client.clone(), tokio::runtime::Handle::current());
+        assert_eq!(
+            live.event_owner(),
+            Some(EventOwner {
+                tenant: identity.tenant,
+                device: identity.device
+            })
+        );
+        devices.push(identity.device);
+        assert!(intake.offer(audit_event()));
+        if label == "first" {
+            live.detach();
+            assert_eq!(live.event_owner(), None);
+            assert!(intake.offer(audit_event()));
+        }
+    }
+    let mut foreign = audit_event();
+    foreign.tenant_id = TenantId(uuid(GROUP));
+    foreign.host.id = devices[1];
+    assert!(intake.offer(foreign));
+    assert!(intake.offer(audit_event()));
+    let (spool, recovery) =
+        SegmentSpool::open(MemoryStorage::default(), SpoolLimits::default()).unwrap();
+    let mut pipeline = Pipeline::new(
+        crate::pipeline::core::Identity::unenrolled(),
+        Default::default(),
+        Box::new(spool),
+        &recovery,
+        [1, 2, 3, 4],
+    );
+    for i in 0..6 {
+        pipeline.submit_captured(outlet.recv(std::time::Duration::ZERO).unwrap(), i);
+    }
+    pipeline.flush(now(), 7);
+    let original = pipeline
+        .spool_mut()
+        .pending(Class::Security, None, 10, usize::MAX)
+        .unwrap();
+    let parsed: Vec<_> = original
+        .iter()
+        .map(|r| {
+            palisade_proto::events::Event::from_json(std::str::from_utf8(&r.payload).unwrap())
+                .unwrap()
+        })
+        .collect();
+    assert_eq!(parsed.len(), 6);
+    assert_eq!(EventOwner::of(&parsed[0]), EventOwner::UNENROLLED);
+    assert_eq!(parsed[1].host.id, devices[0]);
+    assert_eq!(EventOwner::of(&parsed[2]), EventOwner::UNENROLLED);
+    assert_eq!(parsed[4].tenant_id, TenantId(uuid(GROUP)));
+    assert!(chain::verify(None, &parsed));
+    let retry = live.clone();
+    let (report, empty) = tokio::task::spawn_blocking(move || {
+        let mut delivery = Delivery::new(Default::default());
+        let report = delivery.pump(pipeline.spool_mut(), live.as_ref(), 10);
+        let empty = pipeline
+            .spool_mut()
+            .pending(Class::Security, None, 10, usize::MAX)
+            .unwrap()
+            .is_empty();
+        (report, empty)
+    })
+    .await
+    .unwrap();
+    assert_eq!(report.acked.get(&Class::Security), Some(&2));
+    assert_eq!(report.rejected.get(&Class::Security), Some(&4));
+    assert!(empty);
+    let received = env.server.state.lock().unwrap().batches.clone();
+    assert_eq!(
+        received,
+        [
+            ingest::write_batch([original[3].payload.as_slice()]),
+            ingest::write_batch([original[5].payload.as_slice()])
+        ]
+    );
+    // Only seq 3 belongs to the submitted prefix. An overreaching ACK cannot
+    // advance the cursor; an explicit rejection of the submitted seq can.
+    let mixed = Batch {
+        class: Class::Security,
+        events: original[3..].to_vec(),
+    };
+    env.server.state.lock().unwrap().event_replies.extend([
+        (200, r#"{"acked_seq":5,"stored":1,"duplicates":0}"#.into()),
+        (200, r#"{"acked_seq":3,"stored":0,"duplicates":0,"rejected":[{"seq":3,"reason":"wrong_device"}]}"#.into()),
+    ]);
+    let (overreach, refusal) =
+        tokio::task::spawn_blocking(move || (retry.upload(&mixed), retry.upload(&mixed)))
+            .await
+            .unwrap();
+    assert!(matches!(overreach, Err(PipelineUploadError::Transport(_))));
+    assert_eq!(
+        refusal.unwrap(),
+        Ack::WithRejections {
+            seq: 3,
+            rejected: 1
+        }
+    );
+    let _ = std::fs::remove_dir_all(&temp);
 }
 
 /// A file read once from disk, reporting a Windows path.
@@ -1207,8 +1805,75 @@ async fn check_in_uploads_identities_and_requested_files_over_mtls() {
             requested_by: Text::new("admin@example").unwrap(),
         })
     };
+    ctx.cache = Some(cache(&dir, ctx.trust.clone()));
+    let id = "019a0000-0000-7000-8000-00000000f001";
+    let publish = |version, settings| {
+        let (hash, envelope) = policy_envelope_for(
+            &env.server.pki,
+            version,
+            palisade_policy::bundle::TargetScope::Device(uuid(DEVICE)),
+            |s| s.file_upload = settings,
+        );
+        let mut state = env.server.state.lock().unwrap();
+        state.trust_version = 2;
+        state.policy = Some((version, hash, envelope));
+    };
+    // No verified policy yet. Metadata still syncs, but no file leaves the agent.
+    env.server.state.lock().unwrap().commands = vec![request(id, 64 << 20)];
+    assert!(matches!(ctx.round(now()).await, Round::Ok { .. }));
+    {
+        let mut state = env.server.state.lock().unwrap();
+        assert_eq!(
+            std::mem::take(&mut state.repo_refused),
+            [RefusalReason::NotAllowed]
+        );
+        assert!(state.repo_file.is_empty());
+    }
+    // New commands and the new signed policy arrive in the same response.
+    use palisade_policy::model::FileUploadSettings;
+    for (version, settings, reason) in [
+        (
+            1,
+            FileUploadSettings {
+                exclude_paths: vec![r"?:\tools".into()],
+                ..Default::default()
+            },
+            RefusalReason::Excluded,
+        ),
+        (
+            2,
+            FileUploadSettings {
+                require_user_notice: true,
+                ..Default::default()
+            },
+            RefusalReason::NoticeUnavailable,
+        ),
+        (
+            3,
+            FileUploadSettings {
+                allowed: false,
+                ..Default::default()
+            },
+            RefusalReason::NotAllowed,
+        ),
+    ] {
+        publish(version, Some(settings));
+        env.server.state.lock().unwrap().commands = vec![request(id, 64 << 20)];
+        assert!(matches!(
+            ctx.round(now()).await,
+            Round::Ok {
+                policy_updated: true,
+                ..
+            }
+        ));
+        let mut state = env.server.state.lock().unwrap();
+        assert_eq!(std::mem::take(&mut state.repo_refused), [reason]);
+        assert!(state.repo_file.is_empty());
+    }
+    // A signed document from before this setting existed keeps the executable default.
+    publish(4, None);
     env.server.state.lock().unwrap().commands = vec![
-        request("019a0000-0000-7000-8000-00000000f001", 64 << 20),
+        request(id, 64 << 20),
         request("019a0000-0000-7000-8000-00000000f002", 10),
     ];
     assert!(matches!(ctx.round(now()).await, Round::Ok { .. }));
@@ -1254,6 +1919,7 @@ async fn check_ins_carry_health_and_a_nudge_checks_in_early() {
     // Without a source: healthy, no detail.
     assert!(matches!(ctx.round(now()).await, Round::Ok { .. }));
     let degraded = HealthDetail {
+        native_policies: None,
         state: AgentStatus::Degraded,
         protection: ProtectionStatus::AuditOnly,
         degraded_reasons: BoundedVec::default(),
@@ -1402,4 +2068,113 @@ fn needs_renewal_triggers_at_two_thirds_and_live_uploader_starts_offline() {
         events: Vec::new(),
     };
     assert!(matches!(live.upload(&empty_batch), Err(PipeErr::Offline)));
+}
+
+#[tokio::test(start_paused = true)]
+async fn interface_changes_trigger_one_immediate_check_and_coalesce_a_burst_for_thirty_seconds() {
+    use std::time::Duration;
+    let (tx, changes) = tokio::sync::watch::channel(());
+    let nudge = Arc::new(tokio::sync::Notify::new());
+    let watcher = tokio::spawn(super::interface_nudges(changes, nudge.clone(), || {}));
+    tx.send_replace(());
+    nudge.notified().await;
+    for _ in 0..100 {
+        tx.send_replace(());
+    }
+    assert!(
+        tokio::time::timeout(Duration::from_secs(29), nudge.notified())
+            .await
+            .is_err()
+    );
+    tokio::time::timeout(Duration::from_secs(2), nudge.notified())
+        .await
+        .unwrap();
+    drop(tx);
+    watcher.await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_non_push_agent_activates_a_publication_on_its_next_ten_second_poll() {
+    use std::time::Duration;
+    let env = start("ABCDEFGHJKMN").await;
+    let dir = data_dir("no-push-poll");
+    let config = CommsConfig {
+        data_dir: dir.clone(),
+        enrol: Some(enrol_config(&env, "ABCDEFGHJKMN", env.server.pki.pin())),
+        proxy: None,
+        no_proxy: Vec::new(),
+    };
+    let (identity, store) = load_or_enrol(
+        &config,
+        Box::new(MemoryProtector::new().unwrap()),
+        device_facts("poll-agent").unwrap(),
+        now(),
+    )
+    .await
+    .unwrap();
+    let trust: SharedTrust = Arc::new(arc_swap::ArcSwap::from_pointee(
+        TrustSet::new(1, now(), &[SignatureAlgorithm::EcdsaP384Sha384]).unwrap(),
+    ));
+    let cache = cache(&dir, trust.clone());
+    let mut ctx = context(
+        &identity,
+        store,
+        &config,
+        Some(trust),
+        Some(cache.clone()),
+        now(),
+    )
+    .unwrap();
+    let settings = palisade_policy::model::CommsSettings {
+        checkin_interval_s: 10,
+        jitter_pct: 0,
+        push_enabled: false,
+        ..Default::default()
+    };
+    let publish = |version| {
+        let (hash, envelope) = policy_envelope_for(
+            &env.server.pki,
+            version,
+            palisade_policy::bundle::TargetScope::Device(uuid(DEVICE)),
+            |s| s.comms = Some(settings.clone()),
+        );
+        let mut state = env.server.state.lock().unwrap();
+        state.trust_version = 2;
+        state.suggested_interval_s = Some(300);
+        state.policy = Some((version, hash, envelope));
+    };
+    publish(10);
+    let first = ctx.round(now()).await;
+    assert!(
+        matches!(first, Round::Ok { interval, policy_updated: true, .. }
+        if interval == Duration::from_secs(10)),
+        "{first:?}"
+    );
+    assert_eq!(cache.current().policy_version(), 10);
+    let (stop, exit) = tokio::sync::oneshot::channel();
+    let service = tokio::spawn(run(
+        ctx,
+        now,
+        async {
+            let _ = exit.await;
+        },
+        None,
+    ));
+    // Publish only after the immediate service heartbeat has already received
+    // the old version. Its next scheduled heartbeat must fetch the new one.
+    tokio::time::timeout(Duration::from_secs(45), async {
+        while env.server.state.lock().unwrap().check_ins.len() < 2 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        publish(11);
+        while cache.current().policy_version() != 11 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(env.server.state.lock().unwrap().check_ins.len(), 3);
+    stop.send(()).unwrap();
+    service.await.unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
 }

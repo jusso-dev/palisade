@@ -82,6 +82,10 @@ jobs:
       - run: cargo nextest run --workspace --all-features --locked --profile ci
         env:
           PALISADE_REQUIRE_INVENTORY_JOURNAL: ${{ matrix.os == 'windows-latest' && 'true' || 'false' }}
+      - name: Observe an emulated x64 process on ARM64
+        if: matrix.os == 'windows-11-arm'
+        shell: pwsh
+        run: ./.github/scripts/test-arm-emulation.ps1
       # nextest does not run doctests.
       - run: cargo test --workspace --all-features --locked --doc
       - name: Test summary
@@ -612,6 +616,10 @@ jobs:
         env:
           ARCH: ${{ matrix.arch }}
         run: ./packaging/wix/smoke-test.ps1 -Current target/dist/current -Next target/dist/next -Arch $env:ARCH
+      - name: Installed package and agent integration tests on Server Core 2022
+        if: matrix.arch == 'x64'
+        shell: pwsh
+        run: ./.github/scripts/test-server-core.ps1
       # osquery for the OS-file corpus check below, test-only (#331, never
       # shipped with the agent, #370): a pinned release archive, checked
       # against its SHA-256, unpacked under RUNNER_TEMP.
@@ -644,6 +652,12 @@ jobs:
         env:
           ARCH: ${{ matrix.arch }}
         run: ./.github/scripts/hosted-catalogue-pilot.ps1
+      - name: Observe 1,000 real process starts on the hosted endpoint
+        if: github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'etw-pilot')
+        run: cargo test -p palisade-agent --locked --lib telemetry::windows::tests::native_spawn_storm -- --exact --ignored --nocapture
+      - name: Measure native process identity latency with a warm and fresh cache
+        if: github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'etw-pilot')
+        run: cargo test -p palisade-agent --locked --test eval latency::native_identity_latency -- --exact --ignored --nocapture
       - name: The harness report
         if: always()
         shell: bash

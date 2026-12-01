@@ -15,7 +15,7 @@ use palisade_proto::events::{HostId, Sha256Hex, Timestamp, Uuid7};
 use serde::{Deserialize, Serialize};
 
 use super::score::{self, Band, Signals, Weights};
-use super::{CatalogueView, Kind, Subject};
+use super::{CatalogueView, Dimensions, EvidenceSource, Kind, Subject};
 use crate::analytics::Propagating;
 use crate::apps::{Application, Evidence, FileFacts};
 use crate::catalogue::{Category, Matching};
@@ -98,15 +98,25 @@ pub fn decide(
     f: &FileFacts,
     sightings: &[crate::apps::Sighting],
 ) -> FileDecision {
+    decide_sightings(current, f, sightings)
+}
+
+/// Evaluates locations lazily when evidence comes from the retained event journal.
+pub(crate) fn decide_sightings<S: std::borrow::Borrow<crate::apps::Sighting>>(
+    current: Option<&Evaluator<'_>>,
+    f: &FileFacts,
+    sightings: impl IntoIterator<Item = S>,
+) -> FileDecision {
     let Some(e) = current else {
         return FileDecision::Unhandled;
     };
     let plain = evaluate(e, f, None);
-    if plain != FileDecision::Unhandled || sightings.is_empty() {
+    if plain != FileDecision::Unhandled {
         return plain;
     }
     let mut out: Option<FileDecision> = None;
-    for s in sightings {
+    for location in sightings {
+        let s = location.borrow();
         let safe = s.user_writable == Some(false) && s.fixed_volume == Some(true);
         let Some(path) = s.path.as_deref().filter(|_| safe) else {
             return FileDecision::Unhandled;
@@ -183,6 +193,10 @@ pub struct Candidate {
     pub first_seen: Option<Timestamp>,
     /// Last seen.
     pub last_seen: Option<Timestamp>,
+    /// Learning and approval context from scoped events.
+    pub linked: super::LinkedEvidence,
+    /// Values behind the available inbox views and filters.
+    pub dimensions: Dimensions,
     /// What the score read.
     pub signals: SignalView,
     /// The catalogue's view, if it matched.
@@ -204,6 +218,15 @@ pub struct SignalView {
     pub masquerade: bool,
     /// A file is spreading without approval.
     pub propagating: bool,
+    /// Largest observed member masquerade score, from 0 to 100.
+    #[serde(default)]
+    pub masquerade_max: u8,
+    /// A member file matched an accepted known-malicious catalogue entry.
+    #[serde(default)]
+    pub malicious_file: bool,
+    /// A scoped host reported a Windows Server edition.
+    #[serde(default)]
+    pub server_device: bool,
     /// Every file has a trusted publisher and product name.
     pub publisher_product: bool,
 }
@@ -213,6 +236,8 @@ pub struct SignalView {
 pub struct Decided {
     /// The subject's key.
     pub key: String,
+    /// Files observed for this subject in this scope.
+    pub files: Vec<Sha256Hex>,
     /// The deciding rules.
     pub rules: Vec<RuleId>,
     /// Every file is denied.
@@ -225,7 +250,7 @@ pub struct Decided {
 pub struct Coverage {
     /// The group, if the scope is one.
     pub group: Option<Uuid7>,
-    /// Whether a policy was given. Without one nothing is decided.
+    /// Whether every represented group has a policy in force.
     pub policy: bool,
     /// Subjects (applications, publisher and product, files) seen.
     pub apps_detected: usize,
@@ -244,6 +269,9 @@ pub struct Coverage {
     pub files_decided: usize,
     /// Executions and loads in the last 30 days.
     pub executions: u64,
+    /// Of those, of files any explicit rule decides.
+    #[serde(default)]
+    pub executions_decided: u64,
     /// Of those, of files an explicit allow rule decides.
     pub executions_allowed: u64,
     /// Of those, of files an explicit deny rule decides.
@@ -259,6 +287,15 @@ pub struct Coverage {
     pub devices_decided: usize,
     /// `devices_decided` over `devices`, in percent.
     pub devices_decided_pct: f64,
+}
+
+impl Coverage {
+    pub(super) fn update_percentages(&mut self) {
+        self.coverage_pct = pct(usize64(self.apps_decided), usize64(self.apps_detected));
+        self.executions_covered_pct = pct(self.executions_allowed, self.executions);
+        self.executions_decided_pct = pct(self.executions_decided, self.executions);
+        self.devices_decided_pct = pct(usize64(self.devices_decided), usize64(self.devices));
+    }
 }
 
 /// What a scan found.
@@ -296,6 +333,7 @@ fn within(t: Timestamp, now: Timestamp) -> bool {
 struct Tally {
     devices: BTreeSet<HostId>,
     users: BTreeSet<String>,
+    decision_event: bool,
     executions: u64,
     would_block: u64,
     first: Option<Timestamp>,
@@ -327,8 +365,13 @@ pub fn scan(evidence: &Evidence, scope: &Scope, inputs: &Inputs<'_>, now: Timest
             t.seen(s.first_seen);
         }
     }
+    let mut blocked = BTreeSet::new();
     for x in evidence.executions.iter().filter(|x| scope.has(x.device)) {
+        if x.prevented {
+            blocked.insert(x.sha256);
+        }
         let t = tallies.entry(x.sha256).or_default();
+        t.decision_event = true;
         t.devices.insert(x.device);
         t.seen(Some(x.at));
         if within(x.at, now) {
@@ -342,7 +385,6 @@ pub fn scan(evidence: &Evidence, scope: &Scope, inputs: &Inputs<'_>, now: Timest
             t.would_block += 1;
         }
     }
-    let mut lookback_blocked: BTreeSet<Sha256Hex> = BTreeSet::new();
     if let Some(r) = inputs.lookback {
         for item in &r.top_items {
             let Some(sha) = item
@@ -358,7 +400,7 @@ pub fn scan(evidence: &Evidence, scope: &Scope, inputs: &Inputs<'_>, now: Timest
                     .max(item.totals.would_block + item.totals.blocked);
             }
             if item.totals.blocked > 0 {
-                lookback_blocked.insert(sha);
+                blocked.insert(sha);
             }
         }
     }
@@ -368,12 +410,18 @@ pub fn scan(evidence: &Evidence, scope: &Scope, inputs: &Inputs<'_>, now: Timest
         .filter_map(|s| evidence.files.get(s).map(|f| (*s, f)))
         .filter(|(_, f)| !f.empty && draft::object_type(f).is_some())
         .collect();
-    let empty = Vec::new();
     let decisions: BTreeMap<Sha256Hex, FileDecision> = files
         .iter()
         .map(|(s, f)| {
-            let sightings = evidence.sightings.get(s).unwrap_or(&empty);
-            (*s, decide(inputs.current, f, sightings))
+            let sightings: Vec<_> = evidence
+                .sightings
+                .get(s)
+                .into_iter()
+                .flatten()
+                .filter(|entry| scope.has(entry.device))
+                .cloned()
+                .collect();
+            (*s, decide(inputs.current, f, &sightings))
         })
         .collect();
     let propagating: BTreeSet<Sha256Hex> = inputs.propagating.iter().map(|p| p.sha256).collect();
@@ -446,12 +494,17 @@ pub fn scan(evidence: &Evidence, scope: &Scope, inputs: &Inputs<'_>, now: Timest
                 .all(|s| matches!(decisions.get(s), Some(FileDecision::Denied { .. })));
             out.decided.push(Decided {
                 key,
+                files: members,
                 rules: rules.into_iter().collect(),
                 denied,
             });
             continue;
         }
         let mut t = Tally::default();
+        let mut dimensions = Dimensions {
+            files: members.iter().copied().collect(),
+            ..Dimensions::default()
+        };
         let mut signals = Signals::default();
         let mut view = SignalView {
             publisher_product: true,
@@ -461,22 +514,49 @@ pub fn scan(evidence: &Evidence, scope: &Scope, inputs: &Inputs<'_>, now: Timest
             let Some(ft) = tallies.get(s) else { continue };
             t.devices.extend(ft.devices.iter().copied());
             t.users.extend(ft.users.iter().cloned());
+            if ft.decision_event {
+                dimensions.sources.insert(EvidenceSource::DecisionEvent);
+            }
             t.executions += ft.executions;
             t.would_block += ft.would_block;
             t.seen(ft.first);
             t.seen(ft.last);
             let f = files.get(s);
+            if let Some(publisher) = f.and_then(|f| f.publisher.as_ref()) {
+                dimensions.publishers.insert(publisher.clone());
+            }
             view.unsigned |= f.is_some_and(|f| f.publisher.is_none());
             view.publisher_product &=
                 f.is_some_and(|f| f.publisher.is_some() && f.product().is_some());
-            view.masquerade |= f.is_some_and(|f| f.masquerade >= MASQUERADE_THRESHOLD);
+            view.masquerade_max = view.masquerade_max.max(f.map_or(0, |f| f.masquerade));
+            view.masquerade = view.masquerade_max >= MASQUERADE_THRESHOLD;
             view.propagating |= propagating.contains(s);
-            view.user_writable |= evidence
+            for sighting in evidence
                 .sightings
                 .get(s)
                 .into_iter()
                 .flatten()
-                .any(|x| scope.has(x.device) && x.user_writable == Some(true));
+                .filter(|x| scope.has(x.device))
+            {
+                dimensions.sources.insert(EvidenceSource::FileSighting);
+                view.user_writable |= sighting.user_writable == Some(true);
+                if let Some(path) = &sighting.path {
+                    let mut fact = palisade_policy::facts::PathFact::new(
+                        path,
+                        &palisade_core::path::VolumeMap::default(),
+                    );
+                    fact.user_writable = sighting.user_writable;
+                    let volume = (sighting.fixed_volume == Some(true))
+                        .then_some(palisade_policy::unknown::VolumeKind::Fixed);
+                    let classes = palisade_policy::unknown::location::classify(
+                        &fact,
+                        &PathVariables::default(),
+                        volume,
+                        &[],
+                    );
+                    dimensions.locations.extend(classes.classes.matching());
+                }
+            }
         }
         let catalogue = app.and_then(|id| {
             inputs
@@ -495,6 +575,15 @@ pub fn scan(evidence: &Evidence, scope: &Scope, inputs: &Inputs<'_>, now: Timest
                     version_risks: a.version_risks.clone(),
                 })
         });
+        view.malicious_file = inputs
+            .catalogue
+            .is_some_and(|m| members.iter().any(|h| m.malicious_files.contains(h)));
+        if view.malicious_file {
+            dimensions.sources.insert(EvidenceSource::Catalogue);
+        }
+        signals.known_malicious = view.malicious_file;
+        view.server_device = t.devices.iter().any(|d| evidence.is_server(*d));
+        signals.server_device = view.server_device;
         signals.devices = usize64(t.devices.len());
         signals.executions = t.executions;
         signals.would_block = t.would_block;
@@ -504,13 +593,14 @@ pub fn scan(evidence: &Evidence, scope: &Scope, inputs: &Inputs<'_>, now: Timest
         signals.propagating = view.propagating;
         signals.publisher_product = view.publisher_product;
         if let Some(c) = &catalogue {
+            dimensions.sources.insert(EvidenceSource::Catalogue);
             signals.catalogue_combined = c.combined;
             signals.review_priority = c.review_priority || c.combined.is_none();
             signals.end_of_life = c.end_of_life;
-            signals.known_malicious = c.known_malicious;
+            signals.known_malicious |= c.known_malicious;
         }
         let score = score::score(&signals, inputs.weights);
-        let kind = if members.iter().any(|s| lookback_blocked.contains(s)) {
+        let kind = if members.iter().any(|s| blocked.contains(s)) {
             Kind::Blocked
         } else if view.propagating {
             Kind::Propagating
@@ -531,6 +621,12 @@ pub fn scan(evidence: &Evidence, scope: &Scope, inputs: &Inputs<'_>, now: Timest
             would_block: t.would_block,
             first_seen: t.first,
             last_seen: t.last,
+            linked: super::LinkedEvidence::default(),
+            dimensions: Dimensions {
+                devices: t.devices,
+                users: t.users,
+                ..dimensions
+            },
             signals: view,
             catalogue,
             score,
@@ -553,7 +649,6 @@ pub fn scan(evidence: &Evidence, scope: &Scope, inputs: &Inputs<'_>, now: Timest
         files_decided: decisions.values().filter(|d| d.rule().is_some()).count(),
         ..Coverage::default()
     };
-    c.coverage_pct = pct(usize64(c.apps_decided), usize64(c.apps_detected));
     for list in device_execs.values() {
         let mut all_decided = true;
         let mut counted = false;
@@ -561,6 +656,7 @@ pub fn scan(evidence: &Evidence, scope: &Scope, inputs: &Inputs<'_>, now: Timest
             let Some(d) = decisions.get(s) else { continue };
             counted = true;
             c.executions += 1;
+            c.executions_decided += u64::from(d.rule().is_some());
             match d {
                 FileDecision::Allowed { .. } => c.executions_allowed += 1,
                 FileDecision::Denied { .. } => c.executions_denied += 1,
@@ -573,16 +669,7 @@ pub fn scan(evidence: &Evidence, scope: &Scope, inputs: &Inputs<'_>, now: Timest
             c.devices_decided += usize::from(all_decided);
         }
     }
-    let decided_execs: u64 = device_execs
-        .values()
-        .flatten()
-        .filter(|s| decisions.get(s).is_some_and(|d| d.rule().is_some()))
-        .count()
-        .try_into()
-        .unwrap_or(u64::MAX);
-    c.executions_covered_pct = pct(c.executions_allowed, c.executions);
-    c.executions_decided_pct = pct(decided_execs, c.executions);
-    c.devices_decided_pct = pct(usize64(c.devices_decided), usize64(c.devices));
+    c.update_percentages();
     out.coverage = c;
     out
 }

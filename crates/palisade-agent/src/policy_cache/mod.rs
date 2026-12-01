@@ -48,7 +48,7 @@ pub mod trace_store;
 pub mod verify;
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 use std::{
     fmt, io,
@@ -111,6 +111,7 @@ pub struct CacheSetup {
 /// The policy that decides, with what is known about it.
 #[derive(Debug)]
 pub struct Active {
+    diagnostic_window: Option<palisade_policy::model::diagnostics::DiagnosticWindow>,
     engine: Engine,
     load: Load,
     header: Option<Header>,
@@ -146,10 +147,17 @@ impl Active {
                 Builtin::Emergency => Load::Emergency,
             },
             header: None,
+            diagnostic_window: None,
             sections: None,
             profiles: None,
             file: None,
         }
+    }
+
+    pub(crate) const fn diagnostic_window(
+        &self,
+    ) -> Option<palisade_policy::model::diagnostics::DiagnosticWindow> {
+        self.diagnostic_window
     }
 
     /// The engine.
@@ -1171,7 +1179,22 @@ struct Compiled {
 
 impl Compiled {
     fn into_active(self, load: Load, file: Option<(Arc<[u8]>, std::ops::Range<usize>)>) -> Active {
+        // Tolerated unsigned and previous bundles can still enforce policy.
+        // Only the current verified bundle may raise diagnostic verbosity.
+        let mut diagnostic_window = None;
+        if matches!(load, Load::Active { signed: true, .. }) {
+            let snapshot = self.engine.snapshot();
+            let settings = &snapshot.policy().document().policy.settings;
+            diagnostic_window =
+                palisade_policy::model::diagnostics::DiagnosticWindow::from_settings(settings)
+                    .ok()
+                    .flatten();
+            if let (Some(window), Some(expiry)) = (&mut diagnostic_window, self.header.expires_at) {
+                window.ends_at = window.ends_at.min(expiry);
+            }
+        }
         Active {
+            diagnostic_window,
             engine: self.engine,
             load,
             header: Some(self.header),

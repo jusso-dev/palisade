@@ -17,46 +17,34 @@
 #![allow(unsafe_code)]
 
 pub(crate) mod etw;
+pub(crate) mod eventlog;
+pub(crate) mod network;
+pub(crate) mod proxy;
 pub(crate) mod security;
 pub(crate) mod snapshot;
 
 /// Broadcasts a generic file-retrieval notice to all active interactive sessions.
 /// The notice omits paths, filenames and audit details on shared machines.
 pub(crate) fn notify_file_upload() -> bool {
-    use windows_sys::Win32::System::RemoteDesktop::{
-        WTSActive, WTSEnumerateSessionsW, WTSSendMessageW,
-    };
+    use windows_sys::Win32::System::RemoteDesktop::WTSSendMessageW;
     use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONINFORMATION, MB_OK};
 
-    let mut sessions = std::ptr::null_mut();
-    let mut count = 0;
-    // SAFETY: local server pseudo-handle and writable out-parameters, version 1.
-    let ok = unsafe {
-        WTSEnumerateSessionsW(WTS_CURRENT_SERVER_HANDLE, 0, 1, &mut sessions, &mut count)
-    };
-    if ok == 0 || sessions.is_null() {
+    let Ok(sessions) = active_session_ids() else {
         return false;
-    }
+    };
     let title: Vec<u16> = "Palisade file retrieval\0".encode_utf16().collect();
     let message: Vec<u16> =
         "Your administrator requested a file from this device. Palisade is sending it to your organisation for review.\0"
             .encode_utf16().collect();
-    // SAFETY: successful enumeration returns count initialized session records until WTSFreeMemory.
-    let rows = unsafe { std::slice::from_raw_parts(sessions, count as usize) };
-    let mut any = false;
-    let mut delivered = true;
-    for row in rows
-        .iter()
-        .filter(|row| row.SessionId != 0 && row.State == WTSActive)
-    {
-        any = true;
+    let mut delivered = !sessions.is_empty();
+    for session in sessions {
         let mut response = 0;
         // SAFETY: both fixed strings are NUL-terminated UTF-16. Lengths in bytes
         // exclude their terminators. WTS accepts them and the writable response for this call.
         delivered &= unsafe {
             WTSSendMessageW(
                 WTS_CURRENT_SERVER_HANDLE,
-                row.SessionId,
+                session,
                 title.as_ptr(),
                 u32_len((title.len() - 1) * 2),
                 message.as_ptr(),
@@ -68,9 +56,7 @@ pub(crate) fn notify_file_upload() -> bool {
             ) != 0
         };
     }
-    // SAFETY: this buffer came from the successful enumeration and is freed exactly once.
-    unsafe { WTSFreeMemory(sessions.cast()) };
-    any && delivered
+    delivered
 }
 
 use std::io;
@@ -107,7 +93,8 @@ use windows_sys::Win32::Storage::FileSystem::{
     MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
 };
 use windows_sys::Win32::System::RemoteDesktop::{
-    WTS_CURRENT_SERVER_HANDLE, WTSClientProtocolType, WTSFreeMemory, WTSQuerySessionInformationW,
+    WTS_CURRENT_SERVER_HANDLE, WTS_INFO_CLASS, WTSClientAddress, WTSClientBuildNumber,
+    WTSClientName, WTSClientProtocolType, WTSFreeMemory, WTSQuerySessionInformationW,
 };
 use windows_sys::Win32::System::Threading::{
     GetCurrentProcess, GetProcessTimes, OpenProcess, OpenProcessToken,
@@ -222,6 +209,61 @@ impl Process {
             WAIT_TIMEOUT => Ok(false),
             _ => Err(io::Error::last_os_error()),
         }
+    }
+
+    /// The process machine and the native host machine. Resolve the WOW
+    /// query at runtime so the agent can still load on Server 2016.
+    pub(crate) fn machines(&self) -> Option<(u16, u16)> {
+        use std::sync::OnceLock;
+        use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+        use windows_sys::Win32::System::SystemInformation::IMAGE_FILE_MACHINE_ARM64;
+        use windows_sys::Win32::System::Threading::{
+            GetProcessInformation, PROCESS_MACHINE_INFORMATION, ProcessMachineTypeInfo,
+        };
+        type Query = unsafe extern "system" fn(HANDLE, *mut u16, *mut u16) -> i32;
+        static QUERY: OnceLock<Option<Query>> = OnceLock::new();
+        let query = (*QUERY.get_or_init(|| {
+            // SAFETY: kernel32 is already loaded for our process's lifetime.
+            let module = unsafe { GetModuleHandleW(windows_sys::w!("kernel32.dll")) };
+            if module.is_null() {
+                return None;
+            }
+            // SAFETY: the NUL-terminated export name is valid for the entire call.
+            let address = unsafe { GetProcAddress(module, c"IsWow64Process2".as_ptr().cast()) }?;
+            // SAFETY: this named OS export has the documented BOOL(HANDLE,
+            // USHORT*, USHORT*) system ABI, and its module cannot be unloaded.
+            Some(unsafe {
+                std::mem::transmute::<unsafe extern "system" fn() -> isize, Query>(address)
+            })
+        }))?;
+        let mut process = 0;
+        let mut native = 0;
+        // SAFETY: this live handle has limited query rights. Both outputs
+        // are distinct writable USHORTs read only after the API succeeds.
+        let ok = unsafe { query(self.handle, &raw mut process, &raw mut native) };
+        if ok == 0 {
+            return None;
+        }
+        if process != 0 {
+            return Some((process, native));
+        }
+        if native != IMAGE_FILE_MACHINE_ARM64 {
+            return Some((native, native));
+        }
+        // x64 on Windows on Arm does not use WOW64. It and native ARM64
+        // both return a zero guest machine. Query the process ABI directly.
+        let mut info = PROCESS_MACHINE_INFORMATION::default();
+        // SAFETY: this handle has limited query rights and the pointer and
+        // size describe a live, writable PROCESS_MACHINE_INFORMATION.
+        let ok = unsafe {
+            GetProcessInformation(
+                self.handle,
+                ProcessMachineTypeInfo,
+                (&raw mut info).cast(),
+                u32_len(size_of_val(&info)),
+            )
+        };
+        (ok != 0).then_some((info.ProcessMachine, native))
     }
 
     /// The creation time, as a `FILETIME` value.
@@ -535,19 +577,75 @@ pub(crate) fn best_route(dest: std::net::IpAddr) -> crate::platform::connection:
 // Sessions
 // ---------------------------------------------------------------------------
 
-/// The client protocol of session `session_id` (`WTSClientProtocolType`):
-/// 0 for the console, 2 for a remote desktop session.
-pub(crate) fn session_protocol(session_id: u32) -> io::Result<u16> {
+/// Interactive sessions on this machine, including connected RDS users.
+fn active_session_ids() -> io::Result<Vec<u32>> {
+    use windows_sys::Win32::System::RemoteDesktop::{WTSActive, WTSEnumerateSessionsW};
+
+    let mut sessions = std::ptr::null_mut();
+    let mut count = 0;
+    // SAFETY: the local-server pseudo-handle and both writable out-parameters are valid.
+    if unsafe { WTSEnumerateSessionsW(WTS_CURRENT_SERVER_HANDLE, 0, 1, &mut sessions, &mut count) }
+        == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    if sessions.is_null() {
+        return Ok(Vec::new());
+    }
+    // SAFETY: after successful enumeration the OS owns count initialized session records.
+    let rows = unsafe { std::slice::from_raw_parts(sessions, count as usize) };
+    let ids = rows
+        .iter()
+        .filter(|r| r.SessionId != 0 && r.State == WTSActive)
+        .map(|r| r.SessionId)
+        .collect();
+    // SAFETY: this releases the successful allocation once after its last use.
+    unsafe { WTSFreeMemory(sessions.cast()) };
+    Ok(ids)
+}
+
+/// Smallest idle time across active local/remote sessions. The service runs in
+/// session zero, so its own last-input clock does not represent interactive users.
+fn interactive_idle() -> Option<std::time::Duration> {
+    use windows_sys::Win32::System::RemoteDesktop::{WTSINFOW, WTSSessionInfo};
+    active_session_ids()
+        .ok()?
+        .into_iter()
+        .filter_map(|id| {
+            wts_data(id, WTSSessionInfo, size_of::<WTSINFOW>(), |bytes| {
+                let timestamp = |offset| {
+                    let raw = bytes.get(offset..offset + 8)?;
+                    Some(i64::from_le_bytes(raw.try_into().ok()?))
+                };
+                let last = timestamp(std::mem::offset_of!(WTSINFOW, LastInputTime))?;
+                let now = timestamp(std::mem::offset_of!(WTSINFOW, CurrentTime))?;
+                if last <= 0 || last > now {
+                    return None;
+                }
+                let ticks = u64::try_from(now - last).ok()?;
+                Some(std::time::Duration::from_micros(ticks / 10))
+            })
+            .ok()
+        })
+        .min()
+}
+
+/// Decodes a bounded WTS result in the OS allocation before freeing it.
+fn wts_data<T>(
+    session_id: u32,
+    class: WTS_INFO_CLASS,
+    limit: usize,
+    decode: impl FnOnce(&[u8]) -> Option<T>,
+) -> io::Result<T> {
     let mut buf: *mut u16 = std::ptr::null_mut();
     let mut len = 0_u32;
-    // SAFETY: the local server handle and plain values in; the OS writes a
-    // pointer to a buffer it allocates into `buf`, and its size into `len`,
-    // both live locals.
+    // SAFETY: on success the OS writes an allocated buffer and its byte count
+    // into the two live output variables.
     let ok = unsafe {
         WTSQuerySessionInformationW(
             WTS_CURRENT_SERVER_HANDLE,
             session_id,
-            WTSClientProtocolType,
+            class,
             &raw mut buf,
             &raw mut len,
         )
@@ -555,21 +653,46 @@ pub(crate) fn session_protocol(session_id: u32) -> io::Result<u16> {
     if ok == 0 || buf.is_null() {
         return Err(io::Error::last_os_error());
     }
-    let value = if usize::try_from(len).unwrap_or(0) >= size_of::<u16>() {
-        // SAFETY: the OS returned a buffer of `len` bytes, at least two,
-        // holding the protocol as a `USHORT`; its allocation is aligned
-        // for any type.
-        Ok(unsafe { buf.read() })
+    let size = len as usize;
+    let result = if size <= limit {
+        // SAFETY: a successful call returned a non-null allocation containing
+        // this many bytes. A byte slice imposes no alignment requirement.
+        decode(unsafe { std::slice::from_raw_parts(buf.cast::<u8>(), size) })
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid WTS record"))
     } else {
         Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            "short WTSClientProtocolType",
+            "oversized WTS record",
         ))
     };
-    // SAFETY: `buf` was allocated by `WTSQuerySessionInformationW` and is
-    // freed once, here, after the value was copied out.
+    // SAFETY: only the OS owns this successful allocation and this releases it once.
     unsafe { WTSFreeMemory(buf.cast()) };
-    value
+    result
+}
+
+/// The client protocol of the session (0 console, 2 remote desktop).
+pub(crate) fn session_protocol(session_id: u32) -> io::Result<u16> {
+    wts_data(session_id, WTSClientProtocolType, 2, |bytes| {
+        Some(u16::from_le_bytes(bytes.try_into().ok()?))
+    })
+}
+
+/// Reads only the remote client's name, address and build exposed by WTS.
+pub(crate) fn remote_session(session_id: u32) -> palisade_proto::events::TerminalSession {
+    use crate::platform::nt::{client_address, client_name};
+    use palisade_proto::events::{IpAddress, TerminalSession, TerminalSessionKind};
+    TerminalSession {
+        kind: TerminalSessionKind::RemoteDesktop,
+        client_hostname: wts_data(session_id, WTSClientName, 514, client_name).ok(),
+        client_ip: wts_data(session_id, WTSClientAddress, 24, client_address)
+            .ok()
+            .map(IpAddress),
+        client_build: wts_data(session_id, WTSClientBuildNumber, 4, |bytes| {
+            let build = u32::from_le_bytes(bytes.try_into().ok()?);
+            (build != 0).then_some(build)
+        })
+        .ok(),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1033,6 +1156,7 @@ pub(crate) struct ResourceSample {
     pub(crate) memory_bytes: Option<u64>,
     pub(crate) free_disk_bytes: Option<u64>,
     pub(crate) battery_pct: Option<u8>,
+    pub(crate) interactive_idle: Option<std::time::Duration>,
 }
 
 fn filetime_u64(t: FILETIME) -> u64 {
@@ -1049,7 +1173,10 @@ pub(crate) fn resource_sample(data_dir: Option<&std::path::Path>) -> ResourceSam
     };
     use windows_sys::Win32::System::Threading::GetSystemTimes;
 
-    let mut out = ResourceSample::default();
+    let mut out = ResourceSample {
+        interactive_idle: interactive_idle(),
+        ..Default::default()
+    };
     // SAFETY: no arguments; returns a pseudo-handle that needs no closing.
     let me = unsafe { GetCurrentProcess() };
     let mut times = [FILETIME::default(); 4];

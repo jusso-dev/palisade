@@ -34,6 +34,8 @@ pub enum ChangeError {
     NotAnAllow(RuleId),
     /// A rule to add has the ID of a rule the policy already has.
     Duplicate(RuleId),
+    /// The selected set is absent, inactive, protected or not an allowlist.
+    Allowlist(RuleSetId),
     /// The draft does not validate.
     Invalid(Vec<String>),
     /// The policy is at the last revision.
@@ -45,6 +47,7 @@ impl std::fmt::Display for ChangeError {
         match self {
             Self::NotAnAllow(id) => write!(f, "rule {id} is not an allow rule"),
             Self::Duplicate(id) => write!(f, "the policy already has a rule {id}"),
+            Self::Allowlist(id) => write!(f, "rule set {id} is not an active, writable allowlist"),
             Self::Invalid(e) => write!(f, "the draft does not validate: {}", e.join("; ")),
             Self::Revision => f.write_str("the policy is at its last revision"),
         }
@@ -100,6 +103,33 @@ pub fn with_rules(
     remove: &[RuleId],
     new_id: &mut dyn FnMut() -> Uuid7,
 ) -> Result<PolicyChange, ChangeError> {
+    with_placement(doc, add, remove, |_| None, new_id)
+}
+
+pub(crate) fn allowlist_position(
+    doc: &PolicyDocument,
+    id: RuleSetId,
+) -> Result<usize, ChangeError> {
+    doc.rule_sets
+        .iter()
+        .position(|s| {
+            s.id == id
+                && s.kind == RuleSetKind::Allowlist
+                && !s.mandatory
+                && !s.read_only
+                && doc.policy.rule_sets.contains(&id)
+        })
+        .ok_or(ChangeError::Allowlist(id))
+}
+
+/// Place each rule into its reviewed destination. Unspecified rules use the recommended set.
+pub(crate) fn with_placement(
+    doc: &PolicyDocument,
+    add: &[Rule],
+    remove: &[RuleId],
+    destination: impl Fn(RuleId) -> Option<RuleSetId>,
+    new_id: &mut dyn FnMut() -> Uuid7,
+) -> Result<PolicyChange, ChangeError> {
     let existing = rule_ids(doc);
     let mut seen = BTreeSet::new();
     for r in add {
@@ -132,7 +162,16 @@ pub fn with_rules(
         });
     }
     let mut created_set = None;
-    if !add.is_empty() {
+    let mut unplaced = Vec::new();
+    for rule in add {
+        if let Some(id) = destination(rule.id) {
+            let index = allowlist_position(&draft, id)?;
+            draft.rule_sets[index].rules.push(rule.clone());
+        } else {
+            unplaced.push(rule.clone());
+        }
+    }
+    if !unplaced.is_empty() {
         let at = match draft.rule_sets.iter().position(is_recommended_set) {
             Some(i) => i,
             None => {
@@ -165,7 +204,7 @@ pub fn with_rules(
             }
         };
         if let Some(set) = draft.rule_sets.get_mut(at) {
-            set.rules.extend(add.iter().cloned());
+            set.rules.extend(unplaced);
         }
     }
     let draft = draft.validate().map_err(invalid)?.into_document();

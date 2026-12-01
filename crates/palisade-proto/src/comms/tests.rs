@@ -519,6 +519,7 @@ fn a_health_detail_round_trips_summarises_and_is_optional() {
         restarts: 0,
     };
     let mut d = HealthDetail {
+        native_policies: None,
         state: AgentStatus::Running,
         protection: ProtectionStatus::Protected,
         degraded_reasons: BoundedVec::default(),
@@ -564,6 +565,41 @@ fn a_health_detail_round_trips_summarises_and_is_optional() {
     check_in.detail = Some(d);
     let json = serde_json::to_string(&check_in).unwrap();
     assert_eq!(serde_json::from_str::<CheckIn>(&json).unwrap(), check_in);
+}
+
+#[cfg(feature = "grpc")]
+#[test]
+fn native_policy_health_preserves_boundaries_across_check_in_encodings() {
+    use prost::Message;
+    let mut json = serde_json::json!({
+        "state":"running", "protection":"unknown", "subsystems":[], "degraded_reasons":[]
+    });
+    let empty: health::HealthDetail = serde_json::from_value(json.clone()).unwrap();
+    assert!(
+        serde_json::to_value(&empty)
+            .unwrap()
+            .get("native_policies")
+            .is_none()
+    );
+    json["native_policies"] = serde_json::json!({
+        "checked_at": "2026-11-24T03:15:22.000000Z", "source": "active_directory",
+        "policies": [{
+            "id": "a244370e-44c9-4c06-b551-f6016e563076", "name": "Base",
+            "last_activation": {"observed_at":"2026-11-21T01:00:00.000000Z", "options":0,
+                                "sha256":"5a".repeat(32)}
+        }], "omitted": 0
+    });
+    let typed: health::HealthDetail = serde_json::from_value(json.clone()).unwrap();
+    let wire: grpc::HealthDetail =
+        serde_json::from_value(serde_json::to_value(&typed).unwrap()).unwrap();
+    let decoded = grpc::HealthDetail::decode(wire.encode_to_vec().as_slice()).unwrap();
+    let returned: health::HealthDetail =
+        serde_json::from_value(serde_json::to_value(decoded).unwrap()).unwrap();
+    assert_eq!(returned, typed);
+    assert_eq!(empty.summary(), typed.summary());
+    let policy = json["native_policies"]["policies"][0].clone();
+    json["native_policies"]["policies"] = vec![policy; 65].into();
+    assert!(serde_json::from_value::<health::HealthDetail>(json).is_err());
 }
 
 #[test]

@@ -18,12 +18,34 @@ pal fileid hash    <path> --alg sha256,authenticode-sha256,page-sha256,... [--js
 pal fileid certs   <path|dir|catalog> [--which all|leaf|root | --leaf | --root] --out <dir> [--pem]
 pal fileid compare <a> <b> [--json] [--anchor <cert>]...
 pal fileid explain <path> [--json] [--anchor <cert>]...
+pal inbox --token-file <file> [--server <https-origin>] [--ca <root.crt>] list [--status open]
+pal inbox --token-file <file> coverage [--tenant]
+pal inbox --token-file <file> trend [--tenant]
+pal inbox --token-file <file> show <item-uuid>
+pal inbox --token-file <file> act --bulk-file <actions.json>
 pal update keygen  --private <file> --public <file.pem>
 pal update sign    <dir> --version <v> --manifest-version <n> [--expires-days 7]
                          [--channel stable|lts|preview] [--min-from-version <v>]
                          [--requires-reboot] [--release-notes-url <https url>]
 pal update verify  <manifest.json>... --key <update-signing.pem>... [--threshold N] [--require-all]
 ```
+
+`pal inbox` uses the admin HTTPS listener and the system `curl`. The development server
+writes `inbox-admin.token` and `root.crt` in its state directory. Use both files for a local
+session. List and show require `inbox:read`. Actions require `inbox:write`. For example,
+an assignment file contains `{"items":["<item-uuid>"],"action":{"type":"assign","to":"operator"}}`.
+The command prints JSON for each batch and exits with a failure if any item failed.
+
+Use `list --view device --filter kind=would_block --status open` to see which devices have open would-block items. The `groups` object maps observed values to item IDs in priority order. `unreported` contains IDs with no observed value. Application, file, publisher and user views are also available. Use `--save-view <new.json>` and `--view-file <saved.json>` to save and reuse filters.
+Supported filters are `group`, `kind`, `status`, `signed` (all files have a trusted publisher), `reputation`, `category`, `location`, `since` and `until` (UTC timestamps overlapping the observed range), `hash`, `publisher`, `device` and `user`. The `not_learned` and `held_recommendation` kind filters include related files within existing application rows. The `linked` field carries their hashes, held review IDs and related end-user request IDs. Missing reputation evidence yields `unknown`. The default bulk selection omits known-malicious items.
+
+Set `"preview": true` in an action file to preview per-item results without saving decisions. Approve and deny previews include a combined policy replay over group events.
+
+Use `{"type":"request_file","max_bytes":1048576}` with a reason to request the single undecided file on each selected item. For multi-file items, select the `sha256`. Optionally supply an observed `device` ID. The repository command goes to an enrolled device in the group and the agent enforces its own file-collection policy. The preview shows the proposed request. Repeating an in-flight request preserves its ID and any uploaded bytes.
+
+Rows expose file sightings, decisions, learning, approval requests, held reviews and catalogue matches as their evidence supports them. Use `--filter source=learning` or `--filter server_device=true` to narrow a view.
+
+An approve action accepts an optional `identity` of `hash` or `publisher_product`. Supply an existing allowlist UUID in `allowlist` to place the proposed rules there. Preview, guardrail simulation and review use that same destination. For ignore actions, supply a reason. Omit `until` to ignore until an observed change, or also set `reopen_on_change: false` to ignore indefinitely. Ignored applications still count as unmanaged.
 
 `pal update` writes, signs and checks the signed update manifests of a release, one per
 architecture (`palisade-<version>-<x64|arm64>-update.json`), in the

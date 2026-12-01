@@ -175,6 +175,7 @@ struct Files {
     /// An in-place write to the opened file, at an offset, once the reader
     /// has read to its end (after the hash pass).
     written_after_end: Option<(usize, Vec<u8>)>,
+    renamed_after_end: Option<String>,
 }
 
 /// An opened in-memory file: a snapshot taken at open, as a real handle
@@ -184,6 +185,7 @@ struct Mem {
     resolved: Option<String>,
     fail: bool,
     written_after_end: Option<(usize, Vec<u8>)>,
+    renamed_after_end: Option<String>,
 }
 
 impl OpenedFile for Mem {
@@ -198,6 +200,11 @@ impl OpenedFile for Mem {
             return Err(std::io::ErrorKind::PermissionDenied.into());
         }
         let start = usize::try_from(offset).unwrap().min(self.data.len());
+        if start == self.data.len()
+            && let Some(path) = self.renamed_after_end.take()
+        {
+            self.resolved = Some(path);
+        }
         if start == self.data.len()
             && let Some((at, bytes)) = self.written_after_end.take()
         {
@@ -258,6 +265,7 @@ impl FileAccess for Files {
             ),
             fail: self.fail_reads,
             written_after_end: self.written_after_end.clone(),
+            renamed_after_end: self.renamed_after_end.clone(),
         }))
     }
 
@@ -365,8 +373,10 @@ fn a_fleet_with_overlapping_software_uploads_each_hash_about_once() {
             *counts.entry(*h).or_default() += 1;
         }
     }
+    let expected: BTreeSet<_> = (0..200).map(sha).collect();
+    assert_eq!(counts.keys().copied().collect::<BTreeSet<_>>(), expected);
     assert!(counts.values().all(|&n| n == 1), "{counts:?}");
-    assert_eq!(counts.len(), server.held.borrow().len());
+    assert_eq!(*server.held.borrow(), expected);
 }
 
 #[test]
@@ -558,6 +568,48 @@ fn excluded_paths_are_refused_even_when_commanded_and_logged() {
     let refused = server.refused.borrow();
     assert_eq!(refused.len(), 2);
     assert!(refused.iter().all(|r| r.reason == RefusalReason::Excluded));
+}
+
+#[test]
+fn an_excluded_request_with_an_allowed_duplicate_is_audited_without_opening_it() {
+    let body = b"MZ synthetic fixture";
+    let sha = repo::content_sha256(body);
+    let mut files = Files::with(r"C:\Tools\copy.exe", body);
+    files.fail_open = true;
+    let server = FakeServer::default();
+    let mut sync = RepoSync::new(Outbox::new(lib()), FileUploadPolicy::default(), files);
+    let req = request(sha, Some(r"C:\Users\fixture\Documents\copy.exe"), 100);
+
+    let audit =
+        std::env::temp_dir().join(format!("palisade-repo-refusal-{}.log", std::process::id()));
+    let writer = std::fs::File::create_new(&audit).unwrap();
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(writer)
+        .finish();
+    let result = tracing::subscriber::with_default(subscriber, || {
+        block_on(sync.upload_file(&req, &server, Instant::now()))
+    });
+    let log = std::fs::read_to_string(&audit).unwrap();
+    std::fs::remove_file(audit).unwrap();
+    assert_eq!(result, FileOutcome::Refused(RefusalReason::Excluded));
+    assert_eq!(server.chunks.get(), 0);
+    assert_eq!(
+        server.refused.borrow().as_slice(),
+        &[FileRefused {
+            request_id: req.id,
+            reason: RefusalReason::Excluded
+        }]
+    );
+    for value in [
+        "repo.file.refused",
+        "Excluded",
+        req.requested_by.as_str(),
+        &req.id.to_string(),
+        &sha.to_string(),
+    ] {
+        assert!(log.contains(value), "missing {value} in {log}");
+    }
 }
 
 #[test]
@@ -966,6 +1018,21 @@ fn a_path_that_resolves_into_an_excluded_location_is_refused() {
     let mut sync = RepoSync::new(Outbox::new(lib()), FileUploadPolicy::default(), files);
     let out = block_on(sync.upload_file(&request(s, None, 100), &server, Instant::now()));
     assert_eq!(out, FileOutcome::Refused(RefusalReason::Excluded));
+    assert_eq!(server.chunks.get(), 0);
+}
+
+#[test]
+fn a_file_moved_under_an_exclusion_during_verification_is_refused() {
+    let body = b"MZ synthetic";
+    let mut files = Files::with(r"C:\Tools\fixture.exe", body);
+    files.renamed_after_end = Some(r"C:\Users\fixture\Documents\fixture.exe".into());
+    let mut sync = RepoSync::new(Outbox::new(lib()), FileUploadPolicy::default(), files);
+    let server = FakeServer::default();
+    let req = request(repo::content_sha256(body), None, 100);
+    assert_eq!(
+        block_on(sync.upload_file(&req, &server, Instant::now())),
+        FileOutcome::Refused(RefusalReason::Excluded)
+    );
     assert_eq!(server.chunks.get(), 0);
 }
 

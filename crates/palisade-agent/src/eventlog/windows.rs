@@ -1,0 +1,378 @@
+//! Production subscriptions. A failed callback latches its channel before any
+//! later callback can persist a cursor. The worker reopens it from disk.
+use super::{
+    capture_channels,
+    correlate::{DEFAULT_RATE, RateLimiter},
+    ingest::Ingest,
+    journal::{Journal, Observation},
+};
+use crate::ffi::eventlog::{self, Record, Subscription};
+use crate::pipeline::{
+    core::{EventOwner, Pipeline},
+    intake::Intake,
+    upload::Uploader,
+};
+use palisade_core::platform::Clock;
+use std::collections::BTreeMap;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
+use windows_sys::Win32::Foundation::{
+    ERROR_EVT_CHANNEL_NOT_FOUND, ERROR_EVT_QUERY_RESULT_INVALID_POSITION,
+    ERROR_EVT_QUERY_RESULT_STALE,
+};
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+fn utc() -> i64 {
+    crate::platform::SystemClock.now_utc().0
+}
+fn stale(e: &io::Error) -> bool {
+    matches!(
+        e.raw_os_error().map(i32::cast_unsigned),
+        Some(ERROR_EVT_QUERY_RESULT_INVALID_POSITION | ERROR_EVT_QUERY_RESULT_STALE)
+    )
+}
+/// Enumeration and subscription are separate Win32 calls. Only the explicit
+/// absence code for an optional channel is an expected first-start outcome.
+fn optional_channel_absent(channel: &str, error: &io::Error) -> bool {
+    super::spec_for(channel).is_some_and(|spec| spec.optional)
+        && error.raw_os_error().map(i32::cast_unsigned) == Some(ERROR_EVT_CHANNEL_NOT_FOUND)
+}
+
+fn open(path: &Path) -> io::Result<Journal> {
+    Journal::open(path, Arc::from(crate::policy_cache::protect::platform()))
+}
+
+#[derive(Default)]
+struct ChannelState {
+    failed: Option<io::Error>,
+    closed: bool,
+}
+struct Active {
+    state: Arc<Mutex<ChannelState>>,
+    _sub: Subscription,
+}
+impl Drop for Active {
+    fn drop(&mut self) {
+        lock(&self.state).closed = true;
+    }
+}
+
+struct Capture {
+    db: Journal,
+    quota: RateLimiter,
+    since: Instant,
+}
+
+struct Collection {
+    config: crate::config::EventLogConfig,
+    db: Journal,
+    capture: Arc<Mutex<Capture>>,
+    uploader: Arc<dyn Uploader>,
+    active: BTreeMap<String, Active>,
+    next_scan: Instant,
+    status: Option<String>,
+    ingest: Ingest,
+}
+impl Collection {
+    fn new(
+        path: &Path,
+        config: crate::config::EventLogConfig,
+        uploader: Arc<dyn Uploader>,
+    ) -> io::Result<Self> {
+        Ok(Self {
+            config,
+            db: open(path)?,
+            capture: Arc::new(Mutex::new(Capture {
+                db: open(path)?,
+                quota: RateLimiter::new(DEFAULT_RATE),
+                since: Instant::now(),
+            })),
+            uploader,
+            active: BTreeMap::new(),
+            next_scan: Instant::now(),
+            status: None,
+            ingest: Ingest::new().map_err(io::Error::other)?,
+        })
+    }
+    fn subscribe(&self, channel: &str) -> io::Result<Active> {
+        let (saved, history) = {
+            let capture = lock(&self.capture);
+            (
+                capture.db.bookmark(channel)?,
+                (!capture.db.recovering(channel)?).then_some(self.config.backfill_days),
+            )
+        };
+        let state = Arc::new(Mutex::new(ChannelState::default()));
+        let capture = Arc::clone(&self.capture);
+        let uploader = Arc::clone(&self.uploader);
+        let name = channel.to_owned();
+        let gate = Arc::clone(&state);
+        let callback = Arc::new(move |item: io::Result<Record>| {
+            let mut gate = lock(&gate);
+            if gate.closed || gate.failed.is_some() {
+                return;
+            }
+            let result = item.and_then(|record| {
+                let mut c = lock(&capture);
+                let now = u64::try_from(c.since.elapsed().as_micros()).unwrap_or(u64::MAX);
+                let xml = if c.quota.allow(now) {
+                    record
+                        .xml
+                        .as_deref()
+                        .map_err(|_| "native XML render failures")
+                } else {
+                    Err("rate-limited native records")
+                };
+                let (owner, owner_since) = uploader
+                    .event_owner_since()
+                    .unwrap_or((EventOwner::UNENROLLED, i64::MAX));
+                c.db.capture(&Observation {
+                    channel: &name,
+                    bookmark: &record.bookmark,
+                    xml,
+                    owner,
+                    owner_since,
+                    received: utc(),
+                })
+            });
+            if let Err(e) = result {
+                gate.failed = Some(e);
+            }
+        });
+        let sub = Subscription::start(channel, saved.as_deref(), history, callback)?;
+        Ok(Active { state, _sub: sub })
+    }
+    fn refresh(&mut self) -> io::Result<Option<String>> {
+        let now = Instant::now();
+        if now < self.next_scan {
+            return Ok(self.status.clone());
+        }
+        self.next_scan = now + Duration::from_secs(5);
+        self.refresh_installed(&eventlog::channels()?)
+    }
+
+    fn refresh_installed(&mut self, installed: &[String]) -> io::Result<Option<String>> {
+        let (channels, mut issues) = capture_channels(installed);
+        // A previously live channel which vanishes has an observation gap.
+        // Record that interruption exactly once before retiring the handle.
+        let retired = self
+            .active
+            .keys()
+            .filter(|name| !channels.contains(&name.as_str()))
+            .count();
+        self.db.loss(
+            "native subscription interruptions",
+            u64::try_from(retired).map_err(io::Error::other)?,
+        )?;
+        self.active
+            .retain(|name, _| channels.contains(&name.as_str()));
+        for name in channels {
+            if let Some(live) = self.active.get(name) {
+                let failed = lock(&live.state)
+                    .failed
+                    .as_ref()
+                    .map(|e| (stale(e), e.to_string()));
+                let Some((was_stale, reason)) = failed else {
+                    continue;
+                };
+                self.active.remove(name);
+                let mut c = lock(&self.capture);
+                c.db.loss("native subscription interruptions", 1)?;
+                if was_stale {
+                    c.db.stale(name)?;
+                }
+                issues.push(format!("{name}: {reason}"));
+            }
+            match self.subscribe(name) {
+                Ok(active) => {
+                    self.active.insert(name.to_owned(), active);
+                }
+                Err(e) if optional_channel_absent(name, &e) => {}
+                Err(e) => {
+                    if stale(&e) {
+                        lock(&self.capture).db.stale(name)?;
+                    }
+                    // Access, disabled-channel and runtime errors remain visible.
+                    issues.push(format!("{name}: {e}"));
+                }
+            }
+        }
+        let counts = self.db.losses()?;
+        issues.extend(
+            counts
+                .into_iter()
+                .filter(|(s, _)| {
+                    !matches!(
+                        s.as_str(),
+                        "unmapped native records"
+                            | "native records suppressed by policy"
+                            | "native records filtered by policy"
+                    )
+                })
+                .map(|(s, n)| format!("{s}: {n}")),
+        );
+        self.status = (!issues.is_empty()).then(|| issues.join(", "));
+        Ok(self.status.clone())
+    }
+}
+
+/// Used only with a successfully opened disk spool. Initialization and replay
+/// take place on the sole spool writer before any upload or unrelated append.
+pub(crate) struct Runtime {
+    config: crate::config::EventLogConfig,
+    path: PathBuf,
+    uploader: Arc<dyn Uploader>,
+    intake: Intake,
+    inner: Option<Collection>,
+    next: Instant,
+    status: Option<String>,
+}
+impl Runtime {
+    pub(crate) fn new(
+        path: PathBuf,
+        config: crate::config::EventLogConfig,
+        uploader: Arc<dyn Uploader>,
+        intake: Intake,
+    ) -> Self {
+        Self {
+            config,
+            path,
+            uploader,
+            intake,
+            inner: None,
+            next: Instant::now(),
+            status: None,
+        }
+    }
+    pub(crate) fn stop(mut self, pipeline: &mut Pipeline, mono: u64) -> io::Result<()> {
+        if let Some(mut collection) = self.inner.take() {
+            collection.active.clear();
+            collection.db.finish_prepared(pipeline, mono)?;
+        } else if self.path.try_exists()? {
+            open(&self.path)?.finish_prepared(pipeline, mono)?;
+        }
+        Ok(())
+    }
+    pub(crate) fn pump(
+        &mut self,
+        pipeline: &mut Pipeline,
+        utc: i64,
+        mono: u64,
+    ) -> io::Result<Option<String>> {
+        if Instant::now() < self.next {
+            return Ok(self.status.clone());
+        }
+        if self.inner.is_none() {
+            self.inner = Some(Collection::new(
+                &self.path,
+                self.config,
+                Arc::clone(&self.uploader),
+            )?);
+        }
+        let c = self
+            .inner
+            .as_mut()
+            .ok_or_else(|| io::Error::other("native collection not initialized"))?;
+        self.status = c.refresh().unwrap_or_else(|e| Some(e.to_string()));
+        if let Err(e) =
+            c.db.pump(pipeline, &mut c.ingest, &mut self.intake, utc, mono)
+        {
+            if c.db.has_prepared()? {
+                return Err(e);
+            }
+            self.status = Some(format!("native event projection: {e}"));
+        }
+        self.next = Instant::now() + Duration::from_millis(100);
+        Ok(self.status.clone())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::comms::events::LiveEventUploader;
+    use crate::eventlog::{Source, spec_for};
+    use windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED;
+
+    #[test]
+    fn startup_tolerates_msi_channel_absence_at_the_native_open() {
+        let root = std::env::temp_dir().join(format!(
+            "palisade-channel-start-{}-{}",
+            std::process::id(),
+            utc()
+        ));
+        std::fs::create_dir(&root).unwrap();
+        let mut collection = Collection::new(
+            &root.join("journal.db"),
+            crate::config::EventLogConfig { backfill_days: 0 },
+            Arc::new(LiveEventUploader::new()),
+        )
+        .unwrap();
+        let prefix = format!("Palisade-{}-Missing", std::process::id());
+        let missing = format!("{prefix}/MSI and Script");
+        let required = format!("{prefix}/EXE and DLL");
+        let installed = eventlog::channels().unwrap();
+        assert!(!installed.iter().any(|n| n == &missing || n == &required));
+
+        let mut without_msi: Vec<_> = installed
+            .into_iter()
+            .filter(|name| {
+                spec_for(name).is_some_and(|spec| {
+                    !spec.optional
+                        && matches!(spec.source, Source::CodeIntegrity | Source::RuleCollection)
+                })
+            })
+            .collect();
+        let baseline = collection.refresh_installed(&without_msi).unwrap();
+        // The enumeration at startup succeeded, then the optional provider
+        // disappeared. EvtSubscribe below runs against the actual local OS.
+        let native_error = collection
+            .subscribe(&missing)
+            .err()
+            .expect("absent channel");
+        assert_eq!(
+            native_error.raw_os_error(),
+            Some(ERROR_EVT_CHANNEL_NOT_FOUND.cast_signed())
+        );
+        without_msi.push(missing.clone());
+        assert_eq!(
+            collection.refresh_installed(&without_msi).unwrap(),
+            baseline
+        );
+        assert!(!collection.active.contains_key(&missing));
+        assert!(!optional_channel_absent(&required, &native_error));
+        assert!(!optional_channel_absent(
+            &missing,
+            &io::Error::from_raw_os_error(ERROR_ACCESS_DENIED.cast_signed())
+        ));
+
+        // Use the built-in System log so the interruption test also runs on
+        // a minimal image without either of the two policy providers.
+        let live = collection.subscribe("System").unwrap();
+        collection.active.insert("System".into(), live);
+        for _ in 0..2 {
+            collection.refresh_installed(&without_msi).unwrap();
+        }
+        assert_eq!(
+            collection
+                .db
+                .losses()
+                .unwrap()
+                .into_iter()
+                .find(|(reason, _)| reason == "native subscription interruptions")
+                .map(|(_, count)| count),
+            Some(1)
+        );
+        without_msi.retain(|n| !n.to_ascii_lowercase().ends_with("/exe and dll"));
+        without_msi.push(required.clone());
+        let required_issue = collection.refresh_installed(&without_msi).unwrap().unwrap();
+        assert!(required_issue.contains(&required));
+        assert!(!required_issue.contains(&missing));
+        drop(collection);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}

@@ -185,11 +185,11 @@ pub struct AggregateStats {
     pub table_full: u64,
 }
 
-/// The tuple an occurrence is grouped by. A 64-bit hash of the fields;
-/// a collision folds two tuples together, which only merges counts (and is
-/// vanishingly rare), never loses one.
+/// Compare ownership exactly; only the grouping fields within one owner
+/// use the compact 64-bit digest.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct Key {
+    owner: super::core::EventOwner,
     summary: bool,
     hash: u64,
 }
@@ -205,6 +205,8 @@ fn key_of(event: &Event, summary: bool) -> Key {
     if let Some(u) = &event.user {
         u.sid.as_ref().map(|s| s.as_str()).hash(&mut h);
         text(u.name.as_ref()).hash(&mut h);
+        u.session_id.hash(&mut h);
+        u.session.hash(&mut h);
     }
     if let Some(p) = &event.process {
         text(p.image_path.as_ref()).hash(&mut h);
@@ -243,6 +245,7 @@ fn key_of(event: &Event, summary: bool) -> Key {
         bare.to_canonical_json().unwrap_or_default().hash(&mut h);
     }
     Key {
+        owner: super::core::EventOwner::of(event),
         summary,
         hash: h.finish(),
     }
@@ -292,6 +295,11 @@ impl Aggregator {
             pending: Vec::new(),
             stats: AggregateStats::default(),
         }
+    }
+
+    #[cfg(any(windows, test))]
+    pub(super) fn empty_with_same_settings(&self) -> Self {
+        Self::new(self.settings)
     }
 
     /// Changes the settings (a new policy). Open aggregates are flushed

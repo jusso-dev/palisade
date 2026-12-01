@@ -40,6 +40,8 @@ pub struct EnrolConfig {
     pub code: String,
     /// The installed CA pin (`PALISADE_CA_PIN=sha256/<hex>`).
     pub ca_pin: Sha256Hex,
+    /// Destinations excluded from explicit and machine proxy resolution.
+    pub no_proxy: Vec<String>,
     /// An explicit proxy, if any.
     pub proxy: Option<Proxy>,
 }
@@ -155,7 +157,8 @@ pub async fn enrol(
         EnrolRequest::sign(&payload, &key).map_err(|e| EnrolError::Local(e.to_string()))?;
     let body = serde_json::to_vec(&request).map_err(|e| EnrolError::Local(e.to_string()))?;
     let tls = tls::client_config(vec![config.ca_pin], None).map_err(EnrolError::Local)?;
-    let client = Client::new(config.server.clone(), tls, config.proxy.clone());
+    let client = Client::new(config.server.clone(), tls, config.proxy.clone())
+        .with_bypass(config.no_proxy.clone());
     let response = client
         .request(
             "POST",
@@ -313,6 +316,7 @@ mod tests {
             code: "SECRETCODE12".to_owned(),
             ca_pin: Sha256Hex::from_bytes([0; 32]),
             proxy: None,
+            no_proxy: Vec::new(),
         };
         assert!(!format!("{c:?}").contains("SECRETCODE12"));
         for e in [

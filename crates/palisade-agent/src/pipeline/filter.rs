@@ -40,6 +40,10 @@ pub enum DropField {
     ProcessCmdline,
     /// `process.parent.cmdline`.
     ParentCmdline,
+    /// `user.session.client_hostname`.
+    ClientHostname,
+    /// `user.session.client_ip`.
+    ClientIp,
     /// `user.name`.
     UserName,
     /// `user.domain`.
@@ -143,6 +147,14 @@ impl RedactionProfile {
         }
 
         if let Some(user) = event.user.as_mut() {
+            if let Some(session) = user.session.as_mut() {
+                if self.drop_fields.contains(&DropField::ClientHostname) {
+                    session.client_hostname = None;
+                }
+                if self.drop_fields.contains(&DropField::ClientIp) {
+                    session.client_ip = None;
+                }
+            }
             if self.drop_fields.contains(&DropField::UserDomain) {
                 user.domain = None;
             }

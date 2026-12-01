@@ -446,6 +446,7 @@ fn device_inventory_merges_observations_and_events() {
         user: None,
         blocked: false,
         prevented: false,
+        aggregate: None,
     });
     ev.executions.push(Execution {
         device: device(1),
@@ -456,6 +457,7 @@ fn device_inventory_merges_observations_and_events() {
         user: None,
         blocked: false,
         prevented: false,
+        aggregate: None,
     });
     ev.files.insert(
         sha(2),
@@ -559,6 +561,7 @@ fn an_enforced_block_is_not_an_execution() {
         user: None,
         blocked,
         prevented,
+        aggregate: None,
     };
     for n in 1..=3 {
         ev.add_sighting(sha(n), sighting(1, &format!(r"C:\Tools\{n}.exe"), None));
@@ -738,6 +741,8 @@ fn enrol(store: &MemoryStore, n: u32, t: TenantId) {
         serial: vec![u8::try_from(n).unwrap()],
         key_protection: KeyProtection::Software,
         hostname: format!("HOST-{n}"),
+        vdi_clone: false,
+        template_id: None,
         enrolled_at: at(0),
         last_seen: None,
         revoked: false,

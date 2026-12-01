@@ -28,6 +28,8 @@
 
 #![forbid(unsafe_code)]
 
+mod bundle_output;
+
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
@@ -58,6 +60,8 @@ pub const MAX_SNAPSHOT_AGE_S: i64 = 3 * 60;
 pub const LOG_PATTERNS: &[&str] = &[
     // HTTP credentials.
     r"(?:bearer|basic)\s+[A-Za-z0-9+/=._~-]+",
+    // User information in a proxy or endpoint URL echoed by a component.
+    r#"https?://[^\s/"'?#@]+@"#,
     // Registration codes, enrolment tokens and other named secrets.
     r#"(?:regcode|reg[_-]?code|registration[_ -]?code|(?:enrol|enroll|enrolment|enrollment)[_ -]?token|authorization|private[_ -]?key)\s*[=:]\s*(?:"[^"]*"|'[^']*'|\S+)"#,
     // PEM private keys, whole.
@@ -76,13 +80,14 @@ pub const LOG_PATTERNS: &[&str] = &[
 ];
 
 /// The redactor for logs and other text that goes into a bundle.
-#[must_use]
-pub fn redactor() -> Redactor {
+///
+/// # Errors
+///
+/// Diagnostics must stop if a built-in pattern fails to compile.
+pub fn redactor() -> Result<Redactor, String> {
     let mut patterns: Vec<&str> = crate::telemetry::cmdline::DEFAULT_PATTERNS.to_vec();
     patterns.extend(LOG_PATTERNS);
-    // The patterns are fixed and tested; if they ever failed to compile,
-    // nothing would be safe to copy, so the bundle leaves logs out.
-    Redactor::new(&patterns).unwrap_or_default()
+    Redactor::new(&patterns).map_err(|_| "diagnostic redaction unavailable".to_owned())
 }
 
 /// `text` with every secret-looking value replaced.
@@ -97,10 +102,20 @@ pub fn redact(redactor: &Redactor, text: &str) -> String {
 /// would leave empty is left out, or becomes the marker if it is required.
 #[must_use]
 pub fn redact_snapshot(redactor: &Redactor, snapshot: &Snapshot) -> Snapshot {
-    use palisade_proto::comms::health::{HealthDetail, SubsystemHealth, clip};
+    use palisade_proto::comms::health::{
+        HealthDetail, NativePolicy, NativePolicyInventory, SubsystemHealth, clip,
+    };
     use palisade_proto::events::{BoundedVec, Text};
     fn scrub<const MAX: usize>(r: &Redactor, t: &Text<MAX>) -> Option<Text<MAX>> {
         clip(&r.redact(t.as_str()))
+    }
+    // Friendly names and native tool errors are arbitrary OS text. A path
+    // can contain a username or share name with no credential-shaped token.
+    fn native_text<const MAX: usize>(r: &Redactor, t: &Text<MAX>) -> Option<Text<MAX>> {
+        if t.as_str().contains(['\\', '/']) {
+            return clip(palisade_policy::trace::privacy::REDACTED);
+        }
+        scrub(r, t)
     }
     let marker = || palisade_policy::trace::privacy::REDACTED;
     let d = &snapshot.detail;
@@ -125,6 +140,27 @@ pub fn redact_snapshot(redactor: &Redactor, snapshot: &Snapshot) -> Snapshot {
         written_at: snapshot.written_at,
         agent_version: redactor.redact(&snapshot.agent_version),
         detail: HealthDetail {
+            native_policies: d
+                .native_policies
+                .as_ref()
+                .map(|inventory| NativePolicyInventory {
+                    policies: BoundedVec::new(
+                        inventory
+                            .policies
+                            .iter()
+                            .map(|policy| NativePolicy {
+                                name: policy.name.as_ref().and_then(|s| native_text(redactor, s)),
+                                ..policy.clone()
+                            })
+                            .collect(),
+                    )
+                    .unwrap_or_default(),
+                    detail: inventory
+                        .detail
+                        .as_ref()
+                        .and_then(|s| native_text(redactor, s)),
+                    ..inventory.clone()
+                }),
             state: d.state,
             protection: d.protection,
             // Never longer than the lists they come from.
@@ -212,7 +248,13 @@ pub fn comms_settings(var: impl Fn(&str) -> Option<String>) -> String {
             Err(_) => "<invalid; redacted>".to_owned(),
         }),
     );
-    line("PALISADE_CA_PIN", var("PALISADE_CA_PIN"));
+    line(
+        "PALISADE_CA_PIN",
+        var("PALISADE_CA_PIN").map(|pin| match crate::comms::enrol::parse_pin(&pin) {
+            Ok(_) => pin,
+            Err(_) => "<invalid; redacted>".to_owned(),
+        }),
+    );
     line(
         "PALISADE_REGCODE",
         var("PALISADE_REGCODE").map(|_| "<redacted>".to_owned()),
@@ -287,10 +329,13 @@ pub struct BundleInputs<'a> {
     pub log_files: usize,
 }
 
+/// Maximum combined file size, including the manifest, in decimal bytes.
+pub const MAX_SUPPORT_BUNDLE_BYTES: usize = 200_000_000;
+
 /// Writes a support bundle into `out`, a directory that must not exist
-/// yet (so an earlier bundle, or anything else, is never overwritten):
-/// `versions.json`, `config.txt`, `health.json` if there is a snapshot,
-/// and the redacted logs under `logs/`, then `MANIFEST.txt`.
+/// yet. The manifest and all files together fit in [`MAX_SUPPORT_BUNDLE_BYTES`].
+/// Versions, configuration, health and retained decision traces have priority
+/// over rotated logs. The manifest records whole files omitted for size.
 ///
 /// # Errors
 ///
@@ -301,63 +346,78 @@ pub fn support_bundle(
     inputs: &BundleInputs<'_>,
     var: impl Fn(&str) -> Option<String>,
 ) -> Result<Bundle, String> {
-    create_private_dir(out)?;
-    let mut bundle = Bundle {
-        files: Vec::new(),
-        skipped: Vec::new(),
-    };
-    let write = |name: &str, text: &str, bundle: &mut Bundle| -> Result<(), String> {
-        let path = out.join(name);
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
-        }
-        std::fs::write(&path, text).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
-        bundle.files.push(name.to_owned());
-        Ok(())
-    };
-    let redactor = redactor();
+    collect_bundle(out, inputs, var, MAX_SUPPORT_BUNDLE_BYTES)
+}
 
-    write("versions.json", &versions_text(), &mut bundle)?;
-    write(
+fn collect_bundle(
+    out: &Path,
+    inputs: &BundleInputs<'_>,
+    var: impl Fn(&str) -> Option<String>,
+    limit: usize,
+) -> Result<Bundle, String> {
+    use crate::policy_cache::trace_store::{DecisionTraceStore, TRACES_FILE, redact_json_value};
+    let redactor = redactor()?;
+    create_private_dir(out)?;
+    let mut bundle = bundle_output::BundleOutput::new(out, limit);
+    bundle.write("versions.json", &versions_text())?;
+    bundle.write(
         "config.txt",
         &redact(&redactor, &config_text(inputs.loaded, &var)),
-        &mut bundle,
     )?;
     match inputs.data_dir.as_deref().map(crate::health::read_snapshot) {
         Some(Ok(Some(snapshot))) => {
             match serde_json::to_string_pretty(&redact_snapshot(&redactor, &snapshot)) {
-                Ok(json) => write("health.json", &json, &mut bundle)?,
-                Err(e) => bundle.skipped.push(format!("health.json: {e}")),
+                Ok(json) => bundle.write("health.json", &json)?,
+                Err(_) => bundle
+                    .skipped
+                    .push("health.json: cannot serialise snapshot".to_owned()),
             }
         }
         Some(Ok(None)) => bundle
             .skipped
             .push("health.json: no snapshot in the data directory".to_owned()),
-        Some(Err(e)) => bundle.skipped.push(format!("health.json: {e}")),
+        // Parser errors can quote rejected input, including credential values.
+        Some(Err(e)) => bundle.skipped.push(format!("health.json: {}", e.kind())),
         None => bundle
             .skipped
             .push("health.json: no data directory on this OS".to_owned()),
     }
+    if let Some(dir) = inputs.data_dir.as_deref() {
+        let now = palisade_proto::events::Timestamp::from_unix_micros(now_micros())
+            .unwrap_or(palisade_proto::events::Timestamp::MAX);
+        match DecisionTraceStore::pruned_snapshot(dir, now) {
+            Ok(Some(store)) => {
+                let mut lines = String::new();
+                for row in store.recent(store.len(), now).into_iter().rev() {
+                    let mut value = serde_json::to_value(row).map_err(|e| e.to_string())?;
+                    redact_json_value(&mut value, &redactor);
+                    let line = serde_json::to_string(&value).map_err(|e| e.to_string())?;
+                    lines.push_str(&line);
+                    lines.push('\n');
+                }
+                bundle.write(TRACES_FILE, &lines)?;
+            }
+            Ok(None) => {}
+            Err(e) => bundle.skipped.push(format!("{TRACES_FILE}: {}", e.kind())),
+        }
+    }
+
     match &inputs.log_dir {
         Some(dir) => {
-            for index in 0..inputs.log_files.max(1) {
+            for index in 0..inputs.log_files.clamp(1, crate::config::MAX_LOG_FILES) {
                 let path = crate::logfile::RotatingFile::path(dir, index);
-                let name = path
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_default();
-                match std::fs::read(&path) {
-                    Ok(bytes) => {
-                        let text = String::from_utf8_lossy(&bytes);
-                        write(
-                            &format!("logs/{name}"),
-                            &redact(&redactor, &text),
-                            &mut bundle,
-                        )?;
+                let name = format!(
+                    "logs/{}",
+                    path.file_name().unwrap_or_default().to_string_lossy()
+                );
+                match bundle.read_log(&path) {
+                    Ok(Some(bytes)) => {
+                        bundle
+                            .write(&name, &redact(&redactor, &String::from_utf8_lossy(&bytes)))?;
                     }
+                    Ok(None) => bundle.skip_for_limit(&name),
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(e) => bundle.skipped.push(format!("logs/{name}: {e}")),
+                    Err(e) => bundle.skipped.push(format!("{name}: {}", e.kind())),
                 }
             }
         }
@@ -365,43 +425,7 @@ pub fn support_bundle(
             .skipped
             .push("logs: the agent logs to standard error only on this OS".to_owned()),
     }
-    if let Some(dir) = inputs.data_dir.as_deref() {
-        let trace_path = crate::policy_cache::trace_store::DecisionTraceStore::file_path(dir);
-        let now = palisade_proto::events::Timestamp::from_unix_micros(now_micros())
-            .unwrap_or(palisade_proto::events::Timestamp::MAX);
-        match crate::policy_cache::trace_store::DecisionTraceStore::prune_file(dir, now)
-            .and_then(|()| std::fs::read(&trace_path))
-        {
-            Ok(bytes) => {
-                let text = String::from_utf8_lossy(&bytes);
-                write(
-                    crate::policy_cache::trace_store::TRACES_FILE,
-                    &redact(&redactor, &text),
-                    &mut bundle,
-                )?;
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => bundle.skipped.push(format!(
-                "{}: {e}",
-                crate::policy_cache::trace_store::TRACES_FILE
-            )),
-        }
-    }
-
-    let mut manifest = String::from(
-        "Palisade support bundle. Secrets, tokens and keys are removed; the device identity and key are never included.\n\nfiles:\n",
-    );
-    for f in &bundle.files {
-        let _ = writeln!(manifest, "  {f}");
-    }
-    if !bundle.skipped.is_empty() {
-        manifest.push_str("\nskipped:\n");
-        for s in &bundle.skipped {
-            let _ = writeln!(manifest, "  {s}");
-        }
-    }
-    write("MANIFEST.txt", &manifest, &mut bundle)?;
-    Ok(bundle)
+    bundle.finish()
 }
 
 /// Maximum size of an offline signed policy bundle accepted by
@@ -505,7 +529,7 @@ pub fn explain_and_record(
         }
     }
 
-    let r = redactor();
+    let r = redactor()?;
     if let Some(dir) = data_dir {
         let entry = StoredTrace::from_trace(
             &trace,
@@ -522,8 +546,8 @@ pub fn explain_and_record(
         DecisionTraceStore::append_to_file(dir, &entry)?;
     }
     if json {
-        let payload = serde_json::json!({
-            "path": r.redact(&path_str),
+        let mut payload = serde_json::json!({
+            "path": path_str,
             "sha256": sha256.map(|h| h.to_string()),
             "object_type": format!("{object_type:?}"),
             "policy_version": active.policy_version(),
@@ -531,9 +555,10 @@ pub fn explain_and_record(
             "trace": trace,
             "recent_traces": recent,
         });
+        crate::policy_cache::trace_store::redact_json_value(&mut payload, &r);
         let raw = serde_json::to_string_pretty(&payload)
             .map_err(|e| format!("serialise explain output: {e}"))?;
-        return Ok(format!("{}\n", redact(&r, &raw)));
+        return Ok(format!("{raw}\n"));
     }
 
     let doc = explain(&trace, Verbosity::Detailed);
@@ -563,12 +588,14 @@ pub fn explain_and_record(
                 out,
                 "  {}  outcome={}  policy_v={}  rule={}",
                 t.recorded_at,
-                t.outcome,
+                r.redact(&t.outcome),
                 t.policy_version,
-                t.rule_name
-                    .as_deref()
-                    .or(t.rule_id.as_deref())
-                    .unwrap_or("<default>")
+                r.redact(
+                    t.rule_name
+                        .as_deref()
+                        .or(t.rule_id.as_deref())
+                        .unwrap_or("<default>")
+                )
             );
         }
     }

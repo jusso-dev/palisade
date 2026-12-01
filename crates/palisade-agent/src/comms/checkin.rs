@@ -31,6 +31,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use palisade_fileid::authenticode::CertSummary;
+use palisade_policy::model::{CommsSettings, MeteredPolicy};
 use palisade_proto::comms::{
     self, Base64, CheckIn, CheckInResponse, DEFAULT_CHECKIN_INTERVAL_S, ErrorCode, HealthSummary,
     KeyProtection, MAX_UNLOCK_REVOCATIONS, RenewPayload, RenewRequest, RenewResponse,
@@ -117,6 +118,12 @@ pub struct CheckInContext {
     pub cache: Option<Arc<PolicyCache>>,
     /// Called with each newly accepted trust set's envelope, to store it.
     pub on_trust: TrustSink,
+    /// OS build captured once at startup where the platform supplies it.
+    pub(super) os_build: Option<Text<64>>,
+    /// Whether the last authenticated server time exceeded the five-minute skew threshold.
+    pub(super) clock_skew: bool,
+    /// Reconnect persistent streams after a device certificate changes.
+    pub(super) certificate_generation: u64,
     /// The agent's start, for `uptime_s`.
     pub started: std::time::Instant,
     /// The mode controller (#69): its report goes in each check-in, and
@@ -126,6 +133,12 @@ pub struct CheckInContext {
     pub repo: Option<RepoSync<Box<dyn FileAccess>>>,
     /// Full per-device file inventory uploader (#480), if enabled.
     pub inventory: Option<InventorySync>,
+    /// The service keeps scheduled inventory batches off its heartbeat loop.
+    pub(super) inventory_worker: Option<tokio::task::JoinSet<InventorySync>>,
+    /// Last background identity upload round; explicit requests bypass this timer.
+    pub(super) last_identity_sync: Option<tokio::time::Instant>,
+    /// Last inventory upload round.
+    pub(super) last_inventory_sync: Option<tokio::time::Instant>,
     /// Whether the connection is metered now (#62 caps): only server
     /// requests are uploaded then.
     pub metered: fn() -> bool,
@@ -173,7 +186,64 @@ impl std::fmt::Debug for CheckInContext {
 }
 
 impl CheckInContext {
-    fn report(&self, now: Timestamp) -> Option<CheckIn> {
+    pub(super) fn settings(&self) -> Option<CommsSettings> {
+        let current = self.cache.as_ref()?.current();
+        if matches!(
+            current.load(),
+            Load::Active { signed: true, .. } | Load::Previous(_)
+        ) {
+            current
+                .policy()
+                .policy()
+                .document()
+                .policy
+                .settings
+                .comms
+                .clone()
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn configure_uploads(&self) -> (Option<CommsSettings>, bool) {
+        let settings = self.settings();
+        #[cfg(windows)]
+        self.client
+            .set_pac(settings.as_ref().and_then(|s| s.pac_url.clone()));
+        self.client.configure_timers(
+            settings.as_ref().map_or(900, |s| s.grpc_retry_interval_s),
+            settings.as_ref().map_or(30, |s| s.event_upload_interval_s),
+        );
+        self.client
+            .configure_routes(settings.as_ref().map_or(&[], |s| s.endpoints.as_slice()));
+        let paused = settings.as_ref().is_some_and(|s| {
+            s.heartbeat_only || (s.on_metered != MeteredPolicy::Normal && (self.metered)())
+        });
+        self.client
+            .configure_uploads(settings.as_ref().map_or(0, |s| s.max_upload_kbps), paused);
+        (settings, paused)
+    }
+
+    fn report(&self, now: Timestamp, minimal: bool, paused: bool) -> Option<CheckIn> {
+        use palisade_core::platform::Environment as _;
+        use palisade_proto::events::IpAddress;
+        let ips = if minimal {
+            Vec::new()
+        } else {
+            let env = crate::platform::StdEnvironment::from_vars(std::iter::empty());
+            let mut ips: Vec<_> = env
+                .addresses()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|a| a.addr)
+                .collect();
+            ips.sort_unstable();
+            ips.dedup();
+            ips.into_iter()
+                .take(comms::MAX_ADDRESSES)
+                .map(IpAddress)
+                .collect()
+        };
         let cache = self.cache.as_ref().map(|c| c.status(now));
         let (policy_version, bundle_hash) = match cache.as_ref().map(|s| s.load) {
             Some(Load::Active { bundle, .. } | Load::Previous(bundle)) => {
@@ -185,6 +255,11 @@ impl CheckInContext {
         let health = detail
             .as_ref()
             .map_or(HealthSummary::Healthy, |d| d.summary());
+        let health = if self.clock_skew && health == HealthSummary::Healthy {
+            HealthSummary::Degraded
+        } else {
+            health
+        };
         let confirmed_unlock_revocations = BoundedVec::new(
             self.pending_revocation_acks
                 .iter()
@@ -195,31 +270,37 @@ impl CheckInContext {
         .unwrap_or_default();
         Some(CheckIn {
             agent_version: Text::new(env!("CARGO_PKG_VERSION")).ok()?,
-            os_build: None,
+            os_build: self.os_build.clone(),
             uptime_s: self.started.elapsed().as_secs(),
             policy_version,
             bundle_hash,
             signature_mode: self.cache.as_ref().and_then(|c| c.signature_mode()),
-            policy_status: cache.map(|s| comms::LocalPolicyStatus {
-                pending_version: s.pending_version,
-                last_rejection: s.last_rejection,
-                stale: s.staleness.is_some_and(|v| v.is_stale()),
-                sections: s.sections.map(|v| {
-                    use palisade_proto::events::Sha256Hex;
-                    comms::PolicySectionHashes {
-                        document: Sha256Hex::from_bytes(v.document),
-                        libraries: Sha256Hex::from_bytes(v.libraries),
-                        source_revisions: Sha256Hex::from_bytes(v.source_revisions),
-                        metadata_digest: Sha256Hex::from_bytes(v.metadata_digest),
-                    }
+            policy_status: cache
+                .filter(|_| !minimal)
+                .map(|s| comms::LocalPolicyStatus {
+                    pending_version: s.pending_version,
+                    last_rejection: s.last_rejection,
+                    stale: s.staleness.is_some_and(|v| v.is_stale()),
+                    sections: s.sections.map(|v| {
+                        use palisade_proto::events::Sha256Hex;
+                        comms::PolicySectionHashes {
+                            document: Sha256Hex::from_bytes(v.document),
+                            libraries: Sha256Hex::from_bytes(v.libraries),
+                            source_revisions: Sha256Hex::from_bytes(v.source_revisions),
+                            metadata_digest: Sha256Hex::from_bytes(v.metadata_digest),
+                        }
+                    }),
                 }),
-            }),
             trust_version: self.anchor.trust_version(),
             health,
-            ips: BoundedVec::default(),
+            ips: BoundedVec::new(ips).ok()?,
             mode: self.mode.as_ref().and_then(|m| m.report()),
-            identity_room: self.repo.as_ref().map(RepoSync::identity_room),
-            detail,
+            identity_room: if paused {
+                Some(0)
+            } else {
+                self.repo.as_ref().map(RepoSync::identity_room)
+            },
+            detail: detail.filter(|_| !minimal),
             confirmed_unlock_revocations,
             // Leave `arch` unset until check-in consumes `update_offer` and sends
             // `update_report`, so the server does not reserve rollout capacity for
@@ -231,11 +312,28 @@ impl CheckInContext {
 
     /// Runs one check-in round at trusted time `now`.
     pub async fn round(&mut self, now: Timestamp) -> Round {
+        if let Some(done) = self
+            .inventory_worker
+            .as_mut()
+            .and_then(tokio::task::JoinSet::try_join_next)
+        {
+            match done {
+                Ok(inventory) => self.inventory = Some(inventory),
+                Err(error) => tracing::error!(%error, "inventory worker stopped"),
+            }
+        }
+        let (settings, paused) = self.configure_uploads();
+        let minimal = settings.as_ref().is_some_and(|s| {
+            s.heartbeat_only || (s.on_metered == MeteredPolicy::HeartbeatOnly && paused)
+        });
         let sent_acks = self
             .pending_revocation_acks
             .len()
             .min(MAX_UNLOCK_REVOCATIONS);
-        let Some(body) = self.report(now).and_then(|r| serde_json::to_vec(&r).ok()) else {
+        let Some(body) = self
+            .report(now, minimal, paused)
+            .and_then(|r| serde_json::to_vec(&r).ok())
+        else {
             return Round::Retry {
                 reason: "the check-in report could not be built".to_owned(),
                 after: None,
@@ -275,6 +373,15 @@ impl CheckInContext {
                 after: None,
             };
         };
+        let skew = now.unix_micros().abs_diff(reply.server_time.unix_micros());
+        if skew > 300_000_000 && !self.clock_skew {
+            tracing::warn!(
+                event = "comms.clock_skew",
+                skew_seconds = skew / 1_000_000,
+                "agent and authenticated server clocks differ by over five minutes"
+            );
+        }
+        self.clock_skew = skew > 300_000_000;
         if sent_acks > 0 {
             self.pending_revocation_acks.drain(..sent_acks);
         }
@@ -318,11 +425,35 @@ impl CheckInContext {
         }
         let trust_updated = self.sync_trust(&reply, now).await;
         let policy_updated = self.sync_policy(&reply, now).await;
-        self.sync_repo(&reply).await;
-        self.sync_inventory(now).await;
+        let (settings, paused) = self.configure_uploads();
+        if !paused {
+            let identity_due = due(
+                self.last_identity_sync,
+                settings.as_ref().map(|s| s.identity_upload_interval_s),
+            );
+            self.sync_repo(&reply, identity_due).await;
+            if identity_due {
+                self.last_identity_sync = Some(tokio::time::Instant::now());
+            }
+            if self.inventory.is_some()
+                && due(
+                    self.last_inventory_sync,
+                    settings.as_ref().map(|s| s.inventory_upload_interval_s),
+                )
+            {
+                self.sync_inventory(now).await;
+                self.last_inventory_sync = Some(tokio::time::Instant::now());
+            }
+        } else if !reply.commands.is_empty() {
+            // A server can have delivered commands before this round applied a
+            // new signed policy. Keep them on its existing retry paths.
+            self.sync_repo(&reply, false).await;
+        }
         let _ = self.maybe_renew(reply.server_time).await;
         Round::Ok {
-            interval: Duration::from_secs(u64::from(reply.interval_s())),
+            interval: Duration::from_secs(u64::from(
+                settings.map_or_else(|| reply.interval_s(), |s| s.checkin_interval_s),
+            )),
             server_time: reply.server_time,
             trust_updated,
             policy_updated,
@@ -429,6 +560,7 @@ impl CheckInContext {
         let new_leaf_der = chain.first().cloned();
         shared_cert.update(chain, Arc::new(new_key));
         self.current_leaf_der = new_leaf_der;
+        self.certificate_generation = self.certificate_generation.saturating_add(1);
         if let Some(trust_set) = reply.trust_set
             && let Ok(set) = self.anchor.accept(trust_set.as_bytes(), now)
         {
@@ -442,7 +574,14 @@ impl CheckInContext {
         true
     }
 
-    async fn sync_repo(&mut self, reply: &CheckInResponse) {
+    async fn sync_repo(&mut self, reply: &CheckInResponse, scheduled: bool) {
+        // Read the policy after activation, before new commands and resume attempts.
+        // The previous bundle can predate a newly added privacy exclusion. Defer
+        // binary retrieval until the active signed policy is available again.
+        let signed = self.cache.as_ref().and_then(|cache| {
+            let active = cache.current();
+            matches!(active.load(), Load::Active { signed: true, .. }).then(|| active.policy())
+        });
         let Some(repo) = self.repo.as_mut() else {
             if !reply.commands.is_empty() {
                 tracing::warn!(
@@ -453,13 +592,17 @@ impl CheckInContext {
             return;
         };
         let transport = ClientTransport(self.client.clone());
+        repo.policy = super::repo::policy::FileUploadPolicy::from_signed(signed.as_deref());
         repo.handle(
             reply.commands.as_slice(),
             &transport,
             std::time::Instant::now(),
         )
         .await;
-        match repo.sync(&transport, (self.metered)()).await {
+        if !scheduled && reply.commands.is_empty() {
+            return;
+        }
+        match repo.sync(&transport, (self.metered)() || !scheduled).await {
             Ok(r) if r.uploaded > 0 => tracing::info!(
                 event = "repo.synced",
                 negotiated = r.negotiated,
@@ -475,22 +618,31 @@ impl CheckInContext {
     }
 
     async fn sync_inventory(&mut self, now: Timestamp) {
-        let Some(inventory) = self.inventory.as_mut() else {
+        let Some(mut inventory) = self.inventory.take() else {
             return;
         };
         let transport = ClientInventoryTransport(self.client.clone());
-        match inventory.sync(&transport, now, (self.metered)()).await {
-            Ok(r) if r.batches_sent > 0 => tracing::info!(
-                event = "inventory.synced",
-                batches = r.batches_sent,
-                entries = r.entries_sent,
-                complete = r.complete,
-                "device file inventory uploaded"
-            ),
-            Ok(_) => {}
-            Err(e) => {
-                tracing::warn!(error = %e, "device inventory upload failed; retrying next round")
+        let metered = (self.metered)();
+        let job = async move {
+            match inventory.sync(&transport, now, metered).await {
+                Ok(r) if r.batches_sent > 0 => tracing::info!(
+                    event = "inventory.synced",
+                    batches = r.batches_sent,
+                    entries = r.entries_sent,
+                    complete = r.complete,
+                    "device file inventory uploaded"
+                ),
+                Ok(_) => {}
+                Err(e) => {
+                    tracing::warn!(error = %e, "device inventory upload failed; retrying next round")
+                }
             }
+            inventory
+        };
+        if let Some(worker) = &mut self.inventory_worker {
+            worker.spawn(job);
+        } else {
+            self.inventory = Some(job.await);
         }
     }
 
@@ -635,6 +787,11 @@ fn refused(status: u16, body: &[u8], retry_after: Option<u32>) -> Round {
     }
 }
 
+fn due(last: Option<tokio::time::Instant>, seconds: Option<u32>) -> bool {
+    last.zip(seconds)
+        .is_none_or(|(last, seconds)| last.elapsed() >= Duration::from_secs(u64::from(seconds)))
+}
+
 /// The delay after `failures` consecutive failures: 1 s doubling, capped at
 /// four check-in intervals, then jittered to between half and all of it.
 #[must_use]
@@ -644,10 +801,13 @@ pub fn backoff(failures: u32, interval: Duration, jitter: f64) -> Duration {
     base.mul_f64(0.5 + 0.5 * jitter.clamp(0.0, 1.0))
 }
 
-/// The interval with ±20% jitter (#62 `jitter_pct`).
+/// Apply the configured symmetric jitter to one device interval.
 #[must_use]
-pub fn jittered(interval: Duration, jitter: f64) -> Duration {
-    interval.mul_f64(0.8 + 0.4 * jitter.clamp(0.0, 1.0))
+pub fn jittered(interval: Duration, jitter: f64, percent: u8) -> Duration {
+    let fraction = f64::from(percent.min(100)) / 100.0;
+    interval
+        .mul_f64(1.0 + fraction * (2.0 * jitter.clamp(0.0, 1.0) - 1.0))
+        .max(Duration::from_secs(1))
 }
 
 /// A uniform draw in `[0, 1)` from the OS secure random source, or 0.5 if
@@ -682,11 +842,31 @@ mod tests {
     }
 
     #[test]
+    fn one_thousand_devices_spread_across_the_whole_heartbeat_window() {
+        let mut bins = [0usize; 12];
+        let mut seed = 0x6db7_132d_u32;
+        for _ in 0..1000 {
+            // Independent deterministic draws so the distribution check is reproducible.
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            let u = f64::from(seed) / (f64::from(u32::MAX) + 1.0);
+            let delay = jittered(Duration::from_secs(60), u, 20);
+            let bin = usize::try_from((delay.as_secs() - 48) / 2).unwrap();
+            *bins.get_mut(bin).unwrap() += 1;
+        }
+        assert!(
+            bins.into_iter().all(|count| (45..120).contains(&count)),
+            "{bins:?}"
+        );
+    }
+
+    #[test]
     fn jitter_spreads_twenty_percent_either_way() {
         let i = Duration::from_secs(100);
-        assert_eq!(jittered(i, 0.0), Duration::from_secs(80));
-        assert_eq!(jittered(i, 1.0), Duration::from_secs(120));
-        assert_eq!(jittered(i, 0.5), Duration::from_secs(100));
+        assert_eq!(jittered(i, 0.0, 20), Duration::from_secs(80));
+        assert_eq!(jittered(i, 1.0, 20), Duration::from_secs(120));
+        assert_eq!(jittered(i, 0.5, 20), Duration::from_secs(100));
         let r = random_unit();
         assert!((0.0..1.0).contains(&r));
     }

@@ -9,7 +9,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::events::{BoundedVec, Text};
+use crate::events::{BoundedVec, Guid, Sha256Hex, Text, Timestamp};
 
 /// Most subsystem rows or degraded reasons in one report.
 pub const MAX_HEALTH_ITEMS: usize = 64;
@@ -85,10 +85,71 @@ pub struct SubsystemHealth {
     pub restarts: u32,
 }
 
+/// How the native OS policy membership was observed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NativePolicySource {
+    /// The OS policy tool listed policies currently active in the kernel.
+    ActivePolicyList,
+    /// Only the names of installed policy files were readable.
+    ActiveDirectory,
+    /// Neither source supplied a complete inventory.
+    Unavailable,
+}
+
+/// The last matching 3099 activation, distinct from current membership.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct NativeActivation {
+    /// When the OS reported this activation.
+    pub observed_at: Timestamp,
+    /// Option bits reported at activation, if available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub options: Option<u32>,
+    /// Policy hash reported at activation, if available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<Sha256Hex>,
+}
+
+/// One policy returned by the current native source.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct NativePolicy {
+    /// Policy GUID.
+    pub id: Guid,
+    /// OS-reported friendly name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<Text<96>>,
+    /// Last recorded activation evidence for the same GUID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_activation: Option<NativeActivation>,
+}
+
+/// A bounded point-in-time report, including explicitly reduced evidence.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct NativePolicyInventory {
+    /// Time of the source query.
+    pub checked_at: Timestamp,
+    /// Source of the current membership list.
+    pub source: NativePolicySource,
+    /// Up to 64 policies in GUID order.
+    pub policies: BoundedVec<NativePolicy, 64>,
+    /// Policies omitted by the wire bound.
+    #[serde(default)]
+    pub omitted: u32,
+    /// Why an observation has reduced coverage.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<Text<256>>,
+}
+
 /// The health report (#67 `AgentHealth`, the parts the agent has today).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HealthDetail {
+    /// Current native policy evidence on agents which collect it (#58).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_policies: Option<NativePolicyInventory>,
     /// The agent operating state.
     pub state: AgentStatus,
     /// Whether the device is protected.

@@ -20,7 +20,7 @@
 //! below both binaries (ADR 0003).
 //!
 //! The Windows subscription (`EvtSubscribe` with persisted bookmarks)
-//! comes with the agent local store (ADR 0007), which keeps the bookmarks.
+//! commits rendered records and channel bookmarks together before projection.
 
 #![forbid(unsafe_code)]
 
@@ -29,3 +29,57 @@ pub use palisade_proto::eventlog::{
 };
 pub mod ingest;
 pub mod inventory;
+
+#[cfg(any(windows, test))]
+pub(crate) mod journal;
+#[cfg(windows)]
+pub(crate) mod windows;
+
+/// Resolve the installed default capture channels. Duplicate matches are a
+/// configuration fault: selecting an arbitrary provider would misattribute it.
+#[cfg(any(windows, test))]
+fn capture_channels(names: &[String]) -> (Vec<&str>, Vec<String>) {
+    let mut found = Vec::new();
+    let mut issues = Vec::new();
+    for spec in CHANNEL_SUFFIXES.iter().filter(|s| {
+        s.source == Source::RuleCollection || s.source == Source::CodeIntegrity && !s.optional
+    }) {
+        let mut matches = names.iter().filter(|n| spec_for(n) == Some(spec));
+        match (matches.next(), matches.next()) {
+            (Some(name), None) => found.push(name.as_str()),
+            (Some(_), Some(_)) => issues.push(format!("ambiguous native channel {}", spec.suffix)),
+            (None, _) if !spec.optional => {
+                issues.push(format!("missing native channel {}", spec.suffix))
+            }
+            _ => {}
+        }
+    }
+    (found, issues)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn startup_accepts_installed_server_channels_and_reports_missing_required_ones() {
+        let names = vec![
+            "X-Windows-CodeIntegrity/Operational".into(),
+            "X-Windows-Rules/EXE and DLL".into(),
+            "System".into(),
+        ];
+        let (active, issues) = super::capture_channels(&names);
+        assert_eq!(active, [&names[0], &names[1]]);
+        assert!(issues.is_empty());
+        let (_, issues) = super::capture_channels(&names[1..]);
+        assert_eq!(issues.len(), 1);
+        assert!(issues[0].contains("CodeIntegrity/Operational"));
+        let config = crate::config::AgentConfig::from_toml("[eventlog]\nbackfill_days=0").unwrap();
+        assert_eq!(config.eventlog.backfill_days, 0);
+        assert_eq!(
+            crate::config::AgentConfig::default().eventlog.backfill_days,
+            7
+        );
+    }
+}
+
+#[cfg(any(windows, test))]
+pub(crate) mod reconcile;

@@ -26,19 +26,21 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
 
 use palisade_proto::events::{
-    Event, EventType, Labels, ModeChange, ModeChangeCause, Outcome, PolicyRef, Sid, Text,
-    Timestamp, User,
+    Event, EventType, Labels, ModeChange, ModeChangeCause, Outcome, PolicyRef, Text, Timestamp,
 };
 use palisade_proto::mapping::Envelope;
 use palisade_proto::policy_bundle::select::{Finding, Load};
 
 use super::aggregate::classify;
-use super::core::{Identity, new_event};
+use super::core::{EventOwner, Identity, new_event};
 use super::segment::Class;
+use super::upload::Uploader;
 use crate::eventlog::ingest::{EnvelopeSource, EventSink};
 use crate::mode::{ModeCause, ModeEvent, ModeEventSink};
 use crate::policy_cache::{Detail, PolicyEvent, PolicyEventSink, Tamper};
-use crate::telemetry::output::{TelemetryEvent, TelemetrySink, start_fields};
+use crate::telemetry::output::{TelemetryEvent, TelemetrySink, start_with_ancestry};
+use crate::telemetry::tree::ProcInfo;
+use palisade_core::platform::ProcessKey;
 
 /// The default size of the priority queue.
 pub const PRIORITY_CAPACITY: usize = 10_000;
@@ -54,8 +56,17 @@ struct Shared {
 }
 
 /// The producers' handle on the pipeline.
-#[derive(Clone, Debug)]
-pub struct Intake(Arc<Shared>);
+#[derive(Clone)]
+pub struct Intake {
+    shared: Arc<Shared>,
+    uploader: Option<Arc<dyn Uploader>>,
+}
+
+impl std::fmt::Debug for Intake {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Intake").finish_non_exhaustive()
+    }
+}
 
 /// The pipeline's end of the queues.
 #[derive(Debug)]
@@ -77,7 +88,10 @@ pub fn channel(priority: usize, bulk: usize) -> (Intake, Outlet) {
         unmapped: AtomicU64::new(0),
     });
     (
-        Intake(Arc::clone(&shared)),
+        Intake {
+            shared: Arc::clone(&shared),
+            uploader: None,
+        },
         Outlet {
             priority: prx,
             bulk: brx,
@@ -87,19 +101,30 @@ pub fn channel(priority: usize, bulk: usize) -> (Intake, Outlet) {
 }
 
 impl Intake {
+    pub(crate) fn with_uploader(mut self, uploader: Arc<dyn Uploader>) -> Self {
+        self.uploader = Some(uploader);
+        self
+    }
+
     /// Offers a canonical event. Returns `false`, and counts it, if its
     /// queue is full or the pipeline has stopped.
-    pub fn offer(&self, event: Event) -> bool {
+    pub fn offer(&self, mut event: Event) -> bool {
+        if EventOwner::of(&event) == EventOwner::UNENROLLED
+            && let Some(owner) = self.uploader.as_ref().and_then(|u| u.event_owner())
+        {
+            event.tenant_id = owner.tenant;
+            event.host.id = owner.device;
+        }
         let class = classify(&event);
         let queue = if class.is_priority() {
-            &self.0.priority
+            &self.shared.priority
         } else {
-            &self.0.bulk
+            &self.shared.bulk
         };
         match queue.try_send(event) {
             Ok(()) => true,
             Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) => {
-                if let Some(c) = self.0.refused.get(usize::from(class.code())) {
+                if let Some(c) = self.shared.refused.get(usize::from(class.code())) {
                     c.fetch_add(1, Ordering::Relaxed);
                 }
                 false
@@ -110,7 +135,7 @@ impl Intake {
     /// Process-monitor events with no canonical type yet.
     #[must_use]
     pub fn unmapped(&self) -> u64 {
-        self.0.unmapped.load(Ordering::Relaxed)
+        self.shared.unmapped.load(Ordering::Relaxed)
     }
 }
 
@@ -152,37 +177,31 @@ fn timestamp(micros: i64) -> Timestamp {
     Timestamp::from_unix_micros(micros).unwrap_or(Timestamp::MIN)
 }
 
+impl Intake {
+    pub(crate) fn process_created(process: &ProcInfo, ancestry: &[ProcessKey]) -> Option<Event> {
+        let mut e = new_event(
+            EventType::ProcessCreated,
+            Outcome::Info,
+            "create",
+            "A process was created.",
+            timestamp(process.key.created.0),
+        )?;
+        e.process = Some(start_with_ancestry(process, ancestry));
+        e.user = crate::telemetry::output::process_user(process, process.session.clone());
+        Some(e)
+    }
+}
+
 impl TelemetrySink for Intake {
     fn offer(&self, event: TelemetryEvent) -> bool {
         match event {
             TelemetryEvent::ProcessStart { process, ancestry } => {
-                let Some(mut e) = new_event(
-                    EventType::ProcessCreated,
-                    Outcome::Info,
-                    "create",
-                    "A process was created.",
-                    timestamp(process.key.created.0),
-                ) else {
-                    return false;
-                };
-                e.process = Some(start_fields(&process, ancestry.first().copied()));
-                e.user = process
-                    .token
-                    .user_sid
-                    .as_deref()
-                    .and_then(|s| s.parse::<Sid>().ok())
-                    .map(|sid| User {
-                        sid: Some(sid),
-                        session_id: process.session_id,
-                        elevated: process.token.elevated,
-                        ..User::default()
-                    });
-                Self::offer(self, e)
+                Self::process_created(&process, &ancestry).is_some_and(|e| Self::offer(self, e))
             }
             TelemetryEvent::ProcessStop { .. }
             | TelemetryEvent::ImageLoad(_)
             | TelemetryEvent::ParentSpoof { .. } => {
-                self.0.unmapped.fetch_add(1, Ordering::Relaxed);
+                self.shared.unmapped.fetch_add(1, Ordering::Relaxed);
                 true
             }
         }

@@ -2,18 +2,16 @@
 //!
 //! Each policy activation event (3099) names a policy (its ID, name, GUID
 //! and hash) and its option bits. The table keeps the latest activation of
-//! each policy, so health (#67) can report which OS-native policies are
-//! active and the server can check its deployed policies against it (#6).
-//! Periodic reads of the policy store (the OS policy tool's JSON list, or
-//! the active policy directory) will reconcile it; they come with the E06
-//! policy parser.
+//! each policy for event processing and native verification. The live
+//! journal persists per-owner activation evidence. The health probe joins
+//! it to policy GUIDs currently reported by the OS.
 
 #![forbid(unsafe_code)]
 
 use std::collections::BTreeMap;
 
 use palisade_core::codeintegrity::PolicyOptions;
-use palisade_proto::events::Timestamp;
+use palisade_proto::events::{Guid, Timestamp};
 use palisade_proto::mapping::Record;
 
 /// The policy activation event ID.
@@ -56,23 +54,29 @@ impl ActivePolicy {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum PolicyKey {
+    Guid(Guid),
+    Legacy(String),
+}
+
 /// The table.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PolicyInventory {
-    policies: BTreeMap<String, ActivePolicy>,
+    policies: BTreeMap<PolicyKey, ActivePolicy>,
     refused: u64,
 }
 
 fn field<'a>(r: &'a Record, names: &[&str]) -> Option<&'a str> {
     names
         .iter()
-        .find_map(|n| r.fields.get(*n))
+        .filter_map(|n| r.fields.get(*n))
         .map(|v| v.trim())
-        .filter(|v| !v.is_empty() && *v != "-")
+        .find(|v| !v.is_empty() && *v != "-")
 }
 
 /// Reads an options value: decimal, or hex with `0x`.
-fn options(text: &str) -> Option<PolicyOptions> {
+pub(super) fn options(text: &str) -> Option<PolicyOptions> {
     let n = match text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")) {
         Some(hex) => u32::from_str_radix(hex, 16).ok()?,
         None => text.parse().ok()?,
@@ -95,12 +99,22 @@ impl PolicyInventory {
             self.refused = self.refused.saturating_add(1);
             return false;
         };
-        if !self.policies.contains_key(&id) && self.policies.len() >= MAX_POLICIES {
+        // PolicyIdBuffer can be a version string shared by unrelated policies.
+        let key = guid
+            .as_deref()
+            .and_then(|raw| {
+                raw.trim_matches(['{', '}'])
+                    .to_ascii_lowercase()
+                    .parse::<Guid>()
+                    .ok()
+            })
+            .map_or_else(|| PolicyKey::Legacy(id.clone()), PolicyKey::Guid);
+        if !self.policies.contains_key(&key) && self.policies.len() >= MAX_POLICIES {
             self.refused = self.refused.saturating_add(1);
             return false;
         }
         let policy = ActivePolicy {
-            id: id.clone(),
+            id,
             name: field(record, &["PolicyNameBuffer", "PolicyName"]).map(str::to_owned),
             guid,
             hash: field(record, &["PolicyHash"]).map(str::to_owned),
@@ -110,12 +124,13 @@ impl PolicyInventory {
         // An older activation delivered late does not replace a newer one.
         if self
             .policies
-            .get(&id)
-            .is_some_and(|p| p.activated > policy.activated)
+            .get(&key)
+            .is_some_and(|p| p.activated > policy.activated || p == &policy)
         {
             return false;
         }
-        self.policies.insert(id, policy).is_none_or(|_| true)
+        self.policies.insert(key, policy);
+        true
     }
 
     /// The active policies, by ID.
@@ -170,9 +185,30 @@ mod tests {
         assert_eq!(p.is_audit(), Some(true));
         assert_eq!(p.name.as_deref(), Some("Base policy"));
         // A later activation replaces it; an older one does not.
-        let newer = rec(3099, 20, &[("PolicyIdBuffer", "Base"), ("Options", "4")]);
+        assert!(!inv.observe(&a), "a replay does not change the table");
+        let newer = rec(
+            3099,
+            20,
+            &[
+                ("PolicyIdBuffer", "Revised"),
+                ("PolicyGUID", "{A244370E-44C9-4C06-B551-F6016E563076}"),
+                ("Options", "4"),
+            ],
+        );
         assert!(inv.observe(&newer));
+        assert_eq!(inv.policies().count(), 1);
         assert_eq!(inv.policies().next().unwrap().is_audit(), Some(false));
+        let companion = rec(
+            3099,
+            20,
+            &[
+                ("PolicyIdBuffer", "Revised"),
+                ("PolicyGUID", "{A244370E-44C9-4C06-B551-F6016E563077}"),
+                ("Options", "65540"),
+            ],
+        );
+        assert!(inv.observe(&companion));
+        assert_eq!(inv.policies().count(), 2);
         assert!(!inv.observe(&a));
         // An unreadable options value is unknown, not zero.
         inv.observe(&rec(3099, 30, &[("PolicyGUID", "{g}"), ("Options", "zz")]));

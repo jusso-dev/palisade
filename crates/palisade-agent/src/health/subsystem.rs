@@ -24,6 +24,8 @@ pub const CHECK_INTERVAL: Duration = Duration::from_secs(60);
 
 /// The `health` subsystem.
 pub struct HealthSubsystem {
+    #[cfg(windows)]
+    native: Option<Arc<crate::eventlog::reconcile::windows::Probe>>,
     cache: Option<Arc<PolicyCache>>,
     clock: Arc<dyn Clock + Send + Sync>,
     dir: Option<PathBuf>,
@@ -77,12 +79,23 @@ impl HealthSubsystem {
         nudge: Arc<Notify>,
     ) -> Self {
         Self {
+            #[cfg(windows)]
+            native: None,
             cache,
             clock,
             dir,
             nudge,
             last: Mutex::new(None),
         }
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn with_native(
+        mut self,
+        probe: Option<Arc<crate::eventlog::reconcile::windows::Probe>>,
+    ) -> Self {
+        self.native = probe;
+        self
     }
 
     /// The last detail built, if any.
@@ -98,6 +111,11 @@ impl HealthSubsystem {
         let now = crate::policy_cache::clamp_now(self.clock.as_ref());
         let facts = self.cache.as_ref().map(|c| policy_facts(c, now));
         let next = detail(report, facts.as_ref());
+        #[cfg(windows)]
+        let next = HealthDetail {
+            native_policies: self.native.as_ref().and_then(|p| p.current()),
+            ..next
+        };
         let previous = self
             .last
             .lock()
@@ -158,6 +176,14 @@ impl Subsystem for HealthSubsystem {
                 tokio::select! {
                     _ = ctx.stopped() => return Ok(()),
                     _ = ticks.tick() => {
+                        #[cfg(windows)]
+                        if let Some(probe) = &self.native {
+                            let now = crate::policy_cache::clamp_now(self.clock.as_ref());
+                            tokio::select! {
+                                _ = ctx.stopped() => return Ok(()),
+                                () = probe.refresh(now) => {}
+                            }
+                        }
                         if let Some(report) = ctx.health_report() {
                             self.check(&report);
                         }

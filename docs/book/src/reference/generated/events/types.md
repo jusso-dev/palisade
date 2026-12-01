@@ -250,7 +250,7 @@ agent can be in. `EventMode::from_policy_mode` converts.
 
 A registered event type (`crates/palisade-proto/events/registry.yaml`).
 
-Values: `exec.decision`, `library.decision`, `driver.decision`, `script.decision`, `installer.decision`, `packaged_app.decision`, `com.decision`, `exec.origin_check`, `policy.applied`, `policy.failed`, `policy.activated`, `agent.started`, `agent.stopped`, `agent.health`, `agent.tamper`, `agent.throttled`, `agent.dropped`, `agent.clock_unsynced`, `process.created`, `script.block_logged`, `script.language_audit`, `containment.decision`, `device.attached`, `device.detached`, `storage.decision`, `network.app.decision`, `network.host.decision`, `web.decision`, `elevation.requested`, `elevation.decision`, `elevation.ended`, `approval.requested`, `approval.decided`, `exception.created`, `exception.changed`, `exception.removed`, `exception.expired`, `otp.session.started`, `otp.session.ended`, `admin.action`, `admin.login`, `admin.login_failed`, `identity.logon`, `identity.logon_failed`, `identity.local_group.changed`, `identity.group.changed`, `detection.log_cleared`, `detection.audit_policy_changed`, `integrity.fim.changed`, `compliance.probe.result`, `policy.signature.invalid`, `policy.rollback_rejected`, `policy.target_mismatch`, `policy.stale`, `policy.lkg_loaded`, `policy.emergency_loaded`, `policy.schema_unsupported`, `tamper.policy.rollback_suspected`, `learning.item`, `policy.mode_changed`.
+Values: `exec.decision`, `library.decision`, `driver.decision`, `script.decision`, `installer.decision`, `packaged_app.decision`, `com.decision`, `exec.origin_check`, `policy.applied`, `policy.failed`, `policy.activated`, `agent.started`, `agent.stopped`, `agent.health`, `agent.tamper`, `agent.throttled`, `agent.dropped`, `agent.clock_unsynced`, `process.created`, `script.block_logged`, `script.language_audit`, `containment.decision`, `device.attached`, `device.detached`, `storage.decision`, `network.app.decision`, `network.host.decision`, `web.decision`, `elevation.requested`, `elevation.decision`, `elevation.ended`, `approval.requested`, `approval.decided`, `exception.created`, `exception.changed`, `exception.removed`, `exception.expired`, `otp.session.started`, `otp.session.ended`, `admin.action`, `admin.login`, `admin.login_failed`, `identity.logon`, `identity.logon_failed`, `identity.local_group.changed`, `identity.group.changed`, `detection.log_cleared`, `detection.audit_policy_changed`, `integrity.fim.changed`, `compliance.probe.result`, `policy.signature.invalid`, `policy.rollback_rejected`, `policy.target_mismatch`, `policy.stale`, `policy.lkg_loaded`, `policy.emergency_loaded`, `policy.schema_unsupported`, `tamper.policy.rollback_suspected`, `learning.item`, `policy.mode_changed`, `policy.native_diagnostic`.
 
 ## FimChange
 
@@ -482,6 +482,16 @@ The result of a compliance probe.
 | `error` | The probe could not run. |
 | `not_applicable` | The requirement does not apply to this device. |
 
+## ProcessArch
+
+Architectures supported for observed process telemetry.
+
+| Value | Meaning |
+|---|---|
+| `x86` | 32-bit x86. |
+| `x64` | 64-bit x86. |
+| `arm64` | 64-bit Arm. |
+
 ## RegistryKey
 
 A registry key path: the full root key name, then components of 1 to 255 characters separated by `\`.
@@ -594,6 +604,16 @@ A kind of log that events can be translated from.
 The ID of a tenant.
 
 Type: [`Uuid7`](types.md#uuid7).
+
+## TerminalSessionKind
+
+Windows Terminal Services connection types the agent can identify.
+
+| Value | Meaning |
+|---|---|
+| `console` | Physical console. |
+| `remote_desktop` | Remote Desktop Protocol. |
+| `services` | Isolated service session zero. |
 
 ## Timestamp
 

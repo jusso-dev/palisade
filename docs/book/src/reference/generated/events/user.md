@@ -16,6 +16,7 @@ Appears at: `/user`.
 | `logon_id` | integer | no |  | at least 0; format `uint64` | 1.0.0 | The logon ID (locally unique identifier) of the logon session. |
 | `logon_type` | [`LogonType`](types.md#logontype) | no |  |  | 1.0.0 | How the session logged on. |
 | `name` | string | no |  | 1 to 256 characters | 1.0.0 | The account name. Dropped or pseudonymised by redaction (#228). |
+| `session` | [`TerminalSession`](terminal-session.md) | no |  |  | 1.7.0 | The terminal session observed for this event. |
 | `session_id` | integer | no |  | at least 0; format `uint32` | 1.0.0 | The logon session's terminal-services session ID. |
 | `sid` | [`Sid`](types.md#sid) | no |  |  | 1.0.0 | The security identifier. |
 | `upn` | string | no |  | 1 to 256 characters | 1.0.0 | The user principal name. |

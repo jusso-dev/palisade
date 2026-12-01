@@ -3,12 +3,9 @@
 //! highest sequence number the server handled
 //! (`palisade_proto::comms::ingest`).
 //!
-//! [`EventUploader`] is the transport half of the event pipeline's
-//! `Uploader` (#63, `pipeline::upload`, still in review when this landed).
-//! Its [`Delivered`] answer maps one to one onto the pipeline's `Ack`:
-//! `UpTo(seq)`, `Nothing`, and `Throttle { retry_after }`, so the pipeline
-//! wires it in with a `block_on` and a `match`. Until then the fake agent
-//! (`--simulate`) uses it directly.
+//! [`LiveEventUploader`] binds the event pipeline to the current authenticated
+//! client. Its delivery cursor advances over accepted records and terminal
+//! rejections. The simulator can send its own batches with [`EventUploader`].
 
 #![forbid(unsafe_code)]
 
@@ -18,6 +15,7 @@ use std::time::Duration;
 use palisade_proto::comms::ingest::{self, EventAck};
 
 use super::transport::{Client, TransportError};
+use crate::pipeline::core::EventOwner;
 use crate::pipeline::upload::{Ack, Batch, UploadError as PipelineUploadError, Uploader};
 
 /// The server's answer to one batch, in the pipeline's terms.
@@ -85,7 +83,14 @@ impl std::error::Error for UploadError {}
 /// using the attached tokio runtime handle.
 #[derive(Debug, Clone, Default)]
 pub struct LiveEventUploader {
-    inner: Arc<RwLock<Option<(EventUploader, tokio::runtime::Handle)>>>,
+    inner: Arc<RwLock<Option<Attachment>>>,
+}
+
+#[derive(Clone, Debug)]
+struct Attachment {
+    uploader: EventUploader,
+    handle: tokio::runtime::Handle,
+    owner_since: i64,
 }
 
 impl LiveEventUploader {
@@ -101,7 +106,19 @@ impl LiveEventUploader {
             .inner
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        *guard = Some((EventUploader::new(client), handle));
+        use palisade_core::platform::Clock;
+        let owner_since = guard
+            .as_ref()
+            .filter(|prior| prior.uploader.client.event_owner == client.event_owner)
+            .map_or_else(
+                || crate::platform::SystemClock.now_utc().0,
+                |prior| prior.owner_since,
+            );
+        *guard = Some(Attachment {
+            uploader: EventUploader::new(client),
+            handle,
+            owner_since,
+        });
     }
 
     /// Detaches the client (returning to offline mode, e.g. on device rejection).
@@ -124,24 +141,92 @@ impl LiveEventUploader {
 }
 
 impl Uploader for LiveEventUploader {
+    fn event_owner(&self) -> Option<EventOwner> {
+        self.inner
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .and_then(|target| target.uploader.client.event_owner)
+    }
+
+    fn event_owner_since(&self) -> Option<(EventOwner, i64)> {
+        let guard = self
+            .inner
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let target = guard.as_ref()?;
+        Some((target.uploader.client.event_owner?, target.owner_since))
+    }
+
+    fn normal_interval(&self) -> Duration {
+        self.inner
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .map_or(Duration::from_secs(30), |target| {
+                target.uploader.client.event_interval()
+            })
+    }
+
     fn upload(&self, batch: &Batch) -> Result<Ack, PipelineUploadError> {
+        self.send_until(batch, std::future::pending())
+    }
+
+    fn upload_cancellable(
+        &self,
+        batch: &Batch,
+        stop: &mut tokio::sync::watch::Receiver<bool>,
+    ) -> Result<Ack, PipelineUploadError> {
+        self.send_until(batch, async {
+            let _ = stop.wait_for(|requested| *requested).await;
+        })
+    }
+}
+
+impl LiveEventUploader {
+    fn send_until(
+        &self,
+        batch: &Batch,
+        stop: impl std::future::Future<Output = ()>,
+    ) -> Result<Ack, PipelineUploadError> {
         let target = self
             .inner
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
-        let Some((uploader, handle)) = target else {
+        let Some(Attachment {
+            uploader, handle, ..
+        }) = target
+        else {
             return Err(PipelineUploadError::Offline);
         };
-        let payloads: Vec<&[u8]> = batch.events.iter().map(|r| r.payload.as_slice()).collect();
-        match handle.block_on(uploader.send(&payloads)) {
-            Ok(Delivered::UpTo { seq, .. }) => Ok(Ack::UpTo(seq)),
-            Ok(Delivered::Nothing) => Ok(Ack::Nothing),
-            Ok(Delivered::Throttle { retry_after }) => Ok(Ack::Throttle { retry_after }),
-            Err(UploadError::Transport(e)) => Err(PipelineUploadError::Transport(e.to_string())),
-            Err(e) => Err(PipelineUploadError::Transport(e.to_string())),
-        }
+        handle.block_on(async {
+            tokio::select! {
+                biased;
+                // A cancelled request leaves its records available for replay.
+                () = stop => Err(PipelineUploadError::Offline),
+                reply = uploader.send_owned(batch) => reply,
+            }
+        })
     }
+}
+
+/// Read only the owner fields. Upload uses the original canonical bytes and chain.
+fn recorded_owner(bytes: &[u8]) -> Option<EventOwner> {
+    #[derive(serde::Deserialize)]
+    struct Envelope {
+        tenant_id: palisade_proto::events::TenantId,
+        host: Host,
+    }
+    #[derive(serde::Deserialize)]
+    struct Host {
+        id: palisade_proto::events::HostId,
+    }
+    let envelope: Envelope = serde_json::from_slice(bytes).ok()?;
+    Some(EventOwner {
+        tenant: envelope.tenant_id,
+        device: envelope.host.id,
+    })
 }
 
 /// Sends event batches over an mTLS [`Client`] to the check-in endpoint.
@@ -155,6 +240,91 @@ impl EventUploader {
     #[must_use]
     pub fn new(client: Client) -> Self {
         Self { client }
+    }
+
+    /// Handles one contiguous prefix at a time. Only records already naming
+    /// the attached identity can cross its connection. Retire a rejected
+    /// prefix locally so a different owner's later records cannot starve.
+    async fn send_owned(&self, batch: &Batch) -> Result<Ack, PipelineUploadError> {
+        let owner = self
+            .client
+            .event_owner
+            .ok_or(PipelineUploadError::Offline)?;
+        let mut payloads = Vec::new();
+        let mut unbound = 0_u64;
+        let mut foreign = 0_u64;
+        let mut invalid = 0_u64;
+        let mut through = None;
+        for record in &batch.events {
+            let recorded = recorded_owner(&record.payload);
+            if recorded == Some(owner) {
+                if through.is_some() {
+                    break;
+                }
+                payloads.push(record.payload.as_slice());
+            } else {
+                if !payloads.is_empty() {
+                    break;
+                }
+                match recorded {
+                    Some(EventOwner::UNENROLLED) => unbound += 1,
+                    Some(_) => foreign += 1,
+                    None => invalid += 1,
+                }
+                through = Some(record.seq);
+            }
+        }
+        if let Some(seq) = through {
+            tracing::warn!(
+                seq,
+                unbound,
+                foreign,
+                invalid,
+                "spooled records rejected before upload"
+            );
+            return Ok(Ack::WithRejections {
+                seq,
+                rejected: unbound + foreign + invalid,
+            });
+        }
+        if payloads.is_empty() {
+            return Ok(Ack::Nothing);
+        }
+        match self
+            .send(&payloads)
+            .await
+            .map_err(|e| PipelineUploadError::Transport(e.to_string()))?
+        {
+            Delivered::UpTo { seq, ack } => {
+                let sent = &batch.events[..payloads.len()];
+                let handled = sent.binary_search_by_key(&seq, |r| r.seq).map_err(|_| {
+                    PipelineUploadError::Transport(UploadError::BadReply.to_string())
+                })? + 1;
+                let accepted = u64::from(ack.stored) + u64::from(ack.duplicates);
+                let rejected = ack.rejected.len() as u64;
+                let mut rejected_seqs = std::collections::HashSet::new();
+                if accepted + rejected != handled as u64
+                    || ack.rejected.iter().any(|r| {
+                        !rejected_seqs.insert(r.seq)
+                            || sent[..handled]
+                                .binary_search_by_key(&r.seq, |e| e.seq)
+                                .is_err()
+                    })
+                {
+                    return Err(PipelineUploadError::Transport(
+                        UploadError::BadReply.to_string(),
+                    ));
+                }
+                if rejected == 0 {
+                    Ok(Ack::UpTo(seq))
+                } else {
+                    tracing::warn!(seq, rejected, "server rejected spooled records");
+                    Ok(Ack::WithRejections { seq, rejected })
+                }
+            }
+            Delivered::Nothing => Ok(Ack::Nothing),
+            Delivered::Throttle { retry_after } => Ok(Ack::Throttle { retry_after }),
+        }
     }
 
     /// Sends `events`, each already in canonical JSON, in ascending
@@ -338,6 +508,60 @@ mod tests {
             UploadError::Transport(TransportError::Timeout)
                 .to_string()
                 .contains("timed out")
+        );
+    }
+
+    #[tokio::test]
+    async fn native_history_binding_survives_same_device_refresh_and_resets_on_reassignment() {
+        use crate::comms::transport::Endpoint;
+        let endpoint = Endpoint::parse("https://test.invalid").unwrap();
+        let tls = Arc::new(
+            rustls::ClientConfig::builder_with_provider(Arc::new(
+                rustls::crypto::ring::default_provider(),
+            ))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(rustls::RootCertStore::empty())
+            .with_no_client_auth(),
+        );
+        let bridge = LiveEventUploader::new();
+        let attach = |n| {
+            let owner = EventOwner {
+                tenant: palisade_proto::events::TenantId(crate::pipeline::fixed_uuid(n)),
+                device: palisade_proto::events::HostId(crate::pipeline::fixed_uuid(n)),
+            };
+            bridge.attach(
+                Client::new(endpoint.clone(), Arc::clone(&tls), None).with_event_owner(owner),
+                tokio::runtime::Handle::current(),
+            );
+            owner
+        };
+        let a = attach(1);
+        // Distinguish continuity from reattachment without relying on the
+        // system clock advancing between two fast calls in this test.
+        bridge.inner.write().unwrap().as_mut().unwrap().owner_since = 42;
+        attach(1);
+        assert_eq!(bridge.event_owner_since(), Some((a, 42)));
+        let b = attach(2);
+        assert!(
+            bridge
+                .event_owner_since()
+                .is_some_and(|(o, t)| o == b && t > 42)
+        );
+        attach(1);
+        assert!(
+            bridge
+                .event_owner_since()
+                .is_some_and(|(o, t)| o == a && t > 42)
+        );
+        bridge.inner.write().unwrap().as_mut().unwrap().owner_since = 42;
+        bridge.detach();
+        assert_eq!(bridge.event_owner_since(), None);
+        attach(1);
+        assert!(
+            bridge
+                .event_owner_since()
+                .is_some_and(|(o, t)| o == a && t > 42)
         );
     }
 

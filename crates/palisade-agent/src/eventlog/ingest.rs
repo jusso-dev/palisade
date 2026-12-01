@@ -2,10 +2,9 @@
 //!
 //! Each rendered record goes through these steps:
 //!
-//! 1. [`decode`]: XML to a mapping `Record`. A
-//!    record that does not decode is counted.
-//! 2. The [`RateLimiter`]: at most 2,000 records a second by default. Over
-//!    the rate, records are dropped and counted, never silently.
+//! 1. The [`RateLimiter`] admits 2,000 records a second by default, before
+//!    parsing untrusted XML. It counts all refused records.
+//! 2. [`decode`] turns admitted XML into a mapping `Record` and counts errors.
 //! 3. The [`Correlator`] for its source: decisions wait for their
 //!    per-signature records.
 //! 4. The policy [`PolicyInventory`] sees every activation.
@@ -68,6 +67,8 @@ pub struct IngestStats {
     pub unmapped: u64,
     /// Records whose mapping failed.
     pub map_failed: u64,
+    /// Malformed source fields omitted by otherwise successful mappings.
+    pub dropped_fields: u64,
     /// Events the sink refused.
     pub sink_refused: u64,
     /// Events emitted.
@@ -228,6 +229,15 @@ impl Ingest {
     pub fn push(&mut self, source: Source, xml: &[u8], ctx: &mut Context<'_>) {
         let groups = self.expire(ctx.now);
         self.emit_all(groups, ctx);
+        if !self.limiter.allow(ctx.now) {
+            return;
+        }
+        self.admitted(source, xml, ctx);
+    }
+
+    /// Durable native capture already admitted these records through the shared
+    /// token bucket. Replaying a committed observation never consumes its quota twice.
+    pub(super) fn admitted(&mut self, source: Source, xml: &[u8], ctx: &mut Context<'_>) {
         let decoded = match decode(xml) {
             Ok(d) => d,
             Err(e) => {
@@ -236,10 +246,9 @@ impl Ingest {
                 return;
             }
         };
-        if !self.limiter.allow(ctx.now) {
-            return;
+        if source == Source::CodeIntegrity {
+            self.inventory.observe(&decoded.record);
         }
-        self.inventory.observe(&decoded.record);
         let kind = source_kind(source);
         let items: Vec<PendingEmit> = match source {
             Source::CodeIntegrity => self
@@ -425,6 +434,10 @@ impl Ingest {
                 return;
             }
         };
+        self.stats.dropped_fields = self
+            .stats
+            .dropped_fields
+            .saturating_add(u64::try_from(mapped.dropped.len()).unwrap_or(u64::MAX));
         let mut event = mapped.event;
         if let Some(sha) = &item.script_sha256
             && let Some(script) = event.script.as_mut()
@@ -755,7 +768,10 @@ mod tests {
                 ("Status", "0x0"),
             ],
         );
-        let sink = run(&mut ingest, None, &[(Source::CodeIntegrity, x, 0)]);
+        let other = run(&mut ingest, None, &[(Source::RuleCollection, x.clone(), 0)]);
+        assert!(other.0.is_empty());
+        assert_eq!(ingest.inventory().policies().count(), 0);
+        let sink = run(&mut ingest, None, &[(Source::CodeIntegrity, x, 1)]);
         assert_eq!(sink.0.len(), 1);
         assert_eq!(sink.0[0].event_type, EventType::PolicyActivated);
         let p = ingest.inventory().policies().next().unwrap();
@@ -764,7 +780,7 @@ mod tests {
 
     #[test]
     fn every_failure_is_counted() {
-        let mut ingest = Ingest::with(MappingSet::builtin().unwrap(), 2, DEFAULT_WAIT);
+        let mut ingest = Ingest::with(MappingSet::builtin().unwrap(), 3, DEFAULT_WAIT);
         let unmapped = ci_xml(3999, ACT, &[]);
         let ps = format!(
             "<Event xmlns=\"{}\"><System><EventID>16387</EventID>\
@@ -779,14 +795,15 @@ mod tests {
                 (Source::CodeIntegrity, unmapped, 0),
                 (Source::PowerShell, ps.clone(), 0),
                 (Source::PowerShell, ps, 0),
+                (Source::CodeIntegrity, "<bad".into(), 0),
             ],
         );
         let s = ingest.stats();
         assert_eq!(s.undecoded, 1);
         assert_eq!(s.unmapped, 1);
-        // The rate (2 a second) admits the unmapped record and one script
-        // audit; the second script audit is over it.
-        assert_eq!(s.rate_limited, 1);
+        // The first malformed record is decoded. Over the cap, malformed XML
+        // costs one token attempt and no parsing work, just like valid input.
+        assert_eq!(s.rate_limited, 2);
         assert_eq!(s.emitted + s.map_failed, 1);
         assert_eq!(sink.0.len(), usize::try_from(s.emitted).unwrap());
         assert_eq!(ingest.correlator_stats()[0], Default::default());
@@ -814,10 +831,55 @@ mod tests {
         let mut ingest = Ingest::new().unwrap();
         // A 3077 kernel-mode block with no file name has nothing to fill
         // its required `file` field set from.
-        let x = ci_xml(3077, ACT, &[("SI Signing Scenario", "0")]);
+        let x = ci_xml(
+            3077,
+            ACT,
+            &[("SI Signing Scenario", "0"), ("TotalSignatureCount", "0")],
+        );
         let sink = run(&mut ingest, None, &[(Source::CodeIntegrity, x, 0)]);
         assert!(sink.0.is_empty());
         assert_eq!(ingest.stats().map_failed, 1);
+    }
+
+    #[test]
+    fn malformed_optional_fields_are_counted_without_losing_the_audit_decision() {
+        let mut ingest = Ingest::new().unwrap();
+        let xml = audit_3076("0").replace(&"1".repeat(64), "invalid-hash");
+        let sink = run(&mut ingest, None, &[(Source::CodeIntegrity, xml, 0)]);
+        assert_eq!(sink.0.len(), 1);
+        assert!(sink.0[0].file.as_ref().unwrap().hashes.sha256.is_none());
+        assert_eq!(ingest.stats().dropped_fields, 1);
+        assert_eq!(ingest.stats().map_failed, 0);
+    }
+
+    #[test]
+    fn rendered_rule_collection_user_data_retains_its_collection_and_target() {
+        // The RuleAndFileData layout from the shared XML decoder fixture.
+        let xml = format!(
+            r#"<Event xmlns="{EVENT_NS}"><System><EventID>8004</EventID>
+            <TimeCreated SystemTime="2026-11-24T03:15:22Z"/></System>
+            <UserData><RuleAndFileData xmlns="urn:x"><PolicyName>DLL</PolicyName>
+            <RuleName>Example library</RuleName><FilePath>%OSDRIVE%\t\a.dll</FilePath>
+            <FullFilePath>C:\t\a.dll</FullFilePath></RuleAndFileData></UserData></Event>"#
+        );
+        let mut ingest = Ingest::new().unwrap();
+        let sink = run(&mut ingest, None, &[(Source::RuleCollection, xml, 0)]);
+        let [event] = sink.0.as_slice() else {
+            panic!("expected the library decision")
+        };
+        assert_eq!(event.event_type, EventType::LibraryDecision);
+        let native = event.native.as_ref().unwrap();
+        assert_eq!(
+            native.rule_name.as_ref().unwrap().as_str(),
+            "Example library"
+        );
+        assert_eq!(native.policy_name.as_ref().unwrap().as_str(), "DLL");
+        let file = event.file.as_ref().unwrap();
+        assert_eq!(
+            file.path_normalised.as_ref().unwrap().as_str(),
+            r"%OSDRIVE%\t\a.dll"
+        );
+        assert_eq!(file.path.as_ref().unwrap().as_str(), r"C:\t\a.dll");
     }
 
     #[test]

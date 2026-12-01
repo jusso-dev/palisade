@@ -12,14 +12,16 @@ Appears at: `/policy/settings`.
 | Field | Type | Required | Default | Constraints | Since | Description |
 |---|---|---|---|---|---|---|
 | `admin_sids` | array of string | no |  | at most 64 items | 1.0.0 | Additional Windows SIDs treated as administrators by path-ACL checks on top of the built-in OS administrator set (SYSTEM, Administrators, TrustedInstaller, etc.) (#328). Additive only: the built-in set always applies. At most 64 SIDs; malformed SIDs fail validation. |
-| `advanced` | map of [`AdvancedValue`](types.md#advancedvalue) | no |  | at most 256 entries; keys: matches `^[a-z][a-z0-9_.-]{0,127}$` | 1.0.0 | Engineering settings, checked against a registry of known keys. The registry is empty in this version, so any key is rejected unless `allow_unknown_advanced` is set. Keys are added only with the feature that reads them (#330), and never relax a decision. |
+| `advanced` | map of [`AdvancedValue`](types.md#advancedvalue) | no |  | at most 256 entries; keys: matches `^[a-z][a-z0-9_.-]{0,127}$` | 1.0.0 | Engineering settings, including bounded subsystem diagnostics. Unknown keys require `allow_unknown_advanced`. These settings never relax a decision. |
 | `allow_unknown_advanced` | boolean | no | `false` |  | 1.0.0 | Accept keys in `advanced` that the registry does not know. |
 | `capture_command_line` | boolean | no | `false` |  | 1.0.0 | Whether the agent records process command lines. Off by default for privacy (#18). |
 | `case_sensitivity_defaults` | map of boolean | no |  | keys: one of `path`, `signer`, `meta`, `msi`, `user`, `device`, `session`, `net`, `process`, `env`, `reg` | 1.0.0 | Default case sensitivity per field family (#328). A rule criterion's own `case_sensitive` overrides its family default. A path in a case-sensitive directory always forces exact matching regardless of either setting. |
+| `comms` | [`CommsSettings`](comms-settings.md) | no |  |  | 1.0.0 | Optional transport settings delivered in the signed policy. |
 | `condition_budget_ms` | integer | no |  | 1 to 10000; format `uint16` | 1.0.0 | The most time, in milliseconds, the agent spends collecting the warm and cold facts of one rule (#33, #329): 1 to 10000, default 50. A fact not collected in time is unknown, with the trace note `condition_timeout`. Separate from the per-decision watchdog (#42). |
 | `decision_cache_ttl_secs` | integer | no | `300` | 0 to 86400; format `uint32` | 1.0.0 | How long a decision may be cached, in seconds. `0` disables the cache. |
 | `dll_control` | [`ControlLevel`](types.md#controllevel) | no | `"enforce"` |  | 1.0.0 | Control level for libraries. |
 | `driver_control` | [`ControlLevel`](types.md#controllevel) | no | `"enforce"` |  | 1.0.0 | Control level for drivers. |
+| `file_upload` | [`FileUploadSettings`](file-upload-settings.md) | no |  |  | 1.0.0 | Optional restrictions applied before a requested file may leave the device. |
 | `group_cache_max_age_secs` | integer | no | `86400` | 3600 to 86400; format `uint32` | 1.0.0 | How old cached group memberships that are not in the token (cloud-directory groups) may be before scopes treat them as unknown, in seconds (#38). From 3600 to 86400. |
 | `group_resolution_offline` | [`GroupResolutionOffline`](types.md#groupresolutionoffline) | no |  |  | 1.0.0 | Handling for directory membership while disconnected. OS token groups remain available. The default uses the ordinary signed freshness limit. |
 | `max_ancestor_depth` | integer | no | `8` | 1 to 16; format `uint8` | 1.0.0 | How many ancestors process criteria may inspect (#31). |

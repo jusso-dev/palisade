@@ -33,6 +33,10 @@ pub struct Head {
     pub content_length: Option<u64>,
     /// `Retry-After` in seconds, if present in that form.
     pub retry_after: Option<u32>,
+    /// The authenticated server explicitly accepts zstd request bodies.
+    pub accepts_zstd: bool,
+    /// The server offers the authenticated gRPC nudge stream.
+    pub push: bool,
     /// Whether a `Transfer-Encoding` header is present.
     pub transfer_encoding: bool,
 }
@@ -90,6 +94,8 @@ pub fn parse_head(input: &[u8]) -> Result<Head, HeadError> {
         head_len: end + 4,
         content_length: None,
         retry_after: None,
+        accepts_zstd: false,
+        push: false,
         transfer_encoding: false,
     };
     for (count, line) in lines.enumerate() {
@@ -114,6 +120,14 @@ pub fn parse_head(input: &[u8]) -> Result<Head, HeadError> {
                 return Err(HeadError::Malformed);
             }
             out.content_length = Some(decimal(value).ok_or(HeadError::Malformed)?);
+        } else if name.eq_ignore_ascii_case(b"accept-encoding") {
+            // Explicit tokens only. An encoding with a quality parameter is
+            // omitted conservatively, including "zstd;q=0".
+            out.accepts_zstd |= value
+                .split(|&b| b == b',')
+                .any(|v| trim(v).eq_ignore_ascii_case(b"zstd"));
+        } else if name.eq_ignore_ascii_case(b"palisade-push") {
+            out.push |= value.eq_ignore_ascii_case(b"grpc");
         } else if name.eq_ignore_ascii_case(b"retry-after") {
             out.retry_after = decimal(value).and_then(|v| u32::try_from(v).ok());
         } else if name.eq_ignore_ascii_case(b"transfer-encoding") {

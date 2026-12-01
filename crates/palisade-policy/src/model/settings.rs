@@ -141,11 +141,220 @@ impl GroupResolutionOffline {
     }
 }
 
+/// Upload behavior on a metered network.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum MeteredPolicy {
+    /// Keep the normal communications schedule and repository request protections.
+    #[default]
+    Normal,
+    /// Continue heartbeats, deferring uploads until the link is unmetered.
+    HeartbeatOnly,
+    /// Defer background uploads on the metered network.
+    Defer,
+}
+
+/// How to choose among endpoints with the same priority.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum EndpointMode {
+    /// Try this priority in policy order.
+    #[default]
+    Failover,
+    /// Share traffic among healthy endpoints at this priority.
+    Loadbalance,
+}
+
+/// A direct HTTPS endpoint, or an HTTP CONNECT relay to the enrolled server.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CommsEndpoint {
+    /// HTTPS server URL, or an HTTP relay URL with an explicit port.
+    #[schemars(length(min = 1, max = 255))]
+    pub url: String,
+    /// Lower numbers are preferred.
+    #[serde(default)]
+    pub priority: u8,
+    /// How endpoints at this priority are selected.
+    #[serde(default)]
+    pub mode: EndpointMode,
+}
+
+impl CommsEndpoint {
+    /// Validate the authority without permitting paths, credentials or queries.
+    #[must_use]
+    pub fn valid(&self) -> bool {
+        if self.url.len() > 255 {
+            return false;
+        }
+        let (authority, relay) = match self.url.split_once("://") {
+            Some(("https", address)) => (address, false),
+            Some(("http", address)) => (address, true),
+            _ => return false,
+        };
+        let authority = authority.strip_suffix('/').unwrap_or(authority);
+        let (host, port) = if let Some(v6) = authority.strip_prefix('[') {
+            let Some((host, after)) = v6.split_once(']') else {
+                return false;
+            };
+            if host.parse::<std::net::Ipv6Addr>().is_err() {
+                return false;
+            }
+            (
+                host,
+                after
+                    .strip_prefix(':')
+                    .or_else(|| after.is_empty().then_some("")),
+            )
+        } else {
+            let (host, port) = authority.split_once(':').unwrap_or((authority, ""));
+            if host.is_empty()
+                || host.split('.').any(|label| {
+                    label.is_empty()
+                        || label.len() > 63
+                        || label.starts_with('-')
+                        || label.ends_with('-')
+                        || !label
+                            .bytes()
+                            .all(|c| c.is_ascii_alphanumeric() || c == b'-')
+                })
+            {
+                return false;
+            }
+            (host, Some(port))
+        };
+        !host.is_empty()
+            && port.is_some_and(|port| {
+                if port.is_empty() {
+                    !relay && !authority.ends_with(':')
+                } else {
+                    port.parse::<u16>().is_ok_and(|n| n > 0)
+                }
+            })
+    }
+}
+
+/// Signed per-group communications settings (#62). Absent settings keep
+/// using the check-in interval advertised by the server.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct CommsSettings {
+    /// At most five direct or CONNECT routes. An empty list uses the enrolled endpoint.
+    #[schemars(length(max = 5))]
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub endpoints: Vec<CommsEndpoint>,
+    /// Optional HTTPS PAC script resolved by the Windows machine proxy service for each destination.
+    #[schemars(length(max = 2048))]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pac_url: Option<String>,
+    /// Maintain a certificate-authenticated nudge stream when supported by the server.
+    pub push_enabled: bool,
+    /// Seconds between probes of the method that triggered HTTPS fallback.
+    #[schemars(range(min = 300, max = 86400))]
+    pub grpc_retry_interval_s: u32,
+    /// Seconds between check-ins.
+    #[schemars(range(min = 10, max = 86400))]
+    pub checkin_interval_s: u32,
+    /// Percentage of the interval added or subtracted independently on each device.
+    #[schemars(range(min = 0, max = 100))]
+    pub jitter_pct: u8,
+    /// Pause bulk uploads while continuing heartbeats and policy retrieval.
+    pub heartbeat_only: bool,
+    /// Per-device upload bandwidth in decimal kilobits per second, zero for unlimited.
+    pub max_upload_kbps: u32,
+    /// What to do when the platform reports a metered connection.
+    pub on_metered: MeteredPolicy,
+    /// Seconds between normal event batches. Priority events are offered at least every five seconds.
+    #[schemars(range(min = 1, max = 86400))]
+    pub event_upload_interval_s: u32,
+    /// Seconds between scheduled inventory reconciliations.
+    #[schemars(range(min = 1, max = 86400))]
+    pub inventory_upload_interval_s: u32,
+    /// Seconds between background identity negotiation rounds.
+    #[schemars(range(min = 1, max = 86400))]
+    pub identity_upload_interval_s: u32,
+}
+
+impl Default for CommsSettings {
+    fn default() -> Self {
+        Self {
+            endpoints: Vec::new(),
+            push_enabled: true,
+            pac_url: None,
+            grpc_retry_interval_s: 900,
+            checkin_interval_s: 60,
+            jitter_pct: 20,
+            heartbeat_only: false,
+            max_upload_kbps: 0,
+            on_metered: MeteredPolicy::Normal,
+            event_upload_interval_s: 30,
+            inventory_upload_interval_s: 300,
+            identity_upload_interval_s: 300,
+        }
+    }
+}
+
+/// Restrictions on binary retrieval. Only executable content is eligible.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct FileUploadSettings {
+    /// Permit retrieval of executable content. Off refuses every binary request.
+    pub allowed: bool,
+    /// Additional excluded paths. A drive may be `?:` and each folder may end in `*`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[schemars(length(max = super::perf::limits::MAX_EXCLUSIONS))]
+    pub exclude_paths: Vec<String>,
+    /// Deliver a notice to all active Windows sessions before sending any bytes.
+    pub require_user_notice: bool,
+}
+
+impl Default for FileUploadSettings {
+    fn default() -> Self {
+        Self {
+            allowed: true,
+            exclude_paths: Vec::new(),
+            require_user_notice: false,
+        }
+    }
+}
+
+impl FileUploadSettings {
+    /// An absolute local path prefix in the retrieval exclusion syntax.
+    pub(crate) fn valid_pattern(pattern: &str) -> bool {
+        if pattern.chars().count() > super::perf::limits::MAX_PATTERN_CHARS {
+            return false;
+        }
+        let mut parts = pattern.split(['/', '\\']);
+        let Some(drive) = parts.next() else {
+            return false;
+        };
+        if drive.len() != 2
+            || !drive.ends_with(':')
+            || !drive.starts_with(|c: char| c == '?' || c.is_ascii_alphabetic())
+            || !pattern.get(2..).is_some_and(|p| p.starts_with(['/', '\\']))
+        {
+            return false;
+        }
+        parts.all(|part| {
+            let prefix = part.strip_suffix('*').unwrap_or(part);
+            !part.ends_with(['.', ' '])
+                && !prefix.contains(['*', '?', ':', '<', '>', '"', '|'])
+                && !prefix.chars().any(char::is_control)
+        })
+    }
+}
+
 /// Settings that apply to the whole policy. Every field is optional in a
 /// document and has the default shown in the schema.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct PolicySettings {
+    /// Optional transport settings delivered in the signed policy.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub comms: Option<CommsSettings>,
+    /// Optional restrictions applied before a requested file may leave the device.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub file_upload: Option<FileUploadSettings>,
     /// Control level for scripts of a kind not listed in `script_control_by_kind`.
     pub script_control: ControlLevel,
     /// Control level per script kind, overriding `script_control`.
@@ -223,10 +432,8 @@ pub struct PolicySettings {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     #[schemars(length(max = ADMIN_SIDS_MAX))]
     pub admin_sids: Vec<String>,
-    /// Engineering settings, checked against a registry of known keys. The
-    /// registry is empty in this version, so any key is rejected unless
-    /// `allow_unknown_advanced` is set. Keys are added only with the feature
-    /// that reads them (#330), and never relax a decision.
+    /// Engineering settings, including bounded subsystem diagnostics. Unknown
+    /// keys require `allow_unknown_advanced`. These settings never relax a decision.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     #[serde(deserialize_with = "unique_keys")]
     #[schemars(transform = advanced_keys)]
@@ -324,6 +531,8 @@ fn advanced_keys(schema: &mut schemars::Schema) {
 impl Default for PolicySettings {
     fn default() -> Self {
         Self {
+            comms: None,
+            file_upload: None,
             script_control: ControlLevel::Enforce,
             script_control_by_kind: BTreeMap::new(),
             dll_control: ControlLevel::Enforce,
@@ -407,4 +616,143 @@ const fn is_max_values_per_criterion_default(v: &u8) -> bool {
 #[allow(clippy::trivially_copy_pass_by_ref)]
 const fn is_condition_budget_default(v: &u16) -> bool {
     *v == CONDITION_BUDGET_DEFAULT
+}
+
+#[cfg(test)]
+mod comms_tests {
+    use super::*;
+    use crate::test_util::PolicyBuilder;
+
+    fn endpoint(url: &str, priority: u8, mode: EndpointMode) -> CommsEndpoint {
+        CommsEndpoint {
+            url: url.into(),
+            priority,
+            mode,
+        }
+    }
+
+    #[test]
+    fn transport_endpoints_only_accept_bounded_host_authorities_and_nonzero_ports() {
+        for url in [
+            "https://corp",
+            "https://ca.example:443/",
+            "http://relay:3128",
+            "https://[::1]",
+            "http://[::1]:8080",
+        ] {
+            assert!(endpoint(url, 0, EndpointMode::Failover).valid(), "{url}");
+        }
+        for url in [
+            "ftp://corp",
+            "http://relay",
+            "https://",
+            "https://name:",
+            "https://-bad.corp",
+            "https://a..b",
+            "https://x@y",
+            "https://a/b",
+            "http://relay:0",
+            "http://relay:65536",
+            "https://[::",
+            "https://[zz]",
+            "https://[::1]suffix",
+        ] {
+            assert!(!endpoint(url, 0, EndpointMode::Failover).valid(), "{url}");
+        }
+        let oversized = format!("https://{}", "a".repeat(256));
+        assert!(!endpoint(&oversized, 0, EndpointMode::Failover).valid());
+    }
+
+    #[test]
+    fn retrieval_exclusions_reject_paths_that_cannot_match() {
+        let mut doc = PolicyBuilder::new().build();
+        for (pattern, valid) in [
+            (r"?:\Users\*\OneDrive - *", true),
+            (r"D:\", true),
+            ("C:/Data/Private", true),
+            ("relative", false),
+            (r"C:\a\..\b", false),
+            (r"C:\ab*c", false),
+            (r"C:folder", false),
+            (r"\\share\folder", false),
+            (r"C:\File:stream", false),
+            (r"C:\Folder. ", false),
+        ] {
+            doc.policy.settings.file_upload = Some(FileUploadSettings {
+                exclude_paths: vec![pattern.into()],
+                ..Default::default()
+            });
+            assert_eq!(doc.clone().validate().is_ok(), valid, "{pattern}");
+        }
+    }
+
+    #[test]
+    fn signed_transport_settings_validate_pac_timers_and_endpoint_priorities() {
+        let settings = CommsSettings {
+            endpoints: vec![
+                endpoint("https://server", 0, EndpointMode::Failover),
+                endpoint("http://relay:8080", 1, EndpointMode::Loadbalance),
+            ],
+            pac_url: Some("https://config.corp/windows/proxy.pac".into()),
+            ..Default::default()
+        };
+        let mut doc = PolicyBuilder::new().build();
+        doc.policy.settings.comms = Some(settings.clone());
+        assert!(doc.clone().validate().is_ok());
+        for url in [
+            "http://corp/pac",
+            "https://corp/",
+            "https:///pac",
+            "https://admin@corp/pac",
+            "https://host/space here",
+            "https://host/pac#fragment",
+        ] {
+            doc.policy.settings.comms = Some(CommsSettings {
+                pac_url: Some(url.into()),
+                ..settings.clone()
+            });
+            assert!(
+                doc.clone()
+                    .validate()
+                    .unwrap_err()
+                    .iter()
+                    .any(|e| e.path == "/policy/settings/comms/pac_url"),
+                "{url}"
+            );
+        }
+        let mut endpoints = settings.endpoints.clone();
+        endpoints.push(endpoint("https://server", 1, EndpointMode::Loadbalance));
+        endpoints.push(endpoint("https://server-2", 1, EndpointMode::Failover));
+        endpoints.push(endpoint("https://server-3", 2, EndpointMode::Loadbalance));
+        endpoints.push(endpoint("https://server-4", 2, EndpointMode::Loadbalance));
+        doc.policy.settings.comms = Some(CommsSettings {
+            endpoints,
+            grpc_retry_interval_s: 299,
+            checkin_interval_s: 9,
+            event_upload_interval_s: 0,
+            inventory_upload_interval_s: 86_401,
+            identity_upload_interval_s: 0,
+            jitter_pct: 101,
+            ..settings
+        });
+        let errors = doc.validate().unwrap_err();
+        for field in [
+            "endpoints",
+            "endpoints/2",
+            "endpoints/3",
+            "grpc_retry_interval_s",
+            "checkin_interval_s",
+            "event_upload_interval_s",
+            "inventory_upload_interval_s",
+            "identity_upload_interval_s",
+            "jitter_pct",
+        ] {
+            assert!(
+                errors
+                    .iter()
+                    .any(|e| e.path == format!("/policy/settings/comms/{field}")),
+                "{field}"
+            );
+        }
+    }
 }

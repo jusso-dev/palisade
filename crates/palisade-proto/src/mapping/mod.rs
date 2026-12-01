@@ -382,8 +382,8 @@ struct When {
 impl When {
     /// Whether the condition holds. An absent value never matches.
     /// Values are lowercased when the file is loaded.
-    fn holds(&self, record: &Record, absent: &[String]) -> bool {
-        let Some(value) = present_value(record, &self.field, absent) else {
+    fn holds(&self, source: SourceKind, record: &Record, absent: &[String]) -> bool {
+        let Some(value) = mapped_field(source, record, &self.field, absent) else {
             return false;
         };
         if self.present {
@@ -791,8 +791,11 @@ impl MappingSet {
             .entries
             .get(&(source, record.event_id))
             .and_then(|list| {
-                list.iter()
-                    .find(|e| e.when.as_ref().is_none_or(|w| w.holds(record, &e.absent)))
+                list.iter().find(|e| {
+                    e.when
+                        .as_ref()
+                        .is_none_or(|w| w.holds(source, record, &e.absent))
+                })
             })
             .ok_or(MapError::Unmapped {
                 source,
@@ -848,7 +851,7 @@ impl MappingSet {
             insert_at(&mut event, pointer, value.clone());
         }
         for rule in &entry.fields {
-            let Some(raw) = present_value(record, &rule.source, absent) else {
+            let Some(raw) = mapped_field(source, record, &rule.source, absent) else {
                 continue;
             };
             match rule.read(raw) {
@@ -898,6 +901,42 @@ fn present_value<'a>(record: &'a Record, field: &str, absent: &[String]) -> Opti
         .get(field)
         .map(String::as_str)
         .filter(|v| !v.is_empty() && !absent.iter().any(|a| a == v))
+}
+
+/// A provider may render a buffer under a shorter name. Resolve aliases
+/// within their source, keeping the explicitly mapped spelling when both exist.
+fn mapped_field<'a>(
+    source: SourceKind,
+    record: &'a Record,
+    field: &str,
+    absent: &[String],
+) -> Option<&'a str> {
+    present_value(record, field, absent).or_else(|| {
+        if source == SourceKind::OsCodeIntegrity {
+            let alias = match field {
+                "ReputationEnabled" => crate::eventlog::os_ids::REPUTATION_ENABLED,
+                "PassesReputation" => crate::eventlog::os_ids::PASSES_REPUTATION,
+                "FileNameBuffer" => "FileName",
+                "ProcessNameBuffer" => "ProcessName",
+                "PolicyNameBuffer" => "PolicyName",
+                _ => return None,
+            };
+            return present_value(record, alias, absent);
+        }
+        if source != SourceKind::OsLegacyRuleCollection {
+            return None;
+        }
+        let alias = match field {
+            "PolicyNameBuffer" => "PolicyName",
+            "RuleNameBuffer" => "RuleName",
+            "PackageBuffer" => "Package",
+            "RuleSddlBuffer" => "RuleSddl",
+            "FilePathBuffer" => "FilePath",
+            "FullFilePathBuffer" => "FullFilePath",
+            _ => return None,
+        };
+        present_value(record, alias, absent)
+    })
 }
 
 impl FieldRule {

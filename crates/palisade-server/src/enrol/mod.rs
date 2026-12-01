@@ -34,6 +34,7 @@ pub mod events;
 pub mod inventory;
 pub mod limit;
 pub mod pg_store;
+mod push;
 pub mod repo;
 pub mod store;
 
@@ -44,7 +45,7 @@ use std::time::Duration;
 use axum::Router;
 use axum::body::Bytes;
 use axum::extract::{Extension, RawQuery, State};
-use axum::http::{HeaderValue, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use palisade_fileid::authenticode::CertSummary;
@@ -52,7 +53,7 @@ use palisade_proto::comms::{
     self, Base64, CheckIn, CheckInResponse, ENROL_MAX_AGE, EnrolRequest, EnrolResponse, ErrorCode,
     RenewRequest, RenewResponse, code,
 };
-use palisade_proto::events::{BoundedVec, HostId, Sha256Hex, Text, Timestamp, Uuid7};
+use palisade_proto::events::{BoundedVec, HostId, Sha256Hex, TenantId, Text, Timestamp, Uuid7};
 use palisade_proto::pki::{Clock, spki_sha256};
 use serde_json::json;
 
@@ -107,6 +108,7 @@ pub struct EnrolService {
     pepper: code::Pepper,
     clock: Arc<dyn Clock + Send + Sync>,
     settings: EnrolSettings,
+    command_nudges: tokio::sync::broadcast::Sender<(TenantId, HostId)>,
     by_source: Limiter<IpAddr>,
     by_code: Limiter<Sha256Hex>,
     events: std::sync::OnceLock<Arc<dyn EventStore>>,
@@ -143,6 +145,7 @@ impl EnrolService {
             pepper,
             clock,
             settings,
+            command_nudges: tokio::sync::broadcast::channel(256).0,
             by_source: Limiter::new(SOURCE_LIMIT_PER_MINUTE, Duration::from_secs(60)),
             by_code: Limiter::new(CODE_LIMIT_PER_HOUR, Duration::from_secs(3600)),
             events: std::sync::OnceLock::new(),
@@ -193,7 +196,54 @@ impl EnrolService {
     /// The routes for the agent listener: check-in, renewal, policy, trust set,
     /// signed update artefacts (#66) and the file repository (#64).
     pub fn agent_routes(self: &Arc<Self>) -> Router {
+        let uploads = Router::new()
+            .route(comms::ingest::PATH_EVENTS, post(ingest_events))
+            .route(comms::inventory::PATH_INVENTORY, post(inventory::ingest))
+            .route(
+                comms::inventory::PATH_TEMPLATE_INVENTORY,
+                post(inventory::seed),
+            )
+            .route(comms::repo::PATH_REPO_HAVE, post(repo::have))
+            .route(comms::repo::PATH_REPO_IDENTITIES, post(repo::identities))
+            .route(comms::repo::PATH_REPO_FILE, post(repo::file_chunk))
+            .route(
+                comms::repo::PATH_REPO_FILE_REFUSED,
+                post(repo::file_refused),
+            )
+            .route(
+                comms::repo::PATH_REPO_IDENTITY_UNAVAILABLE,
+                post(repo::identity_unavailable),
+            )
+            .route_layer(axum::middleware::from_fn_with_state(
+                Arc::clone(self),
+                upload_encoding,
+            ))
+            .layer(axum::extract::DefaultBodyLimit::max(
+                comms::compression::MAX_UPLOAD,
+            ));
+        let bulk_rpc = comms::grpc::agent_service_server::AgentServiceServer::new(push::Service(
+            Arc::clone(self),
+        ))
+        .max_decoding_message_size(comms::compression::MAX_UPLOAD + 16)
+        .max_encoding_message_size(comms::ingest::MAX_ACK_BODY + 16);
         Router::new()
+            .route_service(
+                "/palisade.agent.v1.AgentService/UploadEvents",
+                bulk_rpc.clone(),
+            )
+            .route_service("/palisade.agent.v1.AgentService/UploadInventory", bulk_rpc)
+            .route_service(
+                "/palisade.agent.v1.AgentService/{method}",
+                comms::grpc::agent_service_server::AgentServiceServer::new(push::Service(
+                    Arc::clone(self),
+                ))
+                .max_decoding_message_size(comms::MAX_CHECKIN_BODY)
+                .max_encoding_message_size(
+                    palisade_policy::bundle::BundleLimits::DEFAULT.max_bytes
+                        + palisade_proto::policy_bundle::envelope::MAX_OVERHEAD
+                        + 16,
+                ),
+            )
             .route(comms::PATH_CHECKIN, post(check_in))
             .route(comms::PATH_RENEW, post(renew))
             .route(comms::PATH_POLICY, get(policy))
@@ -207,19 +257,7 @@ impl EnrolService {
                 palisade_proto::update::PATH_UPDATE_PACKAGE,
                 get(update_package),
             )
-            .route(comms::ingest::PATH_EVENTS, post(ingest_events))
-            .route(comms::inventory::PATH_INVENTORY, post(inventory::ingest))
-            .route(comms::repo::PATH_REPO_HAVE, post(repo::have))
-            .route(comms::repo::PATH_REPO_IDENTITIES, post(repo::identities))
-            .route(comms::repo::PATH_REPO_FILE, post(repo::file_chunk))
-            .route(
-                comms::repo::PATH_REPO_FILE_REFUSED,
-                post(repo::file_refused),
-            )
-            .route(
-                comms::repo::PATH_REPO_IDENTITY_UNAVAILABLE,
-                post(repo::identity_unavailable),
-            )
+            .merge(uploads)
             .with_state(Arc::clone(self))
     }
 
@@ -234,6 +272,7 @@ impl EnrolService {
             repo::log_request(device, request);
         }
         self.repo.queue_command(record.tenant, device, command);
+        let _ = self.command_nudges.send((record.tenant, device));
         true
     }
 
@@ -430,6 +469,8 @@ async fn enrol(
         serial: cert.serial().to_vec(),
         key_protection: payload.key_protection,
         hostname: payload.facts.hostname.to_string(),
+        vdi_clone: false,
+        template_id: None,
         enrolled_at: now,
         last_seen: None,
         revoked: false,
@@ -588,6 +629,7 @@ async fn renew(
 async fn check_in(
     State(svc): State<Arc<EnrolService>>,
     cert: Option<Extension<ClientCert>>,
+    headers: HeaderMap,
     body: Bytes,
 ) -> Response {
     let device = match svc.device(cert.as_ref().map(|e| &e.0)) {
@@ -601,7 +643,11 @@ async fn check_in(
         return refuse(StatusCode::BAD_REQUEST, ErrorCode::BadRequest);
     };
     let now = svc.clock.now();
-    svc.store.touch(device.device, now);
+    let origin = headers
+        .get(comms::IMAGE_ORIGIN_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .and_then(comms::ImageOrigin::parse);
+    svc.store.touch_with_origin(device.device, now, origin);
     tracing::info!(
         event = "agent.checkin",
         device = %device.device.0,
@@ -667,16 +713,23 @@ async fn check_in(
         None
     };
     let published = svc.store.published(device.tenant, device.group);
-    let commands = svc.repo.take_commands(
-        device.tenant,
-        device.device,
-        comms::repo::MAX_COMMANDS,
-        repo::COMMAND_BUDGET,
-        report
-            .identity_room
-            .map_or(usize::MAX, |r| usize::try_from(r).unwrap_or(usize::MAX)),
-    );
-    json_response(&CheckInResponse {
+    let commands = if headers
+        .get("palisade-defer-uploads")
+        .is_some_and(|value| value == "1")
+    {
+        Vec::new()
+    } else {
+        svc.repo.take_commands(
+            device.tenant,
+            device.device,
+            comms::repo::MAX_COMMANDS,
+            repo::COMMAND_BUDGET,
+            report
+                .identity_room
+                .map_or(usize::MAX, |r| usize::try_from(r).unwrap_or(usize::MAX)),
+        )
+    };
+    let mut response = json_response(&CheckInResponse {
         server_time: now,
         policy_version: published.as_ref().map(|p| p.version),
         bundle_hash: published.as_ref().map(|p| p.bundle_hash),
@@ -686,7 +739,14 @@ async fn check_in(
         commands: BoundedVec::new(commands).unwrap_or_default(),
         revoked_unlock_nonces,
         update_offer,
-    })
+    });
+    response
+        .headers_mut()
+        .insert("palisade-push", HeaderValue::from_static("grpc"));
+    response
+        .headers_mut()
+        .insert(header::ACCEPT_ENCODING, HeaderValue::from_static("zstd"));
+    response
 }
 
 async fn update_root(
@@ -757,6 +817,52 @@ async fn trust(
         return r.into_response();
     }
     binary_response(&svc.authority.trust_set())
+}
+
+/// Decodes uploads only after the request's device certificate is verified.
+async fn upload_encoding(
+    State(svc): State<Arc<EnrolService>>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let Some(encoding) = req.headers().get(header::CONTENT_ENCODING) else {
+        return next.run(req).await;
+    };
+    if req
+        .headers()
+        .get_all(header::CONTENT_ENCODING)
+        .iter()
+        .count()
+        != 1
+    {
+        return StatusCode::UNSUPPORTED_MEDIA_TYPE.into_response();
+    }
+    if encoding.as_bytes().eq_ignore_ascii_case(b"identity") {
+        return next.run(req).await;
+    }
+    if !encoding.as_bytes().eq_ignore_ascii_case(b"zstd") {
+        return StatusCode::UNSUPPORTED_MEDIA_TYPE.into_response();
+    }
+    if let Err(response) = svc.device(req.extensions().get::<ClientCert>()) {
+        return response.into_response();
+    }
+    let Some(limit) = comms::compression::limit(req.uri().path()) else {
+        return StatusCode::UNSUPPORTED_MEDIA_TYPE.into_response();
+    };
+    let (mut parts, body) = req.into_parts();
+    let Ok(wire) = axum::body::to_bytes(body, limit).await else {
+        return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+    };
+    let clear =
+        match tokio::task::spawn_blocking(move || comms::compression::decode(&wire, limit)).await {
+            Ok(Ok(clear)) => clear,
+            Ok(Err(_)) => return refuse(StatusCode::BAD_REQUEST, ErrorCode::BadRequest),
+            Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        };
+    parts.headers.remove(header::CONTENT_ENCODING);
+    parts.headers.remove(header::CONTENT_LENGTH);
+    next.run(axum::extract::Request::from_parts(parts, clear.into()))
+        .await
 }
 
 async fn ingest_events(

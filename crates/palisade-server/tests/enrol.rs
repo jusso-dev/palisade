@@ -15,7 +15,7 @@ use palisade_proto::comms::{
     Base64, CheckIn, CheckInResponse, DeviceFacts, EnrolPayload, EnrolRequest, EnrolResponse,
     HealthSummary, KeyProtection,
 };
-use palisade_proto::events::{BoundedVec, DnsName, Name, Text, Timestamp};
+use palisade_proto::events::{BoundedVec, DnsName, Name, TenantId, Text, Timestamp};
 use palisade_proto::pki::leaf_key::{LeafKey, Pkcs8};
 use palisade_proto::pki::{SkewTolerance, SystemClock, TrustAnchor};
 use palisade_server::config;
@@ -116,8 +116,12 @@ fn client(env: &Env, identity: Option<(Vec<Vec<u8>>, &Pkcs8)>) -> Arc<ClientConf
 }
 
 fn post(path: &str, body: &[u8]) -> Vec<u8> {
+    post_with_headers(path, body, "")
+}
+
+fn post_with_headers(path: &str, body: &[u8], headers: &str) -> Vec<u8> {
     let mut r = format!(
-        "POST {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+        "POST {path} HTTP/1.1\r\nHost: localhost\r\n{headers}Connection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
         body.len()
     )
     .into_bytes();
@@ -370,6 +374,116 @@ async fn a_certificate_from_the_ca_that_is_not_a_device_record_is_refused() {
     env.running.shutdown().await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn grpc_policy_nudge_reaches_the_enrolled_device_and_it_fetches_the_signed_policy() {
+    use palisade_proto::comms::grpc::{
+        Subscribe, agent_service_client::AgentServiceClient, nudge::Kind,
+    };
+    let env = start().await;
+    let (mtls, device) = enrolled(&env, 80).await;
+    let mut config = (*mtls).clone();
+    config.alpn_protocols = vec![b"h2".to_vec()];
+    let config = Arc::new(config);
+    let agent = env.agent;
+    let endpoint =
+        tonic::transport::Endpoint::from_shared(format!("https://localhost:{agent}")).unwrap();
+    let conn = endpoint
+        .connect_with_connector(tower::service_fn(move |_| {
+            let config = config.clone();
+            async move {
+                let stream = connect(config, ([127, 0, 0, 1], agent).into(), "localhost").await?;
+                assert_eq!(stream.get_ref().1.alpn_protocol(), Some(b"h2".as_slice()));
+                Ok::<_, std::io::Error>(hyper_util::rt::TokioIo::new(stream))
+            }
+        }))
+        .await
+        .unwrap();
+    let mut rpc = AgentServiceClient::new(conn);
+    let mut nudges = rpc
+        .stream_push(Subscribe {
+            policy_version: None,
+            bundle_sha256: Vec::new(),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let bundle = audit_bundle(&"ef".repeat(32));
+    let published = std::time::Instant::now();
+    env.dev.publish(&bundle, 12).unwrap();
+    let message = tokio::time::timeout(Duration::from_secs(9), nudges.message())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(Kind::try_from(message.kind).unwrap(), Kind::PolicyAvailable);
+    let report =
+        serde_json::from_slice::<palisade_proto::comms::grpc::CheckInReport>(&check_in_body())
+            .unwrap();
+    let mut probe = tonic::Request::new(report.clone());
+    probe.metadata_mut().insert(
+        "palisade-probe",
+        tonic::metadata::MetadataValue::from_static("1"),
+    );
+    assert_eq!(
+        rpc.check_in(probe).await.unwrap_err().code(),
+        tonic::Code::InvalidArgument
+    );
+    let mut request = tonic::Request::new(report);
+    request.metadata_mut().insert(
+        palisade_proto::comms::IMAGE_ORIGIN_HEADER,
+        tonic::metadata::MetadataValue::from_static("unregistered"),
+    );
+    let reply = rpc.check_in(request).await.unwrap();
+    assert!(
+        env.dev
+            .store
+            .devices()
+            .iter()
+            .any(|d| d.device == device && d.vdi_clone)
+    );
+    assert_eq!(reply.metadata().get("palisade-upload").unwrap(), "zstd");
+    assert_eq!(reply.metadata().get("palisade-push").unwrap(), "grpc");
+    let latest: CheckInResponse =
+        serde_json::from_value(serde_json::to_value(reply.into_inner()).unwrap()).unwrap();
+    assert_eq!(latest.policy_version, Some(12));
+    assert_eq!(
+        latest.bundle_hash,
+        Some(palisade_proto::policy_bundle::content_hash(&bundle))
+    );
+    let file = rpc
+        .get_policy(palisade_proto::comms::grpc::PolicyRequest {})
+        .await
+        .unwrap()
+        .into_inner()
+        .envelope;
+    assert_eq!(
+        palisade_proto::policy_bundle::envelope::Envelope::decode(&file, &Default::default())
+            .unwrap()
+            .payload(),
+        &bundle
+    );
+    let bad = rpc
+        .get_policy_delta(palisade_proto::comms::grpc::DeltaRequest {
+            base_sha256: vec![1],
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(bad.code(), tonic::Code::InvalidArgument);
+    let from_unknown = rpc
+        .get_policy_delta(palisade_proto::comms::grpc::DeltaRequest {
+            base_sha256: vec![1; 32],
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .envelope;
+    assert_eq!(file, from_unknown);
+    assert!(published.elapsed() < Duration::from_secs(10));
+    drop(nudges);
+    drop(rpc);
+    env.running.shutdown().await;
+}
+
 /// Enrols one device and returns its mTLS client configuration.
 async fn enrolled(env: &Env, nonce: u8) -> (Arc<ClientConfig>, palisade_proto::events::HostId) {
     let (key, pkcs8) = LeafKey::generate().unwrap();
@@ -406,6 +520,26 @@ async fn identities_negotiate_once_and_requested_files_are_verified() {
         hashes: BoundedVec::new(vec![sha]).unwrap(),
     })
     .unwrap();
+    let mut padded = have.clone();
+    padded.resize(2048, b' ');
+    let zstd = palisade_proto::comms::compression::encode(&padded, repo::MAX_REPO_BODY).unwrap();
+    for (headers, expected) in [
+        ("Content-Encoding: zstd\r\n", 200),
+        (
+            "Content-Encoding: identity\r\nContent-Encoding: zstd\r\n",
+            415,
+        ),
+        ("Content-Encoding: unknown\r\n", 415),
+    ] {
+        let r = send(
+            a.clone(),
+            env.agent,
+            &post_with_headers(repo::PATH_REPO_HAVE, &zstd, headers),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r.status, expected);
+    }
     let r = send(a.clone(), env.agent, &post(repo::PATH_REPO_HAVE, &have))
         .await
         .unwrap();
@@ -500,6 +634,24 @@ async fn identities_negotiate_once_and_requested_files_are_verified() {
     .await
     .unwrap();
     assert_eq!(r.status, 202);
+    let heartbeat = send(
+        a.clone(),
+        env.agent,
+        &post_with_headers(
+            "/v1/checkin",
+            &check_in_body(),
+            "Palisade-Defer-Uploads: 1\r\n",
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(heartbeat.header("accept-encoding").as_deref(), Some("zstd"));
+    assert!(
+        serde_json::from_str::<CheckInResponse>(&heartbeat.body)
+            .unwrap()
+            .commands
+            .is_empty()
+    );
     let r = send(a.clone(), env.agent, &post("/v1/checkin", &check_in_body()))
         .await
         .unwrap();
@@ -767,6 +919,445 @@ fn audited(device: palisade_proto::events::HostId, seq: u64, days_ago: i64, sha:
 }
 
 #[tokio::test]
+async fn propagation_alert_is_emitted_by_the_crossing_authenticated_upload() {
+    use palisade_proto::events::{HostId, Sha256Hex};
+    use palisade_server::enrol::{EnrolStore as _, EventStore as _};
+
+    let env = start().await;
+    let (a, first) = enrolled(&env, 1).await;
+    let (b, second) = enrolled(&env, 2).await;
+    let original = env.dev.store.device(first).unwrap();
+    let tenant = original.tenant;
+    let group = original.group;
+    let alert_count = || env.dev.events.propagation_alerts(tenant, group).len();
+    // 51 active devices means the default 2% threshold is two devices.
+    for n in 0_u8..49 {
+        let mut record = original.clone();
+        record.device = HostId(format!("019a0000-0000-7000-8001-{n:012x}").parse().unwrap());
+        record.key_sha256 = Sha256Hex::from_bytes([n; 32]);
+        env.dev.store.add_device(record);
+    }
+    let hash = "ce".repeat(32);
+    let approved = "aa".repeat(32);
+    env.dev.publish(&audit_bundle(&approved), 3).unwrap();
+
+    // Add one real decision in a second group and one in a different tenant.
+    // Neither can contribute to this group's crossing.
+    for (n, foreign_tenant) in [(101_u8, false), (102, true)] {
+        let mut record = original.clone();
+        record.device = HostId(format!("019a0000-0000-7000-8002-{n:012x}").parse().unwrap());
+        record.group = "019a0000-0000-7000-8000-0000000000ee".parse().unwrap();
+        if foreign_tenant {
+            record.tenant = TenantId("019a0000-0000-7000-8000-0000000000ff".parse().unwrap());
+        }
+        record.key_sha256 = Sha256Hex::from_bytes([n; 32]);
+        env.dev.store.add_device(record.clone());
+        let mut event: palisade_proto::events::Event =
+            serde_json::from_str(&audited(record.device, 0, 0, &hash)).unwrap();
+        event.tenant_id = record.tenant;
+        env.dev
+            .events
+            .store(record.tenant, record.device, &event)
+            .unwrap();
+        assert_eq!(
+            env.dev
+                .events
+                .propagation_alerts(record.tenant, record.group)
+                .len(),
+            1
+        );
+        if foreign_tenant {
+            for seq in 1..=130_u64 {
+                let digest = format!("{seq:064x}");
+                let mut event: palisade_proto::events::Event =
+                    serde_json::from_str(&audited(record.device, seq, 0, &digest)).unwrap();
+                event.tenant_id = record.tenant;
+                env.dev
+                    .events
+                    .store(record.tenant, record.device, &event)
+                    .unwrap();
+            }
+            let retained = env
+                .dev
+                .events
+                .propagation_alerts(record.tenant, record.group);
+            assert_eq!(retained.len(), 128);
+            assert_eq!(
+                retained.first().unwrap().sha256.to_string(),
+                format!("{:064x}", 3)
+            );
+        }
+    }
+    let send_batch = |mtls, lines: Vec<String>| {
+        let body = palisade_proto::comms::ingest::write_batch(lines.iter().map(String::as_bytes));
+        let port = env.agent;
+        async move {
+            let r = send(mtls, port, &post("/v1/events", &body)).await.unwrap();
+            assert_eq!(r.status, 200, "{}", r.body);
+            r.json()
+        }
+    };
+    let base = audited(first, 0, 0, &hash);
+    assert_eq!(send_batch(a.clone(), vec![base.clone()]).await["stored"], 1);
+    assert_eq!(send_batch(a.clone(), vec![base]).await["duplicates"], 1);
+    let simulated =
+        audited(second, 0, 0, &hash).replace(r#""mode":"audit""#, r#""mode":"simulate""#);
+    let permitted = |id, seq| {
+        audited(id, seq, 0, &approved).replace(r#""outcome":"audited""#, r#""outcome":"allowed""#)
+    };
+    send_batch(b.clone(), vec![simulated, permitted(second, 1)]).await;
+    send_batch(a.clone(), vec![permitted(first, 1)]).await;
+    assert_eq!(alert_count(), 0);
+
+    let crossed = audited(second, 2, 0, &hash);
+    assert_eq!(
+        send_batch(b.clone(), vec![crossed.clone()]).await["stored"],
+        1
+    );
+    // Before any analytics request or further heartbeat, the upload already emitted it.
+    let alerts = env.dev.events.propagation_alerts(tenant, group);
+    assert_eq!(alerts.len(), 1);
+    let alert = alerts.first().unwrap();
+    assert_eq!(alert.sha256.to_string(), hash);
+    assert!(alert.blocked);
+    let mut hosts: Vec<_> = alert.timeline.iter().map(|(_, h)| *h).collect();
+    hosts.sort();
+    let mut expected = [first, second];
+    expected.sort();
+    assert_eq!(hosts, expected);
+    assert_eq!(send_batch(b.clone(), vec![crossed]).await["duplicates"], 1);
+    assert_eq!(alert_count(), 1);
+
+    let r = send(
+        client(&env, None),
+        env.admin,
+        &get_request("/dev/v1/analytics/propagation/alerts"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(r.status, 200);
+    assert_eq!(r.json().as_array().unwrap().len(), 1);
+    assert_eq!(r.json()[0]["type"], "PropagatingFile");
+
+    // Make the original digest leave the bounded projection, then replay observations
+    // at new sequences on both hosts. Recovering raw evidence preserves first-seen dates.
+    let pressure: Vec<_> = (0..130_u64)
+        .map(|n| audited(first, n + 2, 0, &format!("ff{n:062x}")))
+        .collect();
+    assert_eq!(send_batch(a.clone(), pressure).await["stored"], 130);
+    send_batch(a.clone(), vec![audited(first, 132, 0, &hash)]).await;
+    send_batch(b.clone(), vec![audited(second, 3, 0, &hash)]).await;
+    assert_eq!(alert_count(), 1);
+
+    let uncovered = "77".repeat(32);
+    let allowed = |id, seq, age, digest: &str| {
+        audited(id, seq, age, digest).replace(r#""outcome":"audited""#, r#""outcome":"allowed""#)
+    };
+    let older = "33".repeat(32);
+    send_batch(
+        a,
+        vec![
+            allowed(first, 133, 0, &uncovered),
+            allowed(first, 134, 2, &older),
+        ],
+    )
+    .await;
+    send_batch(
+        b,
+        vec![
+            allowed(second, 4, 0, &uncovered),
+            allowed(second, 5, 0, &older),
+        ],
+    )
+    .await;
+    let alerts = env.dev.events.propagation_alerts(tenant, group);
+    assert_eq!(alerts.len(), 2);
+    let uncovered_alert = alerts.last().unwrap();
+    assert_eq!(uncovered_alert.sha256.to_string(), uncovered);
+    assert!(!uncovered_alert.blocked);
+    env.running.shutdown().await;
+}
+
+#[tokio::test]
+async fn inventory_propagation_uses_only_committed_current_device_observations() {
+    use palisade_proto::comms::{inventory, repo};
+    use palisade_proto::events::{HostId, Sha256Hex};
+    use palisade_server::enrol::EnrolStore as _;
+    use serde_json::{Value, json};
+
+    let env = start().await;
+    let (a, first) = enrolled(&env, 1).await;
+    let (b, second) = enrolled(&env, 2).await;
+    let (clone, child) = enrolled(&env, 3).await;
+    let (foreign, outside) = enrolled(&env, 4).await;
+    let original = env.dev.store.device(first).unwrap();
+    let (tenant, group) = (original.tenant, original.group);
+    let mut record = env.dev.store.device(child).unwrap();
+    record.vdi_clone = true;
+    record.template_id = Some(first);
+    env.dev.store.add_device(record);
+    let mut record = env.dev.store.device(outside).unwrap();
+    record.group = "019a0000-0000-7000-8000-0000000000ee".parse().unwrap();
+    env.dev.store.add_device(record);
+    // 51 active group members, so the default 2% threshold rounds up to two.
+    for n in 0_u8..48 {
+        let mut record = original.clone();
+        record.device = HostId(format!("019a0000-0000-7000-8001-{n:012x}").parse().unwrap());
+        record.key_sha256 = Sha256Hex::from_bytes([n; 32]);
+        env.dev.store.add_device(record);
+    }
+    let hash = repo::content_sha256(b"inventory spread");
+    let approved = repo::content_sha256(b"explicit allow");
+    env.dev
+        .publish(&audit_bundle(&approved.to_string()), 3)
+        .unwrap();
+    let upload = |mtls, path, value: Value| {
+        let port = env.agent;
+        let req = post(path, &serde_json::to_vec(&value).unwrap());
+        async move { send(mtls, port, &req).await.unwrap() }
+    };
+    let identity = |sha256| {
+        json!({"sha256":sha256,"trigger":"inventory","content":{
+        "schema":"fileid.v1","library_version":"0.1.0","content_sha256":sha256,
+        "kind":{"status":"computed","value":{"content_kind":"pe","pe_sub_kind":"exe"}}}})
+    };
+    let r = upload(
+        a.clone(),
+        repo::PATH_REPO_IDENTITIES,
+        json!({"identities":[identity(hash),identity(approved)]}),
+    )
+    .await;
+    assert_eq!(r.json()["stored"], 2);
+    let clock = now().unix_micros();
+    let at =
+        |seconds_ago: i64| Timestamp::from_unix_micros(clock - seconds_ago * 1_000_000).unwrap();
+    let present =
+        |path, sha, when| json!({"op":"present","path":path,"sha256":sha,"observed_at":when});
+    let remove = |path| json!({"op":"removed","path":path,"observed_at":at(0)});
+    let batch = |generation, seq, kind: Value, entries: Vec<Value>| json!({"generation":generation,"seq":seq,"kind":kind,"entries":entries});
+    let snapshot = |last| json!({"type":"snapshot","final_batch":last});
+    let delta = || json!({"type":"delta"});
+    let put = |mtls, body| {
+        let sent = upload(mtls, inventory::PATH_INVENTORY, body);
+        async move {
+            let r = sent.await;
+            assert_eq!(r.status, 200, "{}", r.body);
+            serde_json::from_str::<inventory::InventoryReply>(&r.body).unwrap()
+        }
+    };
+    let apply_delta = |mtls, generation, seq: u64, entries| {
+        let reply = put(mtls, batch(generation, seq, delta(), entries));
+        async move {
+            assert_eq!(reply.await.acked_seq, seq);
+        }
+    };
+    let alerts = || env.dev.events.propagation_alerts(tenant, group);
+    let initial = batch(
+        1,
+        1,
+        snapshot(true),
+        vec![
+            present("x", hash, at(100)),
+            present("alias", hash, at(99)),
+            present("ok", approved, at(90)),
+        ],
+    );
+    assert!(put(a.clone(), initial.clone()).await.complete);
+    assert_eq!(put(a.clone(), initial).await.acked_seq, 1);
+    assert!(
+        put(
+            foreign.clone(),
+            batch(1, 1, snapshot(true), vec![present("x", hash, at(80))])
+        )
+        .await
+        .complete
+    );
+    // Same digest in another group's or tenant's active snapshot cannot cross this group's threshold.
+    let mut record = env.dev.store.device(outside).unwrap();
+    record.tenant = TenantId("019a0000-0000-7000-8000-0000000000ef".parse().unwrap());
+    record.group = group;
+    env.dev.store.add_device(record);
+    assert!(
+        put(
+            foreign,
+            batch(1, 1, snapshot(true), vec![present("x", hash, at(80))])
+        )
+        .await
+        .complete
+    );
+
+    let parent = env.dev.inventory.snapshot(tenant, first).unwrap();
+    let fingerprint = inventory::template_fingerprint(parent.files.iter().map(|f| {
+        (
+            f.path.as_str(),
+            f.sha256,
+            f.authenticode_sha256,
+            f.size,
+            f.fixed_volume,
+            f.user_writable,
+        )
+    }));
+    assert_eq!(
+        upload(
+            clone.clone(),
+            inventory::PATH_TEMPLATE_INVENTORY,
+            json!({"generation":1,"fingerprint":fingerprint})
+        )
+        .await
+        .status,
+        204
+    );
+    assert!(env.dev.inventory.snapshot(tenant, child).is_some());
+    assert!(alerts().is_empty());
+
+    let stage = batch(
+        1,
+        1,
+        snapshot(false),
+        vec![present("x", hash, at(50)), present("ok", approved, at(50))],
+    );
+    assert!(!put(b.clone(), stage.clone()).await.complete);
+    assert_eq!(put(b.clone(), stage).await.acked_seq, 1);
+    assert_eq!(
+        put(b.clone(), batch(1, 3, snapshot(true), vec![]))
+            .await
+            .acked_seq,
+        1
+    );
+    assert!(alerts().is_empty());
+    apply_delta(a.clone(), 1, 2, vec![remove("x")]).await;
+    apply_delta(a.clone(), 1, 3, vec![remove("alias")]).await;
+    let finish = batch(1, 2, snapshot(true), vec![]);
+    assert!(put(b.clone(), finish.clone()).await.complete);
+    assert_eq!(put(b.clone(), finish).await.acked_seq, 2);
+    assert!(
+        alerts().is_empty(),
+        "final tombstone removed the first device's copy"
+    );
+
+    let enter = batch(1, 4, delta(), vec![present("returned", hash, at(10))]);
+    assert_eq!(put(a.clone(), enter.clone()).await.acked_seq, 4);
+    assert_eq!(put(a.clone(), enter).await.acked_seq, 4);
+    let rows = serde_json::to_value(alerts()).unwrap();
+    assert_eq!(rows.as_array().unwrap().len(), 1);
+    assert_eq!(rows[0]["source"], "current_inventory");
+    assert_eq!(rows[0]["sha256"], hash.to_string());
+    assert_eq!(
+        rows[0]["timeline"],
+        json!([[at(50), second], [at(10), first]])
+    );
+    assert_eq!(rows[0]["blocked"], false);
+    // A replacement generation keeps the same device's continuous presence age.
+    assert!(
+        put(
+            b.clone(),
+            batch(2, 1, snapshot(true), vec![present("moved", hash, at(1))])
+        )
+        .await
+        .complete
+    );
+    assert_eq!(alerts().len(), 1);
+    assert!(
+        put(a.clone(), batch(2, 1, snapshot(true), vec![]))
+            .await
+            .complete
+    );
+    // Direct confirmation of a seeded file now provides this clone's own observation.
+    apply_delta(clone, 1, 2, vec![present("x", hash, at(0))]).await;
+    let rows = serde_json::to_value(alerts()).unwrap();
+    assert_eq!(rows.as_array().unwrap().len(), 2);
+    assert_eq!(
+        rows[1]["timeline"],
+        json!([[at(50), second], [at(0), child]])
+    );
+    assert!(
+        env.dev
+            .events
+            .events()
+            .iter()
+            .all(|e| e.event_type != palisade_proto::events::EventType::ExecDecision)
+    );
+    // The hash can arrive before its typed file-repository record. Classify the
+    // still-current crossing when that record is accepted; discard a resolved copy.
+    let late = repo::content_sha256(b"late identity");
+    let removed = repo::content_sha256(b"gone before classification");
+    for (mtls, stamp) in [(a.clone(), at(5)), (b.clone(), at(3))] {
+        apply_delta(
+            mtls,
+            2,
+            2,
+            vec![
+                present("late", late, stamp),
+                present("gone", removed, stamp),
+            ],
+        )
+        .await;
+    }
+    assert_eq!(alerts().len(), 2);
+    apply_delta(a.clone(), 2, 3, vec![remove("gone")]).await;
+    let identities = json!({"identities":[identity(late),identity(removed)]});
+    assert_eq!(
+        upload(a.clone(), repo::PATH_REPO_IDENTITIES, identities.clone())
+            .await
+            .json()["stored"],
+        2
+    );
+    assert_eq!(
+        upload(a.clone(), repo::PATH_REPO_IDENTITIES, identities)
+            .await
+            .json()["already_known"],
+        2
+    );
+    let rows = serde_json::to_value(alerts()).unwrap();
+    assert_eq!(rows.as_array().unwrap().len(), 3);
+    assert_eq!(rows[2]["sha256"], late.to_string());
+    assert_eq!(
+        rows[2]["timeline"],
+        json!([[at(5), first], [at(3), second]])
+    );
+    // A future timestamp cannot contribute presence. A later valid report for the
+    // same path can cross; a device that first reported a hash two days ago cannot.
+    let future = repo::content_sha256(b"corrected timestamp");
+    let old = repo::content_sha256(b"old presence");
+    assert_eq!(
+        upload(
+            a.clone(),
+            repo::PATH_REPO_IDENTITIES,
+            json!({"identities":[identity(future), identity(old)]})
+        )
+        .await
+        .json()["stored"],
+        2
+    );
+    apply_delta(
+        a.clone(),
+        2,
+        4,
+        vec![
+            present("future", future, at(-86_400)),
+            present("old", old, at(172_800)),
+        ],
+    )
+    .await;
+    apply_delta(
+        b,
+        2,
+        3,
+        vec![present("future", future, at(8)), present("old", old, at(8))],
+    )
+    .await;
+    assert_eq!(alerts().len(), 3);
+    apply_delta(a, 2, 5, vec![present("future", future, at(1))]).await;
+    let rows = serde_json::to_value(alerts()).unwrap();
+    assert_eq!(rows.as_array().unwrap().len(), 4);
+    assert_eq!(
+        rows[3]["timeline"],
+        json!([[at(8), second], [at(1), first]])
+    );
+    env.running.shutdown().await;
+}
+
+#[tokio::test]
 async fn readiness_replays_ingested_events_against_the_published_policy() {
     let env = start().await;
     let allowed = "aa".repeat(32);
@@ -808,7 +1399,40 @@ async fn readiness_replays_ingested_events_against_the_published_policy() {
     assert_eq!(report["policy"][1], 3);
     assert_eq!(report["totals"]["events"], 16);
     assert_eq!(report["coverage"], 0.5);
+    assert_eq!(
+        report["inbox_coverage"]["group"],
+        palisade_server::enrol::dev::DEV_GROUP
+    );
+    assert_eq!(report["inbox_coverage"]["apps_detected"], 2);
+    assert_eq!(report["inbox_coverage"]["coverage_pct"], 50.0);
+    assert_eq!(report["devices"][0]["unresolved_triage_items"], 1);
     assert_eq!(report["top_items"][0]["key"], format!("sha256:{unknown}"));
+
+    let by_day = report["by_day"].as_object().unwrap();
+    assert_eq!(by_day.len(), 8);
+    assert!(by_day.values().all(|day| day["events"] == 2
+        && day["would_block"] == 1
+        && day["allowed_by_rule"] == 1
+        && day["blocked"] == 0));
+    for endpoint in ["/dev/v1/inbox/trend", "/dev/v1/inbox/tenant-trend"] {
+        let trend = send(admin(), env.admin, &get_request(endpoint))
+            .await
+            .unwrap();
+        assert_eq!(trend.status, 200);
+        let trend = trend.json();
+        assert_eq!(&trend["days"], &report["by_day"]);
+        assert_eq!(trend["apps_decided_target_pct"], 100);
+        let history = trend["group_coverage_observations"].as_array().unwrap();
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0]["report_id"], id);
+        assert_eq!(&history[0]["coverage"], &report["inbox_coverage"]);
+        assert!(
+            trend["groups_without_policy"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+    }
 
     // Stricter thresholds: not ready, with the reason.
     let strict = serde_json::json!({"params": {"max_would_blocks_per_device_per_day": 0}});
@@ -859,6 +1483,19 @@ async fn readiness_replays_ingested_events_against_the_published_policy() {
         r.json()["report"]["candidate"]["summary"]["changed_outcome"],
         8,
         "audit to allowed is not a block either way"
+    );
+
+    let trend = send(admin(), env.admin, &get_request("/dev/v1/inbox/trend"))
+        .await
+        .unwrap()
+        .json();
+    assert_eq!(
+        trend["group_coverage_observations"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2,
+        "custom candidate report excluded"
     );
 
     // Read back: the list has summaries, the report its items.
@@ -962,11 +1599,189 @@ async fn the_inbox_lists_unhandled_applications_and_approval_goes_through_review
     assert_eq!(items[0]["files"], serde_json::json!([unknown]));
     assert_eq!(items[0]["kind"], "would_block");
     let id = items[0]["id"].as_str().unwrap().to_owned();
+    let r = send(
+        admin(),
+        env.admin,
+        &get_request(&format!(
+            "/dev/v1/inbox?view=file&kind=would_block&status=open&hash={unknown}"
+        )),
+    )
+    .await
+    .unwrap();
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(r.json()["groups"][&unknown], serde_json::json!([id]));
+    for action in [
+        serde_json::json!({"type":"approve","identity":"hash"}),
+        serde_json::json!({"type":"approve","identity":"hash","allowlist":"01936b2e-8c4a-7b3d-9f21-0a1b2c3d0001"}),
+        serde_json::json!({"type":"deny"}),
+    ] {
+        let preview = send(admin(), env.admin, &post_json("/dev/v1/inbox/actions", serde_json::json!({
+            "items": [id], "actor": "reviewer", "reason": "impact check", "preview": true, "action": action
+        }))).await.unwrap();
+        assert_eq!(preview.status, 200, "{}", preview.body);
+        assert_eq!(preview.json()["results"][0]["status"], 200);
+        assert_eq!(preview.json()["simulation"]["available"], true);
+        assert!(preview.json()["simulation"]["candidate"].is_object());
+        if let Some(target) = action.get("allowlist") {
+            assert_eq!(
+                &preview.json()["review_items"][0]["destination"]["allowlist"],
+                target
+            );
+        }
+    }
+    let invalid_target = send(admin(), env.admin, &post_json("/dev/v1/inbox/actions", serde_json::json!({
+        "items":[id], "actor":"reviewer", "action":{"type":"approve","allowlist":"01936b2e-8c4a-7b3d-9f21-0a1b2c3d0002"}
+    }))).await.unwrap();
+    assert_eq!(invalid_target.status, 422);
+    let before = send(
+        admin(),
+        env.admin,
+        &get_request(&format!("/dev/v1/inbox/{id}")),
+    )
+    .await
+    .unwrap()
+    .json();
+    assert_eq!(before["item"]["status"], "open");
+    assert_eq!(before["history"].as_array().unwrap().len(), 1);
+    assert_eq!(before["events"].as_array().unwrap().len(), 4);
+    assert!(before["review_items"].as_array().unwrap().is_empty());
     let r = send(admin(), env.admin, &get_request("/dev/v1/inbox/coverage"))
         .await
         .unwrap();
     assert_eq!(r.status, 200, "{}", r.body);
     assert_eq!(r.json()["apps_unmanaged"], 1);
+
+    // The admin API derives the actor and tenant from the verified bearer.
+    use palisade_server::token::{CreateTokenRequest, TokenStore as _};
+    let issue = |tenant, scope: &str| {
+        env.dev
+            .unlock_tokens
+            .issue(
+                CreateTokenRequest {
+                    tenant,
+                    env: "test".into(),
+                    scopes: vec![scope.into()],
+                    description: "inbox integration".into(),
+                    created_by: "triage-operator".into(),
+                    expires_at: None,
+                },
+                Timestamp::from_unix_micros(1).unwrap(),
+            )
+            .unwrap()
+    };
+    let tenant = palisade_server::enrol::dev::DEV_TENANT
+        .parse()
+        .map(TenantId)
+        .unwrap();
+    let read = issue(tenant, "inbox:read");
+    let write = issue(tenant, "inbox:write");
+    let foreign = issue(
+        TenantId("019a0000-0000-7000-8000-000000000099".parse().unwrap()),
+        "inbox:read",
+    );
+    let auth = |mut req: Vec<u8>, bearer: &str| {
+        let offset = req.iter().position(|&b| b == b'\n').unwrap() + 1;
+        req.splice(
+            offset..offset,
+            format!("Authorization: Bearer {bearer}\r\n").bytes(),
+        );
+        req
+    };
+    let get = get_request("/api/v1/inbox");
+    assert_eq!(send(admin(), env.admin, &get).await.unwrap().status, 401);
+    assert_eq!(
+        send(
+            admin(),
+            env.admin,
+            &auth(get.clone(), foreign.token.expose())
+        )
+        .await
+        .unwrap()
+        .status,
+        403
+    );
+    assert_eq!(
+        send(admin(), env.admin, &auth(get, read.token.expose()))
+            .await
+            .unwrap()
+            .json()["items"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    let coverage = get_request("/api/v1/inbox/tenant-coverage");
+    let tenant_reader = issue(tenant, "inbox:tenant_read");
+    let foreign_tenant_reader = issue(
+        TenantId("019a0000-0000-7000-8000-000000000099".parse().unwrap()),
+        "inbox:tenant_read",
+    );
+    for forbidden in [&read, &foreign_tenant_reader] {
+        assert_eq!(
+            send(
+                admin(),
+                env.admin,
+                &auth(coverage.clone(), forbidden.token.expose())
+            )
+            .await
+            .unwrap()
+            .status,
+            403
+        );
+    }
+    let tenant_trend = get_request("/api/v1/inbox/tenant-trend");
+    assert_eq!(
+        send(admin(), env.admin, &auth(tenant_trend, read.token.expose()))
+            .await
+            .unwrap()
+            .status,
+        403
+    );
+    let report = send(
+        admin(),
+        env.admin,
+        &auth(coverage, tenant_reader.token.expose()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(report.status, 200);
+    assert!(report.json()["group"].is_null());
+    assert_eq!(report.json()["apps_unmanaged"], 1);
+    let command = serde_json::json!({"items":[id],"action":{"type":"assign","to":"bob"}});
+    let req = post_json("/api/v1/inbox/actions", command.clone());
+    assert_eq!(
+        send(admin(), env.admin, &auth(req.clone(), read.token.expose()))
+            .await
+            .unwrap()
+            .status,
+        403
+    );
+    let mut forged = command;
+    forged["actor"] = "another-operator".into();
+    assert_eq!(
+        send(
+            admin(),
+            env.admin,
+            &auth(
+                post_json("/api/v1/inbox/actions", forged),
+                write.token.expose()
+            )
+        )
+        .await
+        .unwrap()
+        .status,
+        403
+    );
+    let performed = send(admin(), env.admin, &auth(req, write.token.expose()))
+        .await
+        .unwrap();
+    assert_eq!(performed.json()["results"][0]["status"], 200);
+    let detail = get_request(&format!("/api/v1/inbox/{id}"));
+    let detail = send(admin(), env.admin, &auth(detail, read.token.expose()))
+        .await
+        .unwrap()
+        .json();
+    assert_eq!(detail["history"][1]["actor"], "triage-operator");
 
     // Assign, then approve: a review item is made and linked, no rule added.
     let r = send(
@@ -1020,7 +1835,7 @@ async fn the_inbox_lists_unhandled_applications_and_approval_goes_through_review
         .iter()
         .map(|e| e["action"]["type"].as_str().unwrap())
         .collect();
-    assert_eq!(actions, ["opened", "assign", "approve"]);
+    assert_eq!(actions, ["opened", "assign", "assign", "approve"]);
     // Approving again is refused for that item.
     let r = send(
         admin(),
@@ -1062,6 +1877,24 @@ async fn the_inbox_lists_unhandled_applications_and_approval_goes_through_review
         "{}",
         r.body
     );
+
+    let readiness = send(admin(), env.admin, &post("/dev/v1/readiness", b"{}"))
+        .await
+        .unwrap();
+    assert_eq!(readiness.status, 201, "{}", readiness.body);
+    let report = &readiness.json()["report"];
+    assert_eq!(report["inbox_coverage"]["apps_decided"], 2);
+    assert_eq!(report["inbox_coverage"]["coverage_pct"], 100.0);
+    assert_eq!(report["devices"][0]["unresolved_triage_items"], 0);
+    let history = send(
+        admin(),
+        env.admin,
+        &post("/dev/v1/readiness", br#"{"until":1}"#),
+    )
+    .await
+    .unwrap();
+    assert_eq!(history.status, 201, "{}", history.body);
+    assert!(history.json()["report"]["inbox_coverage"].is_null());
 
     // Bad requests.
     for (path, status) in [
@@ -1774,9 +2607,9 @@ async fn catalogue_inbox_action_checks_revision_and_creates_pinned_review_rules(
     let row = &rows["items"][0];
     assert_eq!(row["catalogue"]["entry"], "org.example.editor", "{rows}");
     let id = row["id"].as_str().unwrap();
-    let action = |revision: i64, template: &str| {
+    let action = |revision: i64, template: &str, preview: bool| {
         post("/dev/v1/inbox/actions", json!({
-        "items":[id], "actor":"reviewer",
+        "items":[id], "actor":"reviewer", "preview":preview,
         "action":{"type":"approve_catalogue","entry":"org.example.editor","template":template,"revision":revision}
     }).to_string().as_bytes())
     };
@@ -1784,7 +2617,7 @@ async fn catalogue_inbox_action_checks_revision_and_creates_pinned_review_rules(
         send(
             admin(),
             env.admin,
-            &action(revision - 1, "publisher_product_version")
+            &action(revision - 1, "publisher_product_version", false)
         )
         .await
         .unwrap()
@@ -1792,16 +2625,42 @@ async fn catalogue_inbox_action_checks_revision_and_creates_pinned_review_rules(
         409
     );
     assert_eq!(
-        send(admin(), env.admin, &action(revision, "publisher_product"))
-            .await
-            .unwrap()
-            .status,
+        send(
+            admin(),
+            env.admin,
+            &action(revision, "publisher_product", false)
+        )
+        .await
+        .unwrap()
+        .status,
         422
     );
+    let preview = send(
+        admin(),
+        env.admin,
+        &action(revision, "publisher_product_version", true),
+    )
+    .await
+    .unwrap();
+    assert_eq!(preview.status, 200, "{}", preview.body);
+    assert_eq!(
+        preview.json()["review_items"][0]["identity"],
+        "publisher_product_version"
+    );
+    let unchanged = send(
+        admin(),
+        env.admin,
+        &get_request(&format!("/dev/v1/inbox/{id}")),
+    )
+    .await
+    .unwrap()
+    .json();
+    assert_eq!(unchanged["item"]["status"], "open");
+    assert_eq!(unchanged["review_items"], json!([]));
     let reply = send(
         admin(),
         env.admin,
-        &action(revision, "publisher_product_version"),
+        &action(revision, "publisher_product_version", false),
     )
     .await
     .unwrap();
@@ -1826,5 +2685,246 @@ async fn catalogue_inbox_action_checks_revision_and_creates_pinned_review_rules(
     let rule = &review["rules"][0];
     assert!(rule.to_string().contains(&pin) && rule.to_string().contains("2.0.0.0"));
     assert_eq!(rule["metadata"]["source"], "recommendation");
+    env.running.shutdown().await;
+}
+
+#[tokio::test]
+async fn file_indicators_obey_tenant_acceptance_and_block_stale_inbox_and_review_approvals() {
+    use palisade_server::catalogue::Catalogue;
+    use serde_json::json;
+    let env = start().await;
+    let (mtls, device) = enrolled(&env, 43).await;
+    let admin = || client(&env, None);
+    let hash = "cc".repeat(32);
+    let mut event: serde_json::Value = serde_json::from_str(&audited(device, 0, 0, &hash)).unwrap();
+    event["file"]
+        .as_object_mut()
+        .unwrap()
+        .remove("path_normalised");
+    let bytes = serde_json::to_vec(&event).unwrap();
+    let batch = palisade_proto::comms::ingest::write_batch([bytes.as_slice()]);
+    assert_eq!(
+        send(mtls, env.agent, &post("/v1/events", &batch))
+            .await
+            .unwrap()
+            .status,
+        200
+    );
+    let tenant = TenantId(palisade_server::enrol::dev::DEV_TENANT.parse().unwrap());
+    let other = TenantId("019a0000-0000-7000-8000-000000000099".parse().unwrap());
+    let indicator = Catalogue::from_json(&json!({
+        "format":"palisade.catalogue.v1","version":"1.0.0","date":"2026-11-29",
+        "entries":[{"id":"org.example.indicator","name":"Indicator","vendor":"Example","category":"known_malicious",
+        "identification":{"deny_hashes":[hash]},"recommended_rules":["deny_hash"],"unassessed":true,
+        "references":["https://example.org/advisory"]}]
+    }).to_string()).unwrap();
+    for t in [other, tenant] {
+        let mut snap = env.dev.catalogues.read(t).await.unwrap();
+        snap.state.stage(indicator.clone()).unwrap();
+        if t == other {
+            snap.state.accept("reviewer").unwrap();
+        }
+        assert!(env.dev.catalogues.save(t, snap).await.unwrap().is_some());
+    }
+    assert_eq!(
+        send(admin(), env.admin, &post("/dev/v1/inbox/refresh", b""))
+            .await
+            .unwrap()
+            .status,
+        200
+    );
+    let list = send(admin(), env.admin, &get_request("/dev/v1/inbox"))
+        .await
+        .unwrap()
+        .json();
+    let row = &list["items"][0];
+    assert_eq!(row["subject"]["type"], "file");
+    assert!(row["catalogue"].is_null());
+    let id = row["id"].clone();
+    let act = |action: serde_json::Value, preview| {
+        post(
+            "/dev/v1/inbox/actions",
+            &serde_json::to_vec(
+                &json!({"items":[id],"actor":"operator","preview":preview,"action":action}),
+            )
+            .unwrap(),
+        )
+    };
+    let preview = send(
+        admin(),
+        env.admin,
+        &act(json!({"type":"approve","identity":"hash"}), true),
+    )
+    .await
+    .unwrap()
+    .json();
+    assert_eq!(preview["results"][0]["status"], 200, "{preview}");
+    let run = post("/dev/v1/recommendations/run", &serde_json::to_vec(&json!({
+        "target_group":palisade_server::enrol::dev::DEV_GROUP, "min_executions":1, "min_devices":1
+    })).unwrap());
+    let proposed = send(admin(), env.admin, &run).await.unwrap().json();
+    let review_id = proposed["stored_items"][0]["id"].as_str().unwrap();
+    assert_eq!(proposed["stored_items"][0]["files"], json!([hash]));
+
+    let conflict = post("/dev/v1/recommendations/run", &serde_json::to_vec(&json!({
+        "target_group":"019a0000-0000-7000-8000-000000000123", "min_executions":1, "min_devices":1
+    })).unwrap());
+    assert_eq!(
+        send(admin(), env.admin, &conflict).await.unwrap().status,
+        409
+    );
+
+    let mut current = env.dev.catalogues.read(tenant).await.unwrap();
+    current.state.accept("reviewer").unwrap();
+    assert!(
+        env.dev
+            .catalogues
+            .save(tenant, current)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    // This row and its linked review both predate acceptance.
+    for preview in [true, false] {
+        let reply = send(
+            admin(),
+            env.admin,
+            &act(json!({"type":"approve","identity":"hash"}), preview),
+        )
+        .await
+        .unwrap()
+        .json();
+        assert_eq!(reply["results"][0]["status"], 422, "{reply}");
+    }
+    let reply = send(
+        admin(),
+        env.admin,
+        &post(
+            &format!("/dev/v1/recommendations/{review_id}/act"),
+            br#"{"action":"approve"}"#,
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(reply.status, 409, "{}", reply.body);
+    assert!(reply.body.contains("G018"));
+    assert_eq!(
+        send(admin(), env.admin, &post("/dev/v1/inbox/refresh", b""))
+            .await
+            .unwrap()
+            .status,
+        200
+    );
+    let list = send(
+        admin(),
+        env.admin,
+        &get_request("/dev/v1/inbox?reputation=malicious"),
+    )
+    .await
+    .unwrap()
+    .json();
+    assert_eq!(list["items"][0]["id"], id);
+    assert_eq!(list["items"][0]["status"], "open");
+    assert!(list["bulk_selectable"].as_array().unwrap().is_empty());
+    env.running.shutdown().await;
+}
+
+#[tokio::test]
+async fn inbox_requests_an_inventory_only_file_on_its_observed_device() {
+    use palisade_proto::comms::{inventory, repo};
+    use serde_json::json;
+    let env = start().await;
+    let (mtls, device) = enrolled(&env, 61).await;
+    let (_, other_device) = enrolled(&env, 62).await;
+    let hash = repo::content_sha256(b"inventory-only test file");
+    let path = r"C:\\Apps\\observed.exe";
+    let post_json =
+        |path: &str, value: serde_json::Value| post(path, &serde_json::to_vec(&value).unwrap());
+    let identities = json!({"identities":[{"sha256":hash,"trigger":"inventory","content":{
+        "schema":"fileid.v1","library_version":"0.1.0","content_sha256":hash,
+        "kind":{"status":"computed","value":{"content_kind":"pe","pe_sub_kind":"exe"}}
+    }}]});
+    let r = send(
+        mtls.clone(),
+        env.agent,
+        &post_json(repo::PATH_REPO_IDENTITIES, identities),
+    )
+    .await
+    .unwrap();
+    assert_eq!(r.json()["stored"], 1, "{}", r.body);
+    let snapshot = json!({"generation":1,"seq":1,"kind":{"type":"snapshot","final_batch":true},
+        "entries":[{"op":"present","path":path,"sha256":hash,"observed_at":now()}]});
+    let r = send(
+        mtls.clone(),
+        env.agent,
+        &post_json(inventory::PATH_INVENTORY, snapshot),
+    )
+    .await
+    .unwrap();
+    assert_eq!(r.status, 200, "{}", r.body);
+    let admin = || client(&env, None);
+    let refresh = send(admin(), env.admin, &post("/dev/v1/inbox/refresh", b"{}"))
+        .await
+        .unwrap()
+        .json();
+    assert_eq!(refresh["coverage"]["apps_unmanaged"], 1);
+    assert_eq!(refresh["coverage"]["executions"], 0);
+    let list = send(admin(), env.admin, &get_request("/dev/v1/inbox"))
+        .await
+        .unwrap()
+        .json();
+    let id = list["items"][0]["id"].clone();
+    let action = |preview, host| {
+        post_json(
+            "/dev/v1/inbox/actions",
+            json!({"items":[id],"preview":preview,"actor":"operator",
+        "reason":"investigate the installation","action":{"type":"request_file","device":host,"sha256":hash,"max_bytes":16000}}),
+        )
+    };
+    let checkin = || post(palisade_proto::comms::PATH_CHECKIN, &check_in_body());
+    let r = send(admin(), env.admin, &action(true, device))
+        .await
+        .unwrap()
+        .json();
+    assert_eq!(r["results"][0]["status"], 200, "{r}");
+    let r = send(admin(), env.admin, &action(false, other_device))
+        .await
+        .unwrap()
+        .json();
+    assert_eq!(r["results"][0]["status"], 422, "{r}");
+    let commands = send(mtls.clone(), env.agent, &checkin())
+        .await
+        .unwrap()
+        .json();
+    assert!(commands["commands"].as_array().is_none_or(Vec::is_empty));
+    let r = send(admin(), env.admin, &action(false, device))
+        .await
+        .unwrap()
+        .json();
+    assert_eq!(r["results"][0]["retrieval_status"], "queued", "{r}");
+    let request = r["results"][0]["item"]["retrieval"]["request"].clone();
+    let reply = send(mtls.clone(), env.agent, &checkin()).await.unwrap();
+    assert_eq!(reply.status, 200, "{}", reply.body);
+    let cmd = &reply.json()["commands"][0];
+    assert_eq!(cmd["type"], "upload_file", "{cmd}");
+    assert_eq!(cmd["id"], request["id"]);
+    assert_eq!(cmd["sha256"], hash.to_string());
+    assert_eq!(cmd["path_hint"], path);
+    assert_eq!(cmd["requested_by"], "operator");
+    assert_eq!(cmd["max_size"], 16000);
+    let retry = send(admin(), env.admin, &action(false, device))
+        .await
+        .unwrap()
+        .json();
+    assert_eq!(
+        retry["results"][0]["retrieval_status"], "pending",
+        "{retry}"
+    );
+    assert_eq!(
+        retry["results"][0]["item"]["retrieval"]["request"]["id"],
+        request["id"]
+    );
+    let after = send(mtls, env.agent, &checkin()).await.unwrap().json();
+    assert!(after["commands"].as_array().is_none_or(Vec::is_empty));
     env.running.shutdown().await;
 }

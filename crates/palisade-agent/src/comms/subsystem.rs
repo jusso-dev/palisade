@@ -38,6 +38,8 @@ pub type ProtectorFactory = Box<dyn Fn() -> std::io::Result<Box<dyn Protector>> 
 
 /// The comms subsystem.
 pub struct CommsSubsystem {
+    #[cfg(windows)]
+    native: Option<Arc<crate::eventlog::reconcile::windows::Probe>>,
     config: CommsConfig,
     protector: ProtectorFactory,
     clock: Arc<dyn Clock + Send + Sync>,
@@ -52,6 +54,7 @@ pub struct CommsSubsystem {
     mode: Option<Arc<ModeController>>,
     files: Option<Arc<dyn FileAccess>>,
     inventory: Option<Arc<dyn InventorySource>>,
+    template_inventory: Mutex<Option<super::inventory::InventoryListing>>,
     /// The cache whose state the health report describes (#67). Read
     /// only: bundles are delivered to [`Self::cache`].
     reported: Option<Arc<PolicyCache>>,
@@ -84,6 +87,8 @@ impl CommsSubsystem {
         hostname: String,
     ) -> Self {
         Self {
+            #[cfg(windows)]
+            native: None,
             config,
             protector,
             clock,
@@ -96,6 +101,7 @@ impl CommsSubsystem {
             mode: None,
             files: None,
             inventory: None,
+            template_inventory: Mutex::new(None),
             reported: None,
             nudge: None,
             event_uploader: None,
@@ -136,6 +142,16 @@ impl CommsSubsystem {
     /// Uploads full per-device file inventories (#480) from `source`.
     #[must_use]
     pub fn with_inventory(mut self, source: Arc<dyn InventorySource>) -> Self {
+        // Host construction precedes the inventory worker and enrolment. Read
+        // the inherited inventory database while it still describes the sealed
+        // image, before the local journal adds the clone's changes.
+        #[cfg(windows)]
+        if crate::image::DeviceBinding::installed(&self.config.data_dir).registered_first_boot() {
+            match source.snapshot() {
+                Ok(listing) => self.template_inventory = Mutex::new(Some(listing)),
+                Err(reason) => tracing::warn!(%reason, "cannot read template inventory"),
+            }
+        }
         self.inventory = Some(source);
         self
     }
@@ -217,6 +233,15 @@ impl CommsSubsystem {
         self
     }
 
+    #[cfg(windows)]
+    pub(crate) fn with_native(
+        mut self,
+        probe: Option<Arc<crate::eventlog::reconcile::windows::Probe>>,
+    ) -> Self {
+        self.native = probe;
+        self
+    }
+
     /// The health detail source for check-ins run under `ctx`.
     fn health_source(self: &Arc<Self>, ctx: &SubsystemContext) -> crate::health::HealthSource {
         let this = Arc::clone(self);
@@ -229,7 +254,13 @@ impl CommsSubsystem {
                 .or(this.enrolling_cache.as_ref())
                 .or(this.reported.as_ref());
             let facts = cache.map(|c| crate::health::policy_facts(c, this.now()));
-            Some(crate::health::detail(&report, facts.as_ref()))
+            let detail = crate::health::detail(&report, facts.as_ref());
+            #[cfg(windows)]
+            let detail = palisade_proto::comms::health::HealthDetail {
+                native_policies: this.native.as_ref().and_then(|p| p.current()),
+                ..detail
+            };
+            Some(detail)
         })
     }
 
@@ -319,6 +350,7 @@ impl CommsSubsystem {
         if let Some(sink) = self.server_time.clone() {
             ctx.on_server_time = Some(Box::new(move |ts| sink(ts)));
         }
+        ctx.configure_uploads();
         if let Some(uploader) = &self.event_uploader {
             uploader.attach(ctx.client.clone(), tokio::runtime::Handle::current());
         }
@@ -330,7 +362,16 @@ impl CommsSubsystem {
             // restarted agent never reuses a prior snapshot generation after
             // losing in-memory upload state (#480).
             let gen_seed = u64::try_from(self.now().unix_micros()).unwrap_or(1).max(1);
-            ctx.inventory = Some(InventorySync::new(source).with_initial_generation(gen_seed));
+            let mut sync = InventorySync::new(source).with_initial_generation(gen_seed);
+            if let Some(template) = self
+                .template_inventory
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take()
+            {
+                sync = sync.with_template(template);
+            }
+            ctx.inventory = Some(sync);
         }
         Ok(ctx)
     }
@@ -347,6 +388,11 @@ impl Subsystem for CommsSubsystem {
 
     fn run(self: Arc<Self>, ctx: SubsystemContext) -> BoxFuture<Result<(), SubsystemError>> {
         Box::pin(async move {
+            // A restarted subsystem must validate its current credential before
+            // accepting more producer events for a previously attached identity.
+            if let Some(uploader) = &self.event_uploader {
+                uploader.detach();
+            }
             ctx.set_ready();
             let mut failures = 0u32;
             let health = self.health_source(&ctx);

@@ -15,12 +15,12 @@
 //!   timeline.
 //! - [`meter`]: executions over time for a file, a publisher and product,
 //!   an application or a file name, by day, user and device, with unique
-//!   users and peak concurrent users, and a CSV export.
+//!   users and peak daily users, and a CSV export.
 //! - [`hygiene`]: per rule, hits in 7, 30 and 90 days, devices hit and
 //!   last hit, merged across hit reports; and the rules that are unused
 //!   (no hits for N days), stale (past `review_by`), over-broad (the
 //!   policy assistant's findings), redundant (shadowed or duplicate) or
-//!   covering risky files.
+//!   covering risky files, and enabled temporary allows past expiry.
 //!
 //! # Never automatic
 //!
@@ -109,12 +109,21 @@ pub struct Prevalence {
     pub devices_present: usize,
     /// Devices it ran or loaded on, by window.
     pub devices_executed: Windows,
+    /// Enrolled groups with an observed copy.
+    #[serde(default)]
+    pub groups_present: BTreeSet<Uuid7>,
+    /// Current published-policy evaluation for a file in each observed group.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub approval_by_group: BTreeMap<Uuid7, crate::inbox::scan::FileDecision>,
     /// Distinct users who ran it.
     pub users: usize,
-    /// Executions and loads in the last 7 days.
-    pub executions_7d: usize,
+    /// Executions and loads in the last 7 days, assigning aggregate counts to their last observation.
+    pub executions_7d: u64,
     /// Executions and loads in the last 30 days.
-    pub executions_30d: usize,
+    pub executions_30d: u64,
+    /// The first timestamp reported by each device with dated evidence.
+    #[serde(default)]
+    pub first_seen_device: BTreeMap<HostId, Timestamp>,
     /// First seen anywhere in the tenant.
     pub first_seen: Option<Timestamp>,
     /// Last seen anywhere in the tenant.
@@ -148,11 +157,13 @@ pub struct PrevalenceReport {
 
 #[derive(Default)]
 struct Tally {
+    groups: BTreeSet<Uuid7>,
     present: BTreeSet<HostId>,
     executed: BTreeMap<HostId, Timestamp>,
     users: BTreeSet<String>,
-    e7: usize,
-    e30: usize,
+    e7: u64,
+    e30: u64,
+    first_devices: BTreeMap<HostId, Timestamp>,
     first: Option<Timestamp>,
     last: Option<Timestamp>,
     files: BTreeSet<Sha256Hex>,
@@ -161,8 +172,12 @@ struct Tally {
 }
 
 impl Tally {
-    fn seen(&mut self, t: Option<Timestamp>) {
+    fn seen(&mut self, device: HostId, t: Option<Timestamp>) {
         if let Some(t) = t {
+            self.first_devices
+                .entry(device)
+                .and_modify(|v| *v = (*v).min(t))
+                .or_insert(t);
             self.first = Some(self.first.map_or(t, |f| f.min(t)));
             self.last = Some(self.last.map_or(t, |l| l.max(t)));
         }
@@ -179,6 +194,8 @@ impl Tally {
         Prevalence {
             key,
             devices_present,
+            groups_present: self.groups,
+            approval_by_group: BTreeMap::new(),
             devices_executed: Windows {
                 d1: count(1),
                 d7: count(7),
@@ -188,6 +205,7 @@ impl Tally {
             users: self.users.len(),
             executions_7d: self.e7,
             executions_30d: self.e30,
+            first_seen_device: self.first_devices,
             first_seen: self.first,
             last_seen: self.last,
             #[expect(
@@ -217,7 +235,7 @@ pub fn active_devices(evidence: &Evidence, now: Timestamp) -> BTreeSet<HostId> {
     let mut out: BTreeSet<HostId> = evidence
         .executions
         .iter()
-        .filter(|x| within(x.at, now, 30))
+        .filter(|x| within(x.aggregate.map_or(x.at, |w| w.last), now, 30))
         .map(|x| x.device)
         .collect();
     out.extend(
@@ -237,6 +255,54 @@ pub fn prevalence(
     evidence: &Evidence,
     applications: &[Application],
     now: Timestamp,
+) -> PrevalenceReport {
+    prevalence_with_groups(
+        evidence,
+        applications,
+        now,
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+    )
+}
+
+fn file_approvals(
+    sha: Sha256Hex,
+    evidence: &Evidence,
+    present: &BTreeSet<Uuid7>,
+    groups: &BTreeMap<HostId, Uuid7>,
+    evaluators: &BTreeMap<Uuid7, Option<Evaluator<'_>>>,
+) -> BTreeMap<Uuid7, crate::inbox::scan::FileDecision> {
+    use crate::inbox::scan::{FileDecision, decide};
+    let mut locations: BTreeMap<_, Vec<_>> = BTreeMap::new();
+    for sighting in evidence.sightings.get(&sha).into_iter().flatten() {
+        if let Some(group) = groups.get(&sighting.device) {
+            locations.entry(*group).or_default().push(sighting.clone());
+        }
+    }
+    present
+        .iter()
+        .map(|group| {
+            let decision = evidence
+                .files
+                .get(&sha)
+                .map_or(FileDecision::Unhandled, |f| {
+                    decide(
+                        evaluators.get(group).and_then(Option::as_ref),
+                        f,
+                        locations.get(group).map(Vec::as_slice).unwrap_or_default(),
+                    )
+                });
+            (*group, decision)
+        })
+        .collect()
+}
+
+fn prevalence_with_groups(
+    evidence: &Evidence,
+    applications: &[Application],
+    now: Timestamp,
+    groups: &BTreeMap<HostId, Uuid7>,
+    evaluators: &BTreeMap<Uuid7, Option<Evaluator<'_>>>,
 ) -> PrevalenceReport {
     let active = active_devices(evidence, now).len();
     let app_of: BTreeMap<Sha256Hex, &Application> = applications
@@ -306,7 +372,8 @@ pub fn prevalence(
         for s in list {
             each(sha, &mut |t| {
                 t.present.insert(s.device);
-                t.seen(s.first_seen);
+                t.groups.extend(groups.get(&s.device).copied());
+                t.seen(s.device, s.first_seen);
                 if let Some(v) = &version {
                     t.by_version.entry(v.clone()).or_default().insert(s.device);
                 }
@@ -320,14 +387,23 @@ pub fn prevalence(
             .and_then(|f| f.file_version.clone());
         each(&x.sha256, &mut |t| {
             t.present.insert(x.device);
-            let last = t.executed.entry(x.device).or_insert(x.at);
-            *last = (*last).max(x.at);
-            if let Some(u) = &x.user {
-                t.users.insert(u.clone());
+            t.groups.extend(groups.get(&x.device).copied());
+            let (first, last, count) = x.observations();
+            t.seen(x.device, Some(first));
+            t.seen(x.device, Some(last));
+            if !x.prevented {
+                let latest = t.executed.entry(x.device).or_insert(last);
+                *latest = (*latest).max(last);
+                if let Some(u) = &x.user {
+                    t.users.insert(u.clone());
+                }
+                if within(last, now, 7) {
+                    t.e7 = t.e7.saturating_add(count);
+                }
+                if within(last, now, 30) {
+                    t.e30 = t.e30.saturating_add(count);
+                }
             }
-            t.e7 += usize::from(within(x.at, now, 7));
-            t.e30 += usize::from(within(x.at, now, 30));
-            t.seen(Some(x.at));
             if let Some(v) = &version {
                 t.by_version.entry(v.clone()).or_default().insert(x.device);
             }
@@ -348,6 +424,8 @@ pub fn prevalence(
                 .into_iter()
                 .map(|(k, t)| {
                     let mut p = t.finish(format!("sha256:{k}"), active, now, false);
+                    p.approval_by_group =
+                        file_approvals(k, evidence, &p.groups_present, groups, evaluators);
                     p.versions.clear();
                     p
                 })
@@ -389,6 +467,15 @@ pub struct PropagationParams {
     pub window_hours: u32,
 }
 
+impl PropagationParams {
+    fn threshold(&self, active: usize) -> usize {
+        let percent = active
+            .saturating_mul(usize::from(self.min_new_percent))
+            .div_ceil(100);
+        self.min_new_devices.min(percent.max(1)).max(1)
+    }
+}
+
 impl Default for PropagationParams {
     fn default() -> Self {
         Self {
@@ -417,6 +504,77 @@ pub struct Propagating {
     pub blocked: bool,
 }
 
+fn first_observations(
+    evidence: &Evidence,
+    now: Timestamp,
+) -> BTreeMap<Sha256Hex, BTreeMap<HostId, Timestamp>> {
+    let mut first: BTreeMap<Sha256Hex, BTreeMap<HostId, Timestamp>> = BTreeMap::new();
+    let mut note = |sha: Sha256Hex, d: HostId, t: Timestamp| {
+        if t > now {
+            return;
+        }
+        let e = first.entry(sha).or_default().entry(d).or_insert(t);
+        *e = (*e).min(t);
+    };
+    for x in &evidence.executions {
+        note(x.sha256, x.device, x.aggregate.map_or(x.at, |w| w.first));
+    }
+    for (sha, list) in &evidence.sightings {
+        for s in list {
+            if let Some(t) = s.first_seen {
+                note(*sha, s.device, t);
+            }
+        }
+    }
+    first
+}
+
+/// A tenant's earliest dated evidence for a file came from a server in the selected group.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NewFileFirstSeen {
+    /// Newly observed file.
+    pub sha256: Sha256Hex,
+    /// Earliest observation anywhere in the tenant.
+    pub at: Timestamp,
+    /// Group members with a server-class OS at that earliest timestamp.
+    pub servers: Vec<HostId>,
+}
+
+/// First sightings in the window, using all tenant evidence to establish novelty.
+/// The latest OS report identifies a server; a missing OS report produces no signal.
+#[must_use]
+pub fn new_files_on_servers(
+    evidence: &Evidence,
+    group: &BTreeSet<HostId>,
+    window_hours: u32,
+    now: Timestamp,
+) -> Vec<NewFileFirstSeen> {
+    let from = now
+        .unix_micros()
+        .saturating_sub(i64::from(window_hours).saturating_mul(3_600_000_000));
+    first_observations(evidence, now)
+        .into_iter()
+        .filter_map(|(sha256, sightings)| {
+            let at = sightings.values().min().copied()?;
+            if at.unix_micros() < from {
+                return None;
+            }
+            let servers: Vec<_> = sightings
+                .into_iter()
+                .filter(|(device, first)| {
+                    *first == at && group.contains(device) && evidence.is_server(*device)
+                })
+                .map(|(device, _)| device)
+                .collect();
+            (!servers.is_empty()).then_some(NewFileFirstSeen {
+                sha256,
+                at,
+                servers,
+            })
+        })
+        .collect()
+}
+
 /// Files with no allow coverage (or blocked) that reached at least the
 /// thresholds' number of new devices in the window ending at `now`.
 /// Without `current`, every file counts as unapproved.
@@ -428,45 +586,46 @@ pub fn propagation(
     now: Timestamp,
 ) -> Vec<Propagating> {
     let active = active_devices(evidence, now).len();
-    let window = i64::from(params.window_hours) * 3_600 * 1_000_000;
-    let from = now.unix_micros() - window;
-    let pct_devices = active.saturating_mul(usize::from(params.min_new_percent)) / 100;
-    let threshold = params.min_new_devices.min(pct_devices.max(1));
-    let mut first: BTreeMap<Sha256Hex, BTreeMap<HostId, Timestamp>> = BTreeMap::new();
-    let mut blocked: BTreeSet<Sha256Hex> = BTreeSet::new();
-    let mut note = |sha: Sha256Hex, d: HostId, t: Timestamp| {
-        let e = first.entry(sha).or_default().entry(d).or_insert(t);
-        *e = (*e).min(t);
-    };
-    for x in &evidence.executions {
-        note(x.sha256, x.device, x.at);
-        if x.blocked {
-            blocked.insert(x.sha256);
-        }
-    }
-    for (sha, list) in &evidence.sightings {
-        for s in list {
-            if let Some(t) = s.first_seen {
-                note(*sha, s.device, t);
-            }
-        }
-    }
+    let window = i64::from(params.window_hours).saturating_mul(3_600_000_000);
+    let from = now.unix_micros().saturating_sub(window);
+    let threshold = params.threshold(active);
+    let first = first_observations(evidence, now);
+    let blocked: BTreeSet<_> = evidence
+        .executions
+        .iter()
+        .filter(|x| x.blocked && x.at <= now && x.at.unix_micros() >= from)
+        .map(|x| x.sha256)
+        .collect();
     let mut out = Vec::new();
     for (sha, devices) in first {
         let f = evidence.files.get(&sha);
-        let allowed = match (current, f) {
-            (Some(e), Some(f)) => crate::recommend::draft::allows(e, f, None),
-            _ => false,
-        };
-        let is_blocked = blocked.contains(&sha);
-        if allowed && !is_blocked {
+        use crate::inbox::scan::{FileDecision, decide};
+        let decision = f.map_or(FileDecision::Unhandled, |facts| {
+            decide(
+                current,
+                facts,
+                evidence
+                    .sightings
+                    .get(&sha)
+                    .map(Vec::as_slice)
+                    .unwrap_or_default(),
+            )
+        });
+        let is_blocked = blocked.contains(&sha) || matches!(decision, FileDecision::Denied { .. });
+        let audit_or_learning = current.is_none_or(|e| {
+            matches!(
+                e.policy().mode,
+                palisade_policy::model::Mode::Audit | palisade_policy::model::Mode::Learning
+            )
+        });
+        if !is_blocked && (!audit_or_learning || matches!(decision, FileDecision::Allowed { .. })) {
             continue;
         }
         let new_devices = devices
             .values()
             .filter(|t| t.unix_micros() >= from && **t <= now)
             .count();
-        if new_devices < threshold.max(1) {
+        if new_devices < threshold {
             continue;
         }
         let mut timeline: Vec<(Timestamp, HostId)> =
@@ -525,17 +684,24 @@ pub struct MeterReport {
     /// The files the meter matched.
     pub files: Vec<Sha256Hex>,
     /// Executions in the window (module loads are not executions).
-    pub executions: usize,
+    pub executions: u64,
+    /// Occurrences in batches crossing a requested interval boundary. The wire
+    /// format has no individual timestamps. Such batches count at their last observation.
+    #[serde(default)]
+    pub boundary_occurrences: u64,
     /// Distinct users.
     pub unique_users: usize,
-    /// The most users running it on one day.
+    /// The most users observed on one day. Batch counts belong to their last observed day.
     pub peak_daily_users: usize,
     /// Executions per day, by the day's first second (Unix seconds).
-    pub by_day: BTreeMap<i64, usize>,
+    pub by_day: BTreeMap<i64, u64>,
     /// Executions per user.
-    pub by_user: BTreeMap<String, usize>,
+    pub by_user: BTreeMap<String, u64>,
     /// Executions per device.
-    pub by_device: BTreeMap<String, usize>,
+    pub by_device: BTreeMap<String, u64>,
+    /// Executions attributed to enrolled groups by the server.
+    #[serde(default)]
+    pub by_group: BTreeMap<Uuid7, u64>,
 }
 
 fn meter_files(
@@ -606,15 +772,28 @@ pub fn meter(
     for x in evidence
         .executions
         .iter()
-        .filter(|x| !x.load && files.contains(&x.sha256) && x.at >= from && x.at < until)
+        .filter(|x| !x.prevented && !x.load && files.contains(&x.sha256))
     {
-        r.executions += 1;
-        let day = x.at.unix_micros().div_euclid(DAY) * 86_400;
-        *r.by_day.entry(day).or_default() += 1;
-        *r.by_device.entry(x.device.0.to_string()).or_default() += 1;
+        let (first, last, count) = x.observations();
+        if from >= until || first >= until || last < from {
+            continue;
+        }
+        if first < from || last >= until {
+            r.boundary_occurrences = r.boundary_occurrences.saturating_add(count);
+        }
+        if last >= until {
+            continue;
+        }
+        r.executions = r.executions.saturating_add(count);
+        let day = last.unix_micros().div_euclid(DAY) * 86_400;
+        let per_day = r.by_day.entry(day).or_default();
+        *per_day = per_day.saturating_add(count);
+        let per_device = r.by_device.entry(x.device.0.to_string()).or_default();
+        *per_device = per_device.saturating_add(count);
         if let Some(u) = &x.user {
             users.insert(u.clone());
-            *r.by_user.entry(u.clone()).or_default() += 1;
+            let per_user = r.by_user.entry(u.clone()).or_default();
+            *per_user = per_user.saturating_add(count);
             daily.entry(day).or_default().insert(u.clone());
         }
     }
@@ -647,6 +826,9 @@ impl MeterReport {
         }
         for (d, n) in &self.by_device {
             let _ = writeln!(out, "\"device\",{},\"{n}\"", csv_field(d));
+        }
+        for (g, n) in &self.by_group {
+            let _ = writeln!(out, "\"group\",\"{g}\",\"{n}\"");
         }
         out
     }
@@ -691,16 +873,19 @@ pub fn usage(reports: &[DeviceHits], now: Timestamp) -> BTreeMap<RuleId, RuleUsa
         let Some(at) = proto_time(r.report.at) else {
             continue;
         };
+        if at > now {
+            continue;
+        }
         for h in &r.report.rules {
             let u = out.entry(h.rule_id).or_default();
             if within(at, now, 7) {
-                u.hits_7d += h.hits_since_report;
+                u.hits_7d = u.hits_7d.saturating_add(h.hits_since_report);
             }
             if within(at, now, 30) {
-                u.hits_30d += h.hits_since_report;
+                u.hits_30d = u.hits_30d.saturating_add(h.hits_since_report);
             }
             if within(at, now, 90) {
-                u.hits_90d += h.hits_since_report;
+                u.hits_90d = u.hits_90d.saturating_add(h.hits_since_report);
             }
             if let Some(t) = h.last_matched_at.and_then(proto_time) {
                 u.last_hit = Some(u.last_hit.map_or(t, |l| l.max(t)));
@@ -731,6 +916,8 @@ pub enum Flag {
     OverBroad,
     /// Another rule always decides first, or it duplicates one.
     Redundant,
+    /// An expired temporary allow or exception remains enabled in the document.
+    ExceptionAgeing,
     /// It covers a file now flagged as risky.
     RiskyCoverage,
 }
@@ -862,6 +1049,14 @@ pub fn hygiene(
                     },
                 ));
             }
+            if rule.action.kind().permits()
+                && rule.expires_at.is_some_and(|expiry| expiry.0 <= secs)
+            {
+                notes.push((
+                    Flag::ExceptionAgeing,
+                    "enabled allow past its expiry".to_owned(),
+                ));
+            }
             if analysis::due(rule).is_some_and(|d| d < today) {
                 notes.push((Flag::Stale, "past its review date".to_owned()));
             }
@@ -893,6 +1088,9 @@ pub fn hygiene(
     }
 }
 
+pub mod alerts;
+pub mod inventory;
+pub(crate) mod inventory_alerts;
 pub mod routes;
 
 #[cfg(test)]

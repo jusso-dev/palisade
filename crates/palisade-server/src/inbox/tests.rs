@@ -274,6 +274,30 @@ fn the_scan_lists_what_no_rule_handles_ranked_by_risk() {
 }
 
 #[test]
+fn reported_server_os_and_enforced_blocks_are_scoped_observations() {
+    let mut ev = evidence();
+    let before = run_scan(&ev, None, at(DAY_SECS));
+    let mut observed = crate::apps::fixture::event("agent.started", 1, json!({}));
+    observed.ts = at(0);
+    observed.host.os = Some(palisade_proto::events::Name::new("Windows Server 2022").unwrap());
+    ev.add_event(&observed);
+    ev.executions[0].blocked = true;
+    ev.executions[0].prevented = true;
+    let after = run_scan(&ev, None, at(DAY_SECS));
+    assert_eq!(has(&after, 1).unwrap().kind, Kind::Blocked);
+    let target = has(&after, 2).unwrap();
+    assert!(target.signals.server_device);
+    assert_eq!(
+        target.score,
+        has(&before, 2).unwrap().score + u64::from(Weights::default().server_device)
+    );
+    observed.ts = at(3 * DAY_SECS);
+    observed.host.os = Some(palisade_proto::events::Name::new("Windows 11 Enterprise").unwrap());
+    ev.add_event(&observed);
+    assert!(!ev.is_server(device(1)));
+}
+
+#[test]
 fn without_a_policy_nothing_is_decided() {
     let ev = evidence();
     let s = run_scan(&ev, None, at(DAY_SECS));
@@ -305,6 +329,62 @@ fn an_empty_scope_is_fully_covered_and_old_executions_do_not_count() {
 }
 
 #[test]
+fn tenant_coverage_counts_shared_subjects_once_and_checks_each_groups_policy() {
+    let ev = evidence();
+    let applications = apps(&ev);
+    let weights = Weights::default();
+    let scan_group = |n: u32, policy: &PolicyDocument| {
+        let validated = policy.clone().validate().unwrap();
+        let evaluator = Evaluator::new(&validated).unwrap();
+        scan(
+            &ev,
+            &Scope {
+                group: Some(uuid(n)),
+                devices: Some([device(n)].into()),
+            },
+            &Inputs {
+                applications: &applications,
+                current: Some(&evaluator),
+                catalogue: None,
+                propagating: &[],
+                lookback: None,
+                weights: &weights,
+            },
+            at(DAY_SECS),
+        )
+    };
+    let mut tenant = super::tenant::TenantCoverage::default();
+    tenant.include(scan_group(1, &policy(&[1, 2], &[3, 4])));
+    tenant.include(scan_group(2, &policy(&[4], &[3])));
+    let c = tenant.finish();
+    assert_eq!(c.group, None);
+    assert!(c.policy);
+    assert_eq!(
+        (
+            c.apps_detected,
+            c.apps_decided,
+            c.apps_denied,
+            c.apps_unmanaged
+        ),
+        (4, 2, 1, 2)
+    );
+    assert_eq!((c.files_detected, c.files_decided), (4, 2));
+    assert_eq!(
+        (
+            c.executions,
+            c.executions_decided,
+            c.executions_allowed,
+            c.executions_denied
+        ),
+        (24, 18, 9, 9)
+    );
+    assert_eq!((c.devices, c.devices_decided), (2, 1));
+    assert!((c.coverage_pct - 50.0).abs() < 1e-9);
+    assert!((c.executions_decided_pct - 75.0).abs() < 1e-9);
+    assert!((c.executions_covered_pct - 37.5).abs() < 1e-9);
+}
+
+#[test]
 fn a_scope_counts_only_its_devices() {
     let ev = evidence();
     let a = apps(&ev);
@@ -328,6 +408,29 @@ fn a_scope_counts_only_its_devices() {
         !has(&s, 3).unwrap().signals.user_writable,
         "device 3 is out of scope"
     );
+}
+
+#[test]
+fn a_groups_catalogue_assessment_uses_only_its_observed_application_members() {
+    let mut fleet = Ev::default();
+    for (n, device) in [(1, 1), (2, 2)] {
+        let file = Rec::pe(sha(n), "exe")
+            .signed("Vendor", "Suite")
+            .product("Vendor", "Suite", "1.0.0.0");
+        fleet = fleet.file(&file, &format!(r"{PF}\Suite\{n}.exe"), &[device]);
+    }
+    let mut evidence = fleet.build();
+    let mut applications = apps(&evidence);
+    assert_eq!(applications.len(), 1);
+    assert_eq!(applications[0].members.len(), 2);
+    super::routes::scope_evidence(&mut evidence, &mut applications, &[device(1)].into());
+    let members: Vec<_> = applications[0].members.iter().map(|m| m.sha256).collect();
+    assert_eq!(members, [sha(1)]);
+    assert!(
+        evidence.files.contains_key(&sha(2)),
+        "wider rule coverage remains checkable"
+    );
+    assert!(evidence.devices_of(&sha(2)).is_empty());
 }
 
 #[test]
@@ -370,6 +473,7 @@ fn signals_from_propagation_lookback_and_masquerade_raise_the_kind_and_score() {
         user: None,
         blocked: true,
         prevented: false,
+        aggregate: None,
     });
     let a = apps(&ev);
     let w = Weights::default();
@@ -397,6 +501,10 @@ fn signals_from_propagation_lookback_and_masquerade_raise_the_kind_and_score() {
     assert_eq!(has(&s, 3).unwrap().kind, Kind::Blocked);
     assert_eq!(has(&s, 3).unwrap().would_block, 4);
     assert!(has(&s, 4).unwrap().signals.masquerade);
+    assert_eq!(
+        has(&s, 4).unwrap().signals.masquerade_max,
+        ev.files[&sha(4)].masquerade
+    );
 }
 
 fn lookback_report(blocked: Sha256Hex) -> crate::lookback::Report {
@@ -406,6 +514,7 @@ fn lookback_report(blocked: Sha256Hex) -> crate::lookback::Report {
         window: (0, 1),
         params: ReadinessParams::default(),
         totals: Totals::default(),
+        by_day: std::collections::BTreeMap::new(),
         by_class: std::collections::BTreeMap::new(),
         unreplayable: 0,
         replay_mismatches: 0,
@@ -668,7 +777,7 @@ fn snoozes_and_ignores_end_and_ignores_reopen_on_change() {
     act(
         &mut ignored,
         Triage::Ignore {
-            until: at(10 * DAY_SECS),
+            until: Some(at(10 * DAY_SECS)),
             reopen_on_change: true,
         },
         "ann",
@@ -680,7 +789,7 @@ fn snoozes_and_ignores_end_and_ignores_reopen_on_change() {
     act(
         &mut forever,
         Triage::Ignore {
-            until: at(10 * DAY_SECS),
+            until: Some(at(10 * DAY_SECS)),
             reopen_on_change: false,
         },
         "ann",
@@ -709,6 +818,7 @@ fn snoozes_and_ignores_end_and_ignores_reopen_on_change() {
             user: None,
             blocked: false,
             prevented: false,
+            aggregate: None,
         });
     }
     let s2 = run_scan(&more, None, now);
@@ -756,7 +866,7 @@ fn triage_actions_are_attributed_and_checked() {
     let mut i = item.clone();
     let until = at(5 * DAY_SECS);
     let ignore = Triage::Ignore {
-        until,
+        until: Some(until),
         reopen_on_change: true,
     };
     // A reason is required, and the date must be ahead but not too far.
@@ -768,7 +878,7 @@ fn triage_actions_are_attributed_and_checked() {
         act(
             &mut i,
             Triage::Ignore {
-                until: now,
+                until: Some(now),
                 reopen_on_change: true
             },
             "ann",
@@ -781,7 +891,7 @@ fn triage_actions_are_attributed_and_checked() {
         act(
             &mut i,
             Triage::Ignore {
-                until: at(400 * DAY_SECS),
+                until: Some(at(400 * DAY_SECS)),
                 reopen_on_change: true
             },
             "ann",
@@ -871,6 +981,7 @@ fn review_items(ev: &Evidence, apps: &[Application]) -> Vec<review::Item> {
             }),
             destination: Destination {
                 group: Some(group_id()),
+                allowlist: None,
                 global: false,
                 devices: 2,
             },
@@ -1183,17 +1294,47 @@ async fn the_memory_store_keeps_tenants_apart_and_refuses_stale_writes() {
 
 #[tokio::test]
 async fn bulk_approval_through_review_drives_coverage_to_100_percent() {
-    let ev = evidence();
+    let mut observations = Ev::default();
+    let mut events = Vec::new();
+    for n in 1..=50u8 {
+        let name = format!("Application {n}");
+        let vendor = format!("Vendor {n}");
+        let file = format!("application{n}.exe");
+        let path = format!(r"{PF}\App{n}\{file}");
+        let rec = Rec::pe(sha(n), "exe")
+            .name(&file)
+            .signed(&vendor, &name)
+            .product(&vendor, &name, "1.0.0.0");
+        observations = observations.file(&rec, &path, &[1, 2]);
+        for dev in [1u32, 2] {
+            observations = observations.runs(sha(n), dev, 3);
+            events.push(crate::apps::fixture::event("exec.decision", dev, json!({
+                "event_id": uuid(0x0e00_0000 + u32::from(n) * 2 + dev).to_string(),
+                "file": {"path_normalised":path,"hashes":{"sha256":sha(n)},
+                         "device_type":"fixed","user_writable_location":false,
+                         "signers":[{"publisher":vendor,"chain_valid":true}],
+                         "version_info":{"product_name":name,"original_filename":file,"file_version":"1.0.0.0"}}
+            })));
+        }
+    }
+    let mut ev = observations.build();
+    for execution in &mut ev.executions {
+        if execution.device == device(2) {
+            execution.at = at(3 * DAY_SECS);
+        }
+    }
     let a = apps(&ev);
-    let now = at(DAY_SECS);
-    let published = policy(&[], &[4]);
+    let now = at(4 * DAY_SECS);
+    let published = policy(&[], &[]);
     let inbox = MemoryInbox::default();
     let reviews = MemoryReview::default();
     let t = tenant(1);
 
-    // The inbox after learning: 1, 2 and 3 unmanaged, 4 denied.
+    // Each product appears once despite its sightings on two devices.
     let s = run_scan(&ev, Some(&published), now);
-    assert_eq!(s.coverage.apps_unmanaged, 3);
+    assert_eq!(s.coverage.apps_unmanaged, 50);
+    assert_eq!(s.candidates.len(), 50);
+    assert!(s.candidates.windows(2).all(|w| w[0].score >= w[1].score));
     let r = refreshed(&[], &s, now);
     inbox.commit(t, r.items, r.entries).await.unwrap();
 
@@ -1201,21 +1342,42 @@ async fn bulk_approval_through_review_drives_coverage_to_100_percent() {
     let validated = published.clone().validate().unwrap();
     let e = Evaluator::new(&validated).unwrap();
     let recs = recommend(&ev, &a, Some(&e), &Config::default(), now, &mut ids()).recommendations;
+    let destination = Destination {
+        group: Some(group_id()),
+        allowlist: None,
+        global: false,
+        devices: 2,
+    };
+    let settings = crate::recommend::guard::Settings::default();
     let checked: Vec<review::Checked<'_>> = recs
         .iter()
-        .map(|r| review::Checked {
-            recommendation: r,
-            guardrails: vec![],
-            simulation: Some(Simulation {
-                events: 6,
-                newly_allowed: 6,
-                ..Simulation::default()
-            }),
-            destination: Destination {
-                group: Some(group_id()),
-                global: false,
-                devices: 2,
-            },
+        .map(|rec| {
+            let files = rec.evidence.files.iter().copied().collect();
+            let simulation = crate::recommend::guard::simulate(
+                &validated,
+                &rec.chosen.rules,
+                &files,
+                &events,
+                &mut ids(),
+            )
+            .unwrap();
+            let context = crate::recommend::guard::Context {
+                evidence: &ev,
+                current: Some(&e),
+                destination: &destination,
+                simulation: Some(&simulation),
+                catalogue: None,
+                malicious_files: None,
+                provenance: None,
+            };
+            let guardrails = crate::recommend::guard::check(rec, &context, &settings);
+            assert!(guardrails.is_empty(), "{guardrails:?}");
+            review::Checked {
+                recommendation: rec,
+                guardrails,
+                simulation: Some(simulation),
+                destination: destination.clone(),
+            }
         })
         .collect();
     let intake = review::intake(&[], &checked, uuid(900), now, &mut ids());
@@ -1281,7 +1443,7 @@ async fn bulk_approval_through_review_drives_coverage_to_100_percent() {
         now,
         &mut ids(),
     );
-    assert_eq!(r.items.len(), 3);
+    assert_eq!(r.items.len(), 50);
     assert!(
         r.items
             .iter()
@@ -1299,3 +1461,225 @@ async fn bulk_approval_through_review_drives_coverage_to_100_percent() {
         ]
     ));
 }
+
+#[test]
+fn explicit_identity_selection_preserves_inventory_only_evidence() {
+    let mut ev = evidence();
+    ev.executions.clear();
+    let a = apps(&ev);
+    let now = at(DAY_SECS);
+    let base = policy(&[], &[]).validate().unwrap();
+    let evaluator = Evaluator::new(&base).unwrap();
+    let default_run = recommend(
+        &ev,
+        &a,
+        Some(&evaluator),
+        &Config::default(),
+        now,
+        &mut ids(),
+    );
+    assert!(default_run.recommendations.is_empty());
+    for identity in [
+        crate::recommend::Identity::Hash,
+        crate::recommend::Identity::PublisherProduct,
+    ] {
+        let config = Config {
+            selected: Some([sha(1)].into()),
+            allowed: [identity].into(),
+            ..Config::default()
+        };
+        let report = recommend(&ev, &a, Some(&evaluator), &config, now, &mut ids());
+        assert_eq!(report.recommendations.len(), 1);
+        let rec = &report.recommendations[0];
+        assert_eq!(rec.chosen.identity, identity);
+        assert_eq!(rec.evidence.files, vec![sha(1)]);
+        assert_eq!(rec.evidence.executions, 0);
+        assert!(!rec.evidence.asserted);
+    }
+}
+
+#[test]
+fn views_keep_ranked_item_ids_and_use_only_observed_dimensions() {
+    let now = at(DAY_SECS);
+    let ev = evidence();
+    let scan = run_scan(&ev, None, now);
+    let items = refreshed(&[], &scan, now).items;
+    let filter = views::Filters::parse(Some(
+        "view=device&kind=unmanaged&status=open&signed=true&publisher=Vendor",
+    ))
+    .unwrap();
+    let matching: Vec<_> = items
+        .iter()
+        .filter(|i| filter.matches(i))
+        .cloned()
+        .collect();
+    assert_eq!(matching.len(), 2);
+    let view = filter.response(matching);
+    assert_eq!(
+        view["groups"][device(1).0.to_string()]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    assert_eq!(
+        view["groups"][device(2).0.to_string()]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    assert!(view["groups"].get(device(3).0.to_string()).is_none());
+    let filter = views::Filters::parse(Some("location=user_profile&signed=false")).unwrap();
+    assert_eq!(items.iter().filter(|i| filter.matches(i)).count(), 1);
+    let old = serde_json::to_value(&items[0]).unwrap();
+    let mut legacy = old.as_object().unwrap().clone();
+    legacy.remove("dimensions");
+    let item: Item = serde_json::from_value(serde_json::Value::Object(legacy)).unwrap();
+    let filter = views::Filters::parse(Some("view=file")).unwrap();
+    assert!(
+        filter.response(vec![item])["groups"]
+            .as_object()
+            .is_some_and(|g| !g.is_empty())
+    );
+    for bad in [
+        "signed=yes",
+        "unknown=filter",
+        "kind=missing",
+        "kind=blocked&kind=unmanaged",
+        "since=2026-12-01T00:00:00Z&until=2026-01-01T00:00:00Z",
+    ] {
+        assert!(views::Filters::parse(Some(bad)).is_err());
+    }
+}
+
+#[test]
+fn indefinite_ignore_can_reopen_on_a_new_device_at_constant_count() {
+    let now = at(DAY_SECS);
+    let mut scan = run_scan(&evidence(), None, now);
+    let mut item = refreshed(&[], &scan, now).items.remove(0);
+    let old = item.clone();
+    let action = serde_json::from_value(json!({"type":"ignore"})).unwrap();
+    act(
+        &mut item,
+        action,
+        "reviewer",
+        Some("await a new device"),
+        now,
+    )
+    .unwrap();
+    let candidate = scan
+        .candidates
+        .iter_mut()
+        .find(|c| c.key == item.key)
+        .unwrap();
+    let count = candidate.dimensions.devices.len();
+    candidate.dimensions.devices.pop_first();
+    candidate.dimensions.devices.insert(device(10));
+    assert_eq!(candidate.dimensions.devices.len(), count);
+    assert_eq!(refreshed(&[item], &scan, now).items[0].status, Status::Open);
+    let mut forever = old;
+    let action =
+        serde_json::from_value(json!({"type":"ignore", "reopen_on_change": false})).unwrap();
+    act(
+        &mut forever,
+        action,
+        "reviewer",
+        Some("retired application"),
+        now,
+    )
+    .unwrap();
+    let later = refreshed(&[forever], &scan, at(800 * DAY_SECS));
+    assert!(
+        later
+            .items
+            .iter()
+            .all(|i| i.status == Status::Ignored || i.opened_at == at(800 * DAY_SECS))
+    );
+}
+
+#[test]
+fn learning_and_request_events_link_to_one_subject_without_inventing_executions() {
+    let file = json!({"path_normalised": "C:\\Tools\\tool.ps1", "object_type": "script.powershell", "hashes":{"sha256":sha(1)}});
+    let learning = crate::apps::fixture::event(
+        "learning.item",
+        1,
+        json!({
+            "schema_version":"1.5.0","category":"policy","action":"learn","outcome":"info",
+            "file":file,"learning":{"status":"not_learned","location":"unknown","count":5,"first_seen":at(0)}
+        }),
+    );
+    let request = crate::apps::fixture::event(
+        "approval.requested",
+        1,
+        json!({
+            "event_id":uuid(998),"category":"approval","file":file,"approval":{"request_id":uuid(999)}
+        }),
+    );
+    let mut ev = Evidence::default();
+    context::add_learning_sighting(&mut ev, &learning);
+    let mut scan = run_scan(&ev, None, at(DAY_SECS));
+    context::link_events(&mut scan, &[request, learning.clone()]);
+    assert_eq!(scan.coverage.files_detected, 1);
+    assert_eq!(scan.coverage.executions, 0);
+    let item = &refreshed(&[], &scan, at(DAY_SECS)).items[0];
+    assert_eq!(item.kind, Kind::NotLearned);
+    assert_eq!(item.linked.related_request_ids, [uuid(999)].into());
+    assert_eq!(
+        item.dimensions.sources,
+        [
+            EvidenceSource::FileSighting,
+            EvidenceSource::Learning,
+            EvidenceSource::ApprovalRequest
+        ]
+        .into()
+    );
+    assert!(
+        super::views::Filters::parse(Some("source=learning"))
+            .unwrap()
+            .matches(item)
+    );
+    assert_eq!(
+        draft::object_type(&ev.files[&sha(1)]).unwrap().to_string(),
+        "script.powershell"
+    );
+    let mut newer = learning.clone();
+    newer.ts = at(2 * DAY_SECS);
+    newer.learning.as_mut().unwrap().status = palisade_proto::events::LearningStatus::Learned;
+    let mut next = run_scan(&ev, None, at(2 * DAY_SECS));
+    context::link_events(&mut next, &[newer, learning]);
+    assert_eq!(next.candidates[0].kind, Kind::Unmanaged);
+}
+
+#[test]
+fn a_held_recommendation_is_linked_only_in_its_destination_group() {
+    let ev = evidence();
+    let scan = run_scan(&ev, None, at(0));
+    let mut reviews = review_items(&ev, &apps(&ev));
+    reviews[0].status = review::Status::Held;
+    reviews[1].status = review::Status::Held;
+    reviews[1].destination.group = Some(uuid(123));
+    let projected = refresh(
+        &[],
+        &scan,
+        &reviews,
+        Some(group_id()),
+        &Escalation::default(),
+        at(0),
+        &mut ids(),
+    );
+    let matches: Vec<_> = projected
+        .items
+        .iter()
+        .filter(|i| {
+            views::Filters::parse(Some("kind=held_recommendation"))
+                .unwrap()
+                .matches(i)
+        })
+        .collect();
+    assert_eq!(matches.len(), 1);
+    assert_eq!(matches[0].linked.held_reviews, [reviews[0].id].into());
+}
+
+#[path = "pilot.rs"]
+mod pilot;

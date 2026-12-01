@@ -11,6 +11,7 @@ Appears at: `/process`.
 | Field | Type | Required | Default | Constraints | Since | Description |
 |---|---|---|---|---|---|---|
 | `cmdline` | string | no |  | 1 to 32767 characters | 1.0.0 | The command line. Collected only when permitted, and redacted by default (#228). |
+| `emulated` | boolean | no |  |  | 1.7.0 | Whether the OS reported this process running under emulation. |
 | `grandparent` | [`ProcessSummary`](process-summary.md) | no |  |  | 1.0.0 | A summary of the grandparent process. |
 | `hashes` | [`Hashes`](hashes.md) | no |  |  | 1.0.0 | The image's digests. |
 | `image_path` | string | no |  | 1 to 32767 characters | 1.0.0 | The image path as reported, for example a device path. |
@@ -20,6 +21,7 @@ Appears at: `/process`.
 | `owner_sid` | [`Sid`](types.md#sid) | no |  |  | 1.0.0 | The SID of the process owner. |
 | `parent` | [`ParentProcess`](parent-process.md) | no |  |  | 1.0.0 | The parent process, with the same fields. |
 | `pid` | integer | no |  | at least 0; format `uint32` | 1.0.0 | The process ID. |
+| `process_arch` | [`ProcessArch`](types.md#processarch) | no |  |  | 1.7.0 | Architecture observed on the running process handle. |
 | `process_key` | string | no |  | 1 to 256 characters | 1.0.0 | A key that identifies the process uniquely on the device, assigned by the agent's process tracker (#59). Process IDs are reused; this is not. |
 | `signers` | array of [`Signer`](signer.md) | no |  | at most 64 items | 1.0.0 | The image's signatures, leaf first. |
 | `token_elevation_type` | [`TokenElevationType`](types.md#tokenelevationtype) | no |  |  | 1.0.0 | The token elevation type. |

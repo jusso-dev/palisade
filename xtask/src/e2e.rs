@@ -216,6 +216,14 @@ fn run_in(bin: &Path, dir: &Path) -> Result<String, String> {
         if out.status.success() {
             let (uploaded, device) =
                 parse_agent(&last).ok_or_else(|| format!("unexpected agent output:\n{last}"))?;
+            if !last
+                .lines()
+                .any(|line| line == "palisade-agent: checkin=grpc events=grpc")
+            {
+                return Err(format!(
+                    "the development server and agent did not use primary gRPC for both requests: {last}"
+                ));
+            }
             let text = std::fs::read_to_string(&banner.events)
                 .map_err(|e| format!("cannot read {}: {e}", banner.events.display()))?;
             let (stored, stored_device) = check_events(&text)?;

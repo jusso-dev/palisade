@@ -104,6 +104,8 @@ struct DeviceRow {
     cert_serial: Vec<u8>,
     key_protection: String,
     hostname: String,
+    vdi_clone: bool,
+    template_id: Option<Uuid>,
     enrolled_at_micros: i64,
     last_seen_micros: Option<i64>,
     revoked: bool,
@@ -119,6 +121,11 @@ impl DeviceRow {
             serial: self.cert_serial,
             key_protection: parse_protection(&self.key_protection)?,
             hostname: self.hostname,
+            vdi_clone: self.vdi_clone,
+            template_id: self
+                .template_id
+                .map(|id| uuid7(id, "device.template_id").map(HostId))
+                .transpose()?,
             enrolled_at: ts(self.enrolled_at_micros, "device.enrolled_at")?,
             last_seen: self
                 .last_seen_micros
@@ -366,12 +373,13 @@ impl PgEnrolStore {
         sqlx::query(
             "INSERT INTO palisade.device
                 (tenant_id, id, group_id, key_sha256, cert_serial, key_protection,
-                 hostname, enrolled_at, last_seen, revoked)
+                 hostname, enrolled_at, last_seen, revoked, vdi_clone, template_id)
              VALUES ($1, $2, $3, $4, $5, $6, $7,
                  'epoch'::timestamptz + $8 * interval '1 microsecond',
                  CASE WHEN $9::bigint IS NULL THEN NULL
                       ELSE 'epoch'::timestamptz + $9 * interval '1 microsecond' END,
-                 $10)",
+                 $10, $11, (SELECT id FROM palisade.device
+                    WHERE $11 AND tenant_id=$1 AND group_id=$3 AND id=$12 AND id<>$2))",
         )
         .bind(t)
         .bind(d)
@@ -383,6 +391,8 @@ impl PgEnrolStore {
         .bind(device.enrolled_at.unix_micros())
         .bind(device.last_seen.map(Timestamp::unix_micros))
         .bind(device.revoked)
+        .bind(device.vdi_clone)
+        .bind(device.template_id.map(|id| uuid(id.0)))
         .execute(tx.conn())
         .await?;
 
@@ -416,7 +426,7 @@ impl PgEnrolStore {
         let mut tx = self.db.tenant_tx(&scope(tenant)).await?;
         let row: Option<DeviceRow> = sqlx::query_as(
             "SELECT tenant_id, id, group_id, key_sha256, cert_serial, key_protection,
-                    hostname,
+                    hostname, vdi_clone, template_id,
                     (EXTRACT(EPOCH FROM enrolled_at) * 1000000)::bigint AS enrolled_at_micros,
                     (EXTRACT(EPOCH FROM last_seen) * 1000000)::bigint AS last_seen_micros,
                     revoked
@@ -446,7 +456,7 @@ impl PgEnrolStore {
         let mut tx = self.db.tenant_tx(&scope(tenant)).await?;
         let row: Option<DeviceRow> = sqlx::query_as(
             "SELECT tenant_id, id, group_id, key_sha256, cert_serial, key_protection,
-                    hostname,
+                    hostname, vdi_clone, template_id,
                     (EXTRACT(EPOCH FROM enrolled_at) * 1000000)::bigint AS enrolled_at_micros,
                     (EXTRACT(EPOCH FROM last_seen) * 1000000)::bigint AS last_seen_micros,
                     revoked
@@ -539,15 +549,40 @@ impl PgEnrolStore {
         device: HostId,
         now: Timestamp,
     ) -> Result<bool, DbError> {
+        self.touch_with_origin(tenant, device, now, None).await
+    }
+
+    /// Records an authenticated check-in and links its claimed template
+    /// when the two enrolled devices share a tenant and group.
+    ///
+    /// # Errors
+    ///
+    /// [`DbError`] on database failure.
+    pub async fn touch_with_origin(
+        &self,
+        tenant: TenantId,
+        device: HostId,
+        now: Timestamp,
+        origin: Option<palisade_proto::comms::ImageOrigin>,
+    ) -> Result<bool, DbError> {
+        let template = match origin {
+            Some(palisade_proto::comms::ImageOrigin::Template(id)) => Some(uuid(id.0)),
+            _ => None,
+        };
         let mut tx = self.db.tenant_tx(&scope(tenant)).await?;
         let res = sqlx::query(
-            "UPDATE palisade.device
-             SET last_seen = 'epoch'::timestamptz + $3 * interval '1 microsecond'
-             WHERE tenant_id = $1 AND id = $2",
+            "UPDATE palisade.device AS child
+             SET last_seen = 'epoch'::timestamptz + $3 * interval '1 microsecond',
+                 vdi_clone = child.vdi_clone OR $4,
+                 template_id = COALESCE(child.template_id, (SELECT t.id FROM palisade.device t
+                    WHERE t.tenant_id=child.tenant_id AND t.group_id=child.group_id AND t.id=$5 AND t.id<>child.id))
+             WHERE child.tenant_id = $1 AND child.id = $2 AND NOT child.revoked",
         )
         .bind(uuid(tenant.0))
         .bind(uuid(device.0))
         .bind(now.unix_micros())
+        .bind(origin.is_some())
+        .bind(template)
         .execute(tx.conn())
         .await?;
         tx.commit().await?;

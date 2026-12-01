@@ -94,6 +94,9 @@ fn read_record(process: &Process, key: ProcessKey) -> Result<ProcessRecord> {
     };
     Ok(ProcessRecord {
         key,
+        machine: process
+            .machines()
+            .and_then(|(guest, native)| nt::process_machine(guest, native)),
         parent_pid,
         image_path,
         command_line,

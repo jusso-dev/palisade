@@ -15,7 +15,9 @@
 param(
   [Parameter(Mandatory)] [string] $Current,
   [Parameter(Mandatory)] [string] $Next,
-  [Parameter(Mandatory)] [ValidateSet('x64', 'arm64')] [string] $Arch
+  [Parameter(Mandatory)] [ValidateSet('x64', 'arm64')] [string] $Arch,
+  [switch] $RequireServerCore2022,
+  [switch] $ContainerLayer
 )
 
 Set-StrictMode -Version Latest
@@ -136,7 +138,7 @@ $script:RunKey = $null
 function RunValue { RegValue "HKLM:\$script:RunKey" 'Palisade' }
 # Server Core has no desktop shell: the package never starts the notifier
 # there (#68). The hosted runners have a desktop, so this is the usual
-# path; a Server Core VM (#26) takes the other.
+# path; the Server Core container takes the other.
 $script:ServerCore = $false
 function NotifierExpected { -not $script:ServerCore }
 
@@ -161,6 +163,12 @@ $NewVersion = MsiProperty $NextMsi 'ProductVersion'
 $script:RunKey = (MsiQuery $CurrentMsi "SELECT ``Key`` FROM ``Registry`` WHERE ``Name`` = 'Palisade'")[0]
 $osKey = (MsiQuery $CurrentMsi "SELECT ``Key`` FROM ``RegLocator`` WHERE ``Name`` = 'InstallationType'")[0]
 $script:ServerCore = (RegValue "HKLM:\$osKey" 'InstallationType') -eq 'Server Core'
+if ($ContainerLayer -and -not $RequireServerCore2022) { throw 'ContainerLayer requires the Server Core 2022 guest' }
+if ($RequireServerCore2022) {
+  if (-not $script:ServerCore -or (RegValue "HKLM:\$osKey" 'CurrentBuildNumber') -ne '20348') {
+    throw 'expected Windows Server Core 2022, build 20348'
+  }
+}
 Write-Host "installation type: $(RegValue "HKLM:\$osKey" 'InstallationType')"
 Write-Host "package $CurrentMsi ($OldVersion), upgrade $NextMsi ($NewVersion), upgrade code $UpgradeCode"
 
@@ -258,14 +266,56 @@ Check ($r.Code -eq 1603) 'a non-HTTPS SERVER_URL is refused'
 Check ((Installed $UpgradeCode).Count -eq 0) 'nothing is installed after a refused install'
 
 # --- Install --------------------------------------------------------------
-$r = Msiexec 'install' @('/i', "`"$CurrentMsi`"", 'SERVER_URL=https://palisade.invalid/', "ENROLL_TOKEN=$Canary", 'GROUP_KEY=smoke', 'PROXY=system')
+$installArgs = @('/i', "`"$CurrentMsi`"", 'SERVER_URL=https://palisade.invalid/', 'GROUP_KEY=smoke', 'PROXY=system')
+$r = Msiexec 'install' ($installArgs + "ENROLL_TOKEN=$Canary")
+$tokenStored = $r.Code -eq 0
+if ($ContainerLayer -and -not $tokenStored) {
+  # Windows container layers may not expose a physical volume whose file-owner
+  # evidence this agent trusts. Only the token handoff can take this path.
+  $details = Get-Content -Raw -LiteralPath $r.Log
+  Require ($r.Code -eq 1603 -and $details.Contains('CustomAction StashEnrollToken returned actual error code 1')) 'filesystem bootstrap token refused by its checked custom action' $r
+  NoCanary $r.Log 'refused filesystem token'
+  Check ($details -match 'ENROLL_TOKEN = \*+') 'the refused token is masked in the verbose log'
+  Require ((Installed $UpgradeCode).Count -eq 0) 'refused token install rolled back' $r
+  $r = Msiexec 'install-without-filesystem-token' $installArgs
+}
 Require ($r.Code -eq 0) 'silent install succeeds' $r
 NoCanary $r.Log 'install'
-Check ((Get-Content -Raw $r.Log) -match 'ENROLL_TOKEN = \*+') 'the verbose log shows the token masked'
+if ($tokenStored) {
+  Check ((Get-Content -Raw $r.Log) -match 'ENROLL_TOKEN = \*+') 'the verbose log shows the token masked'
+}
 
 $svc = Get-CimInstance Win32_Service -Filter "Name = '$Service'"
 Require ($null -ne $svc) 'the service is registered' $null
 Check ($svc.State -eq 'Running') "the service is running ($($svc.State))"
+if ($script:ServerCore) {
+  $channels = @(& (Join-Path $env:SystemRoot 'System32\wevtutil.exe') el)
+  Require ($LASTEXITCODE -eq 0) 'Server Core lists its registered event channels' $null
+  $msiChannels = @($channels -like '*/MSI and Script')
+  Write-Host "Server Core registered MSI and Script channels: $($msiChannels.Count)"
+  if ($msiChannels.Count -eq 0) {
+    $journal = Join-Path $DataDir 'eventlog.sqlite3'
+    $snapshotPath = Join-Path $DataDir 'health.json'
+    $pipeline = $null
+    $serviceReady = (Get-Process -Id $svc.ProcessId).StartTime.ToUniversalTime().AddSeconds(5)
+    $deadline = [DateTime]::UtcNow.AddSeconds(80)
+    do {
+      if ((Test-Path -LiteralPath $journal) -and (Test-Path -LiteralPath $snapshotPath)) {
+        $snapshot = Get-Content -LiteralPath $snapshotPath -Raw | ConvertFrom-Json
+        # Use a sample from this process after a complete discovery interval.
+        $sample = ([DateTimeOffset]$snapshot.written_at).UtcDateTime
+        $journalReady = (Get-Item -LiteralPath $journal).CreationTimeUtc.AddSeconds(5)
+        if ($sample -ge $serviceReady -and $sample -ge $journalReady) {
+          $pipeline = $snapshot.detail.subsystems | Where-Object { $_.name -eq 'event-pipeline' } | Select-Object -First 1
+        }
+      }
+      if ($null -eq $pipeline) { Start-Sleep -Milliseconds 250 }
+    } while ($null -eq $pipeline -and [DateTime]::UtcNow -lt $deadline)
+    Require ($null -ne $pipeline) 'Server Core starts the native journal and reports pipeline health with MSI and Script absent' $null
+    $message = $pipeline.PSObject.Properties['message']
+    Check ($pipeline.status -ne 'fail' -and ($null -eq $message -or $message.Value -notlike '*MSI and Script*')) 'the absent optional channel causes no pipeline startup error'
+  }
+}
 Check ($svc.StartMode -eq 'Auto') 'the service starts automatically'
 Check (-not $svc.DelayedAutoStart) 'the service does not use delayed start (#56)'
 Check ($svc.StartName -eq 'LocalSystem') "the service runs as LocalSystem ($($svc.StartName))"
@@ -289,6 +339,10 @@ Check (((sc.exe qsidtype $Service) -join "`n") -match 'UNRESTRICTED') 'the servi
 
 foreach ($name in 'palisade-agent.exe', 'palisade-tray.exe', 'pal.exe') {
   $file = Join-Path $InstallDir $name
+  if ($name -eq 'palisade-tray.exe' -and $script:ServerCore) {
+    Check (-not (Test-Path $file)) 'Server Core omits the notifier binary'
+    continue
+  }
   Check (Test-Path $file) "$name is installed"
   $info = (Get-Item $file).VersionInfo
   Check ($info.CompanyName -eq 'Palisade Project' -and $info.ProductName -eq 'Palisade') "$name names the company and product"
@@ -322,16 +376,28 @@ Check ($keyAcl.AreAccessRulesProtected -and ($keyRules -join ',') -eq 'Allow:BUI
 Check ((Setting 'ServerUrl') -eq 'https://palisade.invalid/') 'SERVER_URL is stored'
 Check ($null -eq (Setting 'EnrollToken')) 'ENROLL_TOKEN is not written to the registry'
 $protected = Join-Path $DataDir 'enroll.token.dpapi'
-Check (Test-Path $protected) 'the enrolment token is stored for the agent'
-$bytes = [IO.File]::ReadAllBytes($protected)
-Check (-not ([Text.Encoding]::ASCII.GetString($bytes).Contains($Canary)) -and -not ([Text.Encoding]::Unicode.GetString($bytes).Contains($Canary))) 'the stored token is not in clear text'
-Add-Type -AssemblyName System.Security
-$entropy = [Text.Encoding]::ASCII.GetBytes('palisade-enroll-token-v1')
-$opened = [Security.Cryptography.ProtectedData]::Unprotect($bytes, $entropy, 'LocalMachine')
-Check ([Text.Encoding]::ASCII.GetString($opened) -eq $Canary) 'the stored token is the one given, protected for this machine'
-$tokenAcl = Get-Acl $protected
-$tokenRules = @($tokenAcl.Access | ForEach-Object { "$($_.AccessControlType):$($_.IdentityReference)" } | Sort-Object -Unique)
-Check (($tokenRules -join ',') -eq 'Allow:BUILTIN\Administrators,Allow:NT AUTHORITY\SYSTEM') "the stored token is SYSTEM and Administrators only ($($tokenRules -join ', '))"
+if ($tokenStored) {
+  Check (Test-Path $protected) 'the enrolment token is stored for the agent'
+  $bytes = [IO.File]::ReadAllBytes($protected)
+  Check (-not ([Text.Encoding]::ASCII.GetString($bytes).Contains($Canary)) -and -not ([Text.Encoding]::Unicode.GetString($bytes).Contains($Canary))) 'the stored token is not in clear text'
+  Add-Type -AssemblyName System.Security
+  $entropy = [Text.Encoding]::ASCII.GetBytes('palisade-enroll-token-v1')
+  $opened = [Security.Cryptography.ProtectedData]::Unprotect($bytes, $entropy, 'LocalMachine')
+  Check ([Text.Encoding]::ASCII.GetString($opened) -eq $Canary) 'the stored token is the one given, protected for this machine'
+  $tokenAcl = Get-Acl $protected
+  $tokenRules = @($tokenAcl.Access | ForEach-Object { "$($_.AccessControlType):$($_.IdentityReference)" } | Sort-Object -Unique)
+  Check (($tokenRules -join ',') -eq 'Allow:BUILTIN\Administrators,Allow:NT AUTHORITY\SYSTEM') "the stored token is SYSTEM and Administrators only ($($tokenRules -join ', '))"
+} else {
+  # Distinguish fail-closed volume evidence from any unrelated custom-action
+  # error. The installed agent never prints the generated test token.
+  $stderr = Join-Path $Logs 'filesystem-bootstrap-refusal.log'
+  $agent = Join-Path $InstallDir 'palisade-agent.exe'
+  $probe = Start-Process -FilePath $agent -ArgumentList "--stash-enroll-token=$Canary" -RedirectStandardError $stderr -Wait -PassThru
+  $reason = Get-Content -Raw -LiteralPath $stderr
+  Require ($probe.ExitCode -eq 1 -and $reason.Contains('the data folder can be written by someone other than SYSTEM and administrators')) 'agent refuses filesystem token when the layer cannot establish a trusted DACL' $null
+  NoCanary $stderr 'bootstrap refusal'
+  Check (-not (Test-Path $protected)) 'refused token leaves no credential file'
+}
 Check ((Setting 'GroupKey') -eq 'smoke') 'GROUP_KEY is stored'
 Check ((Setting 'Proxy') -eq 'system') 'PROXY is stored'
 Check ((Setting 'Mode') -eq 'audit') 'MODE defaults to audit'
@@ -357,7 +423,7 @@ $installer = New-Object -ComObject WindowsInstaller.Installer
 $installedVersion = $installer.GetType().InvokeMember('ProductInfo', 'GetProperty', $null, $installer, @($products[0], 'VersionString'))
 Check ($installedVersion -eq $NewVersion) "the upgraded version is installed ($installedVersion)"
 Check ((Get-Content $state) -eq 'kept across upgrades') 'ProgramData state survives the upgrade'
-Check (Test-Path (Join-Path $DataDir 'enroll.token.dpapi')) 'an upgrade keeps a stored enrolment token not used yet'
+Check ((Test-Path $protected) -eq $tokenStored) 'an upgrade preserves whether a protected enrolment token exists'
 Check ((Setting 'ServerUrl') -eq 'https://palisade.invalid/') 'the upgrade keeps SERVER_URL'
 Check ((Setting 'GroupKey') -eq 'smoke' -and (Setting 'Proxy') -eq 'system' -and (Setting 'Mode') -eq 'audit') 'the upgrade keeps GROUP_KEY, PROXY and MODE'
 Check ((Get-Service $Service).Status -eq 'Running') 'the service runs after the upgrade'

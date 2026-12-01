@@ -150,6 +150,10 @@ pub struct DeviceRecord {
     pub key_protection: KeyProtection,
     /// The hostname it reported.
     pub hostname: String,
+    /// Whether the agent reports that it booted from a sealed image.
+    pub vdi_clone: bool,
+    /// The enrolled template, when first confirmed in this tenant and group.
+    pub template_id: Option<HostId>,
     /// When it enrolled.
     pub enrolled_at: Timestamp,
     /// When it last checked in.
@@ -216,6 +220,16 @@ pub trait EnrolStore: Send + Sync + std::fmt::Debug {
     /// Records a check-in.
     fn touch(&self, device: HostId, now: Timestamp);
 
+    /// Records an authenticated check-in and its optional image provenance.
+    fn touch_with_origin(
+        &self,
+        device: HostId,
+        now: Timestamp,
+        _origin: Option<palisade_proto::comms::ImageOrigin>,
+    ) {
+        self.touch(device, now);
+    }
+
     /// Revokes a device.
     fn revoke_device(&self, device: HostId) -> bool;
 
@@ -231,6 +245,11 @@ pub trait EnrolStore: Send + Sync + std::fmt::Debug {
         _base: Option<Sha256Hex>,
     ) -> Option<Arc<[u8]>> {
         self.published(tenant, group).map(|p| p.envelope)
+    }
+
+    /// Subscribe to committed group publication changes when supported by this store.
+    fn publications(&self) -> Option<tokio::sync::broadcast::Receiver<(TenantId, Uuid7)>> {
+        None
     }
 
     /// Number of enrolled, non-revoked devices in `tenant` (at least `1`).
@@ -257,7 +276,10 @@ struct State {
 
 /// The in-memory development store.
 #[derive(Debug, Default)]
-pub struct MemoryStore(Mutex<State>);
+pub struct MemoryStore {
+    state: Mutex<State>,
+    publications: std::sync::OnceLock<tokio::sync::broadcast::Sender<(TenantId, Uuid7)>>,
+}
 
 /// The most nonces kept. Past it, the oldest-expiring are dropped first;
 /// the age check still refuses anything older than the window.
@@ -265,7 +287,7 @@ const MAX_NONCES: usize = 100_000;
 
 impl MemoryStore {
     fn lock(&self) -> MutexGuard<'_, State> {
-        self.0
+        self.state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
@@ -304,6 +326,24 @@ impl MemoryStore {
             state.deltas.insert(key, delta);
         }
         state.policies.insert(key, published);
+        drop(state);
+        if let Some(tx) = self.publications.get() {
+            let _ = tx.send(key);
+        }
+    }
+
+    /// Latest check-in (or enrollment) for each unrevoked member of this group.
+    pub(crate) fn group_activity(
+        &self,
+        tenant: TenantId,
+        group: Uuid7,
+    ) -> BTreeMap<HostId, Timestamp> {
+        self.lock()
+            .devices
+            .values()
+            .filter(|d| d.tenant == tenant && d.group == group && !d.revoked)
+            .map(|d| (d.device, d.last_seen.unwrap_or(d.enrolled_at)))
+            .collect()
     }
 
     /// Every enrolled device.
@@ -349,6 +389,14 @@ fn publication_delta(old: &Published, new: &Published) -> Option<PublishedDelta>
 }
 
 impl EnrolStore for MemoryStore {
+    fn publications(&self) -> Option<tokio::sync::broadcast::Receiver<(TenantId, Uuid7)>> {
+        Some(
+            self.publications
+                .get_or_init(|| tokio::sync::broadcast::channel(256).0)
+                .subscribe(),
+        )
+    }
+
     fn consume_code(
         &self,
         hash: &Sha256Hex,
@@ -395,8 +443,16 @@ impl EnrolStore for MemoryStore {
         true
     }
 
-    fn add_device(&self, device: DeviceRecord) {
-        self.lock().devices.insert(device.device, device);
+    fn add_device(&self, mut device: DeviceRecord) {
+        let mut state = self.lock();
+        device.template_id = device.template_id.filter(|id| {
+            device.vdi_clone
+                && *id != device.device
+                && state.devices.get(id).is_some_and(|parent| {
+                    parent.tenant == device.tenant && parent.group == device.group
+                })
+        });
+        state.devices.insert(device.device, device);
     }
 
     fn device(&self, device: HostId) -> Option<DeviceRecord> {
@@ -433,8 +489,32 @@ impl EnrolStore for MemoryStore {
     }
 
     fn touch(&self, device: HostId, now: Timestamp) {
-        if let Some(d) = self.lock().devices.get_mut(&device) {
-            d.last_seen = Some(now);
+        self.touch_with_origin(device, now, None);
+    }
+
+    fn touch_with_origin(
+        &self,
+        device: HostId,
+        now: Timestamp,
+        origin: Option<palisade_proto::comms::ImageOrigin>,
+    ) {
+        let mut state = self.lock();
+        let template = match origin {
+            Some(palisade_proto::comms::ImageOrigin::Template(id)) if id != device => state
+                .devices
+                .get(&id)
+                .map(|t| (t.tenant, t.group, t.device)),
+            _ => None,
+        };
+        if let Some(child) = state.devices.get_mut(&device).filter(|d| !d.revoked) {
+            child.last_seen = Some(now);
+            child.vdi_clone |= origin.is_some();
+            if let Some((tenant, group, id)) = template
+                && child.tenant == tenant
+                && child.group == group
+            {
+                child.template_id.get_or_insert(id);
+            }
         }
     }
 
@@ -608,6 +688,8 @@ mod tests {
             serial: vec![1, 2],
             key_protection: KeyProtection::Software,
             hostname: "ws".to_owned(),
+            vdi_clone: false,
+            template_id: None,
             enrolled_at: ts(1),
             last_seen: None,
             revoked: false,
@@ -635,5 +717,52 @@ mod tests {
             },
         );
         assert_eq!(s.published(tenant(), group()).unwrap().version, 1);
+    }
+
+    #[test]
+    fn clones_only_link_another_device_in_their_own_tenant_and_group() {
+        use palisade_proto::comms::ImageOrigin;
+        let store = MemoryStore::default();
+        let host = |n: u8| HostId(format!("019a0000-0000-7000-8000-{n:012x}").parse().unwrap());
+        let template = DeviceRecord {
+            device: host(1),
+            tenant: tenant(),
+            group: group(),
+            key_sha256: Sha256Hex::from_bytes([4; 32]),
+            serial: vec![1],
+            key_protection: KeyProtection::Software,
+            hostname: "template".into(),
+            vdi_clone: false,
+            template_id: None,
+            enrolled_at: ts(1),
+            last_seen: None,
+            revoked: false,
+        };
+        store.add_device(template.clone());
+        for (id, tenant, group) in [
+            (host(2), template.tenant, host(10).0),
+            (host(3), TenantId(host(11).0), template.group),
+            (host(4), template.tenant, template.group),
+        ] {
+            store.add_device(DeviceRecord {
+                device: id,
+                tenant,
+                group,
+                ..template.clone()
+            });
+        }
+        let child = host(4);
+        for wrong in [child, host(2), host(3), host(99)] {
+            store.touch_with_origin(child, ts(2), Some(ImageOrigin::Template(wrong)));
+            let claim = store.device(child).unwrap();
+            assert!(claim.vdi_clone);
+            assert_eq!(claim.template_id, None);
+        }
+        store.touch_with_origin(child, ts(3), Some(ImageOrigin::Template(template.device)));
+        store.touch(child, ts(4));
+        assert_eq!(
+            store.device(child).unwrap().template_id,
+            Some(template.device)
+        );
     }
 }

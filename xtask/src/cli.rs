@@ -42,6 +42,8 @@ pub enum Command {
     /// Run cargo-audit over the root and fuzz lockfiles, ignoring exactly the advisories deny.toml
     /// ignores
     Audit,
+    /// Generate the synthetic 100,000-hash fleet and verify analytics against ground truth
+    AnalyticsFleet,
     /// Compile or validate an offline application catalogue
     #[command(subcommand)]
     Catalogue(CatalogueCommand),
@@ -246,6 +248,9 @@ pub enum VmCommand {
         /// PALISADE_CORPUS_OUT
         #[arg(long, value_name = "command")]
         corpus_command: Option<String>,
+        /// Use this prebuilt dev server on a guest without a Rust toolchain
+        #[arg(long, value_name = "exe")]
+        server_exe: Option<PathBuf>,
         /// Confirm this machine is disposable (implied when CI=true)
         #[arg(long)]
         disposable: bool,

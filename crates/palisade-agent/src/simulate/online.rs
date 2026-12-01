@@ -45,6 +45,10 @@ pub struct OnlineReport {
     pub device: String,
     /// Events simulated.
     pub simulated: u64,
+    /// Transport actually used for the most recent check-in and event acknowledgement.
+    pub grpc_checkin: bool,
+    /// Whether the last event acknowledgement used gRPC.
+    pub grpc_events: bool,
     /// What the upload did.
     pub delivery: DeliveryReport,
 }
@@ -139,6 +143,12 @@ async fn enrol_and_upload(
     Ok(OnlineReport {
         device,
         simulated,
+        grpc_checkin: ctx
+            .client
+            .observed_grpc(palisade_proto::comms::PATH_CHECKIN),
+        grpc_events: ctx
+            .client
+            .observed_grpc(palisade_proto::comms::ingest::PATH_EVENTS),
         delivery,
     })
 }

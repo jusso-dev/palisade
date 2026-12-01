@@ -266,7 +266,7 @@ fn process() -> BoxedStrategy<Process> {
                 process_key: key,
                 image_path: image,
             });
-            build_process!(Process, own, { parent, grandparent })
+            build_process!(Process, own, { parent, grandparent, process_arch: None, emulated: None })
         })
         .boxed()
 }
@@ -413,6 +413,10 @@ fn native() -> BoxedStrategy<Native> {
                 policy_audit_mode: am,
                 managed_installer_enabled: mi,
                 passes_managed_installer: pmi,
+                diagnostics: pmi.map(|active| NativeDiagnostics {
+                    reputation_enabled: Some(active),
+                    ..NativeDiagnostics::default()
+                }),
             },
         )
         .boxed()
@@ -532,6 +536,7 @@ fn user() -> BoxedStrategy<User> {
                 name,
                 domain,
                 upn,
+                session: None,
                 session_id: session,
                 logon_id: logon,
                 logon_type: lt,

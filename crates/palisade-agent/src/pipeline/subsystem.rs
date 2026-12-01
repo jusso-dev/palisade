@@ -7,7 +7,8 @@
 //! the async workers). The thread drains the [`Intake`] queues, ticks the
 //! pipeline every [`TICK`] (so a batch is synced at least every 250 ms,
 //! #63), and pumps delivery through the [`Uploader`] every
-//! [`UPLOAD_INTERVAL`]. On stop it flushes open aggregates and syncs.
+//! [`UPLOAD_INTERVAL`]. On stop it cancels network delivery, drains incoming
+//! events, flushes aggregates, and syncs the spool for replay on the next run.
 //!
 //! Producers get an [`Intake`] from [`EventPipeline::intake`] when the
 //! host builds them, so they can be constructed before the pipeline runs;
@@ -16,7 +17,6 @@
 #![forbid(unsafe_code)]
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -39,6 +39,9 @@ pub const TICK: Duration = Duration::from_millis(250);
 /// How often delivery is attempted.
 pub const UPLOAD_INTERVAL: Duration = Duration::from_secs(5);
 
+/// Event spool folder relative to the install root.
+pub(crate) const SPOOL_DIR: &str = "spool";
+
 /// The spool directory on Windows: `%ProgramData%\Palisade\spool`.
 /// `None` elsewhere.
 ///
@@ -46,7 +49,7 @@ pub const UPLOAD_INTERVAL: Duration = Duration::from_secs(5);
 ///
 /// `ProgramData` is unset, empty or relative on Windows.
 pub fn spool_dir() -> Result<Option<PathBuf>, crate::config::ConfigError> {
-    Ok(crate::config::default_path()?.and_then(|p| p.parent().map(|d| d.join("spool"))))
+    Ok(crate::config::default_path()?.and_then(|p| p.parent().map(|d| d.join(SPOOL_DIR))))
 }
 
 /// A [`WallClock`] over a platform [`Clock`].
@@ -65,8 +68,11 @@ struct Status {
     pipeline: PipelineStats,
     spool: SpoolStats,
     storage: Option<String>,
+    #[cfg(windows)]
+    native_status: Option<String>,
     state_damaged: bool,
     offline: bool,
+    rejected: u64,
     /// Present when server-anchored check-in time shows clock skew over the
     /// threshold (`#62`, `#63`).
     clock_skew_ms: Option<i64>,
@@ -79,6 +85,8 @@ pub struct EventPipeline<C> {
     limits: SpoolLimits,
     delivery: DeliverySettings,
     dir: Option<PathBuf>,
+    #[cfg(windows)]
+    native_path: Option<(PathBuf, crate::config::EventLogConfig)>,
     uploader: Arc<dyn Uploader>,
     intake: Intake,
     outlet: Arc<Mutex<Outlet>>,
@@ -110,8 +118,10 @@ impl<C: Clock + Clone + Send + Sync + std::fmt::Debug + 'static> EventPipeline<C
             limits: SpoolLimits::default(),
             delivery: DeliverySettings::default(),
             dir,
+            #[cfg(windows)]
+            native_path: None,
+            intake: intake.with_uploader(Arc::clone(&uploader)),
             uploader,
-            intake,
             outlet: Arc::new(Mutex::new(outlet)),
             status: Arc::new(Mutex::new(Status::default())),
             clock_jumps: None,
@@ -131,6 +141,21 @@ impl<C: Clock + Clone + Send + Sync + std::fmt::Debug + 'static> EventPipeline<C
             }
         };
         Self::new(clock, dir, Arc::new(OfflineUploader))
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn with_native_channels(
+        mut self,
+        enabled: bool,
+        config: crate::config::EventLogConfig,
+    ) -> Self {
+        self.native_path = self
+            .dir
+            .as_deref()
+            .and_then(std::path::Path::parent)
+            .filter(|_| enabled)
+            .map(|d| (d.join("eventlog.sqlite3"), config));
+        self
     }
 
     /// Uses `limits` for the spool.
@@ -306,20 +331,38 @@ struct Worker<C> {
     delivery: Delivery,
     uploader: Arc<dyn Uploader>,
     status: Arc<Mutex<Status>>,
-    stop: Arc<AtomicBool>,
+    stop: tokio::sync::watch::Receiver<bool>,
     jumps: Option<tokio::sync::watch::Receiver<Option<ClockJump>>>,
     server_time: Option<tokio::sync::watch::Receiver<Option<Timestamp>>>,
     last_server_time: Option<Timestamp>,
+    #[cfg(windows)]
+    native: Option<crate::eventlog::windows::Runtime>,
 }
 
 impl<C: Clock> Worker<C> {
     fn run(mut self) {
         let mut last_tick = self.clock.monotonic().0;
         let mut last_upload = 0u64;
+        let mut last_priority = 0u64;
         let tick = u64::try_from(TICK.as_micros()).unwrap_or(u64::MAX);
-        let upload = u64::try_from(UPLOAD_INTERVAL.as_micros()).unwrap_or(u64::MAX);
+        let priority_interval = u64::try_from(UPLOAD_INTERVAL.as_micros()).unwrap_or(u64::MAX);
         loop {
-            let stopping = self.stop.load(Ordering::Acquire);
+            let stopping = *self.stop.borrow() || self.stop.has_changed().is_err();
+            #[cfg(windows)]
+            if let Err(error) = self.native_events(stopping) {
+                self.status
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .native_status = Some(format!("native event journal: {error}"));
+                // A prepared record may hold the next sequence. Leave the
+                // journal and the spool intact until a durable retry.
+                if stopping {
+                    tracing::error!(%error,"stopping with unresolved native event handoff");
+                    return;
+                }
+                std::thread::sleep(TICK);
+                continue;
+            }
             let wait = if stopping { Duration::ZERO } else { TICK };
             let next = self
                 .outlet
@@ -327,18 +370,31 @@ impl<C: Clock> Worker<C> {
                 .unwrap_or_else(PoisonError::into_inner)
                 .recv(wait);
             if let Some(event) = next {
-                self.pipeline.submit(event, self.clock.monotonic().0);
+                self.sync_owner();
+                self.pipeline
+                    .submit_captured(event, self.clock.monotonic().0);
             } else if stopping {
                 break;
+            }
+            if stopping {
+                // Persist everything the producers already offered. A later run
+                // resumes delivery from the durable per-class acknowledgement.
+                continue;
             }
             let mono = self.clock.monotonic().0;
             if mono.saturating_sub(last_tick) >= tick {
                 last_tick = mono;
                 self.tick(mono);
             }
-            if mono.saturating_sub(last_upload) >= upload {
-                last_upload = mono;
-                self.upload(mono);
+            let full_interval =
+                u64::try_from(self.uploader.normal_interval().as_micros()).unwrap_or(u64::MAX);
+            let normal_due = mono.saturating_sub(last_upload) >= full_interval;
+            if normal_due || mono.saturating_sub(last_priority) >= priority_interval {
+                last_priority = mono;
+                if normal_due {
+                    last_upload = mono;
+                }
+                self.upload(mono, !normal_due);
             }
         }
         let mono = self.clock.monotonic().0;
@@ -350,12 +406,41 @@ impl<C: Clock> Worker<C> {
         for (class, n) in refused {
             self.pipeline.record_queue_loss(class, n);
         }
+        self.sync_owner();
         self.pipeline.flush(now_ts(&self.clock), mono);
-        self.upload(mono);
         self.publish(None);
     }
 
+    #[cfg(windows)]
+    fn native_events(&mut self, stopping: bool) -> std::io::Result<()> {
+        let mono = self.clock.monotonic().0;
+        if stopping {
+            if let Some(runtime) = self.native.take() {
+                runtime.stop(&mut self.pipeline, mono)?;
+            }
+        } else if self.native.is_some() {
+            self.sync_owner();
+            if let Some(native) = &mut self.native {
+                let detail = native.pump(&mut self.pipeline, self.clock.now_utc().0, mono)?;
+                self.status
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .native_status = detail;
+            }
+        }
+        Ok(())
+    }
+
+    fn sync_owner(&mut self) {
+        self.pipeline.set_owner(
+            self.uploader
+                .event_owner()
+                .unwrap_or(super::core::EventOwner::UNENROLLED),
+        );
+    }
+
     fn tick(&mut self, mono: u64) {
+        self.sync_owner();
         let refused = self
             .outlet
             .lock()
@@ -399,10 +484,19 @@ impl<C: Clock> Worker<C> {
         self.publish(None);
     }
 
-    fn upload(&mut self, mono: u64) {
-        let pumped = self
-            .delivery
-            .pump(self.pipeline.spool_mut(), self.uploader.as_ref(), mono);
+    fn upload(&mut self, mono: u64, priority_only: bool) {
+        let pumped = self.delivery.pump_classes(
+            self.pipeline.spool_mut(),
+            self.uploader.as_ref(),
+            mono,
+            priority_only,
+            Some(&mut self.stop),
+        );
+        let rejected = pumped.rejected.values().copied().sum::<u64>();
+        if rejected > 0 {
+            let mut s = self.status.lock().unwrap_or_else(PoisonError::into_inner);
+            s.rejected = s.rejected.saturating_add(rejected);
+        }
         self.publish(Some(pumped.offline));
     }
 
@@ -434,6 +528,10 @@ impl<C: Clock + Clone + Send + Sync + std::fmt::Debug + 'static> Subsystem for E
     fn health(&self) -> Health {
         let s = self.status.lock().unwrap_or_else(PoisonError::into_inner);
         let mut reasons = Vec::new();
+        #[cfg(windows)]
+        if let Some(reason) = &s.native_status {
+            reasons.push(reason.clone());
+        }
         if let Some(why) = &s.storage {
             reasons.push(why.clone());
         }
@@ -444,6 +542,12 @@ impl<C: Clock + Clone + Send + Sync + std::fmt::Debug + 'static> Subsystem for E
             reasons.push(format!(
                 "{} events lost (reported in agent.dropped)",
                 s.pipeline.lost
+            ));
+        }
+        if s.rejected > 0 {
+            reasons.push(format!(
+                "events rejected during delivery (total {})",
+                s.rejected
             ));
         }
         if s.pipeline.throttling {
@@ -472,6 +576,19 @@ impl<C: Clock + Clone + Send + Sync + std::fmt::Debug + 'static> Subsystem for E
                 .await
                 .map_err(|e| SubsystemError::new(format!("opening the spool: {e}")))?;
             let (spool, recovery, storage) = opened;
+            #[cfg(windows)]
+            let native =
+                self.native_path
+                    .clone()
+                    .filter(|_| storage.is_none())
+                    .map(|(p, config)| {
+                        crate::eventlog::windows::Runtime::new(
+                            p,
+                            config,
+                            Arc::clone(&self.uploader),
+                            self.intake(),
+                        )
+                    });
             if !recovery.damaged.is_empty() {
                 tracing::warn!(damaged = ?recovery.damaged, "the event spool had damaged segments; they were cut and the loss is reported");
             }
@@ -491,7 +608,7 @@ impl<C: Clock + Clone + Send + Sync + std::fmt::Debug + 'static> Subsystem for E
                 &recovery,
                 salt,
             );
-            let stop = Arc::new(AtomicBool::new(false));
+            let (stop, stopping) = tokio::sync::watch::channel(false);
             let worker = Worker {
                 clock: self.clock.clone(),
                 pipeline,
@@ -499,10 +616,12 @@ impl<C: Clock + Clone + Send + Sync + std::fmt::Debug + 'static> Subsystem for E
                 delivery: Delivery::new(self.delivery),
                 uploader: Arc::clone(&self.uploader),
                 status: Arc::clone(&self.status),
-                stop: Arc::clone(&stop),
+                stop: stopping,
                 jumps: self.clock_jumps.clone(),
                 server_time: self.server_time.clone(),
                 last_server_time: None,
+                #[cfg(windows)]
+                native,
             };
             let handle = std::thread::Builder::new()
                 .name("palisade-events".into())
@@ -520,7 +639,7 @@ impl<C: Clock + Clone + Send + Sync + std::fmt::Debug + 'static> Subsystem for E
                     }
                 }
             }
-            stop.store(true, Ordering::Release);
+            stop.send_replace(true);
             let joined = tokio::task::spawn_blocking(move || handle.join()).await;
             match joined {
                 Ok(Ok(())) => Ok(()),
@@ -543,6 +662,7 @@ fn salt<C: Clock>(clock: &C) -> [u8; 4] {
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
+    use std::sync::atomic::Ordering;
     use std::time::Duration;
 
     use palisade_core::platform::{Clock, MonotonicTime, UtcTime};
@@ -564,6 +684,94 @@ mod tests {
         fn monotonic(&self) -> MonotonicTime {
             MonotonicTime(self.mono.fetch_add(300_000, Ordering::Relaxed))
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stop_cancels_a_stalled_upload_and_replays_durable_events_after_restart() {
+        use crate::comms::{
+            events::LiveEventUploader,
+            transport::{Client, Endpoint, Proxy},
+        };
+        use crate::pipeline::testing::{at, event};
+        use crate::pipeline::upload::RecordingUploader;
+        use palisade_proto::events::{EventType, Outcome};
+        use tokio::io::AsyncReadExt as _;
+
+        // The local proxy accepts CONNECT but withholds its response. The transport
+        // therefore cannot acknowledge this upload before its normal 30s deadline.
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let proxy = Proxy::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+        let tls = rustls::ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(rustls::RootCertStore::empty())
+        .with_no_client_auth();
+        let first = event(EventType::AgentTamper, Outcome::Info, 0);
+        let owner = crate::pipeline::core::EventOwner::of(&first);
+        let uploader = Arc::new(LiveEventUploader::new());
+        uploader.attach(
+            Client::new(
+                Endpoint::parse("https://test.invalid").unwrap(),
+                Arc::new(tls),
+                Some(proxy),
+            )
+            .with_event_owner(owner),
+            tokio::runtime::Handle::current(),
+        );
+        let clock = FixedTestClock {
+            utc: at(1).unix_micros(),
+            mono: Arc::new(std::sync::atomic::AtomicU64::new(40_000_000)),
+        };
+        let dir =
+            std::env::temp_dir().join(format!("palisade-pipeline-stop-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let pipeline = Arc::new(EventPipeline::new(clock, Some(dir.clone()), uploader));
+        let intake = pipeline.intake();
+        assert!(intake.offer(first));
+        let (ctx, stop) = crate::subsystem::test_context("event-pipeline");
+        let running = tokio::spawn(pipeline.run(ctx));
+        let (mut socket, _) = tokio::time::timeout(Duration::from_secs(10), listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut prefix = [0; 8];
+        tokio::time::timeout(Duration::from_secs(5), socket.read_exact(&mut prefix))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&prefix, b"CONNECT ");
+        // This record is still queued behind the in-flight request when STOP arrives.
+        assert!(intake.offer(event(EventType::ProcessCreated, Outcome::Info, 1)));
+        stop();
+        tokio::time::timeout(crate::subsystem::DEFAULT_STOP_TIMEOUT, running)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+
+        let (mut spool, recovered) =
+            SegmentSpool::open(FileStorage::open(&dir).unwrap(), SpoolLimits::default()).unwrap();
+        assert_eq!(recovered.pending, 2);
+        let backend = RecordingUploader::default();
+        let mut delivery = Delivery::new(DeliverySettings::default());
+        let replay = delivery.pump(&mut spool, &backend, 0);
+        assert_eq!(replay.acked.values().sum::<u64>(), 2);
+        let mut seq: Vec<_> = backend
+            .batches()
+            .iter()
+            .flat_map(|b| b.events.iter().map(|e| e.seq))
+            .collect();
+        seq.sort_unstable();
+        assert_eq!(seq, [0, 1]);
+        drop(spool);
+        let (_, recovered) =
+            SegmentSpool::open(FileStorage::open(&dir).unwrap(), SpoolLimits::default()).unwrap();
+        assert_eq!(recovered.pending, 0);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]

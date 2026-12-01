@@ -334,7 +334,7 @@ hypervisor back ends, image builds and scenario DSL that the rest of #26 describ
 | Scenario | Why not on a hosted runner |
 |---|---|
 | `reboot-persistence` | A reboot ends the job |
-| `server-core` | Hosted images are Desktop Experience |
+| `server-core` | A full machine boot needs a VM. The hosted x64 package job separately runs the agent tests, MSI smoke test and service integration harness in a pinned Server Core 2022 container. |
 | `domain-controller` | Needs a domain controller VM |
 | `rds-session-host` | Needs a multi-session host with several users |
 | `sysprep-clone` | Needs sysprep and a second VM |
@@ -607,3 +607,38 @@ fails on any breach.
 Bundle-loading benchmarks arrive with the code they measure (#43). The gate covers the policy
 benchmarks (`policy_eval`, over whole policies and the decision cache) as it does every
 `crates/*/benches/*.rs`. The 100 MB and 1 GB file hashing runs stay local and on demand.
+
+### Foreground process launches during an inventory scan
+
+Run the #65 workload on an idle machine with the same build profile for each comparison.
+
+```sh
+cargo test --locked -p palisade-agent --lib foreground_launches_during_an_initial_scan -- --ignored --nocapture
+```
+
+The workload hashes 64 generated 1 MiB files through the inventory engine and records their
+identities in SQLite. After the first hash, it supplies a recent-input sample to the governor.
+It times 50 fresh foreground test processes during that pause and 50 each before and after the
+scan. It reports median and p95 launch time, resumes the checkpoint, and verifies all 64 hashes.
+The volume listing and input signal are fixtures. Reference acceptance also needs interactive
+Windows launches during the native baseline, an eight-hour workstation run, and a two-hour
+server run with ETW loss counters.
+
+On Windows the governor samples every five seconds. It pauses background scans when any active
+interactive session recorded input in the past 30 seconds. The governor compares the
+`LastInputTime` and `CurrentTime` fields of `WTSINFO` and publishes one activity flag.
+
+## Held-out native inventory triage
+
+The optional inbox test reads the [published evaluator inventory](https://github.com/jusso-dev/palisade-catalogue/tree/91f8a2e9346fc598441bcd33732a12057e877289/pilot/native/held-out-windows-2022).
+It verifies the uncompressed digest before using the file identities. Use a local copy of the archive.
+
+```sh
+gzip -dc evaluator-inventory.json.gz > evaluator-inventory.json
+PAL_INBOX_PILOT="$PWD/evaluator-inventory.json" cargo test -p palisade-server --lib held_out_native_inventory_bulk_triage -- --ignored --nocapture
+```
+
+The single image has 707 native registrations. Of these, 652 have file identities (653 distinct files).
+Starting with an empty policy, grouping and triage produced 465 applications and 11 fallback subjects, including 66 multi-file subjects.
+The test selected 50 applications in the low inbox priority band, covering 106 files. This band measures triage priority. The capture supplies no catalogue risk assessment for these grouped subjects.
+Every recommendation hit the low-evidence and unavailable-simulation guardrails. After two test reviewers approved each held item, one test policy revision explicitly decided all 50 applications. The readiness report contained 50 of 476 subjects decided and 426 unmanaged. A separate test revision explicitly denied the remaining 426 subjects by hash. All 653 files and all 476 subjects then had explicit policy decisions. Readiness reported 100% application coverage and zero ready devices. The image supplied zero execution events. Every policy decision in this scenario is simulated.

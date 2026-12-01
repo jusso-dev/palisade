@@ -54,6 +54,13 @@ pub enum Ack {
     /// The batch's events up to and including `seq` are stored, in batch
     /// order without a gap. Events after it were not, and are sent again.
     UpTo(u64),
+    /// Handled through `seq`; `rejected` of those events were terminally refused.
+    WithRejections {
+        /// Highest handled sequence.
+        seq: u64,
+        /// Number of rejected records in the handled prefix.
+        rejected: u64,
+    },
     /// None of the batch's events was stored; it is sent again later.
     Nothing,
     /// Nothing was stored; try again after `retry_after`.
@@ -85,6 +92,22 @@ impl std::error::Error for UploadError {}
 
 /// The transport to the server (#62).
 pub trait Uploader: Send + Sync {
+    /// Identity attached to this transport, if enrolled.
+    fn event_owner(&self) -> Option<super::core::EventOwner> {
+        None
+    }
+
+    /// Certified owner and the UTC microsecond at which its current continuous
+    /// attachment began. Native backfill needs both from the same lock.
+    fn event_owner_since(&self) -> Option<(super::core::EventOwner, i64)> {
+        None
+    }
+
+    /// Time between normal batches. Priority records use the faster priority timer.
+    fn normal_interval(&self) -> Duration {
+        Duration::from_secs(30)
+    }
+
     /// Sends one batch. Must be idempotent: the same events may be sent
     /// again after a failure or a partial acknowledgement.
     ///
@@ -92,6 +115,21 @@ pub trait Uploader: Send + Sync {
     ///
     /// The batch was not delivered.
     fn upload(&self, batch: &Batch) -> Result<Ack, UploadError>;
+
+    /// Send during a pipeline run. Network implementations must interrupt an
+    /// in-flight request when the stop signal is set or its sender disappears.
+    /// Immediate local uploaders can use the default.
+    ///
+    /// # Errors
+    ///
+    /// The server did not acknowledge this batch.
+    fn upload_cancellable(
+        &self,
+        batch: &Batch,
+        _stop: &mut tokio::sync::watch::Receiver<bool>,
+    ) -> Result<Ack, UploadError> {
+        self.upload(batch)
+    }
 }
 
 /// The uploader until server communication (#62) exists: always offline,
@@ -133,7 +171,9 @@ impl Default for DeliverySettings {
 pub struct Pumped {
     /// Events acknowledged, per class.
     pub acked: BTreeMap<Class, u64>,
-    /// Batches sent.
+    /// Handled records rejected locally or by the server, per class.
+    pub rejected: BTreeMap<Class, u64>,
+    /// Batches attempted.
     pub batches: u64,
     /// The pump stopped because the server or the transport is not
     /// available; try again later.
@@ -186,6 +226,17 @@ impl Delivery {
     /// or the server is unavailable. `now` is monotonic time in
     /// microseconds.
     pub fn pump(&mut self, spool: &mut dyn Spool, uploader: &dyn Uploader, now: u64) -> Pumped {
+        self.pump_classes(spool, uploader, now, false, None)
+    }
+
+    pub(super) fn pump_classes(
+        &mut self,
+        spool: &mut dyn Spool,
+        uploader: &dyn Uploader,
+        now: u64,
+        priority_only: bool,
+        mut stop: Option<&mut tokio::sync::watch::Receiver<bool>>,
+    ) -> Pumped {
         let mut out = Pumped::default();
         if now < self.hold_until {
             out.throttled = Some(Duration::from_micros(self.hold_until - now));
@@ -193,7 +244,16 @@ impl Delivery {
         }
         self.refill(now);
         for class in Class::UPLOAD_ORDER {
+            if priority_only && !class.is_priority() {
+                continue;
+            }
             loop {
+                if stop
+                    .as_ref()
+                    .is_some_and(|signal| *signal.borrow() || signal.has_changed().is_err())
+                {
+                    return out;
+                }
                 let limited = !class.is_priority() && self.settings.replay_per_sec > 0;
                 let mut max = self.settings.batch_events.max(1);
                 if limited {
@@ -220,13 +280,17 @@ impl Delivery {
                 }
                 let batch = Batch { class, events };
                 out.batches = out.batches.saturating_add(1);
-                match uploader.upload(&batch) {
+                let reply = match stop.as_deref_mut() {
+                    Some(signal) => uploader.upload_cancellable(&batch, signal),
+                    None => uploader.upload(&batch),
+                };
+                match reply {
                     Ok(Ack::Nothing) => {
                         // Try later rather than loop on it.
                         out.offline = true;
                         return out;
                     }
-                    Ok(Ack::UpTo(seq)) => {
+                    Ok(answer @ (Ack::UpTo(seq) | Ack::WithRejections { seq, .. })) => {
                         let acked = batch.events.iter().filter(|r| r.seq <= seq).count();
                         if acked == 0 {
                             out.offline = true;
@@ -237,7 +301,14 @@ impl Delivery {
                             return out;
                         }
                         let n = u64::try_from(acked).unwrap_or(u64::MAX);
-                        *out.acked.entry(class).or_default() += n;
+                        let rejected = match answer {
+                            Ack::WithRejections { rejected, .. } => rejected.min(n),
+                            _ => 0,
+                        };
+                        if rejected > 0 {
+                            *out.rejected.entry(class).or_default() += rejected;
+                        }
+                        *out.acked.entry(class).or_default() += n - rejected;
                         if limited {
                             #[expect(
                                 clippy::cast_precision_loss,

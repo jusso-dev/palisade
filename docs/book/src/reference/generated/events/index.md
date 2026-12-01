@@ -7,7 +7,7 @@ One canonical event.
 Field order here is the serialisation order, so `Event::to_canonical_json`
 is deterministic.
 
-Schema: [`schemas/events/v1.json`](https://github.com/jusso-dev/palisade/blob/main/schemas/events/v1.json) (`$id` `https://github.com/jusso-dev/palisade/schemas/events/v1.json`), version 1.6.0. Regenerate the schema with `PALISADE_BLESS=1 cargo test -p palisade-proto --test events_schema`, then these pages with `cargo xtask docs generate`.
+Schema: [`schemas/events/v1.json`](https://github.com/jusso-dev/palisade/blob/main/schemas/events/v1.json) (`$id` `https://github.com/jusso-dev/palisade/schemas/events/v1.json`), version 1.8.0. Regenerate the schema with `PALISADE_BLESS=1 cargo test -p palisade-proto --test events_schema`, then these pages with `cargo xtask docs generate`.
 
 ## Fields
 
@@ -44,7 +44,7 @@ Schema: [`schemas/events/v1.json`](https://github.com/jusso-dev/palisade/blob/ma
 | `process` | [`Process`](process.md) | no |  |  | 1.0.0 | The process that acted. |
 | `registry` | [`Registry`](registry.md) | no |  |  | 1.1.0 | The registry key or value. Since 1.1. |
 | `restriction` | [`Restriction`](restriction.md) | no |  |  | 1.1.0 | The script language restriction. Since 1.1. |
-| `schema_version` | [`SchemaVersion`](types.md#schemaversion) | yes |  | matches `^1\.(0\|1\|2\|3\|4\|5\|6)\.(0\|[1-9][0-9]*)$` | 1.0.0 | The schema version of this event. |
+| `schema_version` | [`SchemaVersion`](types.md#schemaversion) | yes |  | matches `^1\.(0\|1\|2\|3\|4\|5\|6\|7\|8)\.(0\|[1-9][0-9]*)$` | 1.0.0 | The schema version of this event. |
 | `script` | [`Script`](script.md) | no |  |  | 1.0.0 | The script, for script events. |
 | `seq` | integer | yes |  | at least 0; format `uint64` | 1.0.0 | The producer's sequence number, starting at 0. |
 | `severity` | [`Severity`](types.md#severity) | yes |  |  | 1.0.0 | 0 to 10. See `Severity::syslog` for the syslog mapping. |
@@ -54,7 +54,7 @@ Schema: [`schemas/events/v1.json`](https://github.com/jusso-dev/palisade/blob/ma
 | `ts_agent_monotonic` | integer | no |  | at least 0; format `uint64` | 1.0.0 | The producer's monotonic clock when the event was recorded, in microseconds since the agent started. It orders events even when the wall clock jumps. |
 | `user` | [`User`](user.md) | no |  |  | 1.0.0 | The user, if any. |
 
-The schema also has 88 cross-field rules (`allOf`), for example which field sets each event type requires and which fields an older `schema_version` may not use.
+The schema also has 94 cross-field rules (`allOf`), for example which field sets each event type requires and which fields an older `schema_version` may not use.
 
 ## Object types
 
@@ -77,6 +77,7 @@ The schema also has 88 cross-field rules (`allOf`), for example which field sets
 - [`Loss`](loss.md): One kind of loss.
 - [`ModeChange`](mode-change.md): A change of the device's base enforcement mode (#69, #447). Since 1.6.
 - [`Native`](native.md): Details from OS-native enforcement: the OS code integrity and legacy rule-collection engines.
+- [`NativeDiagnostics`](native-diagnostics.md): Typed provider fields that qualify a native diagnostic.
 - [`Network`](network.md): A network connection or request.
 - [`Origin`](origin.md): Where a file came from.
 - [`ParentProcess`](parent-process.md): A parent process. It has no parent of its own: the grandparent is summarised on the child.
@@ -91,6 +92,7 @@ The schema also has 88 cross-field rules (`allOf`), for example which field sets
 - [`Script`](script.md): A script.
 - [`Signer`](signer.md): One signature on a file, leaf first.
 - [`Source`](source.md): The log an event was translated from.
+- [`TerminalSession`](terminal-session.md): Connection facts reported by Terminal Services. Client-supplied values are observations and do not authenticate the peer.
 - [`User`](user.md): The user an event is about.
 - [`VersionInfo`](version-info.md): The version resource of a PE file.
 

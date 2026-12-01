@@ -1,0 +1,17 @@
+{
+  "source": "os_code_integrity",
+  "record": {
+    "event_id": 3108,
+    "time_created": "2026-11-24T03:15:22Z",
+    "record_id": 1000,
+    "channel": "code-integrity/Operational",
+    "fields": {
+      "Status": "0",
+      "PolicyNameBuffer": "Example policy",
+      "FromMode": "1",
+      "ToMode": "1",
+      "System.UserID": "S-1-5-18",
+      "System.ProcessID": "4"
+    }
+  }
+}

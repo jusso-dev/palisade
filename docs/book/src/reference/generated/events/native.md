@@ -17,6 +17,7 @@ Appears at: `/native`.
 | `catalog_sha1` | string | no |  | matches `^[0-9a-f]{40}$` | 1.0.0 | The SHA-1 digest used for catalog lookup. Interop only. |
 | `catalog_sha256` | string | no |  | matches `^[0-9a-f]{64}$` | 1.0.0 | The SHA-256 digest used for catalog lookup. |
 | `clsid` | [`Guid`](types.md#guid) | no |  |  | 1.0.0 | The COM class ID, for COM activation events. |
+| `diagnostics` | [`NativeDiagnostics`](native-diagnostics.md) | no |  |  | 1.8.0 | Additional provider-reported diagnostic values (#58). |
 | `fqbn` | string | no |  | 1 to 32767 characters | 1.0.0 | The fully qualified binary name (publisher, product, file name and version), verbatim. |
 | `managed_installer_enabled` | boolean | no |  |  | 1.0.0 | Whether the native policy trusts files from a managed installer. |
 | `passes_managed_installer` | boolean | no |  |  | 1.0.0 | Whether the file carried a managed-installer origin claim. |

@@ -12,7 +12,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use palisade_proto::comms::repo::{IdentityContent, Observation};
-use palisade_proto::events::{DeviceType, Event, EventType, HostId, Outcome, Sha256Hex, Timestamp};
+use palisade_proto::events::{
+    DeviceType, Event, EventType, HostId, Outcome, Sha256Hex, Timestamp, Uuid7,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
@@ -245,6 +247,17 @@ impl Sighting {
     }
 }
 
+/// Counts and observation bounds carried by a Summary or Repeat event (#63).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CountedWindow {
+    /// Occurrences represented by this envelope.
+    pub count: std::num::NonZeroU64,
+    /// Start of the reported observation window.
+    pub first: Timestamp,
+    /// End of the reported observation window.
+    pub last: Timestamp,
+}
+
 /// One execution or module load seen in an event.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Execution {
@@ -267,9 +280,18 @@ pub struct Execution {
     /// ran). Unlike `blocked`, never set in audit mode.
     #[serde(default)]
     pub prevented: bool,
+    /// Present when the agent reported multiple observations in one envelope.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aggregate: Option<CountedWindow>,
 }
 
 impl Execution {
+    /// Observation bounds and exact number of occurrences on the wire.
+    pub(crate) fn observations(&self) -> (Timestamp, Timestamp, u64) {
+        self.aggregate
+            .map_or((self.at, self.at, 1), |w| (w.first, w.last, w.count.get()))
+    }
+
     /// The execution an event records, if it records one: an execution,
     /// library, driver, script or installer decision with the file's
     /// SHA-256. Other events give `None`.
@@ -280,6 +302,7 @@ impl Execution {
             EventType::ExecDecision
             | EventType::DriverDecision
             | EventType::InstallerDecision
+            | EventType::PackagedAppDecision
             | EventType::ScriptDecision => false,
             _ => return None,
         };
@@ -298,7 +321,7 @@ impl Execution {
             path: file.path.as_ref().map(|p| p.as_str().to_owned()),
             user_writable: file.user_writable_location,
             fixed_volume: file.device_type.map(|d| d == DeviceType::Fixed),
-            first_seen: Some(e.ts),
+            first_seen: Some(e.aggregate.as_ref().map_or(e.ts, |a| a.first_seen)),
         };
         Some((
             Self {
@@ -314,6 +337,11 @@ impl Execution {
                     .map(|s| s.as_str().to_owned()),
                 blocked: matches!(e.outcome, Outcome::Blocked | Outcome::Audited),
                 prevented: e.outcome == Outcome::Blocked,
+                aggregate: e.aggregate.as_ref().map(|a| CountedWindow {
+                    count: a.count,
+                    first: a.first_seen,
+                    last: a.last_seen,
+                }),
             },
             Some(sighting),
         ))
@@ -327,11 +355,62 @@ pub struct Evidence {
     pub files: BTreeMap<Sha256Hex, FileFacts>,
     /// Where each file was seen.
     pub sightings: BTreeMap<Sha256Hex, Vec<Sighting>>,
+    /// Server edition in each host's latest OS report, ordered by event time and ID.
+    server_os: BTreeMap<HostId, (Timestamp, Uuid7, bool)>,
     /// Executions and loads, in any order.
     pub executions: Vec<Execution>,
 }
 
 impl Evidence {
+    /// Whether the device's last reported OS identifies a Windows Server edition.
+    #[must_use]
+    pub fn is_server(&self, device: HostId) -> bool {
+        self.server_os
+            .get(&device)
+            .is_some_and(|(_, _, server)| *server)
+    }
+
+    /// Adds inventory-only sightings and registered identities for the scoped devices.
+    pub(crate) fn add_inventory(
+        &mut self,
+        tenant: palisade_proto::events::TenantId,
+        devices: impl IntoIterator<Item = HostId>,
+        inventory: &crate::enrol::MemoryDeviceInventory,
+        repo: &impl crate::enrol::FileRepository,
+    ) {
+        for device in devices {
+            if let Some(snapshot) = inventory.snapshot(tenant, device) {
+                for file in snapshot.files {
+                    self.add_sighting(
+                        file.sha256,
+                        Sighting {
+                            device,
+                            path: Some(file.path),
+                            user_writable: file.user_writable,
+                            fixed_volume: file.fixed_volume,
+                            first_seen: Some(file.observed_at),
+                        },
+                    );
+                }
+            } else {
+                for (sha, observation) in repo.device_files(tenant, device) {
+                    self.add_sighting(sha, Sighting::from_observation(device, &observation));
+                }
+            }
+        }
+        let hashes: BTreeSet<_> = self
+            .files
+            .keys()
+            .chain(self.sightings.keys())
+            .copied()
+            .collect();
+        for sha in hashes {
+            if let Some(identity) = repo.identity(tenant, &sha) {
+                self.add_identity(sha, &identity.content);
+            }
+        }
+    }
+
     /// Adds a stored identity.
     pub fn add_identity(&mut self, sha256: Sha256Hex, content: &IdentityContent) {
         let mut facts = FileFacts::from_content(content);
@@ -352,6 +431,18 @@ impl Evidence {
     /// is never trusted as a publisher: only the repository's identity can
     /// say a signer vouches for the file.
     pub fn add_event(&mut self, e: &Event) {
+        if let Some(os) = &e.host.os {
+            let mut words = os.as_str().split_ascii_whitespace();
+            let server = words.any(|word| word.eq_ignore_ascii_case("windows"))
+                && words
+                    .next()
+                    .is_some_and(|w| w.eq_ignore_ascii_case("server"));
+            let sample = (e.ts, e.event_id, server);
+            let latest = self.server_os.entry(e.host.id).or_insert(sample);
+            if (e.ts, e.event_id) > (latest.0, latest.1) {
+                *latest = sample;
+            }
+        }
         let Some((exec, sighting)) = Execution::from_event(e) else {
             return;
         };
@@ -368,6 +459,7 @@ impl Evidence {
                         EventType::DriverDecision => FileKind::Driver,
                         EventType::ScriptDecision => FileKind::Script,
                         EventType::InstallerDecision => FileKind::Installer,
+                        EventType::PackagedAppDecision => FileKind::Package,
                         _ => FileKind::Exe,
                     }),
                     product_name: name(&v.product_name),

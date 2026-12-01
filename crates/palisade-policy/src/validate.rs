@@ -1217,6 +1217,99 @@ impl Validator {
                 );
             }
         };
+        if let Some(upload) = &s.file_upload {
+            let max = crate::model::perf::limits::MAX_EXCLUSIONS;
+            range(
+                self,
+                "file_upload/exclude_paths",
+                upload.exclude_paths.len() as u64,
+                0,
+                max as u64,
+            );
+            for (i, path) in upload.exclude_paths.iter().enumerate() {
+                if !crate::model::FileUploadSettings::valid_pattern(path) {
+                    self.push(ErrorCode::InvalidExclusion, &format!("{base}/file_upload/exclude_paths/{i}"),
+                        "expected an absolute local path prefix, optionally with a wildcard drive or folder suffix");
+                }
+            }
+        }
+        if let Some(c) = &s.comms {
+            range(
+                self,
+                "comms/grpc_retry_interval_s",
+                c.grpc_retry_interval_s.into(),
+                300,
+                86400,
+            );
+            if let Some(pac) = &c.pac_url {
+                let valid = pac
+                    .strip_prefix("https://")
+                    .and_then(|url| url.split_once('/'))
+                    .is_some_and(|(authority, path)| {
+                        !path.is_empty()
+                            && !authority.is_empty()
+                            && crate::model::CommsEndpoint {
+                                url: format!("https://{authority}"),
+                                priority: 0,
+                                mode: Default::default(),
+                            }
+                            .valid()
+                    });
+                if !valid
+                    || pac.len() > 2048
+                    || pac.contains(['#', '@'])
+                    || pac.chars().any(|c| c.is_control() || c.is_whitespace())
+                {
+                    self.push(
+                        ErrorCode::SettingOutOfRange,
+                        &format!("{base}/comms/pac_url"),
+                        "PAC requires an HTTPS URL with a host and script path".to_owned(),
+                    );
+                }
+            }
+            range(self, "comms/endpoints", c.endpoints.len() as u64, 0, 5);
+            for (i, endpoint) in c.endpoints.iter().enumerate() {
+                let duplicate = c.endpoints.iter().take(i).any(|e| e.url == endpoint.url);
+                let mixed = c
+                    .endpoints
+                    .iter()
+                    .take(i)
+                    .any(|e| e.priority == endpoint.priority && e.mode != endpoint.mode);
+                if !endpoint.valid() || duplicate || mixed {
+                    self.push(ErrorCode::SettingOutOfRange, &format!("{base}/comms/endpoints/{i}"),
+                        "endpoints need a unique valid server/relay URL and a common mode at each priority".to_owned());
+                }
+            }
+            range(
+                self,
+                "comms/checkin_interval_s",
+                c.checkin_interval_s.into(),
+                10,
+                86400,
+            );
+            range(
+                self,
+                "comms/event_upload_interval_s",
+                c.event_upload_interval_s.into(),
+                1,
+                86400,
+            );
+            range(self, "comms/jitter_pct", c.jitter_pct.into(), 0, 100);
+            range(
+                self,
+                "comms/inventory_upload_interval_s",
+                c.inventory_upload_interval_s.into(),
+                1,
+                86400,
+            );
+            range(
+                self,
+                "comms/identity_upload_interval_s",
+                c.identity_upload_interval_s.into(),
+                1,
+                86400,
+            );
+        }
         range(
             self,
             "poll_interval_secs",
@@ -1307,6 +1400,13 @@ impl Validator {
                 );
             }
         }
+        if let Err(reason) = crate::model::diagnostics::DiagnosticWindow::from_settings(s) {
+            self.push(
+                ErrorCode::InvalidValue,
+                &format!("{base}/advanced"),
+                reason.to_owned(),
+            );
+        }
         if s.advanced.len() > ranges::ADVANCED_KEYS_MAX {
             self.push(
                 ErrorCode::SettingOutOfRange,
@@ -1329,7 +1429,9 @@ impl Validator {
                         ADVANCED_KEY_MAX_BYTES - 1
                     ),
                 );
-            } else if !s.allow_unknown_advanced && !KNOWN_ADVANCED_KEYS.contains(&key.as_str()) {
+            } else if !s.allow_unknown_advanced
+                && !crate::model::diagnostics::KEYS.contains(&key.as_str())
+            {
                 self.push(
                     ErrorCode::UnknownAdvancedKey,
                     &path,
@@ -1687,19 +1789,6 @@ pub(crate) fn category_problem(path: &str) -> Option<String> {
     }
     None
 }
-
-/// Keys accepted in `settings.advanced` without `allow_unknown_advanced`.
-///
-/// Decision (#330): the registry stays empty, and `advanced` stays opt-in
-/// through `allow_unknown_advanced`. Nothing in Palisade reads an advanced
-/// key yet, so any key a policy sets has no effect, and registering
-/// speculative keys would only fix names before their meaning is known.
-/// A feature that needs an engineering setting adds its key here, with its
-/// type and range checked in validation, in the same change that reads it.
-/// An advanced key can never relax a decision on its own: settings that
-/// change what is allowed belong in the typed model, where a reader that
-/// does not know them refuses the document ([`crate::lenient`]).
-const KNOWN_ADVANCED_KEYS: &[&str] = &[];
 
 /// Unicode bidirectional formatting characters, which can make a name read
 /// differently from what it contains.

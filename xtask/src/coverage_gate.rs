@@ -63,15 +63,12 @@ pub fn crate_lines(json: &str, root: &Path) -> Result<Count, String> {
 /// The Markdown summary and, on a decrease, one `::error` annotation.
 pub fn report(base_commit: &str, base: Count, head: Count) -> (String, Option<String>) {
     let verdict = compare(base, head);
+    let lines = |c: Count| format!("{} ({}/{})", c.percent(), c.covered, c.count);
+    let base_lines = lines(base);
+    let head_lines = lines(head);
     let markdown = format!(
-        "### Coverage gate: `{CRATE}`\n\n| | Lines |\n|---|---|\n| Base (`{}`) | {} ({}/{}) |\n| This change | {} ({}/{}) |\n\n{}\n",
+        "### Coverage gate: `{CRATE}`\n\n| | Lines |\n|---|---|\n| Base (`{}`) | {base_lines} |\n| This change | {head_lines} |\n\n{}\n",
         short(base_commit),
-        base.percent(),
-        base.covered,
-        base.count,
-        head.percent(),
-        head.covered,
-        head.count,
         match verdict {
             Verdict::Kept => "Line coverage did not decrease.",
             Verdict::Decreased => {
@@ -81,9 +78,7 @@ pub fn report(base_commit: &str, base: Count, head: Count) -> (String, Option<St
     );
     let annotation = (verdict == Verdict::Decreased).then(|| {
         format!(
-            "::error title=Coverage decreased::{CRATE} line coverage fell from {} to {}",
-            base.percent(),
-            head.percent()
+            "::error title=Coverage decreased::{CRATE} line coverage fell from {base_lines} to {head_lines}"
         )
         .replace('%', "%25")
     });
@@ -231,12 +226,12 @@ mod tests {
         assert!(md.contains("| Base (`origin/main`) |"), "{md}");
         let (md, _) = report("`|", c(1, 1), c(1, 1));
         assert!(md.contains("| Base (`base`) |"), "{md}");
-        let (md, error) = report("`|x\n", c(90, 100), c(80, 100));
+        let (md, error) = report("`|x\n", c(9_291, 10_000), c(9_290, 10_000));
         assert!(md.contains("| Base (`x`) |"), "{md}");
         assert!(md.contains("**Line coverage decreased.**"), "{md}");
         assert_eq!(
             error.unwrap(),
-            "::error title=Coverage decreased::palisade-policy line coverage fell from 90.0%25 to 80.0%25"
+            "::error title=Coverage decreased::palisade-policy line coverage fell from 92.9%25 (9291/10000) to 92.9%25 (9290/10000)"
         );
     }
 

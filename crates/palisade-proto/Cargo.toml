@@ -21,6 +21,7 @@ palisade-policy = { workspace = true }
 ring = { workspace = true }
 # X.509 encoding for the internal CA, only with the `issuance` feature.
 rcgen = { workspace = true, optional = true }
+ruzstd = { workspace = true }
 schemars = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -29,7 +30,12 @@ time = { workspace = true, optional = true }
 # Wipes the device key's PKCS#8 document (#223) when it is dropped.
 zeroize = { workspace = true }
 
+prost = { workspace = true, optional = true }
+tonic = { workspace = true, optional = true }
+tonic-prost = { workspace = true, optional = true }
+
 [features]
+grpc = ["dep:prost", "dep:tonic", "dep:tonic-prost"]
 # Certificate and CRL issuance for the internal CA (#224): the server and the
 # offline ceremony tool enable it. The agent does not, so it never links the
 # issuance code.

@@ -265,7 +265,7 @@
       <Custom Action="UnlockForUpgrade" Before="InstallInitialize" Condition="UNLOCK_TOKEN AND NOT (REMOVE ~= &quot;ALL&quot;) AND (Installed OR WIX_UPGRADE_DETECTED)" />
     </InstallExecuteSequence>
 
-    <Component Id="Tray" Directory="INSTALLFOLDER">
+    <Component Id="Tray" Directory="INSTALLFOLDER" Transitive="yes" Condition="NOT (INSTALLATION_TYPE = &quot;Server Core&quot;)">
       <File Id="TrayExe" Source="$(var.BinDir)\palisade-tray.exe" KeyPath="yes" />
     </Component>
 

@@ -329,6 +329,8 @@ fn redaction_strips_secrets_hashes_usernames_and_drops_selected_fields() {
     let mut p = pipeline(&storage);
     let mut drops = BTreeSet::new();
     drops.insert(DropField::UserDomain);
+    drops.insert(DropField::ClientHostname);
+    drops.insert(DropField::ClientIp);
     drops.insert(DropField::HostName);
     let profile =
         RedactionProfile::new(&[r"corp-secret-\d+"], true, "salt-1".to_owned(), drops).unwrap();
@@ -342,6 +344,12 @@ fn redaction_strips_secrets_hashes_usernames_and_drops_selected_fields() {
     });
     ev.user = Some(User {
         name: Some(Name::new("Alice").unwrap()),
+        session: Some(palisade_proto::events::TerminalSession {
+            kind: palisade_proto::events::TerminalSessionKind::RemoteDesktop,
+            client_hostname: Some(Name::new("client-1").unwrap()),
+            client_ip: Some("192.0.2.1".parse().unwrap()),
+            client_build: Some(12),
+        }),
         domain: Some(Name::new("CORP").unwrap()),
         ..User::default()
     });
@@ -368,6 +376,9 @@ fn redaction_strips_secrets_hashes_usernames_and_drops_selected_fields() {
     assert!(hashed.starts_with("sha256:"));
     assert_ne!(hashed, "Alice");
     assert!(user.domain.is_none());
+    let session = user.session.as_ref().unwrap();
+    assert!(session.client_hostname.is_none() && session.client_ip.is_none());
+    assert_eq!(session.client_build, Some(12));
     assert!(out.host.name.is_none());
 }
 
@@ -464,4 +475,55 @@ fn server_time_skew_over_five_minutes_emits_clock_unsynced() {
     assert_eq!(events[0].event_type, EventType::AgentClockUnsynced);
     assert!(!events[1].clock_synced);
     assert_eq!(events[1].clock_skew_ms, Some(600_000));
+}
+
+#[test]
+fn aggregate_flush_preserves_each_original_owner_across_enrolment() {
+    let mut pipeline = pipeline(&MemoryStorage::default());
+    let owners = [
+        EventOwner::UNENROLLED,
+        EventOwner {
+            tenant: TenantId(crate::pipeline::fixed_uuid(1)),
+            device: palisade_proto::events::HostId(crate::pipeline::fixed_uuid(2)),
+        },
+        EventOwner {
+            tenant: TenantId(crate::pipeline::fixed_uuid(3)),
+            device: palisade_proto::events::HostId(crate::pipeline::fixed_uuid(2)),
+        },
+    ];
+    let rule = palisade_proto::events::RuleId(crate::pipeline::fixed_uuid(11));
+    let mut previous = None;
+    for (i, owner) in owners.iter().enumerate() {
+        pipeline.set_owner(*owner);
+        assert!(pipeline.rule_hit_counts().counts().is_empty());
+        if let Some(stale) = previous.take() {
+            pipeline.submit_captured(stale, 0);
+            assert!(pipeline.rule_hit_counts().counts().is_empty());
+        }
+        let mut event = exec(Outcome::Allowed, i64::try_from(i).unwrap(), "same.exe");
+        event.tenant_id = owner.tenant;
+        event.host.id = owner.device;
+        event.policy = Some(palisade_proto::events::PolicyRef {
+            rule_id: Some(rule),
+            ..Default::default()
+        });
+        previous = Some(event.clone());
+        let monotonic = u64::try_from(i).unwrap();
+        pipeline.submit_captured(event.clone(), monotonic);
+        pipeline.submit_captured(event, monotonic);
+        assert_eq!(pipeline.rule_hit_counts().counts()[&rule].allowed, 2);
+    }
+    pipeline.flush(at(4), 4);
+    let records = spooled(&mut pipeline);
+    assert!(chain::verify(None, &records));
+    assert_eq!(
+        records.iter().map(EventOwner::of).collect::<Vec<_>>(),
+        owners
+    );
+    let counts: Vec<_> = records
+        .iter()
+        .map(|e| e.aggregate.as_ref().unwrap().count.get())
+        .collect();
+    // Late occurrences still belong to the first two owners' summaries.
+    assert_eq!(counts, [3, 3, 2]);
 }

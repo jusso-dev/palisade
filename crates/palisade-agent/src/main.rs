@@ -301,6 +301,12 @@ fn simulate_online(
                 report.delivery.rejected,
                 report.delivery.batches
             );
+            let protocol = |grpc| if grpc { "grpc" } else { "https" };
+            eprintln!(
+                "palisade-agent: checkin={} events={}",
+                protocol(report.grpc_checkin),
+                protocol(report.grpc_events)
+            );
             if report.delivery.rejected > 0 {
                 return ExitCode::FAILURE;
             }

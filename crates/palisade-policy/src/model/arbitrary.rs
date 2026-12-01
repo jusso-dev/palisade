@@ -593,6 +593,8 @@ fn settings() -> impl Strategy<Value = PolicySettings> {
                 (poll, ttl, overrides, tz, cache_age, depth),
                 advanced,
             )| PolicySettings {
+                comms: None,
+                file_upload: None,
                 script_control,
                 script_control_by_kind,
                 dll_control,

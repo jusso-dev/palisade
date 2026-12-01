@@ -52,6 +52,8 @@ pub struct DevReadiness {
     pub store: Arc<MemoryStore>,
     /// The ingested events.
     pub events: Arc<MemoryEvents>,
+    /// The same application identities and triage items used by the live group inbox.
+    pub inbox: crate::inbox::routes::DevInbox,
     /// Where reports go.
     pub reports: Arc<dyn ReportStore>,
     /// The clock, for `until` and report times.
@@ -207,7 +209,10 @@ async fn run(State(s): State<DevReadiness>, body: Bytes) -> Response {
         },
         None => None,
     };
-    let now = created_at(s.clock.now());
+    let timestamp = s.clock.now();
+    let now = created_at(timestamp);
+    let observed_policy = body.candidate.is_none();
+    let live_group = body.until.is_none() && body.devices.is_none() && body.policy.is_none();
     let devices = body
         .devices
         .map_or_else(|| s.devices(), |d| d.into_iter().collect());
@@ -219,8 +224,21 @@ async fn run(State(s): State<DevReadiness>, body: Bytes) -> Response {
         .collect();
     let until = body.until.unwrap_or(now);
     let params = body.params;
-    let unresolved_triage_by_device = body.unresolved_triage_by_device;
-    let inbox_coverage = body.inbox_coverage;
+    let mut unresolved_triage_by_device = body.unresolved_triage_by_device;
+    let mut inbox_coverage = body.inbox_coverage;
+    if live_group && let Some(library) = &sets {
+        let snapshot = crate::inbox::routes::readiness_snapshot(
+            &s.inbox, &events, &policy, library, &devices, timestamp,
+        )
+        .await;
+        let (coverage, counts) = match snapshot {
+            Ok(snapshot) => snapshot,
+            Err(response) => return *response,
+        };
+        // Current group reports always describe the server's own inventory and review state.
+        unresolved_triage_by_device = counts;
+        inbox_coverage = Some(coverage);
+    }
     let analysed = tokio::task::spawn_blocking(move || {
         let req = Request {
             policy: &policy,
@@ -243,10 +261,13 @@ async fn run(State(s): State<DevReadiness>, body: Bytes) -> Response {
     let Some(id) = new_id(now) else {
         return problem(StatusCode::INTERNAL_SERVER_ERROR, "no report ID");
     };
-    let stored = match StoredReport::new(id, Some(s.group), now, &report) {
+    let mut stored = match StoredReport::new(id, Some(s.group), now, &report) {
         Ok(r) => r,
         Err(e) => return problem(StatusCode::INTERNAL_SERVER_ERROR, e),
     };
+    if live_group && observed_policy {
+        stored.report["inbox_coverage_source"] = json!("live_group");
+    }
     if let Err(e) = s.reports.save(s.tenant, stored.clone()).await {
         tracing::error!(error = %e, "a readiness report could not be stored");
         return problem(

@@ -130,6 +130,15 @@ When an `allow_elevated` action elevates.
 | `always` | Every time the object runs. |
 | `if_required` | Only when the object asks for administrator rights. |
 
+## EndpointMode
+
+How to choose among endpoints with the same priority.
+
+| Value | Meaning |
+|---|---|
+| `failover` | Try this priority in policy order. |
+| `loadbalance` | Share traffic among healthy endpoints at this priority. |
+
 ## EnforcementOverride
 
 How one rule relates to the policy mode (#36).
@@ -322,6 +331,16 @@ Whether a decision produces a local event.
 | `summary` | Decisions are aggregated into periodic summaries per device, user, object and rule. The default for allow rules. |
 | `sampled` | A sample of decisions produces events. |
 | `never` | No event. |
+
+## MeteredPolicy
+
+Upload behavior on a metered network.
+
+| Value | Meaning |
+|---|---|
+| `normal` | Keep the normal communications schedule and repository request protections. |
+| `heartbeat_only` | Continue heartbeats, deferring uploads until the link is unmetered. |
+| `defer` | Defer background uploads on the metered network. |
 
 ## Mode
 

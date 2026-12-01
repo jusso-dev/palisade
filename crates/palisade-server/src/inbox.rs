@@ -40,23 +40,25 @@
 //!   seen is a fixed disk users cannot write.
 //! - Approval needs review items covering every undecided file; a known
 //!   malicious item (#78) cannot be approved at all.
-//! - An ignore always expires (at most [`MAX_IGNORE_DAYS`] days) and by
-//!   default reopens when new files or devices appear, so no application
-//!   stays unhandled for good by being ignored.
+//! - Ignores require a reason and keep counting as unmanaged. By default
+//!   they reopen on new files or devices. An optional expiry is bounded.
 //! - An approval whose review items are missing, rejected, dismissed or
 //!   reverted reopens the item.
 
+mod context;
 pub mod routes;
 pub mod scan;
 pub mod score;
 pub mod store;
+mod tenant;
+mod views;
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use palisade_policy::model::{
     Action as RuleAction, Metadata, PolicyDocument, Rule, RuleId, RuleMetadata, RuleSource,
 };
-use palisade_proto::events::{Sha256Hex, Timestamp, Uuid7};
+use palisade_proto::events::{HostId, Sha256Hex, Timestamp, Uuid7};
 use serde::{Deserialize, Serialize};
 
 use crate::apps::FileFacts;
@@ -116,6 +118,10 @@ pub enum Kind {
     Blocked,
     /// No rule handles it, and it is spreading (#76).
     Propagating,
+    /// An agent reported that it could not learn a member file.
+    NotLearned,
+    /// Recommendation review holds one or more member files.
+    HeldRecommendation,
 }
 
 /// Where an item is in triage.
@@ -201,13 +207,16 @@ pub enum Decision {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Ignore {
     /// When it ends.
-    pub until: Timestamp,
+    pub until: Option<Timestamp>,
     /// Reopen when new files or devices appear.
     pub reopen_on_change: bool,
     /// The undecided files when it was ignored.
     pub files_at: Vec<Sha256Hex>,
     /// The devices when it was ignored.
     pub devices_at: u64,
+    /// Device IDs at the decision, available after refreshing a current inbox.
+    #[serde(default)]
+    pub device_ids_at: BTreeSet<HostId>,
 }
 
 /// The catalogue's view of an item's application (#78).
@@ -230,6 +239,62 @@ pub struct CatalogueView {
     /// Highest-scoring CVE for each observed product version with a catalogue advisory.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub version_risks: Vec<crate::catalogue::VersionRisk>,
+}
+
+/// The evidence behind a row. One subject can have several sources.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EvidenceSource {
+    /// An observed file on a device.
+    FileSighting,
+    /// A file decision event.
+    DecisionEvent,
+    /// A learning result.
+    Learning,
+    /// A linked end-user approval request.
+    ApprovalRequest,
+    /// A held recommendation review in the row's group.
+    HeldRecommendation,
+    /// An application matched a catalogue entry.
+    Catalogue,
+}
+
+/// Observed values for inbox filters and grouping. Old items acquire them on refresh.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Dimensions {
+    /// Evidence types supporting this subject.
+    #[serde(default)]
+    pub sources: BTreeSet<EvidenceSource>,
+    /// All member files observed in scope, including decided files.
+    pub files: BTreeSet<Sha256Hex>,
+    /// Trusted publishers of member files.
+    pub publishers: BTreeSet<String>,
+    /// Devices that saw or ran member files.
+    pub devices: BTreeSet<HostId>,
+    /// Users with an execution in the coverage window.
+    pub users: BTreeSet<String>,
+    /// Location classes established by scoped sighting facts.
+    pub locations: BTreeSet<palisade_policy::model::LocationClass>,
+}
+
+/// File-linked learning, approval and recommendation records.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LinkedEvidence {
+    /// Member files whose latest learning result on a scoped device was not learned.
+    pub not_learned_files: BTreeSet<Sha256Hex>,
+    /// Observed end-user approval request IDs from scoped events.
+    pub related_request_ids: BTreeSet<Uuid7>,
+    /// Recommendation review IDs currently held in the same group.
+    pub held_reviews: BTreeSet<Uuid7>,
+}
+
+/// The last file collection requested from an observed device. All requests also appear in history.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Retrieval {
+    /// The enrolled device expected to hold this hash.
+    pub device: HostId,
+    /// The bounded and attributed repository command.
+    pub request: palisade_proto::comms::repo::FileRequest,
 }
 
 /// One inbox item.
@@ -264,6 +329,12 @@ pub struct Item {
     pub first_seen: Option<Timestamp>,
     /// Last seen.
     pub last_seen: Option<Timestamp>,
+    /// Learning and review context linked to this subject.
+    #[serde(default)]
+    pub linked: LinkedEvidence,
+    /// Values behind the device, user, publisher and file views.
+    #[serde(default)]
+    pub dimensions: Dimensions,
     /// The risk flags.
     pub signals: SignalView,
     /// The catalogue's view, if it matched.
@@ -284,6 +355,9 @@ pub struct Item {
     pub ignore: Option<Ignore>,
     /// The decision, while awaiting the policy.
     pub decision: Option<Decision>,
+    /// Last file retrieval requested, if any.
+    #[serde(default)]
+    pub retrieval: Option<Retrieval>,
     /// How it was resolved.
     pub resolution: Option<Resolution>,
     /// The stored revision: 0 until first saved.
@@ -308,6 +382,8 @@ impl Item {
             would_block: 0,
             first_seen: None,
             last_seen: None,
+            linked: LinkedEvidence::default(),
+            dimensions: Dimensions::default(),
             signals: SignalView::default(),
             catalogue: None,
             score: 0,
@@ -318,6 +394,7 @@ impl Item {
             snoozed_until: None,
             ignore: None,
             decision: None,
+            retrieval: None,
             resolution: None,
             revision: 0,
         };
@@ -336,6 +413,8 @@ impl Item {
         self.would_block = c.would_block;
         self.first_seen = c.first_seen;
         self.last_seen = c.last_seen;
+        self.linked.clone_from(&c.linked);
+        self.dimensions.clone_from(&c.dimensions);
         self.signals = c.signals;
         self.catalogue.clone_from(&c.catalogue);
         self.score = c.score;
@@ -343,7 +422,7 @@ impl Item {
     }
 
     fn known_malicious(&self) -> bool {
-        self.catalogue.as_ref().is_some_and(|c| c.known_malicious)
+        self.signals.malicious_file || self.catalogue.as_ref().is_some_and(|c| c.known_malicious)
     }
 
     /// Days it has been open at `now`, or `None` when it is not open.
@@ -388,7 +467,7 @@ pub enum Action {
     /// Ignored.
     Ignore {
         /// Until.
-        until: Timestamp,
+        until: Option<Timestamp>,
         /// Reopen when it changes.
         reopen_on_change: bool,
     },
@@ -402,6 +481,8 @@ pub enum Action {
         /// To whom.
         to: Option<String>,
     },
+    /// Asked an enrolled device to upload an observed file through the repository.
+    RequestFile(Retrieval),
     /// Reopened by a person.
     Reopen,
 }
@@ -547,6 +628,7 @@ pub fn refresh(
         scan.decided.iter().map(|d| (d.key.as_str(), d)).collect();
     let reviews: BTreeMap<Uuid7, review::Status> =
         review.iter().map(|r| (r.id, r.status)).collect();
+    let held = context::held_by_file(group, review);
     let mut seen = BTreeSet::new();
     for old in existing.iter().filter(|i| i.group == group) {
         seen.insert(old.key.as_str());
@@ -584,11 +666,15 @@ pub fn refresh(
                 }
                 Status::Ignored => match &old.ignore {
                     None => Some("the ignore has no terms".to_owned()),
-                    Some(i) if i.until <= now => Some("the ignore expired".to_owned()),
+                    Some(i) if i.until.is_some_and(|end| end <= now) => {
+                        Some("the ignore expired".to_owned())
+                    }
                     Some(i)
                         if i.reopen_on_change
                             && (c.files.iter().any(|f| !i.files_at.contains(f))
-                                || c.devices > i.devices_at) =>
+                                || c.devices > i.devices_at
+                                || (!i.device_ids_at.is_empty()
+                                    && !c.dimensions.devices.is_subset(&i.device_ids_at))) =>
                     {
                         Some("new files or devices appeared".to_owned())
                     }
@@ -633,6 +719,7 @@ pub fn refresh(
                 from,
             );
         }
+        context::link_held(&mut item, &held);
         escalate(&mut item, escalation, now, &mut entries);
         if &item != old {
             out.items.push(item);
@@ -646,6 +733,7 @@ pub fn refresh(
     {
         let mut item = Item::from_candidate(c, group, new_id(), now);
         let mut entries = vec![entry(&item, now, ENGINE_ACTOR, Action::Opened, None, None)];
+        context::link_held(&mut item, &held);
         escalate(&mut item, escalation, now, &mut entries);
         out.items.push(item);
         out.entries.extend(entries);
@@ -777,11 +865,11 @@ fn check_until(until: Timestamp, now: Timestamp, max_days: i64) -> Result<(), Tr
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Triage {
-    /// Ignore until a date, at most [`MAX_IGNORE_DAYS`] days ahead. Needs
+    /// Ignore indefinitely or until a date, at most [`MAX_IGNORE_DAYS`] days ahead. Needs
     /// a reason.
     Ignore {
         /// Until.
-        until: Timestamp,
+        until: Option<Timestamp>,
         /// Reopen when new files or devices appear (default on).
         #[serde(default = "yes")]
         reopen_on_change: bool,
@@ -829,7 +917,9 @@ pub fn act(
                 return Err(refuse("ignore"));
             }
             check_reason(reason, true)?;
-            check_until(until, now, MAX_IGNORE_DAYS)?;
+            if let Some(end) = until {
+                check_until(end, now, MAX_IGNORE_DAYS)?;
+            }
             next.status = Status::Ignored;
             next.snoozed_until = None;
             next.ignore = Some(Ignore {
@@ -837,6 +927,7 @@ pub fn act(
                 reopen_on_change,
                 files_at: item.files.clone(),
                 devices_at: item.devices,
+                device_ids_at: item.dimensions.devices.clone(),
             });
             Action::Ignore {
                 until,
@@ -1051,6 +1142,21 @@ fn deny_rules(
     }
     validate_blocklist(&rules).map_err(|e| TriageError::Draft(e.join("; ")))?;
     Ok(rules)
+}
+
+/// Append triaged deny drafts to a candidate policy for this inbox group.
+fn append_denies(doc: &mut PolicyDocument, id: Uuid7, rules: Vec<Rule>) -> Result<(), String> {
+    if !rules.is_empty() {
+        let set = serde_json::from_value(serde_json::json!({
+            "id": id, "name": "Inbox denies", "kind": "blocklist", "rules": rules,
+        }))
+        .map_err(|e| e.to_string())?;
+        doc.rule_sets.push(set);
+        doc.policy
+            .rule_sets
+            .push(palisade_policy::model::RuleSetId(id));
+    }
+    Ok(())
 }
 
 fn validate_blocklist(rules: &[Rule]) -> Result<(), Vec<String>> {

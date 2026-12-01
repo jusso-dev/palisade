@@ -70,8 +70,14 @@ pub const PIN_MISMATCH: &str = "transport.pin_mismatch";
 /// Verifies a server chain against pinned root keys.
 #[derive(Debug)]
 pub struct PinnedVerifier {
-    pins: Vec<Sha256Hex>,
+    pins: Pins,
     provider: Arc<CryptoProvider>,
+}
+
+#[derive(Debug)]
+enum Pins {
+    Install(Vec<Sha256Hex>),
+    Enrolled(crate::policy_cache::SharedTrust),
 }
 
 impl PinnedVerifier {
@@ -79,7 +85,7 @@ impl PinnedVerifier {
     #[must_use]
     pub fn new(pins: Vec<Sha256Hex>) -> Self {
         Self {
-            pins,
+            pins: Pins::Install(pins),
             provider: Arc::new(provider()),
         }
     }
@@ -96,10 +102,20 @@ impl ServerCertVerifier for PinnedVerifier {
     ) -> Result<ServerCertVerified, TlsError> {
         // The pinned root: the last certificate the server sent whose key is
         // pinned. Self-signed or not, WebPKI checks the chain up to it.
-        let root = intermediates
-            .iter()
-            .rev()
-            .find(|c| spki_of(c).is_some_and(|spki| self.pins.contains(&spki_sha256(&spki))));
+        let current = match &self.pins {
+            Pins::Install(_) => None,
+            Pins::Enrolled(trust) => Some(trust.load()),
+        };
+        let root = intermediates.iter().rev().find(|c| {
+            spki_of(c).is_some_and(|spki| {
+                let pin = spki_sha256(&spki);
+                match (&self.pins, &current) {
+                    (Pins::Install(pins), _) => pins.contains(&pin),
+                    (_, Some(set)) => set.server_pins().any(|value| *value == pin),
+                    _ => false,
+                }
+            })
+        });
         let Some(root) = root else {
             return Err(TlsError::General(PIN_MISMATCH.to_owned()));
         };
@@ -264,16 +280,42 @@ pub fn client_config_with_shared_identity(
     pins: Vec<Sha256Hex>,
     identity: Option<SharedClientIdentity>,
 ) -> Result<Arc<ClientConfig>, String> {
+    build_config(PinnedVerifier::new(pins), identity)
+}
+
+pub(super) fn enrolled_config(
+    trust: crate::policy_cache::SharedTrust,
+    identity: SharedClientIdentity,
+) -> Result<Arc<ClientConfig>, String> {
+    build_config(
+        PinnedVerifier {
+            pins: Pins::Enrolled(trust),
+            provider: Arc::new(provider()),
+        },
+        Some(identity),
+    )
+}
+
+fn build_config(
+    verifier: PinnedVerifier,
+    identity: Option<SharedClientIdentity>,
+) -> Result<Arc<ClientConfig>, String> {
+    let enrolled = matches!(verifier.pins, Pins::Enrolled(_));
     let provider = Arc::new(provider());
     let builder = ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .map_err(|e| e.to_string())?
         .dangerous()
-        .with_custom_certificate_verifier(Arc::new(PinnedVerifier::new(pins)));
-    let config = match identity {
+        .with_custom_certificate_verifier(Arc::new(verifier));
+    let mut config = match identity {
         None => builder.with_no_client_auth(),
         Some(shared) => builder.with_client_cert_resolver(Arc::new(Resolver(shared.0))),
     };
+    if enrolled {
+        // A resumed TLS session can skip verification after a signed pin removal
+        // or client certificate rotation. Each new connection uses current trust.
+        config.resumption = rustls::client::Resumption::disabled();
+    }
     Ok(Arc::new(config))
 }
 

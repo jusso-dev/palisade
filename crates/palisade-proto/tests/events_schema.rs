@@ -99,6 +99,21 @@ fn schema_and_validate_agree_on_cross_field_rules() {
     let mut v = base();
     v["user"] = serde_json::json!({ "sid": "S-1-0x000100000000-1" });
     assert_eq!(check(&v), (true, true), "hex authority sid");
+    let mut rdp = base();
+    rdp["schema_version"] = "1.7.0".into();
+    rdp["user"] = serde_json::json!({"session_id": 12, "session": {
+        "kind": "remote_desktop", "client_hostname": "CLIENT-12",
+        "client_ip": "2001:db8::12", "client_build": 20348
+    }});
+    assert_eq!(check(&rdp), (true, true));
+    rdp["schema_version"] = "1.6.0".into();
+    assert_eq!(check(&rdp), (false, false));
+    let mut diag = base();
+    diag["native"] = serde_json::json!({"diagnostics":{"passes_reputation":false}});
+    diag["schema_version"] = "1.8.0".into();
+    assert_eq!(check(&diag), (true, true));
+    diag["schema_version"] = "1.7.0".into();
+    assert_eq!(check(&diag), (false, false));
     let mut cases = Vec::new();
     let mut v = base();
     v["category"] = "script".into();
@@ -151,7 +166,7 @@ fn schema_and_validate_agree_on_cross_field_rules() {
     let mut v = base();
     v["user"] = serde_json::json!({ "sid": "s-1-5-18" });
     cases.push(("lowercase sid", v));
-    for version in ["0.9.0", "1.7.0", "2.0.0"] {
+    for version in ["0.9.0", "1.9.0", "2.0.0"] {
         let mut v = base();
         v["schema_version"] = version.into();
         cases.push(("unreadable version", v));

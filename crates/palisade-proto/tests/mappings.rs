@@ -280,21 +280,40 @@ fn shipped_files_name_no_products() {
 /// file name, hashes, signer, user, host and time.
 #[test]
 fn acceptance_enforced_block_and_script_block() {
+    use palisade_proto::eventlog::correlate::{
+        CODE_INTEGRITY, Correlator, DEFAULT_WAIT, SCRIPT_HOSTS,
+    };
     let set = MappingSet::builtin().unwrap();
-    for (file, ty) in [
-        ("ci_3077_exe.json", EventType::ExecDecision),
-        ("rc_8029_script.json", EventType::ScriptDecision),
+    for (file, ty, pairing) in [
+        ("ci_3077_exe.json", EventType::ExecDecision, CODE_INTEGRITY),
+        (
+            "rc_8029_script.json",
+            EventType::ScriptDecision,
+            SCRIPT_HOSTS,
+        ),
     ] {
         let fixture: Fixture =
             serde_json::from_str(&fs::read_to_string(fixture_dir().join(file)).unwrap()).unwrap();
-        let record = fixture.record.into_record();
-        let signatures: Vec<Record> = fixture
-            .signatures
-            .into_iter()
-            .map(RecordDoc::into_record)
-            .collect();
+        let mut correlation = Correlator::new(pairing, DEFAULT_WAIT);
+        let mut groups = Vec::new();
+        for (i, record) in std::iter::once(fixture.record)
+            .chain(fixture.signatures)
+            .enumerate()
+        {
+            groups.extend(correlation.push(record.into_record(), u64::try_from(i).unwrap()));
+        }
+        let [group] = groups.as_slice() else {
+            panic!("expected one completed decision for {file}");
+        };
+        assert!(!group.incomplete);
+        assert_eq!(correlation.pending(), 0);
         let event = set
-            .map(fixture.source, &record, &signatures, &envelope())
+            .map(
+                fixture.source,
+                &group.record,
+                &group.signatures,
+                &envelope(),
+            )
             .unwrap()
             .event;
         assert_eq!(event.event_type, ty, "{file}");
@@ -317,6 +336,37 @@ fn acceptance_enforced_block_and_script_block() {
         assert!(event.host.name.is_some(), "{file}: host");
         assert_eq!(event.ts.to_string().len(), 27, "{file}: time");
         assert!(event.ism_0585_gaps().is_empty(), "{file}");
+    }
+}
+
+#[test]
+fn rendered_rule_collection_field_names_preserve_fixture_decisions() {
+    let set = MappingSet::builtin().unwrap();
+    for name in [
+        "rc_8004_dll.json",
+        "rc_8006_msi.json",
+        "rc_8025_packaged.json",
+    ] {
+        let fixture: Fixture =
+            serde_json::from_slice(&fs::read(fixture_dir().join(name)).unwrap()).unwrap();
+        let mut record = fixture.record.into_record();
+        let original = set
+            .map(fixture.source, &record, &[], &envelope())
+            .unwrap()
+            .event;
+        record.fields = record
+            .fields
+            .into_iter()
+            .map(|(name, value)| {
+                let rendered = name.strip_suffix("Buffer").unwrap_or(&name).to_owned();
+                (rendered, value)
+            })
+            .collect();
+        let actual = set
+            .map(fixture.source, &record, &[], &envelope())
+            .unwrap()
+            .event;
+        assert_eq!(actual, original, "{name}");
     }
 }
 
@@ -344,4 +394,30 @@ fn malformed_fixture_values_do_not_stop_the_event() {
         .unwrap();
     assert_eq!(mapped.dropped.len(), 1);
     assert!(mapped.event.file.unwrap().hashes.sha256.is_none());
+}
+
+#[test]
+fn origin_reputation_flags_preserve_false_and_missing_values() {
+    use palisade_proto::eventlog::os_ids::{PASSES_REPUTATION, REPUTATION_ENABLED};
+    let fixture: Fixture =
+        serde_json::from_slice(include_bytes!("fixtures/mappings/ci_3088_origin.json")).unwrap();
+    let mut record = fixture.record.into_record();
+    let set = MappingSet::builtin().unwrap();
+    let map = |record: &Record| {
+        set.map(fixture.source, record, &[], &envelope())
+            .unwrap()
+            .event
+            .native
+            .unwrap()
+    };
+    assert!(map(&record).diagnostics.is_none());
+    record
+        .fields
+        .insert(REPUTATION_ENABLED.into(), "false".into());
+    record
+        .fields
+        .insert(PASSES_REPUTATION.into(), "true".into());
+    let observed = map(&record).diagnostics.unwrap();
+    assert_eq!(observed.reputation_enabled, Some(false));
+    assert_eq!(observed.passes_reputation, Some(true));
 }

@@ -271,7 +271,7 @@ impl palisade_policy::engine::Clock for FrozenClock {
 }
 
 /// Decides an object with hash `digit`, with every fact computed.
-fn decide(active: &Active, digit: char) -> (Verdict2, Verdict) {
+pub(crate) fn decide(active: &Active, digit: char) -> (Verdict2, Verdict) {
     let mut facts = ObjectFacts::new();
     let sha: String = std::iter::repeat_n(digit, 64).collect();
     assert!(facts.set(palisade_policy::model::Field::HashSha256, &sha));
@@ -900,6 +900,115 @@ fn rejected_bundles_leave_the_policy_and_the_files_alone() {
 }
 
 #[test]
+fn live_log_filter_expires_the_signed_subsystem_and_restores_the_latest_baseline() {
+    use crate::host::diagnostics::{DebugSource, LogFilter};
+    use palisade_policy::model::AdvancedValue::{Int, Text};
+    use std::time::{Duration, Instant};
+    use tracing::Level;
+    use tracing_subscriber::{filter::LevelFilter, layer::SubscriberExt};
+
+    let dir = TempDir::new("debug-lease");
+    let c = Arc::new(started(dir.path()).0);
+    let mut policy = doc(0);
+    let advanced = &mut policy.policy.settings.advanced;
+    advanced.insert("diagnostics.subsystem".into(), Text("inventory".into()));
+    advanced.insert("diagnostics.start_unix_secs".into(), Int(T0 / 1_000_000));
+    advanced.insert("diagnostics.duration_secs".into(), Int(60));
+    let bytes = bundle_for(TargetScope::Device(uuid(2)), 1, policy)
+        .to_bytes()
+        .unwrap();
+    let source = Arc::new(DebugSource::new(&c));
+    let filter = Arc::new(LogFilter::new(LevelFilter::INFO));
+    filter.attach(Arc::clone(&source));
+    let time = Instant::now();
+    let scope = "palisade_agent::inventory::scan";
+    // The CLI runs outside the service. Import through its real handler, then
+    // let the running cache discover the newly installed signed policy.
+    let bundle_path = dir.path().join("diagnostics.bundle");
+    std::fs::write(&bundle_path, sign(&bytes)).unwrap();
+    let (admin, _) = started(dir.path());
+    crate::admin::policy_import(&bundle_path, &admin, ts(T0)).unwrap();
+    c.reverify(ts(T0));
+    assert_eq!(c.current().policy_version(), 1);
+
+    tracing::subscriber::with_default(tracing_subscriber::registry().with(filter.layer()), || {
+        let inventory =
+            || tracing::enabled!(target: "palisade_agent::inventory::scan", Level::DEBUG);
+        assert!(!inventory()); // A restart has no authenticated UTC anchor.
+        source.server_time(ts(T0 - 1_000_000), time);
+        assert!(!source.enabled(&Level::DEBUG, scope, || time));
+        source.server_time(ts(T0), time);
+        assert!(inventory());
+        assert!(!tracing::enabled!(target: "palisade_agent::inventory", Level::TRACE));
+        assert!(!tracing::enabled!(target: "palisade_agent::inventory_extra", Level::DEBUG));
+        assert!(!tracing::enabled!(target: "palisade_agent::comms", Level::DEBUG));
+        filter.set_base(LevelFilter::WARN);
+        assert!(inventory()); // File reload changes the baseline during the window.
+        assert!(!tracing::enabled!(target: "palisade_agent::comms", Level::INFO));
+        assert!(source.enabled(&Level::DEBUG, scope, || time + Duration::from_secs(59)));
+        let deadline = time + Duration::from_secs(60);
+        assert!(!source.enabled(&Level::DEBUG, scope, || deadline));
+        source.server_time(ts(T0), deadline); // A backwards server adjustment cannot renew it.
+        assert!(!inventory());
+        assert!(tracing::enabled!(target: "palisade_agent::inventory", Level::WARN));
+    });
+
+    // A tolerated invalid signature can still enforce the audit-mode policy,
+    // but has no authority to raise the logging level.
+    let audit_dir = TempDir::new("unsigned-debug");
+    let mode = EffectiveMode::resolve(
+        SignatureMode::Audit,
+        ModeGate {
+            dev_build: true,
+            group_opt_in: false,
+        },
+    );
+    let audit = cache_with(audit_dir.path(), files(audit_dir.path()), mode);
+    audit.load_startup(ts(T0));
+    audit
+        .activate(&sign_with(&bytes, keys().unlisted), ts(T0))
+        .unwrap();
+    assert!(audit.current().diagnostic_window().is_none());
+
+    filter.forget_server_time();
+    assert!(!source.enabled(&Level::DEBUG, scope, || time));
+    source.server_time(ts(T0), time);
+    assert!(!source.enabled(&Level::DEBUG, scope, || time)); // Resume retained the high-water mark.
+    let mut short = bundle_for(TargetScope::Device(uuid(2)), 2, {
+        let mut doc = doc(0);
+        doc.policy
+            .settings
+            .advanced
+            .insert("diagnostics.subsystem".into(), Text("comms".into()));
+        doc.policy
+            .settings
+            .advanced
+            .insert("diagnostics.start_unix_secs".into(), Int(T0 / 1_000_000));
+        doc.policy
+            .settings
+            .advanced
+            .insert("diagnostics.level".into(), Text("trace".into()));
+        doc
+    });
+    short.header.expires_at = Some(T0 + 80_000_000);
+    c.activate(&sign(&short.to_bytes().unwrap()), ts(T0 + 70_000_000))
+        .unwrap();
+    source.server_time(ts(T0 + 70_000_000), time);
+    assert!(source.enabled(&Level::TRACE, "palisade_agent::comms", || time));
+    assert!(
+        !source.enabled(&Level::TRACE, "palisade_agent::comms", || time
+            + Duration::from_secs(10))
+    );
+    assert!(!source.enabled(&Level::DEBUG, scope, || time));
+    c.activate(&signed(3), ts(T0 + 71_000_000)).unwrap();
+    assert!(c.current().diagnostic_window().is_none());
+    std::fs::remove_file(store(dir.path()).path(CacheFile::Active)).unwrap();
+    let (fallback, report) = started(dir.path());
+    assert!(matches!(report.load, Load::Previous(_)));
+    assert!(fallback.current().diagnostic_window().is_none());
+}
+
+#[test]
 fn the_signature_mode_decides_whether_an_unsigned_bundle_loads() {
     let dir = TempDir::new("mode");
     // Signed by a key the trust set does not list: in enforce mode it
@@ -1391,8 +1500,10 @@ fn the_cache_and_the_subsystem_are_send_and_sync() {
 // Subsystem
 // ---------------------------------------------------------------------------
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn the_subsystem_loads_then_reports_health() {
+    use std::time::Duration;
+
     use palisade_core::{
         platform::{MonotonicTime, UtcTime},
         test_util::MockClock,
@@ -1402,6 +1513,20 @@ async fn the_subsystem_loads_then_reports_health() {
         subsystem::Subsystem,
         supervisor::{RestartPolicy, Supervisor},
     };
+
+    async fn wait_for_health(subsystem: &PolicyCacheSubsystem, expected: Health) {
+        let observed = tokio::time::timeout(Duration::from_secs(10), async {
+            while subsystem.health() != expected {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        assert!(
+            observed.is_ok(),
+            "expected {expected:?}, observed {:?}",
+            subsystem.health()
+        );
+    }
 
     #[derive(Debug)]
     struct SharedClock(std::sync::Mutex<MockClock>);
@@ -1455,19 +1580,15 @@ async fn the_subsystem_loads_then_reports_health() {
     // Eight days later, a time change makes it look again.
     clock.0.lock().unwrap().set_utc(UtcTime(T0 + 8 * DAY));
     events.publish(crate::control::HostEvent::TimeChange);
-    for _ in 0..10 {
-        tokio::task::yield_now().await;
-    }
-    assert_eq!(sub.health(), Health::Degraded("PolicyStale".into()));
+    wait_for_health(&sub, Health::Degraded("PolicyStale".into())).await;
 
     // Back in date: the hourly check sees it.
     sub.cache().mark_current(ts(T0 + 8 * DAY));
-    tokio::time::sleep(subsystem::STATUS_INTERVAL).await;
-    for _ in 0..10 {
-        tokio::task::yield_now().await;
-    }
-    assert_eq!(sub.health(), Health::Healthy);
-    handle.shutdown(std::time::Duration::from_secs(1)).await;
+    tokio::time::pause();
+    tokio::time::advance(subsystem::STATUS_INTERVAL).await;
+    tokio::time::resume();
+    wait_for_health(&sub, Health::Healthy).await;
+    handle.shutdown(Duration::from_secs(1)).await;
 }
 
 // ---------------------------------------------------------------------------

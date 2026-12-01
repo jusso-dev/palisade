@@ -14,9 +14,8 @@
 //! - the policy requires a user notice and delivery to active sessions fails;
 //! - more than `max_files_per_hour` files went in the last hour.
 //!
-//! #65's resource exclusions are not merged yet; when they are, their
-//! paths join [`FileUploadPolicy::exclude_paths`]. Delivering
-//! `file_upload.*` with policy (#61) is still owed, so the defaults apply.
+//! Signed policy adds site exclusions or requires notice before a transfer.
+//! A device without an active verified policy refuses binary retrieval.
 
 #![forbid(unsafe_code)]
 
@@ -99,6 +98,22 @@ impl Default for FileUploadPolicy {
 }
 
 impl FileUploadPolicy {
+    pub(in crate::comms) fn from_signed(
+        policy: Option<&palisade_policy::engine::Snapshot>,
+    ) -> Self {
+        let mut result = Self::default();
+        let Some(policy) = policy else {
+            result.allow_executable = false;
+            return result;
+        };
+        if let Some(upload) = &policy.policy().document().policy.settings.file_upload {
+            result.allow_executable = upload.allowed;
+            result.exclude_paths.clone_from(&upload.exclude_paths);
+            result.require_user_notice = upload.require_user_notice;
+        }
+        result
+    }
+
     /// The size limit for a request asking for at most `requested` bytes.
     #[must_use]
     pub fn size_limit(&self, requested: u64) -> u64 {
@@ -143,7 +158,7 @@ impl FileUploadPolicy {
 fn local_segments(path: &str) -> Option<Vec<String>> {
     let path = path.replace('/', "\\");
     let path = path.strip_prefix(r"\\?\").unwrap_or(&path);
-    if path.starts_with('\\') {
+    if !path.get(2..).is_some_and(|rest| rest.starts_with('\\')) {
         return None;
     }
     let mut parts = path.split('\\');
@@ -156,7 +171,7 @@ fn local_segments(path: &str) -> Option<Vec<String>> {
     for p in parts {
         match p {
             "" => {}
-            "." | ".." => return None,
+            p if p.ends_with(['.', ' ']) || p.contains(':') => return None,
             p => out.push(p.to_lowercase()),
         }
     }
@@ -240,6 +255,9 @@ mod tests {
             r"C:\Users\a\AppData\Roaming\Vendor\Browser\Profiles\x\logins.json",
             r"C:\ProgramData\Vendor\Crypto\Keys\k",
             "C:/Users/a/Desktop/x.exe",
+            r"C:\Tools\helper.exe:stream",
+            r"C:\Tools.\helper.exe",
+            r"C:\Tools \helper.exe",
             // Not plain local paths.
             r"\\server\share\x.exe",
             r"\\?\UNC\server\share\x.exe",

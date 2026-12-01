@@ -288,15 +288,22 @@ impl DecisionTraceStore {
     ///
     /// Returns a filesystem error when the protected store is unavailable.
     pub fn prune_file(data_dir: &Path, now: Timestamp) -> io::Result<()> {
+        Self::pruned_snapshot(data_dir, now).map(|_| ())
+    }
+
+    /// Reads the same retained records used for on-disk compaction, while
+    /// holding the writer lock. Collection can export these typed records
+    /// without reopening a potentially replaced file.
+    pub(crate) fn pruned_snapshot(data_dir: &Path, now: Timestamp) -> io::Result<Option<Self>> {
         if !Self::file_path(data_dir).try_exists()? {
-            return Ok(());
+            return Ok(None);
         }
         let _lock = super::store::exclusive(data_dir, "decision-traces.lock")?;
         let store = Self::load_from_file(data_dir, now)?;
         if store.stats.load_skipped > 0 || store.stats.evicted > 0 {
             store.persist(data_dir)?;
         }
-        Ok(())
+        Ok(Some(store))
     }
 
     fn persist(&self, data_dir: &Path) -> io::Result<()> {
@@ -378,7 +385,9 @@ pub fn normalise_path(path: &str) -> String {
     path.trim().replace('\\', "/").to_ascii_lowercase()
 }
 
-fn redact_json_value(value: &mut serde_json::Value, redactor: &Redactor) {
+/// Scrubs structured data before serialisation so quotes, brackets and
+/// commas remain JSON syntax. A named credential may hold an entire object.
+pub(crate) fn redact_json_value(value: &mut serde_json::Value, redactor: &Redactor) {
     match value {
         serde_json::Value::String(s) => {
             *s = redactor.redact(s);
@@ -389,12 +398,39 @@ fn redact_json_value(value: &mut serde_json::Value, redactor: &Redactor) {
             }
         }
         serde_json::Value::Object(map) => {
-            for val in map.values_mut() {
-                redact_json_value(val, redactor);
+            for (name, val) in map {
+                if secret_member(name) {
+                    *val =
+                        serde_json::Value::String(palisade_policy::trace::privacy::REDACTED.into());
+                } else {
+                    redact_json_value(val, redactor);
+                }
             }
         }
         serde_json::Value::Null | serde_json::Value::Bool(_) | serde_json::Value::Number(_) => {}
     }
+}
+
+/// Recognises common credential names in camelCase and separated forms,
+/// including names from older persisted traces.
+fn secret_member(name: &str) -> bool {
+    let name = name.to_ascii_lowercase().replace(['_', '-', '.', ' '], "");
+    [
+        "pass",
+        "pwd",
+        "secret",
+        "token",
+        "apikey",
+        "accesskey",
+        "privatekey",
+        "registrationcode",
+        "regcode",
+        "authorization",
+        "credential",
+        "cookie",
+    ]
+    .iter()
+    .any(|part| name.contains(part))
 }
 
 #[cfg(test)]
