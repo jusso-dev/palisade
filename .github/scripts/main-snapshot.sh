@@ -9,12 +9,13 @@
 #   main-snapshot.sh upload <arch> <file>... upload files as <commit>.<name>
 #   main-snapshot.sh finish                  if main still points at this commit
 #                                            and its set is complete: move the
-#                                            tag, drop older sets, write notes
+#                                            tag, drop older sets, write notes;
+#                                            if main has moved on, skip (exit 0)
 #
 # `finish` reads the version from Cargo.toml in the current directory (or
 # $SNAPSHOT_MANIFEST). Reads GITHUB_REPOSITORY, GITHUB_SHA, GITHUB_SERVER_URL and GITHUB_RUN_ID, as
 # set on Actions runners, and needs gh authenticated with contents: write.
-# Exit codes: 0 done, 2 usage or API error.
+# Exit codes: 0 done (or skipped because main moved on), 2 usage or API error.
 set -euo pipefail
 export LC_ALL=C
 
@@ -125,9 +126,15 @@ case ${1:-} in
     case $current in
       ''|*[!0-9A-Za-z.+-]*) die "cannot read workspace.package.version from $manifest" ;;
     esac
-    # A re-run of an older run's job keeps that run's commit; it must not
-    # publish over a newer snapshot.
-    [ "$(main_head)" = "$sha" ] || die "main has moved on from $sha; a newer run publishes the snapshot"
+    # A re-run of an older run's job keeps that run's commit, and rapid
+    # merges leave older runs behind; neither may publish over a newer
+    # snapshot. That is expected, not a failure: skip and succeed.
+    # A failed lookup is an error, never a reason to skip.
+    head=$(main_head) && [ -n "$head" ] || die "cannot look up the head of main"
+    if [ "$head" != "$sha" ]; then
+      echo "::notice::main-snapshot: main has moved on from $sha to $head; a newer run publishes the snapshot, skipping"
+      exit 0
+    fi
     names=$(gh release view "$tag" --repo "$repo" --json assets --jq '.assets[].name')
     # This commit's whole set must be there before anything changes: a
     # failed upload leaves the tag and the previous set alone.
@@ -148,6 +155,6 @@ case ${1:-} in
       --notes "$(notes_done)" >/dev/null
     echo "main-snapshot: $tag is $current at $sha"
     ;;
-  -h|--help) sed -n '2,17p' "$0" ;;
+  -h|--help) sed -n '2,18p' "$0" ;;
   *) die "usage: main-snapshot.sh prepare | upload <arch> <file>... | finish" ;;
 esac
