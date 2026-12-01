@@ -276,8 +276,8 @@ mod tests {
     fn resubscribes_after_a_real_system_log_bookmark() {
         let channels = channels().unwrap();
         assert!(channels.iter().any(|name| name == "System"));
-        let receive = |saved: Option<&str>| {
-            let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let subscribe = |saved: Option<&str>| {
+            let (tx, rx) = std::sync::mpsc::sync_channel(2);
             let subscription = Subscription::start(
                 "System",
                 saved,
@@ -287,11 +287,13 @@ mod tests {
                 }),
             )
             .unwrap();
+            (subscription, rx)
+        };
+        let receive = |rx: &std::sync::mpsc::Receiver<io::Result<Record>>| {
             let record = rx
                 .recv_timeout(std::time::Duration::from_secs(15))
                 .expect("retained System events")
                 .unwrap();
-            drop(subscription);
             let xml = record.xml.unwrap();
             // System providers have unrelated payloads. This transport test
             // compares their common source record IDs without mapping the body.
@@ -306,11 +308,16 @@ mod tests {
                 .unwrap();
             (record.bookmark, id)
         };
-        let (mark, first) = receive(None);
-        let (_, next) = receive(Some(&mark));
-        assert!(
-            next > first,
-            "strict resumption must advance the channel record ID"
+        let (subscription, records) = subscribe(None);
+        let (mark, first) = receive(&records);
+        let following = receive(&records);
+        drop(subscription);
+        let (_subscription, replayed) = subscribe(Some(&mark));
+        let resumed = receive(&replayed);
+        assert!(following.1 > first);
+        assert_eq!(
+            resumed, following,
+            "native restart must return the exact next retained bookmark and record"
         );
     }
 }
