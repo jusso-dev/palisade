@@ -1,0 +1,16 @@
+{
+  "source": "os_code_integrity",
+  "record": {
+    "event_id": 3086,
+    "time_created": "2026-11-24T03:15:22Z",
+    "record_id": 1000,
+    "channel": "code-integrity/Operational",
+    "fields": {
+      "FileNameBuffer": "C:\\Program Files\\Example\\sample.exe",
+      "ProcessNameBuffer": "C:\\Program Files\\Example\\reader.exe",
+      "Status": "0xC0000428",
+      "System.UserID": "S-1-5-18",
+      "System.ProcessID": "4"
+    }
+  }
+}

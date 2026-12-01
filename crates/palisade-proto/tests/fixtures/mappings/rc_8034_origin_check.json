@@ -1,0 +1,15 @@
+{
+  "source": "os_legacy_rule_collection",
+  "record": {
+    "event_id": 8034,
+    "time_created": "2026-11-24T03:15:22Z",
+    "record_id": 1000,
+    "channel": "rule-collection/EXE and DLL",
+    "fields": {
+      "ImageName": "C:\\Program Files\\Example\\sample.exe",
+      "StatusCode": "0xC0000428",
+      "System.UserID": "S-1-5-18",
+      "System.ProcessID": "4"
+    }
+  }
+}

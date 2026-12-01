@@ -108,6 +108,12 @@ fn schema_and_validate_agree_on_cross_field_rules() {
     assert_eq!(check(&rdp), (true, true));
     rdp["schema_version"] = "1.6.0".into();
     assert_eq!(check(&rdp), (false, false));
+    let mut diag = base();
+    diag["native"] = serde_json::json!({"diagnostics":{"passes_reputation":false}});
+    diag["schema_version"] = "1.8.0".into();
+    assert_eq!(check(&diag), (true, true));
+    diag["schema_version"] = "1.7.0".into();
+    assert_eq!(check(&diag), (false, false));
     let mut cases = Vec::new();
     let mut v = base();
     v["category"] = "script".into();
@@ -160,7 +166,7 @@ fn schema_and_validate_agree_on_cross_field_rules() {
     let mut v = base();
     v["user"] = serde_json::json!({ "sid": "s-1-5-18" });
     cases.push(("lowercase sid", v));
-    for version in ["0.9.0", "1.8.0", "2.0.0"] {
+    for version in ["0.9.0", "1.9.0", "2.0.0"] {
         let mut v = base();
         v["schema_version"] = version.into();
         cases.push(("unreadable version", v));

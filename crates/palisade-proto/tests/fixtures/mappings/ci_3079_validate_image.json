@@ -1,0 +1,29 @@
+{
+  "source": "os_code_integrity",
+  "record": {
+    "event_id": 3079,
+    "time_created": "2026-11-24T03:15:22Z",
+    "record_id": 1000,
+    "channel": "code-integrity/Operational",
+    "fields": {
+      "FileName": "C:\\Program Files\\Example\\sample.exe",
+      "ProcessName": "C:\\Program Files\\Example\\reader.exe",
+      "Status": "0xC0000428",
+      "RequestedSigningLevel": "1",
+      "ValidatedSigningLevel": "1",
+      "SISigningScenario": "1",
+      "PolicyName": "Example policy",
+      "PolicyID": "Default",
+      "PolicyHash": "abababababababababababababababababababababababababababababababab",
+      "SHA1Hash": "abababababababababababababababababababab",
+      "SHA256Hash": "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
+      "OriginalFileName": "Sample",
+      "InternalName": "Sample",
+      "FileDescription": "Sample",
+      "ProductName": "Sample",
+      "FileVersion": "1.0",
+      "System.UserID": "S-1-5-18",
+      "System.ProcessID": "4"
+    }
+  }
+}

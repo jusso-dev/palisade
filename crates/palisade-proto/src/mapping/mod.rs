@@ -903,8 +903,8 @@ fn present_value<'a>(record: &'a Record, field: &str, absent: &[String]) -> Opti
         .filter(|v| !v.is_empty() && !absent.iter().any(|a| a == v))
 }
 
-/// In rule-collection UserData XML these manifest fields also appear without
-/// the Buffer suffix. Prefer the explicitly mapped spelling when both exist.
+/// A provider may render a buffer under a shorter name. Resolve aliases
+/// within their source, keeping the explicitly mapped spelling when both exist.
 fn mapped_field<'a>(
     source: SourceKind,
     record: &'a Record,
@@ -912,6 +912,17 @@ fn mapped_field<'a>(
     absent: &[String],
 ) -> Option<&'a str> {
     present_value(record, field, absent).or_else(|| {
+        if source == SourceKind::OsCodeIntegrity {
+            let alias = match field {
+                "ReputationEnabled" => crate::eventlog::os_ids::REPUTATION_ENABLED,
+                "PassesReputation" => crate::eventlog::os_ids::PASSES_REPUTATION,
+                "FileNameBuffer" => "FileName",
+                "ProcessNameBuffer" => "ProcessName",
+                "PolicyNameBuffer" => "PolicyName",
+                _ => return None,
+            };
+            return present_value(record, alias, absent);
+        }
         if source != SourceKind::OsLegacyRuleCollection {
             return None;
         }

@@ -127,11 +127,13 @@ pub enum EventType {
     LearningItem,
     /// `policy.mode_changed`: The device's enforcement mode changed.
     PolicyModeChanged,
+    /// `policy.native_diagnostic`: The OS reported a code integrity or rule-collection diagnostic.
+    PolicyNativeDiagnostic,
 }
 
 impl EventType {
     /// Every registered type, in registry order.
-    pub const ALL: [Self; 60] = [
+    pub const ALL: [Self; 61] = [
         Self::ExecDecision,
         Self::LibraryDecision,
         Self::DriverDecision,
@@ -192,6 +194,7 @@ impl EventType {
         Self::TamperPolicyRollbackSuspected,
         Self::LearningItem,
         Self::PolicyModeChanged,
+        Self::PolicyNativeDiagnostic,
     ];
 
     /// The dotted name.
@@ -258,6 +261,7 @@ impl EventType {
             Self::TamperPolicyRollbackSuspected => "tamper.policy.rollback_suspected",
             Self::LearningItem => "learning.item",
             Self::PolicyModeChanged => "policy.mode_changed",
+            Self::PolicyNativeDiagnostic => "policy.native_diagnostic",
         }
     }
 
@@ -325,6 +329,7 @@ impl EventType {
             Self::TamperPolicyRollbackSuspected => Category::Agent,
             Self::LearningItem => Category::Policy,
             Self::PolicyModeChanged => Category::Policy,
+            Self::PolicyNativeDiagnostic => Category::Policy,
         }
     }
 
@@ -392,6 +397,7 @@ impl EventType {
             Self::TamperPolicyRollbackSuspected => Severity::clamped(9),
             Self::LearningItem => Severity::clamped(2),
             Self::PolicyModeChanged => Severity::clamped(5),
+            Self::PolicyNativeDiagnostic => Severity::clamped(2),
         }
     }
 
@@ -459,6 +465,7 @@ impl EventType {
             Self::TamperPolicyRollbackSuspected => &[],
             Self::LearningItem => &[FieldSet::File, FieldSet::Learning],
             Self::PolicyModeChanged => &[FieldSet::ModeChange],
+            Self::PolicyNativeDiagnostic => &[],
         }
     }
 
@@ -526,6 +533,7 @@ impl EventType {
             Self::TamperPolicyRollbackSuspected => false,
             Self::LearningItem => false,
             Self::PolicyModeChanged => false,
+            Self::PolicyNativeDiagnostic => false,
         }
     }
 
@@ -593,6 +601,7 @@ impl EventType {
             Self::TamperPolicyRollbackSuspected => SchemaVersion::new(1, 2, 0),
             Self::LearningItem => SchemaVersion::new(1, 5, 0),
             Self::PolicyModeChanged => SchemaVersion::new(1, 6, 0),
+            Self::PolicyNativeDiagnostic => SchemaVersion::new(1, 8, 0),
         }
     }
 
@@ -660,6 +669,7 @@ impl EventType {
             Self::TamperPolicyRollbackSuspected => "The copies of the policy anti-rollback record disagree, one is missing or corrupt, or no cached policy meets the recorded version.",
             Self::LearningItem => "A file seen during a learning window was learned, or put in the not-learned queue for a decision.",
             Self::PolicyModeChanged => "The device's enforcement mode changed.",
+            Self::PolicyNativeDiagnostic => "The OS reported a code integrity or rule-collection diagnostic.",
         }
     }
 }

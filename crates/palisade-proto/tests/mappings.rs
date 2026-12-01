@@ -395,3 +395,29 @@ fn malformed_fixture_values_do_not_stop_the_event() {
     assert_eq!(mapped.dropped.len(), 1);
     assert!(mapped.event.file.unwrap().hashes.sha256.is_none());
 }
+
+#[test]
+fn origin_reputation_flags_preserve_false_and_missing_values() {
+    use palisade_proto::eventlog::os_ids::{PASSES_REPUTATION, REPUTATION_ENABLED};
+    let fixture: Fixture =
+        serde_json::from_slice(include_bytes!("fixtures/mappings/ci_3088_origin.json")).unwrap();
+    let mut record = fixture.record.into_record();
+    let set = MappingSet::builtin().unwrap();
+    let map = |record: &Record| {
+        set.map(fixture.source, record, &[], &envelope())
+            .unwrap()
+            .event
+            .native
+            .unwrap()
+    };
+    assert!(map(&record).diagnostics.is_none());
+    record
+        .fields
+        .insert(REPUTATION_ENABLED.into(), "false".into());
+    record
+        .fields
+        .insert(PASSES_REPUTATION.into(), "true".into());
+    let observed = map(&record).diagnostics.unwrap();
+    assert_eq!(observed.reputation_enabled, Some(false));
+    assert_eq!(observed.passes_reputation, Some(true));
+}

@@ -139,7 +139,7 @@ pub use value::{
 };
 
 /// The event schema version this crate writes, and the newest it reads.
-pub const CURRENT: SchemaVersion = V1_7;
+pub const CURRENT: SchemaVersion = V1_8;
 
 /// The first version of the current major: every part of the schema that
 /// has no later `since` version is in it.
@@ -170,6 +170,9 @@ pub const V1_6: SchemaVersion = SchemaVersion::new(1, 6, 0);
 
 /// Schema version 1.7 adds terminal session facts and process architecture (#68).
 pub const V1_7: SchemaVersion = SchemaVersion::new(1, 7, 0);
+
+/// Native policy diagnostics and provider-reported values (#58).
+pub const V1_8: SchemaVersion = SchemaVersion::new(1, 8, 0);
 
 /// Most signatures recorded for one file or process image.
 pub const MAX_SIGNERS: usize = 64;
@@ -450,6 +453,7 @@ impl FieldSet {
 /// `every_new_schema_path_has_a_version` fails if the schema gains a field
 /// that is in neither the 1.0 schema nor this table.
 pub const ADDED: &[(&str, SchemaVersion)] = &[
+    ("/native/diagnostics", V1_8),
     ("/source/format", V1_1),
     ("/source/rule_name", V1_1),
     ("/script/text", V1_1),
@@ -1940,6 +1944,96 @@ pub struct Native {
         deserialize_with = "present"
     )]
     pub passes_managed_installer: Option<bool>,
+    /// Additional provider-reported diagnostic values (#58).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    pub diagnostics: Option<NativeDiagnostics>,
+}
+
+/// Typed provider fields that qualify a native diagnostic.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct NativeDiagnostics {
+    /// Whether policy enables reputation claims.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    pub reputation_enabled: Option<bool>,
+    /// Whether this evaluation saw a reputation claim.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    pub passes_reputation: Option<bool>,
+    /// Whether the OS marked the COM class approved.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    pub com_approved: Option<bool>,
+    /// Validation duration in provider counter units.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    pub elapsed_time: Option<u64>,
+    /// Policy validation duration in provider counter units.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    pub policy_elapsed_time: Option<u64>,
+    /// Percentage of validation time spent in policy checking.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    pub percentage_time: Option<u32>,
+    /// Driver certification enforcement settings reported for this boot.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    pub settings: Option<u32>,
+    /// Native driver certification exemption code.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    pub exemption: Option<u8>,
+    /// OS mode before the requested transition.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    pub from_mode: Option<u8>,
+    /// OS mode requested in the transition.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    pub to_mode: Option<u8>,
+    /// Hypervisor-protected code integrity audit failure bits.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    pub hvci_audit_failures: Option<u32>,
 }
 
 // ---------------------------------------------------------------------------
@@ -2514,6 +2608,13 @@ impl Event {
         }
         if self.user.as_ref().is_some_and(|u| u.session.is_some()) {
             need(V1_7);
+        }
+        if self
+            .native
+            .as_ref()
+            .is_some_and(|v| v.diagnostics.is_some())
+        {
+            need(V1_8);
         }
         if self.policy.as_ref().is_some_and(|p| p.kid.is_some()) {
             need(pointer_since("/policy/kid"));
