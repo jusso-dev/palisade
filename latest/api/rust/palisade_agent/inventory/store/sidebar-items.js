@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"struct":["JournalCursor","MemoryStore","ScanCheckpoint","StoreError"],"trait":["InventoryStore"]};
+window.SIDEBAR_ITEMS = {"mod":["sqlite"],"struct":["JournalCursor","MemoryStore","ScanCheckpoint","StoreError"],"trait":["InventoryStore"]};

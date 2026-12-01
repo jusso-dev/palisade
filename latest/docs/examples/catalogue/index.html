@@ -36,7 +36,7 @@
             const path_to_root = "../../../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../../../searchindex-c53a8c09.js";
+            window.path_to_searchindex_js = "../../../searchindex-117d8080.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../../../toc-36291b1a.js"></script>
@@ -194,6 +194,55 @@ publisher, or an installer upgrade code with its signer. A file name alone never
 "Known-application catalogue"). Entries in priority-review categories, such as remote access,
 hold their recommendations for a second approver. The catalogue only suggests: matching an
 entry never allows anything.</p>
+<h2 id="building-and-validating-an-offline-release"><a class="header" href="#building-and-validating-an-offline-release">Building and validating an offline release</a></h2>
+<p>Run <code>cargo xtask catalogue validate &lt;source&gt;</code> in CI for the data repository. Use
+<code>cargo xtask catalogue build &lt;source&gt;</code> to emit the release JSON. Both accept a complete
+catalogue file or a source directory. In a source directory, <code>catalogue.yaml</code> contains
+<code>format</code>, <code>version</code> and <code>date</code>. Put one entry in <code>entries/&lt;category&gt;/&lt;id&gt;.yaml</code>. The
+<a href="https://github.com/jusso-dev/palisade/blob/main/schemas/catalogue/v1.json">release schema</a> describes the compiled JSON. The
+compiler verifies the path against the entry, rejects unknown fields and duplicate keys,
+checks references across categories, and emits entries in ID order.</p>
+<p>Use <code>cargo xtask catalogue sign SOURCE PRIVATE_KEY.der</code> to produce the signed release
+asset <code>catalogue.signed.json</code>. Supply a dedicated P-384 key in PKCS#8 DER format from
+the signing account. Use <code>-</code> for the key path to read the DER from standard input.
+Publish the release and distribute its public key through the
+organisation's trusted configuration. The importer verifies the signature before staging.</p>
+<h2 id="contributing-a-data-entry"><a class="header" href="#contributing-a-data-entry">Contributing a data entry</a></h2>
+<p>The <a href="https://github.com/jusso-dev/palisade-catalogue">public data repository</a> contains
+named products, per-entry evidence, and licence and attribution files.
+Start from an entry in the example JSON. Record the official release URL,
+version, platform, installer digest, maintainer and review date. Inspect official signed
+files with <code>pal fileid inspect</code>. Copy the verified signer and exact product name, signed
+package family or signed installer upgrade code. Record the expected members, dependencies,
+category, risk factors and business-value rationale. For a vulnerability mapping, cite the
+advisory and verify the affected product-version bounds against the named CPE.</p>
+<p>For identity-only entries, set <code>unassessed: true</code> and omit both <code>risk</code> and
+<code>business_value</code>. These entries can match inventory. The inbox prioritises them and
+guardrail G017 holds recommendations for review. A reviewed release must supply both
+ratings before a tenant can override their values.</p>
+<p>A second maintainer should reproduce the identity from the release, check for overlap
+with other entries and verify the proposed rule scope. Exercise an unsigned or differently
+signed file with the same product name as a negative control. Stage the release on the
+admin listener to validate all entries and inspect the diff before accepting it.</p>
+<p>Measure pilot coverage over distinct application–device observations, including misses
+and ambiguities in the denominator. Check a sample of 200 matched observations against
+labels fixed independently of the matcher. Keep source releases, sampling method and
+ambiguous ownership with the report so another maintainer can reproduce the result.</p>
+<p>Run <code>cargo xtask catalogue pilot RELEASE INVENTORY.json LABELS.json</code> to score a pilot.
+Inventory rows have <code>device</code>, <code>application</code> (a stable installation identifier) and
+<code>files</code> (the observed <code>pal fileid inspect</code> JSON records). Include installed applications
+with no identifiable files as rows with an empty file list. Label rows have the same
+device and application identifiers, the independently established entry ID or null in
+<code>entry</code>, and the evidence reference in <code>source</code>. Each input is a JSON array.</p>
+<p>The report counts each installation once and lists the selected matches with their labels.
+It exits successfully when coverage reaches 70% and all 200 selected matches have a correct,
+sourced label. The sample order hashes the device and installation IDs with a fixed seed,
+so reordering input or adding labels does not change which matches are checked.</p>
+<p>For a fresh hosted Windows inventory, apply the <code>catalogue-pilot</code> PR label before
+starting CI. Both package jobs record one JSON object per <code>catalogue-observation: </code> log
+line after the harness. The metadata row identifies the image and collection counts.
+Registration rows retain unresolved installers, updates and components. File rows carry
+native evidence and the CLI's observed identity for later independent labelling.</p>
 <hr>
 <p><small>Source: <a href="https://github.com/jusso-dev/palisade/blob/main/docs/examples/catalogue/README.md"><code>docs/examples/catalogue/README.md</code></a> on GitHub.</small></p>
 

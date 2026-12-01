@@ -36,7 +36,7 @@
             const path_to_root = "../../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../../searchindex-c53a8c09.js";
+            window.path_to_searchindex_js = "../../searchindex-117d8080.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../../toc-36291b1a.js"></script>
@@ -306,7 +306,7 @@ checks only tables from signatures that verify cryptographically.
 "page hash" rule value (the header page's digest). On Windows CI a test
 runs the OS policy cmdlets and compares every Authenticode and page hash
 rule they emit with these values. Images that are not
-Authenticode-conformant, or whose headers exceed one page, have no table.</p>
+Authenticode-conformant, or whose headers exceed one page, have no table. For otherwise conformant multi-page headers, the policy hash still covers the first 4 KiB, omitting any checksum and certificate-directory bytes on that page.</p>
 </li>
 <li>
 <p>One read for every digest: <code>authenticode::hash_image_file</code> and

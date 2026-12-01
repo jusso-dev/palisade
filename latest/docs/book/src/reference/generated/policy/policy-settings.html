@@ -36,7 +36,7 @@
             const path_to_root = "../../../../../../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../../../../../../searchindex-c53a8c09.js";
+            window.path_to_searchindex_js = "../../../../../../searchindex-117d8080.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../../../../../../toc-36291b1a.js"></script>
@@ -207,6 +207,7 @@ document and has the default shown in the schema.</p>
 <tr><td><code>dll_control</code></td><td><a href="types.html#controllevel"><code>ControlLevel</code></a></td><td>no</td><td><code>"enforce"</code></td><td></td><td>1.0.0</td><td>Control level for libraries.</td></tr>
 <tr><td><code>driver_control</code></td><td><a href="types.html#controllevel"><code>ControlLevel</code></a></td><td>no</td><td><code>"enforce"</code></td><td></td><td>1.0.0</td><td>Control level for drivers.</td></tr>
 <tr><td><code>group_cache_max_age_secs</code></td><td>integer</td><td>no</td><td><code>86400</code></td><td>3600 to 86400; format <code>uint32</code></td><td>1.0.0</td><td>How old cached group memberships that are not in the token (cloud-directory groups) may be before scopes treat them as unknown, in seconds (#38). From 3600 to 86400.</td></tr>
+<tr><td><code>group_resolution_offline</code></td><td><a href="types.html#groupresolutionoffline"><code>GroupResolutionOffline</code></a></td><td>no</td><td></td><td></td><td>1.0.0</td><td>Handling for directory membership while disconnected. OS token groups remain available. The default uses the ordinary signed freshness limit.</td></tr>
 <tr><td><code>max_ancestor_depth</code></td><td>integer</td><td>no</td><td><code>8</code></td><td>1 to 16; format <code>uint8</code></td><td>1.0.0</td><td>How many ancestors process criteria may inspect (#31).</td></tr>
 <tr><td><code>max_criteria_per_rule</code></td><td>integer</td><td>no</td><td></td><td>1 to 32; format <code>uint8</code></td><td>1.0.0</td><td>Most criteria in one rule's match tree (#33): 1 to 32, the fixed maximum and the default. A policy can tighten the limit, never raise it.</td></tr>
 <tr><td><code>max_tree_depth</code></td><td>integer</td><td>no</td><td></td><td>1 to 8; format <code>uint8</code></td><td>1.0.0</td><td>Deepest match tree (#33), where a single criterion has depth 1: 1 to 8, the fixed maximum and the default.</td></tr>

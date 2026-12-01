@@ -36,7 +36,7 @@
             const path_to_root = "../../../../../../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../../../../../../searchindex-c53a8c09.js";
+            window.path_to_searchindex_js = "../../../../../../searchindex-117d8080.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../../../../../../toc-36291b1a.js"></script>
@@ -463,6 +463,7 @@ matcher.</p>
 <tr><td><code>meta.pe_machine</code></td><td>The PE image's COFF machine, by name: <code>i386</code>, <code>amd64</code>, <code>arm64</code>, <code>arm64_ec</code>, <code>arm64_x</code>, <code>arm_nt</code> and so on (#328).</td></tr>
 <tr><td><code>meta.pe_subsystem</code></td><td>The PE image's subsystem, by name: <code>windows_gui</code>, <code>windows_cui</code>, <code>native</code>, <code>efi_application</code> and so on (#328).</td></tr>
 <tr><td><code>meta.is_dotnet</code></td><td>Whether the PE image is a .NET assembly: it has a CLR runtime header (#328).</td></tr>
+<tr><td><code>package.family_name</code></td><td>The signed package manifest's family name. Pair with the trusted publisher (#78).</td></tr>
 <tr><td><code>msi.product_code</code></td><td>A Windows Installer package's <code>ProductCode</code> (#328), a GUID. Compared as a GUID: braces and case do not matter.</td></tr>
 <tr><td><code>msi.upgrade_code</code></td><td>A Windows Installer package's <code>UpgradeCode</code> (#328), a GUID shared by every version of a product.</td></tr>
 <tr><td><code>msi.product_name</code></td><td>A Windows Installer package's <code>ProductName</code> (#328). Free text the author chooses.</td></tr>
@@ -511,6 +512,19 @@ matcher.</p>
 <tbody>
 <tr><td><code>recommended_rules</code></td><td>Publisher and path rules where the location allows them, hashes otherwise. The default.</td></tr>
 <tr><td><code>hashes_only</code></td><td>Hash rules only.</td></tr>
+</tbody>
+</table>
+</div>
+<h2 id="groupresolutionoffline"><a class="header" href="#groupresolutionoffline">GroupResolutionOffline</a></h2>
+<p>How an offline device uses directory memberships absent from the process token.</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Value</th><th>Meaning</th></tr>
+</thead>
+<tbody>
+<tr><td><code>use_cache</code></td><td>Use cached memberships within the policy freshness window.</td></tr>
+<tr><td><code>treat_as_not_member</code></td><td>The user is treated as outside cloud directory groups while disconnected.</td></tr>
 </tbody>
 </table>
 </div>

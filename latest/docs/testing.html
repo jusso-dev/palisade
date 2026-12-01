@@ -36,7 +36,7 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-c53a8c09.js";
+            window.path_to_searchindex_js = "../searchindex-117d8080.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-36291b1a.js"></script>
@@ -453,9 +453,9 @@ distrusts what the OS accepts); palisade-fileid unknown (no value, or <code>unve
 inconclusive (an unknown error, a revocation server it could not reach, osquery's SHA-1-only
 catalog lookup); a version string the OS read from the <code>.mui</code> satellite; mismatch; and
 <strong>palisade-fileid more permissive</strong> (it trusts what the OS rejects). The run fails on any
-more-permissive answer, any mismatch of a hash, version quad or installer code, fewer than 500
-compared files, or osquery returning nothing with <code>--require-osquery</code>. Mismatches of free-text
-version strings and signer names are reported, not failed.</p>
+more-permissive answer, a missing or different hash, version field or installer property when the OS
+supplies a value, fewer than 500 distinct file contents, or osquery returning nothing with
+<code>--require-osquery</code>. Signer display names are informational.</p>
 <p>Two OS answers are not the file's own, and are counted apart rather than as mismatches:</p>
 <ul>
 <li><strong>osquery's <code>file.file_version</code> on OS files.</strong> osquery reads <code>VS_FIXEDFILEINFO</code> with
@@ -464,11 +464,10 @@ it the version a manifest-less process sees: <code>6.2.&lt;build&gt;.&lt;revisio
 <code>10.0.&lt;build&gt;.&lt;revision&gt;</code>. <code>FileVersionInfo</code> reads the real quad, and is gated as before. A
 <code>6.2</code> from osquery with the same build and revision as palisade-fileid's later version counts
 as <code>os_compat_version</code>; any other difference still fails.</li>
-<li><strong>A signer the OS takes from a catalog palisade-fileid did not match.</strong> For a file listed in a
-catalog, <code>Get-AuthenticodeSignature</code> and osquery name the catalog's signer even when the file
-also carries an embedded signature. palisade-fileid does not yet match scripts against catalogs
-(#51), so for a signed script listed in a catalog it names the embedded signer instead; that
-counts as palisade-fileid unknown, not a signer mismatch.</li>
+<li><strong>Catalog signers.</strong> The OS may select a catalog signer even when the file also has an embedded
+signature. The CLI compares whole-file script members against the exact bytes and script SIP
+members against the script package digest. Whenever the OS supplies a signer TBS hash, the
+corpus requires that same certificate and hash in the CLI result.</li>
 </ul>
 <p>The version resource palisade-fileid reads is the one the loader picks on an English (United
 States) system: language-neutral, then English (United States), then English, then the first
@@ -477,9 +476,26 @@ not change palisade-fileid's choice.</p>
 <p>The report goes to the job log and summary (no artefact upload is allowed), and <code>summary.json</code>
 to <code>--out</code>. The committed <code>testdata/os-corpus/windows-&lt;arch&gt;.json</code> is a run's summary, counts per
 field only, for regression tracking: each run prints how its counts moved, and <code>--update</code> rewrites
-it. Not yet covered: page hashes are compared only where the policy cmdlets emit them, packages
-(<code>.msix</code>) and their family names need the package APIs (<code>tests/package_installed.rs</code> covers one),
-and TBS hashes have no OS tool to read them from.</p>
+it after a successful run. The adjacent <code>windows-&lt;arch&gt;.jsonl</code> records the expected
+values for each distinct flat SHA-256. The generator checks the pinned native values
+for recurring content and writes the current records to <code>--out/expected.jsonl</code>.
+The OS reference for each picked path is in
+<code>--out/os-reference.jsonl</code>. Each hosted package job also records these rows with the
+<code>os-reference: </code> prefix for retrieval from the job log.</p>
+<p>The editor in System32 is always in the corpus. Its Authenticode SHA-1 and SHA-256
+and its verified signer must agree with the OS. A catalog signer must come from a
+matching catalog. The policy cmdlets emit one hash rule for identical copies. The
+collector joins that rule back to each original by the full SHA-256 of the scanned bytes.
+Page hashes are compared wherever the policy cmdlets emit them.
+For the signer's TBS hash the reference script asks Crypt32 for
+<code>CERT_SIGNATURE_HASH_PROP_ID</code>. The comparison uses the certificate with the same
+thumbprint. The installer comparison includes the package code from summary property 9.</p>
+<p>CI sets <code>PALISADE_CORPUS_APPX</code> to a signed Store framework archive from a pinned
+release. The generator compares its family name with <code>PackageFamilyNameFromId</code> and
+requires both the OS and fileid to verify the signature. To include a package on a
+local Windows VM, set that variable to the absolute path of a signed framework APPX.
+Fixture updates require a verified APPX row with its package family name. Diagnostic
+runs can omit the package.</p>
 <h3 id="what-still-needs-real-vms"><a class="header" href="#what-still-needs-real-vms">What still needs real VMs</a></h3>
 <p>These scenarios are listed and always skipped on hosted runners, with the reason. They need the
 hypervisor back ends, image builds and scenario DSL that the rest of #26 describes:</p>

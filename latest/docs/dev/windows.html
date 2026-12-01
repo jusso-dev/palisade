@@ -36,7 +36,7 @@
             const path_to_root = "../../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../../searchindex-c53a8c09.js";
+            window.path_to_searchindex_js = "../../searchindex-117d8080.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../../toc-36291b1a.js"></script>
@@ -250,6 +250,7 @@ config_read_level = 2
 [policy]
 signature_mode = "enforce"
 reverify_interval_secs = 900
+stale_after_secs = 604800
 enforcement_strategy = "native_only"
 </code></pre>
 <p>Levels 0 and 1 permit a signed plaintext cache. Level 2 encrypts both retained generations and keeps their signatures available for verification. The service and administrative commands retain encryption after lowering the level. Use the enforcement strategy installed on the device. Under <code>native_only</code>, the installed Windows policy continues to enforce during emergency recovery. The agent rechecks its signed policy on Windows cache changes and at the configured interval. Development builds with <code>test-util</code> may select <code>warn</code> to show a notification when they accept an unverified policy. Production builds use <code>enforce</code> for install-time settings.</p>
@@ -317,6 +318,10 @@ the code integrity policies folder under <code>\Windows\System32\CodeIntegrity</
 <p>Opt-in hooks check formatting, spelling, banned terms and the commit message before each commit.
 They run under Git's Bash. Turn them on with <code>git config core.hooksPath .githooks</code>; see
 <a href="https://github.com/jusso-dev/palisade/blob/main/.githooks/README.md"><code>.githooks/README.md</code></a>.</p>
+<h2 id="offline-policy-diagnostics"><a class="header" href="#offline-policy-diagnostics">Offline policy diagnostics</a></h2>
+<p>Run <code>pal policy import &lt;bundle&gt;</code> from the installed CLI directory to verify and activate a signed policy for the enrolled tenant and group. The protected policy directory keeps the latest 512 import audit records in <code>import-audit.log</code> and five verified diagnostic generations in <code>history-&lt;version&gt;</code>. Startup recovery uses the authenticated active and previous generations.</p>
+<p>Use <code>pal explain &lt;file&gt; --json</code> to evaluate a file and record its redacted trace. The agent expires traces after 24 hours. Directory sync results remain available on the device for seven days. Cloud-group scope evaluations apply the signed <code>group_cache_max_age_secs</code> freshness window of one to 24 hours. Set <code>group_resolution_offline</code> to <code>treat_as_not_member</code> to exclude cloud groups during disconnection. The default is <code>use_cache</code>. Groups from the process token remain authoritative for that token.</p>
+<p>Run the policy-cache child-process interruption test on the Windows VM filesystem with <code>cargo test -p palisade-agent --lib terminating_the_writer_before_and_after_rename_recovers_a_verified_policy</code>. For the timing budget, use <code>cargo test --release -p palisade-agent --lib signed_activation_and_decision_latency_at_the_rule_limit -- --ignored --nocapture</code>. This measures 1,000 and 100,000 individually signed-policy rules. The policy model caps documents at 100,000 rules. The separate million-entry workload uses grouped hash predicates and runs with <code>cargo bench -p palisade-policy --features test-util --bench policy_eval -- policy_load/load_1m_hashset</code>.</p>
 <hr>
 <p><small>Source: <a href="https://github.com/jusso-dev/palisade/blob/main/docs/dev/windows.md"><code>docs/dev/windows.md</code></a> on GitHub.</small></p>
 

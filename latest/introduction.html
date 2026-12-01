@@ -36,7 +36,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-c53a8c09.js";
+            window.path_to_searchindex_js = "searchindex-117d8080.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-36291b1a.js"></script>
@@ -224,11 +224,10 @@ no security-fix timeline (<a href="docs/adr/0014-educational-scope-statement.htm
 (<a href="docs/responsible-use.html">Responsible use</a>).</li>
 </ul>
 <h2 id="scope-and-status"><a class="header" href="#scope-and-status">Scope and status</a></h2>
-<p>Palisade is in milestone M0 (foundations). The policy model and evaluation engine, file identity
-(PE parsing, hashes, Authenticode, catalogs), the canonical event schema, the server skeleton and
-the repository tooling exist. The endpoint agent, OS-native policy compilation, the console and
-the REST API are still to come. The <a href="project-overview.html">README</a> has the milestone table. Pages
-in this book say plainly when they describe a design that is not built yet.</p>
+<p>M0 Foundations is closed. M1 Audit &amp; Inventory is in progress. The workspace includes the
+policy evaluator, Windows file identification, the agent service and a development server.
+The milestone tracks integration and Windows acceptance tests for audit, inventory and
+event collection. See the <a href="project-overview.html#status-by-milestone">milestone table</a> for the roadmap.</p>
 <h2 id="how-this-book-is-made"><a class="header" href="#how-this-book-is-made">How this book is made</a></h2>
 <p>The book is built from the repository's own Markdown: <code>docs/</code>, the root policy files and every
 crate README. The reference pages are generated from the JSON Schemas and the command-line

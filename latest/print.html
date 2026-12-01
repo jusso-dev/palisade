@@ -37,7 +37,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-c53a8c09.js";
+            window.path_to_searchindex_js = "searchindex-117d8080.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-36291b1a.js"></script>
@@ -225,11 +225,10 @@ no security-fix timeline (<a href="#0014-educational-scope-statement">ADR 0014</
 (<a href="#responsible-use">Responsible use</a>).</li>
 </ul>
 <h2 id="scope-and-status"><a class="header" href="#scope-and-status">Scope and status</a></h2>
-<p>Palisade is in milestone M0 (foundations). The policy model and evaluation engine, file identity
-(PE parsing, hashes, Authenticode, catalogs), the canonical event schema, the server skeleton and
-the repository tooling exist. The endpoint agent, OS-native policy compilation, the console and
-the REST API are still to come. The <a href="#palisade">README</a> has the milestone table. Pages
-in this book say plainly when they describe a design that is not built yet.</p>
+<p>M0 Foundations is closed. M1 Audit &amp; Inventory is in progress. The workspace includes the
+policy evaluator, Windows file identification, the agent service and a development server.
+The milestone tracks integration and Windows acceptance tests for audit, inventory and
+event collection. See the <a href="#status-by-milestone">milestone table</a> for the roadmap.</p>
 <h2 id="how-this-book-is-made"><a class="header" href="#how-this-book-is-made">How this book is made</a></h2>
 <p>The book is built from the repository's own Markdown: <code>docs/</code>, the root policy files and every
 crate README. The reference pages are generated from the JSON Schemas and the command-line
@@ -1411,6 +1410,55 @@ publisher, or an installer upgrade code with its signer. A file name alone never
 "Known-application catalogue"). Entries in priority-review categories, such as remote access,
 hold their recommendations for a second approver. The catalogue only suggests: matching an
 entry never allows anything.</p>
+<h2 id="building-and-validating-an-offline-release"><a class="header" href="#building-and-validating-an-offline-release">Building and validating an offline release</a></h2>
+<p>Run <code>cargo xtask catalogue validate &lt;source&gt;</code> in CI for the data repository. Use
+<code>cargo xtask catalogue build &lt;source&gt;</code> to emit the release JSON. Both accept a complete
+catalogue file or a source directory. In a source directory, <code>catalogue.yaml</code> contains
+<code>format</code>, <code>version</code> and <code>date</code>. Put one entry in <code>entries/&lt;category&gt;/&lt;id&gt;.yaml</code>. The
+<a href="https://github.com/jusso-dev/palisade/blob/main/schemas/catalogue/v1.json">release schema</a> describes the compiled JSON. The
+compiler verifies the path against the entry, rejects unknown fields and duplicate keys,
+checks references across categories, and emits entries in ID order.</p>
+<p>Use <code>cargo xtask catalogue sign SOURCE PRIVATE_KEY.der</code> to produce the signed release
+asset <code>catalogue.signed.json</code>. Supply a dedicated P-384 key in PKCS#8 DER format from
+the signing account. Use <code>-</code> for the key path to read the DER from standard input.
+Publish the release and distribute its public key through the
+organisation's trusted configuration. The importer verifies the signature before staging.</p>
+<h2 id="contributing-a-data-entry"><a class="header" href="#contributing-a-data-entry">Contributing a data entry</a></h2>
+<p>The <a href="https://github.com/jusso-dev/palisade-catalogue">public data repository</a> contains
+named products, per-entry evidence, and licence and attribution files.
+Start from an entry in the example JSON. Record the official release URL,
+version, platform, installer digest, maintainer and review date. Inspect official signed
+files with <code>pal fileid inspect</code>. Copy the verified signer and exact product name, signed
+package family or signed installer upgrade code. Record the expected members, dependencies,
+category, risk factors and business-value rationale. For a vulnerability mapping, cite the
+advisory and verify the affected product-version bounds against the named CPE.</p>
+<p>For identity-only entries, set <code>unassessed: true</code> and omit both <code>risk</code> and
+<code>business_value</code>. These entries can match inventory. The inbox prioritises them and
+guardrail G017 holds recommendations for review. A reviewed release must supply both
+ratings before a tenant can override their values.</p>
+<p>A second maintainer should reproduce the identity from the release, check for overlap
+with other entries and verify the proposed rule scope. Exercise an unsigned or differently
+signed file with the same product name as a negative control. Stage the release on the
+admin listener to validate all entries and inspect the diff before accepting it.</p>
+<p>Measure pilot coverage over distinct application–device observations, including misses
+and ambiguities in the denominator. Check a sample of 200 matched observations against
+labels fixed independently of the matcher. Keep source releases, sampling method and
+ambiguous ownership with the report so another maintainer can reproduce the result.</p>
+<p>Run <code>cargo xtask catalogue pilot RELEASE INVENTORY.json LABELS.json</code> to score a pilot.
+Inventory rows have <code>device</code>, <code>application</code> (a stable installation identifier) and
+<code>files</code> (the observed <code>pal fileid inspect</code> JSON records). Include installed applications
+with no identifiable files as rows with an empty file list. Label rows have the same
+device and application identifiers, the independently established entry ID or null in
+<code>entry</code>, and the evidence reference in <code>source</code>. Each input is a JSON array.</p>
+<p>The report counts each installation once and lists the selected matches with their labels.
+It exits successfully when coverage reaches 70% and all 200 selected matches have a correct,
+sourced label. The sample order hashes the device and installation IDs with a fixed seed,
+so reordering input or adding labels does not change which matches are checked.</p>
+<p>For a fresh hosted Windows inventory, apply the <code>catalogue-pilot</code> PR label before
+starting CI. Both package jobs record one JSON object per <code>catalogue-observation: </code> log
+line after the harness. The metadata row identifies the image and collection counts.
+Registration rows retain unresolved installers, updates and components. File rows carry
+native evidence and the CLI's observed identity for later independent labelling.</p>
 <hr>
 <p><small>Source: <a href="https://github.com/jusso-dev/palisade/blob/main/docs/examples/catalogue/README.md"><code>docs/examples/catalogue/README.md</code></a> on GitHub.</small></p>
 <div style="break-before: page; page-break-before: always;"></div>
@@ -2500,6 +2548,7 @@ document and has the default shown in the schema.</p>
 <tr><td><code>dll_control</code></td><td><a href="#controllevel"><code>ControlLevel</code></a></td><td>no</td><td><code>"enforce"</code></td><td></td><td>1.0.0</td><td>Control level for libraries.</td></tr>
 <tr><td><code>driver_control</code></td><td><a href="#controllevel"><code>ControlLevel</code></a></td><td>no</td><td><code>"enforce"</code></td><td></td><td>1.0.0</td><td>Control level for drivers.</td></tr>
 <tr><td><code>group_cache_max_age_secs</code></td><td>integer</td><td>no</td><td><code>86400</code></td><td>3600 to 86400; format <code>uint32</code></td><td>1.0.0</td><td>How old cached group memberships that are not in the token (cloud-directory groups) may be before scopes treat them as unknown, in seconds (#38). From 3600 to 86400.</td></tr>
+<tr><td><code>group_resolution_offline</code></td><td><a href="#groupresolutionoffline"><code>GroupResolutionOffline</code></a></td><td>no</td><td></td><td></td><td>1.0.0</td><td>Handling for directory membership while disconnected. OS token groups remain available. The default uses the ordinary signed freshness limit.</td></tr>
 <tr><td><code>max_ancestor_depth</code></td><td>integer</td><td>no</td><td><code>8</code></td><td>1 to 16; format <code>uint8</code></td><td>1.0.0</td><td>How many ancestors process criteria may inspect (#31).</td></tr>
 <tr><td><code>max_criteria_per_rule</code></td><td>integer</td><td>no</td><td></td><td>1 to 32; format <code>uint8</code></td><td>1.0.0</td><td>Most criteria in one rule's match tree (#33): 1 to 32, the fixed maximum and the default. A policy can tighten the limit, never raise it.</td></tr>
 <tr><td><code>max_tree_depth</code></td><td>integer</td><td>no</td><td></td><td>1 to 8; format <code>uint8</code></td><td>1.0.0</td><td>Deepest match tree (#33), where a single criterion has depth 1: 1 to 8, the fixed maximum and the default.</td></tr>
@@ -3285,6 +3334,7 @@ matcher.</p>
 <tr><td><code>meta.pe_machine</code></td><td>The PE image's COFF machine, by name: <code>i386</code>, <code>amd64</code>, <code>arm64</code>, <code>arm64_ec</code>, <code>arm64_x</code>, <code>arm_nt</code> and so on (#328).</td></tr>
 <tr><td><code>meta.pe_subsystem</code></td><td>The PE image's subsystem, by name: <code>windows_gui</code>, <code>windows_cui</code>, <code>native</code>, <code>efi_application</code> and so on (#328).</td></tr>
 <tr><td><code>meta.is_dotnet</code></td><td>Whether the PE image is a .NET assembly: it has a CLR runtime header (#328).</td></tr>
+<tr><td><code>package.family_name</code></td><td>The signed package manifest's family name. Pair with the trusted publisher (#78).</td></tr>
 <tr><td><code>msi.product_code</code></td><td>A Windows Installer package's <code>ProductCode</code> (#328), a GUID. Compared as a GUID: braces and case do not matter.</td></tr>
 <tr><td><code>msi.upgrade_code</code></td><td>A Windows Installer package's <code>UpgradeCode</code> (#328), a GUID shared by every version of a product.</td></tr>
 <tr><td><code>msi.product_name</code></td><td>A Windows Installer package's <code>ProductName</code> (#328). Free text the author chooses.</td></tr>
@@ -3333,6 +3383,19 @@ matcher.</p>
 <tbody>
 <tr><td><code>recommended_rules</code></td><td>Publisher and path rules where the location allows them, hashes otherwise. The default.</td></tr>
 <tr><td><code>hashes_only</code></td><td>Hash rules only.</td></tr>
+</tbody>
+</table>
+</div>
+<h2 id="groupresolutionoffline"><a class="header" href="#groupresolutionoffline">GroupResolutionOffline</a></h2>
+<p>How an offline device uses directory memberships absent from the process token.</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Value</th><th>Meaning</th></tr>
+</thead>
+<tbody>
+<tr><td><code>use_cache</code></td><td>Use cached memberships within the policy freshness window.</td></tr>
+<tr><td><code>treat_as_not_member</code></td><td>The user is treated as outside cloud directory groups while disconnected.</td></tr>
 </tbody>
 </table>
 </div>
@@ -5693,8 +5756,9 @@ Commands:
   serve         Run the server until SIGTERM or Ctrl-C
   check-config  Validate the configuration, the TLS files and the certificate names, then print the effective configuration (secrets redacted)
   version       Print the version
+  catalogue     Compile or validate an offline catalogue source with the server's importer
   migrate       Manage the database schema. Uses the `[database.migration]` login (the schema owner) for `up`, and either login for the others
-  dev-server    Development only: generate a throwaway CA and TLS files in DIR, then serve enrolment (admin listener), check-in and event upload (agent listener) on loopback with an in-memory store. Prints the registration code and the CA pin for the agent, and appends uploaded events to DIR/events.jsonl. Nothing survives a restart (#223, #334)
+  dev-server    Development only: generate a throwaway CA and TLS files in DIR, then serve enrolment (admin listener), check-in and event upload (agent listener) on loopback with an in-memory store. Prints the registration code and the CA pin for the agent, and appends uploaded events to DIR/events.jsonl. Enrolments are ephemeral (#223, #334)
   dev-unlock    Development only: print a single-use break-glass unlock token (#222) for DEVICE, valid for an hour, signed with the unlock key a `dev-server` wrote to DIR. Its trust set lists that key
   help          Print this message or the help of the given subcommand(s)
 
@@ -5837,14 +5901,53 @@ Options:
 Usage: pal &lt;COMMAND&gt;
 
 Commands:
-  fileid  Inspect file identities: hashes, signatures, version information and the masquerade assessment
-  scan    Scan local files or directories and emit a `palisade.offline-scan.v1` offline inventory document for air-gapped discovery (#73)
-  update  Sign and verify the signed update manifest of a release
-  help    Print this message or the help of the given subcommand(s)
+  fileid   Inspect file identities: hashes, signatures, version information and the masquerade assessment
+  scan     Scan local files or directories and emit a `palisade.offline-scan.v1` offline inventory document for air-gapped discovery (#73)
+  explain  Explain the active policy decision for a file and record its redacted trace
+  policy   Manage the installed agent's local policy
+  update   Sign and verify the signed update manifest of a release
+  help     Print this message or the help of the given subcommand(s)
 
 Options:
   -h, --help     Print help
   -V, --version  Print version
+</code></pre>
+<h2 id="pal-explain"><a class="header" href="#pal-explain"><code>pal explain</code></a></h2>
+<pre><code class="language-text">Explain the active policy decision for a file and record its redacted trace
+
+Usage: pal explain [OPTIONS] &lt;FILE&gt;
+
+Arguments:
+  &lt;FILE&gt;  File to evaluate
+
+Options:
+      --json             Print a structured trace
+      --config &lt;CONFIG&gt;  Agent install-time configuration
+  -h, --help             Print help
+</code></pre>
+<h2 id="pal-policy"><a class="header" href="#pal-policy"><code>pal policy</code></a></h2>
+<pre><code class="language-text">Manage the installed agent's local policy
+
+Usage: pal policy &lt;COMMAND&gt;
+
+Commands:
+  import  Verify and activate a signed policy bundle on the enrolled device
+  help    Print this message or the help of the given subcommand(s)
+
+Options:
+  -h, --help  Print help
+</code></pre>
+<h2 id="pal-policy-import"><a class="header" href="#pal-policy-import"><code>pal policy import</code></a></h2>
+<pre><code class="language-text">Verify and activate a signed policy bundle on the enrolled device
+
+Usage: pal policy import [OPTIONS] &lt;BUNDLE&gt;
+
+Arguments:
+  &lt;BUNDLE&gt;  Signed policy envelope
+
+Options:
+      --config &lt;CONFIG&gt;  Agent install-time configuration
+  -h, --help             Print help
 </code></pre>
 <hr>
 <p><small>Source: <a href="https://github.com/jusso-dev/palisade/blob/main/docs/book/src/reference/generated/cli.md"><code>docs/book/src/reference/generated/cli.md</code></a> on GitHub.</small></p>
@@ -5953,15 +6056,15 @@ gRPC, Postgres, Essential Eight, ASD, ISM.</p>
                                          └─────────────────────────────┘
 </code></pre>
 <h2 id="status-by-milestone"><a class="header" href="#status-by-milestone">Status by milestone</a></h2>
-<p>Nothing is usable yet. Each milestone is tracked on GitHub, and the epics in it list the work.</p>
+<p>The project is pre-alpha. Each milestone links to its issues and acceptance criteria.</p>
 <div class="table-wrapper">
 <table>
 <thead>
 <tr><th>Milestone</th><th>Scope</th><th>Status</th></tr>
 </thead>
 <tbody>
-<tr><td><a href="https://github.com/jusso-dev/palisade/milestone/1">M0 Foundations</a></td><td>Workspace, CI, core policy model, threat model</td><td>In progress: workspace, CI and dependency policy done</td></tr>
-<tr><td><a href="https://github.com/jusso-dev/palisade/milestone/2">M1 Audit &amp; Inventory</a></td><td>Agent in audit mode, file inventory, event collection, learning mode</td><td>Not started</td></tr>
+<tr><td><a href="https://github.com/jusso-dev/palisade/milestone/1">M0 Foundations</a></td><td>Workspace, CI, core policy model, threat model</td><td>Closed</td></tr>
+<tr><td><a href="https://github.com/jusso-dev/palisade/milestone/2">M1 Audit &amp; Inventory</a></td><td>Agent in audit mode, file inventory, event collection, learning mode</td><td>In progress</td></tr>
 <tr><td><a href="https://github.com/jusso-dev/palisade/milestone/3">M2 Enforcement</a></td><td>Native Windows policy compilation and deployment, script and DLL control, offline override</td><td>Not started</td></tr>
 <tr><td><a href="https://github.com/jusso-dev/palisade/milestone/4">M3 Central Management</a></td><td>Server, API, console, groups, approvals workflow, RBAC</td><td>Not started</td></tr>
 <tr><td><a href="https://github.com/jusso-dev/palisade/milestone/5">M4 Elevation &amp; Self-Service</a></td><td>Just-in-time elevation, user requests, trusted developer workflows</td><td>Not started</td></tr>
@@ -6269,7 +6372,7 @@ checks only tables from signatures that verify cryptographically.
 "page hash" rule value (the header page's digest). On Windows CI a test
 runs the OS policy cmdlets and compares every Authenticode and page hash
 rule they emit with these values. Images that are not
-Authenticode-conformant, or whose headers exceed one page, have no table.</p>
+Authenticode-conformant, or whose headers exceed one page, have no table. For otherwise conformant multi-page headers, the policy hash still covers the first 4 KiB, omitting any checksum and certificate-directory bytes on that page.</p>
 </li>
 <li>
 <p>One read for every digest: <code>authenticode::hash_image_file</code> and
@@ -7827,7 +7930,7 @@ file_size_mib = 10                    # 1..=1024; size limit of one log file
 <li><code>image</code>: golden images and clones (#68). <code>--seal-image</code> removes the per-device identity and event queue and keeps the policy cache and inventory; <code>identity_state</code> compares the machine GUID with the seal and with the machine the identity was made on, and never lets an identity from another machine be used (<code>SealedTemplate</code>, <code>FirstBootClone</code>, <code>CopiedIdentity</code>, <code>Unknown</code>). See <a href="#golden-images-vdi-and-clones">docs/packaging.md</a>.</li>
 <li><code>boot</code>: safe-mode detection, from <code>HKLM\SYSTEM\CurrentControlSet\Control\SafeBoot\Option</code>. In a safe-mode boot the agent reports <code>SafeMode</code> instead of <code>Running</code> or <code>Degraded</code>, and enforcement applies <code>safe_mode_behaviour</code>. A registry read that fails counts as a normal boot, since safe mode can only relax enforcement.</li>
 <li><code>facts</code>: the bridge from a file's <code>palisade_fileid</code> identity to the facts policy evaluates (#318, #328). <code>from_identity</code> maps hashes, every signature (embedded and catalog) with its chain's names, thumbprints, TBS and key hashes, EKUs, keys and digests, the version resource, PE and installer facts, and the final path with its volume and ACL facts, and reports which fact classes the record covered so the engine asks for the rest. It fails closed: a fact fileid did not compute is absent, a partial signature list is unknown rather than short, only a signer fileid counts usable is trusted (never one resting on SHA-1, revoked, or expired without a trusted timestamp), and a path is trusted only on a fixed local volume with proven ACLs. It lives here, not in <code>palisade-policy</code>, because fileid's graph reaches <code>windows-sys</code>, which policy may not depend on. The execution path that calls it comes with #58, #59 and #113.</li>
-<li><code>inventory</code>: the file inventory model (#60). <code>InvEntry</code> records a file by volume serial and file ID, with its path and last 10 paths, an identity summary, first-seen, last-modified and last-executed times, how it was found, and its state. <code>InventoryStore</code> is the storage trait ADR 0007 asks for until its store spike, with <code>MemoryStore</code> behind it. <code>track</code> gathers changes per file for 2 s and until the file is closed (at most 60 s), applies them (new files, content changes, renames with history, deletes kept for the retention period, security changes) and says what each needs next. A change marks the entry stale, or its location unassessed, as soon as it is seen, so an old identity is never used while a file is rewritten. A location not assessed counts as user-writable. <code>changes_from_journal</code> maps change-journal records to changes. <code>engine</code> runs one volume: the initial scan in batches, keeping candidates (phase 1 drops content that cannot run code), saving a checkpoint every 10,000 files or 30 s so a restart resumes, and asking a <code>Throttle</code> before each batch (the #65 budgets plug in there); then journal polling from the saved cursor. A replaced or wrapped journal, or a lost cursor, reconciles the volume: a full rescan that marks files no longer listed as deleted and identifies known files again. The <code>inventory</code> subsystem (non-critical, after <code>config</code>) runs it on a blocking thread over every fixed NTFS or ReFS volume on Windows, reading each file by its ID and keeping an identity only if it describes that ID (T-agent-13). Its health is <code>Degraded("Baseline: scanning …")</code> until every volume's first scan is complete. Volumes without a journal are rescanned daily. Off Windows it has no volumes.</li>
+<li><code>inventory</code>: the file inventory model (#60). <code>InvEntry</code> records a file by volume serial and file ID, with its path and last 10 paths, an identity summary, first-seen, last-modified and last-executed times, how it was found, and its state. <code>InventoryStore</code> is the storage trait ADR 0007 asks for until its store spike, with a SQLite write-ahead log on installed Windows agents and <code>MemoryStore</code> in simulations. The database at <code>data/inventory/inventory.sqlite3</code> commits scan checkpoints and applied journal positions with their file entries. The agent keeps two daily compact snapshots. Recovery from a damaged database checks each snapshot, then reconciles every volume against the filesystem. <code>track</code> gathers changes per file for 2 s and until the file is closed (at most 60 s), applies them (new files, content changes, renames with history, deletes kept for the retention period, security changes) and says what each needs next. A change marks the entry stale, or its location unassessed, as soon as it is seen, so an old identity is never used while a file is rewritten. A location not assessed counts as user-writable. <code>changes_from_journal</code> maps change-journal records to changes. <code>engine</code> runs one volume: the initial scan in batches, keeping candidates (phase 1 drops content that cannot run code), saving a checkpoint every 10,000 files or 30 s so a restart resumes, and asking a <code>Throttle</code> before each batch (the #65 budgets plug in there); then journal polling from the saved cursor. A replaced or wrapped journal, or a lost cursor, reconciles the volume: a full rescan that marks files no longer listed as deleted and identifies known files again. The <code>inventory</code> subsystem (non-critical, after <code>config</code>) runs it on a blocking thread over every fixed NTFS or ReFS volume on Windows, reading each file by its ID and keeping an identity only if it describes that ID (T-agent-13). Its health is <code>Degraded("Baseline: scanning …")</code> until every volume's first scan is complete. Volumes without a journal are rescanned daily. Off Windows it has no volumes.</li>
 <li><code>control</code>: OS notifications as <code>HostEvent</code>s (session, power, parameter and time changes, and <code>UnlockRequested</code>), which every subsystem can follow through <code>SubsystemContext::host_events</code>, and the <code>TamperGuard</code> trait that decides whether <code>STOP</code> is offered.</li>
 <li><code>tamper</code> (#220, #222): stop protection and break-glass unlock. On an enrolled device the service uses <code>tamper::Guard</code>, which offers <code>STOP</code> only during an unlock session opened by a server-signed token (<code>palisade-agent --unlock-stop=&lt;token&gt;</code> or <code>--unlock-uninstall=&lt;token&gt;</code>, which the installer runs with <code>UNLOCK_TOKEN</code>). The token is verified offline against the trust set; its nonce and the session are written to the sealed break-glass state (<code>tamper.state</code>) before it takes effect, so it works once. The session is timed on the monotonic clock and ends on expiry, resume from sleep, or any restart; a session found open at start is reported as ended, never resumed. The same state keeps the trusted-time floor of ADR 0018 (raised only by counted monotonic time and server-anchored time), which every token's end must exceed. Before enrolment there is no trust set, so <code>STOP</code> stays allowed (<code>AllowStop</code>). While protection is on, the <code>tamper</code> subsystem also verifies the security of the install and data folders, the settings key and the two services at start and every 5 minutes, and repairs drift (<code>tamper::harden</code> has the rules: only SYSTEM, Administrators and <code>TrustedInstaller</code> may change the folders and the key, and Administrators may not reconfigure, pause or delete the services), plus the services' SID type, restart actions (1, 5 and 30 s, one-day reset) and non-crash failure flag. <code>tamper::keys</code> makes and seals the policy cache's record key. Tamper events (<code>tamper.maintenance.*</code>, <code>unlock.*</code>, <code>uninstall.blocked</code>, <code>tamper.detected</code>) go to a bounded <code>TamperSink</code>, as <code>agent.tamper</code>, until the event pipeline (#63) takes them.</li>
 <li><code>service</code> (Windows): the service control manager integration. It handles <code>STOP</code> (20 s budget, offered only while the tamper guard allows it), the unlock signal (user control 200), <code>PRESHUTDOWN</code>/<code>SHUTDOWN</code> (10 s budget), and turns <code>POWEREVENT</code>, <code>SESSIONCHANGE</code>, <code>PARAMCHANGE</code> and <code>TIMECHANGE</code> into host events. <code>PARAMCHANGE</code> makes the <code>config</code> subsystem read the configuration again; a reload that fails keeps the current configuration.</li>
@@ -7855,7 +7958,7 @@ file_size_mib = 10                    # 1..=1024; size limit of one log file
 <li>Identity (<code>comms::identity</code>): the device and tenant IDs, the chain, the pinned root, the last accepted trust set, the check-in URL and the device key's PKCS#8, sealed in one file by a <code>Protector</code> (machine-scope DPAPI on Windows). A missing file means not enrolled. A corrupt or foreign one is an error, never a silent re-enrolment.</li>
 <li>Check-in (<code>comms::checkin</code>): posts versions and health over mTLS at the server's interval with ±20% jitter. Failures back off from 1 s up to four intervals, and <code>Retry-After</code> is honoured. It fetches a newer trust set and accepts it only through <code>TrustAnchor::accept</code>, then swaps it into the policy cache's <code>SharedTrust</code>. It fetches a newer or different bundle and hands it to <code>PolicyCache::activate</code>. A <code>device_rejected</code> reply stops check-in and reports unhealthy.</li>
 <li>Event upload (<code>comms::events</code>): <code>EventUploader</code> posts a batch of canonical events to <code>/v1/events</code> over the same mTLS client and maps the reply onto the event pipeline's answers (<code>UpTo(seq)</code>, <code>Nothing</code>, <code>Throttle</code>), so the pipeline's <code>Uploader</code> (#63) plugs in on top. <code>deliver_all</code> sends a fixed list until the server acknowledges all of it; the fake agent uses it.</li>
-<li>File repository (<code>comms::repo</code>, <a href="https://github.com/jusso-dev/palisade/issues/64">#64</a>): each check-in round handles the reply's commands, then negotiates and uploads file identities. The inventory offers the SHA-256 of each present executable it knows (<code>inventory::files</code>), and a record is computed only for hashes the server lacks. Only the content-derived part of the <code>fileid.v1</code> record goes to the shared repository; the path, owner and writability go apart as this device's observation. Never the file's contents. An uploaded set keyed by hash and library version stops repeated negotiation; the server can reset it. A metered (cellular) connection sends only what the server asked for. An <code>upload_file</code> command is decided locally (<code>comms::repo::policy</code>): built-in exclusions for credential stores, browser profiles, profile dot-folders, registry hives and personal folders, which no policy can lift (anything not a plain local path counts as excluded); executable content only by default; at most 32 MiB and 10 files an hour; refused when the policy asks for a user notice, because the tray notice does not exist yet. The agent opens the file once, checks the exclusions against the path that handle resolves to (so a link or junction into an excluded location is refused), and hashes and sends through that one handle, so a file that changed or was swapped is refused, never sent under the old hash. Every request ends in a <code>repo.file.uploaded</code> or <code>repo.file.refused</code> record, and refusals reach the server with their reason. An upload cut off mid-way is kept (up to 16) and resumes from where the server stands on later rounds, without a new command. A server reset keeps pending server requests uploadable. Identity batches are bounded by encoded size as well as count; identities the server refuses are not counted or marked as held; a refusal that cannot be delivered is reported again next round. The outbox and uploaded set live in memory until ADR 0007's store exists.</li>
+<li>File repository (<code>comms::repo</code>, <a href="https://github.com/jusso-dev/palisade/issues/64">#64</a>): each check-in round handles the reply's commands, then negotiates and uploads file identities. The inventory offers the SHA-256 of each present executable it knows (<code>inventory::files</code>), and a record is computed only for hashes the server lacks. Only the content-derived part of the <code>fileid.v1</code> record goes to the shared repository; the path, owner and writability go apart as this device's observation. Never the file's contents. An uploaded set keyed by hash and library version stops repeated negotiation; the server can reset it. A metered (cellular) connection sends only what the server asked for. An <code>upload_file</code> command is decided locally (<code>comms::repo::policy</code>): built-in exclusions for credential stores, browser profiles, profile dot-folders, registry hives and personal folders, which no policy can lift (anything not a plain local path counts as excluded); executable content only by default; at most 32 MiB and 10 files an hour; when policy requires a notice, the agent sends a generic Windows session message to all active interactive sessions before each verified upload attempt. It refuses the request if no session is active or any delivery fails. The agent opens the file once, checks the exclusions against the path that handle resolves to (so a link or junction into an excluded location is refused), and hashes and sends through that one handle, so a file that changed or was swapped is refused, never sent under the old hash. Every request ends in a <code>repo.file.uploaded</code> or <code>repo.file.refused</code> record, and refusals reach the server with their reason. An upload cut off mid-way is kept (up to 16) and resumes from where the server stands on later rounds, without a new command. A server reset keeps pending server requests uploadable. Identity batches are bounded by encoded size as well as count; identities the server refuses are not counted or marked as held; a refusal that cannot be delivered is reported again next round. The outbox and uploaded set live in memory until ADR 0007's store exists.</li>
 <li>Subsystem (<code>comms::subsystem::CommsSubsystem</code>, non-critical): registered only when <code>PALISADE_SERVER</code> is set. Its inputs are <code>PALISADE_SERVER</code>, <code>PALISADE_CA_PIN</code>, <code>PALISADE_REGCODE</code>, and optionally <code>PALISADE_PROXY</code>, <code>NO_PROXY</code> and <code>PALISADE_DATA_DIR</code>, until the installer writes them into <code>agent.toml</code> (#57).</li>
 <li>Not yet: handing the enrolled target and record key to a policy cache built for this device, which needs #220's protected store (<code>CommsSubsystem::with_cache</code> takes them once it exists); the event pipeline delivering through <code>EventUploader</code> (#63); gRPC and the fallback triggers, push, relays, commands, PAC/WPAD, NTLM/Negotiate proxies, metered networks and network-change check-ins (#62); certificate renewal (#223).</li>
 </ul>
@@ -8529,11 +8632,58 @@ included. The combined rating is the risk if it is higher than the business valu
 recommendations for priority-review categories (remote access, file transfer, password
 managers, AI assistants, games, interpreters, admin tools), end-of-life entries, files below
 the supported version, and combined ratings of 8 or more. <code>G018</code> blocks known malicious tools.</li>
-<li><strong>Updates</strong> are imported offline and staged with a changelog (added, changed, removed). They
-take effect only once an administrator accepts them; older versions are refused. A tenant's
-overlay (category, risk, business value, disabled) survives updates. There is no network
-fetching.</li>
+<li><strong>Updates</strong> carry a P-384 signature from a pinned catalogue content key. The default
+<code>notify_only</code> policy stages a signed release for review. <code>auto_accept</code> accepts verified
+updates and <code>off</code> disables staging. All modes preserve local overrides.</li>
+<li><strong>Identity-only entries</strong> declare <code>unassessed: true</code> and omit both ratings. The inbox
+prioritises these matches and G017 holds any recommendation.</li>
 </ul>
+<p>On the development admin listener, <code>GET /api/v1/catalogue</code> returns the tenant's revision,
+accepted catalogue, staged catalogue, overlay and pending diff. Use a bearer token with
+<code>catalogue:read</code>. The development server writes its scoped token to
+<code>catalogue-admin.token</code> in the private development directory. Submit changes to
+<code>POST /api/v1/catalogue/changes</code> with <code>catalogue:write</code>, the revision just read, and
+the action object. For offline staging, send <code>{"type":"stage","release":SIGNED_RELEASE}</code>,
+where <code>SIGNED_RELEASE</code> is the complete JSON object generated by
+<code>cargo xtask catalogue sign SOURCE PRIVATE_KEY.der</code>. Install the matching DER
+SubjectPublicKeyInfo with <code>--catalogue-public-key PATH</code>. Repeat the flag during key
+rotation. A release cannot supply its own trust anchor.</p>
+<p>With content keys installed, the server uses the system <code>curl</code> to fetch the signed
+release at startup and daily over HTTPS. Set <code>--catalogue-url URL</code> to select another
+release channel. Use <code>--catalogue-offline</code> for a disconnected site. The release includes
+the advisory mappings, so its signature and review cover both definitions and CVEs.</p>
+<p>By default the development server holds the catalogue in memory. To keep it across restarts,
+pass <code>--catalogue-db-config PATH</code> to <code>dev-server</code>. The named development database must
+already be migrated and contain tenant <code>019a0000-0000-7000-8000-0000000000aa</code>. Catalogue
+reads and changes run under the configured runtime role and tenant row-level security.</p>
+<p>Review the diff, then send <code>{"revision":1,"action":{"type":"accept"}}</code>. A concurrent edit
+returns HTTP 409. Read the new state and review it again before accepting. The
+<code>settings</code> action sets <code>enabled</code> and <code>auto_update</code>. Its optional
+<code>business_weight_percent</code> ranges from 0 to 100 and defaults to 20. When business value
+exceeds risk, the combined rating moves that percentage of the distance from risk to
+business value, rounded to the nearest whole number. Risk is the minimum combined rating.
+Omitting the percentage keeps the tenant's previous setting. The <code>set_override</code> action takes an
+accepted entry ID (<code>entry</code>) and its local changes (<code>value</code>). An optional <code>value.dictionary</code>
+contains a source description, a <code>cpe</code> array and an <code>advisories</code> array with the same
+version bounds and CVSS fields as the signed catalogue. Supply the complete desired
+entry override on each edit. These offline mappings add to the signed advisories for
+that entry and survive a catalogue update. Recommendation runs and inbox
+scans use the same accepted snapshot and verified file identities.</p>
+<p>For a catalogue proposal, submit an inbox action such as
+<code>{"type":"approve_catalogue","entry":"org.example.editor","template":"publisher_product_version","revision":2}</code>
+to <code>POST /dev/v1/inbox/actions</code> alongside the item IDs and actor. Use the current catalogue
+revision. The request checks the selected template against each observed file, replays
+the proposed organisation rules and submits them to recommendation review. The inbox
+links the matching review items and waits for the organisation to publish. For an
+optional catalogue deny proposal, submit <code>deny_catalogue</code> with an <code>entry</code>, <code>revision</code>
+and a reason. Only the observed hashes matching that entry become deny-rule drafts.
+A known-malicious entry can specify <code>identification.deny_hashes</code>, a list of whole-file
+SHA-256 values with source references and the <code>deny_hash</code> template.</p>
+<p>An entry's optional <code>advisories</code> list maps its CPE identifiers to CVEs. Each row contains
+<code>cpe</code>, <code>cve</code>, <code>cvss_tenths</code> (0–100), and inclusive numeric product versions <code>first</code> and
+<code>last</code>. The inbox shows the highest-scoring advisory per observed product version. Rule
+hygiene flags coverage of affected file hashes. Missing or unparseable product versions
+produce no finding.</p>
 <h2 id="prevalence-metering-and-rule-hygiene"><a class="header" href="#prevalence-metering-and-rule-hygiene">Prevalence, metering and rule hygiene</a></h2>
 <p><code>palisade_server::analytics</code> (<a href="https://github.com/jusso-dev/palisade/issues/76">#76</a>) computes,
 from the evidence, the applications, the policy and agents' rule hit reports, with the time given
@@ -12109,6 +12259,7 @@ what Palisade does where it does not resist.</p>
 <tr><td>TB-11</td><td>Release job / code-signing key</td><td>Digests to sign, signatures back</td><td>Key in a hardware token or signing service, never a repository secret (#226)</td></tr>
 <tr><td>TB-12</td><td>Maintainer workstation / source hosting</td><td>Pushes and pull requests</td><td>Two-factor authentication, pull-request-only <code>main</code>, required checks (<a href="#repository-settings">docs/repo-settings.md</a>)</td></tr>
 <tr><td>TB-13</td><td>Source hosting and package registry / CI runner</td><td>Source checkouts, crates, workflow triggers</td><td>Read-only job token, SHA-pinned actions, lockfile and <code>cargo deny</code> source checks (<a href="#continuous-integration">docs/ci.md</a>, #23)</td></tr>
+<tr><td>TB-14</td><td>Catalogue release storage / server</td><td>Public application identities, ratings and rule templates from a configured HTTPS source or offline import</td><td>A pinned P-384 content key signs the complete catalogue in its own domain. Size limits, schema validation and increasing release versions constrain imports. The default stages a diff for tenant review (#78).</td></tr>
 </tbody>
 </table>
 </div>
@@ -12124,103 +12275,107 @@ zone)" in its Boundary column, and names the boundary that the zone's protection
 there is one. The table under the diagram gives each flow's protocol, authentication, integrity
 protection, confidentiality protection and the boundary it crosses.</p>
 <h3 id="level-0-whole-system"><a class="header" href="#level-0-whole-system">Level 0: whole system</a></h3>
-<p><svg id="mermaid-diagram-3403631364502974295" width="100%" xmlns="http://www.w3.org/2000/svg" class="flowchart" style="max-width: 2159.421875px;" viewbox="0 0 2159.421875 512.9248657226562" role="graphics-document document" aria-roledescription="flowchart-v2"><style>#mermaid-diagram-3403631364502974295{font-family:"trebuchet ms",verdana,arial,sans-serif;font-size:16px;fill:#333;}@keyframes edge-animation-frame{from{stroke-dashoffset:0;}}@keyframes dash{to{stroke-dashoffset:0;}}#mermaid-diagram-3403631364502974295 .edge-animation-slow{stroke-dasharray:9,5!important;stroke-dashoffset:900;animation:dash 50s linear infinite;stroke-linecap:round;}#mermaid-diagram-3403631364502974295 .edge-animation-fast{stroke-dasharray:9,5!important;stroke-dashoffset:900;animation:dash 20s linear infinite;stroke-linecap:round;}#mermaid-diagram-3403631364502974295 .error-icon{fill:#552222;}#mermaid-diagram-3403631364502974295 .error-text{fill:#552222;stroke:#552222;}#mermaid-diagram-3403631364502974295 .edge-thickness-normal{stroke-width:1px;}#mermaid-diagram-3403631364502974295 .edge-thickness-thick{stroke-width:3.5px;}#mermaid-diagram-3403631364502974295 .edge-pattern-solid{stroke-dasharray:0;}#mermaid-diagram-3403631364502974295 .edge-thickness-invisible{stroke-width:0;fill:none;}#mermaid-diagram-3403631364502974295 .edge-pattern-dashed{stroke-dasharray:3;}#mermaid-diagram-3403631364502974295 .edge-pattern-dotted{stroke-dasharray:2;}#mermaid-diagram-3403631364502974295 .marker{fill:#333333;stroke:#333333;}#mermaid-diagram-3403631364502974295 .marker.cross{stroke:#333333;}#mermaid-diagram-3403631364502974295 svg{font-family:"trebuchet ms",verdana,arial,sans-serif;font-size:16px;}#mermaid-diagram-3403631364502974295 p{margin:0;}#mermaid-diagram-3403631364502974295 .label{font-family:"trebuchet ms",verdana,arial,sans-serif;color:#333;}#mermaid-diagram-3403631364502974295 .cluster-label text{fill:#333;}#mermaid-diagram-3403631364502974295 .cluster-label span{color:#333;}#mermaid-diagram-3403631364502974295 .cluster-label span p{background-color:transparent;}#mermaid-diagram-3403631364502974295 .label text,#mermaid-diagram-3403631364502974295 span{fill:#333;color:#333;}#mermaid-diagram-3403631364502974295 .node rect,#mermaid-diagram-3403631364502974295 .node circle,#mermaid-diagram-3403631364502974295 .node ellipse,#mermaid-diagram-3403631364502974295 .node polygon,#mermaid-diagram-3403631364502974295 .node path{fill:#ECECFF;stroke:#9370DB;stroke-width:1px;}#mermaid-diagram-3403631364502974295 .rough-node .label text,#mermaid-diagram-3403631364502974295 .node .label text,#mermaid-diagram-3403631364502974295 .image-shape .label,#mermaid-diagram-3403631364502974295 .icon-shape .label{text-anchor:middle;}#mermaid-diagram-3403631364502974295 .node .katex path{fill:#000;stroke:#000;stroke-width:1px;}#mermaid-diagram-3403631364502974295 .rough-node .label,#mermaid-diagram-3403631364502974295 .node .label,#mermaid-diagram-3403631364502974295 .image-shape .label,#mermaid-diagram-3403631364502974295 .icon-shape .label{text-align:center;}#mermaid-diagram-3403631364502974295 .node.clickable{cursor:pointer;}#mermaid-diagram-3403631364502974295 .root .anchor path{fill:#333333!important;stroke-width:0;stroke:#333333;}#mermaid-diagram-3403631364502974295 .arrowheadPath{fill:#333333;}#mermaid-diagram-3403631364502974295 .edgePath .path{stroke:#333333;stroke-width:2.0px;}#mermaid-diagram-3403631364502974295 .flowchart-link{stroke:#333333;fill:none;}#mermaid-diagram-3403631364502974295 .edgeLabel{background-color:rgba(232,232,232, 0.8);text-align:center;}#mermaid-diagram-3403631364502974295 .edgeLabel p{background-color:rgba(232,232,232, 0.8);}#mermaid-diagram-3403631364502974295 .edgeLabel rect{opacity:0.5;background-color:rgba(232,232,232, 0.8);fill:rgba(232,232,232, 0.8);}#mermaid-diagram-3403631364502974295 .labelBkg{background-color:rgba(232, 232, 232, 0.5);}#mermaid-diagram-3403631364502974295 .cluster rect{fill:#ffffde;stroke:#aaaa33;stroke-width:1px;}#mermaid-diagram-3403631364502974295 .cluster text{fill:#333;}#mermaid-diagram-3403631364502974295 .cluster span{color:#333;}#mermaid-diagram-3403631364502974295 div.mermaidTooltip{position:absolute;text-align:center;max-width:200px;padding:2px;font-family:"trebuchet ms",verdana,arial,sans-serif;font-size:12px;background:hsl(80, 100%, 96.2745098039%);border:1px solid #aaaa33;border-radius:2px;pointer-events:none;z-index:100;}#mermaid-diagram-3403631364502974295 .flowchartTitleText{text-anchor:middle;font-size:18px;fill:#333;}#mermaid-diagram-3403631364502974295 rect.text{fill:none;stroke-width:0;}#mermaid-diagram-3403631364502974295 .icon-shape,#mermaid-diagram-3403631364502974295 .image-shape{background-color:rgba(232,232,232, 0.8);text-align:center;}#mermaid-diagram-3403631364502974295 .icon-shape p,#mermaid-diagram-3403631364502974295 .image-shape p{background-color:rgba(232,232,232, 0.8);padding:2px;}#mermaid-diagram-3403631364502974295 .icon-shape rect,#mermaid-diagram-3403631364502974295 .image-shape rect{opacity:0.5;background-color:rgba(232,232,232, 0.8);fill:rgba(232,232,232, 0.8);}#mermaid-diagram-3403631364502974295 .label-icon{display:inline-block;height:1em;overflow:visible;vertical-align:-0.125em;}#mermaid-diagram-3403631364502974295 .node .label-icon path{fill:currentColor;stroke:revert;stroke-width:revert;}#mermaid-diagram-3403631364502974295 :root{--mermaid-font-family:"trebuchet ms",verdana,arial,sans-serif;}</style><g><marker id="mermaid-diagram-3403631364502974295_flowchart-v2-pointEnd" class="marker flowchart-v2" viewbox="0 0 10 10" refx="5" refy="5" markerunits="userSpaceOnUse" markerwidth="8" markerheight="8" orient="auto"><path d="M 0 0 L 10 5 L 0 10 z" class="arrowMarkerPath" style="stroke-width: 1; stroke-dasharray: 1, 0;"></path></marker><marker id="mermaid-diagram-3403631364502974295_flowchart-v2-pointStart" class="marker flowchart-v2" viewbox="0 0 10 10" refx="4.5" refy="5" markerunits="userSpaceOnUse" markerwidth="8" markerheight="8" orient="auto"><path d="M 0 5 L 10 10 L 10 0 z" class="arrowMarkerPath" style="stroke-width: 1; stroke-dasharray: 1, 0;"></path></marker><marker id="mermaid-diagram-3403631364502974295_flowchart-v2-circleEnd" class="marker flowchart-v2" viewbox="0 0 10 10" refx="11" refy="5" markerunits="userSpaceOnUse" markerwidth="11" markerheight="11" orient="auto"><circle cx="5" cy="5" r="5" class="arrowMarkerPath" style="stroke-width: 1; stroke-dasharray: 1, 0;"></circle></marker><marker id="mermaid-diagram-3403631364502974295_flowchart-v2-circleStart" class="marker flowchart-v2" viewbox="0 0 10 10" refx="-1" refy="5" markerunits="userSpaceOnUse" markerwidth="11" markerheight="11" orient="auto"><circle cx="5" cy="5" r="5" class="arrowMarkerPath" style="stroke-width: 1; stroke-dasharray: 1, 0;"></circle></marker><marker id="mermaid-diagram-3403631364502974295_flowchart-v2-crossEnd" class="marker cross flowchart-v2" viewbox="0 0 11 11" refx="12" refy="5.2" markerunits="userSpaceOnUse" markerwidth="11" markerheight="11" orient="auto"><path d="M 1,1 l 9,9 M 10,1 l -9,9" class="arrowMarkerPath" style="stroke-width: 2; stroke-dasharray: 1, 0;"></path></marker><marker id="mermaid-diagram-3403631364502974295_flowchart-v2-crossStart" class="marker cross flowchart-v2" viewbox="0 0 11 11" refx="-1" refy="5.2" markerunits="userSpaceOnUse" markerwidth="11" markerheight="11" orient="auto"><path d="M 1,1 l 9,9 M 10,1 l -9,9" class="arrowMarkerPath" style="stroke-width: 2; stroke-dasharray: 1, 0;"></path></marker><g class="root"><g class="clusters"><g class="cluster" id="RSTORE" data-look="classic"><rect style="" x="419.65625" y="335.4624271392822" width="257.65625" height="148"></rect><g class="cluster-label" transform="translate(490.2265625, 335.4624271392822)"><foreignobject width="116.515625" height="24">
+<p><svg id="mermaid-diagram-4035734481193139923" width="100%" xmlns="http://www.w3.org/2000/svg" class="flowchart" style="max-width: 2159.421875px;" viewbox="0 0 2159.421875 494.92486572265625" role="graphics-document document" aria-roledescription="flowchart-v2"><style>#mermaid-diagram-4035734481193139923{font-family:"trebuchet ms",verdana,arial,sans-serif;font-size:16px;fill:#333;}@keyframes edge-animation-frame{from{stroke-dashoffset:0;}}@keyframes dash{to{stroke-dashoffset:0;}}#mermaid-diagram-4035734481193139923 .edge-animation-slow{stroke-dasharray:9,5!important;stroke-dashoffset:900;animation:dash 50s linear infinite;stroke-linecap:round;}#mermaid-diagram-4035734481193139923 .edge-animation-fast{stroke-dasharray:9,5!important;stroke-dashoffset:900;animation:dash 20s linear infinite;stroke-linecap:round;}#mermaid-diagram-4035734481193139923 .error-icon{fill:#552222;}#mermaid-diagram-4035734481193139923 .error-text{fill:#552222;stroke:#552222;}#mermaid-diagram-4035734481193139923 .edge-thickness-normal{stroke-width:1px;}#mermaid-diagram-4035734481193139923 .edge-thickness-thick{stroke-width:3.5px;}#mermaid-diagram-4035734481193139923 .edge-pattern-solid{stroke-dasharray:0;}#mermaid-diagram-4035734481193139923 .edge-thickness-invisible{stroke-width:0;fill:none;}#mermaid-diagram-4035734481193139923 .edge-pattern-dashed{stroke-dasharray:3;}#mermaid-diagram-4035734481193139923 .edge-pattern-dotted{stroke-dasharray:2;}#mermaid-diagram-4035734481193139923 .marker{fill:#333333;stroke:#333333;}#mermaid-diagram-4035734481193139923 .marker.cross{stroke:#333333;}#mermaid-diagram-4035734481193139923 svg{font-family:"trebuchet ms",verdana,arial,sans-serif;font-size:16px;}#mermaid-diagram-4035734481193139923 p{margin:0;}#mermaid-diagram-4035734481193139923 .label{font-family:"trebuchet ms",verdana,arial,sans-serif;color:#333;}#mermaid-diagram-4035734481193139923 .cluster-label text{fill:#333;}#mermaid-diagram-4035734481193139923 .cluster-label span{color:#333;}#mermaid-diagram-4035734481193139923 .cluster-label span p{background-color:transparent;}#mermaid-diagram-4035734481193139923 .label text,#mermaid-diagram-4035734481193139923 span{fill:#333;color:#333;}#mermaid-diagram-4035734481193139923 .node rect,#mermaid-diagram-4035734481193139923 .node circle,#mermaid-diagram-4035734481193139923 .node ellipse,#mermaid-diagram-4035734481193139923 .node polygon,#mermaid-diagram-4035734481193139923 .node path{fill:#ECECFF;stroke:#9370DB;stroke-width:1px;}#mermaid-diagram-4035734481193139923 .rough-node .label text,#mermaid-diagram-4035734481193139923 .node .label text,#mermaid-diagram-4035734481193139923 .image-shape .label,#mermaid-diagram-4035734481193139923 .icon-shape .label{text-anchor:middle;}#mermaid-diagram-4035734481193139923 .node .katex path{fill:#000;stroke:#000;stroke-width:1px;}#mermaid-diagram-4035734481193139923 .rough-node .label,#mermaid-diagram-4035734481193139923 .node .label,#mermaid-diagram-4035734481193139923 .image-shape .label,#mermaid-diagram-4035734481193139923 .icon-shape .label{text-align:center;}#mermaid-diagram-4035734481193139923 .node.clickable{cursor:pointer;}#mermaid-diagram-4035734481193139923 .root .anchor path{fill:#333333!important;stroke-width:0;stroke:#333333;}#mermaid-diagram-4035734481193139923 .arrowheadPath{fill:#333333;}#mermaid-diagram-4035734481193139923 .edgePath .path{stroke:#333333;stroke-width:2.0px;}#mermaid-diagram-4035734481193139923 .flowchart-link{stroke:#333333;fill:none;}#mermaid-diagram-4035734481193139923 .edgeLabel{background-color:rgba(232,232,232, 0.8);text-align:center;}#mermaid-diagram-4035734481193139923 .edgeLabel p{background-color:rgba(232,232,232, 0.8);}#mermaid-diagram-4035734481193139923 .edgeLabel rect{opacity:0.5;background-color:rgba(232,232,232, 0.8);fill:rgba(232,232,232, 0.8);}#mermaid-diagram-4035734481193139923 .labelBkg{background-color:rgba(232, 232, 232, 0.5);}#mermaid-diagram-4035734481193139923 .cluster rect{fill:#ffffde;stroke:#aaaa33;stroke-width:1px;}#mermaid-diagram-4035734481193139923 .cluster text{fill:#333;}#mermaid-diagram-4035734481193139923 .cluster span{color:#333;}#mermaid-diagram-4035734481193139923 div.mermaidTooltip{position:absolute;text-align:center;max-width:200px;padding:2px;font-family:"trebuchet ms",verdana,arial,sans-serif;font-size:12px;background:hsl(80, 100%, 96.2745098039%);border:1px solid #aaaa33;border-radius:2px;pointer-events:none;z-index:100;}#mermaid-diagram-4035734481193139923 .flowchartTitleText{text-anchor:middle;font-size:18px;fill:#333;}#mermaid-diagram-4035734481193139923 rect.text{fill:none;stroke-width:0;}#mermaid-diagram-4035734481193139923 .icon-shape,#mermaid-diagram-4035734481193139923 .image-shape{background-color:rgba(232,232,232, 0.8);text-align:center;}#mermaid-diagram-4035734481193139923 .icon-shape p,#mermaid-diagram-4035734481193139923 .image-shape p{background-color:rgba(232,232,232, 0.8);padding:2px;}#mermaid-diagram-4035734481193139923 .icon-shape rect,#mermaid-diagram-4035734481193139923 .image-shape rect{opacity:0.5;background-color:rgba(232,232,232, 0.8);fill:rgba(232,232,232, 0.8);}#mermaid-diagram-4035734481193139923 .label-icon{display:inline-block;height:1em;overflow:visible;vertical-align:-0.125em;}#mermaid-diagram-4035734481193139923 .node .label-icon path{fill:currentColor;stroke:revert;stroke-width:revert;}#mermaid-diagram-4035734481193139923 :root{--mermaid-font-family:"trebuchet ms",verdana,arial,sans-serif;}</style><g><marker id="mermaid-diagram-4035734481193139923_flowchart-v2-pointEnd" class="marker flowchart-v2" viewbox="0 0 10 10" refx="5" refy="5" markerunits="userSpaceOnUse" markerwidth="8" markerheight="8" orient="auto"><path d="M 0 0 L 10 5 L 0 10 z" class="arrowMarkerPath" style="stroke-width: 1; stroke-dasharray: 1, 0;"></path></marker><marker id="mermaid-diagram-4035734481193139923_flowchart-v2-pointStart" class="marker flowchart-v2" viewbox="0 0 10 10" refx="4.5" refy="5" markerunits="userSpaceOnUse" markerwidth="8" markerheight="8" orient="auto"><path d="M 0 5 L 10 10 L 10 0 z" class="arrowMarkerPath" style="stroke-width: 1; stroke-dasharray: 1, 0;"></path></marker><marker id="mermaid-diagram-4035734481193139923_flowchart-v2-circleEnd" class="marker flowchart-v2" viewbox="0 0 10 10" refx="11" refy="5" markerunits="userSpaceOnUse" markerwidth="11" markerheight="11" orient="auto"><circle cx="5" cy="5" r="5" class="arrowMarkerPath" style="stroke-width: 1; stroke-dasharray: 1, 0;"></circle></marker><marker id="mermaid-diagram-4035734481193139923_flowchart-v2-circleStart" class="marker flowchart-v2" viewbox="0 0 10 10" refx="-1" refy="5" markerunits="userSpaceOnUse" markerwidth="11" markerheight="11" orient="auto"><circle cx="5" cy="5" r="5" class="arrowMarkerPath" style="stroke-width: 1; stroke-dasharray: 1, 0;"></circle></marker><marker id="mermaid-diagram-4035734481193139923_flowchart-v2-crossEnd" class="marker cross flowchart-v2" viewbox="0 0 11 11" refx="12" refy="5.2" markerunits="userSpaceOnUse" markerwidth="11" markerheight="11" orient="auto"><path d="M 1,1 l 9,9 M 10,1 l -9,9" class="arrowMarkerPath" style="stroke-width: 2; stroke-dasharray: 1, 0;"></path></marker><marker id="mermaid-diagram-4035734481193139923_flowchart-v2-crossStart" class="marker cross flowchart-v2" viewbox="0 0 11 11" refx="-1" refy="5.2" markerunits="userSpaceOnUse" markerwidth="11" markerheight="11" orient="auto"><path d="M 1,1 l 9,9 M 10,1 l -9,9" class="arrowMarkerPath" style="stroke-width: 2; stroke-dasharray: 1, 0;"></path></marker><g class="root"><g class="clusters"><g class="cluster" id="RSTORE" data-look="classic"><rect style="" x="419.65625" y="276.92485427856445" width="257.65625" height="210"></rect><g class="cluster-label" transform="translate(490.2265625, 276.92485427856445)"><foreignobject width="116.515625" height="24">
 <div xmlns="http://www.w3.org/1999/xhtml" style="display: table-cell; white-space: nowrap; line-height: 1.5; max-width: 200px; text-align: center;"><span class="nodeLabel">
 <p>Release storage</p>
 </span></div>
-</foreignobject></g></g><g class="cluster" id="REL" data-look="classic"><rect style="" x="8" y="347.4624271392822" width="271.859375" height="124"></rect><g class="cluster-label" transform="translate(43.9296875, 347.4624271392822)"><foreignobject width="200" height="48">
+</foreignobject></g></g><g class="cluster" id="REL" data-look="classic"><rect style="" x="8" y="324.92485427856445" width="271.859375" height="124"></rect><g class="cluster-label" transform="translate(43.9296875, 324.92485427856445)"><foreignobject width="200" height="48">
 <div xmlns="http://www.w3.org/1999/xhtml" style="display: table; white-space: break-spaces; line-height: 1.5; max-width: 200px; text-align: center; width: 200px;"><span class="nodeLabel">
 <p>CI runners (level 1: release pipeline)</p>
 </span></div>
-</foreignobject></g></g><g class="cluster" id="EXT" data-look="classic"><rect style="" x="1889.3125" y="30.537572860717773" width="262.109375" height="148"></rect><g class="cluster-label" transform="translate(1939.25, 30.537572860717773)"><foreignobject width="162.234375" height="24">
+</foreignobject></g></g><g class="cluster" id="EXT" data-look="classic"><rect style="" x="1889.3125" y="8" width="262.109375" height="148"></rect><g class="cluster-label" transform="translate(1939.25, 8)"><foreignobject width="162.234375" height="24">
 <div xmlns="http://www.w3.org/1999/xhtml" style="display: table-cell; white-space: nowrap; line-height: 1.5; max-width: 200px; text-align: center;"><span class="nodeLabel">
 <p>Operator's third parties</p>
 </span></div>
-</foreignobject></g></g><g class="cluster" id="KEYZ" data-look="classic"><rect style="" x="1889.3125" y="198.53757286071777" width="262.109375" height="124"></rect><g class="cluster-label" transform="translate(1975.0078125, 198.53757286071777)"><foreignobject width="90.71875" height="24">
+</foreignobject></g></g><g class="cluster" id="KEYZ" data-look="classic"><rect style="" x="1889.3125" y="176" width="262.109375" height="124"></rect><g class="cluster-label" transform="translate(1975.0078125, 176)"><foreignobject width="90.71875" height="24">
 <div xmlns="http://www.w3.org/1999/xhtml" style="display: table-cell; white-space: nowrap; line-height: 1.5; max-width: 200px; text-align: center;"><span class="nodeLabel">
 <p>Signing keys</p>
 </span></div>
-</foreignobject></g></g><g class="cluster" id="DBZ" data-look="classic"><rect style="" x="1889.3125" y="342.5375728607178" width="262.109375" height="137.8497085571289"></rect><g class="cluster-label" transform="translate(1986.1171875, 342.5375728607178)"><foreignobject width="68.5" height="24">
+</foreignobject></g></g><g class="cluster" id="DBZ" data-look="classic"><rect style="" x="1889.3125" y="320" width="262.109375" height="137.8497085571289"></rect><g class="cluster-label" transform="translate(1986.1171875, 320)"><foreignobject width="68.5" height="24">
 <div xmlns="http://www.w3.org/1999/xhtml" style="display: table-cell; white-space: nowrap; line-height: 1.5; max-width: 200px; text-align: center;"><span class="nodeLabel">
 <p>Database</p>
 </span></div>
-</foreignobject></g></g><g class="cluster" id="SRV" data-look="classic"><rect style="" x="1354.96875" y="8" width="284.34375" height="496.92485427856445"></rect><g class="cluster-label" transform="translate(1398.8828125, 8)"><foreignobject width="196.515625" height="24">
+</foreignobject></g></g><g class="cluster" id="SRV" data-look="classic"><rect style="" x="1354.96875" y="10.462427139282227" width="284.34375" height="471.92485427856445"></rect><g class="cluster-label" transform="translate(1398.8828125, 10.462427139282227)"><foreignobject width="196.515625" height="24">
 <div xmlns="http://www.w3.org/1999/xhtml" style="display: table-cell; white-space: nowrap; line-height: 1.5; max-width: 200px; text-align: center;"><span class="nodeLabel">
 <p>Server host (level 1: server)</p>
 </span></div>
-</foreignobject></g></g><g class="cluster" id="ADM" data-look="classic"><rect style="" x="817.109375" y="87.46242713928223" width="287.859375" height="228"></rect><g class="cluster-label" transform="translate(909.9140625, 87.46242713928223)"><foreignobject width="102.25" height="24">
+</foreignobject></g></g><g class="cluster" id="ADM" data-look="classic"><rect style="" x="817.109375" y="11.924854278564453" width="287.859375" height="228"></rect><g class="cluster-label" transform="translate(909.9140625, 11.924854278564453)"><foreignobject width="102.25" height="24">
 <div xmlns="http://www.w3.org/1999/xhtml" style="display: table-cell; white-space: nowrap; line-height: 1.5; max-width: 200px; text-align: center;"><span class="nodeLabel">
 <p>Administrators</p>
 </span></div>
-</foreignobject></g></g><g class="cluster" id="EP" data-look="classic"><rect style="" x="817.109375" y="335.4624271392822" width="287.859375" height="148"></rect><g class="cluster-label" transform="translate(889.453125, 335.4624271392822)"><foreignobject width="143.171875" height="24">
+</foreignobject></g></g><g class="cluster" id="EP" data-look="classic"><rect style="" x="817.109375" y="259.92485427856445" width="287.859375" height="148"></rect><g class="cluster-label" transform="translate(889.453125, 259.92485427856445)"><foreignobject width="143.171875" height="24">
 <div xmlns="http://www.w3.org/1999/xhtml" style="display: table-cell; white-space: nowrap; line-height: 1.5; max-width: 200px; text-align: center;"><span class="nodeLabel">
 <p>Endpoint (Windows)</p>
 </span></div>
-</foreignobject></g></g></g><g class="edgePaths"><path d="M1069.297,149.462L1075.242,149.462C1081.188,149.462,1093.078,149.462,1119.857,149.462C1146.635,149.462,1188.302,149.462,1229.969,149.462C1271.635,149.462,1313.302,149.462,1348.986,161.065C1384.669,172.667,1414.37,195.871,1429.22,207.473L1444.07,219.075" id="L_BROWSER_SERVER_0" class="edge-thickness-normal edge-pattern-solid edge-thickness-normal edge-pattern-solid flowchart-link" style=";" data-edge="true" data-et="edge" data-id="L_BROWSER_SERVER_0" data-points="W3sieCI6MTA2OS4yOTY4NzUsInkiOjE0OS40NjI0MjcxMzkyODIyM30seyJ4IjoxMTA0Ljk2ODc1LCJ5IjoxNDkuNDYyNDI3MTM5MjgyMjN9LHsieCI6MTIyOS45Njg3NSwieSI6MTQ5LjQ2MjQyNzEzOTI4MjIzfSx7IngiOjEzNTQuOTY4NzUsInkiOjE0OS40NjI0MjcxMzkyODIyM30seyJ4IjoxNDQ3LjIyMjEzODgzNDczNzUsInkiOjIyMS41Mzc1NzI4NjA3MTc3N31d" marker-end="url(#mermaid-diagram-3403631364502974295_flowchart-v2-pointEnd)"></path><path d="M1079.969,253.462L1084.135,253.462C1088.302,253.462,1096.635,253.462,1121.635,253.462C1146.635,253.462,1188.302,253.462,1229.969,253.462C1271.635,253.462,1313.302,253.462,1337.636,253.637C1361.97,253.811,1368.972,254.159,1372.473,254.334L1375.974,254.508" id="L_PAL_SERVER_0" class="edge-thickness-normal edge-pattern-solid edge-thickness-normal edge-pattern-solid flowchart-link" style=";" data-edge="true" data-et="edge" data-id="L_PAL_SERVER_0" data-points="W3sieCI6MTA3OS45Njg3NSwieSI6MjUzLjQ2MjQyNzEzOTI4MjIzfSx7IngiOjExMDQuOTY4NzUsInkiOjI1My40NjI0MjcxMzkyODIyM30seyJ4IjoxMjI5Ljk2ODc1LCJ5IjoyNTMuNDYyNDI3MTM5MjgyMjN9LHsieCI6MTM1NC45Njg3NSwieSI6MjUzLjQ2MjQyNzEzOTI4MjIzfSx7IngiOjEzNzkuOTY4NzUsInkiOjI1NC43MDY1NDU1MjA4OTUyNX1d" marker-end="url(#mermaid-diagram-3403631364502974295_flowchart-v2-pointEnd)"></path><path d="M1074.039,409.462L1079.194,409.462C1084.349,409.462,1094.659,409.462,1120.647,409.462C1146.635,409.462,1188.302,409.462,1229.969,409.462C1271.635,409.462,1313.302,409.462,1351.165,391.624C1389.028,373.785,1423.088,338.108,1440.117,320.269L1457.147,302.431" id="L_AGENT_SERVER_0" class="edge-thickness-normal edge-pattern-solid edge-thickness-normal edge-pattern-solid flowchart-link" style=";" data-edge="true" data-et="edge" data-id="L_AGENT_SERVER_0" data-points="W3sieCI6MTA3MC4wMzkwNjI1LCJ5Ijo0MDkuNDYyNDI3MTM5MjgyMn0seyJ4IjoxMTA0Ljk2ODc1LCJ5Ijo0MDkuNDYyNDI3MTM5MjgyMn0seyJ4IjoxMjI5Ljk2ODc1LCJ5Ijo0MDkuNDYyNDI3MTM5MjgyMn0seyJ4IjoxMzU0Ljk2ODc1LCJ5Ijo0MDkuNDYyNDI3MTM5MjgyMn0seyJ4IjoxNDU5LjkwOTA3NTIyMzcwNCwieSI6Mjk5LjUzNzU3Mjg2MDcxNzh9XQ==" marker-start="url(#mermaid-diagram-3403631364502974295_flowchart-v2-pointStart)" marker-end="url(#mermaid-diagram-3403631364502974295_flowchart-v2-pointEnd)"></path><path d="M1536.622,302.449L1553.737,320.618C1570.852,338.787,1605.082,375.125,1643.031,393.294C1680.979,411.462,1722.646,411.462,1764.313,411.462C1805.979,411.462,1847.646,411.462,1883.143,411.462C1918.641,411.462,1947.969,411.462,1962.633,411.462L1977.297,411.462" id="L_SERVER_DB_0" class="edge-thickness-normal edge-pattern-solid edge-thickness-normal edge-pattern-solid flowchart-link" style=";" data-edge="true" data-et="edge" data-id="L_SERVER_DB_0" data-points="W3sieCI6MTUzMy44Nzg3OTYxMzQ5MjgzLCJ5IjoyOTkuNTM3NTcyODYwNzE3OH0seyJ4IjoxNjM5LjMxMjUsInkiOjQxMS40NjI0MjcxMzkyODIyfSx7IngiOjE3NjQuMzEyNSwieSI6NDExLjQ2MjQyNzEzOTI4MjJ9LHsieCI6MTg4OS4zMTI1LCJ5Ijo0MTEuNDYyNDI3MTM5MjgyMn0seyJ4IjoxOTgxLjI5Njg3NSwieSI6NDExLjQ2MjQyNzEzOTI4MjJ9XQ==" marker-start="url(#mermaid-diagram-3403631364502974295_flowchart-v2-pointStart)" marker-end="url(#mermaid-diagram-3403631364502974295_flowchart-v2-pointEnd)"></path><path d="M1618.313,260.538L1621.813,260.538C1625.313,260.538,1632.313,260.538,1656.646,260.538C1680.979,260.538,1722.646,260.538,1764.313,260.538C1805.979,260.538,1847.646,260.538,1875.316,260.538C1902.987,260.538,1916.661,260.538,1923.499,260.538L1930.336,260.538" id="L_SERVER_SIGNER_0" class="edge-thickness-normal edge-pattern-solid edge-thickness-normal edge-pattern-solid flowchart-link" style=";" data-edge="true" data-et="edge" data-id="L_SERVER_SIGNER_0" data-points="W3sieCI6MTYxNC4zMTI1LCJ5IjoyNjAuNTM3NTcyODYwNzE3OH0seyJ4IjoxNjM5LjMxMjUsInkiOjI2MC41Mzc1NzI4NjA3MTc4fSx7IngiOjE3NjQuMzEyNSwieSI6MjYwLjUzNzU3Mjg2MDcxNzh9LHsieCI6MTg4OS4zMTI1LCJ5IjoyNjAuNTM3NTcyODYwNzE3OH0seyJ4IjoxOTM0LjMzNTkzNzUsInkiOjI2MC41Mzc1NzI4NjA3MTc4fV0=" marker-start="url(#mermaid-diagram-3403631364502974295_flowchart-v2-pointStart)" marker-end="url(#mermaid-diagram-3403631364502974295_flowchart-v2-pointEnd)"></path><path d="M1535.378,218.581L1552.7,199.574C1570.023,180.567,1604.668,142.552,1642.823,123.545C1680.979,104.538,1722.646,104.538,1764.313,104.538C1805.979,104.538,1847.646,104.538,1871.979,104.538C1896.313,104.538,1903.313,104.538,1906.813,104.538L1910.313,104.538" id="L_SERVER_INTEG_0" class="edge-thickness-normal edge-pattern-solid edge-thickness-normal edge-pattern-solid flowchart-link" style=";" data-edge="true" data-et="edge" data-id="L_SERVER_INTEG_0" data-points="W3sieCI6MTUzMi42ODM1OTM3NSwieSI6MjIxLjUzNzU3Mjg2MDcxNzc3fSx7IngiOjE2MzkuMzEyNSwieSI6MTA0LjUzNzU3Mjg2MDcxNzc3fSx7IngiOjE3NjQuMzEyNSwieSI6MTA0LjUzNzU3Mjg2MDcxNzc3fSx7IngiOjE4ODkuMzEyNSwieSI6MTA0LjUzNzU3Mjg2MDcxNzc3fSx7IngiOjE5MTQuMzEyNSwieSI6MTA0LjUzNzU3Mjg2MDcxNzc3fV0=" marker-start="url(#mermaid-diagram-3403631364502974295_flowchart-v2-pointStart)" marker-end="url(#mermaid-diagram-3403631364502974295_flowchart-v2-pointEnd)"></path><path d="M254.859,409.462L259.026,409.462C263.193,409.462,271.526,409.462,287.342,409.462C303.159,409.462,326.458,409.462,349.758,409.462C373.057,409.462,396.357,409.462,411.507,409.462C426.656,409.462,433.656,409.462,437.156,409.462L440.656,409.462" id="L_CI_STORE_0" class="edge-thickness-normal edge-pattern-solid edge-thickness-normal edge-pattern-solid flowchart-link" style=";" data-edge="true" data-et="edge" data-id="L_CI_STORE_0" data-points="W3sieCI6MjU0Ljg1OTM3NSwieSI6NDA5LjQ2MjQyNzEzOTI4MjJ9LHsieCI6Mjc5Ljg1OTM3NSwieSI6NDA5LjQ2MjQyNzEzOTI4MjJ9LHsieCI6MzQ5Ljc1NzgxMjUsInkiOjQwOS40NjI0MjcxMzkyODIyfSx7IngiOjQxOS42NTYyNSwieSI6NDA5LjQ2MjQyNzEzOTI4MjJ9LHsieCI6NDQ0LjY1NjI1LCJ5Ijo0MDkuNDYyNDI3MTM5MjgyMn1d" marker-end="url(#mermaid-diagram-3403631364502974295_flowchart-v2-pointEnd)"></path><path d="M652.313,409.462L656.479,409.462C660.646,409.462,668.979,409.462,684.796,409.462C700.612,409.462,723.911,409.462,747.211,409.462C770.51,409.462,793.81,409.462,810.615,409.462C827.419,409.462,837.729,409.462,842.884,409.462L848.039,409.462" id="L_STORE_AGENT_0" class="edge-thickness-normal edge-pattern-solid edge-thickness-normal edge-pattern-solid flowchart-link" style=";" data-edge="true" data-et="edge" data-id="L_STORE_AGENT_0" data-points="W3sieCI6NjUyLjMxMjUsInkiOjQwOS40NjI0MjcxMzkyODIyfSx7IngiOjY3Ny4zMTI1LCJ5Ijo0MDkuNDYyNDI3MTM5MjgyMn0seyJ4Ijo3NDcuMjEwOTM3NSwieSI6NDA5LjQ2MjQyNzEzOTI4MjJ9LHsieCI6ODE3LjEwOTM3NSwieSI6NDA5LjQ2MjQyNzEzOTI4MjJ9LHsieCI6ODUyLjAzOTA2MjUsInkiOjQwOS40NjI0MjcxMzkyODIyfV0=" marker-end="url(#mermaid-diagram-3403631364502974295_flowchart-v2-pointEnd)"></path></g><g class="edgeLabels"><g class="edgeLabel" transform="translate(1229.96875, 149.46242713928223)"><g class="label" data-id="L_BROWSER_SERVER_0" transform="translate(-44.8984375, -12)"><foreignobject width="89.796875" height="24">
+</foreignobject></g></g></g><g class="edgePaths"><path d="M1069.297,73.925L1075.242,73.925C1081.188,73.925,1093.078,73.925,1119.857,73.925C1146.635,73.925,1188.302,73.925,1229.969,73.925C1271.635,73.925,1313.302,73.925,1351.762,94.267C1390.222,114.609,1425.475,155.293,1443.101,175.635L1460.728,195.977" id="L_BROWSER_SERVER_0" class="edge-thickness-normal edge-pattern-solid edge-thickness-normal edge-pattern-solid flowchart-link" style=";" data-edge="true" data-et="edge" data-id="L_BROWSER_SERVER_0" data-points="W3sieCI6MTA2OS4yOTY4NzUsInkiOjczLjkyNDg1NDI3ODU2NDQ1fSx7IngiOjExMDQuOTY4NzUsInkiOjczLjkyNDg1NDI3ODU2NDQ1fSx7IngiOjEyMjkuOTY4NzUsInkiOjczLjkyNDg1NDI3ODU2NDQ1fSx7IngiOjEzNTQuOTY4NzUsInkiOjczLjkyNDg1NDI3ODU2NDQ1fSx7IngiOjE0NjMuMzQ2OTQ0MDU4MTM2MiwieSI6MTk5fV0=" marker-end="url(#mermaid-diagram-4035734481193139923_flowchart-v2-pointEnd)"></path><path d="M1079.969,177.925L1084.135,177.925C1088.302,177.925,1096.635,177.925,1121.635,177.925C1146.635,177.925,1188.302,177.925,1229.969,177.925C1271.635,177.925,1313.302,177.925,1341.834,181.178C1370.366,184.431,1385.763,190.937,1393.461,194.19L1401.16,197.443" id="L_PAL_SERVER_0" class="edge-thickness-normal edge-pattern-solid edge-thickness-normal edge-pattern-solid flowchart-link" style=";" data-edge="true" data-et="edge" data-id="L_PAL_SERVER_0" data-points="W3sieCI6MTA3OS45Njg3NSwieSI6MTc3LjkyNDg1NDI3ODU2NDQ1fSx7IngiOjExMDQuOTY4NzUsInkiOjE3Ny45MjQ4NTQyNzg1NjQ0NX0seyJ4IjoxMjI5Ljk2ODc1LCJ5IjoxNzcuOTI0ODU0Mjc4NTY0NDV9LHsieCI6MTM1NC45Njg3NSwieSI6MTc3LjkyNDg1NDI3ODU2NDQ1fSx7IngiOjE0MDQuODQ0NTAwNTY0MjczOSwieSI6MTk5fV0=" marker-end="url(#mermaid-diagram-4035734481193139923_flowchart-v2-pointEnd)"></path><path d="M1074.039,333.925L1079.194,333.925C1084.349,333.925,1094.659,333.925,1120.647,333.925C1146.635,333.925,1188.302,333.925,1229.969,333.925C1271.635,333.925,1313.302,333.925,1347.644,324.81C1381.987,315.696,1409.004,297.466,1422.513,288.352L1436.022,279.237" id="L_AGENT_SERVER_0" class="edge-thickness-normal edge-pattern-solid edge-thickness-normal edge-pattern-solid flowchart-link" style=";" data-edge="true" data-et="edge" data-id="L_AGENT_SERVER_0" data-points="W3sieCI6MTA3MC4wMzkwNjI1LCJ5IjozMzMuOTI0ODU0Mjc4NTY0NDV9LHsieCI6MTEwNC45Njg3NSwieSI6MzMzLjkyNDg1NDI3ODU2NDQ1fSx7IngiOjEyMjkuOTY4NzUsInkiOjMzMy45MjQ4NTQyNzg1NjQ0NX0seyJ4IjoxMzU0Ljk2ODc1LCJ5IjozMzMuOTI0ODU0Mjc4NTY0NDV9LHsieCI6MTQzOS4zMzgwNTQ3ODI5MTg4LCJ5IjoyNzd9XQ==" marker-start="url(#mermaid-diagram-4035734481193139923_flowchart-v2-pointStart)" marker-end="url(#mermaid-diagram-4035734481193139923_flowchart-v2-pointEnd)"></path><path d="M1536.622,279.912L1553.737,298.08C1570.852,316.249,1605.082,352.587,1643.031,370.756C1680.979,388.925,1722.646,388.925,1764.313,388.925C1805.979,388.925,1847.646,388.925,1883.143,388.925C1918.641,388.925,1947.969,388.925,1962.633,388.925L1977.297,388.925" id="L_SERVER_DB_0" class="edge-thickness-normal edge-pattern-solid edge-thickness-normal edge-pattern-solid flowchart-link" style=";" data-edge="true" data-et="edge" data-id="L_SERVER_DB_0" data-points="W3sieCI6MTUzMy44Nzg3OTYxMzQ5MjgzLCJ5IjoyNzd9LHsieCI6MTYzOS4zMTI1LCJ5IjozODguOTI0ODU0Mjc4NTY0NDV9LHsieCI6MTc2NC4zMTI1LCJ5IjozODguOTI0ODU0Mjc4NTY0NDV9LHsieCI6MTg4OS4zMTI1LCJ5IjozODguOTI0ODU0Mjc4NTY0NDV9LHsieCI6MTk4MS4yOTY4NzUsInkiOjM4OC45MjQ4NTQyNzg1NjQ0NX1d" marker-start="url(#mermaid-diagram-4035734481193139923_flowchart-v2-pointStart)" marker-end="url(#mermaid-diagram-4035734481193139923_flowchart-v2-pointEnd)"></path><path d="M1618.313,238L1621.813,238C1625.313,238,1632.313,238,1656.646,238C1680.979,238,1722.646,238,1764.313,238C1805.979,238,1847.646,238,1875.316,238C1902.987,238,1916.661,238,1923.499,238L1930.336,238" id="L_SERVER_SIGNER_0" class="edge-thickness-normal edge-pattern-solid edge-thickness-normal edge-pattern-solid flowchart-link" style=";" data-edge="true" data-et="edge" data-id="L_SERVER_SIGNER_0" data-points="W3sieCI6MTYxNC4zMTI1LCJ5IjoyMzh9LHsieCI6MTYzOS4zMTI1LCJ5IjoyMzh9LHsieCI6MTc2NC4zMTI1LCJ5IjoyMzh9LHsieCI6MTg4OS4zMTI1LCJ5IjoyMzh9LHsieCI6MTkzNC4zMzU5Mzc1LCJ5IjoyMzh9XQ==" marker-start="url(#mermaid-diagram-4035734481193139923_flowchart-v2-pointStart)" marker-end="url(#mermaid-diagram-4035734481193139923_flowchart-v2-pointEnd)"></path><path d="M1535.378,196.044L1552.7,177.036C1570.023,158.029,1604.668,120.015,1642.823,101.007C1680.979,82,1722.646,82,1764.313,82C1805.979,82,1847.646,82,1871.979,82C1896.313,82,1903.313,82,1906.813,82L1910.313,82" id="L_SERVER_INTEG_0" class="edge-thickness-normal edge-pattern-solid edge-thickness-normal edge-pattern-solid flowchart-link" style=";" data-edge="true" data-et="edge" data-id="L_SERVER_INTEG_0" data-points="W3sieCI6MTUzMi42ODM1OTM3NSwieSI6MTk5fSx7IngiOjE2MzkuMzEyNSwieSI6ODJ9LHsieCI6MTc2NC4zMTI1LCJ5Ijo4Mn0seyJ4IjoxODg5LjMxMjUsInkiOjgyfSx7IngiOjE5MTQuMzEyNSwieSI6ODJ9XQ==" marker-start="url(#mermaid-diagram-4035734481193139923_flowchart-v2-pointStart)" marker-end="url(#mermaid-diagram-4035734481193139923_flowchart-v2-pointEnd)"></path><path d="M254.859,386.925L259.026,386.925C263.193,386.925,271.526,386.925,287.342,386.925C303.159,386.925,326.458,386.925,349.758,386.925C373.057,386.925,396.357,386.925,411.507,386.925C426.656,386.925,433.656,386.925,437.156,386.925L440.656,386.925" id="L_CI_STORE_0" class="edge-thickness-normal edge-pattern-solid edge-thickness-normal edge-pattern-solid flowchart-link" style=";" data-edge="true" data-et="edge" data-id="L_CI_STORE_0" data-points="W3sieCI6MjU0Ljg1OTM3NSwieSI6Mzg2LjkyNDg1NDI3ODU2NDQ1fSx7IngiOjI3OS44NTkzNzUsInkiOjM4Ni45MjQ4NTQyNzg1NjQ0NX0seyJ4IjozNDkuNzU3ODEyNSwieSI6Mzg2LjkyNDg1NDI3ODU2NDQ1fSx7IngiOjQxOS42NTYyNSwieSI6Mzg2LjkyNDg1NDI3ODU2NDQ1fSx7IngiOjQ0NC42NTYyNSwieSI6Mzg2LjkyNDg1NDI3ODU2NDQ1fV0=" marker-end="url(#mermaid-diagram-4035734481193139923_flowchart-v2-pointEnd)"></path><path d="M643.282,347.925L648.954,345.592C654.626,343.258,665.969,338.592,683.291,336.258C700.612,333.925,723.911,333.925,747.211,333.925C770.51,333.925,793.81,333.925,810.615,333.925C827.419,333.925,837.729,333.925,842.884,333.925L848.039,333.925" id="L_STORE_AGENT_0" class="edge-thickness-normal edge-pattern-solid edge-thickness-normal edge-pattern-solid flowchart-link" style=";" data-edge="true" data-et="edge" data-id="L_STORE_AGENT_0" data-points="W3sieCI6NjQzLjI4MjQyOTI0NTI4MywieSI6MzQ3LjkyNDg1NDI3ODU2NDQ1fSx7IngiOjY3Ny4zMTI1LCJ5IjozMzMuOTI0ODU0Mjc4NTY0NDV9LHsieCI6NzQ3LjIxMDkzNzUsInkiOjMzMy45MjQ4NTQyNzg1NjQ0NX0seyJ4Ijo4MTcuMTA5Mzc1LCJ5IjozMzMuOTI0ODU0Mjc4NTY0NDV9LHsieCI6ODUyLjAzOTA2MjUsInkiOjMzMy45MjQ4NTQyNzg1NjQ0NX1d" marker-end="url(#mermaid-diagram-4035734481193139923_flowchart-v2-pointEnd)"></path><path d="M643.282,425.925L648.954,428.258C654.626,430.592,665.969,435.258,683.291,437.592C700.612,439.925,723.911,439.925,747.211,439.925C770.51,439.925,793.81,439.925,829.448,439.925C865.086,439.925,913.063,439.925,961.039,439.925C1009.016,439.925,1056.992,439.925,1101.814,439.925C1146.635,439.925,1188.302,439.925,1229.969,439.925C1271.635,439.925,1313.302,439.925,1352.87,413.316C1392.439,386.707,1429.909,333.489,1448.644,306.88L1467.379,280.271" id="L_STORE_SERVER_0" class="edge-thickness-normal edge-pattern-solid edge-thickness-normal edge-pattern-solid flowchart-link" style=";" data-edge="true" data-et="edge" data-id="L_STORE_SERVER_0" data-points="W3sieCI6NjQzLjI4MjQyOTI0NTI4MywieSI6NDI1LjkyNDg1NDI3ODU2NDQ1fSx7IngiOjY3Ny4zMTI1LCJ5Ijo0MzkuOTI0ODU0Mjc4NTY0NDV9LHsieCI6NzQ3LjIxMDkzNzUsInkiOjQzOS45MjQ4NTQyNzg1NjQ0NX0seyJ4Ijo4MTcuMTA5Mzc1LCJ5Ijo0MzkuOTI0ODU0Mjc4NTY0NDV9LHsieCI6OTYxLjAzOTA2MjUsInkiOjQzOS45MjQ4NTQyNzg1NjQ0NX0seyJ4IjoxMTA0Ljk2ODc1LCJ5Ijo0MzkuOTI0ODU0Mjc4NTY0NDV9LHsieCI6MTIyOS45Njg3NSwieSI6NDM5LjkyNDg1NDI3ODU2NDQ1fSx7IngiOjEzNTQuOTY4NzUsInkiOjQzOS45MjQ4NTQyNzg1NjQ0NX0seyJ4IjoxNDY5LjY4MTM4NDU1NzI2MTcsInkiOjI3N31d" marker-end="url(#mermaid-diagram-4035734481193139923_flowchart-v2-pointEnd)"></path></g><g class="edgeLabels"><g class="edgeLabel" transform="translate(1229.96875, 73.92485427856445)"><g class="label" data-id="L_BROWSER_SERVER_0" transform="translate(-44.8984375, -12)"><foreignobject width="89.796875" height="24">
 <div xmlns="http://www.w3.org/1999/xhtml" class="labelBkg" style="display: table-cell; white-space: nowrap; line-height: 1.5; max-width: 200px; text-align: center;"><span class="edgeLabel">
 <p>F-01 HTTPS</p>
 </span></div>
-</foreignobject></g></g><g class="edgeLabel" transform="translate(1229.96875, 253.46242713928223)"><g class="label" data-id="L_PAL_SERVER_0" transform="translate(-44.8984375, -12)"><foreignobject width="89.796875" height="24">
+</foreignobject></g></g><g class="edgeLabel" transform="translate(1229.96875, 177.92485427856445)"><g class="label" data-id="L_PAL_SERVER_0" transform="translate(-44.8984375, -12)"><foreignobject width="89.796875" height="24">
 <div xmlns="http://www.w3.org/1999/xhtml" class="labelBkg" style="display: table-cell; white-space: nowrap; line-height: 1.5; max-width: 200px; text-align: center;"><span class="edgeLabel">
 <p>F-02 HTTPS</p>
 </span></div>
-</foreignobject></g></g><g class="edgeLabel" transform="translate(1229.96875, 409.4624271392822)"><g class="label" data-id="L_AGENT_SERVER_0" transform="translate(-100, -24)"><foreignobject width="200" height="48">
+</foreignobject></g></g><g class="edgeLabel" transform="translate(1229.96875, 333.92485427856445)"><g class="label" data-id="L_AGENT_SERVER_0" transform="translate(-100, -24)"><foreignobject width="200" height="48">
 <div xmlns="http://www.w3.org/1999/xhtml" class="labelBkg" style="display: table; white-space: break-spaces; line-height: 1.5; max-width: 200px; text-align: center; width: 200px;"><span class="edgeLabel">
 <p>F-03 gRPC or HTTPS, mTLS</p>
 </span></div>
-</foreignobject></g></g><g class="edgeLabel" transform="translate(1764.3125, 411.4624271392822)"><g class="label" data-id="L_SERVER_DB_0" transform="translate(-84.78125, -12)"><foreignobject width="169.5625" height="24">
+</foreignobject></g></g><g class="edgeLabel" transform="translate(1764.3125, 388.92485427856445)"><g class="label" data-id="L_SERVER_DB_0" transform="translate(-84.78125, -12)"><foreignobject width="169.5625" height="24">
 <div xmlns="http://www.w3.org/1999/xhtml" class="labelBkg" style="display: table-cell; white-space: nowrap; line-height: 1.5; max-width: 200px; text-align: center;"><span class="edgeLabel">
 <p>F-04 Postgres over TLS</p>
 </span></div>
-</foreignobject></g></g><g class="edgeLabel" transform="translate(1764.3125, 260.5375728607178)"><g class="label" data-id="L_SERVER_SIGNER_0" transform="translate(-55.140625, -12)"><foreignobject width="110.28125" height="24">
+</foreignobject></g></g><g class="edgeLabel" transform="translate(1764.3125, 238)"><g class="label" data-id="L_SERVER_SIGNER_0" transform="translate(-55.140625, -12)"><foreignobject width="110.28125" height="24">
 <div xmlns="http://www.w3.org/1999/xhtml" class="labelBkg" style="display: table-cell; white-space: nowrap; line-height: 1.5; max-width: 200px; text-align: center;"><span class="edgeLabel">
 <p>F-05 signer API</p>
 </span></div>
-</foreignobject></g></g><g class="edgeLabel" transform="translate(1764.3125, 104.53757286071777)"><g class="label" data-id="L_SERVER_INTEG_0" transform="translate(-100, -24)"><foreignobject width="200" height="48">
+</foreignobject></g></g><g class="edgeLabel" transform="translate(1764.3125, 82)"><g class="label" data-id="L_SERVER_INTEG_0" transform="translate(-100, -24)"><foreignobject width="200" height="48">
 <div xmlns="http://www.w3.org/1999/xhtml" class="labelBkg" style="display: table; white-space: break-spaces; line-height: 1.5; max-width: 200px; text-align: center; width: 200px;"><span class="edgeLabel">
 <p>F-06 HTTPS, syslog over TLS</p>
 </span></div>
-</foreignobject></g></g><g class="edgeLabel" transform="translate(349.7578125, 409.4624271392822)"><g class="label" data-id="L_CI_STORE_0" transform="translate(-44.8984375, -12)"><foreignobject width="89.796875" height="24">
+</foreignobject></g></g><g class="edgeLabel" transform="translate(349.7578125, 386.92485427856445)"><g class="label" data-id="L_CI_STORE_0" transform="translate(-44.8984375, -12)"><foreignobject width="89.796875" height="24">
 <div xmlns="http://www.w3.org/1999/xhtml" class="labelBkg" style="display: table-cell; white-space: nowrap; line-height: 1.5; max-width: 200px; text-align: center;"><span class="edgeLabel">
 <p>F-07 HTTPS</p>
 </span></div>
-</foreignobject></g></g><g class="edgeLabel" transform="translate(747.2109375, 409.4624271392822)"><g class="label" data-id="L_STORE_AGENT_0" transform="translate(-44.8984375, -12)"><foreignobject width="89.796875" height="24">
+</foreignobject></g></g><g class="edgeLabel" transform="translate(747.2109375, 333.92485427856445)"><g class="label" data-id="L_STORE_AGENT_0" transform="translate(-44.8984375, -12)"><foreignobject width="89.796875" height="24">
 <div xmlns="http://www.w3.org/1999/xhtml" class="labelBkg" style="display: table-cell; white-space: nowrap; line-height: 1.5; max-width: 200px; text-align: center;"><span class="edgeLabel">
 <p>F-08 HTTPS</p>
 </span></div>
-</foreignobject></g></g></g><g class="nodes"><g class="node default" id="flowchart-AGENT-0" transform="translate(961.0390625, 409.4624271392822)"><rect class="basic label-container" style="" x="-109" y="-39" width="218" height="78"></rect><g class="label" style="" transform="translate(-79, -24)"><rect></rect><foreignobject width="158" height="48">
+</foreignobject></g></g><g class="edgeLabel" transform="translate(961.0390625, 439.92485427856445)"><g class="label" data-id="L_STORE_SERVER_0" transform="translate(-79.1640625, -12)"><foreignobject width="158.328125" height="24">
+<div xmlns="http://www.w3.org/1999/xhtml" class="labelBkg" style="display: table-cell; white-space: nowrap; line-height: 1.5; max-width: 200px; text-align: center;"><span class="edgeLabel">
+<p>F-09 signed catalogue</p>
+</span></div>
+</foreignobject></g></g></g><g class="nodes"><g class="node default" id="flowchart-AGENT-0" transform="translate(961.0390625, 333.92485427856445)"><rect class="basic label-container" style="" x="-109" y="-39" width="218" height="78"></rect><g class="label" style="" transform="translate(-79, -24)"><rect></rect><foreignobject width="158" height="48">
 <div xmlns="http://www.w3.org/1999/xhtml" style="display: table-cell; white-space: nowrap; line-height: 1.5; max-width: 200px; text-align: center;"><span class="nodeLabel">
 <p>Agent, driver, tray, CLI<br>(level 1: endpoint)</p>
 </span></div>
-</foreignobject></g></g><g class="node default" id="flowchart-BROWSER-1" transform="translate(961.0390625, 149.46242713928223)"><rect class="basic label-container" style="" x="-108.2578125" y="-27" width="216.515625" height="54"></rect><g class="label" style="" transform="translate(-78.2578125, -12)"><rect></rect><foreignobject width="156.515625" height="24">
+</foreignobject></g></g><g class="node default" id="flowchart-BROWSER-1" transform="translate(961.0390625, 73.92485427856445)"><rect class="basic label-container" style="" x="-108.2578125" y="-27" width="216.515625" height="54"></rect><g class="label" style="" transform="translate(-78.2578125, -12)"><rect></rect><foreignobject width="156.515625" height="24">
 <div xmlns="http://www.w3.org/1999/xhtml" style="display: table-cell; white-space: nowrap; line-height: 1.5; max-width: 200px; text-align: center;"><span class="nodeLabel">
 <p>Browser: web console</p>
 </span></div>
-</foreignobject></g></g><g class="node default" id="flowchart-PAL-2" transform="translate(961.0390625, 253.46242713928223)"><rect class="basic label-container" style="" x="-118.9296875" y="-27" width="237.859375" height="54"></rect><g class="label" style="" transform="translate(-88.9296875, -12)"><rect></rect><foreignobject width="177.859375" height="24">
+</foreignobject></g></g><g class="node default" id="flowchart-PAL-2" transform="translate(961.0390625, 177.92485427856445)"><rect class="basic label-container" style="" x="-118.9296875" y="-27" width="237.859375" height="54"></rect><g class="label" style="" transform="translate(-88.9296875, -12)"><rect></rect><foreignobject width="177.859375" height="24">
 <div xmlns="http://www.w3.org/1999/xhtml" style="display: table-cell; white-space: nowrap; line-height: 1.5; max-width: 200px; text-align: center;"><span class="nodeLabel">
 <p>pal CLI, GitOps, CI gates</p>
 </span></div>
-</foreignobject></g></g><g class="node default" id="flowchart-SERVER-3" transform="translate(1497.140625, 260.5375728607178)"><rect class="basic label-container" style="" x="-117.171875" y="-39" width="234.34375" height="78"></rect><g class="label" style="" transform="translate(-87.171875, -24)"><rect></rect><foreignobject width="174.34375" height="48">
+</foreignobject></g></g><g class="node default" id="flowchart-SERVER-3" transform="translate(1497.140625, 238)"><rect class="basic label-container" style="" x="-117.171875" y="-39" width="234.34375" height="78"></rect><g class="label" style="" transform="translate(-87.171875, -24)"><rect></rect><foreignobject width="174.34375" height="48">
 <div xmlns="http://www.w3.org/1999/xhtml" style="display: table-cell; white-space: nowrap; line-height: 1.5; max-width: 200px; text-align: center;"><span class="nodeLabel">
 <p>Server: agent endpoints,<br>REST API, ingest</p>
 </span></div>
-</foreignobject></g></g><g class="node default" id="flowchart-DB-4" transform="translate(2020.3671875, 411.4624271392822)"><path d="M0,9.616567956311053 a39.0703125,9.616567956311053 0,0,0 78.140625,0 a39.0703125,9.616567956311053 0,0,0 -78.140625,0 l0,48.61656795631105 a39.0703125,9.616567956311053 0,0,0 78.140625,0 l0,-48.61656795631105" class="basic label-container" style="" transform="translate(-39.0703125, -33.92485193446658)"></path><g class="label" style="" transform="translate(-31.5703125, -2)"><rect></rect><foreignobject width="63.140625" height="24">
+</foreignobject></g></g><g class="node default" id="flowchart-DB-4" transform="translate(2020.3671875, 388.92485427856445)"><path d="M0,9.616567956311053 a39.0703125,9.616567956311053 0,0,0 78.140625,0 a39.0703125,9.616567956311053 0,0,0 -78.140625,0 l0,48.61656795631105 a39.0703125,9.616567956311053 0,0,0 78.140625,0 l0,-48.61656795631105" class="basic label-container" style="" transform="translate(-39.0703125, -33.92485193446658)"></path><g class="label" style="" transform="translate(-31.5703125, -2)"><rect></rect><foreignobject width="63.140625" height="24">
 <div xmlns="http://www.w3.org/1999/xhtml" style="display: table-cell; white-space: nowrap; line-height: 1.5; max-width: 200px; text-align: center;"><span class="nodeLabel">
 <p>Postgres</p>
 </span></div>
-</foreignobject></g></g><g class="node default" id="flowchart-SIGNER-5" transform="translate(2020.3671875, 260.5375728607178)"><rect class="basic label-container" style="" x="-86.03125" y="-27" width="172.0625" height="54"></rect><g class="label" style="" transform="translate(-56.03125, -12)"><rect></rect><foreignobject width="112.0625" height="24">
+</foreignobject></g></g><g class="node default" id="flowchart-SIGNER-5" transform="translate(2020.3671875, 238)"><rect class="basic label-container" style="" x="-86.03125" y="-27" width="172.0625" height="54"></rect><g class="label" style="" transform="translate(-56.03125, -12)"><rect></rect><foreignobject width="112.0625" height="24">
 <div xmlns="http://www.w3.org/1999/xhtml" style="display: table-cell; white-space: nowrap; line-height: 1.5; max-width: 200px; text-align: center;"><span class="nodeLabel">
 <p>Signer and CAs</p>
 </span></div>
-</foreignobject></g></g><g class="node default" id="flowchart-INTEG-6" transform="translate(2020.3671875, 104.53757286071777)"><rect class="basic label-container" style="" x="-106.0546875" y="-39" width="212.109375" height="78"></rect><g class="label" style="" transform="translate(-76.0546875, -24)"><rect></rect><foreignobject width="152.109375" height="48">
+</foreignobject></g></g><g class="node default" id="flowchart-INTEG-6" transform="translate(2020.3671875, 82)"><rect class="basic label-container" style="" x="-106.0546875" y="-39" width="212.109375" height="78"></rect><g class="label" style="" transform="translate(-76.0546875, -24)"><rect></rect><foreignobject width="152.109375" height="48">
 <div xmlns="http://www.w3.org/1999/xhtml" style="display: table-cell; white-space: nowrap; line-height: 1.5; max-width: 200px; text-align: center;"><span class="nodeLabel">
 <p>IdP, SIEM, ITSM,<br>webhooks, reputation</p>
 </span></div>
-</foreignobject></g></g><g class="node default" id="flowchart-CI-7" transform="translate(143.9296875, 409.4624271392822)"><rect class="basic label-container" style="" x="-110.9296875" y="-27" width="221.859375" height="54"></rect><g class="label" style="" transform="translate(-80.9296875, -12)"><rect></rect><foreignobject width="161.859375" height="24">
+</foreignobject></g></g><g class="node default" id="flowchart-CI-7" transform="translate(143.9296875, 386.92485427856445)"><rect class="basic label-container" style="" x="-110.9296875" y="-27" width="221.859375" height="54"></rect><g class="label" style="" transform="translate(-80.9296875, -12)"><rect></rect><foreignobject width="161.859375" height="24">
 <div xmlns="http://www.w3.org/1999/xhtml" style="display: table-cell; white-space: nowrap; line-height: 1.5; max-width: 200px; text-align: center;"><span class="nodeLabel">
 <p>GitHub-hosted runners</p>
 </span></div>
-</foreignobject></g></g><g class="node default" id="flowchart-STORE-8" transform="translate(548.484375, 409.4624271392822)"><rect class="basic label-container" style="" x="-103.828125" y="-39" width="207.65625" height="78"></rect><g class="label" style="" transform="translate(-73.828125, -24)"><rect></rect><foreignobject width="147.65625" height="48">
+</foreignobject></g></g><g class="node default" id="flowchart-STORE-8" transform="translate(548.484375, 386.92485427856445)"><rect class="basic label-container" style="" x="-103.828125" y="-39" width="207.65625" height="78"></rect><g class="label" style="" transform="translate(-73.828125, -24)"><rect></rect><foreignobject width="147.65625" height="48">
 <div xmlns="http://www.w3.org/1999/xhtml" style="display: table-cell; white-space: nowrap; line-height: 1.5; max-width: 200px; text-align: center;"><span class="nodeLabel">
 <p>Release storage and<br>update metadata</p>
 </span></div>
@@ -12239,6 +12394,7 @@ protection, confidentiality protection and the boundary it crosses.</p>
 <tr><td>F-06</td><td>Server ↔ integrations</td><td>HTTPS; syslog over TLS; OIDC, SAML, SCIM</td><td>Per-integration credentials; signed assertions; signed callbacks</td><td>TLS; HMAC-signed webhooks</td><td>TLS</td><td>TB-08</td></tr>
 <tr><td>F-07</td><td>Release job → release storage</td><td>HTTPS to the hosting platform's API</td><td>Job token in the protected <code>release</code> environment</td><td>Authenticode, provenance attestation, signed SBOM, TUF metadata</td><td>None needed: artefacts are public</td><td>TB-09</td></tr>
 <tr><td>F-08</td><td>Release storage or mirror → agent</td><td>HTTPS</td><td>Server authentication only; mirrors are untrusted</td><td>TUF metadata chain, hash and length, pinned Authenticode publisher</td><td>None needed: artefacts are public</td><td>TB-10</td></tr>
+<tr><td>F-09</td><td>Catalogue release storage → server</td><td>HTTPS or administrator's offline import</td><td>Independently configured content public key, scoped token for offline import</td><td>Domain-separated signature, tenant revision check, and separate organisation approval for suggested rules</td><td>Catalogue data is public</td><td>TB-14</td></tr>
 </tbody>
 </table>
 </div>
@@ -15102,6 +15258,7 @@ config_read_level = 2
 [policy]
 signature_mode = "enforce"
 reverify_interval_secs = 900
+stale_after_secs = 604800
 enforcement_strategy = "native_only"
 </code></pre>
 <p>Levels 0 and 1 permit a signed plaintext cache. Level 2 encrypts both retained generations and keeps their signatures available for verification. The service and administrative commands retain encryption after lowering the level. Use the enforcement strategy installed on the device. Under <code>native_only</code>, the installed Windows policy continues to enforce during emergency recovery. The agent rechecks its signed policy on Windows cache changes and at the configured interval. Development builds with <code>test-util</code> may select <code>warn</code> to show a notification when they accept an unverified policy. Production builds use <code>enforce</code> for install-time settings.</p>
@@ -15169,6 +15326,10 @@ the code integrity policies folder under <code>\Windows\System32\CodeIntegrity</
 <p>Opt-in hooks check formatting, spelling, banned terms and the commit message before each commit.
 They run under Git's Bash. Turn them on with <code>git config core.hooksPath .githooks</code>; see
 <a href="https://github.com/jusso-dev/palisade/blob/main/.githooks/README.md"><code>.githooks/README.md</code></a>.</p>
+<h2 id="offline-policy-diagnostics"><a class="header" href="#offline-policy-diagnostics">Offline policy diagnostics</a></h2>
+<p>Run <code>pal policy import &lt;bundle&gt;</code> from the installed CLI directory to verify and activate a signed policy for the enrolled tenant and group. The protected policy directory keeps the latest 512 import audit records in <code>import-audit.log</code> and five verified diagnostic generations in <code>history-&lt;version&gt;</code>. Startup recovery uses the authenticated active and previous generations.</p>
+<p>Use <code>pal explain &lt;file&gt; --json</code> to evaluate a file and record its redacted trace. The agent expires traces after 24 hours. Directory sync results remain available on the device for seven days. Cloud-group scope evaluations apply the signed <code>group_cache_max_age_secs</code> freshness window of one to 24 hours. Set <code>group_resolution_offline</code> to <code>treat_as_not_member</code> to exclude cloud groups during disconnection. The default is <code>use_cache</code>. Groups from the process token remain authoritative for that token.</p>
+<p>Run the policy-cache child-process interruption test on the Windows VM filesystem with <code>cargo test -p palisade-agent --lib terminating_the_writer_before_and_after_rename_recovers_a_verified_policy</code>. For the timing budget, use <code>cargo test --release -p palisade-agent --lib signed_activation_and_decision_latency_at_the_rule_limit -- --ignored --nocapture</code>. This measures 1,000 and 100,000 individually signed-policy rules. The policy model caps documents at 100,000 rules. The separate million-entry workload uses grouped hash predicates and runs with <code>cargo bench -p palisade-policy --features test-util --bench policy_eval -- policy_load/load_1m_hashset</code>.</p>
 <hr>
 <p><small>Source: <a href="https://github.com/jusso-dev/palisade/blob/main/docs/dev/windows.md"><code>docs/dev/windows.md</code></a> on GitHub.</small></p>
 <div style="break-before: page; page-break-before: always;"></div>
@@ -15631,9 +15792,9 @@ distrusts what the OS accepts); palisade-fileid unknown (no value, or <code>unve
 inconclusive (an unknown error, a revocation server it could not reach, osquery's SHA-1-only
 catalog lookup); a version string the OS read from the <code>.mui</code> satellite; mismatch; and
 <strong>palisade-fileid more permissive</strong> (it trusts what the OS rejects). The run fails on any
-more-permissive answer, any mismatch of a hash, version quad or installer code, fewer than 500
-compared files, or osquery returning nothing with <code>--require-osquery</code>. Mismatches of free-text
-version strings and signer names are reported, not failed.</p>
+more-permissive answer, a missing or different hash, version field or installer property when the OS
+supplies a value, fewer than 500 distinct file contents, or osquery returning nothing with
+<code>--require-osquery</code>. Signer display names are informational.</p>
 <p>Two OS answers are not the file's own, and are counted apart rather than as mismatches:</p>
 <ul>
 <li><strong>osquery's <code>file.file_version</code> on OS files.</strong> osquery reads <code>VS_FIXEDFILEINFO</code> with
@@ -15642,11 +15803,10 @@ it the version a manifest-less process sees: <code>6.2.&lt;build&gt;.&lt;revisio
 <code>10.0.&lt;build&gt;.&lt;revision&gt;</code>. <code>FileVersionInfo</code> reads the real quad, and is gated as before. A
 <code>6.2</code> from osquery with the same build and revision as palisade-fileid's later version counts
 as <code>os_compat_version</code>; any other difference still fails.</li>
-<li><strong>A signer the OS takes from a catalog palisade-fileid did not match.</strong> For a file listed in a
-catalog, <code>Get-AuthenticodeSignature</code> and osquery name the catalog's signer even when the file
-also carries an embedded signature. palisade-fileid does not yet match scripts against catalogs
-(#51), so for a signed script listed in a catalog it names the embedded signer instead; that
-counts as palisade-fileid unknown, not a signer mismatch.</li>
+<li><strong>Catalog signers.</strong> The OS may select a catalog signer even when the file also has an embedded
+signature. The CLI compares whole-file script members against the exact bytes and script SIP
+members against the script package digest. Whenever the OS supplies a signer TBS hash, the
+corpus requires that same certificate and hash in the CLI result.</li>
 </ul>
 <p>The version resource palisade-fileid reads is the one the loader picks on an English (United
 States) system: language-neutral, then English (United States), then English, then the first
@@ -15655,9 +15815,26 @@ not change palisade-fileid's choice.</p>
 <p>The report goes to the job log and summary (no artefact upload is allowed), and <code>summary.json</code>
 to <code>--out</code>. The committed <code>testdata/os-corpus/windows-&lt;arch&gt;.json</code> is a run's summary, counts per
 field only, for regression tracking: each run prints how its counts moved, and <code>--update</code> rewrites
-it. Not yet covered: page hashes are compared only where the policy cmdlets emit them, packages
-(<code>.msix</code>) and their family names need the package APIs (<code>tests/package_installed.rs</code> covers one),
-and TBS hashes have no OS tool to read them from.</p>
+it after a successful run. The adjacent <code>windows-&lt;arch&gt;.jsonl</code> records the expected
+values for each distinct flat SHA-256. The generator checks the pinned native values
+for recurring content and writes the current records to <code>--out/expected.jsonl</code>.
+The OS reference for each picked path is in
+<code>--out/os-reference.jsonl</code>. Each hosted package job also records these rows with the
+<code>os-reference: </code> prefix for retrieval from the job log.</p>
+<p>The editor in System32 is always in the corpus. Its Authenticode SHA-1 and SHA-256
+and its verified signer must agree with the OS. A catalog signer must come from a
+matching catalog. The policy cmdlets emit one hash rule for identical copies. The
+collector joins that rule back to each original by the full SHA-256 of the scanned bytes.
+Page hashes are compared wherever the policy cmdlets emit them.
+For the signer's TBS hash the reference script asks Crypt32 for
+<code>CERT_SIGNATURE_HASH_PROP_ID</code>. The comparison uses the certificate with the same
+thumbprint. The installer comparison includes the package code from summary property 9.</p>
+<p>CI sets <code>PALISADE_CORPUS_APPX</code> to a signed Store framework archive from a pinned
+release. The generator compares its family name with <code>PackageFamilyNameFromId</code> and
+requires both the OS and fileid to verify the signature. To include a package on a
+local Windows VM, set that variable to the absolute path of a signed framework APPX.
+Fixture updates require a verified APPX row with its package family name. Diagnostic
+runs can omit the package.</p>
 <h3 id="what-still-needs-real-vms"><a class="header" href="#what-still-needs-real-vms">What still needs real VMs</a></h3>
 <p>These scenarios are listed and always skipped on hosted runners, with the reason. They need the
 hypervisor back ends, image builds and scenario DSL that the rest of #26 describes:</p>
@@ -15939,6 +16116,13 @@ becomes a documented local-only step; it is never moved to another runner
 type.</p>
 <h2 id="workflows"><a class="header" href="#workflows">Workflows</a></h2>
 <h3 id="ciyml-every-pull-request-and-every-push-to-main"><a class="header" href="#ciyml-every-pull-request-and-every-push-to-main"><code>ci.yml</code> (every pull request and every push to <code>main</code>)</a></h3>
+<p>Draft PRs run formatting, the naming scan, the runner guard and workflow lint.
+To batch related work, push issue commits to one draft branch and mark the PR
+ready for review when the batch is complete. That event starts the full suite
+on the combined revision. Later pushes to a ready PR and pushes to <code>main</code> also
+run the full suite. The four initial checks and the fuzz lockfile check must
+pass before the platform matrices start. Converting a PR back to draft cancels
+its superseded run. The <code>ci-ok</code> check is reserved for full runs.</p>
 <div class="table-wrapper">
 <table>
 <thead>
@@ -15977,10 +16161,11 @@ type.</p>
 </tbody>
 </table>
 </div>
-<p><strong>Branch protection requires <code>ci-ok</code></strong> (and the <code>PR title</code> check below). It
-depends on every other job and fails if any of them failed, was cancelled or
-was skipped, so new jobs are covered without changing the branch rules. The
-ruleset is in <a href="#branch-protection-for-main">repo-settings.md</a>.
+<p>The merge policy requires <strong><code>ci-ok</code></strong> and the <code>PR title</code> check below.
+On a full run, <code>ci-ok</code> depends on every validation job and fails if any
+failed, was cancelled or was skipped. Add <code>ci-ok</code> as a required check in the
+<a href="#branch-protection-for-main"><code>main</code> ruleset</a> to enforce it
+on GitHub.
 Requiring the one aggregate check, instead of each job by name, is how the
 required set in #21 (fmt, both clippy runs, the tests, msrv, deps, docs and
 runner-guard), and the coverage, fuzz and bench jobs from #25, is enforced:
@@ -16088,13 +16273,13 @@ snapshots never interleave.</p>
 files between jobs needs an artefact action, and none is on the allowlist (see below).
 The packages are built from the same commit with the same command. Pull requests build and test
 the packages in <code>package</code> and publish nothing.</p>
-<h3 id="releaseyml-pushed-v-tags-pull-requests-that-change-release-tooling"><a class="header" href="#releaseyml-pushed-v-tags-pull-requests-that-change-release-tooling"><code>release.yml</code> (pushed <code>v*</code> tags; pull requests that change release tooling)</a></h3>
+<h3 id="releaseyml-pushed-v-tags-and-ready-prs-that-change-release-tooling"><a class="header" href="#releaseyml-pushed-v-tags-and-ready-prs-that-change-release-tooling"><code>release.yml</code> (pushed <code>v*</code> tags and ready PRs that change release tooling)</a></h3>
 <p>The release pipeline: <code>check-tag</code>, <code>build</code> (x64 and ARM64, natively), <code>server</code>, <code>sign</code> (the
 approval-gated <code>release-signing</code> environment), <code>verify</code>, <code>provenance</code> and <code>publish</code>. Files move
 between jobs through a draft release, using the preinstalled <code>gh</code>, because no artefact action is
 allowed; the draft is published only after <code>verify</code> and <code>provenance</code> pass. <code>provenance</code> is the
-only job that can mint an OIDC token, to sign the SBOM and build provenance attestations. Pull requests that change
-<code>release.yml</code>, <code>xtask/src/dist/</code>, <code>xtask/src/release/</code>, <code>xtask/src/sbom.rs</code> or <code>packaging/</code> run only <code>dry-run</code>: the
+only job that can mint an OIDC token, to sign the SBOM and build provenance attestations. Ready PRs that change
+<code>release.yml</code>, <code>xtask/src/dist/</code>, <code>xtask/src/release/</code>, <code>xtask/src/sbom.rs</code>, <code>xtask/src/main.rs</code> or <code>packaging/</code> run <code>dry-run</code>: the
 same build, signing with a throwaway test CA, packaging and verification, with no secrets, no
 write access and no upload. Details: <a href="#releasing">releasing.md</a>.</p>
 <h3 id="fuzzyml-weekly-on-sunday-at-0441-utc-and-on-demand"><a class="header" href="#fuzzyml-weekly-on-sunday-at-0441-utc-and-on-demand"><code>fuzz.yml</code> (weekly on Sunday at 04:41 UTC, and on demand)</a></h3>
@@ -16233,7 +16418,7 @@ changes. It is a separate file from <code>ci.yml</code>, whose commands <code>ca
 not part of that mirror. See <a href="#the-dev-container">Developing on Linux</a>.</p>
 <h3 id="audityml-daily-at-0317-utc-and-on-demand"><a class="header" href="#audityml-daily-at-0317-utc-and-on-demand"><code>audit.yml</code> (daily at 03:17 UTC, and on demand)</a></h3>
 <p>Runs <code>cargo deny check advisories</code> and <code>cargo xtask audit</code> (cargo-audit with the same ignores) against <code>main</code>, for the root workspace and every fuzz workspace's lockfile. Both
-also run on every PR (the <code>deps</code> job). A new advisory can affect <code>main</code>
+also run on every ready PR (the <code>deps</code> job). A new advisory can affect <code>main</code>
 without any change here, which is why this is also scheduled. On failure, a second job opens an issue titled "Scheduled advisory
 audit is failing" with the <code>area:security</code> label, or comments on the open
 one. That job, the <code>report</code> jobs in <code>fuzz.yml</code> and <code>links.yml</code>, and the <code>sync</code> job in
@@ -17534,9 +17719,13 @@ gh api -X POST repos/jusso-dev/palisade/pages \
 branch <code>gh-pages</code>, folder <code>/ (root)</code>. Then check it:</p>
 <pre><code class="language-sh">gh api repos/jusso-dev/palisade/pages    # "build_type": "legacy", source gh-pages and /
 </code></pre>
-<p>The site is then at <a href="https://jusso-dev.github.io/palisade/">https://jusso-dev.github.io/palisade/</a>, which redirects to <code>latest/</code>. The
-first deployment needs this setting before Pages serves anything: after making it, rerun
-<code>pages.yml</code> once (<strong>Actions → Pages → Run workflow</strong> on <code>main</code>).</p>
+<p>GitHub Pages serves the public documentation from the root of <code>gh-pages</code>. The site root
+links to the latest build. Check the project introduction, ADR index and contribution guide
+after enabling hosting or changing the publishing source.
+<a href="https://jusso-dev.github.io/palisade/">Site</a> ·
+<a href="https://jusso-dev.github.io/palisade/latest/introduction.html">Introduction</a> ·
+<a href="https://jusso-dev.github.io/palisade/latest/docs/adr/index.html">ADR index</a> ·
+<a href="https://jusso-dev.github.io/palisade/latest/CONTRIBUTING.html">Contributing</a></p>
 <p>A push made with a workflow's <code>GITHUB_TOKEN</code> does not start a Pages build, so <code>pages.yml</code>'s push
 alone would update <code>gh-pages</code> but not the site. After each push it therefore requests the build
 itself (<code>POST repos/jusso-dev/palisade/pages/builds</code>), with the same token and only the job's

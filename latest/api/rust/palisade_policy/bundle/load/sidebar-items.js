@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"enum":["LoadError"],"fn":["load"],"struct":["LoadedPolicy"]};
+window.SIDEBAR_ITEMS = {"enum":["LoadError"],"fn":["load","load_decoded"],"struct":["LoadedPolicy"]};

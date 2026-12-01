@@ -36,7 +36,7 @@
             const path_to_root = "../../../../../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../../../../../searchindex-c53a8c09.js";
+            window.path_to_searchindex_js = "../../../../../searchindex-117d8080.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../../../../../toc-36291b1a.js"></script>
@@ -197,8 +197,9 @@ Commands:
   serve         Run the server until SIGTERM or Ctrl-C
   check-config  Validate the configuration, the TLS files and the certificate names, then print the effective configuration (secrets redacted)
   version       Print the version
+  catalogue     Compile or validate an offline catalogue source with the server's importer
   migrate       Manage the database schema. Uses the `[database.migration]` login (the schema owner) for `up`, and either login for the others
-  dev-server    Development only: generate a throwaway CA and TLS files in DIR, then serve enrolment (admin listener), check-in and event upload (agent listener) on loopback with an in-memory store. Prints the registration code and the CA pin for the agent, and appends uploaded events to DIR/events.jsonl. Nothing survives a restart (#223, #334)
+  dev-server    Development only: generate a throwaway CA and TLS files in DIR, then serve enrolment (admin listener), check-in and event upload (agent listener) on loopback with an in-memory store. Prints the registration code and the CA pin for the agent, and appends uploaded events to DIR/events.jsonl. Enrolments are ephemeral (#223, #334)
   dev-unlock    Development only: print a single-use break-glass unlock token (#222) for DEVICE, valid for an hour, signed with the unlock key a `dev-server` wrote to DIR. Its trust set lists that key
   help          Print this message or the help of the given subcommand(s)
 
@@ -341,14 +342,53 @@ Options:
 Usage: pal &lt;COMMAND&gt;
 
 Commands:
-  fileid  Inspect file identities: hashes, signatures, version information and the masquerade assessment
-  scan    Scan local files or directories and emit a `palisade.offline-scan.v1` offline inventory document for air-gapped discovery (#73)
-  update  Sign and verify the signed update manifest of a release
-  help    Print this message or the help of the given subcommand(s)
+  fileid   Inspect file identities: hashes, signatures, version information and the masquerade assessment
+  scan     Scan local files or directories and emit a `palisade.offline-scan.v1` offline inventory document for air-gapped discovery (#73)
+  explain  Explain the active policy decision for a file and record its redacted trace
+  policy   Manage the installed agent's local policy
+  update   Sign and verify the signed update manifest of a release
+  help     Print this message or the help of the given subcommand(s)
 
 Options:
   -h, --help     Print help
   -V, --version  Print version
+</code></pre>
+<h2 id="pal-explain"><a class="header" href="#pal-explain"><code>pal explain</code></a></h2>
+<pre><code class="language-text">Explain the active policy decision for a file and record its redacted trace
+
+Usage: pal explain [OPTIONS] &lt;FILE&gt;
+
+Arguments:
+  &lt;FILE&gt;  File to evaluate
+
+Options:
+      --json             Print a structured trace
+      --config &lt;CONFIG&gt;  Agent install-time configuration
+  -h, --help             Print help
+</code></pre>
+<h2 id="pal-policy"><a class="header" href="#pal-policy"><code>pal policy</code></a></h2>
+<pre><code class="language-text">Manage the installed agent's local policy
+
+Usage: pal policy &lt;COMMAND&gt;
+
+Commands:
+  import  Verify and activate a signed policy bundle on the enrolled device
+  help    Print this message or the help of the given subcommand(s)
+
+Options:
+  -h, --help  Print help
+</code></pre>
+<h2 id="pal-policy-import"><a class="header" href="#pal-policy-import"><code>pal policy import</code></a></h2>
+<pre><code class="language-text">Verify and activate a signed policy bundle on the enrolled device
+
+Usage: pal policy import [OPTIONS] &lt;BUNDLE&gt;
+
+Arguments:
+  &lt;BUNDLE&gt;  Signed policy envelope
+
+Options:
+      --config &lt;CONFIG&gt;  Agent install-time configuration
+  -h, --help             Print help
 </code></pre>
 <hr>
 <p><small>Source: <a href="https://github.com/jusso-dev/palisade/blob/main/docs/book/src/reference/generated/cli.md"><code>docs/book/src/reference/generated/cli.md</code></a> on GitHub.</small></p>

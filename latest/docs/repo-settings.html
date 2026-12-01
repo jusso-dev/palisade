@@ -36,7 +36,7 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-c53a8c09.js";
+            window.path_to_searchindex_js = "../searchindex-117d8080.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-36291b1a.js"></script>
@@ -299,9 +299,13 @@ gh api -X POST repos/jusso-dev/palisade/pages \
 branch <code>gh-pages</code>, folder <code>/ (root)</code>. Then check it:</p>
 <pre><code class="language-sh">gh api repos/jusso-dev/palisade/pages    # "build_type": "legacy", source gh-pages and /
 </code></pre>
-<p>The site is then at <a href="https://jusso-dev.github.io/palisade/">https://jusso-dev.github.io/palisade/</a>, which redirects to <code>latest/</code>. The
-first deployment needs this setting before Pages serves anything: after making it, rerun
-<code>pages.yml</code> once (<strong>Actions → Pages → Run workflow</strong> on <code>main</code>).</p>
+<p>GitHub Pages serves the public documentation from the root of <code>gh-pages</code>. The site root
+links to the latest build. Check the project introduction, ADR index and contribution guide
+after enabling hosting or changing the publishing source.
+<a href="https://jusso-dev.github.io/palisade/">Site</a> ·
+<a href="https://jusso-dev.github.io/palisade/latest/introduction.html">Introduction</a> ·
+<a href="https://jusso-dev.github.io/palisade/latest/docs/adr/index.html">ADR index</a> ·
+<a href="https://jusso-dev.github.io/palisade/latest/CONTRIBUTING.html">Contributing</a></p>
 <p>A push made with a workflow's <code>GITHUB_TOKEN</code> does not start a Pages build, so <code>pages.yml</code>'s push
 alone would update <code>gh-pages</code> but not the site. After each push it therefore requests the build
 itself (<code>POST repos/jusso-dev/palisade/pages/builds</code>), with the same token and only the job's
