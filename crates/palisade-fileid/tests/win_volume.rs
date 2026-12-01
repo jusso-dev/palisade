@@ -235,6 +235,77 @@ impl Drop for Vhd {
     }
 }
 
+/// A second mount for the disposable VHD only. Remove its registration
+/// before Vhd's drop guard detaches the synthetic disk, including on panic.
+struct SecondMount(PathBuf);
+
+impl Drop for SecondMount {
+    fn drop(&mut self) {
+        let result = Command::new("mountvol.exe").arg(&self.0).arg("/D").output();
+        if !std::thread::panicking() {
+            assert!(
+                result.is_ok_and(|o| o.status.success()),
+                "cannot remove the second VHD mount"
+            );
+        }
+    }
+}
+
+fn check_mount_aliases(vhd: &Vhd, directory: &Path) {
+    use palisade_fileid::fsctx::dfs::DfsCache;
+    use palisade_fileid::identity::{IdentityContext, Tier, Tiers, identify_open};
+    use palisade_fileid::win::paths::{OsDfs, read_path_forms};
+
+    let query = Command::new("mountvol.exe")
+        .arg(&vhd.mount)
+        .arg("/L")
+        .output()
+        .unwrap();
+    assert!(
+        query.status.success(),
+        "{}",
+        String::from_utf8_lossy(&query.stderr)
+    );
+    let guid = std::str::from_utf8(&query.stdout).unwrap().trim();
+    assert!(guid.starts_with(r"\\?\Volume{") && guid.ends_with(r"}\"));
+    let second = directory.join("second");
+    std::fs::create_dir(&second).unwrap();
+    let mount = Command::new("mountvol.exe")
+        .arg(&second)
+        .arg(guid)
+        .output()
+        .unwrap();
+    assert!(
+        mount.status.success(),
+        "{}",
+        String::from_utf8_lossy(&mount.stderr)
+    );
+    let second = SecondMount(second);
+    for root in [&vhd.mount, &second.0] {
+        let path = root.join("payload.exe");
+        let mut file = File::open(&path).unwrap();
+        // The native DOS result may itself identify the opened object. If
+        // unavailable, the GUID suffix cannot distinguish these two mounts.
+        let native =
+            read_path_forms(path.to_str().unwrap(), &file, None::<&mut DfsCache<OsDfs>>).final_path;
+        let id = identify_open(
+            &path,
+            &mut file,
+            Tiers::only(Tier::Stat),
+            &IdentityContext::untrusted(0),
+        )
+        .unwrap();
+        let info = id.fs.path.computed().unwrap();
+        assert_eq!(
+            info.final_path,
+            native.as_ref().map(|p| p.to_win32_string())
+        );
+        if native.is_none() {
+            assert!(info.rule_key.is_none());
+        }
+    }
+}
+
 #[test]
 fn an_attached_vhd_is_a_virtual_disk() {
     let dir = scratch("vhd");
@@ -269,6 +340,7 @@ fn an_attached_vhd_is_a_virtual_disk() {
     assert!(!fp.fold_unknown());
     assert!(fp.match_key().is_ok());
     drop(f);
+    check_mount_aliases(&vhd, &dir.0);
     vhd.detach();
 }
 
