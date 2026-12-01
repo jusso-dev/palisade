@@ -588,12 +588,26 @@ mod windows {
         std::fs::write(&b, b"b").unwrap();
         let ma = WindowsFileSystem.open(&a).unwrap().metadata().unwrap();
         let mb = WindowsFileSystem.open(&b).unwrap().metadata().unwrap();
-        // The temporary folder on the CI runners is on the NTFS system
-        // volume, which has file IDs and an active change journal.
+        // Both the hosted NTFS system drive and the isolated Server Core
+        // layer expose real file IDs.
         assert!(ma.file_id.is_some() && ma.volume_serial.is_some(), "{ma:?}");
         assert_ne!(ma.file_id, mb.file_id);
         assert_eq!(ma.volume_serial, mb.volume_serial);
-        assert!(ma.usn.is_some_and(|u| u >= 0), "{ma:?}");
+        if let Some(usn) = ma.usn {
+            assert!(usn >= 0, "{ma:?}");
+        } else {
+            // A container's writable layer need not expose a file USN.
+            // If Windows can read one, the platform adapter must return it.
+            let native = std::process::Command::new("fsutil.exe")
+                .args(["usn", "readdata", &a])
+                .output()
+                .unwrap();
+            assert!(
+                !native.status.success(),
+                "{ma:?}: {}",
+                String::from_utf8_lossy(&native.stdout)
+            );
+        }
         // A hard link is the same file: same ID.
         let link = dir.path("link.bin");
         std::fs::hard_link(&a, &link).unwrap();
@@ -606,29 +620,27 @@ mod windows {
         let dir = super::TempDir::new("winfs-owner");
         let path = dir.path("mine.txt");
         std::fs::write(&path, b"x").unwrap();
-        let sd = WindowsFileSystem
-            .security_descriptor(&path)
-            .unwrap()
-            .unwrap();
-        let parsed = palisade_fileid::fsctx::SecurityDescriptor::from_self_relative(&sd).unwrap();
-        let recorded = parsed.owner.map(|s| s.to_string()).unwrap();
-        let me = WindowsIdentity::new().current().unwrap();
-        // This process's user, or Administrators for an elevated one.
-        assert!(
-            recorded == me.user_sid || recorded == ADMINISTRATORS,
-            "{recorded} vs {}",
-            me.user_sid
-        );
-        // The owner is reported only where the volume says owners can be
-        // relied on (a physical local NTFS or ReFS disk); elsewhere, such
-        // as a runner whose disk reports a virtual bus, it is `None`,
-        // never a guess.
         let file = std::fs::File::open(&path).unwrap();
-        let trusted_volume = palisade_fileid::win::volume::read_volume(&file).supports_owner();
+        let trusted_volume =
+            palisade_fileid::win::volume::read_volume_opened_as(&path, &file).supports_owner();
+        let sd = WindowsFileSystem.security_descriptor(&path).unwrap();
         let owner = WindowsFileSystem.owner_sid(&path).unwrap();
         if trusted_volume {
+            let parsed =
+                palisade_fileid::fsctx::SecurityDescriptor::from_self_relative(&sd.unwrap())
+                    .unwrap();
+            let recorded = parsed.owner.map(|s| s.to_string()).unwrap();
+            let me = WindowsIdentity::new().current().unwrap();
+            assert!(
+                recorded == me.user_sid || recorded == ADMINISTRATORS,
+                "{recorded} vs {}",
+                me.user_sid
+            );
             assert_eq!(owner.as_deref(), Some(recorded.as_str()));
         } else {
+            // ACL facts from a virtual layer or remote volume may belong
+            // to another machine. Both platform queries withhold them.
+            assert!(sd.is_none());
             assert_eq!(owner, None);
         }
 
