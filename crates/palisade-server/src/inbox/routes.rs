@@ -94,6 +94,7 @@ impl DevInbox {
             .route("/dev/v1/inbox", get(list))
             .route("/dev/v1/inbox/refresh", post(refresh))
             .route("/dev/v1/inbox/coverage", get(coverage))
+            .route("/dev/v1/inbox/tenant-coverage", get(tenant_coverage))
             .route("/dev/v1/inbox/actions", post(actions))
             .route("/dev/v1/inbox/{id}", get(one))
             .with_state(self)
@@ -101,29 +102,51 @@ impl DevInbox {
 
     /// Inbox API for the configured tenant and group on the admin listener.
     pub fn admin_routes(self, tokens: Arc<dyn TokenStore>) -> Router {
-        let auth = (self.tenant, Arc::clone(&self.clock), tokens);
+        let auth = |read_scope| {
+            (
+                self.tenant,
+                Arc::clone(&self.clock),
+                Arc::clone(&tokens),
+                read_scope,
+            )
+        };
+        let tenant = Router::new()
+            .route("/api/v1/inbox/tenant-coverage", get(tenant_coverage))
+            .route_layer(axum::middleware::from_fn_with_state(
+                auth("inbox:tenant_read"),
+                authenticate,
+            ));
         Router::new()
             .route("/api/v1/inbox", get(list))
             .route("/api/v1/inbox/refresh", post(refresh))
             .route("/api/v1/inbox/coverage", get(coverage))
             .route("/api/v1/inbox/actions", post(actions))
             .route("/api/v1/inbox/{id}", get(one))
-            .route_layer(axum::middleware::from_fn_with_state(auth, authenticate))
+            .route_layer(axum::middleware::from_fn_with_state(
+                auth("inbox:read"),
+                authenticate,
+            ))
+            .merge(tenant)
             .with_state(self)
     }
 }
 
-type InboxAuth = (TenantId, Arc<dyn Clock + Send + Sync>, Arc<dyn TokenStore>);
+type InboxAuth = (
+    TenantId,
+    Arc<dyn Clock + Send + Sync>,
+    Arc<dyn TokenStore>,
+    &'static str,
+);
 
 async fn authenticate(
-    State((tenant, clock, tokens)): State<InboxAuth>,
+    State((tenant, clock, tokens, read_scope)): State<InboxAuth>,
     mut request: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> Response {
     let scope = if request.method() == axum::http::Method::POST {
         "inbox:write"
     } else {
-        "inbox:read"
+        read_scope
     };
     let Some(header) = request
         .headers()
@@ -467,19 +490,13 @@ pub(crate) async fn readiness_snapshot(
         group: Some(s.group),
         devices: Some(devices.clone()),
     };
-    let scan = {
-        let evaluator = Evaluator::with_library(policy, library)
-            .map_err(|e| Box::new(problem(StatusCode::CONFLICT, e.to_string())))?;
-        let inputs = Inputs {
-            applications: &applications,
-            current: Some(&evaluator),
-            catalogue: None,
-            propagating: &[],
-            lookback: None,
-            weights: &Weights::default(),
-        };
-        super::scan::scan(&evidence, &scope, &inputs, now)
-    };
+    let scan = coverage_scan(
+        &evidence,
+        &applications,
+        &scope,
+        Some((policy, library)),
+        now,
+    )?;
     let (existing, changes) = project_refresh(s, &scan, &Escalation::default(), now).await?;
     let items: BTreeMap<_, _> = existing
         .into_iter()
@@ -492,6 +509,81 @@ pub(crate) async fn readiness_snapshot(
     );
     counts.retain(|device, _| devices.contains(device));
     Ok((scan.coverage, counts))
+}
+
+/// Scan one group's evidence using its own published bundle and library.
+fn coverage_scan(
+    evidence: &Evidence,
+    applications: &[Application],
+    scope: &Scope,
+    policy: Option<(&ValidatedPolicy, &BundleSets)>,
+    now: Timestamp,
+) -> Result<Scan, Fail> {
+    let evaluator = policy
+        .map(|(p, lib)| Evaluator::with_library(p, lib))
+        .transpose()
+        .map_err(|e| Box::new(problem(StatusCode::CONFLICT, e.to_string())))?;
+    Ok(super::scan::scan(
+        evidence,
+        scope,
+        &Inputs {
+            applications,
+            current: evaluator.as_ref(),
+            catalogue: None,
+            propagating: &[],
+            lookback: None,
+            weights: &Weights::default(),
+        },
+        now,
+    ))
+}
+
+async fn tenant_coverage(State(s): State<DevInbox>) -> Response {
+    match tenant_snapshot(&s, now_of(&s)).await {
+        Ok(coverage) => axum::Json(coverage).into_response(),
+        Err(response) => *response,
+    }
+}
+
+async fn tenant_snapshot(s: &DevInbox, now: Timestamp) -> Result<Coverage, Fail> {
+    let events: Vec<_> = s
+        .events
+        .events()
+        .into_iter()
+        .filter(|e| e.tenant_id == s.tenant)
+        .collect();
+    // Group the tenant once so shared applications have the same identity in every group.
+    let (evidence, applications) = grouped_evidence(s, &events, now, false).await?;
+    let mut groups: BTreeMap<Uuid7, BTreeSet<HostId>> = BTreeMap::new();
+    for device in s
+        .store
+        .devices()
+        .into_iter()
+        .filter(|d| d.tenant == s.tenant && !d.revoked)
+    {
+        groups
+            .entry(device.group)
+            .or_default()
+            .insert(device.device);
+    }
+    let mut tenant = super::tenant::TenantCoverage::default();
+    for (group, devices) in groups {
+        let policy = published(&s.store, s.tenant, group)
+            .map_err(|e| Box::new(problem(StatusCode::CONFLICT, e)))?;
+        let scope = Scope {
+            group: Some(group),
+            devices: Some(devices),
+        };
+        let scan = coverage_scan(
+            &evidence,
+            &applications,
+            &scope,
+            policy.as_ref().map(|(policy, library)| (policy, library)),
+            now,
+        )?;
+        tenant.include(scan);
+    }
+    Ok(tenant.finish())
 }
 
 async fn coverage(State(s): State<DevInbox>) -> Response {

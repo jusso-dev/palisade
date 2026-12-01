@@ -50,6 +50,7 @@ pub mod routes;
 pub mod scan;
 pub mod score;
 pub mod store;
+mod tenant;
 mod views;
 
 use std::collections::{BTreeMap, BTreeSet};

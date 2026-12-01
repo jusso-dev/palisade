@@ -19,6 +19,7 @@ pal fileid certs   <path|dir|catalog> [--which all|leaf|root | --leaf | --root] 
 pal fileid compare <a> <b> [--json] [--anchor <cert>]...
 pal fileid explain <path> [--json] [--anchor <cert>]...
 pal inbox --token-file <file> [--server <https-origin>] [--ca <root.crt>] list [--status open]
+pal inbox --token-file <file> coverage [--tenant]
 pal inbox --token-file <file> show <item-uuid>
 pal inbox --token-file <file> act --bulk-file <actions.json>
 pal update keygen  --private <file> --public <file.pem>

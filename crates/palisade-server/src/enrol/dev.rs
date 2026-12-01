@@ -264,7 +264,11 @@ impl DevServer {
             crate::token::CreateTokenRequest {
                 tenant: TenantId(tenant),
                 env: "dev".into(),
-                scopes: vec!["inbox:read".into(), "inbox:write".into()],
+                scopes: vec![
+                    "inbox:read".into(),
+                    "inbox:write".into(),
+                    "inbox:tenant_read".into(),
+                ],
                 description: "Development inbox operator".into(),
                 created_by: DEV_ADMIN.into(),
                 expires_at: None,

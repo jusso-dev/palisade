@@ -1062,6 +1062,35 @@ async fn the_inbox_lists_unhandled_applications_and_approval_goes_through_review
             .len(),
         1
     );
+    let coverage = get_request("/api/v1/inbox/tenant-coverage");
+    let tenant_reader = issue(tenant, "inbox:tenant_read");
+    let foreign_tenant_reader = issue(
+        TenantId("019a0000-0000-7000-8000-000000000099".parse().unwrap()),
+        "inbox:tenant_read",
+    );
+    for forbidden in [&read, &foreign_tenant_reader] {
+        assert_eq!(
+            send(
+                admin(),
+                env.admin,
+                &auth(coverage.clone(), forbidden.token.expose())
+            )
+            .await
+            .unwrap()
+            .status,
+            403
+        );
+    }
+    let report = send(
+        admin(),
+        env.admin,
+        &auth(coverage, tenant_reader.token.expose()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(report.status, 200);
+    assert!(report.json()["group"].is_null());
+    assert_eq!(report.json()["apps_unmanaged"], 1);
     let command = serde_json::json!({"items":[id],"action":{"type":"assign","to":"bob"}});
     let req = post_json("/api/v1/inbox/actions", command.clone());
     assert_eq!(
