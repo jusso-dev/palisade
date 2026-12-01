@@ -470,6 +470,60 @@ fn advanced_keys_need_the_registry_or_the_opt_in() {
 }
 
 #[test]
+fn diagnostic_settings_support_bounded_scoped_windows() {
+    use crate::model::AdvancedValue::{Int, Text};
+
+    let mut doc = minimal();
+    let settings = &mut doc.policy.settings.advanced;
+    settings.insert("diagnostics.subsystem".into(), Text("inventory".into()));
+    settings.insert("diagnostics.start_unix_secs".into(), Int(1_800_000_000));
+    assert!(
+        doc.clone().validate().is_ok(),
+        "an explicit signed window should validate"
+    );
+    use crate::model::diagnostics::DiagnosticWindow;
+    let window = DiagnosticWindow::from_settings(&doc.policy.settings)
+        .unwrap()
+        .unwrap();
+    assert_eq!(window.ends_at - window.starts_at, 3_600_000_000);
+    assert!(!window.trace);
+    let mut full = doc.clone();
+    full.policy
+        .settings
+        .advanced
+        .insert("diagnostics.duration_secs".into(), Int(86_400));
+    full.policy
+        .settings
+        .advanced
+        .insert("diagnostics.level".into(), Text("trace".into()));
+    assert!(full.clone().validate().is_ok());
+    let window = DiagnosticWindow::from_settings(&full.policy.settings)
+        .unwrap()
+        .unwrap();
+    assert_eq!(window.ends_at - window.starts_at, 86_400_000_000);
+    assert!(window.trace);
+    for (key, bad) in [
+        ("diagnostics.subsystem", Text("all".into())),
+        ("diagnostics.start_unix_secs", Int(-1)),
+        ("diagnostics.start_unix_secs", Int(i64::MAX)),
+        ("diagnostics.duration_secs", Int(0)),
+        ("diagnostics.duration_secs", Int(86_401)),
+        ("diagnostics.duration_secs", Text("3600".into())),
+        ("diagnostics.level", Text("verbose".into())),
+    ] {
+        let mut broken = doc.clone();
+        broken.policy.settings.allow_unknown_advanced = true;
+        broken.policy.settings.advanced.insert(key.into(), bad);
+        assert!(broken.validate().is_err(), "{key}");
+    }
+    for required in ["diagnostics.subsystem", "diagnostics.start_unix_secs"] {
+        let mut partial = doc.clone();
+        partial.policy.settings.advanced.remove(required);
+        assert!(partial.validate().is_err());
+    }
+}
+
+#[test]
 fn text_limits_and_control_characters() {
     let mut doc = minimal();
     doc.policy.description = Some("x".repeat(4096));

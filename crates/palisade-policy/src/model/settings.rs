@@ -432,10 +432,8 @@ pub struct PolicySettings {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     #[schemars(length(max = ADMIN_SIDS_MAX))]
     pub admin_sids: Vec<String>,
-    /// Engineering settings, checked against a registry of known keys. The
-    /// registry is empty in this version, so any key is rejected unless
-    /// `allow_unknown_advanced` is set. Keys are added only with the feature
-    /// that reads them (#330), and never relax a decision.
+    /// Engineering settings, including bounded subsystem diagnostics. Unknown
+    /// keys require `allow_unknown_advanced`. These settings never relax a decision.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     #[serde(deserialize_with = "unique_keys")]
     #[schemars(transform = advanced_keys)]

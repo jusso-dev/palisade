@@ -15,6 +15,7 @@
 //! strings.
 
 pub mod action;
+pub mod diagnostics;
 pub mod effects;
 pub mod learning;
 pub mod lifecycle;
