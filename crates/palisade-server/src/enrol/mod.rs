@@ -707,8 +707,37 @@ async fn check_in(
         BoundedVec::default()
     };
     let update_offer = if let Some(updates) = svc.updates.get() {
-        if let Some(ur) = report.update_report.as_ref() {
-            let outcome = updates.record_report(device.tenant, device.device, ur, now);
+        let ctx = report
+            .arch
+            .zip(report.agent_version.as_str().parse().ok())
+            .map(
+                |(arch, running_version)| crate::update::DeviceOfferContext {
+                    tenant: device.tenant,
+                    device: device.device,
+                    group: Some(device.group),
+                    running_version,
+                    arch,
+                    fleet_size: svc.store.active_device_count(device.tenant),
+                    now,
+                },
+            );
+        let update_report = report.update_report.as_ref();
+        let (outcome, offer) = match updates.check_in(
+            device.tenant,
+            device.device,
+            now,
+            update_report,
+            ctx.as_ref(),
+        ) {
+            Ok(result) => result,
+            Err(e) => {
+                tracing::error!(error = %e, "rollout storage unavailable");
+                return StatusCode::SERVICE_UNAVAILABLE.into_response();
+            }
+        };
+        if let (Some(ur), Some(outcome)) = (update_report, outcome)
+            && outcome.recorded
+        {
             tracing::info!(
                 event = "agent.update_report",
                 device = %device.device.0,
@@ -718,25 +747,7 @@ async fn check_in(
                 "agent update report recorded"
             );
         }
-        if let (Some(arch), Ok(running_version)) = (
-            report.arch,
-            report
-                .agent_version
-                .as_str()
-                .parse::<palisade_proto::update::AgentVersion>(),
-        ) {
-            updates.offer_for_device(&crate::update::DeviceOfferContext {
-                tenant: device.tenant,
-                device: device.device,
-                group: Some(device.group),
-                running_version,
-                arch,
-                fleet_size: svc.store.active_device_count(device.tenant),
-                now,
-            })
-        } else {
-            None
-        }
+        offer
     } else {
         None
     };

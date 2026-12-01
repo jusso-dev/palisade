@@ -182,14 +182,17 @@ impl DevServer {
         source: Option<&Path>,
     ) -> Result<Self, AuthorityError> {
         let now: Timestamp = clock.now();
-        let updates = Arc::new(crate::update::MemoryUpdateStore::default());
+        std::fs::create_dir_all(dir)
+            .map_err(|e| AuthorityError(format!("cannot create {}: {e}", dir.display())))?;
+        let updates = Arc::new(
+            crate::update::MemoryUpdateStore::open(&dir.join("rollouts.sqlite3"))
+                .map_err(|e| AuthorityError(e.to_string()))?,
+        );
         let pointer = source
             .map(|path| crate::update::source::load(&updates, path, now))
             .transpose()
             .map_err(AuthorityError)?;
         let dev = Authority::generate_with_update_root(now, server_names, pointer)?;
-        std::fs::create_dir_all(dir)
-            .map_err(|e| AuthorityError(format!("cannot create {}: {e}", dir.display())))?;
         let cert_file = dir.join("server.crt");
         let key_file = dir.join("server.key");
         let agent_ca_file = dir.join("agent-ca.crt");

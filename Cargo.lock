@@ -1555,6 +1555,7 @@ dependencies = [
  "palisade-policy",
  "palisade-proto",
  "ring",
+ "rusqlite",
  "rustls",
  "schemars",
  "semver",

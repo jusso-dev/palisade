@@ -2698,6 +2698,212 @@ async fn update_source_reverifies_after_restart_and_keeps_the_good_package() {
     retried.running.shutdown().await;
 }
 
+#[test]
+fn restart_mid_soak_preserves_offer_attribution_and_requires_fresh_successes() {
+    use palisade_proto::events::HostId;
+    use palisade_proto::pki::FixedClock;
+    use palisade_proto::update::{Arch, UpdateReport, UpdateState};
+    use palisade_server::update::{
+        CreateRollout, DeviceOfferContext, HealthGate, PromotionOutcome, RingSchedule, RolloutRing,
+        ThrottlePolicy,
+    };
+
+    let dir = temp_dir("rollout-soak");
+    write_update_source(&dir);
+    let start = now();
+    let at = |s: i64| Timestamp::from_unix_micros(start.unix_micros() + s * 1_000_000).unwrap();
+    let open = |s| {
+        DevServer::create_with_update_source(
+            &dir,
+            &["localhost".parse().unwrap()],
+            EnrolSettings::default(),
+            Arc::new(FixedClock(at(s))),
+            Some(&dir.join("updates.toml")),
+        )
+        .unwrap()
+        .updates
+    };
+    let tenant = TenantId(palisade_server::enrol::dev::DEV_TENANT.parse().unwrap());
+    let group = palisade_server::enrol::dev::DEV_GROUP.parse().unwrap();
+    let id = "019a0000-0000-7000-8000-000000000001".parse().unwrap();
+    let first = HostId("019a0000-0000-7000-8000-000000000002".parse().unwrap());
+    let second = HostId("019a0000-0000-7000-8000-000000000003".parse().unwrap());
+    let target = "0.2.0".parse().unwrap();
+    let ctx = |device, s| DeviceOfferContext {
+        tenant,
+        device,
+        group: Some(group),
+        running_version: "0.1.0".parse().unwrap(),
+        arch: Arch::X86_64,
+        fleet_size: 2,
+        now: at(s),
+    };
+    let report = |state| UpdateReport {
+        version: target,
+        state,
+        reason: None,
+    };
+    let store = open(0);
+    let create = |id| CreateRollout {
+        id,
+        tenant,
+        target_version: target,
+        arch: Arch::X86_64,
+        schedule: RingSchedule {
+            canary_percent: 5,
+            early_percent: 25,
+            broad_percent: 100,
+        },
+        group_rings: [(group, RolloutRing::Canary)].into(),
+        health_gate: HealthGate {
+            soak_hours: 1,
+            ..HealthGate::default()
+        },
+        throttle: ThrottlePolicy {
+            max_concurrent_pct: 50,
+            max_per_hour: 1,
+            ..ThrottlePolicy::default()
+        },
+    };
+    store.create_rollout(create(id), at(0)).unwrap();
+    let offer = store.offer_for_device(&ctx(first, 10)).unwrap().unwrap();
+    assert!(
+        store
+            .record_report(tenant, first, &report(UpdateState::Staged), at(11))
+            .unwrap()
+            .recorded
+    );
+    drop(store);
+
+    // Recovered decisions must not make a rejected candidate available.
+    std::fs::write(dir.join("candidate.msi"), b"partial").unwrap();
+    let store = open(600);
+    assert!(store.offer_for_device(&ctx(first, 600)).unwrap().is_none());
+    assert_eq!(
+        &*store
+            .release("0.1.0".parse().unwrap(), Arch::X86_64)
+            .unwrap()
+            .package_bytes,
+        LAST_GOOD_PACKAGE
+    );
+    drop(store);
+    std::fs::write(dir.join("candidate.msi"), CANDIDATE_PACKAGE).unwrap();
+
+    let store = open(1200);
+    let competing = "019a0000-0000-7000-8000-000000000004".parse().unwrap();
+    store.create_rollout(create(competing), at(1200)).unwrap();
+    assert_eq!(
+        store.offer_for_device(&ctx(first, 1200)).unwrap(),
+        Some(offer)
+    );
+    assert_eq!(store.rollout(tenant, competing).unwrap().in_flight, 0);
+    store.pause_rollout(tenant, competing).unwrap();
+    assert!(
+        !store
+            .record_report(tenant, first, &report(UpdateState::Staged), at(1200))
+            .unwrap()
+            .recorded
+    );
+    assert_eq!(store.device_history(tenant, first).unwrap()[0].at, at(11));
+    assert_eq!(store.rollout(tenant, id).unwrap().in_flight, 1);
+    assert!(
+        store
+            .offer_for_device(&ctx(second, 1200))
+            .unwrap()
+            .is_none()
+    );
+    store
+        .record_report(tenant, first, &report(UpdateState::Succeeded), at(1201))
+        .unwrap();
+    // The first device released its slot, but its original hourly grant still counts.
+    assert!(
+        store
+            .offer_for_device(&ctx(second, 1202))
+            .unwrap()
+            .is_none()
+    );
+    assert!(matches!(
+        store.evaluate_promotion(tenant, id, at(1202)).unwrap(),
+        PromotionOutcome::Soaking {
+            remaining_secs: 2398,
+            succeeded: 1,
+            ..
+        }
+    ));
+    drop(store);
+
+    let store = open(3600);
+    assert!(matches!(
+        store.evaluate_promotion(tenant, id, at(3600)).unwrap(),
+        PromotionOutcome::Promoted {
+            ring: RolloutRing::Early,
+            ..
+        }
+    ));
+    drop(store);
+
+    let store = open(7200);
+    assert!(matches!(
+        store.evaluate_promotion(tenant, id, at(7200)).unwrap(),
+        PromotionOutcome::Soaking {
+            remaining_secs: 0,
+            succeeded: 0,
+            ..
+        }
+    ));
+    assert!(
+        store
+            .offer_for_device(&ctx(second, 7200))
+            .unwrap()
+            .is_some()
+    );
+    let rollback = report(UpdateState::RolledBack);
+    // Fail the database write after evaluating the rollback. A retry must
+    // still find the original reservation, with no partial halt or history.
+    let db = rusqlite::Connection::open(dir.join("rollouts.sqlite3")).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER fail_update BEFORE UPDATE ON rollout_v1
+        BEGIN SELECT RAISE(ABORT, 'injected failure'); END",
+    )
+    .unwrap();
+    assert!(
+        store
+            .record_report(tenant, second, &rollback, at(7201))
+            .is_err()
+    );
+    assert!(store.device_history(tenant, second).unwrap().is_empty());
+    assert_eq!(store.rollout(tenant, id).unwrap().in_flight, 1);
+    db.execute_batch("DROP TRIGGER fail_update").unwrap();
+    assert!(
+        store
+            .record_report(tenant, second, &rollback, at(7202))
+            .unwrap()
+            .halted_reason
+            .is_some()
+    );
+    drop(store);
+
+    let store = open(10800);
+    assert!(
+        !store
+            .record_report(tenant, second, &rollback, at(10800))
+            .unwrap()
+            .recorded
+    );
+    let summary = store.rollout(tenant, id).unwrap();
+    assert!(matches!(
+        summary.status,
+        palisade_server::update::RolloutStatus::Halted { .. }
+    ));
+    assert_eq!(
+        (summary.in_flight, summary.rolled_back, summary.succeeded),
+        (0, 1, 1)
+    );
+    let history = store.device_history(tenant, second).unwrap();
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0].at, at(7202));
+}
+
 #[tokio::test]
 async fn update_rollout_offers_on_checkin_serves_mtls_artefacts_and_records_history() {
     use palisade_proto::update::{
@@ -2851,6 +3057,11 @@ async fn update_rollout_offers_on_checkin_serves_mtls_artefacts_and_records_hist
         .json();
     assert_eq!(summary["ring"], "early");
 
+    env.running.shutdown().await;
+    drop(env.dev);
+    let env = start_with_updates(&dir, Some(&dir.join("updates.toml"))).await;
+    let admin = || client(&env, None);
+
     // A wider-ring device retries the same offer, then rolls back. Its open
     // reservation prevents completion; the terminal report halts further offers.
     let (second, second_device) = enrolled(&env, 83).await;
@@ -2910,7 +3121,7 @@ async fn update_rollout_offers_on_checkin_serves_mtls_artefacts_and_records_hist
     assert_eq!(history["history"].as_array().unwrap().len(), 1);
     assert_eq!(history["history"][0]["state"], "rolled_back");
     let good_package = send(
-        second,
+        second.clone(),
         env.agent,
         &get_request(&format!("{PATH_UPDATE_PACKAGE}?version=0.1.0")),
     )
@@ -2920,13 +3131,13 @@ async fn update_rollout_offers_on_checkin_serves_mtls_artefacts_and_records_hist
     assert_eq!(good_package.body.as_bytes(), LAST_GOOD_PACKAGE);
 
     // 6. Revoking the device immediately blocks update artefact endpoints on the agent listener.
-    assert!(env.dev.store.revoke_device(device));
+    assert!(env.dev.store.revoke_device(second_device));
     for path in [
         PATH_UPDATE_ROOT.to_owned(),
         format!("{PATH_UPDATE_MANIFEST}?version=0.2.0&arch=x86_64"),
         format!("{PATH_UPDATE_PACKAGE}?version=0.2.0&arch=x86_64&offset=0"),
     ] {
-        let r = send(mtls.clone(), env.agent, &get_request(&path))
+        let r = send(second.clone(), env.agent, &get_request(&path))
             .await
             .unwrap();
         assert_eq!(r.status, 403, "{path}: {}", r.body);
@@ -2934,6 +3145,30 @@ async fn update_rollout_offers_on_checkin_serves_mtls_artefacts_and_records_hist
     }
 
     env.running.shutdown().await;
+    drop(env.dev);
+
+    let restarted = start_with_updates(&dir, Some(&dir.join("updates.toml"))).await;
+    let after = send(
+        client(&restarted, None),
+        restarted.admin,
+        &get_request(&rollout_path),
+    )
+    .await
+    .unwrap()
+    .json();
+    assert_eq!(after, summary);
+    let (fresh, _) = enrolled(&restarted, 84).await;
+    let checkin = send(fresh, restarted.agent, &post("/v1/checkin", &ci_req))
+        .await
+        .unwrap();
+    assert_eq!(checkin.status, 200);
+    assert!(
+        serde_json::from_str::<CheckInResponse>(&checkin.body)
+            .unwrap()
+            .update_offer
+            .is_none()
+    );
+    restarted.running.shutdown().await;
 }
 
 #[tokio::test]

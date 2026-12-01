@@ -320,8 +320,16 @@ evaluate promotion for their tenant and architecture. After the soak, meeting
 the success threshold and resolving outstanding offers allows one ring to
 advance. Widening the eligible cohort requires fresh successes for the next
 promotion. A rollback report can halt the rollout during that same check-in.
-The dev server reloads release files on restart. Enrolments, rollout decisions,
-reservations and report history have process lifetime. The stock agent needs
+Restart with the same `DIR` to recover rollout decisions, soak start times,
+health counts, outstanding reservations, hourly quotas and device report
+history from `rollouts.sqlite3`. Each check-in commits its report and offer
+together. The server revalidates release files on startup. An existing rollout
+can issue offers only for its original signed manifest.
+
+Development enrolments and the development CA still have process lifetime.
+Re-enrolling assigns a new device ID. History and reservations keep their
+original device IDs. A reservation with reported progress needs a terminal
+report from that identity to release its slot. The stock agent needs
 the Windows updater helper before it can advertise update capability.
 
 ## Release checklist
