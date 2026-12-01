@@ -504,6 +504,7 @@ async fn post_hygiene(
         );
     };
     let catalogue = snapshot.state.effective();
+    let business_weight = snapshot.state.business_weight_percent;
     let apps = if catalogue.iter().any(|entry| !entry.advisories.is_empty()) {
         match grouped(&s, &ev, now).await {
             Ok(apps) => apps,
@@ -513,7 +514,7 @@ async fn post_hygiene(
         Vec::new()
     };
     let out = tokio::task::spawn_blocking(move || {
-        let matching = crate::catalogue::match_applications(&catalogue, &apps, &ev);
+        let matching = crate::catalogue::match_with_weight(&catalogue, &apps, &ev, business_weight);
         for assessment in matching.assessed {
             for risk in assessment.version_risks {
                 risky.extend(risk.files);

@@ -324,6 +324,97 @@ fn an_application_matching_two_entries_is_ambiguous() {
 }
 
 #[test]
+fn tenant_dictionary_survives_updates_and_cannot_replace_signed_advisories() {
+    let mut released = base();
+    let upstream = Advisory {
+        cpe: released.entries[0].cpe[0].clone(),
+        cve: "CVE-2025-0123".into(),
+        cvss_tenths: 30,
+        first: "1".into(),
+        last: "3".into(),
+    };
+    released.entries[0].advisories = vec![upstream.clone()];
+    let mut state = accepted(released.clone());
+    let local = Advisory {
+        cpe: "cpe:2.3:a:example:editor:2:*:*:*:*:*:*:*".into(),
+        cve: "CVE-2025-0124".into(),
+        cvss_tenths: 83,
+        ..upstream.clone()
+    };
+    let mut dictionary = AdvisoryDictionary {
+        source: "Tenant advisory review, 2026-12-01".into(),
+        cpe: vec![local.cpe.clone()],
+        advisories: vec![local.clone()],
+    };
+    let id = released.entries[0].id.clone();
+    state
+        .set_override(
+            &id,
+            Override {
+                dictionary: Some(dictionary.clone()),
+                ..Override::default()
+            },
+        )
+        .unwrap();
+    assert!(advisory::cpe_name(
+        r"cpe:2.3:a:vendor:part\:two:*:*:*:*:*:*:*:*"
+    ));
+    assert!(!advisory::cpe_name("cpe:2.3:a:vendor:part:*"));
+    assert!(!advisory::cpe_name("cpe:2.3:a:vendor::*:*:*:*:*:*:*:*"));
+    dictionary.cpe.clear();
+    assert!(
+        state
+            .set_override(
+                &id,
+                Override {
+                    dictionary: Some(dictionary),
+                    ..Override::default()
+                }
+            )
+            .is_err()
+    );
+    released.version = "2.0.0".into();
+    state.stage(released).unwrap();
+    state.accept("operator").unwrap();
+    assert_eq!(
+        state.accepted.as_ref().unwrap().entries[0]
+            .advisories
+            .as_slice(),
+        std::slice::from_ref(&upstream)
+    );
+    assert_eq!(state.effective()[0].advisories, [upstream, local.clone()]);
+    let ev = evidence();
+    let apps = group(&ev, &[], &mut ids()).applications;
+    let matches = match_applications(&state.effective(), &apps, &ev);
+    assert!(
+        matches.assessed[0]
+            .version_risks
+            .iter()
+            .all(|r| r.cve == local.cve)
+    );
+    assert_eq!(matches.assessed[0].version_risks.len(), 2);
+}
+
+#[test]
+fn business_weight_uses_the_old_default_and_keeps_risk_as_a_floor() {
+    let old = serde_json::to_value(State::new()).unwrap();
+    let mut old = old.as_object().unwrap().clone();
+    old.remove("business_weight_percent");
+    let restored: State = serde_json::from_value(Value::Object(old)).unwrap();
+    assert_eq!(
+        restored.business_weight_percent.combine(2, 8),
+        combined(2, 8)
+    );
+    assert_eq!(combined(2, 8), 3);
+    for (weight, expected) in [(0, 2), (50, 5), (100, 8)] {
+        let weight = BusinessWeight::try_from(weight).unwrap();
+        assert_eq!(weight.combine(2, 8), expected);
+        assert_eq!(weight.combine(8, 2), 8);
+    }
+    assert!(serde_json::from_value::<BusinessWeight>(json!(101)).is_err());
+}
+
+#[test]
 fn updates_wait_for_acceptance_and_the_overlay_survives() {
     let mut s = State::new();
     assert!(s.effective().is_empty(), "nothing accepted yet");
@@ -687,6 +778,33 @@ async fn admin_import_requires_permission_and_accepts_only_the_reviewed_revision
     assert_eq!(accepted["state"]["accepted_by"], "operator");
     assert!(accepted["state"]["pending"].is_null());
     assert_eq!(accepted["revision"], 2);
+    let settings = |revision, weight| {
+        json!({"revision":revision,"action":{
+        "type":"settings","enabled":true,"auto_update":"notify_only","business_weight_percent":weight}})
+    };
+    assert_eq!(
+        send(Some(settings(2, 101)), Some(admin.token.expose()))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    assert_eq!(
+        send(Some(settings(2, 65)), Some(admin.token.expose()))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    let previous_client = json!({"revision":3,"action":{"type":"settings","enabled":true,"auto_update":"notify_only"}});
+    assert_eq!(
+        send(Some(previous_client), Some(admin.token.expose()))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(get().await["state"]["business_weight_percent"], 65);
 }
 
 #[test]

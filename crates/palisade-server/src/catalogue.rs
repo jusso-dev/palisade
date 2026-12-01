@@ -24,7 +24,7 @@
 
 mod advisory;
 pub(crate) mod channel;
-pub use advisory::{Advisory, VersionRisk};
+pub use advisory::{Advisory, AdvisoryDictionary, VersionRisk};
 pub(crate) mod pilot;
 pub mod routes;
 pub mod signed;
@@ -312,11 +312,34 @@ impl RiskFactors {
 /// else `0.8·risk + 0.2·business`, rounded.
 #[must_use]
 pub fn combined(risk: u8, business: u8) -> u8 {
-    if risk > business {
-        risk
-    } else {
-        let tenths = 8 * u32::from(risk) + 2 * u32::from(business);
-        u8::try_from((tenths + 5) / 10).unwrap_or(10)
+    BusinessWeight::default().combine(risk, business)
+}
+
+/// The tenant's percentage of business value in a combined rating. Risk sets the floor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "u8")]
+pub struct BusinessWeight(u8);
+
+impl Default for BusinessWeight {
+    fn default() -> Self {
+        Self(20)
+    }
+}
+
+impl TryFrom<u8> for BusinessWeight {
+    type Error = &'static str;
+
+    fn try_from(percent: u8) -> Result<Self, Self::Error> {
+        (percent <= 100)
+            .then_some(Self(percent))
+            .ok_or("business weight must be between 0 and 100 percent")
+    }
+}
+
+impl BusinessWeight {
+    fn combine(self, risk: u8, business: u8) -> u8 {
+        let extra = u16::from(business.saturating_sub(risk)) * u16::from(self.0);
+        risk.saturating_add(u8::try_from((extra + 50) / 100).unwrap_or(0))
     }
 }
 
@@ -544,6 +567,9 @@ impl Entry {
                 "{id}: a version template needs a numeric min_supported_version"
             ));
         }
+        if self.cpe.iter().any(|id| !advisory::cpe_name(id)) {
+            e.push(format!("{id}: invalid CPE 2.3 formatted name"));
+        }
         for advisory in &self.advisories {
             if !advisory.valid(&self.cpe) {
                 e.push(format!(
@@ -751,6 +777,9 @@ pub struct Override {
     pub risk: Option<RiskFactors>,
     /// Another business value, 1 to 10.
     pub business_value: Option<u8>,
+    /// Additional offline vulnerability mappings maintained by this tenant.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dictionary: Option<AdvisoryDictionary>,
     /// Never match this entry.
     pub disabled: bool,
 }
@@ -776,6 +805,9 @@ pub struct State {
     pub enabled: bool,
     /// How updates are taken.
     pub auto_update: AutoUpdate,
+    /// Percentage of business value blended into ratings where business value exceeds risk.
+    #[serde(default)]
+    pub business_weight_percent: BusinessWeight,
     /// The accepted version.
     pub accepted: Option<Catalogue>,
     /// Signature of the accepted release, retained for offline audit.
@@ -864,6 +896,11 @@ impl State {
                 "a business value is 1 to 10".to_owned(),
             ]));
         }
+        if o.dictionary.as_ref().is_some_and(|d| !d.valid()) {
+            return Err(CatalogueError(vec![
+                "invalid custom advisory dictionary".to_owned(),
+            ]));
+        }
         self.overlay.insert(id.to_owned(), o);
         Ok(())
     }
@@ -887,6 +924,9 @@ impl State {
                 }
                 let mut e = e.clone();
                 if let Some(o) = o {
+                    if let Some(dictionary) = &o.dictionary {
+                        dictionary.apply(&mut e);
+                    }
                     if let Some(c) = o.category
                         && e.category != Category::KnownMalicious
                     {
@@ -980,6 +1020,15 @@ pub fn match_applications(
     applications: &[Application],
     evidence: &Evidence,
 ) -> Matching {
+    match_with_weight(entries, applications, evidence, BusinessWeight::default())
+}
+
+pub(crate) fn match_with_weight(
+    entries: &[Entry],
+    applications: &[Application],
+    evidence: &Evidence,
+    business_weight: BusinessWeight,
+) -> Matching {
     let mut out = Matching::default();
     for a in applications {
         let mut hits: BTreeMap<&str, Vec<Sha256Hex>> = BTreeMap::new();
@@ -1031,7 +1080,9 @@ pub fn match_applications(
                     category: e.category,
                     risk,
                     business_value: business,
-                    combined: risk.zip(business).map(|(r, b)| combined(r, b)),
+                    combined: risk
+                        .zip(business)
+                        .map(|(r, b)| business_weight.combine(r, b)),
                     review_priority: e.category.review_priority(),
                     end_of_life: e.status == EntryStatus::EndOfLife
                         || e.risk.as_ref().is_some_and(|r| r.eol_status),

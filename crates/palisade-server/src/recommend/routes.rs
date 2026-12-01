@@ -197,10 +197,11 @@ async fn run_recommendations(
                 run_id
             })
         };
-        let matching = crate::catalogue::match_applications(
+        let matching = crate::catalogue::match_with_weight(
             &snapshot.state.effective(),
             &apps.applications,
             &ev,
+            snapshot.state.business_weight_percent,
         );
         let mut report = recommend(&ev, &apps.applications, None, &cfg, now, &mut next);
         crate::catalogue::annotate(&mut report, &matching);

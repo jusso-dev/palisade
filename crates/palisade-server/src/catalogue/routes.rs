@@ -1,5 +1,5 @@
 //! Authenticated offline catalogue import and tenant review (#78).
-use super::{AutoUpdate, Override, diff, signed::Release, store::Store};
+use super::{AutoUpdate, BusinessWeight, Override, diff, signed::Release, store::Store};
 use crate::problem::Problem;
 use crate::token::{TokenStore, VerifiedToken, VerifyRejection};
 use axum::extract::State as HttpState;
@@ -92,6 +92,7 @@ enum Action {
     Settings {
         enabled: bool,
         auto_update: AutoUpdate,
+        business_weight_percent: Option<BusinessWeight>,
     },
 }
 
@@ -127,7 +128,11 @@ async fn change(
         Action::Settings {
             enabled,
             auto_update,
+            business_weight_percent,
         } => {
+            if let Some(weight) = business_weight_percent {
+                state.business_weight_percent = weight;
+            }
             state.enabled = enabled;
             state.auto_update = auto_update;
             Ok(None)

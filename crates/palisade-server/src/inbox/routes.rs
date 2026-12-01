@@ -199,8 +199,12 @@ async fn world(s: &DevInbox, now: Timestamp) -> Result<World, Fail> {
         .await
         .map_err(|e| Box::new(internal("the catalogue could not be read", &e)))?;
     let entries = snapshot.state.effective();
-    let matching =
-        crate::catalogue::match_applications(&entries, &grouping.applications, &evidence);
+    let matching = crate::catalogue::match_with_weight(
+        &entries,
+        &grouping.applications,
+        &evidence,
+        snapshot.state.business_weight_percent,
+    );
     Ok(World {
         catalogue_revision: snapshot.revision,
         entries,

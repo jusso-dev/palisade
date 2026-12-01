@@ -543,8 +543,16 @@ reads and changes run under the configured runtime role and tenant row-level sec
 
 Review the diff, then send `{"revision":1,"action":{"type":"accept"}}`. A concurrent edit
 returns HTTP 409. Read the new state and review it again before accepting. The
-`settings` action sets `enabled` and `auto_update`. The `set_override` action takes an
-accepted entry ID (`entry`) and its local changes (`value`). Recommendation runs and inbox
+`settings` action sets `enabled` and `auto_update`. Its optional
+`business_weight_percent` ranges from 0 to 100 and defaults to 20. When business value
+exceeds risk, the combined rating moves that percentage of the distance from risk to
+business value, rounded to the nearest whole number. Risk is the minimum combined rating.
+Omitting the percentage keeps the tenant's previous setting. The `set_override` action takes an
+accepted entry ID (`entry`) and its local changes (`value`). An optional `value.dictionary`
+contains a source description, a `cpe` array and an `advisories` array with the same
+version bounds and CVSS fields as the signed catalogue. Supply the complete desired
+entry override on each edit. These offline mappings add to the signed advisories for
+that entry and survive a catalogue update. Recommendation runs and inbox
 scans use the same accepted snapshot and verified file identities.
 
 For a catalogue proposal, submit an inbox action such as

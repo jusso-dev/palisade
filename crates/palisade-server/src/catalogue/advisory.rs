@@ -19,6 +19,32 @@ pub struct Advisory {
     pub last: String,
 }
 
+// CPE 2.3 formatted names bind eleven fields. A quoted colon belongs to its field.
+pub(super) fn cpe_name(id: &str) -> bool {
+    let Some((part, attributes)) = id.strip_prefix("cpe:2.3:").and_then(|s| s.split_once(':'))
+    else {
+        return false;
+    };
+    if !matches!(part, "a" | "o" | "h" | "*" | "-") || id.len() > super::MAX_TEXT {
+        return false;
+    }
+    let mut fields = 1;
+    let mut occupied = false;
+    let mut bytes = attributes.bytes();
+    while let Some(byte) = bytes.next() {
+        match byte {
+            b':' if occupied => {
+                fields += 1;
+                occupied = false;
+            }
+            b'\\' if bytes.next().is_some_and(|b| b.is_ascii_punctuation()) => occupied = true,
+            b if b.is_ascii_alphanumeric() || b"-._*?".contains(&b) => occupied = true,
+            _ => return false,
+        }
+    }
+    fields == 10 && occupied
+}
+
 impl Advisory {
     pub(super) fn valid(&self, dictionary: &[String]) -> bool {
         let Some((year, serial)) = self
@@ -29,7 +55,7 @@ impl Advisory {
             return false;
         };
         let versions = Version::parse_strict(&self.first).zip(Version::parse_strict(&self.last));
-        self.cpe.starts_with("cpe:2.3:")
+        cpe_name(&self.cpe)
             && dictionary.contains(&self.cpe)
             && year.len() == 4
             && year.bytes().all(|b| b.is_ascii_digit())
@@ -43,6 +69,42 @@ impl Advisory {
         Version::parse_strict(&self.first)
             .zip(Version::parse_strict(&self.last))
             .is_some_and(|(first, last)| (first..=last).contains(&version))
+    }
+}
+
+/// A tenant-maintained offline CPE dictionary and the advisories it maps to an entry.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdvisoryDictionary {
+    /// Where the administrator obtained the mappings.
+    pub source: String,
+    /// CPE 2.3 identifiers for this application.
+    pub cpe: Vec<String>,
+    /// Inclusive affected versions in the observed Windows product version format.
+    pub advisories: Vec<Advisory>,
+}
+
+impl AdvisoryDictionary {
+    pub(super) fn valid(&self) -> bool {
+        super::text_ok(&self.source)
+            && !self.cpe.is_empty()
+            && self.cpe.len() <= super::MAX_LIST
+            && self.advisories.len() <= super::MAX_LIST
+            && self.cpe.iter().all(|id| cpe_name(id))
+            && self.advisories.iter().all(|a| a.valid(&self.cpe))
+    }
+
+    pub(super) fn apply(&self, entry: &mut Entry) {
+        for id in &self.cpe {
+            if !entry.cpe.contains(id) {
+                entry.cpe.push(id.clone());
+            }
+        }
+        for advisory in &self.advisories {
+            if !entry.advisories.contains(advisory) {
+                entry.advisories.push(advisory.clone());
+            }
+        }
     }
 }
 
