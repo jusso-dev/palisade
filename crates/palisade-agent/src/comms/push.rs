@@ -37,7 +37,8 @@ pub(super) async fn listen(
                 .and_then(|a| a.bundle_sha256())
                 .map_or_else(Vec::new, |h| h.as_bytes().to_vec()),
         };
-        if let Ok(channel) = client.grpc_channel().await {
+        if let Ok(Ok(channel)) = tokio::time::timeout(REQUEST_TIMEOUT, client.grpc_channel()).await
+        {
             let mut rpc = AgentServiceClient::new(channel).max_decoding_message_size(128);
             if let Ok(Ok(response)) =
                 tokio::time::timeout(REQUEST_TIMEOUT, rpc.stream_push(request)).await

@@ -550,6 +550,7 @@ fn enrol_config(env: &Env, code: &str, pin: Sha256Hex) -> EnrolConfig {
         code: code.to_owned(),
         ca_pin: pin,
         proxy: None,
+        no_proxy: Vec::new(),
     }
 }
 
@@ -561,13 +562,21 @@ fn data_dir(tag: &str) -> std::path::PathBuf {
 
 /// A signed policy bundle for the enrolled device, version `version`.
 fn policy_envelope(pki: &Pki, version: u64) -> (Sha256Hex, Vec<u8>) {
+    policy_envelope_with_comms(pki, version, None)
+}
+fn policy_envelope_with_comms(
+    pki: &Pki,
+    version: u64,
+    comms: Option<palisade_policy::model::CommsSettings>,
+) -> (Sha256Hex, Vec<u8>) {
     use palisade_policy::bundle::{
         Body, Header, PolicyBundle, SourceRevisions, Target, TargetScope,
     };
     use palisade_policy::test_util::{PolicyBuilder, RuleBuilder, RuleSetBuilder, hash};
-    let doc = PolicyBuilder::new()
+    let mut doc = PolicyBuilder::new()
         .rule_set(RuleSetBuilder::allowlist(1).rule(RuleBuilder::allow(1, hash('a'))))
         .build();
+    doc.policy.settings.comms = comms;
     let header = Header::new(
         Target {
             tenant: uuid(TENANT),
@@ -1482,4 +1491,105 @@ fn needs_renewal_triggers_at_two_thirds_and_live_uploader_starts_offline() {
         events: Vec::new(),
     };
     assert!(matches!(live.upload(&empty_batch), Err(PipeErr::Offline)));
+}
+
+#[tokio::test(start_paused = true)]
+async fn interface_changes_trigger_one_immediate_check_and_coalesce_a_burst_for_thirty_seconds() {
+    use std::time::Duration;
+    let (tx, changes) = tokio::sync::watch::channel(());
+    let nudge = Arc::new(tokio::sync::Notify::new());
+    let watcher = tokio::spawn(super::interface_nudges(changes, nudge.clone(), || {}));
+    tx.send_replace(());
+    nudge.notified().await;
+    for _ in 0..100 {
+        tx.send_replace(());
+    }
+    assert!(
+        tokio::time::timeout(Duration::from_secs(29), nudge.notified())
+            .await
+            .is_err()
+    );
+    tokio::time::timeout(Duration::from_secs(2), nudge.notified())
+        .await
+        .unwrap();
+    drop(tx);
+    watcher.await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_non_push_agent_activates_a_publication_on_its_next_ten_second_poll() {
+    use std::time::{Duration, Instant};
+    let env = start("ABCDEFGHJKMN").await;
+    let dir = data_dir("no-push-poll");
+    let config = CommsConfig {
+        data_dir: dir.clone(),
+        enrol: Some(enrol_config(&env, "ABCDEFGHJKMN", env.server.pki.pin())),
+        proxy: None,
+        no_proxy: Vec::new(),
+    };
+    let (identity, store) = load_or_enrol(
+        &config,
+        Box::new(MemoryProtector::new().unwrap()),
+        device_facts("poll-agent").unwrap(),
+        now(),
+    )
+    .await
+    .unwrap();
+    let trust: SharedTrust = Arc::new(arc_swap::ArcSwap::from_pointee(
+        TrustSet::new(1, now(), &[SignatureAlgorithm::EcdsaP384Sha384]).unwrap(),
+    ));
+    let cache = cache(&dir, trust.clone());
+    let ctx = context(
+        &identity,
+        store,
+        &config,
+        Some(trust),
+        Some(cache.clone()),
+        now(),
+    )
+    .unwrap();
+    let settings = palisade_policy::model::CommsSettings {
+        checkin_interval_s: 10,
+        jitter_pct: 0,
+        push_enabled: false,
+        ..Default::default()
+    };
+    let publish = |version| {
+        let (hash, envelope) =
+            policy_envelope_with_comms(&env.server.pki, version, Some(settings.clone()));
+        let mut state = env.server.state.lock().unwrap();
+        state.trust_version = 2;
+        state.policy = Some((version, hash, envelope));
+    };
+    let wait_version = |version| {
+        let cache = cache.clone();
+        async move {
+            while cache.current().policy_version() != version {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+    };
+    publish(10);
+    let (stop, exit) = tokio::sync::oneshot::channel();
+    let service = tokio::spawn(run(
+        ctx,
+        now,
+        async {
+            let _ = exit.await;
+        },
+        None,
+    ));
+    tokio::time::timeout(Duration::from_secs(6), wait_version(10))
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    publish(11);
+    let publication = Instant::now();
+    tokio::time::timeout(Duration::from_secs(10), wait_version(11))
+        .await
+        .unwrap();
+    assert!(publication.elapsed() < Duration::from_secs(10));
+    stop.send(()).unwrap();
+    service.await.unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
 }

@@ -60,6 +60,8 @@ criterion = { version = "0.8.2", default-features = false, features = ["cargo_be
 # sync features are left out.
 hdrhistogram = { version = "7.6.0", default-features = false }
 hmac = { version = "0.13.0", default-features = false }
+http-body = { version = "1.1.0", default-features = false }
+http-body-util = { version = "0.1.5", default-features = false }
 hyper-util = { version = "0.1.21", default-features = false, features = ["http1", "http2", "server-auto", "service", "tokio"] }
 if-addrs = { version = "0.15.0", default-features = false }
 # Snapshot tests (dev-dependency only). Without default features, so no

@@ -124,6 +124,16 @@ impl LiveEventUploader {
 }
 
 impl Uploader for LiveEventUploader {
+    fn normal_interval(&self) -> Duration {
+        self.inner
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .map_or(Duration::from_secs(30), |(uploader, _)| {
+                uploader.client.event_interval()
+            })
+    }
+
     fn upload(&self, batch: &Batch) -> Result<Ack, PipelineUploadError> {
         let target = self
             .inner

@@ -35,7 +35,10 @@ palisade-fileid = { workspace = true }
 # canonical process fields (#59) and the policy bundle decisions (#304).
 palisade-proto = { workspace = true, features = ["grpc"] }
 tonic = { workspace = true, features = ["channel"] }
+http-body = { workspace = true }
+http-body-util = { workspace = true }
 hyper-util = { workspace = true, features = ["client-legacy"] }
+tokio-stream = { workspace = true }
 tower = { workspace = true, features = ["util"] }
 # Interface addresses for the environment backend, as in the server.
 if-addrs = { workspace = true }
@@ -83,6 +86,8 @@ windows-sys = { workspace = true, features = [
     "Win32_NetworkManagement_Ndis",
     "Win32_NetworkManagement_NetManagement",
     "Win32_Networking_WinSock",
+    "Win32_Networking_WinHttp",
+    "Win32_System_Memory",
     "Win32_Security",
     # Reading and repairing the security of the agent's folders, settings
     # key and services, by name (#220).

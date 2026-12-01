@@ -217,14 +217,28 @@ impl EnrolService {
             .layer(axum::extract::DefaultBodyLimit::max(
                 comms::compression::MAX_UPLOAD,
             ));
+        let bulk_rpc = comms::grpc::agent_service_server::AgentServiceServer::new(push::Service(
+            Arc::clone(self),
+        ))
+        .max_decoding_message_size(comms::compression::MAX_UPLOAD + 16)
+        .max_encoding_message_size(comms::ingest::MAX_ACK_BODY + 16);
         Router::new()
             .route_service(
-                "/palisade.agent.v1.AgentService/StreamPush",
+                "/palisade.agent.v1.AgentService/UploadEvents",
+                bulk_rpc.clone(),
+            )
+            .route_service("/palisade.agent.v1.AgentService/UploadInventory", bulk_rpc)
+            .route_service(
+                "/palisade.agent.v1.AgentService/{method}",
                 comms::grpc::agent_service_server::AgentServiceServer::new(push::Service(
                     Arc::clone(self),
                 ))
-                .max_decoding_message_size(256)
-                .max_encoding_message_size(256),
+                .max_decoding_message_size(comms::MAX_CHECKIN_BODY)
+                .max_encoding_message_size(
+                    palisade_policy::bundle::BundleLimits::DEFAULT.max_bytes
+                        + palisade_proto::policy_bundle::envelope::MAX_OVERHEAD
+                        + 16,
+                ),
             )
             .route(comms::PATH_CHECKIN, post(check_in))
             .route(comms::PATH_RENEW, post(renew))

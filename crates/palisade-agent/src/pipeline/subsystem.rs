@@ -316,8 +316,9 @@ impl<C: Clock> Worker<C> {
     fn run(mut self) {
         let mut last_tick = self.clock.monotonic().0;
         let mut last_upload = 0u64;
+        let mut last_priority = 0u64;
         let tick = u64::try_from(TICK.as_micros()).unwrap_or(u64::MAX);
-        let upload = u64::try_from(UPLOAD_INTERVAL.as_micros()).unwrap_or(u64::MAX);
+        let priority_interval = u64::try_from(UPLOAD_INTERVAL.as_micros()).unwrap_or(u64::MAX);
         loop {
             let stopping = self.stop.load(Ordering::Acquire);
             let wait = if stopping { Duration::ZERO } else { TICK };
@@ -336,9 +337,15 @@ impl<C: Clock> Worker<C> {
                 last_tick = mono;
                 self.tick(mono);
             }
-            if mono.saturating_sub(last_upload) >= upload {
-                last_upload = mono;
-                self.upload(mono);
+            let full_interval =
+                u64::try_from(self.uploader.normal_interval().as_micros()).unwrap_or(u64::MAX);
+            let normal_due = mono.saturating_sub(last_upload) >= full_interval;
+            if normal_due || mono.saturating_sub(last_priority) >= priority_interval {
+                last_priority = mono;
+                if normal_due {
+                    last_upload = mono;
+                }
+                self.upload(mono, !normal_due);
             }
         }
         let mono = self.clock.monotonic().0;
@@ -351,7 +358,7 @@ impl<C: Clock> Worker<C> {
             self.pipeline.record_queue_loss(class, n);
         }
         self.pipeline.flush(now_ts(&self.clock), mono);
-        self.upload(mono);
+        self.upload(mono, false);
         self.publish(None);
     }
 
@@ -399,10 +406,13 @@ impl<C: Clock> Worker<C> {
         self.publish(None);
     }
 
-    fn upload(&mut self, mono: u64) {
-        let pumped = self
-            .delivery
-            .pump(self.pipeline.spool_mut(), self.uploader.as_ref(), mono);
+    fn upload(&mut self, mono: u64, priority_only: bool) {
+        let pumped = self.delivery.pump_classes(
+            self.pipeline.spool_mut(),
+            self.uploader.as_ref(),
+            mono,
+            priority_only,
+        );
         self.publish(Some(pumped.offline));
     }
 

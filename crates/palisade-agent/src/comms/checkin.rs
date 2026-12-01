@@ -122,6 +122,8 @@ pub struct CheckInContext {
     pub(super) os_build: Option<Text<64>>,
     /// Whether the last authenticated server time exceeded the five-minute skew threshold.
     pub(super) clock_skew: bool,
+    /// Reconnect persistent streams after a device certificate changes.
+    pub(super) certificate_generation: u64,
     /// The agent's start, for `uptime_s`.
     pub started: std::time::Instant,
     /// The mode controller (#69): its report goes in each check-in, and
@@ -131,6 +133,8 @@ pub struct CheckInContext {
     pub repo: Option<RepoSync<Box<dyn FileAccess>>>,
     /// Full per-device file inventory uploader (#480), if enabled.
     pub inventory: Option<InventorySync>,
+    /// The service keeps scheduled inventory batches off its heartbeat loop.
+    pub(super) inventory_worker: Option<tokio::task::JoinSet<InventorySync>>,
     /// Last background identity upload round; explicit requests bypass this timer.
     pub(super) last_identity_sync: Option<tokio::time::Instant>,
     /// Last inventory upload round.
@@ -203,6 +207,13 @@ impl CheckInContext {
 
     pub(super) fn configure_uploads(&self) -> (Option<CommsSettings>, bool) {
         let settings = self.settings();
+        #[cfg(windows)]
+        self.client
+            .set_pac(settings.as_ref().and_then(|s| s.pac_url.clone()));
+        self.client.configure_timers(
+            settings.as_ref().map_or(900, |s| s.grpc_retry_interval_s),
+            settings.as_ref().map_or(30, |s| s.event_upload_interval_s),
+        );
         self.client
             .configure_routes(settings.as_ref().map_or(&[], |s| s.endpoints.as_slice()));
         let paused = settings.as_ref().is_some_and(|s| {
@@ -301,6 +312,16 @@ impl CheckInContext {
 
     /// Runs one check-in round at trusted time `now`.
     pub async fn round(&mut self, now: Timestamp) -> Round {
+        if let Some(done) = self
+            .inventory_worker
+            .as_mut()
+            .and_then(tokio::task::JoinSet::try_join_next)
+        {
+            match done {
+                Ok(inventory) => self.inventory = Some(inventory),
+                Err(error) => tracing::error!(%error, "inventory worker stopped"),
+            }
+        }
         let (settings, paused) = self.configure_uploads();
         let minimal = settings.as_ref().is_some_and(|s| {
             s.heartbeat_only || (s.on_metered == MeteredPolicy::HeartbeatOnly && paused)
@@ -414,10 +435,12 @@ impl CheckInContext {
             if identity_due {
                 self.last_identity_sync = Some(tokio::time::Instant::now());
             }
-            if due(
-                self.last_inventory_sync,
-                settings.as_ref().map(|s| s.inventory_upload_interval_s),
-            ) {
+            if self.inventory.is_some()
+                && due(
+                    self.last_inventory_sync,
+                    settings.as_ref().map(|s| s.inventory_upload_interval_s),
+                )
+            {
                 self.sync_inventory(now).await;
                 self.last_inventory_sync = Some(tokio::time::Instant::now());
             }
@@ -537,6 +560,7 @@ impl CheckInContext {
         let new_leaf_der = chain.first().cloned();
         shared_cert.update(chain, Arc::new(new_key));
         self.current_leaf_der = new_leaf_der;
+        self.certificate_generation = self.certificate_generation.saturating_add(1);
         if let Some(trust_set) = reply.trust_set
             && let Ok(set) = self.anchor.accept(trust_set.as_bytes(), now)
         {
@@ -586,22 +610,31 @@ impl CheckInContext {
     }
 
     async fn sync_inventory(&mut self, now: Timestamp) {
-        let Some(inventory) = self.inventory.as_mut() else {
+        let Some(mut inventory) = self.inventory.take() else {
             return;
         };
         let transport = ClientInventoryTransport(self.client.clone());
-        match inventory.sync(&transport, now, (self.metered)()).await {
-            Ok(r) if r.batches_sent > 0 => tracing::info!(
-                event = "inventory.synced",
-                batches = r.batches_sent,
-                entries = r.entries_sent,
-                complete = r.complete,
-                "device file inventory uploaded"
-            ),
-            Ok(_) => {}
-            Err(e) => {
-                tracing::warn!(error = %e, "device inventory upload failed; retrying next round")
+        let metered = (self.metered)();
+        let job = async move {
+            match inventory.sync(&transport, now, metered).await {
+                Ok(r) if r.batches_sent > 0 => tracing::info!(
+                    event = "inventory.synced",
+                    batches = r.batches_sent,
+                    entries = r.entries_sent,
+                    complete = r.complete,
+                    "device file inventory uploaded"
+                ),
+                Ok(_) => {}
+                Err(e) => {
+                    tracing::warn!(error = %e, "device inventory upload failed; retrying next round")
+                }
             }
+            inventory
+        };
+        if let Some(worker) = &mut self.inventory_worker {
+            worker.spawn(job);
+        } else {
+            self.inventory = Some(job.await);
         }
     }
 

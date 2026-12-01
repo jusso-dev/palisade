@@ -581,6 +581,8 @@ name = "palisade-agent"
 version = "0.1.0"
 dependencies = [
  "arc-swap",
+ "http-body",
+ "http-body-util",
  "hyper-util",
  "if-addrs",
  "palisade-core",
@@ -593,6 +595,7 @@ dependencies = [
  "sha2",
  "tokio",
  "tokio-rustls",
+ "tokio-stream",
  "toml",
  "tonic",
  "tower",

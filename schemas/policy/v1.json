@@ -376,6 +376,22 @@
           "maxItems": 5,
           "type": "array"
         },
+        "event_upload_interval_s": {
+          "default": 30,
+          "description": "Seconds between normal event batches. Priority events are offered at least every five seconds.",
+          "format": "uint32",
+          "maximum": 86400,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "grpc_retry_interval_s": {
+          "default": 900,
+          "description": "Seconds between probes of the method that triggered HTTPS fallback.",
+          "format": "uint32",
+          "maximum": 86400,
+          "minimum": 300,
+          "type": "integer"
+        },
         "heartbeat_only": {
           "default": false,
           "description": "Pause bulk uploads while continuing heartbeats and policy retrieval.",

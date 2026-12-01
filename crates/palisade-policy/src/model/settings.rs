@@ -243,8 +243,15 @@ pub struct CommsSettings {
     #[schemars(length(max = 5))]
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub endpoints: Vec<CommsEndpoint>,
+    /// Optional HTTPS PAC script resolved by the Windows machine proxy service for each destination.
+    #[schemars(length(max = 2048))]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pac_url: Option<String>,
     /// Maintain a certificate-authenticated nudge stream when supported by the server.
     pub push_enabled: bool,
+    /// Seconds between probes of the method that triggered HTTPS fallback.
+    #[schemars(range(min = 300, max = 86400))]
+    pub grpc_retry_interval_s: u32,
     /// Seconds between check-ins.
     #[schemars(range(min = 10, max = 86400))]
     pub checkin_interval_s: u32,
@@ -257,6 +264,9 @@ pub struct CommsSettings {
     pub max_upload_kbps: u32,
     /// What to do when the platform reports a metered connection.
     pub on_metered: MeteredPolicy,
+    /// Seconds between normal event batches. Priority events are offered at least every five seconds.
+    #[schemars(range(min = 1, max = 86400))]
+    pub event_upload_interval_s: u32,
     /// Seconds between scheduled inventory reconciliations.
     #[schemars(range(min = 1, max = 86400))]
     pub inventory_upload_interval_s: u32,
@@ -270,11 +280,14 @@ impl Default for CommsSettings {
         Self {
             endpoints: Vec::new(),
             push_enabled: true,
+            pac_url: None,
+            grpc_retry_interval_s: 900,
             checkin_interval_s: 60,
             jitter_pct: 20,
             heartbeat_only: false,
             max_upload_kbps: 0,
             on_metered: MeteredPolicy::Normal,
+            event_upload_interval_s: 30,
             inventory_upload_interval_s: 300,
             identity_upload_interval_s: 300,
         }

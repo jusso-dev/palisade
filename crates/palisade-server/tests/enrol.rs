@@ -386,7 +386,7 @@ async fn grpc_policy_nudge_reaches_the_enrolled_device_and_it_fetches_the_signed
     let config = Arc::new(config);
     let agent = env.agent;
     let endpoint =
-        tonic::transport::Endpoint::from_shared(format!("http://localhost:{agent}")).unwrap();
+        tonic::transport::Endpoint::from_shared(format!("https://localhost:{agent}")).unwrap();
     let conn = endpoint
         .connect_with_connector(tower::service_fn(move |_| {
             let config = config.clone();
@@ -416,33 +416,56 @@ async fn grpc_policy_nudge_reaches_the_enrolled_device_and_it_fetches_the_signed
         .unwrap()
         .unwrap();
     assert_eq!(Kind::try_from(message.kind).unwrap(), Kind::PolicyAvailable);
-    let r = send(mtls.clone(), agent, &post("/v1/checkin", &check_in_body()))
-        .await
-        .unwrap();
-    let latest: CheckInResponse = serde_json::from_str(&r.body).unwrap();
+    let report =
+        serde_json::from_slice::<palisade_proto::comms::grpc::CheckInReport>(&check_in_body())
+            .unwrap();
+    let mut probe = tonic::Request::new(report.clone());
+    probe.metadata_mut().insert(
+        "palisade-probe",
+        tonic::metadata::MetadataValue::from_static("1"),
+    );
+    assert_eq!(
+        rpc.check_in(probe).await.unwrap_err().code(),
+        tonic::Code::InvalidArgument
+    );
+    let reply = rpc.check_in(report).await.unwrap();
+    assert_eq!(reply.metadata().get("palisade-upload").unwrap(), "zstd");
+    assert_eq!(reply.metadata().get("palisade-push").unwrap(), "grpc");
+    let latest: CheckInResponse =
+        serde_json::from_value(serde_json::to_value(reply.into_inner()).unwrap()).unwrap();
     assert_eq!(latest.policy_version, Some(12));
     assert_eq!(
         latest.bundle_hash,
         Some(palisade_proto::policy_bundle::content_hash(&bundle))
     );
-    let mut stream = connect(mtls, ([127, 0, 0, 1], agent).into(), "localhost")
+    let file = rpc
+        .get_policy(palisade_proto::comms::grpc::PolicyRequest {})
         .await
-        .unwrap();
-    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-    stream
-        .write_all(&get_request(palisade_proto::comms::PATH_POLICY))
-        .await
-        .unwrap();
-    let mut response = Vec::new();
-    let _ = stream.read_to_end(&mut response).await;
-    let body = response.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
-    let file = response.get(body..).unwrap();
+        .unwrap()
+        .into_inner()
+        .envelope;
     assert_eq!(
-        palisade_proto::policy_bundle::envelope::Envelope::decode(file, &Default::default())
+        palisade_proto::policy_bundle::envelope::Envelope::decode(&file, &Default::default())
             .unwrap()
             .payload(),
         &bundle
     );
+    let bad = rpc
+        .get_policy_delta(palisade_proto::comms::grpc::DeltaRequest {
+            base_sha256: vec![1],
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(bad.code(), tonic::Code::InvalidArgument);
+    let from_unknown = rpc
+        .get_policy_delta(palisade_proto::comms::grpc::DeltaRequest {
+            base_sha256: vec![1; 32],
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .envelope;
+    assert_eq!(file, from_unknown);
     assert!(published.elapsed() < Duration::from_secs(10));
     drop(nudges);
     drop(rpc);

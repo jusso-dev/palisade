@@ -186,3 +186,106 @@ fn defaults_match_the_issue() {
     };
     assert_eq!(b.last_seq(), None);
 }
+
+#[test]
+fn seventy_two_simulated_hours_of_network_flaps_keep_the_spool_bounded_and_deliver_every_sequence()
+{
+    use std::sync::{
+        Mutex,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    const MINUTES: usize = 72 * 60;
+    struct Receiver {
+        online: AtomicBool,
+        lose_reply: AtomicBool,
+        received: Mutex<Vec<bool>>,
+    }
+    impl Uploader for Receiver {
+        fn upload(&self, batch: &Batch) -> Result<Ack, UploadError> {
+            if !self.online.load(Ordering::Relaxed) {
+                return Err(UploadError::Offline);
+            }
+            let mut received = self.received.lock().unwrap();
+            for item in &batch.events {
+                received[usize::try_from(item.seq).unwrap()] = true;
+            }
+            if self.lose_reply.swap(false, Ordering::Relaxed) {
+                return Err(UploadError::Transport(
+                    "connection closed before acknowledgement".into(),
+                ));
+            }
+            Ok(Ack::UpTo(batch.last_seq().unwrap()))
+        }
+    }
+    let net = Receiver {
+        online: AtomicBool::new(true),
+        lose_reply: AtomicBool::new(false),
+        received: Mutex::new(vec![false; MINUTES]),
+    };
+    let mut spool = spool_with(&[]);
+    let mut pump = Delivery::new(DeliverySettings::default());
+    let mut random = 0x3efa_25cd_u32;
+    let mut changes = 0;
+    let mut lost_replies = 0;
+    for minute in 0..MINUTES {
+        random ^= random << 13;
+        random ^= random >> 17;
+        random ^= random << 5;
+        if random.is_multiple_of(7) {
+            net.online.fetch_xor(true, Ordering::Relaxed);
+            changes += 1;
+        }
+        if random.is_multiple_of(31) && net.online.load(Ordering::Relaxed) {
+            net.lose_reply.store(true, Ordering::Relaxed);
+            lost_replies += 1;
+        }
+        let seq = u64::try_from(minute).unwrap();
+        let time = seq * 60 * SEC;
+        spool
+            .append(StoredRecord {
+                seq,
+                class: if minute.is_multiple_of(11) {
+                    Class::Blocked
+                } else {
+                    Class::Allowed
+                },
+                time: i64::try_from(time).unwrap(),
+                chain: [0; 32],
+                payload: seq.to_string().into_bytes(),
+            })
+            .unwrap();
+        pump.pump(&mut spool, &net, time);
+        let stats = spool.stats();
+        // Independently bound the retained indexes and their backing segment data.
+        assert!(
+            stats.total_pending() < 100 && stats.bytes < 32 * 1024,
+            "{stats:?}"
+        );
+    }
+    assert!(changes > 400 && lost_replies > 40);
+    net.online.store(true, Ordering::Relaxed);
+    net.lose_reply.store(false, Ordering::Relaxed);
+    pump.pump(&mut spool, &net, u64::try_from(MINUTES).unwrap() * 60 * SEC);
+    assert_eq!(pending(&mut spool), 0);
+    assert!(
+        net.received
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|received| *received)
+    );
+}
+
+#[test]
+fn priority_delivery_leaves_normal_events_for_their_separate_timer() {
+    let mut spool = spool_with(&[(Class::Allowed, 1), (Class::Blocked, 1)]);
+    let target = RecordingUploader::default();
+    let mut delivery = Delivery::new(DeliverySettings::default());
+    assert_eq!(target.normal_interval(), Duration::from_secs(30));
+    delivery.pump_classes(&mut spool, &target, 5 * SEC, true);
+    assert_eq!(target.batches().len(), 1);
+    assert_eq!(target.batches()[0].class, Class::Blocked);
+    delivery.pump_classes(&mut spool, &target, 30 * SEC, false);
+    assert_eq!(target.batches()[1].class, Class::Allowed);
+}

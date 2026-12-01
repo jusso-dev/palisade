@@ -13,6 +13,8 @@ Appears at: `/policy/settings/comms`.
 |---|---|---|---|---|---|---|
 | `checkin_interval_s` | integer | no | `60` | 10 to 86400; format `uint32` | 1.0.0 | Seconds between check-ins. |
 | `endpoints` | array of [`CommsEndpoint`](comms-endpoint.md) | no |  | at most 5 items | 1.0.0 | At most five direct or CONNECT routes. An empty list uses the enrolled endpoint. |
+| `event_upload_interval_s` | integer | no | `30` | 1 to 86400; format `uint32` | 1.0.0 | Seconds between normal event batches. Priority events are offered at least every five seconds. |
+| `grpc_retry_interval_s` | integer | no | `900` | 300 to 86400; format `uint32` | 1.0.0 | Seconds between probes of the method that triggered HTTPS fallback. |
 | `heartbeat_only` | boolean | no | `false` |  | 1.0.0 | Pause bulk uploads while continuing heartbeats and policy retrieval. |
 | `identity_upload_interval_s` | integer | no | `300` | 1 to 86400; format `uint32` | 1.0.0 | Seconds between background identity negotiation rounds. |
 | `inventory_upload_interval_s` | integer | no | `300` | 1 to 86400; format `uint32` | 1.0.0 | Seconds between scheduled inventory reconciliations. |

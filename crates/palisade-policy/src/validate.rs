@@ -1218,6 +1218,39 @@ impl Validator {
             }
         };
         if let Some(c) = &s.comms {
+            range(
+                self,
+                "comms/grpc_retry_interval_s",
+                c.grpc_retry_interval_s.into(),
+                300,
+                86400,
+            );
+            if let Some(pac) = &c.pac_url {
+                let valid = pac
+                    .strip_prefix("https://")
+                    .and_then(|url| url.split_once('/'))
+                    .is_some_and(|(authority, path)| {
+                        !path.is_empty()
+                            && !authority.is_empty()
+                            && crate::model::CommsEndpoint {
+                                url: format!("https://{authority}"),
+                                priority: 0,
+                                mode: Default::default(),
+                            }
+                            .valid()
+                    });
+                if !valid
+                    || pac.len() > 2048
+                    || pac.contains(['#', '@'])
+                    || pac.chars().any(|c| c.is_control() || c.is_whitespace())
+                {
+                    self.push(
+                        ErrorCode::SettingOutOfRange,
+                        &format!("{base}/comms/pac_url"),
+                        "PAC requires an HTTPS URL with a host and script path".to_owned(),
+                    );
+                }
+            }
             range(self, "comms/endpoints", c.endpoints.len() as u64, 0, 5);
             for (i, endpoint) in c.endpoints.iter().enumerate() {
                 let duplicate = c.endpoints.iter().take(i).any(|e| e.url == endpoint.url);
@@ -1236,6 +1269,13 @@ impl Validator {
                 "comms/checkin_interval_s",
                 c.checkin_interval_s.into(),
                 10,
+                86400,
+            );
+            range(
+                self,
+                "comms/event_upload_interval_s",
+                c.event_upload_interval_s.into(),
+                1,
                 86400,
             );
             range(self, "comms/jitter_pct", c.jitter_pct.into(), 0, 100);

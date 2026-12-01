@@ -1,21 +1,109 @@
 //! Certificate-scoped nudge stream. Payloads are fetched on authenticated routes.
 use std::sync::Arc;
 
+use axum::{
+    body::Bytes,
+    extract::{Extension, State},
+};
 use palisade_proto::comms::grpc::{
-    Nudge, Subscribe, agent_service_server::AgentService, nudge::Kind,
+    CheckInReply, CheckInReport, DeltaRequest, Nudge, PolicyRequest, SignedPolicy, Subscribe,
+    agent_service_server::AgentService, nudge::Kind,
+};
+use palisade_proto::comms::{
+    self,
+    grpc::{EventReceipt, InventoryReceipt, UploadBatch, upload_batch},
 };
 use tokio::sync::{broadcast, mpsc};
 use tokio_stream::wrappers::ReceiverStream;
-use tonic::{Request, Response, Status};
+use tonic::{Request, Response, Status, metadata::MetadataValue};
 
 use super::EnrolService;
 use crate::http::ClientCert;
 
+#[derive(Clone)]
 pub(super) struct Service(pub Arc<EnrolService>);
 
 #[tonic::async_trait]
 impl AgentService for Service {
     type StreamPushStream = ReceiverStream<Result<Nudge, Status>>;
+
+    async fn check_in(
+        &self,
+        request: Request<CheckInReport>,
+    ) -> Result<Response<CheckInReply>, Status> {
+        use axum::http::HeaderMap;
+        self.authenticate_probe(&request)?;
+        let cert = request
+            .extensions()
+            .get::<ClientCert>()
+            .cloned()
+            .map(Extension);
+        let mut headers = HeaderMap::new();
+        if request
+            .metadata()
+            .get("palisade-defer-uploads")
+            .is_some_and(|h| h == "1")
+        {
+            headers.insert(
+                "palisade-defer-uploads",
+                axum::http::HeaderValue::from_static("1"),
+            );
+        }
+        let body = serde_json::to_vec(&request.into_inner())
+            .map_err(|_| Status::invalid_argument("invalid check-in report"))?;
+        let reply = super::check_in(State(Arc::clone(&self.0)), cert, headers, body.into()).await;
+        let mut response = Self::receipt(reply, palisade_proto::comms::MAX_CHECKIN_BODY).await?;
+        response
+            .metadata_mut()
+            .insert("palisade-push", MetadataValue::from_static("grpc"));
+        response
+            .metadata_mut()
+            .insert("palisade-upload", MetadataValue::from_static("zstd"));
+        Ok(response)
+    }
+
+    async fn get_policy(
+        &self,
+        request: Request<PolicyRequest>,
+    ) -> Result<Response<SignedPolicy>, Status> {
+        self.authenticate_probe(&request)?;
+        self.published(request.extensions().get::<ClientCert>(), None)
+    }
+
+    async fn get_policy_delta(
+        &self,
+        request: Request<DeltaRequest>,
+    ) -> Result<Response<SignedPolicy>, Status> {
+        self.authenticate_probe(&request)?;
+        let bytes = request
+            .get_ref()
+            .base_sha256
+            .as_slice()
+            .try_into()
+            .map_err(|_| Status::invalid_argument("bundle hash must be SHA-256"))?;
+        self.published(
+            request.extensions().get::<ClientCert>(),
+            Some(palisade_proto::events::Sha256Hex::from_bytes(bytes)),
+        )
+    }
+
+    async fn upload_events(
+        &self,
+        request: Request<UploadBatch>,
+    ) -> Result<Response<EventReceipt>, Status> {
+        let (cert, body) = self.batch(request, comms::ingest::MAX_EVENTS_BODY)?;
+        let reply = super::ingest_events(State(Arc::clone(&self.0)), cert, body).await;
+        Self::receipt(reply, comms::ingest::MAX_ACK_BODY).await
+    }
+
+    async fn upload_inventory(
+        &self,
+        request: Request<UploadBatch>,
+    ) -> Result<Response<InventoryReceipt>, Status> {
+        let (cert, body) = self.batch(request, comms::inventory::MAX_INVENTORY_BODY)?;
+        let reply = super::inventory::ingest(State(Arc::clone(&self.0)), cert, body).await;
+        Self::receipt(reply, comms::inventory::MAX_INVENTORY_REPLY).await
+    }
 
     async fn stream_push(
         &self,
@@ -74,5 +162,95 @@ impl AgentService for Service {
             }
         });
         Ok(Response::new(ReceiverStream::new(rx)))
+    }
+}
+
+impl Service {
+    async fn receipt<T: serde::de::DeserializeOwned>(
+        reply: axum::response::Response,
+        limit: usize,
+    ) -> Result<Response<T>, Status> {
+        let (parts, body) = reply.into_parts();
+        let body = axum::body::to_bytes(body, limit)
+            .await
+            .map_err(|_| Status::resource_exhausted("reply too large"))?;
+        if !parts.status.is_success() {
+            let code = match parts.status.as_u16() {
+                400 => tonic::Code::InvalidArgument,
+                401 => tonic::Code::Unauthenticated,
+                403 => tonic::Code::PermissionDenied,
+                413 | 429 => tonic::Code::ResourceExhausted,
+                503 => tonic::Code::Unavailable,
+                _ => tonic::Code::Internal,
+            };
+            let mut refusal = Status::with_details(code, "device request refused", body);
+            if let Some(value) = parts
+                .headers
+                .get("retry-after")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.parse::<u32>().ok())
+            {
+                refusal.metadata_mut().insert("retry-after", value.into());
+            }
+            return Err(refusal);
+        }
+        let message =
+            serde_json::from_slice(&body).map_err(|_| Status::internal("invalid device reply"))?;
+        Ok(Response::new(message))
+    }
+
+    fn batch(
+        &self,
+        request: Request<UploadBatch>,
+        limit: usize,
+    ) -> Result<(Option<Extension<ClientCert>>, Bytes), Status> {
+        self.authenticate_probe(&request)?;
+        let cert = request.extensions().get::<ClientCert>().cloned();
+        self.0
+            .device(cert.as_ref())
+            .map_err(|_| Status::unauthenticated("device certificate required"))?;
+        let clear = match request.into_inner().body {
+            Some(upload_batch::Body::CanonicalJson(bytes)) if bytes.len() <= limit => bytes,
+            Some(upload_batch::Body::ZstdJson(bytes)) => comms::compression::decode(&bytes, limit)
+                .map_err(|_| Status::invalid_argument("invalid bounded zstd upload"))?,
+            Some(_) => return Err(Status::resource_exhausted("upload too large")),
+            None => return Err(Status::invalid_argument("upload body required")),
+        };
+        Ok((cert.map(Extension), clear.into()))
+    }
+
+    // A structurally valid application status proves that this specific RPC
+    // survives the proxy, without consuming queued work or touching check-in time.
+    fn authenticate_probe<T>(&self, request: &Request<T>) -> Result<(), Status> {
+        if request
+            .metadata()
+            .get("palisade-probe")
+            .is_some_and(|v| v == "1")
+        {
+            self.0
+                .device(request.extensions().get::<ClientCert>())
+                .map_err(|_| Status::unauthenticated("device certificate required"))?;
+            return Err(Status::invalid_argument("probe received"));
+        }
+        Ok(())
+    }
+
+    fn published(
+        &self,
+        cert: Option<&ClientCert>,
+        base: Option<palisade_proto::events::Sha256Hex>,
+    ) -> Result<Response<SignedPolicy>, Status> {
+        let device = self
+            .0
+            .device(cert)
+            .map_err(|_| Status::permission_denied("device certificate refused"))?;
+        let envelope = self
+            .0
+            .store
+            .policy_bytes(device.tenant, device.group, base)
+            .ok_or_else(|| Status::not_found("no policy published for this group"))?;
+        Ok(Response::new(SignedPolicy {
+            envelope: envelope.to_vec(),
+        }))
     }
 }

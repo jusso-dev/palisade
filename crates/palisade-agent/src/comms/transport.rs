@@ -1,13 +1,7 @@
-//! One HTTPS request per connection, directly or through an explicit HTTP
-//! proxy (#62).
-//!
-//! The agent opens a TCP connection (to the server, or to the proxy and
-//! then a `CONNECT` tunnel), runs TLS with [`super::tls`], sends one
-//! HTTP/1.1 request with `Connection: close`, and reads one response whose
-//! head is parsed by [`palisade_proto::comms::http`] and whose body is
-//! bounded by the caller. Every step has a deadline. Nothing here falls back
-//! to plaintext or to weaker TLS: a failure is reported, classified, and
-//! retried by the caller with backoff.
+//! The device opens one mutually authenticated connection to a selected server,
+//! directly or through HTTP CONNECT. Both HTTP/2 gRPC and HTTP/1.1 use the same
+//! pinned rustls verifier and bounded response limits. Bulk bodies share one
+//! device-wide byte budget and a network deadline independent of local pacing.
 
 #![forbid(unsafe_code)]
 
@@ -168,17 +162,21 @@ impl Proxy {
     pub fn parse(url: &str) -> Result<Self, String> {
         let rest = url
             .strip_prefix("http://")
-            .ok_or_else(|| format!("proxy `{url}` is not an http:// URL"))?;
+            .ok_or_else(|| "the proxy must use an http:// URL".to_owned())?;
         let rest = rest.strip_suffix('/').unwrap_or(rest);
         let (host, port) = rest
             .rsplit_once(':')
-            .ok_or_else(|| format!("proxy `{url}` needs a port"))?;
+            .ok_or_else(|| "the proxy URL needs a port".to_owned())?;
         let port: u16 = port
             .parse()
-            .map_err(|_| format!("proxy `{url}` has an invalid port"))?;
+            .map_err(|_| "the proxy URL has an invalid port".to_owned())?;
         let host = host.trim_start_matches('[').trim_end_matches(']');
-        if host.is_empty() || port == 0 || host.contains(['/', '@', '?', '#']) {
-            return Err(format!("proxy `{url}` must be http://host:port"));
+        if host.is_empty()
+            || port == 0
+            || ServerName::try_from(host.to_owned()).is_err()
+            || host.contains(['/', '@', '?', '#'])
+        {
+            return Err("the proxy URL must be http://host:port".to_owned());
         }
         Ok(Self {
             host: host.to_owned(),
@@ -339,8 +337,13 @@ pub struct Client {
     tls: Arc<ClientConfig>,
     proxy: Option<Proxy>,
     no_proxy: Vec<String>,
+    #[cfg(windows)]
+    system_proxy: Arc<super::system_proxy::Resolver>,
     uploads_zstd: Arc<AtomicBool>,
     push: Arc<AtomicBool>,
+    selection: Arc<super::rpc::Selection>,
+    grpc_retry_s: Arc<AtomicU32>,
+    event_interval_s: Arc<AtomicU32>,
     budget: Arc<UploadBudget>,
     routes: Arc<Mutex<Routes>>,
 }
@@ -364,8 +367,13 @@ impl Client {
             tls,
             proxy,
             no_proxy: Vec::new(),
+            #[cfg(windows)]
+            system_proxy: Arc::default(),
             uploads_zstd: Arc::new(AtomicBool::new(false)),
             push: Arc::default(),
+            selection: Arc::default(),
+            grpc_retry_s: Arc::new(AtomicU32::new(900)),
+            event_interval_s: Arc::new(AtomicU32::new(30)),
             budget: Arc::default(),
             routes: Arc::default(),
         }
@@ -439,6 +447,21 @@ impl Client {
         max_body: usize,
     ) -> Result<Response, TransportError> {
         use palisade_proto::comms::{self, compression};
+        let mut deadline = tokio::time::Instant::now() + REQUEST_TIMEOUT;
+        if let Some(result) = self
+            .selection
+            .request(self, method, path, body, max_body, &mut deadline)
+            .await
+        {
+            let reply = result?;
+            self.selection.record_transport(method, path, true);
+            if path == comms::PATH_CHECKIN && reply.status == 200 {
+                self.uploads_zstd
+                    .store(reply.accepts_zstd, Ordering::Release);
+                self.push.store(reply.push, Ordering::Release);
+            }
+            return Ok(reply);
+        }
         let upload = (method == "POST")
             .then(|| compression::limit(path))
             .flatten();
@@ -451,7 +474,6 @@ impl Client {
         } else {
             None
         };
-        let mut deadline = tokio::time::Instant::now() + REQUEST_TIMEOUT;
         let first = self
             .request_inner(
                 method,
@@ -474,7 +496,13 @@ impl Client {
                 .store(response.accepts_zstd, Ordering::Release);
             self.push.store(response.push, Ordering::Release);
         }
+        self.selection.record_transport(method, path, false);
         Ok(response)
+    }
+
+    #[cfg(feature = "test-util")]
+    pub(crate) fn observed_grpc(&self, path: &str) -> bool {
+        self.selection.observed_grpc(path)
     }
 
     async fn request_inner(
@@ -546,42 +574,73 @@ impl Client {
         .map_err(|_| TransportError::Timeout)?
     }
 
+    pub(super) async fn upload_chunk(&self, remaining: usize) -> Result<usize, TransportError> {
+        self.budget.chunk(remaining).await
+    }
+
+    #[cfg(windows)]
+    pub(super) fn set_pac(&self, pac: Option<String>) {
+        self.system_proxy.configure(pac);
+    }
+
+    #[cfg(windows)]
+    pub(super) fn network_changed(&self) {
+        self.system_proxy.network_changed();
+    }
+
+    pub(super) fn supports_zstd(&self) -> bool {
+        self.uploads_zstd.load(Ordering::Acquire)
+    }
+
+    pub(super) fn uploads_paused(&self) -> bool {
+        self.budget.paused.load(Ordering::Acquire)
+    }
+
+    pub(super) fn configure_timers(&self, grpc_retry_s: u32, event_interval_s: u32) {
+        self.grpc_retry_s.store(grpc_retry_s, Ordering::Release);
+        self.event_interval_s
+            .store(event_interval_s, Ordering::Release);
+    }
+
+    pub(super) fn event_interval(&self) -> Duration {
+        Duration::from_secs(self.event_interval_s.load(Ordering::Acquire).into())
+    }
+
     pub(super) fn supports_push(&self) -> bool {
-        self.push.load(Ordering::Acquire)
+        self.push.load(Ordering::Acquire) && self.selection.primary()
     }
 
     pub(super) async fn grpc_channel(&self) -> Result<tonic::transport::Channel, TransportError> {
         let mut h2 = (*self.tls).clone();
         h2.alpn_protocols = vec![b"h2".to_vec()];
-        let h2 = Arc::new(h2);
-        let client = self.clone();
-        // The custom connector establishes and verifies TLS. Tonic is given a
-        // pre-authenticated I/O stream; it never opens a cleartext socket.
-        let endpoint = tonic::transport::Endpoint::from_shared(format!(
-            "http://{}",
-            self.endpoint.authority()
-        ))
-        .map_err(|e| TransportError::Connect(e.to_string()))?
-        .connect_timeout(REQUEST_TIMEOUT)
-        .http2_keep_alive_interval(Duration::from_secs(30))
-        .keep_alive_timeout(Duration::from_secs(10))
-        .keep_alive_while_idle(true);
-        endpoint
+        let (server, stream) = self.connect(Arc::new(h2)).await?;
+        if stream.get_ref().1.alpn_protocol() != Some(b"h2".as_slice()) {
+            return Err(TransportError::Protocol(
+                "server did not negotiate h2".into(),
+            ));
+        }
+        // Return the original trust error before tonic can erase it. Each channel
+        // owns its already-authenticated connection; the outer loop reconnects.
+        let mut stream = Some(hyper_util::rt::TokioIo::new(stream));
+        tonic::transport::Endpoint::from_shared(format!("https://{}", server.authority()))
+            .map_err(|e| TransportError::Connect(e.to_string()))?
+            .connect_timeout(REQUEST_TIMEOUT)
+            .http2_keep_alive_interval(Duration::from_secs(30))
+            .keep_alive_timeout(Duration::from_secs(10))
+            .keep_alive_while_idle(true)
             .connect_with_connector(tower::service_fn(move |_| {
-                let h2 = Arc::clone(&h2);
-                let client = client.clone();
-                async move {
-                    let (_, stream) = client.connect(h2).await?;
-                    if stream.get_ref().1.alpn_protocol() != Some(b"h2".as_slice()) {
-                        return Err(TransportError::Protocol(
-                            "server did not negotiate h2".to_owned(),
-                        ));
-                    }
-                    Ok(hyper_util::rt::TokioIo::new(stream))
-                }
+                std::future::ready(
+                    stream
+                        .take()
+                        .ok_or_else(|| std::io::Error::other("connection closed")),
+                )
             }))
             .await
             .map_err(|e| TransportError::Connect(e.to_string()))
+    }
+
+    pub(super) fn grpc_retry(&self) -> Duration {
+        Duration::from_secs(u64::from(self.grpc_retry_s.load(Ordering::Acquire)))
     }
 
     async fn connect(
@@ -645,6 +704,22 @@ impl Client {
         proxy: Option<&Proxy>,
         config: Arc<ClientConfig>,
     ) -> Result<tokio_rustls::client::TlsStream<TcpStream>, TransportError> {
+        #[cfg(windows)]
+        let system;
+        #[cfg(windows)]
+        let proxy = if proxy.is_none()
+            && !bypasses(&self.no_proxy, &server.host)
+            && !server.host.eq_ignore_ascii_case("localhost")
+            && !server
+                .host
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|ip| ip.is_loopback())
+        {
+            system = self.system_proxy.resolve(server).await?;
+            system.as_ref()
+        } else {
+            proxy
+        };
         let tcp = match proxy {
             None => connect_tcp(&server.host, server.port)
                 .await

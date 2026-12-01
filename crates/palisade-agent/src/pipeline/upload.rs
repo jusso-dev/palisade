@@ -85,6 +85,11 @@ impl std::error::Error for UploadError {}
 
 /// The transport to the server (#62).
 pub trait Uploader: Send + Sync {
+    /// Time between normal batches. Priority records use the faster priority timer.
+    fn normal_interval(&self) -> Duration {
+        Duration::from_secs(30)
+    }
+
     /// Sends one batch. Must be idempotent: the same events may be sent
     /// again after a failure or a partial acknowledgement.
     ///
@@ -186,6 +191,16 @@ impl Delivery {
     /// or the server is unavailable. `now` is monotonic time in
     /// microseconds.
     pub fn pump(&mut self, spool: &mut dyn Spool, uploader: &dyn Uploader, now: u64) -> Pumped {
+        self.pump_classes(spool, uploader, now, false)
+    }
+
+    pub(super) fn pump_classes(
+        &mut self,
+        spool: &mut dyn Spool,
+        uploader: &dyn Uploader,
+        now: u64,
+        priority_only: bool,
+    ) -> Pumped {
         let mut out = Pumped::default();
         if now < self.hold_until {
             out.throttled = Some(Duration::from_micros(self.hold_until - now));
@@ -193,6 +208,9 @@ impl Delivery {
         }
         self.refill(now);
         for class in Class::UPLOAD_ORDER {
+            if priority_only && !class.is_priority() {
+                continue;
+            }
             loop {
                 let limited = !class.is_priority() && self.settings.replay_per_sec > 0;
                 let mut max = self.settings.batch_events.max(1);
