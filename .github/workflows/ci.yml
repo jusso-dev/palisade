@@ -537,6 +537,7 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo xtask check-workflows
       - run: bash .github/scripts/main-snapshot.test.sh
+      - run: python3 -I -B .github/scripts/test_offline_capture.py
       # ADR format, numbering, supersession links and index (docs/adr/PROCESS.md).
       - run: cargo xtask adr lint
 
@@ -594,6 +595,7 @@ jobs:
         include:
           - os: windows-latest
             arch: x64
+            scan_image_file: .github/scripts/server-core-2022.image
           - os: windows-11-arm
             arch: arm64
     runs-on: ${{ matrix.os }}
@@ -640,7 +642,11 @@ jobs:
       # need a real VM are skipped with a reason. No artefact action is
       # allowed, so the reports go to the job log and summary rather than
       # an upload.
-      - run: cargo xtask vm hosted --current target/dist/current --next target/dist/next --out target/vm-results/hosted --offline-scan-script .github/scripts/offline-scan-roundtrip.py --corpus-command "cargo xtask gen-fileid-fixtures --require-osquery"
+      - env:
+          PALISADE_TEST_SCAN_IMAGE_FILE: ${{ matrix.scan_image_file }}
+          PALISADE_TEST_SCAN_CONTEXT: default
+          PALISADE_TEST_SCAN_EVIDENCE_DIR: target/vm-results/hosted/offline-scans
+        run: cargo xtask vm hosted --current target/dist/current --next target/dist/next --out target/vm-results/hosted --offline-scan-script .github/scripts/offline-scan-roundtrip.py --corpus-command "cargo xtask gen-fileid-fixtures --require-osquery"
       - name: Record per-file OS reference fixtures
         if: ${{ !cancelled() && hashFiles('target/vm-results/hosted/corpus/os-reference.jsonl') != '' }}
         shell: pwsh

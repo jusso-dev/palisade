@@ -80,9 +80,22 @@ python .github/scripts/offline-scan-roundtrip.py --pal <path-to-pal> --admin-url
 The scanner reads three local files with a fresh signing key. The script pins its public
 key when importing the archive as a baseline, checks the hash-only recommendations and
 manual-review guardrails, and evaluates the proposed rules against the inventoried files.
-The native package jobs use a network-connected host. To qualify a disconnected Windows
-guest, run the scanner there, transfer the archive to the importing host and compare
-the key pin with the fingerprint recorded on the guest.
+Both native package jobs run this check on their connected Windows hosts. The x64
+job also runs the upgraded scanner in a fresh, process-isolated Server Core 2022
+container on the same disposable engine. The engine starts it with networking
+disabled. The guest checks for active non-loopback interfaces before scanning.
+After exit the host checks the reported network mode and copies out the archive.
+It compares the archive digest with the scanner console and passes the console's
+public key fingerprint to the importing server. Verified archives are saved by
+digest in `target/vm-results/hosted/offline-scans`. The JSON output records the
+image digest and both SHA-256 fingerprints.
+
+To run the container scenario on a disposable Windows engine with a compatible
+image already present, add `--docker-context <context> --server-core-image-file
+<file> --evidence-dir <directory>` to the command above. The image file contains
+one Windows Server Core image reference ending in `@sha256:<digest>`.
+The capture uses the Docker control connection for console output and file
+transfer. A disconnected, fully booted Windows VM still needs a separate run.
 
 On macOS with `sandbox-exec`, the script can also verify a scan with socket access
 denied to the scanner process. Point `--pal` at an executable wrapper like this,
