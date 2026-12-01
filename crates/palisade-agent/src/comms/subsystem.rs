@@ -47,6 +47,7 @@ pub struct CommsSubsystem {
     /// Unenrolled cache attached once enrolment (or identity load) gives
     /// the device its tenant, group and trust set (#61, #451).
     enrolling_cache: Option<Arc<PolicyCache>>,
+    encrypt_cache: bool,
     mode: Option<Arc<ModeController>>,
     files: Option<Arc<dyn FileAccess>>,
     inventory: Option<Arc<dyn InventorySource>>,
@@ -89,6 +90,7 @@ impl CommsSubsystem {
             trust: None,
             cache: None,
             enrolling_cache: None,
+            encrypt_cache: false,
             mode: None,
             files: None,
             inventory: None,
@@ -150,6 +152,13 @@ impl CommsSubsystem {
     #[must_use]
     pub fn with_enrolling_cache(mut self, cache: Arc<PolicyCache>) -> Self {
         self.enrolling_cache = Some(cache);
+        self
+    }
+
+    /// Requires machine-protected encryption of policy files at level 2.
+    #[must_use]
+    pub fn with_cache_encryption(mut self, required: bool) -> Self {
+        self.encrypt_cache = required;
         self
     }
 
@@ -250,6 +259,8 @@ impl CommsSubsystem {
             && let Some(cache) = self.enrolling_cache.clone()
         {
             let record_protector = (self.protector)().map_err(StartError::Identity)?;
+            let cache_protector = (self.protector)().map_err(StartError::Identity)?;
+            let encrypt_cache = self.encrypt_cache;
             let data_dir = self.config.data_dir.clone();
             let target = palisade_proto::policy_bundle::Target {
                 tenant: identity.tenant,
@@ -260,19 +271,15 @@ impl CommsSubsystem {
             let now = self.now();
             tokio::task::spawn_blocking(move || -> std::io::Result<()> {
                 let key = crate::tamper::keys::record_key(&data_dir, record_protector.as_ref())?;
-                let store = crate::policy_cache::PolicyStore::open(data_dir.join("policy"))?;
-                let record_dir = data_dir.join("record");
-                let records = Box::new(crate::policy_cache::ProtectedRecordStore::new(
-                    vec![
-                        Box::new(crate::policy_cache::FileSlot::new(
-                            record_dir.join("record.1"),
-                        )?),
-                        Box::new(crate::policy_cache::FileSlot::new(
-                            record_dir.join("record.2"),
-                        )?),
-                    ],
+                let store = crate::policy_cache::PolicyStore::for_enrolment(
+                    &data_dir.join("policy"),
+                    encrypt_cache,
+                    cache_protector,
+                )?;
+                let records = Box::new(crate::policy_cache::ProtectedRecordStore::for_enrolment(
+                    &data_dir.join("record"),
                     record_protector,
-                ));
+                )?);
                 let setup = crate::policy_cache::CacheSetup {
                     target,
                     store,

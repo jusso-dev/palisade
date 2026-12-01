@@ -143,9 +143,26 @@ impl LogFiles {
     }
 }
 
+/// Install-time protection for cached policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TamperConfig {
+    /// Level 2 requires encryption. Levels 0 and 1 permit a signed plaintext cache.
+    pub config_read_level: u8,
+}
+
+impl Default for TamperConfig {
+    fn default() -> Self {
+        Self {
+            config_read_level: 1,
+        }
+    }
+}
+
 /// The effective agent configuration.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct AgentConfig {
+    /// Cached policy read protection.
+    pub tamper: TamperConfig,
     /// See [`FailMode`].
     pub fail_mode: FailMode,
     /// See [`SafeModeBehaviour`].
@@ -164,6 +181,8 @@ pub struct AgentConfig {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ConfigLayer {
+    /// `[tamper]`.
+    pub tamper: Option<TamperLayer>,
     /// `fail_mode`.
     pub fail_mode: Option<FailMode>,
     /// `safe_mode_behaviour`.
@@ -172,6 +191,14 @@ pub struct ConfigLayer {
     pub runtime: Option<RuntimeLayer>,
     /// `[log]`.
     pub log: Option<LogLayer>,
+}
+
+/// The `[tamper]` table.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TamperLayer {
+    /// Protection level for cached policy.
+    pub config_read_level: Option<u8>,
 }
 
 /// The `[runtime]` table of a [`ConfigLayer`].
@@ -207,6 +234,10 @@ impl ConfigLayer {
     /// Overlays the fields this layer sets onto `config`, calling `set` with
     /// the dotted key of each one.
     pub fn apply(&self, config: &mut AgentConfig, mut set: impl FnMut(&'static str)) {
+        if let Some(level) = self.tamper.as_ref().and_then(|t| t.config_read_level) {
+            config.tamper.config_read_level = level;
+            set("tamper.config_read_level");
+        }
         if let Some(v) = self.fail_mode {
             config.fail_mode = v;
             set("fail_mode");
@@ -254,6 +285,12 @@ impl AgentConfig {
 
     /// Checks value ranges.
     pub fn validate(&self) -> Result<(), ConfigError> {
+        if self.tamper.config_read_level > 2 {
+            return Err(ConfigError::new(ConfigErrorKind::Invalid {
+                field: "tamper.config_read_level",
+                message: "must be 0, 1 or 2".to_owned(),
+            }));
+        }
         if let Some(n) = self.runtime.worker_threads {
             check_range("runtime.worker_threads", n, MAX_WORKER_THREADS)?;
         }
@@ -575,6 +612,10 @@ mod tests {
             (
                 "[runtime]\nmax_blocking_threads = 257",
                 "runtime.max_blocking_threads",
+            ),
+            (
+                "[tamper]\nconfig_read_level = 3",
+                "tamper.config_read_level",
             ),
             ("[log]\nfiles = 0", "log.files"),
             ("[log]\nfiles = 101", "log.files"),

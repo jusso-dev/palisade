@@ -102,6 +102,7 @@ struct PolicySettingsToml {
     allow_local_overrides: bool,
     #[serde(default)]
     advanced: BTreeMap<String, AdvancedValue>,
+    tamper: Option<crate::config::TamperLayer>,
     fail_mode: Option<crate::config::FailMode>,
     safe_mode_behaviour: Option<crate::config::SafeModeBehaviour>,
     runtime: Option<crate::config::RuntimeLayer>,
@@ -120,6 +121,7 @@ impl PolicySettings {
         })?;
         Ok(Self {
             layer: ConfigLayer {
+                tamper: parsed.tamper,
                 fail_mode: parsed.fail_mode,
                 safe_mode_behaviour: parsed.safe_mode_behaviour,
                 runtime: parsed.runtime,
@@ -326,6 +328,7 @@ fn file_sources(base: &LoadedConfig) -> Vec<&'static str> {
             keys.push(key);
         }
     };
+    check(c.tamper != d.tamper, "tamper.config_read_level");
     check(c.fail_mode != d.fail_mode, "fail_mode");
     check(
         c.safe_mode_behaviour != d.safe_mode_behaviour,
@@ -359,6 +362,10 @@ impl Effective {
             .worker_threads
             .map_or_else(|| "\"auto\"".to_owned(), |n| n.to_string());
         let rows: Vec<(&'static str, String)> = vec![
+            (
+                "tamper.config_read_level",
+                c.tamper.config_read_level.to_string(),
+            ),
             ("fail_mode", format!("{:?}", c.fail_mode)),
             (
                 "safe_mode_behaviour",

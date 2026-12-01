@@ -582,6 +582,20 @@ pub fn open_local_policy_cache(
     data_dir: Option<&Path>,
     now: palisade_proto::events::Timestamp,
 ) -> Result<crate::policy_cache::PolicyCache, String> {
+    let config = crate::config::load(None).map_err(|e| e.to_string())?;
+    open_configured_policy_cache(data_dir, now, &config.config)
+}
+
+/// Opens the cache with the same install configuration as the service.
+///
+/// # Errors
+///
+/// Returns identity, trust or local policy storage errors.
+pub fn open_configured_policy_cache(
+    data_dir: Option<&Path>,
+    now: palisade_proto::events::Timestamp,
+    config: &crate::config::AgentConfig,
+) -> Result<crate::policy_cache::PolicyCache, String> {
     use std::sync::Arc;
 
     use arc_swap::ArcSwap;
@@ -590,8 +604,8 @@ pub fn open_local_policy_cache(
 
     use crate::comms::identity::IdentityStore;
     use crate::policy_cache::{
-        AgentFacts, BoundedSink, CacheSetup, FileSlot, PolicyCache, PolicyStore,
-        ProtectedRecordStore, Protector, SignedEnvelopes,
+        AgentFacts, BoundedSink, CacheSetup, PolicyCache, PolicyStore, ProtectedRecordStore,
+        Protector, SignedEnvelopes,
     };
 
     let events: Arc<dyn crate::policy_cache::PolicyEventSink> = Arc::new(BoundedSink::default());
@@ -621,22 +635,16 @@ pub fn open_local_policy_cache(
     let record_protector = make_protector()?;
     let key = crate::tamper::keys::record_key(dir, record_protector.as_ref())
         .map_err(|e| format!("cannot load policy record key: {e}"))?;
-    let store = PolicyStore::open(dir.join("policy"))
-        .map_err(|e| format!("cannot open policy store: {e}"))?;
-    let record_dir = dir.join("record");
-    let records = Box::new(ProtectedRecordStore::new(
-        vec![
-            Box::new(
-                FileSlot::new(record_dir.join("record.1"))
-                    .map_err(|e| format!("cannot open policy record slot 1: {e}"))?,
-            ),
-            Box::new(
-                FileSlot::new(record_dir.join("record.2"))
-                    .map_err(|e| format!("cannot open policy record slot 2: {e}"))?,
-            ),
-        ],
-        record_protector,
-    ));
+    let store = PolicyStore::for_enrolment(
+        &dir.join("policy"),
+        config.tamper.config_read_level == 2,
+        make_protector()?,
+    )
+    .map_err(|e| format!("cannot open policy store: {e}"))?;
+    let records = Box::new(
+        ProtectedRecordStore::for_enrolment(&dir.join("record"), record_protector)
+            .map_err(|e| format!("cannot open policy records: {e}"))?,
+    );
     let cache = PolicyCache::new(CacheSetup {
         target: Target {
             tenant: identity.tenant,

@@ -435,6 +435,11 @@ impl PolicyCache {
         report
     }
 
+    /// Signature mode applied by the enrolled cache.
+    pub fn signature_mode(&self) -> Option<palisade_proto::policy_bundle::SignatureMode> {
+        self.setup.get().map(|s| s.mode.mode())
+    }
+
     /// Where the cache's events go.
     pub fn events(&self) -> &Arc<dyn PolicyEventSink> {
         &self.events

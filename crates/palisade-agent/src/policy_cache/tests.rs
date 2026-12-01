@@ -346,6 +346,56 @@ fn emergency_facts(enforcement: Enforcement) -> AgentFacts {
 // ---------------------------------------------------------------------------
 
 #[test]
+fn enrolled_cache_migrates_both_generations_and_authenticates_the_detached_signature() {
+    let root = TempDir::new("enrolled-seal");
+    let dir = root.path().join("policy");
+    let protector = SharedProtector(Arc::new(MemoryProtector::new().unwrap()));
+    let make_cache = |encrypted| {
+        let records = Box::new(FileRecordStore::open(root.path().join("record")).unwrap());
+        let mut setup = setup(root.path(), records, EffectiveMode::ENFORCE);
+        setup.store =
+            PolicyStore::for_enrolment(&dir, encrypted, Box::new(protector.clone())).unwrap();
+        PolicyCache::new(setup)
+    };
+    let first = signed(1);
+    let second = signed(2);
+    let legacy = make_cache(false);
+    legacy.load_startup(ts(T0));
+    legacy.activate(&first, ts(T0)).unwrap();
+    legacy.activate(&second, ts(T0)).unwrap();
+    assert_eq!(std::fs::read(dir.join("active")).unwrap(), second);
+    drop(legacy);
+    let cache = make_cache(true);
+    assert!(
+        matches!(cache.load_startup(ts(T0)).load, Load::Active { bundle, .. } if bundle.version == 2)
+    );
+    for (name, envelope) in [("active", &second), ("previous", &first)] {
+        let raw = std::fs::read(dir.join(name)).unwrap();
+        let range = super::verify::payload_range(envelope).unwrap();
+        let tail = &envelope[range.end..];
+        assert!(raw.starts_with(b"PLCE"));
+        assert_eq!(&raw[13..13 + tail.len()], tail);
+        assert!(
+            !raw.windows(range.len())
+                .any(|w| w == &envelope[range.clone()])
+        );
+    }
+    // A valid unwrap cannot authenticate a changed publisher signature.
+    let mut raw = std::fs::read(dir.join("active")).unwrap();
+    let tail_len = usize::from(u16::from_be_bytes([raw[5], raw[6]]));
+    raw[13 + tail_len - 1] ^= 1;
+    std::fs::write(dir.join("active"), raw).unwrap();
+    drop(cache);
+    let restarted = make_cache(false);
+    assert!(
+        matches!(restarted.load_startup(ts(T0)).load, Load::Previous(bundle) if bundle.version == 1)
+    );
+    // A later level change must not reopen newly injected plaintext.
+    std::fs::write(dir.join("previous"), &first).unwrap();
+    assert_eq!(make_cache(false).load_startup(ts(T0)).load, Load::Emergency);
+}
+
+#[test]
 fn before_startup_the_emergency_policy_decides() {
     let dir = TempDir::new("before");
     let c = cache(dir.path());
@@ -1604,7 +1654,7 @@ fn a_sealed_cache_activates_restarts_and_falls_back_like_a_plain_one() {
     c.activate(&signed(2), ts(T0)).unwrap();
     // Nothing on disk is the plaintext envelope.
     let raw = fs::read(dir.path().join("policy/active")).unwrap();
-    assert!(palisade_proto::policy_bundle::at_rest::looks_sealed(&raw));
+    assert!(raw.starts_with(b"PLCE"));
     assert_ne!(raw, signed(2));
     assert_eq!(c.reverify(ts(T0)), Reverified::Intact);
 

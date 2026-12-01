@@ -389,6 +389,7 @@ fn with_events(
                     .with_mode(mode_controller)
                     .with_files(Arc::clone(&files) as Arc<dyn crate::comms::repo::FileAccess>)
                     .with_inventory(files)
+                    .with_cache_encryption(loaded.config.tamper.config_read_level == 2)
                     .with_enrolling_cache(cache)
                     .with_event_uploader(live_uploader)
                     .with_server_time(Arc::new(move |ts| {
