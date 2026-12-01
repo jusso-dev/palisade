@@ -158,6 +158,8 @@ impl RepoTransport for FakeServer {
 #[derive(Default)]
 struct Files {
     by_path: BTreeMap<String, Vec<u8>>,
+    notice_available: bool,
+    notice_calls: std::sync::atomic::AtomicUsize,
     /// What `locate` reports, if not the truth (a file that changed).
     stale_size: Option<u64>,
     fail_reads: bool,
@@ -214,6 +216,12 @@ impl Files {
 }
 
 impl FileAccess for Files {
+    fn notify_upload(&self) -> bool {
+        self.notice_calls
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.notice_available
+    }
+
     fn locate(&self, sha256: &Sha256Hex, hint: Option<&str>) -> Option<Located> {
         let pick = |p: &String, d: &Vec<u8>| Located {
             path: p.clone(),
@@ -626,6 +634,46 @@ fn every_refusal_reason_is_reported() {
         ),
         refused(RefusalReason::Unreadable)
     );
+}
+
+#[test]
+fn a_required_notice_is_shown_only_for_a_verified_permitted_upload() {
+    use std::sync::atomic::Ordering;
+    let body = b"MZ demo";
+    let sha = repo::content_sha256(body);
+    let path = r"C:\Tools\tool.exe";
+    let mut files = Files::with(path, body);
+    files.notice_available = true;
+    let policy = FileUploadPolicy {
+        require_user_notice: true,
+        ..Default::default()
+    };
+    let mut sync = RepoSync::new(Outbox::new(lib()), policy, files);
+    let server = FakeServer::default();
+    let now = Instant::now();
+
+    sync.policy.exclude_paths.push(path.to_owned());
+    assert_eq!(
+        block_on(sync.upload_file(&request(sha, Some(path), 100), &server, now)),
+        FileOutcome::Refused(RefusalReason::Excluded)
+    );
+    sync.policy.exclude_paths.clear();
+    let wrong = request(repo::content_sha256(b"other"), Some(path), 100);
+    assert_eq!(
+        block_on(sync.upload_file(&wrong, &server, now)),
+        FileOutcome::Refused(RefusalReason::HashMismatch)
+    );
+    assert_eq!(sync.files.notice_calls.load(Ordering::Relaxed), 0);
+    assert!(server.bytes.borrow().is_empty());
+
+    assert_eq!(
+        block_on(sync.upload_file(&request(sha, Some(path), 100), &server, now)),
+        FileOutcome::Uploaded {
+            sent: body.len() as u64
+        }
+    );
+    assert_eq!(sync.files.notice_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(server.bytes.borrow().as_slice(), body);
 }
 
 #[test]

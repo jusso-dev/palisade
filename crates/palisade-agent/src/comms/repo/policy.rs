@@ -11,8 +11,7 @@
 //! - the content is not executable and `allow_other` is off (the default),
 //!   or it is executable and `allow_executable` is off;
 //! - it is larger than the request's limit or the policy's;
-//! - the policy wants the user told first: the tray notice (E11) does not
-//!   exist yet, so such requests are refused rather than sent unannounced;
+//! - the policy requires a user notice and delivery to active sessions fails;
 //! - more than `max_files_per_hour` files went in the last hour.
 //!
 //! #65's resource exclusions are not merged yet; when they are, their
@@ -129,12 +128,9 @@ impl FileUploadPolicy {
         }
     }
 
-    /// The checks that need no file: the notice. `None` if nothing stops
-    /// the request yet.
+    /// The refusal to report if the required user notice cannot be delivered.
     #[must_use]
     pub fn pre_check(&self) -> Option<RefusalReason> {
-        // No tray notice exists yet (E11), so a request that needs one is
-        // refused, never sent without it.
         self.require_user_notice
             .then_some(RefusalReason::NoticeUnavailable)
     }

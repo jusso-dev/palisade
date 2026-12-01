@@ -485,8 +485,7 @@ pub enum RefusalReason {
     Excluded,
     /// Policy does not allow uploading this kind of file.
     NotAllowed,
-    /// Policy wants the user told first, and this agent cannot show a
-    /// notice yet (#64 `require_user_notice`, tray E11).
+    /// Policy requires a user notice and the agent could not deliver it.
     NoticeUnavailable,
     /// The agent's upload rate limit is reached.
     RateLimited,

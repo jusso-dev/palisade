@@ -415,6 +415,12 @@ async fn identities_negotiate_once_and_requested_files_are_verified() {
             .as_slice(),
         &[sha]
     );
+    // B must retry while A holds the upload claim, then see the stored identity.
+    let busy = send(b.clone(), env.agent, &post(repo::PATH_REPO_HAVE, &have))
+        .await
+        .unwrap();
+    assert_eq!(busy.status, 503);
+    assert!(busy.header("retry-after").is_some());
     let upload = |sha256| {
         serde_json::to_vec(&UploadIdentities {
             identities: BoundedVec::new(vec![IdentityUpload {
