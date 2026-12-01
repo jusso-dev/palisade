@@ -540,6 +540,76 @@ async fn call(app: &axum::Router, req: Request<Body>) -> (StatusCode, serde_json
 }
 
 #[tokio::test]
+async fn native_installer_log_upload_preserves_audit_hashes_and_reports_bad_companions() {
+    let bytes = include_bytes!(
+        "../../../palisade-proto/tests/fixtures/native-import/installer-client.evtx"
+    );
+    let app = dev().routes();
+    let req =
+        Request::post("/dev/v1/discovery/imports?source=evtx&file_name=installer-client.evtx")
+            .body(Body::from(bytes.as_slice()))
+            .unwrap();
+    let (status, result) = call(&app, req).await;
+    assert_eq!(status, StatusCode::CREATED, "{result}");
+    let summary = &result["import"];
+    assert_eq!(
+        summary["sha256"],
+        "b660241c91a31fc60ba22a8f8431c9f420c02eaf584a4025632166ebe0463fe6"
+    );
+    assert_eq!(summary["items"], 238);
+    assert_eq!(summary["rejected"], 2);
+    assert_eq!(summary["skipped"], 0);
+    assert_eq!(summary["truncated"], false);
+    let rejected = result["rejected"].as_array().unwrap();
+    assert_eq!(
+        rejected
+            .iter()
+            .map(|r| r["at"].as_u64().unwrap())
+            .collect::<Vec<_>>(),
+        [233, 242]
+    );
+    assert!(
+        rejected
+            .iter()
+            .all(|r| r["reason"].as_str().unwrap().contains("count or index"))
+    );
+
+    let id = summary["id"].as_str().unwrap();
+    let req = Request::get(format!("/dev/v1/discovery/imports/{id}"))
+        .body(Body::empty())
+        .unwrap();
+    let (status, stored) = call(&app, req).await;
+    assert_eq!(status, StatusCode::OK);
+    let items = stored["items"].as_array().unwrap();
+    assert_eq!(
+        items.iter().filter(|i| i["action"] == "allowed").count(),
+        234
+    );
+    let audited: Vec<_> = items.iter().filter(|i| i["action"] == "audited").collect();
+    assert_eq!(audited.len(), 4);
+    let audit = audited
+        .iter()
+        .find(|i| {
+            i["path"] == r"C:\Windows\Installer\{6F11CAC3-D33D-4360-B139-73F3276A2B9A}\loc.en.mst"
+        })
+        .unwrap();
+    assert_eq!(audit["source"], "evtx");
+    assert_eq!(audit["identity_partial"], true);
+    assert_eq!(audit["time"], "2023-11-06T00:54:55.214802Z");
+    assert_eq!(audit["device_name"], "WinDev2310Eval");
+    assert_eq!(
+        audit["authenticode_sha1"],
+        "c9fd8657fd8262ef19369b5fb6caa7cb7632fc87"
+    );
+    assert_eq!(
+        audit["authenticode_sha256"],
+        "3881bd701a2b9de71742065aadc110fbffd17f127785fda4e17570a77fc3fa84"
+    );
+    assert!(audit.get("sha256").is_none());
+    assert!(audit.get("signer").is_none());
+}
+
+#[tokio::test]
 async fn dev_routes_upload_list_and_recommend() {
     let app = dev().routes();
     let post = |q: &str, body: String| {

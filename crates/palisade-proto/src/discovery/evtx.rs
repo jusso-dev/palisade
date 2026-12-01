@@ -25,7 +25,7 @@ use crate::eventlog::{Source, spec_for};
 use crate::events::{
     Event, EventType, Host, HostId, Labels, Outcome as EventOutcome, SourceKind, TenantId, Uuid7,
 };
-use crate::mapping::{Envelope, MapError, MappingSet};
+use crate::mapping::{Envelope, MapError, MappingSet, Record};
 
 /// The field the record's computer name travels in.
 const COMPUTER: &str = "Palisade.Computer";
@@ -155,6 +155,33 @@ struct State<'a> {
 }
 
 impl State<'_> {
+    fn correlate(
+        &mut self,
+        correlator: &mut Correlator,
+        record: Record,
+        record_id: u64,
+        now: u64,
+    ) -> Vec<Group> {
+        let before = correlator.stats();
+        let groups = correlator.push(record, now);
+        let after = correlator.stats();
+        // A malformed companion is a rejected input even when its decision can be kept.
+        if after.invalid_signatures > before.invalid_signatures {
+            self.out.reject(
+                &self.limits,
+                record_id,
+                "invalid signature companion count or index",
+            );
+        } else if after.excess_signatures > before.excess_signatures {
+            self.out.reject(
+                &self.limits,
+                record_id,
+                "signature companion count exceeds the limit",
+            );
+        }
+        groups
+    }
+
     fn emit(&mut self, kind: SourceKind, g: &Group, device: Option<&str>) {
         if self.out.truncated {
             return;
@@ -246,8 +273,8 @@ pub fn import(data: &[u8], mappings: &MappingSet, limits: Limits) -> Result<Outc
             record.fields.insert(COMPUTER.to_owned(), c);
         }
         let groups = match source {
-            Source::CodeIntegrity => ci.push(record, now),
-            Source::RuleCollection => scripts.push(record, now),
+            Source::CodeIntegrity => s.correlate(&mut ci, record, r.record_id, now),
+            Source::RuleCollection => s.correlate(&mut scripts, record, r.record_id, now),
             Source::PowerShell | Source::Security => vec![Group {
                 record,
                 signatures: Vec::new(),
@@ -259,14 +286,20 @@ pub fn import(data: &[u8], mappings: &MappingSet, limits: Limits) -> Result<Outc
             s.emit(kind_of(source), &g, device.as_deref());
         }
     }
-    for (kind, groups) in [
-        (SourceKind::OsCodeIntegrity, ci.flush()),
-        (SourceKind::OsLegacyRuleCollection, scripts.flush()),
+    for (kind, mut correlator) in [
+        (SourceKind::OsCodeIntegrity, ci),
+        (SourceKind::OsLegacyRuleCollection, scripts),
     ] {
-        for g in groups {
+        for g in correlator.flush() {
             let device = g.record.fields.get(COMPUTER).cloned();
             s.emit(kind, &g, device.as_deref());
         }
+        let stats = correlator.stats();
+        s.out.skipped = s
+            .out
+            .skipped
+            .saturating_add(stats.orphan_signatures)
+            .saturating_add(stats.duplicate_signatures);
     }
     s.out.truncated |= records.truncated();
     Ok(s.out)
@@ -281,6 +314,28 @@ mod tests {
 
     fn import_all(data: &[u8]) -> Outcome {
         import(data, &MappingSet::builtin().unwrap(), Limits::DEFAULT).unwrap()
+    }
+
+    #[test]
+    fn replayed_and_oversized_companions_use_the_import_report() {
+        let [decision, signature] = fixture::audit_pair(1, 1_764_000_000, [0xab; 32], "file.exe");
+        let mut replay = signature.clone();
+        replay.record_id = 3;
+        let mut oversized = signature.clone();
+        oversized.record_id = 4;
+        let count = oversized
+            .data
+            .iter_mut()
+            .find(|(k, _)| k == "TotalSignatureCount")
+            .unwrap();
+        count.1 = Value::U32(65);
+
+        let out = import_all(&fixture::file(&[signature, replay, oversized, decision]));
+        assert_eq!(out.items.len(), 1);
+        assert_eq!(out.skipped, 1);
+        assert_eq!(out.rejected_total, 1);
+        assert_eq!(out.rejected[0].at, 4);
+        assert!(out.rejected[0].reason.contains("exceeds the limit"));
     }
 
     #[test]
