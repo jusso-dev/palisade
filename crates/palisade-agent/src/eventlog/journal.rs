@@ -252,8 +252,8 @@ impl Journal {
             .map_err(err)
     }
 
-    pub(crate) fn loss(&self, reason: &str) -> io::Result<()> {
-        count(&self.db, reason, 1)
+    pub(crate) fn loss(&self, reason: &str, occurrences: u64) -> io::Result<()> {
+        count(&self.db, reason, occurrences)
     }
 
     pub(crate) fn losses(&self) -> io::Result<Vec<(String, i64)>> {
