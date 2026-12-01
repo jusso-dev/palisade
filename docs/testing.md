@@ -747,8 +747,16 @@ nearest-rank p50 and p95 must increase by less than 10% over the pooled baseline
 includes each launch, the before/after percentiles, scan checkpoints, binary and workload
 digests, and the workflow commit and run IDs where available. The short-interval CPU figure
 divides the agent's user and kernel CPU time by elapsed time and logical processors. Its
-p99 working set uses OS samples at launch boundaries. The eight-hour office workload and
-two-hour server build with ETW loss counts still require separate reference-host runs.
+p99 working set uses OS samples at launch boundaries.
+
+On a Windows Server 2025 x64 runner (build 26100, four logical CPUs), 40 headless launches during
+an unfinished initial scan passed the 10% gate against 40 baseline launches. The p50
+increased from 165.872 to 170.335 ms (+2.69%) and p95 from 173.476 to 183.509 ms (+5.78%).
+The scan checkpoint recorded 603 files at both boundaries. Across 41 samples in 39.28 s,
+the agent averaged 1.55% normalized CPU and its p99 working set was 296.11 MiB.
+Interactive launch latency, eight-hour workstation CPU and memory, and two-hour server
+CPU and ETW loss still require reference-host runs.
+[Native job and raw measurements](https://github.com/jusso-dev/palisade/actions/runs/46757137882/job/143035675883).
 
 On Windows the governor samples every five seconds. It pauses background scans when any active
 interactive session recorded input in the past 30 seconds. The governor compares the
