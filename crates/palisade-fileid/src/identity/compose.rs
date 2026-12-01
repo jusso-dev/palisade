@@ -1333,7 +1333,7 @@ fn context_path_variables(
     opened_volume: Option<&VolumeInfo>,
 ) -> Field<Vec<String>> {
     let Some(path) = info.rule_path() else {
-        return Field::Unavailable("the path is not a full Windows path".to_owned());
+        return Field::Unavailable("no usable Windows path for rule matching".to_owned());
     };
     // The handle's volume describes its final path. The lexical name may reach
     // it through a junction on another volume, and an upload may supply a hint.
@@ -2445,7 +2445,13 @@ mod tests {
         };
         let mut info = path_info(r"C:\Alias\tool.exe", false, None);
         let labels = |p: &PathInfo| context_path_variables(p, &folders, Some(&volume));
-        assert_eq!(labels(&info), Field::Computed(vec![]));
+        // An opened Windows file needs a verified final name. Portable
+        // previews can use the lexical name, but it carries no media facts.
+        if cfg!(all(windows, feature = "os-trust")) {
+            assert!(matches!(labels(&info), Field::Unavailable(_)));
+        } else {
+            assert_eq!(labels(&info), Field::Computed(vec![]));
+        }
         info.final_path = Some(r"D:\tool.exe".to_owned());
         assert_eq!(
             labels(&info),
@@ -2456,6 +2462,8 @@ mod tests {
             Field::Computed(vec![])
         );
         info.claimed = true;
+        assert_eq!(labels(&info), Field::Computed(vec![]));
+        info.final_path = None;
         assert_eq!(labels(&info), Field::Computed(vec![]));
     }
 
