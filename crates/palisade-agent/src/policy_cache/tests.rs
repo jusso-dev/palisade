@@ -1391,8 +1391,10 @@ fn the_cache_and_the_subsystem_are_send_and_sync() {
 // Subsystem
 // ---------------------------------------------------------------------------
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn the_subsystem_loads_then_reports_health() {
+    use std::time::Duration;
+
     use palisade_core::{
         platform::{MonotonicTime, UtcTime},
         test_util::MockClock,
@@ -1402,6 +1404,20 @@ async fn the_subsystem_loads_then_reports_health() {
         subsystem::Subsystem,
         supervisor::{RestartPolicy, Supervisor},
     };
+
+    async fn wait_for_health(subsystem: &PolicyCacheSubsystem, expected: Health) {
+        let observed = tokio::time::timeout(Duration::from_secs(10), async {
+            while subsystem.health() != expected {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        assert!(
+            observed.is_ok(),
+            "expected {expected:?}, observed {:?}",
+            subsystem.health()
+        );
+    }
 
     #[derive(Debug)]
     struct SharedClock(std::sync::Mutex<MockClock>);
@@ -1455,19 +1471,15 @@ async fn the_subsystem_loads_then_reports_health() {
     // Eight days later, a time change makes it look again.
     clock.0.lock().unwrap().set_utc(UtcTime(T0 + 8 * DAY));
     events.publish(crate::control::HostEvent::TimeChange);
-    for _ in 0..10 {
-        tokio::task::yield_now().await;
-    }
-    assert_eq!(sub.health(), Health::Degraded("PolicyStale".into()));
+    wait_for_health(&sub, Health::Degraded("PolicyStale".into())).await;
 
     // Back in date: the hourly check sees it.
     sub.cache().mark_current(ts(T0 + 8 * DAY));
-    tokio::time::sleep(subsystem::STATUS_INTERVAL).await;
-    for _ in 0..10 {
-        tokio::task::yield_now().await;
-    }
-    assert_eq!(sub.health(), Health::Healthy);
-    handle.shutdown(std::time::Duration::from_secs(1)).await;
+    tokio::time::pause();
+    tokio::time::advance(subsystem::STATUS_INTERVAL).await;
+    tokio::time::resume();
+    wait_for_health(&sub, Health::Healthy).await;
+    handle.shutdown(Duration::from_secs(1)).await;
 }
 
 // ---------------------------------------------------------------------------
