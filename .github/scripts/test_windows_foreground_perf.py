@@ -78,8 +78,9 @@ class Foreground(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             path = Path(d) / "inventory.sqlite3"
             self.assertEqual(PERF.initial_scans(path), {})
-            with sqlite3.connect(path) as db:
+            with contextlib.closing(sqlite3.connect(path)) as db:
                 db.executescript("""
+                    PRAGMA journal_mode=WAL;
                     CREATE TABLE positions(volume BLOB PRIMARY KEY, checkpoint BLOB);
                     CREATE TABLE files(volume BLOB);
                     INSERT INTO positions VALUES (x'01','{"reconcile":false,"files_seen":7}'),
@@ -87,9 +88,9 @@ class Foreground(unittest.TestCase):
                         (x'04','{"reconcile":false,"files_seen":0}');
                     INSERT INTO files VALUES (x'01'),(x'02'),(x'03');
                 """)
-            self.assertEqual(PERF.initial_scans(path), {"01": 7})
-            with sqlite3.connect(path) as db:
+                self.assertEqual(PERF.initial_scans(path), {"01": 7})
                 db.execute("UPDATE positions SET checkpoint=NULL WHERE volume=x'01'")
+                db.commit()
             self.assertEqual(PERF.initial_scans(path), {})
 
 
