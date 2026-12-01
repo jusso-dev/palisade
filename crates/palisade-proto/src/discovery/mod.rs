@@ -278,8 +278,8 @@ pub struct Outcome {
     pub rejected: Vec<Rejected>,
     /// Every rejected row, listed or not.
     pub rejected_total: u64,
-    /// Rows or records read but not about a file (other event IDs, other
-    /// tables, `removed` results), counted and not kept.
+    /// Records that contribute no item, including unrelated events, orphan or duplicate
+    /// signature companions, other tables and `removed` results.
     pub skipped: u64,
     /// [`Limits::max_items`] stopped the read: later rows were not read.
     pub truncated: bool,

@@ -115,3 +115,49 @@ fn the_discovery_seeds_import() {
         1
     );
 }
+
+#[test]
+fn native_companions_keep_both_reported_tbs_hashes_without_creating_a_discovery_item() {
+    use palisade_proto::discovery::{Limits, evtx};
+    use palisade_proto::eventlog::evtx as reader;
+    use palisade_proto::mapping::MappingSet;
+
+    let bytes = include_bytes!("fixtures/native-import/ci-client.evtx");
+    let records = reader::open(bytes, reader::Limits::DEFAULT)
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert_eq!(records.len(), 39);
+    let record = &records
+        .iter()
+        .find(|r| r.record_id == 8)
+        .unwrap()
+        .decoded
+        .record;
+    assert_eq!(record.event_id, 3089);
+    assert_eq!(
+        record.activity_id.unwrap().to_string(),
+        "6872164d-1cc2-0000-c756-7268c21cd801"
+    );
+    assert_eq!(record.fields.get("TotalSignatureCount").unwrap(), "1");
+    assert_eq!(record.fields.get("Signature").unwrap(), "0");
+    assert_eq!(
+        record.fields.get("PublisherTBSHash").unwrap(),
+        "F2B86C44144AAB38C9C3080496B43716EF9FF973"
+    );
+    assert_eq!(
+        record.fields.get("IssuerTBSHash").unwrap(),
+        "4843A82ED3B1F2BFBEE9671960E1940C942F688D"
+    );
+
+    let result = evtx::import(bytes, &MappingSet::builtin().unwrap(), Limits::DEFAULT).unwrap();
+    assert!(result.items.is_empty());
+    assert_eq!(result.skipped, 23); // 16 unmatched companions and seven general events.
+    assert_eq!(result.rejected_total, 16);
+    assert!(
+        result
+            .rejected
+            .iter()
+            .all(|r| r.reason.contains("no SHA-256"))
+    );
+}
