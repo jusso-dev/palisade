@@ -260,6 +260,47 @@ impl PgReview {
     pub const fn new(db: Database) -> Self {
         Self { db }
     }
+
+    /// Read a legacy item and its hold history in the same snapshot. Every
+    /// review step writes its audit entries in the transaction that updates
+    /// the item. A hold entry proves a manual hold even with partial history.
+    /// An untouched intake has direct evidence of its original status. Later
+    /// revisions have no audit-to-revision link to prove a history complete.
+    async fn read_items(
+        &self,
+        tenant: TenantId,
+        id: Option<Uuid7>,
+        statuses: &[Status],
+        limit: Option<i64>,
+    ) -> Result<Vec<Item>, StoreError> {
+        let names: Vec<_> = statuses.iter().map(|s| s.as_str()).collect();
+        let mut tx = self.db.tenant_tx(&scope(tenant)).await?;
+        let rows: Vec<(serde_json::Value, i64, Option<bool>)> = sqlx::query_as(
+            "SELECT i.item, i.revision,
+                    CASE WHEN i.item->>'reviewer_hold' IS NULL THEN (
+                        SELECT bool_or(a.entry->'action'->>'type' = 'hold')
+                        FROM palisade.recommendation_audit a
+                        WHERE a.tenant_id = i.tenant_id AND a.item_id = i.id
+                          AND (a.entry->'action'->>'type' = 'hold'
+                               OR (i.revision = 1 AND a.created_at = i.created_at
+                                   AND a.actor = 'engine' AND a.entry->'action'->>'type' = 'proposed'
+                                   AND a.entry->>'to' = i.status::text))
+                    ) END
+             FROM palisade.recommendation_item i
+             WHERE ($1::uuid IS NULL OR i.id = $1)
+               AND (cardinality($2::text[]) = 0 OR i.status::text = ANY ($2))
+             ORDER BY i.created_at, i.id LIMIT $3",
+        )
+        .bind(id.map(uuid))
+        .bind(&names)
+        .bind(limit)
+        .fetch_all(tx.conn())
+        .await?;
+        tx.commit().await?;
+        rows.into_iter()
+            .map(|(v, revision, historical_hold)| item_of(v, revision, historical_hold))
+            .collect()
+    }
 }
 
 fn uuid(id: Uuid7) -> Uuid {
@@ -274,9 +315,14 @@ fn json<T: serde::Serialize>(v: &T) -> Result<serde_json::Value, StoreError> {
     serde_json::to_value(v).map_err(|e| StoreError::Database(e.to_string()))
 }
 
-fn item_of(v: serde_json::Value, revision: i64) -> Result<Item, StoreError> {
+fn item_of(
+    v: serde_json::Value,
+    revision: i64,
+    historical_hold: Option<bool>,
+) -> Result<Item, StoreError> {
     let mut i: Item =
         serde_json::from_value(v).map_err(|e| StoreError::Database(format!("an item: {e}")))?;
+    i.reviewer_hold = i.reviewer_hold.or(historical_hold);
     i.revision = u64::try_from(revision).unwrap_or(0);
     Ok(i)
 }
@@ -287,49 +333,20 @@ impl ReviewStore for PgReview {
         tenant: TenantId,
         statuses: &'a [Status],
     ) -> BoxFuture<'a, Result<Vec<Item>, StoreError>> {
-        Box::pin(async move {
-            let names: Vec<String> = statuses.iter().map(|s| s.as_str().to_owned()).collect();
-            let mut tx = self.db.tenant_tx(&scope(tenant)).await?;
-            let rows: Vec<(serde_json::Value, i64)> = sqlx::query_as(
-                "SELECT item, revision FROM palisade.recommendation_item
-                 WHERE cardinality($1::text[]) = 0 OR status::text = ANY ($1)
-                 ORDER BY created_at, id LIMIT $2",
-            )
-            .bind(&names)
-            .bind(i64::try_from(MAX_LIST).unwrap_or(i64::MAX))
-            .fetch_all(tx.conn())
-            .await?;
-            tx.commit().await?;
-            rows.into_iter().map(|(v, r)| item_of(v, r)).collect()
-        })
+        Box::pin(self.read_items(
+            tenant,
+            None,
+            statuses,
+            Some(i64::try_from(MAX_LIST).unwrap_or(i64::MAX)),
+        ))
     }
 
     fn all_items(&self, tenant: TenantId) -> BoxFuture<'_, Result<Vec<Item>, StoreError>> {
-        Box::pin(async move {
-            let mut tx = self.db.tenant_tx(&scope(tenant)).await?;
-            let rows: Vec<(serde_json::Value, i64)> = sqlx::query_as(
-                "SELECT item, revision FROM palisade.recommendation_item
-                 ORDER BY created_at, id",
-            )
-            .fetch_all(tx.conn())
-            .await?;
-            tx.commit().await?;
-            rows.into_iter().map(|(v, r)| item_of(v, r)).collect()
-        })
+        Box::pin(self.read_items(tenant, None, &[], None))
     }
 
     fn item(&self, tenant: TenantId, id: Uuid7) -> BoxFuture<'_, Result<Option<Item>, StoreError>> {
-        Box::pin(async move {
-            let mut tx = self.db.tenant_tx(&scope(tenant)).await?;
-            let row: Option<(serde_json::Value, i64)> = sqlx::query_as(
-                "SELECT item, revision FROM palisade.recommendation_item WHERE id = $1",
-            )
-            .bind(uuid(id))
-            .fetch_optional(tx.conn())
-            .await?;
-            tx.commit().await?;
-            row.map(|(v, r)| item_of(v, r)).transpose()
-        })
+        Box::pin(async move { Ok(self.read_items(tenant, Some(id), &[], None).await?.pop()) })
     }
 
     fn history(

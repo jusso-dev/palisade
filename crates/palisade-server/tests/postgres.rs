@@ -1867,6 +1867,99 @@ fn review_item(n: u128) -> palisade_server::recommend::review::Item {
 }
 
 #[tokio::test]
+async fn legacy_reviewer_hold_is_recovered_from_the_items_audit_history() {
+    use palisade_proto::events::{TenantId, Uuid7};
+    use palisade_server::recommend::guard::{GuardId, GuardrailResult, Severity};
+    use palisade_server::recommend::review::store::{PgReview, ReviewStore, Step};
+    use palisade_server::recommend::review::{Action, AuditEntry, Status, auto_approve, edit};
+
+    let Some(f) = Fixture::new("legacy_hold").await else {
+        return;
+    };
+    f.migrate().await;
+    let org = id(0xa);
+    seed(&f, id(1), org, id(0xa1), "tenant-a").await;
+    let tenant = TenantId(Uuid7::from_bytes(*org.as_bytes()).unwrap());
+    let store = PgReview::new(Database::connect_runtime(&f.settings).unwrap());
+
+    for (n, action, expected) in [
+        (0x100, Some(Action::Hold), Some(true)),
+        (0x101, Some(Action::Proposed), Some(false)),
+        (0x102, None, None),
+    ] {
+        let mut item = review_item(n);
+        item.status = Status::Held;
+        item.approvals.clear();
+        item.guardrails.push(GuardrailResult {
+            id: GuardId::LowEvidence,
+            severity: Severity::Hold,
+            message: "few devices".into(),
+        });
+        assert!(
+            !serde_json::to_value(&item)
+                .unwrap()
+                .as_object()
+                .unwrap()
+                .contains_key("reviewer_hold")
+        );
+        let entries = action
+            .into_iter()
+            .map(|action| {
+                let proposed = action == Action::Proposed;
+                AuditEntry {
+                    item: item.id,
+                    key: item.key.clone(),
+                    at: item.created_at,
+                    actor: if proposed { "engine" } else { "ann" }.into(),
+                    action,
+                    reason: None,
+                    from: if proposed { None } else { Some(Status::Held) },
+                    to: Status::Held,
+                    guardrails: vec!["G013:hold".into()],
+                    simulation: None,
+                }
+            })
+            .collect();
+        store
+            .commit(
+                tenant,
+                Step {
+                    items: vec![item.clone()],
+                    entries,
+                    ..Step::default()
+                },
+            )
+            .await
+            .unwrap();
+        let mut loaded = store.item(tenant, item.id).await.unwrap().unwrap();
+        assert_eq!(loaded.reviewer_hold, expected);
+        for list in [
+            store.all_items(tenant).await.unwrap(),
+            store.items(tenant, &[Status::Held]).await.unwrap(),
+        ] {
+            assert_eq!(list.iter().find(|i| i.id == item.id), Some(&loaded));
+        }
+
+        let audit = edit(&mut loaded, vec![], vec![], None, "ann", item.created_at).unwrap();
+        store
+            .commit(
+                tenant,
+                Step {
+                    items: vec![loaded],
+                    entries: vec![audit],
+                    ..Step::default()
+                },
+            )
+            .await
+            .unwrap();
+        let mut refreshed = store.item(tenant, item.id).await.unwrap().unwrap();
+        let held = expected.unwrap_or(true);
+        assert_eq!(refreshed.reviewer_hold, Some(held));
+        assert_eq!(auto_approve(&mut refreshed, item.created_at).is_err(), held);
+    }
+}
+
+#[tokio::test]
 async fn recommendation_review_is_tenant_scoped_and_append_only() {
     use palisade_proto::events::{TenantId, Timestamp, Uuid7};
     use palisade_server::recommend::review::store::{PgReview, ReviewStore, Step, StoreError};
@@ -1972,7 +2065,7 @@ async fn recommendation_review_is_tenant_scoped_and_append_only() {
         .await
         .unwrap();
     let mut restored = store.item(tenant(a), held.id).await.unwrap().unwrap();
-    assert!(restored.reviewer_hold);
+    assert_eq!(restored.reviewer_hold, Some(true));
     assert_eq!(restored.status, Status::Held);
     assert!(palisade_server::recommend::review::auto_approve(&mut restored, now).is_err());
     assert_eq!(store.history(tenant(a), held.id).await.unwrap(), [audit]);
