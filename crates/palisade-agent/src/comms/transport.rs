@@ -87,7 +87,7 @@ impl Endpoint {
         Ok(Self { host, port })
     }
 
-    fn authority(&self) -> String {
+    pub(super) fn authority(&self) -> String {
         authority(&self.host, self.port)
     }
 }
@@ -102,7 +102,7 @@ fn authority(host: &str, port: u16) -> String {
 
 /// Start the other address family while the first is still connecting, so a
 /// slow IPv6 or IPv4 address cannot consume the entire route deadline.
-async fn connect_tcp(host: &str, port: u16) -> std::io::Result<TcpStream> {
+pub(super) async fn connect_tcp(host: &str, port: u16) -> std::io::Result<TcpStream> {
     use hyper_util::client::legacy::connect::HttpConnector;
     use tower::ServiceExt;
 
@@ -282,7 +282,7 @@ impl UploadBudget {
 struct Route {
     config: CommsEndpoint,
     server: Endpoint,
-    proxy: Option<Proxy>,
+    relay: Option<Proxy>,
     latency: Option<Duration>,
     failed: Option<tokio::time::Instant>,
 }
@@ -410,19 +410,15 @@ impl Client {
         routes.list = configured
             .iter()
             .filter_map(|config| {
-                let (server, proxy) = if config.url.starts_with("http://") {
+                let (server, relay) = if config.url.starts_with("http://") {
                     (self.endpoint.clone(), Some(Proxy::parse(&config.url).ok()?))
                 } else {
-                    {
-                        let server = Endpoint::parse(&config.url).ok()?;
-                        let proxy = self.direct_proxy(&server).cloned();
-                        (server, proxy)
-                    }
+                    (Endpoint::parse(&config.url).ok()?, None)
                 };
                 Some(Route {
                     config: config.clone(),
                     server,
-                    proxy,
+                    relay,
                     latency: None,
                     failed: None,
                 })
@@ -681,12 +677,8 @@ impl Client {
         if routes.is_empty() {
             return Ok((
                 self.endpoint.clone(),
-                self.connect_route(
-                    &self.endpoint,
-                    self.direct_proxy(&self.endpoint),
-                    config.clone(),
-                )
-                .await?,
+                self.connect_route(&self.endpoint, None, config.clone())
+                    .await?,
             ));
         }
         let mut error = TransportError::Timeout;
@@ -695,7 +687,7 @@ impl Client {
             // Five routes fit within the minimum 10 s heartbeat interval.
             let attempt = tokio::time::timeout(
                 Duration::from_millis(1500),
-                self.connect_route(&route.server, route.proxy.as_ref(), config.clone()),
+                self.connect_route(&route.server, route.relay.as_ref(), config.clone()),
             )
             .await
             .unwrap_or(Err(TransportError::Timeout));
@@ -727,9 +719,10 @@ impl Client {
     async fn connect_route(
         &self,
         server: &Endpoint,
-        proxy: Option<&Proxy>,
+        relay: Option<&Proxy>,
         config: Arc<ClientConfig>,
     ) -> Result<tokio_rustls::client::TlsStream<TcpStream>, TransportError> {
+        let proxy = relay.or_else(|| self.direct_proxy(server));
         #[cfg(windows)]
         let system;
         #[cfg(windows)]
@@ -750,7 +743,7 @@ impl Client {
             None => connect_tcp(&server.host, server.port)
                 .await
                 .map_err(|e| TransportError::Connect(e.to_string()))?,
-            Some(proxy) => Self::tunnel(server, proxy).await?,
+            Some(proxy) => Self::tunnel(server, proxy, relay.is_none()).await?,
         };
         let name = ServerName::try_from(server.host.clone())
             .map_err(|e| TransportError::Connect(e.to_string()))?;
@@ -766,7 +759,11 @@ impl Client {
             })
     }
 
-    async fn tunnel(server: &Endpoint, proxy: &Proxy) -> Result<TcpStream, TransportError> {
+    async fn tunnel(
+        server: &Endpoint,
+        proxy: &Proxy,
+        _forward_proxy: bool,
+    ) -> Result<TcpStream, TransportError> {
         let mut tcp = connect_tcp(&proxy.host, proxy.port)
             .await
             .map_err(|e| TransportError::Connect(format!("proxy: {e}")))?;
@@ -793,6 +790,15 @@ impl Client {
             head.extend_from_slice(&byte);
             match proxy::parse_reply(&head) {
                 Ok(reply) if reply.is_open() => return Ok(tcp),
+                #[cfg(windows)]
+                Ok(reply)
+                    if reply.status == 407 && _forward_proxy && proxy.authorization.is_none() =>
+                {
+                    // A relay is never an SSPI peer. Start a fresh, dedicated
+                    // proxy connection: the initial 407 may be close-delimited.
+                    drop(tcp);
+                    return super::integrated_proxy::authenticate(server, proxy, &head).await;
+                }
                 Ok(reply) => {
                     return Err(TransportError::Connect(format!(
                         "the proxy refused the tunnel with status {}",
@@ -961,6 +967,39 @@ mod tests {
         ] {
             assert!(Proxy::parse(bad).is_err(), "{bad}");
         }
+    }
+
+    #[tokio::test]
+    async fn relay_auth_challenge_is_terminal() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = Endpoint::parse("https://origin.example:443").unwrap();
+        let tls = super::super::tls::client_config(Vec::new(), None).unwrap();
+        let client = Client::new(server, tls.clone(), None);
+        client.configure_routes(&[CommsEndpoint {
+            url: format!("http://{addr}"),
+            priority: 0,
+            mode: EndpointMode::Failover,
+        }]);
+        let peer = async {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            // Nothing listens for another connection. Accept only the expected
+            // anonymous request, then refuse the tunnel as a relay would.
+            drop(listener);
+            let request = proxy::connect_request("origin.example", 443, None).unwrap();
+            let mut received = vec![0; request.len()];
+            socket.read_exact(&mut received).await.unwrap();
+            assert!(received == request);
+            socket.write_all(b"HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: NTLM\r\n\r\n").await.unwrap();
+        };
+        let ((), result) = tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::join!(peer, client.connect(tls))
+        })
+        .await
+        .unwrap();
+        assert!(
+            matches!(result, Err(TransportError::Connect(e)) if e == "the proxy refused the tunnel with status 407")
+        );
     }
 
     #[test]

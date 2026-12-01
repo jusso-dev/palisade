@@ -27,6 +27,8 @@ pub mod checkin;
 pub mod enrol;
 pub mod events;
 pub mod identity;
+#[cfg(any(windows, test))]
+mod integrated_proxy;
 pub mod inventory;
 mod push;
 pub mod repo;
