@@ -8,14 +8,14 @@
 //! - `GET /dev/v1/analytics/prevalence`: file, publisher, product and
 //!   application prevalence tables over the tenant's evidence.
 //! - `GET /dev/v1/analytics/propagation`: unapproved/blocked files spreading
-//!   beyond thresholds (`?min_new_devices=N&min_new_percent=P&window_hours=H`).
+//!   in the published policy group, with tenant-first sightings on servers, beyond thresholds (`?min_new_devices=N&min_new_percent=P&window_hours=H`).
 //! - `POST /dev/v1/analytics/meter`: software metering over `[from, until)` in
 //!   JSON or formula-safe CSV (`?format=csv`), with optional tenant-salted user
-//!   pseudonymisation (`pseudonymise_users: true`).
+//!   pseudonymisation and a group filter (`pseudonymise_users: true`).
 //! - `POST /dev/v1/analytics/hits`: stores an agent rule [`HitReport`] for
 //!   hygiene aggregation.
 //! - `POST /dev/v1/analytics/hygiene`: flags unused, stale, over-broad,
-//!   redundant and risky-coverage rules against the published (or supplied)
+//!   redundant, expired temporary permits and risky-coverage rules against the published (or supplied)
 //!   policy without modifying it.
 
 #![forbid(unsafe_code)]
@@ -40,11 +40,11 @@ use sha2::{Digest as _, Sha256};
 
 use super::{
     DeviceHits, HygieneParams, MeterReport, MeterTarget, PropagationParams, hygiene, meter,
-    prevalence, propagation, usage,
+    propagation, usage,
 };
-use crate::apps::{ApplicationStore as _, Evidence, MemoryApplications, Sighting};
-use crate::enrol::{FileRepository as _, MemoryEvents, MemoryRepository, MemoryStore};
-use crate::lookback::routes::published;
+use crate::apps::{ApplicationStore as _, Evidence, MemoryApplications};
+use crate::enrol::{EnrolStore as _, MemoryEvents, MemoryRepository, MemoryStore};
+use crate::lookback::routes::{group_devices, published};
 use crate::problem::Problem;
 
 /// Maximum rule hit reports retained per tenant in [`MemoryHitStore`].
@@ -55,31 +55,47 @@ const DEFAULT_METER_WINDOW_SECS: i64 = 30 * 86_400;
 /// Bounded in-memory store for agent rule hit reports (#76).
 #[derive(Debug, Default)]
 pub struct MemoryHitStore {
-    inner: Mutex<BTreeMap<TenantId, VecDeque<DeviceHits>>>,
+    inner: Mutex<BTreeMap<TenantId, VecDeque<(Uuid7, DeviceHits)>>>,
 }
 
 impl MemoryHitStore {
-    fn lock(&self) -> MutexGuard<'_, BTreeMap<TenantId, VecDeque<DeviceHits>>> {
+    fn lock(&self) -> MutexGuard<'_, BTreeMap<TenantId, VecDeque<(Uuid7, DeviceHits)>>> {
         self.inner.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Appends one device hit report for `tenant`, evicting the oldest report
     /// if the tenant reaches [`MAX_TENANT_HIT_REPORTS`].
-    pub fn record(&self, tenant: TenantId, hits: DeviceHits) {
+    pub fn record(&self, tenant: TenantId, group: Uuid7, hits: DeviceHits) {
         let mut map = self.lock();
         let queue = map.entry(tenant).or_default();
+        if queue
+            .iter()
+            .any(|(g, h)| *g == group && h.device == hits.device && h.report == hits.report)
+        {
+            return;
+        }
         if queue.len() >= MAX_TENANT_HIT_REPORTS {
             queue.pop_front();
         }
-        queue.push_back(hits);
+        queue.push_back((group, hits));
     }
 
-    /// Returns all stored hit reports for `tenant`.
+    /// Reports for one tenant, group and policy across revisions.
     #[must_use]
-    pub fn reports(&self, tenant: TenantId) -> Vec<DeviceHits> {
+    pub fn reports(
+        &self,
+        tenant: TenantId,
+        group: Uuid7,
+        policy: palisade_policy::model::PolicyId,
+    ) -> Vec<DeviceHits> {
         self.lock()
             .get(&tenant)
-            .map(|q| q.iter().cloned().collect())
+            .map(|q| {
+                q.iter()
+                    .filter(|(g, h)| *g == group && h.report.policy_id == policy)
+                    .map(|(_, h)| h.clone())
+                    .collect()
+            })
             .unwrap_or_default()
     }
 }
@@ -88,10 +104,11 @@ impl MemoryHitStore {
 /// tenant-salted SHA-256 pseudonyms (`sha256:<16 hex>`), summing counts if two
 /// keys ever collide.
 pub fn pseudonymise_meter(report: &mut MeterReport, tenant: TenantId) {
-    let mut mapped: BTreeMap<String, usize> = BTreeMap::new();
+    let mut mapped: BTreeMap<String, u64> = BTreeMap::new();
     for (user, count) in std::mem::take(&mut report.by_user) {
         let key = pseudonymise_user(tenant, &user);
-        *mapped.entry(key).or_default() += count;
+        let entry = mapped.entry(key).or_default();
+        *entry = entry.saturating_add(count);
     }
     report.by_user = mapped;
 }
@@ -121,6 +138,8 @@ pub struct DevAnalytics {
     pub store: Arc<MemoryStore>,
     /// Ingested events.
     pub events: Arc<MemoryEvents>,
+    /// Inventory snapshots, including files without execution events.
+    pub inventory: Arc<crate::enrol::MemoryDeviceInventory>,
     /// Stored file identities and sightings.
     pub repo: Arc<MemoryRepository>,
     /// Persistent grouped applications.
@@ -154,24 +173,27 @@ impl DevAnalytics {
             .with_state(self)
     }
 
-    fn evidence(&self) -> Evidence {
+    fn evidence(&self, devices: Option<&BTreeSet<HostId>>) -> Evidence {
         let mut ev = Evidence::default();
-        for e in self.events.events() {
-            if e.tenant_id == self.tenant {
-                ev.add_event(&e);
+        for event in self.events.events() {
+            if event.tenant_id == self.tenant
+                && event.mode != Some(palisade_proto::events::EventMode::Simulate)
+                && devices.is_none_or(|ids| ids.contains(&event.host.id))
+            {
+                ev.add_event(&event);
             }
         }
-        let shas: Vec<Sha256Hex> = ev.files.keys().copied().collect();
-        for sha in &shas {
-            if let Some(id) = self.repo.identity(self.tenant, sha) {
-                ev.add_identity(*sha, &id.content);
-            }
-            for device in ev.devices_of(sha) {
-                if let Some(obs) = self.repo.observation(self.tenant, device, sha) {
-                    ev.add_sighting(*sha, Sighting::from_observation(device, &obs));
-                }
-            }
-        }
+        let enrolled = self
+            .store
+            .devices()
+            .into_iter()
+            .filter(|d| {
+                d.tenant == self.tenant
+                    && !d.revoked
+                    && devices.is_none_or(|ids| ids.contains(&d.device))
+            })
+            .map(|d| d.device);
+        ev.add_inventory(self.tenant, enrolled, &self.inventory, &*self.repo);
         ev
     }
 }
@@ -268,14 +290,50 @@ async fn grouped(
 
 async fn get_prevalence(State(s): State<DevAnalytics>) -> Response {
     let now = s.clock.now();
-    let ev = s.evidence();
+    let ev = s.evidence(None);
     let apps = match grouped(&s, &ev, now).await {
         Ok(apps) => apps,
         Err(detail) => return problem(StatusCode::INTERNAL_SERVER_ERROR, detail),
     };
-    let report = tokio::task::spawn_blocking(move || prevalence(&ev, &apps, now)).await;
+    let devices: BTreeMap<_, _> = s
+        .store
+        .devices()
+        .into_iter()
+        .filter(|d| d.tenant == s.tenant)
+        .map(|d| (d.device, d.group))
+        .collect();
+    let groups: BTreeSet<_> = devices.values().copied().collect();
+    let mut policies = BTreeMap::new();
+    for group in groups {
+        match published(&s.store, s.tenant, group) {
+            Ok(policy) => {
+                policies.insert(group, policy);
+            }
+            Err(err) => return problem(StatusCode::CONFLICT, err),
+        }
+    }
+    let report = tokio::task::spawn_blocking(move || {
+        let evaluators: Result<BTreeMap<_, _>, _> = policies
+            .iter()
+            .map(|(group, policy)| {
+                policy
+                    .as_ref()
+                    .map(|(p, sets)| Evaluator::with_library(p, sets))
+                    .transpose()
+                    .map(|e| (*group, e))
+            })
+            .collect();
+        let evaluators = evaluators?;
+        let report = super::prevalence_with_groups(&ev, &apps, now, &devices, &evaluators);
+        Ok::<_, palisade_policy::evaluate::BuildError>(report)
+    })
+    .await;
     match report {
-        Ok(r) => (StatusCode::OK, axum::Json(r)).into_response(),
+        Ok(Ok(r)) => (StatusCode::OK, axum::Json(r)).into_response(),
+        Ok(Err(_)) => problem(
+            StatusCode::CONFLICT,
+            "The published policy cannot be evaluated.",
+        ),
         Err(_) => problem(
             StatusCode::INTERNAL_SERVER_ERROR,
             "prevalence calculation failed",
@@ -321,7 +379,9 @@ async fn get_propagation(State(s): State<DevAnalytics>, RawQuery(query): RawQuer
     }
 
     let now = s.clock.now();
-    let ev = s.evidence();
+    let devices = group_devices(&s.store, s.tenant, s.group);
+    let tenant_evidence = s.evidence(None);
+    let ev = s.evidence(Some(&devices));
     let current = match published(&s.store, s.tenant, s.group) {
         Ok(p) => p,
         Err(err) => {
@@ -333,16 +393,28 @@ async fn get_propagation(State(s): State<DevAnalytics>, RawQuery(query): RawQuer
         }
     };
     let items = tokio::task::spawn_blocking(move || {
-        let eval = current.as_ref().and_then(|(vp, _)| Evaluator::new(vp).ok());
-        propagation(&ev, eval.as_ref(), &params, now)
+        let eval = current
+            .as_ref()
+            .map(|(vp, sets)| Evaluator::with_library(vp, sets))
+            .transpose()?;
+        let first_seen =
+            super::new_files_on_servers(&tenant_evidence, &devices, params.window_hours, now);
+        Ok::<_, palisade_policy::evaluate::BuildError>((
+            propagation(&ev, eval.as_ref(), &params, now),
+            first_seen,
+        ))
     })
     .await;
     match items {
-        Ok(propagating) => (
+        Ok(Ok((propagating, first_seen))) => (
             StatusCode::OK,
-            axum::Json(json!({ "propagating": propagating })),
+            axum::Json(json!({ "group": s.group, "propagating": propagating, "new_file_first_seen": first_seen })),
         )
             .into_response(),
+        Ok(Err(_)) => problem(
+            StatusCode::CONFLICT,
+            "The published policy cannot be evaluated.",
+        ),
         Err(_) => problem(
             StatusCode::INTERNAL_SERVER_ERROR,
             "propagation calculation failed",
@@ -354,6 +426,7 @@ async fn get_propagation(State(s): State<DevAnalytics>, RawQuery(query): RawQuer
 #[serde(deny_unknown_fields)]
 struct MeterRequest {
     target: MeterTarget,
+    group: Option<Uuid7>,
     from: Option<Timestamp>,
     until: Option<Timestamp>,
     #[serde(default)]
@@ -390,8 +463,18 @@ async fn post_meter(
         return problem(StatusCode::BAD_REQUEST, "`from` must not be after `until`");
     }
 
-    let ev = s.evidence();
-    let apps = match s.applications.list(s.tenant).await {
+    let devices = req
+        .group
+        .map(|group| group_devices(&s.store, s.tenant, group));
+    let ev = s.evidence(devices.as_ref());
+    let groups: BTreeMap<_, _> = s
+        .store
+        .devices()
+        .into_iter()
+        .filter(|d| d.tenant == s.tenant)
+        .map(|d| (d.device.0.to_string(), d.group))
+        .collect();
+    let mut apps = match s.applications.list(s.tenant).await {
         Ok(a) => a,
         Err(err) => {
             tracing::error!(error = %err, "analytics metering failed reading applications");
@@ -401,11 +484,24 @@ async fn post_meter(
             );
         }
     };
+    if req.group.is_some() {
+        for app in &mut apps {
+            app.members.retain(|m| {
+                ev.files.contains_key(&m.sha256) || ev.sightings.contains_key(&m.sha256)
+            });
+        }
+    }
     let tenant = s.tenant;
     let target = req.target;
     let pseudo = req.pseudonymise_users;
     let result = tokio::task::spawn_blocking(move || {
         let mut r = meter(&target, &ev, &apps, from, until);
+        for (device, count) in &r.by_device {
+            if let Some(group) = groups.get(device) {
+                let total = r.by_group.entry(*group).or_default();
+                *total = total.saturating_add(*count);
+            }
+        }
         if pseudo {
             pseudonymise_meter(&mut r, tenant);
         }
@@ -441,8 +537,19 @@ async fn post_hits(
     State(s): State<DevAnalytics>,
     axum::Json(req): axum::Json<RecordHitsRequest>,
 ) -> Response {
+    if !s
+        .store
+        .device(req.device)
+        .is_some_and(|d| d.tenant == s.tenant && d.group == s.group && !d.revoked)
+    {
+        return problem(
+            StatusCode::NOT_FOUND,
+            "Device is not enrolled in this group.",
+        );
+    }
     s.hits.record(
         s.tenant,
+        s.group,
         DeviceHits {
             device: req.device,
             report: req.report,
@@ -494,8 +601,9 @@ async fn post_hygiene(
         },
     };
     let now = s.clock.now();
-    let ev = s.evidence();
-    let reports = s.hits.reports(s.tenant);
+    let devices = group_devices(&s.store, s.tenant, s.group);
+    let ev = s.evidence(Some(&devices));
+    let reports = s.hits.reports(s.tenant, s.group, doc.policy.id);
     let mut risky = req.risky;
     let Ok(snapshot) = s.catalogues.read(s.tenant).await else {
         return problem(
@@ -506,7 +614,7 @@ async fn post_hygiene(
     let catalogue = snapshot.state.effective();
     let business_weight = snapshot.state.business_weight_percent;
     let apps = if catalogue.iter().any(|entry| !entry.advisories.is_empty()) {
-        match grouped(&s, &ev, now).await {
+        match grouped(&s, &s.evidence(None), now).await {
             Ok(apps) => apps,
             Err(detail) => return problem(StatusCode::INTERNAL_SERVER_ERROR, detail),
         }
@@ -556,6 +664,52 @@ mod tests {
         Timestamp::parse_utc("2026-11-30T12:00:00Z").unwrap()
     }
 
+    fn enrol(store: &MemoryStore, tenant: TenantId, group: Uuid7, host: HostId) {
+        store.add_device(crate::enrol::DeviceRecord {
+            device: host,
+            tenant,
+            group,
+            key_sha256: Sha256Hex::from_bytes([0; 32]),
+            serial: vec![1],
+            key_protection: palisade_proto::comms::KeyProtection::Software,
+            hostname: "ws".into(),
+            vdi_clone: false,
+            template_id: None,
+            enrolled_at: ts(),
+            last_seen: Some(ts()),
+            revoked: false,
+        });
+    }
+
+    async fn json_request(
+        router: &Router,
+        method: &str,
+        uri: &str,
+        body: serde_json::Value,
+    ) -> (StatusCode, serde_json::Value) {
+        let response = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(method)
+                    .uri(uri)
+                    .header("content-type", "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        (
+            status,
+            serde_json::from_slice(&bytes)
+                .unwrap_or_else(|_| json!(String::from_utf8_lossy(&bytes))),
+        )
+    }
+
     #[tokio::test]
     async fn prevalence_propagation_and_metering_json_csv_pseudonymised() {
         let tenant = TenantId(uuid(1));
@@ -582,10 +736,13 @@ mod tests {
             .store(tenant, host, &Event::from_json(&raw_ev).unwrap())
             .unwrap();
 
+        let store = Arc::new(MemoryStore::default());
+        enrol(&store, tenant, group, host);
         let app = DevAnalytics {
             tenant,
             group,
-            store: Arc::new(MemoryStore::default()),
+            store,
+            inventory: Arc::default(),
             events,
             repo: Arc::new(MemoryRepository::default()),
             applications: Arc::new(MemoryApplications::default()),
@@ -682,5 +839,187 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(hyg.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn policy_scopes_ignore_other_groups_and_tenants_and_retried_hit_reports() {
+        use crate::apps::fixture::{event, sha};
+        let own = TenantId(uuid(1));
+        let other = TenantId(uuid(2));
+        let home = uuid(3);
+        let away = uuid(4);
+        let state = DevAnalytics {
+            tenant: own,
+            group: home,
+            store: Arc::default(),
+            inventory: Arc::default(),
+            events: Arc::default(),
+            repo: Arc::default(),
+            applications: Arc::default(),
+            catalogues: Arc::default(),
+            hits: Arc::default(),
+            clock: Arc::new(FixedClock(ts())),
+        };
+        let foreign_hash = sha(2);
+        for (seq, tenant, group, hash, count) in [
+            (1, own, home, sha(1), 4),
+            (2, own, away, sha(1), 9),
+            (3, own, away, foreign_hash, 9),
+            (4, other, home, foreign_hash, 8),
+        ] {
+            let host = HostId(uuid(seq));
+            enrol(&state.store, tenant, group, host);
+            let e = event(
+                "exec.decision",
+                0,
+                json!({"event_id":uuid(10+seq), "tenant_id":tenant, "host":{"id":host},
+                    "ts":"2026-11-30T11:30:00.000000Z","file":{"hashes":{"sha256":hash}},
+                    "aggregate":{"kind":"summary","count":count,"window_secs":300,
+                        "first_seen":"2026-11-30T11:29:00.000000Z","last_seen":"2026-11-30T11:30:00.000000Z"}
+                }),
+            );
+            state.events.store(tenant, host, &e).unwrap();
+        }
+        let simulated = event(
+            "exec.decision",
+            0,
+            json!({"event_id":uuid(23), "tenant_id":own, "host":{"id":HostId(uuid(1))},
+                "ts":"2026-11-30T11:30:00.000000Z","mode":"simulate","file":{"hashes":{"sha256":sha(1)}}
+            }),
+        );
+        state
+            .events
+            .store(own, HostId(uuid(1)), &simulated)
+            .unwrap();
+        let away_routes = DevAnalytics {
+            group: away,
+            ..state.clone()
+        }
+        .routes();
+        let router = state.routes();
+        let (_, fleet) =
+            json_request(&router, "GET", "/dev/v1/analytics/prevalence", json!(null)).await;
+        assert_eq!(fleet["active_devices"], 3);
+        let file = &fleet["files"][0];
+        assert_eq!(file["groups_present"], json!([home, away]));
+        assert_eq!(
+            file["approval_by_group"],
+            json!({home.to_string():{"by":"unhandled"},away.to_string():{"by":"unhandled"}})
+        );
+        let (_, local) = json_request(
+            &router,
+            "GET",
+            "/dev/v1/analytics/propagation?min_new_devices=1",
+            json!(null),
+        )
+        .await;
+        assert_eq!(local["propagating"].as_array().unwrap().len(), 1);
+        assert_eq!(local["propagating"][0]["sha256"], json!(sha(1)));
+        let target = json!({"by":"hash","sha256":sha(1)});
+        let (_, all) = json_request(
+            &router,
+            "POST",
+            "/dev/v1/analytics/meter",
+            json!({"target":target}),
+        )
+        .await;
+        assert_eq!(all["executions"], 13);
+        assert_eq!(
+            all["by_group"],
+            json!({home.to_string():4, away.to_string():9})
+        );
+        let (_, scoped) = json_request(
+            &router,
+            "POST",
+            "/dev/v1/analytics/meter",
+            json!({"target":target,"group":home}),
+        )
+        .await;
+        assert_eq!(scoped["executions"], 4);
+        assert_eq!(scoped["by_device"], json!({uuid(1).to_string():4}));
+
+        let policy = super::super::tests::hygiene_doc();
+        let rule = policy.rule_sets[0].rules[0].id;
+        let mut report =
+            super::super::tests::hits(1, 28 * 86_400, &[(1, 4, Some(28 * 86_400))], false).report;
+        report.policy_id = policy.policy.id;
+        report.rules[0].rule_id = rule;
+        let record =
+            |device, report: &HitReport| json!({"device":HostId(uuid(device)),"report":report});
+        for _ in 0..2 {
+            assert_eq!(
+                json_request(
+                    &router,
+                    "POST",
+                    "/dev/v1/analytics/hits",
+                    record(1, &report)
+                )
+                .await
+                .0,
+                StatusCode::CREATED
+            );
+        }
+        assert_eq!(
+            json_request(
+                &router,
+                "POST",
+                "/dev/v1/analytics/hits",
+                record(2, &report)
+            )
+            .await
+            .0,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            json_request(
+                &router,
+                "POST",
+                "/dev/v1/analytics/hits",
+                record(4, &report)
+            )
+            .await
+            .0,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            json_request(
+                &away_routes,
+                "POST",
+                "/dev/v1/analytics/hits",
+                record(2, &report)
+            )
+            .await
+            .0,
+            StatusCode::CREATED
+        );
+        report.policy_id = palisade_policy::model::PolicyId(uuid(99));
+        assert_eq!(
+            json_request(
+                &router,
+                "POST",
+                "/dev/v1/analytics/hits",
+                record(1, &report)
+            )
+            .await
+            .0,
+            StatusCode::CREATED
+        );
+        let (status, hygiene) = json_request(
+            &router,
+            "POST",
+            "/dev/v1/analytics/hygiene",
+            json!({"policy":policy, "risky":[foreign_hash]}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let rows = hygiene["rules"].as_array().unwrap();
+        let matched = rows.iter().find(|r| r["rule_id"] == json!(rule)).unwrap();
+        assert_eq!(matched["usage"]["hits_7d"], 4);
+        assert!(rows.iter().all(|r| {
+            !r["flags"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("risky_coverage"))
+        }));
     }
 }

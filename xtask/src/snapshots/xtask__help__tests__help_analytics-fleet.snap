@@ -1,0 +1,11 @@
+---
+source: xtask/src/help.rs
+expression: help_for(&path)
+---
+Generate the synthetic 100,000-hash fleet and verify analytics against ground truth
+
+Usage: cargo xtask analytics-fleet
+
+Options:
+  -h, --help
+          Print help
