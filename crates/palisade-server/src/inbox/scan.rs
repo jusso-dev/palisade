@@ -98,15 +98,25 @@ pub fn decide(
     f: &FileFacts,
     sightings: &[crate::apps::Sighting],
 ) -> FileDecision {
+    decide_sightings(current, f, sightings)
+}
+
+/// Evaluates locations lazily when evidence comes from the retained event journal.
+pub(crate) fn decide_sightings<S: std::borrow::Borrow<crate::apps::Sighting>>(
+    current: Option<&Evaluator<'_>>,
+    f: &FileFacts,
+    sightings: impl IntoIterator<Item = S>,
+) -> FileDecision {
     let Some(e) = current else {
         return FileDecision::Unhandled;
     };
     let plain = evaluate(e, f, None);
-    if plain != FileDecision::Unhandled || sightings.is_empty() {
+    if plain != FileDecision::Unhandled {
         return plain;
     }
     let mut out: Option<FileDecision> = None;
-    for s in sightings {
+    for location in sightings {
+        let s = location.borrow();
         let safe = s.user_writable == Some(false) && s.fixed_volume == Some(true);
         let Some(path) = s.path.as_deref().filter(|_| safe) else {
             return FileDecision::Unhandled;

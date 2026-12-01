@@ -608,6 +608,17 @@ by the caller:
   active devices (whichever is fewer), within 24 hours, with the spread timeline. The group
   query uses the published policy and reports newly seen files on identified servers after
   checking earlier sightings across the tenant.
+  The development agent listener also emits `PropagatingFile` when a newly accepted
+  execution decision crosses the default threshold during an event upload. Its denominator
+  is enrolled, unrevoked group members seen or enrolled in the past 30 days. Each device
+  contributes its earliest observed timestamp for that file, including the first timestamp
+  in an allowed summary. Simulations and future-dated reports contribute zero. A reported
+  block or would-block qualifies in any mode. Other decisions use the published group
+  policy, observed paths and the repository identity to establish coverage.
+  `GET /dev/v1/analytics/propagation/alerts` returns the group's emitted alerts and
+  timelines. The development process retains the latest 128 alerts per tenant. An
+  evicted file's first sightings are recovered from that tenant's retained events.
+  Inventory-only propagation remains available in the retrospective report.
 - **Software meters** by hash, publisher and product, application, or file name (optionally under
   a directory). Reports include executions by day, user, device and enrolled group, unique
   users, peak daily users and CSV export. Allowed summaries and repeats carry their reported

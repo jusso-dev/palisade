@@ -18,12 +18,14 @@
 use std::collections::BTreeMap;
 use std::io::Write as _;
 use std::path::PathBuf;
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+use crate::analytics::alerts::{AlertSources, PropagationAlert, TenantAlerts};
 
 use palisade_proto::comms::ingest::{
     EventAck, Item, MAX_BATCH_EVENTS, RejectReason, Rejected, read_batch,
 };
-use palisade_proto::events::{BoundedVec, Event, HostId, TenantId};
+use palisade_proto::events::{BoundedVec, Event, EventMode, HostId, TenantId, Uuid7};
 
 /// What storing one event did.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -59,11 +61,22 @@ pub trait EventStore: Send + Sync + std::fmt::Debug {
 pub struct MemoryEvents {
     inner: Mutex<Inner>,
     file: Option<PathBuf>,
+    propagation: Option<AlertSources>,
 }
+
+#[derive(Debug)]
+pub(crate) struct JournalEntry {
+    pub event: Event,
+    // Future-dated, simulated or unverified evidence must stay ineligible on cache rebuild.
+    pub propagation_observation: bool,
+}
+
+pub(crate) type TenantJournal = BTreeMap<(HostId, u64), JournalEntry>;
 
 #[derive(Debug, Default)]
 struct Inner {
-    events: BTreeMap<(TenantId, HostId, u64), Event>,
+    events: BTreeMap<TenantId, TenantJournal>,
+    propagation: BTreeMap<TenantId, TenantAlerts>,
     /// Set when a failed append could not be rolled back: the file may end
     /// in a partial line, so nothing more is appended to it.
     broken: Option<String>,
@@ -76,7 +89,26 @@ impl MemoryEvents {
         Self {
             inner: Mutex::default(),
             file: Some(file),
+            propagation: None,
         }
+    }
+
+    pub(crate) fn with_propagation(
+        mut self,
+        store: Arc<super::MemoryStore>,
+        repo: Arc<super::MemoryRepository>,
+        clock: Arc<dyn palisade_proto::pki::Clock + Send + Sync>,
+    ) -> Self {
+        self.propagation = Some(AlertSources { store, repo, clock });
+        self
+    }
+
+    /// Recent committed event-driven alerts for exactly one tenant and group.
+    pub fn propagation_alerts(&self, tenant: TenantId, group: Uuid7) -> Vec<PropagationAlert> {
+        self.lock()
+            .propagation
+            .get(&tenant)
+            .map_or_else(Vec::new, |alerts| alerts.for_group(group))
     }
 
     fn lock(&self) -> MutexGuard<'_, Inner> {
@@ -86,17 +118,23 @@ impl MemoryEvents {
     /// Every stored event, by tenant, device and sequence number.
     #[must_use]
     pub fn events(&self) -> Vec<Event> {
-        self.lock().events.values().cloned().collect()
+        self.lock()
+            .events
+            .values()
+            .flat_map(|rows| rows.values().map(|r| r.event.clone()))
+            .collect()
     }
 
     /// Every `policy.mode_changed` event stored for `device` of `tenant`, in
     /// sequence order (#447).
     #[must_use]
     pub fn mode_history(&self, tenant: TenantId, device: HostId) -> Vec<Event> {
-        self.lock()
-            .events
-            .range((tenant, device, 0)..=(tenant, device, u64::MAX))
-            .map(|(_, e)| e)
+        let inner = self.lock();
+        let Some(rows) = inner.events.get(&tenant) else {
+            return Vec::new();
+        };
+        rows.range((device, 0)..=(device, u64::MAX))
+            .map(|(_, entry)| &entry.event)
             .filter(|e| e.event_type == palisade_proto::events::EventType::PolicyModeChanged)
             .cloned()
             .collect()
@@ -106,8 +144,12 @@ impl MemoryEvents {
 impl EventStore for MemoryEvents {
     fn store(&self, tenant: TenantId, device: HostId, event: &Event) -> Result<Stored, String> {
         let mut inner = self.lock();
-        let key = (tenant, device, event.seq);
-        if inner.events.contains_key(&key) {
+        let key = (device, event.seq);
+        if inner
+            .events
+            .get(&tenant)
+            .is_some_and(|rows| rows.contains_key(&key))
+        {
             return Ok(Stored::Duplicate);
         }
         if let Some(why) = &inner.broken {
@@ -123,7 +165,32 @@ impl EventStore for MemoryEvents {
                 return Err(e.to_string());
             }
         }
-        inner.events.insert(key, event.clone());
+        let Inner {
+            events,
+            propagation,
+            ..
+        } = &mut *inner;
+        let rows = events.entry(tenant).or_default();
+        let propagation_observation = if let Some(source) = &self.propagation
+            && tenant == event.tenant_id
+            && device == event.host.id
+            && event.mode != Some(EventMode::Simulate)
+            && let Some((exec, _)) = crate::apps::evidence::Execution::from_event(event)
+        {
+            propagation
+                .entry(tenant)
+                .or_default()
+                .accept(source, rows, event, &exec)
+        } else {
+            false
+        };
+        rows.insert(
+            key,
+            JournalEntry {
+                event: event.clone(),
+                propagation_observation,
+            },
+        );
         Ok(Stored::New)
     }
 
@@ -131,11 +198,12 @@ impl EventStore for MemoryEvents {
         use sha2::{Digest as _, Sha256};
 
         let inner = self.lock();
-        let ((_, _, seq), ev) = inner
+        let ((_, seq), entry) = inner
             .events
-            .range((tenant, device, 0)..=(tenant, device, u64::MAX))
+            .get(&tenant)?
+            .range((device, 0)..=(device, u64::MAX))
             .next_back()?;
-        let canonical = ev.to_canonical_json().ok()?;
+        let canonical = entry.event.to_canonical_json().ok()?;
         let digest: [u8; 32] = Sha256::digest(canonical.as_bytes()).into();
         Some((*seq, digest))
     }

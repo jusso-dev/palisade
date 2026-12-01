@@ -167,6 +167,10 @@ impl DevAnalytics {
         Router::new()
             .route("/dev/v1/analytics/prevalence", get(get_prevalence))
             .route("/dev/v1/analytics/propagation", get(get_propagation))
+            .route(
+                "/dev/v1/analytics/propagation/alerts",
+                get(propagation_alerts),
+            )
             .route("/dev/v1/analytics/meter", post(post_meter))
             .route("/dev/v1/analytics/hits", post(post_hits))
             .route("/dev/v1/analytics/hygiene", post(post_hygiene))
@@ -339,6 +343,10 @@ async fn get_prevalence(State(s): State<DevAnalytics>) -> Response {
             "prevalence calculation failed",
         ),
     }
+}
+
+async fn propagation_alerts(State(s): State<DevAnalytics>) -> Response {
+    axum::Json(s.events.propagation_alerts(s.tenant, s.group)).into_response()
 }
 
 async fn get_propagation(State(s): State<DevAnalytics>, RawQuery(query): RawQuery) -> Response {

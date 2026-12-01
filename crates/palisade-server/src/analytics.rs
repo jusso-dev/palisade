@@ -467,6 +467,15 @@ pub struct PropagationParams {
     pub window_hours: u32,
 }
 
+impl PropagationParams {
+    fn threshold(&self, active: usize) -> usize {
+        let percent = active
+            .saturating_mul(usize::from(self.min_new_percent))
+            .div_ceil(100);
+        self.min_new_devices.min(percent.max(1)).max(1)
+    }
+}
+
 impl Default for PropagationParams {
     fn default() -> Self {
         Self {
@@ -579,10 +588,7 @@ pub fn propagation(
     let active = active_devices(evidence, now).len();
     let window = i64::from(params.window_hours).saturating_mul(3_600_000_000);
     let from = now.unix_micros().saturating_sub(window);
-    let pct_devices = active
-        .saturating_mul(usize::from(params.min_new_percent))
-        .div_ceil(100);
-    let threshold = params.min_new_devices.min(pct_devices.max(1));
+    let threshold = params.threshold(active);
     let first = first_observations(evidence, now);
     let blocked: BTreeSet<_> = evidence
         .executions
@@ -619,7 +625,7 @@ pub fn propagation(
             .values()
             .filter(|t| t.unix_micros() >= from && **t <= now)
             .count();
-        if new_devices < threshold.max(1) {
+        if new_devices < threshold {
             continue;
         }
         let mut timeline: Vec<(Timestamp, HostId)> =
@@ -1082,6 +1088,7 @@ pub fn hygiene(
     }
 }
 
+pub mod alerts;
 pub mod inventory;
 pub mod routes;
 

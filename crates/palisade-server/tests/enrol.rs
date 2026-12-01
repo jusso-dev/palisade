@@ -919,6 +919,166 @@ fn audited(device: palisade_proto::events::HostId, seq: u64, days_ago: i64, sha:
 }
 
 #[tokio::test]
+async fn propagation_alert_is_emitted_by_the_crossing_authenticated_upload() {
+    use palisade_proto::events::{HostId, Sha256Hex};
+    use palisade_server::enrol::{EnrolStore as _, EventStore as _};
+
+    let env = start().await;
+    let (a, first) = enrolled(&env, 1).await;
+    let (b, second) = enrolled(&env, 2).await;
+    let original = env.dev.store.device(first).unwrap();
+    let tenant = original.tenant;
+    let group = original.group;
+    let alert_count = || env.dev.events.propagation_alerts(tenant, group).len();
+    // 51 active devices means the default 2% threshold is two devices.
+    for n in 0_u8..49 {
+        let mut record = original.clone();
+        record.device = HostId(format!("019a0000-0000-7000-8001-{n:012x}").parse().unwrap());
+        record.key_sha256 = Sha256Hex::from_bytes([n; 32]);
+        env.dev.store.add_device(record);
+    }
+    let hash = "ce".repeat(32);
+    let approved = "aa".repeat(32);
+    env.dev.publish(&audit_bundle(&approved), 3).unwrap();
+
+    // Add one real decision in a second group and one in a different tenant.
+    // Neither can contribute to this group's crossing.
+    for (n, foreign_tenant) in [(101_u8, false), (102, true)] {
+        let mut record = original.clone();
+        record.device = HostId(format!("019a0000-0000-7000-8002-{n:012x}").parse().unwrap());
+        record.group = "019a0000-0000-7000-8000-0000000000ee".parse().unwrap();
+        if foreign_tenant {
+            record.tenant = TenantId("019a0000-0000-7000-8000-0000000000ff".parse().unwrap());
+        }
+        record.key_sha256 = Sha256Hex::from_bytes([n; 32]);
+        env.dev.store.add_device(record.clone());
+        let mut event: palisade_proto::events::Event =
+            serde_json::from_str(&audited(record.device, 0, 0, &hash)).unwrap();
+        event.tenant_id = record.tenant;
+        env.dev
+            .events
+            .store(record.tenant, record.device, &event)
+            .unwrap();
+        assert_eq!(
+            env.dev
+                .events
+                .propagation_alerts(record.tenant, record.group)
+                .len(),
+            1
+        );
+        if foreign_tenant {
+            for seq in 1..=130_u64 {
+                let digest = format!("{seq:064x}");
+                let mut event: palisade_proto::events::Event =
+                    serde_json::from_str(&audited(record.device, seq, 0, &digest)).unwrap();
+                event.tenant_id = record.tenant;
+                env.dev
+                    .events
+                    .store(record.tenant, record.device, &event)
+                    .unwrap();
+            }
+            let retained = env
+                .dev
+                .events
+                .propagation_alerts(record.tenant, record.group);
+            assert_eq!(retained.len(), 128);
+            assert_eq!(
+                retained.first().unwrap().sha256.to_string(),
+                format!("{:064x}", 3)
+            );
+        }
+    }
+    let send_batch = |mtls, lines: Vec<String>| {
+        let body = palisade_proto::comms::ingest::write_batch(lines.iter().map(String::as_bytes));
+        let port = env.agent;
+        async move {
+            let r = send(mtls, port, &post("/v1/events", &body)).await.unwrap();
+            assert_eq!(r.status, 200, "{}", r.body);
+            r.json()
+        }
+    };
+    let base = audited(first, 0, 0, &hash);
+    assert_eq!(send_batch(a.clone(), vec![base.clone()]).await["stored"], 1);
+    assert_eq!(send_batch(a.clone(), vec![base]).await["duplicates"], 1);
+    let simulated =
+        audited(second, 0, 0, &hash).replace(r#""mode":"audit""#, r#""mode":"simulate""#);
+    let permitted = |id, seq| {
+        audited(id, seq, 0, &approved).replace(r#""outcome":"audited""#, r#""outcome":"allowed""#)
+    };
+    send_batch(b.clone(), vec![simulated, permitted(second, 1)]).await;
+    send_batch(a.clone(), vec![permitted(first, 1)]).await;
+    assert_eq!(alert_count(), 0);
+
+    let crossed = audited(second, 2, 0, &hash);
+    assert_eq!(
+        send_batch(b.clone(), vec![crossed.clone()]).await["stored"],
+        1
+    );
+    // Before any analytics request or further heartbeat, the upload already emitted it.
+    let alerts = env.dev.events.propagation_alerts(tenant, group);
+    assert_eq!(alerts.len(), 1);
+    let alert = alerts.first().unwrap();
+    assert_eq!(alert.sha256.to_string(), hash);
+    assert!(alert.blocked);
+    let mut hosts: Vec<_> = alert.timeline.iter().map(|(_, h)| *h).collect();
+    hosts.sort();
+    let mut expected = [first, second];
+    expected.sort();
+    assert_eq!(hosts, expected);
+    assert_eq!(send_batch(b.clone(), vec![crossed]).await["duplicates"], 1);
+    assert_eq!(alert_count(), 1);
+
+    let r = send(
+        client(&env, None),
+        env.admin,
+        &get_request("/dev/v1/analytics/propagation/alerts"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(r.status, 200);
+    assert_eq!(r.json().as_array().unwrap().len(), 1);
+    assert_eq!(r.json()[0]["type"], "PropagatingFile");
+
+    // Make the original digest leave the bounded projection, then replay observations
+    // at new sequences on both hosts. Recovering raw evidence preserves first-seen dates.
+    let pressure: Vec<_> = (0..130_u64)
+        .map(|n| audited(first, n + 2, 0, &format!("ff{n:062x}")))
+        .collect();
+    assert_eq!(send_batch(a.clone(), pressure).await["stored"], 130);
+    send_batch(a.clone(), vec![audited(first, 132, 0, &hash)]).await;
+    send_batch(b.clone(), vec![audited(second, 3, 0, &hash)]).await;
+    assert_eq!(alert_count(), 1);
+
+    let uncovered = "77".repeat(32);
+    let allowed = |id, seq, age, digest: &str| {
+        audited(id, seq, age, digest).replace(r#""outcome":"audited""#, r#""outcome":"allowed""#)
+    };
+    let older = "33".repeat(32);
+    send_batch(
+        a,
+        vec![
+            allowed(first, 133, 0, &uncovered),
+            allowed(first, 134, 2, &older),
+        ],
+    )
+    .await;
+    send_batch(
+        b,
+        vec![
+            allowed(second, 4, 0, &uncovered),
+            allowed(second, 5, 0, &older),
+        ],
+    )
+    .await;
+    let alerts = env.dev.events.propagation_alerts(tenant, group);
+    assert_eq!(alerts.len(), 2);
+    let uncovered_alert = alerts.last().unwrap();
+    assert_eq!(uncovered_alert.sha256.to_string(), uncovered);
+    assert!(!uncovered_alert.blocked);
+    env.running.shutdown().await;
+}
+
+#[tokio::test]
 async fn readiness_replays_ingested_events_against_the_published_policy() {
     let env = start().await;
     let allowed = "aa".repeat(32);
