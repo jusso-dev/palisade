@@ -96,9 +96,12 @@ impl AgentFacts {
         {
             Self {
                 baseline: Some(SystemBaseline {
-                    // Operating-system signer used in Microsoft's AppLocker CSP.
-                    // The broader Microsoft application publisher is excluded.
-                    publishers: vec!["Microsoft Windows".to_owned()],
+                    // Exact signer subject used for native OS system images.
+                    publishers: vec![
+                        include_str!("windows-os-publisher.txt")
+                            .trim_end()
+                            .to_owned(),
+                    ],
                     writable_dirs: Vec::new(),
                 }),
                 self_pins: std::env::current_exe()
