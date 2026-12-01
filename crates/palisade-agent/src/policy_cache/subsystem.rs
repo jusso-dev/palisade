@@ -68,6 +68,44 @@ impl PolicyCacheSubsystem {
         clamp_timestamp(self.clock.now_utc().0)
     }
 
+    async fn reverify(&self) -> Result<(), SubsystemError> {
+        let cache = Arc::clone(&self.cache);
+        let now = self.now();
+        let found = tokio::task::spawn_blocking(move || cache.reverify(now))
+            .await
+            .map_err(|e| {
+                SubsystemError::new(format!("policy re-verification did not finish: {e}"))
+            })?;
+        if !matches!(
+            found,
+            Reverified::Intact | Reverified::Builtin | Reverified::ExternalUpdate(_)
+        ) {
+            tracing::error!(?found, "policy re-verification found a change");
+        }
+        self.refresh();
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    fn watch_files(cache: &PolicyCache, tx: &tokio::sync::mpsc::Sender<()>) {
+        while !tx.is_closed() {
+            if let Some(setup) = cache.setup.get() {
+                let result = crate::ffi::watch_directory(setup.store.dir(), |changed| {
+                    if changed {
+                        let _ = tx.try_send(());
+                    }
+                    !tx.is_closed()
+                });
+                if let Err(e) = result {
+                    tracing::warn!(error = %e, "policy directory watcher will retry");
+                }
+            }
+            if !tx.is_closed() {
+                std::thread::sleep(Duration::from_secs(1));
+            }
+        }
+    }
+
     /// Reads the status and updates the health. Logs `policy.stale` when the
     /// policy becomes stale.
     fn refresh(&self) -> PolicyStatus {
@@ -163,23 +201,29 @@ impl Subsystem for PolicyCacheSubsystem {
             let start = tokio::time::Instant::now() + self.reverify_every;
             let mut reverify = tokio::time::interval_at(start, self.reverify_every);
             reverify.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            let (file_events, mut changes) = tokio::sync::mpsc::channel(1);
+            #[cfg(windows)]
+            {
+                let cache = Arc::clone(&self.cache);
+                // A long-running directory wait must leave the agent's
+                // configurable blocking pool available for cache operations.
+                std::thread::Builder::new()
+                    .name("policy-changes".into())
+                    .spawn(move || Self::watch_files(&cache, &file_events))
+                    .map_err(|e| {
+                        SubsystemError::new(format!("cannot watch the policy directory: {e}"))
+                    })?;
+            }
+            #[cfg(not(windows))]
+            drop(file_events);
             loop {
                 tokio::select! {
                     _ = ctx.stopped() => return Ok(()),
                     _ = tick.tick() => {
                         self.refresh();
                     }
-                    _ = reverify.tick() => {
-                        let cache = Arc::clone(&self.cache);
-                        let now = self.now();
-                        let found = tokio::task::spawn_blocking(move || cache.reverify(now))
-                            .await
-                            .map_err(|e| SubsystemError::new(format!("policy re-verification did not finish: {e}")))?;
-                        if found != Reverified::Intact && found != Reverified::Builtin {
-                            tracing::error!(?found, "policy re-verification found a change");
-                        }
-                        self.refresh();
-                    }
+                    _ = reverify.tick() => self.reverify().await?,
+                    Some(()) = changes.recv() => self.reverify().await?,
                     event = events.recv() => match event {
                         Ok(HostEvent::TimeChange) | Err(broadcast::error::RecvError::Lagged(_)) => {
                             self.refresh();

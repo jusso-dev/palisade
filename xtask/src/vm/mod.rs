@@ -124,6 +124,31 @@ pub const SCENARIOS: &[Scenario] = &[
         &["install"],
     ),
     local(
+        "T-POLICY-TAMPER",
+        "Restore or fall back from a corrupt active cache and report the integrity finding",
+        "needs two signed generations and controlled access to the protected cache",
+    ),
+    local(
+        "T-POLICY-ROLLBACK",
+        "Keep the recorded floor when a correctly signed older generation arrives",
+        "needs a signed policy replay fixture and retained rollback records",
+    ),
+    local(
+        "T-POLICY-WRONGTARGET",
+        "Reject a valid policy signed for another group or tenant",
+        "needs two enrolled target identities and independent signed policies",
+    ),
+    local(
+        "T-POLICY-CORRUPT-BOTH",
+        "Enforce the emergency policy when both cache generations fail verification",
+        "needs a disposable enrolled VM with two recoverable policy generations",
+    ),
+    local(
+        "T-POLICY-STALE",
+        "Enforce the cached policy through 30 offline days and report staleness on reconnect",
+        "needs an isolated device clock and controlled network reconnect",
+    ),
+    local(
         "reboot-persistence",
         "The service starts at boot and keeps enforcing",
         "needs a reboot, which ends a hosted runner's job",

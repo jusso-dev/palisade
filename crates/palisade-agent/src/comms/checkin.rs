@@ -198,6 +198,7 @@ impl CheckInContext {
             uptime_s: self.started.elapsed().as_secs(),
             policy_version,
             bundle_hash,
+            signature_mode: self.cache.as_ref().and_then(|c| c.signature_mode()),
             trust_version: self.anchor.trust_version(),
             health,
             ips: BoundedVec::default(),

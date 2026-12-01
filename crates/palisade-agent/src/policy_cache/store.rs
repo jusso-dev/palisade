@@ -22,7 +22,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use palisade_policy::bundle::format::DEFAULT_MAX_BYTES;
 use palisade_proto::policy_bundle::{
@@ -42,11 +42,74 @@ pub const MAX_FILE_BYTES: u64 = DEFAULT_MAX_BYTES as u64 + (1 << 20);
 /// what DPAPI makes of either.
 const MAX_SECRET_BYTES: u64 = 16 * 1024;
 
+// PLCE v1 holds the envelope framing and signature list in the clear next
+// to its sealed payload, in one atomic file. PLCS is the older whole-file
+// format. Both yield the original envelope for publisher verification.
+const DETACHED_MAGIC: &[u8] = b"PLCE\x01";
+const CACHE_LIMIT: u64 = MAX_FILE_BYTES + at_rest::OVERHEAD as u64 + 7;
+
+fn looks_encrypted(bytes: &[u8]) -> bool {
+    bytes.starts_with(b"PLCE") || at_rest::looks_sealed(bytes)
+}
+
+fn seal_envelope(sealer: &Sealer, bytes: &[u8]) -> io::Result<Vec<u8>> {
+    let Some(range) = super::verify::payload_range(bytes) else {
+        return sealer.seal(bytes);
+    };
+    let tail = &bytes[range.end..];
+    let max = palisade_proto::policy_bundle::envelope::MAX_OVERHEAD;
+    if tail.is_empty() || tail.len() > max {
+        return sealer.seal(bytes);
+    }
+    let tail_len = u16::try_from(tail.len()).map_err(io::Error::other)?;
+    let mut out = DETACHED_MAGIC.to_vec();
+    out.extend_from_slice(&tail_len.to_be_bytes());
+    out.extend_from_slice(&bytes[..range.start]);
+    out.extend_from_slice(tail);
+    out.extend_from_slice(&sealer.seal(&bytes[range])?);
+    Ok(out)
+}
+
+fn open_envelope(sealer: &Sealer, bytes: &[u8]) -> io::Result<Vec<u8>> {
+    let Some(rest) = bytes.strip_prefix(DETACHED_MAGIC) else {
+        return sealer.open_file(bytes);
+    };
+    let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid sealed policy framing");
+    let (len, rest) = rest.split_first_chunk::<2>().ok_or_else(invalid)?;
+    let len = usize::from(u16::from_be_bytes(*len));
+    if len == 0 || len > palisade_proto::policy_bundle::envelope::MAX_OVERHEAD {
+        return Err(invalid());
+    }
+    let (header, rest) = rest.split_first_chunk::<6>().ok_or_else(invalid)?;
+    let (tail, ciphertext) = rest.split_at_checked(len).ok_or_else(invalid)?;
+    let payload = sealer.open_file(ciphertext)?;
+    let mut envelope = header.to_vec();
+    envelope.extend_from_slice(&payload);
+    envelope.extend_from_slice(tail);
+    if super::verify::payload_range(&envelope) != Some(6..6 + payload.len()) {
+        return Err(invalid());
+    }
+    Ok(envelope)
+}
+
+/// Lock shared by the administrative process and service. Closing the file
+/// releases the lock, including if the owner abruptly stops.
+fn exclusive(dir: &Path, name: &str) -> io::Result<File> {
+    let file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(dir.join(name))?;
+    file.lock()?;
+    Ok(file)
+}
+
 /// The `active`, `previous` and `pending` files in one directory.
 #[derive(Debug, Clone)]
 pub struct PolicyStore {
     dir: PathBuf,
-    sealer: Option<Arc<Sealer>>,
+    sealer: OnceLock<Arc<Sealer>>,
+    enrolled_protector: Option<Arc<dyn Protector>>,
 }
 
 impl PolicyStore {
@@ -58,7 +121,63 @@ impl PolicyStore {
     pub fn open(dir: impl Into<PathBuf>) -> io::Result<Self> {
         let dir = dir.into();
         fs::create_dir_all(&dir)?;
-        Ok(Self { dir, sealer: None })
+        Ok(Self {
+            dir,
+            sealer: OnceLock::new(),
+            enrolled_protector: None,
+        })
+    }
+
+    /// Opens an enrolled cache at the configured protection level. Once sealed,
+    /// the cache stays sealed even if a later configuration permits plaintext.
+    ///
+    /// # Errors
+    ///
+    /// Returns storage or key-protection failures. Each migrated file is
+    /// replaced atomically, so an interrupted migration can be retried.
+    pub fn for_enrolment(
+        dir: &Path,
+        require_encryption: bool,
+        protector: Box<dyn Protector>,
+    ) -> io::Result<Self> {
+        let mut store = Self::open(dir)?;
+        let protector = Arc::from(protector);
+        store.enrolled_protector = Some(Arc::clone(&protector));
+        let _upgrade = store.transaction()?;
+        if !require_encryption
+            && !dir.join("keyring").try_exists()?
+            && !dir.join("sealed-v1").try_exists()?
+        {
+            return Ok(store);
+        }
+        let sealer = Arc::new(Sealer::open_shared(dir.to_owned(), protector)?);
+        let store = store.sealed(sealer);
+        let migrated = dir.join("sealed-v1");
+        if !migrated.try_exists()? {
+            // Startup discards a pending bundle left by an interrupted activation.
+            store.remove(CacheFile::Pending)?;
+            for file in [CacheFile::Active, CacheFile::Previous] {
+                let bytes = match read_limited(&store.path(file), CACHE_LIMIT) {
+                    // A file over the limit cannot be a valid policy. Startup
+                    // still needs the other copy when this one is unreadable.
+                    Err(e) if e.kind() == io::ErrorKind::InvalidData => continue,
+                    other => other?,
+                };
+                if let Some(bytes) = bytes {
+                    if at_rest::looks_sealed(&bytes) {
+                        // Previous versions could seal the entire envelope.
+                        // Preserve unreadable generations for normal fallback.
+                        if let Ok(Some(envelope)) = store.read(file) {
+                            store.write(file, &envelope)?;
+                        }
+                    } else if !looks_encrypted(&bytes) {
+                        store.write(file, &bytes)?;
+                    }
+                }
+            }
+            write_atomic(dir, &migrated, b"1")?;
+        }
+        Ok(store)
     }
 
     /// The same store, sealing every cache file it writes and opening every
@@ -67,8 +186,27 @@ impl PolicyStore {
     /// unreadable, never as trusted.
     #[must_use]
     pub fn sealed(mut self, sealer: Arc<Sealer>) -> Self {
-        self.sealer = Some(sealer);
+        self.sealer = OnceLock::from(sealer);
         self
+    }
+
+    // An administrative process may have enabled encryption after this service
+    // opened a plaintext cache. Never write plaintext back across that boundary.
+    fn current_sealer(&self) -> io::Result<Option<&Sealer>> {
+        if self.sealer.get().is_none()
+            && let Some(protector) = &self.enrolled_protector
+            && (self.dir.join("keyring").try_exists()?
+                || self.dir.join("sealed-v1").try_exists()?)
+        {
+            let sealer = Sealer::open_shared(self.dir.clone(), Arc::clone(protector))?;
+            let _ = self.sealer.set(Arc::new(sealer));
+        }
+        Ok(self.sealer.get().map(AsRef::as_ref))
+    }
+
+    /// Serialises service and administrative cache operations across processes.
+    pub(super) fn transaction(&self) -> io::Result<File> {
+        exclusive(&self.dir, "transaction.lock")
     }
 
     /// The directory.
@@ -93,13 +231,13 @@ impl PolicyStore {
     /// The I/O error, or [`io::ErrorKind::InvalidData`] for a file over the
     /// limit.
     pub fn read(&self, file: CacheFile) -> io::Result<Option<Vec<u8>>> {
-        let limit = MAX_FILE_BYTES.saturating_add(at_rest::OVERHEAD as u64);
+        let limit = CACHE_LIMIT;
         let Some(bytes) = read_limited(&self.path(file), limit)? else {
             return Ok(None);
         };
-        match &self.sealer {
+        match self.current_sealer()? {
             None => Ok(Some(bytes)),
-            Some(sealer) => sealer.open_file(&bytes).map(Some),
+            Some(sealer) => open_envelope(sealer, &bytes).map(Some),
         }
     }
 
@@ -109,9 +247,11 @@ impl PolicyStore {
     ///
     /// The I/O error. The old file, if any, is then unchanged.
     pub fn write(&self, file: CacheFile, bytes: &[u8]) -> io::Result<()> {
-        match &self.sealer {
+        match self.current_sealer()? {
             None => write_atomic(&self.dir, &self.path(file), bytes),
-            Some(sealer) => write_atomic(&self.dir, &self.path(file), &sealer.seal(bytes)?),
+            Some(sealer) => {
+                write_atomic(&self.dir, &self.path(file), &seal_envelope(sealer, bytes)?)
+            }
         }
     }
 
@@ -154,7 +294,7 @@ impl PolicyStore {
 pub struct Sealer {
     path: PathBuf,
     dir: PathBuf,
-    protector: Box<dyn Protector>,
+    protector: Arc<dyn Protector>,
     ring: Mutex<KeyRing>,
 }
 
@@ -166,14 +306,14 @@ impl Sealer {
     /// The I/O error if a new keyring cannot be written, or the secure
     /// random source fails.
     pub fn open(dir: impl Into<PathBuf>, protector: Box<dyn Protector>) -> io::Result<Self> {
-        let dir = dir.into();
+        Self::open_shared(dir.into(), Arc::from(protector))
+    }
+
+    fn open_shared(dir: PathBuf, protector: Arc<dyn Protector>) -> io::Result<Self> {
         fs::create_dir_all(&dir)?;
         let path = dir.join("keyring");
-        let existing = read_limited(&path, MAX_SECRET_BYTES)
-            .ok()
-            .flatten()
-            .and_then(|b| protector.unprotect(&b, KEYRING_PURPOSE).ok())
-            .and_then(|b| KeyRing::decode(&b).ok());
+        let _lock = exclusive(&dir, "keyring.lock")?;
+        let existing = Self::read_ring(&path, protector.as_ref())?;
         let fresh = existing.is_none();
         let ring = match existing {
             Some(ring) => ring,
@@ -195,6 +335,16 @@ impl Sealer {
         Ok(sealer)
     }
 
+    fn read_ring(path: &Path, protector: &dyn Protector) -> io::Result<Option<KeyRing>> {
+        let bytes = match read_limited(path, MAX_SECRET_BYTES) {
+            Err(e) if e.kind() == io::ErrorKind::InvalidData => None,
+            other => other?,
+        };
+        Ok(bytes
+            .and_then(|b| protector.unprotect(&b, KEYRING_PURPOSE).ok())
+            .and_then(|b| KeyRing::decode(&b).ok()))
+    }
+
     fn ring(&self) -> std::sync::MutexGuard<'_, KeyRing> {
         self.ring
             .lock()
@@ -214,7 +364,12 @@ impl Sealer {
     /// The I/O error if the keyring cannot be persisted (nothing is then
     /// sealed), or the secure random source fails.
     pub fn seal(&self, plaintext: &[u8]) -> io::Result<Vec<u8>> {
+        let _lock = exclusive(&self.dir, "keyring.lock")?;
         let mut ring = self.ring();
+        // A concurrent administrative import can reserve or rotate this key.
+        *ring = Self::read_ring(&self.path, self.protector.as_ref())?.ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, "policy keyring unavailable")
+        })?;
         ring.reserve().map_err(io::Error::other)?;
         self.persist(&ring)?;
         ring.seal(plaintext).map_err(io::Error::other)
@@ -226,8 +381,15 @@ impl Sealer {
     ///
     /// [`io::ErrorKind::InvalidData`] for a file that does not open.
     pub fn open_file(&self, sealed: &[u8]) -> io::Result<Vec<u8>> {
-        self.ring()
-            .open(sealed)
+        let mut ring = self.ring();
+        if let Ok(bytes) = ring.open(sealed) {
+            return Ok(bytes);
+        }
+        // Another writer may have rotated the key since this store opened.
+        if let Some(newer) = Self::read_ring(&self.path, self.protector.as_ref())? {
+            *ring = newer;
+        }
+        ring.open(sealed)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
     }
 }
@@ -431,6 +593,44 @@ impl ProtectedRecordStore {
     /// Copies in `slots`, in this order, protected by `protector`.
     pub fn new(slots: Vec<Box<dyn RecordSlot>>, protector: Box<dyn Protector>) -> Self {
         Self { slots, protector }
+    }
+
+    /// Opens the service's protected record slots, preserving both legacy
+    /// file copies. Windows also mirrors each write into the protected agent key.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the record directory cannot be prepared.
+    pub fn for_enrolment(dir: &Path, protector: Box<dyn Protector>) -> io::Result<Self> {
+        let first = FileSlot::new(dir.join("record.1"))?;
+        let second = FileSlot::new(dir.join("record.2"))?;
+        #[cfg(windows)]
+        let mirror = {
+            let mirror = RegistrySlot::new(crate::bootstrap::SETTINGS_KEY, "PolicyRecord");
+            let _lock = exclusive(dir, "registry-migration.lock")?;
+            let migrated = dir.join("registry-v1");
+            if !migrated.try_exists()? {
+                // The old writer protected a record once and copied the exact
+                // blob to both slots. Seed only an absent new mirror with that
+                // agreement. Startup still authenticates its MAC and target.
+                if matches!(mirror.read(), Ok(None))
+                    && let (Ok(Some(one)), Ok(Some(two))) = (first.read(), second.read())
+                    && one == two
+                    && protector.unprotect(&one, RECORD_PURPOSE).is_ok()
+                {
+                    mirror.write(&one)?;
+                }
+                write_atomic(dir, &migrated, b"1")?;
+            }
+            mirror
+        };
+        let slots: Vec<Box<dyn RecordSlot>> = vec![
+            Box::new(first),
+            Box::new(second),
+            #[cfg(windows)]
+            Box::new(mirror),
+        ];
+        Ok(Self::new(slots, protector))
     }
 
     /// The agent's copies on Windows: `dir/record` and the registry value

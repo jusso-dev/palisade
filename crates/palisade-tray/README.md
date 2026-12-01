@@ -2,7 +2,7 @@
 
 The per-session user notifier and request UI that runs in each Windows user session.
 
-**Status:** skeleton. The crate compiles but has no functionality yet. Work is tracked in [#146](https://github.com/jusso-dev/palisade/issues/146).
+The notifier shows a Windows notification when the agent accepts an unverified policy in warn mode. Additional tray and request UI work is tracked in [#146](https://github.com/jusso-dev/palisade/issues/146).
 
 ## Allowed dependencies
 

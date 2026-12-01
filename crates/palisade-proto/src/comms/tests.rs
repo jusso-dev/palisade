@@ -129,6 +129,7 @@ fn check_in_round_trips_and_the_interval_is_clamped() {
         uptime_s: 42,
         policy_version: Some(3),
         bundle_hash: None,
+        signature_mode: None,
         trust_version: 1,
         health: HealthSummary::Healthy,
         ips: BoundedVec::new(vec![IpAddress::from_str("192.0.2.1").unwrap()]).unwrap(),
@@ -144,7 +145,9 @@ fn check_in_round_trips_and_the_interval_is_clamped() {
     assert_eq!(serde_json::from_str::<CheckIn>(&json).unwrap(), check_in);
 
     // The mode report (#69): optional, and strict when present.
+    assert!(!json.contains("signature_mode"));
     let with_mode = CheckIn {
+        signature_mode: Some(crate::policy_bundle::SignatureMode::Enforce),
         mode: Some(ModeReport {
             mode: crate::events::Mode::Learning,
             status: palisade_policy::mode::ProtectionStatus::Learning,
@@ -154,6 +157,7 @@ fn check_in_round_trips_and_the_interval_is_clamped() {
         ..check_in.clone()
     };
     let json = serde_json::to_value(&with_mode).unwrap();
+    assert_eq!(json["signature_mode"], "enforce");
     assert_eq!(json["mode"]["mode"], "learning");
     assert_eq!(json["mode"]["status"], "learning");
     assert!(json["mode"].get("time_box_held").is_none());
@@ -614,6 +618,7 @@ fn check_in_update_fields_round_trip_and_omit_when_none() {
         uptime_s: 5,
         policy_version: None,
         bundle_hash: None,
+        signature_mode: None,
         trust_version: 1,
         health: HealthSummary::Healthy,
         ips: BoundedVec::default(),
