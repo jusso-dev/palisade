@@ -211,7 +211,7 @@ fn identify_path(
         return Err(IdentifyError::NotAFile);
     }
     let mut file = crate::hash::open_without_blocking(path).map_err(IdentifyError::Open)?;
-    identify_handle(path, &mut file, tiers, ctx, parallel_hashes)
+    identify_open_with_hash_workers(path, &mut file, tiers, ctx, parallel_hashes)
 }
 
 /// Identifies the open regular file, using `path` as its observed name. All
@@ -226,10 +226,17 @@ pub fn identify_open(
     tiers: Tiers,
     ctx: &IdentityContext<'_>,
 ) -> Result<FileIdentity, IdentifyError> {
-    identify_handle(path, file, tiers, ctx, false)
+    identify_open_with_hash_workers(path, file, tiers, ctx, false)
 }
 
-fn identify_handle(
+/// Identifies the same opened file used for catalog discovery. Set
+/// `parallel_hashes` for foreground inspections to permit independent digest
+/// workers on large inputs. Bulk scans can keep one worker per file.
+///
+/// # Errors
+///
+/// Returns the same metadata, seek and file-type errors as [`identify_open`].
+pub fn identify_open_with_hash_workers(
     path: &Path,
     file: &mut std::fs::File,
     tiers: Tiers,

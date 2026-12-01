@@ -73,7 +73,11 @@ an expired manifest, or a package whose length, SHA-256 or SHA-512 differs.
   a folder. `--well-known-root` names an OS root by its
   TBS hash; protected binaries such as interpreters are expected to chain
   to one. `--catroot` loads every `*.cat` under a directory (such as the OS
-  catalog root) and looks files up in it. Revocation is not fetched
+  catalog root) and looks files up in it. On Windows, `inspect` with no anchors
+  or catalog directory asks the system catalog database for the opened file's
+  SHA-256 and SHA-1 candidates. It checks a catalog's signature and its member
+  digest before reporting the signer. Granting trust still requires an anchor.
+  Revocation is not fetched
   (offline).
 - `inspect --paths-from <list>` inspects every file named in a text file,
   one path per line, loading the trust anchors and catalogs once; output is

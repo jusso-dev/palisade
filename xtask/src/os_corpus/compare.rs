@@ -466,7 +466,11 @@ pub fn package_matches(fid: Option<&Value>, os: Option<&Value>) -> bool {
 
 /// The installed CLI must identify the OS editor, even when a missing answer
 /// would only be informational for other files in the corpus (#55, #331).
-pub fn notepad(fid: Option<&Value>, os: Option<&Value>) -> Result<(), &'static str> {
+pub fn notepad(
+    fid: Option<&Value>,
+    os: Option<&Value>,
+    anchored: bool,
+) -> Result<(), &'static str> {
     for alg in ["sha1", "sha256"] {
         let actual = text(fid, &format!("/hashes/value/authenticode/value/{alg}"));
         let expected = text(os, &format!("/ci/auth_{alg}"));
@@ -477,10 +481,24 @@ pub fn notepad(fid: Option<&Value>, os: Option<&Value>) -> Result<(), &'static s
             return Err("missing or different Authenticode hash");
         }
     }
-    if text(os, "/sig_status").as_deref() != Some("Valid")
-        || text(fid, "/signing_state/value/state").as_deref() != Some("trusted")
-    {
-        return Err("the OS and fileid must both verify the editor");
+    let original =
+        text(fid, "/pe/value/version/original_file_name").ok_or("missing editor original name")?;
+    let os_name = text(os, "/original").ok_or("no OS editor original name")?;
+    if !original.eq_ignore_ascii_case(&os_original(&os_name, Some(&original))) {
+        return Err("different editor original name");
+    }
+    for (property, source) in [
+        ("file_version_quad", "/file_ver"),
+        ("product_version_quad", "/prod_ver"),
+    ] {
+        let actual = text(fid, &format!("/pe/value/version/{property}"));
+        if !actual.zip(text(os, source)).is_some_and(|(a, b)| a == b) {
+            return Err("missing or different editor version");
+        }
+    }
+    let state = text(fid, "/signing_state/value/state").ok_or("missing editor signing state")?;
+    if text(os, "/sig_status").as_deref() != Some("Valid") || (state == "trusted") != anchored {
+        return Err("unexpected editor trust for the configured anchor set");
     }
     let thumb = text(os, "/signer_thumb").ok_or("no OS signer thumbprint")?;
     let (list, leaf, status, verified) = match text(os, "/sig_type").as_deref() {
@@ -488,7 +506,7 @@ pub fn notepad(fid: Option<&Value>, os: Option<&Value>) -> Result<(), &'static s
             "/catalog_matches/value",
             "/signer/sha1_thumbprint",
             "/trusted",
-            json!(true),
+            json!(anchored),
         ),
         Some("Authenticode") => (
             "/signatures/value",
@@ -1214,14 +1232,21 @@ mod tests {
         let mut fid = record("trusted", "valid", "listed_trusted");
         let os = ps("Valid", "Catalog");
         // The embedded signer matches, but cannot stand in for a catalog.
-        assert!(notepad(Some(&fid), Some(&os)).is_err());
+        assert!(notepad(Some(&fid), Some(&os), true).is_err());
         fid["catalog_matches"]["value"] =
             json!([{"trusted": true, "signer": {"sha1_thumbprint": "T1"}}]);
-        assert_eq!(notepad(Some(&fid), Some(&os)), Ok(()));
-        assert!(notepad(Some(&fid), None).is_err());
+        assert_eq!(notepad(Some(&fid), Some(&os), true), Ok(()));
+        assert!(notepad(Some(&fid), None, true).is_err());
+        assert!(notepad(Some(&fid), Some(&os), false).is_err());
+        fid["signing_state"]["value"]["state"] = json!("untrusted");
+        fid["catalog_matches"]["value"][0]["trusted"] = json!(false);
+        assert_eq!(notepad(Some(&fid), Some(&os), false), Ok(()));
+        assert!(notepad(Some(&fid), Some(&os), true).is_err());
+        fid["pe"]["value"]["version"]["file_version_quad"] = json!("0.0.0.0");
+        assert!(notepad(Some(&fid), Some(&os), false).is_err());
         let mut missing = os;
         missing["ci"]["auth_sha1"] = Value::Null;
-        assert!(notepad(Some(&fid), Some(&missing)).is_err());
+        assert!(notepad(Some(&fid), Some(&missing), true).is_err());
     }
 
     #[test]
