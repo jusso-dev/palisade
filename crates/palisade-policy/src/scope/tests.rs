@@ -329,6 +329,48 @@ fn cached_cloud_groups_go_unknown_when_stale() {
 }
 
 #[test]
+fn disconnected_principal_sets_keep_only_memberships_from_the_token() {
+    let scoped = principals(vec![PrincipalRef::PrincipalSet(set(PSET))], vec![]);
+    let mut c = ctx();
+    let token = Token::new()
+        .with_user(Some(ALICE), None)
+        .with_groups([(USERS, false)]);
+    let cached = token.with_directory_groups(MONDAY_10, &[format!("{TENANT}/{CLOUD_GROUP}")]);
+    c.scope.process_token = Some(cached);
+    assert_eq!(allow(&scoped, &c), Match);
+    c.scope.offline_user_groups_absent = true;
+    assert_eq!(allow(&scoped, &c), NoMatch);
+    c.scope.process_token = Some(
+        Token::new()
+            .with_user(Some(ALICE), None)
+            .with_groups([(FINANCE, false)]),
+    );
+    assert_eq!(allow(&scoped, &c), Match);
+}
+
+#[test]
+fn directory_sync_separates_token_sids_from_malformed_object_ids() {
+    let token = Token::new().with_directory_groups(
+        MONDAY_10,
+        &[
+            FINANCE.to_owned(),
+            format!("{TENANT}/{CLOUD_GROUP}").to_uppercase(),
+            format!("{TENANT}/{CLOUD_GROUP}"),
+        ],
+    );
+    let groups = token.cloud_groups().unwrap();
+    assert_eq!(groups.contains(Some(TENANT), CLOUD_GROUP), Some(true));
+    assert_eq!(groups.contains(Some(CLOUD_GROUP), CLOUD_GROUP), Some(false));
+
+    let malformed =
+        token.with_directory_groups(MONDAY_10, &["invalid".to_owned(), CLOUD_GROUP.to_owned()]);
+    let groups = malformed.cloud_groups().unwrap();
+    assert_eq!(groups.contains(None, CLOUD_GROUP), Some(true));
+    assert_eq!(groups.contains(Some(TENANT), CLOUD_GROUP), None);
+    assert_eq!(groups.contains(None, TENANT), None);
+}
+
+#[test]
 fn unknown_membership_fails_allows_closed() {
     let mut c = ctx();
     c.scope.process_token = None;
