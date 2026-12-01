@@ -81,11 +81,143 @@ fn write_eventlog_fuzz_seeds() {
     }
 }
 
+/// Compare a policy XML's documented options to the 3099 for that GUID.
+/// The option indexes used by the policy-management cmdlets differ from
+/// the bit addresses in the event. Check the option names independently.
+fn verify_xml_options(
+    xml: &[u8],
+    inventory: &palisade_agent::eventlog::inventory::PolicyInventory,
+) {
+    use palisade_agent::eventlog::os_ids::POLICY_XML_NS;
+    use palisade_proto::events::Guid;
+    use std::collections::BTreeSet;
+    let root = palisade_fileid::package::xml::parse(xml).unwrap();
+    let ns = &[POLICY_XML_NS];
+    assert_eq!(root.name, "SiPolicy");
+    assert_eq!(root.ns.as_ref(), POLICY_XML_NS);
+    let guid = |v: &str| {
+        v.trim()
+            .trim_matches(['{', '}'])
+            .to_ascii_lowercase()
+            .parse::<Guid>()
+            .unwrap()
+    };
+    let required_id = guid(&root.child(ns, "PolicyID").unwrap().text);
+    let activated = inventory
+        .policies()
+        .find(|p| p.guid.as_deref().is_some_and(|g| guid(g) == required_id))
+        .expect("no retained activation for the policy XML GUID");
+    assert!(
+        activated.options.is_some(),
+        "3099 lacks a parseable Options field"
+    );
+    let names = activated.option_names();
+    let options = root
+        .child(ns, "Rules")
+        .unwrap()
+        .children_named(ns, "Rule")
+        .map(|rule| rule.child(ns, "Option").unwrap().text.trim())
+        .collect::<BTreeSet<_>>();
+    // These options cover the portable fixture and audit-mode lab evidence.
+    for (xml_name, canonical) in [
+        ("Enabled:UMCI", "UMCI"),
+        ("Enabled:Allow Supplemental Policies", "AllowSupplemental"),
+        ("Enabled:Audit Mode", "Audit"),
+        ("Enabled:Unsigned System Integrity Policy", "UnsignedSIP"),
+        ("Enabled:Advanced Boot Options Menu", "AdvancedBootMenu"),
+        ("Enabled:Managed Installer", "ManagedInstaller"),
+        ("Enabled:Update Policy No Reboot", "UpdatePolicyNoReboot"),
+    ] {
+        assert_eq!(
+            options.contains(xml_name),
+            names.contains(&canonical),
+            "{xml_name}"
+        );
+    }
+}
+
+#[test]
+fn reference_xml_options_agree_with_the_repository_3099_fixture() {
+    use palisade_agent::eventlog::{decode, inventory::PolicyInventory, os_ids::POLICY_XML_NS};
+    // Handwritten policy metadata paired with the existing synthetic rendered record.
+    let reference = format!(
+        r#"<SiPolicy xmlns="{POLICY_XML_NS}"><PolicyID>{{A244370E-44C9-4C06-B551-F6016E563076}}</PolicyID><Rules>
+      <Rule><Option>Enabled:UMCI</Option></Rule>
+      <Rule><Option>Enabled:Unsigned System Integrity Policy</Option></Rule>
+      <Rule><Option>Enabled:Advanced Boot Options Menu</Option></Rule>
+      <Rule><Option>Enabled:Update Policy No Reboot</Option></Rule>
+      </Rules></SiPolicy>"#
+    );
+    let fixture: serde_json::Value = serde_json::from_str(include_str!(
+        "../../palisade-proto/tests/fixtures/mappings/ci_3099_policy.json"
+    ))
+    .unwrap();
+    let fields = fixture["record"]["fields"]
+        .as_object()
+        .unwrap()
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str().unwrap()))
+        .collect::<Vec<_>>();
+    let mut inventory = PolicyInventory::default();
+    let record = decode::decode(ci(3099, &fields).as_bytes()).unwrap().record;
+    assert!(inventory.observe(&record));
+    verify_xml_options(reference.as_bytes(), &inventory);
+    assert_eq!(
+        inventory
+            .policies()
+            .next()
+            .unwrap()
+            .options
+            .unwrap()
+            .unknown_bits(),
+        0x8000_1000
+    );
+}
+
 /// Read-only comparison on Windows 11 22H2+ or Server 2025 with retained 3099 records.
 #[cfg(windows)]
 #[test]
 #[ignore = "requires the OS policy tool and retained Code Integrity activation events"]
 fn native_policy_activation_inventory() {
+    let (inventory, active, count) = native_inventory();
+    let matching = inventory
+        .policies()
+        .filter(|p| {
+            p.options.is_some()
+                && p.guid.as_ref().is_some_and(|g| {
+                    active.contains(&g.trim_matches(['{', '}']).to_ascii_lowercase())
+                })
+        })
+        .count();
+    assert!(
+        matching > 0,
+        "no retained activation with decoded options matches an active OS policy"
+    );
+    println!(
+        "{count} retained activations, {} active policy GUIDs, {matching} matched",
+        active.len()
+    );
+}
+
+#[cfg(windows)]
+#[test]
+#[ignore = "requires PALISADE_TEST_NATIVE_POLICY_XML for the deployed policy revision and retained 3099"]
+fn native_activation_options_match_deployed_xml() {
+    let reference = std::fs::read(
+        std::env::var_os("PALISADE_TEST_NATIVE_POLICY_XML")
+            .expect("set PALISADE_TEST_NATIVE_POLICY_XML to the deployed XML revision"),
+    )
+    .unwrap();
+    let (inventory, _, _) = native_inventory();
+    verify_xml_options(&reference, &inventory);
+}
+
+#[cfg(windows)]
+fn native_inventory() -> (
+    palisade_agent::eventlog::inventory::PolicyInventory,
+    std::collections::BTreeSet<String>,
+    usize,
+) {
     use palisade_agent::eventlog::{Source, decode, inventory::PolicyInventory, spec_for};
     use serde::Deserialize;
     use std::collections::BTreeSet;
@@ -138,24 +270,5 @@ $active = @(($policies | Out-String | ConvertFrom-Json).Policies |
         );
         inventory.observe(&decoded.record);
     }
-    let matching = inventory
-        .policies()
-        .filter(|p| {
-            p.options.is_some()
-                && p.guid.as_ref().is_some_and(|g| {
-                    evidence
-                        .active
-                        .contains(&g.trim_matches(['{', '}']).to_ascii_lowercase())
-                })
-        })
-        .count();
-    assert!(
-        matching > 0,
-        "no retained activation with decoded options matches an active OS policy"
-    );
-    println!(
-        "{} retained activations, {} active policy GUIDs, {matching} matched",
-        evidence.records.len(),
-        evidence.active.len()
-    );
+    (inventory, evidence.active, evidence.records.len())
 }

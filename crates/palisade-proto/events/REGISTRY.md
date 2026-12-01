@@ -2,7 +2,7 @@
 
 <!-- @generated from `registry.yaml`. Do not edit by hand. Regenerate with `PALISADE_BLESS=1 cargo test -p palisade-proto --lib registry`. -->
 
-Registry schema version 1.7.0.
+Registry schema version 1.8.0.
 
 | Type | Category | Default severity | Required field sets | Summarisable | Since | Description |
 |---|---|---|---|---|---|---|
@@ -66,3 +66,4 @@ Registry schema version 1.7.0.
 | `tamper.policy.rollback_suspected` | `agent` | 9 | none | no | 1.2.0 | The copies of the policy anti-rollback record disagree, one is missing or corrupt, or no cached policy meets the recorded version. |
 | `learning.item` | `policy` | 2 | `file`, `learning` | no | 1.5.0 | A file seen during a learning window was learned, or put in the not-learned queue for a decision. |
 | `policy.mode_changed` | `policy` | 5 | `mode_change` | no | 1.6.0 | The device's enforcement mode changed. |
+| `policy.native_diagnostic` | `policy` | 2 | none | no | 1.8.0 | The OS reported a code integrity or rule-collection diagnostic. |

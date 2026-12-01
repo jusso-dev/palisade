@@ -16,9 +16,10 @@
 # the engine uses for hash rules; its algorithm depends on the file type, so
 # it goes to `native.rule_hash`, not to `file.hashes`.
 #
-# Not mapped yet (#58, #90): 8008, 8027, 8030 to 8035. 8038 is not an event
-# of its own: it is read as the signature records of 8028 and 8029.
-schema_version: 1.0.0
+# Template field names verified against the build 18990 provider manifest
+# in repnz/etw-providers-docs at d5f68e8acda5da154ab44e405b610dd8c2ba1164.
+# Golden fixtures model those templates. Native observations require Windows.
+schema_version: 1.8.0
 source: os_legacy_rule_collection
 entries:
   # Policy: 8000, 8001.
@@ -566,6 +567,7 @@ entries:
     description: "The OS code integrity policy blocked a COM class."
     field_map:
       CLSID: /native/clsid
+      IsApproved: /native/diagnostics/com_approved
       System.UserID: /user/sid
       System.ProcessID: /process/pid
   # 8039, 8040: packaged app install or update under a code integrity policy.
@@ -597,5 +599,87 @@ entries:
       PolicyID: /native/policy_id
       PolicyGuid: /native/policy_guid
       Status: /native/status_code
+      System.UserID: /user/sid
+      System.ProcessID: /process/pid
+  - source_event_id: 8008
+    canonical_type: policy.native_diagnostic
+    action: check_component
+    outcome: info
+    description: "The installed OS edition lacks this rule-collection component."
+    field_map:
+      FilePathBuffer: /file/path
+      System.UserID: /user/sid
+      System.ProcessID: /process/pid
+  - source_event_id: 8027
+    canonical_type: policy.native_diagnostic
+    action: check_collection
+    outcome: info
+    description: "Executable rules are enforced without a packaged application rule collection."
+    field_map:
+      System.UserID: /user/sid
+      System.ProcessID: /process/pid
+  - source_event_id: 8030
+    canonical_type: exec.origin_check
+    action: origin_check
+    outcome: info
+    description: "The managed installer origin check passed."
+    field_map:
+      ImageName: /file/path
+      ParentProcess: /process/parent/image_path
+      StatusCode: /native/status_code
+      System.UserID: /user/sid
+      System.ProcessID: /process/pid
+  - source_event_id: 8031
+    canonical_type: policy.native_diagnostic
+    action: observe_file_write
+    outcome: info
+    description: "The origin filter observed this process writing a file."
+    field_map:
+      FileName: /file/path
+      CurrentProcess: /process/image_path
+      ParentProcess: /process/parent/image_path
+      System.UserID: /user/sid
+      System.ProcessID: /process/pid
+  - source_event_id: 8032
+    canonical_type: exec.origin_check
+    action: origin_check
+    outcome: info
+    description: "The managed installer origin check failed."
+    field_map:
+      ImageName: /file/path
+      ParentProcess: /process/parent/image_path
+      StatusCode: /native/status_code
+      System.UserID: /user/sid
+      System.ProcessID: /process/pid
+  - source_event_id: 8033
+    canonical_type: exec.origin_check
+    action: origin_check
+    outcome: info
+    mode: audit
+    description: "The origin check failed and the auditing rule collection permitted execution."
+    field_map:
+      ImageName: /file/path
+      ParentProcess: /process/parent/image_path
+      StatusCode: /native/status_code
+      System.UserID: /user/sid
+      System.ProcessID: /process/pid
+  - source_event_id: 8034
+    canonical_type: exec.origin_check
+    action: origin_check
+    outcome: info
+    description: "The script failed the managed installer origin check."
+    field_map:
+      ImageName: /file/path
+      StatusCode: /native/status_code
+      System.UserID: /user/sid
+      System.ProcessID: /process/pid
+  - source_event_id: 8035
+    canonical_type: exec.origin_check
+    action: origin_check
+    outcome: info
+    description: "The script passed the managed installer origin check."
+    field_map:
+      ImageName: /file/path
+      StatusCode: /native/status_code
       System.UserID: /user/sid
       System.ProcessID: /process/pid

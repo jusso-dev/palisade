@@ -153,6 +153,45 @@ pub struct HealthDetail {
     pub degraded_reasons: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
     #[prost(message, repeated, tag = "4")]
     pub subsystems: ::prost::alloc::vec::Vec<SubsystemHealth>,
+    #[prost(message, optional, tag = "5")]
+    pub native_policies: ::core::option::Option<NativePolicyInventory>,
+}
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct NativePolicyInventory {
+    #[prost(string, tag = "1")]
+    pub checked_at: ::prost::alloc::string::String,
+    #[prost(string, tag = "2")]
+    pub source: ::prost::alloc::string::String,
+    #[prost(message, repeated, tag = "3")]
+    pub policies: ::prost::alloc::vec::Vec<NativePolicy>,
+    #[prost(uint32, tag = "4")]
+    pub omitted: u32,
+    #[prost(string, optional, tag = "5")]
+    pub detail: ::core::option::Option<::prost::alloc::string::String>,
+}
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct NativePolicy {
+    #[prost(string, tag = "1")]
+    pub id: ::prost::alloc::string::String,
+    #[prost(string, optional, tag = "2")]
+    pub name: ::core::option::Option<::prost::alloc::string::String>,
+    #[prost(message, optional, tag = "3")]
+    pub last_activation: ::core::option::Option<NativeActivation>,
+}
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct NativeActivation {
+    #[prost(string, tag = "1")]
+    pub observed_at: ::prost::alloc::string::String,
+    #[prost(uint32, optional, tag = "2")]
+    pub options: ::core::option::Option<u32>,
+    #[prost(string, optional, tag = "3")]
+    pub sha256: ::core::option::Option<::prost::alloc::string::String>,
 }
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(default, deny_unknown_fields)]

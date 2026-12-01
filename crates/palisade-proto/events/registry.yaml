@@ -20,7 +20,7 @@
 # `since`, and `schema_version` below becomes that version. Removing a type,
 # or changing an existing type's category or required field sets, is a
 # major change. The test `released_types_are_unchanged` holds the 1.0 list.
-schema_version: 1.7.0
+schema_version: 1.8.0
 types:
   - type: exec.decision
     category: execution
@@ -442,3 +442,10 @@ types:
     summarisable: false
     since: 1.6.0
     description: The device's enforcement mode changed.
+  - type: policy.native_diagnostic
+    category: policy
+    severity: 2
+    required: []
+    summarisable: false
+    since: 1.8.0
+    description: The OS reported a code integrity or rule-collection diagnostic.

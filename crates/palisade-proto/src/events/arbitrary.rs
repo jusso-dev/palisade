@@ -413,6 +413,10 @@ fn native() -> BoxedStrategy<Native> {
                 policy_audit_mode: am,
                 managed_installer_enabled: mi,
                 passes_managed_installer: pmi,
+                diagnostics: pmi.map(|active| NativeDiagnostics {
+                    reputation_enabled: Some(active),
+                    ..NativeDiagnostics::default()
+                }),
             },
         )
         .boxed()

@@ -2,11 +2,9 @@
 //!
 //! Each policy activation event (3099) names a policy (its ID, name, GUID
 //! and hash) and its option bits. The table keeps the latest activation of
-//! each policy, so health (#67) can report which OS-native policies are
-//! active and the server can check its deployed policies against it (#6).
-//! Periodic reads of the policy store (the OS policy tool's JSON list, or
-//! the active policy directory) will reconcile it; they come with the E06
-//! policy parser.
+//! each policy for event processing and native verification. The live
+//! journal persists per-owner activation evidence. The health probe joins
+//! it to policy GUIDs currently reported by the OS.
 
 #![forbid(unsafe_code)]
 
@@ -78,7 +76,7 @@ fn field<'a>(r: &'a Record, names: &[&str]) -> Option<&'a str> {
 }
 
 /// Reads an options value: decimal, or hex with `0x`.
-fn options(text: &str) -> Option<PolicyOptions> {
+pub(super) fn options(text: &str) -> Option<PolicyOptions> {
     let n = match text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")) {
         Some(hex) => u32::from_str_radix(hex, 16).ok()?,
         None => text.parse().ok()?,

@@ -12,14 +12,12 @@
 # extension is reported as `exec.decision`; content-based classification is
 # the collector's job (#58).
 #
-# Not mapped yet (#58, #90): 3001, 3002, 3004, 3010, 3011, 3012, 3024, 3026,
-# 3032, 3036, 3064, 3065, 3074, 3075, 3079 to 3086, 3101, 3103, 3104, 3105,
-# 3108, 3110, 3111, 3112. 3089 is not an event of its own: it is read as the
-# signature records of a block or audit event.
-#
+# Template field names verified against the build 18990 provider manifest
+# in repnz/etw-providers-docs at d5f68e8acda5da154ab44e405b610dd8c2ba1164.
+# Golden fixtures model those templates. Native observations require Windows.
 # This file is hand-maintained data. The tests check every target against
 # the event schema.
-schema_version: 1.0.0
+schema_version: 1.8.0
 source: os_code_integrity
 entries:
   # 3076: the main audit event.
@@ -517,8 +515,7 @@ entries:
     field_map:
       NumberOfPolicies: /native/policy_count
       Status: /native/status_code
-  # Origin claim diagnostics: 3088, 3090, 3091, 3092. They describe one evaluation, not the
-  # final decision; the reputation flags of these events are left to #90.
+  # Origin claim diagnostics: 3088, 3090, 3091, 3092. They describe one evaluation independently of the final decision.
   - source_event_id: 3088
     canonical_type: exec.origin_check
     action: origin_check
@@ -529,6 +526,8 @@ entries:
       StatusCode: /native/status_code
       ManagedInstallerEnabled: /native/managed_installer_enabled
       PassesManagedInstaller: /native/passes_managed_installer
+      ReputationEnabled: /native/diagnostics/reputation_enabled
+      PassesReputation: /native/diagnostics/passes_reputation
       AuditEnabled: /native/policy_audit_mode
       PolicyName: /native/policy_name
       PolicyID: /native/policy_id
@@ -544,6 +543,8 @@ entries:
       StatusCode: /native/status_code
       ManagedInstallerEnabled: /native/managed_installer_enabled
       PassesManagedInstaller: /native/passes_managed_installer
+      ReputationEnabled: /native/diagnostics/reputation_enabled
+      PassesReputation: /native/diagnostics/passes_reputation
       AuditEnabled: /native/policy_audit_mode
       PolicyName: /native/policy_name
       PolicyID: /native/policy_id
@@ -560,6 +561,8 @@ entries:
       StatusCode: /native/status_code
       ManagedInstallerEnabled: /native/managed_installer_enabled
       PassesManagedInstaller: /native/passes_managed_installer
+      ReputationEnabled: /native/diagnostics/reputation_enabled
+      PassesReputation: /native/diagnostics/passes_reputation
       AuditEnabled: /native/policy_audit_mode
       PolicyName: /native/policy_name
       PolicyID: /native/policy_id
@@ -576,8 +579,352 @@ entries:
       StatusCode: /native/status_code
       ManagedInstallerEnabled: /native/managed_installer_enabled
       PassesManagedInstaller: /native/passes_managed_installer
+      ReputationEnabled: /native/diagnostics/reputation_enabled
+      PassesReputation: /native/diagnostics/passes_reputation
       AuditEnabled: /native/policy_audit_mode
       PolicyName: /native/policy_name
       PolicyID: /native/policy_id
+      System.UserID: /user/sid
+      System.ProcessID: /process/pid
+  - source_event_id: 3001
+    canonical_type: policy.native_diagnostic
+    action: unsigned_driver
+    outcome: info
+    description: "An unsigned driver load was observed."
+    field_map:
+      FileNameBuffer: /file/path
+      ProcessNameBuffer: /process/image_path
+      RequestedSigningLevel: /native/requested_signing_level
+      System.UserID: /user/sid
+      System.ProcessID: /process/pid
+  - source_event_id: 3002
+    canonical_type: policy.native_diagnostic
+    action: boot_image_hash
+    outcome: info
+    description: "A boot image page hash could not be found."
+    field_map:
+      FileNameBuffer: /file/path
+      ProcessNameBuffer: /process/image_path
+      RequestedSigningLevel: /native/requested_signing_level
+      System.UserID: /user/sid
+      System.ProcessID: /process/pid
+  - source_event_id: 3004
+    canonical_type: policy.native_diagnostic
+    action: image_hash
+    outcome: info
+    description: "Code integrity could not verify the image hash."
+    field_map:
+      FileNameBuffer: /file/path
+      ProcessNameBuffer: /process/image_path
+      RequestedSigningLevel: /native/requested_signing_level
+      System.UserID: /user/sid
+      System.ProcessID: /process/pid
+  - source_event_id: 3010
+    canonical_type: policy.native_diagnostic
+    action: catalog_load
+    outcome: failed
+    description: "Signature catalog validation failed."
+    field_map:
+      FileNameBuffer: /file/path
+      Status: /native/status_code
+      System.UserID: /user/sid
+      System.ProcessID: /process/pid
+  - source_event_id: 3011
+    canonical_type: policy.native_diagnostic
+    action: catalog_loaded
+    outcome: info
+    description: "Signature catalog loading finished."
+    field_map:
+      FileNameBuffer: /file/path
+      System.UserID: /user/sid
+      System.ProcessID: /process/pid
+  - source_event_id: 3012
+    canonical_type: policy.native_diagnostic
+    action: catalog_start
+    outcome: info
+    description: "Signature catalog loading started."
+    field_map:
+      FileNameBuffer: /file/path
+      System.UserID: /user/sid
+      System.ProcessID: /process/pid
+  - source_event_id: 3024
+    canonical_type: policy.native_diagnostic
+    action: catalog_refresh
+    outcome: failed
+    description: "The boot catalog cache update failed."
+    field_map:
+      Status: /native/status_code
+      System.UserID: /user/sid
+      System.ProcessID: /process/pid
+  - source_event_id: 3026
+    canonical_type: policy.native_diagnostic
+    action: catalog_revoked
+    outcome: info
+    description: "The signing certificate for the catalog was revoked."
+    field_map:
+      FileNameBuffer: /file/path
+      System.UserID: /user/sid
+      System.ProcessID: /process/pid
+  - source_event_id: 3032
+    canonical_type: policy.native_diagnostic
+    action: image_revoked
+    outcome: info
+    description: "Code integrity reported revocation during image validation."
+    field_map:
+      FileNameBuffer: /file/path
+      ProcessNameBuffer: /process/image_path
+      RequestedSigningLevel: /native/requested_signing_level
+      System.UserID: /user/sid
+      System.ProcessID: /process/pid
+  - source_event_id: 3036
+    canonical_type: policy.native_diagnostic
+    action: image_revoked
+    outcome: info
+    description: "The image signature was revoked."
+    field_map:
+      FileNameBuffer: /file/path
+      ProcessNameBuffer: /process/image_path
+      RequestedSigningLevel: /native/requested_signing_level
+      System.UserID: /user/sid
+      System.ProcessID: /process/pid
+  - source_event_id: 3064
+    canonical_type: library.decision
+    action: load
+    outcome: audited
+    mode: audit
+    description: "A user-mode library would fail the signing requirements."
+    field_map:
+      FileNameBuffer: /file/path
+      ProcessNameBuffer: /process/image_path
+      Status: /native/status_code
+      System.UserID: /user/sid
+      System.ProcessID: /process/pid
+  - source_event_id: 3065
+    canonical_type: policy.native_diagnostic
+    action: validate_library
+    outcome: info
+    description: "The library did not meet its specified signing requirements."
+    field_map:
+      FileNameBuffer: /file/path
+      ProcessNameBuffer: /process/image_path
+      Status: /native/status_code
+      System.UserID: /user/sid
+      System.ProcessID: /process/pid
+  - source_event_id: 3074
+    canonical_type: policy.native_diagnostic
+    action: verify_page
+    outcome: info
+    description: "Hypervisor-protected code integrity failed a page hash check."
+    field_map:
+      Status: /native/status_code
+      System.UserID: /user/sid
+      System.ProcessID: /process/pid
+  - source_event_id: 3075
+    canonical_type: policy.native_diagnostic
+    action: measure_validation
+    outcome: info
+    description: "The OS measured code integrity validation time."
+    field_map:
+      FileNameBuffer: /file/path
+      ProcessNameBuffer: /process/image_path
+      RequestedSigningLevel: /native/requested_signing_level
+      ValidatedSigningLevel: /native/validated_signing_level
+      ElapsedTime: /native/diagnostics/elapsed_time
+      PolicyElapsedTime: /native/diagnostics/policy_elapsed_time
+      PercentageTime: /native/diagnostics/percentage_time
+      System.UserID: /user/sid
+      System.ProcessID: /process/pid
+  - source_event_id: 3079
+    canonical_type: policy.native_diagnostic
+    action: validate_image
+    outcome: info
+    description: "The OS reported a failed image policy evaluation."
+    field_map:
+      FileName: /file/path
+      ProcessName: /process/image_path
+      Status: /native/status_code
+      RequestedSigningLevel: /native/requested_signing_level
+      ValidatedSigningLevel: /native/validated_signing_level
+      SISigningScenario: /native/signing_scenario
+      PolicyName: /native/policy_name
+      PolicyID: /native/policy_id
+      PolicyHash: /native/policy_hash
+      SHA1Hash: /file/hashes/authenticode_sha1
+      SHA256Hash: /file/hashes/authenticode_sha256
+      OriginalFileName: /file/version_info/original_filename
+      InternalName: /file/version_info/internal_name
+      FileDescription: /file/version_info/description
+      ProductName: /file/version_info/product_name
+      FileVersion: /file/version_info/file_version
+      System.UserID: /user/sid
+      System.ProcessID: /process/pid
+  - source_event_id: 3080
+    canonical_type: policy.native_diagnostic
+    action: validate_image
+    outcome: info
+    description: "The image would fail the signing policy in enforcement mode."
+    field_map:
+      FileName: /file/path
+      ProcessName: /process/image_path
+      Status: /native/status_code
+      RequestedSigningLevel: /native/requested_signing_level
+      ValidatedSigningLevel: /native/validated_signing_level
+      SISigningScenario: /native/signing_scenario
+      PolicyName: /native/policy_name
+      PolicyID: /native/policy_id
+      PolicyHash: /native/policy_hash
+      SHA1Hash: /file/hashes/authenticode_sha1
+      SHA256Hash: /file/hashes/authenticode_sha256
+      OriginalFileName: /file/version_info/original_filename
+      InternalName: /file/version_info/internal_name
+      FileDescription: /file/version_info/description
+      ProductName: /file/version_info/product_name
+      FileVersion: /file/version_info/file_version
+      System.UserID: /user/sid
+      System.ProcessID: /process/pid
+  - source_event_id: 3081
+    canonical_type: policy.native_diagnostic
+    action: validate_image
+    outcome: info
+    description: "The OS reported a failed image policy evaluation."
+    field_map:
+      FileName: /file/path
+      ProcessName: /process/image_path
+      Status: /native/status_code
+      RequestedSigningLevel: /native/requested_signing_level
+      ValidatedSigningLevel: /native/validated_signing_level
+      SISigningScenario: /native/signing_scenario
+      PolicyName: /native/policy_name
+      PolicyID: /native/policy_id
+      PolicyHash: /native/policy_hash
+      SHA1Hash: /file/hashes/authenticode_sha1
+      SHA256Hash: /file/hashes/authenticode_sha256
+      OriginalFileName: /file/version_info/original_filename
+      InternalName: /file/version_info/internal_name
+      FileDescription: /file/version_info/description
+      ProductName: /file/version_info/product_name
+      FileVersion: /file/version_info/file_version
+      System.UserID: /user/sid
+      System.ProcessID: /process/pid
+  - source_event_id: 3082
+    canonical_type: driver.decision
+    action: load
+    outcome: audited
+    mode: audit
+    description: "A kernel driver would fail the required certification check."
+    field_map:
+      FileNameBuffer: /file/path
+      System.UserID: /user/sid
+      System.ProcessID: /process/pid
+  - source_event_id: 3084
+    canonical_type: policy.native_diagnostic
+    action: driver_certification
+    outcome: info
+    description: "Driver certification checks are enforced for this boot."
+    field_map:
+      Settings: /native/diagnostics/settings
+      Exemption: /native/diagnostics/exemption
+      System.UserID: /user/sid
+      System.ProcessID: /process/pid
+  - source_event_id: 3085
+    canonical_type: policy.native_diagnostic
+    action: driver_certification
+    outcome: info
+    description: "Driver certification checks are disabled for this boot."
+    field_map:
+      Settings: /native/diagnostics/settings
+      Exemption: /native/diagnostics/exemption
+      System.UserID: /user/sid
+      System.ProcessID: /process/pid
+  - source_event_id: 3086
+    canonical_type: policy.native_diagnostic
+    action: validate_image
+    outcome: info
+    description: "The image failed the isolated process signing requirements."
+    field_map:
+      FileNameBuffer: /file/path
+      ProcessNameBuffer: /process/image_path
+      Status: /native/status_code
+      System.UserID: /user/sid
+      System.ProcessID: /process/pid
+  - source_event_id: 3101
+    canonical_type: policy.native_diagnostic
+    action: begin_refresh
+    outcome: info
+    description: "The OS began refreshing its code integrity policies."
+    field_map:
+      NumberOfPolicies: /native/policy_count
+      System.UserID: /user/sid
+      System.ProcessID: /process/pid
+  - source_event_id: 3103
+    canonical_type: policy.native_diagnostic
+    action: skip_refresh
+    outcome: info
+    description: "The OS skipped a policy refresh."
+    field_map:
+      Status: /native/status_code
+      PolicyGUID: /native/policy_guid
+      System.UserID: /user/sid
+      System.ProcessID: /process/pid
+  - source_event_id: 3104
+    canonical_type: policy.native_diagnostic
+    action: validate_image
+    outcome: info
+    description: "The image failed protected-process signing requirements."
+    field_map:
+      FileNameBuffer: /file/path
+      System.UserID: /user/sid
+      System.ProcessID: /process/pid
+  - source_event_id: 3105
+    canonical_type: policy.native_diagnostic
+    action: attempt_refresh
+    outcome: info
+    description: "The OS attempted to refresh the named policy."
+    field_map:
+      PolicyGUID: /native/policy_guid
+      System.UserID: /user/sid
+      System.ProcessID: /process/pid
+  - source_event_id: 3108
+    canonical_type: policy.native_diagnostic
+    action: change_mode
+    outcome: info
+    description: "The requested OS signing mode change succeeded."
+    field_map:
+      Status: /native/status_code
+      PolicyNameBuffer: /native/policy_name
+      FromMode: /native/diagnostics/from_mode
+      ToMode: /native/diagnostics/to_mode
+      System.UserID: /user/sid
+      System.ProcessID: /process/pid
+  - source_event_id: 3110
+    canonical_type: policy.native_diagnostic
+    action: change_mode
+    outcome: failed
+    description: "The requested OS signing mode change failed."
+    field_map:
+      Status: /native/status_code
+      PolicyNameBuffer: /native/policy_name
+      FromMode: /native/diagnostics/from_mode
+      ToMode: /native/diagnostics/to_mode
+      System.UserID: /user/sid
+      System.ProcessID: /process/pid
+  - source_event_id: 3111
+    canonical_type: policy.native_diagnostic
+    action: validate_image
+    outcome: info
+    description: "Hypervisor-protected code integrity reported an image validation failure."
+    field_map:
+      FileNameBuffer: /file/path
+      ProcessNameBuffer: /process/image_path
+      Status: /native/status_code
+      HVCIAuditFailures: /native/diagnostics/hvci_audit_failures
+      System.UserID: /user/sid
+      System.ProcessID: /process/pid
+  - source_event_id: 3112
+    canonical_type: policy.native_diagnostic
+    action: image_revoked
+    outcome: info
+    description: "The signing certificate for the validated image was revoked."
+    field_map:
       System.UserID: /user/sid
       System.ProcessID: /process/pid

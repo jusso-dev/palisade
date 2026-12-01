@@ -77,6 +77,27 @@ message HealthDetail {
   string protection = 2;
   repeated string degraded_reasons = 3;
   repeated SubsystemHealth subsystems = 4;
+  optional NativePolicyInventory native_policies = 5;
+}
+
+message NativePolicyInventory {
+  string checked_at = 1;
+  string source = 2;
+  repeated NativePolicy policies = 3;
+  uint32 omitted = 4;
+  optional string detail = 5;
+}
+
+message NativePolicy {
+  string id = 1;
+  optional string name = 2;
+  optional NativeActivation last_activation = 3;
+}
+
+message NativeActivation {
+  string observed_at = 1;
+  optional uint32 options = 2;
+  optional string sha256 = 3;
 }
 
 message SubsystemHealth {

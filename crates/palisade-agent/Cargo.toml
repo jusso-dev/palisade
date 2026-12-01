@@ -63,7 +63,7 @@ palisade-policy = { workspace = true }
 serde = { workspace = true }
 # The event pipeline's hash chain (#63) and the simulator's event chain.
 sha2 = { workspace = true }
-tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tokio = { workspace = true, features = ["io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
 toml = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
@@ -102,6 +102,7 @@ windows-sys = { workspace = true, features = [
     # The process monitor's ETW session (#59).
     "Win32_System_Diagnostics_Etw",
     "Win32_System_EventLog",
+    "Win32_System_SystemInformation",
     # The resource governor's battery state (#65).
     "Win32_System_Power",
     # The process monitor's startup snapshot (#59), and the agent's own

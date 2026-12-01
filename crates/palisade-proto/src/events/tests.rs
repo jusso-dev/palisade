@@ -358,11 +358,12 @@ fn versions_are_checked_before_fields() {
         Err(LoadError::UnsupportedSchemaVersion(_))
     ));
     assert!(matches!(
-        read("1.8.0"),
+        read("1.9.0"),
         Err(LoadError::NewerMinorVersion(_))
     ));
     for older_or_same in [
         "1.0.0", "1.0.1", "1.1.0", "1.1.7", "1.2.0", "1.3.0", "1.4.0", "1.5.0", "1.6.0", "1.7.0",
+        "1.8.0",
     ] {
         assert!(
             matches!(read(older_or_same), Err(LoadError::Json(_))),
@@ -976,6 +977,10 @@ fn every_added_pointer_raises_the_minimum_version() {
             ["policy", "kid"] => {
                 value["policy"] = serde_json::json!({ "kid": "06e3fd8fda29bb60ab59557de61edb0a" });
                 "kid"
+            }
+            ["native", "diagnostics"] => {
+                value["native"] = serde_json::json!({"diagnostics": {"com_approved": false}});
+                "diagnostics"
             }
             ["agent", "losses"] => {
                 value["agent"] = serde_json::json!({

@@ -100,10 +100,20 @@ pub fn redact(redactor: &Redactor, text: &str) -> String {
 /// would leave empty is left out, or becomes the marker if it is required.
 #[must_use]
 pub fn redact_snapshot(redactor: &Redactor, snapshot: &Snapshot) -> Snapshot {
-    use palisade_proto::comms::health::{HealthDetail, SubsystemHealth, clip};
+    use palisade_proto::comms::health::{
+        HealthDetail, NativePolicy, NativePolicyInventory, SubsystemHealth, clip,
+    };
     use palisade_proto::events::{BoundedVec, Text};
     fn scrub<const MAX: usize>(r: &Redactor, t: &Text<MAX>) -> Option<Text<MAX>> {
         clip(&r.redact(t.as_str()))
+    }
+    // Friendly names and native tool errors are arbitrary OS text. A path
+    // can contain a username or share name with no credential-shaped token.
+    fn native_text<const MAX: usize>(r: &Redactor, t: &Text<MAX>) -> Option<Text<MAX>> {
+        if t.as_str().contains(['\\', '/']) {
+            return clip(palisade_policy::trace::privacy::REDACTED);
+        }
+        scrub(r, t)
     }
     let marker = || palisade_policy::trace::privacy::REDACTED;
     let d = &snapshot.detail;
@@ -128,6 +138,27 @@ pub fn redact_snapshot(redactor: &Redactor, snapshot: &Snapshot) -> Snapshot {
         written_at: snapshot.written_at,
         agent_version: redactor.redact(&snapshot.agent_version),
         detail: HealthDetail {
+            native_policies: d
+                .native_policies
+                .as_ref()
+                .map(|inventory| NativePolicyInventory {
+                    policies: BoundedVec::new(
+                        inventory
+                            .policies
+                            .iter()
+                            .map(|policy| NativePolicy {
+                                name: policy.name.as_ref().and_then(|s| native_text(redactor, s)),
+                                ..policy.clone()
+                            })
+                            .collect(),
+                    )
+                    .unwrap_or_default(),
+                    detail: inventory
+                        .detail
+                        .as_ref()
+                        .and_then(|s| native_text(redactor, s)),
+                    ..inventory.clone()
+                }),
             state: d.state,
             protection: d.protection,
             // Never longer than the lists they come from.

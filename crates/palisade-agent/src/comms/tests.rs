@@ -1919,6 +1919,7 @@ async fn check_ins_carry_health_and_a_nudge_checks_in_early() {
     // Without a source: healthy, no detail.
     assert!(matches!(ctx.round(now()).await, Round::Ok { .. }));
     let degraded = HealthDetail {
+        native_policies: None,
         state: AgentStatus::Degraded,
         protection: ProtectionStatus::AuditOnly,
         degraded_reasons: BoundedVec::default(),

@@ -80,3 +80,6 @@ mod tests {
         );
     }
 }
+
+#[cfg(any(windows, test))]
+pub(crate) mod reconcile;
