@@ -260,6 +260,13 @@ pub const STEPS: &[Step] = &[
         only_on: Some("unix"),
         ..step("runner-guard", "bash .github/scripts/main-snapshot.test.sh")
     },
+    Step {
+        only_on: Some("unix"),
+        ..step(
+            "runner-guard",
+            "python3 -I -B .github/scripts/test_offline_capture.py",
+        )
+    },
     step("doc-checks", "cargo xtask threat-coverage"),
     // `package` installs a service and writes to HKLM, so its smoke test
     // stays on the CI runner; locally only the packages are built.
