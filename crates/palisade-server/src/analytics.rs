@@ -802,10 +802,11 @@ pub fn meter(
     r
 }
 
-fn csv_field(s: &str) -> String {
+pub(crate) fn csv_field(s: &str) -> String {
     // Quote every field, double inner quotes, and keep spreadsheet formula
     // characters from being interpreted.
-    let s = if s.starts_with(['=', '+', '-', '@', '\t', '\r']) {
+    let s = if s.starts_with(['\t', '\r', '\n']) || s.trim_start().starts_with(['=', '+', '-', '@'])
+    {
         format!("'{s}")
     } else {
         s.to_owned()

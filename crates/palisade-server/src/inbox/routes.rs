@@ -121,6 +121,7 @@ impl DevInbox {
             )
         };
         let tenant = Router::new()
+            .route("/api/v1/readiness/{id}/export.csv", get(export_readiness))
             .route("/api/v1/inbox/tenant-coverage", get(tenant_coverage))
             .route("/api/v1/inbox/tenant-trend", get(tenant_trend))
             .route_layer(axum::middleware::from_fn_with_state(
@@ -617,6 +618,10 @@ fn enrolled_groups(s: &DevInbox) -> BTreeMap<Uuid7, BTreeSet<HostId>> {
             .insert(device.device);
     }
     groups
+}
+
+async fn export_readiness(State(s): State<DevInbox>, Path(id): Path<String>) -> Response {
+    crate::lookback::routes::export_csv(s.reports.as_ref(), s.tenant, &id).await
 }
 
 async fn tenant_coverage(State(s): State<DevInbox>) -> Response {

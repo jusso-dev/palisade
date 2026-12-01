@@ -39,6 +39,7 @@
 //! not apply and the event counts as a would-block: missing facts can only
 //! over-report would-blocks.
 
+mod export;
 pub mod replay;
 pub mod routes;
 pub mod store;

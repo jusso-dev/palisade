@@ -997,5 +997,14 @@ The development server serves it on its admin listener, without authentication l
 `/dev/v1` routes: `POST /dev/v1/readiness` runs an analysis over the ingested events and stores
 the report (optional JSON body: `policy`, `candidate`, `devices`, `until`, `params`),
 `GET /dev/v1/readiness` lists reports, `GET /dev/v1/readiness/{id}` returns one, and
-`GET /dev/v1/readiness/{id}/items?simulated=true|false|any` returns its top items. The
-authenticated API is #229.
+`GET /dev/v1/readiness/{id}/items?simulated=true|false|any` returns its top items.
+
+Download a saved report with `GET /api/v1/readiness/{id}/export.csv` on the
+development admin listener. Use the inbox admin bearer with `inbox:tenant_read`
+for the report's tenant. Each CSV row gives a section, its key (such as device ID
+or file identity), a field and its value. Report rows include the window, policy,
+thresholds, group totals and any draft comparison counts. Candidate rows identify
+each listed newly blocked or newly allowed item. Device rows include readiness
+and its reasons, including devices without observed events. List cells contain
+JSON arrays. Unknown publisher and rule values have empty cells. Downloading
+reads the saved snapshot, so later changes to policies or devices do not affect it.

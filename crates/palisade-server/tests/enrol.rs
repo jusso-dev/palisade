@@ -1738,6 +1738,149 @@ async fn readiness_replays_ingested_events_against_the_published_policy() {
 }
 
 #[tokio::test]
+async fn readiness_csv_exports_the_tenants_stored_draft_comparison() {
+    use palisade_policy::bundle::{BundleLimits, PolicyBundle};
+    use palisade_proto::comms::ingest::write_batch;
+    use palisade_server::enrol::dev::DEV_TENANT;
+    use palisade_server::lookback::store::ReportStore as _;
+    use palisade_server::token::{CreateTokenRequest, TokenStore as _};
+    use serde_json::{Value, json};
+
+    let env = start().await;
+    let admin = || client(&env, None);
+    let (mtls, device) = enrolled(&env, 41).await;
+    let (_, offline) = enrolled(&env, 42).await;
+    let known = "aa".repeat(32);
+    let other = "bb".repeat(32);
+    let publisher = "=Vendor,\"Acme\"";
+    let bundle = audit_bundle(&known);
+    env.dev.publish(&bundle, 3).unwrap();
+    let mut events = Vec::new();
+    let unverified = "cc".repeat(32);
+    for (seq, hash) in [(0, &known), (1, &other), (2, &unverified)] {
+        let mut event: Value = serde_json::from_str(&audited(device, seq, 0, hash)).unwrap();
+        event["mode"] = json!("enforce");
+        let mut signer = json!({"publisher": publisher});
+        if seq == 1 {
+            signer["chain_valid"] = json!(true);
+        }
+        event["file"]["signers"] = json!([signer]);
+        events.push(event.to_string());
+    }
+    let body = write_batch(events.iter().map(String::as_bytes));
+    let r = send(mtls, env.agent, &post("/v1/events", &body))
+        .await
+        .unwrap();
+    assert_eq!(r.json()["stored"], 3, "{}", r.body);
+
+    // The draft replaces the hash allow with a publisher allow. Only the
+    // second event recorded a verification result for that publisher.
+    let policy = PolicyBundle::decode(&bundle, &BundleLimits::DEFAULT)
+        .unwrap()
+        .validate()
+        .unwrap();
+    let mut draft = serde_json::to_value(policy.document()).unwrap();
+    draft["policy"]["revision"] = json!(4);
+    draft["rule_sets"][0]["rules"][0]["match"]["criterion"] =
+        json!({"field":"signer.publisher","operator":"equals","values":[publisher]});
+    let request = post(
+        "/dev/v1/readiness",
+        &serde_json::to_vec(&json!({"candidate":draft})).unwrap(),
+    );
+    let stored = send(admin(), env.admin, &request).await.unwrap();
+    assert_eq!(stored.status, 201, "{}", stored.body);
+    let snapshot = stored.json();
+    let id = snapshot["id"].as_str().unwrap();
+    let tenant = TenantId(DEV_TENANT.parse().unwrap());
+    let foreign = TenantId("019a0000-0000-7000-8000-000000000099".parse().unwrap());
+    let issue = |tenant, scope: &str| {
+        env.dev
+            .unlock_tokens
+            .issue(
+                CreateTokenRequest {
+                    tenant,
+                    env: "test".into(),
+                    scopes: vec![scope.into()],
+                    description: "readiness test".into(),
+                    created_by: "operator".into(),
+                    expires_at: None,
+                },
+                now(),
+            )
+            .unwrap()
+    };
+    let reader = issue(tenant, "inbox:tenant_read");
+    let download = |id: &str, token: Option<&str>| {
+        let path = format!("/api/v1/readiness/{id}/export.csv");
+        let auth = token
+            .map(|t| format!("Authorization: Bearer {t}\r\n"))
+            .unwrap_or_default();
+        let req =
+            format!("GET {path} HTTP/1.1\r\nHost: localhost\r\n{auth}Connection: close\r\n\r\n");
+        let cfg = admin();
+        let port = env.admin;
+        async move { send(cfg, port, req.as_bytes()).await.unwrap() }
+    };
+    let authorized = |id: &str| download(id, Some(reader.token.expose()));
+    assert_eq!(download(id, None).await.status, 401);
+    for token in [
+        issue(foreign, "inbox:tenant_read"),
+        issue(tenant, "inbox:read"),
+    ] {
+        assert_eq!(download(id, Some(token.token.expose())).await.status, 403);
+    }
+    // A tenant reader cannot retrieve a valid, existing sibling report by ID.
+    let mut sibling = env
+        .dev
+        .reports
+        .get(tenant, id.parse().unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    let sibling_id = "019a0000-0000-7000-8000-0000000000ff";
+    sibling.id = sibling_id.parse().unwrap();
+    env.dev.reports.save(foreign, sibling).await.unwrap();
+    assert_eq!(authorized(sibling_id).await.status, 404);
+    assert_eq!(authorized("bad-id").await.status, 400);
+
+    let csv = authorized(id).await;
+    assert_eq!(csv.status, 200, "{}", csv.body);
+    assert_eq!(
+        csv.header("content-type").as_deref(),
+        Some("text/csv; charset=utf-8")
+    );
+    assert_eq!(
+        csv.header("content-disposition").unwrap(),
+        format!("attachment; filename=\"readiness-{id}.csv\"")
+    );
+    assert!(csv.body.starts_with("section,key,field,value\r\n"));
+    let lines = csv.body.lines().collect::<Vec<_>>();
+    for expected in [
+        format!(r#""report","{id}","candidate.summary.newly_allowed","1""#),
+        format!(r#""report","{id}","candidate.summary.newly_blocked","1""#),
+        format!(r#""candidate","sha256:{known}","change","newly_blocked""#),
+        format!(r#""candidate","sha256:{other}","change","newly_allowed""#),
+        format!(r#""devices","{}","totals.events","3""#, device.0),
+        format!(
+            r#""devices","{}","reasons","[""insufficient_data""]""#,
+            offline.0
+        ),
+        format!(r#""top_items","sha256:{unverified}","publisher","""#),
+        format!(r#""top_items","sha256:{other}","publisher","'=Vendor,""Acme""""#),
+    ] {
+        assert!(
+            lines.contains(&expected.as_str()),
+            "missing {expected}: {}",
+            csv.body
+        );
+    }
+    // A later change in live group membership cannot change a saved report.
+    let _ = enrolled(&env, 43).await;
+    assert_eq!(authorized(id).await.body, csv.body);
+    env.running.shutdown().await;
+}
+
+#[tokio::test]
 async fn inbox_signed_filters_use_all_scoped_members_and_preserve_missing_evidence() {
     use palisade_proto::comms::repo::PATH_REPO_IDENTITIES;
     use serde_json::json;

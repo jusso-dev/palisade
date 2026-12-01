@@ -291,11 +291,15 @@ async fn list(State(s): State<DevReadiness>) -> Response {
     }
 }
 
-async fn fetch(s: &DevReadiness, id: &str) -> Result<StoredReport, Box<Response>> {
+async fn fetch(
+    reports: &dyn ReportStore,
+    tenant: TenantId,
+    id: &str,
+) -> Result<StoredReport, Box<Response>> {
     let id: Uuid7 = id
         .parse()
         .map_err(|_| Box::new(problem(StatusCode::BAD_REQUEST, "the ID is not a UUIDv7")))?;
-    match s.reports.get(s.tenant, id).await {
+    match reports.get(tenant, id).await {
         Ok(Some(r)) => Ok(r),
         Ok(None) => Err(Box::new(StatusCode::NOT_FOUND.into_response())),
         Err(e) => {
@@ -308,8 +312,34 @@ async fn fetch(s: &DevReadiness, id: &str) -> Result<StoredReport, Box<Response>
     }
 }
 
+/// Download the immutable report selected by the authenticated tenant.
+pub(crate) async fn export_csv(reports: &dyn ReportStore, tenant: TenantId, id: &str) -> Response {
+    use axum::http::header::{CONTENT_DISPOSITION, CONTENT_TYPE};
+    let report = match fetch(reports, tenant, id).await {
+        Ok(report) => report,
+        Err(response) => return *response,
+    };
+    let Some(csv) = report.csv() else {
+        return problem(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "invalid stored readiness report",
+        );
+    };
+    (
+        [
+            (CONTENT_TYPE, "text/csv; charset=utf-8".to_owned()),
+            (
+                CONTENT_DISPOSITION,
+                format!("attachment; filename=\"readiness-{}.csv\"", report.id),
+            ),
+        ],
+        csv,
+    )
+        .into_response()
+}
+
 async fn one(State(s): State<DevReadiness>, Path(id): Path<String>) -> Response {
-    match fetch(&s, &id).await {
+    match fetch(s.reports.as_ref(), s.tenant, &id).await {
         Ok(r) => axum::Json(r).into_response(),
         Err(r) => *r,
     }
@@ -331,7 +361,7 @@ async fn items(
             );
         }
     };
-    let report = match fetch(&s, &id).await {
+    let report = match fetch(s.reports.as_ref(), s.tenant, &id).await {
         Ok(r) => r,
         Err(r) => return *r,
     };
