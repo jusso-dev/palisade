@@ -29,7 +29,7 @@ use super::{
     unlock_cli::{Outcome, TokenText, UnlockError, unlock},
     *,
 };
-use crate::policy_cache::MemoryProtector;
+use crate::policy_cache::{MemoryProtector, RecordSlot};
 
 const SECOND: i64 = 1_000_000;
 const MINUTE: i64 = 60 * SECOND;
@@ -200,7 +200,23 @@ fn store(dir: &Path, protector: &Shared) -> StateStore {
     StateStore::in_dir(dir, Box::new(protector.clone())).unwrap()
 }
 
+/// Shared sealed bytes for tests that exercise scheduling across two stores.
+#[derive(Debug, Clone, Default)]
+pub(super) struct MemorySlot(Arc<std::sync::Mutex<Option<Vec<u8>>>>);
+
+impl RecordSlot for MemorySlot {
+    fn read(&self) -> std::io::Result<Option<Vec<u8>>> {
+        Ok(self.0.lock().unwrap().clone())
+    }
+
+    fn write(&self, bytes: &[u8]) -> std::io::Result<()> {
+        *self.0.lock().unwrap() = Some(bytes.to_vec());
+        Ok(())
+    }
+}
+
 struct Rig {
+    memory_slot: Option<MemorySlot>,
     _dir: TempDir,
     protector: Shared,
     dir: PathBuf,
@@ -215,6 +231,7 @@ impl Rig {
         Self {
             dir: dir.path().to_path_buf(),
             _dir: dir,
+            memory_slot: None,
             protector: Shared(Arc::new(MemoryProtector::new().unwrap())),
             clock: TestClock::at(NOW),
             events: Arc::new(BoundedTamperSink::default()),
@@ -223,6 +240,13 @@ impl Rig {
     }
 
     fn store(&self) -> StateStore {
+        if let Some(slot) = &self.memory_slot {
+            return StateStore::new(
+                Box::new(slot.clone()),
+                Box::new(self.protector.clone()),
+                self.dir.join(state::LOCK_FILE),
+            );
+        }
         store(&self.dir, &self.protector)
     }
 
@@ -866,7 +890,12 @@ async fn the_subsystem_takes_up_and_ends_sessions() {
 // runtime flavours.
 async fn an_unlock_before_the_subsystem_runs_is_taken_up(tag: &str, yields: usize) {
     use crate::control::HostEvent;
-    let rig = Rig::new(tag);
+    // Exercise the real lock and sealed-state transactions. Flushing a new
+    // file per update can exhaust the stop deadline on a busy test host.
+    let rig = Rig {
+        memory_slot: Some(MemorySlot::default()),
+        ..Rig::new(tag)
+    };
     let (guard, sub, supervisor) = started_subsystem(&rig);
     let events = supervisor.host_events();
     let handle = supervisor.start();
@@ -903,6 +932,15 @@ async fn an_unlock_before_the_subsystem_runs_is_taken_up(tag: &str, yields: usiz
     );
     let report = handle.shutdown(std::time::Duration::from_secs(60)).await;
     assert!(report.is_clean(), "{report:?}");
+    assert!(!stop_allowed(&guard));
+    assert!(rig.store().load().unwrap().session.is_none());
+    assert_eq!(
+        rig.kinds(),
+        [TamperEventKind::MaintenanceEnded {
+            ops: Operation::Stop.bit(),
+            reason: EndReason::Restart,
+        }]
+    );
 }
 
 #[tokio::test]

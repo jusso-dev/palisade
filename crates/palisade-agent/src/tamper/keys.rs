@@ -71,21 +71,7 @@ mod tests {
     use palisade_proto::policy_bundle::{Scope, Target, record::Record};
 
     use super::*;
-    use crate::policy_cache::MemoryProtector;
-
-    #[derive(Debug, Default)]
-    struct Mem(std::sync::Mutex<Option<Vec<u8>>>);
-
-    impl RecordSlot for Mem {
-        fn read(&self) -> io::Result<Option<Vec<u8>>> {
-            Ok(self.0.lock().unwrap().clone())
-        }
-
-        fn write(&self, b: &[u8]) -> io::Result<()> {
-            *self.0.lock().unwrap() = Some(b.to_vec());
-            Ok(())
-        }
-    }
+    use crate::{policy_cache::MemoryProtector, tamper::tests::MemorySlot};
 
     fn target() -> Target {
         let mut b = [1u8; 16];
@@ -100,14 +86,14 @@ mod tests {
 
     #[test]
     fn the_key_is_made_once_sealed_and_then_reused() {
-        let slot = Mem::default();
+        let slot = MemorySlot::default();
         let p = MemoryProtector::new().unwrap();
         let first = load_or_make(&slot, &p, |b| {
             b.fill(7);
             Ok(())
         })
         .unwrap();
-        let sealed = slot.0.lock().unwrap().clone().unwrap();
+        let sealed = slot.read().unwrap().unwrap();
         assert!(!sealed.windows(32).any(|w| w == [7; 32]));
         // The second call must not draw new randomness.
         let second = load_or_make(&slot, &p, |_| Err(io::Error::other("no"))).unwrap();
@@ -118,7 +104,7 @@ mod tests {
 
     #[test]
     fn a_key_that_does_not_unseal_is_an_error_not_a_new_key() {
-        let slot = Mem::default();
+        let slot = MemorySlot::default();
         let p = MemoryProtector::new().unwrap();
         load_or_make(&slot, &p, |b| {
             b.fill(1);
@@ -135,9 +121,9 @@ mod tests {
             io::ErrorKind::InvalidData
         );
         // A random source that fails makes nothing.
-        let empty = Mem::default();
+        let empty = MemorySlot::default();
         assert!(load_or_make(&empty, &p, |_| Err(io::Error::other("rng"))).is_err());
-        assert!(empty.0.lock().unwrap().is_none());
+        assert!(empty.read().unwrap().is_none());
     }
 
     #[test]
