@@ -132,7 +132,7 @@
 <a href=#132 id=132 data-nosnippet>132</a><span class="doccomment">/// Where the payload of an envelope that decoded is: after the version and
 <a href=#133 id=133 data-nosnippet>133</a>/// kind bytes and the 4-byte big-endian length (see the format in
 <a href=#134 id=134 data-nosnippet>134</a>/// [`envelope`]). `None` if the length runs past the file.
-<a href=#135 id=135 data-nosnippet>135</a></span><span class="kw">fn </span>payload_range(file: <span class="kw-2">&amp;</span>[u8]) -&gt; <span class="prelude-ty">Option</span>&lt;Range&lt;usize&gt;&gt; {
+<a href=#135 id=135 data-nosnippet>135</a></span><span class="kw">pub</span>(<span class="kw">super</span>) <span class="kw">fn </span>payload_range(file: <span class="kw-2">&amp;</span>[u8]) -&gt; <span class="prelude-ty">Option</span>&lt;Range&lt;usize&gt;&gt; {
 <a href=#136 id=136 data-nosnippet>136</a>    <span class="kw">const </span>START: usize = <span class="number">1 </span>+ <span class="number">1 </span>+ <span class="number">4</span>;
 <a href=#137 id=137 data-nosnippet>137</a>    <span class="kw">let </span>len: [u8; <span class="number">4</span>] = file.get(<span class="number">2</span>..START)<span class="question-mark">?</span>.try_into().ok()<span class="question-mark">?</span>;
 <a href=#138 id=138 data-nosnippet>138</a>    <span class="kw">let </span>end = START.checked_add(usize::try_from(u32::from_be_bytes(len)).ok()<span class="question-mark">?</span>)<span class="question-mark">?</span>;
