@@ -887,6 +887,20 @@ async fn an_unlock_before_the_subsystem_runs_is_taken_up(tag: &str, yields: usiz
             ops: Operation::Stop.bit()
         }]
     );
+    // The blocking claim publishes stop permission before startup reports
+    // ready. Keep the early unlock above, then stop the running subsystem.
+    let mut state = handle.subscribe();
+    let ready = tokio::time::timeout(
+        std::time::Duration::from_secs(60),
+        state.wait_for(|s| matches!(s, crate::lifecycle::AgentState::Running)),
+    )
+    .await
+    .is_ok_and(|observed| observed.is_ok());
+    assert!(
+        ready,
+        "tamper did not become ready after unlock: {:?}",
+        handle.report()
+    );
     let report = handle.shutdown(std::time::Duration::from_secs(60)).await;
     assert!(report.is_clean(), "{report:?}");
 }
