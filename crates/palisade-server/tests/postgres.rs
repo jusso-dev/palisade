@@ -1927,6 +1927,34 @@ async fn recommendation_review_is_tenant_scoped_and_append_only() {
         Err(StoreError::Stale(item.id))
     );
 
+    // A reviewer hold with no guardrail findings survives a database round trip.
+    let mut held = review_item(0x101);
+    let audit = palisade_server::recommend::review::act(
+        &mut held,
+        Action::Hold,
+        "ann",
+        Some("independent review"),
+        now,
+    )
+    .unwrap();
+    store
+        .commit(
+            tenant(a),
+            Step {
+                items: vec![held.clone()],
+                entries: vec![audit.clone()],
+                ..Step::default()
+            },
+        )
+        .await
+        .unwrap();
+    let mut restored = store.item(tenant(a), held.id).await.unwrap().unwrap();
+    assert!(restored.reviewer_hold);
+    assert_eq!(restored.status, Status::Held);
+    assert!(palisade_server::recommend::review::auto_approve(&mut restored, now).is_err());
+    assert_eq!(store.history(tenant(a), held.id).await.unwrap(), [audit]);
+    assert!(store.item(tenant(b), held.id).await.unwrap().is_none());
+
     // An auto-applied change with the item, then its revert.
     let doc: palisade_policy::model::PolicyDocument = serde_json::from_value(serde_json::json!({
         "schema_version": "1.0.0",

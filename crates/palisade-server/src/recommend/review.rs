@@ -156,6 +156,9 @@ pub struct Item {
     pub destination: Destination,
     /// Where it is in review.
     pub status: Status,
+    /// A reviewer requested two human approvals, independent of guardrail severity.
+    #[serde(default)]
+    pub reviewer_hold: bool,
     /// Approvals so far.
     pub approvals: Vec<Approval>,
     /// The reach of a dismissal.
@@ -176,6 +179,12 @@ impl Item {
     #[must_use]
     pub fn worst(&self) -> Option<Severity> {
         guard::worst(&self.guardrails)
+    }
+
+    fn has_reviewer_hold(&self) -> bool {
+        // Older items only carried status. A hold without a holding guardrail
+        // was placed by a person.
+        self.reviewer_hold || (self.status == Status::Held && self.worst() != Some(Severity::Hold))
     }
 }
 
@@ -413,9 +422,12 @@ pub fn intake(
                 if changed {
                     item.approvals.clear();
                     // A reviewer can hold a proposal even when no guardrail did.
-                    if i.status != Status::Held || i.worst() == Some(Severity::Hold) {
-                        item.status = status;
-                    }
+                    item.reviewer_hold = i.has_reviewer_hold();
+                    item.status = if item.reviewer_hold {
+                        Status::Held
+                    } else {
+                        status
+                    };
                 }
                 // Only a change in content rewrites the item: a new run on
                 // its own is not one.
@@ -452,6 +464,7 @@ pub fn intake(
                     simulation: c.simulation.clone(),
                     destination: c.destination.clone(),
                     status,
+                    reviewer_hold: false,
                     approvals: Vec::new(),
                     dismiss_scope: None,
                     change: None,
@@ -519,6 +532,7 @@ pub fn act(
     let from = item.status;
     let refuse = |name: &'static str| ReviewError::Transition { from, action: name };
     let mut next = item.clone();
+    next.reviewer_hold = item.has_reviewer_hold();
     match &action {
         Action::Approve => {
             if !matches!(from, Status::Proposed | Status::Held) {
@@ -528,7 +542,8 @@ pub fn act(
                 return Err(e);
             }
             check_reason(reason, false)?;
-            let needs_two = from == Status::Held || item.worst() == Some(Severity::Hold);
+            let needs_two =
+                from == Status::Held || next.reviewer_hold || item.worst() == Some(Severity::Hold);
             if item
                 .approvals
                 .iter()
@@ -555,10 +570,13 @@ pub fn act(
             next.approvals.clear();
         }
         Action::Hold => {
-            if !matches!(from, Status::Proposed | Status::Approved) {
+            if !matches!(from, Status::Proposed | Status::Approved)
+                && (from != Status::Held || next.reviewer_hold)
+            {
                 return Err(refuse("hold"));
             }
             check_reason(reason, true)?;
+            next.reviewer_hold = true;
             next.status = Status::Held;
             next.approvals.clear();
         }
@@ -576,9 +594,10 @@ pub fn act(
                 return Err(refuse("restore"));
             }
             check_reason(reason, false)?;
-            next.status = match next.worst() {
-                Some(Severity::Hold) => Status::Held,
-                _ => Status::Proposed,
+            next.status = if next.reviewer_hold || next.worst() == Some(Severity::Hold) {
+                Status::Held
+            } else {
+                Status::Proposed
             };
             next.dismiss_scope = None;
         }
@@ -614,13 +633,15 @@ pub fn edit(
             action: "edit",
         });
     }
+    item.reviewer_hold = item.has_reviewer_hold();
     item.rules = rules;
     item.guardrails = guardrails;
     item.simulation = simulation;
     item.approvals.clear();
-    item.status = match item.worst() {
-        Some(Severity::Hold) => Status::Held,
-        _ => Status::Proposed,
+    item.status = if item.reviewer_hold || item.worst() == Some(Severity::Hold) {
+        Status::Held
+    } else {
+        Status::Proposed
     };
     Ok(entry(
         item,
@@ -920,6 +941,8 @@ pub fn auto_select(items: &[Item], settings: &AutoApply, applied_last_day: usize
             .filter(|s| *s >= Severity::Hold || (*s == Severity::Warn && !settings.allow_warnings))
         {
             Some(format!("a guardrail result of {s:?}"))
+        } else if i.status == Status::Held || i.reviewer_hold {
+            Some("a reviewer requested two approvals".to_owned())
         } else if !settings.identities.contains(&i.identity) {
             Some(format!("{:?} rules are not auto-applied", i.identity))
         } else if i.destination.global && !settings.allow_global {
@@ -962,7 +985,7 @@ pub fn auto_approve(item: &mut Item, now: Timestamp) -> Result<AuditEntry, Revie
     if let Some(e) = blocked(item) {
         return Err(e);
     }
-    if item.worst() == Some(Severity::Hold) {
+    if from == Status::Held || item.reviewer_hold || item.worst() == Some(Severity::Hold) {
         return Err(ReviewError::SecondApprover);
     }
     item.approvals.push(Approval {

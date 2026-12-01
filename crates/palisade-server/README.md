@@ -466,7 +466,9 @@ items (`intake`): `proposed`, or `held` when a guardrail holds them. Recommendat
 dismissal hides, or that were already decided, are left out. Reviewers `approve`, `reject`, `hold`,
 `dismiss` (scope: this recommendation, its cluster, or its files forever) and `restore`; reject,
 hold, dismiss and revert need a reason. An item with a `block` result can never be approved. A held
-item needs two approvals by different people. Editing an item clears its approvals. Every action
+item needs two approvals by different people. A reviewer can request a hold with a reason
+through the development review action endpoint. It survives edits, subsequent recommendation
+runs and dismissal followed by restoration. Editing an item clears its approvals. Every action
 returns an attributed history entry carrying the guardrail and replay summary at the time.
 `apply` puts approved items into one draft, with `approved_by`, `approved_at` and a justification
 on each rule; `revert` undoes a recorded change with a forward draft.
@@ -474,7 +476,7 @@ on each rule; `revert` undoes a recorded change with a forward draft.
 Auto-apply is **off by default** (`Mode::Disabled`) and opt-in per group (`Mode::AutoApply`). It
 picks only items that:
 
-- have no `block` or `hold` result (and no `warn` result, unless allowed);
+- have neither a reviewer hold nor a `block` or `hold` guardrail result (warnings require opt-in);
 - use hash or publisher + product + version rules (settings naming any weaker identity are
   refused);
 - go to a named destination group (the global group only if allowed);

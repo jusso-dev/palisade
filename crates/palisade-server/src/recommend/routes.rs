@@ -12,7 +12,7 @@
 //! - `GET /dev/v1/recommendations/{id}`: returns one item and its audit
 //!   history.
 //! - `POST /dev/v1/recommendations/{id}/act`: performs a review action
-//!   (`approve`, `reject`, `dismiss`, `restore`) with optimistic revision
+//!   (`approve`, `reject`, `hold`, `dismiss`, `restore`) with optimistic revision
 //!   locking on [`ReviewStore::commit`].
 
 use std::collections::BTreeMap;
@@ -329,6 +329,7 @@ async fn act_on_recommendation(
     let action = match req.action.as_str() {
         "approve" => Action::Approve,
         "reject" => Action::Reject,
+        "hold" => Action::Hold,
         "dismiss" => Action::Dismiss {
             scope: req.dismiss_scope.unwrap_or(DismissScope::Recommendation),
         },
@@ -336,7 +337,7 @@ async fn act_on_recommendation(
         _ => {
             return problem(
                 StatusCode::BAD_REQUEST,
-                "action must be one of: approve, reject, dismiss, restore",
+                "action must be one of: approve, reject, hold, dismiss, restore",
             );
         }
     };

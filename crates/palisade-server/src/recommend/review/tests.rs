@@ -158,6 +158,100 @@ fn a_held_item_needs_two_different_approvers() {
 }
 
 #[test]
+fn reviewer_hold_survives_refresh_edits_and_restore_and_prevents_auto_apply() {
+    let recommendations = recs();
+    let mut first = items(vec![hold()]).remove(0);
+    act(
+        &mut first,
+        Action::Hold,
+        "ann",
+        Some("verify evidence"),
+        at(20),
+    )
+    .unwrap();
+    act(&mut first, Action::Approve, "ann", None, at(21)).unwrap();
+    let refreshed = intake(
+        std::slice::from_ref(&first),
+        &checked(&recommendations, vec![]),
+        uuid(901),
+        at(22),
+        &mut ids(),
+    );
+    let mut item = refreshed
+        .items
+        .into_iter()
+        .find(|i| i.id == first.id)
+        .unwrap();
+    assert_eq!(item.status, Status::Held);
+    assert!(item.approvals.is_empty());
+    assert!(item.guardrails.is_empty());
+    let rules = item.rules.clone();
+    edit(&mut item, rules, vec![], Some(clean()), "ann", at(23)).unwrap();
+    act(
+        &mut item,
+        Action::Dismiss {
+            scope: DismissScope::Recommendation,
+        },
+        "ann",
+        Some("verify later"),
+        at(24),
+    )
+    .unwrap();
+    act(&mut item, Action::Restore, "ann", None, at(25)).unwrap();
+    let before = item.clone();
+    assert_eq!(
+        auto_approve(&mut item, at(26)),
+        Err(ReviewError::SecondApprover)
+    );
+    assert!(
+        auto_apply(
+            &doc(),
+            std::slice::from_mut(&mut item),
+            &auto_on(),
+            0,
+            at(26),
+            &mut ids()
+        )
+        .unwrap()
+        .is_none()
+    );
+    assert_eq!(item, before);
+    act(&mut item, Action::Approve, "ann", None, at(27)).unwrap();
+    assert_eq!(item.status, Status::Held);
+    assert_eq!(
+        act(&mut item, Action::Approve, " ANN ", None, at(28)),
+        Err(ReviewError::SecondApprover)
+    );
+    act(&mut item, Action::Approve, "bob", None, at(29)).unwrap();
+    assert_eq!(item.status, Status::Approved);
+}
+
+#[test]
+fn previously_stored_manual_hold_survives_a_new_guardrail_and_its_removal() {
+    let recs = recs();
+    let first = items(vec![]).remove(0);
+    let mut old = serde_json::to_value(&first).unwrap();
+    old.as_object_mut().unwrap().remove("reviewer_hold");
+    old["status"] = json!("held");
+    let mut stored: Item = serde_json::from_value(old).unwrap();
+    for results in [vec![hold()], vec![]] {
+        stored = intake(
+            std::slice::from_ref(&stored),
+            &checked(&recs, results),
+            uuid(901),
+            at(22),
+            &mut ids(),
+        )
+        .items
+        .into_iter()
+        .find(|i| i.id == first.id)
+        .unwrap();
+        assert_eq!(stored.status, Status::Held);
+        assert!(stored.reviewer_hold);
+    }
+}
+
+#[test]
 fn a_clean_item_needs_one_approval_and_reviewers_are_attributed() {
     let mut i = items(vec![]).remove(0);
     let e = act(&mut i, Action::Approve, " ann ", None, at(20)).unwrap();
@@ -203,7 +297,13 @@ fn reject_hold_and_dismiss_need_a_reason() {
         Err(ReviewError::Transition { .. })
     ));
     act(&mut i, Action::Restore, "cat", None, at(23)).unwrap();
-    assert_eq!(i.status, Status::Proposed);
+    assert_eq!(i.status, Status::Held);
+    assert!(i.approvals.is_empty());
+
+    let mut unheld = items(vec![]).remove(0);
+    act(&mut unheld, Action::Reject, "bob", Some("not ours"), at(21)).unwrap();
+    act(&mut unheld, Action::Restore, "cat", None, at(23)).unwrap();
+    assert_eq!(unheld.status, Status::Proposed);
 }
 
 #[test]
