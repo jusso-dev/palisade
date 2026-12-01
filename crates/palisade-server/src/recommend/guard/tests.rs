@@ -82,6 +82,7 @@ fn g001_user_writable_paths_are_blocked() {
 #[test]
 fn g002_broad_paths_and_untrusted_shares_are_blocked() {
     for (op, p) in [
+        ("equals", r"C:\"),
         ("wildcard", r"C:\*"),
         ("wildcard", r"C:\Program Files\*"),
         ("starts_with", r"D:\Apps"),
@@ -196,24 +197,32 @@ fn floors_cannot_be_lowered_through_settings() {
     let mut s = Settings::default();
     for id in GuardId::ALL {
         assert!(id.floor() <= id.default_severity(), "{id:?}");
-        if id.floor() > Severity::Warn {
-            let e = s.set_severity(id, Severity::Warn).unwrap_err();
-            assert_eq!(
-                e,
-                SettingsError::BelowFloor {
+        for severity in [Severity::Warn, Severity::Hold, Severity::Block] {
+            let severities = std::collections::BTreeMap::from([(id, severity)]);
+            let config = serde_json::from_value::<Settings>(json!({ "severities": severities }));
+            let stored = Settings {
+                severities,
+                ..Settings::default()
+            };
+            let expected = if severity < id.floor() {
+                Err(SettingsError::BelowFloor {
                     id,
-                    floor: id.floor()
-                }
+                    floor: id.floor(),
+                })
+            } else {
+                Ok(())
+            };
+            assert_eq!(s.set_severity(id, severity), expected);
+            assert_eq!(
+                config.as_ref().err().map(ToString::to_string),
+                expected.as_ref().err().map(ToString::to_string)
             );
+            assert_eq!(stored.check(), expected);
+            assert_eq!(stored.severity(id), severity.max(id.floor()));
         }
         assert!(!id.rationale().is_empty());
         assert!(id.code().starts_with('G'));
     }
-    // Stored settings below a floor are refused, and never used.
-    let stored: Settings =
-        serde_json::from_value(json!({"severities": {"user_writable_path": "warn"}})).unwrap();
-    assert!(stored.check().is_err());
-    assert_eq!(stored.severity(GuardId::UserWritablePath), Severity::Block);
     // Raising is always allowed; lowering to the floor too.
     s.set_severity(GuardId::ExcessiveScope, Severity::Block)
         .unwrap();
@@ -365,6 +374,14 @@ fn g015_g016_the_replay_must_run_and_stay_within_scope() {
         ids_of(&check(&rec, &ctx(&ev, &dest, Some(&empty), None), &s)),
         [GuardId::SimulationUnavailable]
     );
+    let partial = Simulation {
+        unreplayable: 1,
+        ..replayed()
+    };
+    assert_eq!(
+        ids_of(&check(&rec, &ctx(&ev, &dest, Some(&partial), None), &s)),
+        [GuardId::SimulationUnavailable]
+    );
     let wide = Simulation {
         outside: vec!["sha256:ee".into()],
         ..replayed()
@@ -475,6 +492,12 @@ fn path_proposals_check_every_sighting() {
     ev.sightings.get_mut(&sha(1)).unwrap()[1].fixed_volume = Some(false);
     let r = check_proposal(&rec, &path, &ctx(&ev, &dest, Some(&sim), None), &s);
     assert_eq!(ids_of(&r), [GuardId::UserWritablePath, GuardId::BroadPath]);
+    ev.sightings.remove(&sha(1));
+    let missing = check_proposal(&rec, &path, &ctx(&ev, &dest, Some(&sim), None), &s);
+    assert_eq!(
+        ids_of(&missing),
+        [GuardId::UserWritablePath, GuardId::BroadPath]
+    );
 }
 
 // G007 and the replay, against a real policy.

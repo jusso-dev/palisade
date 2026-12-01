@@ -13,7 +13,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use palisade_proto::comms::repo::{IdentityContent, Observation};
 use palisade_proto::events::{
-    DeviceType, Event, EventType, HostId, Outcome, Sha256Hex, Timestamp, Uuid7,
+    DeviceType, Event, EventType, HostId, ObjectType, Outcome, Sha256Hex, Timestamp, Uuid7,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -455,6 +455,47 @@ impl Evidence {
                 self.add_identity(sha, &identity.content);
             }
         }
+    }
+
+    /// A learning observation is a sighting. Counting it as a run would invent execution history.
+    pub(crate) fn add_learning_sighting(&mut self, event: &Event) {
+        let (EventType::LearningItem, Some(learning), Some(file)) =
+            (event.event_type, &event.learning, &event.file)
+        else {
+            return;
+        };
+        let Some(hash) = file.hashes.sha256 else {
+            return;
+        };
+        self.add_sighting(
+            hash,
+            Sighting {
+                device: event.host.id,
+                path: file
+                    .path_normalised
+                    .as_ref()
+                    .or(file.path.as_ref())
+                    .map(|p| p.as_str().to_owned()),
+                fixed_volume: file.device_type.map(|v| v == DeviceType::Fixed),
+                user_writable: file.user_writable_location,
+                first_seen: Some(learning.first_seen),
+            },
+        );
+        let (kind, script_kind) = match file.object_type {
+            Some(ObjectType::Executable) => (FileKind::Exe, None),
+            Some(ObjectType::Library) => (FileKind::Dll, None),
+            Some(ObjectType::Driver) => (FileKind::Driver, None),
+            Some(ObjectType::Installer) => (FileKind::Installer, None),
+            Some(ObjectType::PackagedApp) => (FileKind::Package, None),
+            Some(ObjectType::Script(kind)) => (FileKind::Script, Some(kind.as_str().to_owned())),
+            _ => return,
+        };
+        self.files.entry(hash).or_insert_with(|| FileFacts {
+            sha256: Some(hash),
+            kind: Some(kind),
+            script_kind,
+            ..FileFacts::default()
+        });
     }
 
     /// Adds a stored identity.

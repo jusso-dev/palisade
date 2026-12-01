@@ -1679,7 +1679,7 @@ fn learning_and_request_events_link_to_one_subject_without_inventing_executions(
         }),
     );
     let mut ev = Evidence::default();
-    context::add_learning_sighting(&mut ev, &learning);
+    ev.add_learning_sighting(&learning);
     let mut scan = run_scan(&ev, None, at(DAY_SECS));
     context::link_events(&mut scan, &[request, learning.clone()]);
     assert_eq!(scan.coverage.files_detected, 1);

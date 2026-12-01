@@ -1,52 +1,8 @@
 //! Learning results and approval requests carry file hashes. Joins preserve one row per subject.
 use super::{EvidenceSource, Item, Kind, NotLearnedEvidence, scan::Scan};
-use crate::apps::{Evidence, FileFacts, FileKind, Sighting};
 use crate::recommend::review;
-use palisade_proto::events::{
-    DeviceType, Event, EventType, LearningStatus, ObjectType, Sha256Hex, Uuid7,
-};
+use palisade_proto::events::{Event, EventType, LearningStatus, Sha256Hex, Uuid7};
 use std::collections::{BTreeMap, BTreeSet};
-
-/// A learning observation is a sighting. Counting it as a run would invent execution history.
-pub(super) fn add_learning_sighting(evidence: &mut Evidence, event: &Event) {
-    let (EventType::LearningItem, Some(learning), Some(file)) =
-        (event.event_type, &event.learning, &event.file)
-    else {
-        return;
-    };
-    let Some(hash) = file.hashes.sha256 else {
-        return;
-    };
-    evidence.add_sighting(
-        hash,
-        Sighting {
-            device: event.host.id,
-            path: file
-                .path_normalised
-                .as_ref()
-                .or(file.path.as_ref())
-                .map(|p| p.as_str().to_owned()),
-            fixed_volume: file.device_type.map(|v| v == DeviceType::Fixed),
-            user_writable: file.user_writable_location,
-            first_seen: Some(learning.first_seen),
-        },
-    );
-    let (kind, script_kind) = match file.object_type {
-        Some(ObjectType::Executable) => (FileKind::Exe, None),
-        Some(ObjectType::Library) => (FileKind::Dll, None),
-        Some(ObjectType::Driver) => (FileKind::Driver, None),
-        Some(ObjectType::Installer) => (FileKind::Installer, None),
-        Some(ObjectType::PackagedApp) => (FileKind::Package, None),
-        Some(ObjectType::Script(kind)) => (FileKind::Script, Some(kind.as_str().to_owned())),
-        _ => return,
-    };
-    evidence.files.entry(hash).or_insert_with(|| FileFacts {
-        sha256: Some(hash),
-        kind: Some(kind),
-        script_kind,
-        ..FileFacts::default()
-    });
-}
 
 pub(super) fn link_events(scan: &mut Scan, events: &[Event]) {
     let mut learning = BTreeMap::new();

@@ -768,7 +768,9 @@ The optional inbox test reads the [published evaluator inventory](https://github
 It verifies the uncompressed digest before using the file identities. Use a local copy of the archive.
 
 ```sh
+curl -fsSLo evaluator-inventory.json.gz https://raw.githubusercontent.com/jusso-dev/palisade-catalogue/91f8a2e9346fc598441bcd33732a12057e877289/pilot/native/held-out-windows-2022/evaluator-inventory.json.gz
 gzip -dc evaluator-inventory.json.gz > evaluator-inventory.json
+# Uncompressed SHA-256: 005492ecbb389f3532237f568496093d16824851d95c9878bb187c34736ea91d
 PAL_INBOX_PILOT="$PWD/evaluator-inventory.json" cargo test -p palisade-server --lib held_out_native_inventory_bulk_triage -- --ignored --nocapture
 ```
 
@@ -776,3 +778,61 @@ The single image has 707 native registrations. Of these, 652 have file identitie
 Starting with an empty policy, grouping and triage produced 465 applications and 11 fallback subjects, including 66 multi-file subjects.
 The test selected 50 applications in the low inbox priority band, covering 106 files. This band measures triage priority. The capture supplies no catalogue risk assessment for these grouped subjects.
 Every recommendation hit the low-evidence and unavailable-simulation guardrails. After two test reviewers approved each held item, one test policy revision explicitly decided all 50 applications. The readiness report contained 50 of 476 subjects decided and 426 unmanaged. A separate test revision explicitly denied the remaining 426 subjects by hash. All 653 files and all 476 subjects then had explicit policy decisions. Readiness reported 100% application coverage and zero ready devices. The image supplied zero execution events. Every policy decision in this scenario is simulated.
+
+### Recommendation review acceptance (#75)
+
+The held-out inventory test above also runs opt-in auto-apply on the 50 reviewed
+recommendations. All 50 hit G013 and G016. Zero items qualify, zero auto
+approvals are recorded and no automatic draft is created. Dismissing a
+recommendation hides its stable key on regeneration. Restoring it returns
+the same review ID with its guardrail hold. Two test reviewers then approve
+each item. Reverting their draft restores the starting coverage over all 653
+files. The serialized document matches byte for byte after accounting for
+the forward revision increment.
+
+For the positive auto-apply path, the server tests use nine protocol fixture
+events across two devices and three days. The recommender produces three
+hash recommendations. The real guardrail and simulation APIs replay all
+nine events for each proposal. A limit of two creates one draft with two
+items and a pair of attributed approve/apply history entries for each.
+The test exercises the kill switch, a stale daily-budget read and a full-run
+revert. The three evaluator decisions match the starting policy. Serialized
+policy revisions are 2, 3 and 4. Comparing revisions 2 and 4 gives a
+one-field difference in `policy.revision`.
+
+```sh
+cargo test --locked -p palisade-server --lib recommend::
+cargo test --locked -p palisade-server --test enrol inbox_approval_respects_a_file_dismissal
+# With PALISADE_TEST_DATABASE_ADMIN_URL set to a disposable local Postgres 16+:
+cargo test --locked -p palisade-server --test postgres recommendation_review_is_tenant_scoped_and_append_only
+```
+
+The HTTP test places a file dismissal past the first 1,000 review items.
+Both bulk preview and commit refuse the overlapping live proposal until a
+reviewer restores the dismissal. The Postgres test races two automatic changes
+for the last daily slot and verifies the durable count. Guardrail tests exercise
+all three severity settings for each implemented guardrail through the setter
+and serialized configuration.
+
+The public inventory leaves positive pilot acceptance open. Measuring it needs
+recorded execution events, group and device membership, observation dates,
+file identities and the policy in force for the same pilot. At least one
+recommendation must qualify with the normal guardrails. To observe a cap,
+the pilot must also contain more eligible items than the configured budget.
+
+#### Requirement audit
+
+| Issue #75 requirement | Current implementation and remaining work |
+| --- | --- |
+| Guardrails at every rule origin | Recommendation runs, inbox proposals and baseline imports use the server checker. Policy analysis and learning have their own safety checks. A shared guardrail entry point for manual authoring, general policy import, learning promotion and CLI lint remains open. |
+| G001–G004 | G001 checks known writable paths, supplied scanner directories and sighting ACLs. The MachineKeys directory depends on scanner input. G002 checks wildcard depth, roots, share trust and volume type. G004 checks weak name identities. G003 needs executable parent/grandparent identity in the policy model and the trusted-launcher registry. |
+| G005–G010 | G005/G005b support tenant broad-trust and restricted publisher lists. The restricted list defaults to empty. G006 checks masquerade scores. Advisory reputation and the unsigned, single-device unknown-reputation warning remain open. G007 checks policy denies and replay overrides. G008 checks repository over-match. G009 rejects weak hashes. G010 uses a configured publisher list and needs revoked-leaf and timestamp-aware expiry evidence. |
+| G011–G014 and custom predicates | Driver path, excessive scope, low evidence and developer artifact checks have fixtures. G013 also accepts administrative assertions. Organisation-defined predicates remain open. |
+| Queue and review | The development API lists by status and returns history. Inbox supports scoped views, bulk actions with combined replay, identity and allowlist selection. The recommendation queue still needs authenticated administration, group/trust/risk/application/category filters and console views. |
+| Review actions and history | Approval, reasoned hold/reject/dismiss, three dismissal scopes, restore and two distinct approvers for a hold have core support. Editing clears approvals. Generated rules have names and review dates. Review-time name/date editing, configured second-approval guard IDs, and policy-editor integration of review history remain open. |
+| Auto-apply | The owner-approved Rust workflow defaults to disabled, checks an explicit group, restricts identities, enforces limits and builds a validated draft. Remaining integration includes stored group settings and execution, application destinations, numeric risk thresholds, digest delivery and individual undo within a multi-item change. The existing undo takes all items in the change. |
+| Transparency | The server documents IDs, severities and floors and exposes rationales in code. Review history stores the evaluated findings and replay summary. Console explanations and per-rule evaluation history across all origins remain open. |
+
+The [owner decision](https://github.com/jusso-dev/palisade/issues/75#issuecomment-7261711741)
+retains the strongest identities and the separate publish step. The development
+recommendation run endpoint supplies no replay and does not schedule auto-apply.

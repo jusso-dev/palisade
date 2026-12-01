@@ -39,7 +39,9 @@
 
 use std::collections::BTreeSet;
 
-use palisade_policy::model::{Metadata, PolicyDocument, Rule, RuleMetadata};
+use palisade_policy::model::{
+    Field, Match, Metadata, Operator, PolicyDocument, Rule, RuleMetadata,
+};
 use palisade_proto::events::{Sha256Hex, Timestamp, Uuid7};
 use serde::{Deserialize, Serialize};
 
@@ -496,6 +498,10 @@ fn check_actor(actor: &str) -> Result<(), ReviewError> {
     if n == 0 || n > MAX_ACTOR_CHARS || actor.chars().any(char::is_control) {
         return Err(ReviewError::Actor);
     }
+    if actor.trim().eq_ignore_ascii_case(AUTO_ACTOR) || actor.trim().eq_ignore_ascii_case("engine")
+    {
+        return Err(ReviewError::Actor);
+    }
     Ok(())
 }
 
@@ -536,9 +542,7 @@ pub fn act(
     now: Timestamp,
 ) -> Result<AuditEntry, ReviewError> {
     check_actor(actor)?;
-    if actor.trim().eq_ignore_ascii_case(AUTO_ACTOR) || actor.trim() == "engine" {
-        return Err(ReviewError::Actor);
-    }
+
     let from = item.status;
     let refuse = |name: &'static str| ReviewError::Transition { from, action: name };
     let mut next = item.clone();
@@ -739,6 +743,16 @@ pub fn apply(
     new_id: &mut dyn FnMut() -> Uuid7,
 ) -> Result<(ChangeRecord, Vec<AuditEntry>), ReviewError> {
     check_actor(actor)?;
+    apply_approved(doc, items, actor.trim(), now, new_id)
+}
+
+fn apply_approved(
+    doc: &PolicyDocument,
+    items: &mut [Item],
+    actor: &str,
+    now: Timestamp,
+    new_id: &mut dyn FnMut() -> Uuid7,
+) -> Result<(ChangeRecord, Vec<AuditEntry>), ReviewError> {
     if items.is_empty() {
         return Err(ReviewError::Items("nothing to apply".to_owned()));
     }
@@ -942,6 +956,40 @@ pub struct Selection {
     pub skipped: Vec<(Uuid7, String)>,
 }
 
+// An edit can replace a rule without changing the item's original identity label.
+// Accept only the constrained rule shapes generated for automatic recommendations.
+fn matches_auto_identity(item: &Item) -> bool {
+    !item.rules.is_empty()
+        && item
+            .rules
+            .iter()
+            .all(|r| match (&item.identity, &r.match_) {
+                (Identity::Hash, Match::Criterion(c)) => {
+                    c.field == Field::HashSha256
+                        && c.operator == Operator::Equals
+                        && !c.values.is_empty()
+                        && c.values.iter().all(|value| {
+                            value
+                                .parse::<Sha256Hex>()
+                                .is_ok_and(|hash| item.files.contains(&hash))
+                        })
+                }
+                (Identity::PublisherProductVersion, Match::All(all)) => [
+                    (Field::SignerPublisher, Operator::Equals),
+                    (Field::MetaProductName, Operator::Equals),
+                    (Field::MetaFileVersion, Operator::VersionGe),
+                ]
+                .iter()
+                .all(|(field, op)| {
+                    all.iter().any(|m| {
+                        matches!(m, Match::Criterion(c) if c.field == *field && c.operator == *op
+                    && c.values.len() == 1 && c.signer.is_none())
+                    })
+                }),
+                _ => false,
+            })
+}
+
 /// Picks the items auto-apply may apply now. `applied_last_day` is how
 /// many items auto-apply applied in the last 24 hours. Settings that do
 /// not [`AutoApply::check`] pick nothing.
@@ -965,7 +1013,7 @@ pub fn auto_select(items: &[Item], settings: &AutoApply, applied_last_day: usize
             Some(format!("a guardrail result of {s:?}"))
         } else if i.status == Status::Held || i.has_reviewer_hold() {
             Some("a reviewer requested two approvals".to_owned())
-        } else if !settings.identities.contains(&i.identity) {
+        } else if !settings.identities.contains(&i.identity) || !matches_auto_identity(i) {
             Some(format!("{:?} rules are not auto-applied", i.identity))
         } else if i.destination.global && !settings.allow_global {
             Some("the global group is not an auto-apply destination".to_owned())
@@ -975,8 +1023,14 @@ pub fn auto_select(items: &[Item], settings: &AutoApply, applied_last_day: usize
             .is_some_and(|g| settings.destinations.contains(&g))
         {
             Some("the destination is not an auto-apply destination".to_owned())
-        } else if i.simulation.as_ref().is_none_or(|s| s.events == 0) {
-            Some("the change was not replayed".to_owned())
+        } else if i.simulation.as_ref().is_none_or(|s| {
+            s.events == 0
+                || s.unreplayable > 0
+                || !s.outside.is_empty()
+                || s.newly_blocked > 0
+                || s.overrides_deny > 0
+        }) {
+            Some("a complete, in-scope replay is required".to_owned())
         } else if out.chosen.len() >= budget {
             Some("over the auto-apply limit".to_owned())
         } else {
@@ -1054,7 +1108,7 @@ pub fn auto_apply(
     for i in &mut picked {
         entries.push(auto_approve(i, now)?);
     }
-    let (record, applied) = apply(doc, &mut picked, AUTO_ACTOR, now, new_id)?;
+    let (record, applied) = apply_approved(doc, &mut picked, AUTO_ACTOR, now, new_id)?;
     entries.extend(applied);
     for p in &picked {
         if let Some(i) = items.iter_mut().find(|i| i.id == p.id) {
@@ -1064,6 +1118,7 @@ pub fn auto_apply(
     Ok(Some((
         selection,
         store::Step {
+            max_per_day: Some(settings.max_per_day),
             changes: vec![record],
             items: picked,
             entries,

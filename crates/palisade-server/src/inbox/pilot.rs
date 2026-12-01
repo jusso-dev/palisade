@@ -47,6 +47,55 @@ fn native_inventory() -> Evidence {
     ev
 }
 
+fn checked_inventory<'a>(
+    recommendations: &'a [crate::recommend::Recommendation],
+    ev: &Evidence,
+    validated: &palisade_policy::validate::ValidatedPolicy,
+    evaluator: &Evaluator<'_>,
+    destination: &Destination,
+    fresh: &mut dyn FnMut() -> Uuid7,
+) -> Vec<review::Checked<'a>> {
+    recommendations
+        .iter()
+        .map(|rec| {
+            let simulation = guard::simulate(
+                validated,
+                &rec.chosen.rules,
+                &rec.evidence.files.iter().copied().collect(),
+                &[],
+                fresh,
+            )
+            .unwrap();
+            let context = guard::Context {
+                evidence: ev,
+                current: Some(evaluator),
+                destination,
+                simulation: Some(&simulation),
+                catalogue: None,
+                malicious_files: None,
+                provenance: None,
+            };
+            let guardrails = guard::check(rec, &context, &guard::Settings::default());
+            assert!(
+                guardrails
+                    .iter()
+                    .any(|g| g.id == guard::GuardId::LowEvidence)
+            );
+            assert!(
+                guardrails
+                    .iter()
+                    .any(|g| g.id == guard::GuardId::SimulationUnavailable)
+            );
+            review::Checked {
+                recommendation: rec,
+                guardrails,
+                simulation: Some(simulation),
+                destination: destination.clone(),
+            }
+        })
+        .collect()
+}
+
 #[test]
 #[ignore = "requires the public native pilot archive; see docs/testing.md"]
 fn held_out_native_inventory_bulk_triage() {
@@ -121,47 +170,80 @@ fn held_out_native_inventory_bulk_triage() {
         global: false,
         devices: 1,
     };
-    let checked: Vec<_> = recs
-        .recommendations
-        .iter()
-        .map(|rec| {
-            let simulation = guard::simulate(
-                &validated,
-                &rec.chosen.rules,
-                &rec.evidence.files.iter().copied().collect(),
-                &[],
-                &mut fresh,
-            )
-            .unwrap();
-            let context = guard::Context {
-                evidence: &ev,
-                current: Some(&evaluator),
-                destination: &destination,
-                simulation: Some(&simulation),
-                catalogue: None,
-                malicious_files: None,
-                provenance: None,
-            };
-            let guardrails = guard::check(rec, &context, &guard::Settings::default());
-            assert!(
-                guardrails
-                    .iter()
-                    .any(|g| g.id == guard::GuardId::LowEvidence)
-            );
-            assert!(
-                guardrails
-                    .iter()
-                    .any(|g| g.id == guard::GuardId::SimulationUnavailable)
-            );
-            review::Checked {
-                recommendation: rec,
-                guardrails,
-                simulation: Some(simulation),
-                destination: destination.clone(),
-            }
-        })
-        .collect();
+    let checked = checked_inventory(
+        &recs.recommendations,
+        &ev,
+        &validated,
+        &evaluator,
+        &destination,
+        &mut fresh,
+    );
     let mut reviews = review::intake(&[], &checked, uuid(900), now, &mut fresh).items;
+    // The capture has no execution stream to replay, even after explicit opt-in.
+    let enabled = review::AutoApply {
+        mode: review::Mode::AutoApply,
+        destinations: [group_id()].into(),
+        ..review::AutoApply::default()
+    };
+    assert!(!reviews.is_empty());
+    assert!(
+        review::auto_apply(&base, &mut reviews, &enabled, 0, now, &mut fresh)
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        reviews
+            .iter()
+            .all(|item| item.status == review::Status::Held
+                && item.approvals.is_empty()
+                && item.change.is_none())
+    );
+    // Regenerate rule IDs on a second run over the same inventory. Suppression uses the review key.
+    let first_id = reviews[0].id;
+    let first_key = reviews[0].key.clone();
+    review::act(
+        &mut reviews[0],
+        review::Action::Dismiss {
+            scope: review::DismissScope::Recommendation,
+        },
+        "test-reviewer",
+        Some("defer"),
+        now,
+    )
+    .unwrap();
+    let next = recommend(&ev, &apps, Some(&evaluator), &config, now, &mut fresh);
+    let rerun = checked_inventory(
+        &next.recommendations,
+        &ev,
+        &validated,
+        &evaluator,
+        &destination,
+        &mut fresh,
+    );
+    assert_eq!(rerun.len(), checked.len());
+    assert_ne!(
+        rerun[0].recommendation.chosen.rules[0].id,
+        checked[0].recommendation.chosen.rules[0].id
+    );
+    let suppressed = review::intake(&reviews, &rerun, uuid(901), now, &mut fresh);
+    assert_eq!(suppressed.hidden, [first_key]);
+    assert!(!suppressed.items.iter().any(|i| i.id == first_id));
+    review::act(
+        &mut reviews[0],
+        review::Action::Restore,
+        "test-reviewer",
+        None,
+        now,
+    )
+    .unwrap();
+    let restored = review::intake(&reviews, &rerun, uuid(902), now, &mut fresh);
+    assert!(restored.hidden.is_empty());
+    assert!(
+        restored
+            .items
+            .iter()
+            .any(|i| i.id == first_id && i.status == review::Status::Held)
+    );
     for item in &mut selected {
         let linked: Vec<_> = reviews
             .iter()
@@ -178,6 +260,30 @@ fn held_out_native_inventory_bulk_triage() {
     }
     let (change, _) =
         review::apply(&base, &mut reviews, "test-reviewer-2", now, &mut fresh).unwrap();
+    let (back, _, _) = review::revert(
+        &change.change.document,
+        &change,
+        &mut reviews.clone(),
+        "test-reviewer",
+        Some("full-run audit"),
+        now,
+        &mut fresh,
+    )
+    .unwrap();
+    assert_eq!(
+        back.change.document.policy.revision,
+        base.policy.revision + 2
+    );
+    let mut expected = base.clone();
+    expected.policy.revision = back.change.document.policy.revision;
+    assert_eq!(
+        back.change.document.to_json_pretty().unwrap().as_bytes(),
+        expected.to_json_pretty().unwrap().as_bytes()
+    );
+    assert_eq!(
+        run_scan(&ev, Some(&back.change.document), now).coverage,
+        initial.coverage
+    );
     let updated = change.change.document;
     assert_eq!(updated.policy.revision, base.policy.revision + 1);
     let after = run_scan(&ev, Some(&updated), now);

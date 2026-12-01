@@ -1991,6 +1991,108 @@ async fn inbox_signed_filters_use_all_scoped_members_and_preserve_missing_eviden
 }
 
 #[tokio::test]
+async fn inbox_approval_respects_a_file_dismissal_beyond_the_review_list_limit() {
+    use palisade_server::recommend::review::store::{MAX_LIST, ReviewStore as _, Step};
+    use palisade_server::recommend::review::{self, Action, DismissScope, Item};
+    use serde_json::json;
+
+    let env = start().await;
+    let (mtls, device) = enrolled(&env, 41).await;
+    let ev = audited(device, 0, 0, &"cc".repeat(32));
+    let batch = palisade_proto::comms::ingest::write_batch([ev.as_bytes()]);
+    assert_eq!(
+        send(mtls, env.agent, &post("/v1/events", &batch))
+            .await
+            .unwrap()
+            .status,
+        200
+    );
+    let admin = || client(&env, None);
+    let refresh = send(admin(), env.admin, &post("/dev/v1/inbox/refresh", b""))
+        .await
+        .unwrap();
+    assert_eq!(refresh.json()["opened"], 1);
+    let list = send(admin(), env.admin, &get_request("/dev/v1/inbox"))
+        .await
+        .unwrap()
+        .json();
+    let id = &list["items"][0]["id"];
+    let request = |preview| {
+        let body = json!({"items": [id], "actor": "operator", "preview": preview, "action": {"type": "approve"}});
+        post("/dev/v1/inbox/actions", body.to_string().as_bytes())
+    };
+    let preview = send(admin(), env.admin, &request(true))
+        .await
+        .unwrap()
+        .json();
+    let live: Item = serde_json::from_value(preview["review_items"][0].clone()).unwrap();
+    let tenant = TenantId(palisade_server::enrol::dev::DEV_TENANT.parse().unwrap());
+    let mut seed = Vec::new();
+    for n in 0..MAX_LIST {
+        let mut filler = live.clone();
+        filler.id = format!("01900000-0000-7000-8000-{n:012x}").parse().unwrap();
+        filler.key = format!("unrelated-{n}");
+        filler.files.clear();
+        filler.created_at = Timestamp::MIN;
+        seed.push(filler);
+    }
+    // A previously proposed item still exists when a different key covering its file is dismissed.
+    seed.push(live.clone());
+    let mut dismissal = live.clone();
+    dismissal.id = "01910000-0000-7000-8000-000000000001".parse().unwrap();
+    dismissal.key = "earlier-file-recommendation".into();
+    let now = dismissal.created_at;
+    let audit = review::act(
+        &mut dismissal,
+        Action::Dismiss {
+            scope: DismissScope::Files,
+        },
+        "ann",
+        Some("defer"),
+        now,
+    )
+    .unwrap();
+    seed.push(dismissal.clone());
+    env.dev
+        .review
+        .commit(
+            tenant,
+            Step {
+                items: seed,
+                entries: vec![audit],
+                ..Step::default()
+            },
+        )
+        .await
+        .unwrap();
+    for preview in [true, false] {
+        let response = send(admin(), env.admin, &request(preview))
+            .await
+            .unwrap()
+            .json();
+        assert_eq!(response["results"][0]["status"], 422, "{response}");
+    }
+    let restore = post(
+        &format!("/dev/v1/recommendations/{}/act", dismissal.id),
+        br#"{"action":"restore"}"#,
+    );
+    assert_eq!(
+        send(admin(), env.admin, &restore).await.unwrap().status,
+        200
+    );
+    let response = send(admin(), env.admin, &request(false))
+        .await
+        .unwrap()
+        .json();
+    assert_eq!(response["results"][0]["status"], 200, "{response}");
+    assert_eq!(
+        response["results"][0]["item"]["decision"]["review_items"],
+        json!([live.id])
+    );
+    env.running.shutdown().await;
+}
+
+#[tokio::test]
 async fn the_inbox_lists_unhandled_applications_and_approval_goes_through_review() {
     let env = start().await;
     let allowed = "aa".repeat(32);
@@ -3926,7 +4028,7 @@ async fn inbox_requests_an_inventory_only_file_on_its_observed_device() {
     let (mtls, device) = enrolled(&env, 61).await;
     let (_, other_device) = enrolled(&env, 62).await;
     let hash = repo::content_sha256(b"inventory-only test file");
-    let path = r"C:\\Apps\\observed.exe";
+    let path = r"C:\Program Files\Observed\observed.exe";
     let post_json =
         |path: &str, value: serde_json::Value| post(path, &serde_json::to_vec(&value).unwrap());
     let identities = json!({"identities":[{"sha256":hash,"trigger":"inventory","content":{
@@ -3963,6 +4065,21 @@ async fn inbox_requests_an_inventory_only_file_on_its_observed_device() {
         .unwrap()
         .json();
     let id = list["items"][0]["id"].clone();
+    // The same group anchors inbox review keys even if a recommendation run sees no executions.
+    use palisade_server::apps::ApplicationStore as _;
+    let tenant = TenantId(palisade_server::enrol::dev::DEV_TENANT.parse().unwrap());
+    let before = env.dev.applications.list(tenant).await.unwrap();
+    assert_eq!(before.len(), 1);
+    let run = send(
+        admin(),
+        env.admin,
+        &post_json("/dev/v1/recommendations/run", json!({})),
+    )
+    .await
+    .unwrap();
+    assert_eq!(run.status, 200);
+    assert_eq!(run.json()["generated"], 0);
+    assert_eq!(env.dev.applications.list(tenant).await.unwrap(), before);
     let action = |preview, host| {
         post_json(
             "/dev/v1/inbox/actions",
