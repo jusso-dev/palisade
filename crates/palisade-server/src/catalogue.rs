@@ -628,11 +628,12 @@ impl Entry {
                     .iter()
                     .any(|p| eq(&p.pfn, pfn) && eq(&p.publisher, publisher))
             });
-        let installer = f.upgrade_code.as_deref().is_some_and(|u| {
-            i.installers
-                .iter()
-                .any(|x| eq(&x.publisher, publisher) && x.upgrade_codes.iter().any(|c| eq(c, u)))
-        });
+        let installer = f.installer_verified
+            && f.upgrade_code.as_deref().is_some_and(|u| {
+                i.installers.iter().any(|x| {
+                    eq(&x.publisher, publisher) && x.upgrade_codes.iter().any(|c| eq(c, u))
+                })
+            });
         (signer && product) || package || installer
     }
 }

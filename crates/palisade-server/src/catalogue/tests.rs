@@ -235,6 +235,31 @@ fn matching_needs_the_signer_and_product_and_never_the_name() {
 }
 
 #[test]
+fn installer_matches_require_verified_database_content_and_publisher() {
+    let code = "{A59FD20E-8096-42ED-8744-B4D3D0C94E6D}";
+    let mut entry = base().entries.remove(0);
+    entry.identification = Identification {
+        installers: vec![Installer {
+            publisher: "Vendor".into(),
+            upgrade_codes: vec![code.into()],
+        }],
+        ..Default::default()
+    };
+    let mut record = json!({
+        "signing_state": {"status":"computed","value":{"state":"trusted","signer":{"publisher_name":"Vendor"}}},
+        "installer": {"status":"computed","value":{"upgrade_code":code}}
+    });
+    let matches = |r: &Value| entry.matches(&FileFacts::from_map(r.as_object().unwrap()));
+    assert!(!matches(&record));
+    record["installer"]["value"]["signature_valid"] = json!(false);
+    assert!(!matches(&record));
+    record["installer"]["value"]["signature_valid"] = json!(true);
+    assert!(matches(&record));
+    record["signing_state"]["value"]["state"] = json!("untrusted");
+    assert!(!matches(&record));
+}
+
+#[test]
 fn the_highest_cve_uses_the_observed_product_version_and_exact_entry_cpe() {
     let mut c = base();
     let e = &mut c.entries[0];
