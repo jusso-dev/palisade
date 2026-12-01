@@ -44,6 +44,7 @@ fn seeds() -> Vec<(&'static str, Vec<u8>)> {
         uptime_s: 1,
         policy_version: Some(1),
         bundle_hash: None,
+        signature_mode: None,
         trust_version: 1,
         health: HealthSummary::Healthy,
         ips: BoundedVec::default(),

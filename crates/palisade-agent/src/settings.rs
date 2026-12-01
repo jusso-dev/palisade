@@ -120,6 +120,8 @@ impl PolicySettings {
         })?;
         Ok(Self {
             layer: ConfigLayer {
+                policy: None,
+                tamper: None,
                 fail_mode: parsed.fail_mode,
                 safe_mode_behaviour: parsed.safe_mode_behaviour,
                 runtime: parsed.runtime,
@@ -280,6 +282,11 @@ pub fn resolve(
         }
         Some(source) => match ConfigLayer::from_toml(&source.text) {
             Err(e) => OverrideStatus::Invalid(e.to_string()),
+            Ok(layer) if layer.policy.is_some() || layer.tamper.is_some() => {
+                OverrideStatus::Invalid(
+                    "policy cache protection must be set in the install configuration".into(),
+                )
+            }
             Ok(layer) => {
                 let mut next = config.clone();
                 let mut keys = Vec::new();
@@ -326,6 +333,19 @@ fn file_sources(base: &LoadedConfig) -> Vec<&'static str> {
             keys.push(key);
         }
     };
+    check(
+        c.policy.enforcement_strategy != d.policy.enforcement_strategy,
+        "policy.enforcement_strategy",
+    );
+    check(
+        c.policy.signature_mode != d.policy.signature_mode,
+        "policy.signature_mode",
+    );
+    check(
+        c.policy.reverify_interval_secs != d.policy.reverify_interval_secs,
+        "policy.reverify_interval_secs",
+    );
+    check(c.tamper != d.tamper, "tamper.config_read_level");
     check(c.fail_mode != d.fail_mode, "fail_mode");
     check(
         c.safe_mode_behaviour != d.safe_mode_behaviour,
@@ -359,6 +379,22 @@ impl Effective {
             .worker_threads
             .map_or_else(|| "\"auto\"".to_owned(), |n| n.to_string());
         let rows: Vec<(&'static str, String)> = vec![
+            (
+                "policy.enforcement_strategy",
+                format!("{:?}", c.policy.enforcement_strategy),
+            ),
+            (
+                "policy.signature_mode",
+                format!("{:?}", c.policy.signature_mode),
+            ),
+            (
+                "policy.reverify_interval_secs",
+                c.policy.reverify_interval_secs.to_string(),
+            ),
+            (
+                "tamper.config_read_level",
+                c.tamper.config_read_level.to_string(),
+            ),
             ("fail_mode", format!("{:?}", c.fail_mode)),
             (
                 "safe_mode_behaviour",

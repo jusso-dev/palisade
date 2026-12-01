@@ -460,6 +460,9 @@ pub struct CheckIn {
     /// The running bundle's SHA-256 (#225), if a bundle is loaded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bundle_hash: Option<Sha256Hex>,
+    /// Effective signature policy after the dev/group gate. Older agents omit it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature_mode: Option<crate::policy_bundle::SignatureMode>,
     /// The trust version the agent holds, 0 before its first trust set.
     pub trust_version: u64,
     /// The health summary.

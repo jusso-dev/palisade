@@ -346,6 +346,126 @@ fn emergency_facts(enforcement: Enforcement) -> AgentFacts {
 // ---------------------------------------------------------------------------
 
 #[test]
+fn enrolled_cache_migrates_both_generations_and_authenticates_the_detached_signature() {
+    let root = TempDir::new("enrolled-seal");
+    let dir = root.path().join("policy");
+    let protector = SharedProtector(Arc::new(MemoryProtector::new().unwrap()));
+    let make_cache = |encrypted| {
+        let records = Box::new(FileRecordStore::open(root.path().join("record")).unwrap());
+        let mut setup = setup(root.path(), records, EffectiveMode::ENFORCE);
+        setup.store =
+            PolicyStore::for_enrolment(&dir, encrypted, Box::new(protector.clone())).unwrap();
+        PolicyCache::new(setup)
+    };
+    let first = signed(1);
+    let second = signed(2);
+    let legacy = make_cache(false);
+    legacy.load_startup(ts(T0));
+    legacy.activate(&first, ts(T0)).unwrap();
+    legacy.activate(&second, ts(T0)).unwrap();
+    assert_eq!(std::fs::read(dir.join("active")).unwrap(), second);
+    let cache = make_cache(true);
+    assert!(
+        matches!(cache.load_startup(ts(T0)).load, Load::Active { bundle, .. } if bundle.version == 2)
+    );
+    for (name, envelope) in [("active", &second), ("previous", &first)] {
+        let raw = std::fs::read(dir.join(name)).unwrap();
+        let range = super::verify::payload_range(envelope).unwrap();
+        let tail = &envelope[range.end..];
+        assert!(raw.starts_with(b"PLCE"));
+        assert_eq!(&raw[13..13 + tail.len()], tail);
+        assert!(
+            !raw.windows(range.len())
+                .any(|w| w == &envelope[range.clone()])
+        );
+    }
+    assert_eq!(legacy.reverify(ts(T0)), Reverified::Intact);
+    assert!(
+        std::fs::read(dir.join("active"))
+            .unwrap()
+            .starts_with(b"PLCE")
+    );
+    drop(legacy);
+    // A valid unwrap cannot authenticate a changed publisher signature.
+    let mut raw = std::fs::read(dir.join("active")).unwrap();
+    let tail_len = usize::from(u16::from_be_bytes([raw[5], raw[6]]));
+    raw[13 + tail_len - 1] ^= 1;
+    std::fs::write(dir.join("active"), raw).unwrap();
+    drop(cache);
+    let restarted = make_cache(false);
+    assert!(
+        matches!(restarted.load_startup(ts(T0)).load, Load::Previous(bundle) if bundle.version == 1)
+    );
+    // A later level change must not reopen newly injected plaintext.
+    std::fs::write(dir.join("previous"), &first).unwrap();
+    assert_eq!(make_cache(false).load_startup(ts(T0)).load, Load::Emergency);
+}
+
+#[test]
+fn live_reverification_observes_an_administrative_import() {
+    let dir = TempDir::new("import-shared-store");
+    let (service, _) = started(dir.path());
+    service.activate(&signed(1), ts(T0)).unwrap();
+    let (admin, _) = started(dir.path());
+    admin.activate(&signed(3), ts(T0)).unwrap();
+    assert!(matches!(
+        service.reverify(ts(T0)),
+        Reverified::ExternalUpdate(_)
+    ));
+    assert_eq!(version(&service), 3);
+    admin.activate(&signed(5), ts(T0)).unwrap();
+    assert!(matches!(
+        service.activate(&signed(4), ts(T0)),
+        Err(ActivateError::Rejected(Rejection::Rollback))
+    ));
+    assert_eq!(version(&service), 5);
+}
+
+#[test]
+fn protected_storage_failure_remains_emergency_until_a_successful_attach() {
+    let dir = TempDir::new("failed-attach");
+    let c = PolicyCache::unenrolled(EngineConfig::default(), Arc::new(BoundedSink::default()));
+    assert_eq!(c.load_startup(ts(T0)).load, Load::FirstInstall);
+    c.storage_failed(Enforcement::NativeOnly);
+    assert_eq!(c.load_startup(ts(T0)).load, Load::Emergency);
+    assert_eq!(c.status(ts(T0)).enforcement, Enforcement::NativeOnly);
+    let mut setup = setup(dir.path(), files(dir.path()), EffectiveMode::ENFORCE);
+    setup.facts = emergency_facts(Enforcement::NativeOnly);
+    assert_eq!(c.attach(setup, ts(T0)).load, Load::FirstInstall);
+    c.activate(&signed(1), ts(T0)).unwrap();
+    c.storage_failed(Enforcement::Palisade);
+    assert_eq!(version(&c), 1);
+    assert_eq!(c.status(ts(T0)).enforcement, Enforcement::NativeOnly);
+}
+
+#[test]
+fn warn_notifies_for_an_unsigned_version_and_clears_on_a_signed_activation() {
+    use std::sync::atomic::AtomicU64;
+    static NOTICE: AtomicU64 = AtomicU64::new(0);
+    let dir = TempDir::new("signature-notice");
+    let mode = EffectiveMode::resolve(
+        SignatureMode::Warn,
+        ModeGate {
+            dev_build: true,
+            group_opt_in: false,
+        },
+    );
+    let cache = cache_with(dir.path(), files(dir.path()), mode).with_signature_notice(|version| {
+        NOTICE.store(version.unwrap_or(0), Ordering::SeqCst);
+    });
+    cache.load_startup(ts(T0));
+    cache
+        .activate(
+            &sign_with(&bundle(1).to_bytes().unwrap(), keys().unlisted),
+            ts(T0),
+        )
+        .unwrap();
+    assert_eq!(NOTICE.load(Ordering::SeqCst), 1);
+    cache.activate(&signed(2), ts(T0)).unwrap();
+    assert_eq!(NOTICE.load(Ordering::SeqCst), 0);
+}
+
+#[test]
 fn before_startup_the_emergency_policy_decides() {
     let dir = TempDir::new("before");
     let c = cache(dir.path());
@@ -880,6 +1000,54 @@ fn a_failure_before_the_rename_keeps_the_old_policy_on_disk_and_in_memory() {
     let (c, report) = started(dir.path());
     assert_eq!(version(&c), 2);
     assert!(report.findings.is_empty(), "{:?}", report.findings);
+}
+
+#[test]
+fn a_live_cache_recovers_a_signed_external_promotion_before_any_floor_copy_advances() {
+    for check_first in [true, false] {
+        let dir = TempDir::new(if check_first {
+            "external-reverify"
+        } else {
+            "external-activate"
+        });
+        let (service, _) = started(dir.path());
+        service.activate(&signed(1), ts(T0)).unwrap();
+        let admin = failing(dir.path(), 2);
+        admin.load_startup(ts(T0));
+        admin.activate(&signed(3), ts(T0)).unwrap();
+        assert_eq!(record_of(dir.path()).floor(), 1);
+        assert_eq!(version(&service), 1);
+        if check_first {
+            assert!(matches!(
+                service.reverify(ts(T0)),
+                Reverified::ExternalUpdate(_)
+            ));
+        } else {
+            assert!(matches!(
+                service.activate(&signed(2), ts(T0)),
+                Err(ActivateError::Rejected(Rejection::Rollback))
+            ));
+        }
+        assert_eq!(version(&service), 3);
+        assert_eq!(record_of(dir.path()).floor(), 3);
+        assert_eq!(
+            store(dir.path()).read(CacheFile::Active).unwrap().unwrap(),
+            signed(3)
+        );
+        let wrong_target = bundle_for(TargetScope::Device(uuid(9)), 5, doc(5));
+        store(dir.path())
+            .write(CacheFile::Active, &sign(&wrong_target.to_bytes().unwrap()))
+            .unwrap();
+        assert_eq!(
+            service.reverify(ts(T0)),
+            Reverified::FileRestored(CacheFile::Active)
+        );
+        assert_eq!(record_of(dir.path()).floor(), 3);
+        assert_eq!(
+            store(dir.path()).read(CacheFile::Active).unwrap().unwrap(),
+            signed(3)
+        );
+    }
 }
 
 #[test]
@@ -1604,7 +1772,7 @@ fn a_sealed_cache_activates_restarts_and_falls_back_like_a_plain_one() {
     c.activate(&signed(2), ts(T0)).unwrap();
     // Nothing on disk is the plaintext envelope.
     let raw = fs::read(dir.path().join("policy/active")).unwrap();
-    assert!(palisade_proto::policy_bundle::at_rest::looks_sealed(&raw));
+    assert!(raw.starts_with(b"PLCE"));
     assert_ne!(raw, signed(2));
     assert_eq!(c.reverify(ts(T0)), Reverified::Intact);
 
