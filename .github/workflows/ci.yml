@@ -652,6 +652,12 @@ jobs:
         env:
           ARCH: ${{ matrix.arch }}
         run: ./.github/scripts/hosted-catalogue-pilot.ps1
+      - name: Observe 1,000 real process starts on the hosted endpoint
+        if: github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'etw-pilot')
+        run: cargo test -p palisade-agent --locked --lib telemetry::windows::tests::native_spawn_storm -- --exact --ignored --nocapture
+      - name: Measure native process identity latency with a warm and fresh cache
+        if: github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'etw-pilot')
+        run: cargo test -p palisade-agent --locked --test eval latency::native_identity_latency -- --exact --ignored --nocapture
       - name: The harness report
         if: always()
         shell: bash

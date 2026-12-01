@@ -48,6 +48,43 @@ pub fn os_subsystems(intake: crate::pipeline::intake::Intake) -> Vec<Arc<dyn Sub
     os_subsystems_with_sink(Arc::new(intake))
 }
 
+pub(crate) fn evaluating_subsystems(
+    intake: crate::pipeline::intake::Intake,
+    cache: Arc<crate::policy_cache::PolicyCache>,
+    mode: Arc<crate::mode::ModeController>,
+) -> Vec<Arc<dyn Subsystem>> {
+    #[cfg(windows)]
+    {
+        use crate::platform::SystemClock;
+        use palisade_policy::facts::PathVariables;
+
+        let clock: Arc<dyn palisade_core::platform::Clock + Send + Sync> = Arc::new(SystemClock);
+        let identifier = Arc::new(eval::FsFileIdentifier::new(Arc::clone(&clock)));
+        let learning = crate::learning::LearningRecorder::new(
+            Arc::new(intake.clone()),
+            crate::learning::Limits::default(),
+        );
+        let evaluator = eval::ExecutionEvaluator::new(
+            cache,
+            identifier,
+            clock,
+            windows::volume_map(),
+            PathVariables::new(),
+        )
+        .with_mode(mode)
+        .with_learning(Arc::new(learning));
+        os_subsystems_with_sink(Arc::new(eval::EvaluatingSink::new(
+            Arc::new(evaluator),
+            intake,
+        )))
+    }
+    #[cfg(not(windows))]
+    {
+        drop((intake, cache, mode));
+        Vec::new()
+    }
+}
+
 /// Like [`os_subsystems`], wiring any [`output::TelemetrySink`] (such as
 /// [`eval::EvaluatingSink`] for live identity resolution, policy evaluation,
 /// and learning).
