@@ -3,6 +3,8 @@
 
 #![forbid(unsafe_code)]
 
+pub(crate) mod diagnostics;
+
 use std::{
     future::Future,
     io,
@@ -94,9 +96,7 @@ pub fn build_runtime(runtime: &RuntimeConfig) -> io::Result<Runtime> {
 
 /// The handle that changes the log level of the subscriber
 /// [`init_logging`] installed.
-static LOG_LEVEL: OnceLock<
-    tracing_subscriber::reload::Handle<LevelFilter, tracing_subscriber::Registry>,
-> = OnceLock::new();
+static LOG_LEVEL: OnceLock<Arc<diagnostics::LogFilter>> = OnceLock::new();
 
 fn level_filter(level: LogLevel) -> LevelFilter {
     match level {
@@ -113,10 +113,10 @@ fn level_filter(level: LogLevel) -> LevelFilter {
 /// still to come (#56). Safe to call more than once; only the first call has
 /// an effect. The level can be changed later with [`set_log_level`].
 pub fn init_logging(level: LogLevel, file: Option<RotatingFile>) {
-    use tracing_subscriber::{fmt, layer::SubscriberExt, reload};
-    let (filter, handle) = reload::Layer::new(level_filter(level));
+    use tracing_subscriber::{fmt, layer::SubscriberExt};
+    let handle = Arc::new(diagnostics::LogFilter::new(level_filter(level)));
     let subscriber = tracing_subscriber::registry()
-        .with(filter)
+        .with(handle.layer())
         .with(fmt::layer().with_writer(io::stderr).with_ansi(false))
         .with(file.map(|file| fmt::layer().with_writer(file).with_ansi(false)));
     if tracing::subscriber::set_global_default(subscriber).is_ok() {
@@ -153,9 +153,11 @@ pub fn open_log_file(files: LogFiles) -> Option<RotatingFile> {
 /// time (a reloaded configuration, and later IPC or policy). Returns `false`
 /// if this process's subscriber was not installed by [`init_logging`].
 pub fn set_log_level(level: LogLevel) -> bool {
-    LOG_LEVEL
-        .get()
-        .is_some_and(|handle| handle.reload(level_filter(level)).is_ok())
+    let Some(handle) = LOG_LEVEL.get() else {
+        return false;
+    };
+    handle.set_base(level_filter(level));
+    true
 }
 
 /// Routes panics to the log, with a backtrace. Panics inside subsystem tasks
@@ -285,6 +287,11 @@ impl Subsystem for ConfigSubsystem {
                                 Err(e) => tracing::error!(error = %e, "configuration reload did not finish"),
                             }
                         }
+                        Ok(HostEvent::Power(crate::control::PowerChange::Resume)) => {
+                            if let Some(filter) = LOG_LEVEL.get() {
+                                filter.forget_server_time();
+                            }
+                        }
                         Ok(_) => {}
                         Err(broadcast::error::RecvError::Closed) => {
                             ctx.stopped().await;
@@ -356,6 +363,10 @@ fn with_events(
         }
     });
     let cache = Arc::new(cache);
+    let diagnostics = Arc::new(diagnostics::DebugSource::new(&cache));
+    if let Some(filter) = LOG_LEVEL.get() {
+        filter.attach(Arc::clone(&diagnostics));
+    }
     let comms = crate::comms::config_from_env(|k| std::env::var(k).ok());
     let data_dir = crate::health::data_dir(|k| std::env::var(k).ok());
     let mut policy =
@@ -435,6 +446,7 @@ fn with_events(
                 .with_enrolling_cache(cache)
                 .with_event_uploader(live_uploader)
                 .with_server_time(Arc::new(move |ts| {
+                    diagnostics.server_time(ts, std::time::Instant::now());
                     let _ = server_time_tx.send(Some(ts));
                 }))
                 .nudged_by(nudge);

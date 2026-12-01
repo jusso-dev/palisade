@@ -1400,6 +1400,13 @@ impl Validator {
                 );
             }
         }
+        if let Err(reason) = crate::model::diagnostics::DiagnosticWindow::from_settings(s) {
+            self.push(
+                ErrorCode::InvalidValue,
+                &format!("{base}/advanced"),
+                reason.to_owned(),
+            );
+        }
         if s.advanced.len() > ranges::ADVANCED_KEYS_MAX {
             self.push(
                 ErrorCode::SettingOutOfRange,
@@ -1422,7 +1429,9 @@ impl Validator {
                         ADVANCED_KEY_MAX_BYTES - 1
                     ),
                 );
-            } else if !s.allow_unknown_advanced && !KNOWN_ADVANCED_KEYS.contains(&key.as_str()) {
+            } else if !s.allow_unknown_advanced
+                && !crate::model::diagnostics::KEYS.contains(&key.as_str())
+            {
                 self.push(
                     ErrorCode::UnknownAdvancedKey,
                     &path,
@@ -1780,19 +1789,6 @@ pub(crate) fn category_problem(path: &str) -> Option<String> {
     }
     None
 }
-
-/// Keys accepted in `settings.advanced` without `allow_unknown_advanced`.
-///
-/// Decision (#330): the registry stays empty, and `advanced` stays opt-in
-/// through `allow_unknown_advanced`. Nothing in Palisade reads an advanced
-/// key yet, so any key a policy sets has no effect, and registering
-/// speculative keys would only fix names before their meaning is known.
-/// A feature that needs an engineering setting adds its key here, with its
-/// type and range checked in validation, in the same change that reads it.
-/// An advanced key can never relax a decision on its own: settings that
-/// change what is allowed belong in the typed model, where a reader that
-/// does not know them refuses the document ([`crate::lenient`]).
-const KNOWN_ADVANCED_KEYS: &[&str] = &[];
 
 /// Unicode bidirectional formatting characters, which can make a name read
 /// differently from what it contains.
