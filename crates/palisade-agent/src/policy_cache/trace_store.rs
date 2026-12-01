@@ -467,6 +467,7 @@ mod tests {
             .open(DecisionTraceStore::file_path(&dir))
             .unwrap();
         writeln!(f, "{{not valid json").unwrap();
+        drop(f); // Release the writer before the atomic replacement on Windows.
         DecisionTraceStore::append_to_file(&dir, &fresh).unwrap();
 
         let now = ts(24 * 3_600 + 60);

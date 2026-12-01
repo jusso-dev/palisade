@@ -41,10 +41,16 @@ pub struct WindowsIdentity {
 }
 
 impl WindowsIdentity {
-    /// An identity provider with an empty directory group cache.
+    /// An identity provider using the installed agent data directory.
     #[must_use]
     pub fn new() -> Self {
-        let store_dir = crate::health::data_dir(|k| std::env::var(k).ok());
+        Self::with_directory_cache(crate::health::data_dir(|k| std::env::var(k).ok()))
+    }
+
+    /// Opens the machine-protected directory group cache in the chosen data directory.
+    /// An agent without a data directory can still read local tokens.
+    #[must_use]
+    pub fn with_directory_cache(store_dir: Option<std::path::PathBuf>) -> Self {
         let directory = store_dir
             .as_ref()
             .and_then(|dir| match DirectorySnapshot::load(dir, &Dpapi) {
