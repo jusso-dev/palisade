@@ -659,19 +659,21 @@ async fn check_in(
         .get(comms::IMAGE_ORIGIN_HEADER)
         .and_then(|v| v.to_str().ok())
         .and_then(comms::ImageOrigin::parse);
-    if svc
-        .health()
-        .record(
-            device.tenant,
-            device.device,
-            now,
-            report.health,
-            report.detail.as_ref(),
-        )
-        .await
-        .is_err()
-    {
-        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    // Health is diagnostic. Bound the wait even when the database stops
+    // replying; the next full check-in carries current diagnostics again.
+    let health_write = svc.health().record(
+        device.tenant,
+        device.device,
+        now,
+        report.health,
+        report.detail.as_ref(),
+    );
+    if !matches!(
+        tokio::time::timeout(std::time::Duration::from_secs(1), health_write).await,
+        Ok(Ok(()))
+    ) {
+        tracing::warn!(event = "agent.health_write_failed", device = %device.device.0,
+            "could not store the check-in health report");
     }
     svc.store.touch_with_origin(device.device, now, origin);
     tracing::info!(

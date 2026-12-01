@@ -1,12 +1,24 @@
 //! Shared diagnostic scrubbing for local snapshots and authenticated health reports.
 use palisade_policy::trace::privacy::Redactor;
 
+// Quoted values can contain escapes or end mid-value when a diagnostic is clipped.
+macro_rules! credential_pattern {
+    ($prefix:literal) => {
+        concat!(
+            $prefix,
+            r#"(?:"(?:[^"\\\r\n]|\\[^\r\n])*["\\]?|'(?:[^'\\\r\n]|\\[^\r\n])*['\\]?|\S+)"#
+        )
+    };
+}
+
 /// Built-in patterns for credentials in command lines.
 pub const DEFAULT_PATTERNS: &[&str] = &[
     // `password=x`, `pwd: x`, `token=x`, `secret=x`, `apikey=x`, ...
-    r#"(?:pass(?:word|wd)?|pwd|secret|token|api[_-]?key|access[_-]?key|client[_-]?secret)\s*[=:]\s*(?:"[^"]*"|'[^']*'|\S+)"#,
+    credential_pattern!(
+        r"(?:pass(?:word|wd)?|pwd|secret|token|api[_-]?key|access[_-]?key|client[_-]?secret)\s*[=:]\s*"
+    ),
     // `-p x`, `/p x`, `--password x`, `-password x`, `/password:x`
-    r#"(?:^|\s)(?:-p|/p|--?password|/password)(?:\s+|:)(?:"[^"]*"|'[^']*'|\S+)"#,
+    credential_pattern!(r"(?:^|\s)(?:-p|/p|--?password|/password)(?:\s+|:)"),
 ];
 
 /// The secret patterns removed from logs: the command-line defaults, plus
@@ -19,7 +31,9 @@ pub const LOG_PATTERNS: &[&str] = &[
     // User information in a proxy or endpoint URL echoed by a component.
     r#"https?://[^\s/"'?#@]+@"#,
     // Registration codes, enrolment tokens and other named secrets.
-    r#"(?:regcode|reg[_-]?code|registration[_ -]?code|(?:enrol|enroll|enrolment|enrollment)[_ -]?token|authorization|private[_ -]?key)\s*[=:]\s*(?:"[^"]*"|'[^']*'|\S+)"#,
+    credential_pattern!(
+        r"(?:regcode|reg[_-]?code|registration[_ -]?code|(?:enrol|enroll|enrolment|enrollment)[_ -]?token|authorization|private[_ -]?key)\s*[=:]\s*"
+    ),
     // A size-bounded diagnostic or a rotated log may end before the footer.
     r"-----BEGIN[^-\r\n]*PRIVATE KEY-----(?s:.*?)(?:-----END[^-\r\n]*PRIVATE KEY-----|\z)",
     // The same names as quoted keys, as in JSON (`{"authToken":"x"}`,
@@ -115,5 +129,32 @@ pub fn redact_health_detail(redactor: &Redactor, d: &super::HealthDetail) -> sup
         // Never longer than the lists they come from.
         degraded_reasons: BoundedVec::new(reasons).unwrap_or_default(),
         subsystems: BoundedVec::new(rows).unwrap_or_default(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::health_redactor;
+
+    #[test]
+    fn quoted_credentials_are_scrubbed_through_escapes_and_clipping() {
+        let rules = health_redactor().unwrap();
+        for prefix in ["password=", "--password ", "regcode: "] {
+            for value in [r#""one \"Sensitive tail""#, r#"'one \'Sensitive tail'"#] {
+                let text = format!("{prefix}{value} visible");
+                let safe = rules.redact(&text);
+                assert!(safe.ends_with(" visible"));
+                assert!(!safe.contains("Sensitive"));
+            }
+            for value in [
+                r#""one \"Sensitive tail"#,
+                "'one Sensitive tail",
+                "\"one Sensitive\\",
+            ] {
+                let safe = rules.redact(&format!("{prefix}{value}\nnext line"));
+                assert!(safe.ends_with("\nnext line"));
+                assert!(!safe.contains("Sensitive"));
+            }
+        }
     }
 }

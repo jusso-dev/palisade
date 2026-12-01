@@ -628,6 +628,64 @@ async fn authenticated_device_health_is_bounded_scrubbed_and_scoped() {
 }
 
 #[tokio::test]
+async fn unavailable_health_database_preserves_checkin_commands_and_liveness() {
+    use palisade_server::{
+        db,
+        enrol::{EnrolStore as _, health},
+    };
+    // Some hosted runners set Postgres credential overrides. Production refuses
+    // those before a pool can be constructed; the database tests cover that path.
+    if db::check_pg_env().is_err() {
+        return;
+    }
+    let env = start().await;
+    let (mtls, device) = enrolled(&env, 17).await;
+    let dir = temp_dir("health-store-outage");
+    let password_file = dir.join("password");
+    common::write_secret(&password_file, "test-only");
+    let settings = config::DatabaseSettings {
+        host: "localhost".into(),
+        port: 1,
+        name: "diagnostics".into(),
+        runtime: config::DbLogin {
+            user: "health".into(),
+            password_file,
+        },
+        migration: None,
+        tls: config::DbTls::VerifyFull,
+        ca_file: None,
+        max_connections: 1,
+        connect_timeout: Duration::from_secs(1),
+        auto_migrate: false,
+    };
+    let database = db::Database::connect_runtime(&settings).unwrap();
+    database.pool().close().await;
+    assert!(
+        env.dev
+            .service
+            .set_health_store(health::Store::postgres(database))
+    );
+    let id = "019a0000-0000-7000-8000-00000000f417";
+    let command = serde_json::json!({
+        "type":"upload_file", "id":id, "sha256":"ab".repeat(32),
+        "reason":"triage", "max_size":1024, "requested_by":"operator",
+    });
+    assert!(
+        env.dev
+            .service
+            .queue_command(device, serde_json::from_value(command).unwrap())
+    );
+    let response = send(mtls, env.agent, &post("/v1/checkin", &check_in_body()))
+        .await
+        .unwrap();
+    assert_eq!(response.status, 200, "{}", response.body);
+    assert_eq!(response.json()["commands"][0]["id"], id);
+    assert!(env.dev.store.device(device).unwrap().last_seen.is_some());
+    env.running.shutdown().await;
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
 async fn identities_negotiate_once_and_requested_files_are_verified() {
     use palisade_proto::comms::repo::{
         self, ChunkReply, Command, FileChunk, FileRefused, HaveIdentities, HaveReply,

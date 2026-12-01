@@ -572,7 +572,7 @@ impl PgEnrolStore {
         let mut tx = self.db.tenant_tx(&scope(tenant)).await?;
         let res = sqlx::query(
             "UPDATE palisade.device AS child
-             SET last_seen = 'epoch'::timestamptz + $3 * interval '1 microsecond',
+             SET last_seen = GREATEST(child.last_seen, 'epoch'::timestamptz + $3 * interval '1 microsecond'),
                  vdi_clone = child.vdi_clone OR $4,
                  template_id = COALESCE(child.template_id, (SELECT t.id FROM palisade.device t
                     WHERE t.tenant_id=child.tenant_id AND t.group_id=child.group_id AND t.id=$5 AND t.id<>child.id))

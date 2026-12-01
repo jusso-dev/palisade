@@ -192,6 +192,23 @@ pub fn path_variables_matched(
     Ok(out)
 }
 
+/// A GUID-relative suffix does not identify which of several mount aliases
+/// was used. Form a candidate only for a single local mount, before any
+/// attempts to open the name. An inaccessible alternate is still ambiguous.
+#[cfg(any(test, all(windows, feature = "os-trust")))]
+pub(crate) fn single_mount_candidate(mounts: &[String], relative: &str) -> Option<String> {
+    let [root] = mounts else { return None };
+    let path = super::normalize_win32(root).ok()?;
+    if !matches!(path.root(), super::Root::Drive(_))
+        || path.stream().is_some()
+        || !relative.starts_with('\\')
+        || relative.starts_with(r"\\")
+    {
+        return None;
+    }
+    Some(format!(r"\\?\{}{}", root.trim_end_matches('\\'), relative))
+}
+
 /// The local mount prefix and volume GUID root of two normalized names
 /// returned for one open handle. Compare components and the named stream
 /// using the same parser as the file identity, preserving exact case.
@@ -317,6 +334,39 @@ mod tests {
         assert_eq!(
             path_variables_matched(&p(r"\\server\share\x.exe"), &f, None).unwrap(),
             [PathVariable::Network]
+        );
+    }
+
+    #[test]
+    fn a_volume_relative_name_needs_a_unique_mount() {
+        let first = String::from(r"C:\One\");
+        let second = String::from(r"C:\Two\");
+        let suffix = r"\Tools\sample.bin:meta";
+        let single = std::slice::from_ref(&first);
+        assert_eq!(
+            single_mount_candidate(single, suffix).as_deref(),
+            Some(r"\\?\C:\One\Tools\sample.bin:meta")
+        );
+        assert_eq!(
+            single_mount_candidate(&[first.clone(), second.clone()], suffix),
+            None
+        );
+        assert_eq!(
+            single_mount_candidate(&[second, first.clone()], suffix),
+            None
+        );
+        assert_eq!(
+            single_mount_candidate(&[first, "unresolved".into()], suffix),
+            None
+        );
+        assert_eq!(single_mount_candidate(&[], suffix), None);
+        assert_eq!(
+            single_mount_candidate(&[r"\\host\share\".into()], suffix),
+            None
+        );
+        assert_eq!(
+            single_mount_candidate(&[r"C:\One\".into()], r"\\other\name"),
+            None
         );
     }
 

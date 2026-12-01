@@ -248,8 +248,53 @@ fn previously_stored_manual_hold_survives_a_new_guardrail_and_its_removal() {
         .find(|i| i.id == first.id)
         .unwrap();
         assert_eq!(stored.status, Status::Held);
-        assert!(stored.reviewer_hold);
+        assert_eq!(stored.reviewer_hold, Some(true));
     }
+}
+
+#[test]
+fn clearing_a_guardrail_preserves_a_legacy_hold_until_two_people_approve() {
+    let recommendations = recs();
+    let first = items(vec![hold()]).remove(0);
+    let mut old = serde_json::to_value(&first).unwrap();
+    old.as_object_mut().unwrap().remove("reviewer_hold");
+    let legacy: Item = serde_json::from_value(old).unwrap();
+    let refresh = |item| {
+        intake(
+            &[item],
+            &checked(&recommendations[..1], vec![]),
+            uuid(901),
+            at(22),
+            &mut ids(),
+        )
+        .items
+        .remove(0)
+    };
+
+    let mut held = refresh(legacy);
+    assert!(held.guardrails.is_empty());
+    assert_eq!(held.status, Status::Held);
+    assert_eq!(held.reviewer_hold, Some(true));
+    assert!(
+        auto_select(std::slice::from_ref(&held), &auto_on(), 0)
+            .chosen
+            .is_empty()
+    );
+    assert_eq!(
+        auto_approve(&mut held, at(23)),
+        Err(ReviewError::SecondApprover)
+    );
+    act(&mut held, Action::Approve, "ann", None, at(24)).unwrap();
+    assert_eq!(held.status, Status::Held);
+    act(&mut held, Action::Approve, "bob", None, at(25)).unwrap();
+    assert_eq!(held.status, Status::Approved);
+
+    let cleared = refresh(first);
+    assert_eq!(cleared.status, Status::Proposed);
+    assert_eq!(
+        auto_select(std::slice::from_ref(&cleared), &auto_on(), 0).chosen,
+        [cleared.id]
+    );
 }
 
 #[test]

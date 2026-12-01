@@ -535,7 +535,7 @@ impl EnrolStore for MemoryStore {
             _ => None,
         };
         if let Some(child) = state.devices.get_mut(&device).filter(|d| !d.revoked) {
-            child.last_seen = Some(now);
+            child.last_seen = child.last_seen.max(Some(now));
             child.vdi_clone |= origin.is_some();
             if let Some((tenant, group, id)) = template
                 && child.tenant == tenant
@@ -788,6 +788,8 @@ mod tests {
         }
         store.touch_with_origin(child, ts(3), Some(ImageOrigin::Template(template.device)));
         store.touch(child, ts(4));
+        store.touch(child, ts(2));
+        assert_eq!(store.device(child).unwrap().last_seen, Some(ts(4)));
         assert_eq!(
             store.device(child).unwrap().template_id,
             Some(template.device)
