@@ -48,6 +48,8 @@ pub struct DevServer {
     pub events_file: PathBuf,
     /// The file repository (#64), to look at identities and files.
     pub repo: Arc<MemoryRepository>,
+    /// Shared store for baseline captures and drift reports.
+    pub baselines: Arc<dyn crate::baseline::store::BaselineStore>,
     /// Full per-device file inventories (#480), for complete baseline drift.
     pub inventory: Arc<MemoryDeviceInventory>,
     /// Break-glass unlock service (#222), wired into enrolment & check-in.
@@ -267,6 +269,11 @@ impl DevServer {
         let unlock_tokens = Arc::new(crate::token::MemoryTokenStore::default());
         for (feature, description, scopes) in [
             (
+                "baseline",
+                "Development group baseline administrator",
+                &["baseline:tenant_read", "baseline:tenant_write"][..],
+            ),
+            (
                 "health",
                 "Development device health reader",
                 &[super::health::TENANT_READ][..],
@@ -332,6 +339,7 @@ impl DevServer {
             events_file,
             repo,
             inventory,
+            baselines: Arc::new(crate::baseline::store::MemoryBaselines::default()),
             unlock,
             unlock_tokens,
             catalogues: Arc::default(),
@@ -515,7 +523,7 @@ impl DevServer {
 
     /// The development baseline and drift routes (#77), over the
     /// development tenant's devices, events and repository, with
-    /// baselines and reports in memory ([`crate::baseline::routes`]). Like
+    /// baselines and reports in the configured store ([`crate::baseline::routes`]). Like
     /// [`Self::dev_routes`], they have no authentication.
     pub fn baseline_routes(&self) -> axum::Router {
         let Some(tenant) = dev_tenant() else {
@@ -523,7 +531,7 @@ impl DevServer {
         };
         crate::baseline::routes::DevBaselines {
             tenant,
-            store: Arc::new(crate::baseline::store::MemoryBaselines::default()),
+            store: self.baselines.clone(),
             devices: Arc::clone(&self.store),
             events: Arc::clone(&self.events),
             repo: Arc::clone(&self.repo),

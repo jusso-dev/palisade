@@ -85,12 +85,8 @@ enum Command {
         /// and publish for the development group at startup (#451).
         #[arg(long, value_name = "PATH")]
         policy: Option<PathBuf>,
-        /// Read inventory rankings from this already migrated development database.
-        #[arg(long, value_name = "PATH")]
-        inventory_db_config: Option<PathBuf>,
-        /// Persist authenticated device health in this migrated development database.
-        #[arg(long, value_name = "PATH")]
-        health_db_config: Option<PathBuf>,
+        #[command(flatten)]
+        databases: DevDatabases,
         #[command(flatten)]
         catalogue: DevCatalogue,
     },
@@ -107,6 +103,19 @@ enum Command {
         #[arg(long, value_delimiter = ',', required = true)]
         op: Vec<String>,
     },
+}
+
+#[derive(Debug, clap::Args)]
+struct DevDatabases {
+    /// Read inventory rankings from this already migrated development database.
+    #[arg(long, value_name = "PATH")]
+    inventory_db_config: Option<PathBuf>,
+    /// Persist authenticated device health in this migrated development database.
+    #[arg(long, value_name = "PATH")]
+    health_db_config: Option<PathBuf>,
+    /// Persist captures and enable authenticated group baseline assignments in this migrated development database.
+    #[arg(long, value_name = "PATH")]
+    baseline_db_config: Option<PathBuf>,
 }
 
 #[derive(Debug, clap::Args)]
@@ -251,16 +260,14 @@ pub fn run() -> ExitCode {
             admin_port,
             agent_port,
             policy,
-            inventory_db_config,
-            health_db_config,
+            databases,
             catalogue,
         } => dev_server(
             &dir,
             admin_port,
             agent_port,
             policy.as_deref(),
-            inventory_db_config.as_deref(),
-            health_db_config.as_deref(),
+            &databases,
             &catalogue,
         ),
         Command::DevUnlock { dir, device, op } => dev_unlock(&dir, &device, &op),
@@ -419,8 +426,7 @@ fn dev_server(
     admin_port: u16,
     agent_port: u16,
     policy: Option<&Path>,
-    inventory_db_config: Option<&Path>,
-    health_db_config: Option<&Path>,
+    databases: &DevDatabases,
     catalogue: &DevCatalogue,
 ) -> ExitCode {
     use crate::enrol::{EnrolSettings, dev::DevServer};
@@ -525,7 +531,7 @@ fn dev_server(
         }
     }
     runtime.block_on(async move {
-        if let Some(path) = health_db_config {
+        if let Some(path) = databases.health_db_config.as_deref() {
             match dev_database(path).await {
                 Ok(database) => {
                     if !dev
@@ -542,7 +548,25 @@ fn dev_server(
                 }
             }
         }
-        let inventory_routes = match inventory_db_config {
+        let assignment_routes = match databases.baseline_db_config.as_deref() {
+            Some(path) => match dev_database(path).await {
+                Ok(db) => {
+                    dev.baselines =
+                        std::sync::Arc::new(crate::baseline::store::PgBaselines::new(db.clone()));
+                    crate::baseline::assignment::admin_routes(
+                        db,
+                        dev.unlock_tokens.clone(),
+                        dev.clock.clone(),
+                    )
+                }
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return ExitCode::FAILURE;
+                }
+            },
+            None => axum::Router::new(),
+        };
+        let inventory_routes = match databases.inventory_db_config.as_deref() {
             Some(path) => match dev_database(path).await {
                 Ok(db) => crate::analytics::inventory::admin_routes(
                     db,
@@ -605,6 +629,7 @@ fn dev_server(
             .with_routes(ListenerKind::Admin, dev.inbox_routes())
             .with_routes(ListenerKind::Admin, dev.recommendation_routes())
             .with_routes(ListenerKind::Admin, dev.baseline_routes())
+            .with_routes(ListenerKind::Admin, assignment_routes)
             .with_routes(ListenerKind::Admin, dev.analytics_routes())
             .with_routes(ListenerKind::Admin, inventory_routes)
             .with_routes(ListenerKind::Admin, dev.update_routes())

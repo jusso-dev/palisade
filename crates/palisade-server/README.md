@@ -818,6 +818,34 @@ security). Baselines and runs are never updated, and an entry cannot be added to
 reading one checks its entries against the recorded count and digest. The development server serves `/dev/v1/baselines`
 and `/dev/v1/drift` (unauthenticated, loopback only, like the other dev routes).
 
+### Assign a capture to a group
+
+Start `dev-server` with `--baseline-db-config PATH` pointing to a migrated development
+database containing the development tenant and target computer group. Captures, imports,
+drift reports and assignments then share PostgreSQL. Authenticate assignment requests with
+the bearer from `DIR/baseline-admin.token`.
+
+Use `PUT /api/v1/groups/{group}/baseline` with the immutable capture ID and the group's
+operator-declared CPU architecture, for example:
+
+```json
+{"baseline_id":"019a0000-0000-7000-8000-000000000001","target_arch":"amd64"}
+```
+
+Omitting `mode` selects `reference_only`. To record a `trust_source` assignment, supply
+that mode explicitly with a recognized x64, arm64 or x86 target. The server runs the
+trust-source preview compiler before saving it.
+Both modes require the capture's recorded architecture to match the declared target;
+aliases such as `amd64` and `x86_64` match `x64`. Recapture historical baselines missing
+architecture before assigning them. Assignment records operator intent. Policy publication
+and recommendation review are separate operations.
+
+`GET` reads the current assignment and authenticated creator. `DELETE` clears it.
+Successful writes return 204. Reading an unassigned group returns 404. Capturing a newer
+version under the same name leaves the assignment pinned. Grant `baseline:group_read:UUID`
+or `baseline:group_write:UUID` for one group and `baseline:tenant_read` or
+`baseline:tenant_write` for all groups within the token's tenant.
+
 ## Allowed dependencies
 
 `palisade-core`, `palisade-fileid`, `palisade-policy`, `palisade-proto`. The rules are enforced by
