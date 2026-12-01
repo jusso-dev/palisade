@@ -12,15 +12,16 @@ Palisade central management server.
 Usage: palisade-server [OPTIONS] <COMMAND>
 
 Commands:
-  serve          Run the server until SIGTERM or Ctrl-C
-  check-config   Validate the configuration, the TLS files and the certificate names, then print the effective configuration (secrets redacted)
-  version        Print the version
-  catalogue      Compile or validate an offline catalogue source with the server's importer
-  inventory-top  Show the most prevalent files in completed inventories using the configured runtime database login
-  migrate        Manage the database schema. Uses the `[database.migration]` login (the schema owner) for `up`, and either login for the others
-  dev-server     Development only: generate a throwaway CA and TLS files in DIR, then serve enrolment (admin listener), check-in and event upload (agent listener) on loopback with an in-memory store. Prints the registration code and the CA pin for the agent, and appends uploaded events to DIR/events.jsonl. Enrolments are ephemeral (#223, #334)
-  dev-unlock     Development only: print a single-use break-glass unlock token (#222) for DEVICE, valid for an hour, signed with the unlock key a `dev-server` wrote to DIR. Its trust set lists that key
-  help           Print this message or the help of the given subcommand(s)
+  serve           Run the server until SIGTERM or Ctrl-C
+  check-config    Validate the configuration, the TLS files and the certificate names, then print the effective configuration (secrets redacted)
+  capture-folder  Build an offline application report from a folder in a signed pal scan
+  version         Print the version
+  catalogue       Compile or validate an offline catalogue source with the server's importer
+  inventory-top   Show the most prevalent files in completed inventories using the configured runtime database login
+  migrate         Manage the database schema. Uses the `[database.migration]` login (the schema owner) for `up`, and either login for the others
+  dev-server      Development only: generate a throwaway CA and TLS files in DIR, then serve enrolment (admin listener), check-in and event upload (agent listener) on loopback with an in-memory store. Prints the registration code and the CA pin for the agent, and appends uploaded events to DIR/events.jsonl. Enrolments are ephemeral (#223, #334)
+  dev-unlock      Development only: print a single-use break-glass unlock token (#222) for DEVICE, valid for an hour, signed with the unlock key a `dev-server` wrote to DIR. Its trust set lists that key
+  help            Print this message or the help of the given subcommand(s)
 
 Options:
   -c, --config <PATH>  Path to the TOML configuration file [env: PALISADE_CONFIG=]
