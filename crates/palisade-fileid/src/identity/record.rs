@@ -919,6 +919,10 @@ pub struct FileIdSummary {
 /// The volume a file is on (#54).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct VolumeSummary {
+    /// The drive root or folder mount of the opened file's volume as it
+    /// appears in its verified final path.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mount_root: Option<String>,
     /// The file system (`ntfs`, `refs`, `fat`, `ex_fat`, `udf`, `cdfs`,
     /// `network`, or another name).
     pub fs_type: Option<String>,

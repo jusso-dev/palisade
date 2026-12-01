@@ -692,6 +692,7 @@ pub(crate) fn restrict(pool: &PoolFacts, computed: FactSet) -> PoolFacts {
         if !computed.contains(FactSet::VOLUME) {
             p.drive_type = None;
             p.bus = None;
+            p.media_mount = None;
         }
         if !computed.contains(FactSet::PATH_ACL) {
             p.user_writable = None;

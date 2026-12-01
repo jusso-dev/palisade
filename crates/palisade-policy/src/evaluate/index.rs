@@ -535,10 +535,14 @@ impl IndexSet {
             });
         }
         for (_, variable, rules) in &self.path_variable {
-            if subject.variables.get(*variable).is_empty() {
+            if !matches!(variable, PathVariable::Removable | PathVariable::Hot)
+                && subject.variables.get(*variable).is_empty()
+            {
                 // The rule's value cannot be expanded: unknown.
                 unknown = true;
             } else {
+                // Media roots may arrive in the volume tier after the first
+                // probe. Keep these rules eligible for evaluation and demand.
                 out.extend_from_slice(rules);
             }
         }
@@ -694,6 +698,11 @@ pub(super) fn reads(rule: &crate::model::Rule) -> FactSet {
     while let Some(node) = stack.pop() {
         if let Match::Criterion(c) = node {
             set |= FactSet::of_field(c.field);
+            if matches!(c.field, Field::PathFull | Field::PathDirectory)
+                && c.values.iter().any(|v| crate::ops::uses_media_variable(v))
+            {
+                set |= FactSet::VOLUME;
+            }
             if rule.action.kind().needs_identity()
                 && matches!(c.field.class(), FieldClass::Path | FieldClass::FileName)
             {

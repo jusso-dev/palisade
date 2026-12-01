@@ -892,15 +892,26 @@ impl ExecutionEvaluator {
             .identifier
             .file_version(path)
             .filter(|key| !key.is_weak());
-        let cache_key = version.as_ref().map(|stamp| IdentityCacheKey {
-            path: path.to_owned(),
-            pe_hint,
-            version: Some((
-                stamp.clone(),
-                active.policy_version(),
-                self.clock.now_utc().0.div_euclid(1_000_000),
-            )),
-        });
+        // Mounts can change while the file's strong version stays the same.
+        // Keep checking that version on every open, but sample volume facts anew.
+        let refresh_volume = snap
+            .evaluator()
+            .required_facts()
+            .reads
+            .intersects(FactSet::VOLUME);
+        let cache_key =
+            version
+                .as_ref()
+                .filter(|_| !refresh_volume)
+                .map(|stamp| IdentityCacheKey {
+                    path: path.to_owned(),
+                    pe_hint,
+                    version: Some((
+                        stamp.clone(),
+                        active.policy_version(),
+                        self.clock.now_utc().0.div_euclid(1_000_000),
+                    )),
+                });
         let cached = cache_key.as_ref().and_then(|key| {
             self.cache
                 .lock()
