@@ -1532,6 +1532,20 @@ fn views_keep_ranked_item_ids_and_use_only_observed_dimensions() {
     assert!(view["groups"].get(device(3).0.to_string()).is_none());
     let filter = views::Filters::parse(Some("location=user_profile&signed=false")).unwrap();
     assert_eq!(items.iter().filter(|i| filter.matches(i)).count(), 1);
+    // Historical rows predate signature observations. Neither value of the risk flag
+    // proves presence or absence, even if other dimensions were already recorded.
+    for unsigned_risk in [true, false] {
+        let mut legacy = serde_json::to_value(&items[0]).unwrap();
+        legacy["signals"]["unsigned"] = json!(unsigned_risk);
+        legacy["dimensions"]
+            .as_object_mut()
+            .unwrap()
+            .remove("signatures");
+        let item: Item = serde_json::from_value(legacy).unwrap();
+        for query in ["signed=true", "signed=false"] {
+            assert!(!views::Filters::parse(Some(query)).unwrap().matches(&item));
+        }
+    }
     let old = serde_json::to_value(&items[0]).unwrap();
     let mut legacy = old.as_object().unwrap().clone();
     legacy.remove("dimensions");

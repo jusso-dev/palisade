@@ -717,6 +717,12 @@ application no rule handles yet, and measures how much of the estate explicit ru
   Files roll up into one item per application (#72), falling back to the trusted publisher and
   product, then to the file. A path rule counts only when every place the file was seen is a
   fixed disk users cannot write. Without a policy, nothing is handled.
+- **Signing evidence.** `dimensions.signatures` lists the distinct observations across scoped
+  member files, including decided files. `signed=true` requires every member to be signed.
+  An embedded signature or signing catalog listing counts regardless of trust. `signed=false`
+  requires at least one confirmed unsigned member. Omit the filter to include rows with only
+  signed and unknown evidence, only unknown evidence, or legacy rows without observations.
+  The score's `unsigned` weight still applies when a member lacks a trusted publisher.
 - **Priority.** A documented integer formula (`inbox::score`) of devices, executions and
   would-blocks (from the evidence and a lookback report, #71), plus risk signals: unsigned,
   user-writable location, masquerade, a reported server OS, propagation (#76) and the catalogue's rating, review

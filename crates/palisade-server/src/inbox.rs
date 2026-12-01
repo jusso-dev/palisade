@@ -267,6 +267,9 @@ pub struct Dimensions {
     pub sources: BTreeSet<EvidenceSource>,
     /// All member files observed in scope, including decided files.
     pub files: BTreeSet<Sha256Hex>,
+    /// Signature evidence across scoped members. Empty on legacy rows.
+    #[serde(default)]
+    pub signatures: BTreeSet<crate::apps::evidence::SignaturePresence>,
     /// Trusted publishers of member files.
     pub publishers: BTreeSet<String>,
     /// Devices that saw or ran member files.
