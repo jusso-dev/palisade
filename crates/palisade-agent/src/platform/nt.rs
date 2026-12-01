@@ -222,6 +222,52 @@ pub(crate) const fn session_kind(session_id: u32, protocol: Option<u16>) -> Sess
     }
 }
 
+/// Compare the observed process ABI with the native machine.
+pub(crate) fn process_machine(
+    process: u16,
+    native: u16,
+) -> Option<palisade_core::platform::ProcessMachine> {
+    use palisade_core::platform::{Architecture, ProcessMachine};
+    use palisade_fileid::pe::Machine;
+    let arch = match Machine::from_raw(process) {
+        Machine::I386 | Machine::ChpeX86 => Architecture::X86,
+        Machine::Amd64 => Architecture::X64,
+        Machine::Arm64 | Machine::Arm64Ec | Machine::Arm64X => Architecture::Arm64,
+        _ => return None,
+    };
+    Some(ProcessMachine {
+        arch,
+        emulated: process != native,
+    })
+}
+
+/// A NUL-terminated UTF-16 WTS client name. Discard malformed records.
+pub(crate) fn client_name(bytes: &[u8]) -> Option<palisade_proto::events::Name> {
+    let (words, rest) = bytes.as_chunks::<2>();
+    let (end, text) = words.split_last()?;
+    if !rest.is_empty() || *end != [0, 0] {
+        return None;
+    }
+    let words: Vec<_> = text.iter().copied().map(u16::from_le_bytes).collect();
+    let name = String::from_utf16(&words).ok()?;
+    if name.chars().any(char::is_control) || name.trim() != name {
+        return None;
+    }
+    palisade_proto::events::Name::new(name).ok()
+}
+
+/// WTS_CLIENT_ADDRESS stores IPv4 two bytes into Address, and IPv6 at its start.
+pub(crate) fn client_address(bytes: &[u8]) -> Option<std::net::IpAddr> {
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+    let bytes: &[u8; 24] = bytes.try_into().ok()?;
+    let addr = match u32::from_le_bytes(bytes[..4].try_into().ok()?) {
+        2 => IpAddr::V4(Ipv4Addr::from(<[u8; 4]>::try_from(&bytes[6..10]).ok()?)),
+        23 => IpAddr::V6(Ipv6Addr::from(<[u8; 16]>::try_from(&bytes[4..20]).ok()?)),
+        _ => return None,
+    };
+    (!addr.is_unspecified()).then_some(addr)
+}
+
 // ---------------------------------------------------------------------------
 // Processes
 // ---------------------------------------------------------------------------
@@ -488,6 +534,66 @@ mod tests {
         assert!(elevation_type(4).is_err());
     }
 
+    #[test]
+    fn wts_remote_client_values_use_the_layout_for_each_address_family() {
+        let mut raw = [0_u8; 24];
+        raw[0] = 2;
+        raw[6..10].copy_from_slice(&[192, 0, 2, 17]);
+        assert_eq!(client_address(&raw), "192.0.2.17".parse().ok());
+        raw[0] = 23;
+        raw[4..20].copy_from_slice(
+            &"2001:db8::17"
+                .parse::<std::net::Ipv6Addr>()
+                .unwrap()
+                .octets(),
+        );
+        assert_eq!(client_address(&raw), "2001:db8::17".parse().ok());
+        assert_eq!(client_address(&raw[..23]), None);
+        raw[0] = 0;
+        assert_eq!(client_address(&raw), None);
+        raw.fill(0);
+        raw[0] = 2;
+        assert_eq!(client_address(&raw), None);
+        let wide = |s: &str| {
+            s.encode_utf16()
+                .flat_map(u16::to_le_bytes)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            client_name(&wide("CLIENT-42\0")).unwrap().as_str(),
+            "CLIENT-42"
+        );
+        for bad in [
+            wide(""),
+            wide("\0"),
+            wide("no terminator"),
+            wide("line\nfeed\0"),
+            wide("a\0b\0"),
+            vec![0, 0xd8, 0, 0],
+            vec![1, 0, 0],
+        ] {
+            assert_eq!(client_name(&bad), None);
+        }
+    }
+
+    #[test]
+    fn machine_pairs_identify_native_and_emulated_processes() {
+        use palisade_core::platform::{Architecture, ProcessMachine};
+        for (guest, native, arch, emulated) in [
+            (0xaa64, 0xaa64, Architecture::Arm64, false),
+            (0x8664, 0x8664, Architecture::X64, false),
+            (0x8664, 0xaa64, Architecture::X64, true),
+            (0x14c, 0x8664, Architecture::X86, true),
+            (0x14c, 0xaa64, Architecture::X86, true),
+        ] {
+            assert_eq!(
+                process_machine(guest, native),
+                Some(ProcessMachine { arch, emulated })
+            );
+        }
+        assert_eq!(process_machine(0, 0), None);
+        assert_eq!(process_machine(0xeeee, 0xaa64), None);
+    }
     #[test]
     fn session_kinds() {
         assert_eq!(session_kind(0, Some(0)), SessionKind::Services);

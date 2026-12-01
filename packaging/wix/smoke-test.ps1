@@ -15,7 +15,8 @@
 param(
   [Parameter(Mandatory)] [string] $Current,
   [Parameter(Mandatory)] [string] $Next,
-  [Parameter(Mandatory)] [ValidateSet('x64', 'arm64')] [string] $Arch
+  [Parameter(Mandatory)] [ValidateSet('x64', 'arm64')] [string] $Arch,
+  [switch] $RequireServerCore2022
 )
 
 Set-StrictMode -Version Latest
@@ -136,7 +137,7 @@ $script:RunKey = $null
 function RunValue { RegValue "HKLM:\$script:RunKey" 'Palisade' }
 # Server Core has no desktop shell: the package never starts the notifier
 # there (#68). The hosted runners have a desktop, so this is the usual
-# path; a Server Core VM (#26) takes the other.
+# path; the Server Core container takes the other.
 $script:ServerCore = $false
 function NotifierExpected { -not $script:ServerCore }
 
@@ -161,6 +162,11 @@ $NewVersion = MsiProperty $NextMsi 'ProductVersion'
 $script:RunKey = (MsiQuery $CurrentMsi "SELECT ``Key`` FROM ``Registry`` WHERE ``Name`` = 'Palisade'")[0]
 $osKey = (MsiQuery $CurrentMsi "SELECT ``Key`` FROM ``RegLocator`` WHERE ``Name`` = 'InstallationType'")[0]
 $script:ServerCore = (RegValue "HKLM:\$osKey" 'InstallationType') -eq 'Server Core'
+if ($RequireServerCore2022) {
+  if (-not $script:ServerCore -or (RegValue "HKLM:\$osKey" 'CurrentBuildNumber') -ne '20348') {
+    throw 'expected Windows Server Core 2022, build 20348'
+  }
+}
 Write-Host "installation type: $(RegValue "HKLM:\$osKey" 'InstallationType')"
 Write-Host "package $CurrentMsi ($OldVersion), upgrade $NextMsi ($NewVersion), upgrade code $UpgradeCode"
 
@@ -289,6 +295,10 @@ Check (((sc.exe qsidtype $Service) -join "`n") -match 'UNRESTRICTED') 'the servi
 
 foreach ($name in 'palisade-agent.exe', 'palisade-tray.exe', 'pal.exe') {
   $file = Join-Path $InstallDir $name
+  if ($name -eq 'palisade-tray.exe' -and $script:ServerCore) {
+    Check (-not (Test-Path $file)) 'Server Core omits the notifier binary'
+    continue
+  }
   Check (Test-Path $file) "$name is installed"
   $info = (Get-Item $file).VersionInfo
   Check ($info.CompanyName -eq 'Palisade Project' -and $info.ProductName -eq 'Palisade') "$name names the company and product"

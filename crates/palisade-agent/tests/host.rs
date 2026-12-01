@@ -105,7 +105,10 @@ fn runtime_uses_the_configured_sizes() {
 }
 
 fn agent() -> Command {
-    Command::new(env!("CARGO_BIN_EXE_palisade-agent"))
+    Command::new(
+        std::env::var_os("PALISADE_TEST_AGENT")
+            .unwrap_or_else(|| env!("CARGO_BIN_EXE_palisade-agent").into()),
+    )
 }
 
 #[test]

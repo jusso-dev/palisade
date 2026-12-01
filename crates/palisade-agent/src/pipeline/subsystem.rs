@@ -39,6 +39,9 @@ pub const TICK: Duration = Duration::from_millis(250);
 /// How often delivery is attempted.
 pub const UPLOAD_INTERVAL: Duration = Duration::from_secs(5);
 
+/// Event spool folder relative to the install root.
+pub(crate) const SPOOL_DIR: &str = "spool";
+
 /// The spool directory on Windows: `%ProgramData%\Palisade\spool`.
 /// `None` elsewhere.
 ///
@@ -46,7 +49,7 @@ pub const UPLOAD_INTERVAL: Duration = Duration::from_secs(5);
 ///
 /// `ProgramData` is unset, empty or relative on Windows.
 pub fn spool_dir() -> Result<Option<PathBuf>, crate::config::ConfigError> {
-    Ok(crate::config::default_path()?.and_then(|p| p.parent().map(|d| d.join("spool"))))
+    Ok(crate::config::default_path()?.and_then(|p| p.parent().map(|d| d.join(SPOOL_DIR))))
 }
 
 /// A [`WallClock`] over a platform [`Clock`].

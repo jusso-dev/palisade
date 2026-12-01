@@ -482,6 +482,16 @@ The result of a compliance probe.
 | `error` | The probe could not run. |
 | `not_applicable` | The requirement does not apply to this device. |
 
+## ProcessArch
+
+Architectures supported for observed process telemetry.
+
+| Value | Meaning |
+|---|---|
+| `x86` | 32-bit x86. |
+| `x64` | 64-bit x86. |
+| `arm64` | 64-bit Arm. |
+
 ## RegistryKey
 
 A registry key path: the full root key name, then components of 1 to 255 characters separated by `\`.
@@ -594,6 +604,16 @@ A kind of log that events can be translated from.
 The ID of a tenant.
 
 Type: [`Uuid7`](types.md#uuid7).
+
+## TerminalSessionKind
+
+Windows Terminal Services connection types the agent can identify.
+
+| Value | Meaning |
+|---|---|
+| `console` | Physical console. |
+| `remote_desktop` | Remote Desktop Protocol. |
+| `services` | Isolated service session zero. |
 
 ## Timestamp
 

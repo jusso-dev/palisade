@@ -31,6 +31,69 @@ use crate::events::{BoundedVec, Sha256Hex, Text, Timestamp};
 
 /// Full per-device file inventory upload endpoint (POST, mTLS).
 pub const PATH_INVENTORY: &str = "/v1/inventory";
+/// An enrolled clone may use this mTLS endpoint to initialise its inventory
+/// from the identical, complete inventory of its linked template.
+pub const PATH_TEMPLATE_INVENTORY: &str = "/v1/inventory/template";
+
+/// Starts one inventory generation by proving possession of the exact
+/// template file set. The device certificate and its recorded template link
+/// select the inventories on the server.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TemplateInventory {
+    /// Fresh generation on the clone.
+    pub generation: u64,
+    /// Digest of all entries in the sealed image's baseline.
+    pub fingerprint: Sha256Hex,
+}
+
+/// Computes a stable, order-independent digest of live inventory facts.
+/// Each length-delimited path and all nullable fields contribute, including
+/// writability and volume type. Observation timestamps belong to each device.
+pub fn template_fingerprint<'a>(
+    files: impl Iterator<
+        Item = (
+            &'a str,
+            Sha256Hex,
+            Option<Sha256Hex>,
+            Option<u64>,
+            Option<bool>,
+            Option<bool>,
+        ),
+    >,
+) -> Sha256Hex {
+    let mut leaves = Vec::new();
+    for (path, sha256, authenticode, size, fixed, writable) in files {
+        let mut leaf = ring::digest::Context::new(&ring::digest::SHA256);
+        leaf.update(&(path.len() as u64).to_be_bytes());
+        leaf.update(path.as_bytes());
+        leaf.update(sha256.as_bytes());
+        leaf.update(&[
+            u8::from(authenticode.is_some()),
+            u8::from(size.is_some()),
+            fixed.map_or(2, u8::from),
+            writable.map_or(2, u8::from),
+        ]);
+        if let Some(hash) = authenticode {
+            leaf.update(hash.as_bytes());
+        }
+        if let Some(bytes) = size {
+            leaf.update(&bytes.to_be_bytes());
+        }
+        let mut bytes = [0; 32];
+        bytes.copy_from_slice(leaf.finish().as_ref());
+        leaves.push(bytes);
+    }
+    leaves.sort_unstable();
+    let mut root = ring::digest::Context::new(&ring::digest::SHA256);
+    root.update(b"palisade-template-inventory-v1\0");
+    for leaf in leaves {
+        root.update(&leaf);
+    }
+    let mut bytes = [0; 32];
+    bytes.copy_from_slice(root.finish().as_ref());
+    Sha256Hex::from_bytes(bytes)
+}
 /// Fixed-size 32-byte SHA-256 digest of a normalised inventory path key, used
 /// by database indexes so paths up to `MAX_PATH` never exceed B-tree key size
 /// limits (#480).

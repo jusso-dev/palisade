@@ -2546,6 +2546,10 @@
           "minLength": 1,
           "type": "string"
         },
+        "emulated": {
+          "description": "Whether the OS reported this process running under emulation.",
+          "type": "boolean"
+        },
         "grandparent": {
           "$ref": "#/$defs/ProcessSummary",
           "description": "A summary of the grandparent process."
@@ -2588,6 +2592,10 @@
           "minimum": 0,
           "type": "integer"
         },
+        "process_arch": {
+          "$ref": "#/$defs/ProcessArch",
+          "description": "Architecture observed on the running process handle."
+        },
         "process_key": {
           "description": "A key that identifies the process uniquely on the device, assigned\nby the agent's process tracker (#59). Process IDs are reused; this is not.",
           "maxLength": 256,
@@ -2612,6 +2620,26 @@
         }
       },
       "type": "object"
+    },
+    "ProcessArch": {
+      "description": "Architectures supported for observed process telemetry.",
+      "oneOf": [
+        {
+          "const": "x86",
+          "description": "32-bit x86.",
+          "type": "string"
+        },
+        {
+          "const": "x64",
+          "description": "64-bit x86.",
+          "type": "string"
+        },
+        {
+          "const": "arm64",
+          "description": "64-bit Arm.",
+          "type": "string"
+        }
+      ]
     },
     "ProcessSummary": {
       "additionalProperties": false,
@@ -3172,6 +3200,56 @@
       "$ref": "#/$defs/Uuid7",
       "description": "The ID of a tenant."
     },
+    "TerminalSession": {
+      "additionalProperties": false,
+      "description": "Connection facts reported by Terminal Services. Client-supplied values are\nobservations and do not authenticate the peer.",
+      "properties": {
+        "client_build": {
+          "description": "Remote desktop client software build number.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "client_hostname": {
+          "description": "Client computer name reported by the remote desktop connection.",
+          "maxLength": 256,
+          "minLength": 1,
+          "type": "string"
+        },
+        "client_ip": {
+          "$ref": "#/$defs/IpAddress",
+          "description": "Client network address reported by the remote desktop connection."
+        },
+        "kind": {
+          "$ref": "#/$defs/TerminalSessionKind",
+          "description": "How the process's terminal session is connected."
+        }
+      },
+      "required": [
+        "kind"
+      ],
+      "type": "object"
+    },
+    "TerminalSessionKind": {
+      "description": "Windows Terminal Services connection types the agent can identify.",
+      "oneOf": [
+        {
+          "const": "console",
+          "description": "Physical console.",
+          "type": "string"
+        },
+        {
+          "const": "remote_desktop",
+          "description": "Remote Desktop Protocol.",
+          "type": "string"
+        },
+        {
+          "const": "services",
+          "description": "Isolated service session zero.",
+          "type": "string"
+        }
+      ]
+    },
     "Timestamp": {
       "description": "An RFC 3339 UTC timestamp with exactly six fractional digits and `Z`.",
       "format": "date-time",
@@ -3236,6 +3314,10 @@
           "maxLength": 256,
           "minLength": 1,
           "type": "string"
+        },
+        "session": {
+          "$ref": "#/$defs/TerminalSession",
+          "description": "The terminal session observed for this event."
         },
         "session_id": {
           "description": "The logon session's terminal-services session ID.",
@@ -5088,6 +5170,75 @@
       "if": {
         "properties": {
           "schema_version": {
+            "pattern": "^1\\.(0|1|2|3|4|5|6)\\.(0|[1-9][0-9]*)$"
+          }
+        },
+        "required": [
+          "schema_version"
+        ]
+      },
+      "then": {
+        "properties": {
+          "user": {
+            "not": {
+              "required": [
+                "session"
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "schema_version": {
+            "pattern": "^1\\.(0|1|2|3|4|5|6)\\.(0|[1-9][0-9]*)$"
+          }
+        },
+        "required": [
+          "schema_version"
+        ]
+      },
+      "then": {
+        "properties": {
+          "process": {
+            "not": {
+              "required": [
+                "process_arch"
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "schema_version": {
+            "pattern": "^1\\.(0|1|2|3|4|5|6)\\.(0|[1-9][0-9]*)$"
+          }
+        },
+        "required": [
+          "schema_version"
+        ]
+      },
+      "then": {
+        "properties": {
+          "process": {
+            "not": {
+              "required": [
+                "emulated"
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "schema_version": {
             "pattern": "^1\\.(0)\\.(0|[1-9][0-9]*)$"
           }
         },
@@ -5483,7 +5634,7 @@
     "schema_version": {
       "$ref": "#/$defs/SchemaVersion",
       "description": "The schema version of this event.",
-      "pattern": "^1\\.(0|1|2|3|4|5|6)\\.(0|[1-9][0-9]*)$"
+      "pattern": "^1\\.(0|1|2|3|4|5|6|7)\\.(0|[1-9][0-9]*)$"
     },
     "script": {
       "$ref": "#/$defs/Script",
@@ -5539,5 +5690,5 @@
   ],
   "title": "Palisade canonical event",
   "type": "object",
-  "x-schema-version": "1.6.0"
+  "x-schema-version": "1.7.0"
 }

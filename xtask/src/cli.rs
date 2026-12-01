@@ -246,6 +246,9 @@ pub enum VmCommand {
         /// PALISADE_CORPUS_OUT
         #[arg(long, value_name = "command")]
         corpus_command: Option<String>,
+        /// Use this prebuilt dev server on a guest without a Rust toolchain
+        #[arg(long, value_name = "exe")]
+        server_exe: Option<PathBuf>,
         /// Confirm this machine is disposable (implied when CI=true)
         #[arg(long)]
         disposable: bool,

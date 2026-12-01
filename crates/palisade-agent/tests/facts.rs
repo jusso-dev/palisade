@@ -35,16 +35,13 @@ use palisade_policy::unknown::VolumeKind;
 use palisade_policy::validate::ValidatedPolicy;
 use proptest::prelude::*;
 
-const FILEID: &str = concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/../palisade-fileid/tests/fixtures"
-);
+mod support;
 
 /// 2030-01-01T00:00:00Z: inside every fixture's validity.
 const Y2030: i64 = 1_893_456_000;
 
 fn fixture(path: &str) -> Vec<u8> {
-    std::fs::read(format!("{FILEID}/{path}")).unwrap()
+    support::fileid_fixture(path)
 }
 
 /// The default synthetic image, with `pkcs7` as its one `WIN_CERTIFICATE`.
