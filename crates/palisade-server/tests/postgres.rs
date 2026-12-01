@@ -3038,6 +3038,134 @@ async fn pg_enrol_store_enforces_rls_cert_rotation_and_nonces() {
     database.close().await;
 }
 
+async fn exercise_health_receipts(store: &palisade_server::enrol::health::Store) {
+    use palisade_proto::{
+        comms::{HealthSummary::*, health::HealthDetail},
+        events::{HostId, TenantId, Timestamp, Uuid7},
+    };
+    let uid = |n| Uuid7::from_bytes(*id(n).as_bytes()).unwrap();
+    let (a, b, device) = (TenantId(uid(10)), TenantId(uid(20)), HostId(uid(30)));
+    let at = |us| Timestamp::from_unix_micros(us).unwrap();
+    let detail = |restarts| {
+        serde_json::from_value::<HealthDetail>(serde_json::json!({
+            "state": "degraded",
+            "protection": "audit_only",
+            "subsystems": [{
+                "name": "check", "status": "warn",
+                "restarts": restarts, "message": "token=SensitiveReceipt"
+            }]
+        }))
+        .unwrap()
+    };
+    // An older detailed request can finish after a newer, coarse-only check-in.
+    store.record(a, device, at(5), Healthy, None).await.unwrap();
+    store
+        .record(a, device, at(3), Degraded, Some(&detail(3)))
+        .await
+        .unwrap();
+    store
+        .record(a, device, at(2), Unhealthy, Some(&detail(2)))
+        .await
+        .unwrap();
+    let snapshot = store.read(a, device).await.unwrap().unwrap();
+    assert_eq!(
+        (snapshot.received_at, snapshot.summary, snapshot.detail_at),
+        (at(5), Healthy, Some(at(3)))
+    );
+    assert_eq!(
+        snapshot.detail.unwrap().subsystems.as_slice()[0].restarts,
+        3
+    );
+    store.record(a, device, at(8), Healthy, None).await.unwrap();
+    store
+        .record(a, device, at(6), Degraded, Some(&detail(6)))
+        .await
+        .unwrap();
+    store
+        .record(a, device, at(6), Unhealthy, Some(&detail(9)))
+        .await
+        .unwrap();
+    store
+        .record(a, device, at(8), Unhealthy, None)
+        .await
+        .unwrap();
+    let snapshot = store.read(a, device).await.unwrap().unwrap();
+    assert_eq!(
+        (snapshot.received_at, snapshot.summary, snapshot.detail_at),
+        (at(8), Healthy, Some(at(6)))
+    );
+    assert!(
+        !serde_json::to_string(&snapshot)
+            .unwrap()
+            .contains("SensitiveReceipt")
+    );
+    assert_eq!(
+        snapshot.detail.unwrap().subsystems.as_slice()[0].restarts,
+        6
+    );
+    assert!(store.read(b, device).await.unwrap().is_none());
+    store
+        .record(b, device, at(7), Unhealthy, None)
+        .await
+        .unwrap();
+    assert!(
+        store
+            .read(b, device)
+            .await
+            .unwrap()
+            .unwrap()
+            .detail
+            .is_none()
+    );
+    assert_eq!(
+        store.read(a, device).await.unwrap().unwrap().summary,
+        Healthy
+    );
+}
+
+#[tokio::test]
+async fn memory_device_health_orders_receipts() {
+    exercise_health_receipts(&palisade_server::enrol::health::Store::default()).await;
+}
+
+#[tokio::test]
+async fn pg_device_health_is_tenant_scoped_durable_and_orders_receipts() {
+    use palisade_proto::events::{HostId, TenantId, Uuid7};
+    use palisade_server::enrol::health::Store;
+    let Some(f) = Fixture::new("health_store").await else {
+        return;
+    };
+    f.migrate().await;
+    let (a, b) = (id(10), id(20));
+    seed(&f, id(1), a, id(11), "tenant-a").await;
+    seed(&f, id(1), b, id(21), "tenant-b").await;
+    let db = Database::connect_runtime(&f.settings).unwrap();
+    exercise_health_receipts(&Store::postgres(db.clone())).await;
+    let mut tx = db.tenant_tx(&TenantScope::one(b)).await.unwrap();
+    let visible: Vec<Uuid> = sqlx::query_scalar("SELECT tenant_id FROM palisade.device_health")
+        .fetch_all(tx.conn())
+        .await
+        .unwrap();
+    assert_eq!(visible, [b]);
+    tx.commit().await.unwrap();
+    db.close().await;
+    let reopened = Database::connect_runtime(&f.settings).unwrap();
+    let uid = |v: Uuid| Uuid7::from_bytes(*v.as_bytes()).unwrap();
+    let snapshot = Store::postgres(reopened.clone())
+        .read(TenantId(uid(a)), HostId(uid(id(30))))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        snapshot.detail.unwrap().subsystems.as_slice()[0].restarts,
+        6
+    );
+    let mut conn = f.owner_conn().await;
+    assert!(db::verify_structure(&mut conn).await.unwrap().is_empty());
+    conn.close().await.unwrap();
+    reopened.close().await;
+}
+
 #[tokio::test]
 async fn catalogue_acceptance_is_durable_tenant_scoped_and_revision_checked() {
     use palisade_proto::events::{TenantId, Uuid7};

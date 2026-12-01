@@ -31,6 +31,7 @@
 pub mod authority;
 pub mod dev;
 pub mod events;
+pub mod health;
 pub mod inventory;
 pub mod limit;
 pub mod pg_store;
@@ -111,6 +112,7 @@ pub struct EnrolService {
     command_nudges: tokio::sync::broadcast::Sender<(TenantId, HostId)>,
     by_source: Limiter<IpAddr>,
     by_code: Limiter<Sha256Hex>,
+    health: std::sync::OnceLock<health::Store>,
     events: std::sync::OnceLock<Arc<dyn EventStore>>,
     inventory: std::sync::OnceLock<Arc<dyn DeviceInventoryStore>>,
     unlock: std::sync::OnceLock<Arc<crate::unlock::UnlockService>>,
@@ -148,11 +150,21 @@ impl EnrolService {
             command_nudges: tokio::sync::broadcast::channel(256).0,
             by_source: Limiter::new(SOURCE_LIMIT_PER_MINUTE, Duration::from_secs(60)),
             by_code: Limiter::new(CODE_LIMIT_PER_HOUR, Duration::from_secs(3600)),
+            health: std::sync::OnceLock::new(),
             events: std::sync::OnceLock::new(),
             inventory: std::sync::OnceLock::new(),
             unlock: std::sync::OnceLock::new(),
             updates: std::sync::OnceLock::new(),
         })
+    }
+
+    fn health(&self) -> &health::Store {
+        self.health.get_or_init(health::Store::default)
+    }
+
+    /// Selects persistent health storage before serving the first check-in.
+    pub fn set_health_store(&self, store: health::Store) -> bool {
+        self.health.set(store).is_ok()
     }
 
     /// Turns on event ingest into `events`. Until it is called,
@@ -647,6 +659,20 @@ async fn check_in(
         .get(comms::IMAGE_ORIGIN_HEADER)
         .and_then(|v| v.to_str().ok())
         .and_then(comms::ImageOrigin::parse);
+    if svc
+        .health()
+        .record(
+            device.tenant,
+            device.device,
+            now,
+            report.health,
+            report.detail.as_ref(),
+        )
+        .await
+        .is_err()
+    {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
     svc.store.touch_with_origin(device.device, now, origin);
     tracing::info!(
         event = "agent.checkin",

@@ -7,6 +7,8 @@
 //! fields are refused, like every other message here. The field is
 //! optional, so a check-in without it reads as before.
 
+pub mod privacy;
+
 use serde::{Deserialize, Serialize};
 
 use crate::events::{BoundedVec, Guid, Sha256Hex, Text, Timestamp};

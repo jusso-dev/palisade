@@ -594,6 +594,27 @@ requires that exact group. The JSON array contains `sha256` and `devices_present
 Development agent check-ins continue to write inventory in memory. Production `serve`
 requires an operator token provider before it can mount this endpoint.
 
+### Device health
+
+The admin listener serves `GET /api/v1/devices/{device}/health`. A bearer
+token needs `health:tenant_read` or `health:group_read:UUID` for the
+device's current group. The endpoint resolves the tenant from the token and
+returns HTTP 404 for unknown devices, revoked devices, devices outside the
+granted group or tenant, and devices awaiting their first check-in.
+
+The JSON response contains the latest coarse `summary` and its server
+receipt time `received_at`. The `detail` and `detail_at` fields refer to
+the latest check-in that included bounded diagnostics. Older agents can
+send just the summary. Both detail fields are null until the first detailed
+report arrives. The server scrubs diagnostic credentials before storage.
+
+`dev-server` issues a private `health-admin.token` in its development
+directory. It stores one snapshot per enrolled device in memory by default.
+Pass `--health-db-config PATH` to store health in a migrated development
+database containing the development tenant. Development enrolments and
+their certificates remain specific to that server instance. Production
+composition requires the enrolment service and an operator token provider.
+
 `palisade_server::analytics` ([#76](https://github.com/jusso-dev/palisade/issues/76)) computes,
 from the evidence, the applications, the policy and agents' rule hit reports, with the time given
 by the caller:

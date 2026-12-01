@@ -88,6 +88,9 @@ enum Command {
         /// Read inventory rankings from this already migrated development database.
         #[arg(long, value_name = "PATH")]
         inventory_db_config: Option<PathBuf>,
+        /// Persist authenticated device health in this migrated development database.
+        #[arg(long, value_name = "PATH")]
+        health_db_config: Option<PathBuf>,
         #[command(flatten)]
         catalogue: DevCatalogue,
     },
@@ -249,6 +252,7 @@ pub fn run() -> ExitCode {
             agent_port,
             policy,
             inventory_db_config,
+            health_db_config,
             catalogue,
         } => dev_server(
             &dir,
@@ -256,6 +260,7 @@ pub fn run() -> ExitCode {
             agent_port,
             policy.as_deref(),
             inventory_db_config.as_deref(),
+            health_db_config.as_deref(),
             &catalogue,
         ),
         Command::DevUnlock { dir, device, op } => dev_unlock(&dir, &device, &op),
@@ -415,6 +420,7 @@ fn dev_server(
     agent_port: u16,
     policy: Option<&Path>,
     inventory_db_config: Option<&Path>,
+    health_db_config: Option<&Path>,
     catalogue: &DevCatalogue,
 ) -> ExitCode {
     use crate::enrol::{EnrolSettings, dev::DevServer};
@@ -519,6 +525,23 @@ fn dev_server(
         }
     }
     runtime.block_on(async move {
+        if let Some(path) = health_db_config {
+            match dev_database(path).await {
+                Ok(database) => {
+                    if !dev
+                        .service
+                        .set_health_store(crate::enrol::health::Store::postgres(database))
+                    {
+                        eprintln!("error: the device health store was already initialized");
+                        return ExitCode::FAILURE;
+                    }
+                }
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return ExitCode::FAILURE;
+                }
+            }
+        }
         let inventory_routes = match inventory_db_config {
             Some(path) => match dev_database(path).await {
                 Ok(db) => crate::analytics::inventory::admin_routes(
@@ -571,6 +594,10 @@ fn dev_server(
         };
         let running = Server::new(config, prepared)
             .with_routes(ListenerKind::Admin, dev.service.admin_routes())
+            .with_routes(
+                ListenerKind::Admin,
+                crate::enrol::health::admin_routes(dev.service.clone(), dev.unlock_tokens.clone()),
+            )
             .with_routes(ListenerKind::Admin, dev.dev_routes())
             .with_routes(ListenerKind::Admin, dev.readiness_routes())
             .with_routes(ListenerKind::Admin, dev.discovery_routes())
