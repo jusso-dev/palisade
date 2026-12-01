@@ -962,6 +962,41 @@ async fn the_inbox_lists_unhandled_applications_and_approval_goes_through_review
     assert_eq!(items[0]["files"], serde_json::json!([unknown]));
     assert_eq!(items[0]["kind"], "would_block");
     let id = items[0]["id"].as_str().unwrap().to_owned();
+    let r = send(
+        admin(),
+        env.admin,
+        &get_request(&format!(
+            "/dev/v1/inbox?view=file&kind=would_block&status=open&hash={unknown}"
+        )),
+    )
+    .await
+    .unwrap();
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(r.json()["groups"][&unknown], serde_json::json!([id]));
+    for action in [
+        serde_json::json!({"type":"approve","identity":"hash"}),
+        serde_json::json!({"type":"deny"}),
+    ] {
+        let preview = send(admin(), env.admin, &post_json("/dev/v1/inbox/actions", serde_json::json!({
+            "items": [id], "actor": "reviewer", "reason": "impact check", "preview": true, "action": action
+        }))).await.unwrap();
+        assert_eq!(preview.status, 200, "{}", preview.body);
+        assert_eq!(preview.json()["results"][0]["status"], 200);
+        assert_eq!(preview.json()["simulation"]["available"], true);
+        assert!(preview.json()["simulation"]["candidate"].is_object());
+    }
+    let before = send(
+        admin(),
+        env.admin,
+        &get_request(&format!("/dev/v1/inbox/{id}")),
+    )
+    .await
+    .unwrap()
+    .json();
+    assert_eq!(before["item"]["status"], "open");
+    assert_eq!(before["history"].as_array().unwrap().len(), 1);
+    assert_eq!(before["events"].as_array().unwrap().len(), 4);
+    assert!(before["review_items"].as_array().unwrap().is_empty());
     let r = send(admin(), env.admin, &get_request("/dev/v1/inbox/coverage"))
         .await
         .unwrap();

@@ -15,7 +15,7 @@ use palisade_proto::events::{HostId, Sha256Hex, Timestamp, Uuid7};
 use serde::{Deserialize, Serialize};
 
 use super::score::{self, Band, Signals, Weights};
-use super::{CatalogueView, Kind, Subject};
+use super::{CatalogueView, Dimensions, Kind, Subject};
 use crate::analytics::Propagating;
 use crate::apps::{Application, Evidence, FileFacts};
 use crate::catalogue::{Category, Matching};
@@ -183,6 +183,8 @@ pub struct Candidate {
     pub first_seen: Option<Timestamp>,
     /// Last seen.
     pub last_seen: Option<Timestamp>,
+    /// Values behind the available inbox views and filters.
+    pub dimensions: Dimensions,
     /// What the score read.
     pub signals: SignalView,
     /// The catalogue's view, if it matched.
@@ -368,12 +370,18 @@ pub fn scan(evidence: &Evidence, scope: &Scope, inputs: &Inputs<'_>, now: Timest
         .filter_map(|s| evidence.files.get(s).map(|f| (*s, f)))
         .filter(|(_, f)| !f.empty && draft::object_type(f).is_some())
         .collect();
-    let empty = Vec::new();
     let decisions: BTreeMap<Sha256Hex, FileDecision> = files
         .iter()
         .map(|(s, f)| {
-            let sightings = evidence.sightings.get(s).unwrap_or(&empty);
-            (*s, decide(inputs.current, f, sightings))
+            let sightings: Vec<_> = evidence
+                .sightings
+                .get(s)
+                .into_iter()
+                .flatten()
+                .filter(|entry| scope.has(entry.device))
+                .cloned()
+                .collect();
+            (*s, decide(inputs.current, f, &sightings))
         })
         .collect();
     let propagating: BTreeSet<Sha256Hex> = inputs.propagating.iter().map(|p| p.sha256).collect();
@@ -452,6 +460,10 @@ pub fn scan(evidence: &Evidence, scope: &Scope, inputs: &Inputs<'_>, now: Timest
             continue;
         }
         let mut t = Tally::default();
+        let mut dimensions = Dimensions {
+            files: members.iter().copied().collect(),
+            ..Dimensions::default()
+        };
         let mut signals = Signals::default();
         let mut view = SignalView {
             publisher_product: true,
@@ -466,17 +478,39 @@ pub fn scan(evidence: &Evidence, scope: &Scope, inputs: &Inputs<'_>, now: Timest
             t.seen(ft.first);
             t.seen(ft.last);
             let f = files.get(s);
+            if let Some(publisher) = f.and_then(|f| f.publisher.as_ref()) {
+                dimensions.publishers.insert(publisher.clone());
+            }
             view.unsigned |= f.is_some_and(|f| f.publisher.is_none());
             view.publisher_product &=
                 f.is_some_and(|f| f.publisher.is_some() && f.product().is_some());
             view.masquerade |= f.is_some_and(|f| f.masquerade >= MASQUERADE_THRESHOLD);
             view.propagating |= propagating.contains(s);
-            view.user_writable |= evidence
+            for sighting in evidence
                 .sightings
                 .get(s)
                 .into_iter()
                 .flatten()
-                .any(|x| scope.has(x.device) && x.user_writable == Some(true));
+                .filter(|x| scope.has(x.device))
+            {
+                view.user_writable |= sighting.user_writable == Some(true);
+                if let Some(path) = &sighting.path {
+                    let mut fact = palisade_policy::facts::PathFact::new(
+                        path,
+                        &palisade_core::path::VolumeMap::default(),
+                    );
+                    fact.user_writable = sighting.user_writable;
+                    let volume = (sighting.fixed_volume == Some(true))
+                        .then_some(palisade_policy::unknown::VolumeKind::Fixed);
+                    let classes = palisade_policy::unknown::location::classify(
+                        &fact,
+                        &PathVariables::default(),
+                        volume,
+                        &[],
+                    );
+                    dimensions.locations.extend(classes.classes.matching());
+                }
+            }
         }
         let catalogue = app.and_then(|id| {
             inputs
@@ -530,6 +564,11 @@ pub fn scan(evidence: &Evidence, scope: &Scope, inputs: &Inputs<'_>, now: Timest
             would_block: t.would_block,
             first_seen: t.first,
             last_seen: t.last,
+            dimensions: Dimensions {
+                devices: t.devices,
+                users: t.users,
+                ..dimensions
+            },
             signals: view,
             catalogue,
             score,

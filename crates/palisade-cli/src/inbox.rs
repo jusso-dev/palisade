@@ -2,6 +2,7 @@
 use clap::{Args, Subcommand, ValueEnum};
 use palisade_proto::events::Uuid7;
 use palisade_proto::secrets::token::{MAX_TOKEN_LEN, ParsedToken};
+use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{Read as _, Write as _};
 use std::path::PathBuf;
@@ -33,13 +34,64 @@ enum Status {
     Resolved,
 }
 
+#[derive(Debug, Args)]
+struct List {
+    #[arg(long)]
+    status: Option<Status>,
+    /// Group rows by application, file, publisher, device or user.
+    #[arg(long, value_parser = ["application", "file", "publisher", "device", "user"])]
+    view: Option<String>,
+    /// Match a field (e.g. --filter signed=true --filter kind=would_block).
+    #[arg(long, value_name = "FIELD=VALUE")]
+    filter: Vec<String>,
+    /// Load filters and grouping from a saved JSON view. Flags override saved fields.
+    #[arg(long)]
+    view_file: Option<PathBuf>,
+    /// Save this successful query to a new JSON file.
+    #[arg(long)]
+    save_view: Option<PathBuf>,
+}
+
+impl List {
+    fn parameters(&self) -> Result<BTreeMap<String, String>, String> {
+        let mut parameters: BTreeMap<String, String> = match &self.view_file {
+            Some(path) => serde_json::from_reader(File::open(path).map_err(|e| e.to_string())?)
+                .map_err(|e| format!("invalid saved inbox view: {e}"))?,
+            None => BTreeMap::new(),
+        };
+        for filter in &self.filter {
+            let (key, value) = filter.split_once('=').ok_or("use --filter FIELD=VALUE")?;
+            parameters.insert(key.into(), value.into());
+        }
+        if let Some(view) = &self.view {
+            parameters.insert("view".into(), view.clone());
+        }
+        if let Some(status) = self.status {
+            parameters.insert(
+                "status".into(),
+                status
+                    .to_possible_value()
+                    .ok_or("invalid status")?
+                    .get_name()
+                    .into(),
+            );
+        }
+        // curl accepts a file reference in place of a parameter name. Only
+        // literal field names go on its command line.
+        if parameters
+            .keys()
+            .any(|k| k.is_empty() || !k.bytes().all(|c| c.is_ascii_lowercase() || c == b'_'))
+        {
+            return Err("invalid inbox filter name".into());
+        }
+        Ok(parameters)
+    }
+}
+
 #[derive(Debug, Subcommand)]
 enum Action {
     /// List inbox items, ordered by priority.
-    List {
-        #[arg(long)]
-        status: Option<Status>,
-    },
+    List(List),
     /// Show an item's evidence, history and linked reviews.
     Show { id: Uuid7 },
     /// Submit an action for one or more items and print every result.
@@ -94,17 +146,17 @@ impl Inbox {
         if let Some(ca) = &self.ca {
             curl.arg("--cacert").arg(ca);
         }
+        let mut saved_view = None;
         let suffix = match &self.action {
-            Action::List {
-                status: Some(status),
-            } => format!(
-                "?status={}",
-                status
-                    .to_possible_value()
-                    .ok_or("invalid inbox status")?
-                    .get_name()
-            ),
-            Action::List { status: None } => String::new(),
+            Action::List(list) => {
+                let parameters = list.parameters()?;
+                curl.arg("--get");
+                for (key, value) in &parameters {
+                    curl.arg("--data-urlencode").arg(format!("{key}={value}"));
+                }
+                saved_view = list.save_view.as_ref().map(|path| (path, parameters));
+                String::new()
+            }
             Action::Show { id } => format!("/{id}"),
             Action::Act { bulk_file } => {
                 let body = bulk_file
@@ -154,7 +206,7 @@ impl Inbox {
             return Err("the response contained a credential".into());
         }
         let valid = match self.action {
-            Action::List { .. } => data["items"].is_array(),
+            Action::List(_) => data["items"].is_array(),
             Action::Show { .. } => data["item"].is_object(),
             Action::Act { .. } => data["results"].as_array().is_some_and(|rows| {
                 !rows.is_empty()
@@ -165,6 +217,12 @@ impl Inbox {
                     })
             }),
         };
+        if valid && let Some((path, view)) = saved_view {
+            let file =
+                File::create_new(path).map_err(|e| format!("cannot create saved view: {e}"))?;
+            serde_json::to_writer_pretty(file, &view)
+                .map_err(|e| format!("cannot save view: {e}"))?;
+        }
         println!("{json}");
         valid
             .then_some(())

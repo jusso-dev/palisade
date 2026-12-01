@@ -40,9 +40,8 @@
 //!   seen is a fixed disk users cannot write.
 //! - Approval needs review items covering every undecided file; a known
 //!   malicious item (#78) cannot be approved at all.
-//! - An ignore always expires (at most [`MAX_IGNORE_DAYS`] days) and by
-//!   default reopens when new files or devices appear, so no application
-//!   stays unhandled for good by being ignored.
+//! - Ignores require a reason and keep counting as unmanaged. By default
+//!   they reopen on new files or devices. An optional expiry is bounded.
 //! - An approval whose review items are missing, rejected, dismissed or
 //!   reverted reopens the item.
 
@@ -50,13 +49,14 @@ pub mod routes;
 pub mod scan;
 pub mod score;
 pub mod store;
+mod views;
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use palisade_policy::model::{
     Action as RuleAction, Metadata, PolicyDocument, Rule, RuleId, RuleMetadata, RuleSource,
 };
-use palisade_proto::events::{Sha256Hex, Timestamp, Uuid7};
+use palisade_proto::events::{HostId, Sha256Hex, Timestamp, Uuid7};
 use serde::{Deserialize, Serialize};
 
 use crate::apps::FileFacts;
@@ -201,13 +201,16 @@ pub enum Decision {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Ignore {
     /// When it ends.
-    pub until: Timestamp,
+    pub until: Option<Timestamp>,
     /// Reopen when new files or devices appear.
     pub reopen_on_change: bool,
     /// The undecided files when it was ignored.
     pub files_at: Vec<Sha256Hex>,
     /// The devices when it was ignored.
     pub devices_at: u64,
+    /// Device IDs at the decision, available after refreshing a current inbox.
+    #[serde(default)]
+    pub device_ids_at: BTreeSet<HostId>,
 }
 
 /// The catalogue's view of an item's application (#78).
@@ -227,6 +230,21 @@ pub struct CatalogueView {
     pub end_of_life: bool,
     /// A known malicious tool.
     pub known_malicious: bool,
+}
+
+/// Observed values for inbox filters and grouping. Old items acquire them on refresh.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Dimensions {
+    /// All member files observed in scope, including decided files.
+    pub files: BTreeSet<Sha256Hex>,
+    /// Trusted publishers of member files.
+    pub publishers: BTreeSet<String>,
+    /// Devices that saw or ran member files.
+    pub devices: BTreeSet<HostId>,
+    /// Users with an execution in the coverage window.
+    pub users: BTreeSet<String>,
+    /// Location classes established by scoped sighting facts.
+    pub locations: BTreeSet<palisade_policy::model::LocationClass>,
 }
 
 /// One inbox item.
@@ -261,6 +279,9 @@ pub struct Item {
     pub first_seen: Option<Timestamp>,
     /// Last seen.
     pub last_seen: Option<Timestamp>,
+    /// Values behind the device, user, publisher and file views.
+    #[serde(default)]
+    pub dimensions: Dimensions,
     /// The risk flags.
     pub signals: SignalView,
     /// The catalogue's view, if it matched.
@@ -305,6 +326,7 @@ impl Item {
             would_block: 0,
             first_seen: None,
             last_seen: None,
+            dimensions: Dimensions::default(),
             signals: SignalView::default(),
             catalogue: None,
             score: 0,
@@ -333,6 +355,7 @@ impl Item {
         self.would_block = c.would_block;
         self.first_seen = c.first_seen;
         self.last_seen = c.last_seen;
+        self.dimensions.clone_from(&c.dimensions);
         self.signals = c.signals;
         self.catalogue.clone_from(&c.catalogue);
         self.score = c.score;
@@ -385,7 +408,7 @@ pub enum Action {
     /// Ignored.
     Ignore {
         /// Until.
-        until: Timestamp,
+        until: Option<Timestamp>,
         /// Reopen when it changes.
         reopen_on_change: bool,
     },
@@ -581,11 +604,15 @@ pub fn refresh(
                 }
                 Status::Ignored => match &old.ignore {
                     None => Some("the ignore has no terms".to_owned()),
-                    Some(i) if i.until <= now => Some("the ignore expired".to_owned()),
+                    Some(i) if i.until.is_some_and(|end| end <= now) => {
+                        Some("the ignore expired".to_owned())
+                    }
                     Some(i)
                         if i.reopen_on_change
                             && (c.files.iter().any(|f| !i.files_at.contains(f))
-                                || c.devices > i.devices_at) =>
+                                || c.devices > i.devices_at
+                                || (!i.device_ids_at.is_empty()
+                                    && !c.dimensions.devices.is_subset(&i.device_ids_at))) =>
                     {
                         Some("new files or devices appeared".to_owned())
                     }
@@ -774,11 +801,11 @@ fn check_until(until: Timestamp, now: Timestamp, max_days: i64) -> Result<(), Tr
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Triage {
-    /// Ignore until a date, at most [`MAX_IGNORE_DAYS`] days ahead. Needs
+    /// Ignore indefinitely or until a date, at most [`MAX_IGNORE_DAYS`] days ahead. Needs
     /// a reason.
     Ignore {
         /// Until.
-        until: Timestamp,
+        until: Option<Timestamp>,
         /// Reopen when new files or devices appear (default on).
         #[serde(default = "yes")]
         reopen_on_change: bool,
@@ -826,7 +853,9 @@ pub fn act(
                 return Err(refuse("ignore"));
             }
             check_reason(reason, true)?;
-            check_until(until, now, MAX_IGNORE_DAYS)?;
+            if let Some(end) = until {
+                check_until(end, now, MAX_IGNORE_DAYS)?;
+            }
             next.status = Status::Ignored;
             next.snoozed_until = None;
             next.ignore = Some(Ignore {
@@ -834,6 +863,7 @@ pub fn act(
                 reopen_on_change,
                 files_at: item.files.clone(),
                 devices_at: item.devices,
+                device_ids_at: item.dimensions.devices.clone(),
             });
             Action::Ignore {
                 until,

@@ -89,7 +89,7 @@ fn problem(status: StatusCode, detail: impl Into<String>) -> Response {
     p.into_response()
 }
 
-fn query(raw: Option<&str>) -> Vec<(String, String)> {
+pub(crate) fn query(raw: Option<&str>) -> Vec<(String, String)> {
     raw.unwrap_or("")
         .split('&')
         .filter(|p| !p.is_empty())

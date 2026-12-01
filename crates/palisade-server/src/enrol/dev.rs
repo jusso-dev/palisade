@@ -407,6 +407,7 @@ impl DevServer {
             store: Arc::clone(&self.store),
             events: Arc::clone(&self.events),
             repo: Arc::clone(&self.repo),
+            inventory: Arc::clone(&self.inventory),
             applications: Arc::clone(&self.applications),
             review: Arc::clone(&self.review)
                 as Arc<dyn crate::recommend::review::store::ReviewStore>,

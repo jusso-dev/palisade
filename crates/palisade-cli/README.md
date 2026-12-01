@@ -34,6 +34,13 @@ session. List and show require `inbox:read`. Actions require `inbox:write`. For 
 an assignment file contains `{"items":["<item-uuid>"],"action":{"type":"assign","to":"operator"}}`.
 The command prints JSON for each batch and exits with a failure if any item failed.
 
+Use `list --view device --filter kind=would_block --status open` to see which devices have open would-block items. The `groups` object maps observed values to item IDs in priority order. `unreported` contains IDs with no observed value. Application, file, publisher and user views are also available. Use `--save-view <new.json>` and `--view-file <saved.json>` to save and reuse filters.
+Supported filters are `group`, `kind`, `status`, `signed` (all files have a trusted publisher), `reputation`, `category`, `location`, `since` and `until` (UTC timestamps overlapping the observed range), `hash`, `publisher`, `device` and `user`. Missing reputation evidence yields `unknown`. The default bulk selection omits known-malicious items.
+
+Set `"preview": true` in an action file to preview per-item results without saving decisions. Approve and deny previews include a combined policy replay over group events.
+
+An approve action accepts an optional `identity` of `hash` or `publisher_product`. Both go through guardrail review. For ignore actions, supply a reason. Omit `until` to ignore until an observed change, or also set `reopen_on_change: false` to ignore indefinitely. Ignored applications still count as unmanaged.
+
 `pal update` writes, signs and checks the signed update manifests of a release, one per
 architecture (`palisade-<version>-<x64|arm64>-update.json`), in the
 `palisade_proto::update::SignedManifest` format the agent's self-update reads

@@ -668,7 +668,7 @@ fn snoozes_and_ignores_end_and_ignores_reopen_on_change() {
     act(
         &mut ignored,
         Triage::Ignore {
-            until: at(10 * DAY_SECS),
+            until: Some(at(10 * DAY_SECS)),
             reopen_on_change: true,
         },
         "ann",
@@ -680,7 +680,7 @@ fn snoozes_and_ignores_end_and_ignores_reopen_on_change() {
     act(
         &mut forever,
         Triage::Ignore {
-            until: at(10 * DAY_SECS),
+            until: Some(at(10 * DAY_SECS)),
             reopen_on_change: false,
         },
         "ann",
@@ -756,7 +756,7 @@ fn triage_actions_are_attributed_and_checked() {
     let mut i = item.clone();
     let until = at(5 * DAY_SECS);
     let ignore = Triage::Ignore {
-        until,
+        until: Some(until),
         reopen_on_change: true,
     };
     // A reason is required, and the date must be ahead but not too far.
@@ -768,7 +768,7 @@ fn triage_actions_are_attributed_and_checked() {
         act(
             &mut i,
             Triage::Ignore {
-                until: now,
+                until: Some(now),
                 reopen_on_change: true
             },
             "ann",
@@ -781,7 +781,7 @@ fn triage_actions_are_attributed_and_checked() {
         act(
             &mut i,
             Triage::Ignore {
-                until: at(400 * DAY_SECS),
+                until: Some(at(400 * DAY_SECS)),
                 reopen_on_change: true
             },
             "ann",
@@ -1347,3 +1347,142 @@ async fn bulk_approval_through_review_drives_coverage_to_100_percent() {
         ]
     ));
 }
+
+#[test]
+fn explicit_identity_selection_preserves_inventory_only_evidence() {
+    let mut ev = evidence();
+    ev.executions.clear();
+    let a = apps(&ev);
+    let now = at(DAY_SECS);
+    let base = policy(&[], &[]).validate().unwrap();
+    let evaluator = Evaluator::new(&base).unwrap();
+    let default_run = recommend(
+        &ev,
+        &a,
+        Some(&evaluator),
+        &Config::default(),
+        now,
+        &mut ids(),
+    );
+    assert!(default_run.recommendations.is_empty());
+    for identity in [
+        crate::recommend::Identity::Hash,
+        crate::recommend::Identity::PublisherProduct,
+    ] {
+        let config = Config {
+            selected: Some([sha(1)].into()),
+            allowed: [identity].into(),
+            ..Config::default()
+        };
+        let report = recommend(&ev, &a, Some(&evaluator), &config, now, &mut ids());
+        assert_eq!(report.recommendations.len(), 1);
+        let rec = &report.recommendations[0];
+        assert_eq!(rec.chosen.identity, identity);
+        assert_eq!(rec.evidence.files, vec![sha(1)]);
+        assert_eq!(rec.evidence.executions, 0);
+        assert!(!rec.evidence.asserted);
+    }
+}
+
+#[test]
+fn views_keep_ranked_item_ids_and_use_only_observed_dimensions() {
+    let now = at(DAY_SECS);
+    let ev = evidence();
+    let scan = run_scan(&ev, None, now);
+    let items = refreshed(&[], &scan, now).items;
+    let filter = views::Filters::parse(Some(
+        "view=device&kind=unmanaged&status=open&signed=true&publisher=Vendor",
+    ))
+    .unwrap();
+    let matching: Vec<_> = items
+        .iter()
+        .filter(|i| filter.matches(i))
+        .cloned()
+        .collect();
+    assert_eq!(matching.len(), 2);
+    let view = filter.response(matching);
+    assert_eq!(
+        view["groups"][device(1).0.to_string()]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    assert_eq!(
+        view["groups"][device(2).0.to_string()]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    assert!(view["groups"].get(device(3).0.to_string()).is_none());
+    let filter = views::Filters::parse(Some("location=user_profile&signed=false")).unwrap();
+    assert_eq!(items.iter().filter(|i| filter.matches(i)).count(), 1);
+    let old = serde_json::to_value(&items[0]).unwrap();
+    let mut legacy = old.as_object().unwrap().clone();
+    legacy.remove("dimensions");
+    let item: Item = serde_json::from_value(serde_json::Value::Object(legacy)).unwrap();
+    let filter = views::Filters::parse(Some("view=file")).unwrap();
+    assert!(
+        filter.response(vec![item])["groups"]
+            .as_object()
+            .is_some_and(|g| !g.is_empty())
+    );
+    for bad in [
+        "signed=yes",
+        "unknown=filter",
+        "kind=missing",
+        "kind=blocked&kind=unmanaged",
+        "since=2026-12-01T00:00:00Z&until=2026-01-01T00:00:00Z",
+    ] {
+        assert!(views::Filters::parse(Some(bad)).is_err());
+    }
+}
+
+#[test]
+fn indefinite_ignore_can_reopen_on_a_new_device_at_constant_count() {
+    let now = at(DAY_SECS);
+    let mut scan = run_scan(&evidence(), None, now);
+    let mut item = refreshed(&[], &scan, now).items.remove(0);
+    let old = item.clone();
+    let action = serde_json::from_value(json!({"type":"ignore"})).unwrap();
+    act(
+        &mut item,
+        action,
+        "reviewer",
+        Some("await a new device"),
+        now,
+    )
+    .unwrap();
+    let candidate = scan
+        .candidates
+        .iter_mut()
+        .find(|c| c.key == item.key)
+        .unwrap();
+    let count = candidate.dimensions.devices.len();
+    candidate.dimensions.devices.pop_first();
+    candidate.dimensions.devices.insert(device(10));
+    assert_eq!(candidate.dimensions.devices.len(), count);
+    assert_eq!(refreshed(&[item], &scan, now).items[0].status, Status::Open);
+    let mut forever = old;
+    let action =
+        serde_json::from_value(json!({"type":"ignore", "reopen_on_change": false})).unwrap();
+    act(
+        &mut forever,
+        action,
+        "reviewer",
+        Some("retired application"),
+        now,
+    )
+    .unwrap();
+    let later = refreshed(&[forever], &scan, at(800 * DAY_SECS));
+    assert!(
+        later
+            .items
+            .iter()
+            .all(|i| i.status == Status::Ignored || i.opened_at == at(800 * DAY_SECS))
+    );
+}
+
+#[path = "pilot.rs"]
+mod pilot;

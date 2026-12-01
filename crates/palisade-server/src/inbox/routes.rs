@@ -46,7 +46,7 @@ use super::scan::{Coverage, Inputs, Scan, Scope};
 use super::score::Weights;
 use super::store::{GroupFilter, InboxStore, StoreError};
 use super::{Escalation, Item, Status, Triage, TriageError};
-use crate::apps::{Application, Evidence, MemoryApplications, Sighting};
+use crate::apps::{Application, ApplicationStore, Evidence, MemoryApplications, Sighting};
 use crate::enrol::{FileRepository, MemoryEvents, MemoryRepository, MemoryStore};
 use crate::lookback::routes::{group_devices, new_id, problem, published};
 use crate::recommend::review::store::{ReviewStore, Step};
@@ -66,6 +66,8 @@ pub struct DevInbox {
     pub events: Arc<MemoryEvents>,
     /// Stored identities and sightings.
     pub repo: Arc<MemoryRepository>,
+    /// Latest completed inventory uploaded by each device.
+    pub inventory: Arc<crate::enrol::inventory::MemoryDeviceInventory>,
     /// Grouped applications.
     pub applications: Arc<MemoryApplications>,
     /// Recommendation review (#75).
@@ -216,14 +218,20 @@ impl World {
     }
 }
 
-async fn world(s: &DevInbox, now: Timestamp) -> Result<World, Fail> {
-    let events: Vec<Event> = s
+async fn world(s: &DevInbox, now: Timestamp, persist_groups: bool) -> Result<World, Fail> {
+    let mut events: Vec<Event> = s
         .events
         .events()
         .into_iter()
         .filter(|e| e.tenant_id == s.tenant)
         .collect();
-    let (evidence, applications) = grouped_evidence(s, &events, now).await?;
+    let (mut evidence, applications) = grouped_evidence(s, &events, now, persist_groups).await?;
+    let devices = group_devices(&s.store, s.tenant, s.group);
+    events.retain(|e| devices.contains(&e.host.id));
+    evidence.executions.retain(|e| devices.contains(&e.device));
+    for sightings in evidence.sightings.values_mut() {
+        sightings.retain(|s| devices.contains(&s.device));
+    }
     let policy = published(&s.store, s.tenant, s.group)
         .map_err(|e| Box::new(problem(StatusCode::CONFLICT, e)))?;
     Ok(World {
@@ -231,7 +239,7 @@ async fn world(s: &DevInbox, now: Timestamp) -> Result<World, Fail> {
         applications,
         policy,
         events,
-        devices: group_devices(&s.store, s.tenant, s.group),
+        devices,
     })
 }
 
@@ -239,26 +247,63 @@ async fn grouped_evidence(
     s: &DevInbox,
     events: &[Event],
     now: Timestamp,
+    persist_groups: bool,
 ) -> Result<(Evidence, Vec<Application>), Fail> {
     let mut evidence = Evidence::default();
     for e in events {
         evidence.add_event(e);
     }
-    let shas: Vec<Sha256Hex> = evidence.files.keys().copied().collect();
-    for sha in &shas {
-        if let Some(i) = s.repo.identity(s.tenant, sha) {
-            evidence.add_identity(*sha, &i.content);
-        }
-        for d in evidence.devices_of(sha) {
-            if let Some(o) = s.repo.observation(s.tenant, d, sha) {
-                evidence.add_sighting(*sha, Sighting::from_observation(d, &o));
+    for device in s
+        .store
+        .devices()
+        .into_iter()
+        .filter(|d| d.tenant == s.tenant && !d.revoked)
+    {
+        let device = device.device;
+        if let Some(snapshot) = s.inventory.snapshot(s.tenant, device) {
+            for file in snapshot.files {
+                evidence.add_sighting(
+                    file.sha256,
+                    Sighting {
+                        device,
+                        path: Some(file.path),
+                        user_writable: file.user_writable,
+                        fixed_volume: file.fixed_volume,
+                        first_seen: Some(file.observed_at),
+                    },
+                );
+            }
+        } else {
+            // Older agents only uploaded observations alongside first-seen identities.
+            for (hash, observation) in s.repo.device_files(s.tenant, device) {
+                evidence.add_sighting(hash, Sighting::from_observation(device, &observation));
             }
         }
     }
+    let shas: BTreeSet<_> = evidence
+        .files
+        .keys()
+        .chain(evidence.sightings.keys())
+        .copied()
+        .collect();
+    for hash in shas {
+        if let Some(i) = s.repo.identity(s.tenant, &hash) {
+            evidence.add_identity(hash, &i.content);
+        }
+    }
     let mut ids = Ids::new(now);
-    let grouping = crate::apps::regroup(&*s.applications, s.tenant, &evidence, &mut || ids.next())
-        .await
-        .map_err(|e| Box::new(internal("the applications could not be grouped", &e)))?;
+    let grouping = if persist_groups {
+        crate::apps::regroup(&*s.applications, s.tenant, &evidence, &mut || ids.next())
+            .await
+            .map_err(|e| Box::new(internal("the applications could not be grouped", &e)))?
+    } else {
+        let existing = s
+            .applications
+            .list(s.tenant)
+            .await
+            .map_err(|e| Box::new(internal("the applications could not be read", &e)))?;
+        crate::apps::grouping::group(&evidence, &existing, &mut || ids.next())
+    };
     if ids.failed {
         return Err(Box::new(no_id()));
     }
@@ -342,7 +387,7 @@ async fn refresh(State(s): State<DevInbox>, b: Bytes) -> Response {
         return problem(StatusCode::UNPROCESSABLE_ENTITY, e);
     }
     let now = b.until.unwrap_or_else(|| now_of(&s));
-    let w = match world(&s, now).await {
+    let w = match world(&s, now, true).await {
         Ok(w) => w,
         Err(r) => return *r,
     };
@@ -414,7 +459,7 @@ pub(crate) async fn readiness_snapshot(
     devices: &BTreeSet<HostId>,
     now: Timestamp,
 ) -> Result<(Coverage, BTreeMap<HostId, u64>), Fail> {
-    let (evidence, applications) = grouped_evidence(s, events, now).await?;
+    let (evidence, applications) = grouped_evidence(s, events, now, false).await?;
     let scope = Scope {
         group: Some(s.group),
         devices: Some(devices.clone()),
@@ -448,7 +493,7 @@ pub(crate) async fn readiness_snapshot(
 
 async fn coverage(State(s): State<DevInbox>) -> Response {
     let now = now_of(&s);
-    let w = match world(&s, now).await {
+    let w = match world(&s, now, false).await {
         Ok(w) => w,
         Err(r) => return *r,
     };
@@ -462,17 +507,9 @@ async fn coverage(State(s): State<DevInbox>) -> Response {
 }
 
 async fn list(State(s): State<DevInbox>, RawQuery(q): RawQuery) -> Response {
-    let status = match q.as_deref() {
-        None | Some("") => None,
-        Some(q) => match q.strip_prefix("status=").and_then(Status::parse) {
-            Some(st) => Some(st),
-            None => {
-                return problem(
-                    StatusCode::BAD_REQUEST,
-                    "`status` is open, awaiting_policy, snoozed, ignored or resolved",
-                );
-            }
-        },
+    let filters = match super::views::Filters::parse(q.as_deref()) {
+        Ok(filters) => filters,
+        Err(e) => return problem(StatusCode::BAD_REQUEST, e),
     };
     let mut items = match s
         .inbox
@@ -482,9 +519,9 @@ async fn list(State(s): State<DevInbox>, RawQuery(q): RawQuery) -> Response {
         Ok(i) => i,
         Err(e) => return store_error(&e),
     };
-    items.retain(|i| status.is_none_or(|st| i.status == st));
+    items.retain(|i| filters.matches(i));
     super::rank(&mut items);
-    axum::Json(json!({ "items": items })).into_response()
+    axum::Json(filters.response(items)).into_response()
 }
 
 async fn fetch(s: &DevInbox, id: &str) -> Result<Item, Fail> {
@@ -517,13 +554,49 @@ async fn one(State(s): State<DevInbox>, Path(id): Path<String>) -> Response {
             }
         }
     }
-    axum::Json(json!({ "item": item, "history": history, "review_items": linked })).into_response()
+    let devices = group_devices(&s.store, s.tenant, s.group);
+    let mut events: Vec<_> = s
+        .events
+        .events()
+        .into_iter()
+        .filter(|e| e.tenant_id == s.tenant && devices.contains(&e.host.id))
+        .filter(|e| {
+            e.file
+                .as_ref()
+                .and_then(|f| f.hashes.sha256)
+                .is_some_and(|f| item.dimensions.files.contains(&f) || item.files.contains(&f))
+        })
+        .collect();
+    events.sort_by_key(|e| (e.ts, e.event_id));
+    axum::Json(
+        json!({ "item": item, "history": history, "events": events, "review_items": linked }),
+    )
+    .into_response()
+}
+
+#[derive(Clone, Copy, Debug, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum ApprovalIdentity {
+    Hash,
+    PublisherProduct,
+}
+
+impl ApprovalIdentity {
+    fn identity(self) -> recommend::Identity {
+        match self {
+            Self::Hash => recommend::Identity::Hash,
+            Self::PublisherProduct => recommend::Identity::PublisherProduct,
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 enum ActionBody {
-    Approve,
+    Approve {
+        #[serde(default)]
+        identity: Option<ApprovalIdentity>,
+    },
     Deny,
     #[serde(untagged)]
     Triage(Triage),
@@ -533,6 +606,8 @@ enum ActionBody {
 #[serde(deny_unknown_fields)]
 struct ActionsBody {
     items: Vec<Uuid7>,
+    #[serde(default)]
+    preview: bool,
     #[serde(default)]
     actor: String,
     #[serde(default)]
@@ -556,16 +631,20 @@ async fn review_for(
     s: &DevInbox,
     w: &World,
     files: &BTreeSet<Sha256Hex>,
+    identity: Option<ApprovalIdentity>,
+    preview: bool,
     now: Timestamp,
 ) -> Result<Vec<review::Item>, Fail> {
     let evaluator = w.evaluator()?;
     // An administrator asked for these files: the evidence thresholds do
     // not apply, and the low-evidence guardrail (G013) holds them instead.
-    let config = recommend::Config {
-        min_devices: 1,
-        min_executions: 1,
+    let mut config = recommend::Config {
+        selected: Some(files.clone()),
         ..recommend::Config::default()
     };
+    if let Some(identity) = identity {
+        config.allowed = [identity.identity()].into();
+    }
     let mut ids = Ids::new(now);
     let mut new = || ids.next();
     let report = recommend::recommend(
@@ -576,11 +655,7 @@ async fn review_for(
         now,
         &mut new,
     );
-    let recs: Vec<&recommend::Recommendation> = report
-        .recommendations
-        .iter()
-        .filter(|r| r.evidence.files.iter().any(|f| files.contains(f)))
-        .collect();
+    let recs = report.recommendations;
     let destination = guard::Destination {
         group: Some(s.group),
         global: false,
@@ -589,9 +664,10 @@ async fn review_for(
     let settings = guard::Settings::default();
     let mut checked = Vec::new();
     for rec in &recs {
-        let simulation = w.policy.as_ref().and_then(|(p, _)| {
+        let simulation = w.policy.as_ref().and_then(|(p, library)| {
             let own: BTreeSet<Sha256Hex> = rec.evidence.files.iter().copied().collect();
-            guard::simulate(p, &rec.chosen.rules, &own, &w.events, &mut new).ok()
+            guard::simulate_with_library(p, library, &rec.chosen.rules, &own, &w.events, &mut new)
+                .ok()
         });
         let ctx = guard::Context {
             evidence: &w.evidence,
@@ -618,25 +694,41 @@ async fn review_for(
     if ids.failed {
         return Err(Box::new(no_id()));
     }
-    s.review
-        .commit(
-            s.tenant,
-            Step {
-                items: intake.items,
-                entries: intake.entries,
-                ..Step::default()
-            },
-        )
-        .await
-        .map_err(|e| Box::new(internal("the review items could not be saved", &e)))?;
-    let all = s
-        .review
-        .items(s.tenant, &[])
-        .await
-        .map_err(|e| Box::new(internal("the review items could not be read", &e)))?;
+    let all = if preview {
+        existing
+            .into_iter()
+            .chain(intake.items)
+            .map(|r| (r.id, r))
+            .collect::<BTreeMap<_, _>>()
+            .into_values()
+            .collect()
+    } else {
+        s.review
+            .commit(
+                s.tenant,
+                Step {
+                    items: intake.items,
+                    entries: intake.entries,
+                    ..Step::default()
+                },
+            )
+            .await
+            .map_err(|e| Box::new(internal("the review items could not be saved", &e)))?;
+        s.review
+            .items(s.tenant, &[])
+            .await
+            .map_err(|e| Box::new(internal("the review items could not be read", &e)))?
+    };
     Ok(all
         .into_iter()
-        .filter(|r| r.files.iter().any(|f| files.contains(f)))
+        .filter(|r| {
+            r.destination == destination
+                && recs.iter().any(|candidate| {
+                    candidate.key == r.key
+                        && candidate.chosen.identity == r.identity
+                        && candidate.evidence.files == r.files
+                })
+        })
         .collect())
 }
 
@@ -679,9 +771,9 @@ async fn actions(
             Err(e) => return store_error(&e),
         }
     }
-    let needs_world = matches!(b.action, ActionBody::Approve | ActionBody::Deny);
+    let needs_world = matches!(b.action, ActionBody::Approve { .. } | ActionBody::Deny);
     let w = if needs_world {
-        match world(&s, now).await {
+        match world(&s, now, false).await {
             Ok(w) => Some(w),
             Err(r) => return *r,
         }
@@ -689,13 +781,15 @@ async fn actions(
         None
     };
     let linked = match (&b.action, &w) {
-        (ActionBody::Approve, Some(w)) => {
+        (ActionBody::Approve { identity }, Some(w)) => {
             let files: BTreeSet<Sha256Hex> = items
                 .iter()
-                .filter(|i| !i.known_malicious())
+                .filter(|i| {
+                    matches!(i.status, Status::Open | Status::Snoozed) && !i.known_malicious()
+                })
                 .flat_map(|i| i.files.iter().copied())
                 .collect();
-            match review_for(&s, w, &files, now).await {
+            match review_for(&s, w, &files, *identity, b.preview, now).await {
                 Ok(l) => l,
                 Err(r) => return *r,
             }
@@ -708,10 +802,11 @@ async fn actions(
         .unwrap_or_default();
     let mut ids = Ids::new(now);
     let mut results = Vec::new();
+    let mut projected = Vec::new();
     for mut item in items {
         let reason = b.reason.as_deref();
         let done = match &b.action {
-            ActionBody::Approve => {
+            ActionBody::Approve { .. } => {
                 let mine: Vec<review::Item> = linked
                     .iter()
                     .filter(|r| r.files.iter().any(|f| item.files.contains(f)))
@@ -730,6 +825,11 @@ async fn actions(
                 ids.failed = false;
                 json!({ "id": id, "status": 500, "detail": "no fresh ID could be made" })
             }
+            Ok(_) if b.preview => {
+                let result = json!({ "id": id, "status": 200, "item": item });
+                projected.push(item);
+                result
+            }
             Ok(entry) => match s.inbox.commit(s.tenant, vec![item], vec![entry]).await {
                 Ok(saved) => json!({ "id": id, "status": 200, "item": saved.first() }),
                 Err(e) => json!({ "id": id, "status": 409, "detail": e.to_string() }),
@@ -740,5 +840,81 @@ async fn actions(
         };
         results.push(r);
     }
+    if b.preview {
+        let simulation = match &w {
+            Some(w) => match combined_preview(w, &projected, &linked, now, &mut ids) {
+                Ok(value) => value,
+                Err(e) => return problem(StatusCode::UNPROCESSABLE_ENTITY, e),
+            },
+            None => json!({ "policy_change": false }),
+        };
+        if ids.failed {
+            return no_id();
+        }
+        return axum::Json(json!({ "preview": true, "results": results, "simulation": simulation, "review_items": linked })).into_response();
+    }
     axum::Json(json!({ "results": results })).into_response()
+}
+
+/// Replay one candidate containing all successful proposed decisions using the published bundle sets.
+fn combined_preview(
+    w: &World,
+    projected: &[Item],
+    linked: &[review::Item],
+    now: Timestamp,
+    ids: &mut Ids,
+) -> Result<serde_json::Value, String> {
+    let Some((policy, library)) = &w.policy else {
+        return Ok(json!({"available": false, "reason": "no published policy"}));
+    };
+    let mut approvals = BTreeSet::<Uuid7>::new();
+    let mut denies = Vec::new();
+    for item in projected {
+        match &item.decision {
+            Some(super::Decision::Approve { review_items }) => {
+                approvals.extend(review_items.iter().copied())
+            }
+            Some(super::Decision::Deny { rules }) => denies.extend(rules.iter().cloned()),
+            None => {}
+        }
+    }
+    let allow: Vec<_> = linked
+        .iter()
+        .filter(|r| approvals.contains(&r.id))
+        .flat_map(|r| r.rules.iter().cloned())
+        .collect();
+    if allow.is_empty() && denies.is_empty() {
+        return Ok(json!({ "policy_change": false }));
+    }
+    let mut candidate =
+        recommend::change::with_rules(policy.document(), &allow, &[], &mut || ids.next())
+            .map_err(|e| e.to_string())?
+            .document;
+    if !denies.is_empty() {
+        let id = ids.next();
+        let set = serde_json::from_value(
+            json!({"id":id, "name":"Inbox denies", "kind":"blocklist", "rules":denies}),
+        )
+        .map_err(|e| e.to_string())?;
+        candidate.rule_sets.push(set);
+        candidate
+            .policy
+            .rule_sets
+            .push(palisade_policy::model::RuleSetId(id));
+    }
+    let req = crate::lookback::Request {
+        policy,
+        library: Some(library),
+        candidate: Some(candidate),
+        devices: w.devices.clone(),
+        until: now.unix_micros().div_euclid(1_000_000),
+        params: crate::lookback::ReadinessParams::default(),
+        unresolved_triage_by_device: BTreeMap::new(),
+        inbox_coverage: None,
+    };
+    let report = crate::lookback::analyse(&req, &w.events).map_err(|e| e.to_string())?;
+    Ok(
+        json!({"available": true, "policy_change": true, "events":report.totals.events, "unreplayable":report.unreplayable,
+        "window":report.window, "candidate":report.candidate}),
+    )
 }
