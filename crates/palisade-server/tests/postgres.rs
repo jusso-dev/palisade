@@ -3187,6 +3187,10 @@ async fn check_inventory_top_http(
         (StatusCode::OK, Some(json!([row(1, 1)])))
     );
     assert_eq!(
+        read(format!("?%67roup={group}&limit=%31"), group_bearer).await,
+        (StatusCode::OK, Some(json!([row(1, 1)])))
+    );
+    assert_eq!(
         read(format!("?group={other_group}"), wide_bearer).await,
         (StatusCode::OK, Some(json!([row(1, 1)])))
     );
@@ -3205,6 +3209,8 @@ async fn check_inventory_top_http(
         "?limit=0".into(),
         "?limit=101".into(),
         "?group=invalid".into(),
+        "?limit=1&%6cimit=2".into(),
+        "?limit".into(),
         format!("?group={group}&group={other_group}"),
         format!("?tenant={}", other_tenant.0),
     ] {

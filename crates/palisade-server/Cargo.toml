@@ -17,10 +17,11 @@ name = "palisade-server"
 path = "src/main.rs"
 
 [dependencies]
-axum = { workspace = true, features = ["json", "matched-path", "query", "tracing"] }
+axum = { workspace = true, features = ["json", "matched-path", "tracing"] }
 # PEM files for the development PKI (#223).
 base64 = { workspace = true }
 clap = { workspace = true }
+form_urlencoded = { workspace = true }
 hyper-util = { workspace = true }
 if-addrs = { workspace = true }
 # Path normalisation for path rule drafts (#74).

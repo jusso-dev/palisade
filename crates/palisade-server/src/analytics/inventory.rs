@@ -5,13 +5,13 @@
 
 use std::sync::Arc;
 
-use axum::extract::{Query, State, rejection::QueryRejection};
+use axum::extract::{RawQuery, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::{Json, Router, routing::get};
 use palisade_proto::events::{Sha256Hex, TenantId, Uuid7};
 use palisade_proto::pki::Clock;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use sqlx::types::Uuid;
 
 use crate::db::{Database, DbError, TenantScope};
@@ -120,17 +120,30 @@ pub fn admin_routes(
         })
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Default)]
 struct TopQuery {
     group: Option<Uuid7>,
     limit: Option<u16>,
 }
 
+impl TopQuery {
+    fn parse(raw: &str) -> Option<Self> {
+        let mut query = Self::default();
+        for (key, value) in form_urlencoded::parse(raw.as_bytes()) {
+            match key.as_ref() {
+                "group" if query.group.is_none() => query.group = Some(value.parse().ok()?),
+                "limit" if query.limit.is_none() => query.limit = Some(value.parse().ok()?),
+                _ => return None,
+            }
+        }
+        Some(query)
+    }
+}
+
 async fn read_top(
     State(api): State<InventoryApi>,
     headers: HeaderMap,
-    query: Result<Query<TopQuery>, QueryRejection>,
+    RawQuery(raw): RawQuery,
 ) -> Response {
     let Some(bearer) = headers
         .get(header::AUTHORIZATION)
@@ -144,7 +157,7 @@ async fn read_top(
     else {
         return Problem::for_status(StatusCode::UNAUTHORIZED).into_response();
     };
-    let Ok(Query(query)) = query else {
+    let Some(query) = TopQuery::parse(raw.as_deref().unwrap_or_default()) else {
         return Problem::for_status(StatusCode::BAD_REQUEST).into_response();
     };
     if !caller.has_scope(TENANT_READ)
