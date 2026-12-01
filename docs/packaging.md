@@ -321,6 +321,12 @@ Clones report that ID on their authenticated check-ins. The server records `vdi_
 `template_id` only when both devices belong to the same tenant and group. Images sealed before
 enrolment report an unregistered template. Older servers ignore the optional header.
 
+At first boot the clone reads the inventory inherited on disk before local journal processing.
+Its first authenticated inventory request supplies a SHA-256 digest of the baseline, including
+file paths, hashes and location facts. If the linked template has that complete inventory, the
+server copies it into the clone's new generation and the agent uploads only local differences.
+If either side lacks an exact baseline, the agent sends a fresh full inventory.
+
 At every start the agent decides its identity state (`image::identity_state`):
 
 | State | When | The device identity | Enrolment |
@@ -333,8 +339,8 @@ At every start the agent decides its identity state (`image::identity_state`):
 
 A non-persistent desktop that resets to the sealed image at every sign-out is a first-boot clone
 each time, and gets a new identity at each boot; stale-record clean-up and reuse by host name are
-the server's (#10, #223). The policy-driven VDI settings of #68 (`vdi.identity_mode`, delta
-inventory, flush on logoff) and further clone signals (SMBIOS UUID, machine SID) come with
+the server's (#10, #223). The policy-driven VDI identity modes, logoff flush settings and
+further clone signals (SMBIOS UUID, machine SID) come with
 enrolment and the event pipeline.
 
 ### What is verified where
@@ -343,9 +349,9 @@ enrolment and the event pipeline.
 |---|---|
 | Package install, upgrade, repair, removal, service, ACLs, token hand-over | CI `package` job, Windows x64 (`windows-latest`, a Server edition with a desktop) and Windows 11 ARM64 (`windows-11-arm`), natively |
 | Server Core 2022 | The x64 package job runs the agent test executables, package smoke test and installed-agent harness in a process-isolated Server Core image. The package check asserts the guest build and the absence of both the notifier file and sign-in entry. |
-| Profile detection, device class, seal and clone states | Unit tests on the mock registry, on every OS. The agent TLS integration suite seals an enrolled template, enrols five simulated clones with distinct keys and device IDs, and reopens each saved identity. |
+| Profile detection, device class, seal and clone states | The mTLS suite enrols five simulated clones with distinct keys and device IDs. Each verifies the inherited signed group policy, allows and denies a test hash before its first check-in, and uploads two changes using under 1% of the 800-file template's HTTP inventory request bytes. |
 | Install, enrolment with a server, check-in, upgrade keeping the identity, service and program-folder protection, removal | CI `package` job, after the smoke test: `cargo xtask vm hosted` ([testing.md](testing.md#windows-integration-harness)) |
-| Domain controller, session host, multi-session client, boot, sysprep and clones on real machines | Not yet: listed as local-only scenarios of the VM harness (#26). Until then they are verified only by the unit tests above |
+| Domain controller, RDS and generalised VDI guests | The VM scenarios in #26 require Windows hosts for a 50-session RDS CPU measurement, sysprep and differencing VHD boot, and cache-key portability under machine-scope data protection. |
 
 ## Tests in CI
 

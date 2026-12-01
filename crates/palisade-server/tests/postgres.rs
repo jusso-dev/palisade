@@ -2655,6 +2655,39 @@ async fn pg_device_inventory_enforces_rls_and_tombstones() {
     assert_eq!(snap.files[0].fixed_volume, Some(true));
     assert_eq!(snap.files[0].user_writable, Some(false));
 
+    let clone = HostId(Uuid7::from_bytes(*id(0xc5).as_bytes()).unwrap());
+    assert!(
+        !store
+            .seed_template(tenant(b), clone, dev, (1, 3), 10, ts(15))
+            .await
+            .unwrap()
+    );
+    assert!(
+        !store
+            .seed_template(tenant(a), clone, dev, (1, 2), 10, ts(15))
+            .await
+            .unwrap()
+    );
+    assert!(
+        store
+            .seed_template(tenant(a), clone, dev, (1, 3), 10, ts(15))
+            .await
+            .unwrap()
+    );
+    assert!(
+        !store
+            .seed_template(tenant(a), clone, dev, (1, 3), 11, ts(15))
+            .await
+            .unwrap()
+    );
+    let copy = store
+        .device_inventory(tenant(a), clone)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!((copy.generation, copy.acked_seq), (10, 1));
+    assert_eq!(copy.files, snap.files);
+
     let mut conn = f.owner_conn().await;
     assert!(db::verify_structure(&mut conn).await.unwrap().is_empty());
     conn.close().await.unwrap();

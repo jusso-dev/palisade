@@ -221,6 +221,14 @@ impl DeviceBinding {
         Ok(self.guid.is_ok() && state_for_guid(&self.guid, &self.dir)?.identity_usable())
     }
 
+    #[cfg(windows)]
+    pub(crate) fn registered_first_boot(&self) -> bool {
+        matches!(
+            state_for_guid(&self.guid, &self.dir),
+            Ok(IdentityState::FirstBootClone)
+        ) && matches!(self.origin(), Ok(Some(ImageOrigin::Template(_))))
+    }
+
     pub(crate) fn origin(&self) -> io::Result<Option<ImageOrigin>> {
         let (Ok(guid), Some(marker)) = (&self.guid, read_marker(&self.dir.join(TEMPLATE_FILE))?)
         else {

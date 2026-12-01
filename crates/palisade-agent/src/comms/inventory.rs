@@ -12,6 +12,7 @@ use std::sync::Arc;
 use palisade_proto::comms::inventory::{
     BatchKind, DeltaOp, InventoryBatch, InventoryDelta, InventoryReply, MAX_DEVICE_FILES,
     MAX_INVENTORY_BATCH, MAX_INVENTORY_BODY, MAX_INVENTORY_REPLY, PATH_INVENTORY,
+    PATH_TEMPLATE_INVENTORY, TemplateInventory, template_fingerprint,
 };
 use palisade_proto::events::{BoundedVec, Sha256Hex, Text, Timestamp};
 
@@ -72,6 +73,15 @@ pub trait InventorySource: Send + Sync + std::fmt::Debug {
 
 /// Transport seam for `POST /v1/inventory`, mocked in unit tests.
 pub trait InventoryTransport: Send + Sync {
+    /// Offers the clone's on-image baseline to the server. Older servers and
+    /// unmatched templates retain the ordinary snapshot protocol.
+    fn seed_template<'a>(
+        &'a self,
+        _offer: &'a TemplateInventory,
+    ) -> Pin<Box<dyn Future<Output = Result<bool, String>> + Send + 'a>> {
+        Box::pin(async { Ok(false) })
+    }
+
     /// Posts one [`InventoryBatch`] and returns the server's [`InventoryReply`].
     fn post_batch<'a>(
         &'a self,
@@ -84,6 +94,30 @@ pub trait InventoryTransport: Send + Sync {
 pub struct ClientInventoryTransport(pub Client);
 
 impl InventoryTransport for ClientInventoryTransport {
+    fn seed_template<'a>(
+        &'a self,
+        offer: &'a TemplateInventory,
+    ) -> Pin<Box<dyn Future<Output = Result<bool, String>> + Send + 'a>> {
+        Box::pin(async move {
+            let body = serde_json::to_vec(offer).map_err(|e| e.to_string())?;
+            let reply = self
+                .0
+                .request(
+                    "POST",
+                    PATH_TEMPLATE_INVENTORY,
+                    Some(&body),
+                    MAX_INVENTORY_REPLY,
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+            match reply.status {
+                204 => Ok(true),
+                404 | 409 => Ok(false),
+                status => Err(format!("template inventory returned HTTP {status}")),
+            }
+        })
+    }
+
     fn post_batch<'a>(
         &'a self,
         batch: &'a InventoryBatch,
@@ -227,6 +261,8 @@ pub struct InventorySync {
     in_flight_delta: Option<PendingDeltaBatch>,
     /// Last state acknowledged by the server, keyed by normalised path.
     synced: BTreeMap<String, SyncedEntry>,
+    /// The pre-scan inventory inherited on a clone's first boot.
+    template: Option<(TemplateInventory, BTreeMap<String, SyncedEntry>)>,
 }
 
 impl InventorySync {
@@ -244,6 +280,7 @@ impl InventorySync {
             snapshot_acked_batches: 0,
             in_flight_delta: None,
             synced: BTreeMap::new(),
+            template: None,
         }
     }
 
@@ -253,6 +290,38 @@ impl InventorySync {
     #[must_use]
     pub fn with_initial_generation(mut self, generation: u64) -> Self {
         self.generation = generation.max(1);
+        self
+    }
+
+    /// Captures the inherited files before the journal worker changes them.
+    /// The server must confirm an identical complete template before this
+    /// becomes an acknowledged baseline for computing additions and removals.
+    pub(crate) fn with_template(mut self, listing: InventoryListing) -> Self {
+        let entries: BTreeMap<_, _> = listing
+            .identified
+            .iter()
+            .filter(|f| !f.path.trim().is_empty())
+            .map(|f| (path_key(&f.path), SyncedEntry::from_item(f)))
+            .collect();
+        if !entries.is_empty() && entries.len() <= MAX_DEVICE_FILES {
+            let fingerprint = template_fingerprint(entries.values().map(|f| {
+                (
+                    f.path.as_str(),
+                    f.sha256,
+                    f.authenticode_sha256,
+                    f.size,
+                    f.fixed_volume,
+                    f.user_writable,
+                )
+            }));
+            self.template = Some((
+                TemplateInventory {
+                    generation: self.generation,
+                    fingerprint,
+                },
+                entries,
+            ));
+        }
         self
     }
 
@@ -325,6 +394,22 @@ impl InventorySync {
         };
         if metered || !self.source.ready() {
             return Ok(outcome);
+        }
+
+        if let Some((offer, _)) = self.template.as_ref() {
+            let accepted = transport.seed_template(offer).await?;
+            if let Some((_, baseline)) = self.template.take() {
+                if accepted {
+                    self.synced = baseline;
+                    self.snapshot_complete = true;
+                    self.next_seq = 2;
+                    outcome.complete = true;
+                } else {
+                    // The server may have committed a seed whose reply was lost.
+                    // A full snapshot must then use a distinct generation.
+                    self.reset_for_resync(self.generation);
+                }
+            }
         }
 
         // 1. Initial or resync snapshot phase.
@@ -694,6 +779,29 @@ mod tests {
 
     fn ts() -> Timestamp {
         Timestamp::from_unix_micros(1_700_000_000_000_000).unwrap()
+    }
+
+    #[tokio::test]
+    async fn an_unrecognised_template_uses_a_fresh_full_snapshot() {
+        let source = Arc::new(FakeSource::with_items(vec![item(r"C:\current.exe", 1)]));
+        let baseline = InventoryListing {
+            identified: vec![item(r"C:\old.exe", 2)],
+            ..Default::default()
+        };
+        let transport = FakeTransport::new();
+        let mut sync = InventorySync::new(source)
+            .with_initial_generation(4)
+            .with_template(baseline);
+        let result = sync.sync(&transport, ts(), false).await.unwrap();
+        assert!(result.complete);
+        let calls = transport.calls.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!((calls[0].generation, calls[0].seq), (5, 1));
+        assert_eq!(calls[0].kind, BatchKind::Snapshot { final_batch: true });
+        assert_eq!(
+            calls[0].entries.as_slice()[0].path.as_str(),
+            r"C:\current.exe"
+        );
     }
 
     #[tokio::test]

@@ -269,7 +269,7 @@ impl palisade_policy::engine::Clock for FrozenClock {
 }
 
 /// Decides an object with hash `digit`, with every fact computed.
-fn decide(active: &Active, digit: char) -> (Verdict2, Verdict) {
+pub(crate) fn decide(active: &Active, digit: char) -> (Verdict2, Verdict) {
     let mut facts = ObjectFacts::new();
     let sha: String = std::iter::repeat_n(digit, 64).collect();
     assert!(facts.set(palisade_policy::model::Field::HashSha256, &sha));

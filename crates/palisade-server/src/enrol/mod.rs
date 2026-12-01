@@ -209,6 +209,10 @@ impl EnrolService {
             )
             .route(comms::ingest::PATH_EVENTS, post(ingest_events))
             .route(comms::inventory::PATH_INVENTORY, post(inventory::ingest))
+            .route(
+                comms::inventory::PATH_TEMPLATE_INVENTORY,
+                post(inventory::seed),
+            )
             .route(comms::repo::PATH_REPO_HAVE, post(repo::have))
             .route(comms::repo::PATH_REPO_IDENTITIES, post(repo::identities))
             .route(comms::repo::PATH_REPO_FILE, post(repo::file_chunk))
