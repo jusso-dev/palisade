@@ -15,7 +15,7 @@ use palisade_proto::comms::{
     Base64, CheckIn, CheckInResponse, DeviceFacts, EnrolPayload, EnrolRequest, EnrolResponse,
     HealthSummary, KeyProtection,
 };
-use palisade_proto::events::{BoundedVec, DnsName, Name, Text, Timestamp};
+use palisade_proto::events::{BoundedVec, DnsName, Name, TenantId, Text, Timestamp};
 use palisade_proto::pki::leaf_key::{LeafKey, Pkcs8};
 use palisade_proto::pki::{SkewTolerance, SystemClock, TrustAnchor};
 use palisade_server::config;
@@ -434,7 +434,13 @@ async fn grpc_policy_nudge_reaches_the_enrolled_device_and_it_fetches_the_signed
         tonic::metadata::MetadataValue::from_static("unregistered"),
     );
     let reply = rpc.check_in(request).await.unwrap();
-    assert!(env.dev.store.devices().iter().any(|d| d.device == device && d.vdi_clone));
+    assert!(
+        env.dev
+            .store
+            .devices()
+            .iter()
+            .any(|d| d.device == device && d.vdi_clone)
+    );
     assert_eq!(reply.metadata().get("palisade-upload").unwrap(), "zstd");
     assert_eq!(reply.metadata().get("palisade-push").unwrap(), "grpc");
     let latest: CheckInResponse =
@@ -954,6 +960,13 @@ async fn readiness_replays_ingested_events_against_the_published_policy() {
     assert_eq!(report["policy"][1], 3);
     assert_eq!(report["totals"]["events"], 16);
     assert_eq!(report["coverage"], 0.5);
+    assert_eq!(
+        report["inbox_coverage"]["group"],
+        palisade_server::enrol::dev::DEV_GROUP
+    );
+    assert_eq!(report["inbox_coverage"]["apps_detected"], 2);
+    assert_eq!(report["inbox_coverage"]["coverage_pct"], 50.0);
+    assert_eq!(report["devices"][0]["unresolved_triage_items"], 1);
     assert_eq!(report["top_items"][0]["key"], format!("sha256:{unknown}"));
 
     // Stricter thresholds: not ready, with the reason.
@@ -1108,11 +1121,141 @@ async fn the_inbox_lists_unhandled_applications_and_approval_goes_through_review
     assert_eq!(items[0]["files"], serde_json::json!([unknown]));
     assert_eq!(items[0]["kind"], "would_block");
     let id = items[0]["id"].as_str().unwrap().to_owned();
+    let r = send(
+        admin(),
+        env.admin,
+        &get_request(&format!(
+            "/dev/v1/inbox?view=file&kind=would_block&status=open&hash={unknown}"
+        )),
+    )
+    .await
+    .unwrap();
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(r.json()["groups"][&unknown], serde_json::json!([id]));
+    for action in [
+        serde_json::json!({"type":"approve","identity":"hash"}),
+        serde_json::json!({"type":"deny"}),
+    ] {
+        let preview = send(admin(), env.admin, &post_json("/dev/v1/inbox/actions", serde_json::json!({
+            "items": [id], "actor": "reviewer", "reason": "impact check", "preview": true, "action": action
+        }))).await.unwrap();
+        assert_eq!(preview.status, 200, "{}", preview.body);
+        assert_eq!(preview.json()["results"][0]["status"], 200);
+        assert_eq!(preview.json()["simulation"]["available"], true);
+        assert!(preview.json()["simulation"]["candidate"].is_object());
+    }
+    let before = send(
+        admin(),
+        env.admin,
+        &get_request(&format!("/dev/v1/inbox/{id}")),
+    )
+    .await
+    .unwrap()
+    .json();
+    assert_eq!(before["item"]["status"], "open");
+    assert_eq!(before["history"].as_array().unwrap().len(), 1);
+    assert_eq!(before["events"].as_array().unwrap().len(), 4);
+    assert!(before["review_items"].as_array().unwrap().is_empty());
     let r = send(admin(), env.admin, &get_request("/dev/v1/inbox/coverage"))
         .await
         .unwrap();
     assert_eq!(r.status, 200, "{}", r.body);
     assert_eq!(r.json()["apps_unmanaged"], 1);
+
+    // The admin API derives the actor and tenant from the verified bearer.
+    use palisade_server::token::{CreateTokenRequest, TokenStore as _};
+    let issue = |tenant, scope: &str| {
+        env.dev
+            .unlock_tokens
+            .issue(
+                CreateTokenRequest {
+                    tenant,
+                    env: "test".into(),
+                    scopes: vec![scope.into()],
+                    description: "inbox integration".into(),
+                    created_by: "triage-operator".into(),
+                    expires_at: None,
+                },
+                Timestamp::from_unix_micros(1).unwrap(),
+            )
+            .unwrap()
+    };
+    let tenant = palisade_server::enrol::dev::DEV_TENANT
+        .parse()
+        .map(TenantId)
+        .unwrap();
+    let read = issue(tenant, "inbox:read");
+    let write = issue(tenant, "inbox:write");
+    let foreign = issue(
+        TenantId("019a0000-0000-7000-8000-000000000099".parse().unwrap()),
+        "inbox:read",
+    );
+    let auth = |mut req: Vec<u8>, bearer: &str| {
+        let offset = req.iter().position(|&b| b == b'\n').unwrap() + 1;
+        req.splice(
+            offset..offset,
+            format!("Authorization: Bearer {bearer}\r\n").bytes(),
+        );
+        req
+    };
+    let get = get_request("/api/v1/inbox");
+    assert_eq!(send(admin(), env.admin, &get).await.unwrap().status, 401);
+    assert_eq!(
+        send(
+            admin(),
+            env.admin,
+            &auth(get.clone(), foreign.token.expose())
+        )
+        .await
+        .unwrap()
+        .status,
+        403
+    );
+    assert_eq!(
+        send(admin(), env.admin, &auth(get, read.token.expose()))
+            .await
+            .unwrap()
+            .json()["items"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    let command = serde_json::json!({"items":[id],"action":{"type":"assign","to":"bob"}});
+    let req = post_json("/api/v1/inbox/actions", command.clone());
+    assert_eq!(
+        send(admin(), env.admin, &auth(req.clone(), read.token.expose()))
+            .await
+            .unwrap()
+            .status,
+        403
+    );
+    let mut forged = command;
+    forged["actor"] = "another-operator".into();
+    assert_eq!(
+        send(
+            admin(),
+            env.admin,
+            &auth(
+                post_json("/api/v1/inbox/actions", forged),
+                write.token.expose()
+            )
+        )
+        .await
+        .unwrap()
+        .status,
+        403
+    );
+    let performed = send(admin(), env.admin, &auth(req, write.token.expose()))
+        .await
+        .unwrap();
+    assert_eq!(performed.json()["results"][0]["status"], 200);
+    let detail = get_request(&format!("/api/v1/inbox/{id}"));
+    let detail = send(admin(), env.admin, &auth(detail, read.token.expose()))
+        .await
+        .unwrap()
+        .json();
+    assert_eq!(detail["history"][1]["actor"], "triage-operator");
 
     // Assign, then approve: a review item is made and linked, no rule added.
     let r = send(
@@ -1166,7 +1309,7 @@ async fn the_inbox_lists_unhandled_applications_and_approval_goes_through_review
         .iter()
         .map(|e| e["action"]["type"].as_str().unwrap())
         .collect();
-    assert_eq!(actions, ["opened", "assign", "approve"]);
+    assert_eq!(actions, ["opened", "assign", "assign", "approve"]);
     // Approving again is refused for that item.
     let r = send(
         admin(),
@@ -1208,6 +1351,24 @@ async fn the_inbox_lists_unhandled_applications_and_approval_goes_through_review
         "{}",
         r.body
     );
+
+    let readiness = send(admin(), env.admin, &post("/dev/v1/readiness", b"{}"))
+        .await
+        .unwrap();
+    assert_eq!(readiness.status, 201, "{}", readiness.body);
+    let report = &readiness.json()["report"];
+    assert_eq!(report["inbox_coverage"]["apps_decided"], 2);
+    assert_eq!(report["inbox_coverage"]["coverage_pct"], 100.0);
+    assert_eq!(report["devices"][0]["unresolved_triage_items"], 0);
+    let history = send(
+        admin(),
+        env.admin,
+        &post("/dev/v1/readiness", br#"{"until":1}"#),
+    )
+    .await
+    .unwrap();
+    assert_eq!(history.status, 201, "{}", history.body);
+    assert!(history.json()["report"]["inbox_coverage"].is_null());
 
     // Bad requests.
     for (path, status) in [

@@ -1,0 +1,246 @@
+//! Offline replay of the public, held-out native Windows inventory (#79).
+use super::*;
+use crate::lookback;
+use crate::recommend::guard;
+use sha2::{Digest as _, Sha256};
+
+#[derive(serde::Deserialize)]
+struct Registration {
+    device: String,
+    application: String,
+    files: Vec<serde_json::Map<String, serde_json::Value>>,
+}
+
+fn native_inventory() -> Evidence {
+    let path =
+        std::env::var_os("PAL_INBOX_PILOT").expect("path to decompressed evaluator-inventory.json");
+    let bytes = std::fs::read(path).unwrap();
+    assert_eq!(
+        Sha256Hex::from_bytes(Sha256::digest(&bytes).into()).to_string(),
+        "005492ecbb389f3532237f568496093d16824851d95c9878bb187c34736ea91d"
+    );
+    let rows: Vec<Registration> = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(rows.len(), 707);
+    assert_eq!(rows.iter().filter(|r| !r.files.is_empty()).count(), 652);
+    let mut registrations = BTreeSet::new();
+    let mut ev = Evidence::default();
+    for row in rows {
+        assert!(registrations.insert(row.application));
+        assert_eq!(row.device, "gha/win22/20261123.376.1/x64");
+        for record in row.files {
+            let f = FileFacts::from_map(&record);
+            let hash = f.sha256.unwrap();
+            assert!(ev.files.insert(hash, f).is_none());
+            ev.add_sighting(
+                hash,
+                Sighting {
+                    device: device(1),
+                    path: None,
+                    first_seen: None,
+                    user_writable: None,
+                    fixed_volume: None,
+                },
+            );
+        }
+    }
+    assert_eq!(ev.files.len(), 653);
+    ev
+}
+
+#[test]
+#[ignore = "requires the public native pilot archive; see docs/testing.md"]
+fn held_out_native_inventory_bulk_triage() {
+    let ev = native_inventory();
+    let apps = apps(&ev);
+    let now = at(30 * DAY_SECS);
+    let base = policy(&[], &[]);
+    let validated = base.clone().validate().unwrap();
+    let evaluator = Evaluator::new(&validated).unwrap();
+    let initial = run_scan(&ev, Some(&base), now);
+    let c = &initial.coverage;
+    assert_eq!(
+        (c.files_detected, c.apps_decided, c.executions),
+        (653, 0, 0)
+    );
+    assert_eq!(initial.candidates.len(), c.apps_unmanaged);
+    assert_eq!(
+        initial
+            .candidates
+            .iter()
+            .map(|c| &c.key)
+            .collect::<BTreeSet<_>>()
+            .len(),
+        c.apps_unmanaged
+    );
+    assert!(
+        initial
+            .candidates
+            .windows(2)
+            .all(|w| w[0].score >= w[1].score)
+    );
+    assert_eq!(
+        initial
+            .candidates
+            .iter()
+            .map(|c| c.files.len())
+            .sum::<usize>(),
+        653
+    );
+    assert_eq!(
+        initial
+            .candidates
+            .iter()
+            .flat_map(|c| &c.files)
+            .collect::<BTreeSet<_>>()
+            .len(),
+        653
+    );
+    assert!(initial.candidates.iter().any(|c| c.files.len() > 1));
+
+    let mut items = refreshed(&[], &initial, now).items;
+    let mut selected: Vec<_> = items
+        .iter_mut()
+        .filter(|i| matches!(i.subject, Subject::Application { .. }) && i.band == Band::Low)
+        .take(50)
+        .collect();
+    assert_eq!(selected.len(), 50);
+    let hashes: BTreeSet<_> = selected
+        .iter()
+        .flat_map(|i| i.files.iter().copied())
+        .collect();
+    let config = Config {
+        selected: Some(hashes.clone()),
+        allowed: [crate::recommend::Identity::Hash].into(),
+        ..Config::default()
+    };
+    let mut fresh = ids();
+    let recs = recommend(&ev, &apps, Some(&evaluator), &config, now, &mut fresh);
+    let destination = Destination {
+        group: Some(group_id()),
+        global: false,
+        devices: 1,
+    };
+    let checked: Vec<_> = recs
+        .recommendations
+        .iter()
+        .map(|rec| {
+            let simulation = guard::simulate(
+                &validated,
+                &rec.chosen.rules,
+                &rec.evidence.files.iter().copied().collect(),
+                &[],
+                &mut fresh,
+            )
+            .unwrap();
+            let context = guard::Context {
+                evidence: &ev,
+                current: Some(&evaluator),
+                destination: &destination,
+                simulation: Some(&simulation),
+                catalogue: None,
+                provenance: None,
+            };
+            let guardrails = guard::check(rec, &context, &guard::Settings::default());
+            assert!(
+                guardrails
+                    .iter()
+                    .any(|g| g.id == guard::GuardId::LowEvidence)
+            );
+            assert!(
+                guardrails
+                    .iter()
+                    .any(|g| g.id == guard::GuardId::SimulationUnavailable)
+            );
+            review::Checked {
+                recommendation: rec,
+                guardrails,
+                simulation: Some(simulation),
+                destination: destination.clone(),
+            }
+        })
+        .collect();
+    let mut reviews = review::intake(&[], &checked, uuid(900), now, &mut fresh).items;
+    for item in &mut selected {
+        let linked: Vec<_> = reviews
+            .iter()
+            .filter(|r| r.files.iter().any(|f| item.files.contains(f)))
+            .cloned()
+            .collect();
+        approve(item, &linked, "test-operator", None, now).unwrap();
+    }
+    for item in &mut reviews {
+        assert_eq!(item.status, review::Status::Held);
+        review::act(item, review::Action::Approve, "test-reviewer-1", None, now).unwrap();
+        assert_eq!(item.status, review::Status::Held);
+        review::act(item, review::Action::Approve, "test-reviewer-2", None, now).unwrap();
+    }
+    let (change, _) =
+        review::apply(&base, &mut reviews, "test-reviewer-2", now, &mut fresh).unwrap();
+    let updated = change.change.document;
+    assert_eq!(updated.policy.revision, base.policy.revision + 1);
+    let after = run_scan(&ev, Some(&updated), now);
+    assert_eq!(after.coverage.apps_decided, 50);
+    assert_eq!(after.coverage.files_decided, hashes.len());
+    let changes = refresh(
+        &items,
+        &after,
+        &reviews,
+        Some(group_id()),
+        &Escalation::default(),
+        now,
+        &mut fresh,
+    );
+    assert_eq!(
+        changes
+            .items
+            .iter()
+            .filter(|i| i.status == Status::Resolved)
+            .count(),
+        50
+    );
+    let current: BTreeMap<_, _> = items
+        .into_iter()
+        .chain(changes.items)
+        .map(|item| (item.id, item))
+        .collect();
+    let unresolved =
+        lookback::unresolved_triage_by_device(&current.into_values().collect::<Vec<_>>(), &ev);
+    assert_eq!(
+        unresolved[&device(1)],
+        u64::try_from(after.coverage.apps_unmanaged).unwrap()
+    );
+    let updated = updated.validate().unwrap();
+    let request = lookback::Request {
+        policy: &updated,
+        library: None,
+        candidate: None,
+        devices: [device(1)].into(),
+        until: now.unix_micros() / 1_000_000,
+        params: lookback::ReadinessParams::default(),
+        unresolved_triage_by_device: unresolved,
+        inbox_coverage: Some(after.coverage.clone()),
+    };
+    let report = lookback::analyse(&request, &[]).unwrap();
+    assert_eq!(report.inbox_coverage.as_ref(), Some(&after.coverage));
+    assert_eq!(
+        (
+            report.devices_ready,
+            report.devices_insufficient_data,
+            report.totals.events
+        ),
+        (0, 1, 0)
+    );
+    println!(
+        "{} grouped applications; {} inbox subjects; {} multi-file subjects; {} reviewed recommendations; {} selected files; {} remaining subjects",
+        apps.len(),
+        c.apps_detected,
+        initial
+            .candidates
+            .iter()
+            .filter(|c| c.files.len() > 1)
+            .count(),
+        reviews.len(),
+        hashes.len(),
+        after.coverage.apps_unmanaged
+    );
+}

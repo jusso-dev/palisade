@@ -678,6 +678,10 @@ Items are kept behind `InboxStore`: in memory, or in Postgres in `inbox_item` an
 change). The development server serves `POST /dev/v1/inbox/refresh`, `GET /dev/v1/inbox`,
 `GET /dev/v1/inbox/coverage`, `GET /dev/v1/inbox/{id}` and `POST /dev/v1/inbox/actions`
 (single or bulk), unauthenticated and on loopback only like the other dev routes.
+The admin listener also serves these routes under `/api/v1/inbox` using a tenant-scoped
+bearer token. Reads require `inbox:read`, and refresh and actions require `inbox:write`.
+Action history records the operator associated with the verified token. The development
+server writes a private `inbox-admin.token` in its state directory for the `pal inbox` CLI.
 
 ## Baselines and drift reports
 
@@ -764,6 +768,13 @@ State is behind the `EnrolStore` trait. Today the only store is `MemoryStore`, w
 The development trust set also lists an `unlock-token` key, written to `<DIR>/unlock-token.key` (mode 0600 on Unix). `dev-unlock <DIR> --device <ID> --op stop,uninstall` prints a single-use break-glass unlock token ([#222](https://github.com/jusso-dev/palisade/issues/222)) for that enrolled device, valid for an hour, which the agent accepts as `UNLOCK_TOKEN=` or `--unlock-stop=`. `cargo xtask vm hosted` uses it to stop and remove an enrolled agent. Production servers have no unlock key and no such command; issuance through the admin API is later work.
 
 ## Lookback and enforcement readiness
+
+A report over the current group's published policy includes live inbox coverage and
+per-device unresolved triage counts. It uses the same enrolled, unrevoked devices and
+published policy bundle as the group inbox. New and newly covered applications are
+reflected even before the next inbox refresh. A historical report or explicit simulation
+can provide its own coverage snapshot through `inbox_coverage` and
+`unresolved_triage_by_device`.
 
 `palisade_server::lookback` ([#71](https://github.com/jusso-dev/palisade/issues/71)) answers "what
 would enforce mode have blocked?" from recorded events. It turns each file decision event

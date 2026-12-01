@@ -969,6 +969,25 @@ pub fn simulate(
     events: &[Event],
     new_id: &mut dyn FnMut() -> Uuid7,
 ) -> Result<Simulation, String> {
+    simulate_with_library(
+        current,
+        &palisade_policy::scope::NoLibrary,
+        rules,
+        own,
+        events,
+        new_id,
+    )
+}
+
+/// Replay proposals using the same scope library as the published policy.
+pub(crate) fn simulate_with_library(
+    current: &ValidatedPolicy,
+    library: &dyn palisade_policy::scope::ScopeLibrary,
+    rules: &[palisade_policy::model::Rule],
+    own: &BTreeSet<Sha256Hex>,
+    events: &[Event],
+    new_id: &mut dyn FnMut() -> Uuid7,
+) -> Result<Simulation, String> {
     let mut snapshots: Vec<FactsSnapshot> = Vec::new();
     let mut seen = BTreeSet::new();
     let mut unreplayable = 0u64;
@@ -986,7 +1005,7 @@ pub fn simulate(
         super::change::with_rules(current.document(), rules, &[], new_id)
             .map_err(|e| e.to_string())?
             .document;
-    let sim = Simulator::new(current).map_err(|e| e.to_string())?;
+    let sim = Simulator::with_library(current, library).map_err(|e| e.to_string())?;
     let report = sim
         .run(&snapshots, Some(&Candidate::Document(Box::new(candidate))))
         .map_err(|e| e.to_string())?;

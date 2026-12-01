@@ -6,6 +6,7 @@ use std::{path::PathBuf, process::ExitCode};
 use clap::{Parser, Subcommand};
 
 mod fileid;
+mod inbox;
 mod output;
 mod scan;
 mod update;
@@ -46,6 +47,8 @@ enum Command {
         #[command(subcommand)]
         command: PolicyCommand,
     },
+    /// List, inspect and triage applications on the admin listener.
+    Inbox(inbox::Inbox),
     /// Sign and verify the signed update manifest of a release.
     Update {
         #[command(subcommand)]
@@ -104,6 +107,7 @@ fn main() -> ExitCode {
                 eprintln!("Cannot run the installed agent: {error}");
                 ExitCode::FAILURE
             }),
+        Command::Inbox(args) => args.run(),
         Command::Scan(args) => scan::run(args),
         Command::Update { command } => update::run(command),
     }

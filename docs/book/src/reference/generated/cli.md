@@ -191,6 +191,7 @@ Commands:
   scan     Scan local files or directories and emit a `palisade.offline-scan.v1` offline inventory document for air-gapped discovery (#73)
   explain  Explain the active policy decision for a file and record its redacted trace
   policy   Manage the installed agent's local policy
+  inbox    List, inspect and triage applications on the admin listener
   update   Sign and verify the signed update manifest of a release
   help     Print this message or the help of the given subcommand(s)
 

@@ -131,6 +131,9 @@ pub struct Config {
     pub min_devices: usize,
     /// A file must have run or loaded at least this many times.
     pub min_executions: usize,
+    /// Limit an explicit inbox request to these hashes. Each selection still goes
+    /// through the evidence guardrail, including files with no executions.
+    pub selected: Option<BTreeSet<Sha256Hex>>,
     /// The identities that may be recommended.
     pub allowed: BTreeSet<Identity>,
     /// Which passing identity is chosen.
@@ -146,6 +149,7 @@ impl Default for Config {
         Self {
             min_devices: 2,
             min_executions: 3,
+            selected: None,
             allowed: Identity::ALL.into_iter().collect(),
             preference: Preference::default(),
             max_recommendations: 200,
@@ -317,6 +321,13 @@ pub fn recommend(
     // 1. Candidates.
     let mut candidates: BTreeSet<Sha256Hex> = BTreeSet::new();
     for (sha, f) in &evidence.files {
+        if config
+            .selected
+            .as_ref()
+            .is_some_and(|files| !files.contains(sha))
+        {
+            continue;
+        }
         let reason = if f.empty || draft::object_type(f).is_none() {
             Some(SkipReason::NotExecutable)
         } else if f.masquerade >= MASQUERADE_THRESHOLD {
@@ -331,10 +342,12 @@ pub fn recommend(
                 .collect();
             let devices = runs.iter().map(|x| x.device).collect::<BTreeSet<_>>().len();
             let enough = runs.len() >= config.min_executions && devices >= min_devices;
-            (!enough && !asserted.contains(sha)).then_some(SkipReason::Insufficient {
-                executions: runs.len(),
-                devices,
-            })
+            (!enough && config.selected.is_none() && !asserted.contains(sha)).then_some(
+                SkipReason::Insufficient {
+                    executions: runs.len(),
+                    devices,
+                },
+            )
         };
         match reason {
             Some(reason) => report.skipped.push(Skipped {

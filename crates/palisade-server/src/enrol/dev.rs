@@ -263,26 +263,25 @@ impl DevServer {
             crate::unlock::UnlockPolicy::default(),
         ));
         let unlock_tokens = Arc::new(crate::token::MemoryTokenStore::default());
-        // Only this development tenant and catalogue permissions. Write the bearer
-        // through the same private-file helper as the development keys.
-        let issued = crate::token::TokenStore::issue(
-            &*unlock_tokens,
-            crate::token::CreateTokenRequest {
-                tenant: TenantId(tenant),
-                env: "dev".into(),
-                scopes: vec!["catalogue:read".into(), "catalogue:write".into()],
-                description: "Development catalogue administrator".into(),
-                created_by: DEV_ADMIN.into(),
-                expires_at: None,
-            },
-            clock.now(),
-        )
-        .map_err(|e| AuthorityError(format!("cannot issue catalogue credential: {e}")))?;
-        write(
-            &dir.join("catalogue-admin.token"),
-            issued.token.expose(),
-            true,
-        )?;
+        for (feature, description, scopes) in [
+            ("catalogue", "Development catalogue administrator", ["catalogue:read", "catalogue:write"]),
+            ("inbox", "Development inbox operator", ["inbox:read", "inbox:write"]),
+        ] {
+            let issued = crate::token::TokenStore::issue(
+                &*unlock_tokens,
+                crate::token::CreateTokenRequest {
+                    tenant: TenantId(tenant),
+                    env: "dev".into(),
+                    scopes: scopes.into_iter().map(String::from).collect(),
+                    description: description.into(),
+                    created_by: DEV_ADMIN.into(),
+                    expires_at: None,
+                },
+                clock.now(),
+            )
+            .map_err(|e| AuthorityError(format!("cannot issue {feature} credential: {e}")))?;
+            write(&dir.join(format!("{feature}-admin.token")), issued.token.expose(), true)?;
+        }
         let events_file = dir.join(EVENTS_FILE);
         write(&events_file, "", false)?;
         let events = Arc::new(MemoryEvents::with_file(events_file.clone()));
@@ -365,6 +364,7 @@ impl DevServer {
             store: Arc::clone(&self.store),
             events: Arc::clone(&self.events),
             reports: Arc::new(crate::lookback::store::MemoryReports::default()),
+            inbox: self.dev_inbox(tenant, group),
             clock: Arc::clone(&self.clock),
         }
         .routes()
@@ -400,12 +400,21 @@ impl DevServer {
         let (Some(tenant), Ok(group)) = (dev_tenant(), DEV_GROUP.parse::<Uuid7>()) else {
             return axum::Router::new();
         };
+        let inbox = self.dev_inbox(tenant, group);
+        inbox.clone().routes().merge(
+            inbox
+                .admin_routes(Arc::clone(&self.unlock_tokens) as Arc<dyn crate::token::TokenStore>),
+        )
+    }
+
+    fn dev_inbox(&self, tenant: TenantId, group: Uuid7) -> crate::inbox::routes::DevInbox {
         crate::inbox::routes::DevInbox {
             tenant,
             group,
             store: Arc::clone(&self.store),
             events: Arc::clone(&self.events),
             repo: Arc::clone(&self.repo),
+            inventory: Arc::clone(&self.inventory),
             applications: Arc::clone(&self.applications),
             review: Arc::clone(&self.review)
                 as Arc<dyn crate::recommend::review::store::ReviewStore>,
@@ -413,7 +422,6 @@ impl DevServer {
             inbox: Arc::clone(&self.inbox) as Arc<dyn crate::inbox::store::InboxStore>,
             clock: Arc::clone(&self.clock),
         }
-        .routes()
     }
 
     /// The development recommendation run and review routes (#74, #75),
