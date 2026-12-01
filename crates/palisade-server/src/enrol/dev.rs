@@ -267,6 +267,11 @@ impl DevServer {
         let unlock_tokens = Arc::new(crate::token::MemoryTokenStore::default());
         for (feature, description, scopes) in [
             (
+                "health",
+                "Development device health reader",
+                &[super::health::TENANT_READ][..],
+            ),
+            (
                 "inventory",
                 "Development inventory reader",
                 &[crate::analytics::inventory::TENANT_READ][..],

@@ -55,40 +55,8 @@ pub const EXIT_UNKNOWN: u8 = 4;
 /// checks.
 pub const MAX_SNAPSHOT_AGE_S: i64 = 3 * 60;
 
-/// The secret patterns removed from logs: the command-line defaults, plus
-/// credentials and tokens in headers and settings.
-pub const LOG_PATTERNS: &[&str] = &[
-    // HTTP credentials.
-    r"(?:bearer|basic)\s+[A-Za-z0-9+/=._~-]+",
-    // User information in a proxy or endpoint URL echoed by a component.
-    r#"https?://[^\s/"'?#@]+@"#,
-    // Registration codes, enrolment tokens and other named secrets.
-    r#"(?:regcode|reg[_-]?code|registration[_ -]?code|(?:enrol|enroll|enrolment|enrollment)[_ -]?token|authorization|private[_ -]?key)\s*[=:]\s*(?:"[^"]*"|'[^']*'|\S+)"#,
-    // A size-bounded diagnostic or a rotated log may end before the footer.
-    r"-----BEGIN[^-\r\n]*PRIVATE KEY-----(?s:.*?)(?:-----END[^-\r\n]*PRIVATE KEY-----|\z)",
-    // The same names as quoted keys, as in JSON (`{"authToken":"x"}`,
-    // `"password": "x"`, `'apiKey': 'x'`, or `\"token\":\"x\"` escaped
-    // inside a JSON string), with any prefix or suffix on the name. A
-    // quoted value is removed up to its closing quote, or to the end of the
-    // line when it is cut off.
-    concat!(
-        r#"\\?["'][A-Za-z0-9_.-]*"#,
-        r"(?:pass(?:word|wd|phrase)?|pwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|regcode|reg[_-]?code|registration[_-]?code|authorization|credentials?)",
-        r#"[A-Za-z0-9_.-]*\\?["']\s*[=:]\s*"#,
-        r#"(?:\\?"(?:[^"\\\n]|\\[^\n])*"?|'[^'\n]*'?|[^\s,;}\]]+)"#,
-    ),
-];
-
-/// The redactor for logs and other text that goes into a bundle.
-///
-/// # Errors
-///
-/// Diagnostics must stop if a built-in pattern fails to compile.
-pub fn redactor() -> Result<Redactor, String> {
-    let mut patterns: Vec<&str> = crate::telemetry::cmdline::DEFAULT_PATTERNS.to_vec();
-    patterns.extend(LOG_PATTERNS);
-    Redactor::new(&patterns).map_err(|_| "diagnostic redaction unavailable".to_owned())
-}
+pub use palisade_proto::comms::health::privacy::{LOG_PATTERNS, redactor};
+pub(crate) use palisade_proto::comms::health::privacy::{health_redactor, redact_health_detail};
 
 /// `text` with every secret-looking value replaced.
 #[must_use]
@@ -106,83 +74,6 @@ pub fn redact_snapshot(redactor: &Redactor, snapshot: &Snapshot) -> Snapshot {
         written_at: snapshot.written_at,
         agent_version: redactor.redact(&snapshot.agent_version),
         detail: redact_health_detail(redactor, &snapshot.detail),
-    }
-}
-
-/// Compile the built-in diagnostic redaction rules once for periodic checks.
-pub(crate) fn health_redactor() -> std::io::Result<&'static Redactor> {
-    static RULES: std::sync::LazyLock<Result<Redactor, String>> =
-        std::sync::LazyLock::new(redactor);
-    RULES
-        .as_ref()
-        .map_err(|_| std::io::Error::other("diagnostic redaction unavailable"))
-}
-
-/// The same privacy policy applies to check-ins and locally collected snapshots.
-pub(crate) fn redact_health_detail(
-    redactor: &Redactor,
-    d: &palisade_proto::comms::health::HealthDetail,
-) -> palisade_proto::comms::health::HealthDetail {
-    use palisade_proto::comms::health::{
-        HealthDetail, NativePolicy, NativePolicyInventory, SubsystemHealth, clip,
-    };
-    use palisade_proto::events::{BoundedVec, Text};
-    fn scrub<const MAX: usize>(r: &Redactor, t: &Text<MAX>) -> Option<Text<MAX>> {
-        clip(&r.redact(t.as_str()))
-    }
-    // Friendly names and native tool errors are arbitrary OS text. A path
-    // can contain a username or share name with no credential-shaped token.
-    fn native_text<const MAX: usize>(r: &Redactor, t: &Text<MAX>) -> Option<Text<MAX>> {
-        if t.as_str().contains(['\\', '/']) {
-            return clip(palisade_policy::trace::privacy::REDACTED);
-        }
-        scrub(r, t)
-    }
-    let marker = || palisade_policy::trace::privacy::REDACTED;
-    let reasons = d
-        .degraded_reasons
-        .iter()
-        .filter_map(|t| scrub(redactor, t))
-        .collect();
-    let rows = d
-        .subsystems
-        .iter()
-        .filter_map(|row| {
-            Some(SubsystemHealth {
-                name: scrub(redactor, &row.name).or_else(|| clip(marker()))?,
-                status: row.status,
-                message: row.message.as_ref().and_then(|m| scrub(redactor, m)),
-                restarts: row.restarts,
-            })
-        })
-        .collect();
-    HealthDetail {
-        native_policies: d
-            .native_policies
-            .as_ref()
-            .map(|inventory| NativePolicyInventory {
-                policies: BoundedVec::new(
-                    inventory
-                        .policies
-                        .iter()
-                        .map(|policy| NativePolicy {
-                            name: policy.name.as_ref().and_then(|s| native_text(redactor, s)),
-                            ..policy.clone()
-                        })
-                        .collect(),
-                )
-                .unwrap_or_default(),
-                detail: inventory
-                    .detail
-                    .as_ref()
-                    .and_then(|s| native_text(redactor, s)),
-                ..inventory.clone()
-            }),
-        state: d.state,
-        protection: d.protection,
-        // Never longer than the lists they come from.
-        degraded_reasons: BoundedVec::new(reasons).unwrap_or_default(),
-        subsystems: BoundedVec::new(rows).unwrap_or_default(),
     }
 }
 
