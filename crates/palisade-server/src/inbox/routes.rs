@@ -47,8 +47,8 @@ use super::scan::{Coverage, Inputs, Scan, Scope};
 use super::score::Weights;
 use super::store::{GroupFilter, InboxStore, StoreError};
 use super::{Escalation, Item, Status, Triage, TriageError};
-use crate::apps::{Application, ApplicationStore, Evidence, MemoryApplications, Sighting};
-use crate::enrol::{FileRepository, MemoryEvents, MemoryRepository, MemoryStore};
+use crate::apps::{Application, ApplicationStore, Evidence, MemoryApplications};
+use crate::enrol::{MemoryEvents, MemoryRepository, MemoryStore};
 use crate::lookback::routes::{group_devices, new_id, problem, published};
 use crate::recommend::review::store::{ReviewStore, Step};
 use crate::recommend::{self, guard, review};
@@ -260,13 +260,11 @@ async fn world(s: &DevInbox, now: Timestamp, persist_groups: bool) -> Result<Wor
         .into_iter()
         .filter(|e| e.tenant_id == s.tenant)
         .collect();
-    let (mut evidence, applications) = grouped_evidence(s, &events, now, persist_groups).await?;
+    let (mut evidence, mut applications) =
+        grouped_evidence(s, &events, now, persist_groups).await?;
     let devices = group_devices(&s.store, s.tenant, s.group);
     events.retain(|e| devices.contains(&e.host.id));
-    evidence.executions.retain(|e| devices.contains(&e.device));
-    for sightings in evidence.sightings.values_mut() {
-        sightings.retain(|s| devices.contains(&s.device));
-    }
+    scope_evidence(&mut evidence, &mut applications, &devices);
     let policy = published(&s.store, s.tenant, s.group)
         .map_err(|e| Box::new(problem(StatusCode::CONFLICT, e)))?;
     let snapshot = s
@@ -293,6 +291,30 @@ async fn world(s: &DevInbox, now: Timestamp, persist_groups: bool) -> Result<Wor
     })
 }
 
+pub(super) fn scope_evidence(
+    evidence: &mut Evidence,
+    applications: &mut Vec<Application>,
+    devices: &BTreeSet<HostId>,
+) {
+    evidence.executions.retain(|e| devices.contains(&e.device));
+    for sightings in evidence.sightings.values_mut() {
+        sightings.retain(|s| devices.contains(&s.device));
+    }
+    // Bind membership used for app assessments and proposed rules to the group.
+    // Keep tenant file facts available to guardrails that detect broader rule matches.
+    let observed: BTreeSet<_> = evidence
+        .sightings
+        .iter()
+        .filter(|(_, list)| !list.is_empty())
+        .map(|(h, _)| *h)
+        .chain(evidence.executions.iter().map(|e| e.sha256))
+        .collect();
+    for app in applications.iter_mut() {
+        app.members.retain(|m| observed.contains(&m.sha256));
+    }
+    applications.retain(|a| !a.members.is_empty());
+}
+
 async fn grouped_evidence(
     s: &DevInbox,
     events: &[Event],
@@ -304,44 +326,13 @@ async fn grouped_evidence(
         evidence.add_event(e);
         super::context::add_learning_sighting(&mut evidence, e);
     }
-    for device in s
+    let devices = s
         .store
         .devices()
         .into_iter()
         .filter(|d| d.tenant == s.tenant && !d.revoked)
-    {
-        let device = device.device;
-        if let Some(snapshot) = s.inventory.snapshot(s.tenant, device) {
-            for file in snapshot.files {
-                evidence.add_sighting(
-                    file.sha256,
-                    Sighting {
-                        device,
-                        path: Some(file.path),
-                        user_writable: file.user_writable,
-                        fixed_volume: file.fixed_volume,
-                        first_seen: Some(file.observed_at),
-                    },
-                );
-            }
-        } else {
-            // Older agents only uploaded observations alongside first-seen identities.
-            for (hash, observation) in s.repo.device_files(s.tenant, device) {
-                evidence.add_sighting(hash, Sighting::from_observation(device, &observation));
-            }
-        }
-    }
-    let shas: BTreeSet<_> = evidence
-        .files
-        .keys()
-        .chain(evidence.sightings.keys())
-        .copied()
-        .collect();
-    for hash in shas {
-        if let Some(i) = s.repo.identity(s.tenant, &hash) {
-            evidence.add_identity(hash, &i.content);
-        }
-    }
+        .map(|d| d.device);
+    evidence.add_inventory(s.tenant, devices, &s.inventory, &*s.repo);
     let mut ids = Ids::new(now);
     let grouping = if persist_groups {
         crate::apps::regroup(&*s.applications, s.tenant, &evidence, &mut || ids.next())
@@ -992,6 +983,7 @@ async fn review_for(
             destination: &destination,
             simulation: simulation.as_ref(),
             catalogue: w.matching.for_subject(&rec.subject),
+            malicious_files: Some(&w.matching.malicious_files),
             provenance: None,
         };
         checked.push(review::Checked {
@@ -1006,17 +998,14 @@ async fn review_for(
         .items(s.tenant, &[])
         .await
         .map_err(|e| Box::new(internal("the review items could not be read", &e)))?;
-    if existing
-        .iter()
-        .any(|r| r.destination.group != Some(s.group) && recs.iter().any(|rec| rec.key == r.key))
-    {
+    let run = new();
+    let intake = review::intake(&existing, &checked, run, now, &mut new);
+    if !intake.destination_conflicts.is_empty() {
         return Err(Box::new(problem(
             StatusCode::CONFLICT,
             "a recommendation for these files belongs to another destination",
         )));
     }
-    let run = new();
-    let intake = review::intake(&existing, &checked, run, now, &mut new);
     if ids.failed {
         return Err(Box::new(no_id()));
     }
@@ -1049,8 +1038,14 @@ async fn review_for(
         .into_iter()
         .filter(|r| {
             r.destination == destination
-                && recs.iter().any(|candidate| {
-                    candidate.key == r.key
+                && checked.iter().any(|current| {
+                    let candidate = current.recommendation;
+                    // An older approved review can predate the current catalogue guardrails.
+                    !current
+                        .guardrails
+                        .iter()
+                        .any(|g| g.id == guard::GuardId::KnownMalicious)
+                        && candidate.key == r.key
                         && candidate.chosen.identity == r.identity
                         && candidate.evidence.files == r.files
                 })
@@ -1138,6 +1133,19 @@ async fn actions(
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "every proposed hash must match the selected deny entry",
             );
+        }
+    }
+    // The accepted release may have changed since the item's last refresh.
+    // Never stage a review for newly identified malicious files, including fallback subjects.
+    if let (ActionBody::Approve { .. } | ActionBody::ApproveCatalogue { .. }, Some(w)) =
+        (&b.action, &w)
+    {
+        for item in &mut items {
+            item.signals.malicious_file |= item
+                .files
+                .iter()
+                .chain(&item.dimensions.files)
+                .any(|hash| w.matching.malicious_files.contains(hash));
         }
     }
     let linked = match (&b.action, &w) {

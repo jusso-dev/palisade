@@ -371,6 +371,8 @@ pub struct Intake {
     pub entries: Vec<AuditEntry>,
     /// Keys hidden by a dismissal.
     pub hidden: Vec<String>,
+    /// Matching keys already owned by another review group.
+    pub destination_conflicts: Vec<String>,
     /// Keys already decided (approved, applied, rejected or reverted).
     pub decided: Vec<String>,
 }
@@ -391,6 +393,11 @@ pub fn intake(
     let mut out = Intake::default();
     for c in checked {
         let rec = c.recommendation;
+        let prior = existing.iter().find(|i| i.key == rec.key);
+        if prior.is_some_and(|i| i.destination.group != c.destination.group) {
+            out.destination_conflicts.push(rec.key.clone());
+            continue;
+        }
         if existing.iter().any(|i| hides(i, rec)) {
             out.hidden.push(rec.key.clone());
             continue;
@@ -399,7 +406,7 @@ pub fn intake(
             Some(Severity::Hold) => Status::Held,
             _ => Status::Proposed,
         };
-        match existing.iter().find(|i| i.key == rec.key) {
+        match prior {
             Some(i) if matches!(i.status, Status::Proposed | Status::Held) => {
                 let mut item = i.clone();
                 let changed = item.rules != rec.chosen.rules

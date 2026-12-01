@@ -483,6 +483,7 @@ impl DevServer {
             return axum::Router::new();
         };
         crate::analytics::routes::DevAnalytics {
+            inventory: Arc::clone(&self.inventory),
             tenant,
             group,
             store: Arc::clone(&self.store),

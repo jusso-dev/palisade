@@ -11,6 +11,9 @@
 //!    time), and that the bytes read since then stay within the I/O token
 //!    bucket.
 //!
+//! A new pause interrupts the current pacing wait and stops the scan between
+//! files. Outstanding I/O time carries over when the worker resumes.
+//!
 //! The bytes come from a [`Meter`] that [`Metered`] fills as it identifies
 //! files, so the engine itself needs no change. Execution-time identity
 //! never goes through either: they wrap only the inventory's identifiers.
@@ -58,17 +61,31 @@ impl SharedDecision {
 /// Bytes read by background identification since the throttle last
 /// looked.
 #[derive(Debug, Default)]
-pub struct Meter(AtomicU64);
+pub struct Meter {
+    bytes: AtomicU64,
+    // An interrupted wait leaves the I/O debt with the inventory worker across ticks.
+    io_ready_at_us: Mutex<u64>,
+}
 
 impl Meter {
     /// Records `bytes` read.
     pub fn add(&self, bytes: u64) {
-        self.0.fetch_add(bytes, Ordering::Relaxed);
+        self.bytes.fetch_add(bytes, Ordering::Relaxed);
     }
 
     /// Takes the count, resetting it.
     pub fn take(&self) -> u64 {
-        self.0.swap(0, Ordering::Relaxed)
+        self.bytes.swap(0, Ordering::Relaxed)
+    }
+
+    fn io_wait(&self, now: MonotonicTime, bytes_per_sec: u64) -> Duration {
+        let charge_us = self.take().saturating_mul(1_000_000) / bytes_per_sec;
+        let mut ready = self
+            .io_ready_at_us
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        *ready = (*ready).max(now.0).saturating_add(charge_us);
+        Duration::from_micros(ready.saturating_sub(now.0))
     }
 }
 
@@ -195,49 +212,50 @@ impl<'a> BudgetThrottle<'a> {
         Duration::from_micros(wait_us)
     }
 
-    fn io_wait(&self, bytes: u64) -> Duration {
-        Duration::from_micros(bytes.saturating_mul(1_000_000) / self.io_bytes_per_sec)
-    }
-
-    /// Waits `total` in slices, returning `false` if a stop arrives.
-    fn wait(&mut self, total: Duration) -> bool {
-        let mut left = total;
-        while !left.is_zero() {
-            if self.stop.load(Ordering::Relaxed) {
-                return false;
-            }
-            let slice = left.min(MAX_WAIT);
-            self.sleeper.sleep(slice);
-            left = left.saturating_sub(slice);
+    /// A new pause interrupts pacing as promptly as a stop. No further batch
+    /// is admitted while user activity or another resource signal holds it.
+    fn budget(&mut self) -> Option<u32> {
+        if self.stop.load(Ordering::Relaxed) {
+            return None;
         }
-        !self.stop.load(Ordering::Relaxed)
+        match self.decision.get() {
+            Decision::Pause(reason) => {
+                self.paused = Some(reason);
+                None
+            }
+            Decision::Run { cpu_bp, .. } => Some(cpu_bp),
+        }
     }
 }
 
 impl Throttle for BudgetThrottle<'_> {
+    fn interrupted(&mut self) -> bool {
+        self.budget().is_none()
+    }
+
     fn admit(&mut self, _files: usize) -> bool {
-        if self.stop.load(Ordering::Relaxed) {
+        let Some(cpu_bp) = self.budget() else {
             return false;
-        }
-        let cpu_bp = match self.decision.get() {
-            Decision::Pause(reason) => {
-                self.paused = Some(reason);
-                return false;
-            }
-            Decision::Run { cpu_bp, .. } => cpu_bp,
         };
         self.paused = None;
         let now = self.clock.monotonic();
         let worked = self.last.map_or(Duration::ZERO, |t| {
             Duration::from_micros(now.0.saturating_sub(t.0))
         });
-        let wait = self
+        let mut wait = self
             .cpu_wait(worked, cpu_bp)
-            .max(self.io_wait(self.meter.take()));
-        let ok = self.wait(wait);
+            .max(self.meter.io_wait(now, self.io_bytes_per_sec));
+        while !wait.is_zero() {
+            let slice = wait.min(MAX_WAIT);
+            self.sleeper.sleep(slice);
+            if self.budget().is_none() {
+                return false;
+            }
+            wait -= slice;
+        }
         // Work is measured from the end of the wait.
         self.last = Some(self.clock.monotonic());
-        ok
+        true
     }
 }
 
@@ -385,6 +403,50 @@ mod tests {
         assert_eq!(slept.lock().unwrap().len(), 2);
         // Stopped: refuses at once.
         assert!(!t.admit(1));
+    }
+
+    #[test]
+    fn user_input_interrupts_a_wait_and_the_next_tick_keeps_the_remaining_io_debt() {
+        struct Input<'a>(&'a Fake, Arc<SharedDecision>);
+        impl Sleeper for Input<'_> {
+            fn sleep(&mut self, d: Duration) {
+                self.0
+                    .mono
+                    .set(self.0.mono.get() + u64::try_from(d.as_micros()).unwrap());
+                self.1.set(Decision::Pause(PauseReason::UserActive));
+            }
+        }
+        let (stop, decision, meter, clock) = setup();
+        meter.add(1_000);
+        let mut first =
+            BudgetThrottle::new(stop.clone(), decision.clone(), meter.clone(), &clock, 1_000)
+                .with_sleeper(Box::new(Input(&clock, decision.clone())), 1);
+        assert!(!first.admit(1));
+        assert_eq!(first.paused(), Some(PauseReason::UserActive));
+        assert_eq!(clock.mono.get(), 250_000);
+
+        // The worker is recreated at the next tick. The paused time pays down
+        // the old batch's one-second I/O charge; only the remainder is due.
+        clock.mono.set(600_000);
+        decision.set(Decision::Run {
+            cpu_bp: 10_000,
+            shrink_caches: false,
+        });
+        let slept = Arc::new(Mutex::new(Vec::new()));
+        let mut resumed = BudgetThrottle::new(stop, decision, meter, &clock, 1_000).with_sleeper(
+            Box::new(Recorder {
+                clock: &clock,
+                slept: slept.clone(),
+                stop_after: None,
+            }),
+            1,
+        );
+        assert!(resumed.admit(1));
+        assert_eq!(clock.mono.get(), 1_000_000);
+        assert_eq!(
+            slept.lock().unwrap().iter().sum::<Duration>(),
+            Duration::from_millis(400)
+        );
     }
 
     #[test]

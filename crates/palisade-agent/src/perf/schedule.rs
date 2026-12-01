@@ -10,8 +10,9 @@
 //! 3. On battery below 20% with `on_battery = pause`: **pause**.
 //! 4. System CPU above 80% for 30 s: **pause** (`SystemBusy`).
 //! 5. The user is active, or a full-screen or presentation app runs:
-//!    **pause** (`UserActive`, `Presentation`). These signals come from the
-//!    session helper (#56); without it they are unknown and do not pause.
+//!    **pause** (`UserActive`, `Presentation`). The Windows governor samples
+//!    the last-input times of interactive sessions. Presentation status is
+//!    reserved for a session helper; unavailable signals do not pause.
 //! 6. The agent's own 5-minute CPU average above `cpu_avg_pct`: run at the
 //!    average budget, not the burst budget, until it recovers.
 //! 7. Otherwise run at the burst budget, a quarter of it on battery below
@@ -22,6 +23,9 @@
 //! absence is simply not a reason.
 
 use super::{Budgets, OnBattery};
+
+/// Allow a short gap between interactions before the scan resumes.
+pub const USER_IDLE_GRACE: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// How long the system CPU must stay above [`SYSTEM_BUSY_PCT`] to pause.
 pub const SYSTEM_BUSY_SECS: u64 = 30;

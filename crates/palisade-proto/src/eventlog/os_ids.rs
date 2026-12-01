@@ -5,3 +5,6 @@
 
 /// The namespace of rendered event-log XML.
 pub const EVENT_NS: &str = "http://schemas.microsoft.com/win/2004/08/events/event";
+
+/// Windows policy management executable used to enumerate active code-integrity policies.
+pub const POLICY_LIST_EXECUTABLE: &str = "CiTool.exe";

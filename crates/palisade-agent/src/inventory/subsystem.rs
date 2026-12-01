@@ -85,6 +85,10 @@ impl PacedThrottle {
 }
 
 impl Throttle for PacedThrottle {
+    fn interrupted(&mut self) -> bool {
+        self.stop.load(Ordering::Relaxed)
+    }
+
     fn admit(&mut self, _files: usize) -> bool {
         if self.stop.load(Ordering::Relaxed) {
             return false;

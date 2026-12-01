@@ -211,6 +211,9 @@ pub struct SignalView {
     /// Largest observed member masquerade score, from 0 to 100.
     #[serde(default)]
     pub masquerade_max: u8,
+    /// A member file matched an accepted known-malicious catalogue entry.
+    #[serde(default)]
+    pub malicious_file: bool,
     /// A scoped host reported a Windows Server edition.
     #[serde(default)]
     pub server_device: bool,
@@ -562,6 +565,13 @@ pub fn scan(evidence: &Evidence, scope: &Scope, inputs: &Inputs<'_>, now: Timest
                     version_risks: a.version_risks.clone(),
                 })
         });
+        view.malicious_file = inputs
+            .catalogue
+            .is_some_and(|m| members.iter().any(|h| m.malicious_files.contains(h)));
+        if view.malicious_file {
+            dimensions.sources.insert(EvidenceSource::Catalogue);
+        }
+        signals.known_malicious = view.malicious_file;
         view.server_device = t.devices.iter().any(|d| evidence.is_server(*d));
         signals.server_device = view.server_device;
         signals.devices = usize64(t.devices.len());
@@ -577,7 +587,7 @@ pub fn scan(evidence: &Evidence, scope: &Scope, inputs: &Inputs<'_>, now: Timest
             signals.catalogue_combined = c.combined;
             signals.review_priority = c.review_priority || c.combined.is_none();
             signals.end_of_life = c.end_of_life;
-            signals.known_malicious = c.known_malicious;
+            signals.known_malicious |= c.known_malicious;
         }
         let score = score::score(&signals, inputs.weights);
         let kind = if members.iter().any(|s| blocked.contains(s)) {

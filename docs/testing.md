@@ -608,6 +608,26 @@ Bundle-loading benchmarks arrive with the code they measure (#43). The gate cove
 benchmarks (`policy_eval`, over whole policies and the decision cache) as it does every
 `crates/*/benches/*.rs`. The 100 MB and 1 GB file hashing runs stay local and on demand.
 
+### Foreground process launches during an inventory scan
+
+Run the #65 workload on an idle machine with the same build profile for each comparison.
+
+```sh
+cargo test --locked -p palisade-agent --lib foreground_launches_during_an_initial_scan -- --ignored --nocapture
+```
+
+The workload hashes 64 generated 1 MiB files through the inventory engine and records their
+identities in SQLite. After the first hash, it supplies a recent-input sample to the governor.
+It times 50 fresh foreground test processes during that pause and 50 each before and after the
+scan. It reports median and p95 launch time, resumes the checkpoint, and verifies all 64 hashes.
+The volume listing and input signal are fixtures. Reference acceptance also needs interactive
+Windows launches during the native baseline, an eight-hour workstation run, and a two-hour
+server run with ETW loss counters.
+
+On Windows the governor samples every five seconds. It pauses background scans when any active
+interactive session recorded input in the past 30 seconds. The governor compares the
+`LastInputTime` and `CurrentTime` fields of `WTSINFO` and publishes one activity flag.
+
 ## Held-out native inventory triage
 
 The optional inbox test reads the [published evaluator inventory](https://github.com/jusso-dev/palisade-catalogue/tree/91f8a2e9346fc598441bcd33732a12057e877289/pilot/native/held-out-windows-2022).
