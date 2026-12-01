@@ -98,6 +98,12 @@ enum Action {
         #[arg(long)]
         tenant: bool,
     },
+    /// Replay the last 30 days under each group's published policy, by UTC day.
+    Trend {
+        /// Include all enrolled groups. Requires inbox:tenant_read.
+        #[arg(long)]
+        tenant: bool,
+    },
     /// Show an item's evidence, history and linked reviews.
     Show { id: Uuid7 },
     /// Submit an action for one or more items and print every result.
@@ -163,6 +169,8 @@ impl Inbox {
                 saved_view = list.save_view.as_ref().map(|path| (path, parameters));
                 String::new()
             }
+            Action::Trend { tenant: true } => "/tenant-trend".into(),
+            Action::Trend { tenant: false } => "/trend".into(),
             Action::Coverage { tenant: true } => "/tenant-coverage".into(),
             Action::Coverage { tenant: false } => "/coverage".into(),
             Action::Show { id } => format!("/{id}"),
@@ -215,6 +223,7 @@ impl Inbox {
         }
         let valid = match self.action {
             Action::List(_) => data["items"].is_array(),
+            Action::Trend { .. } => data["days"].is_object(),
             Action::Coverage { .. } => data["apps_detected"].is_u64(),
             Action::Show { .. } => data["item"].is_object(),
             Action::Act { .. } => data["results"].as_array().is_some_and(|rows| {

@@ -1,5 +1,5 @@
 //! Learning results and approval requests carry file hashes. Joins preserve one row per subject.
-use super::{Item, Kind, scan::Scan};
+use super::{EvidenceSource, Item, Kind, scan::Scan};
 use crate::apps::{Evidence, FileFacts, FileKind, Sighting};
 use crate::recommend::review;
 use palisade_proto::events::{
@@ -70,6 +70,7 @@ pub(super) fn link_events(scan: &mut Scan, events: &[Event]) {
             requests.entry(hash).or_default().insert(id);
         }
     }
+    let learning_files: BTreeSet<_> = learning.keys().map(|(hash, _)| *hash).collect();
     let not_learned: BTreeSet<_> = learning
         .into_iter()
         .filter(|(_, (_, status))| *status == LearningStatus::NotLearned)
@@ -83,7 +84,11 @@ pub(super) fn link_events(scan: &mut Scan, events: &[Event]) {
             .copied()
             .collect();
         for hash in &c.dimensions.files {
+            if learning_files.contains(hash) {
+                c.dimensions.sources.insert(EvidenceSource::Learning);
+            }
             if let Some(ids) = requests.get(hash) {
+                c.dimensions.sources.insert(EvidenceSource::ApprovalRequest);
                 c.linked.related_request_ids.extend(ids);
             }
         }
@@ -117,7 +122,16 @@ pub(super) fn link_held(item: &mut Item, held: &BTreeMap<Sha256Hex, BTreeSet<Uui
         .flatten()
         .copied()
         .collect();
-    if item.kind == Kind::Unmanaged && !item.linked.held_reviews.is_empty() {
-        item.kind = Kind::HeldRecommendation;
+    if item.linked.held_reviews.is_empty() {
+        item.dimensions
+            .sources
+            .remove(&EvidenceSource::HeldRecommendation);
+    } else {
+        item.dimensions
+            .sources
+            .insert(EvidenceSource::HeldRecommendation);
+        if item.kind == Kind::Unmanaged {
+            item.kind = Kind::HeldRecommendation;
+        }
     }
 }

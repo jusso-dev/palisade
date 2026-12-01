@@ -274,6 +274,30 @@ fn the_scan_lists_what_no_rule_handles_ranked_by_risk() {
 }
 
 #[test]
+fn reported_server_os_and_enforced_blocks_are_scoped_observations() {
+    let mut ev = evidence();
+    let before = run_scan(&ev, None, at(DAY_SECS));
+    let mut observed = crate::apps::fixture::event("agent.started", 1, json!({}));
+    observed.ts = at(0);
+    observed.host.os = Some(palisade_proto::events::Name::new("Windows Server 2022").unwrap());
+    ev.add_event(&observed);
+    ev.executions[0].blocked = true;
+    ev.executions[0].prevented = true;
+    let after = run_scan(&ev, None, at(DAY_SECS));
+    assert_eq!(has(&after, 1).unwrap().kind, Kind::Blocked);
+    let target = has(&after, 2).unwrap();
+    assert!(target.signals.server_device);
+    assert_eq!(
+        target.score,
+        has(&before, 2).unwrap().score + u64::from(Weights::default().server_device)
+    );
+    observed.ts = at(3 * DAY_SECS);
+    observed.host.os = Some(palisade_proto::events::Name::new("Windows 11 Enterprise").unwrap());
+    ev.add_event(&observed);
+    assert!(!ev.is_server(device(1)));
+}
+
+#[test]
 fn without_a_policy_nothing_is_decided() {
     let ev = evidence();
     let s = run_scan(&ev, None, at(DAY_SECS));
@@ -453,6 +477,10 @@ fn signals_from_propagation_lookback_and_masquerade_raise_the_kind_and_score() {
     assert_eq!(has(&s, 3).unwrap().kind, Kind::Blocked);
     assert_eq!(has(&s, 3).unwrap().would_block, 4);
     assert!(has(&s, 4).unwrap().signals.masquerade);
+    assert_eq!(
+        has(&s, 4).unwrap().signals.masquerade_max,
+        ev.files[&sha(4)].masquerade
+    );
 }
 
 fn lookback_report(blocked: Sha256Hex) -> crate::lookback::Report {
@@ -462,6 +490,7 @@ fn lookback_report(blocked: Sha256Hex) -> crate::lookback::Report {
         window: (0, 1),
         params: ReadinessParams::default(),
         totals: Totals::default(),
+        by_day: std::collections::BTreeMap::new(),
         by_class: std::collections::BTreeMap::new(),
         unreplayable: 0,
         replay_mismatches: 0,
@@ -1570,6 +1599,20 @@ fn learning_and_request_events_link_to_one_subject_without_inventing_executions(
     let item = &refreshed(&[], &scan, at(DAY_SECS)).items[0];
     assert_eq!(item.kind, Kind::NotLearned);
     assert_eq!(item.linked.related_request_ids, [uuid(999)].into());
+    assert_eq!(
+        item.dimensions.sources,
+        [
+            EvidenceSource::FileSighting,
+            EvidenceSource::Learning,
+            EvidenceSource::ApprovalRequest
+        ]
+        .into()
+    );
+    assert!(
+        super::views::Filters::parse(Some("source=learning"))
+            .unwrap()
+            .matches(item)
+    );
     assert_eq!(
         draft::object_type(&ev.files[&sha(1)]).unwrap().to_string(),
         "script.powershell"

@@ -15,7 +15,7 @@ use palisade_proto::events::{HostId, Sha256Hex, Timestamp, Uuid7};
 use serde::{Deserialize, Serialize};
 
 use super::score::{self, Band, Signals, Weights};
-use super::{CatalogueView, Dimensions, Kind, Subject};
+use super::{CatalogueView, Dimensions, EvidenceSource, Kind, Subject};
 use crate::analytics::Propagating;
 use crate::apps::{Application, Evidence, FileFacts};
 use crate::catalogue::{Category, Matching};
@@ -208,6 +208,12 @@ pub struct SignalView {
     pub masquerade: bool,
     /// A file is spreading without approval.
     pub propagating: bool,
+    /// Largest observed member masquerade score, from 0 to 100.
+    #[serde(default)]
+    pub masquerade_max: u8,
+    /// A scoped host reported a Windows Server edition.
+    #[serde(default)]
+    pub server_device: bool,
     /// Every file has a trusted publisher and product name.
     pub publisher_product: bool,
 }
@@ -314,6 +320,7 @@ fn within(t: Timestamp, now: Timestamp) -> bool {
 struct Tally {
     devices: BTreeSet<HostId>,
     users: BTreeSet<String>,
+    decision_event: bool,
     executions: u64,
     would_block: u64,
     first: Option<Timestamp>,
@@ -345,8 +352,13 @@ pub fn scan(evidence: &Evidence, scope: &Scope, inputs: &Inputs<'_>, now: Timest
             t.seen(s.first_seen);
         }
     }
+    let mut blocked = BTreeSet::new();
     for x in evidence.executions.iter().filter(|x| scope.has(x.device)) {
+        if x.prevented {
+            blocked.insert(x.sha256);
+        }
         let t = tallies.entry(x.sha256).or_default();
+        t.decision_event = true;
         t.devices.insert(x.device);
         t.seen(Some(x.at));
         if within(x.at, now) {
@@ -360,7 +372,6 @@ pub fn scan(evidence: &Evidence, scope: &Scope, inputs: &Inputs<'_>, now: Timest
             t.would_block += 1;
         }
     }
-    let mut lookback_blocked: BTreeSet<Sha256Hex> = BTreeSet::new();
     if let Some(r) = inputs.lookback {
         for item in &r.top_items {
             let Some(sha) = item
@@ -376,7 +387,7 @@ pub fn scan(evidence: &Evidence, scope: &Scope, inputs: &Inputs<'_>, now: Timest
                     .max(item.totals.would_block + item.totals.blocked);
             }
             if item.totals.blocked > 0 {
-                lookback_blocked.insert(sha);
+                blocked.insert(sha);
             }
         }
     }
@@ -490,6 +501,9 @@ pub fn scan(evidence: &Evidence, scope: &Scope, inputs: &Inputs<'_>, now: Timest
             let Some(ft) = tallies.get(s) else { continue };
             t.devices.extend(ft.devices.iter().copied());
             t.users.extend(ft.users.iter().cloned());
+            if ft.decision_event {
+                dimensions.sources.insert(EvidenceSource::DecisionEvent);
+            }
             t.executions += ft.executions;
             t.would_block += ft.would_block;
             t.seen(ft.first);
@@ -501,7 +515,8 @@ pub fn scan(evidence: &Evidence, scope: &Scope, inputs: &Inputs<'_>, now: Timest
             view.unsigned |= f.is_some_and(|f| f.publisher.is_none());
             view.publisher_product &=
                 f.is_some_and(|f| f.publisher.is_some() && f.product().is_some());
-            view.masquerade |= f.is_some_and(|f| f.masquerade >= MASQUERADE_THRESHOLD);
+            view.masquerade_max = view.masquerade_max.max(f.map_or(0, |f| f.masquerade));
+            view.masquerade = view.masquerade_max >= MASQUERADE_THRESHOLD;
             view.propagating |= propagating.contains(s);
             for sighting in evidence
                 .sightings
@@ -510,6 +525,7 @@ pub fn scan(evidence: &Evidence, scope: &Scope, inputs: &Inputs<'_>, now: Timest
                 .flatten()
                 .filter(|x| scope.has(x.device))
             {
+                dimensions.sources.insert(EvidenceSource::FileSighting);
                 view.user_writable |= sighting.user_writable == Some(true);
                 if let Some(path) = &sighting.path {
                     let mut fact = palisade_policy::facts::PathFact::new(
@@ -546,6 +562,8 @@ pub fn scan(evidence: &Evidence, scope: &Scope, inputs: &Inputs<'_>, now: Timest
                     version_risks: a.version_risks.clone(),
                 })
         });
+        view.server_device = t.devices.iter().any(|d| evidence.is_server(*d));
+        signals.server_device = view.server_device;
         signals.devices = usize64(t.devices.len());
         signals.executions = t.executions;
         signals.would_block = t.would_block;
@@ -555,13 +573,14 @@ pub fn scan(evidence: &Evidence, scope: &Scope, inputs: &Inputs<'_>, now: Timest
         signals.propagating = view.propagating;
         signals.publisher_product = view.publisher_product;
         if let Some(c) = &catalogue {
+            dimensions.sources.insert(EvidenceSource::Catalogue);
             signals.catalogue_combined = c.combined;
             signals.review_priority = c.review_priority || c.combined.is_none();
             signals.end_of_life = c.end_of_life;
             signals.known_malicious = c.known_malicious;
         }
         let score = score::score(&signals, inputs.weights);
-        let kind = if members.iter().any(|s| lookback_blocked.contains(s)) {
+        let kind = if members.iter().any(|s| blocked.contains(s)) {
             Kind::Blocked
         } else if view.propagating {
             Kind::Propagating

@@ -241,9 +241,30 @@ pub struct CatalogueView {
     pub version_risks: Vec<crate::catalogue::VersionRisk>,
 }
 
+/// The evidence behind a row. One subject can have several sources.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EvidenceSource {
+    /// An observed file on a device.
+    FileSighting,
+    /// A file decision event.
+    DecisionEvent,
+    /// A learning result.
+    Learning,
+    /// A linked end-user approval request.
+    ApprovalRequest,
+    /// A held recommendation review in the row's group.
+    HeldRecommendation,
+    /// An application matched a catalogue entry.
+    Catalogue,
+}
+
 /// Observed values for inbox filters and grouping. Old items acquire them on refresh.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Dimensions {
+    /// Evidence types supporting this subject.
+    #[serde(default)]
+    pub sources: BTreeSet<EvidenceSource>,
     /// All member files observed in scope, including decided files.
     pub files: BTreeSet<Sha256Hex>,
     /// Trusted publishers of member files.

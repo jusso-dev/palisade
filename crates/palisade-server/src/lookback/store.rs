@@ -86,6 +86,17 @@ impl StoredReport {
     }
 }
 
+/// A live application's group coverage when the server ran readiness.
+#[derive(Debug, Serialize)]
+pub struct CoverageObservation {
+    /// Report containing the observed inventory and published-policy coverage.
+    pub report_id: Uuid7,
+    /// UTC observation time in Unix seconds.
+    pub observed_at: i64,
+    /// Distinct group application, file, device and execution coverage.
+    pub coverage: crate::inbox::scan::Coverage,
+}
+
 /// Readiness reports, per tenant. Implementations must make each call
 /// atomic.
 pub trait ReportStore: Send + Sync + std::fmt::Debug {
@@ -102,6 +113,15 @@ pub trait ReportStore: Send + Sync + std::fmt::Debug {
         tenant: TenantId,
         id: Uuid7,
     ) -> BoxFuture<'_, Result<Option<StoredReport>, DbError>>;
+
+    /// Up to the newest [`MAX_LIST`] live group coverage observations in the window,
+    /// oldest first. Custom simulations and old reports with unknown provenance are excluded.
+    fn coverage_observations(
+        &self,
+        tenant: TenantId,
+        group: Option<Uuid7>,
+        window: (i64, i64),
+    ) -> BoxFuture<'_, Result<Vec<CoverageObservation>, DbError>>;
 
     /// The newest reports of `tenant`, newest first, at most `limit` (and
     /// at most [`MAX_LIST`]), for `group` only if one is given. Lists hold
@@ -148,6 +168,34 @@ impl ReportStore for MemoryReports {
         id: Uuid7,
     ) -> BoxFuture<'_, Result<Option<StoredReport>, DbError>> {
         Box::pin(async move { Ok(self.lock().get(&(tenant, id)).cloned()) })
+    }
+
+    fn coverage_observations(
+        &self,
+        tenant: TenantId,
+        group: Option<Uuid7>,
+        window: (i64, i64),
+    ) -> BoxFuture<'_, Result<Vec<CoverageObservation>, DbError>> {
+        Box::pin(async move {
+            let reports = self.lock();
+            let mut observations: Vec<_> = reports
+                .iter()
+                .filter(|((t, _), r)| {
+                    *t == tenant
+                        && group.is_none_or(|g| r.group == Some(g))
+                        && (window.0..=window.1).contains(&r.window.1)
+                        && r.report["inbox_coverage_source"].as_str() == Some("live_group")
+                })
+                .map(|(_, r)| (r.window.1, r.id, &r.report["inbox_coverage"]))
+                .collect();
+            observations.sort_by_key(|&(at, id, _)| std::cmp::Reverse((at, id)));
+            observations.truncate(MAX_LIST);
+            observations
+                .into_iter()
+                .rev()
+                .map(|(at, id, value)| observation(at, id, value.clone()))
+                .collect()
+        })
     }
 
     fn list(
@@ -292,6 +340,31 @@ impl ReportStore for PgReports {
         })
     }
 
+    fn coverage_observations(
+        &self,
+        tenant: TenantId,
+        group: Option<Uuid7>,
+        window: (i64, i64),
+    ) -> BoxFuture<'_, Result<Vec<CoverageObservation>, DbError>> {
+        Box::pin(async move {
+            let mut tx = self.db.tenant_tx(&TenantScope::one(uuid(tenant.0))).await?;
+            let rows: Vec<(i64, Uuid, serde_json::Value)> = sqlx::query_as(
+                "SELECT extract(epoch FROM window_until)::bigint, id, report->'inbox_coverage'
+                 FROM palisade.readiness_report
+                 WHERE ($1::uuid IS NULL OR group_id = $1)
+                   AND window_until BETWEEN to_timestamp($2::bigint::double precision) AND to_timestamp($3::bigint::double precision)
+                   AND report->>'inbox_coverage_source' = 'live_group'
+                 ORDER BY window_until DESC, id DESC LIMIT $4"
+            ).bind(group.map(uuid)).bind(window.0).bind(window.1).bind(i64::try_from(MAX_LIST).unwrap_or(200))
+             .fetch_all(tx.conn()).await?;
+            tx.commit().await?;
+            rows.into_iter()
+                .rev()
+                .map(|(at, id, value)| observation(at, uuid7(id)?, value))
+                .collect()
+        })
+    }
+
     fn list(
         &self,
         tenant: TenantId,
@@ -317,6 +390,20 @@ impl ReportStore for PgReports {
             rows.into_iter().map(from_row).collect()
         })
     }
+}
+
+fn observation(
+    at: i64,
+    id: Uuid7,
+    value: serde_json::Value,
+) -> Result<CoverageObservation, DbError> {
+    let coverage = serde_json::from_value(value)
+        .map_err(|e| DbError(format!("invalid stored application coverage: {e}")))?;
+    Ok(CoverageObservation {
+        report_id: id,
+        observed_at: at,
+        coverage,
+    })
 }
 
 /// When a report is stored, for [`StoredReport::created_at`].

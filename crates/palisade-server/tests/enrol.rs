@@ -969,6 +969,32 @@ async fn readiness_replays_ingested_events_against_the_published_policy() {
     assert_eq!(report["devices"][0]["unresolved_triage_items"], 1);
     assert_eq!(report["top_items"][0]["key"], format!("sha256:{unknown}"));
 
+    let by_day = report["by_day"].as_object().unwrap();
+    assert_eq!(by_day.len(), 8);
+    assert!(by_day.values().all(|day| day["events"] == 2
+        && day["would_block"] == 1
+        && day["allowed_by_rule"] == 1
+        && day["blocked"] == 0));
+    for endpoint in ["/dev/v1/inbox/trend", "/dev/v1/inbox/tenant-trend"] {
+        let trend = send(admin(), env.admin, &get_request(endpoint))
+            .await
+            .unwrap();
+        assert_eq!(trend.status, 200);
+        let trend = trend.json();
+        assert_eq!(&trend["days"], &report["by_day"]);
+        assert_eq!(trend["apps_decided_target_pct"], 100);
+        let history = trend["group_coverage_observations"].as_array().unwrap();
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0]["report_id"], id);
+        assert_eq!(&history[0]["coverage"], &report["inbox_coverage"]);
+        assert!(
+            trend["groups_without_policy"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+    }
+
     // Stricter thresholds: not ready, with the reason.
     let strict = serde_json::json!({"params": {"max_would_blocks_per_device_per_day": 0}});
     let r = send(
@@ -1018,6 +1044,19 @@ async fn readiness_replays_ingested_events_against_the_published_policy() {
         r.json()["report"]["candidate"]["summary"]["changed_outcome"],
         8,
         "audit to allowed is not a block either way"
+    );
+
+    let trend = send(admin(), env.admin, &get_request("/dev/v1/inbox/trend"))
+        .await
+        .unwrap()
+        .json();
+    assert_eq!(
+        trend["group_coverage_observations"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2,
+        "custom candidate report excluded"
     );
 
     // Read back: the list has summaries, the report its items.
@@ -1251,6 +1290,14 @@ async fn the_inbox_lists_unhandled_applications_and_approval_goes_through_review
             403
         );
     }
+    let tenant_trend = get_request("/api/v1/inbox/tenant-trend");
+    assert_eq!(
+        send(admin(), env.admin, &auth(tenant_trend, read.token.expose()))
+            .await
+            .unwrap()
+            .status,
+        403
+    );
     let report = send(
         admin(),
         env.admin,
