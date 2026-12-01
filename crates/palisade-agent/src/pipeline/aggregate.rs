@@ -297,6 +297,11 @@ impl Aggregator {
         }
     }
 
+    #[cfg(any(windows, test))]
+    pub(super) fn empty_with_same_settings(&self) -> Self {
+        Self::new(self.settings)
+    }
+
     /// Changes the settings (a new policy). Open aggregates are flushed
     /// first, so no count is carried across a change of mode or window.
     pub fn reconfigure(&mut self, settings: AggregateSettings) -> Vec<Event> {

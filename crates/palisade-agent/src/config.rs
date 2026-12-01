@@ -202,9 +202,24 @@ impl PolicyConfig {
     }
 }
 
+/// Number of retained days to read the first time a native log is opened.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct EventLogConfig {
+    /// Zero subscribes to future records only on first start.
+    pub backfill_days: u16,
+}
+impl Default for EventLogConfig {
+    fn default() -> Self {
+        Self { backfill_days: 7 }
+    }
+}
+
 /// The effective agent configuration.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct AgentConfig {
+    /// Native event-channel capture on this host.
+    pub eventlog: EventLogConfig,
     /// Policy cache settings.
     pub policy: PolicyConfig,
     /// Cached policy read protection.
@@ -227,6 +242,8 @@ pub struct AgentConfig {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ConfigLayer {
+    /// First-start backfill for native event-channel capture.
+    pub eventlog: Option<EventLogLayer>,
     /// `[policy]`.
     pub policy: Option<PolicyLayer>,
     /// `[tamper]`.
@@ -239,6 +256,14 @@ pub struct ConfigLayer {
     pub runtime: Option<RuntimeLayer>,
     /// `[log]`.
     pub log: Option<LogLayer>,
+}
+
+/// Optional settings from the `[eventlog]` table.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EventLogLayer {
+    /// Days of retained events to read before subscribing to future events.
+    pub backfill_days: Option<u16>,
 }
 
 /// The install-time `[policy]` table.
@@ -296,6 +321,10 @@ impl ConfigLayer {
     /// Overlays the fields this layer sets onto `config`, calling `set` with
     /// the dotted key of each one.
     pub fn apply(&self, config: &mut AgentConfig, mut set: impl FnMut(&'static str)) {
+        if let Some(days) = self.eventlog.as_ref().and_then(|s| s.backfill_days) {
+            config.eventlog.backfill_days = days;
+            set("eventlog.backfill_days");
+        }
         if let Some(policy) = &self.policy {
             if let Some(strategy) = policy.enforcement_strategy {
                 config.policy.enforcement_strategy = strategy;

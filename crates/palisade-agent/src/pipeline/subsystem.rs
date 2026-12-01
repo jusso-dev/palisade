@@ -68,6 +68,8 @@ struct Status {
     pipeline: PipelineStats,
     spool: SpoolStats,
     storage: Option<String>,
+    #[cfg(windows)]
+    native_status: Option<String>,
     state_damaged: bool,
     offline: bool,
     rejected: u64,
@@ -83,6 +85,8 @@ pub struct EventPipeline<C> {
     limits: SpoolLimits,
     delivery: DeliverySettings,
     dir: Option<PathBuf>,
+    #[cfg(windows)]
+    native_path: Option<(PathBuf, crate::config::EventLogConfig)>,
     uploader: Arc<dyn Uploader>,
     intake: Intake,
     outlet: Arc<Mutex<Outlet>>,
@@ -114,6 +118,8 @@ impl<C: Clock + Clone + Send + Sync + std::fmt::Debug + 'static> EventPipeline<C
             limits: SpoolLimits::default(),
             delivery: DeliverySettings::default(),
             dir,
+            #[cfg(windows)]
+            native_path: None,
             intake: intake.with_uploader(Arc::clone(&uploader)),
             uploader,
             outlet: Arc::new(Mutex::new(outlet)),
@@ -135,6 +141,21 @@ impl<C: Clock + Clone + Send + Sync + std::fmt::Debug + 'static> EventPipeline<C
             }
         };
         Self::new(clock, dir, Arc::new(OfflineUploader))
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn with_native_channels(
+        mut self,
+        enabled: bool,
+        config: crate::config::EventLogConfig,
+    ) -> Self {
+        self.native_path = self
+            .dir
+            .as_deref()
+            .and_then(std::path::Path::parent)
+            .filter(|_| enabled)
+            .map(|d| (d.join("eventlog.sqlite3"), config));
+        self
     }
 
     /// Uses `limits` for the spool.
@@ -314,6 +335,8 @@ struct Worker<C> {
     jumps: Option<tokio::sync::watch::Receiver<Option<ClockJump>>>,
     server_time: Option<tokio::sync::watch::Receiver<Option<Timestamp>>>,
     last_server_time: Option<Timestamp>,
+    #[cfg(windows)]
+    native: Option<crate::eventlog::windows::Runtime>,
 }
 
 impl<C: Clock> Worker<C> {
@@ -325,6 +348,21 @@ impl<C: Clock> Worker<C> {
         let priority_interval = u64::try_from(UPLOAD_INTERVAL.as_micros()).unwrap_or(u64::MAX);
         loop {
             let stopping = *self.stop.borrow() || self.stop.has_changed().is_err();
+            #[cfg(windows)]
+            if let Err(error) = self.native_events(stopping) {
+                self.status
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .native_status = Some(format!("native event journal: {error}"));
+                // A prepared record may hold the next sequence. Leave the
+                // journal and the spool intact until a durable retry.
+                if stopping {
+                    tracing::error!(%error,"stopping with unresolved native event handoff");
+                    return;
+                }
+                std::thread::sleep(TICK);
+                continue;
+            }
             let wait = if stopping { Duration::ZERO } else { TICK };
             let next = self
                 .outlet
@@ -371,6 +409,26 @@ impl<C: Clock> Worker<C> {
         self.sync_owner();
         self.pipeline.flush(now_ts(&self.clock), mono);
         self.publish(None);
+    }
+
+    #[cfg(windows)]
+    fn native_events(&mut self, stopping: bool) -> std::io::Result<()> {
+        let mono = self.clock.monotonic().0;
+        if stopping {
+            if let Some(runtime) = self.native.take() {
+                runtime.stop(&mut self.pipeline, mono)?;
+            }
+        } else if self.native.is_some() {
+            self.sync_owner();
+            if let Some(native) = &mut self.native {
+                let detail = native.pump(&mut self.pipeline, self.clock.now_utc().0, mono)?;
+                self.status
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .native_status = detail;
+            }
+        }
+        Ok(())
     }
 
     fn sync_owner(&mut self) {
@@ -470,6 +528,10 @@ impl<C: Clock + Clone + Send + Sync + std::fmt::Debug + 'static> Subsystem for E
     fn health(&self) -> Health {
         let s = self.status.lock().unwrap_or_else(PoisonError::into_inner);
         let mut reasons = Vec::new();
+        #[cfg(windows)]
+        if let Some(reason) = &s.native_status {
+            reasons.push(reason.clone());
+        }
         if let Some(why) = &s.storage {
             reasons.push(why.clone());
         }
@@ -514,6 +576,19 @@ impl<C: Clock + Clone + Send + Sync + std::fmt::Debug + 'static> Subsystem for E
                 .await
                 .map_err(|e| SubsystemError::new(format!("opening the spool: {e}")))?;
             let (spool, recovery, storage) = opened;
+            #[cfg(windows)]
+            let native =
+                self.native_path
+                    .clone()
+                    .filter(|_| storage.is_none())
+                    .map(|(p, config)| {
+                        crate::eventlog::windows::Runtime::new(
+                            p,
+                            config,
+                            Arc::clone(&self.uploader),
+                            self.intake(),
+                        )
+                    });
             if !recovery.damaged.is_empty() {
                 tracing::warn!(damaged = ?recovery.damaged, "the event spool had damaged segments; they were cut and the loss is reported");
             }
@@ -545,6 +620,8 @@ impl<C: Clock + Clone + Send + Sync + std::fmt::Debug + 'static> Subsystem for E
                 jumps: self.clock_jumps.clone(),
                 server_time: self.server_time.clone(),
                 last_server_time: None,
+                #[cfg(windows)]
+                native,
             };
             let handle = std::thread::Builder::new()
                 .name("palisade-events".into())

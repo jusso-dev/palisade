@@ -101,6 +101,7 @@ windows-sys = { workspace = true, features = [
     "Win32_Storage_FileSystem",
     # The process monitor's ETW session (#59).
     "Win32_System_Diagnostics_Etw",
+    "Win32_System_EventLog",
     # The resource governor's battery state (#65).
     "Win32_System_Power",
     # The process monitor's startup snapshot (#59), and the agent's own

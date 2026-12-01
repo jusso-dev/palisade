@@ -232,6 +232,12 @@ impl Ingest {
         if !self.limiter.allow(ctx.now) {
             return;
         }
+        self.admitted(source, xml, ctx);
+    }
+
+    /// Durable native capture already admitted these records through the shared
+    /// token bucket. Replaying a committed observation never consumes its quota twice.
+    pub(super) fn admitted(&mut self, source: Source, xml: &[u8], ctx: &mut Context<'_>) {
         let decoded = match decode(xml) {
             Ok(d) => d,
             Err(e) => {

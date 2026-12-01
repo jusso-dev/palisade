@@ -17,6 +17,7 @@
 #![allow(unsafe_code)]
 
 pub(crate) mod etw;
+pub(crate) mod eventlog;
 pub(crate) mod network;
 pub(crate) mod proxy;
 pub(crate) mod security;

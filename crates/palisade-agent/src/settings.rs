@@ -104,6 +104,7 @@ struct PolicySettingsToml {
     advanced: BTreeMap<String, AdvancedValue>,
     fail_mode: Option<crate::config::FailMode>,
     safe_mode_behaviour: Option<crate::config::SafeModeBehaviour>,
+    eventlog: Option<crate::config::EventLogLayer>,
     runtime: Option<crate::config::RuntimeLayer>,
     log: Option<crate::config::LogLayer>,
 }
@@ -120,6 +121,7 @@ impl PolicySettings {
         })?;
         Ok(Self {
             layer: ConfigLayer {
+                eventlog: parsed.eventlog,
                 policy: None,
                 tamper: None,
                 fail_mode: parsed.fail_mode,
@@ -345,6 +347,7 @@ fn file_sources(base: &LoadedConfig) -> Vec<&'static str> {
         c.policy.reverify_interval_secs != d.policy.reverify_interval_secs,
         "policy.reverify_interval_secs",
     );
+    check(c.eventlog != d.eventlog, "eventlog.backfill_days");
     check(c.tamper != d.tamper, "tamper.config_read_level");
     check(c.fail_mode != d.fail_mode, "fail_mode");
     check(
@@ -399,6 +402,10 @@ impl Effective {
             (
                 "safe_mode_behaviour",
                 format!("{:?}", c.safe_mode_behaviour),
+            ),
+            (
+                "eventlog.backfill_days",
+                c.eventlog.backfill_days.to_string(),
             ),
             ("runtime.worker_threads", worker_threads),
             (
