@@ -103,6 +103,37 @@ impl MemoryEvents {
         self
     }
 
+    /// Called while the source inventory's commit lock is held, so consecutive
+    /// commits and their alert history have the same order.
+    pub(crate) fn inventory_committed(
+        &self,
+        tenant: TenantId,
+        device: HostId,
+        changes: crate::analytics::inventory_alerts::InventoryChanges,
+        now: palisade_proto::events::Timestamp,
+    ) {
+        if let Some(source) = &self.propagation {
+            self.lock()
+                .propagation
+                .entry(tenant)
+                .or_default()
+                .commit_inventory(source, tenant, device, changes, now);
+        }
+    }
+
+    pub(crate) fn inventory_identity(
+        &self,
+        tenant: TenantId,
+        sha256: palisade_proto::events::Sha256Hex,
+        now: palisade_proto::events::Timestamp,
+    ) {
+        if let Some(source) = &self.propagation
+            && let Some(alerts) = self.lock().propagation.get_mut(&tenant)
+        {
+            alerts.inventory_identity(source, tenant, sha256, now);
+        }
+    }
+
     /// Recent committed event-driven alerts for exactly one tenant and group.
     pub fn propagation_alerts(&self, tenant: TenantId, group: Uuid7) -> Vec<PropagationAlert> {
         self.lock()

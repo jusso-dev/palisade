@@ -618,7 +618,16 @@ by the caller:
   `GET /dev/v1/analytics/propagation/alerts` returns the group's emitted alerts and
   timelines. The development process retains the latest 128 alerts per tenant. An
   evicted file's first sightings are recovered from that tenant's retained events.
-  Inventory-only propagation remains available in the retrospective report.
+  The authenticated inventory endpoint also checks newly committed snapshots and deltas.
+  Alerts identify the evidence as `source: current_inventory` or `source: execution_event`.
+  Inventory timelines include only current, directly reported copies from distinct group
+  members. Removing the final path ends a device's period of presence. Replacing a
+  snapshot or moving a file between paths preserves that period while a copy remains.
+  A clone's template seed contributes to inventory prevalence. Its own uploaded inventory
+  supplies direct propagation evidence. If the file's policy object type is unknown,
+  its accepted repository identity triggers a fresh check against current membership,
+  the published policy and surviving copies. Inventory evidence records no executions.
+  These live alerts use the development ingest path and process-local history.
 - **Software meters** by hash, publisher and product, application, or file name (optionally under
   a directory). Reports include executions by day, user, device and enrolled group, unique
   users, peak daily users and CSV export. Allowed summaries and repeats carry their reported

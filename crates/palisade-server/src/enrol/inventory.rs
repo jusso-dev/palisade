@@ -24,6 +24,7 @@ use palisade_proto::events::{HostId, Sha256Hex, TenantId, Timestamp, Uuid7};
 use sqlx::types::Uuid;
 
 use super::{EnrolService, refuse};
+use crate::analytics::inventory_alerts::InventoryChanges;
 use crate::db::{Database, DbError, TenantScope};
 use crate::discovery::store::BoxFuture;
 use crate::http::ClientCert;
@@ -79,6 +80,9 @@ pub struct DeviceInventorySnapshot {
 
 /// Tenant-scoped storage for full per-device file inventories (#480).
 pub trait DeviceInventoryStore: Send + Sync + std::fmt::Debug {
+    /// Rechecks inventory crossings that awaited the object's policy type.
+    fn identity_stored(&self, _tenant: TenantId, _sha256: Sha256Hex, _now: Timestamp) {}
+
     /// Atomically copies the exact active template generation and sequence
     /// into a previously uninitialised clone. A concurrent template update or
     /// existing clone state declines the copy.
@@ -150,11 +154,21 @@ struct MemoryState {
 
 /// In-memory [`DeviceInventoryStore`] for development and tests.
 #[derive(Debug, Default)]
-pub struct MemoryDeviceInventory(Mutex<MemoryState>);
+pub struct MemoryDeviceInventory {
+    state: Mutex<MemoryState>,
+    propagation: Option<std::sync::Arc<super::MemoryEvents>>,
+}
 
 impl MemoryDeviceInventory {
+    pub(crate) fn with_propagation(events: std::sync::Arc<super::MemoryEvents>) -> Self {
+        Self {
+            state: Mutex::default(),
+            propagation: Some(events),
+        }
+    }
+
     fn lock(&self) -> MutexGuard<'_, MemoryState> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -182,6 +196,7 @@ fn entry_from_delta(
 fn apply_entries_in_place(
     target: &mut BTreeMap<String, DeviceInventoryEntry>,
     batch: &InventoryBatch,
+    mut changed: impl FnMut(Option<&DeviceInventoryEntry>, Option<&DeviceInventoryEntry>),
 ) -> Result<(), DbError> {
     // Deduplicate final state per key within this batch first.
     let mut staged: BTreeMap<String, Option<DeviceInventoryEntry>> = BTreeMap::new();
@@ -211,6 +226,7 @@ fn apply_entries_in_place(
         )));
     }
     for (key, next) in staged {
+        changed(target.get(&key), next.as_ref());
         match next {
             Some(entry) => {
                 target.insert(key, entry);
@@ -224,6 +240,12 @@ fn apply_entries_in_place(
 }
 
 impl DeviceInventoryStore for MemoryDeviceInventory {
+    fn identity_stored(&self, tenant: TenantId, sha256: Sha256Hex, now: Timestamp) {
+        if let Some(events) = &self.propagation {
+            events.inventory_identity(tenant, sha256, now);
+        }
+    }
+
     fn seed_template(
         &self,
         tenant: TenantId,
@@ -261,7 +283,7 @@ impl DeviceInventoryStore for MemoryDeviceInventory {
         tenant: TenantId,
         device: HostId,
         batch: &'a InventoryBatch,
-        _now: Timestamp,
+        now: Timestamp,
     ) -> BoxFuture<'a, Result<InventoryReply, DbError>> {
         Box::pin(async move {
             let mut guard = self.lock();
@@ -342,16 +364,27 @@ impl DeviceInventoryStore for MemoryDeviceInventory {
                         });
                     }
 
-                    apply_entries_in_place(&mut dev.staging, batch)?;
+                    apply_entries_in_place(&mut dev.staging, batch, |_, _| {})?;
                     dev.staging_seq = batch.seq;
 
                     if final_batch {
-                        dev.active = std::mem::take(&mut dev.staging);
+                        let old =
+                            std::mem::replace(&mut dev.active, std::mem::take(&mut dev.staging));
                         dev.active_generation = dev.staging_generation;
                         dev.active_seq = dev.staging_seq;
                         dev.complete = true;
                         dev.staging_generation = 0;
                         dev.staging_seq = 0;
+                        if let Some(events) = &self.propagation {
+                            let mut changes = InventoryChanges::default();
+                            for file in old.values() {
+                                changes.remove(file);
+                            }
+                            for file in dev.active.values() {
+                                changes.present(device, file);
+                            }
+                            events.inventory_committed(tenant, device, changes, now);
+                        }
                         return Ok(InventoryReply {
                             generation: dev.active_generation,
                             acked_seq: dev.active_seq,
@@ -393,8 +426,24 @@ impl DeviceInventoryStore for MemoryDeviceInventory {
                         });
                     }
 
-                    apply_entries_in_place(&mut dev.active, batch)?;
+                    let mut changes = self
+                        .propagation
+                        .as_ref()
+                        .map(|_| InventoryChanges::default());
+                    apply_entries_in_place(&mut dev.active, batch, |old, new| {
+                        if let Some(changes) = &mut changes {
+                            if let Some(file) = old {
+                                changes.remove(file);
+                            }
+                            if let Some(file) = new {
+                                changes.present(device, file);
+                            }
+                        }
+                    })?;
                     dev.active_seq = batch.seq;
+                    if let (Some(events), Some(changes)) = (&self.propagation, changes) {
+                        events.inventory_committed(tenant, device, changes, now);
+                    }
                     Ok(InventoryReply {
                         generation: dev.active_generation,
                         acked_seq: dev.active_seq,

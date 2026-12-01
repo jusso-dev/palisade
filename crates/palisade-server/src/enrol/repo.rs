@@ -743,7 +743,13 @@ pub(super) async fn identities(
     };
     let mut rejected = Vec::new();
     for upload in request.identities.iter() {
-        match store_one(&svc, device.tenant, device.device, upload, now) {
+        let result = store_one(&svc, device.tenant, device.device, upload, now);
+        if result.is_ok()
+            && let Some(inventory) = svc.inventory_store()
+        {
+            inventory.identity_stored(device.tenant, upload.sha256, now);
+        }
+        match result {
             Ok(Stored::New) => reply.stored = reply.stored.saturating_add(1),
             Ok(Stored::AlreadyKnown) => {
                 reply.already_known = reply.already_known.saturating_add(1);
