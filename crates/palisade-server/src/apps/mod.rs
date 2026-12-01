@@ -30,6 +30,7 @@ pub mod edit;
 pub mod evidence;
 #[cfg(test)]
 pub(crate) mod fixture;
+pub(crate) mod folder;
 pub mod grouping;
 pub mod model;
 pub mod store;

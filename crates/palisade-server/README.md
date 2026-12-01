@@ -38,6 +38,41 @@ certificate. It reports every problem at once, prints placement warnings (see
 [Overlay deployments](#overlay-deployments)), and prints the effective configuration as JSON
 with secret files shown by path only.
 
+## Offline application folder capture
+
+Scan the same absolute directory on the packaging device before and after a
+change. It may contain several applications. Each invocation prints its own
+scan-key SHA-256. Keep those fingerprints with the corresponding archives.
+
+```text
+pal scan "C:\Apps" --device PACKAGER --out before.palscan
+pal scan "C:\Apps" --device PACKAGER --out after.palscan
+palisade-server capture-folder after.palscan --key-sha256 <after-pin> --root "C:\Apps\Billing" --name Billing --before before.palscan --before-key-sha256 <before-pin>
+```
+
+The offline command writes JSON containing the application, its
+`palisade.capture.v1` definition, duplicate file paths and the rescan.
+Omit both `--before` options for a single capture. Add `--csv` to export
+the comparison, or `--flat` to include only immediate children. An
+absolute UNC share path works when the scanner can read the share.
+
+Membership covers identified programs, DLLs, drivers, scripts, Windows
+installers and app packages under the selected root. Background changes
+outside it are excluded. Every qualifying file inside it is in scope,
+regardless of which process wrote it. The command compares observations
+by relative path. Scan the entire selected folder in both runs because
+scan archives carry file entries and a partial flag, without a list
+of scan roots. A missing row means the later archive did not observe that
+path. Importing the resulting definition or changing policy is a separate
+administrative operation.
+
+To reproduce the EXE/DLL install and patch check with MinGW-w64 installed:
+
+```sh
+cargo build --locked -p palisade-cli -p palisade-server
+python3 .github/scripts/folder-capture-roundtrip.py --pal target/debug/pal --server target/debug/palisade-server
+```
+
 ## Configuration
 
 A TOML file; [`config/server.example.toml`](config/server.example.toml) documents every key.

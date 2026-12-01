@@ -42,6 +42,8 @@ enum Command {
     /// Validate the configuration, the TLS files and the certificate names,
     /// then print the effective configuration (secrets redacted).
     CheckConfig,
+    /// Build an offline application report from a folder in a signed pal scan.
+    CaptureFolder(crate::apps::folder::FolderArgs),
     /// Print the version.
     Version,
     /// Compile or validate an offline catalogue source with the server's importer.
@@ -183,6 +185,13 @@ enum MigrateAction {
 pub fn run() -> ExitCode {
     let cli = Cli::parse();
     match cli.command {
+        Command::CaptureFolder(args) => match args.run(std::io::stdout().lock()) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("capture-folder: {e}");
+                ExitCode::FAILURE
+            }
+        },
         Command::Version => {
             println!("palisade-server {}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
