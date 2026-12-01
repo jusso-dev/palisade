@@ -4137,3 +4137,218 @@ async fn group_baseline_assignments_survive_upgrade_and_enforce_scope() {
     );
     reopened.close().await;
 }
+
+#[tokio::test]
+async fn assigned_reference_drift_uses_the_pin_and_live_group_membership() {
+    use axum::{
+        body::{Body, to_bytes},
+        http::{Method, Request, StatusCode},
+    };
+    use palisade_proto::{
+        comms::{
+            KeyProtection,
+            inventory::{BatchKind, InventoryBatch},
+        },
+        events::{BoundedVec, HostId, Sha256Hex, TenantId, Uuid7},
+        pki::FixedClock,
+    };
+    use palisade_server::{
+        baseline::digest,
+        enrol::{
+            DeviceInventoryStore, DeviceRecord, EnrolStore,
+            dev::{DEV_GROUP, DEV_TENANT, DevServer},
+        },
+        token::{CreateTokenRequest, TokenStore},
+    };
+    use serde_json::{Value, json};
+    use std::sync::Arc;
+    use tower::ServiceExt as _;
+
+    let Some(f) = Fixture::new("assigned_drift").await else {
+        return;
+    };
+    f.migrate().await;
+    let tenant = TenantId(DEV_TENANT.parse().unwrap());
+    let group: Uuid7 = DEV_GROUP.parse().unwrap();
+    let uid = |n| Uuid7::from_bytes(*id(n).as_bytes()).unwrap();
+    let foreign = TenantId(uid(11));
+    let sibling = uid(12);
+    seed(
+        &f,
+        id(1),
+        DEV_TENANT.parse().unwrap(),
+        DEV_GROUP.parse().unwrap(),
+        "drift",
+    )
+    .await;
+    let mut capture = baseline(0x101, 1);
+    capture.partial = false;
+    let now = capture.created_at;
+    let db = Database::connect_runtime(&f.settings).unwrap();
+    let mut dev = DevServer::create_with_clock(
+        &f.dir,
+        &["localhost".parse().unwrap()],
+        Default::default(),
+        Arc::new(FixedClock(now)),
+    )
+    .unwrap();
+    let router = dev.persistent_baseline_routes(db.clone());
+    dev.baselines.save(tenant, &capture).await.unwrap();
+    let device = HostId(uid(30));
+    let member = DeviceRecord {
+        device,
+        tenant,
+        group,
+        key_sha256: Sha256Hex::from_bytes([42; 32]),
+        serial: vec![1],
+        key_protection: KeyProtection::Software,
+        hostname: "member".into(),
+        vdi_clone: false,
+        template_id: None,
+        enrolled_at: now,
+        last_seen: None,
+        revoked: false,
+    };
+    dev.store.add_device(member.clone());
+    for d in [
+        DeviceRecord {
+            device: HostId(uid(31)),
+            group: sibling,
+            ..member.clone()
+        },
+        DeviceRecord {
+            device: HostId(uid(32)),
+            tenant: foreign,
+            ..member.clone()
+        },
+        DeviceRecord {
+            device: HostId(uid(33)),
+            revoked: true,
+            ..member.clone()
+        },
+    ] {
+        dev.store.add_device(d);
+    }
+    let token = |tenant, scope: String| {
+        dev.unlock_tokens
+            .issue(
+                CreateTokenRequest {
+                    tenant,
+                    env: "test".into(),
+                    scopes: vec![scope],
+                    description: "drift".into(),
+                    created_by: "operator".into(),
+                    expires_at: None,
+                },
+                now,
+            )
+            .unwrap()
+    };
+    let reader = token(tenant, format!("baseline:group_read:{group}"));
+    let writer = token(tenant, format!("baseline:group_write:{group}"));
+    let other_reader = token(foreign, "baseline:tenant_read".into());
+    let call = |method, path: String, token: Option<&str>, body: Value| {
+        let mut req = Request::builder().method(method).uri(path);
+        if let Some(t) = token {
+            req = req.header("authorization", format!("Bearer {t}"));
+        }
+        let req = req
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        let router = router.clone();
+        async move {
+            let res = router.oneshot(req).await.unwrap();
+            let status = res.status();
+            let bytes = to_bytes(res.into_body(), 16384).await.unwrap();
+            (
+                status,
+                serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null),
+            )
+        }
+    };
+    let path = format!("/api/v1/groups/{group}/baseline");
+    let read = Some(reader.token.expose().as_str());
+    let write = Some(writer.token.expose().as_str());
+    let get = |g, d, t| {
+        call(
+            Method::GET,
+            format!("/api/v1/groups/{g}/baseline/drift/{d}"),
+            t,
+            Value::Null,
+        )
+    };
+    let assign = |baseline_id, mode| {
+        call(
+            Method::PUT,
+            path.clone(),
+            write,
+            json!({"baseline_id":baseline_id,"target_arch":"x64","mode":mode}),
+        )
+    };
+    assert_eq!(get(group, device.0, read).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(
+        assign(capture.id, "reference_only").await.0,
+        StatusCode::NO_CONTENT
+    );
+    let (status, result) = get(group, device.0, read).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(result["drift"]["missing_unknown"], true);
+    assert_eq!(result["drift"]["missing"], 0);
+
+    let empty = InventoryBatch {
+        generation: 1,
+        seq: 1,
+        kind: BatchKind::Snapshot { final_batch: true },
+        entries: BoundedVec::new(vec![]).unwrap(),
+    };
+    assert!(
+        dev.inventory
+            .apply_batch(tenant, device, &empty, now)
+            .await
+            .unwrap()
+            .complete
+    );
+    let mut next = baseline(0x102, 2);
+    next.entries.truncate(1);
+    next.digest = digest(&next.entries);
+    dev.baselines.save(tenant, &next).await.unwrap();
+    let (status, result) = get(group, device.0, read).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(result["baseline"]["id"], json!(capture.id));
+    assert_eq!(result["drift"]["device"], json!(device));
+    assert_eq!(result["drift"]["missing"], 2);
+    assert_eq!(result["drift"]["missing_unknown"], false);
+    for d in [31, 32, 33, 34] {
+        assert_eq!(get(group, uid(d), read).await.0, StatusCode::NOT_FOUND);
+    }
+    assert_eq!(get(group, device.0, None).await.0, StatusCode::UNAUTHORIZED);
+    assert_eq!(get(group, device.0, write).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(get(sibling, device.0, read).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(
+        get(group, device.0, Some(other_reader.token.expose()))
+            .await
+            .0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        assign(next.id, "reference_only").await.0,
+        StatusCode::NO_CONTENT
+    );
+    let (status, result) = get(group, device.0, read).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(result["baseline"]["id"], json!(next.id));
+    assert_eq!(result["drift"]["missing"], 1);
+    dev.store.add_device(DeviceRecord {
+        group: sibling,
+        ..member.clone()
+    });
+    assert_eq!(get(group, device.0, read).await.0, StatusCode::NOT_FOUND);
+    dev.store.add_device(member);
+    assert_eq!(
+        assign(capture.id, "trust_source").await.0,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(get(group, device.0, read).await.0, StatusCode::NOT_FOUND);
+    db.close().await;
+}

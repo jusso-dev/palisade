@@ -160,13 +160,24 @@ impl MemoryEvents {
     /// sequence order (#447).
     #[must_use]
     pub fn mode_history(&self, tenant: TenantId, device: HostId) -> Vec<Event> {
+        self.device_events(tenant, device, |e| {
+            e.event_type == palisade_proto::events::EventType::PolicyModeChanged
+        })
+    }
+
+    pub(crate) fn device_events(
+        &self,
+        tenant: TenantId,
+        device: HostId,
+        keep: impl Fn(&Event) -> bool,
+    ) -> Vec<Event> {
         let inner = self.lock();
         let Some(rows) = inner.events.get(&tenant) else {
             return Vec::new();
         };
         rows.range((device, 0)..=(device, u64::MAX))
             .map(|(_, entry)| &entry.event)
-            .filter(|e| e.event_type == palisade_proto::events::EventType::PolicyModeChanged)
+            .filter(|e| keep(e))
             .cloned()
             .collect()
     }

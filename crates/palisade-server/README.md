@@ -922,6 +922,14 @@ version under the same name leaves the assignment pinned. Grant `baseline:group_
 or `baseline:group_write:UUID` for one group and `baseline:tenant_read` or
 `baseline:tenant_write` for all groups within the token's tenant.
 
+With the same read scope, `GET /api/v1/groups/{group}/baseline/drift/{device}` compares
+one active group member with the group's current `reference_only` capture. The response
+includes the group ID, the pinned baseline summary and the device's drift findings.
+The development server uses its live enrolment, inventory, file observations and events.
+A complete upload supports missing-file findings. A partial inventory sets
+`drift.missing_unknown` to true. A missing reference or a device outside the active
+membership of that tenant and group returns 404.
+
 ## Allowed dependencies
 
 `palisade-core`, `palisade-fileid`, `palisade-policy`, `palisade-proto`. The rules are enforced by

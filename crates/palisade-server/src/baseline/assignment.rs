@@ -10,13 +10,17 @@ use axum::{
     http::{HeaderMap, StatusCode, header},
     routing::get,
 };
-use palisade_proto::{events::Uuid7, pki::Clock};
+use palisade_proto::{
+    events::{HostId, Uuid7},
+    pki::Clock,
+};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sqlx::types::Uuid;
 
 use super::{
-    routes::{check_capture_arch, compile_for_review, parse_target_arch},
+    drift::{self, Options, Reference},
+    routes::{DevBaselines, check_capture_arch, compile_for_review, parse_target_arch},
     signed::BaselineUsageMode,
     store::{BaselineStore, PgBaselines},
 };
@@ -45,6 +49,75 @@ pub fn admin_routes(
             get(read).put(assign).delete(remove),
         )
         .with_state(Api { db, tokens, clock })
+}
+
+/// Compares a live device inventory with the group's assigned reference on the admin listener.
+pub(crate) fn assigned_drift_routes(
+    db: Database,
+    tokens: Arc<dyn TokenStore>,
+    live: DevBaselines,
+) -> Router {
+    let api = Api {
+        db,
+        tokens,
+        clock: live.clock.clone(),
+    };
+    Router::new()
+        .route(
+            "/api/v1/groups/{group}/baseline/drift/{device}",
+            get(assigned_drift),
+        )
+        .with_state((api, live))
+}
+
+async fn assigned_drift(
+    State((api, live)): State<(Api, DevBaselines)>,
+    Path((group, device)): Path<(Uuid7, Uuid7)>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, Problem> {
+    let caller = api.caller(&headers, group, "read")?;
+    let missing = || Problem::for_status(StatusCode::NOT_FOUND);
+    if caller.tenant != live.tenant {
+        return Err(missing());
+    }
+    let tenant = uuid(caller.tenant.0);
+    let mut tx = api
+        .db
+        .tenant_tx(&TenantScope::one(tenant))
+        .await
+        .map_err(db_error)?;
+    let id: Option<Uuid> = sqlx::query_scalar(
+        "SELECT baseline_id FROM palisade.group_baseline
+         WHERE tenant_id=$1 AND group_id=$2 AND mode='reference_only'",
+    )
+    .bind(tenant)
+    .bind(uuid(group))
+    .fetch_optional(tx.conn())
+    .await
+    .map_err(db_error)?;
+    tx.commit().await.map_err(db_error)?;
+    let id = id.ok_or_else(missing)?;
+    let id = Uuid7::from_bytes(*id.as_bytes())
+        .ok_or_else(|| db_error(DbError("invalid assigned baseline UUID".into())))?;
+    let inventory = live
+        .group_inventory(group, HostId(device))
+        .await
+        .ok_or_else(missing)?;
+    let baseline = PgBaselines::new(api.db)
+        .get(caller.tenant, id)
+        .await
+        .map_err(db_error)?
+        .ok_or_else(missing)?;
+    tokio::task::spawn_blocking(move || {
+        let reference = Reference {
+            entries: &baseline.entries,
+            filter: &baseline.filter,
+        };
+        let drift = drift::compare(reference, &inventory, &Options::default());
+        Json(json!({"group_id": group, "baseline": baseline.summary(), "drift": drift}))
+    })
+    .await
+    .map_err(|_| Problem::for_status(StatusCode::INTERNAL_SERVER_ERROR))
 }
 
 impl Api {

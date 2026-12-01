@@ -62,7 +62,7 @@ use crate::apps::{Evidence, grouping};
 use crate::enrol::MemoryEvents;
 use crate::enrol::inventory::DeviceInventoryStore;
 use crate::enrol::repo::{FileRepository, MemoryRepository};
-use crate::enrol::store::{EnrolStore, MemoryStore};
+use crate::enrol::store::{DeviceRecord, EnrolStore, MemoryStore};
 use crate::problem::Problem;
 use crate::recommend::guard::{self, Destination, Settings};
 
@@ -129,36 +129,54 @@ impl DevBaselines {
         ev
     }
 
+    fn active_device(&self, device: HostId) -> Option<DeviceRecord> {
+        self.devices
+            .device(device)
+            .filter(|d| d.tenant == self.tenant && !d.revoked)
+    }
+
     async fn inventory(&self, device: HostId, evidence: &Evidence) -> Option<Inventory> {
-        let d = self.devices.device(device)?;
-        // A revoked device is never a source or a target: fail closed.
-        if d.tenant != self.tenant || d.revoked {
-            return None;
-        }
+        Some(
+            self.inventory_for(self.active_device(device)?, evidence)
+                .await,
+        )
+    }
+
+    async fn inventory_for(&self, d: DeviceRecord, evidence: &Evidence) -> Inventory {
+        let device = d.device;
         let repo = Arc::clone(&self.repo);
         let tenant = self.tenant;
         let identity = move |s: &Sha256Hex| repo.identity(tenant, s).map(|i| i.content);
         if let Some(store) = self.device_inventories.as_ref()
             && let Ok(Some(snap)) = store.device_inventory(self.tenant, device).await
         {
-            return Some(full_device_inventory(
+            return full_device_inventory(
                 device,
                 Some(d.hostname),
                 Some(d.group),
                 &snap,
                 evidence,
                 &identity,
-            ));
+            );
         }
         let observed = self.repo.device_files(self.tenant, device);
-        Some(device_inventory(
+        device_inventory(
             device,
             Some(d.hostname),
             Some(d.group),
             &observed,
             evidence,
             &identity,
-        ))
+        )
+    }
+
+    pub(super) async fn group_inventory(&self, group: Uuid7, device: HostId) -> Option<Inventory> {
+        let member = self.active_device(device).filter(|d| d.group == group)?;
+        let mut evidence = Evidence::default();
+        for event in self.events.device_events(self.tenant, device, |_| true) {
+            evidence.add_event(&event);
+        }
+        Some(self.inventory_for(member, &evidence).await)
     }
 
     async fn inventories(&self) -> Vec<Inventory> {

@@ -550,11 +550,29 @@ impl DevServer {
     /// baselines and reports in the configured store ([`crate::baseline::routes`]). Like
     /// [`Self::dev_routes`], they have no authentication.
     pub fn baseline_routes(&self) -> axum::Router {
-        let Some(tenant) = dev_tenant() else {
-            return axum::Router::new();
-        };
-        crate::baseline::routes::DevBaselines {
-            tenant,
+        self.baseline_state()
+            .map_or_else(axum::Router::new, |s| s.routes())
+    }
+
+    /// Uses the same durable captures for development and authenticated group drift.
+    pub fn persistent_baseline_routes(&mut self, db: crate::db::Database) -> axum::Router {
+        use crate::baseline::{assignment, store::PgBaselines};
+        self.baselines = Arc::new(PgBaselines::new(db.clone()));
+        let routes =
+            assignment::admin_routes(db.clone(), self.unlock_tokens.clone(), self.clock.clone());
+        match self.baseline_state() {
+            Some(live) => routes.merge(assignment::assigned_drift_routes(
+                db,
+                self.unlock_tokens.clone(),
+                live,
+            )),
+            None => routes,
+        }
+    }
+
+    fn baseline_state(&self) -> Option<crate::baseline::routes::DevBaselines> {
+        Some(crate::baseline::routes::DevBaselines {
+            tenant: dev_tenant()?,
             store: self.baselines.clone(),
             devices: Arc::clone(&self.store),
             events: Arc::clone(&self.events),
@@ -563,8 +581,7 @@ impl DevServer {
                 as Arc<dyn crate::enrol::inventory::DeviceInventoryStore>),
             clock: Arc::clone(&self.clock),
             limits: palisade_proto::discovery::Limits::DEFAULT,
-        }
-        .routes()
+        })
     }
 
     /// Authenticated tenant catalogue routes, sharing the matching state with the inbox.

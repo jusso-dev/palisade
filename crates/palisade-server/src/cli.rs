@@ -121,7 +121,7 @@ struct DevDatabases {
     /// Persist authenticated device health in this migrated development database.
     #[arg(long, value_name = "PATH")]
     health_db_config: Option<PathBuf>,
-    /// Persist captures and enable authenticated group baseline assignments in this migrated development database.
+    /// Persist captures and enable authenticated group baseline assignments and drift using this migrated development database.
     #[arg(long, value_name = "PATH")]
     baseline_db_config: Option<PathBuf>,
 }
@@ -555,15 +555,7 @@ fn dev_server(args: &DevServerArgs) -> ExitCode {
         }
         let assignment_routes = match databases.baseline_db_config.as_deref() {
             Some(path) => match dev_database(path).await {
-                Ok(db) => {
-                    dev.baselines =
-                        std::sync::Arc::new(crate::baseline::store::PgBaselines::new(db.clone()));
-                    crate::baseline::assignment::admin_routes(
-                        db,
-                        dev.unlock_tokens.clone(),
-                        dev.clock.clone(),
-                    )
-                }
+                Ok(db) => dev.persistent_baseline_routes(db),
                 Err(e) => {
                     eprintln!("error: {e}");
                     return ExitCode::FAILURE;
