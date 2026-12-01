@@ -17,7 +17,7 @@ name = "palisade-server"
 path = "src/main.rs"
 
 [dependencies]
-axum = { workspace = true, features = ["json", "matched-path", "tracing"] }
+axum = { workspace = true, features = ["json", "matched-path", "query", "tracing"] }
 # PEM files for the development PKI (#223).
 base64 = { workspace = true }
 clap = { workspace = true }

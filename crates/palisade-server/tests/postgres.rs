@@ -3114,6 +3114,124 @@ async fn prevalence_device(db: &Database, tenant: Uuid, device: Uuid, group: Uui
     tx.commit().await.unwrap();
 }
 
+/// Exercises the production ranking query through its HTTP boundary against the
+/// same database used by the inventory fixture, including overlapping device IDs.
+async fn check_inventory_top_http(
+    db: &Database,
+    tenant: palisade_proto::events::TenantId,
+    other_tenant: palisade_proto::events::TenantId,
+    group: palisade_proto::events::Uuid7,
+    other_group: palisade_proto::events::Uuid7,
+) {
+    use axum::body::{Body, to_bytes};
+    use axum::http::{Request, StatusCode};
+    use palisade_proto::events::{Sha256Hex, Timestamp};
+    use palisade_proto::pki::FixedClock;
+    use palisade_server::analytics::inventory::{TENANT_READ, admin_routes, group_read_scope};
+    use palisade_server::token::{CreateTokenRequest, MemoryTokenStore, TokenStore};
+    use serde_json::{Value, json};
+    use std::sync::Arc;
+    use tower::ServiceExt as _;
+
+    let tokens = Arc::new(MemoryTokenStore::default());
+    let now = Timestamp::from_unix_micros(1_000_000).unwrap();
+    let issue = |tenant, scope: String| {
+        tokens
+            .issue(
+                CreateTokenRequest {
+                    tenant,
+                    env: "test".into(),
+                    scopes: vec![scope],
+                    description: "ranking test".into(),
+                    created_by: "fixture".into(),
+                    expires_at: None,
+                },
+                now,
+            )
+            .unwrap()
+    };
+    let group_token = issue(tenant, group_read_scope(group));
+    let wide = issue(tenant, TENANT_READ.into());
+    let other = issue(other_tenant, TENANT_READ.into());
+    let unrelated = issue(tenant, "inbox:read".into());
+    let router = admin_routes(db.clone(), tokens.clone(), Arc::new(FixedClock(now)));
+    let read = |query: String, token: Option<&str>| {
+        let mut req = Request::builder().uri(format!("/api/v1/analytics/inventory/top{query}"));
+        if let Some(token) = token {
+            req = req.header("authorization", format!("Bearer {token}"));
+        }
+        let req = req.body(Body::empty()).unwrap();
+        let app = router.clone();
+        async move {
+            let response = app.oneshot(req).await.unwrap();
+            let status = response.status();
+            let bytes = to_bytes(response.into_body(), 4096).await.unwrap();
+            (status, serde_json::from_slice::<Value>(&bytes).ok())
+        }
+    };
+    let row = |digest, count| {
+        json!({
+            "sha256": Sha256Hex::from_bytes([digest; 32]),
+            "devices_present": count,
+        })
+    };
+    let wide_bearer = Some(wide.token.expose().as_str());
+    let group_bearer = Some(group_token.token.expose().as_str());
+    let other_bearer = Some(other.token.expose().as_str());
+    assert_eq!(
+        read(String::new(), wide_bearer).await,
+        (StatusCode::OK, Some(json!([row(1, 2), row(2, 1)])))
+    );
+    assert_eq!(
+        read(format!("?group={group}&limit=1"), group_bearer).await,
+        (StatusCode::OK, Some(json!([row(1, 1)])))
+    );
+    assert_eq!(
+        read(format!("?group={other_group}"), wide_bearer).await,
+        (StatusCode::OK, Some(json!([row(1, 1)])))
+    );
+    assert_eq!(
+        read(String::new(), other_bearer).await,
+        (StatusCode::OK, Some(json!([row(3, 1)])))
+    );
+    assert_eq!(
+        read(format!("?group={group}"), other_bearer).await,
+        (StatusCode::OK, Some(json!([])))
+    );
+    for query in [String::new(), format!("?group={other_group}")] {
+        assert_eq!(read(query, group_bearer).await.0, StatusCode::FORBIDDEN);
+    }
+    for query in [
+        "?limit=0".into(),
+        "?limit=101".into(),
+        "?group=invalid".into(),
+        format!("?group={group}&group={other_group}"),
+        format!("?tenant={}", other_tenant.0),
+    ] {
+        assert_eq!(read(query, wide_bearer).await.0, StatusCode::BAD_REQUEST);
+    }
+    assert_eq!(read(String::new(), None).await.0, StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        read("?group=invalid".into(), None).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        read(String::new(), Some("invalid")).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        read(format!("?group={group}"), Some(unrelated.token.expose()))
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
+    assert!(tokens.revoke(tenant, &group_token.summary.id, now));
+    assert_eq!(
+        read(format!("?group={group}"), group_bearer).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+}
+
 #[tokio::test]
 async fn inventory_top_tracks_committed_snapshots_retries_group_changes_and_restart() {
     use palisade_proto::comms::inventory::{BatchKind, DeltaOp, InventoryBatch, InventoryDelta};
@@ -3230,6 +3348,7 @@ async fn inventory_top_tracks_committed_snapshots_retries_group_changes_and_rest
             .unwrap()
             .is_empty()
     );
+    check_inventory_top_http(&db, ta, tb, uid(g), uid(h)).await;
     assert!(top_inventory_files(&db, ta, None, 0).await.is_err());
     assert!(top_inventory_files(&db, ta, None, 101).await.is_err());
     // A replacement and removal in one batch remove both paths for hash 1.

@@ -3,11 +3,20 @@
 //! inventories seeded from a linked template. They measure inventory copies.
 //! Execution events and staged snapshots do not increment them.
 
+use std::sync::Arc;
+
+use axum::extract::{Query, State, rejection::QueryRejection};
+use axum::http::{HeaderMap, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use axum::{Json, Router, routing::get};
 use palisade_proto::events::{Sha256Hex, TenantId, Uuid7};
-use serde::Serialize;
+use palisade_proto::pki::Clock;
+use serde::{Deserialize, Serialize};
 use sqlx::types::Uuid;
 
 use crate::db::{Database, DbError, TenantScope};
+use crate::problem::Problem;
+use crate::token::TokenStore;
 
 /// Largest supported top-N request.
 pub const MAX_TOP: u16 = 100;
@@ -78,4 +87,82 @@ pub async fn top_inventory_files(
             })
         })
         .collect()
+}
+
+/// A read grant for active inventory across the authenticated token's tenant.
+pub const TENANT_READ: &str = "inventory:tenant_read";
+
+/// A read grant for active inventory in one group of the authenticated token's tenant.
+pub fn group_read_scope(group: Uuid7) -> String {
+    format!("inventory:group_read:{group}")
+}
+
+#[derive(Clone)]
+struct InventoryApi {
+    database: Database,
+    tokens: Arc<dyn TokenStore>,
+    clock: Arc<dyn Clock + Send + Sync>,
+}
+
+/// Serves the durable inventory ranking on the admin listener. The verified token
+/// supplies the tenant; a group-only grant must name the exact requested group.
+pub fn admin_routes(
+    database: Database,
+    tokens: Arc<dyn TokenStore>,
+    clock: Arc<dyn Clock + Send + Sync>,
+) -> Router {
+    Router::new()
+        .route("/api/v1/analytics/inventory/top", get(read_top))
+        .with_state(InventoryApi {
+            database,
+            tokens,
+            clock,
+        })
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TopQuery {
+    group: Option<Uuid7>,
+    limit: Option<u16>,
+}
+
+async fn read_top(
+    State(api): State<InventoryApi>,
+    headers: HeaderMap,
+    query: Result<Query<TopQuery>, QueryRejection>,
+) -> Response {
+    let Some(bearer) = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+    else {
+        return Problem::for_status(StatusCode::UNAUTHORIZED).into_response();
+    };
+    let Ok(caller) = api
+        .tokens
+        .verify_authorization_header(bearer, None, api.clock.now())
+    else {
+        return Problem::for_status(StatusCode::UNAUTHORIZED).into_response();
+    };
+    let Ok(Query(query)) = query else {
+        return Problem::for_status(StatusCode::BAD_REQUEST).into_response();
+    };
+    if !caller.has_scope(TENANT_READ)
+        && !query
+            .group
+            .is_some_and(|group| caller.has_scope(&group_read_scope(group)))
+    {
+        return Problem::for_status(StatusCode::FORBIDDEN).into_response();
+    }
+    let limit = query.limit.unwrap_or(20);
+    if !(1..=MAX_TOP).contains(&limit) {
+        return Problem::for_status(StatusCode::BAD_REQUEST).into_response();
+    }
+    match top_inventory_files(&api.database, caller.tenant, query.group, limit).await {
+        Ok(files) => Json(files).into_response(),
+        Err(err) => {
+            tracing::error!(error = %err, "inventory ranking read failed");
+            Problem::for_status(StatusCode::INTERNAL_SERVER_ERROR).into_response()
+        }
+    }
 }

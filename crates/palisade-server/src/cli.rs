@@ -85,6 +85,9 @@ enum Command {
         /// and publish for the development group at startup (#451).
         #[arg(long, value_name = "PATH")]
         policy: Option<PathBuf>,
+        /// Read inventory rankings from this already migrated development database.
+        #[arg(long, value_name = "PATH")]
+        inventory_db_config: Option<PathBuf>,
         #[command(flatten)]
         catalogue: DevCatalogue,
     },
@@ -245,8 +248,16 @@ pub fn run() -> ExitCode {
             admin_port,
             agent_port,
             policy,
+            inventory_db_config,
             catalogue,
-        } => dev_server(&dir, admin_port, agent_port, policy.as_deref(), &catalogue),
+        } => dev_server(
+            &dir,
+            admin_port,
+            agent_port,
+            policy.as_deref(),
+            inventory_db_config.as_deref(),
+            &catalogue,
+        ),
         Command::DevUnlock { dir, device, op } => dev_unlock(&dir, &device, &op),
     }
 }
@@ -403,6 +414,7 @@ fn dev_server(
     admin_port: u16,
     agent_port: u16,
     policy: Option<&Path>,
+    inventory_db_config: Option<&Path>,
     catalogue: &DevCatalogue,
 ) -> ExitCode {
     use crate::enrol::{EnrolSettings, dev::DevServer};
@@ -507,8 +519,22 @@ fn dev_server(
         }
     }
     runtime.block_on(async move {
+        let inventory_routes = match inventory_db_config {
+            Some(path) => match dev_database(path).await {
+                Ok(db) => crate::analytics::inventory::admin_routes(
+                    db,
+                    dev.unlock_tokens.clone(),
+                    dev.clock.clone(),
+                ),
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return ExitCode::FAILURE;
+                }
+            },
+            None => axum::Router::new(),
+        };
         if let Some(path) = catalogue.db_config.as_deref() {
-            match dev_catalogue_db(path).await {
+            match dev_database(path).await {
                 Ok(database) => {
                     dev.catalogues =
                         std::sync::Arc::new(crate::catalogue::store::Store::postgres(database))
@@ -553,6 +579,7 @@ fn dev_server(
             .with_routes(ListenerKind::Admin, dev.recommendation_routes())
             .with_routes(ListenerKind::Admin, dev.baseline_routes())
             .with_routes(ListenerKind::Admin, dev.analytics_routes())
+            .with_routes(ListenerKind::Admin, inventory_routes)
             .with_routes(ListenerKind::Admin, dev.update_routes())
             .with_routes(ListenerKind::Admin, dev.unlock_routes())
             .with_routes(ListenerKind::Agent, dev.service.agent_routes())
@@ -566,12 +593,12 @@ fn dev_server(
     })
 }
 
-async fn dev_catalogue_db(path: &Path) -> Result<db::Database, DbError> {
+async fn dev_database(path: &Path) -> Result<db::Database, DbError> {
     let loaded = load(Some(path)).map_err(|errors| DbError(errors.join(", ")))?;
     let mut settings = loaded
         .config
         .database
-        .ok_or_else(|| DbError("no [database] in the catalogue database configuration".into()))?;
+        .ok_or_else(|| DbError("no [database] in the development database configuration".into()))?;
     // This option only opens an already provisioned development database.
     settings.auto_migrate = false;
     let errors = db::preflight(&settings);
@@ -591,7 +618,7 @@ async fn dev_catalogue_db(path: &Path) -> Result<db::Database, DbError> {
     tx.commit().await?;
     if !exists {
         return Err(DbError(format!(
-            "provision development tenant {id} before opening its catalogue"
+            "provision development tenant {id} before opening its database"
         )));
     }
     Ok(database)

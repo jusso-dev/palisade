@@ -582,6 +582,16 @@ Multiple paths for one hash on a device count once. Completed snapshots,
 including linked template copies, contribute inventory presence. Execution counts are available
 through the separate metering report.
 
+For the same ranking over HTTPS, start `dev-server` with `--inventory-db-config PATH`.
+Use a migrated development database containing the development tenant and completed
+inventories. The development admin listener serves `GET /api/v1/analytics/inventory/top`.
+The bearer token in the development directory's `inventory-admin.token` grants
+`inventory:tenant_read` for that tenant. Pass `?limit=1` for the first file or
+`?group=UUID&limit=20` for a group. A token carrying only `inventory:group_read:UUID`
+requires that exact group. The JSON array contains `sha256` and `devices_present`.
+Development agent check-ins continue to write inventory in memory. Production `serve`
+requires an operator token provider before it can mount this endpoint.
+
 `palisade_server::analytics` ([#76](https://github.com/jusso-dev/palisade/issues/76)) computes,
 from the evidence, the applications, the policy and agents' rule hit reports, with the time given
 by the caller:
