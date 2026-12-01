@@ -1079,6 +1079,285 @@ async fn propagation_alert_is_emitted_by_the_crossing_authenticated_upload() {
 }
 
 #[tokio::test]
+async fn inventory_propagation_uses_only_committed_current_device_observations() {
+    use palisade_proto::comms::{inventory, repo};
+    use palisade_proto::events::{HostId, Sha256Hex};
+    use palisade_server::enrol::EnrolStore as _;
+    use serde_json::{Value, json};
+
+    let env = start().await;
+    let (a, first) = enrolled(&env, 1).await;
+    let (b, second) = enrolled(&env, 2).await;
+    let (clone, child) = enrolled(&env, 3).await;
+    let (foreign, outside) = enrolled(&env, 4).await;
+    let original = env.dev.store.device(first).unwrap();
+    let (tenant, group) = (original.tenant, original.group);
+    let mut record = env.dev.store.device(child).unwrap();
+    record.vdi_clone = true;
+    record.template_id = Some(first);
+    env.dev.store.add_device(record);
+    let mut record = env.dev.store.device(outside).unwrap();
+    record.group = "019a0000-0000-7000-8000-0000000000ee".parse().unwrap();
+    env.dev.store.add_device(record);
+    // 51 active group members, so the default 2% threshold rounds up to two.
+    for n in 0_u8..48 {
+        let mut record = original.clone();
+        record.device = HostId(format!("019a0000-0000-7000-8001-{n:012x}").parse().unwrap());
+        record.key_sha256 = Sha256Hex::from_bytes([n; 32]);
+        env.dev.store.add_device(record);
+    }
+    let hash = repo::content_sha256(b"inventory spread");
+    let approved = repo::content_sha256(b"explicit allow");
+    env.dev
+        .publish(&audit_bundle(&approved.to_string()), 3)
+        .unwrap();
+    let upload = |mtls, path, value: Value| {
+        let port = env.agent;
+        let req = post(path, &serde_json::to_vec(&value).unwrap());
+        async move { send(mtls, port, &req).await.unwrap() }
+    };
+    let identity = |sha256| {
+        json!({"sha256":sha256,"trigger":"inventory","content":{
+        "schema":"fileid.v1","library_version":"0.1.0","content_sha256":sha256,
+        "kind":{"status":"computed","value":{"content_kind":"pe","pe_sub_kind":"exe"}}}})
+    };
+    let r = upload(
+        a.clone(),
+        repo::PATH_REPO_IDENTITIES,
+        json!({"identities":[identity(hash),identity(approved)]}),
+    )
+    .await;
+    assert_eq!(r.json()["stored"], 2);
+    let clock = now().unix_micros();
+    let at =
+        |seconds_ago: i64| Timestamp::from_unix_micros(clock - seconds_ago * 1_000_000).unwrap();
+    let present =
+        |path, sha, when| json!({"op":"present","path":path,"sha256":sha,"observed_at":when});
+    let remove = |path| json!({"op":"removed","path":path,"observed_at":at(0)});
+    let batch = |generation, seq, kind: Value, entries: Vec<Value>| json!({"generation":generation,"seq":seq,"kind":kind,"entries":entries});
+    let snapshot = |last| json!({"type":"snapshot","final_batch":last});
+    let delta = || json!({"type":"delta"});
+    let put = |mtls, body| {
+        let sent = upload(mtls, inventory::PATH_INVENTORY, body);
+        async move {
+            let r = sent.await;
+            assert_eq!(r.status, 200, "{}", r.body);
+            serde_json::from_str::<inventory::InventoryReply>(&r.body).unwrap()
+        }
+    };
+    let apply_delta = |mtls, generation, seq: u64, entries| {
+        let reply = put(mtls, batch(generation, seq, delta(), entries));
+        async move {
+            assert_eq!(reply.await.acked_seq, seq);
+        }
+    };
+    let alerts = || env.dev.events.propagation_alerts(tenant, group);
+    let initial = batch(
+        1,
+        1,
+        snapshot(true),
+        vec![
+            present("x", hash, at(100)),
+            present("alias", hash, at(99)),
+            present("ok", approved, at(90)),
+        ],
+    );
+    assert!(put(a.clone(), initial.clone()).await.complete);
+    assert_eq!(put(a.clone(), initial).await.acked_seq, 1);
+    assert!(
+        put(
+            foreign.clone(),
+            batch(1, 1, snapshot(true), vec![present("x", hash, at(80))])
+        )
+        .await
+        .complete
+    );
+    // Same digest in another group's or tenant's active snapshot cannot cross this group's threshold.
+    let mut record = env.dev.store.device(outside).unwrap();
+    record.tenant = TenantId("019a0000-0000-7000-8000-0000000000ef".parse().unwrap());
+    record.group = group;
+    env.dev.store.add_device(record);
+    assert!(
+        put(
+            foreign,
+            batch(1, 1, snapshot(true), vec![present("x", hash, at(80))])
+        )
+        .await
+        .complete
+    );
+
+    let parent = env.dev.inventory.snapshot(tenant, first).unwrap();
+    let fingerprint = inventory::template_fingerprint(parent.files.iter().map(|f| {
+        (
+            f.path.as_str(),
+            f.sha256,
+            f.authenticode_sha256,
+            f.size,
+            f.fixed_volume,
+            f.user_writable,
+        )
+    }));
+    assert_eq!(
+        upload(
+            clone.clone(),
+            inventory::PATH_TEMPLATE_INVENTORY,
+            json!({"generation":1,"fingerprint":fingerprint})
+        )
+        .await
+        .status,
+        204
+    );
+    assert!(env.dev.inventory.snapshot(tenant, child).is_some());
+    assert!(alerts().is_empty());
+
+    let stage = batch(
+        1,
+        1,
+        snapshot(false),
+        vec![present("x", hash, at(50)), present("ok", approved, at(50))],
+    );
+    assert!(!put(b.clone(), stage.clone()).await.complete);
+    assert_eq!(put(b.clone(), stage).await.acked_seq, 1);
+    assert_eq!(
+        put(b.clone(), batch(1, 3, snapshot(true), vec![]))
+            .await
+            .acked_seq,
+        1
+    );
+    assert!(alerts().is_empty());
+    apply_delta(a.clone(), 1, 2, vec![remove("x")]).await;
+    apply_delta(a.clone(), 1, 3, vec![remove("alias")]).await;
+    let finish = batch(1, 2, snapshot(true), vec![]);
+    assert!(put(b.clone(), finish.clone()).await.complete);
+    assert_eq!(put(b.clone(), finish).await.acked_seq, 2);
+    assert!(
+        alerts().is_empty(),
+        "final tombstone removed the first device's copy"
+    );
+
+    let enter = batch(1, 4, delta(), vec![present("returned", hash, at(10))]);
+    assert_eq!(put(a.clone(), enter.clone()).await.acked_seq, 4);
+    assert_eq!(put(a.clone(), enter).await.acked_seq, 4);
+    let rows = serde_json::to_value(alerts()).unwrap();
+    assert_eq!(rows.as_array().unwrap().len(), 1);
+    assert_eq!(rows[0]["source"], "current_inventory");
+    assert_eq!(rows[0]["sha256"], hash.to_string());
+    assert_eq!(
+        rows[0]["timeline"],
+        json!([[at(50), second], [at(10), first]])
+    );
+    assert_eq!(rows[0]["blocked"], false);
+    // A replacement generation keeps the same device's continuous presence age.
+    assert!(
+        put(
+            b.clone(),
+            batch(2, 1, snapshot(true), vec![present("moved", hash, at(1))])
+        )
+        .await
+        .complete
+    );
+    assert_eq!(alerts().len(), 1);
+    assert!(
+        put(a.clone(), batch(2, 1, snapshot(true), vec![]))
+            .await
+            .complete
+    );
+    // Direct confirmation of a seeded file now provides this clone's own observation.
+    apply_delta(clone, 1, 2, vec![present("x", hash, at(0))]).await;
+    let rows = serde_json::to_value(alerts()).unwrap();
+    assert_eq!(rows.as_array().unwrap().len(), 2);
+    assert_eq!(
+        rows[1]["timeline"],
+        json!([[at(50), second], [at(0), child]])
+    );
+    assert!(
+        env.dev
+            .events
+            .events()
+            .iter()
+            .all(|e| e.event_type != palisade_proto::events::EventType::ExecDecision)
+    );
+    // The hash can arrive before its typed file-repository record. Classify the
+    // still-current crossing when that record is accepted; discard a resolved copy.
+    let late = repo::content_sha256(b"late identity");
+    let removed = repo::content_sha256(b"gone before classification");
+    for (mtls, stamp) in [(a.clone(), at(5)), (b.clone(), at(3))] {
+        apply_delta(
+            mtls,
+            2,
+            2,
+            vec![
+                present("late", late, stamp),
+                present("gone", removed, stamp),
+            ],
+        )
+        .await;
+    }
+    assert_eq!(alerts().len(), 2);
+    apply_delta(a.clone(), 2, 3, vec![remove("gone")]).await;
+    let identities = json!({"identities":[identity(late),identity(removed)]});
+    assert_eq!(
+        upload(a.clone(), repo::PATH_REPO_IDENTITIES, identities.clone())
+            .await
+            .json()["stored"],
+        2
+    );
+    assert_eq!(
+        upload(a.clone(), repo::PATH_REPO_IDENTITIES, identities)
+            .await
+            .json()["already_known"],
+        2
+    );
+    let rows = serde_json::to_value(alerts()).unwrap();
+    assert_eq!(rows.as_array().unwrap().len(), 3);
+    assert_eq!(rows[2]["sha256"], late.to_string());
+    assert_eq!(
+        rows[2]["timeline"],
+        json!([[at(5), first], [at(3), second]])
+    );
+    // A future timestamp cannot contribute presence. A later valid report for the
+    // same path can cross; a device that first reported a hash two days ago cannot.
+    let future = repo::content_sha256(b"corrected timestamp");
+    let old = repo::content_sha256(b"old presence");
+    assert_eq!(
+        upload(
+            a.clone(),
+            repo::PATH_REPO_IDENTITIES,
+            json!({"identities":[identity(future), identity(old)]})
+        )
+        .await
+        .json()["stored"],
+        2
+    );
+    apply_delta(
+        a.clone(),
+        2,
+        4,
+        vec![
+            present("future", future, at(-86_400)),
+            present("old", old, at(172_800)),
+        ],
+    )
+    .await;
+    apply_delta(
+        b,
+        2,
+        3,
+        vec![present("future", future, at(8)), present("old", old, at(8))],
+    )
+    .await;
+    assert_eq!(alerts().len(), 3);
+    apply_delta(a, 2, 5, vec![present("future", future, at(1))]).await;
+    let rows = serde_json::to_value(alerts()).unwrap();
+    assert_eq!(rows.as_array().unwrap().len(), 4);
+    assert_eq!(
+        rows[3]["timeline"],
+        json!([[at(8), second], [at(1), first]])
+    );
+    env.running.shutdown().await;
+}
+
+#[tokio::test]
 async fn readiness_replays_ingested_events_against_the_published_policy() {
     let env = start().await;
     let allowed = "aa".repeat(32);

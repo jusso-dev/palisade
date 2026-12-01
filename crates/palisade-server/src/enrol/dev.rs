@@ -311,7 +311,7 @@ impl DevServer {
             ),
         );
         service.set_events(events.clone());
-        let inventory = Arc::new(MemoryDeviceInventory::default());
+        let inventory = Arc::new(MemoryDeviceInventory::with_propagation(events.clone()));
         service.set_inventory(inventory.clone());
         service.set_unlock(Arc::clone(&unlock));
         let applications = Arc::new(crate::apps::MemoryApplications::default());

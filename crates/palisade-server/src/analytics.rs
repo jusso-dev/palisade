@@ -1090,6 +1090,7 @@ pub fn hygiene(
 
 pub mod alerts;
 pub mod inventory;
+pub(crate) mod inventory_alerts;
 pub mod routes;
 
 #[cfg(test)]

@@ -6,7 +6,7 @@ use crate::enrol::{EnrolStore, FileRepository, MemoryRepository, MemoryStore};
 use crate::inbox::scan::{FileDecision, decide_sightings};
 use crate::lookback::routes::published;
 use palisade_policy::{evaluate::Evaluator, model::Mode};
-use palisade_proto::events::{Event, EventMode, HostId, Sha256Hex, Timestamp, Uuid7};
+use palisade_proto::events::{Event, EventMode, HostId, Sha256Hex, TenantId, Timestamp, Uuid7};
 use palisade_proto::pki::Clock;
 use serde::Serialize;
 use std::collections::{BTreeMap, VecDeque};
@@ -16,10 +16,22 @@ const FILES_PER_TENANT: usize = 128;
 const DEVICES_PER_FILE: usize = 256;
 const ALERTS_PER_TENANT: usize = 128;
 
+/// Evidence whose distinct-device count crossed the threshold.
+#[derive(Clone, Copy, Debug, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PropagationSource {
+    /// Accepted execution or module decision events.
+    ExecutionEvent,
+    /// Directly reported files in currently committed inventories.
+    CurrentInventory,
+}
+
 /// An alert emitted by an accepted agent upload at the first threshold crossing.
 #[derive(Clone, Debug, Serialize)]
 #[serde(tag = "type", rename = "PropagatingFile")]
 pub struct PropagationAlert {
+    /// Scope of the evidence in this timeline.
+    pub source: PropagationSource,
     /// Enrolled group in which the file spread.
     pub group: Uuid7,
     /// File digest.
@@ -83,6 +95,7 @@ pub(crate) struct TenantAlerts {
     files: BTreeMap<Sha256Hex, FileSpread>,
     evicted: EvictedFiles,
     alerts: VecDeque<PropagationAlert>,
+    pub(super) inventory: super::inventory_alerts::CurrentPresence,
 }
 
 /// A read-only dependency on the current enrollment, policy and verified file identity.
@@ -117,6 +130,16 @@ impl TenantAlerts {
             .filter(|a| a.group == group)
             .cloned()
             .collect()
+    }
+
+    pub(super) fn record(&mut self, tenant: TenantId, alert: PropagationAlert) {
+        tracing::warn!(event = "PropagatingFile", tenant = %tenant.0, group = %alert.group,
+            sha256 = %alert.sha256, source = ?alert.source, devices = alert.timeline.len(),
+            blocked = alert.blocked, "file propagation crossed its threshold");
+        if self.alerts.len() == ALERTS_PER_TENANT {
+            self.alerts.pop_front();
+        }
+        self.alerts.push_back(alert);
     }
 
     /// Called under the journal's commit lock, after the fallible file append.
@@ -203,18 +226,14 @@ impl TenantAlerts {
             {
                 timeline.sort_unstable();
                 let alert = PropagationAlert {
+                    source: PropagationSource::ExecutionEvent,
                     group: device.group,
                     sha256: exec.sha256,
                     emitted_at: now,
                     blocked,
                     timeline,
                 };
-                tracing::warn!(event = "PropagatingFile", tenant = %tenant.0, group = %alert.group, sha256 = %alert.sha256,
-                    devices = count, blocked, "file propagation crossed its threshold");
-                if self.alerts.len() == ALERTS_PER_TENANT {
-                    self.alerts.pop_front();
-                }
-                self.alerts.push_back(alert);
+                self.record(tenant, alert);
             }
         }
         if file.len() <= DEVICES_PER_FILE {
