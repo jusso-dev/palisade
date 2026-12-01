@@ -246,7 +246,8 @@ pub struct Snapshot {
 ///
 /// The I/O error.
 pub fn write_snapshot(dir: &std::path::Path, snapshot: &Snapshot) -> std::io::Result<()> {
-    let json = serde_json::to_vec_pretty(snapshot).map_err(std::io::Error::other)?;
+    let safe = crate::admin::redact_snapshot(crate::admin::health_redactor()?, snapshot);
+    let json = serde_json::to_vec_pretty(&safe).map_err(std::io::Error::other)?;
     std::fs::create_dir_all(dir)?;
     let path = dir.join(SNAPSHOT_FILE);
     let tmp = dir.join(format!("{SNAPSHOT_FILE}.tmp"));
@@ -276,9 +277,15 @@ pub fn read_snapshot(dir: &std::path::Path) -> std::io::Result<Option<Snapshot>>
             format!("{} is over {MAX_SNAPSHOT} bytes", path.display()),
         ));
     }
-    serde_json::from_slice(&bytes)
-        .map(Some)
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+    let snapshot = serde_json::from_slice(&bytes).map_err(|_| {
+        std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid health snapshot")
+    })?;
+    // Older agents wrote raw supervisor messages. Apply the current rules
+    // on reads as well, before the admin CLI or collector sees this data.
+    Ok(Some(crate::admin::redact_snapshot(
+        crate::admin::health_redactor()?,
+        &snapshot,
+    )))
 }
 
 #[cfg(test)]

@@ -42,6 +42,11 @@ enum Command {
         #[arg(long)]
         config: Option<PathBuf>,
     },
+    /// Read diagnostics from the installed endpoint agent.
+    Agent {
+        #[command(subcommand)]
+        command: AgentCommand,
+    },
     /// Manage the installed agent's local policy.
     Policy {
         #[command(subcommand)]
@@ -53,6 +58,16 @@ enum Command {
     Update {
         #[command(subcommand)]
         command: update::Command,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum AgentCommand {
+    /// Show the latest redacted health snapshot and return its health exit code.
+    Health {
+        /// Print the exit code and snapshot as JSON.
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -70,14 +85,17 @@ enum PolicyCommand {
 
 fn agent_command(
     flag: &str,
-    path: PathBuf,
+    path: Option<PathBuf>,
     config: Option<PathBuf>,
     json: bool,
 ) -> std::io::Result<ExitCode> {
     let mut agent = std::env::current_exe()?;
     agent.set_file_name(format!("palisade-agent{}", std::env::consts::EXE_SUFFIX));
     let mut child = std::process::Command::new(agent);
-    child.arg(flag).arg(path);
+    child.arg(flag);
+    if let Some(path) = path {
+        child.arg(path);
+    }
     if json {
         child.arg("--json");
     }
@@ -98,15 +116,24 @@ fn main() -> ExitCode {
         Command::Fileid { command } => fileid::run(command),
         Command::Policy {
             command: PolicyCommand::Import { bundle, config },
-        } => agent_command("--policy-import", bundle, config, false).unwrap_or_else(|error| {
-            eprintln!("Cannot run the installed policy importer: {error}");
-            ExitCode::FAILURE
-        }),
-        Command::Explain { file, config, json } => agent_command("--explain", file, config, json)
-            .unwrap_or_else(|error| {
+        } => {
+            agent_command("--policy-import", Some(bundle), config, false).unwrap_or_else(|error| {
+                eprintln!("Cannot run the installed policy importer: {error}");
+                ExitCode::FAILURE
+            })
+        }
+        Command::Explain { file, config, json } => {
+            agent_command("--explain", Some(file), config, json).unwrap_or_else(|error| {
                 eprintln!("Cannot run the installed agent: {error}");
                 ExitCode::FAILURE
-            }),
+            })
+        }
+        Command::Agent {
+            command: AgentCommand::Health { json },
+        } => agent_command("--status", None, None, json).unwrap_or_else(|error| {
+            eprintln!("Cannot run the installed agent: {error}");
+            ExitCode::FAILURE
+        }),
         Command::Inbox(args) => args.run(),
         Command::Scan(args) => scan::run(args),
         Command::Update { command } => update::run(command),
