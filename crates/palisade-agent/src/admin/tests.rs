@@ -16,6 +16,7 @@ fn snapshot(status: CheckStatus, protection: ProtectionStatus, age_s: i64) -> Sn
         written_at: Timestamp::from_unix_micros(NOW - age_s * 1_000_000).unwrap(),
         agent_version: "0.1.0".into(),
         detail: HealthDetail {
+            native_policies: None,
             state: AgentStatus::Running,
             protection,
             degraded_reasons: BoundedVec::default(),
@@ -130,6 +131,34 @@ fn server_settings_never_show_the_code_or_proxy_credentials() {
         assert!(!text.contains(s), "{s} in {text}");
     }
     assert!(!config_text(&loaded, |_| None).contains("# server communication"));
+}
+
+#[test]
+fn support_health_redacts_native_policy_text_and_preserves_typed_evidence() {
+    use palisade_proto::comms::health::{NativePolicy, NativePolicyInventory, NativePolicySource};
+    let mut health = snapshot(CheckStatus::Ok, ProtectionStatus::Unknown, 0);
+    let id = "a244370e-44c9-4c06-b551-f6016e563076".parse().unwrap();
+    health.detail.native_policies = Some(NativePolicyInventory {
+        checked_at: health.written_at,
+        source: NativePolicySource::ActiveDirectory,
+        policies: BoundedVec::new(vec![NativePolicy {
+            id,
+            name: Some(Text::new("base password=sample-policy-credential").unwrap()),
+            last_activation: None,
+        }])
+        .unwrap(),
+        omitted: 2,
+        detail: Some(Text::new(r"failed at C:\Users\private-account\policy").unwrap()),
+    });
+    let redactor = Redactor::new(&[r"password=\S+"]).unwrap();
+    let redacted = redact_snapshot(&redactor, &health);
+    let serialized = serde_json::to_string(&redacted).unwrap();
+    assert!(!serialized.contains("sample-policy-credential"));
+    assert!(!serialized.contains("private-account"));
+    let observed = redacted.detail.native_policies.unwrap();
+    assert_eq!(observed.policies.as_slice()[0].id, id);
+    assert_eq!(observed.omitted, 2);
+    assert_eq!(observed.source, NativePolicySource::ActiveDirectory);
 }
 
 #[test]

@@ -253,3 +253,46 @@ fn source_and_ownership_are_bound_to_protected_xml() {
     assert!(j.next_group(i64::MAX).is_err());
     assert_eq!(rows(&j, "raw"), 1);
 }
+
+#[test]
+fn activation_evidence_survives_restart_and_stays_with_its_observed_owner() {
+    let files = Files::new();
+    let ci = "X-Windows-CodeIntegrity/Operational";
+    let id = "{a244370e-44c9-4c06-b551-f6016e563076}";
+    let activation = xml(10).replace(CHANNEL, ci).replace("8004", "3099");
+    let before = activation.split("<UserData>").next().unwrap();
+    let body = format!(
+        r#"{before}<EventData><Data Name="PolicyGUID">{id}</Data><Data Name="Options">0x10004</Data><Data Name="PolicyHash">{}</Data></EventData></Event>"#,
+        "5A".repeat(32)
+    );
+    let mut source = frame(&body, "activation", owner(1));
+    source.channel = ci;
+    let mut j = files.journal();
+    j.capture(&source).unwrap();
+    drop(j);
+    let j = files.journal();
+    let table = j.activations(owner(1)).unwrap();
+    let observed = &table[&super::super::reconcile::guid(id).unwrap()];
+    assert_eq!(observed.options, Some(0x10004));
+    assert_eq!(observed.sha256.unwrap().to_string(), "5a".repeat(32));
+    assert!(j.activations(owner(3)).unwrap().is_empty());
+    assert!(j.activations(EventOwner::UNENROLLED).unwrap().is_empty());
+}
+
+#[test]
+fn version_one_journal_keeps_the_committed_bookmark_and_pending_raw_on_upgrade() {
+    let files = Files::new();
+    let mut old = files.journal();
+    old.capture(&frame(&xml(1), "one", owner(1))).unwrap();
+    old.db
+        .execute_batch("DROP TABLE activations; PRAGMA user_version=1;")
+        .unwrap();
+    drop(old);
+    let journal = files.journal();
+    assert_eq!(journal.bookmark(CHANNEL).unwrap().as_deref(), Some("one"));
+    assert!(journal.activations(owner(1)).unwrap().is_empty());
+    assert_eq!(
+        journal.next_group(i64::MAX).unwrap().unwrap().owner,
+        owner(1)
+    );
+}

@@ -54,6 +54,26 @@ fn string(words: &[u16]) -> io::Result<String> {
     String::from_utf16(body).map_err(io::Error::other)
 }
 
+/// Absolute system directory supplied by the OS, independent of process search paths.
+pub(crate) fn system_directory() -> io::Result<std::path::PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
+    let mut words = vec![0u16; 32768];
+    // SAFETY: words is writable for the full supplied number of UTF-16 units.
+    let n = unsafe { GetSystemDirectoryW(words.as_mut_ptr(), 32768) };
+    if n == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if n as usize >= words.len() {
+        return Err(io::Error::other("invalid system directory length"));
+    }
+    let path = std::path::PathBuf::from(std::ffi::OsString::from_wide(&words[..n as usize]));
+    if !path.is_absolute() {
+        return Err(io::Error::other("relative system directory"));
+    }
+    Ok(path)
+}
+
 pub(crate) fn channels() -> io::Result<Vec<String>> {
     // SAFETY: null session selects the local Event Log; flags are reserved.
     let enumeration = Handle::own(unsafe { EvtOpenChannelEnum(0, 0) })?;

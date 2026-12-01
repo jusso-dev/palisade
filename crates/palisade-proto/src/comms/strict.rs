@@ -28,7 +28,7 @@ fn validate(mut data: &[u8], fields: &[Field]) -> Result<(), tonic::Status> {
             let (nested, tail) = data.split_at_checked(len).ok_or_else(|| {
                 tonic::Status::invalid_argument("truncated nested protobuf field")
             })?;
-            // Accepted schemas form a fixed acyclic tree, at most three levels deep.
+            // Accepted schemas form a fixed acyclic tree, with bounded depth.
             validate(nested, child)?;
             data = tail;
         } else {

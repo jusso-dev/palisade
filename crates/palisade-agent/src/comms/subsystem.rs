@@ -38,6 +38,8 @@ pub type ProtectorFactory = Box<dyn Fn() -> std::io::Result<Box<dyn Protector>> 
 
 /// The comms subsystem.
 pub struct CommsSubsystem {
+    #[cfg(windows)]
+    native: Option<Arc<crate::eventlog::reconcile::windows::Probe>>,
     config: CommsConfig,
     protector: ProtectorFactory,
     clock: Arc<dyn Clock + Send + Sync>,
@@ -85,6 +87,8 @@ impl CommsSubsystem {
         hostname: String,
     ) -> Self {
         Self {
+            #[cfg(windows)]
+            native: None,
             config,
             protector,
             clock,
@@ -229,6 +233,15 @@ impl CommsSubsystem {
         self
     }
 
+    #[cfg(windows)]
+    pub(crate) fn with_native(
+        mut self,
+        probe: Option<Arc<crate::eventlog::reconcile::windows::Probe>>,
+    ) -> Self {
+        self.native = probe;
+        self
+    }
+
     /// The health detail source for check-ins run under `ctx`.
     fn health_source(self: &Arc<Self>, ctx: &SubsystemContext) -> crate::health::HealthSource {
         let this = Arc::clone(self);
@@ -241,7 +254,13 @@ impl CommsSubsystem {
                 .or(this.enrolling_cache.as_ref())
                 .or(this.reported.as_ref());
             let facts = cache.map(|c| crate::health::policy_facts(c, this.now()));
-            Some(crate::health::detail(&report, facts.as_ref()))
+            let detail = crate::health::detail(&report, facts.as_ref());
+            #[cfg(windows)]
+            let detail = palisade_proto::comms::health::HealthDetail {
+                native_policies: this.native.as_ref().and_then(|p| p.current()),
+                ..detail
+            };
+            Some(detail)
         })
     }
 

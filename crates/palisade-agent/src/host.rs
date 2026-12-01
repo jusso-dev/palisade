@@ -318,6 +318,17 @@ fn with_events(
     // CommsSubsystem enrols/loads the device identity and attaches its mTLS client.
     let live_uploader = crate::comms::events::LiveEventUploader::new();
     let (server_time_tx, server_time_rx) = watch::channel(None);
+    #[cfg(windows)]
+    let native = spool_dir
+        .as_deref()
+        .and_then(std::path::Path::parent)
+        .filter(|_| monitor_os)
+        .map(|p| {
+            Arc::new(crate::eventlog::reconcile::windows::Probe::new(
+                p.join("eventlog.sqlite3"),
+                live_uploader.clone(),
+            ))
+        });
     let events = crate::pipeline::subsystem::EventPipeline::new(
         SystemClock,
         spool_dir,
@@ -381,12 +392,15 @@ fn with_events(
         Arc::clone(&cache),
     ));
     let nudge = Arc::new(tokio::sync::Notify::new());
-    let health = Arc::new(crate::health::subsystem::HealthSubsystem::new(
+    let health = crate::health::subsystem::HealthSubsystem::new(
         Some(Arc::clone(&cache)),
         Arc::new(SystemClock),
         data_dir,
         Arc::clone(&nudge),
-    ));
+    );
+    #[cfg(windows)]
+    let health = health.with_native(native.clone());
+    let health = Arc::new(health);
     let intake = events.intake();
     let mut subsystems: Vec<Arc<dyn Subsystem>> = vec![
         config,
@@ -410,22 +424,23 @@ fn with_events(
     match comms {
         Ok(Some(c)) => {
             let files = Arc::new(inventory.files());
-            subsystems.push(Arc::new(
-                crate::comms::subsystem::CommsSubsystem::for_platform(c)
-                    .with_mode(mode_controller)
-                    .with_files(Arc::clone(&files) as Arc<dyn crate::comms::repo::FileAccess>)
-                    .with_inventory(files)
-                    .with_cache_protection(
-                        loaded.config.tamper.config_read_level == 2,
-                        loaded.config.policy,
-                    )
-                    .with_enrolling_cache(cache)
-                    .with_event_uploader(live_uploader)
-                    .with_server_time(Arc::new(move |ts| {
-                        let _ = server_time_tx.send(Some(ts));
-                    }))
-                    .nudged_by(nudge),
-            ));
+            let comms = crate::comms::subsystem::CommsSubsystem::for_platform(c)
+                .with_mode(mode_controller)
+                .with_files(Arc::clone(&files) as Arc<dyn crate::comms::repo::FileAccess>)
+                .with_inventory(files)
+                .with_cache_protection(
+                    loaded.config.tamper.config_read_level == 2,
+                    loaded.config.policy,
+                )
+                .with_enrolling_cache(cache)
+                .with_event_uploader(live_uploader)
+                .with_server_time(Arc::new(move |ts| {
+                    let _ = server_time_tx.send(Some(ts));
+                }))
+                .nudged_by(nudge);
+            #[cfg(windows)]
+            let comms = comms.with_native(native);
+            subsystems.push(Arc::new(comms));
         }
         Ok(None) => {}
         Err(e) => {

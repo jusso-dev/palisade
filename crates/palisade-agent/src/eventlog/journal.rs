@@ -1,10 +1,13 @@
 //! Durable handoff between native channel bookmarks and the canonical event spool.
 
+use std::collections::BTreeMap;
 use std::io;
 use std::path::Path;
 use std::sync::Arc;
 
-use palisade_proto::events::{Event, HostId, TenantId};
+use palisade_proto::comms::health::NativeActivation;
+use palisade_proto::events::{Event, Guid, HostId, TenantId};
+use palisade_proto::mapping::Record;
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
 use super::ingest::{Context, EnvelopeSource, EventSink, Ingest};
@@ -60,6 +63,64 @@ fn count(tx: &Connection, reason: &str, n: u64) -> io::Result<()> {
     Ok(())
 }
 
+fn store_activation(
+    tx: &Transaction<'_>,
+    protector: &dyn Protector,
+    owner: EventOwner,
+    record: &Record,
+) -> io::Result<()> {
+    let Some(id) = record
+        .fields
+        .get("PolicyGUID")
+        .and_then(|s| super::reconcile::guid(s).ok())
+    else {
+        return Ok(());
+    };
+    let at = record.time_created.unix_micros();
+    let evidence = NativeActivation {
+        observed_at: record.time_created,
+        options: record
+            .fields
+            .get("Options")
+            .and_then(|v| super::inventory::options(v))
+            .map(|v| v.0),
+        sha256: record
+            .fields
+            .get("PolicyHash")
+            .and_then(|v| v.to_ascii_lowercase().parse().ok()),
+    };
+    let id = id.to_string();
+    let sealed = protector.protect(
+        &serde_json::to_vec(&evidence).map_err(err)?,
+        &raw_purpose(&format!("activation/{id}"), owner, at),
+    )?;
+    tx.execute(
+        "INSERT INTO activations(tenant,device,guid,at,body) VALUES(?1,?2,?3,?4,?5)
+         ON CONFLICT(tenant,device,guid) DO UPDATE SET at=excluded.at,body=excluded.body
+         WHERE excluded.at>=activations.at",
+        params![
+            owner.tenant.0.to_string(),
+            owner.device.0.to_string(),
+            id,
+            at,
+            sealed
+        ],
+    )
+    .map_err(err)?;
+    let removed = tx
+        .execute(
+            "DELETE FROM activations WHERE rowid IN
+         (SELECT rowid FROM activations ORDER BY at DESC,rowid DESC LIMIT -1 OFFSET ?1)",
+            [i64::try_from(super::inventory::MAX_POLICIES).map_err(err)?],
+        )
+        .map_err(err)?;
+    count(
+        tx,
+        "evicted native policy activations",
+        u64::try_from(removed).map_err(err)?,
+    )
+}
+
 impl Journal {
     pub(crate) fn open(path: &Path, protector: Arc<dyn Protector>) -> io::Result<Self> {
         let mut db = Connection::open(path).map_err(err)?;
@@ -101,11 +162,44 @@ impl Journal {
                 CREATE TRIGGER out_add AFTER INSERT ON outbox BEGIN UPDATE size SET n=n+length(NEW.body); END;
                 CREATE TRIGGER out_del AFTER DELETE ON outbox BEGIN UPDATE size SET n=n-length(OLD.body); END;
                 PRAGMA application_id=0x50454c47; PRAGMA user_version=1;").map_err(err)?;
-        } else if (id, version) != (APP_ID, 1) {
+        } else if id != APP_ID || !(1..=2).contains(&version) {
             return Err(io::Error::other("unrecognised native event journal"));
+        }
+        if version < 2 {
+            schema.execute_batch("CREATE TABLE activations(tenant TEXT NOT NULL,device TEXT NOT NULL,guid TEXT NOT NULL,at INTEGER NOT NULL,body BLOB NOT NULL,PRIMARY KEY(tenant,device,guid)); PRAGMA user_version=2;").map_err(err)?;
         }
         schema.commit().map_err(err)?;
         Ok(Self { db, protector })
+    }
+
+    pub(crate) fn activations(
+        &self,
+        owner: EventOwner,
+    ) -> io::Result<BTreeMap<Guid, NativeActivation>> {
+        let mut q = self
+            .db
+            .prepare("SELECT guid,at,body FROM activations WHERE tenant=?1 AND device=?2")
+            .map_err(err)?;
+        let mut rows = q
+            .query(params![
+                owner.tenant.0.to_string(),
+                owner.device.0.to_string()
+            ])
+            .map_err(err)?;
+        let mut found = BTreeMap::new();
+        while let Some(row) = rows.next().map_err(err)? {
+            let id: String = row.get(0).map_err(err)?;
+            let at: i64 = row.get(1).map_err(err)?;
+            let body: Vec<u8> = row.get(2).map_err(err)?;
+            let bytes = self
+                .protector
+                .unprotect(&body, &raw_purpose(&format!("activation/{id}"), owner, at))?;
+            found.insert(
+                super::reconcile::guid(&id)?,
+                serde_json::from_slice(&bytes).map_err(err)?,
+            );
+        }
+        Ok(found)
     }
 
     pub(crate) fn bookmark(&self, channel: &str) -> io::Result<Option<String>> {
@@ -235,6 +329,12 @@ impl Journal {
                     } else {
                         EventOwner::UNENROLLED
                     };
+                    if record.event_id == super::inventory::POLICY_ACTIVATED
+                        && spec_for(frame.channel)
+                            .is_some_and(|spec| spec.source == Source::CodeIntegrity)
+                    {
+                        store_activation(&tx, self.protector.as_ref(), owner, &record)?;
+                    }
                     record_id = record.record_id.and_then(|id| i64::try_from(id).ok());
                     let activity = match record.event_id {
                         3076 | 3077 | 3089 | 8028 | 8029 | 8038 => {

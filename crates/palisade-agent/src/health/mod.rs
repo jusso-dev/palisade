@@ -143,6 +143,7 @@ pub fn detail(report: &HealthReport, policy: Option<&PolicyFacts>) -> HealthDeta
         rows.extend(omitted(&rest));
     }
     HealthDetail {
+        native_policies: None,
         state: agent_status(&report.state),
         protection: protection(&report.state, policy),
         degraded_reasons: bounded(reasons),
