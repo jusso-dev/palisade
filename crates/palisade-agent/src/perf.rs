@@ -7,9 +7,8 @@
 //! is never throttled: budgets only pace and pause background work.
 //!
 //! - [`Budgets`]: the targets, with defaults per device class (the platform
-//!   profile of #68 picks the class). The policy layer that overrides them
-//!   per policy (`perf.*`) is a follow-up; [`Budgets::with`] validates an
-//!   override the same way it will.
+//!   profile of #68 picks the class). [`Budgets::from_policy`] applies the
+//!   signed `perf.*` overrides for that class.
 //! - [`schedule`]: the pure adaptive scheduler. From what the
 //!   [`governor`] measured it decides whether background work runs, and at
 //!   what CPU duty cycle, or pauses and why.

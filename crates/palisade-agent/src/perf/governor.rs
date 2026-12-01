@@ -53,6 +53,8 @@ pub struct Sample {
     /// On battery, with this charge in percent. `None` on AC power or
     /// when unknown.
     pub battery_pct: Option<u8>,
+    /// Time since the most recent input across active interactive sessions.
+    pub interactive_idle: Option<Duration>,
 }
 
 /// Reads the resources. Called off the async workers.
@@ -156,7 +158,9 @@ impl Governor {
             cpu_avg_bp,
             system_busy_secs,
             battery_pct: s.battery_pct,
-            user_active: false,
+            user_active: s
+                .interactive_idle
+                .is_some_and(|idle| idle < schedule::USER_IDLE_GRACE),
             presentation: false,
         };
         (schedule::decide(&self.budgets, &signals), signals)
@@ -515,6 +519,7 @@ impl Probe for WindowsProbe {
             memory_bytes: r.memory_bytes,
             free_disk_bytes: r.free_disk_bytes,
             battery_pct: r.battery_pct,
+            interactive_idle: r.interactive_idle,
         }
     }
 }
@@ -528,6 +533,33 @@ mod tests {
 
     fn ws() -> Budgets {
         Budgets::for_class(DeviceClass::Workstation)
+    }
+
+    #[test]
+    fn recent_input_pauses_and_idle_or_unavailable_sessions_allow_background_work() {
+        let mut governor = Governor::new(ws(), 1);
+        for (idle, expected) in [
+            (Some(Duration::ZERO), true),
+            (
+                Some(schedule::USER_IDLE_GRACE - Duration::from_millis(1)),
+                true,
+            ),
+            (Some(schedule::USER_IDLE_GRACE), false),
+            (None, false),
+        ] {
+            let (decision, signals) = governor.observe(
+                &Sample {
+                    interactive_idle: idle,
+                    ..Default::default()
+                },
+                MonotonicTime(0),
+            );
+            assert_eq!(signals.user_active, expected);
+            assert_eq!(
+                decision == Decision::Pause(PauseReason::UserActive),
+                expected
+            );
+        }
     }
 
     #[test]

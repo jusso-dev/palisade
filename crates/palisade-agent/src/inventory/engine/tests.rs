@@ -1,3 +1,5 @@
+mod foreground;
+
 use std::cell::Cell;
 use std::collections::BTreeMap;
 
@@ -230,6 +232,57 @@ impl Throttle for StopAfter {
         self.0 -= 1;
         true
     }
+}
+
+#[test]
+fn pausing_inside_a_page_reuses_committed_identities_and_keeps_an_exact_checkpoint() {
+    struct PauseAfterOne(bool);
+    impl Throttle for PauseAfterOne {
+        fn admit(&mut self, _: usize) -> bool {
+            true
+        }
+        fn interrupted(&mut self) -> bool {
+            std::mem::replace(&mut self.0, true)
+        }
+    }
+    let mut vol = FakeVolume::with_journal()
+        .file(1, r"C:\Tools\first.exe")
+        .file(2, r"C:\Tools\second.exe")
+        .file(3, r"C:\Tools\third.exe");
+    let files = ident(&vol);
+    let mut identifier = FakeIdentifier {
+        files: &files,
+        calls: 0,
+    };
+    let mut store = MemoryStore::default();
+    let mut engine = Engine::new(&InventoryScope::default());
+    let now = clock();
+    let first = engine
+        .scan(
+            &mut vol,
+            &mut store,
+            &mut identifier,
+            &mut PauseAfterOne(false),
+            &now,
+            Discovery::InitialScan,
+        )
+        .unwrap();
+    assert_eq!((first.complete, first.added), (false, 1));
+    let checkpoint = store.checkpoint(SERIAL).unwrap().unwrap();
+    assert_eq!((checkpoint.next_reference, checkpoint.files_seen), (0, 0));
+    let rest = engine
+        .scan(
+            &mut vol,
+            &mut store,
+            &mut identifier,
+            &mut Unthrottled,
+            &now,
+            Discovery::InitialScan,
+        )
+        .unwrap();
+    assert_eq!((rest.complete, rest.added), (true, 2));
+    assert_eq!(identifier.calls, 3);
+    assert!(store.checkpoint(SERIAL).unwrap().is_none());
 }
 
 #[test]
