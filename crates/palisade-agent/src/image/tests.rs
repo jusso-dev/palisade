@@ -212,5 +212,26 @@ fn unreadable_ownership_and_failed_spool_cleanup_prevent_use() {
     assert_eq!(fs::read(&identity).unwrap(), b"stored credential");
     fs::write(dir.0.join("spool"), b"not a directory").unwrap();
     assert!(seal(&machine(TEMPLATE), &dir.0).is_err());
+    assert_eq!(fs::read(&identity).unwrap(), b"stored credential");
     assert!(!dir.0.join(SEAL_FILE).exists());
+}
+
+#[test]
+fn interrupted_seal_blocks_identity_until_cleanup_finishes() {
+    let dir = temp("interrupted-seal");
+    // Force a failure after cleanup has started.
+    fs::create_dir(dir.0.join("device.crt")).unwrap();
+    let template = machine(TEMPLATE);
+    assert!(seal(&template, &dir.0).is_err());
+    for registry in [&template, &machine(CLONE)] {
+        let state = identity_state(registry, &dir.0).unwrap();
+        assert!(!state.identity_usable() && !state.may_enrol());
+    }
+    fs::remove_dir(dir.0.join("device.crt")).unwrap();
+    seal(&template, &dir.0).unwrap();
+    assert!(!dir.0.join(SEAL_IN_PROGRESS).exists());
+    assert_eq!(
+        identity_state(&template, &dir.0).unwrap(),
+        IdentityState::SealedTemplate
+    );
 }

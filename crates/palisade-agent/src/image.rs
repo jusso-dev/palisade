@@ -49,6 +49,8 @@ use crate::profile::os_ids as os_keys;
 
 /// The seal marker, in the data folder.
 pub const SEAL_FILE: &str = "image.sealed";
+/// During cleanup neither a template nor a copied image may enrol.
+const SEAL_IN_PROGRESS: &str = "image.sealing";
 /// The machine GUID the device identity was created on, in the data
 /// folder. Enrolment (#223) writes it with the identity
 /// ([`record_identity_machine`]).
@@ -149,6 +151,11 @@ pub fn identity_state(registry: &dyn Registry, data_dir: &Path) -> io::Result<Id
 }
 
 fn state_for_guid(guid: &Result<String, String>, data_dir: &Path) -> io::Result<IdentityState> {
+    if data_dir.join(SEAL_IN_PROGRESS).try_exists()? {
+        return Ok(IdentityState::Unknown(
+            "image seal incomplete; rerun --seal-image on the template".to_owned(),
+        ));
+    }
     let sealed = read_marker(&data_dir.join(SEAL_FILE))?;
     let identity = read_marker(&data_dir.join(IDENTITY_FILE))?;
     if sealed.is_none() && identity.is_none() {
@@ -274,6 +281,27 @@ fn seal_with_data_dir(
 ) -> io::Result<SealReport> {
     let guid = machine_guid(registry).map_err(io::Error::other)?;
     let mut report = SealReport::default();
+    let mut spool_dirs = Vec::new();
+    for dir in [install, data] {
+        for name in PER_DEVICE_DIRS {
+            let path = dir.join(name);
+            match fs::symlink_metadata(&path) {
+                Ok(m) if m.is_dir() && !m.is_symlink() => spool_dirs.push(path),
+                Ok(_) => {
+                    return Err(io::Error::other(format!(
+                        "unexpected spool directory: {}",
+                        path.display()
+                    )));
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+        }
+    }
+    let markers = marker_dir(install, data);
+    fs::create_dir_all(markers)?;
+    let pending = markers.join(SEAL_IN_PROGRESS);
+    write_marker(&pending, &guid)?;
     // Include the old root-level identity files and the installer's token.
     // The active identity can be in a separately configured data directory.
     for dir in [install, data] {
@@ -291,19 +319,7 @@ fn seal_with_data_dir(
             }
         }
     }
-    for name in PER_DEVICE_DIRS {
-        let path = install.join(name);
-        let metadata = match fs::symlink_metadata(&path) {
-            Ok(metadata) => metadata,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-            Err(e) => return Err(e),
-        };
-        if !metadata.is_dir() || metadata.is_symlink() {
-            return Err(io::Error::other(format!(
-                "unexpected spool directory: {}",
-                path.display()
-            )));
-        }
+    for path in spool_dirs {
         for entry in fs::read_dir(&path)? {
             let entry = entry?;
             let p = entry.path();
@@ -313,11 +329,10 @@ fn seal_with_data_dir(
                 fs::remove_file(&p)?;
             }
         }
-        report.removed.push(format!("{name}/*"));
+        let relative = path.strip_prefix(install).unwrap_or(&path);
+        report.removed.push(format!("{}/*", relative.display()));
     }
-    let markers = marker_dir(install, data);
-    fs::create_dir_all(markers)?;
-    write_marker(&markers.join(SEAL_FILE), &guid)?;
+    fs::rename(pending, markers.join(SEAL_FILE))?;
     Ok(report)
 }
 

@@ -309,7 +309,8 @@ Sealing removes the stored enrolment token and its handoff file, the sealed devi
 (`data/identity.bin` by default), its temporary copy, the machine binding, and queued events in
 `spool/`. It also clears earlier versions' device files and queue. The policy and inventory caches,
 install settings, and logs stay on the image. A custom `PALISADE_DATA_DIR` must match the service's
-setting when running the command.
+setting when running the command. If cleanup is interrupted, rerun the command before capture.
+The agent suspends enrolment until cleanup finishes.
 
 The seal records the current machine GUID in `image.sealed` at the install root or in the custom
 data directory. On a generalised image, Windows generates a new GUID on first boot. The agent
@@ -322,7 +323,7 @@ At every start the agent decides its identity state (`image::identity_state`):
 | State | When | The device identity | Enrolment |
 |---|---|---|---|
 | `SealedTemplate` | Sealed, same machine GUID | Not used | Does not enrol, so the template never gets an identity its clones inherit |
-| `FirstBootClone` | Sealed, different GUID | Not used | Enrols with a new identity, then `finish_reidentify` clears the seal |
+| `FirstBootClone` | Sealed, different GUID | Not used | Enrols with a new identity, then `DeviceBinding::finish` clears the seal |
 | `CopiedIdentity` | No seal, but the identity was made on another GUID (an unsealed image was cloned) | Not used | Enrols again |
 | `Unknown` | The GUID cannot be read | Not used | Does not enrol |
 | `Normal` | Otherwise | Used | As configured |
