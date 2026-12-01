@@ -173,6 +173,8 @@ struct State {
     repo_file: Vec<u8>,
     /// Refusals received.
     repo_refused: Vec<palisade_proto::comms::repo::RefusalReason>,
+    /// The server's suggested check-in interval.
+    suggested_interval_s: Option<u32>,
     /// Check-in bodies received.
     check_ins: Vec<palisade_proto::comms::CheckIn>,
     /// The next answers to check-ins, as (status, `Retry-After`); then
@@ -338,7 +340,7 @@ impl Server {
                     policy_version: s.policy.as_ref().map(|p| p.0),
                     bundle_hash: s.policy.as_ref().map(|p| p.1),
                     trust_version: s.trust_version,
-                    next_checkin_s: 10,
+                    next_checkin_s: s.suggested_interval_s.unwrap_or(10),
                     commands: BoundedVec::new(commands).unwrap(),
                     revoked_unlock_nonces: BoundedVec::default(),
                     update_offer: None,
@@ -1518,7 +1520,7 @@ async fn interface_changes_trigger_one_immediate_check_and_coalesce_a_burst_for_
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_non_push_agent_activates_a_publication_on_its_next_ten_second_poll() {
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
     let env = start("ABCDEFGHJKMN").await;
     let dir = data_dir("no-push-poll");
     let config = CommsConfig {
@@ -1539,7 +1541,7 @@ async fn a_non_push_agent_activates_a_publication_on_its_next_ten_second_poll() 
         TrustSet::new(1, now(), &[SignatureAlgorithm::EcdsaP384Sha384]).unwrap(),
     ));
     let cache = cache(&dir, trust.clone());
-    let ctx = context(
+    let mut ctx = context(
         &identity,
         store,
         &config,
@@ -1559,17 +1561,17 @@ async fn a_non_push_agent_activates_a_publication_on_its_next_ten_second_poll() 
             policy_envelope_with_comms(&env.server.pki, version, Some(settings.clone()));
         let mut state = env.server.state.lock().unwrap();
         state.trust_version = 2;
+        state.suggested_interval_s = Some(300);
         state.policy = Some((version, hash, envelope));
     };
-    let wait_version = |version| {
-        let cache = cache.clone();
-        async move {
-            while cache.current().policy_version() != version {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        }
-    };
     publish(10);
+    let first = ctx.round(now()).await;
+    assert!(
+        matches!(first, Round::Ok { interval, policy_updated: true, .. }
+        if interval == Duration::from_secs(10)),
+        "{first:?}"
+    );
+    assert_eq!(cache.current().policy_version(), 10);
     let (stop, exit) = tokio::sync::oneshot::channel();
     let service = tokio::spawn(run(
         ctx,
@@ -1579,16 +1581,20 @@ async fn a_non_push_agent_activates_a_publication_on_its_next_ten_second_poll() 
         },
         None,
     ));
-    tokio::time::timeout(Duration::from_secs(6), wait_version(10))
-        .await
-        .unwrap();
-    tokio::time::sleep(Duration::from_secs(2)).await;
-    publish(11);
-    let publication = Instant::now();
-    tokio::time::timeout(Duration::from_secs(10), wait_version(11))
-        .await
-        .unwrap();
-    assert!(publication.elapsed() < Duration::from_secs(10));
+    // Publish only after the immediate service heartbeat has already received
+    // the old version. Its next scheduled heartbeat must fetch the new one.
+    tokio::time::timeout(Duration::from_secs(45), async {
+        while env.server.state.lock().unwrap().check_ins.len() < 2 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        publish(11);
+        while cache.current().policy_version() != 11 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(env.server.state.lock().unwrap().check_ins.len(), 3);
     stop.send(()).unwrap();
     service.await.unwrap();
     let _ = std::fs::remove_dir_all(&dir);
