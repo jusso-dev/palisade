@@ -2546,6 +2546,10 @@
           "minLength": 1,
           "type": "string"
         },
+        "emulated": {
+          "description": "Whether the OS reported this process running under emulation.",
+          "type": "boolean"
+        },
         "grandparent": {
           "$ref": "#/$defs/ProcessSummary",
           "description": "A summary of the grandparent process."
@@ -2588,6 +2592,10 @@
           "minimum": 0,
           "type": "integer"
         },
+        "process_arch": {
+          "$ref": "#/$defs/ProcessArch",
+          "description": "Architecture observed on the running process handle."
+        },
         "process_key": {
           "description": "A key that identifies the process uniquely on the device, assigned\nby the agent's process tracker (#59). Process IDs are reused; this is not.",
           "maxLength": 256,
@@ -2612,6 +2620,26 @@
         }
       },
       "type": "object"
+    },
+    "ProcessArch": {
+      "description": "Architectures supported for observed process telemetry.",
+      "oneOf": [
+        {
+          "const": "x86",
+          "description": "32-bit x86.",
+          "type": "string"
+        },
+        {
+          "const": "x64",
+          "description": "64-bit x86.",
+          "type": "string"
+        },
+        {
+          "const": "arm64",
+          "description": "64-bit Arm.",
+          "type": "string"
+        }
+      ]
     },
     "ProcessSummary": {
       "additionalProperties": false,
@@ -5155,6 +5183,52 @@
             "not": {
               "required": [
                 "session"
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "schema_version": {
+            "pattern": "^1\\.(0|1|2|3|4|5|6)\\.(0|[1-9][0-9]*)$"
+          }
+        },
+        "required": [
+          "schema_version"
+        ]
+      },
+      "then": {
+        "properties": {
+          "process": {
+            "not": {
+              "required": [
+                "process_arch"
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "schema_version": {
+            "pattern": "^1\\.(0|1|2|3|4|5|6)\\.(0|[1-9][0-9]*)$"
+          }
+        },
+        "required": [
+          "schema_version"
+        ]
+      },
+      "then": {
+        "properties": {
+          "process": {
+            "not": {
+              "required": [
+                "emulated"
               ]
             }
           }

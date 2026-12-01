@@ -168,7 +168,7 @@ pub const V1_5: SchemaVersion = SchemaVersion::new(1, 5, 0);
 /// (#69, #447).
 pub const V1_6: SchemaVersion = SchemaVersion::new(1, 6, 0);
 
-/// Schema version 1.7 adds terminal session facts to the acting user (#68).
+/// Schema version 1.7 adds terminal session facts and process architecture (#68).
 pub const V1_7: SchemaVersion = SchemaVersion::new(1, 7, 0);
 
 /// Most signatures recorded for one file or process image.
@@ -470,6 +470,8 @@ pub const ADDED: &[(&str, SchemaVersion)] = &[
     ("/learning", V1_5),
     ("/mode_change", V1_6),
     ("/user/session", V1_7),
+    ("/process/process_arch", V1_7),
+    ("/process/emulated", V1_7),
 ];
 
 /// The schema version that added the field at `pointer`: the newest entry
@@ -1500,6 +1502,12 @@ process_struct!(
         /// A summary of the grandparent process.
         #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
         pub grandparent: Option<ProcessSummary>,
+        /// Architecture observed on the running process handle.
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
+        pub process_arch: Option<ProcessArch>,
+        /// Whether the OS reported this process running under emulation.
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
+        pub emulated: Option<bool>,
     }
 );
 
@@ -1508,6 +1516,18 @@ process_struct!(
     /// summarised on the child.
     ParentProcess {}
 );
+
+/// Architectures supported for observed process telemetry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ProcessArch {
+    /// 32-bit x86.
+    X86,
+    /// 64-bit x86.
+    X64,
+    /// 64-bit Arm.
+    Arm64,
+}
 
 /// A short description of a process.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -2484,6 +2504,13 @@ impl Event {
         }
         if self.script.as_ref().is_some_and(|s| s.text.is_some()) {
             need(pointer_since("/script/text"));
+        }
+        if self
+            .process
+            .as_ref()
+            .is_some_and(|p| p.process_arch.is_some() || p.emulated.is_some())
+        {
+            need(V1_7);
         }
         if self.user.as_ref().is_some_and(|u| u.session.is_some()) {
             need(V1_7);

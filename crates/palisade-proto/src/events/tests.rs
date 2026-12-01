@@ -917,8 +917,17 @@ fn every_added_pointer_raises_the_minimum_version() {
         let keys: Vec<&str> = pointer.trim_start_matches('/').split('/').collect();
         let mut value = with(serde_json::json!({ "schema_version": "1.1.0" }));
         let leaf = match keys.as_slice() {
+            ["process", "process_arch"] => {
+                value["process"] = serde_json::json!({"process_arch": "x64"});
+                "process_arch"
+            }
+            ["process", "emulated"] => {
+                value["process"] = serde_json::json!({"emulated": true});
+                "emulated"
+            }
             ["user", "session"] => {
-                value["user"] = serde_json::json!({"session_id": 2, "session": {"kind": "console"}});
+                value["user"] =
+                    serde_json::json!({"session_id": 2, "session": {"kind": "console"}});
                 "session"
             }
             ["mode_change"] => {

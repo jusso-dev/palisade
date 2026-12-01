@@ -98,8 +98,10 @@ impl Enricher for OsEnricher {
     }
 
     fn enrich(&self, key: ProcessKey) -> Enrichment {
+        let record = self.processes.get(key).ok();
         Enrichment {
-            command_line: self.processes.get(key).ok().and_then(|r| r.command_line),
+            machine: record.as_ref().and_then(|r| r.machine),
+            command_line: record.and_then(|r| r.command_line),
             token: token_facts(&self.identity, key),
         }
     }

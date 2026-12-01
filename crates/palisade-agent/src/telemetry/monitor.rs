@@ -74,6 +74,8 @@ impl Default for MonitorSettings {
 /// What the OS says about a new process beyond its start record.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Enrichment {
+    /// Machine and emulation state from the same process handle as the command line.
+    pub machine: Option<palisade_core::platform::ProcessMachine>,
     /// The raw command line, if it could be read.
     pub command_line: Option<String>,
     /// The token, if it could be read.
@@ -184,6 +186,7 @@ impl<S: TelemetrySink> ProcessMonitor<S> {
             let r = p.record;
             let parent_pid = r.parent_pid.unwrap_or(0);
             let mut info = ProcInfo::new(r.key, parent_pid, r.image_path.clone());
+            info.machine = r.machine;
             info.parent = self.tree.find_parent(parent_pid, None, r.key.created);
             info.image_path_normalised = self.normalise(&r.image_path);
             info.command_line = self.settings.cmdline.apply(r.command_line.as_deref());
@@ -237,6 +240,7 @@ impl<S: TelemetrySink> ProcessMonitor<S> {
         let enrichment = enricher.enrich(key);
         let mut info = ProcInfo::new(key, s.parent_pid, s.image_name.clone());
         info.sequence = s.sequence;
+        info.machine = enrichment.machine;
         info.parent = parent;
         info.creator = creator;
         info.image_path_normalised = self.normalise(&s.image_name);
@@ -441,6 +445,7 @@ mod tests {
     fn snap(pid: u32, created: i64, parent: Option<u32>) -> SnapshotProcess {
         SnapshotProcess {
             record: ProcessRecord {
+                machine: None,
                 key: ProcessKey {
                     pid,
                     created: UtcTime(created),
@@ -480,6 +485,7 @@ mod tests {
             "s20.exe [redacted]"
         );
         let e = Fixed(Enrichment {
+            machine: None,
             command_line: Some("cmd /c echo hi".into()),
             token: None,
         });
@@ -763,6 +769,7 @@ mod tests {
         let sink = Collect::default();
         let mut m = monitor(&sink, MonitorSettings::default());
         let e = Fixed(Enrichment {
+            machine: None,
             command_line: None,
             token: Some(TokenFacts {
                 integrity: Some(IntegrityLevel::High),

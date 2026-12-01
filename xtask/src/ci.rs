@@ -548,6 +548,8 @@ mod tests {
             || command.starts_with("./packaging/wix/smoke-test.ps1 ")
             // The Server Core guest needs the disposable x64 runner's Windows container engine.
             || command == "./.github/scripts/test-server-core.ps1"
+            // Starts an x64 fixture under the Windows ARM64 emulator.
+            || command == "./.github/scripts/test-arm-emulation.ps1"
             // The VM harness installs a service too (#26); CI runners only.
             || command.starts_with("cargo xtask vm hosted ")
             // Unpacks osquery for the harness's corpus check (#331).

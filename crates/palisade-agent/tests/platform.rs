@@ -359,6 +359,34 @@ mod windows {
     }
 
     #[test]
+    #[cfg(target_arch = "aarch64")]
+    #[ignore = "requires the x64 executable built by the Windows ARM64 CI job"]
+    fn x64_child_on_arm64_reports_emulation() {
+        use palisade_core::platform::{Architecture, ProcessMachine};
+        use std::process::{Command, Stdio};
+        let fixture = std::env::var_os("PALISADE_TEST_X64_PROCESS").unwrap();
+        let mut child = Command::new(fixture).stdin(Stdio::piped()).spawn().unwrap();
+        let result = WindowsProcesses.by_pid(child.id());
+        drop(child.stdin.take());
+        child.wait().unwrap();
+        assert_eq!(
+            result.unwrap().machine,
+            Some(ProcessMachine {
+                arch: Architecture::X64,
+                emulated: true
+            })
+        );
+        let native = WindowsProcesses.by_pid(std::process::id()).unwrap();
+        assert_eq!(
+            native.machine,
+            Some(ProcessMachine {
+                arch: Architecture::Arm64,
+                emulated: false
+            })
+        );
+    }
+
+    #[test]
     fn processes_meet_the_contract() {
         contract::processes(&WindowsProcesses, me()).unwrap();
     }

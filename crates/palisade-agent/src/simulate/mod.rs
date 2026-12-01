@@ -550,6 +550,7 @@ fn add_process(
     platform.processes.start(ProcessRecord {
         key,
         parent_pid: parent,
+        machine: None,
         image_path: image.to_owned(),
         command_line: command_line.map(str::to_owned),
     });

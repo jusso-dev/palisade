@@ -285,7 +285,7 @@ profile at every start (`palisade_agent::profile`) and logs it; enforcement is n
 
 | Platform | Detected from (`HKLM`) | Behaviour |
 |---|---|---|
-| Client, x64 or ARM64 | `ProductType` `WinNT` | Device class `Workstation`. The ARM64 package is built and installed natively on ARM64. |
+| Client, x64 or ARM64 | `ProductType` `WinNT` | Device class `Workstation`. The ARM64 package is built and installed natively on ARM64. Its test job also launches an x64 process and reads its architecture and emulation state from the running process handle. |
 | Server with a desktop | `ProductType` `ServerNT` | Device class `Server`. |
 | Server Core | `ServerNT` or `LanmanNT`, and `InstallationType` `Server Core` | Device class `Server`. The package omits the notifier executable and sign-in entry, and the agent reports no interactive helpers (`Profile::interactive_helpers`), for the session helper (#56) and the notifier (#146). Nothing else differs: the service, ACLs and settings are the same. |
 | Domain controller | `ProductType` `LanmanNT` | Device class `Server`, with `Profile::domain_controller` set for server defaults (#65) and learning (E05). |

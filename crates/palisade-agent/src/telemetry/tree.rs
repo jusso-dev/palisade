@@ -96,6 +96,8 @@ pub struct ProcInfo {
     /// The process that created it, when that is not the recorded parent
     /// (re-parenting, or parent process ID spoofing).
     pub creator: Option<ProcessKey>,
+    /// The machine type and emulation state observed on the process handle.
+    pub machine: Option<palisade_core::platform::ProcessMachine>,
     /// The image path as the OS reported it (usually an NT device path).
     pub image_path: String,
     /// The image path with the device resolved to a drive, where possible.
@@ -130,6 +132,7 @@ impl ProcInfo {
         Self {
             key,
             sequence: None,
+            machine: None,
             parent_pid,
             parent: None,
             creator: None,
@@ -380,6 +383,7 @@ impl ProcessTree {
 fn merge(existing: &mut ProcInfo, new: ProcInfo) {
     existing.observed_start |= new.observed_start;
     existing.sequence = existing.sequence.or(new.sequence);
+    existing.machine = existing.machine.or(new.machine);
     existing.parent = existing.parent.or(new.parent);
     existing.creator = existing.creator.or(new.creator);
     existing.image_path_normalised = existing

@@ -394,10 +394,21 @@ pub struct ProcessRecord {
     /// The process ID the OS records as the parent. The parent may have
     /// exited, and its ID may have been reused: [`ancestry`] checks.
     pub parent_pid: Option<u32>,
+    /// Architecture observed from the running process handle.
+    pub machine: Option<ProcessMachine>,
     /// The full image path.
     pub image_path: String,
     /// The command line, where it may be read.
     pub command_line: Option<String>,
+}
+
+/// Architecture the OS reports for a running process.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProcessMachine {
+    /// Architecture seen by the process.
+    pub arch: Architecture,
+    /// Whether the OS runs this process under architecture emulation.
+    pub emulated: bool,
 }
 
 /// Process queries.

@@ -222,6 +222,25 @@ pub(crate) const fn session_kind(session_id: u32, protocol: Option<u16>) -> Sess
     }
 }
 
+/// Compare the observed process ABI with the native machine.
+pub(crate) fn process_machine(
+    process: u16,
+    native: u16,
+) -> Option<palisade_core::platform::ProcessMachine> {
+    use palisade_core::platform::{Architecture, ProcessMachine};
+    use palisade_fileid::pe::Machine;
+    let arch = match Machine::from_raw(process) {
+        Machine::I386 | Machine::ChpeX86 => Architecture::X86,
+        Machine::Amd64 => Architecture::X64,
+        Machine::Arm64 | Machine::Arm64Ec | Machine::Arm64X => Architecture::Arm64,
+        _ => return None,
+    };
+    Some(ProcessMachine {
+        arch,
+        emulated: process != native,
+    })
+}
+
 /// A NUL-terminated UTF-16 WTS client name. Discard malformed records.
 pub(crate) fn client_name(bytes: &[u8]) -> Option<palisade_proto::events::Name> {
     let (words, rest) = bytes.as_chunks::<2>();
@@ -557,6 +576,24 @@ mod tests {
         }
     }
 
+    #[test]
+    fn machine_pairs_identify_native_and_emulated_processes() {
+        use palisade_core::platform::{Architecture, ProcessMachine};
+        for (guest, native, arch, emulated) in [
+            (0xaa64, 0xaa64, Architecture::Arm64, false),
+            (0x8664, 0x8664, Architecture::X64, false),
+            (0x8664, 0xaa64, Architecture::X64, true),
+            (0x14c, 0x8664, Architecture::X86, true),
+            (0x14c, 0xaa64, Architecture::X86, true),
+        ] {
+            assert_eq!(
+                process_machine(guest, native),
+                Some(ProcessMachine { arch, emulated })
+            );
+        }
+        assert_eq!(process_machine(0, 0), None);
+        assert_eq!(process_machine(0xeeee, 0xaa64), None);
+    }
     #[test]
     fn session_kinds() {
         assert_eq!(session_kind(0, Some(0)), SessionKind::Services);

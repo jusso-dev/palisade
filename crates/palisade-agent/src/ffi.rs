@@ -172,6 +172,61 @@ impl Process {
         }
     }
 
+    /// The process machine and the native host machine. Resolve the WOW
+    /// query at runtime so the agent can still load on Server 2016.
+    pub(crate) fn machines(&self) -> Option<(u16, u16)> {
+        use std::sync::OnceLock;
+        use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+        use windows_sys::Win32::System::SystemInformation::IMAGE_FILE_MACHINE_ARM64;
+        use windows_sys::Win32::System::Threading::{
+            GetProcessInformation, PROCESS_MACHINE_INFORMATION, ProcessMachineTypeInfo,
+        };
+        type Query = unsafe extern "system" fn(HANDLE, *mut u16, *mut u16) -> i32;
+        static QUERY: OnceLock<Option<Query>> = OnceLock::new();
+        let query = (*QUERY.get_or_init(|| {
+            // SAFETY: kernel32 is already loaded for our process's lifetime.
+            let module = unsafe { GetModuleHandleW(windows_sys::w!("kernel32.dll")) };
+            if module.is_null() {
+                return None;
+            }
+            // SAFETY: the NUL-terminated export name is valid for the entire call.
+            let address = unsafe { GetProcAddress(module, c"IsWow64Process2".as_ptr().cast()) }?;
+            // SAFETY: this named OS export has the documented BOOL(HANDLE,
+            // USHORT*, USHORT*) system ABI, and its module cannot be unloaded.
+            Some(unsafe {
+                std::mem::transmute::<unsafe extern "system" fn() -> isize, Query>(address)
+            })
+        }))?;
+        let mut process = 0;
+        let mut native = 0;
+        // SAFETY: this live handle has limited query rights. Both outputs
+        // are distinct writable USHORTs read only after the API succeeds.
+        let ok = unsafe { query(self.handle, &raw mut process, &raw mut native) };
+        if ok == 0 {
+            return None;
+        }
+        if process != 0 {
+            return Some((process, native));
+        }
+        if native != IMAGE_FILE_MACHINE_ARM64 {
+            return Some((native, native));
+        }
+        // x64 on Windows on Arm does not use WOW64. It and native ARM64
+        // both return a zero guest machine. Query the process ABI directly.
+        let mut info = PROCESS_MACHINE_INFORMATION::default();
+        // SAFETY: this handle has limited query rights and the pointer and
+        // size describe a live, writable PROCESS_MACHINE_INFORMATION.
+        let ok = unsafe {
+            GetProcessInformation(
+                self.handle,
+                ProcessMachineTypeInfo,
+                (&raw mut info).cast(),
+                u32_len(size_of_val(&info)),
+            )
+        };
+        (ok != 0).then_some((info.ProcessMachine, native))
+    }
+
     /// The creation time, as a `FILETIME` value.
     pub(crate) fn creation_time(&self) -> io::Result<u64> {
         let mut times = [FILETIME::default(); 4];

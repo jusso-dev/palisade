@@ -77,6 +77,10 @@ jobs:
         with:
           tool: cargo-nextest@0.9.152
       - run: cargo nextest run --workspace --all-features --locked --profile ci
+      - name: Observe an emulated x64 process on ARM64
+        if: matrix.os == 'windows-11-arm'
+        shell: pwsh
+        run: ./.github/scripts/test-arm-emulation.ps1
       # nextest does not run doctests.
       - run: cargo test --workspace --all-features --locked --doc
       - name: Test summary
