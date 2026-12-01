@@ -12,29 +12,6 @@ use std::process::{Command, Stdio};
 use std::sync::{Arc, atomic::AtomicBool, mpsc};
 use std::time::Instant;
 
-struct DiskHashes {
-    dir: std::path::PathBuf,
-    reads: mpsc::Sender<usize>,
-}
-
-impl Identifier for DiskHashes {
-    fn identify(&mut self, key: EntryKey) -> Identified {
-        let n = u32::from_le_bytes(key.file_id[..4].try_into().unwrap());
-        let bytes = std::fs::read(self.dir.join(format!("fixture-{n}.exe"))).unwrap();
-        let hash = palisade_proto::comms::repo::content_sha256(&bytes);
-        self.reads.send(bytes.len()).unwrap();
-        Identified::Known {
-            summary: Box::new(IdentitySummary {
-                size: Some(bytes.len() as u64),
-                sha256: Some(hash.to_string()),
-                executable_content: Some(true),
-                ..Default::default()
-            }),
-            user_writable: None,
-        }
-    }
-}
-
 #[test]
 fn one_inventory_page_paces_hash_reads_between_files() {
     const FILES: u32 = 16;

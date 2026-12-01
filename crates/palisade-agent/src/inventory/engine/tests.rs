@@ -1,7 +1,9 @@
 mod foreground;
+mod recovery;
 
 use std::cell::Cell;
 use std::collections::BTreeMap;
+use std::sync::mpsc;
 
 use super::*;
 use crate::inventory::store::MemoryStore;
@@ -31,6 +33,7 @@ struct FakeVolume {
     lose_cursor: bool,
     batch: usize,
     list_calls: u32,
+    fail_listing_at: Option<u64>,
 }
 
 impl FakeVolume {
@@ -75,6 +78,9 @@ impl VolumeSource for FakeVolume {
         _high_usn: i64,
     ) -> Result<Option<(u64, Vec<Listed>)>, SourceError> {
         self.list_calls += 1;
+        if self.fail_listing_at == Some(start) {
+            return Err(SourceError::Other("interrupted listing".into()));
+        }
         let items: Vec<_> = self
             .files
             .range(u32::try_from(start).unwrap()..)
@@ -113,6 +119,29 @@ impl VolumeSource for FakeVolume {
     fn resolve(&mut self, file_id: [u8; 16]) -> Option<String> {
         let n = u32::from_le_bytes(file_id[..4].try_into().unwrap());
         self.files.get(&n).map(|(p, _)| p.clone())
+    }
+}
+
+struct DiskHashes {
+    dir: std::path::PathBuf,
+    reads: mpsc::Sender<usize>,
+}
+
+impl Identifier for DiskHashes {
+    fn identify(&mut self, key: EntryKey) -> Identified {
+        let n = u32::from_le_bytes(key.file_id[..4].try_into().unwrap());
+        let bytes = std::fs::read(self.dir.join(format!("fixture-{n}.exe"))).unwrap();
+        let hash = palisade_proto::comms::repo::content_sha256(&bytes);
+        self.reads.send(bytes.len()).unwrap();
+        Identified::Known {
+            summary: Box::new(IdentitySummary {
+                size: Some(bytes.len() as u64),
+                sha256: Some(hash.to_string()),
+                executable_content: Some(true),
+                ..Default::default()
+            }),
+            user_writable: None,
+        }
     }
 }
 

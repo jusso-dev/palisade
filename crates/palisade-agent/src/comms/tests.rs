@@ -191,6 +191,7 @@ struct State {
     clone_reports: Vec<palisade_proto::comms::ImageOrigin>,
     template_inventory: Option<Sha256Hex>,
     inventory_request_bytes: usize,
+    inventory_bodies: Vec<Vec<u8>>,
     inventory_deltas: Vec<palisade_proto::comms::inventory::InventoryBatch>,
     /// The next answers to check-ins, as (status, `Retry-After`); then
     /// success.
@@ -412,6 +413,7 @@ impl Server {
                 }
                 let batch: InventoryBatch = serde_json::from_slice(body).unwrap();
                 batch.validate().unwrap();
+                s.inventory_bodies.push(body.to_vec());
                 match batch.kind {
                     BatchKind::Snapshot { final_batch: true } => {
                         s.template_inventory =
@@ -671,6 +673,46 @@ fn data_dir(tag: &str) -> std::path::PathBuf {
     let d = std::env::temp_dir().join(format!("palisade-comms-{}-{tag}", std::process::id()));
     let _ = std::fs::remove_dir_all(&d);
     d
+}
+
+/// An enrolled agent and the inventory bodies received by its mTLS peer.
+pub(crate) struct InventoryPeer {
+    ctx: checkin::CheckInContext,
+    env: Env,
+}
+
+impl InventoryPeer {
+    pub(crate) async fn new(
+        dir: &std::path::Path,
+        files: crate::inventory::files::InventoryFiles,
+    ) -> Self {
+        let env = start("ABCDEFGHJKMN").await;
+        let config = CommsConfig {
+            data_dir: dir.to_owned(),
+            enrol: Some(enrol_config(&env, "ABCDEFGHJKMN", env.server.pki.pin())),
+            proxy: None,
+            no_proxy: Vec::new(),
+        };
+        let (identity, store) = load_or_enrol(
+            &config,
+            Box::new(MemoryProtector::new().unwrap()),
+            device_facts("inventory").unwrap(),
+            now(),
+        )
+        .await
+        .unwrap();
+        let mut ctx = context(&identity, store, &config, None, None, now()).unwrap();
+        ctx.inventory = Some(inventory::InventorySync::new(Arc::new(files)));
+        Self { ctx, env }
+    }
+
+    pub(crate) async fn round(&mut self, at: Timestamp) -> Vec<Vec<u8>> {
+        assert!(matches!(
+            self.ctx.round(at).await,
+            checkin::Round::Ok { .. }
+        ));
+        std::mem::take(&mut self.env.server.state.lock().unwrap().inventory_bodies)
+    }
 }
 
 /// A signed policy bundle for the enrolled device, version `version`.
