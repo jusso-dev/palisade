@@ -433,6 +433,14 @@
           "default": "normal",
           "description": "What to do when the platform reports a metered connection."
         },
+        "pac_url": {
+          "description": "Optional HTTPS PAC script resolved by the Windows machine proxy service for each destination.",
+          "maxLength": 2048,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "push_enabled": {
           "default": true,
           "description": "Maintain a certificate-authenticated nudge stream when supported by the server.",

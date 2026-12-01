@@ -21,6 +21,7 @@ Appears at: `/policy/settings/comms`.
 | `jitter_pct` | integer | no | `20` | 0 to 100; format `uint8` | 1.0.0 | Percentage of the interval added or subtracted independently on each device. |
 | `max_upload_kbps` | integer | no | `0` | at least 0; format `uint32` | 1.0.0 | Per-device upload bandwidth in decimal kilobits per second, zero for unlimited. |
 | `on_metered` | [`MeteredPolicy`](types.md#meteredpolicy) | no | `"normal"` |  | 1.0.0 | What to do when the platform reports a metered connection. |
+| `pac_url` | string | no |  | at most 2048 characters | 1.0.0 | Optional HTTPS PAC script resolved by the Windows machine proxy service for each destination. |
 | `push_enabled` | boolean | no | `true` |  | 1.0.0 | Maintain a certificate-authenticated nudge stream when supported by the server. |
 
 Unknown fields are rejected.

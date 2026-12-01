@@ -454,6 +454,7 @@ impl Client {
             .await
         {
             let reply = result?;
+            #[cfg(feature = "test-util")]
             self.selection.record_transport(method, path, true);
             if path == comms::PATH_CHECKIN && reply.status == 200 {
                 self.uploads_zstd
@@ -496,6 +497,7 @@ impl Client {
                 .store(response.accepts_zstd, Ordering::Release);
             self.push.store(response.push, Ordering::Release);
         }
+        #[cfg(feature = "test-util")]
         self.selection.record_transport(method, path, false);
         Ok(response)
     }

@@ -565,3 +565,119 @@ const fn is_max_values_per_criterion_default(v: &u8) -> bool {
 const fn is_condition_budget_default(v: &u16) -> bool {
     *v == CONDITION_BUDGET_DEFAULT
 }
+
+#[cfg(test)]
+mod comms_tests {
+    use super::*;
+    use crate::test_util::PolicyBuilder;
+
+    fn endpoint(url: &str, priority: u8, mode: EndpointMode) -> CommsEndpoint {
+        CommsEndpoint {
+            url: url.into(),
+            priority,
+            mode,
+        }
+    }
+
+    #[test]
+    fn transport_endpoints_only_accept_bounded_host_authorities_and_nonzero_ports() {
+        for url in [
+            "https://corp",
+            "https://ca.example:443/",
+            "http://relay:3128",
+            "https://[::1]",
+            "http://[::1]:8080",
+        ] {
+            assert!(endpoint(url, 0, EndpointMode::Failover).valid(), "{url}");
+        }
+        for url in [
+            "ftp://corp",
+            "http://relay",
+            "https://",
+            "https://name:",
+            "https://-bad.corp",
+            "https://a..b",
+            "https://x@y",
+            "https://a/b",
+            "http://relay:0",
+            "http://relay:65536",
+            "https://[::",
+            "https://[zz]",
+            "https://[::1]suffix",
+        ] {
+            assert!(!endpoint(url, 0, EndpointMode::Failover).valid(), "{url}");
+        }
+        let oversized = format!("https://{}", "a".repeat(256));
+        assert!(!endpoint(&oversized, 0, EndpointMode::Failover).valid());
+    }
+
+    #[test]
+    fn signed_transport_settings_validate_pac_timers_and_endpoint_priorities() {
+        let settings = CommsSettings {
+            endpoints: vec![
+                endpoint("https://server", 0, EndpointMode::Failover),
+                endpoint("http://relay:8080", 1, EndpointMode::Loadbalance),
+            ],
+            pac_url: Some("https://config.corp/windows/proxy.pac".into()),
+            ..Default::default()
+        };
+        let mut doc = PolicyBuilder::new().build();
+        doc.policy.settings.comms = Some(settings.clone());
+        assert!(doc.clone().validate().is_ok());
+        for url in [
+            "http://corp/pac",
+            "https://corp/",
+            "https:///pac",
+            "https://admin@corp/pac",
+            "https://host/space here",
+            "https://host/pac#fragment",
+        ] {
+            doc.policy.settings.comms = Some(CommsSettings {
+                pac_url: Some(url.into()),
+                ..settings.clone()
+            });
+            assert!(
+                doc.clone()
+                    .validate()
+                    .unwrap_err()
+                    .iter()
+                    .any(|e| e.path == "/policy/settings/comms/pac_url"),
+                "{url}"
+            );
+        }
+        let mut endpoints = settings.endpoints.clone();
+        endpoints.push(endpoint("https://server", 1, EndpointMode::Loadbalance));
+        endpoints.push(endpoint("https://server-2", 1, EndpointMode::Failover));
+        endpoints.push(endpoint("https://server-3", 2, EndpointMode::Loadbalance));
+        endpoints.push(endpoint("https://server-4", 2, EndpointMode::Loadbalance));
+        doc.policy.settings.comms = Some(CommsSettings {
+            endpoints,
+            grpc_retry_interval_s: 299,
+            checkin_interval_s: 9,
+            event_upload_interval_s: 0,
+            inventory_upload_interval_s: 86_401,
+            identity_upload_interval_s: 0,
+            jitter_pct: 101,
+            ..settings
+        });
+        let errors = doc.validate().unwrap_err();
+        for field in [
+            "endpoints",
+            "endpoints/2",
+            "endpoints/3",
+            "grpc_retry_interval_s",
+            "checkin_interval_s",
+            "event_upload_interval_s",
+            "inventory_upload_interval_s",
+            "identity_upload_interval_s",
+            "jitter_pct",
+        ] {
+            assert!(
+                errors
+                    .iter()
+                    .any(|e| e.path == format!("/policy/settings/comms/{field}")),
+                "{field}"
+            );
+        }
+    }
+}

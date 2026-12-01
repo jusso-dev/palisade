@@ -49,6 +49,7 @@ struct History {
     protocols: [u8; 5],
     fallback: Option<(Method, Instant)>,
     generation: u64,
+    #[cfg(feature = "test-util")]
     observed_grpc: [bool; 5],
 }
 
@@ -66,6 +67,7 @@ impl Selection {
         self.lock().fallback.is_none()
     }
 
+    #[cfg(feature = "test-util")]
     pub(super) fn record_transport(&self, verb: &str, path: &str, grpc: bool) {
         if let Some(method) = Method::for_route(verb, path) {
             self.lock().observed_grpc[method as usize] = grpc;
@@ -250,12 +252,8 @@ impl Pacing {
 
     async fn chunk(&self, client: &Client, remaining: usize) -> Result<usize, TransportError> {
         self.paused.lock().unwrap_or_else(|e| e.into_inner()).1 = Some(Instant::now());
-        let count = client.upload_chunk(remaining).await;
-        let mut state = self.paused.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(start) = state.1.take() {
-            state.0 += start.elapsed();
-        }
-        count
+        let _active = ActivePause(self);
+        client.upload_chunk(remaining).await
     }
 
     async fn wait<T>(&self, call: impl Future<Output = T>, deadline: &mut Instant) -> Option<T> {
@@ -273,6 +271,18 @@ impl Pacing {
                     }
                 }
             }
+        }
+    }
+}
+
+// Closing an HTTP/2 body cancels its pending byte reservation. Resume the
+// network deadline even if the peer never sends the response afterwards.
+struct ActivePause<'a>(&'a Pacing);
+impl Drop for ActivePause<'_> {
+    fn drop(&mut self) {
+        let mut state = self.0.paused.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(start) = state.1.take() {
+            state.0 += start.elapsed();
         }
     }
 }
@@ -582,6 +592,24 @@ mod tests {
         assert!(!selection.failure(0, Method::GetPolicyDelta, true, interval));
         assert!(selection.failure(0, Method::CheckIn, true, interval));
         assert_eq!(selection.lock().fallback.unwrap().0, Method::CheckIn);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cancelling_a_paced_upload_resumes_the_network_deadline() {
+        let pauses = Arc::new(Pacing::default());
+        let copy = Arc::clone(&pauses);
+        let waiter = tokio::spawn(async move {
+            copy.paused.lock().unwrap().1 = Some(Instant::now());
+            let _active = ActivePause(&copy);
+            std::future::pending::<()>().await;
+        });
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_secs(40)).await;
+        waiter.abort();
+        assert!(waiter.await.unwrap_err().is_cancelled());
+        assert_eq!(pauses.elapsed(), Duration::from_secs(40));
+        tokio::time::advance(Duration::from_secs(30)).await;
+        assert_eq!(pauses.elapsed(), Duration::from_secs(40));
     }
 
     #[test]
