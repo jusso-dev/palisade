@@ -174,9 +174,13 @@ impl DevBaselines {
 }
 
 fn problem(status: StatusCode, detail: impl Into<String>) -> Response {
+    detailed_problem(status, detail).into_response()
+}
+
+fn detailed_problem(status: StatusCode, detail: impl Into<String>) -> Problem {
     let mut p = Problem::for_status(status);
     p.detail = detail.into();
-    p.into_response()
+    p
 }
 
 fn internal(e: &crate::db::DbError) -> Response {
@@ -537,26 +541,61 @@ async fn trust_source(
     Path(id): Path<String>,
     axum::Json(target): axum::Json<TrustTarget>,
 ) -> Response {
-    let target_arch = signed::normalise_arch(&target.target_arch);
-    if target_arch.is_empty() || target_arch.len() > 32 || target_arch.chars().any(char::is_control)
-    {
-        return problem(StatusCode::BAD_REQUEST, "invalid target architecture");
-    }
+    let target_arch = match parse_target_arch(&target.target_arch) {
+        Ok(arch) => arch,
+        Err(e) => return e.into_response(),
+    };
     let baseline = match load(&s, &id).await {
         Ok(b) => b,
         Err(r) => return r.into_response(),
     };
-    let Some(arch) = baseline.arch.as_deref().filter(|a| !a.trim().is_empty()) else {
-        return problem(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "the capture has no recorded architecture",
-        );
-    };
-    if let Err(e) = signed::validate_arch_assignment(Some(arch), Some(&target_arch)) {
-        return problem(StatusCode::UNPROCESSABLE_ENTITY, e.to_string());
+    if let Err(e) = check_capture_arch(baseline.arch.as_deref(), &target_arch) {
+        return e.into_response();
     }
-    let now = s.clock.now();
-    match tokio::task::spawn_blocking(move || {
+    match compile_for_review(baseline, s.clock.now(), move |b, compilation| {
+        axum::Json(json!({
+            "baseline": b.summary(), "target_arch": target_arch, "compilation": compilation,
+        }))
+        .into_response()
+    })
+    .await
+    {
+        Ok(response) => response,
+        Err(r) => r.into_response(),
+    }
+}
+
+pub(super) fn parse_target_arch(target: &str) -> Result<String, Problem> {
+    let target = signed::normalise_arch(target);
+    if target.is_empty() || target.len() > 32 || target.chars().any(char::is_control) {
+        return Err(detailed_problem(
+            StatusCode::BAD_REQUEST,
+            "invalid target architecture",
+        ));
+    }
+    Ok(target)
+}
+
+pub(super) fn check_capture_arch(capture_arch: Option<&str>, target: &str) -> Result<(), Problem> {
+    let arch = capture_arch
+        .filter(|a| !a.trim().is_empty())
+        .ok_or_else(|| {
+            detailed_problem(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "the capture has no recorded architecture",
+            )
+        })?;
+    signed::validate_arch_assignment(Some(arch), Some(target))
+        .map_err(|e| detailed_problem(StatusCode::UNPROCESSABLE_ENTITY, e.to_string()))
+}
+
+// Keep compilation and consumption of large rule sets off the HTTP executor.
+pub(super) async fn compile_for_review<T: Send + 'static>(
+    baseline: Baseline,
+    now: Timestamp,
+    review: impl FnOnce(&Baseline, signed::TrustSourceCompilation) -> T + Send + 'static,
+) -> Result<T, Problem> {
+    tokio::task::spawn_blocking(move || {
         let mut failed = false;
         let compiled = signed::compile_trust_source(&baseline, &mut || {
             new_id(now).unwrap_or_else(|| {
@@ -565,26 +604,22 @@ async fn trust_source(
             })
         });
         if failed {
-            return problem(StatusCode::INTERNAL_SERVER_ERROR, "no rule IDs");
+            return Err(detailed_problem(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "no rule IDs",
+            ));
         }
-        match compiled {
-            Ok(compilation) => axum::Json(json!({
-                "baseline": baseline.summary(),
-                "target_arch": target_arch,
-                "compilation": compilation,
-            }))
-            .into_response(),
-            Err(e) => problem(StatusCode::UNPROCESSABLE_ENTITY, e.to_string()),
-        }
+        compiled
+            .map(|compilation| review(&baseline, compilation))
+            .map_err(|e| detailed_problem(StatusCode::UNPROCESSABLE_ENTITY, e.to_string()))
     })
     .await
-    {
-        Ok(response) => response,
-        Err(_) => problem(
+    .map_err(|_| {
+        detailed_problem(
             StatusCode::INTERNAL_SERVER_ERROR,
             "trust-source compilation failed",
-        ),
-    }
+        )
+    })?
 }
 
 async fn recommendations(

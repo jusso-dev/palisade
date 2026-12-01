@@ -3775,3 +3775,236 @@ async fn inventory_top_backfills_ten_thousand_devices_and_a_hundred_thousand_has
     tx.commit().await.unwrap();
     db.close().await;
 }
+
+#[tokio::test]
+async fn group_baseline_assignments_survive_upgrade_and_enforce_scope() {
+    use axum::{
+        body::{Body, to_bytes},
+        http::{Method, Request, StatusCode},
+    };
+    use palisade_proto::{
+        events::{TenantId, Uuid7},
+        pki::FixedClock,
+    };
+    use palisade_server::{
+        baseline::{
+            BaselineSource,
+            assignment::admin_routes,
+            store::{BaselineStore, PgBaselines},
+        },
+        token::{CreateTokenRequest, MemoryTokenStore, TokenStore},
+    };
+    use serde_json::{Value, json};
+    use std::sync::Arc;
+    use tower::ServiceExt as _;
+
+    let Some(f) = Fixture::new("assignment").await else {
+        return;
+    };
+    let mut owner = f.owner_conn().await;
+    db::migrator().run_to(14, &mut owner).await.unwrap();
+    owner.close().await.unwrap();
+    let (a, b, group, foreign) = (id(10), id(11), id(12), id(13));
+    seed(&f, id(1), a, group, "tenant-a").await;
+    seed(&f, id(1), b, foreign, "tenant-b").await;
+    let tenant = |id: Uuid| TenantId(Uuid7::from_bytes(*id.as_bytes()).unwrap());
+    let database = Database::connect_runtime(&f.settings).unwrap();
+    let sibling = id(14);
+    let mut tx = database.tenant_tx(&TenantScope::one(a)).await.unwrap();
+    sqlx::query(
+        "INSERT INTO palisade.computer_group (id, tenant_id, name) VALUES ($1, $2, 'sibling')",
+    )
+    .bind(sibling)
+    .bind(a)
+    .execute(tx.conn())
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    let store = PgBaselines::new(database.clone());
+    let mut complete = baseline(0x101, 1);
+    complete.partial = false;
+    let partial = baseline(0x102, 2);
+    let mut legacy = baseline(0x103, 3);
+    legacy.arch = None;
+    let mut offline = baseline(0x104, 4);
+    offline.partial = false;
+    offline.source = BaselineSource::OfflineScan;
+    let other = baseline(0x105, 1);
+    let mut unknown = baseline(0x107, 5);
+    unknown.arch = Some("unknown".into());
+    unknown.partial = false;
+    for base in [&complete, &partial, &legacy, &offline, &unknown] {
+        store.save(tenant(a), base).await.unwrap();
+    }
+    store.save(tenant(b), &other).await.unwrap();
+    f.migrate().await;
+    assert_eq!(
+        store.get(tenant(a), legacy.id).await.unwrap(),
+        Some(legacy.clone())
+    );
+
+    let now = complete.created_at;
+    let tokens = Arc::new(MemoryTokenStore::default());
+    let issue = |t, scopes| {
+        tokens
+            .issue(
+                CreateTokenRequest {
+                    tenant: tenant(t),
+                    env: "test".into(),
+                    scopes,
+                    description: "assignment test".into(),
+                    created_by: "operator".into(),
+                    expires_at: None,
+                },
+                now,
+            )
+            .unwrap()
+    };
+    let wide = issue(
+        a,
+        vec![
+            "baseline:tenant_write".into(),
+            "baseline:tenant_read".into(),
+        ],
+    );
+    let writer = issue(a, vec![format!("baseline:group_write:{group}")]);
+    let reader = issue(a, vec![format!("baseline:group_read:{group}")]);
+    let tenant_b = issue(
+        b,
+        vec![
+            "baseline:tenant_write".into(),
+            "baseline:tenant_read".into(),
+        ],
+    );
+    let app = |db| admin_routes(db, tokens.clone(), Arc::new(FixedClock(now)));
+    let call = |app: axum::Router, method: Method, group, token: Option<&str>, payload: Value| {
+        let mut req = Request::builder()
+            .method(method)
+            .uri(format!("/api/v1/groups/{group}/baseline"));
+        if let Some(bearer) = token {
+            req = req.header("authorization", format!("Bearer {bearer}"));
+        }
+        let req = req
+            .header("content-type", "application/json")
+            .body(Body::from(payload.to_string()))
+            .unwrap();
+        async move {
+            let res = app.oneshot(req).await.unwrap();
+            let status = res.status();
+            let bytes = to_bytes(res.into_body(), 8192).await.unwrap();
+            (status, serde_json::from_slice::<Value>(&bytes).ok())
+        }
+    };
+    let read = Some(reader.token.expose().as_str());
+    let write = Some(writer.token.expose().as_str());
+    let admin_a = Some(wide.token.expose().as_str());
+    let admin_b = Some(tenant_b.token.expose().as_str());
+    let router = app(database.clone());
+    let fetch = |g, t| call(router.clone(), Method::GET, g, t, Value::Null);
+    let put = |g, t, v| call(router.clone(), Method::PUT, g, t, v);
+    let reference = json!({"baseline_id":partial.id, "target_arch":" AMD64 "});
+    let trust = json!({"baseline_id":complete.id,"target_arch":"x86_64","mode":"trust_source"});
+    assert_eq!(
+        put(sibling, admin_a, reference.clone()).await.0,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(fetch(sibling, read).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(
+        put(sibling, write, trust.clone()).await.0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(fetch(group, None).await.0, StatusCode::UNAUTHORIZED);
+    assert_eq!(fetch(group, read).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(
+        put(group, read, reference.clone()).await.0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        put(foreign, write, reference.clone()).await.0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        put(foreign, admin_a, reference.clone()).await.0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        put(group, write, reference.clone()).await.0,
+        StatusCode::NO_CONTENT
+    );
+    let expected = json!({"group_id":group.to_string(),"baseline_id":partial.id,
+        "mode":"reference_only","target_arch":"x64","assigned_by":"operator"});
+    assert_eq!(
+        fetch(group, read).await,
+        (StatusCode::OK, Some(expected.clone()))
+    );
+    assert_eq!(fetch(group, admin_b).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(fetch(foreign, read).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(
+        put(
+            group,
+            write,
+            json!({"baseline_id":other.id,"target_arch":"x64"})
+        )
+        .await
+        .0,
+        StatusCode::NOT_FOUND
+    );
+    for invalid in [
+        json!({"baseline_id":complete.id,"target_arch":"arm64"}),
+        json!({"baseline_id":complete.id,"target_arch":"arm64","mode":"trust_source"}),
+        json!({"baseline_id":complete.id,"target_arch":""}),
+        json!({"baseline_id":legacy.id,"target_arch":"x64"}),
+        json!({"baseline_id":unknown.id,"target_arch":"unknown","mode":"trust_source"}),
+        json!({"baseline_id":partial.id,"target_arch":"x64","mode":"trust_source"}),
+        json!({"baseline_id":offline.id,"target_arch":"x64","mode":"trust_source"}),
+        json!({"baseline_id":complete.id,"target_arch":"x64","mode":"implicit"}),
+    ] {
+        assert!(put(group, write, invalid).await.0.is_client_error());
+    }
+    assert_eq!(fetch(group, read).await.1, Some(expected));
+    assert_eq!(put(group, write, trust).await.0, StatusCode::NO_CONTENT);
+    store.save(tenant(a), &baseline(0x106, 6)).await.unwrap();
+    database.close().await;
+
+    let reopened = Database::connect_runtime(&f.settings).unwrap();
+    let router = app(reopened.clone());
+    let saved = call(router.clone(), Method::GET, group, read, Value::Null)
+        .await
+        .1
+        .unwrap();
+    assert_eq!(saved["baseline_id"], json!(complete.id));
+    assert_eq!(saved["mode"], "trust_source");
+    let mut tx = reopened.tenant_tx(&TenantScope::one(a)).await.unwrap();
+    let published: i64 = sqlx::query_scalar("SELECT count(*) FROM palisade.published_policy")
+        .fetch_one(tx.conn())
+        .await
+        .unwrap();
+    assert_eq!(published, 0);
+    tx.commit().await.unwrap();
+    let mut tx = reopened.tenant_tx(&TenantScope::one(b)).await.unwrap();
+    let visible: i64 = sqlx::query_scalar("SELECT count(*) FROM palisade.group_baseline")
+        .fetch_one(tx.conn())
+        .await
+        .unwrap();
+    assert_eq!(visible, 0);
+    tx.commit().await.unwrap();
+    for (g, t, status) in [
+        (group, read, StatusCode::FORBIDDEN),
+        (sibling, write, StatusCode::FORBIDDEN),
+        (foreign, write, StatusCode::FORBIDDEN),
+        (group, admin_b, StatusCode::NOT_FOUND),
+        (group, write, StatusCode::NO_CONTENT),
+    ] {
+        assert_eq!(
+            call(router.clone(), Method::DELETE, g, t, Value::Null)
+                .await
+                .0,
+            status
+        );
+    }
+    assert_eq!(
+        call(router, Method::GET, group, read, Value::Null).await.0,
+        StatusCode::NOT_FOUND
+    );
+    reopened.close().await;
+}

@@ -39,6 +39,7 @@
 //! baselines and drift results built from one. A full per-device
 //! inventory report from the agent is a follow-up.
 
+pub mod assignment;
 pub mod drift;
 pub mod routes;
 pub mod signed;
