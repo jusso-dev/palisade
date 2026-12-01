@@ -20,6 +20,7 @@ palisade-server check-config  --config <PATH>   # validate, then print the effec
 palisade-server migrate up      --config <PATH> # apply pending migrations, then verify
 palisade-server migrate status  --config <PATH> # applied vs embedded migrations, as JSON
 palisade-server migrate verify  --config <PATH> # checksums and row-level security checks
+palisade-server inventory-top --config <PATH> --tenant <ID> [--group <ID>] [--limit 20]
 palisade-server version
 palisade-server dev-server <DIR> [--admin-port 8443] [--agent-port 8444]   # development only
 palisade-server dev-unlock <DIR> --device <ID> --op stop[,uninstall]      # development only
@@ -574,6 +575,13 @@ produce no finding.
 
 ## Prevalence, metering and rule hygiene
 
+`inventory-top` reads the configured database using its runtime login. After migration 0013,
+the command returns up to 20 files by default. Use `--limit` to request 1–100. It ranks each
+hash by the number of enrolled, unrevoked devices that have it in their active inventories.
+Multiple paths for one hash on a device count once. Completed snapshots,
+including linked template copies, contribute inventory presence. Execution counts are available
+through the separate metering report.
+
 `palisade_server::analytics` ([#76](https://github.com/jusso-dev/palisade/issues/76)) computes,
 from the evidence, the applications, the policy and agents' rule hit reports, with the time given
 by the caller:
@@ -582,22 +590,27 @@ by the caller:
   - devices present;
   - devices executed in the last 1, 7 and 30 days and ever;
   - users and executions in the last 7 and 30 days;
-  - first and last seen;
+  - first and last seen, first sightings per device and the current file approval in each enrolled group.
   - prevalence over the active devices (activity in the last 30 days), and rarity (`singleton`,
     or `rare` at 2 devices or fewer);
   - for applications, devices per version.
 - **Propagation**: unapproved or blocked files that reached at least 5 new devices, or 2% of
-  active devices (whichever is fewer), within 24 hours, with the spread timeline. A file counts
-  as unapproved when no policy is given.
+  active devices (whichever is fewer), within 24 hours, with the spread timeline. The group
+  query uses the published policy and reports newly seen files on identified servers after
+  checking earlier sightings across the tenant.
 - **Software meters** by hash, publisher and product, application, or file name (optionally under
-  a directory): executions by day, user and device, unique users and peak daily users, and CSV
-  export with formula-safe quoting. Module loads are not executions.
+  a directory). Reports include executions by day, user, device and enrolled group, unique
+  users, peak daily users and CSV export. Allowed summaries and repeats carry their reported
+  counts. A batch belongs to its last observation, and `boundary_occurrences` identifies counts
+  in batches crossing the requested interval. Enforced blocks, module loads and simulated
+  decisions contribute zero runs.
 - **Rule hygiene**:
   - hits in the last 7, 30 and 90 days, devices hit and last hit, merged across hit reports
     (snapshots are skipped);
   - flags: `unused` (no hit for 90 days; a rule with no report at all is unused), `stale` (past
-    `review_by`), `over_broad` and `redundant` (from the policy assistant), and `risky_coverage`
-    (allows a file the caller flags as risky).
+    `review_by`), `over_broad` and `redundant` (from the policy assistant), `exception_ageing`
+    (an enabled allow past expiry) and `risky_coverage` (covers a flagged file or an affected
+    catalogue version).
   - Hygiene **only flags**: retiring, deleting or extending is a person's bulk action through the
     policy lifecycle, recorded as one change.
 
