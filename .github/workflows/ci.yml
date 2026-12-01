@@ -605,6 +605,17 @@ jobs:
       # allowed, so the reports go to the job log and summary rather than
       # an upload.
       - run: cargo xtask vm hosted --current target/dist/current --next target/dist/next --out target/vm-results/hosted --corpus-command "cargo xtask gen-fileid-fixtures --require-osquery"
+      - name: Collect the public catalogue pilot inventory
+        if: github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'catalogue-pilot')
+        shell: powershell
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          $triple = if ($env:ARCH -eq 'arm64') { 'aarch64-pc-windows-msvc' } else { 'x86_64-pc-windows-msvc' }
+          $output = Join-Path $env:RUNNER_TEMP 'catalogue-inventory.jsonl'
+          $device = "gha-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT-$env:ARCH"
+          & ./.github/scripts/collect-windows-pilot.ps1 -DeviceId $device -OutputFile $output -Pal "target/$triple/release/pal.exe" -AnchorDir 'target/vm-results/hosted/corpus/work/roots'
+          Get-Content -LiteralPath $output -Encoding UTF8 | ForEach-Object { Write-Output "catalogue-observation: $_" }
       - name: The harness report
         if: always()
         shell: bash

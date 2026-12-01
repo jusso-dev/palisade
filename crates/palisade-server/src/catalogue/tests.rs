@@ -636,3 +636,10 @@ async fn admin_import_requires_permission_and_accepts_only_the_reviewed_revision
     assert!(accepted["state"]["pending"].is_null());
     assert_eq!(accepted["revision"], 2);
 }
+
+#[test]
+fn released_catalogue_schema_matches_the_importer() {
+    let released: Value =
+        serde_json::from_str(include_str!("../../../../schemas/catalogue/v1.json")).unwrap();
+    assert_eq!(released, *schemars::schema_for!(Catalogue).as_value());
+}

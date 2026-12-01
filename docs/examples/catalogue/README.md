@@ -11,6 +11,16 @@ The risk score (1 to 10) comes from the documented factors (see the server READM
 hold their recommendations for a second approver. The catalogue only suggests: matching an
 entry never allows anything.
 
+## Building and validating an offline release
+
+Run `cargo xtask catalogue validate <source>` in CI for the data repository. Use
+`cargo xtask catalogue build <source>` to emit the release JSON. Both accept a complete
+catalogue file or a source directory. In a source directory, `catalogue.yaml` contains
+`format`, `version` and `date`. Put one entry in `entries/<category>/<id>.yaml`. The
+[release schema](../../../schemas/catalogue/v1.json) describes the compiled JSON. The
+compiler verifies the path against the entry, rejects unknown fields and duplicate keys,
+checks references across categories, and emits entries in ID order.
+
 ## Contributing a data entry
 
 Keep named products, evidence and their attribution in the separately licensed data
@@ -30,3 +40,21 @@ Measure pilot coverage over distinct application–device observations, includin
 and ambiguities in the denominator. Check a sample of 200 matched observations against
 labels fixed independently of the matcher. Keep source releases, sampling method and
 ambiguous ownership with the report so another maintainer can reproduce the result.
+
+Run `cargo xtask catalogue pilot RELEASE INVENTORY.json LABELS.json` to score a pilot.
+Inventory rows have `device`, `application` (a stable installation identifier) and
+`files` (the observed `pal fileid inspect` JSON records). Include installed applications
+with no identifiable files as rows with an empty file list. Label rows have the same
+device and application identifiers, the independently established entry ID or null in
+`entry`, and the evidence reference in `source`. Each input is a JSON array.
+
+The report counts each installation once and lists the selected matches with their labels.
+It exits successfully when coverage reaches 70% and all 200 selected matches have a correct,
+sourced label. The sample order hashes the device and installation IDs with a fixed seed,
+so reordering input or adding labels does not change which matches are checked.
+
+For a fresh hosted Windows inventory, apply the `catalogue-pilot` PR label before
+starting CI. Both package jobs record one JSON object per `catalogue-observation: ` log
+line after the harness. The metadata row identifies the image and collection counts.
+Registration rows retain unresolved installers, updates and components. File rows carry
+native evidence and the CLI's observed identity for later independent labelling.

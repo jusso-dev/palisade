@@ -1494,6 +1494,7 @@ dependencies = [
  "palisade-proto",
  "ring",
  "rustls",
+ "schemars",
  "serde",
  "serde_json",
  "sha2",

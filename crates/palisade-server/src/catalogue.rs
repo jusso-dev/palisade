@@ -27,7 +27,9 @@
 
 mod advisory;
 pub use advisory::{Advisory, VersionRisk};
+pub(crate) mod pilot;
 pub mod routes;
+pub(crate) mod source;
 pub mod store;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -51,7 +53,19 @@ pub const MAX_LIST: usize = 256;
 pub const MAX_TEXT: usize = 4096;
 
 /// The fixed category taxonomy.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    Serialize,
+    Deserialize,
+    schemars::JsonSchema,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum Category {
     /// Web browsers.
@@ -127,7 +141,9 @@ impl Category {
 }
 
 /// An entry's lifecycle.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum EntryStatus {
     /// Maintained.
@@ -140,7 +156,7 @@ pub enum EntryStatus {
 }
 
 /// A signer the entry's files carry.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Signer {
     /// The publisher name a trusted signature reports.
@@ -151,7 +167,7 @@ pub struct Signer {
 }
 
 /// A packaged app's identity.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Package {
     /// The package family name.
@@ -161,7 +177,7 @@ pub struct Package {
 }
 
 /// An installer's identity.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Installer {
     /// Windows Installer `UpgradeCode`s, braced GUIDs.
@@ -171,7 +187,7 @@ pub struct Installer {
 }
 
 /// How to identify the application's files.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct Identification {
     /// Signers.
@@ -189,7 +205,7 @@ pub struct Identification {
 }
 
 /// A rule template an organisation may turn into its own rule.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum RuleTemplate {
     /// Signer, product and a minimum version.
@@ -202,7 +218,7 @@ pub enum RuleTemplate {
 
 /// The documented risk factors. Each graded factor runs from 0 (none) to 3
 /// (high).
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct RiskFactors {
     /// Can control the machine remotely.
@@ -300,7 +316,7 @@ pub fn combined(risk: u8, business: u8) -> u8 {
 }
 
 /// A business value rating.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct BusinessValue {
     /// 1 to 10.
@@ -310,7 +326,7 @@ pub struct BusinessValue {
 }
 
 /// One catalogue entry.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Entry {
     /// A reverse-DNS style slug, such as `org.example.editor`.
@@ -366,7 +382,7 @@ pub struct Entry {
 }
 
 /// A catalogue version.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Catalogue {
     /// [`FORMAT`].

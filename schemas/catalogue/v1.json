@@ -1,0 +1,580 @@
+{
+  "$defs": {
+    "Advisory": {
+      "additionalProperties": false,
+      "description": "One CVE affecting an inclusive range of numeric Windows product versions.",
+      "properties": {
+        "cpe": {
+          "description": "Exact CPE dictionary identifier listed on the entry.",
+          "type": "string"
+        },
+        "cve": {
+          "description": "Canonical CVE identifier.",
+          "type": "string"
+        },
+        "cvss_tenths": {
+          "description": "CVSS base score multiplied by ten, from 0 to 100.",
+          "format": "uint8",
+          "maximum": 255,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "first": {
+          "description": "First affected product version.",
+          "type": "string"
+        },
+        "last": {
+          "description": "Last affected product version, inclusive. Equal bounds describe one version.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "cpe",
+        "cve",
+        "cvss_tenths",
+        "first",
+        "last"
+      ],
+      "type": "object"
+    },
+    "BusinessValue": {
+      "additionalProperties": false,
+      "description": "A business value rating.",
+      "properties": {
+        "rationale": {
+          "description": "Why.",
+          "type": "string"
+        },
+        "score": {
+          "description": "1 to 10.",
+          "format": "uint8",
+          "maximum": 255,
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "score",
+        "rationale"
+      ],
+      "type": "object"
+    },
+    "Category": {
+      "description": "The fixed category taxonomy.",
+      "oneOf": [
+        {
+          "const": "browser",
+          "description": "Web browsers.",
+          "type": "string"
+        },
+        {
+          "const": "productivity",
+          "description": "Office suites and productivity.",
+          "type": "string"
+        },
+        {
+          "const": "communication",
+          "description": "Chat, mail and meetings.",
+          "type": "string"
+        },
+        {
+          "const": "developer_tools",
+          "description": "Developer tools.",
+          "type": "string"
+        },
+        {
+          "const": "interpreters_runtimes",
+          "description": "Interpreters and runtimes.",
+          "type": "string"
+        },
+        {
+          "const": "remote_access",
+          "description": "Remote access and remote management.",
+          "type": "string"
+        },
+        {
+          "const": "vpn_network",
+          "description": "VPN and network tools.",
+          "type": "string"
+        },
+        {
+          "const": "password_managers",
+          "description": "Password managers.",
+          "type": "string"
+        },
+        {
+          "const": "file_transfer",
+          "description": "File transfer and sync.",
+          "type": "string"
+        },
+        {
+          "const": "archivers",
+          "description": "Archivers.",
+          "type": "string"
+        },
+        {
+          "const": "media",
+          "description": "Media.",
+          "type": "string"
+        },
+        {
+          "const": "security_tools",
+          "description": "Security tools.",
+          "type": "string"
+        },
+        {
+          "const": "system_utilities",
+          "description": "System utilities.",
+          "type": "string"
+        },
+        {
+          "const": "admin_tools",
+          "description": "Administration tools.",
+          "type": "string"
+        },
+        {
+          "const": "ai_assistants",
+          "description": "AI assistants and agents.",
+          "type": "string"
+        },
+        {
+          "const": "games",
+          "description": "Games.",
+          "type": "string"
+        },
+        {
+          "const": "virtualisation",
+          "description": "Virtualisation and containers.",
+          "type": "string"
+        },
+        {
+          "const": "database_tools",
+          "description": "Database tools.",
+          "type": "string"
+        },
+        {
+          "const": "printing",
+          "description": "Printing and imaging.",
+          "type": "string"
+        },
+        {
+          "const": "drivers_hardware",
+          "description": "Drivers and hardware utilities.",
+          "type": "string"
+        },
+        {
+          "const": "shared_runtime",
+          "description": "Shared runtime components.",
+          "type": "string"
+        },
+        {
+          "const": "installers_updaters",
+          "description": "Installers and updaters.",
+          "type": "string"
+        },
+        {
+          "const": "potentially_unwanted",
+          "description": "Potentially unwanted software.",
+          "type": "string"
+        },
+        {
+          "const": "known_malicious",
+          "description": "Known malicious tools, for deny templates only.",
+          "type": "string"
+        },
+        {
+          "const": "other",
+          "description": "Anything else.",
+          "type": "string"
+        }
+      ]
+    },
+    "Entry": {
+      "additionalProperties": false,
+      "description": "One catalogue entry.",
+      "properties": {
+        "advisories": {
+          "description": "Offline CPE-to-CVE mappings reviewed with this catalogue version.",
+          "items": {
+            "$ref": "#/$defs/Advisory"
+          },
+          "type": "array"
+        },
+        "business_value": {
+          "$ref": "#/$defs/BusinessValue",
+          "description": "The business value."
+        },
+        "category": {
+          "$ref": "#/$defs/Category",
+          "description": "Its category."
+        },
+        "cpe": {
+          "description": "CPE 2.3 names, for vulnerability mapping.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "homepage": {
+          "description": "Its homepage.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "id": {
+          "description": "A reverse-DNS style slug, such as `org.example.editor`.",
+          "type": "string"
+        },
+        "identification": {
+          "$ref": "#/$defs/Identification",
+          "description": "How its files are identified."
+        },
+        "last_reviewed": {
+          "description": "When it was last reviewed, `YYYY-MM-DD`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "maintainers": {
+          "description": "Maintainers.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "members": {
+          "description": "Shared components and dependency entries, by ID.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "name": {
+          "description": "The application's name.",
+          "type": "string"
+        },
+        "notes": {
+          "description": "Notes.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "platforms": {
+          "description": "`x64`, `arm64`.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "recommended_rules": {
+          "description": "The rule forms an organisation may create from it.",
+          "items": {
+            "$ref": "#/$defs/RuleTemplate"
+          },
+          "type": "array"
+        },
+        "references": {
+          "description": "References.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "risk": {
+          "$ref": "#/$defs/RiskFactors",
+          "description": "The risk factors."
+        },
+        "status": {
+          "$ref": "#/$defs/EntryStatus",
+          "default": "active",
+          "description": "Its status."
+        },
+        "subcategories": {
+          "description": "Free subcategories.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "vendor": {
+          "description": "Its vendor.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "name",
+        "vendor",
+        "category",
+        "identification",
+        "risk",
+        "business_value"
+      ],
+      "type": "object"
+    },
+    "EntryStatus": {
+      "description": "An entry's lifecycle.",
+      "oneOf": [
+        {
+          "const": "active",
+          "description": "Maintained.",
+          "type": "string"
+        },
+        {
+          "const": "deprecated",
+          "description": "Kept for matching; no longer maintained.",
+          "type": "string"
+        },
+        {
+          "const": "end_of_life",
+          "description": "The product is past its end of life.",
+          "type": "string"
+        }
+      ]
+    },
+    "Identification": {
+      "additionalProperties": false,
+      "description": "How to identify the application's files.",
+      "properties": {
+        "installers": {
+          "default": [],
+          "description": "Installers.",
+          "items": {
+            "$ref": "#/$defs/Installer"
+          },
+          "type": "array"
+        },
+        "main_executables": {
+          "default": [],
+          "description": "Original file names of the main executables (a hint, never a match).",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "min_supported_version": {
+          "default": null,
+          "description": "The lowest version still supported by its publisher.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "packages": {
+          "default": [],
+          "description": "Packages.",
+          "items": {
+            "$ref": "#/$defs/Package"
+          },
+          "type": "array"
+        },
+        "products": {
+          "default": [],
+          "description": "Exact product names, used together with a signer.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "signers": {
+          "default": [],
+          "description": "Signers.",
+          "items": {
+            "$ref": "#/$defs/Signer"
+          },
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
+    "Installer": {
+      "additionalProperties": false,
+      "description": "An installer's identity.",
+      "properties": {
+        "publisher": {
+          "description": "The installer's signer publisher.",
+          "type": "string"
+        },
+        "upgrade_codes": {
+          "description": "Windows Installer `UpgradeCode`s, braced GUIDs.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "upgrade_codes",
+        "publisher"
+      ],
+      "type": "object"
+    },
+    "Package": {
+      "additionalProperties": false,
+      "description": "A packaged app's identity.",
+      "properties": {
+        "pfn": {
+          "description": "The package family name.",
+          "type": "string"
+        },
+        "publisher": {
+          "description": "The package publisher (the signer's publisher name).",
+          "type": "string"
+        }
+      },
+      "required": [
+        "pfn",
+        "publisher"
+      ],
+      "type": "object"
+    },
+    "RiskFactors": {
+      "additionalProperties": false,
+      "description": "The documented risk factors. Each graded factor runs from 0 (none) to 3\n(high).",
+      "properties": {
+        "admin_required": {
+          "default": false,
+          "description": "Needs administrator rights.",
+          "type": "boolean"
+        },
+        "code_execution_surface": {
+          "default": 0,
+          "description": "Runs code: interpreters, plugins, macros.",
+          "format": "uint8",
+          "maximum": 255,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "credential_access": {
+          "default": 0,
+          "description": "Reads or stores credentials.",
+          "format": "uint8",
+          "maximum": 255,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "data_exfil_potential": {
+          "default": 0,
+          "description": "Can move data off the machine.",
+          "format": "uint8",
+          "maximum": 255,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "eol_status": {
+          "default": false,
+          "description": "The product is past its end of life.",
+          "type": "boolean"
+        },
+        "known_exploited_vulns": {
+          "default": 0,
+          "description": "Known vulnerabilities exploited in the wild.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "remote_control_capability": {
+          "default": 0,
+          "description": "Can control the machine remotely.",
+          "format": "uint8",
+          "maximum": 255,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "signing_hygiene": {
+          "default": 0,
+          "description": "How poor its signing practice is (0 good, 3 unsigned or erratic).",
+          "format": "uint8",
+          "maximum": 255,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "update_cadence": {
+          "default": 0,
+          "description": "How slowly updates arrive (0 fast, 3 rarely).",
+          "format": "uint8",
+          "maximum": 255,
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "type": "object"
+    },
+    "RuleTemplate": {
+      "description": "A rule template an organisation may turn into its own rule.",
+      "oneOf": [
+        {
+          "const": "publisher_product_version",
+          "description": "Signer, product and a minimum version.",
+          "type": "string"
+        },
+        {
+          "const": "publisher_product",
+          "description": "Signer and product.",
+          "type": "string"
+        },
+        {
+          "const": "package_family",
+          "description": "Package family name with its publisher.",
+          "type": "string"
+        }
+      ]
+    },
+    "Signer": {
+      "additionalProperties": false,
+      "description": "A signer the entry's files carry.",
+      "properties": {
+        "publisher": {
+          "description": "The publisher name a trusted signature reports.",
+          "type": "string"
+        },
+        "tbs_hash": {
+          "description": "The leaf certificate's TBS hash (SHA-256 hex), when pinned.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "publisher"
+      ],
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "A catalogue version.",
+  "properties": {
+    "date": {
+      "description": "Its release date, `YYYY-MM-DD`.",
+      "type": "string"
+    },
+    "entries": {
+      "description": "The entries.",
+      "items": {
+        "$ref": "#/$defs/Entry"
+      },
+      "type": "array"
+    },
+    "format": {
+      "description": "[`FORMAT`].",
+      "type": "string"
+    },
+    "version": {
+      "description": "The catalogue's semantic version.",
+      "type": "string"
+    }
+  },
+  "required": [
+    "format",
+    "version",
+    "date",
+    "entries"
+  ],
+  "title": "Catalogue",
+  "type": "object"
+}

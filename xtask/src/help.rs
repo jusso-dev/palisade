@@ -71,8 +71,8 @@ mod tests {
     #[test]
     fn every_command_help_is_snapshotted() {
         let paths = command_paths();
-        // The top level, 31 commands and 17 sub-commands.
-        assert_eq!(paths.len(), 49, "{paths:?}");
+        // The top level, 32 commands and 20 sub-commands.
+        assert_eq!(paths.len(), 53, "{paths:?}");
         for path in paths {
             let name = if path.is_empty() {
                 "help".to_owned()

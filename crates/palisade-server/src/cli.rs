@@ -44,6 +44,11 @@ enum Command {
     CheckConfig,
     /// Print the version.
     Version,
+    /// Compile or validate an offline catalogue source with the server's importer.
+    Catalogue {
+        #[command(subcommand)]
+        action: CatalogueAction,
+    },
     /// Manage the database schema. Uses the `[database.migration]` login
     /// (the schema owner) for `up`, and either login for the others.
     Migrate {
@@ -54,7 +59,7 @@ enum Command {
     /// serve enrolment (admin listener), check-in and event upload (agent
     /// listener) on loopback with an in-memory store. Prints the
     /// registration code and the CA pin for the agent, and appends uploaded
-    /// events to DIR/events.jsonl. Nothing survives a restart (#223, #334).
+    /// events to DIR/events.jsonl. Enrolments are ephemeral (#223, #334).
     DevServer {
         /// Where to write the TLS files and the server configuration.
         dir: PathBuf,
@@ -87,6 +92,31 @@ enum Command {
     },
 }
 
+#[derive(Debug, Subcommand)]
+enum CatalogueAction {
+    /// Check observed coverage and a deterministic 200-match sample against independent labels.
+    Pilot {
+        /// Accepted catalogue source or compiled release.
+        source: PathBuf,
+        /// JSON array of distinct device/application observations.
+        inventory: PathBuf,
+        /// Separate JSON array of independently sourced labels.
+        labels: PathBuf,
+    },
+    /// Write the JSON Schema for a compiled catalogue to standard output.
+    Schema,
+    /// Validate one catalogue file or a catalogue source directory.
+    Validate {
+        /// Catalogue YAML/JSON file or source directory.
+        source: PathBuf,
+    },
+    /// Print the deterministic release JSON for an offline catalogue.
+    Build {
+        /// Catalogue YAML/JSON file or source directory.
+        source: PathBuf,
+    },
+}
+
 #[derive(Debug, Clone, Copy, Subcommand)]
 enum MigrateAction {
     /// Apply every pending migration, then verify the schema.
@@ -108,6 +138,36 @@ pub fn run() -> ExitCode {
             println!("palisade-server {}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
         }
+        Command::Catalogue {
+            action:
+                CatalogueAction::Pilot {
+                    source,
+                    inventory,
+                    labels,
+                },
+        } => match crate::catalogue::pilot::run(&source, &inventory, &labels) {
+            Ok(true) => ExitCode::SUCCESS,
+            Ok(false) => ExitCode::FAILURE,
+            Err(e) => {
+                eprintln!("error: {e}");
+                ExitCode::FAILURE
+            }
+        },
+        Command::Catalogue {
+            action: CatalogueAction::Schema,
+        } => {
+            println!(
+                "{:#}",
+                schemars::schema_for!(crate::catalogue::Catalogue).as_value()
+            );
+            ExitCode::SUCCESS
+        }
+        Command::Catalogue {
+            action: CatalogueAction::Build { source },
+        } => catalogue_source(&source, true),
+        Command::Catalogue {
+            action: CatalogueAction::Validate { source },
+        } => catalogue_source(&source, false),
         Command::CheckConfig => check_config(cli.config.as_deref()),
         Command::Serve => serve(cli.config.as_deref()),
         Command::Migrate { action } => migrate(cli.config.as_deref(), action),
@@ -126,6 +186,21 @@ pub fn run() -> ExitCode {
         ),
         Command::DevUnlock { dir, device, op } => dev_unlock(&dir, &device, &op),
     }
+}
+
+fn catalogue_source(source: &Path, build: bool) -> ExitCode {
+    let result = crate::catalogue::source::load(source).and_then(|catalogue| {
+        if build {
+            let json = serde_json::to_string_pretty(&catalogue).map_err(|e| e.to_string())?;
+            println!("{json}");
+        }
+        Ok(())
+    });
+    if let Err(e) = result {
+        eprintln!("error: {e}");
+        return ExitCode::FAILURE;
+    }
+    ExitCode::SUCCESS
 }
 
 fn dev_unlock(dir: &Path, device: &str, ops: &[String]) -> ExitCode {
