@@ -717,9 +717,38 @@ The workload hashes 64 generated 1 MiB files through the inventory engine and re
 identities in SQLite. After the first hash, it supplies a recent-input sample to the governor.
 It times 50 fresh foreground test processes during that pause and 50 each before and after the
 scan. It reports median and p95 launch time, resumes the checkpoint, and verifies all 64 hashes.
-The volume listing and input signal are fixtures. Reference acceptance also needs interactive
-Windows launches during the native baseline, an eight-hour workstation run, and a two-hour
-server run with ETW loss counters.
+The volume listing and input signal are fixtures.
+
+The **Benchmarks** workflow accepts `windows_foreground_only=true` on a manual dispatch.
+That selection runs one x64 Windows job. It builds the release agent and measures a short
+headless document workload on the hosted machine. The job retains the full JSON in its
+log and step summary, including measured regressions and partial results from failed runs.
+
+For the foreground reference test, use an elevated terminal on a disposable Windows
+workstation with a logged-on user and no agent running. Build the same release binary and run:
+
+```powershell
+cargo build --release --locked --bin palisade-agent
+python.exe -I .github/scripts/windows-foreground-perf.py --agent target/release/palisade-agent.exe --mode interactive --samples 40 --out target/interactive-foreground.json --disposable
+```
+
+Each trial opens the same generated document in a fresh Windows PowerShell process. In
+interactive mode the form refreshes its text and emits its ready timestamp. In headless
+mode the process emits the timestamp after reading the document. The parent times
+process creation to readiness using the Windows performance counter. One warm-up precedes
+20 baseline launches, 40 with the agent, and 20 after the agent stops. All three
+phases space launches at least one second apart. Interactive trials
+require input in the measuring session within the previous 30 seconds. Let the initial
+scan read candidate files, then use the desktop when the tool reports that the scan started.
+
+The agent uses fresh storage and no enrolment. Read-only queries verify that the same volume
+has an unfinished initial scan with observed files throughout the active trials. Both
+nearest-rank p50 and p95 must increase by less than 10% over the pooled baseline. The JSON
+includes each launch, the before/after percentiles, scan checkpoints, binary and workload
+digests, and the workflow commit and run IDs where available. The short-interval CPU figure
+divides the agent's user and kernel CPU time by elapsed time and logical processors. Its
+p99 working set uses OS samples at launch boundaries. The eight-hour office workload and
+two-hour server build with ETW loss counts still require separate reference-host runs.
 
 On Windows the governor samples every five seconds. It pauses background scans when any active
 interactive session recorded input in the past 30 seconds. The governor compares the
