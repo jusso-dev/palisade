@@ -35,7 +35,8 @@ tonic = { workspace = true, optional = true }
 tonic-prost = { workspace = true, optional = true }
 
 [features]
-grpc = ["dep:prost", "dep:tonic", "dep:tonic-prost"]
+local-ipc = ["dep:prost"]
+grpc = ["local-ipc", "dep:tonic", "dep:tonic-prost"]
 # Certificate and CRL issuance for the internal CA (#224): the server and the
 # offline ceremony tool enable it. The agent does not, so it never links the
 # issuance code.

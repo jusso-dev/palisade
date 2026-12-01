@@ -106,6 +106,53 @@ fn verify_index(file: &File, wide_path: &[u16], index: u32) -> (u32, u32) {
     (status.cast_unsigned(), secondary)
 }
 
+/// Identity measured from one opened executable with a valid embedded primary signature.
+pub struct SignedImage {
+    /// Common name of the verified signer.
+    pub publisher: String,
+    /// SHA-256 of the complete file.
+    pub sha256: [u8; 32],
+    /// Verified signer's public key fingerprint for comparison with a trusted image.
+    pub signer_spki: String,
+}
+
+/// Read from the start of a newly opened image. Bound both allocation and bytes read.
+pub fn signed_image(file: &File, require_sha2: bool) -> Option<SignedImage> {
+    use crate::authenticode::{AttributeKind, CertSummary, VerifyOptions, verify_pe};
+    use std::io::Read;
+    const MAX_IMAGE: u64 = 128 << 20;
+    let metadata = file.metadata().ok()?;
+    if !metadata.is_file() || metadata.len() > MAX_IMAGE {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_IMAGE + 1).read_to_end(&mut bytes).ok()?;
+    if bytes.len() as u64 > MAX_IMAGE {
+        return None;
+    }
+    let report = verify_pe(&bytes, &VerifyOptions::default()).ok()?;
+    let signature = report.primary_signature()?;
+    if require_sha2 && !(signature.digest_alg?.is_sha2() && signature.signer_digest_alg?.is_sha2())
+    {
+        return None;
+    }
+    let der = signature
+        .certs_in_blob
+        .get(signature.signer.as_ref()?.signer_cert)?;
+    let cert = CertSummary::from_der(der).ok()?;
+    let mut names = cert.subject.values(AttributeKind::CommonName);
+    let name = names.next()?;
+    if name.lossy || names.next().is_some() {
+        return None;
+    }
+    let publisher = name.value.clone();
+    Some(SignedImage {
+        publisher,
+        sha256: <sha2::Sha256 as sha2::Digest>::digest(&bytes).into(),
+        signer_spki: cert.spki_sha256.clone(),
+    })
+}
+
 /// Asks the OS about every embedded signature it reads in `file`, whose
 /// path is `path`: the primary signature (index 0), then each of the
 /// secondary signatures nested in it, up to

@@ -143,10 +143,11 @@ fn descriptor(sddl: &str) -> io::Result<LocalBuf> {
     Ok(owned)
 }
 
-const PIPE_SDDL: &str = "O:SYG:SYD:P(A;;GA;;;SY)(A;;0x00100003;;;IU)";
+const PIPE_SDDL: &str = "O:SYG:SYD:P(A;;GA;;;SY)(A;;0x00120003;;;IU)";
 
 /// Creates the service endpoint under the local-only, connect-only DACL.
-/// Interactive clients open with FILE_READ_DATA | FILE_WRITE_DATA | SYNCHRONIZE.
+/// Interactive clients open with FILE_READ_DATA | FILE_WRITE_DATA | READ_CONTROL | SYNCHRONIZE.
+/// READ_CONTROL lets them verify the owner of this exact connected instance.
 /// FILE_APPEND_DATA aliases FILE_CREATE_PIPE_INSTANCE and must never be granted.
 pub(crate) fn diagnostic_pipe(
     first: bool,
@@ -249,7 +250,7 @@ mod tests {
         assert_eq!(acl[0].sid, Some(well_known::LOCAL_SYSTEM));
         assert_eq!(acl[0].mask, 0x1000_0000); // GENERIC_ALL
         assert_eq!(acl[1].sid, Some(well_known::INTERACTIVE));
-        assert_eq!(acl[1].mask, 0x0010_0003);
+        assert_eq!(acl[1].mask, 0x0012_0003);
     }
 
     #[test]

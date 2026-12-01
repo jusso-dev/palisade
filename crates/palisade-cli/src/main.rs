@@ -5,6 +5,7 @@ use std::{ffi::OsString, path::PathBuf, process::ExitCode};
 
 use clap::{Parser, Subcommand};
 
+mod diagnostics;
 mod fileid;
 mod inbox;
 mod output;
@@ -56,6 +57,18 @@ enum Command {
 enum AgentCommand {
     /// Explain the installed policy's decision for a file.
     Explain(ExplainArgs),
+    /// Read the coarse live service state from the local Windows diagnostic pipe.
+    Status {
+        /// Print the state as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Read live subsystem checks with the installed signed CLI as an elevated administrator.
+    Subsystems {
+        /// Print state, check status and restart counts as JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// Show the latest redacted health snapshot and return its health exit code.
     Health {
         /// Print the exit code and snapshot as JSON.
@@ -155,6 +168,12 @@ fn main() -> ExitCode {
             eprintln!("Cannot run the installed agent: {error}");
             ExitCode::FAILURE
         }),
+        Command::Agent {
+            command: AgentCommand::Status { json },
+        } => diagnostics::run(palisade_proto::local::Request::Status, json),
+        Command::Agent {
+            command: AgentCommand::Subsystems { json },
+        } => diagnostics::run(palisade_proto::local::Request::Subsystems, json),
         Command::Inbox(args) => args.run(),
         Command::Scan(args) => scan::run(args),
         Command::Update { command } => update::run(command),

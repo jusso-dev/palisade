@@ -8,6 +8,20 @@ manifests ([#226](https://github.com/jusso-dev/palisade/issues/226)). The policy
 and administration commands are tracked in
 [#15](https://github.com/jusso-dev/palisade/issues/15).
 
+## Live agent diagnostics
+
+On Windows, run `pal agent status [--json]` for the live service state. An
+elevated administrator or LocalSystem can run the installed
+`pal agent subsystems [--json]` for the current subsystem names, checks and
+restart counts. A successful read returns 0, including a report of a degraded
+service. A failed or denied read returns 1 and writes its error to stderr.
+
+The client verifies the service and CLI signatures, the SCM process and the
+owner of the connected pipe before sending a request. Unsigned development
+installs and offline devices can use `pal agent health [--json]` or
+`palisade-agent --status [--json]` to read the latest saved health snapshot
+with its existing health exit code.
+
 ## Commands
 
 ```text

@@ -229,9 +229,11 @@ Read diagnostics from the installed endpoint agent
 Usage: pal agent <COMMAND>
 
 Commands:
-  explain  Explain the installed policy's decision for a file
-  health   Show the latest redacted health snapshot and return its health exit code
-  help     Print this message or the help of the given subcommand(s)
+  explain     Explain the installed policy's decision for a file
+  status      Read the coarse live service state from the local Windows diagnostic pipe
+  subsystems  Read live subsystem checks with the installed signed CLI as an elevated administrator
+  health      Show the latest redacted health snapshot and return its health exit code
+  help        Print this message or the help of the given subcommand(s)
 
 Options:
   -h, --help  Print help
@@ -246,6 +248,30 @@ Usage: pal agent health [OPTIONS]
 
 Options:
       --json  Print the exit code and snapshot as JSON
+  -h, --help  Print help
+```
+
+## `pal agent status`
+
+```text
+Read the coarse live service state from the local Windows diagnostic pipe
+
+Usage: pal agent status [OPTIONS]
+
+Options:
+      --json  Print the state as JSON
+  -h, --help  Print help
+```
+
+## `pal agent subsystems`
+
+```text
+Read live subsystem checks with the installed signed CLI as an elevated administrator
+
+Usage: pal agent subsystems [OPTIONS]
+
+Options:
+      --json  Print state, check status and restart counts as JSON
   -h, --help  Print help
 ```
 

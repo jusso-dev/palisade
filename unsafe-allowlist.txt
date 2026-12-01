@@ -35,5 +35,7 @@ crates/palisade-tray/src/ffi.rs
 crates/palisade-fileid/src/win/security.rs
 # File and volume calls for the Windows backend (#46, #54).
 crates/palisade-fileid/src/win/sys.rs
+# Handle-bound local pipe server identity and overlapped client transport (#220).
+crates/palisade-fileid/src/win/pipe.rs
 # The OS trust-verification cross-check (#48).
 crates/palisade-fileid/src/win/trust.rs

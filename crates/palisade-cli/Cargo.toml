@@ -20,7 +20,7 @@ clap = { workspace = true }
 # `content-rules`: the deep tier's content tags (#44).
 palisade-fileid = { workspace = true, features = ["content-rules"] }
 # The signed update manifest and its keys (`pal update`, #226).
-palisade-proto = { workspace = true }
+palisade-proto = { workspace = true, features = ["local-ipc"] }
 serde_json = { workspace = true }
 # Wipes the update-signing key once it is used.
 zeroize = { workspace = true }
@@ -32,9 +32,12 @@ libc = { workspace = true }
 # On Windows, the OS-backed reads: the final path, the mark-of-the-web, the
 # file system context and the OS trust cross-check.
 [target.'cfg(windows)'.dependencies]
-palisade-fileid = { workspace = true, features = ["content-rules", "os-trust"] }
+palisade-fileid = { workspace = true, features = ["content-rules", "os-trust", "pipe-client"] }
+tokio = { workspace = true, features = ["rt", "time", "io-util", "net"] }
+windows-service = { workspace = true }
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt", "io-util"] }
 # Re-encodes a manifest payload in the `pal update` tamper test.
 base64 = { workspace = true }
 # Builds the identity corpus of `palisade-fileid` at test time (its test CA

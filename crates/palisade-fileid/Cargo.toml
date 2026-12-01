@@ -36,6 +36,8 @@ os-trust = [
 ]
 # Handle-based security descriptors without the OS trust or WinRT backends.
 file-security = ["dep:windows-sys"]
+# Handle-bound server identity and overlapped local pipe I/O for the operator CLI.
+pipe-client = ["os-trust", "dep:tokio", "windows-sys/Win32_System_Pipes"]
 # Content tagging (`palisade_fileid::tags`, #44): the built-in tag set and
 # organisation pattern rules. Off by default; the agent runs it off the
 # identity hot path.
@@ -66,6 +68,7 @@ libc = { workspace = true }
 
 # Optional native Windows APIs.
 [target.'cfg(windows)'.dependencies]
+tokio = { workspace = true, optional = true, features = ["net"] }
 # The package manager's WinRT interface (`PackageManager.FindPackages`,
 # `FindUsers`), for `win::package_manager` only: every user's packages, the
 # stub flag and each package's users (#333). The flat Win32 API sees only

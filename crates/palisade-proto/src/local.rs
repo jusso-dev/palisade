@@ -1,7 +1,7 @@
 //! M1 read-only diagnostic pipe. One request and one response per connection.
 //! Each protobuf payload is prefixed by its length as a little-endian u32.
 
-#[cfg(feature = "grpc")]
+#[cfg(feature = "local-ipc")]
 use prost::Message;
 
 /// Local SCM service endpoint.
@@ -40,7 +40,7 @@ impl Request {
 }
 
 /// Diagnostic result. An empty state and no rows accompany errors.
-#[cfg(feature = "grpc")]
+#[cfg(feature = "local-ipc")]
 #[derive(Clone, PartialEq, Message)]
 pub struct Reply {
     /// Outcome of dispatch.
@@ -55,7 +55,7 @@ pub struct Reply {
 }
 
 /// Result codes. Zero is never a successful response.
-#[cfg(feature = "grpc")]
+#[cfg(feature = "local-ipc")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, prost::Enumeration)]
 #[repr(i32)]
 pub enum Outcome {
@@ -72,7 +72,7 @@ pub enum Outcome {
 }
 
 /// One subsystem's read-only diagnostic counters.
-#[cfg(feature = "grpc")]
+#[cfg(feature = "local-ipc")]
 #[derive(Clone, PartialEq, Message)]
 pub struct Row {
     /// Stable service-defined subsystem name.
@@ -86,8 +86,48 @@ pub struct Row {
     pub restarts: u32,
 }
 
-#[cfg(feature = "grpc")]
+#[cfg(feature = "local-ipc")]
 impl Reply {
+    /// Decode only the bounded, canonical reply shape for this request. Never
+    /// expose free text, detail rows on a coarse request, or fields on an error.
+    pub fn from_payload(bytes: &[u8], request: Request) -> Option<Self> {
+        if bytes.is_empty() || bytes.len() > MAX_FRAME {
+            return None;
+        }
+        let reply = Self::decode(bytes).ok()?;
+        let outcome = Outcome::try_from(reply.outcome).ok()?;
+        let valid = match outcome {
+            Outcome::Ok => {
+                matches!(
+                    reply.state.as_str(),
+                    "starting"
+                        | "running"
+                        | "degraded"
+                        | "stopping"
+                        | "stopped"
+                        | "updating"
+                        | "safe_mode"
+                        | "fail_safe"
+                ) && (request == Request::Subsystems || reply.subsystems.is_empty())
+                    && reply.subsystems.len() <= crate::comms::health::MAX_HEALTH_ITEMS
+                    && reply.subsystems.iter().all(|row| {
+                        (1..=64).contains(&row.name.len())
+                            && row.name.bytes().all(|c| {
+                                c.is_ascii_lowercase()
+                                    || c.is_ascii_digit()
+                                    || matches!(c, b'_' | b'-')
+                            })
+                            && matches!(row.status.as_str(), "ok" | "warn" | "fail")
+                    })
+            }
+            Outcome::Denied | Outcome::Unavailable | Outcome::Reconnect => {
+                reply.state.is_empty() && reply.subsystems.is_empty()
+            }
+            Outcome::Unspecified => false,
+        };
+        (valid && reply.encode_to_vec() == bytes).then_some(reply)
+    }
+
     /// Encodes a bounded response payload.
     pub fn payload(&self) -> Option<Vec<u8>> {
         (self.encoded_len() <= MAX_FRAME).then(|| self.encode_to_vec())

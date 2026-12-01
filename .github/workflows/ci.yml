@@ -695,6 +695,10 @@ jobs:
         shell: pwsh
         run: ./packaging/sign/sign.ps1 -Action trust
       - run: cargo xtask release verify target/dist/signed --allow-untimestamped
+      - name: Live operator diagnostics through the installed signed package
+        if: github.event_name == 'pull_request' && !github.event.pull_request.draft && contains(github.event.pull_request.labels.*.name, 'diagnostics-pilot')
+        shell: pwsh
+        run: ./packaging/wix/test-live-diagnostics.ps1 -Dist target/dist/signed
       - name: The pfx path, and rejecting unsigned executables
         shell: pwsh
         run: ./packaging/sign/ci-test.ps1 -UnsignedDir target/x86_64-pc-windows-msvc/release
