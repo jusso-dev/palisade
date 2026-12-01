@@ -167,7 +167,10 @@ impl fmt::Display for Rejection {
 impl std::error::Error for Rejection {}
 
 /// `policy.signature_mode` (#225).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
 pub enum SignatureMode {
     /// Load bundles whose signature is invalid, and raise
     /// `policy.signature.invalid`.

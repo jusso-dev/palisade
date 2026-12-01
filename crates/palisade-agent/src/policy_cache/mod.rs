@@ -312,6 +312,11 @@ pub struct PolicyStatus {
 /// What [`PolicyCache::reverify`] found.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Reverified {
+    /// Another process committed or promoted a valid generation. Normal
+    /// startup recovery loaded it and completed the persisted rollback floor.
+    ExternalUpdate(StartupReport),
+    /// Storage could not be locked. Keep the running policy and retry.
+    StorageUnavailable,
     /// A built-in policy runs, or the device is not enrolled: nothing to
     /// check.
     Builtin,
@@ -332,6 +337,8 @@ pub enum Reverified {
 /// State changed only under the activation lock.
 #[derive(Debug)]
 struct Locked {
+    /// A protected store or identity failed before the cache could attach.
+    storage_failure: Option<Enforcement>,
     /// The record in force. `None` until startup ran.
     record: Option<Record>,
     /// [`select::Selection::loadable_active`], kept up to date.
@@ -353,6 +360,7 @@ pub struct PolicyCache {
     stale_after: StaleAfter,
     facts: AgentFacts,
     events: Arc<dyn PolicyEventSink>,
+    signature_notice: Option<fn(Option<u64>)>,
 }
 
 impl PolicyCache {
@@ -394,17 +402,43 @@ impl PolicyCache {
         Self {
             active: ArcSwap::from_pointee(Active::builtin(Builtin::Emergency, &facts, engine)),
             locked: Mutex::new(Locked {
+                storage_failure: None,
                 record: None,
                 loadable_active: None,
                 last_received: None,
                 last_rejection: None,
             }),
             setup: cell,
+            signature_notice: None,
             engine,
             stale_after,
             facts,
             events,
         }
+    }
+
+    /// A protected identity or policy store could not open. An already
+    /// loaded cache keeps enforcing. Otherwise use emergency until the
+    /// storage retry succeeds, including if subsystem startup races the error.
+    pub fn storage_failed(&self, enforcement: Enforcement) {
+        let mut state = self.lock();
+        if self.setup.get().is_some() || state.storage_failure.is_some() {
+            return;
+        }
+        state.storage_failure = Some(enforcement);
+        let facts = AgentFacts {
+            enforcement,
+            ..self.facts.clone()
+        };
+        self.active.store(Arc::new(Active::builtin(
+            Builtin::Emergency,
+            &facts,
+            self.engine,
+        )));
+        drop(state);
+        self.emit(Detail::Emergency {
+            enforced: enforcement == Enforcement::Palisade,
+        });
     }
 
     /// Attaches an enrolled device's [`CacheSetup`] to an unenrolled cache
@@ -429,10 +463,40 @@ impl PolicyCache {
                 io_errors: Vec::new(),
             };
         };
-        let report = self.startup_locked(setup, &mut locked, now);
+        let report = self.startup_transaction(setup, &mut locked, now);
         drop(locked);
         self.emit_findings(&report);
         report
+    }
+
+    /// Publishes the unsigned policy version for the session notifier. A
+    /// verified policy, a built-in policy or a mode other than warn clears it.
+    #[must_use]
+    pub fn with_signature_notice(mut self, publish: fn(Option<u64>)) -> Self {
+        self.signature_notice = Some(publish);
+        self
+    }
+
+    fn notify_signature(&self, setup: &CacheSetup, load: Load) {
+        if let Some(publish) = self.signature_notice {
+            let version = match load {
+                Load::Active {
+                    bundle,
+                    signed: false,
+                } if setup.mode.tray_notification() => Some(bundle.version),
+                _ => None,
+            };
+            publish(version);
+        }
+    }
+
+    fn agent_facts(&self) -> &AgentFacts {
+        self.setup.get().map_or(&self.facts, |s| &s.facts)
+    }
+
+    /// Signature mode applied by the enrolled cache.
+    pub fn signature_mode(&self) -> Option<palisade_proto::policy_bundle::SignatureMode> {
+        self.setup.get().map(|s| s.mode.mode())
     }
 
     /// Where the cache's events go.
@@ -467,6 +531,15 @@ impl PolicyCache {
     pub fn load_startup(&self, now: Timestamp) -> StartupReport {
         let mut locked = self.lock();
         let Some(setup) = self.setup.get() else {
+            if locked.storage_failure.is_some() {
+                return StartupReport {
+                    load: Load::Emergency,
+                    findings: Vec::new(),
+                    rapid_check_in: true,
+                    io_errors: vec!["protected store unavailable".into()],
+                };
+            }
+
             self.active.store(Arc::new(Active::builtin(
                 Builtin::FirstInstall,
                 &self.facts,
@@ -479,7 +552,7 @@ impl PolicyCache {
                 io_errors: Vec::new(),
             };
         };
-        let report = self.startup_locked(setup, &mut locked, now);
+        let report = self.startup_transaction(setup, &mut locked, now);
         drop(locked);
         self.emit_findings(&report);
         report
@@ -489,11 +562,107 @@ impl PolicyCache {
         for finding in &report.findings {
             self.emit(match finding {
                 Finding::EmergencyLoaded => Detail::Emergency {
-                    enforced: self.facts.enforcement == Enforcement::Palisade,
+                    enforced: self.agent_facts().enforcement == Enforcement::Palisade,
                 },
                 other => Detail::Finding(*other),
             });
         }
+    }
+
+    fn startup_transaction(
+        &self,
+        setup: &CacheSetup,
+        state: &mut Locked,
+        now: Timestamp,
+    ) -> StartupReport {
+        match setup.store.transaction() {
+            Ok(_transaction) => self.startup_locked(setup, state, now),
+            Err(error) => {
+                let mut findings = Vec::new();
+                if self.current().bundle().is_none() {
+                    self.active.store(Arc::new(Active::builtin(
+                        Builtin::Emergency,
+                        &setup.facts,
+                        self.engine,
+                    )));
+                    findings.push(Finding::EmergencyLoaded);
+                }
+                StartupReport {
+                    load: self.current().load,
+                    findings,
+                    rapid_check_in: true,
+                    io_errors: vec![format!("locking the policy store: {error}")],
+                }
+            }
+        }
+    }
+
+    fn records(setup: &CacheSetup) -> RecordCopies {
+        let copies = setup.records.read();
+        let refs: Vec<_> = copies.iter().map(Option::as_deref).collect();
+        RecordCopies::read(&refs, &setup.key, setup.target)
+    }
+
+    /// Check both durable commit points under the transaction lock. An
+    /// importer can stop after promoting active but before raising any record.
+    fn needs_recovery(
+        &self,
+        setup: &CacheSetup,
+        state: &Locked,
+        disk: Option<&[u8]>,
+        now: Timestamp,
+    ) -> bool {
+        let Some(known) = state.record else {
+            return false;
+        };
+        let copies = Self::records(setup);
+        if copies.floor() > known.floor() {
+            return true;
+        }
+        let Some(active) = disk else {
+            return false;
+        };
+        let current = self.current();
+        if current
+            .file
+            .as_ref()
+            .is_some_and(|(file, _)| file.as_ref() == active)
+        {
+            return false;
+        }
+        // Step 3 clears the fallback in all authenticated copies *before*
+        // the rename. For a running signed policy step 2 also leaves the
+        // exact verified image in previous. An isolated replacement of
+        // active (even with another signed file) satisfies neither sequence.
+        if copies.any_missing()
+            || copies.any_corrupt()
+            || copies.disagree()
+            || copies.floor() != known.floor()
+            || copies.fallback().is_some()
+        {
+            return false;
+        }
+        if let Some((running, _)) = current.file.as_ref()
+            && matches!(
+                current.load,
+                Load::Active { signed: true, .. } | Load::Previous(_)
+            )
+            && !matches!(setup.store.read(CacheFile::Previous), Ok(Some(previous)) if previous.as_slice() == running.as_ref())
+        {
+            return false;
+        }
+        let candidate = Candidate::from_bytes(
+            Arc::from(active),
+            &*setup.verifier,
+            now,
+            EffectiveMode::ENFORCE,
+        );
+        matches!(select::pending(candidate.examination.examined, setup.target, known,
+            state.loadable_active, EffectiveMode::ENFORCE),
+            Ok(PendingOutcome::Activate(plan)) if plan.bundle.version > known.floor())
+            && candidate
+                .compile(self.engine, setup.facts.baseline.as_ref())
+                .is_ok()
     }
 
     fn startup_locked(
@@ -507,9 +676,7 @@ impl PolicyCache {
             io_errors.push(format!("deleting pending: {e}"));
         }
 
-        let copies = setup.records.read();
-        let copies: Vec<Option<&[u8]>> = copies.iter().map(Option::as_deref).collect();
-        let record = RecordCopies::read(&copies, &setup.key, setup.target);
+        let record = Self::records(setup);
 
         let mut read = |file| match setup.store.read(file) {
             Ok(bytes) => bytes.map(Arc::<[u8]>::from).map(Ok),
@@ -562,17 +729,19 @@ impl PolicyCache {
                 } else {
                     Builtin::Emergency
                 },
-                &self.facts,
+                &setup.facts,
                 self.engine,
             ),
         };
         *locked = Locked {
+            storage_failure: None,
             record: Some(selection.record),
             loadable_active: selection.loadable_active(),
             last_received: next.header.map(|h| clamp_timestamp(h.generated_at)),
             last_rejection: None,
         };
         self.active.store(Arc::new(next));
+        self.notify_signature(setup, selection.load);
         StartupReport {
             load: selection.load,
             findings: selection.findings,
@@ -595,6 +764,19 @@ impl PolicyCache {
             return Err(ActivateError::NotEnrolled);
         };
         let mut locked = self.lock();
+        let _transaction = setup.store.transaction().map_err(ActivateError::Io)?;
+        // An administrative import can commit a newer floor between service
+        // check-ins. Use that verified generation as this activation's base.
+        let active = setup.store.read(CacheFile::Active);
+        if self.needs_recovery(
+            setup,
+            &locked,
+            active.as_ref().ok().and_then(Option::as_deref),
+            now,
+        ) {
+            let report = self.startup_locked(setup, &mut locked, now);
+            self.emit_findings(&report);
+        }
         let Some(record) = locked.record else {
             // Startup has not run, so the record is unknown: refuse rather
             // than activate against a floor of 0.
@@ -696,6 +878,10 @@ impl PolicyCache {
         };
         self.active
             .store(Arc::new(compiled.into_active(load, candidate.clone_file())));
+        self.notify_signature(setup, load);
+        if !plan.signed {
+            self.emit(Detail::Finding(Finding::LoadedUnsigned));
+        }
         locked.record = Some(plan.record_after_rename);
         locked.loadable_active = plan.signed.then_some(plan.bundle);
         locked.last_received = Some(now);
@@ -746,7 +932,9 @@ impl PolicyCache {
             mode: current.policy().policy().document().policy.mode,
             staleness,
             last_rejection: locked.last_rejection,
-            enforcement: self.facts.enforcement,
+            enforcement: locked
+                .storage_failure
+                .unwrap_or(self.agent_facts().enforcement),
         }
     }
 
@@ -766,6 +954,25 @@ impl PolicyCache {
             return Reverified::Builtin;
         };
         let mut locked = self.lock();
+        let _transaction = match setup.store.transaction() {
+            Ok(lock) => lock,
+            Err(error) => {
+                tracing::warn!(%error, "cannot lock the policy store for re-verification");
+                return Reverified::StorageUnavailable;
+            }
+        };
+        let active = setup.store.read(CacheFile::Active);
+        if self.needs_recovery(
+            setup,
+            &locked,
+            active.as_ref().ok().and_then(Option::as_deref),
+            now,
+        ) {
+            let report = self.startup_locked(setup, &mut locked, now);
+            drop(locked);
+            self.emit_findings(&report);
+            return Reverified::ExternalUpdate(report);
+        }
         let current = self.current();
         let (Some(meta), Some((bytes, range))) = (current.bundle(), current.file.as_ref()) else {
             return Reverified::Builtin;
@@ -807,7 +1014,11 @@ impl PolicyCache {
             Load::Previous(_) => CacheFile::Previous,
             _ => CacheFile::Active,
         };
-        let on_disk = setup.store.read(file);
+        let on_disk = if file == CacheFile::Active {
+            active
+        } else {
+            setup.store.read(file)
+        };
         if matches!(&on_disk, Ok(Some(d)) if d.as_slice() == &bytes[..]) {
             return Reverified::Intact;
         }

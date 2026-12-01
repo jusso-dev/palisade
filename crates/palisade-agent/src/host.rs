@@ -329,14 +329,27 @@ fn with_events(
     );
     // Not enrolled until #62: the first-install policy, and every bundle
     // refused. Enrolment supplies the target, store and record key.
-    let cache = Arc::new(crate::policy_cache::PolicyCache::unenrolled(
+    let cache = crate::policy_cache::PolicyCache::unenrolled(
         palisade_policy::engine::EngineConfig::default(),
         Arc::new(events.policy_sink()),
-    ));
-    let policy = Arc::new(crate::policy_cache::PolicyCacheSubsystem::new(
-        Arc::clone(&cache),
-        Arc::new(SystemClock),
-    ));
+    );
+    #[cfg(windows)]
+    let cache = cache.with_signature_notice(|version| {
+        use palisade_core::platform::{NOTIFICATION_KEY, UNSIGNED_POLICY_VALUE};
+        let result = windows_registry::LOCAL_MACHINE
+            .create(NOTIFICATION_KEY)
+            .and_then(|key| key.set_u64(UNSIGNED_POLICY_VALUE, version.unwrap_or(0)));
+        if let Err(error) = result {
+            tracing::warn!(%error, "could not update the policy signature warning");
+        }
+    });
+    let cache = Arc::new(cache);
+    let policy = Arc::new(
+        crate::policy_cache::PolicyCacheSubsystem::new(Arc::clone(&cache), Arc::new(SystemClock))
+            .with_reverify_interval(std::time::Duration::from_secs(u64::from(
+                loaded.config.policy.reverify_interval_secs,
+            ))),
+    );
     // Resource budgets (#65, #446): the device class from the platform profile
     // (#68) picks the defaults; the policy cache overrides them and supplies
     // validated performance exclusions.
@@ -389,6 +402,10 @@ fn with_events(
                     .with_mode(mode_controller)
                     .with_files(Arc::clone(&files) as Arc<dyn crate::comms::repo::FileAccess>)
                     .with_inventory(files)
+                    .with_cache_protection(
+                        loaded.config.tamper.config_read_level == 2,
+                        loaded.config.policy,
+                    )
                     .with_enrolling_cache(cache)
                     .with_event_uploader(live_uploader)
                     .with_server_time(Arc::new(move |ts| {

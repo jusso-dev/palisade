@@ -143,9 +143,63 @@ impl LogFiles {
     }
 }
 
+/// Install-time protection for cached policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TamperConfig {
+    /// Level 2 requires encryption. Levels 0 and 1 permit a signed plaintext cache.
+    pub config_read_level: u8,
+}
+
+impl Default for TamperConfig {
+    fn default() -> Self {
+        Self {
+            config_read_level: 1,
+        }
+    }
+}
+
+/// Boot-time policy-cache settings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PolicyConfig {
+    /// Installed enforcement strategy for emergency recovery.
+    pub enforcement_strategy: crate::policy_cache::Enforcement,
+    /// Requested signature policy. Release agents retain enforce without a signed group opt-in.
+    pub signature_mode: palisade_proto::policy_bundle::SignatureMode,
+    /// Seconds between full policy integrity checks.
+    pub reverify_interval_secs: u32,
+}
+
+impl Default for PolicyConfig {
+    fn default() -> Self {
+        Self {
+            enforcement_strategy: Default::default(),
+            signature_mode: Default::default(),
+            reverify_interval_secs: 15 * 60,
+        }
+    }
+}
+
+impl PolicyConfig {
+    /// Only development builds may opt into relaxed verification at install time.
+    pub fn effective_mode(self) -> palisade_proto::policy_bundle::EffectiveMode {
+        use palisade_proto::policy_bundle::{EffectiveMode, ModeGate};
+        EffectiveMode::resolve(
+            self.signature_mode,
+            ModeGate {
+                dev_build: cfg!(all(debug_assertions, feature = "test-util")),
+                group_opt_in: false,
+            },
+        )
+    }
+}
+
 /// The effective agent configuration.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct AgentConfig {
+    /// Policy cache settings.
+    pub policy: PolicyConfig,
+    /// Cached policy read protection.
+    pub tamper: TamperConfig,
     /// See [`FailMode`].
     pub fail_mode: FailMode,
     /// See [`SafeModeBehaviour`].
@@ -164,6 +218,10 @@ pub struct AgentConfig {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ConfigLayer {
+    /// `[policy]`.
+    pub policy: Option<PolicyLayer>,
+    /// `[tamper]`.
+    pub tamper: Option<TamperLayer>,
     /// `fail_mode`.
     pub fail_mode: Option<FailMode>,
     /// `safe_mode_behaviour`.
@@ -172,6 +230,26 @@ pub struct ConfigLayer {
     pub runtime: Option<RuntimeLayer>,
     /// `[log]`.
     pub log: Option<LogLayer>,
+}
+
+/// The install-time `[policy]` table.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PolicyLayer {
+    /// The pre-execution enforcement strategy installed on this device.
+    pub enforcement_strategy: Option<crate::policy_cache::Enforcement>,
+    /// Requested signature policy.
+    pub signature_mode: Option<palisade_proto::policy_bundle::SignatureMode>,
+    /// Seconds between full integrity checks.
+    pub reverify_interval_secs: Option<u32>,
+}
+
+/// The `[tamper]` table.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TamperLayer {
+    /// Protection level for cached policy.
+    pub config_read_level: Option<u8>,
 }
 
 /// The `[runtime]` table of a [`ConfigLayer`].
@@ -207,6 +285,24 @@ impl ConfigLayer {
     /// Overlays the fields this layer sets onto `config`, calling `set` with
     /// the dotted key of each one.
     pub fn apply(&self, config: &mut AgentConfig, mut set: impl FnMut(&'static str)) {
+        if let Some(policy) = &self.policy {
+            if let Some(strategy) = policy.enforcement_strategy {
+                config.policy.enforcement_strategy = strategy;
+                set("policy.enforcement_strategy");
+            }
+            if let Some(mode) = policy.signature_mode {
+                config.policy.signature_mode = mode;
+                set("policy.signature_mode");
+            }
+            if let Some(secs) = policy.reverify_interval_secs {
+                config.policy.reverify_interval_secs = secs;
+                set("policy.reverify_interval_secs");
+            }
+        }
+        if let Some(level) = self.tamper.as_ref().and_then(|t| t.config_read_level) {
+            config.tamper.config_read_level = level;
+            set("tamper.config_read_level");
+        }
         if let Some(v) = self.fail_mode {
             config.fail_mode = v;
             set("fail_mode");
@@ -254,6 +350,18 @@ impl AgentConfig {
 
     /// Checks value ranges.
     pub fn validate(&self) -> Result<(), ConfigError> {
+        if self.policy.reverify_interval_secs == 0 {
+            return Err(ConfigError::new(ConfigErrorKind::Invalid {
+                field: "policy.reverify_interval_secs",
+                message: "must be positive".to_owned(),
+            }));
+        }
+        if self.tamper.config_read_level > 2 {
+            return Err(ConfigError::new(ConfigErrorKind::Invalid {
+                field: "tamper.config_read_level",
+                message: "must be 0, 1 or 2".to_owned(),
+            }));
+        }
         if let Some(n) = self.runtime.worker_threads {
             check_range("runtime.worker_threads", n, MAX_WORKER_THREADS)?;
         }
@@ -564,6 +672,26 @@ mod tests {
     }
 
     #[test]
+    fn boot_config_selects_cache_protection_and_bounds_the_interval() {
+        use crate::policy_cache::Enforcement;
+        use palisade_proto::policy_bundle::SignatureMode;
+        let cfg = AgentConfig::from_toml("[tamper]\nconfig_read_level = 2\n[policy]\nsignature_mode = 'warn'\nreverify_interval_secs = 17\nenforcement_strategy = 'native_only'").unwrap();
+        assert_eq!(cfg.tamper.config_read_level, 2);
+        assert_eq!(cfg.policy.enforcement_strategy, Enforcement::NativeOnly);
+        assert_eq!(cfg.policy.reverify_interval_secs, 17);
+        assert_eq!(cfg.policy.signature_mode, SignatureMode::Warn);
+        assert_eq!(
+            cfg.policy.effective_mode().mode(),
+            if cfg!(all(debug_assertions, feature = "test-util")) {
+                SignatureMode::Warn
+            } else {
+                SignatureMode::Enforce
+            }
+        );
+        assert!(AgentConfig::from_toml("[policy]\nreverify_interval_secs = 0").is_err());
+    }
+
+    #[test]
     fn out_of_range_values_are_rejected() {
         for (source, field) in [
             ("[runtime]\nworker_threads = 0", "runtime.worker_threads"),
@@ -575,6 +703,10 @@ mod tests {
             (
                 "[runtime]\nmax_blocking_threads = 257",
                 "runtime.max_blocking_threads",
+            ),
+            (
+                "[tamper]\nconfig_read_level = 3",
+                "tamper.config_read_level",
             ),
             ("[log]\nfiles = 0", "log.files"),
             ("[log]\nfiles = 101", "log.files"),

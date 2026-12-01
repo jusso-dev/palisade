@@ -761,6 +761,90 @@ fn wide_path(path: &std::path::Path) -> io::Result<Vec<u16>> {
     Ok(wide.into_iter().chain([0]).collect())
 }
 
+/// Waits for directory changes on a blocking thread. The callback receives
+/// an initial notification, then changes or idle ticks until it returns false.
+pub(crate) fn watch_directory(
+    directory: &std::path::Path,
+    mut keep_watching: impl FnMut(bool) -> bool,
+) -> io::Result<()> {
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_NOTIFY_CHANGE_SIZE,
+        FindCloseChangeNotification, FindFirstChangeNotificationW, FindNextChangeNotification,
+    };
+    struct Watch(HANDLE);
+    impl Drop for Watch {
+        fn drop(&mut self) {
+            // SAFETY: this owns the live directory notification handle.
+            unsafe { FindCloseChangeNotification(self.0) };
+        }
+    }
+    let path = wide_path(directory)?;
+    // SAFETY: path is NUL-terminated and valid for the call.
+    let handle = unsafe {
+        FindFirstChangeNotificationW(
+            path.as_ptr(),
+            0,
+            FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_LAST_WRITE | FILE_NOTIFY_CHANGE_SIZE,
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        return Err(io::Error::last_os_error());
+    }
+    let watch = Watch(handle);
+    let mut changed = true;
+    while keep_watching(changed) {
+        // SAFETY: watch owns this handle until the function returns.
+        changed = match unsafe { WaitForSingleObject(watch.0, 1000) } {
+            WAIT_TIMEOUT => false,
+            WAIT_OBJECT_0 => {
+                // SAFETY: the directory change handle has just signalled.
+                if unsafe { FindNextChangeNotification(watch.0) } == 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                true
+            }
+            _ => return Err(io::Error::last_os_error()),
+        };
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn policy_watcher_signals_a_real_directory_write() {
+    use std::{
+        sync::{
+            atomic::{AtomicBool, Ordering},
+            mpsc,
+        },
+        time::Duration,
+    };
+    let dir = std::env::temp_dir().join(format!("palisade-policy-watch-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let stop = AtomicBool::new(false);
+    let (send, changes) = mpsc::channel();
+    std::thread::scope(|scope| {
+        let watcher = scope.spawn(|| {
+            watch_directory(&dir, |changed| {
+                if changed {
+                    let _ = send.send(());
+                }
+                !stop.load(Ordering::Acquire)
+            })
+        });
+        let ready = changes.recv_timeout(Duration::from_secs(10));
+        let write = std::fs::write(dir.join("active"), b"fixture");
+        let notified = changes.recv_timeout(Duration::from_secs(10));
+        stop.store(true, Ordering::Release);
+        watcher.join().unwrap().unwrap();
+        ready.unwrap();
+        write.unwrap();
+        notified.unwrap();
+    });
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// Renames `from` over `to`, replacing it, and returns only once the rename
 /// is on disk (`MOVEFILE_WRITE_THROUGH`), for the policy cache's atomic
 /// activation (#61, ADR 0007 step 4).

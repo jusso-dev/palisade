@@ -132,6 +132,7 @@
 <?endif?>
       <ComponentRef Id="Tray" />
       <ComponentRef Id="TrayAutostart" />
+      <ComponentRef Id="NotificationStatus" />
       <ComponentRef Id="Cli" />
       <ComponentRef Id="CliPath" />
       <ComponentRef Id="Data" />
@@ -275,6 +276,16 @@
          adds or removes them to match. -->
     <Component Id="TrayAutostart" Directory="INSTALLFOLDER" Transitive="yes" Condition="NOT (NO_TRAY = &quot;1&quot;) AND NOT (INSTALLATION_TYPE = &quot;Server Core&quot;)">
       <RegistryValue Root="HKLM" Key="$(var.RunKey)" Name="Palisade" Type="string" Value="&quot;[INSTALLFOLDER]palisade-tray.exe&quot;" KeyPath="yes" />
+    </Component>
+
+    <!-- This key exposes only notification state. The service writes it and
+         signed-in users read it without access to the private agent key. -->
+    <Component Id="NotificationStatus" Directory="INSTALLFOLDER" Guid="9E0D127D-06D7-44FC-A521-E5D67E592E58">
+      <RegistryKey Root="HKLM" Key="SOFTWARE\Palisade\Notifications" ForceDeleteOnUninstall="yes">
+        <RegistryValue Name="Format" Type="integer" Value="1" KeyPath="yes">
+          <PermissionEx Sddl="O:SYG:SYD:PAI(A;CI;KA;;;SY)(A;CI;KA;;;BA)(A;CI;KR;;;BU)" />
+        </RegistryValue>
+      </RegistryKey>
     </Component>
 
     <Component Id="Cli" Directory="INSTALLFOLDER">
