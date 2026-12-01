@@ -11,6 +11,7 @@ use palisade_policy::decision::TraceId;
 use palisade_policy::evaluate::{Evaluator, Subject as EvalSubject};
 use palisade_policy::facts::PathVariables;
 use palisade_policy::model::{ActionKind, RuleId};
+use palisade_proto::discovery::{DiscoveryItem, DiscoverySource};
 use palisade_proto::events::{HostId, Sha256Hex, Timestamp, Uuid7};
 use serde::{Deserialize, Serialize};
 
@@ -334,6 +335,7 @@ struct Tally {
     devices: BTreeSet<HostId>,
     users: BTreeSet<String>,
     decision_event: bool,
+    imported: BTreeMap<DiscoverySource, u8>,
     executions: u64,
     would_block: u64,
     first: Option<Timestamp>,
@@ -355,6 +357,16 @@ impl Tally {
 /// and product, and then to the file itself.
 #[must_use]
 pub fn scan(evidence: &Evidence, scope: &Scope, inputs: &Inputs<'_>, now: Timestamp) -> Scan {
+    scan_with_imports(evidence, scope, inputs, now, &[])
+}
+
+pub(super) fn scan_with_imports(
+    evidence: &Evidence,
+    scope: &Scope,
+    inputs: &Inputs<'_>,
+    now: Timestamp,
+    imports: &[DiscoveryItem],
+) -> Scan {
     // Per file, in scope.
     let mut tallies: BTreeMap<Sha256Hex, Tally> = BTreeMap::new();
     let mut device_execs: BTreeMap<HostId, Vec<Sha256Hex>> = BTreeMap::new();
@@ -404,24 +416,44 @@ pub fn scan(evidence: &Evidence, scope: &Scope, inputs: &Inputs<'_>, now: Timest
             }
         }
     }
-    // Only executable files, with a record.
+    // Uploaded device names and reported outcomes do not count as enrolled hosts or agent runs.
+    let mut imported_facts = BTreeMap::new();
+    for item in imports {
+        let Some(hash) = item.key() else { continue };
+        let tally = tallies.entry(hash).or_default();
+        tally
+            .imported
+            .insert(item.source, crate::discovery::confidence(item.source));
+        tally.seen(item.time);
+        if tally.devices.is_empty() || !evidence.files.contains_key(&hash) {
+            imported_facts
+                .entry(hash)
+                .or_insert_with(|| crate::discovery::facts(item));
+        }
+    }
+    // Untyped discoveries still need triage, even when they cannot supply a rule.
     let files: BTreeMap<Sha256Hex, &FileFacts> = tallies
-        .keys()
-        .filter_map(|s| evidence.files.get(s).map(|f| (*s, f)))
-        .filter(|(_, f)| !f.empty && draft::object_type(f).is_some())
+        .iter()
+        .filter_map(|(hash, tally)| {
+            let facts = imported_facts
+                .get(hash)
+                .or_else(|| evidence.files.get(hash))?;
+            (!tally.imported.is_empty() || (!facts.empty && draft::object_type(facts).is_some()))
+                .then_some((*hash, facts))
+        })
         .collect();
     let decisions: BTreeMap<Sha256Hex, FileDecision> = files
         .iter()
         .map(|(s, f)| {
-            let sightings: Vec<_> = evidence
+            // Imported locations carry no verified path safety facts.
+            let allow_paths = tallies.get(s).is_none_or(|t| t.imported.is_empty());
+            let sightings = evidence
                 .sightings
                 .get(s)
                 .into_iter()
                 .flatten()
-                .filter(|entry| scope.has(entry.device))
-                .cloned()
-                .collect();
-            (*s, decide(inputs.current, f, &sightings))
+                .filter(|entry| allow_paths && scope.has(entry.device));
+            (*s, decide_sightings(inputs.current, f, sightings))
         })
         .collect();
     let propagating: BTreeSet<Sha256Hex> = inputs.propagating.iter().map(|p| p.sha256).collect();
@@ -434,7 +466,7 @@ pub fn scan(evidence: &Evidence, scope: &Scope, inputs: &Inputs<'_>, now: Timest
             .members
             .iter()
             .map(|m| m.sha256)
-            .filter(|s| files.contains_key(s))
+            .filter(|s| files.contains_key(s) && !imported_facts.contains_key(s))
             .collect();
         if members.is_empty() {
             continue;
@@ -514,6 +546,10 @@ pub fn scan(evidence: &Evidence, scope: &Scope, inputs: &Inputs<'_>, now: Timest
             let Some(ft) = tallies.get(s) else { continue };
             t.devices.extend(ft.devices.iter().copied());
             t.users.extend(ft.users.iter().cloned());
+            if !ft.imported.is_empty() {
+                dimensions.sources.insert(EvidenceSource::ImportedDiscovery);
+                dimensions.imported.insert(*s, ft.imported.clone());
+            }
             if ft.decision_event {
                 dimensions.sources.insert(EvidenceSource::DecisionEvent);
             }
@@ -609,6 +645,8 @@ pub fn scan(evidence: &Evidence, scope: &Scope, inputs: &Inputs<'_>, now: Timest
             Kind::Propagating
         } else if t.would_block > 0 {
             Kind::WouldBlock
+        } else if !dimensions.imported.is_empty() && t.devices.is_empty() {
+            Kind::ImportedDiscovery
         } else {
             Kind::Unmanaged
         };

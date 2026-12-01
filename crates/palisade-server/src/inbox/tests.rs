@@ -423,7 +423,7 @@ fn a_groups_catalogue_assessment_uses_only_its_observed_application_members() {
     let mut applications = apps(&evidence);
     assert_eq!(applications.len(), 1);
     assert_eq!(applications[0].members.len(), 2);
-    super::routes::scope_evidence(&mut evidence, &mut applications, &[device(1)].into());
+    super::routes::scope_evidence(&mut evidence, &mut applications, &[device(1)].into(), &[]);
     let members: Vec<_> = applications[0].members.iter().map(|m| m.sha256).collect();
     assert_eq!(members, [sha(1)]);
     assert!(
@@ -431,6 +431,54 @@ fn a_groups_catalogue_assessment_uses_only_its_observed_application_members() {
         "wider rule coverage remains checkable"
     );
     assert!(evidence.devices_of(&sha(2)).is_empty());
+}
+
+#[test]
+fn discoveries_join_local_application_members_without_exposing_other_groups() {
+    use palisade_proto::discovery::{Action, DiscoveryItem, DiscoverySource};
+
+    let mut fleet = Ev::default();
+    for (n, host, name) in [(1, 1, "Local"), (2, 1, "Local"), (3, 2, "Private")] {
+        let file = Rec::pe(sha(n), "exe")
+            .signed(name, name)
+            .product(name, name, "1.0.0.0");
+        fleet = fleet.file(&file, &format!(r"{PF}\{name}\{n}.exe"), &[host]);
+    }
+    let evidence = fleet.build();
+    let applications = apps(&evidence);
+    let imports = [1, 2, 3].map(|n| {
+        let mut item = DiscoveryItem::new(DiscoverySource::Csv, Action::Observed);
+        item.sha256 = Some(sha(n));
+        item.path = Some(format!(r"C:\export\{n}.exe"));
+        item
+    });
+    let scan = super::scan::scan_with_imports(
+        &evidence,
+        &Scope {
+            group: Some(group_id()),
+            devices: Some([device(1)].into()),
+        },
+        &Inputs {
+            applications: &applications,
+            current: None,
+            catalogue: None,
+            propagating: &[],
+            lookback: None,
+            weights: &Weights::default(),
+        },
+        at(DAY_SECS),
+        &imports,
+    );
+    assert_eq!(scan.candidates.len(), 2);
+    let local = has(&scan, 1).unwrap();
+    assert!(matches!(local.subject, Subject::Application { .. }));
+    assert_eq!(local.files, [sha(1), sha(2)]);
+    assert_eq!(local.dimensions.imported.len(), 2);
+    let private = has(&scan, 3).unwrap();
+    assert_eq!(private.kind, Kind::ImportedDiscovery);
+    assert!(matches!(private.subject, Subject::File { .. }));
+    assert!(private.dimensions.publishers.is_empty());
+    assert!(private.dimensions.devices.is_empty());
 }
 
 #[test]

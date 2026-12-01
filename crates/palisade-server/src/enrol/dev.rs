@@ -64,6 +64,8 @@ pub struct DevServer {
     pub catalogue_keys: Vec<palisade_proto::pki::PublicKey>,
     /// Shared recommendation review store (#74, #75, #79).
     pub review: Arc<crate::recommend::review::store::MemoryReview>,
+    /// Discovery uploads shared with group triage.
+    pub imports: Arc<dyn crate::discovery::store::ImportStore>,
     /// Shared application inbox store (#79).
     pub inbox: Arc<crate::inbox::store::MemoryInbox>,
     /// Shared readiness report history, including observed group coverage.
@@ -361,6 +363,7 @@ impl DevServer {
             applications,
             review,
             inbox,
+            imports: Arc::new(crate::discovery::store::MemoryImports::default()),
             reports: Arc::new(crate::lookback::store::MemoryReports::default()),
             hits,
             updates,
@@ -433,16 +436,22 @@ impl DevServer {
         else {
             return axum::Router::new();
         };
-        crate::discovery::routes::DevDiscovery {
+        let discovery = crate::discovery::routes::DevDiscovery {
             tenant,
-            imports: Arc::new(crate::discovery::store::MemoryImports::default()),
+            imports: self.imports.clone(),
             events: Arc::clone(&self.events),
             repo: Arc::clone(&self.repo),
             clock: Arc::clone(&self.clock),
             mappings: Arc::new(mappings),
             limits: palisade_proto::discovery::Limits::DEFAULT,
-        }
-        .routes()
+        };
+        let Ok(group) = DEV_GROUP.parse() else {
+            return discovery.routes();
+        };
+        discovery
+            .clone()
+            .routes()
+            .merge(discovery.admin_routes(group, self.unlock_tokens.clone()))
     }
 
     /// The development inbox routes (#79), over the development tenant,
@@ -472,6 +481,7 @@ impl DevServer {
             review: Arc::clone(&self.review)
                 as Arc<dyn crate::recommend::review::store::ReviewStore>,
             catalogues: Arc::clone(&self.catalogues),
+            imports: self.imports.clone(),
             inbox: Arc::clone(&self.inbox) as Arc<dyn crate::inbox::store::InboxStore>,
             reports: self.reports.clone(),
             clock: Arc::clone(&self.clock),

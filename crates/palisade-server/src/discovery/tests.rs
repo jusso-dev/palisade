@@ -428,10 +428,16 @@ fn a_recommendation_with_unknown_provenance_fails_closed() {
 
 #[test]
 fn a_scan_identity_never_brings_a_trusted_signer() {
-    let id = Rec::pe(sha(5), "exe")
+    let mut id = Rec::pe(sha(5), "exe")
         .signed("Vendor", "Suite")
         .map()
         .clone();
+    for section in ["package", "installer"] {
+        id.insert(
+            section.into(),
+            serde_json::json!({"status":"computed","value":{"signature_valid":true}}),
+        );
+    }
     let scan = serde_json::json!({
         "schema": "palisade.offline-scan.v1",
         "scanned_at": "2026-11-24T00:00:00Z",
@@ -451,6 +457,7 @@ fn a_scan_identity_never_brings_a_trusted_signer() {
     assert_eq!(f.kind, Some(FileKind::Exe));
     assert_eq!(f.publisher, None);
     assert_eq!(f.signer_product, None);
+    assert!(!f.package_verified && !f.installer_verified);
     // Observed only: a scan records no runs.
     assert!(ev.executions.is_empty());
 }

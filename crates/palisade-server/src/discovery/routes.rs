@@ -1,11 +1,11 @@
 //! The development server's discovery import routes (#73).
 //!
-//! Like the other `/dev/v1` routes they have **no authentication**: the
-//! development server binds to loopback only, and the real admin API, with
-//! RBAC and audit, is #229. The uploader is recorded as given in the
-//! `x-palisade-uploader` header (default `dev`), for the import's audit
-//! line.
+//! The authenticated admin upload uses the configured tenant and group, requires
+//! `inbox:write`, and records the verified operator. Loopback development uploads
+//! are unscoped and record the `x-palisade-uploader` label (default `dev`).
 //!
+//! - `POST /api/v1/groups/{group}/discovery/imports`: same formats as the development
+//!   upload. The group's next inbox refresh includes these observations.
 //! - `POST /dev/v1/discovery/imports?source=evtx|csv|osquery|offline_scan&file_name=...[&device=...]`
 //!   with the file as the body: imports it and answers `201` with the
 //!   audit line, counts and the rejected rows. An offline scan accepts a
@@ -24,12 +24,13 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use axum::Router;
+use crate::token::{TokenStore, VerifiedToken};
 use axum::body::Bytes;
 use axum::extract::{Path, RawQuery, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
+use axum::{Extension, Router};
 use palisade_proto::discovery::csv::Profile;
 use palisade_proto::discovery::{DiscoverySource, ImportError, Limits};
 use palisade_proto::events::{Sha256Hex, TenantId, Timestamp, Uuid7};
@@ -74,6 +75,21 @@ impl std::fmt::Debug for DevDiscovery {
 }
 
 impl DevDiscovery {
+    /// Authenticated upload for the configured inbox group. The route binds the scope.
+    pub fn admin_routes(self, group: Uuid7, tokens: Arc<dyn TokenStore>) -> Router {
+        Router::new()
+            .route(
+                &format!("/api/v1/groups/{group}/discovery/imports"),
+                axum::routing::post(upload),
+            )
+            .layer(Extension(group))
+            .route_layer(axum::middleware::from_fn_with_state(
+                (self.tenant, self.clock.clone(), tokens, "inbox:write"),
+                crate::inbox::routes::authenticate,
+            ))
+            .with_state(self)
+    }
+
     /// The routes.
     pub fn routes(self) -> Router {
         Router::new()
@@ -149,6 +165,8 @@ pub(crate) fn new_id(now: Timestamp) -> Option<Uuid7> {
 async fn upload(
     State(s): State<DevDiscovery>,
     RawQuery(raw): RawQuery,
+    group: Option<Extension<Uuid7>>,
+    caller: Option<Extension<VerifiedToken>>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
@@ -164,7 +182,10 @@ async fn upload(
         return problem(StatusCode::BAD_REQUEST, "`file_name` is required");
     };
     let header = |n: &str| headers.get(n).and_then(|v| v.to_str().ok());
-    let uploaded_by = header("x-palisade-uploader").unwrap_or("dev").to_owned();
+    let uploaded_by = caller.map_or_else(
+        || header("x-palisade-uploader").unwrap_or("dev").to_owned(),
+        |Extension(token)| token.created_by,
+    );
     let profile = match header("x-palisade-csv-profile") {
         Some(p) if source == DiscoverySource::Csv => match Profile::from_json(p) {
             Ok(p) => Some(p),
@@ -205,7 +226,7 @@ async fn upload(
         run(&up, &body, &mappings, limits)
     })
     .await;
-    let imported = match imported {
+    let mut imported = match imported {
         Ok(Ok(i)) => i,
         Ok(Err(ImportError::TooLarge(n))) => {
             return problem(
@@ -216,6 +237,7 @@ async fn upload(
         Ok(Err(e)) => return problem(StatusCode::UNPROCESSABLE_ENTITY, e.to_string()),
         Err(_) => return problem(StatusCode::INTERNAL_SERVER_ERROR, "the import failed"),
     };
+    imported.group = group.map(|Extension(id)| id);
     if let Err(e) = s.imports.save(s.tenant, &imported).await {
         return problem(StatusCode::INTERNAL_SERVER_ERROR, e.0);
     }

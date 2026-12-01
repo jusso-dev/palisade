@@ -76,6 +76,9 @@ pub const fn confidence(source: DiscoverySource) -> u8 {
 /// One stored upload.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Import {
+    /// Group selected on the authenticated upload route. Legacy uploads have no scope.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<Uuid7>,
     /// Its ID.
     pub id: Uuid7,
     /// The source format.
@@ -113,6 +116,7 @@ impl Import {
     #[must_use]
     pub fn summary(&self) -> ImportSummary {
         ImportSummary {
+            group: self.group,
             id: self.id,
             source: self.source,
             file_name: self.file_name.clone(),
@@ -132,6 +136,9 @@ impl Import {
 /// An upload's audit line.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ImportSummary {
+    /// Group selected on the authenticated upload route. Legacy uploads have no scope.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<Uuid7>,
     /// Its ID.
     pub id: Uuid7,
     /// The source format.
@@ -239,6 +246,7 @@ pub fn run(
         }
     };
     Ok(Import {
+        group: None,
         id: upload.id,
         source: upload.source,
         file_name,
@@ -329,6 +337,8 @@ pub(crate) fn facts(it: &DiscoveryItem) -> FileFacts {
     f.publisher = None;
     f.signer_product = None;
     f.signer_tbs = None;
+    f.package_verified = false;
+    f.installer_verified = false;
     f.sha256 = it.sha256;
     if f.kind.is_none() {
         let (kind, script) = it

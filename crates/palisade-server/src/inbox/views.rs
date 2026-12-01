@@ -97,6 +97,7 @@ impl Filters {
                 i.kind == v
                     || match v {
                         Kind::HeldRecommendation => !i.linked.held_reviews.is_empty(),
+                        Kind::ImportedDiscovery => !i.dimensions.imported.is_empty(),
                         Kind::NotLearned => !i.linked.not_learned_files.is_empty(),
                         _ => false,
                     }

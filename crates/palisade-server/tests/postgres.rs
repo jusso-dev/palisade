@@ -2194,6 +2194,7 @@ fn discovery_import(id_n: u128) -> palisade_server::discovery::Import {
         it
     };
     palisade_server::discovery::Import {
+        group: None,
         id: Uuid7::from_bytes(*id(id_n).as_bytes()).unwrap(),
         source: DiscoverySource::Csv,
         file_name: "export.csv".into(),
@@ -2242,6 +2243,46 @@ async fn discovery_imports_are_tenant_scoped() {
     assert!(store.list(tenant(b), 10).await.unwrap().is_empty());
     assert!(store.items(tenant(b)).await.unwrap().is_empty());
     assert!(store.save(tenant(a), &one).await.is_err());
+
+    let group_a = tenant(id(0xa1)).0;
+    let group_b = tenant(id(0xb1)).0;
+    assert!(
+        store
+            .group_items(tenant(a), group_a)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let mut scoped = discovery_import(0x101);
+    scoped.group = Some(group_a);
+    store.save(tenant(a), &scoped).await.unwrap();
+    assert_eq!(
+        store.get(tenant(a), scoped.id).await.unwrap(),
+        Some(scoped.clone())
+    );
+    assert_eq!(
+        store.group_items(tenant(a), group_a).await.unwrap(),
+        scoped.items
+    );
+    assert!(
+        store
+            .group_items(tenant(a), group_b)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        store
+            .group_items(tenant(b), group_a)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(store.groups(tenant(a)).await.unwrap(), [group_a].into());
+    assert!(store.groups(tenant(b)).await.unwrap().is_empty());
+    scoped.id = tenant(id(0x102)).0;
+    scoped.group = Some(group_b);
+    assert!(store.save(tenant(a), &scoped).await.is_err());
 
     // Imports are never updated, and A cannot write into B.
     let mut tx = database.tenant_tx(&TenantScope::one(a)).await.unwrap();

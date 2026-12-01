@@ -78,6 +78,7 @@ async fn start_with_updates(dir: &std::path::Path, source: Option<&std::path::Pa
         )
         .with_routes(config::ListenerKind::Admin, dev.dev_routes())
         .with_routes(config::ListenerKind::Admin, dev.readiness_routes())
+        .with_routes(config::ListenerKind::Admin, dev.discovery_routes())
         .with_routes(config::ListenerKind::Admin, dev.inbox_routes())
         .with_routes(config::ListenerKind::Admin, dev.recommendation_routes())
         .with_routes(config::ListenerKind::Admin, dev.analytics_routes())
@@ -2229,6 +2230,192 @@ async fn the_inbox_lists_unhandled_applications_and_approval_goes_through_review
             r.body
         );
     }
+    env.running.shutdown().await;
+}
+
+#[tokio::test]
+async fn scoped_discovery_uploads_join_inbox_and_require_review() {
+    use palisade_server::enrol::dev::{DEV_GROUP, DEV_TENANT};
+    use palisade_server::token::{CreateTokenRequest, TokenStore as _};
+    use serde_json::json;
+    let env = start().await;
+    let (mtls, device) = enrolled(&env, 43).await;
+    let mixed = "bc".repeat(32);
+    let imported = "ad".repeat(32);
+    let legacy = "ef".repeat(32);
+    let event = audited(device, 0, 0, &mixed);
+    let batch = palisade_proto::comms::ingest::write_batch([event.as_bytes()]);
+    assert_eq!(
+        send(mtls, env.agent, &post("/v1/events", &batch))
+            .await
+            .unwrap()
+            .status,
+        200
+    );
+    let tenant = TenantId(DEV_TENANT.parse().unwrap());
+    let issue = |tenant, scope: &str| {
+        env.dev
+            .unlock_tokens
+            .issue(
+                CreateTokenRequest {
+                    tenant,
+                    env: "test".into(),
+                    scopes: vec![scope.into()],
+                    description: "discovery".into(),
+                    created_by: "reviewer".into(),
+                    expires_at: None,
+                },
+                Timestamp::from_unix_micros(1).unwrap(),
+            )
+            .unwrap()
+    };
+    let write = issue(tenant, "inbox:write");
+    let read = issue(tenant, "inbox:read");
+    let other = "019a0000-0000-7000-8000-000000000099";
+    let foreign = issue(TenantId(other.parse().unwrap()), "inbox:write");
+    let header = |token: &palisade_server::token::IssuedAdminToken| {
+        format!(
+            "Authorization: Bearer {}\r\nx-palisade-uploader: forged\r\n",
+            token.token.expose()
+        )
+    };
+    let call =
+        async |request: Vec<u8>| send(client(&env, None), env.admin, &request).await.unwrap();
+    let reported_device = device.0;
+    let upload = |group: &str| {
+        format!(
+            "/api/v1/groups/{group}/discovery/imports?source=osquery&file_name=rows.json&device={reported_device}"
+        )
+    };
+    let rows = json!([{"sha256": mixed,"path":"tool.exe"},{"sha256": imported,"path":"new.exe"}])
+        .to_string();
+    assert_eq!(
+        call(post(&upload(DEV_GROUP), rows.as_bytes())).await.status,
+        401
+    );
+    for token in [&foreign, &read] {
+        assert_eq!(
+            call(post_with_headers(
+                &upload(DEV_GROUP),
+                rows.as_bytes(),
+                &header(token)
+            ))
+            .await
+            .status,
+            403
+        );
+    }
+    assert_eq!(
+        call(post_with_headers(
+            &upload(other),
+            rows.as_bytes(),
+            &header(&write)
+        ))
+        .await
+        .status,
+        404
+    );
+    let legacy_rows = json!([{"sha256": legacy,"path":"legacy.exe"}]).to_string();
+    let legacy_url = format!(
+        "/dev/v1/discovery/imports?source=osquery&file_name=legacy&device={reported_device}&group={DEV_GROUP}"
+    );
+    assert_eq!(
+        call(post(&legacy_url, legacy_rows.as_bytes())).await.status,
+        201
+    );
+    let refresh = || post_with_headers("/api/v1/inbox/refresh", b"", &header(&write));
+    let first = call(refresh()).await.json();
+    assert_eq!(first["opened"], 1);
+    let list = |filter: &str| {
+        format!(
+            "GET /api/v1/inbox{filter} HTTP/1.1\r\nHost: localhost\r\n{}Connection: close\r\n\r\n",
+            header(&read)
+        )
+        .into_bytes()
+    };
+    let existing = call(list("")).await.json()["items"][0].clone();
+    let csv_url =
+        format!("/api/v1/groups/{DEV_GROUP}/discovery/imports?source=csv&file_name=events.csv");
+    let csv = format!(
+        "Timestamp,DeviceName,ActionType,FileName,FolderPath,SHA256\n2026-11-24T03:15:00Z,{reported_device},AppControlCodeIntegrityPolicyBlocked,new.exe,C:\\Tools,{imported}"
+    );
+    let uploaded = call(post_with_headers(&csv_url, csv.as_bytes(), &header(&write))).await;
+    assert_eq!(uploaded.json()["import"]["items"], 1);
+    let mut row_id = None;
+    for opened in [1, 0] {
+        let uploaded = call(post_with_headers(
+            &upload(DEV_GROUP),
+            rows.as_bytes(),
+            &header(&write),
+        ))
+        .await;
+        assert_eq!(uploaded.status, 201, "{}", uploaded.body);
+        assert_eq!(uploaded.json()["import"]["group"], DEV_GROUP);
+        assert_eq!(uploaded.json()["import"]["uploaded_by"], "reviewer");
+        assert_eq!(call(refresh()).await.json()["opened"], opened);
+        let result = call(list("?kind=imported_discovery")).await.json();
+        let items = result["items"].as_array().unwrap();
+        assert_eq!(items.len(), 2);
+        let observed = items.iter().find(|r| r["id"] == existing["id"]).unwrap();
+        assert_eq!(observed["kind"], existing["kind"]);
+        assert_eq!(observed["executions"], 1);
+        assert_eq!(observed["dimensions"]["imported"][&mixed]["osquery"], 50);
+        let item = items
+            .iter()
+            .find(|r| r["kind"] == "imported_discovery")
+            .unwrap();
+        assert_eq!(
+            item["dimensions"]["imported"][&imported],
+            json!({"osquery":50, "csv":40})
+        );
+        assert_eq!(item["devices"], 0);
+        assert_eq!(item["executions"], 0);
+        assert_eq!(item["status"], "open");
+        assert_eq!(item["files"], json!([imported]));
+        if let Some(id) = &row_id {
+            assert_eq!(&item["id"], id);
+        }
+        row_id = Some(item["id"].clone());
+    }
+    let act = |action, preview| {
+        post_with_headers(
+            "/api/v1/inbox/actions",
+            json!({"items":[row_id],"action":action,"reason":"inspect evidence","preview":preview})
+                .to_string()
+                .as_bytes(),
+            &header(&write),
+        )
+    };
+    assert_eq!(
+        call(act(
+            json!({"type":"request_file","device":device,"max_bytes":1000}),
+            true
+        ))
+        .await
+        .json()["results"][0]["status"],
+        422
+    );
+    let preview = call(act(json!({"type":"approve","identity":"hash"}), true))
+        .await
+        .json();
+    assert_eq!(preview["results"][0]["status"], 200, "{preview}");
+    let review = &preview["review_items"][0];
+    assert_eq!(review["status"], "held");
+    assert!(
+        review["guardrails"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|g| g["id"] == "imported_only_evidence" && g["severity"] == "hold")
+    );
+    let approved = call(act(json!({"type":"approve","identity":"hash"}), false))
+        .await
+        .json();
+    assert_eq!(approved["results"][0]["item"]["status"], "awaiting_policy");
+    let id = row_id.as_ref().unwrap().as_str().unwrap();
+    let detail = call(list(&format!("/{id}"))).await.json();
+    assert_eq!(detail["review_items"][0]["status"], "held");
+    assert_eq!(detail["history"].as_array().unwrap().len(), 2);
     env.running.shutdown().await;
 }
 

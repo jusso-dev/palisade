@@ -118,6 +118,8 @@ pub enum Kind {
     Blocked,
     /// No rule handles it, and it is spreading (#76).
     Propagating,
+    /// A scoped discovery upload reports the file.
+    ImportedDiscovery,
     /// An agent reported that it could not learn a member file.
     NotLearned,
     /// Recommendation review holds one or more member files.
@@ -245,6 +247,8 @@ pub struct CatalogueView {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EvidenceSource {
+    /// An authenticated group discovery upload.
+    ImportedDiscovery,
     /// An observed file on a device.
     FileSighting,
     /// A file decision event.
@@ -262,6 +266,9 @@ pub enum EvidenceSource {
 /// Observed values for inbox filters and grouping. Old items acquire them on refresh.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Dimensions {
+    /// Discovery formats and their advisory confidence (percent), by observed file.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub imported: BTreeMap<Sha256Hex, BTreeMap<palisade_proto::discovery::DiscoverySource, u8>>,
     /// Evidence types supporting this subject.
     #[serde(default)]
     pub sources: BTreeSet<EvidenceSource>,
@@ -1100,6 +1107,7 @@ fn deny_rules(
     for s in &item.files {
         let t = facts
             .get(s)
+            .filter(|facts| facts.sha256 == Some(*s))
             .and_then(draft::object_type)
             .ok_or_else(|| TriageError::Draft(format!("the kind of file {s} is not known")))?;
         by_type.entry(t).or_default().push(s.to_string());

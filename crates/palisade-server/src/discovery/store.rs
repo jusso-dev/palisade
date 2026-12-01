@@ -6,7 +6,7 @@
 //! tenant's imports are never seen. Imports are written once and never
 //! updated.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Mutex, MutexGuard, PoisonError};
@@ -43,6 +43,16 @@ pub trait ImportStore: Send + Sync + std::fmt::Debug {
         tenant: TenantId,
         limit: usize,
     ) -> BoxFuture<'_, Result<Vec<ImportSummary>, DbError>>;
+
+    /// Groups with scoped uploads, including groups without enrolled devices.
+    fn groups(&self, tenant: TenantId) -> BoxFuture<'_, Result<BTreeSet<Uuid7>, DbError>>;
+
+    /// Observations explicitly uploaded for this tenant and group.
+    fn group_items(
+        &self,
+        tenant: TenantId,
+        group: Uuid7,
+    ) -> BoxFuture<'_, Result<Vec<DiscoveryItem>, DbError>>;
 
     /// Every item of every import of `tenant`, for the evidence.
     fn items(&self, tenant: TenantId) -> BoxFuture<'_, Result<Vec<DiscoveryItem>, DbError>>;
@@ -100,6 +110,32 @@ impl ImportStore for MemoryImports {
         })
     }
 
+    fn groups(&self, tenant: TenantId) -> BoxFuture<'_, Result<BTreeSet<Uuid7>, DbError>> {
+        Box::pin(async move {
+            Ok(self
+                .lock()
+                .iter()
+                .filter(|((t, _), _)| *t == tenant)
+                .filter_map(|(_, import)| import.group)
+                .collect())
+        })
+    }
+
+    fn group_items(
+        &self,
+        tenant: TenantId,
+        group: Uuid7,
+    ) -> BoxFuture<'_, Result<Vec<DiscoveryItem>, DbError>> {
+        Box::pin(async move {
+            Ok(self
+                .lock()
+                .iter()
+                .filter(|((t, _), import)| *t == tenant && import.group == Some(group))
+                .flat_map(|(_, import)| import.items.iter().cloned())
+                .collect())
+        })
+    }
+
     fn items(&self, tenant: TenantId) -> BoxFuture<'_, Result<Vec<DiscoveryItem>, DbError>> {
         Box::pin(async move {
             Ok(self
@@ -119,7 +155,7 @@ pub struct PgImports {
 }
 
 impl PgImports {
-    /// A store over `db`, which must be migrated to `0006` or later.
+    /// A store over `db`, which must be migrated to `0016` or later.
     #[must_use]
     pub const fn new(db: Database) -> Self {
         Self { db }
@@ -169,6 +205,7 @@ fn from_json<T: serde::de::DeserializeOwned>(v: serde_json::Value) -> Result<T, 
 
 #[derive(sqlx::FromRow)]
 struct Row {
+    group_id: Option<Uuid>,
     id: Uuid,
     source: String,
     file_name: String,
@@ -185,13 +222,14 @@ struct Row {
     programs: serde_json::Value,
 }
 
-const SELECT: &str = "SELECT id, source::text AS source, file_name, uploaded_by,
+const SELECT: &str = "SELECT id, group_id, source::text AS source, file_name, uploaded_by,
         (extract(epoch FROM uploaded_at) * 1000000)::bigint AS uploaded_at, bytes, sha256,
         device_name, item_count, rejected_count, skipped_count, truncated, rejected, programs
     FROM palisade.discovery_import";
 
 fn summary(r: &Row) -> Result<ImportSummary, DbError> {
     Ok(ImportSummary {
+        group: r.group_id.map(uuid7).transpose()?,
         id: uuid7(r.id)?,
         source: DiscoverySource::parse(&r.source)
             .ok_or_else(|| DbError(format!("unknown source {:?}", r.source)))?,
@@ -220,10 +258,10 @@ impl ImportStore for PgImports {
             sqlx::query(
                 "INSERT INTO palisade.discovery_import (id, tenant_id, source, file_name,
                     uploaded_by, uploaded_at, bytes, sha256, device_name, item_count,
-                    rejected_count, skipped_count, truncated, rejected, programs)
+                    rejected_count, skipped_count, truncated, rejected, programs, group_id)
                  VALUES ($1, $2, $3::palisade.discovery_source, $4, $5,
                     'epoch'::timestamptz + $6 * interval '1 microsecond', $7, $8, $9, $10, $11,
-                    $12, $13, $14, $15)",
+                    $12, $13, $14, $15, $16)",
             )
             .bind(uuid(import.id))
             .bind(t)
@@ -240,6 +278,7 @@ impl ImportStore for PgImports {
             .bind(import.truncated)
             .bind(json(&import.rejected)?)
             .bind(json(&import.programs)?)
+            .bind(import.group.map(uuid))
             .execute(tx.conn())
             .await?;
             // In batches, so a large import is a few statements.
@@ -299,6 +338,7 @@ impl ImportStore for PgImports {
             tx.commit().await?;
             let s = summary(&row)?;
             Ok(Some(Import {
+                group: s.group,
                 id: s.id,
                 source: s.source,
                 file_name: s.file_name,
@@ -333,6 +373,38 @@ impl ImportStore for PgImports {
             .await?;
             tx.commit().await?;
             rows.iter().map(summary).collect()
+        })
+    }
+
+    fn groups(&self, tenant: TenantId) -> BoxFuture<'_, Result<BTreeSet<Uuid7>, DbError>> {
+        Box::pin(async move {
+            let mut tx = self.db.tenant_tx(&scope(tenant)).await?;
+            let groups = sqlx::query_scalar(
+                "SELECT DISTINCT group_id FROM palisade.discovery_import WHERE tenant_id = $1 AND group_id IS NOT NULL"
+            ).bind(uuid(tenant.0)).fetch_all(tx.conn()).await?;
+            tx.commit().await?;
+            groups.into_iter().map(uuid7).collect()
+        })
+    }
+
+    fn group_items(
+        &self,
+        tenant: TenantId,
+        group: Uuid7,
+    ) -> BoxFuture<'_, Result<Vec<DiscoveryItem>, DbError>> {
+        Box::pin(async move {
+            let mut tx = self.db.tenant_tx(&scope(tenant)).await?;
+            let items = sqlx::query_scalar(
+                "SELECT i.item FROM palisade.discovery_item i JOIN palisade.discovery_import d
+                 ON (i.tenant_id, i.import_id) = (d.tenant_id, d.id)
+                 WHERE d.tenant_id = $1 AND d.group_id = $2 ORDER BY i.import_id, i.ordinal",
+            )
+            .bind(uuid(tenant.0))
+            .bind(uuid(group))
+            .fetch_all(tx.conn())
+            .await?;
+            tx.commit().await?;
+            items.into_iter().map(from_json).collect()
         })
     }
 

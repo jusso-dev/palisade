@@ -828,6 +828,16 @@ bearer token. Group reads require `inbox:read`, and refresh and actions require 
 Action history records the operator associated with the verified token. The development
 server writes a private `inbox-admin.token` in its state directory for the `pal inbox` CLI.
 
+Upload discovery evidence for the configured group with
+`POST /api/v1/groups/{group}/discovery/imports?source=osquery&file_name=rows.json`.
+Use the same file formats and options as the development discovery endpoint. The route
+requires `inbox:write` and records the verified operator. Refresh the inbox, then use
+`GET /api/v1/inbox?kind=imported_discovery` to list both imported-only and mixed rows.
+Each row's `dimensions.imported` maps file hashes to formats and their confidence percentages.
+Reported device names do not establish group membership, count as enrolled hosts, or
+authorize file retrieval. Imported-only recommendations enter manual review. Legacy and
+development uploads have no group. Re-upload them through the scoped route to include them.
+
 ## Baselines and drift reports
 
 The `baseline` module ([#77](https://github.com/jusso-dev/palisade/issues/77)) keeps named,
