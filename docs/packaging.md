@@ -162,7 +162,7 @@ deferred, as SYSTEM.
   part of an interactive install runs unelevated and cannot read the key.
 - **Notifier.** `palisade-tray.exe` is started in every user's session at sign-in, from the
   per-machine Run key, unless `NO_TRAY=1` or the machine is Server Core, which has no desktop
-  shell (`InstallationType` is `Server Core`; see [Platforms](#platforms)). The conditional parts (this entry, `ADD_TO_PATH` and
+  shell. The installer also leaves the notifier executable off Server Core (see [Platforms](#platforms)). The conditional parts (this entry, `ADD_TO_PATH` and
   each stored setting) are re-evaluated on a repair or reinstall, so
   `msiexec /i <package> REINSTALL=ALL REINSTALLMODE=amus NO_TRAY=1` removes the entry, and
   `NO_TRAY=0` puts it back.
@@ -287,7 +287,7 @@ profile at every start (`palisade_agent::profile`) and logs it; enforcement is n
 |---|---|---|
 | Client, x64 or ARM64 | `ProductType` `WinNT` | Device class `Workstation`. The ARM64 package is built and installed natively on ARM64. |
 | Server with a desktop | `ProductType` `ServerNT` | Device class `Server`. |
-| Server Core | `ServerNT` or `LanmanNT`, and `InstallationType` `Server Core` | Device class `Server`. The package never starts the notifier at sign-in, whatever `NO_TRAY` says, and the agent reports no interactive helpers (`Profile::interactive_helpers`), for the session helper (#56) and the notifier (#146). Nothing else differs: the service, ACLs and settings are the same. |
+| Server Core | `ServerNT` or `LanmanNT`, and `InstallationType` `Server Core` | Device class `Server`. The package omits the notifier executable and sign-in entry, and the agent reports no interactive helpers (`Profile::interactive_helpers`), for the session helper (#56) and the notifier (#146). Nothing else differs: the service, ACLs and settings are the same. |
 | Domain controller | `ProductType` `LanmanNT` | Device class `Server`, with `Profile::domain_controller` set for server defaults (#65) and learning (E05). |
 | Session host server | `TSAppCompat` 1 (not on Server Core) | Device class `MultiSession`: one service per host. Per-session context comes with the session helper (#56) and events (#63). |
 | Multi-session client edition | `EditionID` `ServerRdsh` (it reports `ServerNT`) | Device class `MultiSession`. |
@@ -338,10 +338,10 @@ enrolment and the event pipeline.
 | Check | Where |
 |---|---|
 | Package install, upgrade, repair, removal, service, ACLs, token hand-over | CI `package` job, Windows x64 (`windows-latest`, a Server edition with a desktop) and Windows 11 ARM64 (`windows-11-arm`), natively |
-| Notifier autostart left out on Server Core | Package table check in `xtask` tests; the smoke test follows the runner's installation type, which on the hosted runners is never Server Core |
+| Server Core 2022 | The x64 package job runs the agent test executables, package smoke test and installed-agent harness in a process-isolated Server Core image. The package check asserts the guest build and the absence of both the notifier file and sign-in entry. |
 | Profile detection, device class, seal and clone states | Unit tests on the mock registry, on every OS. The agent TLS integration suite seals an enrolled template, enrols five simulated clones with distinct keys and device IDs, and reopens each saved identity. |
 | Install, enrolment with a server, check-in, upgrade keeping the identity, service and program-folder protection, removal | CI `package` job, after the smoke test: `cargo xtask vm hosted` ([testing.md](testing.md#windows-integration-harness)) |
-| Server Core, domain controller, session host, multi-session client, sysprep and clones on real machines | Not yet: listed as local-only scenarios of the VM harness (#26). Until then they are verified only by the unit tests above |
+| Domain controller, session host, multi-session client, boot, sysprep and clones on real machines | Not yet: listed as local-only scenarios of the VM harness (#26). Until then they are verified only by the unit tests above |
 
 ## Tests in CI
 

@@ -54,6 +54,7 @@ pub struct Options {
     pub out: PathBuf,
     pub scenarios: Vec<String>,
     pub corpus_command: Option<String>,
+    pub server_exe: Option<PathBuf>,
     pub disposable: bool,
 }
 
@@ -222,7 +223,7 @@ impl Drop for DevServer {
     }
 }
 
-fn start_server(root: &Path, work: &Path) -> Result<DevServer, String> {
+fn build_server(root: &Path) -> Result<PathBuf, String> {
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
     let target =
         std::env::var_os("CARGO_TARGET_DIR").map_or_else(|| root.join("target"), PathBuf::from);
@@ -247,8 +248,11 @@ fn start_server(root: &Path, work: &Path) -> Result<DevServer, String> {
     if !build.status.success() {
         return Err("cargo build -p palisade-server failed".to_owned());
     }
-    let exe = super::built_executable(&String::from_utf8_lossy(&build.stdout), "palisade-server")
-        .ok_or("cargo build did not report the palisade-server executable")?;
+    super::built_executable(&String::from_utf8_lossy(&build.stdout), "palisade-server")
+        .ok_or_else(|| "cargo build did not report the palisade-server executable".to_owned())
+}
+
+fn start_server(exe: PathBuf, work: &Path) -> Result<DevServer, String> {
     let (admin, agent) = crate::e2e::free_ports()?;
     // The dev server writes its TLS file paths into its configuration as
     // given, and the configuration resolves relative paths against its own
@@ -722,8 +726,21 @@ impl Run<'_> {
                 }
                 // Each executable too: a file can carry a writable ACL of
                 // its own inside a protected folder.
+                let (read_type, installation) = powershell(&format!(
+                    "(Get-ItemProperty -ErrorAction Stop -LiteralPath 'HKLM:\\{}').InstallationType",
+                    crate::dist::os_ids::OS_VERSION_KEY
+                ));
+                if !read_type || installation.trim().is_empty() {
+                    return Err("cannot read the OS installation type".into());
+                }
                 for (exe, required) in super::INSTALLED_EXECUTABLES {
                     let path = folder.join(exe);
+                    if *exe == "palisade-tray.exe" && installation.trim() == "Server Core" {
+                        if path.exists() {
+                            problems.push("the notifier was installed on Server Core".to_owned());
+                        }
+                        continue;
+                    }
                     if !path.exists() {
                         if *required {
                             problems.push(format!("{} is not installed", path.display()));
@@ -1096,7 +1113,11 @@ pub fn run_hosted(root: &Path, opts: &Options) -> Result<Vec<ScenarioResult>, St
             .map_err(|e| format!("cannot create {}: {e}", logs.display()))?;
         let current = package(&opts.current)?;
         let next = package(&opts.next)?;
-        let server = start_server(root, &opts.out)?;
+        let exe = match &opts.server_exe {
+            Some(exe) => std::path::absolute(exe).map_err(|e| e.to_string())?,
+            None => build_server(root)?,
+        };
+        let server = start_server(exe, &opts.out)?;
         let mut state = Run {
             opts,
             current,

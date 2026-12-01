@@ -440,6 +440,7 @@ fn run_vm(command: cli::VmCommand) -> ExitCode {
             out,
             scenario,
             corpus_command,
+            server_exe,
             disposable,
         } => {
             let opts = vm::hosted::Options {
@@ -448,6 +449,7 @@ fn run_vm(command: cli::VmCommand) -> ExitCode {
                 out,
                 scenarios: scenario,
                 corpus_command,
+                server_exe,
                 disposable,
             };
             match vm::hosted::run_hosted(&workspace_root(), &opts) {

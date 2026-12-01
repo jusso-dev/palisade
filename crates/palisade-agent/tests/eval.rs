@@ -57,10 +57,7 @@ use palisade_proto::policy_bundle::record::RecordKey;
 use palisade_proto::policy_bundle::stale::StaleAfter;
 use palisade_proto::policy_bundle::{EffectiveMode, Scope, Target};
 
-const FILEID_FIXTURES: &str = concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/../palisade-fileid/tests/fixtures/authenticode"
-);
+mod support;
 
 /// 2030-01-01T00:00:00Z — inside every Authenticode fixture's validity window.
 const Y2030_SECS: i64 = 1_893_456_000;
@@ -117,7 +114,7 @@ fn uuid(n: u8) -> Uuid7 {
 }
 
 fn fixture(name: &str) -> Vec<u8> {
-    fs::read(format!("{FILEID_FIXTURES}/{name}")).unwrap()
+    support::fileid_fixture(&format!("authenticode/{name}"))
 }
 
 fn signed_image(pkcs7: &[u8]) -> Vec<u8> {

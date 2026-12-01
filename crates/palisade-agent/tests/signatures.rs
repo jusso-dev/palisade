@@ -36,13 +36,10 @@ impl<C: palisade_core::platform::Clock> WithCatalogs for FileidSignatures<C> {
     }
 }
 
-const FILEID: &str = concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/../palisade-fileid/tests/fixtures"
-);
+mod support;
 
 fn fixture(path: &str) -> Vec<u8> {
-    std::fs::read(format!("{FILEID}/{path}")).unwrap()
+    support::fileid_fixture(path)
 }
 
 /// 2026-01-01T00:00:00Z, in seconds.

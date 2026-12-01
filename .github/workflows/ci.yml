@@ -589,6 +589,10 @@ jobs:
         env:
           ARCH: ${{ matrix.arch }}
         run: ./packaging/wix/smoke-test.ps1 -Current target/dist/current -Next target/dist/next -Arch $env:ARCH
+      - name: Installed package and agent integration tests on Server Core 2022
+        if: matrix.arch == 'x64'
+        shell: pwsh
+        run: ./.github/scripts/test-server-core.ps1
       # osquery for the OS-file corpus check below, test-only (#331, never
       # shipped with the agent, #370): a pinned release archive, checked
       # against its SHA-256, unpacked under RUNNER_TEMP.
