@@ -637,7 +637,7 @@ fn policy_envelope(pki: &Pki, version: u64) -> (Sha256Hex, Vec<u8>) {
         pki,
         version,
         palisade_policy::bundle::TargetScope::Device(uuid(DEVICE)),
-        None,
+        |_| {},
     )
 }
 
@@ -645,14 +645,14 @@ fn policy_envelope_for(
     pki: &Pki,
     version: u64,
     scope: palisade_policy::bundle::TargetScope,
-    comms: Option<palisade_policy::model::CommsSettings>,
+    configure: impl FnOnce(&mut palisade_policy::model::PolicySettings),
 ) -> (Sha256Hex, Vec<u8>) {
     use palisade_policy::bundle::{Body, Header, PolicyBundle, SourceRevisions, Target};
     use palisade_policy::test_util::{PolicyBuilder, RuleBuilder, RuleSetBuilder, hash};
     let mut doc = PolicyBuilder::new()
         .rule_set(RuleSetBuilder::allowlist(1).rule(RuleBuilder::allow(1, hash('a'))))
         .build();
-    doc.policy.settings.comms = comms;
+    configure(&mut doc.policy.settings);
     let header = Header::new(
         Target {
             tenant: uuid(TENANT),
@@ -930,7 +930,7 @@ async fn sealed_image_enrols_five_distinct_clones_and_recovers_their_identity() 
         &env.server.pki,
         12,
         palisade_policy::bundle::TargetScope::Group(original.group),
-        None,
+        |_| {},
     );
     let template_cache = cache_for(&source.join("data"), Arc::clone(&template_ctx.trust), group);
     template_cache.activate(&envelope, now()).unwrap();
@@ -1587,8 +1587,75 @@ async fn check_in_uploads_identities_and_requested_files_over_mtls() {
             requested_by: Text::new("admin@example").unwrap(),
         })
     };
+    ctx.cache = Some(cache(&dir, ctx.trust.clone()));
+    let id = "019a0000-0000-7000-8000-00000000f001";
+    let publish = |version, settings| {
+        let (hash, envelope) = policy_envelope_for(
+            &env.server.pki,
+            version,
+            palisade_policy::bundle::TargetScope::Device(uuid(DEVICE)),
+            |s| s.file_upload = settings,
+        );
+        let mut state = env.server.state.lock().unwrap();
+        state.trust_version = 2;
+        state.policy = Some((version, hash, envelope));
+    };
+    // No verified policy yet. Metadata still syncs, but no file leaves the agent.
+    env.server.state.lock().unwrap().commands = vec![request(id, 64 << 20)];
+    assert!(matches!(ctx.round(now()).await, Round::Ok { .. }));
+    {
+        let mut state = env.server.state.lock().unwrap();
+        assert_eq!(
+            std::mem::take(&mut state.repo_refused),
+            [RefusalReason::NotAllowed]
+        );
+        assert!(state.repo_file.is_empty());
+    }
+    // New commands and the new signed policy arrive in the same response.
+    use palisade_policy::model::FileUploadSettings;
+    for (version, settings, reason) in [
+        (
+            1,
+            FileUploadSettings {
+                exclude_paths: vec![r"?:\tools".into()],
+                ..Default::default()
+            },
+            RefusalReason::Excluded,
+        ),
+        (
+            2,
+            FileUploadSettings {
+                require_user_notice: true,
+                ..Default::default()
+            },
+            RefusalReason::NoticeUnavailable,
+        ),
+        (
+            3,
+            FileUploadSettings {
+                allowed: false,
+                ..Default::default()
+            },
+            RefusalReason::NotAllowed,
+        ),
+    ] {
+        publish(version, Some(settings));
+        env.server.state.lock().unwrap().commands = vec![request(id, 64 << 20)];
+        assert!(matches!(
+            ctx.round(now()).await,
+            Round::Ok {
+                policy_updated: true,
+                ..
+            }
+        ));
+        let mut state = env.server.state.lock().unwrap();
+        assert_eq!(std::mem::take(&mut state.repo_refused), [reason]);
+        assert!(state.repo_file.is_empty());
+    }
+    // A signed document from before this setting existed keeps the executable default.
+    publish(4, None);
     env.server.state.lock().unwrap().commands = vec![
-        request("019a0000-0000-7000-8000-00000000f001", 64 << 20),
+        request(id, 64 << 20),
         request("019a0000-0000-7000-8000-00000000f002", 10),
     ];
     assert!(matches!(ctx.round(now()).await, Round::Ok { .. }));
@@ -1850,7 +1917,7 @@ async fn a_non_push_agent_activates_a_publication_on_its_next_ten_second_poll() 
             &env.server.pki,
             version,
             palisade_policy::bundle::TargetScope::Device(uuid(DEVICE)),
-            Some(settings.clone()),
+            |s| s.comms = Some(settings.clone()),
         );
         let mut state = env.server.state.lock().unwrap();
         state.trust_version = 2;

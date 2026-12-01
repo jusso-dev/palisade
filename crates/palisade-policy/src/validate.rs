@@ -1217,6 +1217,22 @@ impl Validator {
                 );
             }
         };
+        if let Some(upload) = &s.file_upload {
+            let max = crate::model::perf::limits::MAX_EXCLUSIONS;
+            range(
+                self,
+                "file_upload/exclude_paths",
+                upload.exclude_paths.len() as u64,
+                0,
+                max as u64,
+            );
+            for (i, path) in upload.exclude_paths.iter().enumerate() {
+                if !crate::model::FileUploadSettings::valid_pattern(path) {
+                    self.push(ErrorCode::InvalidExclusion, &format!("{base}/file_upload/exclude_paths/{i}"),
+                        "expected an absolute local path prefix, optionally with a wildcard drive or folder suffix");
+                }
+            }
+        }
         if let Some(c) = &s.comms {
             range(
                 self,

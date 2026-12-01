@@ -594,6 +594,7 @@ fn settings() -> impl Strategy<Value = PolicySettings> {
                 advanced,
             )| PolicySettings {
                 comms: None,
+                file_upload: None,
                 script_control,
                 script_control_by_kind,
                 dll_control,

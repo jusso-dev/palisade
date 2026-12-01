@@ -285,6 +285,11 @@ impl OpenedFile for Opened {
         #[cfg(windows)]
         {
             let _ = &self.path;
+            // A final path describes only one name. Another hard link can be under
+            // an excluded folder; fail closed if the object has no unique name.
+            if palisade_fileid::win::links::hard_link_count(self.file.file()).ok()? != 1 {
+                return None;
+            }
             palisade_fileid::win::links::final_path_of(self.file.file())
                 .ok()
                 .map(|p| p.to_win32_string())
@@ -297,7 +302,7 @@ impl OpenedFile for Opened {
             let canonical = std::fs::canonicalize(&self.path).ok()?;
             let named = std::fs::metadata(&canonical).ok()?;
             let open = self.file.file().metadata().ok()?;
-            (named.dev() == open.dev() && named.ino() == open.ino())
+            (open.nlink() == 1 && named.dev() == open.dev() && named.ino() == open.ino())
                 .then(|| canonical.to_string_lossy().into_owned())
         }
     }
@@ -442,6 +447,45 @@ mod tests {
         );
         assert!(files.open("relative").is_err());
         assert!(files.open(dir.to_str().unwrap()).is_err());
+        // Path exclusions cannot be proven from one name of a multiply linked file.
+        let second = dir.join("second.exe");
+        std::fs::hard_link(&path, &second).unwrap();
+        assert_eq!(opened.final_path(), None);
+        assert_eq!(
+            files.open(second.to_str().unwrap()).unwrap().final_path(),
+            None
+        );
+        std::fs::remove_file(second).unwrap();
+        #[cfg(windows)]
+        {
+            use crate::comms::repo::policy::FileUploadPolicy;
+            let excluded = dir.join("site-private");
+            std::fs::create_dir(&excluded).unwrap();
+            std::fs::write(excluded.join("fixture.exe"), b"MZ synthetic").unwrap();
+            let junction = dir.join("site-link");
+            let result = std::process::Command::new("cmd")
+                .args(["/D", "/C", "mklink", "/J"])
+                .arg(&junction)
+                .arg(&excluded)
+                .output()
+                .unwrap();
+            assert!(result.status.success(), "{result:?}");
+            let via = junction.join("fixture.exe");
+            let target = files
+                .open(via.to_str().unwrap())
+                .unwrap()
+                .final_path()
+                .unwrap();
+            let policy = FileUploadPolicy {
+                exclude_paths: vec![normalize_for_test(
+                    std::fs::canonicalize(&excluded).unwrap().to_str().unwrap(),
+                )],
+                ..Default::default()
+            };
+            assert!(!policy.excluded(via.to_str().unwrap()));
+            assert!(policy.excluded(&target), "{target}");
+            std::fs::remove_dir(junction).unwrap();
+        }
         // A link resolves to its target.
         #[cfg(unix)]
         {

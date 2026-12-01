@@ -33,6 +33,7 @@
     - [DeviceRef](reference/generated/policy/device-ref.md)
     - [DirectoryGroup](reference/generated/policy/directory-group.md)
     - [Effects](reference/generated/policy/effects.md)
+    - [FileUploadSettings](reference/generated/policy/file-upload-settings.md)
     - [GovernanceSettings](reference/generated/policy/governance-settings.md)
     - [LearningScope](reference/generated/policy/learning-scope.md)
     - [LearningTrigger](reference/generated/policy/learning-trigger.md)

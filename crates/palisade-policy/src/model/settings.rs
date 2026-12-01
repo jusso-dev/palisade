@@ -294,6 +294,56 @@ impl Default for CommsSettings {
     }
 }
 
+/// Restrictions on binary retrieval. Only executable content is eligible.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct FileUploadSettings {
+    /// Permit retrieval of executable content. Off refuses every binary request.
+    pub allowed: bool,
+    /// Additional excluded paths. A drive may be `?:` and each folder may end in `*`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[schemars(length(max = super::perf::limits::MAX_EXCLUSIONS))]
+    pub exclude_paths: Vec<String>,
+    /// Deliver a notice to all active Windows sessions before sending any bytes.
+    pub require_user_notice: bool,
+}
+
+impl Default for FileUploadSettings {
+    fn default() -> Self {
+        Self {
+            allowed: true,
+            exclude_paths: Vec::new(),
+            require_user_notice: false,
+        }
+    }
+}
+
+impl FileUploadSettings {
+    /// An absolute local path prefix in the retrieval exclusion syntax.
+    pub(crate) fn valid_pattern(pattern: &str) -> bool {
+        if pattern.chars().count() > super::perf::limits::MAX_PATTERN_CHARS {
+            return false;
+        }
+        let mut parts = pattern.split(['/', '\\']);
+        let Some(drive) = parts.next() else {
+            return false;
+        };
+        if drive.len() != 2
+            || !drive.ends_with(':')
+            || !drive.starts_with(|c: char| c == '?' || c.is_ascii_alphabetic())
+            || !pattern.get(2..).is_some_and(|p| p.starts_with(['/', '\\']))
+        {
+            return false;
+        }
+        parts.all(|part| {
+            let prefix = part.strip_suffix('*').unwrap_or(part);
+            !part.ends_with(['.', ' '])
+                && !prefix.contains(['*', '?', ':', '<', '>', '"', '|'])
+                && !prefix.chars().any(char::is_control)
+        })
+    }
+}
+
 /// Settings that apply to the whole policy. Every field is optional in a
 /// document and has the default shown in the schema.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -302,6 +352,9 @@ pub struct PolicySettings {
     /// Optional transport settings delivered in the signed policy.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub comms: Option<CommsSettings>,
+    /// Optional restrictions applied before a requested file may leave the device.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub file_upload: Option<FileUploadSettings>,
     /// Control level for scripts of a kind not listed in `script_control_by_kind`.
     pub script_control: ControlLevel,
     /// Control level per script kind, overriding `script_control`.
@@ -481,6 +534,7 @@ impl Default for PolicySettings {
     fn default() -> Self {
         Self {
             comms: None,
+            file_upload: None,
             script_control: ControlLevel::Enforce,
             script_control_by_kind: BTreeMap::new(),
             dll_control: ControlLevel::Enforce,
@@ -609,6 +663,29 @@ mod comms_tests {
         }
         let oversized = format!("https://{}", "a".repeat(256));
         assert!(!endpoint(&oversized, 0, EndpointMode::Failover).valid());
+    }
+
+    #[test]
+    fn retrieval_exclusions_reject_paths_that_cannot_match() {
+        let mut doc = PolicyBuilder::new().build();
+        for (pattern, valid) in [
+            (r"?:\Users\*\OneDrive - *", true),
+            (r"D:\", true),
+            ("C:/Data/Private", true),
+            ("relative", false),
+            (r"C:\a\..\b", false),
+            (r"C:\ab*c", false),
+            (r"C:folder", false),
+            (r"\\share\folder", false),
+            (r"C:\File:stream", false),
+            (r"C:\Folder. ", false),
+        ] {
+            doc.policy.settings.file_upload = Some(FileUploadSettings {
+                exclude_paths: vec![pattern.into()],
+                ..Default::default()
+            });
+            assert_eq!(doc.clone().validate().is_ok(), valid, "{pattern}");
+        }
     }
 
     #[test]
