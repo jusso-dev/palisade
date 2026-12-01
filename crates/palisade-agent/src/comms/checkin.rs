@@ -575,6 +575,13 @@ impl CheckInContext {
     }
 
     async fn sync_repo(&mut self, reply: &CheckInResponse, scheduled: bool) {
+        // Read the policy after activation, before new commands and resume attempts.
+        // The previous bundle can predate a newly added privacy exclusion. Defer
+        // binary retrieval until the active signed policy is available again.
+        let signed = self.cache.as_ref().and_then(|cache| {
+            let active = cache.current();
+            matches!(active.load(), Load::Active { signed: true, .. }).then(|| active.policy())
+        });
         let Some(repo) = self.repo.as_mut() else {
             if !reply.commands.is_empty() {
                 tracing::warn!(
@@ -585,6 +592,7 @@ impl CheckInContext {
             return;
         };
         let transport = ClientTransport(self.client.clone());
+        repo.policy = super::repo::policy::FileUploadPolicy::from_signed(signed.as_deref());
         repo.handle(
             reply.commands.as_slice(),
             &transport,

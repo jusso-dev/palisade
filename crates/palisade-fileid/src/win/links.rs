@@ -69,6 +69,15 @@ pub fn read_reparse(file: &File) -> io::Result<Option<ReparsePoint>> {
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
 }
 
+/// Number of directory entries naming the opened file, queried by handle.
+///
+/// # Errors
+///
+/// Returns the filesystem error if the handle cannot report file information.
+pub fn hard_link_count(file: &File) -> io::Result<u32> {
+    Ok(sys::standard_info(file)?.number_of_links)
+}
+
 /// The hard links of the file at `path`, whose open handle is `file`: the
 /// count from the handle and, when there is more than one name, up to
 /// [`MAX_HARD_LINK_NAMES`] of them (`FindFirstFileNameW`, by path). A
@@ -76,7 +85,7 @@ pub fn read_reparse(file: &File) -> io::Result<Option<ReparsePoint>> {
 /// (by file ID), leaves the names empty and marks them truncated; the
 /// count is still reported.
 pub fn hard_links(path: &Path, file: &File) -> io::Result<HardLinks> {
-    let count = sys::standard_info(file)?.number_of_links;
+    let count = hard_link_count(file)?;
     if count <= 1 {
         return Ok(HardLinks::new(count, Vec::new(), true));
     }

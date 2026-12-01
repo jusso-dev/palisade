@@ -26,6 +26,7 @@ Schema: [`schemas/policy/v1.json`](https://github.com/jusso-dev/palisade/blob/ma
 - [`DeviceRef`](device-ref.md): A device or group of devices (#38).
 - [`DirectoryGroup`](directory-group.md): A directory group.
 - [`Effects`](effects.md): The effect flags of one rule. Unset fields take the action's default.
+- [`FileUploadSettings`](file-upload-settings.md): Restrictions on binary retrieval. Only executable content is eligible.
 - [`GovernanceSettings`](governance-settings.md): The tenant's governance settings (#40). Every field is optional.
 - [`LearningScope`](learning-scope.md): What a learning window learns from. Every filter is optional, and the filters that are set must all hold. Any one trigger is enough: with any trigger set, learning starts only once one fires, and lasts `post_trigger_secs`.
 - [`LearningTrigger`](learning-trigger.md): What starts learning in a window that has triggers.

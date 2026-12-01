@@ -1564,6 +1564,31 @@
         }
       ]
     },
+    "FileUploadSettings": {
+      "additionalProperties": false,
+      "description": "Restrictions on binary retrieval. Only executable content is eligible.",
+      "properties": {
+        "allowed": {
+          "default": true,
+          "description": "Permit retrieval of executable content. Off refuses every binary request.",
+          "type": "boolean"
+        },
+        "exclude_paths": {
+          "description": "Additional excluded paths. A drive may be `?:` and each folder may end in `*`.",
+          "items": {
+            "type": "string"
+          },
+          "maxItems": 256,
+          "type": "array"
+        },
+        "require_user_notice": {
+          "default": false,
+          "description": "Deliver a notice to all active Windows sessions before sending any bytes.",
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
     "FindingSeverity": {
       "description": "How serious a policy-assistant finding is (#40).",
       "oneOf": [
@@ -3338,6 +3363,17 @@
           "$ref": "#/$defs/ControlLevel",
           "default": "enforce",
           "description": "Control level for drivers."
+        },
+        "file_upload": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/FileUploadSettings"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Optional restrictions applied before a requested file may leave the device."
         },
         "group_cache_max_age_secs": {
           "default": 86400,
