@@ -532,6 +532,7 @@ fn user() -> BoxedStrategy<User> {
                 name,
                 domain,
                 upn,
+                session: None,
                 session_id: session,
                 logon_id: logon,
                 logon_type: lt,

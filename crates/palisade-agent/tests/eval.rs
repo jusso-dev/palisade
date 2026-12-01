@@ -486,6 +486,7 @@ fn learning_mode_propagates_learned_process_to_loaded_libraries_and_detects_imag
     // Library loaded by the learned process is captured and reported (#70).
     assert!(sink.offer(TelemetryEvent::ImageLoad(ImageLoad {
         process: Some(proc_key),
+        user: None,
         kind: ImageKind::Library,
         image_path: dll_path.to_owned(),
         image_path_normalised: Some(dll_path.to_owned()),
@@ -499,6 +500,7 @@ fn learning_mode_propagates_learned_process_to_loaded_libraries_and_detects_imag
     // Executable image load with a DIFFERENT path on the same ProcessKey -> ImageMismatch (#59).
     assert!(sink.offer(TelemetryEvent::ImageLoad(ImageLoad {
         process: Some(proc_key),
+        user: None,
         kind: ImageKind::Executable,
         image_path: rogue_path.to_owned(),
         image_path_normalised: Some(rogue_path.to_owned()),

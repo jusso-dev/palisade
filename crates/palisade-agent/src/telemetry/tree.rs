@@ -70,6 +70,8 @@ pub struct TokenFacts {
     pub user_sid: Option<String>,
     /// The token's groups.
     pub groups: Option<Vec<GroupMembership>>,
+    /// Session ID verified against the process creation time when reading the token.
+    pub session_id: Option<u32>,
     /// The session kind.
     pub session_kind: Option<SessionKind>,
     /// The integrity level.
@@ -102,6 +104,8 @@ pub struct ProcInfo {
     pub command_line: CommandLine,
     /// The session ID.
     pub session_id: Option<u32>,
+    /// Terminal connection observed at process start.
+    pub session: Option<palisade_proto::events::TerminalSession>,
     /// Token facts.
     pub token: TokenFacts,
     /// The package full name, for packaged processes.
@@ -133,6 +137,7 @@ impl ProcInfo {
             image_path_normalised: None,
             command_line: CommandLine::Unavailable,
             session_id: None,
+            session: None,
             token: TokenFacts::default(),
             package_full_name: None,
             image_checksum: None,
@@ -266,16 +271,21 @@ impl ProcessTree {
     /// Records a process. Its `parent` and `creator` are kept as given; use
     /// [`ProcessTree::find_parent`] first.
     pub fn insert(&mut self, info: ProcInfo) -> Inserted {
+        self.try_insert(info).unwrap_or(Inserted::Rejected)
+    }
+
+    /// Returns a full record to the monitor when all slots contain live processes.
+    pub(super) fn try_insert(&mut self, info: ProcInfo) -> Result<Inserted, Box<ProcInfo>> {
         if let Some(existing) = self.procs.get_mut(&info.key) {
             merge(existing, info);
             if let Some(seq) = existing.sequence {
                 self.by_sequence.insert(seq, existing.key);
             }
-            return Inserted::Merged;
+            return Ok(Inserted::Merged);
         }
         if self.procs.len() >= self.capacity && !self.evict_oldest_exited() {
             self.rejected = self.rejected.saturating_add(1);
-            return Inserted::Rejected;
+            return Err(Box::new(info));
         }
         let key = info.key;
         if let Some(seq) = info.sequence {
@@ -286,7 +296,7 @@ impl ProcessTree {
         }
         self.by_pid.entry(key.pid).or_default().push(key);
         self.procs.insert(key, info);
-        Inserted::New
+        Ok(Inserted::New)
     }
 
     /// Records that process `key` exited. Returns it, or `None` if it is not
@@ -379,10 +389,14 @@ fn merge(existing: &mut ProcInfo, new: ProcInfo) {
     if matches!(existing.command_line, CommandLine::Unavailable) {
         existing.command_line = new.command_line;
     }
-    existing.session_id = existing.session_id.or(new.session_id);
+    if new.observed_start || existing.session_id.is_none() {
+        existing.session_id = new.session_id;
+        existing.session = new.session;
+    }
     let t = &mut existing.token;
     t.user_sid = t.user_sid.take().or(new.token.user_sid);
     t.groups = t.groups.take().or(new.token.groups);
+    t.session_id = t.session_id.or(new.token.session_id);
     t.session_kind = t.session_kind.or(new.token.session_kind);
     t.integrity = t.integrity.or(new.token.integrity);
     t.elevation = t.elevation.or(new.token.elevation);

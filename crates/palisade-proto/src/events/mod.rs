@@ -75,6 +75,8 @@
 //!   `learning_ended` flag. It comes after every older field, so the
 //!   canonical form of an older event is unchanged.
 //!
+//! Version 1.7.0 appends terminal session and remote client facts to the user (#68).
+//!
 //! Readers are strict. They reject unknown fields and unknown enum values,
 //! because events are hash-chained (`seq`, `prev_hash`) and a reader that
 //! silently dropped a field it did not know would hide data from the chain's
@@ -137,7 +139,7 @@ pub use value::{
 };
 
 /// The event schema version this crate writes, and the newest it reads.
-pub const CURRENT: SchemaVersion = SchemaVersion::new(1, 6, 0);
+pub const CURRENT: SchemaVersion = V1_7;
 
 /// The first version of the current major: every part of the schema that
 /// has no later `since` version is in it.
@@ -165,6 +167,9 @@ pub const V1_5: SchemaVersion = SchemaVersion::new(1, 5, 0);
 /// Schema version 1.6: the `mode_change` field set and `policy.mode_changed`
 /// (#69, #447).
 pub const V1_6: SchemaVersion = SchemaVersion::new(1, 6, 0);
+
+/// Schema version 1.7 adds terminal session facts to the acting user (#68).
+pub const V1_7: SchemaVersion = SchemaVersion::new(1, 7, 0);
 
 /// Most signatures recorded for one file or process image.
 pub const MAX_SIGNERS: usize = 64;
@@ -464,6 +469,7 @@ pub const ADDED: &[(&str, SchemaVersion)] = &[
     ("/agent/losses", V1_4),
     ("/learning", V1_5),
     ("/mode_change", V1_6),
+    ("/user/session", V1_7),
 ];
 
 /// The schema version that added the field at `pointer`: the newest entry
@@ -888,6 +894,55 @@ pub struct User {
         deserialize_with = "present"
     )]
     pub elevated: Option<bool>,
+    /// The terminal session observed for this event.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    pub session: Option<TerminalSession>,
+}
+
+/// Connection facts reported by Terminal Services. Client-supplied values are
+/// observations and do not authenticate the peer.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct TerminalSession {
+    /// How the process's terminal session is connected.
+    pub kind: TerminalSessionKind,
+    /// Client computer name reported by the remote desktop connection.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    pub client_hostname: Option<Name>,
+    /// Client network address reported by the remote desktop connection.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    pub client_ip: Option<IpAddress>,
+    /// Remote desktop client software build number.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    pub client_build: Option<u32>,
+}
+
+/// Windows Terminal Services connection types the agent can identify.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum TerminalSessionKind {
+    /// Physical console.
+    Console,
+    /// Remote Desktop Protocol.
+    RemoteDesktop,
+    /// Isolated service session zero.
+    Services,
 }
 
 /// How a logon session was created. The names follow the OS logon types
@@ -2429,6 +2484,9 @@ impl Event {
         }
         if self.script.as_ref().is_some_and(|s| s.text.is_some()) {
             need(pointer_since("/script/text"));
+        }
+        if self.user.as_ref().is_some_and(|u| u.session.is_some()) {
+            need(V1_7);
         }
         if self.policy.as_ref().is_some_and(|p| p.kid.is_some()) {
             need(pointer_since("/policy/kid"));

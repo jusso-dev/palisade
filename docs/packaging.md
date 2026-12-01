@@ -289,7 +289,7 @@ profile at every start (`palisade_agent::profile`) and logs it; enforcement is n
 | Server with a desktop | `ProductType` `ServerNT` | Device class `Server`. |
 | Server Core | `ServerNT` or `LanmanNT`, and `InstallationType` `Server Core` | Device class `Server`. The package omits the notifier executable and sign-in entry, and the agent reports no interactive helpers (`Profile::interactive_helpers`), for the session helper (#56) and the notifier (#146). Nothing else differs: the service, ACLs and settings are the same. |
 | Domain controller | `ProductType` `LanmanNT` | Device class `Server`, with `Profile::domain_controller` set for server defaults (#65) and learning (E05). |
-| Session host server | `TSAppCompat` 1 (not on Server Core) | Device class `MultiSession`: one service per host. Per-session context comes with the session helper (#56) and events (#63). |
+| Session host server | `TSAppCompat` 1 (not on Server Core) | Device class `MultiSession`: one service per host. Process events report the terminal session ID and kind. Remote sessions include the available client hostname, address and software build. Process and library policy rules can match `session.client_hostname` and `session.client_ip`. Windows obtains these values from the connecting client. They do not authenticate it. |
 | Multi-session client edition | `EditionID` `ServerRdsh` (it reports `ServerNT`) | Device class `MultiSession`. |
 
 A fact that cannot be read is logged and never switches a feature off: an unknown product type is a

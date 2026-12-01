@@ -26,8 +26,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
 
 use palisade_proto::events::{
-    Event, EventType, Labels, ModeChange, ModeChangeCause, Outcome, PolicyRef, Sid, Text,
-    Timestamp, User,
+    Event, EventType, Labels, ModeChange, ModeChangeCause, Outcome, PolicyRef, Text, Timestamp,
 };
 use palisade_proto::mapping::Envelope;
 use palisade_proto::policy_bundle::select::{Finding, Load};
@@ -166,17 +165,7 @@ impl TelemetrySink for Intake {
                     return false;
                 };
                 e.process = Some(start_fields(&process, ancestry.first().copied()));
-                e.user = process
-                    .token
-                    .user_sid
-                    .as_deref()
-                    .and_then(|s| s.parse::<Sid>().ok())
-                    .map(|sid| User {
-                        sid: Some(sid),
-                        session_id: process.session_id,
-                        elevated: process.token.elevated,
-                        ..User::default()
-                    });
+                e.user = crate::telemetry::output::process_user(&process, process.session.clone());
                 Self::offer(self, e)
             }
             TelemetryEvent::ProcessStop { .. }

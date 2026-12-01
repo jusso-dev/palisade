@@ -261,6 +261,7 @@ fn user(token: &TokenInfo, account: Option<&AccountName>) -> Result<User, Simula
             .map(name)
             .transpose()?,
         upn: None,
+        session: None,
         session_id: Some(token.session_id),
         logon_id: None,
         logon_type: Some(match token.session_kind {

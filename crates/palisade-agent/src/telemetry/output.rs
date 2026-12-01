@@ -25,6 +25,22 @@ use palisade_proto::events::{
 
 use super::tree::{ProcInfo, ProcessTree, key_text};
 
+/// Maps the process token and the independently observed terminal connection.
+/// A missing token still leaves the kernel-provided session ID usable.
+pub(crate) fn process_user(
+    p: &ProcInfo,
+    connection: Option<events::TerminalSession>,
+) -> Option<events::User> {
+    let user = events::User {
+        sid: p.token.user_sid.as_deref().and_then(|sid| sid.parse().ok()),
+        session_id: p.session_id,
+        session: connection,
+        elevated: p.token.elevated,
+        ..events::User::default()
+    };
+    (user != events::User::default()).then_some(user)
+}
+
 /// The kind of an image load.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ImageKind {
@@ -42,6 +58,8 @@ pub struct ImageLoad {
     /// The process the image was mapped into; `None` for drivers and for
     /// processes not in the tree.
     pub process: Option<ProcessKey>,
+    /// Acting user and current terminal connection at image load.
+    pub user: Option<Box<events::User>>,
     /// The kind.
     pub kind: ImageKind,
     /// The path as the OS reported it.

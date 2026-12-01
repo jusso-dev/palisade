@@ -26,7 +26,8 @@
 use std::sync::Arc;
 
 use palisade_core::path::{PathKind, VolumeMap, normalize_with};
-use palisade_core::platform::{ProcessKey, ProcessRecord, UtcTime};
+use palisade_core::platform::{ProcessKey, ProcessRecord, SessionKind, UtcTime};
+use palisade_proto::events::TerminalSession;
 
 use super::cmdline::CmdlinePolicy;
 use super::kernel::{self, ImageEvent, KernelEvent, ProcessStart, ProcessStop, RawEvent};
@@ -84,6 +85,12 @@ pub trait Enricher {
     /// The command line and token of the running process `key`. A process
     /// that has already exited, or refuses the query, gives `None`s.
     fn enrich(&self, key: ProcessKey) -> Enrichment;
+
+    /// Terminal connection at observation time. A known kind must come from the
+    /// same session as the requested ID.
+    fn session(&self, _id: u32, _kind: Option<SessionKind>) -> Option<TerminalSession> {
+        None
+    }
 }
 
 /// An enricher that knows nothing.
@@ -181,6 +188,7 @@ impl<S: TelemetrySink> ProcessMonitor<S> {
             info.image_path_normalised = self.normalise(&r.image_path);
             info.command_line = self.settings.cmdline.apply(r.command_line.as_deref());
             if let Some(token) = p.token {
+                info.session_id = token.session_id;
                 info.token = token;
             }
             self.tree.insert(info);
@@ -204,7 +212,7 @@ impl<S: TelemetrySink> ProcessMonitor<S> {
         match event {
             KernelEvent::ProcessStart(start) => self.on_start(start, enricher),
             KernelEvent::ProcessStop(stop) => self.on_stop(&stop),
-            KernelEvent::ImageLoad(image) => self.on_image(image),
+            KernelEvent::ImageLoad(image) => self.on_image(image, enricher),
             KernelEvent::ImageUnload(_) => {}
         }
     }
@@ -243,19 +251,25 @@ impl<S: TelemetrySink> ProcessMonitor<S> {
         token.integrity = token.integrity.or(s.integrity);
         token.elevation = token.elevation.or(s.elevation);
         token.elevated = token.elevated.or(s.elevated);
+        let kind = token
+            .session_kind
+            .filter(|_| token.session_id == Some(s.session_id));
+        info.session = enricher.session(s.session_id, kind);
         info.token = token;
         info.package_full_name = s.package_full_name;
         info.image_checksum = s.image_checksum;
         info.time_date_stamp = s.time_date_stamp;
         info.observed_start = true;
-        self.tree.insert(info);
-        let Some(recorded) = self.tree.get(key) else {
+        if let Err(process) = self.tree.try_insert(info) {
             // The tree is full of running processes; the start is still
             // reported, without ancestry.
             self.emit(TelemetryEvent::ProcessStart {
-                process: Box::new(ProcInfo::new(key, s.parent_pid, s.image_name)),
+                process,
                 ancestry: Vec::new(),
             });
+            return;
+        }
+        let Some(recorded) = self.tree.get(key) else {
             return;
         };
         if let Some(action) = &self.post_start {
@@ -287,7 +301,7 @@ impl<S: TelemetrySink> ProcessMonitor<S> {
         }
     }
 
-    fn on_image(&mut self, image: ImageEvent) {
+    fn on_image(&mut self, image: ImageEvent, enricher: &dyn Enricher) {
         let process = (!image.is_kernel())
             .then(|| self.tree.alive_at(image.pid, image.timestamp))
             .flatten();
@@ -308,6 +322,16 @@ impl<S: TelemetrySink> ProcessMonitor<S> {
         }
         let event = ImageLoad {
             process: process.map(|p| p.key),
+            // A session may reconnect from a different client during the life
+            // of this process. Query the current connection for each emitted load.
+            user: process
+                .and_then(|p| {
+                    super::output::process_user(
+                        p,
+                        p.session_id.and_then(|id| enricher.session(id, None)),
+                    )
+                })
+                .map(Box::new),
             kind,
             image_path_normalised: self.normalise(&image.image_name),
             image_path: image.image_name,
@@ -536,6 +560,73 @@ mod tests {
         m.handle_decoded(KernelEvent::ProcessStart(start(14, 3, 10, 999)), &e);
         assert_eq!(m.tree().get(key(13, 3)).unwrap().creator, None);
         assert_eq!(m.tree().get(key(14, 3)).unwrap().creator, None);
+    }
+
+    #[test]
+    fn fifty_sessions_keep_their_clients_and_observe_a_reconnect() {
+        use palisade_proto::events::{Name, TerminalSessionKind};
+        struct Connections(u32);
+        impl Enricher for Connections {
+            fn enrich(&self, _key: ProcessKey) -> Enrichment {
+                Enrichment::default()
+            }
+            fn session(&self, id: u32, _: Option<SessionKind>) -> Option<TerminalSession> {
+                Some(TerminalSession {
+                    kind: TerminalSessionKind::RemoteDesktop,
+                    client_hostname: Some(Name::new(format!("client-{id}-{}", self.0)).unwrap()),
+                    client_ip: Some(format!("192.0.2.{id}").parse().unwrap()),
+                    client_build: Some(self.0),
+                })
+            }
+        }
+        let sink = Collect::default();
+        let mut monitor = monitor(&sink, MonitorSettings::default());
+        for id in 1..=50 {
+            let mut start = start(100 + id, 1, 0, 0);
+            start.session_id = id;
+            monitor.handle_decoded(KernelEvent::ProcessStart(start), &Connections(1000));
+        }
+        for id in (1..=50).rev() {
+            monitor.handle_decoded(
+                KernelEvent::ImageLoad(ImageEvent {
+                    pid: 100 + id,
+                    base: 1,
+                    size: 2,
+                    checksum: 3,
+                    time_date_stamp: 4,
+                    default_base: 5,
+                    image_name: "client.dll".into(),
+                    timestamp: UtcTime(2),
+                }),
+                &Connections(2000),
+            );
+        }
+        let events = sink.0.lock().unwrap();
+        assert_eq!(events.len(), 100);
+        for (i, event) in events.iter().enumerate() {
+            let (user, id, build) = match event {
+                TelemetryEvent::ProcessStart { process, .. } => (
+                    super::super::output::process_user(process, process.session.clone()).unwrap(),
+                    i + 1,
+                    1000,
+                ),
+                TelemetryEvent::ImageLoad(load) => {
+                    (load.user.as_deref().unwrap().clone(), 100 - i, 2000)
+                }
+                other => panic!("{other:?}"),
+            };
+            assert_eq!(user.session_id.map(u64::from), Some(id as u64));
+            let session = user.session.unwrap();
+            assert_eq!(
+                session.client_hostname.unwrap().as_str(),
+                format!("client-{id}-{build}")
+            );
+            assert_eq!(
+                session.client_ip.unwrap().to_string(),
+                format!("192.0.2.{id}")
+            );
+            assert_eq!(session.client_build, Some(build));
+        }
     }
 
     #[test]

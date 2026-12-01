@@ -205,6 +205,8 @@ fn key_of(event: &Event, summary: bool) -> Key {
     if let Some(u) = &event.user {
         u.sid.as_ref().map(|s| s.as_str()).hash(&mut h);
         text(u.name.as_ref()).hash(&mut h);
+        u.session_id.hash(&mut h);
+        u.session.hash(&mut h);
     }
     if let Some(p) = &event.process {
         text(p.image_path.as_ref()).hash(&mut h);
