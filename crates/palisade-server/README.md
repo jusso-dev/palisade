@@ -602,9 +602,10 @@ application no rule handles yet, and measures how much of the estate explicit ru
   priority, end of life and known-malicious flag (#78). A catalogue-matched, low-risk item with
   publisher and product identity gets a credit. Every weight and the `high`/`medium` bands can be
   changed.
-- **Triage.** Approve, deny, ignore (with a reason, until a date at most 365 days ahead, and by
-  default reopened when new files or devices appear), snooze (at most 90 days), assign and
-  reopen. Every action is attributed and kept in an append-only history. **No action adds a
+- **Triage.** Approve by recommendation, hash or publisher/product, deny, ignore, snooze (up to
+  90 days), assign, reopen or request a file from a device that reported it. An ignore needs
+  a reason. It can expire within 365 days, last until new files or devices appear, or last
+  indefinitely. Every action is attributed and kept in an append-only history. **No action adds a
   rule.** Approve links the item to recommendation review items (#74, #75) that cover every file
   it lacks a rule for. The rules reach a policy only through review and the draft and publish
   path. Deny stores validated deny-rule drafts for the policy editor. Both leave the item

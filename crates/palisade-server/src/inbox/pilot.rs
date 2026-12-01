@@ -203,8 +203,8 @@ fn held_out_native_inventory_bulk_triage() {
         .chain(changes.items)
         .map(|item| (item.id, item))
         .collect();
-    let unresolved =
-        lookback::unresolved_triage_by_device(&current.into_values().collect::<Vec<_>>(), &ev);
+    let mut current: Vec<_> = current.into_values().collect();
+    let unresolved = lookback::unresolved_triage_by_device(&current, &ev);
     assert_eq!(
         unresolved[&device(1)],
         u64::try_from(after.coverage.apps_unmanaged).unwrap()
@@ -229,6 +229,82 @@ fn held_out_native_inventory_bulk_triage() {
             report.totals.events
         ),
         (0, 1, 0)
+    );
+    // In a separate local policy draft, explicitly deny everything left by hash.
+    // The capture supplies no actual admin decisions or execution telemetry.
+    let mut denies = Vec::new();
+    for item in current.iter_mut().filter(|i| i.status == Status::Open) {
+        deny(
+            item,
+            &ev.files,
+            "test-reviewer",
+            Some("test remaining coverage"),
+            now,
+            &mut fresh,
+        )
+        .unwrap();
+        let Some(Decision::Deny { rules }) = &item.decision else {
+            panic!("missing deny drafts");
+        };
+        denies.extend(rules.iter().cloned());
+    }
+    let mut decided =
+        crate::recommend::change::with_rules(updated.document(), &[], &[], &mut fresh)
+            .unwrap()
+            .document;
+    append_denies(&mut decided, fresh(), denies).unwrap();
+    let final_scan = run_scan(&ev, Some(&decided), now);
+    assert_eq!(final_scan.coverage.apps_detected, c.apps_detected);
+    assert_eq!(final_scan.coverage.apps_decided, c.apps_detected);
+    assert_eq!(
+        final_scan.coverage.apps_denied,
+        after.coverage.apps_unmanaged
+    );
+    assert_eq!(
+        (
+            final_scan.coverage.files_decided,
+            final_scan.coverage.apps_unmanaged
+        ),
+        (653, 0)
+    );
+    assert_eq!(final_scan.coverage.coverage_pct, 100.0);
+    let resolved = refresh(
+        &current,
+        &final_scan,
+        &reviews,
+        Some(group_id()),
+        &Escalation::default(),
+        now,
+        &mut fresh,
+    );
+    assert_eq!(resolved.items.len(), after.coverage.apps_unmanaged);
+    assert!(
+        resolved.items.iter().all(|i| i.status == Status::Resolved
+            && matches!(i.resolution, Some(Resolution::Denied { .. })))
+    );
+    let final_items: BTreeMap<_, _> = current
+        .into_iter()
+        .chain(resolved.items)
+        .map(|i| (i.id, i))
+        .collect();
+    let unresolved =
+        lookback::unresolved_triage_by_device(&final_items.into_values().collect::<Vec<_>>(), &ev);
+    assert!(unresolved.is_empty());
+    let decided = decided.validate().unwrap();
+    let request = lookback::Request {
+        policy: &decided,
+        unresolved_triage_by_device: unresolved,
+        inbox_coverage: Some(final_scan.coverage.clone()),
+        ..request
+    };
+    let final_report = lookback::analyse(&request, &[]).unwrap();
+    assert_eq!(final_report.inbox_coverage, Some(final_scan.coverage));
+    assert_eq!(
+        (
+            final_report.devices_ready,
+            final_report.devices_insufficient_data
+        ),
+        (0, 1)
     );
     println!(
         "{} grouped applications; {} inbox subjects; {} multi-file subjects; {} reviewed recommendations; {} selected files; {} remaining subjects",

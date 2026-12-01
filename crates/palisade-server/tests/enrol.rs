@@ -1803,3 +1803,103 @@ async fn capture_recommend_approve_analytics_and_readiness_end_to_end() {
 
     env.running.shutdown().await;
 }
+
+#[tokio::test]
+async fn inbox_requests_an_inventory_only_file_on_its_observed_device() {
+    use palisade_proto::comms::{inventory, repo};
+    use serde_json::json;
+    let env = start().await;
+    let (mtls, device) = enrolled(&env, 61).await;
+    let (_, other_device) = enrolled(&env, 62).await;
+    let hash = repo::content_sha256(b"inventory-only test file");
+    let path = r"C:\\Apps\\observed.exe";
+    let post_json =
+        |path: &str, value: serde_json::Value| post(path, &serde_json::to_vec(&value).unwrap());
+    let identities = json!({"identities":[{"sha256":hash,"trigger":"inventory","content":{
+        "schema":"fileid.v1","library_version":"0.1.0","content_sha256":hash,
+        "kind":{"status":"computed","value":{"content_kind":"pe","pe_sub_kind":"exe"}}
+    }}]});
+    let r = send(
+        mtls.clone(),
+        env.agent,
+        &post_json(repo::PATH_REPO_IDENTITIES, identities),
+    )
+    .await
+    .unwrap();
+    assert_eq!(r.json()["stored"], 1, "{}", r.body);
+    let snapshot = json!({"generation":1,"seq":1,"kind":{"type":"snapshot","final_batch":true},
+        "entries":[{"op":"present","path":path,"sha256":hash,"observed_at":now()}]});
+    let r = send(
+        mtls.clone(),
+        env.agent,
+        &post_json(inventory::PATH_INVENTORY, snapshot),
+    )
+    .await
+    .unwrap();
+    assert_eq!(r.status, 200, "{}", r.body);
+    let admin = || client(&env, None);
+    let refresh = send(admin(), env.admin, &post("/dev/v1/inbox/refresh", b"{}"))
+        .await
+        .unwrap()
+        .json();
+    assert_eq!(refresh["coverage"]["apps_unmanaged"], 1);
+    assert_eq!(refresh["coverage"]["executions"], 0);
+    let list = send(admin(), env.admin, &get_request("/dev/v1/inbox"))
+        .await
+        .unwrap()
+        .json();
+    let id = list["items"][0]["id"].clone();
+    let action = |preview, host| {
+        post_json(
+            "/dev/v1/inbox/actions",
+            json!({"items":[id],"preview":preview,"actor":"operator",
+        "reason":"investigate the installation","action":{"type":"request_file","device":host,"sha256":hash,"max_bytes":16000}}),
+        )
+    };
+    let checkin = || post(palisade_proto::comms::PATH_CHECKIN, &check_in_body());
+    let r = send(admin(), env.admin, &action(true, device))
+        .await
+        .unwrap()
+        .json();
+    assert_eq!(r["results"][0]["status"], 200, "{r}");
+    let r = send(admin(), env.admin, &action(false, other_device))
+        .await
+        .unwrap()
+        .json();
+    assert_eq!(r["results"][0]["status"], 422, "{r}");
+    let commands = send(mtls.clone(), env.agent, &checkin())
+        .await
+        .unwrap()
+        .json();
+    assert!(commands["commands"].as_array().is_none_or(Vec::is_empty));
+    let r = send(admin(), env.admin, &action(false, device))
+        .await
+        .unwrap()
+        .json();
+    assert_eq!(r["results"][0]["retrieval_status"], "queued", "{r}");
+    let request = r["results"][0]["item"]["retrieval"]["request"].clone();
+    let reply = send(mtls.clone(), env.agent, &checkin()).await.unwrap();
+    assert_eq!(reply.status, 200, "{}", reply.body);
+    let cmd = &reply.json()["commands"][0];
+    assert_eq!(cmd["type"], "upload_file", "{cmd}");
+    assert_eq!(cmd["id"], request["id"]);
+    assert_eq!(cmd["sha256"], hash.to_string());
+    assert_eq!(cmd["path_hint"], path);
+    assert_eq!(cmd["requested_by"], "operator");
+    assert_eq!(cmd["max_size"], 16000);
+    let retry = send(admin(), env.admin, &action(false, device))
+        .await
+        .unwrap()
+        .json();
+    assert_eq!(
+        retry["results"][0]["retrieval_status"], "pending",
+        "{retry}"
+    );
+    assert_eq!(
+        retry["results"][0]["item"]["retrieval"]["request"]["id"],
+        request["id"]
+    );
+    let after = send(mtls, env.agent, &checkin()).await.unwrap().json();
+    assert!(after["commands"].as_array().is_none_or(Vec::is_empty));
+    env.running.shutdown().await;
+}

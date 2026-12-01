@@ -39,6 +39,8 @@ Supported filters are `group`, `kind`, `status`, `signed` (all files have a trus
 
 Set `"preview": true` in an action file to preview per-item results without saving decisions. Approve and deny previews include a combined policy replay over group events.
 
+Use `{"type":"request_file","max_bytes":1048576}` with a reason to request the single undecided file on each selected item. For multi-file items, select the `sha256`. Optionally supply an observed `device` ID. The repository command goes to an enrolled device in the group and the agent enforces its own file-collection policy. The preview shows the proposed request. Repeating an in-flight request preserves its ID and any uploaded bytes.
+
 An approve action accepts an optional `identity` of `hash` or `publisher_product`. Both go through guardrail review. For ignore actions, supply a reason. Omit `until` to ignore until an observed change, or also set `reopen_on_change: false` to ignore indefinitely. Ignored applications still count as unmanaged.
 
 `pal update` writes, signs and checks the signed update manifests of a release, one per

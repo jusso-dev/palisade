@@ -202,6 +202,44 @@ const MAX_RECEIPTS: usize = 4096;
 const MAX_REFRESHES: usize = 4096;
 
 impl RepoState {
+    fn push_command(&mut self, tenant: TenantId, device: HostId, command: Command) {
+        if let Command::UploadFile(request) = &command {
+            let queued = self
+                .commands
+                .get(&(tenant, device))
+                .is_some_and(|q| q.iter().any(|c| c.id() == request.id));
+            if queued
+                && self
+                    .uploads
+                    .get(&(tenant, request.id))
+                    .is_some_and(|u| u.device == device)
+            {
+                // Already queued, maybe partly received: kept as it is.
+                return;
+            }
+            self.uploads.insert(
+                (tenant, request.id),
+                Upload {
+                    device,
+                    request: request.clone(),
+                    total: None,
+                    bytes: Vec::new(),
+                },
+            );
+        }
+        let queue = self.commands.entry((tenant, device)).or_default();
+        let dropped = if queue.len() >= MAX_QUEUED {
+            queue.pop_front()
+        } else {
+            None
+        };
+        queue.push_back(command);
+        if let Some(d) = dropped {
+            tracing::warn!(command = %d.id(), "the command queue is full; the oldest command was dropped");
+            self.drop_command(tenant, &d);
+        }
+    }
+
     /// Forgets the upload state of a file command that will never be
     /// delivered.
     fn drop_command(&mut self, tenant: TenantId, command: &Command) {
@@ -223,6 +261,36 @@ impl MemoryRepository {
         self.0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Queue an audited inbox request without dropping another command or restarting an open upload.
+    pub(crate) fn request_evidence(
+        &self,
+        tenant: TenantId,
+        device: HostId,
+        request: FileRequest,
+    ) -> Result<&'static str, &'static str> {
+        let mut state = self.lock();
+        if state.files.contains_key(&(tenant, request.sha256)) {
+            return Ok("available");
+        }
+        if let Some(upload) = state.uploads.get(&(tenant, request.id)) {
+            return if upload.device == device && upload.request == request {
+                Ok("pending")
+            } else {
+                Err("the request ID is already in use")
+            };
+        }
+        if state
+            .commands
+            .get(&(tenant, device))
+            .is_some_and(|q| q.len() >= MAX_QUEUED)
+        {
+            return Err("the device command queue is full; retry the request");
+        }
+        log_request(device, &request);
+        state.push_command(tenant, device, Command::UploadFile(request));
+        Ok("queued")
     }
 
     /// The number of identities stored, across tenants.
@@ -333,41 +401,7 @@ impl FileRepository for MemoryRepository {
     }
 
     fn queue_command(&self, tenant: TenantId, device: HostId, command: Command) {
-        let mut s = self.lock();
-        if let Command::UploadFile(request) = &command {
-            let queued = s
-                .commands
-                .get(&(tenant, device))
-                .is_some_and(|q| q.iter().any(|c| c.id() == request.id));
-            if queued
-                && s.uploads
-                    .get(&(tenant, request.id))
-                    .is_some_and(|u| u.device == device)
-            {
-                // Already queued, maybe partly received: kept as it is.
-                return;
-            }
-            s.uploads.insert(
-                (tenant, request.id),
-                Upload {
-                    device,
-                    request: request.clone(),
-                    total: None,
-                    bytes: Vec::new(),
-                },
-            );
-        }
-        let queue = s.commands.entry((tenant, device)).or_default();
-        let dropped = if queue.len() >= MAX_QUEUED {
-            queue.pop_front()
-        } else {
-            None
-        };
-        queue.push_back(command);
-        if let Some(d) = dropped {
-            tracing::warn!(command = %d.id(), "the command queue is full; the oldest command was dropped");
-            s.drop_command(tenant, &d);
-        }
+        self.lock().push_command(tenant, device, command);
     }
 
     fn take_commands(

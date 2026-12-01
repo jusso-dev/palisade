@@ -263,6 +263,15 @@ pub struct LinkedEvidence {
     pub held_reviews: BTreeSet<Uuid7>,
 }
 
+/// The last file collection requested from an observed device. All requests also appear in history.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Retrieval {
+    /// The enrolled device expected to hold this hash.
+    pub device: HostId,
+    /// The bounded and attributed repository command.
+    pub request: palisade_proto::comms::repo::FileRequest,
+}
+
 /// One inbox item.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Item {
@@ -321,6 +330,9 @@ pub struct Item {
     pub ignore: Option<Ignore>,
     /// The decision, while awaiting the policy.
     pub decision: Option<Decision>,
+    /// Last file retrieval requested, if any.
+    #[serde(default)]
+    pub retrieval: Option<Retrieval>,
     /// How it was resolved.
     pub resolution: Option<Resolution>,
     /// The stored revision: 0 until first saved.
@@ -357,6 +369,7 @@ impl Item {
             snoozed_until: None,
             ignore: None,
             decision: None,
+            retrieval: None,
             resolution: None,
             revision: 0,
         };
@@ -443,6 +456,8 @@ pub enum Action {
         /// To whom.
         to: Option<String>,
     },
+    /// Asked an enrolled device to upload an observed file through the repository.
+    RequestFile(Retrieval),
     /// Reopened by a person.
     Reopen,
 }
@@ -1102,6 +1117,21 @@ fn deny_rules(
     }
     validate_blocklist(&rules).map_err(|e| TriageError::Draft(e.join("; ")))?;
     Ok(rules)
+}
+
+/// Append triaged deny drafts to a candidate policy for this inbox group.
+fn append_denies(doc: &mut PolicyDocument, id: Uuid7, rules: Vec<Rule>) -> Result<(), String> {
+    if !rules.is_empty() {
+        let set = serde_json::from_value(serde_json::json!({
+            "id": id, "name": "Inbox denies", "kind": "blocklist", "rules": rules,
+        }))
+        .map_err(|e| e.to_string())?;
+        doc.rule_sets.push(set);
+        doc.policy
+            .rule_sets
+            .push(palisade_policy::model::RuleSetId(id));
+    }
+    Ok(())
 }
 
 fn validate_blocklist(rules: &[Rule]) -> Result<(), Vec<String>> {
