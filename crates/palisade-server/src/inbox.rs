@@ -422,7 +422,7 @@ impl Item {
     }
 
     fn known_malicious(&self) -> bool {
-        self.catalogue.as_ref().is_some_and(|c| c.known_malicious)
+        self.signals.malicious_file || self.catalogue.as_ref().is_some_and(|c| c.known_malicious)
     }
 
     /// Days it has been open at `now`, or `None` when it is not open.

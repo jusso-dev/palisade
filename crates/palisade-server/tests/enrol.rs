@@ -2250,6 +2250,147 @@ async fn catalogue_inbox_action_checks_revision_and_creates_pinned_review_rules(
 }
 
 #[tokio::test]
+async fn file_indicators_obey_tenant_acceptance_and_block_stale_inbox_and_review_approvals() {
+    use palisade_server::catalogue::Catalogue;
+    use serde_json::json;
+    let env = start().await;
+    let (mtls, device) = enrolled(&env, 43).await;
+    let admin = || client(&env, None);
+    let hash = "cc".repeat(32);
+    let mut event: serde_json::Value = serde_json::from_str(&audited(device, 0, 0, &hash)).unwrap();
+    event["file"]
+        .as_object_mut()
+        .unwrap()
+        .remove("path_normalised");
+    let bytes = serde_json::to_vec(&event).unwrap();
+    let batch = palisade_proto::comms::ingest::write_batch([bytes.as_slice()]);
+    assert_eq!(
+        send(mtls, env.agent, &post("/v1/events", &batch))
+            .await
+            .unwrap()
+            .status,
+        200
+    );
+    let tenant = TenantId(palisade_server::enrol::dev::DEV_TENANT.parse().unwrap());
+    let other = TenantId("019a0000-0000-7000-8000-000000000099".parse().unwrap());
+    let indicator = Catalogue::from_json(&json!({
+        "format":"palisade.catalogue.v1","version":"1.0.0","date":"2026-11-29",
+        "entries":[{"id":"org.example.indicator","name":"Indicator","vendor":"Example","category":"known_malicious",
+        "identification":{"deny_hashes":[hash]},"recommended_rules":["deny_hash"],"unassessed":true,
+        "references":["https://example.org/advisory"]}]
+    }).to_string()).unwrap();
+    for t in [other, tenant] {
+        let mut snap = env.dev.catalogues.read(t).await.unwrap();
+        snap.state.stage(indicator.clone()).unwrap();
+        if t == other {
+            snap.state.accept("reviewer").unwrap();
+        }
+        assert!(env.dev.catalogues.save(t, snap).await.unwrap().is_some());
+    }
+    assert_eq!(
+        send(admin(), env.admin, &post("/dev/v1/inbox/refresh", b""))
+            .await
+            .unwrap()
+            .status,
+        200
+    );
+    let list = send(admin(), env.admin, &get_request("/dev/v1/inbox"))
+        .await
+        .unwrap()
+        .json();
+    let row = &list["items"][0];
+    assert_eq!(row["subject"]["type"], "file");
+    assert!(row["catalogue"].is_null());
+    let id = row["id"].clone();
+    let act = |action: serde_json::Value, preview| {
+        post(
+            "/dev/v1/inbox/actions",
+            &serde_json::to_vec(
+                &json!({"items":[id],"actor":"operator","preview":preview,"action":action}),
+            )
+            .unwrap(),
+        )
+    };
+    let preview = send(
+        admin(),
+        env.admin,
+        &act(json!({"type":"approve","identity":"hash"}), true),
+    )
+    .await
+    .unwrap()
+    .json();
+    assert_eq!(preview["results"][0]["status"], 200, "{preview}");
+    let run = post("/dev/v1/recommendations/run", &serde_json::to_vec(&json!({
+        "target_group":palisade_server::enrol::dev::DEV_GROUP, "min_executions":1, "min_devices":1
+    })).unwrap());
+    let proposed = send(admin(), env.admin, &run).await.unwrap().json();
+    let review_id = proposed["stored_items"][0]["id"].as_str().unwrap();
+    assert_eq!(proposed["stored_items"][0]["files"], json!([hash]));
+
+    let conflict = post("/dev/v1/recommendations/run", &serde_json::to_vec(&json!({
+        "target_group":"019a0000-0000-7000-8000-000000000123", "min_executions":1, "min_devices":1
+    })).unwrap());
+    assert_eq!(
+        send(admin(), env.admin, &conflict).await.unwrap().status,
+        409
+    );
+
+    let mut current = env.dev.catalogues.read(tenant).await.unwrap();
+    current.state.accept("reviewer").unwrap();
+    assert!(
+        env.dev
+            .catalogues
+            .save(tenant, current)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    // This row and its linked review both predate acceptance.
+    for preview in [true, false] {
+        let reply = send(
+            admin(),
+            env.admin,
+            &act(json!({"type":"approve","identity":"hash"}), preview),
+        )
+        .await
+        .unwrap()
+        .json();
+        assert_eq!(reply["results"][0]["status"], 422, "{reply}");
+    }
+    let reply = send(
+        admin(),
+        env.admin,
+        &post(
+            &format!("/dev/v1/recommendations/{review_id}/act"),
+            br#"{"action":"approve"}"#,
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(reply.status, 409, "{}", reply.body);
+    assert!(reply.body.contains("G018"));
+    assert_eq!(
+        send(admin(), env.admin, &post("/dev/v1/inbox/refresh", b""))
+            .await
+            .unwrap()
+            .status,
+        200
+    );
+    let list = send(
+        admin(),
+        env.admin,
+        &get_request("/dev/v1/inbox?reputation=malicious"),
+    )
+    .await
+    .unwrap()
+    .json();
+    assert_eq!(list["items"][0]["id"], id);
+    assert_eq!(list["items"][0]["status"], "open");
+    assert!(list["bulk_selectable"].as_array().unwrap().is_empty());
+    env.running.shutdown().await;
+}
+
+#[tokio::test]
 async fn inbox_requests_an_inventory_only_file_on_its_observed_device() {
     use palisade_proto::comms::{inventory, repo};
     use serde_json::json;

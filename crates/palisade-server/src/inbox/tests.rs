@@ -411,6 +411,29 @@ fn a_scope_counts_only_its_devices() {
 }
 
 #[test]
+fn a_groups_catalogue_assessment_uses_only_its_observed_application_members() {
+    let mut fleet = Ev::default();
+    for (n, device) in [(1, 1), (2, 2)] {
+        let file = Rec::pe(sha(n), "exe")
+            .signed("Vendor", "Suite")
+            .product("Vendor", "Suite", "1.0.0.0");
+        fleet = fleet.file(&file, &format!(r"{PF}\Suite\{n}.exe"), &[device]);
+    }
+    let mut evidence = fleet.build();
+    let mut applications = apps(&evidence);
+    assert_eq!(applications.len(), 1);
+    assert_eq!(applications[0].members.len(), 2);
+    super::routes::scope_evidence(&mut evidence, &mut applications, &[device(1)].into());
+    let members: Vec<_> = applications[0].members.iter().map(|m| m.sha256).collect();
+    assert_eq!(members, [sha(1)]);
+    assert!(
+        evidence.files.contains_key(&sha(2)),
+        "wider rule coverage remains checkable"
+    );
+    assert!(evidence.devices_of(&sha(2)).is_empty());
+}
+
+#[test]
 fn files_outside_applications_fall_back_to_publisher_and_product_then_file() {
     let ev = evidence();
     let w = Weights::default();
@@ -1344,6 +1367,7 @@ async fn bulk_approval_through_review_drives_coverage_to_100_percent() {
                 destination: &destination,
                 simulation: Some(&simulation),
                 catalogue: None,
+                malicious_files: None,
                 provenance: None,
             };
             let guardrails = crate::recommend::guard::check(rec, &context, &settings);

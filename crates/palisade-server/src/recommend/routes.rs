@@ -212,6 +212,7 @@ async fn run_recommendations(
             destination: &destination,
             simulation: None,
             catalogue: None,
+            malicious_files: Some(&matching.malicious_files),
             provenance: None,
         };
         let guard_results: Vec<_> = report
@@ -258,6 +259,12 @@ async fn run_recommendations(
         );
     };
 
+    if !intake.destination_conflicts.is_empty() {
+        return problem(
+            StatusCode::CONFLICT,
+            "a recommendation for these files belongs to another destination",
+        );
+    }
     let stored_items = if step.items.is_empty() {
         Vec::new()
     } else {
@@ -353,6 +360,35 @@ async fn act_on_recommendation(
         Err(e) => return store_err(e),
     };
     let now = s.clock.now();
+    if matches!(action, Action::Approve) {
+        let Ok(snapshot) = s.catalogues.read(s.tenant).await else {
+            return problem(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "The catalogue store failed.",
+            );
+        };
+        let entries = snapshot.state.effective();
+        let malicious: Vec<_> = entries
+            .iter()
+            .filter(|e| e.category == crate::catalogue::Category::KnownMalicious)
+            .collect();
+        if !malicious.is_empty()
+            && item.files.iter().any(|hash| {
+                let mut facts = s
+                    .repo
+                    .identity(s.tenant, hash)
+                    .map(|i| crate::apps::FileFacts::from_content(&i.content))
+                    .unwrap_or_default();
+                facts.sha256 = Some(*hash);
+                malicious.iter().any(|entry| entry.matches(&facts))
+            })
+        {
+            return problem(
+                StatusCode::CONFLICT,
+                "G018: a reviewed file currently matches a known-malicious catalogue entry",
+            );
+        }
+    }
     let entry = match review::act(&mut item, action, actor, req.reason.as_deref(), now) {
         Ok(e) => e,
         Err(e) => return problem(StatusCode::CONFLICT, e.to_string()),

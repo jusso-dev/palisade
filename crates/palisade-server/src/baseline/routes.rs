@@ -538,6 +538,7 @@ async fn recommendations(State(s): State<DevBaselines>, Path(id): Path<String>) 
                     destination: &destination,
                     simulation: None,
                     catalogue: None,
+                    malicious_files: None,
                     provenance: None,
                 };
                 json!({

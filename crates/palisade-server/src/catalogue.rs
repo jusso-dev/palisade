@@ -994,6 +994,10 @@ pub struct Ambiguous {
 /// The result of matching.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Matching {
+    /// Observed member and fallback files identified by accepted known-malicious entries.
+    /// These remain actionable when an application cannot be uniquely assessed.
+    #[serde(skip)]
+    pub(crate) malicious_files: BTreeSet<Sha256Hex>,
     /// Applications with one matching entry.
     pub assessed: Vec<Assessment>,
     /// Applications whose files match several entries, left unassessed.
@@ -1030,6 +1034,18 @@ pub(crate) fn match_with_weight(
     business_weight: BusinessWeight,
 ) -> Matching {
     let mut out = Matching::default();
+    for entry in entries
+        .iter()
+        .filter(|e| e.category == Category::KnownMalicious)
+    {
+        out.malicious_files.extend(
+            evidence
+                .files
+                .iter()
+                .filter(|(_, facts)| entry.matches(facts))
+                .map(|(hash, _)| *hash),
+        );
+    }
     for a in applications {
         let mut hits: BTreeMap<&str, Vec<Sha256Hex>> = BTreeMap::new();
         for m in &a.members {
