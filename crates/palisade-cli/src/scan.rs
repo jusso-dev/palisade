@@ -1,5 +1,5 @@
 //! `pal scan`: offline directory inventory scanner emitting
-//! `palisade.offline-scan.v1` JSON (#73).
+//! inventory JSON or a signed, compressed .palscan archive (#73).
 //!
 //! Scans one or more local files or directories without following symbolic
 //! links, computes file identities with `palisade-fileid`, and writes a
@@ -40,7 +40,7 @@ pub struct ScanArgs {
     /// Operating system build recorded in `device.os_build`.
     #[arg(long)]
     pub os_build: Option<String>,
-    /// Write the scan JSON to this file instead of standard output.
+    /// Write a signed, compressed archive for .palscan paths, or JSON for other paths.
     #[arg(long)]
     pub out: Option<PathBuf>,
     /// Stop after scanning this many files (clamped to server import limits).
@@ -51,34 +51,51 @@ pub struct ScanArgs {
     pub no_identity: bool,
 }
 
+impl ScanArgs {
+    fn signed_output(&self) -> bool {
+        self.out
+            .as_deref()
+            .and_then(Path::extension)
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("palscan"))
+    }
+}
+
 /// Executes `pal scan`.
 pub fn run(args: ScanArgs) -> ExitCode {
-    match run_inner(&args) {
-        Ok(json_bytes) => {
-            if let Some(out_path) = &args.out {
-                if let Err(err) = fs::write(out_path, &json_bytes) {
-                    eprintln!("pal scan: cannot write {}: {err}", out_path.display());
-                    return ExitCode::FAILURE;
-                }
-            } else {
-                let mut stdout = io::stdout().lock();
-                if let Err(err) = stdout
-                    .write_all(&json_bytes)
-                    .and_then(|()| stdout.write_all(b"\n"))
-                    .and_then(|()| stdout.flush())
-                    && err.kind() != io::ErrorKind::BrokenPipe
-                {
-                    eprintln!("pal scan: write failed: {err}");
-                    return ExitCode::FAILURE;
-                }
-            }
-            ExitCode::SUCCESS
-        }
+    match run_inner(&args).and_then(|json| write_scan(&args, &json)) {
+        Ok(()) => ExitCode::SUCCESS,
         Err(msg) => {
             eprintln!("pal scan: {msg}");
             ExitCode::FAILURE
         }
     }
+}
+
+fn write_scan(args: &ScanArgs, json: &[u8]) -> Result<(), String> {
+    let Some(path) = args.out.as_ref() else {
+        let mut stdout = io::stdout().lock();
+        if let Err(err) = stdout
+            .write_all(json)
+            .and_then(|()| stdout.write_all(b"\n"))
+            .and_then(|()| stdout.flush())
+            && err.kind() != io::ErrorKind::BrokenPipe
+        {
+            return Err(format!("write failed: {err}"));
+        }
+        return Ok(());
+    };
+    let archive = args
+        .signed_output()
+        .then(|| palisade_proto::discovery::scan::archive::pack(json, &Limits::DEFAULT))
+        .transpose()
+        .map_err(|e| e.to_string())?;
+    let bytes = archive.as_ref().map_or(json, |a| a.bytes.as_slice());
+    fs::write(path, bytes).map_err(|err| format!("cannot write {}: {err}", path.display()))?;
+    if let Some(archive) = archive {
+        eprintln!("Archive SHA-256: {}", archive.file_sha256);
+        eprintln!("Scan key SHA-256: {}", archive.key_sha256);
+    }
+    Ok(())
 }
 
 fn default_device_name() -> String {
@@ -121,9 +138,13 @@ fn scan_to_json(args: &ScanArgs, scanned_at: Timestamp) -> Result<Vec<u8>, Strin
     let max_entries = args.max_entries.clamp(1, Limits::DEFAULT.max_items);
 
     let mut files = Vec::new();
+    let mut partial = false;
+    let probe_limit = max_entries + 1;
     for root in &args.paths {
-        collect_files(root, 0, max_entries, &mut files)?;
-        if files.len() >= max_entries {
+        collect_files(root, 0, probe_limit, &mut files, &mut partial)?;
+        if files.len() > max_entries {
+            partial = true;
+            files.truncate(max_entries);
             break;
         }
     }
@@ -199,12 +220,17 @@ fn scan_to_json(args: &ScanArgs, scanned_at: Timestamp) -> Result<Vec<u8>, Strin
         device.insert("os_build".to_owned(), Value::String(os_build.to_owned()));
     }
 
-    let doc = json!({
+    partial |= entries.len() < files.len();
+    let mut doc = json!({
         "schema": SCAN_SCHEMA,
         "scanned_at": scanned_at.to_string(),
         "device": Value::Object(device),
         "entries": entries,
     });
+    // Older JSON-only importers reject unknown members. Carry coverage in the signed format.
+    if partial && args.signed_output() {
+        doc["partial"] = Value::Bool(true);
+    }
     serde_json::to_vec_pretty(&doc).map_err(|e| format!("could not encode scan JSON: {e}"))
 }
 
@@ -213,8 +239,13 @@ fn collect_files(
     depth: usize,
     max_entries: usize,
     out: &mut Vec<PathBuf>,
+    partial: &mut bool,
 ) -> Result<(), String> {
-    if depth > MAX_DEPTH || out.len() >= max_entries {
+    if depth > MAX_DEPTH {
+        *partial = true;
+        return Ok(());
+    }
+    if out.len() >= max_entries {
         return Ok(());
     }
     let meta = fs::symlink_metadata(path)
@@ -229,7 +260,10 @@ fn collect_files(
     if meta.is_dir() {
         let mut children: Vec<PathBuf> = fs::read_dir(path)
             .map_err(|e| format!("cannot read directory {}: {e}", path.display()))?
-            .filter_map(Result::ok)
+            .filter_map(|entry| {
+                *partial |= entry.is_err();
+                entry.ok()
+            })
             .map(|e| e.path())
             .collect();
         children.sort();
@@ -237,7 +271,9 @@ fn collect_files(
             if out.len() >= max_entries {
                 break;
             }
-            let _ = collect_files(&child, depth + 1, max_entries, out);
+            if collect_files(&child, depth + 1, max_entries, out, partial).is_err() {
+                *partial = true;
+            }
         }
     }
     Ok(())

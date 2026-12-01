@@ -1,8 +1,8 @@
 //! Offline baseline import (#73): the inventory an offline scan of an
 //! air-gapped machine produces.
 //!
-//! The standalone `pal scan` tool does not exist yet, so this module
-//! defines the file it is to write, `palisade.offline-scan.v1`, as JSON:
+//! `pal scan` writes the inventory as JSON or as a signed and compressed
+//! [archive] containing that same `palisade.offline-scan.v1` document:
 //!
 //! ```json
 //! {
@@ -22,11 +22,12 @@
 //! SHA-256 as the entry. An entry without `path` or `sha256` is rejected
 //! and the rest are read; unknown members refuse the file.
 //!
-//! Fail closed: #73 asks for the scan file to be signed by an ephemeral
-//! key and compressed; neither is defined yet, so a scan is unsigned and
-//! nothing in it is trusted. Its identities are kept as reported, and the
+//! An archive signature verifies the transferred bytes. File identities are
+//! still reported observations, even when an operator pins the scan key. The
 //! server never takes a signer from them (see `palisade_server::discovery`).
 //! Every entry is [`Action::Observed`]: a scan sees files, not runs.
+
+pub mod archive;
 
 use serde::Deserialize;
 
@@ -73,6 +74,8 @@ struct ScanFile {
     schema: String,
     scanned_at: String,
     device: ScanDevice,
+    #[serde(default)]
+    partial: bool,
     entries: Vec<Entry>,
 }
 
@@ -83,6 +86,8 @@ pub struct Scan {
     pub device: ScanDevice,
     /// When it was scanned.
     pub scanned_at: Timestamp,
+    /// The scanner could not inspect every requested file.
+    pub partial: bool,
     /// The entries read, and the rejected ones.
     pub outcome: Outcome,
 }
@@ -129,7 +134,27 @@ fn entry(e: Entry, device: &str, at: Timestamp) -> Result<DiscoveryItem, String>
 /// [`ImportError`] when the upload is too large, is not this format, or
 /// names no device or time.
 pub fn import(data: &[u8], limits: Limits) -> Result<Scan, ImportError> {
+    import_with_key(data, limits, None)
+}
+
+/// Imports either form, requiring a signed archive when a public-key pin is supplied.
+///
+/// # Errors
+///
+/// Refuses a mismatched pin, invalid signature, malformed input or oversized upload.
+pub fn import_with_key(
+    data: &[u8],
+    limits: Limits,
+    key_pin: Option<Sha256Hex>,
+) -> Result<Scan, ImportError> {
     check_size(data, &limits)?;
+    let clear;
+    let data = if data.starts_with(archive::MAGIC) || key_pin.is_some() {
+        clear = archive::open(data, &limits, key_pin)?;
+        clear.as_slice()
+    } else {
+        data
+    };
     let f: ScanFile = serde_json::from_slice(data)
         .map_err(|e| ImportError::Format(format!("not an offline scan: {e}")))?;
     if f.schema != SCAN_SCHEMA {
@@ -157,6 +182,7 @@ pub fn import(data: &[u8], limits: Limits) -> Result<Scan, ImportError> {
     }
     Ok(Scan {
         device: ScanDevice { name, ..f.device },
+        partial: f.partial,
         scanned_at,
         outcome: out,
     })

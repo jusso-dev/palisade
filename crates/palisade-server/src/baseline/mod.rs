@@ -24,7 +24,7 @@
 //!
 //! # Imported baselines are weaker
 //!
-//! An offline scan is unsigned (#73), so a baseline imported from one
+//! An offline scan (#73) is outside the enrolled agent trust boundary. A baseline imported from one
 //! carries the offline-scan confidence (60, below the agent's 100), never
 //! records a trusted signer, and its proposals are never auto-approvable:
 //! [`source`] holds every one of them for review.
@@ -73,7 +73,7 @@ pub enum BaselineSource {
     /// (#68 `--seal-image`). The server cannot see the seal yet, so this is
     /// a label on a device snapshot, with the same confidence.
     TemplateImage,
-    /// An imported offline scan (#73). Unsigned: never trusted on its own.
+    /// An imported offline scan (#73), always subject to manual review.
     OfflineScan,
 }
 
@@ -254,8 +254,8 @@ pub struct Inventory {
     pub partial: bool,
 }
 
-/// The inventory an offline scan describes. Its identities are unsigned,
-/// so no file gets a trusted signer, and every file is unexecuted. A scan
+/// The inventory an offline scan describes. Its identities are reported evidence.
+/// Every file is unexecuted and any reported signer is untrusted. A scan
 /// that was cut short or had entries rejected is partial: the rejected
 /// files are on the device but not in the list.
 #[must_use]
@@ -289,7 +289,7 @@ pub fn scan_inventory(tenant: palisade_proto::events::TenantId, scan: &Scan) -> 
         name: Some(scan.device.name.clone()),
         group: None,
         files,
-        partial: scan.outcome.truncated || scan.outcome.rejected_total > 0,
+        partial: scan.partial || scan.outcome.truncated || scan.outcome.rejected_total > 0,
     }
 }
 

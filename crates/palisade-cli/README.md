@@ -128,3 +128,16 @@ None yet.
 
 Unstable and not published. Anything may change. The JSON form of
 `inspect` follows the `fileid.v1` evolution rules: fields are only added.
+
+## Offline discovery
+
+`pal scan C:\Apps --out image.palscan` writes a zstd-compressed inventory signed
+with a fresh Ed25519 key generated in memory. It prints the archive SHA-256 and
+the public key's SHA-256 fingerprint on standard error. Carry the fingerprint
+separately when verifying the handoff. An output path ending in `.json` or the
+default standard output writes the existing inventory JSON.
+
+Upload the archive as the body of `POST /dev/v1/baselines/import?name=image&scan_key_sha256=<pin>`
+or `POST /dev/v1/discovery/imports?source=offline_scan&file_name=image.palscan&scan_key_sha256=<pin>`.
+Both routes reject an unsigned scan or a different key when pinned. Imported
+identities keep offline confidence and require manual review.

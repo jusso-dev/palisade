@@ -207,7 +207,7 @@ Usage: pal <COMMAND>
 
 Commands:
   fileid   Inspect file identities: hashes, signatures, version information and the masquerade assessment
-  scan     Scan local files or directories and emit a `palisade.offline-scan.v1` offline inventory document for air-gapped discovery (#73)
+  scan     Scan local files or directories for air-gapped discovery. Use --out scan.palscan to sign and compress the inventory
   explain  Explain the active policy decision for a file and record its redacted trace
   agent    Read diagnostics from the installed endpoint agent
   policy   Manage the installed agent's local policy

@@ -92,6 +92,8 @@ pub enum Domain {
     Update,
     /// A curated application catalogue signed by a dedicated content key.
     Catalogue,
+    /// Offline scan archive. Only the fresh key generated for that scan may sign it.
+    OfflineScan,
 }
 
 impl Domain {
@@ -104,6 +106,7 @@ impl Domain {
         Self::Renew,
         Self::Update,
         Self::Catalogue,
+        Self::OfflineScan,
     ];
 
     /// The domain-separation prefix, including its terminating NUL byte.
@@ -117,6 +120,7 @@ impl Domain {
             Self::Renew => b"palisade-renew-v1\0",
             Self::Update => b"palisade-update-v1\0",
             Self::Catalogue => b"palisade-catalogue-v1\0",
+            Self::OfflineScan => b"palisade-offline-scan-v1\0",
         }
     }
 
@@ -131,6 +135,7 @@ impl Domain {
             Self::Renew => "palisade-renew-v1",
             Self::Update => "palisade-update-v1",
             Self::Catalogue => "palisade-catalogue-v1",
+            Self::OfflineScan => "palisade-offline-scan-v1",
         }
     }
 

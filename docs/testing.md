@@ -68,6 +68,19 @@ Do not prefix names with `test_`.
   `std::env::temp_dir()` or the target directory, and are removed afterwards.
 - Randomness comes only from proptest, which reports a seed for every failure.
 
+### Signed offline discovery round trip
+
+Start `palisade-server dev-server` in an empty temporary directory. With its admin
+listener running, exercise the installed scanner (Windows x64 or ARM64, or a local build):
+
+```sh
+python .github/scripts/offline-scan-roundtrip.py --pal <path-to-pal> --admin-url https://localhost:<admin-port> --root-ca <server-directory>/root.crt
+```
+
+The scanner reads three local files with a fresh signing key. The script pins its public
+key when importing the archive as a baseline, checks the hash-only recommendations and
+manual-review guardrails, and evaluates the proposed rules against the inventoried files.
+
 ### Platforms
 
 - Code and tests that only work on Windows are gated with `#[cfg(windows)]`, so the workspace

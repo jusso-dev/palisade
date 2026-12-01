@@ -52,6 +52,7 @@ fn upload(source: DiscoverySource) -> Upload<'static> {
         at: at(100),
         device_name: None,
         csv_profile: None,
+        scan_key_sha256: None,
     }
 }
 
@@ -689,6 +690,32 @@ async fn dev_routes_upload_list_and_recommend() {
     assert_eq!(r["auto_approvable"], false);
     assert_eq!(r["imported_only"], true);
     assert_eq!(r["sources"][0], "csv");
+}
+
+#[tokio::test]
+async fn discovery_upload_requires_the_pinned_scan_key() {
+    use palisade_proto::discovery::scan::archive;
+
+    let app = dev().routes();
+    let doc = br#"{"schema":"palisade.offline-scan.v1","scanned_at":"2026-11-30T00:00:00Z","device":{"name":"LAB"},"entries":[]}"#;
+    let archive = archive::pack(doc, &Limits::DEFAULT).unwrap();
+    let uri = format!(
+        "/dev/v1/discovery/imports?source=offline_scan&file_name=scan.palscan&scan_key_sha256={}",
+        archive.key_sha256
+    );
+    let post = |body| Request::post(&uri).body(Body::from(body)).unwrap();
+    let other = archive::pack(doc, &Limits::DEFAULT).unwrap();
+    assert_eq!(
+        call(&app, post(other.bytes)).await.0,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    assert_eq!(
+        call(&app, post(doc.to_vec())).await.0,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    let (status, body) = call(&app, post(archive.bytes)).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(body["import"]["sha256"], archive.file_sha256.to_string());
 }
 
 #[tokio::test]
