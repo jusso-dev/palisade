@@ -115,7 +115,7 @@ File identity: PE parsing, hashing (SHA-256, Authenticode, page and flat hashes)
   "page hash" rule value (the header page's digest). On Windows CI a test
   runs the OS policy cmdlets and compares every Authenticode and page hash
   rule they emit with these values. Images that are not
-  Authenticode-conformant, or whose headers exceed one page, have no table.
+  Authenticode-conformant, or whose headers exceed one page, have no table. For otherwise conformant multi-page headers, the policy hash still covers the first 4 KiB, omitting any checksum and certificate-directory bytes on that page.
 - One read for every digest: `authenticode::hash_image_file` and
   `hash_image_reader` parse the PE headers from the first bytes
   (`pe::parse_prefix`) and then compute the flat hashes, Authenticode

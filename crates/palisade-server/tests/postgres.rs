@@ -2926,3 +2926,70 @@ async fn pg_enrol_store_enforces_rls_cert_rotation_and_nonces() {
     conn.close().await.unwrap();
     database.close().await;
 }
+
+#[tokio::test]
+async fn catalogue_acceptance_is_durable_tenant_scoped_and_revision_checked() {
+    use palisade_proto::events::{TenantId, Uuid7};
+    use palisade_server::catalogue::{Catalogue, Override, store::Store};
+    let Some(f) = Fixture::new("catalogue").await else {
+        return;
+    };
+    f.migrate().await;
+    let (root, a, b) = (id(1), id(0xa), id(0xb));
+    seed(&f, root, a, id(0xa1), "tenant-a").await;
+    seed(&f, root, b, id(0xb1), "tenant-b").await;
+    let tenant = |u: Uuid| TenantId(Uuid7::from_bytes(*u.as_bytes()).unwrap());
+    let database = Database::connect_runtime(&f.settings).unwrap();
+    let store = Store::postgres(database.clone());
+    let cat = Catalogue::from_json(include_str!(
+        "../../../docs/examples/catalogue/catalogue.json"
+    ))
+    .unwrap();
+    let mut stage = store.read(tenant(a)).await.unwrap();
+    let mut competing = stage.clone();
+    stage.state.stage(cat.clone()).unwrap();
+    assert_eq!(store.save(tenant(a), stage).await.unwrap(), Some(1));
+    competing.state.enabled = false;
+    assert_eq!(store.save(tenant(a), competing).await.unwrap(), None);
+
+    let mut accept = store.read(tenant(a)).await.unwrap();
+    let stale = accept.clone();
+    assert!(accept.state.effective().is_empty());
+    accept.state.accept("catalogue-admin").unwrap();
+    accept
+        .state
+        .set_override(
+            &cat.entries[0].id,
+            Override {
+                disabled: true,
+                ..Override::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(store.save(tenant(a), accept).await.unwrap(), Some(2));
+    assert_eq!(store.save(tenant(a), stale).await.unwrap(), None);
+
+    let reopened = Store::postgres(database.clone());
+    let current = reopened.read(tenant(a)).await.unwrap();
+    assert_eq!(current.state.accepted, Some(cat.clone()));
+    assert_eq!(
+        current.state.accepted_by.as_deref(),
+        Some("catalogue-admin")
+    );
+    assert!(
+        !current
+            .state
+            .effective()
+            .iter()
+            .any(|e| e.id == cat.entries[0].id)
+    );
+    assert_eq!(reopened.read(tenant(b)).await.unwrap().revision, 0);
+    let mut tx = database.tenant_tx(&TenantScope::one(b)).await.unwrap();
+    let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM palisade.catalogue")
+        .fetch_one(tx.conn())
+        .await
+        .unwrap();
+    assert_eq!(rows, 0);
+    tx.commit().await.unwrap();
+    database.close().await;
+}

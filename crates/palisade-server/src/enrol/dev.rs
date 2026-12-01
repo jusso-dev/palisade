@@ -56,6 +56,10 @@ pub struct DevServer {
     pub unlock_tokens: Arc<crate::token::MemoryTokenStore>,
     /// Shared grouped applications store (#74, #76, #79).
     pub applications: Arc<crate::apps::MemoryApplications>,
+    /// Shared catalogue staging, acceptance and overlay (#78).
+    pub catalogues: Arc<crate::catalogue::store::Store>,
+    /// Pinned public keys for the application catalogue.
+    pub catalogue_keys: Vec<palisade_proto::pki::PublicKey>,
     /// Shared recommendation review store (#74, #75, #79).
     pub review: Arc<crate::recommend::review::store::MemoryReview>,
     /// Shared application inbox store (#79).
@@ -259,6 +263,26 @@ impl DevServer {
             crate::unlock::UnlockPolicy::default(),
         ));
         let unlock_tokens = Arc::new(crate::token::MemoryTokenStore::default());
+        // Only this development tenant and catalogue permissions. Write the bearer
+        // through the same private-file helper as the development keys.
+        let issued = crate::token::TokenStore::issue(
+            &*unlock_tokens,
+            crate::token::CreateTokenRequest {
+                tenant: TenantId(tenant),
+                env: "dev".into(),
+                scopes: vec!["catalogue:read".into(), "catalogue:write".into()],
+                description: "Development catalogue administrator".into(),
+                created_by: DEV_ADMIN.into(),
+                expires_at: None,
+            },
+            clock.now(),
+        )
+        .map_err(|e| AuthorityError(format!("cannot issue catalogue credential: {e}")))?;
+        write(
+            &dir.join("catalogue-admin.token"),
+            issued.token.expose(),
+            true,
+        )?;
         let events_file = dir.join(EVENTS_FILE);
         write(&events_file, "", false)?;
         let events = Arc::new(MemoryEvents::with_file(events_file.clone()));
@@ -281,6 +305,8 @@ impl DevServer {
             inventory,
             unlock,
             unlock_tokens,
+            catalogues: Arc::default(),
+            catalogue_keys: Vec::new(),
             applications,
             review,
             inbox,
@@ -383,6 +409,7 @@ impl DevServer {
             applications: Arc::clone(&self.applications),
             review: Arc::clone(&self.review)
                 as Arc<dyn crate::recommend::review::store::ReviewStore>,
+            catalogues: Arc::clone(&self.catalogues),
             inbox: Arc::clone(&self.inbox) as Arc<dyn crate::inbox::store::InboxStore>,
             clock: Arc::clone(&self.clock),
         }
@@ -398,6 +425,8 @@ impl DevServer {
         };
         crate::recommend::routes::DevRecommendations {
             tenant,
+            repo: Arc::clone(&self.repo),
+            catalogues: Arc::clone(&self.catalogues),
             store: Arc::clone(&self.review)
                 as Arc<dyn crate::recommend::review::store::ReviewStore>,
             applications: Arc::clone(&self.applications),
@@ -436,6 +465,7 @@ impl DevServer {
             events: Arc::clone(&self.events),
             repo: Arc::clone(&self.repo),
             applications: Arc::clone(&self.applications),
+            catalogues: Arc::clone(&self.catalogues),
             hits: Arc::clone(&self.hits),
             clock: Arc::clone(&self.clock),
         }
@@ -462,6 +492,17 @@ impl DevServer {
             limits: palisade_proto::discovery::Limits::DEFAULT,
         }
         .routes()
+    }
+
+    /// Authenticated tenant catalogue routes, sharing the matching state with the inbox.
+    pub fn catalogue_routes(&self) -> axum::Router {
+        crate::catalogue::routes::Routes {
+            content_keys: self.catalogue_keys.clone(),
+            store: Arc::clone(&self.catalogues),
+            tokens: self.unlock_tokens.clone(),
+            clock: Arc::clone(&self.clock),
+        }
+        .router()
     }
 
     /// Authenticated break-glass unlock API routes (#222):

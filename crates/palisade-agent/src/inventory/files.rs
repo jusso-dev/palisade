@@ -16,7 +16,7 @@
 #![forbid(unsafe_code)]
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, TryLockError};
 
 use crate::comms::repo::OpenedFile;
 use palisade_core::platform::{Clock as _, FileSystem as _, OpenFile as _};
@@ -32,13 +32,19 @@ use crate::platform::{StdFileSystem, SystemClock};
 const PAGE: usize = 1_000;
 
 /// [`FileAccess`] over the inventory store.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct InventoryFiles {
-    store: Arc<Mutex<MemoryStore>>,
+    store: Arc<Mutex<dyn InventoryStore>>,
     /// Where the next discovery page starts.
     cursor: Arc<Mutex<Option<EntryKey>>>,
     /// Set once every volume's initial baseline scan has finished (#480).
     ready: Arc<AtomicBool>,
+}
+
+impl std::fmt::Debug for InventoryFiles {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("InventoryFiles").finish_non_exhaustive()
+    }
 }
 
 impl InventoryFiles {
@@ -53,6 +59,13 @@ impl InventoryFiles {
     /// (#480).
     #[must_use]
     pub fn with_ready(store: Arc<Mutex<MemoryStore>>, ready: Arc<AtomicBool>) -> Self {
+        Self::from_store(store, ready)
+    }
+
+    pub(super) fn from_store(
+        store: Arc<Mutex<dyn InventoryStore>>,
+        ready: Arc<AtomicBool>,
+    ) -> Self {
         Self {
             store,
             cursor: Arc::new(Mutex::new(None)),
@@ -127,6 +140,11 @@ fn executable_sha(e: &InvEntry) -> Option<Sha256Hex> {
 }
 
 impl FileAccess for InventoryFiles {
+    #[cfg(windows)]
+    fn notify_upload(&self) -> bool {
+        crate::ffi::notify_file_upload()
+    }
+
     fn locate(&self, sha256: &Sha256Hex, hint: Option<&str>) -> Option<Located> {
         let pick = self.find(sha256, hint)?;
         let id = pick.current_identity()?;
@@ -173,7 +191,13 @@ impl FileAccess for InventoryFiles {
     }
 
     fn discover(&self, known: &dyn Fn(&Sha256Hex) -> bool, max: usize) -> Vec<Sha256Hex> {
-        let store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
+        // The baseline may hold the store for a whole volume scan. Retry
+        // discovery on the next check-in so policy and shutdown can progress.
+        let store = match self.store.try_lock() {
+            Ok(store) => store,
+            Err(TryLockError::WouldBlock) => return Vec::new(),
+            Err(TryLockError::Poisoned(e)) => e.into_inner(),
+        };
         let mut cursor = self.cursor.lock().unwrap_or_else(PoisonError::into_inner);
         let mut out: Vec<Sha256Hex> = Vec::new();
         // One pass at most: start where the last call stopped, wrap once.
@@ -323,6 +347,24 @@ mod tests {
 
     fn sha(n: u8) -> String {
         format!("{n:02x}").repeat(32)
+    }
+
+    #[test]
+    fn discovery_defers_a_busy_store_and_retries_on_the_next_check_in() {
+        let store = Arc::new(Mutex::new(MemoryStore::default()));
+        let files = InventoryFiles::new(Arc::clone(&store));
+        let mut scan = store.lock().unwrap();
+        scan.put(entry(1, "a.exe", &sha(1), true)).unwrap();
+
+        std::thread::scope(|scope| {
+            let (sender, receiver) = std::sync::mpsc::channel();
+            let files = &files;
+            scope.spawn(move || sender.send(files.discover(&|_| false, 1)).unwrap());
+            let first = receiver.recv_timeout(std::time::Duration::from_secs(5));
+            drop(scan);
+            assert!(first.unwrap().is_empty());
+        });
+        assert_eq!(files.discover(&|_| false, 1), vec![sha(1).parse().unwrap()]);
     }
 
     #[test]

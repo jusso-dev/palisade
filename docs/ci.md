@@ -13,6 +13,14 @@ type.
 
 ### `ci.yml` (every pull request and every push to `main`)
 
+Draft PRs run formatting, the naming scan, the runner guard and workflow lint.
+To batch related work, push issue commits to one draft branch and mark the PR
+ready for review when the batch is complete. That event starts the full suite
+on the combined revision. Later pushes to a ready PR and pushes to `main` also
+run the full suite. The four initial checks and the fuzz lockfile check must
+pass before the platform matrices start. Converting a PR back to draft cancels
+its superseded run. The `ci-ok` check is reserved for full runs.
+
 | Job | Runners | What it runs |
 |---|---|---|
 | `fmt` | ubuntu-latest | `cargo fmt --all --check` |
@@ -45,10 +53,11 @@ type.
 | `ci-ok` | ubuntu-latest | Passes only if every job above succeeded |
 | `snapshot-prepare`, `snapshot`, `snapshot-finish` | ubuntu-latest; windows-latest and windows-11-arm | Pushes to `main` only, after `ci-ok`: the [`main-snapshot`](#main-snapshot) pre-release |
 
-**Branch protection requires `ci-ok`** (and the `PR title` check below). It
-depends on every other job and fails if any of them failed, was cancelled or
-was skipped, so new jobs are covered without changing the branch rules. The
-ruleset is in [repo-settings.md](repo-settings.md#branch-protection-for-main).
+The merge policy requires **`ci-ok`** and the `PR title` check below.
+On a full run, `ci-ok` depends on every validation job and fails if any
+failed, was cancelled or was skipped. Add `ci-ok` as a required check in the
+[`main` ruleset](repo-settings.md#branch-protection-for-main) to enforce it
+on GitHub.
 Requiring the one aggregate check, instead of each job by name, is how the
 required set in #21 (fmt, both clippy runs, the tests, msrv, deps, docs and
 runner-guard), and the coverage, fuzz and bench jobs from #25, is enforced:
@@ -143,7 +152,8 @@ move the tag), and they run only on `push` to `main`, never on pull requests, so
 never runs with it. `snapshot-prepare` creates the release on first use and marks it as being
 updated, `snapshot` builds and uploads each architecture's package on its own runner, and
 `snapshot-finish` checks that `main` still points at the commit (a re-run of an older run's
-job keeps that run's commit, and must not publish over a newer snapshot) and that all four
+job keeps that run's commit, and must not publish over a newer snapshot; if `main` has moved
+on, the job skips and succeeds, since a newer run publishes) and that all four
 files are there, then points the tag at the commit, removes older files and writes the notes.
 `snapshot-prepare` stops on any release lookup failure other than "not found", so an API error
 never creates a release or moves the tag. The commands are in `.github/scripts/main-snapshot.sh`, which uses

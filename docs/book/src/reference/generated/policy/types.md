@@ -251,6 +251,7 @@ matcher.
 | `meta.pe_machine` | The PE image's COFF machine, by name: `i386`, `amd64`, `arm64`, `arm64_ec`, `arm64_x`, `arm_nt` and so on (#328). |
 | `meta.pe_subsystem` | The PE image's subsystem, by name: `windows_gui`, `windows_cui`, `native`, `efi_application` and so on (#328). |
 | `meta.is_dotnet` | Whether the PE image is a .NET assembly: it has a CLR runtime header (#328). |
+| `package.family_name` | The signed package manifest's family name. Pair with the trusted publisher (#78). |
 | `msi.product_code` | A Windows Installer package's `ProductCode` (#328), a GUID. Compared as a GUID: braces and case do not matter. |
 | `msi.upgrade_code` | A Windows Installer package's `UpgradeCode` (#328), a GUID shared by every version of a product. |
 | `msi.product_name` | A Windows Installer package's `ProductName` (#328). Free text the author chooses. |

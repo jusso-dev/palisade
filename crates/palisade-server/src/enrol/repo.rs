@@ -85,6 +85,18 @@ pub trait FileRepository: Send + Sync + std::fmt::Debug {
     /// from a library older than `lib`.
     fn lacking(&self, tenant: TenantId, hashes: &[Sha256Hex], lib: &LibVersion) -> Vec<Sha256Hex>;
 
+    /// Claims missing identities for this device during negotiation. A busy batch
+    /// must be retried: withholding a missing hash from a successful response
+    /// would make older agents cache it as already uploaded.
+    fn claim_missing(
+        &self,
+        tenant: TenantId,
+        device: HostId,
+        hashes: &[Sha256Hex],
+        lib: &LibVersion,
+        now: Timestamp,
+    ) -> Option<Vec<Sha256Hex>>;
+
     /// Stores an identity that has been checked to name `upload.sha256`,
     /// made by library `lib`, with the device's observation. A stored
     /// record from the same library version or a newer one is kept, except
@@ -178,6 +190,8 @@ struct Upload {
 #[derive(Debug, Default)]
 struct RepoState {
     identities: BTreeMap<(TenantId, Sha256Hex), StoredIdentity>,
+    /// Short, tenant-scoped claims between negotiation and successful upload.
+    claims: BTreeMap<TenantId, BTreeMap<Sha256Hex, IdentityClaim>>,
     observations: BTreeMap<(TenantId, HostId, Sha256Hex), Observation>,
     commands: BTreeMap<(TenantId, HostId), VecDeque<Command>>,
     uploads: BTreeMap<(TenantId, palisade_proto::events::Uuid7), Upload>,
@@ -195,6 +209,16 @@ struct RepoState {
     refreshes: BTreeMap<TenantId, BTreeSet<(HostId, Sha256Hex)>>,
 }
 
+#[derive(Debug)]
+struct IdentityClaim {
+    owner: HostId,
+    expires: i64,
+    version: LibVersion,
+}
+
+const CLAIM_TTL_MICROS: i64 = 120_000_000;
+const MAX_CLAIMS_PER_TENANT: usize = 8192;
+
 /// The most completion receipts kept; past it the oldest go.
 const MAX_RECEIPTS: usize = 4096;
 
@@ -202,6 +226,21 @@ const MAX_RECEIPTS: usize = 4096;
 const MAX_REFRESHES: usize = 4096;
 
 impl RepoState {
+    fn missing(&self, tenant: TenantId, hashes: &[Sha256Hex], lib: &LibVersion) -> Vec<Sha256Hex> {
+        let mut out: Vec<Sha256Hex> = hashes
+            .iter()
+            .filter(|h| {
+                self.identities
+                    .get(&(tenant, **h))
+                    .is_none_or(|i| i.lib_version.cmp_numbers(lib) == std::cmp::Ordering::Less)
+            })
+            .copied()
+            .collect();
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+
     /// Forgets the upload state of a file command that will never be
     /// delivered.
     fn drop_command(&mut self, tenant: TenantId, command: &Command) {
@@ -234,19 +273,51 @@ impl MemoryRepository {
 
 impl FileRepository for MemoryRepository {
     fn lacking(&self, tenant: TenantId, hashes: &[Sha256Hex], lib: &LibVersion) -> Vec<Sha256Hex> {
-        let s = self.lock();
-        let mut out: Vec<Sha256Hex> = hashes
-            .iter()
-            .filter(|h| {
-                s.identities
-                    .get(&(tenant, **h))
-                    .is_none_or(|i| i.lib_version.cmp_numbers(lib) == std::cmp::Ordering::Less)
-            })
-            .copied()
-            .collect();
-        out.sort_unstable();
-        out.dedup();
-        out
+        self.lock().missing(tenant, hashes, lib)
+    }
+
+    fn claim_missing(
+        &self,
+        tenant: TenantId,
+        device: HostId,
+        hashes: &[Sha256Hex],
+        lib: &LibVersion,
+        now: Timestamp,
+    ) -> Option<Vec<Sha256Hex>> {
+        let mut state = self.lock();
+        let missing = state.missing(tenant, hashes, lib);
+        if missing.is_empty() {
+            return Some(missing);
+        }
+        let claims = state.claims.entry(tenant).or_default();
+        let now = now.unix_micros();
+        claims.retain(|_, c| c.expires > now);
+        let mut new = 0;
+        for hash in &missing {
+            match claims.get(hash) {
+                Some(claim) if claim.owner != device => return None,
+                None => new += 1,
+                Some(_) => {}
+            }
+        }
+        if claims.len() + new > MAX_CLAIMS_PER_TENANT {
+            return None;
+        }
+        for hash in &missing {
+            claims
+                .entry(*hash)
+                .and_modify(|claim| {
+                    if claim.version.cmp_numbers(lib).is_lt() {
+                        claim.version = lib.clone();
+                    }
+                })
+                .or_insert_with(|| IdentityClaim {
+                    owner: device,
+                    expires: now.saturating_add(CLAIM_TTL_MICROS),
+                    version: lib.clone(),
+                });
+        }
+        Some(missing)
     }
 
     fn put_identity(
@@ -263,6 +334,17 @@ impl FileRepository for MemoryRepository {
                 .insert((tenant, device, upload.sha256), o.clone());
         }
         let key = (tenant, upload.sha256);
+        if let Some(claims) = s.claims.get_mut(&tenant) {
+            if claims
+                .get(&upload.sha256)
+                .is_some_and(|claim| !lib.cmp_numbers(&claim.version).is_lt())
+            {
+                claims.remove(&upload.sha256);
+            }
+            if claims.is_empty() {
+                s.claims.remove(&tenant);
+            }
+        }
         // Only a recomputation this repository asked the device for.
         let refresh = upload.refresh && {
             let retired = s
@@ -585,11 +667,19 @@ pub(super) async fn have(
     let Ok(request) = serde_json::from_slice::<HaveIdentities>(&body) else {
         return refuse(StatusCode::BAD_REQUEST, ErrorCode::BadRequest);
     };
-    let lacking = svc.repo.lacking(
+    let Some(lacking) = svc.repo.claim_missing(
         device.tenant,
+        device.device,
         request.hashes.as_slice(),
         &request.lib_version,
-    );
+        svc.clock.now(),
+    ) else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            [(axum::http::header::RETRY_AFTER, "5")],
+        )
+            .into_response();
+    };
     match BoundedVec::new(lacking) {
         Ok(lacking) => json_response(&HaveReply { lacking }),
         Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
@@ -822,6 +912,70 @@ mod tests {
 
     fn lib(v: &str) -> LibVersion {
         LibVersion::new(v).unwrap()
+    }
+
+    #[test]
+    fn simultaneous_negotiations_do_not_promise_the_same_upload_to_a_hundred_devices() {
+        let repo = MemoryRepository::default();
+        let hashes = [
+            repo::content_sha256(b"common"),
+            repo::content_sha256(b"another"),
+        ];
+        let gate = std::sync::Barrier::new(100);
+        let owners = std::thread::scope(|s| {
+            let handles: Vec<_> = (1..=100)
+                .map(|n| {
+                    let (repo, gate) = (&repo, &gate);
+                    s.spawn(move || {
+                        gate.wait();
+                        repo.claim_missing(tenant(), device(n), &hashes, &lib("1.0.0"), now())
+                            .map(|_| n)
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .filter_map(|h| h.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+        let [owner] = owners.as_slice() else {
+            panic!("expected one owner, got {owners:?}")
+        };
+        let peer = device(if *owner == 1 { 2 } else { 1 });
+        let hash = hashes[0];
+        // A partial overlapping request cannot incorrectly cache the missing hash as known.
+        assert!(
+            repo.claim_missing(tenant(), peer, &[hash], &lib("1.0.0"), now())
+                .is_none()
+        );
+        // Same device can retry immediately after losing the negotiation response.
+        assert_eq!(
+            repo.claim_missing(tenant(), device(*owner), &[hash], &lib("1.0.0"), now()),
+            Some(vec![hash])
+        );
+        // An owner can disappear. Another device takes over after the lease expires.
+        let later = Timestamp::from_unix_micros(now().unix_micros() + CLAIM_TTL_MICROS).unwrap();
+        assert_eq!(
+            repo.claim_missing(tenant(), peer, &[hash], &lib("2.0.0"), later),
+            Some(vec![hash])
+        );
+        // A late upload from the older library cannot retire a newer claim.
+        repo.put_identity(
+            tenant(),
+            device(*owner),
+            &upload(hash, "1.0.0"),
+            lib("1.0.0"),
+            later,
+        );
+        assert!(
+            repo.claim_missing(tenant(), device(*owner), &[hash], &lib("2.0.0"), later)
+                .is_none()
+        );
+        repo.put_identity(tenant(), peer, &upload(hash, "2.0.0"), lib("2.0.0"), later);
+        assert_eq!(
+            repo.claim_missing(tenant(), device(*owner), &[hash], &lib("2.0.0"), later),
+            Some(vec![])
+        );
     }
 
     #[test]

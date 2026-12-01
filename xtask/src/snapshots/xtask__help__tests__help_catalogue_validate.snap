@@ -1,0 +1,15 @@
+---
+source: xtask/src/help.rs
+expression: help_for(&path)
+---
+Validate the catalogue, including cross-entry references and identity rules
+
+Usage: cargo xtask catalogue validate <SOURCE>
+
+Arguments:
+  <SOURCE>
+          Catalogue YAML/JSON file or source tree
+
+Options:
+  -h, --help
+          Print help

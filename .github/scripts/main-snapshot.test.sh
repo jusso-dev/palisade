@@ -122,11 +122,16 @@ GITHUB_SHA=$sha2 run finish || fail "second finish: $(cat "$work/stderr")"
 [ "$(sort "$FAKE/assets" | tr '\n' ' ')" = "${p2}Palisade-0.2.0-arm64.msi ${p2}Palisade-0.2.0-arm64.msi.sha256 ${p2}Palisade-0.2.0-x64.msi ${p2}Palisade-0.2.0-x64.msi.sha256 " ] \
   || fail "only the new set remains: $(tr '\n' ' ' <"$FAKE/assets")"
 
-# A re-run of an older run's finish, after main moved on, changes nothing.
+# A failed lookup of main fails finish instead of skipping it.
+rm "$FAKE/main"
+GITHUB_SHA=$sha2 run finish && fail "finish fails when main cannot be looked up"
+grep -q "cannot look up the head of main" "$work/stderr" || fail "the error says main could not be looked up"
+
+# A finish for an older commit, after main moved on, succeeds and changes nothing.
 echo "$sha3" >"$FAKE/main"
 before=$(sort "$FAKE/assets")
-GITHUB_SHA=$sha2 run finish && fail "a stale finish is refused"
-grep -q "main has moved on" "$work/stderr" || fail "the error says main moved on"
+GITHUB_SHA=$sha2 run finish || fail "a stale finish skips without failing: $(cat "$work/stderr")"
+grep -q "^::notice::main-snapshot: main has moved on" "$work/stdout" || fail "the notice says main moved on"
 [ "$(cat "$FAKE/tag")" = "$sha2" ] && [ "$(sort "$FAKE/assets")" = "$before" ] || fail "a stale finish changes nothing"
 
 # A missing architecture fails finish, before the tag moves or files go.

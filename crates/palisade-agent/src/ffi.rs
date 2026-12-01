@@ -22,6 +22,59 @@ pub(crate) mod proxy;
 pub(crate) mod security;
 pub(crate) mod snapshot;
 
+/// Broadcasts a generic file-retrieval notice to all active interactive sessions.
+/// The notice omits paths, filenames and audit details on shared machines.
+pub(crate) fn notify_file_upload() -> bool {
+    use windows_sys::Win32::System::RemoteDesktop::{
+        WTSActive, WTSEnumerateSessionsW, WTSSendMessageW,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONINFORMATION, MB_OK};
+
+    let mut sessions = std::ptr::null_mut();
+    let mut count = 0;
+    // SAFETY: local server pseudo-handle and writable out-parameters, version 1.
+    let ok = unsafe {
+        WTSEnumerateSessionsW(WTS_CURRENT_SERVER_HANDLE, 0, 1, &mut sessions, &mut count)
+    };
+    if ok == 0 || sessions.is_null() {
+        return false;
+    }
+    let title: Vec<u16> = "Palisade file retrieval\0".encode_utf16().collect();
+    let message: Vec<u16> =
+        "Your administrator requested a file from this device. Palisade is sending it to your organisation for review.\0"
+            .encode_utf16().collect();
+    // SAFETY: successful enumeration returns count initialized session records until WTSFreeMemory.
+    let rows = unsafe { std::slice::from_raw_parts(sessions, count as usize) };
+    let mut any = false;
+    let mut delivered = true;
+    for row in rows
+        .iter()
+        .filter(|row| row.SessionId != 0 && row.State == WTSActive)
+    {
+        any = true;
+        let mut response = 0;
+        // SAFETY: both fixed strings are NUL-terminated UTF-16. Lengths in bytes
+        // exclude their terminators. WTS accepts them and the writable response for this call.
+        delivered &= unsafe {
+            WTSSendMessageW(
+                WTS_CURRENT_SERVER_HANDLE,
+                row.SessionId,
+                title.as_ptr(),
+                u32_len((title.len() - 1) * 2),
+                message.as_ptr(),
+                u32_len((message.len() - 1) * 2),
+                MB_OK | MB_ICONINFORMATION,
+                60,
+                &mut response,
+                0,
+            ) != 0
+        };
+    }
+    // SAFETY: this buffer came from the successful enumeration and is freed exactly once.
+    unsafe { WTSFreeMemory(sessions.cast()) };
+    any && delivered
+}
+
 use std::io;
 
 use windows_sys::Wdk::System::Threading::{

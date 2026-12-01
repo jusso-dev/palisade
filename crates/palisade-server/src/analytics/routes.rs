@@ -125,6 +125,8 @@ pub struct DevAnalytics {
     pub repo: Arc<MemoryRepository>,
     /// Persistent grouped applications.
     pub applications: Arc<MemoryApplications>,
+    /// Accepted tenant catalogue used to identify vulnerable product versions.
+    pub catalogues: Arc<crate::catalogue::store::Store>,
     /// Stored rule hit reports.
     pub hits: Arc<MemoryHitStore>,
     /// Server clock.
@@ -237,18 +239,17 @@ fn new_uuid7(now: Timestamp) -> Option<Uuid7> {
     Uuid7::from_bytes(bytes)
 }
 
-async fn get_prevalence(State(s): State<DevAnalytics>) -> Response {
-    let now = s.clock.now();
-    let ev = s.evidence();
+async fn grouped(
+    s: &DevAnalytics,
+    ev: &Evidence,
+    now: Timestamp,
+) -> Result<Vec<crate::apps::Application>, &'static str> {
     let mut id_failed = false;
     let fallback = Uuid7::from_bytes([0, 0, 0, 0, 0, 0, 0x70, 0, 0x80, 0, 0, 0, 0, 0, 0, 1]);
     let Some(fallback) = fallback else {
-        return problem(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "could not initialise ID generator",
-        );
+        return Err("could not initialise ID generator");
     };
-    let apps = match crate::apps::regroup(&*s.applications, s.tenant, &ev, &mut || {
+    match crate::apps::regroup(&*s.applications, s.tenant, ev, &mut || {
         new_uuid7(now).unwrap_or_else(|| {
             id_failed = true;
             fallback
@@ -256,20 +257,21 @@ async fn get_prevalence(State(s): State<DevAnalytics>) -> Response {
     })
     .await
     {
-        Ok(a) if !id_failed => a.applications,
-        Ok(_) => {
-            return problem(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "could not generate application ID",
-            );
-        }
+        Ok(a) if !id_failed => Ok(a.applications),
+        Ok(_) => Err("could not generate application ID"),
         Err(err) => {
             tracing::error!(error = %err, "analytics application grouping failed");
-            return problem(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "The application store failed.",
-            );
+            Err("The application store failed.")
         }
+    }
+}
+
+async fn get_prevalence(State(s): State<DevAnalytics>) -> Response {
+    let now = s.clock.now();
+    let ev = s.evidence();
+    let apps = match grouped(&s, &ev, now).await {
+        Ok(apps) => apps,
+        Err(detail) => return problem(StatusCode::INTERNAL_SERVER_ERROR, detail),
     };
     let report = tokio::task::spawn_blocking(move || prevalence(&ev, &apps, now)).await;
     match report {
@@ -494,8 +496,30 @@ async fn post_hygiene(
     let now = s.clock.now();
     let ev = s.evidence();
     let reports = s.hits.reports(s.tenant);
-    let risky = req.risky;
+    let mut risky = req.risky;
+    let Ok(snapshot) = s.catalogues.read(s.tenant).await else {
+        return problem(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "The catalogue store failed.",
+        );
+    };
+    let catalogue = snapshot.state.effective();
+    let business_weight = snapshot.state.business_weight_percent;
+    let apps = if catalogue.iter().any(|entry| !entry.advisories.is_empty()) {
+        match grouped(&s, &ev, now).await {
+            Ok(apps) => apps,
+            Err(detail) => return problem(StatusCode::INTERNAL_SERVER_ERROR, detail),
+        }
+    } else {
+        Vec::new()
+    };
     let out = tokio::task::spawn_blocking(move || {
+        let matching = crate::catalogue::match_with_weight(&catalogue, &apps, &ev, business_weight);
+        for assessment in matching.assessed {
+            for risk in assessment.version_risks {
+                risky.extend(risk.files);
+            }
+        }
         let u = usage(&reports, now);
         hygiene(&doc, &u, &risky, &ev, &params, now)
     })
@@ -565,6 +589,7 @@ mod tests {
             events,
             repo: Arc::new(MemoryRepository::default()),
             applications: Arc::new(MemoryApplications::default()),
+            catalogues: Arc::default(),
             hits: Arc::new(MemoryHitStore::default()),
             clock: Arc::new(FixedClock(ts())),
         }

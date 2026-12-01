@@ -66,8 +66,14 @@ pub struct FileFacts {
     pub product_code: Option<String>,
     /// The Windows Installer `UpgradeCode`.
     pub upgrade_code: Option<String>,
+    /// The installer's signature covers the database containing its upgrade code.
+    #[serde(default)]
+    pub installer_verified: bool,
     /// The packaged app's family name.
     pub pfn: Option<String>,
+    /// The package signature binds the family name and manifest.
+    #[serde(default)]
+    pub package_verified: bool,
     /// The package is a framework package (a shared runtime).
     pub framework_package: bool,
     /// The masquerade score (0 to 100).
@@ -140,7 +146,15 @@ impl FileFacts {
                 .and_then(|e| text(e.get("value"))),
             product_code: installer.and_then(|i| text(i.get("product_code"))),
             upgrade_code: installer.and_then(|i| text(i.get("upgrade_code"))),
+            installer_verified: installer
+                .and_then(|i| i.get("signature_valid"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
             pfn: package.and_then(|p| text(p.get("pfn"))),
+            package_verified: package
+                .and_then(|p| p.get("signature_valid"))
+                .and_then(Value::as_bool)
+                == Some(true),
             framework_package: package
                 .and_then(|p| p.get("is_framework"))
                 .and_then(Value::as_bool)

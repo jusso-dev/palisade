@@ -49,6 +49,7 @@ if-addrs = { workspace = true }
 rustls = { workspace = true }
 tokio-rustls = { workspace = true }
 serde_json = { workspace = true }
+rusqlite = { workspace = true }
 # Wipes the device key, the enrolment token (#57) and other secrets from
 # memory once they are no longer needed.
 zeroize = { workspace = true }
@@ -109,6 +110,8 @@ windows-sys = { workspace = true, features = [
     "Win32_System_Threading",
     # `EVENT_TRACE_LOGFILEW` (#59).
     "Win32_System_Time",
+    # Session notification style and response types for WTSSendMessageW (#64).
+    "Win32_UI_WindowsAndMessaging",
 ] }
 
 [dev-dependencies]

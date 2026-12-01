@@ -1453,6 +1453,11 @@
           "type": "string"
         },
         {
+          "const": "package.family_name",
+          "description": "The signed package manifest's family name. Pair with the trusted publisher (#78).",
+          "type": "string"
+        },
+        {
           "const": "msi.product_code",
           "description": "A Windows Installer package's `ProductCode` (#328), a GUID. Compared\nas a GUID: braces and case do not matter.",
           "type": "string"

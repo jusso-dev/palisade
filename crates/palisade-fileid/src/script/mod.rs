@@ -93,10 +93,6 @@
 //! - Reading the OS machine root store, and the OS trust-verification
 //!   cross-check, need the Windows API (`os-trust`, #48 and #95). The
 //!   caller supplies the root store as a [`TrustConfig`].
-//! - Catalog-signed scripts: [`ScriptReport::catalog_digests`] is the hook
-//!   for a [`crate::catalog::CatalogStore`] lookup; matching against
-//!   catalogs made by OS tooling, and folding a match into the file's
-//!   signing state, are #51 and #55.
 //! - Feeding the signed metadata into the unified file identity record is
 //!   #55; interpreter enforcement is #92 to #95.
 //! - Verifying script component (`.wsc`, `.sct`) signatures: #95.
@@ -602,12 +598,9 @@ impl ScriptReport {
         self.signatures.signatures.first()
     }
 
-    /// The digests to look a script up in a
-    /// [`crate::catalog::CatalogStore`] with: the package digests, as the
-    /// non-PE (flat) digests a catalog lists a script under. Matching them
-    /// against catalogs made by OS tooling is still to be checked (#51), so
-    /// a miss does not show that no catalog lists the script. Empty for
-    /// empty text ([`Self::empty_text`]), whose digest identifies nothing.
+    /// The script package digests for SIP catalog members. The unified
+    /// identity also checks whole-file members against the exact on-disk
+    /// bytes. Empty text ([`Self::empty_text`]) has no catalog identity.
     #[must_use]
     pub fn catalog_digests(&self) -> FileDigests {
         if self.empty_text {
@@ -843,6 +836,7 @@ pub fn verify_script(data: &[u8], kind: ScriptKind, options: &ScriptOptions) -> 
         hashed_bytes: digests.sip.as_ref().map_or(0, |d| d.size),
         status: AuthenticodeStatus::Conformant,
         page_hashes: None,
+        policy_header: None,
     };
     report.sip_digests = digests.sip;
 

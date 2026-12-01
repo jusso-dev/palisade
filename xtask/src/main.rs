@@ -62,6 +62,39 @@ fn main() -> ExitCode {
     match parsed.command {
         C::Adr(command) => run_adr(command),
         C::Audit => run_audit(),
+        C::Catalogue(action) => {
+            let (command, paths) = match action {
+                cli::CatalogueCommand::Sign { source, key } => ("sign", vec![source, key]),
+                cli::CatalogueCommand::Validate { source } => ("validate", vec![source]),
+                cli::CatalogueCommand::Build { source } => ("build", vec![source]),
+                cli::CatalogueCommand::Pilot {
+                    source,
+                    inventory,
+                    labels,
+                } => ("pilot", vec![source, inventory, labels]),
+            };
+            match Command::new("cargo")
+                .args([
+                    "run",
+                    "--locked",
+                    "--quiet",
+                    "-p",
+                    "palisade-server",
+                    "--",
+                    "catalogue",
+                    command,
+                ])
+                .args(paths)
+                .status()
+            {
+                Ok(status) if status.success() => ExitCode::SUCCESS,
+                Ok(_) => ExitCode::FAILURE,
+                Err(e) => {
+                    eprintln!("catalogue: {e}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
         C::Ci { fast } => run_ci(fast),
         C::BenchCompare(b) => bench_compare(&b.base),
         C::CheckCommitMsg { file } => check_commit_msg(&file),
@@ -391,6 +424,7 @@ fn gen_fileid_fixtures(args: &cli::GenFileidFixturesArgs) -> ExitCode {
         out: args.out.clone(),
         osquery: args.osquery.clone(),
         require_osquery: args.require_osquery,
+        require_verified_appx: args.update,
     };
     match os_corpus::run(&root, &opts) {
         Ok(outcome) => {
@@ -400,12 +434,17 @@ fn gen_fileid_fixtures(args: &cli::GenFileidFixturesArgs) -> ExitCode {
                 "summary.json:\n{}",
                 serde_json::to_string_pretty(&outcome.summary).unwrap_or_default()
             );
-            if args.update {
+            if args.update && outcome.failures.is_empty() {
                 let path = os_corpus::fixture_path(&root);
                 let text = format!(
                     "{}\n",
                     serde_json::to_string_pretty(&outcome.summary).unwrap_or_default()
                 );
+                let files = path.with_extension("jsonl");
+                if let Err(e) = std::fs::copy(opts.out.join("expected.jsonl"), &files) {
+                    eprintln!("gen-fileid-fixtures: cannot write {}: {e}", files.display());
+                    return ExitCode::FAILURE;
+                }
                 if let Err(e) = std::fs::write(&path, text) {
                     eprintln!("gen-fileid-fixtures: cannot write {}: {e}", path.display());
                     return ExitCode::FAILURE;

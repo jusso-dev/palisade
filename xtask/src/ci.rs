@@ -548,8 +548,12 @@ mod tests {
             || command.starts_with("./packaging/wix/smoke-test.ps1 ")
             // The VM harness installs a service too (#26); CI runners only.
             || command.starts_with("cargo xtask vm hosted ")
-            // Unpacks osquery for the harness's corpus check (#331).
+            // Inputs and per-file output for the hosted corpus check (#331).
             || command.starts_with("./.github/scripts/install-osquery.ps1 ")
+            || command.starts_with("./.github/scripts/corpus-store-package.ps1 ")
+            || command.starts_with("Get-Content -Encoding utf8 target/vm-results/hosted/corpus/os-reference.jsonl |")
+            // Opt-in native inventory of the disposable hosted runner (#78).
+            || command == "./.github/scripts/hosted-catalogue-pilot.ps1"
             // The main-only snapshot publishing jobs.
             || command.starts_with(".github/scripts/main-snapshot.sh ")
             || command == "cargo xtask dist --msi --sign none --out target/dist/snapshot"
@@ -904,6 +908,54 @@ mod tests {
             }
         }
         assert!(runs_here(None));
+    }
+
+    #[test]
+    fn draft_checks_run_before_the_full_matrix() {
+        let source = include_str!("../../.github/workflows/ci.yml");
+        let workflow = &YamlLoader::load_from_str(source).unwrap()[0];
+        let events = workflow["on"]["pull_request"]["types"].as_vec().unwrap();
+        for event in [
+            "opened",
+            "reopened",
+            "synchronize",
+            "ready_for_review",
+            "converted_to_draft",
+        ] {
+            assert!(events.iter().any(|e| e.as_str() == Some(event)), "{event}");
+        }
+
+        let jobs = &workflow["jobs"];
+        let fast = ["fmt", "banned-terms", "runner-guard", "workflow-lint"];
+        let gate = &jobs["fuzz-locks"];
+        let prerequisites = gate["needs"].as_vec().unwrap();
+        for name in fast {
+            assert!(jobs[name]["needs"].is_badvalue(), "{name}");
+            assert!(jobs[name]["if"].is_badvalue(), "{name}");
+            assert!(
+                prerequisites.iter().any(|n| n.as_str() == Some(name)),
+                "{name}"
+            );
+        }
+        assert_eq!(
+            gate["if"].as_str(),
+            Some("github.event_name == 'push' || !github.event.pull_request.draft")
+        );
+        for job in jobs["ci-ok"]["needs"].as_vec().unwrap() {
+            let name = job.as_str().unwrap();
+            if name != "fuzz-locks" && !fast.contains(&name) {
+                assert_eq!(jobs[name]["needs"].as_str(), Some("fuzz-locks"), "{name}");
+            }
+        }
+        let aggregate = &jobs["ci-ok"];
+        assert_eq!(
+            aggregate["if"].as_str(),
+            Some("always() && (github.event_name == 'push' || !github.event.pull_request.draft)")
+        );
+        assert_eq!(
+            aggregate["name"].as_str(),
+            Some("${{ github.event.pull_request.draft && 'Full CI deferred' || 'ci-ok' }}")
+        );
     }
 
     /// `ci-ok` waits for every other job except the main-only snapshot

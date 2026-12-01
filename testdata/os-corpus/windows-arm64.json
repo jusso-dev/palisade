@@ -1,0 +1,222 @@
+{
+  "arch": "arm64",
+  "catalogs_rejected_by_pal": 1,
+  "categories": {
+    "driver-store": {
+      "compared": 20,
+      "picked": 20
+    },
+    "drivers": {
+      "compared": 60,
+      "picked": 60
+    },
+    "installers": {
+      "compared": 20,
+      "picked": 20
+    },
+    "mui": {
+      "compared": 30,
+      "picked": 30
+    },
+    "packaged-apps": {
+      "compared": 25,
+      "picked": 25
+    },
+    "packaged-apps-store": {
+      "compared": 15,
+      "picked": 15
+    },
+    "program-files": {
+      "compared": 40,
+      "picked": 40
+    },
+    "scripts": {
+      "compared": 40,
+      "picked": 40
+    },
+    "system32-dll": {
+      "compared": 140,
+      "picked": 140
+    },
+    "system32-exe": {
+      "compared": 70,
+      "picked": 70
+    },
+    "system32-other-pe": {
+      "compared": 20,
+      "picked": 20
+    },
+    "windows-root": {
+      "compared": 10,
+      "picked": 10
+    },
+    "wow64": {
+      "compared": 60,
+      "picked": 60
+    }
+  },
+  "failures": 0,
+  "fields": {
+    "authenticode_sha1 (code integrity policy cmdlets)": {
+      "agree": 488,
+      "os_absent": 2
+    },
+    "authenticode_sha256 (code integrity policy cmdlets)": {
+      "agree": 488,
+      "os_absent": 2
+    },
+    "company_name (FileVersionInfo)": {
+      "agree": 473,
+      "both_absent": 77
+    },
+    "embedded_signature (Get-AuthenticodeSignature)": {
+      "agree": 83,
+      "os_absent": 467
+    },
+    "file_description (FileVersionInfo)": {
+      "agree": 468,
+      "both_absent": 82
+    },
+    "file_version_quad (FileVersionInfo)": {
+      "agree": 474,
+      "both_absent": 75,
+      "os_absent": 1
+    },
+    "file_version_quad (osquery file)": {
+      "agree": 103,
+      "both_absent": 75,
+      "os_absent": 1,
+      "os_compat_version": 371
+    },
+    "installer.manufacturer (Windows Installer)": {
+      "agree": 20
+    },
+    "installer.product_code (Windows Installer)": {
+      "agree": 20
+    },
+    "installer.product_name (Windows Installer)": {
+      "agree": 20
+    },
+    "installer.product_version (Windows Installer)": {
+      "agree": 20
+    },
+    "installer.upgrade_code (Windows Installer)": {
+      "agree": 20
+    },
+    "internal_name (FileVersionInfo)": {
+      "agree": 472,
+      "both_absent": 78
+    },
+    "md5 (osquery hash)": {
+      "agree": 550
+    },
+    "original_file_name (FileVersionInfo)": {
+      "agree": 471,
+      "both_absent": 79
+    },
+    "original_file_name (osquery file)": {
+      "agree": 471,
+      "both_absent": 79
+    },
+    "page_sha1 (code integrity policy cmdlets)": {
+      "agree": 487,
+      "fileid_unknown": 1,
+      "os_absent": 2
+    },
+    "page_sha256 (code integrity policy cmdlets)": {
+      "agree": 487,
+      "fileid_unknown": 1,
+      "os_absent": 2
+    },
+    "product_name (FileVersionInfo)": {
+      "agree": 475,
+      "both_absent": 75
+    },
+    "product_version_quad (FileVersionInfo)": {
+      "agree": 467,
+      "both_absent": 75,
+      "os_absent": 8
+    },
+    "product_version_quad (osquery file)": {
+      "agree": 467,
+      "both_absent": 75,
+      "os_absent": 8
+    },
+    "sha1 (Get-FileHash)": {
+      "agree": 550
+    },
+    "sha1 (osquery hash)": {
+      "agree": 550
+    },
+    "sha256 (Get-FileHash)": {
+      "agree": 550
+    },
+    "sha256 (osquery hash)": {
+      "agree": 550
+    },
+    "signature_kind (Get-AuthenticodeSignature)": {
+      "agree": 512,
+      "fileid_unknown": 37,
+      "mismatch": 1
+    },
+    "signer_serial (osquery authenticode)": {
+      "agree": 498,
+      "both_absent": 16,
+      "fileid_unknown": 36
+    },
+    "signer_sha1_thumbprint (Get-AuthenticodeSignature)": {
+      "agree": 498,
+      "both_absent": 16,
+      "fileid_unknown": 36
+    },
+    "signer_subject_cn (osquery authenticode)": {
+      "agree": 499,
+      "both_absent": 16,
+      "fileid_unknown": 35
+    },
+    "signing_state (Get-AuthenticodeSignature)": {
+      "agree": 514,
+      "fileid_unknown": 36
+    },
+    "signing_state (osquery authenticode)": {
+      "agree": 514,
+      "fileid_unknown": 36
+    },
+    "signing_state (signtool verify /pa /a)": {
+      "agree": 514,
+      "fileid_unknown": 36
+    },
+    "size (osquery file)": {
+      "agree": 550
+    }
+  },
+  "files": {
+    "compared": 550,
+    "os_reference_errors": 0,
+    "osquery_rows": 550,
+    "pal_errors": 0,
+    "picked": 550
+  },
+  "os_product_type": 1,
+  "os_version": "10.0.26200.0",
+  "schema": 1,
+  "signing_matrix": {
+    "NotSigned None": {
+      "unsigned": 15,
+      "unverified": 1
+    },
+    "Valid Authenticode": {
+      "trusted": 67
+    },
+    "Valid Catalog": {
+      "trusted": 432,
+      "unverified": 35
+    }
+  },
+  "sources": {
+    "ci_cmdlets_error": null,
+    "osquery": "5.24.1",
+    "signtool": true
+  },
+  "trusted_roots_dropped": 0
+}

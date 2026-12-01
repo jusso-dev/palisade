@@ -47,6 +47,7 @@ pub fn verify_pe(data: &[u8], options: &VerifyOptions) -> Result<SignatureReport
             hashed_bytes: 0,
             status: HashRanges::from_pe(&info).status().clone(),
             page_hashes: None,
+            policy_header: None,
         });
     Ok(verify_certificate_table(data, &info, &image, options))
 }
