@@ -314,6 +314,110 @@ fn a_support_bundle_has_no_secrets_and_never_overwrites() {
 }
 
 #[test]
+fn collection_skips_an_oversized_log_and_keeps_the_remaining_rotations() {
+    let root = std::env::temp_dir().join(format!("palisade-bundle-limit-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let logs = root.join("logs");
+    std::fs::create_dir_all(&logs).unwrap();
+    // Sparse synthetic input; the collector can decline it from its open handle.
+    std::fs::File::create(logs.join("agent.log"))
+        .unwrap()
+        .set_len(200_000_001)
+        .unwrap();
+    std::fs::write(logs.join("agent.log.1"), "synthetic older rotation\n").unwrap();
+    let loaded = LoadedConfig {
+        config: AgentConfig::default(),
+        source: None,
+    };
+    let out = root.join("bundle");
+    let bundle = support_bundle(
+        &out,
+        &BundleInputs {
+            loaded: &loaded,
+            data_dir: None,
+            log_dir: Some(logs),
+            log_files: 2,
+        },
+        |_| None,
+    )
+    .unwrap();
+    let bytes: u64 = bundle
+        .files
+        .iter()
+        .map(|name| std::fs::metadata(out.join(name)).unwrap().len())
+        .sum();
+    let manifest = std::fs::read_to_string(out.join("MANIFEST.txt")).unwrap();
+    let oversized = out.join("logs/agent.log").exists();
+    let kept = std::fs::read_to_string(out.join("logs/agent.log.1")).unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+    assert!(bytes <= 200_000_000, "bundle contained {bytes} bytes");
+    assert!(!oversized);
+    assert_eq!(kept, "synthetic older rotation\n");
+    assert!(manifest.contains("logs/agent.log:") && manifest.contains("size limit"));
+}
+
+#[test]
+fn bundle_limit_counts_redacted_utf8_and_manifest_and_keeps_newest_first() {
+    let root = std::env::temp_dir().join(format!("palisade-bundle-exact-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let logs = root.join("logs");
+    std::fs::create_dir_all(&logs).unwrap();
+    std::fs::write(
+        logs.join("agent.log"),
+        format!("newest password={}\n", SECRETS[1]),
+    )
+    .unwrap();
+    let invalid = vec![0xff; 1024];
+    std::fs::write(logs.join("agent.log.1"), &invalid).unwrap();
+    let loaded = LoadedConfig {
+        config: AgentConfig::default(),
+        source: None,
+    };
+    let inputs = BundleInputs {
+        loaded: &loaded,
+        data_dir: None,
+        log_dir: Some(logs),
+        log_files: 2,
+    };
+    let collect = |dir: &str, limit| {
+        let out = root.join(dir);
+        let bundle = collect_bundle(&out, &inputs, |_| None, limit).unwrap();
+        let written = bundle
+            .files
+            .iter()
+            .map(|name| {
+                let text = std::fs::read_to_string(out.join(name)).unwrap();
+                assert!(!text.contains(SECRETS[1]));
+                text.len()
+            })
+            .sum::<usize>();
+        assert!(written <= limit);
+        (out, bundle, written)
+    };
+    let (reference, _, exact) = collect("reference", MAX_SUPPORT_BUNDLE_BYTES);
+    let old = std::fs::read_to_string(reference.join("logs/agent.log.1")).unwrap();
+    assert_eq!(old, "�".repeat(invalid.len()));
+    let (_, complete, bytes) = collect("exact", exact);
+    assert_eq!(bytes, exact);
+    assert!(complete.files.iter().any(|file| file == "logs/agent.log.1"));
+    for (dir, limit) in [
+        ("one-under", exact - 1),
+        ("raw-would-fit", exact - old.len() + invalid.len()),
+    ] {
+        let (out, _, _) = collect(dir, limit);
+        assert!(
+            std::fs::read_to_string(out.join("logs/agent.log"))
+                .unwrap()
+                .contains("newest")
+        );
+        assert!(!out.join("logs/agent.log.1").exists());
+        let manifest = std::fs::read_to_string(out.join("MANIFEST.txt")).unwrap();
+        assert!(manifest.contains("logs/agent.log.1: omitted for bundle size limit"));
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn rejected_snapshot_content_is_omitted_from_bundle_errors() {
     let root =
         std::env::temp_dir().join(format!("palisade-rejected-snapshot-{}", std::process::id()));

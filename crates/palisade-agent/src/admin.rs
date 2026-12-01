@@ -28,6 +28,8 @@
 
 #![forbid(unsafe_code)]
 
+mod bundle_output;
+
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
@@ -296,10 +298,13 @@ pub struct BundleInputs<'a> {
     pub log_files: usize,
 }
 
+/// Maximum combined file size, including the manifest, in decimal bytes.
+pub const MAX_SUPPORT_BUNDLE_BYTES: usize = 200_000_000;
+
 /// Writes a support bundle into `out`, a directory that must not exist
-/// yet (so an earlier bundle, or anything else, is never overwritten):
-/// `versions.json`, `config.txt`, `health.json` if there is a snapshot,
-/// and the redacted logs under `logs/`, then `MANIFEST.txt`.
+/// yet. The manifest and all files together fit in [`MAX_SUPPORT_BUNDLE_BYTES`].
+/// Versions, configuration, health and retained decision traces have priority
+/// over rotated logs. The manifest records whole files omitted for size.
 ///
 /// # Errors
 ///
@@ -310,33 +315,28 @@ pub fn support_bundle(
     inputs: &BundleInputs<'_>,
     var: impl Fn(&str) -> Option<String>,
 ) -> Result<Bundle, String> {
+    collect_bundle(out, inputs, var, MAX_SUPPORT_BUNDLE_BYTES)
+}
+
+fn collect_bundle(
+    out: &Path,
+    inputs: &BundleInputs<'_>,
+    var: impl Fn(&str) -> Option<String>,
+    limit: usize,
+) -> Result<Bundle, String> {
     use crate::policy_cache::trace_store::{DecisionTraceStore, TRACES_FILE, redact_json_value};
     let redactor = redactor()?;
     create_private_dir(out)?;
-    let mut bundle = Bundle {
-        files: Vec::new(),
-        skipped: Vec::new(),
-    };
-    let write = |name: &str, text: &str, bundle: &mut Bundle| -> Result<(), String> {
-        let path = out.join(name);
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
-        }
-        std::fs::write(&path, text).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
-        bundle.files.push(name.to_owned());
-        Ok(())
-    };
-    write("versions.json", &versions_text(), &mut bundle)?;
-    write(
+    let mut bundle = bundle_output::BundleOutput::new(out, limit);
+    bundle.write("versions.json", &versions_text())?;
+    bundle.write(
         "config.txt",
         &redact(&redactor, &config_text(inputs.loaded, &var)),
-        &mut bundle,
     )?;
     match inputs.data_dir.as_deref().map(crate::health::read_snapshot) {
         Some(Ok(Some(snapshot))) => {
             match serde_json::to_string_pretty(&redact_snapshot(&redactor, &snapshot)) {
-                Ok(json) => write("health.json", &json, &mut bundle)?,
+                Ok(json) => bundle.write("health.json", &json)?,
                 Err(_) => bundle
                     .skipped
                     .push("health.json: cannot serialise snapshot".to_owned()),
@@ -351,32 +351,6 @@ pub fn support_bundle(
             .skipped
             .push("health.json: no data directory on this OS".to_owned()),
     }
-    match &inputs.log_dir {
-        Some(dir) => {
-            for index in 0..inputs.log_files.max(1) {
-                let path = crate::logfile::RotatingFile::path(dir, index);
-                let name = path
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_default();
-                match std::fs::read(&path) {
-                    Ok(bytes) => {
-                        let text = String::from_utf8_lossy(&bytes);
-                        write(
-                            &format!("logs/{name}"),
-                            &redact(&redactor, &text),
-                            &mut bundle,
-                        )?;
-                    }
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(e) => bundle.skipped.push(format!("logs/{name}: {}", e.kind())),
-                }
-            }
-        }
-        None => bundle
-            .skipped
-            .push("logs: the agent logs to standard error only on this OS".to_owned()),
-    }
     if let Some(dir) = inputs.data_dir.as_deref() {
         let now = palisade_proto::events::Timestamp::from_unix_micros(now_micros())
             .unwrap_or(palisade_proto::events::Timestamp::MAX);
@@ -390,27 +364,37 @@ pub fn support_bundle(
                     lines.push_str(&line);
                     lines.push('\n');
                 }
-                write(TRACES_FILE, &lines, &mut bundle)?;
+                bundle.write(TRACES_FILE, &lines)?;
             }
             Ok(None) => {}
             Err(e) => bundle.skipped.push(format!("{TRACES_FILE}: {}", e.kind())),
         }
     }
 
-    let mut manifest = String::from(
-        "Palisade support bundle. Secrets, tokens and keys are removed; the device identity and key are never included.\n\nfiles:\n",
-    );
-    for f in &bundle.files {
-        let _ = writeln!(manifest, "  {f}");
-    }
-    if !bundle.skipped.is_empty() {
-        manifest.push_str("\nskipped:\n");
-        for s in &bundle.skipped {
-            let _ = writeln!(manifest, "  {s}");
+    match &inputs.log_dir {
+        Some(dir) => {
+            for index in 0..inputs.log_files.clamp(1, crate::config::MAX_LOG_FILES) {
+                let path = crate::logfile::RotatingFile::path(dir, index);
+                let name = format!(
+                    "logs/{}",
+                    path.file_name().unwrap_or_default().to_string_lossy()
+                );
+                match bundle.read_log(&path) {
+                    Ok(Some(bytes)) => {
+                        bundle
+                            .write(&name, &redact(&redactor, &String::from_utf8_lossy(&bytes)))?;
+                    }
+                    Ok(None) => bundle.skip_for_limit(&name),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => bundle.skipped.push(format!("{name}: {}", e.kind())),
+                }
+            }
         }
+        None => bundle
+            .skipped
+            .push("logs: the agent logs to standard error only on this OS".to_owned()),
     }
-    write("MANIFEST.txt", &manifest, &mut bundle)?;
-    Ok(bundle)
+    bundle.finish()
 }
 
 /// Maximum size of an offline signed policy bundle accepted by
