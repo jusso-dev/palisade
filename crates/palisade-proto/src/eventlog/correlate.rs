@@ -2,8 +2,9 @@
 //!
 //! The OS code integrity log writes a block or audit decision (3076, 3077)
 //! followed by one signature record (3089) per signature, all with the
-//! same correlation activity ID. The decision says how many signatures
-//! follow (`TotalSignatureCount`). Script hosts do the same in the
+//! same correlation activity ID. The signature record carries the count
+//! (`TotalSignatureCount`) and zero-based index. An unsigned file produces
+//! one companion with count zero. Script hosts do the same in the
 //! rule-collection log (8028, 8029, then 8038 per signature). The
 //! [`Correlator`] holds each decision until all its signatures have
 //! arrived, or until [`DEFAULT_WAIT`] (2 s) has passed, and then releases
@@ -25,7 +26,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::events::{Guid, MAX_SIGNERS};
 use crate::mapping::Record;
@@ -44,7 +45,7 @@ pub struct Pairing {
     pub decisions: &'static [u32],
     /// The signature record's event ID.
     pub signature: u32,
-    /// The decision's field with the signature count.
+    /// The signature-count field on a companion or, for some inputs, the decision.
     pub count_field: &'static str,
 }
 
@@ -68,7 +69,7 @@ pub const SCRIPT_HOSTS: Pairing = Pairing {
 pub struct Group {
     /// The decision, or any other record that needs no correlation.
     pub record: Record,
-    /// Its signature records, in arrival order.
+    /// Its signature records, ordered by signature index.
     pub signatures: Vec<Record>,
     /// Whether the group was released before every announced signature
     /// arrived (time out, or the pending table was full).
@@ -82,6 +83,10 @@ pub struct CorrelatorStats {
     pub orphan_signatures: u64,
     /// Signature records past a group's limit.
     pub excess_signatures: u64,
+    /// Replayed signatures with an index already present in the same group.
+    pub duplicate_signatures: u64,
+    /// Companions with missing, inconsistent or out-of-range count/index fields.
+    pub invalid_signatures: u64,
     /// Groups released early because the table was full.
     pub evicted: u64,
     /// Groups released incomplete after the wait.
@@ -101,7 +106,8 @@ impl Group {
 
 struct Pending {
     decision: Option<Record>,
-    signatures: Vec<Record>,
+    signatures: BTreeMap<u32, Record>,
+    companion_count: Option<u32>,
     deadline: u64,
 }
 
@@ -110,7 +116,7 @@ pub struct Correlator {
     pairing: Pairing,
     wait: u64,
     pending: BTreeMap<Guid, Pending>,
-    order: VecDeque<(u64, Guid)>,
+    order: BTreeSet<(u64, Guid)>,
     stats: CorrelatorStats,
 }
 
@@ -131,7 +137,7 @@ impl Correlator {
             pairing,
             wait,
             pending: BTreeMap::new(),
-            order: VecDeque::new(),
+            order: BTreeSet::new(),
             stats: CorrelatorStats::default(),
         }
     }
@@ -158,14 +164,17 @@ impl Correlator {
             out.push(Group::alone(record));
             return out;
         }
-        let Some(activity) = record.activity_id else {
+        let Some(activity) = record
+            .activity_id
+            .filter(|id| *id != Guid::from_bytes([0; 16]))
+        else {
             if is_signature {
                 // A signature record with no activity ID can never be
                 // matched.
                 self.stats.orphan_signatures += 1;
             } else {
                 // Nor can a decision's signatures: release it as it is.
-                let incomplete = announced(&self.pairing, &record) > 0;
+                let incomplete = number(&record, self.pairing.count_field) != Some(0);
                 out.push(Group {
                     incomplete,
                     ..Group::alone(record)
@@ -173,56 +182,67 @@ impl Correlator {
             }
             return out;
         };
-        if is_decision && announced(&self.pairing, &record) == 0 {
-            // No signatures announced: nothing to wait for.
-            out.push(Group::alone(record));
-            return out;
-        }
+        let signature = if is_signature {
+            let Some(position) =
+                signature_position(&record, self.pairing.count_field, &mut self.stats)
+            else {
+                return out;
+            };
+            Some(position)
+        } else {
+            None
+        };
         if !self.pending.contains_key(&activity) {
             if self.pending.len() >= MAX_PENDING
                 && let Some(g) = self.evict_oldest()
             {
                 out.push(g);
             }
+            let deadline = now.saturating_add(self.wait);
             self.pending.insert(
                 activity,
                 Pending {
                     decision: None,
-                    signatures: Vec::new(),
-                    deadline: now.saturating_add(self.wait),
+                    signatures: BTreeMap::new(),
+                    companion_count: None,
+                    deadline,
                 },
             );
-            self.order
-                .push_back((now.saturating_add(self.wait), activity));
+            self.order.insert((deadline, activity));
         }
         let Some(p) = self.pending.get_mut(&activity) else {
             return out;
         };
-        if is_decision {
-            if let Some(previous) = p.decision.replace(record) {
-                // A second decision with the same activity ID: release the
-                // first as it is, so neither is lost.
-                out.push(Group {
-                    record: previous,
-                    signatures: Vec::new(),
-                    incomplete: true,
-                });
+        if let Some((count, index)) = signature {
+            if p.companion_count.is_some_and(|previous| previous != count) {
+                self.stats.invalid_signatures += 1;
+            } else if let std::collections::btree_map::Entry::Vacant(entry) =
+                p.signatures.entry(index)
+            {
+                p.companion_count = Some(count);
+                entry.insert(record);
+            } else {
+                self.stats.duplicate_signatures += 1;
             }
-        } else if p.signatures.len() < MAX_SIGNERS {
-            p.signatures.push(record);
-        } else {
-            self.stats.excess_signatures += 1;
-        }
-        if let Some(count) = p.decision.as_ref().map(|d| announced(&self.pairing, d))
-            && p.signatures.len() >= count
-            && let Some(done) = self.pending.remove(&activity)
-            && let Some(record) = done.decision
-        {
+        } else if let Some(previous) = p.decision.replace(record) {
+            // A second decision cannot own signatures already attributed to the first.
             out.push(Group {
-                record,
-                signatures: done.signatures,
-                incomplete: false,
+                record: previous,
+                signatures: std::mem::take(&mut p.signatures).into_values().collect(),
+                incomplete: true,
             });
+            p.companion_count = None;
+        }
+        if let Some(decision) = p.decision.as_ref() {
+            let count = p
+                .companion_count
+                .or_else(|| number(decision, self.pairing.count_field));
+            if count.is_some_and(|n| p.signatures.len() as u64 >= u64::from(n))
+                && let Some(mut group) = self.release(activity)
+            {
+                group.incomplete = false;
+                out.push(group);
+            }
         }
         out
     }
@@ -230,17 +250,9 @@ impl Correlator {
     /// Releases the groups whose wait has ended by `now`.
     pub fn expire(&mut self, now: u64) -> Vec<Group> {
         let mut out = Vec::new();
-        while let Some(&(deadline, activity)) = self.order.front() {
+        while let Some(&(deadline, activity)) = self.order.first() {
             if deadline > now {
                 break;
-            }
-            self.order.pop_front();
-            let still_pending = self
-                .pending
-                .get(&activity)
-                .is_some_and(|p| p.deadline == deadline);
-            if !still_pending {
-                continue;
             }
             if let Some(g) = self.release(activity) {
                 self.stats.timed_out += 1;
@@ -258,25 +270,18 @@ impl Correlator {
     }
 
     fn evict_oldest(&mut self) -> Option<Group> {
-        while let Some((deadline, activity)) = self.order.pop_front() {
-            if self
-                .pending
-                .get(&activity)
-                .is_some_and(|p| p.deadline == deadline)
-            {
-                self.stats.evicted += 1;
-                return self.release(activity);
-            }
-        }
-        None
+        let (_, activity) = *self.order.first()?;
+        self.stats.evicted += 1;
+        self.release(activity)
     }
 
     fn release(&mut self, activity: Guid) -> Option<Group> {
         let p = self.pending.remove(&activity)?;
+        self.order.remove(&(p.deadline, activity));
         match p.decision {
             Some(record) => Some(Group {
                 record,
-                signatures: p.signatures,
+                signatures: p.signatures.into_values().collect(),
                 incomplete: true,
             }),
             None => {
@@ -290,15 +295,39 @@ impl Correlator {
     }
 }
 
-/// The signature count `decision` announces, capped at the schema's
-/// limit. A missing or unreadable count is 0: nothing can be waited for.
-fn announced(pairing: &Pairing, decision: &Record) -> usize {
-    decision
-        .fields
-        .get(pairing.count_field)
-        .and_then(|v| v.trim().parse::<usize>().ok())
-        .unwrap_or(0)
-        .min(MAX_SIGNERS)
+/// Numeric event-data values can be decimal or prefixed hexadecimal.
+fn number(record: &Record, field: &str) -> Option<u32> {
+    let raw = record.fields.get(field)?.trim();
+    match raw.strip_prefix("0x").or_else(|| raw.strip_prefix("0X")) {
+        Some(hex) => u32::from_str_radix(hex, 16).ok(),
+        None if raw.bytes().all(|b| b.is_ascii_digit()) => raw.parse().ok(),
+        None => None,
+    }
+}
+
+/// Validate the companion before it can occupy a pending slot or evict a decision.
+fn signature_position(
+    record: &Record,
+    count_field: &str,
+    stats: &mut CorrelatorStats,
+) -> Option<(u32, u32)> {
+    let Some(count) = number(record, count_field) else {
+        stats.invalid_signatures += 1;
+        return None;
+    };
+    if u64::from(count) > MAX_SIGNERS as u64 {
+        stats.excess_signatures += 1;
+        return None;
+    }
+    if count == 0 {
+        // The unsigned marker carries a hash; no signer index is required.
+        return Some((0, 0));
+    }
+    if let Some(index) = number(record, "Signature").filter(|&i| i < count) {
+        return Some((count, index));
+    }
+    stats.invalid_signatures += 1;
+    None
 }
 
 /// A token bucket: at most `rate` records a second, with bursts of up to
@@ -385,8 +414,12 @@ mod tests {
         rec(3076, Some(activity), &[("TotalSignatureCount", count)])
     }
 
-    fn sig(activity: u8, index: &str) -> Record {
-        rec(3089, Some(activity), &[("Signature", index)])
+    fn sig(activity: u8, index: &str, count: &str) -> Record {
+        rec(
+            3089,
+            Some(activity),
+            &[("Signature", index), ("TotalSignatureCount", count)],
+        )
     }
 
     fn c() -> Correlator {
@@ -397,8 +430,8 @@ mod tests {
     fn a_decision_waits_for_every_signature() {
         let mut c = c();
         assert!(c.push(decision(1, "2"), 0).is_empty());
-        assert!(c.push(sig(1, "1"), 10).is_empty());
-        let out = c.push(sig(1, "2"), 20);
+        assert!(c.push(sig(1, "0", "2"), 10).is_empty());
+        let out = c.push(sig(1, "1", "2"), 20);
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].signatures.len(), 2);
         assert!(!out[0].incomplete);
@@ -409,7 +442,7 @@ mod tests {
     #[test]
     fn signatures_may_come_first() {
         let mut c = c();
-        assert!(c.push(sig(1, "1"), 0).is_empty());
+        assert!(c.push(sig(1, "0", "1"), 0).is_empty());
         let out = c.push(decision(1, "1"), 5);
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].signatures.len(), 1);
@@ -419,7 +452,7 @@ mod tests {
     fn a_missing_signature_times_out_incomplete() {
         let mut c = c();
         c.push(decision(1, "3"), 0);
-        c.push(sig(1, "1"), 1);
+        c.push(sig(1, "0", "3"), 1);
         assert!(c.expire(DEFAULT_WAIT - 1).is_empty());
         let out = c.expire(DEFAULT_WAIT);
         assert_eq!(out.len(), 1);
@@ -441,16 +474,17 @@ mod tests {
         // A decision without an activity ID cannot be paired.
         let out = c.push(rec(3077, None, &[("TotalSignatureCount", "1")]), 0);
         assert_eq!(out.len(), 1);
-        // A decision announcing no signatures passes at once.
-        for count in ["0", "x"] {
-            let out = c.push(decision(5, count), 0);
-            assert_eq!(out.len(), 1);
-            assert!(!out[0].incomplete);
-        }
+        // An explicit decision count remains supported. An unreadable count
+        // waits for the companion and, if absent, counts as incomplete.
+        let out = c.push(decision(5, "0"), 0);
+        assert_eq!(out.len(), 1);
+        assert!(!out[0].incomplete);
+        assert!(c.push(decision(5, "x"), 0).is_empty());
+        assert!(c.flush()[0].incomplete);
         // A signature with no activity ID, or whose decision never comes.
         assert!(c.push(rec(3089, None, &[]), 0).is_empty());
-        c.push(sig(7, "1"), 0);
-        c.push(sig(7, "2"), 0);
+        c.push(sig(7, "0", "2"), 0);
+        c.push(sig(7, "1", "2"), 0);
         assert!(c.expire(DEFAULT_WAIT).is_empty());
         assert_eq!(c.stats().orphan_signatures, 3);
     }
@@ -462,7 +496,7 @@ mod tests {
         let out = c.push(decision(1, "1"), 1);
         assert_eq!(out.len(), 1);
         assert!(out[0].incomplete);
-        let out = c.push(sig(1, "1"), 2);
+        let out = c.push(sig(1, "0", "1"), 2);
         assert_eq!(out.len(), 1);
     }
 
@@ -470,14 +504,9 @@ mod tests {
     fn limits_are_counted() {
         let mut c = c();
         c.push(decision(1, "999"), 0);
-        for i in 0..=MAX_SIGNERS {
-            let out = c.push(sig(1, &i.to_string()), 1);
-            if i + 1 == MAX_SIGNERS {
-                assert_eq!(out.len(), 1, "the count is capped at the schema limit");
-            }
-        }
-        // The 65th signature starts an orphan group of its own.
-        assert_eq!(c.pending(), 1);
+        assert!(c.push(sig(1, "0", "999"), 1).is_empty());
+        assert_eq!(c.stats().excess_signatures, 1);
+        assert!(c.expire(DEFAULT_WAIT)[0].incomplete);
         let mut c = Correlator::new(CODE_INTEGRITY, DEFAULT_WAIT);
         for i in 0..MAX_PENDING {
             let n = u8::try_from(i % 200).unwrap();
@@ -495,19 +524,59 @@ mod tests {
     }
 
     #[test]
-    fn excess_signatures_are_counted() {
+    fn bad_and_replayed_companions_do_not_complete_or_lose_the_decision() {
         let mut c = c();
-        for i in 0..=MAX_SIGNERS {
-            c.push(sig(1, &i.to_string()), 0);
+        assert!(c.push(sig(2, "0", "bad"), 0).is_empty());
+        assert_eq!(c.pending(), 0);
+        assert!(c.push(rec(3076, Some(1), &[]), 0).is_empty());
+        for (index, count) in [("0", "2"), ("0", "2"), ("2", "2"), ("1", "3"), ("1", "bad")] {
+            assert!(c.push(sig(1, index, count), 0).is_empty());
         }
-        assert_eq!(c.stats().excess_signatures, 1);
+        assert_eq!(c.stats().duplicate_signatures, 1);
+        assert_eq!(c.stats().invalid_signatures, 4);
+        let out = c.push(sig(1, "1", "2"), 10);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].signatures.len(), 2);
+        assert!(!out[0].incomplete);
+        assert!(c.order.is_empty());
+    }
+
+    #[test]
+    fn an_unsigned_companion_without_an_index_completes_either_arrival_order() {
+        for first in [true, false] {
+            let mut c = c();
+            let decision = rec(3076, Some(1), &[]);
+            let unsigned = rec(
+                3089,
+                Some(1),
+                &[("TotalSignatureCount", "0"), ("Hash", "01")],
+            );
+            let (a, b) = if first {
+                (decision, unsigned)
+            } else {
+                (unsigned, decision)
+            };
+            assert!(c.push(a, 0).is_empty());
+            let out = c.push(b, 9);
+            assert_eq!(out.len(), 1);
+            assert_eq!(out[0].signatures[0].fields["Hash"], "01");
+            assert!(!out[0].incomplete);
+            assert!(c.flush().is_empty());
+        }
     }
 
     #[test]
     fn script_host_pairing_works_the_same() {
         let mut c = Correlator::new(SCRIPT_HOSTS, DEFAULT_WAIT);
         c.push(rec(8028, Some(1), &[("TotalSignatureCount", "1")]), 0);
-        let out = c.push(rec(8038, Some(1), &[]), 1);
+        let out = c.push(
+            rec(
+                8038,
+                Some(1),
+                &[("TotalSignatureCount", "1"), ("Signature", "0")],
+            ),
+            1,
+        );
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].record.event_id, 8028);
     }
