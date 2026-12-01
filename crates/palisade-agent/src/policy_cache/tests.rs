@@ -47,6 +47,7 @@ use crate::subsystem::Health;
 use arc_swap::ArcSwap;
 
 mod crash;
+mod explain_pid;
 
 // ---------------------------------------------------------------------------
 // Fixtures

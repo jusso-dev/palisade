@@ -142,7 +142,7 @@ Usage: palisade-agent (--console | --service) [--config <path>]
        palisade-agent --seal-image
        palisade-agent --unlock-stop=<token> | --unlock-uninstall=<token>
        palisade-agent --status [--json] | --show-config [--config <path>]
-       palisade-agent --explain <file> [--user <sid>] [--json] [--config <path>]
+       palisade-agent --explain <file|pid> [--user <sid>] [--json] [--config <path>]
        palisade-agent --policy-import <bundle> [--config <path>]
        palisade-agent --support-bundle <dir> [--config <path>]
        palisade-agent --help | --version
@@ -175,8 +175,9 @@ Modes:
                      minute) and exit 0 healthy, 1 degraded, 3 unhealthy
                      or unprotected, 4 unknown (no recent check).
   --show-config      Print the effective configuration, secrets redacted.
-  --explain <file>   Explain what the active policy decides for <file>,
-                     including matching rules and recent 24h traces (#61, #67).
+  --explain <file|pid>
+                     Explain a file or a running Windows process. A bare
+                     decimal selects a PID. Use a path for a numeric filename.
   --policy-import <bundle>
                      Verify and activate an offline signed policy bundle (#61).
   --support-bundle <dir>
@@ -252,10 +253,10 @@ Options:
 ```text
 Explain the installed policy's decision for a file
 
-Usage: pal agent explain [OPTIONS] <FILE>
+Usage: pal agent explain [OPTIONS] <FILE_OR_PID>
 
 Arguments:
-  <FILE>  File to evaluate
+  <FILE_OR_PID>  File path, or a decimal PID of a running Windows process
 
 Options:
       --user <SID>       Evaluate for this Windows user SID, without recording a hypothetical decision
@@ -269,10 +270,10 @@ Options:
 ```text
 Explain the active policy decision for a file and record its redacted trace
 
-Usage: pal explain [OPTIONS] <FILE>
+Usage: pal explain [OPTIONS] <FILE_OR_PID>
 
 Arguments:
-  <FILE>  File to evaluate
+  <FILE_OR_PID>  File path, or a decimal PID of a running Windows process
 
 Options:
       --user <SID>       Evaluate for this Windows user SID, without recording a hypothetical decision

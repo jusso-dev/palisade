@@ -20,6 +20,11 @@ use crate::platform::nt::{self, Record};
 #[derive(Clone, Copy, Debug, Default)]
 pub struct WindowsProcesses;
 
+/// Process diagnostics honor the installed policy's command-line capture setting.
+pub(crate) struct DiagnosticProcesses {
+    pub(crate) command_line: bool,
+}
+
 /// Opens `pid`, if it is still running.
 pub(super) fn open_running(pid: u32) -> Result<Process> {
     let process = Process::open(pid).map_err(|e| os_error(&e, "open process"))?;
@@ -61,8 +66,8 @@ pub(super) fn open_key(key: ProcessKey) -> Result<Process> {
 /// that it is still running: a process that exited while it was read is
 /// [`ErrorKind::NotFound`](palisade_core::platform::ErrorKind::NotFound),
 /// whether the reads succeeded or failed.
-fn record(process: &Process, key: ProcessKey) -> Result<ProcessRecord> {
-    let read = read_record(process, key);
+fn record(process: &Process, key: ProcessKey, command_line: bool) -> Result<ProcessRecord> {
+    let read = read_record(process, key, command_line);
     if process
         .has_exited()
         .map_err(|e| os_error(&e, "process state"))?
@@ -75,7 +80,7 @@ fn record(process: &Process, key: ProcessKey) -> Result<ProcessRecord> {
     read
 }
 
-fn read_record(process: &Process, key: ProcessKey) -> Result<ProcessRecord> {
+fn read_record(process: &Process, key: ProcessKey, command_line: bool) -> Result<ProcessRecord> {
     let basic = process
         .basic_information()
         .map_err(|e| os_error(&e, "process basic information"))?;
@@ -84,13 +89,17 @@ fn read_record(process: &Process, key: ProcessKey) -> Result<ProcessRecord> {
         .image_path()
         .map_err(|e| os_error(&e, "process image path"))?;
     // Only the command line may be missing: protected processes refuse it.
-    let command_line = match process.command_line() {
-        Ok(raw) => Some(nt::unicode_string(
-            Record::new(&raw.bytes, raw.base),
-            "command line",
-        )?),
-        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => None,
-        Err(e) => return Err(os_error(&e, "process command line")),
+    let command_line = if command_line {
+        match process.command_line() {
+            Ok(raw) => Some(nt::unicode_string(
+                Record::new(&raw.bytes, raw.base),
+                "command line",
+            )?),
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => None,
+            Err(e) => return Err(os_error(&e, "process command line")),
+        }
+    } else {
+        None
     };
     Ok(ProcessRecord {
         key,
@@ -105,13 +114,24 @@ fn read_record(process: &Process, key: ProcessKey) -> Result<ProcessRecord> {
 
 impl ProcessInfo for WindowsProcesses {
     fn by_pid(&self, pid: u32) -> Result<ProcessRecord> {
-        let process = open_running(pid)?;
-        let key = key_of(&process, pid)?;
-        record(&process, key)
+        DiagnosticProcesses { command_line: true }.by_pid(pid)
     }
 
     fn get(&self, key: ProcessKey) -> Result<ProcessRecord> {
         let process = open_key(key)?;
-        record(&process, key)
+        record(&process, key, true)
+    }
+}
+
+impl ProcessInfo for DiagnosticProcesses {
+    fn by_pid(&self, pid: u32) -> Result<ProcessRecord> {
+        let process = open_running(pid)?;
+        let key = key_of(&process, pid)?;
+        record(&process, key, self.command_line)
+    }
+
+    fn get(&self, key: ProcessKey) -> Result<ProcessRecord> {
+        let process = open_key(key)?;
+        record(&process, key, false)
     }
 }

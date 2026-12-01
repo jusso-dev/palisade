@@ -112,6 +112,80 @@ fn agent() -> Command {
 }
 
 #[test]
+#[cfg(windows)]
+fn explain_pid_of_an_owned_windows_fixture_process() {
+    use palisade_agent::platform::windows::WindowsIdentity;
+    use palisade_core::platform::IdentityProvider as _;
+    use std::{path::PathBuf, process::Stdio};
+    let caller = WindowsIdentity::new().current().unwrap();
+    let allowed = caller.user_sid == "S-1-5-18"
+        || caller
+            .groups
+            .iter()
+            .any(|g| g.sid == "S-1-5-32-544" && !g.deny_only);
+    let root = std::env::var_os("SystemRoot").unwrap();
+    let cmd = PathBuf::from(&root).join("System32").join("cmd.exe");
+    let dir = std::env::temp_dir().join(format!("palisade-pid-fixture-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let config = dir.join("agent.toml");
+    std::fs::write(&config, "").unwrap();
+    // The child waits on our private stdin pipe. It receives no commands.
+    let mut child = Command::new(&cmd)
+        .args(["/D", "/Q", "/K"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let pid = child.id();
+    let response = agent()
+        .env_clear()
+        .env("SystemRoot", root)
+        .env("PALISADE_DATA_DIR", &dir)
+        .args(["--explain", &pid.to_string(), "--json", "--config"])
+        .arg(config)
+        .output();
+    let _ = child.kill();
+    child.wait().unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+    let response = response.unwrap();
+    if allowed {
+        assert!(
+            response.status.success(),
+            "{}",
+            String::from_utf8_lossy(&response.stderr)
+        );
+        let result: serde_json::Value = serde_json::from_slice(&response.stdout).unwrap();
+        assert_eq!(result["process"]["pid"], pid);
+        assert!(result["process"]["created_us"].as_i64().unwrap() > 0);
+        assert!(
+            result["path"]
+                .as_str()
+                .unwrap()
+                .to_ascii_lowercase()
+                .ends_with("\\cmd.exe")
+        );
+        assert_eq!(result["trace"]["level"], "full");
+    } else {
+        assert!(!response.status.success());
+        assert!(response.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&response.stderr).contains("Administrators"));
+    }
+}
+
+#[test]
+#[cfg(not(windows))]
+fn explain_pid_requires_windows() {
+    let response = agent()
+        .args(["--explain", "42", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(response.status.code(), Some(1));
+    assert!(response.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&response.stderr).contains("require Windows"));
+}
+
+#[test]
 fn binary_help_version_and_usage_errors() {
     let help = agent().arg("--help").output().unwrap();
     assert!(help.status.success());

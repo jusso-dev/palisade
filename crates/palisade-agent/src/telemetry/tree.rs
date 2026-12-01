@@ -84,6 +84,27 @@ pub struct TokenFacts {
     pub elevated: Option<bool>,
 }
 
+#[cfg(any(windows, test))]
+impl TokenFacts {
+    /// Reads the OS token using a PID and its verified creation time.
+    pub(crate) fn read(
+        identity: &dyn palisade_core::platform::IdentityProvider,
+        key: ProcessKey,
+    ) -> palisade_core::platform::Result<Self> {
+        let t = identity.token(key)?;
+        Ok(Self {
+            directory: identity.directory_groups(&t.user_sid).ok().flatten(),
+            user_sid: Some(t.user_sid),
+            groups: Some(t.groups),
+            session_id: Some(t.session_id),
+            session_kind: Some(t.session_kind),
+            integrity: Some(t.integrity),
+            elevation: Some(t.elevation),
+            elevated: Some(t.elevated),
+        })
+    }
+}
+
 /// One process.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProcInfo {
