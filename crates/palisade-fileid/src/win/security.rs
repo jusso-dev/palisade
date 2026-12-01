@@ -8,7 +8,7 @@
 //! - [`access_check`]: the rights a synthetic token of chosen SIDs is
 //!   granted on a descriptor, by the OS's own access check
 //!   (`AuthzAccessCheck`). It is the authoritative answer on Windows, and
-//!   [`crate::win::access::cross_check_writability`] compares it with the
+//!   `win::access::cross_check_writability` compares it with the
 //!   portable evaluator.
 //! - [`set_security_sddl`]: replaces a file's DACL, and its owner when the
 //!   SDDL names one, from SDDL text, for building test fixtures and for the
@@ -250,6 +250,115 @@ pub fn set_security_sddl(file: &File, sddl: &str) -> io::Result<()> {
         ));
     }
     Ok(())
+}
+
+/// The user SID of the process token, including when running as a service.
+pub fn process_user_sid() -> io::Result<Sid> {
+    use windows_sys::Win32::Security::{GetLengthSid, GetTokenInformation, TokenUser};
+    use windows_sys::Win32::System::SystemServices::SE_TOKEN_USER;
+
+    // GetCurrentProcessToken() is an inline Windows SDK function returning
+    // this pseudo-handle. It grants TOKEN_QUERY and needs no CloseHandle.
+    let token = (-4_isize) as windows_sys::Win32::Foundation::HANDLE;
+    let mut user = SE_TOKEN_USER::default();
+    let mut used = 0;
+    // SAFETY: SE_TOKEN_USER holds a TOKEN_USER and the largest possible SID.
+    // Both output pointers refer to writable locals for the entire call.
+    let ok = unsafe {
+        GetTokenInformation(
+            token,
+            TokenUser,
+            (&raw mut user).cast(),
+            u32::try_from(size_of::<SE_TOKEN_USER>()).unwrap_or(0),
+            &raw mut used,
+        )
+    };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: TokenUser succeeded. Its User.Sid points to the valid SID in
+    // the buffer above. Copy it before that buffer goes out of scope.
+    let bytes = unsafe {
+        let sid = user.Anonymous1.User.Sid;
+        std::slice::from_raw_parts(sid.cast::<u8>(), GetLengthSid(sid) as usize)
+    };
+    Sid::from_bytes(bytes)
+        .map(|(sid, _)| sid)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+}
+
+/// Reads a descriptor only if the volume enforces persistent ACLs.
+/// Some filesystems synthesize a descriptor even without ACL support.
+pub fn read_persistent_descriptor(file: &File) -> io::Result<Vec<u8>> {
+    use windows_sys::Win32::Storage::FileSystem::GetVolumeInformationByHandleW;
+    use windows_sys::Win32::System::SystemServices::FILE_PERSISTENT_ACLS;
+    let mut flags = 0;
+    // SAFETY: borrow the open handle and a writable flags word. All other
+    // outputs are optional and omitted, with zero-sized string buffers.
+    let ok = unsafe {
+        GetVolumeInformationByHandleW(
+            file.as_raw_handle(),
+            std::ptr::null_mut(),
+            0,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &raw mut flags,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if flags & FILE_PERSISTENT_ACLS == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "volume lacks persistent ACLs",
+        ));
+    }
+    read_descriptor(file)
+}
+
+/// Creates a new file for writing, with the supplied security descriptor
+/// in force from creation. Fails if the path already exists.
+pub fn create_file_with_sddl(path: &std::path::Path, sddl: &str) -> io::Result<File> {
+    use std::os::windows::{ffi::OsStrExt as _, io::FromRawHandle as _};
+    use windows_sys::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
+    use windows_sys::Win32::Storage::FileSystem::{CREATE_NEW, CreateFileW, FILE_ATTRIBUTE_NORMAL};
+
+    let descriptor = SddlDescriptor::parse(sddl)?;
+    let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    if wide.contains(&0) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "path contains a NUL",
+        ));
+    }
+    wide.push(0);
+    let attributes = SECURITY_ATTRIBUTES {
+        nLength: u32::try_from(size_of::<SECURITY_ATTRIBUTES>()).unwrap_or(0),
+        lpSecurityDescriptor: descriptor.ptr(),
+        bInheritHandle: 0,
+    };
+    // SAFETY: the path is NUL-terminated and the descriptor and attributes
+    // live through the call. No template handle or sharing is requested.
+    let handle = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            GENERIC_READ | GENERIC_WRITE,
+            0,
+            &raw const attributes,
+            CREATE_NEW,
+            FILE_ATTRIBUTE_NORMAL,
+            std::ptr::null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: CreateFileW returned a new owned handle for this File to close.
+    Ok(unsafe { File::from_raw_handle(handle) })
 }
 
 /// The account name of `sid`, as `DOMAIN\name` (or just `name` when there
