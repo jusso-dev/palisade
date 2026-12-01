@@ -174,8 +174,30 @@ impl DevServer {
         settings: EnrolSettings,
         clock: Arc<dyn Clock + Send + Sync>,
     ) -> Result<Self, AuthorityError> {
+        Self::create_with_update_source(dir, server_names, settings, clock, None)
+    }
+
+    /// Builds a development server with an optional operator-pinned release source.
+    /// Valid releases are reverified on every start. A rejected candidate is
+    /// excluded from offers and downloads while other releases remain available.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::create`], or if the configured source or its pinned root is invalid.
+    pub fn create_with_update_source(
+        dir: &Path,
+        server_names: &[DnsName],
+        settings: EnrolSettings,
+        clock: Arc<dyn Clock + Send + Sync>,
+        source: Option<&Path>,
+    ) -> Result<Self, AuthorityError> {
         let now: Timestamp = clock.now();
-        let dev = Authority::generate(now, server_names)?;
+        let updates = Arc::new(crate::update::MemoryUpdateStore::default());
+        let pointer = source
+            .map(|path| crate::update::source::load(&updates, path, now))
+            .transpose()
+            .map_err(AuthorityError)?;
+        let dev = Authority::generate_with_update_root(now, server_names, pointer)?;
         std::fs::create_dir_all(dir)
             .map_err(|e| AuthorityError(format!("cannot create {}: {e}", dir.display())))?;
         let cert_file = dir.join("server.crt");
@@ -330,7 +352,6 @@ impl DevServer {
         let review = Arc::new(crate::recommend::review::store::MemoryReview::default());
         let inbox = Arc::new(crate::inbox::store::MemoryInbox::default());
         let hits = Arc::new(crate::analytics::routes::MemoryHitStore::default());
-        let updates = Arc::new(crate::update::MemoryUpdateStore::default());
         service.set_updates(Arc::clone(&updates));
         Ok(Self {
             service,

@@ -33,15 +33,20 @@ struct Env {
 }
 
 async fn start() -> Env {
-    let dir = temp_dir("enrol");
+    start_with_updates(&temp_dir("enrol"), None).await
+}
+
+async fn start_with_updates(dir: &std::path::Path, source: Option<&std::path::Path>) -> Env {
     let [admin, agent] = free_ports();
-    let dev = DevServer::create(
-        &dir,
+    let dev = DevServer::create_with_update_source(
+        dir,
         &[DnsName::from_str("localhost").unwrap()],
         EnrolSettings {
             checkin_url: Some(format!("https://localhost:{agent}")),
             ..EnrolSettings::default()
         },
+        Arc::new(SystemClock),
+        source,
     )
     .unwrap();
     let toml = format!(
@@ -2448,22 +2453,17 @@ async fn certificate_renewal_rotates_mtls_and_unlock_wiring_flows_over_checkin()
     env.running.shutdown().await;
 }
 
-#[tokio::test]
-async fn update_rollout_offers_on_checkin_serves_mtls_artefacts_and_records_history() {
+const LAST_GOOD_PACKAGE: &[u8] = b"known good MSI fixture";
+const CANDIDATE_PACKAGE: &[u8] = &[0x5A; 1024];
+
+fn write_update_source(dir: &std::path::Path) -> palisade_proto::pki::UpdateRootPointer {
     use palisade_proto::pki::{
         KeyPurpose, SignatureAlgorithm, Signer as _, SoftwareSigner, UpdateRootPointer,
     };
     use palisade_proto::update::{
-        Arch, Channel, PATH_UPDATE_MANIFEST, PATH_UPDATE_PACKAGE, PATH_UPDATE_ROOT, PackageDigests,
-        SignedManifest, UpdateManifest, UpdateReport, UpdateRoot, UpdateState,
+        Arch, Channel, PackageDigests, SignedManifest, UpdateManifest, UpdateRoot,
     };
-    use palisade_server::enrol::EnrolStore as _;
 
-    let env = start().await;
-    let admin = || client(&env, None);
-    let (mtls, device) = enrolled(&env, 81).await;
-
-    // 1. Publish a signed update root, manifest, and installer package into DevServer.updates.
     let mut signer = SoftwareSigner::new();
     let kid = signer
         .generate(
@@ -2478,10 +2478,9 @@ async fn update_rollout_offers_on_checkin_serves_mtls_artefacts_and_records_hist
         version: 1,
         sha256: root_hash,
     };
-    env.dev.updates.set_root(root_bytes, &ptr).unwrap();
+    std::fs::write(dir.join("root.json"), &root_bytes).unwrap();
 
-    let pkg = vec![0x5Au8; 1024];
-    let digests = PackageDigests::of(&pkg);
+    let digests = PackageDigests::of(CANDIDATE_PACKAGE);
     let current = now();
     let issued_at = Timestamp::from_unix_micros(current.unix_micros() - 3_600_000_000).unwrap();
     let expires_at =
@@ -2500,17 +2499,173 @@ async fn update_rollout_offers_on_checkin_serves_mtls_artefacts_and_records_hist
         expires_at,
         release_notes_url: None,
     };
-    let signed = SignedManifest::sign(&manifest, &signer, &[kid]).unwrap();
-    env.dev
-        .updates
-        .publish_release(serde_json::to_vec(&signed).unwrap(), pkg.clone(), current)
+    let candidate = SignedManifest::sign(&manifest, &signer, std::slice::from_ref(&kid))
+        .unwrap()
+        .encode()
         .unwrap();
+    let good = PackageDigests::of(LAST_GOOD_PACKAGE);
+    let previous = SignedManifest::sign(
+        &UpdateManifest {
+            version: "0.1.0".parse().unwrap(),
+            size: good.size,
+            sha256: good.sha256,
+            sha512: good.sha512,
+            ..manifest.clone()
+        },
+        &signer,
+        &[kid],
+    )
+    .unwrap()
+    .encode()
+    .unwrap();
+    std::fs::write(dir.join("previous.json"), &previous).unwrap();
+    std::fs::write(dir.join("previous.msi"), LAST_GOOD_PACKAGE).unwrap();
+    std::fs::write(dir.join("candidate.json"), &candidate).unwrap();
+    std::fs::write(dir.join("candidate.msi"), CANDIDATE_PACKAGE).unwrap();
+    let settings = format!(
+        r#"root = "root.json"
+root_version = 1
+root_sha256 = "{root_hash}"
+
+[[release]]
+manifest = "previous.json"
+manifest_sha256 = "{}"
+package = "previous.msi"
+
+[[release]]
+manifest = "candidate.json"
+manifest_sha256 = "{}"
+package = "candidate.msi"
+"#,
+        palisade_proto::comms::repo::content_sha256(&previous),
+        palisade_proto::comms::repo::content_sha256(&candidate)
+    );
+    std::fs::write(dir.join("updates.toml"), settings).unwrap();
+    ptr
+}
+
+#[test]
+fn update_source_requires_both_operator_pins_and_valid_signatures() {
+    use palisade_proto::comms::repo::content_sha256;
+    use palisade_proto::update::Arch;
+
+    let dir = temp_dir("update-pins");
+    let source = dir.join("updates.toml");
+    write_update_source(&dir);
+    let open = || {
+        DevServer::create_with_update_source(
+            &dir,
+            &[DnsName::from_str("localhost").unwrap()],
+            EnrolSettings::default(),
+            Arc::new(SystemClock),
+            Some(&source),
+        )
+    };
+    let candidate = dir.join("candidate.json");
+    let original = std::fs::read(&candidate).unwrap();
+    // JSON whitespace preserves all signed data but changes the envelope pin.
+    let mut changed = original.clone();
+    changed.push(b' ');
+    std::fs::write(&candidate, changed).unwrap();
+    let check_excluded = |dev: DevServer| {
+        assert!(
+            dev.updates
+                .release("0.2.0".parse().unwrap(), Arch::X86_64)
+                .is_none()
+        );
+        assert!(
+            dev.updates
+                .release("0.1.0".parse().unwrap(), Arch::X86_64)
+                .is_some()
+        );
+    };
+    check_excluded(open().unwrap());
+
+    // A pinned envelope still needs a valid update-signing signature.
+    let mut envelope: serde_json::Value = serde_json::from_slice(&original).unwrap();
+    envelope["signatures"][0]["sig"] = serde_json::Value::String("A".repeat(128));
+    let bad = serde_json::to_vec(&envelope).unwrap();
+    std::fs::write(&candidate, &bad).unwrap();
+    let settings = std::fs::read_to_string(&source).unwrap().replace(
+        &content_sha256(&original).to_string(),
+        &content_sha256(&bad).to_string(),
+    );
+    std::fs::write(&source, settings).unwrap();
+    check_excluded(open().unwrap());
+
+    let root = dir.join("root.json");
+    let mut bytes = std::fs::read(&root).unwrap();
+    bytes.push(b' ');
+    std::fs::write(root, bytes).unwrap();
+    assert!(open().unwrap_err().0.contains("invalid update root"));
+}
+
+#[tokio::test]
+async fn update_source_reverifies_after_restart_and_keeps_the_good_package() {
+    use palisade_proto::update::PATH_UPDATE_PACKAGE;
+    let dir = temp_dir("update-restart");
+    let source = dir.join("updates.toml");
+    write_update_source(&dir);
+    std::fs::write(dir.join("candidate.msi"), &CANDIDATE_PACKAGE[..512]).unwrap();
+    let old = start_with_updates(&dir, Some(&source)).await;
+    let (mtls, _) = enrolled(&old, 80).await;
+    for (version, status) in [("0.1.0", 200), ("0.2.0", 404)] {
+        let r = send(
+            mtls.clone(),
+            old.agent,
+            &get_request(&format!("{PATH_UPDATE_PACKAGE}?version={version}")),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r.status, status);
+        if status == 200 {
+            assert_eq!(r.body.as_bytes(), LAST_GOOD_PACKAGE);
+        }
+    }
+    old.running.shutdown().await;
+
+    // A complete copy can be retried with the same operator pins.
+    std::fs::write(dir.join("candidate.msi"), CANDIDATE_PACKAGE).unwrap();
+    let retried = start_with_updates(&dir, Some(&source)).await;
+    let (client, _) = enrolled(&retried, 80).await;
+    let release = send(
+        client,
+        retried.agent,
+        &get_request(&format!("{PATH_UPDATE_PACKAGE}?version=0.2.0")),
+    )
+    .await
+    .unwrap();
+    assert_eq!(release.status, 200);
+    assert_eq!(release.body.as_bytes(), CANDIDATE_PACKAGE);
+    retried.running.shutdown().await;
+}
+
+#[tokio::test]
+async fn update_rollout_offers_on_checkin_serves_mtls_artefacts_and_records_history() {
+    use palisade_proto::update::{
+        Arch, PATH_UPDATE_MANIFEST, PATH_UPDATE_PACKAGE, PATH_UPDATE_ROOT, PackageDigests,
+        SignedManifest, UpdateReport, UpdateRoot, UpdateState,
+    };
+    use palisade_server::enrol::EnrolStore as _;
+
+    let dir = temp_dir("staged-updates");
+    let ptr = write_update_source(&dir);
+    let env = start_with_updates(&dir, Some(&dir.join("updates.toml"))).await;
+    let mut anchor =
+        TrustAnchor::new(env.dev.authority.root_key().clone(), SkewTolerance::DEFAULT).unwrap();
+    let set = anchor
+        .accept(&env.dev.authority.trust_set(), now())
+        .unwrap();
+    assert_eq!(set.update_root(), Some(ptr));
+    let admin = || client(&env, None);
+    let (mtls, device) = enrolled(&env, 81).await;
 
     // 2. Start a staged rollout via the mounted admin HTTP route.
     let create_body = serde_json::json!({
         "target_version": "0.2.0",
         "arch": "x86_64",
-        "schedule": { "canary_percent": 100, "early_percent": 100, "broad_percent": 100 }
+        "schedule": { "canary_percent": 100, "early_percent": 100, "broad_percent": 100 },
+        "health_gate": { "soak_hours": 0, "min_succeeded": 1, "max_failure_rate_bps": 500, "halt_on_any_rollback": true }
     });
     let r = send(
         admin(),
@@ -2630,6 +2785,81 @@ async fn update_rollout_offers_on_checkin_serves_mtls_artefacts_and_records_hist
     assert_eq!(hist["history"].as_array().unwrap().len(), 1);
     assert_eq!(hist["history"][0]["state"], "succeeded");
     assert_eq!(hist["history"][0]["version"], "0.2.0");
+
+    let rollout_path = format!("/dev/v1/updates/rollouts/{}", offer.rollout);
+    let summary = send(admin(), env.admin, &get_request(&rollout_path))
+        .await
+        .unwrap()
+        .json();
+    assert_eq!(summary["ring"], "early");
+
+    // A wider-ring device retries the same offer, then rolls back. Its open
+    // reservation prevents completion; the terminal report halts further offers.
+    let (second, second_device) = enrolled(&env, 83).await;
+    for _ in 0..2 {
+        let reply = send(second.clone(), env.agent, &post("/v1/checkin", &ci_req))
+            .await
+            .unwrap()
+            .json();
+        assert_eq!(reply["update_offer"]["rollout"], offer.rollout.to_string());
+    }
+    let summary = send(admin(), env.admin, &get_request(&rollout_path))
+        .await
+        .unwrap()
+        .json();
+    assert_eq!(summary["in_flight"], 1);
+    let mut rollback: CheckIn = serde_json::from_slice(&ci_req).unwrap();
+    rollback.update_report = Some(UpdateReport {
+        version: offer.version,
+        state: UpdateState::RolledBack,
+        reason: Some(Text::new("ETW self-test failed").unwrap()),
+    });
+    let rollback_bytes = serde_json::to_vec(&rollback).unwrap();
+    for _ in 0..2 {
+        let reply = send(
+            second.clone(),
+            env.agent,
+            &post("/v1/checkin", &rollback_bytes),
+        )
+        .await
+        .unwrap();
+        assert_eq!(reply.status, 200);
+        assert!(
+            serde_json::from_str::<CheckInResponse>(&reply.body)
+                .unwrap()
+                .update_offer
+                .is_none()
+        );
+    }
+    let summary = send(admin(), env.admin, &get_request(&rollout_path))
+        .await
+        .unwrap()
+        .json();
+    assert_eq!(summary["status"]["state"], "halted");
+    assert_eq!(summary["rolled_back"], 1);
+    assert_eq!(summary["in_flight"], 0);
+    let history = send(
+        admin(),
+        env.admin,
+        &get_request(&format!(
+            "/dev/v1/updates/devices/{}/history",
+            second_device.0
+        )),
+    )
+    .await
+    .unwrap()
+    .json();
+    assert_eq!(history["history"].as_array().unwrap().len(), 1);
+    assert_eq!(history["history"][0]["state"], "rolled_back");
+    let good_package = send(
+        second,
+        env.agent,
+        &get_request(&format!("{PATH_UPDATE_PACKAGE}?version=0.1.0")),
+    )
+    .await
+    .unwrap();
+    assert_eq!(good_package.status, 200);
+    assert_eq!(good_package.body.as_bytes(), LAST_GOOD_PACKAGE);
 
     // 6. Revoking the device immediately blocks update artefact endpoints on the agent listener.
     assert!(env.dev.store.revoke_device(device));

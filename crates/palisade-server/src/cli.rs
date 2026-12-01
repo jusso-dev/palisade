@@ -74,24 +74,7 @@ enum Command {
     /// listener) on loopback with an in-memory store. Prints the
     /// registration code and the CA pin for the agent, and appends uploaded
     /// events to DIR/events.jsonl. Enrolments are ephemeral (#223, #334).
-    DevServer {
-        /// Where to write the TLS files and the server configuration.
-        dir: PathBuf,
-        /// The admin listener port (enrolment).
-        #[arg(long, default_value_t = 8443)]
-        admin_port: u16,
-        /// The agent listener port (check-in).
-        #[arg(long, default_value_t = 8444)]
-        agent_port: u16,
-        /// Optional policy document (JSON) or canonical CBOR bundle to sign
-        /// and publish for the development group at startup (#451).
-        #[arg(long, value_name = "PATH")]
-        policy: Option<PathBuf>,
-        #[command(flatten)]
-        databases: DevDatabases,
-        #[command(flatten)]
-        catalogue: DevCatalogue,
-    },
+    DevServer(DevServerArgs),
     /// Development only: print a single-use break-glass unlock token (#222)
     /// for DEVICE, valid for an hour, signed with the unlock key a
     /// `dev-server` wrote to DIR. Its trust set lists that key.
@@ -105,6 +88,29 @@ enum Command {
         #[arg(long, value_delimiter = ',', required = true)]
         op: Vec<String>,
     },
+}
+
+#[derive(Debug, clap::Args)]
+struct DevServerArgs {
+    /// Where to write the TLS files and the server configuration.
+    dir: PathBuf,
+    /// The admin listener port (enrolment).
+    #[arg(long, default_value_t = 8443)]
+    admin_port: u16,
+    /// The agent listener port (check-in).
+    #[arg(long, default_value_t = 8444)]
+    agent_port: u16,
+    /// Optional policy document (JSON) or canonical CBOR bundle to sign
+    /// and publish for the development group at startup (#451).
+    #[arg(long, value_name = "PATH")]
+    policy: Option<PathBuf>,
+    #[command(flatten)]
+    databases: DevDatabases,
+    #[command(flatten)]
+    catalogue: DevCatalogue,
+    /// Operator-owned TOML file pinning the dev update root and staged releases.
+    #[arg(long, value_name = "PATH")]
+    update_source: Option<PathBuf>,
 }
 
 #[derive(Debug, clap::Args)]
@@ -264,21 +270,7 @@ pub fn run() -> ExitCode {
             );
             Ok(ExitCode::SUCCESS)
         }),
-        Command::DevServer {
-            dir,
-            admin_port,
-            agent_port,
-            policy,
-            databases,
-            catalogue,
-        } => dev_server(
-            &dir,
-            admin_port,
-            agent_port,
-            policy.as_deref(),
-            &databases,
-            &catalogue,
-        ),
+        Command::DevServer(args) => dev_server(&args),
         Command::DevUnlock { dir, device, op } => dev_unlock(&dir, &device, &op),
     }
 }
@@ -430,14 +422,16 @@ fn serve(path: Option<&Path>) -> ExitCode {
     runtime.block_on(serve_async(config))
 }
 
-fn dev_server(
-    dir: &Path,
-    admin_port: u16,
-    agent_port: u16,
-    policy: Option<&Path>,
-    databases: &DevDatabases,
-    catalogue: &DevCatalogue,
-) -> ExitCode {
+fn dev_server(args: &DevServerArgs) -> ExitCode {
+    let DevServerArgs {
+        dir,
+        admin_port,
+        agent_port,
+        policy,
+        databases,
+        catalogue,
+        update_source,
+    } = args;
     use crate::enrol::{EnrolSettings, dev::DevServer};
     use palisade_proto::events::DnsName;
     if let Err(e) = telemetry::init_json(LevelFilter::INFO) {
@@ -458,13 +452,15 @@ fn dev_server(
     let Ok(localhost) = "localhost".parse::<DnsName>() else {
         return ExitCode::FAILURE;
     };
-    let mut dev = match DevServer::create(
+    let mut dev = match DevServer::create_with_update_source(
         dir,
         &[localhost],
         EnrolSettings {
             checkin_url: Some(format!("https://localhost:{agent_port}")),
             ..EnrolSettings::default()
         },
+        std::sync::Arc::new(palisade_proto::pki::SystemClock),
+        update_source.as_deref(),
     ) {
         Ok(d) => d,
         Err(e) => {
