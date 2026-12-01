@@ -47,8 +47,8 @@ use super::scan::{Coverage, Inputs, Scan, Scope};
 use super::score::Weights;
 use super::store::{GroupFilter, InboxStore, StoreError};
 use super::{Escalation, Item, Status, Triage, TriageError};
-use crate::apps::{Application, ApplicationStore, Evidence, MemoryApplications, Sighting};
-use crate::enrol::{FileRepository, MemoryEvents, MemoryRepository, MemoryStore};
+use crate::apps::{Application, ApplicationStore, Evidence, MemoryApplications};
+use crate::enrol::{MemoryEvents, MemoryRepository, MemoryStore};
 use crate::lookback::routes::{group_devices, new_id, problem, published};
 use crate::recommend::review::store::{ReviewStore, Step};
 use crate::recommend::{self, guard, review};
@@ -304,44 +304,13 @@ async fn grouped_evidence(
         evidence.add_event(e);
         super::context::add_learning_sighting(&mut evidence, e);
     }
-    for device in s
+    let devices = s
         .store
         .devices()
         .into_iter()
         .filter(|d| d.tenant == s.tenant && !d.revoked)
-    {
-        let device = device.device;
-        if let Some(snapshot) = s.inventory.snapshot(s.tenant, device) {
-            for file in snapshot.files {
-                evidence.add_sighting(
-                    file.sha256,
-                    Sighting {
-                        device,
-                        path: Some(file.path),
-                        user_writable: file.user_writable,
-                        fixed_volume: file.fixed_volume,
-                        first_seen: Some(file.observed_at),
-                    },
-                );
-            }
-        } else {
-            // Older agents only uploaded observations alongside first-seen identities.
-            for (hash, observation) in s.repo.device_files(s.tenant, device) {
-                evidence.add_sighting(hash, Sighting::from_observation(device, &observation));
-            }
-        }
-    }
-    let shas: BTreeSet<_> = evidence
-        .files
-        .keys()
-        .chain(evidence.sightings.keys())
-        .copied()
-        .collect();
-    for hash in shas {
-        if let Some(i) = s.repo.identity(s.tenant, &hash) {
-            evidence.add_identity(hash, &i.content);
-        }
-    }
+        .map(|d| d.device);
+    evidence.add_inventory(s.tenant, devices, &s.inventory, &*s.repo);
     let mut ids = Ids::new(now);
     let grouping = if persist_groups {
         crate::apps::regroup(&*s.applications, s.tenant, &evidence, &mut || ids.next())

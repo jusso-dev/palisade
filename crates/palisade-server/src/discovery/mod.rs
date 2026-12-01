@@ -434,6 +434,7 @@ pub fn merge<'a>(
                 user: it.user.clone(),
                 blocked: matches!(it.action, Action::Audited | Action::Blocked),
                 prevented: it.action == Action::Blocked,
+                aggregate: None,
             });
         }
         let p = prov.entry(sha).or_default();

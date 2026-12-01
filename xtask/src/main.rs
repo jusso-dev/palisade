@@ -62,6 +62,29 @@ fn main() -> ExitCode {
     match parsed.command {
         C::Adr(command) => run_adr(command),
         C::Audit => run_audit(),
+        C::AnalyticsFleet => match Command::new("cargo")
+            .current_dir(workspace_root())
+            .args([
+                "test",
+                "--locked",
+                "-p",
+                "palisade-server",
+                "--lib",
+                "analytics::tests::fleet_ground_truth_at_scale",
+                "--",
+                "--ignored",
+                "--exact",
+                "--nocapture",
+            ])
+            .status()
+        {
+            Ok(status) if status.success() => ExitCode::SUCCESS,
+            Ok(_) => ExitCode::FAILURE,
+            Err(e) => {
+                eprintln!("analytics-fleet: {e}");
+                ExitCode::FAILURE
+            }
+        },
         C::Catalogue(action) => {
             let (command, paths) = match action {
                 cli::CatalogueCommand::Sign { source, key } => ("sign", vec![source, key]),

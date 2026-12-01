@@ -212,6 +212,7 @@ impl Ev {
                 user: Some(format!("S-1-5-21-1-{dev}")),
                 blocked: false,
                 prevented: false,
+                aggregate: None,
             });
         }
         self
@@ -229,6 +230,7 @@ impl Ev {
                 user: None,
                 blocked: false,
                 prevented: false,
+                aggregate: None,
             });
         }
         self

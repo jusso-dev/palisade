@@ -26,6 +26,7 @@ fn run(ev: &mut Evidence, sha: Sha256Hex, dev: u32, secs: i64, user: &str) {
         user: Some(user.to_owned()),
         blocked: false,
         prevented: false,
+        aggregate: None,
     });
 }
 
@@ -270,7 +271,7 @@ fn meters_count_executions_users_and_peaks() {
     assert_eq!(r.executions, 5, "loads are not executions");
     assert_eq!(r.unique_users, 4);
     assert_eq!(r.peak_daily_users, 2, "day 30 had two users");
-    assert_eq!(r.by_day.values().sum::<usize>(), 5);
+    assert_eq!(r.by_day.values().sum::<u64>(), 5);
     assert_eq!(r.by_user["S-1-5-21-1"], 2);
     let narrow = meter(
         &MeterTarget::Hash { sha256: sha(2) },
@@ -349,7 +350,7 @@ fn meter_csv_quotes_and_defuses_formulas() {
     assert!(csv.contains("\"user\",\"a\"\"b\",\"3\""));
 }
 
-fn hits(
+pub(super) fn hits(
     device_n: u32,
     at_secs: i64,
     rules: &[(u32, u64, Option<i64>)],
@@ -393,7 +394,7 @@ fn usage_merges_reports_across_devices_and_windows() {
     assert_eq!(r.last_hit, Some(at(39 * D)));
 }
 
-fn hygiene_doc() -> PolicyDocument {
+pub(super) fn hygiene_doc() -> PolicyDocument {
     let rule = |n: u32, m: serde_json::Value, extra: serde_json::Value| {
         let mut r = json!({"id": uuid(n).to_string(), "name": format!("rule {n}"),
             "object_types": ["executable"], "match": m, "action": {"type": "allow"}});
@@ -536,4 +537,244 @@ fn sightings_count_as_presence_without_executions() {
     assert_eq!(r.active_devices, 1);
     let f = find(&r.files, &format!("sha256:{}", sha(5)));
     assert_eq!((f.devices_present, f.devices_executed.all), (1, 0));
+}
+
+/// The xtask runs this deterministic fixture at acceptance and performance sizes.
+/// All counts are synthetic and every expected value is independent of the tally.
+#[test]
+#[ignore = "run cargo xtask analytics-fleet for the 100k-hash fixture"]
+fn fleet_ground_truth_at_scale() {
+    const HASHES: u32 = 100_000;
+    for fleet_size in [1_000, 10_000] {
+        let devices: Vec<_> = (0..fleet_size).map(device).collect();
+        let mut ev = Evidence::default();
+        for file in 0..HASHES {
+            let mut bytes = [0; 32];
+            bytes[28..].copy_from_slice(&file.to_be_bytes());
+            let sha256 = Sha256Hex::from_bytes(bytes);
+            // 1/2/3 distinct hosts per file, each with one run. Two event
+            // windows also check 7-day, 30-day and all-time counters.
+            for offset in 0..=file % 3 {
+                let host = devices[((file + offset) % fleet_size) as usize];
+                ev.executions.push(Execution {
+                    device: host,
+                    at: if offset == 0 { now() } else { at(30 * D) },
+                    sha256,
+                    user: Some(format!("user-{offset}")),
+                    load: false,
+                    host: None,
+                    prevented: false,
+                    blocked: false,
+                    aggregate: None,
+                });
+            }
+        }
+        let started = std::time::Instant::now();
+        let result = prevalence(&ev, &[], now());
+        let elapsed = started.elapsed();
+        assert_eq!(result.active_devices, fleet_size as usize);
+        assert_eq!(result.files.len(), HASHES as usize);
+        for f in &result.files {
+            let file = u32::from_str_radix(&f.key[f.key.len() - 8..], 16).unwrap();
+            let n = (1 + file % 3) as usize;
+            assert_eq!(
+                (f.devices_present, f.users, f.first_seen_device.len()),
+                (n, n, n)
+            );
+            assert_eq!(
+                f.devices_executed,
+                Windows {
+                    d1: 1,
+                    d7: 1,
+                    d30: n,
+                    all: n
+                }
+            );
+            assert_eq!((f.executions_7d, f.executions_30d), (1, n as u64));
+            let expected = f64::from(1 + file % 3) * 100.0 / f64::from(fleet_size);
+            assert!((f.prevalence_pct - expected).abs() < f64::EPSILON);
+        }
+        println!(
+            "synthetic: {fleet_size} devices, {HASHES} hashes, {} executions; full prevalence calculation {elapsed:?}",
+            ev.executions.len()
+        );
+    }
+}
+
+#[test]
+fn summary_repeat_and_full_events_preserve_observed_meter_counts() {
+    use crate::apps::fixture::event;
+    let mut ev = Evidence::default();
+    let file = json!({"hashes":{"sha256":sha(7)}, "path":"C:\\app.exe"});
+    for (kind, count, start, end) in [
+        ("summary", 990, 0, 300),
+        ("summary", 8, 300, 310),
+        ("repeat", 1, 310, 311),
+    ] {
+        let e = event(
+            "exec.decision",
+            1,
+            json!({
+                "file": file, "ts":at(0), "user":{"sid":"S-1-5-21-1"},
+                "aggregate":{"kind":kind, "count":count, "first_seen":at(start), "last_seen":at(end),
+                             "partial":true}
+            }),
+        );
+        ev.add_event(&e);
+    }
+    for (action, host) in [("allowed", 1), ("blocked", 2)] {
+        ev.add_event(&event(
+            "exec.decision",
+            host,
+            json!({"file":file, "outcome":action,
+            "ts":at(310), "user":{"sid":"S-1-5-21-1"}}),
+        ));
+    }
+    let target = MeterTarget::Hash { sha256: sha(7) };
+    let report = meter(&target, &ev, &[], at(0), at(312));
+    assert_eq!((report.executions, report.boundary_occurrences), (1000, 0));
+    assert_eq!(report.by_day.values().copied().sum::<u64>(), 1000);
+    assert_eq!(report.by_user["S-1-5-21-1"], 1000);
+    assert_eq!(report.by_device, [(device(1).0.to_string(), 1000)].into());
+    let partial = meter(&target, &ev, &[], at(305), at(311));
+    assert_eq!((partial.executions, partial.boundary_occurrences), (9, 9));
+    let p = prevalence(&ev, &[], at(312));
+    let f = &p.files[0];
+    assert_eq!(
+        (f.devices_present, f.devices_executed.all, f.executions_7d),
+        (2, 1, 1000)
+    );
+    assert_eq!(f.first_seen_device[&device(1)], at(0));
+    assert_eq!(f.last_seen, Some(at(311)));
+}
+
+#[test]
+fn propagation_waits_for_the_whole_percentage_threshold() {
+    let mut ev = spread(2, 40 * D - H);
+    run(&mut ev, sha(20), 100, 30 * D, "u");
+    let file_alert = |ev: &Evidence| {
+        propagation(ev, None, &PropagationParams::default(), now())
+            .into_iter()
+            .find(|p| p.sha256 == sha(21))
+    };
+    assert!(
+        file_alert(&ev).is_none(),
+        "2 of 101 devices is less than 2%"
+    );
+    run(&mut ev, sha(21), 2, 40 * D, "u");
+    assert_eq!(file_alert(&ev).unwrap().new_devices, 3);
+}
+
+#[test]
+fn expired_temporary_allows_are_flagged_and_unused_retire_is_one_change() {
+    use palisade_policy::lifecycle::{BulkOp, RuleLocation, bulk};
+    let mut doc = hygiene_doc();
+    let at = palisade_policy::model::Timestamp(now().unix_micros().div_euclid(1_000_000));
+    doc.rule_sets[0].rules[0].expires_at = Some(at);
+    doc.rule_sets[0].rules[1].expires_at = Some(palisade_policy::model::Timestamp(at.0 + 1));
+    let used = &doc.rule_sets[0].rules[1];
+    let usage = [(
+        used.id,
+        RuleUsage {
+            last_hit: Some(now()),
+            ..RuleUsage::default()
+        },
+    )]
+    .into();
+    let hygiene = hygiene(
+        &doc,
+        &usage,
+        &BTreeSet::new(),
+        &fleet(),
+        &HygieneParams::default(),
+        now(),
+    );
+    let expired: Vec<_> = hygiene
+        .rules
+        .iter()
+        .filter(|r| r.flags.contains(&Flag::ExceptionAgeing))
+        .map(|r| r.rule_id)
+        .collect();
+    assert_eq!(expired, [doc.rule_sets[0].rules[0].id]);
+    let unused: Vec<_> = hygiene
+        .rules
+        .iter()
+        .filter(|r| r.flags.contains(&Flag::Unused))
+        .map(|r| RuleLocation {
+            rule_id: r.rule_id,
+            rule_set_id: r.rule_set_id,
+        })
+        .collect();
+    assert_eq!(unused.len(), 3);
+    let recorded = bulk(
+        &mut doc,
+        &unused,
+        &BulkOp::Retire,
+        "Reviewer",
+        "Quarterly validation",
+        at,
+    )
+    .unwrap();
+    assert_eq!(recorded.changes.len(), 3);
+    assert!(recorded.changes.iter().all(|c| c.enabled == (true, false)));
+}
+
+#[test]
+fn new_file_first_seen_uses_tenant_history_and_identified_servers_only() {
+    use crate::apps::fixture::event;
+    let mut ev = Evidence::default();
+    for (file, dev, os, ago) in [
+        (1, 1, "Windows Server 2022", 10),
+        (1, 2, "Windows 11", 20),
+        (2, 1, "Windows Server 2022", 10),
+        (2, 2, "Windows 11", 10),
+        (3, 3, "Windows Server 2019", 10),
+        (4, 1, "Windows Server 2022", 2 * D),
+    ] {
+        ev.add_event(&event(
+            "exec.decision",
+            dev,
+            json!({
+                "host":{"id":device(dev),"os":os},"file":{"hashes":{"sha256":sha(file)}},
+                "ts":at(40*D-ago)
+            }),
+        ));
+    }
+    let hits = new_files_on_servers(&ev, &[device(1), device(2)].into(), 24, now());
+    assert_eq!(
+        hits,
+        [NewFileFirstSeen {
+            sha256: sha(2),
+            at: at(40 * D - 10),
+            servers: vec![device(1)]
+        }]
+    );
+}
+
+#[test]
+fn a_shared_hash_has_independent_group_approval() {
+    use crate::inbox::scan::FileDecision;
+    let ev = fleet();
+    let allowed = allow_policy(&sha(1).to_string());
+    let different = allow_policy(&sha(3).to_string());
+    let groups = [
+        (device(1), uuid(1)),
+        (device(2), uuid(2)),
+        (device(3), uuid(3)),
+    ]
+    .into();
+    let policies = [
+        (uuid(1), Some(Evaluator::new(&allowed).unwrap())),
+        (uuid(2), Some(Evaluator::new(&different).unwrap())),
+        (uuid(3), None),
+    ]
+    .into();
+    let report = prevalence_with_groups(&ev, &[], now(), &groups, &policies);
+    let file = find(&report.files, &format!("sha256:{}", sha(1)));
+    assert!(matches!(
+        file.approval_by_group[&uuid(1)],
+        FileDecision::Allowed { .. }
+    ));
+    assert_eq!(file.approval_by_group[&uuid(2)], FileDecision::Unhandled);
+    assert_eq!(file.approval_by_group[&uuid(3)], FileDecision::Unhandled);
 }

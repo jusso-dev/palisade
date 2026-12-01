@@ -9,6 +9,7 @@ Usage: cargo xtask <COMMAND>
 Commands:
   adr                  The ADR tooling (docs/adr/PROCESS.md)
   audit                Run cargo-audit over the root and fuzz lockfiles, ignoring exactly the advisories deny.toml ignores
+  analytics-fleet      Generate the synthetic 100,000-hash fleet and verify analytics against ground truth
   catalogue            Compile or validate an offline application catalogue
   ci                   Run the checks from .github/workflows/ci.yml locally
   bench-compare        Run every criterion bench at <commit> and at the working tree, and fail if a median is more than 10% slower outside the noise (bench.yml)
