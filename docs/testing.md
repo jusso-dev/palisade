@@ -860,7 +860,8 @@ Reproduce using Python 3.11 or newer. The projection checks the SHA-256 of the r
 
 ```sh
 curl -fL https://github.com/NextronSystems/evtx-baseline/releases/download/v0.8.5/win10-client.tgz -o win10-client.tgz
-tar -xOzf win10-client.tgz 'Logs_Client/Microsoft-Windows-Sysmon%4Operational.evtx' > sysmon.evtx
+event_log=$(tar -tzf win10-client.tgz | grep '^Logs_Client/[^/]*-Windows-Sysmon%4Operational\.evtx$')
+tar -xOzf win10-client.tgz "$event_log" > sysmon.evtx
 uv run --no-project --python 3.12 --with evtx==0.15.0 python crates/palisade-server/tests/fixtures/recommend/project_sysmon.py sysmon.evtx > process.jsonl
 PAL_SYSMON_PILOT="$PWD/process.jsonl" cargo test -p palisade-server --lib observed_windows_process_start_coverage -- --ignored
 ```
