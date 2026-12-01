@@ -355,6 +355,8 @@ fn context_with_environment(
         device_id: Some(identity.device),
         current_leaf_der: identity.chain.first().cloned(),
         client_cert: Some(shared_cert),
+        pending_key: identity.pending_key.clone(),
+        renewal_store: renew_store.clone(),
         on_renewed: Some(Box::new(move |chain, pkcs8| {
             renew_store.update_certificate(chain, pkcs8)
         })),

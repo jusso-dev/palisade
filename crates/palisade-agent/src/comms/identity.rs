@@ -55,6 +55,8 @@ pub struct Identity {
     pub checkin_url: String,
     /// The device key.
     pub key: Arc<LeafKey>,
+    /// Replacement key sealed before the first renewal request.
+    pub(super) pending_key: Option<Arc<Pkcs8>>,
     /// Per-device 256-bit offline daily-code secret (#222 Mechanism C), if
     /// provisioned at enrolment. Never printed in `Debug`.
     pub daily_code_secret: Option<Zeroizing<[u8; 32]>>,
@@ -98,6 +100,8 @@ struct Stored {
     previous_trust: Option<PreviousTrust>,
     checkin_url: String,
     key: Base64<4096>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pending_key: Option<Base64<4096>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     daily_code_secret: Option<Base64<32>>,
 }
@@ -215,6 +219,9 @@ impl IdentityStore {
             previous_trust: stored.previous_trust,
             checkin_url: stored.checkin_url,
             key: Arc::new(key),
+            pending_key: stored
+                .pending_key
+                .map(|k| Arc::new(Pkcs8::new(k.into_bytes()))),
             daily_code_secret,
         }))
     }
@@ -244,6 +251,11 @@ impl IdentityStore {
             previous_trust: identity.previous_trust.clone(),
             checkin_url: identity.checkin_url.clone(),
             key: b64(pkcs8.expose())?,
+            pending_key: identity
+                .pending_key
+                .as_ref()
+                .map(|k| b64(k.expose()))
+                .transpose()?,
             daily_code_secret: identity
                 .daily_code_secret
                 .as_ref()
@@ -267,10 +279,7 @@ impl IdentityStore {
         trust_set: &[u8],
         now: Timestamp,
     ) -> io::Result<()> {
-        let sealed = std::fs::read(&self.path)?;
-        let plain = Zeroizing::new(self.protector.unprotect(&sealed, IDENTITY_PURPOSE)?);
-        let mut stored: Stored = serde_json::from_slice(&plain)
-            .map_err(|_| invalid("the identity file is malformed"))?;
+        let mut stored = self.read_stored()?;
         // Keep the exact set that authorised this update. A previous rename
         // may have succeeded even if its directory flush failed.
         stored.previous_trust = Some(PreviousTrust {
@@ -283,6 +292,21 @@ impl IdentityStore {
         self.write_stored(&stored)
     }
 
+    fn read_stored(&self) -> io::Result<Stored> {
+        let sealed = std::fs::read(&self.path)?;
+        let plain = Zeroizing::new(self.protector.unprotect(&sealed, IDENTITY_PURPOSE)?);
+        serde_json::from_slice(&plain).map_err(|_| invalid("the identity file is malformed"))
+    }
+
+    pub(super) fn stage_renewal(&self, pkcs8: &Pkcs8) -> io::Result<()> {
+        let mut stored = self.read_stored()?;
+        stored.pending_key = Some(
+            Base64::new(pkcs8.expose().to_vec())
+                .map_err(|_| invalid("the replacement key is too large"))?,
+        );
+        self.write_stored(&stored)
+    }
+
     /// Atomically updates the stored certificate chain and rotated device key
     /// after a successful certificate renewal (`POST /v1/renew`, #223, #224).
     ///
@@ -290,10 +314,8 @@ impl IdentityStore {
     ///
     /// As [`Self::load`] and [`Self::save`].
     pub fn update_certificate(&self, chain: &[Vec<u8>], pkcs8: &Pkcs8) -> io::Result<()> {
-        let sealed = std::fs::read(&self.path)?;
-        let plain = Zeroizing::new(self.protector.unprotect(&sealed, IDENTITY_PURPOSE)?);
-        let mut stored: Stored = serde_json::from_slice(&plain)
-            .map_err(|_| invalid("the identity file is malformed"))?;
+        let mut stored = self.read_stored()?;
+        stored.pending_key = None;
         stored.chain = chain
             .iter()
             .map(|c| Base64::new(c.clone()).map_err(|_| invalid("a certificate is too large")))
@@ -339,6 +361,7 @@ mod tests {
             previous_trust: None,
             checkin_url: "https://localhost:8444".to_owned(),
             key,
+            pending_key: None,
             daily_code_secret: None,
         }
     }

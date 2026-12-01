@@ -15,7 +15,7 @@ use std::collections::BTreeMap;
 use std::net::IpAddr;
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use palisade_proto::comms::KeyProtection;
+use palisade_proto::comms::{KeyProtection, RenewResponse};
 use palisade_proto::events::{HostId, Sha256Hex, TenantId, Timestamp, Uuid7};
 
 /// A registration code as stored: only its peppered hash.
@@ -163,6 +163,24 @@ pub struct DeviceRecord {
     pub revoked: bool,
 }
 
+/// Identity of the verified client leaf presented on this connection.
+#[derive(Debug, PartialEq, Eq, Clone)]
+pub struct PresentedCertificate {
+    /// Device named by the certificate common name.
+    pub device: HostId,
+    /// Certificate serial number.
+    pub serial: Vec<u8>,
+    /// SHA-256 of the public key.
+    pub key_sha256: Sha256Hex,
+}
+
+#[derive(Debug)]
+struct RenewalReceipt {
+    predecessor: PresentedCertificate,
+    expires: Timestamp,
+    response: Arc<RenewResponse>,
+}
+
 /// A published policy bundle envelope for a group.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Published {
@@ -205,16 +223,26 @@ pub trait EnrolStore: Send + Sync + std::fmt::Debug {
     /// key with hash `key_sha256`, if it is enrolled and not revoked.
     fn device_by_certificate(&self, serial: &[u8], key_sha256: &Sha256Hex) -> Option<DeviceRecord>;
 
-    /// Atomically rotates an unrevoked device's active certificate to
-    /// `new_serial` / `new_key_sha256`. Returns `false` if the device is
-    /// unknown or revoked.
+    /// Retrieves the previous issuance only for its predecessor, verified
+    /// replacement key, and active, unrevoked device within the recovery window.
+    fn recover_renewal(
+        &self,
+        predecessor: &PresentedCertificate,
+        replacement: &Sha256Hex,
+        protection: KeyProtection,
+        now: Timestamp,
+    ) -> Option<Arc<RenewResponse>>;
+
+    /// Compare-and-swap the authenticated predecessor and atomically record
+    /// the response for a retry. Refuse a revoked, rebound or rotated device.
     fn rotate_certificate(
         &self,
-        device: HostId,
+        expected: &DeviceRecord,
         new_key_sha256: Sha256Hex,
         new_serial: Vec<u8>,
         key_protection: KeyProtection,
-        now: Timestamp,
+        expires: Timestamp,
+        response: Arc<RenewResponse>,
     ) -> bool;
 
     /// Records a check-in.
@@ -270,6 +298,7 @@ struct State {
     codes: BTreeMap<Sha256Hex, CodeRecord>,
     nonces: BTreeMap<Vec<u8>, Timestamp>,
     devices: BTreeMap<HostId, DeviceRecord>,
+    renewals: BTreeMap<HostId, RenewalReceipt>,
     policies: BTreeMap<(TenantId, Uuid7), Published>,
     deltas: BTreeMap<(TenantId, Uuid7), PublishedDelta>,
     // Authored JSON retains governance metadata stripped from agent bundles.
@@ -480,6 +509,7 @@ impl EnrolStore for MemoryStore {
                     parent.tenant == device.tenant && parent.group == device.group
                 })
         });
+        state.renewals.remove(&device.device);
         state.devices.insert(device.device, device);
     }
 
@@ -495,24 +525,58 @@ impl EnrolStore for MemoryStore {
             .cloned()
     }
 
+    fn recover_renewal(
+        &self,
+        predecessor: &PresentedCertificate,
+        replacement: &Sha256Hex,
+        protection: KeyProtection,
+        now: Timestamp,
+    ) -> Option<Arc<RenewResponse>> {
+        let state = self.lock();
+        let device = state.devices.get(&predecessor.device)?;
+        let receipt = state.renewals.get(&predecessor.device)?;
+        (!device.revoked
+            && device.key_sha256 == *replacement
+            && device.key_protection == protection
+            && receipt.predecessor == *predecessor
+            && now < receipt.expires)
+            .then(|| receipt.response.clone())
+    }
+
     fn rotate_certificate(
         &self,
-        device: HostId,
+        expected: &DeviceRecord,
         new_key_sha256: Sha256Hex,
         new_serial: Vec<u8>,
         key_protection: KeyProtection,
-        _now: Timestamp,
+        expires: Timestamp,
+        response: Arc<RenewResponse>,
     ) -> bool {
         let mut state = self.lock();
-        let Some(d) = state.devices.get_mut(&device) else {
+        let Some(d) = state.devices.get_mut(&expected.device) else {
             return false;
         };
-        if d.revoked {
+        if d.revoked
+            || d.tenant != expected.tenant
+            || d.key_sha256 != expected.key_sha256
+            || d.serial != expected.serial
+        {
             return false;
         }
-        d.key_sha256 = new_key_sha256;
-        d.serial = new_serial;
+        let predecessor = PresentedCertificate {
+            device: d.device,
+            serial: std::mem::replace(&mut d.serial, new_serial),
+            key_sha256: std::mem::replace(&mut d.key_sha256, new_key_sha256),
+        };
         d.key_protection = key_protection;
+        state.renewals.insert(
+            expected.device,
+            RenewalReceipt {
+                predecessor,
+                expires,
+                response,
+            },
+        );
         true
     }
 
@@ -547,7 +611,9 @@ impl EnrolStore for MemoryStore {
     }
 
     fn revoke_device(&self, device: HostId) -> bool {
-        self.lock()
+        let mut state = self.lock();
+        state.renewals.remove(&device);
+        state
             .devices
             .get_mut(&device)
             .map(|d| d.revoked = true)
@@ -745,6 +811,70 @@ mod tests {
             },
         );
         assert_eq!(s.published(tenant(), group()).unwrap().version, 1);
+    }
+
+    #[test]
+    fn renewal_receipt_is_bound_to_one_generation_and_a_fixed_deadline() {
+        let store = MemoryStore::default();
+        let device = DeviceRecord {
+            device: HostId(group()),
+            tenant: tenant(),
+            group: group(),
+            key_sha256: Sha256Hex::from_bytes([1; 32]),
+            serial: vec![1],
+            key_protection: KeyProtection::Software,
+            hostname: "ws".into(),
+            vdi_clone: false,
+            template_id: None,
+            enrolled_at: ts(0),
+            last_seen: None,
+            revoked: false,
+        };
+        store.add_device(device.clone());
+        let old = PresentedCertificate {
+            device: device.device,
+            key_sha256: device.key_sha256,
+            serial: device.serial.clone(),
+        };
+        let replacement = Sha256Hex::from_bytes([2; 32]);
+        let reply = Arc::new(RenewResponse {
+            chain: Default::default(),
+            trust_set: None,
+        });
+        let rotate = |expected: &DeviceRecord, serial, deadline| {
+            store.rotate_certificate(
+                expected,
+                replacement,
+                vec![serial],
+                KeyProtection::Software,
+                ts(deadline),
+                reply.clone(),
+            )
+        };
+        let recover =
+            |leaf, now| store.recover_renewal(leaf, &replacement, KeyProtection::Software, ts(now));
+        assert!(rotate(&device, 2, 30));
+        assert!(recover(&old, 29).is_some());
+        assert!(recover(&old, 30).is_none());
+        assert!(!rotate(&device, 3, 60));
+        assert!(recover(&old, 31).is_none());
+        let mut current = store.device(device.device).unwrap();
+        let mut foreign = current.clone();
+        foreign.tenant = TenantId(group());
+        assert_ne!(foreign.tenant, current.tenant);
+        assert!(!rotate(&foreign, 3, 60));
+        assert!(rotate(&current, 3, 60));
+        assert!(recover(&old, 29).is_none());
+        let newer_predecessor = PresentedCertificate {
+            device: current.device,
+            serial: current.serial.clone(),
+            key_sha256: current.key_sha256,
+        };
+        assert!(recover(&newer_predecessor, 31).is_some());
+        // Rebinding a host ID cannot carry a previous tenant's receipt forward.
+        current.tenant = foreign.tenant;
+        store.add_device(current);
+        assert!(recover(&newer_predecessor, 31).is_none());
     }
 
     #[test]

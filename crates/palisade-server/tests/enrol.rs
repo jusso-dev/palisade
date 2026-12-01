@@ -2905,26 +2905,59 @@ async fn certificate_renewal_rotates_mtls_and_unlock_wiring_flows_over_checkin()
 
     // 3. Renew the device certificate with a fresh P-384 key over mTLS.
     let (key2, pkcs8_2) = LeafKey::generate().unwrap();
-    let renew_payload = RenewPayload {
-        public_key: Base64::new(key2.public_key().spki_der().to_vec()).unwrap(),
-        key_protection: KeyProtection::Software,
-        nonce: Base64::new(vec![72u8; 32]).unwrap(),
-        created_at: now(),
+    let renewal_request = |key: &LeafKey, nonce: u8| {
+        let payload = RenewPayload {
+            public_key: Base64::new(key.public_key().spki_der().to_vec()).unwrap(),
+            key_protection: KeyProtection::Software,
+            nonce: Base64::new(vec![nonce; 32]).unwrap(),
+            created_at: now(),
+        };
+        post(
+            "/v1/renew",
+            &serde_json::to_vec(&RenewRequest::sign(&payload, key).unwrap()).unwrap(),
+        )
     };
-    let renew_body =
-        serde_json::to_vec(&RenewRequest::sign(&renew_payload, &key2).unwrap()).unwrap();
-    let r = send(mtls1.clone(), env.agent, &post("/v1/renew", &renew_body))
-        .await
-        .unwrap();
+    let first = renewal_request(&key2, 72);
+    let retry = renewal_request(&key2, 73);
+    let (first_result, retry_result) = tokio::join!(
+        send(mtls1.clone(), env.agent, &first),
+        send(mtls1.clone(), env.agent, &retry)
+    );
+    let r = first_result.unwrap();
     assert_eq!(r.status, 200, "{}", r.body);
     let renewed: RenewResponse = serde_json::from_str(&r.body).unwrap();
     assert!(!renewed.chain.is_empty());
     assert!(renewed.trust_set.is_some());
-
-    // The superseded certificate is rejected immediately on the agent listener.
-    let r = send(mtls1, env.agent, &post("/v1/checkin", &check_in_body()))
+    let retried = retry_result.unwrap();
+    assert_eq!(retried.status, 200);
+    assert_eq!(r.body, retried.body);
+    // Lost response: the same sealed key, with fresh proof, gets the same serial.
+    let recovered = send(mtls1.clone(), env.agent, &renewal_request(&key2, 74))
         .await
         .unwrap();
+    assert_eq!(recovered.status, 200);
+    assert_eq!(r.body, recovered.body);
+    assert_eq!(
+        send(mtls1.clone(), env.agent, &first).await.unwrap().status,
+        400
+    );
+    let (other, _) = LeafKey::generate().unwrap();
+    assert_eq!(
+        send(mtls1.clone(), env.agent, &renewal_request(&other, 75))
+            .await
+            .unwrap()
+            .status,
+        403
+    );
+
+    // The superseded certificate is rejected immediately on the agent listener.
+    let r = send(
+        mtls1.clone(),
+        env.agent,
+        &post("/v1/checkin", &check_in_body()),
+    )
+    .await
+    .unwrap();
     assert_eq!(r.status, 403);
     assert_eq!(code_of(&r), "device_rejected");
 
@@ -2935,10 +2968,31 @@ async fn certificate_renewal_rotates_mtls_and_unlock_wiring_flows_over_checkin()
         .map(|c| c.as_bytes().to_vec())
         .collect();
     let mtls2 = client(&env, Some((chain2, &pkcs8_2)));
-    let r = send(mtls2, env.agent, &post("/v1/checkin", &check_in_body()))
-        .await
-        .unwrap();
+    let r = send(
+        mtls2.clone(),
+        env.agent,
+        &post("/v1/checkin", &check_in_body()),
+    )
+    .await
+    .unwrap();
     assert_eq!(r.status, 200, "{}", r.body);
+
+    use palisade_server::enrol::EnrolStore as _;
+    assert!(env.dev.store.revoke_device(enrolled.device_id));
+    assert_eq!(
+        send(mtls1, env.agent, &renewal_request(&key2, 76))
+            .await
+            .unwrap()
+            .status,
+        403
+    );
+    assert_eq!(
+        send(mtls2, env.agent, &post("/v1/checkin", &check_in_body()))
+            .await
+            .unwrap()
+            .status,
+        403
+    );
 
     env.running.shutdown().await;
 }

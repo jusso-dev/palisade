@@ -253,6 +253,7 @@ pub(super) fn check_reply(
         .transpose()?;
     Ok(Identity {
         device: reply.device_id,
+        pending_key: None,
         tenant: reply.tenant_id,
         group: reply.group_id,
         chain: reply.chain.iter().map(|c| c.as_bytes().to_vec()).collect(),
