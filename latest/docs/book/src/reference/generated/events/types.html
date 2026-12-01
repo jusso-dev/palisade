@@ -36,10 +36,10 @@
             const path_to_root = "../../../../../../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../../../../../../searchindex-117d8080.js";
+            window.path_to_searchindex_js = "../../../../../../searchindex-d4dbb0d5.js";
         </script>
         <!-- Start loading toc.js asap -->
-        <script src="../../../../../../toc-36291b1a.js"></script>
+        <script src="../../../../../../toc-5120532b.js"></script>
     </head>
     <body>
     <div id="mdbook-help-container">
@@ -496,7 +496,7 @@ agent can be in. <code>EventMode::from_policy_mode</code> converts.</p>
 </div>
 <h2 id="eventtype"><a class="header" href="#eventtype">EventType</a></h2>
 <p>A registered event type (<code>crates/palisade-proto/events/registry.yaml</code>).</p>
-<p>Values: <code>exec.decision</code>, <code>library.decision</code>, <code>driver.decision</code>, <code>script.decision</code>, <code>installer.decision</code>, <code>packaged_app.decision</code>, <code>com.decision</code>, <code>exec.origin_check</code>, <code>policy.applied</code>, <code>policy.failed</code>, <code>policy.activated</code>, <code>agent.started</code>, <code>agent.stopped</code>, <code>agent.health</code>, <code>agent.tamper</code>, <code>agent.throttled</code>, <code>agent.dropped</code>, <code>agent.clock_unsynced</code>, <code>process.created</code>, <code>script.block_logged</code>, <code>script.language_audit</code>, <code>containment.decision</code>, <code>device.attached</code>, <code>device.detached</code>, <code>storage.decision</code>, <code>network.app.decision</code>, <code>network.host.decision</code>, <code>web.decision</code>, <code>elevation.requested</code>, <code>elevation.decision</code>, <code>elevation.ended</code>, <code>approval.requested</code>, <code>approval.decided</code>, <code>exception.created</code>, <code>exception.changed</code>, <code>exception.removed</code>, <code>exception.expired</code>, <code>otp.session.started</code>, <code>otp.session.ended</code>, <code>admin.action</code>, <code>admin.login</code>, <code>admin.login_failed</code>, <code>identity.logon</code>, <code>identity.logon_failed</code>, <code>identity.local_group.changed</code>, <code>identity.group.changed</code>, <code>detection.log_cleared</code>, <code>detection.audit_policy_changed</code>, <code>integrity.fim.changed</code>, <code>compliance.probe.result</code>, <code>policy.signature.invalid</code>, <code>policy.rollback_rejected</code>, <code>policy.target_mismatch</code>, <code>policy.stale</code>, <code>policy.lkg_loaded</code>, <code>policy.emergency_loaded</code>, <code>policy.schema_unsupported</code>, <code>tamper.policy.rollback_suspected</code>, <code>learning.item</code>, <code>policy.mode_changed</code>.</p>
+<p>Values: <code>exec.decision</code>, <code>library.decision</code>, <code>driver.decision</code>, <code>script.decision</code>, <code>installer.decision</code>, <code>packaged_app.decision</code>, <code>com.decision</code>, <code>exec.origin_check</code>, <code>policy.applied</code>, <code>policy.failed</code>, <code>policy.activated</code>, <code>agent.started</code>, <code>agent.stopped</code>, <code>agent.health</code>, <code>agent.tamper</code>, <code>agent.throttled</code>, <code>agent.dropped</code>, <code>agent.clock_unsynced</code>, <code>process.created</code>, <code>script.block_logged</code>, <code>script.language_audit</code>, <code>containment.decision</code>, <code>device.attached</code>, <code>device.detached</code>, <code>storage.decision</code>, <code>network.app.decision</code>, <code>network.host.decision</code>, <code>web.decision</code>, <code>elevation.requested</code>, <code>elevation.decision</code>, <code>elevation.ended</code>, <code>approval.requested</code>, <code>approval.decided</code>, <code>exception.created</code>, <code>exception.changed</code>, <code>exception.removed</code>, <code>exception.expired</code>, <code>otp.session.started</code>, <code>otp.session.ended</code>, <code>admin.action</code>, <code>admin.login</code>, <code>admin.login_failed</code>, <code>identity.logon</code>, <code>identity.logon_failed</code>, <code>identity.local_group.changed</code>, <code>identity.group.changed</code>, <code>detection.log_cleared</code>, <code>detection.audit_policy_changed</code>, <code>integrity.fim.changed</code>, <code>compliance.probe.result</code>, <code>policy.signature.invalid</code>, <code>policy.rollback_rejected</code>, <code>policy.target_mismatch</code>, <code>policy.stale</code>, <code>policy.lkg_loaded</code>, <code>policy.emergency_loaded</code>, <code>policy.schema_unsupported</code>, <code>tamper.policy.rollback_suspected</code>, <code>learning.item</code>, <code>policy.mode_changed</code>, <code>policy.native_diagnostic</code>.</p>
 <h2 id="fimchange"><a class="header" href="#fimchange">FimChange</a></h2>
 <p>What happened to a monitored file.</p>
 <div class="table-wrapper">
@@ -758,6 +758,20 @@ ordering.</p>
 </tbody>
 </table>
 </div>
+<h2 id="processarch"><a class="header" href="#processarch">ProcessArch</a></h2>
+<p>Architectures supported for observed process telemetry.</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Value</th><th>Meaning</th></tr>
+</thead>
+<tbody>
+<tr><td><code>x86</code></td><td>32-bit x86.</td></tr>
+<tr><td><code>x64</code></td><td>64-bit x86.</td></tr>
+<tr><td><code>arm64</code></td><td>64-bit Arm.</td></tr>
+</tbody>
+</table>
+</div>
 <h2 id="registrykey"><a class="header" href="#registrykey">RegistryKey</a></h2>
 <p>A registry key path: the full root key name, then components of 1 to 255 characters separated by <code>\</code>.</p>
 <p>Type: string; at most 32767 characters; matches <code>^HKEY_(LOCAL_MACHINE\|USERS\|CURRENT_USER\|CLASSES_ROOT\|CURRENT_CONFIG)(\\[^\\]{1,255})*$</code>.</p>
@@ -873,6 +887,20 @@ ordering.</p>
 <h2 id="tenantid"><a class="header" href="#tenantid">TenantId</a></h2>
 <p>The ID of a tenant.</p>
 <p>Type: <a href="types.html#uuid7"><code>Uuid7</code></a>.</p>
+<h2 id="terminalsessionkind"><a class="header" href="#terminalsessionkind">TerminalSessionKind</a></h2>
+<p>Windows Terminal Services connection types the agent can identify.</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Value</th><th>Meaning</th></tr>
+</thead>
+<tbody>
+<tr><td><code>console</code></td><td>Physical console.</td></tr>
+<tr><td><code>remote_desktop</code></td><td>Remote Desktop Protocol.</td></tr>
+<tr><td><code>services</code></td><td>Isolated service session zero.</td></tr>
+</tbody>
+</table>
+</div>
 <h2 id="timestamp"><a class="header" href="#timestamp">Timestamp</a></h2>
 <p>An RFC 3339 UTC timestamp with exactly six fractional digits and <code>Z</code>.</p>
 <p>Type: string; format <code>date-time</code>; matches <code>^[0-9]{4}-(0[1-9]\|1[0-2])-(0[1-9]\|[12][0-9]\|3[01])T([01][0-9]\|2[0-3]):[0-5][0-9]:[0-5][0-9]\.[0-9]{6}Z$</code>.</p>
@@ -932,7 +960,7 @@ ordering.</p>
 
                     <nav class="nav-wrapper" aria-label="Page navigation">
                         <!-- Mobile navigation buttons -->
-                            <a rel="prev" href="../../../../../../docs/book/src/reference/generated/events/source.html" class="mobile-nav-chapters previous" title="Previous chapter" aria-label="Previous chapter" aria-keyshortcuts="Left">
+                            <a rel="prev" href="../../../../../../docs/book/src/reference/generated/events/terminal-session.html" class="mobile-nav-chapters previous" title="Previous chapter" aria-label="Previous chapter" aria-keyshortcuts="Left">
                                 <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M41.4 233.4c-12.5 12.5-12.5 32.8 0 45.3l160 160c12.5 12.5 32.8 12.5 45.3 0s12.5-32.8 0-45.3L109.3 256 246.6 118.6c12.5-12.5 12.5-32.8 0-45.3s-32.8-12.5-45.3 0l-160 160z"/></svg></span>
                             </a>
 
@@ -946,7 +974,7 @@ ordering.</p>
             </div>
 
             <nav class="nav-wide-wrapper" aria-label="Page navigation">
-                    <a rel="prev" href="../../../../../../docs/book/src/reference/generated/events/source.html" class="nav-chapters previous" title="Previous chapter" aria-label="Previous chapter" aria-keyshortcuts="Left">
+                    <a rel="prev" href="../../../../../../docs/book/src/reference/generated/events/terminal-session.html" class="nav-chapters previous" title="Previous chapter" aria-label="Previous chapter" aria-keyshortcuts="Left">
                         <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M41.4 233.4c-12.5 12.5-12.5 32.8 0 45.3l160 160c12.5 12.5 32.8 12.5 45.3 0s12.5-32.8 0-45.3L109.3 256 246.6 118.6c12.5-12.5 12.5-32.8 0-45.3s-32.8-12.5-45.3 0l-160 160z"/></svg></span>
                     </a>
 

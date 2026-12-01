@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"enum":["FileKind"],"struct":["Evidence","Execution","FileFacts","Sighting"]};
+window.SIDEBAR_ITEMS = {"enum":["FileKind"],"struct":["CountedWindow","Evidence","Execution","FileFacts","Sighting"]};

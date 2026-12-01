@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"constant":["MAX_DEVICE_FILES","MAX_INVENTORY_BATCH","MAX_INVENTORY_BODY","MAX_INVENTORY_REPLY","PATH_INVENTORY"],"enum":["BatchKind","DeltaOp"],"fn":["path_key_hash"],"struct":["InventoryBatch","InventoryDelta","InventoryReply"]};
+window.SIDEBAR_ITEMS = {"constant":["MAX_DEVICE_FILES","MAX_INVENTORY_BATCH","MAX_INVENTORY_BODY","MAX_INVENTORY_REPLY","PATH_INVENTORY","PATH_TEMPLATE_INVENTORY"],"enum":["BatchKind","DeltaOp"],"fn":["path_key_hash","template_fingerprint"],"struct":["InventoryBatch","InventoryDelta","InventoryReply","TemplateInventory"]};

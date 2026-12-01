@@ -36,10 +36,10 @@
             const path_to_root = "../../../../../../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../../../../../../searchindex-117d8080.js";
+            window.path_to_searchindex_js = "../../../../../../searchindex-d4dbb0d5.js";
         </script>
         <!-- Start loading toc.js asap -->
-        <script src="../../../../../../toc-36291b1a.js"></script>
+        <script src="../../../../../../toc-5120532b.js"></script>
     </head>
     <body>
     <div id="mdbook-help-container">
@@ -342,6 +342,19 @@ has fully started (<code>boot_phase: early</code>).</p>
 </tbody>
 </table>
 </div>
+<h2 id="endpointmode"><a class="header" href="#endpointmode">EndpointMode</a></h2>
+<p>How to choose among endpoints with the same priority.</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Value</th><th>Meaning</th></tr>
+</thead>
+<tbody>
+<tr><td><code>failover</code></td><td>Try this priority in policy order.</td></tr>
+<tr><td><code>loadbalance</code></td><td>Share traffic among healthy endpoints at this priority.</td></tr>
+</tbody>
+</table>
+</div>
 <h2 id="enforcementoverride"><a class="header" href="#enforcementoverride">EnforcementOverride</a></h2>
 <p>How one rule relates to the policy mode (#36).</p>
 <div class="table-wrapper">
@@ -560,6 +573,20 @@ to most restrictive, so <code>Ord</code> is the restrictiveness order.</p>
 <tr><td><code>summary</code></td><td>Decisions are aggregated into periodic summaries per device, user, object and rule. The default for allow rules.</td></tr>
 <tr><td><code>sampled</code></td><td>A sample of decisions produces events.</td></tr>
 <tr><td><code>never</code></td><td>No event.</td></tr>
+</tbody>
+</table>
+</div>
+<h2 id="meteredpolicy"><a class="header" href="#meteredpolicy">MeteredPolicy</a></h2>
+<p>Upload behavior on a metered network.</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Value</th><th>Meaning</th></tr>
+</thead>
+<tbody>
+<tr><td><code>normal</code></td><td>Keep the normal communications schedule and repository request protections.</td></tr>
+<tr><td><code>heartbeat_only</code></td><td>Continue heartbeats, deferring uploads until the link is unmetered.</td></tr>
+<tr><td><code>defer</code></td><td>Defer background uploads on the metered network.</td></tr>
 </tbody>
 </table>
 </div>

@@ -36,10 +36,10 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-117d8080.js";
+            window.path_to_searchindex_js = "../searchindex-d4dbb0d5.js";
         </script>
         <!-- Start loading toc.js asap -->
-        <script src="../toc-36291b1a.js"></script>
+        <script src="../toc-5120532b.js"></script>
     </head>
     <body>
     <div id="mdbook-help-container">
@@ -334,7 +334,7 @@ again. The earlier values are read in the elevated part of the install only: the
 part of an interactive install runs unelevated and cannot read the key.</li>
 <li><strong>Notifier.</strong> <code>palisade-tray.exe</code> is started in every user's session at sign-in, from the
 per-machine Run key, unless <code>NO_TRAY=1</code> or the machine is Server Core, which has no desktop
-shell (<code>InstallationType</code> is <code>Server Core</code>; see <a href="#platforms">Platforms</a>). The conditional parts (this entry, <code>ADD_TO_PATH</code> and
+shell. The installer also leaves the notifier executable off Server Core (see <a href="#platforms">Platforms</a>). The conditional parts (this entry, <code>ADD_TO_PATH</code> and
 each stored setting) are re-evaluated on a repair or reinstall, so
 <code>msiexec /i &lt;package&gt; REINSTALL=ALL REINSTALLMODE=amus NO_TRAY=1</code> removes the entry, and
 <code>NO_TRAY=0</code> puts it back.</li>
@@ -449,11 +449,11 @@ profile at every start (<code>palisade_agent::profile</code>) and logs it; enfor
 <tr><th>Platform</th><th>Detected from (<code>HKLM</code>)</th><th>Behaviour</th></tr>
 </thead>
 <tbody>
-<tr><td>Client, x64 or ARM64</td><td><code>ProductType</code> <code>WinNT</code></td><td>Device class <code>Workstation</code>. The ARM64 package is built and installed natively on ARM64.</td></tr>
+<tr><td>Client, x64 or ARM64</td><td><code>ProductType</code> <code>WinNT</code></td><td>Device class <code>Workstation</code>. The ARM64 package is built and installed natively on ARM64. Its test job also launches an x64 process and reads its architecture and emulation state from the running process handle.</td></tr>
 <tr><td>Server with a desktop</td><td><code>ProductType</code> <code>ServerNT</code></td><td>Device class <code>Server</code>.</td></tr>
-<tr><td>Server Core</td><td><code>ServerNT</code> or <code>LanmanNT</code>, and <code>InstallationType</code> <code>Server Core</code></td><td>Device class <code>Server</code>. The package never starts the notifier at sign-in, whatever <code>NO_TRAY</code> says, and the agent reports no interactive helpers (<code>Profile::interactive_helpers</code>), for the session helper (#56) and the notifier (#146). Nothing else differs: the service, ACLs and settings are the same.</td></tr>
+<tr><td>Server Core</td><td><code>ServerNT</code> or <code>LanmanNT</code>, and <code>InstallationType</code> <code>Server Core</code></td><td>Device class <code>Server</code>. The package omits the notifier executable and sign-in entry, and the agent reports no interactive helpers (<code>Profile::interactive_helpers</code>), for the session helper (#56) and the notifier (#146). Nothing else differs: the service, ACLs and settings are the same.</td></tr>
 <tr><td>Domain controller</td><td><code>ProductType</code> <code>LanmanNT</code></td><td>Device class <code>Server</code>, with <code>Profile::domain_controller</code> set for server defaults (#65) and learning (E05).</td></tr>
-<tr><td>Session host server</td><td><code>TSAppCompat</code> 1 (not on Server Core)</td><td>Device class <code>MultiSession</code>: one service per host. Per-session context comes with the session helper (#56) and events (#63).</td></tr>
+<tr><td>Session host server</td><td><code>TSAppCompat</code> 1 (not on Server Core)</td><td>Device class <code>MultiSession</code>: one service per host. Process events report the terminal session ID and kind. Remote sessions include the available client hostname, address and software build. Process and library policy rules can match <code>session.client_hostname</code> and <code>session.client_ip</code>. Windows obtains these values from the connecting client. They do not authenticate it.</td></tr>
 <tr><td>Multi-session client edition</td><td><code>EditionID</code> <code>ServerRdsh</code> (it reports <code>ServerNT</code>)</td><td>Device class <code>MultiSession</code>.</td></tr>
 </tbody>
 </table>
@@ -466,13 +466,25 @@ captured:</p>
 <pre><code class="language-bat">sc.exe stop PalisadeAgent
 "%ProgramFiles%\Palisade\palisade-agent.exe" --seal-image
 </code></pre>
-<p><code>--seal-image</code> (<code>palisade_agent::image::seal</code>) removes everything that identifies this device: the
-stored enrolment token and the handoff file, the device ID, key and certificate that enrolment
-(#223) will write, the record of the machine they were made on, and the event queue. It keeps the
-policy cache, so clones enforce the image's policy before their first check-in, the inventory, the
-install-time settings and the logs. It then writes <code>image.sealed</code>, recording the machine GUID
-(<code>SOFTWARE\…\Cryptography\MachineGuid</code>), which the OS generates again on a generalised image's
-first boot. If the GUID cannot be read, nothing is changed.</p>
+<p>Sealing removes the stored enrolment token and its handoff file, the sealed device credential
+(<code>data/identity.bin</code> by default), its temporary copy, the machine binding, and queued events in
+<code>spool/</code>. It also clears earlier versions' device files and queue. The policy and inventory caches,
+install settings, and logs stay on the image. A custom <code>PALISADE_DATA_DIR</code> must match the service's
+setting when running the command. If cleanup is interrupted, rerun the command before capture.
+The agent suspends enrolment until cleanup finishes.</p>
+<p>The seal records the current machine GUID in <code>image.sealed</code> at the install root or in the custom
+data directory. On a generalised image, Windows generates a new GUID on first boot. The agent
+checks the marker before opening the device key or contacting the enrolment server. When an
+existing installation upgrades, its first successful start binds the existing credential to its
+machine GUID. For an enrolled template, <code>image.template</code> retains its server-assigned device ID.
+Clones report that ID on their authenticated check-ins. The server records <code>vdi_clone</code> and links
+<code>template_id</code> only when both devices belong to the same tenant and group. Images sealed before
+enrolment report an unregistered template. Older servers ignore the optional header.</p>
+<p>At first boot the clone reads the inventory inherited on disk before local journal processing.
+Its first authenticated inventory request supplies a SHA-256 digest of the baseline, including
+file paths, hashes and location facts. If the linked template has that complete inventory, the
+server copies it into the clone's new generation and the agent uploads only local differences.
+If either side lacks an exact baseline, the agent sends a fresh full inventory.</p>
 <p>At every start the agent decides its identity state (<code>image::identity_state</code>):</p>
 <div class="table-wrapper">
 <table>
@@ -481,7 +493,7 @@ first boot. If the GUID cannot be read, nothing is changed.</p>
 </thead>
 <tbody>
 <tr><td><code>SealedTemplate</code></td><td>Sealed, same machine GUID</td><td>Not used</td><td>Does not enrol, so the template never gets an identity its clones inherit</td></tr>
-<tr><td><code>FirstBootClone</code></td><td>Sealed, different GUID</td><td>Not used</td><td>Enrols with a new identity, then <code>finish_reidentify</code> clears the seal</td></tr>
+<tr><td><code>FirstBootClone</code></td><td>Sealed, different GUID</td><td>Not used</td><td>Enrols with a new identity, then <code>DeviceBinding::finish</code> clears the seal</td></tr>
 <tr><td><code>CopiedIdentity</code></td><td>No seal, but the identity was made on another GUID (an unsealed image was cloned)</td><td>Not used</td><td>Enrols again</td></tr>
 <tr><td><code>Unknown</code></td><td>The GUID cannot be read</td><td>Not used</td><td>Does not enrol</td></tr>
 <tr><td><code>Normal</code></td><td>Otherwise</td><td>Used</td><td>As configured</td></tr>
@@ -490,8 +502,8 @@ first boot. If the GUID cannot be read, nothing is changed.</p>
 </div>
 <p>A non-persistent desktop that resets to the sealed image at every sign-out is a first-boot clone
 each time, and gets a new identity at each boot; stale-record clean-up and reuse by host name are
-the server's (#10, #223). The policy-driven VDI settings of #68 (<code>vdi.identity_mode</code>, delta
-inventory, flush on logoff) and further clone signals (SMBIOS UUID, machine SID) come with
+the server's (#10, #223). The policy-driven VDI identity modes, logoff flush settings and
+further clone signals (SMBIOS UUID, machine SID) come with
 enrolment and the event pipeline.</p>
 <h3 id="what-is-verified-where"><a class="header" href="#what-is-verified-where">What is verified where</a></h3>
 <div class="table-wrapper">
@@ -501,10 +513,10 @@ enrolment and the event pipeline.</p>
 </thead>
 <tbody>
 <tr><td>Package install, upgrade, repair, removal, service, ACLs, token hand-over</td><td>CI <code>package</code> job, Windows x64 (<code>windows-latest</code>, a Server edition with a desktop) and Windows 11 ARM64 (<code>windows-11-arm</code>), natively</td></tr>
-<tr><td>Notifier autostart left out on Server Core</td><td>Package table check in <code>xtask</code> tests; the smoke test follows the runner's installation type, which on the hosted runners is never Server Core</td></tr>
-<tr><td>Profile detection, device class, seal and clone states</td><td>Unit tests on the mock registry, on every OS</td></tr>
+<tr><td>Server Core 2022</td><td>The x64 package job runs the agent test executables, package smoke test and installed-agent harness in a process-isolated Server Core image. The package check verifies the guest build and absence of the notifier file and sign-in entry. If the container layer cannot establish a trusted volume for its file ACLs, the smoke test requires the MSI to roll back the filesystem token handoff and the installed agent to report the permission error. The installed-service harness then enrols through the service’s protected registry environment and verifies check-in and identity after upgrade.</td></tr>
+<tr><td>Profile detection, device class, seal and clone states</td><td>The mTLS suite enrols five simulated clones with distinct keys and device IDs. Each verifies the inherited signed group policy, allows and denies a test hash before its first check-in, and uploads two changes using under 1% of the 800-file template's HTTP inventory request bytes.</td></tr>
 <tr><td>Install, enrolment with a server, check-in, upgrade keeping the identity, service and program-folder protection, removal</td><td>CI <code>package</code> job, after the smoke test: <code>cargo xtask vm hosted</code> (<a href="testing.html#windows-integration-harness">testing.md</a>)</td></tr>
-<tr><td>Server Core, domain controller, session host, multi-session client, sysprep and clones on real machines</td><td>Not yet: listed as local-only scenarios of the VM harness (#26). Until then they are verified only by the unit tests above</td></tr>
+<tr><td>Domain controller, RDS and generalised VDI guests</td><td>The VM scenarios in #26 require Windows hosts for a 50-session RDS CPU measurement, sysprep and differencing VHD boot, and cache-key portability under machine-scope data protection.</td></tr>
 </tbody>
 </table>
 </div>

@@ -371,661 +371,682 @@
 <a href=#371 id=371 data-nosnippet>371</a>    </span><span class="kw">pub </span>entries: Vec&lt;AuditEntry&gt;,
 <a href=#372 id=372 data-nosnippet>372</a>    <span class="doccomment">/// Keys hidden by a dismissal.
 <a href=#373 id=373 data-nosnippet>373</a>    </span><span class="kw">pub </span>hidden: Vec&lt;String&gt;,
-<a href=#374 id=374 data-nosnippet>374</a>    <span class="doccomment">/// Keys already decided (approved, applied, rejected or reverted).
-<a href=#375 id=375 data-nosnippet>375</a>    </span><span class="kw">pub </span>decided: Vec&lt;String&gt;,
-<a href=#376 id=376 data-nosnippet>376</a>}
-<a href=#377 id=377 data-nosnippet>377</a>
-<a href=#378 id=378 data-nosnippet>378</a><span class="doccomment">/// Takes a run's checked recommendations into review against the
-<a href=#379 id=379 data-nosnippet>379</a>/// `existing` items: new keys become `proposed` (or `held` when a
-<a href=#380 id=380 data-nosnippet>380</a>/// guardrail holds them), items still in review are refreshed with the new
-<a href=#381 id=381 data-nosnippet>381</a>/// rules and results (their approvals cleared if the rules or guardrails changed), and
-<a href=#382 id=382 data-nosnippet>382</a>/// recommendations a dismissal hides or a decision covers are left out.
-<a href=#383 id=383 data-nosnippet>383</a></span><span class="attr">#[must_use]
-<a href=#384 id=384 data-nosnippet>384</a></span><span class="kw">pub fn </span>intake(
-<a href=#385 id=385 data-nosnippet>385</a>    existing: <span class="kw-2">&amp;</span>[Item],
-<a href=#386 id=386 data-nosnippet>386</a>    checked: <span class="kw-2">&amp;</span>[Checked&lt;<span class="lifetime">'_</span>&gt;],
-<a href=#387 id=387 data-nosnippet>387</a>    run: Uuid7,
-<a href=#388 id=388 data-nosnippet>388</a>    now: Timestamp,
-<a href=#389 id=389 data-nosnippet>389</a>    new_id: <span class="kw-2">&amp;mut </span><span class="kw">dyn </span>FnMut() -&gt; Uuid7,
-<a href=#390 id=390 data-nosnippet>390</a>) -&gt; Intake {
-<a href=#391 id=391 data-nosnippet>391</a>    <span class="kw">let </span><span class="kw-2">mut </span>out = Intake::default();
-<a href=#392 id=392 data-nosnippet>392</a>    <span class="kw">for </span>c <span class="kw">in </span>checked {
-<a href=#393 id=393 data-nosnippet>393</a>        <span class="kw">let </span>rec = c.recommendation;
-<a href=#394 id=394 data-nosnippet>394</a>        <span class="kw">if </span>existing.iter().any(|i| hides(i, rec)) {
-<a href=#395 id=395 data-nosnippet>395</a>            out.hidden.push(rec.key.clone());
-<a href=#396 id=396 data-nosnippet>396</a>            <span class="kw">continue</span>;
-<a href=#397 id=397 data-nosnippet>397</a>        }
-<a href=#398 id=398 data-nosnippet>398</a>        <span class="kw">let </span>status = <span class="kw">match </span>guard::worst(<span class="kw-2">&amp;</span>c.guardrails) {
-<a href=#399 id=399 data-nosnippet>399</a>            <span class="prelude-val">Some</span>(Severity::Hold) =&gt; Status::Held,
-<a href=#400 id=400 data-nosnippet>400</a>            <span class="kw">_ </span>=&gt; Status::Proposed,
-<a href=#401 id=401 data-nosnippet>401</a>        };
-<a href=#402 id=402 data-nosnippet>402</a>        <span class="kw">match </span>existing.iter().find(|i| i.key == rec.key) {
-<a href=#403 id=403 data-nosnippet>403</a>            <span class="prelude-val">Some</span>(i) <span class="kw">if </span><span class="macro">matches!</span>(i.status, Status::Proposed | Status::Held) =&gt; {
-<a href=#404 id=404 data-nosnippet>404</a>                <span class="kw">let </span><span class="kw-2">mut </span>item = i.clone();
-<a href=#405 id=405 data-nosnippet>405</a>                <span class="kw">let </span>changed = item.rules != rec.chosen.rules || item.guardrails != c.guardrails;
-<a href=#406 id=406 data-nosnippet>406</a>                item.identity = rec.chosen.identity;
-<a href=#407 id=407 data-nosnippet>407</a>                item.rules.clone_from(<span class="kw-2">&amp;</span>rec.chosen.rules);
-<a href=#408 id=408 data-nosnippet>408</a>                item.files.clone_from(<span class="kw-2">&amp;</span>rec.evidence.files);
-<a href=#409 id=409 data-nosnippet>409</a>                item.explanation.clone_from(<span class="kw-2">&amp;</span>rec.explanation);
-<a href=#410 id=410 data-nosnippet>410</a>                item.guardrails.clone_from(<span class="kw-2">&amp;</span>c.guardrails);
-<a href=#411 id=411 data-nosnippet>411</a>                item.simulation.clone_from(<span class="kw-2">&amp;</span>c.simulation);
-<a href=#412 id=412 data-nosnippet>412</a>                item.destination = c.destination.clone();
-<a href=#413 id=413 data-nosnippet>413</a>                <span class="kw">if </span>changed {
-<a href=#414 id=414 data-nosnippet>414</a>                    item.approvals.clear();
-<a href=#415 id=415 data-nosnippet>415</a>                    <span class="comment">// A reviewer can hold a proposal even when no guardrail did.
-<a href=#416 id=416 data-nosnippet>416</a>                    </span><span class="kw">if </span>i.status != Status::Held || i.worst() == <span class="prelude-val">Some</span>(Severity::Hold) {
-<a href=#417 id=417 data-nosnippet>417</a>                        item.status = status;
-<a href=#418 id=418 data-nosnippet>418</a>                    }
-<a href=#419 id=419 data-nosnippet>419</a>                }
-<a href=#420 id=420 data-nosnippet>420</a>                <span class="comment">// Only a change in content rewrites the item: a new run on
-<a href=#421 id=421 data-nosnippet>421</a>                // its own is not one.
-<a href=#422 id=422 data-nosnippet>422</a>                </span><span class="kw">if </span><span class="kw-2">&amp;</span>item != i {
-<a href=#423 id=423 data-nosnippet>423</a>                    item.run = <span class="prelude-val">Some</span>(run);
-<a href=#424 id=424 data-nosnippet>424</a>                    <span class="kw">let </span>from = i.status;
-<a href=#425 id=425 data-nosnippet>425</a>                    out.entries.push(entry(
-<a href=#426 id=426 data-nosnippet>426</a>                        <span class="kw-2">&amp;</span>item,
-<a href=#427 id=427 data-nosnippet>427</a>                        now,
-<a href=#428 id=428 data-nosnippet>428</a>                        <span class="string">"engine"</span>,
-<a href=#429 id=429 data-nosnippet>429</a>                        Action::Edit,
-<a href=#430 id=430 data-nosnippet>430</a>                        <span class="prelude-val">Some</span>(<span class="string">"refreshed by a new run"</span>),
-<a href=#431 id=431 data-nosnippet>431</a>                        <span class="prelude-val">Some</span>(from),
-<a href=#432 id=432 data-nosnippet>432</a>                    ));
-<a href=#433 id=433 data-nosnippet>433</a>                    out.items.push(item);
-<a href=#434 id=434 data-nosnippet>434</a>                }
-<a href=#435 id=435 data-nosnippet>435</a>            }
-<a href=#436 id=436 data-nosnippet>436</a>            <span class="prelude-val">Some</span>(i) <span class="kw">if </span>i.status == Status::Dismissed =&gt; {
-<a href=#437 id=437 data-nosnippet>437</a>                <span class="comment">// A dismissal of another reach that does not hide it any
-<a href=#438 id=438 data-nosnippet>438</a>                // more: leave it dismissed until restored.
-<a href=#439 id=439 data-nosnippet>439</a>                </span>out.hidden.push(rec.key.clone());
-<a href=#440 id=440 data-nosnippet>440</a>            }
-<a href=#441 id=441 data-nosnippet>441</a>            <span class="prelude-val">Some</span>(<span class="kw">_</span>) =&gt; out.decided.push(rec.key.clone()),
-<a href=#442 id=442 data-nosnippet>442</a>            <span class="prelude-val">None </span>=&gt; {
-<a href=#443 id=443 data-nosnippet>443</a>                <span class="kw">let </span>item = Item {
-<a href=#444 id=444 data-nosnippet>444</a>                    id: new_id(),
-<a href=#445 id=445 data-nosnippet>445</a>                    key: rec.key.clone(),
-<a href=#446 id=446 data-nosnippet>446</a>                    cluster: cluster_of(<span class="kw-2">&amp;</span>rec.subject),
-<a href=#447 id=447 data-nosnippet>447</a>                    files: rec.evidence.files.clone(),
-<a href=#448 id=448 data-nosnippet>448</a>                    identity: rec.chosen.identity,
-<a href=#449 id=449 data-nosnippet>449</a>                    rules: rec.chosen.rules.clone(),
-<a href=#450 id=450 data-nosnippet>450</a>                    explanation: rec.explanation.clone(),
-<a href=#451 id=451 data-nosnippet>451</a>                    guardrails: c.guardrails.clone(),
-<a href=#452 id=452 data-nosnippet>452</a>                    simulation: c.simulation.clone(),
-<a href=#453 id=453 data-nosnippet>453</a>                    destination: c.destination.clone(),
-<a href=#454 id=454 data-nosnippet>454</a>                    status,
-<a href=#455 id=455 data-nosnippet>455</a>                    approvals: Vec::new(),
-<a href=#456 id=456 data-nosnippet>456</a>                    dismiss_scope: <span class="prelude-val">None</span>,
-<a href=#457 id=457 data-nosnippet>457</a>                    change: <span class="prelude-val">None</span>,
-<a href=#458 id=458 data-nosnippet>458</a>                    run: <span class="prelude-val">Some</span>(run),
-<a href=#459 id=459 data-nosnippet>459</a>                    created_at: now,
-<a href=#460 id=460 data-nosnippet>460</a>                    revision: <span class="number">0</span>,
-<a href=#461 id=461 data-nosnippet>461</a>                };
-<a href=#462 id=462 data-nosnippet>462</a>                out.entries
-<a href=#463 id=463 data-nosnippet>463</a>                    .push(entry(<span class="kw-2">&amp;</span>item, now, <span class="string">"engine"</span>, Action::Proposed, <span class="prelude-val">None</span>, <span class="prelude-val">None</span>));
-<a href=#464 id=464 data-nosnippet>464</a>                out.items.push(item);
-<a href=#465 id=465 data-nosnippet>465</a>            }
-<a href=#466 id=466 data-nosnippet>466</a>        }
-<a href=#467 id=467 data-nosnippet>467</a>    }
-<a href=#468 id=468 data-nosnippet>468</a>    out
-<a href=#469 id=469 data-nosnippet>469</a>}
-<a href=#470 id=470 data-nosnippet>470</a>
-<a href=#471 id=471 data-nosnippet>471</a><span class="kw">fn </span>check_actor(actor: <span class="kw-2">&amp;</span>str) -&gt; <span class="prelude-ty">Result</span>&lt;(), ReviewError&gt; {
-<a href=#472 id=472 data-nosnippet>472</a>    <span class="kw">let </span>n = actor.trim().chars().count();
-<a href=#473 id=473 data-nosnippet>473</a>    <span class="kw">if </span>n == <span class="number">0 </span>|| n &gt; MAX_ACTOR_CHARS || actor.chars().any(char::is_control) {
-<a href=#474 id=474 data-nosnippet>474</a>        <span class="kw">return </span><span class="prelude-val">Err</span>(ReviewError::Actor);
-<a href=#475 id=475 data-nosnippet>475</a>    }
-<a href=#476 id=476 data-nosnippet>476</a>    <span class="prelude-val">Ok</span>(())
-<a href=#477 id=477 data-nosnippet>477</a>}
-<a href=#478 id=478 data-nosnippet>478</a>
-<a href=#479 id=479 data-nosnippet>479</a><span class="kw">fn </span>check_reason(reason: <span class="prelude-ty">Option</span>&lt;<span class="kw-2">&amp;</span>str&gt;, required: bool) -&gt; <span class="prelude-ty">Result</span>&lt;(), ReviewError&gt; {
-<a href=#480 id=480 data-nosnippet>480</a>    <span class="kw">match </span>reason.map(str::trim) {
-<a href=#481 id=481 data-nosnippet>481</a>        <span class="prelude-val">Some</span>(r) <span class="kw">if </span>r.chars().count() &gt; MAX_REASON_CHARS =&gt; <span class="prelude-val">Err</span>(ReviewError::Reason),
-<a href=#482 id=482 data-nosnippet>482</a>        <span class="prelude-val">Some</span>(r) <span class="kw">if </span>!r.is_empty() =&gt; <span class="prelude-val">Ok</span>(()),
-<a href=#483 id=483 data-nosnippet>483</a>        <span class="kw">_ if </span>required =&gt; <span class="prelude-val">Err</span>(ReviewError::Reason),
-<a href=#484 id=484 data-nosnippet>484</a>        <span class="kw">_ </span>=&gt; <span class="prelude-val">Ok</span>(()),
+<a href=#374 id=374 data-nosnippet>374</a>    <span class="doccomment">/// Matching keys already owned by another review group.
+<a href=#375 id=375 data-nosnippet>375</a>    </span><span class="kw">pub </span>destination_conflicts: Vec&lt;String&gt;,
+<a href=#376 id=376 data-nosnippet>376</a>    <span class="doccomment">/// Keys already decided (approved, applied, rejected or reverted).
+<a href=#377 id=377 data-nosnippet>377</a>    </span><span class="kw">pub </span>decided: Vec&lt;String&gt;,
+<a href=#378 id=378 data-nosnippet>378</a>}
+<a href=#379 id=379 data-nosnippet>379</a>
+<a href=#380 id=380 data-nosnippet>380</a><span class="doccomment">/// Takes a run's checked recommendations into review against the
+<a href=#381 id=381 data-nosnippet>381</a>/// `existing` items: new keys become `proposed` (or `held` when a
+<a href=#382 id=382 data-nosnippet>382</a>/// guardrail holds them), items still in review are refreshed with the new
+<a href=#383 id=383 data-nosnippet>383</a>/// rules and results (a new destination, rule, guardrail or replay clears prior approvals), and
+<a href=#384 id=384 data-nosnippet>384</a>/// recommendations a dismissal hides or a decision covers are left out.
+<a href=#385 id=385 data-nosnippet>385</a></span><span class="attr">#[must_use]
+<a href=#386 id=386 data-nosnippet>386</a></span><span class="kw">pub fn </span>intake(
+<a href=#387 id=387 data-nosnippet>387</a>    existing: <span class="kw-2">&amp;</span>[Item],
+<a href=#388 id=388 data-nosnippet>388</a>    checked: <span class="kw-2">&amp;</span>[Checked&lt;<span class="lifetime">'_</span>&gt;],
+<a href=#389 id=389 data-nosnippet>389</a>    run: Uuid7,
+<a href=#390 id=390 data-nosnippet>390</a>    now: Timestamp,
+<a href=#391 id=391 data-nosnippet>391</a>    new_id: <span class="kw-2">&amp;mut </span><span class="kw">dyn </span>FnMut() -&gt; Uuid7,
+<a href=#392 id=392 data-nosnippet>392</a>) -&gt; Intake {
+<a href=#393 id=393 data-nosnippet>393</a>    <span class="kw">let </span><span class="kw-2">mut </span>out = Intake::default();
+<a href=#394 id=394 data-nosnippet>394</a>    <span class="kw">for </span>c <span class="kw">in </span>checked {
+<a href=#395 id=395 data-nosnippet>395</a>        <span class="kw">let </span>rec = c.recommendation;
+<a href=#396 id=396 data-nosnippet>396</a>        <span class="kw">let </span>prior = existing.iter().find(|i| i.key == rec.key);
+<a href=#397 id=397 data-nosnippet>397</a>        <span class="kw">if </span>prior.is_some_and(|i| i.destination.group != c.destination.group) {
+<a href=#398 id=398 data-nosnippet>398</a>            out.destination_conflicts.push(rec.key.clone());
+<a href=#399 id=399 data-nosnippet>399</a>            <span class="kw">continue</span>;
+<a href=#400 id=400 data-nosnippet>400</a>        }
+<a href=#401 id=401 data-nosnippet>401</a>        <span class="kw">if </span>existing.iter().any(|i| hides(i, rec)) {
+<a href=#402 id=402 data-nosnippet>402</a>            out.hidden.push(rec.key.clone());
+<a href=#403 id=403 data-nosnippet>403</a>            <span class="kw">continue</span>;
+<a href=#404 id=404 data-nosnippet>404</a>        }
+<a href=#405 id=405 data-nosnippet>405</a>        <span class="kw">let </span>status = <span class="kw">match </span>guard::worst(<span class="kw-2">&amp;</span>c.guardrails) {
+<a href=#406 id=406 data-nosnippet>406</a>            <span class="prelude-val">Some</span>(Severity::Hold) =&gt; Status::Held,
+<a href=#407 id=407 data-nosnippet>407</a>            <span class="kw">_ </span>=&gt; Status::Proposed,
+<a href=#408 id=408 data-nosnippet>408</a>        };
+<a href=#409 id=409 data-nosnippet>409</a>        <span class="kw">match </span>prior {
+<a href=#410 id=410 data-nosnippet>410</a>            <span class="prelude-val">Some</span>(i) <span class="kw">if </span><span class="macro">matches!</span>(i.status, Status::Proposed | Status::Held) =&gt; {
+<a href=#411 id=411 data-nosnippet>411</a>                <span class="kw">let </span><span class="kw-2">mut </span>item = i.clone();
+<a href=#412 id=412 data-nosnippet>412</a>                <span class="kw">let </span>changed = item.rules != rec.chosen.rules
+<a href=#413 id=413 data-nosnippet>413</a>                    || item.destination != c.destination
+<a href=#414 id=414 data-nosnippet>414</a>                    || item.guardrails != c.guardrails
+<a href=#415 id=415 data-nosnippet>415</a>                    || item.simulation != c.simulation;
+<a href=#416 id=416 data-nosnippet>416</a>                item.identity = rec.chosen.identity;
+<a href=#417 id=417 data-nosnippet>417</a>                item.rules.clone_from(<span class="kw-2">&amp;</span>rec.chosen.rules);
+<a href=#418 id=418 data-nosnippet>418</a>                item.files.clone_from(<span class="kw-2">&amp;</span>rec.evidence.files);
+<a href=#419 id=419 data-nosnippet>419</a>                item.explanation.clone_from(<span class="kw-2">&amp;</span>rec.explanation);
+<a href=#420 id=420 data-nosnippet>420</a>                item.guardrails.clone_from(<span class="kw-2">&amp;</span>c.guardrails);
+<a href=#421 id=421 data-nosnippet>421</a>                item.simulation.clone_from(<span class="kw-2">&amp;</span>c.simulation);
+<a href=#422 id=422 data-nosnippet>422</a>                item.destination = c.destination.clone();
+<a href=#423 id=423 data-nosnippet>423</a>                <span class="kw">if </span>changed {
+<a href=#424 id=424 data-nosnippet>424</a>                    item.approvals.clear();
+<a href=#425 id=425 data-nosnippet>425</a>                    <span class="comment">// A reviewer can hold a proposal even when no guardrail did.
+<a href=#426 id=426 data-nosnippet>426</a>                    </span><span class="kw">if </span>i.status != Status::Held || i.worst() == <span class="prelude-val">Some</span>(Severity::Hold) {
+<a href=#427 id=427 data-nosnippet>427</a>                        item.status = status;
+<a href=#428 id=428 data-nosnippet>428</a>                    }
+<a href=#429 id=429 data-nosnippet>429</a>                }
+<a href=#430 id=430 data-nosnippet>430</a>                <span class="comment">// Only a change in content rewrites the item: a new run on
+<a href=#431 id=431 data-nosnippet>431</a>                // its own is not one.
+<a href=#432 id=432 data-nosnippet>432</a>                </span><span class="kw">if </span><span class="kw-2">&amp;</span>item != i {
+<a href=#433 id=433 data-nosnippet>433</a>                    item.run = <span class="prelude-val">Some</span>(run);
+<a href=#434 id=434 data-nosnippet>434</a>                    <span class="kw">let </span>from = i.status;
+<a href=#435 id=435 data-nosnippet>435</a>                    out.entries.push(entry(
+<a href=#436 id=436 data-nosnippet>436</a>                        <span class="kw-2">&amp;</span>item,
+<a href=#437 id=437 data-nosnippet>437</a>                        now,
+<a href=#438 id=438 data-nosnippet>438</a>                        <span class="string">"engine"</span>,
+<a href=#439 id=439 data-nosnippet>439</a>                        Action::Edit,
+<a href=#440 id=440 data-nosnippet>440</a>                        <span class="prelude-val">Some</span>(<span class="string">"refreshed by a new run"</span>),
+<a href=#441 id=441 data-nosnippet>441</a>                        <span class="prelude-val">Some</span>(from),
+<a href=#442 id=442 data-nosnippet>442</a>                    ));
+<a href=#443 id=443 data-nosnippet>443</a>                    out.items.push(item);
+<a href=#444 id=444 data-nosnippet>444</a>                }
+<a href=#445 id=445 data-nosnippet>445</a>            }
+<a href=#446 id=446 data-nosnippet>446</a>            <span class="prelude-val">Some</span>(i) <span class="kw">if </span>i.status == Status::Dismissed =&gt; {
+<a href=#447 id=447 data-nosnippet>447</a>                <span class="comment">// A dismissal of another reach that does not hide it any
+<a href=#448 id=448 data-nosnippet>448</a>                // more: leave it dismissed until restored.
+<a href=#449 id=449 data-nosnippet>449</a>                </span>out.hidden.push(rec.key.clone());
+<a href=#450 id=450 data-nosnippet>450</a>            }
+<a href=#451 id=451 data-nosnippet>451</a>            <span class="prelude-val">Some</span>(<span class="kw">_</span>) =&gt; out.decided.push(rec.key.clone()),
+<a href=#452 id=452 data-nosnippet>452</a>            <span class="prelude-val">None </span>=&gt; {
+<a href=#453 id=453 data-nosnippet>453</a>                <span class="kw">let </span>item = Item {
+<a href=#454 id=454 data-nosnippet>454</a>                    id: new_id(),
+<a href=#455 id=455 data-nosnippet>455</a>                    key: rec.key.clone(),
+<a href=#456 id=456 data-nosnippet>456</a>                    cluster: cluster_of(<span class="kw-2">&amp;</span>rec.subject),
+<a href=#457 id=457 data-nosnippet>457</a>                    files: rec.evidence.files.clone(),
+<a href=#458 id=458 data-nosnippet>458</a>                    identity: rec.chosen.identity,
+<a href=#459 id=459 data-nosnippet>459</a>                    rules: rec.chosen.rules.clone(),
+<a href=#460 id=460 data-nosnippet>460</a>                    explanation: rec.explanation.clone(),
+<a href=#461 id=461 data-nosnippet>461</a>                    guardrails: c.guardrails.clone(),
+<a href=#462 id=462 data-nosnippet>462</a>                    simulation: c.simulation.clone(),
+<a href=#463 id=463 data-nosnippet>463</a>                    destination: c.destination.clone(),
+<a href=#464 id=464 data-nosnippet>464</a>                    status,
+<a href=#465 id=465 data-nosnippet>465</a>                    approvals: Vec::new(),
+<a href=#466 id=466 data-nosnippet>466</a>                    dismiss_scope: <span class="prelude-val">None</span>,
+<a href=#467 id=467 data-nosnippet>467</a>                    change: <span class="prelude-val">None</span>,
+<a href=#468 id=468 data-nosnippet>468</a>                    run: <span class="prelude-val">Some</span>(run),
+<a href=#469 id=469 data-nosnippet>469</a>                    created_at: now,
+<a href=#470 id=470 data-nosnippet>470</a>                    revision: <span class="number">0</span>,
+<a href=#471 id=471 data-nosnippet>471</a>                };
+<a href=#472 id=472 data-nosnippet>472</a>                out.entries
+<a href=#473 id=473 data-nosnippet>473</a>                    .push(entry(<span class="kw-2">&amp;</span>item, now, <span class="string">"engine"</span>, Action::Proposed, <span class="prelude-val">None</span>, <span class="prelude-val">None</span>));
+<a href=#474 id=474 data-nosnippet>474</a>                out.items.push(item);
+<a href=#475 id=475 data-nosnippet>475</a>            }
+<a href=#476 id=476 data-nosnippet>476</a>        }
+<a href=#477 id=477 data-nosnippet>477</a>    }
+<a href=#478 id=478 data-nosnippet>478</a>    out
+<a href=#479 id=479 data-nosnippet>479</a>}
+<a href=#480 id=480 data-nosnippet>480</a>
+<a href=#481 id=481 data-nosnippet>481</a><span class="kw">fn </span>check_actor(actor: <span class="kw-2">&amp;</span>str) -&gt; <span class="prelude-ty">Result</span>&lt;(), ReviewError&gt; {
+<a href=#482 id=482 data-nosnippet>482</a>    <span class="kw">let </span>n = actor.trim().chars().count();
+<a href=#483 id=483 data-nosnippet>483</a>    <span class="kw">if </span>n == <span class="number">0 </span>|| n &gt; MAX_ACTOR_CHARS || actor.chars().any(char::is_control) {
+<a href=#484 id=484 data-nosnippet>484</a>        <span class="kw">return </span><span class="prelude-val">Err</span>(ReviewError::Actor);
 <a href=#485 id=485 data-nosnippet>485</a>    }
-<a href=#486 id=486 data-nosnippet>486</a>}
-<a href=#487 id=487 data-nosnippet>487</a>
-<a href=#488 id=488 data-nosnippet>488</a><span class="kw">fn </span>blocked(item: <span class="kw-2">&amp;</span>Item) -&gt; <span class="prelude-ty">Option</span>&lt;ReviewError&gt; {
-<a href=#489 id=489 data-nosnippet>489</a>    <span class="kw">let </span>b: Vec&lt;String&gt; = item
-<a href=#490 id=490 data-nosnippet>490</a>        .guardrails
-<a href=#491 id=491 data-nosnippet>491</a>        .iter()
-<a href=#492 id=492 data-nosnippet>492</a>        .filter(|r| r.severity == Severity::Block)
-<a href=#493 id=493 data-nosnippet>493</a>        .map(|r| r.id.code().to_owned())
-<a href=#494 id=494 data-nosnippet>494</a>        .collect::&lt;BTreeSet&lt;<span class="kw">_</span>&gt;&gt;()
-<a href=#495 id=495 data-nosnippet>495</a>        .into_iter()
-<a href=#496 id=496 data-nosnippet>496</a>        .collect();
-<a href=#497 id=497 data-nosnippet>497</a>    (!b.is_empty()).then_some(ReviewError::Blocked(b))
-<a href=#498 id=498 data-nosnippet>498</a>}
-<a href=#499 id=499 data-nosnippet>499</a>
-<a href=#500 id=500 data-nosnippet>500</a><span class="doccomment">/// Applies a reviewer's `action` to `item` (approve, reject, hold, dismiss
-<a href=#501 id=501 data-nosnippet>501</a>/// or restore; applying and reverting go through [`apply`] and
-<a href=#502 id=502 data-nosnippet>502</a>/// [`revert`]). People act through this; auto-apply through
-<a href=#503 id=503 data-nosnippet>503</a>/// [`auto_approve`].
-<a href=#504 id=504 data-nosnippet>504</a>///
-<a href=#505 id=505 data-nosnippet>505</a>/// # Errors
-<a href=#506 id=506 data-nosnippet>506</a>///
-<a href=#507 id=507 data-nosnippet>507</a>/// [`ReviewError`]; `item` is unchanged then.
-<a href=#508 id=508 data-nosnippet>508</a></span><span class="kw">pub fn </span>act(
-<a href=#509 id=509 data-nosnippet>509</a>    item: <span class="kw-2">&amp;mut </span>Item,
-<a href=#510 id=510 data-nosnippet>510</a>    action: Action,
-<a href=#511 id=511 data-nosnippet>511</a>    actor: <span class="kw-2">&amp;</span>str,
-<a href=#512 id=512 data-nosnippet>512</a>    reason: <span class="prelude-ty">Option</span>&lt;<span class="kw-2">&amp;</span>str&gt;,
-<a href=#513 id=513 data-nosnippet>513</a>    now: Timestamp,
-<a href=#514 id=514 data-nosnippet>514</a>) -&gt; <span class="prelude-ty">Result</span>&lt;AuditEntry, ReviewError&gt; {
-<a href=#515 id=515 data-nosnippet>515</a>    check_actor(actor)<span class="question-mark">?</span>;
-<a href=#516 id=516 data-nosnippet>516</a>    <span class="kw">if </span>actor.trim().eq_ignore_ascii_case(AUTO_ACTOR) || actor.trim() == <span class="string">"engine" </span>{
-<a href=#517 id=517 data-nosnippet>517</a>        <span class="kw">return </span><span class="prelude-val">Err</span>(ReviewError::Actor);
-<a href=#518 id=518 data-nosnippet>518</a>    }
-<a href=#519 id=519 data-nosnippet>519</a>    <span class="kw">let </span>from = item.status;
-<a href=#520 id=520 data-nosnippet>520</a>    <span class="kw">let </span>refuse = |name: <span class="kw-2">&amp;</span><span class="lifetime">'static </span>str| ReviewError::Transition { from, action: name };
-<a href=#521 id=521 data-nosnippet>521</a>    <span class="kw">let </span><span class="kw-2">mut </span>next = item.clone();
-<a href=#522 id=522 data-nosnippet>522</a>    <span class="kw">match </span><span class="kw-2">&amp;</span>action {
-<a href=#523 id=523 data-nosnippet>523</a>        Action::Approve =&gt; {
-<a href=#524 id=524 data-nosnippet>524</a>            <span class="kw">if </span>!<span class="macro">matches!</span>(from, Status::Proposed | Status::Held) {
-<a href=#525 id=525 data-nosnippet>525</a>                <span class="kw">return </span><span class="prelude-val">Err</span>(refuse(<span class="string">"approve"</span>));
-<a href=#526 id=526 data-nosnippet>526</a>            }
-<a href=#527 id=527 data-nosnippet>527</a>            <span class="kw">if let </span><span class="prelude-val">Some</span>(e) = blocked(item) {
-<a href=#528 id=528 data-nosnippet>528</a>                <span class="kw">return </span><span class="prelude-val">Err</span>(e);
-<a href=#529 id=529 data-nosnippet>529</a>            }
-<a href=#530 id=530 data-nosnippet>530</a>            check_reason(reason, <span class="bool-val">false</span>)<span class="question-mark">?</span>;
-<a href=#531 id=531 data-nosnippet>531</a>            <span class="kw">let </span>needs_two = from == Status::Held || item.worst() == <span class="prelude-val">Some</span>(Severity::Hold);
-<a href=#532 id=532 data-nosnippet>532</a>            <span class="kw">if </span>item
-<a href=#533 id=533 data-nosnippet>533</a>                .approvals
-<a href=#534 id=534 data-nosnippet>534</a>                .iter()
-<a href=#535 id=535 data-nosnippet>535</a>                .any(|a| a.actor.eq_ignore_ascii_case(actor.trim()))
-<a href=#536 id=536 data-nosnippet>536</a>            {
-<a href=#537 id=537 data-nosnippet>537</a>                <span class="kw">return </span><span class="prelude-val">Err</span>(ReviewError::SecondApprover);
-<a href=#538 id=538 data-nosnippet>538</a>            }
-<a href=#539 id=539 data-nosnippet>539</a>            next.approvals.push(Approval {
-<a href=#540 id=540 data-nosnippet>540</a>                actor: actor.trim().to_owned(),
-<a href=#541 id=541 data-nosnippet>541</a>                at: now,
-<a href=#542 id=542 data-nosnippet>542</a>            });
-<a href=#543 id=543 data-nosnippet>543</a>            next.status = <span class="kw">if </span>needs_two &amp;&amp; next.approvals.len() &lt; <span class="number">2 </span>{
-<a href=#544 id=544 data-nosnippet>544</a>                Status::Held
-<a href=#545 id=545 data-nosnippet>545</a>            } <span class="kw">else </span>{
-<a href=#546 id=546 data-nosnippet>546</a>                Status::Approved
-<a href=#547 id=547 data-nosnippet>547</a>            };
-<a href=#548 id=548 data-nosnippet>548</a>        }
-<a href=#549 id=549 data-nosnippet>549</a>        Action::Reject =&gt; {
-<a href=#550 id=550 data-nosnippet>550</a>            <span class="kw">if </span>!<span class="macro">matches!</span>(from, Status::Proposed | Status::Held | Status::Approved) {
-<a href=#551 id=551 data-nosnippet>551</a>                <span class="kw">return </span><span class="prelude-val">Err</span>(refuse(<span class="string">"reject"</span>));
-<a href=#552 id=552 data-nosnippet>552</a>            }
-<a href=#553 id=553 data-nosnippet>553</a>            check_reason(reason, <span class="bool-val">true</span>)<span class="question-mark">?</span>;
-<a href=#554 id=554 data-nosnippet>554</a>            next.status = Status::Rejected;
-<a href=#555 id=555 data-nosnippet>555</a>            next.approvals.clear();
-<a href=#556 id=556 data-nosnippet>556</a>        }
-<a href=#557 id=557 data-nosnippet>557</a>        Action::Hold =&gt; {
-<a href=#558 id=558 data-nosnippet>558</a>            <span class="kw">if </span>!<span class="macro">matches!</span>(from, Status::Proposed | Status::Approved) {
-<a href=#559 id=559 data-nosnippet>559</a>                <span class="kw">return </span><span class="prelude-val">Err</span>(refuse(<span class="string">"hold"</span>));
-<a href=#560 id=560 data-nosnippet>560</a>            }
-<a href=#561 id=561 data-nosnippet>561</a>            check_reason(reason, <span class="bool-val">true</span>)<span class="question-mark">?</span>;
-<a href=#562 id=562 data-nosnippet>562</a>            next.status = Status::Held;
-<a href=#563 id=563 data-nosnippet>563</a>            next.approvals.clear();
-<a href=#564 id=564 data-nosnippet>564</a>        }
-<a href=#565 id=565 data-nosnippet>565</a>        Action::Dismiss { scope } =&gt; {
-<a href=#566 id=566 data-nosnippet>566</a>            <span class="kw">if </span>!<span class="macro">matches!</span>(from, Status::Proposed | Status::Held) {
-<a href=#567 id=567 data-nosnippet>567</a>                <span class="kw">return </span><span class="prelude-val">Err</span>(refuse(<span class="string">"dismiss"</span>));
-<a href=#568 id=568 data-nosnippet>568</a>            }
-<a href=#569 id=569 data-nosnippet>569</a>            check_reason(reason, <span class="bool-val">true</span>)<span class="question-mark">?</span>;
-<a href=#570 id=570 data-nosnippet>570</a>            next.status = Status::Dismissed;
-<a href=#571 id=571 data-nosnippet>571</a>            next.dismiss_scope = <span class="prelude-val">Some</span>(<span class="kw-2">*</span>scope);
-<a href=#572 id=572 data-nosnippet>572</a>            next.approvals.clear();
-<a href=#573 id=573 data-nosnippet>573</a>        }
-<a href=#574 id=574 data-nosnippet>574</a>        Action::Restore =&gt; {
-<a href=#575 id=575 data-nosnippet>575</a>            <span class="kw">if </span>!<span class="macro">matches!</span>(from, Status::Dismissed | Status::Rejected) {
-<a href=#576 id=576 data-nosnippet>576</a>                <span class="kw">return </span><span class="prelude-val">Err</span>(refuse(<span class="string">"restore"</span>));
-<a href=#577 id=577 data-nosnippet>577</a>            }
-<a href=#578 id=578 data-nosnippet>578</a>            check_reason(reason, <span class="bool-val">false</span>)<span class="question-mark">?</span>;
-<a href=#579 id=579 data-nosnippet>579</a>            next.status = <span class="kw">match </span>next.worst() {
-<a href=#580 id=580 data-nosnippet>580</a>                <span class="prelude-val">Some</span>(Severity::Hold) =&gt; Status::Held,
-<a href=#581 id=581 data-nosnippet>581</a>                <span class="kw">_ </span>=&gt; Status::Proposed,
-<a href=#582 id=582 data-nosnippet>582</a>            };
-<a href=#583 id=583 data-nosnippet>583</a>            next.dismiss_scope = <span class="prelude-val">None</span>;
-<a href=#584 id=584 data-nosnippet>584</a>        }
-<a href=#585 id=585 data-nosnippet>585</a>        Action::Proposed | Action::Edit | Action::Apply { .. } | Action::Revert { .. } =&gt; {
-<a href=#586 id=586 data-nosnippet>586</a>            <span class="kw">return </span><span class="prelude-val">Err</span>(refuse(<span class="string">"do that to"</span>));
-<a href=#587 id=587 data-nosnippet>587</a>        }
-<a href=#588 id=588 data-nosnippet>588</a>    }
-<a href=#589 id=589 data-nosnippet>589</a>    <span class="kw-2">*</span>item = next;
-<a href=#590 id=590 data-nosnippet>590</a>    <span class="prelude-val">Ok</span>(entry(item, now, actor.trim(), action, reason, <span class="prelude-val">Some</span>(from)))
-<a href=#591 id=591 data-nosnippet>591</a>}
-<a href=#592 id=592 data-nosnippet>592</a>
-<a href=#593 id=593 data-nosnippet>593</a><span class="doccomment">/// Replaces an item's rules after an administrator edited them ("accept
-<a href=#594 id=594 data-nosnippet>594</a>/// with edits"), with the guardrail results the caller re-ran for the new
-<a href=#595 id=595 data-nosnippet>595</a>/// rules. Approvals are cleared and the item goes back to review.
-<a href=#596 id=596 data-nosnippet>596</a>///
-<a href=#597 id=597 data-nosnippet>597</a>/// # Errors
-<a href=#598 id=598 data-nosnippet>598</a>///
-<a href=#599 id=599 data-nosnippet>599</a>/// [`ReviewError::Transition`] unless the item is in review, or a bad
-<a href=#600 id=600 data-nosnippet>600</a>/// actor.
-<a href=#601 id=601 data-nosnippet>601</a></span><span class="kw">pub fn </span>edit(
-<a href=#602 id=602 data-nosnippet>602</a>    item: <span class="kw-2">&amp;mut </span>Item,
-<a href=#603 id=603 data-nosnippet>603</a>    rules: Vec&lt;Rule&gt;,
-<a href=#604 id=604 data-nosnippet>604</a>    guardrails: Vec&lt;GuardrailResult&gt;,
-<a href=#605 id=605 data-nosnippet>605</a>    simulation: <span class="prelude-ty">Option</span>&lt;Simulation&gt;,
-<a href=#606 id=606 data-nosnippet>606</a>    actor: <span class="kw-2">&amp;</span>str,
-<a href=#607 id=607 data-nosnippet>607</a>    now: Timestamp,
-<a href=#608 id=608 data-nosnippet>608</a>) -&gt; <span class="prelude-ty">Result</span>&lt;AuditEntry, ReviewError&gt; {
-<a href=#609 id=609 data-nosnippet>609</a>    check_actor(actor)<span class="question-mark">?</span>;
-<a href=#610 id=610 data-nosnippet>610</a>    <span class="kw">let </span>from = item.status;
-<a href=#611 id=611 data-nosnippet>611</a>    <span class="kw">if </span>!<span class="macro">matches!</span>(from, Status::Proposed | Status::Held | Status::Approved) {
-<a href=#612 id=612 data-nosnippet>612</a>        <span class="kw">return </span><span class="prelude-val">Err</span>(ReviewError::Transition {
-<a href=#613 id=613 data-nosnippet>613</a>            from,
-<a href=#614 id=614 data-nosnippet>614</a>            action: <span class="string">"edit"</span>,
-<a href=#615 id=615 data-nosnippet>615</a>        });
-<a href=#616 id=616 data-nosnippet>616</a>    }
-<a href=#617 id=617 data-nosnippet>617</a>    item.rules = rules;
-<a href=#618 id=618 data-nosnippet>618</a>    item.guardrails = guardrails;
-<a href=#619 id=619 data-nosnippet>619</a>    item.simulation = simulation;
-<a href=#620 id=620 data-nosnippet>620</a>    item.approvals.clear();
-<a href=#621 id=621 data-nosnippet>621</a>    item.status = <span class="kw">match </span>item.worst() {
-<a href=#622 id=622 data-nosnippet>622</a>        <span class="prelude-val">Some</span>(Severity::Hold) =&gt; Status::Held,
-<a href=#623 id=623 data-nosnippet>623</a>        <span class="kw">_ </span>=&gt; Status::Proposed,
-<a href=#624 id=624 data-nosnippet>624</a>    };
-<a href=#625 id=625 data-nosnippet>625</a>    <span class="prelude-val">Ok</span>(entry(
-<a href=#626 id=626 data-nosnippet>626</a>        item,
-<a href=#627 id=627 data-nosnippet>627</a>        now,
-<a href=#628 id=628 data-nosnippet>628</a>        actor.trim(),
-<a href=#629 id=629 data-nosnippet>629</a>        Action::Edit,
-<a href=#630 id=630 data-nosnippet>630</a>        <span class="prelude-val">None</span>,
-<a href=#631 id=631 data-nosnippet>631</a>        <span class="prelude-val">Some</span>(from),
-<a href=#632 id=632 data-nosnippet>632</a>    ))
-<a href=#633 id=633 data-nosnippet>633</a>}
-<a href=#634 id=634 data-nosnippet>634</a>
-<a href=#635 id=635 data-nosnippet>635</a><span class="doccomment">/// A recorded policy change made from approved items.
-<a href=#636 id=636 data-nosnippet>636</a></span><span class="attr">#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-<a href=#637 id=637 data-nosnippet>637</a></span><span class="kw">pub struct </span>ChangeRecord {
-<a href=#638 id=638 data-nosnippet>638</a>    <span class="doccomment">/// The change's ID.
-<a href=#639 id=639 data-nosnippet>639</a>    </span><span class="kw">pub </span>id: Uuid7,
-<a href=#640 id=640 data-nosnippet>640</a>    <span class="doccomment">/// Who applied it: a person, or [`AUTO_ACTOR`].
-<a href=#641 id=641 data-nosnippet>641</a>    </span><span class="kw">pub </span>actor: String,
-<a href=#642 id=642 data-nosnippet>642</a>    <span class="doccomment">/// When.
-<a href=#643 id=643 data-nosnippet>643</a>    </span><span class="kw">pub </span>at: Timestamp,
-<a href=#644 id=644 data-nosnippet>644</a>    <span class="doccomment">/// The items it applied.
-<a href=#645 id=645 data-nosnippet>645</a>    </span><span class="kw">pub </span>items: Vec&lt;Uuid7&gt;,
-<a href=#646 id=646 data-nosnippet>646</a>    <span class="doccomment">/// The draft.
-<a href=#647 id=647 data-nosnippet>647</a>    </span><span class="kw">pub </span>change: PolicyChange,
-<a href=#648 id=648 data-nosnippet>648</a>    <span class="doccomment">/// The change that reverted it, if one did.
-<a href=#649 id=649 data-nosnippet>649</a>    </span><span class="kw">pub </span>reverted_by: <span class="prelude-ty">Option</span>&lt;Uuid7&gt;,
-<a href=#650 id=650 data-nosnippet>650</a>}
-<a href=#651 id=651 data-nosnippet>651</a>
-<a href=#652 id=652 data-nosnippet>652</a><span class="kw">fn </span>policy_time(t: Timestamp) -&gt; palisade_policy::model::Timestamp {
-<a href=#653 id=653 data-nosnippet>653</a>    palisade_policy::model::Timestamp(t.unix_micros().div_euclid(<span class="number">1_000_000</span>))
-<a href=#654 id=654 data-nosnippet>654</a>}
-<a href=#655 id=655 data-nosnippet>655</a>
-<a href=#656 id=656 data-nosnippet>656</a><span class="kw">fn </span>stamped(item: <span class="kw-2">&amp;</span>Item, actor: <span class="kw-2">&amp;</span>str, now: Timestamp) -&gt; Vec&lt;Rule&gt; {
-<a href=#657 id=657 data-nosnippet>657</a>    <span class="kw">let </span>approvers: Vec&lt;<span class="kw-2">&amp;</span>str&gt; = <span class="kw">if </span>actor == AUTO_ACTOR {
-<a href=#658 id=658 data-nosnippet>658</a>        <span class="macro">vec!</span>[AUTO_ACTOR]
-<a href=#659 id=659 data-nosnippet>659</a>    } <span class="kw">else </span>{
-<a href=#660 id=660 data-nosnippet>660</a>        item.approvals.iter().map(|a| a.actor.as_str()).collect()
-<a href=#661 id=661 data-nosnippet>661</a>    };
-<a href=#662 id=662 data-nosnippet>662</a>    <span class="kw">let </span>approved_by: String = approvers.join(<span class="string">", "</span>).chars().take(MAX_ACTOR_CHARS).collect();
-<a href=#663 id=663 data-nosnippet>663</a>    <span class="kw">let </span>(guardrails, <span class="kw">_</span>) = summary(item);
-<a href=#664 id=664 data-nosnippet>664</a>    <span class="kw">let </span><span class="kw-2">mut </span>justification = <span class="macro">format!</span>(<span class="string">"Recommendation {}: {}"</span>, item.key, item.explanation);
-<a href=#665 id=665 data-nosnippet>665</a>    <span class="kw">if </span>!guardrails.is_empty() {
-<a href=#666 id=666 data-nosnippet>666</a>        justification.push_str(<span class="string">" Guardrails: "</span>);
-<a href=#667 id=667 data-nosnippet>667</a>        justification.push_str(<span class="kw-2">&amp;</span>guardrails.join(<span class="string">", "</span>));
-<a href=#668 id=668 data-nosnippet>668</a>        justification.push(<span class="string">'.'</span>);
-<a href=#669 id=669 data-nosnippet>669</a>    }
-<a href=#670 id=670 data-nosnippet>670</a>    <span class="kw">let </span>justification: String = justification
-<a href=#671 id=671 data-nosnippet>671</a>        .chars()
-<a href=#672 id=672 data-nosnippet>672</a>        .take(palisade_policy::model::limits::MAX_TEXT_CHARS)
-<a href=#673 id=673 data-nosnippet>673</a>        .collect();
-<a href=#674 id=674 data-nosnippet>674</a>    item.rules
-<a href=#675 id=675 data-nosnippet>675</a>        .iter()
-<a href=#676 id=676 data-nosnippet>676</a>        .map(|r| {
-<a href=#677 id=677 data-nosnippet>677</a>            <span class="kw">let </span><span class="kw-2">mut </span>m: Metadata = (<span class="kw-2">*</span>r.metadata).clone();
-<a href=#678 id=678 data-nosnippet>678</a>            m.approved_by = <span class="prelude-val">Some</span>(approved_by.clone());
-<a href=#679 id=679 data-nosnippet>679</a>            m.approved_at = <span class="prelude-val">Some</span>(policy_time(now));
-<a href=#680 id=680 data-nosnippet>680</a>            <span class="kw">if </span>actor == AUTO_ACTOR {
-<a href=#681 id=681 data-nosnippet>681</a>                m.created_by = <span class="prelude-val">Some</span>(AUTO_ACTOR.to_owned());
-<a href=#682 id=682 data-nosnippet>682</a>                <span class="kw">if </span>!m.tags.iter().any(|t| t == <span class="string">"auto-applied"</span>) {
-<a href=#683 id=683 data-nosnippet>683</a>                    m.tags.push(<span class="string">"auto-applied"</span>.to_owned());
-<a href=#684 id=684 data-nosnippet>684</a>                }
-<a href=#685 id=685 data-nosnippet>685</a>            }
-<a href=#686 id=686 data-nosnippet>686</a>            m.justification.get_or_insert(justification.clone());
-<a href=#687 id=687 data-nosnippet>687</a>            <span class="kw">let </span><span class="kw-2">mut </span>r = r.clone();
-<a href=#688 id=688 data-nosnippet>688</a>            r.metadata = RuleMetadata::from(m);
-<a href=#689 id=689 data-nosnippet>689</a>            r
-<a href=#690 id=690 data-nosnippet>690</a>        })
-<a href=#691 id=691 data-nosnippet>691</a>        .collect()
-<a href=#692 id=692 data-nosnippet>692</a>}
-<a href=#693 id=693 data-nosnippet>693</a>
-<a href=#694 id=694 data-nosnippet>694</a><span class="doccomment">/// Puts `items`, all approved, into one policy draft of `doc` (the
-<a href=#695 id=695 data-nosnippet>695</a>/// published policy) and marks them applied. Returns the record of the
-<a href=#696 id=696 data-nosnippet>696</a>/// change and the history entries.
-<a href=#697 id=697 data-nosnippet>697</a>///
-<a href=#698 id=698 data-nosnippet>698</a>/// # Errors
-<a href=#699 id=699 data-nosnippet>699</a>///
-<a href=#700 id=700 data-nosnippet>700</a>/// [`ReviewError`] if an item is not approved, is blocked, or the draft
-<a href=#701 id=701 data-nosnippet>701</a>/// does not validate; nothing changes then.
-<a href=#702 id=702 data-nosnippet>702</a></span><span class="kw">pub fn </span>apply(
-<a href=#703 id=703 data-nosnippet>703</a>    doc: <span class="kw-2">&amp;</span>PolicyDocument,
-<a href=#704 id=704 data-nosnippet>704</a>    items: <span class="kw-2">&amp;mut </span>[Item],
-<a href=#705 id=705 data-nosnippet>705</a>    actor: <span class="kw-2">&amp;</span>str,
-<a href=#706 id=706 data-nosnippet>706</a>    now: Timestamp,
-<a href=#707 id=707 data-nosnippet>707</a>    new_id: <span class="kw-2">&amp;mut </span><span class="kw">dyn </span>FnMut() -&gt; Uuid7,
-<a href=#708 id=708 data-nosnippet>708</a>) -&gt; <span class="prelude-ty">Result</span>&lt;(ChangeRecord, Vec&lt;AuditEntry&gt;), ReviewError&gt; {
-<a href=#709 id=709 data-nosnippet>709</a>    check_actor(actor)<span class="question-mark">?</span>;
-<a href=#710 id=710 data-nosnippet>710</a>    <span class="kw">if </span>items.is_empty() {
-<a href=#711 id=711 data-nosnippet>711</a>        <span class="kw">return </span><span class="prelude-val">Err</span>(ReviewError::Items(<span class="string">"nothing to apply"</span>.to_owned()));
-<a href=#712 id=712 data-nosnippet>712</a>    }
-<a href=#713 id=713 data-nosnippet>713</a>    <span class="kw">let </span><span class="kw-2">mut </span>rules = Vec::new();
-<a href=#714 id=714 data-nosnippet>714</a>    <span class="kw">for </span>i <span class="kw">in </span>items.iter() {
-<a href=#715 id=715 data-nosnippet>715</a>        <span class="kw">if </span>i.status != Status::Approved {
-<a href=#716 id=716 data-nosnippet>716</a>            <span class="kw">return </span><span class="prelude-val">Err</span>(ReviewError::Transition {
-<a href=#717 id=717 data-nosnippet>717</a>                from: i.status,
-<a href=#718 id=718 data-nosnippet>718</a>                action: <span class="string">"apply"</span>,
-<a href=#719 id=719 data-nosnippet>719</a>            });
-<a href=#720 id=720 data-nosnippet>720</a>        }
-<a href=#721 id=721 data-nosnippet>721</a>        <span class="kw">if let </span><span class="prelude-val">Some</span>(e) = blocked(i) {
-<a href=#722 id=722 data-nosnippet>722</a>            <span class="kw">return </span><span class="prelude-val">Err</span>(e);
-<a href=#723 id=723 data-nosnippet>723</a>        }
-<a href=#724 id=724 data-nosnippet>724</a>        rules.extend(stamped(i, actor.trim(), now));
-<a href=#725 id=725 data-nosnippet>725</a>    }
-<a href=#726 id=726 data-nosnippet>726</a>    <span class="kw">let </span>change = change::with_rules(doc, <span class="kw-2">&amp;</span>rules, <span class="kw-2">&amp;</span>[], new_id).map_err(ReviewError::Change)<span class="question-mark">?</span>;
-<a href=#727 id=727 data-nosnippet>727</a>    <span class="kw">let </span>id = new_id();
-<a href=#728 id=728 data-nosnippet>728</a>    <span class="kw">let </span><span class="kw-2">mut </span>entries = Vec::new();
-<a href=#729 id=729 data-nosnippet>729</a>    <span class="kw">for </span>i <span class="kw">in </span>items.iter_mut() {
-<a href=#730 id=730 data-nosnippet>730</a>        <span class="kw">let </span>from = i.status;
-<a href=#731 id=731 data-nosnippet>731</a>        i.status = Status::Applied;
-<a href=#732 id=732 data-nosnippet>732</a>        i.change = <span class="prelude-val">Some</span>(id);
-<a href=#733 id=733 data-nosnippet>733</a>        entries.push(entry(
-<a href=#734 id=734 data-nosnippet>734</a>            i,
-<a href=#735 id=735 data-nosnippet>735</a>            now,
-<a href=#736 id=736 data-nosnippet>736</a>            actor.trim(),
-<a href=#737 id=737 data-nosnippet>737</a>            Action::Apply { change: id },
-<a href=#738 id=738 data-nosnippet>738</a>            <span class="prelude-val">None</span>,
-<a href=#739 id=739 data-nosnippet>739</a>            <span class="prelude-val">Some</span>(from),
-<a href=#740 id=740 data-nosnippet>740</a>        ));
-<a href=#741 id=741 data-nosnippet>741</a>    }
-<a href=#742 id=742 data-nosnippet>742</a>    <span class="prelude-val">Ok</span>((
-<a href=#743 id=743 data-nosnippet>743</a>        ChangeRecord {
-<a href=#744 id=744 data-nosnippet>744</a>            id,
-<a href=#745 id=745 data-nosnippet>745</a>            actor: actor.trim().to_owned(),
-<a href=#746 id=746 data-nosnippet>746</a>            at: now,
-<a href=#747 id=747 data-nosnippet>747</a>            items: items.iter().map(|i| i.id).collect(),
-<a href=#748 id=748 data-nosnippet>748</a>            change,
-<a href=#749 id=749 data-nosnippet>749</a>            reverted_by: <span class="prelude-val">None</span>,
-<a href=#750 id=750 data-nosnippet>750</a>        },
-<a href=#751 id=751 data-nosnippet>751</a>        entries,
-<a href=#752 id=752 data-nosnippet>752</a>    ))
-<a href=#753 id=753 data-nosnippet>753</a>}
-<a href=#754 id=754 data-nosnippet>754</a>
-<a href=#755 id=755 data-nosnippet>755</a><span class="doccomment">/// Reverts a recorded change on `doc` (the policy in force) with a forward
-<a href=#756 id=756 data-nosnippet>756</a>/// draft, and marks `items` (the change's items) reverted. Returns the
-<a href=#757 id=757 data-nosnippet>757</a>/// record of the forward change, the updated original record and the
-<a href=#758 id=758 data-nosnippet>758</a>/// history entries.
-<a href=#759 id=759 data-nosnippet>759</a>///
-<a href=#760 id=760 data-nosnippet>760</a>/// # Errors
-<a href=#761 id=761 data-nosnippet>761</a>///
-<a href=#762 id=762 data-nosnippet>762</a>/// [`ReviewError`] if the change was already reverted, `items` are not
-<a href=#763 id=763 data-nosnippet>763</a>/// the change's applied items, the reason is missing, or the draft does
-<a href=#764 id=764 data-nosnippet>764</a>/// not validate; nothing changes then.
-<a href=#765 id=765 data-nosnippet>765</a></span><span class="kw">pub fn </span>revert(
-<a href=#766 id=766 data-nosnippet>766</a>    doc: <span class="kw-2">&amp;</span>PolicyDocument,
-<a href=#767 id=767 data-nosnippet>767</a>    record: <span class="kw-2">&amp;</span>ChangeRecord,
-<a href=#768 id=768 data-nosnippet>768</a>    items: <span class="kw-2">&amp;mut </span>[Item],
-<a href=#769 id=769 data-nosnippet>769</a>    actor: <span class="kw-2">&amp;</span>str,
-<a href=#770 id=770 data-nosnippet>770</a>    reason: <span class="prelude-ty">Option</span>&lt;<span class="kw-2">&amp;</span>str&gt;,
-<a href=#771 id=771 data-nosnippet>771</a>    now: Timestamp,
-<a href=#772 id=772 data-nosnippet>772</a>    new_id: <span class="kw-2">&amp;mut </span><span class="kw">dyn </span>FnMut() -&gt; Uuid7,
-<a href=#773 id=773 data-nosnippet>773</a>) -&gt; <span class="prelude-ty">Result</span>&lt;(ChangeRecord, ChangeRecord, Vec&lt;AuditEntry&gt;), ReviewError&gt; {
-<a href=#774 id=774 data-nosnippet>774</a>    check_actor(actor)<span class="question-mark">?</span>;
-<a href=#775 id=775 data-nosnippet>775</a>    check_reason(reason, <span class="bool-val">true</span>)<span class="question-mark">?</span>;
-<a href=#776 id=776 data-nosnippet>776</a>    <span class="kw">if </span>record.reverted_by.is_some() {
-<a href=#777 id=777 data-nosnippet>777</a>        <span class="kw">return </span><span class="prelude-val">Err</span>(ReviewError::Items(
-<a href=#778 id=778 data-nosnippet>778</a>            <span class="string">"the change was already reverted"</span>.to_owned(),
-<a href=#779 id=779 data-nosnippet>779</a>        ));
-<a href=#780 id=780 data-nosnippet>780</a>    }
-<a href=#781 id=781 data-nosnippet>781</a>    <span class="kw">let </span>ids: BTreeSet&lt;Uuid7&gt; = items.iter().map(|i| i.id).collect();
-<a href=#782 id=782 data-nosnippet>782</a>    <span class="kw">let </span>want: BTreeSet&lt;Uuid7&gt; = record.items.iter().copied().collect();
-<a href=#783 id=783 data-nosnippet>783</a>    <span class="kw">if </span>ids != want
-<a href=#784 id=784 data-nosnippet>784</a>        || items
-<a href=#785 id=785 data-nosnippet>785</a>            .iter()
-<a href=#786 id=786 data-nosnippet>786</a>            .any(|i| i.status != Status::Applied || i.change != <span class="prelude-val">Some</span>(record.id))
-<a href=#787 id=787 data-nosnippet>787</a>    {
-<a href=#788 id=788 data-nosnippet>788</a>        <span class="kw">return </span><span class="prelude-val">Err</span>(ReviewError::Items(
-<a href=#789 id=789 data-nosnippet>789</a>            <span class="string">"the items are not the change's applied items"</span>.to_owned(),
-<a href=#790 id=790 data-nosnippet>790</a>        ));
-<a href=#791 id=791 data-nosnippet>791</a>    }
-<a href=#792 id=792 data-nosnippet>792</a>    <span class="kw">let </span>back = change::revert(doc, <span class="kw-2">&amp;</span>record.change, new_id).map_err(ReviewError::Change)<span class="question-mark">?</span>;
-<a href=#793 id=793 data-nosnippet>793</a>    <span class="kw">let </span>id = new_id();
-<a href=#794 id=794 data-nosnippet>794</a>    <span class="kw">let </span><span class="kw-2">mut </span>entries = Vec::new();
-<a href=#795 id=795 data-nosnippet>795</a>    <span class="kw">for </span>i <span class="kw">in </span>items.iter_mut() {
-<a href=#796 id=796 data-nosnippet>796</a>        <span class="kw">let </span>from = i.status;
-<a href=#797 id=797 data-nosnippet>797</a>        i.status = Status::Reverted;
-<a href=#798 id=798 data-nosnippet>798</a>        i.change = <span class="prelude-val">Some</span>(id);
-<a href=#799 id=799 data-nosnippet>799</a>        entries.push(entry(
-<a href=#800 id=800 data-nosnippet>800</a>            i,
-<a href=#801 id=801 data-nosnippet>801</a>            now,
-<a href=#802 id=802 data-nosnippet>802</a>            actor.trim(),
-<a href=#803 id=803 data-nosnippet>803</a>            Action::Revert { change: id },
-<a href=#804 id=804 data-nosnippet>804</a>            reason,
-<a href=#805 id=805 data-nosnippet>805</a>            <span class="prelude-val">Some</span>(from),
-<a href=#806 id=806 data-nosnippet>806</a>        ));
-<a href=#807 id=807 data-nosnippet>807</a>    }
-<a href=#808 id=808 data-nosnippet>808</a>    <span class="kw">let </span><span class="kw-2">mut </span>original = record.clone();
-<a href=#809 id=809 data-nosnippet>809</a>    original.reverted_by = <span class="prelude-val">Some</span>(id);
-<a href=#810 id=810 data-nosnippet>810</a>    <span class="prelude-val">Ok</span>((
-<a href=#811 id=811 data-nosnippet>811</a>        ChangeRecord {
-<a href=#812 id=812 data-nosnippet>812</a>            id,
-<a href=#813 id=813 data-nosnippet>813</a>            actor: actor.trim().to_owned(),
-<a href=#814 id=814 data-nosnippet>814</a>            at: now,
-<a href=#815 id=815 data-nosnippet>815</a>            items: record.items.clone(),
-<a href=#816 id=816 data-nosnippet>816</a>            change: back,
-<a href=#817 id=817 data-nosnippet>817</a>            reverted_by: <span class="prelude-val">None</span>,
-<a href=#818 id=818 data-nosnippet>818</a>        },
-<a href=#819 id=819 data-nosnippet>819</a>        original,
-<a href=#820 id=820 data-nosnippet>820</a>        entries,
-<a href=#821 id=821 data-nosnippet>821</a>    ))
-<a href=#822 id=822 data-nosnippet>822</a>}
-<a href=#823 id=823 data-nosnippet>823</a>
-<a href=#824 id=824 data-nosnippet>824</a><span class="doccomment">/// A group's recommendation mode (`recommend.mode`).
-<a href=#825 id=825 data-nosnippet>825</a></span><span class="attr">#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-<a href=#826 id=826 data-nosnippet>826</a>#[serde(rename_all = <span class="string">"snake_case"</span>)]
-<a href=#827 id=827 data-nosnippet>827</a></span><span class="kw">pub enum </span>Mode {
-<a href=#828 id=828 data-nosnippet>828</a>    <span class="doccomment">/// No recommendations (the default).
-<a href=#829 id=829 data-nosnippet>829</a>    </span><span class="attr">#[default]
-<a href=#830 id=830 data-nosnippet>830</a>    </span>Disabled,
-<a href=#831 id=831 data-nosnippet>831</a>    <span class="doccomment">/// Recommendations go to review only.
-<a href=#832 id=832 data-nosnippet>832</a>    </span>RecommendOnly,
-<a href=#833 id=833 data-nosnippet>833</a>    <span class="doccomment">/// Eligible recommendations are applied without review.
-<a href=#834 id=834 data-nosnippet>834</a>    </span>AutoApply,
-<a href=#835 id=835 data-nosnippet>835</a>}
-<a href=#836 id=836 data-nosnippet>836</a>
-<a href=#837 id=837 data-nosnippet>837</a><span class="doccomment">/// Auto-apply settings for a group.
-<a href=#838 id=838 data-nosnippet>838</a></span><span class="attr">#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-<a href=#839 id=839 data-nosnippet>839</a>#[serde(default, deny_unknown_fields)]
-<a href=#840 id=840 data-nosnippet>840</a></span><span class="kw">pub struct </span>AutoApply {
-<a href=#841 id=841 data-nosnippet>841</a>    <span class="doccomment">/// The mode. Anything but [`Mode::AutoApply`] applies nothing.
-<a href=#842 id=842 data-nosnippet>842</a>    </span><span class="kw">pub </span>mode: Mode,
-<a href=#843 id=843 data-nosnippet>843</a>    <span class="doccomment">/// The groups rules may be applied to. Empty applies nothing.
-<a href=#844 id=844 data-nosnippet>844</a>    </span><span class="kw">pub </span>destinations: BTreeSet&lt;Uuid7&gt;,
-<a href=#845 id=845 data-nosnippet>845</a>    <span class="doccomment">/// Whether the global group may be a destination.
-<a href=#846 id=846 data-nosnippet>846</a>    </span><span class="kw">pub </span>allow_global: bool,
-<a href=#847 id=847 data-nosnippet>847</a>    <span class="doccomment">/// Whether items with only `warn` results are eligible.
-<a href=#848 id=848 data-nosnippet>848</a>    </span><span class="kw">pub </span>allow_warnings: bool,
-<a href=#849 id=849 data-nosnippet>849</a>    <span class="doccomment">/// The identities that are eligible: a subset of hash and publisher,
-<a href=#850 id=850 data-nosnippet>850</a>    /// product and version ([`guard::auto_eligible_identity`]).
-<a href=#851 id=851 data-nosnippet>851</a>    </span><span class="kw">pub </span>identities: BTreeSet&lt;Identity&gt;,
-<a href=#852 id=852 data-nosnippet>852</a>    <span class="doccomment">/// The most items one run applies.
-<a href=#853 id=853 data-nosnippet>853</a>    </span><span class="kw">pub </span>max_per_run: usize,
-<a href=#854 id=854 data-nosnippet>854</a>    <span class="doccomment">/// The most items applied in any 24 hours.
-<a href=#855 id=855 data-nosnippet>855</a>    </span><span class="kw">pub </span>max_per_day: usize,
+<a href=#486 id=486 data-nosnippet>486</a>    <span class="prelude-val">Ok</span>(())
+<a href=#487 id=487 data-nosnippet>487</a>}
+<a href=#488 id=488 data-nosnippet>488</a>
+<a href=#489 id=489 data-nosnippet>489</a><span class="kw">fn </span>check_reason(reason: <span class="prelude-ty">Option</span>&lt;<span class="kw-2">&amp;</span>str&gt;, required: bool) -&gt; <span class="prelude-ty">Result</span>&lt;(), ReviewError&gt; {
+<a href=#490 id=490 data-nosnippet>490</a>    <span class="kw">match </span>reason.map(str::trim) {
+<a href=#491 id=491 data-nosnippet>491</a>        <span class="prelude-val">Some</span>(r) <span class="kw">if </span>r.chars().count() &gt; MAX_REASON_CHARS =&gt; <span class="prelude-val">Err</span>(ReviewError::Reason),
+<a href=#492 id=492 data-nosnippet>492</a>        <span class="prelude-val">Some</span>(r) <span class="kw">if </span>!r.is_empty() =&gt; <span class="prelude-val">Ok</span>(()),
+<a href=#493 id=493 data-nosnippet>493</a>        <span class="kw">_ if </span>required =&gt; <span class="prelude-val">Err</span>(ReviewError::Reason),
+<a href=#494 id=494 data-nosnippet>494</a>        <span class="kw">_ </span>=&gt; <span class="prelude-val">Ok</span>(()),
+<a href=#495 id=495 data-nosnippet>495</a>    }
+<a href=#496 id=496 data-nosnippet>496</a>}
+<a href=#497 id=497 data-nosnippet>497</a>
+<a href=#498 id=498 data-nosnippet>498</a><span class="kw">fn </span>blocked(item: <span class="kw-2">&amp;</span>Item) -&gt; <span class="prelude-ty">Option</span>&lt;ReviewError&gt; {
+<a href=#499 id=499 data-nosnippet>499</a>    <span class="kw">let </span>b: Vec&lt;String&gt; = item
+<a href=#500 id=500 data-nosnippet>500</a>        .guardrails
+<a href=#501 id=501 data-nosnippet>501</a>        .iter()
+<a href=#502 id=502 data-nosnippet>502</a>        .filter(|r| r.severity == Severity::Block)
+<a href=#503 id=503 data-nosnippet>503</a>        .map(|r| r.id.code().to_owned())
+<a href=#504 id=504 data-nosnippet>504</a>        .collect::&lt;BTreeSet&lt;<span class="kw">_</span>&gt;&gt;()
+<a href=#505 id=505 data-nosnippet>505</a>        .into_iter()
+<a href=#506 id=506 data-nosnippet>506</a>        .collect();
+<a href=#507 id=507 data-nosnippet>507</a>    (!b.is_empty()).then_some(ReviewError::Blocked(b))
+<a href=#508 id=508 data-nosnippet>508</a>}
+<a href=#509 id=509 data-nosnippet>509</a>
+<a href=#510 id=510 data-nosnippet>510</a><span class="doccomment">/// Applies a reviewer's `action` to `item` (approve, reject, hold, dismiss
+<a href=#511 id=511 data-nosnippet>511</a>/// or restore; applying and reverting go through [`apply`] and
+<a href=#512 id=512 data-nosnippet>512</a>/// [`revert`]). People act through this; auto-apply through
+<a href=#513 id=513 data-nosnippet>513</a>/// [`auto_approve`].
+<a href=#514 id=514 data-nosnippet>514</a>///
+<a href=#515 id=515 data-nosnippet>515</a>/// # Errors
+<a href=#516 id=516 data-nosnippet>516</a>///
+<a href=#517 id=517 data-nosnippet>517</a>/// [`ReviewError`]; `item` is unchanged then.
+<a href=#518 id=518 data-nosnippet>518</a></span><span class="kw">pub fn </span>act(
+<a href=#519 id=519 data-nosnippet>519</a>    item: <span class="kw-2">&amp;mut </span>Item,
+<a href=#520 id=520 data-nosnippet>520</a>    action: Action,
+<a href=#521 id=521 data-nosnippet>521</a>    actor: <span class="kw-2">&amp;</span>str,
+<a href=#522 id=522 data-nosnippet>522</a>    reason: <span class="prelude-ty">Option</span>&lt;<span class="kw-2">&amp;</span>str&gt;,
+<a href=#523 id=523 data-nosnippet>523</a>    now: Timestamp,
+<a href=#524 id=524 data-nosnippet>524</a>) -&gt; <span class="prelude-ty">Result</span>&lt;AuditEntry, ReviewError&gt; {
+<a href=#525 id=525 data-nosnippet>525</a>    check_actor(actor)<span class="question-mark">?</span>;
+<a href=#526 id=526 data-nosnippet>526</a>    <span class="kw">if </span>actor.trim().eq_ignore_ascii_case(AUTO_ACTOR) || actor.trim() == <span class="string">"engine" </span>{
+<a href=#527 id=527 data-nosnippet>527</a>        <span class="kw">return </span><span class="prelude-val">Err</span>(ReviewError::Actor);
+<a href=#528 id=528 data-nosnippet>528</a>    }
+<a href=#529 id=529 data-nosnippet>529</a>    <span class="kw">let </span>from = item.status;
+<a href=#530 id=530 data-nosnippet>530</a>    <span class="kw">let </span>refuse = |name: <span class="kw-2">&amp;</span><span class="lifetime">'static </span>str| ReviewError::Transition { from, action: name };
+<a href=#531 id=531 data-nosnippet>531</a>    <span class="kw">let </span><span class="kw-2">mut </span>next = item.clone();
+<a href=#532 id=532 data-nosnippet>532</a>    <span class="kw">match </span><span class="kw-2">&amp;</span>action {
+<a href=#533 id=533 data-nosnippet>533</a>        Action::Approve =&gt; {
+<a href=#534 id=534 data-nosnippet>534</a>            <span class="kw">if </span>!<span class="macro">matches!</span>(from, Status::Proposed | Status::Held) {
+<a href=#535 id=535 data-nosnippet>535</a>                <span class="kw">return </span><span class="prelude-val">Err</span>(refuse(<span class="string">"approve"</span>));
+<a href=#536 id=536 data-nosnippet>536</a>            }
+<a href=#537 id=537 data-nosnippet>537</a>            <span class="kw">if let </span><span class="prelude-val">Some</span>(e) = blocked(item) {
+<a href=#538 id=538 data-nosnippet>538</a>                <span class="kw">return </span><span class="prelude-val">Err</span>(e);
+<a href=#539 id=539 data-nosnippet>539</a>            }
+<a href=#540 id=540 data-nosnippet>540</a>            check_reason(reason, <span class="bool-val">false</span>)<span class="question-mark">?</span>;
+<a href=#541 id=541 data-nosnippet>541</a>            <span class="kw">let </span>needs_two = from == Status::Held || item.worst() == <span class="prelude-val">Some</span>(Severity::Hold);
+<a href=#542 id=542 data-nosnippet>542</a>            <span class="kw">if </span>item
+<a href=#543 id=543 data-nosnippet>543</a>                .approvals
+<a href=#544 id=544 data-nosnippet>544</a>                .iter()
+<a href=#545 id=545 data-nosnippet>545</a>                .any(|a| a.actor.eq_ignore_ascii_case(actor.trim()))
+<a href=#546 id=546 data-nosnippet>546</a>            {
+<a href=#547 id=547 data-nosnippet>547</a>                <span class="kw">return </span><span class="prelude-val">Err</span>(ReviewError::SecondApprover);
+<a href=#548 id=548 data-nosnippet>548</a>            }
+<a href=#549 id=549 data-nosnippet>549</a>            next.approvals.push(Approval {
+<a href=#550 id=550 data-nosnippet>550</a>                actor: actor.trim().to_owned(),
+<a href=#551 id=551 data-nosnippet>551</a>                at: now,
+<a href=#552 id=552 data-nosnippet>552</a>            });
+<a href=#553 id=553 data-nosnippet>553</a>            next.status = <span class="kw">if </span>needs_two &amp;&amp; next.approvals.len() &lt; <span class="number">2 </span>{
+<a href=#554 id=554 data-nosnippet>554</a>                Status::Held
+<a href=#555 id=555 data-nosnippet>555</a>            } <span class="kw">else </span>{
+<a href=#556 id=556 data-nosnippet>556</a>                Status::Approved
+<a href=#557 id=557 data-nosnippet>557</a>            };
+<a href=#558 id=558 data-nosnippet>558</a>        }
+<a href=#559 id=559 data-nosnippet>559</a>        Action::Reject =&gt; {
+<a href=#560 id=560 data-nosnippet>560</a>            <span class="kw">if </span>!<span class="macro">matches!</span>(from, Status::Proposed | Status::Held | Status::Approved) {
+<a href=#561 id=561 data-nosnippet>561</a>                <span class="kw">return </span><span class="prelude-val">Err</span>(refuse(<span class="string">"reject"</span>));
+<a href=#562 id=562 data-nosnippet>562</a>            }
+<a href=#563 id=563 data-nosnippet>563</a>            check_reason(reason, <span class="bool-val">true</span>)<span class="question-mark">?</span>;
+<a href=#564 id=564 data-nosnippet>564</a>            next.status = Status::Rejected;
+<a href=#565 id=565 data-nosnippet>565</a>            next.approvals.clear();
+<a href=#566 id=566 data-nosnippet>566</a>        }
+<a href=#567 id=567 data-nosnippet>567</a>        Action::Hold =&gt; {
+<a href=#568 id=568 data-nosnippet>568</a>            <span class="kw">if </span>!<span class="macro">matches!</span>(from, Status::Proposed | Status::Approved) {
+<a href=#569 id=569 data-nosnippet>569</a>                <span class="kw">return </span><span class="prelude-val">Err</span>(refuse(<span class="string">"hold"</span>));
+<a href=#570 id=570 data-nosnippet>570</a>            }
+<a href=#571 id=571 data-nosnippet>571</a>            check_reason(reason, <span class="bool-val">true</span>)<span class="question-mark">?</span>;
+<a href=#572 id=572 data-nosnippet>572</a>            next.status = Status::Held;
+<a href=#573 id=573 data-nosnippet>573</a>            next.approvals.clear();
+<a href=#574 id=574 data-nosnippet>574</a>        }
+<a href=#575 id=575 data-nosnippet>575</a>        Action::Dismiss { scope } =&gt; {
+<a href=#576 id=576 data-nosnippet>576</a>            <span class="kw">if </span>!<span class="macro">matches!</span>(from, Status::Proposed | Status::Held) {
+<a href=#577 id=577 data-nosnippet>577</a>                <span class="kw">return </span><span class="prelude-val">Err</span>(refuse(<span class="string">"dismiss"</span>));
+<a href=#578 id=578 data-nosnippet>578</a>            }
+<a href=#579 id=579 data-nosnippet>579</a>            check_reason(reason, <span class="bool-val">true</span>)<span class="question-mark">?</span>;
+<a href=#580 id=580 data-nosnippet>580</a>            next.status = Status::Dismissed;
+<a href=#581 id=581 data-nosnippet>581</a>            next.dismiss_scope = <span class="prelude-val">Some</span>(<span class="kw-2">*</span>scope);
+<a href=#582 id=582 data-nosnippet>582</a>            next.approvals.clear();
+<a href=#583 id=583 data-nosnippet>583</a>        }
+<a href=#584 id=584 data-nosnippet>584</a>        Action::Restore =&gt; {
+<a href=#585 id=585 data-nosnippet>585</a>            <span class="kw">if </span>!<span class="macro">matches!</span>(from, Status::Dismissed | Status::Rejected) {
+<a href=#586 id=586 data-nosnippet>586</a>                <span class="kw">return </span><span class="prelude-val">Err</span>(refuse(<span class="string">"restore"</span>));
+<a href=#587 id=587 data-nosnippet>587</a>            }
+<a href=#588 id=588 data-nosnippet>588</a>            check_reason(reason, <span class="bool-val">false</span>)<span class="question-mark">?</span>;
+<a href=#589 id=589 data-nosnippet>589</a>            next.status = <span class="kw">match </span>next.worst() {
+<a href=#590 id=590 data-nosnippet>590</a>                <span class="prelude-val">Some</span>(Severity::Hold) =&gt; Status::Held,
+<a href=#591 id=591 data-nosnippet>591</a>                <span class="kw">_ </span>=&gt; Status::Proposed,
+<a href=#592 id=592 data-nosnippet>592</a>            };
+<a href=#593 id=593 data-nosnippet>593</a>            next.dismiss_scope = <span class="prelude-val">None</span>;
+<a href=#594 id=594 data-nosnippet>594</a>        }
+<a href=#595 id=595 data-nosnippet>595</a>        Action::Proposed | Action::Edit | Action::Apply { .. } | Action::Revert { .. } =&gt; {
+<a href=#596 id=596 data-nosnippet>596</a>            <span class="kw">return </span><span class="prelude-val">Err</span>(refuse(<span class="string">"do that to"</span>));
+<a href=#597 id=597 data-nosnippet>597</a>        }
+<a href=#598 id=598 data-nosnippet>598</a>    }
+<a href=#599 id=599 data-nosnippet>599</a>    <span class="kw-2">*</span>item = next;
+<a href=#600 id=600 data-nosnippet>600</a>    <span class="prelude-val">Ok</span>(entry(item, now, actor.trim(), action, reason, <span class="prelude-val">Some</span>(from)))
+<a href=#601 id=601 data-nosnippet>601</a>}
+<a href=#602 id=602 data-nosnippet>602</a>
+<a href=#603 id=603 data-nosnippet>603</a><span class="doccomment">/// Replaces an item's rules after an administrator edited them ("accept
+<a href=#604 id=604 data-nosnippet>604</a>/// with edits"), with the guardrail results the caller re-ran for the new
+<a href=#605 id=605 data-nosnippet>605</a>/// rules. Approvals are cleared and the item goes back to review.
+<a href=#606 id=606 data-nosnippet>606</a>///
+<a href=#607 id=607 data-nosnippet>607</a>/// # Errors
+<a href=#608 id=608 data-nosnippet>608</a>///
+<a href=#609 id=609 data-nosnippet>609</a>/// [`ReviewError::Transition`] unless the item is in review, or a bad
+<a href=#610 id=610 data-nosnippet>610</a>/// actor.
+<a href=#611 id=611 data-nosnippet>611</a></span><span class="kw">pub fn </span>edit(
+<a href=#612 id=612 data-nosnippet>612</a>    item: <span class="kw-2">&amp;mut </span>Item,
+<a href=#613 id=613 data-nosnippet>613</a>    rules: Vec&lt;Rule&gt;,
+<a href=#614 id=614 data-nosnippet>614</a>    guardrails: Vec&lt;GuardrailResult&gt;,
+<a href=#615 id=615 data-nosnippet>615</a>    simulation: <span class="prelude-ty">Option</span>&lt;Simulation&gt;,
+<a href=#616 id=616 data-nosnippet>616</a>    actor: <span class="kw-2">&amp;</span>str,
+<a href=#617 id=617 data-nosnippet>617</a>    now: Timestamp,
+<a href=#618 id=618 data-nosnippet>618</a>) -&gt; <span class="prelude-ty">Result</span>&lt;AuditEntry, ReviewError&gt; {
+<a href=#619 id=619 data-nosnippet>619</a>    check_actor(actor)<span class="question-mark">?</span>;
+<a href=#620 id=620 data-nosnippet>620</a>    <span class="kw">let </span>from = item.status;
+<a href=#621 id=621 data-nosnippet>621</a>    <span class="kw">if </span>!<span class="macro">matches!</span>(from, Status::Proposed | Status::Held | Status::Approved) {
+<a href=#622 id=622 data-nosnippet>622</a>        <span class="kw">return </span><span class="prelude-val">Err</span>(ReviewError::Transition {
+<a href=#623 id=623 data-nosnippet>623</a>            from,
+<a href=#624 id=624 data-nosnippet>624</a>            action: <span class="string">"edit"</span>,
+<a href=#625 id=625 data-nosnippet>625</a>        });
+<a href=#626 id=626 data-nosnippet>626</a>    }
+<a href=#627 id=627 data-nosnippet>627</a>    item.rules = rules;
+<a href=#628 id=628 data-nosnippet>628</a>    item.guardrails = guardrails;
+<a href=#629 id=629 data-nosnippet>629</a>    item.simulation = simulation;
+<a href=#630 id=630 data-nosnippet>630</a>    item.approvals.clear();
+<a href=#631 id=631 data-nosnippet>631</a>    item.status = <span class="kw">match </span>item.worst() {
+<a href=#632 id=632 data-nosnippet>632</a>        <span class="prelude-val">Some</span>(Severity::Hold) =&gt; Status::Held,
+<a href=#633 id=633 data-nosnippet>633</a>        <span class="kw">_ </span>=&gt; Status::Proposed,
+<a href=#634 id=634 data-nosnippet>634</a>    };
+<a href=#635 id=635 data-nosnippet>635</a>    <span class="prelude-val">Ok</span>(entry(
+<a href=#636 id=636 data-nosnippet>636</a>        item,
+<a href=#637 id=637 data-nosnippet>637</a>        now,
+<a href=#638 id=638 data-nosnippet>638</a>        actor.trim(),
+<a href=#639 id=639 data-nosnippet>639</a>        Action::Edit,
+<a href=#640 id=640 data-nosnippet>640</a>        <span class="prelude-val">None</span>,
+<a href=#641 id=641 data-nosnippet>641</a>        <span class="prelude-val">Some</span>(from),
+<a href=#642 id=642 data-nosnippet>642</a>    ))
+<a href=#643 id=643 data-nosnippet>643</a>}
+<a href=#644 id=644 data-nosnippet>644</a>
+<a href=#645 id=645 data-nosnippet>645</a><span class="doccomment">/// A recorded policy change made from approved items.
+<a href=#646 id=646 data-nosnippet>646</a></span><span class="attr">#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+<a href=#647 id=647 data-nosnippet>647</a></span><span class="kw">pub struct </span>ChangeRecord {
+<a href=#648 id=648 data-nosnippet>648</a>    <span class="doccomment">/// The change's ID.
+<a href=#649 id=649 data-nosnippet>649</a>    </span><span class="kw">pub </span>id: Uuid7,
+<a href=#650 id=650 data-nosnippet>650</a>    <span class="doccomment">/// Who applied it: a person, or [`AUTO_ACTOR`].
+<a href=#651 id=651 data-nosnippet>651</a>    </span><span class="kw">pub </span>actor: String,
+<a href=#652 id=652 data-nosnippet>652</a>    <span class="doccomment">/// When.
+<a href=#653 id=653 data-nosnippet>653</a>    </span><span class="kw">pub </span>at: Timestamp,
+<a href=#654 id=654 data-nosnippet>654</a>    <span class="doccomment">/// The items it applied.
+<a href=#655 id=655 data-nosnippet>655</a>    </span><span class="kw">pub </span>items: Vec&lt;Uuid7&gt;,
+<a href=#656 id=656 data-nosnippet>656</a>    <span class="doccomment">/// The draft.
+<a href=#657 id=657 data-nosnippet>657</a>    </span><span class="kw">pub </span>change: PolicyChange,
+<a href=#658 id=658 data-nosnippet>658</a>    <span class="doccomment">/// The change that reverted it, if one did.
+<a href=#659 id=659 data-nosnippet>659</a>    </span><span class="kw">pub </span>reverted_by: <span class="prelude-ty">Option</span>&lt;Uuid7&gt;,
+<a href=#660 id=660 data-nosnippet>660</a>}
+<a href=#661 id=661 data-nosnippet>661</a>
+<a href=#662 id=662 data-nosnippet>662</a><span class="kw">fn </span>policy_time(t: Timestamp) -&gt; palisade_policy::model::Timestamp {
+<a href=#663 id=663 data-nosnippet>663</a>    palisade_policy::model::Timestamp(t.unix_micros().div_euclid(<span class="number">1_000_000</span>))
+<a href=#664 id=664 data-nosnippet>664</a>}
+<a href=#665 id=665 data-nosnippet>665</a>
+<a href=#666 id=666 data-nosnippet>666</a><span class="kw">fn </span>stamped(item: <span class="kw-2">&amp;</span>Item, actor: <span class="kw-2">&amp;</span>str, now: Timestamp) -&gt; Vec&lt;Rule&gt; {
+<a href=#667 id=667 data-nosnippet>667</a>    <span class="kw">let </span>approvers: Vec&lt;<span class="kw-2">&amp;</span>str&gt; = <span class="kw">if </span>actor == AUTO_ACTOR {
+<a href=#668 id=668 data-nosnippet>668</a>        <span class="macro">vec!</span>[AUTO_ACTOR]
+<a href=#669 id=669 data-nosnippet>669</a>    } <span class="kw">else </span>{
+<a href=#670 id=670 data-nosnippet>670</a>        item.approvals.iter().map(|a| a.actor.as_str()).collect()
+<a href=#671 id=671 data-nosnippet>671</a>    };
+<a href=#672 id=672 data-nosnippet>672</a>    <span class="kw">let </span>approved_by: String = approvers.join(<span class="string">", "</span>).chars().take(MAX_ACTOR_CHARS).collect();
+<a href=#673 id=673 data-nosnippet>673</a>    <span class="kw">let </span>(guardrails, <span class="kw">_</span>) = summary(item);
+<a href=#674 id=674 data-nosnippet>674</a>    <span class="kw">let </span><span class="kw-2">mut </span>justification = <span class="macro">format!</span>(<span class="string">"Recommendation {}: {}"</span>, item.key, item.explanation);
+<a href=#675 id=675 data-nosnippet>675</a>    <span class="kw">if </span>!guardrails.is_empty() {
+<a href=#676 id=676 data-nosnippet>676</a>        justification.push_str(<span class="string">" Guardrails: "</span>);
+<a href=#677 id=677 data-nosnippet>677</a>        justification.push_str(<span class="kw-2">&amp;</span>guardrails.join(<span class="string">", "</span>));
+<a href=#678 id=678 data-nosnippet>678</a>        justification.push(<span class="string">'.'</span>);
+<a href=#679 id=679 data-nosnippet>679</a>    }
+<a href=#680 id=680 data-nosnippet>680</a>    <span class="kw">let </span>justification: String = justification
+<a href=#681 id=681 data-nosnippet>681</a>        .chars()
+<a href=#682 id=682 data-nosnippet>682</a>        .take(palisade_policy::model::limits::MAX_TEXT_CHARS)
+<a href=#683 id=683 data-nosnippet>683</a>        .collect();
+<a href=#684 id=684 data-nosnippet>684</a>    item.rules
+<a href=#685 id=685 data-nosnippet>685</a>        .iter()
+<a href=#686 id=686 data-nosnippet>686</a>        .map(|r| {
+<a href=#687 id=687 data-nosnippet>687</a>            <span class="kw">let </span><span class="kw-2">mut </span>m: Metadata = (<span class="kw-2">*</span>r.metadata).clone();
+<a href=#688 id=688 data-nosnippet>688</a>            m.approved_by = <span class="prelude-val">Some</span>(approved_by.clone());
+<a href=#689 id=689 data-nosnippet>689</a>            m.approved_at = <span class="prelude-val">Some</span>(policy_time(now));
+<a href=#690 id=690 data-nosnippet>690</a>            <span class="kw">if </span>actor == AUTO_ACTOR {
+<a href=#691 id=691 data-nosnippet>691</a>                m.created_by = <span class="prelude-val">Some</span>(AUTO_ACTOR.to_owned());
+<a href=#692 id=692 data-nosnippet>692</a>                <span class="kw">if </span>!m.tags.iter().any(|t| t == <span class="string">"auto-applied"</span>) {
+<a href=#693 id=693 data-nosnippet>693</a>                    m.tags.push(<span class="string">"auto-applied"</span>.to_owned());
+<a href=#694 id=694 data-nosnippet>694</a>                }
+<a href=#695 id=695 data-nosnippet>695</a>            }
+<a href=#696 id=696 data-nosnippet>696</a>            m.justification.get_or_insert(justification.clone());
+<a href=#697 id=697 data-nosnippet>697</a>            <span class="kw">let </span><span class="kw-2">mut </span>r = r.clone();
+<a href=#698 id=698 data-nosnippet>698</a>            r.metadata = RuleMetadata::from(m);
+<a href=#699 id=699 data-nosnippet>699</a>            r
+<a href=#700 id=700 data-nosnippet>700</a>        })
+<a href=#701 id=701 data-nosnippet>701</a>        .collect()
+<a href=#702 id=702 data-nosnippet>702</a>}
+<a href=#703 id=703 data-nosnippet>703</a>
+<a href=#704 id=704 data-nosnippet>704</a><span class="doccomment">/// Puts `items`, all approved, into one policy draft of `doc` (the
+<a href=#705 id=705 data-nosnippet>705</a>/// published policy) and marks them applied. Returns the record of the
+<a href=#706 id=706 data-nosnippet>706</a>/// change and the history entries.
+<a href=#707 id=707 data-nosnippet>707</a>///
+<a href=#708 id=708 data-nosnippet>708</a>/// # Errors
+<a href=#709 id=709 data-nosnippet>709</a>///
+<a href=#710 id=710 data-nosnippet>710</a>/// [`ReviewError`] if an item is not approved, is blocked, or the draft
+<a href=#711 id=711 data-nosnippet>711</a>/// does not validate; nothing changes then.
+<a href=#712 id=712 data-nosnippet>712</a></span><span class="kw">pub fn </span>apply(
+<a href=#713 id=713 data-nosnippet>713</a>    doc: <span class="kw-2">&amp;</span>PolicyDocument,
+<a href=#714 id=714 data-nosnippet>714</a>    items: <span class="kw-2">&amp;mut </span>[Item],
+<a href=#715 id=715 data-nosnippet>715</a>    actor: <span class="kw-2">&amp;</span>str,
+<a href=#716 id=716 data-nosnippet>716</a>    now: Timestamp,
+<a href=#717 id=717 data-nosnippet>717</a>    new_id: <span class="kw-2">&amp;mut </span><span class="kw">dyn </span>FnMut() -&gt; Uuid7,
+<a href=#718 id=718 data-nosnippet>718</a>) -&gt; <span class="prelude-ty">Result</span>&lt;(ChangeRecord, Vec&lt;AuditEntry&gt;), ReviewError&gt; {
+<a href=#719 id=719 data-nosnippet>719</a>    check_actor(actor)<span class="question-mark">?</span>;
+<a href=#720 id=720 data-nosnippet>720</a>    <span class="kw">if </span>items.is_empty() {
+<a href=#721 id=721 data-nosnippet>721</a>        <span class="kw">return </span><span class="prelude-val">Err</span>(ReviewError::Items(<span class="string">"nothing to apply"</span>.to_owned()));
+<a href=#722 id=722 data-nosnippet>722</a>    }
+<a href=#723 id=723 data-nosnippet>723</a>    <span class="kw">let </span><span class="kw-2">mut </span>rules = Vec::new();
+<a href=#724 id=724 data-nosnippet>724</a>    <span class="kw">let </span><span class="kw-2">mut </span>allowlists = std::collections::BTreeMap::new();
+<a href=#725 id=725 data-nosnippet>725</a>    <span class="kw">for </span>i <span class="kw">in </span>items.iter() {
+<a href=#726 id=726 data-nosnippet>726</a>        <span class="kw">if </span>i.status != Status::Approved {
+<a href=#727 id=727 data-nosnippet>727</a>            <span class="kw">return </span><span class="prelude-val">Err</span>(ReviewError::Transition {
+<a href=#728 id=728 data-nosnippet>728</a>                from: i.status,
+<a href=#729 id=729 data-nosnippet>729</a>                action: <span class="string">"apply"</span>,
+<a href=#730 id=730 data-nosnippet>730</a>            });
+<a href=#731 id=731 data-nosnippet>731</a>        }
+<a href=#732 id=732 data-nosnippet>732</a>        <span class="kw">if let </span><span class="prelude-val">Some</span>(e) = blocked(i) {
+<a href=#733 id=733 data-nosnippet>733</a>            <span class="kw">return </span><span class="prelude-val">Err</span>(e);
+<a href=#734 id=734 data-nosnippet>734</a>        }
+<a href=#735 id=735 data-nosnippet>735</a>        <span class="kw">if let </span><span class="prelude-val">Some</span>(id) = i.destination.allowlist {
+<a href=#736 id=736 data-nosnippet>736</a>            allowlists.extend(i.rules.iter().map(|rule| (rule.id, id)));
+<a href=#737 id=737 data-nosnippet>737</a>        }
+<a href=#738 id=738 data-nosnippet>738</a>        rules.extend(stamped(i, actor.trim(), now));
+<a href=#739 id=739 data-nosnippet>739</a>    }
+<a href=#740 id=740 data-nosnippet>740</a>    <span class="kw">let </span>change = change::with_placement(
+<a href=#741 id=741 data-nosnippet>741</a>        doc,
+<a href=#742 id=742 data-nosnippet>742</a>        <span class="kw-2">&amp;</span>rules,
+<a href=#743 id=743 data-nosnippet>743</a>        <span class="kw-2">&amp;</span>[],
+<a href=#744 id=744 data-nosnippet>744</a>        |rule| allowlists.get(<span class="kw-2">&amp;</span>rule).copied(),
+<a href=#745 id=745 data-nosnippet>745</a>        new_id,
+<a href=#746 id=746 data-nosnippet>746</a>    )
+<a href=#747 id=747 data-nosnippet>747</a>    .map_err(ReviewError::Change)<span class="question-mark">?</span>;
+<a href=#748 id=748 data-nosnippet>748</a>    <span class="kw">let </span>id = new_id();
+<a href=#749 id=749 data-nosnippet>749</a>    <span class="kw">let </span><span class="kw-2">mut </span>entries = Vec::new();
+<a href=#750 id=750 data-nosnippet>750</a>    <span class="kw">for </span>i <span class="kw">in </span>items.iter_mut() {
+<a href=#751 id=751 data-nosnippet>751</a>        <span class="kw">let </span>from = i.status;
+<a href=#752 id=752 data-nosnippet>752</a>        i.status = Status::Applied;
+<a href=#753 id=753 data-nosnippet>753</a>        i.change = <span class="prelude-val">Some</span>(id);
+<a href=#754 id=754 data-nosnippet>754</a>        entries.push(entry(
+<a href=#755 id=755 data-nosnippet>755</a>            i,
+<a href=#756 id=756 data-nosnippet>756</a>            now,
+<a href=#757 id=757 data-nosnippet>757</a>            actor.trim(),
+<a href=#758 id=758 data-nosnippet>758</a>            Action::Apply { change: id },
+<a href=#759 id=759 data-nosnippet>759</a>            <span class="prelude-val">None</span>,
+<a href=#760 id=760 data-nosnippet>760</a>            <span class="prelude-val">Some</span>(from),
+<a href=#761 id=761 data-nosnippet>761</a>        ));
+<a href=#762 id=762 data-nosnippet>762</a>    }
+<a href=#763 id=763 data-nosnippet>763</a>    <span class="prelude-val">Ok</span>((
+<a href=#764 id=764 data-nosnippet>764</a>        ChangeRecord {
+<a href=#765 id=765 data-nosnippet>765</a>            id,
+<a href=#766 id=766 data-nosnippet>766</a>            actor: actor.trim().to_owned(),
+<a href=#767 id=767 data-nosnippet>767</a>            at: now,
+<a href=#768 id=768 data-nosnippet>768</a>            items: items.iter().map(|i| i.id).collect(),
+<a href=#769 id=769 data-nosnippet>769</a>            change,
+<a href=#770 id=770 data-nosnippet>770</a>            reverted_by: <span class="prelude-val">None</span>,
+<a href=#771 id=771 data-nosnippet>771</a>        },
+<a href=#772 id=772 data-nosnippet>772</a>        entries,
+<a href=#773 id=773 data-nosnippet>773</a>    ))
+<a href=#774 id=774 data-nosnippet>774</a>}
+<a href=#775 id=775 data-nosnippet>775</a>
+<a href=#776 id=776 data-nosnippet>776</a><span class="doccomment">/// Reverts a recorded change on `doc` (the policy in force) with a forward
+<a href=#777 id=777 data-nosnippet>777</a>/// draft, and marks `items` (the change's items) reverted. Returns the
+<a href=#778 id=778 data-nosnippet>778</a>/// record of the forward change, the updated original record and the
+<a href=#779 id=779 data-nosnippet>779</a>/// history entries.
+<a href=#780 id=780 data-nosnippet>780</a>///
+<a href=#781 id=781 data-nosnippet>781</a>/// # Errors
+<a href=#782 id=782 data-nosnippet>782</a>///
+<a href=#783 id=783 data-nosnippet>783</a>/// [`ReviewError`] if the change was already reverted, `items` are not
+<a href=#784 id=784 data-nosnippet>784</a>/// the change's applied items, the reason is missing, or the draft does
+<a href=#785 id=785 data-nosnippet>785</a>/// not validate; nothing changes then.
+<a href=#786 id=786 data-nosnippet>786</a></span><span class="kw">pub fn </span>revert(
+<a href=#787 id=787 data-nosnippet>787</a>    doc: <span class="kw-2">&amp;</span>PolicyDocument,
+<a href=#788 id=788 data-nosnippet>788</a>    record: <span class="kw-2">&amp;</span>ChangeRecord,
+<a href=#789 id=789 data-nosnippet>789</a>    items: <span class="kw-2">&amp;mut </span>[Item],
+<a href=#790 id=790 data-nosnippet>790</a>    actor: <span class="kw-2">&amp;</span>str,
+<a href=#791 id=791 data-nosnippet>791</a>    reason: <span class="prelude-ty">Option</span>&lt;<span class="kw-2">&amp;</span>str&gt;,
+<a href=#792 id=792 data-nosnippet>792</a>    now: Timestamp,
+<a href=#793 id=793 data-nosnippet>793</a>    new_id: <span class="kw-2">&amp;mut </span><span class="kw">dyn </span>FnMut() -&gt; Uuid7,
+<a href=#794 id=794 data-nosnippet>794</a>) -&gt; <span class="prelude-ty">Result</span>&lt;(ChangeRecord, ChangeRecord, Vec&lt;AuditEntry&gt;), ReviewError&gt; {
+<a href=#795 id=795 data-nosnippet>795</a>    check_actor(actor)<span class="question-mark">?</span>;
+<a href=#796 id=796 data-nosnippet>796</a>    check_reason(reason, <span class="bool-val">true</span>)<span class="question-mark">?</span>;
+<a href=#797 id=797 data-nosnippet>797</a>    <span class="kw">if </span>record.reverted_by.is_some() {
+<a href=#798 id=798 data-nosnippet>798</a>        <span class="kw">return </span><span class="prelude-val">Err</span>(ReviewError::Items(
+<a href=#799 id=799 data-nosnippet>799</a>            <span class="string">"the change was already reverted"</span>.to_owned(),
+<a href=#800 id=800 data-nosnippet>800</a>        ));
+<a href=#801 id=801 data-nosnippet>801</a>    }
+<a href=#802 id=802 data-nosnippet>802</a>    <span class="kw">let </span>ids: BTreeSet&lt;Uuid7&gt; = items.iter().map(|i| i.id).collect();
+<a href=#803 id=803 data-nosnippet>803</a>    <span class="kw">let </span>want: BTreeSet&lt;Uuid7&gt; = record.items.iter().copied().collect();
+<a href=#804 id=804 data-nosnippet>804</a>    <span class="kw">if </span>ids != want
+<a href=#805 id=805 data-nosnippet>805</a>        || items
+<a href=#806 id=806 data-nosnippet>806</a>            .iter()
+<a href=#807 id=807 data-nosnippet>807</a>            .any(|i| i.status != Status::Applied || i.change != <span class="prelude-val">Some</span>(record.id))
+<a href=#808 id=808 data-nosnippet>808</a>    {
+<a href=#809 id=809 data-nosnippet>809</a>        <span class="kw">return </span><span class="prelude-val">Err</span>(ReviewError::Items(
+<a href=#810 id=810 data-nosnippet>810</a>            <span class="string">"the items are not the change's applied items"</span>.to_owned(),
+<a href=#811 id=811 data-nosnippet>811</a>        ));
+<a href=#812 id=812 data-nosnippet>812</a>    }
+<a href=#813 id=813 data-nosnippet>813</a>    <span class="kw">let </span>back = change::revert(doc, <span class="kw-2">&amp;</span>record.change, new_id).map_err(ReviewError::Change)<span class="question-mark">?</span>;
+<a href=#814 id=814 data-nosnippet>814</a>    <span class="kw">let </span>id = new_id();
+<a href=#815 id=815 data-nosnippet>815</a>    <span class="kw">let </span><span class="kw-2">mut </span>entries = Vec::new();
+<a href=#816 id=816 data-nosnippet>816</a>    <span class="kw">for </span>i <span class="kw">in </span>items.iter_mut() {
+<a href=#817 id=817 data-nosnippet>817</a>        <span class="kw">let </span>from = i.status;
+<a href=#818 id=818 data-nosnippet>818</a>        i.status = Status::Reverted;
+<a href=#819 id=819 data-nosnippet>819</a>        i.change = <span class="prelude-val">Some</span>(id);
+<a href=#820 id=820 data-nosnippet>820</a>        entries.push(entry(
+<a href=#821 id=821 data-nosnippet>821</a>            i,
+<a href=#822 id=822 data-nosnippet>822</a>            now,
+<a href=#823 id=823 data-nosnippet>823</a>            actor.trim(),
+<a href=#824 id=824 data-nosnippet>824</a>            Action::Revert { change: id },
+<a href=#825 id=825 data-nosnippet>825</a>            reason,
+<a href=#826 id=826 data-nosnippet>826</a>            <span class="prelude-val">Some</span>(from),
+<a href=#827 id=827 data-nosnippet>827</a>        ));
+<a href=#828 id=828 data-nosnippet>828</a>    }
+<a href=#829 id=829 data-nosnippet>829</a>    <span class="kw">let </span><span class="kw-2">mut </span>original = record.clone();
+<a href=#830 id=830 data-nosnippet>830</a>    original.reverted_by = <span class="prelude-val">Some</span>(id);
+<a href=#831 id=831 data-nosnippet>831</a>    <span class="prelude-val">Ok</span>((
+<a href=#832 id=832 data-nosnippet>832</a>        ChangeRecord {
+<a href=#833 id=833 data-nosnippet>833</a>            id,
+<a href=#834 id=834 data-nosnippet>834</a>            actor: actor.trim().to_owned(),
+<a href=#835 id=835 data-nosnippet>835</a>            at: now,
+<a href=#836 id=836 data-nosnippet>836</a>            items: record.items.clone(),
+<a href=#837 id=837 data-nosnippet>837</a>            change: back,
+<a href=#838 id=838 data-nosnippet>838</a>            reverted_by: <span class="prelude-val">None</span>,
+<a href=#839 id=839 data-nosnippet>839</a>        },
+<a href=#840 id=840 data-nosnippet>840</a>        original,
+<a href=#841 id=841 data-nosnippet>841</a>        entries,
+<a href=#842 id=842 data-nosnippet>842</a>    ))
+<a href=#843 id=843 data-nosnippet>843</a>}
+<a href=#844 id=844 data-nosnippet>844</a>
+<a href=#845 id=845 data-nosnippet>845</a><span class="doccomment">/// A group's recommendation mode (`recommend.mode`).
+<a href=#846 id=846 data-nosnippet>846</a></span><span class="attr">#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+<a href=#847 id=847 data-nosnippet>847</a>#[serde(rename_all = <span class="string">"snake_case"</span>)]
+<a href=#848 id=848 data-nosnippet>848</a></span><span class="kw">pub enum </span>Mode {
+<a href=#849 id=849 data-nosnippet>849</a>    <span class="doccomment">/// No recommendations (the default).
+<a href=#850 id=850 data-nosnippet>850</a>    </span><span class="attr">#[default]
+<a href=#851 id=851 data-nosnippet>851</a>    </span>Disabled,
+<a href=#852 id=852 data-nosnippet>852</a>    <span class="doccomment">/// Recommendations go to review only.
+<a href=#853 id=853 data-nosnippet>853</a>    </span>RecommendOnly,
+<a href=#854 id=854 data-nosnippet>854</a>    <span class="doccomment">/// Eligible recommendations are applied without review.
+<a href=#855 id=855 data-nosnippet>855</a>    </span>AutoApply,
 <a href=#856 id=856 data-nosnippet>856</a>}
 <a href=#857 id=857 data-nosnippet>857</a>
-<a href=#858 id=858 data-nosnippet>858</a><span class="kw">impl </span>Default <span class="kw">for </span>AutoApply {
-<a href=#859 id=859 data-nosnippet>859</a>    <span class="kw">fn </span>default() -&gt; <span class="self">Self </span>{
-<a href=#860 id=860 data-nosnippet>860</a>        <span class="self">Self </span>{
-<a href=#861 id=861 data-nosnippet>861</a>            mode: Mode::Disabled,
-<a href=#862 id=862 data-nosnippet>862</a>            destinations: BTreeSet::new(),
-<a href=#863 id=863 data-nosnippet>863</a>            allow_global: <span class="bool-val">false</span>,
-<a href=#864 id=864 data-nosnippet>864</a>            allow_warnings: <span class="bool-val">false</span>,
-<a href=#865 id=865 data-nosnippet>865</a>            identities: [Identity::Hash, Identity::PublisherProductVersion].into(),
-<a href=#866 id=866 data-nosnippet>866</a>            max_per_run: <span class="number">25</span>,
-<a href=#867 id=867 data-nosnippet>867</a>            max_per_day: <span class="number">100</span>,
-<a href=#868 id=868 data-nosnippet>868</a>        }
-<a href=#869 id=869 data-nosnippet>869</a>    }
-<a href=#870 id=870 data-nosnippet>870</a>}
-<a href=#871 id=871 data-nosnippet>871</a>
-<a href=#872 id=872 data-nosnippet>872</a><span class="kw">impl </span>AutoApply {
-<a href=#873 id=873 data-nosnippet>873</a>    <span class="doccomment">/// Checks settings before they are stored or used.
-<a href=#874 id=874 data-nosnippet>874</a>    ///
-<a href=#875 id=875 data-nosnippet>875</a>    /// # Errors
-<a href=#876 id=876 data-nosnippet>876</a>    ///
-<a href=#877 id=877 data-nosnippet>877</a>    /// A message naming the problem.
-<a href=#878 id=878 data-nosnippet>878</a>    </span><span class="kw">pub fn </span>check(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; <span class="prelude-ty">Result</span>&lt;(), String&gt; {
-<a href=#879 id=879 data-nosnippet>879</a>        <span class="kw">if let </span><span class="prelude-val">Some</span>(i) = <span class="self">self
-<a href=#880 id=880 data-nosnippet>880</a>            </span>.identities
-<a href=#881 id=881 data-nosnippet>881</a>            .iter()
-<a href=#882 id=882 data-nosnippet>882</a>            .find(|i| !guard::auto_eligible_identity(<span class="kw-2">**</span>i))
-<a href=#883 id=883 data-nosnippet>883</a>        {
-<a href=#884 id=884 data-nosnippet>884</a>            <span class="kw">return </span><span class="prelude-val">Err</span>(<span class="macro">format!</span>(<span class="string">"{i:?} rules are never auto-applied"</span>));
-<a href=#885 id=885 data-nosnippet>885</a>        }
-<a href=#886 id=886 data-nosnippet>886</a>        <span class="kw">if </span><span class="self">self</span>.max_per_run &gt; <span class="number">1000 </span>|| <span class="self">self</span>.max_per_day &gt; <span class="number">10_000 </span>{
-<a href=#887 id=887 data-nosnippet>887</a>            <span class="kw">return </span><span class="prelude-val">Err</span>(<span class="string">"auto-apply limits are at most 1000 per run and 10000 per day"</span>.to_owned());
-<a href=#888 id=888 data-nosnippet>888</a>        }
-<a href=#889 id=889 data-nosnippet>889</a>        <span class="prelude-val">Ok</span>(())
+<a href=#858 id=858 data-nosnippet>858</a><span class="doccomment">/// Auto-apply settings for a group.
+<a href=#859 id=859 data-nosnippet>859</a></span><span class="attr">#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+<a href=#860 id=860 data-nosnippet>860</a>#[serde(default, deny_unknown_fields)]
+<a href=#861 id=861 data-nosnippet>861</a></span><span class="kw">pub struct </span>AutoApply {
+<a href=#862 id=862 data-nosnippet>862</a>    <span class="doccomment">/// The mode. Anything but [`Mode::AutoApply`] applies nothing.
+<a href=#863 id=863 data-nosnippet>863</a>    </span><span class="kw">pub </span>mode: Mode,
+<a href=#864 id=864 data-nosnippet>864</a>    <span class="doccomment">/// The groups rules may be applied to. Empty applies nothing.
+<a href=#865 id=865 data-nosnippet>865</a>    </span><span class="kw">pub </span>destinations: BTreeSet&lt;Uuid7&gt;,
+<a href=#866 id=866 data-nosnippet>866</a>    <span class="doccomment">/// Whether the global group may be a destination.
+<a href=#867 id=867 data-nosnippet>867</a>    </span><span class="kw">pub </span>allow_global: bool,
+<a href=#868 id=868 data-nosnippet>868</a>    <span class="doccomment">/// Whether items with only `warn` results are eligible.
+<a href=#869 id=869 data-nosnippet>869</a>    </span><span class="kw">pub </span>allow_warnings: bool,
+<a href=#870 id=870 data-nosnippet>870</a>    <span class="doccomment">/// The identities that are eligible: a subset of hash and publisher,
+<a href=#871 id=871 data-nosnippet>871</a>    /// product and version ([`guard::auto_eligible_identity`]).
+<a href=#872 id=872 data-nosnippet>872</a>    </span><span class="kw">pub </span>identities: BTreeSet&lt;Identity&gt;,
+<a href=#873 id=873 data-nosnippet>873</a>    <span class="doccomment">/// The most items one run applies.
+<a href=#874 id=874 data-nosnippet>874</a>    </span><span class="kw">pub </span>max_per_run: usize,
+<a href=#875 id=875 data-nosnippet>875</a>    <span class="doccomment">/// The most items applied in any 24 hours.
+<a href=#876 id=876 data-nosnippet>876</a>    </span><span class="kw">pub </span>max_per_day: usize,
+<a href=#877 id=877 data-nosnippet>877</a>}
+<a href=#878 id=878 data-nosnippet>878</a>
+<a href=#879 id=879 data-nosnippet>879</a><span class="kw">impl </span>Default <span class="kw">for </span>AutoApply {
+<a href=#880 id=880 data-nosnippet>880</a>    <span class="kw">fn </span>default() -&gt; <span class="self">Self </span>{
+<a href=#881 id=881 data-nosnippet>881</a>        <span class="self">Self </span>{
+<a href=#882 id=882 data-nosnippet>882</a>            mode: Mode::Disabled,
+<a href=#883 id=883 data-nosnippet>883</a>            destinations: BTreeSet::new(),
+<a href=#884 id=884 data-nosnippet>884</a>            allow_global: <span class="bool-val">false</span>,
+<a href=#885 id=885 data-nosnippet>885</a>            allow_warnings: <span class="bool-val">false</span>,
+<a href=#886 id=886 data-nosnippet>886</a>            identities: [Identity::Hash, Identity::PublisherProductVersion].into(),
+<a href=#887 id=887 data-nosnippet>887</a>            max_per_run: <span class="number">25</span>,
+<a href=#888 id=888 data-nosnippet>888</a>            max_per_day: <span class="number">100</span>,
+<a href=#889 id=889 data-nosnippet>889</a>        }
 <a href=#890 id=890 data-nosnippet>890</a>    }
 <a href=#891 id=891 data-nosnippet>891</a>}
 <a href=#892 id=892 data-nosnippet>892</a>
-<a href=#893 id=893 data-nosnippet>893</a><span class="doccomment">/// What [`auto_select`] picked.
-<a href=#894 id=894 data-nosnippet>894</a></span><span class="attr">#[derive(Clone, Debug, Default, PartialEq, Eq)]
-<a href=#895 id=895 data-nosnippet>895</a></span><span class="kw">pub struct </span>Selection {
-<a href=#896 id=896 data-nosnippet>896</a>    <span class="doccomment">/// Items to approve and apply, in order.
-<a href=#897 id=897 data-nosnippet>897</a>    </span><span class="kw">pub </span>chosen: Vec&lt;Uuid7&gt;,
-<a href=#898 id=898 data-nosnippet>898</a>    <span class="doccomment">/// Items in review that were not picked, with why.
-<a href=#899 id=899 data-nosnippet>899</a>    </span><span class="kw">pub </span>skipped: Vec&lt;(Uuid7, String)&gt;,
-<a href=#900 id=900 data-nosnippet>900</a>}
-<a href=#901 id=901 data-nosnippet>901</a>
-<a href=#902 id=902 data-nosnippet>902</a><span class="doccomment">/// Picks the items auto-apply may apply now. `applied_last_day` is how
-<a href=#903 id=903 data-nosnippet>903</a>/// many items auto-apply applied in the last 24 hours. Settings that do
-<a href=#904 id=904 data-nosnippet>904</a>/// not [`AutoApply::check`] pick nothing.
-<a href=#905 id=905 data-nosnippet>905</a></span><span class="attr">#[must_use]
-<a href=#906 id=906 data-nosnippet>906</a></span><span class="kw">pub fn </span>auto_select(items: <span class="kw-2">&amp;</span>[Item], settings: <span class="kw-2">&amp;</span>AutoApply, applied_last_day: usize) -&gt; Selection {
-<a href=#907 id=907 data-nosnippet>907</a>    <span class="kw">let </span><span class="kw-2">mut </span>out = Selection::default();
-<a href=#908 id=908 data-nosnippet>908</a>    <span class="kw">let </span>ok = settings.mode == Mode::AutoApply &amp;&amp; settings.check().is_ok();
-<a href=#909 id=909 data-nosnippet>909</a>    <span class="kw">let </span>budget = settings
-<a href=#910 id=910 data-nosnippet>910</a>        .max_per_run
-<a href=#911 id=911 data-nosnippet>911</a>        .min(settings.max_per_day.saturating_sub(applied_last_day));
-<a href=#912 id=912 data-nosnippet>912</a>    <span class="kw">for </span>i <span class="kw">in </span>items
-<a href=#913 id=913 data-nosnippet>913</a>        .iter()
-<a href=#914 id=914 data-nosnippet>914</a>        .filter(|i| <span class="macro">matches!</span>(i.status, Status::Proposed | Status::Held))
-<a href=#915 id=915 data-nosnippet>915</a>    {
-<a href=#916 id=916 data-nosnippet>916</a>        <span class="kw">let </span>why = <span class="kw">if </span>!ok {
-<a href=#917 id=917 data-nosnippet>917</a>            <span class="prelude-val">Some</span>(<span class="string">"auto-apply is off"</span>.to_owned())
-<a href=#918 id=918 data-nosnippet>918</a>        } <span class="kw">else if let </span><span class="prelude-val">Some</span>(s) = i
-<a href=#919 id=919 data-nosnippet>919</a>            .worst()
-<a href=#920 id=920 data-nosnippet>920</a>            .filter(|s| <span class="kw-2">*</span>s &gt;= Severity::Hold || (<span class="kw-2">*</span>s == Severity::Warn &amp;&amp; !settings.allow_warnings))
-<a href=#921 id=921 data-nosnippet>921</a>        {
-<a href=#922 id=922 data-nosnippet>922</a>            <span class="prelude-val">Some</span>(<span class="macro">format!</span>(<span class="string">"a guardrail result of {s:?}"</span>))
-<a href=#923 id=923 data-nosnippet>923</a>        } <span class="kw">else if </span>!settings.identities.contains(<span class="kw-2">&amp;</span>i.identity) {
-<a href=#924 id=924 data-nosnippet>924</a>            <span class="prelude-val">Some</span>(<span class="macro">format!</span>(<span class="string">"{:?} rules are not auto-applied"</span>, i.identity))
-<a href=#925 id=925 data-nosnippet>925</a>        } <span class="kw">else if </span>i.destination.global &amp;&amp; !settings.allow_global {
-<a href=#926 id=926 data-nosnippet>926</a>            <span class="prelude-val">Some</span>(<span class="string">"the global group is not an auto-apply destination"</span>.to_owned())
-<a href=#927 id=927 data-nosnippet>927</a>        } <span class="kw">else if </span>!i
-<a href=#928 id=928 data-nosnippet>928</a>            .destination
-<a href=#929 id=929 data-nosnippet>929</a>            .group
-<a href=#930 id=930 data-nosnippet>930</a>            .is_some_and(|g| settings.destinations.contains(<span class="kw-2">&amp;</span>g))
-<a href=#931 id=931 data-nosnippet>931</a>        {
-<a href=#932 id=932 data-nosnippet>932</a>            <span class="prelude-val">Some</span>(<span class="string">"the destination is not an auto-apply destination"</span>.to_owned())
-<a href=#933 id=933 data-nosnippet>933</a>        } <span class="kw">else if </span>i.simulation.as_ref().is_none_or(|s| s.events == <span class="number">0</span>) {
-<a href=#934 id=934 data-nosnippet>934</a>            <span class="prelude-val">Some</span>(<span class="string">"the change was not replayed"</span>.to_owned())
-<a href=#935 id=935 data-nosnippet>935</a>        } <span class="kw">else if </span>out.chosen.len() &gt;= budget {
-<a href=#936 id=936 data-nosnippet>936</a>            <span class="prelude-val">Some</span>(<span class="string">"over the auto-apply limit"</span>.to_owned())
-<a href=#937 id=937 data-nosnippet>937</a>        } <span class="kw">else </span>{
-<a href=#938 id=938 data-nosnippet>938</a>            <span class="prelude-val">None
-<a href=#939 id=939 data-nosnippet>939</a>        </span>};
-<a href=#940 id=940 data-nosnippet>940</a>        <span class="kw">match </span>why {
-<a href=#941 id=941 data-nosnippet>941</a>            <span class="prelude-val">Some</span>(w) =&gt; out.skipped.push((i.id, w)),
-<a href=#942 id=942 data-nosnippet>942</a>            <span class="prelude-val">None </span>=&gt; out.chosen.push(i.id),
-<a href=#943 id=943 data-nosnippet>943</a>        }
-<a href=#944 id=944 data-nosnippet>944</a>    }
-<a href=#945 id=945 data-nosnippet>945</a>    out
-<a href=#946 id=946 data-nosnippet>946</a>}
-<a href=#947 id=947 data-nosnippet>947</a>
-<a href=#948 id=948 data-nosnippet>948</a><span class="doccomment">/// Approves an item [`auto_select`] picked, as [`AUTO_ACTOR`].
-<a href=#949 id=949 data-nosnippet>949</a>///
-<a href=#950 id=950 data-nosnippet>950</a>/// # Errors
-<a href=#951 id=951 data-nosnippet>951</a>///
-<a href=#952 id=952 data-nosnippet>952</a>/// [`ReviewError`] if the item is not in review or has a `block` or
-<a href=#953 id=953 data-nosnippet>953</a>/// `hold` result.
-<a href=#954 id=954 data-nosnippet>954</a></span><span class="kw">pub fn </span>auto_approve(item: <span class="kw-2">&amp;mut </span>Item, now: Timestamp) -&gt; <span class="prelude-ty">Result</span>&lt;AuditEntry, ReviewError&gt; {
-<a href=#955 id=955 data-nosnippet>955</a>    <span class="kw">let </span>from = item.status;
-<a href=#956 id=956 data-nosnippet>956</a>    <span class="kw">if </span>!<span class="macro">matches!</span>(from, Status::Proposed | Status::Held) {
-<a href=#957 id=957 data-nosnippet>957</a>        <span class="kw">return </span><span class="prelude-val">Err</span>(ReviewError::Transition {
-<a href=#958 id=958 data-nosnippet>958</a>            from,
-<a href=#959 id=959 data-nosnippet>959</a>            action: <span class="string">"auto-approve"</span>,
-<a href=#960 id=960 data-nosnippet>960</a>        });
-<a href=#961 id=961 data-nosnippet>961</a>    }
-<a href=#962 id=962 data-nosnippet>962</a>    <span class="kw">if let </span><span class="prelude-val">Some</span>(e) = blocked(item) {
-<a href=#963 id=963 data-nosnippet>963</a>        <span class="kw">return </span><span class="prelude-val">Err</span>(e);
-<a href=#964 id=964 data-nosnippet>964</a>    }
-<a href=#965 id=965 data-nosnippet>965</a>    <span class="kw">if </span>item.worst() == <span class="prelude-val">Some</span>(Severity::Hold) {
-<a href=#966 id=966 data-nosnippet>966</a>        <span class="kw">return </span><span class="prelude-val">Err</span>(ReviewError::SecondApprover);
-<a href=#967 id=967 data-nosnippet>967</a>    }
-<a href=#968 id=968 data-nosnippet>968</a>    item.approvals.push(Approval {
-<a href=#969 id=969 data-nosnippet>969</a>        actor: AUTO_ACTOR.to_owned(),
-<a href=#970 id=970 data-nosnippet>970</a>        at: now,
-<a href=#971 id=971 data-nosnippet>971</a>    });
-<a href=#972 id=972 data-nosnippet>972</a>    item.status = Status::Approved;
-<a href=#973 id=973 data-nosnippet>973</a>    <span class="prelude-val">Ok</span>(entry(
-<a href=#974 id=974 data-nosnippet>974</a>        item,
-<a href=#975 id=975 data-nosnippet>975</a>        now,
-<a href=#976 id=976 data-nosnippet>976</a>        AUTO_ACTOR,
-<a href=#977 id=977 data-nosnippet>977</a>        Action::Approve,
-<a href=#978 id=978 data-nosnippet>978</a>        <span class="prelude-val">Some</span>(<span class="string">"auto-apply"</span>),
-<a href=#979 id=979 data-nosnippet>979</a>        <span class="prelude-val">Some</span>(from),
-<a href=#980 id=980 data-nosnippet>980</a>    ))
-<a href=#981 id=981 data-nosnippet>981</a>}
-<a href=#982 id=982 data-nosnippet>982</a>
-<a href=#983 id=983 data-nosnippet>983</a><span class="doccomment">/// One auto-apply run: picks eligible items ([`auto_select`]), approves
-<a href=#984 id=984 data-nosnippet>984</a>/// them as [`AUTO_ACTOR`] and puts them in one policy draft of `doc`.
-<a href=#985 id=985 data-nosnippet>985</a>/// Returns `None` when nothing is eligible. `items` is updated in place;
-<a href=#986 id=986 data-nosnippet>986</a>/// the returned [`store::Step`] holds what to commit.
-<a href=#987 id=987 data-nosnippet>987</a>///
-<a href=#988 id=988 data-nosnippet>988</a>/// # Errors
-<a href=#989 id=989 data-nosnippet>989</a>///
-<a href=#990 id=990 data-nosnippet>990</a>/// [`ReviewError`] if the draft cannot be made; `items` is unchanged then.
-<a href=#991 id=991 data-nosnippet>991</a></span><span class="kw">pub fn </span>auto_apply(
-<a href=#992 id=992 data-nosnippet>992</a>    doc: <span class="kw-2">&amp;</span>PolicyDocument,
-<a href=#993 id=993 data-nosnippet>993</a>    items: <span class="kw-2">&amp;mut </span>[Item],
-<a href=#994 id=994 data-nosnippet>994</a>    settings: <span class="kw-2">&amp;</span>AutoApply,
-<a href=#995 id=995 data-nosnippet>995</a>    applied_last_day: usize,
-<a href=#996 id=996 data-nosnippet>996</a>    now: Timestamp,
-<a href=#997 id=997 data-nosnippet>997</a>    new_id: <span class="kw-2">&amp;mut </span><span class="kw">dyn </span>FnMut() -&gt; Uuid7,
-<a href=#998 id=998 data-nosnippet>998</a>) -&gt; <span class="prelude-ty">Result</span>&lt;<span class="prelude-ty">Option</span>&lt;(Selection, store::Step)&gt;, ReviewError&gt; {
-<a href=#999 id=999 data-nosnippet>999</a>    <span class="kw">let </span>selection = auto_select(items, settings, applied_last_day);
-<a href=#1000 id=1000 data-nosnippet>1000</a>    <span class="kw">if </span>selection.chosen.is_empty() {
-<a href=#1001 id=1001 data-nosnippet>1001</a>        <span class="kw">return </span><span class="prelude-val">Ok</span>(<span class="prelude-val">None</span>);
-<a href=#1002 id=1002 data-nosnippet>1002</a>    }
-<a href=#1003 id=1003 data-nosnippet>1003</a>    <span class="kw">let </span><span class="kw-2">mut </span>picked: Vec&lt;Item&gt; = items
-<a href=#1004 id=1004 data-nosnippet>1004</a>        .iter()
-<a href=#1005 id=1005 data-nosnippet>1005</a>        .filter(|i| selection.chosen.contains(<span class="kw-2">&amp;</span>i.id))
-<a href=#1006 id=1006 data-nosnippet>1006</a>        .cloned()
-<a href=#1007 id=1007 data-nosnippet>1007</a>        .collect();
-<a href=#1008 id=1008 data-nosnippet>1008</a>    <span class="kw">let </span><span class="kw-2">mut </span>entries = Vec::new();
-<a href=#1009 id=1009 data-nosnippet>1009</a>    <span class="kw">for </span>i <span class="kw">in </span><span class="kw-2">&amp;mut </span>picked {
-<a href=#1010 id=1010 data-nosnippet>1010</a>        entries.push(auto_approve(i, now)<span class="question-mark">?</span>);
-<a href=#1011 id=1011 data-nosnippet>1011</a>    }
-<a href=#1012 id=1012 data-nosnippet>1012</a>    <span class="kw">let </span>(record, applied) = apply(doc, <span class="kw-2">&amp;mut </span>picked, AUTO_ACTOR, now, new_id)<span class="question-mark">?</span>;
-<a href=#1013 id=1013 data-nosnippet>1013</a>    entries.extend(applied);
-<a href=#1014 id=1014 data-nosnippet>1014</a>    <span class="kw">for </span>p <span class="kw">in </span><span class="kw-2">&amp;</span>picked {
-<a href=#1015 id=1015 data-nosnippet>1015</a>        <span class="kw">if let </span><span class="prelude-val">Some</span>(i) = items.iter_mut().find(|i| i.id == p.id) {
-<a href=#1016 id=1016 data-nosnippet>1016</a>            <span class="kw-2">*</span>i = p.clone();
-<a href=#1017 id=1017 data-nosnippet>1017</a>        }
-<a href=#1018 id=1018 data-nosnippet>1018</a>    }
-<a href=#1019 id=1019 data-nosnippet>1019</a>    <span class="prelude-val">Ok</span>(<span class="prelude-val">Some</span>((
-<a href=#1020 id=1020 data-nosnippet>1020</a>        selection,
-<a href=#1021 id=1021 data-nosnippet>1021</a>        store::Step {
-<a href=#1022 id=1022 data-nosnippet>1022</a>            changes: <span class="macro">vec!</span>[record],
-<a href=#1023 id=1023 data-nosnippet>1023</a>            items: picked,
-<a href=#1024 id=1024 data-nosnippet>1024</a>            entries,
-<a href=#1025 id=1025 data-nosnippet>1025</a>        },
-<a href=#1026 id=1026 data-nosnippet>1026</a>    )))
-<a href=#1027 id=1027 data-nosnippet>1027</a>}
-<a href=#1028 id=1028 data-nosnippet>1028</a>
-<a href=#1029 id=1029 data-nosnippet>1029</a><span class="attr">#[cfg(test)]
-<a href=#1030 id=1030 data-nosnippet>1030</a></span><span class="kw">mod </span>tests;
+<a href=#893 id=893 data-nosnippet>893</a><span class="kw">impl </span>AutoApply {
+<a href=#894 id=894 data-nosnippet>894</a>    <span class="doccomment">/// Checks settings before they are stored or used.
+<a href=#895 id=895 data-nosnippet>895</a>    ///
+<a href=#896 id=896 data-nosnippet>896</a>    /// # Errors
+<a href=#897 id=897 data-nosnippet>897</a>    ///
+<a href=#898 id=898 data-nosnippet>898</a>    /// A message naming the problem.
+<a href=#899 id=899 data-nosnippet>899</a>    </span><span class="kw">pub fn </span>check(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; <span class="prelude-ty">Result</span>&lt;(), String&gt; {
+<a href=#900 id=900 data-nosnippet>900</a>        <span class="kw">if let </span><span class="prelude-val">Some</span>(i) = <span class="self">self
+<a href=#901 id=901 data-nosnippet>901</a>            </span>.identities
+<a href=#902 id=902 data-nosnippet>902</a>            .iter()
+<a href=#903 id=903 data-nosnippet>903</a>            .find(|i| !guard::auto_eligible_identity(<span class="kw-2">**</span>i))
+<a href=#904 id=904 data-nosnippet>904</a>        {
+<a href=#905 id=905 data-nosnippet>905</a>            <span class="kw">return </span><span class="prelude-val">Err</span>(<span class="macro">format!</span>(<span class="string">"{i:?} rules are never auto-applied"</span>));
+<a href=#906 id=906 data-nosnippet>906</a>        }
+<a href=#907 id=907 data-nosnippet>907</a>        <span class="kw">if </span><span class="self">self</span>.max_per_run &gt; <span class="number">1000 </span>|| <span class="self">self</span>.max_per_day &gt; <span class="number">10_000 </span>{
+<a href=#908 id=908 data-nosnippet>908</a>            <span class="kw">return </span><span class="prelude-val">Err</span>(<span class="string">"auto-apply limits are at most 1000 per run and 10000 per day"</span>.to_owned());
+<a href=#909 id=909 data-nosnippet>909</a>        }
+<a href=#910 id=910 data-nosnippet>910</a>        <span class="prelude-val">Ok</span>(())
+<a href=#911 id=911 data-nosnippet>911</a>    }
+<a href=#912 id=912 data-nosnippet>912</a>}
+<a href=#913 id=913 data-nosnippet>913</a>
+<a href=#914 id=914 data-nosnippet>914</a><span class="doccomment">/// What [`auto_select`] picked.
+<a href=#915 id=915 data-nosnippet>915</a></span><span class="attr">#[derive(Clone, Debug, Default, PartialEq, Eq)]
+<a href=#916 id=916 data-nosnippet>916</a></span><span class="kw">pub struct </span>Selection {
+<a href=#917 id=917 data-nosnippet>917</a>    <span class="doccomment">/// Items to approve and apply, in order.
+<a href=#918 id=918 data-nosnippet>918</a>    </span><span class="kw">pub </span>chosen: Vec&lt;Uuid7&gt;,
+<a href=#919 id=919 data-nosnippet>919</a>    <span class="doccomment">/// Items in review that were not picked, with why.
+<a href=#920 id=920 data-nosnippet>920</a>    </span><span class="kw">pub </span>skipped: Vec&lt;(Uuid7, String)&gt;,
+<a href=#921 id=921 data-nosnippet>921</a>}
+<a href=#922 id=922 data-nosnippet>922</a>
+<a href=#923 id=923 data-nosnippet>923</a><span class="doccomment">/// Picks the items auto-apply may apply now. `applied_last_day` is how
+<a href=#924 id=924 data-nosnippet>924</a>/// many items auto-apply applied in the last 24 hours. Settings that do
+<a href=#925 id=925 data-nosnippet>925</a>/// not [`AutoApply::check`] pick nothing.
+<a href=#926 id=926 data-nosnippet>926</a></span><span class="attr">#[must_use]
+<a href=#927 id=927 data-nosnippet>927</a></span><span class="kw">pub fn </span>auto_select(items: <span class="kw-2">&amp;</span>[Item], settings: <span class="kw-2">&amp;</span>AutoApply, applied_last_day: usize) -&gt; Selection {
+<a href=#928 id=928 data-nosnippet>928</a>    <span class="kw">let </span><span class="kw-2">mut </span>out = Selection::default();
+<a href=#929 id=929 data-nosnippet>929</a>    <span class="kw">let </span>ok = settings.mode == Mode::AutoApply &amp;&amp; settings.check().is_ok();
+<a href=#930 id=930 data-nosnippet>930</a>    <span class="kw">let </span>budget = settings
+<a href=#931 id=931 data-nosnippet>931</a>        .max_per_run
+<a href=#932 id=932 data-nosnippet>932</a>        .min(settings.max_per_day.saturating_sub(applied_last_day));
+<a href=#933 id=933 data-nosnippet>933</a>    <span class="kw">for </span>i <span class="kw">in </span>items
+<a href=#934 id=934 data-nosnippet>934</a>        .iter()
+<a href=#935 id=935 data-nosnippet>935</a>        .filter(|i| <span class="macro">matches!</span>(i.status, Status::Proposed | Status::Held))
+<a href=#936 id=936 data-nosnippet>936</a>    {
+<a href=#937 id=937 data-nosnippet>937</a>        <span class="kw">let </span>why = <span class="kw">if </span>!ok {
+<a href=#938 id=938 data-nosnippet>938</a>            <span class="prelude-val">Some</span>(<span class="string">"auto-apply is off"</span>.to_owned())
+<a href=#939 id=939 data-nosnippet>939</a>        } <span class="kw">else if let </span><span class="prelude-val">Some</span>(s) = i
+<a href=#940 id=940 data-nosnippet>940</a>            .worst()
+<a href=#941 id=941 data-nosnippet>941</a>            .filter(|s| <span class="kw-2">*</span>s &gt;= Severity::Hold || (<span class="kw-2">*</span>s == Severity::Warn &amp;&amp; !settings.allow_warnings))
+<a href=#942 id=942 data-nosnippet>942</a>        {
+<a href=#943 id=943 data-nosnippet>943</a>            <span class="prelude-val">Some</span>(<span class="macro">format!</span>(<span class="string">"a guardrail result of {s:?}"</span>))
+<a href=#944 id=944 data-nosnippet>944</a>        } <span class="kw">else if </span>!settings.identities.contains(<span class="kw-2">&amp;</span>i.identity) {
+<a href=#945 id=945 data-nosnippet>945</a>            <span class="prelude-val">Some</span>(<span class="macro">format!</span>(<span class="string">"{:?} rules are not auto-applied"</span>, i.identity))
+<a href=#946 id=946 data-nosnippet>946</a>        } <span class="kw">else if </span>i.destination.global &amp;&amp; !settings.allow_global {
+<a href=#947 id=947 data-nosnippet>947</a>            <span class="prelude-val">Some</span>(<span class="string">"the global group is not an auto-apply destination"</span>.to_owned())
+<a href=#948 id=948 data-nosnippet>948</a>        } <span class="kw">else if </span>!i
+<a href=#949 id=949 data-nosnippet>949</a>            .destination
+<a href=#950 id=950 data-nosnippet>950</a>            .group
+<a href=#951 id=951 data-nosnippet>951</a>            .is_some_and(|g| settings.destinations.contains(<span class="kw-2">&amp;</span>g))
+<a href=#952 id=952 data-nosnippet>952</a>        {
+<a href=#953 id=953 data-nosnippet>953</a>            <span class="prelude-val">Some</span>(<span class="string">"the destination is not an auto-apply destination"</span>.to_owned())
+<a href=#954 id=954 data-nosnippet>954</a>        } <span class="kw">else if </span>i.simulation.as_ref().is_none_or(|s| s.events == <span class="number">0</span>) {
+<a href=#955 id=955 data-nosnippet>955</a>            <span class="prelude-val">Some</span>(<span class="string">"the change was not replayed"</span>.to_owned())
+<a href=#956 id=956 data-nosnippet>956</a>        } <span class="kw">else if </span>out.chosen.len() &gt;= budget {
+<a href=#957 id=957 data-nosnippet>957</a>            <span class="prelude-val">Some</span>(<span class="string">"over the auto-apply limit"</span>.to_owned())
+<a href=#958 id=958 data-nosnippet>958</a>        } <span class="kw">else </span>{
+<a href=#959 id=959 data-nosnippet>959</a>            <span class="prelude-val">None
+<a href=#960 id=960 data-nosnippet>960</a>        </span>};
+<a href=#961 id=961 data-nosnippet>961</a>        <span class="kw">match </span>why {
+<a href=#962 id=962 data-nosnippet>962</a>            <span class="prelude-val">Some</span>(w) =&gt; out.skipped.push((i.id, w)),
+<a href=#963 id=963 data-nosnippet>963</a>            <span class="prelude-val">None </span>=&gt; out.chosen.push(i.id),
+<a href=#964 id=964 data-nosnippet>964</a>        }
+<a href=#965 id=965 data-nosnippet>965</a>    }
+<a href=#966 id=966 data-nosnippet>966</a>    out
+<a href=#967 id=967 data-nosnippet>967</a>}
+<a href=#968 id=968 data-nosnippet>968</a>
+<a href=#969 id=969 data-nosnippet>969</a><span class="doccomment">/// Approves an item [`auto_select`] picked, as [`AUTO_ACTOR`].
+<a href=#970 id=970 data-nosnippet>970</a>///
+<a href=#971 id=971 data-nosnippet>971</a>/// # Errors
+<a href=#972 id=972 data-nosnippet>972</a>///
+<a href=#973 id=973 data-nosnippet>973</a>/// [`ReviewError`] if the item is not in review or has a `block` or
+<a href=#974 id=974 data-nosnippet>974</a>/// `hold` result.
+<a href=#975 id=975 data-nosnippet>975</a></span><span class="kw">pub fn </span>auto_approve(item: <span class="kw-2">&amp;mut </span>Item, now: Timestamp) -&gt; <span class="prelude-ty">Result</span>&lt;AuditEntry, ReviewError&gt; {
+<a href=#976 id=976 data-nosnippet>976</a>    <span class="kw">let </span>from = item.status;
+<a href=#977 id=977 data-nosnippet>977</a>    <span class="kw">if </span>!<span class="macro">matches!</span>(from, Status::Proposed | Status::Held) {
+<a href=#978 id=978 data-nosnippet>978</a>        <span class="kw">return </span><span class="prelude-val">Err</span>(ReviewError::Transition {
+<a href=#979 id=979 data-nosnippet>979</a>            from,
+<a href=#980 id=980 data-nosnippet>980</a>            action: <span class="string">"auto-approve"</span>,
+<a href=#981 id=981 data-nosnippet>981</a>        });
+<a href=#982 id=982 data-nosnippet>982</a>    }
+<a href=#983 id=983 data-nosnippet>983</a>    <span class="kw">if let </span><span class="prelude-val">Some</span>(e) = blocked(item) {
+<a href=#984 id=984 data-nosnippet>984</a>        <span class="kw">return </span><span class="prelude-val">Err</span>(e);
+<a href=#985 id=985 data-nosnippet>985</a>    }
+<a href=#986 id=986 data-nosnippet>986</a>    <span class="kw">if </span>item.worst() == <span class="prelude-val">Some</span>(Severity::Hold) {
+<a href=#987 id=987 data-nosnippet>987</a>        <span class="kw">return </span><span class="prelude-val">Err</span>(ReviewError::SecondApprover);
+<a href=#988 id=988 data-nosnippet>988</a>    }
+<a href=#989 id=989 data-nosnippet>989</a>    item.approvals.push(Approval {
+<a href=#990 id=990 data-nosnippet>990</a>        actor: AUTO_ACTOR.to_owned(),
+<a href=#991 id=991 data-nosnippet>991</a>        at: now,
+<a href=#992 id=992 data-nosnippet>992</a>    });
+<a href=#993 id=993 data-nosnippet>993</a>    item.status = Status::Approved;
+<a href=#994 id=994 data-nosnippet>994</a>    <span class="prelude-val">Ok</span>(entry(
+<a href=#995 id=995 data-nosnippet>995</a>        item,
+<a href=#996 id=996 data-nosnippet>996</a>        now,
+<a href=#997 id=997 data-nosnippet>997</a>        AUTO_ACTOR,
+<a href=#998 id=998 data-nosnippet>998</a>        Action::Approve,
+<a href=#999 id=999 data-nosnippet>999</a>        <span class="prelude-val">Some</span>(<span class="string">"auto-apply"</span>),
+<a href=#1000 id=1000 data-nosnippet>1000</a>        <span class="prelude-val">Some</span>(from),
+<a href=#1001 id=1001 data-nosnippet>1001</a>    ))
+<a href=#1002 id=1002 data-nosnippet>1002</a>}
+<a href=#1003 id=1003 data-nosnippet>1003</a>
+<a href=#1004 id=1004 data-nosnippet>1004</a><span class="doccomment">/// One auto-apply run: picks eligible items ([`auto_select`]), approves
+<a href=#1005 id=1005 data-nosnippet>1005</a>/// them as [`AUTO_ACTOR`] and puts them in one policy draft of `doc`.
+<a href=#1006 id=1006 data-nosnippet>1006</a>/// Returns `None` when nothing is eligible. `items` is updated in place;
+<a href=#1007 id=1007 data-nosnippet>1007</a>/// the returned [`store::Step`] holds what to commit.
+<a href=#1008 id=1008 data-nosnippet>1008</a>///
+<a href=#1009 id=1009 data-nosnippet>1009</a>/// # Errors
+<a href=#1010 id=1010 data-nosnippet>1010</a>///
+<a href=#1011 id=1011 data-nosnippet>1011</a>/// [`ReviewError`] if the draft cannot be made; `items` is unchanged then.
+<a href=#1012 id=1012 data-nosnippet>1012</a></span><span class="kw">pub fn </span>auto_apply(
+<a href=#1013 id=1013 data-nosnippet>1013</a>    doc: <span class="kw-2">&amp;</span>PolicyDocument,
+<a href=#1014 id=1014 data-nosnippet>1014</a>    items: <span class="kw-2">&amp;mut </span>[Item],
+<a href=#1015 id=1015 data-nosnippet>1015</a>    settings: <span class="kw-2">&amp;</span>AutoApply,
+<a href=#1016 id=1016 data-nosnippet>1016</a>    applied_last_day: usize,
+<a href=#1017 id=1017 data-nosnippet>1017</a>    now: Timestamp,
+<a href=#1018 id=1018 data-nosnippet>1018</a>    new_id: <span class="kw-2">&amp;mut </span><span class="kw">dyn </span>FnMut() -&gt; Uuid7,
+<a href=#1019 id=1019 data-nosnippet>1019</a>) -&gt; <span class="prelude-ty">Result</span>&lt;<span class="prelude-ty">Option</span>&lt;(Selection, store::Step)&gt;, ReviewError&gt; {
+<a href=#1020 id=1020 data-nosnippet>1020</a>    <span class="kw">let </span>selection = auto_select(items, settings, applied_last_day);
+<a href=#1021 id=1021 data-nosnippet>1021</a>    <span class="kw">if </span>selection.chosen.is_empty() {
+<a href=#1022 id=1022 data-nosnippet>1022</a>        <span class="kw">return </span><span class="prelude-val">Ok</span>(<span class="prelude-val">None</span>);
+<a href=#1023 id=1023 data-nosnippet>1023</a>    }
+<a href=#1024 id=1024 data-nosnippet>1024</a>    <span class="kw">let </span><span class="kw-2">mut </span>picked: Vec&lt;Item&gt; = items
+<a href=#1025 id=1025 data-nosnippet>1025</a>        .iter()
+<a href=#1026 id=1026 data-nosnippet>1026</a>        .filter(|i| selection.chosen.contains(<span class="kw-2">&amp;</span>i.id))
+<a href=#1027 id=1027 data-nosnippet>1027</a>        .cloned()
+<a href=#1028 id=1028 data-nosnippet>1028</a>        .collect();
+<a href=#1029 id=1029 data-nosnippet>1029</a>    <span class="kw">let </span><span class="kw-2">mut </span>entries = Vec::new();
+<a href=#1030 id=1030 data-nosnippet>1030</a>    <span class="kw">for </span>i <span class="kw">in </span><span class="kw-2">&amp;mut </span>picked {
+<a href=#1031 id=1031 data-nosnippet>1031</a>        entries.push(auto_approve(i, now)<span class="question-mark">?</span>);
+<a href=#1032 id=1032 data-nosnippet>1032</a>    }
+<a href=#1033 id=1033 data-nosnippet>1033</a>    <span class="kw">let </span>(record, applied) = apply(doc, <span class="kw-2">&amp;mut </span>picked, AUTO_ACTOR, now, new_id)<span class="question-mark">?</span>;
+<a href=#1034 id=1034 data-nosnippet>1034</a>    entries.extend(applied);
+<a href=#1035 id=1035 data-nosnippet>1035</a>    <span class="kw">for </span>p <span class="kw">in </span><span class="kw-2">&amp;</span>picked {
+<a href=#1036 id=1036 data-nosnippet>1036</a>        <span class="kw">if let </span><span class="prelude-val">Some</span>(i) = items.iter_mut().find(|i| i.id == p.id) {
+<a href=#1037 id=1037 data-nosnippet>1037</a>            <span class="kw-2">*</span>i = p.clone();
+<a href=#1038 id=1038 data-nosnippet>1038</a>        }
+<a href=#1039 id=1039 data-nosnippet>1039</a>    }
+<a href=#1040 id=1040 data-nosnippet>1040</a>    <span class="prelude-val">Ok</span>(<span class="prelude-val">Some</span>((
+<a href=#1041 id=1041 data-nosnippet>1041</a>        selection,
+<a href=#1042 id=1042 data-nosnippet>1042</a>        store::Step {
+<a href=#1043 id=1043 data-nosnippet>1043</a>            changes: <span class="macro">vec!</span>[record],
+<a href=#1044 id=1044 data-nosnippet>1044</a>            items: picked,
+<a href=#1045 id=1045 data-nosnippet>1045</a>            entries,
+<a href=#1046 id=1046 data-nosnippet>1046</a>        },
+<a href=#1047 id=1047 data-nosnippet>1047</a>    )))
+<a href=#1048 id=1048 data-nosnippet>1048</a>}
+<a href=#1049 id=1049 data-nosnippet>1049</a>
+<a href=#1050 id=1050 data-nosnippet>1050</a><span class="attr">#[cfg(test)]
+<a href=#1051 id=1051 data-nosnippet>1051</a></span><span class="kw">mod </span>tests;
 </code></pre></div></section></main></body></html>

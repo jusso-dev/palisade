@@ -1503,14 +1503,33 @@
 <a href=#1503 id=1503 data-nosnippet>1503</a>    },
 <a href=#1504 id=1504 data-nosnippet>1504</a>}
 <a href=#1505 id=1505 data-nosnippet>1505</a>
-<a href=#1506 id=1506 data-nosnippet>1506</a><span class="doccomment">/// A problem in one tier. The record still holds everything else.
-<a href=#1507 id=1507 data-nosnippet>1507</a></span><span class="attr">#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-<a href=#1508 id=1508 data-nosnippet>1508</a></span><span class="kw">pub struct </span>IdentityError {
-<a href=#1509 id=1509 data-nosnippet>1509</a>    <span class="doccomment">/// The tier.
-<a href=#1510 id=1510 data-nosnippet>1510</a>    </span><span class="kw">pub </span>tier: Tier,
-<a href=#1511 id=1511 data-nosnippet>1511</a>    <span class="doccomment">/// A stable code.
-<a href=#1512 id=1512 data-nosnippet>1512</a>    </span><span class="kw">pub </span>code: <span class="kw-2">&amp;</span><span class="lifetime">'static </span>str,
-<a href=#1513 id=1513 data-nosnippet>1513</a>    <span class="doccomment">/// What went wrong, for reading.
-<a href=#1514 id=1514 data-nosnippet>1514</a>    </span><span class="kw">pub </span>message: String,
-<a href=#1515 id=1515 data-nosnippet>1515</a>}
+<a href=#1506 id=1506 data-nosnippet>1506</a><span class="kw">impl </span>MasqueradeReason {
+<a href=#1507 id=1507 data-nosnippet>1507</a>    <span class="doccomment">/// Stable reason identifier used in the identity record and event summaries.
+<a href=#1508 id=1508 data-nosnippet>1508</a>    </span><span class="attr">#[must_use]
+<a href=#1509 id=1509 data-nosnippet>1509</a>    </span><span class="kw">pub const fn </span>kind(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; <span class="kw-2">&amp;</span><span class="lifetime">'static </span>str {
+<a href=#1510 id=1510 data-nosnippet>1510</a>        <span class="kw">match </span><span class="self">self </span>{
+<a href=#1511 id=1511 data-nosnippet>1511</a>            <span class="self">Self</span>::NameMismatch { .. } =&gt; <span class="string">"name_mismatch"</span>,
+<a href=#1512 id=1512 data-nosnippet>1512</a>            <span class="self">Self</span>::ExtensionMismatch { .. } =&gt; <span class="string">"extension_mismatch"</span>,
+<a href=#1513 id=1513 data-nosnippet>1513</a>            <span class="self">Self</span>::KnownBinaryRelocated { .. } =&gt; <span class="string">"known_binary_relocated"</span>,
+<a href=#1514 id=1514 data-nosnippet>1514</a>            <span class="self">Self</span>::ProtectedNameClaimed { .. } =&gt; <span class="string">"protected_name_claimed"</span>,
+<a href=#1515 id=1515 data-nosnippet>1515</a>            <span class="self">Self</span>::SignerImpersonation { .. } =&gt; <span class="string">"signer_impersonation"</span>,
+<a href=#1516 id=1516 data-nosnippet>1516</a>            <span class="self">Self</span>::BidiControl { .. } =&gt; <span class="string">"bidi_control"</span>,
+<a href=#1517 id=1517 data-nosnippet>1517</a>            <span class="self">Self</span>::Homoglyph { .. } =&gt; <span class="string">"homoglyph"</span>,
+<a href=#1518 id=1518 data-nosnippet>1518</a>            <span class="self">Self</span>::DoubleExtension { .. } =&gt; <span class="string">"double_extension"</span>,
+<a href=#1519 id=1519 data-nosnippet>1519</a>            <span class="self">Self</span>::AlternateDataStream { .. } =&gt; <span class="string">"alternate_data_stream"</span>,
+<a href=#1520 id=1520 data-nosnippet>1520</a>            <span class="self">Self</span>::TrailingDotOrSpace { .. } =&gt; <span class="string">"trailing_dot_or_space"</span>,
+<a href=#1521 id=1521 data-nosnippet>1521</a>        }
+<a href=#1522 id=1522 data-nosnippet>1522</a>    }
+<a href=#1523 id=1523 data-nosnippet>1523</a>}
+<a href=#1524 id=1524 data-nosnippet>1524</a>
+<a href=#1525 id=1525 data-nosnippet>1525</a><span class="doccomment">/// A problem in one tier. The record still holds everything else.
+<a href=#1526 id=1526 data-nosnippet>1526</a></span><span class="attr">#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+<a href=#1527 id=1527 data-nosnippet>1527</a></span><span class="kw">pub struct </span>IdentityError {
+<a href=#1528 id=1528 data-nosnippet>1528</a>    <span class="doccomment">/// The tier.
+<a href=#1529 id=1529 data-nosnippet>1529</a>    </span><span class="kw">pub </span>tier: Tier,
+<a href=#1530 id=1530 data-nosnippet>1530</a>    <span class="doccomment">/// A stable code.
+<a href=#1531 id=1531 data-nosnippet>1531</a>    </span><span class="kw">pub </span>code: <span class="kw-2">&amp;</span><span class="lifetime">'static </span>str,
+<a href=#1532 id=1532 data-nosnippet>1532</a>    <span class="doccomment">/// What went wrong, for reading.
+<a href=#1533 id=1533 data-nosnippet>1533</a>    </span><span class="kw">pub </span>message: String,
+<a href=#1534 id=1534 data-nosnippet>1534</a>}
 </code></pre></div></section></main></body></html>

@@ -36,10 +36,10 @@
             const path_to_root = "../../../../../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../../../../../searchindex-117d8080.js";
+            window.path_to_searchindex_js = "../../../../../searchindex-d4dbb0d5.js";
         </script>
         <!-- Start loading toc.js asap -->
-        <script src="../../../../../toc-36291b1a.js"></script>
+        <script src="../../../../../toc-5120532b.js"></script>
     </head>
     <body>
     <div id="mdbook-help-container">
@@ -194,14 +194,15 @@
 Usage: palisade-server [OPTIONS] &lt;COMMAND&gt;
 
 Commands:
-  serve         Run the server until SIGTERM or Ctrl-C
-  check-config  Validate the configuration, the TLS files and the certificate names, then print the effective configuration (secrets redacted)
-  version       Print the version
-  catalogue     Compile or validate an offline catalogue source with the server's importer
-  migrate       Manage the database schema. Uses the `[database.migration]` login (the schema owner) for `up`, and either login for the others
-  dev-server    Development only: generate a throwaway CA and TLS files in DIR, then serve enrolment (admin listener), check-in and event upload (agent listener) on loopback with an in-memory store. Prints the registration code and the CA pin for the agent, and appends uploaded events to DIR/events.jsonl. Enrolments are ephemeral (#223, #334)
-  dev-unlock    Development only: print a single-use break-glass unlock token (#222) for DEVICE, valid for an hour, signed with the unlock key a `dev-server` wrote to DIR. Its trust set lists that key
-  help          Print this message or the help of the given subcommand(s)
+  serve          Run the server until SIGTERM or Ctrl-C
+  check-config   Validate the configuration, the TLS files and the certificate names, then print the effective configuration (secrets redacted)
+  version        Print the version
+  catalogue      Compile or validate an offline catalogue source with the server's importer
+  inventory-top  Show the most prevalent files in completed inventories using the configured runtime database login
+  migrate        Manage the database schema. Uses the `[database.migration]` login (the schema owner) for `up`, and either login for the others
+  dev-server     Development only: generate a throwaway CA and TLS files in DIR, then serve enrolment (admin listener), check-in and event upload (agent listener) on loopback with an in-memory store. Prints the registration code and the CA pin for the agent, and appends uploaded events to DIR/events.jsonl. Enrolments are ephemeral (#223, #334)
+  dev-unlock     Development only: print a single-use break-glass unlock token (#222) for DEVICE, valid for an hour, signed with the unlock key a `dev-server` wrote to DIR. Its trust set lists that key
+  help           Print this message or the help of the given subcommand(s)
 
 Options:
   -c, --config &lt;PATH&gt;  Path to the TOML configuration file [env: PALISADE_CONFIG=]
@@ -234,6 +235,18 @@ Usage: palisade-server version [OPTIONS]
 Options:
   -c, --config &lt;PATH&gt;  Path to the TOML configuration file [env: PALISADE_CONFIG=]
   -h, --help           Print help
+</code></pre>
+<h2 id="palisade-server-inventory-top"><a class="header" href="#palisade-server-inventory-top"><code>palisade-server inventory-top</code></a></h2>
+<pre><code class="language-text">Show the most prevalent files in completed inventories using the configured runtime database login
+
+Usage: palisade-server inventory-top [OPTIONS] --tenant &lt;TENANT&gt;
+
+Options:
+  -c, --config &lt;PATH&gt;    Path to the TOML configuration file [env: PALISADE_CONFIG=]
+      --tenant &lt;TENANT&gt;  Tenant whose inventory to query
+      --group &lt;GROUP&gt;    Limit results to enrolled devices in this group
+      --limit &lt;LIMIT&gt;    Number of rows, between 1 and 100 [default: 20]
+  -h, --help             Print help
 </code></pre>
 <h2 id="palisade-server-migrate"><a class="header" href="#palisade-server-migrate"><code>palisade-server migrate</code></a></h2>
 <pre><code class="language-text">Manage the database schema. Uses the `[database.migration]` login (the schema owner) for `up`, and either login for the others
@@ -346,6 +359,7 @@ Commands:
   scan     Scan local files or directories and emit a `palisade.offline-scan.v1` offline inventory document for air-gapped discovery (#73)
   explain  Explain the active policy decision for a file and record its redacted trace
   policy   Manage the installed agent's local policy
+  inbox    List, inspect and triage applications on the admin listener
   update   Sign and verify the signed update manifest of a release
   help     Print this message or the help of the given subcommand(s)
 

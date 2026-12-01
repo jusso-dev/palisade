@@ -36,10 +36,10 @@
             const path_to_root = "../../../../../../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../../../../../../searchindex-117d8080.js";
+            window.path_to_searchindex_js = "../../../../../../searchindex-d4dbb0d5.js";
         </script>
         <!-- Start loading toc.js asap -->
-        <script src="../../../../../../toc-36291b1a.js"></script>
+        <script src="../../../../../../toc-5120532b.js"></script>
     </head>
     <body>
     <div id="mdbook-help-container">
@@ -202,6 +202,7 @@
 <tr><td><code>logon_id</code></td><td>integer</td><td>no</td><td></td><td>at least 0; format <code>uint64</code></td><td>1.0.0</td><td>The logon ID (locally unique identifier) of the logon session.</td></tr>
 <tr><td><code>logon_type</code></td><td><a href="types.html#logontype"><code>LogonType</code></a></td><td>no</td><td></td><td></td><td>1.0.0</td><td>How the session logged on.</td></tr>
 <tr><td><code>name</code></td><td>string</td><td>no</td><td></td><td>1 to 256 characters</td><td>1.0.0</td><td>The account name. Dropped or pseudonymised by redaction (#228).</td></tr>
+<tr><td><code>session</code></td><td><a href="terminal-session.html"><code>TerminalSession</code></a></td><td>no</td><td></td><td></td><td>1.7.0</td><td>The terminal session observed for this event.</td></tr>
 <tr><td><code>session_id</code></td><td>integer</td><td>no</td><td></td><td>at least 0; format <code>uint32</code></td><td>1.0.0</td><td>The logon session's terminal-services session ID.</td></tr>
 <tr><td><code>sid</code></td><td><a href="types.html#sid"><code>Sid</code></a></td><td>no</td><td></td><td></td><td>1.0.0</td><td>The security identifier.</td></tr>
 <tr><td><code>upn</code></td><td>string</td><td>no</td><td></td><td>1 to 256 characters</td><td>1.0.0</td><td>The user principal name.</td></tr>

@@ -26,399 +26,418 @@
 <a href=#26 id=26 data-nosnippet>26</a><span class="kw">use </span>std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
 <a href=#27 id=27 data-nosnippet>27</a>
 <a href=#28 id=28 data-nosnippet>28</a><span class="kw">use </span>palisade_proto::events::{
-<a href=#29 id=29 data-nosnippet>29</a>    Event, EventType, Labels, ModeChange, ModeChangeCause, Outcome, PolicyRef, Sid, Text,
-<a href=#30 id=30 data-nosnippet>30</a>    Timestamp, User,
-<a href=#31 id=31 data-nosnippet>31</a>};
-<a href=#32 id=32 data-nosnippet>32</a><span class="kw">use </span>palisade_proto::mapping::Envelope;
-<a href=#33 id=33 data-nosnippet>33</a><span class="kw">use </span>palisade_proto::policy_bundle::select::{Finding, Load};
-<a href=#34 id=34 data-nosnippet>34</a>
-<a href=#35 id=35 data-nosnippet>35</a><span class="kw">use </span><span class="kw">super</span>::aggregate::classify;
-<a href=#36 id=36 data-nosnippet>36</a><span class="kw">use </span><span class="kw">super</span>::core::{Identity, new_event};
-<a href=#37 id=37 data-nosnippet>37</a><span class="kw">use </span><span class="kw">super</span>::segment::Class;
+<a href=#29 id=29 data-nosnippet>29</a>    Event, EventType, Labels, ModeChange, ModeChangeCause, Outcome, PolicyRef, Text, Timestamp,
+<a href=#30 id=30 data-nosnippet>30</a>};
+<a href=#31 id=31 data-nosnippet>31</a><span class="kw">use </span>palisade_proto::mapping::Envelope;
+<a href=#32 id=32 data-nosnippet>32</a><span class="kw">use </span>palisade_proto::policy_bundle::select::{Finding, Load};
+<a href=#33 id=33 data-nosnippet>33</a>
+<a href=#34 id=34 data-nosnippet>34</a><span class="kw">use </span><span class="kw">super</span>::aggregate::classify;
+<a href=#35 id=35 data-nosnippet>35</a><span class="kw">use </span><span class="kw">super</span>::core::{EventOwner, Identity, new_event};
+<a href=#36 id=36 data-nosnippet>36</a><span class="kw">use </span><span class="kw">super</span>::segment::Class;
+<a href=#37 id=37 data-nosnippet>37</a><span class="kw">use </span><span class="kw">super</span>::upload::Uploader;
 <a href=#38 id=38 data-nosnippet>38</a><span class="kw">use </span><span class="kw">crate</span>::eventlog::ingest::{EnvelopeSource, EventSink};
 <a href=#39 id=39 data-nosnippet>39</a><span class="kw">use </span><span class="kw">crate</span>::mode::{ModeCause, ModeEvent, ModeEventSink};
 <a href=#40 id=40 data-nosnippet>40</a><span class="kw">use </span><span class="kw">crate</span>::policy_cache::{Detail, PolicyEvent, PolicyEventSink, Tamper};
-<a href=#41 id=41 data-nosnippet>41</a><span class="kw">use </span><span class="kw">crate</span>::telemetry::output::{TelemetryEvent, TelemetrySink, start_fields};
-<a href=#42 id=42 data-nosnippet>42</a>
-<a href=#43 id=43 data-nosnippet>43</a><span class="doccomment">/// The default size of the priority queue.
-<a href=#44 id=44 data-nosnippet>44</a></span><span class="kw">pub const </span>PRIORITY_CAPACITY: usize = <span class="number">10_000</span>;
-<a href=#45 id=45 data-nosnippet>45</a><span class="doccomment">/// The default size of the bulk queue: #59's identity queue size.
-<a href=#46 id=46 data-nosnippet>46</a></span><span class="kw">pub const </span>BULK_CAPACITY: usize = <span class="number">50_000</span>;
-<a href=#47 id=47 data-nosnippet>47</a>
-<a href=#48 id=48 data-nosnippet>48</a><span class="attr">#[derive(Debug)]
-<a href=#49 id=49 data-nosnippet>49</a></span><span class="kw">struct </span>Shared {
-<a href=#50 id=50 data-nosnippet>50</a>    priority: SyncSender&lt;Event&gt;,
-<a href=#51 id=51 data-nosnippet>51</a>    bulk: SyncSender&lt;Event&gt;,
-<a href=#52 id=52 data-nosnippet>52</a>    refused: [AtomicU64; <span class="number">7</span>],
-<a href=#53 id=53 data-nosnippet>53</a>    unmapped: AtomicU64,
-<a href=#54 id=54 data-nosnippet>54</a>}
-<a href=#55 id=55 data-nosnippet>55</a>
-<a href=#56 id=56 data-nosnippet>56</a><span class="doccomment">/// The producers' handle on the pipeline.
-<a href=#57 id=57 data-nosnippet>57</a></span><span class="attr">#[derive(Clone, Debug)]
-<a href=#58 id=58 data-nosnippet>58</a></span><span class="kw">pub struct </span>Intake(Arc&lt;Shared&gt;);
-<a href=#59 id=59 data-nosnippet>59</a>
-<a href=#60 id=60 data-nosnippet>60</a><span class="doccomment">/// The pipeline's end of the queues.
-<a href=#61 id=61 data-nosnippet>61</a></span><span class="attr">#[derive(Debug)]
-<a href=#62 id=62 data-nosnippet>62</a></span><span class="kw">pub struct </span>Outlet {
-<a href=#63 id=63 data-nosnippet>63</a>    priority: Receiver&lt;Event&gt;,
-<a href=#64 id=64 data-nosnippet>64</a>    bulk: Receiver&lt;Event&gt;,
-<a href=#65 id=65 data-nosnippet>65</a>    shared: Arc&lt;Shared&gt;,
-<a href=#66 id=66 data-nosnippet>66</a>}
-<a href=#67 id=67 data-nosnippet>67</a>
-<a href=#68 id=68 data-nosnippet>68</a><span class="doccomment">/// A pair of queues holding at most `priority` and `bulk` events.
-<a href=#69 id=69 data-nosnippet>69</a></span><span class="attr">#[must_use]
-<a href=#70 id=70 data-nosnippet>70</a></span><span class="kw">pub fn </span>channel(priority: usize, bulk: usize) -&gt; (Intake, Outlet) {
-<a href=#71 id=71 data-nosnippet>71</a>    <span class="kw">let </span>(ptx, prx) = sync_channel(priority);
-<a href=#72 id=72 data-nosnippet>72</a>    <span class="kw">let </span>(btx, brx) = sync_channel(bulk);
-<a href=#73 id=73 data-nosnippet>73</a>    <span class="kw">let </span>shared = Arc::new(Shared {
-<a href=#74 id=74 data-nosnippet>74</a>        priority: ptx,
-<a href=#75 id=75 data-nosnippet>75</a>        bulk: btx,
-<a href=#76 id=76 data-nosnippet>76</a>        refused: Default::default(),
-<a href=#77 id=77 data-nosnippet>77</a>        unmapped: AtomicU64::new(<span class="number">0</span>),
-<a href=#78 id=78 data-nosnippet>78</a>    });
-<a href=#79 id=79 data-nosnippet>79</a>    (
-<a href=#80 id=80 data-nosnippet>80</a>        Intake(Arc::clone(<span class="kw-2">&amp;</span>shared)),
-<a href=#81 id=81 data-nosnippet>81</a>        Outlet {
-<a href=#82 id=82 data-nosnippet>82</a>            priority: prx,
-<a href=#83 id=83 data-nosnippet>83</a>            bulk: brx,
-<a href=#84 id=84 data-nosnippet>84</a>            shared,
-<a href=#85 id=85 data-nosnippet>85</a>        },
-<a href=#86 id=86 data-nosnippet>86</a>    )
-<a href=#87 id=87 data-nosnippet>87</a>}
-<a href=#88 id=88 data-nosnippet>88</a>
-<a href=#89 id=89 data-nosnippet>89</a><span class="kw">impl </span>Intake {
-<a href=#90 id=90 data-nosnippet>90</a>    <span class="doccomment">/// Offers a canonical event. Returns `false`, and counts it, if its
-<a href=#91 id=91 data-nosnippet>91</a>    /// queue is full or the pipeline has stopped.
-<a href=#92 id=92 data-nosnippet>92</a>    </span><span class="kw">pub fn </span>offer(<span class="kw-2">&amp;</span><span class="self">self</span>, event: Event) -&gt; bool {
-<a href=#93 id=93 data-nosnippet>93</a>        <span class="kw">let </span>class = classify(<span class="kw-2">&amp;</span>event);
-<a href=#94 id=94 data-nosnippet>94</a>        <span class="kw">let </span>queue = <span class="kw">if </span>class.is_priority() {
-<a href=#95 id=95 data-nosnippet>95</a>            <span class="kw-2">&amp;</span><span class="self">self</span>.<span class="number">0</span>.priority
-<a href=#96 id=96 data-nosnippet>96</a>        } <span class="kw">else </span>{
-<a href=#97 id=97 data-nosnippet>97</a>            <span class="kw-2">&amp;</span><span class="self">self</span>.<span class="number">0</span>.bulk
-<a href=#98 id=98 data-nosnippet>98</a>        };
-<a href=#99 id=99 data-nosnippet>99</a>        <span class="kw">match </span>queue.try_send(event) {
-<a href=#100 id=100 data-nosnippet>100</a>            <span class="prelude-val">Ok</span>(()) =&gt; <span class="bool-val">true</span>,
-<a href=#101 id=101 data-nosnippet>101</a>            <span class="prelude-val">Err</span>(TrySendError::Full(<span class="kw">_</span>) | TrySendError::Disconnected(<span class="kw">_</span>)) =&gt; {
-<a href=#102 id=102 data-nosnippet>102</a>                <span class="kw">if let </span><span class="prelude-val">Some</span>(c) = <span class="self">self</span>.<span class="number">0</span>.refused.get(usize::from(class.code())) {
-<a href=#103 id=103 data-nosnippet>103</a>                    c.fetch_add(<span class="number">1</span>, Ordering::Relaxed);
-<a href=#104 id=104 data-nosnippet>104</a>                }
-<a href=#105 id=105 data-nosnippet>105</a>                <span class="bool-val">false
-<a href=#106 id=106 data-nosnippet>106</a>            </span>}
-<a href=#107 id=107 data-nosnippet>107</a>        }
-<a href=#108 id=108 data-nosnippet>108</a>    }
-<a href=#109 id=109 data-nosnippet>109</a>
-<a href=#110 id=110 data-nosnippet>110</a>    <span class="doccomment">/// Process-monitor events with no canonical type yet.
-<a href=#111 id=111 data-nosnippet>111</a>    </span><span class="attr">#[must_use]
-<a href=#112 id=112 data-nosnippet>112</a>    </span><span class="kw">pub fn </span>unmapped(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; u64 {
-<a href=#113 id=113 data-nosnippet>113</a>        <span class="self">self</span>.<span class="number">0</span>.unmapped.load(Ordering::Relaxed)
-<a href=#114 id=114 data-nosnippet>114</a>    }
-<a href=#115 id=115 data-nosnippet>115</a>}
-<a href=#116 id=116 data-nosnippet>116</a>
-<a href=#117 id=117 data-nosnippet>117</a><span class="kw">impl </span>Outlet {
-<a href=#118 id=118 data-nosnippet>118</a>    <span class="doccomment">/// The next event, priority first, waiting at most `timeout` when both
-<a href=#119 id=119 data-nosnippet>119</a>    /// queues are empty. `None` on timeout, or when every producer is gone.
-<a href=#120 id=120 data-nosnippet>120</a>    </span><span class="kw">pub fn </span>recv(<span class="kw-2">&amp;</span><span class="self">self</span>, timeout: std::time::Duration) -&gt; <span class="prelude-ty">Option</span>&lt;Event&gt; {
-<a href=#121 id=121 data-nosnippet>121</a>        <span class="kw">if let </span><span class="prelude-val">Ok</span>(e) = <span class="self">self</span>.priority.try_recv() {
-<a href=#122 id=122 data-nosnippet>122</a>            <span class="kw">return </span><span class="prelude-val">Some</span>(e);
-<a href=#123 id=123 data-nosnippet>123</a>        }
-<a href=#124 id=124 data-nosnippet>124</a>        <span class="kw">if let </span><span class="prelude-val">Ok</span>(e) = <span class="self">self</span>.bulk.try_recv() {
-<a href=#125 id=125 data-nosnippet>125</a>            <span class="kw">return </span><span class="prelude-val">Some</span>(e);
-<a href=#126 id=126 data-nosnippet>126</a>        }
-<a href=#127 id=127 data-nosnippet>127</a>        <span class="comment">// Wait on the bulk queue (the busy one), then look at priority
-<a href=#128 id=128 data-nosnippet>128</a>        // again; a priority event waits at most one timeout.
-<a href=#129 id=129 data-nosnippet>129</a>        </span><span class="kw">match </span><span class="self">self</span>.bulk.recv_timeout(timeout) {
-<a href=#130 id=130 data-nosnippet>130</a>            <span class="prelude-val">Ok</span>(e) =&gt; <span class="prelude-val">Some</span>(e),
-<a href=#131 id=131 data-nosnippet>131</a>            <span class="prelude-val">Err</span>(<span class="kw">_</span>) =&gt; <span class="self">self</span>.priority.try_recv().ok(),
+<a href=#41 id=41 data-nosnippet>41</a><span class="kw">use </span><span class="kw">crate</span>::telemetry::output::{TelemetryEvent, TelemetrySink, start_with_ancestry};
+<a href=#42 id=42 data-nosnippet>42</a><span class="kw">use </span><span class="kw">crate</span>::telemetry::tree::ProcInfo;
+<a href=#43 id=43 data-nosnippet>43</a><span class="kw">use </span>palisade_core::platform::ProcessKey;
+<a href=#44 id=44 data-nosnippet>44</a>
+<a href=#45 id=45 data-nosnippet>45</a><span class="doccomment">/// The default size of the priority queue.
+<a href=#46 id=46 data-nosnippet>46</a></span><span class="kw">pub const </span>PRIORITY_CAPACITY: usize = <span class="number">10_000</span>;
+<a href=#47 id=47 data-nosnippet>47</a><span class="doccomment">/// The default size of the bulk queue: #59's identity queue size.
+<a href=#48 id=48 data-nosnippet>48</a></span><span class="kw">pub const </span>BULK_CAPACITY: usize = <span class="number">50_000</span>;
+<a href=#49 id=49 data-nosnippet>49</a>
+<a href=#50 id=50 data-nosnippet>50</a><span class="attr">#[derive(Debug)]
+<a href=#51 id=51 data-nosnippet>51</a></span><span class="kw">struct </span>Shared {
+<a href=#52 id=52 data-nosnippet>52</a>    priority: SyncSender&lt;Event&gt;,
+<a href=#53 id=53 data-nosnippet>53</a>    bulk: SyncSender&lt;Event&gt;,
+<a href=#54 id=54 data-nosnippet>54</a>    refused: [AtomicU64; <span class="number">7</span>],
+<a href=#55 id=55 data-nosnippet>55</a>    unmapped: AtomicU64,
+<a href=#56 id=56 data-nosnippet>56</a>}
+<a href=#57 id=57 data-nosnippet>57</a>
+<a href=#58 id=58 data-nosnippet>58</a><span class="doccomment">/// The producers' handle on the pipeline.
+<a href=#59 id=59 data-nosnippet>59</a></span><span class="attr">#[derive(Clone)]
+<a href=#60 id=60 data-nosnippet>60</a></span><span class="kw">pub struct </span>Intake {
+<a href=#61 id=61 data-nosnippet>61</a>    shared: Arc&lt;Shared&gt;,
+<a href=#62 id=62 data-nosnippet>62</a>    uploader: <span class="prelude-ty">Option</span>&lt;Arc&lt;<span class="kw">dyn </span>Uploader&gt;&gt;,
+<a href=#63 id=63 data-nosnippet>63</a>}
+<a href=#64 id=64 data-nosnippet>64</a>
+<a href=#65 id=65 data-nosnippet>65</a><span class="kw">impl </span>std::fmt::Debug <span class="kw">for </span>Intake {
+<a href=#66 id=66 data-nosnippet>66</a>    <span class="kw">fn </span>fmt(<span class="kw-2">&amp;</span><span class="self">self</span>, f: <span class="kw-2">&amp;mut </span>std::fmt::Formatter&lt;<span class="lifetime">'_</span>&gt;) -&gt; std::fmt::Result {
+<a href=#67 id=67 data-nosnippet>67</a>        f.debug_struct(<span class="string">"Intake"</span>).finish_non_exhaustive()
+<a href=#68 id=68 data-nosnippet>68</a>    }
+<a href=#69 id=69 data-nosnippet>69</a>}
+<a href=#70 id=70 data-nosnippet>70</a>
+<a href=#71 id=71 data-nosnippet>71</a><span class="doccomment">/// The pipeline's end of the queues.
+<a href=#72 id=72 data-nosnippet>72</a></span><span class="attr">#[derive(Debug)]
+<a href=#73 id=73 data-nosnippet>73</a></span><span class="kw">pub struct </span>Outlet {
+<a href=#74 id=74 data-nosnippet>74</a>    priority: Receiver&lt;Event&gt;,
+<a href=#75 id=75 data-nosnippet>75</a>    bulk: Receiver&lt;Event&gt;,
+<a href=#76 id=76 data-nosnippet>76</a>    shared: Arc&lt;Shared&gt;,
+<a href=#77 id=77 data-nosnippet>77</a>}
+<a href=#78 id=78 data-nosnippet>78</a>
+<a href=#79 id=79 data-nosnippet>79</a><span class="doccomment">/// A pair of queues holding at most `priority` and `bulk` events.
+<a href=#80 id=80 data-nosnippet>80</a></span><span class="attr">#[must_use]
+<a href=#81 id=81 data-nosnippet>81</a></span><span class="kw">pub fn </span>channel(priority: usize, bulk: usize) -&gt; (Intake, Outlet) {
+<a href=#82 id=82 data-nosnippet>82</a>    <span class="kw">let </span>(ptx, prx) = sync_channel(priority);
+<a href=#83 id=83 data-nosnippet>83</a>    <span class="kw">let </span>(btx, brx) = sync_channel(bulk);
+<a href=#84 id=84 data-nosnippet>84</a>    <span class="kw">let </span>shared = Arc::new(Shared {
+<a href=#85 id=85 data-nosnippet>85</a>        priority: ptx,
+<a href=#86 id=86 data-nosnippet>86</a>        bulk: btx,
+<a href=#87 id=87 data-nosnippet>87</a>        refused: Default::default(),
+<a href=#88 id=88 data-nosnippet>88</a>        unmapped: AtomicU64::new(<span class="number">0</span>),
+<a href=#89 id=89 data-nosnippet>89</a>    });
+<a href=#90 id=90 data-nosnippet>90</a>    (
+<a href=#91 id=91 data-nosnippet>91</a>        Intake {
+<a href=#92 id=92 data-nosnippet>92</a>            shared: Arc::clone(<span class="kw-2">&amp;</span>shared),
+<a href=#93 id=93 data-nosnippet>93</a>            uploader: <span class="prelude-val">None</span>,
+<a href=#94 id=94 data-nosnippet>94</a>        },
+<a href=#95 id=95 data-nosnippet>95</a>        Outlet {
+<a href=#96 id=96 data-nosnippet>96</a>            priority: prx,
+<a href=#97 id=97 data-nosnippet>97</a>            bulk: brx,
+<a href=#98 id=98 data-nosnippet>98</a>            shared,
+<a href=#99 id=99 data-nosnippet>99</a>        },
+<a href=#100 id=100 data-nosnippet>100</a>    )
+<a href=#101 id=101 data-nosnippet>101</a>}
+<a href=#102 id=102 data-nosnippet>102</a>
+<a href=#103 id=103 data-nosnippet>103</a><span class="kw">impl </span>Intake {
+<a href=#104 id=104 data-nosnippet>104</a>    <span class="kw">pub</span>(<span class="kw">crate</span>) <span class="kw">fn </span>with_uploader(<span class="kw-2">mut </span><span class="self">self</span>, uploader: Arc&lt;<span class="kw">dyn </span>Uploader&gt;) -&gt; <span class="self">Self </span>{
+<a href=#105 id=105 data-nosnippet>105</a>        <span class="self">self</span>.uploader = <span class="prelude-val">Some</span>(uploader);
+<a href=#106 id=106 data-nosnippet>106</a>        <span class="self">self
+<a href=#107 id=107 data-nosnippet>107</a>    </span>}
+<a href=#108 id=108 data-nosnippet>108</a>
+<a href=#109 id=109 data-nosnippet>109</a>    <span class="doccomment">/// Offers a canonical event. Returns `false`, and counts it, if its
+<a href=#110 id=110 data-nosnippet>110</a>    /// queue is full or the pipeline has stopped.
+<a href=#111 id=111 data-nosnippet>111</a>    </span><span class="kw">pub fn </span>offer(<span class="kw-2">&amp;</span><span class="self">self</span>, <span class="kw-2">mut </span>event: Event) -&gt; bool {
+<a href=#112 id=112 data-nosnippet>112</a>        <span class="kw">if </span>EventOwner::of(<span class="kw-2">&amp;</span>event) == EventOwner::UNENROLLED
+<a href=#113 id=113 data-nosnippet>113</a>            &amp;&amp; <span class="kw">let </span><span class="prelude-val">Some</span>(owner) = <span class="self">self</span>.uploader.as_ref().and_then(|u| u.event_owner())
+<a href=#114 id=114 data-nosnippet>114</a>        {
+<a href=#115 id=115 data-nosnippet>115</a>            event.tenant_id = owner.tenant;
+<a href=#116 id=116 data-nosnippet>116</a>            event.host.id = owner.device;
+<a href=#117 id=117 data-nosnippet>117</a>        }
+<a href=#118 id=118 data-nosnippet>118</a>        <span class="kw">let </span>class = classify(<span class="kw-2">&amp;</span>event);
+<a href=#119 id=119 data-nosnippet>119</a>        <span class="kw">let </span>queue = <span class="kw">if </span>class.is_priority() {
+<a href=#120 id=120 data-nosnippet>120</a>            <span class="kw-2">&amp;</span><span class="self">self</span>.shared.priority
+<a href=#121 id=121 data-nosnippet>121</a>        } <span class="kw">else </span>{
+<a href=#122 id=122 data-nosnippet>122</a>            <span class="kw-2">&amp;</span><span class="self">self</span>.shared.bulk
+<a href=#123 id=123 data-nosnippet>123</a>        };
+<a href=#124 id=124 data-nosnippet>124</a>        <span class="kw">match </span>queue.try_send(event) {
+<a href=#125 id=125 data-nosnippet>125</a>            <span class="prelude-val">Ok</span>(()) =&gt; <span class="bool-val">true</span>,
+<a href=#126 id=126 data-nosnippet>126</a>            <span class="prelude-val">Err</span>(TrySendError::Full(<span class="kw">_</span>) | TrySendError::Disconnected(<span class="kw">_</span>)) =&gt; {
+<a href=#127 id=127 data-nosnippet>127</a>                <span class="kw">if let </span><span class="prelude-val">Some</span>(c) = <span class="self">self</span>.shared.refused.get(usize::from(class.code())) {
+<a href=#128 id=128 data-nosnippet>128</a>                    c.fetch_add(<span class="number">1</span>, Ordering::Relaxed);
+<a href=#129 id=129 data-nosnippet>129</a>                }
+<a href=#130 id=130 data-nosnippet>130</a>                <span class="bool-val">false
+<a href=#131 id=131 data-nosnippet>131</a>            </span>}
 <a href=#132 id=132 data-nosnippet>132</a>        }
 <a href=#133 id=133 data-nosnippet>133</a>    }
 <a href=#134 id=134 data-nosnippet>134</a>
-<a href=#135 id=135 data-nosnippet>135</a>    <span class="doccomment">/// Events refused since the last call, per class.
-<a href=#136 id=136 data-nosnippet>136</a>    </span><span class="kw">pub fn </span>take_refused(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; Vec&lt;(Class, u64)&gt; {
-<a href=#137 id=137 data-nosnippet>137</a>        Class::ALL
-<a href=#138 id=138 data-nosnippet>138</a>            .into_iter()
-<a href=#139 id=139 data-nosnippet>139</a>            .filter_map(|c| {
-<a href=#140 id=140 data-nosnippet>140</a>                <span class="kw">let </span>n = <span class="self">self
-<a href=#141 id=141 data-nosnippet>141</a>                    </span>.shared
-<a href=#142 id=142 data-nosnippet>142</a>                    .refused
-<a href=#143 id=143 data-nosnippet>143</a>                    .get(usize::from(c.code()))<span class="question-mark">?
-<a href=#144 id=144 data-nosnippet>144</a>                    </span>.swap(<span class="number">0</span>, Ordering::Relaxed);
-<a href=#145 id=145 data-nosnippet>145</a>                (n &gt; <span class="number">0</span>).then_some((c, n))
-<a href=#146 id=146 data-nosnippet>146</a>            })
-<a href=#147 id=147 data-nosnippet>147</a>            .collect()
-<a href=#148 id=148 data-nosnippet>148</a>    }
-<a href=#149 id=149 data-nosnippet>149</a>}
-<a href=#150 id=150 data-nosnippet>150</a>
-<a href=#151 id=151 data-nosnippet>151</a><span class="kw">fn </span>timestamp(micros: i64) -&gt; Timestamp {
-<a href=#152 id=152 data-nosnippet>152</a>    Timestamp::from_unix_micros(micros).unwrap_or(Timestamp::MIN)
-<a href=#153 id=153 data-nosnippet>153</a>}
-<a href=#154 id=154 data-nosnippet>154</a>
-<a href=#155 id=155 data-nosnippet>155</a><span class="kw">impl </span>TelemetrySink <span class="kw">for </span>Intake {
-<a href=#156 id=156 data-nosnippet>156</a>    <span class="kw">fn </span>offer(<span class="kw-2">&amp;</span><span class="self">self</span>, event: TelemetryEvent) -&gt; bool {
-<a href=#157 id=157 data-nosnippet>157</a>        <span class="kw">match </span>event {
-<a href=#158 id=158 data-nosnippet>158</a>            TelemetryEvent::ProcessStart { process, ancestry } =&gt; {
-<a href=#159 id=159 data-nosnippet>159</a>                <span class="kw">let </span><span class="prelude-val">Some</span>(<span class="kw-2">mut </span>e) = new_event(
-<a href=#160 id=160 data-nosnippet>160</a>                    EventType::ProcessCreated,
-<a href=#161 id=161 data-nosnippet>161</a>                    Outcome::Info,
-<a href=#162 id=162 data-nosnippet>162</a>                    <span class="string">"create"</span>,
-<a href=#163 id=163 data-nosnippet>163</a>                    <span class="string">"A process was created."</span>,
-<a href=#164 id=164 data-nosnippet>164</a>                    timestamp(process.key.created.<span class="number">0</span>),
-<a href=#165 id=165 data-nosnippet>165</a>                ) <span class="kw">else </span>{
-<a href=#166 id=166 data-nosnippet>166</a>                    <span class="kw">return </span><span class="bool-val">false</span>;
-<a href=#167 id=167 data-nosnippet>167</a>                };
-<a href=#168 id=168 data-nosnippet>168</a>                e.process = <span class="prelude-val">Some</span>(start_fields(<span class="kw-2">&amp;</span>process, ancestry.first().copied()));
-<a href=#169 id=169 data-nosnippet>169</a>                e.user = process
-<a href=#170 id=170 data-nosnippet>170</a>                    .token
-<a href=#171 id=171 data-nosnippet>171</a>                    .user_sid
-<a href=#172 id=172 data-nosnippet>172</a>                    .as_deref()
-<a href=#173 id=173 data-nosnippet>173</a>                    .and_then(|s| s.parse::&lt;Sid&gt;().ok())
-<a href=#174 id=174 data-nosnippet>174</a>                    .map(|sid| User {
-<a href=#175 id=175 data-nosnippet>175</a>                        sid: <span class="prelude-val">Some</span>(sid),
-<a href=#176 id=176 data-nosnippet>176</a>                        session_id: process.session_id,
-<a href=#177 id=177 data-nosnippet>177</a>                        elevated: process.token.elevated,
-<a href=#178 id=178 data-nosnippet>178</a>                        ..User::default()
-<a href=#179 id=179 data-nosnippet>179</a>                    });
-<a href=#180 id=180 data-nosnippet>180</a>                <span class="self">Self</span>::offer(<span class="self">self</span>, e)
-<a href=#181 id=181 data-nosnippet>181</a>            }
-<a href=#182 id=182 data-nosnippet>182</a>            TelemetryEvent::ProcessStop { .. }
-<a href=#183 id=183 data-nosnippet>183</a>            | TelemetryEvent::ImageLoad(<span class="kw">_</span>)
-<a href=#184 id=184 data-nosnippet>184</a>            | TelemetryEvent::ParentSpoof { .. } =&gt; {
-<a href=#185 id=185 data-nosnippet>185</a>                <span class="self">self</span>.<span class="number">0</span>.unmapped.fetch_add(<span class="number">1</span>, Ordering::Relaxed);
-<a href=#186 id=186 data-nosnippet>186</a>                <span class="bool-val">true
-<a href=#187 id=187 data-nosnippet>187</a>            </span>}
-<a href=#188 id=188 data-nosnippet>188</a>        }
-<a href=#189 id=189 data-nosnippet>189</a>    }
-<a href=#190 id=190 data-nosnippet>190</a>}
-<a href=#191 id=191 data-nosnippet>191</a>
-<a href=#192 id=192 data-nosnippet>192</a><span class="kw">impl </span>EventSink <span class="kw">for </span>Intake {
-<a href=#193 id=193 data-nosnippet>193</a>    <span class="kw">fn </span>offer(<span class="kw-2">&amp;mut </span><span class="self">self</span>, event: Event) -&gt; bool {
-<a href=#194 id=194 data-nosnippet>194</a>        <span class="self">Self</span>::offer(<span class="self">self</span>, event)
-<a href=#195 id=195 data-nosnippet>195</a>    }
-<a href=#196 id=196 data-nosnippet>196</a>}
-<a href=#197 id=197 data-nosnippet>197</a>
-<a href=#198 id=198 data-nosnippet>198</a><span class="doccomment">/// Envelopes for event-log ingest: placeholders the pipeline replaces.
-<a href=#199 id=199 data-nosnippet>199</a>/// Mapping needs an envelope to build a valid event; the pipeline owns the
-<a href=#200 id=200 data-nosnippet>200</a>/// real one (ID, sequence number, chain, tenant and host).
-<a href=#201 id=201 data-nosnippet>201</a></span><span class="kw">impl </span>EnvelopeSource <span class="kw">for </span>Intake {
-<a href=#202 id=202 data-nosnippet>202</a>    <span class="kw">fn </span>next(<span class="kw-2">&amp;mut </span><span class="self">self</span>) -&gt; Envelope {
-<a href=#203 id=203 data-nosnippet>203</a>        <span class="kw">let </span>identity = Identity::unenrolled();
-<a href=#204 id=204 data-nosnippet>204</a>        Envelope {
-<a href=#205 id=205 data-nosnippet>205</a>            event_id: <span class="kw">super</span>::fixed_uuid(<span class="number">0</span>),
-<a href=#206 id=206 data-nosnippet>206</a>            tenant_id: identity.tenant,
-<a href=#207 id=207 data-nosnippet>207</a>            host: identity.host,
-<a href=#208 id=208 data-nosnippet>208</a>            seq: <span class="number">0</span>,
-<a href=#209 id=209 data-nosnippet>209</a>            prev_hash: <span class="prelude-val">None</span>,
-<a href=#210 id=210 data-nosnippet>210</a>            clock_synced: <span class="bool-val">true</span>,
-<a href=#211 id=211 data-nosnippet>211</a>            ts_agent_monotonic: <span class="prelude-val">None</span>,
-<a href=#212 id=212 data-nosnippet>212</a>            clock_skew_ms: <span class="prelude-val">None</span>,
-<a href=#213 id=213 data-nosnippet>213</a>            labels: Labels::default(),
-<a href=#214 id=214 data-nosnippet>214</a>        }
-<a href=#215 id=215 data-nosnippet>215</a>    }
-<a href=#216 id=216 data-nosnippet>216</a>}
-<a href=#217 id=217 data-nosnippet>217</a>
-<a href=#218 id=218 data-nosnippet>218</a><span class="doccomment">/// A clock for policy events: they carry no time of their own.
-<a href=#219 id=219 data-nosnippet>219</a></span><span class="kw">pub trait </span>WallClock: Send + Sync + std::fmt::Debug {
-<a href=#220 id=220 data-nosnippet>220</a>    <span class="doccomment">/// Now, in microseconds since the epoch.
-<a href=#221 id=221 data-nosnippet>221</a>    </span><span class="kw">fn </span>now_micros(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; i64;
-<a href=#222 id=222 data-nosnippet>222</a>}
-<a href=#223 id=223 data-nosnippet>223</a>
-<a href=#224 id=224 data-nosnippet>224</a><span class="doccomment">/// The policy cache's sink: converts each [`PolicyEvent`] to a canonical
-<a href=#225 id=225 data-nosnippet>225</a>/// event and offers it.
-<a href=#226 id=226 data-nosnippet>226</a></span><span class="attr">#[derive(Debug)]
-<a href=#227 id=227 data-nosnippet>227</a></span><span class="kw">pub struct </span>PolicySink {
-<a href=#228 id=228 data-nosnippet>228</a>    intake: Intake,
-<a href=#229 id=229 data-nosnippet>229</a>    clock: Box&lt;<span class="kw">dyn </span>WallClock&gt;,
-<a href=#230 id=230 data-nosnippet>230</a>}
-<a href=#231 id=231 data-nosnippet>231</a>
-<a href=#232 id=232 data-nosnippet>232</a><span class="kw">impl </span>PolicySink {
-<a href=#233 id=233 data-nosnippet>233</a>    <span class="doccomment">/// A sink offering to `intake`, timed by `clock`.
-<a href=#234 id=234 data-nosnippet>234</a>    </span><span class="attr">#[must_use]
-<a href=#235 id=235 data-nosnippet>235</a>    </span><span class="kw">pub fn </span>new(intake: Intake, clock: Box&lt;<span class="kw">dyn </span>WallClock&gt;) -&gt; <span class="self">Self </span>{
-<a href=#236 id=236 data-nosnippet>236</a>        <span class="self">Self </span>{ intake, clock }
-<a href=#237 id=237 data-nosnippet>237</a>    }
-<a href=#238 id=238 data-nosnippet>238</a>}
-<a href=#239 id=239 data-nosnippet>239</a>
-<a href=#240 id=240 data-nosnippet>240</a><span class="kw">fn </span>policy_ref(load: <span class="kw-2">&amp;</span>Load) -&gt; PolicyRef {
-<a href=#241 id=241 data-nosnippet>241</a>    <span class="kw">match </span>load {
-<a href=#242 id=242 data-nosnippet>242</a>        Load::Active { bundle, .. } | Load::Previous(bundle) =&gt; PolicyRef {
-<a href=#243 id=243 data-nosnippet>243</a>            version: <span class="prelude-val">Some</span>(bundle.version),
-<a href=#244 id=244 data-nosnippet>244</a>            hash: <span class="prelude-val">Some</span>(bundle.sha256),
-<a href=#245 id=245 data-nosnippet>245</a>            ..PolicyRef::default()
-<a href=#246 id=246 data-nosnippet>246</a>        },
-<a href=#247 id=247 data-nosnippet>247</a>        Load::Emergency | Load::FirstInstall =&gt; PolicyRef::default(),
-<a href=#248 id=248 data-nosnippet>248</a>    }
+<a href=#135 id=135 data-nosnippet>135</a>    <span class="doccomment">/// Process-monitor events with no canonical type yet.
+<a href=#136 id=136 data-nosnippet>136</a>    </span><span class="attr">#[must_use]
+<a href=#137 id=137 data-nosnippet>137</a>    </span><span class="kw">pub fn </span>unmapped(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; u64 {
+<a href=#138 id=138 data-nosnippet>138</a>        <span class="self">self</span>.shared.unmapped.load(Ordering::Relaxed)
+<a href=#139 id=139 data-nosnippet>139</a>    }
+<a href=#140 id=140 data-nosnippet>140</a>}
+<a href=#141 id=141 data-nosnippet>141</a>
+<a href=#142 id=142 data-nosnippet>142</a><span class="kw">impl </span>Outlet {
+<a href=#143 id=143 data-nosnippet>143</a>    <span class="doccomment">/// The next event, priority first, waiting at most `timeout` when both
+<a href=#144 id=144 data-nosnippet>144</a>    /// queues are empty. `None` on timeout, or when every producer is gone.
+<a href=#145 id=145 data-nosnippet>145</a>    </span><span class="kw">pub fn </span>recv(<span class="kw-2">&amp;</span><span class="self">self</span>, timeout: std::time::Duration) -&gt; <span class="prelude-ty">Option</span>&lt;Event&gt; {
+<a href=#146 id=146 data-nosnippet>146</a>        <span class="kw">if let </span><span class="prelude-val">Ok</span>(e) = <span class="self">self</span>.priority.try_recv() {
+<a href=#147 id=147 data-nosnippet>147</a>            <span class="kw">return </span><span class="prelude-val">Some</span>(e);
+<a href=#148 id=148 data-nosnippet>148</a>        }
+<a href=#149 id=149 data-nosnippet>149</a>        <span class="kw">if let </span><span class="prelude-val">Ok</span>(e) = <span class="self">self</span>.bulk.try_recv() {
+<a href=#150 id=150 data-nosnippet>150</a>            <span class="kw">return </span><span class="prelude-val">Some</span>(e);
+<a href=#151 id=151 data-nosnippet>151</a>        }
+<a href=#152 id=152 data-nosnippet>152</a>        <span class="comment">// Wait on the bulk queue (the busy one), then look at priority
+<a href=#153 id=153 data-nosnippet>153</a>        // again; a priority event waits at most one timeout.
+<a href=#154 id=154 data-nosnippet>154</a>        </span><span class="kw">match </span><span class="self">self</span>.bulk.recv_timeout(timeout) {
+<a href=#155 id=155 data-nosnippet>155</a>            <span class="prelude-val">Ok</span>(e) =&gt; <span class="prelude-val">Some</span>(e),
+<a href=#156 id=156 data-nosnippet>156</a>            <span class="prelude-val">Err</span>(<span class="kw">_</span>) =&gt; <span class="self">self</span>.priority.try_recv().ok(),
+<a href=#157 id=157 data-nosnippet>157</a>        }
+<a href=#158 id=158 data-nosnippet>158</a>    }
+<a href=#159 id=159 data-nosnippet>159</a>
+<a href=#160 id=160 data-nosnippet>160</a>    <span class="doccomment">/// Events refused since the last call, per class.
+<a href=#161 id=161 data-nosnippet>161</a>    </span><span class="kw">pub fn </span>take_refused(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; Vec&lt;(Class, u64)&gt; {
+<a href=#162 id=162 data-nosnippet>162</a>        Class::ALL
+<a href=#163 id=163 data-nosnippet>163</a>            .into_iter()
+<a href=#164 id=164 data-nosnippet>164</a>            .filter_map(|c| {
+<a href=#165 id=165 data-nosnippet>165</a>                <span class="kw">let </span>n = <span class="self">self
+<a href=#166 id=166 data-nosnippet>166</a>                    </span>.shared
+<a href=#167 id=167 data-nosnippet>167</a>                    .refused
+<a href=#168 id=168 data-nosnippet>168</a>                    .get(usize::from(c.code()))<span class="question-mark">?
+<a href=#169 id=169 data-nosnippet>169</a>                    </span>.swap(<span class="number">0</span>, Ordering::Relaxed);
+<a href=#170 id=170 data-nosnippet>170</a>                (n &gt; <span class="number">0</span>).then_some((c, n))
+<a href=#171 id=171 data-nosnippet>171</a>            })
+<a href=#172 id=172 data-nosnippet>172</a>            .collect()
+<a href=#173 id=173 data-nosnippet>173</a>    }
+<a href=#174 id=174 data-nosnippet>174</a>}
+<a href=#175 id=175 data-nosnippet>175</a>
+<a href=#176 id=176 data-nosnippet>176</a><span class="kw">fn </span>timestamp(micros: i64) -&gt; Timestamp {
+<a href=#177 id=177 data-nosnippet>177</a>    Timestamp::from_unix_micros(micros).unwrap_or(Timestamp::MIN)
+<a href=#178 id=178 data-nosnippet>178</a>}
+<a href=#179 id=179 data-nosnippet>179</a>
+<a href=#180 id=180 data-nosnippet>180</a><span class="kw">impl </span>Intake {
+<a href=#181 id=181 data-nosnippet>181</a>    <span class="kw">pub</span>(<span class="kw">crate</span>) <span class="kw">fn </span>process_created(process: <span class="kw-2">&amp;</span>ProcInfo, ancestry: <span class="kw-2">&amp;</span>[ProcessKey]) -&gt; <span class="prelude-ty">Option</span>&lt;Event&gt; {
+<a href=#182 id=182 data-nosnippet>182</a>        <span class="kw">let </span><span class="kw-2">mut </span>e = new_event(
+<a href=#183 id=183 data-nosnippet>183</a>            EventType::ProcessCreated,
+<a href=#184 id=184 data-nosnippet>184</a>            Outcome::Info,
+<a href=#185 id=185 data-nosnippet>185</a>            <span class="string">"create"</span>,
+<a href=#186 id=186 data-nosnippet>186</a>            <span class="string">"A process was created."</span>,
+<a href=#187 id=187 data-nosnippet>187</a>            timestamp(process.key.created.<span class="number">0</span>),
+<a href=#188 id=188 data-nosnippet>188</a>        )<span class="question-mark">?</span>;
+<a href=#189 id=189 data-nosnippet>189</a>        e.process = <span class="prelude-val">Some</span>(start_with_ancestry(process, ancestry));
+<a href=#190 id=190 data-nosnippet>190</a>        e.user = <span class="kw">crate</span>::telemetry::output::process_user(process, process.session.clone());
+<a href=#191 id=191 data-nosnippet>191</a>        <span class="prelude-val">Some</span>(e)
+<a href=#192 id=192 data-nosnippet>192</a>    }
+<a href=#193 id=193 data-nosnippet>193</a>}
+<a href=#194 id=194 data-nosnippet>194</a>
+<a href=#195 id=195 data-nosnippet>195</a><span class="kw">impl </span>TelemetrySink <span class="kw">for </span>Intake {
+<a href=#196 id=196 data-nosnippet>196</a>    <span class="kw">fn </span>offer(<span class="kw-2">&amp;</span><span class="self">self</span>, event: TelemetryEvent) -&gt; bool {
+<a href=#197 id=197 data-nosnippet>197</a>        <span class="kw">match </span>event {
+<a href=#198 id=198 data-nosnippet>198</a>            TelemetryEvent::ProcessStart { process, ancestry } =&gt; {
+<a href=#199 id=199 data-nosnippet>199</a>                <span class="self">Self</span>::process_created(<span class="kw-2">&amp;</span>process, <span class="kw-2">&amp;</span>ancestry).is_some_and(|e| <span class="self">Self</span>::offer(<span class="self">self</span>, e))
+<a href=#200 id=200 data-nosnippet>200</a>            }
+<a href=#201 id=201 data-nosnippet>201</a>            TelemetryEvent::ProcessStop { .. }
+<a href=#202 id=202 data-nosnippet>202</a>            | TelemetryEvent::ImageLoad(<span class="kw">_</span>)
+<a href=#203 id=203 data-nosnippet>203</a>            | TelemetryEvent::ParentSpoof { .. } =&gt; {
+<a href=#204 id=204 data-nosnippet>204</a>                <span class="self">self</span>.shared.unmapped.fetch_add(<span class="number">1</span>, Ordering::Relaxed);
+<a href=#205 id=205 data-nosnippet>205</a>                <span class="bool-val">true
+<a href=#206 id=206 data-nosnippet>206</a>            </span>}
+<a href=#207 id=207 data-nosnippet>207</a>        }
+<a href=#208 id=208 data-nosnippet>208</a>    }
+<a href=#209 id=209 data-nosnippet>209</a>}
+<a href=#210 id=210 data-nosnippet>210</a>
+<a href=#211 id=211 data-nosnippet>211</a><span class="kw">impl </span>EventSink <span class="kw">for </span>Intake {
+<a href=#212 id=212 data-nosnippet>212</a>    <span class="kw">fn </span>offer(<span class="kw-2">&amp;mut </span><span class="self">self</span>, event: Event) -&gt; bool {
+<a href=#213 id=213 data-nosnippet>213</a>        <span class="self">Self</span>::offer(<span class="self">self</span>, event)
+<a href=#214 id=214 data-nosnippet>214</a>    }
+<a href=#215 id=215 data-nosnippet>215</a>}
+<a href=#216 id=216 data-nosnippet>216</a>
+<a href=#217 id=217 data-nosnippet>217</a><span class="doccomment">/// Envelopes for event-log ingest: placeholders the pipeline replaces.
+<a href=#218 id=218 data-nosnippet>218</a>/// Mapping needs an envelope to build a valid event; the pipeline owns the
+<a href=#219 id=219 data-nosnippet>219</a>/// real one (ID, sequence number, chain, tenant and host).
+<a href=#220 id=220 data-nosnippet>220</a></span><span class="kw">impl </span>EnvelopeSource <span class="kw">for </span>Intake {
+<a href=#221 id=221 data-nosnippet>221</a>    <span class="kw">fn </span>next(<span class="kw-2">&amp;mut </span><span class="self">self</span>) -&gt; Envelope {
+<a href=#222 id=222 data-nosnippet>222</a>        <span class="kw">let </span>identity = Identity::unenrolled();
+<a href=#223 id=223 data-nosnippet>223</a>        Envelope {
+<a href=#224 id=224 data-nosnippet>224</a>            event_id: <span class="kw">super</span>::fixed_uuid(<span class="number">0</span>),
+<a href=#225 id=225 data-nosnippet>225</a>            tenant_id: identity.tenant,
+<a href=#226 id=226 data-nosnippet>226</a>            host: identity.host,
+<a href=#227 id=227 data-nosnippet>227</a>            seq: <span class="number">0</span>,
+<a href=#228 id=228 data-nosnippet>228</a>            prev_hash: <span class="prelude-val">None</span>,
+<a href=#229 id=229 data-nosnippet>229</a>            clock_synced: <span class="bool-val">true</span>,
+<a href=#230 id=230 data-nosnippet>230</a>            ts_agent_monotonic: <span class="prelude-val">None</span>,
+<a href=#231 id=231 data-nosnippet>231</a>            clock_skew_ms: <span class="prelude-val">None</span>,
+<a href=#232 id=232 data-nosnippet>232</a>            labels: Labels::default(),
+<a href=#233 id=233 data-nosnippet>233</a>        }
+<a href=#234 id=234 data-nosnippet>234</a>    }
+<a href=#235 id=235 data-nosnippet>235</a>}
+<a href=#236 id=236 data-nosnippet>236</a>
+<a href=#237 id=237 data-nosnippet>237</a><span class="doccomment">/// A clock for policy events: they carry no time of their own.
+<a href=#238 id=238 data-nosnippet>238</a></span><span class="kw">pub trait </span>WallClock: Send + Sync + std::fmt::Debug {
+<a href=#239 id=239 data-nosnippet>239</a>    <span class="doccomment">/// Now, in microseconds since the epoch.
+<a href=#240 id=240 data-nosnippet>240</a>    </span><span class="kw">fn </span>now_micros(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; i64;
+<a href=#241 id=241 data-nosnippet>241</a>}
+<a href=#242 id=242 data-nosnippet>242</a>
+<a href=#243 id=243 data-nosnippet>243</a><span class="doccomment">/// The policy cache's sink: converts each [`PolicyEvent`] to a canonical
+<a href=#244 id=244 data-nosnippet>244</a>/// event and offers it.
+<a href=#245 id=245 data-nosnippet>245</a></span><span class="attr">#[derive(Debug)]
+<a href=#246 id=246 data-nosnippet>246</a></span><span class="kw">pub struct </span>PolicySink {
+<a href=#247 id=247 data-nosnippet>247</a>    intake: Intake,
+<a href=#248 id=248 data-nosnippet>248</a>    clock: Box&lt;<span class="kw">dyn </span>WallClock&gt;,
 <a href=#249 id=249 data-nosnippet>249</a>}
 <a href=#250 id=250 data-nosnippet>250</a>
-<a href=#251 id=251 data-nosnippet>251</a><span class="doccomment">/// The canonical form of a policy event.
-<a href=#252 id=252 data-nosnippet>252</a></span><span class="attr">#[must_use]
-<a href=#253 id=253 data-nosnippet>253</a></span><span class="kw">pub fn </span>policy_event(event: <span class="kw-2">&amp;</span>PolicyEvent, ts: Timestamp) -&gt; <span class="prelude-ty">Option</span>&lt;Event&gt; {
-<a href=#254 id=254 data-nosnippet>254</a>    <span class="kw">let </span>ty = event.event_type();
-<a href=#255 id=255 data-nosnippet>255</a>    <span class="kw">let </span>description = <span class="kw">match </span><span class="kw-2">&amp;</span>event.detail {
-<a href=#256 id=256 data-nosnippet>256</a>        Detail::Finding(Finding::Rejected { .. }) =&gt; <span class="string">"A cached policy bundle was not loaded."</span>,
-<a href=#257 id=257 data-nosnippet>257</a>        Detail::Finding(Finding::LoadedUnsigned) =&gt; {
-<a href=#258 id=258 data-nosnippet>258</a>            <span class="string">"A policy bundle with an invalid signature was loaded, as the signature mode allows."
-<a href=#259 id=259 data-nosnippet>259</a>        </span>}
-<a href=#260 id=260 data-nosnippet>260</a>        Detail::Finding(Finding::LkgLoaded) =&gt; {
-<a href=#261 id=261 data-nosnippet>261</a>            <span class="string">"The last known good policy was loaded because the current one failed."
-<a href=#262 id=262 data-nosnippet>262</a>        </span>}
-<a href=#263 id=263 data-nosnippet>263</a>        Detail::Finding(Finding::EmergencyLoaded) | Detail::Emergency { enforced: <span class="bool-val">true </span>} =&gt; {
-<a href=#264 id=264 data-nosnippet>264</a>            <span class="string">"The built-in emergency policy was loaded and is enforced."
-<a href=#265 id=265 data-nosnippet>265</a>        </span>}
-<a href=#266 id=266 data-nosnippet>266</a>        Detail::Emergency { enforced: <span class="bool-val">false </span>} =&gt; {
-<a href=#267 id=267 data-nosnippet>267</a>            <span class="string">"The built-in emergency policy was loaded but is not enforced (native only)."
-<a href=#268 id=268 data-nosnippet>268</a>        </span>}
-<a href=#269 id=269 data-nosnippet>269</a>        Detail::Finding(Finding::RollbackSuspected(<span class="kw">_</span>)) =&gt; {
-<a href=#270 id=270 data-nosnippet>270</a>            <span class="string">"The policy anti-rollback record is missing, damaged or inconsistent."
-<a href=#271 id=271 data-nosnippet>271</a>        </span>}
-<a href=#272 id=272 data-nosnippet>272</a>        Detail::Applied(<span class="kw">_</span>) =&gt; <span class="string">"A policy bundle was applied."</span>,
-<a href=#273 id=273 data-nosnippet>273</a>        Detail::Rejected(<span class="kw">_</span>) =&gt; <span class="string">"A downloaded policy bundle was refused."</span>,
-<a href=#274 id=274 data-nosnippet>274</a>        Detail::Stale(<span class="kw">_</span>) =&gt; <span class="string">"The running policy is stale; it is still enforced."</span>,
-<a href=#275 id=275 data-nosnippet>275</a>        Detail::Tamper(Tamper::Memory) =&gt; {
-<a href=#276 id=276 data-nosnippet>276</a>            <span class="string">"The policy in memory changed or no longer verifies; it was reloaded."
-<a href=#277 id=277 data-nosnippet>277</a>        </span>}
-<a href=#278 id=278 data-nosnippet>278</a>        Detail::Tamper(Tamper::File(<span class="kw">_</span>)) =&gt; {
-<a href=#279 id=279 data-nosnippet>279</a>            <span class="string">"A policy cache file changed or went missing; it was rewritten."
-<a href=#280 id=280 data-nosnippet>280</a>        </span>}
-<a href=#281 id=281 data-nosnippet>281</a>    };
-<a href=#282 id=282 data-nosnippet>282</a>    <span class="kw">let </span>action = <span class="kw">match </span><span class="kw-2">&amp;</span>event.detail {
-<a href=#283 id=283 data-nosnippet>283</a>        Detail::Applied(<span class="kw">_</span>) =&gt; <span class="string">"apply"</span>,
-<a href=#284 id=284 data-nosnippet>284</a>        Detail::Rejected(<span class="kw">_</span>) | Detail::Finding(Finding::Rejected { .. }) =&gt; <span class="string">"reject"</span>,
-<a href=#285 id=285 data-nosnippet>285</a>        Detail::Tamper(<span class="kw">_</span>) =&gt; <span class="string">"verify"</span>,
-<a href=#286 id=286 data-nosnippet>286</a>        <span class="kw">_ </span>=&gt; <span class="string">"load"</span>,
-<a href=#287 id=287 data-nosnippet>287</a>    };
-<a href=#288 id=288 data-nosnippet>288</a>    <span class="kw">let </span><span class="kw-2">mut </span>e = new_event(ty, Outcome::Info, action, description, ts)<span class="question-mark">?</span>;
-<a href=#289 id=289 data-nosnippet>289</a>    <span class="kw">let </span><span class="kw-2">mut </span>policy = policy_ref(<span class="kw-2">&amp;</span>event.load);
-<a href=#290 id=290 data-nosnippet>290</a>    <span class="kw">if let </span>Detail::Applied(meta) = <span class="kw-2">&amp;</span>event.detail {
-<a href=#291 id=291 data-nosnippet>291</a>        policy.version = <span class="prelude-val">Some</span>(meta.version);
-<a href=#292 id=292 data-nosnippet>292</a>        policy.hash = <span class="prelude-val">Some</span>(meta.sha256);
-<a href=#293 id=293 data-nosnippet>293</a>    }
-<a href=#294 id=294 data-nosnippet>294</a>    e.policy = <span class="prelude-val">Some</span>(policy);
-<a href=#295 id=295 data-nosnippet>295</a>    <span class="kw">if </span>e.event_type
-<a href=#296 id=296 data-nosnippet>296</a>        .required()
-<a href=#297 id=297 data-nosnippet>297</a>        .contains(<span class="kw-2">&amp;</span>palisade_proto::events::FieldSet::Agent)
-<a href=#298 id=298 data-nosnippet>298</a>    {
-<a href=#299 id=299 data-nosnippet>299</a>        e.agent = <span class="prelude-val">Some</span>(Default::default());
-<a href=#300 id=300 data-nosnippet>300</a>    }
-<a href=#301 id=301 data-nosnippet>301</a>    <span class="prelude-val">Some</span>(e)
-<a href=#302 id=302 data-nosnippet>302</a>}
-<a href=#303 id=303 data-nosnippet>303</a>
-<a href=#304 id=304 data-nosnippet>304</a><span class="kw">impl </span>PolicyEventSink <span class="kw">for </span>PolicySink {
-<a href=#305 id=305 data-nosnippet>305</a>    <span class="kw">fn </span>emit(<span class="kw-2">&amp;</span><span class="self">self</span>, event: PolicyEvent) -&gt; bool {
-<a href=#306 id=306 data-nosnippet>306</a>        <span class="macro">tracing::warn!</span>(
-<a href=#307 id=307 data-nosnippet>307</a>            event = event.event_type().as_str(),
-<a href=#308 id=308 data-nosnippet>308</a>            critical = event.critical(),
-<a href=#309 id=309 data-nosnippet>309</a>            detail = <span class="question-mark">?</span>event.detail,
-<a href=#310 id=310 data-nosnippet>310</a>            <span class="string">"policy event"
-<a href=#311 id=311 data-nosnippet>311</a>        </span>);
-<a href=#312 id=312 data-nosnippet>312</a>        <span class="kw">let </span><span class="prelude-val">Some</span>(e) = policy_event(<span class="kw-2">&amp;</span>event, timestamp(<span class="self">self</span>.clock.now_micros())) <span class="kw">else </span>{
-<a href=#313 id=313 data-nosnippet>313</a>            <span class="kw">return </span><span class="bool-val">false</span>;
-<a href=#314 id=314 data-nosnippet>314</a>        };
-<a href=#315 id=315 data-nosnippet>315</a>        <span class="self">self</span>.intake.offer(e)
-<a href=#316 id=316 data-nosnippet>316</a>    }
-<a href=#317 id=317 data-nosnippet>317</a>}
-<a href=#318 id=318 data-nosnippet>318</a>
-<a href=#319 id=319 data-nosnippet>319</a><span class="doccomment">/// The mode controller's sink (#447): converts each [`ModeEvent`] to a
-<a href=#320 id=320 data-nosnippet>320</a>/// canonical `policy.mode_changed` event and offers it to the pipeline.
-<a href=#321 id=321 data-nosnippet>321</a></span><span class="attr">#[derive(Debug)]
-<a href=#322 id=322 data-nosnippet>322</a></span><span class="kw">pub struct </span>ModeSink {
-<a href=#323 id=323 data-nosnippet>323</a>    intake: Intake,
-<a href=#324 id=324 data-nosnippet>324</a>    clock: Box&lt;<span class="kw">dyn </span>WallClock&gt;,
-<a href=#325 id=325 data-nosnippet>325</a>}
-<a href=#326 id=326 data-nosnippet>326</a>
-<a href=#327 id=327 data-nosnippet>327</a><span class="kw">impl </span>ModeSink {
-<a href=#328 id=328 data-nosnippet>328</a>    <span class="doccomment">/// A sink offering to `intake`, timed by `clock` when the mode event has
-<a href=#329 id=329 data-nosnippet>329</a>    /// no trusted timestamp.
-<a href=#330 id=330 data-nosnippet>330</a>    </span><span class="attr">#[must_use]
-<a href=#331 id=331 data-nosnippet>331</a>    </span><span class="kw">pub fn </span>new(intake: Intake, clock: Box&lt;<span class="kw">dyn </span>WallClock&gt;) -&gt; <span class="self">Self </span>{
-<a href=#332 id=332 data-nosnippet>332</a>        <span class="self">Self </span>{ intake, clock }
-<a href=#333 id=333 data-nosnippet>333</a>    }
-<a href=#334 id=334 data-nosnippet>334</a>}
-<a href=#335 id=335 data-nosnippet>335</a>
-<a href=#336 id=336 data-nosnippet>336</a><span class="kw">fn </span>bounded_text&lt;<span class="kw">const </span>MAX: usize&gt;(raw: <span class="kw-2">&amp;</span>str) -&gt; <span class="prelude-ty">Option</span>&lt;Text&lt;MAX&gt;&gt; {
-<a href=#337 id=337 data-nosnippet>337</a>    <span class="kw">if let </span><span class="prelude-val">Ok</span>(t) = Text::new(raw) {
-<a href=#338 id=338 data-nosnippet>338</a>        <span class="kw">return </span><span class="prelude-val">Some</span>(t);
-<a href=#339 id=339 data-nosnippet>339</a>    }
-<a href=#340 id=340 data-nosnippet>340</a>    <span class="kw">let </span>cleaned: String = raw.chars().filter(|c| !c.is_control()).take(MAX).collect();
-<a href=#341 id=341 data-nosnippet>341</a>    Text::new(cleaned).ok()
-<a href=#342 id=342 data-nosnippet>342</a>}
-<a href=#343 id=343 data-nosnippet>343</a>
-<a href=#344 id=344 data-nosnippet>344</a><span class="kw">fn </span>seconds_timestamp(secs: i64) -&gt; <span class="prelude-ty">Option</span>&lt;Timestamp&gt; {
-<a href=#345 id=345 data-nosnippet>345</a>    secs.checked_mul(<span class="number">1_000_000</span>)
-<a href=#346 id=346 data-nosnippet>346</a>        .and_then(Timestamp::from_unix_micros)
-<a href=#347 id=347 data-nosnippet>347</a>}
-<a href=#348 id=348 data-nosnippet>348</a>
-<a href=#349 id=349 data-nosnippet>349</a><span class="doccomment">/// The canonical `policy.mode_changed` form of a [`ModeEvent`] (#447).
-<a href=#350 id=350 data-nosnippet>350</a></span><span class="attr">#[must_use]
-<a href=#351 id=351 data-nosnippet>351</a></span><span class="kw">pub fn </span>mode_event(event: <span class="kw-2">&amp;</span>ModeEvent, ts: Timestamp) -&gt; <span class="prelude-ty">Option</span>&lt;Event&gt; {
-<a href=#352 id=352 data-nosnippet>352</a>    <span class="kw">let </span>(cause, description) = <span class="kw">match </span>event.cause {
-<a href=#353 id=353 data-nosnippet>353</a>        ModeCause::Started =&gt; (
-<a href=#354 id=354 data-nosnippet>354</a>            ModeChangeCause::Started,
-<a href=#355 id=355 data-nosnippet>355</a>            <span class="string">"The agent applied the policy's enforcement mode at start."</span>,
-<a href=#356 id=356 data-nosnippet>356</a>        ),
-<a href=#357 id=357 data-nosnippet>357</a>        ModeCause::PolicyChanged =&gt; (
-<a href=#358 id=358 data-nosnippet>358</a>            ModeChangeCause::PolicyChanged,
-<a href=#359 id=359 data-nosnippet>359</a>            <span class="string">"The device's enforcement mode changed with the policy."</span>,
-<a href=#360 id=360 data-nosnippet>360</a>        ),
-<a href=#361 id=361 data-nosnippet>361</a>        ModeCause::TimeBoxStarted =&gt; (
-<a href=#362 id=362 data-nosnippet>362</a>            ModeChangeCause::TimeBoxStarted,
-<a href=#363 id=363 data-nosnippet>363</a>            <span class="string">"A time-boxed enforcement mode started."</span>,
-<a href=#364 id=364 data-nosnippet>364</a>        ),
-<a href=#365 id=365 data-nosnippet>365</a>        ModeCause::TimeBoxEnded =&gt; (
-<a href=#366 id=366 data-nosnippet>366</a>            ModeChangeCause::TimeBoxEnded,
-<a href=#367 id=367 data-nosnippet>367</a>            <span class="string">"A time-boxed enforcement mode ended."</span>,
-<a href=#368 id=368 data-nosnippet>368</a>        ),
-<a href=#369 id=369 data-nosnippet>369</a>        ModeCause::TimeBoxHeld =&gt; (
-<a href=#370 id=370 data-nosnippet>370</a>            ModeChangeCause::TimeBoxHeld,
-<a href=#371 id=371 data-nosnippet>371</a>            <span class="string">"A time-boxed enforcement mode was held because trusted time was lost."</span>,
-<a href=#372 id=372 data-nosnippet>372</a>        ),
-<a href=#373 id=373 data-nosnippet>373</a>    };
-<a href=#374 id=374 data-nosnippet>374</a>    <span class="kw">let </span><span class="kw-2">mut </span>e = new_event(
-<a href=#375 id=375 data-nosnippet>375</a>        EventType::PolicyModeChanged,
-<a href=#376 id=376 data-nosnippet>376</a>        Outcome::Info,
-<a href=#377 id=377 data-nosnippet>377</a>        <span class="string">"change_mode"</span>,
-<a href=#378 id=378 data-nosnippet>378</a>        description,
-<a href=#379 id=379 data-nosnippet>379</a>        ts,
-<a href=#380 id=380 data-nosnippet>380</a>    )<span class="question-mark">?</span>;
-<a href=#381 id=381 data-nosnippet>381</a>    e.policy = <span class="prelude-val">Some</span>(PolicyRef {
-<a href=#382 id=382 data-nosnippet>382</a>        version: <span class="prelude-val">Some</span>(event.policy_version),
-<a href=#383 id=383 data-nosnippet>383</a>        ..PolicyRef::default()
-<a href=#384 id=384 data-nosnippet>384</a>    });
-<a href=#385 id=385 data-nosnippet>385</a>    e.mode_change = <span class="prelude-val">Some</span>(ModeChange {
-<a href=#386 id=386 data-nosnippet>386</a>        old: event.old,
-<a href=#387 id=387 data-nosnippet>387</a>        new: event.new,
-<a href=#388 id=388 data-nosnippet>388</a>        cause,
-<a href=#389 id=389 data-nosnippet>389</a>        reason: event.reason.as_deref().and_then(bounded_text::&lt;<span class="number">1024</span>&gt;),
-<a href=#390 id=390 data-nosnippet>390</a>        ticket: event.ticket.as_deref().and_then(bounded_text::&lt;<span class="number">256</span>&gt;),
-<a href=#391 id=391 data-nosnippet>391</a>        until: event.until.and_then(seconds_timestamp),
-<a href=#392 id=392 data-nosnippet>392</a>        learning_ended: event.learning_ended,
-<a href=#393 id=393 data-nosnippet>393</a>    });
-<a href=#394 id=394 data-nosnippet>394</a>    <span class="prelude-val">Some</span>(e)
-<a href=#395 id=395 data-nosnippet>395</a>}
-<a href=#396 id=396 data-nosnippet>396</a>
-<a href=#397 id=397 data-nosnippet>397</a><span class="kw">impl </span>ModeEventSink <span class="kw">for </span>ModeSink {
-<a href=#398 id=398 data-nosnippet>398</a>    <span class="kw">fn </span>emit(<span class="kw-2">&amp;</span><span class="self">self</span>, event: ModeEvent) -&gt; bool {
-<a href=#399 id=399 data-nosnippet>399</a>        <span class="macro">tracing::warn!</span>(
-<a href=#400 id=400 data-nosnippet>400</a>            event = <span class="string">"policy.mode_changed"</span>,
-<a href=#401 id=401 data-nosnippet>401</a>            old = <span class="question-mark">?</span>event.old,
-<a href=#402 id=402 data-nosnippet>402</a>            new = <span class="question-mark">?</span>event.new,
-<a href=#403 id=403 data-nosnippet>403</a>            cause = event.cause.as_str(),
-<a href=#404 id=404 data-nosnippet>404</a>            reason = event.reason.as_deref(),
-<a href=#405 id=405 data-nosnippet>405</a>            ticket = event.ticket.as_deref(),
-<a href=#406 id=406 data-nosnippet>406</a>            until = event.until,
-<a href=#407 id=407 data-nosnippet>407</a>            learning_ended = event.learning_ended,
-<a href=#408 id=408 data-nosnippet>408</a>            policy_version = event.policy_version,
-<a href=#409 id=409 data-nosnippet>409</a>            <span class="string">"the device's enforcement mode changed"
-<a href=#410 id=410 data-nosnippet>410</a>        </span>);
-<a href=#411 id=411 data-nosnippet>411</a>        <span class="kw">let </span>ts = event
-<a href=#412 id=412 data-nosnippet>412</a>            .at
-<a href=#413 id=413 data-nosnippet>413</a>            .and_then(seconds_timestamp)
-<a href=#414 id=414 data-nosnippet>414</a>            .unwrap_or_else(|| timestamp(<span class="self">self</span>.clock.now_micros()));
-<a href=#415 id=415 data-nosnippet>415</a>        <span class="kw">let </span><span class="prelude-val">Some</span>(e) = mode_event(<span class="kw-2">&amp;</span>event, ts) <span class="kw">else </span>{
-<a href=#416 id=416 data-nosnippet>416</a>            <span class="kw">return </span><span class="bool-val">false</span>;
-<a href=#417 id=417 data-nosnippet>417</a>        };
-<a href=#418 id=418 data-nosnippet>418</a>        <span class="self">self</span>.intake.offer(e)
-<a href=#419 id=419 data-nosnippet>419</a>    }
-<a href=#420 id=420 data-nosnippet>420</a>}
-<a href=#421 id=421 data-nosnippet>421</a>
-<a href=#422 id=422 data-nosnippet>422</a><span class="attr">#[cfg(test)]
-<a href=#423 id=423 data-nosnippet>423</a></span><span class="kw">mod </span>tests;
+<a href=#251 id=251 data-nosnippet>251</a><span class="kw">impl </span>PolicySink {
+<a href=#252 id=252 data-nosnippet>252</a>    <span class="doccomment">/// A sink offering to `intake`, timed by `clock`.
+<a href=#253 id=253 data-nosnippet>253</a>    </span><span class="attr">#[must_use]
+<a href=#254 id=254 data-nosnippet>254</a>    </span><span class="kw">pub fn </span>new(intake: Intake, clock: Box&lt;<span class="kw">dyn </span>WallClock&gt;) -&gt; <span class="self">Self </span>{
+<a href=#255 id=255 data-nosnippet>255</a>        <span class="self">Self </span>{ intake, clock }
+<a href=#256 id=256 data-nosnippet>256</a>    }
+<a href=#257 id=257 data-nosnippet>257</a>}
+<a href=#258 id=258 data-nosnippet>258</a>
+<a href=#259 id=259 data-nosnippet>259</a><span class="kw">fn </span>policy_ref(load: <span class="kw-2">&amp;</span>Load) -&gt; PolicyRef {
+<a href=#260 id=260 data-nosnippet>260</a>    <span class="kw">match </span>load {
+<a href=#261 id=261 data-nosnippet>261</a>        Load::Active { bundle, .. } | Load::Previous(bundle) =&gt; PolicyRef {
+<a href=#262 id=262 data-nosnippet>262</a>            version: <span class="prelude-val">Some</span>(bundle.version),
+<a href=#263 id=263 data-nosnippet>263</a>            hash: <span class="prelude-val">Some</span>(bundle.sha256),
+<a href=#264 id=264 data-nosnippet>264</a>            ..PolicyRef::default()
+<a href=#265 id=265 data-nosnippet>265</a>        },
+<a href=#266 id=266 data-nosnippet>266</a>        Load::Emergency | Load::FirstInstall =&gt; PolicyRef::default(),
+<a href=#267 id=267 data-nosnippet>267</a>    }
+<a href=#268 id=268 data-nosnippet>268</a>}
+<a href=#269 id=269 data-nosnippet>269</a>
+<a href=#270 id=270 data-nosnippet>270</a><span class="doccomment">/// The canonical form of a policy event.
+<a href=#271 id=271 data-nosnippet>271</a></span><span class="attr">#[must_use]
+<a href=#272 id=272 data-nosnippet>272</a></span><span class="kw">pub fn </span>policy_event(event: <span class="kw-2">&amp;</span>PolicyEvent, ts: Timestamp) -&gt; <span class="prelude-ty">Option</span>&lt;Event&gt; {
+<a href=#273 id=273 data-nosnippet>273</a>    <span class="kw">let </span>ty = event.event_type();
+<a href=#274 id=274 data-nosnippet>274</a>    <span class="kw">let </span>description = <span class="kw">match </span><span class="kw-2">&amp;</span>event.detail {
+<a href=#275 id=275 data-nosnippet>275</a>        Detail::Finding(Finding::Rejected { .. }) =&gt; <span class="string">"A cached policy bundle was not loaded."</span>,
+<a href=#276 id=276 data-nosnippet>276</a>        Detail::Finding(Finding::LoadedUnsigned) =&gt; {
+<a href=#277 id=277 data-nosnippet>277</a>            <span class="string">"A policy bundle with an invalid signature was loaded, as the signature mode allows."
+<a href=#278 id=278 data-nosnippet>278</a>        </span>}
+<a href=#279 id=279 data-nosnippet>279</a>        Detail::Finding(Finding::LkgLoaded) =&gt; {
+<a href=#280 id=280 data-nosnippet>280</a>            <span class="string">"The last known good policy was loaded because the current one failed."
+<a href=#281 id=281 data-nosnippet>281</a>        </span>}
+<a href=#282 id=282 data-nosnippet>282</a>        Detail::Finding(Finding::EmergencyLoaded) | Detail::Emergency { enforced: <span class="bool-val">true </span>} =&gt; {
+<a href=#283 id=283 data-nosnippet>283</a>            <span class="string">"The built-in emergency policy was loaded and is enforced."
+<a href=#284 id=284 data-nosnippet>284</a>        </span>}
+<a href=#285 id=285 data-nosnippet>285</a>        Detail::Emergency { enforced: <span class="bool-val">false </span>} =&gt; {
+<a href=#286 id=286 data-nosnippet>286</a>            <span class="string">"The built-in emergency policy was loaded but is not enforced (native only)."
+<a href=#287 id=287 data-nosnippet>287</a>        </span>}
+<a href=#288 id=288 data-nosnippet>288</a>        Detail::Finding(Finding::RollbackSuspected(<span class="kw">_</span>)) =&gt; {
+<a href=#289 id=289 data-nosnippet>289</a>            <span class="string">"The policy anti-rollback record is missing, damaged or inconsistent."
+<a href=#290 id=290 data-nosnippet>290</a>        </span>}
+<a href=#291 id=291 data-nosnippet>291</a>        Detail::Applied(<span class="kw">_</span>) =&gt; <span class="string">"A policy bundle was applied."</span>,
+<a href=#292 id=292 data-nosnippet>292</a>        Detail::Rejected(<span class="kw">_</span>) =&gt; <span class="string">"A downloaded policy bundle was refused."</span>,
+<a href=#293 id=293 data-nosnippet>293</a>        Detail::Stale(<span class="kw">_</span>) =&gt; <span class="string">"The running policy is stale; it is still enforced."</span>,
+<a href=#294 id=294 data-nosnippet>294</a>        Detail::Tamper(Tamper::Memory) =&gt; {
+<a href=#295 id=295 data-nosnippet>295</a>            <span class="string">"The policy in memory changed or no longer verifies; it was reloaded."
+<a href=#296 id=296 data-nosnippet>296</a>        </span>}
+<a href=#297 id=297 data-nosnippet>297</a>        Detail::Tamper(Tamper::File(<span class="kw">_</span>)) =&gt; {
+<a href=#298 id=298 data-nosnippet>298</a>            <span class="string">"A policy cache file changed or went missing; it was rewritten."
+<a href=#299 id=299 data-nosnippet>299</a>        </span>}
+<a href=#300 id=300 data-nosnippet>300</a>    };
+<a href=#301 id=301 data-nosnippet>301</a>    <span class="kw">let </span>action = <span class="kw">match </span><span class="kw-2">&amp;</span>event.detail {
+<a href=#302 id=302 data-nosnippet>302</a>        Detail::Applied(<span class="kw">_</span>) =&gt; <span class="string">"apply"</span>,
+<a href=#303 id=303 data-nosnippet>303</a>        Detail::Rejected(<span class="kw">_</span>) | Detail::Finding(Finding::Rejected { .. }) =&gt; <span class="string">"reject"</span>,
+<a href=#304 id=304 data-nosnippet>304</a>        Detail::Tamper(<span class="kw">_</span>) =&gt; <span class="string">"verify"</span>,
+<a href=#305 id=305 data-nosnippet>305</a>        <span class="kw">_ </span>=&gt; <span class="string">"load"</span>,
+<a href=#306 id=306 data-nosnippet>306</a>    };
+<a href=#307 id=307 data-nosnippet>307</a>    <span class="kw">let </span><span class="kw-2">mut </span>e = new_event(ty, Outcome::Info, action, description, ts)<span class="question-mark">?</span>;
+<a href=#308 id=308 data-nosnippet>308</a>    <span class="kw">let </span><span class="kw-2">mut </span>policy = policy_ref(<span class="kw-2">&amp;</span>event.load);
+<a href=#309 id=309 data-nosnippet>309</a>    <span class="kw">if let </span>Detail::Applied(meta) = <span class="kw-2">&amp;</span>event.detail {
+<a href=#310 id=310 data-nosnippet>310</a>        policy.version = <span class="prelude-val">Some</span>(meta.version);
+<a href=#311 id=311 data-nosnippet>311</a>        policy.hash = <span class="prelude-val">Some</span>(meta.sha256);
+<a href=#312 id=312 data-nosnippet>312</a>    }
+<a href=#313 id=313 data-nosnippet>313</a>    e.policy = <span class="prelude-val">Some</span>(policy);
+<a href=#314 id=314 data-nosnippet>314</a>    <span class="kw">if </span>e.event_type
+<a href=#315 id=315 data-nosnippet>315</a>        .required()
+<a href=#316 id=316 data-nosnippet>316</a>        .contains(<span class="kw-2">&amp;</span>palisade_proto::events::FieldSet::Agent)
+<a href=#317 id=317 data-nosnippet>317</a>    {
+<a href=#318 id=318 data-nosnippet>318</a>        e.agent = <span class="prelude-val">Some</span>(Default::default());
+<a href=#319 id=319 data-nosnippet>319</a>    }
+<a href=#320 id=320 data-nosnippet>320</a>    <span class="prelude-val">Some</span>(e)
+<a href=#321 id=321 data-nosnippet>321</a>}
+<a href=#322 id=322 data-nosnippet>322</a>
+<a href=#323 id=323 data-nosnippet>323</a><span class="kw">impl </span>PolicyEventSink <span class="kw">for </span>PolicySink {
+<a href=#324 id=324 data-nosnippet>324</a>    <span class="kw">fn </span>emit(<span class="kw-2">&amp;</span><span class="self">self</span>, event: PolicyEvent) -&gt; bool {
+<a href=#325 id=325 data-nosnippet>325</a>        <span class="macro">tracing::warn!</span>(
+<a href=#326 id=326 data-nosnippet>326</a>            event = event.event_type().as_str(),
+<a href=#327 id=327 data-nosnippet>327</a>            critical = event.critical(),
+<a href=#328 id=328 data-nosnippet>328</a>            detail = <span class="question-mark">?</span>event.detail,
+<a href=#329 id=329 data-nosnippet>329</a>            <span class="string">"policy event"
+<a href=#330 id=330 data-nosnippet>330</a>        </span>);
+<a href=#331 id=331 data-nosnippet>331</a>        <span class="kw">let </span><span class="prelude-val">Some</span>(e) = policy_event(<span class="kw-2">&amp;</span>event, timestamp(<span class="self">self</span>.clock.now_micros())) <span class="kw">else </span>{
+<a href=#332 id=332 data-nosnippet>332</a>            <span class="kw">return </span><span class="bool-val">false</span>;
+<a href=#333 id=333 data-nosnippet>333</a>        };
+<a href=#334 id=334 data-nosnippet>334</a>        <span class="self">self</span>.intake.offer(e)
+<a href=#335 id=335 data-nosnippet>335</a>    }
+<a href=#336 id=336 data-nosnippet>336</a>}
+<a href=#337 id=337 data-nosnippet>337</a>
+<a href=#338 id=338 data-nosnippet>338</a><span class="doccomment">/// The mode controller's sink (#447): converts each [`ModeEvent`] to a
+<a href=#339 id=339 data-nosnippet>339</a>/// canonical `policy.mode_changed` event and offers it to the pipeline.
+<a href=#340 id=340 data-nosnippet>340</a></span><span class="attr">#[derive(Debug)]
+<a href=#341 id=341 data-nosnippet>341</a></span><span class="kw">pub struct </span>ModeSink {
+<a href=#342 id=342 data-nosnippet>342</a>    intake: Intake,
+<a href=#343 id=343 data-nosnippet>343</a>    clock: Box&lt;<span class="kw">dyn </span>WallClock&gt;,
+<a href=#344 id=344 data-nosnippet>344</a>}
+<a href=#345 id=345 data-nosnippet>345</a>
+<a href=#346 id=346 data-nosnippet>346</a><span class="kw">impl </span>ModeSink {
+<a href=#347 id=347 data-nosnippet>347</a>    <span class="doccomment">/// A sink offering to `intake`, timed by `clock` when the mode event has
+<a href=#348 id=348 data-nosnippet>348</a>    /// no trusted timestamp.
+<a href=#349 id=349 data-nosnippet>349</a>    </span><span class="attr">#[must_use]
+<a href=#350 id=350 data-nosnippet>350</a>    </span><span class="kw">pub fn </span>new(intake: Intake, clock: Box&lt;<span class="kw">dyn </span>WallClock&gt;) -&gt; <span class="self">Self </span>{
+<a href=#351 id=351 data-nosnippet>351</a>        <span class="self">Self </span>{ intake, clock }
+<a href=#352 id=352 data-nosnippet>352</a>    }
+<a href=#353 id=353 data-nosnippet>353</a>}
+<a href=#354 id=354 data-nosnippet>354</a>
+<a href=#355 id=355 data-nosnippet>355</a><span class="kw">fn </span>bounded_text&lt;<span class="kw">const </span>MAX: usize&gt;(raw: <span class="kw-2">&amp;</span>str) -&gt; <span class="prelude-ty">Option</span>&lt;Text&lt;MAX&gt;&gt; {
+<a href=#356 id=356 data-nosnippet>356</a>    <span class="kw">if let </span><span class="prelude-val">Ok</span>(t) = Text::new(raw) {
+<a href=#357 id=357 data-nosnippet>357</a>        <span class="kw">return </span><span class="prelude-val">Some</span>(t);
+<a href=#358 id=358 data-nosnippet>358</a>    }
+<a href=#359 id=359 data-nosnippet>359</a>    <span class="kw">let </span>cleaned: String = raw.chars().filter(|c| !c.is_control()).take(MAX).collect();
+<a href=#360 id=360 data-nosnippet>360</a>    Text::new(cleaned).ok()
+<a href=#361 id=361 data-nosnippet>361</a>}
+<a href=#362 id=362 data-nosnippet>362</a>
+<a href=#363 id=363 data-nosnippet>363</a><span class="kw">fn </span>seconds_timestamp(secs: i64) -&gt; <span class="prelude-ty">Option</span>&lt;Timestamp&gt; {
+<a href=#364 id=364 data-nosnippet>364</a>    secs.checked_mul(<span class="number">1_000_000</span>)
+<a href=#365 id=365 data-nosnippet>365</a>        .and_then(Timestamp::from_unix_micros)
+<a href=#366 id=366 data-nosnippet>366</a>}
+<a href=#367 id=367 data-nosnippet>367</a>
+<a href=#368 id=368 data-nosnippet>368</a><span class="doccomment">/// The canonical `policy.mode_changed` form of a [`ModeEvent`] (#447).
+<a href=#369 id=369 data-nosnippet>369</a></span><span class="attr">#[must_use]
+<a href=#370 id=370 data-nosnippet>370</a></span><span class="kw">pub fn </span>mode_event(event: <span class="kw-2">&amp;</span>ModeEvent, ts: Timestamp) -&gt; <span class="prelude-ty">Option</span>&lt;Event&gt; {
+<a href=#371 id=371 data-nosnippet>371</a>    <span class="kw">let </span>(cause, description) = <span class="kw">match </span>event.cause {
+<a href=#372 id=372 data-nosnippet>372</a>        ModeCause::Started =&gt; (
+<a href=#373 id=373 data-nosnippet>373</a>            ModeChangeCause::Started,
+<a href=#374 id=374 data-nosnippet>374</a>            <span class="string">"The agent applied the policy's enforcement mode at start."</span>,
+<a href=#375 id=375 data-nosnippet>375</a>        ),
+<a href=#376 id=376 data-nosnippet>376</a>        ModeCause::PolicyChanged =&gt; (
+<a href=#377 id=377 data-nosnippet>377</a>            ModeChangeCause::PolicyChanged,
+<a href=#378 id=378 data-nosnippet>378</a>            <span class="string">"The device's enforcement mode changed with the policy."</span>,
+<a href=#379 id=379 data-nosnippet>379</a>        ),
+<a href=#380 id=380 data-nosnippet>380</a>        ModeCause::TimeBoxStarted =&gt; (
+<a href=#381 id=381 data-nosnippet>381</a>            ModeChangeCause::TimeBoxStarted,
+<a href=#382 id=382 data-nosnippet>382</a>            <span class="string">"A time-boxed enforcement mode started."</span>,
+<a href=#383 id=383 data-nosnippet>383</a>        ),
+<a href=#384 id=384 data-nosnippet>384</a>        ModeCause::TimeBoxEnded =&gt; (
+<a href=#385 id=385 data-nosnippet>385</a>            ModeChangeCause::TimeBoxEnded,
+<a href=#386 id=386 data-nosnippet>386</a>            <span class="string">"A time-boxed enforcement mode ended."</span>,
+<a href=#387 id=387 data-nosnippet>387</a>        ),
+<a href=#388 id=388 data-nosnippet>388</a>        ModeCause::TimeBoxHeld =&gt; (
+<a href=#389 id=389 data-nosnippet>389</a>            ModeChangeCause::TimeBoxHeld,
+<a href=#390 id=390 data-nosnippet>390</a>            <span class="string">"A time-boxed enforcement mode was held because trusted time was lost."</span>,
+<a href=#391 id=391 data-nosnippet>391</a>        ),
+<a href=#392 id=392 data-nosnippet>392</a>    };
+<a href=#393 id=393 data-nosnippet>393</a>    <span class="kw">let </span><span class="kw-2">mut </span>e = new_event(
+<a href=#394 id=394 data-nosnippet>394</a>        EventType::PolicyModeChanged,
+<a href=#395 id=395 data-nosnippet>395</a>        Outcome::Info,
+<a href=#396 id=396 data-nosnippet>396</a>        <span class="string">"change_mode"</span>,
+<a href=#397 id=397 data-nosnippet>397</a>        description,
+<a href=#398 id=398 data-nosnippet>398</a>        ts,
+<a href=#399 id=399 data-nosnippet>399</a>    )<span class="question-mark">?</span>;
+<a href=#400 id=400 data-nosnippet>400</a>    e.policy = <span class="prelude-val">Some</span>(PolicyRef {
+<a href=#401 id=401 data-nosnippet>401</a>        version: <span class="prelude-val">Some</span>(event.policy_version),
+<a href=#402 id=402 data-nosnippet>402</a>        ..PolicyRef::default()
+<a href=#403 id=403 data-nosnippet>403</a>    });
+<a href=#404 id=404 data-nosnippet>404</a>    e.mode_change = <span class="prelude-val">Some</span>(ModeChange {
+<a href=#405 id=405 data-nosnippet>405</a>        old: event.old,
+<a href=#406 id=406 data-nosnippet>406</a>        new: event.new,
+<a href=#407 id=407 data-nosnippet>407</a>        cause,
+<a href=#408 id=408 data-nosnippet>408</a>        reason: event.reason.as_deref().and_then(bounded_text::&lt;<span class="number">1024</span>&gt;),
+<a href=#409 id=409 data-nosnippet>409</a>        ticket: event.ticket.as_deref().and_then(bounded_text::&lt;<span class="number">256</span>&gt;),
+<a href=#410 id=410 data-nosnippet>410</a>        until: event.until.and_then(seconds_timestamp),
+<a href=#411 id=411 data-nosnippet>411</a>        learning_ended: event.learning_ended,
+<a href=#412 id=412 data-nosnippet>412</a>    });
+<a href=#413 id=413 data-nosnippet>413</a>    <span class="prelude-val">Some</span>(e)
+<a href=#414 id=414 data-nosnippet>414</a>}
+<a href=#415 id=415 data-nosnippet>415</a>
+<a href=#416 id=416 data-nosnippet>416</a><span class="kw">impl </span>ModeEventSink <span class="kw">for </span>ModeSink {
+<a href=#417 id=417 data-nosnippet>417</a>    <span class="kw">fn </span>emit(<span class="kw-2">&amp;</span><span class="self">self</span>, event: ModeEvent) -&gt; bool {
+<a href=#418 id=418 data-nosnippet>418</a>        <span class="macro">tracing::warn!</span>(
+<a href=#419 id=419 data-nosnippet>419</a>            event = <span class="string">"policy.mode_changed"</span>,
+<a href=#420 id=420 data-nosnippet>420</a>            old = <span class="question-mark">?</span>event.old,
+<a href=#421 id=421 data-nosnippet>421</a>            new = <span class="question-mark">?</span>event.new,
+<a href=#422 id=422 data-nosnippet>422</a>            cause = event.cause.as_str(),
+<a href=#423 id=423 data-nosnippet>423</a>            reason = event.reason.as_deref(),
+<a href=#424 id=424 data-nosnippet>424</a>            ticket = event.ticket.as_deref(),
+<a href=#425 id=425 data-nosnippet>425</a>            until = event.until,
+<a href=#426 id=426 data-nosnippet>426</a>            learning_ended = event.learning_ended,
+<a href=#427 id=427 data-nosnippet>427</a>            policy_version = event.policy_version,
+<a href=#428 id=428 data-nosnippet>428</a>            <span class="string">"the device's enforcement mode changed"
+<a href=#429 id=429 data-nosnippet>429</a>        </span>);
+<a href=#430 id=430 data-nosnippet>430</a>        <span class="kw">let </span>ts = event
+<a href=#431 id=431 data-nosnippet>431</a>            .at
+<a href=#432 id=432 data-nosnippet>432</a>            .and_then(seconds_timestamp)
+<a href=#433 id=433 data-nosnippet>433</a>            .unwrap_or_else(|| timestamp(<span class="self">self</span>.clock.now_micros()));
+<a href=#434 id=434 data-nosnippet>434</a>        <span class="kw">let </span><span class="prelude-val">Some</span>(e) = mode_event(<span class="kw-2">&amp;</span>event, ts) <span class="kw">else </span>{
+<a href=#435 id=435 data-nosnippet>435</a>            <span class="kw">return </span><span class="bool-val">false</span>;
+<a href=#436 id=436 data-nosnippet>436</a>        };
+<a href=#437 id=437 data-nosnippet>437</a>        <span class="self">self</span>.intake.offer(e)
+<a href=#438 id=438 data-nosnippet>438</a>    }
+<a href=#439 id=439 data-nosnippet>439</a>}
+<a href=#440 id=440 data-nosnippet>440</a>
+<a href=#441 id=441 data-nosnippet>441</a><span class="attr">#[cfg(test)]
+<a href=#442 id=442 data-nosnippet>442</a></span><span class="kw">mod </span>tests;
 </code></pre></div></section></main></body></html>

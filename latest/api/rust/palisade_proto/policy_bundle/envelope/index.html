@@ -20,7 +20,7 @@ Nothing may follow the last signature, and the decoder refuses anything
 canonical <strong>bundle</strong> bytes: <code>"palisade-policy-v1\0" ‖ bundle_bytes</code>.</p>
 <ul>
 <li>For <code>kind = 1</code>, the payload is that bundle.</li>
-<li>For <code>kind = 2</code>, the payload is a [<code>BundleDelta</code>], and the signatures
+<li>For <code>kind = 2</code>, the payload is a <a href="../../../palisade_policy/bundle/delta/struct.BundleDelta.html" title="struct palisade_policy::bundle::delta::BundleDelta"><code>BundleDelta</code></a>, and the signatures
 cover the <strong>result</strong> bundle the delta produces, not the delta. The
 agent rebuilds the full bundle from its verified base with
 <a href="fn.rebuild.html" title="fn palisade_proto::policy_bundle::envelope::rebuild"><code>rebuild</code></a>, which yields an ordinary bundle envelope, and verifies
@@ -35,7 +35,7 @@ be read as another kind of thing.</p>
 <h2 id="header-fields-are-not-repeated"><a class="doc-anchor" href="#header-fields-are-not-repeated">§</a>Header fields are not repeated</h2>
 <p>The envelope does not repeat the tenant, target, <code>policy_version</code> or any
 other header field. The agent reads them only from the signed bundle
-bytes, with [<code>decode_header</code>], so there is no unsigned copy that could
+bytes, with <a href="../../../palisade_policy/bundle/format/fn.decode_header.html" title="fn palisade_policy::bundle::format::decode_header"><code>decode_header</code></a>, so there is no unsigned copy that could
 disagree with the signed one.</p>
 <h2 id="verification-order"><a class="doc-anchor" href="#verification-order">§</a>Verification order</h2>
 <p><a href="fn.verify.html" title="fn palisade_proto::policy_bundle::envelope::verify"><code>verify</code></a> runs #225’s checks in order, and fails closed on every error:</p>
@@ -55,10 +55,10 @@ enrolment and anti-rollback record, so <a href="../select/fn.pending.html" title
 this order (<code>policy_bundle::check</code>);</li>
 <li><code>min_agent_version</code>;</li>
 <li>the schema: the header’s format and schema version, and, for a bundle
-whose signature verified, the strict [<code>PolicyBundle::decode</code>] of the
+whose signature verified, the strict <a href="../../../palisade_policy/bundle/format/struct.PolicyBundle.html#method.decode" title="associated function palisade_policy::bundle::format::PolicyBundle::decode"><code>PolicyBundle::decode</code></a> of the
 body.</li>
 </ol>
-<p>The header is read with [<code>decode_header</code>], which reads nothing past the
+<p>The header is read with <a href="../../../palisade_policy/bundle/format/fn.decode_header.html" title="fn palisade_policy::bundle::format::decode_header"><code>decode_header</code></a>, which reads nothing past the
 header. The body is decoded only after a signature verifies, or when the
 effective signature mode (<code>audit</code> or <code>warn</code>) loads bundles whose
 signature fails anyway. In <code>enforce</code> mode a bundle without a valid

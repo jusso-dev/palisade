@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["MAX_TOP","TENANT_READ"],"fn":["admin_routes","group_read_scope","top_inventory_files"],"struct":["InventoryPrevalence"]};

@@ -32,143 +32,146 @@
 <a href=#32 id=32 data-nosnippet>32</a>        FileKind::Installer =&gt; ObjectType::Installer,
 <a href=#33 id=33 data-nosnippet>33</a>        FileKind::Package =&gt; ObjectType::PackagedApp,
 <a href=#34 id=34 data-nosnippet>34</a>        FileKind::Script =&gt; ObjectType::Script(<span class="kw">match </span>f.script_kind.as_deref() {
-<a href=#35 id=35 data-nosnippet>35</a>            <span class="prelude-val">Some</span>(<span class="string">"power_shell"</span>) =&gt; ScriptKind::Powershell,
+<a href=#35 id=35 data-nosnippet>35</a>            <span class="prelude-val">Some</span>(<span class="string">"power_shell" </span>| <span class="string">"powershell"</span>) =&gt; ScriptKind::Powershell,
 <a href=#36 id=36 data-nosnippet>36</a>            <span class="prelude-val">Some</span>(<span class="string">"batch"</span>) =&gt; ScriptKind::Batch,
-<a href=#37 id=37 data-nosnippet>37</a>            <span class="prelude-val">Some</span>(<span class="string">"vb_script"</span>) =&gt; ScriptKind::Vbscript,
-<a href=#38 id=38 data-nosnippet>38</a>            <span class="prelude-val">Some</span>(<span class="string">"j_script"</span>) =&gt; ScriptKind::Jscript,
-<a href=#39 id=39 data-nosnippet>39</a>            <span class="prelude-val">Some</span>(<span class="string">"wsf"</span>) =&gt; ScriptKind::Wsf,
-<a href=#40 id=40 data-nosnippet>40</a>            <span class="prelude-val">Some</span>(<span class="string">"wsc"</span>) =&gt; ScriptKind::Wsc,
-<a href=#41 id=41 data-nosnippet>41</a>            <span class="prelude-val">Some</span>(<span class="string">"python"</span>) =&gt; ScriptKind::Python,
-<a href=#42 id=42 data-nosnippet>42</a>            <span class="kw">_ </span>=&gt; ScriptKind::Other,
-<a href=#43 id=43 data-nosnippet>43</a>        }),
-<a href=#44 id=44 data-nosnippet>44</a>        FileKind::Other =&gt; <span class="kw">return </span><span class="prelude-val">None</span>,
-<a href=#45 id=45 data-nosnippet>45</a>    })
-<a href=#46 id=46 data-nosnippet>46</a>}
-<a href=#47 id=47 data-nosnippet>47</a>
-<a href=#48 id=48 data-nosnippet>48</a><span class="doccomment">/// The facts the agent would report for the file, as far as the stored
-<a href=#49 id=49 data-nosnippet>49</a>/// identity knows them: the SHA-256, the trusted signer's publisher, the
-<a href=#50 id=50 data-nosnippet>50</a>/// version resource's product name and file version, and, when given, a
-<a href=#51 id=51 data-nosnippet>51</a>/// path on a fixed disk users cannot write. An unknown signer is an absent
-<a href=#52 id=52 data-nosnippet>52</a>/// fact, so no publisher criterion can match it.
-<a href=#53 id=53 data-nosnippet>53</a></span><span class="attr">#[must_use]
-<a href=#54 id=54 data-nosnippet>54</a></span><span class="kw">pub fn </span>object_facts(f: <span class="kw-2">&amp;</span>FileFacts, path: <span class="prelude-ty">Option</span>&lt;<span class="kw-2">&amp;</span>str&gt;) -&gt; ObjectFacts {
-<a href=#55 id=55 data-nosnippet>55</a>    <span class="kw">let </span><span class="kw-2">mut </span>o = ObjectFacts::new();
-<a href=#56 id=56 data-nosnippet>56</a>    <span class="kw">if let </span><span class="prelude-val">Some</span>(s) = f.sha256 {
-<a href=#57 id=57 data-nosnippet>57</a>        o.set(Field::HashSha256, s.to_string());
-<a href=#58 id=58 data-nosnippet>58</a>    }
-<a href=#59 id=59 data-nosnippet>59</a>    <span class="kw">if let </span><span class="prelude-val">Some</span>(p) = <span class="kw-2">&amp;</span>f.product_name {
-<a href=#60 id=60 data-nosnippet>60</a>        o.set(Field::MetaProductName, p.clone());
+<a href=#37 id=37 data-nosnippet>37</a>            <span class="prelude-val">Some</span>(<span class="string">"vb_script" </span>| <span class="string">"vbscript"</span>) =&gt; ScriptKind::Vbscript,
+<a href=#38 id=38 data-nosnippet>38</a>            <span class="prelude-val">Some</span>(<span class="string">"j_script" </span>| <span class="string">"jscript"</span>) =&gt; ScriptKind::Jscript,
+<a href=#39 id=39 data-nosnippet>39</a>            <span class="prelude-val">Some</span>(<span class="string">"cmd"</span>) =&gt; ScriptKind::Cmd,
+<a href=#40 id=40 data-nosnippet>40</a>            <span class="prelude-val">Some</span>(<span class="string">"java"</span>) =&gt; ScriptKind::Java,
+<a href=#41 id=41 data-nosnippet>41</a>            <span class="prelude-val">Some</span>(<span class="string">"reg"</span>) =&gt; ScriptKind::Reg,
+<a href=#42 id=42 data-nosnippet>42</a>            <span class="prelude-val">Some</span>(<span class="string">"wsf"</span>) =&gt; ScriptKind::Wsf,
+<a href=#43 id=43 data-nosnippet>43</a>            <span class="prelude-val">Some</span>(<span class="string">"wsc"</span>) =&gt; ScriptKind::Wsc,
+<a href=#44 id=44 data-nosnippet>44</a>            <span class="prelude-val">Some</span>(<span class="string">"python"</span>) =&gt; ScriptKind::Python,
+<a href=#45 id=45 data-nosnippet>45</a>            <span class="kw">_ </span>=&gt; ScriptKind::Other,
+<a href=#46 id=46 data-nosnippet>46</a>        }),
+<a href=#47 id=47 data-nosnippet>47</a>        FileKind::Other =&gt; <span class="kw">return </span><span class="prelude-val">None</span>,
+<a href=#48 id=48 data-nosnippet>48</a>    })
+<a href=#49 id=49 data-nosnippet>49</a>}
+<a href=#50 id=50 data-nosnippet>50</a>
+<a href=#51 id=51 data-nosnippet>51</a><span class="doccomment">/// The facts the agent would report for the file, as far as the stored
+<a href=#52 id=52 data-nosnippet>52</a>/// identity knows them: the SHA-256, the trusted signer's publisher, the
+<a href=#53 id=53 data-nosnippet>53</a>/// version resource's product name and file version, and, when given, a
+<a href=#54 id=54 data-nosnippet>54</a>/// path on a fixed disk users cannot write. An unknown signer is an absent
+<a href=#55 id=55 data-nosnippet>55</a>/// fact, so no publisher criterion can match it.
+<a href=#56 id=56 data-nosnippet>56</a></span><span class="attr">#[must_use]
+<a href=#57 id=57 data-nosnippet>57</a></span><span class="kw">pub fn </span>object_facts(f: <span class="kw-2">&amp;</span>FileFacts, path: <span class="prelude-ty">Option</span>&lt;<span class="kw-2">&amp;</span>str&gt;) -&gt; ObjectFacts {
+<a href=#58 id=58 data-nosnippet>58</a>    <span class="kw">let </span><span class="kw-2">mut </span>o = ObjectFacts::new();
+<a href=#59 id=59 data-nosnippet>59</a>    <span class="kw">if let </span><span class="prelude-val">Some</span>(s) = f.sha256 {
+<a href=#60 id=60 data-nosnippet>60</a>        o.set(Field::HashSha256, s.to_string());
 <a href=#61 id=61 data-nosnippet>61</a>    }
-<a href=#62 id=62 data-nosnippet>62</a>    <span class="kw">if let </span><span class="prelude-val">Some</span>(v) = <span class="kw-2">&amp;</span>f.file_version {
-<a href=#63 id=63 data-nosnippet>63</a>        o.set(Field::MetaFileVersion, v.clone());
+<a href=#62 id=62 data-nosnippet>62</a>    <span class="kw">if let </span><span class="prelude-val">Some</span>(p) = <span class="kw-2">&amp;</span>f.product_name {
+<a href=#63 id=63 data-nosnippet>63</a>        o.set(Field::MetaProductName, p.clone());
 <a href=#64 id=64 data-nosnippet>64</a>    }
-<a href=#65 id=65 data-nosnippet>65</a>    <span class="kw">if let </span><span class="prelude-val">Some</span>(pfn) = f.pfn.as_ref().filter(|<span class="kw">_</span>| f.package_verified) {
-<a href=#66 id=66 data-nosnippet>66</a>        o.set(Field::PackageFamilyName, pfn.clone());
+<a href=#65 id=65 data-nosnippet>65</a>    <span class="kw">if let </span><span class="prelude-val">Some</span>(v) = <span class="kw-2">&amp;</span>f.file_version {
+<a href=#66 id=66 data-nosnippet>66</a>        o.set(Field::MetaFileVersion, v.clone());
 <a href=#67 id=67 data-nosnippet>67</a>    }
-<a href=#68 id=68 data-nosnippet>68</a>    o.signers = f.publisher.as_ref().map(|p| {
-<a href=#69 id=69 data-nosnippet>69</a>        <span class="kw">let </span><span class="kw-2">mut </span>s = SignerFact::new(SignerStatus::Valid, SignatureSource::Embedded);
-<a href=#70 id=70 data-nosnippet>70</a>        s.publisher = <span class="prelude-val">Some</span>(p.clone());
-<a href=#71 id=71 data-nosnippet>71</a>        s.details.leaf_tbs_hash.clone_from(<span class="kw-2">&amp;</span>f.signer_tbs);
-<a href=#72 id=72 data-nosnippet>72</a>        <span class="macro">vec!</span>[s]
-<a href=#73 id=73 data-nosnippet>73</a>    });
-<a href=#74 id=74 data-nosnippet>74</a>    <span class="kw">if let </span><span class="prelude-val">Some</span>(p) = path {
-<a href=#75 id=75 data-nosnippet>75</a>        o.path = <span class="prelude-val">Some</span>(
-<a href=#76 id=76 data-nosnippet>76</a>            PathFact::new(p, <span class="kw-2">&amp;</span>VolumeMap::default())
-<a href=#77 id=77 data-nosnippet>77</a>                .with_volume(VolumeKind::Fixed)
-<a href=#78 id=78 data-nosnippet>78</a>                .with_user_writable(<span class="bool-val">false</span>),
-<a href=#79 id=79 data-nosnippet>79</a>        );
-<a href=#80 id=80 data-nosnippet>80</a>    }
-<a href=#81 id=81 data-nosnippet>81</a>    o
-<a href=#82 id=82 data-nosnippet>82</a>}
-<a href=#83 id=83 data-nosnippet>83</a>
-<a href=#84 id=84 data-nosnippet>84</a><span class="doccomment">/// A path the draft may use: a drive path whose keys are reliable, on a
-<a href=#85 id=85 data-nosnippet>85</a>/// fixed disk users cannot write. Returns the normalised text.
-<a href=#86 id=86 data-nosnippet>86</a></span><span class="attr">#[must_use]
-<a href=#87 id=87 data-nosnippet>87</a></span><span class="kw">pub fn </span>safe_path(raw: <span class="kw-2">&amp;</span>str) -&gt; <span class="prelude-ty">Option</span>&lt;String&gt; {
-<a href=#88 id=88 data-nosnippet>88</a>    <span class="kw">let </span>fact = PathFact::new(raw, <span class="kw-2">&amp;</span>VolumeMap::default())
-<a href=#89 id=89 data-nosnippet>89</a>        .with_volume(VolumeKind::Fixed)
-<a href=#90 id=90 data-nosnippet>90</a>        .with_user_writable(<span class="bool-val">false</span>);
-<a href=#91 id=91 data-nosnippet>91</a>    (fact.acl_proven() &amp;&amp; fact.keys_reliable()).then(|| fact.path.as_str().to_owned())
-<a href=#92 id=92 data-nosnippet>92</a>}
-<a href=#93 id=93 data-nosnippet>93</a>
-<a href=#94 id=94 data-nosnippet>94</a><span class="doccomment">/// `field equals values`, in chunks of at most [`MAX_VALUES`], one match
-<a href=#95 id=95 data-nosnippet>95</a>/// tree per chunk.
-<a href=#96 id=96 data-nosnippet>96</a></span><span class="attr">#[must_use]
-<a href=#97 id=97 data-nosnippet>97</a></span><span class="kw">pub fn </span>equals_chunks(field: Field, values: <span class="kw-2">&amp;</span>[String]) -&gt; Vec&lt;Match&gt; {
-<a href=#98 id=98 data-nosnippet>98</a>    values
-<a href=#99 id=99 data-nosnippet>99</a>        .chunks(MAX_VALUES)
-<a href=#100 id=100 data-nosnippet>100</a>        .map(|c| Match::Criterion(Criterion::new(field, Operator::Equals, c.iter().cloned())))
-<a href=#101 id=101 data-nosnippet>101</a>        .collect()
-<a href=#102 id=102 data-nosnippet>102</a>}
-<a href=#103 id=103 data-nosnippet>103</a>
-<a href=#104 id=104 data-nosnippet>104</a><span class="doccomment">/// Publisher and product, with `version or later` when given.
-<a href=#105 id=105 data-nosnippet>105</a></span><span class="attr">#[must_use]
-<a href=#106 id=106 data-nosnippet>106</a></span><span class="kw">pub fn </span>publisher_tree(publisher: <span class="kw-2">&amp;</span>str, product: <span class="kw-2">&amp;</span>str, min_version: <span class="prelude-ty">Option</span>&lt;<span class="kw-2">&amp;</span>str&gt;) -&gt; Match {
-<a href=#107 id=107 data-nosnippet>107</a>    <span class="kw">let </span><span class="kw-2">mut </span>all = <span class="macro">vec!</span>[
-<a href=#108 id=108 data-nosnippet>108</a>        Match::Criterion(Criterion::new(
-<a href=#109 id=109 data-nosnippet>109</a>            Field::SignerPublisher,
-<a href=#110 id=110 data-nosnippet>110</a>            Operator::Equals,
-<a href=#111 id=111 data-nosnippet>111</a>            [publisher],
-<a href=#112 id=112 data-nosnippet>112</a>        )),
-<a href=#113 id=113 data-nosnippet>113</a>        Match::Criterion(Criterion::new(
-<a href=#114 id=114 data-nosnippet>114</a>            Field::MetaProductName,
-<a href=#115 id=115 data-nosnippet>115</a>            Operator::Equals,
-<a href=#116 id=116 data-nosnippet>116</a>            [product],
-<a href=#117 id=117 data-nosnippet>117</a>        )),
-<a href=#118 id=118 data-nosnippet>118</a>    ];
-<a href=#119 id=119 data-nosnippet>119</a>    <span class="kw">if let </span><span class="prelude-val">Some</span>(v) = min_version {
-<a href=#120 id=120 data-nosnippet>120</a>        all.push(Match::Criterion(Criterion::new(
-<a href=#121 id=121 data-nosnippet>121</a>            Field::MetaFileVersion,
-<a href=#122 id=122 data-nosnippet>122</a>            Operator::VersionGe,
-<a href=#123 id=123 data-nosnippet>123</a>            [v],
-<a href=#124 id=124 data-nosnippet>124</a>        )));
-<a href=#125 id=125 data-nosnippet>125</a>    }
-<a href=#126 id=126 data-nosnippet>126</a>    Match::All(all)
-<a href=#127 id=127 data-nosnippet>127</a>}
-<a href=#128 id=128 data-nosnippet>128</a>
-<a href=#129 id=129 data-nosnippet>129</a><span class="doccomment">/// Wraps `rules` in a policy with one allowlist and validates it.
-<a href=#130 id=130 data-nosnippet>130</a>///
-<a href=#131 id=131 data-nosnippet>131</a>/// # Errors
-<a href=#132 id=132 data-nosnippet>132</a>///
-<a href=#133 id=133 data-nosnippet>133</a>/// The validation messages.
-<a href=#134 id=134 data-nosnippet>134</a></span><span class="kw">pub fn </span>validate(rules: <span class="kw-2">&amp;</span>[Rule]) -&gt; <span class="prelude-ty">Result</span>&lt;ValidatedPolicy, Vec&lt;String&gt;&gt; {
-<a href=#135 id=135 data-nosnippet>135</a>    <span class="comment">// Fixed IDs: this document exists only to be checked.
-<a href=#136 id=136 data-nosnippet>136</a>    </span><span class="kw">let </span>doc = <span class="macro">json!</span>({
-<a href=#137 id=137 data-nosnippet>137</a>        <span class="string">"schema_version"</span>: <span class="string">"1.0.0"</span>,
-<a href=#138 id=138 data-nosnippet>138</a>        <span class="string">"policy"</span>: {
-<a href=#139 id=139 data-nosnippet>139</a>            <span class="string">"id"</span>: <span class="string">"01900000-0000-7000-8000-00000000c0de"</span>,
-<a href=#140 id=140 data-nosnippet>140</a>            <span class="string">"name"</span>: <span class="string">"Recommendation check"</span>,
-<a href=#141 id=141 data-nosnippet>141</a>            <span class="string">"revision"</span>: <span class="number">1</span>,
-<a href=#142 id=142 data-nosnippet>142</a>            <span class="string">"mode"</span>: <span class="string">"enforce"</span>,
-<a href=#143 id=143 data-nosnippet>143</a>            <span class="string">"rule_sets"</span>: [<span class="string">"01900000-0000-7000-8000-00000000c0df"</span>],
-<a href=#144 id=144 data-nosnippet>144</a>        },
-<a href=#145 id=145 data-nosnippet>145</a>        <span class="string">"rule_sets"</span>: [{
-<a href=#146 id=146 data-nosnippet>146</a>            <span class="string">"id"</span>: <span class="string">"01900000-0000-7000-8000-00000000c0df"</span>,
-<a href=#147 id=147 data-nosnippet>147</a>            <span class="string">"name"</span>: <span class="string">"Recommended rules"</span>,
-<a href=#148 id=148 data-nosnippet>148</a>            <span class="string">"kind"</span>: <span class="string">"allowlist"</span>,
-<a href=#149 id=149 data-nosnippet>149</a>            <span class="string">"rules"</span>: rules,
-<a href=#150 id=150 data-nosnippet>150</a>        }],
-<a href=#151 id=151 data-nosnippet>151</a>    });
-<a href=#152 id=152 data-nosnippet>152</a>    <span class="kw">let </span>doc: PolicyDocument = serde_json::from_value(doc).map_err(|e| <span class="macro">vec!</span>[e.to_string()])<span class="question-mark">?</span>;
-<a href=#153 id=153 data-nosnippet>153</a>    doc.validate()
-<a href=#154 id=154 data-nosnippet>154</a>        .map_err(|errs| errs.into_iter().map(|e| e.to_string()).collect())
-<a href=#155 id=155 data-nosnippet>155</a>}
-<a href=#156 id=156 data-nosnippet>156</a>
-<a href=#157 id=157 data-nosnippet>157</a><span class="doccomment">/// Whether `policy` allows a file with these facts, as enforce mode sees it.
-<a href=#158 id=158 data-nosnippet>158</a></span><span class="attr">#[must_use]
-<a href=#159 id=159 data-nosnippet>159</a></span><span class="kw">pub fn </span>allows(evaluator: <span class="kw-2">&amp;</span>Evaluator&lt;<span class="lifetime">'_</span>&gt;, f: <span class="kw-2">&amp;</span>FileFacts, path: <span class="prelude-ty">Option</span>&lt;<span class="kw-2">&amp;</span>str&gt;) -&gt; bool {
-<a href=#160 id=160 data-nosnippet>160</a>    <span class="kw">let </span><span class="prelude-val">Some</span>(object_type) = object_type(f) <span class="kw">else </span>{
-<a href=#161 id=161 data-nosnippet>161</a>        <span class="kw">return </span><span class="bool-val">false</span>;
-<a href=#162 id=162 data-nosnippet>162</a>    };
-<a href=#163 id=163 data-nosnippet>163</a>    <span class="kw">let </span>facts = object_facts(f, path);
-<a href=#164 id=164 data-nosnippet>164</a>    <span class="kw">let </span>variables = PathVariables::default();
-<a href=#165 id=165 data-nosnippet>165</a>    <span class="kw">let </span>context = EvaluationContext::default();
-<a href=#166 id=166 data-nosnippet>166</a>    <span class="kw">let </span>subject = Subject {
-<a href=#167 id=167 data-nosnippet>167</a>        object_type,
-<a href=#168 id=168 data-nosnippet>168</a>        facts: <span class="kw-2">&amp;</span>facts,
-<a href=#169 id=169 data-nosnippet>169</a>        variables: <span class="kw-2">&amp;</span>variables,
-<a href=#170 id=170 data-nosnippet>170</a>        context: <span class="kw-2">&amp;</span>context,
-<a href=#171 id=171 data-nosnippet>171</a>    };
-<a href=#172 id=172 data-nosnippet>172</a>    evaluator.evaluate(<span class="kw-2">&amp;</span>subject, TraceId([<span class="number">0</span>; <span class="number">16</span>])).outcome() == Outcome::Allowed
-<a href=#173 id=173 data-nosnippet>173</a>}
+<a href=#68 id=68 data-nosnippet>68</a>    <span class="kw">if let </span><span class="prelude-val">Some</span>(pfn) = f.pfn.as_ref().filter(|<span class="kw">_</span>| f.package_verified) {
+<a href=#69 id=69 data-nosnippet>69</a>        o.set(Field::PackageFamilyName, pfn.clone());
+<a href=#70 id=70 data-nosnippet>70</a>    }
+<a href=#71 id=71 data-nosnippet>71</a>    o.signers = f.publisher.as_ref().map(|p| {
+<a href=#72 id=72 data-nosnippet>72</a>        <span class="kw">let </span><span class="kw-2">mut </span>s = SignerFact::new(SignerStatus::Valid, SignatureSource::Embedded);
+<a href=#73 id=73 data-nosnippet>73</a>        s.publisher = <span class="prelude-val">Some</span>(p.clone());
+<a href=#74 id=74 data-nosnippet>74</a>        s.details.leaf_tbs_hash.clone_from(<span class="kw-2">&amp;</span>f.signer_tbs);
+<a href=#75 id=75 data-nosnippet>75</a>        <span class="macro">vec!</span>[s]
+<a href=#76 id=76 data-nosnippet>76</a>    });
+<a href=#77 id=77 data-nosnippet>77</a>    <span class="kw">if let </span><span class="prelude-val">Some</span>(p) = path {
+<a href=#78 id=78 data-nosnippet>78</a>        o.path = <span class="prelude-val">Some</span>(
+<a href=#79 id=79 data-nosnippet>79</a>            PathFact::new(p, <span class="kw-2">&amp;</span>VolumeMap::default())
+<a href=#80 id=80 data-nosnippet>80</a>                .with_volume(VolumeKind::Fixed)
+<a href=#81 id=81 data-nosnippet>81</a>                .with_user_writable(<span class="bool-val">false</span>),
+<a href=#82 id=82 data-nosnippet>82</a>        );
+<a href=#83 id=83 data-nosnippet>83</a>    }
+<a href=#84 id=84 data-nosnippet>84</a>    o
+<a href=#85 id=85 data-nosnippet>85</a>}
+<a href=#86 id=86 data-nosnippet>86</a>
+<a href=#87 id=87 data-nosnippet>87</a><span class="doccomment">/// A path the draft may use: a drive path whose keys are reliable, on a
+<a href=#88 id=88 data-nosnippet>88</a>/// fixed disk users cannot write. Returns the normalised text.
+<a href=#89 id=89 data-nosnippet>89</a></span><span class="attr">#[must_use]
+<a href=#90 id=90 data-nosnippet>90</a></span><span class="kw">pub fn </span>safe_path(raw: <span class="kw-2">&amp;</span>str) -&gt; <span class="prelude-ty">Option</span>&lt;String&gt; {
+<a href=#91 id=91 data-nosnippet>91</a>    <span class="kw">let </span>fact = PathFact::new(raw, <span class="kw-2">&amp;</span>VolumeMap::default())
+<a href=#92 id=92 data-nosnippet>92</a>        .with_volume(VolumeKind::Fixed)
+<a href=#93 id=93 data-nosnippet>93</a>        .with_user_writable(<span class="bool-val">false</span>);
+<a href=#94 id=94 data-nosnippet>94</a>    (fact.acl_proven() &amp;&amp; fact.keys_reliable()).then(|| fact.path.as_str().to_owned())
+<a href=#95 id=95 data-nosnippet>95</a>}
+<a href=#96 id=96 data-nosnippet>96</a>
+<a href=#97 id=97 data-nosnippet>97</a><span class="doccomment">/// `field equals values`, in chunks of at most [`MAX_VALUES`], one match
+<a href=#98 id=98 data-nosnippet>98</a>/// tree per chunk.
+<a href=#99 id=99 data-nosnippet>99</a></span><span class="attr">#[must_use]
+<a href=#100 id=100 data-nosnippet>100</a></span><span class="kw">pub fn </span>equals_chunks(field: Field, values: <span class="kw-2">&amp;</span>[String]) -&gt; Vec&lt;Match&gt; {
+<a href=#101 id=101 data-nosnippet>101</a>    values
+<a href=#102 id=102 data-nosnippet>102</a>        .chunks(MAX_VALUES)
+<a href=#103 id=103 data-nosnippet>103</a>        .map(|c| Match::Criterion(Criterion::new(field, Operator::Equals, c.iter().cloned())))
+<a href=#104 id=104 data-nosnippet>104</a>        .collect()
+<a href=#105 id=105 data-nosnippet>105</a>}
+<a href=#106 id=106 data-nosnippet>106</a>
+<a href=#107 id=107 data-nosnippet>107</a><span class="doccomment">/// Publisher and product, with `version or later` when given.
+<a href=#108 id=108 data-nosnippet>108</a></span><span class="attr">#[must_use]
+<a href=#109 id=109 data-nosnippet>109</a></span><span class="kw">pub fn </span>publisher_tree(publisher: <span class="kw-2">&amp;</span>str, product: <span class="kw-2">&amp;</span>str, min_version: <span class="prelude-ty">Option</span>&lt;<span class="kw-2">&amp;</span>str&gt;) -&gt; Match {
+<a href=#110 id=110 data-nosnippet>110</a>    <span class="kw">let </span><span class="kw-2">mut </span>all = <span class="macro">vec!</span>[
+<a href=#111 id=111 data-nosnippet>111</a>        Match::Criterion(Criterion::new(
+<a href=#112 id=112 data-nosnippet>112</a>            Field::SignerPublisher,
+<a href=#113 id=113 data-nosnippet>113</a>            Operator::Equals,
+<a href=#114 id=114 data-nosnippet>114</a>            [publisher],
+<a href=#115 id=115 data-nosnippet>115</a>        )),
+<a href=#116 id=116 data-nosnippet>116</a>        Match::Criterion(Criterion::new(
+<a href=#117 id=117 data-nosnippet>117</a>            Field::MetaProductName,
+<a href=#118 id=118 data-nosnippet>118</a>            Operator::Equals,
+<a href=#119 id=119 data-nosnippet>119</a>            [product],
+<a href=#120 id=120 data-nosnippet>120</a>        )),
+<a href=#121 id=121 data-nosnippet>121</a>    ];
+<a href=#122 id=122 data-nosnippet>122</a>    <span class="kw">if let </span><span class="prelude-val">Some</span>(v) = min_version {
+<a href=#123 id=123 data-nosnippet>123</a>        all.push(Match::Criterion(Criterion::new(
+<a href=#124 id=124 data-nosnippet>124</a>            Field::MetaFileVersion,
+<a href=#125 id=125 data-nosnippet>125</a>            Operator::VersionGe,
+<a href=#126 id=126 data-nosnippet>126</a>            [v],
+<a href=#127 id=127 data-nosnippet>127</a>        )));
+<a href=#128 id=128 data-nosnippet>128</a>    }
+<a href=#129 id=129 data-nosnippet>129</a>    Match::All(all)
+<a href=#130 id=130 data-nosnippet>130</a>}
+<a href=#131 id=131 data-nosnippet>131</a>
+<a href=#132 id=132 data-nosnippet>132</a><span class="doccomment">/// Wraps `rules` in a policy with one allowlist and validates it.
+<a href=#133 id=133 data-nosnippet>133</a>///
+<a href=#134 id=134 data-nosnippet>134</a>/// # Errors
+<a href=#135 id=135 data-nosnippet>135</a>///
+<a href=#136 id=136 data-nosnippet>136</a>/// The validation messages.
+<a href=#137 id=137 data-nosnippet>137</a></span><span class="kw">pub fn </span>validate(rules: <span class="kw-2">&amp;</span>[Rule]) -&gt; <span class="prelude-ty">Result</span>&lt;ValidatedPolicy, Vec&lt;String&gt;&gt; {
+<a href=#138 id=138 data-nosnippet>138</a>    <span class="comment">// Fixed IDs: this document exists only to be checked.
+<a href=#139 id=139 data-nosnippet>139</a>    </span><span class="kw">let </span>doc = <span class="macro">json!</span>({
+<a href=#140 id=140 data-nosnippet>140</a>        <span class="string">"schema_version"</span>: <span class="string">"1.0.0"</span>,
+<a href=#141 id=141 data-nosnippet>141</a>        <span class="string">"policy"</span>: {
+<a href=#142 id=142 data-nosnippet>142</a>            <span class="string">"id"</span>: <span class="string">"01900000-0000-7000-8000-00000000c0de"</span>,
+<a href=#143 id=143 data-nosnippet>143</a>            <span class="string">"name"</span>: <span class="string">"Recommendation check"</span>,
+<a href=#144 id=144 data-nosnippet>144</a>            <span class="string">"revision"</span>: <span class="number">1</span>,
+<a href=#145 id=145 data-nosnippet>145</a>            <span class="string">"mode"</span>: <span class="string">"enforce"</span>,
+<a href=#146 id=146 data-nosnippet>146</a>            <span class="string">"rule_sets"</span>: [<span class="string">"01900000-0000-7000-8000-00000000c0df"</span>],
+<a href=#147 id=147 data-nosnippet>147</a>        },
+<a href=#148 id=148 data-nosnippet>148</a>        <span class="string">"rule_sets"</span>: [{
+<a href=#149 id=149 data-nosnippet>149</a>            <span class="string">"id"</span>: <span class="string">"01900000-0000-7000-8000-00000000c0df"</span>,
+<a href=#150 id=150 data-nosnippet>150</a>            <span class="string">"name"</span>: <span class="string">"Recommended rules"</span>,
+<a href=#151 id=151 data-nosnippet>151</a>            <span class="string">"kind"</span>: <span class="string">"allowlist"</span>,
+<a href=#152 id=152 data-nosnippet>152</a>            <span class="string">"rules"</span>: rules,
+<a href=#153 id=153 data-nosnippet>153</a>        }],
+<a href=#154 id=154 data-nosnippet>154</a>    });
+<a href=#155 id=155 data-nosnippet>155</a>    <span class="kw">let </span>doc: PolicyDocument = serde_json::from_value(doc).map_err(|e| <span class="macro">vec!</span>[e.to_string()])<span class="question-mark">?</span>;
+<a href=#156 id=156 data-nosnippet>156</a>    doc.validate()
+<a href=#157 id=157 data-nosnippet>157</a>        .map_err(|errs| errs.into_iter().map(|e| e.to_string()).collect())
+<a href=#158 id=158 data-nosnippet>158</a>}
+<a href=#159 id=159 data-nosnippet>159</a>
+<a href=#160 id=160 data-nosnippet>160</a><span class="doccomment">/// Whether `policy` allows a file with these facts, as enforce mode sees it.
+<a href=#161 id=161 data-nosnippet>161</a></span><span class="attr">#[must_use]
+<a href=#162 id=162 data-nosnippet>162</a></span><span class="kw">pub fn </span>allows(evaluator: <span class="kw-2">&amp;</span>Evaluator&lt;<span class="lifetime">'_</span>&gt;, f: <span class="kw-2">&amp;</span>FileFacts, path: <span class="prelude-ty">Option</span>&lt;<span class="kw-2">&amp;</span>str&gt;) -&gt; bool {
+<a href=#163 id=163 data-nosnippet>163</a>    <span class="kw">let </span><span class="prelude-val">Some</span>(object_type) = object_type(f) <span class="kw">else </span>{
+<a href=#164 id=164 data-nosnippet>164</a>        <span class="kw">return </span><span class="bool-val">false</span>;
+<a href=#165 id=165 data-nosnippet>165</a>    };
+<a href=#166 id=166 data-nosnippet>166</a>    <span class="kw">let </span>facts = object_facts(f, path);
+<a href=#167 id=167 data-nosnippet>167</a>    <span class="kw">let </span>variables = PathVariables::default();
+<a href=#168 id=168 data-nosnippet>168</a>    <span class="kw">let </span>context = EvaluationContext::default();
+<a href=#169 id=169 data-nosnippet>169</a>    <span class="kw">let </span>subject = Subject {
+<a href=#170 id=170 data-nosnippet>170</a>        object_type,
+<a href=#171 id=171 data-nosnippet>171</a>        facts: <span class="kw-2">&amp;</span>facts,
+<a href=#172 id=172 data-nosnippet>172</a>        variables: <span class="kw-2">&amp;</span>variables,
+<a href=#173 id=173 data-nosnippet>173</a>        context: <span class="kw-2">&amp;</span>context,
+<a href=#174 id=174 data-nosnippet>174</a>    };
+<a href=#175 id=175 data-nosnippet>175</a>    evaluator.evaluate(<span class="kw-2">&amp;</span>subject, TraceId([<span class="number">0</span>; <span class="number">16</span>])).outcome() == Outcome::Allowed
+<a href=#176 id=176 data-nosnippet>176</a>}
 </code></pre></div></section></main></body></html>

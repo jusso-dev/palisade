@@ -1178,37 +1178,37 @@
 <a href=#1178 id=1178 data-nosnippet>1178</a>        <span class="kw">if </span>!<span class="self">self</span>.limit.allows(now, <span class="self">self</span>.policy.max_files_per_hour) {
 <a href=#1179 id=1179 data-nosnippet>1179</a>            <span class="kw">return </span><span class="prelude-val">Err</span>(RefusalReason::RateLimited);
 <a href=#1180 id=1180 data-nosnippet>1180</a>        }
-<a href=#1181 id=1181 data-nosnippet>1181</a>        <span class="comment">// The hint is checked against the exclusions before it is opened.
-<a href=#1182 id=1182 data-nosnippet>1182</a>        </span><span class="kw">let </span>hint = request
-<a href=#1183 id=1183 data-nosnippet>1183</a>            .path_hint
-<a href=#1184 id=1184 data-nosnippet>1184</a>            .as_ref()
-<a href=#1185 id=1185 data-nosnippet>1185</a>            .map(Text::as_str)
-<a href=#1186 id=1186 data-nosnippet>1186</a>            .filter(|h| !<span class="self">self</span>.policy.excluded(h));
-<a href=#1187 id=1187 data-nosnippet>1187</a>        <span class="kw">let </span>found = <span class="self">self</span>.files.locate(<span class="kw-2">&amp;</span>request.sha256, hint).ok_or(
-<a href=#1188 id=1188 data-nosnippet>1188</a>            <span class="kw">if </span>request.path_hint.is_some() &amp;&amp; hint.is_none() {
-<a href=#1189 id=1189 data-nosnippet>1189</a>                RefusalReason::Excluded
-<a href=#1190 id=1190 data-nosnippet>1190</a>            } <span class="kw">else </span>{
-<a href=#1191 id=1191 data-nosnippet>1191</a>                RefusalReason::NotFound
-<a href=#1192 id=1192 data-nosnippet>1192</a>            },
-<a href=#1193 id=1193 data-nosnippet>1193</a>        )<span class="question-mark">?</span>;
-<a href=#1194 id=1194 data-nosnippet>1194</a>        <span class="kw">if </span><span class="self">self</span>.policy.excluded(<span class="kw-2">&amp;</span>found.path) {
-<a href=#1195 id=1195 data-nosnippet>1195</a>            <span class="kw">return </span><span class="prelude-val">Err</span>(RefusalReason::Excluded);
-<a href=#1196 id=1196 data-nosnippet>1196</a>        }
-<a href=#1197 id=1197 data-nosnippet>1197</a>        <span class="kw">if </span>!<span class="self">self</span>.policy.kind_allowed(found.executable) {
-<a href=#1198 id=1198 data-nosnippet>1198</a>            <span class="kw">return </span><span class="prelude-val">Err</span>(RefusalReason::NotAllowed);
-<a href=#1199 id=1199 data-nosnippet>1199</a>        }
-<a href=#1200 id=1200 data-nosnippet>1200</a>        <span class="kw">if </span>found.size &gt; <span class="self">self</span>.policy.size_limit(request.size_limit()) {
-<a href=#1201 id=1201 data-nosnippet>1201</a>            <span class="kw">return </span><span class="prelude-val">Err</span>(RefusalReason::TooLarge);
-<a href=#1202 id=1202 data-nosnippet>1202</a>        }
-<a href=#1203 id=1203 data-nosnippet>1203</a>        <span class="kw">let </span>file = <span class="self">self
-<a href=#1204 id=1204 data-nosnippet>1204</a>            </span>.files
-<a href=#1205 id=1205 data-nosnippet>1205</a>            .open(<span class="kw-2">&amp;</span>found.path)
-<a href=#1206 id=1206 data-nosnippet>1206</a>            .map_err(|<span class="kw">_</span>| RefusalReason::Unreadable)<span class="question-mark">?</span>;
-<a href=#1207 id=1207 data-nosnippet>1207</a>        <span class="kw">match </span>file.final_path() {
-<a href=#1208 id=1208 data-nosnippet>1208</a>            <span class="prelude-val">Some</span>(p) <span class="kw">if </span>!<span class="self">self</span>.policy.excluded(<span class="kw-2">&amp;</span>p) =&gt; {}
-<a href=#1209 id=1209 data-nosnippet>1209</a>            <span class="kw">_ </span>=&gt; <span class="kw">return </span><span class="prelude-val">Err</span>(RefusalReason::Excluded),
-<a href=#1210 id=1210 data-nosnippet>1210</a>        }
-<a href=#1211 id=1211 data-nosnippet>1211</a>        <span class="prelude-val">Ok</span>((found, file))
+<a href=#1181 id=1181 data-nosnippet>1181</a>        <span class="kw">let </span>hint = request.path_hint.as_ref().map(Text::as_str);
+<a href=#1182 id=1182 data-nosnippet>1182</a>        <span class="kw">if </span>hint.is_some_and(|p| <span class="self">self</span>.policy.excluded(p)) {
+<a href=#1183 id=1183 data-nosnippet>1183</a>            <span class="kw">return </span><span class="prelude-val">Err</span>(RefusalReason::Excluded);
+<a href=#1184 id=1184 data-nosnippet>1184</a>        }
+<a href=#1185 id=1185 data-nosnippet>1185</a>        <span class="kw">let </span>found = <span class="self">self
+<a href=#1186 id=1186 data-nosnippet>1186</a>            </span>.files
+<a href=#1187 id=1187 data-nosnippet>1187</a>            .locate(<span class="kw-2">&amp;</span>request.sha256, hint)
+<a href=#1188 id=1188 data-nosnippet>1188</a>            .ok_or(RefusalReason::NotFound)<span class="question-mark">?</span>;
+<a href=#1189 id=1189 data-nosnippet>1189</a>        <span class="kw">if </span><span class="self">self</span>.policy.excluded(<span class="kw-2">&amp;</span>found.path) {
+<a href=#1190 id=1190 data-nosnippet>1190</a>            <span class="kw">return </span><span class="prelude-val">Err</span>(RefusalReason::Excluded);
+<a href=#1191 id=1191 data-nosnippet>1191</a>        }
+<a href=#1192 id=1192 data-nosnippet>1192</a>        <span class="kw">if </span>!<span class="self">self</span>.policy.kind_allowed(found.executable) {
+<a href=#1193 id=1193 data-nosnippet>1193</a>            <span class="kw">return </span><span class="prelude-val">Err</span>(RefusalReason::NotAllowed);
+<a href=#1194 id=1194 data-nosnippet>1194</a>        }
+<a href=#1195 id=1195 data-nosnippet>1195</a>        <span class="kw">if </span>found.size &gt; <span class="self">self</span>.policy.size_limit(request.size_limit()) {
+<a href=#1196 id=1196 data-nosnippet>1196</a>            <span class="kw">return </span><span class="prelude-val">Err</span>(RefusalReason::TooLarge);
+<a href=#1197 id=1197 data-nosnippet>1197</a>        }
+<a href=#1198 id=1198 data-nosnippet>1198</a>        <span class="kw">let </span>file = <span class="self">self
+<a href=#1199 id=1199 data-nosnippet>1199</a>            </span>.files
+<a href=#1200 id=1200 data-nosnippet>1200</a>            .open(<span class="kw-2">&amp;</span>found.path)
+<a href=#1201 id=1201 data-nosnippet>1201</a>            .map_err(|<span class="kw">_</span>| RefusalReason::Unreadable)<span class="question-mark">?</span>;
+<a href=#1202 id=1202 data-nosnippet>1202</a>        <span class="self">self</span>.check_open_path(file.as_ref())<span class="question-mark">?</span>;
+<a href=#1203 id=1203 data-nosnippet>1203</a>        <span class="prelude-val">Ok</span>((found, file))
+<a href=#1204 id=1204 data-nosnippet>1204</a>    }
+<a href=#1205 id=1205 data-nosnippet>1205</a>
+<a href=#1206 id=1206 data-nosnippet>1206</a>    <span class="kw">fn </span>check_open_path(<span class="kw-2">&amp;</span><span class="self">self</span>, file: <span class="kw-2">&amp;</span><span class="kw">dyn </span>OpenedFile) -&gt; <span class="prelude-ty">Result</span>&lt;(), RefusalReason&gt; {
+<a href=#1207 id=1207 data-nosnippet>1207</a>        <span class="kw">if </span>file.final_path().is_some_and(|p| !<span class="self">self</span>.policy.excluded(<span class="kw-2">&amp;</span>p)) {
+<a href=#1208 id=1208 data-nosnippet>1208</a>            <span class="prelude-val">Ok</span>(())
+<a href=#1209 id=1209 data-nosnippet>1209</a>        } <span class="kw">else </span>{
+<a href=#1210 id=1210 data-nosnippet>1210</a>            <span class="prelude-val">Err</span>(RefusalReason::Excluded)
+<a href=#1211 id=1211 data-nosnippet>1211</a>        }
 <a href=#1212 id=1212 data-nosnippet>1212</a>    }
 <a href=#1213 id=1213 data-nosnippet>1213</a>
 <a href=#1214 id=1214 data-nosnippet>1214</a>    <span class="kw">async fn </span>refuse(
@@ -1252,119 +1252,127 @@
 <a href=#1252 id=1252 data-nosnippet>1252</a>            <span class="prelude-val">Ok</span>(<span class="kw">_</span>) =&gt; <span class="kw">return </span><span class="prelude-val">Ok</span>(SendResult::Refuse(RefusalReason::HashMismatch)),
 <a href=#1253 id=1253 data-nosnippet>1253</a>            <span class="prelude-val">Err</span>(<span class="kw">_</span>) =&gt; <span class="kw">return </span><span class="prelude-val">Ok</span>(SendResult::Refuse(RefusalReason::Unreadable)),
 <a href=#1254 id=1254 data-nosnippet>1254</a>        };
-<a href=#1255 id=1255 data-nosnippet>1255</a>        <span class="comment">// Notify only for a verified, permitted file and before the first request.
-<a href=#1256 id=1256 data-nosnippet>1256</a>        // A resumed attempt may have different interactive users.
-<a href=#1257 id=1257 data-nosnippet>1257</a>        </span><span class="kw">if let </span><span class="prelude-val">Some</span>(reason) = <span class="self">self</span>.policy.pre_check()
-<a href=#1258 id=1258 data-nosnippet>1258</a>            &amp;&amp; !<span class="self">self</span>.files.notify_upload()
-<a href=#1259 id=1259 data-nosnippet>1259</a>        {
-<a href=#1260 id=1260 data-nosnippet>1260</a>            <span class="kw">return </span><span class="prelude-val">Ok</span>(SendResult::Refuse(reason));
-<a href=#1261 id=1261 data-nosnippet>1261</a>        }
-<a href=#1262 id=1262 data-nosnippet>1262</a>        <span class="kw">let </span>chunk = |offset: u64, data: Vec&lt;u8&gt;| -&gt; <span class="prelude-ty">Result</span>&lt;FileChunk, SyncError&gt; {
-<a href=#1263 id=1263 data-nosnippet>1263</a>            <span class="prelude-val">Ok</span>(FileChunk {
-<a href=#1264 id=1264 data-nosnippet>1264</a>                request_id: request.id,
-<a href=#1265 id=1265 data-nosnippet>1265</a>                sha256: request.sha256,
-<a href=#1266 id=1266 data-nosnippet>1266</a>                total_size: found.size,
-<a href=#1267 id=1267 data-nosnippet>1267</a>                offset,
-<a href=#1268 id=1268 data-nosnippet>1268</a>                data: Base64::new(data).map_err(|<span class="kw">_</span>| SyncError::BadReply)<span class="question-mark">?</span>,
-<a href=#1269 id=1269 data-nosnippet>1269</a>            })
-<a href=#1270 id=1270 data-nosnippet>1270</a>        };
-<a href=#1271 id=1271 data-nosnippet>1271</a>        <span class="comment">// Where the server stands: an empty chunk at 0.
-<a href=#1272 id=1272 data-nosnippet>1272</a>        </span><span class="kw">let </span><span class="kw-2">mut </span>reply = transport.chunk(<span class="kw-2">&amp;</span>chunk(<span class="number">0</span>, Vec::new())<span class="question-mark">?</span>).<span class="kw">await</span><span class="question-mark">?</span>;
-<a href=#1273 id=1273 data-nosnippet>1273</a>        <span class="kw">let </span><span class="kw-2">mut </span>sent = <span class="number">0u64</span>;
-<a href=#1274 id=1274 data-nosnippet>1274</a>        <span class="kw">let </span><span class="kw-2">mut </span>buf = <span class="macro">vec!</span>[<span class="number">0u8</span>; CHUNK_LEN];
-<a href=#1275 id=1275 data-nosnippet>1275</a>        <span class="kw">loop </span>{
-<a href=#1276 id=1276 data-nosnippet>1276</a>            <span class="kw">match </span>reply.state {
-<a href=#1277 id=1277 data-nosnippet>1277</a>                UploadState::Verified =&gt; <span class="kw">return </span><span class="prelude-val">Ok</span>(SendResult::Done(sent)),
-<a href=#1278 id=1278 data-nosnippet>1278</a>                UploadState::HashMismatch =&gt; <span class="kw">return </span><span class="prelude-val">Ok</span>(SendResult::ServerMismatch),
-<a href=#1279 id=1279 data-nosnippet>1279</a>                UploadState::Partial =&gt; {}
-<a href=#1280 id=1280 data-nosnippet>1280</a>            }
-<a href=#1281 id=1281 data-nosnippet>1281</a>            <span class="kw">let </span>offset = reply.next_offset;
-<a href=#1282 id=1282 data-nosnippet>1282</a>            <span class="kw">if </span>offset &gt;= found.size {
-<a href=#1283 id=1283 data-nosnippet>1283</a>                <span class="comment">// Partial with everything sent cannot happen with a
-<a href=#1284 id=1284 data-nosnippet>1284</a>                // conforming server; stop rather than loop.
-<a href=#1285 id=1285 data-nosnippet>1285</a>                </span><span class="kw">return </span><span class="prelude-val">Err</span>(SyncError::BadReply);
-<a href=#1286 id=1286 data-nosnippet>1286</a>            }
-<a href=#1287 id=1287 data-nosnippet>1287</a>            <span class="comment">// The whole hashed chunk holding `offset` is read and checked,
-<a href=#1288 id=1288 data-nosnippet>1288</a>            // and sent from `offset` on (the server may stand mid-chunk).
-<a href=#1289 id=1289 data-nosnippet>1289</a>            </span><span class="kw">let </span>index = offset / CHUNK_LEN <span class="kw">as </span>u64;
-<a href=#1290 id=1290 data-nosnippet>1290</a>            <span class="kw">let </span>start = index * CHUNK_LEN <span class="kw">as </span>u64;
-<a href=#1291 id=1291 data-nosnippet>1291</a>            <span class="kw">let </span>want = usize::try_from((found.size - start).min(CHUNK_LEN <span class="kw">as </span>u64))
-<a href=#1292 id=1292 data-nosnippet>1292</a>                .map_err(|<span class="kw">_</span>| SyncError::BadReply)<span class="question-mark">?</span>;
-<a href=#1293 id=1293 data-nosnippet>1293</a>            <span class="kw">let </span>skip = usize::try_from(offset - start).map_err(|<span class="kw">_</span>| SyncError::BadReply)<span class="question-mark">?</span>;
-<a href=#1294 id=1294 data-nosnippet>1294</a>            <span class="kw">let </span>data = buf.get_mut(..want).ok_or(SyncError::BadReply)<span class="question-mark">?</span>;
-<a href=#1295 id=1295 data-nosnippet>1295</a>            read_exact_at(file, start, data)
-<a href=#1296 id=1296 data-nosnippet>1296</a>                .map_err(|<span class="kw">_</span>| SyncError::Transport(<span class="string">"the file could not be read"</span>.to_owned()))<span class="question-mark">?</span>;
-<a href=#1297 id=1297 data-nosnippet>1297</a>            <span class="kw">let </span>expected = usize::try_from(index)
-<a href=#1298 id=1298 data-nosnippet>1298</a>                .ok()
-<a href=#1299 id=1299 data-nosnippet>1299</a>                .and_then(|i| digests.get(i))
-<a href=#1300 id=1300 data-nosnippet>1300</a>                .ok_or(SyncError::BadReply)<span class="question-mark">?</span>;
-<a href=#1301 id=1301 data-nosnippet>1301</a>            <span class="kw">if </span>repo::content_sha256(data) != <span class="kw-2">*</span>expected {
-<a href=#1302 id=1302 data-nosnippet>1302</a>                <span class="kw">return </span><span class="prelude-val">Ok</span>(SendResult::Refuse(RefusalReason::HashMismatch));
-<a href=#1303 id=1303 data-nosnippet>1303</a>            }
-<a href=#1304 id=1304 data-nosnippet>1304</a>            <span class="kw">let </span>data = data.get(skip..).ok_or(SyncError::BadReply)<span class="question-mark">?</span>;
-<a href=#1305 id=1305 data-nosnippet>1305</a>            <span class="kw">let </span>n = data.len();
-<a href=#1306 id=1306 data-nosnippet>1306</a>            <span class="kw">let </span>next = transport.chunk(<span class="kw-2">&amp;</span>chunk(offset, data.to_vec())<span class="question-mark">?</span>).<span class="kw">await</span><span class="question-mark">?</span>;
-<a href=#1307 id=1307 data-nosnippet>1307</a>            <span class="kw">if </span>next.state == UploadState::Partial &amp;&amp; next.next_offset &lt;= offset {
-<a href=#1308 id=1308 data-nosnippet>1308</a>                <span class="comment">// No progress: the server refuses to move forward.
-<a href=#1309 id=1309 data-nosnippet>1309</a>                </span><span class="kw">return </span><span class="prelude-val">Err</span>(SyncError::BadReply);
-<a href=#1310 id=1310 data-nosnippet>1310</a>            }
-<a href=#1311 id=1311 data-nosnippet>1311</a>            sent = sent.saturating_add(u64::try_from(n).unwrap_or(u64::MAX));
-<a href=#1312 id=1312 data-nosnippet>1312</a>            reply = next;
-<a href=#1313 id=1313 data-nosnippet>1313</a>        }
-<a href=#1314 id=1314 data-nosnippet>1314</a>    }
-<a href=#1315 id=1315 data-nosnippet>1315</a>}
-<a href=#1316 id=1316 data-nosnippet>1316</a>
-<a href=#1317 id=1317 data-nosnippet>1317</a><span class="kw">fn </span>read_exact_at(file: <span class="kw-2">&amp;mut </span><span class="kw">dyn </span>OpenedFile, offset: u64, buf: <span class="kw-2">&amp;mut </span>[u8]) -&gt; std::io::Result&lt;usize&gt; {
-<a href=#1318 id=1318 data-nosnippet>1318</a>    <span class="kw">let </span><span class="kw-2">mut </span>filled = <span class="number">0usize</span>;
-<a href=#1319 id=1319 data-nosnippet>1319</a>    <span class="kw">while </span>filled &lt; buf.len() {
-<a href=#1320 id=1320 data-nosnippet>1320</a>        <span class="kw">let </span>pos = offset.saturating_add(u64::try_from(filled).unwrap_or(u64::MAX));
-<a href=#1321 id=1321 data-nosnippet>1321</a>        <span class="kw">let </span>n = file.read_at(pos, buf.get_mut(filled..).unwrap_or_default())<span class="question-mark">?</span>;
-<a href=#1322 id=1322 data-nosnippet>1322</a>        <span class="kw">if </span>n == <span class="number">0 </span>{
-<a href=#1323 id=1323 data-nosnippet>1323</a>            <span class="kw">return </span><span class="prelude-val">Err</span>(std::io::ErrorKind::UnexpectedEof.into());
-<a href=#1324 id=1324 data-nosnippet>1324</a>        }
-<a href=#1325 id=1325 data-nosnippet>1325</a>        filled = filled.saturating_add(n);
-<a href=#1326 id=1326 data-nosnippet>1326</a>    }
-<a href=#1327 id=1327 data-nosnippet>1327</a>    <span class="prelude-val">Ok</span>(filled)
-<a href=#1328 id=1328 data-nosnippet>1328</a>}
-<a href=#1329 id=1329 data-nosnippet>1329</a>
-<a href=#1330 id=1330 data-nosnippet>1330</a><span class="doccomment">/// The SHA-256 of the open file and of each [`CHUNK_LEN`] chunk of it, or
-<a href=#1331 id=1331 data-nosnippet>1331</a>/// `None` if it is no longer `size` bytes.
-<a href=#1332 id=1332 data-nosnippet>1332</a></span><span class="kw">fn </span>hash_file(
-<a href=#1333 id=1333 data-nosnippet>1333</a>    file: <span class="kw-2">&amp;mut </span><span class="kw">dyn </span>OpenedFile,
-<a href=#1334 id=1334 data-nosnippet>1334</a>    size: u64,
-<a href=#1335 id=1335 data-nosnippet>1335</a>) -&gt; std::io::Result&lt;<span class="prelude-ty">Option</span>&lt;(Sha256Hex, Vec&lt;Sha256Hex&gt;)&gt;&gt; {
-<a href=#1336 id=1336 data-nosnippet>1336</a>    <span class="kw">use </span>sha2::Digest <span class="kw">as _</span>;
-<a href=#1337 id=1337 data-nosnippet>1337</a>    <span class="kw">if </span>file.size()<span class="question-mark">? </span>!= size {
-<a href=#1338 id=1338 data-nosnippet>1338</a>        <span class="kw">return </span><span class="prelude-val">Ok</span>(<span class="prelude-val">None</span>);
-<a href=#1339 id=1339 data-nosnippet>1339</a>    }
-<a href=#1340 id=1340 data-nosnippet>1340</a>    <span class="kw">let </span><span class="kw-2">mut </span>h = sha2::Sha256::new();
-<a href=#1341 id=1341 data-nosnippet>1341</a>    <span class="kw">let </span><span class="kw-2">mut </span>digests = Vec::new();
-<a href=#1342 id=1342 data-nosnippet>1342</a>    <span class="kw">let </span><span class="kw-2">mut </span>buf = <span class="macro">vec!</span>[<span class="number">0u8</span>; CHUNK_LEN];
-<a href=#1343 id=1343 data-nosnippet>1343</a>    <span class="kw">let </span><span class="kw-2">mut </span>offset = <span class="number">0u64</span>;
-<a href=#1344 id=1344 data-nosnippet>1344</a>    <span class="kw">while </span>offset &lt; size {
-<a href=#1345 id=1345 data-nosnippet>1345</a>        <span class="kw">let </span>want = usize::try_from((size - offset).min(CHUNK_LEN <span class="kw">as </span>u64))
-<a href=#1346 id=1346 data-nosnippet>1346</a>            .map_err(|<span class="kw">_</span>| std::io::Error::from(std::io::ErrorKind::InvalidInput))<span class="question-mark">?</span>;
-<a href=#1347 id=1347 data-nosnippet>1347</a>        <span class="kw">let </span>data = buf.get_mut(..want).unwrap_or_default();
-<a href=#1348 id=1348 data-nosnippet>1348</a>        <span class="kw">match </span>read_exact_at(file, offset, data) {
-<a href=#1349 id=1349 data-nosnippet>1349</a>            <span class="prelude-val">Ok</span>(<span class="kw">_</span>) =&gt; {}
-<a href=#1350 id=1350 data-nosnippet>1350</a>            <span class="comment">// It shrank since it was found.
-<a href=#1351 id=1351 data-nosnippet>1351</a>            </span><span class="prelude-val">Err</span>(e) <span class="kw">if </span>e.kind() == std::io::ErrorKind::UnexpectedEof =&gt; <span class="kw">return </span><span class="prelude-val">Ok</span>(<span class="prelude-val">None</span>),
-<a href=#1352 id=1352 data-nosnippet>1352</a>            <span class="prelude-val">Err</span>(e) =&gt; <span class="kw">return </span><span class="prelude-val">Err</span>(e),
-<a href=#1353 id=1353 data-nosnippet>1353</a>        }
-<a href=#1354 id=1354 data-nosnippet>1354</a>        h.update(<span class="kw-2">&amp;*</span>data);
-<a href=#1355 id=1355 data-nosnippet>1355</a>        digests.push(repo::content_sha256(data));
-<a href=#1356 id=1356 data-nosnippet>1356</a>        offset = offset.saturating_add(want <span class="kw">as </span>u64);
-<a href=#1357 id=1357 data-nosnippet>1357</a>    }
-<a href=#1358 id=1358 data-nosnippet>1358</a>    <span class="kw">if </span>file.read_at(size, <span class="kw-2">&amp;mut </span>[<span class="number">0u8</span>; <span class="number">1</span>])<span class="question-mark">? </span>!= <span class="number">0 </span>{
-<a href=#1359 id=1359 data-nosnippet>1359</a>        <span class="comment">// It grew since it was found.
-<a href=#1360 id=1360 data-nosnippet>1360</a>        </span><span class="kw">return </span><span class="prelude-val">Ok</span>(<span class="prelude-val">None</span>);
-<a href=#1361 id=1361 data-nosnippet>1361</a>    }
-<a href=#1362 id=1362 data-nosnippet>1362</a>    <span class="prelude-val">Ok</span>(<span class="prelude-val">Some</span>((Sha256Hex::from_bytes(h.finalize().into()), digests)))
-<a href=#1363 id=1363 data-nosnippet>1363</a>}
-<a href=#1364 id=1364 data-nosnippet>1364</a>
-<a href=#1365 id=1365 data-nosnippet>1365</a><span class="kw">enum </span>SendResult {
-<a href=#1366 id=1366 data-nosnippet>1366</a>    Done(u64),
-<a href=#1367 id=1367 data-nosnippet>1367</a>    ServerMismatch,
-<a href=#1368 id=1368 data-nosnippet>1368</a>    Refuse(RefusalReason),
-<a href=#1369 id=1369 data-nosnippet>1369</a>}
+<a href=#1255 id=1255 data-nosnippet>1255</a>        <span class="comment">// A rename or new hard link during verification may change the privacy decision.
+<a href=#1256 id=1256 data-nosnippet>1256</a>        </span><span class="kw">if let </span><span class="prelude-val">Err</span>(reason) = <span class="self">self</span>.check_open_path(file) {
+<a href=#1257 id=1257 data-nosnippet>1257</a>            <span class="kw">return </span><span class="prelude-val">Ok</span>(SendResult::Refuse(reason));
+<a href=#1258 id=1258 data-nosnippet>1258</a>        }
+<a href=#1259 id=1259 data-nosnippet>1259</a>        <span class="comment">// Notify only for a verified, permitted file and before the first request.
+<a href=#1260 id=1260 data-nosnippet>1260</a>        // A resumed attempt may have different interactive users.
+<a href=#1261 id=1261 data-nosnippet>1261</a>        </span><span class="kw">if let </span><span class="prelude-val">Some</span>(reason) = <span class="self">self</span>.policy.pre_check()
+<a href=#1262 id=1262 data-nosnippet>1262</a>            &amp;&amp; !<span class="self">self</span>.files.notify_upload()
+<a href=#1263 id=1263 data-nosnippet>1263</a>        {
+<a href=#1264 id=1264 data-nosnippet>1264</a>            <span class="kw">return </span><span class="prelude-val">Ok</span>(SendResult::Refuse(reason));
+<a href=#1265 id=1265 data-nosnippet>1265</a>        }
+<a href=#1266 id=1266 data-nosnippet>1266</a>        <span class="kw">let </span>chunk = |offset: u64, data: Vec&lt;u8&gt;| -&gt; <span class="prelude-ty">Result</span>&lt;FileChunk, SyncError&gt; {
+<a href=#1267 id=1267 data-nosnippet>1267</a>            <span class="prelude-val">Ok</span>(FileChunk {
+<a href=#1268 id=1268 data-nosnippet>1268</a>                request_id: request.id,
+<a href=#1269 id=1269 data-nosnippet>1269</a>                sha256: request.sha256,
+<a href=#1270 id=1270 data-nosnippet>1270</a>                total_size: found.size,
+<a href=#1271 id=1271 data-nosnippet>1271</a>                offset,
+<a href=#1272 id=1272 data-nosnippet>1272</a>                data: Base64::new(data).map_err(|<span class="kw">_</span>| SyncError::BadReply)<span class="question-mark">?</span>,
+<a href=#1273 id=1273 data-nosnippet>1273</a>            })
+<a href=#1274 id=1274 data-nosnippet>1274</a>        };
+<a href=#1275 id=1275 data-nosnippet>1275</a>        <span class="comment">// Where the server stands: an empty chunk at 0.
+<a href=#1276 id=1276 data-nosnippet>1276</a>        </span><span class="kw">let </span><span class="kw-2">mut </span>reply = transport.chunk(<span class="kw-2">&amp;</span>chunk(<span class="number">0</span>, Vec::new())<span class="question-mark">?</span>).<span class="kw">await</span><span class="question-mark">?</span>;
+<a href=#1277 id=1277 data-nosnippet>1277</a>        <span class="kw">let </span><span class="kw-2">mut </span>sent = <span class="number">0u64</span>;
+<a href=#1278 id=1278 data-nosnippet>1278</a>        <span class="kw">let </span><span class="kw-2">mut </span>buf = <span class="macro">vec!</span>[<span class="number">0u8</span>; CHUNK_LEN];
+<a href=#1279 id=1279 data-nosnippet>1279</a>        <span class="kw">loop </span>{
+<a href=#1280 id=1280 data-nosnippet>1280</a>            <span class="kw">match </span>reply.state {
+<a href=#1281 id=1281 data-nosnippet>1281</a>                UploadState::Verified =&gt; <span class="kw">return </span><span class="prelude-val">Ok</span>(SendResult::Done(sent)),
+<a href=#1282 id=1282 data-nosnippet>1282</a>                UploadState::HashMismatch =&gt; <span class="kw">return </span><span class="prelude-val">Ok</span>(SendResult::ServerMismatch),
+<a href=#1283 id=1283 data-nosnippet>1283</a>                UploadState::Partial =&gt; {}
+<a href=#1284 id=1284 data-nosnippet>1284</a>            }
+<a href=#1285 id=1285 data-nosnippet>1285</a>            <span class="kw">let </span>offset = reply.next_offset;
+<a href=#1286 id=1286 data-nosnippet>1286</a>            <span class="kw">if </span>offset &gt;= found.size {
+<a href=#1287 id=1287 data-nosnippet>1287</a>                <span class="comment">// Partial with everything sent cannot happen with a
+<a href=#1288 id=1288 data-nosnippet>1288</a>                // conforming server; stop rather than loop.
+<a href=#1289 id=1289 data-nosnippet>1289</a>                </span><span class="kw">return </span><span class="prelude-val">Err</span>(SyncError::BadReply);
+<a href=#1290 id=1290 data-nosnippet>1290</a>            }
+<a href=#1291 id=1291 data-nosnippet>1291</a>            <span class="comment">// The whole hashed chunk holding `offset` is read and checked,
+<a href=#1292 id=1292 data-nosnippet>1292</a>            // and sent from `offset` on (the server may stand mid-chunk).
+<a href=#1293 id=1293 data-nosnippet>1293</a>            </span><span class="kw">let </span>index = offset / CHUNK_LEN <span class="kw">as </span>u64;
+<a href=#1294 id=1294 data-nosnippet>1294</a>            <span class="kw">let </span>start = index * CHUNK_LEN <span class="kw">as </span>u64;
+<a href=#1295 id=1295 data-nosnippet>1295</a>            <span class="kw">let </span>want = usize::try_from((found.size - start).min(CHUNK_LEN <span class="kw">as </span>u64))
+<a href=#1296 id=1296 data-nosnippet>1296</a>                .map_err(|<span class="kw">_</span>| SyncError::BadReply)<span class="question-mark">?</span>;
+<a href=#1297 id=1297 data-nosnippet>1297</a>            <span class="kw">let </span>skip = usize::try_from(offset - start).map_err(|<span class="kw">_</span>| SyncError::BadReply)<span class="question-mark">?</span>;
+<a href=#1298 id=1298 data-nosnippet>1298</a>            <span class="kw">let </span>data = buf.get_mut(..want).ok_or(SyncError::BadReply)<span class="question-mark">?</span>;
+<a href=#1299 id=1299 data-nosnippet>1299</a>            read_exact_at(file, start, data)
+<a href=#1300 id=1300 data-nosnippet>1300</a>                .map_err(|<span class="kw">_</span>| SyncError::Transport(<span class="string">"the file could not be read"</span>.to_owned()))<span class="question-mark">?</span>;
+<a href=#1301 id=1301 data-nosnippet>1301</a>            <span class="kw">let </span>expected = usize::try_from(index)
+<a href=#1302 id=1302 data-nosnippet>1302</a>                .ok()
+<a href=#1303 id=1303 data-nosnippet>1303</a>                .and_then(|i| digests.get(i))
+<a href=#1304 id=1304 data-nosnippet>1304</a>                .ok_or(SyncError::BadReply)<span class="question-mark">?</span>;
+<a href=#1305 id=1305 data-nosnippet>1305</a>            <span class="kw">if </span>repo::content_sha256(data) != <span class="kw-2">*</span>expected {
+<a href=#1306 id=1306 data-nosnippet>1306</a>                <span class="kw">return </span><span class="prelude-val">Ok</span>(SendResult::Refuse(RefusalReason::HashMismatch));
+<a href=#1307 id=1307 data-nosnippet>1307</a>            }
+<a href=#1308 id=1308 data-nosnippet>1308</a>            <span class="kw">let </span>data = data.get(skip..).ok_or(SyncError::BadReply)<span class="question-mark">?</span>;
+<a href=#1309 id=1309 data-nosnippet>1309</a>            <span class="kw">let </span>n = data.len();
+<a href=#1310 id=1310 data-nosnippet>1310</a>            <span class="comment">// Uploads can span several requests. Recheck the live handle before each send.
+<a href=#1311 id=1311 data-nosnippet>1311</a>            </span><span class="kw">if let </span><span class="prelude-val">Err</span>(reason) = <span class="self">self</span>.check_open_path(file) {
+<a href=#1312 id=1312 data-nosnippet>1312</a>                <span class="kw">return </span><span class="prelude-val">Ok</span>(SendResult::Refuse(reason));
+<a href=#1313 id=1313 data-nosnippet>1313</a>            }
+<a href=#1314 id=1314 data-nosnippet>1314</a>            <span class="kw">let </span>next = transport.chunk(<span class="kw-2">&amp;</span>chunk(offset, data.to_vec())<span class="question-mark">?</span>).<span class="kw">await</span><span class="question-mark">?</span>;
+<a href=#1315 id=1315 data-nosnippet>1315</a>            <span class="kw">if </span>next.state == UploadState::Partial &amp;&amp; next.next_offset &lt;= offset {
+<a href=#1316 id=1316 data-nosnippet>1316</a>                <span class="comment">// No progress: the server refuses to move forward.
+<a href=#1317 id=1317 data-nosnippet>1317</a>                </span><span class="kw">return </span><span class="prelude-val">Err</span>(SyncError::BadReply);
+<a href=#1318 id=1318 data-nosnippet>1318</a>            }
+<a href=#1319 id=1319 data-nosnippet>1319</a>            sent = sent.saturating_add(u64::try_from(n).unwrap_or(u64::MAX));
+<a href=#1320 id=1320 data-nosnippet>1320</a>            reply = next;
+<a href=#1321 id=1321 data-nosnippet>1321</a>        }
+<a href=#1322 id=1322 data-nosnippet>1322</a>    }
+<a href=#1323 id=1323 data-nosnippet>1323</a>}
+<a href=#1324 id=1324 data-nosnippet>1324</a>
+<a href=#1325 id=1325 data-nosnippet>1325</a><span class="kw">fn </span>read_exact_at(file: <span class="kw-2">&amp;mut </span><span class="kw">dyn </span>OpenedFile, offset: u64, buf: <span class="kw-2">&amp;mut </span>[u8]) -&gt; std::io::Result&lt;usize&gt; {
+<a href=#1326 id=1326 data-nosnippet>1326</a>    <span class="kw">let </span><span class="kw-2">mut </span>filled = <span class="number">0usize</span>;
+<a href=#1327 id=1327 data-nosnippet>1327</a>    <span class="kw">while </span>filled &lt; buf.len() {
+<a href=#1328 id=1328 data-nosnippet>1328</a>        <span class="kw">let </span>pos = offset.saturating_add(u64::try_from(filled).unwrap_or(u64::MAX));
+<a href=#1329 id=1329 data-nosnippet>1329</a>        <span class="kw">let </span>n = file.read_at(pos, buf.get_mut(filled..).unwrap_or_default())<span class="question-mark">?</span>;
+<a href=#1330 id=1330 data-nosnippet>1330</a>        <span class="kw">if </span>n == <span class="number">0 </span>{
+<a href=#1331 id=1331 data-nosnippet>1331</a>            <span class="kw">return </span><span class="prelude-val">Err</span>(std::io::ErrorKind::UnexpectedEof.into());
+<a href=#1332 id=1332 data-nosnippet>1332</a>        }
+<a href=#1333 id=1333 data-nosnippet>1333</a>        filled = filled.saturating_add(n);
+<a href=#1334 id=1334 data-nosnippet>1334</a>    }
+<a href=#1335 id=1335 data-nosnippet>1335</a>    <span class="prelude-val">Ok</span>(filled)
+<a href=#1336 id=1336 data-nosnippet>1336</a>}
+<a href=#1337 id=1337 data-nosnippet>1337</a>
+<a href=#1338 id=1338 data-nosnippet>1338</a><span class="doccomment">/// The SHA-256 of the open file and of each [`CHUNK_LEN`] chunk of it, or
+<a href=#1339 id=1339 data-nosnippet>1339</a>/// `None` if it is no longer `size` bytes.
+<a href=#1340 id=1340 data-nosnippet>1340</a></span><span class="kw">fn </span>hash_file(
+<a href=#1341 id=1341 data-nosnippet>1341</a>    file: <span class="kw-2">&amp;mut </span><span class="kw">dyn </span>OpenedFile,
+<a href=#1342 id=1342 data-nosnippet>1342</a>    size: u64,
+<a href=#1343 id=1343 data-nosnippet>1343</a>) -&gt; std::io::Result&lt;<span class="prelude-ty">Option</span>&lt;(Sha256Hex, Vec&lt;Sha256Hex&gt;)&gt;&gt; {
+<a href=#1344 id=1344 data-nosnippet>1344</a>    <span class="kw">use </span>sha2::Digest <span class="kw">as _</span>;
+<a href=#1345 id=1345 data-nosnippet>1345</a>    <span class="kw">if </span>file.size()<span class="question-mark">? </span>!= size {
+<a href=#1346 id=1346 data-nosnippet>1346</a>        <span class="kw">return </span><span class="prelude-val">Ok</span>(<span class="prelude-val">None</span>);
+<a href=#1347 id=1347 data-nosnippet>1347</a>    }
+<a href=#1348 id=1348 data-nosnippet>1348</a>    <span class="kw">let </span><span class="kw-2">mut </span>h = sha2::Sha256::new();
+<a href=#1349 id=1349 data-nosnippet>1349</a>    <span class="kw">let </span><span class="kw-2">mut </span>digests = Vec::new();
+<a href=#1350 id=1350 data-nosnippet>1350</a>    <span class="kw">let </span><span class="kw-2">mut </span>buf = <span class="macro">vec!</span>[<span class="number">0u8</span>; CHUNK_LEN];
+<a href=#1351 id=1351 data-nosnippet>1351</a>    <span class="kw">let </span><span class="kw-2">mut </span>offset = <span class="number">0u64</span>;
+<a href=#1352 id=1352 data-nosnippet>1352</a>    <span class="kw">while </span>offset &lt; size {
+<a href=#1353 id=1353 data-nosnippet>1353</a>        <span class="kw">let </span>want = usize::try_from((size - offset).min(CHUNK_LEN <span class="kw">as </span>u64))
+<a href=#1354 id=1354 data-nosnippet>1354</a>            .map_err(|<span class="kw">_</span>| std::io::Error::from(std::io::ErrorKind::InvalidInput))<span class="question-mark">?</span>;
+<a href=#1355 id=1355 data-nosnippet>1355</a>        <span class="kw">let </span>data = buf.get_mut(..want).unwrap_or_default();
+<a href=#1356 id=1356 data-nosnippet>1356</a>        <span class="kw">match </span>read_exact_at(file, offset, data) {
+<a href=#1357 id=1357 data-nosnippet>1357</a>            <span class="prelude-val">Ok</span>(<span class="kw">_</span>) =&gt; {}
+<a href=#1358 id=1358 data-nosnippet>1358</a>            <span class="comment">// It shrank since it was found.
+<a href=#1359 id=1359 data-nosnippet>1359</a>            </span><span class="prelude-val">Err</span>(e) <span class="kw">if </span>e.kind() == std::io::ErrorKind::UnexpectedEof =&gt; <span class="kw">return </span><span class="prelude-val">Ok</span>(<span class="prelude-val">None</span>),
+<a href=#1360 id=1360 data-nosnippet>1360</a>            <span class="prelude-val">Err</span>(e) =&gt; <span class="kw">return </span><span class="prelude-val">Err</span>(e),
+<a href=#1361 id=1361 data-nosnippet>1361</a>        }
+<a href=#1362 id=1362 data-nosnippet>1362</a>        h.update(<span class="kw-2">&amp;*</span>data);
+<a href=#1363 id=1363 data-nosnippet>1363</a>        digests.push(repo::content_sha256(data));
+<a href=#1364 id=1364 data-nosnippet>1364</a>        offset = offset.saturating_add(want <span class="kw">as </span>u64);
+<a href=#1365 id=1365 data-nosnippet>1365</a>    }
+<a href=#1366 id=1366 data-nosnippet>1366</a>    <span class="kw">if </span>file.read_at(size, <span class="kw-2">&amp;mut </span>[<span class="number">0u8</span>; <span class="number">1</span>])<span class="question-mark">? </span>!= <span class="number">0 </span>{
+<a href=#1367 id=1367 data-nosnippet>1367</a>        <span class="comment">// It grew since it was found.
+<a href=#1368 id=1368 data-nosnippet>1368</a>        </span><span class="kw">return </span><span class="prelude-val">Ok</span>(<span class="prelude-val">None</span>);
+<a href=#1369 id=1369 data-nosnippet>1369</a>    }
+<a href=#1370 id=1370 data-nosnippet>1370</a>    <span class="prelude-val">Ok</span>(<span class="prelude-val">Some</span>((Sha256Hex::from_bytes(h.finalize().into()), digests)))
+<a href=#1371 id=1371 data-nosnippet>1371</a>}
+<a href=#1372 id=1372 data-nosnippet>1372</a>
+<a href=#1373 id=1373 data-nosnippet>1373</a><span class="kw">enum </span>SendResult {
+<a href=#1374 id=1374 data-nosnippet>1374</a>    Done(u64),
+<a href=#1375 id=1375 data-nosnippet>1375</a>    ServerMismatch,
+<a href=#1376 id=1376 data-nosnippet>1376</a>    Refuse(RefusalReason),
+<a href=#1377 id=1377 data-nosnippet>1377</a>}
 </code></pre></div></section></main></body></html>

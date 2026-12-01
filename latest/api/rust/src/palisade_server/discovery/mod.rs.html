@@ -434,160 +434,161 @@
 <a href=#434 id=434 data-nosnippet>434</a>                user: it.user.clone(),
 <a href=#435 id=435 data-nosnippet>435</a>                blocked: <span class="macro">matches!</span>(it.action, Action::Audited | Action::Blocked),
 <a href=#436 id=436 data-nosnippet>436</a>                prevented: it.action == Action::Blocked,
-<a href=#437 id=437 data-nosnippet>437</a>            });
-<a href=#438 id=438 data-nosnippet>438</a>        }
-<a href=#439 id=439 data-nosnippet>439</a>        <span class="kw">let </span>p = prov.entry(sha).or_default();
-<a href=#440 id=440 data-nosnippet>440</a>        <span class="kw">let </span>n = p.imported.entry(it.source).or_default();
-<a href=#441 id=441 data-nosnippet>441</a>        <span class="kw-2">*</span>n = n.saturating_add(<span class="number">1</span>);
-<a href=#442 id=442 data-nosnippet>442</a>    }
-<a href=#443 id=443 data-nosnippet>443</a>    prov
-<a href=#444 id=444 data-nosnippet>444</a>}
-<a href=#445 id=445 data-nosnippet>445</a>
-<a href=#446 id=446 data-nosnippet>446</a><span class="doccomment">/// A recommendation with where its evidence came from.
-<a href=#447 id=447 data-nosnippet>447</a></span><span class="attr">#[derive(Clone, Debug, PartialEq, Serialize)]
-<a href=#448 id=448 data-nosnippet>448</a></span><span class="kw">pub struct </span>Labelled {
-<a href=#449 id=449 data-nosnippet>449</a>    <span class="doccomment">/// The recommendation.
-<a href=#450 id=450 data-nosnippet>450</a>    </span><span class="attr">#[serde(flatten)]
-<a href=#451 id=451 data-nosnippet>451</a>    </span><span class="kw">pub </span>recommendation: Recommendation,
-<a href=#452 id=452 data-nosnippet>452</a>    <span class="doccomment">/// Every source that gave evidence for its files: `agent` and the
-<a href=#453 id=453 data-nosnippet>453</a>    /// imported sources.
-<a href=#454 id=454 data-nosnippet>454</a>    </span><span class="kw">pub </span>sources: Vec&lt;String&gt;,
-<a href=#455 id=455 data-nosnippet>455</a>    <span class="doccomment">/// The confidence of its weakest file.
-<a href=#456 id=456 data-nosnippet>456</a>    </span><span class="kw">pub </span>confidence: u8,
-<a href=#457 id=457 data-nosnippet>457</a>    <span class="doccomment">/// A file of it has imported evidence only.
-<a href=#458 id=458 data-nosnippet>458</a>    </span><span class="kw">pub </span>imported_only: bool,
-<a href=#459 id=459 data-nosnippet>459</a>    <span class="doccomment">/// Whether it may ever be approved without an administrator: only when
-<a href=#460 id=460 data-nosnippet>460</a>    /// every file has agent evidence. Imported evidence never
-<a href=#461 id=461 data-nosnippet>461</a>    /// auto-approves a rule on its own.
-<a href=#462 id=462 data-nosnippet>462</a>    </span><span class="kw">pub </span>auto_approvable: bool,
-<a href=#463 id=463 data-nosnippet>463</a>}
-<a href=#464 id=464 data-nosnippet>464</a>
-<a href=#465 id=465 data-nosnippet>465</a><span class="doccomment">/// Labels each recommendation of `report` from `provenance`.
-<a href=#466 id=466 data-nosnippet>466</a></span><span class="attr">#[must_use]
-<a href=#467 id=467 data-nosnippet>467</a></span><span class="kw">pub fn </span>label(report: <span class="kw-2">&amp;</span>Report, provenance: <span class="kw-2">&amp;</span>BTreeMap&lt;Sha256Hex, Provenance&gt;) -&gt; Vec&lt;Labelled&gt; {
-<a href=#468 id=468 data-nosnippet>468</a>    report
-<a href=#469 id=469 data-nosnippet>469</a>        .recommendations
-<a href=#470 id=470 data-nosnippet>470</a>        .iter()
-<a href=#471 id=471 data-nosnippet>471</a>        .map(|r| {
-<a href=#472 id=472 data-nosnippet>472</a>            <span class="kw">let </span>files: Vec&lt;Sha256Hex&gt; = <span class="kw">match </span><span class="kw-2">&amp;</span>r.subject {
-<a href=#473 id=473 data-nosnippet>473</a>                Subject::File { sha256 } <span class="kw">if </span>r.evidence.files.is_empty() =&gt; <span class="macro">vec!</span>[<span class="kw-2">*</span>sha256],
-<a href=#474 id=474 data-nosnippet>474</a>                <span class="kw">_ </span>=&gt; r.evidence.files.clone(),
-<a href=#475 id=475 data-nosnippet>475</a>            };
-<a href=#476 id=476 data-nosnippet>476</a>            <span class="kw">let </span>empty = Provenance::default();
-<a href=#477 id=477 data-nosnippet>477</a>            <span class="kw">let </span>provs: Vec&lt;<span class="kw-2">&amp;</span>Provenance&gt; = files
-<a href=#478 id=478 data-nosnippet>478</a>                .iter()
-<a href=#479 id=479 data-nosnippet>479</a>                .map(|s| provenance.get(s).unwrap_or(<span class="kw-2">&amp;</span>empty))
-<a href=#480 id=480 data-nosnippet>480</a>                .collect();
-<a href=#481 id=481 data-nosnippet>481</a>            <span class="kw">let </span><span class="kw-2">mut </span>sources = BTreeSet::new();
-<a href=#482 id=482 data-nosnippet>482</a>            <span class="kw">for </span>p <span class="kw">in </span><span class="kw-2">&amp;</span>provs {
-<a href=#483 id=483 data-nosnippet>483</a>                <span class="kw">if </span>p.agent &gt; <span class="number">0 </span>{
-<a href=#484 id=484 data-nosnippet>484</a>                    sources.insert(<span class="string">"agent"</span>.to_owned());
-<a href=#485 id=485 data-nosnippet>485</a>                }
-<a href=#486 id=486 data-nosnippet>486</a>                sources.extend(p.imported.keys().map(|s| s.as_str().to_owned()));
-<a href=#487 id=487 data-nosnippet>487</a>            }
-<a href=#488 id=488 data-nosnippet>488</a>            <span class="comment">// A file with no recorded provenance counts as imported-only:
-<a href=#489 id=489 data-nosnippet>489</a>            // fail closed.
-<a href=#490 id=490 data-nosnippet>490</a>            </span><span class="kw">let </span>imported_only = provs.is_empty() || provs.iter().any(|p| p.imported_only());
-<a href=#491 id=491 data-nosnippet>491</a>            Labelled {
-<a href=#492 id=492 data-nosnippet>492</a>                recommendation: r.clone(),
-<a href=#493 id=493 data-nosnippet>493</a>                sources: sources.into_iter().collect(),
-<a href=#494 id=494 data-nosnippet>494</a>                confidence: provs.iter().map(|p| p.confidence()).min().unwrap_or(<span class="number">0</span>),
-<a href=#495 id=495 data-nosnippet>495</a>                imported_only,
-<a href=#496 id=496 data-nosnippet>496</a>                auto_approvable: !imported_only,
-<a href=#497 id=497 data-nosnippet>497</a>            }
-<a href=#498 id=498 data-nosnippet>498</a>        })
-<a href=#499 id=499 data-nosnippet>499</a>        .collect()
-<a href=#500 id=500 data-nosnippet>500</a>}
-<a href=#501 id=501 data-nosnippet>501</a>
-<a href=#502 id=502 data-nosnippet>502</a><span class="doccomment">/// One file across every import, deduplicated.
-<a href=#503 id=503 data-nosnippet>503</a></span><span class="attr">#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-<a href=#504 id=504 data-nosnippet>504</a></span><span class="kw">pub struct </span>DiscoveredFile {
-<a href=#505 id=505 data-nosnippet>505</a>    <span class="doccomment">/// The SHA-256 (flat, else Authenticode).
-<a href=#506 id=506 data-nosnippet>506</a>    </span><span class="kw">pub </span>sha256: Sha256Hex,
-<a href=#507 id=507 data-nosnippet>507</a>    <span class="doccomment">/// Items by source.
-<a href=#508 id=508 data-nosnippet>508</a>    </span><span class="kw">pub </span>sources: BTreeMap&lt;DiscoverySource, u64&gt;,
-<a href=#509 id=509 data-nosnippet>509</a>    <span class="doccomment">/// Devices named.
-<a href=#510 id=510 data-nosnippet>510</a>    </span><span class="kw">pub </span>devices: Vec&lt;String&gt;,
-<a href=#511 id=511 data-nosnippet>511</a>    <span class="doccomment">/// Paths seen, lowercased.
-<a href=#512 id=512 data-nosnippet>512</a>    </span><span class="kw">pub </span>paths: Vec&lt;String&gt;,
-<a href=#513 id=513 data-nosnippet>513</a>    <span class="doccomment">/// Signers as reported (never verified).
-<a href=#514 id=514 data-nosnippet>514</a>    </span><span class="kw">pub </span>reported_publishers: Vec&lt;String&gt;,
-<a href=#515 id=515 data-nosnippet>515</a>    <span class="doccomment">/// Allowed, audited and blocked counts.
-<a href=#516 id=516 data-nosnippet>516</a>    </span><span class="kw">pub </span>allowed: u64,
-<a href=#517 id=517 data-nosnippet>517</a>    <span class="doccomment">/// Audited.
-<a href=#518 id=518 data-nosnippet>518</a>    </span><span class="kw">pub </span>audited: u64,
-<a href=#519 id=519 data-nosnippet>519</a>    <span class="doccomment">/// Blocked.
-<a href=#520 id=520 data-nosnippet>520</a>    </span><span class="kw">pub </span>blocked: u64,
-<a href=#521 id=521 data-nosnippet>521</a>    <span class="doccomment">/// The first and last time.
-<a href=#522 id=522 data-nosnippet>522</a>    </span><span class="kw">pub </span>first_seen: <span class="prelude-ty">Option</span>&lt;Timestamp&gt;,
-<a href=#523 id=523 data-nosnippet>523</a>    <span class="doccomment">/// The last time.
-<a href=#524 id=524 data-nosnippet>524</a>    </span><span class="kw">pub </span>last_seen: <span class="prelude-ty">Option</span>&lt;Timestamp&gt;,
-<a href=#525 id=525 data-nosnippet>525</a>    <span class="doccomment">/// The repository has no identity for it. An identity an import
-<a href=#526 id=526 data-nosnippet>526</a>    /// carries (an offline scan's) is unsigned and may be partial, so it
-<a href=#527 id=527 data-nosnippet>527</a>    /// never clears this.
-<a href=#528 id=528 data-nosnippet>528</a>    </span><span class="kw">pub </span>identity_partial: bool,
-<a href=#529 id=529 data-nosnippet>529</a>}
-<a href=#530 id=530 data-nosnippet>530</a>
-<a href=#531 id=531 data-nosnippet>531</a><span class="doccomment">/// The most entries listed per field of a [`DiscoveredFile`].
-<a href=#532 id=532 data-nosnippet>532</a></span><span class="kw">const </span>MAX_LISTED: usize = <span class="number">32</span>;
-<a href=#533 id=533 data-nosnippet>533</a>
-<a href=#534 id=534 data-nosnippet>534</a><span class="doccomment">/// Deduplicates items by SHA-256 (else Authenticode SHA-256), with each
-<a href=#535 id=535 data-nosnippet>535</a>/// source's count. `known` says which files the repository has an
-<a href=#536 id=536 data-nosnippet>536</a>/// identity for: those are not partial. It is asked once per file, and
-<a href=#537 id=537 data-nosnippet>537</a>/// only for a whole-file SHA-256 (the repository's key).
-<a href=#538 id=538 data-nosnippet>538</a></span><span class="kw">pub fn </span>files&lt;<span class="lifetime">'a</span>&gt;(
-<a href=#539 id=539 data-nosnippet>539</a>    items: <span class="kw">impl </span>IntoIterator&lt;Item = <span class="kw-2">&amp;</span><span class="lifetime">'a </span>DiscoveryItem&gt;,
-<a href=#540 id=540 data-nosnippet>540</a>    known: <span class="kw-2">&amp;</span><span class="kw">dyn </span>Fn(<span class="kw-2">&amp;</span>Sha256Hex) -&gt; bool,
-<a href=#541 id=541 data-nosnippet>541</a>) -&gt; Vec&lt;DiscoveredFile&gt; {
-<a href=#542 id=542 data-nosnippet>542</a>    <span class="kw">let </span><span class="kw-2">mut </span>by: BTreeMap&lt;Sha256Hex, DiscoveredFile&gt; = BTreeMap::new();
-<a href=#543 id=543 data-nosnippet>543</a>    <span class="kw">let </span><span class="kw-2">mut </span>asked: BTreeSet&lt;Sha256Hex&gt; = BTreeSet::new();
-<a href=#544 id=544 data-nosnippet>544</a>    <span class="kw">for </span>it <span class="kw">in </span>items {
-<a href=#545 id=545 data-nosnippet>545</a>        <span class="kw">let </span><span class="prelude-val">Some</span>(sha) = it.key() <span class="kw">else </span>{
-<a href=#546 id=546 data-nosnippet>546</a>            <span class="kw">continue</span>;
-<a href=#547 id=547 data-nosnippet>547</a>        };
-<a href=#548 id=548 data-nosnippet>548</a>        <span class="kw">let </span>f = by.entry(sha).or_insert_with(|| DiscoveredFile {
-<a href=#549 id=549 data-nosnippet>549</a>            sha256: sha,
-<a href=#550 id=550 data-nosnippet>550</a>            sources: BTreeMap::new(),
-<a href=#551 id=551 data-nosnippet>551</a>            devices: Vec::new(),
-<a href=#552 id=552 data-nosnippet>552</a>            paths: Vec::new(),
-<a href=#553 id=553 data-nosnippet>553</a>            reported_publishers: Vec::new(),
-<a href=#554 id=554 data-nosnippet>554</a>            allowed: <span class="number">0</span>,
-<a href=#555 id=555 data-nosnippet>555</a>            audited: <span class="number">0</span>,
-<a href=#556 id=556 data-nosnippet>556</a>            blocked: <span class="number">0</span>,
-<a href=#557 id=557 data-nosnippet>557</a>            first_seen: <span class="prelude-val">None</span>,
-<a href=#558 id=558 data-nosnippet>558</a>            last_seen: <span class="prelude-val">None</span>,
-<a href=#559 id=559 data-nosnippet>559</a>            identity_partial: <span class="bool-val">true</span>,
-<a href=#560 id=560 data-nosnippet>560</a>        });
-<a href=#561 id=561 data-nosnippet>561</a>        <span class="kw">if </span>it.sha256 == <span class="prelude-val">Some</span>(sha) &amp;&amp; asked.insert(sha) &amp;&amp; known(<span class="kw-2">&amp;</span>sha) {
-<a href=#562 id=562 data-nosnippet>562</a>            f.identity_partial = <span class="bool-val">false</span>;
-<a href=#563 id=563 data-nosnippet>563</a>        }
-<a href=#564 id=564 data-nosnippet>564</a>        <span class="kw-2">*</span>f.sources.entry(it.source).or_default() += <span class="number">1</span>;
-<a href=#565 id=565 data-nosnippet>565</a>        <span class="kw">let </span>add = |list: <span class="kw-2">&amp;mut </span>Vec&lt;String&gt;, v: <span class="prelude-ty">Option</span>&lt;String&gt;| {
-<a href=#566 id=566 data-nosnippet>566</a>            <span class="kw">if let </span><span class="prelude-val">Some</span>(v) = v
-<a href=#567 id=567 data-nosnippet>567</a>                &amp;&amp; list.len() &lt; MAX_LISTED
-<a href=#568 id=568 data-nosnippet>568</a>                &amp;&amp; !list.contains(<span class="kw-2">&amp;</span>v)
-<a href=#569 id=569 data-nosnippet>569</a>            {
-<a href=#570 id=570 data-nosnippet>570</a>                list.push(v);
-<a href=#571 id=571 data-nosnippet>571</a>            }
-<a href=#572 id=572 data-nosnippet>572</a>        };
-<a href=#573 id=573 data-nosnippet>573</a>        add(<span class="kw-2">&amp;mut </span>f.devices, it.device_name.clone());
-<a href=#574 id=574 data-nosnippet>574</a>        add(<span class="kw-2">&amp;mut </span>f.paths, it.path.as_ref().map(|p| p.to_lowercase()));
-<a href=#575 id=575 data-nosnippet>575</a>        add(<span class="kw-2">&amp;mut </span>f.reported_publishers, it.signer.publisher.clone());
-<a href=#576 id=576 data-nosnippet>576</a>        <span class="kw">match </span>it.action {
-<a href=#577 id=577 data-nosnippet>577</a>            Action::Allowed =&gt; f.allowed += <span class="number">1</span>,
-<a href=#578 id=578 data-nosnippet>578</a>            Action::Audited =&gt; f.audited += <span class="number">1</span>,
-<a href=#579 id=579 data-nosnippet>579</a>            Action::Blocked =&gt; f.blocked += <span class="number">1</span>,
-<a href=#580 id=580 data-nosnippet>580</a>            Action::Observed =&gt; {}
-<a href=#581 id=581 data-nosnippet>581</a>        }
-<a href=#582 id=582 data-nosnippet>582</a>        f.first_seen = <span class="kw">match </span>(f.first_seen, it.time) {
-<a href=#583 id=583 data-nosnippet>583</a>            (<span class="prelude-val">Some</span>(a), <span class="prelude-val">Some</span>(b)) =&gt; <span class="prelude-val">Some</span>(a.min(b)),
-<a href=#584 id=584 data-nosnippet>584</a>            (a, b) =&gt; a.or(b),
-<a href=#585 id=585 data-nosnippet>585</a>        };
-<a href=#586 id=586 data-nosnippet>586</a>        f.last_seen = f.last_seen.max(it.time);
-<a href=#587 id=587 data-nosnippet>587</a>    }
-<a href=#588 id=588 data-nosnippet>588</a>    by.into_values().collect()
-<a href=#589 id=589 data-nosnippet>589</a>}
-<a href=#590 id=590 data-nosnippet>590</a>
-<a href=#591 id=591 data-nosnippet>591</a><span class="attr">#[cfg(test)]
-<a href=#592 id=592 data-nosnippet>592</a></span><span class="kw">mod </span>tests;
+<a href=#437 id=437 data-nosnippet>437</a>                aggregate: <span class="prelude-val">None</span>,
+<a href=#438 id=438 data-nosnippet>438</a>            });
+<a href=#439 id=439 data-nosnippet>439</a>        }
+<a href=#440 id=440 data-nosnippet>440</a>        <span class="kw">let </span>p = prov.entry(sha).or_default();
+<a href=#441 id=441 data-nosnippet>441</a>        <span class="kw">let </span>n = p.imported.entry(it.source).or_default();
+<a href=#442 id=442 data-nosnippet>442</a>        <span class="kw-2">*</span>n = n.saturating_add(<span class="number">1</span>);
+<a href=#443 id=443 data-nosnippet>443</a>    }
+<a href=#444 id=444 data-nosnippet>444</a>    prov
+<a href=#445 id=445 data-nosnippet>445</a>}
+<a href=#446 id=446 data-nosnippet>446</a>
+<a href=#447 id=447 data-nosnippet>447</a><span class="doccomment">/// A recommendation with where its evidence came from.
+<a href=#448 id=448 data-nosnippet>448</a></span><span class="attr">#[derive(Clone, Debug, PartialEq, Serialize)]
+<a href=#449 id=449 data-nosnippet>449</a></span><span class="kw">pub struct </span>Labelled {
+<a href=#450 id=450 data-nosnippet>450</a>    <span class="doccomment">/// The recommendation.
+<a href=#451 id=451 data-nosnippet>451</a>    </span><span class="attr">#[serde(flatten)]
+<a href=#452 id=452 data-nosnippet>452</a>    </span><span class="kw">pub </span>recommendation: Recommendation,
+<a href=#453 id=453 data-nosnippet>453</a>    <span class="doccomment">/// Every source that gave evidence for its files: `agent` and the
+<a href=#454 id=454 data-nosnippet>454</a>    /// imported sources.
+<a href=#455 id=455 data-nosnippet>455</a>    </span><span class="kw">pub </span>sources: Vec&lt;String&gt;,
+<a href=#456 id=456 data-nosnippet>456</a>    <span class="doccomment">/// The confidence of its weakest file.
+<a href=#457 id=457 data-nosnippet>457</a>    </span><span class="kw">pub </span>confidence: u8,
+<a href=#458 id=458 data-nosnippet>458</a>    <span class="doccomment">/// A file of it has imported evidence only.
+<a href=#459 id=459 data-nosnippet>459</a>    </span><span class="kw">pub </span>imported_only: bool,
+<a href=#460 id=460 data-nosnippet>460</a>    <span class="doccomment">/// Whether it may ever be approved without an administrator: only when
+<a href=#461 id=461 data-nosnippet>461</a>    /// every file has agent evidence. Imported evidence never
+<a href=#462 id=462 data-nosnippet>462</a>    /// auto-approves a rule on its own.
+<a href=#463 id=463 data-nosnippet>463</a>    </span><span class="kw">pub </span>auto_approvable: bool,
+<a href=#464 id=464 data-nosnippet>464</a>}
+<a href=#465 id=465 data-nosnippet>465</a>
+<a href=#466 id=466 data-nosnippet>466</a><span class="doccomment">/// Labels each recommendation of `report` from `provenance`.
+<a href=#467 id=467 data-nosnippet>467</a></span><span class="attr">#[must_use]
+<a href=#468 id=468 data-nosnippet>468</a></span><span class="kw">pub fn </span>label(report: <span class="kw-2">&amp;</span>Report, provenance: <span class="kw-2">&amp;</span>BTreeMap&lt;Sha256Hex, Provenance&gt;) -&gt; Vec&lt;Labelled&gt; {
+<a href=#469 id=469 data-nosnippet>469</a>    report
+<a href=#470 id=470 data-nosnippet>470</a>        .recommendations
+<a href=#471 id=471 data-nosnippet>471</a>        .iter()
+<a href=#472 id=472 data-nosnippet>472</a>        .map(|r| {
+<a href=#473 id=473 data-nosnippet>473</a>            <span class="kw">let </span>files: Vec&lt;Sha256Hex&gt; = <span class="kw">match </span><span class="kw-2">&amp;</span>r.subject {
+<a href=#474 id=474 data-nosnippet>474</a>                Subject::File { sha256 } <span class="kw">if </span>r.evidence.files.is_empty() =&gt; <span class="macro">vec!</span>[<span class="kw-2">*</span>sha256],
+<a href=#475 id=475 data-nosnippet>475</a>                <span class="kw">_ </span>=&gt; r.evidence.files.clone(),
+<a href=#476 id=476 data-nosnippet>476</a>            };
+<a href=#477 id=477 data-nosnippet>477</a>            <span class="kw">let </span>empty = Provenance::default();
+<a href=#478 id=478 data-nosnippet>478</a>            <span class="kw">let </span>provs: Vec&lt;<span class="kw-2">&amp;</span>Provenance&gt; = files
+<a href=#479 id=479 data-nosnippet>479</a>                .iter()
+<a href=#480 id=480 data-nosnippet>480</a>                .map(|s| provenance.get(s).unwrap_or(<span class="kw-2">&amp;</span>empty))
+<a href=#481 id=481 data-nosnippet>481</a>                .collect();
+<a href=#482 id=482 data-nosnippet>482</a>            <span class="kw">let </span><span class="kw-2">mut </span>sources = BTreeSet::new();
+<a href=#483 id=483 data-nosnippet>483</a>            <span class="kw">for </span>p <span class="kw">in </span><span class="kw-2">&amp;</span>provs {
+<a href=#484 id=484 data-nosnippet>484</a>                <span class="kw">if </span>p.agent &gt; <span class="number">0 </span>{
+<a href=#485 id=485 data-nosnippet>485</a>                    sources.insert(<span class="string">"agent"</span>.to_owned());
+<a href=#486 id=486 data-nosnippet>486</a>                }
+<a href=#487 id=487 data-nosnippet>487</a>                sources.extend(p.imported.keys().map(|s| s.as_str().to_owned()));
+<a href=#488 id=488 data-nosnippet>488</a>            }
+<a href=#489 id=489 data-nosnippet>489</a>            <span class="comment">// A file with no recorded provenance counts as imported-only:
+<a href=#490 id=490 data-nosnippet>490</a>            // fail closed.
+<a href=#491 id=491 data-nosnippet>491</a>            </span><span class="kw">let </span>imported_only = provs.is_empty() || provs.iter().any(|p| p.imported_only());
+<a href=#492 id=492 data-nosnippet>492</a>            Labelled {
+<a href=#493 id=493 data-nosnippet>493</a>                recommendation: r.clone(),
+<a href=#494 id=494 data-nosnippet>494</a>                sources: sources.into_iter().collect(),
+<a href=#495 id=495 data-nosnippet>495</a>                confidence: provs.iter().map(|p| p.confidence()).min().unwrap_or(<span class="number">0</span>),
+<a href=#496 id=496 data-nosnippet>496</a>                imported_only,
+<a href=#497 id=497 data-nosnippet>497</a>                auto_approvable: !imported_only,
+<a href=#498 id=498 data-nosnippet>498</a>            }
+<a href=#499 id=499 data-nosnippet>499</a>        })
+<a href=#500 id=500 data-nosnippet>500</a>        .collect()
+<a href=#501 id=501 data-nosnippet>501</a>}
+<a href=#502 id=502 data-nosnippet>502</a>
+<a href=#503 id=503 data-nosnippet>503</a><span class="doccomment">/// One file across every import, deduplicated.
+<a href=#504 id=504 data-nosnippet>504</a></span><span class="attr">#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+<a href=#505 id=505 data-nosnippet>505</a></span><span class="kw">pub struct </span>DiscoveredFile {
+<a href=#506 id=506 data-nosnippet>506</a>    <span class="doccomment">/// The SHA-256 (flat, else Authenticode).
+<a href=#507 id=507 data-nosnippet>507</a>    </span><span class="kw">pub </span>sha256: Sha256Hex,
+<a href=#508 id=508 data-nosnippet>508</a>    <span class="doccomment">/// Items by source.
+<a href=#509 id=509 data-nosnippet>509</a>    </span><span class="kw">pub </span>sources: BTreeMap&lt;DiscoverySource, u64&gt;,
+<a href=#510 id=510 data-nosnippet>510</a>    <span class="doccomment">/// Devices named.
+<a href=#511 id=511 data-nosnippet>511</a>    </span><span class="kw">pub </span>devices: Vec&lt;String&gt;,
+<a href=#512 id=512 data-nosnippet>512</a>    <span class="doccomment">/// Paths seen, lowercased.
+<a href=#513 id=513 data-nosnippet>513</a>    </span><span class="kw">pub </span>paths: Vec&lt;String&gt;,
+<a href=#514 id=514 data-nosnippet>514</a>    <span class="doccomment">/// Signers as reported (never verified).
+<a href=#515 id=515 data-nosnippet>515</a>    </span><span class="kw">pub </span>reported_publishers: Vec&lt;String&gt;,
+<a href=#516 id=516 data-nosnippet>516</a>    <span class="doccomment">/// Allowed, audited and blocked counts.
+<a href=#517 id=517 data-nosnippet>517</a>    </span><span class="kw">pub </span>allowed: u64,
+<a href=#518 id=518 data-nosnippet>518</a>    <span class="doccomment">/// Audited.
+<a href=#519 id=519 data-nosnippet>519</a>    </span><span class="kw">pub </span>audited: u64,
+<a href=#520 id=520 data-nosnippet>520</a>    <span class="doccomment">/// Blocked.
+<a href=#521 id=521 data-nosnippet>521</a>    </span><span class="kw">pub </span>blocked: u64,
+<a href=#522 id=522 data-nosnippet>522</a>    <span class="doccomment">/// The first and last time.
+<a href=#523 id=523 data-nosnippet>523</a>    </span><span class="kw">pub </span>first_seen: <span class="prelude-ty">Option</span>&lt;Timestamp&gt;,
+<a href=#524 id=524 data-nosnippet>524</a>    <span class="doccomment">/// The last time.
+<a href=#525 id=525 data-nosnippet>525</a>    </span><span class="kw">pub </span>last_seen: <span class="prelude-ty">Option</span>&lt;Timestamp&gt;,
+<a href=#526 id=526 data-nosnippet>526</a>    <span class="doccomment">/// The repository has no identity for it. An identity an import
+<a href=#527 id=527 data-nosnippet>527</a>    /// carries (an offline scan's) is unsigned and may be partial, so it
+<a href=#528 id=528 data-nosnippet>528</a>    /// never clears this.
+<a href=#529 id=529 data-nosnippet>529</a>    </span><span class="kw">pub </span>identity_partial: bool,
+<a href=#530 id=530 data-nosnippet>530</a>}
+<a href=#531 id=531 data-nosnippet>531</a>
+<a href=#532 id=532 data-nosnippet>532</a><span class="doccomment">/// The most entries listed per field of a [`DiscoveredFile`].
+<a href=#533 id=533 data-nosnippet>533</a></span><span class="kw">const </span>MAX_LISTED: usize = <span class="number">32</span>;
+<a href=#534 id=534 data-nosnippet>534</a>
+<a href=#535 id=535 data-nosnippet>535</a><span class="doccomment">/// Deduplicates items by SHA-256 (else Authenticode SHA-256), with each
+<a href=#536 id=536 data-nosnippet>536</a>/// source's count. `known` says which files the repository has an
+<a href=#537 id=537 data-nosnippet>537</a>/// identity for: those are not partial. It is asked once per file, and
+<a href=#538 id=538 data-nosnippet>538</a>/// only for a whole-file SHA-256 (the repository's key).
+<a href=#539 id=539 data-nosnippet>539</a></span><span class="kw">pub fn </span>files&lt;<span class="lifetime">'a</span>&gt;(
+<a href=#540 id=540 data-nosnippet>540</a>    items: <span class="kw">impl </span>IntoIterator&lt;Item = <span class="kw-2">&amp;</span><span class="lifetime">'a </span>DiscoveryItem&gt;,
+<a href=#541 id=541 data-nosnippet>541</a>    known: <span class="kw-2">&amp;</span><span class="kw">dyn </span>Fn(<span class="kw-2">&amp;</span>Sha256Hex) -&gt; bool,
+<a href=#542 id=542 data-nosnippet>542</a>) -&gt; Vec&lt;DiscoveredFile&gt; {
+<a href=#543 id=543 data-nosnippet>543</a>    <span class="kw">let </span><span class="kw-2">mut </span>by: BTreeMap&lt;Sha256Hex, DiscoveredFile&gt; = BTreeMap::new();
+<a href=#544 id=544 data-nosnippet>544</a>    <span class="kw">let </span><span class="kw-2">mut </span>asked: BTreeSet&lt;Sha256Hex&gt; = BTreeSet::new();
+<a href=#545 id=545 data-nosnippet>545</a>    <span class="kw">for </span>it <span class="kw">in </span>items {
+<a href=#546 id=546 data-nosnippet>546</a>        <span class="kw">let </span><span class="prelude-val">Some</span>(sha) = it.key() <span class="kw">else </span>{
+<a href=#547 id=547 data-nosnippet>547</a>            <span class="kw">continue</span>;
+<a href=#548 id=548 data-nosnippet>548</a>        };
+<a href=#549 id=549 data-nosnippet>549</a>        <span class="kw">let </span>f = by.entry(sha).or_insert_with(|| DiscoveredFile {
+<a href=#550 id=550 data-nosnippet>550</a>            sha256: sha,
+<a href=#551 id=551 data-nosnippet>551</a>            sources: BTreeMap::new(),
+<a href=#552 id=552 data-nosnippet>552</a>            devices: Vec::new(),
+<a href=#553 id=553 data-nosnippet>553</a>            paths: Vec::new(),
+<a href=#554 id=554 data-nosnippet>554</a>            reported_publishers: Vec::new(),
+<a href=#555 id=555 data-nosnippet>555</a>            allowed: <span class="number">0</span>,
+<a href=#556 id=556 data-nosnippet>556</a>            audited: <span class="number">0</span>,
+<a href=#557 id=557 data-nosnippet>557</a>            blocked: <span class="number">0</span>,
+<a href=#558 id=558 data-nosnippet>558</a>            first_seen: <span class="prelude-val">None</span>,
+<a href=#559 id=559 data-nosnippet>559</a>            last_seen: <span class="prelude-val">None</span>,
+<a href=#560 id=560 data-nosnippet>560</a>            identity_partial: <span class="bool-val">true</span>,
+<a href=#561 id=561 data-nosnippet>561</a>        });
+<a href=#562 id=562 data-nosnippet>562</a>        <span class="kw">if </span>it.sha256 == <span class="prelude-val">Some</span>(sha) &amp;&amp; asked.insert(sha) &amp;&amp; known(<span class="kw-2">&amp;</span>sha) {
+<a href=#563 id=563 data-nosnippet>563</a>            f.identity_partial = <span class="bool-val">false</span>;
+<a href=#564 id=564 data-nosnippet>564</a>        }
+<a href=#565 id=565 data-nosnippet>565</a>        <span class="kw-2">*</span>f.sources.entry(it.source).or_default() += <span class="number">1</span>;
+<a href=#566 id=566 data-nosnippet>566</a>        <span class="kw">let </span>add = |list: <span class="kw-2">&amp;mut </span>Vec&lt;String&gt;, v: <span class="prelude-ty">Option</span>&lt;String&gt;| {
+<a href=#567 id=567 data-nosnippet>567</a>            <span class="kw">if let </span><span class="prelude-val">Some</span>(v) = v
+<a href=#568 id=568 data-nosnippet>568</a>                &amp;&amp; list.len() &lt; MAX_LISTED
+<a href=#569 id=569 data-nosnippet>569</a>                &amp;&amp; !list.contains(<span class="kw-2">&amp;</span>v)
+<a href=#570 id=570 data-nosnippet>570</a>            {
+<a href=#571 id=571 data-nosnippet>571</a>                list.push(v);
+<a href=#572 id=572 data-nosnippet>572</a>            }
+<a href=#573 id=573 data-nosnippet>573</a>        };
+<a href=#574 id=574 data-nosnippet>574</a>        add(<span class="kw-2">&amp;mut </span>f.devices, it.device_name.clone());
+<a href=#575 id=575 data-nosnippet>575</a>        add(<span class="kw-2">&amp;mut </span>f.paths, it.path.as_ref().map(|p| p.to_lowercase()));
+<a href=#576 id=576 data-nosnippet>576</a>        add(<span class="kw-2">&amp;mut </span>f.reported_publishers, it.signer.publisher.clone());
+<a href=#577 id=577 data-nosnippet>577</a>        <span class="kw">match </span>it.action {
+<a href=#578 id=578 data-nosnippet>578</a>            Action::Allowed =&gt; f.allowed += <span class="number">1</span>,
+<a href=#579 id=579 data-nosnippet>579</a>            Action::Audited =&gt; f.audited += <span class="number">1</span>,
+<a href=#580 id=580 data-nosnippet>580</a>            Action::Blocked =&gt; f.blocked += <span class="number">1</span>,
+<a href=#581 id=581 data-nosnippet>581</a>            Action::Observed =&gt; {}
+<a href=#582 id=582 data-nosnippet>582</a>        }
+<a href=#583 id=583 data-nosnippet>583</a>        f.first_seen = <span class="kw">match </span>(f.first_seen, it.time) {
+<a href=#584 id=584 data-nosnippet>584</a>            (<span class="prelude-val">Some</span>(a), <span class="prelude-val">Some</span>(b)) =&gt; <span class="prelude-val">Some</span>(a.min(b)),
+<a href=#585 id=585 data-nosnippet>585</a>            (a, b) =&gt; a.or(b),
+<a href=#586 id=586 data-nosnippet>586</a>        };
+<a href=#587 id=587 data-nosnippet>587</a>        f.last_seen = f.last_seen.max(it.time);
+<a href=#588 id=588 data-nosnippet>588</a>    }
+<a href=#589 id=589 data-nosnippet>589</a>    by.into_values().collect()
+<a href=#590 id=590 data-nosnippet>590</a>}
+<a href=#591 id=591 data-nosnippet>591</a>
+<a href=#592 id=592 data-nosnippet>592</a><span class="attr">#[cfg(test)]
+<a href=#593 id=593 data-nosnippet>593</a></span><span class="kw">mod </span>tests;
 </code></pre></div></section></main></body></html>

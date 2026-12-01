@@ -36,10 +36,10 @@
             const path_to_root = "../../../../../../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../../../../../../searchindex-117d8080.js";
+            window.path_to_searchindex_js = "../../../../../../searchindex-d4dbb0d5.js";
         </script>
         <!-- Start loading toc.js asap -->
-        <script src="../../../../../../toc-36291b1a.js"></script>
+        <script src="../../../../../../toc-5120532b.js"></script>
     </head>
     <body>
     <div id="mdbook-help-container">
@@ -197,6 +197,7 @@
 </thead>
 <tbody>
 <tr><td><code>cmdline</code></td><td>string</td><td>no</td><td></td><td>1 to 32767 characters</td><td>1.0.0</td><td>The command line. Collected only when permitted, and redacted by default (#228).</td></tr>
+<tr><td><code>emulated</code></td><td>boolean</td><td>no</td><td></td><td></td><td>1.7.0</td><td>Whether the OS reported this process running under emulation.</td></tr>
 <tr><td><code>grandparent</code></td><td><a href="process-summary.html"><code>ProcessSummary</code></a></td><td>no</td><td></td><td></td><td>1.0.0</td><td>A summary of the grandparent process.</td></tr>
 <tr><td><code>hashes</code></td><td><a href="hashes.html"><code>Hashes</code></a></td><td>no</td><td></td><td></td><td>1.0.0</td><td>The image's digests.</td></tr>
 <tr><td><code>image_path</code></td><td>string</td><td>no</td><td></td><td>1 to 32767 characters</td><td>1.0.0</td><td>The image path as reported, for example a device path.</td></tr>
@@ -206,6 +207,7 @@
 <tr><td><code>owner_sid</code></td><td><a href="types.html#sid"><code>Sid</code></a></td><td>no</td><td></td><td></td><td>1.0.0</td><td>The SID of the process owner.</td></tr>
 <tr><td><code>parent</code></td><td><a href="parent-process.html"><code>ParentProcess</code></a></td><td>no</td><td></td><td></td><td>1.0.0</td><td>The parent process, with the same fields.</td></tr>
 <tr><td><code>pid</code></td><td>integer</td><td>no</td><td></td><td>at least 0; format <code>uint32</code></td><td>1.0.0</td><td>The process ID.</td></tr>
+<tr><td><code>process_arch</code></td><td><a href="types.html#processarch"><code>ProcessArch</code></a></td><td>no</td><td></td><td></td><td>1.7.0</td><td>Architecture observed on the running process handle.</td></tr>
 <tr><td><code>process_key</code></td><td>string</td><td>no</td><td></td><td>1 to 256 characters</td><td>1.0.0</td><td>A key that identifies the process uniquely on the device, assigned by the agent's process tracker (#59). Process IDs are reused; this is not.</td></tr>
 <tr><td><code>signers</code></td><td>array of <a href="signer.html"><code>Signer</code></a></td><td>no</td><td></td><td>at most 64 items</td><td>1.0.0</td><td>The image's signatures, leaf first.</td></tr>
 <tr><td><code>token_elevation_type</code></td><td><a href="types.html#tokenelevationtype"><code>TokenElevationType</code></a></td><td>no</td><td></td><td></td><td>1.0.0</td><td>The token elevation type.</td></tr>

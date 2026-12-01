@@ -261,395 +261,397 @@
 <a href=#261 id=261 data-nosnippet>261</a>            .map(name)
 <a href=#262 id=262 data-nosnippet>262</a>            .transpose()<span class="question-mark">?</span>,
 <a href=#263 id=263 data-nosnippet>263</a>        upn: <span class="prelude-val">None</span>,
-<a href=#264 id=264 data-nosnippet>264</a>        session_id: <span class="prelude-val">Some</span>(token.session_id),
-<a href=#265 id=265 data-nosnippet>265</a>        logon_id: <span class="prelude-val">None</span>,
-<a href=#266 id=266 data-nosnippet>266</a>        logon_type: <span class="prelude-val">Some</span>(<span class="kw">match </span>token.session_kind {
-<a href=#267 id=267 data-nosnippet>267</a>            SessionKind::RemoteDesktop =&gt; events::LogonType::RemoteInteractive,
-<a href=#268 id=268 data-nosnippet>268</a>            SessionKind::Services =&gt; events::LogonType::Service,
-<a href=#269 id=269 data-nosnippet>269</a>            SessionKind::Console | SessionKind::Unknown =&gt; events::LogonType::Interactive,
-<a href=#270 id=270 data-nosnippet>270</a>        }),
-<a href=#271 id=271 data-nosnippet>271</a>        is_admin: <span class="prelude-val">Some</span>(
-<a href=#272 id=272 data-nosnippet>272</a>            token
-<a href=#273 id=273 data-nosnippet>273</a>                .groups
-<a href=#274 id=274 data-nosnippet>274</a>                .iter()
-<a href=#275 id=275 data-nosnippet>275</a>                .any(|g| g.sid.eq_ignore_ascii_case(ADMINISTRATORS)),
-<a href=#276 id=276 data-nosnippet>276</a>        ),
-<a href=#277 id=277 data-nosnippet>277</a>        elevated: <span class="prelude-val">Some</span>(token.elevated),
-<a href=#278 id=278 data-nosnippet>278</a>    })
-<a href=#279 id=279 data-nosnippet>279</a>}
-<a href=#280 id=280 data-nosnippet>280</a>
-<a href=#281 id=281 data-nosnippet>281</a><span class="kw">fn </span>integrity(level: IntegrityLevel) -&gt; events::IntegrityLevel {
-<a href=#282 id=282 data-nosnippet>282</a>    <span class="kw">match </span>level {
-<a href=#283 id=283 data-nosnippet>283</a>        IntegrityLevel::Untrusted =&gt; events::IntegrityLevel::Untrusted,
-<a href=#284 id=284 data-nosnippet>284</a>        IntegrityLevel::Low =&gt; events::IntegrityLevel::Low,
-<a href=#285 id=285 data-nosnippet>285</a>        IntegrityLevel::Medium =&gt; events::IntegrityLevel::Medium,
-<a href=#286 id=286 data-nosnippet>286</a>        IntegrityLevel::MediumPlus =&gt; events::IntegrityLevel::MediumPlus,
-<a href=#287 id=287 data-nosnippet>287</a>        IntegrityLevel::High =&gt; events::IntegrityLevel::High,
-<a href=#288 id=288 data-nosnippet>288</a>        IntegrityLevel::System =&gt; events::IntegrityLevel::System,
-<a href=#289 id=289 data-nosnippet>289</a>        IntegrityLevel::Protected =&gt; events::IntegrityLevel::Protected,
-<a href=#290 id=290 data-nosnippet>290</a>    }
-<a href=#291 id=291 data-nosnippet>291</a>}
-<a href=#292 id=292 data-nosnippet>292</a>
-<a href=#293 id=293 data-nosnippet>293</a><span class="kw">fn </span>elevation(e: Elevation) -&gt; events::TokenElevationType {
-<a href=#294 id=294 data-nosnippet>294</a>    <span class="kw">match </span>e {
-<a href=#295 id=295 data-nosnippet>295</a>        Elevation::Default =&gt; events::TokenElevationType::Default,
-<a href=#296 id=296 data-nosnippet>296</a>        Elevation::Full =&gt; events::TokenElevationType::Full,
-<a href=#297 id=297 data-nosnippet>297</a>        Elevation::Limited =&gt; events::TokenElevationType::Limited,
-<a href=#298 id=298 data-nosnippet>298</a>    }
-<a href=#299 id=299 data-nosnippet>299</a>}
-<a href=#300 id=300 data-nosnippet>300</a>
-<a href=#301 id=301 data-nosnippet>301</a><span class="doccomment">/// `pid@creation-micros`: the process key the events carry (#59).
-<a href=#302 id=302 data-nosnippet>302</a></span><span class="kw">fn </span>process_key(key: ProcessKey) -&gt; <span class="prelude-ty">Result</span>&lt;events::Name, SimulateError&gt; {
-<a href=#303 id=303 data-nosnippet>303</a>    name(<span class="kw-2">&amp;</span><span class="macro">format!</span>(<span class="string">"{}@{}"</span>, key.pid, key.created.<span class="number">0</span>))
-<a href=#304 id=304 data-nosnippet>304</a>}
-<a href=#305 id=305 data-nosnippet>305</a>
-<a href=#306 id=306 data-nosnippet>306</a><span class="kw">fn </span>signers&lt;S: SignatureVerifier + <span class="question-mark">?</span>Sized&gt;(
-<a href=#307 id=307 data-nosnippet>307</a>    sigs: <span class="kw-2">&amp;</span>S,
-<a href=#308 id=308 data-nosnippet>308</a>    path: <span class="kw-2">&amp;</span>str,
-<a href=#309 id=309 data-nosnippet>309</a>) -&gt; <span class="prelude-ty">Result</span>&lt;events::BoundedVec&lt;Signer, { events::MAX_SIGNERS }&gt;, SimulateError&gt; {
-<a href=#310 id=310 data-nosnippet>310</a>    <span class="kw">let </span><span class="kw-2">mut </span>out = Vec::new();
-<a href=#311 id=311 data-nosnippet>311</a>    <span class="kw">for </span>sig <span class="kw">in </span>sigs.embedded(path)<span class="question-mark">?</span>.into_iter().take(events::MAX_SIGNERS) {
-<a href=#312 id=312 data-nosnippet>312</a>        <span class="kw">let </span>leaf = sig.chain.first();
-<a href=#313 id=313 data-nosnippet>313</a>        out.push(Signer {
-<a href=#314 id=314 data-nosnippet>314</a>            publisher: leaf.map(|c| name(<span class="kw-2">&amp;</span>c.subject)).transpose()<span class="question-mark">?</span>,
-<a href=#315 id=315 data-nosnippet>315</a>            issuer: leaf.map(|c| name(<span class="kw-2">&amp;</span>c.issuer)).transpose()<span class="question-mark">?</span>,
-<a href=#316 id=316 data-nosnippet>316</a>            chain_valid: <span class="prelude-val">Some</span>(sig.status == VerificationError::Ok),
-<a href=#317 id=317 data-nosnippet>317</a>            verification_error: u8::try_from(sig.status.code()).ok(),
-<a href=#318 id=318 data-nosnippet>318</a>            ..Signer::default()
-<a href=#319 id=319 data-nosnippet>319</a>        });
-<a href=#320 id=320 data-nosnippet>320</a>    }
-<a href=#321 id=321 data-nosnippet>321</a>    events::BoundedVec::new(out).map_err(|e| invalid(<span class="string">"signers"</span>, e))
-<a href=#322 id=322 data-nosnippet>322</a>}
-<a href=#323 id=323 data-nosnippet>323</a>
-<a href=#324 id=324 data-nosnippet>324</a><span class="doccomment">/// The process field set for `record`, with its parent and grandparent
-<a href=#325 id=325 data-nosnippet>325</a>/// from the PID-reuse-safe ancestry.
-<a href=#326 id=326 data-nosnippet>326</a></span><span class="kw">fn </span>process&lt;P: Platform&gt;(platform: <span class="kw-2">&amp;</span>P, record: <span class="kw-2">&amp;</span>ProcessRecord) -&gt; <span class="prelude-ty">Result</span>&lt;Process, SimulateError&gt; {
-<a href=#327 id=327 data-nosnippet>327</a>    <span class="kw">let </span>chain = ancestry(platform.processes(), record.key)<span class="question-mark">?</span>;
-<a href=#328 id=328 data-nosnippet>328</a>    <span class="kw">let </span>token = platform.identity().token(record.key)<span class="question-mark">?</span>;
-<a href=#329 id=329 data-nosnippet>329</a>    <span class="kw">let </span>parent = chain
-<a href=#330 id=330 data-nosnippet>330</a>        .first()
-<a href=#331 id=331 data-nosnippet>331</a>        .map(|p| -&gt; <span class="prelude-ty">Result</span>&lt;Box&lt;ParentProcess&gt;, SimulateError&gt; {
-<a href=#332 id=332 data-nosnippet>332</a>            <span class="prelude-val">Ok</span>(Box::new(ParentProcess {
-<a href=#333 id=333 data-nosnippet>333</a>                pid: <span class="prelude-val">Some</span>(p.key.pid),
-<a href=#334 id=334 data-nosnippet>334</a>                process_key: <span class="prelude-val">Some</span>(process_key(p.key)<span class="question-mark">?</span>),
-<a href=#335 id=335 data-nosnippet>335</a>                image_path: <span class="prelude-val">Some</span>(long(<span class="kw-2">&amp;</span>p.image_path)<span class="question-mark">?</span>),
-<a href=#336 id=336 data-nosnippet>336</a>                ..ParentProcess::default()
-<a href=#337 id=337 data-nosnippet>337</a>            }))
-<a href=#338 id=338 data-nosnippet>338</a>        })
-<a href=#339 id=339 data-nosnippet>339</a>        .transpose()<span class="question-mark">?</span>;
-<a href=#340 id=340 data-nosnippet>340</a>    <span class="kw">let </span>grandparent = chain
-<a href=#341 id=341 data-nosnippet>341</a>        .get(<span class="number">1</span>)
-<a href=#342 id=342 data-nosnippet>342</a>        .map(|g| -&gt; <span class="prelude-ty">Result</span>&lt;ProcessSummary, SimulateError&gt; {
-<a href=#343 id=343 data-nosnippet>343</a>            <span class="prelude-val">Ok</span>(ProcessSummary {
-<a href=#344 id=344 data-nosnippet>344</a>                pid: <span class="prelude-val">Some</span>(g.key.pid),
-<a href=#345 id=345 data-nosnippet>345</a>                process_key: <span class="prelude-val">Some</span>(process_key(g.key)<span class="question-mark">?</span>),
-<a href=#346 id=346 data-nosnippet>346</a>                image_path: <span class="prelude-val">Some</span>(long(<span class="kw-2">&amp;</span>g.image_path)<span class="question-mark">?</span>),
-<a href=#347 id=347 data-nosnippet>347</a>            })
-<a href=#348 id=348 data-nosnippet>348</a>        })
-<a href=#349 id=349 data-nosnippet>349</a>        .transpose()<span class="question-mark">?</span>;
-<a href=#350 id=350 data-nosnippet>350</a>    <span class="prelude-val">Ok</span>(Process {
-<a href=#351 id=351 data-nosnippet>351</a>        pid: <span class="prelude-val">Some</span>(record.key.pid),
-<a href=#352 id=352 data-nosnippet>352</a>        process_key: <span class="prelude-val">Some</span>(process_key(record.key)<span class="question-mark">?</span>),
-<a href=#353 id=353 data-nosnippet>353</a>        image_path: <span class="prelude-val">Some</span>(long(<span class="kw-2">&amp;</span>record.image_path)<span class="question-mark">?</span>),
-<a href=#354 id=354 data-nosnippet>354</a>        image_path_normalised: <span class="prelude-val">Some</span>(long(
-<a href=#355 id=355 data-nosnippet>355</a>            palisade_core::path::normalize(<span class="kw-2">&amp;</span>record.image_path).as_str(),
-<a href=#356 id=356 data-nosnippet>356</a>        )<span class="question-mark">?</span>),
-<a href=#357 id=357 data-nosnippet>357</a>        cmdline: record.command_line.as_deref().map(long).transpose()<span class="question-mark">?</span>,
-<a href=#358 id=358 data-nosnippet>358</a>        signers: signers(platform.signatures(), <span class="kw-2">&amp;</span>record.image_path)<span class="question-mark">?</span>,
-<a href=#359 id=359 data-nosnippet>359</a>        integrity_level: <span class="prelude-val">Some</span>(integrity(token.integrity)),
-<a href=#360 id=360 data-nosnippet>360</a>        token_elevation_type: <span class="prelude-val">Some</span>(elevation(token.elevation)),
-<a href=#361 id=361 data-nosnippet>361</a>        owner_sid: <span class="prelude-val">Some</span>(
-<a href=#362 id=362 data-nosnippet>362</a>            token
-<a href=#363 id=363 data-nosnippet>363</a>                .user_sid
-<a href=#364 id=364 data-nosnippet>364</a>                .parse()
-<a href=#365 id=365 data-nosnippet>365</a>                .map_err(|e| invalid(<span class="kw-2">&amp;</span>token.user_sid, e))<span class="question-mark">?</span>,
-<a href=#366 id=366 data-nosnippet>366</a>        ),
-<a href=#367 id=367 data-nosnippet>367</a>        parent,
-<a href=#368 id=368 data-nosnippet>368</a>        grandparent,
-<a href=#369 id=369 data-nosnippet>369</a>        ..Process::default()
-<a href=#370 id=370 data-nosnippet>370</a>    })
-<a href=#371 id=371 data-nosnippet>371</a>}
-<a href=#372 id=372 data-nosnippet>372</a>
-<a href=#373 id=373 data-nosnippet>373</a><span class="doccomment">/// The `exec.decision` event for the process `key`, read entirely through
-<a href=#374 id=374 data-nosnippet>374</a>/// the platform traits.
-<a href=#375 id=375 data-nosnippet>375</a></span><span class="kw">fn </span>exec_decision&lt;P: Platform&gt;(
-<a href=#376 id=376 data-nosnippet>376</a>    producer: <span class="kw-2">&amp;mut </span>Producer,
-<a href=#377 id=377 data-nosnippet>377</a>    platform: <span class="kw-2">&amp;</span>P,
-<a href=#378 id=378 data-nosnippet>378</a>    key: ProcessKey,
-<a href=#379 id=379 data-nosnippet>379</a>    outcome: Outcome,
-<a href=#380 id=380 data-nosnippet>380</a>) -&gt; <span class="prelude-ty">Result</span>&lt;Event, SimulateError&gt; {
-<a href=#381 id=381 data-nosnippet>381</a>    <span class="kw">let </span>record = platform.processes().get(key)<span class="question-mark">?</span>;
-<a href=#382 id=382 data-nosnippet>382</a>    <span class="kw">let </span>token = platform.identity().token(key)<span class="question-mark">?</span>;
-<a href=#383 id=383 data-nosnippet>383</a>    <span class="kw">let </span>account = platform.identity().account_name(<span class="kw-2">&amp;</span>token.user_sid)<span class="question-mark">?</span>;
-<a href=#384 id=384 data-nosnippet>384</a>    <span class="kw">let </span>verb = <span class="kw">match </span>outcome {
-<a href=#385 id=385 data-nosnippet>385</a>        Outcome::Blocked =&gt; <span class="string">"blocked"</span>,
-<a href=#386 id=386 data-nosnippet>386</a>        Outcome::Audited =&gt; <span class="string">"audited (would have been blocked)"</span>,
-<a href=#387 id=387 data-nosnippet>387</a>        <span class="kw">_ </span>=&gt; <span class="string">"allowed"</span>,
-<a href=#388 id=388 data-nosnippet>388</a>    };
-<a href=#389 id=389 data-nosnippet>389</a>    <span class="kw">let </span><span class="kw-2">mut </span>event = producer.event(
-<a href=#390 id=390 data-nosnippet>390</a>        platform.clock(),
-<a href=#391 id=391 data-nosnippet>391</a>        EventType::ExecDecision,
-<a href=#392 id=392 data-nosnippet>392</a>        <span class="string">"execute"</span>,
-<a href=#393 id=393 data-nosnippet>393</a>        outcome,
-<a href=#394 id=394 data-nosnippet>394</a>        <span class="kw-2">&amp;</span><span class="macro">format!</span>(<span class="string">"Simulated: {} was {verb}."</span>, record.image_path),
-<a href=#395 id=395 data-nosnippet>395</a>    )<span class="question-mark">?</span>;
-<a href=#396 id=396 data-nosnippet>396</a>    <span class="kw">if </span>outcome != Outcome::Allowed {
-<a href=#397 id=397 data-nosnippet>397</a>        event.severity =
-<a href=#398 id=398 data-nosnippet>398</a>            Severity::new(event.severity.get().saturating_add(<span class="number">2</span>)).unwrap_or(Severity::MAX);
-<a href=#399 id=399 data-nosnippet>399</a>    }
-<a href=#400 id=400 data-nosnippet>400</a>    event.user = <span class="prelude-val">Some</span>(user(<span class="kw-2">&amp;</span>token, account.as_ref())<span class="question-mark">?</span>);
-<a href=#401 id=401 data-nosnippet>401</a>    <span class="kw">let </span>process = process(platform, <span class="kw-2">&amp;</span>record)<span class="question-mark">?</span>;
-<a href=#402 id=402 data-nosnippet>402</a>    <span class="kw">let </span>(digest, size) = hash_file(platform.file_system(), <span class="kw-2">&amp;</span>record.image_path)<span class="question-mark">?</span>;
-<a href=#403 id=403 data-nosnippet>403</a>    <span class="kw">let </span>file = events::File {
-<a href=#404 id=404 data-nosnippet>404</a>        path: process.image_path.clone(),
-<a href=#405 id=405 data-nosnippet>405</a>        path_normalised: process.image_path_normalised.clone(),
-<a href=#406 id=406 data-nosnippet>406</a>        object_type: <span class="prelude-val">Some</span>(events::ObjectType::Executable),
-<a href=#407 id=407 data-nosnippet>407</a>        size: <span class="prelude-val">Some</span>(size),
-<a href=#408 id=408 data-nosnippet>408</a>        hashes: events::Hashes {
-<a href=#409 id=409 data-nosnippet>409</a>            sha256: <span class="prelude-val">Some</span>(events::Sha256Hex::from_bytes(digest)),
-<a href=#410 id=410 data-nosnippet>410</a>            ..events::Hashes::default()
-<a href=#411 id=411 data-nosnippet>411</a>        },
-<a href=#412 id=412 data-nosnippet>412</a>        signers: process.signers.clone(),
-<a href=#413 id=413 data-nosnippet>413</a>        ..events::File::default()
-<a href=#414 id=414 data-nosnippet>414</a>    };
-<a href=#415 id=415 data-nosnippet>415</a>    event.process = <span class="prelude-val">Some</span>(process);
-<a href=#416 id=416 data-nosnippet>416</a>    event.file = <span class="prelude-val">Some</span>(file);
-<a href=#417 id=417 data-nosnippet>417</a>    <span class="prelude-val">Ok</span>(event)
-<a href=#418 id=418 data-nosnippet>418</a>}
-<a href=#419 id=419 data-nosnippet>419</a>
-<a href=#420 id=420 data-nosnippet>420</a><span class="doccomment">/// The contents the simulator gives an image: invented, but distinct per
-<a href=#421 id=421 data-nosnippet>421</a>/// path, so every image has its own hash.
-<a href=#422 id=422 data-nosnippet>422</a></span><span class="kw">fn </span>image_contents(path: <span class="kw-2">&amp;</span>str) -&gt; Vec&lt;u8&gt; {
-<a href=#423 id=423 data-nosnippet>423</a>    <span class="macro">format!</span>(<span class="string">"MZ simulated image {path}"</span>).into_bytes()
-<a href=#424 id=424 data-nosnippet>424</a>}
-<a href=#425 id=425 data-nosnippet>425</a>
-<a href=#426 id=426 data-nosnippet>426</a><span class="doccomment">/// `BUILTIN\\Administrators`.
-<a href=#427 id=427 data-nosnippet>427</a></span><span class="kw">const </span>ADMINISTRATORS: <span class="kw-2">&amp;</span>str = <span class="string">"S-1-5-32-544"</span>;
-<a href=#428 id=428 data-nosnippet>428</a>
-<a href=#429 id=429 data-nosnippet>429</a><span class="doccomment">/// The token of a process run by `sid`: elevated users hold the
-<a href=#430 id=430 data-nosnippet>430</a>/// Administrators group.
-<a href=#431 id=431 data-nosnippet>431</a></span><span class="kw">fn </span>token_for(scenario: <span class="kw-2">&amp;</span>Scenario, sid: <span class="kw-2">&amp;</span>str) -&gt; <span class="prelude-ty">Result</span>&lt;TokenInfo, SimulateError&gt; {
-<a href=#432 id=432 data-nosnippet>432</a>    <span class="kw">let </span>spec = scenario
-<a href=#433 id=433 data-nosnippet>433</a>        .users
-<a href=#434 id=434 data-nosnippet>434</a>        .iter()
-<a href=#435 id=435 data-nosnippet>435</a>        .find(|u| u.sid.eq_ignore_ascii_case(sid))
-<a href=#436 id=436 data-nosnippet>436</a>        .ok_or_else(|| SimulateError(<span class="macro">format!</span>(<span class="string">"user {sid} is not declared"</span>)))<span class="question-mark">?</span>;
-<a href=#437 id=437 data-nosnippet>437</a>    <span class="kw">let </span>session_kind = <span class="kw">match </span>spec.session.as_str() {
-<a href=#438 id=438 data-nosnippet>438</a>        <span class="string">"remote_desktop" </span>=&gt; SessionKind::RemoteDesktop,
-<a href=#439 id=439 data-nosnippet>439</a>        <span class="string">"services" </span>=&gt; SessionKind::Services,
-<a href=#440 id=440 data-nosnippet>440</a>        <span class="kw">_ </span>=&gt; SessionKind::Console,
-<a href=#441 id=441 data-nosnippet>441</a>    };
-<a href=#442 id=442 data-nosnippet>442</a>    <span class="kw">let </span>system = session_kind == SessionKind::Services;
-<a href=#443 id=443 data-nosnippet>443</a>    <span class="prelude-val">Ok</span>(TokenInfo {
-<a href=#444 id=444 data-nosnippet>444</a>        user_sid: spec.sid.clone(),
-<a href=#445 id=445 data-nosnippet>445</a>        groups: <span class="kw">if </span>spec.elevated {
-<a href=#446 id=446 data-nosnippet>446</a>            <span class="macro">vec!</span>[GroupMembership {
-<a href=#447 id=447 data-nosnippet>447</a>                sid: ADMINISTRATORS.to_owned(),
-<a href=#448 id=448 data-nosnippet>448</a>                deny_only: <span class="bool-val">false</span>,
-<a href=#449 id=449 data-nosnippet>449</a>            }]
-<a href=#450 id=450 data-nosnippet>450</a>        } <span class="kw">else </span>{
-<a href=#451 id=451 data-nosnippet>451</a>            Vec::new()
-<a href=#452 id=452 data-nosnippet>452</a>        },
-<a href=#453 id=453 data-nosnippet>453</a>        session_id: <span class="kw">if </span>system { <span class="number">0 </span>} <span class="kw">else </span>{ <span class="number">1 </span>},
-<a href=#454 id=454 data-nosnippet>454</a>        session_kind,
-<a href=#455 id=455 data-nosnippet>455</a>        integrity: <span class="kw">if </span>system {
-<a href=#456 id=456 data-nosnippet>456</a>            IntegrityLevel::System
-<a href=#457 id=457 data-nosnippet>457</a>        } <span class="kw">else if </span>spec.elevated {
-<a href=#458 id=458 data-nosnippet>458</a>            IntegrityLevel::High
-<a href=#459 id=459 data-nosnippet>459</a>        } <span class="kw">else </span>{
-<a href=#460 id=460 data-nosnippet>460</a>            IntegrityLevel::Medium
-<a href=#461 id=461 data-nosnippet>461</a>        },
-<a href=#462 id=462 data-nosnippet>462</a>        elevation: <span class="kw">if </span>spec.elevated {
-<a href=#463 id=463 data-nosnippet>463</a>            Elevation::Full
-<a href=#464 id=464 data-nosnippet>464</a>        } <span class="kw">else </span>{
-<a href=#465 id=465 data-nosnippet>465</a>            Elevation::Default
-<a href=#466 id=466 data-nosnippet>466</a>        },
-<a href=#467 id=467 data-nosnippet>467</a>        elevated: spec.elevated,
-<a href=#468 id=468 data-nosnippet>468</a>    })
-<a href=#469 id=469 data-nosnippet>469</a>}
-<a href=#470 id=470 data-nosnippet>470</a>
-<a href=#471 id=471 data-nosnippet>471</a><span class="doccomment">/// Builds the mock platform for `scenario`: the device, the users and the
-<a href=#472 id=472 data-nosnippet>472</a>/// processes already running.
-<a href=#473 id=473 data-nosnippet>473</a></span><span class="kw">fn </span>setup(scenario: <span class="kw-2">&amp;</span>Scenario) -&gt; <span class="prelude-ty">Result</span>&lt;(MockPlatform, Identity), SimulateError&gt; {
-<a href=#474 id=474 data-nosnippet>474</a>    <span class="kw">let </span>start = UtcTime(scenario.start.unix_micros());
-<a href=#475 id=475 data-nosnippet>475</a>    <span class="kw">let </span><span class="kw-2">mut </span>platform = MockPlatform {
-<a href=#476 id=476 data-nosnippet>476</a>        clock: MockClock::new(start, MonotonicTime(<span class="number">0</span>)),
-<a href=#477 id=477 data-nosnippet>477</a>        ..MockPlatform::default()
-<a href=#478 id=478 data-nosnippet>478</a>    };
-<a href=#479 id=479 data-nosnippet>479</a>    <span class="kw">let </span>d = <span class="kw-2">&amp;</span>scenario.device;
-<a href=#480 id=480 data-nosnippet>480</a>    platform.environment.hostname.clone_from(<span class="kw-2">&amp;</span>d.hostname);
-<a href=#481 id=481 data-nosnippet>481</a>    platform.environment.domain.clone_from(<span class="kw-2">&amp;</span>d.domain);
-<a href=#482 id=482 data-nosnippet>482</a>    platform.environment.os_version = parse_version(<span class="kw-2">&amp;</span>d.os_version)<span class="question-mark">?</span>;
-<a href=#483 id=483 data-nosnippet>483</a>    platform.environment.architecture = <span class="kw">match </span>d.architecture.as_str() {
-<a href=#484 id=484 data-nosnippet>484</a>        <span class="string">"x64" </span>=&gt; Architecture::X64,
-<a href=#485 id=485 data-nosnippet>485</a>        <span class="string">"arm64" </span>=&gt; Architecture::Arm64,
-<a href=#486 id=486 data-nosnippet>486</a>        <span class="string">"x86" </span>=&gt; Architecture::X86,
-<a href=#487 id=487 data-nosnippet>487</a>        other =&gt; <span class="kw">return </span><span class="prelude-val">Err</span>(SimulateError(<span class="macro">format!</span>(<span class="string">"unknown architecture `{other}`"</span>))),
-<a href=#488 id=488 data-nosnippet>488</a>    };
-<a href=#489 id=489 data-nosnippet>489</a>    <span class="kw">for </span>u <span class="kw">in </span><span class="kw-2">&amp;</span>scenario.users {
-<a href=#490 id=490 data-nosnippet>490</a>        platform.identity.set_account_name(
-<a href=#491 id=491 data-nosnippet>491</a>            <span class="kw-2">&amp;</span>u.sid,
-<a href=#492 id=492 data-nosnippet>492</a>            AccountName {
-<a href=#493 id=493 data-nosnippet>493</a>                domain: u.domain.clone(),
-<a href=#494 id=494 data-nosnippet>494</a>                name: u.name.clone(),
-<a href=#495 id=495 data-nosnippet>495</a>            },
-<a href=#496 id=496 data-nosnippet>496</a>        );
-<a href=#497 id=497 data-nosnippet>497</a>    }
-<a href=#498 id=498 data-nosnippet>498</a>    <span class="comment">// Running processes were created before the agent started, in order.
-<a href=#499 id=499 data-nosnippet>499</a>    </span><span class="kw">let </span>count = i64::try_from(scenario.running.len()).unwrap_or(i64::MAX);
-<a href=#500 id=500 data-nosnippet>500</a>    <span class="kw">for </span>(i, p) <span class="kw">in </span>scenario.running.iter().enumerate() {
-<a href=#501 id=501 data-nosnippet>501</a>        <span class="kw">let </span>i = i64::try_from(i).unwrap_or(i64::MAX);
-<a href=#502 id=502 data-nosnippet>502</a>        <span class="kw">let </span>key = ProcessKey {
-<a href=#503 id=503 data-nosnippet>503</a>            pid: p.pid,
-<a href=#504 id=504 data-nosnippet>504</a>            created: start.saturating_add_micros((i - count).saturating_mul(<span class="number">1_000_000</span>)),
-<a href=#505 id=505 data-nosnippet>505</a>        };
-<a href=#506 id=506 data-nosnippet>506</a>        add_process(<span class="kw-2">&amp;mut </span>platform, key, p.parent, <span class="kw-2">&amp;</span>p.image, <span class="prelude-val">None</span>);
-<a href=#507 id=507 data-nosnippet>507</a>        platform
-<a href=#508 id=508 data-nosnippet>508</a>            .identity
-<a href=#509 id=509 data-nosnippet>509</a>            .set_token(key, token_for(scenario, <span class="kw-2">&amp;</span>p.user)<span class="question-mark">?</span>);
-<a href=#510 id=510 data-nosnippet>510</a>    }
-<a href=#511 id=511 data-nosnippet>511</a>    <span class="kw">let </span>mode = <span class="kw">match </span>scenario.mode.as_str() {
-<a href=#512 id=512 data-nosnippet>512</a>        <span class="string">"monitor" </span>=&gt; EventMode::Monitor,
-<a href=#513 id=513 data-nosnippet>513</a>        <span class="string">"learning" </span>=&gt; EventMode::Learning,
-<a href=#514 id=514 data-nosnippet>514</a>        <span class="string">"enforce" </span>=&gt; EventMode::Enforce,
-<a href=#515 id=515 data-nosnippet>515</a>        <span class="kw">_ </span>=&gt; EventMode::Audit,
-<a href=#516 id=516 data-nosnippet>516</a>    };
-<a href=#517 id=517 data-nosnippet>517</a>    <span class="kw">let </span>tenant = TenantId(d.tenant_id.parse().map_err(|e| invalid(<span class="string">"tenant_id"</span>, e))<span class="question-mark">?</span>);
-<a href=#518 id=518 data-nosnippet>518</a>    <span class="kw">let </span>host_id = HostId(d.host_id.parse().map_err(|e| invalid(<span class="string">"host_id"</span>, e))<span class="question-mark">?</span>);
-<a href=#519 id=519 data-nosnippet>519</a>    <span class="kw">let </span>host = host(<span class="kw-2">&amp;</span>platform.environment, host_id)<span class="question-mark">?</span>;
-<a href=#520 id=520 data-nosnippet>520</a>    <span class="prelude-val">Ok</span>((platform, Identity { tenant, host, mode }))
-<a href=#521 id=521 data-nosnippet>521</a>}
-<a href=#522 id=522 data-nosnippet>522</a>
-<a href=#523 id=523 data-nosnippet>523</a><span class="kw">fn </span>parse_version(text: <span class="kw-2">&amp;</span>str) -&gt; <span class="prelude-ty">Result</span>&lt;OsVersion, SimulateError&gt; {
-<a href=#524 id=524 data-nosnippet>524</a>    <span class="kw">let </span>parts: Vec&lt;u32&gt; = text
-<a href=#525 id=525 data-nosnippet>525</a>        .split(<span class="string">'.'</span>)
-<a href=#526 id=526 data-nosnippet>526</a>        .map(str::parse)
-<a href=#527 id=527 data-nosnippet>527</a>        .collect::&lt;<span class="prelude-ty">Result</span>&lt;<span class="kw">_</span>, <span class="kw">_</span>&gt;&gt;()
-<a href=#528 id=528 data-nosnippet>528</a>        .map_err(|e| invalid(<span class="string">"os_version"</span>, e))<span class="question-mark">?</span>;
-<a href=#529 id=529 data-nosnippet>529</a>    <span class="kw">match </span>parts.as_slice() {
-<a href=#530 id=530 data-nosnippet>530</a>        [major, minor, build, revision] =&gt; <span class="prelude-val">Ok</span>(OsVersion {
-<a href=#531 id=531 data-nosnippet>531</a>            major: <span class="kw-2">*</span>major,
-<a href=#532 id=532 data-nosnippet>532</a>            minor: <span class="kw-2">*</span>minor,
-<a href=#533 id=533 data-nosnippet>533</a>            build: <span class="kw-2">*</span>build,
-<a href=#534 id=534 data-nosnippet>534</a>            revision: <span class="kw-2">*</span>revision,
-<a href=#535 id=535 data-nosnippet>535</a>        }),
-<a href=#536 id=536 data-nosnippet>536</a>        <span class="kw">_ </span>=&gt; <span class="prelude-val">Err</span>(SimulateError(<span class="macro">format!</span>(
-<a href=#537 id=537 data-nosnippet>537</a>            <span class="string">"os_version `{text}` is not major.minor.build.revision"
-<a href=#538 id=538 data-nosnippet>538</a>        </span>))),
-<a href=#539 id=539 data-nosnippet>539</a>    }
-<a href=#540 id=540 data-nosnippet>540</a>}
-<a href=#541 id=541 data-nosnippet>541</a>
-<a href=#542 id=542 data-nosnippet>542</a><span class="kw">fn </span>add_process(
-<a href=#543 id=543 data-nosnippet>543</a>    platform: <span class="kw-2">&amp;mut </span>MockPlatform,
-<a href=#544 id=544 data-nosnippet>544</a>    key: ProcessKey,
-<a href=#545 id=545 data-nosnippet>545</a>    parent: <span class="prelude-ty">Option</span>&lt;u32&gt;,
-<a href=#546 id=546 data-nosnippet>546</a>    image: <span class="kw-2">&amp;</span>str,
-<a href=#547 id=547 data-nosnippet>547</a>    command_line: <span class="prelude-ty">Option</span>&lt;<span class="kw-2">&amp;</span>str&gt;,
-<a href=#548 id=548 data-nosnippet>548</a>) {
-<a href=#549 id=549 data-nosnippet>549</a>    platform.processes.start(ProcessRecord {
-<a href=#550 id=550 data-nosnippet>550</a>        key,
-<a href=#551 id=551 data-nosnippet>551</a>        parent_pid: parent,
-<a href=#552 id=552 data-nosnippet>552</a>        image_path: image.to_owned(),
-<a href=#553 id=553 data-nosnippet>553</a>        command_line: command_line.map(str::to_owned),
-<a href=#554 id=554 data-nosnippet>554</a>    });
-<a href=#555 id=555 data-nosnippet>555</a>    platform
-<a href=#556 id=556 data-nosnippet>556</a>        .fs
-<a href=#557 id=557 data-nosnippet>557</a>        .insert(image, MockFile::new(image_contents(image)));
-<a href=#558 id=558 data-nosnippet>558</a>}
-<a href=#559 id=559 data-nosnippet>559</a>
-<a href=#560 id=560 data-nosnippet>560</a><span class="doccomment">/// Replays `scenario`, emitting every event into `sink`. Returns the number
-<a href=#561 id=561 data-nosnippet>561</a>/// of events emitted.
-<a href=#562 id=562 data-nosnippet>562</a>///
-<a href=#563 id=563 data-nosnippet>563</a>/// # Errors
+<a href=#264 id=264 data-nosnippet>264</a>        session: <span class="prelude-val">None</span>,
+<a href=#265 id=265 data-nosnippet>265</a>        session_id: <span class="prelude-val">Some</span>(token.session_id),
+<a href=#266 id=266 data-nosnippet>266</a>        logon_id: <span class="prelude-val">None</span>,
+<a href=#267 id=267 data-nosnippet>267</a>        logon_type: <span class="prelude-val">Some</span>(<span class="kw">match </span>token.session_kind {
+<a href=#268 id=268 data-nosnippet>268</a>            SessionKind::RemoteDesktop =&gt; events::LogonType::RemoteInteractive,
+<a href=#269 id=269 data-nosnippet>269</a>            SessionKind::Services =&gt; events::LogonType::Service,
+<a href=#270 id=270 data-nosnippet>270</a>            SessionKind::Console | SessionKind::Unknown =&gt; events::LogonType::Interactive,
+<a href=#271 id=271 data-nosnippet>271</a>        }),
+<a href=#272 id=272 data-nosnippet>272</a>        is_admin: <span class="prelude-val">Some</span>(
+<a href=#273 id=273 data-nosnippet>273</a>            token
+<a href=#274 id=274 data-nosnippet>274</a>                .groups
+<a href=#275 id=275 data-nosnippet>275</a>                .iter()
+<a href=#276 id=276 data-nosnippet>276</a>                .any(|g| g.sid.eq_ignore_ascii_case(ADMINISTRATORS)),
+<a href=#277 id=277 data-nosnippet>277</a>        ),
+<a href=#278 id=278 data-nosnippet>278</a>        elevated: <span class="prelude-val">Some</span>(token.elevated),
+<a href=#279 id=279 data-nosnippet>279</a>    })
+<a href=#280 id=280 data-nosnippet>280</a>}
+<a href=#281 id=281 data-nosnippet>281</a>
+<a href=#282 id=282 data-nosnippet>282</a><span class="kw">fn </span>integrity(level: IntegrityLevel) -&gt; events::IntegrityLevel {
+<a href=#283 id=283 data-nosnippet>283</a>    <span class="kw">match </span>level {
+<a href=#284 id=284 data-nosnippet>284</a>        IntegrityLevel::Untrusted =&gt; events::IntegrityLevel::Untrusted,
+<a href=#285 id=285 data-nosnippet>285</a>        IntegrityLevel::Low =&gt; events::IntegrityLevel::Low,
+<a href=#286 id=286 data-nosnippet>286</a>        IntegrityLevel::Medium =&gt; events::IntegrityLevel::Medium,
+<a href=#287 id=287 data-nosnippet>287</a>        IntegrityLevel::MediumPlus =&gt; events::IntegrityLevel::MediumPlus,
+<a href=#288 id=288 data-nosnippet>288</a>        IntegrityLevel::High =&gt; events::IntegrityLevel::High,
+<a href=#289 id=289 data-nosnippet>289</a>        IntegrityLevel::System =&gt; events::IntegrityLevel::System,
+<a href=#290 id=290 data-nosnippet>290</a>        IntegrityLevel::Protected =&gt; events::IntegrityLevel::Protected,
+<a href=#291 id=291 data-nosnippet>291</a>    }
+<a href=#292 id=292 data-nosnippet>292</a>}
+<a href=#293 id=293 data-nosnippet>293</a>
+<a href=#294 id=294 data-nosnippet>294</a><span class="kw">fn </span>elevation(e: Elevation) -&gt; events::TokenElevationType {
+<a href=#295 id=295 data-nosnippet>295</a>    <span class="kw">match </span>e {
+<a href=#296 id=296 data-nosnippet>296</a>        Elevation::Default =&gt; events::TokenElevationType::Default,
+<a href=#297 id=297 data-nosnippet>297</a>        Elevation::Full =&gt; events::TokenElevationType::Full,
+<a href=#298 id=298 data-nosnippet>298</a>        Elevation::Limited =&gt; events::TokenElevationType::Limited,
+<a href=#299 id=299 data-nosnippet>299</a>    }
+<a href=#300 id=300 data-nosnippet>300</a>}
+<a href=#301 id=301 data-nosnippet>301</a>
+<a href=#302 id=302 data-nosnippet>302</a><span class="doccomment">/// `pid@creation-micros`: the process key the events carry (#59).
+<a href=#303 id=303 data-nosnippet>303</a></span><span class="kw">fn </span>process_key(key: ProcessKey) -&gt; <span class="prelude-ty">Result</span>&lt;events::Name, SimulateError&gt; {
+<a href=#304 id=304 data-nosnippet>304</a>    name(<span class="kw-2">&amp;</span><span class="macro">format!</span>(<span class="string">"{}@{}"</span>, key.pid, key.created.<span class="number">0</span>))
+<a href=#305 id=305 data-nosnippet>305</a>}
+<a href=#306 id=306 data-nosnippet>306</a>
+<a href=#307 id=307 data-nosnippet>307</a><span class="kw">fn </span>signers&lt;S: SignatureVerifier + <span class="question-mark">?</span>Sized&gt;(
+<a href=#308 id=308 data-nosnippet>308</a>    sigs: <span class="kw-2">&amp;</span>S,
+<a href=#309 id=309 data-nosnippet>309</a>    path: <span class="kw-2">&amp;</span>str,
+<a href=#310 id=310 data-nosnippet>310</a>) -&gt; <span class="prelude-ty">Result</span>&lt;events::BoundedVec&lt;Signer, { events::MAX_SIGNERS }&gt;, SimulateError&gt; {
+<a href=#311 id=311 data-nosnippet>311</a>    <span class="kw">let </span><span class="kw-2">mut </span>out = Vec::new();
+<a href=#312 id=312 data-nosnippet>312</a>    <span class="kw">for </span>sig <span class="kw">in </span>sigs.embedded(path)<span class="question-mark">?</span>.into_iter().take(events::MAX_SIGNERS) {
+<a href=#313 id=313 data-nosnippet>313</a>        <span class="kw">let </span>leaf = sig.chain.first();
+<a href=#314 id=314 data-nosnippet>314</a>        out.push(Signer {
+<a href=#315 id=315 data-nosnippet>315</a>            publisher: leaf.map(|c| name(<span class="kw-2">&amp;</span>c.subject)).transpose()<span class="question-mark">?</span>,
+<a href=#316 id=316 data-nosnippet>316</a>            issuer: leaf.map(|c| name(<span class="kw-2">&amp;</span>c.issuer)).transpose()<span class="question-mark">?</span>,
+<a href=#317 id=317 data-nosnippet>317</a>            chain_valid: <span class="prelude-val">Some</span>(sig.status == VerificationError::Ok),
+<a href=#318 id=318 data-nosnippet>318</a>            verification_error: u8::try_from(sig.status.code()).ok(),
+<a href=#319 id=319 data-nosnippet>319</a>            ..Signer::default()
+<a href=#320 id=320 data-nosnippet>320</a>        });
+<a href=#321 id=321 data-nosnippet>321</a>    }
+<a href=#322 id=322 data-nosnippet>322</a>    events::BoundedVec::new(out).map_err(|e| invalid(<span class="string">"signers"</span>, e))
+<a href=#323 id=323 data-nosnippet>323</a>}
+<a href=#324 id=324 data-nosnippet>324</a>
+<a href=#325 id=325 data-nosnippet>325</a><span class="doccomment">/// The process field set for `record`, with its parent and grandparent
+<a href=#326 id=326 data-nosnippet>326</a>/// from the PID-reuse-safe ancestry.
+<a href=#327 id=327 data-nosnippet>327</a></span><span class="kw">fn </span>process&lt;P: Platform&gt;(platform: <span class="kw-2">&amp;</span>P, record: <span class="kw-2">&amp;</span>ProcessRecord) -&gt; <span class="prelude-ty">Result</span>&lt;Process, SimulateError&gt; {
+<a href=#328 id=328 data-nosnippet>328</a>    <span class="kw">let </span>chain = ancestry(platform.processes(), record.key)<span class="question-mark">?</span>;
+<a href=#329 id=329 data-nosnippet>329</a>    <span class="kw">let </span>token = platform.identity().token(record.key)<span class="question-mark">?</span>;
+<a href=#330 id=330 data-nosnippet>330</a>    <span class="kw">let </span>parent = chain
+<a href=#331 id=331 data-nosnippet>331</a>        .first()
+<a href=#332 id=332 data-nosnippet>332</a>        .map(|p| -&gt; <span class="prelude-ty">Result</span>&lt;Box&lt;ParentProcess&gt;, SimulateError&gt; {
+<a href=#333 id=333 data-nosnippet>333</a>            <span class="prelude-val">Ok</span>(Box::new(ParentProcess {
+<a href=#334 id=334 data-nosnippet>334</a>                pid: <span class="prelude-val">Some</span>(p.key.pid),
+<a href=#335 id=335 data-nosnippet>335</a>                process_key: <span class="prelude-val">Some</span>(process_key(p.key)<span class="question-mark">?</span>),
+<a href=#336 id=336 data-nosnippet>336</a>                image_path: <span class="prelude-val">Some</span>(long(<span class="kw-2">&amp;</span>p.image_path)<span class="question-mark">?</span>),
+<a href=#337 id=337 data-nosnippet>337</a>                ..ParentProcess::default()
+<a href=#338 id=338 data-nosnippet>338</a>            }))
+<a href=#339 id=339 data-nosnippet>339</a>        })
+<a href=#340 id=340 data-nosnippet>340</a>        .transpose()<span class="question-mark">?</span>;
+<a href=#341 id=341 data-nosnippet>341</a>    <span class="kw">let </span>grandparent = chain
+<a href=#342 id=342 data-nosnippet>342</a>        .get(<span class="number">1</span>)
+<a href=#343 id=343 data-nosnippet>343</a>        .map(|g| -&gt; <span class="prelude-ty">Result</span>&lt;ProcessSummary, SimulateError&gt; {
+<a href=#344 id=344 data-nosnippet>344</a>            <span class="prelude-val">Ok</span>(ProcessSummary {
+<a href=#345 id=345 data-nosnippet>345</a>                pid: <span class="prelude-val">Some</span>(g.key.pid),
+<a href=#346 id=346 data-nosnippet>346</a>                process_key: <span class="prelude-val">Some</span>(process_key(g.key)<span class="question-mark">?</span>),
+<a href=#347 id=347 data-nosnippet>347</a>                image_path: <span class="prelude-val">Some</span>(long(<span class="kw-2">&amp;</span>g.image_path)<span class="question-mark">?</span>),
+<a href=#348 id=348 data-nosnippet>348</a>            })
+<a href=#349 id=349 data-nosnippet>349</a>        })
+<a href=#350 id=350 data-nosnippet>350</a>        .transpose()<span class="question-mark">?</span>;
+<a href=#351 id=351 data-nosnippet>351</a>    <span class="prelude-val">Ok</span>(Process {
+<a href=#352 id=352 data-nosnippet>352</a>        pid: <span class="prelude-val">Some</span>(record.key.pid),
+<a href=#353 id=353 data-nosnippet>353</a>        process_key: <span class="prelude-val">Some</span>(process_key(record.key)<span class="question-mark">?</span>),
+<a href=#354 id=354 data-nosnippet>354</a>        image_path: <span class="prelude-val">Some</span>(long(<span class="kw-2">&amp;</span>record.image_path)<span class="question-mark">?</span>),
+<a href=#355 id=355 data-nosnippet>355</a>        image_path_normalised: <span class="prelude-val">Some</span>(long(
+<a href=#356 id=356 data-nosnippet>356</a>            palisade_core::path::normalize(<span class="kw-2">&amp;</span>record.image_path).as_str(),
+<a href=#357 id=357 data-nosnippet>357</a>        )<span class="question-mark">?</span>),
+<a href=#358 id=358 data-nosnippet>358</a>        cmdline: record.command_line.as_deref().map(long).transpose()<span class="question-mark">?</span>,
+<a href=#359 id=359 data-nosnippet>359</a>        signers: signers(platform.signatures(), <span class="kw-2">&amp;</span>record.image_path)<span class="question-mark">?</span>,
+<a href=#360 id=360 data-nosnippet>360</a>        integrity_level: <span class="prelude-val">Some</span>(integrity(token.integrity)),
+<a href=#361 id=361 data-nosnippet>361</a>        token_elevation_type: <span class="prelude-val">Some</span>(elevation(token.elevation)),
+<a href=#362 id=362 data-nosnippet>362</a>        owner_sid: <span class="prelude-val">Some</span>(
+<a href=#363 id=363 data-nosnippet>363</a>            token
+<a href=#364 id=364 data-nosnippet>364</a>                .user_sid
+<a href=#365 id=365 data-nosnippet>365</a>                .parse()
+<a href=#366 id=366 data-nosnippet>366</a>                .map_err(|e| invalid(<span class="kw-2">&amp;</span>token.user_sid, e))<span class="question-mark">?</span>,
+<a href=#367 id=367 data-nosnippet>367</a>        ),
+<a href=#368 id=368 data-nosnippet>368</a>        parent,
+<a href=#369 id=369 data-nosnippet>369</a>        grandparent,
+<a href=#370 id=370 data-nosnippet>370</a>        ..Process::default()
+<a href=#371 id=371 data-nosnippet>371</a>    })
+<a href=#372 id=372 data-nosnippet>372</a>}
+<a href=#373 id=373 data-nosnippet>373</a>
+<a href=#374 id=374 data-nosnippet>374</a><span class="doccomment">/// The `exec.decision` event for the process `key`, read entirely through
+<a href=#375 id=375 data-nosnippet>375</a>/// the platform traits.
+<a href=#376 id=376 data-nosnippet>376</a></span><span class="kw">fn </span>exec_decision&lt;P: Platform&gt;(
+<a href=#377 id=377 data-nosnippet>377</a>    producer: <span class="kw-2">&amp;mut </span>Producer,
+<a href=#378 id=378 data-nosnippet>378</a>    platform: <span class="kw-2">&amp;</span>P,
+<a href=#379 id=379 data-nosnippet>379</a>    key: ProcessKey,
+<a href=#380 id=380 data-nosnippet>380</a>    outcome: Outcome,
+<a href=#381 id=381 data-nosnippet>381</a>) -&gt; <span class="prelude-ty">Result</span>&lt;Event, SimulateError&gt; {
+<a href=#382 id=382 data-nosnippet>382</a>    <span class="kw">let </span>record = platform.processes().get(key)<span class="question-mark">?</span>;
+<a href=#383 id=383 data-nosnippet>383</a>    <span class="kw">let </span>token = platform.identity().token(key)<span class="question-mark">?</span>;
+<a href=#384 id=384 data-nosnippet>384</a>    <span class="kw">let </span>account = platform.identity().account_name(<span class="kw-2">&amp;</span>token.user_sid)<span class="question-mark">?</span>;
+<a href=#385 id=385 data-nosnippet>385</a>    <span class="kw">let </span>verb = <span class="kw">match </span>outcome {
+<a href=#386 id=386 data-nosnippet>386</a>        Outcome::Blocked =&gt; <span class="string">"blocked"</span>,
+<a href=#387 id=387 data-nosnippet>387</a>        Outcome::Audited =&gt; <span class="string">"audited (would have been blocked)"</span>,
+<a href=#388 id=388 data-nosnippet>388</a>        <span class="kw">_ </span>=&gt; <span class="string">"allowed"</span>,
+<a href=#389 id=389 data-nosnippet>389</a>    };
+<a href=#390 id=390 data-nosnippet>390</a>    <span class="kw">let </span><span class="kw-2">mut </span>event = producer.event(
+<a href=#391 id=391 data-nosnippet>391</a>        platform.clock(),
+<a href=#392 id=392 data-nosnippet>392</a>        EventType::ExecDecision,
+<a href=#393 id=393 data-nosnippet>393</a>        <span class="string">"execute"</span>,
+<a href=#394 id=394 data-nosnippet>394</a>        outcome,
+<a href=#395 id=395 data-nosnippet>395</a>        <span class="kw-2">&amp;</span><span class="macro">format!</span>(<span class="string">"Simulated: {} was {verb}."</span>, record.image_path),
+<a href=#396 id=396 data-nosnippet>396</a>    )<span class="question-mark">?</span>;
+<a href=#397 id=397 data-nosnippet>397</a>    <span class="kw">if </span>outcome != Outcome::Allowed {
+<a href=#398 id=398 data-nosnippet>398</a>        event.severity =
+<a href=#399 id=399 data-nosnippet>399</a>            Severity::new(event.severity.get().saturating_add(<span class="number">2</span>)).unwrap_or(Severity::MAX);
+<a href=#400 id=400 data-nosnippet>400</a>    }
+<a href=#401 id=401 data-nosnippet>401</a>    event.user = <span class="prelude-val">Some</span>(user(<span class="kw-2">&amp;</span>token, account.as_ref())<span class="question-mark">?</span>);
+<a href=#402 id=402 data-nosnippet>402</a>    <span class="kw">let </span>process = process(platform, <span class="kw-2">&amp;</span>record)<span class="question-mark">?</span>;
+<a href=#403 id=403 data-nosnippet>403</a>    <span class="kw">let </span>(digest, size) = hash_file(platform.file_system(), <span class="kw-2">&amp;</span>record.image_path)<span class="question-mark">?</span>;
+<a href=#404 id=404 data-nosnippet>404</a>    <span class="kw">let </span>file = events::File {
+<a href=#405 id=405 data-nosnippet>405</a>        path: process.image_path.clone(),
+<a href=#406 id=406 data-nosnippet>406</a>        path_normalised: process.image_path_normalised.clone(),
+<a href=#407 id=407 data-nosnippet>407</a>        object_type: <span class="prelude-val">Some</span>(events::ObjectType::Executable),
+<a href=#408 id=408 data-nosnippet>408</a>        size: <span class="prelude-val">Some</span>(size),
+<a href=#409 id=409 data-nosnippet>409</a>        hashes: events::Hashes {
+<a href=#410 id=410 data-nosnippet>410</a>            sha256: <span class="prelude-val">Some</span>(events::Sha256Hex::from_bytes(digest)),
+<a href=#411 id=411 data-nosnippet>411</a>            ..events::Hashes::default()
+<a href=#412 id=412 data-nosnippet>412</a>        },
+<a href=#413 id=413 data-nosnippet>413</a>        signers: process.signers.clone(),
+<a href=#414 id=414 data-nosnippet>414</a>        ..events::File::default()
+<a href=#415 id=415 data-nosnippet>415</a>    };
+<a href=#416 id=416 data-nosnippet>416</a>    event.process = <span class="prelude-val">Some</span>(process);
+<a href=#417 id=417 data-nosnippet>417</a>    event.file = <span class="prelude-val">Some</span>(file);
+<a href=#418 id=418 data-nosnippet>418</a>    <span class="prelude-val">Ok</span>(event)
+<a href=#419 id=419 data-nosnippet>419</a>}
+<a href=#420 id=420 data-nosnippet>420</a>
+<a href=#421 id=421 data-nosnippet>421</a><span class="doccomment">/// The contents the simulator gives an image: invented, but distinct per
+<a href=#422 id=422 data-nosnippet>422</a>/// path, so every image has its own hash.
+<a href=#423 id=423 data-nosnippet>423</a></span><span class="kw">fn </span>image_contents(path: <span class="kw-2">&amp;</span>str) -&gt; Vec&lt;u8&gt; {
+<a href=#424 id=424 data-nosnippet>424</a>    <span class="macro">format!</span>(<span class="string">"MZ simulated image {path}"</span>).into_bytes()
+<a href=#425 id=425 data-nosnippet>425</a>}
+<a href=#426 id=426 data-nosnippet>426</a>
+<a href=#427 id=427 data-nosnippet>427</a><span class="doccomment">/// `BUILTIN\\Administrators`.
+<a href=#428 id=428 data-nosnippet>428</a></span><span class="kw">const </span>ADMINISTRATORS: <span class="kw-2">&amp;</span>str = <span class="string">"S-1-5-32-544"</span>;
+<a href=#429 id=429 data-nosnippet>429</a>
+<a href=#430 id=430 data-nosnippet>430</a><span class="doccomment">/// The token of a process run by `sid`: elevated users hold the
+<a href=#431 id=431 data-nosnippet>431</a>/// Administrators group.
+<a href=#432 id=432 data-nosnippet>432</a></span><span class="kw">fn </span>token_for(scenario: <span class="kw-2">&amp;</span>Scenario, sid: <span class="kw-2">&amp;</span>str) -&gt; <span class="prelude-ty">Result</span>&lt;TokenInfo, SimulateError&gt; {
+<a href=#433 id=433 data-nosnippet>433</a>    <span class="kw">let </span>spec = scenario
+<a href=#434 id=434 data-nosnippet>434</a>        .users
+<a href=#435 id=435 data-nosnippet>435</a>        .iter()
+<a href=#436 id=436 data-nosnippet>436</a>        .find(|u| u.sid.eq_ignore_ascii_case(sid))
+<a href=#437 id=437 data-nosnippet>437</a>        .ok_or_else(|| SimulateError(<span class="macro">format!</span>(<span class="string">"user {sid} is not declared"</span>)))<span class="question-mark">?</span>;
+<a href=#438 id=438 data-nosnippet>438</a>    <span class="kw">let </span>session_kind = <span class="kw">match </span>spec.session.as_str() {
+<a href=#439 id=439 data-nosnippet>439</a>        <span class="string">"remote_desktop" </span>=&gt; SessionKind::RemoteDesktop,
+<a href=#440 id=440 data-nosnippet>440</a>        <span class="string">"services" </span>=&gt; SessionKind::Services,
+<a href=#441 id=441 data-nosnippet>441</a>        <span class="kw">_ </span>=&gt; SessionKind::Console,
+<a href=#442 id=442 data-nosnippet>442</a>    };
+<a href=#443 id=443 data-nosnippet>443</a>    <span class="kw">let </span>system = session_kind == SessionKind::Services;
+<a href=#444 id=444 data-nosnippet>444</a>    <span class="prelude-val">Ok</span>(TokenInfo {
+<a href=#445 id=445 data-nosnippet>445</a>        user_sid: spec.sid.clone(),
+<a href=#446 id=446 data-nosnippet>446</a>        groups: <span class="kw">if </span>spec.elevated {
+<a href=#447 id=447 data-nosnippet>447</a>            <span class="macro">vec!</span>[GroupMembership {
+<a href=#448 id=448 data-nosnippet>448</a>                sid: ADMINISTRATORS.to_owned(),
+<a href=#449 id=449 data-nosnippet>449</a>                deny_only: <span class="bool-val">false</span>,
+<a href=#450 id=450 data-nosnippet>450</a>            }]
+<a href=#451 id=451 data-nosnippet>451</a>        } <span class="kw">else </span>{
+<a href=#452 id=452 data-nosnippet>452</a>            Vec::new()
+<a href=#453 id=453 data-nosnippet>453</a>        },
+<a href=#454 id=454 data-nosnippet>454</a>        session_id: <span class="kw">if </span>system { <span class="number">0 </span>} <span class="kw">else </span>{ <span class="number">1 </span>},
+<a href=#455 id=455 data-nosnippet>455</a>        session_kind,
+<a href=#456 id=456 data-nosnippet>456</a>        integrity: <span class="kw">if </span>system {
+<a href=#457 id=457 data-nosnippet>457</a>            IntegrityLevel::System
+<a href=#458 id=458 data-nosnippet>458</a>        } <span class="kw">else if </span>spec.elevated {
+<a href=#459 id=459 data-nosnippet>459</a>            IntegrityLevel::High
+<a href=#460 id=460 data-nosnippet>460</a>        } <span class="kw">else </span>{
+<a href=#461 id=461 data-nosnippet>461</a>            IntegrityLevel::Medium
+<a href=#462 id=462 data-nosnippet>462</a>        },
+<a href=#463 id=463 data-nosnippet>463</a>        elevation: <span class="kw">if </span>spec.elevated {
+<a href=#464 id=464 data-nosnippet>464</a>            Elevation::Full
+<a href=#465 id=465 data-nosnippet>465</a>        } <span class="kw">else </span>{
+<a href=#466 id=466 data-nosnippet>466</a>            Elevation::Default
+<a href=#467 id=467 data-nosnippet>467</a>        },
+<a href=#468 id=468 data-nosnippet>468</a>        elevated: spec.elevated,
+<a href=#469 id=469 data-nosnippet>469</a>    })
+<a href=#470 id=470 data-nosnippet>470</a>}
+<a href=#471 id=471 data-nosnippet>471</a>
+<a href=#472 id=472 data-nosnippet>472</a><span class="doccomment">/// Builds the mock platform for `scenario`: the device, the users and the
+<a href=#473 id=473 data-nosnippet>473</a>/// processes already running.
+<a href=#474 id=474 data-nosnippet>474</a></span><span class="kw">fn </span>setup(scenario: <span class="kw-2">&amp;</span>Scenario) -&gt; <span class="prelude-ty">Result</span>&lt;(MockPlatform, Identity), SimulateError&gt; {
+<a href=#475 id=475 data-nosnippet>475</a>    <span class="kw">let </span>start = UtcTime(scenario.start.unix_micros());
+<a href=#476 id=476 data-nosnippet>476</a>    <span class="kw">let </span><span class="kw-2">mut </span>platform = MockPlatform {
+<a href=#477 id=477 data-nosnippet>477</a>        clock: MockClock::new(start, MonotonicTime(<span class="number">0</span>)),
+<a href=#478 id=478 data-nosnippet>478</a>        ..MockPlatform::default()
+<a href=#479 id=479 data-nosnippet>479</a>    };
+<a href=#480 id=480 data-nosnippet>480</a>    <span class="kw">let </span>d = <span class="kw-2">&amp;</span>scenario.device;
+<a href=#481 id=481 data-nosnippet>481</a>    platform.environment.hostname.clone_from(<span class="kw-2">&amp;</span>d.hostname);
+<a href=#482 id=482 data-nosnippet>482</a>    platform.environment.domain.clone_from(<span class="kw-2">&amp;</span>d.domain);
+<a href=#483 id=483 data-nosnippet>483</a>    platform.environment.os_version = parse_version(<span class="kw-2">&amp;</span>d.os_version)<span class="question-mark">?</span>;
+<a href=#484 id=484 data-nosnippet>484</a>    platform.environment.architecture = <span class="kw">match </span>d.architecture.as_str() {
+<a href=#485 id=485 data-nosnippet>485</a>        <span class="string">"x64" </span>=&gt; Architecture::X64,
+<a href=#486 id=486 data-nosnippet>486</a>        <span class="string">"arm64" </span>=&gt; Architecture::Arm64,
+<a href=#487 id=487 data-nosnippet>487</a>        <span class="string">"x86" </span>=&gt; Architecture::X86,
+<a href=#488 id=488 data-nosnippet>488</a>        other =&gt; <span class="kw">return </span><span class="prelude-val">Err</span>(SimulateError(<span class="macro">format!</span>(<span class="string">"unknown architecture `{other}`"</span>))),
+<a href=#489 id=489 data-nosnippet>489</a>    };
+<a href=#490 id=490 data-nosnippet>490</a>    <span class="kw">for </span>u <span class="kw">in </span><span class="kw-2">&amp;</span>scenario.users {
+<a href=#491 id=491 data-nosnippet>491</a>        platform.identity.set_account_name(
+<a href=#492 id=492 data-nosnippet>492</a>            <span class="kw-2">&amp;</span>u.sid,
+<a href=#493 id=493 data-nosnippet>493</a>            AccountName {
+<a href=#494 id=494 data-nosnippet>494</a>                domain: u.domain.clone(),
+<a href=#495 id=495 data-nosnippet>495</a>                name: u.name.clone(),
+<a href=#496 id=496 data-nosnippet>496</a>            },
+<a href=#497 id=497 data-nosnippet>497</a>        );
+<a href=#498 id=498 data-nosnippet>498</a>    }
+<a href=#499 id=499 data-nosnippet>499</a>    <span class="comment">// Running processes were created before the agent started, in order.
+<a href=#500 id=500 data-nosnippet>500</a>    </span><span class="kw">let </span>count = i64::try_from(scenario.running.len()).unwrap_or(i64::MAX);
+<a href=#501 id=501 data-nosnippet>501</a>    <span class="kw">for </span>(i, p) <span class="kw">in </span>scenario.running.iter().enumerate() {
+<a href=#502 id=502 data-nosnippet>502</a>        <span class="kw">let </span>i = i64::try_from(i).unwrap_or(i64::MAX);
+<a href=#503 id=503 data-nosnippet>503</a>        <span class="kw">let </span>key = ProcessKey {
+<a href=#504 id=504 data-nosnippet>504</a>            pid: p.pid,
+<a href=#505 id=505 data-nosnippet>505</a>            created: start.saturating_add_micros((i - count).saturating_mul(<span class="number">1_000_000</span>)),
+<a href=#506 id=506 data-nosnippet>506</a>        };
+<a href=#507 id=507 data-nosnippet>507</a>        add_process(<span class="kw-2">&amp;mut </span>platform, key, p.parent, <span class="kw-2">&amp;</span>p.image, <span class="prelude-val">None</span>);
+<a href=#508 id=508 data-nosnippet>508</a>        platform
+<a href=#509 id=509 data-nosnippet>509</a>            .identity
+<a href=#510 id=510 data-nosnippet>510</a>            .set_token(key, token_for(scenario, <span class="kw-2">&amp;</span>p.user)<span class="question-mark">?</span>);
+<a href=#511 id=511 data-nosnippet>511</a>    }
+<a href=#512 id=512 data-nosnippet>512</a>    <span class="kw">let </span>mode = <span class="kw">match </span>scenario.mode.as_str() {
+<a href=#513 id=513 data-nosnippet>513</a>        <span class="string">"monitor" </span>=&gt; EventMode::Monitor,
+<a href=#514 id=514 data-nosnippet>514</a>        <span class="string">"learning" </span>=&gt; EventMode::Learning,
+<a href=#515 id=515 data-nosnippet>515</a>        <span class="string">"enforce" </span>=&gt; EventMode::Enforce,
+<a href=#516 id=516 data-nosnippet>516</a>        <span class="kw">_ </span>=&gt; EventMode::Audit,
+<a href=#517 id=517 data-nosnippet>517</a>    };
+<a href=#518 id=518 data-nosnippet>518</a>    <span class="kw">let </span>tenant = TenantId(d.tenant_id.parse().map_err(|e| invalid(<span class="string">"tenant_id"</span>, e))<span class="question-mark">?</span>);
+<a href=#519 id=519 data-nosnippet>519</a>    <span class="kw">let </span>host_id = HostId(d.host_id.parse().map_err(|e| invalid(<span class="string">"host_id"</span>, e))<span class="question-mark">?</span>);
+<a href=#520 id=520 data-nosnippet>520</a>    <span class="kw">let </span>host = host(<span class="kw-2">&amp;</span>platform.environment, host_id)<span class="question-mark">?</span>;
+<a href=#521 id=521 data-nosnippet>521</a>    <span class="prelude-val">Ok</span>((platform, Identity { tenant, host, mode }))
+<a href=#522 id=522 data-nosnippet>522</a>}
+<a href=#523 id=523 data-nosnippet>523</a>
+<a href=#524 id=524 data-nosnippet>524</a><span class="kw">fn </span>parse_version(text: <span class="kw-2">&amp;</span>str) -&gt; <span class="prelude-ty">Result</span>&lt;OsVersion, SimulateError&gt; {
+<a href=#525 id=525 data-nosnippet>525</a>    <span class="kw">let </span>parts: Vec&lt;u32&gt; = text
+<a href=#526 id=526 data-nosnippet>526</a>        .split(<span class="string">'.'</span>)
+<a href=#527 id=527 data-nosnippet>527</a>        .map(str::parse)
+<a href=#528 id=528 data-nosnippet>528</a>        .collect::&lt;<span class="prelude-ty">Result</span>&lt;<span class="kw">_</span>, <span class="kw">_</span>&gt;&gt;()
+<a href=#529 id=529 data-nosnippet>529</a>        .map_err(|e| invalid(<span class="string">"os_version"</span>, e))<span class="question-mark">?</span>;
+<a href=#530 id=530 data-nosnippet>530</a>    <span class="kw">match </span>parts.as_slice() {
+<a href=#531 id=531 data-nosnippet>531</a>        [major, minor, build, revision] =&gt; <span class="prelude-val">Ok</span>(OsVersion {
+<a href=#532 id=532 data-nosnippet>532</a>            major: <span class="kw-2">*</span>major,
+<a href=#533 id=533 data-nosnippet>533</a>            minor: <span class="kw-2">*</span>minor,
+<a href=#534 id=534 data-nosnippet>534</a>            build: <span class="kw-2">*</span>build,
+<a href=#535 id=535 data-nosnippet>535</a>            revision: <span class="kw-2">*</span>revision,
+<a href=#536 id=536 data-nosnippet>536</a>        }),
+<a href=#537 id=537 data-nosnippet>537</a>        <span class="kw">_ </span>=&gt; <span class="prelude-val">Err</span>(SimulateError(<span class="macro">format!</span>(
+<a href=#538 id=538 data-nosnippet>538</a>            <span class="string">"os_version `{text}` is not major.minor.build.revision"
+<a href=#539 id=539 data-nosnippet>539</a>        </span>))),
+<a href=#540 id=540 data-nosnippet>540</a>    }
+<a href=#541 id=541 data-nosnippet>541</a>}
+<a href=#542 id=542 data-nosnippet>542</a>
+<a href=#543 id=543 data-nosnippet>543</a><span class="kw">fn </span>add_process(
+<a href=#544 id=544 data-nosnippet>544</a>    platform: <span class="kw-2">&amp;mut </span>MockPlatform,
+<a href=#545 id=545 data-nosnippet>545</a>    key: ProcessKey,
+<a href=#546 id=546 data-nosnippet>546</a>    parent: <span class="prelude-ty">Option</span>&lt;u32&gt;,
+<a href=#547 id=547 data-nosnippet>547</a>    image: <span class="kw-2">&amp;</span>str,
+<a href=#548 id=548 data-nosnippet>548</a>    command_line: <span class="prelude-ty">Option</span>&lt;<span class="kw-2">&amp;</span>str&gt;,
+<a href=#549 id=549 data-nosnippet>549</a>) {
+<a href=#550 id=550 data-nosnippet>550</a>    platform.processes.start(ProcessRecord {
+<a href=#551 id=551 data-nosnippet>551</a>        key,
+<a href=#552 id=552 data-nosnippet>552</a>        parent_pid: parent,
+<a href=#553 id=553 data-nosnippet>553</a>        machine: <span class="prelude-val">None</span>,
+<a href=#554 id=554 data-nosnippet>554</a>        image_path: image.to_owned(),
+<a href=#555 id=555 data-nosnippet>555</a>        command_line: command_line.map(str::to_owned),
+<a href=#556 id=556 data-nosnippet>556</a>    });
+<a href=#557 id=557 data-nosnippet>557</a>    platform
+<a href=#558 id=558 data-nosnippet>558</a>        .fs
+<a href=#559 id=559 data-nosnippet>559</a>        .insert(image, MockFile::new(image_contents(image)));
+<a href=#560 id=560 data-nosnippet>560</a>}
+<a href=#561 id=561 data-nosnippet>561</a>
+<a href=#562 id=562 data-nosnippet>562</a><span class="doccomment">/// Replays `scenario`, emitting every event into `sink`. Returns the number
+<a href=#563 id=563 data-nosnippet>563</a>/// of events emitted.
 <a href=#564 id=564 data-nosnippet>564</a>///
-<a href=#565 id=565 data-nosnippet>565</a>/// A scenario value the event schema rejects (an invalid SID or ID, an
-<a href=#566 id=566 data-nosnippet>566</a>/// over-long name), or a sink that refuses an event.
-<a href=#567 id=567 data-nosnippet>567</a></span><span class="kw">pub fn </span>run(scenario: <span class="kw-2">&amp;</span>Scenario, sink: <span class="kw-2">&amp;mut </span><span class="kw">dyn </span>EventSink&lt;Event&gt;) -&gt; <span class="prelude-ty">Result</span>&lt;u64, SimulateError&gt; {
-<a href=#568 id=568 data-nosnippet>568</a>    <span class="kw">let </span>(<span class="kw-2">mut </span>platform, identity) = setup(scenario)<span class="question-mark">?</span>;
-<a href=#569 id=569 data-nosnippet>569</a>    <span class="kw">let </span><span class="kw-2">mut </span>producer = Producer {
-<a href=#570 id=570 data-nosnippet>570</a>        identity,
-<a href=#571 id=571 data-nosnippet>571</a>        seq: <span class="number">0</span>,
-<a href=#572 id=572 data-nosnippet>572</a>        prev: <span class="prelude-val">None</span>,
-<a href=#573 id=573 data-nosnippet>573</a>        ids: IdSource(<span class="number">0</span>),
-<a href=#574 id=574 data-nosnippet>574</a>    };
-<a href=#575 id=575 data-nosnippet>575</a>    <span class="kw">let </span>started = producer.event(
-<a href=#576 id=576 data-nosnippet>576</a>        platform.clock(),
-<a href=#577 id=577 data-nosnippet>577</a>        EventType::AgentStarted,
-<a href=#578 id=578 data-nosnippet>578</a>        <span class="string">"start"</span>,
-<a href=#579 id=579 data-nosnippet>579</a>        Outcome::Info,
-<a href=#580 id=580 data-nosnippet>580</a>        <span class="string">"Simulated agent started."</span>,
-<a href=#581 id=581 data-nosnippet>581</a>    )<span class="question-mark">?</span>;
-<a href=#582 id=582 data-nosnippet>582</a>    producer.emit(started, sink)<span class="question-mark">?</span>;
-<a href=#583 id=583 data-nosnippet>583</a>    <span class="kw">for </span>step <span class="kw">in </span><span class="kw-2">&amp;</span>scenario.steps {
-<a href=#584 id=584 data-nosnippet>584</a>        <span class="comment">// At least one microsecond passes, so no two processes share a
-<a href=#585 id=585 data-nosnippet>585</a>        // creation time, and a reused process ID always gets a new key.
-<a href=#586 id=586 data-nosnippet>586</a>        </span>platform
-<a href=#587 id=587 data-nosnippet>587</a>            .clock
-<a href=#588 id=588 data-nosnippet>588</a>            .advance(step.after_ms.saturating_mul(<span class="number">1000</span>).max(<span class="number">1</span>));
-<a href=#589 id=589 data-nosnippet>589</a>        <span class="kw">for </span>pid <span class="kw">in </span><span class="kw-2">&amp;</span>step.exited {
-<a href=#590 id=590 data-nosnippet>590</a>            platform.processes.exit(<span class="kw-2">*</span>pid);
-<a href=#591 id=591 data-nosnippet>591</a>        }
-<a href=#592 id=592 data-nosnippet>592</a>        <span class="kw">let </span>key = ProcessKey {
-<a href=#593 id=593 data-nosnippet>593</a>            pid: step.pid,
-<a href=#594 id=594 data-nosnippet>594</a>            created: platform.clock.now_utc(),
-<a href=#595 id=595 data-nosnippet>595</a>        };
-<a href=#596 id=596 data-nosnippet>596</a>        add_process(
-<a href=#597 id=597 data-nosnippet>597</a>            <span class="kw-2">&amp;mut </span>platform,
-<a href=#598 id=598 data-nosnippet>598</a>            key,
-<a href=#599 id=599 data-nosnippet>599</a>            step.parent,
-<a href=#600 id=600 data-nosnippet>600</a>            <span class="kw-2">&amp;</span>step.image,
-<a href=#601 id=601 data-nosnippet>601</a>            step.command_line.as_deref(),
-<a href=#602 id=602 data-nosnippet>602</a>        );
-<a href=#603 id=603 data-nosnippet>603</a>        platform
-<a href=#604 id=604 data-nosnippet>604</a>            .identity
-<a href=#605 id=605 data-nosnippet>605</a>            .set_token(key, token_for(scenario, <span class="kw-2">&amp;</span>step.user)<span class="question-mark">?</span>);
-<a href=#606 id=606 data-nosnippet>606</a>        <span class="comment">// Each step states the image's signature, so a later unsigned step
-<a href=#607 id=607 data-nosnippet>607</a>        // with the same image path does not inherit an earlier signature.
-<a href=#608 id=608 data-nosnippet>608</a>        </span>platform.signatures.set_embedded(<span class="kw-2">&amp;</span>step.image, Vec::new());
-<a href=#609 id=609 data-nosnippet>609</a>        <span class="kw">if let </span><span class="prelude-val">Some</span>(publisher) = <span class="kw-2">&amp;</span>step.signer {
-<a href=#610 id=610 data-nosnippet>610</a>            platform.signatures.set_embedded(
-<a href=#611 id=611 data-nosnippet>611</a>                <span class="kw-2">&amp;</span>step.image,
-<a href=#612 id=612 data-nosnippet>612</a>                <span class="macro">vec!</span>[SignatureResult {
-<a href=#613 id=613 data-nosnippet>613</a>                    source: SignatureSource::Embedded,
-<a href=#614 id=614 data-nosnippet>614</a>                    status: VerificationError::Ok,
-<a href=#615 id=615 data-nosnippet>615</a>                    chain: <span class="macro">vec!</span>[CertificateSummary {
-<a href=#616 id=616 data-nosnippet>616</a>                        subject: publisher.clone(),
-<a href=#617 id=617 data-nosnippet>617</a>                        issuer: <span class="macro">format!</span>(<span class="string">"{publisher} Code Signing CA"</span>),
-<a href=#618 id=618 data-nosnippet>618</a>                        sha256: sha256(publisher.as_bytes()),
-<a href=#619 id=619 data-nosnippet>619</a>                    }],
-<a href=#620 id=620 data-nosnippet>620</a>                    signing_time: <span class="prelude-val">None</span>,
-<a href=#621 id=621 data-nosnippet>621</a>                }],
-<a href=#622 id=622 data-nosnippet>622</a>            );
-<a href=#623 id=623 data-nosnippet>623</a>        }
-<a href=#624 id=624 data-nosnippet>624</a>        <span class="kw">let </span>outcome = scenario::parse_outcome(<span class="kw-2">&amp;</span>step.outcome)
-<a href=#625 id=625 data-nosnippet>625</a>            .ok_or_else(|| SimulateError(<span class="macro">format!</span>(<span class="string">"unknown outcome `{}`"</span>, step.outcome)))<span class="question-mark">?</span>;
-<a href=#626 id=626 data-nosnippet>626</a>        <span class="kw">let </span>event = exec_decision(<span class="kw-2">&amp;mut </span>producer, <span class="kw-2">&amp;</span>platform, key, outcome)<span class="question-mark">?</span>;
-<a href=#627 id=627 data-nosnippet>627</a>        producer.emit(event, sink)<span class="question-mark">?</span>;
-<a href=#628 id=628 data-nosnippet>628</a>    }
-<a href=#629 id=629 data-nosnippet>629</a>    platform.clock.advance(<span class="number">1000</span>);
-<a href=#630 id=630 data-nosnippet>630</a>    <span class="kw">let </span>stopped = producer.event(
-<a href=#631 id=631 data-nosnippet>631</a>        platform.clock(),
-<a href=#632 id=632 data-nosnippet>632</a>        EventType::AgentStopped,
-<a href=#633 id=633 data-nosnippet>633</a>        <span class="string">"stop"</span>,
-<a href=#634 id=634 data-nosnippet>634</a>        Outcome::Info,
-<a href=#635 id=635 data-nosnippet>635</a>        <span class="string">"Simulated agent stopped."</span>,
-<a href=#636 id=636 data-nosnippet>636</a>    )<span class="question-mark">?</span>;
-<a href=#637 id=637 data-nosnippet>637</a>    producer.emit(stopped, sink)<span class="question-mark">?</span>;
-<a href=#638 id=638 data-nosnippet>638</a>    <span class="prelude-val">Ok</span>(producer.seq)
-<a href=#639 id=639 data-nosnippet>639</a>}
-<a href=#640 id=640 data-nosnippet>640</a>
-<a href=#641 id=641 data-nosnippet>641</a><span class="doccomment">/// Writes each event as one line of canonical JSON.
-<a href=#642 id=642 data-nosnippet>642</a></span><span class="kw">pub struct </span>JsonLines&lt;W: Write&gt;(<span class="kw">pub </span>W);
-<a href=#643 id=643 data-nosnippet>643</a>
-<a href=#644 id=644 data-nosnippet>644</a><span class="kw">impl</span>&lt;W: Write&gt; EventSink&lt;Event&gt; <span class="kw">for </span>JsonLines&lt;W&gt; {
-<a href=#645 id=645 data-nosnippet>645</a>    <span class="kw">fn </span>emit(<span class="kw-2">&amp;mut </span><span class="self">self</span>, event: Event) -&gt; palisade_core::platform::Result&lt;()&gt; {
-<a href=#646 id=646 data-nosnippet>646</a>        <span class="kw">let </span>json = event.to_canonical_json().map_err(|e| {
-<a href=#647 id=647 data-nosnippet>647</a>            PlatformError::new(palisade_core::platform::ErrorKind::Other, e.to_string())
-<a href=#648 id=648 data-nosnippet>648</a>        })<span class="question-mark">?</span>;
-<a href=#649 id=649 data-nosnippet>649</a>        <span class="macro">writeln!</span>(<span class="self">self</span>.<span class="number">0</span>, <span class="string">"{json}"</span>).map_err(|e| <span class="kw">crate</span>::platform::io_error(<span class="kw-2">&amp;</span>e, <span class="string">"write"</span>))
-<a href=#650 id=650 data-nosnippet>650</a>    }
-<a href=#651 id=651 data-nosnippet>651</a>}
-<a href=#652 id=652 data-nosnippet>652</a>
-<a href=#653 id=653 data-nosnippet>653</a><span class="attr">#[cfg(test)]
-<a href=#654 id=654 data-nosnippet>654</a></span><span class="kw">mod </span>tests;
+<a href=#565 id=565 data-nosnippet>565</a>/// # Errors
+<a href=#566 id=566 data-nosnippet>566</a>///
+<a href=#567 id=567 data-nosnippet>567</a>/// A scenario value the event schema rejects (an invalid SID or ID, an
+<a href=#568 id=568 data-nosnippet>568</a>/// over-long name), or a sink that refuses an event.
+<a href=#569 id=569 data-nosnippet>569</a></span><span class="kw">pub fn </span>run(scenario: <span class="kw-2">&amp;</span>Scenario, sink: <span class="kw-2">&amp;mut </span><span class="kw">dyn </span>EventSink&lt;Event&gt;) -&gt; <span class="prelude-ty">Result</span>&lt;u64, SimulateError&gt; {
+<a href=#570 id=570 data-nosnippet>570</a>    <span class="kw">let </span>(<span class="kw-2">mut </span>platform, identity) = setup(scenario)<span class="question-mark">?</span>;
+<a href=#571 id=571 data-nosnippet>571</a>    <span class="kw">let </span><span class="kw-2">mut </span>producer = Producer {
+<a href=#572 id=572 data-nosnippet>572</a>        identity,
+<a href=#573 id=573 data-nosnippet>573</a>        seq: <span class="number">0</span>,
+<a href=#574 id=574 data-nosnippet>574</a>        prev: <span class="prelude-val">None</span>,
+<a href=#575 id=575 data-nosnippet>575</a>        ids: IdSource(<span class="number">0</span>),
+<a href=#576 id=576 data-nosnippet>576</a>    };
+<a href=#577 id=577 data-nosnippet>577</a>    <span class="kw">let </span>started = producer.event(
+<a href=#578 id=578 data-nosnippet>578</a>        platform.clock(),
+<a href=#579 id=579 data-nosnippet>579</a>        EventType::AgentStarted,
+<a href=#580 id=580 data-nosnippet>580</a>        <span class="string">"start"</span>,
+<a href=#581 id=581 data-nosnippet>581</a>        Outcome::Info,
+<a href=#582 id=582 data-nosnippet>582</a>        <span class="string">"Simulated agent started."</span>,
+<a href=#583 id=583 data-nosnippet>583</a>    )<span class="question-mark">?</span>;
+<a href=#584 id=584 data-nosnippet>584</a>    producer.emit(started, sink)<span class="question-mark">?</span>;
+<a href=#585 id=585 data-nosnippet>585</a>    <span class="kw">for </span>step <span class="kw">in </span><span class="kw-2">&amp;</span>scenario.steps {
+<a href=#586 id=586 data-nosnippet>586</a>        <span class="comment">// At least one microsecond passes, so no two processes share a
+<a href=#587 id=587 data-nosnippet>587</a>        // creation time, and a reused process ID always gets a new key.
+<a href=#588 id=588 data-nosnippet>588</a>        </span>platform
+<a href=#589 id=589 data-nosnippet>589</a>            .clock
+<a href=#590 id=590 data-nosnippet>590</a>            .advance(step.after_ms.saturating_mul(<span class="number">1000</span>).max(<span class="number">1</span>));
+<a href=#591 id=591 data-nosnippet>591</a>        <span class="kw">for </span>pid <span class="kw">in </span><span class="kw-2">&amp;</span>step.exited {
+<a href=#592 id=592 data-nosnippet>592</a>            platform.processes.exit(<span class="kw-2">*</span>pid);
+<a href=#593 id=593 data-nosnippet>593</a>        }
+<a href=#594 id=594 data-nosnippet>594</a>        <span class="kw">let </span>key = ProcessKey {
+<a href=#595 id=595 data-nosnippet>595</a>            pid: step.pid,
+<a href=#596 id=596 data-nosnippet>596</a>            created: platform.clock.now_utc(),
+<a href=#597 id=597 data-nosnippet>597</a>        };
+<a href=#598 id=598 data-nosnippet>598</a>        add_process(
+<a href=#599 id=599 data-nosnippet>599</a>            <span class="kw-2">&amp;mut </span>platform,
+<a href=#600 id=600 data-nosnippet>600</a>            key,
+<a href=#601 id=601 data-nosnippet>601</a>            step.parent,
+<a href=#602 id=602 data-nosnippet>602</a>            <span class="kw-2">&amp;</span>step.image,
+<a href=#603 id=603 data-nosnippet>603</a>            step.command_line.as_deref(),
+<a href=#604 id=604 data-nosnippet>604</a>        );
+<a href=#605 id=605 data-nosnippet>605</a>        platform
+<a href=#606 id=606 data-nosnippet>606</a>            .identity
+<a href=#607 id=607 data-nosnippet>607</a>            .set_token(key, token_for(scenario, <span class="kw-2">&amp;</span>step.user)<span class="question-mark">?</span>);
+<a href=#608 id=608 data-nosnippet>608</a>        <span class="comment">// Each step states the image's signature, so a later unsigned step
+<a href=#609 id=609 data-nosnippet>609</a>        // with the same image path does not inherit an earlier signature.
+<a href=#610 id=610 data-nosnippet>610</a>        </span>platform.signatures.set_embedded(<span class="kw-2">&amp;</span>step.image, Vec::new());
+<a href=#611 id=611 data-nosnippet>611</a>        <span class="kw">if let </span><span class="prelude-val">Some</span>(publisher) = <span class="kw-2">&amp;</span>step.signer {
+<a href=#612 id=612 data-nosnippet>612</a>            platform.signatures.set_embedded(
+<a href=#613 id=613 data-nosnippet>613</a>                <span class="kw-2">&amp;</span>step.image,
+<a href=#614 id=614 data-nosnippet>614</a>                <span class="macro">vec!</span>[SignatureResult {
+<a href=#615 id=615 data-nosnippet>615</a>                    source: SignatureSource::Embedded,
+<a href=#616 id=616 data-nosnippet>616</a>                    status: VerificationError::Ok,
+<a href=#617 id=617 data-nosnippet>617</a>                    chain: <span class="macro">vec!</span>[CertificateSummary {
+<a href=#618 id=618 data-nosnippet>618</a>                        subject: publisher.clone(),
+<a href=#619 id=619 data-nosnippet>619</a>                        issuer: <span class="macro">format!</span>(<span class="string">"{publisher} Code Signing CA"</span>),
+<a href=#620 id=620 data-nosnippet>620</a>                        sha256: sha256(publisher.as_bytes()),
+<a href=#621 id=621 data-nosnippet>621</a>                    }],
+<a href=#622 id=622 data-nosnippet>622</a>                    signing_time: <span class="prelude-val">None</span>,
+<a href=#623 id=623 data-nosnippet>623</a>                }],
+<a href=#624 id=624 data-nosnippet>624</a>            );
+<a href=#625 id=625 data-nosnippet>625</a>        }
+<a href=#626 id=626 data-nosnippet>626</a>        <span class="kw">let </span>outcome = scenario::parse_outcome(<span class="kw-2">&amp;</span>step.outcome)
+<a href=#627 id=627 data-nosnippet>627</a>            .ok_or_else(|| SimulateError(<span class="macro">format!</span>(<span class="string">"unknown outcome `{}`"</span>, step.outcome)))<span class="question-mark">?</span>;
+<a href=#628 id=628 data-nosnippet>628</a>        <span class="kw">let </span>event = exec_decision(<span class="kw-2">&amp;mut </span>producer, <span class="kw-2">&amp;</span>platform, key, outcome)<span class="question-mark">?</span>;
+<a href=#629 id=629 data-nosnippet>629</a>        producer.emit(event, sink)<span class="question-mark">?</span>;
+<a href=#630 id=630 data-nosnippet>630</a>    }
+<a href=#631 id=631 data-nosnippet>631</a>    platform.clock.advance(<span class="number">1000</span>);
+<a href=#632 id=632 data-nosnippet>632</a>    <span class="kw">let </span>stopped = producer.event(
+<a href=#633 id=633 data-nosnippet>633</a>        platform.clock(),
+<a href=#634 id=634 data-nosnippet>634</a>        EventType::AgentStopped,
+<a href=#635 id=635 data-nosnippet>635</a>        <span class="string">"stop"</span>,
+<a href=#636 id=636 data-nosnippet>636</a>        Outcome::Info,
+<a href=#637 id=637 data-nosnippet>637</a>        <span class="string">"Simulated agent stopped."</span>,
+<a href=#638 id=638 data-nosnippet>638</a>    )<span class="question-mark">?</span>;
+<a href=#639 id=639 data-nosnippet>639</a>    producer.emit(stopped, sink)<span class="question-mark">?</span>;
+<a href=#640 id=640 data-nosnippet>640</a>    <span class="prelude-val">Ok</span>(producer.seq)
+<a href=#641 id=641 data-nosnippet>641</a>}
+<a href=#642 id=642 data-nosnippet>642</a>
+<a href=#643 id=643 data-nosnippet>643</a><span class="doccomment">/// Writes each event as one line of canonical JSON.
+<a href=#644 id=644 data-nosnippet>644</a></span><span class="kw">pub struct </span>JsonLines&lt;W: Write&gt;(<span class="kw">pub </span>W);
+<a href=#645 id=645 data-nosnippet>645</a>
+<a href=#646 id=646 data-nosnippet>646</a><span class="kw">impl</span>&lt;W: Write&gt; EventSink&lt;Event&gt; <span class="kw">for </span>JsonLines&lt;W&gt; {
+<a href=#647 id=647 data-nosnippet>647</a>    <span class="kw">fn </span>emit(<span class="kw-2">&amp;mut </span><span class="self">self</span>, event: Event) -&gt; palisade_core::platform::Result&lt;()&gt; {
+<a href=#648 id=648 data-nosnippet>648</a>        <span class="kw">let </span>json = event.to_canonical_json().map_err(|e| {
+<a href=#649 id=649 data-nosnippet>649</a>            PlatformError::new(palisade_core::platform::ErrorKind::Other, e.to_string())
+<a href=#650 id=650 data-nosnippet>650</a>        })<span class="question-mark">?</span>;
+<a href=#651 id=651 data-nosnippet>651</a>        <span class="macro">writeln!</span>(<span class="self">self</span>.<span class="number">0</span>, <span class="string">"{json}"</span>).map_err(|e| <span class="kw">crate</span>::platform::io_error(<span class="kw-2">&amp;</span>e, <span class="string">"write"</span>))
+<a href=#652 id=652 data-nosnippet>652</a>    }
+<a href=#653 id=653 data-nosnippet>653</a>}
+<a href=#654 id=654 data-nosnippet>654</a>
+<a href=#655 id=655 data-nosnippet>655</a><span class="attr">#[cfg(test)]
+<a href=#656 id=656 data-nosnippet>656</a></span><span class="kw">mod </span>tests;
 </code></pre></div></section></main></body></html>

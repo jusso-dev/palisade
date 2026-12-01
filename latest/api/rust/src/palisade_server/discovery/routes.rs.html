@@ -89,7 +89,7 @@
 <a href=#89 id=89 data-nosnippet>89</a>    p.into_response()
 <a href=#90 id=90 data-nosnippet>90</a>}
 <a href=#91 id=91 data-nosnippet>91</a>
-<a href=#92 id=92 data-nosnippet>92</a><span class="kw">fn </span>query(raw: <span class="prelude-ty">Option</span>&lt;<span class="kw-2">&amp;</span>str&gt;) -&gt; Vec&lt;(String, String)&gt; {
+<a href=#92 id=92 data-nosnippet>92</a><span class="kw">pub</span>(<span class="kw">crate</span>) <span class="kw">fn </span>query(raw: <span class="prelude-ty">Option</span>&lt;<span class="kw-2">&amp;</span>str&gt;) -&gt; Vec&lt;(String, String)&gt; {
 <a href=#93 id=93 data-nosnippet>93</a>    raw.unwrap_or(<span class="string">""</span>)
 <a href=#94 id=94 data-nosnippet>94</a>        .split(<span class="string">'&amp;'</span>)
 <a href=#95 id=95 data-nosnippet>95</a>        .filter(|p| !p.is_empty())

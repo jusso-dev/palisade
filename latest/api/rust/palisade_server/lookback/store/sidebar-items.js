@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"constant":["MAX_LIST"],"fn":["created_at"],"struct":["MemoryReports","PgReports","StoredReport"],"trait":["ReportStore"],"type":["BoxFuture"]};
+window.SIDEBAR_ITEMS = {"constant":["MAX_LIST"],"fn":["created_at"],"struct":["CoverageObservation","MemoryReports","PgReports","StoredReport"],"trait":["ReportStore"],"type":["BoxFuture"]};

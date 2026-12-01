@@ -285,214 +285,258 @@
 <a href=#285 id=285 data-nosnippet>285</a>        <span class="attr">#[cfg(windows)]
 <a href=#286 id=286 data-nosnippet>286</a>        </span>{
 <a href=#287 id=287 data-nosnippet>287</a>            <span class="kw">let _ </span>= <span class="kw-2">&amp;</span><span class="self">self</span>.path;
-<a href=#288 id=288 data-nosnippet>288</a>            palisade_fileid::win::links::final_path_of(<span class="self">self</span>.file.file())
-<a href=#289 id=289 data-nosnippet>289</a>                .ok()
-<a href=#290 id=290 data-nosnippet>290</a>                .map(|p| p.to_win32_string())
-<a href=#291 id=291 data-nosnippet>291</a>        }
-<a href=#292 id=292 data-nosnippet>292</a>        <span class="attr">#[cfg(not(windows))]
-<a href=#293 id=293 data-nosnippet>293</a>        </span>{
-<a href=#294 id=294 data-nosnippet>294</a>            <span class="comment">// No handle query here: canonicalise, then make sure the path
-<a href=#295 id=295 data-nosnippet>295</a>            // still names the object that is open.
-<a href=#296 id=296 data-nosnippet>296</a>            </span><span class="kw">use </span>std::os::unix::fs::MetadataExt <span class="kw">as _</span>;
-<a href=#297 id=297 data-nosnippet>297</a>            <span class="kw">let </span>canonical = std::fs::canonicalize(<span class="kw-2">&amp;</span><span class="self">self</span>.path).ok()<span class="question-mark">?</span>;
-<a href=#298 id=298 data-nosnippet>298</a>            <span class="kw">let </span>named = std::fs::metadata(<span class="kw-2">&amp;</span>canonical).ok()<span class="question-mark">?</span>;
-<a href=#299 id=299 data-nosnippet>299</a>            <span class="kw">let </span>open = <span class="self">self</span>.file.file().metadata().ok()<span class="question-mark">?</span>;
-<a href=#300 id=300 data-nosnippet>300</a>            (named.dev() == open.dev() &amp;&amp; named.ino() == open.ino())
-<a href=#301 id=301 data-nosnippet>301</a>                .then(|| canonical.to_string_lossy().into_owned())
-<a href=#302 id=302 data-nosnippet>302</a>        }
-<a href=#303 id=303 data-nosnippet>303</a>    }
-<a href=#304 id=304 data-nosnippet>304</a>
-<a href=#305 id=305 data-nosnippet>305</a>    <span class="kw">fn </span>size(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; std::io::Result&lt;u64&gt; {
-<a href=#306 id=306 data-nosnippet>306</a>        <span class="self">self</span>.file
-<a href=#307 id=307 data-nosnippet>307</a>            .metadata()
-<a href=#308 id=308 data-nosnippet>308</a>            .map(|m| m.size)
-<a href=#309 id=309 data-nosnippet>309</a>            .map_err(|e| std::io::Error::other(e.to_string()))
-<a href=#310 id=310 data-nosnippet>310</a>    }
-<a href=#311 id=311 data-nosnippet>311</a>
-<a href=#312 id=312 data-nosnippet>312</a>    <span class="kw">fn </span>read_at(<span class="kw-2">&amp;mut </span><span class="self">self</span>, offset: u64, buf: <span class="kw-2">&amp;mut </span>[u8]) -&gt; std::io::Result&lt;usize&gt; {
-<a href=#313 id=313 data-nosnippet>313</a>        <span class="self">self</span>.file
-<a href=#314 id=314 data-nosnippet>314</a>            .read_at(offset, buf)
-<a href=#315 id=315 data-nosnippet>315</a>            .map_err(|e| std::io::Error::other(e.to_string()))
-<a href=#316 id=316 data-nosnippet>316</a>    }
-<a href=#317 id=317 data-nosnippet>317</a>}
-<a href=#318 id=318 data-nosnippet>318</a>
-<a href=#319 id=319 data-nosnippet>319</a><span class="attr">#[cfg(test)]
-<a href=#320 id=320 data-nosnippet>320</a></span><span class="kw">mod </span>tests {
-<a href=#321 id=321 data-nosnippet>321</a>    <span class="attr">#![allow(clippy::unwrap_used, clippy::indexing_slicing)]
-<a href=#322 id=322 data-nosnippet>322</a>
-<a href=#323 id=323 data-nosnippet>323</a>    </span><span class="kw">use </span>palisade_core::platform::UtcTime;
-<a href=#324 id=324 data-nosnippet>324</a>
-<a href=#325 id=325 data-nosnippet>325</a>    <span class="kw">use super</span>::<span class="kw-2">*</span>;
-<a href=#326 id=326 data-nosnippet>326</a>    <span class="kw">use </span><span class="kw">crate</span>::inventory::entry::{Discovery, EntryState, IdentitySummary};
+<a href=#288 id=288 data-nosnippet>288</a>            <span class="comment">// A final path describes only one name. Another hard link can be under
+<a href=#289 id=289 data-nosnippet>289</a>            // an excluded folder; fail closed if the object has no unique name.
+<a href=#290 id=290 data-nosnippet>290</a>            </span><span class="kw">if </span>palisade_fileid::win::links::hard_link_count(<span class="self">self</span>.file.file()).ok()<span class="question-mark">? </span>!= <span class="number">1 </span>{
+<a href=#291 id=291 data-nosnippet>291</a>                <span class="kw">return </span><span class="prelude-val">None</span>;
+<a href=#292 id=292 data-nosnippet>292</a>            }
+<a href=#293 id=293 data-nosnippet>293</a>            palisade_fileid::win::links::final_path_of(<span class="self">self</span>.file.file())
+<a href=#294 id=294 data-nosnippet>294</a>                .ok()
+<a href=#295 id=295 data-nosnippet>295</a>                .map(|p| p.to_win32_string())
+<a href=#296 id=296 data-nosnippet>296</a>        }
+<a href=#297 id=297 data-nosnippet>297</a>        <span class="attr">#[cfg(not(windows))]
+<a href=#298 id=298 data-nosnippet>298</a>        </span>{
+<a href=#299 id=299 data-nosnippet>299</a>            <span class="comment">// No handle query here: canonicalise, then make sure the path
+<a href=#300 id=300 data-nosnippet>300</a>            // still names the object that is open.
+<a href=#301 id=301 data-nosnippet>301</a>            </span><span class="kw">use </span>std::os::unix::fs::MetadataExt <span class="kw">as _</span>;
+<a href=#302 id=302 data-nosnippet>302</a>            <span class="kw">let </span>canonical = std::fs::canonicalize(<span class="kw-2">&amp;</span><span class="self">self</span>.path).ok()<span class="question-mark">?</span>;
+<a href=#303 id=303 data-nosnippet>303</a>            <span class="kw">let </span>named = std::fs::metadata(<span class="kw-2">&amp;</span>canonical).ok()<span class="question-mark">?</span>;
+<a href=#304 id=304 data-nosnippet>304</a>            <span class="kw">let </span>open = <span class="self">self</span>.file.file().metadata().ok()<span class="question-mark">?</span>;
+<a href=#305 id=305 data-nosnippet>305</a>            (open.nlink() == <span class="number">1 </span>&amp;&amp; named.dev() == open.dev() &amp;&amp; named.ino() == open.ino())
+<a href=#306 id=306 data-nosnippet>306</a>                .then(|| canonical.to_string_lossy().into_owned())
+<a href=#307 id=307 data-nosnippet>307</a>        }
+<a href=#308 id=308 data-nosnippet>308</a>    }
+<a href=#309 id=309 data-nosnippet>309</a>
+<a href=#310 id=310 data-nosnippet>310</a>    <span class="kw">fn </span>size(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; std::io::Result&lt;u64&gt; {
+<a href=#311 id=311 data-nosnippet>311</a>        <span class="self">self</span>.file
+<a href=#312 id=312 data-nosnippet>312</a>            .metadata()
+<a href=#313 id=313 data-nosnippet>313</a>            .map(|m| m.size)
+<a href=#314 id=314 data-nosnippet>314</a>            .map_err(|e| std::io::Error::other(e.to_string()))
+<a href=#315 id=315 data-nosnippet>315</a>    }
+<a href=#316 id=316 data-nosnippet>316</a>
+<a href=#317 id=317 data-nosnippet>317</a>    <span class="kw">fn </span>read_at(<span class="kw-2">&amp;mut </span><span class="self">self</span>, offset: u64, buf: <span class="kw-2">&amp;mut </span>[u8]) -&gt; std::io::Result&lt;usize&gt; {
+<a href=#318 id=318 data-nosnippet>318</a>        <span class="self">self</span>.file
+<a href=#319 id=319 data-nosnippet>319</a>            .read_at(offset, buf)
+<a href=#320 id=320 data-nosnippet>320</a>            .map_err(|e| std::io::Error::other(e.to_string()))
+<a href=#321 id=321 data-nosnippet>321</a>    }
+<a href=#322 id=322 data-nosnippet>322</a>}
+<a href=#323 id=323 data-nosnippet>323</a>
+<a href=#324 id=324 data-nosnippet>324</a><span class="attr">#[cfg(test)]
+<a href=#325 id=325 data-nosnippet>325</a></span><span class="kw">mod </span>tests {
+<a href=#326 id=326 data-nosnippet>326</a>    <span class="attr">#![allow(clippy::unwrap_used, clippy::indexing_slicing)]
 <a href=#327 id=327 data-nosnippet>327</a>
-<a href=#328 id=328 data-nosnippet>328</a>    <span class="kw">fn </span>entry(n: u8, path: <span class="kw-2">&amp;</span>str, sha: <span class="kw-2">&amp;</span>str, executable: bool) -&gt; InvEntry {
-<a href=#329 id=329 data-nosnippet>329</a>        <span class="kw">let </span><span class="kw-2">mut </span>e = InvEntry::new(
-<a href=#330 id=330 data-nosnippet>330</a>            EntryKey {
-<a href=#331 id=331 data-nosnippet>331</a>                volume_serial: <span class="number">1</span>,
-<a href=#332 id=332 data-nosnippet>332</a>                file_id: [n; <span class="number">16</span>],
-<a href=#333 id=333 data-nosnippet>333</a>            },
-<a href=#334 id=334 data-nosnippet>334</a>            path.into(),
-<a href=#335 id=335 data-nosnippet>335</a>            UtcTime(<span class="number">0</span>),
-<a href=#336 id=336 data-nosnippet>336</a>            Discovery::InitialScan,
-<a href=#337 id=337 data-nosnippet>337</a>        );
-<a href=#338 id=338 data-nosnippet>338</a>        e.stale = <span class="bool-val">false</span>;
-<a href=#339 id=339 data-nosnippet>339</a>        e.identity = <span class="prelude-val">Some</span>(IdentitySummary {
-<a href=#340 id=340 data-nosnippet>340</a>            executable_content: <span class="prelude-val">Some</span>(executable),
-<a href=#341 id=341 data-nosnippet>341</a>            sha256: <span class="prelude-val">Some</span>(sha.into()),
-<a href=#342 id=342 data-nosnippet>342</a>            size: <span class="prelude-val">Some</span>(<span class="number">3</span>),
-<a href=#343 id=343 data-nosnippet>343</a>            ..IdentitySummary::default()
-<a href=#344 id=344 data-nosnippet>344</a>        });
-<a href=#345 id=345 data-nosnippet>345</a>        e
-<a href=#346 id=346 data-nosnippet>346</a>    }
-<a href=#347 id=347 data-nosnippet>347</a>
-<a href=#348 id=348 data-nosnippet>348</a>    <span class="kw">fn </span>sha(n: u8) -&gt; String {
-<a href=#349 id=349 data-nosnippet>349</a>        <span class="macro">format!</span>(<span class="string">"{n:02x}"</span>).repeat(<span class="number">32</span>)
-<a href=#350 id=350 data-nosnippet>350</a>    }
-<a href=#351 id=351 data-nosnippet>351</a>
-<a href=#352 id=352 data-nosnippet>352</a>    <span class="attr">#[test]
-<a href=#353 id=353 data-nosnippet>353</a>    </span><span class="kw">fn </span>discovery_defers_a_busy_store_and_retries_on_the_next_check_in() {
-<a href=#354 id=354 data-nosnippet>354</a>        <span class="kw">let </span>store = Arc::new(Mutex::new(MemoryStore::default()));
-<a href=#355 id=355 data-nosnippet>355</a>        <span class="kw">let </span>files = InventoryFiles::new(Arc::clone(<span class="kw-2">&amp;</span>store));
-<a href=#356 id=356 data-nosnippet>356</a>        <span class="kw">let </span><span class="kw-2">mut </span>scan = store.lock().unwrap();
-<a href=#357 id=357 data-nosnippet>357</a>        scan.put(entry(<span class="number">1</span>, <span class="string">"a.exe"</span>, <span class="kw-2">&amp;</span>sha(<span class="number">1</span>), <span class="bool-val">true</span>)).unwrap();
-<a href=#358 id=358 data-nosnippet>358</a>
-<a href=#359 id=359 data-nosnippet>359</a>        std::thread::scope(|scope| {
-<a href=#360 id=360 data-nosnippet>360</a>            <span class="kw">let </span>(sender, receiver) = std::sync::mpsc::channel();
-<a href=#361 id=361 data-nosnippet>361</a>            <span class="kw">let </span>files = <span class="kw-2">&amp;</span>files;
-<a href=#362 id=362 data-nosnippet>362</a>            scope.spawn(<span class="kw">move </span>|| sender.send(files.discover(<span class="kw-2">&amp;</span>|<span class="kw">_</span>| <span class="bool-val">false</span>, <span class="number">1</span>)).unwrap());
-<a href=#363 id=363 data-nosnippet>363</a>            <span class="kw">let </span>first = receiver.recv_timeout(std::time::Duration::from_secs(<span class="number">5</span>));
-<a href=#364 id=364 data-nosnippet>364</a>            drop(scan);
-<a href=#365 id=365 data-nosnippet>365</a>            <span class="macro">assert!</span>(first.unwrap().is_empty());
-<a href=#366 id=366 data-nosnippet>366</a>        });
-<a href=#367 id=367 data-nosnippet>367</a>        <span class="macro">assert_eq!</span>(files.discover(<span class="kw-2">&amp;</span>|<span class="kw">_</span>| <span class="bool-val">false</span>, <span class="number">1</span>), <span class="macro">vec!</span>[sha(<span class="number">1</span>).parse().unwrap()]);
-<a href=#368 id=368 data-nosnippet>368</a>    }
-<a href=#369 id=369 data-nosnippet>369</a>
-<a href=#370 id=370 data-nosnippet>370</a>    <span class="attr">#[test]
-<a href=#371 id=371 data-nosnippet>371</a>    </span><span class="kw">fn </span>discovery_offers_present_executable_content_once_in_pages() {
-<a href=#372 id=372 data-nosnippet>372</a>        <span class="kw">let </span>store = Arc::new(Mutex::new(MemoryStore::default()));
-<a href=#373 id=373 data-nosnippet>373</a>        {
-<a href=#374 id=374 data-nosnippet>374</a>            <span class="kw">let </span><span class="kw-2">mut </span>s = store.lock().unwrap();
-<a href=#375 id=375 data-nosnippet>375</a>            <span class="kw">for </span>n <span class="kw">in </span><span class="number">0</span>..<span class="number">10u8 </span>{
-<a href=#376 id=376 data-nosnippet>376</a>                s.put(entry(n, <span class="kw-2">&amp;</span><span class="macro">format!</span>(<span class="string">"C:\\a{n}.exe"</span>), <span class="kw-2">&amp;</span>sha(n % <span class="number">5</span>), <span class="bool-val">true</span>))
-<a href=#377 id=377 data-nosnippet>377</a>                    .unwrap();
-<a href=#378 id=378 data-nosnippet>378</a>            }
-<a href=#379 id=379 data-nosnippet>379</a>            s.put(entry(<span class="number">20</span>, <span class="string">"C:\\b.txt"</span>, <span class="kw-2">&amp;</span>sha(<span class="number">20</span>), <span class="bool-val">false</span>)).unwrap();
-<a href=#380 id=380 data-nosnippet>380</a>            <span class="kw">let </span><span class="kw-2">mut </span>gone = entry(<span class="number">21</span>, <span class="string">"C:\\gone.exe"</span>, <span class="kw-2">&amp;</span>sha(<span class="number">21</span>), <span class="bool-val">true</span>);
-<a href=#381 id=381 data-nosnippet>381</a>            gone.state = EntryState::Deleted;
-<a href=#382 id=382 data-nosnippet>382</a>            s.put(gone).unwrap();
-<a href=#383 id=383 data-nosnippet>383</a>            s.put(entry(<span class="number">22</span>, <span class="string">"C:\\bad.exe"</span>, <span class="string">"not hex"</span>, <span class="bool-val">true</span>)).unwrap();
-<a href=#384 id=384 data-nosnippet>384</a>        }
-<a href=#385 id=385 data-nosnippet>385</a>        <span class="kw">let </span>files = InventoryFiles::new(store.clone());
-<a href=#386 id=386 data-nosnippet>386</a>        <span class="kw">let </span>known = |h: <span class="kw-2">&amp;</span>Sha256Hex| h.to_string() == sha(<span class="number">0</span>);
-<a href=#387 id=387 data-nosnippet>387</a>        <span class="kw">let </span><span class="kw-2">mut </span>found = files.discover(<span class="kw-2">&amp;</span>known, <span class="number">2</span>);
-<a href=#388 id=388 data-nosnippet>388</a>        found.extend(files.discover(<span class="kw-2">&amp;</span>known, <span class="number">100</span>));
-<a href=#389 id=389 data-nosnippet>389</a>        <span class="kw">let </span><span class="kw-2">mut </span>found: Vec&lt;String&gt; = found.iter().map(ToString::to_string).collect();
-<a href=#390 id=390 data-nosnippet>390</a>        found.sort();
-<a href=#391 id=391 data-nosnippet>391</a>        found.dedup();
-<a href=#392 id=392 data-nosnippet>392</a>        <span class="macro">assert_eq!</span>(found, (<span class="number">1</span>..<span class="number">5u8</span>).map(sha).collect::&lt;Vec&lt;<span class="kw">_</span>&gt;&gt;());
-<a href=#393 id=393 data-nosnippet>393</a>        <span class="macro">assert!</span>(files.discover(<span class="kw-2">&amp;</span>known, <span class="number">0</span>).is_empty());
-<a href=#394 id=394 data-nosnippet>394</a>        <span class="comment">// An empty store finds nothing and stops.
-<a href=#395 id=395 data-nosnippet>395</a>        </span><span class="kw">let </span>empty = InventoryFiles::new(Arc::new(Mutex::new(MemoryStore::default())));
-<a href=#396 id=396 data-nosnippet>396</a>        <span class="macro">assert!</span>(empty.discover(<span class="kw-2">&amp;</span>|<span class="kw">_</span>| <span class="bool-val">false</span>, <span class="number">10</span>).is_empty());
-<a href=#397 id=397 data-nosnippet>397</a>    }
-<a href=#398 id=398 data-nosnippet>398</a>
-<a href=#399 id=399 data-nosnippet>399</a>    <span class="attr">#[test]
-<a href=#400 id=400 data-nosnippet>400</a>    </span><span class="kw">fn </span>locate_prefers_the_hint_and_reads_real_files() {
-<a href=#401 id=401 data-nosnippet>401</a>        <span class="kw">let </span>dir = std::env::temp_dir().join(<span class="macro">format!</span>(<span class="string">"palisade-invfiles-{}"</span>, std::process::id()));
-<a href=#402 id=402 data-nosnippet>402</a>        std::fs::create_dir_all(<span class="kw-2">&amp;</span>dir).unwrap();
-<a href=#403 id=403 data-nosnippet>403</a>        <span class="kw">let </span>path = dir.join(<span class="string">"tool.exe"</span>);
-<a href=#404 id=404 data-nosnippet>404</a>        std::fs::write(<span class="kw-2">&amp;</span>path, <span class="string">b"MZ!"</span>).unwrap();
-<a href=#405 id=405 data-nosnippet>405</a>        <span class="kw">let </span>p = path.to_str().unwrap().to_owned();
-<a href=#406 id=406 data-nosnippet>406</a>        <span class="kw">let </span>store = Arc::new(Mutex::new(MemoryStore::default()));
-<a href=#407 id=407 data-nosnippet>407</a>        {
-<a href=#408 id=408 data-nosnippet>408</a>            <span class="kw">let </span><span class="kw-2">mut </span>s = store.lock().unwrap();
-<a href=#409 id=409 data-nosnippet>409</a>            s.put(entry(<span class="number">1</span>, <span class="string">"C:\\other.exe"</span>, <span class="kw-2">&amp;</span>sha(<span class="number">1</span>), <span class="bool-val">true</span>)).unwrap();
-<a href=#410 id=410 data-nosnippet>410</a>            s.put(entry(<span class="number">2</span>, <span class="kw-2">&amp;</span>p, <span class="kw-2">&amp;</span>sha(<span class="number">1</span>), <span class="bool-val">true</span>)).unwrap();
-<a href=#411 id=411 data-nosnippet>411</a>        }
-<a href=#412 id=412 data-nosnippet>412</a>        <span class="kw">let </span>files = InventoryFiles::new(store);
-<a href=#413 id=413 data-nosnippet>413</a>        <span class="kw">let </span>s1: Sha256Hex = sha(<span class="number">1</span>).parse().unwrap();
-<a href=#414 id=414 data-nosnippet>414</a>        <span class="macro">assert_eq!</span>(files.locate(<span class="kw-2">&amp;</span>s1, <span class="prelude-val">None</span>).unwrap().path, <span class="string">"C:\\other.exe"</span>);
-<a href=#415 id=415 data-nosnippet>415</a>        <span class="kw">let </span>hinted = files.locate(<span class="kw-2">&amp;</span>s1, <span class="prelude-val">Some</span>(<span class="kw-2">&amp;</span>p.to_uppercase())).unwrap();
-<a href=#416 id=416 data-nosnippet>416</a>        <span class="macro">assert_eq!</span>(hinted.path, p);
-<a href=#417 id=417 data-nosnippet>417</a>        <span class="macro">assert_eq!</span>((hinted.size, hinted.executable), (<span class="number">3</span>, <span class="bool-val">true</span>));
-<a href=#418 id=418 data-nosnippet>418</a>        <span class="macro">assert!</span>(files.locate(<span class="kw-2">&amp;</span>sha(<span class="number">9</span>).parse().unwrap(), <span class="prelude-val">None</span>).is_none());
-<a href=#419 id=419 data-nosnippet>419</a>        <span class="kw">let </span><span class="kw-2">mut </span>buf = [<span class="number">0u8</span>; <span class="number">8</span>];
-<a href=#420 id=420 data-nosnippet>420</a>        <span class="kw">let </span><span class="kw-2">mut </span>opened = files.open(<span class="kw-2">&amp;</span>p).unwrap();
-<a href=#421 id=421 data-nosnippet>421</a>        <span class="macro">assert_eq!</span>(opened.read_at(<span class="number">1</span>, <span class="kw-2">&amp;mut </span>buf).unwrap(), <span class="number">2</span>);
-<a href=#422 id=422 data-nosnippet>422</a>        <span class="macro">assert_eq!</span>(<span class="kw-2">&amp;</span>buf[..<span class="number">2</span>], <span class="string">b"Z!"</span>);
-<a href=#423 id=423 data-nosnippet>423</a>        <span class="macro">assert_eq!</span>(opened.size().unwrap(), <span class="number">3</span>);
-<a href=#424 id=424 data-nosnippet>424</a>        <span class="kw">let </span>canonical = std::fs::canonicalize(<span class="kw-2">&amp;</span>path).unwrap();
-<a href=#425 id=425 data-nosnippet>425</a>        <span class="comment">// Windows returns the plain form; `canonicalize` the `\\?\` one.
-<a href=#426 id=426 data-nosnippet>426</a>        // Compare normalized Win32 strings directly (case-folded) so temp
-<a href=#427 id=427 data-nosnippet>427</a>        // directories containing 8.3-looking components (e.g. `FOO~1`) do not
-<a href=#428 id=428 data-nosnippet>428</a>        // fail `match_key()`.
-<a href=#429 id=429 data-nosnippet>429</a>        </span><span class="kw">let </span>key = |p: <span class="kw-2">&amp;</span>str| {
-<a href=#430 id=430 data-nosnippet>430</a>            <span class="attr">#[cfg(windows)]
-<a href=#431 id=431 data-nosnippet>431</a>            </span>{
-<a href=#432 id=432 data-nosnippet>432</a>                normalize_for_test(p)
-<a href=#433 id=433 data-nosnippet>433</a>            }
-<a href=#434 id=434 data-nosnippet>434</a>            <span class="attr">#[cfg(not(windows))]
-<a href=#435 id=435 data-nosnippet>435</a>            </span>{
-<a href=#436 id=436 data-nosnippet>436</a>                p.to_owned()
-<a href=#437 id=437 data-nosnippet>437</a>            }
-<a href=#438 id=438 data-nosnippet>438</a>        };
-<a href=#439 id=439 data-nosnippet>439</a>        <span class="macro">assert_eq!</span>(
-<a href=#440 id=440 data-nosnippet>440</a>            key(<span class="kw-2">&amp;</span>opened.final_path().unwrap()),
-<a href=#441 id=441 data-nosnippet>441</a>            key(canonical.to_str().unwrap())
-<a href=#442 id=442 data-nosnippet>442</a>        );
-<a href=#443 id=443 data-nosnippet>443</a>        <span class="macro">assert!</span>(files.open(<span class="string">"relative"</span>).is_err());
-<a href=#444 id=444 data-nosnippet>444</a>        <span class="macro">assert!</span>(files.open(dir.to_str().unwrap()).is_err());
-<a href=#445 id=445 data-nosnippet>445</a>        <span class="comment">// A link resolves to its target.
-<a href=#446 id=446 data-nosnippet>446</a>        </span><span class="attr">#[cfg(unix)]
-<a href=#447 id=447 data-nosnippet>447</a>        </span>{
-<a href=#448 id=448 data-nosnippet>448</a>            <span class="kw">let </span>link = dir.join(<span class="string">"link.exe"</span>);
-<a href=#449 id=449 data-nosnippet>449</a>            std::os::unix::fs::symlink(<span class="kw-2">&amp;</span>path, <span class="kw-2">&amp;</span>link).unwrap();
-<a href=#450 id=450 data-nosnippet>450</a>            <span class="kw">let </span>via = files.open(link.to_str().unwrap()).unwrap();
-<a href=#451 id=451 data-nosnippet>451</a>            <span class="macro">assert_eq!</span>(via.final_path().unwrap(), canonical.to_str().unwrap());
-<a href=#452 id=452 data-nosnippet>452</a>            <span class="comment">// Replaced after opening: the path names another object.
-<a href=#453 id=453 data-nosnippet>453</a>            </span>std::fs::remove_file(<span class="kw-2">&amp;</span>path).unwrap();
-<a href=#454 id=454 data-nosnippet>454</a>            std::fs::write(<span class="kw-2">&amp;</span>path, <span class="string">b"MZ?"</span>).unwrap();
-<a href=#455 id=455 data-nosnippet>455</a>            <span class="macro">assert_eq!</span>(via.final_path(), <span class="prelude-val">None</span>);
-<a href=#456 id=456 data-nosnippet>456</a>        }
-<a href=#457 id=457 data-nosnippet>457</a>        <span class="comment">// The hinted match and the fallback when the hint matches nothing.
-<a href=#458 id=458 data-nosnippet>458</a>        </span><span class="macro">assert_eq!</span>(
-<a href=#459 id=459 data-nosnippet>459</a>            files.locate(<span class="kw-2">&amp;</span>s1, <span class="prelude-val">Some</span>(<span class="string">"C:\\nowhere.exe"</span>)).unwrap().path,
-<a href=#460 id=460 data-nosnippet>460</a>            <span class="string">"C:\\other.exe"
-<a href=#461 id=461 data-nosnippet>461</a>        </span>);
-<a href=#462 id=462 data-nosnippet>462</a>        <span class="macro">assert_eq!</span>(files.entries(|<span class="kw">_</span>| <span class="bool-val">true</span>, <span class="number">1</span>).len(), <span class="number">1</span>);
-<a href=#463 id=463 data-nosnippet>463</a>        <span class="comment">// The record names other content than the inventory said: none.
-<a href=#464 id=464 data-nosnippet>464</a>        </span><span class="macro">assert!</span>(files.identity(<span class="kw-2">&amp;</span>s1, <span class="bool-val">false</span>).is_none());
-<a href=#465 id=465 data-nosnippet>465</a>        <span class="comment">// With the right hash, the record comes back.
-<a href=#466 id=466 data-nosnippet>466</a>        </span>std::fs::write(<span class="kw-2">&amp;</span>path, <span class="string">b"MZ!"</span>).unwrap();
-<a href=#467 id=467 data-nosnippet>467</a>        <span class="kw">let </span>real = palisade_proto::comms::repo::content_sha256(<span class="string">b"MZ!"</span>);
-<a href=#468 id=468 data-nosnippet>468</a>        {
-<a href=#469 id=469 data-nosnippet>469</a>            <span class="kw">let </span><span class="kw-2">mut </span>s = files.store.lock().unwrap();
-<a href=#470 id=470 data-nosnippet>470</a>            s.put(entry(<span class="number">3</span>, <span class="kw-2">&amp;</span>p, <span class="kw-2">&amp;</span>real.to_string(), <span class="bool-val">true</span>)).unwrap();
-<a href=#471 id=471 data-nosnippet>471</a>        }
-<a href=#472 id=472 data-nosnippet>472</a>        <span class="kw">let </span>r = files.identity(<span class="kw-2">&amp;</span>real, <span class="bool-val">true</span>).unwrap();
-<a href=#473 id=473 data-nosnippet>473</a>        <span class="macro">assert_eq!</span>(r[<span class="string">"schema"</span>], <span class="string">"fileid.v1"</span>);
-<a href=#474 id=474 data-nosnippet>474</a>        <span class="macro">assert!</span>(files.identity(<span class="kw-2">&amp;</span>sha(<span class="number">9</span>).parse().unwrap(), <span class="bool-val">false</span>).is_none());
-<a href=#475 id=475 data-nosnippet>475</a>        std::fs::remove_dir_all(<span class="kw-2">&amp;</span>dir).unwrap();
-<a href=#476 id=476 data-nosnippet>476</a>    }
-<a href=#477 id=477 data-nosnippet>477</a>
-<a href=#478 id=478 data-nosnippet>478</a>    <span class="kw">fn </span>normalize_for_test(p: <span class="kw-2">&amp;</span>str) -&gt; String {
-<a href=#479 id=479 data-nosnippet>479</a>        palisade_fileid::fsctx::normalize_win32(p)
-<a href=#480 id=480 data-nosnippet>480</a>            .unwrap()
-<a href=#481 id=481 data-nosnippet>481</a>            .to_win32_string()
-<a href=#482 id=482 data-nosnippet>482</a>            .to_ascii_lowercase()
-<a href=#483 id=483 data-nosnippet>483</a>    }
-<a href=#484 id=484 data-nosnippet>484</a>
-<a href=#485 id=485 data-nosnippet>485</a>    <span class="attr">#[test]
-<a href=#486 id=486 data-nosnippet>486</a>    </span><span class="kw">fn </span>win32_path_comparison_handles_short_name_components() {
-<a href=#487 id=487 data-nosnippet>487</a>        <span class="kw">let </span>plain = <span class="string">r"C:\Users\FOO~1\AppData\Local\Temp\Tool.exe"</span>;
-<a href=#488 id=488 data-nosnippet>488</a>        <span class="kw">let </span>verbatim = <span class="string">r"\\?\C:\Users\FOO~1\AppData\Local\Temp\tool.exe"</span>;
-<a href=#489 id=489 data-nosnippet>489</a>        <span class="macro">assert!</span>(
-<a href=#490 id=490 data-nosnippet>490</a>            palisade_fileid::fsctx::normalize_win32(plain)
-<a href=#491 id=491 data-nosnippet>491</a>                .unwrap()
-<a href=#492 id=492 data-nosnippet>492</a>                .match_key()
-<a href=#493 id=493 data-nosnippet>493</a>                .is_err()
-<a href=#494 id=494 data-nosnippet>494</a>        );
-<a href=#495 id=495 data-nosnippet>495</a>        <span class="macro">assert_eq!</span>(normalize_for_test(plain), normalize_for_test(verbatim));
-<a href=#496 id=496 data-nosnippet>496</a>    }
-<a href=#497 id=497 data-nosnippet>497</a>}
+<a href=#328 id=328 data-nosnippet>328</a>    </span><span class="kw">use </span>palisade_core::platform::UtcTime;
+<a href=#329 id=329 data-nosnippet>329</a>
+<a href=#330 id=330 data-nosnippet>330</a>    <span class="kw">use super</span>::<span class="kw-2">*</span>;
+<a href=#331 id=331 data-nosnippet>331</a>    <span class="kw">use </span><span class="kw">crate</span>::inventory::entry::{Discovery, EntryState, IdentitySummary};
+<a href=#332 id=332 data-nosnippet>332</a>
+<a href=#333 id=333 data-nosnippet>333</a>    <span class="kw">fn </span>entry(n: u8, path: <span class="kw-2">&amp;</span>str, sha: <span class="kw-2">&amp;</span>str, executable: bool) -&gt; InvEntry {
+<a href=#334 id=334 data-nosnippet>334</a>        <span class="kw">let </span><span class="kw-2">mut </span>e = InvEntry::new(
+<a href=#335 id=335 data-nosnippet>335</a>            EntryKey {
+<a href=#336 id=336 data-nosnippet>336</a>                volume_serial: <span class="number">1</span>,
+<a href=#337 id=337 data-nosnippet>337</a>                file_id: [n; <span class="number">16</span>],
+<a href=#338 id=338 data-nosnippet>338</a>            },
+<a href=#339 id=339 data-nosnippet>339</a>            path.into(),
+<a href=#340 id=340 data-nosnippet>340</a>            UtcTime(<span class="number">0</span>),
+<a href=#341 id=341 data-nosnippet>341</a>            Discovery::InitialScan,
+<a href=#342 id=342 data-nosnippet>342</a>        );
+<a href=#343 id=343 data-nosnippet>343</a>        e.stale = <span class="bool-val">false</span>;
+<a href=#344 id=344 data-nosnippet>344</a>        e.identity = <span class="prelude-val">Some</span>(IdentitySummary {
+<a href=#345 id=345 data-nosnippet>345</a>            executable_content: <span class="prelude-val">Some</span>(executable),
+<a href=#346 id=346 data-nosnippet>346</a>            sha256: <span class="prelude-val">Some</span>(sha.into()),
+<a href=#347 id=347 data-nosnippet>347</a>            size: <span class="prelude-val">Some</span>(<span class="number">3</span>),
+<a href=#348 id=348 data-nosnippet>348</a>            ..IdentitySummary::default()
+<a href=#349 id=349 data-nosnippet>349</a>        });
+<a href=#350 id=350 data-nosnippet>350</a>        e
+<a href=#351 id=351 data-nosnippet>351</a>    }
+<a href=#352 id=352 data-nosnippet>352</a>
+<a href=#353 id=353 data-nosnippet>353</a>    <span class="kw">fn </span>sha(n: u8) -&gt; String {
+<a href=#354 id=354 data-nosnippet>354</a>        <span class="macro">format!</span>(<span class="string">"{n:02x}"</span>).repeat(<span class="number">32</span>)
+<a href=#355 id=355 data-nosnippet>355</a>    }
+<a href=#356 id=356 data-nosnippet>356</a>
+<a href=#357 id=357 data-nosnippet>357</a>    <span class="attr">#[test]
+<a href=#358 id=358 data-nosnippet>358</a>    </span><span class="kw">fn </span>discovery_defers_a_busy_store_and_retries_on_the_next_check_in() {
+<a href=#359 id=359 data-nosnippet>359</a>        <span class="kw">let </span>store = Arc::new(Mutex::new(MemoryStore::default()));
+<a href=#360 id=360 data-nosnippet>360</a>        <span class="kw">let </span>files = InventoryFiles::new(Arc::clone(<span class="kw-2">&amp;</span>store));
+<a href=#361 id=361 data-nosnippet>361</a>        <span class="kw">let </span><span class="kw-2">mut </span>scan = store.lock().unwrap();
+<a href=#362 id=362 data-nosnippet>362</a>        scan.put(entry(<span class="number">1</span>, <span class="string">"a.exe"</span>, <span class="kw-2">&amp;</span>sha(<span class="number">1</span>), <span class="bool-val">true</span>)).unwrap();
+<a href=#363 id=363 data-nosnippet>363</a>
+<a href=#364 id=364 data-nosnippet>364</a>        std::thread::scope(|scope| {
+<a href=#365 id=365 data-nosnippet>365</a>            <span class="kw">let </span>(sender, receiver) = std::sync::mpsc::channel();
+<a href=#366 id=366 data-nosnippet>366</a>            <span class="kw">let </span>files = <span class="kw-2">&amp;</span>files;
+<a href=#367 id=367 data-nosnippet>367</a>            scope.spawn(<span class="kw">move </span>|| sender.send(files.discover(<span class="kw-2">&amp;</span>|<span class="kw">_</span>| <span class="bool-val">false</span>, <span class="number">1</span>)).unwrap());
+<a href=#368 id=368 data-nosnippet>368</a>            <span class="kw">let </span>first = receiver.recv_timeout(std::time::Duration::from_secs(<span class="number">5</span>));
+<a href=#369 id=369 data-nosnippet>369</a>            drop(scan);
+<a href=#370 id=370 data-nosnippet>370</a>            <span class="macro">assert!</span>(first.unwrap().is_empty());
+<a href=#371 id=371 data-nosnippet>371</a>        });
+<a href=#372 id=372 data-nosnippet>372</a>        <span class="macro">assert_eq!</span>(files.discover(<span class="kw-2">&amp;</span>|<span class="kw">_</span>| <span class="bool-val">false</span>, <span class="number">1</span>), <span class="macro">vec!</span>[sha(<span class="number">1</span>).parse().unwrap()]);
+<a href=#373 id=373 data-nosnippet>373</a>    }
+<a href=#374 id=374 data-nosnippet>374</a>
+<a href=#375 id=375 data-nosnippet>375</a>    <span class="attr">#[test]
+<a href=#376 id=376 data-nosnippet>376</a>    </span><span class="kw">fn </span>discovery_offers_present_executable_content_once_in_pages() {
+<a href=#377 id=377 data-nosnippet>377</a>        <span class="kw">let </span>store = Arc::new(Mutex::new(MemoryStore::default()));
+<a href=#378 id=378 data-nosnippet>378</a>        {
+<a href=#379 id=379 data-nosnippet>379</a>            <span class="kw">let </span><span class="kw-2">mut </span>s = store.lock().unwrap();
+<a href=#380 id=380 data-nosnippet>380</a>            <span class="kw">for </span>n <span class="kw">in </span><span class="number">0</span>..<span class="number">10u8 </span>{
+<a href=#381 id=381 data-nosnippet>381</a>                s.put(entry(n, <span class="kw-2">&amp;</span><span class="macro">format!</span>(<span class="string">"C:\\a{n}.exe"</span>), <span class="kw-2">&amp;</span>sha(n % <span class="number">5</span>), <span class="bool-val">true</span>))
+<a href=#382 id=382 data-nosnippet>382</a>                    .unwrap();
+<a href=#383 id=383 data-nosnippet>383</a>            }
+<a href=#384 id=384 data-nosnippet>384</a>            s.put(entry(<span class="number">20</span>, <span class="string">"C:\\b.txt"</span>, <span class="kw-2">&amp;</span>sha(<span class="number">20</span>), <span class="bool-val">false</span>)).unwrap();
+<a href=#385 id=385 data-nosnippet>385</a>            <span class="kw">let </span><span class="kw-2">mut </span>gone = entry(<span class="number">21</span>, <span class="string">"C:\\gone.exe"</span>, <span class="kw-2">&amp;</span>sha(<span class="number">21</span>), <span class="bool-val">true</span>);
+<a href=#386 id=386 data-nosnippet>386</a>            gone.state = EntryState::Deleted;
+<a href=#387 id=387 data-nosnippet>387</a>            s.put(gone).unwrap();
+<a href=#388 id=388 data-nosnippet>388</a>            s.put(entry(<span class="number">22</span>, <span class="string">"C:\\bad.exe"</span>, <span class="string">"not hex"</span>, <span class="bool-val">true</span>)).unwrap();
+<a href=#389 id=389 data-nosnippet>389</a>        }
+<a href=#390 id=390 data-nosnippet>390</a>        <span class="kw">let </span>files = InventoryFiles::new(store.clone());
+<a href=#391 id=391 data-nosnippet>391</a>        <span class="kw">let </span>known = |h: <span class="kw-2">&amp;</span>Sha256Hex| h.to_string() == sha(<span class="number">0</span>);
+<a href=#392 id=392 data-nosnippet>392</a>        <span class="kw">let </span><span class="kw-2">mut </span>found = files.discover(<span class="kw-2">&amp;</span>known, <span class="number">2</span>);
+<a href=#393 id=393 data-nosnippet>393</a>        found.extend(files.discover(<span class="kw-2">&amp;</span>known, <span class="number">100</span>));
+<a href=#394 id=394 data-nosnippet>394</a>        <span class="kw">let </span><span class="kw-2">mut </span>found: Vec&lt;String&gt; = found.iter().map(ToString::to_string).collect();
+<a href=#395 id=395 data-nosnippet>395</a>        found.sort();
+<a href=#396 id=396 data-nosnippet>396</a>        found.dedup();
+<a href=#397 id=397 data-nosnippet>397</a>        <span class="macro">assert_eq!</span>(found, (<span class="number">1</span>..<span class="number">5u8</span>).map(sha).collect::&lt;Vec&lt;<span class="kw">_</span>&gt;&gt;());
+<a href=#398 id=398 data-nosnippet>398</a>        <span class="macro">assert!</span>(files.discover(<span class="kw-2">&amp;</span>known, <span class="number">0</span>).is_empty());
+<a href=#399 id=399 data-nosnippet>399</a>        <span class="comment">// An empty store finds nothing and stops.
+<a href=#400 id=400 data-nosnippet>400</a>        </span><span class="kw">let </span>empty = InventoryFiles::new(Arc::new(Mutex::new(MemoryStore::default())));
+<a href=#401 id=401 data-nosnippet>401</a>        <span class="macro">assert!</span>(empty.discover(<span class="kw-2">&amp;</span>|<span class="kw">_</span>| <span class="bool-val">false</span>, <span class="number">10</span>).is_empty());
+<a href=#402 id=402 data-nosnippet>402</a>    }
+<a href=#403 id=403 data-nosnippet>403</a>
+<a href=#404 id=404 data-nosnippet>404</a>    <span class="attr">#[test]
+<a href=#405 id=405 data-nosnippet>405</a>    </span><span class="kw">fn </span>locate_prefers_the_hint_and_reads_real_files() {
+<a href=#406 id=406 data-nosnippet>406</a>        <span class="kw">let </span>dir = std::env::temp_dir().join(<span class="macro">format!</span>(<span class="string">"palisade-invfiles-{}"</span>, std::process::id()));
+<a href=#407 id=407 data-nosnippet>407</a>        std::fs::create_dir_all(<span class="kw-2">&amp;</span>dir).unwrap();
+<a href=#408 id=408 data-nosnippet>408</a>        <span class="kw">let </span>path = dir.join(<span class="string">"tool.exe"</span>);
+<a href=#409 id=409 data-nosnippet>409</a>        std::fs::write(<span class="kw-2">&amp;</span>path, <span class="string">b"MZ!"</span>).unwrap();
+<a href=#410 id=410 data-nosnippet>410</a>        <span class="kw">let </span>p = path.to_str().unwrap().to_owned();
+<a href=#411 id=411 data-nosnippet>411</a>        <span class="kw">let </span>store = Arc::new(Mutex::new(MemoryStore::default()));
+<a href=#412 id=412 data-nosnippet>412</a>        {
+<a href=#413 id=413 data-nosnippet>413</a>            <span class="kw">let </span><span class="kw-2">mut </span>s = store.lock().unwrap();
+<a href=#414 id=414 data-nosnippet>414</a>            s.put(entry(<span class="number">1</span>, <span class="string">"C:\\other.exe"</span>, <span class="kw-2">&amp;</span>sha(<span class="number">1</span>), <span class="bool-val">true</span>)).unwrap();
+<a href=#415 id=415 data-nosnippet>415</a>            s.put(entry(<span class="number">2</span>, <span class="kw-2">&amp;</span>p, <span class="kw-2">&amp;</span>sha(<span class="number">1</span>), <span class="bool-val">true</span>)).unwrap();
+<a href=#416 id=416 data-nosnippet>416</a>        }
+<a href=#417 id=417 data-nosnippet>417</a>        <span class="kw">let </span>files = InventoryFiles::new(store);
+<a href=#418 id=418 data-nosnippet>418</a>        <span class="kw">let </span>s1: Sha256Hex = sha(<span class="number">1</span>).parse().unwrap();
+<a href=#419 id=419 data-nosnippet>419</a>        <span class="macro">assert_eq!</span>(files.locate(<span class="kw-2">&amp;</span>s1, <span class="prelude-val">None</span>).unwrap().path, <span class="string">"C:\\other.exe"</span>);
+<a href=#420 id=420 data-nosnippet>420</a>        <span class="kw">let </span>hinted = files.locate(<span class="kw-2">&amp;</span>s1, <span class="prelude-val">Some</span>(<span class="kw-2">&amp;</span>p.to_uppercase())).unwrap();
+<a href=#421 id=421 data-nosnippet>421</a>        <span class="macro">assert_eq!</span>(hinted.path, p);
+<a href=#422 id=422 data-nosnippet>422</a>        <span class="macro">assert_eq!</span>((hinted.size, hinted.executable), (<span class="number">3</span>, <span class="bool-val">true</span>));
+<a href=#423 id=423 data-nosnippet>423</a>        <span class="macro">assert!</span>(files.locate(<span class="kw-2">&amp;</span>sha(<span class="number">9</span>).parse().unwrap(), <span class="prelude-val">None</span>).is_none());
+<a href=#424 id=424 data-nosnippet>424</a>        <span class="kw">let </span><span class="kw-2">mut </span>buf = [<span class="number">0u8</span>; <span class="number">8</span>];
+<a href=#425 id=425 data-nosnippet>425</a>        <span class="kw">let </span><span class="kw-2">mut </span>opened = files.open(<span class="kw-2">&amp;</span>p).unwrap();
+<a href=#426 id=426 data-nosnippet>426</a>        <span class="macro">assert_eq!</span>(opened.read_at(<span class="number">1</span>, <span class="kw-2">&amp;mut </span>buf).unwrap(), <span class="number">2</span>);
+<a href=#427 id=427 data-nosnippet>427</a>        <span class="macro">assert_eq!</span>(<span class="kw-2">&amp;</span>buf[..<span class="number">2</span>], <span class="string">b"Z!"</span>);
+<a href=#428 id=428 data-nosnippet>428</a>        <span class="macro">assert_eq!</span>(opened.size().unwrap(), <span class="number">3</span>);
+<a href=#429 id=429 data-nosnippet>429</a>        <span class="kw">let </span>canonical = std::fs::canonicalize(<span class="kw-2">&amp;</span>path).unwrap();
+<a href=#430 id=430 data-nosnippet>430</a>        <span class="comment">// Windows returns the plain form; `canonicalize` the `\\?\` one.
+<a href=#431 id=431 data-nosnippet>431</a>        // Compare normalized Win32 strings directly (case-folded) so temp
+<a href=#432 id=432 data-nosnippet>432</a>        // directories containing 8.3-looking components (e.g. `FOO~1`) do not
+<a href=#433 id=433 data-nosnippet>433</a>        // fail `match_key()`.
+<a href=#434 id=434 data-nosnippet>434</a>        </span><span class="kw">let </span>key = |p: <span class="kw-2">&amp;</span>str| {
+<a href=#435 id=435 data-nosnippet>435</a>            <span class="attr">#[cfg(windows)]
+<a href=#436 id=436 data-nosnippet>436</a>            </span>{
+<a href=#437 id=437 data-nosnippet>437</a>                normalize_for_test(p)
+<a href=#438 id=438 data-nosnippet>438</a>            }
+<a href=#439 id=439 data-nosnippet>439</a>            <span class="attr">#[cfg(not(windows))]
+<a href=#440 id=440 data-nosnippet>440</a>            </span>{
+<a href=#441 id=441 data-nosnippet>441</a>                p.to_owned()
+<a href=#442 id=442 data-nosnippet>442</a>            }
+<a href=#443 id=443 data-nosnippet>443</a>        };
+<a href=#444 id=444 data-nosnippet>444</a>        <span class="macro">assert_eq!</span>(
+<a href=#445 id=445 data-nosnippet>445</a>            key(<span class="kw-2">&amp;</span>opened.final_path().unwrap()),
+<a href=#446 id=446 data-nosnippet>446</a>            key(canonical.to_str().unwrap())
+<a href=#447 id=447 data-nosnippet>447</a>        );
+<a href=#448 id=448 data-nosnippet>448</a>        <span class="macro">assert!</span>(files.open(<span class="string">"relative"</span>).is_err());
+<a href=#449 id=449 data-nosnippet>449</a>        <span class="macro">assert!</span>(files.open(dir.to_str().unwrap()).is_err());
+<a href=#450 id=450 data-nosnippet>450</a>        <span class="comment">// Path exclusions cannot be proven from one name of a multiply linked file.
+<a href=#451 id=451 data-nosnippet>451</a>        </span><span class="kw">let </span>second = dir.join(<span class="string">"second.exe"</span>);
+<a href=#452 id=452 data-nosnippet>452</a>        std::fs::hard_link(<span class="kw-2">&amp;</span>path, <span class="kw-2">&amp;</span>second).unwrap();
+<a href=#453 id=453 data-nosnippet>453</a>        <span class="macro">assert_eq!</span>(opened.final_path(), <span class="prelude-val">None</span>);
+<a href=#454 id=454 data-nosnippet>454</a>        <span class="macro">assert_eq!</span>(
+<a href=#455 id=455 data-nosnippet>455</a>            files.open(second.to_str().unwrap()).unwrap().final_path(),
+<a href=#456 id=456 data-nosnippet>456</a>            <span class="prelude-val">None
+<a href=#457 id=457 data-nosnippet>457</a>        </span>);
+<a href=#458 id=458 data-nosnippet>458</a>        std::fs::remove_file(second).unwrap();
+<a href=#459 id=459 data-nosnippet>459</a>        <span class="attr">#[cfg(windows)]
+<a href=#460 id=460 data-nosnippet>460</a>        </span>{
+<a href=#461 id=461 data-nosnippet>461</a>            <span class="kw">use </span><span class="kw">crate</span>::comms::repo::policy::FileUploadPolicy;
+<a href=#462 id=462 data-nosnippet>462</a>            <span class="kw">let </span>excluded = dir.join(<span class="string">"site-private"</span>);
+<a href=#463 id=463 data-nosnippet>463</a>            std::fs::create_dir(<span class="kw-2">&amp;</span>excluded).unwrap();
+<a href=#464 id=464 data-nosnippet>464</a>            std::fs::write(excluded.join(<span class="string">"fixture.exe"</span>), <span class="string">b"MZ synthetic"</span>).unwrap();
+<a href=#465 id=465 data-nosnippet>465</a>            <span class="kw">let </span>junction = dir.join(<span class="string">"site-link"</span>);
+<a href=#466 id=466 data-nosnippet>466</a>            <span class="kw">let </span>result = std::process::Command::new(<span class="string">"cmd"</span>)
+<a href=#467 id=467 data-nosnippet>467</a>                .args([<span class="string">"/D"</span>, <span class="string">"/C"</span>, <span class="string">"mklink"</span>, <span class="string">"/J"</span>])
+<a href=#468 id=468 data-nosnippet>468</a>                .arg(<span class="kw-2">&amp;</span>junction)
+<a href=#469 id=469 data-nosnippet>469</a>                .arg(<span class="kw-2">&amp;</span>excluded)
+<a href=#470 id=470 data-nosnippet>470</a>                .output()
+<a href=#471 id=471 data-nosnippet>471</a>                .unwrap();
+<a href=#472 id=472 data-nosnippet>472</a>            <span class="macro">assert!</span>(result.status.success(), <span class="string">"{result:?}"</span>);
+<a href=#473 id=473 data-nosnippet>473</a>            <span class="kw">let </span>via = junction.join(<span class="string">"fixture.exe"</span>);
+<a href=#474 id=474 data-nosnippet>474</a>            <span class="kw">let </span>target = files
+<a href=#475 id=475 data-nosnippet>475</a>                .open(via.to_str().unwrap())
+<a href=#476 id=476 data-nosnippet>476</a>                .unwrap()
+<a href=#477 id=477 data-nosnippet>477</a>                .final_path()
+<a href=#478 id=478 data-nosnippet>478</a>                .unwrap();
+<a href=#479 id=479 data-nosnippet>479</a>            <span class="kw">let </span>policy = FileUploadPolicy {
+<a href=#480 id=480 data-nosnippet>480</a>                exclude_paths: <span class="macro">vec!</span>[normalize_for_test(
+<a href=#481 id=481 data-nosnippet>481</a>                    std::fs::canonicalize(<span class="kw-2">&amp;</span>excluded).unwrap().to_str().unwrap(),
+<a href=#482 id=482 data-nosnippet>482</a>                )],
+<a href=#483 id=483 data-nosnippet>483</a>                ..Default::default()
+<a href=#484 id=484 data-nosnippet>484</a>            };
+<a href=#485 id=485 data-nosnippet>485</a>            <span class="macro">assert!</span>(!policy.excluded(via.to_str().unwrap()));
+<a href=#486 id=486 data-nosnippet>486</a>            <span class="macro">assert!</span>(policy.excluded(<span class="kw-2">&amp;</span>target), <span class="string">"{target}"</span>);
+<a href=#487 id=487 data-nosnippet>487</a>            std::fs::remove_dir(junction).unwrap();
+<a href=#488 id=488 data-nosnippet>488</a>        }
+<a href=#489 id=489 data-nosnippet>489</a>        <span class="comment">// A link resolves to its target.
+<a href=#490 id=490 data-nosnippet>490</a>        </span><span class="attr">#[cfg(unix)]
+<a href=#491 id=491 data-nosnippet>491</a>        </span>{
+<a href=#492 id=492 data-nosnippet>492</a>            <span class="kw">let </span>link = dir.join(<span class="string">"link.exe"</span>);
+<a href=#493 id=493 data-nosnippet>493</a>            std::os::unix::fs::symlink(<span class="kw-2">&amp;</span>path, <span class="kw-2">&amp;</span>link).unwrap();
+<a href=#494 id=494 data-nosnippet>494</a>            <span class="kw">let </span>via = files.open(link.to_str().unwrap()).unwrap();
+<a href=#495 id=495 data-nosnippet>495</a>            <span class="macro">assert_eq!</span>(via.final_path().unwrap(), canonical.to_str().unwrap());
+<a href=#496 id=496 data-nosnippet>496</a>            <span class="comment">// Replaced after opening: the path names another object.
+<a href=#497 id=497 data-nosnippet>497</a>            </span>std::fs::remove_file(<span class="kw-2">&amp;</span>path).unwrap();
+<a href=#498 id=498 data-nosnippet>498</a>            std::fs::write(<span class="kw-2">&amp;</span>path, <span class="string">b"MZ?"</span>).unwrap();
+<a href=#499 id=499 data-nosnippet>499</a>            <span class="macro">assert_eq!</span>(via.final_path(), <span class="prelude-val">None</span>);
+<a href=#500 id=500 data-nosnippet>500</a>        }
+<a href=#501 id=501 data-nosnippet>501</a>        <span class="comment">// The hinted match and the fallback when the hint matches nothing.
+<a href=#502 id=502 data-nosnippet>502</a>        </span><span class="macro">assert_eq!</span>(
+<a href=#503 id=503 data-nosnippet>503</a>            files.locate(<span class="kw-2">&amp;</span>s1, <span class="prelude-val">Some</span>(<span class="string">"C:\\nowhere.exe"</span>)).unwrap().path,
+<a href=#504 id=504 data-nosnippet>504</a>            <span class="string">"C:\\other.exe"
+<a href=#505 id=505 data-nosnippet>505</a>        </span>);
+<a href=#506 id=506 data-nosnippet>506</a>        <span class="macro">assert_eq!</span>(files.entries(|<span class="kw">_</span>| <span class="bool-val">true</span>, <span class="number">1</span>).len(), <span class="number">1</span>);
+<a href=#507 id=507 data-nosnippet>507</a>        <span class="comment">// The record names other content than the inventory said: none.
+<a href=#508 id=508 data-nosnippet>508</a>        </span><span class="macro">assert!</span>(files.identity(<span class="kw-2">&amp;</span>s1, <span class="bool-val">false</span>).is_none());
+<a href=#509 id=509 data-nosnippet>509</a>        <span class="comment">// With the right hash, the record comes back.
+<a href=#510 id=510 data-nosnippet>510</a>        </span>std::fs::write(<span class="kw-2">&amp;</span>path, <span class="string">b"MZ!"</span>).unwrap();
+<a href=#511 id=511 data-nosnippet>511</a>        <span class="kw">let </span>real = palisade_proto::comms::repo::content_sha256(<span class="string">b"MZ!"</span>);
+<a href=#512 id=512 data-nosnippet>512</a>        {
+<a href=#513 id=513 data-nosnippet>513</a>            <span class="kw">let </span><span class="kw-2">mut </span>s = files.store.lock().unwrap();
+<a href=#514 id=514 data-nosnippet>514</a>            s.put(entry(<span class="number">3</span>, <span class="kw-2">&amp;</span>p, <span class="kw-2">&amp;</span>real.to_string(), <span class="bool-val">true</span>)).unwrap();
+<a href=#515 id=515 data-nosnippet>515</a>        }
+<a href=#516 id=516 data-nosnippet>516</a>        <span class="kw">let </span>r = files.identity(<span class="kw-2">&amp;</span>real, <span class="bool-val">true</span>).unwrap();
+<a href=#517 id=517 data-nosnippet>517</a>        <span class="macro">assert_eq!</span>(r[<span class="string">"schema"</span>], <span class="string">"fileid.v1"</span>);
+<a href=#518 id=518 data-nosnippet>518</a>        <span class="macro">assert!</span>(files.identity(<span class="kw-2">&amp;</span>sha(<span class="number">9</span>).parse().unwrap(), <span class="bool-val">false</span>).is_none());
+<a href=#519 id=519 data-nosnippet>519</a>        std::fs::remove_dir_all(<span class="kw-2">&amp;</span>dir).unwrap();
+<a href=#520 id=520 data-nosnippet>520</a>    }
+<a href=#521 id=521 data-nosnippet>521</a>
+<a href=#522 id=522 data-nosnippet>522</a>    <span class="kw">fn </span>normalize_for_test(p: <span class="kw-2">&amp;</span>str) -&gt; String {
+<a href=#523 id=523 data-nosnippet>523</a>        palisade_fileid::fsctx::normalize_win32(p)
+<a href=#524 id=524 data-nosnippet>524</a>            .unwrap()
+<a href=#525 id=525 data-nosnippet>525</a>            .to_win32_string()
+<a href=#526 id=526 data-nosnippet>526</a>            .to_ascii_lowercase()
+<a href=#527 id=527 data-nosnippet>527</a>    }
+<a href=#528 id=528 data-nosnippet>528</a>
+<a href=#529 id=529 data-nosnippet>529</a>    <span class="attr">#[test]
+<a href=#530 id=530 data-nosnippet>530</a>    </span><span class="kw">fn </span>win32_path_comparison_handles_short_name_components() {
+<a href=#531 id=531 data-nosnippet>531</a>        <span class="kw">let </span>plain = <span class="string">r"C:\Users\FOO~1\AppData\Local\Temp\Tool.exe"</span>;
+<a href=#532 id=532 data-nosnippet>532</a>        <span class="kw">let </span>verbatim = <span class="string">r"\\?\C:\Users\FOO~1\AppData\Local\Temp\tool.exe"</span>;
+<a href=#533 id=533 data-nosnippet>533</a>        <span class="macro">assert!</span>(
+<a href=#534 id=534 data-nosnippet>534</a>            palisade_fileid::fsctx::normalize_win32(plain)
+<a href=#535 id=535 data-nosnippet>535</a>                .unwrap()
+<a href=#536 id=536 data-nosnippet>536</a>                .match_key()
+<a href=#537 id=537 data-nosnippet>537</a>                .is_err()
+<a href=#538 id=538 data-nosnippet>538</a>        );
+<a href=#539 id=539 data-nosnippet>539</a>        <span class="macro">assert_eq!</span>(normalize_for_test(plain), normalize_for_test(verbatim));
+<a href=#540 id=540 data-nosnippet>540</a>    }
+<a href=#541 id=541 data-nosnippet>541</a>}
 </code></pre></div></section></main></body></html>

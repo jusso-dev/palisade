@@ -36,10 +36,10 @@
             const path_to_root = "../../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../../searchindex-117d8080.js";
+            window.path_to_searchindex_js = "../../searchindex-d4dbb0d5.js";
         </script>
         <!-- Start loading toc.js asap -->
-        <script src="../../toc-36291b1a.js"></script>
+        <script src="../../toc-5120532b.js"></script>
     </head>
     <body>
     <div id="mdbook-help-container">
@@ -202,6 +202,7 @@ palisade-server check-config  --config &lt;PATH&gt;   # validate, then print the
 palisade-server migrate up      --config &lt;PATH&gt; # apply pending migrations, then verify
 palisade-server migrate status  --config &lt;PATH&gt; # applied vs embedded migrations, as JSON
 palisade-server migrate verify  --config &lt;PATH&gt; # checksums and row-level security checks
+palisade-server inventory-top --config &lt;PATH&gt; --tenant &lt;ID&gt; [--group &lt;ID&gt;] [--limit 20]
 palisade-server version
 palisade-server dev-server &lt;DIR&gt; [--admin-port 8443] [--agent-port 8444]   # development only
 palisade-server dev-unlock &lt;DIR&gt; --device &lt;ID&gt; --op stop[,uninstall]      # development only
@@ -718,6 +719,21 @@ SHA-256 values with source references and the <code>deny_hash</code> template.</
 hygiene flags coverage of affected file hashes. Missing or unparseable product versions
 produce no finding.</p>
 <h2 id="prevalence-metering-and-rule-hygiene"><a class="header" href="#prevalence-metering-and-rule-hygiene">Prevalence, metering and rule hygiene</a></h2>
+<p><code>inventory-top</code> reads the configured database using its runtime login. After migration 0013,
+the command returns up to 20 files by default. Use <code>--limit</code> to request 1–100. It ranks each
+hash by the number of enrolled, unrevoked devices that have it in their active inventories.
+Multiple paths for one hash on a device count once. Completed snapshots,
+including linked template copies, contribute inventory presence. Execution counts are available
+through the separate metering report.</p>
+<p>For the same ranking over HTTPS, start <code>dev-server</code> with <code>--inventory-db-config PATH</code>.
+Use a migrated development database containing the development tenant and completed
+inventories. The development admin listener serves <code>GET /api/v1/analytics/inventory/top</code>.
+The bearer token in the development directory's <code>inventory-admin.token</code> grants
+<code>inventory:tenant_read</code> for that tenant. Pass <code>?limit=1</code> for the first file or
+<code>?group=UUID&amp;limit=20</code> for a group. A token carrying only <code>inventory:group_read:UUID</code>
+requires that exact group. The JSON array contains <code>sha256</code> and <code>devices_present</code>.
+Development agent check-ins continue to write inventory in memory. Production <code>serve</code>
+requires an operator token provider before it can mount this endpoint.</p>
 <p><code>palisade_server::analytics</code> (<a href="https://github.com/jusso-dev/palisade/issues/76">#76</a>) computes,
 from the evidence, the applications, the policy and agents' rule hit reports, with the time given
 by the caller:</p>
@@ -727,25 +743,50 @@ by the caller:</p>
 <li>devices present;</li>
 <li>devices executed in the last 1, 7 and 30 days and ever;</li>
 <li>users and executions in the last 7 and 30 days;</li>
-<li>first and last seen;</li>
+<li>first and last seen, first sightings per device and the current file approval in each enrolled group.</li>
 <li>prevalence over the active devices (activity in the last 30 days), and rarity (<code>singleton</code>,
 or <code>rare</code> at 2 devices or fewer);</li>
 <li>for applications, devices per version.</li>
 </ul>
 </li>
 <li><strong>Propagation</strong>: unapproved or blocked files that reached at least 5 new devices, or 2% of
-active devices (whichever is fewer), within 24 hours, with the spread timeline. A file counts
-as unapproved when no policy is given.</li>
+active devices (whichever is fewer), within 24 hours, with the spread timeline. The group
+query uses the published policy and reports newly seen files on identified servers after
+checking earlier sightings across the tenant.
+The development agent listener also emits <code>PropagatingFile</code> when a newly accepted
+execution decision crosses the default threshold during an event upload. Its denominator
+is enrolled, unrevoked group members seen or enrolled in the past 30 days. Each device
+contributes its earliest observed timestamp for that file, including the first timestamp
+in an allowed summary. Simulations and future-dated reports contribute zero. A reported
+block or would-block qualifies in any mode. Other decisions use the published group
+policy, observed paths and the repository identity to establish coverage.
+<code>GET /dev/v1/analytics/propagation/alerts</code> returns the group's emitted alerts and
+timelines. The development process retains the latest 128 alerts per tenant. An
+evicted file's first sightings are recovered from that tenant's retained events.
+The authenticated inventory endpoint also checks newly committed snapshots and deltas.
+Alerts identify the evidence as <code>source: current_inventory</code> or <code>source: execution_event</code>.
+Inventory timelines include only current, directly reported copies from distinct group
+members. Removing the final path ends a device's period of presence. Replacing a
+snapshot or moving a file between paths preserves that period while a copy remains.
+A clone's template seed contributes to inventory prevalence. Its own uploaded inventory
+supplies direct propagation evidence. If the file's policy object type is unknown,
+its accepted repository identity triggers a fresh check against current membership,
+the published policy and surviving copies. Inventory evidence records no executions.
+These live alerts use the development ingest path and process-local history.</li>
 <li><strong>Software meters</strong> by hash, publisher and product, application, or file name (optionally under
-a directory): executions by day, user and device, unique users and peak daily users, and CSV
-export with formula-safe quoting. Module loads are not executions.</li>
+a directory). Reports include executions by day, user, device and enrolled group, unique
+users, peak daily users and CSV export. Allowed summaries and repeats carry their reported
+counts. A batch belongs to its last observation, and <code>boundary_occurrences</code> identifies counts
+in batches crossing the requested interval. Enforced blocks, module loads and simulated
+decisions contribute zero runs.</li>
 <li><strong>Rule hygiene</strong>:
 <ul>
 <li>hits in the last 7, 30 and 90 days, devices hit and last hit, merged across hit reports
 (snapshots are skipped);</li>
 <li>flags: <code>unused</code> (no hit for 90 days; a rule with no report at all is unused), <code>stale</code> (past
-<code>review_by</code>), <code>over_broad</code> and <code>redundant</code> (from the policy assistant), and <code>risky_coverage</code>
-(allows a file the caller flags as risky).</li>
+<code>review_by</code>), <code>over_broad</code> and <code>redundant</code> (from the policy assistant), <code>exception_ageing</code>
+(an enabled allow past expiry) and <code>risky_coverage</code> (covers a flagged file or an affected
+catalogue version).</li>
 <li>Hygiene <strong>only flags</strong>: retiring, deleting or extending is a person's bulk action through the
 policy lifecycle, recorded as one change.</li>
 </ul>
@@ -798,13 +839,15 @@ product, then to the file. A path rule counts only when every place the file was
 fixed disk users cannot write. Without a policy, nothing is handled.</li>
 <li><strong>Priority.</strong> A documented integer formula (<code>inbox::score</code>) of devices, executions and
 would-blocks (from the evidence and a lookback report, #71), plus risk signals: unsigned,
-user-writable location, masquerade, propagation (#76) and the catalogue's rating, review
+user-writable location, masquerade, a reported server OS, propagation (#76) and the catalogue's rating, review
 priority, end of life and known-malicious flag (#78). A catalogue-matched, low-risk item with
 publisher and product identity gets a credit. Every weight and the <code>high</code>/<code>medium</code> bands can be
 changed.</li>
-<li><strong>Triage.</strong> Approve, deny, ignore (with a reason, until a date at most 365 days ahead, and by
-default reopened when new files or devices appear), snooze (at most 90 days), assign and
-reopen. Every action is attributed and kept in an append-only history. <strong>No action adds a
+<li><strong>Triage.</strong> Approve by recommendation, hash or publisher/product, deny, ignore, snooze (up to
+90 days), assign, reopen or request a file from a device that reported it. An ignore needs
+a reason. It can expire within 365 days, last until new files or devices appear, or last
+indefinitely. Approval can target an active, writable allowlist in the published policy.
+The destination follows the rules through preview and review. Every action is attributed and kept in an append-only history. <strong>No action adds a
 rule.</strong> Approve links the item to recommendation review items (#74, #75) that cover every file
 it lacks a rule for. The rules reach a policy only through review and the draft and publish
 path. Deny stores validated deny-rule drafts for the policy editor. Both leave the item
@@ -815,16 +858,29 @@ items whose files are gone resolve as <code>gone</code>. Expired snoozes and ign
 approval the review rejected, dismissed, reverted or lost. "No application stays unhandled":
 an open item untriaged past its band's threshold (2, 7 and 30 days by default) is escalated
 once, and escalated items list first.</li>
-<li><strong>Coverage</strong>, per group: applications detected, decided, denied and unmanaged, and
+<li><strong>Coverage</strong> reports applications detected, decided, denied and unmanaged, and
 <code>coverage_pct</code>; files detected and decided; <code>executions_covered_pct</code> (executions in the last 30
 days of files an explicit allow rule decides) and <code>executions_decided_pct</code>; and the devices
-whose every execution is decided.</li>
+whose every execution is decided. Tenant coverage counts distinct subjects and files across
+enrolled groups. A subject is decided only when every group where it appears explicitly
+decides its observed members under that group’s own published policy.
+The <code>trend</code> and <code>tenant-trend</code> routes replay the last 30 days against those published policies.
+Each observed UTC day lists explicit allows, would-blocks, enforced blocks and replayable events.
+The response identifies groups without a policy, counts unreadable events and supplies the 100%
+application-coverage target. It also returns up to 200 timestamped group coverage observations
+from live readiness runs in the window. Each links to its immutable report. Historical and
+candidate simulations do not contribute observations.</li>
 </ul>
 <p>Items are kept behind <code>InboxStore</code>: in memory, or in Postgres in <code>inbox_item</code> and <code>inbox_audit</code>
 (migration <code>0007</code>, row-level security; items are never deleted and their group and key never
 change). The development server serves <code>POST /dev/v1/inbox/refresh</code>, <code>GET /dev/v1/inbox</code>,
 <code>GET /dev/v1/inbox/coverage</code>, <code>GET /dev/v1/inbox/{id}</code> and <code>POST /dev/v1/inbox/actions</code>
-(single or bulk), unauthenticated and on loopback only like the other dev routes.</p>
+(single or bulk), unauthenticated and on loopback only like the other dev routes.
+The admin listener also serves these routes under <code>/api/v1/inbox</code> using a tenant-scoped
+bearer token. Group reads require <code>inbox:read</code>, and refresh and actions require <code>inbox:write</code>.
+<code>GET /api/v1/inbox/tenant-coverage</code> requires <code>inbox:tenant_read</code>.
+Action history records the operator associated with the verified token. The development
+server writes a private <code>inbox-admin.token</code> in its state directory for the <code>pal inbox</code> CLI.</p>
 <h2 id="baselines-and-drift-reports"><a class="header" href="#baselines-and-drift-reports">Baselines and drift reports</a></h2>
 <p>The <code>baseline</code> module (<a href="https://github.com/jusso-dev/palisade/issues/77">#77</a>) keeps named,
 versioned, immutable snapshots of file identities, and reports how far devices have drifted from
@@ -903,6 +959,12 @@ the console events above on Windows.</p>
 <p><code>dev-server</code> is the development path for the fake agent (<a href="https://github.com/jusso-dev/palisade/issues/334">#334</a>). It generates a throwaway CA, writes the TLS files and a <code>server.toml</code> into <code>&lt;DIR&gt;</code>, and serves enrolment, check-in and event upload on loopback. It prints a registration code and the CA pin (<code>sha256/&lt;hex&gt;</code> of the root key) to give the agent. The root certificate is written to <code>&lt;DIR&gt;/root.crt</code>. Uploaded events are kept in memory and appended to <code>&lt;DIR&gt;/events.jsonl</code>, one canonical event per line. <code>cargo xtask e2e</code> runs it with the fake agent (<a href="../../docs/dev/unix.html#the-fake-agent-and-a-development-server">docs/dev/unix.md</a>). Its admin listener also has unauthenticated, loopback-only development routes for the file repository: <code>POST /dev/v1/devices/{device}/commands</code> queues a command (for example <code>{"type":"upload_file","id":"&lt;uuidv7&gt;","sha256":"&lt;hex&gt;","reason":"triage","max_size":1048576,"requested_by":"me"}</code>), and <code>GET /dev/v1/repo/identities/{sha256}</code> and <code>GET /dev/v1/repo/files/{sha256}</code> return what arrived. The real admin API, with access control and audit, is #229.</p>
 <p>The development trust set also lists an <code>unlock-token</code> key, written to <code>&lt;DIR&gt;/unlock-token.key</code> (mode 0600 on Unix). <code>dev-unlock &lt;DIR&gt; --device &lt;ID&gt; --op stop,uninstall</code> prints a single-use break-glass unlock token (<a href="https://github.com/jusso-dev/palisade/issues/222">#222</a>) for that enrolled device, valid for an hour, which the agent accepts as <code>UNLOCK_TOKEN=</code> or <code>--unlock-stop=</code>. <code>cargo xtask vm hosted</code> uses it to stop and remove an enrolled agent. Production servers have no unlock key and no such command; issuance through the admin API is later work.</p>
 <h2 id="lookback-and-enforcement-readiness"><a class="header" href="#lookback-and-enforcement-readiness">Lookback and enforcement readiness</a></h2>
+<p>A report over the current group's published policy includes live inbox coverage and
+per-device unresolved triage counts. It uses the same enrolled, unrevoked devices and
+published policy bundle as the group inbox. New and newly covered applications are
+reflected even before the next inbox refresh. A historical report or explicit simulation
+can provide its own coverage snapshot through <code>inbox_coverage</code> and
+<code>unresolved_triage_by_device</code>.</p>
 <p><code>palisade_server::lookback</code> (<a href="https://github.com/jusso-dev/palisade/issues/71">#71</a>) answers "what
 would enforce mode have blocked?" from recorded events. It turns each file decision event
 (<code>exec.decision</code>, <code>library.decision</code>, <code>script.decision</code> and the other file decisions) into the
