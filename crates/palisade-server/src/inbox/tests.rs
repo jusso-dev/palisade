@@ -990,6 +990,7 @@ fn a_known_malicious_item_is_never_approved() {
         review_priority: true,
         end_of_life: false,
         known_malicious: true,
+        version_risks: vec![],
     });
     let reviews = review_items(&ev, &apps(&ev));
     assert_eq!(

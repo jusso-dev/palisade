@@ -25,6 +25,11 @@
 //! (its own edits to entries) survives every update. A signed update
 //! channel needs a content-signing key domain (#18) and is a follow-up.
 
+mod advisory;
+pub use advisory::{Advisory, VersionRisk};
+pub mod routes;
+pub mod store;
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use palisade_policy::ops::Version;
@@ -340,6 +345,9 @@ pub struct Entry {
     /// CPE 2.3 names, for vulnerability mapping.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cpe: Vec<String>,
+    /// Offline CPE-to-CVE mappings reviewed with this catalogue version.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub advisories: Vec<Advisory>,
     /// Notes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notes: Option<String>,
@@ -443,6 +451,7 @@ impl Entry {
             self.subcategories.len(),
             self.members.len(),
             self.cpe.len(),
+            self.advisories.len(),
             self.references.len(),
             self.maintainers.len(),
         ];
@@ -505,6 +514,13 @@ impl Entry {
             e.push(format!(
                 "{id}: a version template needs a numeric min_supported_version"
             ));
+        }
+        for advisory in &self.advisories {
+            if !advisory.valid(&self.cpe) {
+                e.push(format!(
+                    "{id}: invalid advisory CPE, CVE, CVSS score or version range"
+                ));
+            }
         }
         if let Err(m) = self.risk.check() {
             e.push(format!("{id}: {m}"));
@@ -859,6 +875,9 @@ pub struct Assessment {
     pub end_of_life: bool,
     /// Member files below the entry's minimum supported version.
     pub below_min_version: Vec<Sha256Hex>,
+    /// Highest-scoring CVE for each affected, observed product version.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub version_risks: Vec<VersionRisk>,
     /// The member files that matched.
     pub matched_files: Vec<Sha256Hex>,
 }
@@ -879,6 +898,17 @@ pub struct Matching {
     pub assessed: Vec<Assessment>,
     /// Applications whose files match several entries, left unassessed.
     pub ambiguous: Vec<Ambiguous>,
+}
+
+impl Matching {
+    /// The assessment for a recommendation about a grouped application.
+    #[must_use]
+    pub fn for_subject(&self, subject: &crate::recommend::Subject) -> Option<&Assessment> {
+        let crate::recommend::Subject::Application { id, .. } = subject else {
+            return None;
+        };
+        self.assessed.iter().find(|a| a.application == *id)
+    }
 }
 
 /// Matches `entries` (usually [`State::effective`]) to `applications`.
@@ -945,6 +975,7 @@ pub fn match_applications(
                     review_priority: e.category.review_priority(),
                     end_of_life: e.status == EntryStatus::EndOfLife || e.risk.eol_status,
                     below_min_version: below,
+                    version_risks: advisory::assess(e, &files, evidence),
                     matched_files: files,
                 });
             }
@@ -961,10 +992,7 @@ pub fn match_applications(
 /// risk note, so the rating is shown with the recommendation.
 pub fn annotate(report: &mut crate::recommend::Report, matching: &Matching) {
     for rec in &mut report.recommendations {
-        let crate::recommend::Subject::Application { id, .. } = &rec.subject else {
-            continue;
-        };
-        let Some(a) = matching.assessed.iter().find(|a| a.application == *id) else {
+        let Some(a) = matching.for_subject(&rec.subject) else {
             continue;
         };
         let mut note = format!(

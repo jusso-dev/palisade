@@ -519,6 +519,34 @@ of the YAML source; see [the example](../../docs/examples/catalogue/README.md)).
   overlay (category, risk, business value, disabled) survives updates. There is no network
   fetching.
 
+On the development admin listener, `GET /api/v1/catalogue` returns the tenant's revision,
+accepted catalogue, staged catalogue, overlay and pending diff. Use a bearer token with
+`catalogue:read`. The development server writes its scoped token to
+`catalogue-admin.token` in the private development directory. Submit changes to
+`POST /api/v1/catalogue/changes` with `catalogue:write`, the revision just read, and
+one of these actions.
+
+```json
+{"revision": 0, "action": {"type": "stage", "catalogue": {"format": "palisade.catalogue.v1", "date": "2026-11-29", "version": "1.0.0", "entries": []}}}
+```
+
+By default the development server holds the catalogue in memory. To keep it across restarts,
+pass `--catalogue-db-config PATH` to `dev-server`. The named development database must
+already be migrated and contain tenant `019a0000-0000-7000-8000-0000000000aa`. Catalogue
+reads and changes run under the configured runtime role and tenant row-level security.
+
+Review the diff, then send `{"revision":1,"action":{"type":"accept"}}`. A concurrent edit
+returns HTTP 409. Read the new state and review it again before accepting. The
+`settings` action sets `enabled` and `auto_update`. The `set_override` action takes an
+accepted entry ID (`entry`) and its local changes (`value`). Recommendation runs and inbox
+scans use the same accepted snapshot and verified file identities.
+
+An entry's optional `advisories` list maps its CPE identifiers to CVEs. Each row contains
+`cpe`, `cve`, `cvss_tenths` (0–100), and inclusive numeric product versions `first` and
+`last`. The inbox shows the highest-scoring advisory per observed product version. Rule
+hygiene flags coverage of affected file hashes. Missing or unparseable product versions
+produce no finding.
+
 ## Prevalence, metering and rule hygiene
 
 `palisade_server::analytics` ([#76](https://github.com/jusso-dev/palisade/issues/76)) computes,

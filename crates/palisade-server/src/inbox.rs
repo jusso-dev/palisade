@@ -227,6 +227,9 @@ pub struct CatalogueView {
     pub end_of_life: bool,
     /// A known malicious tool.
     pub known_malicious: bool,
+    /// Highest-scoring CVE for each observed product version with a catalogue advisory.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub version_risks: Vec<crate::catalogue::VersionRisk>,
 }
 
 /// One inbox item.

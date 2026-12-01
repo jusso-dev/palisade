@@ -492,6 +492,7 @@ pub fn scan(evidence: &Evidence, scope: &Scope, inputs: &Inputs<'_>, now: Timest
                     review_priority: a.review_priority,
                     end_of_life: a.end_of_life,
                     known_malicious: a.category == Category::KnownMalicious,
+                    version_risks: a.version_risks.clone(),
                 })
         });
         signals.devices = usize64(t.devices.len());

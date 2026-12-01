@@ -235,6 +235,54 @@ fn matching_needs_the_signer_and_product_and_never_the_name() {
 }
 
 #[test]
+fn the_highest_cve_uses_the_observed_product_version_and_exact_entry_cpe() {
+    let mut c = base();
+    let e = &mut c.entries[0];
+    let low = Advisory {
+        cpe: e.cpe[0].clone(),
+        cve: "CVE-2025-1000".into(),
+        cvss_tenths: 40,
+        first: "1".into(),
+        last: "2.5".into(),
+    };
+    let high = Advisory {
+        cve: "CVE-2025-1001".into(),
+        cvss_tenths: 91,
+        last: "1.9".into(),
+        ..low.clone()
+    };
+    e.advisories = vec![high.clone(), low.clone()];
+    assert!(c.validate().is_ok());
+    let mut ev = evidence();
+    let apps = group(&ev, &[], &mut ids()).applications;
+    let report = match_applications(&c.entries, &apps, &ev);
+    let risks = &report.assessed[0].version_risks;
+    assert_eq!(risks.len(), 2);
+    assert_eq!(
+        (&risks[0].cve, risks[0].cvss_tenths, &risks[0].files),
+        (&high.cve, 91, &vec![sha(2)])
+    );
+    assert_eq!(
+        (&risks[1].cve, risks[1].cvss_tenths, &risks[1].files),
+        (&low.cve, 40, &vec![sha(1)])
+    );
+    ev.files.get_mut(&sha(1)).unwrap().product_version = None;
+    ev.files.get_mut(&sha(2)).unwrap().product_version = Some("1.9-preview".into());
+    assert!(
+        match_applications(&c.entries, &apps, &ev).assessed[0]
+            .version_risks
+            .is_empty()
+    );
+    c.entries[0].advisories[0].cpe.push_str("-unrelated");
+    assert!(c.validate().is_err());
+    c.entries[0].advisories[0] = Advisory {
+        first: "3".into(),
+        ..high
+    };
+    assert!(c.validate().is_err());
+}
+
+#[test]
 fn an_application_matching_two_entries_is_ambiguous() {
     let ev = evidence();
     let apps = group(&ev, &[], &mut ids()).applications;
@@ -495,4 +543,96 @@ fn the_example_catalogue_in_the_docs_is_valid() {
     let text = include_str!("../../../../docs/examples/catalogue/catalogue.json");
     let c = Catalogue::from_json(text).unwrap();
     assert!(c.entries.len() >= 3);
+}
+
+#[tokio::test]
+async fn admin_import_requires_permission_and_accepts_only_the_reviewed_revision() {
+    use crate::token::{CreateTokenRequest, MemoryTokenStore, TokenStore as _};
+    use axum::body::{Body, to_bytes};
+    use axum::http::{Request, StatusCode};
+    use palisade_proto::{events::TenantId, pki::FixedClock};
+    use std::sync::Arc;
+    use tower::ServiceExt as _;
+
+    let tokens = Arc::new(MemoryTokenStore::default());
+    let tenant = TenantId(crate::apps::fixture::uuid(123));
+    let issue = |scopes: &[&str]| {
+        tokens
+            .issue(
+                CreateTokenRequest {
+                    tenant,
+                    env: "test".into(),
+                    scopes: scopes.iter().map(|s| (*s).into()).collect(),
+                    description: "test".into(),
+                    created_by: "operator".into(),
+                    expires_at: None,
+                },
+                at(0),
+            )
+            .unwrap()
+    };
+    let admin = issue(&["catalogue:read", "catalogue:write"]);
+    let reader = issue(&["catalogue:read"]);
+    let app = routes::Routes {
+        store: Arc::default(),
+        tokens,
+        clock: Arc::new(FixedClock(at(0))),
+    }
+    .router();
+    let send = |body: Option<Value>, token: Option<&str>| {
+        let mut req = Request::builder();
+        if let Some(t) = token {
+            req = req.header("authorization", format!("Bearer {t}"));
+        }
+        let req = if let Some(v) = body {
+            req.method("POST")
+                .uri("/api/v1/catalogue/changes")
+                .header("content-type", "application/json")
+                .body(Body::from(v.to_string()))
+        } else {
+            req.uri("/api/v1/catalogue").body(Body::empty())
+        };
+        app.clone().oneshot(req.unwrap())
+    };
+    let stage = json!({"revision":0,"action":{"type":"stage","catalogue":base()}});
+    assert_eq!(
+        send(None, None).await.unwrap().status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        send(Some(stage.clone()), Some(reader.token.expose()))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        send(Some(stage), Some(admin.token.expose()))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    let get = || async {
+        let response = send(None, Some(reader.token.expose())).await.unwrap();
+        serde_json::from_slice::<Value>(&to_bytes(response.into_body(), 1_000_000).await.unwrap())
+            .unwrap()
+    };
+    let staged = get().await;
+    assert!(staged["state"]["accepted"].is_null());
+    assert_eq!(staged["changes"]["added"].as_array().unwrap().len(), 2);
+    for (rev, status) in [(0, StatusCode::CONFLICT), (1, StatusCode::OK)] {
+        let request = json!({"revision":rev,"action":{"type":"accept"}});
+        assert_eq!(
+            send(Some(request), Some(admin.token.expose()))
+                .await
+                .unwrap()
+                .status(),
+            status
+        );
+    }
+    let accepted = get().await;
+    assert_eq!(accepted["state"]["accepted_by"], "operator");
+    assert!(accepted["state"]["pending"].is_null());
+    assert_eq!(accepted["revision"], 2);
 }

@@ -68,6 +68,9 @@ enum Command {
         /// and publish for the development group at startup (#451).
         #[arg(long, value_name = "PATH")]
         policy: Option<PathBuf>,
+        /// Persist the catalogue in this server configuration's migrated development database.
+        #[arg(long, value_name = "PATH")]
+        catalogue_db_config: Option<PathBuf>,
     },
     /// Development only: print a single-use break-glass unlock token (#222)
     /// for DEVICE, valid for an hour, signed with the unlock key a
@@ -113,7 +116,14 @@ pub fn run() -> ExitCode {
             admin_port,
             agent_port,
             policy,
-        } => dev_server(&dir, admin_port, agent_port, policy.as_deref()),
+            catalogue_db_config,
+        } => dev_server(
+            &dir,
+            admin_port,
+            agent_port,
+            policy.as_deref(),
+            catalogue_db_config.as_deref(),
+        ),
         Command::DevUnlock { dir, device, op } => dev_unlock(&dir, &device, &op),
     }
 }
@@ -250,7 +260,13 @@ fn serve(path: Option<&Path>) -> ExitCode {
     runtime.block_on(serve_async(config))
 }
 
-fn dev_server(dir: &Path, admin_port: u16, agent_port: u16, policy: Option<&Path>) -> ExitCode {
+fn dev_server(
+    dir: &Path,
+    admin_port: u16,
+    agent_port: u16,
+    policy: Option<&Path>,
+    catalogue_db_config: Option<&Path>,
+) -> ExitCode {
     use crate::enrol::{EnrolSettings, dev::DevServer};
     use palisade_proto::events::DnsName;
     if let Err(e) = telemetry::init_json(LevelFilter::INFO) {
@@ -271,7 +287,7 @@ fn dev_server(dir: &Path, admin_port: u16, agent_port: u16, policy: Option<&Path
     let Ok(localhost) = "localhost".parse::<DnsName>() else {
         return ExitCode::FAILURE;
     };
-    let dev = match DevServer::create(
+    let mut dev = match DevServer::create(
         dir,
         &[localhost],
         EnrolSettings {
@@ -318,7 +334,7 @@ fn dev_server(dir: &Path, admin_port: u16, agent_port: u16, policy: Option<&Path
     };
     // The code is printed once, to the terminal that started the server,
     // never logged.
-    println!("palisade dev server (development only; nothing persists)");
+    println!("palisade dev server (development only)");
     println!("  enrol at:  https://localhost:{admin_port}");
     println!("  code:      {}", dev.code.expose());
     println!("  CA pin:    {}", dev.ca_pin);
@@ -335,6 +351,18 @@ fn dev_server(dir: &Path, admin_port: u16, agent_port: u16, policy: Option<&Path
         }
     };
     runtime.block_on(async move {
+        if let Some(path) = catalogue_db_config {
+            match dev_catalogue_db(path).await {
+                Ok(database) => {
+                    dev.catalogues =
+                        std::sync::Arc::new(crate::catalogue::store::Store::postgres(database))
+                }
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return ExitCode::FAILURE;
+                }
+            }
+        }
         let prepared = match server::prepare(&config, &[]) {
             Ok(p) => p,
             Err(errors) => return report_logged(&errors),
@@ -351,6 +379,7 @@ fn dev_server(dir: &Path, admin_port: u16, agent_port: u16, policy: Option<&Path
             .with_routes(ListenerKind::Admin, dev.dev_routes())
             .with_routes(ListenerKind::Admin, dev.readiness_routes())
             .with_routes(ListenerKind::Admin, dev.discovery_routes())
+            .with_routes(ListenerKind::Admin, dev.catalogue_routes())
             .with_routes(ListenerKind::Admin, dev.inbox_routes())
             .with_routes(ListenerKind::Admin, dev.recommendation_routes())
             .with_routes(ListenerKind::Admin, dev.baseline_routes())
@@ -363,6 +392,37 @@ fn dev_server(dir: &Path, admin_port: u16, agent_port: u16, policy: Option<&Path
         running.shutdown().await;
         ExitCode::SUCCESS
     })
+}
+
+async fn dev_catalogue_db(path: &Path) -> Result<db::Database, DbError> {
+    let loaded = load(Some(path)).map_err(|errors| DbError(errors.join(", ")))?;
+    let mut settings = loaded
+        .config
+        .database
+        .ok_or_else(|| DbError("no [database] in the catalogue database configuration".into()))?;
+    // This option only opens an already provisioned development database.
+    settings.auto_migrate = false;
+    let errors = db::preflight(&settings);
+    if !errors.is_empty() {
+        return Err(DbError(errors.join(", ")));
+    }
+    let database = db::start(&settings).await?;
+    let id = crate::enrol::dev::DEV_TENANT
+        .parse::<sqlx::types::Uuid>()
+        .map_err(|_| DbError("invalid development tenant id".into()))?;
+    let mut tx = database.tenant_tx(&db::TenantScope::one(id)).await?;
+    let exists: bool =
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM palisade.tenant WHERE id=$1)")
+            .bind(id)
+            .fetch_one(tx.conn())
+            .await?;
+    tx.commit().await?;
+    if !exists {
+        return Err(DbError(format!(
+            "provision development tenant {id} before opening its catalogue"
+        )));
+    }
+    Ok(database)
 }
 
 fn report_logged(errors: &[String]) -> ExitCode {

@@ -33,7 +33,7 @@ use super::review::store::{ReviewStore, Step, StoreError};
 use super::review::{self, Action, Checked, DismissScope, Status};
 use super::{Config, Preference, recommend};
 use crate::apps::{Evidence, MemoryApplications};
-use crate::enrol::MemoryEvents;
+use crate::enrol::{FileRepository as _, MemoryEvents, MemoryRepository};
 use crate::problem::Problem;
 
 /// Shared state for [`DevRecommendations::routes`].
@@ -46,6 +46,10 @@ pub struct DevRecommendations {
     /// Grouped applications persisted across runs so application IDs and
     /// `app:{id}` recommendation keys stay stable.
     pub applications: Arc<MemoryApplications>,
+    /// Verified file identities for signer-based application grouping and matching.
+    pub repo: Arc<MemoryRepository>,
+    /// Accepted tenant catalogue and local overrides.
+    pub catalogues: Arc<crate::catalogue::store::Store>,
     /// Agent event stream.
     pub events: Arc<MemoryEvents>,
     /// Server clock.
@@ -79,6 +83,11 @@ impl DevRecommendations {
         for e in self.events.events() {
             if e.tenant_id == self.tenant {
                 ev.add_event(&e);
+            }
+        }
+        for sha in ev.files.keys().copied().collect::<Vec<_>>() {
+            if let Some(identity) = self.repo.identity(self.tenant, &sha) {
+                ev.add_identity(sha, &identity.content);
             }
         }
         ev
@@ -174,6 +183,12 @@ async fn run_recommendations(
         }
     };
 
+    let Ok(snapshot) = s.catalogues.read(s.tenant).await else {
+        return problem(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "The catalogue store failed.",
+        );
+    };
     let computed = tokio::task::spawn_blocking(move || {
         let mut failed = false;
         let mut next = || {
@@ -182,7 +197,13 @@ async fn run_recommendations(
                 run_id
             })
         };
-        let report = recommend(&ev, &apps.applications, None, &cfg, now, &mut next);
+        let matching = crate::catalogue::match_applications(
+            &snapshot.state.effective(),
+            &apps.applications,
+            &ev,
+        );
+        let mut report = recommend(&ev, &apps.applications, None, &cfg, now, &mut next);
+        crate::catalogue::annotate(&mut report, &matching);
         let settings = Settings::default();
         let guard_ctx = guard::Context {
             evidence: &ev,
@@ -195,7 +216,16 @@ async fn run_recommendations(
         let guard_results: Vec<_> = report
             .recommendations
             .iter()
-            .map(|r| guard::check(r, &guard_ctx, &settings))
+            .map(|r| {
+                guard::check(
+                    r,
+                    &guard::Context {
+                        catalogue: matching.for_subject(&r.subject),
+                        ..guard_ctx
+                    },
+                    &settings,
+                )
+            })
             .collect();
         let checked: Vec<Checked<'_>> = report
             .recommendations
@@ -450,6 +480,8 @@ mod tests {
             tenant,
             store: Arc::new(MemoryReview::default()),
             applications: Arc::new(MemoryApplications::default()),
+            repo: Arc::new(MemoryRepository::default()),
+            catalogues: Arc::default(),
             events,
             clock: Arc::new(FixedClock(ts())),
         }
@@ -579,6 +611,8 @@ mod tests {
             tenant,
             store: Arc::new(MemoryReview::default()),
             applications: Arc::new(MemoryApplications::default()),
+            repo: Arc::new(MemoryRepository::default()),
+            catalogues: Arc::default(),
             events,
             clock: Arc::new(FixedClock(ts())),
         }

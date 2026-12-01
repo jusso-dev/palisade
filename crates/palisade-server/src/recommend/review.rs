@@ -378,7 +378,7 @@ pub struct Intake {
 /// Takes a run's checked recommendations into review against the
 /// `existing` items: new keys become `proposed` (or `held` when a
 /// guardrail holds them), items still in review are refreshed with the new
-/// rules and results (their approvals cleared if the rules changed), and
+/// rules and results (their approvals cleared if the rules or guardrails changed), and
 /// recommendations a dismissal hides or a decision covers are left out.
 #[must_use]
 pub fn intake(
@@ -402,7 +402,7 @@ pub fn intake(
         match existing.iter().find(|i| i.key == rec.key) {
             Some(i) if matches!(i.status, Status::Proposed | Status::Held) => {
                 let mut item = i.clone();
-                let changed = item.rules != rec.chosen.rules;
+                let changed = item.rules != rec.chosen.rules || item.guardrails != c.guardrails;
                 item.identity = rec.chosen.identity;
                 item.rules.clone_from(&rec.chosen.rules);
                 item.files.clone_from(&rec.evidence.files);
@@ -412,7 +412,10 @@ pub fn intake(
                 item.destination = c.destination.clone();
                 if changed {
                     item.approvals.clear();
-                    item.status = status;
+                    // A reviewer can hold a proposal even when no guardrail did.
+                    if i.status != Status::Held || i.worst() == Some(Severity::Hold) {
+                        item.status = status;
+                    }
                 }
                 // Only a change in content rewrites the item: a new run on
                 // its own is not one.

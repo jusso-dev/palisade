@@ -68,6 +68,8 @@ pub struct DevInbox {
     pub applications: Arc<MemoryApplications>,
     /// Recommendation review (#75).
     pub review: Arc<dyn ReviewStore>,
+    /// Accepted tenant catalogue and local overrides.
+    pub catalogues: Arc<crate::catalogue::store::Store>,
     /// The inbox.
     pub inbox: Arc<dyn InboxStore>,
     /// The clock.
@@ -149,6 +151,7 @@ fn internal(what: &str, e: &dyn std::fmt::Display) -> Response {
 /// What one request reads: the tenant's evidence, applications, the
 /// published policy and the events.
 struct World {
+    matching: crate::catalogue::Matching,
     evidence: Evidence,
     applications: Vec<Application>,
     policy: Option<ValidatedPolicy>,
@@ -188,7 +191,18 @@ async fn world(s: &DevInbox, now: Timestamp) -> Result<World, Fail> {
     let policy = published(&s.store, s.tenant, s.group)
         .map_err(|e| Box::new(problem(StatusCode::CONFLICT, e)))?
         .map(|(p, _)| p);
+    let snapshot = s
+        .catalogues
+        .read(s.tenant)
+        .await
+        .map_err(|e| Box::new(internal("the catalogue could not be read", &e)))?;
+    let matching = crate::catalogue::match_applications(
+        &snapshot.state.effective(),
+        &grouping.applications,
+        &evidence,
+    );
     Ok(World {
+        matching,
         evidence,
         applications: grouping.applications,
         policy,
@@ -231,7 +245,7 @@ fn scan_world(w: &World, weights: &Weights, now: Timestamp) -> Result<Scan, Fail
     let inputs = Inputs {
         applications: &w.applications,
         current: evaluator.as_ref(),
-        catalogue: None,
+        catalogue: Some(&w.matching),
         propagating: &propagating,
         lookback: report.as_ref(),
         weights,
@@ -457,7 +471,7 @@ async fn review_for(
     };
     let mut ids = Ids::new(now);
     let mut new = || ids.next();
-    let report = recommend::recommend(
+    let mut report = recommend::recommend(
         &w.evidence,
         &w.applications,
         evaluator.as_ref(),
@@ -465,6 +479,7 @@ async fn review_for(
         now,
         &mut new,
     );
+    crate::catalogue::annotate(&mut report, &w.matching);
     let recs: Vec<&recommend::Recommendation> = report
         .recommendations
         .iter()
@@ -487,7 +502,7 @@ async fn review_for(
             current: evaluator.as_ref(),
             destination: &destination,
             simulation: simulation.as_ref(),
-            catalogue: None,
+            catalogue: w.matching.for_subject(&rec.subject),
             provenance: None,
         };
         checked.push(review::Checked {

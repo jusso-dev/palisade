@@ -273,6 +273,40 @@ fn dismissing_files_forever_hides_every_recommendation_with_them() {
 }
 
 #[test]
+fn newly_accepted_catalogue_risk_changes_an_open_review() {
+    let r = recs();
+    let first = items(vec![]);
+    let risk = GuardrailResult {
+        id: GuardId::CatalogueRisk,
+        severity: Severity::Hold,
+        message: "priority review".into(),
+    };
+    let mut held = intake(
+        &first,
+        &checked(&r, vec![risk]),
+        uuid(901),
+        at(20),
+        &mut ids(),
+    )
+    .items;
+    assert_eq!(held.len(), r.len());
+    assert!(held.iter().all(|i| i.status == Status::Held));
+    act(&mut held[0], Action::Approve, "ann", None, at(21)).unwrap();
+    let rescanned = intake(
+        &held,
+        &checked(&r, vec![block()]),
+        uuid(902),
+        at(22),
+        &mut ids(),
+    );
+    assert!(rescanned.items[0].approvals.is_empty());
+    assert!(matches!(
+        blocked(&rescanned.items[0]),
+        Some(ReviewError::Blocked(_))
+    ));
+}
+
+#[test]
 fn a_refreshed_recommendation_with_new_rules_loses_its_approvals() {
     let r = recs();
     let mut first = intake(
