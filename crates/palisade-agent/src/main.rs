@@ -115,15 +115,16 @@ fn explain_cmd(args: &cli::Args) -> ExitCode {
     use palisade_agent::{admin, health};
     use palisade_proto::events::Timestamp;
 
-    if let Err(code) = admin_config(args) {
-        return code;
-    }
+    let config = match admin_config(args) {
+        Ok(loaded) => loaded.config,
+        Err(code) => return code,
+    };
     let Some(file_path) = &args.bundle else {
         return ExitCode::from(2);
     };
     let now = Timestamp::from_unix_micros(admin::now_micros()).unwrap_or(Timestamp::MIN);
     let data_dir = health::data_dir(|k| std::env::var(k).ok());
-    let cache = match admin::open_local_policy_cache(data_dir.as_deref(), now) {
+    let cache = match admin::open_configured_policy_cache(data_dir.as_deref(), now, &config) {
         Ok(c) => c,
         Err(e) => {
             eprintln!("palisade-agent: {e}");
@@ -152,15 +153,16 @@ fn policy_import_cmd(args: &cli::Args) -> ExitCode {
     use palisade_agent::{admin, health};
     use palisade_proto::events::Timestamp;
 
-    if let Err(code) = admin_config(args) {
-        return code;
-    }
+    let config = match admin_config(args) {
+        Ok(loaded) => loaded.config,
+        Err(code) => return code,
+    };
     let Some(bundle_path) = &args.bundle else {
         return ExitCode::from(2);
     };
     let now = Timestamp::from_unix_micros(admin::now_micros()).unwrap_or(Timestamp::MIN);
     let data_dir = health::data_dir(|k| std::env::var(k).ok());
-    let cache = match admin::open_local_policy_cache(data_dir.as_deref(), now) {
+    let cache = match admin::open_configured_policy_cache(data_dir.as_deref(), now, &config) {
         Ok(c) => c,
         Err(e) => {
             eprintln!("palisade-agent: {e}");

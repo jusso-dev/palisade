@@ -132,7 +132,7 @@ impl EnvelopeVerifier for SignedEnvelopes {
 /// Where the payload of an envelope that decoded is: after the version and
 /// kind bytes and the 4-byte big-endian length (see the format in
 /// [`envelope`]). `None` if the length runs past the file.
-fn payload_range(file: &[u8]) -> Option<Range<usize>> {
+pub(super) fn payload_range(file: &[u8]) -> Option<Range<usize>> {
     const START: usize = 1 + 1 + 4;
     let len: [u8; 4] = file.get(2..START)?.try_into().ok()?;
     let end = START.checked_add(usize::try_from(u32::from_be_bytes(len)).ok()?)?;

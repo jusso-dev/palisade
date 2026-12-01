@@ -24,12 +24,18 @@ mod env;
 mod process;
 
 use alloc::{string::String, vec::Vec};
+
 use core::{fmt, net::IpAddr};
 
 pub use env::{ExpandError, MAX_EXPANDED_CHARS, expand_env_vars};
 pub use process::{MAX_ANCESTRY, ancestry};
 
 use crate::VerificationError;
+
+/// Machine registry key containing only publicly readable tray status.
+pub const NOTIFICATION_KEY: &str = r"SOFTWARE\Palisade\Notifications";
+/// Unsigned policy version accepted in warn mode. Zero clears the warning.
+pub const UNSIGNED_POLICY_VALUE: &str = "UnsignedPolicyVersion";
 
 // ---------------------------------------------------------------------------
 // Errors

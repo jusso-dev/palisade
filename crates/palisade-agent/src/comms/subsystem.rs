@@ -47,6 +47,8 @@ pub struct CommsSubsystem {
     /// Unenrolled cache attached once enrolment (or identity load) gives
     /// the device its tenant, group and trust set (#61, #451).
     enrolling_cache: Option<Arc<PolicyCache>>,
+    encrypt_cache: bool,
+    policy_settings: crate::config::PolicyConfig,
     mode: Option<Arc<ModeController>>,
     files: Option<Arc<dyn FileAccess>>,
     inventory: Option<Arc<dyn InventorySource>>,
@@ -89,6 +91,8 @@ impl CommsSubsystem {
             trust: None,
             cache: None,
             enrolling_cache: None,
+            encrypt_cache: false,
+            policy_settings: Default::default(),
             mode: None,
             files: None,
             inventory: None,
@@ -150,6 +154,18 @@ impl CommsSubsystem {
     #[must_use]
     pub fn with_enrolling_cache(mut self, cache: Arc<PolicyCache>) -> Self {
         self.enrolling_cache = Some(cache);
+        self
+    }
+
+    /// Requires machine-protected encryption of policy files at level 2.
+    #[must_use]
+    pub fn with_cache_protection(
+        mut self,
+        required: bool,
+        policy: crate::config::PolicyConfig,
+    ) -> Self {
+        self.policy_settings = policy;
+        self.encrypt_cache = required;
         self
     }
 
@@ -250,6 +266,9 @@ impl CommsSubsystem {
             && let Some(cache) = self.enrolling_cache.clone()
         {
             let record_protector = (self.protector)().map_err(StartError::Identity)?;
+            let cache_protector = (self.protector)().map_err(StartError::Identity)?;
+            let encrypt_cache = self.encrypt_cache;
+            let policy = self.policy_settings;
             let data_dir = self.config.data_dir.clone();
             let target = palisade_proto::policy_bundle::Target {
                 tenant: identity.tenant,
@@ -260,28 +279,24 @@ impl CommsSubsystem {
             let now = self.now();
             tokio::task::spawn_blocking(move || -> std::io::Result<()> {
                 let key = crate::tamper::keys::record_key(&data_dir, record_protector.as_ref())?;
-                let store = crate::policy_cache::PolicyStore::open(data_dir.join("policy"))?;
-                let record_dir = data_dir.join("record");
-                let records = Box::new(crate::policy_cache::ProtectedRecordStore::new(
-                    vec![
-                        Box::new(crate::policy_cache::FileSlot::new(
-                            record_dir.join("record.1"),
-                        )?),
-                        Box::new(crate::policy_cache::FileSlot::new(
-                            record_dir.join("record.2"),
-                        )?),
-                    ],
+                let store = crate::policy_cache::PolicyStore::for_enrolment(
+                    &data_dir.join("policy"),
+                    encrypt_cache,
+                    cache_protector,
+                )?;
+                let records = Box::new(crate::policy_cache::ProtectedRecordStore::for_enrolment(
+                    &data_dir.join("record"),
                     record_protector,
-                ));
+                )?);
                 let setup = crate::policy_cache::CacheSetup {
                     target,
                     store,
                     records,
                     key,
                     verifier: Box::new(crate::policy_cache::SignedEnvelopes::new(trust)),
-                    facts: crate::policy_cache::AgentFacts::default(),
+                    facts: crate::policy_cache::AgentFacts::installed(policy.enforcement_strategy),
                     events: Arc::clone(attach_cache.events()),
-                    mode: palisade_proto::policy_bundle::EffectiveMode::ENFORCE,
+                    mode: policy.effective_mode(),
                     stale_after: palisade_proto::policy_bundle::stale::StaleAfter::DEFAULT,
                     engine: palisade_policy::engine::EngineConfig::default(),
                 };
@@ -353,6 +368,12 @@ impl Subsystem for CommsSubsystem {
                         return Ok(());
                     }
                     Err(e) => {
+                        if matches!(e, StartError::Identity(_) | StartError::BadIdentity(_))
+                            && let Some(cache) = &self.enrolling_cache
+                        {
+                            cache.storage_failed(self.policy_settings.enforcement_strategy);
+                        }
+
                         self.set_health(Health::Degraded(e.to_string()));
                         tracing::warn!(error = %e, failures, "enrolment or start-up failed; retrying");
                         let wait = checkin::backoff(

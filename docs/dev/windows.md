@@ -71,6 +71,20 @@ The service mode, `--service`, only works when the service control manager start
 installer registers it ([#57](https://github.com/jusso-dev/palisade/issues/57)); until then, test
 the service code in a VM.
 
+The install-time configuration can require encryption of policy files on this device.
+
+```toml
+[tamper]
+config_read_level = 2
+
+[policy]
+signature_mode = "enforce"
+reverify_interval_secs = 900
+enforcement_strategy = "native_only"
+```
+
+Levels 0 and 1 permit a signed plaintext cache. Level 2 encrypts both retained generations and keeps their signatures available for verification. The service and administrative commands retain encryption after lowering the level. Use the enforcement strategy installed on the device. Under `native_only`, the installed Windows policy continues to enforce during emergency recovery. The agent rechecks its signed policy on Windows cache changes and at the configured interval. Development builds with `test-util` may select `warn` to show a notification when they accept an unverified policy. Production builds use `enforce` for install-time settings.
+
 ## Tracing
 
 The agent writes structured logs to standard error in console mode. Raise the level with
