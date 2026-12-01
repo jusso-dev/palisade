@@ -515,9 +515,11 @@ of the YAML source; see [the example](../../docs/examples/catalogue/README.md)).
   recommendations for priority-review categories (remote access, file transfer, password
   managers, AI assistants, games, interpreters, admin tools), end-of-life entries, files below
   the supported version, and combined ratings of 8 or more. `G018` blocks known malicious tools.
-- **Updates** carry a P-384 signature from a pinned catalogue content key. The default
-  `notify_only` policy stages a signed release for review. `auto_accept` accepts verified
-  updates and `off` disables staging. All modes preserve local overrides.
+- **Updates** carry a P-384 signature from a pinned catalogue content key. Under the default
+  `notify_only` policy, both offline imports and scheduled downloads stage verified releases.
+  An administrator must accept the reviewed revision before it changes ratings or holds.
+  Older settings containing `auto_accept` load as `notify_only`. The `off` setting disables
+  staging. Existing accepted releases and tenant overrides survive the upgrade.
 - **Identity-only entries** declare `unassessed: true` and omit both ratings. The inbox
   prioritises these matches and G017 holds any recommendation.
 

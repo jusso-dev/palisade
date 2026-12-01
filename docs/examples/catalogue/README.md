@@ -25,7 +25,9 @@ Use `cargo xtask catalogue sign SOURCE PRIVATE_KEY.der` to produce the signed re
 asset `catalogue.signed.json`. Supply a dedicated P-384 key in PKCS#8 DER format from
 the signing account. Use `-` for the key path to read the DER from standard input.
 Publish the release and distribute its public key through the
-organisation's trusted configuration. The importer verifies the signature before staging.
+organisation's trusted configuration. Both offline import and scheduled refresh verify
+the signature and stage the release. An administrator reviews the diff and accepts
+the staged revision before it affects matching, ratings or recommendation holds.
 
 ## Contributing a data entry
 
