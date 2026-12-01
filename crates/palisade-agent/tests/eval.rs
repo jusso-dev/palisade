@@ -11,6 +11,9 @@
 #[path = "../../palisade-fileid/tests/common/mod.rs"]
 mod common;
 
+#[path = "eval/latency.rs"]
+mod latency;
+
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -47,7 +50,9 @@ use palisade_policy::model::{
     SignerOptions, TbsPosition,
 };
 use palisade_policy::test_util::{PolicyBuilder, RuleBuilder, RuleSetBuilder, criterion};
-use palisade_proto::events::{EventType, HostId, Outcome as EventOutcome, TenantId, Timestamp};
+use palisade_proto::events::{
+    EventMode, EventType, HostId, Outcome as EventOutcome, TenantId, Timestamp,
+};
 use palisade_proto::pki::{
     KeyPurpose, KeyStatus, SignatureAlgorithm, Signer as _, SoftwareSigner, TrustSet, TrustedKey,
     Validity,
@@ -440,6 +445,8 @@ fn live_execution_path_evaluates_signer_spki_end_to_end_and_caches_tiers() {
             if ev.event_type == EventType::ProcessCreated {
                 found_created = true;
                 assert!(ev.description.as_str().contains("double_extension"));
+                assert!(ev.description.as_str().contains("would block"));
+                assert_eq!(ev.mode, Some(EventMode::Audit));
                 assert_eq!(ev.policy.as_ref().unwrap().version, Some(5));
                 assert!(
                     ev.file
@@ -464,13 +471,13 @@ fn live_execution_path_evaluates_signer_spki_end_to_end_and_caches_tiers() {
             .count(),
         2
     );
-    assert_eq!(
-        decisions
-            .iter()
-            .filter(|e| e.outcome == EventOutcome::Blocked)
-            .count(),
-        1
-    );
+    let denied = decisions
+        .iter()
+        .find(|e| e.action.as_str() == "would_block")
+        .unwrap();
+    assert_eq!(denied.outcome, EventOutcome::Audited);
+    assert_eq!(denied.mode, Some(EventMode::Audit));
+    assert!(decisions.iter().all(|e| e.outcome != EventOutcome::Blocked));
     let allowed_ev = decisions
         .iter()
         .find(|e| e.outcome == EventOutcome::Allowed)

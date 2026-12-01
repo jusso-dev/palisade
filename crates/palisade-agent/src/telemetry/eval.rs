@@ -946,29 +946,33 @@ fn build_decision_event(
     fallback_path: Option<&str>,
     at: Timestamp,
 ) -> Option<Event> {
-    if decision.outcome() == PolicyOutcome::Ignored {
-        return None;
-    }
-    let (outcome, action, summary) = match decision.outcome() {
-        PolicyOutcome::Allowed | PolicyOutcome::AllowedOverride => (
+    // A process-start or image-load record is observed after it occurred.
+    // Keep the engine's decision for its callers, and describe only the
+    // effect this observation actually established in the event stream.
+    let (outcome, action, summary) = match (decision.outcome(), decision.would_have_been()) {
+        (PolicyOutcome::Allowed | PolicyOutcome::AllowedOverride, _) => (
             EventOutcome::Allowed,
             "allow",
-            "Execution allowed by policy.",
+            "Observed image permitted by policy.",
         ),
-        PolicyOutcome::Blocked | PolicyOutcome::PendingUser => (
-            EventOutcome::Blocked,
-            "block",
-            "Execution blocked by policy.",
+        (PolicyOutcome::PendingUser, _)
+        | (PolicyOutcome::AllowedAudit, PolicyOutcome::PendingUser) => (
+            EventOutcome::Audited,
+            "would_prompt",
+            "Image observed. Policy would require user approval.",
         ),
-        PolicyOutcome::AllowedAudit => (
+        (PolicyOutcome::Blocked | PolicyOutcome::AllowedAudit, _) => (
             EventOutcome::Audited,
             "would_block",
-            "Execution allowed in non-enforcing mode; enforce mode would block.",
+            "Image observed. Policy would block it.",
         ),
-        PolicyOutcome::Ignored => return None,
+        (PolicyOutcome::Ignored, _) => return None,
     };
     let mut ev = new_event(event_type, outcome, action, summary, at)?;
-    ev.mode = EventMode::from_policy_mode(decision.mode());
+    ev.mode = match EventMode::from_policy_mode(decision.mode()) {
+        Some(EventMode::Enforce) => Some(EventMode::Audit),
+        mode => mode,
+    };
 
     let mut policy_ref = PolicyRef {
         version: (active.policy_version() > 0).then_some(active.policy_version()),
