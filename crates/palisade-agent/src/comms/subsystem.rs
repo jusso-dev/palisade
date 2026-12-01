@@ -297,7 +297,7 @@ impl CommsSubsystem {
                     facts: crate::policy_cache::AgentFacts::installed(policy.enforcement_strategy),
                     events: Arc::clone(attach_cache.events()),
                     mode: policy.effective_mode(),
-                    stale_after: palisade_proto::policy_bundle::stale::StaleAfter::DEFAULT,
+                    stale_after: policy.stale_after(),
                     engine: palisade_policy::engine::EngineConfig::default(),
                 };
                 let report = attach_cache.attach(setup, now);

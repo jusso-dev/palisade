@@ -1543,6 +1543,21 @@
       },
       "type": "object"
     },
+    "GroupResolutionOffline": {
+      "description": "How an offline device uses directory memberships absent from the process token.",
+      "oneOf": [
+        {
+          "const": "use_cache",
+          "description": "Use cached memberships within the policy freshness window.",
+          "type": "string"
+        },
+        {
+          "const": "treat_as_not_member",
+          "description": "The user is treated as outside cloud directory groups while disconnected.",
+          "type": "string"
+        }
+      ]
+    },
     "LearningScope": {
       "additionalProperties": false,
       "description": "What a learning window learns from. Every filter is optional, and the\nfilters that are set must all hold. Any one trigger is enough: with any\ntrigger set, learning starts only once one fires, and lasts\n`post_trigger_secs`.",
@@ -3158,6 +3173,10 @@
           "maximum": 86400,
           "minimum": 3600,
           "type": "integer"
+        },
+        "group_resolution_offline": {
+          "$ref": "#/$defs/GroupResolutionOffline",
+          "description": "Handling for directory membership while disconnected. OS token groups\nremain available. The default uses the ordinary signed freshness limit."
         },
         "max_ancestor_depth": {
           "default": 8,

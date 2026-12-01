@@ -114,6 +114,7 @@ pub struct Active {
     engine: Engine,
     load: Load,
     header: Option<Header>,
+    sections: Option<bundle::SectionHashes>,
     /// The bundle's location profiles, compiled with its sets. `None` for
     /// a built-in policy.
     profiles: Option<CompiledProfiles>,
@@ -145,6 +146,7 @@ impl Active {
                 Builtin::Emergency => Load::Emergency,
             },
             header: None,
+            sections: None,
             profiles: None,
             file: None,
         }
@@ -303,6 +305,10 @@ pub struct PolicyStatus {
     pub staleness: Option<Staleness>,
     /// The last bundle refused since startup, if any.
     pub last_rejection: Option<Rejection>,
+    /// The latest advertised server version still awaiting activation.
+    pub pending_version: Option<u64>,
+    /// Digests of the active signed bundle sections as loaded.
+    pub sections: Option<bundle::SectionHashes>,
     /// Who enforces; with [`Load::Emergency`] under
     /// [`Enforcement::NativeOnly`], the health is
     /// `PolicyEmergencyUnenforced`.
@@ -348,6 +354,7 @@ struct Locked {
     /// was received, so staleness is never reported late.
     last_received: Option<Timestamp>,
     last_rejection: Option<Rejection>,
+    advertised: Option<u64>,
 }
 
 /// The policy cache. `Send + Sync`; share it in an `Arc`.
@@ -407,6 +414,7 @@ impl PolicyCache {
                 loadable_active: None,
                 last_received: None,
                 last_rejection: None,
+                advertised: None,
             }),
             setup: cell,
             signature_notice: None,
@@ -651,7 +659,7 @@ impl PolicyCache {
         {
             return false;
         }
-        let candidate = Candidate::from_bytes(
+        let mut candidate = Candidate::from_bytes(
             Arc::from(active),
             &*setup.verifier,
             now,
@@ -739,6 +747,7 @@ impl PolicyCache {
             loadable_active: selection.loadable_active(),
             last_received: next.header.map(|h| clamp_timestamp(h.generated_at)),
             last_rejection: None,
+            advertised: locked.advertised,
         };
         self.active.store(Arc::new(next));
         self.notify_signature(setup, selection.load);
@@ -805,7 +814,8 @@ impl PolicyCache {
         file: &[u8],
         now: Timestamp,
     ) -> Result<Activated, ActivateError> {
-        let candidate = Candidate::from_bytes(Arc::from(file), &*setup.verifier, now, setup.mode);
+        let mut candidate =
+            Candidate::from_bytes(Arc::from(file), &*setup.verifier, now, setup.mode);
         // Step 1: every check, then the version against the floor and the
         // running `active`.
         let plan = match select::pending(
@@ -882,10 +892,34 @@ impl PolicyCache {
         if !plan.signed {
             self.emit(Detail::Finding(Finding::LoadedUnsigned));
         }
+        if plan.signed
+            && let Err(error) = setup.store.archive(plan.bundle.version, file)
+        {
+            tracing::warn!(%error, "cannot retain diagnostic policy history");
+        }
         locked.record = Some(plan.record_after_rename);
         locked.loadable_active = plan.signed.then_some(plan.bundle);
         locked.last_received = Some(now);
         Ok(Activated::Activated(plan.bundle))
+    }
+
+    pub(crate) fn audit_import(&self, now: Timestamp, outcome: &str) -> io::Result<()> {
+        let Some(setup) = self.setup.get() else {
+            return Ok(());
+        };
+        let active = self.current();
+        let hash = active
+            .bundle_sha256()
+            .map_or_else(|| "-".into(), |h| h.to_string());
+        setup.store.audit_import(&format!(
+            "{now} policy.import {outcome} version={} sha256={hash}",
+            active.policy_version()
+        ))
+    }
+
+    /// Records the version requested by the latest authenticated check-in.
+    pub fn mark_advertised(&self, version: Option<u64>) {
+        self.lock().advertised = version;
     }
 
     /// Records that the server confirmed the running bundle is current
@@ -922,7 +956,7 @@ impl PolicyCache {
             (Some(header), Some(received)) => Some(stale::check(
                 now,
                 received,
-                self.stale_after,
+                self.setup.get().map_or(self.stale_after, |s| s.stale_after),
                 header.expires_at.map(clamp_timestamp),
             )),
             _ => None,
@@ -932,6 +966,8 @@ impl PolicyCache {
             mode: current.policy().policy().document().policy.mode,
             staleness,
             last_rejection: locked.last_rejection,
+            pending_version: locked.advertised.filter(|v| current.policy_version() < *v),
+            sections: current.sections,
             enforcement: locked
                 .storage_failure
                 .unwrap_or(self.agent_facts().enforcement),
@@ -971,6 +1007,9 @@ impl PolicyCache {
             let report = self.startup_locked(setup, &mut locked, now);
             drop(locked);
             self.emit_findings(&report);
+            if let Load::Active { bundle, .. } = report.load {
+                self.emit(Detail::Applied(bundle));
+            }
             return Reverified::ExternalUpdate(report);
         }
         let current = self.current();
@@ -1081,7 +1120,7 @@ impl Candidate {
     /// already accepted the envelope, so the signature verified or the
     /// mode tolerates that it did not.
     fn compile(
-        &self,
+        &mut self,
         config: EngineConfig,
         baseline: Option<&palisade_policy::unknown::SystemBaseline>,
     ) -> Result<Compiled, ()> {
@@ -1090,11 +1129,21 @@ impl Candidate {
             .as_deref()
             .and_then(|f| f.get(self.examination.bundle.clone()))
             .ok_or(())?;
-        let loaded = bundle::load(bytes, &BundleLimits::DEFAULT, baseline).map_err(|e| {
+        let hash = bundle::bundle_hash(bytes);
+        if !matches!(self.examination.examined, Examined::Parsed { meta, .. } if meta.sha256.as_bytes() == &hash)
+        {
+            return Err(());
+        }
+        let loaded = match self.examination.decoded.take() {
+            Some(body) => bundle::load_decoded(*body, hash, baseline),
+            None => bundle::load(bytes, &BundleLimits::DEFAULT, baseline),
+        }
+        .map_err(|e| {
             tracing::warn!(error = %e, "a verified policy bundle does not load");
         })?;
         Ok(Compiled {
             header: *loaded.header(),
+            sections: loaded.sections(),
             profiles: loaded.profiles().clone(),
             engine: Engine::from_loaded(loaded, config),
         })
@@ -1117,6 +1166,7 @@ struct Compiled {
     engine: Engine,
     header: Header,
     profiles: CompiledProfiles,
+    sections: bundle::SectionHashes,
 }
 
 impl Compiled {
@@ -1125,6 +1175,7 @@ impl Compiled {
             engine: self.engine,
             load,
             header: Some(self.header),
+            sections: Some(self.sections),
             profiles: Some(self.profiles),
             file,
         }

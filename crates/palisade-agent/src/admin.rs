@@ -367,7 +367,11 @@ pub fn support_bundle(
     }
     if let Some(dir) = inputs.data_dir.as_deref() {
         let trace_path = crate::policy_cache::trace_store::DecisionTraceStore::file_path(dir);
-        match std::fs::read(&trace_path) {
+        let now = palisade_proto::events::Timestamp::from_unix_micros(now_micros())
+            .unwrap_or(palisade_proto::events::Timestamp::MAX);
+        match crate::policy_cache::trace_store::DecisionTraceStore::prune_file(dir, now)
+            .and_then(|()| std::fs::read(&trace_path))
+        {
             Ok(bytes) => {
                 let text = String::from_utf8_lossy(&bytes);
                 write(
@@ -401,8 +405,8 @@ pub fn support_bundle(
 }
 
 /// Maximum size of an offline signed policy bundle accepted by
-/// [`policy_import`]: 32 MiB.
-pub const MAX_IMPORT_BUNDLE_BYTES: u64 = 32 * 1024 * 1024;
+/// [`policy_import`], matching the protected policy store.
+pub const MAX_IMPORT_BUNDLE_BYTES: u64 = crate::policy_cache::store::MAX_FILE_BYTES;
 
 /// Explains what `active` policy decides for `file_path`, optionally appending
 /// matching recent traces from `traces` (#61, #67).
@@ -423,6 +427,24 @@ pub fn explain_file(
     now: palisade_proto::events::Timestamp,
     json: bool,
 ) -> Result<String, String> {
+    explain_and_record(file_path, active, traces, None, now, json)
+}
+
+/// Explains one file and stores the requested redacted full trace when
+/// the installed agent has a data directory.
+///
+/// # Errors
+///
+/// Returns identification, rendering or trace-storage errors to the caller.
+pub fn explain_and_record(
+    file_path: &Path,
+    active: &crate::policy_cache::Active,
+    traces: Option<&crate::policy_cache::trace_store::DecisionTraceStore>,
+    data_dir: Option<&Path>,
+    now: palisade_proto::events::Timestamp,
+    json: bool,
+) -> Result<String, String> {
+    use crate::policy_cache::trace_store::{DecisionTraceStore, StoredTrace, TraceMeta};
     use palisade_core::path::VolumeMap;
     use palisade_fileid::identity::{IdentityContext, Tiers, identify};
     use palisade_policy::context::EvaluationContext;
@@ -484,6 +506,21 @@ pub fn explain_file(
     }
 
     let r = redactor();
+    if let Some(dir) = data_dir {
+        let entry = StoredTrace::from_trace(
+            &trace,
+            TraceMeta {
+                recorded_at: now,
+                path: &path_str,
+                sha256,
+                policy_version: active.policy_version(),
+                policy_hash: active.bundle_sha256(),
+                event_id: None,
+            },
+            &r,
+        )?;
+        DecisionTraceStore::append_to_file(dir, &entry)?;
+    }
     if json {
         let payload = serde_json::json!({
             "path": r.redact(&path_str),
@@ -550,20 +587,57 @@ pub fn policy_import(
     cache: &crate::policy_cache::PolicyCache,
     now: palisade_proto::events::Timestamp,
 ) -> Result<crate::policy_cache::Activated, String> {
-    let meta = std::fs::metadata(bundle_path)
-        .map_err(|e| format!("cannot read {}: {e}", bundle_path.display()))?;
+    cache
+        .audit_import(now, "requested")
+        .map_err(|e| format!("cannot audit import request: {e}"))?;
+    let result = read_policy_import(bundle_path, cache, now);
+    let outcome = match &result {
+        Ok(crate::policy_cache::Activated::Activated(_)) => "activated",
+        Ok(crate::policy_cache::Activated::AlreadyCurrent) => "already_current",
+        Err(_) => "refused",
+    };
+    cache
+        .audit_import(now, outcome)
+        .map_err(|e| format!("import outcome {outcome}; audit write failed: {e}"))?;
+    result
+}
+
+fn read_policy_import(
+    bundle_path: &Path,
+    cache: &crate::policy_cache::PolicyCache,
+    now: palisade_proto::events::Timestamp,
+) -> Result<crate::policy_cache::Activated, String> {
+    use std::io::Read as _;
+    // Reject special files before opening, then check the opened handle as well.
+    let read_error = |e: std::io::Error| format!("cannot read {}: {e}", bundle_path.display());
+    if !std::fs::metadata(bundle_path)
+        .map_err(read_error)?
+        .is_file()
+    {
+        return Err(format!("{} is not a regular file", bundle_path.display()));
+    }
+    let file = std::fs::File::open(bundle_path).map_err(read_error)?;
+    let meta = file.metadata().map_err(read_error)?;
     if !meta.is_file() {
         return Err(format!("{} is not a regular file", bundle_path.display()));
     }
-    if meta.len() > MAX_IMPORT_BUNDLE_BYTES {
-        return Err(format!(
+    let too_large = || {
+        format!(
             "{} exceeds maximum bundle size of {} bytes",
             bundle_path.display(),
             MAX_IMPORT_BUNDLE_BYTES
-        ));
+        )
+    };
+    if meta.len() > MAX_IMPORT_BUNDLE_BYTES {
+        return Err(too_large());
     }
-    let bytes = std::fs::read(bundle_path)
-        .map_err(|e| format!("cannot read {}: {e}", bundle_path.display()))?;
+    let mut bytes = Vec::new();
+    file.take(MAX_IMPORT_BUNDLE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(read_error)?;
+    if bytes.len() as u64 > MAX_IMPORT_BUNDLE_BYTES {
+        return Err(too_large());
+    }
     cache
         .activate(&bytes, now)
         .map_err(|e| format!("policy import refused: {e}"))
@@ -596,22 +670,33 @@ pub fn open_configured_policy_cache(
     now: palisade_proto::events::Timestamp,
     config: &crate::config::AgentConfig,
 ) -> Result<crate::policy_cache::PolicyCache, String> {
-    use std::sync::Arc;
+    use crate::policy_cache::{BoundedSink, PolicyCache};
+    let events = std::sync::Arc::new(BoundedSink::default());
+    let cache = PolicyCache::unenrolled(Default::default(), events);
+    if let Some(dir) = data_dir
+        && let Some(setup) = stored_policy(dir, now, config, cache.events().clone())?
+    {
+        cache.attach(setup, now);
+    }
+    Ok(cache)
+}
 
-    use arc_swap::ArcSwap;
-    use palisade_policy::engine::EngineConfig;
-    use palisade_proto::policy_bundle::{Scope, Target, stale::StaleAfter};
-
+/// Reads the enrolled policy setup without relying on a running network
+/// subsystem. The caller shares its event sink with the attached cache.
+pub(crate) fn stored_policy(
+    dir: &Path,
+    now: palisade_proto::events::Timestamp,
+    config: &crate::config::AgentConfig,
+    events: std::sync::Arc<dyn crate::policy_cache::PolicyEventSink>,
+) -> Result<Option<crate::policy_cache::CacheSetup>, String> {
     use crate::comms::identity::IdentityStore;
     use crate::policy_cache::{
-        AgentFacts, BoundedSink, CacheSetup, PolicyCache, PolicyStore, ProtectedRecordStore,
-        Protector, SignedEnvelopes,
+        AgentFacts, CacheSetup, PolicyStore, ProtectedRecordStore, Protector, SignedEnvelopes,
     };
-
-    let events: Arc<dyn crate::policy_cache::PolicyEventSink> = Arc::new(BoundedSink::default());
-    let Some(dir) = data_dir else {
-        return Ok(PolicyCache::unenrolled(EngineConfig::default(), events));
-    };
+    use arc_swap::ArcSwap;
+    use palisade_policy::engine::EngineConfig;
+    use palisade_proto::policy_bundle::{Scope, Target};
+    use std::sync::Arc;
 
     #[cfg(windows)]
     let make_protector =
@@ -626,7 +711,7 @@ pub fn open_configured_policy_cache(
     let id_store = IdentityStore::new(dir, make_protector()?);
     let identity = match id_store.load() {
         Ok(Some(id)) => id,
-        Ok(None) => return Ok(PolicyCache::unenrolled(EngineConfig::default(), events)),
+        Ok(None) => return Ok(None),
         Err(e) => return Err(format!("cannot load enrolled device identity: {e}")),
     };
     let (_, trust_set) = crate::comms::anchor_of(&identity, now)
@@ -645,7 +730,7 @@ pub fn open_configured_policy_cache(
         ProtectedRecordStore::for_enrolment(&dir.join("record"), record_protector)
             .map_err(|e| format!("cannot open policy records: {e}"))?,
     );
-    let cache = PolicyCache::new(CacheSetup {
+    Ok(Some(CacheSetup {
         target: Target {
             tenant: identity.tenant,
             scope: Scope::Group(identity.group),
@@ -657,11 +742,9 @@ pub fn open_configured_policy_cache(
         facts: AgentFacts::installed(config.policy.enforcement_strategy),
         events,
         mode: config.policy.effective_mode(),
-        stale_after: StaleAfter::DEFAULT,
+        stale_after: config.policy.stale_after(),
         engine: EngineConfig::default(),
-    });
-    let _ = cache.load_startup(now);
-    Ok(cache)
+    }))
 }
 
 fn infer_object_type(path: &Path) -> palisade_policy::model::ObjectType {

@@ -123,6 +123,24 @@ impl CaseSensitivityFamily {
     }
 }
 
+/// How an offline device uses directory memberships absent from the process token.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum GroupResolutionOffline {
+    /// Use cached memberships within the policy freshness window.
+    #[default]
+    UseCache,
+    /// The user is treated as outside cloud directory groups while disconnected.
+    TreatAsNotMember,
+}
+
+impl GroupResolutionOffline {
+    #[allow(clippy::trivially_copy_pass_by_ref)]
+    const fn is_default(&self) -> bool {
+        matches!(self, Self::UseCache)
+    }
+}
+
 /// Settings that apply to the whole policy. Every field is optional in a
 /// document and has the default shown in the schema.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -160,6 +178,10 @@ pub struct PolicySettings {
     /// in seconds (#38). From 3600 to 86400.
     #[schemars(range(min = GROUP_CACHE_MAX_AGE_MIN, max = GROUP_CACHE_MAX_AGE_MAX))]
     pub group_cache_max_age_secs: u32,
+    /// Handling for directory membership while disconnected. OS token groups
+    /// remain available. The default uses the ordinary signed freshness limit.
+    #[serde(skip_serializing_if = "GroupResolutionOffline::is_default")]
+    pub group_resolution_offline: GroupResolutionOffline,
     /// How many ancestors process criteria may inspect (#31).
     #[schemars(range(min = ANCESTOR_DEPTH_MIN, max = ANCESTOR_DEPTH_MAX))]
     pub max_ancestor_depth: u8,
@@ -312,6 +334,7 @@ impl Default for PolicySettings {
             override_durations: Vec::new(),
             time_zone_basis: TimeZoneBasis::DeviceLocal,
             group_cache_max_age_secs: GROUP_CACHE_MAX_AGE_MAX,
+            group_resolution_offline: GroupResolutionOffline::default(),
             max_ancestor_depth: 8,
             max_criteria_per_rule: CRITERIA_PER_RULE_MAX,
             max_tree_depth: TREE_DEPTH_MAX,

@@ -94,7 +94,7 @@ fn open_envelope(sealer: &Sealer, bytes: &[u8]) -> io::Result<Vec<u8>> {
 
 /// Lock shared by the administrative process and service. Closing the file
 /// releases the lock, including if the owner abruptly stops.
-fn exclusive(dir: &Path, name: &str) -> io::Result<File> {
+pub(super) fn exclusive(dir: &Path, name: &str) -> io::Result<File> {
     let file = OpenOptions::new()
         .create(true)
         .truncate(false)
@@ -175,6 +175,15 @@ impl PolicyStore {
                     }
                 }
             }
+            // Older diagnostic copies are optional and never participate in
+            // recovery. Seal their verified framing on this same level transition.
+            for (_, path) in store.history()? {
+                if let Some(bytes) = read_limited(&path, CACHE_LIMIT)?
+                    && !looks_encrypted(&bytes)
+                {
+                    store.write_path(&path, &bytes)?;
+                }
+            }
             write_atomic(dir, &migrated, b"1")?;
         }
         Ok(store)
@@ -247,12 +256,60 @@ impl PolicyStore {
     ///
     /// The I/O error. The old file, if any, is then unchanged.
     pub fn write(&self, file: CacheFile, bytes: &[u8]) -> io::Result<()> {
+        self.write_path(&self.path(file), bytes)
+    }
+
+    fn write_path(&self, path: &Path, bytes: &[u8]) -> io::Result<()> {
         match self.current_sealer()? {
-            None => write_atomic(&self.dir, &self.path(file), bytes),
-            Some(sealer) => {
-                write_atomic(&self.dir, &self.path(file), &seal_envelope(sealer, bytes)?)
+            None => write_atomic(&self.dir, path, bytes),
+            Some(sealer) => write_atomic(&self.dir, path, &seal_envelope(sealer, bytes)?),
+        }
+    }
+
+    fn history(&self) -> io::Result<Vec<(u64, PathBuf)>> {
+        let mut files = Vec::new();
+        for entry in fs::read_dir(&self.dir)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            if let Some(version) = name
+                .to_str()
+                .and_then(|n| n.strip_prefix("history-"))
+                .and_then(|v| v.parse::<u64>().ok())
+            {
+                files.push((version, entry.path()));
             }
         }
+        files.sort_unstable_by_key(|(version, _)| *version);
+        Ok(files)
+    }
+
+    /// Keeps five verified generations for local diagnostics. These copies
+    /// have no role in anti-rollback selection.
+    pub(super) fn archive(&self, version: u64, envelope: &[u8]) -> io::Result<()> {
+        self.write_path(&self.dir.join(format!("history-{version}")), envelope)?;
+        let history = self.history()?;
+        for (_, path) in history.iter().rev().skip(5) {
+            fs::remove_file(path)?;
+        }
+        Ok(())
+    }
+
+    /// Keeps the most recent 512 administrative import records in the
+    /// protected policy directory, including air-gapped runs without a service.
+    pub(super) fn audit_import(&self, line: &str) -> io::Result<()> {
+        let _lock = exclusive(&self.dir, "import-audit.lock")?;
+        let path = self.dir.join("import-audit.log");
+        let bytes = read_limited(&path, 256 * 1024)?.unwrap_or_default();
+        let previous = std::str::from_utf8(&bytes).map_err(io::Error::other)?;
+        let last: Vec<_> = previous.lines().rev().take(511).collect();
+        let mut text = String::new();
+        for record in last.iter().rev() {
+            text.push_str(record);
+            text.push('\n');
+        }
+        text.push_str(line);
+        text.push('\n');
+        write_atomic(&self.dir, &path, text.as_bytes())
     }
 
     /// Renames `pending` over `active`, durably (ADR 0007 step 4).
@@ -682,7 +739,7 @@ impl RecordStore for ProtectedRecordStore {
 }
 
 /// Reads at most `limit` bytes of `path`. `Ok(None)` if it does not exist.
-fn read_limited(path: &Path, limit: u64) -> io::Result<Option<Vec<u8>>> {
+pub(super) fn read_limited(path: &Path, limit: u64) -> io::Result<Option<Vec<u8>>> {
     let file = match File::open(path) {
         Ok(file) => file,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -700,7 +757,7 @@ fn read_limited(path: &Path, limit: u64) -> io::Result<Option<Vec<u8>>> {
 }
 
 /// Writes `bytes` to `<path>.tmp`, flushes it, then renames it over `path`.
-fn write_atomic(dir: &Path, path: &Path, bytes: &[u8]) -> io::Result<()> {
+pub(super) fn write_atomic(dir: &Path, path: &Path, bytes: &[u8]) -> io::Result<()> {
     let tmp = path.with_extension("tmp");
     {
         let mut file = OpenOptions::new()

@@ -286,6 +286,13 @@ fn cached_cloud_groups_go_unknown_when_stale() {
     };
     cache_at(&mut c, now - 86_400);
     assert_eq!(allow(&cloud, &c), Match, "exactly the maximum age is fresh");
+    c.scope.offline_user_groups_absent = true;
+    assert_eq!(allow(&cloud, &c), NoMatch);
+    c.scope.offline_user_groups_absent = false;
+    let bare = Token::new().with_directory_groups(now, &[CLOUD_GROUP.to_owned()]);
+    let groups = bare.cloud_groups().unwrap();
+    assert_eq!(groups.contains(None, CLOUD_GROUP), Some(true));
+    assert_eq!(groups.contains(Some(TENANT), CLOUD_GROUP), None);
     cache_at(&mut c, now - 86_401);
     let (r, notes) = eval_with(&cloud, &c, Bias::Permissive);
     assert_eq!(r, Unknown);

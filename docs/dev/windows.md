@@ -80,6 +80,7 @@ config_read_level = 2
 [policy]
 signature_mode = "enforce"
 reverify_interval_secs = 900
+stale_after_secs = 604800
 enforcement_strategy = "native_only"
 ```
 
@@ -160,3 +161,12 @@ If a policy does block what you need, the emergency procedure, from least to mos
 Opt-in hooks check formatting, spelling, banned terms and the commit message before each commit.
 They run under Git's Bash. Turn them on with `git config core.hooksPath .githooks`; see
 [`.githooks/README.md`](../../.githooks/README.md).
+
+
+## Offline policy diagnostics
+
+Run `pal policy import <bundle>` from the installed CLI directory to verify and activate a signed policy for the enrolled tenant and group. The protected policy directory keeps the latest 512 import audit records in `import-audit.log` and five verified diagnostic generations in `history-<version>`. Startup recovery uses the authenticated active and previous generations.
+
+Use `pal explain <file> --json` to evaluate a file and record its redacted trace. The agent expires traces after 24 hours. Directory sync results remain available on the device for seven days. Cloud-group scope evaluations apply the signed `group_cache_max_age_secs` freshness window of one to 24 hours. Set `group_resolution_offline` to `treat_as_not_member` to exclude cloud groups during disconnection. The default is `use_cache`. Groups from the process token remain authoritative for that token.
+
+Run the policy-cache child-process interruption test on the Windows VM filesystem with `cargo test -p palisade-agent --lib terminating_the_writer_before_and_after_rename_recovers_a_verified_policy`. For the timing budget, use `cargo test --release -p palisade-agent --lib signed_activation_and_decision_latency_at_the_rule_limit -- --ignored --nocapture`. This measures 1,000 and 100,000 individually signed-policy rules. The policy model caps documents at 100,000 rules. The separate million-entry workload uses grouped hash predicates and runs with `cargo bench -p palisade-policy --features test-util --bench policy_eval -- policy_load/load_1m_hashset`.

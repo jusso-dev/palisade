@@ -608,6 +608,7 @@ async fn check_in(
         policy_version = report.policy_version,
         bundle_hash = ?report.bundle_hash,
         signature_mode = ?report.signature_mode,
+        policy_status = ?report.policy_status,
         trust_version = report.trust_version,
         health = ?report.health,
         "check-in"
@@ -731,14 +732,19 @@ async fn update_package(
 
 async fn policy(
     State(svc): State<Arc<EnrolService>>,
+    RawQuery(query): RawQuery,
     cert: Option<Extension<ClientCert>>,
 ) -> Response {
     let device = match svc.device(cert.as_ref().map(|e| &e.0)) {
         Ok(d) => d,
         Err(r) => return r.into_response(),
     };
-    match svc.store.published(device.tenant, device.group) {
-        Some(p) => binary_response(&p.envelope),
+    let base = query
+        .as_deref()
+        .and_then(|q| q.strip_prefix("base="))
+        .and_then(|hash| hash.parse().ok());
+    match svc.store.policy_bytes(device.tenant, device.group, base) {
+        Some(envelope) => binary_response(&envelope),
         None => refuse(StatusCode::NOT_FOUND, ErrorCode::NotFound),
     }
 }

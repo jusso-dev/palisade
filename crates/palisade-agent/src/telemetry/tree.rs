@@ -70,6 +70,8 @@ pub struct TokenFacts {
     pub user_sid: Option<String>,
     /// The token's groups.
     pub groups: Option<Vec<GroupMembership>>,
+    /// Cached cloud memberships and their original directory sync time.
+    pub directory: Option<palisade_core::platform::DirectoryGroups>,
     /// The session kind.
     pub session_kind: Option<SessionKind>,
     /// The integrity level.

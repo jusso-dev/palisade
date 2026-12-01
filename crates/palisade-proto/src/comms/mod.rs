@@ -443,6 +443,37 @@ pub enum HealthSummary {
     Unhealthy,
 }
 
+/// Cache diagnostics for the policy actually in force (#61).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LocalPolicyStatus {
+    /// Outstanding version advertised by the authenticated server.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_version: Option<u64>,
+    /// Last bundle rejected since startup.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_rejection: Option<crate::policy_bundle::Rejection>,
+    /// Whether the running bundle exceeded either freshness limit.
+    pub stale: bool,
+    /// Hashes of sections in the installed bundle. Built-in policies omit these.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sections: Option<PolicySectionHashes>,
+}
+
+/// Hashes of the canonical sections the agent loaded.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PolicySectionHashes {
+    /// Compiled policy document.
+    pub document: Sha256Hex,
+    /// Inlined library contents.
+    pub libraries: Sha256Hex,
+    /// Policy source revisions.
+    pub source_revisions: Sha256Hex,
+    /// Signed metadata digest covering governance records.
+    pub metadata_digest: Sha256Hex,
+}
+
 /// `POST /v1/checkin`: the agent's periodic report (#62).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -463,6 +494,9 @@ pub struct CheckIn {
     /// Effective signature policy after the dev/group gate. Older agents omit it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signature_mode: Option<crate::policy_bundle::SignatureMode>,
+    /// Local cache diagnostics from an agent which supports them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy_status: Option<LocalPolicyStatus>,
     /// The trust version the agent holds, 0 before its first trust set.
     pub trust_version: u64,
     /// The health summary.

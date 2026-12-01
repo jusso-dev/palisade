@@ -124,6 +124,11 @@ pub const SCENARIOS: &[Scenario] = &[
         &["install"],
     ),
     local(
+        "T-POLICY-ACTIVATION-CRASH",
+        "Terminate a writer on both sides of the durable rename and recover a verified policy",
+        "run the agent lib test terminating_the_writer_before_and_after_rename_recovers_a_verified_policy on the VM filesystem",
+    ),
+    local(
         "T-POLICY-TAMPER",
         "Restore or fall back from a corrupt active cache and report the integrity finding",
         "needs two signed generations and controlled access to the protected cache",

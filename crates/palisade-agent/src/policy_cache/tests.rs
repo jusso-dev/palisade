@@ -46,6 +46,8 @@ use super::*;
 use crate::subsystem::Health;
 use arc_swap::ArcSwap;
 
+mod crash;
+
 // ---------------------------------------------------------------------------
 // Fixtures
 // ---------------------------------------------------------------------------
@@ -1171,7 +1173,31 @@ fn a_delta_rebuilds_the_full_bundle_from_the_running_one() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn a_week_offline_keeps_enforcing_and_reports_stale() {
+fn five_signed_diagnostic_generations_never_override_the_floor() {
+    let dir = TempDir::new("history");
+    let (cache, _) = started(dir.path());
+    for v in [1, 3, 5, 9, 10, 15] {
+        cache.activate(&signed(v), ts(T0)).unwrap();
+    }
+    let store = store(dir.path());
+    assert!(!store.dir().join("history-1").exists());
+    for v in [3, 5, 9, 10, 15] {
+        assert_eq!(
+            std::fs::read(store.dir().join(format!("history-{v}"))).unwrap(),
+            signed(v)
+        );
+    }
+    let status = cache.status(ts(T0));
+    assert!(status.sections.is_some());
+    cache.mark_advertised(Some(17));
+    assert_eq!(cache.status(ts(T0)).pending_version, Some(17));
+    cache.activate(&signed(17), ts(T0)).unwrap();
+    assert!(cache.status(ts(T0)).pending_version.is_none());
+    assert!(cache.activate(&signed(3), ts(T0)).is_err());
+}
+
+#[test]
+fn thirty_days_offline_keep_enforcing_and_reconnect_accepts_a_delta() {
     let dir = TempDir::new("offline");
     let (c, _) = started(dir.path());
     c.activate(&signed(1), ts(T0)).unwrap();
@@ -1189,18 +1215,32 @@ fn a_week_offline_keeps_enforcing_and_reports_stale() {
     assert_eq!(status.load, c.current().load());
     assert_eq!(decide(&c.current(), 'z').0, Verdict2::Blocked);
 
-    // Back online: a check-in with nothing new restarts the window.
-    c.mark_current(at(8));
-    assert!(!c.status(at(8)).staleness.unwrap().is_stale());
-    // And a new bundle does too.
-    c.activate(&signed(2), at(20)).unwrap();
-    assert!(!c.status(at(20)).staleness.unwrap().is_stale());
+    for day in 8..=30 {
+        let status = c.status(at(day));
+        assert_eq!(health_of(&status), Health::Degraded("PolicyStale".into()));
+        assert_eq!(decide(&c.current(), 'z').0, Verdict2::Blocked);
+    }
+    let next = bundle(2);
+    let delta = diff(&bundle(1), &next).unwrap();
+    let delta = Envelope::sign_delta(
+        &delta,
+        &next.to_bytes().unwrap(),
+        &keys().signer,
+        &[keys().listed],
+    )
+    .unwrap();
+    let envelope = c.rebuild_from_delta(&delta.encode()).unwrap();
+    c.activate(&envelope, at(30)).unwrap();
+    assert!(!c.status(at(30)).staleness.unwrap().is_stale());
+    // Confirming this same version clears staleness after another disconnect.
+    c.mark_current(at(38));
+    assert!(!c.status(at(38)).staleness.unwrap().is_stale());
     // `AlreadyCurrent` counts as a check-in.
     assert_eq!(
-        c.activate(&signed(2), at(30)).unwrap(),
+        c.activate(&signed(2), at(39)).unwrap(),
         Activated::AlreadyCurrent
     );
-    assert!(!c.status(at(30)).staleness.unwrap().is_stale());
+    assert!(!c.status(at(39)).staleness.unwrap().is_stale());
 }
 
 #[test]
@@ -1238,6 +1278,68 @@ fn timestamps_outside_the_representable_years_are_clamped() {
 // ---------------------------------------------------------------------------
 // Concurrency
 // ---------------------------------------------------------------------------
+
+/// Run on a quiet machine with an optimized build. Shared CI runner
+/// scheduling does not give reproducible wall-clock performance budgets.
+#[test]
+#[ignore = "release performance acceptance test for #61"]
+fn signed_activation_and_decision_latency_at_the_rule_limit() {
+    use std::time::{Duration, Instant};
+    for rules in [1_000_u32, 100_000] {
+        let dir = TempDir::new(&format!("budget-{rules}"));
+        let (cache, _) = started(dir.path());
+        cache.activate(&signed(1), ts(T0)).unwrap();
+        let bundle = bundle_for(TargetScope::Device(uuid(2)), 2, doc(rules - 2));
+        let wire = sign(&bundle.to_bytes().unwrap());
+        let done = AtomicBool::new(false);
+        let ready = std::sync::Barrier::new(2);
+        let elapsed = std::thread::scope(|scope| {
+            let reader = scope.spawn(|| {
+                let mut seen = 0_u64;
+                ready.wait();
+                loop {
+                    let active = cache.current();
+                    let (outcome, verdict) = decide(&active, 'b');
+                    assert_eq!(outcome, Verdict2::Blocked);
+                    assert_eq!(active.policy_version(), verdict.policy_version());
+                    seen += 1;
+                    if done.load(Ordering::Acquire) {
+                        return seen;
+                    }
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            });
+            ready.wait();
+            let start = Instant::now();
+            let result = cache.activate(&wire, ts(T0));
+            let elapsed = start.elapsed();
+            done.store(true, Ordering::Release);
+            result.unwrap();
+            assert!(reader.join().unwrap() > 0);
+            elapsed
+        });
+        let active = cache.current();
+        assert_eq!(active.policy_version(), 2);
+        let mut samples = Vec::with_capacity(1_000);
+        for _ in 0..1_000 {
+            let start = Instant::now();
+            let (outcome, _) = decide(&active, 'a');
+            samples.push(start.elapsed());
+            assert_eq!(outcome, Verdict2::Allowed);
+        }
+        samples.sort_unstable();
+        let p99 = samples[989];
+        eprintln!("{rules} rules, signed activation {elapsed:?}, evaluation p99 {p99:?}");
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "{rules} rules took {elapsed:?}"
+        );
+        assert!(
+            p99 < Duration::from_micros(200),
+            "{rules} rules p99 was {p99:?}"
+        );
+    }
+}
 
 #[test]
 fn decisions_during_a_swap_finish_on_one_whole_policy() {

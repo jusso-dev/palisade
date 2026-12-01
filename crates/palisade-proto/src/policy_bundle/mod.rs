@@ -114,7 +114,10 @@ pub enum Examined {
 }
 
 /// Why a bundle was refused. Each maps to exactly one event type.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
 pub enum Rejection {
     /// The envelope could not be read (step 1). Reported as
     /// `policy.signature.invalid`, because the bundle cannot be
