@@ -585,6 +585,7 @@ fn unresolved_triage_and_coverage_gate_enforce_transition() {
         snoozed_until: None,
         ignore: None,
         decision: None,
+        retrieval: None,
         resolution: None,
         revision: 1,
     };

@@ -655,9 +655,10 @@ application no rule handles yet, and measures how much of the estate explicit ru
   priority, end of life and known-malicious flag (#78). A catalogue-matched, low-risk item with
   publisher and product identity gets a credit. Every weight and the `high`/`medium` bands can be
   changed.
-- **Triage.** Approve, deny, ignore (with a reason, until a date at most 365 days ahead, and by
-  default reopened when new files or devices appear), snooze (at most 90 days), assign and
-  reopen. Every action is attributed and kept in an append-only history. **No action adds a
+- **Triage.** Approve by recommendation, hash or publisher/product, deny, ignore, snooze (up to
+  90 days), assign, reopen or request a file from a device that reported it. An ignore needs
+  a reason. It can expire within 365 days, last until new files or devices appear, or last
+  indefinitely. Every action is attributed and kept in an append-only history. **No action adds a
   rule.** Approve links the item to recommendation review items (#74, #75) that cover every file
   it lacks a rule for. The rules reach a policy only through review and the draft and publish
   path. Deny stores validated deny-rule drafts for the policy editor. Both leave the item
@@ -668,10 +669,12 @@ application no rule handles yet, and measures how much of the estate explicit ru
   approval the review rejected, dismissed, reverted or lost. "No application stays unhandled":
   an open item untriaged past its band's threshold (2, 7 and 30 days by default) is escalated
   once, and escalated items list first.
-- **Coverage**, per group: applications detected, decided, denied and unmanaged, and
+- **Coverage** reports applications detected, decided, denied and unmanaged, and
   `coverage_pct`; files detected and decided; `executions_covered_pct` (executions in the last 30
   days of files an explicit allow rule decides) and `executions_decided_pct`; and the devices
-  whose every execution is decided.
+  whose every execution is decided. Tenant coverage counts distinct subjects and files across
+  enrolled groups. A subject is decided only when every group where it appears explicitly
+  decides its observed members under that group’s own published policy.
 
 Items are kept behind `InboxStore`: in memory, or in Postgres in `inbox_item` and `inbox_audit`
 (migration `0007`, row-level security; items are never deleted and their group and key never
@@ -679,7 +682,8 @@ change). The development server serves `POST /dev/v1/inbox/refresh`, `GET /dev/v
 `GET /dev/v1/inbox/coverage`, `GET /dev/v1/inbox/{id}` and `POST /dev/v1/inbox/actions`
 (single or bulk), unauthenticated and on loopback only like the other dev routes.
 The admin listener also serves these routes under `/api/v1/inbox` using a tenant-scoped
-bearer token. Reads require `inbox:read`, and refresh and actions require `inbox:write`.
+bearer token. Group reads require `inbox:read`, and refresh and actions require `inbox:write`.
+`GET /api/v1/inbox/tenant-coverage` requires `inbox:tenant_read`.
 Action history records the operator associated with the verified token. The development
 server writes a private `inbox-admin.token` in its state directory for the `pal inbox` CLI.
 

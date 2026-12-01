@@ -96,6 +96,7 @@ impl DevInbox {
             .route("/dev/v1/inbox", get(list))
             .route("/dev/v1/inbox/refresh", post(refresh))
             .route("/dev/v1/inbox/coverage", get(coverage))
+            .route("/dev/v1/inbox/tenant-coverage", get(tenant_coverage))
             .route("/dev/v1/inbox/actions", post(actions))
             .route("/dev/v1/inbox/{id}", get(one))
             .with_state(self)
@@ -103,29 +104,51 @@ impl DevInbox {
 
     /// Inbox API for the configured tenant and group on the admin listener.
     pub fn admin_routes(self, tokens: Arc<dyn TokenStore>) -> Router {
-        let auth = (self.tenant, Arc::clone(&self.clock), tokens);
+        let auth = |read_scope| {
+            (
+                self.tenant,
+                Arc::clone(&self.clock),
+                Arc::clone(&tokens),
+                read_scope,
+            )
+        };
+        let tenant = Router::new()
+            .route("/api/v1/inbox/tenant-coverage", get(tenant_coverage))
+            .route_layer(axum::middleware::from_fn_with_state(
+                auth("inbox:tenant_read"),
+                authenticate,
+            ));
         Router::new()
             .route("/api/v1/inbox", get(list))
             .route("/api/v1/inbox/refresh", post(refresh))
             .route("/api/v1/inbox/coverage", get(coverage))
             .route("/api/v1/inbox/actions", post(actions))
             .route("/api/v1/inbox/{id}", get(one))
-            .route_layer(axum::middleware::from_fn_with_state(auth, authenticate))
+            .route_layer(axum::middleware::from_fn_with_state(
+                auth("inbox:read"),
+                authenticate,
+            ))
+            .merge(tenant)
             .with_state(self)
     }
 }
 
-type InboxAuth = (TenantId, Arc<dyn Clock + Send + Sync>, Arc<dyn TokenStore>);
+type InboxAuth = (
+    TenantId,
+    Arc<dyn Clock + Send + Sync>,
+    Arc<dyn TokenStore>,
+    &'static str,
+);
 
 async fn authenticate(
-    State((tenant, clock, tokens)): State<InboxAuth>,
+    State((tenant, clock, tokens, read_scope)): State<InboxAuth>,
     mut request: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> Response {
     let scope = if request.method() == axum::http::Method::POST {
         "inbox:write"
     } else {
-        "inbox:read"
+        read_scope
     };
     let Some(header) = request
         .headers()
@@ -487,19 +510,13 @@ pub(crate) async fn readiness_snapshot(
         group: Some(s.group),
         devices: Some(devices.clone()),
     };
-    let scan = {
-        let evaluator = Evaluator::with_library(policy, library)
-            .map_err(|e| Box::new(problem(StatusCode::CONFLICT, e.to_string())))?;
-        let inputs = Inputs {
-            applications: &applications,
-            current: Some(&evaluator),
-            catalogue: None,
-            propagating: &[],
-            lookback: None,
-            weights: &Weights::default(),
-        };
-        super::scan::scan(&evidence, &scope, &inputs, now)
-    };
+    let scan = coverage_scan(
+        &evidence,
+        &applications,
+        &scope,
+        Some((policy, library)),
+        now,
+    )?;
     let (existing, changes) = project_refresh(s, &scan, &Escalation::default(), now).await?;
     let items: BTreeMap<_, _> = existing
         .into_iter()
@@ -512,6 +529,81 @@ pub(crate) async fn readiness_snapshot(
     );
     counts.retain(|device, _| devices.contains(device));
     Ok((scan.coverage, counts))
+}
+
+/// Scan one group's evidence using its own published bundle and library.
+fn coverage_scan(
+    evidence: &Evidence,
+    applications: &[Application],
+    scope: &Scope,
+    policy: Option<(&ValidatedPolicy, &BundleSets)>,
+    now: Timestamp,
+) -> Result<Scan, Fail> {
+    let evaluator = policy
+        .map(|(p, lib)| Evaluator::with_library(p, lib))
+        .transpose()
+        .map_err(|e| Box::new(problem(StatusCode::CONFLICT, e.to_string())))?;
+    Ok(super::scan::scan(
+        evidence,
+        scope,
+        &Inputs {
+            applications,
+            current: evaluator.as_ref(),
+            catalogue: None,
+            propagating: &[],
+            lookback: None,
+            weights: &Weights::default(),
+        },
+        now,
+    ))
+}
+
+async fn tenant_coverage(State(s): State<DevInbox>) -> Response {
+    match tenant_snapshot(&s, now_of(&s)).await {
+        Ok(coverage) => axum::Json(coverage).into_response(),
+        Err(response) => *response,
+    }
+}
+
+async fn tenant_snapshot(s: &DevInbox, now: Timestamp) -> Result<Coverage, Fail> {
+    let events: Vec<_> = s
+        .events
+        .events()
+        .into_iter()
+        .filter(|e| e.tenant_id == s.tenant)
+        .collect();
+    // Group the tenant once so shared applications have the same identity in every group.
+    let (evidence, applications) = grouped_evidence(s, &events, now, false).await?;
+    let mut groups: BTreeMap<Uuid7, BTreeSet<HostId>> = BTreeMap::new();
+    for device in s
+        .store
+        .devices()
+        .into_iter()
+        .filter(|d| d.tenant == s.tenant && !d.revoked)
+    {
+        groups
+            .entry(device.group)
+            .or_default()
+            .insert(device.device);
+    }
+    let mut tenant = super::tenant::TenantCoverage::default();
+    for (group, devices) in groups {
+        let policy = published(&s.store, s.tenant, group)
+            .map_err(|e| Box::new(problem(StatusCode::CONFLICT, e)))?;
+        let scope = Scope {
+            group: Some(group),
+            devices: Some(devices),
+        };
+        let scan = coverage_scan(
+            &evidence,
+            &applications,
+            &scope,
+            policy.as_ref().map(|(policy, library)| (policy, library)),
+            now,
+        )?;
+        tenant.include(scan);
+    }
+    Ok(tenant.finish())
 }
 
 async fn coverage(State(s): State<DevInbox>) -> Response {
@@ -631,6 +723,13 @@ enum ActionBody {
     DenyCatalogue {
         entry: String,
         revision: i64,
+    },
+    RequestFile {
+        #[serde(default)]
+        sha256: Option<Sha256Hex>,
+        #[serde(default)]
+        device: Option<HostId>,
+        max_bytes: u64,
     },
     #[serde(untagged)]
     Triage(Triage),
@@ -867,13 +966,14 @@ async fn actions(
             Err(e) => return store_error(&e),
         }
     }
-    let needs_world = matches!(
+    let policy_action = matches!(
         b.action,
         ActionBody::Approve { .. }
             | ActionBody::ApproveCatalogue { .. }
             | ActionBody::Deny
             | ActionBody::DenyCatalogue { .. }
     );
+    let needs_world = policy_action || matches!(b.action, ActionBody::RequestFile { .. });
     let w = if needs_world {
         match world(&s, now, false).await {
             Ok(w) => Some(w),
@@ -946,6 +1046,24 @@ async fn actions(
             ActionBody::Deny | ActionBody::DenyCatalogue { .. } => {
                 super::deny(&mut item, &facts, &b.actor, reason, now, &mut || ids.next())
             }
+            ActionBody::RequestFile {
+                sha256,
+                device,
+                max_bytes,
+            } => w
+                .as_ref()
+                .ok_or_else(|| TriageError::Draft("file evidence is unavailable".into()))
+                .and_then(|world| {
+                    plan_retrieval(
+                        &mut item,
+                        &world.evidence,
+                        (*sha256, *device, *max_bytes),
+                        &b.actor,
+                        reason,
+                        now,
+                        &mut ids,
+                    )
+                }),
             ActionBody::Triage(t) => super::act(&mut item, t.clone(), &b.actor, reason, now),
         };
         let id = item.id;
@@ -959,10 +1077,33 @@ async fn actions(
                 projected.push(item);
                 result
             }
-            Ok(entry) => match s.inbox.commit(s.tenant, vec![item], vec![entry]).await {
-                Ok(saved) => json!({ "id": id, "status": 200, "item": saved.first() }),
-                Err(e) => json!({ "id": id, "status": 409, "detail": e.to_string() }),
-            },
+            Ok(entry) => {
+                let retrieval = match &entry.action {
+                    super::Action::RequestFile(r) => Some(r.clone()),
+                    _ => None,
+                };
+                match s.inbox.commit(s.tenant, vec![item], vec![entry]).await {
+                    Ok(saved) => {
+                        if let Some(r) = retrieval {
+                            if !group_devices(&s.store, s.tenant, s.group).contains(&r.device) {
+                                json!({"id":id, "status":409, "detail":"the device is no longer in this group"})
+                            } else {
+                                match s.repo.request_evidence(s.tenant, r.device, r.request) {
+                                    Ok(state) => {
+                                        json!({"id":id, "status":200, "item":saved.first(), "retrieval_status":state})
+                                    }
+                                    Err(e) => {
+                                        json!({"id":id, "status":429, "item":saved.first(), "detail":e})
+                                    }
+                                }
+                            }
+                        } else {
+                            json!({"id":id, "status":200, "item":saved.first()})
+                        }
+                    }
+                    Err(e) => json!({ "id": id, "status": 409, "detail": e.to_string() }),
+                }
+            }
             Err(e) => {
                 json!({ "id": id, "status": triage_status(&e).as_u16(), "detail": e.to_string() })
             }
@@ -971,11 +1112,13 @@ async fn actions(
     }
     if b.preview {
         let simulation = match &w {
-            Some(w) => match combined_preview(w, &projected, &linked, now, &mut ids) {
-                Ok(value) => value,
-                Err(e) => return problem(StatusCode::UNPROCESSABLE_ENTITY, e),
-            },
-            None => json!({ "policy_change": false }),
+            Some(w) if policy_action => {
+                match combined_preview(w, &projected, &linked, now, &mut ids) {
+                    Ok(value) => value,
+                    Err(e) => return problem(StatusCode::UNPROCESSABLE_ENTITY, e),
+                }
+            }
+            _ => json!({ "policy_change": false }),
         };
         if ids.failed {
             return no_id();
@@ -983,6 +1126,81 @@ async fn actions(
         return axum::Json(json!({ "preview": true, "results": results, "simulation": simulation, "review_items": linked })).into_response();
     }
     axum::Json(json!({ "results": results })).into_response()
+}
+
+/// Build the command from scoped sightings. Explicit retries reuse the ID and never reset a partial upload.
+fn plan_retrieval(
+    item: &mut Item,
+    evidence: &Evidence,
+    selection: (Option<Sha256Hex>, Option<HostId>, u64),
+    actor: &str,
+    reason: Option<&str>,
+    now: Timestamp,
+    ids: &mut Ids,
+) -> Result<super::AuditEntry, TriageError> {
+    use palisade_proto::comms::repo::{FileRequest, MAX_FILE};
+    use palisade_proto::events::Text;
+    let (hash, device, max_size) = selection;
+    let actor = super::check_actor(actor)?;
+    super::check_reason(reason, true)?;
+    let reason = Text::new(reason.unwrap_or_default().trim()).map_err(|_| TriageError::Reason)?;
+    let requested_by = Text::new(actor).map_err(|_| TriageError::Actor)?;
+    if !(1..=MAX_FILE).contains(&max_size) {
+        return Err(TriageError::Draft(format!(
+            "max_bytes must be between 1 and {MAX_FILE}"
+        )));
+    }
+    let hash = match (hash, item.files.as_slice()) {
+        (Some(hash), _) if item.files.contains(&hash) => hash,
+        (None, [hash]) => *hash,
+        _ => {
+            return Err(TriageError::Draft(
+                "select an undecided member file by sha256".into(),
+            ));
+        }
+    };
+    let observed = evidence.devices_of(&hash);
+    let device = device
+        .or_else(|| observed.first().copied())
+        .filter(|d| observed.contains(d))
+        .ok_or_else(|| {
+            TriageError::Draft(
+                "the file was not observed on the selected device in this group".into(),
+            )
+        })?;
+    let prior = item.retrieval.as_ref().filter(|p| {
+        p.device == device
+            && p.request.sha256 == hash
+            && p.request.max_size == max_size
+            && p.request.requested_by == requested_by
+            && p.request.reason == reason
+    });
+    let retrieval = prior.cloned().unwrap_or_else(|| super::Retrieval {
+        device,
+        request: FileRequest {
+            id: ids.next(),
+            sha256: hash,
+            max_size,
+            path_hint: evidence
+                .sightings
+                .get(&hash)
+                .into_iter()
+                .flatten()
+                .filter(|s| s.device == device)
+                .find_map(|s| s.path.as_deref().and_then(|p| Text::new(p).ok())),
+            reason,
+            requested_by,
+        },
+    });
+    item.retrieval = Some(retrieval.clone());
+    Ok(super::entry(
+        item,
+        now,
+        actor,
+        super::Action::RequestFile(retrieval.clone()),
+        Some(retrieval.request.reason.as_str()),
+        Some(item.status),
+    ))
 }
 
 /// Replay one candidate containing all successful proposed decisions using the published bundle sets.
@@ -1019,18 +1237,7 @@ fn combined_preview(
         recommend::change::with_rules(policy.document(), &allow, &[], &mut || ids.next())
             .map_err(|e| e.to_string())?
             .document;
-    if !denies.is_empty() {
-        let id = ids.next();
-        let set = serde_json::from_value(
-            json!({"id":id, "name":"Inbox denies", "kind":"blocklist", "rules":denies}),
-        )
-        .map_err(|e| e.to_string())?;
-        candidate.rule_sets.push(set);
-        candidate
-            .policy
-            .rule_sets
-            .push(palisade_policy::model::RuleSetId(id));
-    }
+    super::append_denies(&mut candidate, ids.next(), denies)?;
     let req = crate::lookback::Request {
         policy,
         library: Some(library),

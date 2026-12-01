@@ -267,12 +267,12 @@ impl DevServer {
             (
                 "catalogue",
                 "Development catalogue administrator",
-                ["catalogue:read", "catalogue:write"],
+                &["catalogue:read", "catalogue:write"][..],
             ),
             (
                 "inbox",
                 "Development inbox operator",
-                ["inbox:read", "inbox:write"],
+                &["inbox:read", "inbox:write", "inbox:tenant_read"][..],
             ),
         ] {
             let issued = crate::token::TokenStore::issue(
@@ -280,7 +280,7 @@ impl DevServer {
                 crate::token::CreateTokenRequest {
                     tenant: TenantId(tenant),
                     env: "dev".into(),
-                    scopes: scopes.into_iter().map(String::from).collect(),
+                    scopes: scopes.iter().copied().map(String::from).collect(),
                     description: description.into(),
                     created_by: DEV_ADMIN.into(),
                     expires_at: None,

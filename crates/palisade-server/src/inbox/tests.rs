@@ -305,6 +305,62 @@ fn an_empty_scope_is_fully_covered_and_old_executions_do_not_count() {
 }
 
 #[test]
+fn tenant_coverage_counts_shared_subjects_once_and_checks_each_groups_policy() {
+    let ev = evidence();
+    let applications = apps(&ev);
+    let weights = Weights::default();
+    let scan_group = |n: u32, policy: &PolicyDocument| {
+        let validated = policy.clone().validate().unwrap();
+        let evaluator = Evaluator::new(&validated).unwrap();
+        scan(
+            &ev,
+            &Scope {
+                group: Some(uuid(n)),
+                devices: Some([device(n)].into()),
+            },
+            &Inputs {
+                applications: &applications,
+                current: Some(&evaluator),
+                catalogue: None,
+                propagating: &[],
+                lookback: None,
+                weights: &weights,
+            },
+            at(DAY_SECS),
+        )
+    };
+    let mut tenant = super::tenant::TenantCoverage::default();
+    tenant.include(scan_group(1, &policy(&[1, 2], &[3, 4])));
+    tenant.include(scan_group(2, &policy(&[4], &[3])));
+    let c = tenant.finish();
+    assert_eq!(c.group, None);
+    assert!(c.policy);
+    assert_eq!(
+        (
+            c.apps_detected,
+            c.apps_decided,
+            c.apps_denied,
+            c.apps_unmanaged
+        ),
+        (4, 2, 1, 2)
+    );
+    assert_eq!((c.files_detected, c.files_decided), (4, 2));
+    assert_eq!(
+        (
+            c.executions,
+            c.executions_decided,
+            c.executions_allowed,
+            c.executions_denied
+        ),
+        (24, 18, 9, 9)
+    );
+    assert_eq!((c.devices, c.devices_decided), (2, 1));
+    assert!((c.coverage_pct - 50.0).abs() < 1e-9);
+    assert!((c.executions_decided_pct - 75.0).abs() < 1e-9);
+    assert!((c.executions_covered_pct - 37.5).abs() < 1e-9);
+}
+
+#[test]
 fn a_scope_counts_only_its_devices() {
     let ev = evidence();
     let a = apps(&ev);

@@ -217,6 +217,8 @@ pub struct SignalView {
 pub struct Decided {
     /// The subject's key.
     pub key: String,
+    /// Files observed for this subject in this scope.
+    pub files: Vec<Sha256Hex>,
     /// The deciding rules.
     pub rules: Vec<RuleId>,
     /// Every file is denied.
@@ -229,7 +231,7 @@ pub struct Decided {
 pub struct Coverage {
     /// The group, if the scope is one.
     pub group: Option<Uuid7>,
-    /// Whether a policy was given. Without one nothing is decided.
+    /// Whether every represented group has a policy in force.
     pub policy: bool,
     /// Subjects (applications, publisher and product, files) seen.
     pub apps_detected: usize,
@@ -248,6 +250,9 @@ pub struct Coverage {
     pub files_decided: usize,
     /// Executions and loads in the last 30 days.
     pub executions: u64,
+    /// Of those, of files any explicit rule decides.
+    #[serde(default)]
+    pub executions_decided: u64,
     /// Of those, of files an explicit allow rule decides.
     pub executions_allowed: u64,
     /// Of those, of files an explicit deny rule decides.
@@ -263,6 +268,15 @@ pub struct Coverage {
     pub devices_decided: usize,
     /// `devices_decided` over `devices`, in percent.
     pub devices_decided_pct: f64,
+}
+
+impl Coverage {
+    pub(super) fn update_percentages(&mut self) {
+        self.coverage_pct = pct(usize64(self.apps_decided), usize64(self.apps_detected));
+        self.executions_covered_pct = pct(self.executions_allowed, self.executions);
+        self.executions_decided_pct = pct(self.executions_decided, self.executions);
+        self.devices_decided_pct = pct(usize64(self.devices_decided), usize64(self.devices));
+    }
 }
 
 /// What a scan found.
@@ -456,6 +470,7 @@ pub fn scan(evidence: &Evidence, scope: &Scope, inputs: &Inputs<'_>, now: Timest
                 .all(|s| matches!(decisions.get(s), Some(FileDecision::Denied { .. })));
             out.decided.push(Decided {
                 key,
+                files: members,
                 rules: rules.into_iter().collect(),
                 denied,
             });
@@ -595,7 +610,6 @@ pub fn scan(evidence: &Evidence, scope: &Scope, inputs: &Inputs<'_>, now: Timest
         files_decided: decisions.values().filter(|d| d.rule().is_some()).count(),
         ..Coverage::default()
     };
-    c.coverage_pct = pct(usize64(c.apps_decided), usize64(c.apps_detected));
     for list in device_execs.values() {
         let mut all_decided = true;
         let mut counted = false;
@@ -603,6 +617,7 @@ pub fn scan(evidence: &Evidence, scope: &Scope, inputs: &Inputs<'_>, now: Timest
             let Some(d) = decisions.get(s) else { continue };
             counted = true;
             c.executions += 1;
+            c.executions_decided += u64::from(d.rule().is_some());
             match d {
                 FileDecision::Allowed { .. } => c.executions_allowed += 1,
                 FileDecision::Denied { .. } => c.executions_denied += 1,
@@ -615,16 +630,7 @@ pub fn scan(evidence: &Evidence, scope: &Scope, inputs: &Inputs<'_>, now: Timest
             c.devices_decided += usize::from(all_decided);
         }
     }
-    let decided_execs: u64 = device_execs
-        .values()
-        .flatten()
-        .filter(|s| decisions.get(s).is_some_and(|d| d.rule().is_some()))
-        .count()
-        .try_into()
-        .unwrap_or(u64::MAX);
-    c.executions_covered_pct = pct(c.executions_allowed, c.executions);
-    c.executions_decided_pct = pct(decided_execs, c.executions);
-    c.devices_decided_pct = pct(usize64(c.devices_decided), usize64(c.devices));
+    c.update_percentages();
     out.coverage = c;
     out
 }
