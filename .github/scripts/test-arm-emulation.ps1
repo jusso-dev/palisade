@@ -10,7 +10,7 @@ try {
     rustc --target x86_64-pc-windows-msvc $source -o $fixture
     if ($LASTEXITCODE -ne 0) { throw "Failed to compile the x64 fixture ($LASTEXITCODE)." }
     $env:PALISADE_TEST_X64_PROCESS = $fixture
-    cargo test --locked -p palisade-agent --test platform x64_child_on_arm64_reports_emulation -- --ignored
+    cargo nextest run --locked -p palisade-agent --test platform --run-ignored only --no-tests fail -E 'test(x64_child_on_arm64_reports_emulation)'
     if ($LASTEXITCODE -ne 0) { throw "The x64 emulation check failed ($LASTEXITCODE)." }
 } finally {
     Remove-Item Env:PALISADE_TEST_X64_PROCESS -ErrorAction SilentlyContinue
