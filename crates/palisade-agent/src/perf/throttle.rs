@@ -11,6 +11,10 @@
 //!    time), and that the bytes read since then stay within the I/O token
 //!    bucket.
 //!
+//! Within a page, reaching a quarter-second's worth of identified bytes
+//! triggers the same wait before the next file. A large file is identified
+//! atomically and its entire charge is paid before scanning another.
+//!
 //! A new pause interrupts the current pacing wait and stops the scan between
 //! files. Outstanding I/O time carries over when the worker resumes.
 //!
@@ -233,6 +237,14 @@ impl Throttle for BudgetThrottle<'_> {
         self.budget().is_none()
     }
 
+    fn admit_file(&mut self) -> bool {
+        if self.meter.bytes.load(Ordering::Relaxed) >= self.io_bytes_per_sec.div_ceil(4) {
+            self.admit(1)
+        } else {
+            !self.interrupted()
+        }
+    }
+
     fn admit(&mut self, _files: usize) -> bool {
         let Some(cpu_bp) = self.budget() else {
             return false;
@@ -360,9 +372,13 @@ mod tests {
                 64,
             );
         assert!(t.admit(1));
-        // 5 MB at 10 MB/s: half a second.
-        meter.add(5_000_000);
-        assert!(t.admit(1));
+        // A small file carries its charge to the next file. One large file
+        // can cross the threshold, and the wait accounts for both in full.
+        meter.add(1_000_000);
+        assert!(t.admit_file());
+        assert!(slept.lock().unwrap().is_empty());
+        meter.add(4_000_000);
+        assert!(t.admit_file());
         let total: Duration = slept.lock().unwrap().iter().sum();
         assert_eq!(total, Duration::from_millis(500));
         // The meter was drained.
@@ -421,7 +437,7 @@ mod tests {
         let mut first =
             BudgetThrottle::new(stop.clone(), decision.clone(), meter.clone(), &clock, 1_000)
                 .with_sleeper(Box::new(Input(&clock, decision.clone())), 1);
-        assert!(!first.admit(1));
+        assert!(!first.admit_file());
         assert_eq!(first.paused(), Some(PauseReason::UserActive));
         assert_eq!(clock.mono.get(), 250_000);
 

@@ -699,6 +699,14 @@ Windows-specific filesystem and OS trust fields require a Windows run.
 
 ### Foreground process launches during an inventory scan
 
+The automated `one_inventory_page_paces_hash_reads_between_files` test lists 16
+files of 250,000 bytes on one inventory page. It counts bytes hashed between
+actual pacing waits at a 4 MB/s budget and verifies the SHA-256 records in
+SQLite. The scanner checks the pending byte count before each file. Once it
+reaches a quarter-second of the configured rate, the next file waits. A single
+large file can cross that threshold because identification finishes before
+its size is charged.
+
 Run the #65 workload on an idle machine with the same build profile for each comparison.
 
 ```sh
