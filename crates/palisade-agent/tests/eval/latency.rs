@@ -109,6 +109,100 @@ fn portable_identity_latency() {
     );
 }
 
+/// The #3 budget covers full file identification and a cached record lookup.
+/// File generation, key construction and result checks are outside both timers.
+#[test]
+#[ignore = "50 MB release-mode performance measurement on reference hardware"]
+fn full_identity_50mb_budget() {
+    use palisade_agent::telemetry::eval::{IdentityCache, IdentityCacheKey};
+    use palisade_fileid::identity::{identify, identify_with_parallel_hashes};
+
+    const BYTES: usize = 50_000_000;
+    let scratch = common::ScratchDir::new("identity-budget");
+    let path = scratch.0.join("reference.exe");
+    {
+        let mut pe = PeBuilder::default();
+        let aligned = BYTES / common::FILE_ALIGNMENT as usize * common::FILE_ALIGNMENT as usize;
+        let payload = aligned - common::SIZE_OF_HEADERS as usize;
+        pe.sections[0].data = (0..=u8::MAX).cycle().take(payload).collect();
+        pe.overlay.resize(BYTES - aligned, 0);
+        let mut image = pe.build();
+        // The shared signing fixture uses one mapped page per section.
+        // Describe this image's large .text in its PE32+ optional header.
+        let code_size = u32::try_from(payload).unwrap();
+        let page = common::SECTION_ALIGNMENT;
+        let image_size = page + code_size.div_ceil(page) * page;
+        let header = common::OPT_OFFSET;
+        image[header + 4..header + 8].copy_from_slice(&code_size.to_le_bytes());
+        image[header + 8..header + 12].fill(0);
+        image[header + 56..header + 60].copy_from_slice(&image_size.to_le_bytes());
+        assert_eq!(image.len(), BYTES);
+        fs::write(&path, image).unwrap();
+    }
+
+    let mut ctx = IdentityContext::untrusted(1_795_564_800);
+    // Single-file CLI inspections also request the two optional flat digests.
+    ctx.flat_algorithms = palisade_fileid::hash::AlgorithmSet::ALL;
+    let reference = identify(&path, Tiers::ALL, &ctx).unwrap();
+    assert_eq!(reference.size.computed(), Some(&(BYTES as u64)));
+    assert!(reference.pe.is_computed());
+    assert!(
+        reference.content_tags.is_computed(),
+        "enable palisade-fileid/content-rules"
+    );
+    let hashes = reference.hashes.computed().unwrap();
+    assert_eq!(hashes.size, BYTES as u64);
+    assert!(hashes.sha256.is_some() && hashes.sha1.is_some() && hashes.md5.is_some());
+    assert!(hashes.sha384.is_some() && hashes.sha512.is_some());
+    let authenticode = hashes.authenticode.computed().unwrap();
+    assert!(authenticode.conformant && authenticode.sha256.is_some());
+    assert!(authenticode.page_sha256.is_some());
+
+    let mut full = Vec::with_capacity(21);
+    for _ in 0..21 {
+        let start = Instant::now();
+        let id = identify_with_parallel_hashes(&path, Tiers::ALL, &ctx).unwrap();
+        full.push(start.elapsed());
+        assert_eq!(id.content_sha256, reference.content_sha256);
+        assert_eq!(id.computed_tiers, reference.computed_tiers);
+        assert_eq!(id.hashes, reference.hashes);
+        assert_eq!(id.signing_state, reference.signing_state);
+        assert_eq!(id.content_tags, reference.content_tags);
+    }
+
+    let key = IdentityCacheKey::new(path.to_str().unwrap(), None);
+    let mut cache = IdentityCache::new(1);
+    cache.insert(key.clone(), Tiers::ALL, reference);
+    let mut hits = Vec::with_capacity(1_001);
+    for _ in 0..1_001 {
+        let start = Instant::now();
+        let (tiers, id) = cache.get(&key).unwrap();
+        hits.push(start.elapsed());
+        assert_eq!(tiers, Tiers::ALL);
+        std::hint::black_box(id);
+    }
+    assert_eq!(cache.hits(), hits.len() as u64);
+    full.sort_unstable();
+    hits.sort_unstable();
+    let cold = full[full.len() / 2];
+    let warm = hits[hits.len() / 2];
+    eprintln!(
+        "50 MB PE, full identity n={} p50={cold:?}, in-memory record lookup n={} p50={warm:?}",
+        full.len(),
+        hits.len()
+    );
+    if std::env::var("PALISADE_BUDGET").as_deref() == Ok("enforce") {
+        assert!(
+            cold < Duration::from_millis(150),
+            "full identity p50 {cold:?}"
+        );
+        assert!(
+            warm < Duration::from_micros(50),
+            "cached record p50 {warm:?}"
+        );
+    }
+}
+
 #[cfg(windows)]
 #[test]
 #[ignore = "measures system binaries on a Windows NTFS volume with an active USN journal"]

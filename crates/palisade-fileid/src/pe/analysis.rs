@@ -15,28 +15,26 @@
 #[must_use]
 pub fn compute_checksum(data: &[u8], checksum_offset: usize) -> Option<u32> {
     let file_len = u32::try_from(data.len()).ok()?;
-    let skip = checksum_offset..checksum_offset.saturating_add(4);
-    let byte = |offset: usize, value: u8| {
-        if skip.contains(&offset) {
-            0
-        } else {
-            u16::from(value)
+    // A file fitting in a DWORD contains at most 2^31 words. Their
+    // complete sum fits in 47 bits, so carry folding can wait until the end.
+    let (words, tail) = data.as_chunks::<2>();
+    let mut sum = words
+        .iter()
+        .map(|word| u64::from(u16::from_le_bytes(*word)))
+        .fold(0, u64::wrapping_add);
+    if let [lo] = tail {
+        sum += u64::from(*lo);
+    }
+    if let Some(field) = data.get(checksum_offset..) {
+        for (i, byte) in field.iter().take(4).enumerate() {
+            let shift = ((checksum_offset + i) % 2) * 8;
+            sum -= u64::from(*byte) << shift;
         }
-    };
-    let mut sum: u32 = 0;
-    for (index, pair) in data.chunks(2).enumerate() {
-        let offset = index.saturating_mul(2);
-        let word = match pair {
-            [lo, hi] => byte(offset, *lo) | (byte(offset.saturating_add(1), *hi) << 8),
-            [lo] => byte(offset, *lo),
-            _ => 0,
-        };
-        // Fold the carry back in so the sum never exceeds 17 bits.
-        sum += u32::from(word);
+    }
+    while sum > 0xffff {
         sum = (sum & 0xffff) + (sum >> 16);
     }
-    sum = (sum & 0xffff) + (sum >> 16);
-    Some((sum & 0xffff).wrapping_add(file_len))
+    Some(u32::try_from(sum).ok()?.wrapping_add(file_len))
 }
 
 /// Shannon entropy of `data` in bits per byte, from 0.0 (one repeated value)
@@ -88,6 +86,11 @@ mod tests {
         // Carries fold back in: 0xffff + 0x0001 = 0x1_0000 -> 0x0001.
         assert_eq!(compute_checksum(&[0xff, 0xff, 1, 0], 100), Some(1 + 4));
         assert_eq!(compute_checksum(&[], 0), Some(0));
+        // The full sum exceeds u32; an odd, partially present field must
+        // subtract exactly its last two bytes before the carries are folded.
+        let data = vec![0xff; 200_001];
+        assert_eq!(compute_checksum(&data, usize::MAX), Some(200_001 + 0xff));
+        assert_eq!(compute_checksum(&data, 199_999), Some(200_001 + 0x00ff));
     }
 
     #[test]
