@@ -554,6 +554,9 @@ fn subsystem(raw: u16) -> Option<&'static str> {
 
 fn path(id: &FileIdentity, volumes: &VolumeMap, out: &mut Bridged) {
     out.computed |= FactSet::PATH;
+    if !matches!(id.fs.volume, Field::NotRequested) {
+        out.computed |= FactSet::VOLUME;
+    }
     if !matches!(id.fs.user_writable, Field::NotRequested) {
         out.computed |= FactSet::PATH_ACL;
     }

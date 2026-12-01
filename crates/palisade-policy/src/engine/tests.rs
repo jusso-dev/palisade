@@ -537,6 +537,47 @@ fn the_key_covers_principals_context_state_and_path() {
 }
 
 #[test]
+fn changed_volume_evidence_recomputes_the_decision() {
+    let p = policy(
+        vec![rule(
+            1,
+            serde_json::json!({"all": [
+                crit("hash.sha256", "equals", &sha('a')),
+                crit("path.bus", "equals", "nvme"),
+            ]}),
+            serde_json::json!({"type": "allow"}),
+        )],
+        300,
+        1,
+    );
+    let engine = Engine::new(p, EngineConfig::default()).unwrap();
+    let (mut f, c, v, s) = setup();
+    let clock = TestClock::at(1);
+    let decide_on = |facts: &ObjectFacts| {
+        decide(
+            &engine,
+            &Call {
+                facts,
+                context: &c,
+                variables: &v,
+                state: &s,
+                file: Some(FILE),
+                session: None,
+                expires_before: None,
+            },
+            &clock,
+        )
+    };
+    f.path.as_mut().unwrap().bus = Some("nvme".into());
+    assert_eq!(decide_on(&f).0.outcome(), Verdict::Allowed);
+    assert!(decide_on(&f).1);
+    f.path.as_mut().unwrap().bus = Some("usb".into());
+    let (decision, hit) = decide_on(&f);
+    assert!(!hit);
+    assert_eq!(decision.outcome(), Verdict::Blocked);
+}
+
+#[test]
 fn the_key_covers_the_numeric_network_and_time_facts() {
     // A rule on the client address (#33): two contexts that differ only
     // there must not share a cache entry.

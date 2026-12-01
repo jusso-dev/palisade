@@ -21,7 +21,7 @@
 //!   and network location (#38) join it when they exist.
 //! - **Object key**: a hash of the object's facts that do not follow from
 //!   the file's identity: its path (one file can have several, through
-//!   hard links), the path's alias and ACL, and the path variables. The
+//!   hard links), the path's alias, ACL and volume evidence, and the path variables. The
 //!   file's content facts (hashes, signatures, version resource) follow
 //!   from its identity and change stamp, and are not hashed again.
 //! - **Policy key**: the snapshot's generation, which changes on every
@@ -550,8 +550,8 @@ impl DecisionCache {
 
 /// A hash of the facts of an object that its file identity does not fix:
 /// the path, its alias, whether its short name was resolved, whether its
-/// volume's case folding is known, its ACL fact, and the path variables
-/// that path criteria expand.
+/// volume's case folding is known, its volume and ACL evidence, and the
+/// path variables that path criteria expand.
 #[must_use]
 pub fn object_key(
     facts: &crate::facts::ObjectFacts,
@@ -569,6 +569,10 @@ pub fn object_key(
                 p.fold_unknown,
                 p.case_sensitive_dir,
                 p.user_writable,
+                p.user_can_change_acl,
+                p.volume,
+                p.drive_type.as_deref(),
+                p.bus.as_deref(),
             )
                 .hash(&mut h);
             p.alias

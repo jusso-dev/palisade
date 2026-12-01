@@ -19,6 +19,9 @@ A criterion that must not compile has `error = "<kind>"` instead of a fact and `
 `operator_field_mismatch`, `value_count`, `invalid_value`, `regex_look_around`, `regex_backreference`,
 `pattern_too_large`, `regex_syntax`, `case_sensitivity_not_applicable` and `option_not_applicable`.
 
+Path cases can supply the observed `drive_type`, `bus` and `user_can_change_acl`. The optional
+`variables` table maps path variable names such as `HOT` to their mount roots for the evaluation.
+
 Context keys are `user.groups`, `user.dn`, `user.integrity_level`, `device.os_build`, `device.dn`,
 `session.id`, `session.client_ip`, `net.ip`, `net.mac`, `net.dns_suffix`, `net.locations`, `time.weekday`,
 `time.minute`, `time.date` and `process.command_line` (which also sets the split arguments).

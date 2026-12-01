@@ -259,7 +259,7 @@ pub fn tiers_for_fact_set(needed: FactSet) -> Tiers {
         tiers.insert(Tier::Classify);
         tiers.insert(Tier::Deep);
     }
-    if needed.intersects(FactSet::PATH_ACL) {
+    if needed.intersects(FactSet::PATH_ACL | FactSet::VOLUME) {
         tiers.insert(Tier::Context);
     }
     tiers
@@ -1081,6 +1081,10 @@ mod tests {
     #[test]
     fn tiers_for_fact_set_maps_every_round() {
         assert_eq!(tiers_for_fact_set(FactSet::HASHES), Tiers::only(Tier::Hash));
+        assert_eq!(
+            tiers_for_fact_set(FactSet::VOLUME),
+            Tiers::only(Tier::Context)
+        );
         let sig = tiers_for_fact_set(FactSet::SIGNERS);
         assert!(sig.contains(Tier::Classify));
         assert!(sig.contains(Tier::Hash));
