@@ -264,21 +264,31 @@ fn version(cache: &PolicyCache) -> u64 {
 #[test]
 fn explain_for_user_matches_the_server_simulator_for_the_installed_version() {
     use palisade_policy::{
-        model::{Field, Operator},
+        bundle::{BundleSets, InlineLibrary, SetContent},
+        hashset::Digests,
+        library::{LibraryId, LibraryRef, Pin},
+        model::{Criterion, Field, Match, Operator},
         test_util::{all, criterion},
         trace::{
-            TraceLevel, TraceOptions,
+            Catalog, TraceLevel, TraceOptions, Verbosity, explain, render_text,
             simulate::{FactsSnapshot, Simulator},
         },
     };
     let dir = TempDir::new("explain-user");
     let file = dir.path().join("cmd.exe");
-    let bytes = b"synthetic file used only for identity evaluation";
-    fs::write(&file, bytes).unwrap();
-    let sha = palisade_proto::comms::repo::content_sha256(bytes).to_string();
+    let original: &[u8] = b"synthetic file used only for identity evaluation";
+    let sha = palisade_proto::comms::repo::content_sha256(original).to_string();
     let allowed = "S-1-5-21-1-2-3-1001";
     let denied = "S-1-5-21-1-2-3-1002";
-    let file_match = criterion(Field::HashSha256, Operator::Equals, &[&sha]);
+    let approval_list = LibraryId(uuid(8));
+    let file_match = Match::Criterion(Criterion::in_hash_set(
+        Field::HashSha256,
+        LibraryRef {
+            id: approval_list,
+            pin: Pin::Version(3),
+        },
+        false,
+    ));
     let block_user = RuleBuilder::deny(
         1,
         all(vec![
@@ -290,39 +300,71 @@ fn explain_for_user_matches_the_server_simulator_for_the_installed_version() {
         .rule_set(RuleSetBuilder::allowlist(1).rule(RuleBuilder::allow(2, file_match)))
         .rule_set(RuleSetBuilder::mandatory_blocklist(2).rule(block_user))
         .build();
-    let bundle = bundle_for(TargetScope::Device(uuid(2)), 7, doc);
+    let header = Header::new(
+        palisade_policy::bundle::Target {
+            tenant: uuid(1),
+            scope: TargetScope::Device(uuid(2)),
+        },
+        7,
+        T0,
+    );
+    let library = InlineLibrary {
+        id: approval_list,
+        resolved_version: 3,
+        content: SetContent::HashSet {
+            field: Field::HashSha256,
+            digests: Digests::from_hex(std::slice::from_ref(&sha)).unwrap(),
+        },
+    };
+    let bundle = PolicyBundle::new(
+        header,
+        Body::new(doc, vec![library], SourceRevisions::default()).unwrap(),
+    );
+    let bytes = bundle.to_bytes().unwrap();
+    let bundle_hash = palisade_proto::comms::repo::content_sha256(&bytes).to_string();
     let (cache, _) = started(dir.path());
-    cache
-        .activate(&sign(&bundle.to_bytes().unwrap()), ts(T0))
-        .unwrap();
+    cache.activate(&sign(&bytes), ts(T0)).unwrap();
     let active = cache.current();
-    let installed = active.policy();
-    let simulator = Simulator::new(installed.policy()).unwrap();
+    let server_policy = bundle.body.document().clone().validate().unwrap();
+    let sets = BundleSets::new(&bundle);
+    let simulator = Simulator::with_library(&server_policy, &sets).unwrap();
     let mut options = TraceOptions::at(TraceLevel::Full);
-    options.bundle_hash = active.bundle_sha256().map(|h| h.to_string());
-    for (user, outcome) in [
-        (Some(allowed), "allowed"),
-        (Some(denied), "blocked"),
-        (None, "allowed"),
+    options.bundle_hash = Some(bundle_hash.clone());
+    for (user, contents, outcome) in [
+        (Some(allowed), original, "allowed"),
+        (Some(denied), original, "blocked"),
+        (None, original, "allowed"),
+        (None, b"different file at the same path", "blocked"),
     ] {
-        let result = match user {
-            Some(sid) => {
-                crate::admin::explain_for_user(&file, &active, &sid.parse().unwrap(), ts(T0), true)
+        fs::write(&file, contents).unwrap();
+        let sha = palisade_proto::comms::repo::content_sha256(contents).to_string();
+        let local = |json| {
+            match user {
+                Some(sid) => crate::admin::explain_for_user(
+                    &file,
+                    &active,
+                    &sid.parse().unwrap(),
+                    ts(T0),
+                    json,
+                ),
+                None => crate::admin::explain_file(&file, &active, None, ts(T0), json),
             }
-            None => crate::admin::explain_file(&file, &active, None, ts(T0), true),
-        }
-        .unwrap();
-        let actual: serde_json::Value = serde_json::from_str(&result).unwrap();
+            .unwrap()
+        };
+        let actual: serde_json::Value = serde_json::from_str(&local(true)).unwrap();
         assert_eq!(actual["policy_version"], 7);
         assert_eq!(actual["sha256"], sha);
+        assert_eq!(actual["policy_hash"], bundle_hash);
         let snapshot: FactsSnapshot = serde_json::from_value(serde_json::json!({
             "event_id": "synthetic-cmd", "object_type": "executable",
             "facts": {"values":{"hash.sha256":sha}},
             "context": {"user_sid":user}
         }))
         .unwrap();
-        let mut expected =
-            serde_json::to_value(simulator.trace(&snapshot, &options).unwrap()).unwrap();
+        let replay = simulator.trace(&snapshot, &options).unwrap();
+        let server_text = render_text(&explain(&replay, Verbosity::Detailed), &Catalog::english());
+        assert!(local(false).ends_with(&server_text));
+        let mut expected = serde_json::to_value(replay).unwrap();
         let trace = &actual["trace"];
         assert_eq!(trace["decision"]["outcome"], outcome);
         // A simulator replay derives its trace ID from the recorded event.

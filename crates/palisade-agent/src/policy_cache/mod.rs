@@ -205,6 +205,20 @@ impl Active {
         self.profiles.as_ref()
     }
 
+    /// The exact library versions shipped in this active policy. Diagnostics
+    /// rebuild them on demand from the same immutable bytes the engine loaded.
+    pub(crate) fn inlined_sets(&self) -> Result<bundle::BundleSets, String> {
+        if self.bundle().is_none() {
+            return Ok(bundle::BundleSets::default());
+        }
+        let bytes = self
+            .bundle_bytes()
+            .ok_or("active policy bundle bytes are unavailable")?;
+        let bundle = bundle::PolicyBundle::decode(bytes, &BundleLimits::DEFAULT)
+            .map_err(|e| format!("cannot read active policy library sets: {e}"))?;
+        Ok(bundle::BundleSets::new(&bundle))
+    }
+
     /// The validated policy.
     pub fn policy(&self) -> Arc<engine::Snapshot> {
         self.engine.snapshot()

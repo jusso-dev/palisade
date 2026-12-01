@@ -341,6 +341,15 @@ fn collect_bundle(
 /// [`policy_import`], matching the protected policy store.
 pub const MAX_IMPORT_BUNDLE_BYTES: u64 = crate::policy_cache::store::MAX_FILE_BYTES;
 
+/// Checks the effective Windows caller before accessing policy or filesystem diagnostics.
+///
+/// # Errors
+/// Returns an error if local administrator access is absent or cannot be checked.
+#[cfg(windows)]
+pub fn authorize_explanation() -> Result<(), String> {
+    explain_process::require_admin(crate::ffi::has_admin_access())
+}
+
 /// Explains what `active` policy decides for `file_path`, optionally appending
 /// matching recent traces from `traces` (#61, #67).
 ///
@@ -448,7 +457,9 @@ fn explain(
         infer_object_type(file_path)
     };
 
-    let tracer = Tracer::new(validated).map_err(|e| format!("cannot build policy tracer: {e}"))?;
+    let sets = active.inlined_sets()?;
+    let tracer = Tracer::with_library(validated, &sets)
+        .map_err(|e| format!("cannot build policy tracer: {e}"))?;
     let variables = PathVariables::default();
     let device_state = DeviceState::of(policy);
     let inputs = Subject {

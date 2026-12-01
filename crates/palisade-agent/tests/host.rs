@@ -111,18 +111,72 @@ fn agent() -> Command {
     )
 }
 
-#[test]
 #[cfg(windows)]
-fn explain_pid_of_an_owned_windows_fixture_process() {
+fn caller_has_admin_access() -> bool {
     use palisade_agent::platform::windows::WindowsIdentity;
     use palisade_core::platform::IdentityProvider as _;
-    use std::{path::PathBuf, process::Stdio};
     let caller = WindowsIdentity::new().current().unwrap();
-    let allowed = caller.user_sid == "S-1-5-18"
+    caller.user_sid == "S-1-5-18"
         || caller
             .groups
             .iter()
-            .any(|g| g.sid == "S-1-5-32-544" && !g.deny_only);
+            .any(|g| g.sid == "S-1-5-32-544" && !g.deny_only)
+}
+
+#[test]
+fn explain_path_reads_the_files_hash_and_returns_a_full_trace() {
+    let dir = std::env::temp_dir().join(format!("palisade-explain-path-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let config = dir.join("agent.toml");
+    std::fs::write(&config, "").unwrap();
+    let mut command = agent();
+    command.env_clear().env("PALISADE_DATA_DIR", &dir);
+    #[cfg(windows)]
+    let target = {
+        let root = std::env::var_os("SystemRoot").unwrap();
+        command.env("SystemRoot", &root);
+        std::path::PathBuf::from(root).join(r"System32\cmd.exe")
+    };
+    #[cfg(not(windows))]
+    let target = {
+        let path = dir.join("cmd.exe");
+        std::fs::write(&path, b"portable local identity fixture").unwrap();
+        path
+    };
+    let digest = palisade_proto::comms::repo::content_sha256(&std::fs::read(&target).unwrap());
+    let response = command
+        .arg("--explain")
+        .arg(target)
+        .arg("--json")
+        .arg("--config")
+        .arg(config)
+        .output()
+        .unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+    #[cfg(windows)]
+    if !caller_has_admin_access() {
+        assert!(!response.status.success());
+        assert!(response.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&response.stderr).contains("Administrators"));
+        return;
+    }
+    assert!(
+        response.status.success(),
+        "{}",
+        String::from_utf8_lossy(&response.stderr)
+    );
+    let output: serde_json::Value = serde_json::from_slice(&response.stdout).unwrap();
+    assert_eq!(output["sha256"], digest.to_string());
+    assert_eq!(output["policy_version"], 0); // Isolated, unenrolled cache.
+    assert_eq!(output["trace"]["level"], "full");
+    assert!(output["trace"]["decision"]["outcome"].is_string());
+}
+
+#[test]
+#[cfg(windows)]
+fn explain_pid_of_an_owned_windows_fixture_process() {
+    use std::{path::PathBuf, process::Stdio};
+    let allowed = caller_has_admin_access();
     let root = std::env::var_os("SystemRoot").unwrap();
     let cmd = PathBuf::from(&root).join("System32").join("cmd.exe");
     let dir = std::env::temp_dir().join(format!("palisade-pid-fixture-{}", std::process::id()));

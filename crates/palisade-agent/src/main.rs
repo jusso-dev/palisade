@@ -132,16 +132,18 @@ fn explain_cmd(args: &cli::Args) -> ExitCode {
         return ExitCode::FAILURE;
     }
     #[cfg(windows)]
-    let pid_request = if let Mode::ExplainPid(pid) = args.mode {
-        match admin::PidExplanation::authorize(pid) {
-            Ok(reader) => Some(reader),
+    let pid_request = {
+        let authorized = match args.mode {
+            Mode::ExplainPid(pid) => admin::PidExplanation::authorize(pid).map(Some),
+            _ => admin::authorize_explanation().map(|()| None),
+        };
+        match authorized {
+            Ok(request) => request,
             Err(error) => {
                 eprintln!("palisade-agent: {error}");
                 return ExitCode::FAILURE;
             }
         }
-    } else {
-        None
     };
     let config = match admin_config(args) {
         Ok(loaded) => loaded.config,
