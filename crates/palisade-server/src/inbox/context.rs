@@ -1,5 +1,5 @@
 //! Learning results and approval requests carry file hashes. Joins preserve one row per subject.
-use super::{EvidenceSource, Item, Kind, scan::Scan};
+use super::{EvidenceSource, Item, Kind, NotLearnedEvidence, scan::Scan};
 use crate::apps::{Evidence, FileFacts, FileKind, Sighting};
 use crate::recommend::review;
 use palisade_proto::events::{
@@ -61,9 +61,9 @@ pub(super) fn link_events(scan: &mut Scan, events: &[Event]) {
             let order = (event.ts, event.event_id);
             let latest = learning
                 .entry((hash, event.host.id))
-                .or_insert((order, result.status));
+                .or_insert((order, result));
             if order > latest.0 {
-                *latest = (order, result.status);
+                *latest = (order, result);
             }
         }
         if let Some(id) = event.approval.as_ref().and_then(|a| a.request_id) {
@@ -71,18 +71,31 @@ pub(super) fn link_events(scan: &mut Scan, events: &[Event]) {
         }
     }
     let learning_files: BTreeSet<_> = learning.keys().map(|(hash, _)| *hash).collect();
-    let not_learned: BTreeSet<_> = learning
-        .into_iter()
-        .filter(|(_, (_, status))| *status == LearningStatus::NotLearned)
-        .map(|((hash, _), _)| hash)
-        .collect();
+    let mut not_learned = BTreeMap::<_, Vec<_>>::new();
+    for ((hash, device), (_, result)) in learning {
+        if result.status == LearningStatus::NotLearned {
+            not_learned
+                .entry(hash)
+                .or_default()
+                .push(NotLearnedEvidence {
+                    device,
+                    window_revision: result.window_revision,
+                    location: result.location.clone(),
+                    reason: result.reason.clone(),
+                });
+        }
+    }
     for c in &mut scan.candidates {
-        c.linked.not_learned_files = c
+        c.linked.not_learned_evidence = c
             .files
             .iter()
-            .filter(|f| not_learned.contains(f))
-            .copied()
+            .filter_map(|hash| {
+                not_learned
+                    .get(hash)
+                    .map(|records| (*hash, records.clone()))
+            })
             .collect();
+        c.linked.not_learned_files = c.linked.not_learned_evidence.keys().copied().collect();
         for hash in &c.dimensions.files {
             if learning_files.contains(hash) {
                 c.dimensions.sources.insert(EvidenceSource::Learning);

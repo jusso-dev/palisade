@@ -351,17 +351,11 @@ fn learning_pauses_at_its_limits() {
     );
     let events = sink.events.lock().unwrap();
     assert_eq!(events.len(), 3, "two items and one over_limit");
-    assert_eq!(
-        events[2]
-            .learning
-            .as_ref()
-            .unwrap()
-            .reason
-            .as_ref()
-            .unwrap()
-            .as_str(),
-        "over_limit"
-    );
+    let paused = events[2].learning.as_ref().unwrap();
+    assert_eq!(paused.status, LearningStatus::NotLearned);
+    assert_eq!(paused.reason.as_ref().unwrap().as_str(), "over_limit");
+    assert_eq!(paused.location.as_str(), "protected");
+    assert!(paused.learn_as.is_none());
     drop(events);
     assert!(matches!(r.health(), Health::Degraded(m) if m.contains("paused")));
 

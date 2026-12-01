@@ -3687,3 +3687,68 @@ async fn inbox_requests_an_inventory_only_file_on_its_observed_device() {
     assert!(after["commands"].as_array().is_none_or(Vec::is_empty));
     env.running.shutdown().await;
 }
+
+#[tokio::test]
+async fn scoped_learning_rejections_survive_reconnect_and_are_isolated_by_device_group() {
+    use palisade_proto::comms::ingest::write_batch;
+    use palisade_server::enrol::EnrolStore as _;
+    use serde_json::json;
+
+    let env = start().await;
+    env.dev.publish(&audit_bundle(&"aa".repeat(32)), 3).unwrap();
+    let (local, device) = enrolled(&env, 31).await;
+    let (other, outsider) = enrolled(&env, 32).await;
+    let mut record = env.dev.store.device(outsider).unwrap();
+    record.group = "019a0000-0000-7000-8000-0000000000ee".parse().unwrap();
+    env.dev.store.add_device(record);
+    let hash = "cc".repeat(32);
+    let batch = |device, reason, location, revision| {
+        let ts = now();
+        let event = json!({
+            "schema_version":"1.5.0", "event_id": format!("019a0000-0000-7000-8000-{revision:012x}"),
+            "event_type":"learning.item", "category":"policy", "action":"learn", "mode":"learning",
+            "outcome":"info", "severity":3, "description":"Learning observation.", "ts":ts,
+            "clock_synced":true, "tenant_id":palisade_server::enrol::dev::DEV_TENANT,
+            "host":{"id":device}, "seq":0, "file":{"object_type":"executable","hashes":{"sha256":hash},
+                "path_normalised":r"C:\Users\u\Downloads\child.exe"},
+            "learning":{"status":"not_learned","reason":reason,"location":location,"count":1,
+                "first_seen":ts,"window_revision":revision}
+        });
+        write_batch([event.to_string().as_bytes()])
+    };
+    let local_batch = batch(device, "denied_location", "denied_user_profile", 7);
+    let foreign_batch = batch(outsider, "unknown_location", "unknown", 8);
+    for (mtls, body, field) in [
+        (local.clone(), &local_batch, "stored"),
+        (other, &foreign_batch, "stored"),
+        (local, &local_batch, "duplicates"),
+    ] {
+        let r = send(mtls, env.agent, &post("/v1/events", body))
+            .await
+            .unwrap();
+        assert_eq!(r.json()[field], 1, "{}", r.body);
+    }
+    let admin = || client(&env, None);
+    let r = send(admin(), env.admin, &post("/dev/v1/inbox/refresh", b""))
+        .await
+        .unwrap();
+    assert_eq!(r.json()["opened"], 1, "{}", r.body);
+    let r = send(
+        admin(),
+        env.admin,
+        &get_request("/dev/v1/inbox?kind=not_learned"),
+    )
+    .await
+    .unwrap();
+    let response = r.json();
+    let rows = response["items"].as_array().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["linked"]["not_learned_files"], json!([hash]));
+    assert_eq!(
+        rows[0]["linked"]["not_learned_evidence"],
+        json!({(hash): [{
+            "device":device,"reason":"denied_location","location":"denied_user_profile","window_revision":7
+        }]})
+    );
+    env.running.shutdown().await;
+}

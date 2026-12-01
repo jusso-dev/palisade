@@ -58,7 +58,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use palisade_policy::model::{
     Action as RuleAction, Metadata, PolicyDocument, Rule, RuleId, RuleMetadata, RuleSource,
 };
-use palisade_proto::events::{HostId, Sha256Hex, Timestamp, Uuid7};
+use palisade_proto::events::{HostId, Sha256Hex, Timestamp, Token, Uuid7};
 use serde::{Deserialize, Serialize};
 
 use crate::apps::FileFacts;
@@ -280,11 +280,27 @@ pub struct Dimensions {
     pub locations: BTreeSet<palisade_policy::model::LocationClass>,
 }
 
+/// The latest rejection of a file on one device in the inbox scope.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NotLearnedEvidence {
+    /// Source device.
+    pub device: HostId,
+    /// Agent's policy revision for this learning window, if reported.
+    pub window_revision: Option<u64>,
+    /// Location class reported by the agent.
+    pub location: Token,
+    /// Agent's reason, absent when the source event omitted it.
+    pub reason: Option<Token>,
+}
+
 /// File-linked learning, approval and recommendation records.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LinkedEvidence {
     /// Member files whose latest learning result on a scoped device was not learned.
     pub not_learned_files: BTreeSet<Sha256Hex>,
+    /// Rejection details by member hash and device, in device order.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub not_learned_evidence: BTreeMap<Sha256Hex, Vec<NotLearnedEvidence>>,
     /// Observed end-user approval request IDs from scoped events.
     pub related_request_ids: BTreeSet<Uuid7>,
     /// Recommendation review IDs currently held in the same group.

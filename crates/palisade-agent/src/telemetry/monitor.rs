@@ -231,18 +231,20 @@ impl<S: TelemetrySink> ProcessMonitor<S> {
         // The creator: the process that logged the event, when it is not
         // the recorded parent. The idle and system processes create
         // processes with no user-mode creator.
-        let creator =
-            if s.creator_pid != s.parent_pid && s.creator_pid != s.pid && s.creator_pid > 4 {
-                self.tree.alive_at(s.creator_pid, s.created).map(|p| p.key)
-            } else {
-                None
-            };
+        let different_creator =
+            s.creator_pid != s.parent_pid && s.creator_pid != s.pid && s.creator_pid > 4;
+        let creator = if different_creator {
+            self.tree.alive_at(s.creator_pid, s.created).map(|p| p.key)
+        } else {
+            None
+        };
         let enrichment = enricher.enrich(key);
         let mut info = ProcInfo::new(key, s.parent_pid, s.image_name.clone());
         info.sequence = s.sequence;
         info.machine = enrichment.machine;
         info.parent = parent;
         info.creator = creator;
+        info.unresolved_creator = different_creator && creator.is_none();
         info.image_path_normalised = self.normalise(&s.image_name);
         info.command_line = self
             .settings
@@ -566,6 +568,8 @@ mod tests {
         m.handle_decoded(KernelEvent::ProcessStart(start(14, 3, 10, 999)), &e);
         assert_eq!(m.tree().get(key(13, 3)).unwrap().creator, None);
         assert_eq!(m.tree().get(key(14, 3)).unwrap().creator, None);
+        assert!(!m.tree().get(key(13, 3)).unwrap().unresolved_creator);
+        assert!(m.tree().get(key(14, 3)).unwrap().unresolved_creator);
     }
 
     #[test]

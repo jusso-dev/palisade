@@ -414,10 +414,11 @@ fn session_context(user: Option<&User>) -> SessionContext {
 
 #[derive(Clone, Debug)]
 struct TrackedProcess {
-    image_path: String,
+    image_path: Arc<str>,
+    ancestors: Vec<Arc<str>>,
     token: Arc<super::tree::TokenFacts>,
     user: Option<User>,
-    learned: bool,
+    learned_revision: Option<u64>,
 }
 
 /// Result of evaluating one [`TelemetryEvent`].
@@ -608,18 +609,18 @@ impl ExecutionEvaluator {
             .unwrap_or(&process.image_path);
         let at = Timestamp::from_unix_micros(process.key.created.0).unwrap_or(Timestamp::MIN);
         let active = self.policy_cache.current();
-        let state = self.device_state(&active);
         let trusted_secs = self.trusted_now_secs();
+        let state = self.device_state(&active, trusted_secs);
+        let snap = active.policy();
+        let view = PolicyView {
+            snapshot: &snap,
+            state: &state,
+            revision: active.policy_version(),
+            trusted_now: trusted_secs,
+        };
 
         // Arm trigger-based learning windows before evaluating (#70).
         if let Some(learning) = &self.learning {
-            let snap = active.policy();
-            let view = PolicyView {
-                snapshot: &snap,
-                state: &state,
-                revision: active.policy_version(),
-                trusted_now: trusted_secs,
-            };
             learning.process_started(&view, path, &self.variables);
         }
 
@@ -627,15 +628,8 @@ impl ExecutionEvaluator {
         let mut context = user_context(&process.token, &active, state, trusted_secs);
         context.session = session_context(user.as_ref());
 
-        let (identity, bridged, decision) = self.resolve_and_evaluate(
-            &active,
-            path,
-            None,
-            ObjectType::Executable,
-            &context,
-            &state,
-            trusted_secs.is_some(),
-        );
+        let (identity, bridged, decision) =
+            self.resolve_and_evaluate(&active, path, None, ObjectType::Executable, &context, &view);
 
         let mut out = EvalOutput {
             events: Vec::new(),
@@ -644,36 +638,49 @@ impl ExecutionEvaluator {
         };
 
         // Feed learning recorder with full bridged facts (#70).
-        let mut learned = false;
+        let mut learned_revision = None;
+        let mut ancestors = Vec::new();
         if let Some(learning) = &self.learning {
-            let snap = active.policy();
-            let view = PolicyView {
-                snapshot: &snap,
-                state: &state,
-                revision: active.policy_version(),
-                trusted_now: trusted_secs,
-            };
+            // Follow the observed creator when it differs from the recorded
+            // parent. Each process retains this chain after its ancestors exit.
+            if !process.unresolved_creator
+                && let Some(key) = process.creator.as_ref().or_else(|| ancestry.first())
+                && let Some(parent) = self
+                    .processes
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .get(key)
+            {
+                ancestors = std::iter::once(&parent.image_path)
+                    .chain(&parent.ancestors)
+                    .take(palisade_core::platform::MAX_ANCESTRY)
+                    .cloned()
+                    .collect();
+            }
             let obs = Observation {
                 object_type: ObjectType::Executable,
                 facts: bridged.facts.clone(),
                 variables: self.variables.clone(),
                 user_sid: process.token.user_sid.clone(),
-                ancestors: None,
+                ancestors: Some(ancestors.iter().map(ToString::to_string).collect()),
                 loaded_by_learned: false,
                 at,
             };
-            let status = learning.observe(&view, &obs);
-            learned = status == Observed::Learned;
+            let (status, learned) = learning.record(&view, &obs, || {
+                decision.as_ref().is_some_and(Decision::learning_candidate)
+            });
+            learned_revision = learned.then_some(view.revision);
             out.learning = Some(status);
         }
 
         self.track_process(
             process.key,
             TrackedProcess {
-                image_path: path.to_owned(),
+                image_path: Arc::from(path),
+                ancestors,
                 token: Arc::new(process.token.clone()),
                 user: user.clone(),
-                learned,
+                learned_revision,
             },
         );
 
@@ -775,8 +782,15 @@ impl ExecutionEvaluator {
         };
 
         let active = self.policy_cache.current();
-        let state = self.device_state(&active);
         let trusted_secs = self.trusted_now_secs();
+        let state = self.device_state(&active, trusted_secs);
+        let snap = active.policy();
+        let view = PolicyView {
+            snapshot: &snap,
+            state: &state,
+            revision: active.policy_version(),
+            trusted_now: trusted_secs,
+        };
         let reported_sid = load
             .user
             .as_deref()
@@ -803,34 +817,33 @@ impl ExecutionEvaluator {
             None
         };
 
-        let (_identity, bridged, decision) = self.resolve_and_evaluate(
-            &active,
-            path,
-            pe_hint,
-            object_type,
-            &context,
-            &state,
-            trusted_secs.is_some(),
-        );
+        let (_identity, bridged, decision) =
+            self.resolve_and_evaluate(&active, path, pe_hint, object_type, &context, &view);
 
         if let Some(learning) = &self.learning {
-            let snap = active.policy();
-            let view = PolicyView {
-                snapshot: &snap,
-                state: &state,
-                revision: active.policy_version(),
-                trusted_now: trusted_secs,
-            };
             let obs = Observation {
                 object_type,
                 facts: bridged.facts.clone(),
                 variables: self.variables.clone(),
+                loaded_by_learned: tracked.as_ref().is_some_and(|p| {
+                    p.learned_revision == Some(view.revision) && user_sid == p.token.user_sid
+                }),
                 user_sid,
-                ancestors: tracked.as_ref().map(|p| vec![p.image_path.clone()]),
-                loaded_by_learned: tracked.as_ref().is_some_and(|p| p.learned),
+                ancestors: tracked.as_ref().map(|p| {
+                    std::iter::once(&p.image_path)
+                        .chain(&p.ancestors)
+                        .map(ToString::to_string)
+                        .collect()
+                }),
                 at,
             };
-            out.learning = Some(learning.observe(&view, &obs));
+            out.learning = Some(
+                learning
+                    .record(&view, &obs, || {
+                        decision.as_ref().is_some_and(Decision::learning_candidate)
+                    })
+                    .0,
+            );
         }
 
         if let Some(ref dec) = decision
@@ -851,7 +864,6 @@ impl ExecutionEvaluator {
         out
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn resolve_and_evaluate(
         &self,
         active: &Active,
@@ -859,15 +871,16 @@ impl ExecutionEvaluator {
         pe_hint: Option<(u32, u32)>,
         object_type: ObjectType,
         context: &EvaluationContext,
-        state: &DeviceState,
-        trusted: bool,
+        view: &PolicyView<'_>,
     ) -> (
         Option<FileIdentity>,
         crate::facts::Bridged,
         Option<Decision>,
     ) {
         self.counters.evaluated.fetch_add(1, Ordering::Relaxed);
-        let snap = active.policy();
+        let state = view.state;
+        let trusted = view.trusted_now.is_some();
+        let snap = view.snapshot;
         let settings = &snap.policy().document().policy.settings;
         let Ok(admin_sids) = admin_sids_from_policy(settings) else {
             // Fail closed if policy has a malformed admin SID.
@@ -894,11 +907,13 @@ impl ExecutionEvaluator {
             .filter(|key| !key.is_weak());
         // Mounts can change while the file's strong version stays the same.
         // Keep checking that version on every open, but sample volume facts anew.
-        let refresh_volume = snap
-            .evaluator()
-            .required_facts()
-            .reads
-            .intersects(FactSet::VOLUME);
+        let collecting = self.learning.as_ref().is_some_and(|r| r.open(view));
+        let refresh_volume = collecting
+            || snap
+                .evaluator()
+                .required_facts()
+                .reads
+                .intersects(FactSet::VOLUME);
         let cache_key =
             version
                 .as_ref()
@@ -919,16 +934,31 @@ impl ExecutionEvaluator {
                 .get(key)
         });
         let mut dirty = cached.is_none();
+        // A policy without hash rules may decide at Stat. Learning still
+        // needs a content identity for upload and fresh location evidence.
+        let mut initial = Tiers::only(Tier::Stat);
+        if collecting {
+            initial.insert(Tier::Hash);
+            initial.insert(Tier::Context);
+            if snap
+                .policy()
+                .document()
+                .policy
+                .mode_options
+                .learning
+                .as_ref()
+                .is_some_and(|scope| scope.signed_only)
+            {
+                initial.insert(Tier::Classify);
+                initial.insert(Tier::Trust);
+            }
+        }
         let (mut have_tiers, mut identity) = match cached {
             Some((tiers, id)) => (tiers, Some(id)),
             None => (
-                Tiers::only(Tier::Stat),
-                self.identifier.identify_version(
-                    path,
-                    Tiers::only(Tier::Stat),
-                    &admin_sids,
-                    version.as_ref(),
-                ),
+                initial,
+                self.identifier
+                    .identify_version(path, initial, &admin_sids, version.as_ref()),
             ),
         };
         let adapter = EngineClockAdapter {
@@ -996,11 +1026,15 @@ impl ExecutionEvaluator {
         (identity, bridged, decision)
     }
 
-    fn device_state(&self, active: &Active) -> DeviceState {
-        if let Some(mode) = &self.mode {
-            return mode.device_state();
+    fn device_state(&self, active: &Active, trusted: Option<i64>) -> DeviceState {
+        let snapshot = active.policy();
+        let policy = &snapshot.policy().document().policy;
+        if let Some(controller) = &self.mode {
+            return controller.observation_state(policy, trusted);
         }
-        DeviceState::of(&active.policy().policy().document().policy)
+        let mut state = DeviceState::of(policy);
+        state.mode = palisade_policy::mode::time_box::base_mode(policy, trusted).0;
+        state
     }
 
     fn trusted_now_secs(&self) -> Option<i64> {

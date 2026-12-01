@@ -17,7 +17,7 @@
 //!    rule blocks, a mandatory blocklist above all, is never learned.
 //! 3. The scope and the location rules sort it: out of scope (dropped),
 //!    learned, or not learned with a reason.
-//! 4. Each distinct file (by SHA-256, else path) is reported once per
+//! 4. Each distinct file and assessment (by SHA-256, else path) is reported once per
 //!    window as a `learning.item` event; later sightings only count.
 //!    A library loaded by a learned process is in scope too
 //!    (`capture_modules`), but still goes through the location rules.
@@ -156,7 +156,7 @@ struct Window {
     scope: Option<Arc<CompiledScope>>,
     trigger: TriggerState,
     /// Every item reported in the window, with its count.
-    items: BTreeMap<String, u64>,
+    items: BTreeMap<(String, Assessment), u64>,
     /// Items learned in the window, by path, for `capture_modules`.
     learned_paths: BTreeSet<String>,
     reported: u64,
@@ -247,18 +247,41 @@ impl LearningRecorder {
         }
     }
 
+    /// Whether the recorder needs identity and location facts for this window.
+    pub(crate) fn open(&self, view: &PolicyView<'_>) -> bool {
+        if view.state.mode != Mode::Learning {
+            return false;
+        }
+        let mut w = self.lock();
+        self.sync(&mut w, view);
+        w.scope
+            .as_ref()
+            .is_some_and(|s| w.trigger.open(s, view.trusted_now))
+    }
+
     /// Records one execution or image load (see the module docs).
     pub fn observe(&self, view: &PolicyView<'_>, o: &Observation) -> Observed {
+        self.record(view, o, || is_candidate(view, o)).0
+    }
+
+    /// The live caller supplies its decision, including token and session context.
+    /// The second result tracks this process instance even on a repeat sighting.
+    pub(crate) fn record(
+        &self,
+        view: &PolicyView<'_>,
+        o: &Observation,
+        candidate: impl FnOnce() -> bool,
+    ) -> (Observed, bool) {
         let mut w = self.lock();
         self.sync(&mut w, view);
         let Some(scope) = w.scope.clone() else {
-            return Observed::Skipped;
+            return (Observed::Skipped, false);
         };
-        if view.state.mode != Mode::Learning || !w.trigger.open(&scope, view.trusted_now) {
-            return Observed::Skipped;
-        }
-        if !is_candidate(view, o) {
-            return Observed::Skipped;
+        if view.state.mode != Mode::Learning
+            || !w.trigger.open(&scope, view.trusted_now)
+            || !candidate()
+        {
+            return (Observed::Skipped, false);
         }
         let candidate = Candidate {
             object_type: o.object_type,
@@ -276,27 +299,22 @@ impl LearningRecorder {
             scope.assess(&candidate)
         };
         if assessment == Assessment::OutOfScope {
-            return Observed::OutOfScope;
+            return (Observed::OutOfScope, false);
         }
-        let key = item_key(&o.facts);
+        let key = (item_key(&o.facts), assessment);
         if let Some(n) = w.items.get_mut(&key) {
             *n = n.saturating_add(1);
-            return Observed::Seen;
+            return (
+                Observed::Seen,
+                matches!(assessment, Assessment::Learn { .. }),
+            );
         }
         if w.paused {
-            return Observed::OverLimit;
+            return (Observed::OverLimit, false);
         }
         if self.over_limit(&mut w, view.trusted_now) {
             w.paused = true;
-            let event = item_event(
-                view.revision,
-                o,
-                &Assessment::NotLearned {
-                    reason: NotLearnedReason::NoIdentity,
-                    location: palisade_policy::learning::Location::Unknown,
-                },
-                Some("over_limit"),
-            );
+            let event = item_event(view.revision, o, &assessment, Some("over_limit"));
             if let Some(e) = event
                 && !self.sink.offer(e)
             {
@@ -308,14 +326,14 @@ impl LearningRecorder {
                 reported = w.reported,
                 "learning paused at its item limit"
             );
-            return Observed::OverLimit;
+            return (Observed::OverLimit, false);
         }
         let Some(event) = item_event(view.revision, o, &assessment, None) else {
-            return Observed::Dropped;
+            return (Observed::Dropped, false);
         };
         if !self.sink.offer(event) {
             w.dropped = w.dropped.saturating_add(1);
-            return Observed::Dropped;
+            return (Observed::Dropped, false);
         }
         w.items.insert(key, 1);
         w.reported = w.reported.saturating_add(1);
@@ -327,10 +345,10 @@ impl LearningRecorder {
                 if let Some(p) = &o.facts.path {
                     w.learned_paths.insert(p.path.as_str().to_lowercase());
                 }
-                Observed::Learned
+                (Observed::Learned, true)
             }
-            Assessment::NotLearned { reason, .. } => Observed::NotLearned(reason),
-            Assessment::OutOfScope => Observed::OutOfScope,
+            Assessment::NotLearned { reason, .. } => (Observed::NotLearned(reason), false),
+            Assessment::OutOfScope => (Observed::OutOfScope, false),
         }
     }
 
@@ -386,7 +404,12 @@ impl LearningRecorder {
     /// Items reported in the current window, and how often each was seen.
     #[must_use]
     pub fn items(&self) -> BTreeMap<String, u64> {
-        self.lock().items.clone()
+        let mut counts = BTreeMap::<String, u64>::new();
+        for ((key, _), count) in &self.lock().items {
+            let total = counts.entry(key.clone()).or_default();
+            *total = total.saturating_add(*count);
+        }
+        counts
     }
 }
 
@@ -446,7 +469,10 @@ fn item_event(
         ),
         Assessment::OutOfScope => return None,
     };
-    let why = reason.or(why);
+    let (status, learn_as, why) = match reason {
+        Some(hold) => (LearningStatus::NotLearned, None, Some(hold)),
+        None => (status, learn_as, why),
+    };
     let description = match status {
         LearningStatus::Learned => "A file was learned during a learning window.",
         LearningStatus::NotLearned => {

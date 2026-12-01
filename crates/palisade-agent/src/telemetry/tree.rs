@@ -119,6 +119,8 @@ pub struct ProcInfo {
     /// The process that created it, when that is not the recorded parent
     /// (re-parenting, or parent process ID spoofing).
     pub creator: Option<ProcessKey>,
+    /// The start identified a different creator PID but its incarnation was unknown.
+    pub unresolved_creator: bool,
     /// The machine type and emulation state observed on the process handle.
     pub machine: Option<palisade_core::platform::ProcessMachine>,
     /// The image path as the OS reported it (usually an NT device path).
@@ -159,6 +161,7 @@ impl ProcInfo {
             parent_pid,
             parent: None,
             creator: None,
+            unresolved_creator: false,
             image_path,
             image_path_normalised: None,
             command_line: CommandLine::Unavailable,

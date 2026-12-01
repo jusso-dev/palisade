@@ -1639,6 +1639,17 @@ fn learning_and_request_events_link_to_one_subject_without_inventing_executions(
     let item = &refreshed(&[], &scan, at(DAY_SECS)).items[0];
     assert_eq!(item.kind, Kind::NotLearned);
     assert_eq!(item.linked.related_request_ids, [uuid(999)].into());
+    let rejection = &item.linked.not_learned_evidence[&sha(1)][0];
+    assert_eq!(rejection.location.as_str(), "unknown");
+    assert_eq!(rejection.reason, None);
+    assert_eq!(rejection.window_revision, None);
+    let mut previous = serde_json::to_value(&item.linked).unwrap();
+    previous
+        .as_object_mut()
+        .unwrap()
+        .remove("not_learned_evidence");
+    let previous: LinkedEvidence = serde_json::from_value(previous).unwrap();
+    assert!(previous.not_learned_evidence.is_empty());
     assert_eq!(
         item.dimensions.sources,
         [
@@ -1663,6 +1674,7 @@ fn learning_and_request_events_link_to_one_subject_without_inventing_executions(
     let mut next = run_scan(&ev, None, at(2 * DAY_SECS));
     context::link_events(&mut next, &[newer, learning]);
     assert_eq!(next.candidates[0].kind, Kind::Unmanaged);
+    assert!(next.candidates[0].linked.not_learned_evidence.is_empty());
 }
 
 #[test]

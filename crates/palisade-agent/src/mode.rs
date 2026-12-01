@@ -277,6 +277,18 @@ impl ModeController {
         self.lock().device
     }
 
+    /// The state for an observation of the active policy. Keep startup
+    /// enforcement until the first tick, then sample the signed time box
+    /// directly so an observation need not wait for the reporting timer.
+    pub(crate) fn observation_state(&self, policy: &Policy, trusted: Option<i64>) -> DeviceState {
+        let controller = self.lock();
+        let mut state = controller.device;
+        if controller.applied.is_some() {
+            state.mode = time_box::base_mode(policy, trusted).0;
+        }
+        state
+    }
+
     /// What check-in reports. `None` before the first tick.
     #[must_use]
     pub fn report(&self) -> Option<ModeReport> {

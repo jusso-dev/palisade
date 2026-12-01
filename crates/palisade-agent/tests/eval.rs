@@ -18,7 +18,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use arc_swap::ArcSwap;
@@ -96,18 +96,18 @@ impl Drop for TempDir {
 }
 
 #[derive(Debug)]
-struct FixedTestClock {
+struct TestClock {
     utc: i64,
-    mono: u64,
+    mono: AtomicU64,
 }
 
-impl Clock for FixedTestClock {
+impl Clock for TestClock {
     fn now_utc(&self) -> UtcTime {
         UtcTime(self.utc)
     }
 
     fn monotonic(&self) -> MonotonicTime {
-        MonotonicTime(self.mono)
+        MonotonicTime(self.mono.load(Ordering::Relaxed))
     }
 }
 
@@ -441,9 +441,9 @@ fn live_evaluation_refreshes_media_mounted_in_a_folder() {
     let eval = ExecutionEvaluator::new(
         cache,
         id.clone(),
-        Arc::new(FixedTestClock {
+        Arc::new(TestClock {
             utc: Y2030_MICROS,
-            mono: 1_000_000,
+            mono: AtomicU64::new(1_000_000),
         }),
         VolumeMap::new(),
         // Deliberately stale ambient roots must never restore missing or moved media.
@@ -524,9 +524,9 @@ fn live_execution_path_evaluates_signer_spki_end_to_end_and_caches_tiers() {
     ident.add(other_path, p384_img, Some(p384_root));
     let ident = Arc::new(ident);
 
-    let clock = Arc::new(FixedTestClock {
+    let clock = Arc::new(TestClock {
         utc: Y2030_MICROS,
-        mono: 1_000_000,
+        mono: AtomicU64::new(1_000_000),
     });
     let eval = Arc::new(ExecutionEvaluator::new(
         cache,
@@ -645,6 +645,7 @@ fn learning_mode_propagates_learned_process_to_loaded_libraries_and_detects_imag
     let mut doc = PolicyBuilder::new().mode(Mode::Learning).build();
     doc.policy.mode_options = ModeOptions {
         learning: Some(LearningScope {
+            paths: vec![r"C:\Program Files\App\app.exe".into()],
             capture_modules: true,
             ..LearningScope::default()
         }),
@@ -662,9 +663,9 @@ fn learning_mode_propagates_learned_process_to_loaded_libraries_and_detects_imag
     ident.add(dll_path, dll_img, Some(dll_root));
     ident.add(rogue_path, app_img, Some(rsa_root));
 
-    let clock = Arc::new(FixedTestClock {
+    let clock = Arc::new(TestClock {
         utc: Y2030_MICROS,
-        mono: 1_000_000,
+        mono: AtomicU64::new(1_000_000),
     });
     let trusted = Arc::new(TrustedTime::new());
     trusted.anchor(
@@ -682,13 +683,21 @@ fn learning_mode_propagates_learned_process_to_loaded_libraries_and_detects_imag
             Arc::new(ident),
             clock,
             VolumeMap::new(),
-            PathVariables::new(),
+            PathVariables::new().with(
+                palisade_policy::facts::PathVariable::ProgramFiles,
+                &[r"C:\Program Files"],
+            ),
         )
         .with_trusted_time(trusted)
         .with_learning(learning),
     );
     let sink = EvaluatingSink::new(eval.clone(), intake);
 
+    // A second instance of the same executable is a repeat sighting.
+    assert!(sink.offer(TelemetryEvent::ProcessStart {
+        process: Box::new(proc_info(41, app_path)),
+        ancestry: Vec::new(),
+    }));
     let proc = proc_info(42, app_path);
     let proc_key = proc.key;
     assert!(sink.offer(TelemetryEvent::ProcessStart {
@@ -737,19 +746,160 @@ fn learning_mode_propagates_learned_process_to_loaded_libraries_and_detects_imag
     assert_eq!(eval.counters().image_mismatches.load(Ordering::Relaxed), 1);
     assert_eq!(eval.counters().parent_spoofs.load(Ordering::Relaxed), 1);
 
-    let mut learning_items = 0usize;
+    let mut learned_paths = Vec::new();
     let mut tamper_events = 0usize;
     while let Some(ev) = outlet.recv(Duration::from_millis(5)) {
         if ev.event_type == EventType::LearningItem {
-            learning_items += 1;
+            assert_eq!(
+                ev.learning.unwrap().status,
+                palisade_proto::events::LearningStatus::Learned
+            );
+            learned_paths.push(
+                ev.file
+                    .unwrap()
+                    .path_normalised
+                    .unwrap()
+                    .as_str()
+                    .to_owned(),
+            );
         }
         if ev.event_type == EventType::AgentTamper {
             tamper_events += 1;
         }
     }
-    assert!(
-        learning_items >= 2,
-        "expected app + library learning items, got {learning_items}"
-    );
+    assert_eq!(learned_paths, [app_path, dll_path]);
     assert_eq!(tamper_events, 2);
+}
+
+#[test]
+fn scoped_learning_tracks_setup_descendants_until_the_signed_window_expires() {
+    check_scoped_window(3600);
+}
+
+#[test]
+fn scoped_learning_repeated_triggers_cannot_extend_the_session() {
+    check_scoped_window(300);
+}
+
+fn check_scoped_window(duration: u32) {
+    use palisade_agent::learning::Observed;
+    use palisade_agent::mode::{LogModeSink, ModeController};
+    use palisade_policy::learning::NotLearnedReason;
+    use palisade_policy::model::{
+        LearningTrigger, ModeTimeBox, ProcessScope, Timestamp as Seconds,
+    };
+
+    const SETUP: &str = r"C:\Users\u\AppData\Local\Programs\setup.exe";
+    const CHILD: &str = r"C:\Users\u\Downloads\child.exe";
+    let mut doc = PolicyBuilder::new().mode(Mode::Enforce).build();
+    doc.policy.mode_options.time_box = Some(ModeTimeBox {
+        mode: Mode::Learning,
+        from: Seconds(Y2030_SECS),
+        until: Seconds(Y2030_SECS + 900),
+        reason: "install test".into(),
+        ticket: None,
+    });
+    doc.policy.mode_options.learning = Some(LearningScope {
+        processes: vec![ProcessScope {
+            path: SETUP.into(),
+            descendants: true,
+        }],
+        triggers: vec![LearningTrigger::ProcessStart(SETUP.into())],
+        post_trigger_secs: Some(duration),
+        ..LearningScope::default()
+    });
+    let dir = TempDir::new("learning-session");
+    let cache = activate_policy(dir.path(), doc, 7);
+    let clock = Arc::new(TestClock {
+        utc: Y2030_MICROS,
+        mono: AtomicU64::new(0),
+    });
+    let mode = Arc::new(ModeController::new(clock.clone(), Arc::new(LogModeSink)));
+    let anchor = |offset| {
+        mode.anchor(Timestamp::from_unix_micros(Y2030_MICROS + offset * 1_000_000_i64).unwrap())
+    };
+    let mut ident = SyntheticFileIdentifier::new();
+    // Identical content gets a distinct assessment when run from Downloads.
+    for path in [SETUP, CHILD] {
+        ident.add(path, b"same file".to_vec(), None);
+    }
+    let (intake, outlet) = channel(16, 16);
+    let eval = ExecutionEvaluator::new(
+        cache.clone(),
+        Arc::new(ident),
+        clock.clone(),
+        VolumeMap::new(),
+        PathVariables::new(),
+    )
+    .with_mode(mode.clone())
+    .with_learning(Arc::new(LearningRecorder::new(
+        Arc::new(intake),
+        Limits::default(),
+    )));
+    let start = |process, ancestry| {
+        eval.evaluate_event(&TelemetryEvent::ProcessStart {
+            process: Box::new(process),
+            ancestry,
+        })
+        .learning
+        .unwrap()
+    };
+    let root = proc_info(10, SETUP).key;
+    assert_eq!(start(proc_info(10, SETUP), vec![]), Observed::Skipped);
+    anchor(0);
+    mode.tick(&cache);
+    assert_eq!(start(proc_info(11, CHILD), vec![root]), Observed::Skipped);
+    assert_eq!(start(proc_info(10, SETUP), vec![]), Observed::Learned);
+    assert_eq!(start(proc_info(12, CHILD), vec![]), Observed::OutOfScope);
+    let reused_pid = ProcessKey {
+        created: UtcTime(root.created.0 - 1),
+        ..root
+    };
+    assert_eq!(
+        start(proc_info(13, CHILD), vec![reused_pid]),
+        Observed::OutOfScope
+    );
+    let mut other_creator = proc_info(19, CHILD);
+    other_creator.creator = Some(proc_info(12, CHILD).key);
+    assert_eq!(start(other_creator, vec![root]), Observed::OutOfScope);
+    let mut unknown_creator = proc_info(20, CHILD);
+    unknown_creator.unresolved_creator = true;
+    assert_eq!(start(unknown_creator, vec![root]), Observed::OutOfScope);
+    mode.invalidate();
+    assert_eq!(start(proc_info(14, CHILD), vec![root]), Observed::Skipped);
+    let end = i64::from(duration).min(900);
+    anchor(end - 1);
+    assert_eq!(start(proc_info(10, SETUP), vec![]), Observed::Seen);
+    assert_eq!(
+        start(proc_info(15, CHILD), vec![root]),
+        Observed::NotLearned(NotLearnedReason::DeniedLocation)
+    );
+    assert_eq!(start(proc_info(16, CHILD), vec![root]), Observed::Seen);
+    eval.evaluate_event(&TelemetryEvent::ProcessStop {
+        process: Box::new(proc_info(10, SETUP)),
+    });
+    let child = proc_info(15, CHILD).key;
+    assert_eq!(
+        start(proc_info(21, CHILD), vec![child, root]),
+        Observed::Seen
+    );
+    // Cross the exclusive deadline offline, without a mode tick.
+    clock.mono.store(1_000_000, Ordering::Relaxed);
+    assert_eq!(mode.device_state().mode, Mode::Learning);
+    assert_eq!(start(proc_info(10, SETUP), vec![]), Observed::Skipped);
+    assert_eq!(start(proc_info(17, CHILD), vec![root]), Observed::Skipped);
+    anchor(end + 1);
+    assert_eq!(start(proc_info(18, SETUP), vec![]), Observed::Skipped);
+    let app = outlet.recv(Duration::ZERO).unwrap();
+    let rejected = outlet.recv(Duration::ZERO).unwrap();
+    assert!(outlet.recv(Duration::ZERO).is_none());
+    assert_eq!(rejected.validate(), Ok(()));
+    let file = rejected.file.unwrap();
+    assert!(file.hashes.sha256.is_some());
+    assert_eq!(file.hashes.sha256, app.file.unwrap().hashes.sha256);
+    let learning = rejected.learning.unwrap();
+    assert_eq!(learning.window_revision, Some(7));
+    assert_eq!(learning.reason.unwrap().as_str(), "denied_location");
+    assert_eq!(learning.location.as_str(), "denied_user_profile");
+    assert_eq!(learning.ancestry.as_slice()[0].as_str(), SETUP);
 }

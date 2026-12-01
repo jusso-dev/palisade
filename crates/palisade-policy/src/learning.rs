@@ -159,7 +159,7 @@ impl Location {
 }
 
 /// What to do with one candidate.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Assessment {
     /// Outside the scope's filters: neither learned nor queued.
@@ -499,16 +499,15 @@ impl CompiledScope {
 /// Where learning stands after triggers, at trusted time.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize)]
 pub struct TriggerState {
-    /// When a trigger last fired, in trusted seconds.
+    /// When the first trigger fired for this window, in trusted seconds.
     pub fired_at: Option<i64>,
 }
 
 impl TriggerState {
-    /// Records that a trigger fired at trusted time `now`. Without trusted
-    /// time nothing is recorded.
+    /// Opens an armed window once. Further matching events cannot move its deadline.
     pub const fn fire(&mut self, now: Option<i64>) {
-        if let Some(t) = now {
-            self.fired_at = Some(t);
+        if self.fired_at.is_none() {
+            self.fired_at = now;
         }
     }
 
