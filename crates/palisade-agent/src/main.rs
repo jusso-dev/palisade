@@ -37,7 +37,7 @@ fn main() -> ExitCode {
         Mode::Simulate => simulate(&args),
         Mode::Status => status(args.json),
         Mode::ShowConfig => show_config(&args),
-        Mode::Explain => explain_cmd(&args),
+        Mode::Explain | Mode::ExplainPid(_) => explain_cmd(&args),
         Mode::PolicyImport => policy_import_cmd(&args),
         Mode::SupportBundle => support_bundle(&args),
         Mode::StashToken => stash(&args),
@@ -120,18 +120,32 @@ fn show_config(args: &cli::Args) -> ExitCode {
     }
 }
 
-/// `--explain <file> [--json]`: explains what the active policy decides for a file (#61, #67).
+/// Explains the active policy for a file or running Windows PID (#61, #67).
 fn explain_cmd(args: &cli::Args) -> ExitCode {
     use palisade_agent::policy_cache::trace_store::DecisionTraceStore;
     use palisade_agent::{admin, health};
     use palisade_proto::events::Timestamp;
 
+    #[cfg(not(windows))]
+    if matches!(args.mode, Mode::ExplainPid(_)) {
+        eprintln!("palisade-agent: process ID explanations require Windows");
+        return ExitCode::FAILURE;
+    }
+    #[cfg(windows)]
+    let pid_request = if let Mode::ExplainPid(pid) = args.mode {
+        match admin::PidExplanation::authorize(pid) {
+            Ok(reader) => Some(reader),
+            Err(error) => {
+                eprintln!("palisade-agent: {error}");
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        None
+    };
     let config = match admin_config(args) {
         Ok(loaded) => loaded.config,
         Err(code) => return code,
-    };
-    let Some(file_path) = &args.bundle else {
-        return ExitCode::from(2);
     };
     let now = Timestamp::from_unix_micros(admin::now_micros()).unwrap_or(Timestamp::MIN);
     let data_dir = health::data_dir(|k| std::env::var(k).ok());
@@ -143,6 +157,13 @@ fn explain_cmd(args: &cli::Args) -> ExitCode {
         }
     };
     let active = cache.current();
+    #[cfg(windows)]
+    if let Some(request) = pid_request {
+        return print_explanation(request.explain(&active, args.user.as_ref(), now, args.json));
+    }
+    let Some(file_path) = &args.bundle else {
+        return ExitCode::from(2);
+    };
     let result = if let Some(user) = &args.user {
         admin::explain_for_user(file_path, &active, user, now, args.json)
     } else {
@@ -158,6 +179,10 @@ fn explain_cmd(args: &cli::Args) -> ExitCode {
             args.json,
         )
     };
+    print_explanation(result)
+}
+
+fn print_explanation(result: Result<String, String>) -> ExitCode {
     match result {
         Ok(out) => {
             print!("{out}");

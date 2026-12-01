@@ -22,6 +22,7 @@ mod registry;
 
 pub use fs::{WindowsFile, WindowsFileSystem};
 pub use identity::WindowsIdentity;
+pub(crate) use process::DiagnosticProcesses;
 pub use process::WindowsProcesses;
 pub use registry::{WindowsRegistry, domain, hostname, os_version};
 

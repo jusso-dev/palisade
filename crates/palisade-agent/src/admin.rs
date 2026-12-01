@@ -29,6 +29,10 @@
 #![forbid(unsafe_code)]
 
 mod bundle_output;
+#[cfg(any(windows, test))]
+pub(crate) mod explain_process;
+#[cfg(windows)]
+pub use explain_process::PidExplanation;
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -373,7 +377,15 @@ pub fn explain_and_record(
     now: palisade_proto::events::Timestamp,
     json: bool,
 ) -> Result<String, String> {
-    explain(file_path, active, traces, data_dir, now, json, None)
+    explain(
+        file_path,
+        active,
+        traces,
+        data_dir,
+        now,
+        json,
+        &ExplainSubject::default(),
+    )
 }
 
 /// Previews the file for the specified user SID. This hypothetical evaluation
@@ -388,7 +400,15 @@ pub fn explain_for_user(
     now: palisade_proto::events::Timestamp,
     json: bool,
 ) -> Result<String, String> {
-    explain(file_path, active, None, None, now, json, Some(user))
+    let mut subject = ExplainSubject::default();
+    subject.context.user.sid = Some(user.to_string());
+    explain(file_path, active, None, None, now, json, &subject)
+}
+
+#[derive(Default)]
+struct ExplainSubject {
+    context: palisade_policy::context::EvaluationContext,
+    process: Option<palisade_core::platform::ProcessKey>,
 }
 
 fn explain(
@@ -398,12 +418,11 @@ fn explain(
     data_dir: Option<&Path>,
     now: palisade_proto::events::Timestamp,
     json: bool,
-    user: Option<&palisade_proto::events::Sid>,
+    subject: &ExplainSubject,
 ) -> Result<String, String> {
     use crate::policy_cache::trace_store::{DecisionTraceStore, StoredTrace, TraceMeta};
     use palisade_core::path::VolumeMap;
     use palisade_fileid::identity::{IdentityContext, Tiers, identify};
-    use palisade_policy::context::EvaluationContext;
     use palisade_policy::decision::TraceId;
     use palisade_policy::evaluate::Subject;
     use palisade_policy::facts::PathVariables;
@@ -423,23 +442,25 @@ fn explain(
         .map_err(|e| format!("cannot identify {}: {e}", file_path.display()))?;
     let volumes = VolumeMap::default();
     let bridged = crate::facts::from_identity(&identity, &volumes);
-    let object_type = infer_object_type(file_path);
+    let object_type = if subject.process.is_some() {
+        palisade_policy::model::ObjectType::Executable
+    } else {
+        infer_object_type(file_path)
+    };
 
     let tracer = Tracer::new(validated).map_err(|e| format!("cannot build policy tracer: {e}"))?;
     let variables = PathVariables::default();
-    let mut eval_ctx = EvaluationContext::default();
-    eval_ctx.user.sid = user.map(ToString::to_string);
     let device_state = DeviceState::of(policy);
-    let subject = Subject {
+    let inputs = Subject {
         object_type,
         facts: &bridged.facts,
         variables: &variables,
-        context: &eval_ctx,
+        context: &subject.context,
     };
     let mut options = TraceOptions::at(TraceLevel::Full);
     options.bundle_hash = active.bundle_sha256().map(|h| h.to_string());
     let trace = tracer.trace(
-        &subject,
+        &inputs,
         &ObjectExtras::default(),
         &device_state,
         TraceId([0u8; 16]),
@@ -488,6 +509,9 @@ fn explain(
             "trace": trace,
             "recent_traces": recent,
         });
+        if let Some(key) = subject.process {
+            payload["process"] = serde_json::json!({"pid":key.pid,"created_us":key.created.0});
+        }
         crate::policy_cache::trace_store::redact_json_value(&mut payload, &r);
         let raw = serde_json::to_string_pretty(&payload)
             .map_err(|e| format!("serialise explain output: {e}"))?;
@@ -497,6 +521,13 @@ fn explain(
     let doc = explain(&trace, Verbosity::Detailed);
     let rendered = render_text(&doc, &Catalog::english());
     let mut out = String::new();
+    if let Some(key) = subject.process {
+        let _ = writeln!(
+            out,
+            "process:        {} (created {} µs since Unix epoch)",
+            key.pid, key.created.0
+        );
+    }
     let _ = writeln!(out, "file:           {}", r.redact(&path_str));
     if let Some(hash) = sha256 {
         let _ = writeln!(out, "sha256:         {hash}");

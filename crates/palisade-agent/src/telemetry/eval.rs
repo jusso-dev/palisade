@@ -329,7 +329,7 @@ fn missing_tiers(have: Tiers, want: Tiers) -> Tiers {
 
 /// Preserve the OS token's deny-only flags for scope checks. Cloud facts
 /// retain the directory sync timestamp and are never refreshed by a logon.
-fn user_context(
+pub(crate) fn user_context(
     facts: &super::tree::TokenFacts,
     active: &Active,
     state: DeviceState,

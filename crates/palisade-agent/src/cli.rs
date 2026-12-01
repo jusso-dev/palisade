@@ -15,7 +15,7 @@ Usage: palisade-agent (--console | --service) [--config <path>]
        palisade-agent --seal-image
        palisade-agent --unlock-stop=<token> | --unlock-uninstall=<token>
        palisade-agent --status [--json] | --show-config [--config <path>]
-       palisade-agent --explain <file> [--user <sid>] [--json] [--config <path>]
+       palisade-agent --explain <file|pid> [--user <sid>] [--json] [--config <path>]
        palisade-agent --policy-import <bundle> [--config <path>]
        palisade-agent --support-bundle <dir> [--config <path>]
        palisade-agent --help | --version
@@ -48,8 +48,9 @@ Modes:
                      minute) and exit 0 healthy, 1 degraded, 3 unhealthy
                      or unprotected, 4 unknown (no recent check).
   --show-config      Print the effective configuration, secrets redacted.
-  --explain <file>   Explain what the active policy decides for <file>,
-                     including matching rules and recent 24h traces (#61, #67).
+  --explain <file|pid>
+                     Explain a file or a running Windows process. A bare
+                     decimal selects a PID. Use a path for a numeric filename.
   --policy-import <bundle>
                      Verify and activate an offline signed policy bundle (#61).
   --support-bundle <dir>
@@ -96,6 +97,8 @@ pub enum Mode {
     ShowConfig,
     /// Explain what the policy decides for one file (#61, #67).
     Explain,
+    /// Evaluate the image of a running Windows process.
+    ExplainPid(u32),
     /// Verify and activate an offline signed policy bundle (#61).
     PolicyImport,
     /// Write a support bundle (#67).
@@ -147,12 +150,15 @@ pub enum CliError {
     BadUnlockToken,
     /// The user supplied to explain was not a valid SID.
     BadUserSid,
+    /// A decimal subject is outside the supported Windows PID range.
+    BadPid,
 }
 
 impl fmt::Display for CliError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::BadUserSid => f.write_str("--user requires a valid Windows SID"),
+            Self::BadPid => f.write_str("--explain requires a positive 32-bit process ID"),
             Self::NoMode => f.write_str("choose a mode: --console, --service or --simulate"),
             Self::ConflictingModes => f.write_str("choose one mode only"),
             Self::MissingValue(opt) => write!(f, "{opt} needs a value"),
@@ -205,8 +211,17 @@ pub fn parse<I: IntoIterator<Item = OsString>>(args: I) -> Result<Args, CliError
             Some("--status") => set_mode(&mut mode, Mode::Status)?,
             Some("--show-config") => set_mode(&mut mode, Mode::ShowConfig)?,
             Some("--explain") => {
-                set_mode(&mut mode, Mode::Explain)?;
-                set_path(&mut bundle, "--explain", args.next())?;
+                let value = args.next().ok_or(CliError::MissingValue("--explain"))?;
+                if let Some(s) = value
+                    .to_str()
+                    .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+                {
+                    let pid: std::num::NonZeroU32 = s.parse().map_err(|_| CliError::BadPid)?;
+                    set_mode(&mut mode, Mode::ExplainPid(pid.get()))?;
+                } else {
+                    set_mode(&mut mode, Mode::Explain)?;
+                    set_path(&mut bundle, "--explain", Some(value))?;
+                }
             }
             Some("--policy-import") => {
                 set_mode(&mut mode, Mode::PolicyImport)?;
@@ -247,13 +262,13 @@ pub fn parse<I: IntoIterator<Item = OsString>>(args: I) -> Result<Args, CliError
         }
     }
     let mode = mode.ok_or(CliError::NoMode)?;
-    if user.is_some() && mode != Mode::Explain {
+    if user.is_some() && !matches!(mode, Mode::Explain | Mode::ExplainPid(_)) {
         return Err(CliError::WrongMode("--user"));
     }
     if scenario.is_some() && mode != Mode::Simulate {
         return Err(CliError::WrongMode("--scenario"));
     }
-    if json && !matches!(mode, Mode::Explain | Mode::Status) {
+    if json && !matches!(mode, Mode::Explain | Mode::ExplainPid(_) | Mode::Status) {
         return Err(CliError::WrongMode("--json"));
     }
     // The simulator and the seal read no agent configuration.
@@ -530,6 +545,19 @@ mod tests {
             ),
         ] {
             assert_eq!(parse_strs(&line), Err(expected));
+        }
+    }
+
+    #[test]
+    fn decimal_explain_subjects_select_a_running_pid() {
+        let pid = parse_strs(&["--explain", "00123", "--user", "S-1-5-18", "--json"]).unwrap();
+        assert_eq!(pid.mode, Mode::ExplainPid(123));
+        assert!(pid.bundle.is_none() && pid.json && pid.user.is_some());
+        let file = parse_strs(&["--explain", "./123"]).unwrap();
+        assert_eq!(file.mode, Mode::Explain);
+        assert_eq!(file.bundle.as_deref(), Some(std::path::Path::new("./123")));
+        for bad in ["0", "4294967296"] {
+            assert_eq!(parse_strs(&["--explain", bad]), Err(CliError::BadPid));
         }
     }
 

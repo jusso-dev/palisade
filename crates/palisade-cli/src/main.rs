@@ -66,7 +66,8 @@ enum AgentCommand {
 
 #[derive(Debug, clap::Args)]
 struct ExplainArgs {
-    /// File to evaluate.
+    /// File path, or a decimal PID of a running Windows process.
+    #[arg(value_name = "FILE_OR_PID")]
     file: PathBuf,
     /// Evaluate for this Windows user SID, without recording a hypothetical decision.
     #[arg(long, value_name = "SID")]
