@@ -87,6 +87,29 @@ const DIRECTORY_ENTRY_SIZE: u64 = 8;
 /// Size of a table entry's offset field.
 const OFFSET_SIZE: usize = 4;
 
+/// Windows code integrity can identify the first 4 KiB even when the PE
+/// headers span several pages. A signed page table still requires a known
+/// layout for *every* page. Limit this fallback to otherwise conformant images.
+pub(super) fn large_header_digests(
+    info: &PeInfo,
+    prefix: &[u8],
+    error: Option<&PageHashError>,
+) -> Option<crate::hash::FlatHashes> {
+    if !matches!(error, Some(PageHashError::HeadersLargerThanPage { .. })) {
+        return None;
+    }
+    let page = prefix.get(..usize::try_from(PAGE_SIZE).ok()?)?;
+    let mut hash = MultiHasher::new(AlgorithmSet::SHA1 | AlgorithmSet::SHA256);
+    // Hash only the portions of this page covered by Authenticode. In boot
+    // images even the PE header can begin beyond the first page.
+    for range in HashRanges::from_pe(info).included() {
+        let start = usize::try_from(range.offset.min(PAGE_SIZE)).ok()?;
+        let end = usize::try_from(range.offset.saturating_add(range.size).min(PAGE_SIZE)).ok()?;
+        hash.update(page.get(start..end)?);
+    }
+    Some(hash.finalize())
+}
+
 /// Why there is no page hash table for an image.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]

@@ -160,17 +160,20 @@ pub fn hash_image_reader<R: Read>(
     }
     let info = pe::parse_prefix(&prefix, file_len).ok();
     let (sinks, no_pages) = make_sinks(info.as_ref(), options);
+    let policy_header = info
+        .as_ref()
+        .and_then(|pe| super::page::large_header_digests(pe, &prefix, no_pages.as_ref()));
 
     let results = if options.parallel && sinks.len() > 1 {
         run_parallel(&mut reader, prefix, file_len, options, sinks)?
     } else {
         run_serial(&mut reader, &prefix, file_len, options, sinks)?
     };
-    Ok(ImageHashStatus::Complete(finish(
-        results,
-        info.is_some(),
-        no_pages,
-    )))
+    let mut hashes = finish(results, info.is_some(), no_pages);
+    if let Some(image) = &mut hashes.authenticode {
+        image.policy_header = policy_header;
+    }
+    Ok(ImageHashStatus::Complete(hashes))
 }
 
 /// Hashes the file at `path` (its default data stream), as

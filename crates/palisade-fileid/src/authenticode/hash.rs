@@ -76,7 +76,7 @@
 use std::fmt;
 
 use super::page::{PageHashError, PageHashTables, PageHasher, PageLayout};
-use crate::hash::{AlgorithmSet, Digest, HashAlgorithm, MultiHasher};
+use crate::hash::{AlgorithmSet, Digest, FlatHashes, HashAlgorithm, MultiHasher};
 use crate::pe::{self, DataDirectoryKind, FileRange, ParseOptions, PeInfo, WarningKind};
 
 /// Size of the `CheckSum` field.
@@ -540,6 +540,9 @@ pub struct AuthenticodeHashes {
     /// image has none. `None` when they were not computed: a
     /// [`RangeHasher`] alone does not compute them.
     pub page_hashes: Option<Result<PageHashTables, PageHashError>>,
+    /// Code integrity's first-page hashes for an image with multi-page headers.
+    /// A complete signed page table is tracked separately in `page_hashes`.
+    pub policy_header: Option<FlatHashes>,
 }
 
 impl AuthenticodeHashes {
@@ -574,14 +577,28 @@ impl AuthenticodeHashes {
     /// them.
     #[must_use]
     pub fn page_sha256(&self) -> Option<Digest> {
-        self.page_tables()?.page_sha256()
+        self.page_tables()
+            .and_then(PageHashTables::page_sha256)
+            .or_else(|| {
+                self.policy_header
+                    .as_ref()?
+                    .get(HashAlgorithm::Sha256)
+                    .cloned()
+            })
     }
 
     /// The SHA-1 code integrity "page hash" rule value. **Not collision
     /// resistant.** Present when [`Self::page_sha256`] is.
     #[must_use]
     pub fn page_sha1(&self) -> Option<Digest> {
-        self.page_tables()?.page_sha1()
+        self.page_tables()
+            .and_then(PageHashTables::page_sha1)
+            .or_else(|| {
+                self.policy_header
+                    .as_ref()?
+                    .get(HashAlgorithm::Sha1)
+                    .cloned()
+            })
     }
 }
 
@@ -666,6 +683,7 @@ impl RangeHasher {
             hashed_bytes,
             status: self.ranges.status,
             page_hashes: None,
+            policy_header: None,
         })
     }
 }
@@ -699,6 +717,7 @@ pub fn authenticode_hashes(
         p.update(data);
     }
     let mut hashes = hasher.finalize()?;
+    hashes.policy_header = super::page::large_header_digests(info, data, pages.as_ref().err());
     hashes.page_hashes = Some(pages.and_then(PageHasher::finalize));
     Ok(hashes)
 }

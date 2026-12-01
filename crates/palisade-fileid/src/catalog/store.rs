@@ -487,13 +487,22 @@ pub struct LookupResult<'a> {
     pub truncated: bool,
 }
 
+/// The signed indirect data determines how to compute a member's digest.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum MemberForm {
+    PeImage,
+    FlatFile,
+    Sip,
+    Other,
+}
+
 /// One index entry: a member digest and where it is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct Entry<const N: usize> {
     digest: [u8; N],
     catalog: u32,
     member: u32,
-    pe_image: bool,
+    form: MemberForm,
 }
 
 /// A sorted list of entries for one digest length.
@@ -889,7 +898,12 @@ impl CatalogStoreBuilder {
                     break;
                 }
                 let Ok(m) = u32::try_from(m) else { break };
-                let pe_image = d.is_pe_image();
+                let form = match d.data_type.as_bytes() {
+                    super::ctl::oid::SPC_PE_IMAGE_DATA => MemberForm::PeImage,
+                    super::ctl::oid::SPC_CAB_DATA => MemberForm::FlatFile,
+                    crate::authenticode::asn1::oid::SPC_SIPINFO => MemberForm::Sip,
+                    _ => MemberForm::Other,
+                };
                 let pushed = match d.alg {
                     DigestAlgorithm::Sha256 => <[u8; 32]>::try_from(d.digest.as_slice())
                         .map(|digest| {
@@ -897,7 +911,7 @@ impl CatalogStoreBuilder {
                                 digest,
                                 catalog: catalog_index,
                                 member: m,
-                                pe_image,
+                                form,
                             });
                         })
                         .is_ok(),
@@ -907,7 +921,7 @@ impl CatalogStoreBuilder {
                                 digest,
                                 catalog: catalog_index,
                                 member: m,
-                                pe_image,
+                                form,
                             });
                         })
                         .is_ok(),
@@ -1111,7 +1125,7 @@ impl CatalogStore {
         self.sha256
             .0
             .iter()
-            .map(|e| (e.catalog, e.member, e.digest, e.pe_image))
+            .map(|e| (e.catalog, e.member, e.digest, e.form == MemberForm::PeImage))
     }
 
     /// The SHA-1 index entries: `(catalog, member, digest, pe_image)`.
@@ -1119,7 +1133,7 @@ impl CatalogStore {
         self.sha1
             .0
             .iter()
-            .map(|e| (e.catalog, e.member, e.digest, e.pe_image))
+            .map(|e| (e.catalog, e.member, e.digest, e.form == MemberForm::PeImage))
     }
 
     /// The catalogs, from any source, that list a file with `digests`.
@@ -1133,6 +1147,20 @@ impl CatalogStore {
                 CatalogSource::Policy,
             ],
         )
+    }
+
+    /// Whole-file catalog members sign the script bytes. SIP members sign
+    /// the script package digest. A match must use the member's own form.
+    pub(crate) fn lookup_script(&self, flat: &FileDigests, sip: &FileDigests) -> LookupResult<'_> {
+        let candidates = flat.in_order().into_iter().zip(sip.in_order()).flat_map(
+            |((kind, raw), (_, signed))| {
+                [
+                    (kind, raw, Some(MemberForm::FlatFile)),
+                    (kind, signed, Some(MemberForm::Sip)),
+                ]
+            },
+        );
+        self.lookup_candidates(super::CatalogScope::All.sources(), candidates)
     }
 
     /// The catalogs that list a file with `digests` under `settings`: none
@@ -1159,30 +1187,44 @@ impl CatalogStore {
     /// members.
     #[must_use]
     pub fn lookup_in(&self, digests: &FileDigests, sources: &[CatalogSource]) -> LookupResult<'_> {
+        let candidates = digests
+            .in_order()
+            .into_iter()
+            .map(|(kind, digest)| (kind, digest, None));
+        self.lookup_candidates(sources, candidates)
+    }
+
+    fn lookup_candidates<'a>(
+        &self,
+        sources: &[CatalogSource],
+        candidates: impl IntoIterator<Item = (DigestKind, Option<&'a Digest>, Option<MemberForm>)>,
+    ) -> LookupResult<'_> {
         let mut found: Vec<(usize, usize, DigestKind)> = Vec::new();
         let mut seen = BTreeSet::new();
-        for (kind, digest) in digests.in_order() {
+        for (kind, digest, expected_form) in candidates {
             let Some(digest) = digest else { continue };
             // A digest is used only in the slot of its own algorithm, so a
             // SHA-1 digest can never be reported as a SHA-256 match.
-            let hits: Box<dyn Iterator<Item = (u32, u32, bool)>> =
+            let hits: Box<dyn Iterator<Item = (u32, u32, MemberForm)>> =
                 match (kind.algorithm(), digest.algorithm()) {
                     (HashAlgorithm::Sha256, HashAlgorithm::Sha256) => Box::new(
                         self.sha256
                             .find(digest.as_bytes())
                             .iter()
-                            .map(|e| (e.catalog, e.member, e.pe_image)),
+                            .map(|e| (e.catalog, e.member, e.form)),
                     ),
                     (HashAlgorithm::Sha1, HashAlgorithm::Sha1) => Box::new(
                         self.sha1
                             .find(digest.as_bytes())
                             .iter()
-                            .map(|e| (e.catalog, e.member, e.pe_image)),
+                            .map(|e| (e.catalog, e.member, e.form)),
                     ),
                     _ => continue,
                 };
-            for (catalog, member, pe_image) in hits {
-                if pe_image != kind.is_authenticode() {
+            for (catalog, member, form) in hits {
+                if (form == MemberForm::PeImage) != kind.is_authenticode()
+                    || expected_form.is_some_and(|expected| expected != form)
+                {
                     continue;
                 }
                 let (Ok(catalog), Ok(member)) = (usize::try_from(catalog), usize::try_from(member))
@@ -1232,6 +1274,26 @@ impl CatalogStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn whole_file_script_members_require_the_exact_file_digest() {
+        use crate::script::{ScriptKind, ScriptOptions, verify_script};
+        // The signed catalog also used by tests/catalog.rs lists these
+        // bytes under SPC_CAB_DATA. PowerShell's SIP hashes their UTF-16 form.
+        let bytes = b"Palisade catalog test: a flat (non-PE) member file.\n";
+        let mut builder = CatalogStoreBuilder::new(StoreLimits::default());
+        let cat = include_bytes!("../../tests/fixtures/catalog/v2-sha256.cat");
+        assert_eq!(builder.add_bytes(CatalogSource::System, None, cat).valid, 1);
+        let store = builder.build();
+        let flat = FileDigests::of_bytes(bytes);
+        let sip = verify_script(bytes, ScriptKind::PowerShell, &ScriptOptions::default())
+            .catalog_digests();
+        assert_ne!(flat.flat_sha256, sip.flat_sha256);
+        let result = store.lookup_script(&flat, &sip);
+        assert_eq!(result.matches.len(), 1);
+        assert_eq!(result.matches[0].matched_by, DigestKind::FlatSha256);
+        assert!(store.lookup_script(&sip, &flat).matches.is_empty());
+    }
 
     /// Returns `ok` bytes, then fails.
     struct FailsAfter {

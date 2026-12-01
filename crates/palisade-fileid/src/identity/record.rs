@@ -643,7 +643,7 @@ pub struct AuthenticodeSummary {
     pub page_sha256: Option<String>,
     /// The SHA-1 code integrity "page hash" rule value.
     pub page_sha1: Option<String>,
-    /// Why there are no page hashes, when there are none.
+    /// Why a complete page hash table is unavailable. Policy first-page hashes may still be present.
     pub page_hashes_error: Option<String>,
 }
 

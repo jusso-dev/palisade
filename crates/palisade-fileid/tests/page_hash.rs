@@ -368,6 +368,7 @@ fn signed_table_unchecked(image: &[u8]) -> PageHashes {
 
 #[test]
 fn headers_over_one_page_have_no_table() {
+    use sha2::Digest as _;
     let mut image = PeBuilder::default().build();
     let info = pe::parse(&image).unwrap();
     // Grow SizeOfHeaders past a page, and move the section to match so the
@@ -387,6 +388,42 @@ fn headers_over_one_page_have_no_table() {
         PageHashError::HeadersLargerThanPage {
             size_of_headers: 0x1200
         }
+    );
+    // Independently spell the policy's input: only the two excluded header
+    // fields on page zero are skipped. The following header page stays out.
+    let checksum = info.optional.checksum_offset as usize;
+    let security = info.data_directories[4].entry_offset as usize;
+    let mut first_page = image[..checksum].to_vec();
+    first_page.extend_from_slice(&image[checksum + 4..security]);
+    first_page.extend_from_slice(&image[security + 8..4096]);
+    let hashes = authenticode_hashes(&image, &info, AlgorithmSet::EMPTY).unwrap();
+    assert_eq!(
+        hashes.page_sha256().unwrap().as_bytes(),
+        &Sha256::digest(&first_page)[..]
+    );
+    assert_eq!(
+        hashes.page_sha1().unwrap().as_bytes(),
+        &Sha1::digest(&first_page)[..]
+    );
+
+    // Some boot images put the entire PE header after a multi-page DOS stub.
+    // In that case the first page consists entirely of ordinary hashed bytes.
+    let pe_offset = info.e_lfanew as usize;
+    let mut stub = image[..pe_offset].to_vec();
+    stub.resize(pe_offset + 4096, 0x5a);
+    stub.extend_from_slice(&image[pe_offset..]);
+    stub[60..64].copy_from_slice(&((pe_offset + 4096) as u32).to_le_bytes());
+    stub[soh + 4096..soh + 4100].copy_from_slice(&0x2200u32.to_le_bytes());
+    stub[ptr + 4096..ptr + 4100].copy_from_slice(&0x2200u32.to_le_bytes());
+    let info = pe::parse(&stub).unwrap();
+    let hashes = authenticode_hashes(&stub, &info, AlgorithmSet::EMPTY).unwrap();
+    assert_eq!(
+        hashes.page_sha256().unwrap().as_bytes(),
+        &Sha256::digest(&stub[..4096])[..]
+    );
+    assert_eq!(
+        hashes.page_sha1().unwrap().as_bytes(),
+        &Sha1::digest(&stub[..4096])[..]
     );
 }
 

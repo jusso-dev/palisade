@@ -599,6 +599,11 @@ jobs:
         env:
           ARCH: ${{ matrix.arch }}
         run: ./.github/scripts/install-osquery.ps1 -Arch $env:ARCH
+      - name: Fetch signed framework for the OS corpus
+        shell: pwsh
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: ./.github/scripts/corpus-store-package.ps1 -Arch $env:ARCH
       # The integration harness on the same runner, after the smoke test
       # has removed its install (#26): install, enrol with a dev server,
       # check in, upgrade, protection hooks, the OS-file identity corpus
@@ -607,6 +612,11 @@ jobs:
       # allowed, so the reports go to the job log and summary rather than
       # an upload.
       - run: cargo xtask vm hosted --current target/dist/current --next target/dist/next --out target/vm-results/hosted --corpus-command "cargo xtask gen-fileid-fixtures --require-osquery"
+      - name: Record per-file OS reference fixtures
+        if: ${{ !cancelled() && hashFiles('target/vm-results/hosted/corpus/os-reference.jsonl') != '' }}
+        shell: pwsh
+        run: |
+          Get-Content -Encoding utf8 target/vm-results/hosted/corpus/os-reference.jsonl | ForEach-Object { Write-Output "os-reference: $_" }
       - name: The harness report
         if: always()
         shell: bash

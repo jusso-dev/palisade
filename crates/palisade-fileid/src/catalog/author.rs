@@ -151,9 +151,6 @@ const TEXT_FLAGS: u32 = 0x1001_0001;
 /// The subject interface package GUIDs of PE images and of flat files.
 const PE_SIP: &str = "{C689AAB8-8E78-11D0-8C47-00C04FC295EE}";
 const FLAT_SIP: &str = "{DE351A42-8E59-11D0-8C47-00C04FC295EE}";
-/// 1.3.6.1.4.1.311.2.1.25 `SPC_CAB_DATA_OBJID`: the indirect data type
-/// catalog tools write for a flat-hashed member.
-const SPC_CAB_DATA: &[u8] = &[0x2b, 0x06, 0x01, 0x04, 0x01, 0x82, 0x37, 0x02, 0x01, 0x19];
 
 /// Builds an unsigned v2 catalog definition listing `entries`.
 ///
@@ -230,7 +227,7 @@ fn member(entry: &CatalogEntry, os_attr: &str) -> Vec<u8> {
             &oid_tlv(oid::SPC_PE_IMAGE_DATA),
             &seq(&[&[0x03, 0x01, 0x00], &tlv(0xa0, &tlv(0xa2, &tlv(0x80, &[])))]),
         ]),
-        EntryKind::Flat => seq(&[&oid_tlv(SPC_CAB_DATA), &tlv(0xa2, &tlv(0x80, &[]))]),
+        EntryKind::Flat => seq(&[&oid_tlv(oid::SPC_CAB_DATA), &tlv(0xa2, &tlv(0x80, &[]))]),
     };
     let sha256 = seq(&[&oid_tlv(asn1_oid::SHA256), &[0x05, 0x00]]);
     let indirect = seq(&[&data, &seq(&[&sha256, &octets(digest)])]);
@@ -385,7 +382,7 @@ mod tests {
     #[test]
     fn the_flat_data_oid_is_spc_cab_data() {
         assert_eq!(
-            crate::authenticode::ObjectId::from_der(SPC_CAB_DATA).to_string(),
+            crate::authenticode::ObjectId::from_der(oid::SPC_CAB_DATA).to_string(),
             "1.3.6.1.4.1.311.2.1.25"
         );
     }

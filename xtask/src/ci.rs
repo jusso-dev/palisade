@@ -548,8 +548,10 @@ mod tests {
             || command.starts_with("./packaging/wix/smoke-test.ps1 ")
             // The VM harness installs a service too (#26); CI runners only.
             || command.starts_with("cargo xtask vm hosted ")
-            // Unpacks osquery for the harness's corpus check (#331).
+            // Inputs and per-file output for the hosted corpus check (#331).
             || command.starts_with("./.github/scripts/install-osquery.ps1 ")
+            || command.starts_with("./.github/scripts/corpus-store-package.ps1 ")
+            || command.starts_with("Get-Content -Encoding utf8 target/vm-results/hosted/corpus/os-reference.jsonl |")
             // The main-only snapshot publishing jobs.
             || command.starts_with(".github/scripts/main-snapshot.sh ")
             || command == "cargo xtask dist --msi --sign none --out target/dist/snapshot"

@@ -43,6 +43,49 @@ if ($Action -eq 'anchors') {
     exit 0
 }
 
+# Use the same OS package APIs as the fileid integration suite. Read the
+# publisher and name independently from the archive the CLI is inspecting.
+Add-Type -Path (Join-Path $PSScriptRoot '../../../crates/palisade-fileid/tests/fixtures/package/PalisadePackageId.cs')
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+function PackageFamily([string]$path) {
+    $archive = [System.IO.Compression.ZipFile]::OpenRead($path)
+    try {
+        $stream = $archive.GetEntry('AppxManifest.xml').Open()
+        try {
+            $reader = [System.Xml.XmlReader]::Create($stream)
+            try {
+                $xml = New-Object System.Xml.XmlDocument
+                $xml.XmlResolver = $null
+                $xml.Load($reader)
+                $id = $xml.DocumentElement.Identity
+                [PalisadePackageId]::Family($id.Name, $id.Publisher)
+            } finally { $reader.Dispose() }
+        } finally { $stream.Dispose() }
+    } finally { $archive.Dispose() }
+}
+
+# CERT_SIGNATURE_HASH_PROP_ID returns the hash of the to-be-signed certificate
+# computed by Crypt32 with that certificate's signature digest algorithm.
+Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+using System.Security.Cryptography.X509Certificates;
+public static class CorpusCertificate {
+    [DllImport("crypt32.dll", SetLastError = true)]
+    private static extern bool CertGetCertificateContextProperty(IntPtr cert, uint id, [Out] byte[] data, ref uint size);
+    public static string SignatureHash(X509Certificate2 cert) {
+        uint size = 0;
+        if (!CertGetCertificateContextProperty(cert.Handle, 15, null, ref size))
+            throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+        byte[] bytes = new byte[size];
+        if (!CertGetCertificateContextProperty(cert.Handle, 15, bytes, ref size))
+            throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+        GC.KeepAlive(cert);
+        return BitConverter.ToString(bytes).Replace("-", "").ToLowerInvariant();
+    }
+}
+'@
+
 function SignTool {
     $arch = if ($env:PROCESSOR_ARCHITECTURE -eq 'ARM64') { 'arm64' } else { 'x64' }
     $kits = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10\bin'
@@ -59,7 +102,7 @@ function Invoke-Com($obj, [string]$name, [string]$kind, $argv) {
 # The identity properties of a Windows Installer package.
 function MsiProperties([string]$path) {
     $installer = New-Object -ComObject WindowsInstaller.Installer
-    $db = $null; $view = $null
+    $db = $null; $view = $null; $info = $null
     try {
         $db = Invoke-Com $installer 'OpenDatabase' 'InvokeMethod' @($path, 0)
         $view = Invoke-Com $db 'OpenView' 'InvokeMethod' @('SELECT `Property`, `Value` FROM `Property`')
@@ -72,9 +115,12 @@ function MsiProperties([string]$path) {
             if ($props.Contains($key)) { $props[$key] = Invoke-Com $rec 'StringData' 'GetProperty' @(2) }
             [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($rec)
         }
+        $info = Invoke-Com $db 'SummaryInformation' 'GetProperty' @(0)
+        $props.PackageCode = Invoke-Com $info 'Property' 'GetProperty' @(9)
         $props
     } finally {
         if ($view) { Invoke-Com $view 'Close' 'InvokeMethod' $null | Out-Null; [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($view) }
+        if ($info) { [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($info) }
         if ($db) { [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($db) }
         [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($installer)
     }
@@ -93,14 +139,24 @@ $signtool = SignTool
 $culture = (Get-UICulture).Name
 
 # The code integrity policy cmdlets' hashes, keyed by list index.
-$ciDir = Join-Path $Work 'ci'
-New-Item -ItemType Directory -Force -Path $ciDir | Out-Null
+$ciDir = Join-Path $Work ('ci-' + [Guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path $ciDir | Out-Null
 $isPe = @{}
+$indexBySha256 = @{}
 for ($i = 0; $i -lt $paths.Count; $i++) {
     try {
         if (IsPe $paths[$i]) {
             $ext = [System.IO.Path]::GetExtension($paths[$i])
-            Copy-Item -LiteralPath $paths[$i] -Destination (Join-Path $ciDir ("palisade-corpus-{0:d5}{1}" -f $i, $ext))
+            $copy = Join-Path $ciDir ("palisade-corpus-{0:d5}{1}" -f $i, $ext)
+            Copy-Item -LiteralPath $paths[$i] -Destination $copy
+            # New-CIPolicy emits a single rule for byte-identical copies. Map
+            # the scanned bytes back to every original with that flat digest.
+            $digest = (Get-FileHash -LiteralPath $copy -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($indexBySha256.ContainsKey($digest)) {
+                Remove-Item -LiteralPath $copy
+            } else {
+                $indexBySha256[$digest] = $i
+            }
             $isPe[$i] = $true
         }
     } catch { Write-Warning ("cannot copy {0}: {1}" -f $paths[$i], $_.Exception.Message) }
@@ -132,6 +188,9 @@ if (Get-Command New-CIPolicy -ErrorAction SilentlyContinue) {
     $ciError = 'the code integrity policy cmdlets are not installed'
 }
 
+# Discard only this scan's copies. The XML keeps the native rule set.
+Remove-Item -LiteralPath $ciDir -Recurse -Force
+
 $lines = New-Object System.Collections.Generic.List[string]
 for ($i = 0; $i -lt $paths.Count; $i++) {
     $p = $paths[$i]
@@ -143,6 +202,11 @@ for ($i = 0; $i -lt $paths.Count; $i++) {
         $o.sig_status = [string]$sig.Status
         $o.sig_type = [string]$sig.SignatureType
         $o.signer_thumb = if ($sig.SignerCertificate) { $sig.SignerCertificate.Thumbprint.ToLowerInvariant() } else { $null }
+        if ($sig.SignerCertificate) { $o.signer_tbs = [CorpusCertificate]::SignatureHash($sig.SignerCertificate) }
+        if ($p -match '\.appx$') {
+            $o.pfn = PackageFamily $p
+            $o.package_verified = ([PalisadePackageId]::Verify($p) -eq 0)
+        }
         $v = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($p)
         $o.file_ver = '{0}.{1}.{2}.{3}' -f $v.FileMajorPart, $v.FileMinorPart, $v.FileBuildPart, $v.FilePrivatePart
         $o.prod_ver = '{0}.{1}.{2}.{3}' -f $v.ProductMajorPart, $v.ProductMinorPart, $v.ProductBuildPart, $v.ProductPrivatePart
@@ -165,7 +229,9 @@ for ($i = 0; $i -lt $paths.Count; $i++) {
         }
         $o.ci = $null
         if ($isPe.ContainsKey($i) -and -not $ciError) {
-            $o.ci = if ($ci.ContainsKey($i)) { $ci[$i] } else { [ordered]@{ auth_sha256 = $null; auth_sha1 = $null; page_sha256 = $null; page_sha1 = $null } }
+            $o.ci = if ($indexBySha256.ContainsKey($o.sha256) -and $ci.ContainsKey($indexBySha256[$o.sha256])) {
+                $ci[$indexBySha256[$o.sha256]]
+            } else { [ordered]@{ auth_sha256 = $null; auth_sha1 = $null; page_sha256 = $null; page_sha1 = $null } }
         }
     } catch {
         $o.error = $_.Exception.Message
