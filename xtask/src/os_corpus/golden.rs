@@ -29,6 +29,45 @@ pub(super) fn collect<'a>(native: impl Iterator<Item = &'a Value>) -> BTreeMap<S
     files
 }
 
+/// Ensure an unavailable oracle does not silently remove an applicable
+/// comparison from a corpus run.
+pub(super) fn complete_reference(os: &Value, fid: &Value) -> Result<(), &'static str> {
+    let observed = |r: &Value, field: &str| r[field].as_str().is_some_and(|v| !v.is_empty());
+    if !["sha1", "sha256", "file_ver", "prod_ver", "sig_status"]
+        .iter()
+        .all(|f| observed(os, f))
+    {
+        return Err("missing native hash, version or signature observation");
+    }
+    if os.get("is_pe").is_some()
+        && (!["md5", "sha384", "sha512"].iter().all(|f| observed(os, f))
+            || !os["has_fixed_version"].is_boolean())
+    {
+        return Err("missing native flat digest or fixed-version presence");
+    }
+    if observed(os, "signer_thumb") && !observed(os, "signer_tbs") {
+        return Err("missing TBS hash of the native signer");
+    }
+    if (os["is_pe"] == true
+        || os["ci"].is_object()
+        || fid.pointer("/hashes/value/authenticode/status") == Some(&json!("computed")))
+        && !["auth_sha1", "auth_sha256", "page_sha1", "page_sha256"]
+            .iter()
+            .all(|f| observed(&os["ci"], f))
+    {
+        return Err("missing native PE Authenticode or page hash");
+    }
+    if os["path"]
+        .as_str()
+        .and_then(|path| Path::new(path).extension())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("msi"))
+        && !os["msi"].is_object()
+    {
+        return Err("missing Windows Installer property table");
+    }
+    Ok(())
+}
+
 /// A signed APPX with its package family recorded on the same fixture row.
 pub(super) fn verified_appx(row: &Value) -> bool {
     row["name"]
@@ -70,22 +109,46 @@ pub(super) fn check(path: &Path, current: &BTreeMap<String, Value>) -> Result<us
         found += 1;
         for field in [
             "/sha1",
+            "/md5",
+            "/sha384",
+            "/sha512",
             "/ci/auth_sha1",
             "/ci/auth_sha256",
             "/ci/page_sha1",
             "/ci/page_sha256",
+            "/is_pe",
+            "/has_fixed_version",
+            "/base_version",
             "/file_ver",
             "/prod_ver",
             "/pfn",
             "/msi",
             "/signer_tbs",
+            "/original",
+            "/company",
+            "/product",
+            "/description",
+            "/internal",
         ] {
+            if field == "/base_version" && row["has_mui"] != true {
+                continue;
+            }
+            if matches!(
+                field,
+                "/original" | "/company" | "/product" | "/description" | "/internal"
+            ) && (baseline["has_mui"] == true || row["has_mui"] == true)
+            {
+                // The OS can select a different language satellite for identical bytes.
+                continue;
+            }
             if field == "/signer_tbs" && row["signer_thumb"] != baseline["signer_thumb"] {
                 continue;
             }
             let old = baseline.pointer(field).filter(|v| !v.is_null());
             let new = row.pointer(field).filter(|v| !v.is_null());
-            if old.zip(new).is_some_and(|(a, b)| a != b) {
+            // A previously observed value must still be available for the
+            // same content. A new field may first appear after an oracle update.
+            if old.is_some() && old != new {
                 return Err(format!(
                     "{}: {sha} ({}) differs at {field}",
                     path.display(),
@@ -120,6 +183,67 @@ mod tests {
     }
 
     #[test]
+    fn recurring_contents_must_retain_observed_values() {
+        let path = crate::workspace_root().join("testdata/os-corpus/windows-x64.jsonl");
+        let text = std::fs::read_to_string(&path).unwrap();
+        let mut editor = text
+            .lines()
+            .map(|s| serde_json::from_str::<Value>(s).unwrap())
+            .find(|r| {
+                r["name"]
+                    .as_str()
+                    .unwrap()
+                    .eq_ignore_ascii_case("notepad.exe")
+            })
+            .unwrap();
+        let sha = editor["sha256"].as_str().unwrap().to_owned();
+        let snapshot = |r: &Value| BTreeMap::from([(sha.clone(), r.clone())]);
+        assert_eq!(check(&path, &snapshot(&editor)), Ok(1));
+        editor["ci"]["page_sha256"] = Value::Null;
+        assert!(
+            check(&path, &snapshot(&editor))
+                .unwrap_err()
+                .contains("/ci/page_sha256")
+        );
+    }
+
+    #[test]
+    fn incomplete_sources_fail_even_for_new_files() {
+        let mut os = json!({"path":"example.dll","sha1":"01", "sha256":"02", "file_ver":"0.0.0.0", "prod_ver":"0.0.0.0", "sig_status":"NotSigned"});
+        assert_eq!(complete_reference(&os, &Value::Null), Ok(()));
+        os["is_pe"] = json!(true);
+        assert!(
+            complete_reference(&os, &Value::Null)
+                .unwrap_err()
+                .contains("flat")
+        );
+        os["md5"] = json!("a");
+        os["sha384"] = json!("b");
+        os["sha512"] = json!("c");
+        os["has_fixed_version"] = json!(false);
+        assert!(
+            complete_reference(&os, &Value::Null)
+                .unwrap_err()
+                .contains("PE")
+        );
+        os["ci"] = json!({"auth_sha1":"a", "auth_sha256":"b", "page_sha1":"c", "page_sha256":"d"});
+        assert_eq!(complete_reference(&os, &Value::Null), Ok(()));
+        os["signer_thumb"] = json!("01");
+        assert!(
+            complete_reference(&os, &Value::Null)
+                .unwrap_err()
+                .contains("TBS")
+        );
+        os["signer_tbs"] = json!("02");
+        os["path"] = json!("example.msi");
+        assert!(
+            complete_reference(&os, &Value::Null)
+                .unwrap_err()
+                .contains("Installer")
+        );
+    }
+
+    #[test]
     fn committed_files_are_unique_native_observations_of_every_required_kind() {
         for arch in ["x64", "arm64"] {
             let path =
@@ -139,6 +263,9 @@ mod tests {
                     "{arch}: unordered or duplicate digest {sha}"
                 );
                 previous = sha;
+                let mut native = row.clone();
+                native["path"] = row["name"].clone();
+                complete_reference(&native, &Value::Null).unwrap();
                 let name = row["name"].as_str().unwrap();
                 assert!(!name.contains(['/', '\\']));
                 kinds.insert(name.rsplit('.').next().unwrap().to_ascii_lowercase());

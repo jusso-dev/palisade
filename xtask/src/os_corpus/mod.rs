@@ -524,6 +524,7 @@ pub fn run(root: &Path, opts: &Options) -> Result<Outcome, String> {
     let mut categories: BTreeMap<&str, (usize, usize)> = BTreeMap::new();
     let (mut compared, mut pal_errors, mut os_errors) = (0, 0, 0);
     let mut unreadable = Vec::new();
+    let mut failures = Vec::new();
     for (cat, p) in &picks {
         let path = p.display().to_string();
         let key = path.to_lowercase();
@@ -542,15 +543,33 @@ pub fn run(root: &Path, opts: &Options) -> Result<Outcome, String> {
             continue;
         };
         let os = ps.get(&key).filter(|v| v.get("error").is_none());
-        if os.is_none() {
+        if let Some(row) = os {
+            if let Err(reason) = golden::complete_reference(row, fid) {
+                failures.push(format!("{path}: {reason}"));
+            }
+        } else {
             os_errors += 1;
+        }
+        if osquery_exe.is_some()
+            && !osq.get(&key).is_some_and(|row| {
+                ["md5", "sha1", "sha256", "size", "result"]
+                    .iter()
+                    .all(|field| {
+                        row.get(*field)
+                            .and_then(Value::as_str)
+                            .is_some_and(|value| !value.is_empty())
+                    })
+            })
+        {
+            failures.push(format!(
+                "{path}: missing osquery hash, file or authenticode answer"
+            ));
         }
         compare::file(&mut tally, &path, fid, os, osq.get(&key));
         compared += 1;
         entry.1 += 1;
     }
 
-    let mut failures = Vec::new();
     let probe_key = probe.to_string_lossy().to_lowercase();
     if let Err(reason) = compare::notepad(records.get(&probe_key), ps.get(&probe_key)) {
         failures.push(format!("{}: {reason}", probe.display()));
@@ -597,19 +616,10 @@ pub fn run(root: &Path, opts: &Options) -> Result<Outcome, String> {
             tally.failures()
         ));
     }
-    if compared - os_errors < MIN_FILES {
+    if pal_errors > 0 || os_errors > 0 {
         failures.push(format!(
-            "only {} files with both fileid and OS results; the corpus needs {MIN_FILES}",
-            compared - os_errors
+            "missing per-file comparisons: {pal_errors} without a fileid record and {os_errors} without an OS reference"
         ));
-    }
-    if os_errors * 20 > compared {
-        failures.push(format!(
-            "the OS reference failed for {os_errors} of {compared} files"
-        ));
-    }
-    if osquery_exe.is_some() && osq.is_empty() {
-        failures.push("osquery returned no rows".to_owned());
     }
 
     let summary = json!({

@@ -54,3 +54,19 @@ x64 files were `123a6.msi` and `201093.msi`, and the ARM64 file was `1400a.msi`.
 Each publisher download matched its fixture SHA-256 and had a valid embedded
 signature with SHA-1 content and signer digests. Fileid records those signatures
 and requires SHA-2 for a trusted signer used in policy decisions.
+
+## Current frozen observations
+
+The [x64 package job](https://github.com/jusso-dev/palisade/actions/runs/46688356153/job/142976711264)
+and [ARM64 package job](https://github.com/jusso-dev/palisade/actions/runs/46688356153/job/142976711710)
+are the source of both current summaries and all per-file rows. Each job inspected
+552 paths, with 552 osquery rows and zero gated failures. Each compared all four
+PE hashes on 491 paths, six properties on 20 MSIs, and the editor's catalog signer.
+Crypt32 supplied the selected signer's TBS hash on 545 x64 and 535 ARM64 paths.
+Both signed framework packages matched the native PFN and embedded signature.
+The jobs predate the Store chain fix. Replaying the same two package digests with
+the public 2011 signer root and 2010 timestamp root produces `trusted` on both.
+
+These logs include flat SHA-1 and SHA-256 per file, plus the agreement count
+for MD5 from osquery. The additional flat digests, fixed-version presence bit
+and isolated version strings are recorded by subsequent native collections.
