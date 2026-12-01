@@ -51,12 +51,12 @@ Palisade explores how application control works end to end on Windows: deciding 
 
 ## Status by milestone
 
-Nothing is usable yet. Each milestone is tracked on GitHub, and the epics in it list the work.
+The project is pre-alpha. Each milestone links to its issues and acceptance criteria.
 
 | Milestone | Scope | Status |
 |---|---|---|
-| [M0 Foundations](https://github.com/jusso-dev/palisade/milestone/1) | Workspace, CI, core policy model, threat model | In progress: workspace, CI and dependency policy done |
-| [M1 Audit & Inventory](https://github.com/jusso-dev/palisade/milestone/2) | Agent in audit mode, file inventory, event collection, learning mode | Not started |
+| [M0 Foundations](https://github.com/jusso-dev/palisade/milestone/1) | Workspace, CI, core policy model, threat model | Closed |
+| [M1 Audit & Inventory](https://github.com/jusso-dev/palisade/milestone/2) | Agent in audit mode, file inventory, event collection, learning mode | In progress |
 | [M2 Enforcement](https://github.com/jusso-dev/palisade/milestone/3) | Native Windows policy compilation and deployment, script and DLL control, offline override | Not started |
 | [M3 Central Management](https://github.com/jusso-dev/palisade/milestone/4) | Server, API, console, groups, approvals workflow, RBAC | Not started |
 | [M4 Elevation & Self-Service](https://github.com/jusso-dev/palisade/milestone/5) | Just-in-time elevation, user requests, trusted developer workflows | Not started |

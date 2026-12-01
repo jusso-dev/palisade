@@ -43,11 +43,10 @@ explained afterwards.
 
 ## Scope and status
 
-Palisade is in milestone M0 (foundations). The policy model and evaluation engine, file identity
-(PE parsing, hashes, Authenticode, catalogs), the canonical event schema, the server skeleton and
-the repository tooling exist. The endpoint agent, OS-native policy compilation, the console and
-the REST API are still to come. The [README](../../../README.md) has the milestone table. Pages
-in this book say plainly when they describe a design that is not built yet.
+M0 Foundations is closed. M1 Audit & Inventory is in progress. The workspace includes the
+policy evaluator, Windows file identification, the agent service and a development server.
+The milestone tracks integration and Windows acceptance tests for audit, inventory and
+event collection. See the [milestone table](../../../README.md#status-by-milestone) for the roadmap.
 
 ## How this book is made
 
