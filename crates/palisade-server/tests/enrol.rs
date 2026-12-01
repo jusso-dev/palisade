@@ -2468,6 +2468,17 @@ async fn capture_recommend_approve_analytics_and_readiness_end_to_end() {
     assert!(!r.json()["items"].as_array().unwrap().is_empty());
 
     let act_path = format!("/dev/v1/recommendations/{rec_id}/act");
+    let hold =
+        serde_json::json!({"action":"hold","reason":"independent review requested"}).to_string();
+    let held = send(admin(), env.admin, &post(&act_path, hold.as_bytes()))
+        .await
+        .unwrap();
+    assert_eq!(held.status, 200, "{}", held.body);
+    assert_eq!(held.json()["item"]["status"], "held");
+    assert_eq!(
+        held.json()["audit"]["reason"],
+        "independent review requested"
+    );
     let act_body = serde_json::json!({
         "action": "approve",
         "reason": "verified line-of-business tool"
@@ -2477,21 +2488,17 @@ async fn capture_recommend_approve_analytics_and_readiness_end_to_end() {
         .await
         .unwrap();
     assert_eq!(r.status, 200, "{}", r.body);
-    let first_status = r.json()["item"]["status"].as_str().unwrap().to_owned();
-    if first_status == "held" {
-        // Guardrail requires two-person approval: second distinct actor completes approval.
-        let mut req2 = format!(
-            "POST {act_path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\nx-palisade-actor: dev-admin-2\r\nContent-Length: {}\r\n\r\n",
-            act_body.len()
-        )
-        .into_bytes();
-        req2.extend_from_slice(act_body.as_bytes());
-        let r2 = send(admin(), env.admin, &req2).await.unwrap();
-        assert_eq!(r2.status, 200, "{}", r2.body);
-        assert_eq!(r2.json()["item"]["status"], "approved");
-    } else {
-        assert_eq!(first_status, "approved");
-    }
+    assert_eq!(r.json()["item"]["status"], "held");
+    // The reviewer requested two-person approval: second distinct actor completes approval.
+    let mut req2 = format!(
+        "POST {act_path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\nx-palisade-actor: dev-admin-2\r\nContent-Length: {}\r\n\r\n",
+        act_body.len()
+    )
+    .into_bytes();
+    req2.extend_from_slice(act_body.as_bytes());
+    let r2 = send(admin(), env.admin, &req2).await.unwrap();
+    assert_eq!(r2.status, 200, "{}", r2.body);
+    assert_eq!(r2.json()["item"]["status"], "approved");
 
     // 4. Query mounted analytics prevalence route over the same live events & applications.
     let r = send(
