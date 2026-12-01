@@ -19,6 +19,8 @@ Schema: [`schemas/policy/v1.json`](https://github.com/jusso-dev/palisade/blob/ma
 - [`Action`](action.md): The action of a rule (#34).
 - [`ClientFilter`](client-filter.md): The client connected to a remote desktop session, for per-client scoping on multi-session hosts. Each list that is set must match.
 - [`CloudObject`](cloud-object.md): An object in a cloud directory: a group of users or of devices.
+- [`CommsEndpoint`](comms-endpoint.md): A direct HTTPS endpoint, or an HTTP CONNECT relay to the enrolled server.
+- [`CommsSettings`](comms-settings.md): Signed per-group communications settings (#62). Absent settings keep using the check-in interval advertised by the server.
 - [`Criterion`](criterion.md): A test of one fact about the object or its context: `field operator values`.
 - [`DateRange`](date-range.md): An inclusive range of dates. `to` unset means the single day `from`.
 - [`DeviceRef`](device-ref.md): A device or group of devices (#38).

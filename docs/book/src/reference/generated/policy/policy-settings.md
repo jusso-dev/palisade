@@ -16,6 +16,7 @@ Appears at: `/policy/settings`.
 | `allow_unknown_advanced` | boolean | no | `false` |  | 1.0.0 | Accept keys in `advanced` that the registry does not know. |
 | `capture_command_line` | boolean | no | `false` |  | 1.0.0 | Whether the agent records process command lines. Off by default for privacy (#18). |
 | `case_sensitivity_defaults` | map of boolean | no |  | keys: one of `path`, `signer`, `meta`, `msi`, `user`, `device`, `session`, `net`, `process`, `env`, `reg` | 1.0.0 | Default case sensitivity per field family (#328). A rule criterion's own `case_sensitive` overrides its family default. A path in a case-sensitive directory always forces exact matching regardless of either setting. |
+| `comms` | [`CommsSettings`](comms-settings.md) | no |  |  | 1.0.0 | Optional transport settings delivered in the signed policy. |
 | `condition_budget_ms` | integer | no |  | 1 to 10000; format `uint16` | 1.0.0 | The most time, in milliseconds, the agent spends collecting the warm and cold facts of one rule (#33, #329): 1 to 10000, default 50. A fact not collected in time is unknown, with the trace note `condition_timeout`. Separate from the per-decision watchdog (#42). |
 | `decision_cache_ttl_secs` | integer | no | `300` | 0 to 86400; format `uint32` | 1.0.0 | How long a decision may be cached, in seconds. `0` disables the cache. |
 | `dll_control` | [`ControlLevel`](types.md#controllevel) | no | `"enforce"` |  | 1.0.0 | Control level for libraries. |

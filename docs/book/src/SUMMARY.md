@@ -26,6 +26,8 @@
     - [Action](reference/generated/policy/action.md)
     - [ClientFilter](reference/generated/policy/client-filter.md)
     - [CloudObject](reference/generated/policy/cloud-object.md)
+    - [CommsEndpoint](reference/generated/policy/comms-endpoint.md)
+    - [CommsSettings](reference/generated/policy/comms-settings.md)
     - [Criterion](reference/generated/policy/criterion.md)
     - [DateRange](reference/generated/policy/date-range.md)
     - [DeviceRef](reference/generated/policy/device-ref.md)
