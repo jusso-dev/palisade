@@ -91,6 +91,14 @@ impl Authority {
     ///
     /// [`AuthorityError`] if key generation or issuance fails.
     pub fn generate(now: Timestamp, server_names: &[DnsName]) -> Result<DevPki, AuthorityError> {
+        Self::generate_with_update_root(now, server_names, None)
+    }
+
+    pub(super) fn generate_with_update_root(
+        now: Timestamp,
+        server_names: &[DnsName],
+        update_root: Option<palisade_proto::pki::UpdateRootPointer>,
+    ) -> Result<DevPki, AuthorityError> {
         let p384 = SignatureAlgorithm::EcdsaP384Sha384;
         let mut signer = SoftwareSigner::new();
         let root_kid = signer
@@ -128,6 +136,9 @@ impl Authority {
         .map_err(|e| err("issuing certificate")(&e))?;
 
         let mut set = TrustSet::new(1, now, &[p384]).map_err(|e| err("trust set")(&e))?;
+        if let Some(pointer) = update_root {
+            set.set_update_root(pointer);
+        }
         set.add_trust_key(
             TrustedKey::new(
                 root.public_key().clone(),

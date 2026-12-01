@@ -7,14 +7,15 @@
 //! assigns devices to staged rollout rings (`canary`, `early`, `broad`),
 //! enforces `max_concurrent_pct` and `max_per_hour` throttling, tracks the
 //! last 20 update history entries per device, halts active rollouts immediately
-//! when an incoming report trips a health gate, and promotes rings when an
-//! operator or external scheduler invokes [`MemoryUpdateStore::evaluate_promotion`]
-//! (or `POST /dev/v1/updates/rollouts/{id}/evaluate`), advancing at most one
-//! ring per call once soak time and health criteria are met.
+//! when an incoming report trips a health gate, and evaluates ring promotion
+//! when an update-capable device checks in or an operator requests evaluation.
+//! Each evaluation advances at most one ring, after soak time, outstanding
+//! reservations and health criteria have been checked.
 
 #![forbid(unsafe_code)]
 
 pub mod routes;
+pub(crate) mod source;
 
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
@@ -126,7 +127,7 @@ impl RingSchedule {
 pub struct HealthGate {
     /// Hours a ring must soak before automatic promotion.
     pub soak_hours: u32,
-    /// Minimum devices that must report [`UpdateState::Succeeded`] before promotion.
+    /// Minimum distinct devices that must succeed since the last cohort expansion.
     pub min_succeeded: usize,
     /// Maximum allowed failure/rollback share in basis points (`0..=10_000`; 500 = 5%).
     pub max_failure_rate_bps: u16,
@@ -314,7 +315,7 @@ pub enum PromotionOutcome {
         /// Why the gate failed.
         reason: String,
     },
-    /// Still waiting for soak time or minimum successful devices.
+    /// Waiting for soak time, minimum successes, or outstanding reservations.
     Soaking {
         /// Remaining soak seconds (`0` once elapsed).
         remaining_secs: u64,
@@ -391,6 +392,7 @@ struct RolloutRecord {
     ring: RolloutRing,
     percent: u8,
     ring_started_at: Timestamp,
+    successes_before_expansion: usize,
     status: RolloutStatus,
     schedule: RingSchedule,
     health_gate: HealthGate,
@@ -402,6 +404,61 @@ struct RolloutRecord {
 }
 
 impl RolloutRecord {
+    fn evaluate_promotion(&mut self, now: Timestamp) -> PromotionOutcome {
+        if self.status != RolloutStatus::Active {
+            return PromotionOutcome::NotActive {
+                status: self.status.clone(),
+            };
+        }
+        if let Some(reason) = self.check_health_gate_failure() {
+            self.status = RolloutStatus::Halted {
+                reason: reason.clone(),
+            };
+            return PromotionOutcome::Halted { reason };
+        }
+        let (total_succeeded, _, _) = self.counts();
+        let succeeded = total_succeeded.saturating_sub(self.successes_before_expansion);
+        let remaining_micros = self.remaining_soak_micros(now);
+        self.reclaim_stale_offers(now);
+        if remaining_micros > 0
+            || succeeded < self.health_gate.min_succeeded
+            || !self.in_flight.is_empty()
+        {
+            let remaining_secs = remaining_micros.unsigned_abs().div_ceil(1_000_000);
+            return PromotionOutcome::Soaking {
+                remaining_secs,
+                succeeded,
+                min_succeeded: self.health_gate.min_succeeded,
+            };
+        }
+        if let Some(next_ring) = self.ring.next() {
+            let next_percent = self.schedule.percent_for(next_ring);
+            if next_percent > self.percent
+                || self.group_rings.values().any(|&ring| ring == next_ring)
+            {
+                self.successes_before_expansion = total_succeeded;
+            }
+            self.ring = next_ring;
+            self.percent = next_percent;
+            self.ring_started_at = now;
+            PromotionOutcome::Promoted {
+                ring: next_ring,
+                percent: self.percent,
+            }
+        } else {
+            self.status = RolloutStatus::Completed;
+            PromotionOutcome::Completed
+        }
+    }
+
+    fn remaining_soak_micros(&self, now: Timestamp) -> i64 {
+        let required_micros = i64::from(self.health_gate.soak_hours).saturating_mul(HOUR_MICROS);
+        let elapsed_micros = now
+            .unix_micros()
+            .saturating_sub(self.ring_started_at.unix_micros());
+        required_micros.saturating_sub(elapsed_micros).max(0)
+    }
+
     fn counts(&self) -> (usize, usize, usize) {
         let mut succeeded = 0usize;
         let mut rolled_back = 0usize;
@@ -742,6 +799,7 @@ impl MemoryUpdateStore {
             ring: RolloutRing::Canary,
             percent: req.schedule.percent_for(RolloutRing::Canary),
             ring_started_at: now,
+            successes_before_expansion: 0,
             status: RolloutStatus::Active,
             schedule: req.schedule,
             health_gate: req.health_gate,
@@ -783,6 +841,16 @@ impl MemoryUpdateStore {
     #[must_use]
     pub fn offer_for_device(&self, ctx: &DeviceOfferContext) -> Option<UpdateOffer> {
         let mut inner = self.lock();
+        // Evaluate before testing ring membership: the first heartbeat from a
+        // wider ring after the soak can receive the offer in this response.
+        for rollout in inner.rollouts.values_mut().filter(|r| {
+            r.tenant == ctx.tenant
+                && r.arch == ctx.arch
+                && r.status == RolloutStatus::Active
+                && r.remaining_soak_micros(ctx.now) == 0
+        }) {
+            rollout.evaluate_promotion(ctx.now);
+        }
         // Pick the highest target version among active rollouts matching tenant + arch
         // where the device can legally upgrade (min_from_version <= running < target).
         let candidate_key = inner
@@ -817,11 +885,6 @@ impl MemoryUpdateStore {
             // consuming an extra concurrency or hourly quota slot.
             if let Some(res) = rollout.in_flight.get_mut(&ctx.device) {
                 res.offered_at = ctx.now;
-                UpdateOffer {
-                    version: rollout.target_version,
-                    rollout: rollout.id,
-                    percent: rollout.percent,
-                }
             } else {
                 // Enforce max_concurrent_pct against fleet_size (100 means uncapped).
                 if rollout.throttle.max_concurrent_pct < 100 {
@@ -856,11 +919,16 @@ impl MemoryUpdateStore {
                     },
                 );
                 rollout.recent_offers.push_back(ctx.now);
-                UpdateOffer {
-                    version: rollout.target_version,
-                    rollout: rollout.id,
-                    percent: rollout.percent,
-                }
+            }
+            // The agent also checks the percentage locally. A group admitted
+            // explicitly is already eligible, irrespective of its hash bucket.
+            let assigned_group = ctx
+                .group
+                .is_some_and(|group| rollout.group_rings.contains_key(&group));
+            UpdateOffer {
+                version: rollout.target_version,
+                rollout: rollout.id,
+                percent: if assigned_group { 100 } else { rollout.percent },
             }
         };
         inner
@@ -890,27 +958,37 @@ impl MemoryUpdateStore {
             reason: report.reason.as_ref().map(|r| r.as_str().to_owned()),
             at: now,
         };
-        let hist = inner.history.entry((tenant, device)).or_default();
-        if hist.len() >= MAX_DEVICE_HISTORY {
-            hist.pop_front();
-        }
-        hist.push_back(entry);
-
-        let Some(rollout_id) = inner
+        let rollout_id = inner
             .active_offers
             .get(&(tenant, device, report.version))
-            .copied()
-        else {
+            .copied();
+        let terminal = matches!(
+            report.state,
+            UpdateState::Succeeded | UpdateState::RolledBack | UpdateState::Failed
+        );
+        let hist = inner.history.entry((tenant, device)).or_default();
+        // A lost check-in response can replay a terminal report after the offer
+        // was cleared. Preserve the timestamp and history slot of the original.
+        // A fresh reservation for another rollout counts as a new observation.
+        let replay = terminal
+            && rollout_id.is_none()
+            && hist.back().is_some_and(|last| {
+                last.version == entry.version
+                    && last.state == entry.state
+                    && last.reason == entry.reason
+            });
+        if !replay {
+            if hist.len() >= MAX_DEVICE_HISTORY {
+                hist.pop_front();
+            }
+            hist.push_back(entry);
+        }
+        let Some(rollout_id) = rollout_id else {
             return ReportOutcome {
                 matched_rollout: None,
                 halted_reason: None,
             };
         };
-
-        let terminal = matches!(
-            report.state,
-            UpdateState::Succeeded | UpdateState::RolledBack | UpdateState::Failed
-        );
 
         let halted_reason = {
             let Some(rollout) = inner.rollouts.get_mut(&(tenant, rollout_id)) else {
@@ -986,45 +1064,7 @@ impl MemoryUpdateStore {
         let Some(rollout) = inner.rollouts.get_mut(&(tenant, rollout_id)) else {
             return Err(UpdateStoreError::RolloutNotFound);
         };
-        if rollout.status != RolloutStatus::Active {
-            return Ok(PromotionOutcome::NotActive {
-                status: rollout.status.clone(),
-            });
-        }
-        if let Some(reason) = rollout.check_health_gate_failure() {
-            rollout.status = RolloutStatus::Halted {
-                reason: reason.clone(),
-            };
-            return Ok(PromotionOutcome::Halted { reason });
-        }
-        let (succeeded, _, _) = rollout.counts();
-        let required_micros = i64::from(rollout.health_gate.soak_hours).saturating_mul(HOUR_MICROS);
-        let elapsed_micros = now
-            .unix_micros()
-            .saturating_sub(rollout.ring_started_at.unix_micros());
-        if elapsed_micros < required_micros || succeeded < rollout.health_gate.min_succeeded {
-            let remaining_micros =
-                u64::try_from(required_micros.saturating_sub(elapsed_micros).max(0))
-                    .unwrap_or(u64::MAX);
-            let remaining_secs = remaining_micros.div_ceil(1_000_000);
-            return Ok(PromotionOutcome::Soaking {
-                remaining_secs,
-                succeeded,
-                min_succeeded: rollout.health_gate.min_succeeded,
-            });
-        }
-        if let Some(next_ring) = rollout.ring.next() {
-            rollout.ring = next_ring;
-            rollout.percent = rollout.schedule.percent_for(next_ring);
-            rollout.ring_started_at = now;
-            Ok(PromotionOutcome::Promoted {
-                ring: next_ring,
-                percent: rollout.percent,
-            })
-        } else {
-            rollout.status = RolloutStatus::Completed;
-            Ok(PromotionOutcome::Completed)
-        }
+        Ok(rollout.evaluate_promotion(now))
     }
 
     /// Pauses an active rollout.
@@ -1199,8 +1239,13 @@ mod tests {
         publish_signed_test_release(&store, "0.2.0", Arch::X86_64, b"fake-msi-payload-0.2.0");
 
         let canary_group = uuid(50);
-        let mut group_rings = BTreeMap::new();
-        group_rings.insert(canary_group, RolloutRing::Canary);
+        let early_group = uuid(51);
+        let broad_group = uuid(52);
+        let group_rings = BTreeMap::from([
+            (canary_group, RolloutRing::Canary),
+            (early_group, RolloutRing::Early),
+            (broad_group, RolloutRing::Broad),
+        ]);
 
         let rollout_id = uuid(2);
         store
@@ -1228,35 +1273,38 @@ mod tests {
             )
             .unwrap();
 
-        // 10 canary devices receive the offer and report Succeeded.
-        for i in 1..=10u8 {
-            let dev = HostId(uuid(100 + i));
-            let offer = store
-                .offer_for_device(&DeviceOfferContext {
+        let report_cohort = |group, first: u8, at| {
+            for i in 1..=10u8 {
+                let dev = HostId(uuid(first + i));
+                let offer = store
+                    .offer_for_device(&DeviceOfferContext {
+                        tenant,
+                        device: dev,
+                        group: Some(group),
+                        running_version: running,
+                        arch: Arch::X86_64,
+                        fleet_size: 100,
+                        now: ts(at),
+                    })
+                    .expect("eligible cohort should receive offer");
+                assert!(in_rollout(dev, offer.rollout, offer.percent));
+                assert_eq!(offer.version, target);
+                assert_eq!(offer.rollout, rollout_id);
+                let outcome = store.record_report(
                     tenant,
-                    device: dev,
-                    group: Some(canary_group),
-                    running_version: running,
-                    arch: Arch::X86_64,
-                    fleet_size: 100,
-                    now: ts(10),
-                })
-                .expect("canary device should receive offer");
-            assert_eq!(offer.version, target);
-            assert_eq!(offer.rollout, rollout_id);
-            let outcome = store.record_report(
-                tenant,
-                dev,
-                &UpdateReport {
-                    version: target,
-                    state: UpdateState::Succeeded,
-                    reason: None,
-                },
-                ts(60),
-            );
-            assert_eq!(outcome.matched_rollout, Some(rollout_id));
-            assert!(outcome.halted_reason.is_none());
-        }
+                    dev,
+                    &UpdateReport {
+                        version: target,
+                        state: UpdateState::Succeeded,
+                        reason: None,
+                    },
+                    ts(at),
+                );
+                assert_eq!(outcome.matched_rollout, Some(rollout_id));
+                assert!(outcome.halted_reason.is_none());
+            }
+        };
+        report_cohort(canary_group, 100, 60);
 
         // Before 24h soak finishes, stays in Soaking.
         let early_eval = store
@@ -1264,35 +1312,34 @@ mod tests {
             .unwrap();
         assert!(matches!(early_eval, PromotionOutcome::Soaking { .. }));
 
-        // After 24h soak, promotes Canary -> Early (25%).
-        let promoted = store
-            .evaluate_promotion(tenant, rollout_id, ts(24 * 3600))
-            .unwrap();
-        assert_eq!(
-            promoted,
-            PromotionOutcome::Promoted {
-                ring: RolloutRing::Early,
-                percent: 25
-            }
-        );
-
-        // After another 24h soak, promotes Early -> Broad (100%).
-        let broad = store
-            .evaluate_promotion(tenant, rollout_id, ts(48 * 3600))
-            .unwrap();
-        assert_eq!(
-            broad,
-            PromotionOutcome::Promoted {
-                ring: RolloutRing::Broad,
-                percent: 100
-            }
-        );
-
-        // After final 24h soak, rollout completes.
-        let completed = store
-            .evaluate_promotion(tenant, rollout_id, ts(72 * 3600))
-            .unwrap();
-        assert_eq!(completed, PromotionOutcome::Completed);
+        // An already updated canary keeps checking in. Its heartbeat advances
+        // at most one ring after each soak, without consuming a new offer.
+        let heartbeat = |hours: i64| {
+            assert!(
+                store
+                    .offer_for_device(&DeviceOfferContext {
+                        tenant,
+                        device: HostId(uuid(101)),
+                        group: Some(canary_group),
+                        running_version: target,
+                        arch: Arch::X86_64,
+                        fleet_size: 100,
+                        now: ts(hours * 3600),
+                    })
+                    .is_none()
+            );
+            store.rollout(tenant, rollout_id).unwrap()
+        };
+        assert_eq!(heartbeat(23).ring, RolloutRing::Canary);
+        assert_eq!(heartbeat(24).ring, RolloutRing::Early);
+        assert_eq!(heartbeat(24).ring, RolloutRing::Early);
+        // Retrying canaries cannot vouch for a wider stage.
+        assert_eq!(heartbeat(48).ring, RolloutRing::Early);
+        report_cohort(early_group, 110, 48 * 3600);
+        assert_eq!(heartbeat(48).ring, RolloutRing::Broad);
+        assert_eq!(heartbeat(72).status, RolloutStatus::Active);
+        report_cohort(broad_group, 120, 72 * 3600);
+        assert_eq!(heartbeat(72).status, RolloutStatus::Completed);
     }
 
     #[test]

@@ -289,6 +289,41 @@ The full TUF-style chain (offline root with a 2-of-3 threshold, targets, snapsho
 scheduled timestamp role), root rotation, publishing the update root and its pointer in trust
 sets, and pinning the Authenticode publisher in the agent are later #226 work.
 
+### Stage releases on the development server
+
+Run `palisade-server dev-server DIR --update-source updates.toml` to exercise
+rollout creation and mTLS downloads with signed release files. Keep the TOML
+under operator control. Set the root version and digest from the trusted update
+root pointer and the manifest digest from verified release checksums. Paths
+resolve relative to the TOML file.
+
+```toml
+root = "update-root.json"
+root_version = 1
+root_sha256 = "<64 hex digits>"
+
+[[release]]
+manifest = "palisade-0.2.0-x64-update.json"
+manifest_sha256 = "<64 hex digits>"
+package = "Palisade-0.2.0-x64.msi"
+```
+
+Add one `[[release]]` per staged package, including the last known-good release.
+At startup the server verifies the root and publishes its pointer in the signed
+development trust set. An invalid root stops startup. Each release must pass
+its manifest pin, signature threshold, validity window and package digests.
+A rejected entry logs `update.release_rejected`; the other verified releases
+remain available. Correct the files and restart to retry.
+
+Create a rollout with `POST /dev/v1/updates/rollouts`. Update-capable check-ins
+evaluate promotion for their tenant and architecture. After the soak, meeting
+the success threshold and resolving outstanding offers allows one ring to
+advance. Widening the eligible cohort requires fresh successes for the next
+promotion. A rollback report can halt the rollout during that same check-in.
+The dev server reloads release files on restart. Enrolments, rollout decisions,
+reservations and report history have process lifetime. The stock agent needs
+the Windows updater helper before it can advertise update capability.
+
 ## Release checklist
 
 ### Pre-flight
