@@ -273,6 +273,7 @@ fn ctx<'a>(
         destination: dest,
         simulation: sim,
         catalogue: None,
+        malicious_files: None,
         provenance: None,
     }
 }

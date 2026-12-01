@@ -260,13 +260,11 @@ async fn world(s: &DevInbox, now: Timestamp, persist_groups: bool) -> Result<Wor
         .into_iter()
         .filter(|e| e.tenant_id == s.tenant)
         .collect();
-    let (mut evidence, applications) = grouped_evidence(s, &events, now, persist_groups).await?;
+    let (mut evidence, mut applications) =
+        grouped_evidence(s, &events, now, persist_groups).await?;
     let devices = group_devices(&s.store, s.tenant, s.group);
     events.retain(|e| devices.contains(&e.host.id));
-    evidence.executions.retain(|e| devices.contains(&e.device));
-    for sightings in evidence.sightings.values_mut() {
-        sightings.retain(|s| devices.contains(&s.device));
-    }
+    scope_evidence(&mut evidence, &mut applications, &devices);
     let policy = published(&s.store, s.tenant, s.group)
         .map_err(|e| Box::new(problem(StatusCode::CONFLICT, e)))?;
     let snapshot = s
@@ -291,6 +289,30 @@ async fn world(s: &DevInbox, now: Timestamp, persist_groups: bool) -> Result<Wor
         events,
         devices,
     })
+}
+
+pub(super) fn scope_evidence(
+    evidence: &mut Evidence,
+    applications: &mut Vec<Application>,
+    devices: &BTreeSet<HostId>,
+) {
+    evidence.executions.retain(|e| devices.contains(&e.device));
+    for sightings in evidence.sightings.values_mut() {
+        sightings.retain(|s| devices.contains(&s.device));
+    }
+    // Bind membership used for app assessments and proposed rules to the group.
+    // Keep tenant file facts available to guardrails that detect broader rule matches.
+    let observed: BTreeSet<_> = evidence
+        .sightings
+        .iter()
+        .filter(|(_, list)| !list.is_empty())
+        .map(|(h, _)| *h)
+        .chain(evidence.executions.iter().map(|e| e.sha256))
+        .collect();
+    for app in applications.iter_mut() {
+        app.members.retain(|m| observed.contains(&m.sha256));
+    }
+    applications.retain(|a| !a.members.is_empty());
 }
 
 async fn grouped_evidence(
@@ -992,6 +1014,7 @@ async fn review_for(
             destination: &destination,
             simulation: simulation.as_ref(),
             catalogue: w.matching.for_subject(&rec.subject),
+            malicious_files: Some(&w.matching.malicious_files),
             provenance: None,
         };
         checked.push(review::Checked {
@@ -1006,17 +1029,14 @@ async fn review_for(
         .items(s.tenant, &[])
         .await
         .map_err(|e| Box::new(internal("the review items could not be read", &e)))?;
-    if existing
-        .iter()
-        .any(|r| r.destination.group != Some(s.group) && recs.iter().any(|rec| rec.key == r.key))
-    {
+    let run = new();
+    let intake = review::intake(&existing, &checked, run, now, &mut new);
+    if !intake.destination_conflicts.is_empty() {
         return Err(Box::new(problem(
             StatusCode::CONFLICT,
             "a recommendation for these files belongs to another destination",
         )));
     }
-    let run = new();
-    let intake = review::intake(&existing, &checked, run, now, &mut new);
     if ids.failed {
         return Err(Box::new(no_id()));
     }
@@ -1049,8 +1069,14 @@ async fn review_for(
         .into_iter()
         .filter(|r| {
             r.destination == destination
-                && recs.iter().any(|candidate| {
-                    candidate.key == r.key
+                && checked.iter().any(|current| {
+                    let candidate = current.recommendation;
+                    // An older approved review can predate the current catalogue guardrails.
+                    !current
+                        .guardrails
+                        .iter()
+                        .any(|g| g.id == guard::GuardId::KnownMalicious)
+                        && candidate.key == r.key
                         && candidate.chosen.identity == r.identity
                         && candidate.evidence.files == r.files
                 })
@@ -1138,6 +1164,19 @@ async fn actions(
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "every proposed hash must match the selected deny entry",
             );
+        }
+    }
+    // The accepted release may have changed since the item's last refresh.
+    // Never stage a review for newly identified malicious files, including fallback subjects.
+    if let (ActionBody::Approve { .. } | ActionBody::ApproveCatalogue { .. }, Some(w)) =
+        (&b.action, &w)
+    {
+        for item in &mut items {
+            item.signals.malicious_file |= item
+                .files
+                .iter()
+                .chain(&item.dimensions.files)
+                .any(|hash| w.matching.malicious_files.contains(hash));
         }
     }
     let linked = match (&b.action, &w) {

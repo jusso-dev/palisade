@@ -551,6 +551,7 @@ fn recommendations_carry_the_rating_and_risky_ones_are_held() {
         destination: &dest,
         simulation: Some(&sim),
         catalogue: a,
+        malicious_files: None,
         provenance: None,
     };
     let a = m.assessed.first();
@@ -572,6 +573,7 @@ fn recommendations_carry_the_rating_and_risky_ones_are_held() {
         destination: &dest,
         simulation: Some(&sim),
         catalogue: m.assessed.first(),
+        malicious_files: None,
         provenance: None,
     };
     let g = guard::check(rec, &ctx2, &settings);
@@ -601,6 +603,7 @@ fn recommendations_carry_the_rating_and_risky_ones_are_held() {
         destination: &dest,
         simulation: Some(&sim),
         catalogue: m.assessed.first(),
+        malicious_files: None,
         provenance: None,
     };
     assert!(
@@ -635,6 +638,7 @@ fn a_known_malicious_match_is_blocked() {
         destination: &dest,
         simulation: Some(&sim),
         catalogue: m.assessed.first(),
+        malicious_files: None,
         provenance: None,
     };
     let g = guard::check(rec, &ctx, &Settings::default());
@@ -857,6 +861,7 @@ fn identity_only_matches_hold_until_independently_assessed() {
         destination: &Destination::default(),
         simulation: None,
         catalogue: Some(a),
+        malicious_files: None,
         provenance: None,
     };
     assert!(
@@ -1024,6 +1029,50 @@ fn deny_indicators_require_provenance_and_only_identify_the_observed_bytes() {
         )
         .unwrap();
     assert_eq!(state.effective()[0].category, Category::KnownMalicious);
+    // The editor also has a benign entry; its aggregate assessment is ambiguous.
+    // The hash still identifies the specific bytes and blocks rules that cover them.
+    raw["identification"]["deny_hashes"] = json!([sha(1)]);
+    let mut entries = base().entries;
+    entries.extend(
+        load(&catalogue("1.0.1", vec![raw.clone()]))
+            .unwrap()
+            .entries,
+    );
+    let apps = group(&ev, &[], &mut ids()).applications;
+    let matching = match_applications(&entries, &apps, &ev);
+    assert_eq!(matching.malicious_files, [sha(1)].into());
+    assert!(!matching.ambiguous.is_empty());
+    let report = recommend(&ev, &apps, None, &Config::default(), at(0), &mut ids());
+    let rec = report
+        .recommendations
+        .iter()
+        .find(|r| r.evidence.files.contains(&sha(1)))
+        .unwrap();
+    let context = Context {
+        evidence: &ev,
+        current: None,
+        destination: &Destination::default(),
+        simulation: None,
+        catalogue: matching.for_subject(&rec.subject),
+        malicious_files: Some(&matching.malicious_files),
+        provenance: None,
+    };
+    assert!(context.catalogue.is_none());
+    assert!(
+        guard::check(rec, &context, &Settings::default())
+            .iter()
+            .any(|r| r.id == GuardId::KnownMalicious && r.severity == guard::Severity::Block)
+    );
+
+    let mut broad = rec.clone();
+    broad.evidence.files = vec![sha(2)];
+    broad.chosen.also_allows = vec![sha(1)];
+    assert!(
+        guard::check(&broad, &context, &Settings::default())
+            .iter()
+            .any(|r| r.id == GuardId::KnownMalicious && r.severity == guard::Severity::Block)
+    );
+
     raw["category"] = json!("productivity");
     assert!(load(&catalogue("1.0.0", vec![raw])).is_err());
 }

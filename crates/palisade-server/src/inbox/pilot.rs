@@ -139,6 +139,7 @@ fn held_out_native_inventory_bulk_triage() {
                 destination: &destination,
                 simulation: Some(&simulation),
                 catalogue: None,
+                malicious_files: None,
                 provenance: None,
             };
             let guardrails = guard::check(rec, &context, &guard::Settings::default());

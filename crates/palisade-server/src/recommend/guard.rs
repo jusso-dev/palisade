@@ -658,6 +658,8 @@ pub struct Context<'a> {
     /// The catalogue's assessment of the recommendation's application, if
     /// it matched an entry (#78).
     pub catalogue: Option<&'a crate::catalogue::Assessment>,
+    /// File-level known-malicious matches, including subjects without a unique app assessment.
+    pub malicious_files: Option<&'a BTreeSet<Sha256Hex>>,
     /// Per-file evidence provenance from [`crate::discovery::merge`], when
     /// imported or offline discovery sources contributed to the evidence
     /// (#73, #475).
@@ -854,6 +856,20 @@ pub fn check_proposal(
                 format!("catalogue entry {}: {}", a.entry, why.join(", ")),
             ));
         }
+    }
+
+    if ctx.malicious_files.is_some_and(|files| {
+        rec.evidence
+            .files
+            .iter()
+            .chain(&proposal.also_allows)
+            .any(|h| files.contains(h))
+    }) && !out.iter().any(|r| r.id == GuardId::KnownMalicious)
+    {
+        out.push(settings.result(
+            GuardId::KnownMalicious,
+            "the proposed rules cover a file identified by the catalogue as malicious".into(),
+        ));
     }
 
     // G019: imported-only evidence is held so auto-apply never picks it.
