@@ -201,8 +201,15 @@
           "type": "array"
         },
         "business_value": {
-          "$ref": "#/$defs/BusinessValue",
-          "description": "The business value."
+          "anyOf": [
+            {
+              "$ref": "#/$defs/BusinessValue"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The reviewed business value."
         },
         "category": {
           "$ref": "#/$defs/Category",
@@ -284,8 +291,15 @@
           "type": "array"
         },
         "risk": {
-          "$ref": "#/$defs/RiskFactors",
-          "description": "The risk factors."
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RiskFactors"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The reviewed risk factors."
         },
         "status": {
           "$ref": "#/$defs/EntryStatus",
@@ -299,6 +313,10 @@
           },
           "type": "array"
         },
+        "unassessed": {
+          "description": "Identity-only entry pending independent assessment. Such matches always require review.",
+          "type": "boolean"
+        },
         "vendor": {
           "description": "Its vendor.",
           "type": "string"
@@ -309,9 +327,7 @@
         "name",
         "vendor",
         "category",
-        "identification",
-        "risk",
-        "business_value"
+        "identification"
       ],
       "type": "object"
     },
@@ -339,6 +355,14 @@
       "additionalProperties": false,
       "description": "How to identify the application's files.",
       "properties": {
+        "deny_hashes": {
+          "description": "Cited whole-file SHA-256 indicators for a known-malicious entry's optional deny template.",
+          "items": {
+            "pattern": "^[A-Fa-f0-9]{64}$",
+            "type": "string"
+          },
+          "type": "array"
+        },
         "installers": {
           "default": [],
           "description": "Installers.",
@@ -519,6 +543,11 @@
         {
           "const": "package_family",
           "description": "Package family name with its publisher.",
+          "type": "string"
+        },
+        {
+          "const": "deny_hash",
+          "description": "An optional deny proposal restricted to observed whole-file SHA-256 values.",
           "type": "string"
         }
       ]

@@ -722,6 +722,9 @@ pub enum Field {
     /// (#328).
     #[serde(rename = "meta.is_dotnet")]
     MetaIsDotnet,
+    /// The signed package manifest's family name. Pair with the trusted publisher (#78).
+    #[serde(rename = "package.family_name")]
+    PackageFamilyName,
     /// A Windows Installer package's `ProductCode` (#328), a GUID. Compared
     /// as a GUID: braces and case do not matter.
     #[serde(rename = "msi.product_code")]
@@ -929,7 +932,7 @@ pub enum Strength {
 
 impl Field {
     /// Every field, in declaration order.
-    pub const ALL: [Self; 99] = [
+    pub const ALL: [Self; 100] = [
         Self::HashSha256,
         Self::HashSha384,
         Self::HashSha512,
@@ -1008,6 +1011,7 @@ impl Field {
         Self::MetaPeMachine,
         Self::MetaPeSubsystem,
         Self::MetaIsDotnet,
+        Self::PackageFamilyName,
         Self::MsiProductCode,
         Self::MsiUpgradeCode,
         Self::MsiProductName,
@@ -1129,7 +1133,8 @@ impl Field {
             | Self::MetaPeMachine
             | Self::MetaPeSubsystem
             | Self::MetaDetectedType
-            | Self::MetaExtensionType => Some(F::Meta),
+            | Self::MetaExtensionType
+            | Self::PackageFamilyName => Some(F::Meta),
             Self::MsiProductName | Self::MsiManufacturer => Some(F::Msi),
             Self::UserName => Some(F::User),
             Self::DeviceHostname
@@ -1222,7 +1227,8 @@ impl Field {
             | Self::MetaPeMachine
             | Self::MetaPeSubsystem
             | Self::MsiProductName
-            | Self::MsiManufacturer => FieldClass::Text,
+            | Self::MsiManufacturer
+            | Self::PackageFamilyName => FieldClass::Text,
             Self::MetaFileSize => FieldClass::Number,
             Self::MetaIsDotnet => FieldClass::Bool,
             Self::MsiProductCode | Self::MsiUpgradeCode | Self::MsiPackageCode => FieldClass::Guid,
@@ -1304,6 +1310,7 @@ impl Field {
             | Self::MetaPeMachine
             | Self::MetaPeSubsystem
             | Self::MetaIsDotnet
+            | Self::PackageFamilyName
             | Self::MsiProductCode
             | Self::MsiUpgradeCode
             | Self::MsiProductName

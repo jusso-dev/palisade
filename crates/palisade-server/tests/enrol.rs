@@ -1644,3 +1644,147 @@ async fn capture_recommend_approve_analytics_and_readiness_end_to_end() {
 
     env.running.shutdown().await;
 }
+
+/// A catalogue match can create only a reviewed organisation proposal of the declared form.
+#[tokio::test]
+async fn catalogue_inbox_action_checks_revision_and_creates_pinned_review_rules() {
+    use palisade_proto::comms::repo::{
+        self, IdentityContent, IdentityUpload, Trigger, UploadIdentities,
+    };
+    use palisade_proto::events::TenantId;
+    use palisade_server::catalogue::Catalogue;
+    use serde_json::json;
+    let env = start().await;
+    let tenant = TenantId(palisade_server::enrol::dev::DEV_TENANT.parse().unwrap());
+    let sha = "cc".repeat(32);
+    let pin = "ab".repeat(32);
+    let catalogue = Catalogue::from_json(&json!({
+        "format":"palisade.catalogue.v1", "version":"1.0.0", "date":"2026-11-29",
+        "entries":[{"id":"org.example.editor","name":"Editor","vendor":"Example",
+        "category":"productivity","identification":{"products":["Editor"],"signers":[{"publisher":"Example","tbs_hash":pin}],"min_supported_version":"2.0.0.0"},
+        "recommended_rules":["publisher_product_version"],"unassessed":true}]
+    }).to_string()).unwrap();
+    let mut snapshot = env.dev.catalogues.read(tenant).await.unwrap();
+    snapshot.state.stage(catalogue).unwrap();
+    snapshot.state.accept("reviewer").unwrap();
+    let revision = env
+        .dev
+        .catalogues
+        .save(tenant, snapshot)
+        .await
+        .unwrap()
+        .unwrap();
+
+    env.dev.publish(&audit_bundle(&"aa".repeat(32)), 3).unwrap();
+    let (mtls, device) = enrolled(&env, 42).await;
+    let observed = IdentityContent::from_record(json!({
+        "schema":"fileid.v1","library_version":"0.1.0","content_sha256":sha,
+        "kind":{"status":"computed","value":{"content_kind":"pe","pe_sub_kind":"exe"}},
+        "signing_state":{"status":"computed","value":{"state":"trusted","signer":{
+            "publisher_name":"Example","product_name":"Editor","leaf":{"tbs_hash_sha256":pin}
+        }}},
+        "pe":{"status":"computed","value":{"version":{"product_name":"Editor","file_version_quad":"2.5.0.0"}}}
+    })).unwrap();
+    let uploads = UploadIdentities {
+        identities: BoundedVec::new(vec![IdentityUpload {
+            sha256: sha.parse().unwrap(),
+            trigger: Trigger::FirstExecution,
+            content: observed,
+            observation: None,
+            refresh: false,
+        }])
+        .unwrap(),
+    };
+    let reply = send(
+        mtls.clone(),
+        env.agent,
+        &post(
+            repo::PATH_REPO_IDENTITIES,
+            &serde_json::to_vec(&uploads).unwrap(),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(reply.status, 200, "{}", reply.body);
+    let event = audited(device, 0, 0, &sha);
+    let batch = palisade_proto::comms::ingest::write_batch([event.as_bytes()]);
+    assert_eq!(
+        send(mtls, env.agent, &post("/v1/events", &batch))
+            .await
+            .unwrap()
+            .status,
+        200
+    );
+    let admin = || client(&env, None);
+    assert_eq!(
+        send(admin(), env.admin, &post("/dev/v1/inbox/refresh", b""))
+            .await
+            .unwrap()
+            .status,
+        200
+    );
+    let rows = send(
+        admin(),
+        env.admin,
+        &get_request("/dev/v1/inbox?status=open"),
+    )
+    .await
+    .unwrap()
+    .json();
+    let row = &rows["items"][0];
+    assert_eq!(row["catalogue"]["entry"], "org.example.editor", "{rows}");
+    let id = row["id"].as_str().unwrap();
+    let action = |revision: i64, template: &str| {
+        post("/dev/v1/inbox/actions", json!({
+        "items":[id], "actor":"reviewer",
+        "action":{"type":"approve_catalogue","entry":"org.example.editor","template":template,"revision":revision}
+    }).to_string().as_bytes())
+    };
+    assert_eq!(
+        send(
+            admin(),
+            env.admin,
+            &action(revision - 1, "publisher_product_version")
+        )
+        .await
+        .unwrap()
+        .status,
+        409
+    );
+    assert_eq!(
+        send(admin(), env.admin, &action(revision, "publisher_product"))
+            .await
+            .unwrap()
+            .status,
+        422
+    );
+    let reply = send(
+        admin(),
+        env.admin,
+        &action(revision, "publisher_product_version"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(reply.status, 200, "{}", reply.body);
+    assert_eq!(
+        reply.json()["results"][0]["item"]["status"],
+        "awaiting_policy",
+        "{}",
+        reply.body
+    );
+    let item = send(
+        admin(),
+        env.admin,
+        &get_request(&format!("/dev/v1/inbox/{id}")),
+    )
+    .await
+    .unwrap()
+    .json();
+    let review = &item["review_items"][0];
+    assert_eq!(review["identity"], "publisher_product_version", "{item}");
+    assert_eq!(review["status"], "held", "{review}");
+    let rule = &review["rules"][0];
+    assert!(rule.to_string().contains(&pin) && rule.to_string().contains("2.0.0.0"));
+    assert_eq!(rule["metadata"]["source"], "recommendation");
+    env.running.shutdown().await;
+}

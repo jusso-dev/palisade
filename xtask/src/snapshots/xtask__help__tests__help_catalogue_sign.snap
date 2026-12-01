@@ -1,0 +1,18 @@
+---
+source: xtask/src/help.rs
+expression: help_for(&path)
+---
+Write a signed release using a dedicated P-384 PKCS#8 DER content key
+
+Usage: cargo xtask catalogue sign <SOURCE> <KEY>
+
+Arguments:
+  <SOURCE>
+          Catalogue YAML/JSON file or source tree
+
+  <KEY>
+          Private content key file, or - to read it from standard input
+
+Options:
+  -h, --help
+          Print help

@@ -151,6 +151,8 @@ fn internal(what: &str, e: &dyn std::fmt::Display) -> Response {
 /// What one request reads: the tenant's evidence, applications, the
 /// published policy and the events.
 struct World {
+    catalogue_revision: i64,
+    entries: Vec<crate::catalogue::Entry>,
     matching: crate::catalogue::Matching,
     evidence: Evidence,
     applications: Vec<Application>,
@@ -196,12 +198,12 @@ async fn world(s: &DevInbox, now: Timestamp) -> Result<World, Fail> {
         .read(s.tenant)
         .await
         .map_err(|e| Box::new(internal("the catalogue could not be read", &e)))?;
-    let matching = crate::catalogue::match_applications(
-        &snapshot.state.effective(),
-        &grouping.applications,
-        &evidence,
-    );
+    let entries = snapshot.state.effective();
+    let matching =
+        crate::catalogue::match_applications(&entries, &grouping.applications, &evidence);
     Ok(World {
+        catalogue_revision: snapshot.revision,
+        entries,
         matching,
         evidence,
         applications: grouping.applications,
@@ -420,7 +422,16 @@ async fn one(State(s): State<DevInbox>, Path(id): Path<String>) -> Response {
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 enum ActionBody {
     Approve,
+    ApproveCatalogue {
+        entry: String,
+        template: crate::catalogue::RuleTemplate,
+        revision: i64,
+    },
     Deny,
+    DenyCatalogue {
+        entry: String,
+        revision: i64,
+    },
     #[serde(untagged)]
     Triage(Triage),
 }
@@ -451,6 +462,7 @@ async fn review_for(
     s: &DevInbox,
     w: &World,
     files: &BTreeSet<Sha256Hex>,
+    selection: Option<(&str, crate::catalogue::RuleTemplate, i64)>,
     now: Timestamp,
 ) -> Result<Vec<review::Item>, Fail> {
     let evaluator = match &w.policy {
@@ -479,6 +491,43 @@ async fn review_for(
         now,
         &mut new,
     );
+    if let Some((entry_id, template, revision)) = selection {
+        if revision != w.catalogue_revision {
+            return Err(Box::new(problem(
+                StatusCode::CONFLICT,
+                "the catalogue has changed",
+            )));
+        }
+        let fail = |m: &str| Box::new(problem(StatusCode::UNPROCESSABLE_ENTITY, m.to_owned()));
+        let entry = w
+            .entries
+            .iter()
+            .find(|e| e.id == entry_id)
+            .ok_or_else(|| fail("the selected entry is unavailable"))?;
+        report
+            .recommendations
+            .retain(|r| r.evidence.files.iter().any(|f| files.contains(f)));
+        if report.recommendations.is_empty() {
+            return Err(fail("no eligible recommendation for this entry"));
+        }
+        for rec in &mut report.recommendations {
+            let matched = w.matching.for_subject(&rec.subject).is_some_and(|a| {
+                a.entry == entry_id
+                    && rec
+                        .evidence
+                        .files
+                        .iter()
+                        .all(|f| a.matched_files.contains(f))
+            });
+            if !matched {
+                return Err(fail(
+                    "every proposed file must match the selected catalogue entry",
+                ));
+            }
+            recommend::select_template(rec, entry, template, &w.evidence, &config, now, &mut new)
+                .map_err(|message| fail(&message))?;
+        }
+    }
     crate::catalogue::annotate(&mut report, &w.matching);
     let recs: Vec<&recommend::Recommendation> = report
         .recommendations
@@ -540,7 +589,10 @@ async fn review_for(
         .map_err(|e| Box::new(internal("the review items could not be read", &e)))?;
     Ok(all
         .into_iter()
-        .filter(|r| r.files.iter().any(|f| files.contains(f)))
+        .filter(|r| {
+            r.files.iter().any(|f| files.contains(f))
+                && (selection.is_none() || recs.iter().any(|rec| rec.key == r.key))
+        })
         .collect())
 }
 
@@ -564,7 +616,13 @@ async fn actions(State(s): State<DevInbox>, b: Bytes) -> Response {
             Err(e) => return store_error(&e),
         }
     }
-    let needs_world = matches!(b.action, ActionBody::Approve | ActionBody::Deny);
+    let needs_world = matches!(
+        b.action,
+        ActionBody::Approve
+            | ActionBody::ApproveCatalogue { .. }
+            | ActionBody::Deny
+            | ActionBody::DenyCatalogue { .. }
+    );
     let w = if needs_world {
         match world(&s, now).await {
             Ok(w) => Some(w),
@@ -573,14 +631,49 @@ async fn actions(State(s): State<DevInbox>, b: Bytes) -> Response {
     } else {
         None
     };
+    if let (ActionBody::DenyCatalogue { entry, revision }, Some(w)) = (&b.action, &w) {
+        if *revision != w.catalogue_revision {
+            return problem(StatusCode::CONFLICT, "the catalogue has changed");
+        }
+        let offered = w.entries.iter().find(|e| {
+            e.id == *entry
+                && e.category == crate::catalogue::Category::KnownMalicious
+                && e.recommended_rules
+                    .contains(&crate::catalogue::RuleTemplate::DenyHash)
+        });
+        let Some(offered) = offered else {
+            return problem(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "no deny template from this catalogue entry",
+            );
+        };
+        if items
+            .iter()
+            .flat_map(|i| &i.files)
+            .any(|h| !w.evidence.files.get(h).is_some_and(|f| offered.matches(f)))
+        {
+            return problem(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "every proposed hash must match the selected deny entry",
+            );
+        }
+    }
     let linked = match (&b.action, &w) {
-        (ActionBody::Approve, Some(w)) => {
+        (action @ (ActionBody::Approve | ActionBody::ApproveCatalogue { .. }), Some(w)) => {
+            let selection = match action {
+                ActionBody::ApproveCatalogue {
+                    entry,
+                    template,
+                    revision,
+                } => Some((entry.as_str(), *template, *revision)),
+                _ => None,
+            };
             let files: BTreeSet<Sha256Hex> = items
                 .iter()
                 .filter(|i| !i.known_malicious())
                 .flat_map(|i| i.files.iter().copied())
                 .collect();
-            match review_for(&s, w, &files, now).await {
+            match review_for(&s, w, &files, selection, now).await {
                 Ok(l) => l,
                 Err(r) => return *r,
             }
@@ -596,7 +689,7 @@ async fn actions(State(s): State<DevInbox>, b: Bytes) -> Response {
     for mut item in items {
         let reason = b.reason.as_deref();
         let done = match &b.action {
-            ActionBody::Approve => {
+            ActionBody::Approve | ActionBody::ApproveCatalogue { .. } => {
                 let mine: Vec<review::Item> = linked
                     .iter()
                     .filter(|r| r.files.iter().any(|f| item.files.contains(f)))
@@ -604,7 +697,7 @@ async fn actions(State(s): State<DevInbox>, b: Bytes) -> Response {
                     .collect();
                 super::approve(&mut item, &mine, &b.actor, reason, now)
             }
-            ActionBody::Deny => {
+            ActionBody::Deny | ActionBody::DenyCatalogue { .. } => {
                 super::deny(&mut item, &facts, &b.actor, reason, now, &mut || ids.next())
             }
             ActionBody::Triage(t) => super::act(&mut item, t.clone(), &b.actor, reason, now),

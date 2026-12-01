@@ -187,10 +187,10 @@ try {
             }
             if ($f.installer.status -eq 'computed') {
                 $i = $f.installer.value
-                $identity.installer = @{status='computed';value=@{product_code=$i.product_code;upgrade_code=$i.upgrade_code;product_version=(Label $i.product_version);product_name=(Label $i.product_name)}}
+                $identity.installer = @{status='computed';value=@{signature_valid=$i.signature_valid;product_code=$i.product_code;upgrade_code=$i.upgrade_code;product_version=(Label $i.product_version);product_name=(Label $i.product_name)}}
             }
             if ($f.package.status -eq 'computed') {
-                $identity.package = @{status='computed';value=@{pfn=(Label $f.package.value.pfn);is_framework=$f.package.value.is_framework}}
+                $identity.package = @{status='computed';value=@{signature_valid=$f.package.value.signature_valid;pfn=(Label $f.package.value.pfn);is_framework=$f.package.value.is_framework}}
             }
             $ref.fileid = $identity
         }

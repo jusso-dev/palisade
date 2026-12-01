@@ -330,7 +330,7 @@ fn updates_wait_for_acceptance_and_the_overlay_survives() {
 
     let mut next = base();
     next.version = "1.1.0".into();
-    next.entries[0].business_value.score = 7;
+    next.entries[0].business_value.as_mut().unwrap().score = 7;
     next.entries.remove(1);
     next.entries.push(
         serde_json::from_value(entry("org.example.viewer", "Vendor", "Viewer", "media")).unwrap(),
@@ -347,7 +347,8 @@ fn updates_wait_for_acceptance_and_the_overlay_survives() {
     let editor = e.iter().find(|x| x.id == "org.example.editor").unwrap();
     assert_eq!(editor.category, Category::DeveloperTools);
     assert_eq!(
-        editor.business_value.score, 9,
+        editor.business_value.as_ref().unwrap().score,
+        9,
         "the overlay wins over the update"
     );
     assert!(e.iter().any(|x| x.id == "org.example.viewer"));
@@ -379,6 +380,9 @@ fn version_order() {
     assert!(newer("1.0.1", "1.0.0"));
     assert!(newer("1.0.0", "1.0.0-rc.1"));
     assert!(!newer("1.0.0", "1.0.0"));
+    assert!(newer("1.0.0-rc.10", "1.0.0-rc.9"));
+    assert!(!newer("1.0.0+next", "1.0.0+old"));
+    assert!(!semver_ok("1.0.0-01"));
     assert!(!newer("0.9.9", "1.0.0"));
     assert!(newer("10.0.0", "9.9.9"));
 }
@@ -465,7 +469,11 @@ fn recommendations_carry_the_rating_and_risky_ones_are_held() {
         "code_execution_surface": 3, "known_exploited_vulns": 3, "data_exfil_potential": 3,
         "signing_hygiene": 3, "eol_status": false});
     let (r, m, ev3) = rec_and_assessment("productivity", high);
-    assert!(m.assessed[0].combined >= 8, "{:?}", m.assessed[0]);
+    assert!(
+        m.assessed[0].combined.is_some_and(|n| n >= 8),
+        "{:?}",
+        m.assessed[0]
+    );
     let rec = r
         .recommendations
         .iter()
@@ -573,7 +581,17 @@ async fn admin_import_requires_permission_and_accepts_only_the_reviewed_revision
     };
     let admin = issue(&["catalogue:read", "catalogue:write"]);
     let reader = issue(&["catalogue:read"]);
+    use palisade_proto::pki::{KeyPurpose, SignatureAlgorithm, Signer as _, SoftwareSigner};
+    let mut signer = SoftwareSigner::new();
+    let kid = signer
+        .generate(
+            KeyPurpose::ContentSigning,
+            SignatureAlgorithm::EcdsaP384Sha384,
+        )
+        .unwrap();
+    let release = signed::Release::sign(base(), &signer, &kid).unwrap();
     let app = routes::Routes {
+        content_keys: vec![signer.public_key(&kid).unwrap()],
         store: Arc::default(),
         tokens,
         clock: Arc::new(FixedClock(at(0))),
@@ -594,7 +612,16 @@ async fn admin_import_requires_permission_and_accepts_only_the_reviewed_revision
         };
         app.clone().oneshot(req.unwrap())
     };
-    let stage = json!({"revision":0,"action":{"type":"stage","catalogue":base()}});
+    let stage = json!({"revision":0,"action":{"type":"stage","release":release}});
+    let mut altered = stage.clone();
+    altered["action"]["release"]["catalogue"]["entries"][0]["vendor"] = json!("other");
+    assert_eq!(
+        send(Some(altered), Some(admin.token.expose()))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
     assert_eq!(
         send(None, None).await.unwrap().status(),
         StatusCode::UNAUTHORIZED
@@ -642,4 +669,218 @@ fn released_catalogue_schema_matches_the_importer() {
     let released: Value =
         serde_json::from_str(include_str!("../../../../schemas/catalogue/v1.json")).unwrap();
     assert_eq!(released, *schemars::schema_for!(Catalogue).as_value());
+}
+
+#[test]
+fn identity_only_matches_hold_until_independently_assessed() {
+    let mut raw = entry("org.example.editor", "Vendor", "Editor", "productivity");
+    raw["unassessed"] = json!(true);
+    assert!(load(&catalogue("1.0.0", vec![raw.clone()])).is_err());
+    raw.as_object_mut().unwrap().remove("risk");
+    raw.as_object_mut().unwrap().remove("business_value");
+    let ev = evidence();
+    let apps = group(&ev, &[], &mut ids()).applications;
+    let mut state = accepted(load(&catalogue("1.0.0", vec![raw.clone()])).unwrap());
+    state
+        .set_override(
+            "org.example.editor",
+            Override {
+                business_value: Some(1),
+                risk: Some(RiskFactors::default()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let m = match_applications(&state.effective(), &apps, &ev);
+    let a = &m.assessed[0];
+    assert_eq!((a.risk, a.business_value, a.combined), (None, None, None));
+    let mut report = recommend(&ev, &apps, None, &Config::default(), at(0), &mut ids());
+    annotate(&mut report, &m);
+    let rec = report
+        .recommendations
+        .iter()
+        .find(|r| r.evidence.files.contains(&sha(1)))
+        .unwrap();
+    let note = rec
+        .chosen
+        .risks
+        .iter()
+        .find(|r| r.code == "catalogue")
+        .unwrap();
+    assert!(note.note.contains("pending independent review") && !note.note.contains("/10"));
+    let ctx = Context {
+        evidence: &ev,
+        current: None,
+        destination: &Destination::default(),
+        simulation: None,
+        catalogue: Some(a),
+        provenance: None,
+    };
+    assert!(
+        guard::check(rec, &ctx, &Settings::default())
+            .iter()
+            .any(|g| g.id == GuardId::CatalogueRisk && g.severity == guard::Severity::Hold)
+    );
+    raw.as_object_mut().unwrap().remove("unassessed");
+    assert!(load(&catalogue("1.0.0", vec![raw])).is_err());
+}
+
+#[test]
+fn catalogue_templates_bind_the_selected_version_pin_and_signed_package_family() {
+    use crate::recommend::{Identity, select_template};
+    let (report, _, mut ev) = rec_and_assessment("productivity", json!({}));
+    let initial = report
+        .recommendations
+        .iter()
+        .find(|r| r.evidence.files.contains(&sha(1)))
+        .unwrap();
+    let mut entry = base().entries.remove(0);
+    let config = Config::default();
+    let mut rec = initial.clone();
+    // A version floor higher than an observed member cannot be silently lowered.
+    entry.identification.min_supported_version = Some("9.0.0.0".into());
+    assert!(
+        select_template(
+            &mut rec,
+            &entry,
+            RuleTemplate::PublisherProductVersion,
+            &ev,
+            &config,
+            at(0),
+            &mut ids()
+        )
+        .is_err()
+    );
+    entry.identification.min_supported_version = Some("1.2.0.0".into());
+    entry.identification.signers[0].tbs_hash = Some("ab".repeat(32));
+    select_template(
+        &mut rec,
+        &entry,
+        RuleTemplate::PublisherProductVersion,
+        &ev,
+        &config,
+        at(0),
+        &mut ids(),
+    )
+    .unwrap();
+    assert_eq!(rec.chosen.identity, Identity::PublisherProductVersion);
+    let rule = &rec.chosen.rules[0];
+    assert!(guard::check_rule(rule, &Settings::default()).is_empty());
+    let wire = serde_json::to_string(rule).unwrap();
+    assert!(wire.contains("signer.tbs_hash") && wire.contains("leaf") && wire.contains("1.2.0.0"));
+    assert!(rec.key.contains("catalogue:org.example.editor"));
+    assert!(
+        select_template(
+            &mut rec,
+            &entry,
+            RuleTemplate::PublisherProduct,
+            &ev,
+            &config,
+            at(0),
+            &mut ids()
+        )
+        .is_err()
+    );
+    let mut rec = initial.clone();
+    entry.identification.packages = vec![Package {
+        pfn: "Example.Editor_abc".into(),
+        publisher: "Vendor".into(),
+    }];
+    entry.recommended_rules = vec![RuleTemplate::PackageFamily];
+    for f in ev.files.values_mut() {
+        f.pfn = Some("Example.Editor_abc".into());
+        f.kind = Some(crate::apps::FileKind::Package);
+    }
+    assert!(
+        select_template(
+            &mut rec,
+            &entry,
+            RuleTemplate::PackageFamily,
+            &ev,
+            &config,
+            at(0),
+            &mut ids()
+        )
+        .is_err()
+    );
+    for f in ev.files.values_mut() {
+        f.package_verified = true;
+    }
+    select_template(
+        &mut rec,
+        &entry,
+        RuleTemplate::PackageFamily,
+        &ev,
+        &config,
+        at(0),
+        &mut ids(),
+    )
+    .unwrap();
+    assert_eq!(rec.chosen.identity, Identity::PackageFamily);
+    assert!(guard::check_rule(&rec.chosen.rules[0], &Settings::default()).is_empty());
+    assert!(
+        rec.chosen
+            .also_allows
+            .iter()
+            .all(|h| *h != sha(3) && *h != sha(4))
+    );
+}
+
+#[test]
+fn auto_accept_requires_a_pinned_content_signature_and_keeps_its_proof() {
+    use palisade_proto::pki::{KeyPurpose, SignatureAlgorithm, Signer as _, SoftwareSigner};
+    let mut signer = SoftwareSigner::new();
+    let alg = SignatureAlgorithm::EcdsaP384Sha384;
+    let key = signer.generate(KeyPurpose::ContentSigning, alg).unwrap();
+    let unrelated = signer.generate(KeyPurpose::PolicySigning, alg).unwrap();
+    assert!(signed::Release::sign(base(), &signer, &unrelated).is_err());
+    let release = signed::Release::sign(base(), &signer, &key).unwrap();
+    let mut state = State {
+        auto_update: AutoUpdate::AutoAccept,
+        ..State::new()
+    };
+    assert!(
+        release
+            .clone()
+            .stage(&mut state, &[signer.public_key(&unrelated).unwrap()])
+            .is_err()
+    );
+    assert!(state.accepted.is_none() && state.pending.is_none());
+    let trusted = [signer.public_key(&key).unwrap()];
+    release.clone().stage(&mut state, &trusted).unwrap();
+    assert_eq!(state.accepted.as_ref().unwrap().version, "1.0.0");
+    assert_eq!(state.accepted_signature.as_ref(), Some(&release.proof));
+    assert!(state.pending.is_none() && state.pending_signature.is_none());
+    assert!(release.stage(&mut state, &trusted).is_err());
+}
+
+#[test]
+fn deny_indicators_require_provenance_and_only_identify_the_observed_bytes() {
+    let mut raw = entry(
+        "org.example.indicator",
+        "Vendor",
+        "Editor",
+        "known_malicious",
+    );
+    raw["identification"] = json!({"deny_hashes":[sha(4).to_string()]});
+    raw["recommended_rules"] = json!(["deny_hash"]);
+    assert!(load(&catalogue("1.0.0", vec![raw.clone()])).is_err());
+    raw["references"] = json!(["https://example.org/advisory"]);
+    let c = load(&catalogue("1.0.0", vec![raw.clone()])).unwrap();
+    let ev = evidence();
+    assert!(c.entries[0].matches(&ev.files[&sha(4)]));
+    assert!(!c.entries[0].matches(&ev.files[&sha(3)]));
+    let mut state = accepted(c);
+    state
+        .set_override(
+            "org.example.indicator",
+            Override {
+                category: Some(Category::Productivity),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(state.effective()[0].category, Category::KnownMalicious);
+    raw["category"] = json!("productivity");
+    assert!(load(&catalogue("1.0.0", vec![raw])).is_err());
 }

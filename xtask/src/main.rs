@@ -64,6 +64,7 @@ fn main() -> ExitCode {
         C::Audit => run_audit(),
         C::Catalogue(action) => {
             let (command, paths) = match action {
+                cli::CatalogueCommand::Sign { source, key } => ("sign", vec![source, key]),
                 cli::CatalogueCommand::Validate { source } => ("validate", vec![source]),
                 cli::CatalogueCommand::Build { source } => ("build", vec![source]),
                 cli::CatalogueCommand::Pilot {

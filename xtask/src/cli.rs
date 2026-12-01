@@ -158,6 +158,13 @@ pub enum Command {
 /// Offline catalogue commands.
 #[derive(Debug, Subcommand)]
 pub enum CatalogueCommand {
+    /// Write a signed release using a dedicated P-384 PKCS#8 DER content key
+    Sign {
+        /// Catalogue YAML/JSON file or source tree
+        source: PathBuf,
+        /// Private content key file, or - to read it from standard input
+        key: PathBuf,
+    },
     /// Measure coverage and score a 200-match sample against independent labels
     Pilot {
         /// Catalogue YAML/JSON file or source tree

@@ -655,6 +655,7 @@ pub const KEYS: &[Key] = &[
     k2(599, "net"),
     k2(600, "process"),
     k2(601, "env"),
+    k2(602, "package.family_name"),
     k(-1, "description"),
     k(-2, "hidden"),
     k(-3, "category_path"),

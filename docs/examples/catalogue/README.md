@@ -21,15 +21,27 @@ catalogue file or a source directory. In a source directory, `catalogue.yaml` co
 compiler verifies the path against the entry, rejects unknown fields and duplicate keys,
 checks references across categories, and emits entries in ID order.
 
+Use `cargo xtask catalogue sign SOURCE PRIVATE_KEY.der` to produce the signed release
+asset `catalogue.signed.json`. Supply a dedicated P-384 key in PKCS#8 DER format from
+the signing account. Use `-` for the key path to read the DER from standard input.
+Publish the release and distribute its public key through the
+organisation's trusted configuration. The importer verifies the signature before staging.
+
 ## Contributing a data entry
 
-Keep named products, evidence and their attribution in the separately licensed data
-repository. Start from an entry in the example JSON. Record the official release URL,
+The [public data repository](https://github.com/jusso-dev/palisade-catalogue) contains
+named products, per-entry evidence, and licence and attribution files.
+Start from an entry in the example JSON. Record the official release URL,
 version, platform, installer digest, maintainer and review date. Inspect official signed
 files with `pal fileid inspect`. Copy the verified signer and exact product name, signed
 package family or signed installer upgrade code. Record the expected members, dependencies,
 category, risk factors and business-value rationale. For a vulnerability mapping, cite the
 advisory and verify the affected product-version bounds against the named CPE.
+
+For identity-only entries, set `unassessed: true` and omit both `risk` and
+`business_value`. These entries can match inventory. The inbox prioritises them and
+guardrail G017 holds recommendations for review. A reviewed release must supply both
+ratings before a tenant can override their values.
 
 A second maintainer should reproduce the identity from the release, check for overlap
 with other entries and verify the proposed rule scope. Exercise an unsigned or differently

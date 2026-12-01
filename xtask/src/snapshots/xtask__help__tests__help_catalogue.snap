@@ -7,6 +7,7 @@ Compile or validate an offline application catalogue
 Usage: cargo xtask catalogue <COMMAND>
 
 Commands:
+  sign      Write a signed release using a dedicated P-384 PKCS#8 DER content key
   pilot     Measure coverage and score a 200-match sample against independent labels
   validate  Validate the catalogue, including cross-entry references and identity rules
   build     Write the validated release JSON to standard output

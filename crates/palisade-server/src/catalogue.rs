@@ -19,16 +19,15 @@
 //!
 //! # Updates
 //!
-//! There is no network fetching here. A catalogue is imported offline and
-//! staged ([`State::stage`]); an administrator reviews the changelog
-//! ([`diff`]) and accepts it ([`State::accept`]). The tenant's overlay
-//! (its own edits to entries) survives every update. A signed update
-//! channel needs a content-signing key domain (#18) and is a follow-up.
+//! Signed releases are verified against independently pinned content keys. Staged
+//! updates expose a changelog for review. Tenant overrides survive acceptance.
 
 mod advisory;
+pub(crate) mod channel;
 pub use advisory::{Advisory, VersionRisk};
 pub(crate) mod pilot;
 pub mod routes;
+pub mod signed;
 pub(crate) mod source;
 pub mod store;
 
@@ -200,6 +199,10 @@ pub struct Identification {
     pub packages: Vec<Package>,
     /// Installers.
     pub installers: Vec<Installer>,
+    /// Cited whole-file SHA-256 indicators for a known-malicious entry's optional deny template.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[schemars(inner(regex(pattern = "^[A-Fa-f0-9]{64}$")))]
+    pub deny_hashes: Vec<String>,
     /// The lowest version still supported by its publisher.
     pub min_supported_version: Option<String>,
 }
@@ -214,6 +217,8 @@ pub enum RuleTemplate {
     PublisherProduct,
     /// Package family name with its publisher.
     PackageFamily,
+    /// An optional deny proposal restricted to observed whole-file SHA-256 values.
+    DenyHash,
 }
 
 /// The documented risk factors. Each graded factor runs from 0 (none) to 3
@@ -354,10 +359,15 @@ pub struct Entry {
     /// The rule forms an organisation may create from it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub recommended_rules: Vec<RuleTemplate>,
-    /// The risk factors.
-    pub risk: RiskFactors,
-    /// The business value.
-    pub business_value: BusinessValue,
+    /// Identity-only entry pending independent assessment. Such matches always require review.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unassessed: bool,
+    /// The reviewed risk factors.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub risk: Option<RiskFactors>,
+    /// The reviewed business value.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub business_value: Option<BusinessValue>,
     /// CPE 2.3 names, for vulnerability mapping.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cpe: Vec<String>,
@@ -425,22 +435,11 @@ fn text_ok(s: &str) -> bool {
 }
 
 fn date_ok(s: &str) -> bool {
-    let b = s.as_bytes();
-    b.len() == 10
-        && b[4] == b'-'
-        && b[7] == b'-'
-        && b.iter()
-            .enumerate()
-            .all(|(i, c)| i == 4 || i == 7 || c.is_ascii_digit())
+    palisade_policy::model::Date::parse(s).is_some()
 }
 
 fn semver_ok(s: &str) -> bool {
-    let core = s.split(['-', '+']).next().unwrap_or_default();
-    let parts: Vec<&str> = core.split('.').collect();
-    parts.len() == 3
-        && parts
-            .iter()
-            .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+    semver::Version::parse(s).is_ok()
 }
 
 impl Entry {
@@ -464,6 +463,7 @@ impl Entry {
             i.main_executables.len(),
             i.packages.len(),
             i.installers.len(),
+            i.deny_hashes.len(),
             self.subcategories.len(),
             self.members.len(),
             self.cpe.len(),
@@ -503,7 +503,19 @@ impl Entry {
         let by_signer = !i.signers.is_empty() && !i.products.is_empty();
         let by_package = !i.packages.is_empty();
         let by_installer = i.installers.iter().any(|x| !x.upgrade_codes.is_empty());
-        if !(by_signer || by_package || by_installer) {
+        let has_deny_hashes = !i.deny_hashes.is_empty();
+        let dangerous = self.category == Category::KnownMalicious;
+        if has_deny_hashes
+            && (!dangerous
+                || self.references.is_empty()
+                || i.deny_hashes
+                    .iter()
+                    .any(|h| h.parse::<Sha256Hex>().is_err())
+                || !self.recommended_rules.contains(&RuleTemplate::DenyHash))
+        {
+            e.push(format!("{id}: deny_hashes require a known-malicious deny_hash template, SHA-256 values and source references"));
+        }
+        if !(by_signer || by_package || by_installer || has_deny_hashes) {
             e.push(format!(
                 "{id}: needs a signer with a product, a package or an installer code; a name alone never identifies an application"
             ));
@@ -512,6 +524,7 @@ impl Entry {
             let ok = match r {
                 RuleTemplate::PublisherProduct | RuleTemplate::PublisherProductVersion => by_signer,
                 RuleTemplate::PackageFamily => by_package,
+                RuleTemplate::DenyHash => dangerous,
             };
             if !ok {
                 e.push(format!(
@@ -538,11 +551,21 @@ impl Entry {
                 ));
             }
         }
-        if let Err(m) = self.risk.check() {
+        if !matches!(
+            (self.unassessed, &self.risk, &self.business_value),
+            (true, None, None) | (false, Some(_), Some(_))
+        ) {
+            e.push(format!(
+                "{id}: supply both ratings, or set unassessed and omit both"
+            ));
+        }
+        if let Some(Err(m)) = self.risk.as_ref().map(RiskFactors::check) {
             e.push(format!("{id}: {m}"));
         }
-        if !(1..=10).contains(&self.business_value.score)
-            || !text_ok(&self.business_value.rationale)
+        if self
+            .business_value
+            .as_ref()
+            .is_some_and(|b| !(1..=10).contains(&b.score) || !text_ok(&b.rationale))
         {
             e.push(format!(
                 "{id}: business_value needs a score of 1 to 10 and a rationale"
@@ -551,7 +574,12 @@ impl Entry {
         if self.last_reviewed.as_deref().is_some_and(|d| !date_ok(d)) {
             e.push(format!("{id}: last_reviewed is not YYYY-MM-DD"));
         }
-        if self.category == Category::KnownMalicious && !self.recommended_rules.is_empty() {
+        if dangerous
+            && self
+                .recommended_rules
+                .iter()
+                .any(|r| *r != RuleTemplate::DenyHash)
+        {
             e.push(format!(
                 "{id}: a known-malicious entry offers deny templates only, never allow rules"
             ));
@@ -561,8 +589,8 @@ impl Entry {
 
     /// The risk score ([`RiskFactors::score`]).
     #[must_use]
-    pub fn risk_score(&self) -> u8 {
-        self.risk.score()
+    pub fn risk_score(&self) -> Option<u8> {
+        self.risk.as_ref().map(RiskFactors::score)
     }
 
     /// Whether `f` is one of this entry's files: a trusted signer of the
@@ -572,6 +600,16 @@ impl Entry {
     pub fn matches(&self, f: &FileFacts) -> bool {
         let i = &self.identification;
         let eq = |a: &str, b: &str| a.eq_ignore_ascii_case(b);
+        if self.category == Category::KnownMalicious
+            && !f.empty
+            && f.sha256.is_some_and(|hash| {
+                i.deny_hashes
+                    .iter()
+                    .any(|h| h.parse::<Sha256Hex>().ok() == Some(hash))
+            })
+        {
+            return true;
+        }
         let Some(publisher) = f.publisher.as_deref() else {
             return false;
         };
@@ -584,11 +622,12 @@ impl Entry {
         let product = f
             .product()
             .is_some_and(|p| i.products.iter().any(|x| x == p));
-        let package = f.pfn.as_deref().is_some_and(|pfn| {
-            i.packages
-                .iter()
-                .any(|p| eq(&p.pfn, pfn) && eq(&p.publisher, publisher))
-        });
+        let package = f.package_verified
+            && f.pfn.as_deref().is_some_and(|pfn| {
+                i.packages
+                    .iter()
+                    .any(|p| eq(&p.pfn, pfn) && eq(&p.publisher, publisher))
+            });
         let installer = f.upgrade_code.as_deref().is_some_and(|u| {
             i.installers
                 .iter()
@@ -724,6 +763,8 @@ pub enum AutoUpdate {
     /// Updates are staged and wait for an administrator (the default).
     #[default]
     NotifyOnly,
+    /// Automatically accept new releases verified with the configured content keys.
+    AutoAccept,
 }
 
 /// A tenant's catalogue: the accepted version, a staged one waiting for
@@ -736,6 +777,12 @@ pub struct State {
     pub auto_update: AutoUpdate,
     /// The accepted version.
     pub accepted: Option<Catalogue>,
+    /// Signature of the accepted release, retained for offline audit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accepted_signature: Option<signed::ReleaseSignature>,
+    /// Signature presented with the staged release.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_signature: Option<signed::ReleaseSignature>,
     /// Who accepted it.
     pub accepted_by: Option<String>,
     /// A staged version waiting for acceptance.
@@ -769,16 +816,17 @@ impl State {
             return Err(CatalogueError(vec!["catalogue updates are off".to_owned()]));
         }
         catalogue.validate()?;
-        if let Some(a) = &self.accepted
+        if let Some(a) = self.pending.as_ref().or(self.accepted.as_ref())
             && !newer(&catalogue.version, &a.version)
         {
             return Err(CatalogueError(vec![format!(
-                "version {} is not newer than the accepted {}",
+                "version {} is not newer than the current {}",
                 catalogue.version, a.version
             )]));
         }
         let log = diff(self.accepted.as_ref(), &catalogue);
         self.pending = Some(catalogue);
+        self.pending_signature = None;
         Ok(log)
     }
 
@@ -796,6 +844,7 @@ impl State {
         };
         let log = diff(self.accepted.as_ref(), &p);
         self.accepted = Some(p);
+        self.accepted_signature = self.pending_signature.take();
         self.accepted_by = Some(actor.trim().to_owned());
         Ok(log)
     }
@@ -837,14 +886,16 @@ impl State {
                 }
                 let mut e = e.clone();
                 if let Some(o) = o {
-                    if let Some(c) = o.category {
+                    if let Some(c) = o.category
+                        && e.category != Category::KnownMalicious
+                    {
                         e.category = c;
                     }
-                    if let Some(r) = &o.risk {
-                        e.risk = r.clone();
+                    if let (Some(base), Some(r)) = (&mut e.risk, &o.risk) {
+                        *base = r.clone();
                     }
-                    if let Some(b) = o.business_value {
-                        e.business_value.score = b;
+                    if let (Some(base), Some(b)) = (&mut e.business_value, o.business_value) {
+                        base.score = b;
                     }
                 }
                 Some(e)
@@ -854,16 +905,8 @@ impl State {
 }
 
 fn newer(a: &str, b: &str) -> bool {
-    let key = |s: &str| -> Option<(u64, u64, u64, bool)> {
-        let (core, pre) = match s.split_once('-') {
-            Some((c, _)) => (c, true),
-            None => (s.split('+').next().unwrap_or(s), false),
-        };
-        let mut it = core.split('.').map(|p| p.parse::<u64>().ok());
-        Some((it.next()??, it.next()??, it.next()??, !pre))
-    };
-    match (key(a), key(b)) {
-        (Some(x), Some(y)) => x > y,
+    match (semver::Version::parse(a), semver::Version::parse(b)) {
+        (Ok(a), Ok(b)) => a.cmp_precedence(&b).is_gt(),
         _ => false,
     }
 }
@@ -880,11 +923,11 @@ pub struct Assessment {
     /// The category.
     pub category: Category,
     /// The risk score, 1 to 10.
-    pub risk: u8,
+    pub risk: Option<u8>,
     /// The business value, 1 to 10.
-    pub business_value: u8,
+    pub business_value: Option<u8>,
     /// The combined rating ([`combined`]).
-    pub combined: u8,
+    pub combined: Option<u8>,
     /// Reviewed first; its recommendations are held (`G017`).
     pub review_priority: bool,
     /// The entry is past end of life.
@@ -979,7 +1022,7 @@ pub fn match_applications(
                     })
                     .unwrap_or_default();
                 let risk = e.risk_score();
-                let business = e.business_value.score;
+                let business = e.business_value.as_ref().map(|b| b.score);
                 out.assessed.push(Assessment {
                     application: a.id,
                     entry: e.id.clone(),
@@ -987,9 +1030,10 @@ pub fn match_applications(
                     category: e.category,
                     risk,
                     business_value: business,
-                    combined: combined(risk, business),
+                    combined: risk.zip(business).map(|(r, b)| combined(r, b)),
                     review_priority: e.category.review_priority(),
-                    end_of_life: e.status == EntryStatus::EndOfLife || e.risk.eol_status,
+                    end_of_life: e.status == EntryStatus::EndOfLife
+                        || e.risk.as_ref().is_some_and(|r| r.eol_status),
                     below_min_version: below,
                     version_risks: advisory::assess(e, &files, evidence),
                     matched_files: files,
@@ -1011,10 +1055,13 @@ pub fn annotate(report: &mut crate::recommend::Report, matching: &Matching) {
         let Some(a) = matching.for_subject(&rec.subject) else {
             continue;
         };
-        let mut note = format!(
-            "catalogue: {} ({:?}), risk {}/10, business value {}/10, combined {}/10",
-            a.name, a.category, a.risk, a.business_value, a.combined
-        );
+        let rating = match (a.risk, a.business_value, a.combined) {
+            (Some(r), Some(b), Some(c)) => {
+                format!("risk {r}/10, business value {b}/10, combined {c}/10")
+            }
+            _ => "rating pending independent review".to_owned(),
+        };
+        let mut note = format!("catalogue: {} ({:?}), {rating}", a.name, a.category);
         if a.review_priority {
             note.push_str("; a priority-review category");
         }

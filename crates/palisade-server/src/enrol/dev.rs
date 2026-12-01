@@ -58,6 +58,8 @@ pub struct DevServer {
     pub applications: Arc<crate::apps::MemoryApplications>,
     /// Shared catalogue staging, acceptance and overlay (#78).
     pub catalogues: Arc<crate::catalogue::store::Store>,
+    /// Pinned public keys for the application catalogue.
+    pub catalogue_keys: Vec<palisade_proto::pki::PublicKey>,
     /// Shared recommendation review store (#74, #75, #79).
     pub review: Arc<crate::recommend::review::store::MemoryReview>,
     /// Shared application inbox store (#79).
@@ -304,6 +306,7 @@ impl DevServer {
             unlock,
             unlock_tokens,
             catalogues: Arc::default(),
+            catalogue_keys: Vec::new(),
             applications,
             review,
             inbox,
@@ -494,6 +497,7 @@ impl DevServer {
     /// Authenticated tenant catalogue routes, sharing the matching state with the inbox.
     pub fn catalogue_routes(&self) -> axum::Router {
         crate::catalogue::routes::Routes {
+            content_keys: self.catalogue_keys.clone(),
             store: Arc::clone(&self.catalogues),
             tokens: self.unlock_tokens.clone(),
             clock: Arc::clone(&self.clock),

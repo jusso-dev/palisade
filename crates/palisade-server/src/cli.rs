@@ -73,9 +73,8 @@ enum Command {
         /// and publish for the development group at startup (#451).
         #[arg(long, value_name = "PATH")]
         policy: Option<PathBuf>,
-        /// Persist the catalogue in this server configuration's migrated development database.
-        #[arg(long, value_name = "PATH")]
-        catalogue_db_config: Option<PathBuf>,
+        #[command(flatten)]
+        catalogue: DevCatalogue,
     },
     /// Development only: print a single-use break-glass unlock token (#222)
     /// for DEVICE, valid for an hour, signed with the unlock key a
@@ -92,8 +91,31 @@ enum Command {
     },
 }
 
+#[derive(Debug, clap::Args)]
+struct DevCatalogue {
+    /// Persist the catalogue in this server configuration's migrated development database.
+    #[arg(long = "catalogue-db-config", value_name = "PATH")]
+    db_config: Option<PathBuf>,
+    /// Trusted P-384 content-signing public key (DER SubjectPublicKeyInfo), repeatable for rotation.
+    #[arg(long = "catalogue-public-key", value_name = "PATH")]
+    public_key: Vec<PathBuf>,
+    /// HTTPS location of the signed catalogue and advisory feed.
+    #[arg(long = "catalogue-url", default_value = crate::catalogue::channel::DEFAULT_URL)]
+    url: String,
+    /// Use signed offline imports only.
+    #[arg(long = "catalogue-offline")]
+    offline: bool,
+}
+
 #[derive(Debug, Subcommand)]
 enum CatalogueAction {
+    /// Sign a validated catalogue with a P-384 PKCS#8 DER content key.
+    Sign {
+        /// Catalogue file or source directory.
+        source: PathBuf,
+        /// Private key file readable only by the signing account, or - for a vault pipe.
+        key: PathBuf,
+    },
     /// Check observed coverage and a deterministic 200-match sample against independent labels.
     Pilot {
         /// Accepted catalogue source or compiled release.
@@ -154,6 +176,18 @@ pub fn run() -> ExitCode {
             }
         },
         Command::Catalogue {
+            action: CatalogueAction::Sign { source, key },
+        } => match crate::catalogue::signed::sign_file(&source, &key) {
+            Ok(release) => {
+                println!("{release}");
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("error: {e}");
+                ExitCode::FAILURE
+            }
+        },
+        Command::Catalogue {
             action: CatalogueAction::Schema,
         } => {
             println!(
@@ -176,14 +210,8 @@ pub fn run() -> ExitCode {
             admin_port,
             agent_port,
             policy,
-            catalogue_db_config,
-        } => dev_server(
-            &dir,
-            admin_port,
-            agent_port,
-            policy.as_deref(),
-            catalogue_db_config.as_deref(),
-        ),
+            catalogue,
+        } => dev_server(&dir, admin_port, agent_port, policy.as_deref(), &catalogue),
         Command::DevUnlock { dir, device, op } => dev_unlock(&dir, &device, &op),
     }
 }
@@ -340,7 +368,7 @@ fn dev_server(
     admin_port: u16,
     agent_port: u16,
     policy: Option<&Path>,
-    catalogue_db_config: Option<&Path>,
+    catalogue: &DevCatalogue,
 ) -> ExitCode {
     use crate::enrol::{EnrolSettings, dev::DevServer};
     use palisade_proto::events::DnsName;
@@ -425,8 +453,26 @@ fn dev_server(
             return ExitCode::FAILURE;
         }
     };
+    for path in &catalogue.public_key {
+        match std::fs::read(path)
+            .map_err(|e| e.to_string())
+            .and_then(|b| {
+                palisade_proto::pki::PublicKey::from_spki_der(&b).map_err(|e| e.to_string())
+            }) {
+            Ok(key) if key.key_type() == palisade_proto::pki::KeyType::P384 => {
+                dev.catalogue_keys.push(key)
+            }
+            _ => {
+                eprintln!(
+                    "error: {} is not a P-384 catalogue public key",
+                    path.display()
+                );
+                return ExitCode::FAILURE;
+            }
+        }
+    }
     runtime.block_on(async move {
-        if let Some(path) = catalogue_db_config {
+        if let Some(path) = catalogue.db_config.as_deref() {
             match dev_catalogue_db(path).await {
                 Ok(database) => {
                     dev.catalogues =
@@ -449,6 +495,19 @@ fn dev_server(
                 return ExitCode::FAILURE;
             }
         };
+        let channel = if !catalogue.offline && !dev.catalogue_keys.is_empty() {
+            let Ok(id) = crate::enrol::dev::DEV_TENANT.parse() else {
+                return ExitCode::FAILURE;
+            };
+            Some(tokio::spawn(crate::catalogue::channel::run(
+                dev.catalogues.clone(),
+                palisade_proto::events::TenantId(id),
+                dev.catalogue_keys.clone(),
+                catalogue.url.clone(),
+            )))
+        } else {
+            None
+        };
         let running = Server::new(config, prepared)
             .with_routes(ListenerKind::Admin, dev.service.admin_routes())
             .with_routes(ListenerKind::Admin, dev.dev_routes())
@@ -464,6 +523,9 @@ fn dev_server(
             .with_routes(ListenerKind::Agent, dev.service.agent_routes())
             .start();
         signals.next().await;
+        if let Some(task) = channel {
+            task.abort();
+        }
         running.shutdown().await;
         ExitCode::SUCCESS
     })

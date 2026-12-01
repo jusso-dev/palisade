@@ -1,5 +1,5 @@
 //! Authenticated offline catalogue import and tenant review (#78).
-use super::{AutoUpdate, Catalogue, Override, diff, store::Store};
+use super::{AutoUpdate, Override, diff, signed::Release, store::Store};
 use crate::problem::Problem;
 use crate::token::{TokenStore, VerifiedToken, VerifyRejection};
 use axum::extract::State as HttpState;
@@ -17,6 +17,8 @@ use std::sync::Arc;
 pub struct Routes {
     /// Tenant-scoped catalogue store.
     pub store: Arc<Store>,
+    /// Content keys installed independently of the release.
+    pub content_keys: Vec<palisade_proto::pki::PublicKey>,
     /// Verifies the caller's tenant and permissions.
     pub tokens: Arc<dyn TokenStore>,
     /// Token expiry clock.
@@ -80,7 +82,7 @@ struct Change {
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 enum Action {
     Stage {
-        catalogue: Catalogue,
+        release: Release,
     },
     Accept,
     SetOverride {
@@ -110,7 +112,7 @@ async fn change(
     }
     let state = &mut snapshot.state;
     let result = match request.action {
-        Action::Stage { catalogue } => state.stage(catalogue).map(Some),
+        Action::Stage { release } => release.stage(state, &s.content_keys).map(Some),
         Action::Accept => state.accept(&caller.created_by).map(Some),
         Action::SetOverride { entry, value } => {
             if !state
