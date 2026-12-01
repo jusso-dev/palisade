@@ -795,27 +795,23 @@ fn trust_tier(
         }
     }
 
-    // Catalogs (#51). One lookup serves the summary and the signer. A
-    // script is listed by its script package digest and an installer by
-    // its content hash; whether those match catalogs made by OS tooling is
-    // not yet checked (#51), so for them a miss proves nothing.
-    let (catalog_digests, miss_proves_nothing) = match non_pe {
-        Some(NonPe::Script(r)) => (r.catalog_digests(), true),
-        Some(NonPe::Installer(Ok(i))) => (
-            FileDigests {
-                flat_sha256: Some(i.content_sha256.clone()),
-                ..FileDigests::default()
-            },
-            true,
-        ),
-        _ => (
-            FileDigests::from_hashes(hashes.authenticode.as_ref(), Some(&hashes.flat)),
-            false,
-        ),
-    };
-    // A file revoked by hash is never vouched for, by any signer.
+    // The generic catalog member signs the exact script bytes. A SIP member
+    // signs the script package's digest of its text. Never use one form of
+    // digest to claim the other kind of membership.
+    let file_digests = FileDigests::from_hashes(hashes.authenticode.as_ref(), Some(&hashes.flat));
+    let miss_proves_nothing = matches!(non_pe, Some(NonPe::Script(_) | NonPe::Installer(Ok(_))));
+    let found = ctx.catalogs.map(|store| match non_pe {
+        Some(NonPe::Script(r)) if !r.empty_text => {
+            store.lookup_script(&file_digests, &r.catalog_digests())
+        }
+        Some(NonPe::Script(_)) => store.lookup(&FileDigests::default()),
+        Some(NonPe::Installer(Ok(i))) => store.lookup(&FileDigests {
+            flat_sha256: Some(i.content_sha256.clone()),
+            ..FileDigests::default()
+        }),
+        _ => store.lookup(&file_digests),
+    });
     let file_revoked = ctx.revocation.file_revoked(&digests).is_some();
-    let found = ctx.catalogs.map(|store| store.lookup(&catalog_digests));
     // The time revocation is judged at: the later of the clock and the
     // floor, as for embedded signatures (ADR 0012).
     let effective_now = ctx.clock_floor.map_or(ctx.now, |f| f.max(ctx.now));

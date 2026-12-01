@@ -1,14 +1,10 @@
 //! Field-by-field comparison of `pal fileid inspect` records with the OS's
 //! own answers (#331).
 //!
-//! Every field of every file lands in one [`Kind`]. Only two kinds fail
-//! the run: [`Kind::Permissive`] (palisade-fileid trusts what the OS does
-//! not, or accepts a signature the OS finds broken), and [`Kind::Mismatch`]
-//! on a [`Field::gated`] field (a hash, a version quad or an installer code
-//! that rules match on, where both sides have a value and they differ).
-//! palisade-fileid answering "unverified", or rejecting what the OS accepts,
-//! fails closed and is counted, not failed ([`Kind::FileidUnknown`],
-//! [`Kind::Stricter`]).
+//! Every field is counted by outcome. A more permissive trust verdict
+//! always fails. Missing or different values for a gated hash, version
+//! field, signer TBS or installer property also fail when the OS supplies
+//! that value. A stricter signing verdict is reported separately.
 //!
 //! osquery's `file.file_version` is not the file's own version for OS
 //! files. osquery reads `VS_FIXEDFILEINFO` through `GetFileVersionInfoW`,
@@ -105,12 +101,12 @@ pub const FILE_VERSION_PS: Field = gated("file_version_quad (FileVersionInfo)");
 pub const PRODUCT_VERSION_PS: Field = gated("product_version_quad (FileVersionInfo)");
 pub const FILE_VERSION_OSQ: Field = gated("file_version_quad (osquery file)");
 pub const PRODUCT_VERSION_OSQ: Field = gated("product_version_quad (osquery file)");
-pub const ORIGINAL_PS: Field = info("original_file_name (FileVersionInfo)");
-pub const ORIGINAL_OSQ: Field = info("original_file_name (osquery file)");
-pub const COMPANY_PS: Field = info("company_name (FileVersionInfo)");
-pub const PRODUCT_PS: Field = info("product_name (FileVersionInfo)");
-pub const DESCRIPTION_PS: Field = info("file_description (FileVersionInfo)");
-pub const INTERNAL_PS: Field = info("internal_name (FileVersionInfo)");
+pub const ORIGINAL_PS: Field = gated("original_file_name (FileVersionInfo)");
+pub const ORIGINAL_OSQ: Field = gated("original_file_name (osquery file)");
+pub const COMPANY_PS: Field = gated("company_name (FileVersionInfo)");
+pub const PRODUCT_PS: Field = gated("product_name (FileVersionInfo)");
+pub const DESCRIPTION_PS: Field = gated("file_description (FileVersionInfo)");
+pub const INTERNAL_PS: Field = gated("internal_name (FileVersionInfo)");
 pub const SIGNING_PS: Field = info("signing_state (Get-AuthenticodeSignature)");
 pub const SIGNING_OSQ: Field = info("signing_state (osquery authenticode)");
 pub const SIGNING_SIGNTOOL: Field = info("signing_state (signtool verify /pa /a)");
@@ -124,8 +120,8 @@ pub const MSI_PACKAGE_CODE: Field = gated("installer.package_code (Windows Insta
 pub const MSI_PRODUCT_CODE: Field = gated("installer.product_code (Windows Installer)");
 pub const MSI_UPGRADE_CODE: Field = gated("installer.upgrade_code (Windows Installer)");
 pub const MSI_VERSION: Field = gated("installer.product_version (Windows Installer)");
-pub const MSI_MANUFACTURER: Field = info("installer.manufacturer (Windows Installer)");
-pub const MSI_PRODUCT_NAME: Field = info("installer.product_name (Windows Installer)");
+pub const MSI_MANUFACTURER: Field = gated("installer.manufacturer (Windows Installer)");
+pub const MSI_PRODUCT_NAME: Field = gated("installer.product_name (Windows Installer)");
 
 /// Examples kept per field and kind, for the report.
 const MAX_EXAMPLES: usize = 8;
@@ -164,8 +160,7 @@ impl Tally {
         }
     }
 
-    /// The failures: every permissive answer, and every mismatch of a
-    /// gated field.
+    /// Every permissive answer and every missing or different gated value.
     pub fn failures(&self) -> usize {
         self.counts
             .iter()
@@ -173,6 +168,7 @@ impl Tally {
                 kinds.get(&Kind::Permissive).copied().unwrap_or(0)
                     + if field.gated {
                         kinds.get(&Kind::Mismatch).copied().unwrap_or(0)
+                            + kinds.get(&Kind::FileidUnknown).copied().unwrap_or(0)
                     } else {
                         0
                     }
@@ -633,8 +629,8 @@ pub fn file(t: &mut Tally, path: &str, fid: &Value, ps: Option<&Value>, osq: Opt
     // Get-AuthenticodeSignature and osquery both name a catalog's signer
     // first when a catalog lists the file, even when it also carries an
     // embedded signature. Where palisade-fileid found no catalog listing
-    // (a script, whose catalog digest is not yet matched, #51), it cannot
-    // name that signer: unknown, not a different signer.
+    // it cannot name that signer. Thumbprints and serials record the
+    // missing value, and the separate native TBS comparison fails.
     let os_catalog_unseen = ps.and_then(|p| p.get("sig_type")).and_then(Value::as_str)
         == Some("Catalog")
         && !catalog.as_deref().is_some_and(|c| c.starts_with("listed"));
@@ -998,8 +994,7 @@ mod tests {
         assert_eq!(kind(&t, FILE_VERSION_PS), [Kind::Mismatch]);
         assert_eq!(kind(&t, COMPANY_PS), [Kind::MuiResource]);
         assert_eq!(t.failures(), 2);
-        // Without a satellite, a string difference is a mismatch, reported
-        // but not gated.
+        // The file's own string must match when the OS read no satellite.
         let mut t = Tally::default();
         os["sha256"] = json!("aa");
         os["file_ver"] = json!("0.0.0.0");
@@ -1007,7 +1002,7 @@ mod tests {
         file(&mut t, "c:\\x.exe", &fid, Some(&os), None);
         assert_eq!(kind(&t, COMPANY_PS), [Kind::Mismatch]);
         assert_eq!(kind(&t, FILE_VERSION_PS), [Kind::OsAbsent]);
-        assert_eq!(t.failures(), 0);
+        assert_eq!(t.failures(), 1);
     }
 
     #[test]
@@ -1102,6 +1097,12 @@ mod tests {
         let mut t = Tally::default();
         file(&mut t, "x", &fid, Some(&os), None);
         assert_eq!(kind(&t, SIGNER_TBS), [Kind::Agree]);
+        // A missing OS-selected signer must also fail parity.
+        let mut missing = Tally::default();
+        let mut other = os.clone();
+        other["signer_thumb"] = json!("different");
+        file(&mut missing, "x", &fid, Some(&other), None);
+        assert_eq!(missing.failures(), 1);
         os["signer_tbs"] = json!("ff");
         file(&mut t, "x", &fid, Some(&os), None);
         assert_eq!(t.failures(), 1);

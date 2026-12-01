@@ -278,9 +278,9 @@ distrusts what the OS accepts); palisade-fileid unknown (no value, or `unverifie
 inconclusive (an unknown error, a revocation server it could not reach, osquery's SHA-1-only
 catalog lookup); a version string the OS read from the `.mui` satellite; mismatch; and
 **palisade-fileid more permissive** (it trusts what the OS rejects). The run fails on any
-more-permissive answer, any mismatch of a hash, version quad or installer code, fewer than 500
-compared files, or osquery returning nothing with `--require-osquery`. Mismatches of free-text
-version strings and signer names are reported, not failed.
+more-permissive answer, a missing or different hash, version field or installer property when the OS
+supplies a value, fewer than 500 distinct file contents, or osquery returning nothing with
+`--require-osquery`. Signer display names are informational.
 
 Two OS answers are not the file's own, and are counted apart rather than as mismatches:
 
@@ -290,11 +290,10 @@ Two OS answers are not the file's own, and are counted apart rather than as mism
   `10.0.<build>.<revision>`. `FileVersionInfo` reads the real quad, and is gated as before. A
   `6.2` from osquery with the same build and revision as palisade-fileid's later version counts
   as `os_compat_version`; any other difference still fails.
-- **A signer the OS takes from a catalog palisade-fileid did not match.** For a file listed in a
-  catalog, `Get-AuthenticodeSignature` and osquery name the catalog's signer even when the file
-  also carries an embedded signature. palisade-fileid does not yet match scripts against catalogs
-  (#51), so for a signed script listed in a catalog it names the embedded signer instead; that
-  counts as palisade-fileid unknown, not a signer mismatch.
+- **Catalog signers.** The OS may select a catalog signer even when the file also has an embedded
+  signature. The CLI compares whole-file script members against the exact bytes and script SIP
+  members against the script package digest. Whenever the OS supplies a signer TBS hash, the
+  corpus requires that same certificate and hash in the CLI result.
 
 The version resource palisade-fileid reads is the one the loader picks on an English (United
 States) system: language-neutral, then English (United States), then English, then the first
