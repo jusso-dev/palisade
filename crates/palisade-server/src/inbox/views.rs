@@ -83,7 +83,14 @@ impl Filters {
         };
         self.group.is_none_or(|g| i.group == Some(g))
             && self.status.is_none_or(|v| i.status == v)
-            && self.kind.is_none_or(|v| i.kind == v)
+            && self.kind.is_none_or(|v| {
+                i.kind == v
+                    || match v {
+                        Kind::HeldRecommendation => !i.linked.held_reviews.is_empty(),
+                        Kind::NotLearned => !i.linked.not_learned_files.is_empty(),
+                        _ => false,
+                    }
+            })
             && self.signed.is_none_or(|v| v != i.signals.unsigned)
             && self.reputation.is_none_or(|v| v == reputation)
             && self

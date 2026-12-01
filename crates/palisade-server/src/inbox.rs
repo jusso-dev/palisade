@@ -45,6 +45,7 @@
 //! - An approval whose review items are missing, rejected, dismissed or
 //!   reverted reopens the item.
 
+mod context;
 pub mod routes;
 pub mod scan;
 pub mod score;
@@ -116,6 +117,10 @@ pub enum Kind {
     Blocked,
     /// No rule handles it, and it is spreading (#76).
     Propagating,
+    /// An agent reported that it could not learn a member file.
+    NotLearned,
+    /// Recommendation review holds one or more member files.
+    HeldRecommendation,
 }
 
 /// Where an item is in triage.
@@ -247,6 +252,17 @@ pub struct Dimensions {
     pub locations: BTreeSet<palisade_policy::model::LocationClass>,
 }
 
+/// File-linked learning, approval and recommendation records.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LinkedEvidence {
+    /// Member files whose latest learning result on a scoped device was not learned.
+    pub not_learned_files: BTreeSet<Sha256Hex>,
+    /// Observed end-user approval request IDs from scoped events.
+    pub related_request_ids: BTreeSet<Uuid7>,
+    /// Recommendation review IDs currently held in the same group.
+    pub held_reviews: BTreeSet<Uuid7>,
+}
+
 /// One inbox item.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Item {
@@ -279,6 +295,9 @@ pub struct Item {
     pub first_seen: Option<Timestamp>,
     /// Last seen.
     pub last_seen: Option<Timestamp>,
+    /// Learning and review context linked to this subject.
+    #[serde(default)]
+    pub linked: LinkedEvidence,
     /// Values behind the device, user, publisher and file views.
     #[serde(default)]
     pub dimensions: Dimensions,
@@ -326,6 +345,7 @@ impl Item {
             would_block: 0,
             first_seen: None,
             last_seen: None,
+            linked: LinkedEvidence::default(),
             dimensions: Dimensions::default(),
             signals: SignalView::default(),
             catalogue: None,
@@ -355,6 +375,7 @@ impl Item {
         self.would_block = c.would_block;
         self.first_seen = c.first_seen;
         self.last_seen = c.last_seen;
+        self.linked.clone_from(&c.linked);
         self.dimensions.clone_from(&c.dimensions);
         self.signals = c.signals;
         self.catalogue.clone_from(&c.catalogue);
@@ -567,6 +588,7 @@ pub fn refresh(
         scan.decided.iter().map(|d| (d.key.as_str(), d)).collect();
     let reviews: BTreeMap<Uuid7, review::Status> =
         review.iter().map(|r| (r.id, r.status)).collect();
+    let held = context::held_by_file(group, review);
     let mut seen = BTreeSet::new();
     for old in existing.iter().filter(|i| i.group == group) {
         seen.insert(old.key.as_str());
@@ -657,6 +679,7 @@ pub fn refresh(
                 from,
             );
         }
+        context::link_held(&mut item, &held);
         escalate(&mut item, escalation, now, &mut entries);
         if &item != old {
             out.items.push(item);
@@ -670,6 +693,7 @@ pub fn refresh(
     {
         let mut item = Item::from_candidate(c, group, new_id(), now);
         let mut entries = vec![entry(&item, now, ENGINE_ACTOR, Action::Opened, None, None)];
+        context::link_held(&mut item, &held);
         escalate(&mut item, escalation, now, &mut entries);
         out.items.push(item);
         out.entries.extend(entries);

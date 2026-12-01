@@ -573,6 +573,7 @@ fn unresolved_triage_and_coverage_gate_enforce_transition() {
         would_block: 0,
         first_seen: None,
         last_seen: None,
+        linked: crate::inbox::LinkedEvidence::default(),
         dimensions: crate::inbox::Dimensions::default(),
         signals: SignalView::default(),
         catalogue: None,

@@ -1484,5 +1484,74 @@ fn indefinite_ignore_can_reopen_on_a_new_device_at_constant_count() {
     );
 }
 
+#[test]
+fn learning_and_request_events_link_to_one_subject_without_inventing_executions() {
+    let file = json!({"path_normalised": "C:\\Tools\\tool.ps1", "object_type": "script.powershell", "hashes":{"sha256":sha(1)}});
+    let learning = crate::apps::fixture::event(
+        "learning.item",
+        1,
+        json!({
+            "schema_version":"1.5.0","category":"policy","action":"learn","outcome":"info",
+            "file":file,"learning":{"status":"not_learned","location":"unknown","count":5,"first_seen":at(0)}
+        }),
+    );
+    let request = crate::apps::fixture::event(
+        "approval.requested",
+        1,
+        json!({
+            "event_id":uuid(998),"category":"approval","file":file,"approval":{"request_id":uuid(999)}
+        }),
+    );
+    let mut ev = Evidence::default();
+    context::add_learning_sighting(&mut ev, &learning);
+    let mut scan = run_scan(&ev, None, at(DAY_SECS));
+    context::link_events(&mut scan, &[request, learning.clone()]);
+    assert_eq!(scan.coverage.files_detected, 1);
+    assert_eq!(scan.coverage.executions, 0);
+    let item = &refreshed(&[], &scan, at(DAY_SECS)).items[0];
+    assert_eq!(item.kind, Kind::NotLearned);
+    assert_eq!(item.linked.related_request_ids, [uuid(999)].into());
+    assert_eq!(
+        draft::object_type(&ev.files[&sha(1)]).unwrap().to_string(),
+        "script.powershell"
+    );
+    let mut newer = learning.clone();
+    newer.ts = at(2 * DAY_SECS);
+    newer.learning.as_mut().unwrap().status = palisade_proto::events::LearningStatus::Learned;
+    let mut next = run_scan(&ev, None, at(2 * DAY_SECS));
+    context::link_events(&mut next, &[newer, learning]);
+    assert_eq!(next.candidates[0].kind, Kind::Unmanaged);
+}
+
+#[test]
+fn a_held_recommendation_is_linked_only_in_its_destination_group() {
+    let ev = evidence();
+    let scan = run_scan(&ev, None, at(0));
+    let mut reviews = review_items(&ev, &apps(&ev));
+    reviews[0].status = review::Status::Held;
+    reviews[1].status = review::Status::Held;
+    reviews[1].destination.group = Some(uuid(123));
+    let projected = refresh(
+        &[],
+        &scan,
+        &reviews,
+        Some(group_id()),
+        &Escalation::default(),
+        at(0),
+        &mut ids(),
+    );
+    let matches: Vec<_> = projected
+        .items
+        .iter()
+        .filter(|i| {
+            views::Filters::parse(Some("kind=held_recommendation"))
+                .unwrap()
+                .matches(i)
+        })
+        .collect();
+    assert_eq!(matches.len(), 1);
+    assert_eq!(matches[0].linked.held_reviews, [reviews[0].id].into());
+}
+
 #[path = "pilot.rs"]
 mod pilot;

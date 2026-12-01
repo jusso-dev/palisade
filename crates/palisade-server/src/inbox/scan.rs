@@ -183,6 +183,8 @@ pub struct Candidate {
     pub first_seen: Option<Timestamp>,
     /// Last seen.
     pub last_seen: Option<Timestamp>,
+    /// Learning and approval context from scoped events.
+    pub linked: super::LinkedEvidence,
     /// Values behind the available inbox views and filters.
     pub dimensions: Dimensions,
     /// What the score read.
@@ -564,6 +566,7 @@ pub fn scan(evidence: &Evidence, scope: &Scope, inputs: &Inputs<'_>, now: Timest
             would_block: t.would_block,
             first_seen: t.first,
             last_seen: t.last,
+            linked: super::LinkedEvidence::default(),
             dimensions: Dimensions {
                 devices: t.devices,
                 users: t.users,

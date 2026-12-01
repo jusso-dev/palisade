@@ -252,6 +252,7 @@ async fn grouped_evidence(
     let mut evidence = Evidence::default();
     for e in events {
         evidence.add_event(e);
+        super::context::add_learning_sighting(&mut evidence, e);
     }
     for device in s
         .store
@@ -341,7 +342,7 @@ fn scan_world(w: &World, group: Uuid7, weights: &Weights, now: Timestamp) -> Res
         lookback: report.as_ref(),
         weights,
     };
-    Ok(super::scan::scan(
+    let mut scan = super::scan::scan(
         &w.evidence,
         &Scope {
             group: Some(group),
@@ -349,7 +350,9 @@ fn scan_world(w: &World, group: Uuid7, weights: &Weights, now: Timestamp) -> Res
         },
         &inputs,
         now,
-    ))
+    );
+    super::context::link_events(&mut scan, &w.events);
+    Ok(scan)
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -544,14 +547,16 @@ async fn one(State(s): State<DevInbox>, Path(id): Path<String>) -> Response {
         Ok(h) => h,
         Err(e) => return store_error(&e),
     };
-    let mut linked = Vec::new();
+    let mut review_ids = item.linked.held_reviews.clone();
     if let Some(super::Decision::Approve { review_items }) = &item.decision {
-        for r in review_items {
-            match s.review.item(s.tenant, *r).await {
-                Ok(Some(r)) => linked.push(r),
-                Ok(None) => {}
-                Err(e) => return internal("the review items could not be read", &e),
-            }
+        review_ids.extend(review_items.iter().copied());
+    }
+    let mut linked = Vec::new();
+    for id in review_ids {
+        match s.review.item(s.tenant, id).await {
+            Ok(Some(r)) if r.destination.group == item.group => linked.push(r),
+            Ok(_) => {}
+            Err(e) => return internal("the review items could not be read", &e),
         }
     }
     let devices = group_devices(&s.store, s.tenant, s.group);
@@ -639,7 +644,13 @@ async fn review_for(
     // An administrator asked for these files: the evidence thresholds do
     // not apply, and the low-evidence guardrail (G013) holds them instead.
     let mut config = recommend::Config {
-        selected: Some(files.clone()),
+        selected: Some(
+            files
+                .iter()
+                .filter(|f| !w.evidence.devices_of(f).is_empty())
+                .copied()
+                .collect(),
+        ),
         ..recommend::Config::default()
     };
     if let Some(identity) = identity {
@@ -689,6 +700,15 @@ async fn review_for(
         .items(s.tenant, &[])
         .await
         .map_err(|e| Box::new(internal("the review items could not be read", &e)))?;
+    if existing
+        .iter()
+        .any(|r| r.destination.group != Some(s.group) && recs.iter().any(|rec| rec.key == r.key))
+    {
+        return Err(Box::new(problem(
+            StatusCode::CONFLICT,
+            "a recommendation for these files belongs to another destination",
+        )));
+    }
     let run = new();
     let intake = review::intake(&existing, &checked, run, now, &mut new);
     if ids.failed {
