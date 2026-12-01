@@ -132,7 +132,7 @@ case ${1:-} in
     # A failed lookup is an error, never a reason to skip.
     head=$(main_head) && [ -n "$head" ] || die "cannot look up the head of main"
     if [ "$head" != "$sha" ]; then
-      echo "main-snapshot: main has moved on from $sha to $head; a newer run publishes the snapshot, skipping"
+      echo "::notice::main-snapshot: main has moved on from $sha to $head; a newer run publishes the snapshot, skipping"
       exit 0
     fi
     names=$(gh release view "$tag" --repo "$repo" --json assets --jq '.assets[].name')

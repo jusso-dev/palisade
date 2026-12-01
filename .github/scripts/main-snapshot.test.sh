@@ -131,7 +131,7 @@ grep -q "cannot look up the head of main" "$work/stderr" || fail "the error says
 echo "$sha3" >"$FAKE/main"
 before=$(sort "$FAKE/assets")
 GITHUB_SHA=$sha2 run finish || fail "a stale finish skips without failing: $(cat "$work/stderr")"
-grep -q "main has moved on" "$work/stdout" || fail "the notice says main moved on"
+grep -q "^::notice::main-snapshot: main has moved on" "$work/stdout" || fail "the notice says main moved on"
 [ "$(cat "$FAKE/tag")" = "$sha2" ] && [ "$(sort "$FAKE/assets")" = "$before" ] || fail "a stale finish changes nothing"
 
 # A missing architecture fails finish, before the tag moves or files go.
