@@ -253,7 +253,7 @@ pub enum VmCommand {
         offline_scan_script: Option<PathBuf>,
         /// Use this prebuilt dev server on a guest without a Rust toolchain
         #[arg(long, value_name = "exe")]
-        server_exe: Option<PathBuf>,
+        server_exe: Option<Box<std::path::Path>>,
         /// Confirm this machine is disposable (implied when CI=true)
         #[arg(long)]
         disposable: bool,
