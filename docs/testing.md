@@ -80,6 +80,18 @@ python .github/scripts/offline-scan-roundtrip.py --pal <path-to-pal> --admin-url
 The scanner reads three local files with a fresh signing key. The script pins its public
 key when importing the archive as a baseline, checks the hash-only recommendations and
 manual-review guardrails, and evaluates the proposed rules against the inventoried files.
+The native package jobs use a network-connected host. To qualify a disconnected Windows
+guest, run the scanner there, transfer the archive to the importing host and compare
+the key pin with the fingerprint recorded on the guest.
+
+On macOS with `sandbox-exec`, the script can also verify a scan with socket access
+denied to the scanner process. Point `--pal` at an executable wrapper like this,
+with the absolute path to your scanner. The Python importer stays outside the sandbox.
+
+```sh
+#!/bin/sh
+exec /usr/bin/sandbox-exec -p '(version 1) (allow default) (deny network*)' /absolute/path/to/pal "$@"
+```
 
 ### Platforms
 
@@ -192,12 +204,13 @@ cargo xtask vm hosted --current target/dist/current --next target/dist/next --di
 | `policy-delivery` | Skipped for now: the dev server cannot publish a bundle from outside its process yet (#451) |
 | `upgrade` | The `--bump-patch` package upgrades it; the service runs and `pal.exe`'s version resource (`VersionInfo.FileVersion`) is the new version. `--bump-patch` changes the resource, not the crate version `pal --version` prints |
 | `check-in-after-upgrade` | The upgraded service checks in again without enrolling again, so its identity was kept. Only check-ins after the upgrade's installer returned count, when the old service had stopped |
+| `offline-scan-roundtrip` | Both Windows package jobs pass `--offline-scan-script .github/scripts/offline-scan-roundtrip.py`. The upgraded `pal.exe` signs a scan and the harness verifies its import, held recommendations and simulation over loopback TLS. Other callers can omit the option to skip the check. |
 | `uninstall-protection` | No allow entry gives standard users (`BU`, `IU`, `AU`, `WD`) the right to start, stop, pause, reconfigure, delete, re-ACL or take ownership of the service, in any form (`RP`, generic `GX` or `GA`, or a numeric mask), and they cannot write to the program folder or to any installed executable |
 | `uninstall-needs-token` | On the enrolled device, `msiexec /x` without an unlock token fails, its log shows `UnlockForUninstall` refusing it (not some other failure, such as 1618), and the service and program files stay: stop and uninstall protection (#220, #222) holds |
 | `corpus-check` | The OS-file corpus hook for #331 (below), against the upgraded package, so selecting it adds `upgrade`; skipped without `--corpus-command` |
 | `uninstall` | The package is removed, along with the service and the program files. It is always attempted once `install` was attempted, but removal is not guaranteed: issuing the unlock token or `msiexec /x` can fail and leave the package installed. A hosted runner is discarded after the job; on your own machine, remove it by hand as an administrator (below) or discard the VM. If neither package is installed (an install that rolled back), it passes when no service or program file is left |
 
-Run 46645682585 passed all ten hosted scenarios on both architectures. Each
+Run 46645682585 passed the ten hosted scenarios then available on both architectures. Each
 package job compared 552 paths in `corpus-check` and recorded twelve
 local-only skips with reasons. The separate native agent unit jobs also
 exercised writer termination around rename, corrupt-generation fallback and

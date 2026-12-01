@@ -54,6 +54,7 @@ pub struct Options {
     pub out: PathBuf,
     pub scenarios: Vec<String>,
     pub corpus_command: Option<String>,
+    pub offline_scan_script: Option<PathBuf>,
     pub server_exe: Option<PathBuf>,
     pub disposable: bool,
 }
@@ -822,6 +823,27 @@ impl<'a> Run<'a> {
                 }
                 Ok(())
             }
+            "offline-scan-roundtrip" => {
+                let script = self.opts.offline_scan_script.as_ref().ok_or_else(|| {
+                    "skip: no --offline-scan-script given for the signed scan round trip".to_owned()
+                })?;
+                let status = Command::new("python.exe")
+                    .arg("-I")
+                    .arg(script)
+                    .arg("--pal")
+                    .arg(installed_pal())
+                    .arg("--admin-url")
+                    .arg(format!("https://localhost:{}", self.server.admin_port))
+                    .arg("--root-ca")
+                    .arg(self.server.dir.join("root.crt"))
+                    .status()
+                    .map_err(|e| format!("cannot run {}: {e}", script.display()))?;
+                if status.success() {
+                    Ok(())
+                } else {
+                    Err(format!("signed scan round trip exited {status}"))
+                }
+            }
             "corpus-check" => {
                 let Some(command) = &self.opts.corpus_command else {
                     return Err(
@@ -1246,6 +1268,7 @@ mod tests {
             out: out.clone(),
             scenarios: vec!["server-core".into()],
             corpus_command: None,
+            offline_scan_script: None,
             server_exe: None,
             disposable: true,
         };

@@ -7,7 +7,7 @@
 //! ```text
 //! cargo xtask vm scenarios                    list every scenario, and which are local-only
 //! cargo xtask vm hosted --current <dir> --next <dir> [--out <dir>] [--scenario <name>]...
-//!                       [--corpus-command <cmd>] [--disposable]
+//!                       [--corpus-command <cmd>] [--offline-scan-script <file>] [--disposable]
 //! ```
 //!
 //! `vm hosted` builds and starts `palisade-server dev-server`, then runs the
@@ -102,6 +102,11 @@ pub const SCENARIOS: &[Scenario] = &[
         "check-in-after-upgrade",
         "After the upgrade the service checks in again without enrolling again",
         &["upgrade", "check-in"],
+    ),
+    scenario(
+        "offline-scan-roundtrip",
+        "Import a signed scan from the upgraded pal.exe and simulate its held recommendations (#73)",
+        &["upgrade"],
     ),
     scenario(
         "uninstall-protection",
@@ -946,6 +951,7 @@ mod tests {
             "uninstall-needs-token",
             "uninstall",
             "corpus-check",
+            "offline-scan-roundtrip",
         ] {
             assert!(find(name).is_some(), "{name}");
         }
@@ -977,6 +983,16 @@ mod tests {
             plan(&["nope".into()])
                 .unwrap_err()
                 .contains("no scenario `nope`")
+        );
+    }
+
+    #[test]
+    fn the_signed_scan_runs_against_the_upgraded_package() {
+        let plan = plan(&["offline-scan-roundtrip".into()]).unwrap();
+        assert!(needs_server(&plan));
+        assert_eq!(
+            names(&plan),
+            ["install", "upgrade", "offline-scan-roundtrip", "uninstall"]
         );
     }
 
