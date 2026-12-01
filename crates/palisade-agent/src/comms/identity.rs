@@ -94,6 +94,7 @@ struct Stored {
 pub struct IdentityStore {
     path: PathBuf,
     protector: Box<dyn Protector>,
+    binding: Option<crate::image::DeviceBinding>,
 }
 
 impl fmt::Debug for IdentityStore {
@@ -115,6 +116,10 @@ impl IdentityStore {
         Self {
             path: dir.join(IDENTITY_FILE),
             protector,
+            #[cfg(windows)]
+            binding: Some(crate::image::DeviceBinding::installed(dir)),
+            #[cfg(not(windows))]
+            binding: None,
         }
     }
 
@@ -124,6 +129,37 @@ impl IdentityStore {
     ///
     /// A file that cannot be read, unsealed or parsed.
     pub fn load(&self) -> io::Result<Option<Identity>> {
+        if let Some(binding) = &self.binding
+            && !binding.may_load()?
+        {
+            return Ok(None);
+        }
+        self.read_credential()
+    }
+
+    /// Run the clone gate before reading a device key or sending a request.
+    /// The template and machines with an unreadable GUID stay offline.
+    pub(super) fn prepare_enrol(&self) -> io::Result<Option<Identity>> {
+        if let Some(binding) = &self.binding {
+            binding.prepare(&self.path)?;
+        }
+        self.read_credential()
+    }
+
+    pub(super) fn finish_enrol(&self) -> io::Result<()> {
+        if let Some(binding) = &self.binding {
+            binding.finish()?;
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(super) fn with_binding(mut self, binding: crate::image::DeviceBinding) -> Self {
+        self.binding = Some(binding);
+        self
+    }
+
+    fn read_credential(&self) -> io::Result<Option<Identity>> {
         let sealed = match std::fs::metadata(&self.path) {
             Ok(m) if m.len() > MAX_IDENTITY => {
                 return Err(invalid("the identity file is too large"));

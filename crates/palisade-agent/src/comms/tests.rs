@@ -479,7 +479,12 @@ impl Server {
         if payload.code.as_str() != self.code {
             return problem(403, ErrorCode::CodeRejected);
         }
-        let device = HostId(uuid(DEVICE));
+        let mut s = self.state.lock().unwrap();
+        s.enrolments += 1;
+        let device = HostId(uuid(&format!(
+            "019a0000-0000-7000-8000-{:012x}",
+            s.enrolments
+        )));
         let tenant = TenantId(uuid(TENANT));
         let cert = LeafCertificate::device(
             &self.pki.signer,
@@ -490,8 +495,6 @@ impl Server {
             window(0, 30),
         )
         .unwrap();
-        let mut s = self.state.lock().unwrap();
-        s.enrolments += 1;
         s.trust_version = 1;
         s.devices.insert(
             device,
@@ -736,6 +739,103 @@ async fn the_agent_enrols_checks_in_and_takes_trust_sets_and_policy() {
         .for_each(|d| d.2 = true);
     assert_eq!(ctx.round(now()).await, Round::Rejected);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sealed_image_enrols_five_distinct_clones_and_recovers_their_identity() {
+    use crate::image::{self, DeviceBinding};
+    use palisade_core::{
+        platform::{Hive, RegistryValue},
+        test_util::MockRegistry,
+    };
+    use std::{collections::BTreeSet, fs, path::Path};
+
+    fn machine(guid: &str) -> MockRegistry {
+        let mut registry = MockRegistry::new();
+        registry.set_value(
+            Hive::LocalMachine,
+            crate::profile::os_ids::CRYPTOGRAPHY,
+            "MachineGuid",
+            RegistryValue::String(guid.to_owned()),
+        );
+        registry
+    }
+
+    fn store(dir: &Path, registry: &MockRegistry) -> IdentityStore {
+        IdentityStore::new(&dir.join("data"), Box::new(MemoryProtector::new().unwrap()))
+            .with_binding(DeviceBinding::new(dir, registry))
+    }
+
+    let env = start("ABCDEFGHJKMN").await;
+    let root = data_dir("five-clones");
+    let source = root.join("template");
+    let config_at = |dir: &Path| CommsConfig {
+        data_dir: dir.join("data"),
+        enrol: Some(enrol_config(&env, "ABCDEFGHJKMN", env.server.pki.pin())),
+        no_proxy: vec![],
+        proxy: None,
+    };
+    let template = machine("template");
+    let facts = device_facts("desktop").unwrap();
+    let (original, _) = load_or_enrol_with_store(
+        &config_at(&source),
+        store(&source, &template),
+        facts.clone(),
+        now(),
+    )
+    .await
+    .unwrap();
+    let original_file = source.join("data").join(identity::IDENTITY_FILE);
+    let foreign = fs::read(&original_file).unwrap();
+    fs::create_dir(source.join("spool")).unwrap();
+    fs::write(source.join("spool/events"), b"template event").unwrap();
+    image::seal(&template, &source).unwrap();
+    assert!(!original_file.exists());
+    assert!(!source.join("spool/events").exists());
+    let err = load_or_enrol_with_store(
+        &config_at(&source),
+        store(&source, &template),
+        facts.clone(),
+        now(),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(err, StartError::Identity(e) if e.kind() == std::io::ErrorKind::PermissionDenied)
+    );
+
+    let mut devices = BTreeSet::from([original.device]);
+    for i in 0..5 {
+        let dir = root.join(format!("clone-{i}"));
+        fs::create_dir_all(dir.join("data")).unwrap();
+        fs::copy(source.join(image::SEAL_FILE), dir.join(image::SEAL_FILE)).unwrap();
+        // An image sealed by an older release may still contain the template's credential.
+        fs::write(dir.join("data").join(identity::IDENTITY_FILE), &foreign).unwrap();
+        let registry = machine(&format!("clone-{i}"));
+        let store = store(&dir, &registry);
+        assert!(store.load().unwrap().is_none());
+        let (identity, store) =
+            load_or_enrol_with_store(&config_at(&dir), store, facts.clone(), now())
+                .await
+                .unwrap();
+        assert!(devices.insert(identity.device));
+        assert!(!dir.join(image::SEAL_FILE).exists());
+
+        // Recover the interval after saving the new key and before removing the seal.
+        fs::copy(source.join(image::SEAL_FILE), dir.join(image::SEAL_FILE)).unwrap();
+        let (restarted, _) =
+            load_or_enrol_with_store(&config_at(&dir), store, facts.clone(), now())
+                .await
+                .unwrap();
+        assert_eq!(restarted.device, identity.device);
+        assert!(!dir.join(image::SEAL_FILE).exists());
+    }
+    let state = env.server.state.lock().unwrap();
+    assert_eq!(state.enrolments, 6);
+    let keys: BTreeSet<_> = state.devices.values().map(|(_, key, _)| *key).collect();
+    assert_eq!(keys.len(), 6);
+    drop(state);
+    fs::remove_dir_all(root).unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

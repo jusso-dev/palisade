@@ -305,13 +305,17 @@ sc.exe stop PalisadeAgent
 "%ProgramFiles%\Palisade\palisade-agent.exe" --seal-image
 ```
 
-`--seal-image` (`palisade_agent::image::seal`) removes everything that identifies this device: the
-stored enrolment token and the handoff file, the device ID, key and certificate that enrolment
-(#223) will write, the record of the machine they were made on, and the event queue. It keeps the
-policy cache, so clones enforce the image's policy before their first check-in, the inventory, the
-install-time settings and the logs. It then writes `image.sealed`, recording the machine GUID
-(`SOFTWARE\…\Cryptography\MachineGuid`), which the OS generates again on a generalised image's
-first boot. If the GUID cannot be read, nothing is changed.
+Sealing removes the stored enrolment token and its handoff file, the sealed device credential
+(`data/identity.bin` by default), its temporary copy, the machine binding, and queued events in
+`spool/`. It also clears earlier versions' device files and queue. The policy and inventory caches,
+install settings, and logs stay on the image. A custom `PALISADE_DATA_DIR` must match the service's
+setting when running the command.
+
+The seal records the current machine GUID in `image.sealed` at the install root or in the custom
+data directory. On a generalised image, Windows generates a new GUID on first boot. The agent
+checks the marker before opening the device key or contacting the enrolment server. When an
+existing installation upgrades, its first successful start binds the existing credential to its
+machine GUID.
 
 At every start the agent decides its identity state (`image::identity_state`):
 
@@ -335,7 +339,7 @@ enrolment and the event pipeline.
 |---|---|
 | Package install, upgrade, repair, removal, service, ACLs, token hand-over | CI `package` job, Windows x64 (`windows-latest`, a Server edition with a desktop) and Windows 11 ARM64 (`windows-11-arm`), natively |
 | Notifier autostart left out on Server Core | Package table check in `xtask` tests; the smoke test follows the runner's installation type, which on the hosted runners is never Server Core |
-| Profile detection, device class, seal and clone states | Unit tests on the mock registry, on every OS |
+| Profile detection, device class, seal and clone states | Unit tests on the mock registry, on every OS. The agent TLS integration suite seals an enrolled template, enrols five simulated clones with distinct keys and device IDs, and reopens each saved identity. |
 | Install, enrolment with a server, check-in, upgrade keeping the identity, service and program-folder protection, removal | CI `package` job, after the smoke test: `cargo xtask vm hosted` ([testing.md](testing.md#windows-integration-harness)) |
 | Server Core, domain controller, session host, multi-session client, sysprep and clones on real machines | Not yet: listed as local-only scenarios of the VM harness (#26). Until then they are verified only by the unit tests above |
 

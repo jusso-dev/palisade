@@ -65,7 +65,7 @@ fn sealing_removes_the_device_identity_and_keeps_the_baseline() {
     }
     assert!(dir.0.join("agent.toml").exists());
     assert_eq!(fs::read_to_string(dir.0.join(SEAL_FILE)).unwrap(), TEMPLATE);
-    assert!(!dir.0.join("image.tmp").exists());
+    assert!(!dir.0.join("image.sealed.tmp").exists());
 
     // The template itself, rebooted before capture, does not enrol.
     let state = identity_state(&template, &dir.0).unwrap();
@@ -74,7 +74,12 @@ fn sealing_removes_the_device_identity_and_keeps_the_baseline() {
 
     // Sealing again is harmless.
     let again = seal(&template, &dir.0).unwrap();
-    assert!(again.removed.iter().all(|r| r == "queue/*"));
+    assert!(
+        again
+            .removed
+            .iter()
+            .all(|r| r == "queue/*" || r == "spool/*")
+    );
 }
 
 #[test]
@@ -174,4 +179,38 @@ fn the_seal_removes_the_enrolment_token() {
     // The policy cache is kept: clones enforce before their first check-in.
     assert!(KEPT_DIRS.contains(&"policy"));
     assert!(!PER_DEVICE_DIRS.contains(&"policy"));
+}
+
+#[test]
+fn sealing_a_custom_data_directory_removes_its_credential_and_keeps_policy() {
+    let install = temp("custom-install");
+    let data = temp("custom-data");
+    let credential = data.0.join(crate::comms::identity::IDENTITY_FILE);
+    fs::write(&credential, b"credential").unwrap();
+    fs::create_dir(data.0.join("policy")).unwrap();
+    fs::write(data.0.join("policy/bundle"), b"cached bundle").unwrap();
+    seal_with_data_dir(&machine(TEMPLATE), &install.0, &data.0).unwrap();
+    assert!(!credential.exists());
+    assert_eq!(
+        fs::read(data.0.join("policy/bundle")).unwrap(),
+        b"cached bundle"
+    );
+    assert_eq!(
+        identity_state(&machine(TEMPLATE), &data.0).unwrap(),
+        IdentityState::SealedTemplate
+    );
+}
+
+#[test]
+fn unreadable_ownership_and_failed_spool_cleanup_prevent_use() {
+    let dir = temp("closed");
+    let identity = dir.0.join(crate::comms::identity::IDENTITY_FILE);
+    fs::write(&identity, b"stored credential").unwrap();
+    let binding = DeviceBinding::new(&dir.0, &MockRegistry::new());
+    assert!(!binding.may_load().unwrap());
+    assert!(binding.prepare(&identity).is_err());
+    assert_eq!(fs::read(&identity).unwrap(), b"stored credential");
+    fs::write(dir.0.join("spool"), b"not a directory").unwrap();
+    assert!(seal(&machine(TEMPLATE), &dir.0).is_err());
+    assert!(!dir.0.join(SEAL_FILE).exists());
 }
