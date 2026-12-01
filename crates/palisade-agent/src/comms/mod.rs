@@ -29,6 +29,7 @@ pub mod enrol;
 pub mod events;
 pub mod identity;
 pub mod inventory;
+mod push;
 pub mod repo;
 pub mod subsystem;
 pub mod tls;
@@ -43,7 +44,7 @@ use std::sync::Arc;
 use arc_swap::ArcSwap;
 use palisade_proto::comms::DeviceFacts;
 use palisade_proto::events::{Name, Text, Timestamp};
-use palisade_proto::pki::{PublicKey, SkewTolerance, TrustAnchor, TrustSet, spki_sha256};
+use palisade_proto::pki::{PublicKey, SkewTolerance, TrustAnchor, TrustSet};
 
 use crate::policy_cache::{PolicyCache, Protector, SharedTrust};
 
@@ -80,7 +81,7 @@ pub fn config_from_env(
     let proxy = var("PALISADE_PROXY")
         .map(|p| Proxy::parse(&p))
         .transpose()?;
-    let no_proxy = var("NO_PROXY")
+    let no_proxy: Vec<String> = var("NO_PROXY")
         .or_else(|| var("no_proxy"))
         .map(|v| v.split(',').map(str::to_owned).collect())
         .unwrap_or_default();
@@ -89,7 +90,9 @@ pub fn config_from_env(
         server: server.clone(),
         code,
         ca_pin,
-        proxy: proxy.clone(),
+        proxy: proxy
+            .clone()
+            .filter(|_| !transport::bypasses(&no_proxy, &server.host)),
     });
     Ok(Some(CommsConfig {
         data_dir,
@@ -249,16 +252,7 @@ pub fn context(
     now: Timestamp,
 ) -> Result<CheckInContext, StartError> {
     let (anchor, set) = anchor_of(identity, now)?;
-    let mut pins: Vec<_> = set.server_pins().copied().collect();
-    pins.push(spki_sha256(&identity.root_key));
-    let shared_cert = tls::SharedClientIdentity::new(identity.chain.clone(), identity.key.clone());
-    let tls = tls::client_config_with_shared_identity(pins, Some(shared_cert.clone()))
-        .map_err(StartError::BadIdentity)?;
     let endpoint = Endpoint::parse(&identity.checkin_url).map_err(StartError::BadIdentity)?;
-    let proxy = config
-        .proxy
-        .clone()
-        .filter(|_| !transport::bypasses(&config.no_proxy, &endpoint.host));
     let trust = match trust {
         Some(t) => {
             t.store(Arc::new(set));
@@ -266,10 +260,19 @@ pub fn context(
         }
         None => Arc::new(ArcSwap::from_pointee(set)),
     };
+    let shared_cert = tls::SharedClientIdentity::new(identity.chain.clone(), identity.key.clone());
+    let tls = tls::enrolled_config(trust.clone(), shared_cert.clone())
+        .map_err(StartError::BadIdentity)?;
     let store = Arc::new(store);
     let renew_store = Arc::clone(&store);
+    use palisade_core::platform::Environment as _;
+    let os_build = crate::platform::StdEnvironment::default()
+        .os_version()
+        .ok()
+        .and_then(|os| Text::new(os.to_string()).ok());
     Ok(CheckInContext {
-        client: Client::new(endpoint, tls, proxy),
+        client: Client::new(endpoint, tls, config.proxy.clone())
+            .with_bypass(config.no_proxy.clone()),
         anchor,
         trust,
         cache,
@@ -278,6 +281,8 @@ pub fn context(
                 tracing::warn!(error = %e, "the new trust set could not be stored");
             }
         }),
+        os_build,
+        clock_skew: false,
         started: std::time::Instant::now(),
         mode: None,
         repo: repo::fileid_lib_version().map(|lib| {
@@ -288,6 +293,8 @@ pub fn context(
             )
         }),
         inventory: None,
+        last_identity_sync: None,
+        last_inventory_sync: None,
         metered: checkin::cellular,
         health: None,
         device_id: Some(identity.device),
@@ -317,21 +324,54 @@ pub async fn run(
     let nudge = nudge.unwrap_or_default();
     tokio::pin!(stop);
     let mut interval = checkin::DEFAULT_INTERVAL;
+    let mut streams = tokio::task::JoinSet::new();
+    let mut stream_trust = None;
+    let rapid = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut rapid_until = None;
     let mut failures = 0u32;
     loop {
         let round = ctx.round(now()).await;
         let nudgeable = matches!(round, Round::Ok { .. });
+        if nudgeable {
+            let wanted = (ctx.client.supports_push()
+                && ctx.settings().is_none_or(|s| s.push_enabled))
+            .then(|| ctx.anchor.trust_version());
+            if wanted != stream_trust {
+                streams.shutdown().await;
+                if wanted.is_some() {
+                    streams.spawn(push::listen(
+                        ctx.client.clone(),
+                        ctx.cache.clone(),
+                        nudge.clone(),
+                        rapid.clone(),
+                    ));
+                }
+                stream_trust = wanted;
+            }
+        }
+        if rapid.swap(false, std::sync::atomic::Ordering::AcqRel) {
+            rapid_until = Some(tokio::time::Instant::now() + std::time::Duration::from_secs(300));
+        }
+
         let wait = match &round {
             Round::Ok { interval: i, .. } => {
                 failures = 0;
                 interval = *i;
-                checkin::jittered(interval, checkin::random_unit())
+                if rapid_until.is_some_and(|until| until > tokio::time::Instant::now()) {
+                    std::time::Duration::from_secs(5)
+                } else {
+                    checkin::jittered(
+                        interval,
+                        checkin::random_unit(),
+                        ctx.settings().map_or(20, |s| s.jitter_pct),
+                    )
+                }
             }
             Round::Retry { reason, after } => {
                 tracing::warn!(reason, failures, "check-in failed");
                 let backoff = checkin::backoff(failures, interval, checkin::random_unit());
                 failures = failures.saturating_add(1);
-                after.map_or(backoff, |a| a.max(backoff).min(interval.saturating_mul(4)))
+                after.map_or(backoff, |a| a.max(backoff))
             }
             Round::Rejected => return round,
         };

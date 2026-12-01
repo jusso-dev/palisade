@@ -2,7 +2,7 @@
 
 Wire types between agent and server: messages, the event schema and schema versioning.
 
-**Status:** the canonical event schema (version 1.6.0) and the OS event-ID mappings are in place ([#196](https://github.com/jusso-dev/palisade/issues/196)). The decision trace waits for the policy engine's trace (#41). The PKI key inventory and signed trust sets are in place (part of [#224](https://github.com/jusso-dev/palisade/issues/224)). The agent-server messages for enrolment and check-in are in place, in the JSON encoding ADR 0015 names for the fallback ([#223](https://github.com/jusso-dev/palisade/issues/223)); the gRPC service definition is still to come ([#62](https://github.com/jusso-dev/palisade/issues/62)). A check-in may carry the device's enforcement mode (`CheckIn.mode`, [#69](https://github.com/jusso-dev/palisade/issues/69)); the messages are strict, so upgrade the server before the agents. Overall work is tracked in [#4](https://github.com/jusso-dev/palisade/issues/4) and [#10](https://github.com/jusso-dev/palisade/issues/10).
+**Status:** the canonical event schema (version 1.6.0) and the OS event-ID mappings are in place ([#196](https://github.com/jusso-dev/palisade/issues/196)). The decision trace waits for the policy engine's trace (#41). The PKI key inventory and signed trust sets are in place (part of [#224](https://github.com/jusso-dev/palisade/issues/224)). The agent-server messages for enrolment and check-in are in place, in the JSON encoding ADR 0015 names for the fallback ([#223](https://github.com/jusso-dev/palisade/issues/223)); the gRPC nudge stream is defined in `grpc/agent.proto` ([#62](https://github.com/jusso-dev/palisade/issues/62)). A check-in may carry the device's enforcement mode (`CheckIn.mode`, [#69](https://github.com/jusso-dev/palisade/issues/69)); the messages are strict, so upgrade the server before the agents. Overall work is tracked in [#4](https://github.com/jusso-dev/palisade/issues/4) and [#10](https://github.com/jusso-dev/palisade/issues/10).
 
 ## Modules
 
@@ -78,6 +78,8 @@ Review the diff after each run. A bless writes whatever the code produces.
 All platforms.
 
 ## Feature flags
+
+- `grpc` enables the generated protobuf messages, tonic client and server for authenticated device notifications. Regenerate the committed bindings with `python3 crates/palisade-proto/grpc/generate.py` and a local `protoc`.
 
 - `issuance` (off by default): X.509 issuance for the internal CA (`pki::issue`, #224): self-signed and cross-signed roots, issuing CAs, device, relay and server certificates, and revocation lists. It adds `rcgen` (encoding only, without its cryptography back end, so every signature comes from a `Signer`) and `time`. The server and the offline ceremony tool enable it. The agent does not, so it never links the issuance code.
 

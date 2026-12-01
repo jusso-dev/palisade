@@ -69,6 +69,23 @@
 //! (#64).
 
 pub mod code;
+pub mod compression;
+/// Generated agent gRPC service and protobuf wire messages (ADR 0015).
+#[cfg(feature = "grpc")]
+#[allow(
+    missing_docs,
+    clippy::all,
+    clippy::pedantic,
+    clippy::nursery,
+    clippy::unwrap_used
+)]
+pub mod grpc {
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/grpc/palisade.agent.v1.rs"
+    ));
+}
+
 pub mod health;
 pub mod http;
 pub mod ingest;

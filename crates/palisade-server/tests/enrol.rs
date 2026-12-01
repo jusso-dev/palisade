@@ -116,8 +116,12 @@ fn client(env: &Env, identity: Option<(Vec<Vec<u8>>, &Pkcs8)>) -> Arc<ClientConf
 }
 
 fn post(path: &str, body: &[u8]) -> Vec<u8> {
+    post_with_headers(path, body, "")
+}
+
+fn post_with_headers(path: &str, body: &[u8], headers: &str) -> Vec<u8> {
     let mut r = format!(
-        "POST {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+        "POST {path} HTTP/1.1\r\nHost: localhost\r\n{headers}Connection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
         body.len()
     )
     .into_bytes();
@@ -370,6 +374,81 @@ async fn a_certificate_from_the_ca_that_is_not_a_device_record_is_refused() {
     env.running.shutdown().await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn grpc_policy_nudge_reaches_the_enrolled_device_and_it_fetches_the_signed_policy() {
+    use palisade_proto::comms::grpc::{
+        Subscribe, agent_service_client::AgentServiceClient, nudge::Kind,
+    };
+    let env = start().await;
+    let (mtls, _) = enrolled(&env, 80).await;
+    let mut config = (*mtls).clone();
+    config.alpn_protocols = vec![b"h2".to_vec()];
+    let config = Arc::new(config);
+    let agent = env.agent;
+    let endpoint =
+        tonic::transport::Endpoint::from_shared(format!("http://localhost:{agent}")).unwrap();
+    let conn = endpoint
+        .connect_with_connector(tower::service_fn(move |_| {
+            let config = config.clone();
+            async move {
+                let stream = connect(config, ([127, 0, 0, 1], agent).into(), "localhost").await?;
+                assert_eq!(stream.get_ref().1.alpn_protocol(), Some(b"h2".as_slice()));
+                Ok::<_, std::io::Error>(hyper_util::rt::TokioIo::new(stream))
+            }
+        }))
+        .await
+        .unwrap();
+    let mut rpc = AgentServiceClient::new(conn);
+    let mut nudges = rpc
+        .stream_push(Subscribe {
+            policy_version: None,
+            bundle_sha256: Vec::new(),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let bundle = audit_bundle(&"ef".repeat(32));
+    let published = std::time::Instant::now();
+    env.dev.publish(&bundle, 12).unwrap();
+    let message = tokio::time::timeout(Duration::from_secs(9), nudges.message())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(Kind::try_from(message.kind).unwrap(), Kind::PolicyAvailable);
+    let r = send(mtls.clone(), agent, &post("/v1/checkin", &check_in_body()))
+        .await
+        .unwrap();
+    let latest: CheckInResponse = serde_json::from_str(&r.body).unwrap();
+    assert_eq!(latest.policy_version, Some(12));
+    assert_eq!(
+        latest.bundle_hash,
+        Some(palisade_proto::policy_bundle::content_hash(&bundle))
+    );
+    let mut stream = connect(mtls, ([127, 0, 0, 1], agent).into(), "localhost")
+        .await
+        .unwrap();
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    stream
+        .write_all(&get_request(palisade_proto::comms::PATH_POLICY))
+        .await
+        .unwrap();
+    let mut response = Vec::new();
+    let _ = stream.read_to_end(&mut response).await;
+    let body = response.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+    let file = response.get(body..).unwrap();
+    assert_eq!(
+        palisade_proto::policy_bundle::envelope::Envelope::decode(file, &Default::default())
+            .unwrap()
+            .payload(),
+        &bundle
+    );
+    assert!(published.elapsed() < Duration::from_secs(10));
+    drop(nudges);
+    drop(rpc);
+    env.running.shutdown().await;
+}
+
 /// Enrols one device and returns its mTLS client configuration.
 async fn enrolled(env: &Env, nonce: u8) -> (Arc<ClientConfig>, palisade_proto::events::HostId) {
     let (key, pkcs8) = LeafKey::generate().unwrap();
@@ -406,6 +485,26 @@ async fn identities_negotiate_once_and_requested_files_are_verified() {
         hashes: BoundedVec::new(vec![sha]).unwrap(),
     })
     .unwrap();
+    let mut padded = have.clone();
+    padded.resize(2048, b' ');
+    let zstd = palisade_proto::comms::compression::encode(&padded, repo::MAX_REPO_BODY).unwrap();
+    for (headers, expected) in [
+        ("Content-Encoding: zstd\r\n", 200),
+        (
+            "Content-Encoding: identity\r\nContent-Encoding: zstd\r\n",
+            415,
+        ),
+        ("Content-Encoding: unknown\r\n", 415),
+    ] {
+        let r = send(
+            a.clone(),
+            env.agent,
+            &post_with_headers(repo::PATH_REPO_HAVE, &zstd, headers),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r.status, expected);
+    }
     let r = send(a.clone(), env.agent, &post(repo::PATH_REPO_HAVE, &have))
         .await
         .unwrap();
@@ -494,6 +593,24 @@ async fn identities_negotiate_once_and_requested_files_are_verified() {
     .await
     .unwrap();
     assert_eq!(r.status, 202);
+    let heartbeat = send(
+        a.clone(),
+        env.agent,
+        &post_with_headers(
+            "/v1/checkin",
+            &check_in_body(),
+            "Palisade-Defer-Uploads: 1\r\n",
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(heartbeat.header("accept-encoding").as_deref(), Some("zstd"));
+    assert!(
+        serde_json::from_str::<CheckInResponse>(&heartbeat.body)
+            .unwrap()
+            .commands
+            .is_empty()
+    );
     let r = send(a.clone(), env.agent, &post("/v1/checkin", &check_in_body()))
         .await
         .unwrap();

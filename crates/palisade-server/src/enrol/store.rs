@@ -233,6 +233,11 @@ pub trait EnrolStore: Send + Sync + std::fmt::Debug {
         self.published(tenant, group).map(|p| p.envelope)
     }
 
+    /// Subscribe to committed group publication changes when supported by this store.
+    fn publications(&self) -> Option<tokio::sync::broadcast::Receiver<(TenantId, Uuid7)>> {
+        None
+    }
+
     /// Number of enrolled, non-revoked devices in `tenant` (at least `1`).
     /// Used to compute percentage-based update rollout concurrency caps (#66).
     fn active_device_count(&self, _tenant: TenantId) -> usize {
@@ -257,7 +262,10 @@ struct State {
 
 /// The in-memory development store.
 #[derive(Debug, Default)]
-pub struct MemoryStore(Mutex<State>);
+pub struct MemoryStore {
+    state: Mutex<State>,
+    publications: std::sync::OnceLock<tokio::sync::broadcast::Sender<(TenantId, Uuid7)>>,
+}
 
 /// The most nonces kept. Past it, the oldest-expiring are dropped first;
 /// the age check still refuses anything older than the window.
@@ -265,7 +273,7 @@ const MAX_NONCES: usize = 100_000;
 
 impl MemoryStore {
     fn lock(&self) -> MutexGuard<'_, State> {
-        self.0
+        self.state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
@@ -304,6 +312,10 @@ impl MemoryStore {
             state.deltas.insert(key, delta);
         }
         state.policies.insert(key, published);
+        drop(state);
+        if let Some(tx) = self.publications.get() {
+            let _ = tx.send(key);
+        }
     }
 
     /// Every enrolled device.
@@ -349,6 +361,14 @@ fn publication_delta(old: &Published, new: &Published) -> Option<PublishedDelta>
 }
 
 impl EnrolStore for MemoryStore {
+    fn publications(&self) -> Option<tokio::sync::broadcast::Receiver<(TenantId, Uuid7)>> {
+        Some(
+            self.publications
+                .get_or_init(|| tokio::sync::broadcast::channel(256).0)
+                .subscribe(),
+        )
+    }
+
     fn consume_code(
         &self,
         hash: &Sha256Hex,

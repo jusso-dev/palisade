@@ -141,11 +141,154 @@ impl GroupResolutionOffline {
     }
 }
 
+/// Upload behavior on a metered network.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum MeteredPolicy {
+    /// Keep the normal communications schedule and repository request protections.
+    #[default]
+    Normal,
+    /// Continue heartbeats, deferring uploads until the link is unmetered.
+    HeartbeatOnly,
+    /// Defer background uploads on the metered network.
+    Defer,
+}
+
+/// How to choose among endpoints with the same priority.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum EndpointMode {
+    /// Try this priority in policy order.
+    #[default]
+    Failover,
+    /// Share traffic among healthy endpoints at this priority.
+    Loadbalance,
+}
+
+/// A direct HTTPS endpoint, or an HTTP CONNECT relay to the enrolled server.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CommsEndpoint {
+    /// HTTPS server URL, or an HTTP relay URL with an explicit port.
+    #[schemars(length(min = 1, max = 255))]
+    pub url: String,
+    /// Lower numbers are preferred.
+    #[serde(default)]
+    pub priority: u8,
+    /// How endpoints at this priority are selected.
+    #[serde(default)]
+    pub mode: EndpointMode,
+}
+
+impl CommsEndpoint {
+    /// Validate the authority without permitting paths, credentials or queries.
+    #[must_use]
+    pub fn valid(&self) -> bool {
+        if self.url.len() > 255 {
+            return false;
+        }
+        let (authority, relay) = match self.url.split_once("://") {
+            Some(("https", address)) => (address, false),
+            Some(("http", address)) => (address, true),
+            _ => return false,
+        };
+        let authority = authority.strip_suffix('/').unwrap_or(authority);
+        let (host, port) = if let Some(v6) = authority.strip_prefix('[') {
+            let Some((host, after)) = v6.split_once(']') else {
+                return false;
+            };
+            if host.parse::<std::net::Ipv6Addr>().is_err() {
+                return false;
+            }
+            (
+                host,
+                after
+                    .strip_prefix(':')
+                    .or_else(|| after.is_empty().then_some("")),
+            )
+        } else {
+            let (host, port) = authority.split_once(':').unwrap_or((authority, ""));
+            if host.is_empty()
+                || host.split('.').any(|label| {
+                    label.is_empty()
+                        || label.len() > 63
+                        || label.starts_with('-')
+                        || label.ends_with('-')
+                        || !label
+                            .bytes()
+                            .all(|c| c.is_ascii_alphanumeric() || c == b'-')
+                })
+            {
+                return false;
+            }
+            (host, Some(port))
+        };
+        !host.is_empty()
+            && port.is_some_and(|port| {
+                if port.is_empty() {
+                    !relay && !authority.ends_with(':')
+                } else {
+                    port.parse::<u16>().is_ok_and(|n| n > 0)
+                }
+            })
+    }
+}
+
+/// Signed per-group communications settings (#62). Absent settings keep
+/// using the check-in interval advertised by the server.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct CommsSettings {
+    /// At most five direct or CONNECT routes. An empty list uses the enrolled endpoint.
+    #[schemars(length(max = 5))]
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub endpoints: Vec<CommsEndpoint>,
+    /// Maintain a certificate-authenticated nudge stream when supported by the server.
+    pub push_enabled: bool,
+    /// Seconds between check-ins.
+    #[schemars(range(min = 10, max = 86400))]
+    pub checkin_interval_s: u32,
+    /// Percentage of the interval added or subtracted independently on each device.
+    #[schemars(range(min = 0, max = 100))]
+    pub jitter_pct: u8,
+    /// Pause bulk uploads while continuing heartbeats and policy retrieval.
+    pub heartbeat_only: bool,
+    /// Per-device upload bandwidth in decimal kilobits per second, zero for unlimited.
+    pub max_upload_kbps: u32,
+    /// What to do when the platform reports a metered connection.
+    pub on_metered: MeteredPolicy,
+    /// Seconds between scheduled inventory reconciliations.
+    #[schemars(range(min = 1, max = 86400))]
+    pub inventory_upload_interval_s: u32,
+    /// Seconds between background identity negotiation rounds.
+    #[schemars(range(min = 1, max = 86400))]
+    pub identity_upload_interval_s: u32,
+}
+
+impl Default for CommsSettings {
+    fn default() -> Self {
+        Self {
+            endpoints: Vec::new(),
+            push_enabled: true,
+            checkin_interval_s: 60,
+            jitter_pct: 20,
+            heartbeat_only: false,
+            max_upload_kbps: 0,
+            on_metered: MeteredPolicy::Normal,
+            inventory_upload_interval_s: 300,
+            identity_upload_interval_s: 300,
+        }
+    }
+}
+
 /// Settings that apply to the whole policy. Every field is optional in a
 /// document and has the default shown in the schema.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct PolicySettings {
+    /// Optional transport settings delivered in the signed policy.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub comms: Option<CommsSettings>,
     /// Control level for scripts of a kind not listed in `script_control_by_kind`.
     pub script_control: ControlLevel,
     /// Control level per script kind, overriding `script_control`.
@@ -324,6 +467,7 @@ fn advanced_keys(schema: &mut schemars::Schema) {
 impl Default for PolicySettings {
     fn default() -> Self {
         Self {
+            comms: None,
             script_control: ControlLevel::Enforce,
             script_control_by_kind: BTreeMap::new(),
             dll_control: ControlLevel::Enforce,

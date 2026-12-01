@@ -27,7 +27,9 @@ if-addrs = { workspace = true }
 palisade-core = { workspace = true, features = ["std"] }
 # The SNTP codec for the clock health check (#224), the agent-server
 # messages and the CA issuance for enrolment (#223).
-palisade-proto = { workspace = true, features = ["issuance"] }
+palisade-proto = { workspace = true, features = ["grpc", "issuance"] }
+tonic = { workspace = true }
+tokio-stream = { workspace = true }
 # Reads the serial and key of a device's client certificate (#223).
 palisade-fileid = { workspace = true }
 # The version order and rule model for application grouping (#72) and rule
@@ -50,6 +52,7 @@ tracing-subscriber = { workspace = true, features = ["json", "registry"] }
 zeroize = { workspace = true }
 
 [dev-dependencies]
+tonic = { workspace = true, features = ["channel"] }
 ring = { workspace = true }
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread", "time"] }
 

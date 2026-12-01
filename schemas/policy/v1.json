@@ -327,6 +327,104 @@
         }
       ]
     },
+    "CommsEndpoint": {
+      "additionalProperties": false,
+      "description": "A direct HTTPS endpoint, or an HTTP CONNECT relay to the enrolled server.",
+      "properties": {
+        "mode": {
+          "$ref": "#/$defs/EndpointMode",
+          "default": "failover",
+          "description": "How endpoints at this priority are selected."
+        },
+        "priority": {
+          "default": 0,
+          "description": "Lower numbers are preferred.",
+          "format": "uint8",
+          "maximum": 255,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "url": {
+          "description": "HTTPS server URL, or an HTTP relay URL with an explicit port.",
+          "maxLength": 255,
+          "minLength": 1,
+          "type": "string"
+        }
+      },
+      "required": [
+        "url"
+      ],
+      "type": "object"
+    },
+    "CommsSettings": {
+      "additionalProperties": false,
+      "description": "Signed per-group communications settings (#62). Absent settings keep\nusing the check-in interval advertised by the server.",
+      "properties": {
+        "checkin_interval_s": {
+          "default": 60,
+          "description": "Seconds between check-ins.",
+          "format": "uint32",
+          "maximum": 86400,
+          "minimum": 10,
+          "type": "integer"
+        },
+        "endpoints": {
+          "description": "At most five direct or CONNECT routes. An empty list uses the enrolled endpoint.",
+          "items": {
+            "$ref": "#/$defs/CommsEndpoint"
+          },
+          "maxItems": 5,
+          "type": "array"
+        },
+        "heartbeat_only": {
+          "default": false,
+          "description": "Pause bulk uploads while continuing heartbeats and policy retrieval.",
+          "type": "boolean"
+        },
+        "identity_upload_interval_s": {
+          "default": 300,
+          "description": "Seconds between background identity negotiation rounds.",
+          "format": "uint32",
+          "maximum": 86400,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "inventory_upload_interval_s": {
+          "default": 300,
+          "description": "Seconds between scheduled inventory reconciliations.",
+          "format": "uint32",
+          "maximum": 86400,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "jitter_pct": {
+          "default": 20,
+          "description": "Percentage of the interval added or subtracted independently on each device.",
+          "format": "uint8",
+          "maximum": 100,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_upload_kbps": {
+          "default": 0,
+          "description": "Per-device upload bandwidth in decimal kilobits per second, zero for unlimited.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "on_metered": {
+          "$ref": "#/$defs/MeteredPolicy",
+          "default": "normal",
+          "description": "What to do when the platform reports a metered connection."
+        },
+        "push_enabled": {
+          "default": true,
+          "description": "Maintain a certificate-authenticated nudge stream when supported by the server.",
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
     "CompliancePreset": {
       "description": "A compliance preset: a named starting configuration. Changes that make\nthe policy weaker than its preset raise a compliance warning (#17).\nOrdered from the least to the most demanding.",
       "oneOf": [
@@ -868,6 +966,21 @@
         {
           "const": "if_required",
           "description": "Only when the object asks for administrator rights.",
+          "type": "string"
+        }
+      ]
+    },
+    "EndpointMode": {
+      "description": "How to choose among endpoints with the same priority.",
+      "oneOf": [
+        {
+          "const": "failover",
+          "description": "Try this priority in policy order.",
+          "type": "string"
+        },
+        {
+          "const": "loadbalance",
+          "description": "Share traffic among healthy endpoints at this priority.",
           "type": "string"
         }
       ]
@@ -2043,6 +2156,26 @@
       },
       "type": "object"
     },
+    "MeteredPolicy": {
+      "description": "Upload behavior on a metered network.",
+      "oneOf": [
+        {
+          "const": "normal",
+          "description": "Keep the normal communications schedule and repository request protections.",
+          "type": "string"
+        },
+        {
+          "const": "heartbeat_only",
+          "description": "Continue heartbeats, deferring uploads until the link is unmetered.",
+          "type": "string"
+        },
+        {
+          "const": "defer",
+          "description": "Defer background uploads on the metered network.",
+          "type": "string"
+        }
+      ]
+    },
     "Mode": {
       "description": "How a policy's decisions take effect (#36).\n\nThe variants are declared from weakest to strongest, so the derived\nordering ranks them. The \"strictest\" merge in #36 treats `learning` and\n`audit` as equally strong; that rule belongs to the merge code, not to this\nordering.",
       "oneOf": [
@@ -3140,6 +3273,17 @@
             ]
           },
           "type": "object"
+        },
+        "comms": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CommsSettings"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Optional transport settings delivered in the signed policy."
         },
         "condition_budget_ms": {
           "description": "The most time, in milliseconds, the agent spends collecting the\nwarm and cold facts of one rule (#33, #329): 1 to 10000, default\n50. A fact not collected in time is unknown, with the trace note\n`condition_timeout`. Separate from the per-decision watchdog (#42).",

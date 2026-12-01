@@ -11,8 +11,13 @@
 
 #![forbid(unsafe_code)]
 
+use palisade_policy::model::{CommsEndpoint, EndpointMode};
 use std::fmt;
-use std::sync::Arc;
+use std::sync::Mutex;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, AtomicU32, Ordering},
+};
 use std::time::Duration;
 
 use palisade_proto::comms::http::{self, HeadError};
@@ -185,6 +190,8 @@ pub enum TransportError {
     PinMismatch,
     /// The response was not well-formed HTTP, or was too large.
     Protocol(String),
+    /// Signed communications settings defer bulk uploads.
+    Deferred,
     /// The deadline passed.
     Timeout,
 }
@@ -197,6 +204,7 @@ impl fmt::Display for TransportError {
                 "the server's certificate chain does not end in a pinned CA (transport.pin_mismatch)",
             ),
             Self::Protocol(e) => write!(f, "malformed response: {e}"),
+            Self::Deferred => f.write_str("bulk uploads are deferred"),
             Self::Timeout => f.write_str("the request timed out"),
         }
     }
@@ -211,8 +219,92 @@ pub struct Response {
     pub status: u16,
     /// `Retry-After` in seconds, if the server sent one.
     pub retry_after: Option<u32>,
+    /// The authenticated server accepts zstd uploads.
+    pub accepts_zstd: bool,
+    /// The authenticated server offers a gRPC nudge stream.
+    pub push: bool,
     /// The body.
     pub body: Vec<u8>,
+}
+
+/// Shared across inventory, event and repository writers on one device.
+#[derive(Default)]
+struct UploadBudget {
+    kbps: AtomicU32,
+    paused: AtomicBool,
+    turn: tokio::sync::Mutex<()>,
+}
+
+impl UploadBudget {
+    /// Pay for the next chunk before writing it. The shared turn keeps
+    /// concurrent uploads within one aggregate rate and cancellation releases it.
+    async fn chunk(&self, remaining: usize) -> Result<usize, TransportError> {
+        let _turn = self.turn.lock().await;
+        if self.paused.load(Ordering::Acquire) {
+            return Err(TransportError::Deferred);
+        }
+        let rate = u64::from(self.kbps.load(Ordering::Acquire)) * 125;
+        if rate == 0 {
+            return Ok(remaining);
+        }
+        // At most 100 ms of wire bytes, or one TLS record at high rates.
+        let size = remaining.min(usize::try_from((rate / 10).clamp(1, 16_384)).unwrap_or(16_384));
+        let nanos = (u64::try_from(size).unwrap_or(16_384) * 1_000_000_000).div_ceil(rate);
+        tokio::time::sleep(Duration::from_nanos(nanos)).await;
+        Ok(size)
+    }
+}
+
+#[derive(Clone)]
+struct Route {
+    config: CommsEndpoint,
+    server: Endpoint,
+    proxy: Option<Proxy>,
+    latency: Option<Duration>,
+    failed: Option<tokio::time::Instant>,
+}
+
+#[derive(Default)]
+struct Routes {
+    list: Vec<Route>,
+    turn: usize,
+}
+
+impl Routes {
+    fn ordered(&mut self) -> Vec<Route> {
+        let mut routes = self.list.clone();
+        let turn = self.turn;
+        self.turn = self.turn.wrapping_add(1);
+        routes.sort_by_key(|r| {
+            let recent_failure = r
+                .failed
+                .is_some_and(|t| t.elapsed() < Duration::from_secs(5));
+            let latency = if r.config.mode == EndpointMode::Loadbalance {
+                r.latency.unwrap_or_default()
+            } else {
+                Duration::ZERO
+            };
+            (recent_failure, r.config.priority, latency)
+        });
+        // Periodically sample another peer at the best priority; normal traffic
+        // prefers the observed lowest-latency peer.
+        if turn % 4 == 3
+            && let Some(first) = routes
+                .first()
+                .filter(|r| r.config.mode == EndpointMode::Loadbalance && r.failed.is_none())
+        {
+            let peers = routes
+                .iter()
+                .take_while(|r| r.config.priority == first.config.priority && r.failed.is_none())
+                .count();
+            if peers > 1
+                && let Some(peers_slice) = routes.get_mut(..peers)
+            {
+                peers_slice.rotate_left((turn / 4 + 1) % peers);
+            }
+        }
+        routes
+    }
 }
 
 /// Where requests go and how.
@@ -221,6 +313,11 @@ pub struct Client {
     endpoint: Endpoint,
     tls: Arc<ClientConfig>,
     proxy: Option<Proxy>,
+    no_proxy: Vec<String>,
+    uploads_zstd: Arc<AtomicBool>,
+    push: Arc<AtomicBool>,
+    budget: Arc<UploadBudget>,
+    routes: Arc<Mutex<Routes>>,
 }
 
 impl fmt::Debug for Client {
@@ -241,7 +338,60 @@ impl Client {
             endpoint,
             tls,
             proxy,
+            no_proxy: Vec::new(),
+            uploads_zstd: Arc::new(AtomicBool::new(false)),
+            push: Arc::default(),
+            budget: Arc::default(),
+            routes: Arc::default(),
         }
+    }
+
+    pub(super) fn with_bypass(mut self, hosts: Vec<String>) -> Self {
+        self.no_proxy = hosts;
+        self
+    }
+
+    fn direct_proxy(&self, server: &Endpoint) -> Option<&Proxy> {
+        self.proxy
+            .as_ref()
+            .filter(|_| !bypasses(&self.no_proxy, &server.host))
+    }
+
+    /// Install an already validated signed route list, preserving measurements
+    /// while its configuration is unchanged.
+    pub(super) fn configure_routes(&self, configured: &[CommsEndpoint]) {
+        let mut routes = self.routes.lock().unwrap_or_else(|e| e.into_inner());
+        if routes.list.iter().map(|r| &r.config).eq(configured) {
+            return;
+        }
+        routes.list = configured
+            .iter()
+            .filter_map(|config| {
+                let (server, proxy) = if config.url.starts_with("http://") {
+                    (self.endpoint.clone(), Some(Proxy::parse(&config.url).ok()?))
+                } else {
+                    {
+                        let server = Endpoint::parse(&config.url).ok()?;
+                        let proxy = self.direct_proxy(&server).cloned();
+                        (server, proxy)
+                    }
+                };
+                Some(Route {
+                    config: config.clone(),
+                    server,
+                    proxy,
+                    latency: None,
+                    failed: None,
+                })
+            })
+            .collect();
+        routes.turn = 0;
+    }
+
+    /// Apply signed upload limits to every clone, including the event worker.
+    pub(super) fn configure_uploads(&self, kbps: u32, paused: bool) {
+        self.budget.kbps.store(kbps, Ordering::Release);
+        self.budget.paused.store(paused, Ordering::Release);
     }
 
     /// The endpoint.
@@ -263,12 +413,43 @@ impl Client {
         body: Option<&[u8]>,
         max_body: usize,
     ) -> Result<Response, TransportError> {
-        tokio::time::timeout(
-            REQUEST_TIMEOUT,
-            self.request_inner(method, path, body, max_body),
-        )
-        .await
-        .map_err(|_| TransportError::Timeout)?
+        use palisade_proto::comms::{self, compression};
+        let upload = (method == "POST")
+            .then(|| compression::limit(path))
+            .flatten();
+        if upload.is_some() && self.budget.paused.load(Ordering::Acquire) {
+            return Err(TransportError::Deferred);
+        }
+        let compressed = if self.uploads_zstd.load(Ordering::Acquire) {
+            body.zip(upload)
+                .and_then(|(data, limit)| compression::encode(data, limit))
+        } else {
+            None
+        };
+        let mut deadline = tokio::time::Instant::now() + REQUEST_TIMEOUT;
+        let first = self
+            .request_inner(
+                method,
+                path,
+                compressed.as_deref().or(body),
+                max_body,
+                compressed.is_some(),
+                &mut deadline,
+            )
+            .await?;
+        let response = if compressed.is_some() && first.status == 415 {
+            self.uploads_zstd.store(false, Ordering::Release);
+            self.request_inner(method, path, body, max_body, false, &mut deadline)
+                .await?
+        } else {
+            first
+        };
+        if method == "POST" && path == comms::PATH_CHECKIN && response.status == 200 {
+            self.uploads_zstd
+                .store(response.accepts_zstd, Ordering::Release);
+            self.push.store(response.push, Ordering::Release);
+        }
+        Ok(response)
     }
 
     async fn request_inner(
@@ -277,31 +458,25 @@ impl Client {
         path: &str,
         body: Option<&[u8]>,
         max_body: usize,
+        compressed: bool,
+        deadline: &mut tokio::time::Instant,
     ) -> Result<Response, TransportError> {
-        let tcp = match &self.proxy {
-            None => TcpStream::connect((self.endpoint.host.as_str(), self.endpoint.port))
-                .await
-                .map_err(|e| TransportError::Connect(e.to_string()))?,
-            Some(proxy) => self.tunnel(proxy).await?,
-        };
-        let name = ServerName::try_from(self.endpoint.host.clone())
-            .map_err(|e| TransportError::Connect(e.to_string()))?;
-        let mut tls = TlsConnector::from(self.tls.clone())
-            .connect(name, tcp)
+        let (server, mut tls) = tokio::time::timeout_at(*deadline, self.connect(self.tls.clone()))
             .await
-            .map_err(|e| {
-                if e.to_string().contains(PIN_MISMATCH) {
-                    TransportError::PinMismatch
-                } else {
-                    TransportError::Connect(e.to_string())
-                }
-            })?;
+            .map_err(|_| TransportError::Timeout)??;
         let mut request = format!(
             "{method} {path} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\nUser-Agent: palisade-agent/{}\r\n",
-            self.endpoint.authority(),
+            server.authority(),
             env!("CARGO_PKG_VERSION")
         )
         .into_bytes();
+        if path == palisade_proto::comms::PATH_CHECKIN && self.budget.paused.load(Ordering::Acquire)
+        {
+            request.extend_from_slice(b"Palisade-Defer-Uploads: 1\r\n");
+        }
+        if compressed {
+            request.extend_from_slice(b"Content-Encoding: zstd\r\n");
+        }
         match body {
             Some(b) => {
                 request.extend_from_slice(
@@ -311,29 +486,167 @@ impl Client {
                     )
                     .as_bytes(),
                 );
-                request.extend_from_slice(b);
             }
             None => request.extend_from_slice(b"\r\n"),
         }
-        tls.write_all(&request)
+        let io_error = |e: std::io::Error| TransportError::Connect(e.to_string());
+        tokio::time::timeout_at(*deadline, tls.write_all(&request))
             .await
-            .map_err(|e| TransportError::Connect(e.to_string()))?;
-        tls.flush()
-            .await
-            .map_err(|e| TransportError::Connect(e.to_string()))?;
-        read_response(&mut tls, max_body).await
+            .map_err(|_| TransportError::Timeout)?
+            .map_err(io_error)?;
+        let mut remaining = body.unwrap_or_default();
+        let bulk = method == "POST" && palisade_proto::comms::compression::limit(path).is_some();
+        while !remaining.is_empty() {
+            let count = if bulk {
+                let started = tokio::time::Instant::now();
+                let count = self.budget.chunk(remaining.len()).await?;
+                // Time spent obeying the local cap is outside the network deadline.
+                *deadline += started.elapsed();
+                count
+            } else {
+                remaining.len()
+            };
+            let (chunk, tail) = remaining.split_at(count);
+            tokio::time::timeout_at(*deadline, tls.write_all(chunk))
+                .await
+                .map_err(|_| TransportError::Timeout)?
+                .map_err(io_error)?;
+            remaining = tail;
+        }
+        tokio::time::timeout_at(*deadline, async {
+            tls.flush().await.map_err(io_error)?;
+            read_response(&mut tls, max_body).await
+        })
+        .await
+        .map_err(|_| TransportError::Timeout)?
     }
 
-    async fn tunnel(&self, proxy: &Proxy) -> Result<TcpStream, TransportError> {
+    pub(super) fn supports_push(&self) -> bool {
+        self.push.load(Ordering::Acquire)
+    }
+
+    pub(super) async fn grpc_channel(&self) -> Result<tonic::transport::Channel, TransportError> {
+        let mut h2 = (*self.tls).clone();
+        h2.alpn_protocols = vec![b"h2".to_vec()];
+        let h2 = Arc::new(h2);
+        let client = self.clone();
+        // The custom connector establishes and verifies TLS. Tonic is given a
+        // pre-authenticated I/O stream; it never opens a cleartext socket.
+        let endpoint = tonic::transport::Endpoint::from_shared(format!(
+            "http://{}",
+            self.endpoint.authority()
+        ))
+        .map_err(|e| TransportError::Connect(e.to_string()))?
+        .connect_timeout(REQUEST_TIMEOUT)
+        .http2_keep_alive_interval(Duration::from_secs(30))
+        .keep_alive_timeout(Duration::from_secs(10))
+        .keep_alive_while_idle(true);
+        endpoint
+            .connect_with_connector(tower::service_fn(move |_| {
+                let h2 = Arc::clone(&h2);
+                let client = client.clone();
+                async move {
+                    let (_, stream) = client.connect(h2).await?;
+                    if stream.get_ref().1.alpn_protocol() != Some(b"h2".as_slice()) {
+                        return Err(TransportError::Protocol(
+                            "server did not negotiate h2".to_owned(),
+                        ));
+                    }
+                    Ok(hyper_util::rt::TokioIo::new(stream))
+                }
+            }))
+            .await
+            .map_err(|e| TransportError::Connect(e.to_string()))
+    }
+
+    async fn connect(
+        &self,
+        config: Arc<ClientConfig>,
+    ) -> Result<(Endpoint, tokio_rustls::client::TlsStream<TcpStream>), TransportError> {
+        let routes = self
+            .routes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .ordered();
+        if routes.is_empty() {
+            return Ok((
+                self.endpoint.clone(),
+                self.connect_route(
+                    &self.endpoint,
+                    self.direct_proxy(&self.endpoint),
+                    config.clone(),
+                )
+                .await?,
+            ));
+        }
+        let mut error = TransportError::Timeout;
+        for route in routes {
+            let start = tokio::time::Instant::now();
+            // Five routes fit within the minimum 10 s heartbeat interval.
+            let attempt = tokio::time::timeout(
+                Duration::from_millis(1500),
+                self.connect_route(&route.server, route.proxy.as_ref(), config.clone()),
+            )
+            .await
+            .unwrap_or(Err(TransportError::Timeout));
+            if let Some(current) = self
+                .routes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .list
+                .iter_mut()
+                .find(|r| r.config == route.config)
+            {
+                match &attempt {
+                    Ok(_) => {
+                        current.latency = Some(start.elapsed());
+                        current.failed = None;
+                    }
+                    Err(_) => current.failed = Some(tokio::time::Instant::now()),
+                }
+            }
+            match attempt {
+                Ok(tls) => return Ok((route.server, tls)),
+                Err(TransportError::PinMismatch) => return Err(TransportError::PinMismatch),
+                Err(e) => error = e,
+            }
+        }
+        Err(error)
+    }
+
+    async fn connect_route(
+        &self,
+        server: &Endpoint,
+        proxy: Option<&Proxy>,
+        config: Arc<ClientConfig>,
+    ) -> Result<tokio_rustls::client::TlsStream<TcpStream>, TransportError> {
+        let tcp = match proxy {
+            None => TcpStream::connect((server.host.as_str(), server.port))
+                .await
+                .map_err(|e| TransportError::Connect(e.to_string()))?,
+            Some(proxy) => Self::tunnel(server, proxy).await?,
+        };
+        let name = ServerName::try_from(server.host.clone())
+            .map_err(|e| TransportError::Connect(e.to_string()))?;
+        TlsConnector::from(config)
+            .connect(name, tcp)
+            .await
+            .map_err(|e| {
+                if e.to_string().contains(PIN_MISMATCH) {
+                    TransportError::PinMismatch
+                } else {
+                    TransportError::Connect(e.to_string())
+                }
+            })
+    }
+
+    async fn tunnel(server: &Endpoint, proxy: &Proxy) -> Result<TcpStream, TransportError> {
         let mut tcp = TcpStream::connect((proxy.host.as_str(), proxy.port))
             .await
             .map_err(|e| TransportError::Connect(format!("proxy: {e}")))?;
-        let request = proxy::connect_request(
-            &self.endpoint.host,
-            self.endpoint.port,
-            proxy.authorization.as_deref(),
-        )
-        .map_err(|e| TransportError::Connect(e.to_string()))?;
+        let request =
+            proxy::connect_request(&server.host, server.port, proxy.authorization.as_deref())
+                .map_err(|e| TransportError::Connect(e.to_string()))?;
         tcp.write_all(&request)
             .await
             .map_err(|e| TransportError::Connect(format!("proxy: {e}")))?;
@@ -437,6 +750,8 @@ async fn read_response<S: AsyncRead + AsyncWrite + Unpin>(
     Ok(Response {
         status: head.status,
         retry_after: head.retry_after,
+        accepts_zstd: head.accepts_zstd,
+        push: head.push,
         body,
     })
 }
@@ -457,6 +772,21 @@ async fn read_some<S: AsyncRead + Unpin>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn concurrent_uploads_share_the_device_wire_rate() {
+        let budget = UploadBudget::default();
+        budget.kbps.store(8, Ordering::Release);
+        let started = tokio::time::Instant::now();
+        let (a, b) = tokio::join!(budget.chunk(100), budget.chunk(100));
+        assert_eq!((a.unwrap(), b.unwrap()), (100, 100));
+        assert!(started.elapsed() >= Duration::from_millis(200));
+        budget.paused.store(true, Ordering::Release);
+        assert!(matches!(
+            budget.chunk(100).await,
+            Err(TransportError::Deferred)
+        ));
+    }
 
     #[test]
     fn endpoints_parse_strictly() {

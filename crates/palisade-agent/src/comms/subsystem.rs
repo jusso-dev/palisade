@@ -319,6 +319,7 @@ impl CommsSubsystem {
         if let Some(sink) = self.server_time.clone() {
             ctx.on_server_time = Some(Box::new(move |ts| sink(ts)));
         }
+        ctx.configure_uploads();
         if let Some(uploader) = &self.event_uploader {
             uploader.attach(ctx.client.clone(), tokio::runtime::Handle::current());
         }

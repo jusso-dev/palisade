@@ -1,0 +1,25 @@
+syntax = "proto3";
+package palisade.agent.v1;
+
+// Device identity and group come from the authenticated client certificate.
+service AgentService {
+  rpc StreamPush(Subscribe) returns (stream Nudge);
+}
+
+message Subscribe {
+  optional uint64 policy_version = 1;
+  // The SHA-256 of the currently applied bundle. Empty before first policy.
+  bytes bundle_sha256 = 2;
+}
+
+// A streamed message never carries a command, approval or policy payload.
+message Nudge {
+  enum Kind {
+    UNSPECIFIED = 0;
+    POLICY_AVAILABLE = 1;
+    COMMAND_AVAILABLE = 2;
+    RAPID_CHECK_IN = 3;
+    APPROVAL_GRANTED = 4;
+  }
+  Kind kind = 1;
+}

@@ -827,6 +827,87 @@ async fn proxy(target: SocketAddr, seen: Arc<Mutex<Vec<String>>>) -> SocketAddr 
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unavailable_direct_endpoint_fails_over_to_the_relay_and_returns() {
+    use palisade_policy::model::{CommsEndpoint, EndpointMode};
+    let env = start("ABCDEFGHJKMN").await;
+    let dir = data_dir("relay-failback");
+    let config = CommsConfig {
+        data_dir: dir.clone(),
+        enrol: Some(enrol_config(&env, "ABCDEFGHJKMN", env.server.pki.pin())),
+        proxy: None,
+        no_proxy: Vec::new(),
+    };
+    let (identity, store) = load_or_enrol(
+        &config,
+        Box::new(MemoryProtector::new().unwrap()),
+        device_facts("ws-01").unwrap(),
+        now(),
+    )
+    .await
+    .unwrap();
+    let ctx = context(&identity, store, &config, None, None, now()).unwrap();
+    let target: SocketAddr = ([127, 0, 0, 1], ctx.client.endpoint().port).into();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let relay = proxy(target, seen.clone()).await;
+    let reserved = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let direct = reserved.local_addr().unwrap();
+    drop(reserved);
+    ctx.client.configure_routes(&[
+        CommsEndpoint {
+            url: format!("https://localhost:{}", direct.port()),
+            priority: 0,
+            mode: EndpointMode::Failover,
+        },
+        CommsEndpoint {
+            url: format!("http://localhost:{}", relay.port()),
+            priority: 1,
+            mode: EndpointMode::Failover,
+        },
+    ]);
+    let first = ctx
+        .client
+        .request("GET", palisade_proto::comms::PATH_TRUST, None, 65536)
+        .await
+        .unwrap();
+    assert_eq!(first.status, 200);
+    assert_eq!(seen.lock().unwrap().len(), 1);
+    let recovered = TcpListener::bind(direct).await.unwrap();
+    let accept = TlsAcceptor::from(tls_config(&env.server.pki, true));
+    tokio::spawn(serve(recovered, accept, env.server.clone()));
+    tokio::time::sleep(std::time::Duration::from_millis(5050)).await;
+    let second = ctx
+        .client
+        .request("GET", palisade_proto::comms::PATH_TRUST, None, 65536)
+        .await
+        .unwrap();
+    assert_eq!(second.status, 200);
+    assert_eq!(seen.lock().unwrap().len(), 1);
+    // Every connection observes the verified trust set shared with policy,
+    // including removal of a pin that the previous connection accepted.
+    let previous = ctx.trust.load_full();
+    ctx.trust.store(Arc::new(
+        TrustSet::new(99, now(), &[SignatureAlgorithm::EcdsaP384Sha384]).unwrap(),
+    ));
+    assert!(matches!(
+        ctx.client
+            .clone()
+            .request("GET", palisade_proto::comms::PATH_TRUST, None, 65536)
+            .await,
+        Err(transport::TransportError::PinMismatch)
+    ));
+    ctx.trust.store(previous);
+    assert_eq!(
+        ctx.client
+            .request("GET", palisade_proto::comms::PATH_TRUST, None, 65536)
+            .await
+            .unwrap()
+            .status,
+        200
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn enrolment_works_through_a_connect_proxy_with_tls_end_to_end() {
     let env = start("ABCDEFGHJKMN").await;
     let seen = Arc::new(Mutex::new(Vec::new()));

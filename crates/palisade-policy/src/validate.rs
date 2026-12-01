@@ -1217,6 +1217,43 @@ impl Validator {
                 );
             }
         };
+        if let Some(c) = &s.comms {
+            range(self, "comms/endpoints", c.endpoints.len() as u64, 0, 5);
+            for (i, endpoint) in c.endpoints.iter().enumerate() {
+                let duplicate = c.endpoints.iter().take(i).any(|e| e.url == endpoint.url);
+                let mixed = c
+                    .endpoints
+                    .iter()
+                    .take(i)
+                    .any(|e| e.priority == endpoint.priority && e.mode != endpoint.mode);
+                if !endpoint.valid() || duplicate || mixed {
+                    self.push(ErrorCode::SettingOutOfRange, &format!("{base}/comms/endpoints/{i}"),
+                        "endpoints need a unique valid server/relay URL and a common mode at each priority".to_owned());
+                }
+            }
+            range(
+                self,
+                "comms/checkin_interval_s",
+                c.checkin_interval_s.into(),
+                10,
+                86400,
+            );
+            range(self, "comms/jitter_pct", c.jitter_pct.into(), 0, 100);
+            range(
+                self,
+                "comms/inventory_upload_interval_s",
+                c.inventory_upload_interval_s.into(),
+                1,
+                86400,
+            );
+            range(
+                self,
+                "comms/identity_upload_interval_s",
+                c.identity_upload_interval_s.into(),
+                1,
+                86400,
+            );
+        }
         range(
             self,
             "poll_interval_secs",
