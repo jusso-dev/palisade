@@ -36,6 +36,7 @@ on:
   push:
     tags: ["v*"]
   pull_request:
+    types: [opened, reopened, synchronize, ready_for_review, converted_to_draft]
     paths:
       - .github/workflows/release.yml
       - xtask/src/dist/**
@@ -49,7 +50,7 @@ permissions:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: false
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -59,7 +60,7 @@ env:
 jobs:
   # Pull requests: the whole pipeline without secrets or publishing.
   dry-run:
-    if: github.event_name == 'pull_request'
+    if: github.event_name == 'pull_request' && !github.event.pull_request.draft
     runs-on: windows-latest
     timeout-minutes: 60
     steps:

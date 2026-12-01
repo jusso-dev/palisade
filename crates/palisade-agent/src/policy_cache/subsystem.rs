@@ -35,6 +35,7 @@ pub struct PolicyCacheSubsystem {
     clock: Arc<dyn Clock + Send + Sync>,
     health: Mutex<Health>,
     reverify_every: Duration,
+    offline_store: Option<(std::path::PathBuf, crate::config::AgentConfig)>,
 }
 
 impl PolicyCacheSubsystem {
@@ -49,6 +50,7 @@ impl PolicyCacheSubsystem {
             clock,
             health: Mutex::new(Health::Unhealthy("not loaded yet".into())),
             reverify_every: REVERIFY_INTERVAL,
+            offline_store: None,
         }
     }
 
@@ -56,6 +58,17 @@ impl PolicyCacheSubsystem {
     #[must_use]
     pub fn with_reverify_interval(mut self, every: Duration) -> Self {
         self.reverify_every = every.max(Duration::from_secs(1));
+        self
+    }
+
+    /// Loads a persisted identity and cache on an air-gapped installation.
+    #[must_use]
+    pub fn with_offline_store(
+        mut self,
+        dir: std::path::PathBuf,
+        config: crate::config::AgentConfig,
+    ) -> Self {
+        self.offline_store = Some((dir, config));
         self
     }
 
@@ -175,9 +188,27 @@ impl Subsystem for PolicyCacheSubsystem {
             let mut events = ctx.host_events();
             let cache = Arc::clone(&self.cache);
             let now = self.now();
-            let report = tokio::task::spawn_blocking(move || cache.load_startup(now))
-                .await
-                .map_err(|e| SubsystemError::new(format!("policy startup did not finish: {e}")))?;
+            let offline = self.offline_store.clone();
+            let report = tokio::task::spawn_blocking(move || {
+                if let Some((dir, config)) = offline {
+                    match crate::admin::stored_policy(
+                        &dir,
+                        now,
+                        &config,
+                        Arc::clone(cache.events()),
+                    ) {
+                        Ok(Some(setup)) => return cache.attach(setup, now),
+                        Ok(None) => {}
+                        Err(error) => {
+                            tracing::error!(%error, "cannot open local enrolled policy");
+                            cache.storage_failed(config.policy.enforcement_strategy);
+                        }
+                    }
+                }
+                cache.load_startup(now)
+            })
+            .await
+            .map_err(|e| SubsystemError::new(format!("policy startup did not finish: {e}")))?;
             for error in &report.io_errors {
                 tracing::error!(error, "policy cache I/O error");
             }
@@ -221,6 +252,14 @@ impl Subsystem for PolicyCacheSubsystem {
                     _ = ctx.stopped() => return Ok(()),
                     _ = tick.tick() => {
                         self.refresh();
+                        if let Some(dir) = crate::health::data_dir(|k| std::env::var(k).ok()) {
+                            let now = self.now();
+                            let _ = tokio::task::spawn_blocking(move || {
+                                if let Err(error) = super::trace_store::DecisionTraceStore::prune_file(&dir, now) {
+                                    tracing::warn!(%error, "cannot expire stored decision traces");
+                                }
+                            }).await;
+                        }
                     }
                     _ = reverify.tick() => self.reverify().await?,
                     Some(()) = changes.recv() => self.reverify().await?,

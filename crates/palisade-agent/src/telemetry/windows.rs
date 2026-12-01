@@ -57,6 +57,7 @@ struct OsEnricher {
 fn token_facts(identity: &WindowsIdentity, key: ProcessKey) -> Option<TokenFacts> {
     let t = identity.token(key).ok()?;
     Some(TokenFacts {
+        directory: identity.directory_groups(&t.user_sid).ok().flatten(),
         user_sid: Some(t.user_sid),
         groups: Some(t.groups),
         session_kind: Some(t.session_kind),

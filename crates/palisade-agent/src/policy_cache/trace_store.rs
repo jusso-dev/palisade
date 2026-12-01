@@ -8,8 +8,12 @@
 #![forbid(unsafe_code)]
 
 use std::collections::VecDeque;
-use std::fs::{File, OpenOptions};
-use std::io::{self, BufRead as _, BufReader, Write as _};
+use std::fs::File;
+#[cfg(test)]
+use std::fs::OpenOptions;
+#[cfg(test)]
+use std::io::Write as _;
+use std::io::{self, BufRead as _, BufReader, Read as _};
 use std::path::{Path, PathBuf};
 
 use palisade_policy::trace::Trace;
@@ -267,23 +271,54 @@ impl DecisionTraceStore {
     /// Returns an I/O or serialisation error if the record is oversized or
     /// cannot be written.
     pub fn append_to_file(data_dir: &Path, entry: &StoredTrace) -> Result<(), String> {
-        let line = serde_json::to_string(entry).map_err(|e| format!("encode trace: {e}"))?;
-        if line.len() > MAX_TRACE_RECORD_BYTES {
-            return Err("trace record exceeds maximum allowed byte length".to_owned());
-        }
-        let path = Self::file_path(data_dir);
-        let needs_truncate = std::fs::metadata(&path)
-            .map(|m| m.len().saturating_add(line.len() as u64 + 1) > MAX_TRACE_FILE_BYTES)
-            .unwrap_or(false);
-        let mut file = OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(needs_truncate)
-            .append(!needs_truncate)
-            .open(&path)
-            .map_err(|e| format!("open {}: {e}", path.display()))?;
-        writeln!(file, "{line}").map_err(|e| format!("write {}: {e}", path.display()))?;
+        let lock =
+            super::store::exclusive(data_dir, "decision-traces.lock").map_err(|e| e.to_string())?;
+        let mut store =
+            Self::load_from_file(data_dir, entry.recorded_at).map_err(|e| e.to_string())?;
+        store.record(entry.clone(), entry.recorded_at);
+        store.persist(data_dir).map_err(|e| e.to_string())?;
+        drop(lock);
         Ok(())
+    }
+
+    /// Removes expired records from an existing trace file. Concurrent
+    /// explain requests share the writer lock and remain in the file.
+    ///
+    /// # Errors
+    ///
+    /// Returns a filesystem error when the protected store is unavailable.
+    pub fn prune_file(data_dir: &Path, now: Timestamp) -> io::Result<()> {
+        if !Self::file_path(data_dir).try_exists()? {
+            return Ok(());
+        }
+        let _lock = super::store::exclusive(data_dir, "decision-traces.lock")?;
+        let store = Self::load_from_file(data_dir, now)?;
+        if store.stats.load_skipped > 0 || store.stats.evicted > 0 {
+            store.persist(data_dir)?;
+        }
+        Ok(())
+    }
+
+    fn persist(&self, data_dir: &Path) -> io::Result<()> {
+        let mut lines = Vec::new();
+        let mut total = 0_u64;
+        for entry in self.entries.iter().rev() {
+            let mut line = serde_json::to_vec(entry).map_err(io::Error::other)?;
+            if line.len() > MAX_TRACE_RECORD_BYTES {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "oversize trace record",
+                ));
+            }
+            line.push(b'\n');
+            total = total.saturating_add(line.len() as u64);
+            if total > MAX_TRACE_FILE_BYTES {
+                break;
+            }
+            lines.push(line);
+        }
+        let bytes = lines.into_iter().rev().flatten().collect::<Vec<_>>();
+        super::store::write_atomic(data_dir, &Self::file_path(data_dir), &bytes)
     }
 
     /// Loads non-expired traces from `decision-traces.jsonl` in `data_dir`.
@@ -301,7 +336,13 @@ impl DecisionTraceStore {
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(store),
             Err(e) => return Err(e),
         };
-        let reader = BufReader::new(file);
+        if file.metadata()?.len() > MAX_TRACE_FILE_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "oversize trace store",
+            ));
+        }
+        let reader = BufReader::new(file.take(MAX_TRACE_FILE_BYTES));
         for line in reader.lines() {
             let Ok(line) = line else {
                 store.stats.load_skipped = store.stats.load_skipped.saturating_add(1);
@@ -324,9 +365,10 @@ impl DecisionTraceStore {
     }
 
     fn is_expired(&self, entry: &StoredTrace, now: Timestamp) -> bool {
-        now.unix_micros()
-            .saturating_sub(entry.recorded_at.unix_micros())
-            > self.retention_micros
+        !(0..=self.retention_micros).contains(
+            &now.unix_micros()
+                .saturating_sub(entry.recorded_at.unix_micros()),
+        )
     }
 }
 
@@ -425,12 +467,22 @@ mod tests {
             .open(DecisionTraceStore::file_path(&dir))
             .unwrap();
         writeln!(f, "{{not valid json").unwrap();
+        drop(f); // Release the writer before the atomic replacement on Windows.
         DecisionTraceStore::append_to_file(&dir, &fresh).unwrap();
 
         let now = ts(24 * 3_600 + 60);
         let loaded = DecisionTraceStore::load_from_file(&dir, now).unwrap();
         assert_eq!(loaded.len(), 1);
-        assert_eq!(loaded.stats().load_skipped, 2);
+        // Appending the fresh trace compacted the malformed line.
+        assert_eq!(loaded.stats().load_skipped, 1);
+        DecisionTraceStore::prune_file(&dir, now).unwrap();
+        assert_eq!(
+            DecisionTraceStore::load_from_file(&dir, now)
+                .unwrap()
+                .stats()
+                .load_skipped,
+            0
+        );
         assert_eq!(
             loaded
                 .find_by_event_id("evt-fresh", now)

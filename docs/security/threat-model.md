@@ -205,6 +205,7 @@ what Palisade does where it does not resist.
 | TB-11 | Release job / code-signing key | Digests to sign, signatures back | Key in a hardware token or signing service, never a repository secret (#226) |
 | TB-12 | Maintainer workstation / source hosting | Pushes and pull requests | Two-factor authentication, pull-request-only `main`, required checks ([docs/repo-settings.md](../repo-settings.md)) |
 | TB-13 | Source hosting and package registry / CI runner | Source checkouts, crates, workflow triggers | Read-only job token, SHA-pinned actions, lockfile and `cargo deny` source checks ([docs/ci.md](../ci.md), #23) |
+| TB-14 | Catalogue release storage / server | Public application identities, ratings and rule templates from a configured HTTPS source or offline import | A pinned P-384 content key signs the complete catalogue in its own domain. Size limits, schema validation and increasing release versions constrain imports. The default stages a diff for tenant review (#78). |
 
 TB-11 to TB-13 are additions to the list in #219. Release signing keys sit outside the server,
 so they need their own boundary, and the release pipeline diagram needs named boundaries for the
@@ -257,6 +258,7 @@ flowchart LR
   SERVER <-->|"F-06 HTTPS, syslog over TLS"| INTEG
   CI -->|"F-07 HTTPS"| STORE
   STORE -->|"F-08 HTTPS"| AGENT
+  STORE -->|"F-09 signed catalogue"| SERVER
 ```
 
 | Flow | From → to | Protocol | Authentication | Integrity | Confidentiality | Boundary |
@@ -269,6 +271,7 @@ flowchart LR
 | F-06 | Server ↔ integrations | HTTPS; syslog over TLS; OIDC, SAML, SCIM | Per-integration credentials; signed assertions; signed callbacks | TLS; HMAC-signed webhooks | TLS | TB-08 |
 | F-07 | Release job → release storage | HTTPS to the hosting platform's API | Job token in the protected `release` environment | Authenticode, provenance attestation, signed SBOM, TUF metadata | None needed: artefacts are public | TB-09 |
 | F-08 | Release storage or mirror → agent | HTTPS | Server authentication only; mirrors are untrusted | TUF metadata chain, hash and length, pinned Authenticode publisher | None needed: artefacts are public | TB-10 |
+| F-09 | Catalogue release storage → server | HTTPS or administrator's offline import | Independently configured content public key, scoped token for offline import | Domain-separated signature, tenant revision check, and separate organisation approval for suggested rules | Catalogue data is public | TB-14 |
 
 ### Level 1: endpoint
 

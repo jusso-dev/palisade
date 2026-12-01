@@ -278,9 +278,9 @@ distrusts what the OS accepts); palisade-fileid unknown (no value, or `unverifie
 inconclusive (an unknown error, a revocation server it could not reach, osquery's SHA-1-only
 catalog lookup); a version string the OS read from the `.mui` satellite; mismatch; and
 **palisade-fileid more permissive** (it trusts what the OS rejects). The run fails on any
-more-permissive answer, any mismatch of a hash, version quad or installer code, fewer than 500
-compared files, or osquery returning nothing with `--require-osquery`. Mismatches of free-text
-version strings and signer names are reported, not failed.
+more-permissive answer, a missing or different hash, version field or installer property when the OS
+supplies a value, fewer than 500 distinct file contents, or osquery returning nothing with
+`--require-osquery`. Signer display names are informational.
 
 Two OS answers are not the file's own, and are counted apart rather than as mismatches:
 
@@ -290,11 +290,10 @@ Two OS answers are not the file's own, and are counted apart rather than as mism
   `10.0.<build>.<revision>`. `FileVersionInfo` reads the real quad, and is gated as before. A
   `6.2` from osquery with the same build and revision as palisade-fileid's later version counts
   as `os_compat_version`; any other difference still fails.
-- **A signer the OS takes from a catalog palisade-fileid did not match.** For a file listed in a
-  catalog, `Get-AuthenticodeSignature` and osquery name the catalog's signer even when the file
-  also carries an embedded signature. palisade-fileid does not yet match scripts against catalogs
-  (#51), so for a signed script listed in a catalog it names the embedded signer instead; that
-  counts as palisade-fileid unknown, not a signer mismatch.
+- **Catalog signers.** The OS may select a catalog signer even when the file also has an embedded
+  signature. The CLI compares whole-file script members against the exact bytes and script SIP
+  members against the script package digest. Whenever the OS supplies a signer TBS hash, the
+  corpus requires that same certificate and hash in the CLI result.
 
 The version resource palisade-fileid reads is the one the loader picks on an English (United
 States) system: language-neutral, then English (United States), then English, then the first
@@ -304,9 +303,28 @@ not change palisade-fileid's choice.
 The report goes to the job log and summary (no artefact upload is allowed), and `summary.json`
 to `--out`. The committed `testdata/os-corpus/windows-<arch>.json` is a run's summary, counts per
 field only, for regression tracking: each run prints how its counts moved, and `--update` rewrites
-it. Not yet covered: page hashes are compared only where the policy cmdlets emit them, packages
-(`.msix`) and their family names need the package APIs (`tests/package_installed.rs` covers one),
-and TBS hashes have no OS tool to read them from.
+it after a successful run. The adjacent `windows-<arch>.jsonl` records the expected
+values for each distinct flat SHA-256. The generator checks the pinned native values
+for recurring content and writes the current records to `--out/expected.jsonl`.
+The OS reference for each picked path is in
+`--out/os-reference.jsonl`. Each hosted package job also records these rows with the
+`os-reference: ` prefix for retrieval from the job log.
+
+The editor in System32 is always in the corpus. Its Authenticode SHA-1 and SHA-256
+and its verified signer must agree with the OS. A catalog signer must come from a
+matching catalog. The policy cmdlets emit one hash rule for identical copies. The
+collector joins that rule back to each original by the full SHA-256 of the scanned bytes.
+Page hashes are compared wherever the policy cmdlets emit them.
+For the signer's TBS hash the reference script asks Crypt32 for
+`CERT_SIGNATURE_HASH_PROP_ID`. The comparison uses the certificate with the same
+thumbprint. The installer comparison includes the package code from summary property 9.
+
+CI sets `PALISADE_CORPUS_APPX` to a signed Store framework archive from a pinned
+release. The generator compares its family name with `PackageFamilyNameFromId` and
+requires both the OS and fileid to verify the signature. To include a package on a
+local Windows VM, set that variable to the absolute path of a signed framework APPX.
+Fixture updates require a verified APPX row with its package family name. Diagnostic
+runs can omit the package.
 
 ### What still needs real VMs
 

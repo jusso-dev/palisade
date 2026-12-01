@@ -275,11 +275,24 @@ impl<'de> Deserialize<'de> for Bytes32 {
 /// The body as it is written.
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct BodyRepr {
-    document: PolicyDocument,
-    libraries: Vec<InlineLibrary>,
-    source_revisions: SourceRevisions,
+struct BodyRepr<D, L, R> {
+    document: D,
+    libraries: L,
+    source_revisions: R,
     metadata_digest: Bytes32,
+}
+
+/// SHA-256 digests of the understood canonical sections of a loaded bundle.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SectionHashes {
+    /// The effective policy document.
+    pub document: Sha256Digest,
+    /// Resolved library contents.
+    pub libraries: Sha256Digest,
+    /// Revisions of the published policy sources.
+    pub source_revisions: Sha256Digest,
+    /// Governance metadata digest supplied by the publisher.
+    pub metadata_digest: Sha256Digest,
 }
 
 /// The body: the policy and what it needs, in canonical order.
@@ -368,15 +381,16 @@ impl Body {
 
     fn to_value(&self) -> Result<Value, serial::Error> {
         serial::to_value(&BodyRepr {
-            document: self.document.clone(),
-            libraries: self.libraries.clone(),
-            source_revisions: self.source_revisions.clone(),
+            document: &self.document,
+            libraries: &self.libraries,
+            source_revisions: &self.source_revisions,
             metadata_digest: Bytes32(self.metadata_digest),
         })
     }
 
     fn from_value(value: Value) -> Result<Self, serial::Error> {
-        let r: BodyRepr = serial::from_value(value)?;
+        let r: BodyRepr<PolicyDocument, Vec<InlineLibrary>, SourceRevisions> =
+            serial::from_value(value)?;
         Ok(Self {
             document: r.document,
             libraries: r.libraries,
@@ -385,13 +399,23 @@ impl Body {
         })
     }
 
-    /// The same body in canonical order, without recomputing the digest.
-    fn sorted(&self) -> Self {
-        let mut out = self.clone();
-        sort_document(&mut out.document);
-        sort_libraries(&mut out.libraries);
-        out.source_revisions.normalise();
-        out
+    pub(super) fn section_hashes(&self) -> Result<SectionHashes, serial::Error> {
+        fn hash<T: Serialize>(value: &T) -> Result<Sha256Digest, serial::Error> {
+            let cbor = serial::to_value(value)?;
+            Ok(bundle_hash(
+                &cbor::encode(&cbor).map_err(serial::Error::Encode)?,
+            ))
+        }
+        Ok(SectionHashes {
+            document: hash(&self.document)?,
+            libraries: hash(&self.libraries)?,
+            source_revisions: hash(&self.source_revisions)?,
+            metadata_digest: self.metadata_digest,
+        })
+    }
+
+    pub(super) fn into_document(self) -> PolicyDocument {
+        self.document
     }
 }
 
@@ -915,13 +939,16 @@ impl PolicyBundle {
         if !header.schema_version.is_readable_by(crate::schema::CURRENT) {
             return Err(BundleError::UnsupportedSchema(header.schema_version));
         }
-        let body = Body::from_value(body_value.clone()).map_err(|e| match e {
+        let mut body = Body::from_value(body_value.clone()).map_err(|e| match e {
             serial::Error::UnknownCriticalKey(id) => BundleError::UnknownCriticalKey(id),
             e => BundleError::Body(e),
         })?;
         // The canonical form of what was read must be what was read, apart
         // from unknown ignorable entries.
-        let again = body.sorted().to_value().map_err(BundleError::Body)?;
+        sort_document(&mut body.document);
+        sort_libraries(&mut body.libraries);
+        body.source_revisions.normalise();
+        let again = body.to_value().map_err(BundleError::Body)?;
         let header_again = header.to_value().map_err(BundleError::Body)?;
         if !same_but_dropped(&body_value, &again) || !same_but_dropped(&header_value, &header_again)
         {

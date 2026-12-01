@@ -1,0 +1,15 @@
+---
+source: xtask/src/help.rs
+expression: help_for(&path)
+---
+Write the validated release JSON to standard output
+
+Usage: cargo xtask catalogue build <SOURCE>
+
+Arguments:
+  <SOURCE>
+          Catalogue YAML/JSON file or source tree
+
+Options:
+  -h, --help
+          Print help

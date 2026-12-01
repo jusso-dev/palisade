@@ -401,6 +401,7 @@ impl CompiledScope {
                     result
                 }
             },
+            Principal::Cloud { .. } if ctx.scope.offline_user_groups_absent => Tri::NoMatch,
             Principal::Cloud { tenant, object } => {
                 self.cached(token.cloud_groups(), Some(tenant), object, ctx, notes)
             }
@@ -414,7 +415,10 @@ impl CompiledScope {
                 } else {
                     held(token.holds_any_of(sids), notes)
                 };
-                if by_sid == Tri::Match || objects.is_empty() {
+                if by_sid == Tri::Match
+                    || objects.is_empty()
+                    || ctx.scope.offline_user_groups_absent
+                {
                     return by_sid;
                 }
                 let by_object = match self.fresh(token.cloud_groups(), ctx, notes) {

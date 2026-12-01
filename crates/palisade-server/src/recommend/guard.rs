@@ -524,7 +524,7 @@ pub fn check_rule(rule: &Rule, settings: &Settings) -> Vec<GuardrailResult> {
         }
     }
     if weakest == Guaranteed::Publisher {
-        let has_product = cs.iter().any(|c| c.field == Field::MetaProductName);
+        let has_product = requires_product(tree);
         let publishers: Vec<&String> = cs
             .iter()
             .filter(|c| c.field == Field::SignerPublisher)
@@ -573,6 +573,20 @@ pub fn check_rule(rule: &Rule, settings: &Settings) -> Vec<GuardrailResult> {
         ));
     }
     dedup(out)
+}
+
+/// Every alternative must constrain the publisher to a named product or verified family.
+fn requires_product(tree: &Match) -> bool {
+    match tree {
+        Match::Criterion(c) => {
+            matches!(c.field, Field::MetaProductName | Field::PackageFamilyName)
+                && c.operator == Operator::Equals
+                && !c.values.is_empty()
+        }
+        Match::All(children) => children.iter().any(requires_product),
+        Match::Any(children) => !children.is_empty() && children.iter().all(requires_product),
+        Match::Not(_) | Match::Ref(_) => false,
+    }
 }
 
 fn path_value(
@@ -824,8 +838,12 @@ pub fn check_proposal(
         if !a.below_min_version.is_empty() {
             why.push("files below the supported version".to_owned());
         }
-        if a.combined >= settings.catalogue_risk_threshold {
-            why.push(format!("a combined rating of {}/10", a.combined));
+        match a.combined {
+            None => why.push("rating pending independent review".to_owned()),
+            Some(rating) if rating >= settings.catalogue_risk_threshold => {
+                why.push(format!("a combined rating of {rating}/10"));
+            }
+            Some(_) => {}
         }
         if !why.is_empty() {
             out.push(settings.result(

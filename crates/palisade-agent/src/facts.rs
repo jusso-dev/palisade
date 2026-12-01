@@ -397,7 +397,14 @@ fn metadata(id: &FileIdentity, out: &mut Bridged) {
             .kind
             .computed()
             .is_some_and(|k| !matches!(k.content_kind.as_str(), "msi" | "msp" | "mst" | "msm"));
-    if !matches!(id.pe, Field::NotRequested) && installer_known {
+    let package_known = !matches!(id.package, Field::NotRequested)
+        || id.kind.computed().is_some_and(|k| {
+            !matches!(
+                k.content_kind.as_str(),
+                "msix" | "appx" | "msix_bundle" | "appx_bundle"
+            )
+        });
+    if !matches!(id.pe, Field::NotRequested) && installer_known && package_known {
         out.computed |= FactSet::METADATA;
     }
     let on_disk = out
@@ -479,6 +486,9 @@ fn metadata(id: &FileIdentity, out: &mut Bridged) {
                 }
             }
         }
+    }
+    if let Some(package) = id.package.computed().filter(|p| p.signature_valid) {
+        f.set(PolicyField::PackageFamilyName, package.pfn.clone());
     }
     if let Some(i) = id.installer.computed() {
         for (field, value) in [

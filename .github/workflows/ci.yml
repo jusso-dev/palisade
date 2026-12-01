@@ -1,10 +1,11 @@
 # Palisade CI. Runs on GitHub-hosted runners only; `runner-guard` enforces
-# that for every workflow. Branch protection requires `ci-ok`, which passes
+# that for every workflow. The merge check is `ci-ok`, which passes
 # when every other job passed, plus `PR title` from pr-title.yml.
 name: CI
 
 on:
   pull_request:
+    types: [opened, reopened, synchronize, ready_for_review, converted_to_draft]
   push:
     branches: [main]
 
@@ -34,6 +35,7 @@ jobs:
       - run: cargo fmt --all --check
 
   clippy:
+    needs: fuzz-locks
     strategy:
       fail-fast: false
       matrix:
@@ -59,6 +61,7 @@ jobs:
   # (portable crates; the Windows-only crates build as stubs there), Windows
   # x64, and Windows ARM64 natively.
   test:
+    needs: fuzz-locks
     strategy:
       fail-fast: false
       matrix:
@@ -77,6 +80,8 @@ jobs:
         with:
           tool: cargo-nextest@0.9.152
       - run: cargo nextest run --workspace --all-features --locked --profile ci
+        env:
+          PALISADE_REQUIRE_INVENTORY_JOURNAL: ${{ matrix.os == 'windows-latest' && 'true' || 'false' }}
       # nextest does not run doctests.
       - run: cargo test --workspace --all-features --locked --doc
       - name: Test summary
@@ -91,6 +96,7 @@ jobs:
   # cargo-llvm-cov, as a per-crate table on the job summary page. Reported,
   # not gated: a crate below its target only gets a warning (docs/testing.md).
   coverage:
+    needs: fuzz-locks
     strategy:
       fail-fast: false
       matrix:
@@ -123,6 +129,7 @@ jobs:
   # fails if the covered share of lines went down. On pushes to main there is
   # no base to compare with, so the step is skipped and the job passes.
   coverage-gate:
+    needs: fuzz-locks
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
@@ -150,6 +157,7 @@ jobs:
   # own properties are checked by palisade-fileid's fixture_corpus tests in
   # the `test` job, on every OS.
   fixtures:
+    needs: fuzz-locks
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -167,6 +175,8 @@ jobs:
   # in a crate a fuzz workspace builds leaves its lockfile stale; this finds
   # that in seconds, instead of after the fuzz job's setup.
   fuzz-locks:
+    needs: [fmt, banned-terms, runner-guard, workflow-lint]
+    if: github.event_name == 'push' || !github.event.pull_request.draft
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -182,6 +192,7 @@ jobs:
   # Snapshot tests (insta, #25): every snapshot matches, and none is left
   # unreferenced. Snapshots are reviewed in the PR like code.
   snapshots:
+    needs: fuzz-locks
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -246,6 +257,7 @@ jobs:
   # The criterion benchmarks build, and each runs once in test mode. Timings
   # are not measured here: shared hosted runners are too noisy to compare.
   bench:
+    needs: fuzz-locks
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -268,6 +280,7 @@ jobs:
   # which listens on the runner's loopback only. Other jobs skip these tests,
   # because PALISADE_TEST_DATABASE_ADMIN_URL is not set there.
   postgres:
+    needs: fuzz-locks
     runs-on: ubuntu-latest
     timeout-minutes: 30
     services:
@@ -306,6 +319,7 @@ jobs:
   # and upload events between the two real binaries, which may not link
   # each other (ADR 0003).
   e2e:
+    needs: fuzz-locks
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -319,6 +333,7 @@ jobs:
       - run: cargo xtask e2e
 
   msrv:
+    needs: fuzz-locks
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
@@ -334,6 +349,7 @@ jobs:
       - run: cargo "+$MSRV" check --workspace --all-targets --all-features --locked
 
   docs:
+    needs: fuzz-locks
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
@@ -354,6 +370,7 @@ jobs:
   # every internal link and anchor checked. External links are checked
   # weekly by links.yml, so a third-party outage never fails a PR.
   docs-book:
+    needs: fuzz-locks
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
@@ -382,6 +399,7 @@ jobs:
       - run: cargo xtask docs build
 
   spelling:
+    needs: fuzz-locks
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -409,6 +427,7 @@ jobs:
       - run: cargo xtask check-banned-terms
 
   deps:
+    needs: fuzz-locks
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -450,6 +469,7 @@ jobs:
   # themselves (duplicate budget, ignore expiry, criteria per crate). On every
   # pull request run, the dependency report goes to the job summary.
   supply-chain:
+    needs: fuzz-locks
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -480,6 +500,7 @@ jobs:
   # Every feature of the portable crates builds on its own, so no feature
   # silently depends on another being on (docs/workspace.md#feature-flags).
   feature-powerset:
+    needs: fuzz-locks
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -518,6 +539,7 @@ jobs:
   # The documentation checks that read the repository: the threat model's
   # tables and the tests, fuzz targets and CI checks it cites (#219).
   doc-checks:
+    needs: fuzz-locks
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -561,6 +583,7 @@ jobs:
   # the runner, then the integration harness (#26). Nothing is uploaded
   # here; on main, `snapshot` publishes.
   package:
+    needs: fuzz-locks
     strategy:
       fail-fast: false
       matrix:
@@ -597,6 +620,11 @@ jobs:
         env:
           ARCH: ${{ matrix.arch }}
         run: ./.github/scripts/install-osquery.ps1 -Arch $env:ARCH
+      - name: Fetch signed framework for the OS corpus
+        shell: pwsh
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: ./.github/scripts/corpus-store-package.ps1 -Arch $env:ARCH
       # The integration harness on the same runner, after the smoke test
       # has removed its install (#26): install, enrol with a dev server,
       # check in, upgrade, protection hooks, the OS-file identity corpus
@@ -605,6 +633,17 @@ jobs:
       # allowed, so the reports go to the job log and summary rather than
       # an upload.
       - run: cargo xtask vm hosted --current target/dist/current --next target/dist/next --out target/vm-results/hosted --corpus-command "cargo xtask gen-fileid-fixtures --require-osquery"
+      - name: Record per-file OS reference fixtures
+        if: ${{ !cancelled() && hashFiles('target/vm-results/hosted/corpus/os-reference.jsonl') != '' }}
+        shell: pwsh
+        run: |
+          Get-Content -Encoding utf8 target/vm-results/hosted/corpus/os-reference.jsonl | ForEach-Object { Write-Output "os-reference: $_" }
+      - name: Collect the public catalogue pilot inventory
+        if: github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'catalogue-pilot')
+        shell: powershell
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: ./.github/scripts/hosted-catalogue-pilot.ps1
       - name: The harness report
         if: always()
         shell: bash
@@ -620,6 +659,7 @@ jobs:
   # signed package of unsigned executables, which verification must reject.
   # No secret of any kind is used.
   sign-test:
+    needs: fuzz-locks
     runs-on: windows-latest
     timeout-minutes: 60
     steps:
@@ -651,6 +691,7 @@ jobs:
   # alias resolution, then removes the package and the certificate. The
   # `test` job skips that test, so no other runner installs anything.
   installed-package:
+    needs: fuzz-locks
     runs-on: windows-latest
     timeout-minutes: 60
     steps:
@@ -670,6 +711,7 @@ jobs:
   # preinstalled podman. The image is only built, not pushed; signing and
   # publishing it is #18.
   server-image:
+    needs: fuzz-locks
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -686,7 +728,9 @@ jobs:
 
   # The single required check from this workflow for branch protection.
   ci-ok:
-    if: always()
+    # A draft's skipped aggregate must never publish the full merge check.
+    name: ${{ github.event.pull_request.draft && 'Full CI deferred' || 'ci-ok' }}
+    if: always() && (github.event_name == 'push' || !github.event.pull_request.draft)
     needs: [fmt, clippy, test, postgres, e2e, coverage, coverage-gate, snapshots, fixtures, fuzz-locks, fuzz, bench, msrv, docs, docs-book, spelling, banned-terms, deps, supply-chain, feature-powerset, runner-guard, doc-checks, workflow-lint, package, sign-test, installed-package, server-image]
     runs-on: ubuntu-latest
     timeout-minutes: 30

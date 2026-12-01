@@ -324,7 +324,7 @@ fn a_body_out_of_canonical_order_is_refused() {
     // `Body::new`, so the rules are out of order.
     let mut doc = sample();
     doc.rule_sets.reverse();
-    let unsorted = BodyRepr {
+    let unsorted: BodyRepr<_, Vec<InlineLibrary>, _> = BodyRepr {
         document: doc,
         libraries: Vec::new(),
         source_revisions: SourceRevisions::default(),

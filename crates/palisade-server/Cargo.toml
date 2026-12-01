@@ -35,6 +35,8 @@ palisade-fileid = { workspace = true }
 # the lookback and readiness report (#71).
 palisade-policy = { workspace = true }
 rustls = { workspace = true }
+schemars = { workspace = true }
+semver = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }

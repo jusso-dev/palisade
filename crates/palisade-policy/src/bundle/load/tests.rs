@@ -110,6 +110,37 @@ fn decide(loaded: &LoadedPolicy, digit: char, addr: &str) -> Option<crate::model
 }
 
 #[test]
+fn loaded_policy_hashes_each_signed_wire_section_independently() {
+    use crate::bundle::{cbor, keys};
+    use cbor::Value;
+    let bytes = bytes();
+    let loaded = load(&bytes, &BundleLimits::DEFAULT, None).unwrap();
+    let Value::Array(parts) = cbor::decode(&bytes).unwrap() else {
+        panic!("expected bundle");
+    };
+    let Value::Map(body) = &parts[1] else {
+        panic!("expected bundle body");
+    };
+    let section = |name| body.get(&Value::int(keys::id(name).unwrap())).unwrap();
+    let hashes = loaded.sections();
+    for (name, digest) in [
+        ("document", hashes.document),
+        ("libraries", hashes.libraries),
+        ("source_revisions", hashes.source_revisions),
+    ] {
+        assert_eq!(
+            digest,
+            bundle_hash(&cbor::encode(section(name)).unwrap()),
+            "{name}"
+        );
+    }
+    assert_eq!(
+        section("metadata_digest"),
+        &Value::Bytes(hashes.metadata_digest.to_vec())
+    );
+}
+
+#[test]
 fn a_bundle_loads_in_one_step_with_its_sets() {
     let bytes = bytes();
     let loaded = load(&bytes, &BundleLimits::DEFAULT, None).unwrap();

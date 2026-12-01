@@ -67,6 +67,7 @@ impl std::error::Error for LoadError {}
 pub struct LoadedPolicy {
     header: Header,
     bundle_hash: Sha256Digest,
+    sections: super::SectionHashes,
     profiles: CompiledProfiles,
     snapshot: Snapshot,
 }
@@ -82,6 +83,11 @@ impl LoadedPolicy {
     #[must_use]
     pub const fn bundle_hash(&self) -> &Sha256Digest {
         &self.bundle_hash
+    }
+
+    /// Hashes of the policy, resolved libraries, sources and governance metadata.
+    pub const fn sections(&self) -> super::SectionHashes {
+        self.sections
     }
 
     /// The validated policy, with the system baseline if one was added.
@@ -123,19 +129,43 @@ pub fn load(
     baseline: Option<&SystemBaseline>,
 ) -> Result<LoadedPolicy, LoadError> {
     let bundle = PolicyBundle::decode(bytes, limits).map_err(LoadError::Decode)?;
-    let mut policy = bundle.validate().map_err(LoadError::Invalid)?;
+    load_decoded(bundle, bundle_hash(bytes), baseline)
+}
+
+/// Validates and compiles an already decoded bundle with the SHA-256 of its
+/// original canonical bytes. Envelope verifiers can pass the checked body
+/// directly and avoid decoding it twice.
+///
+/// # Errors
+///
+/// Returns the same validation and compilation errors as [`load`].
+pub fn load_decoded(
+    bundle: PolicyBundle,
+    hash: Sha256Digest,
+    baseline: Option<&SystemBaseline>,
+) -> Result<LoadedPolicy, LoadError> {
+    let sections = bundle
+        .body
+        .section_hashes()
+        .map_err(|e| LoadError::Decode(BundleError::Body(e)))?;
+    let sets = BundleSets::new(&bundle);
+    let mut policy = bundle
+        .body
+        .into_document()
+        .validate()
+        .map_err(LoadError::Invalid)?;
     if let Some(facts) = baseline {
         policy = policy
             .with_system_baseline(facts)
             .map_err(LoadError::Baseline)?;
     }
-    let sets = BundleSets::new(&bundle);
     let profiles = CompiledProfiles::compile(&policy.document().policy.location_profiles, &sets);
     // The generation is set when an engine takes the snapshot.
     let snapshot = Snapshot::with_library(policy, &sets, 0).map_err(LoadError::Build)?;
     Ok(LoadedPolicy {
         header: bundle.header,
-        bundle_hash: bundle_hash(bytes),
+        bundle_hash: hash,
+        sections,
         profiles,
         snapshot,
     })

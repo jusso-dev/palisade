@@ -47,7 +47,8 @@ pub use perf::{
 };
 pub use precedence::{AllowTiebreak, PrecedenceOptions, PriorityDirection, TierTiebreak};
 pub use settings::{
-    AdvancedValue, CaseSensitivityFamily, ControlLevel, PolicySettings, TimeZoneBasis,
+    AdvancedValue, CaseSensitivityFamily, ControlLevel, GroupResolutionOffline, PolicySettings,
+    TimeZoneBasis,
 };
 pub use tree::{
     Cadence, CostClass, Criterion, Field, FieldClass, MAX_KEY_BITS, MAX_SIGNATURE_INDEX, Match,

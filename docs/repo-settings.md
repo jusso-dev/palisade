@@ -134,9 +134,13 @@ branch `gh-pages`, folder `/ (root)`. Then check it:
 gh api repos/jusso-dev/palisade/pages    # "build_type": "legacy", source gh-pages and /
 ```
 
-The site is then at <https://jusso-dev.github.io/palisade/>, which redirects to `latest/`. The
-first deployment needs this setting before Pages serves anything: after making it, rerun
-`pages.yml` once (**Actions → Pages → Run workflow** on `main`).
+GitHub Pages serves the public documentation from the root of `gh-pages`. The site root
+links to the latest build. Check the project introduction, ADR index and contribution guide
+after enabling hosting or changing the publishing source.
+[Site](https://jusso-dev.github.io/palisade/) ·
+[Introduction](https://jusso-dev.github.io/palisade/latest/introduction.html) ·
+[ADR index](https://jusso-dev.github.io/palisade/latest/docs/adr/index.html) ·
+[Contributing](https://jusso-dev.github.io/palisade/latest/CONTRIBUTING.html)
 
 A push made with a workflow's `GITHUB_TOKEN` does not start a Pages build, so `pages.yml`'s push
 alone would update `gh-pages` but not the site. After each push it therefore requests the build

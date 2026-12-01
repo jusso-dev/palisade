@@ -506,16 +506,19 @@ mod windows {
 
     #[test]
     fn directory_groups_come_from_the_cache() {
-        let id = WindowsIdentity::new();
+        let dir = super::TempDir::new("directory-groups");
+        let id = WindowsIdentity::with_directory_cache(Some(dir.0.clone()));
         let user = "S-1-12-1-1-2-3-4";
         assert_eq!(id.directory_groups(user).unwrap(), None);
         let groups = DirectoryGroups {
             groups: vec!["0f1e2d3c-0000-4000-8000-000000000001".into()],
-            fetched_at: UtcTime(1_764_000_000_000_000),
+            fetched_at: SystemClock.now_utc(),
         };
         id.cache_directory_groups(user, groups.clone()).unwrap();
         assert_eq!(
-            id.directory_groups("s-1-12-1-1-2-3-4").unwrap(),
+            WindowsIdentity::with_directory_cache(Some(dir.0.clone()))
+                .directory_groups("s-1-12-1-1-2-3-4")
+                .unwrap(),
             Some(groups)
         );
         assert_eq!(

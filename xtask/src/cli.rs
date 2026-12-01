@@ -42,6 +42,9 @@ pub enum Command {
     /// Run cargo-audit over the root and fuzz lockfiles, ignoring exactly the advisories deny.toml
     /// ignores
     Audit,
+    /// Compile or validate an offline application catalogue
+    #[command(subcommand)]
+    Catalogue(CatalogueCommand),
     /// Run the checks from .github/workflows/ci.yml locally
     Ci {
         /// Skip coverage, fuzz, docs, the book build, feature-powerset, msrv, package, sign-test
@@ -150,6 +153,37 @@ pub enum Command {
     /// Check palisade-fileid against the OS's own tooling and osquery over 500+ OS files, and
     /// write the summary (#331); Windows only
     GenFileidFixtures(GenFileidFixturesArgs),
+}
+
+/// Offline catalogue commands.
+#[derive(Debug, Subcommand)]
+pub enum CatalogueCommand {
+    /// Write a signed release using a dedicated P-384 PKCS#8 DER content key
+    Sign {
+        /// Catalogue YAML/JSON file or source tree
+        source: PathBuf,
+        /// Private content key file, or - to read it from standard input
+        key: PathBuf,
+    },
+    /// Measure coverage and score a 200-match sample against independent labels
+    Pilot {
+        /// Catalogue YAML/JSON file or source tree
+        source: PathBuf,
+        /// Observed device/application inventory JSON
+        inventory: PathBuf,
+        /// Independent reference labels JSON
+        labels: PathBuf,
+    },
+    /// Validate the catalogue, including cross-entry references and identity rules
+    Validate {
+        /// Catalogue YAML/JSON file or source tree
+        source: PathBuf,
+    },
+    /// Write the validated release JSON to standard output
+    Build {
+        /// Catalogue YAML/JSON file or source tree
+        source: PathBuf,
+    },
 }
 
 /// `gen-fileid-fixtures` options.

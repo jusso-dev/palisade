@@ -603,6 +603,7 @@ fn settings() -> impl Strategy<Value = PolicySettings> {
                 override_durations: overrides,
                 time_zone_basis: tz,
                 group_cache_max_age_secs: cache_age,
+                group_resolution_offline: Default::default(),
                 max_ancestor_depth: depth,
                 // Generated trees use the fixed maximums; tighter limits
                 // are tested on their own.

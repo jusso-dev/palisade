@@ -15,8 +15,9 @@ Commands:
   serve         Run the server until SIGTERM or Ctrl-C
   check-config  Validate the configuration, the TLS files and the certificate names, then print the effective configuration (secrets redacted)
   version       Print the version
+  catalogue     Compile or validate an offline catalogue source with the server's importer
   migrate       Manage the database schema. Uses the `[database.migration]` login (the schema owner) for `up`, and either login for the others
-  dev-server    Development only: generate a throwaway CA and TLS files in DIR, then serve enrolment (admin listener), check-in and event upload (agent listener) on loopback with an in-memory store. Prints the registration code and the CA pin for the agent, and appends uploaded events to DIR/events.jsonl. Nothing survives a restart (#223, #334)
+  dev-server    Development only: generate a throwaway CA and TLS files in DIR, then serve enrolment (admin listener), check-in and event upload (agent listener) on loopback with an in-memory store. Prints the registration code and the CA pin for the agent, and appends uploaded events to DIR/events.jsonl. Enrolments are ephemeral (#223, #334)
   dev-unlock    Development only: print a single-use break-glass unlock token (#222) for DEVICE, valid for an hour, signed with the unlock key a `dev-server` wrote to DIR. Its trust set lists that key
   help          Print this message or the help of the given subcommand(s)
 
@@ -186,12 +187,60 @@ The `pal` command-line tool for Palisade.
 Usage: pal <COMMAND>
 
 Commands:
-  fileid  Inspect file identities: hashes, signatures, version information and the masquerade assessment
-  scan    Scan local files or directories and emit a `palisade.offline-scan.v1` offline inventory document for air-gapped discovery (#73)
-  update  Sign and verify the signed update manifest of a release
-  help    Print this message or the help of the given subcommand(s)
+  fileid   Inspect file identities: hashes, signatures, version information and the masquerade assessment
+  scan     Scan local files or directories and emit a `palisade.offline-scan.v1` offline inventory document for air-gapped discovery (#73)
+  explain  Explain the active policy decision for a file and record its redacted trace
+  policy   Manage the installed agent's local policy
+  update   Sign and verify the signed update manifest of a release
+  help     Print this message or the help of the given subcommand(s)
 
 Options:
   -h, --help     Print help
   -V, --version  Print version
+```
+
+## `pal explain`
+
+```text
+Explain the active policy decision for a file and record its redacted trace
+
+Usage: pal explain [OPTIONS] <FILE>
+
+Arguments:
+  <FILE>  File to evaluate
+
+Options:
+      --json             Print a structured trace
+      --config <CONFIG>  Agent install-time configuration
+  -h, --help             Print help
+```
+
+## `pal policy`
+
+```text
+Manage the installed agent's local policy
+
+Usage: pal policy <COMMAND>
+
+Commands:
+  import  Verify and activate a signed policy bundle on the enrolled device
+  help    Print this message or the help of the given subcommand(s)
+
+Options:
+  -h, --help  Print help
+```
+
+## `pal policy import`
+
+```text
+Verify and activate a signed policy bundle on the enrolled device
+
+Usage: pal policy import [OPTIONS] <BUNDLE>
+
+Arguments:
+  <BUNDLE>  Signed policy envelope
+
+Options:
+      --config <CONFIG>  Agent install-time configuration
+  -h, --help             Print help
 ```

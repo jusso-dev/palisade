@@ -23,6 +23,7 @@ use crate::{
     clock::ClockMonitor,
     config::{self, AgentConfig, LoadedConfig, LogFiles, LogLevel, RuntimeConfig},
     control::{Control, HostEvent, TamperGuard},
+    inventory::subsystem::{InventorySubsystem, NoVolumes},
     logfile::RotatingFile,
     platform::SystemClock,
     subsystem::{BoxFuture, Criticality, Subsystem, SubsystemContext, SubsystemError},
@@ -296,21 +297,19 @@ impl Subsystem for ConfigSubsystem {
     }
 }
 
-/// The subsystems the host registers. Subsystems from later issues (policy
-/// cache #61, server comms #62, ETW #59 and others) are added here as they
-/// land: construct them with what they need (for example a
-/// [`ConfigSubsystem::subscribe`] receiver), declare their dependencies, and
-/// push them after the subsystems they depend on.
+/// The portable host subsystems, with an in-memory inventory and event spool.
+/// The service and console select the platform inventory in [`agent_supervisor_with`].
 pub fn builtin_subsystems(loaded: &LoadedConfig) -> Vec<Arc<dyn Subsystem>> {
-    with_events(loaded, None).0
+    let inventory = InventorySubsystem::new(Default::default(), Arc::new(NoVolumes));
+    with_events(loaded, None, inventory).0
 }
 
-/// [`builtin_subsystems`] with the event pipeline (#63) spooling to
-/// `spool_dir` (in memory when `None`), and the pipeline's intake for the
-/// OS subsystems.
+/// Wires the supplied inventory into the host and returns the event pipeline's
+/// intake for OS subsystems. The pipeline spools to `spool_dir` when set.
 fn with_events(
     loaded: &LoadedConfig,
     spool_dir: Option<std::path::PathBuf>,
+    inventory: InventorySubsystem,
 ) -> (Vec<Arc<dyn Subsystem>>, crate::pipeline::intake::Intake) {
     let config = Arc::new(ConfigSubsystem::new(loaded.clone()));
     let clock = Arc::new(ClockMonitor::new(SystemClock));
@@ -344,12 +343,19 @@ fn with_events(
         }
     });
     let cache = Arc::new(cache);
-    let policy = Arc::new(
+    let comms = crate::comms::config_from_env(|k| std::env::var(k).ok());
+    let data_dir = crate::health::data_dir(|k| std::env::var(k).ok());
+    let mut policy =
         crate::policy_cache::PolicyCacheSubsystem::new(Arc::clone(&cache), Arc::new(SystemClock))
             .with_reverify_interval(std::time::Duration::from_secs(u64::from(
                 loaded.config.policy.reverify_interval_secs,
-            ))),
-    );
+            )));
+    if !matches!(&comms, Ok(Some(_)))
+        && let Some(dir) = &data_dir
+    {
+        policy = policy.with_offline_store(dir.clone(), loaded.config.clone());
+    }
+    let policy = Arc::new(policy);
     // Resource budgets (#65, #446): the device class from the platform profile
     // (#68) picks the defaults; the policy cache overrides them and supplies
     // validated performance exclusions.
@@ -358,13 +364,11 @@ fn with_events(
         crate::perf::governor::ResourceGovernor::for_platform(profile.device_class())
             .with_policy_cache(Arc::clone(&cache)),
     );
-    let inventory = Arc::new(
-        crate::inventory::subsystem::InventorySubsystem::for_platform().with_live_budgets(
-            resources.decision(),
-            resources.io_bytes_per_sec(),
-            resources.exclusions(),
-        ),
-    );
+    let inventory = Arc::new(inventory.with_live_budgets(
+        resources.decision(),
+        resources.io_bytes_per_sec(),
+        resources.exclusions(),
+    ));
     // The device's mode over time (#69, #447), from the running policy.
     let mode_controller = Arc::new(crate::mode::ModeController::new(
         Arc::new(SystemClock),
@@ -378,7 +382,7 @@ fn with_events(
     let health = Arc::new(crate::health::subsystem::HealthSubsystem::new(
         Some(Arc::clone(&cache)),
         Arc::new(SystemClock),
-        crate::health::data_dir(|k| std::env::var(k).ok()),
+        data_dir,
         Arc::clone(&nudge),
     ));
     let intake = events.intake();
@@ -394,7 +398,7 @@ fn with_events(
     ];
     // Server communication (#223, #62), when an install-time server URL is
     // set. A bad value stops nothing else: it is logged and comms stays off.
-    match crate::comms::config_from_env(|k| std::env::var(k).ok()) {
+    match comms {
         Ok(Some(c)) => {
             let files = Arc::new(inventory.files());
             subsystems.push(Arc::new(
@@ -545,7 +549,8 @@ pub fn agent_supervisor_with(
         tracing::error!(error = %e, "no spool directory; events are kept in memory");
         None
     });
-    let (mut subsystems, intake) = with_events(loaded, spool_dir);
+    let (mut subsystems, intake) =
+        with_events(loaded, spool_dir, InventorySubsystem::for_platform());
     subsystems.extend(crate::telemetry::os_subsystems(intake));
     subsystems.extend(extra);
     supervisor_with(subsystems, loaded, boot::current())

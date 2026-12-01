@@ -1316,6 +1316,11 @@
           "type": "string"
         },
         {
+          "const": "package.family_name",
+          "description": "The signed package manifest's family name. Pair with the trusted publisher (#78).",
+          "type": "string"
+        },
+        {
           "const": "msi.product_code",
           "description": "A Windows Installer package's `ProductCode` (#328), a GUID. Compared\nas a GUID: braces and case do not matter.",
           "type": "string"
@@ -1542,6 +1547,21 @@
         }
       },
       "type": "object"
+    },
+    "GroupResolutionOffline": {
+      "description": "How an offline device uses directory memberships absent from the process token.",
+      "oneOf": [
+        {
+          "const": "use_cache",
+          "description": "Use cached memberships within the policy freshness window.",
+          "type": "string"
+        },
+        {
+          "const": "treat_as_not_member",
+          "description": "The user is treated as outside cloud directory groups while disconnected.",
+          "type": "string"
+        }
+      ]
     },
     "LearningScope": {
       "additionalProperties": false,
@@ -3158,6 +3178,10 @@
           "maximum": 86400,
           "minimum": 3600,
           "type": "integer"
+        },
+        "group_resolution_offline": {
+          "$ref": "#/$defs/GroupResolutionOffline",
+          "description": "Handling for directory membership while disconnected. OS token groups\nremain available. The default uses the ordinary signed freshness limit."
         },
         "max_ancestor_depth": {
           "default": 8,

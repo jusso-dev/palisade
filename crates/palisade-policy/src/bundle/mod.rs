@@ -33,7 +33,7 @@ pub mod serial;
 pub use compile::{BundleSets, CompileError, Compiled, Source, compile};
 pub use delta::{BundleDelta, DeltaError, HashSetPatch, Op, apply, diff, worth_sending};
 pub use format::{
-    AgentVersion, Body, BundleError, BundleLimits, Header, InlineLibrary, PolicyBundle, SetContent,
-    SourceRevisions, Target, TargetScope, bundle_hash, decode_header,
+    AgentVersion, Body, BundleError, BundleLimits, Header, InlineLibrary, PolicyBundle,
+    SectionHashes, SetContent, SourceRevisions, Target, TargetScope, bundle_hash, decode_header,
 };
-pub use load::{LoadError, LoadedPolicy, load};
+pub use load::{LoadError, LoadedPolicy, load, load_decoded};

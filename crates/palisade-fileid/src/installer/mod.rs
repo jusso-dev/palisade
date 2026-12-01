@@ -1187,6 +1187,7 @@ pub fn content_digests(cf: &CompoundFile<'_>, root: &Entry) -> AuthenticodeHashe
         hashed_bytes,
         status: AuthenticodeStatus::Conformant,
         page_hashes: None,
+        policy_header: None,
     }
 }
 

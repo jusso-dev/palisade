@@ -220,13 +220,16 @@ pub struct CatalogueView {
     /// The category.
     pub category: Category,
     /// The combined rating, 1 to 10.
-    pub combined: u8,
+    pub combined: Option<u8>,
     /// A category reviewed first.
     pub review_priority: bool,
     /// Past end of life.
     pub end_of_life: bool,
     /// A known malicious tool.
     pub known_malicious: bool,
+    /// Highest-scoring CVE for each observed product version with a catalogue advisory.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub version_risks: Vec<crate::catalogue::VersionRisk>,
 }
 
 /// One inbox item.

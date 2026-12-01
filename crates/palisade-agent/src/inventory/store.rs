@@ -3,7 +3,7 @@
 //! ADR 0007 leaves the embedded store (`redb` or SQLite) to a spike, and
 //! says #60 starts against a storage trait so the backend can be swapped.
 //! [`InventoryStore`] is that trait; [`MemoryStore`] is the in-memory
-//! implementation the agent uses until the spike decides the backend. The
+//! implementation for portable test and simulator scenarios. The
 //! inventory can be rebuilt from a scan, so losing it costs time, never a
 //! wrong decision.
 
@@ -15,8 +15,10 @@ use palisade_core::platform::UtcTime;
 
 use super::entry::{EntryKey, EntryState, InvEntry};
 
+pub mod sqlite;
+
 /// Where a volume's change tracking has got to.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Deserialize, serde::Serialize)]
 pub struct JournalCursor {
     /// The journal's ID.
     pub journal_id: u64,
@@ -25,8 +27,10 @@ pub struct JournalCursor {
 }
 
 /// Where an interrupted initial scan of a volume resumes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Deserialize, serde::Serialize)]
 pub struct ScanCheckpoint {
+    /// This scan must also reconcile entries which disappeared.
+    pub reconcile: bool,
     /// The file reference to continue the enumeration from.
     pub next_reference: u64,
     /// The journal cursor taken when the scan started: changes from there
@@ -238,6 +242,7 @@ mod tests {
         assert_eq!(s.cursor(1).unwrap(), None);
 
         let cp = ScanCheckpoint {
+            reconcile: false,
             next_reference: 7,
             start: c,
             files_seen: 3,

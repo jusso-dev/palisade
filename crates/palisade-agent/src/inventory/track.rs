@@ -116,6 +116,7 @@ pub struct Coalesced {
 struct Pending {
     change: Coalesced,
     first: MonotonicTime,
+    from_usn: i64,
 }
 
 /// Gathers changes per file.
@@ -142,6 +143,15 @@ fn micros(d: Duration) -> u64 {
 impl Coalescer {
     /// Adds a change seen at `now`. Returns what it already invalidates.
     pub fn push(&mut self, change: Change, now: MonotonicTime) -> Invalidation {
+        self.push_from(change, now, 0)
+    }
+
+    pub(super) fn push_from(
+        &mut self,
+        change: Change,
+        now: MonotonicTime,
+        from_usn: i64,
+    ) -> Invalidation {
         let invalidation = if change
             .flags
             .intersects(ChangeFlags::CONTENT | ChangeFlags::DELETED | ChangeFlags::CREATED)
@@ -164,13 +174,20 @@ impl Coalescer {
                 forced: false,
             },
             first: now,
+            from_usn,
         });
         p.change.flags = p.change.flags | change.flags;
+        p.from_usn = p.from_usn.min(from_usn);
         p.change.directory |= change.directory;
         if change.path.is_some() {
             p.change.path = change.path;
         }
         invalidation
+    }
+
+    /// Earliest batch containing a change which exists only in memory.
+    pub(super) fn earliest_usn(&self) -> Option<i64> {
+        self.pending.values().map(|p| p.from_usn).min()
     }
 
     /// The number of files with changes held.

@@ -173,8 +173,9 @@ impl std::fmt::Debug for CheckInContext {
 }
 
 impl CheckInContext {
-    fn report(&self) -> Option<CheckIn> {
-        let (policy_version, bundle_hash) = match self.cache.as_ref().map(|c| c.current().load()) {
+    fn report(&self, now: Timestamp) -> Option<CheckIn> {
+        let cache = self.cache.as_ref().map(|c| c.status(now));
+        let (policy_version, bundle_hash) = match cache.as_ref().map(|s| s.load) {
             Some(Load::Active { bundle, .. } | Load::Previous(bundle)) => {
                 (Some(bundle.version), Some(bundle.sha256))
             }
@@ -199,6 +200,20 @@ impl CheckInContext {
             policy_version,
             bundle_hash,
             signature_mode: self.cache.as_ref().and_then(|c| c.signature_mode()),
+            policy_status: cache.map(|s| comms::LocalPolicyStatus {
+                pending_version: s.pending_version,
+                last_rejection: s.last_rejection,
+                stale: s.staleness.is_some_and(|v| v.is_stale()),
+                sections: s.sections.map(|v| {
+                    use palisade_proto::events::Sha256Hex;
+                    comms::PolicySectionHashes {
+                        document: Sha256Hex::from_bytes(v.document),
+                        libraries: Sha256Hex::from_bytes(v.libraries),
+                        source_revisions: Sha256Hex::from_bytes(v.source_revisions),
+                        metadata_digest: Sha256Hex::from_bytes(v.metadata_digest),
+                    }
+                }),
+            }),
             trust_version: self.anchor.trust_version(),
             health,
             ips: BoundedVec::default(),
@@ -220,7 +235,7 @@ impl CheckInContext {
             .pending_revocation_acks
             .len()
             .min(MAX_UNLOCK_REVOCATIONS);
-        let Some(body) = self.report().and_then(|r| serde_json::to_vec(&r).ok()) else {
+        let Some(body) = self.report(now).and_then(|r| serde_json::to_vec(&r).ok()) else {
             return Round::Retry {
                 reason: "the check-in report could not be built".to_owned(),
                 after: None,
@@ -525,6 +540,7 @@ impl CheckInContext {
         let Some(cache) = self.cache.clone() else {
             return false;
         };
+        cache.mark_advertised(reply.policy_version);
         let Some(want) = reply.policy_version else {
             return false;
         };
@@ -533,23 +549,33 @@ impl CheckInContext {
             _ => None,
         };
         if current.is_some_and(|b| b.version == want && Some(b.sha256) == reply.bundle_hash) {
+            cache.mark_current(now);
             return false;
         }
-        let envelope = match self
-            .client
-            .request("GET", comms::PATH_POLICY, None, MAX_POLICY_BYTES)
-            .await
-        {
-            Ok(r) if r.status == 200 => r.body,
-            Ok(r) => {
-                tracing::warn!(status = r.status, "policy fetch refused");
-                return false;
-            }
-            Err(e) => {
-                tracing::warn!(error = %e, "policy fetch failed");
-                return false;
-            }
+        let url = current.map_or_else(
+            || comms::PATH_POLICY.to_owned(),
+            |b| format!("{}?base={}", comms::PATH_POLICY, b.sha256),
+        );
+        let Some(mut envelope) = self.fetch_policy(&url).await else {
+            return false;
         };
+        use palisade_proto::policy_bundle::envelope::Kind;
+        if envelope.get(1) == Some(&Kind::Delta.code()) {
+            let worker = Arc::clone(&cache);
+            let result =
+                tokio::task::spawn_blocking(move || worker.rebuild_from_delta(&envelope)).await;
+            match result {
+                Ok(Ok(full)) => envelope = full,
+                _ => {
+                    // The local base changed between the check-in and fetch,
+                    // or the delta did not reconstitute the signed target.
+                    let Some(full) = self.fetch_policy(comms::PATH_POLICY).await else {
+                        return false;
+                    };
+                    envelope = full;
+                }
+            }
+        }
         let result = tokio::task::spawn_blocking(move || cache.activate(&envelope, now)).await;
         match result {
             Ok(Ok(Activated::Activated(meta))) => {
@@ -567,11 +593,29 @@ impl CheckInContext {
             }
         }
     }
+    async fn fetch_policy(&self, path: &str) -> Option<Vec<u8>> {
+        match self
+            .client
+            .request("GET", path, None, MAX_POLICY_BYTES)
+            .await
+        {
+            Ok(r) if r.status == 200 => Some(r.body),
+            Ok(r) => {
+                tracing::warn!(status = r.status, "policy fetch refused");
+                None
+            }
+            Err(error) => {
+                tracing::warn!(%error, "policy fetch failed");
+                None
+            }
+        }
+    }
 }
 
 /// The largest policy envelope fetched, in bytes: the bundle format's own
 /// limit.
-pub const MAX_POLICY_BYTES: usize = 64 << 20;
+pub const MAX_POLICY_BYTES: usize = palisade_policy::bundle::BundleLimits::DEFAULT.max_bytes
+    + palisade_proto::policy_bundle::envelope::MAX_OVERHEAD;
 
 fn refused(status: u16, body: &[u8], retry_after: Option<u32>) -> Round {
     let code = serde_json::from_slice::<serde_json::Value>(body)

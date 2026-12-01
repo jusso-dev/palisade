@@ -44,6 +44,11 @@ enum Command {
     CheckConfig,
     /// Print the version.
     Version,
+    /// Compile or validate an offline catalogue source with the server's importer.
+    Catalogue {
+        #[command(subcommand)]
+        action: CatalogueAction,
+    },
     /// Manage the database schema. Uses the `[database.migration]` login
     /// (the schema owner) for `up`, and either login for the others.
     Migrate {
@@ -54,7 +59,7 @@ enum Command {
     /// serve enrolment (admin listener), check-in and event upload (agent
     /// listener) on loopback with an in-memory store. Prints the
     /// registration code and the CA pin for the agent, and appends uploaded
-    /// events to DIR/events.jsonl. Nothing survives a restart (#223, #334).
+    /// events to DIR/events.jsonl. Enrolments are ephemeral (#223, #334).
     DevServer {
         /// Where to write the TLS files and the server configuration.
         dir: PathBuf,
@@ -68,6 +73,8 @@ enum Command {
         /// and publish for the development group at startup (#451).
         #[arg(long, value_name = "PATH")]
         policy: Option<PathBuf>,
+        #[command(flatten)]
+        catalogue: DevCatalogue,
     },
     /// Development only: print a single-use break-glass unlock token (#222)
     /// for DEVICE, valid for an hour, signed with the unlock key a
@@ -81,6 +88,54 @@ enum Command {
         /// What the token allows: `stop`, `uninstall`, ... (comma-separated).
         #[arg(long, value_delimiter = ',', required = true)]
         op: Vec<String>,
+    },
+}
+
+#[derive(Debug, clap::Args)]
+struct DevCatalogue {
+    /// Persist the catalogue in this server configuration's migrated development database.
+    #[arg(long = "catalogue-db-config", value_name = "PATH")]
+    db_config: Option<PathBuf>,
+    /// Trusted P-384 content-signing public key (DER SubjectPublicKeyInfo), repeatable for rotation.
+    #[arg(long = "catalogue-public-key", value_name = "PATH")]
+    public_key: Vec<PathBuf>,
+    /// HTTPS location of the signed catalogue and advisory feed.
+    #[arg(long = "catalogue-url", default_value = crate::catalogue::channel::DEFAULT_URL)]
+    url: String,
+    /// Use signed offline imports only.
+    #[arg(long = "catalogue-offline")]
+    offline: bool,
+}
+
+#[derive(Debug, Subcommand)]
+enum CatalogueAction {
+    /// Sign a validated catalogue with a P-384 PKCS#8 DER content key.
+    Sign {
+        /// Catalogue file or source directory.
+        source: PathBuf,
+        /// Private key file readable only by the signing account, or - for a vault pipe.
+        key: PathBuf,
+    },
+    /// Check observed coverage and a deterministic 200-match sample against independent labels.
+    Pilot {
+        /// Accepted catalogue source or compiled release.
+        source: PathBuf,
+        /// JSON array of distinct device/application observations.
+        inventory: PathBuf,
+        /// Separate JSON array of independently sourced labels.
+        labels: PathBuf,
+    },
+    /// Write the JSON Schema for a compiled catalogue to standard output.
+    Schema,
+    /// Validate one catalogue file or a catalogue source directory.
+    Validate {
+        /// Catalogue YAML/JSON file or source directory.
+        source: PathBuf,
+    },
+    /// Print the deterministic release JSON for an offline catalogue.
+    Build {
+        /// Catalogue YAML/JSON file or source directory.
+        source: PathBuf,
     },
 }
 
@@ -105,6 +160,48 @@ pub fn run() -> ExitCode {
             println!("palisade-server {}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
         }
+        Command::Catalogue {
+            action:
+                CatalogueAction::Pilot {
+                    source,
+                    inventory,
+                    labels,
+                },
+        } => match crate::catalogue::pilot::run(&source, &inventory, &labels) {
+            Ok(true) => ExitCode::SUCCESS,
+            Ok(false) => ExitCode::FAILURE,
+            Err(e) => {
+                eprintln!("error: {e}");
+                ExitCode::FAILURE
+            }
+        },
+        Command::Catalogue {
+            action: CatalogueAction::Sign { source, key },
+        } => match crate::catalogue::signed::sign_file(&source, &key) {
+            Ok(release) => {
+                println!("{release}");
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("error: {e}");
+                ExitCode::FAILURE
+            }
+        },
+        Command::Catalogue {
+            action: CatalogueAction::Schema,
+        } => {
+            println!(
+                "{:#}",
+                schemars::schema_for!(crate::catalogue::Catalogue).as_value()
+            );
+            ExitCode::SUCCESS
+        }
+        Command::Catalogue {
+            action: CatalogueAction::Build { source },
+        } => catalogue_source(&source, true),
+        Command::Catalogue {
+            action: CatalogueAction::Validate { source },
+        } => catalogue_source(&source, false),
         Command::CheckConfig => check_config(cli.config.as_deref()),
         Command::Serve => serve(cli.config.as_deref()),
         Command::Migrate { action } => migrate(cli.config.as_deref(), action),
@@ -113,9 +210,25 @@ pub fn run() -> ExitCode {
             admin_port,
             agent_port,
             policy,
-        } => dev_server(&dir, admin_port, agent_port, policy.as_deref()),
+            catalogue,
+        } => dev_server(&dir, admin_port, agent_port, policy.as_deref(), &catalogue),
         Command::DevUnlock { dir, device, op } => dev_unlock(&dir, &device, &op),
     }
+}
+
+fn catalogue_source(source: &Path, build: bool) -> ExitCode {
+    let result = crate::catalogue::source::load(source).and_then(|catalogue| {
+        if build {
+            let json = serde_json::to_string_pretty(&catalogue).map_err(|e| e.to_string())?;
+            println!("{json}");
+        }
+        Ok(())
+    });
+    if let Err(e) = result {
+        eprintln!("error: {e}");
+        return ExitCode::FAILURE;
+    }
+    ExitCode::SUCCESS
 }
 
 fn dev_unlock(dir: &Path, device: &str, ops: &[String]) -> ExitCode {
@@ -250,7 +363,13 @@ fn serve(path: Option<&Path>) -> ExitCode {
     runtime.block_on(serve_async(config))
 }
 
-fn dev_server(dir: &Path, admin_port: u16, agent_port: u16, policy: Option<&Path>) -> ExitCode {
+fn dev_server(
+    dir: &Path,
+    admin_port: u16,
+    agent_port: u16,
+    policy: Option<&Path>,
+    catalogue: &DevCatalogue,
+) -> ExitCode {
     use crate::enrol::{EnrolSettings, dev::DevServer};
     use palisade_proto::events::DnsName;
     if let Err(e) = telemetry::init_json(LevelFilter::INFO) {
@@ -271,7 +390,7 @@ fn dev_server(dir: &Path, admin_port: u16, agent_port: u16, policy: Option<&Path
     let Ok(localhost) = "localhost".parse::<DnsName>() else {
         return ExitCode::FAILURE;
     };
-    let dev = match DevServer::create(
+    let mut dev = match DevServer::create(
         dir,
         &[localhost],
         EnrolSettings {
@@ -318,7 +437,7 @@ fn dev_server(dir: &Path, admin_port: u16, agent_port: u16, policy: Option<&Path
     };
     // The code is printed once, to the terminal that started the server,
     // never logged.
-    println!("palisade dev server (development only; nothing persists)");
+    println!("palisade dev server (development only)");
     println!("  enrol at:  https://localhost:{admin_port}");
     println!("  code:      {}", dev.code.expose());
     println!("  CA pin:    {}", dev.ca_pin);
@@ -334,7 +453,37 @@ fn dev_server(dir: &Path, admin_port: u16, agent_port: u16, policy: Option<&Path
             return ExitCode::FAILURE;
         }
     };
+    for path in &catalogue.public_key {
+        match std::fs::read(path)
+            .map_err(|e| e.to_string())
+            .and_then(|b| {
+                palisade_proto::pki::PublicKey::from_spki_der(&b).map_err(|e| e.to_string())
+            }) {
+            Ok(key) if key.key_type() == palisade_proto::pki::KeyType::P384 => {
+                dev.catalogue_keys.push(key)
+            }
+            _ => {
+                eprintln!(
+                    "error: {} is not a P-384 catalogue public key",
+                    path.display()
+                );
+                return ExitCode::FAILURE;
+            }
+        }
+    }
     runtime.block_on(async move {
+        if let Some(path) = catalogue.db_config.as_deref() {
+            match dev_catalogue_db(path).await {
+                Ok(database) => {
+                    dev.catalogues =
+                        std::sync::Arc::new(crate::catalogue::store::Store::postgres(database))
+                }
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return ExitCode::FAILURE;
+                }
+            }
+        }
         let prepared = match server::prepare(&config, &[]) {
             Ok(p) => p,
             Err(errors) => return report_logged(&errors),
@@ -346,11 +495,25 @@ fn dev_server(dir: &Path, admin_port: u16, agent_port: u16, policy: Option<&Path
                 return ExitCode::FAILURE;
             }
         };
+        let channel = if !catalogue.offline && !dev.catalogue_keys.is_empty() {
+            let Ok(id) = crate::enrol::dev::DEV_TENANT.parse() else {
+                return ExitCode::FAILURE;
+            };
+            Some(tokio::spawn(crate::catalogue::channel::run(
+                dev.catalogues.clone(),
+                palisade_proto::events::TenantId(id),
+                dev.catalogue_keys.clone(),
+                catalogue.url.clone(),
+            )))
+        } else {
+            None
+        };
         let running = Server::new(config, prepared)
             .with_routes(ListenerKind::Admin, dev.service.admin_routes())
             .with_routes(ListenerKind::Admin, dev.dev_routes())
             .with_routes(ListenerKind::Admin, dev.readiness_routes())
             .with_routes(ListenerKind::Admin, dev.discovery_routes())
+            .with_routes(ListenerKind::Admin, dev.catalogue_routes())
             .with_routes(ListenerKind::Admin, dev.inbox_routes())
             .with_routes(ListenerKind::Admin, dev.recommendation_routes())
             .with_routes(ListenerKind::Admin, dev.baseline_routes())
@@ -360,9 +523,43 @@ fn dev_server(dir: &Path, admin_port: u16, agent_port: u16, policy: Option<&Path
             .with_routes(ListenerKind::Agent, dev.service.agent_routes())
             .start();
         signals.next().await;
+        if let Some(task) = channel {
+            task.abort();
+        }
         running.shutdown().await;
         ExitCode::SUCCESS
     })
+}
+
+async fn dev_catalogue_db(path: &Path) -> Result<db::Database, DbError> {
+    let loaded = load(Some(path)).map_err(|errors| DbError(errors.join(", ")))?;
+    let mut settings = loaded
+        .config
+        .database
+        .ok_or_else(|| DbError("no [database] in the catalogue database configuration".into()))?;
+    // This option only opens an already provisioned development database.
+    settings.auto_migrate = false;
+    let errors = db::preflight(&settings);
+    if !errors.is_empty() {
+        return Err(DbError(errors.join(", ")));
+    }
+    let database = db::start(&settings).await?;
+    let id = crate::enrol::dev::DEV_TENANT
+        .parse::<sqlx::types::Uuid>()
+        .map_err(|_| DbError("invalid development tenant id".into()))?;
+    let mut tx = database.tenant_tx(&db::TenantScope::one(id)).await?;
+    let exists: bool =
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM palisade.tenant WHERE id=$1)")
+            .bind(id)
+            .fetch_one(tx.conn())
+            .await?;
+    tx.commit().await?;
+    if !exists {
+        return Err(DbError(format!(
+            "provision development tenant {id} before opening its catalogue"
+        )));
+    }
+    Ok(database)
 }
 
 fn report_logged(errors: &[String]) -> ExitCode {
