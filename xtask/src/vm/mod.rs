@@ -258,11 +258,22 @@ pub fn blocked(scenario: &Scenario, results: &[ScenarioResult]) -> Option<String
 }
 
 fn xml_escape(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-        .replace('\'', "&apos;")
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            // XML 1.0 excludes these characters even in a numeric reference.
+            '\0'..='\u{8}' | '\u{b}' | '\u{c}' | '\u{e}'..='\u{1f}' | '\u{fffe}' | '\u{ffff}' => {
+                out.push('\u{fffd}');
+            }
+            _ => out.push(c),
+        }
+    }
+    out
 }
 
 /// The JUnit report, in the shape `cargo xtask test-summary` reads.
@@ -1094,6 +1105,19 @@ mod tests {
                 .unwrap()
                 .starts_with("local-only:")
         );
+    }
+
+    #[test]
+    fn junit_accepts_diagnostics_with_console_control_characters() {
+        let diagnostic = "before\u{1b}[31m<&\0\u{ffff}\tafter\n";
+        let results = [ScenarioResult {
+            name: "preflight",
+            outcome: Outcome::Failed(diagnostic.to_owned()),
+            seconds: 0.0,
+        }];
+        let xml = junit("vm", &results);
+        assert!(xml.contains("before\u{fffd}[31m&lt;&amp;\u{fffd}\u{fffd}\tafter\n"));
+        assert!(!xml.contains(['\u{1b}', '\0', '\u{ffff}']));
     }
 
     #[test]

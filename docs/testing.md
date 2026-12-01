@@ -184,8 +184,22 @@ cargo xtask vm hosted --current target/dist/current --next target/dist/next --di
 | `corpus-check` | The OS-file corpus hook for #331 (below), against the upgraded package, so selecting it adds `upgrade`; skipped without `--corpus-command` |
 | `uninstall` | The package is removed, along with the service and the program files. It is always attempted once `install` was attempted, but removal is not guaranteed: issuing the unlock token or `msiexec /x` can fail and leave the package installed. A hosted runner is discarded after the job; on your own machine, remove it by hand as an administrator (below) or discard the VM. If neither package is installed (an install that rolled back), it passes when no service or program file is left |
 
+Run 46645682585 passed all ten hosted scenarios on both architectures. Each
+package job compared 552 paths in `corpus-check` and recorded twelve
+local-only skips with reasons. The separate native agent unit jobs also
+exercised writer termination around rename, corrupt-generation fallback and
+simulated thirty-day offline recovery on both filesystems.
+[Hosted x64](https://github.com/jusso-dev/palisade/actions/runs/46645682585/job/142698483912),
+[hosted ARM64](https://github.com/jusso-dev/palisade/actions/runs/46645682585/job/142698483634),
+[x64 unit tests](https://github.com/jusso-dev/palisade/actions/runs/46645682585/job/142698483143),
+[ARM64 unit tests](https://github.com/jusso-dev/palisade/actions/runs/46645682585/job/142698483201).
+
 A selection of local-only scenarios alone (`--scenario server-core`) only reports their skips: it
 builds and starts nothing and needs no packages.
+
+If package discovery or development server startup fails, the report records one
+`harness-setup` failure and a skip for each planned scenario. The harness replaces
+the previous JUnit and Markdown reports in the output directory.
 
 A scenario whose prerequisite did not pass is skipped with that reason; it is never run on a
 broken machine. The service reads its server settings from its environment until the installer
