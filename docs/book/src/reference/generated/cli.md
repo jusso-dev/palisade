@@ -142,7 +142,7 @@ Usage: palisade-agent (--console | --service) [--config <path>]
        palisade-agent --seal-image
        palisade-agent --unlock-stop=<token> | --unlock-uninstall=<token>
        palisade-agent --status [--json] | --show-config [--config <path>]
-       palisade-agent --explain <file> [--json] [--config <path>]
+       palisade-agent --explain <file> [--user <sid>] [--json] [--config <path>]
        palisade-agent --policy-import <bundle> [--config <path>]
        palisade-agent --support-bundle <dir> [--config <path>]
        palisade-agent --help | --version
@@ -189,6 +189,8 @@ Options:
                      %ProgramData%\Palisade\agent.toml on Windows if it
                      exists, and uses built-in defaults otherwise.
   --json             Format --status or --explain output as JSON.
+  --user <sid>       Evaluate --explain with this user SID. Token groups,
+                     elevation and other session facts remain unknown.
   --scenario <path>  The scenario for --simulate. Without it, the built-in
                      scenario runs.
   -h, --help         Print this help.
@@ -225,8 +227,9 @@ Read diagnostics from the installed endpoint agent
 Usage: pal agent <COMMAND>
 
 Commands:
-  health  Show the latest redacted health snapshot and return its health exit code
-  help    Print this message or the help of the given subcommand(s)
+  explain  Explain the installed policy's decision for a file
+  health   Show the latest redacted health snapshot and return its health exit code
+  help     Print this message or the help of the given subcommand(s)
 
 Options:
   -h, --help  Print help
@@ -244,6 +247,23 @@ Options:
   -h, --help  Print help
 ```
 
+## `pal agent explain`
+
+```text
+Explain the installed policy's decision for a file
+
+Usage: pal agent explain [OPTIONS] <FILE>
+
+Arguments:
+  <FILE>  File to evaluate
+
+Options:
+      --user <SID>       Evaluate for this Windows user SID, without recording a hypothetical decision
+      --json             Print a structured trace
+      --config <CONFIG>  Agent install-time configuration
+  -h, --help             Print help
+```
+
 ## `pal explain`
 
 ```text
@@ -255,6 +275,7 @@ Arguments:
   <FILE>  File to evaluate
 
 Options:
+      --user <SID>       Evaluate for this Windows user SID, without recording a hypothetical decision
       --json             Print a structured trace
       --config <CONFIG>  Agent install-time configuration
   -h, --help             Print help

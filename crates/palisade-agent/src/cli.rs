@@ -2,6 +2,7 @@
 
 #![forbid(unsafe_code)]
 
+use palisade_proto::events::Sid;
 use std::{ffi::OsString, fmt, path::PathBuf};
 
 use crate::{bootstrap::EnrollToken, tamper::unlock_cli::TokenText};
@@ -14,7 +15,7 @@ Usage: palisade-agent (--console | --service) [--config <path>]
        palisade-agent --seal-image
        palisade-agent --unlock-stop=<token> | --unlock-uninstall=<token>
        palisade-agent --status [--json] | --show-config [--config <path>]
-       palisade-agent --explain <file> [--json] [--config <path>]
+       palisade-agent --explain <file> [--user <sid>] [--json] [--config <path>]
        palisade-agent --policy-import <bundle> [--config <path>]
        palisade-agent --support-bundle <dir> [--config <path>]
        palisade-agent --help | --version
@@ -61,6 +62,8 @@ Options:
                      %ProgramData%\\Palisade\\agent.toml on Windows if it
                      exists, and uses built-in defaults otherwise.
   --json             Format --status or --explain output as JSON.
+  --user <sid>       Evaluate --explain with this user SID. Token groups,
+                     elevation and other session facts remain unknown.
   --scenario <path>  The scenario for --simulate. Without it, the built-in
                      scenario runs.
   -h, --help         Print this help.
@@ -116,6 +119,8 @@ pub struct Args {
     /// The directory of [`Mode::SupportBundle`], file of [`Mode::Explain`],
     /// or signed bundle file of [`Mode::PolicyImport`].
     pub bundle: Option<PathBuf>,
+    /// User identity for a hypothetical file explanation.
+    pub user: Option<Sid>,
     /// Format status or explain output as JSON.
     pub json: bool,
 }
@@ -140,11 +145,14 @@ pub enum CliError {
     /// The unlock token holds characters no token has. The text is not
     /// kept.
     BadUnlockToken,
+    /// The user supplied to explain was not a valid SID.
+    BadUserSid,
 }
 
 impl fmt::Display for CliError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::BadUserSid => f.write_str("--user requires a valid Windows SID"),
             Self::NoMode => f.write_str("choose a mode: --console, --service or --simulate"),
             Self::ConflictingModes => f.write_str("choose one mode only"),
             Self::MissingValue(opt) => write!(f, "{opt} needs a value"),
@@ -176,6 +184,7 @@ pub fn parse<I: IntoIterator<Item = OsString>>(args: I) -> Result<Args, CliError
     let mut config = None;
     let mut scenario = None;
     let mut bundle = None;
+    let mut user = None;
     let mut json = false;
     let mut args = args.into_iter().peekable();
     if let Some(first) = args.peek() {
@@ -213,6 +222,14 @@ pub fn parse<I: IntoIterator<Item = OsString>>(args: I) -> Result<Args, CliError
                 }
                 json = true;
             }
+            Some("--user") => {
+                if user.is_some() {
+                    return Err(CliError::Duplicate("--user"));
+                }
+                let value = args.next().ok_or(CliError::MissingValue("--user"))?;
+                let text = value.to_str().ok_or(CliError::BadUserSid)?;
+                user = Some(Sid::normalise(text).map_err(|_| CliError::BadUserSid)?);
+            }
             Some("-h" | "--help") => return Ok(only(Mode::Help)),
             Some("-V" | "--version") => return Ok(only(Mode::Version)),
             Some("--config") => set_path(&mut config, "--config", args.next())?,
@@ -230,6 +247,9 @@ pub fn parse<I: IntoIterator<Item = OsString>>(args: I) -> Result<Args, CliError
         }
     }
     let mode = mode.ok_or(CliError::NoMode)?;
+    if user.is_some() && mode != Mode::Explain {
+        return Err(CliError::WrongMode("--user"));
+    }
     if scenario.is_some() && mode != Mode::Simulate {
         return Err(CliError::WrongMode("--scenario"));
     }
@@ -247,6 +267,7 @@ pub fn parse<I: IntoIterator<Item = OsString>>(args: I) -> Result<Args, CliError
         enroll_token: None,
         unlock_token: None,
         bundle,
+        user,
         json,
     })
 }
@@ -304,13 +325,8 @@ fn stash(args: &mut impl Iterator<Item = OsString>) -> Result<Args, CliError> {
         .ok_or(CliError::MissingValue(STASH_FLAG))?;
     let token = EnrollToken::parse(token).map_err(|_| CliError::BadToken)?;
     Ok(Args {
-        mode: Mode::StashToken,
-        config: None,
-        scenario: None,
         enroll_token: Some(token),
-        unlock_token: None,
-        bundle: None,
-        json: false,
+        ..only(Mode::StashToken)
     })
 }
 
@@ -335,6 +351,7 @@ fn only(mode: Mode) -> Args {
         enroll_token: None,
         unlock_token: None,
         bundle: None,
+        user: None,
         json: false,
     }
 }
@@ -366,6 +383,7 @@ mod tests {
                 enroll_token: None,
                 unlock_token: None,
                 bundle: None,
+                user: None,
                 json: false,
             }
         );
@@ -480,6 +498,39 @@ mod tests {
             assert!(!format!("{e:?}").contains(secret));
         }
         assert!(USAGE.contains("--unlock-stop") && USAGE.contains("--unlock-uninstall"));
+    }
+
+    #[test]
+    fn explain_requires_a_valid_singular_user_sid() {
+        let parsed = parse_strs(&["--explain", "fixture.exe", "--user", "s-1-5-18"]).unwrap();
+        assert_eq!(parsed.user.unwrap().as_str(), "S-1-5-18");
+        for (line, expected) in [
+            (
+                vec!["--explain", "file", "--user"],
+                CliError::MissingValue("--user"),
+            ),
+            (
+                vec!["--explain", "file", "--user", "malformed"],
+                CliError::BadUserSid,
+            ),
+            (
+                vec![
+                    "--explain",
+                    "file",
+                    "--user",
+                    "S-1-5-18",
+                    "--user",
+                    "S-1-5-18",
+                ],
+                CliError::Duplicate("--user"),
+            ),
+            (
+                vec!["--status", "--user", "S-1-5-18"],
+                CliError::WrongMode("--user"),
+            ),
+        ] {
+            assert_eq!(parse_strs(&line), Err(expected));
+        }
     }
 
     #[test]

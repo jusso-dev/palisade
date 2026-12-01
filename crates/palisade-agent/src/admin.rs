@@ -373,6 +373,33 @@ pub fn explain_and_record(
     now: palisade_proto::events::Timestamp,
     json: bool,
 ) -> Result<String, String> {
+    explain(file_path, active, traces, data_dir, now, json, None)
+}
+
+/// Previews the file for the specified user SID. This hypothetical evaluation
+/// neither reads nor appends observed decision history.
+///
+/// # Errors
+/// Returns identification, evaluation and rendering errors.
+pub fn explain_for_user(
+    file_path: &Path,
+    active: &crate::policy_cache::Active,
+    user: &palisade_proto::events::Sid,
+    now: palisade_proto::events::Timestamp,
+    json: bool,
+) -> Result<String, String> {
+    explain(file_path, active, None, None, now, json, Some(user))
+}
+
+fn explain(
+    file_path: &Path,
+    active: &crate::policy_cache::Active,
+    traces: Option<&crate::policy_cache::trace_store::DecisionTraceStore>,
+    data_dir: Option<&Path>,
+    now: palisade_proto::events::Timestamp,
+    json: bool,
+    user: Option<&palisade_proto::events::Sid>,
+) -> Result<String, String> {
     use crate::policy_cache::trace_store::{DecisionTraceStore, StoredTrace, TraceMeta};
     use palisade_core::path::VolumeMap;
     use palisade_fileid::identity::{IdentityContext, Tiers, identify};
@@ -400,7 +427,8 @@ pub fn explain_and_record(
 
     let tracer = Tracer::new(validated).map_err(|e| format!("cannot build policy tracer: {e}"))?;
     let variables = PathVariables::default();
-    let eval_ctx = EvaluationContext::default();
+    let mut eval_ctx = EvaluationContext::default();
+    eval_ctx.user.sid = user.map(ToString::to_string);
     let device_state = DeviceState::of(policy);
     let subject = Subject {
         object_type,

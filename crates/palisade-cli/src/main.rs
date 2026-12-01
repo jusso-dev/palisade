@@ -1,7 +1,7 @@
 #![doc = include_str!("../README.md")]
 #![forbid(unsafe_code)]
 
-use std::{path::PathBuf, process::ExitCode};
+use std::{ffi::OsString, path::PathBuf, process::ExitCode};
 
 use clap::{Parser, Subcommand};
 
@@ -32,16 +32,7 @@ enum Command {
     /// offline inventory document for air-gapped discovery (#73).
     Scan(scan::ScanArgs),
     /// Explain the active policy decision for a file and record its redacted trace.
-    Explain {
-        /// File to evaluate.
-        file: PathBuf,
-        /// Print a structured trace.
-        #[arg(long)]
-        json: bool,
-        /// Agent install-time configuration.
-        #[arg(long)]
-        config: Option<PathBuf>,
-    },
+    Explain(ExplainArgs),
     /// Read diagnostics from the installed endpoint agent.
     Agent {
         #[command(subcommand)]
@@ -63,12 +54,29 @@ enum Command {
 
 #[derive(Debug, Subcommand)]
 enum AgentCommand {
+    /// Explain the installed policy's decision for a file.
+    Explain(ExplainArgs),
     /// Show the latest redacted health snapshot and return its health exit code.
     Health {
         /// Print the exit code and snapshot as JSON.
         #[arg(long)]
         json: bool,
     },
+}
+
+#[derive(Debug, clap::Args)]
+struct ExplainArgs {
+    /// File to evaluate.
+    file: PathBuf,
+    /// Evaluate for this Windows user SID, without recording a hypothetical decision.
+    #[arg(long, value_name = "SID")]
+    user: Option<OsString>,
+    /// Print a structured trace.
+    #[arg(long)]
+    json: bool,
+    /// Agent install-time configuration.
+    #[arg(long)]
+    config: Option<PathBuf>,
 }
 
 #[derive(Debug, Subcommand)]
@@ -88,6 +96,7 @@ fn agent_command(
     path: Option<PathBuf>,
     config: Option<PathBuf>,
     json: bool,
+    user: Option<OsString>,
 ) -> std::io::Result<ExitCode> {
     let mut agent = std::env::current_exe()?;
     agent.set_file_name(format!("palisade-agent{}", std::env::consts::EXE_SUFFIX));
@@ -98,6 +107,9 @@ fn agent_command(
     }
     if json {
         child.arg("--json");
+    }
+    if let Some(sid) = user {
+        child.arg("--user").arg(sid);
     }
     if let Some(path) = config {
         child.arg("--config").arg(path);
@@ -116,21 +128,29 @@ fn main() -> ExitCode {
         Command::Fileid { command } => fileid::run(command),
         Command::Policy {
             command: PolicyCommand::Import { bundle, config },
-        } => {
-            agent_command("--policy-import", Some(bundle), config, false).unwrap_or_else(|error| {
+        } => agent_command("--policy-import", Some(bundle), config, false, None).unwrap_or_else(
+            |error| {
                 eprintln!("Cannot run the installed policy importer: {error}");
                 ExitCode::FAILURE
-            })
-        }
-        Command::Explain { file, config, json } => {
-            agent_command("--explain", Some(file), config, json).unwrap_or_else(|error| {
-                eprintln!("Cannot run the installed agent: {error}");
-                ExitCode::FAILURE
-            })
-        }
+            },
+        ),
+        Command::Explain(args)
+        | Command::Agent {
+            command: AgentCommand::Explain(args),
+        } => agent_command(
+            "--explain",
+            Some(args.file),
+            args.config,
+            args.json,
+            args.user,
+        )
+        .unwrap_or_else(|error| {
+            eprintln!("Cannot run the installed agent: {error}");
+            ExitCode::FAILURE
+        }),
         Command::Agent {
             command: AgentCommand::Health { json },
-        } => agent_command("--status", None, None, json).unwrap_or_else(|error| {
+        } => agent_command("--status", None, None, json, None).unwrap_or_else(|error| {
             eprintln!("Cannot run the installed agent: {error}");
             ExitCode::FAILURE
         }),
