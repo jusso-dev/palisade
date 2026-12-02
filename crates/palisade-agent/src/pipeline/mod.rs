@@ -37,6 +37,7 @@ pub mod crypto;
 pub mod file_sink;
 pub mod filter;
 pub mod intake;
+mod mirror;
 pub mod seen_hashes;
 pub mod segment;
 pub mod spool;

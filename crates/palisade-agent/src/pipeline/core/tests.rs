@@ -102,6 +102,113 @@ fn full_bulk_batch_survives_loss_of_all_unsynced_bytes_without_a_tick() {
     assert!(chain::verify(None, &recovered));
 }
 
+mod mirror {
+    use std::io;
+    use std::sync::{Mutex, mpsc};
+    use std::time::Duration;
+
+    use super::*;
+
+    struct Sink {
+        sequences: mpsc::Sender<u64>,
+        flush_gate: Option<(mpsc::Sender<()>, Mutex<mpsc::Receiver<()>>)>,
+    }
+
+    impl LocalEventSink for Sink {
+        fn write_event(&self, bytes: &[u8]) -> io::Result<()> {
+            let event = Event::from_json(std::str::from_utf8(bytes).unwrap()).unwrap();
+            self.sequences.send(event.seq).unwrap();
+            Ok(())
+        }
+
+        fn flush(&self) -> io::Result<()> {
+            if let Some((entered, release)) = &self.flush_gate {
+                let _ = entered.send(());
+                assert_ne!(
+                    release.lock().unwrap().recv_timeout(Duration::from_secs(5)),
+                    Err(mpsc::RecvTimeoutError::Timeout),
+                    "mirror blocked pipeline"
+                );
+            }
+            Ok(())
+        }
+    }
+
+    struct Stalled {
+        pipeline: Pipeline,
+        release: mpsc::Sender<()>,
+        sequences: mpsc::Receiver<u64>,
+    }
+
+    fn stalled_flush() -> Stalled {
+        let (started, entered) = mpsc::channel();
+        let (release, gate) = mpsc::channel();
+        let (tx, sequences) = mpsc::channel();
+        let mut pipeline = pipeline(&MemoryStorage::default()).with_local_sink(Arc::new(Sink {
+            sequences: tx,
+            flush_gate: Some((started, Mutex::new(gate))),
+        }));
+        pipeline.submit(event(EventType::ProcessCreated, Outcome::Info, 0), 0);
+        pipeline.tick(at(0), 0);
+        entered.recv_timeout(Duration::from_secs(2)).unwrap();
+        Stalled {
+            pipeline,
+            release,
+            sequences,
+        }
+    }
+
+    #[test]
+    fn queued_records_follow_original_sink_and_overflow_only_affects_mirror() {
+        let Stalled {
+            mut pipeline,
+            release,
+            sequences,
+        } = stalled_flush();
+        let event = event(EventType::ProcessCreated, Outcome::Info, 1);
+        pipeline.submit(event.clone(), 1);
+        pipeline.set_local_sink(None);
+        pipeline.submit(event.clone(), 2);
+        let (tx, replacement) = mpsc::channel();
+        pipeline.set_local_sink(Some(Arc::new(Sink {
+            sequences: tx,
+            flush_gate: None,
+        })));
+        for i in 3..130 {
+            pipeline.submit(event.clone(), i);
+        }
+        pipeline.tick(at(1), 130);
+        assert_eq!(pipeline.spool_mut().unsynced(), 0);
+        assert_eq!(pipeline.stats().spooled, 130);
+        assert_eq!(pipeline.stats().lost, 0);
+        let skipped = pipeline.stats().mirror_skipped;
+        assert!(skipped > 0);
+        drop(release);
+        drop(pipeline);
+        assert_eq!(sequences.into_iter().collect::<Vec<_>>(), [0, 1]);
+        assert!(replacement.into_iter().eq(3..130 - skipped));
+    }
+
+    #[test]
+    fn teardown_returns_while_mirror_flush_is_still_blocked() {
+        let Stalled {
+            mut pipeline,
+            release,
+            sequences,
+        } = stalled_flush();
+        pipeline.submit(event(EventType::ProcessCreated, Outcome::Info, 1), 1);
+        let (finished, done) = mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            drop(pipeline);
+            finished.send(()).unwrap();
+        });
+        done.recv_timeout(Duration::from_secs(2)).unwrap();
+        drop(release);
+        assert_eq!(sequences.into_iter().collect::<Vec<_>>(), [0]);
+        thread.join().unwrap();
+    }
+}
+
 #[test]
 fn the_chain_continues_after_a_restart() {
     let storage = MemoryStorage::default();

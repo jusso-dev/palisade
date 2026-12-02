@@ -1016,19 +1016,19 @@ fn time_sync_policy_filters_file_sink_and_chain_reset_end_to_end() {
     let plain_events: Vec<Event> = events.iter().map(|(_, e, _)| e.clone()).collect();
     assert!(chain::verify(None, &plain_events));
 
+    drop(pipe); // Give the optional mirror its bounded shutdown drain.
     let sink_stats = sink.stats();
     assert_eq!(sink_stats.events_written, 5);
     assert!(
         sink_stats.rotations >= 1,
         "2048-byte cap should rotate across 5 JSON events"
     );
-    let mut mirrored_seqs = BTreeMap::new();
-    for entry in std::fs::read_dir(&sink_dir).unwrap() {
-        let text = std::fs::read_to_string(entry.unwrap().path()).unwrap();
+    let mut mirrored = Vec::new();
+    for index in (0..=usize::try_from(sink_stats.rotations).unwrap()).rev() {
+        let text = std::fs::read_to_string(FileSink::path(&sink_dir, index)).unwrap();
         for line in text.lines() {
-            let ev = Event::from_json(line).unwrap();
-            mirrored_seqs.insert(ev.seq, ev.event_type);
+            mirrored.push(Event::from_json(line).unwrap());
         }
     }
-    assert_eq!(mirrored_seqs.len(), 5);
+    assert_eq!(mirrored, plain_events);
 }

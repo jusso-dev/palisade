@@ -39,6 +39,7 @@ use super::file_sink::LocalEventSink;
 use super::filter::{
     EventFilter, RedactionProfile, RuleHitCounts, RuleHits, aggregate_settings_from_policy,
 };
+use super::mirror::Mirror;
 use super::seen_hashes::{SeenHashTracker, event_object_hash};
 use super::segment::{Class, StoredRecord};
 use super::spool::{DropReason, Dropped, Recovery, Spool, SpoolStats};
@@ -207,6 +208,8 @@ pub struct PipelineStats {
     pub throttling: bool,
     /// Spool errors since start.
     pub spool_errors: u64,
+    /// Canonical records skipped by the optional local mirror at enqueue.
+    pub mirror_skipped: u64,
     /// The last spool error.
     pub last_error: Option<String>,
 }
@@ -390,6 +393,7 @@ pub struct Pipeline {
     first_seen_ever_full: bool,
     seen_hashes: Option<SeenHashTracker>,
     local_sink: Option<Arc<dyn LocalEventSink>>,
+    mirror: Option<Mirror>,
     aggregator: Aggregator,
     throttle: Throttle,
     chainer: Chainer,
@@ -434,6 +438,7 @@ impl Pipeline {
             first_seen_ever_full: false,
             seen_hashes: None,
             local_sink: None,
+            mirror: None,
             aggregator: Aggregator::new(settings.aggregate),
             throttle: Throttle::new(settings.throttle),
             chainer: Chainer::resume(spool.head()),
@@ -520,16 +525,24 @@ impl Pipeline {
     }
 
     /// Attaches a local fallback JSON-lines sink (such as [`super::file_sink::FileSink`])
-    /// that mirrors every kept canonical event independent of server
-    /// reachability (#197).
+    /// for best-effort delivery of kept canonical events independent of
+    /// server reachability (#197).
     #[must_use]
     pub fn with_local_sink(mut self, sink: Arc<dyn LocalEventSink>) -> Self {
-        self.local_sink = Some(sink);
+        self.set_local_sink(Some(sink));
         self
     }
 
     /// Installs or removes the local fallback event sink (#197).
     pub fn set_local_sink(&mut self, sink: Option<Arc<dyn LocalEventSink>>) {
+        if let Some(mirror) = &self.mirror {
+            mirror.flush();
+        } else if sink.is_some() {
+            match Mirror::start() {
+                Ok(mirror) => self.mirror = Some(mirror),
+                Err(error) => tracing::warn!(%error, "could not start local event mirror"),
+            }
+        }
         self.local_sink = sink;
     }
 
@@ -910,9 +923,18 @@ impl Pipeline {
             payload: stamped.canonical,
         };
         if let Some(sink) = &self.local_sink
-            && let Err(error) = sink.write_event(&record.payload)
+            && !self
+                .mirror
+                .as_ref()
+                .is_some_and(|m| m.offer(sink, &record.payload))
         {
-            tracing::warn!(%error, "local event file sink write failed");
+            self.stats.mirror_skipped = self.stats.mirror_skipped.saturating_add(1);
+            if self.stats.mirror_skipped.is_power_of_two() {
+                tracing::warn!(
+                    skipped = self.stats.mirror_skipped,
+                    "local event mirror skipped records"
+                );
+            }
         }
         match self.spool.append(record) {
             Ok(appended) => {
@@ -1024,10 +1046,8 @@ impl Pipeline {
         {
             tracing::warn!(%error, "seen-hash store sync failed");
         }
-        if let Some(sink) = &self.local_sink
-            && let Err(error) = sink.flush()
-        {
-            tracing::warn!(%error, "local event file sink flush failed");
+        if let Some(mirror) = &self.mirror {
+            mirror.flush();
         }
         if let Err(e) = self.spool.sync() {
             self.spool_error(Class::Diagnostic, &e.to_string());

@@ -1494,10 +1494,11 @@ events. The default queue delivered all 50,000. The 500-slot queue delivered
 or pending records on reopen. All five priority markers reached the peer in
 each run, with maximum latencies of 133 ms and 129 ms respectively.
 
-The local-write trial holds the 5,001st write to the optional local event
-mirror. That write runs on the spool worker before append. The producer keeps
-offering ten events per millisecond. The parent witnesses entry to the write
-and kills at 10,100 offers. With default queues, intake accepted all 10,100.
+The local-write trial holds the 5,001st write to the optional JSON-lines
+mirror. The producer keeps offering ten events per millisecond. The parent
+witnesses entry to the write and kills at 10,100 offers. On `99e7c8747`,
+the spool worker called the sink before append. With default queues, intake
+accepted all 10,100.
 The first 5,000 reached the peer. The other 5,100 were missing, with the
 oldest already 509.3 ms old at the last witness. With 500 bulk slots,
 5,000 IDs survived, 4,598
@@ -1506,14 +1507,31 @@ were refused and 502 accepted IDs were missing. The oldest missing offer was
 worker was still in the write when killed, so its in-memory refusal counters
 had produced zero persisted loss reports.
 
+The optional mirror now writes and flushes on one worker. It accepts up to
+64 queued messages, each record limited to the spool's 1 MiB payload cap.
+Each queued write keeps its redacted canonical bytes and its original sink.
+When the queue fills, `PipelineStats::mirror_skipped` counts skipped copies.
+Sink I/O errors produce warnings. On shutdown, the worker gets 250 ms to
+drain. A blocked OS call can finish later.
+
+Two macOS arm64 release runs with the default queues repeated the same cut.
+Each accepted all 10,100 offers, recovered 9,000 IDs at the peer and 1,000
+additional IDs on disk, and missed 100 accepted IDs, including the second
+priority marker. Both spools reopened with intact state, a continuous issued
+sequence and zero torn tails. The oldest missing ID was at most 17.7 ms old
+in the first run and 19.6 ms old in the second. The corresponding upper
+bounds against the saved checkpoint were 67.8 ms and 69.2 ms. This compares
+with 5,100 missing IDs and a 509.0–517.6 ms oldest loss in a repeat on the
+original base. All three runs observed entry to the stalled write.
+
 ```sh
 CARGO_PROFILE_RELEASE_LTO=false cargo test --locked --offline --release -j 4 \
   -p palisade-agent --lib process_kill_during_local_write -- --ignored --nocapture
 ```
 
-Production retains the 50,000-slot queue. Even one accepted event can spend
-the entire budget in the worker before append. Moving the mirror after append
-would still leave the same failure possible on a stalled spool write.
+Production retains the 50,000-slot bulk intake queue. A stall in authoritative
+spool I/O can still consume the entire budget before an accepted event becomes
+durable. A burst can also leave accepted events in volatile intake past 250 ms.
 `TelemetrySink::offer` must return without waiting, and its boolean result
 is the producer's final disposition. A strict age guarantee needs a recoverable
 copy before success, or a source that retains the event until a later durable
