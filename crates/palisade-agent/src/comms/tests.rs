@@ -3187,6 +3187,7 @@ async fn enrolment_and_checkin_report_detected_server_roles() {
 
 #[tokio::test]
 async fn check_in_delivers_update_policy_consumes_offer_and_reports_result_over_mtls() {
+    use crate::tamper::state::{RecoveryRedemption, StateStore};
     use crate::update::recovery::RecoveryGrant;
     use palisade_proto::pki::unlock::{
         Claims, Operations,
@@ -3469,6 +3470,29 @@ async fn check_in_delivers_update_policy_consumes_offer_and_reports_result_over_
     assert!(delivered.text().unwrap().as_bytes() == signed_text);
     assert!(RecoveryGrant::load(&dir, identity.device.0, &machine).is_err());
     assert!(!format!("{delivered:?}").contains(delivered.text().unwrap()));
+    // Exercise the handoff between independently protected delivery and redemption.
+    // Reopen both stores on each attempt, as a restarted updater would.
+    for expected in [RecoveryRedemption::Redeemed, RecoveryRedemption::Retry] {
+        let reopened = RecoveryGrant::load(&dir, scope.transaction, &machine)
+            .unwrap()
+            .unwrap();
+        let state = StateStore::in_dir(&dir, Box::new(machine.clone())).unwrap();
+        let result = state
+            .redeem_recovery(
+                reopened.text().unwrap(),
+                &scope,
+                &FixedClock(now().unix_micros()),
+                |_| {
+                    Ok(crate::tamper::redeem::Device {
+                        tenant: identity.tenant,
+                        device: identity.device,
+                        trust: (*ctx.trust.load_full()).clone(),
+                    })
+                },
+            )
+            .unwrap();
+        assert_eq!(result, expected);
+    }
     for path in ["update/recovery.grant", "update/history.json"] {
         let on_disk = std::fs::read(dir.join(path)).unwrap();
         assert!(
