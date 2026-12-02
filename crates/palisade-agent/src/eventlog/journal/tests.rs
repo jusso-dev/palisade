@@ -82,7 +82,9 @@ fn owner(n: u8) -> EventOwner {
 fn run(journal: &mut Journal, pipeline: &mut Pipeline) -> io::Result<()> {
     let mut ingest = Ingest::new().unwrap();
     let (mut envelopes, _) = intake::channel(1, 1);
-    journal.pump(pipeline, &mut ingest, &mut envelopes, i64::MAX, 250)
+    journal.pump(pipeline, &mut ingest, &mut envelopes, i64::MAX, 250, || {
+        false
+    })
 }
 fn rows(j: &Journal, table: &str) -> i64 {
     j.db.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))
@@ -144,6 +146,23 @@ fn restart_after_segment_sync_replays_one_copy_of_each_original_owner_and_chain(
         }
         j.capture(&observation).unwrap();
     }
+    // Stop between projection and append. Cursor, remaining raw records and
+    // the already projected outbox row must all survive reopening.
+    let steps = std::cell::Cell::new(0);
+    let (mut envelopes, _) = intake::channel(1, 1);
+    j.pump(
+        &mut pipe,
+        &mut Ingest::new().unwrap(),
+        &mut envelopes,
+        i64::MAX,
+        250,
+        || steps.replace(steps.get() + 1) >= 1,
+    )
+    .unwrap();
+    assert_eq!((rows(&j, "raw"), rows(&j, "outbox")), (99, 1));
+    drop(j);
+    let mut j = files.journal();
+    assert_eq!(j.bookmark(CHANNEL).unwrap().as_deref(), Some("m100"));
     j.db.execute_batch("CREATE TRIGGER fail_consume BEFORE DELETE ON outbox BEGIN SELECT RAISE(ABORT,'injected crash after segment sync'); END;").unwrap();
     assert!(run(&mut j, &mut pipe).is_err());
     let first = pipe
@@ -224,6 +243,7 @@ fn a_decision_survives_restart_until_its_zero_signature_companion_arrives() {
             &mut envelopes,
             next.received,
             12,
+            || false,
         )
         .unwrap();
     let audit = pipe

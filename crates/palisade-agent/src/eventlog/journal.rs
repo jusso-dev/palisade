@@ -679,8 +679,13 @@ impl Journal {
         envelopes: &mut dyn EnvelopeSource,
         utc: i64,
         mono: u64,
+        stopping: impl Fn() -> bool,
     ) -> io::Result<()> {
         for _ in 0..64 {
+            // Between transactions raw records and outbox rows are replayable.
+            if stopping() {
+                break;
+            }
             if self.deliver(pipeline, mono)? {
                 continue;
             }

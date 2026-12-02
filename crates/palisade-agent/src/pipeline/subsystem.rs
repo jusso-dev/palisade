@@ -533,8 +533,18 @@ struct FlushRequest {
 /// Exactly one owned snapshot can be at the transport. Only the spool worker
 /// selects batches, applies acknowledgements and advances the chain.
 struct PendingUpload {
-    reply: mpsc::Receiver<(Batch, Result<Ack, UploadError>)>,
+    // Shutdown can withdraw a batch still queued on the blocking pool. Once
+    // claimed, the transport owns the reply and must settle cancellation.
+    queued: Arc<Mutex<Option<UploadJob>>>,
+    reply: mpsc::Receiver<UploadReply>,
     bulk_through: Option<u64>,
+}
+
+type UploadReply = (Batch, Result<Ack, UploadError>);
+
+struct UploadJob {
+    batch: Batch,
+    tx: mpsc::SyncSender<UploadReply>,
 }
 
 /// The worker thread's state.
@@ -566,45 +576,34 @@ struct Worker<C> {
 }
 
 impl<C: Clock> Worker<C> {
-    fn run(mut self) {
+    fn run(mut self) -> Result<(), SubsystemError> {
         let mut last_upload = 0u64;
         let mut last_priority = 0u64;
+        let mut errors_before_drain = self.pipeline.stats().spool_errors;
         let batch_events = self.delivery.batch_events() as u64;
         let priority_interval = u64::try_from(UPLOAD_INTERVAL.as_micros()).unwrap_or(u64::MAX);
-        loop {
-            let stopping = *self.stop.borrow() || self.stop.has_changed().is_err();
+        while !self.stopping() {
+            errors_before_drain = self.pipeline.stats().spool_errors;
             #[cfg(windows)]
-            if let Err(error) = self.native_events(stopping) {
-                self.status
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .native_status = Some(format!("native event journal: {error}"));
-                // A prepared record may hold the next sequence. Leave the
-                // journal and the spool intact until a durable retry.
-                if stopping {
-                    tracing::error!(%error,"stopping with unresolved native event handoff");
-                    return;
+            {
+                if let Err(error) = self.pump_native_events() {
+                    self.status
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .native_status = Some(format!("native event journal: {error}"));
+                    std::thread::sleep(TICK);
+                    continue;
                 }
-                std::thread::sleep(TICK);
-                continue;
-            }
-            if !stopping {
-                while let Ok(req) = self.flush_rx.try_recv() {
-                    self.flush_for_logoff(req);
+                if self.stopping() {
+                    break;
                 }
             }
-            let wait = if stopping {
-                Duration::ZERO
-            } else {
-                WORKER_POLL
-            };
-            if !self.receive_one(wait) && stopping {
+            while let Ok(req) = self.flush_rx.try_recv() {
+                self.flush_for_logoff(req);
+            }
+            self.receive_one(WORKER_POLL);
+            if self.stopping() {
                 break;
-            }
-            if stopping {
-                // Persist everything the producers already offered. A later run
-                // resumes delivery from the durable per-class acknowledgement.
-                continue;
             }
             while let Ok(req) = self.flush_rx.try_recv() {
                 self.flush_for_logoff(req);
@@ -639,6 +638,24 @@ impl<C: Clock> Worker<C> {
                 self.upload(mono, bulk_through, None);
             }
         }
+        // A prepared native record owns the next sequence. Finish it before
+        // appending the producers' remaining events or applying the upload ACK.
+        tracing::info!(
+            pending = self.pending_events(),
+            upload_pending = self.pending.is_some(),
+            "draining event pipeline"
+        );
+        #[cfg(windows)]
+        if let Some(native) = self.native.take() {
+            native
+                .stop(&mut self.pipeline, self.clock.monotonic().0)
+                .map_err(|error| {
+                    SubsystemError::new(format!(
+                        "stopping with unresolved native event handoff: {error}"
+                    ))
+                })?;
+        }
+        while self.receive_one(Duration::ZERO) {}
         let mono = self.clock.monotonic().0;
         let refused = self
             .outlet
@@ -655,12 +672,52 @@ impl<C: Clock> Worker<C> {
             // STOP cancels the request. Settle any concurrent evictions before
             // the final loss report, including when the transport disappeared.
             let mut out = Pumped::default();
+            pending
+                .queued
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take();
             self.complete_upload(pending.reply.recv().ok(), mono, &mut out);
             if !out.dropped.is_empty() {
                 self.pipeline.flush(now_ts(&self.clock), mono);
             }
             self.publish(None);
+            if let Some(error) = out.spool_error {
+                return Err(SubsystemError::new(format!(
+                    "settling final upload: {error}"
+                )));
+            }
         }
+        if errors_before_drain != self.pipeline.stats().spool_errors {
+            return Err(SubsystemError::new(format!(
+                "draining event spool: {}",
+                self.pipeline
+                    .stats()
+                    .last_error
+                    .as_deref()
+                    .unwrap_or("write failed")
+            )));
+        }
+        let unreported = self.pipeline.unreported_losses();
+        if unreported > 0 {
+            return Err(SubsystemError::new(format!(
+                "{unreported} event losses still unreported"
+            )));
+        }
+        if self.pending_events() > 0
+            && let Some(error) = &self
+                .status
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .storage
+        {
+            return Err(SubsystemError::new(error.clone()));
+        }
+        Ok(())
+    }
+
+    fn stopping(&self) -> bool {
+        *self.stop.borrow() || self.stop.has_changed().is_err()
     }
 
     fn receive_one(&mut self, wait: Duration) -> bool {
@@ -695,7 +752,7 @@ impl<C: Clock> Worker<C> {
         let budget = req.timeout.min(MAX_LOGOFF_FLUSH_TIMEOUT);
         let deadline = Instant::now() + budget;
         // 1. Drain everything currently queued in the intake channels.
-        while Instant::now() < deadline && self.receive_one(Duration::ZERO) {
+        while !self.stopping() && Instant::now() < deadline && self.receive_one(Duration::ZERO) {
             self.tick_if_due(self.clock.monotonic().0);
         }
         let refused = self
@@ -770,21 +827,23 @@ impl<C: Clock> Worker<C> {
     }
 
     #[cfg(windows)]
-    fn native_events(&mut self, stopping: bool) -> std::io::Result<()> {
-        let mono = self.clock.monotonic().0;
-        if stopping {
-            if let Some(runtime) = self.native.take() {
-                runtime.stop(&mut self.pipeline, mono)?;
-            }
-        } else if self.native.is_some() {
-            self.sync_owner();
-            if let Some(native) = &mut self.native {
-                let detail = native.pump(&mut self.pipeline, self.clock.now_utc().0, mono)?;
-                self.status
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .native_status = detail;
-            }
+    fn pump_native_events(&mut self) -> std::io::Result<()> {
+        if self.native.is_none() {
+            return Ok(());
+        }
+        self.sync_owner();
+        if let Some(native) = &mut self.native {
+            let stop = &self.stop;
+            let detail = native.pump(
+                &mut self.pipeline,
+                self.clock.now_utc().0,
+                self.clock.monotonic().0,
+                || *stop.borrow() || stop.has_changed().is_err(),
+            )?;
+            self.status
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .native_status = detail;
         }
         Ok(())
     }
@@ -978,11 +1037,18 @@ impl<C: Clock> Worker<C> {
             let uploader = Arc::clone(&self.uploader);
             let (tx, reply) = mpsc::sync_channel(1);
             let mut cancel = cancel.clone();
+            let queued = Arc::new(Mutex::new(Some(UploadJob { batch, tx })));
+            let job = Arc::clone(&queued);
             self.runtime.spawn_blocking(move || {
+                let job = job.lock().unwrap_or_else(PoisonError::into_inner).take();
+                let Some(UploadJob { batch, tx }) = job else {
+                    return;
+                };
                 let result = uploader.upload_cancellable(&batch, &mut cancel);
                 let _ = tx.send((batch, result));
             });
             self.pending = Some(PendingUpload {
+                queued,
                 reply,
                 bulk_through,
             });
@@ -1013,6 +1079,12 @@ impl<C: Clock + Clone + Send + Sync + std::fmt::Debug + 'static> Subsystem for E
     /// degraded without it; enforcement does not depend on it (ADR 0009).
     fn criticality(&self) -> Criticality {
         Criticality::NonCritical
+    }
+
+    // Producers have stopped. Give their accepted backlog the remaining host
+    // budget to reach durable storage, including the final ACK and loss report.
+    fn stop_timeout(&self) -> Duration {
+        crate::host::STOP_BUDGET
     }
 
     fn dependencies(&self) -> &[&'static str] {
@@ -1138,14 +1210,16 @@ impl<C: Clock + Clone + Send + Sync + std::fmt::Debug + 'static> Subsystem for E
                 #[cfg(windows)]
                 native,
             };
-            let handle = std::thread::Builder::new()
+            let (finished, mut result) = oneshot::channel();
+            std::thread::Builder::new()
                 .name("palisade-events".into())
-                .spawn(move || worker.run())
+                .spawn(move || {
+                    let _ = finished.send(worker.run());
+                })
                 .map_err(|e| SubsystemError::new(format!("event pipeline thread: {e}")))?;
             let mut host_events = ctx.host_events();
             let mut host_events_open = true;
             ctx.set_ready();
-            let mut check = tokio::time::interval(Duration::from_secs(1));
             loop {
                 tokio::select! {
                     _ = ctx.stopped() => break,
@@ -1184,22 +1258,16 @@ impl<C: Clock + Clone + Send + Sync + std::fmt::Debug + 'static> Subsystem for E
                             host_events_open = false;
                         }
                     },
-                    _ = check.tick() => {
-                        if handle.is_finished() {
-                            return Err(SubsystemError::new("the event pipeline thread ended unexpectedly"));
-                        }
+                    _ = &mut result => {
+                        return Err(SubsystemError::new("the event pipeline thread ended unexpectedly"));
                     }
                 }
             }
             drop(flush_tx);
             stop.send_replace(true);
-            let joined = tokio::task::spawn_blocking(move || handle.join()).await;
-            match joined {
-                Ok(Ok(())) => Ok(()),
-                _ => Err(SubsystemError::new(
-                    "the event pipeline thread failed while stopping",
-                )),
-            }
+            result.await.map_err(|_| {
+                SubsystemError::new("the event pipeline thread failed while stopping")
+            })?
         })
     }
 }
@@ -1239,17 +1307,31 @@ mod tests {
         }
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn stop_cancels_a_stalled_upload_and_replays_durable_events_after_restart() {
+    #[test]
+    fn stop_cancels_a_stalled_upload_and_replays_durable_events_after_restart() {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(stop_with_backlog());
+    }
+
+    async fn stop_with_backlog() {
         use crate::comms::{
             events::LiveEventUploader,
             transport::{Client, Endpoint, Proxy},
         };
         use crate::pipeline::testing::{at, event};
         use crate::pipeline::upload::RecordingUploader;
+        use crate::supervisor::{RestartPolicy, StopOutcome, Supervisor};
         use palisade_proto::events::{EventType, Outcome};
         use tokio::io::AsyncReadExt as _;
 
+        // Gate one real file append so both intake queues still contain an
+        // accepted event when the supervisor requests STOP.
+        static GATE: Mutex<Option<(oneshot::Sender<()>, mpsc::Receiver<()>)>> = Mutex::new(None);
         // The local proxy accepts CONNECT but withholds its response. The transport
         // therefore cannot acknowledge this upload before its normal 30s deadline.
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
@@ -1283,6 +1365,13 @@ mod tests {
             std::env::temp_dir().join(format!("palisade-pipeline-stop-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let mut pipeline = EventPipeline::new(clock, Some(dir.clone()), uploader);
+        pipeline.before_file_append = Some(|| {
+            let gate = GATE.lock().unwrap().take();
+            if let Some((entered, release)) = gate {
+                let _ = entered.send(());
+                let _ = release.recv();
+            }
+        });
         let (intake, outlet) = intake::channel(1, 1);
         pipeline.intake = intake.with_uploader(Arc::clone(&pipeline.uploader));
         pipeline.outlet = Arc::new(Mutex::new(outlet));
@@ -1295,8 +1384,15 @@ mod tests {
             intake.offer(first.clone()),
             "priority queue has its own capacity"
         );
-        let (ctx, stop) = crate::subsystem::test_context("event-pipeline");
-        let running = tokio::spawn(Arc::clone(&pipeline).run(ctx));
+        let supervisor = Supervisor::new(
+            vec![
+                Arc::new(crate::host::ConfigSubsystem::new(Default::default())),
+                pipeline.clone(),
+            ],
+            RestartPolicy::default(),
+        )
+        .unwrap()
+        .start();
         let (mut socket, _) = tokio::time::timeout(Duration::from_secs(10), listener.accept())
             .await
             .unwrap()
@@ -1322,36 +1418,84 @@ mod tests {
         })
         .await
         .unwrap();
-        stop();
-        tokio::time::timeout(crate::subsystem::DEFAULT_STOP_TIMEOUT, running)
+        // Inventory and OS work can still occupy the bounded blocking pool
+        // after their subsystem stops. This job takes the slot as soon as
+        // the in-flight CONNECT is cancelled.
+        let (release_pool, busy) = mpsc::channel::<()>();
+        let blocker = tokio::task::spawn_blocking(move || busy.recv());
+        let (entered, writing) = oneshot::channel();
+        let (release_write, blocked) = mpsc::channel();
+        *GATE.lock().unwrap() = Some((entered, blocked));
+        assert!(intake.offer(event(EventType::ProcessCreated, Outcome::Info, 2)));
+        tokio::time::timeout(Duration::from_secs(2), writing)
             .await
             .unwrap()
+            .unwrap();
+        assert!(intake.offer(event(EventType::AgentTamper, Outcome::Info, 3)));
+        assert!(intake.offer(event(EventType::ProcessCreated, Outcome::Info, 4)));
+        let stopping = tokio::spawn(supervisor.shutdown(crate::host::STOP_BUDGET));
+        // Cancellation closes the CONNECT even while the writer is blocked.
+        tokio::time::timeout(Duration::from_secs(2), socket.read_to_end(&mut Vec::new()))
+            .await
             .unwrap()
             .unwrap();
+        tokio::time::sleep(crate::subsystem::DEFAULT_STOP_TIMEOUT + WORKER_POLL).await;
+        assert!(
+            FileStorage::open(&dir).is_err(),
+            "worker still owns the spool"
+        );
+        assert!(!stopping.is_finished(), "stop must await durable drain");
+        release_write.send(()).unwrap();
+        let report = tokio::time::timeout(Duration::from_secs(3), stopping)
+            .await
+            .unwrap()
+            .unwrap();
+        drop(release_pool);
+        let _ = blocker.await.unwrap();
+        assert_eq!(report.outcomes[0], ("event-pipeline", StopOutcome::Clean));
+        let (stats, stored) = pipeline.stats();
+        assert_eq!((stats.lost, stats.spooled, stored.unsynced), (1, 7, 0));
 
         let (mut spool, recovered) =
             SegmentSpool::open(FileStorage::open(&dir).unwrap(), SpoolLimits::default()).unwrap();
-        assert_eq!(recovered.pending, 4);
+        assert!(recovered.damaged.is_empty());
+        assert_eq!(recovered.pending, 7);
         let backend = RecordingUploader::default();
         let mut delivery = Delivery::new(DeliverySettings::default());
         let replay = delivery.pump(&mut spool, &backend, 0);
-        assert_eq!(replay.acked.values().sum::<u64>(), 4);
-        let mut seq: Vec<_> = backend
-            .batches()
-            .iter()
-            .flat_map(|b| b.events.iter().map(|e| e.seq))
-            .collect();
-        seq.sort_unstable();
-        assert_eq!(seq, [0, 1, 2, 3]);
+        assert_eq!(replay.acked.values().sum::<u64>(), 7);
         let batches = backend.batches();
         assert_eq!(batches[0].class, super::super::segment::Class::Security);
-        let reports: Vec<_> = batches[0]
-            .events
+        let mut events: Vec<_> = batches
             .iter()
+            .flat_map(|b| &b.events)
             .map(|r| {
                 palisade_proto::events::Event::from_json(std::str::from_utf8(&r.payload).unwrap())
                     .unwrap()
             })
+            .collect();
+        events.sort_by_key(|e| e.seq);
+        assert!(crate::pipeline::chain::verify(None, &events));
+        // All six accepted offers survive, including the in-flight batch.
+        let mut offers: Vec<_> = events
+            .iter()
+            .filter(|e| e.event_type != EventType::AgentDropped)
+            .map(|e| (e.ts, e.event_type))
+            .collect();
+        offers.sort_by_key(|(ts, _)| *ts);
+        assert_eq!(
+            offers,
+            [
+                (at(0), EventType::AgentTamper),
+                (at(0), EventType::AgentTamper),
+                (at(1), EventType::ProcessCreated),
+                (at(2), EventType::ProcessCreated),
+                (at(3), EventType::AgentTamper),
+                (at(4), EventType::ProcessCreated),
+            ]
+        );
+        let reports: Vec<_> = events
+            .iter()
             .filter(|e| e.event_type == EventType::AgentDropped)
             .collect();
         assert_eq!(reports.len(), 1);
@@ -1366,6 +1510,103 @@ mod tests {
             SegmentSpool::open(FileStorage::open(&dir).unwrap(), SpoolLimits::default()).unwrap();
         assert_eq!(recovered.pending, 0);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn stop_withdraws_queued_upload_before_blocking_pool_resumes() {
+        use crate::pipeline::testing::{at, event};
+        use crate::pipeline::upload::RecordingUploader;
+        use palisade_proto::events::{EventType, Outcome};
+
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap()
+            .block_on(async {
+                let backend = Arc::new(RecordingUploader::default());
+                let pipeline = Arc::new(
+                    EventPipeline::new(
+                        FixedTestClock {
+                            utc: at(1).unix_micros(),
+                            mono: Arc::default(),
+                        },
+                        None,
+                        backend.clone(),
+                    )
+                    .with_delivery(DeliverySettings {
+                        batch_events: 1,
+                        ..Default::default()
+                    }),
+                );
+                let (ready, mut started) = watch::channel(false);
+                let (stop, stopping) = watch::channel(None);
+                let (host, _) = broadcast::channel(1);
+                let ctx = SubsystemContext::new("event-pipeline", ready, stopping, host);
+                let run = tokio::spawn(pipeline.clone().run(ctx));
+                started.wait_for(|&r| r).await.unwrap();
+
+                let (release, busy) = mpsc::channel::<()>();
+                let (entered, occupied) = oneshot::channel();
+                let blocker = tokio::task::spawn_blocking(move || {
+                    let _ = entered.send(());
+                    let _ = busy.recv();
+                });
+                occupied.await.unwrap();
+                let marker = event(EventType::AgentTamper, Outcome::Info, 1);
+                assert!(pipeline.intake().offer(marker.clone()));
+                assert!(pipeline.intake().offer(marker));
+                // Processing the second event proves the first batch was dispatched.
+                tokio::time::timeout(Duration::from_secs(2), async {
+                    while pipeline.stats().0.spooled < 2 {
+                        tokio::time::sleep(WORKER_POLL).await;
+                    }
+                })
+                .await
+                .unwrap();
+                stop.send_replace(Some(tokio::time::Instant::now()));
+                tokio::time::timeout(Duration::from_secs(2), run)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .unwrap();
+                drop(release);
+                blocker.await.unwrap();
+                // Queue a fence behind the withdrawn upload before checking receipts.
+                tokio::task::spawn_blocking(|| {}).await.unwrap();
+                assert!(backend.batches().is_empty());
+                assert_eq!(pipeline.stats().1.total_pending(), 2);
+            });
+    }
+
+    #[tokio::test]
+    async fn failed_final_checkpoint_returns_stop_error() {
+        use crate::pipeline::testing::{TrialDir, at, event};
+        use palisade_proto::events::{EventType, Outcome};
+        let dir = TrialDir(
+            std::env::temp_dir().join(format!("palisade-final-checkpoint-{}", std::process::id())),
+        );
+        std::fs::create_dir_all(dir.0.join("spool.state.tmp")).unwrap();
+        let worker = Arc::new(EventPipeline::new(
+            FixedTestClock {
+                utc: at(1).unix_micros(),
+                mono: Arc::default(),
+            },
+            Some(dir.0.clone()),
+            Arc::new(OfflineUploader),
+        ));
+        assert!(
+            worker
+                .intake()
+                .offer(event(EventType::ProcessCreated, Outcome::Info, 1))
+        );
+        let (ctx, stop) = crate::subsystem::test_context("event-pipeline");
+        stop();
+        let error = worker.run(ctx).await.unwrap_err();
+        assert!(error.message().contains("draining event spool"), "{error}");
+        let (_, recovery) =
+            SegmentSpool::open(FileStorage::open(&dir.0).unwrap(), SpoolLimits::default()).unwrap();
+        assert!(recovery.pending >= 1);
     }
 
     #[tokio::test]

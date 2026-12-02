@@ -1085,6 +1085,11 @@ impl Pipeline {
         self.tick(now, monotonic);
     }
 
+    /// Losses still awaiting a durable report after the final flush.
+    pub(super) fn unreported_losses(&self) -> u64 {
+        self.losses.total()
+    }
+
     /// The spool, for delivery.
     pub fn spool_mut(&mut self) -> &mut dyn Spool {
         self.spool.as_mut()

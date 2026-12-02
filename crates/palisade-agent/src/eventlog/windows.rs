@@ -284,6 +284,7 @@ impl Runtime {
         pipeline: &mut Pipeline,
         utc: i64,
         mono: u64,
+        stopping: impl Fn() -> bool,
     ) -> io::Result<Option<String>> {
         if Instant::now() < self.next {
             return Ok(self.status.clone());
@@ -300,13 +301,21 @@ impl Runtime {
             .as_mut()
             .ok_or_else(|| io::Error::other("native collection not initialized"))?;
         self.status = c.refresh().unwrap_or_else(|e| Some(e.to_string()));
-        if let Err(e) =
-            c.db.pump(pipeline, &mut c.ingest, &mut self.intake, utc, mono)
-        {
+        if let Err(e) = c.db.pump(
+            pipeline,
+            &mut c.ingest,
+            &mut self.intake,
+            utc,
+            mono,
+            &stopping,
+        ) {
             if c.db.has_prepared()? {
                 return Err(e);
             }
             self.status = Some(format!("native event projection: {e}"));
+        }
+        if stopping() {
+            return Ok(self.status.clone());
         }
         if let Ok(depth) = c.db.pending_depth()
             && let Some(now_utc) = palisade_proto::events::Timestamp::from_unix_micros(utc)
