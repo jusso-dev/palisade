@@ -1400,11 +1400,26 @@ legacy timestamps. A signer’s claimed signing time cannot excuse expiry.
 An effective certificate revocation takes precedence. An unavailable revocation
 check, a revoked file hash, or a missing legacy field supplies no certificate
 revocation verdict. Catalog lookup’s separate fail-closed `signer_revoked` flag
-alone cannot establish one either. The stock repository uploader’s
-`InventoryFiles::identity` constructs `IdentityContext::untrusted`. Production
-coverage requires wiring policy code-signing and TSA anchors, revocation data,
-and a validity-checked catalog store for catalog members into that path.
-Existing stored identities need a fresh assessment to report new findings.
+alone cannot establish one either.
+
+The enrolled agent uses `InventoryFiles::identity` for both inventory discovery
+uploads and server-requested recomputation. It identifies the file again with
+`IdentityContext::untrusted` and checks the requested SHA-256 before upload. The G010
+HTTPS test supplies its roots and CRLs directly to fileid before posting the
+record. It exercises server intake and proposal review.
+
+Stock-agent verification depends on the policy delivery described in
+[#61](https://github.com/jusso-dev/palisade/issues/61). The signed bundle has no
+field for file-signing or TSA anchors, offline signer revocations or policy
+catalogs. The enrolment trust set authenticates Palisade keys and server pins.
+The relay CRL covers device credentials. Update publisher pins apply to
+Palisade release packages. The live telemetry
+identifier also uses empty trust and revocation sets. Inventory can report
+changes to catalog files, but the stock agent has no validity-checked catalog
+store attached. Repository identity generation needs those inputs for the
+enrolled tenant and active verified policy revision. Until then a missing
+catalog lookup leaves an otherwise unsigned file unverified. Existing stored
+identities need a fresh assessment to report new findings.
 
 The G003 route test uses inert process metadata for both ancestor depths.
 It changes the destination or its blocked list after intake, then verifies
