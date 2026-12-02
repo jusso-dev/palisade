@@ -100,6 +100,7 @@ struct RawEnrol {
     rollout_state_file: Option<PathBuf>,
     operator_tokens_file: Option<PathBuf>,
     drift_scheduler_tenants: Vec<String>,
+    learning_scheduler_tenants: Vec<String>,
     cert_days: Option<u16>,
     checkin_interval_s: Option<u32>,
     allow_reenrol_on_expiry: Option<bool>,
@@ -457,6 +458,8 @@ pub struct EnrolConfig {
     pub operator_tokens_file: Option<PathBuf>,
     /// Tenant scopes this node polls for assigned drift schedules.
     pub drift_scheduler_tenants: Vec<palisade_proto::events::TenantId>,
+    /// Tenant scopes this node polls for Daily learning review.
+    pub learning_scheduler_tenants: Vec<palisade_proto::events::TenantId>,
     /// Enrolment lifecycle and check-in settings.
     pub settings: crate::enrol::EnrolSettings,
 }
@@ -669,7 +672,7 @@ fn apply_env(
         ["TLS", "MIN_VERSION"] => raw.tls.min_version = text(),
         ["TLS", "PROFILE"] => raw.tls.profile = text(),
         ["ENROL", key] => {
-            const KEYS: [&str; 20] = [
+            const KEYS: [&str; 21] = [
                 "ROOT_CERT_FILE",
                 "ISSUING_CERT_FILE",
                 "ISSUING_KEY_FILE",
@@ -682,6 +685,7 @@ fn apply_env(
                 "ROLLOUT_STATE_FILE",
                 "OPERATOR_TOKENS_FILE",
                 "DRIFT_SCHEDULER_TENANTS",
+                "LEARNING_SCHEDULER_TENANTS",
                 "CERT_DAYS",
                 "CHECKIN_INTERVAL_S",
                 "ALLOW_REENROL_ON_EXPIRY",
@@ -708,8 +712,13 @@ fn apply_env(
                 "ROLLOUT_STATE_FILE" => enrol.rollout_state_file = path(),
                 "ESCROW_KEK_FILE" => enrol.escrow_kek_file = path(),
                 "OPERATOR_TOKENS_FILE" => enrol.operator_tokens_file = path(),
-                "DRIFT_SCHEDULER_TENANTS" => {
-                    enrol.drift_scheduler_tenants = value
+                "DRIFT_SCHEDULER_TENANTS" | "LEARNING_SCHEDULER_TENANTS" => {
+                    let list = if *key == "DRIFT_SCHEDULER_TENANTS" {
+                        &mut enrol.drift_scheduler_tenants
+                    } else {
+                        &mut enrol.learning_scheduler_tenants
+                    };
+                    *list = value
                         .split(',')
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
@@ -1454,15 +1463,22 @@ fn validate_enrol(
         ));
     }
 
-    let mut tenants = std::collections::BTreeSet::new();
-    for raw_id in raw.drift_scheduler_tenants {
-        match raw_id.parse() {
-            Ok(id) => {
-                tenants.insert(palisade_proto::events::TenantId(id));
+    let mut scheduler_tenants = |name, values: Vec<String>| {
+        let mut tenants = std::collections::BTreeSet::new();
+        for raw_id in values {
+            match raw_id.parse() {
+                Ok(id) => {
+                    tenants.insert(palisade_proto::events::TenantId(id));
+                }
+                Err(_) => errors.push(format!("enrol.{name}: expected a tenant UUIDv7")),
             }
-            Err(_) => errors.push("enrol.drift_scheduler_tenants: expected a tenant UUIDv7".into()),
         }
-    }
+        tenants.into_iter().collect()
+    };
+    let drift_scheduler_tenants =
+        scheduler_tenants("drift_scheduler_tenants", raw.drift_scheduler_tenants);
+    let learning_scheduler_tenants =
+        scheduler_tenants("learning_scheduler_tenants", raw.learning_scheduler_tenants);
 
     if errors.len() != start {
         return None;
@@ -1479,7 +1495,8 @@ fn validate_enrol(
         update_source_file,
         rollout_state_file,
         operator_tokens_file,
-        drift_scheduler_tenants: tenants.into_iter().collect(),
+        drift_scheduler_tenants,
+        learning_scheduler_tenants,
         settings: crate::enrol::EnrolSettings {
             cert_days,
             checkin_interval_s,
@@ -1788,6 +1805,7 @@ impl EnrolConfig {
             "trust_set_file": self.trust_set_file.display().to_string(),
             "pepper_file": secret(&self.pepper_file),
             "drift_scheduler_tenants": self.drift_scheduler_tenants,
+            "learning_scheduler_tenants": self.learning_scheduler_tenants,
             "cert_days": self.settings.cert_days,
             "checkin_interval_s": self.settings.checkin_interval_s,
             "allow_reenrol_on_expiry": self.settings.allow_reenrol_on_expiry,

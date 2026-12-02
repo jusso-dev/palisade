@@ -1346,6 +1346,13 @@ bundle digest and expiry transition with its dated learning items. Proposals
 enter the same review queue as each member's evidence arrives.
 [Candidate attribution and the production test](../../docs/testing.md#learned-candidates-at-group-window-end)
 
+For `daily`, list the tenant UUID in `[enrol].learning_scheduler_tenants` on
+a PostgreSQL-backed server. Each listed tenant is checked at startup and once
+per minute. One worker per group queues reviewed proposals at most once per
+24 hours. The next pass includes delayed observations under retained signed
+policies. Publishing an allow still requires the normal review and publication
+steps. [Daily qualification and evidence limits](../../docs/testing.md#daily-learning-review)
+
 `GET /api/v1/groups/{group}/policy/mode-history` on the PostgreSQL-backed admin
 listener lists committed Enforce promotions and early Learning closures. Grant
 `policy:group_read:{group}` for one group or `policy:tenant_read` for the caller’s tenant.

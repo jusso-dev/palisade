@@ -54,6 +54,7 @@ pub mod inventory;
 pub mod limit;
 mod meter;
 pub mod pg_store;
+pub(crate) use pg_store::learning_daily;
 pub mod production;
 pub(crate) mod publication;
 pub(crate) use publication::verified_group;

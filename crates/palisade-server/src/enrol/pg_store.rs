@@ -165,6 +165,7 @@ macro_rules! device_rows { () => { "SELECT tenant_id, id, group_id, key_sha256, 
 mod events;
 mod hits;
 mod identities;
+pub(crate) mod learning_daily;
 mod learning_expiry;
 mod lifecycle;
 
@@ -887,6 +888,41 @@ impl PgEnrolStore {
         let published = Self::published_in(&mut tx, tenant, group).await?;
         tx.commit().await?;
         Ok(published)
+    }
+
+    /// Resolve an observed group digest to exactly one retained publication.
+    /// The operator receipt bounds observations when the group ended early.
+    async fn observed_policy_in(
+        tx: &mut TenantTx,
+        tenant: TenantId,
+        group: Uuid7,
+        hash: Sha256Hex,
+    ) -> Result<Option<(Published, i64, Option<i64>)>, DbError> {
+        let rows: Vec<(i64, Vec<u8>, i64, Option<i64>)> = sqlx::query_as(
+            "SELECT p.version,p.envelope,(extract(epoch from p.published_at)*1000000)::bigint,
+                    CASE WHEN c.base_hash IS NOT NULL THEN coalesce(
+                        (extract(epoch from (c.receipt->>'published_at')::timestamptz)*1000000)::bigint,
+                        '-9223372036854775808'::bigint) END
+             FROM (
+                SELECT tenant_id,group_id,bundle_hash,version,envelope,published_at FROM palisade.published_policy
+                UNION ALL
+                SELECT tenant_id,group_id,bundle_hash,version,envelope,published_at FROM palisade.group_policy_archive
+             ) p LEFT JOIN palisade.group_learning_end c
+               ON (c.tenant_id,c.group_id,c.base_hash)=(p.tenant_id,p.group_id,p.bundle_hash)
+             WHERE p.tenant_id=$1 AND p.group_id=$2 AND p.bundle_hash=$3",
+        )
+        .bind(uuid(tenant.0)).bind(uuid(group)).bind(hash.as_bytes().as_slice())
+        .fetch_all(tx.conn()).await?;
+        let Ok([(version, envelope, published_at, closed_at)]) = <[_; 1]>::try_from(rows) else {
+            return Ok(None);
+        };
+        let published = Published {
+            version: u64::try_from(version)
+                .map_err(|_| DbError("invalid publication version".into()))?,
+            bundle_hash: hash,
+            envelope: envelope.into(),
+        };
+        Ok(Some((published, published_at, closed_at)))
     }
 
     pub(crate) async fn published_in(

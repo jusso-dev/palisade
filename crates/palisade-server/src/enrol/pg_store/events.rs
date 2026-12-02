@@ -43,8 +43,8 @@ impl PgEnrolStore {
         }
         let inserted: Vec<String> = sqlx::query_scalar(
             "INSERT INTO palisade.agent_event
-             (tenant_id,device_id,group_id,seq,event_micros,replayable,digest,prev_hash,envelope)
-             SELECT $1,$2,$3,seq::numeric,ts,replayable,digest,prev_hash,envelope
+             (tenant_id,device_id,group_id,seq,event_micros,replayable,digest,prev_hash,envelope,received_micros)
+             SELECT $1,$2,$3,seq::numeric,ts,replayable,digest,prev_hash,envelope,$10
              FROM unnest($4::text[], $5::bigint[], $6::boolean[], $7::bytea[], $8::bytea[], $9::text[])
                 AS e(seq,ts,replayable,digest,prev_hash,envelope)
              ON CONFLICT (tenant_id,device_id,seq) DO NOTHING RETURNING seq::text",
@@ -58,6 +58,7 @@ impl PgEnrolStore {
         .bind(digests)
         .bind(previous)
         .bind(envelopes)
+        .bind(now.unix_micros())
         .fetch_all(tx.conn())
         .await?;
         // Check both sides of new entries, including a successor that arrived

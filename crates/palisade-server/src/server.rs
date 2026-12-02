@@ -248,6 +248,7 @@ pub struct Server {
     addrs: AddrSource,
     tuning: Tuning,
     database: bool,
+    learning_worker: Option<crate::enrol::learning_daily::Worker>,
     drift_worker: Option<crate::baseline::scheduled::Worker>,
 }
 
@@ -262,6 +263,7 @@ impl Server {
             tuning: Tuning::default(),
             database: false,
             drift_worker: None,
+            learning_worker: None,
         }
     }
 
@@ -283,6 +285,14 @@ impl Server {
             None => router,
         };
         self.routes.insert(kind, merged);
+        self
+    }
+
+    pub(crate) fn with_learning_worker(
+        mut self,
+        worker: crate::enrol::learning_daily::Worker,
+    ) -> Self {
+        self.learning_worker = Some(worker);
         self
     }
 
@@ -320,6 +330,19 @@ impl Server {
             && !enrol.drift_scheduler_tenants.is_empty()
         {
             let tenants = enrol.drift_scheduler_tenants.clone();
+            let mut shutdown = phase_rx.clone();
+            supervisors.spawn(async move {
+                tokio::select! {
+                    () = worker.run(&tenants) => {},
+                    _ = shutdown.changed() => {},
+                }
+            });
+        }
+        if let Some(worker) = self.learning_worker
+            && let Some(enrol) = &self.config.enrol
+            && !enrol.learning_scheduler_tenants.is_empty()
+        {
+            let tenants = enrol.learning_scheduler_tenants.clone();
             let mut shutdown = phase_rx.clone();
             supervisors.spawn(async move {
                 tokio::select! {

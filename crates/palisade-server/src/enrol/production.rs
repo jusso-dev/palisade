@@ -170,6 +170,11 @@ impl ProductionEnrol {
                         Arc::clone(&self.service.clock),
                     ),
                 )
+                .with_learning_worker(super::learning_daily::Worker {
+                    db: pg.db.clone(),
+                    authority: self.authority.clone(),
+                    clock: Arc::clone(&self.service.clock),
+                })
                 .with_drift_worker(crate::baseline::scheduled::Worker {
                     db: pg.db.clone(),
                     clock: Arc::clone(&self.service.clock),

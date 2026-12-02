@@ -2018,6 +2018,39 @@ Operator-closed windows use their existing receipt. The opt-in foreground-agent
 closure test also leaves a signed group window installed through its real deadline
 and checks the resulting authenticated expiry proof.
 
+#### Daily learning review
+
+Migration 0039 adds the time of the last committed Daily pass to each group.
+Configure the worker's tenant list in `[enrol].learning_scheduler_tenants` (or
+`PALISADE_ENROL__LEARNING_SCHEDULER_TENANTS`, comma-separated). The worker locks
+the group, rechecks the rolling 24-hour interval and takes the review evidence
+fence. Proposals, audit entries and the group's timestamp commit together.
+
+Each observation needs a retained signed group bundle with `auto_promote: daily`.
+The worker checks both journal timestamps against continuous membership,
+publication, bundle validity and any early closure. New journal rows retain the
+authenticated batch receipt time. An observation later than receipt stays
+ineligible on subsequent passes. Older rows use migration time as their latest
+possible receipt because the earlier schema lacked that timestamp. The signed policy must grant
+Learning through the observation, from initial learning, a time box or the base
+mode. Conditional triggers and time spent waiting solely for a baseline need
+dated device evidence that the current journal does not record. Those
+observations stay in the journal.
+
+Daily uses the same review intake as window closure. It checks the original
+policy at observation and the current destination's denies and guardrails.
+Historical observations can arrive after the window ends. Equivalent rules
+keep their IDs and earlier review dates. Reviewer holds and dismissals survive
+later passes. Publishing a rule requires the normal approval path.
+
+With `PALISADE_TEST_DATABASE_ADMIN_URL` set to disposable PostgreSQL, run
+`cargo test --locked -p palisade-server --test tls_compliance learning_`.
+The Daily test starts two mounted workers, uploads evidence over mTLS, stops a
+worker during its audit write, and restarts it against the same database. It
+checks the exact 24-hour boundary, stable proposal IDs, hold and dismissal,
+both signed deny policies, early closure and membership changes. The same
+filter runs the operator-close and device-expiry tests for OnWindowEnd and Never.
+
 #### Production decision replay
 
 Run `cargo test --locked -p palisade-server --test tls_compliance production_event_window`

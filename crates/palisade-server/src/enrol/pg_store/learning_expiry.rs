@@ -93,27 +93,10 @@ impl Reconnect<'_> {
 
         // The old head is archived in the same transaction that replaces it.
         // An operator closure has its own intake and immutable receipt.
-        let rows: Vec<(i64, Vec<u8>, i64)> = sqlx::query_as(
-            "SELECT version,envelope,(extract(epoch from published_at)*1000000)::bigint FROM (
-                SELECT tenant_id,group_id,bundle_hash,version,envelope,published_at FROM palisade.published_policy
-                UNION ALL
-                SELECT tenant_id,group_id,bundle_hash,version,envelope,published_at FROM palisade.group_policy_archive
-             ) p WHERE tenant_id=$1 AND group_id=$2 AND bundle_hash=$3 AND NOT EXISTS (
-                SELECT FROM palisade.group_learning_end WHERE tenant_id=$1 AND group_id=$2 AND base_hash=$3)",
-        )
-        .bind(uuid(tenant.0))
-        .bind(uuid(group))
-        .bind(bytes)
-        .fetch_all(tx.conn())
-        .await?;
-        let Ok([(version, envelope, published_at)]) = <[_; 1]>::try_from(rows) else {
+        let Some((published, published_at, None)) =
+            PgEnrolStore::observed_policy_in(&mut tx, tenant, group, hash).await?
+        else {
             return Ok(tx);
-        };
-        let published = Published {
-            version: u64::try_from(version)
-                .map_err(|_| DbError("invalid publication version".into()))?,
-            bundle_hash: hash,
-            envelope: envelope.into(),
         };
         let verify = |p: &Published| match publication::verified_group(
             self.authority,
@@ -215,9 +198,17 @@ impl Reconnect<'_> {
             new_proof: !proven,
             sequences,
         };
-        let (tx, _) = close_review::save(tx, tenant, group, &base, hash, self.now, Some(expiry))
-            .await
-            .map_err(storage)?;
+        let (tx, _) = close_review::save(
+            tx,
+            tenant,
+            group,
+            &base,
+            hash,
+            self.now,
+            close_review::Trigger::Expiry(&expiry),
+        )
+        .await
+        .map_err(storage)?;
         Ok(tx)
     }
 }

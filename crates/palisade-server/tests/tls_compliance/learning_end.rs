@@ -776,3 +776,6 @@ fn signed_fixture(
 
 #[path = "learning_expiry.rs"]
 mod learning_expiry;
+
+#[path = "learning_daily.rs"]
+mod learning_daily;

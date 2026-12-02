@@ -1,11 +1,11 @@
-//! Review intake at operator closure or proven device expiry of a signed Learning time box.
+//! Reviewed proposals from authenticated observations of a signed Learning policy.
 use std::collections::BTreeSet;
 
 use palisade_policy::{
     bundle::{BundleSets, PolicyBundle},
     evaluate::Evaluator,
     learning::{Assessment, Candidate, CompiledScope, LearnAs},
-    model::{AutoPromote, GenerationStyle},
+    model::{AutoPromote, GenerationStyle, Mode, Policy},
 };
 use palisade_proto::events::{Event, Sha256Hex, TenantId, Timestamp, Uuid7};
 use sqlx::types::Uuid;
@@ -42,6 +42,37 @@ pub(crate) struct Expiry {
     pub sequences: BTreeSet<u64>,
 }
 
+pub(crate) enum Trigger<'a> {
+    OperatorClose,
+    Expiry(&'a Expiry),
+    Daily {
+        published_at: i64,
+        closed_at: Option<i64>,
+        successor: Option<&'a PolicyBundle>,
+    },
+}
+
+/// Require Learning throughout the observation, including any transitions
+/// between its endpoints. Historic baseline completion is unknown, so only
+/// grant times that were Learning even with a completed baseline.
+fn learning_throughout(policy: &Policy, enrolled: i64, first: i64, observed: i64) -> bool {
+    use palisade_policy::mode::initial_learning::effective_base_mode;
+    let seconds = |us: i64| us.div_euclid(1_000_000);
+    let (start, end, enrolled) = (seconds(first), seconds(observed), seconds(enrolled));
+    let window = policy.mode_options.time_box.as_ref();
+    [
+        Some(start),
+        Some(end),
+        Some(enrolled.saturating_add(i64::from(policy.mode_options.initial_learning_hours) * 3600)),
+        window.map(|w| w.from.0),
+        window.map(|w| w.until.0),
+    ]
+    .into_iter()
+    .flatten()
+    .filter(|t| (start..=end).contains(t))
+    .all(|t| effective_base_mode(policy, Some(enrolled), Some(t), true).0 == Mode::Learning)
+}
+
 /// Select observations by their authenticated journal owner and exact observed base.
 /// Both timestamps must lie within the current membership and the signed window.
 async fn candidates(
@@ -51,31 +82,44 @@ async fn candidates(
     base: &PolicyBundle,
     hash: Sha256Hex,
     now: Timestamp,
-    expiry: Option<&Expiry>,
+    trigger: &Trigger<'_>,
 ) -> Result<Vec<Event>, Problem> {
     let policy = &base.body.document().policy;
-    let window = policy
-        .mode_options
-        .time_box
-        .as_ref()
-        .ok_or_else(|| conflict("missing Learning window"))?;
-    let start = window
-        .from
-        .0
-        .saturating_mul(1_000_000)
-        .max(base.header.generated_at)
-        .max(expiry.map_or(i64::MIN, |e| e.published_at));
-    let end = now
-        .unix_micros()
-        .min(window.until.0.saturating_mul(1_000_000).saturating_sub(1));
-    let mut rows = sqlx::query_as::<_, (Uuid, i64, i64, String)>(
-        "SELECT d.id, e.event_micros,
+    let mut start = base.header.generated_at;
+    let mut end = now.unix_micros();
+    match trigger {
+        Trigger::Daily {
+            published_at,
+            closed_at,
+            ..
+        } => {
+            start = start.max(*published_at);
+            for until in [*closed_at, base.header.expires_at].into_iter().flatten() {
+                end = end.min(until.saturating_sub(1));
+            }
+        }
+        Trigger::OperatorClose | Trigger::Expiry(_) => {
+            let window = policy
+                .mode_options
+                .time_box
+                .as_ref()
+                .ok_or_else(|| conflict("missing Learning window"))?;
+            start = start.max(window.from.0.saturating_mul(1_000_000));
+            end = end.min(window.until.0.saturating_mul(1_000_000).saturating_sub(1));
+            if let Trigger::Expiry(e) = trigger {
+                start = start.max(e.published_at);
+            }
+        }
+    }
+    let mut rows = sqlx::query_as::<_, (Uuid, i64, i64, i64, String)>(
+        "SELECT d.id, e.event_micros, (extract(epoch from d.enrolled_at)*1000000)::bigint,
                 greatest((extract(epoch from d.enrolled_at)*1000000)::bigint, d.counter_group_since, $3),
                 e.envelope
          FROM palisade.agent_event e JOIN palisade.device d
            ON (d.tenant_id,d.id,d.group_id)=(e.tenant_id,e.device_id,e.group_id)
          WHERE e.tenant_id=$1 AND e.group_id=$2 AND NOT d.revoked
            AND e.event_micros BETWEEN $3 AND $4
+           AND (NOT $9 OR e.event_micros <= e.received_micros)
            AND e.envelope::jsonb->>'event_type'='learning.item'
            AND e.envelope::jsonb->>'mode'='learning'
            AND e.envelope::jsonb#>>'{learning,status}'='learned'
@@ -94,12 +138,15 @@ async fn candidates(
     .bind(end)
     .bind(hash.to_string())
     .bind(base.header.policy_version.to_string())
-    .bind(expiry.is_some())
+    .bind(matches!(trigger, Trigger::Expiry(_)))
     .bind(hash.as_bytes().as_slice())
+    .bind(matches!(trigger, Trigger::Daily { .. }))
     .fetch(tx.conn());
     let mut events = Vec::new();
     let mut bytes = 0usize;
-    while let Some((device, observed, since, raw)) = rows.try_next().await.map_err(unavailable)? {
+    while let Some((device, observed, enrolled, since, raw)) =
+        rows.try_next().await.map_err(unavailable)?
+    {
         let event = Event::from_json(&raw).map_err(unavailable)?;
         if event.tenant_id != tenant
             || uuid(event.host.id.0) != device
@@ -111,13 +158,15 @@ async fn candidates(
         }
         if event.clock_synced
             && !palisade_proto::discovery::is_forwarded_event(&event)
-            && event
-                .learning
-                .as_ref()
-                .is_some_and(|l| (since..=observed).contains(&l.first_seen.unix_micros()))
+            && event.learning.as_ref().is_some_and(|l| {
+                let first = l.first_seen.unix_micros();
+                (since..=observed).contains(&first)
+                    && (!matches!(trigger, Trigger::Daily { .. })
+                        || learning_throughout(policy, enrolled, first, observed))
+            })
             && event.policy.as_ref().is_some_and(|p| {
                 (p.version == Some(base.header.policy_version)
-                    || (expiry.is_none() && p.version.is_none()))
+                    || (matches!(trigger, Trigger::OperatorClose) && p.version.is_none()))
                     && p.id.is_none_or(|id| id == policy.id)
             })
         {
@@ -140,6 +189,7 @@ fn select_files(
     scope: &palisade_policy::model::LearningScope,
     evaluator: &Evaluator<'_>,
     destination: Option<&Evaluator<'_>>,
+    daily_at: Option<Timestamp>,
 ) -> Result<(BTreeSet<Sha256Hex>, BTreeSet<Sha256Hex>), Problem> {
     let compiled =
         CompiledScope::compile(scope).map_err(|_| conflict("invalid signed Learning scope"))?;
@@ -180,8 +230,18 @@ fn select_files(
             written_by_window_process: learning.written_by_window_process,
             catalogue_match: false,
         };
-        if super::is_explicitly_denied(evaluator, &candidate, e)
-            || destination.is_some_and(|p| super::is_explicitly_denied(p, &candidate, e))
+        if super::is_explicitly_denied(evaluator, &candidate, e, e.ts)
+            || destination.is_some_and(|p| super::is_explicitly_denied(p, &candidate, e, e.ts))
+            || daily_at.is_some_and(|at| {
+                (learning.first_seen != e.ts
+                    && super::is_explicitly_denied(evaluator, &candidate, e, learning.first_seen))
+                    || super::is_explicitly_denied(
+                        destination.unwrap_or(evaluator),
+                        &candidate,
+                        e,
+                        at,
+                    )
+            })
         {
             excluded.insert(hash);
         } else if let Assessment::Learn { how, .. } =
@@ -210,7 +270,7 @@ pub(crate) async fn save(
     base: &PolicyBundle,
     hash: Sha256Hex,
     now: Timestamp,
-    expiry: Option<Expiry>,
+    trigger: Trigger<'_>,
 ) -> Result<(TenantTx, Vec<Uuid7>), Problem> {
     let Some(scope) = base
         .body
@@ -219,24 +279,25 @@ pub(crate) async fn save(
         .mode_options
         .learning
         .as_ref()
-        .filter(|s| s.auto_promote == AutoPromote::OnWindowEnd)
+        .filter(|s| match trigger {
+            Trigger::Daily { .. } => s.auto_promote == AutoPromote::Daily && s.triggers.is_empty(),
+            _ => s.auto_promote == AutoPromote::OnWindowEnd,
+        })
     else {
         return Ok((tx, vec![]));
     };
-    let candidates = candidates(&mut tx, tenant, group, base, hash, now, expiry.as_ref()).await?;
+    let candidates = candidates(&mut tx, tenant, group, base, hash, now, &trigger).await?;
     if candidates.is_empty()
-        || expiry.as_ref().is_some_and(|trigger| {
-            !candidates.iter().any(|e| {
-                e.host.id == trigger.device
-                    && (trigger.new_proof || trigger.sequences.contains(&e.seq))
-            })
-        })
+        || matches!(&trigger, Trigger::Expiry(trigger) if !candidates.iter().any(|e| {
+            e.host.id == trigger.device
+                && (trigger.new_proof || trigger.sequences.contains(&e.seq))
+        }))
     {
         return Ok((tx, vec![]));
     }
     // Retirement may already hold the evidence fence and need a foreign-key
     // lock on our group. Release the group on conflict instead of deadlocking.
-    if expiry.is_none() {
+    if matches!(trigger, Trigger::OperatorClose) {
         fence(&mut tx, tenant).await?;
     }
     let mut window = DecisionWindow::in_transaction(
@@ -311,7 +372,12 @@ pub(crate) async fn save(
     let existing = PgReview::read_items_in(&mut window.tx, None, &[], None, None)
         .await
         .map_err(unavailable)?;
-    let current = expiry.and_then(|e| e.successor);
+    let daily = matches!(trigger, Trigger::Daily { .. });
+    let current = match trigger {
+        Trigger::Daily { successor, .. } => successor.cloned(),
+        Trigger::Expiry(e) => e.successor.clone(),
+        Trigger::OperatorClose => None,
+    };
     let base = base.clone();
     let scope = scope.clone();
     let intake = tokio::task::spawn_blocking(move || {
@@ -338,6 +404,7 @@ pub(crate) async fn save(
             &scope,
             &evaluator,
             current_evaluator.as_ref(),
+            daily.then_some(now),
         )?;
         let evaluator = current_evaluator.as_ref().unwrap_or(&evaluator);
         let policy = current_policy.as_ref().unwrap_or(&policy);
@@ -387,7 +454,28 @@ pub(crate) async fn save(
         );
         catalogue::annotate(&mut report, &matching);
         let mut checked = Vec::new();
-        for rec in &report.recommendations {
+        for rec in &mut report.recommendations {
+            // Daily regeneration assigns fresh rule IDs and review dates. Keep
+            // an equivalent rule and its earlier deadline so replay alone
+            // cannot invalidate an approval or postpone the next human review.
+            if daily
+                && let Some(prior) = existing
+                    .iter()
+                    .find(|i| i.key == rec.key && i.destination == destination)
+            {
+                for (rule, old) in rec.chosen.rules.iter_mut().zip(&prior.rules) {
+                    let mut equivalent = rule.clone();
+                    equivalent.id = old.id;
+                    if old.metadata.review_by.is_some()
+                        && old.metadata.review_by <= rule.metadata.review_by
+                    {
+                        equivalent.metadata.review_by = old.metadata.review_by;
+                    }
+                    if equivalent == *old {
+                        *rule = equivalent;
+                    }
+                }
+            }
             let own = rec.evidence.files.iter().copied().collect();
             let mut simulation = guard::simulate_with_library(
                 policy,

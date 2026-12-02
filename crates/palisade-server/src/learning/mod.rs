@@ -738,7 +738,7 @@ pub fn evaluate_window<R: FileRepository>(
         }
 
         if let Some(evaluator) = inputs.current_policy
-            && is_explicitly_denied(evaluator, &cand, event)
+            && is_explicitly_denied(evaluator, &cand, event, event.ts)
         {
             if learning.status == LearningStatus::Learned {
                 set.audit_overrides.push(AuditOverride {
@@ -1439,11 +1439,12 @@ fn is_explicitly_denied(
     evaluator: &Evaluator<'_>,
     candidate: &Candidate<'_>,
     event: &Event,
+    at: Timestamp,
 ) -> bool {
     let mut context = EvaluationContext::default();
     context.scope.device_id = Some(event.host.id.0);
     context.scope.time = Some(palisade_policy::scope::TrustedTime {
-        unix_secs: event.ts.unix_micros().div_euclid(1_000_000),
+        unix_secs: at.unix_micros().div_euclid(1_000_000),
         trusted: event.clock_synced,
     });
     context.device.hostname = event.host.name.as_ref().map(|n| n.as_str().to_owned());
