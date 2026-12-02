@@ -36,6 +36,7 @@ use crate::policy_cache::MemoryProtector;
 use palisade_proto::events::Text;
 
 mod diagnostics;
+mod event_load;
 mod initial_learning;
 mod renewal;
 mod rotation;
@@ -208,6 +209,7 @@ struct State {
     last_enrol_facts: Option<palisade_proto::comms::DeviceFacts>,
     /// Event batch bodies received.
     batches: Vec<Vec<u8>>,
+    load_receipts: Option<event_load::Receipts>,
     /// The next answers to event batches, as (status, body); then a full
     /// acknowledgement.
     event_replies: std::collections::VecDeque<(u16, String)>,
@@ -577,7 +579,9 @@ impl Server {
                     return problem(403, ErrorCode::DeviceRejected);
                 }
                 let mut s = self.state.lock().unwrap();
-                s.batches.push(body.to_vec());
+                if s.load_receipts.is_none() {
+                    s.batches.push(body.to_vec());
+                }
                 if let Some((status, reply)) = s.event_replies.pop_front() {
                     return (status, "application/json", reply.into_bytes());
                 }
@@ -597,6 +601,9 @@ impl Server {
                         Item::Event(e)
                             if e.tenant_id == TenantId(uuid(TENANT)) && e.host.id == device =>
                         {
+                            if let Some(load) = &mut s.load_receipts {
+                                load.record(&e);
+                            }
                             stored += 1
                         }
                         Item::Event(_) => rejected.push(Rejected {

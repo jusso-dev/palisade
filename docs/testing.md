@@ -1245,5 +1245,73 @@ Offline duration and replay tokens use virtual time. The fixture advances
 Summary's 250 ms maintenance timer and coalesces Complete's periodic sync
 ticks. The subprocess trial uses real time. The tests exercise the spool limits
 through the Rust API. Physical power interruption, Windows SCM termination,
-live Windows channel capture, sustained real-time throughput, and a multi-day
-wall-clock soak still need separate runs.
+live Windows channel capture and a multi-day wall-clock soak still need
+separate runs.
+
+### Sustained online event load (#63)
+
+Run `python3 scripts/event-pipeline-load.py` from the workspace checkout on
+macOS or Linux with locked dependencies cached. The runner builds an optimized
+agent library test with four build jobs and LTO disabled. It checks for
+256 MiB free on the temporary volume after compilation and removes its own
+enrolment files and spool on exit. Use `cargo clean` after testing.
+
+The producer offers ten uniquely numbered events per millisecond for 600 real
+seconds. One in every 10,000 is a synthetic `agent.tamper` priority marker.
+The rest are informational `process.created` events, forwarded in full.
+Offers use the normal nonblocking intake, disk spool and enrolled
+`LiveEventUploader`. The fixture caps segments at 128 MiB total and uses the
+default 4 MiB segment size, intake capacities, quotas and delivery settings.
+The existing in-process loopback mTLS peer validates envelopes and sender
+identity before counting a workload ID and constructing its ACK. Its receipt
+ledger has a fixed size. It retains no batch bodies during this test.
+
+“Offered” counts calls started inside the window. “Accepted” counts successful
+intake calls. Only IDs offered and accepted can count toward delivery. After
+the window, the worker has up to 150 seconds for normal online delivery,
+then stops, drains intake and syncs. The fixture reopens the spool and checks
+unique pending IDs against peer receipts. An accepted ID missing from both
+is counted as lost. A receipt proves the test peer handled the event. The peer
+has no persistent server-side journal. The receiver clock measures priority
+latency from immediately before the producer's call to the first validated
+receipt. Unreceived markers have no latency sample.
+
+CPU time and peak resident memory cover the test process from startup through
+verification, including the producer, pipeline, TLS peer and drain. CPU percent
+uses one logical CPU as 100%. Build costs are excluded. A passing test checks
+producer rate, readable spool state and receipt accounting. Delivery capacity
+and loss must be read from the measured counts. Graceful recovery after this
+run does not measure a crash under sustained overload.
+
+The 2 December 2026 trial used agent base `b8abc47a8`, macOS 27.2.1 arm64,
+Apple M5 Max (18 logical CPUs, 128 GiB RAM), rustc 1.100.0, and two Tokio
+worker threads. The host had no CPU affinity or process memory limit.
+
+| Measure | Observed |
+| --- | ---: |
+| Offered / accepted / refused in 600 s | 6,000,000 / 6,000,000 / 0 |
+| Unoffered / min–max offers per one-second bucket | 0 / 9,930–10,070 |
+| Unique workload IDs validated at first post-window snapshot | 852,279 |
+| Last published spool snapshot at cutoff, all classes | 214,658 pending / 125,146,911 bytes |
+| Online drain plus graceful stop | 107.687 s |
+| Unique workload IDs received after allowing drain | 1,069,209 (17.82%) |
+| Duplicate workload receipts / reopened pending records | 0 / 0 |
+| Accepted workload IDs missing after drain | 4,930,791 (82.18%) |
+| Priority markers offered / accepted / received | 600 / 600 / 600 |
+| Priority offer-to-peer p50 / p95 / p99 / maximum | 42.761 / 3,082.154 / 4,047.431 / 5,019.721 ms |
+| Whole-fixture user / system CPU, wall time | 219.708 / 50.471 / 707.751 s |
+| Mean CPU / peak RSS | 38.17% of one CPU / 374,620,160 bytes (357.3 MiB) |
+
+Every batch exposed to the peer went through the agent's pre-upload spool
+sync. The 1,069,209 receipts therefore also establish a lower bound on
+workload IDs synced during the trial. The fixture cannot tell which missing
+events were once synced and later evicted. The agent reported zero spool
+errors and 4,957,636 losses across all classes. Its counter includes records
+evicted beyond the last *applied* ACK. With a batch in flight, the peer can
+receive one of those records. The 26,845 difference was not traced per
+sequence. End-to-end loss above uses direct workload-ID reconciliation.
+
+This run sustained 10,000 intake accepts/s. The bounded spool and default
+bulk replay budget (2,000/s) did not sustain lossless delivery of that stream.
+The maximum marker latency exceeded five seconds by 19.721 ms. This measures
+offer-to-receipt latency for synthetic security events on this host.
