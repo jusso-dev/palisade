@@ -25,6 +25,10 @@
 //!   and TLS handshake signatures (#223).
 //! - `issue` (feature `issuance`): X.509 certificates and revocation lists
 //!   for the CA hierarchy, signed through a [`Signer`].
+//! - `kms` (feature `kms`): feature-gated cloud KMS [`Signer`] adapter over a
+//!   pluggable client interface.
+//! - `pkcs11` (feature `pkcs11`): feature-gated PKCS#11 / HSM [`Signer`]
+//!   adapter over a pluggable token provider interface.
 //!
 //! Every signature covers a [`Domain`] prefix followed by the payload, so a
 //! signature made for one purpose can never verify as another
@@ -38,8 +42,12 @@ pub mod daily_code;
 #[cfg(feature = "issuance")]
 pub mod issue;
 pub mod key;
+#[cfg(feature = "kms")]
+pub mod kms;
 pub mod leaf_key;
 pub mod lifecycle;
+#[cfg(feature = "pkcs11")]
+pub mod pkcs11;
 pub mod sealed_key;
 pub mod secret_code;
 pub mod signer;
@@ -56,9 +64,19 @@ pub use key::{
     CertificateBinding, KeyAlgorithm, KeyBackend, KeyError, KeyPurpose, KeyRecord, KeyStatus,
     KeyType, Kid, PublicKey, SignatureAlgorithm, spki_sha256,
 };
+#[cfg(feature = "kms")]
+pub use kms::{
+    InMemoryKmsClient, KmsClient, KmsError, KmsKeyBinding, KmsRawSignature, KmsSignatureFormat,
+    KmsSigner,
+};
 pub use lifecycle::{
     Adoption, ExpiryAlert, ExpiryAlerts, LifecycleError, RenewalPolicy, RenewalStatus,
     RotationPhase, RotationPlan,
+};
+#[cfg(feature = "pkcs11")]
+pub use pkcs11::{
+    InMemoryPkcs11Provider, Pkcs11Error, Pkcs11KeyBinding, Pkcs11KeyHandle, Pkcs11Mechanism,
+    Pkcs11Provider, Pkcs11Signer,
 };
 pub use sealed_key::{FileSigner, SealedKeyError, SealedKeyHeader};
 pub use signer::{Signature, Signer, SignerError, SoftwareSigner, signs_x509};

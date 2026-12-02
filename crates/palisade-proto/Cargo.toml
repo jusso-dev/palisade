@@ -41,6 +41,10 @@ grpc = ["local-ipc", "dep:tonic", "dep:tonic-prost"]
 # offline ceremony tool enable it. The agent does not, so it never links the
 # issuance code.
 issuance = ["dep:rcgen", "dep:time"]
+# Feature-gated cloud KMS Signer adapter (#224).
+kms = []
+# Feature-gated PKCS#11 / HSM Signer adapter (#224).
+pkcs11 = []
 
 [dev-dependencies]
 boon = { workspace = true }

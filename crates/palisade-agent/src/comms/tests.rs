@@ -192,6 +192,9 @@ struct State {
     /// Device ID → (serial, key hash, revoked).
     devices: BTreeMap<HostId, (Vec<u8>, Sha256Hex, bool)>,
     enrol_validity: Option<Validity>,
+    renew_validities: std::collections::VecDeque<Validity>,
+    server_time: Option<Timestamp>,
+    renewals: u32,
     renewal: Option<renewal::Receipt>,
     /// The trust version the server offers.
     trust_version: u64,
@@ -395,7 +398,7 @@ impl Server {
                 s.check_ins.push(serde_json::from_slice(body).unwrap());
                 let commands = std::mem::take(&mut s.commands);
                 let reply = CheckInResponse {
-                    server_time: now(),
+                    server_time: s.server_time.unwrap_or_else(now),
                     policy_version: s.policy.as_ref().map(|p| p.0),
                     bundle_hash: s.policy.as_ref().map(|p| p.1),
                     trust_version: s.trust_version,

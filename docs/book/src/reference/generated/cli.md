@@ -214,6 +214,7 @@ Commands:
   policy   Manage the installed agent's local policy
   inbox    List, inspect and triage applications on the admin listener
   update   Sign and verify the signed update manifest of a release
+  pki      Run offline PKI root ceremonies, key generation and emergency key rotation
   help     Print this message or the help of the given subcommand(s)
 
 Options:
@@ -337,4 +338,213 @@ Arguments:
 Options:
       --config <CONFIG>  Agent install-time configuration
   -h, --help             Print help
+```
+
+## `pal pki`
+
+```text
+Run offline PKI root ceremonies, key generation and emergency key rotation
+
+Usage: pal pki <COMMAND>
+
+Commands:
+  root              Offline root CA ceremony commands (run on an air-gapped machine)
+  keygen            Generate a sealed signing key pair for policy, unlock, trust-set or issuing-CA use
+  emergency-rotate  Execute an emergency key rotation (`--scope issuing,policy,unlock`): revokes the compromised issuing CA, generates replacement keys, and publishes a root-signed trust set excluding compromised keys
+  help              Print this message or the help of the given subcommand(s)
+
+Options:
+  -h, --help  Print help
+```
+
+## `pal pki root`
+
+```text
+Offline root CA ceremony commands (run on an air-gapped machine)
+
+Usage: pal pki root <COMMAND>
+
+Commands:
+  init               Generate an offline root CA key (sealed with PBKDF2 + AES-256-GCM) and self-signed root certificate
+  sign-intermediate  Sign an issuing CA (intermediate) certificate from the offline root CA
+  sign-trustset      Build and sign a canonical SignedTrustSet manifest with chained endorsement
+  help               Print this message or the help of the given subcommand(s)
+
+Options:
+  -h, --help  Print help
+```
+
+## `pal pki root init`
+
+```text
+Generate an offline root CA key (sealed with PBKDF2 + AES-256-GCM) and self-signed root certificate
+
+Usage: pal pki root init [OPTIONS] --out-dir <OUT_DIR> --passphrase-file <PASSPHRASE_FILE>
+
+Options:
+      --out-dir <OUT_DIR>
+          Output directory for `root-ca.key.plsk`, `root-ca.crt.der`, `root-ca.crt.pem` and `root-ca.pub.pem`
+      --name <NAME>
+          Common name written into the root CA certificate [default: "Palisade Root CA"]
+      --valid-days <VALID_DAYS>
+          Root certificate validity lifetime in days [default: 3650]
+      --passphrase-file <PASSPHRASE_FILE>
+          File holding the sealing passphrase, or `-` to read from stdin
+      --now <NOW>
+          Optional RFC 3339 UTC timestamp override (defaults to system clock)
+  -h, --help
+          Print help
+```
+
+## `pal pki root sign-intermediate`
+
+```text
+Sign an issuing CA (intermediate) certificate from the offline root CA
+
+Usage: pal pki root sign-intermediate [OPTIONS] --root-key <ROOT_KEY> --root-cert <ROOT_CERT> --root-passphrase-file <ROOT_PASSPHRASE_FILE> --out-dir <OUT_DIR>
+
+Options:
+      --root-key <ROOT_KEY>
+          Sealed offline root CA private key (`root-ca.key.plsk`)
+      --root-cert <ROOT_CERT>
+          Offline root CA certificate (DER or PEM)
+      --root-passphrase-file <ROOT_PASSPHRASE_FILE>
+          File holding the root key passphrase, or `-` to read from stdin
+      --out-dir <OUT_DIR>
+          Output directory for the signed issuing CA artefacts
+      --name <NAME>
+          Common name written into the issuing CA certificate [default: "Palisade Issuing CA"]
+      --valid-days <VALID_DAYS>
+          Issuing CA certificate validity lifetime in days [default: 1825]
+      --subject-public-key <SUBJECT_PUBLIC_KEY>
+          Existing issuing CA public key (DER or PEM SubjectPublicKeyInfo), for example exported from an HSM or cloud KMS. Mutually exclusive with `--issuing-passphrase-file`
+      --issuing-passphrase-file <ISSUING_PASSPHRASE_FILE>
+          Generate a fresh issuing CA key and seal it to `issuing-ca.key.plsk` using the passphrase in this file (or `-` if `--root-passphrase-file` is not `-`). Mutually exclusive with `--subject-public-key`
+      --now <NOW>
+          Optional RFC 3339 UTC timestamp override (defaults to system clock)
+  -h, --help
+          Print help
+```
+
+## `pal pki root sign-trustset`
+
+```text
+Build and sign a canonical SignedTrustSet manifest with chained endorsement
+
+Usage: pal pki root sign-trustset [OPTIONS] --signer-key <SIGNER_KEYS> --passphrase-file <PASSPHRASE_FILES> --trust-version <TRUST_VERSION> --out <OUT>
+
+Options:
+      --signer-key <SIGNER_KEYS>
+          Sealed `root-ca` or `trust-set` signing key (`.plsk`). Repeat to dual-sign during a trust-key rotation
+      --passphrase-file <PASSPHRASE_FILES>
+          Passphrase file (or `-` for stdin) for `--signer-key`. Supply once to reuse across all signer keys, or once per `--signer-key`
+      --trust-version <TRUST_VERSION>
+          Monotonic trust set version (>= 1)
+      --root-key-pub <ROOT_KEYS>
+          Additional `root-ca` public key or certificate (DER/PEM) to list as a trusted trust-set verifier
+      --trust-set-key <TRUST_SET_KEYS>
+          Additional `trust-set` public key (DER/PEM SPKI) to endorse in the set
+      --server-pin <SERVER_PINS>
+          Server CA SPKI SHA-256 pin (64 lowercase hex digits) or path to a DER/PEM CA certificate or SPKI file. Repeatable
+      --policy-key <POLICY_KEYS>
+          Active `policy-signing` public key (DER/PEM SPKI). Repeatable
+      --retiring-policy-key <RETIRING_POLICY_KEYS>
+          Retiring `policy-signing` public key (DER/PEM SPKI) kept during dual-signed rotation overlap. Repeatable
+      --unlock-key <UNLOCK_KEYS>
+          Active `unlock-token` public key (DER/PEM SPKI). Repeatable
+      --retiring-unlock-key <RETIRING_UNLOCK_KEYS>
+          Retiring `unlock-token` public key (DER/PEM SPKI) kept during overlap
+      --update-root-version <UPDATE_ROOT_VERSION>
+          Optional update-signing root metadata version (#226)
+      --update-root-sha256 <UPDATE_ROOT_SHA256>
+          Optional update-signing root metadata SHA-256 (64 lowercase hex digits)
+      --key-valid-days <KEY_VALID_DAYS>
+          Validity lifetime in days assigned to listed keys [default: 365]
+      --out <OUT>
+          Output path for the canonical signed trust-set envelope
+      --now <NOW>
+          Optional RFC 3339 UTC timestamp override (defaults to system clock)
+  -h, --help
+          Print help
+```
+
+## `pal pki keygen`
+
+```text
+Generate a sealed signing key pair for policy, unlock, trust-set or issuing-CA use
+
+Usage: pal pki keygen [OPTIONS] --purpose <PURPOSE> --passphrase-file <PASSPHRASE_FILE> --out-key <OUT_KEY> --out-public <OUT_PUBLIC>
+
+Options:
+      --purpose <PURPOSE>
+          Signing purpose bound into the sealed key header
+
+          Possible values:
+          - issuing-ca:     Online issuing CA key (P-384 only)
+          - trust-set:      Online trust-set signing key (P-384 only)
+          - policy-signing: Policy bundle signing key (P-384 or Ed25519)
+          - unlock-token:   Break-glass unlock token signing key (P-384 or Ed25519)
+
+      --algorithm <ALGORITHM>
+          Signature algorithm
+
+          Possible values:
+          - ecdsa-p384-sha384: ECDSA over P-384 with SHA-384 (default)
+          - ed25519:           Pure Ed25519 (allowed for `policy-signing` and `unlock-token` only)
+          
+          [default: ecdsa-p384-sha384]
+
+      --passphrase-file <PASSPHRASE_FILE>
+          File holding the sealing passphrase, or `-` to read from stdin
+
+      --out-key <OUT_KEY>
+          Output path for the sealed private key file (`.plsk`); refuses to overwrite an existing file
+
+      --out-public <OUT_PUBLIC>
+          Output path for the PEM public key; refuses to overwrite an existing file
+
+  -h, --help
+          Print help (see a summary with '-h')
+```
+
+## `pal pki emergency-rotate`
+
+```text
+Execute an emergency key rotation (`--scope issuing,policy,unlock`): revokes the compromised issuing CA, generates replacement keys, and publishes a root-signed trust set excluding compromised keys
+
+Usage: pal pki emergency-rotate [OPTIONS] --scope <SCOPE> --root-key <ROOT_KEY> --root-cert <ROOT_CERT> --root-passphrase-file <ROOT_PASSPHRASE_FILE> --out-dir <OUT_DIR>
+
+Options:
+      --scope <SCOPE>
+          Comma-separated scopes to rotate: any non-empty subset of `issuing,policy,unlock`
+      --root-key <ROOT_KEY>
+          Sealed offline root CA private key (`root-ca.key.plsk`)
+      --root-cert <ROOT_CERT>
+          Offline root CA certificate (DER or PEM)
+      --root-passphrase-file <ROOT_PASSPHRASE_FILE>
+          File holding the root key passphrase, or `-` to read from stdin
+      --new-passphrase-file <NEW_PASSPHRASE_FILE>
+          File holding the passphrase used to seal newly generated replacement keys. Defaults to `--root-passphrase-file` when it is not `-`
+      --previous-trust-set <PREVIOUS_TRUST_SET>
+          Previous canonical `SignedTrustSet` envelope. Unaffected keys, server pins and the update-root pointer are carried forward, and `trust_version` defaults to `previous + 1`
+      --trust-version <TRUST_VERSION>
+          Explicit monotonic `trust_version` for the replacement trust set
+      --compromised-issuing-cert <COMPROMISED_ISSUING_CERT>
+          Compromised issuing CA certificate (DER or PEM) to revoke in a fresh root-signed CRL with reason `CaCompromise`
+      --crl-number <CRL_NUMBER>
+          Monotonic CRL number written into `revocation-list.crl.der` [default: 1]
+      --crl-valid-days <CRL_VALID_DAYS>
+          CRL validity window in days [default: 7]
+      --issuing-name <ISSUING_NAME>
+          Common name for the replacement issuing CA certificate [default: "Palisade Issuing CA (Emergency Rotated)"]
+      --issuing-valid-days <ISSUING_VALID_DAYS>
+          Replacement issuing CA validity in days [default: 1825]
+      --key-valid-days <KEY_VALID_DAYS>
+          Validity in days for newly generated signing keys in the trust set [default: 365]
+      --out-dir <OUT_DIR>
+          Output directory for replacement keys, certificates, CRL, trust set and JSON rotation report
+      --now <NOW>
+          Optional RFC 3339 UTC timestamp override (defaults to system clock)
+  -h, --help
+          Print help
 ```

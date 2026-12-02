@@ -28,6 +28,13 @@ impl Server {
                 _ => problem(403, ErrorCode::DeviceRejected),
             };
         }
+        let validity = self
+            .state
+            .lock()
+            .unwrap()
+            .renew_validities
+            .pop_front()
+            .unwrap_or_else(|| window(0, 30));
         let device = HostId(uuid(DEVICE));
         let cert = LeafCertificate::device(
             &self.pki.signer,
@@ -35,7 +42,7 @@ impl Server {
             &key,
             device,
             TenantId(uuid(TENANT)),
-            window(0, 30),
+            validity,
         )
         .unwrap();
         let reply = RenewResponse {
@@ -48,6 +55,7 @@ impl Server {
         };
         let bytes = serde_json::to_vec(&reply).unwrap();
         let mut s = self.state.lock().unwrap();
+        s.renewals += 1;
         s.devices
             .insert(device, (cert.serial().to_vec(), key_hash, false));
         s.renewal = Some(Receipt {
@@ -137,5 +145,82 @@ async fn renewal_recovers_from_failed_identity_write_after_restart_over_mtls() {
     assert!(installed.pending_key.is_none());
     assert!(matches!(installed.round(now()).await, Round::Ok { .. }));
     assert_eq!(env.server.state.lock().unwrap().enrolments, 1);
+    std::fs::remove_dir_all(config.data_dir).unwrap();
+}
+
+/// Acceptance test (#224): continuous live mTLS check-ins across multiple
+/// 10-minute certificate lifetimes renew automatically with zero dropped
+/// requests, distinct rotated keys/certificates, and clean restart persistence.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn simulated_ten_minute_live_renewal_completes_with_zero_dropped_checkins() {
+    const SEC: i64 = 1_000_000;
+    let env = start("ABCDEFGHJKMN").await;
+    let base = now().unix_micros();
+    let ten_min_window = |start_offset_secs: i64| {
+        Validity::new(
+            Timestamp::from_unix_micros(base + start_offset_secs * SEC).unwrap(),
+            Timestamp::from_unix_micros(base + (start_offset_secs + 600) * SEC).unwrap(),
+        )
+        .unwrap()
+    };
+
+    // Every generation has an exact 10-minute (600 s) lifetime bracketing wall-clock `base`,
+    // so live `rustls::WebPkiClientVerifier` handshakes succeed while simulated `server_time`
+    // advances through the 2/3 (400 s) renewal threshold three times in a row.
+    {
+        let mut s = env.server.state.lock().unwrap();
+        s.enrol_validity = Some(ten_min_window(-360)); // renews at base + 40 s
+        s.renew_validities.push_back(ten_min_window(-240)); // renews at base + 160 s
+        s.renew_validities.push_back(ten_min_window(-120)); // renews at base + 280 s
+        s.renew_validities.push_back(ten_min_window(-10)); // renews at base + 390 s
+    }
+
+    let mut config = CommsConfig {
+        data_dir: data_dir("ten-min-live-renewal"),
+        enrol: Some(enrol_config(&env, env.server.code, env.server.pki.pin())),
+        proxy: None,
+        no_proxy: Vec::new(),
+    };
+    let machine = Machine(Arc::new(MemoryProtector::new().unwrap()));
+    let mut ctx = boot(&config, &machine).await;
+    config.enrol = None;
+
+    let mut seen_leaves = std::collections::BTreeSet::new();
+    seen_leaves.insert(ctx.current_leaf_der.clone().unwrap());
+
+    // Drive 20 continuous check-ins every 20 simulated seconds across 3 forced renewal cycles.
+    for step in 0..20i64 {
+        let sim_now = Timestamp::from_unix_micros(base + step * 20 * SEC).unwrap();
+        env.server.state.lock().unwrap().server_time = Some(sim_now);
+        let outcome = ctx.round(sim_now).await;
+        assert!(
+            matches!(outcome, Round::Ok { .. }),
+            "step {step}: expected zero dropped check-ins, got {outcome:?}"
+        );
+        seen_leaves.insert(ctx.current_leaf_der.clone().unwrap());
+    }
+
+    assert_eq!(ctx.certificate_generation, 3);
+    assert_eq!(seen_leaves.len(), 4);
+    {
+        let s = env.server.state.lock().unwrap();
+        assert_eq!(s.enrolments, 1);
+        assert_eq!(s.renewals, 3);
+        assert_eq!(s.check_ins.len(), 20);
+    }
+
+    // Restart from sealed storage and verify the latest renewed identity keeps checking in.
+    let latest_leaf = ctx.current_leaf_der.clone();
+    drop(ctx);
+    let mut restarted = boot(&config, &machine).await;
+    assert_eq!(restarted.current_leaf_der, latest_leaf);
+    let after_restart = Timestamp::from_unix_micros(base + 380 * SEC).unwrap();
+    env.server.state.lock().unwrap().server_time = Some(after_restart);
+    assert!(matches!(
+        restarted.round(after_restart).await,
+        Round::Ok { .. }
+    ));
+    assert_eq!(env.server.state.lock().unwrap().check_ins.len(), 21);
+
     std::fs::remove_dir_all(config.data_dir).unwrap();
 }

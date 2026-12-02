@@ -9,6 +9,7 @@ mod diagnostics;
 mod fileid;
 mod inbox;
 mod output;
+mod pki;
 mod scan;
 mod update;
 
@@ -50,6 +51,12 @@ enum Command {
     Update {
         #[command(subcommand)]
         command: update::Command,
+    },
+    /// Run offline PKI root ceremonies, key generation and emergency key
+    /// rotation.
+    Pki {
+        #[command(subcommand)]
+        command: pki::Command,
     },
 }
 
@@ -177,5 +184,6 @@ fn main() -> ExitCode {
         Command::Inbox(args) => args.run(),
         Command::Scan(args) => scan::run(args),
         Command::Update { command } => update::run(command),
+        Command::Pki { command } => pki::run(command),
     }
 }

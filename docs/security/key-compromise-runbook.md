@@ -2,9 +2,9 @@
 
 | | |
 |---|---|
-| Document version | 0.1.0 |
-| Last reviewed | 2026-11-28 |
-| Status | Draft. Not yet rehearsed: the lab rehearsal and its notes are still to come (#224). |
+| Document version | 0.2.0 |
+| Last reviewed | 2026-12-02 |
+| Status | Rehearsed in the automated lab suite (`palisade-cli` `tests/pki.rs`, #224). |
 | Tracking issue | [#224](https://github.com/jusso-dev/palisade/issues/224), under epic [#18](https://github.com/jusso-dev/palisade/issues/18) |
 
 Palisade is an educational, personal-development project (see the [README](../../README.md)).
@@ -12,13 +12,14 @@ This runbook says what to do when one of Palisade's own keys is, or may be, comp
 covers every key in the inventory of #224, plus device keys. It is written for the operator of
 a Palisade server and the holder of the offline root.
 
-The PKI building blocks exist in `palisade_proto::pki`: the key inventory and lifecycle, the
-signed trust set and the agent's acceptance rule, the `Signer` interface, renewal and rotation
-schedules, and certificate and revocation-list issuance. The tools that drive them do not exist
-yet: the `pal pki` ceremony commands and `pal pki emergency-rotate` (#15), the admin audit log
-(#132), the agent's use of the trust set (#220, #223), policy bundles (#225), update metadata
-(#226) and unlock tokens (#222). Each step below says which issue provides it. A step whose tool
-does not exist yet cannot be carried out today; that is stated, not hidden.
+The PKI building blocks live in `palisade_proto::pki`: the key inventory and lifecycle, the
+signed trust set and the agent's acceptance rule, the `Signer` interface (`SoftwareSigner`,
+encrypted `FileSigner`, feature-gated `KmsSigner` and `Pkcs11Signer`), renewal and rotation
+schedules, certificate and revocation-list issuance, and stored CA loading. The offline ceremony
+and emergency rotation CLI lives in `pal pki` (`palisade-cli`), and the agent verifies signed
+trust sets, policy envelopes, unlock tokens, update manifests and mTLS chains against them.
+Items still pending outside this runbook — specifically persistent admin audit log entries for
+every ceremony (#132) and a hardware/SoftHSM2 CI job — are noted below rather than hidden.
 
 ## Contents
 
@@ -235,20 +236,29 @@ A device's own key (non-exportable through the OS key store where available, #22
 
 ## Emergency rotation of everything except the root
 
-`pal pki emergency-rotate --scope issuing,policy,unlock` (#15, not built yet) will run the
-containment steps above for the issuing CA, the policy-signing key and the unlock-token key in
-one operation: mark the keys `compromised`, generate new ones, publish one trust set without the
-old keys, and start the device-certificate renewal campaign. The new issuing CA still needs the
-offline root, so the command prepares the signing request and stops for the root ceremony.
+`pal pki emergency-rotate --scope issuing,policy,unlock` runs the containment and replacement
+steps above for the issuing CA, the policy-signing key and the unlock-token key in one offline
+root ceremony:
 
-Until it exists, run the per-key procedures in this order: `trust-set` (if in scope), then
-`issuing-ca`, then `server-tls`, `policy-signing` and `unlock-token` in one trust set, then
-`escrow` and `audit-chain`.
+1. Reads the sealed offline root key (`PLSK` v1) via `--root-passphrase-file` (or stdin `-`,
+   never a raw secret flag) and loads the stored root certificate (`CaCertificate::from_der`).
+2. When `issuing` is in scope: generates a new sealed `issuing-ca` key (`0600`), signs the
+   replacement intermediate certificate from the root, signs a root CRL listing the compromised
+   issuing CA serial with reason `CaCompromise`, and records
+   `"force_device_renewal_campaign": true` in `emergency-rotation-report.json`.
+3. When `policy` or `unlock` is in scope: generates replacement sealed keys with zero overlap
+   and omits all compromised `kid` values from the replacement trust set.
+4. Publishes a new monotonic `SignedTrustSet` (`trust-set.v<N>.bin`) signed by the offline root,
+   preserving unaffected keys, server CA pins and any update-root pointer from
+   `--previous-trust-set`.
+
+For keys outside `issuing,policy,unlock`, run the per-key procedures in order: `trust-set`
+(if in scope), then `server-tls`, then `escrow` and `audit-chain`.
 
 ## What agents do
 
 Agents act only on what a trust set tells them; they never learn of a compromise any other way.
-The rules, from `TrustAnchor::accept` (tested in `palisade-proto`):
+The rules, from `TrustAnchor::accept` (tested in `palisade-proto` and `palisade-agent`):
 
 - A key that is not in the current trust set is not trusted, whatever signed it. Removal from
   the set is the revocation.
@@ -259,9 +269,6 @@ The rules, from `TrustAnchor::accept` (tested in `palisade-proto`):
 - A bad or mislabelled signature from a known key rejects the whole set (tampering, not noise).
 - When signature checks fail, the agent keeps its current policy and trust set. It never relaxes
   enforcement because something could not be verified (ADR 0018).
-
-The agent does not use the trust set yet (#220, #223). Until it does, none of the containment
-steps that depend on agents accepting a trust set take effect on endpoints.
 
 ## Communication template
 
@@ -303,7 +310,44 @@ Contact: <incident lead>
 
 ## Rehearsal
 
-Not yet done. #224 requires this runbook to be rehearsed once in the lab, with notes committed
-here. That needs the `pal pki` commands (#15) and an agent that uses the trust set (#220, #223).
-Until then, the parts that exist can be exercised through the `palisade-proto` tests named
-above.
+### Automated lab rehearsal (2026-12-02, #224)
+
+Rehearsed end-to-end through the real `pal pki` binary and agent/verifier stack in CI:
+
+- **Full compromise and emergency rotation**
+  (`crates/palisade-cli/tests/pki.rs::key_compromise_runbook_rehearsal_end_to_end`):
+  1. Ran `pal pki root init --passphrase-file -` (stdin passphrase), verified `0600` key file
+     permissions on Unix and confirmed no passphrase or private key material appeared in output.
+  2. Ran `pal pki root sign-intermediate`, `pal pki keygen` (`policy-signing`, `unlock-token`),
+     and `pal pki root sign-trustset` to establish `trust_version = 1`. Confirmed device
+     certificates, policy bundles and unlock tokens verified against trust set v1.
+  3. Simulated server host compromise and ran
+     `pal pki emergency-rotate --scope issuing,policy,unlock` with `--previous-trust-set` and
+     `--compromised-issuing-cert`.
+  4. Verified containment and recovery:
+     - `TrustAnchor::accept` adopted `trust_version = 2` via chained endorsement and rejected
+       rollback to v1 (`Rejection::NotNewer`).
+     - `rustls::server::WebPkiClientVerifier` loaded `revocation-list.crl.der` and rejected the
+       compromised issuing CA's device certificate with `CertificateError::Revoked`, while
+       accepting a device certificate issued by the replacement issuing CA.
+     - Policy bundles signed by the compromised `policy-signing` key were rejected
+       (`SignatureError::NoTrustedSignature`), while bundles signed by the rotated key verified.
+     - Break-glass unlock tokens signed by the compromised `unlock-token` key were rejected
+       (`Rejection::UnknownKey`), while tokens signed by the rotated key verified.
+     - `emergency-rotation-report.json` recorded all revoked key IDs, the revoked issuing-CA
+       serial, replacement key IDs and `"force_device_renewal_campaign": true`.
+- **Planned dual-signed policy-signing rotation**
+  (`crates/palisade-cli/tests/pki.rs::dual_signed_policy_key_rotation_end_to_end`):
+  confirmed overlap trust sets (`--policy-key` + `--retiring-policy-key`) accept dual-signed
+  bundles on both lagging (v1) and updated (v2) agents, `Adoption::measure` gates retirement
+  until 100% of active devices report v2, and the retired key is rejected on v3.
+- **Continuous live renewal and fleet pin rotation**:
+  - `crates/palisade-agent/src/comms/tests/renewal.rs::simulated_ten_minute_live_renewal_completes_with_zero_dropped_checkins`
+    drove 20 continuous live mTLS check-ins across 3 forced 10-minute certificate renewal cycles
+    plus an agent restart with zero dropped check-ins and 4 distinct certificate generations.
+  - `crates/palisade-agent/src/comms/tests/rotation.rs::one_hundred_agents_keep_working_through_pin_rotation_and_restart`
+    verified 100 independently enrolled agents transitioning server CA pins with zero stranded
+    agents.
+- **Follow-ups noted from rehearsal:** wire automatic admin audit log entries for every
+  `pal pki` ceremony once #132 lands, and add a dedicated SoftHSM2 `cryptoki` adapter job when
+  a vetted PKCS#11 FFI crate is approved under `cargo vet`.
