@@ -242,6 +242,26 @@
         }
       ]
     },
+    "AutoPromote": {
+      "description": "When learned items are automatically materialised into allow rules\nthrough the recommendation guardrails (#69, #75).",
+      "oneOf": [
+        {
+          "const": "never",
+          "description": "Learned items enter the review queue only; never auto-promoted (the\ndefault).",
+          "type": "string"
+        },
+        {
+          "const": "daily",
+          "description": "Eligible learned items that pass every `#75` guardrail are promoted\nonce per day.",
+          "type": "string"
+        },
+        {
+          "const": "on_window_end",
+          "description": "Eligible learned items that pass every `#75` guardrail are promoted\nwhen the learning window ends.",
+          "type": "string"
+        }
+      ]
+    },
     "Cadence": {
       "description": "When the agent refreshes a probed fact (#33, #329). The result is cached\nin the context until then.",
       "oneOf": [
@@ -1725,10 +1745,34 @@
         }
       ]
     },
+    "ImplicitBaselineOnEnforce": {
+      "description": "Whether files on a device become visible, time-bounded device-local allows\nwhen the device transitions into `enforce` mode (#69).",
+      "oneOf": [
+        {
+          "const": "none",
+          "description": "No implicit device-local allows are created (the default).",
+          "type": "string"
+        },
+        {
+          "const": "existing_at_install",
+          "description": "Files present at the initial inventory scan (#60) and unchanged since\nbecome visible, time-bounded device-local allows.",
+          "type": "string"
+        },
+        {
+          "const": "seen_during_learning",
+          "description": "Files observed and learned during the learning window become visible,\ntime-bounded device-local allows.",
+          "type": "string"
+        }
+      ]
+    },
     "LearningScope": {
       "additionalProperties": false,
       "description": "What a learning window learns from. Every filter is optional, and the\nfilters that are set must all hold. Any one trigger is enough: with any\ntrigger set, learning starts only once one fires, and lasts\n`post_trigger_secs`.",
       "properties": {
+        "auto_promote": {
+          "$ref": "#/$defs/AutoPromote",
+          "description": "When learned items are automatically promoted to allow rules through\nthe recommendation guardrails (#69, #75). Default `never`."
+        },
         "capture_modules": {
           "description": "Also learn the libraries a learned process loads, so an allowed\nprogram does not have its own libraries blocked. Unset means `true`.",
           "type": "boolean"
@@ -2274,6 +2318,17 @@
             "null"
           ]
         },
+        "implicit_baseline_on_enforce": {
+          "$ref": "#/$defs/ImplicitBaselineOnEnforce",
+          "description": "Whether files present at install or seen during learning become\nvisible, time-bounded device-local allows when transitioning to\n`enforce` (#69). Default `none`."
+        },
+        "initial_learning_hours": {
+          "description": "Hours a newly enrolled device stays in `learning` before entering\nthe policy's base `mode` (#69): `0` (the default) disables initial\nlearning; at most 2160 (90 days).",
+          "format": "uint32",
+          "maximum": 2160,
+          "minimum": 0,
+          "type": "integer"
+        },
         "learning": {
           "anyOf": [
             {
@@ -2401,6 +2456,10 @@
             }
           ],
           "description": "A weaker base mode for a limited time (#69): `learning` or `audit`\nfrom `from` until `until`, after which the device returns to `mode`\nby itself, offline too. Unset means none."
+        },
+        "wait_for_baseline": {
+          "description": "Whether leaving initial learning waits for the device's initial\nbaseline inventory scan (#60) to finish. Default `true`.",
+          "type": "boolean"
         }
       },
       "type": "object"

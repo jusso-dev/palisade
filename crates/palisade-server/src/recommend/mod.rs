@@ -44,6 +44,7 @@ pub(crate) use catalogue::select_template;
 pub mod change;
 pub mod draft;
 pub mod guard;
+pub mod promote;
 pub mod review;
 pub mod routes;
 

@@ -419,6 +419,9 @@ struct TrackedProcess {
     token: Arc<super::tree::TokenFacts>,
     user: Option<User>,
     learned_revision: Option<u64>,
+    /// True when this process or a tracked ancestor had a masquerade score at
+    /// or above [`MASQUERADE_THRESHOLD`] (#55, #69).
+    masquerading: bool,
 }
 
 /// Result of evaluating one [`TelemetryEvent`].
@@ -637,26 +640,35 @@ impl ExecutionEvaluator {
             learning: None,
         };
 
-        // Feed learning recorder with full bridged facts (#70).
+        // Feed learning recorder with full bridged facts (#70) and masquerade
+        // gating (#55, #69).
         let mut learned_revision = None;
         let mut ancestors = Vec::new();
+        let mut parent_masquerading = false;
+        if !process.unresolved_creator
+            && let Some(key) = process.creator.as_ref().or_else(|| ancestry.first())
+            && let Some(parent) = self
+                .processes
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get(key)
+        {
+            parent_masquerading = parent.masquerading;
+            ancestors = std::iter::once(&parent.image_path)
+                .chain(&parent.ancestors)
+                .take(palisade_core::platform::MAX_ANCESTRY)
+                .cloned()
+                .collect();
+        }
+        let self_masquerade = identity.as_ref().map(|id| id.masquerade.score);
+        let masquerading =
+            parent_masquerading || self_masquerade.is_some_and(|s| s >= MASQUERADE_THRESHOLD);
+        let effective_masquerade_score = if masquerading {
+            Some(self_masquerade.unwrap_or(0).max(MASQUERADE_THRESHOLD))
+        } else {
+            self_masquerade
+        };
         if let Some(learning) = &self.learning {
-            // Follow the observed creator when it differs from the recorded
-            // parent. Each process retains this chain after its ancestors exit.
-            if !process.unresolved_creator
-                && let Some(key) = process.creator.as_ref().or_else(|| ancestry.first())
-                && let Some(parent) = self
-                    .processes
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .get(key)
-            {
-                ancestors = std::iter::once(&parent.image_path)
-                    .chain(&parent.ancestors)
-                    .take(palisade_core::platform::MAX_ANCESTRY)
-                    .cloned()
-                    .collect();
-            }
             let obs = Observation {
                 object_type: ObjectType::Executable,
                 facts: bridged.facts.clone(),
@@ -664,6 +676,7 @@ impl ExecutionEvaluator {
                 user_sid: process.token.user_sid.clone(),
                 ancestors: Some(ancestors.iter().map(ToString::to_string).collect()),
                 loaded_by_learned: false,
+                masquerade_score: effective_masquerade_score,
                 at,
             };
             let (status, learned) = learning.record(&view, &obs, || {
@@ -681,6 +694,7 @@ impl ExecutionEvaluator {
                 token: Arc::new(process.token.clone()),
                 user: user.clone(),
                 learned_revision,
+                masquerading,
             },
         );
 
@@ -817,10 +831,17 @@ impl ExecutionEvaluator {
             None
         };
 
-        let (_identity, bridged, decision) =
+        let (identity, bridged, decision) =
             self.resolve_and_evaluate(&active, path, pe_hint, object_type, &context, &view);
 
         if let Some(learning) = &self.learning {
+            let self_masquerade = identity.as_ref().map(|id| id.masquerade.score);
+            let proc_masquerading = tracked.as_ref().is_some_and(|p| p.masquerading);
+            let effective_masquerade_score = if proc_masquerading {
+                Some(self_masquerade.unwrap_or(0).max(MASQUERADE_THRESHOLD))
+            } else {
+                self_masquerade
+            };
             let obs = Observation {
                 object_type,
                 facts: bridged.facts.clone(),
@@ -828,6 +849,7 @@ impl ExecutionEvaluator {
                 loaded_by_learned: tracked.as_ref().is_some_and(|p| {
                     p.learned_revision == Some(view.revision) && user_sid == p.token.user_sid
                 }),
+                masquerade_score: effective_masquerade_score,
                 user_sid,
                 ancestors: tracked.as_ref().map(|p| {
                     std::iter::once(&p.image_path)
@@ -938,6 +960,7 @@ impl ExecutionEvaluator {
         // needs a content identity for upload and fresh location evidence.
         let mut initial = Tiers::only(Tier::Stat);
         if collecting {
+            initial.insert(Tier::Classify);
             initial.insert(Tier::Hash);
             initial.insert(Tier::Context);
             if snap
@@ -949,7 +972,6 @@ impl ExecutionEvaluator {
                 .as_ref()
                 .is_some_and(|scope| scope.signed_only)
             {
-                initial.insert(Tier::Classify);
                 initial.insert(Tier::Trust);
             }
         }

@@ -505,15 +505,36 @@ pub fn mode_options(mode: Mode) -> impl Strategy<Value = super::ModeOptions> {
         // At least the longest check-in interval the generator uses.
         proptest::option::of(604_800u32..=2_592_000),
         time_box(mode),
+        prop_oneof![
+            Just(0u32),
+            1u32..=super::mode::limits::INITIAL_LEARNING_HOURS_MAX
+        ],
+        any::<bool>(),
+        prop_oneof![
+            Just(super::ImplicitBaselineOnEnforce::None),
+            Just(super::ImplicitBaselineOnEnforce::ExistingAtInstall),
+            Just(super::ImplicitBaselineOnEnforce::SeenDuringLearning),
+        ],
     )
         .prop_map(
-            |(mode_by_type, mode_disconnected, disconnected_after_secs, time_box)| {
+            |(
+                mode_by_type,
+                mode_disconnected,
+                disconnected_after_secs,
+                time_box,
+                initial_learning_hours,
+                wait_for_baseline,
+                implicit_baseline_on_enforce,
+            )| {
                 super::ModeOptions {
                     mode_by_type,
                     mode_disconnected,
                     disconnected_after_secs,
                     time_box,
                     learning: None,
+                    initial_learning_hours,
+                    wait_for_baseline,
+                    implicit_baseline_on_enforce,
                 }
             },
         )

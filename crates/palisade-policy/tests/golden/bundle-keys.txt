@@ -627,6 +627,14 @@
 623 allowed 2
 624 exclude_paths 2
 625 require_user_notice 2
+626 initial_learning_hours 2
+627 wait_for_baseline 2
+628 implicit_baseline_on_enforce 2
+629 existing_at_install 2
+630 seen_during_learning 2
+631 auto_promote 2
+632 daily 2
+633 on_window_end 2
 -1 description 1
 -2 hidden 1
 -3 category_path 1

@@ -256,6 +256,7 @@ fn every_cause_has_a_name_and_the_log_sink_accepts_events() {
         ModeCause::TimeBoxStarted,
         ModeCause::TimeBoxEnded,
         ModeCause::TimeBoxHeld,
+        ModeCause::InitialLearningEnded,
     ]
     .iter()
     .map(|c| c.as_str())
@@ -267,7 +268,8 @@ fn every_cause_has_a_name_and_the_log_sink_accepts_events() {
             "policy_changed",
             "time_box_started",
             "time_box_ended",
-            "time_box_held"
+            "time_box_held",
+            "initial_learning_ended",
         ]
     );
     assert!(LogModeSink.emit(ModeEvent {
@@ -361,4 +363,219 @@ async fn the_timer_survives_unrelated_events_and_lag_forgets_trusted_time() {
     assert_eq!(controller.trusted_now(), None);
     stop_tx.send_replace(Some(tokio::time::Instant::now()));
     run.await.unwrap().unwrap();
+}
+
+#[test]
+fn initial_learning_waits_for_baseline_and_transitions_once_scan_completes() {
+    let (state, sink, c) = controller();
+    let mut p = policy(None);
+    p.mode_options.initial_learning_hours = 2;
+    p.mode_options.wait_for_baseline = true;
+
+    c.set_enrolled_at(T0);
+    c.set_baseline_complete(false);
+    c.anchor(server_time(T0));
+
+    // Device starts in Learning for 2 hours.
+    assert_eq!(c.apply(&p, 1, now(&state)), Health::Healthy);
+    assert_eq!(c.device_state().mode, Mode::Learning);
+    assert!(!c.waiting_for_baseline());
+    assert_eq!(c.report().unwrap().until, Some(server_time(T0 + 7_200)));
+    assert_eq!(sink.take()[0].new, Mode::Learning);
+
+    // 2 hours pass, baseline scan still running -> waits in Learning and health
+    // reports WaitingForBaseline.
+    advance(&state, 7_200);
+    let h = c.apply(&p, 1, now(&state));
+    assert!(
+        matches!(&h, Health::Degraded(m) if m.starts_with("WaitingForBaseline")),
+        "{h:?}"
+    );
+    assert_eq!(c.device_state().mode, Mode::Learning);
+    assert!(c.waiting_for_baseline());
+    assert!(sink.take().is_empty());
+
+    // Initial baseline scan completes -> next tick transitions to Enforce.
+    c.set_baseline_complete(true);
+    assert_eq!(c.apply(&p, 1, now(&state)), Health::Healthy);
+    assert_eq!(c.device_state().mode, Mode::Enforce);
+    assert!(!c.waiting_for_baseline());
+    let events = sink.take();
+    assert_eq!(events.len(), 1);
+    assert_eq!(
+        (events[0].old, events[0].new, events[0].cause),
+        (
+            Mode::Learning,
+            Mode::Enforce,
+            ModeCause::InitialLearningEnded
+        )
+    );
+    assert!(events[0].learning_ended);
+}
+
+#[test]
+fn initial_learning_without_wait_for_baseline_transitions_at_deadline() {
+    let (state, sink, c) = controller();
+    let mut p = policy(None);
+    p.mode_options.initial_learning_hours = 1;
+    p.mode_options.wait_for_baseline = false;
+
+    c.set_enrolled_at(T0);
+    c.set_baseline_complete(false);
+    c.anchor(server_time(T0));
+    assert_eq!(c.apply(&p, 1, now(&state)), Health::Healthy);
+    assert_eq!(c.device_state().mode, Mode::Learning);
+    sink.take();
+
+    advance(&state, 3_600);
+    assert_eq!(c.apply(&p, 1, now(&state)), Health::Healthy);
+    assert_eq!(c.device_state().mode, Mode::Enforce);
+    assert!(!c.waiting_for_baseline());
+    assert_eq!(sink.take()[0].cause, ModeCause::InitialLearningEnded);
+}
+
+#[test]
+fn implicit_baseline_on_enforce_materialises_visible_expiring_allows() {
+    use crate::inventory::entry::{Discovery, EntryKey, IdentitySummary, InvEntry};
+    use crate::inventory::files::InventoryFiles;
+    use crate::inventory::store::{InventoryStore as _, MemoryStore};
+    use palisade_policy::mode::implicit_baseline::LocalAllowOrigin;
+    use palisade_policy::model::ImplicitBaselineOnEnforce;
+
+    let sha = |b: u8| format!("{b:02x}").repeat(32);
+
+    // Prepare an inventory store with:
+    // 1. unchanged file from initial scan -> eligible for ExistingAtInstall
+    // 2. modified file from initial scan -> NOT eligible
+    // 3. file created after install -> NOT eligible
+    let inv_store = Arc::new(Mutex::new(MemoryStore::default()));
+    {
+        let mut s = inv_store.lock().unwrap();
+        let make = |n: u8, path: &str, disc: Discovery, modified: bool| {
+            let mut e = InvEntry::new(
+                EntryKey {
+                    volume_serial: 1,
+                    file_id: [n; 16],
+                },
+                path.to_owned(),
+                UtcTime(T0 * 1_000_000),
+                disc,
+            );
+            e.stale = false;
+            if modified {
+                e.last_modified = Some(UtcTime((T0 + 60) * 1_000_000));
+            }
+            e.identity = Some(IdentitySummary {
+                executable_content: Some(true),
+                sha256: Some(sha(n)),
+                size: Some(1024),
+                ..IdentitySummary::default()
+            });
+            e
+        };
+        s.put(make(
+            1,
+            r"C:\Program Files\Legacy\unchanged.exe",
+            Discovery::InitialScan,
+            false,
+        ))
+        .unwrap();
+        s.put(make(
+            2,
+            r"C:\Program Files\Legacy\modified.exe",
+            Discovery::InitialScan,
+            true,
+        ))
+        .unwrap();
+        s.put(make(
+            3,
+            r"C:\Program Files\Legacy\post_install.exe",
+            Discovery::Change,
+            false,
+        ))
+        .unwrap();
+    }
+    let inv_files = InventoryFiles::new(inv_store);
+
+    // 1) ExistingAtInstall
+    let (state, _, c) = controller();
+    let files_src = inv_files.clone();
+    c.set_existing_at_install_source(Arc::new(move || files_src.existing_at_install_candidates()));
+    c.set_local_allow_ttl_secs(Some(30 * 86_400));
+    c.set_enrolled_at(T0);
+    c.set_baseline_complete(true);
+    c.anchor(server_time(T0));
+
+    let mut p = policy(None);
+    p.mode_options.initial_learning_hours = 1;
+    p.mode_options.implicit_baseline_on_enforce = ImplicitBaselineOnEnforce::ExistingAtInstall;
+
+    assert_eq!(c.apply(&p, 5, now(&state)), Health::Healthy);
+    assert_eq!(c.device_state().mode, Mode::Learning);
+    assert!(c.local_allows().is_empty());
+
+    // Transition to Enforce materialises only unchanged initial-scan file.
+    advance(&state, 3_600);
+    assert_eq!(c.apply(&p, 5, now(&state)), Health::Healthy);
+    assert_eq!(c.device_state().mode, Mode::Enforce);
+    assert_eq!(c.local_allows().len(), 1);
+    assert!(c.is_locally_allowed(&sha(1)).is_some());
+    assert!(c.is_locally_allowed(&sha(2)).is_none());
+    assert!(c.is_locally_allowed(&sha(3)).is_none());
+
+    let reg = c.exception_register();
+    assert_eq!(reg.len(), 1);
+    assert!(reg[0].visible);
+    assert!(reg[0].active);
+    assert!(!reg[0].expired);
+    assert_eq!(reg[0].origin, LocalAllowOrigin::ExistingAtInstall);
+    assert_eq!(reg[0].expires_at, T0 + 3_600 + 30 * 86_400);
+    assert!(reg[0].review_by > reg[0].created_at && reg[0].review_by <= reg[0].expires_at);
+
+    // After expiry, no longer active.
+    advance(&state, 30 * 86_400);
+    assert!(c.is_locally_allowed(&sha(1)).is_none());
+    let expired_reg = c.exception_register();
+    assert!(expired_reg[0].expired);
+    assert!(!expired_reg[0].active);
+
+    // 2) SeenDuringLearning
+    let (state2, _, c2) = controller();
+    c2.set_learned_source(Arc::new(move || {
+        vec![BaselineCandidate {
+            sha256: sha(9),
+            path: r"C:\Program Files\App\learned.exe".to_owned(),
+            existing_at_install: false,
+            unchanged: true,
+        }]
+    }));
+    c2.set_enrolled_at(T0);
+    c2.set_baseline_complete(true);
+    c2.anchor(server_time(T0));
+    let mut p2 = policy(None);
+    p2.mode_options.initial_learning_hours = 1;
+    p2.mode_options.implicit_baseline_on_enforce = ImplicitBaselineOnEnforce::SeenDuringLearning;
+    c2.apply(&p2, 6, now(&state2));
+    advance(&state2, 3_600);
+    c2.apply(&p2, 6, now(&state2));
+    let reg2 = c2.exception_register();
+    assert_eq!(reg2.len(), 1);
+    assert_eq!(reg2[0].sha256, sha(9));
+    assert_eq!(reg2[0].origin, LocalAllowOrigin::SeenDuringLearning);
+    assert!(reg2[0].visible);
+
+    // 3) None creates no allows.
+    let (state3, _, c3) = controller();
+    c3.set_existing_at_install_source(Arc::new(move || inv_files.existing_at_install_candidates()));
+    c3.set_enrolled_at(T0);
+    c3.set_baseline_complete(true);
+    c3.anchor(server_time(T0));
+    let mut p3 = policy(None);
+    p3.mode_options.initial_learning_hours = 1;
+    p3.mode_options.implicit_baseline_on_enforce = ImplicitBaselineOnEnforce::None;
+    c3.apply(&p3, 7, now(&state3));
+    advance(&state3, 3_600);
+    c3.apply(&p3, 7, now(&state3));
+    assert!(c3.local_allows().is_empty());
+    assert!(c3.exception_register().is_empty());
 }

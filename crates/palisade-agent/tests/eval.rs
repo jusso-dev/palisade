@@ -903,3 +903,108 @@ fn check_scoped_window(duration: u32) {
     assert_eq!(learning.location.as_str(), "denied_user_profile");
     assert_eq!(learning.ancestry.as_slice()[0].as_str(), SETUP);
 }
+
+#[test]
+fn masquerading_process_and_its_children_and_modules_are_refused_by_learning() {
+    use palisade_agent::learning::{LearningRecorder, Limits, Observed};
+    use palisade_agent::mode::TrustedTime;
+    use palisade_agent::pipeline::intake::channel;
+    use palisade_agent::telemetry::output::{ImageKind, ImageLoad};
+    use palisade_core::platform::{MonotonicTime, ProcessKey, UtcTime};
+    use palisade_policy::learning::NotLearnedReason;
+    use palisade_policy::model::Mode;
+
+    let rsa_p7 = fixture("rsa2048-sha256.p7");
+    let rsa_root = embedded_root(&rsa_p7);
+    let img = signed_image(&rsa_p7);
+    let mut child_img = img.clone();
+    child_img.extend_from_slice(b"child-distinct");
+    let dll_img = signed_image(&fixture("p384-sha384.p7"));
+    let dll_root = embedded_root(&fixture("p384-sha384.p7"));
+
+    let doc = PolicyBuilder::new().mode(Mode::Learning).build();
+    let dir = TempDir::new("masquerade-learn");
+    let cache = activate_policy(dir.path(), doc, 3);
+
+    // Double extension (`invoice.pdf.exe`) on a PE triggers masquerade score >= 50.
+    let masq_path = r"C:\Program Files\App\invoice.pdf.exe";
+    let child_path = r"C:\Program Files\App\helper.exe";
+    let dll_path = r"C:\Program Files\App\plugin.dll";
+    let mut ident = SyntheticFileIdentifier::new();
+    ident.add(masq_path, img, Some(rsa_root.clone()));
+    ident.add(child_path, child_img, Some(rsa_root));
+    ident.add(dll_path, dll_img, Some(dll_root));
+
+    let clock = Arc::new(TestClock {
+        utc: Y2030_MICROS,
+        mono: AtomicU64::new(1_000_000),
+    });
+    let trusted = Arc::new(TrustedTime::new());
+    trusted.anchor(
+        Timestamp::from_unix_micros(Y2030_MICROS).unwrap(),
+        MonotonicTime(1_000_000),
+    );
+    let (intake, _outlet) = channel(64, 64);
+    let learning = Arc::new(LearningRecorder::new(Arc::new(intake), Limits::default()));
+    let eval = ExecutionEvaluator::new(
+        cache,
+        Arc::new(ident),
+        clock,
+        VolumeMap::new(),
+        PathVariables::new().with(
+            palisade_policy::facts::PathVariable::ProgramFiles,
+            &[r"C:\Program Files"],
+        ),
+    )
+    .with_trusted_time(trusted)
+    .with_learning(Arc::clone(&learning));
+
+    let masq_key = ProcessKey {
+        pid: 400,
+        created: UtcTime(Y2030_MICROS),
+    };
+    let masq_proc = ProcInfo::new(masq_key, 4, masq_path.to_owned());
+    let out = eval.evaluate_event(&TelemetryEvent::ProcessStart {
+        process: Box::new(masq_proc),
+        ancestry: vec![],
+    });
+    assert_eq!(
+        out.learning,
+        Some(Observed::NotLearned(NotLearnedReason::Masquerade))
+    );
+    assert!(learning.learned_candidates().is_empty());
+
+    // A child process spawned by the masquerading process is also refused.
+    let child_key = ProcessKey {
+        pid: 401,
+        created: UtcTime(Y2030_MICROS + 100),
+    };
+    let child_proc = ProcInfo::new(child_key, 400, child_path.to_owned());
+    let child_out = eval.evaluate_event(&TelemetryEvent::ProcessStart {
+        process: Box::new(child_proc),
+        ancestry: vec![masq_key],
+    });
+    assert_eq!(
+        child_out.learning,
+        Some(Observed::NotLearned(NotLearnedReason::Masquerade))
+    );
+
+    // A library loaded by the masquerading process is also refused.
+    let dll_out = eval.evaluate_event(&TelemetryEvent::ImageLoad(ImageLoad {
+        time: UtcTime(Y2030_MICROS + 200),
+        process: Some(masq_key),
+        kind: ImageKind::Library,
+        image_path: dll_path.to_owned(),
+        image_path_normalised: Some(dll_path.to_owned()),
+        base: 0x1000,
+        size: 4096,
+        checksum: 0,
+        time_date_stamp: 0,
+        user: None,
+    }));
+    assert_eq!(
+        dll_out.learning,
+        Some(Observed::NotLearned(NotLearnedReason::Masquerade))
+    );
+    assert!(learning.learned_candidates().is_empty());
+}
