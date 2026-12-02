@@ -184,6 +184,7 @@ impl CacheSetup {
 /// The policy that decides, with what is known about it.
 #[derive(Debug)]
 pub struct Active {
+    pub(crate) learning_activation: Option<crate::learning::LearningActivation>,
     pub(crate) file_signing: Option<Box<SignatureSettings>>,
     diagnostic_window: Option<palisade_policy::model::diagnostics::DiagnosticWindow>,
     engine: Engine,
@@ -217,6 +218,7 @@ impl Active {
         });
         let counters = engine.snapshot().evaluator().counters();
         Self {
+            learning_activation: None,
             engine,
             counters,
             load: match which {
@@ -1046,9 +1048,13 @@ impl PolicyCache {
             bundle: plan.bundle,
             signed: plan.signed,
         };
-        let prev = self
-            .active
-            .swap(Arc::new(compiled.into_active(load, candidate.clone_file())));
+        let mut active = compiled.into_active(load, candidate.clone_file());
+        // A restart, fallback or same-version repair cannot attest that an
+        // earlier trigger never fired. Only a signed advance starts a witness.
+        if plan.signed && plan.bundle.version > record.floor() {
+            active.learning_activation = Some(crate::learning::LearningActivation::new(now));
+        }
+        let prev = self.active.swap(Arc::new(active));
         if let Some(final_report) = prev.hit_report(now) {
             if locked.pending_hits.len() >= MAX_PENDING_HIT_REPORTS {
                 locked.pending_hits.pop_front();
@@ -1388,6 +1394,7 @@ impl Compiled {
         }
         let counters = self.engine.snapshot().evaluator().counters();
         Active {
+            learning_activation: None,
             file_signing,
             diagnostic_window,
             engine: self.engine,

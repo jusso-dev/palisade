@@ -1163,6 +1163,8 @@ fn learning() -> BoxedStrategy<Learning> {
         of(any::<u64>()),
         any::<bool>(),
         of(token()),
+        of((timestamp(), any::<u32>())
+            .prop_map(|(at, index)| LearningTriggerEvidence { at, index })),
     )
         .prop_map(
             |(
@@ -1176,6 +1178,7 @@ fn learning() -> BoxedStrategy<Learning> {
                 rev,
                 written_by_window_process,
                 denied_location_exception,
+                trigger,
             )| Learning {
                 status,
                 learn_as,
@@ -1187,6 +1190,7 @@ fn learning() -> BoxedStrategy<Learning> {
                 window_revision: rev,
                 written_by_window_process,
                 denied_location_exception,
+                trigger,
             },
         )
         .boxed()

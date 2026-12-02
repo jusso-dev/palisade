@@ -118,6 +118,7 @@ fn view<'a>(s: &'a Snapshot, st: &'a DeviceState, now: Option<i64>) -> PolicyVie
         state: st,
         revision: 4,
         bundle_hash: None,
+        activation: None,
         trusted_now: now,
     }
 }

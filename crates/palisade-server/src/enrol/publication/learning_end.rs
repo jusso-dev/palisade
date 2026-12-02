@@ -77,7 +77,9 @@ pub(in crate::enrol) async fn end_learning(
         &base,
         req.base_hash,
         now,
-        crate::learning::close_review::Trigger::OperatorClose,
+        crate::learning::close_review::Trigger::OperatorClose {
+            published_at: locked.published_at,
+        },
     )
     .await?;
     // Closing the time box preserves every rule and the signed governance digest.

@@ -207,6 +207,7 @@ fn learning_event(
         window_revision: Some(window_rev),
         written_by_window_process,
         denied_location_exception: None,
+        trigger: None,
     });
     e
 }

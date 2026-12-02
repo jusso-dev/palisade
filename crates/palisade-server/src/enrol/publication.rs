@@ -228,6 +228,7 @@ pub(crate) fn group_operator(
 
 #[derive(sqlx::FromRow)]
 struct LockedBase {
+    published_at: i64,
     require_readiness_for_enforce: bool,
     readiness_gate_revision: i64,
     version: i64,
@@ -254,7 +255,7 @@ async fn lock_group(
     // Read receipts after locking to see a concurrent winner at READ COMMITTED.
     let base = sqlx::query_as(
         "SELECT g.require_readiness_for_enforce, COALESCE(g.readiness_gate_revision, 0) AS readiness_gate_revision,
-                p.version, p.bundle_hash, p.envelope FROM palisade.computer_group g
+                p.version, p.bundle_hash, p.envelope, (extract(epoch from p.published_at)*1000000)::bigint AS published_at FROM palisade.computer_group g
          JOIN palisade.published_policy p ON p.tenant_id = g.tenant_id AND p.group_id = g.id
          WHERE g.tenant_id = $1 AND g.id = $2 FOR UPDATE OF g, p",
     )

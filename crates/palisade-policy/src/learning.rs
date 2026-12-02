@@ -521,7 +521,17 @@ impl CompiledScope {
     /// `%SYSTEM32%` is not known, fires nothing.
     #[must_use]
     pub fn fires(&self, event: TriggerEvent<'_>, variables: &PathVariables) -> bool {
-        self.triggers.iter().any(|t| match (t, event) {
+        self.matching_trigger(event, variables).is_some()
+    }
+
+    /// Index of the first matching trigger in the validated signed scope.
+    #[must_use]
+    pub fn matching_trigger(
+        &self,
+        event: TriggerEvent<'_>,
+        variables: &PathVariables,
+    ) -> Option<usize> {
+        self.triggers.iter().position(|t| match (t, event) {
             (CompiledTrigger::ProcessStart(c), TriggerEvent::ProcessStart(p))
             | (CompiledTrigger::PathWrite(c), TriggerEvent::PathWrite(p)) => {
                 matches(c, p, variables) == Tri::Match

@@ -1090,6 +1090,16 @@ fn rejected_bundles_leave_the_policy_and_the_files_alone() {
     assert_eq!(record_of(dir.path()).record(), record_before);
     assert!(s.read(CacheFile::Pending).unwrap().is_none());
 
+    assert!(c.current().learning_activation.is_some());
+    let restarted = cache(dir.path());
+    restarted.load_startup(ts(T0));
+    assert!(restarted.current().learning_activation.is_none());
+    assert_eq!(
+        restarted.activate(&signed(2), ts(T0)).unwrap(),
+        Activated::AlreadyCurrent
+    );
+    assert!(restarted.current().learning_activation.is_none());
+
     // The running bundle again is a no-op.
     assert_eq!(
         c.activate(&signed(2), ts(T0)).unwrap(),

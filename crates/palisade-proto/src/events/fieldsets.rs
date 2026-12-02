@@ -1298,6 +1298,23 @@ pub struct Learning {
         deserialize_with = "present"
     )]
     pub denied_location_exception: Option<Token>,
+    /// First witnessed trigger for this signed bundle on this device. Since 1.10.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    pub trigger: Option<LearningTriggerEvidence>,
+}
+
+/// The recorder's first match, evaluated with the device's path variables and trusted clock.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct LearningTriggerEvidence {
+    /// Exact process creation or positive file-write timestamp.
+    pub at: super::Timestamp,
+    /// Zero-based index in the active signed Learning scope's ordered triggers.
+    pub index: u32,
 }
 
 // ---------------------------------------------------------------------------

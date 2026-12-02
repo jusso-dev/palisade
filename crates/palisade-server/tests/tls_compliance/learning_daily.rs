@@ -114,16 +114,11 @@ async fn daily_learning_workers_review_late_observations_once() {
         .await
         .unwrap();
     tx.commit().await.unwrap();
-    let other = signed_fixture(
-        &stack,
-        tenant,
-        sibling,
-        3,
-        now,
-        window_document(group, &window, "daily"),
-    );
+    let mut sibling_doc = window_document(group, &window, "daily");
+    sibling_doc["policy"]["mode_options"]["learning"]["triggers"] = json!(["install_detected"]);
+    let other = signed_fixture(&stack, tenant, sibling, 3, now, sibling_doc);
     pg.publish(tenant, sibling, &other, seen).await.unwrap();
-    j.upload(j.learned(16, &other, seen)).await;
+    j.upload(j.triggered(16, &other, seen, seen)).await;
     let (device, mtls) = enroll_test_device(&keys, admin, &keys.operator_token, group, 38).await;
     let mut moved = Journal {
         device,
@@ -178,7 +173,34 @@ async fn daily_learning_workers_review_late_observations_once() {
     pg.publish(tenant, group, &conditional, closed_at)
         .await
         .unwrap();
+    let opening = closed_at;
     j.upload(j.learned(3, &conditional, closed_at)).await;
+    j.upload(j.triggered(27, &conditional, closed_at, closed_at))
+        .await;
+    moved
+        .upload(moved.learned(28, &conditional, closed_at))
+        .await;
+
+    // Two different openings on the same member and digest are ambiguous,
+    // including when the conflicting item itself was held by the recorder.
+    let later_opening = Timestamp::from_unix_micros(closed_at.unix_micros() + 1).unwrap();
+    *clock.0.lock().unwrap() = later_opening;
+    moved
+        .upload(moved.triggered(29, &conditional, closed_at, closed_at))
+        .await;
+    let mut conflict = moved.triggered(30, &conditional, later_opening, later_opening);
+    conflict["learning"]["status"] = json!("not_learned");
+    conflict["learning"]["reason"] = json!("unknown_location");
+    conflict["learning"]
+        .as_object_mut()
+        .unwrap()
+        .remove("learn_as");
+    moved.upload(conflict).await;
+    // Let the first pass see both items, independent of their upload order.
+    let closed_at = later_opening;
+    let mut before_publication = j.triggered(31, &conditional, seen, closed_at);
+    before_publication["learning"]["first_seen"] = json!(closed_at);
+    j.upload(before_publication).await;
 
     // Initial learning and a later time box are two disjoint signed intervals.
     // The journal supplies neither a baseline-wait receipt nor a grant in the gap.
@@ -259,7 +281,7 @@ async fn daily_learning_workers_review_late_observations_once() {
         files.sort_unstable();
         files
     };
-    assert_eq!(files(&items), [10, 11, 14, 21]);
+    assert_eq!(files(&items), [10, 11, 14, 21, 27]);
     let mut entries = vec![];
     for item in &mut items {
         assert_eq!(item.destination.group, Some(group));
@@ -305,7 +327,9 @@ async fn daily_learning_workers_review_late_observations_once() {
     let mut timed_deny = j.learned(20, &daily, seen);
     timed_deny["user"] = json!({"sid":"S-1-5-18"});
     j.upload(timed_deny).await;
-    let late = j.upload(j.learned(12, &daily, seen)).await;
+    let late = j
+        .upload(j.triggered(12, &conditional, opening, closed_at))
+        .await;
     let retry = send(j.mtls.clone(), agent, &crate::events::upload(&[late]))
         .await
         .unwrap();
@@ -336,7 +360,7 @@ async fn daily_learning_workers_review_late_observations_once() {
     let (node, _, _) = start_with_db(&path, clock.clone(), Some(&db)).await;
     wait_for_pass(&db, tenant, group, day).await;
     let items = reviews.all_items(tenant).await.unwrap();
-    assert_eq!(files(&items), [10, 11, 12, 14, 21, 24, 25]);
+    assert_eq!(files(&items), [10, 11, 12, 14, 21, 24, 25, 27]);
     for item in &items {
         assert_eq!(
             reviews

@@ -118,14 +118,15 @@ impl Reconnect<'_> {
             return Ok(tx);
         };
         let deadline = window.until.0.saturating_mul(1_000_000);
-        // The item does not date an initial-learning completion or a conditional
-        // trigger. Only an unambiguous group time box authorizes this intake.
+        // Initial learning shares the expiry cause. A trigger proves only when
+        // collection opened, never which mode transition ended it.
         if window.mode != Mode::Learning
             || !matches!(policy.mode, Mode::Audit | Mode::Enforce)
             || options.initial_learning_hours != 0
-            || !options.learning.as_ref().is_some_and(|l| {
-                l.auto_promote == AutoPromote::OnWindowEnd && l.triggers.is_empty()
-            })
+            || !options
+                .learning
+                .as_ref()
+                .is_some_and(|l| l.auto_promote == AutoPromote::OnWindowEnd)
             || deadline > self.now.unix_micros()
             || self
                 .membership_since

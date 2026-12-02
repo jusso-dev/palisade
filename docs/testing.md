@@ -2013,10 +2013,47 @@ expiry proof and resulting review changes commit together.
 Version-only transitions, missing historical envelopes and policies combining
 initial learning with a group window stay journal-only. Both expiry causes
 share a wire value, and observations do not identify which of two overlapping
-windows admitted a file. Conditional windows likewise need dated trigger evidence.
+windows admitted a file. A conditional trigger cannot disambiguate that mode transition.
 Operator-closed windows use their existing receipt. The opt-in foreground-agent
 closure test also leaves a signed group window installed through its real deadline
 and checks the resulting authenticated expiry proof.
+
+#### Conditional Learning observations
+
+Event schema 1.10 adds optional `learning.trigger`. Upgrade event readers before
+agents. Older journal rows retain their canonical encoding. Each witnessed
+item records the exact kernel timestamp of the first match and its zero-based
+index into the active signed bundle’s ordered trigger list. The device evaluates
+the match with its own resolved paths and user variables. A process-start or
+installer trigger requires an observed start and a verified final image path.
+A path-write trigger comes from a positive kernel write by an identified,
+tracked writer. Opens, renames and unresolved writers cannot attest a write.
+
+The recorder can vouch for the first match when this agent witnessed a signed
+activation above its previous version floor. Startup, fallback and same-version
+repair cannot establish whether a previous agent already opened the window.
+An event predating activation, an untrusted clock or a match later than the trusted
+processing second cannot supply a dated opening. Repeated matches keep the first
+deadline. Every item carries its own evidence through authenticated upload.
+
+Closure, offline expiry and Daily review require the opening and both sighting
+times to fit one device membership, the exact signed group digest and version,
+and a continuous Learning interval. A conditional item at the whole-second
+post-trigger deadline is already too late. Missing or conflicting openings,
+an out-of-range trigger index, clock-corrected or aggregated items, and
+observations after receipt stay in the journal. A peer’s trigger cannot
+qualify another device’s file. Operator closure also excludes an opening that
+could belong to initial learning or its baseline wait. Trigger evidence creates
+review proposals only.
+
+The portable evaluator tests feed process starts, Windows Installer and
+Kernel-File records through the stock evaluator. Mounted PostgreSQL tests
+exercise conditional evidence, expired and conflicting openings, missing
+proof, rollback, retry and late uploads. The foreground test exercises real
+enrolment, signed conditional policy adoption and expiry. On Windows with ETW
+access it starts the system `whoami.exe` and requires its exact digest in the
+review queue. macOS exercises the authenticated lifecycle and portable
+evaluator separately.
 
 #### Daily learning review
 
@@ -2033,9 +2070,9 @@ authenticated batch receipt time. An observation later than receipt stays
 ineligible on subsequent passes. Older rows use migration time as their latest
 possible receipt because the earlier schema lacked that timestamp. The signed policy must grant
 Learning through the observation, from initial learning, a time box or the base
-mode. Conditional triggers and time spent waiting solely for a baseline need
-dated device evidence that the current journal does not record. Those
-observations stay in the journal.
+mode. A conditional scope also requires the device’s dated trigger. Time
+spent waiting solely for baseline completion still lacks dated completion
+evidence and stays journal-only.
 
 Daily uses the same review intake as window closure. It checks the original
 policy at observation and the current destination's denies and guardrails.

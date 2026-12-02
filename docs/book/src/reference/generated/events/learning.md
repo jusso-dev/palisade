@@ -21,6 +21,7 @@ Appears at: `/learning`.
 | `location` | [`Token`](types.md#token) | yes |  |  | 1.5.0 | Where it was, for learning: `protected`, `protected_writable`, `per_user_programs`, `other`, `denied_*` or `unknown`. |
 | `reason` | [`Token`](types.md#token) | no |  |  | 1.5.0 | Why it was not learned: `denied_location`, `unknown_location`, `no_identity` or `over_limit`. |
 | `status` | [`LearningStatus`](types.md#learningstatus) | yes |  |  | 1.5.0 | Learned or not. |
+| `trigger` | [`LearningTriggerEvidence`](learning-trigger-evidence.md) | no |  |  | 1.10.0 | First witnessed trigger for this signed bundle on this device. Since 1.10. |
 | `window_revision` | integer | no |  | at least 0; format `uint64` | 1.5.0 | The policy revision whose learning window it was seen in. |
 | `written_by_window_process` | constant | no |  | always `true` | 1.9.0 | True when the file was captured as written by a scoped window or installer process tree rather than observed executing (#70). Since 1.9. |
 

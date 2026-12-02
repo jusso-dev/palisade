@@ -104,6 +104,13 @@ impl Journal {
         })
     }
 
+    fn triggered(&self, file: u8, base: &Published, at: Timestamp, seen: Timestamp) -> Value {
+        let mut event = self.learned(file, base, seen);
+        event["schema_version"] = json!("1.10.0");
+        event["learning"]["trigger"] = json!({"at":at, "index":0});
+        event
+    }
+
     async fn inventory_identities(&self, files: &[u8]) {
         let at = SystemClock.now();
         let entries: Vec<_> = files.iter().map(|file| json!({"op":"present",
@@ -324,14 +331,17 @@ async fn exercise(f: &pg_fixture::Fixture, binary: Option<&std::ffi::OsStr>) {
         } else {
             "on_window_end"
         };
-        signed_fixture(
-            &stack,
-            tenant,
-            target,
-            version,
-            now,
-            window_document(group, window, schedule),
-        )
+        let mut doc = window_document(group, window, schedule);
+        if version == 8 {
+            doc["policy"]["mode_options"]["learning"]["triggers"] = json!(["install_detected"]);
+            if binary.is_some() {
+                let image = r"%SYSTEM32%\whoami.exe";
+                doc["policy"]["mode_options"]["learning"]["triggers"] =
+                    json!([{"process_start":image}]);
+                doc["policy"]["mode_options"]["learning"]["paths"] = json!([image]);
+            }
+        }
+        signed_fixture(&stack, tenant, target, version, now, doc)
     };
     let writer_token = Some(writer.token.expose().as_str());
     let body_for = |published: &Published| json!({"base_hash":published.bundle_hash,"reason":"Pilot observation complete","ticket":"CHG-69"});
@@ -633,9 +643,11 @@ async fn exercise(f: &pg_fixture::Fixture, binary: Option<&std::ffi::OsStr>) {
             .await
             .unwrap();
         journal.decision(14, SystemClock.now()).await;
+        let opening = SystemClock.now();
+        journal.upload(journal.learned(15, &next, opening)).await;
         for file in [10, 11, 14] {
             journal
-                .upload(journal.learned(file, &next, SystemClock.now()))
+                .upload(journal.triggered(file, &next, opening, SystemClock.now()))
                 .await;
         }
         // Stop the reviewer after the item updates and before their audit commits.
@@ -684,6 +696,20 @@ async fn exercise(f: &pg_fixture::Fixture, binary: Option<&std::ffi::OsStr>) {
                 assert_eq!(item.revision, before.revision + 1);
             }
         }
+        let mut mixed = window_document(group, &window, "on_window_end");
+        mixed["policy"]["mode_options"]["initial_learning_hours"] = json!(1);
+        mixed["policy"]["mode_options"]["learning"]["triggers"] = json!(["install_detected"]);
+        let mixed = signed_fixture(&stack, tenant, group, 10, now, mixed);
+        pg.publish(tenant, group, &mixed, SystemClock.now())
+            .await
+            .unwrap();
+        let seen = SystemClock.now();
+        journal
+            .upload(journal.triggered(15, &mixed, seen, seen))
+            .await;
+        let closed = post(writer_token, &body_for(&mixed)).await;
+        assert_eq!(closed.status, 200);
+        assert_eq!(closed.json()["review_items"], json!([]));
     }
     if let Some(host) = &mut host {
         // Leave the last signed window installed through its real deadline.
@@ -696,6 +722,24 @@ async fn exercise(f: &pg_fixture::Fixture, binary: Option<&std::ffi::OsStr>) {
             .unwrap();
         let health = reported(&keys, admin, observer.token.expose(), host, 8).await;
         assert_eq!(health["mode"], "learning");
+        // Only Windows supplies live kernel process events. Exercise a harmless
+        // system executable and require its exact digest to reach review.
+        let native_hash = if cfg!(windows) {
+            let exe = std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap())
+                .join("System32")
+                .join("whoami.exe");
+            let hash = content_hash(&std::fs::read(&exe).unwrap());
+            assert!(
+                std::process::Command::new(exe)
+                    .output()
+                    .unwrap()
+                    .status
+                    .success()
+            );
+            Some(hash)
+        } else {
+            None
+        };
         tokio::time::timeout(Duration::from_secs(150), async {
             loop {
                 let proof: Option<i64> = sqlx::query_scalar(
@@ -718,6 +762,26 @@ async fn exercise(f: &pg_fixture::Fixture, binary: Option<&std::ffi::OsStr>) {
         })
         .await
         .expect("stock agent expiry did not reach review intake");
+        if let Some(hash) = native_hash {
+            use palisade_server::recommend::review::store::{PgReview, ReviewStore};
+            let reviews = PgReview::new(db.clone());
+            tokio::time::timeout(Duration::from_secs(100), async {
+                loop {
+                    if reviews
+                        .all_items(tenant)
+                        .await
+                        .unwrap()
+                        .iter()
+                        .any(|i| i.destination.group == Some(group) && i.files.contains(&hash))
+                    {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                }
+            })
+            .await
+            .expect("stock process-start trigger did not qualify its executable for review");
+        }
         assert_eq!(pg.published(tenant, group).await.unwrap(), Some(expiring));
     }
     drop(host);

@@ -50,11 +50,13 @@ async fn learning_expiry_pairs_each_member_and_accepts_late_batches_once() {
     let never = sign(1, defaults);
     let mut initial = doc.clone();
     initial["policy"]["mode_options"]["initial_learning_hours"] = json!(1);
+    initial["policy"]["mode_options"]["learning"]["triggers"] = json!(["install_detected"]);
     let ambiguous = sign(2, initial);
     let mut conditional = doc.clone();
     conditional["policy"]["mode_options"]["learning"]["triggers"] = json!(["install_detected"]);
-    let triggered = sign(3, conditional);
-    let base = sign(4, doc.clone());
+    let triggered = sign(3, conditional.clone());
+    conditional["policy"]["mode_options"]["learning"]["post_trigger_secs"] = json!(300);
+    let base = sign(4, conditional);
     for p in [&never, &ambiguous, &triggered, &base] {
         pg.publish(tenant, group, p, now).await.unwrap();
     }
@@ -75,10 +77,12 @@ async fn learning_expiry_pairs_each_member_and_accepts_late_batches_once() {
     let mut second = enroll(33).await;
     let seen = clock.now();
     for (journal, file) in [(&mut first, 10), (&mut second, 11)] {
-        journal.upload(journal.learned(file, &base, seen)).await;
+        journal
+            .upload(journal.triggered(file, &base, seen, seen))
+            .await;
     }
     for file in [7, 8] {
-        first.upload(first.learned(file, &base, seen)).await;
+        first.upload(first.triggered(file, &base, seen, seen)).await;
     }
     let mut late = first.learned(9, &base, at);
     late["learning"]["first_seen"] = json!(seen);
@@ -101,10 +105,25 @@ async fn learning_expiry_pairs_each_member_and_accepts_late_batches_once() {
     clock
         .0
         .store(1_801_000_000, std::sync::atomic::Ordering::Relaxed);
+    // An expiry proves the mode transition independently of any conditional item.
+    // Legacy observations from the conditional publication still lack their own opening.
+    first
+        .upload(first.triggered(23, &ambiguous, seen, seen))
+        .await;
     for rejected in [&never, &ambiguous, &triggered] {
         first.upload(first.learned(1, rejected, seen)).await;
         first.upload(first.expired(rejected, at)).await;
     }
+    let deadline =
+        Timestamp::from_unix_micros((seen.unix_micros().div_euclid(1_000_000) + 300) * 1_000_000)
+            .unwrap();
+    first
+        .upload(first.triggered(20, &base, seen, deadline))
+        .await;
+    first.upload(first.learned(21, &base, seen)).await;
+    let mut wrong = first.triggered(22, &base, seen, seen);
+    wrong["learning"]["trigger"]["index"] = json!(1);
+    first.upload(wrong).await;
     let mut legacy = first.expired(&base, at);
     legacy["policy"].as_object_mut().unwrap().remove("hash");
     first.upload(legacy).await;
@@ -134,10 +153,13 @@ async fn learning_expiry_pairs_each_member_and_accepts_late_batches_once() {
         .await
         .unwrap();
     assert_eq!(failed.status, 503, "{}", failed.body);
-    let proofs: i64 = sqlx::query_scalar("SELECT count(*) FROM palisade.device_learning_expiry")
-        .fetch_one(&mut owner)
-        .await
-        .unwrap();
+    let proofs: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM palisade.device_learning_expiry WHERE bundle_hash=$1",
+    )
+    .bind(base.bundle_hash.as_bytes().as_slice())
+    .fetch_one(&mut owner)
+    .await
+    .unwrap();
     assert_eq!(proofs, 0);
     sqlx::query("ALTER TABLE palisade.recommendation_audit DROP CONSTRAINT expiry_test_failure")
         .execute(&mut owner)
@@ -187,7 +209,7 @@ async fn learning_expiry_pairs_each_member_and_accepts_late_batches_once() {
         )
         .await
         .unwrap();
-    let item = second.upload(second.learned(12, &base, seen)).await;
+    let item = second.upload(second.triggered(12, &base, seen, seen)).await;
     let all = reviews.all_items(tenant).await.unwrap();
     let mut files: Vec<_> = all.iter().map(|i| i.files[0].to_string()).collect();
     files.sort();
@@ -222,7 +244,7 @@ async fn learning_expiry_pairs_each_member_and_accepts_late_batches_once() {
             .await
             .unwrap();
     }
-    first.upload(first.learned(14, &base, seen)).await;
+    first.upload(first.triggered(14, &base, seen, seen)).await;
     assert_eq!(reviews.all_items(tenant).await.unwrap(), all);
     assert_eq!(pg.published(tenant, group).await.unwrap(), Some(head));
     let mut foreign = db

@@ -1764,6 +1764,10 @@
           "$ref": "#/$defs/LearningStatus",
           "description": "Learned or not."
         },
+        "trigger": {
+          "$ref": "#/$defs/LearningTriggerEvidence",
+          "description": "First witnessed trigger for this signed bundle on this device. Since 1.10."
+        },
         "window_revision": {
           "description": "The policy revision whose learning window it was seen in.",
           "format": "uint64",
@@ -1798,6 +1802,27 @@
           "type": "string"
         }
       ]
+    },
+    "LearningTriggerEvidence": {
+      "additionalProperties": false,
+      "description": "The recorder's first match, evaluated with the device's path variables and trusted clock.",
+      "properties": {
+        "at": {
+          "$ref": "#/$defs/Timestamp",
+          "description": "Exact process creation or positive file-write timestamp."
+        },
+        "index": {
+          "description": "Zero-based index in the active signed Learning scope's ordered triggers.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "at",
+        "index"
+      ],
+      "type": "object"
     },
     "LogonType": {
       "description": "How a logon session was created. The names follow the OS logon types\n2 to 13.",
@@ -6033,6 +6058,29 @@
       "if": {
         "properties": {
           "schema_version": {
+            "pattern": "^1\\.(0|1|2|3|4|5|6|7|8|9)\\.(0|[1-9][0-9]*)$"
+          }
+        },
+        "required": [
+          "schema_version"
+        ]
+      },
+      "then": {
+        "properties": {
+          "learning": {
+            "not": {
+              "required": [
+                "trigger"
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "schema_version": {
             "pattern": "^1\\.(0)\\.(0|[1-9][0-9]*)$"
           }
         },
@@ -6535,7 +6583,7 @@
     "schema_version": {
       "$ref": "#/$defs/SchemaVersion",
       "description": "The schema version of this event.",
-      "pattern": "^1\\.(0|1|2|3|4|5|6|7|8|9)\\.(0|[1-9][0-9]*)$"
+      "pattern": "^1\\.(0|1|2|3|4|5|6|7|8|9|10)\\.(0|[1-9][0-9]*)$"
     },
     "script": {
       "$ref": "#/$defs/Script",
@@ -6595,5 +6643,5 @@
   ],
   "title": "Palisade canonical event",
   "type": "object",
-  "x-schema-version": "1.9.0"
+  "x-schema-version": "1.10.0"
 }

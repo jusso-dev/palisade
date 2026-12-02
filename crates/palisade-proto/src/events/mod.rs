@@ -81,6 +81,8 @@
 //! `learning.denied_location_exception` for installer-aware file-write capture
 //! and flagged denied-location exceptions (#70, #78).
 //!
+//! Version 1.10.0 adds dated, bundle-bound trigger evidence to learning items.
+//!
 //! Readers are strict. They reject unknown fields and unknown enum values,
 //! because events are hash-chained (`seq`, `prev_hash`) and a reader that
 //! silently dropped a field it did not know would hide data from the chain's
@@ -130,8 +132,8 @@ pub use fieldsets::{
     Account, Admin, AdminChannel, Approval, ApprovalChannel, ApprovalDecision, ApprovalKind,
     ApprovalScope, AuditCategory, AuditPolicy, AuditPolicyChange, Change, ChangeOp, Device,
     DeviceClass, DeviceInterface, Direction, Elevation, ElevationMethod, EncryptionState, Fim,
-    FimChange, GroupScope, Identity, Learning, LearningStatus, ModeChange, ModeChangeCause,
-    Network, Principal, PrincipalKind, Probe, ProbeStatus, Registry, RegistryData,
+    FimChange, GroupScope, Identity, Learning, LearningStatus, LearningTriggerEvidence, ModeChange,
+    ModeChangeCause, Network, Principal, PrincipalKind, Probe, ProbeStatus, Registry, RegistryData,
     RegistryOperation, RegistryValueType, Remark, ResolutionMethod, Restriction,
 };
 pub use palisade_core::{Mode, ObjectType, PolicyId, RuleId, SchemaVersion, ScriptKind, Uuid7};
@@ -144,7 +146,7 @@ pub use value::{
 };
 
 /// The event schema version this crate writes, and the newest it reads.
-pub const CURRENT: SchemaVersion = V1_9;
+pub const CURRENT: SchemaVersion = V1_10;
 
 /// The first version of the current major: every part of the schema that
 /// has no later `since` version is in it.
@@ -184,6 +186,9 @@ pub const V1_8: SchemaVersion = SchemaVersion::new(1, 8, 0);
 /// learning writes + denied-location exceptions (#70, #78), and verified creator
 /// instance on process starts (#72).
 pub const V1_9: SchemaVersion = SchemaVersion::new(1, 9, 0);
+
+/// Schema version 1.10 adds the first witnessed Learning trigger.
+pub const V1_10: SchemaVersion = SchemaVersion::new(1, 10, 0);
 
 /// Most signatures recorded for one file or process image.
 pub const MAX_SIGNERS: usize = 64;
@@ -503,6 +508,7 @@ pub const ADDED: &[(&str, SchemaVersion)] = &[
     ("/agent/ingest_queue_depth", V1_9),
     ("/learning/written_by_window_process", V1_9),
     ("/learning/denied_location_exception", V1_9),
+    ("/learning/trigger", V1_10),
 ];
 
 /// The schema version that added the field at `pointer`: the newest entry
@@ -2903,6 +2909,9 @@ impl Event {
             .is_some_and(|l| l.written_by_window_process || l.denied_location_exception.is_some())
         {
             need(V1_9);
+        }
+        if self.learning.as_ref().is_some_and(|l| l.trigger.is_some()) {
+            need(V1_10);
         }
         if self.policy.as_ref().is_some_and(|p| p.kid.is_some()) {
             need(pointer_since("/policy/kid"));

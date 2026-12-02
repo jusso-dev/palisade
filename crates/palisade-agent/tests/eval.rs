@@ -335,6 +335,7 @@ fn proc_info(pid: u32, path: &str) -> ProcInfo {
         4,
         path.to_owned(),
     );
+    p.observed_start = true;
     p.image_path_normalised = Some(path.to_owned());
     p.session_id = Some(1);
     p.token = TokenFacts {
@@ -907,7 +908,9 @@ fn check_scoped_window(duration: u32) {
     assert_eq!(start(proc_info(14, CHILD), vec![root]), Observed::Skipped);
     let end = i64::from(duration).min(900);
     anchor(end - 1);
-    assert_eq!(start(proc_info(10, SETUP), vec![]), Observed::Seen);
+    let mut repeated = proc_info(22, SETUP);
+    repeated.key.created = UtcTime(Y2030_MICROS + (end - 1) * 1_000_000);
+    assert_eq!(start(repeated, vec![]), Observed::Seen);
     assert_eq!(
         start(proc_info(15, CHILD), vec![root]),
         Observed::NotLearned(NotLearnedReason::DeniedLocation)
@@ -941,6 +944,10 @@ fn check_scoped_window(duration: u32) {
     assert!(file.hashes.sha256.is_some());
     assert_eq!(file.hashes.sha256, app.file.unwrap().hashes.sha256);
     let learning = rejected.learning.unwrap();
+    let proof = learning.trigger.unwrap();
+    assert_eq!(proof.at.unix_micros(), Y2030_MICROS);
+    assert_eq!(proof.index, 0);
+    assert_eq!(app.learning.unwrap().trigger, Some(proof));
     assert_eq!(learning.window_revision, Some(7));
     assert_eq!(learning.reason.unwrap().as_str(), "denied_location");
     assert_eq!(learning.location.as_str(), "denied_user_profile");
@@ -1690,6 +1697,9 @@ fn kernel_file_activity_feeds_writer_provenance_and_learning_path_write_trigger(
     assert_eq!(item.policy.unwrap().hash, Some(expected_hash));
     let evidence = item.learning.unwrap();
     assert!(evidence.written_by_window_process);
+    let proof = evidence.trigger.unwrap();
+    assert_eq!(proof.at.unix_micros(), Y2030_MICROS + 1_000_000);
+    assert_eq!(proof.index, 0);
     assert_eq!(evidence.window_revision, Some(15));
     assert_eq!(
         evidence
@@ -2107,6 +2117,8 @@ fn scoped_msi_and_per_user_window_captures_writes_and_resolves_user_folders() {
     // Installer-written files have written_by_window_process = true.
     let app_ev = find(MSI_APP).unwrap();
     let app_l = app_ev.learning.as_ref().unwrap();
+    assert_eq!(app_l.trigger.unwrap().at, at);
+    assert_eq!(app_l.trigger.unwrap().index, 0);
     assert!(app_l.written_by_window_process);
     assert_eq!(
         app_l.learn_as.as_ref().unwrap().as_str(),

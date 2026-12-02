@@ -1,5 +1,5 @@
 //! Reviewed proposals from authenticated observations of a signed Learning policy.
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use palisade_policy::{
     bundle::{BundleSets, PolicyBundle},
@@ -43,7 +43,9 @@ pub(crate) struct Expiry {
 }
 
 pub(crate) enum Trigger<'a> {
-    OperatorClose,
+    OperatorClose {
+        published_at: i64,
+    },
     Expiry(&'a Expiry),
     Daily {
         published_at: i64,
@@ -85,6 +87,11 @@ async fn candidates(
     trigger: &Trigger<'_>,
 ) -> Result<Vec<Event>, Problem> {
     let policy = &base.body.document().policy;
+    let conditional = policy
+        .mode_options
+        .learning
+        .as_ref()
+        .filter(|s| !s.triggers.is_empty());
     let mut start = base.header.generated_at;
     let mut end = now.unix_micros();
     match trigger {
@@ -98,7 +105,7 @@ async fn candidates(
                 end = end.min(until.saturating_sub(1));
             }
         }
-        Trigger::OperatorClose | Trigger::Expiry(_) => {
+        Trigger::OperatorClose { .. } | Trigger::Expiry(_) => {
             let window = policy
                 .mode_options
                 .time_box
@@ -108,6 +115,8 @@ async fn candidates(
             end = end.min(window.until.0.saturating_mul(1_000_000).saturating_sub(1));
             if let Trigger::Expiry(e) = trigger {
                 start = start.max(e.published_at);
+            } else if let Trigger::OperatorClose { published_at } = trigger {
+                start = start.max(*published_at);
             }
         }
     }
@@ -122,7 +131,8 @@ async fn candidates(
            AND (NOT $9 OR e.event_micros <= e.received_micros)
            AND e.envelope::jsonb->>'event_type'='learning.item'
            AND e.envelope::jsonb->>'mode'='learning'
-           AND e.envelope::jsonb#>>'{learning,status}'='learned'
+           AND (e.envelope::jsonb#>>'{learning,status}'='learned' OR
+                ($10 AND e.envelope::jsonb#>'{learning,trigger}' IS NOT NULL))
            AND e.envelope::jsonb#>>'{policy,hash}'=$5
            AND e.envelope::jsonb#>>'{learning,window_revision}'=$6
            AND (NOT $7 OR EXISTS (
@@ -140,10 +150,13 @@ async fn candidates(
     .bind(base.header.policy_version.to_string())
     .bind(matches!(trigger, Trigger::Expiry(_)))
     .bind(hash.as_bytes().as_slice())
-    .bind(matches!(trigger, Trigger::Daily { .. }))
+    .bind(conditional.is_some() || matches!(trigger, Trigger::Daily { .. }))
+    .bind(conditional.is_some())
     .fetch(tx.conn());
     let mut events = Vec::new();
     let mut bytes = 0usize;
+    let mut openings = BTreeMap::new();
+    let mut ambiguous = BTreeSet::new();
     while let Some((device, observed, enrolled, since, raw)) =
         rows.try_next().await.map_err(unavailable)?
     {
@@ -156,29 +169,83 @@ async fn candidates(
                 "learning envelope does not match its journal row",
             ));
         }
-        if event.clock_synced
-            && !palisade_proto::discovery::is_forwarded_event(&event)
-            && event.learning.as_ref().is_some_and(|l| {
-                let first = l.first_seen.unix_micros();
-                (since..=observed).contains(&first)
-                    && (!matches!(trigger, Trigger::Daily { .. })
-                        || learning_throughout(policy, enrolled, first, observed))
-            })
-            && event.policy.as_ref().is_some_and(|p| {
-                (p.version == Some(base.header.policy_version)
-                    || (matches!(trigger, Trigger::OperatorClose) && p.version.is_none()))
-                    && p.id.is_none_or(|id| id == policy.id)
-            })
+        let (Some(item), Some(reference)) = (&event.learning, &event.policy) else {
+            continue;
+        };
+        let first = item.first_seen.unix_micros();
+        let legacy_version = conditional.is_none()
+            && matches!(trigger, Trigger::OperatorClose { .. })
+            && reference.version.is_none();
+        if !event.clock_synced
+            || palisade_proto::discovery::is_forwarded_event(&event)
+            || !(since..=observed).contains(&first)
+            || (reference.version != Some(base.header.policy_version) && !legacy_version)
+            || reference.id.is_some_and(|id| id != policy.id)
         {
-            bytes += raw.len();
-            if bytes > crate::lookback::postgres::MAX_LIVE_BYTES {
-                return Err(unavailable(
-                    "learning observations exceed the live scan limit",
-                ));
-            }
-            events.push(event);
+            continue;
         }
+        match (conditional, item.trigger) {
+            (Some(scope), Some(proof)) => {
+                let at = proof.at.unix_micros();
+                // Operator closure identifies the time box, but initial learning
+                // takes precedence while its timer or baseline wait is active.
+                use palisade_policy::mode::initial_learning::{self, InitialLearningState};
+                let ambiguous_close = matches!(trigger, Trigger::OperatorClose { .. })
+                    && matches!(
+                        initial_learning::state(
+                            policy,
+                            Some(enrolled.div_euclid(1_000_000)),
+                            Some(at.div_euclid(1_000_000)),
+                            false
+                        ),
+                        InitialLearningState::Active { .. }
+                            | InitialLearningState::WaitingForBaseline
+                    );
+                if ambiguous_close
+                    || event.local_ts.is_some()
+                    || event.aggregate.is_some()
+                    || scope.triggers.get(proof.index as usize).is_none()
+                    || !(since..=first).contains(&at)
+                    || !learning_throughout(policy, enrolled, at, observed)
+                {
+                    continue;
+                }
+                // A restart can lose the recorder's first match. Incompatible
+                // openings on the same member and digest cannot extend review.
+                if openings
+                    .insert(event.host.id, proof)
+                    .is_some_and(|prior| prior != proof)
+                {
+                    ambiguous.insert(event.host.id);
+                }
+                // The recorder's exclusive deadline is measured in whole seconds.
+                let until = at
+                    .div_euclid(1_000_000)
+                    .saturating_add(i64::from(scope.post_trigger()));
+                if observed.div_euclid(1_000_000) >= until
+                    || item.status != palisade_proto::events::LearningStatus::Learned
+                {
+                    continue;
+                }
+            }
+            (None, None) => {
+                if matches!(trigger, Trigger::Daily { .. })
+                    && !learning_throughout(policy, enrolled, first, observed)
+                {
+                    continue;
+                }
+            }
+            _ => continue,
+        }
+        bytes += raw.len();
+        if bytes > crate::lookback::postgres::MAX_LIVE_BYTES {
+            return Err(unavailable(
+                "learning observations exceed the live scan limit",
+            ));
+        }
+        events.push(event);
     }
+    events.retain(|e| !ambiguous.contains(&e.host.id));
     Ok(events)
 }
 
@@ -280,12 +347,17 @@ pub(crate) async fn save(
         .learning
         .as_ref()
         .filter(|s| match trigger {
-            Trigger::Daily { .. } => s.auto_promote == AutoPromote::Daily && s.triggers.is_empty(),
+            Trigger::Daily { .. } => s.auto_promote == AutoPromote::Daily,
             _ => s.auto_promote == AutoPromote::OnWindowEnd,
         })
     else {
         return Ok((tx, vec![]));
     };
+    // Retirement may already hold the evidence fence and need a foreign-key
+    // lock on our group. Release the group on conflict instead of deadlocking.
+    if matches!(trigger, Trigger::OperatorClose { .. }) {
+        fence(&mut tx, tenant).await?;
+    }
     let candidates = candidates(&mut tx, tenant, group, base, hash, now, &trigger).await?;
     if candidates.is_empty()
         || matches!(&trigger, Trigger::Expiry(trigger) if !candidates.iter().any(|e| {
@@ -294,11 +366,6 @@ pub(crate) async fn save(
         }))
     {
         return Ok((tx, vec![]));
-    }
-    // Retirement may already hold the evidence fence and need a foreign-key
-    // lock on our group. Release the group on conflict instead of deadlocking.
-    if matches!(trigger, Trigger::OperatorClose) {
-        fence(&mut tx, tenant).await?;
     }
     let mut window = DecisionWindow::in_transaction(
         tx,
@@ -376,7 +443,7 @@ pub(crate) async fn save(
     let current = match trigger {
         Trigger::Daily { successor, .. } => successor.cloned(),
         Trigger::Expiry(e) => e.successor.clone(),
-        Trigger::OperatorClose => None,
+        Trigger::OperatorClose { .. } => None,
     };
     let base = base.clone();
     let scope = scope.clone();

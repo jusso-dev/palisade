@@ -102,6 +102,23 @@ impl LearningSink for crate::pipeline::intake::Intake {
     }
 }
 
+/// First opening under a newly activated, signed policy. Shared by every
+/// observation of that snapshot, even if the recorder sees an older view.
+#[derive(Debug)]
+pub struct LearningActivation {
+    at: Timestamp,
+    first: std::sync::OnceLock<Option<palisade_proto::events::LearningTriggerEvidence>>,
+}
+
+impl LearningActivation {
+    pub(crate) fn new(at: Timestamp) -> Self {
+        Self {
+            at,
+            first: Default::default(),
+        }
+    }
+}
+
 /// The running policy and the device's state, as the recorder needs them.
 #[derive(Clone, Copy, Debug)]
 pub struct PolicyView<'a> {
@@ -113,6 +130,8 @@ pub struct PolicyView<'a> {
     pub revision: u64,
     /// Digest of the bundle used for this observation, absent for a built-in policy.
     pub bundle_hash: Option<Sha256Hex>,
+    /// Present only when this process witnessed a new signed activation.
+    pub activation: Option<&'a LearningActivation>,
     /// Trusted time, in seconds since the epoch, if the agent has it.
     pub trusted_now: Option<i64>,
 }
@@ -207,6 +226,7 @@ struct Window {
     bundle_hash: Option<Sha256Hex>,
     scope: Option<Arc<CompiledScope>>,
     trigger: TriggerState,
+    evidence: Option<palisade_proto::events::LearningTriggerEvidence>,
     /// Every item reported in the window, with its count.
     items: BTreeMap<(String, Assessment), u64>,
     /// Items learned in the window, by path, for `capture_modules`.
@@ -223,6 +243,28 @@ struct Window {
     hour: Option<(i64, u64)>,
     paused: bool,
     dropped: u64,
+}
+
+impl Window {
+    // Only the first match opens the recorder. A later, better identified
+    // match cannot replace an undated or unverified opening.
+    fn witness(&mut self, matched: usize, at: i64, view: &PolicyView<'_>) {
+        if self.trigger.fired_at.is_some() {
+            return;
+        }
+        let seconds = at.div_euclid(1_000_000);
+        self.trigger
+            .fire(view.trusted_now.map(|now| now.min(seconds)));
+        if let (Some(activation), Some(fired)) = (view.activation, self.trigger.fired_at) {
+            let proof = Timestamp::from_unix_micros(at)
+                .filter(|at| view.bundle_hash.is_some() && fired == seconds && *at >= activation.at)
+                .zip(u32::try_from(matched).ok())
+                .map(|(at, index)| palisade_proto::events::LearningTriggerEvidence { at, index });
+            if *activation.first.get_or_init(|| proof) == proof {
+                self.evidence = proof;
+            }
+        }
+    }
 }
 
 /// The recorder (see the module docs).
@@ -366,12 +408,9 @@ impl LearningRecorder {
         if view.state.mode != Mode::Learning {
             return false;
         }
-        let fired = scope.fires(TriggerEvent::ProcessStart(image), variables);
-        if fired {
-            w.trigger.fire(
-                view.trusted_now
-                    .map(|now| now.min(key.created.0.div_euclid(1_000_000))),
-            );
+        let matched = scope.matching_trigger(TriggerEvent::ProcessStart(image), variables);
+        if let Some(index) = matched {
+            w.witness(index, key.created.0, view);
         }
         let inherited = ancestor_keys
             .iter()
@@ -381,7 +420,7 @@ impl LearningRecorder {
         } else if scope.has_process_filter() {
             scope.root_descendants(image, variables)
         } else {
-            fired.then_some(true)
+            matched.map(|_| true)
         };
         if let Some(descendants) = membership {
             w.window_process_keys.insert(key, descendants);
@@ -400,6 +439,26 @@ impl LearningRecorder {
             && scope.fires(TriggerEvent::PathWrite(path), variables)
         {
             w.trigger.fire(view.trusted_now);
+        }
+    }
+
+    /// Positive write by a tracked process, dated at the kernel observation.
+    pub(crate) fn witnessed_write(
+        &self,
+        view: &PolicyView<'_>,
+        path: &str,
+        variables: &PathVariables,
+        at: Timestamp,
+    ) {
+        let mut w = self.lock();
+        self.sync(&mut w, view);
+        if view.state.mode == Mode::Learning
+            && let Some(index) = w
+                .scope
+                .as_ref()
+                .and_then(|s| s.matching_trigger(TriggerEvent::PathWrite(path), variables))
+        {
+            w.witness(index, at.unix_micros(), view);
         }
     }
 
@@ -459,10 +518,10 @@ impl LearningRecorder {
         }
         let event_secs = obs.at.unix_micros().div_euclid(1_000_000);
         if let Some(p) = &obs.facts.path
-            && scope.fires(TriggerEvent::PathWrite(p.path.as_str()), &obs.variables)
+            && let Some(index) =
+                scope.matching_trigger(TriggerEvent::PathWrite(p.path.as_str()), &obs.variables)
         {
-            w.trigger
-                .fire(view.trusted_now.map(|now| now.min(event_secs)));
+            w.witness(index, obs.at.unix_micros(), view);
         }
         if !w.trigger.open(&scope, view.trusted_now) || !w.trigger.open(&scope, Some(event_secs)) {
             return (Observed::Skipped, false);
@@ -606,7 +665,7 @@ impl LearningRecorder {
         }
         if self.over_limit(w, view.trusted_now) {
             w.paused = true;
-            let event = item_event(view, o, &assessment, Some("over_limit"));
+            let event = item_event(view, o, &assessment, Some("over_limit"), w.evidence);
             if let Some(e) = event
                 && !self.sink.offer(e)
             {
@@ -620,7 +679,7 @@ impl LearningRecorder {
             );
             return (Observed::OverLimit, false);
         }
-        let Some(event) = item_event(view, o, &assessment, None) else {
+        let Some(event) = item_event(view, o, &assessment, None, w.evidence) else {
             return (Observed::Dropped, false);
         };
         if !self.sink.offer(event) {
@@ -853,6 +912,7 @@ fn item_event(
     o: &Observation,
     assessment: &Assessment,
     reason: Option<&str>,
+    trigger: Option<palisade_proto::events::LearningTriggerEvidence>,
 ) -> Option<Event> {
     let (status, learn_as, why, location, exception) = match assessment {
         Assessment::Learn {
@@ -954,6 +1014,7 @@ fn item_event(
         window_revision: Some(view.revision),
         written_by_window_process: o.written_by_window_process,
         denied_location_exception: exception.and_then(|ex| ex.as_str().parse::<Token>().ok()),
+        trigger: view.activation.and(trigger),
     });
     Some(e)
 }

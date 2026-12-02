@@ -804,6 +804,10 @@ impl ExecutionEvaluator {
             state: &state,
             revision: active.policy_version(),
             bundle_hash: active.bundle_sha256(),
+            activation: active
+                .learning_activation
+                .as_ref()
+                .filter(|_| process.observed_start),
             trusted_now: trusted_secs,
         };
 
@@ -1105,6 +1109,7 @@ impl ExecutionEvaluator {
             state: &state,
             revision: active.policy_version(),
             bundle_hash: active.bundle_sha256(),
+            activation: active.learning_activation.as_ref(),
             trusted_now: trusted_secs,
         };
         let reported_sid = load
@@ -1239,6 +1244,7 @@ impl ExecutionEvaluator {
             state: &state,
             revision: active.policy_version(),
             bundle_hash: active.bundle_sha256(),
+            activation: active.learning_activation.as_ref(),
             trusted_now: trusted_secs,
         };
         if state.mode != palisade_policy::model::Mode::Learning
@@ -1262,12 +1268,7 @@ impl ExecutionEvaluator {
             return skipped(Observed::OutOfScope);
         };
         let user_vars = self.variables_for_user(proc_rec.token.user_sid.as_deref());
-        let event_secs = at.unix_micros().div_euclid(1_000_000);
-        let trigger_view = PolicyView {
-            trusted_now: trusted_secs.map(|now| now.min(event_secs)),
-            ..view
-        };
-        learning.path_written(&trigger_view, path, &user_vars);
+        learning.witnessed_write(&view, path, &user_vars, at);
         if !learning.open_at(&view, at) {
             return skipped(Observed::Skipped);
         }

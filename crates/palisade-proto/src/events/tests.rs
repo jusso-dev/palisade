@@ -358,12 +358,12 @@ fn versions_are_checked_before_fields() {
         Err(LoadError::UnsupportedSchemaVersion(_))
     ));
     assert!(matches!(
-        read("1.10.0"),
+        read("1.11.0"),
         Err(LoadError::NewerMinorVersion(_))
     ));
     for older_or_same in [
         "1.0.0", "1.0.1", "1.1.0", "1.1.7", "1.2.0", "1.3.0", "1.4.0", "1.5.0", "1.6.0", "1.7.0",
-        "1.8.0", "1.9.0",
+        "1.8.0", "1.9.0", "1.10.0",
     ] {
         assert!(
             matches!(read(older_or_same), Err(LoadError::Json(_))),
@@ -1031,6 +1031,14 @@ fn every_added_pointer_raises_the_minimum_version() {
                 value["agent"] = serde_json::json!({ *field: 42 });
                 field
             }
+            ["learning", "trigger"] => {
+                value["learning"] = serde_json::json!({
+                    "status": "learned", "location": "protected", "count": 1,
+                    "first_seen": "2026-11-24T03:15:22.123456Z",
+                    "trigger": {"at":"2026-11-24T03:15:22.123456Z", "index": 0}
+                });
+                "trigger"
+            }
             ["learning", "written_by_window_process"] => {
                 value["learning"] = serde_json::json!({
                     "status": "learned",
@@ -1422,6 +1430,17 @@ fn learning_v1_9_fields_require_1_9_label() {
     );
     let again = Event::from_json(&event.to_canonical_json().unwrap()).unwrap();
     assert_eq!(again, event);
+    let mut witnessed = good.clone();
+    witnessed["trigger"] = serde_json::json!({"at":good["first_seen"], "index":0});
+    assert!(
+        make("1.9.0", witnessed.clone())
+            .unwrap()
+            .validate()
+            .is_err()
+    );
+    let witnessed = make("1.10.0", witnessed).unwrap();
+    assert_eq!(witnessed.min_version(), V1_10);
+    assert_eq!(witnessed.validate(), Ok(()));
     // `false` is rejected for flag fields; absent means false.
     let mut bad_flag = good;
     bad_flag["written_by_window_process"] = serde_json::json!(false);

@@ -105,6 +105,7 @@
     - [Hashes](reference/generated/events/hashes.md)
     - [Host](reference/generated/events/host.md)
     - [Identity](reference/generated/events/identity.md)
+    - [LearningTriggerEvidence](reference/generated/events/learning-trigger-evidence.md)
     - [Learning](reference/generated/events/learning.md)
     - [Loss](reference/generated/events/loss.md)
     - [ModeChange](reference/generated/events/mode-change.md)
