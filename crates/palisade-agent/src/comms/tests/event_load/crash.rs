@@ -2,9 +2,11 @@
 use std::io::{BufRead as _, BufReader, Write as _};
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
 
 use super::*;
+use crate::pipeline::file_sink::LocalEventSink;
 use crate::pipeline::storage::{MemoryStorage, Storage as _};
 use crate::pipeline::subsystem::TICK;
 use crate::pipeline::testing::{TrialDir, Writer};
@@ -15,6 +17,33 @@ const TEST: &str = "comms::tests::event_load::crash::process_kill_under_load";
 // pacing, then resume ten per millisecond. Only burst trials do this.
 const BURST: usize = 60_000;
 const GROUP: usize = 10;
+const STALL_LOCAL: &str = "PALISADE_LOAD_STALL_LOCAL_WRITE";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Stall {
+    None,
+    Peer,
+    LocalWrite,
+}
+
+// Model a local mirror write that outlasts the kill. Let the first half
+// second through so the peer and the spool both have a confirmed prefix.
+#[derive(Default)]
+struct StalledMirror(AtomicUsize);
+
+impl LocalEventSink for StalledMirror {
+    fn write_event(&self, _: &[u8]) -> std::io::Result<()> {
+        if self.0.fetch_add(1, Ordering::Relaxed) == RATE / 2 {
+            println!("LOCAL_WRITE");
+            std::thread::sleep(Duration::from_secs(30));
+        }
+        Ok(())
+    }
+
+    fn flush(&self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
 
 async fn writer(root: &Path) {
     let config = CommsConfig {
@@ -34,11 +63,11 @@ async fn writer(root: &Path) {
     let ctx = boot(&config, &Machine(Arc::new(MemoryProtector::new().unwrap()))).await;
     let live = Arc::new(events::LiveEventUploader::new());
     live.attach(ctx.client, tokio::runtime::Handle::current());
-    let pipe = Arc::new(EventPipeline::new(
-        SystemClock,
-        Some(root.join("spool")),
-        live,
-    ));
+    let mut pipe = EventPipeline::new(SystemClock, Some(root.join("spool")), live);
+    if std::env::var_os(STALL_LOCAL).is_some() {
+        pipe = pipe.with_local_sink(Arc::new(StalledMirror::default()));
+    }
+    let pipe = Arc::new(pipe);
     let intake = pipe.intake();
     let (ctx, control) = SubsystemContext::for_test();
     let _worker = tokio::spawn(pipe.run(ctx));
@@ -84,7 +113,13 @@ struct Offer {
     after_us: u128,
 }
 
-fn kill_writer(env: &Env, root: &Path, burst: bool, cut: usize) -> (Vec<Offer>, u128) {
+fn kill_writer(
+    env: &Env,
+    root: &Path,
+    stall: Stall,
+    burst: bool,
+    cut: usize,
+) -> (Vec<Offer>, u128) {
     let mut cmd = Command::new(std::env::current_exe().unwrap());
     cmd.args(["--exact", TEST, "--ignored", "--nocapture"])
         .env(ROOT, root)
@@ -92,10 +127,14 @@ fn kill_writer(env: &Env, root: &Path, burst: bool, cut: usize) -> (Vec<Offer>, 
         .env("PALISADE_LOAD_PIN", env.server.pki.pin().to_string())
         .env("PALISADE_LOAD_CUT", cut.to_string())
         .env_remove("PALISADE_LOAD_BURST")
+        .env_remove(STALL_LOCAL)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped());
     if burst {
         cmd.env("PALISADE_LOAD_BURST", "1");
+    }
+    if stall == Stall::LocalWrite {
+        cmd.env(STALL_LOCAL, "1");
     }
     let mut child = Writer(cmd.spawn().unwrap());
     let stdout = child.0.stdout.take().unwrap();
@@ -115,8 +154,13 @@ fn kill_writer(env: &Env, root: &Path, burst: bool, cut: usize) -> (Vec<Offer>, 
     let go = Instant::now();
     child.0.stdin.take().unwrap().write_all(b"GO\n").unwrap();
     let mut offers = Vec::with_capacity(cut);
+    let mut entered_local_write = false;
     while offers.len() < cut {
         let line = read();
+        if line == "LOCAL_WRITE" {
+            entered_local_write = true;
+            continue;
+        }
         let fields: Vec<_> = line.split_whitespace().collect();
         assert_eq!(fields[0], "OFFERS");
         assert_eq!(fields[1].parse::<usize>().unwrap(), offers.len());
@@ -134,13 +178,18 @@ fn kill_writer(env: &Env, root: &Path, burst: bool, cut: usize) -> (Vec<Offer>, 
     // Child origin is after GO. All offers finished before the kill request.
     // These two monotonic clocks need no shared epoch.
     let exit_us = go.elapsed().as_micros();
+    assert_eq!(
+        entered_local_write,
+        stall == Stall::LocalWrite,
+        "local write witness"
+    );
     (offers, exit_us)
 }
 
-async fn trial(stall: bool, burst: bool, cut: usize) -> bool {
+async fn trial(stall: Stall, burst: bool, cut: usize) -> bool {
     let env = start("ABCDEFGHJKMN").await;
     let dir = std::env::temp_dir().join(format!(
-        "palisade-load-kill-{}-{cut}-{stall}",
+        "palisade-load-kill-{}-{cut}-{stall:?}",
         std::process::id()
     ));
     std::fs::create_dir(&dir).unwrap();
@@ -150,9 +199,9 @@ async fn trial(stall: bool, burst: bool, cut: usize) -> bool {
     {
         let mut state = env.server.state.lock().unwrap();
         state.load_receipts = Some(receipts);
-        state.withhold_event_ack = stall;
+        state.withhold_event_ack = stall == Stall::Peer;
     }
-    let (offers, exit_us) = kill_writer(&env, &dir.0, burst, cut);
+    let (offers, exit_us) = kill_writer(&env, &dir.0, stall, burst, cut);
     let peer = env
         .server
         .state
@@ -162,7 +211,7 @@ async fn trial(stall: bool, burst: bool, cut: usize) -> bool {
         .take()
         .unwrap();
     assert!(peer.unique > 0, "peer must receive a batch before the kill");
-    if !stall {
+    if stall != Stall::Peer {
         assert!(peer.first_bulk.is_some(), "online peer must receive bulk");
     }
     reconcile(&dir.0, &offers, exit_us, peer, stall, burst)
@@ -173,7 +222,7 @@ fn reconcile(
     offers: &[Offer],
     exit_us: u128,
     peer: Receipts,
-    stall: bool,
+    stall: Stall,
     burst: bool,
 ) -> bool {
     let cut_us = offers.last().unwrap().after_us;
@@ -215,6 +264,12 @@ fn reconcile(
     assert!(sequences.iter().copied().eq(0..=recovery.head.unwrap().0));
     assert_eq!(reports.info_spool_full, 0);
     let refused = offers.iter().filter(|o| !o.accepted).count();
+    let priority = offers.iter().step_by(RATE);
+    assert!(
+        priority.clone().all(|offer| offer.accepted),
+        "priority refusal"
+    );
+    let priority_seen = seen.iter().step_by(RATE).filter(|&&found| found).count();
     let appended_beyond_sync = recovery.head.unwrap().0 - synced_seq;
     let missing = cut - refused - peer.unique - disk_only;
     let ages = |ledger: &[bool]| {
@@ -231,9 +286,11 @@ fn reconcile(
     let (low, high) = ages(&seen);
     let (sync_low, sync_high) = ages(&synced);
     eprintln!(
-        "stall={stall} burst={burst} offered={cut} refused={refused} peer={} disk_only={disk_only} missing={missing} oldest_missing_us={low}..{high} oldest_beyond_sync_us={sync_low}..{sync_high} appended_beyond_sync={appended_beyond_sync} torn_tails={}",
+        "stall={stall:?} burst={burst} offered={cut} refused={refused} peer={} disk_only={disk_only} missing={missing} oldest_missing_us={low}..{high} oldest_beyond_sync_us={sync_low}..{sync_high} appended_beyond_sync={appended_beyond_sync} torn_tails={} priority_seen={priority_seen}/{} reported_loss={}",
         peer.unique,
-        recovery.damaged.len()
+        recovery.damaged.len(),
+        priority.count(),
+        reports.total
     );
     // At exactly 500 the writer may have died inside the sync.
     assert!(appended_beyond_sync <= crate::pipeline::core::SYNC_BATCH_RECORDS);
@@ -248,7 +305,7 @@ async fn process_kill_under_load() {
         return;
     }
     let mut met_bound = true;
-    for stall in [false, true] {
+    for stall in [Stall::None, Stall::Peer] {
         for (burst, cut) in [
             (false, 7_930),
             (false, 14_410),
@@ -261,5 +318,14 @@ async fn process_kill_under_load() {
     assert!(
         met_bound,
         "accepted offer exceeded or could not establish the 250 ms bound"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "kills a disposable enrolled writer during a stalled local mirror write"]
+async fn process_kill_during_local_write() {
+    assert!(
+        trial(Stall::LocalWrite, false, 10_100).await,
+        "accepted offer exceeded or could not establish the 250 ms bound during a local write"
     );
 }

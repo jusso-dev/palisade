@@ -104,8 +104,9 @@ impl Intake {
         self
     }
 
-    /// Offers a canonical event. Returns `false`, and counts it, if its
-    /// queue is full or the pipeline has stopped.
+    /// Offers a canonical event. Success transfers ownership to an in-memory
+    /// queue. The worker applies policy and appends eligible events later.
+    /// A full or disconnected queue counts the refusal and returns `false`.
     pub fn offer(&self, mut event: Event) -> bool {
         if EventOwner::of(&event) == EventOwner::UNENROLLED
             && let Some(owner) = self.uploader.as_ref().and_then(|u| u.event_owner())

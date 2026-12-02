@@ -1467,6 +1467,60 @@ CARGO_PROFILE_RELEASE_LTO=false cargo test --locked --offline --release -j 4 \
   -p palisade-agent --lib process_kill_under_load -- --ignored --nocapture
 ```
 
+#### Can a one-batch intake queue meet the 250 ms budget?
+
+On `7ef7607e7`, a local experiment reduced `intake::BULK_CAPACITY` from
+50,000 to 500, the spool sync batch size. Both builds used the 10,000-slot
+priority queue and the release command above. Each row totals four process
+kills across online and stalled-peer runs.
+
+| Workload | Bulk slots | Offered | Refused | Unique IDs at peer or on disk | Accepted IDs missing | Oldest missing, upper bound |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 10,000/s | 50,000 | 44,680 | 0 | 44,192 | 488 | 23.6 ms |
+| 10,000/s | 500 | 44,680 | 97 | 44,352 | 231 | 15.0 ms |
+| 10,000/s plus burst | 50,000 | 297,600 | 41,934 | 76,402 | 179,264 | 603.9 ms |
+| 10,000/s plus burst | 500 | 297,600 | 240,434 | 57,114 | 52 | 5.4 ms |
+
+The smaller queue passed all eight cuts. All 32 burst priority markers were
+accepted and recovered, and persisted loss reports counted all 240,434 burst
+refusals. The smaller queue also left **19,288 fewer unique burst events**
+available at recovery. Both builds passed the five lightly paced offline,
+stalled and retrying cuts, recovering all 598 bulk offers and ten priority
+markers.
+
+In a separate five-second sustained trial, both producers offered 50,000
+events. The default queue delivered all 50,000. The 500-slot queue delivered
+49,665 and reported 335 refusals. Neither run had duplicates, spool errors
+or pending records on reopen. All five priority markers reached the peer in
+each run, with maximum latencies of 133 ms and 129 ms respectively.
+
+The local-write trial holds the 5,001st write to the optional local event
+mirror. That write runs on the spool worker before append. The producer keeps
+offering ten events per millisecond. The parent witnesses entry to the write
+and kills at 10,100 offers. With default queues, intake accepted all 10,100.
+The first 5,000 reached the peer. The other 5,100 were missing, with the
+oldest already 509.3 ms old at the last witness. With 500 bulk slots,
+5,000 IDs survived, 4,598
+were refused and 502 accepted IDs were missing. The oldest missing offer was
+509.0–512.1 ms old. Intake accepted both priority markers. One survived. The
+worker was still in the write when killed, so its in-memory refusal counters
+had produced zero persisted loss reports.
+
+```sh
+CARGO_PROFILE_RELEASE_LTO=false cargo test --locked --offline --release -j 4 \
+  -p palisade-agent --lib process_kill_during_local_write -- --ignored --nocapture
+```
+
+Production retains the 50,000-slot queue. Even one accepted event can spend
+the entire budget in the worker before append. Moving the mirror after append
+would still leave the same failure possible on a stalled spool write.
+`TelemetrySink::offer` must return without waiting, and its boolean result
+is the producer's final disposition. A strict age guarantee needs a recoverable
+copy before success, or a source that retains the event until a later durable
+acknowledgement. Any disk handoff must preserve capture ownership, filtering,
+redaction before storage, configured encryption and idempotent replay into the
+acknowledged chain.
+
 ### Reproduction
 
 The 2 December 2026 run used an Apple M5 Max with 128 GiB RAM, macOS 27.2.1
