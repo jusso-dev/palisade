@@ -11,14 +11,11 @@ use palisade_proto::comms::repo::{Command, Trigger, content_sha256};
 
 #[path = "../../../../palisade-fileid/tests/common/mod.rs"]
 mod pe;
+#[path = "../../../tests/support/mod.rs"]
+mod support;
 
 fn fixture(name: &str) -> Vec<u8> {
-    std::fs::read(
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../palisade-fileid/tests/fixtures/timestamp")
-            .join(name),
-    )
-    .unwrap()
+    support::fileid_fixture(&format!("timestamp/{name}"))
 }
 
 fn timestamped_pe() -> Vec<u8> {
