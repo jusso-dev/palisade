@@ -108,16 +108,16 @@ pub struct SignIntermediateArgs {
     pub root_key: Option<PathBuf>,
     /// Trusted PKCS#11 module (absolute path) holding the offline root key.
     #[cfg(feature = "pkcs11")]
-    #[arg(long, requires_all = ["pkcs11_slot", "pkcs11_token", "pkcs11_label"])]
+    #[arg(long, requires_all = ["pkcs11_slot", "pkcs11_device_label", "pkcs11_label"])]
     pub pkcs11_module: Option<PathBuf>,
     /// PKCS#11 slot ID in decimal.
     #[cfg(feature = "pkcs11")]
     #[arg(long, requires = "pkcs11_module")]
     pub pkcs11_slot: Option<u64>,
-    /// Expected token label.
+    /// Public label of the PKCS#11 token in the selected slot.
     #[cfg(feature = "pkcs11")]
     #[arg(long, requires = "pkcs11_module")]
-    pub pkcs11_token: Option<String>,
+    pub pkcs11_device_label: Option<String>,
     /// Label shared by the root public and private token objects.
     #[cfg(feature = "pkcs11")]
     #[arg(long, requires = "pkcs11_module")]
@@ -462,9 +462,9 @@ impl SignIntermediateArgs {
             use palisade_proto::pki::{CryptokiProvider, Pkcs11KeyHandle, Pkcs11Signer};
             let slot = self.pkcs11_slot.ok_or("missing --pkcs11-slot")?;
             let token = self
-                .pkcs11_token
+                .pkcs11_device_label
                 .as_deref()
-                .ok_or("missing --pkcs11-token")?;
+                .ok_or("missing --pkcs11-device-label")?;
             let label = self
                 .pkcs11_label
                 .as_deref()

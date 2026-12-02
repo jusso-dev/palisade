@@ -349,8 +349,9 @@ Rehearsed end-to-end through the real `pal pki` binary and agent/verifier stack 
     agents.
 - **PKCS#11 intermediate issuance** (`scripts/test-softhsm.sh`): build `palisade-cli` with
   `--features pkcs11`. For `pal pki root sign-intermediate`, supply `--pkcs11-module` (a
-  trusted absolute library path), `--pkcs11-slot` (decimal), `--pkcs11-token`, `--pkcs11-label`
-  and optionally `--pkcs11-id` (hex bytes) in place of `--root-key`. The public and private
+  trusted absolute library path), `--pkcs11-slot` (decimal), `--pkcs11-device-label` (public
+  token label), `--pkcs11-label` (key object label) and optionally `--pkcs11-id` (hex bytes)
+  in place of `--root-key`. The public and private
   token objects must match the selector uniquely. Supply the user PIN through
   `--root-passphrase-file` or stdin. The existing `--root-cert` pins the expected root key.
   The disposable SoftHSM test also covers domain signatures, token selection failures and

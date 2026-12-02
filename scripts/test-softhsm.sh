@@ -17,7 +17,7 @@ openssl rand -hex 12 > "$scratch/so-pin"
 
 cargo test --locked -p palisade-proto --features pkcs11,issuance --test softhsm -- --ignored --exact disposable_token
 args=(pki root sign-intermediate --pkcs11-module "$PALISADE_SOFTHSM_MODULE"
-      --pkcs11-slot "$(cat "$scratch/slot")" --pkcs11-token palisade-disposable --pkcs11-label root
+      --pkcs11-slot "$(cat "$scratch/slot")" --pkcs11-device-label palisade-disposable --pkcs11-label root
       --root-passphrase-file "$scratch/pin" --root-cert "$scratch/root.der"
       --subject-public-key "$scratch/subject.der" --now 2026-06-01T00:00:00.000000Z)
 pal=(cargo run --quiet --locked -p palisade-cli --features pkcs11 --)
