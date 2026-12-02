@@ -3263,6 +3263,17 @@
           ],
           "description": "Maximum CPU share background work may use while running, in percent\n(`0.01` to `100`, at least `cpu_avg_pct`)."
         },
+        "cpu_hard_cap_pct": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CpuPercent"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Optional OS-enforced hard CPU ceiling for the agent process tree\n(Windows Job Object `JOB_OBJECT_CPU_RATE_CONTROL`), in percent (`0.01`\nto `100`, at least `cpu_avg_pct`). Acts as a coarse backstop alongside\ncooperative pacing; unset disables the hard ceiling."
+        },
         "disk_space_min_free_mb": {
           "description": "Minimum free space on the agent's data volume before background\nwork pauses, in MB (`0` to `1048576`).",
           "format": "uint32",
@@ -3429,6 +3440,17 @@
             }
           ],
           "description": "Maximum CPU share background work may use while running, in percent\n(`0.01` to `100`, at least `cpu_avg_pct`)."
+        },
+        "cpu_hard_cap_pct": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CpuPercent"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Optional OS-enforced hard CPU ceiling for the agent process tree\n(Windows Job Object `JOB_OBJECT_CPU_RATE_CONTROL`), in percent (`0.01`\nto `100`, at least `cpu_avg_pct`). Acts as a coarse backstop alongside\ncooperative pacing; unset disables the hard ceiling."
         },
         "disk_space_min_free_mb": {
           "description": "Minimum free space on the agent's data volume before background\nwork pauses, in MB (`0` to `1048576`).",

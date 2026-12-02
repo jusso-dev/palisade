@@ -1185,6 +1185,155 @@ pub(crate) fn dpapi_unprotect(data: &[u8], entropy: &[u8]) -> io::Result<Vec<u8>
 // Resources (#65)
 // ---------------------------------------------------------------------------
 
+/// An anonymous Windows Job Object holding the agent process tree for
+/// `JOB_OBJECT_CPU_RATE_CONTROL` hard-cap enforcement (#65). Closed on drop.
+pub(crate) struct CpuCapJob(HANDLE);
+
+// SAFETY: Win32 job object kernel handles are valid across any thread in the
+// owning process; callers serialize mutations behind a `Mutex`.
+unsafe impl Send for CpuCapJob {}
+
+impl CpuCapJob {
+    /// Creates an anonymous job object and assigns the current process to it.
+    pub(crate) fn create_and_assign_current() -> io::Result<Self> {
+        use windows_sys::Win32::System::JobObjects::{AssignProcessToJobObject, CreateJobObjectW};
+
+        // SAFETY: null security attributes and null name create an anonymous
+        // job object with default security descriptor owned by this process.
+        let handle = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+        if handle.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        let job = Self(handle);
+        // SAFETY: `job.0` is an open job object handle and `GetCurrentProcess`
+        // returns the current-process pseudo-handle.
+        let ok = unsafe { AssignProcessToJobObject(job.0, GetCurrentProcess()) };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(job)
+    }
+
+    /// Sets `JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP` to `cpu_bp` basis points
+    /// (`1..=10_000`, where `100` is `1%`).
+    pub(crate) fn set_cpu_hard_cap(&mut self, cpu_bp: u32) -> io::Result<()> {
+        use windows_sys::Win32::System::JobObjects::{
+            JOB_OBJECT_CPU_RATE_CONTROL_ENABLE, JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP,
+            JOBOBJECT_CPU_RATE_CONTROL_INFORMATION, JOBOBJECT_CPU_RATE_CONTROL_INFORMATION_0,
+            JobObjectCpuRateControlInformation, SetInformationJobObject,
+        };
+
+        let info = JOBOBJECT_CPU_RATE_CONTROL_INFORMATION {
+            ControlFlags: JOB_OBJECT_CPU_RATE_CONTROL_ENABLE | JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP,
+            Anonymous: JOBOBJECT_CPU_RATE_CONTROL_INFORMATION_0 { CpuRate: cpu_bp },
+        };
+        // SAFETY: `self.0` is a live job object handle; `info` is an
+        // initialised `JOBOBJECT_CPU_RATE_CONTROL_INFORMATION` whose exact byte
+        // size is passed.
+        let ok = unsafe {
+            SetInformationJobObject(
+                self.0,
+                JobObjectCpuRateControlInformation,
+                (&raw const info).cast(),
+                u32_len(size_of::<JOBOBJECT_CPU_RATE_CONTROL_INFORMATION>()),
+            )
+        };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    /// Clears `JOB_OBJECT_CPU_RATE_CONTROL` on this job object.
+    pub(crate) fn clear_cpu_hard_cap(&mut self) -> io::Result<()> {
+        use windows_sys::Win32::System::JobObjects::{
+            JOBOBJECT_CPU_RATE_CONTROL_INFORMATION, JOBOBJECT_CPU_RATE_CONTROL_INFORMATION_0,
+            JobObjectCpuRateControlInformation, SetInformationJobObject,
+        };
+
+        let info = JOBOBJECT_CPU_RATE_CONTROL_INFORMATION {
+            ControlFlags: 0,
+            Anonymous: JOBOBJECT_CPU_RATE_CONTROL_INFORMATION_0 { CpuRate: 0 },
+        };
+        // SAFETY: `self.0` is a live job object handle; `info` is a valid
+        // `JOBOBJECT_CPU_RATE_CONTROL_INFORMATION` disabling rate control.
+        let ok = unsafe {
+            SetInformationJobObject(
+                self.0,
+                JobObjectCpuRateControlInformation,
+                (&raw const info).cast(),
+                u32_len(size_of::<JOBOBJECT_CPU_RATE_CONTROL_INFORMATION>()),
+            )
+        };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+}
+
+impl Drop for CpuCapJob {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` was created by `CreateJobObjectW` and is closed once.
+        let _ = unsafe { CloseHandle(self.0) };
+    }
+}
+
+/// Reads `(on_battery, charge_pct)` from `GetSystemPowerStatus`.
+pub(crate) fn battery_state() -> Option<(bool, Option<u8>)> {
+    use windows_sys::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
+
+    let mut power = SYSTEM_POWER_STATUS::default();
+    // SAFETY: `power` is a live, writable structure.
+    if unsafe { GetSystemPowerStatus(&raw mut power) } == 0 {
+        return None;
+    }
+    let on_battery = match power.ACLineStatus {
+        0 => true,
+        1 => false,
+        _ => return None,
+    };
+    let charge = (power.BatteryLifePercent <= 100).then_some(power.BatteryLifePercent);
+    Some((on_battery, charge))
+}
+
+/// Queries the interactive shell notification state via
+/// `SHQueryUserNotificationState` (#65).
+pub(crate) fn user_notification_state() -> Option<i32> {
+    use windows_sys::Win32::UI::Shell::SHQueryUserNotificationState;
+
+    let mut state = 0_i32;
+    // SAFETY: `state` is a live, writable `QUERY_USER_NOTIFICATION_STATE` (`i32`).
+    let hr = unsafe { SHQueryUserNotificationState(&raw mut state) };
+    (hr >= 0).then_some(state)
+}
+
+/// Time since last user input in the current session via `GetLastInputInfo`.
+pub(crate) fn last_input_idle() -> Option<std::time::Duration> {
+    use windows_sys::Win32::System::SystemInformation::GetTickCount;
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
+
+    let mut info = LASTINPUTINFO {
+        cbSize: u32_len(size_of::<LASTINPUTINFO>()),
+        dwTime: 0,
+    };
+    // SAFETY: `info` is a live, writable `LASTINPUTINFO` with `cbSize` set.
+    if unsafe { GetLastInputInfo(&raw mut info) } == 0 {
+        return None;
+    }
+    // SAFETY: `GetTickCount` takes no arguments and returns 32-bit uptime ms.
+    let now = unsafe { GetTickCount() };
+    Some(std::time::Duration::from_millis(u64::from(
+        now.wrapping_sub(info.dwTime),
+    )))
+}
+
+/// Time since the most recent interactive input: checks active WTS sessions
+/// first (works from Session 0), falling back to `GetLastInputInfo`.
+pub(crate) fn user_idle() -> Option<std::time::Duration> {
+    interactive_idle().or_else(last_input_idle)
+}
+
 /// What [`resource_sample`] read. `None` where a call failed.
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct ResourceSample {
@@ -1194,6 +1343,7 @@ pub(crate) struct ResourceSample {
     pub(crate) free_disk_bytes: Option<u64>,
     pub(crate) battery_pct: Option<u8>,
     pub(crate) interactive_idle: Option<std::time::Duration>,
+    pub(crate) presentation: Option<bool>,
 }
 
 fn filetime_u64(t: FILETIME) -> u64 {
@@ -1204,14 +1354,16 @@ fn filetime_u64(t: FILETIME) -> u64 {
 /// the volume holding `data_dir`, and the battery charge when on battery,
 /// for the resource governor (#65).
 pub(crate) fn resource_sample(data_dir: Option<&std::path::Path>) -> ResourceSample {
-    use windows_sys::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
     use windows_sys::Win32::System::ProcessStatus::{
         K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS,
     };
     use windows_sys::Win32::System::Threading::GetSystemTimes;
 
     let mut out = ResourceSample {
-        interactive_idle: interactive_idle(),
+        interactive_idle: user_idle(),
+        presentation: user_notification_state()
+            .and_then(crate::perf::signals::UserNotificationState::from_raw)
+            .map(crate::perf::signals::UserNotificationState::is_presenting),
         ..Default::default()
     };
     // SAFETY: no arguments; returns a pseudo-handle that needs no closing.
@@ -1280,13 +1432,8 @@ pub(crate) fn resource_sample(data_dir: Option<&std::path::Path>) -> ResourceSam
             out.free_disk_bytes = Some(free);
         }
     }
-    let mut power = SYSTEM_POWER_STATUS::default();
-    // SAFETY: `power` is a live, writable structure.
-    if unsafe { GetSystemPowerStatus(&raw mut power) } != 0
-        && power.ACLineStatus == 0
-        && power.BatteryLifePercent <= 100
-    {
-        out.battery_pct = Some(power.BatteryLifePercent);
+    if let Some((true, Some(pct))) = battery_state() {
+        out.battery_pct = Some(pct);
     }
     out
 }

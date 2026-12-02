@@ -39,7 +39,8 @@ use super::store::{InventoryStore, MemoryStore};
 use super::watch::DirectoryWatcher;
 use crate::control::{HostEvent, VolumeChange, drive_letters_from_mask};
 use crate::perf::exclusions::Exclusions;
-use crate::perf::throttle::{BudgetThrottle, Meter, Metered, SharedDecision};
+use crate::perf::schedule::PauseReason;
+use crate::perf::throttle::{Metered, SharedDecision, VolumeId, VolumeIoQueues};
 use crate::platform::SystemClock;
 use crate::subsystem::{
     BoxFuture, Criticality, Health, Subsystem, SubsystemContext, SubsystemError,
@@ -162,8 +163,7 @@ pub struct InventorySubsystem {
 #[derive(Debug, Clone)]
 struct Budget {
     decision: Arc<SharedDecision>,
-    meter: Arc<Meter>,
-    io_bytes_per_sec: Arc<AtomicU64>,
+    io_queues: Arc<VolumeIoQueues>,
     exclusions: Option<Arc<Mutex<Exclusions>>>,
 }
 
@@ -254,8 +254,7 @@ impl InventorySubsystem {
         self.scope.exclude_paths.extend(exclusions);
         self.budget = Some(Budget {
             decision,
-            meter: Arc::new(Meter::default()),
-            io_bytes_per_sec: Arc::new(AtomicU64::new(io_bytes_per_sec)),
+            io_queues: Arc::new(VolumeIoQueues::with_fixed_rate(io_bytes_per_sec)),
             exclusions: None,
         });
         self
@@ -272,8 +271,7 @@ impl InventorySubsystem {
     ) -> Self {
         self.budget = Some(Budget {
             decision,
-            meter: Arc::new(Meter::default()),
-            io_bytes_per_sec,
+            io_queues: Arc::new(VolumeIoQueues::new(io_bytes_per_sec)),
             exclusions: Some(exclusions),
         });
         self
@@ -512,12 +510,14 @@ impl Worker {
     /// One pass over every volume: poll its journal or directory watcher,
     /// scan it if needed, run scheduled or on-demand consistency checks,
     /// refresh software inventory, age inactive entries, and purge old
-    /// deletions. Returns the health to report.
-    fn tick(
+    /// deletions. Each volume gets its own throttle from `throttle_for(serial)`
+    /// so per-volume I/O token buckets remain isolated (#65). Returns the
+    /// health to report.
+    fn tick_with<'a>(
         &mut self,
         store: &mut dyn InventoryStore,
         clock: &dyn Clock,
-        throttle: &mut dyn Throttle,
+        mut throttle_for: impl FnMut(u64) -> Box<dyn Throttle + 'a>,
     ) -> Health {
         let now = || (clock.now_utc(), clock.monotonic());
         let mut failure = None;
@@ -527,11 +527,12 @@ impl Worker {
                 continue;
             };
             let serial = v.source.serial();
+            let mut throttle = throttle_for(serial);
             let outcome = engine.poll(
                 v.source.as_mut(),
                 store,
                 v.identifier.as_mut(),
-                throttle,
+                throttle.as_mut(),
                 &now,
             );
             let done = self.baseline_done.get(i).copied().unwrap_or(false);
@@ -555,7 +556,7 @@ impl Worker {
                             v.source.as_mut(),
                             store,
                             v.identifier.as_mut(),
-                            throttle,
+                            throttle.as_mut(),
                             &now,
                         ) {
                             Ok(PollOutcome::Reconciled(r)) => {
@@ -618,7 +619,7 @@ impl Worker {
                     v.source.as_mut(),
                     store,
                     v.identifier.as_mut(),
-                    throttle,
+                    throttle.as_mut(),
                     &now,
                     discovery,
                 ) {
@@ -729,6 +730,125 @@ impl Worker {
             ))
         }
     }
+
+    #[cfg(test)]
+    fn tick(
+        &mut self,
+        store: &mut dyn InventoryStore,
+        clock: &dyn Clock,
+        throttle: &mut dyn Throttle,
+    ) -> Health {
+        struct Borrowed<'a>(&'a mut dyn Throttle);
+        impl Throttle for Borrowed<'_> {
+            fn read_budget(&mut self) -> Option<&mut dyn ContentReadBudget> {
+                self.0.read_budget()
+            }
+            fn admit(&mut self, files: usize) -> bool {
+                self.0.admit(files)
+            }
+            fn interrupted(&mut self) -> bool {
+                self.0.interrupted()
+            }
+            fn admit_file(&mut self) -> bool {
+                self.0.admit_file()
+            }
+        }
+        let mut slot = Some(throttle);
+        // Existing single-throttle tests share one throttle across volumes.
+        let now = || (clock.now_utc(), clock.monotonic());
+        let mut failure = None;
+        let rescan_micros = u64::try_from(RESCAN_INTERVAL.as_micros()).unwrap_or(u64::MAX);
+        let Some(throttle) = slot.take() else {
+            return Health::Healthy;
+        };
+        let mut borrowed = Borrowed(throttle);
+        for i in 0..self.volumes.len() {
+            let (Some(v), Some(engine)) = (self.volumes.get_mut(i), self.engines.get_mut(i)) else {
+                continue;
+            };
+            let outcome = engine.poll(
+                v.source.as_mut(),
+                store,
+                v.identifier.as_mut(),
+                &mut borrowed,
+                &now,
+            );
+            let done = self.baseline_done.get(i).copied().unwrap_or(false);
+            let rescan_due = self
+                .last_rescan
+                .get(i)
+                .copied()
+                .flatten()
+                .is_none_or(|t| clock.monotonic().0.saturating_sub(t.0) >= rescan_micros);
+            let scan = match outcome {
+                Ok(PollOutcome::NeedsScan) => Some(Discovery::InitialScan),
+                Ok(PollOutcome::NoJournal) if !done => Some(Discovery::InitialScan),
+                Ok(PollOutcome::NoJournal) if rescan_due => Some(Discovery::Rescan),
+                Ok(PollOutcome::NoJournal) => None,
+                Ok(PollOutcome::Reconciled(r)) => {
+                    mark(
+                        &mut self.baseline_done,
+                        &mut self.last_rescan,
+                        i,
+                        r.complete,
+                        clock,
+                    );
+                    None
+                }
+                Ok(_) => {
+                    mark(
+                        &mut self.baseline_done,
+                        &mut self.last_rescan,
+                        i,
+                        true,
+                        clock,
+                    );
+                    None
+                }
+                Err(e) => {
+                    failure = Some(e.to_string());
+                    None
+                }
+            };
+            if let Some(discovery) = scan {
+                match engine.scan(
+                    v.source.as_mut(),
+                    store,
+                    v.identifier.as_mut(),
+                    &mut borrowed,
+                    &now,
+                    discovery,
+                ) {
+                    Ok(r) if r.complete => {
+                        mark(
+                            &mut self.baseline_done,
+                            &mut self.last_rescan,
+                            i,
+                            true,
+                            clock,
+                        );
+                    }
+                    Ok(_) => {}
+                    Err(e) => failure = Some(e.to_string()),
+                }
+            }
+        }
+        let retention = i64::from(self.scope.deleted_retention_days).saturating_mul(86_400_000_000);
+        if let Err(e) = store.purge_deleted(UtcTime(clock.now_utc().0.saturating_sub(retention))) {
+            return Health::Degraded(e.to_string());
+        }
+        if let Some(reason) = failure {
+            Health::Degraded(reason)
+        } else if self.baseline_done.iter().all(|d| *d) {
+            Health::Healthy
+        } else {
+            let done = self.baseline_done.iter().filter(|d| **d).count();
+            Health::Degraded(format!(
+                "Baseline: scanning ({done} of {} volumes done)",
+                self.baseline_done.len()
+            ))
+        }
+    }
 }
 
 /// Records that volume `i`'s scan completed (or not), and when.
@@ -755,8 +875,9 @@ fn tick_once(this: &InventorySubsystem, worker: &Mutex<Option<Worker>>, stop: &A
         let mut volumes = this.provider.volumes(&this.scope);
         if let Some(b) = &this.budget {
             for v in &mut volumes {
+                let meter = b.io_queues.meter_for(VolumeId::serial(v.source.serial()));
                 let inner = std::mem::replace(&mut v.identifier, Box::new(Unidentified));
-                v.identifier = Box::new(Metered::new(inner, Arc::clone(&b.meter)));
+                v.identifier = Box::new(Metered::new(inner, meter));
             }
         }
         Worker::with_hooks(
@@ -812,15 +933,59 @@ fn tick_once(this: &InventorySubsystem, worker: &Mutex<Option<Worker>>, stop: &A
                     }
                 }
                 let _background = BackgroundThread::enter();
-                let mut throttle = BudgetThrottle::new(
-                    Arc::clone(stop),
-                    Arc::clone(&b.decision),
-                    Arc::clone(&b.meter),
-                    &SystemClock,
-                    b.io_bytes_per_sec.load(Ordering::Relaxed),
-                );
-                let h = w.tick(&mut *s, &SystemClock, &mut throttle);
-                match (throttle.paused(), h) {
+                let paused: Arc<Mutex<Option<PauseReason>>> = Arc::new(Mutex::new(None));
+                struct ObservedBudget<'a> {
+                    inner: crate::perf::throttle::BudgetThrottle<'a>,
+                    paused: Arc<Mutex<Option<PauseReason>>>,
+                }
+                impl ObservedBudget<'_> {
+                    fn record_pause(&self) {
+                        if let Some(reason) = self.inner.paused() {
+                            *self.paused.lock().unwrap_or_else(PoisonError::into_inner) =
+                                Some(reason);
+                        }
+                    }
+                }
+                impl Throttle for ObservedBudget<'_> {
+                    fn read_budget(&mut self) -> Option<&mut dyn ContentReadBudget> {
+                        self.inner.read_budget()
+                    }
+                    fn admit(&mut self, files: usize) -> bool {
+                        let ok = self.inner.admit(files);
+                        if !ok {
+                            self.record_pause();
+                        }
+                        ok
+                    }
+                    fn interrupted(&mut self) -> bool {
+                        let hit = self.inner.interrupted();
+                        if hit {
+                            self.record_pause();
+                        }
+                        hit
+                    }
+                    fn admit_file(&mut self) -> bool {
+                        let ok = self.inner.admit_file();
+                        if !ok {
+                            self.record_pause();
+                        }
+                        ok
+                    }
+                }
+                let h = w.tick_with(&mut *s, &SystemClock, |serial| {
+                    let inner = b.io_queues.throttle_for(
+                        VolumeId::serial(serial),
+                        Arc::clone(stop),
+                        Arc::clone(&b.decision),
+                        &SystemClock,
+                    );
+                    Box::new(ObservedBudget {
+                        inner,
+                        paused: Arc::clone(&paused),
+                    })
+                });
+                let paused_reason = *paused.lock().unwrap_or_else(PoisonError::into_inner);
+                match (paused_reason, h) {
                     (Some(reason), Health::Degraded(m)) => {
                         Health::Degraded(format!("{m}; paused: {}", reason.as_str()))
                     }
@@ -828,8 +993,10 @@ fn tick_once(this: &InventorySubsystem, worker: &Mutex<Option<Worker>>, stop: &A
                 }
             }
             None => {
-                let mut throttle = PacedThrottle::new(Arc::clone(stop), this.scope.scan_priority);
-                w.tick(&mut *s, &SystemClock, &mut throttle)
+                let priority = this.scope.scan_priority;
+                w.tick_with(&mut *s, &SystemClock, |_| {
+                    Box::new(PacedThrottle::new(Arc::clone(stop), priority))
+                })
             }
         }
     };

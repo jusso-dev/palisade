@@ -1419,6 +1419,7 @@ name = "palisade-agent"
 version = "0.1.0"
 dependencies = [
  "arc-swap",
+ "criterion",
  "http-body",
  "http-body-util",
  "hyper-util",

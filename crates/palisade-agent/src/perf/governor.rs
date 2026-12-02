@@ -24,8 +24,13 @@ use palisade_core::platform::{Clock, MonotonicTime};
 use palisade_proto::policy_bundle::select::Load;
 
 use super::Budgets;
+use super::coexistence::{
+    DEFAULT_WARN_HEADROOM, EtwInteropStatus, EtwSessionProbe, NoEtwSessionProbe, platform_etw_probe,
+};
+use super::cpu_cap::{CpuCapBackend, NoopCpuCapBackend, platform_backend as platform_cpu_cap};
 use super::exclusions::{self, Exclusions, Protected};
 use super::schedule::{self, Decision, PauseReason, Signals};
+use super::signals::{AdaptiveSignalProbes, BatteryProbe, PresentationProbe, UserIdleProbe};
 use super::throttle::SharedDecision;
 use crate::policy_cache::PolicyCache;
 use crate::profile::DeviceClass;
@@ -55,6 +60,8 @@ pub struct Sample {
     pub battery_pct: Option<u8>,
     /// Time since the most recent input across active interactive sessions.
     pub interactive_idle: Option<Duration>,
+    /// Whether a fullscreen or presentation app is active. `None` when unknown.
+    pub presentation: Option<bool>,
 }
 
 /// Reads the resources. Called off the async workers.
@@ -161,7 +168,7 @@ impl Governor {
             user_active: s
                 .interactive_idle
                 .is_some_and(|idle| idle < schedule::USER_IDLE_GRACE),
-            presentation: false,
+            presentation: s.presentation.unwrap_or(false),
         };
         (schedule::decide(&self.budgets, &signals), signals)
     }
@@ -182,26 +189,56 @@ pub fn health_of(d: Decision) -> Health {
     }
 }
 
-fn combine_health(base: Health, refusals: &[String]) -> Health {
-    if refusals.is_empty() {
-        return base;
-    }
-    let summary = format!(
-        "PerfPolicyRefused: {} item(s) refused ({})",
-        refusals.len(),
-        refusals.join("; ")
-    );
-    match base {
-        Health::Healthy => Health::Degraded(summary),
-        Health::Degraded(m) => Health::Degraded(format!("{m}; {summary}")),
-        Health::Unhealthy(m) => Health::Unhealthy(format!("{m}; {summary}")),
+fn merge_health(base: Health, extra: Health) -> Health {
+    match (base, extra) {
+        (Health::Healthy, other) | (other, Health::Healthy) => other,
+        (Health::Degraded(a), Health::Degraded(b)) => Health::Degraded(format!("{a}; {b}")),
+        (Health::Unhealthy(a), Health::Unhealthy(b))
+        | (Health::Unhealthy(a), Health::Degraded(b))
+        | (Health::Degraded(a), Health::Unhealthy(b)) => Health::Unhealthy(format!("{a}; {b}")),
     }
 }
 
-#[derive(Debug, Default)]
+fn combine_health(
+    base: Health,
+    etw: Health,
+    cpu_cap_error: Option<&str>,
+    refusals: &[String],
+) -> Health {
+    let mut h = merge_health(base, etw);
+    if let Some(err) = cpu_cap_error {
+        h = merge_health(h, Health::Degraded(format!("CpuHardCap: {err}")));
+    }
+    if !refusals.is_empty() {
+        let summary = format!(
+            "PerfPolicyRefused: {} item(s) refused ({})",
+            refusals.len(),
+            refusals.join("; ")
+        );
+        h = merge_health(h, Health::Degraded(summary));
+    }
+    h
+}
+
+#[derive(Debug)]
 struct PolicyState {
     last_applied: Option<(u64, Load)>,
     refusals: Vec<String>,
+    applied_hard_cap_bp: Option<u32>,
+    cpu_cap_error: Option<String>,
+    etw_health: Health,
+}
+
+impl Default for PolicyState {
+    fn default() -> Self {
+        Self {
+            last_applied: None,
+            refusals: Vec::new(),
+            applied_hard_cap_bp: None,
+            cpu_cap_error: None,
+            etw_health: Health::Healthy,
+        }
+    }
 }
 
 /// The `resources` subsystem.
@@ -209,6 +246,10 @@ pub struct ResourceGovernor {
     class: DeviceClass,
     governor: Mutex<Governor>,
     probe: Arc<dyn Probe>,
+    signal_probes: AdaptiveSignalProbes,
+    cpu_cap: Arc<dyn CpuCapBackend>,
+    etw_probe: Arc<dyn EtwSessionProbe>,
+    etw_warn_headroom: usize,
     clock: Arc<dyn Clock + Send + Sync>,
     decision: Arc<SharedDecision>,
     io_bytes_per_sec: Arc<AtomicU64>,
@@ -245,13 +286,20 @@ impl ResourceGovernor {
             class: DeviceClass::Workstation,
             governor: Mutex::new(Governor::new(budgets, cpus)),
             probe,
+            signal_probes: AdaptiveSignalProbes::none(),
+            cpu_cap: Arc::new(NoopCpuCapBackend),
+            etw_probe: Arc::new(NoEtwSessionProbe),
+            etw_warn_headroom: DEFAULT_WARN_HEADROOM,
             clock,
             decision: Arc::new(SharedDecision::new(budgets.cpu_burst_bp)),
             io_bytes_per_sec: Arc::new(AtomicU64::new(io)),
             exclusions: Arc::new(Mutex::new(Exclusions::default())),
             protected: Protected::current(&[]),
             cache: None,
-            policy_state: Mutex::new(PolicyState::default()),
+            policy_state: Mutex::new(PolicyState {
+                etw_health: Health::Healthy,
+                ..PolicyState::default()
+            }),
             health: Mutex::new(Health::Healthy),
         }
     }
@@ -267,7 +315,9 @@ impl ResourceGovernor {
             Budgets::for_class(class),
             probe,
             Arc::new(crate::platform::SystemClock),
-        );
+        )
+        .with_cpu_cap(platform_cpu_cap())
+        .with_etw_probe(platform_etw_probe());
         g.class = class;
         g
     }
@@ -276,6 +326,53 @@ impl ResourceGovernor {
     #[must_use]
     pub const fn with_device_class(mut self, class: DeviceClass) -> Self {
         self.class = class;
+        self
+    }
+
+    /// Uses `backend` to enforce `perf.cpu_hard_cap_pct` as a coarse OS-level
+    /// backstop alongside cooperative governor pacing (#65).
+    #[must_use]
+    pub fn with_cpu_cap(mut self, backend: Arc<dyn CpuCapBackend>) -> Self {
+        self.cpu_cap = backend;
+        let cap = self.budgets().cpu_hard_cap_bp;
+        self.sync_cpu_cap(cap);
+        self
+    }
+
+    /// Uses `probes` to supply battery, fullscreen/presentation, and user-idle
+    /// signals on every sample (#65).
+    #[must_use]
+    pub fn with_signal_probes(mut self, probes: AdaptiveSignalProbes) -> Self {
+        self.signal_probes = probes;
+        self
+    }
+
+    /// Attaches a mockable [`BatteryProbe`] to this governor (#65).
+    #[must_use]
+    pub fn with_battery_probe(mut self, probe: Arc<dyn BatteryProbe>) -> Self {
+        self.signal_probes = self.signal_probes.with_battery(probe);
+        self
+    }
+
+    /// Attaches a mockable [`PresentationProbe`] to this governor (#65).
+    #[must_use]
+    pub fn with_presentation_probe(mut self, probe: Arc<dyn PresentationProbe>) -> Self {
+        self.signal_probes = self.signal_probes.with_presentation(probe);
+        self
+    }
+
+    /// Attaches a mockable [`UserIdleProbe`] to this governor (#65).
+    #[must_use]
+    pub fn with_user_idle_probe(mut self, probe: Arc<dyn UserIdleProbe>) -> Self {
+        self.signal_probes = self.signal_probes.with_user_idle(probe);
+        self
+    }
+
+    /// Attaches an [`EtwSessionProbe`] for ETW-session-limit coexistence health
+    /// diagnostics (#65).
+    #[must_use]
+    pub fn with_etw_probe(mut self, probe: Arc<dyn EtwSessionProbe>) -> Self {
+        self.etw_probe = probe;
         self
     }
 
@@ -355,6 +452,49 @@ impl ResourceGovernor {
         self.apply_policy_inner(policy, generated_at, now, None);
     }
 
+    fn sync_cpu_cap(&self, target: Option<u32>) {
+        let current = self
+            .policy_state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .applied_hard_cap_bp;
+        if current == target {
+            return;
+        }
+        let outcome = match target {
+            Some(bp) => self.cpu_cap.set_hard_cap_bp(bp),
+            None => self.cpu_cap.clear_hard_cap(),
+        };
+        let mut st = self
+            .policy_state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        match outcome {
+            Ok(()) => {
+                st.applied_hard_cap_bp = target;
+                st.cpu_cap_error = None;
+                tracing::info!(cpu_hard_cap_bp = target, "updated OS CPU hard-cap backstop");
+            }
+            Err(err) => {
+                tracing::warn!(
+                    cpu_hard_cap_bp = target,
+                    error = %err,
+                    "could not apply OS CPU hard-cap backstop; cooperative pacing remains active"
+                );
+                st.cpu_cap_error = Some(err.to_string());
+            }
+        }
+        let d = self.decision.get();
+        let next = combine_health(
+            health_of(d),
+            st.etw_health.clone(),
+            st.cpu_cap_error.as_deref(),
+            &st.refusals,
+        );
+        drop(st);
+        *self.health.lock().unwrap_or_else(PoisonError::into_inner) = next;
+    }
+
     fn apply_policy_inner(
         &self,
         policy: &palisade_policy::model::Policy,
@@ -363,8 +503,10 @@ impl ResourceGovernor {
         key: Option<(u64, palisade_proto::policy_bundle::select::Load)>,
     ) {
         let mut refusals = Vec::new();
+        let mut next_hard_cap = None;
         match Budgets::from_policy(self.class, policy) {
             Ok(budgets) => {
+                next_hard_cap = Some(budgets.cpu_hard_cap_bp);
                 self.io_bytes_per_sec
                     .store(budgets.io_bytes_per_sec(), Ordering::Relaxed);
                 self.governor
@@ -388,7 +530,11 @@ impl ResourceGovernor {
             refusals.push(format!("{} ({err})", ex.pattern));
         }
 
-        {
+        if let Some(cap) = next_hard_cap {
+            self.sync_cpu_cap(cap);
+        }
+
+        let (etw_health, cpu_cap_error) = {
             let mut st = self
                 .policy_state
                 .lock()
@@ -397,10 +543,15 @@ impl ResourceGovernor {
                 st.last_applied = Some(k);
             }
             st.refusals.clone_from(&refusals);
-        }
+            (st.etw_health.clone(), st.cpu_cap_error.clone())
+        };
         let d = self.decision.get();
-        *self.health.lock().unwrap_or_else(PoisonError::into_inner) =
-            combine_health(health_of(d), &refusals);
+        *self.health.lock().unwrap_or_else(PoisonError::into_inner) = combine_health(
+            health_of(d),
+            etw_health,
+            cpu_cap_error.as_deref(),
+            &refusals,
+        );
     }
 
     fn sync_policy(&self) {
@@ -423,7 +574,8 @@ impl ResourceGovernor {
     /// Takes one sample and publishes the decision.
     pub fn sample(&self) -> Decision {
         self.sync_policy();
-        let s = self.probe.sample();
+        let mut s = self.probe.sample();
+        self.signal_probes.apply_to(&mut s);
         let (d, signals) = self
             .governor
             .lock()
@@ -433,14 +585,23 @@ impl ResourceGovernor {
             tracing::info!(decision = ?d, ?signals, "background work schedule changed");
         }
         self.decision.set(d);
-        let refusals = self
-            .policy_state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .refusals
-            .clone();
-        *self.health.lock().unwrap_or_else(PoisonError::into_inner) =
-            combine_health(health_of(d), &refusals);
+        let etw_health = self.etw_probe.snapshot().map_or(Health::Healthy, |snap| {
+            EtwInteropStatus::assess(snap, self.etw_warn_headroom).to_health()
+        });
+        let (refusals, cpu_cap_error) = {
+            let mut st = self
+                .policy_state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            st.etw_health = etw_health.clone();
+            (st.refusals.clone(), st.cpu_cap_error.clone())
+        };
+        *self.health.lock().unwrap_or_else(PoisonError::into_inner) = combine_health(
+            health_of(d),
+            etw_health,
+            cpu_cap_error.as_deref(),
+            &refusals,
+        );
         d
     }
 }
@@ -520,6 +681,7 @@ impl Probe for WindowsProbe {
             free_disk_bytes: r.free_disk_bytes,
             battery_pct: r.battery_pct,
             interactive_idle: r.interactive_idle,
+            presentation: r.presentation,
         }
     }
 }
@@ -820,6 +982,261 @@ mod tests {
         let clean = crate::policy_cache::builtin::Builtin::FirstInstall.document(&facts);
         g.apply_policy_document(&clean.policy, Some(gen_secs), NOW);
         assert_eq!(g.budgets(), Budgets::for_class(DeviceClass::Server));
+        g.sample();
+        assert_eq!(g.health(), Health::Healthy);
+    }
+
+    #[test]
+    fn cpu_hard_cap_backend_enforces_updates_clears_and_reports_errors() {
+        use super::super::cpu_cap::{CpuCapBackend, CpuCapError};
+
+        #[derive(Debug, Default)]
+        struct RecordingCap {
+            ops: Mutex<Vec<Option<u32>>>,
+            fail_next: Mutex<Option<String>>,
+        }
+
+        impl CpuCapBackend for RecordingCap {
+            fn set_hard_cap_bp(&self, cpu_bp: u32) -> Result<(), CpuCapError> {
+                if let Some(msg) = self.fail_next.lock().unwrap().take() {
+                    return Err(CpuCapError::new(msg));
+                }
+                self.ops.lock().unwrap().push(Some(cpu_bp));
+                Ok(())
+            }
+
+            fn clear_hard_cap(&self) -> Result<(), CpuCapError> {
+                if let Some(msg) = self.fail_next.lock().unwrap().take() {
+                    return Err(CpuCapError::new(msg));
+                }
+                self.ops.lock().unwrap().push(None);
+                Ok(())
+            }
+        }
+
+        #[derive(Debug)]
+        struct FixedClock(i64);
+        impl Clock for FixedClock {
+            fn now_utc(&self) -> palisade_core::platform::UtcTime {
+                palisade_core::platform::UtcTime(self.0 * 1_000_000)
+            }
+            fn monotonic(&self) -> MonotonicTime {
+                MonotonicTime(0)
+            }
+        }
+
+        const NOW: i64 = 1_800_000_000;
+        let cap = Arc::new(RecordingCap::default());
+        let g = ResourceGovernor::new(ws(), Arc::new(NoProbe), Arc::new(FixedClock(NOW)))
+            .with_cpu_cap(Arc::clone(&cap) as Arc<dyn CpuCapBackend>);
+        assert!(cap.ops.lock().unwrap().is_empty());
+
+        let facts = crate::policy_cache::builtin::AgentFacts::default();
+        let mut doc = crate::policy_cache::builtin::Builtin::FirstInstall.document(&facts);
+        doc.policy.perf.cpu_hard_cap_pct = Some("30".parse().unwrap());
+        g.apply_policy_document(&doc.policy, Some(NOW), NOW);
+        assert_eq!(g.budgets().cpu_hard_cap_bp, Some(3_000));
+        assert_eq!(*cap.ops.lock().unwrap(), vec![Some(3_000)]);
+
+        // Re-applying the same cap is idempotent.
+        g.apply_policy_document(&doc.policy, Some(NOW), NOW);
+        assert_eq!(*cap.ops.lock().unwrap(), vec![Some(3_000)]);
+
+        // Updating to a stricter cap updates the backend.
+        doc.policy.perf.cpu_hard_cap_pct = Some("15.5".parse().unwrap());
+        g.apply_policy_document(&doc.policy, Some(NOW), NOW);
+        assert_eq!(*cap.ops.lock().unwrap(), vec![Some(3_000), Some(1_550)]);
+
+        // A backend failure degrades health without crashing, and leaves the
+        // previous applied cap tracked so retry succeeds once cleared.
+        *cap.fail_next.lock().unwrap() = Some("job assignment denied".to_owned());
+        doc.policy.perf.cpu_hard_cap_pct = Some("10".parse().unwrap());
+        g.apply_policy_document(&doc.policy, Some(NOW), NOW);
+        assert!(
+            matches!(g.health(), Health::Degraded(ref m) if m.contains("CpuHardCap: job assignment denied")),
+            "{:?}",
+            g.health()
+        );
+
+        // Clearing the cap clears both the backend and the degraded health.
+        doc.policy.perf.cpu_hard_cap_pct = None;
+        g.apply_policy_document(&doc.policy, Some(NOW), NOW);
+        assert_eq!(
+            *cap.ops.lock().unwrap(),
+            vec![Some(3_000), Some(1_550), None]
+        );
+        assert_eq!(g.health(), Health::Healthy);
+    }
+
+    #[test]
+    fn adaptive_signal_probes_drive_pause_throttle_and_resume_transitions() {
+        use super::super::signals::{
+            BatteryProbe, BatteryState, PresentationProbe, UserIdleProbe, UserNotificationState,
+        };
+        use crate::perf::OnBattery;
+
+        struct MockBattery(Mutex<Option<BatteryState>>);
+        impl BatteryProbe for MockBattery {
+            fn battery_state(&self) -> Option<BatteryState> {
+                *self.0.lock().unwrap()
+            }
+        }
+
+        struct MockPresentation(Mutex<Option<UserNotificationState>>);
+        impl PresentationProbe for MockPresentation {
+            fn notification_state(&self) -> Option<UserNotificationState> {
+                *self.0.lock().unwrap()
+            }
+        }
+
+        struct MockIdle(Mutex<Option<Duration>>);
+        impl UserIdleProbe for MockIdle {
+            fn idle_duration(&self) -> Option<Duration> {
+                *self.0.lock().unwrap()
+            }
+        }
+
+        #[derive(Debug)]
+        struct FixedClock;
+        impl Clock for FixedClock {
+            fn now_utc(&self) -> palisade_core::platform::UtcTime {
+                palisade_core::platform::UtcTime(0)
+            }
+            fn monotonic(&self) -> MonotonicTime {
+                MonotonicTime(0)
+            }
+        }
+
+        let battery = Arc::new(MockBattery(Mutex::new(Some(BatteryState::ac()))));
+        let presentation = Arc::new(MockPresentation(Mutex::new(Some(
+            UserNotificationState::AcceptsNotifications,
+        ))));
+        let idle = Arc::new(MockIdle(Mutex::new(Some(Duration::from_secs(60)))));
+        let clock: Arc<dyn Clock + Send + Sync> = Arc::new(FixedClock);
+
+        let g = ResourceGovernor::new(ws(), Arc::new(NoProbe), Arc::clone(&clock))
+            .with_battery_probe(Arc::clone(&battery) as _)
+            .with_presentation_probe(Arc::clone(&presentation) as _)
+            .with_user_idle_probe(Arc::clone(&idle) as _);
+
+        // 1. AC power, normal desktop, user idle 60s -> runs at burst (25%).
+        assert_eq!(
+            g.sample(),
+            Decision::Run {
+                cpu_bp: 2_500,
+                shrink_caches: false,
+            }
+        );
+
+        // 2. User becomes active (idle 5s) -> pauses with UserActive.
+        *idle.0.lock().unwrap() = Some(Duration::from_secs(5));
+        assert_eq!(g.sample(), Decision::Pause(PauseReason::UserActive));
+
+        // 3. Fullscreen / presentation mode takes precedence over UserActive.
+        for state in [
+            UserNotificationState::Busy,
+            UserNotificationState::RunningD3dFullScreen,
+            UserNotificationState::PresentationMode,
+        ] {
+            *presentation.0.lock().unwrap() = Some(state);
+            assert_eq!(
+                g.sample(),
+                Decision::Pause(PauseReason::Presentation),
+                "{state:?}"
+            );
+        }
+
+        // 4. Low battery (<20%) with OnBattery::Pause takes precedence over presentation.
+        *battery.0.lock().unwrap() = Some(BatteryState::on_battery(19));
+        assert_eq!(g.sample(), Decision::Pause(PauseReason::Battery));
+
+        // 5. Exiting presentation and going idle still pauses on low battery.
+        *presentation.0.lock().unwrap() = Some(UserNotificationState::AcceptsNotifications);
+        *idle.0.lock().unwrap() = Some(Duration::from_secs(45));
+        assert_eq!(g.sample(), Decision::Pause(PauseReason::Battery));
+
+        // 6. Battery recovers to 20% -> resumes at burst.
+        *battery.0.lock().unwrap() = Some(BatteryState::on_battery(20));
+        assert_eq!(
+            g.sample(),
+            Decision::Run {
+                cpu_bp: 2_500,
+                shrink_caches: false,
+            }
+        );
+
+        // 7. OnBattery::Reduce throttles to 1/4 burst when <20%, and resumes full on AC.
+        let reduce = ResourceGovernor::new(
+            ws().with(|b| b.on_battery = OnBattery::Reduce).unwrap(),
+            Arc::new(NoProbe),
+            clock,
+        )
+        .with_battery_probe(Arc::clone(&battery) as _)
+        .with_presentation_probe(Arc::clone(&presentation) as _)
+        .with_user_idle_probe(Arc::clone(&idle) as _);
+
+        *battery.0.lock().unwrap() = Some(BatteryState::on_battery(12));
+        assert_eq!(
+            reduce.sample(),
+            Decision::Run {
+                cpu_bp: 625,
+                shrink_caches: false,
+            }
+        );
+        *battery.0.lock().unwrap() = Some(BatteryState::ac());
+        assert_eq!(
+            reduce.sample(),
+            Decision::Run {
+                cpu_bp: 2_500,
+                shrink_caches: false,
+            }
+        );
+    }
+
+    #[test]
+    fn etw_session_limit_interop_check_surfaces_in_governor_health() {
+        use super::super::coexistence::{EtwSessionProbe, EtwSessionSnapshot};
+
+        struct MockEtw(Mutex<Option<EtwSessionSnapshot>>);
+        impl EtwSessionProbe for MockEtw {
+            fn snapshot(&self) -> Option<EtwSessionSnapshot> {
+                *self.0.lock().unwrap()
+            }
+        }
+
+        let etw = Arc::new(MockEtw(Mutex::new(Some(EtwSessionSnapshot::new(
+            20, true, false,
+        )))));
+        let g = ResourceGovernor::new(
+            ws(),
+            Arc::new(NoProbe),
+            Arc::new(crate::platform::SystemClock),
+        )
+        .with_etw_probe(Arc::clone(&etw) as _);
+
+        g.sample();
+        assert_eq!(g.health(), Health::Healthy);
+
+        // Approaching limit with kernel logger contention -> Degraded warning.
+        *etw.0.lock().unwrap() = Some(EtwSessionSnapshot::new(58, true, true));
+        g.sample();
+        assert!(
+            matches!(g.health(), Health::Degraded(ref m) if m.contains("EtwSessionLimit: 58/64") && m.contains("NT Kernel Logger")),
+            "{:?}",
+            g.health()
+        );
+
+        // Limit reached with Palisade session missing -> Degraded warning.
+        *etw.0.lock().unwrap() = Some(EtwSessionSnapshot::new(64, false, true));
+        g.sample();
+        assert!(
+            matches!(g.health(), Health::Degraded(ref m) if m.contains("64/64") && m.contains("Palisade trace session is not running")),
+            "{:?}",
+            g.health()
+        );
+
+        // Headroom restored -> Healthy again.
+        *etw.0.lock().unwrap() = Some(EtwSessionSnapshot::new(30, true, false));
         g.sample();
         assert_eq!(g.health(), Health::Healthy);
     }

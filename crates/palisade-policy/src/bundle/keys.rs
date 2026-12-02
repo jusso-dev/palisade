@@ -728,6 +728,7 @@ pub const KEYS: &[Key] = &[
     k2(672, "safe_mode_register"),
     k2(673, "integrity_check_interval_s"),
     k2(674, "clock_skew_threshold_s"),
+    k2(675, "cpu_hard_cap_pct"),
     k(-1, "description"),
     k(-2, "hidden"),
     k(-3, "category_path"),

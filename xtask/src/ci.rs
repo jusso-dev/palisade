@@ -173,7 +173,7 @@ pub const STEPS: &[Step] = &[
     },
     step(
         "bench",
-        "cargo test --workspace --all-features --locked --bench criterion_eval --bench hash_and_parse --bench simulate --bench policy_eval",
+        "cargo test --workspace --all-features --locked --bench criterion_eval --bench etw_decode --bench hash_and_parse --bench policy_eval --bench simulate --bench spool_append --bench usn_process",
     ),
     Step {
         tool: Some(NEXTEST),
