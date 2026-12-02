@@ -113,6 +113,12 @@ pub trait FileRepository: Send + Sync + std::fmt::Debug {
         now: Timestamp,
     ) -> Stored;
 
+    /// Monotonic per-tenant revision of the content identities.
+    /// Implementations without a revision cannot certify a cross-store snapshot.
+    fn identity_revision(&self, _tenant: TenantId) -> Option<u64> {
+        None
+    }
+
     /// The identity of `sha256`.
     fn identity(&self, tenant: TenantId, sha256: &Sha256Hex) -> Option<StoredIdentity>;
 
@@ -402,6 +408,10 @@ impl MemoryRepository {
 }
 
 impl FileRepository for MemoryRepository {
+    fn identity_revision(&self, tenant: TenantId) -> Option<u64> {
+        Some(self.identity_revision(tenant))
+    }
+
     fn lacking(&self, tenant: TenantId, hashes: &[Sha256Hex], lib: &LibVersion) -> Vec<Sha256Hex> {
         self.lock().missing(tenant, hashes, lib)
     }

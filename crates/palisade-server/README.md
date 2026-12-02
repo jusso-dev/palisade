@@ -1100,12 +1100,31 @@ The development trust set also lists an `unlock-token` key, written to `<DIR>/un
 
 The production admin HTTPS listener serves `GET /api/v1/groups/{group}/readiness/replay`.
 Grant `readiness:group_read:{group}` for one group or `readiness:tenant_read` for a tenant.
-Replay covers 14 days ending at the exclusive `until` query parameter in Unix seconds
-(default server time). One PostgreSQL snapshot supplies the signed policy, active
-devices and decision envelopes accepted under the group. The response includes
-`decision_replay` and counts members with completed uploads under `current_inventory`.
-It reports overall readiness as `insufficient_data` while inbox coverage and unresolved
-triage counts are unavailable. The promotion gate requires a saved live-group report.
+Replay covers the 14 days before the exclusive `until` Unix second (default server time).
+With an explicit `until`, the result describes historical decisions. Historical inbox
+and triage evidence is unknown.
+
+Without `until`, the server also projects the current group inbox. One PostgreSQL
+snapshot supplies the signed policy, active members, their completed inventory generations,
+group-at-ingest events, application membership, group imports, inbox decisions and reviews.
+The inbox scanner evaluates the group's observed hashes using uploaded tenant file identities.
+It includes executions from its 30-day window. Current readiness uses the default replay
+thresholds and requires zero unresolved items per device. The projection leaves inbox items
+and review history untouched.
+
+`POST /api/v1/groups/{group}/readiness/reports` saves the current observation and returns
+the immutable report with HTTP 201. It takes an empty body and requires
+`readiness:group_write:{group}` or `readiness:tenant_write`. Complete observations carry the
+signed policy hash, membership hash and live coverage used by the publication gate.
+Incomplete observations supersede earlier reports and cannot authorize publication.
+
+A missing inventory generation or file identity leaves coverage and triage unknown.
+The response names the gap in `missing_evidence` and uses JSON null for unknown triage
+counts. An observed zero is numeric. The production identity repository is process-local:
+after a restart the device must supply the required identities again. Hashless decisions,
+multi-execution aggregates and files the inbox cannot classify also leave live coverage
+unknown. Live inventory and event collection has a 64 MiB input budget per request.
+Historical decision replay retains its separate streamed implementation.
 
 A development report over the current group's published policy includes live inbox coverage and
 per-device unresolved triage counts. It uses the same enrolled, unrevoked devices and

@@ -231,6 +231,39 @@ pub struct PgReports {
 }
 
 impl PgReports {
+    pub(crate) async fn insert(
+        tx: &mut crate::db::TenantTx,
+        tenant: TenantId,
+        report: &StoredReport,
+    ) -> Result<i64, DbError> {
+        let policy: Uuid = report
+            .policy
+            .0
+            .parse()
+            .map_err(|_| DbError("the report's policy ID is not a UUID".to_owned()))?;
+        let created_at = sqlx::query_scalar(
+            "INSERT INTO palisade.readiness_report
+                   (id, tenant_id, group_id, policy_id, policy_revision, window_from, window_until,
+                    devices, devices_ready, would_block, report)
+                 VALUES ($1, $2, $3, $4, $5, to_timestamp($6::bigint::double precision), to_timestamp($7::bigint::double precision), $8, $9, $10, $11)
+                 RETURNING extract(epoch FROM created_at)::bigint",
+            )
+            .bind(uuid(report.id))
+            .bind(uuid(tenant.0))
+            .bind(report.group.map(uuid))
+            .bind(policy)
+            .bind(int(report.policy.1)?)
+            .bind(report.window.0)
+            .bind(report.window.1)
+            .bind(int(report.devices)?)
+            .bind(int(report.devices_ready)?)
+            .bind(int(report.would_block)?)
+            .bind(&report.report)
+            .fetch_one(tx.conn())
+            .await?;
+        Ok(created_at)
+    }
+
     /// A store over `db`, which must be migrated to `0003` or later.
     #[must_use]
     pub const fn new(db: Database) -> Self {
@@ -292,31 +325,8 @@ impl ReportStore for PgReports {
         report: StoredReport,
     ) -> BoxFuture<'a, Result<(), DbError>> {
         Box::pin(async move {
-            let policy: Uuid = report
-                .policy
-                .0
-                .parse()
-                .map_err(|_| DbError("the report's policy ID is not a UUID".to_owned()))?;
             let mut tx = self.db.tenant_tx(&TenantScope::one(uuid(tenant.0))).await?;
-            sqlx::query(
-                "INSERT INTO palisade.readiness_report
-                   (id, tenant_id, group_id, policy_id, policy_revision, window_from, window_until,
-                    devices, devices_ready, would_block, report)
-                 VALUES ($1, $2, $3, $4, $5, to_timestamp($6::bigint::double precision), to_timestamp($7::bigint::double precision), $8, $9, $10, $11)",
-            )
-            .bind(uuid(report.id))
-            .bind(uuid(tenant.0))
-            .bind(report.group.map(uuid))
-            .bind(policy)
-            .bind(int(report.policy.1)?)
-            .bind(report.window.0)
-            .bind(report.window.1)
-            .bind(int(report.devices)?)
-            .bind(int(report.devices_ready)?)
-            .bind(int(report.would_block)?)
-            .bind(&report.report)
-            .execute(tx.conn())
-            .await?;
+            Self::insert(&mut tx, tenant, &report).await?;
             tx.commit().await
         })
     }

@@ -185,20 +185,20 @@ fn now_of(s: &DevInbox) -> Timestamp {
 /// A source of fresh IDs, and a flag it raises if one could not be made
 /// (the random source failed). Handlers check the flag before saving, so
 /// a fallback ID is never kept.
-struct Ids {
+pub(crate) struct Ids {
     secs: i64,
-    failed: bool,
+    pub(crate) failed: bool,
 }
 
 impl Ids {
-    fn new(now: Timestamp) -> Self {
+    pub(crate) fn new(now: Timestamp) -> Self {
         Self {
             secs: now.unix_micros().div_euclid(1_000_000),
             failed: false,
         }
     }
 
-    fn next(&mut self) -> Uuid7 {
+    pub(crate) fn next(&mut self) -> Uuid7 {
         new_id(self.secs).unwrap_or_else(|| {
             self.failed = true;
             FALLBACK_ID
@@ -304,11 +304,16 @@ async fn group_imports(s: &DevInbox, group: Uuid7) -> Result<Vec<DiscoveryItem>,
         .group_items(s.tenant, group)
         .await
         .map_err(|e| Box::new(internal("discovery imports could not be read", &e)))?;
+    ordered_imports(items).map_err(|e| Box::new(internal("invalid stored observation", &e)))
+}
+
+pub(crate) fn ordered_imports(
+    items: Vec<DiscoveryItem>,
+) -> Result<Vec<DiscoveryItem>, serde_json::Error> {
     // Upload retries remain separate audit records. Count each distinct observation once.
     let mut unique = BTreeMap::new();
     for item in items {
-        let key = serde_json::to_vec(&item)
-            .map_err(|e| Box::new(internal("invalid stored observation", &e)))?;
+        let key = serde_json::to_vec(&item)?;
         unique.entry(key).or_insert(item);
     }
     let mut items: Vec<_> = unique.into_values().collect();
@@ -569,8 +574,19 @@ pub(crate) async fn readiness_snapshot(
         Some((policy, library)),
         now,
         &group_imports(s, s.group).await?,
-    )?;
+    )
+    .map_err(|e| Box::new(problem(StatusCode::CONFLICT, e.to_string())))?;
     let (existing, changes) = project_refresh(s, &scan, &Escalation::default(), now).await?;
+    let counts = projected_counts(existing, changes, &evidence, devices);
+    Ok((scan.coverage, counts))
+}
+
+pub(crate) fn projected_counts(
+    existing: Vec<Item>,
+    changes: super::Refresh,
+    evidence: &Evidence,
+    devices: &BTreeSet<HostId>,
+) -> BTreeMap<HostId, u64> {
     let items: BTreeMap<_, _> = existing
         .into_iter()
         .chain(changes.items)
@@ -578,25 +594,24 @@ pub(crate) async fn readiness_snapshot(
         .collect();
     let mut counts = crate::lookback::unresolved_triage_by_device(
         &items.into_values().collect::<Vec<_>>(),
-        &evidence,
+        evidence,
     );
     counts.retain(|device, _| devices.contains(device));
-    Ok((scan.coverage, counts))
+    counts
 }
 
 /// Scan one group's evidence using its own published bundle and library.
-fn coverage_scan(
+pub(crate) fn coverage_scan(
     evidence: &Evidence,
     applications: &[Application],
     scope: &Scope,
     policy: Option<(&ValidatedPolicy, &BundleSets)>,
     now: Timestamp,
     imports: &[DiscoveryItem],
-) -> Result<Scan, Fail> {
+) -> Result<Scan, palisade_policy::evaluate::BuildError> {
     let evaluator = policy
         .map(|(p, lib)| Evaluator::with_library(p, lib))
-        .transpose()
-        .map_err(|e| Box::new(problem(StatusCode::CONFLICT, e.to_string())))?;
+        .transpose()?;
     Ok(super::scan::scan_with_imports(
         evidence,
         scope,
@@ -674,7 +689,8 @@ async fn tenant_snapshot(s: &DevInbox, now: Timestamp) -> Result<Coverage, Fail>
             policy.as_ref().map(|(policy, library)| (policy, library)),
             now,
             &imports,
-        )?;
+        )
+        .map_err(|e| Box::new(problem(StatusCode::CONFLICT, e.to_string())))?;
         tenant.include(scan);
     }
     Ok(tenant.finish())

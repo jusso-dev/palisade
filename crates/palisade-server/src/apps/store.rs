@@ -151,6 +151,30 @@ pub struct PgApplications {
 }
 
 impl PgApplications {
+    pub(crate) async fn list_in(
+        tx: &mut crate::db::TenantTx,
+        tenant: TenantId,
+        observed: Option<&[Vec<u8>]>,
+    ) -> Result<Vec<Application>, StoreError> {
+        let apps: Vec<AppRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "{SELECT_APPS} WHERE tenant_id = $1 AND ($2::bytea[] IS NULL OR id IN (
+                SELECT application_id FROM palisade.application_member WHERE tenant_id=$1 AND sha256=ANY($2)
+            )) ORDER BY id"
+        )))
+        .bind(uuid(tenant.0))
+        .bind(observed)
+        .fetch_all(tx.conn())
+        .await?;
+        let members: Vec<MemberRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "{SELECT_MEMBERS} WHERE tenant_id = $1 AND ($2::bytea[] IS NULL OR sha256=ANY($2)) ORDER BY application_id, role, sha256"
+        )))
+        .bind(uuid(tenant.0))
+        .bind(observed)
+        .fetch_all(tx.conn())
+        .await?;
+        assemble(apps, members)
+    }
+
     /// A store on the runtime pool.
     #[must_use]
     pub const fn new(db: Database) -> Self {
@@ -318,20 +342,9 @@ impl ApplicationStore for PgApplications {
     async fn list(&self, tenant: TenantId) -> Result<Vec<Application>, StoreError> {
         {
             let mut tx = self.db.tenant_tx(&scope(tenant)).await?;
-            let apps: Vec<AppRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-                "{SELECT_APPS} WHERE tenant_id = $1 ORDER BY id"
-            )))
-            .bind(uuid(tenant.0))
-            .fetch_all(tx.conn())
-            .await?;
-            let members: Vec<MemberRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-                "{SELECT_MEMBERS} WHERE tenant_id = $1 ORDER BY application_id, role, sha256"
-            )))
-            .bind(uuid(tenant.0))
-            .fetch_all(tx.conn())
-            .await?;
+            let apps = Self::list_in(&mut tx, tenant, None).await?;
             tx.commit().await?;
-            assemble(apps, members)
+            Ok(apps)
         }
     }
 

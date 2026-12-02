@@ -1,11 +1,11 @@
-//! Read-only decision component of #71. Full promotion evidence also requires
-//! live inventory/triage collection. This route never issues a publication report.
+//! Authenticated decision replay and immutable group readiness observations (#71).
 use std::sync::Arc;
 
 use axum::{
     Json,
+    body::Bytes,
     extract::{Path, RawQuery, State},
-    http::{HeaderMap, StatusCode, header},
+    http::{HeaderMap, Method, StatusCode, header},
 };
 use palisade_policy::bundle::{Target, TargetScope};
 use palisade_proto::{events::Uuid7, policy_bundle::content_hash};
@@ -13,7 +13,12 @@ use serde_json::{Value, json};
 
 use super::{DeviceStore, EnrolService, publication::verified};
 use crate::{
-    lookback::{ReadinessParams, postgres::DecisionWindow},
+    lookback::{
+        NotReady, ReadinessParams,
+        postgres::DecisionWindow,
+        routes::{membership_hash, new_id},
+        store::StoredReport,
+    },
     problem::Problem,
     token::TokenStore,
 };
@@ -27,8 +32,10 @@ pub(super) async fn collect(
     State((svc, tokens)): State<(Arc<EnrolService>, Arc<dyn TokenStore>)>,
     Path(group): Path<Uuid7>,
     RawQuery(query): RawQuery,
+    method: Method,
     headers: HeaderMap,
-) -> Result<Json<Value>, Problem> {
+    body: Bytes,
+) -> Result<(StatusCode, Json<Value>), Problem> {
     let now = svc.clock.now();
     let auth = headers
         .get(header::AUTHORIZATION)
@@ -37,10 +44,17 @@ pub(super) async fn collect(
     let caller = tokens
         .verify_authorization_header(auth, None, now)
         .map_err(|_| Problem::for_status(StatusCode::UNAUTHORIZED))?;
-    if !caller.has_scope("readiness:tenant_read")
-        && !caller.has_scope(&format!("readiness:group_read:{group}"))
+    let save = method == Method::POST;
+    let permission = if save { "write" } else { "read" };
+    if !caller.has_scope(&format!("readiness:tenant_{permission}"))
+        && !caller.has_scope(&format!("readiness:group_{permission}:{group}"))
     {
         return Err(Problem::for_status(StatusCode::FORBIDDEN));
+    }
+    let current = query.as_deref().is_none_or(str::is_empty);
+    if !body.is_empty() || (save && !current) {
+        return Err(Problem::for_status(StatusCode::BAD_REQUEST)
+            .with_detail("saved reports take no query parameters or client evidence"));
     }
     let DeviceStore::Postgres(pg) = &svc.store else {
         return Err(Problem::for_status(StatusCode::SERVICE_UNAVAILABLE));
@@ -61,12 +75,17 @@ pub(super) async fn collect(
             Problem::for_status(StatusCode::BAD_REQUEST).with_detail("window ends in the future")
         );
     }
-    let mut window = DecisionWindow::open(
+    let revision = svc.repo.identity_revision(caller.tenant);
+    let mut window = DecisionWindow::for_request(
         &pg.db,
         caller.tenant,
         group,
         until,
-        ReadinessParams::default(),
+        ReadinessParams {
+            max_unresolved_triage_items: current.then_some(0),
+            ..ReadinessParams::default()
+        },
+        save,
     )
     .await
     .map_err(unavailable)?;
@@ -91,17 +110,96 @@ pub(super) async fn collect(
     }
     let active_devices = window.members().len();
     let devices_with_inventory = window.devices_with_inventory().await.map_err(unavailable)?;
-    let report = window.analyse(bundle).await.map_err(unavailable)?;
-    let mut replay = serde_json::to_value(report).map_err(unavailable)?;
-    // Event replay cannot observe the number of unresolved inbox items.
-    if let Some(devices) = replay["devices"].as_array_mut() {
-        for device in devices {
-            device["unresolved_triage_items"] = Value::Null;
+    let live = if !current {
+        Err("historical_inbox_snapshot")
+    } else if active_devices == 0 {
+        Err("active_group_members")
+    } else if usize::try_from(devices_with_inventory).ok() != Some(active_devices) {
+        Err("completed_device_inventory")
+    } else if let Some(revision) = revision {
+        window
+            .live_evidence(&*svc.repo, revision, &bundle, now)
+            .await
+            .map_err(unavailable)?
+    } else {
+        Err("identity_snapshot")
+    };
+    let members_hash = membership_hash(window.members());
+    let counts = live.as_ref().ok().map(|e| {
+        window
+            .members()
+            .iter()
+            .map(|id| (*id, e.unresolved.get(id).copied().unwrap_or(0)))
+            .collect::<std::collections::BTreeMap<_, _>>()
+    });
+    let mut report = window
+        .analyse(bundle, live.as_ref().ok())
+        .await
+        .map_err(unavailable)?;
+    if current && live.is_err() {
+        for device in &mut report.devices {
+            device.ready = false;
+            if !device.reasons.contains(&NotReady::InsufficientData) {
+                device.reasons.push(NotReady::InsufficientData);
+            }
         }
+        report.devices_ready = 0;
+        report.devices_insufficient_data = active_devices as u64;
+        report.ready_share = 0.0;
     }
-    Ok(Json(json!({
-        "group_id":group, "policy_hash":published.bundle_hash, "decision_replay":replay,
-        "current_inventory":{"active_devices":active_devices,"devices_with_completed_inventory":devices_with_inventory},
-        "readiness_status":"insufficient_data", "missing_evidence":["inbox_coverage","unresolved_triage_items"]
-    })))
+    let status = if live.is_err() || report.devices_insufficient_data > 0 {
+        "insufficient_data"
+    } else if report.all_ready() {
+        "ready"
+    } else {
+        "not_ready"
+    };
+    let inventory = json!({"active_devices":active_devices,"devices_with_completed_inventory":devices_with_inventory});
+    let missing: Vec<_> = live.as_ref().err().copied().into_iter().collect();
+    let mark_unknown = |replay: &mut Value| {
+        if live.is_err()
+            && let Some(devices) = replay["devices"].as_array_mut()
+        {
+            for device in devices {
+                device["unresolved_triage_items"] = Value::Null;
+            }
+        }
+    };
+    if save {
+        let id = new_id(now_secs).ok_or_else(|| unavailable("no fresh report ID"))?;
+        let mut stored =
+            StoredReport::new(id, Some(group), now_secs, &report).map_err(unavailable)?;
+        let replay = &mut stored.report;
+        mark_unknown(replay);
+        replay["publication_base_hash"] = json!(published.bundle_hash);
+        // A newer incomplete observation supersedes earlier evidence. Only a complete
+        // projection carries the live provenance and membership required by publication.
+        if live.is_ok() {
+            replay["publication_members_hash"] = json!(members_hash);
+            replay["inbox_coverage_source"] = json!("live_group");
+        }
+        replay["readiness_status"] = json!(status);
+        replay["missing_evidence"] = json!(missing);
+        replay["current_inventory"] = inventory;
+        replay["unresolved_triage_by_device"] = json!(counts);
+        window
+            .finish(Some(&mut stored))
+            .await
+            .map_err(unavailable)?;
+        return Ok((
+            StatusCode::CREATED,
+            Json(serde_json::to_value(stored).map_err(unavailable)?),
+        ));
+    }
+    window.finish(None).await.map_err(unavailable)?;
+    let mut replay = serde_json::to_value(report).map_err(unavailable)?;
+    mark_unknown(&mut replay);
+    Ok((
+        StatusCode::OK,
+        Json(json!({
+            "group_id":group, "policy_hash":published.bundle_hash, "decision_replay":replay,
+            "current_inventory":inventory, "unresolved_triage_by_device":counts,
+            "readiness_status":status, "missing_evidence":missing
+        })),
+    ))
 }

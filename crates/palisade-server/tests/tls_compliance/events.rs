@@ -1,4 +1,7 @@
 //! Production HTTP listeners backed by disposable PostgreSQL and real certificates.
+#[path = "live_readiness.rs"]
+mod live_readiness;
+
 use super::*;
 use palisade_proto::events::Event;
 use palisade_server::{

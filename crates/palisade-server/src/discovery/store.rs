@@ -155,6 +155,23 @@ pub struct PgImports {
 }
 
 impl PgImports {
+    pub(crate) async fn group_items_in(
+        tx: &mut crate::db::TenantTx,
+        tenant: TenantId,
+        group: Uuid7,
+    ) -> Result<Vec<DiscoveryItem>, DbError> {
+        let items = sqlx::query_scalar(
+            "SELECT i.item FROM palisade.discovery_item i JOIN palisade.discovery_import d
+                 ON (i.tenant_id, i.import_id) = (d.tenant_id, d.id)
+                 WHERE d.tenant_id = $1 AND d.group_id = $2 ORDER BY i.import_id, i.ordinal",
+        )
+        .bind(uuid(tenant.0))
+        .bind(uuid(group))
+        .fetch_all(tx.conn())
+        .await?;
+        items.into_iter().map(from_json).collect()
+    }
+
     /// A store over `db`, which must be migrated to `0016` or later.
     #[must_use]
     pub const fn new(db: Database) -> Self {
@@ -398,17 +415,9 @@ impl ImportStore for PgImports {
     ) -> BoxFuture<'_, Result<Vec<DiscoveryItem>, DbError>> {
         Box::pin(async move {
             let mut tx = self.db.tenant_tx(&scope(tenant)).await?;
-            let items = sqlx::query_scalar(
-                "SELECT i.item FROM palisade.discovery_item i JOIN palisade.discovery_import d
-                 ON (i.tenant_id, i.import_id) = (d.tenant_id, d.id)
-                 WHERE d.tenant_id = $1 AND d.group_id = $2 ORDER BY i.import_id, i.ordinal",
-            )
-            .bind(uuid(tenant.0))
-            .bind(uuid(group))
-            .fetch_all(tx.conn())
-            .await?;
+            let items = Self::group_items_in(&mut tx, tenant, group).await?;
             tx.commit().await?;
-            items.into_iter().map(from_json).collect()
+            Ok(items)
         })
     }
 

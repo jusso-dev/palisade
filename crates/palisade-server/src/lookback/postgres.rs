@@ -1,6 +1,9 @@
 //! Fixed-window decision evidence for production readiness. Policy, current
-//! membership and the event stream share a read-only MVCC snapshot.
+//! membership, inbox evidence and the event stream share an MVCC snapshot.
 use std::collections::BTreeSet;
+
+mod live;
+pub(crate) use live::LiveEvidence;
 
 use palisade_policy::bundle::{BundleSets, PolicyBundle};
 use palisade_proto::comms::ingest::MAX_EVENTS_BODY;
@@ -38,11 +41,25 @@ impl DecisionWindow {
         until: i64,
         params: ReadinessParams,
     ) -> Result<Self, AnalysisError> {
+        Self::for_request(db, tenant, group, until, params, false).await
+    }
+
+    pub(crate) async fn for_request(
+        db: &Database,
+        tenant: TenantId,
+        group: Uuid7,
+        until: i64,
+        params: ReadinessParams,
+        save: bool,
+    ) -> Result<Self, AnalysisError> {
         params.check()?;
-        let mut tx = db
-            .tenant_snapshot(&TenantScope::one(uuid(tenant.0)))
-            .await
-            .map_err(storage)?;
+        let scope = TenantScope::one(uuid(tenant.0));
+        let mut tx = if save {
+            db.report_snapshot(&scope).await
+        } else {
+            db.tenant_snapshot(&scope).await
+        }
+        .map_err(storage)?;
         let members = PgEnrolStore::group_members(&mut tx, tenant, group)
             .await
             .map_err(storage)?;
@@ -106,23 +123,20 @@ impl DecisionWindow {
         .map(|row| row.map_err(storage))
     }
 
-    /// Replay decisions against the supplied verified bundle. This component has no
-    /// inbox source. A request for a triage threshold therefore fails explicitly.
-    ///
-    /// # Errors
-    /// The bundle, query, scratch storage or replay failed. No partial result is returned.
-    pub(crate) async fn analyse(mut self, bundle: PolicyBundle) -> Result<Report, AnalysisError> {
-        if self.params.max_unresolved_triage_items.is_some() {
-            return Err(AnalysisError::Params(
-                "missing inbox evidence for triage threshold".into(),
-            ));
-        }
+    /// Replay decisions using the optional inbox evidence collected in this window.
+    pub(crate) async fn analyse(
+        &mut self,
+        bundle: PolicyBundle,
+        live: Option<&LiveEvidence>,
+    ) -> Result<Report, AnalysisError> {
+        let inbox_coverage = live.map(|e| e.coverage.clone());
+        let unresolved_triage_by_device = live.map(|e| e.unresolved.clone()).unwrap_or_default();
         let policy = bundle
             .validate()
             .map_err(|_| AnalysisError::Policy("invalid replay policy".into()))?;
         let library = BundleSets::new(&bundle);
         let until = self.until;
-        let devices = std::mem::take(&mut self.members);
+        let devices = self.members.clone();
         let params = self.params;
         let (pages, mut rx) = tokio::sync::mpsc::channel::<Vec<String>>(1);
         let worker = tokio::task::spawn_blocking(move || {
@@ -133,17 +147,20 @@ impl DecisionWindow {
                 devices,
                 until,
                 params,
-                unresolved_triage_by_device: Default::default(),
-                inbox_coverage: None,
+                unresolved_triage_by_device,
+                inbox_coverage,
             };
             let pages = std::iter::from_fn(|| rx.blocking_recv()).map(|page| {
-                page.into_iter()
-                    .map(|s| {
-                        Event::from_json(&s).map_err(|_| {
-                            AnalysisError::Journal("invalid stored decision envelope".into())
-                        })
-                    })
-                    .collect::<Result<Vec<_>, _>>()
+                let mut events = Vec::with_capacity(page.len());
+                for raw in page {
+                    let event = Event::from_json(&raw).map_err(|_| {
+                        AnalysisError::Journal("invalid stored decision envelope".into())
+                    })?;
+                    if !palisade_proto::discovery::is_forwarded_event(&event) {
+                        events.push(event);
+                    }
+                }
+                Ok(events)
             });
             analyse_pages(&request, pages)
         });
@@ -161,12 +178,22 @@ impl DecisionWindow {
             }
         }
         drop(rows);
-        self.tx.commit().await.map_err(storage)?;
         if !page.is_empty() {
             let _ = pages.send(page).await;
         }
         drop(pages);
         worker.await.map_err(storage)?
+    }
+
+    pub(crate) async fn finish(
+        mut self,
+        stored: Option<&mut super::store::StoredReport>,
+    ) -> Result<(), DbError> {
+        if let Some(report) = stored {
+            report.created_at =
+                super::store::PgReports::insert(&mut self.tx, self.tenant, report).await?;
+        }
+        self.tx.commit().await
     }
 }
 
