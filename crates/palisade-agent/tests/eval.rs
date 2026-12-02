@@ -516,6 +516,14 @@ fn live_execution_path_evaluates_signer_spki_end_to_end_and_caches_tiers() {
 
     let dir = TempDir::new("spki");
     let cache = activate_policy(dir.path(), doc, 5);
+    let empty = cache
+        .report_current_hits(Timestamp::from_unix_micros(Y2030_MICROS - 1_000_000).unwrap())
+        .expect("a quiet signed bundle must still report its observation window");
+    assert!(empty.rules.is_empty());
+    assert_eq!(
+        empty.bundle_hash,
+        cache.current().bundle_sha256().map(|h| h.to_string())
+    );
 
     let allowed_path = r"C:\Program Files\Acme\tool.exe";
     let other_path = r"C:\Temp\fixture.pdf.exe";
@@ -635,6 +643,8 @@ fn live_execution_path_evaluates_signer_spki_end_to_end_and_caches_tiers() {
     let hits = cache
         .report_current_hits(Timestamp::from_unix_micros(Y2030_MICROS).unwrap())
         .expect("live evaluations must populate rule hit counters");
+    assert_eq!(hits.bundle_hash, empty.bundle_hash);
+    assert_eq!(hits.observed_since, empty.observed_since);
     assert_eq!(hits.rules.len(), 1);
     assert_eq!(hits.rules[0].hits_total, 3);
     assert_eq!(hits.rules[0].hits_since_report, 3);

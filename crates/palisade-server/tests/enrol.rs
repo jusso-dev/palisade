@@ -4815,6 +4815,7 @@ async fn agent_rule_hit_reports_upload_over_mtls_to_v1_hits() {
     let policy_id = PolicyId("019a0000-0000-7000-8000-00000000aa01".parse().unwrap());
     let rule_id = RuleId("019a0000-0000-7000-8000-00000000bb01".parse().unwrap());
     let report = HitReport {
+        bundle_hash: None,
         policy_id,
         revision: 3,
         at: PolicyTimestamp(1_795_478_400),

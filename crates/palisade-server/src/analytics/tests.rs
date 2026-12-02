@@ -372,6 +372,7 @@ pub(super) fn hits(
     DeviceHits {
         device: device(device_n),
         report: HitReport {
+            bundle_hash: None,
             policy_id: palisade_policy::model::PolicyId(uuid(1)),
             revision: 1,
             at: t(at_secs),

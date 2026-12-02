@@ -33,7 +33,6 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use palisade_policy::evaluate::Evaluator;
 use palisade_policy::lifecycle::counters::HitReport;
-use palisade_policy::lifecycle::{BulkOp, RuleLocation, bulk};
 use palisade_policy::model::{PolicyDocument, PolicyId, RuleId};
 use palisade_proto::events::{EventType, HostId, Sha256Hex, TenantId, Timestamp, Uuid7};
 use palisade_proto::pki::Clock;
@@ -42,8 +41,8 @@ use serde_json::json;
 use sha2::{Digest as _, Sha256};
 
 use super::{
-    DeviceHits, HygieneParams, MeterReport, MeterTarget, PropagationParams, RuleActivity,
-    group_usage, hygiene, meter, propagation,
+    DeviceHits, HygieneParams, MeterReport, MeterTarget, PropagationParams, group_usage, hygiene,
+    meter, propagation,
 };
 use crate::apps::{ApplicationStore as _, Evidence, MemoryApplications};
 use crate::enrol::{
@@ -752,58 +751,20 @@ fn retirement_draft(s: &DevAnalytics, req: RetireRequest) -> Response {
             "Retirement needs the published authoring document to preserve its governance metadata.",
         );
     };
-    let mut doc = (*source).clone();
+    let doc = (*source).clone();
     if doc.policy.id != req.policy_id || doc.policy.revision != req.base_revision {
         return problem(
             StatusCode::CONFLICT,
             "Published policy has changed. Review hygiene again.",
         );
     }
-    let Some(revision) = req.base_revision.checked_add(1) else {
-        return problem(StatusCode::CONFLICT, "Policy revision exhausted.");
-    };
     let now = s.clock.now();
     let reports = s.hits.group_reports(s.tenant, s.group, None);
     let devices = group_devices(&s.store, s.tenant, s.group);
     let usage = group_usage(&doc, reports.iter().map(AsRef::as_ref), &devices, now);
-    let mut selected = Vec::new();
-    for set in &doc.rule_sets {
-        for rule in &set.rules {
-            if req.rules.contains(&rule.id)
-                && rule.enabled
-                && !set.mandatory
-                && usage
-                    .get(&rule.id)
-                    .is_some_and(|u| u.activity(days, now) == RuleActivity::Unused)
-            {
-                selected.push(RuleLocation {
-                    rule_set_id: set.id,
-                    rule_id: rule.id,
-                });
-            }
-        }
-    }
-    if selected.len() != req.rules.len() {
-        return problem(
-            StatusCode::CONFLICT,
-            "Selection includes a protected rule or a rule without sufficient evidence of inactivity.",
-        );
-    }
-    let at = palisade_policy::model::Timestamp(now.unix_micros().div_euclid(1_000_000));
-    let audit = match bulk(
-        &mut doc,
-        &selected,
-        &BulkOp::Retire,
-        &req.actor,
-        &req.reason,
-        at,
-    ) {
-        Ok(change) => change,
-        Err(err) => return problem(StatusCode::BAD_REQUEST, err.to_string()),
-    };
-    doc.policy.revision = revision;
-    match doc.validate() {
-        Ok(draft) => {
+    match super::retirement::draft(doc, &req.rules, &usage, days, now, &req.actor, &req.reason) {
+        Ok((draft, audit)) => {
+            let revision = draft.policy.revision;
             let change = json!(audit);
             tracing::info!(
                 event = "dev.policy.retirement_drafted",
@@ -818,15 +779,12 @@ fn retirement_draft(s: &DevAnalytics, req: RetireRequest) -> Response {
             );
             axum::Json(json!({
                 "base_revision": req.base_revision,
-                "document": draft.document(),
+                "document": draft,
                 "change": change
             }))
             .into_response()
         }
-        Err(_) => problem(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "Retirement would produce an invalid policy.",
-        ),
+        Err(problem) => problem.into_response(),
     }
 }
 

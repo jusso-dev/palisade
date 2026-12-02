@@ -162,7 +162,10 @@ pub(super) async fn publish(
     Ok(Json(receipt))
 }
 
-fn request_digest(caller: &VerifiedToken, request: &impl Serialize) -> Result<Sha256Hex, Problem> {
+pub(super) fn request_digest(
+    caller: &VerifiedToken,
+    request: &impl Serialize,
+) -> Result<Sha256Hex, Problem> {
     let bytes =
         serde_json::to_vec(&(&caller.id, &caller.created_by, request)).map_err(unavailable)?;
     Ok(content_hash(&bytes))
@@ -177,7 +180,7 @@ fn publisher(
     group_operator(tokens, headers, group, now, "publish")
 }
 
-fn group_operator(
+pub(super) fn group_operator(
     tokens: &dyn TokenStore,
     headers: &HeaderMap,
     group: Uuid7,

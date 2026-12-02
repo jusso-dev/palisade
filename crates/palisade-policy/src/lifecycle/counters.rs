@@ -243,6 +243,9 @@ pub struct HitReport {
     pub policy_id: PolicyId,
     /// The bundle revision the counters belong to.
     pub revision: u64,
+    /// Hex SHA-256 of the bundle running these counters, when known by the agent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bundle_hash: Option<String>,
     /// When the report was taken.
     pub at: Timestamp,
     /// Whether this is a restart snapshot ([`Counters::snapshot`]), whose
@@ -393,6 +396,7 @@ impl Counters {
         HitReport {
             policy_id: self.policy_id,
             revision: self.revision,
+            bundle_hash: None,
             at,
             snapshot: !advance,
             observed_since,

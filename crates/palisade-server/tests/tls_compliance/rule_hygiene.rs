@@ -1,4 +1,7 @@
 //! Counter ingestion and hygiene reads through the production TLS listeners.
+#[path = "retirement.rs"]
+mod retirement;
+
 use super::*;
 use palisade_policy::{
     bundle::{Body, Header, PolicyBundle, SourceRevisions, Target, TargetScope},

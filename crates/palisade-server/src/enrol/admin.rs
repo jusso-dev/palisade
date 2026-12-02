@@ -68,6 +68,14 @@ pub(super) fn routes(service: Arc<EnrolService>, tokens: Arc<dyn TokenStore>) ->
                 get(super::hygiene::report),
             )
             .route(
+                "/api/v1/groups/{group}/analytics/hygiene/retire",
+                post(super::hygiene::retirement::create),
+            )
+            .route(
+                "/api/v1/groups/{group}/analytics/hygiene/retire/{change}",
+                get(super::hygiene::retirement::read),
+            )
+            .route(
                 "/api/v1/groups/{group}/readiness/replay",
                 get(super::readiness::collect),
             )

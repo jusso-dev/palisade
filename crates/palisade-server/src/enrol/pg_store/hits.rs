@@ -60,8 +60,17 @@ impl PgEnrolStore {
         doc: &PolicyDocument,
         members: &BTreeSet<HostId>,
         now: Timestamp,
+        required_bundle: Option<(&str, Timestamp)>,
     ) -> Result<BTreeMap<RuleId, RuleUsage>, DbError> {
         let mut usage = GroupUsage::new(doc, members, now);
+        let required_hash = required_bundle.map(|(hash, generated)| {
+            // The observed interval cannot predate the signed bundle.
+            let micros = generated.unix_micros();
+            let first_second =
+                micros.div_euclid(1_000_000) + i64::from(micros.rem_euclid(1_000_000) != 0);
+            usage.require_observation_after(palisade_policy::model::Timestamp(first_second));
+            hash
+        });
         let mut rows = sqlx::query_as::<_, StoredReport>(
             "SELECT r.device_id, r.digest, r.report, r.membership_since,
                     r.membership_since IS NOT DISTINCT FROM d.counter_group_since AS current_membership,
@@ -78,18 +87,29 @@ impl PgEnrolStore {
             let mut report = row.report.0;
             if let Some(since) = row.membership_since {
                 restrict_to_membership(&mut report, since);
-                if row.current_membership
-                    && members.contains(&host)
-                    && report.observed_since.is_none()
-                {
-                    // A later full report cannot recover ambiguous deltas from this period.
-                    usage.require_observation_after(report.at);
-                }
             } else if let Some(start) = &mut report.observed_since {
                 // Never count time before the device's first enrollment as observed.
                 let enrolled = row.enrolled_at.div_euclid(1_000_000)
                     + i64::from(row.enrolled_at.rem_euclid(1_000_000) != 0);
                 start.0 = start.0.max(enrolled);
+            }
+            // A revision number may be reused in another bundle. Legacy or
+            // different-bundle reports can disprove inactivity, never prove it.
+            if required_hash.is_some_and(|hash| {
+                report.bundle_hash.as_deref() != Some(hash)
+                    || report.policy_id != doc.policy.id
+                    || report.revision != doc.policy.revision
+                    || report.snapshot
+            }) {
+                report.observed_since = None;
+            }
+            if (row.membership_since.is_some() || required_hash.is_some())
+                && row.current_membership
+                && members.contains(&host)
+                && report.observed_since.is_none()
+            {
+                // A later report cannot retroactively establish coverage through this gap.
+                usage.require_observation_after(report.at);
             }
             usage.record(host, &report, row.digest, row.current_membership);
         }

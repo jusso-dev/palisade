@@ -1,4 +1,5 @@
-//! Read-only group hygiene from the signed publication and authenticated counters.
+//! Group hygiene from the signed publication and authenticated counters.
+pub(super) mod retirement;
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
@@ -79,7 +80,7 @@ pub(super) async fn report(
     let doc = bundle.body.document();
     let members = window.members().clone();
     let active_devices = members.len();
-    let usage = PgEnrolStore::rule_usage(&mut window.tx, tenant, group, doc, &members, now)
+    let usage = PgEnrolStore::rule_usage(&mut window.tx, tenant, group, doc, &members, now, None)
         .await
         .map_err(unavailable)?;
     let dates = sqlx::query_scalar::<_, sqlx::types::Json<BTreeMap<RuleId, Date>>>(

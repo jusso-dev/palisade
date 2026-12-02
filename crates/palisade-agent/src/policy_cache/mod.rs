@@ -234,6 +234,13 @@ impl Active {
         self.diagnostic_window
     }
 
+    fn hit_report(&self, now: Timestamp) -> Option<HitReport> {
+        let hash = self.bundle_sha256()?;
+        let mut report = self.counters.report(policy_timestamp(now));
+        report.bundle_hash = Some(hash.to_string());
+        Some(report)
+    }
+
     /// The engine.
     pub const fn engine(&self) -> &Engine {
         &self.engine
@@ -652,12 +659,9 @@ impl PolicyCache {
 
     /// Takes a periodic [`HitReport`] from the currently active policy bundle
     /// at `now`, advancing its `hits_since_report` watermark. Returns `None`
-    /// while running a built-in policy or when no rules have hits.
+    /// while running a built-in policy. Empty reports establish observation coverage.
     pub fn report_current_hits(&self, now: Timestamp) -> Option<HitReport> {
-        let active = self.current();
-        active.bundle()?;
-        let report = active.counters().report(policy_timestamp(now));
-        (!report.rules.is_empty()).then_some(report)
+        self.current().hit_report(now)
     }
 
     /// Periodic rule-hit upload interval from active policy governance
@@ -1041,14 +1045,11 @@ impl PolicyCache {
         let prev = self
             .active
             .swap(Arc::new(compiled.into_active(load, candidate.clone_file())));
-        if prev.bundle().is_some() {
-            let final_report = prev.counters().report(policy_timestamp(now));
-            if !final_report.rules.is_empty() {
-                if locked.pending_hits.len() >= MAX_PENDING_HIT_REPORTS {
-                    locked.pending_hits.pop_front();
-                }
-                locked.pending_hits.push_back(final_report);
+        if let Some(final_report) = prev.hit_report(now) {
+            if locked.pending_hits.len() >= MAX_PENDING_HIT_REPORTS {
+                locked.pending_hits.pop_front();
             }
+            locked.pending_hits.push_back(final_report);
         }
         self.notify_signature(setup, load);
         if !plan.signed {

@@ -1057,15 +1057,27 @@ impl CheckInContext {
         }
         let mut uploaded = 0usize;
         let mut retry = Vec::new();
-        for report in reports {
+        for mut report in reports {
             let Ok(body) = serde_json::to_vec(&report) else {
                 continue;
             };
-            match self
-                .client
-                .request("POST", comms::PATH_HITS, Some(&body), comms::MAX_HITS_BODY)
-                .await
+            let upload = async |body: &[u8]| {
+                self.client
+                    .request("POST", comms::PATH_HITS, Some(body), comms::MAX_HITS_BODY)
+                    .await
+            };
+            let mut result = upload(&body).await;
+            // Older servers reject unknown JSON fields. Preserve their counter
+            // ingestion without stripping the bundle binding from queued retries.
+            if result.as_ref().is_ok_and(|r| r.status == 400)
+                && let Some(hash) = report.bundle_hash.take()
             {
+                if let Ok(legacy) = serde_json::to_vec(&report) {
+                    result = upload(&legacy).await;
+                }
+                report.bundle_hash = Some(hash);
+            }
+            match result {
                 Ok(resp) if resp.status == 200 => {
                     uploaded += 1;
                 }

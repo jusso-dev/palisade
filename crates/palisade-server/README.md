@@ -785,6 +785,30 @@ parseable version, or an unflagged rule needs missing execution facts. An
 absent or disabled advisory source also leaves the flag unassessed. A complete
 result covers the accepted version advisories only.
 
+#### Draft a bulk retirement
+
+On the admin listener, POST to `/api/v1/groups/{group}/analytics/hygiene/retire`
+with the `policy:group_draft:UUID` or `policy:tenant_draft` grant. Supply
+`change_id` (a new UUIDv7), the hygiene report's `policy_hash` as `base_hash`, the full authored
+policy under `source`, the selected rule IDs under `rules`, and a `reason`.
+For a policy with empty governance metadata, `source` can be omitted.
+The source must reproduce the signed single-policy group body, including its
+governance digest. An envelope alone cannot recover missing governance metadata.
+
+The server rechecks every selected rule under the same transaction that saves
+the draft. Each current member must report continuous coverage for the exact
+bundle hash over the 90-day window. An agent with zero hits sends an empty
+report. Older reports without a hash still contribute to hygiene and can
+establish use. They cannot authorize retirement. A new match, insufficient
+coverage, a protected rule or a changed publication prevents the whole edit.
+
+The receipt contains one validated next-revision document, the authenticated
+actor and token ID, the reason, each rule edit, the signed base and the usage
+evidence. Retrying with the same token, change ID and request returns the saved
+receipt. GET `/api/v1/groups/{group}/analytics/hygiene/retire/{change_id}` with
+`policy:group_read:UUID` or `policy:tenant_read` to review it later. Publication
+requires a separate manual decision.
+
 ### Mode on the device list
 
 `GET /api/v1/devices` requires `devices:read` and lists the caller's tenant.
