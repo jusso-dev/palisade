@@ -733,8 +733,8 @@ fn retirement_draft(s: &DevAnalytics, req: RetireRequest) -> Response {
         return problem(StatusCode::CONFLICT, "Policy revision exhausted.");
     };
     let now = s.clock.now();
-    let devices = group_devices(&s.store, s.tenant, s.group);
     let reports = s.hits.group_reports(s.tenant, s.group, None);
+    let devices = group_devices(&s.store, s.tenant, s.group);
     let usage = group_usage(&doc, reports.iter().map(AsRef::as_ref), &devices, now);
     let mut selected = Vec::new();
     for set in &doc.rule_sets {

@@ -132,7 +132,7 @@ the same rules, with a limit of 4 KiB; a trailing newline is not part of the pas
 Its contents are held in zeroising buffers while loading, and error messages name the path and
 the problem, never any content.
 
-On Windows, provision each secret on a volume with persistent ACLs, such as NTFS.
+On Windows, provision each secret on a local volume with persistent ACLs, such as NTFS (SMB/network shares are not supported).
 Use a directory where only the service account, SYSTEM and built-in Administrators can
 create, replace or delete files. Before writing secret bytes, set the file owner to one of
 those three identities and grant the account running the server Read access. Use ordinary

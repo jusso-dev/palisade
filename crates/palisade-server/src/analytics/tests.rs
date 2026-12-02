@@ -418,7 +418,10 @@ fn incomplete_or_ambiguous_device_history_cannot_establish_unused() {
         match reason {
             "legacy" => bad.report.observed_since = None,
             "short" => bad.report.observed_since.as_mut().unwrap().0 += 1,
-            "stale" => bad.report.at.0 -= D + 1,
+            "stale" => {
+                bad.report.at.0 -= D + 1;
+                bad.report.observed_since.as_mut().unwrap().0 -= D + 1;
+            }
             "future" => bad.report.at.0 += 1,
             "snapshot" => bad.report.snapshot = true,
             "policy" => bad.report.policy_id = palisade_policy::model::PolicyId(uuid(99)),

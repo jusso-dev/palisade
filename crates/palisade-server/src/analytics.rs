@@ -1059,7 +1059,7 @@ pub struct RuleHygiene {
 pub enum RuleActivity {
     /// At least one confirmed match during the lookback.
     Matched,
-    /// No match over the whole common observation window.
+    /// Sufficient coverage with no match during the requested lookback ending at `through`.
     Unused,
     /// Missing, short, stale or ambiguous history.
     #[default]

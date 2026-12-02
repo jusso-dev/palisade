@@ -287,8 +287,9 @@ pub fn process_user_sid() -> io::Result<Sid> {
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
 }
 
-/// Reads a descriptor only if the volume enforces persistent ACLs.
-/// Some filesystems synthesize a descriptor even without ACL support.
+/// Reads a descriptor only if the handle refers to a local volume that enforces
+/// persistent ACLs. Some filesystems synthesize a descriptor without ACL
+/// support, and SMB/network shares are intentionally refused.
 pub fn read_persistent_descriptor(file: &File) -> io::Result<Vec<u8>> {
     use windows_sys::Win32::Storage::FileSystem::GetVolumeInformationByHandleW;
     use windows_sys::Win32::System::SystemServices::FILE_PERSISTENT_ACLS;
@@ -308,7 +309,13 @@ pub fn read_persistent_descriptor(file: &File) -> io::Result<Vec<u8>> {
         )
     };
     if ok == 0 {
-        return Err(io::Error::last_os_error());
+        let err = io::Error::last_os_error();
+        return Err(io::Error::new(
+            err.kind(),
+            format!(
+                "cannot verify local-volume persistent ACL support (secrets must reside on a local NTFS/ReFS volume, not an SMB share): {err}"
+            ),
+        ));
     }
     if flags & FILE_PERSISTENT_ACLS == 0 {
         return Err(io::Error::new(
