@@ -14,6 +14,7 @@ use std::process::{Command, Stdio};
 use std::sync::Arc;
 
 use super::recovery::RecoveryGrant;
+use crate::mode::TrustedTime;
 use crate::policy_cache::{Protector, SharedTrust};
 use palisade_core::platform::Clock;
 use palisade_policy::model::UpdateSettings;
@@ -37,7 +38,7 @@ use super::history::{
 use super::snapshot::RollbackCache;
 use super::{
     Blocked, DeviceState, Downloaded, Downloader, FileStaging, Installer, PlanInput, Staging,
-    Unsupported, UpdatePolicy, download, install_verified, plan,
+    Unsupported, UpdatePolicy, download, plan, verify_staged,
 };
 use crate::comms::transport::Client;
 
@@ -291,6 +292,17 @@ impl Installer for HelperLauncherInstaller {
     }
 
     fn install(&mut self, manifest: &UpdateManifest) -> Result<(), String> {
+        self.install_if(manifest, &|| true).map(|_| ())
+    }
+
+    fn install_if(
+        &mut self,
+        manifest: &UpdateManifest,
+        window_open: &dyn Fn() -> bool,
+    ) -> Result<bool, String> {
+        if !window_open() {
+            return Ok(false);
+        }
         if !self.helper_exe.is_file() {
             return Err(format!(
                 "updater helper binary not found at {}",
@@ -335,6 +347,10 @@ impl Installer for HelperLauncherInstaller {
         plan.save(&plan_path)
             .map_err(|e| format!("cannot write helper plan: {e}"))?;
 
+        // Staging the helper executable and its plan can cross the closing hour.
+        if !window_open() {
+            return Ok(false);
+        }
         Command::new(&staged_helper)
             .arg("--apply")
             .arg(&plan_path)
@@ -343,7 +359,7 @@ impl Installer for HelperLauncherInstaller {
             .stderr(Stdio::null())
             .spawn()
             .map_err(|e| format!("cannot spawn updater helper: {e}"))?;
-        Ok(())
+        Ok(true)
     }
 
     fn roll_back(&mut self) -> Result<(), String> {
@@ -656,6 +672,13 @@ impl UpdateManager {
         self.history.load().ok().and_then(|s| s.pending_report)
     }
 
+    /// Starts measuring elapsed time when an authenticated check-in reply arrives.
+    pub(crate) fn offer_time(&self, server_time: Timestamp) -> TrustedTime {
+        let time = TrustedTime::new();
+        time.anchor(server_time, self.clock.monotonic());
+        time
+    }
+
     /// Handles an [`UpdateOffer`] delivered in a check-in response.
     ///
     /// Executes trust-root & manifest verification, policy/target/window
@@ -668,6 +691,17 @@ impl UpdateManager {
         transport: &impl UpdateTransport,
         pointer: Option<UpdateRootPointer>,
         now: Timestamp,
+    ) -> Option<UpdateReport> {
+        let time = self.offer_time(now);
+        self.handle_offer_at(offer, transport, pointer, &time).await
+    }
+
+    pub(crate) async fn handle_offer_at(
+        &mut self,
+        offer: &UpdateOffer,
+        transport: &impl UpdateTransport,
+        pointer: Option<UpdateRootPointer>,
+        time: &TrustedTime,
     ) -> Option<UpdateReport> {
         let arch = self.arch?;
         let started_mono = self.clock.monotonic().0;
@@ -707,6 +741,13 @@ impl UpdateManager {
                     Some(format!("cannot fetch update manifest: {e}")),
                 );
             }
+        };
+        let Some(now) = time.timestamp(self.clock.monotonic()) else {
+            return self.queue_report(
+                offer.version,
+                UpdateState::Blocked,
+                Some("update time unavailable".into()),
+            );
         };
         let signed_manifest = match SignedManifest::decode(&manifest_bytes) {
             Ok(m) => m,
@@ -809,23 +850,41 @@ impl UpdateManager {
         {
             return self.queue_report(manifest.version, UpdateState::Blocked, Some(error));
         }
-        self.installer.set_offer_context(
-            offer,
-            &rollback_manifest,
-            scope,
-            self.policy.commit_timeout,
-            download_ms,
-        );
-        let result = install_verified(
+        let result = match verify_staged(
             &manifest,
             &mut staging,
             self.verifier.as_ref(),
             &self.publisher_pin,
-            self.installer.as_mut(),
-        );
+        ) {
+            Ok(_) => {
+                self.installer.set_offer_context(
+                    offer,
+                    &rollback_manifest,
+                    scope,
+                    self.policy.commit_timeout,
+                    download_ms,
+                );
+                let window_open = || {
+                    self.policy.windows.is_empty()
+                        || time.timestamp(self.clock.monotonic()).is_some_and(|at| {
+                            self.policy
+                                .allows_window(&self.device_probe.probe(&self.data_dir, at))
+                        })
+                };
+                self.installer
+                    .install_if(&manifest, &window_open)
+                    .map_err(|e| (UpdateState::Failed, e))
+            }
+            Err(error) => Err(error),
+        };
         let install_ms = self.elapsed_ms(install_start);
         match result {
-            Ok(_verified) => {
+            Ok(false) => self.queue_report(
+                manifest.version,
+                UpdateState::Blocked,
+                Some(Blocked::OutsideWindow.to_string()),
+            ),
+            Ok(true) => {
                 // A committed target may no longer be served when its next offer arrives.
                 // This envelope is only a hint; re-open it under the then-current root.
                 let _ = super::snapshot::write_atomic(

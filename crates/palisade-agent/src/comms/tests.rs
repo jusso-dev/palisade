@@ -40,6 +40,7 @@ mod event_load;
 mod initial_learning;
 mod renewal;
 mod rotation;
+mod update_window;
 
 #[derive(Clone, Debug)]
 struct Machine(Arc<MemoryProtector>);

@@ -2007,6 +2007,37 @@ fn hook_chain_aborts_in_reverse_and_snapshot_detects_tampering() {
 }
 
 #[test]
+fn helper_launch_defers_when_window_closes_during_preparation() {
+    let dir = TempDir::new("helper-window");
+    let exe = dir.path().join("test-helper");
+    std::fs::write(&exe, b"exit 0\n").unwrap();
+    let rollback = release("0.1.0", Arch::X86_64, b"installed");
+    let target = release("0.2.0", Arch::X86_64, b"candidate");
+    let mut launcher = HelperLauncherInstaller::new(
+        dir.path(),
+        exe,
+        rollback.version,
+        PublisherPin::by_cn("test"),
+        600,
+    );
+    launcher.set_offer_context(
+        &offer("0.2.0", 100),
+        &rollback,
+        None,
+        Duration::from_secs(600),
+        0,
+    );
+    // Model the closing instant immediately after the helper plan is ready.
+    let plan = dir.path().join(format!(
+        "update/runner/v0_2_0-{}/plan.json",
+        std::process::id()
+    ));
+    let started = launcher.install_if(&target, &|| !plan.exists()).unwrap();
+    assert_eq!(HelperPlan::load(&plan).unwrap().to_version, target.version);
+    assert!(!started, "helper spawned after window closed");
+}
+
+#[test]
 fn update_manager_handles_offer_downloads_verifies_and_reports_via_transport() {
     struct FakeTransport {
         root: Vec<u8>,

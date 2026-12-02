@@ -244,6 +244,14 @@ impl Default for UpdatePolicy {
 }
 
 impl UpdatePolicy {
+    fn allows_window(&self, device: &DeviceState) -> bool {
+        self.windows.is_empty()
+            || self
+                .windows
+                .iter()
+                .any(|w| w.contains(device.day, device.hour))
+    }
+
     /// Converts signed policy `update.*` settings into runtime [`UpdatePolicy`].
     #[must_use]
     pub fn from_settings(settings: &UpdateSettings) -> Self {
@@ -386,12 +394,7 @@ impl std::fmt::Display for Blocked {
 ///
 /// The first [`Blocked`] reason.
 pub fn preflight(policy: &UpdatePolicy, device: &DeviceState, size: u64) -> Result<(), Blocked> {
-    if !policy.windows.is_empty()
-        && !policy
-            .windows
-            .iter()
-            .any(|w| w.contains(device.day, device.hour))
-    {
+    if !policy.allows_window(device) {
         return Err(Blocked::OutsideWindow);
     }
     if device.free_disk < size.saturating_mul(3) {
@@ -660,6 +663,23 @@ pub trait Installer {
     ///
     /// A message; nothing was changed.
     fn install(&mut self, manifest: &UpdateManifest) -> Result<(), String>;
+    /// Checks the maintenance window at handoff. Backends that stage a helper
+    /// before launching it must check again immediately before spawning it.
+    /// Returns `Ok(false)` when the window has closed.
+    ///
+    /// # Errors
+    ///
+    /// Returns the installer error if handoff fails.
+    fn install_if(
+        &mut self,
+        manifest: &UpdateManifest,
+        window_open: &dyn Fn() -> bool,
+    ) -> Result<bool, String> {
+        if !window_open() {
+            return Ok(false);
+        }
+        self.install(manifest).map(|()| true)
+    }
     /// Restores the previous version.
     ///
     /// # Errors
@@ -724,6 +744,19 @@ pub fn install_verified(
     pin: &PublisherPin,
     installer: &mut dyn Installer,
 ) -> Result<VerifiedPackage, (UpdateState, String)> {
+    let verified = verify_staged(manifest, staging, verifier, pin)?;
+    installer
+        .install(manifest)
+        .map_err(|e| (UpdateState::Failed, e))?;
+    Ok(verified)
+}
+
+fn verify_staged(
+    manifest: &UpdateManifest,
+    staging: &mut FileStaging,
+    verifier: &dyn PackageVerifier,
+    pin: &PublisherPin,
+) -> Result<VerifiedPackage, (UpdateState, String)> {
     match staging.digests() {
         Ok(d) if manifest.check_package(&d).is_ok() => {}
         _ => {
@@ -734,17 +767,10 @@ pub fn install_verified(
             ));
         }
     }
-    let verified = match verifier.verify_package(staging.path(), pin) {
-        Ok(v) => v,
-        Err(e) => {
-            staging.clear();
-            return Err((UpdateState::Failed, e.to_string()));
-        }
-    };
-    installer
-        .install(manifest)
-        .map(|()| verified)
-        .map_err(|e| (UpdateState::Failed, e))
+    verifier.verify_package(staging.path(), pin).map_err(|e| {
+        staging.clear();
+        (UpdateState::Failed, e.to_string())
+    })
 }
 
 /// What the new version proved after install.

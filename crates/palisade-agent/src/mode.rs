@@ -105,6 +105,11 @@ impl TrustedTime {
         self.now_micros(now).map(|us| us.div_euclid(1_000_000))
     }
 
+    /// Trusted UTC timestamp at the supplied monotonic reading.
+    pub(crate) fn timestamp(&self, now: MonotonicTime) -> Option<Timestamp> {
+        self.now_micros(now).and_then(Timestamp::from_unix_micros)
+    }
+
     fn now_micros(&self, now: MonotonicTime) -> Option<i64> {
         let mut slot = self.slot();
         let a = (*slot)?;

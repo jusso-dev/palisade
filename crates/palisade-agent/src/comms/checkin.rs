@@ -634,6 +634,10 @@ impl CheckInContext {
                 after: None,
             };
         };
+        let offer_time = self
+            .update
+            .as_ref()
+            .map(|update| update.offer_time(reply.server_time));
         let skew = now.unix_micros().abs_diff(reply.server_time.unix_micros());
         if skew > 300_000_000 && !self.clock_skew {
             tracing::warn!(
@@ -789,11 +793,11 @@ impl CheckInContext {
             if self.cache.is_some() {
                 update.apply_policy(update_settings.as_ref());
             }
-            if !paused && let Some(offer) = &reply.update_offer {
+            if !paused && let (Some(offer), Some(time)) = (&reply.update_offer, offer_time) {
                 let transport = crate::update::ClientUpdateTransport(self.client.clone());
                 let pointer = self.trust.load().update_root();
                 update
-                    .handle_offer(offer, &transport, pointer, reply.server_time)
+                    .handle_offer_at(offer, &transport, pointer, &time)
                     .await;
             }
             self.update = Some(update);
