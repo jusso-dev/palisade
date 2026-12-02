@@ -14,7 +14,7 @@ Usage: palisade-agent (--console | --service) [--config <path>]
        palisade-agent --stash-enroll-token=<token>
        palisade-agent --seal-image
        palisade-agent --unlock-stop=<token> | --unlock-uninstall=<token>
-       palisade-agent --status [--json] | --show-config [--config <path>]
+       palisade-agent --status [--json] | --show-config [--json] [--config <path>]
        palisade-agent --explain <file|pid> [--user <sid>] [--json] [--config <path>]
        palisade-agent --policy-import <bundle> [--config <path>]
        palisade-agent --support-bundle <dir> [--config <path>]
@@ -62,7 +62,7 @@ Options:
   --config <path>    Configuration file. Without it, the agent reads
                      %ProgramData%\\Palisade\\agent.toml on Windows if it
                      exists, and uses built-in defaults otherwise.
-  --json             Format --status or --explain output as JSON.
+  --json             Format --status, --show-config or --explain output as JSON.
   --user <sid>       Evaluate --explain with this user SID. Token groups,
                      elevation and other session facts remain unknown.
   --scenario <path>  The scenario for --simulate. Without it, the built-in
@@ -268,7 +268,12 @@ pub fn parse<I: IntoIterator<Item = OsString>>(args: I) -> Result<Args, CliError
     if scenario.is_some() && mode != Mode::Simulate {
         return Err(CliError::WrongMode("--scenario"));
     }
-    if json && !matches!(mode, Mode::Explain | Mode::ExplainPid(_) | Mode::Status) {
+    if json
+        && !matches!(
+            mode,
+            Mode::Explain | Mode::ExplainPid(_) | Mode::Status | Mode::ShowConfig
+        )
+    {
         return Err(CliError::WrongMode("--json"));
     }
     // The simulator and the seal read no agent configuration.
@@ -595,7 +600,14 @@ mod tests {
             Err(CliError::MissingValue("--explain"))
         );
         assert_eq!(
-            parse_strs(&["--show-config", "--json"]),
+            parse_strs(&["--show-config", "--json"]).unwrap(),
+            Args {
+                json: true,
+                ..only(Mode::ShowConfig)
+            }
+        );
+        assert_eq!(
+            parse_strs(&["--support-bundle", "out", "--json"]),
             Err(CliError::WrongMode("--json"))
         );
         assert_eq!(

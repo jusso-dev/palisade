@@ -75,6 +75,27 @@ enum AgentCommand {
         #[arg(long)]
         json: bool,
     },
+    /// Inspect effective agent configuration (respects tamper.config_read_level).
+    Config {
+        #[command(subcommand)]
+        command: ConfigCommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum ConfigCommand {
+    /// Print the effective agent configuration with secrets redacted.
+    Show {
+        /// Print the configuration as JSON.
+        #[arg(long)]
+        json: bool,
+        /// Read from a specific install-time configuration file instead of the live service.
+        #[arg(long)]
+        config: Option<PathBuf>,
+        /// Query the live Windows service over the versioned local IPC pipe.
+        #[arg(long)]
+        live: bool,
+    },
 }
 
 #[derive(Debug, clap::Args)]
@@ -174,6 +195,21 @@ fn main() -> ExitCode {
         Command::Agent {
             command: AgentCommand::Subsystems { json },
         } => diagnostics::run(palisade_proto::local::Request::Subsystems, json),
+        Command::Agent {
+            command:
+                AgentCommand::Config {
+                    command: ConfigCommand::Show { json, config, live },
+                },
+        } => {
+            if live || (cfg!(windows) && config.is_none()) {
+                diagnostics::run(palisade_proto::local::Request::ConfigShow, json)
+            } else {
+                agent_command("--show-config", None, config, json, None).unwrap_or_else(|error| {
+                    eprintln!("Cannot run the installed agent: {error}");
+                    ExitCode::FAILURE
+                })
+            }
+        }
         Command::Inbox(args) => args.run(),
         Command::Scan(args) => scan::run(args),
         Command::Update { command } => update::run(command),

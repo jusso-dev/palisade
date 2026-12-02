@@ -142,7 +142,7 @@ Usage: palisade-agent (--console | --service) [--config <path>]
        palisade-agent --stash-enroll-token=<token>
        palisade-agent --seal-image
        palisade-agent --unlock-stop=<token> | --unlock-uninstall=<token>
-       palisade-agent --status [--json] | --show-config [--config <path>]
+       palisade-agent --status [--json] | --show-config [--json] [--config <path>]
        palisade-agent --explain <file|pid> [--user <sid>] [--json] [--config <path>]
        palisade-agent --policy-import <bundle> [--config <path>]
        palisade-agent --support-bundle <dir> [--config <path>]
@@ -190,7 +190,7 @@ Options:
   --config <path>    Configuration file. Without it, the agent reads
                      %ProgramData%\Palisade\agent.toml on Windows if it
                      exists, and uses built-in defaults otherwise.
-  --json             Format --status or --explain output as JSON.
+  --json             Format --status, --show-config or --explain output as JSON.
   --user <sid>       Evaluate --explain with this user SID. Token groups,
                      elevation and other session facts remain unknown.
   --scenario <path>  The scenario for --simulate. Without it, the built-in
@@ -233,6 +233,7 @@ Commands:
   status      Read the coarse live service state from the local Windows diagnostic pipe
   subsystems  Read live subsystem checks with the installed signed CLI as an elevated administrator
   health      Show the latest redacted health snapshot and return its health exit code
+  config      Inspect effective agent configuration (respects tamper.config_read_level)
   help        Print this message or the help of the given subcommand(s)
 
 Options:
@@ -273,6 +274,35 @@ Usage: pal agent subsystems [OPTIONS]
 Options:
       --json  Print state, check status and restart counts as JSON
   -h, --help  Print help
+```
+
+## `pal agent config`
+
+```text
+Inspect effective agent configuration (respects tamper.config_read_level)
+
+Usage: pal agent config <COMMAND>
+
+Commands:
+  show  Print the effective agent configuration with secrets redacted
+  help  Print this message or the help of the given subcommand(s)
+
+Options:
+  -h, --help  Print help
+```
+
+## `pal agent config show`
+
+```text
+Print the effective agent configuration with secrets redacted
+
+Usage: pal agent config show [OPTIONS]
+
+Options:
+      --json             Print the configuration as JSON
+      --config <CONFIG>  Read from a specific install-time configuration file instead of the live service
+      --live             Query the live Windows service over the versioned local IPC pipe
+  -h, --help             Print help
 ```
 
 ## `pal agent explain`

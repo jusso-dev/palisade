@@ -344,6 +344,95 @@ impl FileUploadSettings {
     }
 }
 
+/// Tamper protection enforcement level delivered by policy (#220).
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    Serialize,
+    Deserialize,
+    JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum TamperLevel {
+    /// Tamper protection disabled (requires break-glass or server-side RBAC change).
+    Off,
+    /// File and registry ACL hardening plus mutual watchdog monitoring only.
+    Minimal,
+    /// Adds IPC caller verification, process mitigation policies, and driver-backed
+    /// handle and registry protection when the driver is present. Default for servers
+    /// and workstations (#220).
+    #[default]
+    Moderate,
+    /// Adds strict image signature policy, call-stack/caller-image IPC checks, and
+    /// denial of debugger attach even for local administrators.
+    Strong,
+}
+
+impl TamperLevel {
+    /// Every level, in ascending strength order.
+    pub const ALL: [Self; 4] = [Self::Off, Self::Minimal, Self::Moderate, Self::Strong];
+
+    /// The `snake_case` name used in policy documents, config files and bundles.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Minimal => "minimal",
+            Self::Moderate => "moderate",
+            Self::Strong => "strong",
+        }
+    }
+}
+
+impl core::fmt::Display for TamperLevel {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Policy-delivered tamper protection settings (#220).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct TamperSettings {
+    /// Active tamper protection level (`off | minimal | moderate | strong`).
+    pub level: TamperLevel,
+    /// Read protection level for `%ProgramData%\Palisade\` and cached configuration:
+    /// `0` (SYSTEM full + Administrators read), `1` (SYSTEM full only, default), or
+    /// `2` (SYSTEM full only + machine-scope DPAPI encryption at rest).
+    #[schemars(range(max = 2))]
+    pub config_read_level: u8,
+    /// Whether `PalisadeAgent` and `PalisadeWatchdog` must remain registered under
+    /// `SafeBoot\Minimal` and `SafeBoot\Network` (default `true`).
+    pub safe_mode_register: bool,
+    /// Seconds between periodic binary and cache integrity verification passes
+    /// (`60..=86400`, default `300`).
+    #[schemars(range(min = 60, max = 86400))]
+    pub integrity_check_interval_s: u32,
+    /// Seconds of clock skew between system wall clock and trusted monotonic time
+    /// before emitting `tamper.clock.skew` (`60..=3600`, default `300`).
+    #[schemars(range(min = 60, max = 3600))]
+    pub clock_skew_threshold_s: u32,
+}
+
+impl Default for TamperSettings {
+    fn default() -> Self {
+        Self {
+            level: TamperLevel::Moderate,
+            config_read_level: 1,
+            safe_mode_register: true,
+            integrity_check_interval_s: 300,
+            clock_skew_threshold_s: 300,
+        }
+    }
+}
+
 /// Settings that apply to the whole policy. Every field is optional in a
 /// document and has the default shown in the schema.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -355,6 +444,9 @@ pub struct PolicySettings {
     /// Optional restrictions applied before a requested file may leave the device.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub file_upload: Option<FileUploadSettings>,
+    /// Optional tamper protection settings delivered in the signed policy (#220).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tamper: Option<TamperSettings>,
     /// Control level for scripts of a kind not listed in `script_control_by_kind`.
     pub script_control: ControlLevel,
     /// Control level per script kind, overriding `script_control`.
@@ -533,6 +625,7 @@ impl Default for PolicySettings {
         Self {
             comms: None,
             file_upload: None,
+            tamper: None,
             script_control: ControlLevel::Enforce,
             script_control_by_kind: BTreeMap::new(),
             dll_control: ControlLevel::Enforce,
@@ -751,6 +844,39 @@ mod comms_tests {
                 errors
                     .iter()
                     .any(|e| e.path == format!("/policy/settings/comms/{field}")),
+                "{field}"
+            );
+        }
+    }
+
+    #[test]
+    fn tamper_settings_validate_ranges_and_levels() {
+        for level in TamperLevel::ALL {
+            let mut doc = PolicyBuilder::new().build();
+            doc.policy.settings.tamper = Some(TamperSettings {
+                level,
+                ..Default::default()
+            });
+            assert!(doc.validate().is_ok(), "{level}");
+        }
+        let mut bad = PolicyBuilder::new().build();
+        bad.policy.settings.tamper = Some(TamperSettings {
+            level: TamperLevel::Strong,
+            config_read_level: 3,
+            safe_mode_register: false,
+            integrity_check_interval_s: 30,
+            clock_skew_threshold_s: 7_200,
+        });
+        let errors = bad.validate().unwrap_err();
+        for field in [
+            "config_read_level",
+            "integrity_check_interval_s",
+            "clock_skew_threshold_s",
+        ] {
+            assert!(
+                errors
+                    .iter()
+                    .any(|e| e.path == format!("/policy/settings/tamper/{field}")),
                 "{field}"
             );
         }

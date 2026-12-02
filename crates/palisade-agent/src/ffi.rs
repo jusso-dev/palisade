@@ -1310,6 +1310,97 @@ pub(crate) fn set_background_thread(on: bool) -> io::Result<()> {
     Ok(())
 }
 
+/// Launches `palisade-session.exe` inside interactive Windows session
+/// `session_id` using `WTSQueryUserToken`, `DuplicateTokenEx`, and
+/// `CreateProcessAsUserW` (#56).
+///
+/// Returns the spawned child PID on success. Both the process and thread
+/// handles returned in `PROCESS_INFORMATION` are closed before returning.
+#[allow(dead_code)]
+pub(crate) fn launch_session_helper(session_id: u32, exe: &std::path::Path) -> io::Result<u32> {
+    use windows_sys::Win32::{
+        Security::{
+            DuplicateTokenEx, SecurityIdentification, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE,
+            TOKEN_QUERY, TokenPrimary,
+        },
+        System::{
+            RemoteDesktop::WTSQueryUserToken,
+            Threading::{
+                CREATE_NO_WINDOW, CreateProcessAsUserW, PROCESS_INFORMATION, STARTUPINFOW,
+            },
+        },
+    };
+
+    let mut raw_token: HANDLE = std::ptr::null_mut();
+    // SAFETY: `raw_token` is a valid writable `HANDLE`; requires LocalSystem
+    // with `SeTcbPrivilege` in the calling service token.
+    if unsafe { WTSQueryUserToken(session_id, &raw mut raw_token) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let user_token = Token(raw_token);
+
+    let mut primary_raw: HANDLE = std::ptr::null_mut();
+    // SAFETY: `user_token.0` is an open user token from `WTSQueryUserToken`;
+    // `primary_raw` receives a new primary token wrapped immediately in `Token`.
+    let dup_ok = unsafe {
+        DuplicateTokenEx(
+            user_token.0,
+            TOKEN_ASSIGN_PRIMARY | TOKEN_DUPLICATE | TOKEN_QUERY,
+            std::ptr::null(),
+            SecurityIdentification,
+            TokenPrimary,
+            &raw mut primary_raw,
+        )
+    };
+    if dup_ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let primary = Token(primary_raw);
+
+    let app: Vec<u16> = exe.to_string_lossy().encode_utf16().chain([0]).collect();
+    let mut cmdline: Vec<u16> = format!("\"{}\" --session-id {session_id}\0", exe.display())
+        .encode_utf16()
+        .collect();
+    let mut startup: STARTUPINFOW = STARTUPINFOW {
+        cb: u32_len(size_of::<STARTUPINFOW>()),
+        ..Default::default()
+    };
+    let mut proc_info = PROCESS_INFORMATION::default();
+    // SAFETY: `primary.0` is a valid primary token; `app` is NUL-terminated
+    // UTF-16 (`lpApplicationName` prevents path-hijack); `cmdline` is a mutable
+    // NUL-terminated UTF-16 buffer; `startup.cb` is initialized; `proc_info`
+    // handles are closed immediately on success.
+    let ok = unsafe {
+        CreateProcessAsUserW(
+            primary.0,
+            app.as_ptr(),
+            cmdline.as_mut_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            0,
+            CREATE_NO_WINDOW,
+            std::ptr::null(),
+            std::ptr::null(),
+            &raw mut startup,
+            &raw mut proc_info,
+        )
+    };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let pid = proc_info.dwProcessId;
+    // SAFETY: both handles were created by `CreateProcessAsUserW` above.
+    unsafe {
+        if !proc_info.hThread.is_null() {
+            CloseHandle(proc_info.hThread);
+        }
+        if !proc_info.hProcess.is_null() {
+            CloseHandle(proc_info.hProcess);
+        }
+    }
+    Ok(pid)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

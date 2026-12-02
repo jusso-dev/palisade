@@ -3462,6 +3462,17 @@
           },
           "type": "object"
         },
+        "tamper": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TamperSettings"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Optional tamper protection settings delivered in the signed policy (#220)."
+        },
         "time_zone_basis": {
           "$ref": "#/$defs/TimeZoneBasis",
           "default": "device_local",
@@ -4707,6 +4718,72 @@
           "type": "string"
         }
       ]
+    },
+    "TamperLevel": {
+      "description": "Tamper protection enforcement level delivered by policy (#220).",
+      "oneOf": [
+        {
+          "const": "off",
+          "description": "Tamper protection disabled (requires break-glass or server-side RBAC change).",
+          "type": "string"
+        },
+        {
+          "const": "minimal",
+          "description": "File and registry ACL hardening plus mutual watchdog monitoring only.",
+          "type": "string"
+        },
+        {
+          "const": "moderate",
+          "description": "Adds IPC caller verification, process mitigation policies, and driver-backed\nhandle and registry protection when the driver is present. Default for servers\nand workstations (#220).",
+          "type": "string"
+        },
+        {
+          "const": "strong",
+          "description": "Adds strict image signature policy, call-stack/caller-image IPC checks, and\ndenial of debugger attach even for local administrators.",
+          "type": "string"
+        }
+      ]
+    },
+    "TamperSettings": {
+      "additionalProperties": false,
+      "description": "Policy-delivered tamper protection settings (#220).",
+      "properties": {
+        "clock_skew_threshold_s": {
+          "default": 300,
+          "description": "Seconds of clock skew between system wall clock and trusted monotonic time\nbefore emitting `tamper.clock.skew` (`60..=3600`, default `300`).",
+          "format": "uint32",
+          "maximum": 3600,
+          "minimum": 60,
+          "type": "integer"
+        },
+        "config_read_level": {
+          "default": 1,
+          "description": "Read protection level for `%ProgramData%\\Palisade\\` and cached configuration:\n`0` (SYSTEM full + Administrators read), `1` (SYSTEM full only, default), or\n`2` (SYSTEM full only + machine-scope DPAPI encryption at rest).",
+          "format": "uint8",
+          "maximum": 2,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "integrity_check_interval_s": {
+          "default": 300,
+          "description": "Seconds between periodic binary and cache integrity verification passes\n(`60..=86400`, default `300`).",
+          "format": "uint32",
+          "maximum": 86400,
+          "minimum": 60,
+          "type": "integer"
+        },
+        "level": {
+          "$ref": "#/$defs/TamperLevel",
+          "default": "moderate",
+          "description": "Active tamper protection level (`off | minimal | moderate | strong`)."
+        },
+        "safe_mode_register": {
+          "default": true,
+          "description": "Whether `PalisadeAgent` and `PalisadeWatchdog` must remain registered under\n`SafeBoot\\Minimal` and `SafeBoot\\Network` (default `true`).",
+          "type": "boolean"
+        }
+      },
+      "type": "object"
     },
     "TbsPosition": {
       "description": "Where the certificate of a `signer.tbs_hash` or `signer.spki_sha256`\ntest must be (#31, #318).",

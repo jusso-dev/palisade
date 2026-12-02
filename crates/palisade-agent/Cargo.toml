@@ -17,6 +17,10 @@ path = "src/main.rs"
 name = "palisade-watchdog"
 path = "src/bin/watchdog.rs"
 
+[[bin]]
+name = "palisade-session"
+path = "src/bin/session.rs"
+
 [features]
 # `--simulate`: the fake agent, built on the platform mocks in
 # `palisade-core`'s `test-util`. For development builds only; never in a
@@ -101,9 +105,13 @@ windows-sys = { workspace = true, features = [
     # process monitor's drive-to-device map (#59).
     "Win32_Storage_FileSystem",
     # The process monitor's ETW session (#59).
+    "Win32_System_Diagnostics_Debug",
     "Win32_System_Diagnostics_Etw",
     "Win32_System_EventLog",
+    "Win32_System_IO",
+    "Win32_System_Registry",
     "Win32_System_SystemInformation",
+    "Win32_System_SystemServices",
     # The resource governor's battery state (#65).
     "Win32_System_Power",
     # The process monitor's startup snapshot (#59), and the agent's own

@@ -143,16 +143,21 @@ impl LogFiles {
     }
 }
 
-/// Install-time protection for cached policy.
+/// Tamper protection settings (install-time defaults overlaid by policy, #220).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TamperConfig {
-    /// Level 2 requires encryption. Levels 0 and 1 permit a signed plaintext cache.
+    /// Enforcement level (`off | minimal | moderate | strong`). Default `moderate`.
+    pub level: palisade_policy::model::TamperLevel,
+    /// Level 0 allows SYSTEM full + Administrators read; level 1 restricts to
+    /// SYSTEM full only; level 2 additionally requires machine-scope DPAPI
+    /// encryption of cached policy and state.
     pub config_read_level: u8,
 }
 
 impl Default for TamperConfig {
     fn default() -> Self {
         Self {
+            level: palisade_policy::model::TamperLevel::Moderate,
             config_read_level: 1,
         }
     }
@@ -284,7 +289,9 @@ pub struct PolicyLayer {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TamperLayer {
-    /// Protection level for cached policy.
+    /// Tamper protection level (`off | minimal | moderate | strong`).
+    pub level: Option<palisade_policy::model::TamperLevel>,
+    /// Protection level for cached policy and configuration reads (`0 | 1 | 2`).
     pub config_read_level: Option<u8>,
 }
 
@@ -343,9 +350,15 @@ impl ConfigLayer {
                 set("policy.reverify_interval_secs");
             }
         }
-        if let Some(level) = self.tamper.as_ref().and_then(|t| t.config_read_level) {
-            config.tamper.config_read_level = level;
-            set("tamper.config_read_level");
+        if let Some(tamper) = &self.tamper {
+            if let Some(level) = tamper.level {
+                config.tamper.level = level;
+                set("tamper.level");
+            }
+            if let Some(read_level) = tamper.config_read_level {
+                config.tamper.config_read_level = read_level;
+                set("tamper.config_read_level");
+            }
         }
         if let Some(v) = self.fail_mode {
             config.fail_mode = v;

@@ -96,6 +96,99 @@ pub enum TamperEventKind {
         /// The operations it authorised.
         ops: u16,
     },
+    /// Binary SHA-256 or Authenticode self-integrity verification failed
+    /// (`tamper.binary.integrity_failed`, #220).
+    BinaryIntegrityFailed {
+        /// Why the check failed.
+        reason: IntegrityFailureReason,
+    },
+    /// A modified or deleted protected file was restored from the protected
+    /// backup copy (`tamper.file.restored`, #220).
+    FileRestored {
+        /// What kind of protected file was restored.
+        kind: RestoreKind,
+    },
+    /// A stopped or unresponsive Palisade service was revived by its peer
+    /// (`tamper.service.revived`, #220).
+    ServiceRevived {
+        /// Which service was revived.
+        service: RevivedService,
+        /// Why it had to be revived.
+        reason: RevivalReason,
+    },
+    /// The system booted in Windows Safe Mode (`tamper.boot.safe_mode`, #220).
+    BootSafeMode {
+        /// The observed safe-boot kind.
+        mode: crate::boot::BootMode,
+    },
+    /// The active tamper protection level changed (`tamper.level.changed`, #220).
+    LevelChanged {
+        /// Previous tamper level.
+        from: palisade_policy::model::TamperLevel,
+        /// New tamper level.
+        to: palisade_policy::model::TamperLevel,
+        /// Whether a service/OS reboot is required for all protections to take effect.
+        reboot_required: bool,
+    },
+    /// The Windows Security or Palisade event log was cleared (event 1102 or 104,
+    /// #220).
+    EventLogCleared {
+        /// The Windows Event ID observed (`1102` or `104`).
+        event_id: u32,
+    },
+    /// A local or remote debugger was detected attached to the agent process (#220).
+    DebuggerDetected {
+        /// `true` when `CheckRemoteDebuggerPresent` reported a remote debugger.
+        remote: bool,
+    },
+    /// Wall clock diverged from trusted monotonic time beyond the configured
+    /// threshold (`tamper.clock.skew`, #220).
+    ClockSkew {
+        /// Signed difference (system wall clock minus trusted time) in seconds.
+        skew_secs: i64,
+    },
+}
+
+/// Why binary self-integrity verification failed (#220).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IntegrityFailureReason {
+    /// Expected binary is missing from the install directory.
+    Missing,
+    /// Computed SHA-256 does not match the pinned manifest digest.
+    HashMismatch,
+    /// Authenticode signature or pinned publisher verification failed.
+    SignatureInvalid,
+    /// Binary could not be opened or read.
+    Unreadable,
+}
+
+/// Which class of protected file was restored from backup (#220).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RestoreKind {
+    /// An installed Palisade executable or DLL.
+    Binary,
+    /// The cached policy bundle or anti-rollback record.
+    PolicyCache,
+    /// An agent configuration file.
+    Config,
+}
+
+/// Which service was revived by mutual monitoring (#56, #220).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RevivedService {
+    /// `PalisadeAgent`.
+    Agent,
+    /// `PalisadeWatchdog`.
+    Watchdog,
+}
+
+/// Why a service had to be revived (#56, #220).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RevivalReason {
+    /// Stopped without an authorised break-glass session.
+    StoppedUnauthorized,
+    /// Running but unresponsive to health checks / IPC pings.
+    Unresponsive,
 }
 
 /// The kind of protected object a [`TamperEventKind::Detected`] is about.
@@ -103,10 +196,20 @@ pub enum TamperEventKind {
 pub enum Object {
     /// A file or folder.
     File,
-    /// A registry key.
+    /// A registry key (including IFEO / SilentProcessExit).
     Registry,
     /// A service's configuration or security.
     Service,
+    /// Process hardening or anti-debug check.
+    Process,
+    /// Event log channel security or clearing.
+    EventLog,
+    /// Local IPC pipe security or caller verification.
+    Ipc,
+    /// Installed binary integrity.
+    Binary,
+    /// SafeBoot registration key.
+    SafeMode,
 }
 
 impl TamperEventKind {
@@ -123,6 +226,14 @@ impl TamperEventKind {
             Self::DailyCodeUsed { .. } => "unlock.daily_code_used",
             Self::GroupStopCodeUsed { .. } => "unlock.group_stop_code_used",
             Self::CliPasswordUsed { .. } => "unlock.cli_password_used",
+            Self::BinaryIntegrityFailed { .. } => "tamper.binary.integrity_failed",
+            Self::FileRestored { .. } => "tamper.file.restored",
+            Self::ServiceRevived { .. } => "tamper.service.revived",
+            Self::BootSafeMode { .. } => "tamper.boot.safe_mode",
+            Self::LevelChanged { .. } => "tamper.level.changed",
+            Self::EventLogCleared { .. } => "tamper.eventlog.cleared",
+            Self::DebuggerDetected { .. } => "tamper.process.debugger_detected",
+            Self::ClockSkew { .. } => "tamper.clock.skew",
         }
     }
 

@@ -110,11 +110,36 @@ fn admin_config(args: &cli::Args) -> Result<palisade_agent::config::LoadedConfig
 fn show_config(args: &cli::Args) -> ExitCode {
     match admin_config(args) {
         Ok(loaded) => {
-            print!(
-                "{}",
-                palisade_agent::admin::config_text(&loaded, |k| std::env::var(k).ok())
-            );
-            ExitCode::SUCCESS
+            // Respect `tamper.config_read_level` when checking an explicit or
+            // local configuration without an active SYSTEM service context:
+            // explicit `--config` files on dev/admin hosts or SYSTEM callers
+            // are allowed; on Windows installed paths without SYSTEM, level >= 1
+            // requires the live service IPC or maintenance unlock.
+            let tier = if args.config.is_some() || !cfg!(windows) {
+                palisade_proto::local::AccessTier::System
+            } else {
+                palisade_proto::local::AccessTier::Admin
+            };
+            let result = if args.json {
+                palisade_agent::admin::config_json_checked(&loaded, None, tier, false, |k| {
+                    std::env::var(k).ok()
+                })
+                .map(|j| format!("{j}\n"))
+            } else {
+                palisade_agent::admin::config_text_checked(&loaded, None, tier, false, |k| {
+                    std::env::var(k).ok()
+                })
+            };
+            match result {
+                Ok(text) => {
+                    print!("{text}");
+                    ExitCode::SUCCESS
+                }
+                Err(denied) => {
+                    eprintln!("palisade-agent: {denied}");
+                    ExitCode::FAILURE
+                }
+            }
         }
         Err(code) => code,
     }

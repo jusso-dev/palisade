@@ -627,6 +627,15 @@
 623 allowed 2
 624 exclude_paths 2
 625 require_user_notice 2
+626 tamper 2
+627 level 2
+628 minimal 2
+629 moderate 2
+630 strong 2
+631 config_read_level 2
+632 safe_mode_register 2
+633 integrity_check_interval_s 2
+634 clock_skew_threshold_s 2
 -1 description 1
 -2 hidden 1
 -3 category_path 1

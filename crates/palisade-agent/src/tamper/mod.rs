@@ -40,10 +40,13 @@
 
 #![forbid(unsafe_code)]
 
+pub mod checks;
 pub mod events;
 pub mod harden;
+pub mod integrity;
 pub mod keys;
 pub mod lockout;
+pub mod process;
 pub mod redeem;
 pub mod state;
 mod subsystem;
@@ -108,6 +111,11 @@ pub struct Guard {
     /// state may be one a previous run left open, which is never taken up.
     started: AtomicBool,
     stop: watch::Sender<bool>,
+    /// Active tamper protection level (default `Moderate`, updated by policy or
+    /// SYSTEM IPC).
+    level: Mutex<palisade_policy::model::TamperLevel>,
+    /// Active `tamper.config_read_level` (`0 | 1 | 2`, default `1`).
+    config_read_level: std::sync::atomic::AtomicU8,
     /// A server-signed lower bound on real time known at construction (the
     /// trust set's issue time), which the stored floor is raised to.
     initial_floor: i64,
@@ -141,7 +149,83 @@ impl Guard {
             base: Mutex::new(None),
             started: AtomicBool::new(false),
             stop: watch::channel(false).0,
+            level: Mutex::new(palisade_policy::model::TamperLevel::Moderate),
+            config_read_level: std::sync::atomic::AtomicU8::new(1),
             initial_floor,
+        }
+    }
+
+    /// The currently active tamper protection level.
+    #[must_use]
+    pub fn level(&self) -> palisade_policy::model::TamperLevel {
+        *self.level.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The currently active `tamper.config_read_level` (`0 | 1 | 2`).
+    #[must_use]
+    pub fn config_read_level(&self) -> u8 {
+        self.config_read_level.load(Ordering::Acquire)
+    }
+
+    /// Updates `tamper.config_read_level` (clamped to `0..=2`).
+    pub fn set_config_read_level(&self, level: u8) {
+        self.config_read_level
+            .store(level.min(2), Ordering::Release);
+    }
+
+    /// Updates the active tamper protection level (from policy or authorised
+    /// SYSTEM IPC), emitting `tamper.level.changed` when it changes (#220).
+    ///
+    /// Returns `(changed, reboot_required)`.
+    pub fn set_level(&self, next: palisade_policy::model::TamperLevel) -> (bool, bool) {
+        let mut guard = self.level.lock().unwrap_or_else(PoisonError::into_inner);
+        let from = *guard;
+        if from == next {
+            return (false, false);
+        }
+        *guard = next;
+        drop(guard);
+        let reboot_required =
+            process::MitigationPolicySet::requires_restart_on_transition(from, next);
+        tracing::warn!(
+            from = from.as_str(),
+            to = next.as_str(),
+            reboot_required,
+            "tamper protection level changed"
+        );
+        self.emit(TamperEventKind::LevelChanged {
+            from,
+            to: next,
+            reboot_required,
+        });
+        // Moving to `Off` allows stopping; moving back to any active level
+        // re-closes the stop gate unless a maintenance session is running.
+        if next == palisade_policy::model::TamperLevel::Off {
+            self.publish(true);
+        } else {
+            let unlocked = self.allows(Operation::Stop) || self.allows(Operation::Uninstall);
+            self.publish(unlocked);
+        }
+        (true, reboot_required)
+    }
+
+    /// Checks wall clock against the counted trusted-time floor and emits
+    /// `tamper.clock.skew` if `|wall - trusted|` exceeds `threshold_secs` (#220).
+    /// Returns `Some(skew_secs)` when skew exceeded the threshold.
+    pub fn check_clock_skew(&self, threshold_secs: u32) -> Option<i64> {
+        let trusted = self.counted_floor()?;
+        let wall = self.clock.now_utc().0;
+        let skew_secs = (wall.saturating_sub(trusted)) / 1_000_000;
+        if skew_secs.unsigned_abs() > u64::from(threshold_secs) {
+            tracing::warn!(
+                skew_secs,
+                threshold_secs,
+                "clock skew exceeded tamper threshold"
+            );
+            self.emit(TamperEventKind::ClockSkew { skew_secs });
+            Some(skew_secs)
+        } else {
+            None
         }
     }
 

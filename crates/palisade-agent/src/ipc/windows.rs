@@ -1,6 +1,7 @@
-//! SCM-hosted local diagnostics. All privileged evidence is observed by the service.
+//! SCM-hosted versioned local IPC (`\\.\pipe\palisade.agent.v1`, #56, #220).
+//! All privileged evidence is observed by the service.
 
-use palisade_proto::local::Outcome;
+use palisade_proto::local::{AccessTier, CallerIdentity, IpcTamperLevel, Outcome};
 use std::{
     collections::{HashMap, VecDeque},
     fs::File,
@@ -17,7 +18,7 @@ use tokio::{
 };
 use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
 
-use super::{Caller, dispatch, empty};
+use super::{DispatchHooks, dispatch, empty, frame_error_reply};
 use crate::{
     ffi::{pipe, security},
     policy_cache::builtin::signed_image,
@@ -92,18 +93,75 @@ async fn serve(
     predates_listener: bool,
     limits: Arc<RateLimit>,
     report: Option<ReportSource>,
+    guard: Option<Arc<crate::tamper::Guard>>,
 ) -> io::Result<()> {
-    let Some(request) = super::read_request(&mut server).await? else {
-        return Ok(());
+    let request = match super::read_request(&mut server).await? {
+        Ok(req) => req,
+        Err(err) => {
+            let reply = frame_error_reply(&err);
+            if let Some(data) = reply.payload()
+                && let Ok(size) = u32::try_from(data.len())
+            {
+                let _ = server.write_u32_le(size).await;
+                let _ = server.write_all(&data).await;
+            }
+            return Ok(());
+        }
     };
     let peer = pipe::caller(&server, &process)?;
+    let tier = if peer.system {
+        AccessTier::System
+    } else if peer.admin {
+        AccessTier::Admin
+    } else {
+        AccessTier::Interactive
+    };
     let reply = if limits.admit(peer.sid) {
-        let caller = Caller {
-            admin: peer.admin,
-            signed_cli,
+        let caller = CallerIdentity {
+            tier,
+            signed_caller: signed_cli,
             predates_listener,
         };
-        dispatch(request, &caller, || report.and_then(|r| r()))
+        let guard_cfg = guard.clone();
+        let guard_lvl = guard.clone();
+        let hooks = DispatchHooks {
+            report: Box::new(move || report.and_then(|r| r())),
+            config_show: Box::new(move |caller_tier| {
+                let loaded = crate::config::load(None).map_err(|_| Outcome::Unavailable)?;
+                let unlocked = guard_cfg
+                    .as_ref()
+                    .is_some_and(|g| g.allows(palisade_proto::pki::unlock::Operation::Stop));
+                crate::admin::config_text_checked(&loaded, None, caller_tier, unlocked, |k| {
+                    std::env::var(k).ok()
+                })
+                .map_err(|_| Outcome::Denied)
+            }),
+            unlock: Box::new(|_op, _token| Err(Outcome::Unavailable)),
+            set_tamper_level: Box::new(move |level, reason| {
+                let Some(g) = guard_lvl else {
+                    return Err(Outcome::Unavailable);
+                };
+                let target = match level {
+                    IpcTamperLevel::Off => palisade_policy::model::TamperLevel::Off,
+                    IpcTamperLevel::Minimal => palisade_policy::model::TamperLevel::Minimal,
+                    IpcTamperLevel::Moderate => palisade_policy::model::TamperLevel::Moderate,
+                    IpcTamperLevel::Strong => palisade_policy::model::TamperLevel::Strong,
+                };
+                tracing::warn!(
+                    level = target.as_str(),
+                    reason,
+                    "IPC requested tamper level change"
+                );
+                let (_, reboot_required) = g.set_level(target);
+                Ok(if reboot_required {
+                    "level_changed reboot_required".into()
+                } else {
+                    "level_changed".into()
+                })
+            }),
+            collect_diagnostics: Box::new(|| Ok("available".into())),
+        };
+        dispatch(&request, caller, hooks)
     } else {
         empty(Outcome::Denied)
     };
@@ -117,7 +175,15 @@ async fn serve(
     Ok(())
 }
 
-pub(crate) struct Diagnostics;
+pub(crate) struct Diagnostics {
+    guard: Option<Arc<crate::tamper::Guard>>,
+}
+
+impl Diagnostics {
+    pub(crate) fn new(guard: Option<Arc<crate::tamper::Guard>>) -> Self {
+        Self { guard }
+    }
+}
 
 impl Subsystem for Diagnostics {
     fn name(&self) -> &'static str {
@@ -162,7 +228,15 @@ impl Subsystem for Diagnostics {
                             if recent.len() == 8 { recent.pop_front(); }
                             recent.push_back(process.clone());
                         }
-                        let handler = serve(active, process, signed_cli, known, limits.clone(), ctx.report_source());
+                        let handler = serve(
+                            active,
+                            process,
+                            signed_cli,
+                            known,
+                            limits.clone(),
+                            ctx.report_source(),
+                            self.guard.clone(),
+                        );
                         clients.spawn(timeout(Duration::from_secs(3), handler));
                     }
                 }
@@ -181,8 +255,6 @@ mod tests {
 
     #[tokio::test]
     async fn real_connected_peer_is_identified_and_unsigned_diagnostic_denied() {
-        // Private per-test pipe. This exercises identification-level impersonation
-        // without installing a service or requiring LocalSystem on a Windows runner.
         let name = format!(r"\\.\pipe\palisade-ipc-test-{}", std::process::id());
         let server = ServerOptions::new()
             .first_pipe_instance(true)
@@ -195,9 +267,7 @@ mod tests {
                 .security_qos_flags(SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION)
                 .open(name)
                 .unwrap();
-            let frame = Request::Subsystems.encode();
-            file.write_all(&u32::try_from(frame.len()).unwrap().to_le_bytes())
-                .unwrap();
+            let frame = Request::Subsystems.encode_frame().unwrap();
             file.write_all(&frame).unwrap();
             let mut header = [0; 4];
             file.read_exact(&mut header).unwrap();
@@ -211,8 +281,6 @@ mod tests {
         let peer = pipe::connect(&server).unwrap();
         assert_eq!(peer.pid, std::process::id());
         assert!(peer.created > 0 && !peer.image.is_empty());
-        // No approved CLI pin (unsigned development install). Use the same
-        // authenticated dispatch, regardless of the test account's privilege.
         timeout(
             Duration::from_secs(5),
             serve(
@@ -221,6 +289,7 @@ mod tests {
                 false,
                 false,
                 Arc::new(RateLimit::default()),
+                None,
                 None,
             ),
         )

@@ -34,6 +34,7 @@ pub mod policy_cache;
 pub mod profile;
 #[cfg(windows)]
 pub mod service;
+pub mod session;
 pub mod settings;
 #[cfg(feature = "test-util")]
 pub mod simulate;

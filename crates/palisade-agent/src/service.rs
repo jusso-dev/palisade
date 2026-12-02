@@ -257,11 +257,14 @@ fn run(
     crate::bootstrap::on_start();
     // The platform profile and the golden-image identity state (#68).
     crate::image::on_start();
+    let guard_handle = tamper.as_ref().map(crate::tamper::GuardSubsystem::guard);
     let mut extra: Vec<Arc<dyn crate::subsystem::Subsystem>> = tamper
         .into_iter()
         .map(|t| Arc::new(t) as Arc<dyn crate::subsystem::Subsystem>)
         .collect();
-    extra.push(Arc::new(crate::ipc::windows::Diagnostics));
+    extra.push(Arc::new(crate::ipc::windows::Diagnostics::new(
+        guard_handle,
+    )));
     let supervisor = match host::agent_supervisor_with(&loaded, extra) {
         Ok(supervisor) => supervisor,
         Err(e) => {

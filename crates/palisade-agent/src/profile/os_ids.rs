@@ -13,3 +13,8 @@ pub const TERMINAL_SERVER: &str = r"SYSTEM\CurrentControlSet\Control\Terminal Se
 /// Holds `MachineGuid`, which the OS generates at setup and generates
 /// again when a generalised image first boots as a new machine.
 pub const CRYPTOGRAPHY: &str = r"SOFTWARE\Microsoft\Cryptography";
+/// Image File Execution Options key inspected for debugger redirection (#220).
+pub const IFEO: &str = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options";
+/// SilentProcessExit key inspected for unauthorised exit monitoring (#220).
+pub const SILENT_PROCESS_EXIT: &str =
+    r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\SilentProcessExit";

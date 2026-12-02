@@ -1222,6 +1222,29 @@ impl Validator {
                 );
             }
         };
+        if let Some(t) = &s.tamper {
+            range(
+                self,
+                "tamper/config_read_level",
+                t.config_read_level.into(),
+                0,
+                2,
+            );
+            range(
+                self,
+                "tamper/integrity_check_interval_s",
+                t.integrity_check_interval_s.into(),
+                60,
+                86_400,
+            );
+            range(
+                self,
+                "tamper/clock_skew_threshold_s",
+                t.clock_skew_threshold_s.into(),
+                60,
+                3_600,
+            );
+        }
         if let Some(upload) = &s.file_upload {
             let max = crate::model::perf::limits::MAX_EXCLUSIONS;
             range(

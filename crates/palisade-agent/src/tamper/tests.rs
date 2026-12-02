@@ -982,3 +982,143 @@ fn server_revoked_nonces_end_active_session_and_block_offline_redemption() {
     // Presenting the unused revoked token offline is now rejected as replay/revoked.
     assert!(rig.unlock(&unused_tok, Operation::Stop).is_err());
 }
+
+#[tokio::test]
+async fn policy_tamper_updates_watch_triggers_and_debugger_detection_flow_through_subsystem() {
+    use crate::subsystem::Subsystem as _;
+    use palisade_policy::model::{PolicySettings as BundleSettings, TamperLevel, TamperSettings};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Debug)]
+    struct StubHardening {
+        applied: std::sync::Mutex<Vec<TamperLevel>>,
+        debugger: bool,
+    }
+    impl super::process::ProcessHardening for StubHardening {
+        fn apply_mitigations(&self, level: TamperLevel) -> super::process::MitigationReport {
+            self.applied.lock().unwrap().push(level);
+            super::process::MitigationReport {
+                applied: vec!["ProcessDynamicCodePolicy"],
+                failed: Vec::new(),
+            }
+        }
+        fn check_debugger(&self) -> super::process::DebuggerStatus {
+            super::process::DebuggerStatus {
+                local: self.debugger,
+                remote: false,
+            }
+        }
+    }
+
+    let rig = Rig::new("policy-watch-debug");
+    let guard = Arc::new(rig.guard());
+
+    // Clock skew detection against trusted floor.
+    rig.clock.set_utc(NOW - 10 * MINUTE);
+    assert!(guard.check_clock_skew(300).is_some());
+    assert!(
+        rig.kinds()
+            .iter()
+            .any(|k| matches!(k, TamperEventKind::ClockSkew { .. }))
+    );
+    rig.clock.set_utc(NOW);
+
+    let cfg = Arc::new(crate::host::ConfigSubsystem::new(
+        crate::config::LoadedConfig {
+            config: crate::config::AgentConfig::default(),
+            source: None,
+        },
+    ));
+    let harden_runs = Arc::new(AtomicUsize::new(0));
+    let runs_clone = Arc::clone(&harden_runs);
+    let hardening = Arc::new(StubHardening {
+        applied: std::sync::Mutex::new(Vec::new()),
+        debugger: true,
+    });
+    let (watch_tx, watch_rx) = tokio::sync::mpsc::channel(8);
+
+    let sub = Arc::new(
+        GuardSubsystem::new(Arc::clone(&guard))
+            .with_hardener(Box::new(move || {
+                runs_clone.fetch_add(1, Ordering::SeqCst);
+                0
+            }))
+            .with_process_hardening(
+                Arc::clone(&hardening) as Arc<dyn super::process::ProcessHardening>
+            )
+            .with_watch_triggers(watch_rx)
+            .with_config_updates(cfg.subscribe()),
+    );
+    let (ctx, ctrl) = crate::subsystem::SubsystemContext::for_test();
+    let task = tokio::spawn(sub.run(ctx));
+    ctrl.wait_ready().await;
+
+    // Wait for startup harden + debugger check.
+    for _ in 0..50 {
+        if harden_runs.load(Ordering::SeqCst) >= 1 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(harden_runs.load(Ordering::SeqCst) >= 1);
+    assert_eq!(
+        hardening.applied.lock().unwrap().as_slice(),
+        &[TamperLevel::Moderate]
+    );
+
+    // Policy update raises tamper level to Strong & config_read_level to 2.
+    assert!(cfg.apply_policy(&BundleSettings {
+        tamper: Some(TamperSettings {
+            level: TamperLevel::Strong,
+            config_read_level: 2,
+            ..Default::default()
+        }),
+        ..Default::default()
+    }));
+    for _ in 0..50 {
+        if guard.level() == TamperLevel::Strong {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert_eq!(guard.level(), TamperLevel::Strong);
+    assert_eq!(guard.config_read_level(), 2);
+
+    // Watch trigger runs a debounced verify-and-repair pass immediately.
+    let before = harden_runs.load(Ordering::SeqCst);
+    watch_tx
+        .send(super::checks::WatchTrigger::RegistryKeyChanged(
+            r"SOFTWARE\Palisade\Agent".into(),
+        ))
+        .await
+        .unwrap();
+    for _ in 0..50 {
+        if harden_runs.load(Ordering::SeqCst) > before {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(harden_runs.load(Ordering::SeqCst) > before);
+
+    ctrl.stop();
+    task.await.unwrap().unwrap();
+
+    let kinds = rig.kinds();
+    assert!(
+        kinds
+            .iter()
+            .any(|k| matches!(k, TamperEventKind::DebuggerDetected { remote: false })),
+        "{kinds:?}"
+    );
+    assert!(
+        kinds.iter().any(|k| matches!(
+            k,
+            TamperEventKind::LevelChanged {
+                from: TamperLevel::Moderate,
+                to: TamperLevel::Strong,
+                reboot_required: true,
+            }
+        )),
+        "{kinds:?}"
+    );
+}

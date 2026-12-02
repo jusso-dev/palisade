@@ -643,6 +643,17 @@ compares (#31).
 | `o` | The organisation. |
 | `full_dn` | The whole distinguished name, as RFC 4514 writes it. |
 
+## TamperLevel
+
+Tamper protection enforcement level delivered by policy (#220).
+
+| Value | Meaning |
+|---|---|
+| `off` | Tamper protection disabled (requires break-glass or server-side RBAC change). |
+| `minimal` | File and registry ACL hardening plus mutual watchdog monitoring only. |
+| `moderate` | Adds IPC caller verification, process mitigation policies, and driver-backed handle and registry protection when the driver is present. Default for servers and workstations (#220). |
+| `strong` | Adds strict image signature policy, call-stack/caller-image IPC checks, and denial of debugger attach even for local administrators. |
+
 ## TbsPosition
 
 Where the certificate of a `signer.tbs_hash` or `signer.spki_sha256`
