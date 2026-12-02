@@ -457,7 +457,9 @@ mod tests {
             let subscription = Subscription::start(
                 "System",
                 saved,
-                Some(7),
+                // Bookmark replay queries every record. Use the same stream to
+                // capture its expected successor, regardless of event timestamps.
+                None,
                 Arc::new(move |r| {
                     let _ = tx.try_send(r);
                 }),
@@ -493,7 +495,7 @@ mod tests {
         assert!(following.1 > first);
         assert_eq!(
             resumed, following,
-            "native restart must return the exact next retained bookmark and record"
+            "native restart after System record {first} must return its exact successor"
         );
     }
 }
