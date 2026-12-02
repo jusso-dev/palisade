@@ -60,7 +60,7 @@ pub struct CommsSubsystem {
     mode: Option<Arc<ModeController>>,
     files: Option<Arc<dyn FileAccess>>,
     inventory: Option<Arc<dyn InventorySource>>,
-    template_inventory: Mutex<Option<super::inventory::InventoryListing>>,
+    template_inventory: Mutex<Option<(std::path::PathBuf, super::inventory::InventoryListing)>>,
     /// The cache whose state the health report describes (#67). Read
     /// only: bundles are delivered to [`Self::cache`].
     reported: Option<Arc<PolicyCache>>,
@@ -159,11 +159,9 @@ impl CommsSubsystem {
         // the inherited inventory database while it still describes the sealed
         // image, before the local journal adds the clone's changes.
         #[cfg(windows)]
-        if crate::image::DeviceBinding::installed(&self.config.data_dir).registered_first_boot() {
-            match source.snapshot() {
-                Ok(listing) => self.template_inventory = Mutex::new(Some(listing)),
-                Err(reason) => tracing::warn!(%reason, "cannot read template inventory"),
-            }
+        {
+            let binding = crate::image::DeviceBinding::installed(&self.config.data_dir);
+            self.template_inventory = Mutex::new(capture_template(&binding, source.as_ref()));
         }
         self.inventory = Some(source);
         self
@@ -476,18 +474,33 @@ impl CommsSubsystem {
             // restarted agent never reuses a prior snapshot generation after
             // losing in-memory upload state (#480).
             let gen_seed = u64::try_from(self.now().unix_micros()).unwrap_or(1).max(1);
-            let mut sync = InventorySync::new(source).with_initial_generation(gen_seed);
-            if let Some(template) = self
+            let captured = self
                 .template_inventory
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .take()
-            {
-                sync = sync.with_template(template);
-            }
-            ctx.inventory = Some(sync);
+                .take();
+            ctx.inventory = Some(
+                InventorySync::new(source)
+                    .with_initial_generation(gen_seed)
+                    .with_captured_template(captured),
+            );
         }
         Ok(ctx)
+    }
+}
+
+#[cfg(any(windows, test))]
+pub(super) fn capture_template(
+    binding: &crate::image::DeviceBinding,
+    source: &dyn InventorySource,
+) -> Option<(std::path::PathBuf, super::inventory::InventoryListing)> {
+    let marker = binding.pending_template_inventory()?;
+    match source.snapshot() {
+        Ok(listing) => Some((marker, listing)),
+        Err(reason) => {
+            tracing::warn!(%reason, "cannot read template inventory");
+            None
+        }
     }
 }
 

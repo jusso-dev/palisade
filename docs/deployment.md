@@ -122,8 +122,19 @@ msiexec /i Palisade-0.1.0-x64.msi /qn /norestart ^
 
 The installer runs `palisade-agent.exe --seal-image` before starting the service so the template
 never enrols or acquires a shared device identity. On first boot after generalisation (new machine
-GUID), each clone enrols with a distinct identity and reports its template linkage. Deliver the
-enrolment token to clones via the handoff file or a first-boot provisioning script.
+GUID), provision each clone with its server URL, CA pin and registration code. A first-boot
+script can run the following command before starting the service. Set `PALISADE_CA_PIN` to the
+trusted `sha256/...` CA pin. Restrict the code file to the provisioning account.
+
+```bat
+"%ProgramFiles%\Palisade\palisade-agent.exe" --enrol --server https://palisade.example ^
+  --ca-pin "%PALISADE_CA_PIN%" --code-file "%ProgramData%\Palisade\clone-registration-code"
+```
+
+A fresh `GOLDENIMAGE=1` installation reports an unregistered template and uploads a full first
+inventory. Delta seeding requires an enrolled reference device with a complete server inventory.
+See [golden images, VDI and clones](packaging.md#golden-images-vdi-and-clones) for the capture
+sequence and machine-protected policy cache limitation.
 
 ### Custom installation directory
 

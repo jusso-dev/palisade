@@ -233,7 +233,7 @@ struct State {
     check_ins: Vec<palisade_proto::comms::CheckIn>,
     clone_reports: Vec<palisade_proto::comms::ImageOrigin>,
     template_inventory: Option<Sha256Hex>,
-    inventory_request_bytes: usize,
+    inventory_body_bytes: usize,
     inventory_bodies: Vec<Vec<u8>>,
     inventory_deltas: Vec<palisade_proto::comms::inventory::InventoryBatch>,
     /// The next answers to check-ins, as (status, `Retry-After`); then
@@ -365,7 +365,7 @@ async fn serve(listener: TcpListener, config: Arc<ArcSwap<ServerConfig>>, server
                     .into_owned();
             let body = &buf[head_end..head_end + len];
             if line.starts_with("POST /v1/inventory") {
-                server.state.lock().unwrap().inventory_request_bytes += head_end + len;
+                server.state.lock().unwrap().inventory_body_bytes += body.len();
             }
             if cert.is_some() && line.starts_with("POST /v1/checkin ") {
                 let headers = String::from_utf8_lossy(&buf[..head_end]);
@@ -1164,36 +1164,68 @@ async fn the_agent_enrols_checks_in_and_takes_trust_sets_and_policy() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn sealed_image_enrols_five_distinct_clones_and_recovers_their_identity() {
-    use super::inventory::{InventoryListing, InventorySource, InventorySync, SnapshotItem};
-    use crate::image::{self, DeviceBinding};
+fn image_registry(guid: &str) -> palisade_core::test_util::MockRegistry {
     use palisade_core::{
         platform::{Hive, RegistryValue},
         test_util::MockRegistry,
     };
+    let mut registry = MockRegistry::new();
+    registry.set_value(
+        Hive::LocalMachine,
+        crate::profile::os_ids::CRYPTOGRAPHY,
+        "MachineGuid",
+        RegistryValue::String(guid.to_owned()),
+    );
+    registry
+}
+
+fn copy_image_fixture(source: &std::path::Path, child: &std::path::Path) {
+    use std::fs;
+    fs::create_dir(child).unwrap();
+    for entry in fs::read_dir(source).unwrap() {
+        let entry = entry.unwrap();
+        let target = child.join(entry.file_name());
+        let kind = entry.file_type().unwrap();
+        if kind.is_dir() {
+            copy_image_fixture(&entry.path(), &target);
+        } else {
+            assert!(kind.is_file());
+            fs::copy(entry.path(), target).unwrap();
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sealed_image_enrols_five_distinct_clones_and_recovers_their_identity() {
+    use super::inventory::InventorySync;
+    use crate::image::{self, DeviceBinding};
+    use crate::inventory::{
+        entry::{Discovery, EntryKey, IdentitySummary, InvEntry},
+        files::InventoryFiles,
+        store::{InventoryStore, JournalCursor, sqlite::SqliteStore},
+    };
+    use palisade_core::platform::UtcTime;
+    use std::sync::atomic::AtomicBool;
     use std::{collections::BTreeSet, fs, path::Path};
 
-    #[derive(Debug)]
-    struct Files(InventoryListing);
-    impl InventorySource for Files {
-        fn snapshot(&self) -> Result<InventoryListing, String> {
-            Ok(self.0.clone())
+    fn inventory(dir: &Path) -> (Arc<Mutex<SqliteStore>>, Arc<InventoryFiles>) {
+        let dir = dir.join("data/inventory");
+        fs::create_dir_all(&dir).unwrap();
+        let store = Arc::new(Mutex::new(
+            SqliteStore::open(&dir.join("inventory.sqlite3")).unwrap(),
+        ));
+        let files = InventoryFiles::from_store(store.clone(), Arc::new(AtomicBool::new(true)));
+        (store, Arc::new(files))
+    }
+
+    fn file_key(n: usize) -> EntryKey {
+        EntryKey {
+            volume_serial: 1,
+            file_id: (n as u128).to_le_bytes(),
         }
     }
 
-    fn machine(guid: &str) -> MockRegistry {
-        let mut registry = MockRegistry::new();
-        registry.set_value(
-            Hive::LocalMachine,
-            crate::profile::os_ids::CRYPTOGRAPHY,
-            "MachineGuid",
-            RegistryValue::String(guid.to_owned()),
-        );
-        registry
-    }
-
-    fn store(dir: &Path, registry: &MockRegistry) -> IdentityStore {
+    fn store(dir: &Path, registry: &palisade_core::test_util::MockRegistry) -> IdentityStore {
         IdentityStore::new(&dir.join("data"), Box::new(MemoryProtector::new().unwrap()))
             .with_binding(DeviceBinding::new(dir, registry))
     }
@@ -1208,30 +1240,47 @@ async fn sealed_image_enrols_five_distinct_clones_and_recovers_their_identity() 
         proxy: None,
         ..CommsConfig::default()
     };
-    let template = machine("template");
+    let template = image_registry("template");
     let facts = device_facts("desktop").unwrap();
     let (original, original_store) = load_or_enrol_with_store(
         &config_at(&source),
         store(&source, &template),
         facts.clone(),
         now(),
+        &key_provider::SoftwareKeyProvider,
     )
     .await
     .unwrap();
-    let baseline = InventoryListing {
-        identified: (0_u16..800)
-            .map(|n| SnapshotItem {
-                path: format!(r"C:\Program Files\Template\component-{n}.exe"),
-                sha256: Sha256Hex::from_bytes([n.to_le_bytes()[0]; 32]),
-                authenticode_sha256: None,
+    let (db, baseline) = inventory(&source);
+    {
+        let mut db = db.lock().unwrap();
+        for n in 0..800 {
+            let mut entry = InvEntry::new(
+                file_key(n),
+                format!(r"C:\Program Files\Template\component-{n}.exe"),
+                UtcTime(10),
+                Discovery::InitialScan,
+            );
+            entry.fixed_volume = Some(true);
+            entry.user_writable_location = Some(false);
+            entry.stale = false;
+            entry.identity = Some(IdentitySummary {
+                sha256: Some(Sha256Hex::from_bytes([n.to_le_bytes()[0]; 32]).to_string()),
                 size: Some(4096),
-                fixed_volume: Some(true),
-                user_writable: Some(false),
-            })
-            .collect(),
-        present_unidentified: Vec::new(),
-        ..Default::default()
-    };
+                ..Default::default()
+            });
+            db.put(entry).unwrap();
+        }
+        db.set_cursor(
+            1,
+            JournalCursor {
+                journal_id: 1,
+                next_usn: 800,
+            },
+        )
+        .unwrap();
+    }
+    drop(db);
     let mut template_ctx = context(
         &original,
         original_store,
@@ -1241,9 +1290,11 @@ async fn sealed_image_enrols_five_distinct_clones_and_recovers_their_identity() 
         now(),
     )
     .unwrap();
-    template_ctx.inventory = Some(InventorySync::new(Arc::new(Files(baseline.clone()))));
+    let generation = || u64::try_from(now().unix_micros()).unwrap();
+    template_ctx.inventory =
+        Some(InventorySync::new(baseline).with_initial_generation(generation()));
     let group = palisade_proto::policy_bundle::Scope::Group(original.group);
-    let (_, envelope) = policy_envelope_for(
+    let (hash, envelope) = policy_envelope_for(
         &env.server.pki,
         12,
         palisade_policy::bundle::TargetScope::Group(original.group),
@@ -1251,11 +1302,13 @@ async fn sealed_image_enrols_five_distinct_clones_and_recovers_their_identity() 
     );
     let template_cache = cache_for(&source.join("data"), Arc::clone(&template_ctx.trust), group);
     template_cache.activate(&envelope, now()).unwrap();
+    template_ctx.cache = Some(template_cache);
     assert!(matches!(
         template_ctx.round(now()).await,
         checkin::Round::Ok { .. }
     ));
-    let template_bytes = env.server.state.lock().unwrap().inventory_request_bytes;
+    drop(template_ctx); // The service is stopped before the image is captured.
+    let template_bytes = env.server.state.lock().unwrap().inventory_body_bytes;
     assert!(template_bytes > 0);
     let original_file = source.join("data").join(identity::IDENTITY_FILE);
     let foreign = fs::read(&original_file).unwrap();
@@ -1275,6 +1328,7 @@ async fn sealed_image_enrols_five_distinct_clones_and_recovers_their_identity() 
         store(&source, &template),
         facts.clone(),
         now(),
+        &key_provider::SoftwareKeyProvider,
     )
     .await
     .unwrap_err();
@@ -1285,46 +1339,49 @@ async fn sealed_image_enrols_five_distinct_clones_and_recovers_their_identity() 
     let mut devices = BTreeSet::from([original.device]);
     for i in 0..5 {
         let dir = root.join(format!("clone-{i}"));
-        fs::create_dir_all(dir.join("data")).unwrap();
-        for state in ["policy", "record"] {
-            let folder = dir.join("data").join(state);
-            fs::create_dir_all(&folder).unwrap();
-            for file in fs::read_dir(source.join("data").join(state)).unwrap() {
-                let file = file.unwrap();
-                if file.file_type().unwrap().is_file() {
-                    fs::copy(file.path(), folder.join(file.file_name())).unwrap();
-                }
-            }
-        }
-        fs::copy(source.join(image::SEAL_FILE), dir.join(image::SEAL_FILE)).unwrap();
-        fs::copy(
-            source.join(image::TEMPLATE_FILE),
-            dir.join(image::TEMPLATE_FILE),
-        )
-        .unwrap();
+        copy_image_fixture(&source, &dir);
         // An image sealed by an older release may still contain the template's credential.
         fs::write(dir.join("data").join(identity::IDENTITY_FILE), &foreign).unwrap();
-        let registry = machine(&format!("clone-{i}"));
+        let registry = image_registry(&format!("clone-{i}"));
+        let binding = DeviceBinding::new(&dir, &registry);
+        let (db, files) = inventory(&dir);
+        // The service captures before enrolment when it owns first boot.
+        let captured_by_service = if i == 0 {
+            Some(subsystem::capture_template(&binding, files.as_ref()).unwrap())
+        } else {
+            None
+        };
         let store = store(&dir, &registry);
         assert!(store.load().unwrap().is_none());
-        let (identity, store) =
-            load_or_enrol_with_store(&config_at(&dir), store, facts.clone(), now())
-                .await
-                .unwrap();
+        let (identity, store) = load_or_enrol_with_store(
+            &config_at(&dir),
+            store,
+            facts.clone(),
+            now(),
+            &key_provider::SoftwareKeyProvider,
+        )
+        .await
+        .unwrap();
         assert!(devices.insert(identity.device));
         assert!(!dir.join(image::SEAL_FILE).exists());
 
         // Recover the interval after saving the new key and before removing the seal.
         fs::copy(source.join(image::SEAL_FILE), dir.join(image::SEAL_FILE)).unwrap();
-        let (restarted, recovered) =
-            load_or_enrol_with_store(&config_at(&dir), store, facts.clone(), now())
-                .await
-                .unwrap();
+        let (restarted, recovered) = load_or_enrol_with_store(
+            &config_at(&dir),
+            store,
+            facts.clone(),
+            now(),
+            &key_provider::SoftwareKeyProvider,
+        )
+        .await
+        .unwrap();
         assert_eq!(restarted.device, identity.device);
         assert!(!dir.join(image::SEAL_FILE).exists());
         let mut ctx = context(&restarted, recovered, &config_at(&dir), None, None, now()).unwrap();
         let inherited = cache_for(&dir.join("data"), Arc::clone(&ctx.trust), group);
         let active = inherited.current();
+        assert_eq!(active.bundle_sha256(), Some(hash));
         assert_eq!(active.policy_version(), 12);
         use palisade_policy::decision::Outcome;
         assert_eq!(
@@ -1336,22 +1393,42 @@ async fn sealed_image_enrols_five_distinct_clones_and_recovers_their_identity() 
             Outcome::Blocked
         );
         ctx.cache = Some(inherited);
-        let mut changed = baseline.clone();
-        changed.identified.pop().unwrap();
-        changed.identified[i].sha256 = Sha256Hex::from_bytes([0xff; 32]);
+        // Standalone --enrol finishes before the other services start.
+        let captured =
+            captured_by_service.or_else(|| subsystem::capture_template(&binding, files.as_ref()));
+        assert!(captured.is_some());
+        {
+            let mut db = db.lock().unwrap();
+            db.remove(&file_key(799)).unwrap();
+            let mut changed = db.get(&file_key(i)).unwrap().unwrap();
+            changed.identity.as_mut().unwrap().sha256 =
+                Some(Sha256Hex::from_bytes([0xff; 32]).to_string());
+            db.put(changed).unwrap();
+            db.set_cursor(
+                1,
+                JournalCursor {
+                    journal_id: 1,
+                    next_usn: 802,
+                },
+            )
+            .unwrap();
+        }
         ctx.inventory = Some(
-            InventorySync::new(Arc::new(Files(changed)))
-                .with_initial_generation(10)
-                .with_template(baseline.clone()),
+            InventorySync::new(files)
+                .with_initial_generation(generation())
+                .with_captured_template(captured),
         );
-        let before = env.server.state.lock().unwrap().inventory_request_bytes;
+        let before = env.server.state.lock().unwrap().inventory_body_bytes;
         assert!(matches!(ctx.round(now()).await, checkin::Round::Ok { .. }));
         let state = env.server.state.lock().unwrap();
+        assert!(binding.pending_template_inventory().is_none());
+        assert_eq!(state.check_ins.len(), i + 2);
+        assert_eq!(state.check_ins.last().unwrap().policy_version, Some(12));
         let delta = &state.inventory_deltas[i];
         assert_eq!(delta.entries.len(), 2);
         assert_eq!(delta.seq, 2);
-        let sent = state.inventory_request_bytes - before;
-        eprintln!("clone {i}: {sent} inventory request bytes, template {template_bytes}");
+        let sent = state.inventory_body_bytes - before;
+        eprintln!("clone {i}: {sent} inventory body bytes, template {template_bytes}");
         assert!(
             sent * 100 < template_bytes,
             "clone {i} sent {sent} vs {template_bytes} template bytes"
@@ -1366,6 +1443,94 @@ async fn sealed_image_enrols_five_distinct_clones_and_recovers_their_identity() 
     let keys: BTreeSet<_> = state.devices.values().map(|(_, key, _)| *key).collect();
     assert_eq!(keys.len(), 6);
     drop(state);
+    fs::remove_dir_all(root).unwrap();
+}
+
+// Exercise the installed cache setup with independent portable machine keys.
+// Windows' real setup also writes the machine-wide policy-record registry mirror.
+// Its portability must be measured in separate generalised guests.
+#[cfg(not(windows))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sealed_image_with_foreign_protected_record_key_stops_before_checkin() {
+    use crate::image::{self, DeviceBinding};
+    use std::fs;
+
+    let env = start("ABCDEFGHJKMN").await;
+    let root = data_dir("protected-clone");
+    let config = |dir: &std::path::Path| CommsConfig {
+        data_dir: dir.join("data"),
+        enrol: Some(enrol_config(&env, "ABCDEFGHJKMN", env.server.pki.pin())),
+        ..CommsConfig::default()
+    };
+    let service = |config, machine: Machine| {
+        subsystem::CommsSubsystem::new(
+            config,
+            Box::new(move || Ok(Box::new(machine.clone()))),
+            Arc::new(crate::platform::SystemClock),
+            "desktop".into(),
+        )
+        .with_enrolling_cache(Arc::new(PolicyCache::unenrolled(
+            Default::default(),
+            Arc::new(crate::policy_cache::BoundedSink::default()),
+        )))
+    };
+    let original = root.join("template");
+    let data = original.join("data");
+    let machine = Machine(Arc::new(MemoryProtector::new().unwrap()));
+    let template_service = service(config(&original), machine.clone());
+    let ctx = template_service.start().await.unwrap();
+    let identity = IdentityStore::new(&data, Box::new(machine))
+        .load()
+        .unwrap()
+        .unwrap();
+    let (_, envelope) = policy_envelope_for(
+        &env.server.pki,
+        12,
+        palisade_policy::bundle::TargetScope::Group(identity.group),
+        |_| {},
+    );
+    ctx.cache.unwrap().activate(&envelope, now()).unwrap();
+    image::seal_with_template(
+        &image_registry("template"),
+        &original,
+        &data,
+        Some(identity.device),
+    )
+    .unwrap();
+
+    let child = root.join("clone");
+    let child_config = config(&child);
+    copy_image_fixture(&original, &child);
+    let child_machine = Machine(Arc::new(MemoryProtector::new().unwrap()));
+    let store = IdentityStore::new(&child_config.data_dir, Box::new(child_machine.clone()))
+        .with_binding(DeviceBinding::new(&child, &image_registry("clone")));
+    let (enrolled, _) = load_or_enrol_with_store(
+        &child_config,
+        store,
+        device_facts("clone").unwrap(),
+        now(),
+        &key_provider::SoftwareKeyProvider,
+    )
+    .await
+    .unwrap();
+    assert_ne!(identity.device, enrolled.device);
+    let retained_key = child_config
+        .data_dir
+        .join(crate::tamper::keys::RECORD_KEY_FILE);
+    let inherited = fs::read(&retained_key).unwrap();
+    assert_eq!(
+        crate::tamper::keys::record_key(&child_config.data_dir, &child_machine)
+            .unwrap_err()
+            .kind(),
+        std::io::ErrorKind::InvalidData
+    );
+    let child_service = service(child_config, child_machine);
+    assert!(
+        matches!(child_service.start().await, Err(StartError::Identity(error))
+        if error.kind() == std::io::ErrorKind::InvalidData)
+    );
+    assert_eq!(fs::read(retained_key).unwrap(), inherited);
+    assert!(env.server.state.lock().unwrap().check_ins.is_empty());
     fs::remove_dir_all(root).unwrap();
 }
 

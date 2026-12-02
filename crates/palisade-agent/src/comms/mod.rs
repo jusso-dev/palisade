@@ -370,7 +370,14 @@ pub async fn load_or_enrol(
     now: Timestamp,
 ) -> Result<(Identity, IdentityStore), StartError> {
     let store = IdentityStore::new(&config.data_dir, protector);
-    load_or_enrol_with_store(config, store, facts, now).await
+    let provider = key_provider::PlatformKeyProvider {
+        require_hardware: config.require_hardware_key
+            || config
+                .enrol
+                .as_ref()
+                .is_some_and(|enrol| enrol.require_hardware_key),
+    };
+    load_or_enrol_with_store(config, store, facts, now, &provider).await
 }
 
 async fn load_or_enrol_with_store(
@@ -378,16 +385,14 @@ async fn load_or_enrol_with_store(
     store: IdentityStore,
     facts: DeviceFacts,
     now: Timestamp,
+    provider: &dyn key_provider::DeviceKeyProvider,
 ) -> Result<(Identity, IdentityStore), StartError> {
     if let Some(identity) = store.prepare_enrol().map_err(StartError::Identity)? {
         store.finish_enrol().map_err(StartError::Identity)?;
         return Ok((identity, store));
     }
     let enrol = config.enrol.as_ref().ok_or(StartError::NotEnrolled)?;
-    let provider = key_provider::PlatformKeyProvider {
-        require_hardware: enrol.require_hardware_key || config.require_hardware_key,
-    };
-    let (identity, material) = enrol::enrol_with_provider(enrol, facts, now, &provider)
+    let (identity, material) = enrol::enrol_with_provider(enrol, facts, now, provider)
         .await
         .map_err(StartError::Enrol)?;
     store

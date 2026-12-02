@@ -344,6 +344,7 @@ pub struct InventorySync {
     synced: BTreeMap<String, SyncedEntry>,
     /// The pre-scan inventory inherited on a clone's first boot.
     template: Option<(TemplateInventory, BTreeMap<String, SyncedEntry>)>,
+    template_marker: Option<std::path::PathBuf>,
     /// Days between periodic Merkle-style full reconciliations (#60).
     full_sync_days: u32,
     /// Timestamp of the last completed snapshot or Merkle reconciliation (#60).
@@ -368,10 +369,22 @@ impl InventorySync {
             in_flight_delta: None,
             synced: BTreeMap::new(),
             template: None,
+            template_marker: None,
             full_sync_days: DEFAULT_FULL_SYNC_DAYS,
             last_full_sync: None,
             pending_pull: None,
         }
+    }
+
+    pub(super) fn with_captured_template(
+        mut self,
+        captured: Option<(std::path::PathBuf, InventoryListing)>,
+    ) -> Self {
+        if let Some((marker, listing)) = captured {
+            self = self.with_template(listing);
+            self.template_marker = Some(marker);
+        }
+        self
     }
 
     /// Sets the interval between Merkle full-reconciliation checks, in days (#60).
@@ -544,6 +557,14 @@ impl InventorySync {
                     // A full snapshot must then use a distinct generation.
                     self.reset_for_resync(self.generation);
                 }
+            }
+        }
+
+        if let Some(marker) = &self.template_marker {
+            match std::fs::remove_file(marker) {
+                Ok(()) => self.template_marker = None,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => self.template_marker = None,
+                Err(e) => tracing::warn!(%e, "cannot clear clone inventory handoff"),
             }
         }
 

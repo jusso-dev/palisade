@@ -404,11 +404,18 @@ Clones report that ID on their authenticated check-ins. The server records `vdi_
 `template_id` only when both devices belong to the same tenant and group. Images sealed before
 enrolment report an unregistered template. Older servers ignore the optional header.
 
-At first boot the clone reads the inventory inherited on disk before local journal processing.
+If first-boot provisioning runs `--enrol` before service startup, the registered clone retains
+`image.inventory-pending` after claiming its new identity. At service startup the clone reads
+the inventory inherited on disk before local journal processing.
 Its first authenticated inventory request supplies a SHA-256 digest of the baseline, including
 file paths, hashes and location facts. If the linked template has that complete inventory, the
 server copies it into the clone's new generation and the agent uploads only local differences.
 If either side lacks an exact baseline, the agent sends a fresh full inventory.
+
+The installed policy cache requires the template's machine-protected `data/record.key` to
+authenticate its anti-rollback records. A clone that cannot open this key can enrol successfully
+but the communications subsystem fails during cache setup before the first check-in. Level 2
+policy files also depend on the protected cache keyring.
 
 At every start the agent decides its identity state (`image::identity_state`):
 
@@ -471,7 +478,8 @@ relaxes lockdown mode, mandatory rule sets, or `always_enforce` deny rules.
 | Server Core 2022 | The x64 package job runs the agent test executables, package smoke test and installed-agent harness in a process-isolated Server Core image. The package check verifies the guest build and absence of the notifier file and sign-in entry. If the container layer cannot establish a trusted volume for its file ACLs, the smoke test requires the MSI to roll back the filesystem token handoff and the installed agent to report the permission error. The installed-service harness then enrols through the service’s protected registry environment and verifies check-in and identity after upgrade. |
 | Server role detection, DC presets, Hyper-V CSV (`OtherFixed`), multi-signal VDI clone detection, bounded flush-on-logoff, `logon_grace` | Cross-platform unit and integration tests in `palisade-policy`, `palisade-proto`, and `palisade-agent` (`cargo test`). |
 | Multi-session RDS throughput and attribution | `crates/palisade-agent/tests/multi_session_throughput.rs` exercises ≥500 process starts/s across 50 concurrent RDS user sessions with exact per-session `WTSClient*` attribution, session-conditioned policy rules, and zero drops. |
-| Profile detection, device class, seal and clone states | The mTLS suite enrols five simulated clones with distinct keys and device IDs. Each verifies the inherited signed group policy, allows and denies a test hash before its first check-in, and uploads two changes using under 1% of the 800-file template's HTTP inventory request bytes. |
+| Registered image, portable agent replay | Five simulated machine GUIDs enrol with distinct keys and device IDs. Each reopens a copy of the sealed SQLite inventory. With a shared test policy-record key, each allows and blocks the expected hashes under the signed group policy before its first HTTPS check-in. The template offer and two changes total less than 1% of the 800-file reference inventory body. With independent machine protectors, the installed cache setup refuses the inherited record key before check-in. |
+| Registered image, enrolled server transports | Five mTLS clients check in over gRPC, seed from the same registered template over HTTPS, and upload a modification and deletion per clone over gRPC. The listener measures the seed and delta bodies against a zstd-compressed reference built from 547 x64 corpus entries. Each stays below 1%. The server checks every final inventory against its own expected files. |
 | Install, enrolment with a server, check-in, upgrade keeping the identity, service and program-folder protection, removal | CI `package` job, after the smoke test: `cargo xtask vm hosted` ([testing.md](testing.md#windows-integration-harness)) |
 | Domain controller, RDS and generalised VDI guests | The VM scenarios in #26 require Windows hosts for a 50-session RDS CPU measurement, sysprep and differencing VHD boot, and cache-key portability under machine-scope data protection. |
 

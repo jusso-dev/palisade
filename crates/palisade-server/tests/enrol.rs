@@ -4,6 +4,8 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+#[path = "enrol/clone_inventory.rs"]
+mod clone_inventory;
 mod common;
 
 use std::str::FromStr;
@@ -37,6 +39,14 @@ async fn start() -> Env {
 }
 
 async fn start_with_updates(dir: &std::path::Path, source: Option<&std::path::Path>) -> Env {
+    start_with_agent_routes(dir, source, std::convert::identity).await
+}
+
+async fn start_with_agent_routes(
+    dir: &std::path::Path,
+    source: Option<&std::path::Path>,
+    agent_routes: impl FnOnce(axum::Router) -> axum::Router,
+) -> Env {
     let [admin, agent] = free_ports();
     let dev = DevServer::create_with_update_source(
         dir,
@@ -84,7 +94,10 @@ async fn start_with_updates(dir: &std::path::Path, source: Option<&std::path::Pa
         .with_routes(config::ListenerKind::Admin, dev.analytics_routes())
         .with_routes(config::ListenerKind::Admin, dev.update_routes())
         .with_routes(config::ListenerKind::Admin, dev.unlock_routes())
-        .with_routes(config::ListenerKind::Agent, dev.service.agent_routes())
+        .with_routes(
+            config::ListenerKind::Agent,
+            agent_routes(dev.service.agent_routes()),
+        )
         .start();
     for _ in 0..200 {
         if running.health().readiness().ready {

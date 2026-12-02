@@ -62,7 +62,7 @@ impl InventoryFiles {
         Self::from_store(store, ready)
     }
 
-    pub(super) fn from_store(
+    pub(crate) fn from_store(
         store: Arc<Mutex<dyn InventoryStore>>,
         ready: Arc<AtomicBool>,
     ) -> Self {
