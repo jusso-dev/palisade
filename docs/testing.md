@@ -1015,9 +1015,9 @@ segment spool. The bulk workload enters through the ordinary decision pipeline.
 
 ### Summary volume
 
-Both comparisons replay the same chronological inputs in Complete and Summary
-mode. The denominator includes every full allowed event, with collection
-throttling disabled and sufficient spool space to avoid eviction. Bytes are
+The baseline comparisons used the same chronological inputs in Complete and Summary
+mode at commit `ebe094e7b`. The denominator includes every full allowed event,
+with collection throttling disabled and sufficient spool space to avoid eviction. Bytes are
 canonical event JSON, excluding framing, TLS, compression and journal
 newlines. Full first sightings and partial checkpoints count toward Summary.
 
@@ -1029,13 +1029,56 @@ newlines. Full first sightings and partial checkpoints count toward Summary.
 The workstation model uses six hot binaries and twenty occasional binaries.
 All 26 first sightings survived. Each partial and final rollup matched the
 count and timestamp endpoints of its tuple's consecutive Complete records.
-This meets the 95% reduction in #63. Neither fixture meets the 1% ceiling in
-#197. Six hot tuples with a five-minute checkpoint can produce 1,728 rows
-per day before occasional binaries are counted. A 1% row budget allows 500.
+Both fixtures met the 95% reduction in #63 by row count and canonical
+bytes. Both exceeded the 1% ceiling in #197. Six hot tuples with a five-minute
+checkpoint can produce 1,728 rows per day before occasional binaries are counted. A 1% row budget allows 500.
 The capacity fixture deliberately repeats long command lines across eight
 binaries to produce a GiB of real payload. It measures storage and replay.
 Both input distributions are synthetic. A captured workstation day would
 provide an independent typical-workload result.
+
+#### Workstation upload bytes
+
+The workstation fixture sends small batches at the default 30-second cadence.
+At `ebe094e7b`, 400 online batches carried partial and final rollups, and
+another 20 carried full first sightings. Summary now gives tuples opened
+less than 30 seconds apart common checkpoint and close deadlines, up to
+1,000 new tuples per group. Later tuples in a group can report earlier. Each
+tuple keeps its own exemplar, command-line samples, count and timestamp
+endpoints. The five-minute crash checkpoint still applies. The same day
+then needed 288 batches for rollups and 20 for first sightings.
+
+| Volume on the pinned 50,000-launch day | Complete bytes | Summary before | Summary after | After / Complete |
+| --- | ---: | ---: | ---: | ---: |
+| Canonical event JSON | 45,305,680 | 2,018,127 | 2,018,127 | 4.454% |
+| Online upload bodies, 30-second cadence | 5,596,886 | 498,115 | 387,300 | 6.920% |
+| Backlog upload bodies, default replay budget | 3,928,239 | 185,618 | 180,178 | 4.587% |
+
+The fixture feeds the stored bytes through the normal delivery batcher and
+event upload encoder in both modes. It measures the representation selected
+when the receiver advertises zstd, including the clear-body fallback. At equal
+timestamps the aggregator can emit tuples in different orders, so compressed
+sizes vary slightly between runs. A separate loopback mTLS run sent these batch bodies
+through the agent HTTPS client. The receiver checked the decoded bytes and
+acknowledged every row. Including HTTP/1.1 request headers gave 442,881 /
+6,121,046 bytes online and 180,726 / 3,937,389 bytes on replay. These
+measurements exclude TLS records, handshakes and responses.
+
+The online Summary bodies spent 368,395 bytes on rollups and 18,905 on full
+first sightings. Re-encoding the same online batch boundaries without the
+process, file and user objects, optional host details and command-line samples
+saved 63,873 bytes in a diagnostic run. On replay, removing just `prev_hash`
+saved 83,694 bytes, leaving 96,484 bytes against a budget of 39,282.
+The measured production totals include all these fields.
+
+**The 1% criterion remains open.** All 50,000 launches were accounted for in
+26 full first sightings, 1,604 partials and 144 final rollups. Encoding just
+the timestamp, sequence, event ID, type, tenant ID, host ID and previous hash
+for those rows consumed 546,977 canonical bytes. The entire 1% budget is
+453,056 bytes. Meeting that canonical target requires changing how many
+checkpoint rows are published or how they are represented. Any such design
+must still recover exact counts after a crash and retry issued sequences
+byte-for-byte.
 
 ### Process kill and outstanding evidence
 

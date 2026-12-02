@@ -92,8 +92,7 @@ fn allowed_events_are_summarised_per_tuple_and_window() {
         agg.tick(at(10 * MIN + 6).unix_micros()).is_empty(),
         "nothing new for b"
     );
-    // a's window closes at 60 minutes with its one new occurrence; b's,
-    // 7 seconds later, with nothing new.
+    // Both windows close at 60 minutes. Only a has another occurrence.
     let closed = agg.tick(at(60 * MIN).unix_micros());
     assert_eq!(count(&closed), 1);
     let batch = closed[0].aggregate.as_ref().unwrap();
@@ -107,6 +106,60 @@ fn allowed_events_are_summarised_per_tuple_and_window() {
     let stats = agg.stats();
     assert_eq!((stats.seen, stats.folded, stats.forwarded), (7, 7, 0));
     assert_eq!(stats.aggregates, 3);
+}
+
+#[test]
+fn grouped_checkpoints_keep_hashed_paths_and_accounts_distinct() {
+    use palisade_proto::events::{Name, Sha256Hex, User};
+
+    let mut agg = Aggregator::new(AggregateSettings::default());
+    for (sec, path, domain) in [
+        (0, r"C:\a.exe", "CORP"),
+        (10, r"D:\a.exe", "CORP"),
+        (20, r"C:\a.exe", "LOCAL"),
+        (29, r"C:\a.exe", "CORP"),
+        (30, r"E:\a.exe", "CORP"),
+    ] {
+        let mut event = exec(Outcome::Allowed, sec, path);
+        event.file.as_mut().unwrap().hashes.sha256 = Some(Sha256Hex::from_bytes([1; 32]));
+        event.user = Some(User {
+            name: Some(Name::new("alice").unwrap()),
+            domain: Some(Name::new(domain).unwrap()),
+            ..Default::default()
+        });
+        assert_eq!(agg.offer(event, false), Disposition::Folded);
+    }
+    let checkpoint = agg.tick(at(5 * MIN).unix_micros());
+    let observed: Vec<_> = checkpoint
+        .iter()
+        .map(|event| {
+            let a = event.aggregate.as_ref().unwrap();
+            assert!(a.partial);
+            (
+                event.file.as_ref().unwrap().path.as_ref().unwrap().as_str(),
+                event
+                    .user
+                    .as_ref()
+                    .unwrap()
+                    .domain
+                    .as_ref()
+                    .unwrap()
+                    .as_str(),
+                a.count.get(),
+                a.first_seen,
+                a.last_seen,
+            )
+        })
+        .collect();
+    assert_eq!(
+        observed,
+        [
+            (r"C:\a.exe", "CORP", 2, at(0), at(29)),
+            (r"D:\a.exe", "CORP", 1, at(10), at(10)),
+            (r"C:\a.exe", "LOCAL", 1, at(20), at(20)),
+        ]
+    );
+    assert_eq!(count(&agg.tick(at(5 * MIN + 30).unix_micros())), 1);
 }
 
 #[test]

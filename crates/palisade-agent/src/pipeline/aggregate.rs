@@ -11,7 +11,8 @@
 //!   decision of a summarisable type is folded into a summary per
 //!   (user, process image, parent image, object, outcome, rule, policy
 //!   version, UTC day) over a window ([`AggregateSettings::summary_window`],
-//!   default 1 h, 5 min to 24 h). The first occurrence in a window is
+//!   default 1 h, 5 min to 24 h). Tuples opened within 30 s can share
+//!   deadlines so their checkpoints travel together. The first occurrence is
 //!   kept as the summary's representative event. Up to 3 distinct command
 //!   lines are kept. At the window's end the summary is emitted with its
 //!   exact count; every [`AggregateSettings::partial_every`] (default 5
@@ -215,6 +216,10 @@ fn key_of(event: &Event, allowed: Option<AllowedMode>) -> Key {
     if let Some(u) = &event.user {
         u.sid.as_ref().map(|s| s.as_str()).hash(&mut h);
         text(u.name.as_ref()).hash(&mut h);
+        if allowed == Some(AllowedMode::Summary) {
+            text(u.domain.as_ref()).hash(&mut h);
+            text(u.upn.as_ref()).hash(&mut h);
+        }
         u.session_id.hash(&mut h);
         u.session.hash(&mut h);
     }
@@ -227,10 +232,12 @@ fn key_of(event: &Event, allowed: Option<AllowedMode>) -> Key {
         }
     }
     if let Some(f) = &event.file {
-        // The hash when there is one, the path otherwise (#63).
-        match f.hashes.sha256 {
-            Some(d) => d.hash(&mut h),
-            None => text(f.path.as_ref()).hash(&mut h),
+        if let Some(hash) = f.hashes.sha256 {
+            hash.hash(&mut h);
+        }
+        // Summary records both the binary and its location (#197).
+        if f.hashes.sha256.is_none() || allowed == Some(AllowedMode::Summary) {
+            text(f.path.as_ref()).hash(&mut h);
         }
         text(f.package_name.as_ref()).hash(&mut h);
     }
@@ -281,11 +288,20 @@ struct Open {
     samples: Vec<LongText>,
 }
 
+/// Nearby opening times can share reporting deadlines without combining tuples.
+#[derive(Debug)]
+struct SummaryGroup {
+    start: i64,
+    tuples: usize,
+}
+
 /// The aggregator (see the module docs).
 #[derive(Debug)]
 pub struct Aggregator {
     settings: AggregateSettings,
     open: HashMap<Key, Open>,
+    /// Start time and number of newly opened Summary tuples sharing deadlines.
+    summary_group: Option<SummaryGroup>,
     /// Aggregates closed by [`Aggregator::offer`], for the next tick.
     pending: Vec<Event>,
     stats: AggregateStats,
@@ -303,6 +319,7 @@ impl Aggregator {
             settings,
             open: HashMap::new(),
             pending: Vec::new(),
+            summary_group: None,
             stats: AggregateStats::default(),
         }
     }
@@ -432,10 +449,31 @@ impl Aggregator {
         } else {
             i64::MAX
         };
+        // Nearby Summary tuples share a checkpoint and can travel in one upload.
+        // Bound the advance by the default upload cadence (30 s) and size by
+        // one upload batch. FirstSeen and priority repeats keep per-tuple timers.
+        let start = if summarisable && mode == AllowedMode::Summary {
+            let group = self.summary_group.get_or_insert(SummaryGroup {
+                start: now,
+                tuples: 0,
+            });
+            let advance = now.saturating_sub(group.start);
+            let max_advance = partial.min(micros(Duration::from_secs(30)));
+            if !(0..max_advance).contains(&advance)
+                || group.tuples >= palisade_proto::comms::ingest::MAX_BATCH_EVENTS
+            {
+                group.start = now;
+                group.tuples = 0;
+            }
+            group.tuples += 1;
+            group.start
+        } else {
+            now
+        };
         let mut open = Open {
             sample: Box::new(event.clone()),
-            closes: now.saturating_add(micros(window)),
-            partial_due: now.saturating_add(partial),
+            closes: start.saturating_add(micros(window)),
+            partial_due: start.saturating_add(partial),
             count: 0,
             first: ts,
             last: ts,
@@ -496,6 +534,7 @@ impl Aggregator {
 
     /// Emits every open aggregate, as on shutdown or a policy change.
     pub fn flush_all(&mut self) -> Vec<Event> {
+        self.summary_group = None;
         let window = micros(self.settings.window());
         let mut open: Vec<(Key, Open)> = self.open.drain().collect();
         open.sort_by_key(|(_, o)| o.first);

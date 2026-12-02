@@ -15,6 +15,9 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+#[path = "event_pipeline_acceptance/volume.rs"]
+mod volume;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -355,6 +358,18 @@ fn summary_mode_50k_per_day_achieves_95_percent_reduction_with_partials_and_firs
         "50k weekday Summary/Complete records={}/{} canonical_bytes={summary_bytes}/{complete_bytes}",
         summary_events.len(),
         complete_events.len()
+    );
+    volume::report(
+        AllowedMode::Complete,
+        complete_pipe.spool_mut(),
+        ts_secs(0).unix_micros(),
+        complete_bytes,
+    );
+    volume::report(
+        AllowedMode::Summary,
+        summary_pipe.spool_mut(),
+        ts_secs(0).unix_micros(),
+        summary_bytes,
     );
     let event_reduction_pct =
         100.0 * (1.0 - (summary_events.len() as f64 / complete_events.len() as f64));
