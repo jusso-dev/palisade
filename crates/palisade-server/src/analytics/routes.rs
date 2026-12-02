@@ -1037,6 +1037,8 @@ mod tests {
         let envelope = dev.store.published(tenant, group).unwrap();
         dev.store.publish(tenant, group, envelope);
         assert!(dev.store.published_source(tenant, group).is_none());
+        drop(router);
+        drop(dev);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

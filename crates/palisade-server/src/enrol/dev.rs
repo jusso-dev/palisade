@@ -1008,9 +1008,8 @@ mod tests {
         .unwrap();
         let device = HostId(Uuid7::from_str("019a0000-0000-7000-8000-000000000001").unwrap());
         let ops = Operations::new(&[Operation::Stop]).unwrap();
-        let text = issue_unlock(&dir, device, ops, now);
-        let _ = std::fs::remove_dir_all(&dir);
-        let token = UnlockToken::from_text(&text.unwrap()).unwrap();
+        let text = issue_unlock(&dir, device, ops, now).unwrap();
+        let token = UnlockToken::from_text(&text).unwrap();
         let mut anchor =
             TrustAnchor::new(dev.authority.root_key().clone(), SkewTolerance::DEFAULT).unwrap();
         let trust = anchor.accept(&dev.authority.trust_set(), now).unwrap();
@@ -1026,6 +1025,8 @@ mod tests {
                 .verify(trust, other, tenant, now, SkewTolerance::DEFAULT)
                 .is_err()
         );
+        drop(dev);
+        std::fs::remove_dir_all(&dir).unwrap();
         assert!(issue_unlock(&dir, device, ops, now).is_err());
     }
 }

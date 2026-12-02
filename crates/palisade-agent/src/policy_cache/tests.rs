@@ -355,12 +355,13 @@ fn explain_for_user_matches_the_server_simulator_for_the_installed_version() {
         assert_eq!(actual["policy_version"], 7);
         assert_eq!(actual["sha256"], sha);
         assert_eq!(actual["policy_hash"], bundle_hash);
-        let snapshot: FactsSnapshot = serde_json::from_value(serde_json::json!({
+        let mut snapshot: FactsSnapshot = serde_json::from_value(serde_json::json!({
             "event_id": "synthetic-cmd", "object_type": "executable",
             "facts": {"values":{"hash.sha256":sha}},
             "context": {"user_sid":user}
         }))
         .unwrap();
+        snapshot.facts.path = observed_path(&file);
         let replay = simulator.trace(&snapshot, &options).unwrap();
         let server_text = render_text(&explain(&replay, Verbosity::Detailed), &Catalog::english());
         assert!(local(false).ends_with(&server_text));
@@ -374,6 +375,32 @@ fn explain_for_user_matches_the_server_simulator_for_the_installed_version() {
         expected["decision"]["trace_id"] = trace["decision"]["trace_id"].clone();
         assert_eq!(trace, &expected);
     }
+}
+
+/// Replay the location evidence available for the actual temporary file.
+fn observed_path(file: &Path) -> Option<palisade_policy::trace::simulate::SnapshotPath> {
+    use palisade_fileid::identity::{IdentityContext, Tier, identify};
+    use palisade_policy::trace::simulate::{SnapshotPath, SnapshotVolume};
+    use palisade_policy::unknown::VolumeKind;
+
+    let tiers = [Tier::Stat, Tier::Context].into_iter().collect();
+    let identity = identify(file, tiers, &IdentityContext::untrusted(T0 / 1_000_000)).unwrap();
+    let path = crate::facts::from_identity(&identity, &VolumeMap::new())
+        .facts
+        .path?;
+    Some(SnapshotPath {
+        path: path.path.as_str().to_owned(),
+        alias: path.alias.map(|p| p.as_str().to_owned()),
+        short_name_unresolved: path.short_name_unresolved,
+        fold_unknown: path.fold_unknown,
+        user_writable: path.user_writable,
+        volume: path.volume.map(|v| match v {
+            VolumeKind::Fixed => SnapshotVolume::Fixed,
+            VolumeKind::Removable => SnapshotVolume::Removable,
+            VolumeKind::Optical => SnapshotVolume::Optical,
+            VolumeKind::Network => SnapshotVolume::Network,
+        }),
+    })
 }
 
 /// A monotonic clock that never advances, so the engine's evaluation
