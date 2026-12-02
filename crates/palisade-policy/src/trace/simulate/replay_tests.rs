@@ -100,3 +100,52 @@ fn a_malformed_event_does_not_discard_its_neighbours() {
     assert!(off.current.is_none());
     assert!(batch.next().is_none());
 }
+
+#[test]
+fn removing_a_publisher_rule_only_changes_executions_with_a_trusted_signer() {
+    let policy = workstation();
+    let current = Simulator::new(&policy).unwrap();
+    let proposal = Candidate::Change(ChangeSet {
+        remove_rules: vec!["01936b2e-8c4a-7b3d-9f21-0a1b2c3d4e72".parse().unwrap()],
+        ..ChangeSet::default()
+    });
+    let draft = proposal.resolve(&policy).unwrap();
+    let candidate = Simulator::new(&draft).unwrap();
+
+    for (status, expected) in [
+        ("valid", Change::NewlyBlocked),
+        ("catalog_signed", Change::NewlyBlocked),
+        ("valid_expired_timestamped", Change::NewlyBlocked),
+        ("expired", Change::Unchanged),
+        ("revoked", Change::Unchanged),
+        ("untrusted_root", Change::Unchanged),
+        ("digest_mismatch", Change::Unchanged),
+    ] {
+        let snapshot = serde_json::from_value(serde_json::json!({
+            "event_id":status,
+            "object_type":"executable",
+            "variables":{"TEMP":[r"C:\Temp"]},
+            "facts":{
+                "values":{"meta.product_name":"Example Editor"},
+                "path":{"path":r"C:\Apps\editor.exe","user_writable":false},
+                "signers":[{
+                    "status":status,"publisher":"Example Software Ltd",
+                    "catalog":status == "catalog_signed",
+                    "timestamp":1700000000
+                }]
+            }
+        }))
+        .unwrap();
+        let result = current
+            .replay_batch(&[snapshot], Some(&candidate))
+            .unwrap()
+            .remove(0)
+            .unwrap();
+        assert_eq!(result.change, expected, "{status}");
+        let outcome = match expected {
+            Change::NewlyBlocked => SimOutcome::Allowed,
+            _ => SimOutcome::Blocked,
+        };
+        assert_eq!(SimOutcome::of(result.current.as_ref()), outcome, "{status}");
+    }
+}
