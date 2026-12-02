@@ -758,6 +758,35 @@ non-clone copies with unknown first-seen times. Those copies become eligible
 for a new crossing after removal and reappearance. Legacy clone rows
 require fresh direct observations because their provenance was not recorded.
 
+### Production software metering
+
+With PostgreSQL and enrolment configured, the management HTTPS listener accepts
+`POST /api/v1/groups/{group}/analytics/meter`. Grant the operator token
+`analytics:group_read:UUID` for that group or `analytics:tenant_read` for its tenant.
+Request one file hash and an explicit half-open UTC window.
+
+```json
+{
+  "target": {"by": "hash", "sha256": "abababababababababababababababababababababababababababababababab"},
+  "from": "2026-11-24T00:00:00.000000Z",
+  "until": "2026-11-25T00:00:00.000000Z"
+}
+```
+
+The JSON report counts executions from enrolled `/v1/events` uploads by UTC day,
+device, group and tenant-salted user pseudonym. Only events recorded for the
+requested group on its current unrevoked devices contribute. An exact upload
+retry counts once. A Summary contributes its count on its last observed day.
+`boundary_occurrences` counts occurrences in aggregates overlapping a window
+edge, including aggregates whose last observation falls outside the window.
+The launch total includes the aggregate only if its last observation is inside.
+Paired process observations can establish a lower bound on peak concurrent users.
+Without an attributable overlapping pair, the peak is null and coverage is `unknown`.
+
+This read scans the group's retained journal because aggregate observation times
+and process endpoints can straddle the requested window. It returns HTTP 422
+if the scoped envelopes exceed 64 MiB, without returning partial totals.
+
 ### Production rule hygiene
 
 With PostgreSQL and enrolment configured, the admin listener serves

@@ -52,6 +52,7 @@ pub mod health;
 mod hygiene;
 pub mod inventory;
 pub mod limit;
+mod meter;
 pub mod pg_store;
 pub mod production;
 pub(crate) mod publication;

@@ -176,7 +176,7 @@ pub(super) async fn collect(
     ))
 }
 
-fn authorized_tenant(
+pub(super) fn authorized_tenant(
     tokens: &dyn TokenStore,
     headers: &HeaderMap,
     group: Uuid7,

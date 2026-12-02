@@ -7,6 +7,8 @@ mod inventory_propagation;
 mod recommendation_draft;
 #[path = "rule_hygiene.rs"]
 mod rule_hygiene;
+#[path = "software_meter.rs"]
+mod software_meter;
 
 #[path = "live_readiness.rs"]
 mod live_readiness;

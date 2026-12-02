@@ -68,6 +68,10 @@ pub(super) fn routes(service: Arc<EnrolService>, tokens: Arc<dyn TokenStore>) ->
                 post(super::readiness::refresh_inbox),
             )
             .route(
+                "/api/v1/groups/{group}/analytics/meter",
+                post(super::meter::report),
+            )
+            .route(
                 "/api/v1/groups/{group}/analytics/hygiene",
                 get(super::hygiene::report),
             )
