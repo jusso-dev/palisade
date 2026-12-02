@@ -441,6 +441,10 @@
             "null"
           ]
         },
+        "policy_apply_window": {
+          "$ref": "#/$defs/PolicyApplyWindow",
+          "description": "When non-emergency policy updates activate after verification (#62)."
+        },
         "push_enabled": {
           "default": true,
           "description": "Maintain a certificate-authenticated nudge stream when supported by the server.",
@@ -3268,6 +3272,61 @@
         "mode"
       ],
       "type": "object"
+    },
+    "PolicyApplyWindow": {
+      "description": "When non-emergency policy updates downloaded by the agent are activated (#62).",
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "description": "Activate verified policy updates as soon as they are downloaded.",
+          "properties": {
+            "mode": {
+              "const": "immediate",
+              "type": "string"
+            }
+          },
+          "required": [
+            "mode"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Defer non-emergency policy updates until the daily UTC window `[start, end)`\n(`HH:MM`, 24-hour clock; wrap-around windows such as `22:00` to `04:00` are\nsupported), plus up to `jitter_s` seconds of per-device stagger.",
+          "properties": {
+            "end": {
+              "description": "Window end time in 24-hour UTC `HH:MM` format.",
+              "maxLength": 5,
+              "minLength": 5,
+              "type": "string"
+            },
+            "jitter_s": {
+              "default": 0,
+              "description": "Maximum per-device stagger inside the window, in seconds (0 to 86,400).",
+              "format": "uint32",
+              "maximum": 86400,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "mode": {
+              "const": "daily",
+              "type": "string"
+            },
+            "start": {
+              "description": "Window start time in 24-hour UTC `HH:MM` format.",
+              "maxLength": 5,
+              "minLength": 5,
+              "type": "string"
+            }
+          },
+          "required": [
+            "mode",
+            "start",
+            "end"
+          ],
+          "type": "object"
+        }
+      ]
     },
     "PolicyId": {
       "$ref": "#/$defs/Uuid7",

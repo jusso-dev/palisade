@@ -33,6 +33,7 @@
 //! authority is [`Authority`].
 
 pub mod authority;
+pub mod commands;
 pub mod dev;
 pub mod events;
 pub mod health;
@@ -115,6 +116,7 @@ pub struct EnrolService {
     pepper: code::Pepper,
     clock: Arc<dyn Clock + Send + Sync>,
     settings: EnrolSettings,
+    signed_commands: commands::CommandStore,
     command_nudges: tokio::sync::broadcast::Sender<(TenantId, HostId)>,
     by_source: Limiter<IpAddr>,
     by_code: Limiter<Sha256Hex>,
@@ -153,6 +155,7 @@ impl EnrolService {
             pepper,
             clock,
             settings,
+            signed_commands: commands::CommandStore::default(),
             command_nudges: tokio::sync::broadcast::channel(256).0,
             by_source: Limiter::new(SOURCE_LIMIT_PER_MINUTE, Duration::from_secs(60)),
             by_code: Limiter::new(CODE_LIMIT_PER_HOUR, Duration::from_secs(3600)),
@@ -266,6 +269,11 @@ impl EnrolService {
             .route(comms::PATH_RENEW, post(renew))
             .route(comms::PATH_POLICY, get(policy))
             .route(comms::PATH_TRUST, get(trust))
+            .route(comms::commands::PATH_COMMANDS, get(commands::get_commands))
+            .route(
+                comms::commands::PATH_COMMANDS_ACK,
+                post(commands::ack_commands),
+            )
             .route(palisade_proto::update::PATH_UPDATE_ROOT, get(update_root))
             .route(
                 palisade_proto::update::PATH_UPDATE_MANIFEST,
@@ -292,6 +300,78 @@ impl EnrolService {
         self.repo.queue_command(record.tenant, device, command);
         let _ = self.command_nudges.send((record.tenant, device));
         true
+    }
+
+    /// Signs and queues a server command for `device` (`GetCommands` / `AckCommands`, #62).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`authority::AuthorityError`] if the device is unknown/revoked,
+    /// the TTL is invalid, or signing fails.
+    pub fn queue_signed_command(
+        &self,
+        device: HostId,
+        action: comms::commands::CommandAction,
+        ttl: Duration,
+    ) -> Result<Uuid7, authority::AuthorityError> {
+        let Some(record) = self.store.device(device).filter(|d| !d.revoked) else {
+            return Err(authority::AuthorityError(
+                "device is unknown or revoked".to_owned(),
+            ));
+        };
+        let now = self.clock.now();
+        let command_id = new_device_id(now)
+            .ok_or_else(|| authority::AuthorityError("cannot allocate command ID".to_owned()))?
+            .0;
+        let ttl_micros = i64::try_from(ttl.as_micros())
+            .map_err(|_| authority::AuthorityError("command TTL out of range".to_owned()))?;
+        let expires_at = Timestamp::from_unix_micros(now.unix_micros().saturating_add(ttl_micros))
+            .ok_or_else(|| authority::AuthorityError("command expiry out of range".to_owned()))?;
+        let nonce = comms::commands::random_nonce()
+            .map_err(|e| authority::AuthorityError(format!("command nonce: {e}")))?;
+        let payload = comms::commands::CommandPayload {
+            version: comms::commands::COMMAND_FORMAT_VERSION,
+            command_id,
+            tenant_id: record.tenant,
+            device_id: device,
+            nonce: Base64::new(nonce.to_vec())
+                .map_err(|e| authority::AuthorityError(format!("command nonce: {e}")))?,
+            issued_at: now,
+            expires_at,
+            action,
+        };
+        let envelope = self.authority.sign_command(&payload)?;
+        self.signed_commands
+            .enqueue(record.tenant, device, command_id, envelope);
+        let _ = self.command_nudges.send((record.tenant, device));
+        Ok(command_id)
+    }
+
+    /// Queues a pre-constructed [`comms::commands::CommandEnvelope`] for
+    /// `device` (for example, externally signed commands or negative tests).
+    pub fn queue_signed_envelope(
+        &self,
+        device: HostId,
+        command_id: Uuid7,
+        envelope: comms::commands::CommandEnvelope,
+    ) -> bool {
+        let Some(record) = self.store.device(device).filter(|d| !d.revoked) else {
+            return false;
+        };
+        self.signed_commands
+            .enqueue(record.tenant, device, command_id, envelope);
+        let _ = self.command_nudges.send((record.tenant, device));
+        true
+    }
+
+    /// Returns recorded signed-command acknowledgements for `(tenant, device)`.
+    #[must_use]
+    pub fn signed_command_acks(
+        &self,
+        tenant: TenantId,
+        device: HostId,
+    ) -> Vec<comms::commands::CommandAck> {
+        self.signed_commands.acks(tenant, device)
     }
 
     /// The device this request's client certificate belongs to.

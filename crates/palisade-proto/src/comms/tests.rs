@@ -694,3 +694,129 @@ fn check_in_update_fields_round_trip_and_omit_when_none() {
     assert!(raw.contains("\"update_offer\""), "{raw}");
     assert_eq!(serde_json::from_str::<CheckInResponse>(&raw).unwrap(), resp);
 }
+
+#[cfg(feature = "local-ipc")]
+#[test]
+fn fileid_proto_messages_round_trip_deterministically_in_protobuf_and_json() {
+    use prost::Message as _;
+
+    let record = fileid_pb::FileIdentityRecord {
+        schema: "fileid.v1".to_owned(),
+        library_version: "0.1.0".to_owned(),
+        size: Some(65_536),
+        kind: Some("pe_executable".to_owned()),
+        hashes: Some(fileid_pb::FileHashes {
+            sha256: Some("a".repeat(64)),
+            sha384: Some("b".repeat(96)),
+            sha512: Some("c".repeat(128)),
+            authenticode_sha256: Some("d".repeat(64)),
+            authenticode_sha1: None,
+            page_sha256: Some("e".repeat(64)),
+            page_sha1: None,
+            msi_normalised_sha256: None,
+            script_normalised_sha256: None,
+        }),
+        signing_state: Some("trusted".to_owned()),
+        signatures: vec![fileid_pb::FileSignature {
+            source: "embedded".to_owned(),
+            status: "ok".to_owned(),
+            publisher: Some("Example Publisher".to_owned()),
+            issuer: Some("Example Root CA".to_owned()),
+            leaf_thumbprint: Some("f".repeat(64)),
+            root_thumbprint: Some("1".repeat(64)),
+            spki_sha256: Some("2".repeat(64)),
+            timestamped: true,
+        }],
+        pe: Some(fileid_pb::PeIdentity {
+            machine: Some("x86_64".to_owned()),
+            subsystem: Some("windows_gui".to_owned()),
+            is_dotnet: false,
+            original_filename: Some("app.exe".to_owned()),
+            internal_name: Some("app".to_owned()),
+            file_description: Some("Example Application".to_owned()),
+            product_name: Some("Example Suite".to_owned()),
+            company_name: Some("Example Org".to_owned()),
+            file_version: Some("1.2.3.4".to_owned()),
+            product_version: Some("1.2.3".to_owned()),
+        }),
+        path: Some(fileid_pb::FilePathInfo {
+            full_path: Some(r"C:\Program Files\Example\app.exe".to_owned()),
+            directory: Some(r"C:\Program Files\Example".to_owned()),
+            file_name: Some("app.exe".to_owned()),
+            extension: Some("exe".to_owned()),
+            user_writable: false,
+        }),
+        timestamps: Some(fileid_pb::FileTimestamps {
+            created_unix_s: Some(1_760_000_000),
+            modified_unix_s: Some(1_760_000_123),
+        }),
+        errors: vec![],
+    };
+
+    let bytes_a = record.encode_to_vec();
+    let bytes_b = record.encode_to_vec();
+    assert_eq!(bytes_a, bytes_b, "protobuf encoding must be deterministic");
+    let decoded = fileid_pb::FileIdentityRecord::decode(bytes_a.as_slice()).unwrap();
+    assert_eq!(decoded, record);
+
+    let json = serde_json::to_vec(&record).unwrap();
+    let from_json: fileid_pb::FileIdentityRecord = serde_json::from_slice(&json).unwrap();
+    assert_eq!(from_json, record);
+    assert_eq!(from_json.encode_to_vec(), bytes_a);
+}
+
+#[cfg(feature = "grpc")]
+#[test]
+fn agent_service_command_messages_round_trip_between_json_and_protobuf() {
+    use prost::Message as _;
+
+    let batch = commands::CommandBatch {
+        commands: BoundedVec::new(vec![commands::CommandEnvelope {
+            payload: Base64::new(b"{\"version\":1}".to_vec()).unwrap(),
+            signatures: BoundedVec::new(vec![commands::CommandSignature {
+                kid: Text::new("9415f6e9651246eca130fb05c0f9c108").unwrap(),
+                alg: Text::new("ecdsa-p384-sha384").unwrap(),
+                sig: Base64::new(vec![0x5a; 96]).unwrap(),
+            }])
+            .unwrap(),
+        }])
+        .unwrap(),
+    };
+    let json = serde_json::to_vec(&batch).unwrap();
+    let proto: grpc::CommandBatch = serde_json::from_slice(&json).unwrap();
+    let wire = proto.encode_to_vec();
+    assert_eq!(wire, proto.encode_to_vec());
+    let decoded_proto = grpc::CommandBatch::decode(wire.as_slice()).unwrap();
+    let round_tripped: commands::CommandBatch =
+        serde_json::from_slice(&serde_json::to_vec(&decoded_proto).unwrap()).unwrap();
+    assert_eq!(round_tripped, batch);
+
+    let ack_batch = commands::CommandAckBatch {
+        acks: BoundedVec::new(vec![commands::CommandAck {
+            command_id: Uuid7::from_str("019a0000-0000-7000-8000-000000000101").unwrap(),
+            status: commands::CommandAckStatus::Executed,
+            acknowledged_at: Timestamp::from_unix_micros(1_764_201_600_000_000).unwrap(),
+            detail: Some(Text::new("applied").unwrap()),
+        }])
+        .unwrap(),
+    };
+    let ack_json = serde_json::to_vec(&ack_batch).unwrap();
+    let ack_proto: grpc::CommandAckBatch = serde_json::from_slice(&ack_json).unwrap();
+    let ack_wire = ack_proto.encode_to_vec();
+    let ack_decoded = grpc::CommandAckBatch::decode(ack_wire.as_slice()).unwrap();
+    let ack_back: commands::CommandAckBatch =
+        serde_json::from_slice(&serde_json::to_vec(&ack_decoded).unwrap()).unwrap();
+    assert_eq!(ack_back, ack_batch);
+
+    let receipt = commands::CommandAckReceipt {
+        acknowledged: 1,
+        unknown: 0,
+    };
+    let receipt_proto: grpc::CommandAckReceipt =
+        serde_json::from_slice(&serde_json::to_vec(&receipt).unwrap()).unwrap();
+    let receipt_wire = receipt_proto.encode_to_vec();
+    let receipt_decoded = grpc::CommandAckReceipt::decode(receipt_wire.as_slice()).unwrap();
+    let receipt_back: commands::CommandAckReceipt =
+        serde_json::from_slice(&serde_json::to_vec(&receipt_decoded).unwrap()).unwrap();
+    assert_eq!(receipt_back, receipt);
+}

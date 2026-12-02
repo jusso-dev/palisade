@@ -227,6 +227,9 @@ fn domain_prefixes_are_distinct_and_nul_terminated() {
     assert!(!Domain::TrustSet.signed_by(KeyPurpose::PolicySigning));
     assert!(Domain::Policy.signed_by(KeyPurpose::PolicySigning));
     assert!(!Domain::Policy.signed_by(KeyPurpose::RootCa));
+    assert!(Domain::Command.signed_by(KeyPurpose::PolicySigning));
+    assert!(!Domain::Command.signed_by(KeyPurpose::RootCa));
+    assert!(!Domain::Command.signed_by(KeyPurpose::UnlockToken));
     assert!(Domain::Unlock.signed_by(KeyPurpose::UnlockToken));
     assert!(!Domain::Unlock.signed_by(KeyPurpose::TrustSet));
     assert!(Domain::Update.signed_by(KeyPurpose::UpdateSigning));

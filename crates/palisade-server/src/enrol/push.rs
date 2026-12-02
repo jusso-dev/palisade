@@ -6,7 +6,8 @@ use axum::{
     extract::{Extension, State},
 };
 use palisade_proto::comms::grpc::{
-    CheckInReply, CheckInReport, DeltaRequest, Nudge, PolicyRequest, SignedPolicy, Subscribe,
+    CheckInReply, CheckInReport, CommandAckBatch, CommandAckReceipt, CommandBatch, CommandRequest,
+    DeltaRequest, Nudge, PolicyRequest, SignedPolicy, Subscribe,
     agent_service_server::AgentService, nudge::Kind,
 };
 use palisade_proto::comms::{
@@ -92,6 +93,37 @@ impl AgentService for Service {
         let (cert, body) = self.batch(request, comms::inventory::MAX_INVENTORY_BODY)?;
         let reply = super::inventory::ingest(State(Arc::clone(&self.0)), cert, body).await;
         Self::receipt(reply, comms::inventory::MAX_INVENTORY_REPLY).await
+    }
+
+    async fn get_commands(
+        &self,
+        request: Request<CommandRequest>,
+    ) -> Result<Response<CommandBatch>, Status> {
+        self.authenticate_probe(&request)?;
+        let cert = request
+            .extensions()
+            .get::<ClientCert>()
+            .cloned()
+            .map(Extension);
+        let reply = super::commands::get_commands(State(Arc::clone(&self.0)), cert).await;
+        Self::receipt(reply, comms::commands::MAX_COMMANDS_BODY).await
+    }
+
+    async fn ack_commands(
+        &self,
+        request: Request<CommandAckBatch>,
+    ) -> Result<Response<CommandAckReceipt>, Status> {
+        self.authenticate_probe(&request)?;
+        let cert = request
+            .extensions()
+            .get::<ClientCert>()
+            .cloned()
+            .map(Extension);
+        let body = serde_json::to_vec(&request.into_inner())
+            .map_err(|_| Status::invalid_argument("invalid command ack batch"))?;
+        let reply =
+            super::commands::ack_commands(State(Arc::clone(&self.0)), cert, body.into()).await;
+        Self::receipt(reply, comms::commands::MAX_COMMANDS_BODY).await
     }
 
     async fn stream_push(

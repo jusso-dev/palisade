@@ -44,6 +44,7 @@ Schema: [`schemas/policy/v1.json`](https://github.com/jusso-dev/palisade/blob/ma
 - [`PerfExclusions`](perf-exclusions.md): Scoped performance exclusions (`exclusions.*`) (#65, #446).
 - [`PerfSettings`](perf-settings.md): Resource and performance budget overrides (`perf.*`) (#65, #446).
 - [`Policy`](policy.md): The decision part of a policy: which rule sets apply, and how.
+- [`PolicyApplyWindow`](policy-apply-window.md): When non-emergency policy updates downloaded by the agent are activated (#62).
 - [`PolicySettings`](policy-settings.md): Settings that apply to the whole policy. Every field is optional in a document and has the default shown in the schema.
 - [`PrecedenceOptions`](precedence-options.md): Settings of the precedence models. Each is optional in a document.
 - [`PrincipalRef`](principal-ref.md): A user or group (#38). Each is an object with one key, the kind.

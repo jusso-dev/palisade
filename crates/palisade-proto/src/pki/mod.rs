@@ -94,6 +94,10 @@ pub enum Domain {
     Catalogue,
     /// Offline scan archive. Only the fresh key generated for that scan may sign it.
     OfflineScan,
+    /// A signed server command envelope (#62). Signed by `policy-signing` keys
+    /// under a distinct domain prefix so a policy bundle signature can never
+    /// verify as a command and vice versa.
+    Command,
 }
 
 impl Domain {
@@ -107,6 +111,7 @@ impl Domain {
         Self::Update,
         Self::Catalogue,
         Self::OfflineScan,
+        Self::Command,
     ];
 
     /// The domain-separation prefix, including its terminating NUL byte.
@@ -121,6 +126,7 @@ impl Domain {
             Self::Update => b"palisade-update-v1\0",
             Self::Catalogue => b"palisade-catalogue-v1\0",
             Self::OfflineScan => b"palisade-offline-scan-v1\0",
+            Self::Command => b"palisade-command-v1\0",
         }
     }
 
@@ -136,6 +142,7 @@ impl Domain {
             Self::Update => "palisade-update-v1",
             Self::Catalogue => "palisade-catalogue-v1",
             Self::OfflineScan => "palisade-offline-scan-v1",
+            Self::Command => "palisade-command-v1",
         }
     }
 
@@ -147,7 +154,7 @@ impl Domain {
         matches!(
             (self, purpose),
             (Self::TrustSet, KeyPurpose::RootCa | KeyPurpose::TrustSet)
-                | (Self::Policy, KeyPurpose::PolicySigning)
+                | (Self::Policy | Self::Command, KeyPurpose::PolicySigning)
                 | (Self::Unlock, KeyPurpose::UnlockToken)
                 | (Self::Update, KeyPurpose::UpdateSigning)
                 | (Self::Catalogue, KeyPurpose::ContentSigning)

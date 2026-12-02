@@ -31,16 +31,21 @@ use std::time::Duration;
 
 use palisade_fileid::authenticode::CertSummary;
 use palisade_policy::model::{CommsSettings, MeteredPolicy};
+use palisade_proto::comms::commands::{
+    CommandAck, CommandAckBatch, CommandAckStatus, CommandAction, CommandBatch, CommandPayload,
+    CommandReplayCache, MAX_COMMANDS_BODY, PATH_COMMANDS, PATH_COMMANDS_ACK,
+};
 use palisade_proto::comms::{
     self, Base64, CheckIn, CheckInResponse, DEFAULT_CHECKIN_INTERVAL_S, ErrorCode, HealthSummary,
     KeyProtection, MAX_UNLOCK_REVOCATIONS, RenewPayload, RenewRequest, RenewResponse,
 };
-use palisade_proto::events::{BoundedVec, HostId, Text, Timestamp};
+use palisade_proto::events::{BoundedVec, HostId, Sha256Hex, TenantId, Text, Timestamp};
 use palisade_proto::pki::leaf_key::{LeafKey, Pkcs8};
-use palisade_proto::pki::{Rejection, TrustAnchor, spki_sha256};
+use palisade_proto::pki::{Rejection, SkewTolerance, TrustAnchor, spki_sha256};
 use palisade_proto::policy_bundle::select::Load;
 
 use super::inventory::{ClientInventoryTransport, InventorySync};
+use super::network::{NetworkLocation, NetworkMonitor};
 use super::repo::{ClientTransport, FileAccess, RepoSync};
 use super::tls::SharedClientIdentity;
 use super::transport::{Client, TransportError};
@@ -81,6 +86,17 @@ pub type RenewSink = Box<dyn Fn(&[Vec<u8>], &Pkcs8) -> std::io::Result<()> + Sen
 
 /// Notified with the authenticated server timestamp on every check-in reply.
 pub type ServerTimeSink = Box<dyn Fn(Timestamp) + Send + Sync>;
+
+/// Notified for each cryptographically verified signed server command (#62).
+pub type CommandSink = Box<dyn Fn(&CommandPayload) + Send + Sync>;
+
+/// A downloaded policy envelope waiting for its configured `policy_apply_window`.
+#[derive(Clone, Debug)]
+pub(super) struct DeferredPolicy {
+    pub(super) version: u64,
+    pub(super) bundle_hash: Option<Sha256Hex>,
+    pub(super) envelope: Vec<u8>,
+}
 
 /// Retention horizon added to server time for revoked unlock token nonces
 /// (31 days in microseconds, exceeding the 30-day maximum unlock lifetime).
@@ -144,8 +160,20 @@ pub struct CheckInContext {
     /// The health detail to report (#67). Without it, or when it returns
     /// `None`, the check-in reports `healthy` with no detail.
     pub health: Option<crate::health::HealthSource>,
-    /// The enrolled device ID, used to verify renewed certificates.
+    /// The enrolled device ID, used to verify renewed certificates and signed commands.
     pub device_id: Option<HostId>,
+    /// The enrolled tenant ID, used to verify signed server commands (#62).
+    pub tenant_id: Option<TenantId>,
+    /// Portable network monitor for location classification and interface-change hooks (#62).
+    pub network_monitor: Option<Arc<dyn NetworkMonitor>>,
+    /// Replay protection cache for signed server commands (#62).
+    pub command_replay: CommandReplayCache,
+    /// Optional observer invoked for each verified signed server command (#62).
+    pub on_command: Option<CommandSink>,
+    pub(super) deferred_policy: Option<DeferredPolicy>,
+    pub(super) pending_emergency_refresh: bool,
+    pub(super) pending_rapid_duration_s: Option<u32>,
+    pub(super) pending_force_checkin: bool,
     /// The currently active leaf certificate DER bytes, checked for 2/3-lifetime
     /// renewal (#223, #224).
     pub current_leaf_der: Option<Vec<u8>>,
@@ -206,6 +234,29 @@ impl CheckInContext {
         }
     }
 
+    /// Returns the device's current classified network location (#62).
+    #[must_use]
+    pub fn network_location(&self) -> NetworkLocation {
+        self.network_monitor
+            .as_ref()
+            .map_or(NetworkLocation::Unknown, |m| m.location())
+    }
+
+    /// Returns whether the current link should be treated as metered.
+    #[must_use]
+    pub fn is_metered(&self) -> bool {
+        self.network_monitor
+            .as_ref()
+            .is_some_and(|m| m.location().is_metered())
+            || (self.metered)()
+    }
+
+    /// Returns the policy version currently deferred by `policy_apply_window`, if any.
+    #[must_use]
+    pub fn deferred_policy_version(&self) -> Option<u64> {
+        self.deferred_policy.as_ref().map(|d| d.version)
+    }
+
     pub(super) fn configure_uploads(&self) -> (Option<CommsSettings>, bool) {
         let settings = self.settings();
         #[cfg(windows)]
@@ -218,7 +269,7 @@ impl CheckInContext {
         self.client
             .configure_routes(settings.as_ref().map_or(&[], |s| s.endpoints.as_slice()));
         let paused = settings.as_ref().is_some_and(|s| {
-            s.heartbeat_only || (s.on_metered != MeteredPolicy::Normal && (self.metered)())
+            s.heartbeat_only || (s.on_metered != MeteredPolicy::Normal && self.is_metered())
         });
         self.client
             .configure_uploads(settings.as_ref().map_or(0, |s| s.max_upload_kbps), paused);
@@ -449,6 +500,7 @@ impl CheckInContext {
             sink(reply.server_time);
         }
         let trust_updated = self.sync_trust(&reply, now).await;
+        let _ = self.sync_commands(now).await;
         let policy_updated = self.sync_policy(&reply, now).await;
         let (settings, paused) = self.configure_uploads();
         if !paused {
@@ -617,6 +669,7 @@ impl CheckInContext {
             let active = cache.current();
             matches!(active.load(), Load::Active { signed: true, .. }).then(|| active.policy())
         });
+        let metered = self.is_metered();
         let Some(repo) = self.repo.as_mut() else {
             if !reply.commands.is_empty() {
                 tracing::warn!(
@@ -637,7 +690,7 @@ impl CheckInContext {
         if !scheduled && reply.commands.is_empty() {
             return;
         }
-        match repo.sync(&transport, (self.metered)() || !scheduled).await {
+        match repo.sync(&transport, metered || !scheduled).await {
             Ok(r) if r.uploaded > 0 => tracing::info!(
                 event = "repo.synced",
                 negotiated = r.negotiated,
@@ -657,7 +710,7 @@ impl CheckInContext {
             return;
         };
         let transport = ClientInventoryTransport(self.client.clone());
-        let metered = (self.metered)();
+        let metered = self.is_metered();
         let job = async move {
             match inventory.sync(&transport, now, metered).await {
                 Ok(r) if r.batches_sent > 0 => tracing::info!(
@@ -734,6 +787,126 @@ impl CheckInContext {
         }
     }
 
+    /// Polls `GetCommands`, verifies every signed command envelope fail-closed
+    /// against the pinned tenant trust set and replay cache, executes valid
+    /// commands, and reports acknowledgements via `AckCommands` (#62).
+    pub async fn sync_commands(&mut self, now: Timestamp) -> Vec<CommandAck> {
+        let (Some(tenant), Some(device)) = (self.tenant_id, self.device_id) else {
+            return Vec::new();
+        };
+        let response = match self
+            .client
+            .request("GET", PATH_COMMANDS, None, MAX_COMMANDS_BODY)
+            .await
+        {
+            Ok(r) if r.status == 200 => r,
+            Ok(r) if matches!(r.status, 404 | 501) => return Vec::new(),
+            Ok(r) => {
+                tracing::warn!(status = r.status, "signed command fetch refused");
+                return Vec::new();
+            }
+            Err(error) => {
+                tracing::warn!(%error, "signed command fetch failed");
+                return Vec::new();
+            }
+        };
+        let Ok(batch) = serde_json::from_slice::<CommandBatch>(&response.body) else {
+            tracing::warn!("signed command batch from server is malformed");
+            return Vec::new();
+        };
+        if batch.commands.is_empty() {
+            return Vec::new();
+        }
+        let trust = self.trust.load_full();
+        let mut acks = Vec::with_capacity(batch.commands.len());
+        let mut repo_commands = Vec::new();
+        for envelope in batch.commands.iter() {
+            match envelope.verify(&trust, tenant, device, now, SkewTolerance::DEFAULT) {
+                Ok(payload) => match self.command_replay.check_and_record(&payload, now) {
+                    Ok(()) => {
+                        match &payload.action {
+                            CommandAction::ForceCheckIn | CommandAction::CollectDiagnostics => {
+                                self.pending_force_checkin = true;
+                            }
+                            CommandAction::RefreshPolicy { emergency } => {
+                                if *emergency {
+                                    self.pending_emergency_refresh = true;
+                                }
+                            }
+                            CommandAction::EnterRapidCheckIn { duration_s } => {
+                                self.pending_rapid_duration_s = Some(*duration_s);
+                            }
+                            CommandAction::Repository { command } => {
+                                repo_commands.push(command.clone());
+                            }
+                        }
+                        if let Some(sink) = &self.on_command {
+                            sink(&payload);
+                        }
+                        tracing::info!(
+                            event = "comms.command.executed",
+                            command_id = %payload.command_id,
+                            "verified signed server command executed"
+                        );
+                        acks.push(CommandAck {
+                            command_id: payload.command_id,
+                            status: CommandAckStatus::Executed,
+                            acknowledged_at: now,
+                            detail: None,
+                        });
+                    }
+                    Err(rejection) => {
+                        tracing::warn!(
+                            event = "comms.command.rejected",
+                            command_id = %payload.command_id,
+                            reason = rejection.as_str(),
+                            "signed server command rejected by replay protection"
+                        );
+                        acks.push(CommandAck {
+                            command_id: payload.command_id,
+                            status: CommandAckStatus::Rejected,
+                            acknowledged_at: now,
+                            detail: Text::new(rejection.as_str()).ok(),
+                        });
+                    }
+                },
+                Err(rejection) => {
+                    tracing::warn!(
+                        event = "comms.command.rejected",
+                        reason = rejection.as_str(),
+                        "signed server command failed verification"
+                    );
+                    if let Some(command_id) = envelope.unverified_command_id() {
+                        acks.push(CommandAck {
+                            command_id,
+                            status: CommandAckStatus::Rejected,
+                            acknowledged_at: now,
+                            detail: Text::new(rejection.as_str()).ok(),
+                        });
+                    }
+                }
+            }
+        }
+        if !repo_commands.is_empty()
+            && let Some(repo) = self.repo.as_mut()
+        {
+            let transport = ClientTransport(self.client.clone());
+            repo.handle(&repo_commands, &transport, std::time::Instant::now())
+                .await;
+        }
+        if !acks.is_empty()
+            && let Ok(bounded) = BoundedVec::new(acks.clone())
+            && let Ok(body) = serde_json::to_vec(&CommandAckBatch { acks: bounded })
+            && let Err(error) = self
+                .client
+                .request("POST", PATH_COMMANDS_ACK, Some(&body), MAX_COMMANDS_BODY)
+                .await
+        {
+            tracing::warn!(%error, "signed command acknowledgement failed");
+        }
+        acks
+    }
+
     async fn sync_policy(&mut self, reply: &CheckInResponse, now: Timestamp) -> bool {
         let Some(cache) = self.cache.clone() else {
             return false;
@@ -747,21 +920,33 @@ impl CheckInContext {
             _ => None,
         };
         if current.is_some_and(|b| b.version == want && Some(b.sha256) == reply.bundle_hash) {
+            self.deferred_policy = None;
+            self.pending_emergency_refresh = false;
             cache.mark_current(now);
             return false;
         }
-        let url = current.map_or_else(
-            || comms::PATH_POLICY.to_owned(),
-            |b| format!("{}?base={}", comms::PATH_POLICY, b.sha256),
-        );
-        let Some(mut envelope) = self.fetch_policy(&url).await else {
-            return false;
+        let mut envelope = if let Some(deferred) = self
+            .deferred_policy
+            .as_ref()
+            .filter(|d| d.version == want && d.bundle_hash == reply.bundle_hash)
+        {
+            deferred.envelope.clone()
+        } else {
+            let url = current.map_or_else(
+                || comms::PATH_POLICY.to_owned(),
+                |b| format!("{}?base={}", comms::PATH_POLICY, b.sha256),
+            );
+            let Some(fetched) = self.fetch_policy(&url).await else {
+                return false;
+            };
+            fetched
         };
         use palisade_proto::policy_bundle::envelope::Kind;
         if envelope.get(1) == Some(&Kind::Delta.code()) {
             let worker = Arc::clone(&cache);
+            let delta = envelope.clone();
             let result =
-                tokio::task::spawn_blocking(move || worker.rebuild_from_delta(&envelope)).await;
+                tokio::task::spawn_blocking(move || worker.rebuild_from_delta(&delta)).await;
             match result {
                 Ok(Ok(full)) => envelope = full,
                 _ => {
@@ -774,14 +959,45 @@ impl CheckInContext {
                 }
             }
         }
+        // Honour `comms.policy_apply_window` for non-emergency updates once an
+        // initial signed policy is already active. First policy activation and
+        // emergency `RefreshPolicy` commands activate immediately.
+        if current.is_some()
+            && !self.pending_emergency_refresh
+            && let Some(window) = self.settings().map(|s| s.policy_apply_window)
+            && !window.is_default()
+        {
+            let jitter_seed = apply_window_seed(self.device_id, want);
+            let now_secs = now.unix_micros().div_euclid(1_000_000);
+            if !window.allows_apply(now_secs, jitter_seed) {
+                tracing::info!(
+                    event = "policy.deferred",
+                    policy_version = want,
+                    "policy update deferred until configured apply window"
+                );
+                self.deferred_policy = Some(DeferredPolicy {
+                    version: want,
+                    bundle_hash: reply.bundle_hash,
+                    envelope,
+                });
+                return false;
+            }
+        }
         let result = tokio::task::spawn_blocking(move || cache.activate(&envelope, now)).await;
         match result {
             Ok(Ok(Activated::Activated(meta))) => {
+                self.deferred_policy = None;
+                self.pending_emergency_refresh = false;
                 tracing::info!(policy_version = meta.version, "policy activated");
                 true
             }
-            Ok(Ok(Activated::AlreadyCurrent)) => false,
+            Ok(Ok(Activated::AlreadyCurrent)) => {
+                self.deferred_policy = None;
+                self.pending_emergency_refresh = false;
+                false
+            }
             Ok(Err(e)) => {
+                self.deferred_policy = None;
                 tracing::warn!(error = %e, "a policy bundle from the server was not activated");
                 false
             }
@@ -831,6 +1047,23 @@ fn refused(status: u16, body: &[u8], retry_after: Option<u32>) -> Round {
         reason: format!("the server answered {status}"),
         after: retry_after.map(|s| Duration::from_secs(u64::from(s))),
     }
+}
+
+/// Deterministic per-device, per-version FNV-1a mix used to stagger
+/// `policy_apply_window` jitter across a fleet.
+fn apply_window_seed(device_id: Option<HostId>, version: u64) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    if let Some(id) = device_id {
+        for &b in id.0.as_bytes() {
+            hash ^= u64::from(b);
+            hash = hash.wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+    for b in version.to_be_bytes() {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    hash
 }
 
 fn due(last: Option<tokio::time::Instant>, seconds: Option<u32>) -> bool {
@@ -904,6 +1137,59 @@ mod tests {
         assert!(
             bins.into_iter().all(|count| (45..120).contains(&count)),
             "{bins:?}"
+        );
+    }
+
+    #[test]
+    fn one_thousand_agent_multi_round_jitter_simulation_prevents_synchronisation_spikes() {
+        // 1,000 agents all boot simultaneously at t = 0 with a 60 s interval
+        // and 20% jitter. Over 5 consecutive rounds (300 s), check-ins across
+        // each 10-second bucket after initial desynchronisation must remain
+        // well distributed without a thundering-herd spike.
+        const AGENTS: usize = 1_000;
+        const INTERVAL: Duration = Duration::from_secs(60);
+        const ROUNDS: usize = 5;
+
+        let mut next_at = [0u64; AGENTS];
+        let mut seed = 0x9e37_79b9_u64;
+        let mut next_unit = || {
+            // SplitMix64 deterministic PRNG for reproducible fleet simulation.
+            seed = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = seed;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^= z >> 31;
+            (z >> 11) as f64 / ((1u64 << 53) as f64)
+        };
+
+        let mut buckets = [0usize; 36]; // 10-second buckets covering 0..360 s
+        for _round in 0..ROUNDS {
+            for t in &mut next_at {
+                let wait = jittered(INTERVAL, next_unit(), 20);
+                assert!(
+                    (Duration::from_secs(48)..=Duration::from_secs(72)).contains(&wait),
+                    "jittered wait out of +/-20% bounds: {wait:?}"
+                );
+                *t = t.saturating_add(wait.as_secs());
+                let bucket = usize::try_from(*t / 10).unwrap();
+                if let Some(slot) = buckets.get_mut(bucket) {
+                    *slot += 1;
+                }
+            }
+        }
+        // After round 2 (t >= 180 s, buckets 18..30), expected average is
+        // ~167 check-ins per 10 s bucket; no bucket may spike above 350
+        // (whereas an unjittered fleet would spike to 1,000 in one bucket).
+        let steady_state = &buckets[18..30];
+        let max_bucket = steady_state.iter().copied().max().unwrap();
+        let active_buckets = steady_state.iter().filter(|&&c| c > 0).count();
+        assert!(
+            max_bucket < 350,
+            "synchronisation spike detected: max={max_bucket}, buckets={steady_state:?}"
+        );
+        assert!(
+            active_buckets >= 10,
+            "fleet check-ins clustered too narrowly: active={active_buckets}, buckets={steady_state:?}"
         );
     }
 

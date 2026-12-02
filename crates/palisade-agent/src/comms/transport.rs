@@ -278,6 +278,30 @@ impl UploadBudget {
     }
 }
 
+/// The active transport selected by the ADR 0015 fallback state machine.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TransportMode {
+    /// Primary gRPC over HTTP/2 transport.
+    Grpc,
+    /// Automatic HTTPS + JSON over HTTP/1.1 fallback transport.
+    HttpsFallback,
+}
+
+/// Diagnostic status of one configured direct or relay route.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RouteStatus {
+    /// Endpoint or relay URL from policy.
+    pub url: String,
+    /// Route priority (lower is preferred).
+    pub priority: u8,
+    /// Failover or load-balance selection mode.
+    pub mode: EndpointMode,
+    /// Whether the route is currently healthy (not in failure cooldown).
+    pub healthy: bool,
+    /// Most recent successful connect latency, if measured.
+    pub latency: Option<Duration>,
+}
+
 #[derive(Clone)]
 struct Route {
     config: CommsEndpoint,
@@ -287,21 +311,30 @@ struct Route {
     failed: Option<tokio::time::Instant>,
 }
 
-#[derive(Default)]
 struct Routes {
     list: Vec<Route>,
     turn: usize,
+    cooldown: Duration,
+}
+
+impl Default for Routes {
+    fn default() -> Self {
+        Self {
+            list: Vec::new(),
+            turn: 0,
+            cooldown: Duration::from_secs(5),
+        }
+    }
 }
 
 impl Routes {
     fn ordered(&mut self) -> Vec<Route> {
         let mut routes = self.list.clone();
         let turn = self.turn;
+        let cooldown = self.cooldown;
         self.turn = self.turn.wrapping_add(1);
         routes.sort_by_key(|r| {
-            let recent_failure = r
-                .failed
-                .is_some_and(|t| t.elapsed() < Duration::from_secs(5));
+            let recent_failure = r.failed.is_some_and(|t| t.elapsed() < cooldown);
             let latency = if r.config.mode == EndpointMode::Loadbalance {
                 r.latency.unwrap_or_default()
             } else {
@@ -402,7 +435,7 @@ impl Client {
 
     /// Install an already validated signed route list, preserving measurements
     /// while its configuration is unchanged.
-    pub(super) fn configure_routes(&self, configured: &[CommsEndpoint]) {
+    pub fn configure_routes(&self, configured: &[CommsEndpoint]) {
         let mut routes = self.routes.lock().unwrap_or_else(|e| e.into_inner());
         if routes.list.iter().map(|r| &r.config).eq(configured) {
             return;
@@ -425,6 +458,83 @@ impl Client {
             })
             .collect();
         routes.turn = 0;
+    }
+
+    /// Returns the active transport mode selected by ADR 0015.
+    #[must_use]
+    pub fn transport_mode(&self) -> TransportMode {
+        if self.selection.primary() {
+            TransportMode::Grpc
+        } else {
+            TransportMode::HttpsFallback
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn expire_grpc_probe_due(&self) {
+        self.selection.expire_fallback_due();
+    }
+
+    /// Overrides the failover cooldown window before a failed preferred route is
+    /// retried automatically.
+    pub fn set_failover_cooldown(&self, cooldown: Duration) {
+        self.routes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .cooldown = cooldown;
+    }
+
+    /// Snapshot of all configured routes and their current health/latency.
+    #[must_use]
+    pub fn route_statuses(&self) -> Vec<RouteStatus> {
+        let guard = self.routes.lock().unwrap_or_else(|e| e.into_inner());
+        let cooldown = guard.cooldown;
+        guard
+            .list
+            .iter()
+            .map(|r| RouteStatus {
+                url: r.config.url.clone(),
+                priority: r.config.priority,
+                mode: r.config.mode,
+                healthy: !r.failed.is_some_and(|t| t.elapsed() < cooldown),
+                latency: r.latency,
+            })
+            .collect()
+    }
+
+    /// Probes currently-failed routes for TLS/CONNECT reachability so the
+    /// client can fail back to a preferred relay or server immediately once it
+    /// recovers. Returns how many routes recovered.
+    pub async fn probe_preferred_routes(&self) -> usize {
+        let candidates: Vec<Route> = {
+            let guard = self.routes.lock().unwrap_or_else(|e| e.into_inner());
+            guard
+                .list
+                .iter()
+                .filter(|r| r.failed.is_some())
+                .cloned()
+                .collect()
+        };
+        let mut recovered = 0usize;
+        for route in candidates {
+            let started = tokio::time::Instant::now();
+            let ok = tokio::time::timeout(
+                Duration::from_millis(1500),
+                self.connect_route(&route.server, route.relay.as_ref(), self.tls.clone()),
+            )
+            .await
+            .is_ok_and(|res| res.is_ok());
+            if ok {
+                let elapsed = started.elapsed();
+                let mut guard = self.routes.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(entry) = guard.list.iter_mut().find(|r| r.config == route.config) {
+                    entry.failed = None;
+                    entry.latency = Some(elapsed);
+                    recovered = recovered.saturating_add(1);
+                }
+            }
+        }
+        recovered
     }
 
     /// Apply signed upload limits to every clone, including the event worker.
@@ -605,9 +715,16 @@ impl Client {
         self.system_proxy.configure(pac);
     }
 
-    #[cfg(windows)]
-    pub(super) fn network_changed(&self) {
+    /// Notifies the transport that network interfaces changed: clears cached
+    /// proxy resolution (on Windows) and resets route failure cooldowns so
+    /// preferred endpoints/relays are re-evaluated immediately.
+    pub fn network_changed(&self) {
+        #[cfg(windows)]
         self.system_proxy.network_changed();
+        let mut routes = self.routes.lock().unwrap_or_else(|e| e.into_inner());
+        for route in &mut routes.list {
+            route.failed = None;
+        }
     }
 
     pub(super) fn supports_zstd(&self) -> bool {

@@ -226,6 +226,10 @@ struct State {
     /// The next answers to check-ins, as (status, `Retry-After`); then
     /// success.
     checkin_failures: std::collections::VecDeque<(u16, Option<u32>)>,
+    /// Signed server commands queued for `GET /v1/commands` (#62).
+    signed_commands: Vec<palisade_proto::comms::commands::CommandEnvelope>,
+    /// Acknowledgements received on `POST /v1/commands/ack` (#62).
+    signed_command_acks: Vec<palisade_proto::comms::commands::CommandAck>,
 }
 
 struct Server {
@@ -426,6 +430,39 @@ impl Server {
                     Some(p) => (200, "application/octet-stream", p.2.clone()),
                     None => problem(404, ErrorCode::NotFound),
                 }
+            }
+            l if l.starts_with("GET /v1/commands ") => {
+                if !self.known(cert) {
+                    return problem(403, ErrorCode::DeviceRejected);
+                }
+                let commands = self.state.lock().unwrap().signed_commands.clone();
+                let batch = palisade_proto::comms::commands::CommandBatch {
+                    commands: BoundedVec::new(commands).unwrap(),
+                };
+                (200, "application/json", serde_json::to_vec(&batch).unwrap())
+            }
+            l if l.starts_with("POST /v1/commands/ack ") => {
+                if !self.known(cert) {
+                    return problem(403, ErrorCode::DeviceRejected);
+                }
+                let batch: palisade_proto::comms::commands::CommandAckBatch =
+                    serde_json::from_slice(body).unwrap();
+                let mut s = self.state.lock().unwrap();
+                let acked = u32::try_from(batch.acks.len()).unwrap();
+                for ack in batch.acks.iter() {
+                    s.signed_commands
+                        .retain(|env| env.unverified_command_id() != Some(ack.command_id));
+                    s.signed_command_acks.push(ack.clone());
+                }
+                let receipt = palisade_proto::comms::commands::CommandAckReceipt {
+                    acknowledged: acked,
+                    unknown: 0,
+                };
+                (
+                    200,
+                    "application/json",
+                    serde_json::to_vec(&receipt).unwrap(),
+                )
             }
             l if l.starts_with("POST /v1/inventory") && self.known(cert) => {
                 use palisade_proto::comms::inventory::*;
@@ -2291,6 +2328,846 @@ async fn a_non_push_agent_activates_a_publication_on_its_next_ten_second_poll() 
     .await
     .unwrap();
     assert_eq!(env.server.state.lock().unwrap().check_ins.len(), 3);
+    stop.send(()).unwrap();
+    service.await.unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn multi_relay_failover_loadbalance_and_health_probe_recovery_end_to_end() {
+    use palisade_policy::model::{CommsEndpoint, EndpointMode};
+    use std::sync::atomic::Ordering;
+
+    let env = start("ABCDEFGHJKMN").await;
+    let dir = data_dir("multi-relay-failover");
+    let config = CommsConfig {
+        data_dir: dir.clone(),
+        enrol: Some(enrol_config(&env, "ABCDEFGHJKMN", env.server.pki.pin())),
+        proxy: None,
+        no_proxy: Vec::new(),
+    };
+    let (identity, store) = load_or_enrol(
+        &config,
+        Box::new(MemoryProtector::new().unwrap()),
+        device_facts("relay-client").unwrap(),
+        now(),
+    )
+    .await
+    .unwrap();
+    let ctx = context(&identity, store, &config, None, None, now()).unwrap();
+    let upstream_addr: SocketAddr = ([127, 0, 0, 1], ctx.client.endpoint().port).into();
+    let upstream =
+        relay::UpstreamTarget::new("localhost", ctx.client.endpoint().port, upstream_addr);
+    let clock: Arc<dyn palisade_core::platform::Clock + Send + Sync> =
+        Arc::new(crate::platform::SystemClock);
+
+    // Preferred relay (priority 0) and backup relay (priority 1), plus direct (priority 2).
+    let relay1 = relay::RelayServer::spawn(
+        relay::RelayConfig::new(
+            SocketAddr::from(([127, 0, 0, 1], 0)),
+            vec![upstream.clone()],
+        ),
+        clock.clone(),
+    )
+    .await
+    .unwrap();
+    let relay1_addr = relay1.addr();
+    let relay2 = relay::RelayServer::spawn(
+        relay::RelayConfig::new(
+            SocketAddr::from(([127, 0, 0, 1], 0)),
+            vec![upstream.clone()],
+        ),
+        clock.clone(),
+    )
+    .await
+    .unwrap();
+    let relay2_addr = relay2.addr();
+
+    ctx.client
+        .set_failover_cooldown(std::time::Duration::from_secs(60));
+    ctx.client.configure_routes(&[
+        CommsEndpoint {
+            url: format!("http://{relay1_addr}"),
+            priority: 0,
+            mode: EndpointMode::Failover,
+        },
+        CommsEndpoint {
+            url: format!("http://{relay2_addr}"),
+            priority: 1,
+            mode: EndpointMode::Failover,
+        },
+        CommsEndpoint {
+            url: format!("https://localhost:{}", ctx.client.endpoint().port),
+            priority: 2,
+            mode: EndpointMode::Failover,
+        },
+    ]);
+
+    // 1. Traffic flows through preferred relay 1 without TLS termination.
+    let r1 = ctx
+        .client
+        .request("GET", palisade_proto::comms::PATH_TRUST, None, 65536)
+        .await
+        .unwrap();
+    assert_eq!(r1.status, 200);
+    assert_eq!(relay1.metrics().total_tunnels.load(Ordering::Relaxed), 1);
+    assert_eq!(relay2.metrics().total_tunnels.load(Ordering::Relaxed), 0);
+
+    // 2. Shut down relay 1 -> client fails over automatically to relay 2.
+    relay1.shutdown().await;
+    let r2 = ctx
+        .client
+        .request("GET", palisade_proto::comms::PATH_TRUST, None, 65536)
+        .await
+        .unwrap();
+    assert_eq!(r2.status, 200);
+    assert_eq!(relay2.metrics().total_tunnels.load(Ordering::Relaxed), 1);
+    let statuses = ctx.client.route_statuses();
+    assert!(!statuses[0].healthy);
+    assert!(statuses[1].healthy);
+
+    // 3. Restart relay 1 on the same address and run health probe -> recovers preferred relay 1.
+    let relay1_recovered = relay::RelayServer::spawn(
+        relay::RelayConfig::new(relay1_addr, vec![upstream.clone()]),
+        clock.clone(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(ctx.client.probe_preferred_routes().await, 1);
+    assert!(ctx.client.route_statuses()[0].healthy);
+    let r3 = ctx
+        .client
+        .request("GET", palisade_proto::comms::PATH_TRUST, None, 65536)
+        .await
+        .unwrap();
+    assert_eq!(r3.status, 200);
+    assert!(
+        relay1_recovered
+            .metrics()
+            .total_tunnels
+            .load(Ordering::Relaxed)
+            >= 1
+    );
+    assert_eq!(relay2.metrics().total_tunnels.load(Ordering::Relaxed), 1);
+
+    // 4. Load-balance mode across both relays at equal priority samples both peers.
+    ctx.client.configure_routes(&[
+        CommsEndpoint {
+            url: format!("http://{relay1_addr}"),
+            priority: 0,
+            mode: EndpointMode::Loadbalance,
+        },
+        CommsEndpoint {
+            url: format!("http://{relay2_addr}"),
+            priority: 0,
+            mode: EndpointMode::Loadbalance,
+        },
+    ]);
+    let before1 = relay1_recovered
+        .metrics()
+        .total_tunnels
+        .load(Ordering::Relaxed);
+    let before2 = relay2.metrics().total_tunnels.load(Ordering::Relaxed);
+    for _ in 0..6 {
+        let r = ctx
+            .client
+            .request("GET", palisade_proto::comms::PATH_TRUST, None, 65536)
+            .await
+            .unwrap();
+        assert_eq!(r.status, 200);
+    }
+    assert!(
+        relay1_recovered
+            .metrics()
+            .total_tunnels
+            .load(Ordering::Relaxed)
+            > before1
+    );
+    assert!(relay2.metrics().total_tunnels.load(Ordering::Relaxed) > before2);
+
+    relay1_recovered.shutdown().await;
+    relay2.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn three_http2_handshake_failures_fall_back_to_https_json_and_probe_recovers_grpc() {
+    use palisade_proto::comms::grpc::{
+        CheckInReply, CheckInReport, CommandAckBatch, CommandAckReceipt, CommandBatch,
+        CommandRequest, DeltaRequest, EventReceipt, InventoryReceipt, Nudge, PolicyRequest,
+        SignedPolicy, Subscribe, UploadBatch,
+        agent_service_server::{AgentService, AgentServiceServer},
+    };
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use tokio_stream::wrappers::ReceiverStream;
+
+    #[derive(Clone)]
+    struct MinimalGrpc {
+        hits: Arc<AtomicUsize>,
+    }
+
+    #[tonic::async_trait]
+    impl AgentService for MinimalGrpc {
+        type StreamPushStream = ReceiverStream<Result<Nudge, tonic::Status>>;
+
+        async fn check_in(
+            &self,
+            _request: tonic::Request<CheckInReport>,
+        ) -> Result<tonic::Response<CheckInReply>, tonic::Status> {
+            self.hits.fetch_add(1, Ordering::Relaxed);
+            Ok(tonic::Response::new(CheckInReply {
+                server_time: now().to_string(),
+                policy_version: None,
+                bundle_hash: None,
+                trust_version: 1,
+                next_checkin_s: 60,
+                commands: Vec::new(),
+                revoked_unlock_nonces: Vec::new(),
+                update_offer: None,
+            }))
+        }
+        async fn get_policy(
+            &self,
+            _: tonic::Request<PolicyRequest>,
+        ) -> Result<tonic::Response<SignedPolicy>, tonic::Status> {
+            Err(tonic::Status::not_found("none"))
+        }
+        async fn get_policy_delta(
+            &self,
+            _: tonic::Request<DeltaRequest>,
+        ) -> Result<tonic::Response<SignedPolicy>, tonic::Status> {
+            Err(tonic::Status::not_found("none"))
+        }
+        async fn upload_events(
+            &self,
+            _: tonic::Request<UploadBatch>,
+        ) -> Result<tonic::Response<EventReceipt>, tonic::Status> {
+            Err(tonic::Status::unimplemented("none"))
+        }
+        async fn upload_inventory(
+            &self,
+            _: tonic::Request<UploadBatch>,
+        ) -> Result<tonic::Response<InventoryReceipt>, tonic::Status> {
+            Err(tonic::Status::unimplemented("none"))
+        }
+        async fn get_commands(
+            &self,
+            _: tonic::Request<CommandRequest>,
+        ) -> Result<tonic::Response<CommandBatch>, tonic::Status> {
+            Ok(tonic::Response::new(CommandBatch::default()))
+        }
+        async fn ack_commands(
+            &self,
+            _: tonic::Request<CommandAckBatch>,
+        ) -> Result<tonic::Response<CommandAckReceipt>, tonic::Status> {
+            Ok(tonic::Response::new(CommandAckReceipt::default()))
+        }
+        async fn stream_push(
+            &self,
+            _: tonic::Request<Subscribe>,
+        ) -> Result<tonic::Response<Self::StreamPushStream>, tonic::Status> {
+            Err(tonic::Status::unimplemented("none"))
+        }
+    }
+
+    let env = start("ABCDEFGHJKMN").await;
+    let dir = data_dir("h2-fallback-recover");
+    let config = CommsConfig {
+        data_dir: dir.clone(),
+        enrol: Some(enrol_config(&env, "ABCDEFGHJKMN", env.server.pki.pin())),
+        proxy: None,
+        no_proxy: Vec::new(),
+    };
+    let (mut identity, store) = load_or_enrol(
+        &config,
+        Box::new(MemoryProtector::new().unwrap()),
+        device_facts("fallback-agent").unwrap(),
+        now(),
+    )
+    .await
+    .unwrap();
+
+    // Dual-mode listener: initially HTTP/1.1-only (no h2 ALPN -> 3 handshake failures);
+    // later flips `h2_enabled` to true so the periodic probe restores gRPC.
+    let h2_enabled = Arc::new(AtomicBool::new(false));
+    let h2_hits = Arc::new(AtomicUsize::new(0));
+    let h1_hits = Arc::new(AtomicUsize::new(0));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    identity.checkin_url = format!("https://localhost:{port}");
+    let mut ctx = context(&identity, store, &config, None, None, now()).unwrap();
+
+    let h1_cfg = tls_config(&env.server.pki, Some(&env.server.pki.issuing));
+    let mut h2_cfg = (*h1_cfg).clone();
+    h2_cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    let h2_cfg = Arc::new(h2_cfg);
+
+    let srv_h2 = Arc::clone(&h2_enabled);
+    let srv_h2_hits = Arc::clone(&h2_hits);
+    let srv_h1_hits = Arc::clone(&h1_hits);
+    let srv_state = env.server.clone();
+    tokio::spawn(async move {
+        let grpc_svc = AgentServiceServer::new(MinimalGrpc { hits: srv_h2_hits });
+        loop {
+            let Ok((tcp, _)) = listener.accept().await else {
+                return;
+            };
+            let cfg = if srv_h2.load(Ordering::Acquire) {
+                Arc::clone(&h2_cfg)
+            } else {
+                Arc::clone(&h1_cfg)
+            };
+            let grpc = grpc_svc.clone();
+            let h1_hits = Arc::clone(&srv_h1_hits);
+            let server = srv_state.clone();
+            tokio::spawn(async move {
+                let Ok(mut tls) = TlsAcceptor::from(cfg).accept(tcp).await else {
+                    return;
+                };
+                if tls.get_ref().1.alpn_protocol() == Some(b"h2".as_slice()) {
+                    let io = hyper_util::rt::TokioIo::new(tls);
+                    let svc = hyper_util::service::TowerToHyperService::new(grpc);
+                    let _ = hyper::server::conn::http2::Builder::new(
+                        hyper_util::rt::TokioExecutor::new(),
+                    )
+                    .serve_connection(io, svc)
+                    .await;
+                } else {
+                    h1_hits.fetch_add(1, Ordering::Relaxed);
+                    let cert = tls
+                        .get_ref()
+                        .1
+                        .peer_certificates()
+                        .and_then(|c| c.first())
+                        .map(|c| c.as_ref().to_vec());
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    let (head_end, len) = loop {
+                        let n = tls.read(&mut chunk).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&chunk[..n]);
+                        if let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let head = String::from_utf8_lossy(&buf[..end]).to_lowercase();
+                            let len = head
+                                .lines()
+                                .find_map(|l| l.strip_prefix("content-length:"))
+                                .map_or(0, |v| v.trim().parse::<usize>().unwrap());
+                            break (end + 4, len);
+                        }
+                    };
+                    while buf.len() < head_end + len {
+                        let n = tls.read(&mut chunk).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&chunk[..n]);
+                    }
+                    let line = String::from_utf8_lossy(
+                        &buf[..buf.iter().position(|&b| b == b'\r').unwrap()],
+                    )
+                    .into_owned();
+                    let body = &buf[head_end..head_end + len];
+                    let (status, ctype, out, _) = server.reply(&line, body, cert.as_deref());
+                    let reply = format!(
+                        "HTTP/1.1 {status} OK\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        out.len()
+                    );
+                    let _ = tls.write_all(reply.as_bytes()).await;
+                    let _ = tls.write_all(&out).await;
+                    let _ = tls.shutdown().await;
+                }
+            });
+        }
+    });
+
+    // Starts on primary gRPC.
+    assert_eq!(ctx.client.transport_mode(), transport::TransportMode::Grpc);
+    // First round suffers 3 HTTP/2 ALPN handshake failures -> switches to HTTPS+JSON fallback and succeeds.
+    assert!(matches!(ctx.round(now()).await, Round::Ok { .. }));
+    assert_eq!(
+        ctx.client.transport_mode(),
+        transport::TransportMode::HttpsFallback
+    );
+    assert_eq!(h2_hits.load(Ordering::Relaxed), 0);
+    assert!(h1_hits.load(Ordering::Relaxed) >= 1);
+
+    // Enable HTTP/2 on the server and expire the retry probe timer -> next round probes and recovers gRPC!
+    h2_enabled.store(true, Ordering::Release);
+    ctx.client.expire_grpc_probe_due();
+    assert!(matches!(ctx.round(now()).await, Round::Ok { .. }));
+    assert_eq!(ctx.client.transport_mode(), transport::TransportMode::Grpc);
+    assert_eq!(h2_hits.load(Ordering::Relaxed), 1);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn signed_commands_accept_valid_and_reject_tampered_expired_unsigned_wrong_target_and_replayed()
+ {
+    use palisade_proto::comms::commands::{
+        COMMAND_FORMAT_VERSION, CommandAckStatus, CommandAction, CommandEnvelope, CommandPayload,
+    };
+
+    let env = start("ABCDEFGHJKMN").await;
+    let dir = data_dir("signed-commands");
+    let config = CommsConfig {
+        data_dir: dir.clone(),
+        enrol: Some(enrol_config(&env, "ABCDEFGHJKMN", env.server.pki.pin())),
+        proxy: None,
+        no_proxy: Vec::new(),
+    };
+    let (identity, store) = load_or_enrol(
+        &config,
+        Box::new(MemoryProtector::new().unwrap()),
+        device_facts("cmd-agent").unwrap(),
+        now(),
+    )
+    .await
+    .unwrap();
+    let mut ctx = context(&identity, store, &config, None, None, now()).unwrap();
+    let executed = Arc::new(Mutex::new(Vec::new()));
+    let exec_log = Arc::clone(&executed);
+    ctx.on_command = Some(Box::new(move |cmd| {
+        exec_log.lock().unwrap().push(cmd.command_id);
+    }));
+
+    let mk_payload = |id: &str, device: HostId, nonce_byte: u8, exp_offset_s: i64| CommandPayload {
+        version: COMMAND_FORMAT_VERSION,
+        command_id: uuid(id),
+        tenant_id: identity.tenant,
+        device_id: device,
+        nonce: Base64::new(vec![nonce_byte; 16]).unwrap(),
+        issued_at: Timestamp::from_unix_micros(now().unix_micros() - 60_000_000).unwrap(),
+        expires_at: Timestamp::from_unix_micros(now().unix_micros() + exp_offset_s * 1_000_000)
+            .unwrap(),
+        action: CommandAction::CollectDiagnostics,
+    };
+
+    // 1. Valid signed command
+    let valid_payload = mk_payload(
+        "019a0000-0000-7000-8000-000000000501",
+        identity.device,
+        1,
+        600,
+    );
+    let valid_env = CommandEnvelope::sign(
+        &valid_payload,
+        &env.server.pki.signer,
+        &[env.server.pki.policy_kid],
+    )
+    .unwrap();
+
+    // 2. Tampered command (flip a byte inside payload after signing)
+    let tampered_payload = mk_payload(
+        "019a0000-0000-7000-8000-000000000502",
+        identity.device,
+        2,
+        600,
+    );
+    let mut tampered_env = CommandEnvelope::sign(
+        &tampered_payload,
+        &env.server.pki.signer,
+        &[env.server.pki.policy_kid],
+    )
+    .unwrap();
+    let mut altered = tampered_env.payload.as_bytes().to_vec();
+    if let Some(last) = altered.last_mut() {
+        *last ^= 0x20;
+    }
+    tampered_env.payload = Base64::new(altered).unwrap();
+
+    // 3. Expired command
+    let expired_payload = mk_payload(
+        "019a0000-0000-7000-8000-000000000503",
+        identity.device,
+        3,
+        -1,
+    );
+    let expired_env = CommandEnvelope::sign(
+        &expired_payload,
+        &env.server.pki.signer,
+        &[env.server.pki.policy_kid],
+    )
+    .unwrap();
+
+    // 4. Unsigned command
+    let unsigned_payload = mk_payload(
+        "019a0000-0000-7000-8000-000000000504",
+        identity.device,
+        4,
+        600,
+    );
+    let unsigned_env = CommandEnvelope {
+        payload: Base64::new(serde_json::to_vec(&unsigned_payload).unwrap()).unwrap(),
+        signatures: BoundedVec::default(),
+    };
+
+    // 5. Wrong device target
+    let wrong_device_payload = mk_payload(
+        "019a0000-0000-7000-8000-000000000505",
+        HostId(uuid("019a0000-0000-7000-8000-000000000099")),
+        5,
+        600,
+    );
+    let wrong_device_env = CommandEnvelope::sign(
+        &wrong_device_payload,
+        &env.server.pki.signer,
+        &[env.server.pki.policy_kid],
+    )
+    .unwrap();
+
+    {
+        let mut s = env.server.state.lock().unwrap();
+        s.signed_commands.extend([
+            valid_env.clone(),
+            tampered_env,
+            expired_env,
+            unsigned_env,
+            wrong_device_env,
+        ]);
+    }
+
+    assert!(matches!(ctx.round(now()).await, Round::Ok { .. }));
+    assert_eq!(*executed.lock().unwrap(), vec![valid_payload.command_id]);
+
+    let acks = env.server.state.lock().unwrap().signed_command_acks.clone();
+    let find_ack = |id| acks.iter().find(|a| a.command_id == id).unwrap();
+    assert_eq!(
+        find_ack(valid_payload.command_id).status,
+        CommandAckStatus::Executed
+    );
+    assert_eq!(
+        find_ack(expired_payload.command_id).status,
+        CommandAckStatus::Rejected
+    );
+    assert_eq!(
+        find_ack(expired_payload.command_id)
+            .detail
+            .as_ref()
+            .map(|d| d.as_str()),
+        Some("expired")
+    );
+    assert_eq!(
+        find_ack(unsigned_payload.command_id).status,
+        CommandAckStatus::Rejected
+    );
+    assert_eq!(
+        find_ack(unsigned_payload.command_id)
+            .detail
+            .as_ref()
+            .map(|d| d.as_str()),
+        Some("unsigned")
+    );
+    assert_eq!(
+        find_ack(wrong_device_payload.command_id).status,
+        CommandAckStatus::Rejected
+    );
+    assert_eq!(
+        find_ack(wrong_device_payload.command_id)
+            .detail
+            .as_ref()
+            .map(|d| d.as_str()),
+        Some("wrong_target")
+    );
+
+    // 6. Re-queuing the exact same valid signed command must be rejected as replayed.
+    env.server
+        .state
+        .lock()
+        .unwrap()
+        .signed_commands
+        .push(valid_env);
+    env.server.state.lock().unwrap().signed_command_acks.clear();
+    assert!(matches!(ctx.round(now()).await, Round::Ok { .. }));
+    assert_eq!(
+        *executed.lock().unwrap(),
+        vec![valid_payload.command_id],
+        "replayed command must never execute twice"
+    );
+    let replay_acks = env.server.state.lock().unwrap().signed_command_acks.clone();
+    assert_eq!(replay_acks.len(), 1);
+    assert_eq!(replay_acks[0].status, CommandAckStatus::Rejected);
+    assert_eq!(
+        replay_acks[0].detail.as_ref().map(|d| d.as_str()),
+        Some("replayed")
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn policy_apply_window_defers_non_emergency_updates_and_emergency_command_bypasses() {
+    use palisade_policy::model::{CommsSettings, PolicyApplyWindow};
+    use palisade_proto::comms::commands::{
+        COMMAND_FORMAT_VERSION, CommandAction, CommandEnvelope, CommandPayload,
+    };
+
+    let env = start("ABCDEFGHJKMN").await;
+    let dir = data_dir("apply-window");
+    let config = CommsConfig {
+        data_dir: dir.clone(),
+        enrol: Some(enrol_config(&env, "ABCDEFGHJKMN", env.server.pki.pin())),
+        proxy: None,
+        no_proxy: Vec::new(),
+    };
+    let (identity, store) = load_or_enrol(
+        &config,
+        Box::new(MemoryProtector::new().unwrap()),
+        device_facts("window-agent").unwrap(),
+        now(),
+    )
+    .await
+    .unwrap();
+    let trust: SharedTrust = Arc::new(arc_swap::ArcSwap::from_pointee(
+        TrustSet::new(1, now(), &[SignatureAlgorithm::EcdsaP384Sha384]).unwrap(),
+    ));
+    let cache = cache(&dir, trust.clone());
+    let mut ctx = context(
+        &identity,
+        store,
+        &config,
+        Some(trust),
+        Some(cache.clone()),
+        now(),
+    )
+    .unwrap();
+
+    let window_settings = CommsSettings {
+        policy_apply_window: PolicyApplyWindow::Daily {
+            start: "02:00".into(),
+            end: "04:00".into(),
+            jitter_s: 0,
+        },
+        ..Default::default()
+    };
+    let publish = |version| {
+        let (hash, envelope) = policy_envelope_for(
+            &env.server.pki,
+            version,
+            palisade_policy::bundle::TargetScope::Device(uuid(DEVICE)),
+            |s| s.comms = Some(window_settings.clone()),
+        );
+        let mut state = env.server.state.lock().unwrap();
+        state.trust_version = 2;
+        state.policy = Some((version, hash, envelope));
+    };
+
+    // Anchor test timestamps to today's UTC midnight so they stay within the
+    // test PKI's signing-key validity window on any calendar date.
+    let day_start_s = now().unix_micros().div_euclid(1_000_000).div_euclid(86_400) * 86_400;
+    let at_utc = |day_offset: i64, hour: i64, min: i64| {
+        Timestamp::from_unix_micros(
+            (day_start_s + day_offset * 86_400 + hour * 3600 + min * 60) * 1_000_000,
+        )
+        .unwrap()
+    };
+
+    // 12:00 UTC (outside 02:00..04:00): initial policy v10 activates immediately.
+    let noon = at_utc(0, 12, 0);
+    publish(10);
+    assert!(matches!(
+        ctx.round(noon).await,
+        Round::Ok {
+            policy_updated: true,
+            ..
+        }
+    ));
+    assert_eq!(cache.current().policy_version(), 10);
+
+    // Publish v11 at 12:05 UTC (outside daily apply window): must be deferred!
+    let noon_five = at_utc(0, 12, 5);
+    publish(11);
+    assert!(matches!(
+        ctx.round(noon_five).await,
+        Round::Ok {
+            policy_updated: false,
+            ..
+        }
+    ));
+    assert_eq!(cache.current().policy_version(), 10);
+    assert_eq!(ctx.deferred_policy_version(), Some(11));
+
+    // Signed emergency RefreshPolicy bypasses daily apply window at 12:10 UTC!
+    let noon_ten = at_utc(0, 12, 10);
+    let emergency_cmd = CommandPayload {
+        version: COMMAND_FORMAT_VERSION,
+        command_id: uuid("019a0000-0000-7000-8000-000000000601"),
+        tenant_id: identity.tenant,
+        device_id: identity.device,
+        nonce: Base64::new(vec![0x77; 16]).unwrap(),
+        issued_at: noon_five,
+        expires_at: at_utc(0, 13, 0),
+        action: CommandAction::RefreshPolicy { emergency: true },
+    };
+    let signed_emergency = CommandEnvelope::sign(
+        &emergency_cmd,
+        &env.server.pki.signer,
+        &[env.server.pki.policy_kid],
+    )
+    .unwrap();
+    env.server
+        .state
+        .lock()
+        .unwrap()
+        .signed_commands
+        .push(signed_emergency);
+    assert!(matches!(
+        ctx.round(noon_ten).await,
+        Round::Ok {
+            policy_updated: true,
+            ..
+        }
+    ));
+    assert_eq!(cache.current().policy_version(), 11);
+    assert_eq!(ctx.deferred_policy_version(), None);
+
+    // Publish v12 at 12:15 UTC -> deferred; at 02:30 UTC next day (inside window) -> activates!
+    publish(12);
+    let noon_fifteen = at_utc(0, 12, 15);
+    assert!(matches!(
+        ctx.round(noon_fifteen).await,
+        Round::Ok {
+            policy_updated: false,
+            ..
+        }
+    ));
+    assert_eq!(ctx.deferred_policy_version(), Some(12));
+
+    let in_window = at_utc(1, 2, 30);
+    assert!(matches!(
+        ctx.round(in_window).await,
+        Round::Ok {
+            policy_updated: true,
+            ..
+        }
+    ));
+    assert_eq!(cache.current().policy_version(), 12);
+    assert_eq!(ctx.deferred_policy_version(), None);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn network_monitor_interface_change_resets_routes_and_triggers_immediate_checkin() {
+    use palisade_policy::model::{CommsEndpoint, EndpointMode};
+    use std::time::Duration;
+
+    let env = start("ABCDEFGHJKMN").await;
+    let dir = data_dir("net-monitor-nudge");
+    let config = CommsConfig {
+        data_dir: dir.clone(),
+        enrol: Some(enrol_config(&env, "ABCDEFGHJKMN", env.server.pki.pin())),
+        proxy: None,
+        no_proxy: Vec::new(),
+    };
+    let (identity, store) = load_or_enrol(
+        &config,
+        Box::new(MemoryProtector::new().unwrap()),
+        device_facts("net-agent").unwrap(),
+        now(),
+    )
+    .await
+    .unwrap();
+    let trust: SharedTrust = Arc::new(arc_swap::ArcSwap::from_pointee(
+        TrustSet::new(1, now(), &[SignatureAlgorithm::EcdsaP384Sha384]).unwrap(),
+    ));
+    let cache = cache(&dir, trust.clone());
+    let mut ctx = context(
+        &identity,
+        store,
+        &config,
+        Some(trust),
+        Some(cache.clone()),
+        now(),
+    )
+    .unwrap();
+    let monitor = Arc::new(network::MockNetworkMonitor::new(
+        network::NetworkLocation::Domain,
+    ));
+    ctx.network_monitor = Some(monitor.clone());
+    assert_eq!(ctx.network_location(), network::NetworkLocation::Domain);
+    assert!(!ctx.is_metered());
+
+    // Reserve a dead preferred route and deliver the 2-endpoint list via a signed
+    // policy with a long check-in interval so only the network-change nudge wakes the loop.
+    let dead = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dead_port = dead.local_addr().unwrap().port();
+    drop(dead);
+    let client_handle = ctx.client.clone();
+    let (hash, envelope) = policy_envelope_for(
+        &env.server.pki,
+        10,
+        palisade_policy::bundle::TargetScope::Device(uuid(DEVICE)),
+        |s| {
+            s.comms = Some(palisade_policy::model::CommsSettings {
+                checkin_interval_s: 3600,
+                jitter_pct: 0,
+                push_enabled: false,
+                endpoints: vec![
+                    CommsEndpoint {
+                        url: format!("https://localhost:{dead_port}"),
+                        priority: 0,
+                        mode: EndpointMode::Failover,
+                    },
+                    CommsEndpoint {
+                        url: format!("https://localhost:{}", client_handle.endpoint().port),
+                        priority: 1,
+                        mode: EndpointMode::Failover,
+                    },
+                ],
+                ..Default::default()
+            });
+        },
+    );
+    {
+        let mut s = env.server.state.lock().unwrap();
+        s.trust_version = 2;
+        s.policy = Some((10, hash, envelope));
+    }
+    client_handle.set_failover_cooldown(Duration::from_secs(300));
+    // Bootstrap policy once so the signed endpoints are installed.
+    assert!(matches!(
+        ctx.round(now()).await,
+        Round::Ok {
+            policy_updated: true,
+            ..
+        }
+    ));
+
+    let (stop, exit) = tokio::sync::oneshot::channel();
+    let service = tokio::spawn(run(
+        ctx,
+        now,
+        async {
+            let _ = exit.await;
+        },
+        None,
+    ));
+
+    // Wait for first service loop check-in (marks dead route 0 unhealthy and falls back to route 1).
+    tokio::time::timeout(Duration::from_secs(15), async {
+        while env.server.state.lock().unwrap().check_ins.len() < 2 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(!client_handle.route_statuses()[0].healthy);
+
+    // Trigger an interface change to Metered -> resets routes and triggers immediate check-in!
+    monitor.set_location(network::NetworkLocation::Metered);
+    tokio::time::timeout(Duration::from_secs(15), async {
+        while env.server.state.lock().unwrap().check_ins.len() < 3 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    use network::NetworkMonitor as _;
+    assert_eq!(monitor.location(), network::NetworkLocation::Metered);
+
     stop.send(()).unwrap();
     service.await.unwrap();
     let _ = std::fs::remove_dir_all(&dir);

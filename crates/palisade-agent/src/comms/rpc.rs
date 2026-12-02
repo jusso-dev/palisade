@@ -22,6 +22,8 @@ enum Method {
     GetPolicyDelta,
     UploadEvents,
     UploadInventory,
+    GetCommands,
+    AckCommands,
 }
 
 impl Method {
@@ -30,6 +32,8 @@ impl Method {
             ("POST", comms::ingest::PATH_EVENTS) => Some(Self::UploadEvents),
             ("POST", comms::inventory::PATH_INVENTORY) => Some(Self::UploadInventory),
             ("POST", comms::PATH_CHECKIN) => Some(Self::CheckIn),
+            ("GET", comms::commands::PATH_COMMANDS) => Some(Self::GetCommands),
+            ("POST", comms::commands::PATH_COMMANDS_ACK) => Some(Self::AckCommands),
             ("GET", comms::PATH_POLICY) => Some(Self::GetPolicy),
             ("GET", p)
                 if p.split_once('?').is_some_and(|(path, q)| {
@@ -46,11 +50,11 @@ impl Method {
 #[derive(Default)]
 struct History {
     handshakes: u8,
-    protocols: [u8; 5],
+    protocols: [u8; 7],
     fallback: Option<(Method, Instant)>,
     generation: u64,
     #[cfg(feature = "test-util")]
-    observed_grpc: [bool; 5],
+    observed_grpc: [bool; 7],
 }
 
 #[derive(Default)]
@@ -65,6 +69,13 @@ impl Selection {
 
     pub(super) fn primary(&self) -> bool {
         self.lock().fallback.is_none()
+    }
+
+    #[cfg(test)]
+    pub(super) fn expire_fallback_due(&self) {
+        if let Some((_, due)) = &mut self.lock().fallback {
+            *due = Instant::now();
+        }
     }
 
     #[cfg(feature = "test-util")]
@@ -531,6 +542,38 @@ async fn unary(
                 .await
                 .map(|r| Ok(r.into_inner().envelope))
         }
+        Method::GetCommands => {
+            let mut req = tonic::Request::new(grpc::CommandRequest {});
+            if probe {
+                req.metadata_mut().insert(
+                    "palisade-probe",
+                    tonic::metadata::MetadataValue::from_static("1"),
+                );
+            }
+            rpc.get_commands(req).await.map(|r| {
+                serde_json::to_vec(r.get_ref()).map_err(|e| TransportError::Protocol(e.to_string()))
+            })
+        }
+        Method::AckCommands => {
+            let batch = if probe {
+                grpc::CommandAckBatch::default()
+            } else {
+                match serde_json::from_slice(body.unwrap_or_default()) {
+                    Ok(batch) => batch,
+                    Err(e) => return (true, Err(TransportError::Protocol(e.to_string()))),
+                }
+            };
+            let mut req = tonic::Request::new(batch);
+            if probe {
+                req.metadata_mut().insert(
+                    "palisade-probe",
+                    tonic::metadata::MetadataValue::from_static("1"),
+                );
+            }
+            rpc.ack_commands(req).await.map(|r| {
+                serde_json::to_vec(r.get_ref()).map_err(|e| TransportError::Protocol(e.to_string()))
+            })
+        }
     };
     let framed = complete.load(Ordering::Acquire);
     match answer {
@@ -630,5 +673,25 @@ mod tests {
             headers.insert("grpc-status", status.parse().unwrap());
             assert!(!status_present(&headers));
         }
+    }
+
+    #[test]
+    fn get_commands_and_ack_commands_switch_after_three_failures_and_recover() {
+        let selection = Selection::default();
+        let interval = Duration::from_secs(900);
+        assert!(selection.primary());
+        assert!(!selection.failure(0, Method::GetCommands, false, interval));
+        assert!(!selection.failure(0, Method::GetCommands, false, interval));
+        assert!(selection.primary());
+        // Application-level complete response resets the method counter.
+        selection.complete(0, Method::GetCommands, false);
+        assert!(!selection.failure(0, Method::GetCommands, false, interval));
+        assert!(!selection.failure(0, Method::GetCommands, false, interval));
+        assert!(selection.failure(0, Method::GetCommands, false, interval));
+        assert!(!selection.primary());
+        assert_eq!(selection.lock().fallback.unwrap().0, Method::GetCommands);
+        // Probe completion restores gRPC primary transport and resets counters.
+        selection.complete(1, Method::GetCommands, true);
+        assert!(selection.primary());
     }
 }
