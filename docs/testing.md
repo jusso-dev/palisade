@@ -438,7 +438,13 @@ demonstrate an external MSI upgrade and subsequent check-in. The portable update
 tests exercise the commit watchdog, rollback and journal recovery using simulated
 services and MSI execution. The new one-guest trials still need Windows execution.
 
-Remaining installed-path dependencies traced at that base:
+During candidate verification the service now checks its live ETW session,
+active policy engine and event spool. The helper requires a fresh check-in and
+passing evidence for the installed candidate within the signed window. Retry
+and restart retain the journaled deadline. Portable tests cover these checks.
+The installed Windows trial remains outstanding.
+
+Other installed-path dependencies traced at that base include the following.
 
 - The enrolled service constructs `HelperLauncherInstaller` without a stop-token
   file. The existing external-upgrade scenario requests an authorized token itself.
@@ -447,10 +453,6 @@ Remaining installed-path dependencies traced at that base:
 - A fresh install needs a verified cached N package before replacing N. The helper
   currently caches a package after successful commit. Reinstalling older N also
   needs the downgrade authorization required by WiX.
-- `WinCommitProbe` checks the versioned health snapshot and subsystem failures.
-  The installed service configures an offline ETW self-test probe and defers its
-  first scheduled self-test for a day. Qualification requires positive results
-  for the live ETW, policy and spool checks during the signed commit window.
 - The snapshot target list names `identity.sealed`. The enrolled service stores
   `identity.bin`. The snapshot also omits inventory and spool data. A successful
   restart alone cannot establish complete store restoration.
