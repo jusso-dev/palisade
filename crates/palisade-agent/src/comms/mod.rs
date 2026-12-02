@@ -61,12 +61,11 @@ use enrol::{EnrolConfig, EnrolError};
 use identity::{Identity, IdentityStore};
 use transport::{Client, Endpoint, Proxy};
 
-/// The install-time inputs (#223), read from the environment until the
-/// installer writes them into the agent configuration (#57):
+/// Explicit bootstrap inputs (#223) for callers such as the simulator:
 /// `PALISADE_SERVER`, `PALISADE_REGCODE`, `PALISADE_CA_PIN`, and optionally
 /// `PALISADE_PROXY`, `NO_PROXY` and `PALISADE_DATA_DIR`.
 ///
-/// Returns `Ok(None)` when `PALISADE_SERVER` is not set: comms is off.
+/// Returns `Ok(None)` when `PALISADE_SERVER` is absent.
 /// Without `PALISADE_DATA_DIR` the identity goes to
 /// `%ProgramData%\Palisade\data` on Windows, and to a fresh directory under
 /// the system temp directory elsewhere, where nothing outlives the process
@@ -79,13 +78,46 @@ use transport::{Client, Endpoint, Proxy};
 pub fn config_from_env(
     var: impl Fn(&str) -> Option<String>,
 ) -> Result<Option<CommsConfig>, String> {
-    let Some(server) = var("PALISADE_SERVER") else {
+    resolve_config(&var, false)
+}
+
+/// The host may resume an enrolled device after MSI recreates the service
+/// without its bootstrap environment. Only the identity store supplies the
+/// check-in endpoint and trust set. Offline provisioning takes precedence.
+pub(crate) fn host_config(
+    offline: bool,
+    var: impl Fn(&str) -> Option<String>,
+) -> Result<Option<CommsConfig>, String> {
+    if offline {
         return Ok(None);
+    }
+    let durable_dir = cfg!(windows) || var("PALISADE_DATA_DIR").is_some();
+    resolve_config(&var, durable_dir)
+}
+
+fn resolve_config(
+    var: &impl Fn(&str) -> Option<String>,
+    resume_enrolled: bool,
+) -> Result<Option<CommsConfig>, String> {
+    let bootstrap = match var("PALISADE_SERVER") {
+        Some(server) => {
+            let endpoint = Endpoint::parse(&server).map_err(|e| format!("PALISADE_SERVER: {e}"))?;
+            let pin = var("PALISADE_CA_PIN")
+                .ok_or_else(|| "PALISADE_CA_PIN is required with PALISADE_SERVER".to_owned())?;
+            Some((endpoint, enrol::parse_pin(&pin)?))
+        }
+        None if resume_enrolled => None,
+        None => return Ok(None),
     };
-    let server = Endpoint::parse(&server)?;
-    let pin = var("PALISADE_CA_PIN")
-        .ok_or_else(|| "PALISADE_CA_PIN is required with PALISADE_SERVER".to_owned())?;
-    let ca_pin = enrol::parse_pin(&pin)?;
+    let data_dir = data_dir(var)?;
+    if bootstrap.is_none()
+        && !data_dir
+            .join(identity::IDENTITY_FILE)
+            .try_exists()
+            .map_err(|e| format!("cannot inspect the device identity: {e}"))?
+    {
+        return Ok(None);
+    }
     let proxy = var("PALISADE_PROXY")
         .map(|p| Proxy::parse(&p))
         .transpose()?;
@@ -104,24 +136,24 @@ pub fn config_from_env(
     let require_hardware_key = match var("PALISADE_REQUIRE_HARDWARE_KEY").as_deref() {
         None | Some("false" | "0") => false,
         Some("true" | "1") => true,
-        Some(other) => {
-            return Err(format!(
-                "PALISADE_REQUIRE_HARDWARE_KEY: expected `true` or `false`, got `{other}`"
-            ));
+        Some(_) => {
+            return Err("PALISADE_REQUIRE_HARDWARE_KEY: expected `true` or `false`".to_owned());
         }
     };
-    let data_dir = data_dir(&var)?;
-    let enrol = var("PALISADE_REGCODE").map(|code| EnrolConfig {
-        server: server.clone(),
-        code,
-        ca_pin,
-        no_proxy: no_proxy.clone(),
-        proxy: proxy
-            .clone()
-            .filter(|_| !transport::bypasses(&no_proxy, &server.host)),
-        crypto_profile,
-        trust_mode,
-        require_hardware_key,
+    let enrol = bootstrap.and_then(|(server, ca_pin)| {
+        let code = var("PALISADE_REGCODE")?;
+        Some(EnrolConfig {
+            proxy: proxy
+                .clone()
+                .filter(|_| !transport::bypasses(&no_proxy, &server.host)),
+            server,
+            code,
+            ca_pin,
+            no_proxy: no_proxy.clone(),
+            crypto_profile,
+            trust_mode,
+            require_hardware_key,
+        })
     });
     Ok(Some(CommsConfig {
         data_dir,

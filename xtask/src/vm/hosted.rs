@@ -5,16 +5,11 @@
 //! `--disposable` is given or the `CI` environment variable is `true`.
 //! Only use it on a throwaway machine.
 //!
-//! The installed service reads its server settings from the environment
-//! (`PALISADE_SERVER`, `PALISADE_CA_PIN`, `PALISADE_REGCODE`) until the
-//! installer writes them to the agent's configuration (#57). The harness sets
-//! them as the service's own environment, in the `Environment` value of the
-//! service's registry key, which only SYSTEM and Administrators can read.
-//! A running service reads its environment only when it starts, so the
-//! harness restarts it after writing the value ([`super::ENROL_STEPS`]).
-//! A major upgrade removes the service and creates it again, which drops
-//! the value, so the harness writes it again after the upgrade. It removes
-//! it before uninstalling.
+//! The harness provisions `PALISADE_SERVER`, `PALISADE_CA_PIN` and
+//! `PALISADE_REGCODE` in the service's registry `Environment` for its first
+//! enrolment, then restarts it to pick them up ([`super::ENROL_STEPS`]).
+//! MSI recreates the service on upgrade. Its next check-in must succeed
+//! using the stored identity, without another bootstrap or harness restart.
 //!
 //! No artefact upload action is allowed in CI, so when a scenario fails the
 //! harness prints the end of the agent's log, the dev server's log and the
@@ -414,11 +409,8 @@ fn set_service_env(values: Option<&[(&str, String)]>) -> (bool, String) {
 }
 
 /// Writes the service's environment and restarts it, in
-/// [`super::ENROL_STEPS`] order, up to (not including) the waits. A service
-/// that started enrolled refuses `STOP` (#220), so for one, `unlock` is a
-/// `stop` token redeemed just before the restart, as an administrator
-/// would.
-fn point_service_at(server: &DevServer, unlock: Option<&str>) -> Result<(), String> {
+/// [`super::ENROL_STEPS`] order, up to (not including) the waits.
+fn point_service_at(server: &DevServer) -> Result<(), String> {
     let env = super::service_env(server.admin_port, &server.pin, &server.code);
     for step in super::ENROL_STEPS {
         match step {
@@ -431,12 +423,7 @@ fn point_service_at(server: &DevServer, unlock: Option<&str>) -> Result<(), Stri
                     ));
                 }
             }
-            EnrolStep::RestartService => {
-                if let Some(token) = unlock {
-                    unlock_stop(token)?;
-                }
-                restart_service()?;
-            }
+            EnrolStep::RestartService => restart_service()?,
             EnrolStep::WaitForEnrolment | EnrolStep::WaitForIdentity => break,
         }
     }
@@ -474,24 +461,6 @@ fn restart_service() -> Result<(), String> {
         ));
     }
     Ok(())
-}
-
-/// Redeems a `stop` token with the installed agent, which then lets the
-/// running service be stopped once. The output never holds the token.
-fn unlock_stop(token: &str) -> Result<(), String> {
-    let agent = installed_pal().with_file_name("palisade-agent.exe");
-    let (ok, out) = run(
-        &agent.display().to_string(),
-        &[&format!("--unlock-stop={token}")],
-    );
-    if ok {
-        Ok(())
-    } else {
-        Err(format!(
-            "palisade-agent --unlock-stop failed: {}",
-            out.trim()
-        ))
-    }
 }
 
 /// A single-use unlock token from the dev server for the enrolled device,
@@ -571,6 +540,7 @@ struct Run<'a> {
     /// The dev server's `agent.checkin` count once the upgrade's installer
     /// returned.
     checkins_after_upgrade: usize,
+    enrolments_before_upgrade: usize,
     /// Every unlock token issued, redacted like the registration code.
     tokens: Vec<String>,
     /// The `msiexec` runs (log names) that failed unexpectedly, whose
@@ -638,6 +608,7 @@ impl<'a> Run<'a> {
             logs,
             server,
             checkins_after_upgrade: 0,
+            enrolments_before_upgrade: 0,
             tokens: Vec::new(),
             failed_msi: Vec::new(),
         })
@@ -683,7 +654,7 @@ impl<'a> Run<'a> {
             }
             "enrol" => {
                 // Not enrolled yet, so nothing is protected: no token.
-                point_service_at(&self.server, None)?;
+                point_service_at(&self.server)?;
                 if !wait_for_events(&self.server, "enrol.succeeded", 0, ENROL_TIMEOUT)? {
                     return Err(self.with_agent_log(&format!(
                         "the dev server recorded no enrolment in {} s",
@@ -813,20 +784,14 @@ impl<'a> Run<'a> {
                 Ok(())
             }
             "check-in-after-upgrade" => {
-                let enrolments = server_events(&self.server, "enrol.succeeded")?;
                 // Counted once the upgrade's installer returned, when the
                 // old service had stopped.
                 let before = self.checkins_after_upgrade;
-                // The major upgrade deleted and recreated the service, and
-                // its `Environment` value with it: without the server URL
-                // the upgraded service would leave comms off. It started
-                // enrolled, so it refuses `STOP` without a token (#220).
-                let token = self.unlock_token("stop")?;
-                point_service_at(&self.server, token.as_deref())?;
                 if !wait_for_events(&self.server, "agent.checkin", before, CHECKIN_TIMEOUT)? {
                     return Err(self.with_agent_log("no check-in after the upgrade"));
                 }
-                if server_events(&self.server, "enrol.succeeded")? != enrolments {
+                if server_events(&self.server, "enrol.succeeded")? != self.enrolments_before_upgrade
+                {
                     return Err(
                         "the upgraded service enrolled again instead of keeping its identity"
                             .into(),
@@ -1150,6 +1115,7 @@ impl<'a> Run<'a> {
     fn upgrade_step(&mut self, step: UpgradeStep) -> Result<(), String> {
         match step {
             UpgradeStep::RunInstaller => {
+                self.enrolments_before_upgrade = server_events(&self.server, "enrol.succeeded")?;
                 let msi = self.next.display().to_string();
                 // A service that started enrolled refuses `STOP`; the
                 // installer redeems UNLOCK_TOKEN before stopping it. One

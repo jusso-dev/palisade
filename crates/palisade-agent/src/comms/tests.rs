@@ -1615,6 +1615,95 @@ fn the_install_time_settings_parse_strictly() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn host_resumes_the_same_pinned_device_after_service_replacement() {
+    let env = start("ABCDEFGHJKMN").await;
+    let dir = data_dir("service-upgrade");
+    let machine = Machine(Arc::new(MemoryProtector::new().unwrap()));
+    let provision = |k: &str| match k {
+        "PALISADE_DATA_DIR" => Some(dir.to_str().unwrap().to_owned()),
+        // Durable proxy configuration still applies when the service key disappears.
+        "PALISADE_PROXY" => Some("http://proxy.invalid:3128".to_owned()),
+        "NO_PROXY" => Some("localhost".to_owned()),
+        _ => None,
+    };
+    assert!(host_config(false, provision).unwrap().is_none());
+    let initial = host_config(false, |k| match k {
+        "PALISADE_SERVER" => Some(format!("https://localhost:{}", env.enrol_addr.port())),
+        "PALISADE_CA_PIN" => Some(format!("sha256/{}", env.server.pki.pin())),
+        "PALISADE_REGCODE" => Some(env.server.code.to_owned()),
+        _ => provision(k),
+    })
+    .unwrap()
+    .unwrap();
+    let mut before = boot(&initial, &machine).await;
+    assert!(matches!(before.round(now()).await, Round::Ok { .. }));
+
+    let resumed = host_config(false, provision).unwrap().unwrap();
+    assert!(resumed.enrol.is_none());
+    assert_eq!(resumed.proxy, initial.proxy);
+    assert_eq!(resumed.no_proxy, initial.no_proxy);
+    let mut after = boot(&resumed, &machine).await;
+    assert_eq!(before.device_id, after.device_id);
+    assert_eq!(before.tenant_id, after.tenant_id);
+    assert_eq!(before.client.endpoint(), after.client.endpoint());
+    assert!(matches!(after.round(now()).await, Round::Ok { .. }));
+
+    let other = Pki::new();
+    env.agent_tls
+        .store(tls_config(&other, Some(&env.server.pki.issuing)));
+    let mut restarted = boot(&resumed, &machine).await;
+    assert!(matches!(restarted.round(now()).await,
+        Round::Retry { reason, .. } if reason.contains(tls::PIN_MISMATCH)));
+    assert_eq!(env.server.state.lock().unwrap().enrolments, 1);
+    assert!(host_config(true, provision).unwrap().is_none());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn resuming_preserves_failed_provisioning_and_identity_errors() {
+    let dir = data_dir("resume-errors");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join(identity::IDENTITY_FILE), b"damaged fixture").unwrap();
+    let resolve = |name: &str, value: &str| {
+        host_config(false, |k| match k {
+            "PALISADE_DATA_DIR" => Some(dir.to_str().unwrap().to_owned()),
+            _ if k == name => Some(value.to_owned()),
+            _ => None,
+        })
+    };
+    assert!(
+        resolve("PALISADE_SERVER", "https://example.invalid")
+            .unwrap_err()
+            .contains("PALISADE_CA_PIN")
+    );
+    let error = resolve("PALISADE_SERVER", "https://fixture:secret@invalid/").unwrap_err();
+    assert!(error.contains("PALISADE_SERVER") && !error.contains("secret"));
+    for (name, value) in [
+        ("PALISADE_PROXY", "http://fixture:secret@proxy.invalid:80"),
+        ("PALISADE_TRANSPORT_TRUST", "secret"),
+        ("PALISADE_CRYPTO_PROFILE", "secret"),
+        ("PALISADE_REQUIRE_HARDWARE_KEY", "secret"),
+    ] {
+        assert!(!resolve(name, value).unwrap_err().contains("secret"));
+    }
+
+    let config = resolve("PALISADE_REGCODE", "unused-fixture")
+        .unwrap()
+        .unwrap();
+    assert!(config.enrol.is_none());
+    let error = load_or_enrol(
+        &config,
+        Box::new(MemoryProtector::new().unwrap()),
+        device_facts("test").unwrap(),
+        now(),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(error, StartError::Identity(_)));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_subsystem_enrols_checks_in_and_stops_cleanly() {
     use crate::subsystem::{Health, Subsystem as _};
     use subsystem::CommsSubsystem;

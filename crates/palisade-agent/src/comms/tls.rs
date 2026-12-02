@@ -83,9 +83,7 @@ impl FromStr for CryptoProfile {
         match s.trim() {
             "default" => Ok(Self::Default),
             "asd-strict" => Ok(Self::AsdStrict),
-            other => Err(format!(
-                "crypto.profile: expected `default` or `asd-strict`, got `{other}`"
-            )),
+            _ => Err("crypto.profile: expected `default` or `asd-strict`".to_owned()),
         }
     }
 }
@@ -127,9 +125,7 @@ impl FromStr for TrustMode {
         match s.trim() {
             "pinned" => Ok(Self::Pinned),
             "pinned+os" => Ok(Self::PinnedPlusOs),
-            other => Err(format!(
-                "transport.trust: expected `pinned` or `pinned+os`, got `{other}`"
-            )),
+            _ => Err("transport.trust: expected `pinned` or `pinned+os`".to_owned()),
         }
     }
 }

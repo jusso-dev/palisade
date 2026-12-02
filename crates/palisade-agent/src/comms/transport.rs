@@ -47,26 +47,26 @@ impl Endpoint {
     pub fn parse(url: &str) -> Result<Self, String> {
         let rest = url
             .strip_prefix("https://")
-            .ok_or_else(|| format!("`{url}` is not an https:// URL"))?;
+            .ok_or_else(|| "the endpoint must use https://".to_owned())?;
         let rest = rest.strip_suffix('/').unwrap_or(rest);
         if rest.is_empty()
             || rest.contains(['/', '?', '#', '@'])
             || rest.chars().any(|c| c.is_whitespace() || c.is_control())
         {
-            return Err(format!(
-                "`{url}` must be https://host[:port] with nothing after it"
-            ));
+            return Err(
+                "the endpoint must be https://host[:port] with nothing after it".to_owned(),
+            );
         }
         let (host, port) = if let Some(v6) = rest.strip_prefix('[') {
             let (host, after) = v6
                 .split_once(']')
-                .ok_or_else(|| format!("`{url}` has an unclosed IPv6 literal"))?;
+                .ok_or_else(|| "the endpoint has an unclosed IPv6 literal".to_owned())?;
             let port = match after {
                 "" => 443,
                 p => p
                     .strip_prefix(':')
                     .and_then(|p| p.parse().ok())
-                    .ok_or_else(|| format!("`{url}` has an invalid port"))?,
+                    .ok_or_else(|| "the endpoint has an invalid port".to_owned())?,
             };
             (host.to_owned(), port)
         } else {
@@ -74,16 +74,16 @@ impl Endpoint {
                 Some((h, p)) => (
                     h.to_owned(),
                     p.parse()
-                        .map_err(|_| format!("`{url}` has an invalid port"))?,
+                        .map_err(|_| "the endpoint has an invalid port".to_owned())?,
                 ),
                 None => (rest.to_owned(), 443),
             }
         };
         if host.is_empty() || port == 0 {
-            return Err(format!("`{url}` has no host or port"));
+            return Err("the endpoint has no host or port".to_owned());
         }
         ServerName::try_from(host.clone())
-            .map_err(|_| format!("`{url}` has an invalid host name"))?;
+            .map_err(|_| "the endpoint has an invalid host name".to_owned())?;
         Ok(Self { host, port })
     }
 

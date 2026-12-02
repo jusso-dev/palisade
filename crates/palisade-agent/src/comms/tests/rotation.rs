@@ -51,7 +51,7 @@ async fn one_hundred_agents_keep_working_through_pin_rotation_and_restart() {
     let root = data_dir("server-pin-rotation");
     let mut fleet = Vec::new();
     for i in 0..100 {
-        let mut config = CommsConfig {
+        let config = CommsConfig {
             data_dir: root.join(i.to_string()),
             enrol: Some(enrol_config(&env, env.server.code, env.server.pki.pin())),
             proxy: None,
@@ -60,8 +60,14 @@ async fn one_hundred_agents_keep_working_through_pin_rotation_and_restart() {
         };
         let machine = Machine(Arc::new(MemoryProtector::new().unwrap()));
         let ctx = boot(&config, &machine).await;
-        config.enrol = None;
-        fleet.push((config, machine, ctx));
+        // Recreate the service without the enrolment environment. All later
+        // restarts must follow the persisted signed pin additions and removals.
+        let resumed = host_config(false, |name| {
+            (name == "PALISADE_DATA_DIR").then(|| config.data_dir.to_str().unwrap().to_owned())
+        })
+        .unwrap()
+        .unwrap();
+        fleet.push((resumed, machine, ctx));
     }
 
     // Simulate a full/unwritable store on one machine during staging.

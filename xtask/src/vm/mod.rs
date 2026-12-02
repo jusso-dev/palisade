@@ -1457,7 +1457,7 @@ not json
             "code <redacted> token <redacted>"
         );
         // Removal without a token is checked on a service that started
-        // enrolled: the one the post-upgrade check restarted.
+        // enrolled: the one started by the upgrade.
         assert_eq!(
             names(&plan(&["uninstall-needs-token".into()]).unwrap()),
             [

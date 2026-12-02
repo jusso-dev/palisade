@@ -498,11 +498,7 @@ fn with_events(
     if let Some(filter) = LOG_LEVEL.get() {
         filter.attach(Arc::clone(&diagnostics));
     }
-    let comms = if loaded.config.offline {
-        Ok(None)
-    } else {
-        crate::comms::config_from_env(|k| std::env::var(k).ok())
-    };
+    let comms = crate::comms::host_config(loaded.config.offline, |k| std::env::var(k).ok());
     let data_dir = crate::health::data_dir(|k| std::env::var(k).ok());
     let mut policy =
         crate::policy_cache::PolicyCacheSubsystem::new(Arc::clone(&cache), Arc::new(SystemClock))
@@ -607,8 +603,7 @@ fn with_events(
     if let Some(monitor) = monitor {
         subsystems.push(monitor);
     }
-    // Server communication (#223, #62), when an install-time server URL is
-    // set. A bad value stops nothing else: it is logged and comms stays off.
+    // A configuration error disables comms while other subsystems keep running.
     match comms {
         Ok(Some(c)) => {
             let files = Arc::new(inventory.files());

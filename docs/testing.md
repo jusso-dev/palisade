@@ -259,22 +259,19 @@ If package discovery or development server startup fails, the report records one
 the previous JUnit and Markdown reports in the output directory.
 
 A scenario whose prerequisite did not pass is skipped with that reason; it is never run on a
-broken machine. The service reads its server settings from its environment until the installer
-writes them to the agent configuration (#57). The harness sets them in the service's
-`Environment` registry value, which only SYSTEM and Administrators can read, then restarts the
-service: the service control manager hands a service its environment only when it starts it. A
-major upgrade removes and recreates the service, and the value with it, so the harness writes it
-again after the upgrade. It passes the values to PowerShell through the environment, never on a
-command line, and removes them before uninstalling.
+broken machine. The harness supplies the bootstrap server, CA pin and registration code in the
+service's `Environment` registry value and restarts the service for enrolment. It passes the
+values to PowerShell through the process environment. A major upgrade recreates the service key.
+The upgraded service resumes from its machine-sealed device identity and signed trust set in
+ProgramData. The harness waits for a new check-in and compares the enrolment count with the count
+taken before launching MSI.
 
 Once the device has enrolled, the agent refuses `STOP` and the installer refuses to remove it
 without a break-glass unlock token (#220, #222). The dev server's trust set lists an
 `unlock-token` key, and `palisade-server dev-unlock <dir> --device <id> --op stop,uninstall`
-(development only) prints a single-use token signed with it, valid for an hour. The harness asks
-for one each time it needs one: a `stop` token, redeemed with
-`palisade-agent --unlock-stop=<token>`, before it restarts the upgraded service, and
-`UNLOCK_TOKEN=<token>` for the upgrade and the final removal. The tokens are redacted like the
-registration code. When an `msiexec` run fails, the job log shows its verbose log around the
+(development only) prints a single-use token signed with it, valid for an hour. The harness passes
+a fresh `UNLOCK_TOKEN` to MSI for the upgrade and the final removal. The tokens are redacted
+like the registration code. When an `msiexec` run fails, the job log shows its verbose log around the
 failed action (redacted the same way). It restarts the service with `sc.exe stop` and `sc.exe start`, because
 `Restart-Service` first lists dependent services, a right the hardened service DACL does not give
 Administrators. It runs Windows PowerShell 5.1 without
@@ -491,8 +488,8 @@ Other installed-path dependencies traced at that base include the following.
 
 - The enrolled service constructs `HelperLauncherInstaller` without a stop-token
   file. The existing external-upgrade scenario requests an authorized token itself.
-  A major upgrade also recreates the service registry key used for the harness
-  connection settings. The external scenario reconnects it explicitly.
+  The external scenario now requires the enrolled service to reconnect on its own. Native
+  verification of this path is pending.
 - Reinstalling older N still needs the downgrade authorization required by WiX.
 
 The portable store rollback fixture exercises the helper with a disposable sealed
