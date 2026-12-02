@@ -390,6 +390,10 @@ pub fn mode_event(event: &ModeEvent, ts: Timestamp) -> Option<Event> {
             ModeChangeCause::TimeBoxHeld,
             "A time-boxed enforcement mode was held because trusted time was lost.",
         ),
+        ModeCause::InitialLearningEnded => (
+            ModeChangeCause::TimeBoxEnded,
+            "Initial learning ended and the device transitioned to the policy's base mode.",
+        ),
     };
     let mut e = new_event(
         EventType::PolicyModeChanged,

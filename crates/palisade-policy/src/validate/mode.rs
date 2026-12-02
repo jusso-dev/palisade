@@ -4,7 +4,8 @@ use super::{ErrorCode, Validator, serde_name};
 use crate::mode::strictness;
 use crate::model::learning::limits::{MAX_ENTRIES, POST_TRIGGER_MAX_SECS, POST_TRIGGER_MIN_SECS};
 use crate::model::mode::limits::{
-    DISCONNECTED_AFTER_MAX, DISCONNECTED_AFTER_MIN, TIME_BOX_MAX_SECS, TIME_BOX_MIN_SECS,
+    DISCONNECTED_AFTER_MAX, DISCONNECTED_AFTER_MIN, INITIAL_LEARNING_HOURS_MAX, TIME_BOX_MAX_SECS,
+    TIME_BOX_MIN_SECS,
 };
 use crate::model::{
     Action, EnforcementOverride, LearningScope, Mode, ModeTimeBox, PolicyDocument, RuleSetKind,
@@ -59,6 +60,16 @@ impl Validator {
                     ),
                 );
             }
+        }
+        if o.initial_learning_hours > INITIAL_LEARNING_HOURS_MAX {
+            self.push(
+                ErrorCode::SettingOutOfRange,
+                "/policy/mode_options/initial_learning_hours",
+                format!(
+                    "{} is outside 0..={INITIAL_LEARNING_HOURS_MAX}",
+                    o.initial_learning_hours
+                ),
+            );
         }
         if let Some(b) = &o.time_box {
             self.time_box(policy.mode, b);
@@ -523,5 +534,38 @@ mod tests {
         let mut d = doc(Mode::Enforce);
         d.policy.mode_options.learning = Some(LearningScope::default());
         assert!(codes(d).is_empty());
+    }
+
+    #[test]
+    fn initial_learning_hours_is_bounded_and_new_mode_options_roundtrip() {
+        use crate::model::{AutoPromote, ImplicitBaselineOnEnforce};
+
+        let mut d = doc(Mode::Enforce);
+        d.policy.mode_options.initial_learning_hours = 0;
+        d.policy.mode_options.wait_for_baseline = true;
+        d.policy.mode_options.implicit_baseline_on_enforce = ImplicitBaselineOnEnforce::None;
+        assert!(codes(d.clone()).is_empty());
+
+        d.policy.mode_options.initial_learning_hours = 2_160;
+        d.policy.mode_options.wait_for_baseline = false;
+        d.policy.mode_options.implicit_baseline_on_enforce =
+            ImplicitBaselineOnEnforce::ExistingAtInstall;
+        d.policy.mode_options.learning = Some(LearningScope {
+            auto_promote: AutoPromote::OnWindowEnd,
+            ..LearningScope::default()
+        });
+        assert!(codes(d.clone()).is_empty());
+        let json = d.to_json_pretty().unwrap();
+        let again = PolicyDocument::from_json(&json).unwrap();
+        assert_eq!(again, d);
+
+        d.policy.mode_options.initial_learning_hours = 2_161;
+        assert_eq!(
+            codes(d),
+            [(
+                ErrorCode::SettingOutOfRange,
+                "/policy/mode_options/initial_learning_hours".to_owned()
+            )]
+        );
     }
 }

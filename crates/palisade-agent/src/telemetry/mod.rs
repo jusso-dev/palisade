@@ -64,13 +64,15 @@ pub(crate) fn evaluating_subsystems(
 
         let clock: Arc<dyn palisade_core::platform::Clock + Send + Sync> = Arc::new(SystemClock);
         let identifier = Arc::new(eval::FsFileIdentifier::new(Arc::clone(&clock)));
-        let learning = crate::learning::LearningRecorder::new(
+        let learning = Arc::new(crate::learning::LearningRecorder::new(
             Arc::new(intake.clone()),
             crate::learning::Limits::default(),
-        );
+        ));
         let settings = monitor::MonitorSettings::from_policy(
             &cache.current().policy().policy().document().policy.settings,
         );
+        let learning_source = Arc::clone(&learning);
+        mode.set_learned_source(Arc::new(move || learning_source.learned_candidates()));
         let evaluator = eval::ExecutionEvaluator::new(
             cache,
             identifier,
@@ -79,7 +81,7 @@ pub(crate) fn evaluating_subsystems(
             PathVariables::new(),
         )
         .with_mode(mode)
-        .with_learning(Arc::new(learning));
+        .with_learning(learning);
         vec![Arc::new(windows::EtwProcessMonitor::new(
             Arc::new(eval::EvaluatingSink::new(Arc::new(evaluator), intake)),
             settings,

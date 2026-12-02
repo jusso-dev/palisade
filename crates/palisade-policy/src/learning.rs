@@ -77,6 +77,11 @@ impl LearnAs {
     }
 }
 
+/// Masquerade score at or above which learning refuses to learn an item or
+/// anything spawned/loaded by that process (#55, #69). Matches
+/// `palisade_fileid::identity::MASQUERADE_THRESHOLD`.
+pub const MASQUERADE_THRESHOLD: u8 = 50;
+
 /// Why a candidate in scope was not learned: it goes to the not-learned
 /// queue for an explicit decision.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
@@ -88,6 +93,9 @@ pub enum NotLearnedReason {
     UnknownLocation,
     /// It could only be learned by hash or publisher, and has neither.
     NoIdentity,
+    /// The file or its process has a masquerade score at or above
+    /// [`MASQUERADE_THRESHOLD`] (#55, #69).
+    Masquerade,
 }
 
 impl NotLearnedReason {
@@ -98,6 +106,7 @@ impl NotLearnedReason {
             Self::DeniedLocation => "denied_location",
             Self::UnknownLocation => "unknown_location",
             Self::NoIdentity => "no_identity",
+            Self::Masquerade => "masquerade",
         }
     }
 }

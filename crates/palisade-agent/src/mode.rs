@@ -32,13 +32,18 @@
 #![forbid(unsafe_code)]
 
 use std::fmt;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use palisade_core::platform::{Clock, MonotonicTime};
-use palisade_policy::mode::time_box::{self, BoxState};
+use palisade_policy::mode::implicit_baseline::{
+    BaselineCandidate, DeviceLocalAllow, DeviceLocalAllowStore, ExceptionRegisterEntry,
+};
+use palisade_policy::mode::initial_learning::{self, InitialLearningState};
+use palisade_policy::mode::time_box::BoxState;
 use palisade_policy::mode::{Connectivity, DeviceState, ProtectionStatus};
-use palisade_policy::model::{Mode, Policy};
+use palisade_policy::model::{ImplicitBaselineOnEnforce, Mode, Policy};
 use palisade_proto::comms::ModeReport;
 use palisade_proto::events::Timestamp;
 use tokio::sync::broadcast;
@@ -97,6 +102,10 @@ impl TrustedTime {
     /// backwards since the anchor.
     #[must_use]
     pub fn now_secs(&self, now: MonotonicTime) -> Option<i64> {
+        self.now_micros(now).map(|us| us.div_euclid(1_000_000))
+    }
+
+    fn now_micros(&self, now: MonotonicTime) -> Option<i64> {
         let mut slot = self.slot();
         let a = (*slot)?;
         let Some(elapsed) = now.0.checked_sub(a.monotonic.0) else {
@@ -109,7 +118,7 @@ impl TrustedTime {
         let micros = a
             .server_micros
             .saturating_add(i64::try_from(elapsed).unwrap_or(i64::MAX));
-        Some(micros.div_euclid(1_000_000))
+        Some(micros)
     }
 }
 
@@ -149,6 +158,9 @@ pub enum ModeCause {
     TimeBoxEnded,
     /// Trusted time was lost, so a running time box no longer applies.
     TimeBoxHeld,
+    /// Group-level initial learning finished (and baseline scan completed when
+    /// required), transitioning the device to the group's base mode (#69).
+    InitialLearningEnded,
 }
 
 impl ModeCause {
@@ -161,6 +173,7 @@ impl ModeCause {
             Self::TimeBoxStarted => "time_box_started",
             Self::TimeBoxEnded => "time_box_ended",
             Self::TimeBoxHeld => "time_box_held",
+            Self::InitialLearningEnded => "initial_learning_ended",
         }
     }
 }
@@ -194,10 +207,14 @@ impl ModeEventSink for LogModeSink {
     }
 }
 
+/// Supplier of candidate files for `implicit_baseline_on_enforce` (#69).
+pub type BaselineCandidateSource = Arc<dyn Fn() -> Vec<BaselineCandidate> + Send + Sync>;
+
 /// What the controller last applied.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Applied {
     mode: Mode,
+    initial: InitialLearningState,
     boxed: BoxState,
     version: u64,
 }
@@ -207,6 +224,12 @@ pub struct ModeController {
     trusted: TrustedTime,
     clock: Arc<dyn Clock + Send + Sync>,
     events: Arc<dyn ModeEventSink>,
+    enrolled_at: Mutex<Option<i64>>,
+    baseline_complete: Arc<AtomicBool>,
+    local_allows: Mutex<DeviceLocalAllowStore>,
+    existing_source: Mutex<Option<BaselineCandidateSource>>,
+    learned_source: Mutex<Option<BaselineCandidateSource>>,
+    local_allow_ttl_secs: Mutex<Option<i64>>,
     state: Mutex<ControllerState>,
 }
 
@@ -234,6 +257,12 @@ impl ModeController {
             trusted: TrustedTime::new(),
             clock,
             events,
+            enrolled_at: Mutex::new(None),
+            baseline_complete: Arc::new(AtomicBool::new(false)),
+            local_allows: Mutex::new(DeviceLocalAllowStore::new()),
+            existing_source: Mutex::new(None),
+            learned_source: Mutex::new(None),
+            local_allow_ttl_secs: Mutex::new(None),
             state: Mutex::new(ControllerState {
                 applied: None,
                 // Until the first tick, the strictest mode.
@@ -246,6 +275,141 @@ impl ModeController {
                 report: None,
             }),
         }
+    }
+
+    /// Attaches the shared baseline-scan completion flag from
+    /// [`crate::inventory::subsystem::InventorySubsystem::baseline_complete`]
+    /// for `wait_for_baseline` (#60, #69).
+    #[must_use]
+    pub fn with_baseline_flag(mut self, baseline_complete: Arc<AtomicBool>) -> Self {
+        self.baseline_complete = baseline_complete;
+        self
+    }
+
+    /// Sets the device's enrolment timestamp (unix seconds) so group-level
+    /// `initial_learning_hours` (#69) can be measured on trusted time.
+    pub fn set_enrolled_at(&self, enrolled_at_secs: i64) {
+        *self
+            .enrolled_at
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(enrolled_at_secs);
+    }
+
+    /// Updates the initial baseline scan completion state (#60, #69).
+    pub fn set_baseline_complete(&self, complete: bool) {
+        self.baseline_complete.store(complete, Ordering::Release);
+    }
+
+    /// Attaches a source of unchanged initial-scan files for
+    /// `implicit_baseline_on_enforce: existing_at_install` (#69).
+    pub fn set_existing_at_install_source(&self, source: BaselineCandidateSource) {
+        *self
+            .existing_source
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(source);
+    }
+
+    /// Attaches a source of learned files for
+    /// `implicit_baseline_on_enforce: seen_during_learning` (#69).
+    pub fn set_learned_source(&self, source: BaselineCandidateSource) {
+        *self
+            .learned_source
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(source);
+    }
+
+    /// Overrides the lifetime (seconds) of device-local allows created on
+    /// transition to `enforce`. Unset defaults to
+    /// [`palisade_policy::mode::implicit_baseline::DEFAULT_LOCAL_ALLOW_REVIEW_DAYS`].
+    pub fn set_local_allow_ttl_secs(&self, ttl_secs: Option<i64>) {
+        *self
+            .local_allow_ttl_secs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = ttl_secs;
+    }
+
+    fn enrolled_at_secs(&self) -> Option<i64> {
+        *self
+            .enrolled_at
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn is_baseline_complete(&self) -> bool {
+        self.baseline_complete.load(Ordering::Acquire)
+    }
+
+    /// Whether transition out of initial learning is currently waiting on the
+    /// initial baseline inventory scan (#60, #69).
+    #[must_use]
+    pub fn waiting_for_baseline(&self) -> bool {
+        self.lock()
+            .applied
+            .is_some_and(|a| a.initial == InitialLearningState::WaitingForBaseline)
+    }
+
+    /// All visible device-local allows created by `implicit_baseline_on_enforce`
+    /// (#69).
+    #[must_use]
+    pub fn local_allows(&self) -> Vec<DeviceLocalAllow> {
+        self.local_allows
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .all()
+            .to_vec()
+    }
+
+    /// Enumerates all device-local allows for the exception register with
+    /// explicit expiry, review date and visibility status (#69).
+    #[must_use]
+    pub fn exception_register(&self) -> Vec<ExceptionRegisterEntry> {
+        let now = self.trusted_now();
+        self.local_allows
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .exception_register(now)
+    }
+
+    /// Returns the active device-local allow for `sha256` at current trusted
+    /// time, or `None` if absent, expired, or trusted time is unavailable.
+    #[must_use]
+    pub fn is_locally_allowed(&self, sha256: &str) -> Option<DeviceLocalAllow> {
+        let now = self.trusted_now();
+        self.local_allows
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .active_allow(sha256, now)
+            .cloned()
+    }
+
+    /// Materialises device-local allows for `policy` from explicit candidate
+    /// lists at current trusted time. Returns `0` when trusted time is
+    /// unavailable or `implicit_baseline_on_enforce` is `none`.
+    pub fn materialize_implicit_baseline(
+        &self,
+        policy: &Policy,
+        version: u64,
+        existing: &[BaselineCandidate],
+        learned: &[BaselineCandidate],
+    ) -> usize {
+        let Some(now) = self.trusted_now() else {
+            return 0;
+        };
+        let ttl = *self
+            .local_allow_ttl_secs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        self.local_allows
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .materialize_on_enforce(
+                policy.mode_options.implicit_baseline_on_enforce,
+                existing,
+                learned,
+                now,
+                version,
+                ttl,
+            )
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, ControllerState> {
@@ -278,13 +442,20 @@ impl ModeController {
     }
 
     /// The state for an observation of the active policy. Keep startup
-    /// enforcement until the first tick, then sample the signed time box
-    /// directly so an observation need not wait for the reporting timer.
+    /// enforcement until the first tick, then sample initial learning and the
+    /// signed time box directly so an observation need not wait for the
+    /// reporting timer.
     pub(crate) fn observation_state(&self, policy: &Policy, trusted: Option<i64>) -> DeviceState {
         let controller = self.lock();
         let mut state = controller.device;
         if controller.applied.is_some() {
-            state.mode = time_box::base_mode(policy, trusted).0;
+            state.mode = initial_learning::effective_base_mode(
+                policy,
+                self.enrolled_at_secs(),
+                trusted,
+                self.is_baseline_complete(),
+            )
+            .0;
         }
         state
     }
@@ -299,10 +470,17 @@ impl ModeController {
     /// time `now`, and emits an event if the base mode changed. Returns
     /// the health to report.
     pub fn apply(&self, policy: &Policy, version: u64, now: MonotonicTime) -> Health {
-        let trusted = self.trusted.now_secs(now);
-        let (mode, boxed) = time_box::base_mode(policy, trusted);
+        self.apply_at(policy, version, self.trusted.now_secs(now))
+    }
+
+    fn apply_at(&self, policy: &Policy, version: u64, trusted: Option<i64>) -> Health {
+        let enrolled_at = self.enrolled_at_secs();
+        let baseline_done = self.is_baseline_complete();
+        let (mode, initial, boxed) =
+            initial_learning::effective_base_mode(policy, enrolled_at, trusted, baseline_done);
         let next = Applied {
             mode,
+            initial,
             boxed,
             version,
         };
@@ -310,20 +488,82 @@ impl ModeController {
         let previous = st.applied.replace(next);
         st.device.mode = mode;
         let tb = policy.mode_options.time_box.as_ref();
-        let until = (boxed == BoxState::Active)
-            .then(|| tb.map(|b| b.until.0))
-            .flatten();
+        let until = match initial {
+            InitialLearningState::Active { until } => Some(until),
+            _ => (boxed == BoxState::Active)
+                .then(|| tb.map(|b| b.until.0))
+                .flatten(),
+        };
+        let held = boxed == BoxState::Untrusted
+            || (initial == InitialLearningState::Untrusted && policy.mode != Mode::Learning);
         st.report = Some(ModeReport {
             mode,
             status: ProtectionStatus::of(policy, &st.device),
             until: until.and_then(|u| Timestamp::from_unix_micros(u.saturating_mul(1_000_000))),
-            time_box_held: boxed == BoxState::Untrusted,
+            time_box_held: held,
         });
         drop(st);
+
+        // On transition into `enforce`, materialise visible, time-bounded
+        // device-local allows when `implicit_baseline_on_enforce` is enabled.
+        let entered_enforce =
+            previous.is_some_and(|p| p.mode != Mode::Enforce) && mode == Mode::Enforce;
+        if entered_enforce
+            && policy.mode_options.implicit_baseline_on_enforce != ImplicitBaselineOnEnforce::None
+            && let Some(now) = trusted
+        {
+            let existing = if policy.mode_options.implicit_baseline_on_enforce
+                == ImplicitBaselineOnEnforce::ExistingAtInstall
+            {
+                self.existing_source
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .as_ref()
+                    .map_or_else(Vec::new, |src| src())
+            } else {
+                Vec::new()
+            };
+            let learned = if policy.mode_options.implicit_baseline_on_enforce
+                == ImplicitBaselineOnEnforce::SeenDuringLearning
+            {
+                self.learned_source
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .as_ref()
+                    .map_or_else(Vec::new, |src| src())
+            } else {
+                Vec::new()
+            };
+            let ttl = *self
+                .local_allow_ttl_secs
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let _ = self
+                .local_allows
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .materialize_on_enforce(
+                    policy.mode_options.implicit_baseline_on_enforce,
+                    &existing,
+                    &learned,
+                    now,
+                    version,
+                    ttl,
+                );
+        }
+
         let cause = match previous {
             None => Some(ModeCause::Started),
             Some(p) if p.mode == mode => None,
             Some(p) if p.version != version => Some(ModeCause::PolicyChanged),
+            Some(p)
+                if matches!(
+                    p.initial,
+                    InitialLearningState::Active { .. } | InitialLearningState::WaitingForBaseline
+                ) && initial == InitialLearningState::Complete =>
+            {
+                Some(ModeCause::InitialLearningEnded)
+            }
             Some(_) => Some(match boxed {
                 BoxState::Active => ModeCause::TimeBoxStarted,
                 BoxState::Untrusted => ModeCause::TimeBoxHeld,
@@ -348,7 +588,13 @@ impl ModeController {
                 at: trusted,
             });
         }
-        if boxed == BoxState::Untrusted && strictness_gap(policy) {
+        if initial == InitialLearningState::WaitingForBaseline {
+            Health::Degraded(
+                "WaitingForBaseline: initial learning ended; waiting for the initial baseline inventory scan to complete".into(),
+            )
+        } else if (boxed == BoxState::Untrusted && strictness_gap(policy))
+            || (initial == InitialLearningState::Untrusted && policy.mode != Mode::Learning)
+        {
             Health::Degraded(
                 "ModeTimeBoxHeld: the policy's time box waits for trusted time from a check-in; the stricter policy mode applies".into(),
             )
@@ -358,15 +604,32 @@ impl ModeController {
     }
 
     /// [`apply`](Self::apply) with the policy running in `cache`, now.
-    /// Returns the health, and how long until the time box next starts or
-    /// ends, if it will.
+    /// Returns the health, and how long until the time box or initial learning
+    /// window next starts or ends, if it will.
     pub fn tick(&self, cache: &PolicyCache) -> (Health, Option<u64>) {
+        let (health, next) = self.tick_with_deadline(cache);
+        (
+            health,
+            next.map(|wait| wait.as_secs() + u64::from(wait.subsec_nanos() != 0)),
+        )
+    }
+
+    fn tick_with_deadline(&self, cache: &PolicyCache) -> (Health, Option<Duration>) {
         let active = cache.current();
         let snapshot = active.policy();
         let policy = &snapshot.policy().document().policy;
-        let now = self.clock.monotonic();
-        let health = self.apply(policy, active.policy_version(), now);
-        let next = time_box::next_change(policy, self.trusted.now_secs(now));
+        let micros = self.trusted.now_micros(self.clock.monotonic());
+        let secs = micros.map(|us| us.div_euclid(1_000_000));
+        let health = self.apply_at(policy, active.policy_version(), secs);
+        let enrolled_at = self.enrolled_at_secs();
+        let baseline_done = self.is_baseline_complete();
+        let next = micros.and_then(|us| {
+            let seconds = initial_learning::next_change(policy, enrolled_at, secs, baseline_done)?;
+            Some(
+                Duration::from_secs(seconds)
+                    - Duration::from_micros(us.rem_euclid(1_000_000).unsigned_abs()),
+            )
+        });
         (health, next)
     }
 }
@@ -415,12 +678,9 @@ impl ModeSubsystem {
     }
 
     fn tick(&self) -> Duration {
-        let (h, next) = self.controller.tick(&self.cache);
+        let (h, next) = self.controller.tick_with_deadline(&self.cache);
         *self.health.lock().unwrap_or_else(PoisonError::into_inner) = h;
-        next.map_or(TICK_INTERVAL, |s| {
-            // Wake just after the change, and never later than the tick.
-            Duration::from_secs(s.saturating_add(1)).min(TICK_INTERVAL)
-        })
+        next.unwrap_or(TICK_INTERVAL).min(TICK_INTERVAL)
     }
 }
 

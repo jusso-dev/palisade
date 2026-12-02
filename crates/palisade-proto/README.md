@@ -81,6 +81,8 @@ All platforms.
 
 - `grpc` enables the generated protobuf messages, tonic client and server for authenticated device notifications. Regenerate the committed bindings with `python3 crates/palisade-proto/grpc/generate.py` and a local `protoc`.
 
+- `local-ipc` (off by default): enables the `prost`-encoded local IPC wire messages without pulling in the tonic gRPC client or server.
+
 - `issuance` (off by default): X.509 issuance for the internal CA (`pki::issue`, #224): self-signed and cross-signed roots, issuing CAs, device, relay and server certificates, and revocation lists. It adds `rcgen` (encoding only, without its cryptography back end, so every signature comes from a `Signer`) and `time`. The server and the offline ceremony tool enable it. The agent does not, so it never links the issuance code.
 
 - `kms` (off by default): cloud key-management service `Signer` adapter (`pki::kms`, #224): `KmsSigner` implementing `Signer` and `sign_x509` over a pluggable `KmsClient` trait with ECDSA fixed/DER normalisation and an in-memory test provider (`InMemoryKmsClient`), with no cloud SDK dependencies.

@@ -107,6 +107,46 @@ impl InventoryFiles {
         }
     }
 
+    /// Enumerates executable files discovered during the initial baseline scan
+    /// (#60) that remain present and unchanged, as candidates for
+    /// `implicit_baseline_on_enforce: existing_at_install` (#69).
+    #[must_use]
+    pub fn existing_at_install_candidates(
+        &self,
+    ) -> Vec<palisade_policy::mode::implicit_baseline::BaselineCandidate> {
+        let store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut out = Vec::new();
+        let mut after = None;
+        loop {
+            let Ok(page) = store.entries_after(after.as_ref(), PAGE) else {
+                return out;
+            };
+            let Some(last) = page.last().map(|e| e.key) else {
+                return out;
+            };
+            for e in page {
+                if e.state != EntryState::Present || !e.existing_at_install {
+                    continue;
+                }
+                let unchanged = e.last_modified.is_none() && !e.stale;
+                if let Some(id) = e.current_identity()
+                    && id.executable_content == Some(true)
+                    && let Some(sha256) = &id.sha256
+                {
+                    out.push(
+                        palisade_policy::mode::implicit_baseline::BaselineCandidate {
+                            sha256: sha256.clone(),
+                            path: e.path.clone(),
+                            existing_at_install: true,
+                            unchanged,
+                        },
+                    );
+                }
+            }
+            after = Some(last);
+        }
+    }
+
     #[cfg(test)]
     fn entries(&self, f: impl Fn(&InvEntry) -> bool, max: usize) -> Vec<InvEntry> {
         let store = self.store.lock().unwrap_or_else(PoisonError::into_inner);

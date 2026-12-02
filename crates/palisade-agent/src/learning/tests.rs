@@ -667,3 +667,106 @@ fn denied_location_exception_flags_event_and_forbids_path_rule() {
         "trusted_publisher"
     );
 }
+
+#[test]
+fn safety_rules_refuse_blocklists_admin_denies_and_masquerades() {
+    use palisade_fileid::identity::MASQUERADE_THRESHOLD;
+
+    let mandatory_hash = sha(10);
+    let non_mandatory_hash = sha(11);
+    let admin_deny_hash = sha(12);
+    let masq_hash = sha(13);
+    let clean_hash = sha(14);
+
+    let doc_json = json!({
+        "schema_version": "1.0.0",
+        "policy": {
+            "id": POLICY,
+            "name": "Safety",
+            "revision": 4,
+            "mode": "learning",
+            "rule_sets": [
+                "01936b2e-8c4a-7b3d-9f21-0a1b2c3d0011",
+                "01936b2e-8c4a-7b3d-9f21-0a1b2c3d0012",
+                "01936b2e-8c4a-7b3d-9f21-0a1b2c3d0013"
+            ]
+        },
+        "rule_sets": [
+            {
+                "id": "01936b2e-8c4a-7b3d-9f21-0a1b2c3d0011",
+                "name": "Mandatory Blocklist",
+                "kind": "blocklist",
+                "mandatory": true,
+                "rules": [{
+                    "id": "01936b2e-8c4a-7b3d-9f21-0a1b2c3e0011",
+                    "name": "mandatory deny",
+                    "object_types": ["executable"],
+                    "match": {"criterion": {"field": "hash.sha256", "operator": "equals", "values": [mandatory_hash]}},
+                    "action": {"type": "deny"}
+                }]
+            },
+            {
+                "id": "01936b2e-8c4a-7b3d-9f21-0a1b2c3d0012",
+                "name": "Blocklist",
+                "kind": "blocklist",
+                "rules": [{
+                    "id": "01936b2e-8c4a-7b3d-9f21-0a1b2c3e0012",
+                    "name": "blocklist deny",
+                    "object_types": ["executable"],
+                    "match": {"criterion": {"field": "hash.sha256", "operator": "equals", "values": [non_mandatory_hash]}},
+                    "action": {"type": "deny"}
+                }]
+            },
+            {
+                "id": "01936b2e-8c4a-7b3d-9f21-0a1b2c3d0013",
+                "name": "Admin Mixed",
+                "kind": "mixed",
+                "rules": [{
+                    "id": "01936b2e-8c4a-7b3d-9f21-0a1b2c3e0013",
+                    "name": "admin deny",
+                    "object_types": ["executable"],
+                    "match": {"criterion": {"field": "hash.sha256", "operator": "equals", "values": [admin_deny_hash]}},
+                    "action": {"type": "deny"}
+                }]
+            }
+        ]
+    });
+    let validated = PolicyDocument::from_json(&doc_json.to_string())
+        .unwrap()
+        .validate()
+        .unwrap();
+    let snap = Snapshot::new(validated, 1).unwrap();
+    let st = state(Mode::Learning);
+    let v = view(&snap, &st, Some(100));
+    let (sink, r) = recorder(Limits::default());
+
+    // 1. Mandatory blocklist, non-mandatory blocklist, and admin deny rule are NEVER learned.
+    for denied in [&mandatory_hash, &non_mandatory_hash, &admin_deny_hash] {
+        let o = obs(r"C:\Program Files\App\denied.exe", denied, false);
+        assert_eq!(r.observe(&v, &o), Observed::Skipped, "{denied}");
+    }
+    assert!(sink.events.lock().unwrap().is_empty());
+
+    // 2. Masquerade score at or above threshold (50) is refused and never learned.
+    let mut masq = obs(r"C:\Program Files\App\svchost.exe", &masq_hash, false);
+    masq.masquerade_score = Some(MASQUERADE_THRESHOLD);
+    assert_eq!(
+        r.observe(&v, &masq),
+        Observed::NotLearned(NotLearnedReason::Masquerade)
+    );
+    assert!(!r.learned(r"C:\Program Files\App\svchost.exe"));
+    assert!(r.learned_candidates().is_empty());
+    let events: Vec<_> = std::mem::take(&mut *sink.events.lock().unwrap());
+    assert_eq!(events.len(), 1);
+    let l = events[0].learning.as_ref().unwrap();
+    assert_eq!(l.status, LearningStatus::NotLearned);
+    assert_eq!(l.reason.as_ref().unwrap().as_str(), "masquerade");
+
+    // 3. Score below threshold (49) is learned normally and enters learned_candidates.
+    let mut clean = obs(r"C:\Program Files\App\tool.exe", &clean_hash, false);
+    clean.masquerade_score = Some(MASQUERADE_THRESHOLD - 1);
+    assert_eq!(r.observe(&v, &clean), Observed::Learned);
+    assert!(r.learned(r"C:\Program Files\App\tool.exe"));
+    assert_eq!(r.learned_candidates().len(), 1);
+    assert_eq!(r.learned_candidates()[0].sha256, clean_hash);
+}

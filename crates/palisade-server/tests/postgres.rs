@@ -3293,7 +3293,14 @@ async fn exercise_health_receipts(store: &palisade_server::enrol::health::Store)
         .unwrap()
     };
     // An older detailed request can finish after a newer, coarse-only check-in.
-    store.record(a, device, at(5), Healthy, None).await.unwrap();
+    let mode = serde_json::from_value(serde_json::json!({
+        "mode": "enforce", "status": "protected_partial"
+    }))
+    .unwrap();
+    store
+        .record_with_mode(a, device, at(5), Healthy, None, Some(&mode))
+        .await
+        .unwrap();
     store
         .record(a, device, at(3), Degraded, Some(&detail(3)))
         .await
@@ -3311,6 +3318,7 @@ async fn exercise_health_receipts(store: &palisade_server::enrol::health::Store)
         snapshot.detail.unwrap().subsystems.as_slice()[0].restarts,
         3
     );
+    assert_eq!(snapshot.mode, Some(mode));
     store.record(a, device, at(8), Healthy, None).await.unwrap();
     store
         .record(a, device, at(6), Degraded, Some(&detail(6)))
@@ -3329,6 +3337,7 @@ async fn exercise_health_receipts(store: &palisade_server::enrol::health::Store)
         (snapshot.received_at, snapshot.summary, snapshot.detail_at),
         (at(8), Healthy, Some(at(6)))
     );
+    assert!(snapshot.mode.is_none());
     assert!(
         !serde_json::to_string(&snapshot)
             .unwrap()

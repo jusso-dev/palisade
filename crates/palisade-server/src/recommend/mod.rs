@@ -46,6 +46,7 @@ pub mod draft;
 pub mod explain;
 pub mod guard;
 pub mod profile;
+pub mod promote;
 pub mod review;
 pub mod routes;
 

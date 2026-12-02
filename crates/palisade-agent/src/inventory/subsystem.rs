@@ -335,6 +335,13 @@ impl InventorySubsystem {
         )
     }
 
+    /// Shared flag set once every volume's initial baseline inventory scan
+    /// (#60) has completed, for `wait_for_baseline` (#69).
+    #[must_use]
+    pub fn baseline_complete(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.baseline_complete)
+    }
+
     /// The number of entries, for diagnostics.
     pub fn len(&self) -> usize {
         self.store

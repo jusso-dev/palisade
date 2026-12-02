@@ -1264,6 +1264,7 @@ async fn check_in(
         report.detail.as_ref(),
         report.health_version,
         report.health_delta.as_ref(),
+        report.mode.as_ref(),
     );
     let resync_health =
         match tokio::time::timeout(std::time::Duration::from_secs(1), health_write).await {

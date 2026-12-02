@@ -534,10 +534,14 @@ fn with_events(
             ),
     );
     // The device's mode over time (#69, #447), from the running policy.
-    let mode_controller = Arc::new(crate::mode::ModeController::new(
-        Arc::new(SystemClock),
-        Arc::new(events.mode_sink()),
-    ));
+    let mode_controller = Arc::new(
+        crate::mode::ModeController::new(Arc::new(SystemClock), Arc::new(events.mode_sink()))
+            .with_baseline_flag(inventory.baseline_complete()),
+    );
+    let existing_files = inventory.files();
+    mode_controller.set_existing_at_install_source(Arc::new(move || {
+        existing_files.existing_at_install_candidates()
+    }));
     let mode = Arc::new(crate::mode::ModeSubsystem::new(
         Arc::clone(&mode_controller),
         Arc::clone(&cache),

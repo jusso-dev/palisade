@@ -638,9 +638,20 @@ fn unresolved_triage_and_coverage_gate_enforce_transition() {
         Err(TransitionError::ReadinessAckRequired)
     );
     move_req.readiness_ack = true;
+    for reason in [None, Some("   ")] {
+        move_req.reason = reason.map(str::to_owned);
+        assert_eq!(
+            machine.transition(&move_req, &gov, now),
+            Err(TransitionError::ReasonRequired)
+        );
+        assert_eq!(machine.stored(), Mode::Audit);
+    }
+    move_req.reason = Some("Pilot owner accepted the remaining triage item".to_owned());
     let changes = machine.transition(&move_req, &gov, now).unwrap();
     assert_eq!(changes.len(), 1);
     assert!(changes[0].readiness_acked);
+    assert_eq!(changes[0].reason, move_req.reason);
+    assert_eq!(changes[0].actor.as_deref(), Some("admin@example.test"));
 
     // Once triage items are resolved (count <= 0), the report is ready and
     // does not require readiness_ack unless base governance already required it.

@@ -13,7 +13,7 @@ use axum::{
 };
 use palisade_proto::{
     comms::{
-        HealthSummary,
+        HealthSummary, ModeReport,
         health::{HealthDelta, HealthDetail, privacy},
     },
     events::{HostId, TenantId, Timestamp},
@@ -35,6 +35,8 @@ pub struct Snapshot {
     pub received_at: Timestamp,
     /// Summary reported at that check-in.
     pub summary: HealthSummary,
+    /// Mode from that same check-in, or unknown when the agent omitted it.
+    pub mode: Option<ModeReport>,
     /// Server receipt of the most recent detailed report, if any.
     pub detail_at: Option<Timestamp>,
     /// Scrubbed detailed diagnostics, when the endpoint has supplied them.
@@ -98,9 +100,10 @@ impl Store {
         detail: Option<&HealthDetail>,
         health_version: Option<u64>,
         delta: Option<&HealthDelta>,
+        mode: Option<&ModeReport>,
     ) -> Result<bool, DbError> {
         if let Some(full) = detail {
-            self.record(tenant, device, now, summary, Some(full))
+            self.record_with_mode(tenant, device, now, summary, Some(full), mode)
                 .await?;
             let ver = health_version.unwrap_or(1);
             self.versions
@@ -124,7 +127,7 @@ impl Store {
                 (current_ver, existing.map(|snap| snap.detail))
                 && let Ok(updated) = prev_detail.apply_delta(&scrubbed_delta, ver)
             {
-                self.record(tenant, device, now, summary, Some(&updated))
+                self.record_with_mode(tenant, device, now, summary, Some(&updated), mode)
                     .await?;
                 self.versions
                     .lock()
@@ -133,10 +136,12 @@ impl Store {
                 return Ok(false);
             }
             // No matching baseline or version mismatch: record coarse summary and ask for resync.
-            self.record(tenant, device, now, summary, None).await?;
+            self.record_with_mode(tenant, device, now, summary, None, mode)
+                .await?;
             return Ok(true);
         }
-        self.record(tenant, device, now, summary, None).await?;
+        self.record_with_mode(tenant, device, now, summary, None, mode)
+            .await?;
         Ok(false)
     }
 
@@ -153,6 +158,23 @@ impl Store {
         summary: HealthSummary,
         detail: Option<&HealthDetail>,
     ) -> Result<(), DbError> {
+        self.record_with_mode(tenant, device, now, summary, detail, None)
+            .await
+    }
+
+    /// Records the mode alongside the summary from the same authenticated check-in.
+    ///
+    /// # Errors
+    /// Returns an error if scrubbing or persistence fails.
+    pub async fn record_with_mode(
+        &self,
+        tenant: TenantId,
+        device: HostId,
+        now: Timestamp,
+        summary: HealthSummary,
+        detail: Option<&HealthDetail>,
+        mode: Option<&ModeReport>,
+    ) -> Result<(), DbError> {
         let detail = detail
             .map(|d| privacy::health_redactor().map(|r| privacy::redact_health_detail(r, d)))
             .transpose()
@@ -164,12 +186,14 @@ impl Store {
                 let row = rows.entry((tenant, device)).or_insert_with(|| Snapshot {
                     received_at: now,
                     summary,
+                    mode: mode.cloned(),
                     detail_at: None,
                     detail: None,
                 });
                 if row.received_at < now {
                     row.received_at = now;
                     row.summary = summary;
+                    row.mode = mode.cloned();
                 }
                 if detail_at > row.detail_at {
                     row.detail_at = detail_at;
@@ -181,12 +205,14 @@ impl Store {
                 let mut tx = db.tenant_tx(&TenantScope::one(tenant)).await?;
                 sqlx::query(
                     "INSERT INTO palisade.device_health AS stored
-                        (tenant_id, device_id, received_us, summary, detail_us, detail)
-                     VALUES ($1, $2, $3, $4, $5, $6)
+                        (tenant_id, device_id, received_us, summary, detail_us, detail, mode)
+                     VALUES ($1, $2, $3, $4, $5, $6, $7)
                      ON CONFLICT (tenant_id, device_id) DO UPDATE SET
                         received_us = GREATEST(stored.received_us, EXCLUDED.received_us),
                         summary = CASE WHEN EXCLUDED.received_us > stored.received_us
                             THEN EXCLUDED.summary ELSE stored.summary END,
+                        mode = CASE WHEN EXCLUDED.received_us > stored.received_us
+                            THEN EXCLUDED.mode ELSE stored.mode END,
                         detail_us = GREATEST(stored.detail_us, EXCLUDED.detail_us),
                         detail = CASE WHEN stored.detail_us IS NULL OR EXCLUDED.detail_us > stored.detail_us
                             THEN EXCLUDED.detail ELSE stored.detail END",
@@ -197,6 +223,7 @@ impl Store {
                 .bind(DbJson(summary))
                 .bind(detail_at.map(|t| t.unix_micros()))
                 .bind(detail.map(DbJson))
+                .bind(mode.map(DbJson))
                 .execute(tx.conn())
                 .await?;
                 tx.commit().await?;
@@ -228,9 +255,10 @@ impl Store {
                     DbJson<HealthSummary>,
                     Option<i64>,
                     Option<DbJson<HealthDetail>>,
+                    Option<DbJson<ModeReport>>,
                 );
                 let row = sqlx::query_as::<_, Stored>(
-                    "SELECT received_us, summary, detail_us, detail FROM palisade.device_health
+                    "SELECT received_us, summary, detail_us, detail, mode FROM palisade.device_health
                      WHERE tenant_id=$1 AND device_id=$2",
                 )
                 .bind(tenant)
@@ -242,10 +270,11 @@ impl Store {
                     Timestamp::from_unix_micros(v)
                         .ok_or_else(|| DbError("invalid health receipt timestamp".into()))
                 };
-                row.map(|(received, summary, at, detail)| {
+                row.map(|(received, summary, at, detail, mode)| {
                     Ok(Snapshot {
                         received_at: time(received)?,
                         summary: summary.0,
+                        mode: mode.map(|m| m.0),
                         detail_at: at.map(time).transpose()?,
                         detail: detail.map(|d| d.0),
                     })

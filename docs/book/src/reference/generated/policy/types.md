@@ -41,6 +41,17 @@ Who a device-local approval applies to.
 | `user` | Only the user who approved it. The default. |
 | `device` | Every user of the device. |
 
+## AutoPromote
+
+When learned items are automatically materialised into allow rules
+through the recommendation guardrails (#69, #75).
+
+| Value | Meaning |
+|---|---|
+| `never` | Learned items enter the review queue only; never auto-promoted (the default). |
+| `daily` | Eligible learned items that pass every `#75` guardrail are promoted once per day. |
+| `on_window_end` | Eligible learned items that pass every `#75` guardrail are promoted when the learning window ends. |
+
 ## Cadence
 
 When the agent refreshes a probed fact (#33, #329). The result is cached
@@ -333,6 +344,17 @@ How an offline device uses directory memberships absent from the process token.
 |---|---|
 | `use_cache` | Use cached memberships within the policy freshness window. |
 | `treat_as_not_member` | The user is treated as outside cloud directory groups while disconnected. |
+
+## ImplicitBaselineOnEnforce
+
+Whether files on a device become visible, time-bounded device-local allows
+when the device transitions into `enforce` mode (#69).
+
+| Value | Meaning |
+|---|---|
+| `none` | No implicit device-local allows are created (the default). |
+| `existing_at_install` | Files present at the initial inventory scan (#60) and unchanged since become visible, time-bounded device-local allows. |
+| `seen_during_learning` | Files observed and learned during the learning window become visible, time-bounded device-local allows. |
 
 ## Level
 

@@ -111,6 +111,7 @@ fn moving_the_example_to_enforce_is_simulated_and_gated() {
     );
     let acked = Request {
         readiness_ack: true,
+        reason: Some("Pilot owner reviewed the three would-block events".into()),
         ..request
     };
     let changes = machine.transition(&acked, &governance, now).unwrap();

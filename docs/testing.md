@@ -894,3 +894,29 @@ The separate Windows Server inventory contains 624 MSI files among 653 files and
 PAL_INBOX_PILOT="$PWD/evaluator-inventory.json" cargo test -p palisade-server --lib held_out_native_installer_product_qualification -- --ignored
 cargo test -p palisade-server --lib signed_installer_product_uses_verified_bytes_and_requires_review
 ```
+
+### Mode lifecycle acceptance (#69)
+
+| Criterion | Reproducible evidence |
+| --- | --- |
+| Two-hour signed Learning window expires offline | `signed_learning_window_expires_offline_and_reports_on_reconnect` enrols over TLS, downloads a device-targeted signed policy over mTLS, then advances the agent's monotonic clock without another check-in. The running mode subsystem queues a Learning-to-Enforce event at the signed deadline, with the original reason, ticket and policy version. Reconnection uploads the start, decision and expiry events and reports partial protection. |
+| Per-class modes in traces | The same test runs the agent's file explanation on a PowerShell script and an executable with identical contents after expiry. Both traces identify the installed bundle. The script records the object-type override and an audited outcome. The executable records the device mode and a blocked decision. |
+| Mandatory blocklist exclusion | During that window the execution evaluator identifies a file by its actual SHA-256, returns a mandatory deny, skips the learning recorder and emits a would-block observation. The learning set stays empty. This exercises post-launch telemetry. |
+| Failed readiness gate and human override | `readiness_replays_ingested_events_against_the_published_policy` posts 16 decisions over mTLS. The saved report requires acknowledgement when the threshold drops to zero. `unresolved_triage_and_coverage_gate_enforce_transition` verifies that a failed report holds the state machine in Audit until the request has an actor, acknowledgement and nonblank reason. The transition record retains the actor and reason. Authenticated operator publication with that record remains open. |
+
+The agent integration test uses the comms suite's certificate-issuing test peer.
+The server suite exercises its own ingest and health routes.
+`authenticated_device_health_is_bounded_scrubbed_and_scoped` reads the reported mode
+with a scoped admin token. The memory and Postgres receipt tests cover old agents
+and out-of-order check-ins. Existing controller tests cover wall-clock rollback,
+a lost time anchor and offline startup.
+
+Run the device scenario with
+`cargo test --locked -p palisade-agent --lib signed_learning_window_expires_offline_and_reports_on_reconnect`.
+Run server route coverage with `cargo test --locked -p palisade-server --test enrol`.
+The fourth criterion still needs an authenticated group policy writer that
+binds readiness to the scope and policy being promoted and records the human
+override atomically with publication. The loopback development publisher has
+no operator identity. See [#69](https://github.com/jusso-dev/palisade/issues/69),
+[the #36 owner decisions](https://github.com/jusso-dev/palisade/issues/36)
+and [the #71 report scope](https://github.com/jusso-dev/palisade/issues/71).

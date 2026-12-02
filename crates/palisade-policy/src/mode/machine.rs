@@ -59,8 +59,9 @@
 //! recent events, and when its gate says a `readiness_ack` is required
 //! ([`ReadinessGate::ack_required`](crate::trace::readiness::ReadinessGate::ack_required)),
 //! sets [`Governance::readiness_ack_required`].
-//! The request must then carry [`Request::readiness_ack`], or it is rejected
-//! ([`TransitionError::ReadinessAckRequired`]). The gate never applies to a
+//! Without [`Request::readiness_ack`] the request fails with
+//! [`TransitionError::ReadinessAckRequired`]. An acknowledgement also needs
+//! a nonblank reason ([`TransitionError::ReasonRequired`]). The gate never applies to a
 //! change that only returns a device to `enforce` from a time box that left
 //! it, nor to the revert when a box ends: restoring enforcement is never
 //! held back.
@@ -410,14 +411,14 @@ impl ModeMachine {
             || self
                 .time_box
                 .is_some_and(|b| strictness(r.to) < strictness(b.prior));
-        if weakening {
-            if r.reason.as_deref().is_none_or(|s| s.trim().is_empty()) {
-                return Err(TransitionError::ReasonRequired);
-            }
-            if governance.require_ticket && r.ticket.as_deref().is_none_or(|s| s.trim().is_empty())
-            {
-                return Err(TransitionError::TicketRequired);
-            }
+        if (weakening || gated) && r.reason.as_deref().is_none_or(|s| s.trim().is_empty()) {
+            return Err(TransitionError::ReasonRequired);
+        }
+        if weakening
+            && governance.require_ticket
+            && r.ticket.as_deref().is_none_or(|s| s.trim().is_empty())
+        {
+            return Err(TransitionError::TicketRequired);
         }
         let time_box = match (boxed, r.expires_at, r.permanent) {
             (false, _, _) => None,

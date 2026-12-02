@@ -196,6 +196,7 @@ struct State {
     server_time: Option<Timestamp>,
     renewals: u32,
     renewal: Option<renewal::Receipt>,
+    server_time: Option<Timestamp>,
     /// The trust version the server offers.
     trust_version: u64,
     /// The policy envelope and version published for the device.
@@ -856,14 +857,14 @@ fn policy_envelope_for(
     pki: &Pki,
     version: u64,
     scope: palisade_policy::bundle::TargetScope,
-    configure: impl FnOnce(&mut palisade_policy::model::PolicySettings),
+    configure: impl FnOnce(&mut palisade_policy::model::PolicyDocument),
 ) -> (Sha256Hex, Vec<u8>) {
     use palisade_policy::bundle::{Body, Header, PolicyBundle, SourceRevisions, Target};
     use palisade_policy::test_util::{PolicyBuilder, RuleBuilder, RuleSetBuilder, hash};
     let mut doc = PolicyBuilder::new()
         .rule_set(RuleSetBuilder::allowlist(1).rule(RuleBuilder::allow(1, hash('a'))))
         .build();
-    configure(&mut doc.policy.settings);
+    configure(&mut doc);
     let header = Header::new(
         Target {
             tenant: uuid(TENANT),
@@ -2007,7 +2008,7 @@ async fn check_in_uploads_identities_and_requested_files_over_mtls() {
             &env.server.pki,
             version,
             palisade_policy::bundle::TargetScope::Device(uuid(DEVICE)),
-            |s| s.file_upload = settings,
+            |doc| doc.policy.settings.file_upload = settings,
         );
         let mut state = env.server.state.lock().unwrap();
         state.trust_version = 2;
@@ -2363,7 +2364,7 @@ async fn a_non_push_agent_activates_a_publication_on_its_next_ten_second_poll() 
             &env.server.pki,
             version,
             palisade_policy::bundle::TargetScope::Device(uuid(DEVICE)),
-            |s| s.comms = Some(settings.clone()),
+            |doc| doc.policy.settings.comms = Some(settings.clone()),
         );
         let mut state = env.server.state.lock().unwrap();
         state.trust_version = 2;
@@ -2964,3 +2965,4 @@ async fn check_in_delivers_update_policy_consumes_offer_and_reports_result_over_
     assert_eq!(report.state, UpdateState::Installing);
     let _ = std::fs::remove_dir_all(&dir);
 }
+mod mode_lifecycle;

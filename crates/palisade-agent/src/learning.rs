@@ -42,6 +42,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use palisade_core::platform::{ProcessKey, UserFolderResolver};
+use palisade_fileid::identity::MASQUERADE_THRESHOLD;
 use palisade_policy::context::{EvaluationContext, UserContext};
 use palisade_policy::decision::TraceId;
 use palisade_policy::evaluate::Subject;
@@ -51,6 +52,7 @@ use palisade_policy::learning::{
     TriggerState,
 };
 use palisade_policy::mode::DeviceState;
+use palisade_policy::mode::implicit_baseline::BaselineCandidate;
 use palisade_policy::model::{Field, Mode, ObjectType};
 use palisade_policy::unknown::VolumeKind;
 use palisade_proto::events::{
@@ -139,6 +141,10 @@ pub struct Observation {
     /// True when the file matched an explicitly opted-in curated catalogue
     /// entry (#78) eligible for the denied-location exception.
     pub catalogue_match: bool,
+    /// Masquerade score (`0..=100`, #55) of the file or the process that
+    /// spawned/loaded it. Scores at or above [`MASQUERADE_THRESHOLD`] are
+    /// never learned (#69).
+    pub masquerade_score: Option<u8>,
     /// When it happened, wall clock, for the event.
     pub at: Timestamp,
 }
@@ -208,6 +214,9 @@ struct Window {
     window_process_keys: BTreeSet<ProcessKey>,
     /// Image paths of processes that fired a trigger in this window.
     trigger_paths: BTreeSet<String>,
+    /// Distinct learned items by SHA-256 -> observed path, for
+    /// `implicit_baseline_on_enforce: seen_during_learning` (#69).
+    learned_hashes: BTreeMap<String, String>,
     reported: u64,
     hour: Option<(i64, u64)>,
     paused: bool,
@@ -520,7 +529,17 @@ impl LearningRecorder {
         let captured = o.loaded_by_learned
             && scope.capture_modules()
             && matches!(o.object_type, ObjectType::Library);
-        let assessment = if captured {
+        let masquerading = o
+            .masquerade_score
+            .is_some_and(|score| score >= MASQUERADE_THRESHOLD);
+        let assessment = if masquerading {
+            // Safety rule (#55, #69): refuse to learn from files or processes
+            // whose masquerade score is at or above threshold.
+            Assessment::NotLearned {
+                reason: NotLearnedReason::Masquerade,
+                location: scope.location(&o.facts, &o.variables),
+            }
+        } else if captured {
             scope.place_with_exceptions(&candidate, &self.exceptions)
         } else {
             scope.assess_with_exceptions(&candidate, &self.exceptions)
@@ -573,6 +592,16 @@ impl LearningRecorder {
                     && let Some(p) = &o.facts.path
                 {
                     w.learned_paths.insert(p.path.as_str().to_lowercase());
+                }
+                if let Some(hash) = o.facts.get(Field::HashSha256) {
+                    let path = o
+                        .facts
+                        .path
+                        .as_ref()
+                        .map_or_else(String::new, |p| p.path.as_str().to_owned());
+                    w.learned_hashes
+                        .entry(hash.to_ascii_lowercase())
+                        .or_insert(path);
                 }
                 (Observed::Learned, true)
             }
@@ -639,6 +668,22 @@ impl LearningRecorder {
             *total = total.saturating_add(*count);
         }
         counts
+    }
+
+    /// Learned items in the current window as [`BaselineCandidate`]s for
+    /// `implicit_baseline_on_enforce: seen_during_learning` (#69).
+    #[must_use]
+    pub fn learned_candidates(&self) -> Vec<BaselineCandidate> {
+        self.lock()
+            .learned_hashes
+            .iter()
+            .map(|(sha256, path)| BaselineCandidate {
+                sha256: sha256.clone(),
+                path: path.clone(),
+                existing_at_install: false,
+                unchanged: true,
+            })
+            .collect()
     }
 }
 

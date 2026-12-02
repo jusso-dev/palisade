@@ -75,6 +75,10 @@ pub struct LearningScope {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[schemars(length(max = 64), inner(length(min = 1, max = 2048)))]
     pub extra_denied: Vec<String>,
+    /// When learned items are automatically promoted to allow rules through
+    /// the recommendation guardrails (#69, #75). Default `never`.
+    #[serde(default, skip_serializing_if = "AutoPromote::is_default")]
+    pub auto_promote: AutoPromote,
 }
 
 impl Default for LearningScope {
@@ -90,6 +94,7 @@ impl Default for LearningScope {
             capture_modules: true,
             generation_style: GenerationStyle::default(),
             extra_denied: Vec::new(),
+            auto_promote: AutoPromote::default(),
         }
     }
 }
@@ -140,6 +145,31 @@ pub enum GenerationStyle {
     RecommendedRules,
     /// Hash rules only.
     HashesOnly,
+}
+
+/// When learned items are automatically materialised into allow rules
+/// through the recommendation guardrails (#69, #75).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum AutoPromote {
+    /// Learned items enter the review queue only; never auto-promoted (the
+    /// default).
+    #[default]
+    Never,
+    /// Eligible learned items that pass every `#75` guardrail are promoted
+    /// once per day.
+    Daily,
+    /// Eligible learned items that pass every `#75` guardrail are promoted
+    /// when the learning window ends.
+    OnWindowEnd,
+}
+
+impl AutoPromote {
+    /// serde's `skip_serializing_if` passes a reference.
+    #[allow(clippy::trivially_copy_pass_by_ref)]
+    const fn is_default(&self) -> bool {
+        matches!(self, Self::Never)
+    }
 }
 
 const fn default_true() -> bool {
