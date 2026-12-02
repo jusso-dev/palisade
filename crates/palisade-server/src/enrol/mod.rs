@@ -1762,6 +1762,12 @@ async fn check_in(
                 .map_or(usize::MAX, |r| usize::try_from(r).unwrap_or(usize::MAX)),
         )
     };
+    let commands = match &svc.store {
+        DeviceStore::Postgres(pg) => {
+            repo::authorize_refreshes(pg, &*svc.repo, &device, commands).await
+        }
+        DeviceStore::Local(_) => commands,
+    };
     let mut response = json_response(&CheckInResponse {
         server_time: now,
         policy_version: policy_head.map(|(version, _)| version),

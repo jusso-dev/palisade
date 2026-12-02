@@ -26,10 +26,9 @@
 //! refusal is logged with the request ID, the hash and who asked, for the
 //! admin audit (#229 stores it).
 //!
-//! State is behind [`FileRepository`]; the development server uses
-//! [`MemoryRepository`]. Its tables (`file_identity`, `file_observation`,
-//! `file_request`, `file_blob`, tenant-scoped with row-level security) are
-//! #127's.
+//! The development server uses [`MemoryRepository`]. Production persists identity
+//! negotiation, content, observations and delivered refresh grants in scoped SQL
+//! transactions. File requests and chunk transfers use [`FileRepository`].
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -46,7 +45,7 @@ use palisade_proto::comms::repo::{
 use palisade_proto::comms::{ErrorCode, MAX_CHECKIN_BODY};
 use palisade_proto::events::{BoundedVec, HostId, Sha256Hex, TenantId, Timestamp};
 
-use super::{EnrolService, json_response, refuse};
+use super::{DeviceStore, EnrolService, PgEnrolStore, json_response, refuse};
 use crate::http::ClientCert;
 
 /// What storing one identity did.
@@ -56,6 +55,20 @@ pub enum Stored {
     New,
     /// The repository already held it at that library version or newer.
     AlreadyKnown,
+}
+
+impl Stored {
+    pub(super) fn for_upload(
+        existing: Option<&LibVersion>,
+        lib: &LibVersion,
+        refresh: bool,
+    ) -> Self {
+        match existing.map(|old| old.cmp_numbers(lib)) {
+            None | Some(std::cmp::Ordering::Less) => Self::New,
+            Some(std::cmp::Ordering::Equal) if refresh => Self::New,
+            _ => Self::AlreadyKnown,
+        }
+    }
 }
 
 /// Why a chunk was refused.
@@ -244,14 +257,14 @@ struct IdentityClaim {
     version: LibVersion,
 }
 
-const CLAIM_TTL_MICROS: i64 = 120_000_000;
-const MAX_CLAIMS_PER_TENANT: usize = 8192;
+pub(super) const CLAIM_TTL_MICROS: i64 = 120_000_000;
+pub(super) const MAX_CLAIMS_PER_TENANT: usize = 8192;
 
 /// The most completion receipts kept; past it the oldest go.
 const MAX_RECEIPTS: usize = 4096;
 
 /// The most outstanding recomputation authorisations kept per tenant.
-const MAX_REFRESHES: usize = 4096;
+pub(super) const MAX_REFRESHES: usize = 4096;
 
 impl RepoState {
     fn missing(&self, tenant: TenantId, hashes: &[Sha256Hex], lib: &LibVersion) -> Vec<Sha256Hex> {
@@ -496,38 +509,18 @@ impl FileRepository for MemoryRepository {
             }
             retired
         };
-        let stored = match s.identities.get_mut(&key) {
-            Some(existing)
-                if refresh
-                    && existing.lib_version.cmp_numbers(&lib) == std::cmp::Ordering::Equal =>
-            {
-                existing.content = upload.content.clone();
-                existing.lib_version = lib;
-                Stored::New
-            }
-            Some(existing)
-                if existing.lib_version.cmp_numbers(&lib) != std::cmp::Ordering::Less =>
-            {
-                Stored::AlreadyKnown
-            }
-            Some(existing) => {
-                existing.content = upload.content.clone();
-                existing.lib_version = lib;
-                Stored::New
-            }
-            None => {
-                s.identities.insert(
-                    key,
-                    StoredIdentity {
-                        content: upload.content.clone(),
-                        lib_version: lib,
-                        first_stored: now,
-                    },
-                );
-                Stored::New
-            }
-        };
+        let existing = s.identities.get(&key);
+        let stored = Stored::for_upload(existing.map(|i| &i.lib_version), &lib, refresh);
         if stored == Stored::New {
+            let first_stored = existing.map_or(now, |i| i.first_stored);
+            s.identities.insert(
+                key,
+                StoredIdentity {
+                    content: upload.content.clone(),
+                    lib_version: lib,
+                    first_stored,
+                },
+            );
             *s.identity_revisions.entry(tenant).or_default() += 1;
         }
         stored
@@ -828,22 +821,53 @@ impl FileRepository for MemoryRepository {
     }
 }
 
-/// Checks one upload and stores it, or says why not.
-fn store_one(
-    svc: &EnrolService,
-    tenant: TenantId,
-    device: HostId,
-    upload: &IdentityUpload,
-    now: Timestamp,
-) -> Result<Stored, IdentityRejection> {
+/// A delivered recomputation authorizes exactly one upload by this device, even
+/// after a restart. Keep requests that have no durable grant queued for retry.
+pub(super) async fn authorize_refreshes(
+    pg: &PgEnrolStore,
+    repo: &dyn FileRepository,
+    device: &super::DeviceRecord,
+    commands: Vec<Command>,
+) -> Vec<Command> {
+    let refresh = |command: &Command| match command {
+        Command::RequestIdentity {
+            recompute: true,
+            sha256,
+            ..
+        } => Some(*sha256),
+        _ => None,
+    };
+    let hashes: Vec<_> = commands.iter().filter_map(refresh).collect();
+    if hashes.is_empty() {
+        return commands;
+    }
+    let allowed = pg
+        .grant_refreshes(device, &hashes)
+        .await
+        .unwrap_or_default();
+    let mut deliver = Vec::with_capacity(commands.len());
+    for command in commands {
+        if let Some(hash) = refresh(&command) {
+            repo.abandon_refresh(device.tenant, device.device, &hash);
+            if !allowed.contains(&hash) {
+                repo.queue_command(device.tenant, device.device, command);
+                continue;
+            }
+        }
+        deliver.push(command);
+    }
+    deliver
+}
+
+/// Validate before either repository can accept the content.
+fn upload_version(upload: &IdentityUpload) -> Result<LibVersion, IdentityRejection> {
     if upload.content.sha256() != Some(upload.sha256) {
         return Err(IdentityRejection::HashMismatch);
     }
-    let lib = upload
+    upload
         .content
         .lib_version()
-        .ok_or(IdentityRejection::Malformed)?;
-    Ok(svc.repo.put_identity(tenant, device, upload, lib, now))
+        .ok_or(IdentityRejection::Malformed)
 }
 
 pub(super) async fn have(
@@ -861,13 +885,21 @@ pub(super) async fn have(
     let Ok(request) = serde_json::from_slice::<HaveIdentities>(&body) else {
         return refuse(StatusCode::BAD_REQUEST, ErrorCode::BadRequest);
     };
-    let Some(lacking) = svc.repo.claim_missing(
-        device.tenant,
-        device.device,
-        request.hashes.as_slice(),
-        &request.lib_version,
-        svc.clock.now(),
-    ) else {
+    let now = svc.clock.now();
+    let lacking = match &svc.store {
+        DeviceStore::Local(_) => svc.repo.claim_missing(
+            device.tenant,
+            device.device,
+            request.hashes.as_slice(),
+            &request.lib_version,
+            now,
+        ),
+        DeviceStore::Postgres(pg) => match pg.claim_identities(&device, &request, now).await {
+            Ok(lacking) => lacking,
+            Err(e) => return e.into_response(),
+        },
+    };
+    let Some(lacking) = lacking else {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
             [(axum::http::header::RETRY_AFTER, "5")],
@@ -902,13 +934,29 @@ pub(super) async fn identities(
         rejected: BoundedVec::default(),
     };
     let mut rejected = Vec::new();
+    let mut tx = match &svc.store {
+        DeviceStore::Postgres(pg) => match pg.identity_tx(&device).await {
+            Ok(tx) => Some(tx),
+            Err(e) => return e.into_response(),
+        },
+        DeviceStore::Local(_) => None,
+    };
     for upload in request.identities.iter() {
-        let result = store_one(&svc, device.tenant, device.device, upload, now);
-        if result.is_ok()
-            && let Some(inventory) = svc.inventory_store()
-        {
-            inventory.identity_stored(device.tenant, upload.sha256, now);
-        }
+        let result = match (upload_version(upload), tx.as_mut()) {
+            (Ok(lib), Some(tx)) => Ok(store_result!(
+                PgEnrolStore::store_identity(tx, &device, upload, &lib, now).await
+            )),
+            (Ok(lib), None) => {
+                let stored = svc
+                    .repo
+                    .put_identity(device.tenant, device.device, upload, lib, now);
+                if let Some(inventory) = svc.inventory_store() {
+                    inventory.identity_stored(device.tenant, upload.sha256, now);
+                }
+                Ok(stored)
+            }
+            (Err(reason), _) => Err(reason),
+        };
         match result {
             Ok(Stored::New) => reply.stored = reply.stored.saturating_add(1),
             Ok(Stored::AlreadyKnown) => {
@@ -928,6 +976,9 @@ pub(super) async fn identities(
                 });
             }
         }
+    }
+    if let Some(tx) = tx {
+        store_result!(tx.commit().await);
     }
     // At most as many as the request held, which is bounded the same way.
     reply.rejected = BoundedVec::new(rejected).unwrap_or_default();
@@ -1031,9 +1082,23 @@ pub(super) async fn identity_unavailable(
     let Ok(unavailable) = serde_json::from_slice::<IdentityUnavailable>(&body) else {
         return refuse(StatusCode::BAD_REQUEST, ErrorCode::BadRequest);
     };
-    let retired = svc
-        .repo
-        .abandon_refresh(device.tenant, device.device, &unavailable.sha256);
+    let retired = match &svc.store {
+        DeviceStore::Local(_) => {
+            svc.repo
+                .abandon_refresh(device.tenant, device.device, &unavailable.sha256)
+        }
+        DeviceStore::Postgres(pg) => {
+            let mut tx = match pg.identity_tx(&device).await {
+                Ok(tx) => tx,
+                Err(e) => return e.into_response(),
+            };
+            let retired = store_result!(
+                PgEnrolStore::retire_refresh(&mut tx, &device, &unavailable.sha256).await
+            );
+            store_result!(tx.commit().await);
+            retired
+        }
+    };
     tracing::info!(
         event = "repo.identity.unavailable",
         device = %device.device.0,

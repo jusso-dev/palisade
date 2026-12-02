@@ -163,6 +163,7 @@ macro_rules! device_rows { () => { "SELECT tenant_id, id, group_id, key_sha256, 
              FROM palisade.device" }; }
 
 mod events;
+mod identities;
 mod lifecycle;
 
 impl DeviceRow {

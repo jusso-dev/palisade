@@ -3,7 +3,7 @@ use super::{AnalysisError, DecisionWindow, storage, uuid};
 use crate::{
     apps::{Evidence, PgApplications, Sighting, grouping},
     discovery::store::PgImports,
-    enrol::FileRepository,
+    enrol::PgEnrolStore,
     inbox::{
         self, Escalation, Item,
         routes::{Ids, coverage_scan, ordered_imports, projected_counts},
@@ -29,8 +29,6 @@ const MAX_LIVE_BYTES: usize = 64 * 1024 * 1024;
 impl DecisionWindow {
     pub(crate) async fn live_evidence(
         &mut self,
-        repo: &dyn FileRepository,
-        revision: u64,
         bundle: &PolicyBundle,
         now: Timestamp,
     ) -> Result<Result<LiveEvidence, &'static str>, AnalysisError> {
@@ -125,22 +123,20 @@ impl DecisionWindow {
             .chain(evidence.files.keys())
             .copied()
             .collect();
-        for &hash in &hashes {
-            let Some(identity) = repo.identity(self.tenant, &hash) else {
+        let observed: Vec<_> = hashes.iter().map(|h| h.as_bytes().to_vec()).collect();
+        let mut identities = PgEnrolStore::file_identities_in(&mut self.tx, self.tenant, &observed);
+        while let Some(identity) = identities.try_next().await.map_err(storage)? {
+            let Some((hash, content)) = identity else {
                 return Ok(Err("file_identity"));
             };
-            evidence.add_identity(hash, &identity.content);
-            // The inbox omits unclassified and unsupported files. Their absence from its
-            // denominator cannot prove full coverage of the uploaded inventory.
+            evidence.add_identity(hash, &content);
+            // Unclassified files are omitted from the inbox denominator.
             let facts = &evidence.files[&hash];
             if !facts.empty && draft::object_type(facts).is_none() {
                 return Ok(Err("file_policy_type"));
             }
         }
-        if repo.identity_revision(self.tenant) != Some(revision) {
-            return Err(storage("file identities changed during collection; retry"));
-        }
-        let observed: Vec<_> = hashes.iter().map(|h| h.as_bytes().to_vec()).collect();
+        drop(identities);
         let apps = PgApplications::list_in(&mut self.tx, self.tenant, Some(&observed))
             .await
             .map_err(storage)?;

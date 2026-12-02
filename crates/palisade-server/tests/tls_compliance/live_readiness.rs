@@ -10,14 +10,18 @@ use palisade_server::{
     lookback::store::{PgReports, ReportStore},
 };
 
+async fn agent_request(
+    tls: &Arc<ClientConfig>,
+    port: u16,
+    path: &str,
+    body: &Value,
+) -> HttpResponse {
+    let request = http_req("POST", path, None, Some(&serde_json::to_vec(body).unwrap()));
+    send(tls.clone(), port, &request).await.unwrap()
+}
+
 async fn post_agent(tls: &Arc<ClientConfig>, port: u16, path: &str, body: Value) -> Value {
-    let request = http_req(
-        "POST",
-        path,
-        None,
-        Some(&serde_json::to_vec(&body).unwrap()),
-    );
-    let reply = send(tls.clone(), port, &request).await.unwrap();
+    let reply = agent_request(tls, port, path, &body).await;
     assert_eq!(reply.status, 200, "{}", reply.body);
     reply.json()
 }
@@ -353,27 +357,23 @@ async fn saved_readiness_uses_scoped_live_inputs_and_durable_triage() {
 
     let (running, stack, _) = start_with_db(&path, clock, Some(&db)).await;
     let writer = token(&stack, tenant, format!("readiness:group_write:{group}"));
-    let incomplete = observation(&keys, admin, group, "POST", &writer)
-        .await
-        .json();
+    let restored = observation(&keys, admin, group, "POST", &writer).await;
+    assert_eq!(restored.status, 201, "{}", restored.body);
+    assert_eq!(&restored.json()["report"], report);
+    let have = json!({"hashes":[hash],"lib_version":"1.0.0"});
     assert_eq!(
-        incomplete["report"]["missing_evidence"],
-        json!(["file_identity"])
+        post_agent(&mtls, agent, "/v1/repo/have", have).await["lacking"],
+        json!([])
     );
-    assert!(incomplete["report"]["inbox_coverage_source"].is_null());
-    assert!(incomplete["report"]["devices"][0]["unresolved_triage_items"].is_null());
-    assert_eq!(incomplete["report"]["devices_ready"], 0);
+    let duplicate = post_agent(&mtls, agent, "/v1/repo/identities", identities).await;
+    assert_eq!(duplicate["already_known"], 1);
+    assert_eq!(duplicate["stored"], 0);
     let saved = PgReports::new(db.clone())
         .get(tenant, saved_id)
         .await
         .unwrap()
         .unwrap();
     assert_eq!(serde_json::to_value(saved).unwrap(), ready);
-    post_agent(&mtls, agent, "/v1/repo/identities", identities).await;
-    let restored = observation(&keys, admin, group, "POST", &writer)
-        .await
-        .json();
-    assert_eq!(restored["report"]["readiness_status"], "ready");
     assert_eq!(
         PgInbox::new(db.clone())
             .history(tenant, id(84))
@@ -382,6 +382,165 @@ async fn saved_readiness_uses_scoped_live_inputs_and_durable_triage() {
             .len(),
         2
     );
+    // Only the foreign tenant has an identity for the new local sighting.
+    let foreign_only = json!({"identities":[{"sha256":missing,"trigger":"inventory",
+        "content":{"schema":"fileid.v1","library_version":"1.0.0","content_sha256":missing,
+        "kind":{"status":"computed","value":{"content_kind":"pe","pe_sub_kind":"exe"}}}}]});
+    assert_eq!(
+        post_agent(&foreign_mtls, agent, "/v1/repo/identities", foreign_only).await["stored"],
+        1
+    );
+    post_agent(&mtls, agent, "/v1/inventory", delta(4, present(&missing))).await;
+    let incomplete = observation(&keys, admin, group, "POST", &writer)
+        .await
+        .json();
+    assert_eq!(
+        incomplete["report"]["missing_evidence"],
+        json!(["file_identity"])
+    );
+    assert!(incomplete["report"]["inbox_coverage"].is_null());
+    assert!(incomplete["report"]["devices"][0]["unresolved_triage_items"].is_null());
+    assert_eq!(incomplete["report"]["devices_ready"], 0);
+    running.shutdown().await;
+    db.close().await;
+    std::fs::remove_dir_all(keys.dir).unwrap();
+}
+
+#[tokio::test]
+async fn identity_claims_refreshes_and_upload_receipts_survive_restart() {
+    use palisade_proto::comms::repo::Command;
+    let Some(f) = pg_fixture::Fixture::new("identity_repo").await else {
+        return;
+    };
+    f.migrate().await;
+    let db = Database::connect_runtime(&f.settings).unwrap();
+    let [admin, agent] = free_ports();
+    let clock = Arc::new(MutableClock::new(SystemClock.now()));
+    let (keys, path) =
+        write_ceremony_fixture("identity-repo", clock.now(), "asd-strict", "", admin, agent);
+    let (tenant, group) = (keys.tenant, keys.group);
+    pg_fixture::seed(&f, pg_fixture::id(1), uid(tenant.0), uid(group), "identity").await;
+    let (running, stack, _) = start_with_db(&path, clock.clone(), Some(&db)).await;
+    let (host, first) = enroll_test_device(&keys, admin, &keys.operator_token, group, 14).await;
+    let (_, peer) = enroll_test_device(&keys, admin, &keys.operator_token, group, 15).await;
+    let hash = "33".repeat(32);
+    let have = json!({"hashes":[hash,hash],"lib_version":"1.10.0"});
+    let identity = |version, marker, refresh| {
+        json!({"sha256":hash,"trigger":"inventory","refresh":refresh,
+        "content":{"schema":"fileid.v1","content_sha256":hash,"library_version":version,"marker":marker},
+        "observation":{"path":marker}})
+    };
+    let upload = |item| json!({"identities":[item]});
+    let send_identity = async |client: &Arc<ClientConfig>, item: Value| {
+        post_agent(client, agent, "/v1/repo/identities", upload(item)).await
+    };
+    assert_eq!(
+        post_agent(&first, agent, "/v1/repo/have", have.clone()).await["lacking"],
+        json!([hash])
+    );
+    assert_eq!(
+        send_identity(&peer, identity("1.9.0", "older", false)).await["stored"],
+        1
+    );
+    assert_eq!(
+        agent_request(&peer, agent, "/v1/repo/have", &have)
+            .await
+            .status,
+        503
+    );
+    let command = Command::RequestIdentity {
+        id: id(195),
+        sha256: hash.parse().unwrap(),
+        recompute: true,
+    };
+    assert!(
+        stack
+            .service
+            .queue_command(tenant, host, command.clone())
+            .await
+            .unwrap()
+    );
+    let check = post_agent(
+        &first,
+        agent,
+        "/v1/checkin",
+        serde_json::from_slice(&checkin_payload(None, None)).unwrap(),
+    )
+    .await;
+    assert_eq!(check["commands"], json!([command]));
+    running.shutdown().await;
+    drop(stack);
+    let (running, _, _) = start_with_db(&path, clock, Some(&db)).await;
+    assert_eq!(
+        agent_request(&peer, agent, "/v1/repo/have", &have)
+            .await
+            .status,
+        503
+    );
+    assert_eq!(
+        send_identity(&first, identity("1.10.0-rc", "first", false)).await["stored"],
+        1
+    );
+    assert_eq!(
+        post_agent(&peer, agent, "/v1/repo/have", have).await["lacking"],
+        json!([])
+    );
+    assert_eq!(
+        send_identity(&peer, identity("1.10.0", "foreign grant", true)).await["already_known"],
+        1
+    );
+    // Roll back the replacement and grant retirement if the observation cannot be written.
+    let mut owner = f.owner_conn().await;
+    owner
+        .execute("REVOKE INSERT ON palisade.file_observation FROM palisade_runtime")
+        .await
+        .unwrap();
+    let refreshed = identity("1.10.0", "refreshed", true);
+    assert_eq!(
+        agent_request(
+            &first,
+            agent,
+            "/v1/repo/identities",
+            &upload(refreshed.clone())
+        )
+        .await
+        .status,
+        503
+    );
+    owner
+        .execute("GRANT INSERT ON palisade.file_observation TO palisade_runtime")
+        .await
+        .unwrap();
+    assert_eq!(send_identity(&first, refreshed).await["stored"], 1);
+    assert_eq!(
+        send_identity(&first, identity("1.10.0", "retry", true)).await["already_known"],
+        1
+    );
+    assert_eq!(
+        send_identity(&peer, identity("1.9.1", "downgrade", false)).await["already_known"],
+        1
+    );
+    let mut mismatch = identity("2.0.0", "wrong", false);
+    mismatch["sha256"] = json!("44".repeat(32));
+    let rejected = send_identity(&peer, mismatch).await;
+    assert_eq!(rejected["stored"], 0);
+    assert_eq!(rejected["rejected"][0]["reason"], "hash_mismatch");
+    let mut tx = db
+        .tenant_tx(&TenantScope::one(uid(tenant.0)))
+        .await
+        .unwrap();
+    let marker: String = sqlx::query_scalar(
+        "SELECT content::json->>'marker' FROM palisade.file_identity WHERE tenant_id=$1",
+    )
+    .bind(uid(tenant.0))
+    .fetch_one(tx.conn())
+    .await
+    .unwrap();
+    assert_eq!(marker, "refreshed");
+    let observations: Vec<String> = sqlx::query_scalar("SELECT observation::json->>'path' AS path FROM palisade.file_observation WHERE tenant_id=$1 ORDER BY path")
+        .bind(uid(tenant.0)).fetch_all(tx.conn()).await.unwrap();
+    assert_eq!(observations, ["downgrade", "retry"]);
+    tx.commit().await.unwrap();
     running.shutdown().await;
     db.close().await;
     std::fs::remove_dir_all(keys.dir).unwrap();

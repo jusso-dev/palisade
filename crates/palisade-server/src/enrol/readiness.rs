@@ -75,7 +75,6 @@ pub(super) async fn collect(
             Problem::for_status(StatusCode::BAD_REQUEST).with_detail("window ends in the future")
         );
     }
-    let revision = svc.repo.identity_revision(caller.tenant);
     let mut window = DecisionWindow::for_request(
         &pg.db,
         caller.tenant,
@@ -116,13 +115,11 @@ pub(super) async fn collect(
         Err("active_group_members")
     } else if usize::try_from(devices_with_inventory).ok() != Some(active_devices) {
         Err("completed_device_inventory")
-    } else if let Some(revision) = revision {
+    } else {
         window
-            .live_evidence(&*svc.repo, revision, &bundle, now)
+            .live_evidence(&bundle, now)
             .await
             .map_err(unavailable)?
-    } else {
-        Err("identity_snapshot")
     };
     let members_hash = membership_hash(window.members());
     let counts = live.as_ref().ok().map(|e| {
