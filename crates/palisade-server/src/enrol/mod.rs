@@ -55,8 +55,8 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use palisade_fileid::authenticode::CertSummary;
 use palisade_proto::comms::{
-    self, Base64, CheckIn, CheckInResponse, ENROL_MAX_AGE, EnrolRequest, EnrolResponse, ErrorCode,
-    RenewRequest, RenewResponse, code,
+    self, Base64, CheckIn, CheckInResponse, DeregisterRequest, DeregisterResponse, ENROL_MAX_AGE,
+    EnrolRequest, EnrolResponse, ErrorCode, RenewRequest, RenewResponse, code,
 };
 use palisade_proto::events::{BoundedVec, HostId, Sha256Hex, TenantId, Text, Timestamp, Uuid7};
 use palisade_proto::pki::{Clock, spki_sha256};
@@ -263,6 +263,7 @@ impl EnrolService {
                 ),
             )
             .route(comms::PATH_CHECKIN, post(check_in))
+            .route(comms::PATH_DEREGISTER, post(deregister))
             .route(comms::PATH_RENEW, post(renew))
             .route(comms::PATH_POLICY, get(policy))
             .route(comms::PATH_TRUST, get(trust))
@@ -692,6 +693,37 @@ async fn renew(
     tracing::info!(event = "device.cert_renewed", device = %device.device.0,
         tenant = %device.tenant.0, "device certificate renewed");
     json_response(response.as_ref())
+}
+
+async fn deregister(
+    State(svc): State<Arc<EnrolService>>,
+    cert: Option<Extension<ClientCert>>,
+    body: Bytes,
+) -> Response {
+    let device = match svc.device(cert.as_ref().map(|e| &e.0)) {
+        Ok(d) => d,
+        Err(r) => return r.into_response(),
+    };
+    if body.len() > comms::MAX_DEREGISTER_BODY {
+        return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+    }
+    let Ok(request) = serde_json::from_slice::<DeregisterRequest>(&body) else {
+        return refuse(StatusCode::BAD_REQUEST, ErrorCode::BadRequest);
+    };
+    let already_revoked = !svc.store.revoke_device(device.device);
+    tracing::info!(
+        event = "device.deregistered",
+        device = %device.device.0,
+        tenant = %device.tenant.0,
+        reason = request.reason.as_str(),
+        agent_version = request.agent_version.as_str(),
+        already_revoked,
+        "device deregistered on authorised uninstall"
+    );
+    json_response(&DeregisterResponse {
+        device_id: device.device,
+        already_revoked,
+    })
 }
 
 async fn check_in(

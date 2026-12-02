@@ -41,6 +41,8 @@ fn main() -> ExitCode {
         Mode::PolicyImport => policy_import_cmd(&args),
         Mode::SupportBundle => support_bundle(&args),
         Mode::StashToken => stash(&args),
+        Mode::StashProxyAuth => stash_proxy(&args),
+        Mode::ImportConfig => import_config(&args),
         #[cfg(windows)]
         Mode::SealImage => palisade_agent::image::run_seal(),
         #[cfg(not(windows))]
@@ -50,6 +52,21 @@ fn main() -> ExitCode {
         }
         Mode::UnlockStop => unlock(&args, palisade_proto::pki::unlock::Operation::Stop),
         Mode::UnlockUninstall => unlock(&args, palisade_proto::pki::unlock::Operation::Uninstall),
+        Mode::UnlockDowngrade => unlock(&args, palisade_proto::pki::unlock::Operation::Downgrade),
+        #[cfg(windows)]
+        Mode::DeregisterUninstall => palisade_agent::comms::deregister::run_deregister_uninstall(),
+        #[cfg(not(windows))]
+        Mode::DeregisterUninstall => {
+            eprintln!("palisade-agent: --deregister-uninstall is only available on Windows");
+            ExitCode::FAILURE
+        }
+        #[cfg(windows)]
+        Mode::PurgeData => palisade_agent::bootstrap::run_purge_data(),
+        #[cfg(not(windows))]
+        Mode::PurgeData => {
+            eprintln!("palisade-agent: --purge-data is only available on Windows");
+            ExitCode::FAILURE
+        }
     }
 }
 
@@ -286,6 +303,38 @@ fn stash(args: &cli::Args) -> ExitCode {
 #[cfg(not(windows))]
 fn stash(_: &cli::Args) -> ExitCode {
     eprintln!("palisade-agent: --stash-enroll-token is only available on Windows");
+    ExitCode::FAILURE
+}
+
+/// `--stash-proxy-auth=<user>:<pass>`: the installer stores proxy credentials.
+#[cfg(windows)]
+fn stash_proxy(args: &cli::Args) -> ExitCode {
+    match &args.proxy_auth {
+        Some(creds) => palisade_agent::bootstrap::run_stash_proxy(creds),
+        None => ExitCode::from(2),
+    }
+}
+
+/// `--stash-proxy-auth` off Windows.
+#[cfg(not(windows))]
+fn stash_proxy(_: &cli::Args) -> ExitCode {
+    eprintln!("palisade-agent: --stash-proxy-auth is only available on Windows");
+    ExitCode::FAILURE
+}
+
+/// `--import-config <path>`: the installer verifies and imports a signed `CONFIGFILE`.
+#[cfg(windows)]
+fn import_config(args: &cli::Args) -> ExitCode {
+    match &args.bundle {
+        Some(path) => palisade_agent::bootstrap::config_file::run_import_config(path),
+        None => ExitCode::from(2),
+    }
+}
+
+/// `--import-config` off Windows.
+#[cfg(not(windows))]
+fn import_config(_: &cli::Args) -> ExitCode {
+    eprintln!("palisade-agent: --import-config is only available on Windows");
     ExitCode::FAILURE
 }
 

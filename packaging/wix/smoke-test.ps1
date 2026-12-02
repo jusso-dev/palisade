@@ -178,6 +178,8 @@ Check ((MsiProperty $NextMsi 'ProductCode') -ne (MsiProperty $CurrentMsi 'Produc
 Check ([version]$NewVersion -gt [version]$OldVersion) 'the upgrade package has the higher version'
 $hidden = (MsiProperty $CurrentMsi 'MsiHiddenProperties') -split ';'
 Check ($hidden -contains 'ENROLL_TOKEN') 'ENROLL_TOKEN is in MsiHiddenProperties'
+Check ($hidden -contains 'PROXYUSER') 'PROXYUSER is in MsiHiddenProperties'
+Check ($hidden -contains 'PROXYPASS') 'PROXYPASS is in MsiHiddenProperties'
 Check ($hidden -contains 'ALLOW_UNINSTALL') 'ALLOW_UNINSTALL is in MsiHiddenProperties'
 Check ($hidden -contains 'UNLOCK_TOKEN') 'UNLOCK_TOKEN is in MsiHiddenProperties'
 $files = MsiQuery $CurrentMsi 'SELECT `FileName` FROM `File`'
@@ -191,14 +193,19 @@ $ca = MsiQuery $CurrentMsi 'SELECT `Action` FROM `CustomAction`'
 # The service-control custom actions: recovery actions and the
 # failure-actions flag, for the agent and, when it is shipped, the watchdog.
 $serviceActions = @($ca | Where-Object { $_ -like 'Configure*Recovery*' })
-$unlockActions = @('UnlockForUninstall', 'UnlockForUpgrade')
-$types = @($ca | Where-Object { $serviceActions -notcontains $_ -and $_ -ne 'StashEnrollToken' -and $unlockActions -notcontains $_ } | ForEach-Object {
+$agentActions = @(
+  'SealGoldenImage', 'ImportBootstrapConfig', 'StageOfflinePolicy',
+  'StashEnrollToken', 'StashProxyAuth',
+  'UnlockForUninstall', 'DeregisterOnUninstall', 'PurgeDataOnUninstall',
+  'AuthorizeDowngrade', 'UnlockForUpgrade'
+)
+$types = @($ca | Where-Object { $serviceActions -notcontains $_ -and $agentActions -notcontains $_ } | ForEach-Object {
   (MsiQuery $CurrentMsi "SELECT ``Type`` FROM ``CustomAction`` WHERE ``Action`` = '$_'")[0]
 })
-# Type 51 sets a property and type 19 shows an error and stops; every custom
-# action but the service-control ones, the token hand-over and the unlock
-# (#222) must be one of those.
-Check (@($types | Where-Object { ([int]$_ -band 0x3f) -notin 51, 19 }).Count -eq 0) "custom actions only set properties or stop with an error ($($ca -join ', '))"
+# Type 51 sets a property, type 35 sets a directory and type 19 shows an error
+# and stops; every custom action besides sc.exe and palisade-agent.exe hooks
+# must be one of those.
+Check (@($types | Where-Object { ([int]$_ -band 0x3f) -notin 51, 35, 19 }).Count -eq 0) "custom actions only set properties/directories or stop with an error ($($ca -join ', '))"
 $uiSearch = MsiQuery $CurrentMsi "SELECT ``Action`` FROM ``InstallUISequence`` WHERE ``Action`` = 'AppSearch'"
 Check ($uiSearch.Count -eq 0) 'the unelevated user-interface sequence does not read the protected settings key'
 # Every property-setting custom action (type 51) applies a kept setting or
@@ -242,14 +249,24 @@ Check ($stash.Count -eq 1 -and $stash[0] -eq '"[INSTALLFOLDER]palisade-agent.exe
 # 0x2000 hide target, 0x0800 no impersonation, 0x0400 deferred, 0x40
 # ignore exit code must be clear.
 Check ($stashType.Count -eq 1 -and ([int]$stashType[0] -band 0x2c40) -eq 0x2c00) "the token hand-over is deferred, as SYSTEM, checked, with a hidden target (type $stashType)"
-# The break-glass unlock (#222): the installed agent, with its target
+# The proxy credentials hand-over (#57): deferred, as SYSTEM, checked, hidden.
+$stashProxy = MsiQuery $CurrentMsi 'SELECT `Target` FROM `CustomAction` WHERE `Action` = ''StashProxyAuth'''
+$stashProxyType = MsiQuery $CurrentMsi 'SELECT `Type` FROM `CustomAction` WHERE `Action` = ''StashProxyAuth'''
+Check ($stashProxy.Count -eq 1 -and $stashProxy[0] -eq '"[INSTALLFOLDER]palisade-agent.exe" "--stash-proxy-auth=[PROXYUSER]:[PROXYPASS]"') "the proxy auth hand-over runs the installed agent ($stashProxy)"
+Check ($stashProxyType.Count -eq 1 -and ([int]$stashProxyType[0] -band 0x2c40) -eq 0x2c00) "the proxy auth hand-over is deferred, as SYSTEM, checked, with a hidden target (type $stashProxyType)"
+# The break-glass unlock (#222, #57): the installed agent, with its target
 # hidden. Removal's is deferred, as SYSTEM, and checks the exit code (a
-# refused token blocks it). The upgrade's is immediate, before
-# InstallInitialize (a deferred one before RemoveExistingProducts fails
-# the upgrade with error 2613), and ignores the exit code (an older agent
-# may not know the switch, and the service's stop gate is what blocks an
-# upgrade).
-foreach ($u in @(@{ Name = 'UnlockForUninstall'; Switch = '--unlock-uninstall'; Mask = 0x2c00 }, @{ Name = 'UnlockForUpgrade'; Switch = '--unlock-stop'; Mask = 0x2040 })) {
+# refused token blocks it). Downgrade's is immediate, before InstallInitialize,
+# and checks the exit code (an unsigned downgrade is always refused). The
+# upgrade's is immediate, before InstallInitialize (a deferred one before
+# RemoveExistingProducts fails the upgrade with error 2613), and ignores the
+# exit code (an older agent may not know the switch, and the service's stop
+# gate is what blocks an upgrade).
+foreach ($u in @(
+  @{ Name = 'UnlockForUninstall'; Switch = '--unlock-uninstall'; Mask = 0x2c00 },
+  @{ Name = 'AuthorizeDowngrade'; Switch = '--unlock-downgrade'; Mask = 0x2000 },
+  @{ Name = 'UnlockForUpgrade'; Switch = '--unlock-stop'; Mask = 0x2040 }
+)) {
   $target = MsiQuery $CurrentMsi "SELECT ``Target`` FROM ``CustomAction`` WHERE ``Action`` = '$($u.Name)'"
   $type = MsiQuery $CurrentMsi "SELECT ``Type`` FROM ``CustomAction`` WHERE ``Action`` = '$($u.Name)'"
   Check ($target.Count -eq 1 -and $target[0] -eq "`"[INSTALLFOLDER]palisade-agent.exe`" $($u.Switch)=[UNLOCK_TOKEN]") "$($u.Name) runs the installed agent ($target)"
@@ -263,6 +280,14 @@ $r = Msiexec 'bad-mode' @('/i', "`"$CurrentMsi`"", 'MODE=strict')
 Check ($r.Code -eq 1603) 'an unknown MODE is refused'
 $r = Msiexec 'bad-url' @('/i', "`"$CurrentMsi`"", 'SERVER_URL=http://palisade.invalid')
 Check ($r.Code -eq 1603) 'a non-HTTPS SERVER_URL is refused'
+$r = Msiexec 'bad-custom-dir' @('/i', "`"$CurrentMsi`"", 'INSTALLDIR=C:\Temp\PalisadeCustom')
+Check ($r.Code -eq 1603) 'INSTALLDIR without ALLOWCUSTOMDIR=1 is refused'
+$r = Msiexec 'bad-telemetry' @('/i', "`"$CurrentMsi`"", 'TELEMETRYLEVEL=verbose')
+Check ($r.Code -eq 1603) 'an unknown TELEMETRYLEVEL is refused'
+$r = Msiexec 'bad-initial-mode' @('/i', "`"$CurrentMsi`"", 'INITIALMODE=enforce')
+Check ($r.Code -eq 1603) 'an unknown INITIALMODE is refused'
+$r = Msiexec 'bad-loglevel' @('/i', "`"$CurrentMsi`"", 'LOGLEVEL=loud')
+Check ($r.Code -eq 1603) 'an unknown LOGLEVEL is refused'
 Check ((Installed $UpgradeCode).Count -eq 0) 'nothing is installed after a refused install'
 
 # --- Install --------------------------------------------------------------
@@ -445,6 +470,9 @@ $r = Msiexec 'downgrade' @('/i', "`"$CurrentMsi`"")
 Check ($r.Code -eq 1603) "a downgrade is refused ($($r.Code))"
 Check ((Get-Content -Raw $r.Log) -match 'A newer version of Palisade is already installed') 'the downgrade log explains why'
 Check ((Installed $UpgradeCode).Count -eq 1 -and (Get-Service $Service).Status -eq 'Running') 'the refused downgrade changes nothing'
+$r = Msiexec 'downgrade-unsigned' @('/i', "`"$CurrentMsi`"", 'ALLOWDOWNGRADE=1')
+Check ($r.Code -eq 1603) "an unsigned ALLOWDOWNGRADE=1 downgrade is refused ($($r.Code))"
+Check ((Installed $UpgradeCode).Count -eq 1 -and (Get-Service $Service).Status -eq 'Running') 'the refused unsigned downgrade changes nothing'
 
 # --- Repair ---------------------------------------------------------------
 Remove-Item (Join-Path $InstallDir 'pal.exe')

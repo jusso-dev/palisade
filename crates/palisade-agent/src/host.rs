@@ -367,7 +367,11 @@ fn with_events(
     if let Some(filter) = LOG_LEVEL.get() {
         filter.attach(Arc::clone(&diagnostics));
     }
-    let comms = crate::comms::config_from_env(|k| std::env::var(k).ok());
+    let comms = if loaded.config.offline {
+        Ok(None)
+    } else {
+        crate::comms::config_from_env(|k| std::env::var(k).ok())
+    };
     let data_dir = crate::health::data_dir(|k| std::env::var(k).ok());
     let mut policy =
         crate::policy_cache::PolicyCacheSubsystem::new(Arc::clone(&cache), Arc::new(SystemClock))
@@ -638,11 +642,43 @@ impl ConsoleSignals {
     }
 }
 
+/// Applies MSI install-time settings (`SKIP_ENROLL`, `LOGLEVEL`,
+/// `TELEMETRYLEVEL`) when no install-time `agent.toml` file overrides them.
+pub fn apply_install_settings(
+    loaded: &mut LoadedConfig,
+    settings: &crate::bootstrap::InstallSettings,
+) {
+    if loaded.source.is_some() {
+        return;
+    }
+    if settings.skip_enroll {
+        loaded.config.offline = true;
+    }
+    if let Some(level) = settings.log_level {
+        loaded.config.log_level = level;
+    }
+    if let Some(telemetry) = settings.telemetry_level {
+        loaded.config.telemetry_level = telemetry;
+    }
+}
+
 /// Loads configuration and starts logging. Errors are printed to standard
 /// error, since logging may not be set up yet.
 pub fn prepare(args: &Args) -> Result<LoadedConfig, ExitCode> {
     match config::load(args.config.as_deref()) {
         Ok(loaded) => {
+            #[cfg(windows)]
+            let loaded = {
+                let mut loaded = loaded;
+                if loaded.source.is_none()
+                    && let Ok((settings, _)) = crate::bootstrap::InstallSettings::read(
+                        &crate::platform::windows::WindowsRegistry,
+                    )
+                {
+                    apply_install_settings(&mut loaded, &settings);
+                }
+                loaded
+            };
             init_logging(
                 loaded.config.log_level,
                 open_log_file(loaded.config.log_files),

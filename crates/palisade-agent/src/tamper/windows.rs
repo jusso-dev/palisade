@@ -235,11 +235,17 @@ pub struct Target {
 /// exist (a development build, or the watchdog not shipped) are left out.
 pub fn targets() -> Vec<Target> {
     let mut out = Vec::new();
+    let custom_install =
+        crate::bootstrap::InstallSettings::read(&crate::platform::windows::WindowsRegistry)
+            .ok()
+            .and_then(|(s, _)| s.install_dir)
+            .map(PathBuf::from);
     if let Ok(exe) = std::env::current_exe()
         && let Some(dir) = exe.parent()
-        && dir
+        && (dir
             .file_name()
             .is_some_and(|n| n.eq_ignore_ascii_case("Palisade"))
+            || custom_install.as_deref().is_some_and(|c| c == dir))
     {
         out.push(Target {
             name: dir.display().to_string(),

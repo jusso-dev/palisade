@@ -50,7 +50,9 @@ pub enum Builtin {
 
 /// Who enforces Palisade's decisions on this device (ADR 0002's
 /// `enforcement_strategy`), which decides the emergency policy's mode.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Deserialize)]
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
+)]
 pub enum Enforcement {
     /// `layered` or `driver_only`: the Palisade driver enforces, so the
     /// emergency policy runs in enforce mode. The default, because it is

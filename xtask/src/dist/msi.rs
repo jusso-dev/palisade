@@ -53,14 +53,67 @@ pub const PUBLIC_PROPERTIES: &[(&str, &str)] = &[
     ("GROUP_KEY", "policy group to join at enrolment"),
     ("PROXY", "proxy for agent traffic"),
     (
+        "PROXYUSER",
+        "proxy username; hidden from installer logs and DPAPI-protected with PROXYPASS",
+    ),
+    (
+        "PROXYPASS",
+        "proxy password; hidden from installer logs and DPAPI-protected",
+    ),
+    (
         "MODE",
         "initial mode: audit (default), monitor, learning, enforce or disabled",
+    ),
+    (
+        "INITIALMODE",
+        "initial enrolment mode behaviour: audit (default) or inherit",
     ),
     ("NO_TRAY", "1: do not start the user notifier at sign-in"),
     ("SKIP_ENROLL", "1: offline install, no server"),
     (
+        "GOLDENIMAGE",
+        "1: seal the template image at install without enrolling",
+    ),
+    (
+        "KEEPDATA",
+        "1: preserve %ProgramData%\\Palisade on uninstall",
+    ),
+    (
+        "ALLOWDOWNGRADE",
+        "1: permit downgrade when accompanied by a verified signed downgrade UNLOCK_TOKEN",
+    ),
+    (
+        "CONFIGFILE",
+        "path to a signature-verified bootstrap agent.toml envelope",
+    ),
+    (
+        "POLICY_BUNDLE",
+        "path to a signed offline policy bundle activated before service startup",
+    ),
+    ("TAGS", "comma-separated key=value device tags"),
+    (
+        "RELAYS",
+        "ordered comma-separated list of https:// relay URLs",
+    ),
+    (
+        "TELEMETRYLEVEL",
+        "telemetry verbosity: full, standard (default) or minimal",
+    ),
+    (
+        "LOGLEVEL",
+        "initial log level: error, warn, info, debug or trace",
+    ),
+    (
+        "ALLOWCUSTOMDIR",
+        "1: allow overriding the install directory via INSTALLDIR",
+    ),
+    (
+        "INSTALLDIR",
+        "custom install directory; refused unless ALLOWCUSTOMDIR=1",
+    ),
+    (
         "UNLOCK_TOKEN",
-        "break-glass unlock token, needed to upgrade, repair or remove an enrolled agent (#222); hidden from installer logs",
+        "break-glass unlock token, needed to upgrade, downgrade, repair or remove an enrolled agent (#222, #57); hidden from installer logs",
     ),
     (
         "ALLOW_UNINSTALL",
@@ -73,10 +126,25 @@ pub const PUBLIC_PROPERTIES: &[(&str, &str)] = &[
 ];
 
 /// Properties the installer must never write to its log.
-pub const HIDDEN_PROPERTIES: &[&str] = &["ENROLL_TOKEN", "UNLOCK_TOKEN", "ALLOW_UNINSTALL"];
+pub const HIDDEN_PROPERTIES: &[&str] = &[
+    "ENROLL_TOKEN",
+    "PROXYUSER",
+    "PROXYPASS",
+    "UNLOCK_TOKEN",
+    "ALLOW_UNINSTALL",
+];
 
 /// The values `MODE` accepts: the snake_case names of `palisade_core::Mode`.
 pub const MODES: &[&str] = &["disabled", "monitor", "audit", "learning", "enforce"];
+
+/// The values `TELEMETRYLEVEL` accepts.
+pub const TELEMETRY_LEVELS: &[&str] = &["full", "standard", "minimal"];
+
+/// The values `INITIALMODE` accepts.
+pub const INITIAL_MODES: &[&str] = &["audit", "inherit"];
+
+/// The values `LOGLEVEL` accepts.
+pub const LOG_LEVELS: &[&str] = &["error", "warn", "info", "debug", "trace"];
 
 /// The registry key the package writes its settings to, under `HKLM`, and
 /// the service name `palisade-agent` registers with. A test checks both
@@ -191,6 +259,30 @@ pub fn check_sources(wxs: &str) -> Vec<String> {
     for mode in MODES {
         if !wxs.contains(&format!("MODE = &quot;{mode}&quot;")) {
             problems.push(format!("{}: the MODE check must accept {mode}", SOURCES[0]));
+        }
+    }
+    for level in TELEMETRY_LEVELS {
+        if !wxs.contains(&format!("TELEMETRYLEVEL = &quot;{level}&quot;")) {
+            problems.push(format!(
+                "{}: the TELEMETRYLEVEL check must accept {level}",
+                SOURCES[0]
+            ));
+        }
+    }
+    for initial in INITIAL_MODES {
+        if !wxs.contains(&format!("INITIALMODE = &quot;{initial}&quot;")) {
+            problems.push(format!(
+                "{}: the INITIALMODE check must accept {initial}",
+                SOURCES[0]
+            ));
+        }
+    }
+    for level in LOG_LEVELS {
+        if !wxs.contains(&format!("LOGLEVEL = &quot;{level}&quot;")) {
+            problems.push(format!(
+                "{}: the LOGLEVEL check must accept {level}",
+                SOURCES[0]
+            ));
         }
     }
     for action in script_actions_before_removal(wxs) {
@@ -458,34 +550,56 @@ mod tests {
         let wxs = source(SOURCES[0]);
         let stash = r#"<CustomAction Id="StashEnrollToken" Directory="INSTALLFOLDER" Execute="deferred" Impersonate="no" Return="check" HideTarget="yes"
                   ExeCommand="&quot;[INSTALLFOLDER]palisade-agent.exe&quot; --stash-enroll-token=[ENROLL_TOKEN]" />"#;
+        let stash_proxy = r#"<CustomAction Id="StashProxyAuth" Directory="INSTALLFOLDER" Execute="deferred" Impersonate="no" Return="check" HideTarget="yes"
+                  ExeCommand="&quot;[INSTALLFOLDER]palisade-agent.exe&quot; &quot;--stash-proxy-auth=[PROXYUSER]:[PROXYPASS]&quot;" />"#;
         assert_eq!(wxs.matches(stash).count(), 1, "the token hand-over");
-        // A condition is never logged with the value.
+        assert_eq!(
+            wxs.matches(stash_proxy).count(),
+            1,
+            "the proxy auth hand-over"
+        );
+        // Conditions are never logged with the secret values.
         let condition = r#"Condition="ENROLL_TOKEN AND NOT (REMOVE ~= &quot;ALL&quot;)""#;
+        let proxy_condition =
+            r#"Condition="(PROXYUSER OR PROXYPASS) AND NOT (REMOVE ~= &quot;ALL&quot;)""#;
         assert_eq!(wxs.matches(condition).count(), 1);
-        // The unlock token (#222) is handed to the installed agent the same
-        // way: deferred, as SYSTEM, with its target hidden. ALLOW_UNINSTALL
-        // only feeds UNLOCK_TOKEN, through a property-to-property copy that
-        // logs neither value, and the conditions name it without its value.
+        assert_eq!(wxs.matches(proxy_condition).count(), 1);
+        // The unlock token (#222, #57) is handed to the installed agent the same
+        // way: with its target hidden. ALLOW_UNINSTALL only feeds UNLOCK_TOKEN,
+        // through a property-to-property copy that logs neither value, and the
+        // conditions name it without its value.
         let unlock_uninstall = r#"<CustomAction Id="UnlockForUninstall" Directory="INSTALLFOLDER" Execute="deferred" Impersonate="no" Return="check" HideTarget="yes"
                   ExeCommand="&quot;[INSTALLFOLDER]palisade-agent.exe&quot; --unlock-uninstall=[UNLOCK_TOKEN]" />"#;
+        let unlock_downgrade = r#"<CustomAction Id="AuthorizeDowngrade" Directory="INSTALLFOLDER" Execute="immediate" Return="check" HideTarget="yes"
+                  ExeCommand="&quot;[INSTALLFOLDER]palisade-agent.exe&quot; --unlock-downgrade=[UNLOCK_TOKEN]" />"#;
         let unlock_upgrade = r#"<CustomAction Id="UnlockForUpgrade" Directory="INSTALLFOLDER" Execute="immediate" Return="ignore" HideTarget="yes"
                   ExeCommand="&quot;[INSTALLFOLDER]palisade-agent.exe&quot; --unlock-stop=[UNLOCK_TOKEN]" />"#;
         let alias = r#"<SetProperty Action="UnlockTokenFromAllowUninstall" Id="UNLOCK_TOKEN" Value="[ALLOW_UNINSTALL]" After="AppSearch" Sequence="execute" Condition="NOT UNLOCK_TOKEN AND ALLOW_UNINSTALL" />"#;
-        let upgrade_condition = r#"Condition="UNLOCK_TOKEN AND NOT (REMOVE ~= &quot;ALL&quot;) AND (Installed OR WIX_UPGRADE_DETECTED)""#;
+        let upgrade_condition = r#"Condition="UNLOCK_TOKEN AND NOT (REMOVE ~= &quot;ALL&quot;) AND NOT PALISADE_DOWNGRADE_DETECTED AND (Installed OR WIX_UPGRADE_DETECTED)""#;
         for (what, text) in [
             ("UnlockForUninstall", unlock_uninstall),
+            ("AuthorizeDowngrade", unlock_downgrade),
             ("UnlockForUpgrade", unlock_upgrade),
             ("the ALLOW_UNINSTALL alias", alias),
             ("the upgrade unlock condition", upgrade_condition),
         ] {
             assert_eq!(wxs.matches(text).count(), 1, "{what}");
         }
-        let mut rest = wxs.replace(stash, "").replace(condition, "");
-        for text in [unlock_uninstall, unlock_upgrade, alias, upgrade_condition] {
+        let mut rest = wxs
+            .replace(stash, "")
+            .replace(stash_proxy, "")
+            .replace(condition, "")
+            .replace(proxy_condition, "");
+        for text in [
+            unlock_uninstall,
+            unlock_downgrade,
+            unlock_upgrade,
+            alias,
+            upgrade_condition,
+        ] {
             rest = rest.replace(text, "");
         }
-        // What is left is the declaration, plus the comment that documents
-        // the unlock properties (comments are never logged).
+        // What is left is the declaration, plus the comments (never logged).
         let rest = rest
             .split("<!--")
             .map(|chunk| chunk.split_once("-->").map_or(chunk, |(_, after)| after))
@@ -497,13 +611,45 @@ mod tests {
                 "{name} must only be declared"
             );
         }
-        // The flags are the agent's, and only these hand-overs hide their
+        // The flags are the agent's, and only these five hand-overs hide their
         // target.
         let agent = source("crates/palisade-agent/src/cli.rs");
         assert!(agent.contains(r#"const STASH_FLAG: &str = "--stash-enroll-token";"#));
+        assert!(agent.contains(r#"const STASH_PROXY_FLAG: &str = "--stash-proxy-auth";"#));
         assert!(agent.contains("--unlock-uninstall"));
+        assert!(agent.contains("--unlock-downgrade"));
         assert!(agent.contains("--unlock-stop"));
-        assert_eq!(wxs.matches("HideTarget=").count(), 3);
+        assert_eq!(wxs.matches("HideTarget=").count(), 5);
+    }
+
+    #[test]
+    fn issue_57_hooks_and_hardened_acls_are_wired() {
+        let wxs = source(SOURCES[0]);
+        // Default logging without extra-debug 'x' so hidden properties stay masked.
+        assert!(wxs.contains(r#"<Property Id="MsiLogging" Value="voicewarmup" />"#));
+        // Golden image seal, signed config import, offline policy staging.
+        assert!(wxs.contains(r#"Id="SealGoldenImage""#));
+        assert!(wxs.contains("--seal-image"));
+        assert!(wxs.contains(r#"Id="ImportBootstrapConfig""#));
+        assert!(wxs.contains("--import-config"));
+        assert!(wxs.contains(r#"Id="StageOfflinePolicy""#));
+        assert!(wxs.contains("--policy-import"));
+        // Best-effort deregistration + KEEPDATA-gated data purge on uninstall.
+        assert!(wxs.contains(r#"Id="DeregisterOnUninstall""#));
+        assert!(wxs.contains("--deregister-uninstall"));
+        assert!(wxs.contains(r#"Id="PurgeDataOnUninstall""#));
+        assert!(wxs.contains("--purge-data"));
+        assert!(wxs.contains(r#"NOT (KEEPDATA = &quot;1&quot;)"#));
+        // Downgrade detection + signed downgrade gate.
+        assert!(wxs.contains(r#"Property="PALISADE_DOWNGRADE_DETECTED""#));
+        assert!(wxs.contains(r#"Id="PreventDowngrade""#));
+        assert!(wxs.contains(r#"Id="AuthorizeDowngrade""#));
+        // Custom install directory gate + hardened SYSTEM/Administrators ACL.
+        assert!(wxs.contains(r#"Id="CheckCustomDir""#));
+        assert!(wxs.contains(r#"Action="SetCustomInstallFolder""#));
+        assert!(wxs.contains(
+            r#"<PermissionEx Sddl="O:SYG:SYD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)" />"#
+        ));
     }
 
     /// The lines of a PowerShell script that wrap `MsiQuery` in `@()`.

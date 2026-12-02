@@ -226,6 +226,8 @@ struct State {
     /// The next answers to check-ins, as (status, `Retry-After`); then
     /// success.
     checkin_failures: std::collections::VecDeque<(u16, Option<u32>)>,
+    /// Deregistered devices (#57).
+    deregistered: usize,
 }
 
 struct Server {
@@ -416,6 +418,26 @@ impl Server {
                     200,
                     "application/octet-stream",
                     self.pki.trust_sets[index].clone(),
+                )
+            }
+            l if l.starts_with("POST /v1/deregister ") => {
+                if !self.known(cert) {
+                    return problem(403, ErrorCode::DeviceRejected);
+                }
+                let req: palisade_proto::comms::DeregisterRequest =
+                    serde_json::from_slice(body).unwrap();
+                assert_eq!(req.reason.as_str(), "uninstall");
+                let mut s = self.state.lock().unwrap();
+                let already_revoked = s.deregistered > 0;
+                s.deregistered += 1;
+                (
+                    200,
+                    "application/json",
+                    serde_json::to_vec(&palisade_proto::comms::DeregisterResponse {
+                        device_id: HostId(uuid(DEVICE)),
+                        already_revoked,
+                    })
+                    .unwrap(),
                 )
             }
             l if l.starts_with("GET /v1/policy ") || l.starts_with("GET /v1/policy?base=") => {
@@ -2293,5 +2315,130 @@ async fn a_non_push_agent_activates_a_publication_on_its_next_ten_second_poll() 
     assert_eq!(env.server.state.lock().unwrap().check_ins.len(), 3);
     stop.send(()).unwrap();
     service.await.unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn deregister_best_effort_notifies_server_and_never_blocks_offline() {
+    use super::deregister::{DeregisterOutcome, deregister_best_effort};
+    use crate::tamper::state::{OpenSession, Redeemed, StateStore};
+    use palisade_proto::pki::unlock::Operation;
+    use std::time::Duration;
+
+    let env = start("GOODCODE1234").await;
+    let dir = data_dir("deregister-test");
+    let machine = Machine(Arc::new(MemoryProtector::new().unwrap()));
+
+    // 1. Unenrolled host returns NotEnrolled cleanly without touching the server.
+    let outcome = deregister_best_effort(
+        &dir,
+        Box::new(machine.clone()),
+        None,
+        None,
+        Vec::new(),
+        now(),
+        Duration::from_secs(2),
+    )
+    .await;
+    assert_eq!(outcome, DeregisterOutcome::NotEnrolled);
+
+    // Enrol the device.
+    let cfg = CommsConfig {
+        data_dir: dir.clone(),
+        enrol: Some(enrol_config(&env, "GOODCODE1234", env.server.pki.pin())),
+        proxy: None,
+        no_proxy: Vec::new(),
+    };
+    let _ = load_or_enrol(
+        &cfg,
+        Box::new(machine.clone()),
+        device_facts("deregister-host").unwrap(),
+        now(),
+    )
+    .await
+    .unwrap();
+
+    // 2. Without an active authorised uninstall session, deregistration is refused.
+    let tamper_store = StateStore::in_dir(&dir, Box::new(machine.clone())).unwrap();
+    let outcome = deregister_best_effort(
+        &dir,
+        Box::new(machine.clone()),
+        Some(&tamper_store),
+        None,
+        Vec::new(),
+        now(),
+        Duration::from_secs(2),
+    )
+    .await;
+    assert_eq!(outcome, DeregisterOutcome::Unauthorized);
+    assert_eq!(env.server.state.lock().unwrap().deregistered, 0);
+
+    // 3. Record an authorised uninstall session; online deregistration succeeds.
+    let t_now = now();
+    tamper_store
+        .update(|s| {
+            s.session = Some(OpenSession {
+                token: Redeemed {
+                    nonce: [7u8; 16],
+                    expires: t_now.unix_micros() + 3600 * 1_000_000,
+                },
+                ops: Operation::Uninstall.bit(),
+                max_micros: 3600 * 1_000_000,
+            });
+            Ok::<_, std::io::Error>(())
+        })
+        .unwrap();
+    let outcome = deregister_best_effort(
+        &dir,
+        Box::new(machine.clone()),
+        Some(&tamper_store),
+        None,
+        Vec::new(),
+        t_now,
+        Duration::from_secs(5),
+    )
+    .await;
+    assert_eq!(outcome, DeregisterOutcome::Deregistered);
+    assert_eq!(env.server.state.lock().unwrap().deregistered, 1);
+
+    // 4. A repeated online deregistration reports AlreadyRevoked.
+    let outcome = deregister_best_effort(
+        &dir,
+        Box::new(machine.clone()),
+        Some(&tamper_store),
+        None,
+        Vec::new(),
+        t_now,
+        Duration::from_secs(5),
+    )
+    .await;
+    assert_eq!(outcome, DeregisterOutcome::AlreadyRevoked);
+
+    // 5. When the server is offline/unreachable (a bound-and-closed port),
+    // best-effort deregistration returns OfflineOrFailed promptly without
+    // blocking uninstall.
+    let closed_port = {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.local_addr().unwrap().port()
+    };
+    let id_store = IdentityStore::new(&dir, Box::new(machine.clone()));
+    let mut offline_id = id_store.load().unwrap().unwrap();
+    offline_id.checkin_url = format!("https://127.0.0.1:{closed_port}");
+    let (_, dummy_pkcs8) = LeafKey::generate().unwrap();
+    id_store.save(&offline_id, &dummy_pkcs8).unwrap();
+    let outcome = deregister_best_effort(
+        &dir,
+        Box::new(machine.clone()),
+        Some(&tamper_store),
+        None,
+        Vec::new(),
+        t_now,
+        Duration::from_secs(2),
+    )
+    .await;
+    assert!(
+        matches!(outcome, DeregisterOutcome::OfflineOrFailed(_)),
+        "expected OfflineOrFailed, got {outcome:?}"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }

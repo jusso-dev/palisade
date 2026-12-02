@@ -80,6 +80,10 @@ pub enum UnlockError {
     Refused(RedeemError),
     /// No token was given, and the device is protected.
     NoToken,
+    /// A downgrade (`ALLOWDOWNGRADE=1`) requires an enrolled device with a
+    /// verified signed downgrade token; unsigned downgrades are always refused
+    /// (#57).
+    DowngradeRequiresSignedToken,
     /// The identity or state could not be read or written. Fails closed.
     Io(io::Error),
 }
@@ -90,6 +94,10 @@ impl fmt::Display for UnlockError {
             Self::Refused(e) => e.fmt(f),
             Self::NoToken => f.write_str(
                 "tamper protection is on: an unlock token is required (UNLOCK_TOKEN=...)",
+            ),
+            Self::DowngradeRequiresSignedToken => f.write_str(
+                "ALLOWDOWNGRADE=1 requires a verified signed downgrade token (UNLOCK_TOKEN=...) \
+                 against an enrolled device's trust set; unsigned downgrades are refused",
             ),
             Self::Io(e) => write!(f, "cannot check the unlock token: {e}"),
         }
@@ -108,6 +116,9 @@ impl From<io::Error> for UnlockError {
 /// enrolled. `now` is the wall clock (ADR 0018 rule 3: the floor and the
 /// redeemed list bound what a changed clock can do).
 ///
+/// [`Operation::Downgrade`] always requires a verified signed downgrade token
+/// even when the device is not enrolled (#57).
+///
 /// # Errors
 ///
 /// [`UnlockError`]; a refusal is also left as a notice in the state.
@@ -119,6 +130,9 @@ pub fn unlock(
     now: Timestamp,
 ) -> Result<Outcome, UnlockError> {
     let Some(device) = device? else {
+        if op == Operation::Downgrade {
+            return Err(UnlockError::DowngradeRequiresSignedToken);
+        }
         return Ok(Outcome::NotProtected);
     };
     let at = now.unix_micros();
@@ -136,7 +150,11 @@ pub fn unlock(
     store.update(|s| {
         if text.expose().is_empty() {
             blocked(s, NoticeKind::UninstallBlocked, 0);
-            return Ok(Err(UnlockError::NoToken));
+            return Ok(Err(if op == Operation::Downgrade {
+                UnlockError::DowngradeRequiresSignedToken
+            } else {
+                UnlockError::NoToken
+            }));
         }
         match redeem(s, text.expose(), &device, now, op) {
             Ok(_) => Ok(Ok(Outcome::Unlocked)),
@@ -151,6 +169,25 @@ pub fn unlock(
             }
         }
     })?
+}
+
+/// Whether `store` currently holds an open, unexpired break-glass session
+/// allowing `op` at `now`. Used by `--deregister-uninstall` so an enrolled
+/// device can only be deregistered after an authorised uninstall unlock.
+///
+/// # Errors
+///
+/// Any I/O or sealing error reading the protected break-glass state.
+pub fn has_authorized_session(
+    store: &StateStore,
+    op: Operation,
+    now: Timestamp,
+) -> io::Result<bool> {
+    let state = store.load()?;
+    let now_us = now.unix_micros();
+    Ok(state
+        .session
+        .is_some_and(|session| session.ops & op.bit() != 0 && session.token.expires > now_us))
 }
 
 /// The device this agent enrolled as, with its trust set accepted at `now`
