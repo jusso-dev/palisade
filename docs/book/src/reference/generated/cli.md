@@ -54,6 +54,78 @@ Options:
   -h, --help           Print help
 ```
 
+## `palisade-server capture-folder`
+
+```text
+Build an offline application report from a folder in a signed pal scan
+
+Usage: palisade-server capture-folder [OPTIONS] --key-sha256 <KEY_SHA256> --root <ROOT> --name <NAME> <SCAN>
+
+Arguments:
+  <SCAN>  Signed .palscan made with absolute scan paths
+
+Options:
+  -c, --config <PATH>
+          Path to the TOML configuration file [env: PALISADE_CONFIG=]
+      --key-sha256 <KEY_SHA256>
+          Scan key SHA-256 printed by pal for this archive
+      --root <ROOT>
+          Absolute application folder as it appeared on the scanning machine
+      --name <NAME>
+          Name for the application definition
+      --flat
+          Only capture files directly in the folder
+      --before <BEFORE>
+          Previous scan of the same folder and device, for a path-by-path comparison
+      --before-key-sha256 <BEFORE_KEY_SHA256>
+          Scan key SHA-256 printed by pal for the previous archive
+      --csv
+          Write just the change list as CSV
+  -h, --help
+          Print help
+```
+
+## `palisade-server capture-install`
+
+```text
+Attribute files in signed packaging scans to an observed installer instance
+
+Usage: palisade-server capture-install [OPTIONS] --key-sha256 <KEY_SHA256> --before <BEFORE> --before-key-sha256 <BEFORE_KEY_SHA256> --root <ROOT> --name <NAME> --events <EVENTS> --host-id <HOST_ID> --root-process <ROOT_PROCESS> --until <UNTIL> <SCAN>
+
+Arguments:
+  <SCAN>  Signed inventory taken after the session, using absolute paths
+
+Options:
+  -c, --config <PATH>
+          Path to the TOML configuration file [env: PALISADE_CONFIG=]
+      --key-sha256 <KEY_SHA256>
+          Scan key SHA-256 printed by pal for the post-install archive
+      --before <BEFORE>
+          Signed inventory of the same folder, completed before starting the installer
+      --before-key-sha256 <BEFORE_KEY_SHA256>
+          Scan key SHA-256 printed by pal for the pre-install archive
+      --root <ROOT>
+          Absolute installation folder covered by both inventories
+      --name <NAME>
+          Name of the captured application
+      --events <EVENTS>
+          Trusted canonical event export (JSON Lines, at most 32 MiB and 50000 records)
+      --host-id <HOST_ID>
+          Enrolled host ID of the packaging machine
+      --root-process <ROOT_PROCESS>
+          Installer instance from process.created, PID-creation_microseconds
+      --until <UNTIL>
+          Exclusive session end in UTC, before the final scan
+      --catalog-os-attr <OSATTR>
+          Include an unsigned catalog definition for the captured members with this Windows OSAttr
+      --rescan <RESCAN>
+          Later signed inventory of the same folder, for a member-by-member rescan
+      --rescan-key-sha256 <RESCAN_KEY_SHA256>
+          Pinned SHA-256 of the later scan key
+  -h, --help
+          Print help
+```
+
 ## `palisade-server version`
 
 ```text

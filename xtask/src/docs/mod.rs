@@ -104,6 +104,8 @@ pub const CLIS: &[(&str, &str, &[&[&str]])] = &[
             &[],
             &["serve"],
             &["check-config"],
+            &["capture-folder"],
+            &["capture-install"],
             &["version"],
             &["inventory-top"],
             &["migrate"],

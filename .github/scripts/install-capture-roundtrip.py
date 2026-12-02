@@ -130,6 +130,18 @@ def main():
         full = json.loads(replay(complete))
         assert {f["path"] for f in full["capture"]["files"]} == known
         assert full["unsigned_catalog"]["members"] == len(known)
+        # Before schema 1.9, starts identify their own process, but cannot
+        # establish a creator chain. Only the root's write can be attributed.
+        legacy = []
+        for event in complete:
+            process = event["process"].copy()
+            process.pop("creator_key", None)
+            legacy.append({**event, "process": process})
+        for minor in range(1, 9):
+            report = json.loads(replay({**e, "schema_version": f"1.{minor}.0"} for e in legacy))
+            assert [p["process_key"] for p in report["processes"]] == [root["process_key"]]
+            assert [f["path"] for f in report["capture"]["files"]] == ["billing.exe"]
+            assert any(g["path"] == "rates.dll" for g in report["unresolved"])
         der = base64.b64decode(full["unsigned_catalog"]["der_base64"], validate=True)
         for f in full["capture"]["files"]:
             hashes = f["identity"]["hashes"]["value"]
@@ -143,6 +155,7 @@ def main():
         for invalid, expected in [
             (events[1:], "missing exact root"),
             (events + [events[0]], "duplicate process creation identity"),
+            ([{**events[0], "schema_version": "1.8.0"}], "NewerThanVersion"),
             ([{**events[0], "host": {"name": "other-device", "id": HOST}}], "conflicts with the packaging device"),
         ]:
             log.write_text("".join(json.dumps(e) + "\n" for e in invalid))
@@ -174,7 +187,8 @@ def main():
         # A loader observation proves use of the DLL without a recorded write.
         dll_path = str(app / "rates.dll")
         dll = next(e for e in events if e.get("file", {}).get("path") == dll_path)
-        load = {**dll, "event_type": "library.decision", "category": "library", "outcome": "allowed", "action": "load"}
+        load = {**dll, "schema_version": "1.0.0", "event_type": "library.decision",
+                "category": "library", "outcome": "allowed", "action": "load"}
         load.pop("fim")
         without_dll = [e for e in events if e != dll]
         loaded = json.loads(replay(without_dll + [load]))

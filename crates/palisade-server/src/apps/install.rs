@@ -27,11 +27,13 @@ type Result<T> = std::result::Result<T, Box<dyn Error>>;
 pub(crate) struct InstallArgs {
     /// Signed inventory taken after the session, using absolute paths.
     scan: PathBuf,
+    /// Scan key SHA-256 printed by pal for the post-install archive.
     #[arg(long)]
     key_sha256: Sha256Hex,
     /// Signed inventory of the same folder, completed before starting the installer.
     #[arg(long)]
     before: PathBuf,
+    /// Scan key SHA-256 printed by pal for the pre-install archive.
     #[arg(long)]
     before_key_sha256: Sha256Hex,
     /// Absolute installation folder covered by both inventories.
