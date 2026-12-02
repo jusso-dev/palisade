@@ -218,6 +218,10 @@ impl Delivery {
         self.replay_through = None;
     }
 
+    pub(super) fn batch_events(&self) -> usize {
+        self.settings.batch_events.max(1)
+    }
+
     fn replay_count(&self, records: &[StoredRecord]) -> usize {
         self.replay_through.map_or(records.len(), |seq| {
             records.partition_point(|record| record.seq <= seq)
@@ -283,7 +287,7 @@ impl Delivery {
             if bulk_through.is_none() && !class.is_priority() {
                 continue;
             }
-            let max = self.settings.batch_events.max(1);
+            let max = self.batch_events();
             let mut events = match spool.pending(class, None, max, self.settings.batch_bytes) {
                 Ok(events) if events.is_empty() => continue,
                 Ok(events) => events,

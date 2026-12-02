@@ -1613,3 +1613,64 @@ segment started at sequence 21,867. Bulk eviction had begun before the first
 normal window opened. Intake also saturated during the run. All 165,049
 refusals and 1,551,504 accepted IDs missing after drain appear in the loss
 total. The slowest priority marker took 27.882 ms over five seconds.
+
+#### Opening a bulk window when a batch accumulates
+
+At `e32016043`, the configured batch size limited request contents. Only the
+normal timer made bulk records eligible for delivery. The worker now also
+opens a window through the current spool head after `batch_events` successful
+appends since the last window. This uses the existing append counter, adds
+no timer and leaves smaller bursts on their scheduled cadence. A failed
+upload suspends early windows until an ACK confirms progress. Each window
+uses the same priority selector, replay budget, pre-send sync, single
+in-flight batch and durable ACK path.
+
+The following consecutive 90-second trials used the same instrumented runner,
+128 MiB cap, 10,000 offers/s, 30-second interval and 2,000/s reconnect budget.
+Both accepted all 900,000 offers, with 10,000 offers in each second. The
+fixture timestamps its first validated bulk workload ID at the peer. At every
+10,000th offer it reads the worker's latest published loss and segment counts.
+Peak sampled bytes include the cutoff snapshot and can miss peaks between samples.
+
+| Measure | Timer only | Timer or full batch |
+| --- | ---: | ---: |
+| First bulk receipt from start of offers | 30.078 s | 0.141 s |
+| First sample with a nonzero loss counter | 23 s | None |
+| Peak sampled segment bytes | 127,473,296 | 2,852,450 |
+| Unique workload receipts at cutoff / after drain | 428,867 / 648,488 | 899,000 / 900,000 |
+| Missing offers / reported informational spool evictions | 251,512 / 251,512 | 0 / 0 |
+| Cutoff snapshot, pending / segment bytes | 218,891 / 126,958,115 | 251 / 1,171,030 |
+| Drain and graceful stop | 11.774 s | 0.233 s |
+| Priority markers received / offered | 90 / 90 | 90 / 90 |
+| Priority offer-to-peer p50 / p95 / maximum | 2,014.620 / 4,047.344 / 5,022.732 ms | 44.956 / 59.282 / 123.233 ms |
+| Whole-fixture user / system CPU | 18.072 / 8.343 s | 20.070 / 6.984 s |
+| Mean CPU / peak RSS | 25.94% / 362,807,296 bytes | 29.96% / 362,184,704 bytes |
+
+Both runs reconciled missing offers, agent loss counters and emitted loss
+reports exactly. Neither produced duplicate workload receipts, pending
+records on reopen or spool errors.
+
+The ten-minute repeat kept the same fixture settings. The peer received
+every accepted ID after drain. All remaining losses occurred at intake.
+
+| Measure | Timer or full batch, 600 s |
+| --- | ---: |
+| Offered / accepted / refused | 6,000,000 / 5,849,661 / 150,339 |
+| Min–max offers per one-second bucket | 10,000–10,000 |
+| First bulk receipt / first sample with a nonzero loss counter | 147 ms / 72 s |
+| Unique workload receipts at cutoff / after drain | 5,848,654 / 5,849,661 |
+| Cutoff snapshot, pending / segment bytes | 1 / 2,688,223 |
+| Peak sampled segment bytes / drain and graceful stop | 4,694,336 / 0.410 s |
+| Accepted IDs missing / reported informational spool evictions | 0 / 0 |
+| Missing offers / agent counter / emitted loss total | 150,339 / 150,339 / 150,339 |
+| Duplicate workload receipts / reopened records / spool errors | 0 / 0 / 0 |
+| Priority markers offered / accepted / received | 600 / 600 / 600 |
+| Priority offer-to-peer p50 / p95 / p99 / maximum | 40.266 / 110.963 / 1,588.827 / 4,285.613 ms |
+| Whole-fixture user / system CPU / wall time | 137.350 / 47.001 / 600.472 s |
+| Mean CPU / peak RSS | 30.70% of one logical CPU / 377,585,664 bytes |
+
+Against the preceding six-million-offer trial, accepted IDs missing after
+drain fell from 1,551,504 to zero. Total offer loss fell from 28.61% to
+2.51%. The 128 MiB cap still applied. This measures local delivery to the
+in-process mTLS peer. The cutoff receipt count and periodically published
+spool snapshot are separate observations.

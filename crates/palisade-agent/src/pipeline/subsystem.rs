@@ -535,6 +535,9 @@ struct Worker<C> {
     delivery: Delivery,
     runtime: tokio::runtime::Handle,
     pending: Option<PendingUpload>,
+    /// Successful appends at the last bulk window or reconnect ACK. A failed
+    /// upload disables size-triggered windows until a scheduled attempt succeeds.
+    spooled_at_bulk_window: Option<u64>,
     attachment: Option<(super::core::EventOwner, i64)>,
     last_tick: u64,
     uploader: Arc<dyn Uploader>,
@@ -556,6 +559,7 @@ impl<C: Clock> Worker<C> {
     fn run(mut self) {
         let mut last_upload = 0u64;
         let mut last_priority = 0u64;
+        let batch_events = self.delivery.batch_events() as u64;
         let priority_interval = u64::try_from(UPLOAD_INTERVAL.as_micros()).unwrap_or(u64::MAX);
         loop {
             let stopping = *self.stop.borrow() || self.stop.has_changed().is_err();
@@ -601,16 +605,23 @@ impl<C: Clock> Worker<C> {
                 u64::try_from(self.uploader.normal_interval().as_micros()).unwrap_or(u64::MAX);
             let normal_due = mono.saturating_sub(last_upload) >= full_interval;
             let priority_due = mono.saturating_sub(last_priority) >= priority_interval;
-            if normal_due || priority_due || self.pending.is_some() {
+            let spooled = self.pipeline.stats().spooled;
+            let size_due = self
+                .spooled_at_bulk_window
+                .is_some_and(|start| spooled.saturating_sub(start) >= batch_events);
+            if normal_due || size_due || priority_due || self.pending.is_some() {
                 if normal_due || priority_due {
                     last_priority = mono;
                 }
                 if normal_due {
                     last_upload = mono;
                 }
-                // A normal interval opens a finite bulk backlog. Offers arriving
-                // during replay belong to the next interval. Priority stays live.
-                let bulk_through = if normal_due {
+                // Open a finite window on time or after a batch of new appends.
+                // Size windows neither move the timers nor bypass replay limits.
+                let bulk_through = if normal_due || size_due {
+                    if self.spooled_at_bulk_window.is_some() {
+                        self.spooled_at_bulk_window = Some(spooled);
+                    }
                     self.pipeline.spool_mut().head().map(|(seq, _)| seq)
                 } else {
                     self.pending.as_ref().and_then(|p| p.bulk_through)
@@ -907,6 +918,11 @@ impl<C: Clock> Worker<C> {
         for d in &out.dropped {
             self.pipeline.spool_dropped(d);
         }
+        if !progress {
+            self.spooled_at_bulk_window = None;
+        } else if self.spooled_at_bulk_window.is_none() && out.acked.values().any(|n| *n > 0) {
+            self.spooled_at_bulk_window = Some(self.pipeline.stats().spooled);
+        }
         let rejected = out.rejected.values().copied().sum::<u64>();
         if rejected > 0 {
             let mut s = self.status.lock().unwrap_or_else(PoisonError::into_inner);
@@ -960,6 +976,9 @@ impl<C: Clock> Worker<C> {
                 reply,
                 bulk_through,
             });
+        }
+        if out.spool_error.is_some() {
+            self.spooled_at_bulk_window = None;
         }
         self.publish(Some(out.offline));
         Some(out)
@@ -1092,6 +1111,7 @@ impl<C: Clock + Clone + Send + Sync + std::fmt::Debug + 'static> Subsystem for E
                 delivery: Delivery::new(self.delivery),
                 runtime: tokio::runtime::Handle::current(),
                 pending: None,
+                spooled_at_bulk_window: Some(0),
                 attachment: None,
                 last_tick: self.clock.monotonic().0,
                 uploader: Arc::clone(&self.uploader),
@@ -1409,6 +1429,74 @@ mod tests {
         fn normal_interval(&self) -> Duration {
             self.interval
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn full_batch_opens_early_and_failed_upload_waits_for_normal_retry() {
+        use crate::pipeline::testing::{at, event};
+        use crate::pipeline::upload::Scripted;
+        use palisade_proto::events::{EventType, Outcome};
+
+        async fn wait_for(ready: impl Fn() -> bool) {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while !ready() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .unwrap();
+        }
+
+        let uploader = Arc::new(SlowIntervalUploader {
+            inner: Default::default(),
+            interval: Duration::from_secs(3600),
+        });
+        uploader.inner.script([Scripted::Fail]);
+        let clock = FixedTestClock {
+            utc: at(10).unix_micros(),
+            mono: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        };
+        let pipe = Arc::new(
+            EventPipeline::new(clock.clone(), None, uploader.clone()).with_delivery(
+                DeliverySettings {
+                    batch_events: 4,
+                    ..Default::default()
+                },
+            ),
+        );
+        let (ctx, control) = SubsystemContext::for_test();
+        let worker = tokio::spawn(pipe.clone().run(ctx));
+        control.wait_ready().await;
+        let offer = |i| {
+            assert!(
+                pipe.intake()
+                    .offer(event(EventType::ProcessCreated, Outcome::Info, i))
+            );
+        };
+        let settled = |spooled, pending| {
+            let (stats, spool) = pipe.stats();
+            stats.spooled == spooled && spool.total_pending() == pending
+        };
+        for i in 0..3 {
+            offer(i);
+        }
+        wait_for(|| settled(3, 3)).await;
+        assert!(uploader.inner.batches().is_empty());
+        offer(3);
+        wait_for(|| uploader.inner.batches().len() == 1).await;
+        for i in 4..14 {
+            offer(i);
+        }
+        wait_for(|| settled(14, 14)).await;
+        assert_eq!(uploader.inner.batches().len(), 1);
+        clock.mono.fetch_add(3_600_000_000, Ordering::Relaxed);
+        wait_for(|| settled(14, 0)).await;
+        for i in 14..18 {
+            offer(i);
+        }
+        wait_for(|| settled(18, 0)).await;
+        control.stop();
+        worker.await.unwrap().unwrap();
     }
 
     #[derive(Debug)]

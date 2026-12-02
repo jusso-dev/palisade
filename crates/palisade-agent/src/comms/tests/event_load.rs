@@ -22,6 +22,7 @@ pub(super) struct Receipts {
     seen: Vec<bool>,
     unique: usize,
     duplicates: usize,
+    first_bulk: Option<Instant>,
     priority: Vec<Option<Instant>>,
     reports: LossReports,
 }
@@ -68,6 +69,8 @@ impl Receipts {
                 self.unique += 1;
                 if id.is_multiple_of(RATE) {
                     self.priority[id / RATE] = Some(Instant::now());
+                } else if self.first_bulk.is_none() {
+                    self.first_bulk = Some(Instant::now());
                 }
             }
         }
@@ -103,19 +106,26 @@ fn template(priority: bool) -> Event {
 }
 
 struct Offers {
+    start: Instant,
+    peak_sampled_bytes: u64,
+    first_loss_sample_s: Option<u64>,
     accepted: Vec<bool>,
     buckets: Vec<usize>,
     priority: Vec<Instant>,
 }
 
-fn produce(intake: &crate::pipeline::intake::Intake, seconds: usize) -> Offers {
+fn produce(pipe: &EventPipeline<SystemClock>, seconds: usize) -> Offers {
+    let intake = pipe.intake();
     let (bulk, marker) = (template(false), template(true));
     let mut offers = Offers {
+        start: Instant::now(),
+        peak_sampled_bytes: 0,
+        first_loss_sample_s: None,
         accepted: Vec::with_capacity(RATE * seconds),
         buckets: vec![0; seconds],
         priority: Vec::with_capacity(seconds),
     };
-    let start = Instant::now();
+    let start = offers.start;
     for id in 0..RATE * seconds {
         // Ten offers per millisecond. Catch up after a scheduler delay only
         // inside the measurement window, never extend the deadline to drain debt.
@@ -140,6 +150,13 @@ fn produce(intake: &crate::pipeline::intake::Intake, seconds: usize) -> Offers {
         *count += 1;
         if priority {
             offers.priority.push(before);
+            let (stats, spool) = pipe.stats();
+            offers.peak_sampled_bytes = offers.peak_sampled_bytes.max(spool.bytes);
+            if stats.lost > 0 {
+                offers
+                    .first_loss_sample_s
+                    .get_or_insert(before.duration_since(start).as_secs());
+            }
         }
         if id != 0 && id.is_multiple_of(60 * RATE) {
             eprintln!(
@@ -169,6 +186,7 @@ async fn sustained_event_load() {
         seen: vec![false; target],
         unique: 0,
         duplicates: 0,
+        first_bulk: None,
         priority: vec![None; seconds],
         reports: LossReports::default(),
     });
@@ -192,7 +210,7 @@ async fn sustained_event_load() {
     let (ctx, control) = SubsystemContext::for_test();
     let worker = tokio::spawn(pipe.clone().run(ctx));
     control.wait_ready().await;
-    let offers = produce(&pipe.intake(), seconds);
+    let offers = produce(&pipe, seconds);
     let offered = offers.accepted.len();
     let accepted = offers.accepted.iter().filter(|&&a| a).count();
     let refused = offered - accepted;
@@ -279,6 +297,13 @@ async fn sustained_event_load() {
             .copied()
     };
     let priority_accepted = offers.accepted.iter().step_by(RATE).filter(|&&a| a).count();
+    eprintln!(
+        "first_bulk_receipt_ms={:?} peak_sampled_segment_bytes={} first_sample_with_loss_s={:?}",
+        peer.first_bulk
+            .map(|t| t.duration_since(offers.start).as_millis()),
+        offers.peak_sampled_bytes.max(cutoff.bytes),
+        offers.first_loss_sample_s,
+    );
     eprintln!(
         "window_s={seconds} target={target} offered={offered} unoffered={} accepted={accepted} refused={refused} min_offers_per_s={} max_offers_per_s={}",
         target - offered,
