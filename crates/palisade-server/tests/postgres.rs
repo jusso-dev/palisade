@@ -3663,8 +3663,60 @@ async fn inventory_top_backfills_ten_thousand_devices_and_a_hundred_thousand_has
         .fetch_one(tx.conn())
         .await
         .unwrap();
+    // One component per thousand hashes. Each of the ten base hosts has
+    // ten such components, spanning all three spread widths in the fixture.
+    let app_id = id(99);
+    sqlx::query(
+        "INSERT INTO palisade.application (tenant_id,id,name,source,confidence)
+                 VALUES ($1,$2,'Scale','manual',100)",
+    )
+    .bind(a)
+    .bind(app_id)
+    .execute(tx.conn())
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO palisade.application_member (tenant_id,application_id,sha256,role,confidence,version)
+        SELECT $1,$2,decode(lpad(to_hex(n),64,'0'),'hex'),'exe',100,'1'
+        FROM generate_series(0,99000,1000) n")
+        .bind(a).bind(app_id).execute(tx.conn()).await.unwrap();
+    let certificate = serde_json::json!({"tbs_hash_sha256":"ab".repeat(32)});
+    let identity = serde_json::json!({
+        "schema":"fileid.v1","library_version":"1.0.0",
+        "signing_state":{"status":"computed","value":{"state":"trusted",
+            "signer":{"leaf":certificate,"pca":certificate,"product_name":"Scale"}}},
+        "pe":{"status":"computed","value":{"version":{"file_version":"1"}}}
+    });
+    sqlx::query("INSERT INTO palisade.file_identity (tenant_id,sha256,lib_version,content,first_stored_micros)
+        SELECT tenant_id,sha256,'1.0.0',($2::jsonb || jsonb_build_object('content_sha256',encode(sha256,'hex')))::text,$3
+        FROM palisade.application_member WHERE tenant_id=$1 AND application_id=$4")
+        .bind(a).bind(identity).bind(as_of).bind(app_id).execute(tx.conn()).await.unwrap();
     for group in [None, Some(g)] {
         use sqlx::Row as _;
+        for dimension in ["application", "leaf", "pca"] {
+            let started = std::time::Instant::now();
+            let metrics = sqlx::query(include_str!("../src/enrol/file_metrics.sql"))
+                .bind(a)
+                .bind(group)
+                .bind([0xab_u8; 32].as_slice())
+                .bind(as_of)
+                .bind(dimension)
+                .bind(Some("Scale"))
+                .bind(app_id)
+                .fetch_one(tx.conn())
+                .await
+                .unwrap();
+            eprintln!(
+                "local {dimension} detail query ({group:?}): {:?}",
+                started.elapsed()
+            );
+            assert_eq!(metrics.get::<i64, _>("distinct_files"), 100);
+            assert_eq!(metrics.get::<i64, _>("distinct_versions"), 1);
+            assert_eq!(metrics.get::<i64, _>("present"), 30);
+            assert_eq!(
+                metrics.get::<serde_json::Value, _>("versions"),
+                serde_json::json!({"1":30})
+            );
+        }
         let mut digest = [0_u8; 32];
         digest[31] = 2;
         let started = std::time::Instant::now();
@@ -3673,6 +3725,9 @@ async fn inventory_top_backfills_ten_thousand_devices_and_a_hundred_thousand_has
             .bind(group)
             .bind(digest.as_slice())
             .bind(as_of)
+            .bind("file")
+            .bind(None::<&str>)
+            .bind(None::<Uuid>)
             .fetch_one(tx.conn())
             .await
             .unwrap();

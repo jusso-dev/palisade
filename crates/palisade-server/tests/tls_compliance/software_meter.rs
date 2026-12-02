@@ -70,7 +70,7 @@ async fn read(
 
 // Persist application membership the operator would have assigned. The journal
 // and file identities below enter through the authenticated agent listener.
-async fn application(db: &Database, tenant: TenantId, app: Uuid7, hashes: &[String]) {
+pub(super) async fn application(db: &Database, tenant: TenantId, app: Uuid7, hashes: &[String]) {
     let mut tx = db
         .tenant_tx(&TenantScope::one(uid(tenant.0)))
         .await

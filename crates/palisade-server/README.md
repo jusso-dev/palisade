@@ -798,9 +798,48 @@ uses indexed journal rows for that hash and device. If raw retention removes
 evidence needed to split a day, that window returns null. Whole-day aggregates
 and sequence receipts survive pruning. Counts saturate at the wire limit of
 an unsigned 64-bit integer. The existing inventory top-N and development
-prevalence routes keep their response formats. The development route also
-computes approval by group and publisher, product and application prevalence.
-These fields have no production prevalence report yet.
+prevalence routes keep their response formats. Per-group policy approval remains available in the development report.
+
+### Production publisher, product and application prevalence
+
+On the management HTTPS listener, send a JSON target to
+`POST /api/v1/analytics/prevalence` or
+`POST /api/v1/groups/{group}/analytics/prevalence`. The grants, observation
+windows, inventory semantics and tenant-only fields match the per-file report.
+
+| Target | JSON fields |
+| --- | --- |
+| Publisher | `"by":"publisher"`, `"certificate":"leaf"` or `"pca"`, `"tbs_sha256":"<64 hex digits>"` |
+| Publisher and product | The publisher fields plus `"product":"<exact product name>"` |
+| Application | `"by":"application"`, `"id":"<application UUID>"` |
+| File | `"by":"file"`, `"sha256":"<64 hex digits>"` |
+
+The certificate key is the SHA-256 of the leaf or PCA to-be-signed certificate
+from a computed, trusted repository signing state. Matching uses the requested
+certificate role. Display names, unsigned records and incomplete certificate
+keys supply no publisher attribution. A wire record containing text PostgreSQL
+cannot represent in JSONB (such as an escaped NUL) retains its raw identity
+with unknown report dimensions. Product uses the signer's product name
+with a fallback to the computed PE product name. Current repository identities
+and current #72 application membership classify historical observations. In a
+group report, each included hash must have a current copy or attributable
+history in that group. An empty match returns 404.
+
+Each host and reported SID counts once across matched hashes. Execution totals
+sum occurrences, and a partial day with insufficient evidence makes the whole
+window null. `device_count_executed_30d` reports hosts that used the target in
+30 days. `active_devices_present` counts hosts in the active fleet with a
+current copy.
+
+`distinct_files` counts matched hashes and `distinct_versions` counts their
+known versions. Publisher reports use the computed PE file version. Application
+reports use the stored member version, falling back to computed product version
+and then file version. `versions` maps each known version to distinct hosts
+with a current copy. A host with two versions counts once in each.
+`files_without_version` counts matched files lacking a version.
+`devices_without_version` counts hosts currently carrying any such file.
+Repository insertion supplies no sighting time, and a device's past execution
+supplies no current copy.
 
 ### Production software metering
 

@@ -76,6 +76,14 @@ pub(super) fn routes(service: Arc<EnrolService>, tokens: Arc<dyn TokenStore>) ->
                 get(super::file_metrics::report),
             )
             .route(
+                "/api/v1/groups/{group}/analytics/prevalence",
+                post(super::file_metrics::prevalence),
+            )
+            .route(
+                "/api/v1/analytics/prevalence",
+                post(super::file_metrics::prevalence),
+            )
+            .route(
                 "/api/v1/groups/{group}/analytics/meter",
                 post(super::meter::report),
             )

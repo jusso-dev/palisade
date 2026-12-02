@@ -1,4 +1,4 @@
-//! Production SHA-256 report from incremental enrolled-device observations.
+//! Production prevalence from incremental enrolled-device and repository evidence.
 use std::{collections::BTreeMap, sync::Arc};
 
 use axum::{
@@ -7,7 +7,7 @@ use axum::{
     http::{HeaderMap, StatusCode, header},
 };
 use palisade_proto::events::{Sha256Hex, Timestamp, Uuid7};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sqlx::types::{Json as DbJson, Uuid};
 
@@ -16,10 +16,42 @@ use crate::{db::TenantScope, problem::Problem, token::TokenStore};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Scope {
+pub(super) struct FileScope {
     group: Option<Uuid7>,
     sha256: Sha256Hex,
 }
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Scope {
+    group: Option<Uuid7>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum Certificate {
+    Leaf,
+    Pca,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(tag = "by", rename_all = "snake_case", deny_unknown_fields)]
+pub(super) enum Target {
+    File {
+        sha256: Sha256Hex,
+    },
+    Publisher {
+        certificate: Certificate,
+        tbs_sha256: Sha256Hex,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        product: Option<String>,
+    },
+    Application {
+        id: Uuid7,
+    },
+}
+
+type ReportState = (Arc<EnrolService>, Arc<dyn TokenStore>);
 
 #[derive(sqlx::FromRow)]
 struct Metrics {
@@ -37,6 +69,11 @@ struct Metrics {
     users: i64,
     runs7: Option<String>,
     runs30: Option<String>,
+    distinct_files: i64,
+    distinct_versions: i64,
+    files_without_version: i64,
+    versions: DbJson<BTreeMap<String, i64>>,
+    devices_without_version: i64,
 }
 
 fn unavailable(e: impl std::fmt::Display) -> Problem {
@@ -49,12 +86,40 @@ fn timestamp(at: i64) -> Result<Timestamp, Problem> {
 }
 
 pub(super) async fn report(
-    State((svc, tokens)): State<(Arc<EnrolService>, Arc<dyn TokenStore>)>,
-    Path(scope): Path<Scope>,
+    State(state): State<ReportState>,
+    Path(scope): Path<FileScope>,
     RawQuery(query): RawQuery,
     headers: HeaderMap,
 ) -> Result<Json<Value>, Problem> {
-    let hash = scope.sha256;
+    read(
+        state,
+        scope.group,
+        Target::File {
+            sha256: scope.sha256,
+        },
+        query,
+        headers,
+    )
+    .await
+}
+
+pub(super) async fn prevalence(
+    State(state): State<ReportState>,
+    Path(scope): Path<Scope>,
+    RawQuery(query): RawQuery,
+    headers: HeaderMap,
+    Json(target): Json<Target>,
+) -> Result<Json<Value>, Problem> {
+    read(state, scope.group, target, query, headers).await
+}
+
+async fn read(
+    (svc, tokens): ReportState,
+    group: Option<Uuid7>,
+    target: Target,
+    query: Option<String>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, Problem> {
     let now = svc.clock.now();
     let bearer = headers
         .get(header::AUTHORIZATION)
@@ -64,9 +129,7 @@ pub(super) async fn report(
         .verify_authorization_header(bearer, None, now)
         .map_err(|_| Problem::for_status(StatusCode::UNAUTHORIZED))?;
     if !caller.has_scope("analytics:tenant_read")
-        && !scope
-            .group
-            .is_some_and(|g| caller.has_scope(&format!("analytics:group_read:{g}")))
+        && !group.is_some_and(|g| caller.has_scope(&format!("analytics:group_read:{g}")))
     {
         return Err(Problem::for_status(StatusCode::FORBIDDEN));
     }
@@ -76,6 +139,32 @@ pub(super) async fn report(
     let DeviceStore::Postgres(pg) = &svc.store else {
         return Err(unavailable("Postgres required"));
     };
+    let (dimension, hash, product, application) = match &target {
+        Target::File { sha256 } => ("file", Some(sha256), None, None),
+        Target::Publisher {
+            certificate,
+            tbs_sha256,
+            product,
+        } => {
+            if product
+                .as_ref()
+                .is_some_and(|p| p.trim().is_empty() || p.contains('\0'))
+            {
+                return Err(Problem::for_status(StatusCode::BAD_REQUEST));
+            }
+            let kind = match certificate {
+                Certificate::Leaf => "leaf",
+                Certificate::Pca => "pca",
+            };
+            (kind, Some(tbs_sha256), product.as_deref(), None)
+        }
+        Target::Application { id } => (
+            "application",
+            None,
+            None,
+            Some(Uuid::from_bytes(*id.as_bytes())),
+        ),
+    };
     let tenant = Uuid::from_bytes(*caller.tenant.0.as_bytes());
     let mut tx = pg
         .db
@@ -84,9 +173,12 @@ pub(super) async fn report(
         .map_err(unavailable)?;
     let row: Metrics = sqlx::query_as(include_str!("file_metrics.sql"))
         .bind(tenant)
-        .bind(scope.group.map(|g| Uuid::from_bytes(*g.as_bytes())))
-        .bind(hash.as_bytes().as_slice())
+        .bind(group.map(|g| Uuid::from_bytes(*g.as_bytes())))
+        .bind(hash.map(|h| h.as_bytes().as_slice()))
         .bind(now.unix_micros())
+        .bind(dimension)
+        .bind(product)
+        .bind(application)
         .fetch_optional(tx.conn())
         .await
         .map_err(unavailable)?
@@ -102,19 +194,18 @@ pub(super) async fn report(
     #[expect(clippy::cast_precision_loss, reason = "fleet sizes remain below 2^52")]
     let pct =
         (row.active_devices > 0).then(|| 100.0 * row.present as f64 / row.active_devices as f64);
-    Ok(Json(json!({
-        "sha256": hash,
+    let mut report = json!({
         "as_of": now,
-        "group": scope.group,
+        "group": group,
         "device_count_present": row.present,
         "groups_present": row.groups,
         "active_devices": row.active_devices,
         "active_devices_present": row.active_copies,
         "prevalence_pct": pct,
-        "rare": scope.group.is_none().then_some(row.present <= 2),
-        "singleton": scope.group.is_none().then_some(row.present == 1),
+        "rare": group.is_none().then_some(row.present <= 2),
+        "singleton": group.is_none().then_some(row.present == 1),
         "first_seen": first,
-        "first_seen_tenant": scope.group.is_none().then_some(first).flatten(),
+        "first_seen_tenant": group.is_none().then_some(first).flatten(),
         "first_seen_device": first_devices,
         "last_seen": row.last_at.map(timestamp).transpose()?,
         "device_count_executed_1d": row.d1,
@@ -124,5 +215,17 @@ pub(super) async fn report(
         "user_count": row.users,
         "execution_count_7d": row.runs7.map(|v| v.parse::<u64>()).transpose().map_err(unavailable)?,
         "execution_count_30d": row.runs30.map(|v| v.parse::<u64>()).transpose().map_err(unavailable)?
-    })))
+    });
+    match target {
+        Target::File { sha256 } => report["sha256"] = json!(sha256),
+        _ => {
+            report["target"] = json!(target);
+            report["distinct_files"] = json!(row.distinct_files);
+            report["distinct_versions"] = json!(row.distinct_versions);
+            report["files_without_version"] = json!(row.files_without_version);
+            report["versions"] = json!(row.versions.0);
+            report["devices_without_version"] = json!(row.devices_without_version);
+        }
+    }
+    Ok(Json(report))
 }

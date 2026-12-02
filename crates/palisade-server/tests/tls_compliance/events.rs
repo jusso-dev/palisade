@@ -5,6 +5,8 @@ mod authored_replay;
 mod file_metrics;
 #[path = "inventory_propagation.rs"]
 mod inventory_propagation;
+#[path = "prevalence.rs"]
+mod prevalence;
 #[path = "recommendation_draft.rs"]
 mod recommendation_draft;
 #[path = "rule_hygiene.rs"]

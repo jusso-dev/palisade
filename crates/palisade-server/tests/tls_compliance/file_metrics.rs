@@ -233,12 +233,28 @@ async fn upgrading_file_metrics_preserves_only_dated_evidence() {
             VALUES ($1,$2,$3,sha256(convert_to($4,'UTF8')),'copy',decode(repeat($4,32),'hex'),'epoch'::timestamptz+$5::bigint*interval '1 microsecond',$6)")
             .bind(t).bind(d).bind(i64::from(generation)).bind(byte).bind(at).bind(direct).execute(tx.conn()).await.unwrap();
     }
+    let cert = "ab".repeat(32);
+    for (byte, extra) in [("cd", "valid"), ("ef", "unrepresentable \0")] {
+        let hash = byte.repeat(32);
+        let content = json!({"schema":"fileid.v1","content_sha256":hash,"library_version":"1.0.0","extra":extra,
+            "signing_state":{"status":"computed","value":{"state":"trusted","signer":{"leaf":{"tbs_hash_sha256":cert}}}}});
+        sqlx::query("INSERT INTO palisade.file_identity (tenant_id,sha256,lib_version,content,first_stored_micros)
+             VALUES ($1,decode($2,'hex'),'1.0.0',$3,$4)")
+            .bind(t).bind(hash).bind(content.to_string()).bind(at).execute(tx.conn()).await.unwrap();
+    }
     tx.commit().await.unwrap();
     f.migrate().await;
     let (running, stack, _) =
         start_with_db(&path, Arc::new(MutableClock::new(now)), Some(&db)).await;
     let all = token(&stack, tenant, "analytics:tenant_read".into());
     let read = async |byte: &str| report(&keys, admin, &byte.repeat(32), None, Some(&all)).await;
+    let target = json!({"by":"publisher","certificate":"leaf","tbs_sha256":cert});
+    let migrated = super::prevalence::read(&keys, admin, None, Some(&all), &target)
+        .await
+        .json();
+    assert_eq!(migrated["device_count_present"], 1);
+    assert_eq!(migrated["files_without_version"], 1);
+    assert_eq!(migrated.get("first_seen"), Some(&Value::Null));
     let runs = read("ab").await.json();
     assert_eq!(runs["execution_count_7d"], 73);
     assert_eq!(runs["first_seen_tenant"], json!(stamp(at - 3)));
