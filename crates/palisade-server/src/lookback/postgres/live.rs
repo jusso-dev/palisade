@@ -184,11 +184,18 @@ impl DecisionWindow {
         Ok(Ok(evidence))
     }
 
-    pub(crate) async fn live_evidence(
+    pub(crate) async fn current_evidence(
         &mut self,
         bundle: &PolicyBundle,
         now: Timestamp,
-    ) -> Result<Result<LiveEvidence, &'static str>, AnalysisError> {
+        devices_with_inventory: i64,
+    ) -> Result<Result<(LiveEvidence, inbox::Refresh), &'static str>, AnalysisError> {
+        if self.members.is_empty() {
+            return Ok(Err("active_group_members"));
+        }
+        if usize::try_from(devices_with_inventory).ok() != Some(self.members.len()) {
+            return Ok(Err("completed_device_inventory"));
+        }
         let tenant = uuid(self.tenant.0);
         let group = uuid(self.group);
         let since = now
@@ -215,8 +222,8 @@ impl DecisionWindow {
         if imports.iter().any(|i| i.key().is_none()) {
             return Ok(Err("discovery_file_identity"));
         }
-        let existing: Vec<Json<Item>> = sqlx::query_scalar(
-            "SELECT item FROM palisade.inbox_item WHERE tenant_id=$1 AND group_id=$2 ORDER BY key",
+        let existing: Vec<(Json<Item>, i64)> = sqlx::query_as(
+            "SELECT item, revision FROM palisade.inbox_item WHERE tenant_id=$1 AND group_id=$2 ORDER BY key",
         )
         .bind(tenant)
         .bind(group)
@@ -234,13 +241,41 @@ impl DecisionWindow {
         .map_err(storage)?;
         let devices = self.members.clone();
         let group = self.group;
+        let tenant_id = self.tenant;
         let policy = bundle
             .validate()
             .map_err(|_| AnalysisError::Policy("invalid inbox policy".into()))?;
         let library = BundleSets::new(bundle);
         tokio::task::spawn_blocking(move || {
             let mut ids = Ids::new(now);
-            let apps = grouping::group(&evidence, &apps, &mut || ids.next());
+            let stored_ids: BTreeSet<_> = apps.iter().map(|a| a.id).collect();
+            let mut apps = grouping::group(&evidence, &apps, &mut || ids.next());
+            for app in &mut apps.applications {
+                if !stored_ids.contains(&app.id) {
+                    // New components have sorted usable grouping keys. Components sharing a
+                    // key and shared-runtime class are joined by the grouper. Reuse the
+                    // same scoped subject across scans without writing tenant-wide apps.
+                    let key = app
+                        .keys
+                        .first()
+                        .ok_or_else(|| storage("missing grouping key"))?;
+                    let bytes = serde_json::to_vec(&(
+                        "inbox-app",
+                        tenant_id,
+                        group,
+                        app.shared_component,
+                        key,
+                    ))
+                    .map_err(storage)?;
+                    let digest = palisade_proto::policy_bundle::content_hash(&bytes);
+                    let mut id = [0u8; 16];
+                    id[6..].copy_from_slice(&digest.as_bytes()[..10]);
+                    id[6] = 0x70 | (id[6] & 0x0f);
+                    id[8] = 0x80 | (id[8] & 0x3f);
+                    app.id = Uuid7::from_bytes(id)
+                        .ok_or_else(|| storage("invalid projected application ID"))?;
+                }
+            }
             let scope = Scope {
                 group: Some(group),
                 devices: Some(devices.clone()),
@@ -257,7 +292,13 @@ impl DecisionWindow {
             if scan.coverage.executions != evidence.executions.len() as u64 {
                 return Ok(Err("execution_file_identity"));
             }
-            let existing: Vec<_> = existing.into_iter().map(|i| i.0).collect();
+            let existing = existing
+                .into_iter()
+                .map(|(Json(mut item), revision)| {
+                    item.revision = u64::try_from(revision).map_err(storage)?;
+                    Ok(item)
+                })
+                .collect::<Result<Vec<_>, AnalysisError>>()?;
             let reviews: Vec<_> = reviews.into_iter().map(|i| i.0).collect();
             let changes = inbox::refresh(
                 &existing,
@@ -271,11 +312,14 @@ impl DecisionWindow {
             if ids.failed {
                 return Err(storage("fresh projection ID unavailable"));
             }
-            let unresolved = projected_counts(existing, changes, &evidence, &devices);
-            Ok(Ok(LiveEvidence {
-                coverage: scan.coverage,
-                unresolved,
-            }))
+            let unresolved = projected_counts(&existing, &changes, &evidence, &devices);
+            Ok(Ok((
+                LiveEvidence {
+                    coverage: scan.coverage,
+                    unresolved,
+                },
+                changes,
+            )))
         })
         .await
         .map_err(storage)?

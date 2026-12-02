@@ -64,6 +64,10 @@ pub(super) fn routes(service: Arc<EnrolService>, tokens: Arc<dyn TokenStore>) ->
     let routes = if matches!(&service.store, DeviceStore::Postgres(_)) {
         policy
             .route(
+                "/api/v1/groups/{group}/inbox/refresh",
+                post(super::readiness::refresh_inbox),
+            )
+            .route(
                 "/api/v1/groups/{group}/analytics/hygiene",
                 get(super::hygiene::report),
             )

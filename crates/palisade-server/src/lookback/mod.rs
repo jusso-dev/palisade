@@ -375,6 +375,13 @@ pub fn unresolved_triage_by_device(
     items: &[inbox::Item],
     evidence: &Evidence,
 ) -> BTreeMap<HostId, u64> {
+    unresolved_items(items, evidence)
+}
+
+pub(crate) fn unresolved_items<'a>(
+    items: impl IntoIterator<Item = &'a inbox::Item>,
+    evidence: &Evidence,
+) -> BTreeMap<HostId, u64> {
     let mut file_devices: BTreeMap<palisade_proto::events::Sha256Hex, BTreeSet<HostId>> =
         BTreeMap::new();
     for (sha, sightings) in &evidence.sightings {

@@ -577,25 +577,22 @@ pub(crate) async fn readiness_snapshot(
     )
     .map_err(|e| Box::new(problem(StatusCode::CONFLICT, e.to_string())))?;
     let (existing, changes) = project_refresh(s, &scan, &Escalation::default(), now).await?;
-    let counts = projected_counts(existing, changes, &evidence, devices);
+    let counts = projected_counts(&existing, &changes, &evidence, devices);
     Ok((scan.coverage, counts))
 }
 
 pub(crate) fn projected_counts(
-    existing: Vec<Item>,
-    changes: super::Refresh,
+    existing: &[Item],
+    changes: &super::Refresh,
     evidence: &Evidence,
     devices: &BTreeSet<HostId>,
 ) -> BTreeMap<HostId, u64> {
     let items: BTreeMap<_, _> = existing
-        .into_iter()
-        .chain(changes.items)
+        .iter()
+        .chain(&changes.items)
         .map(|item| (item.id, item))
         .collect();
-    let mut counts = crate::lookback::unresolved_triage_by_device(
-        &items.into_values().collect::<Vec<_>>(),
-        evidence,
-    );
+    let mut counts = crate::lookback::unresolved_items(items.into_values(), evidence);
     counts.retain(|device, _| devices.contains(device));
     counts
 }

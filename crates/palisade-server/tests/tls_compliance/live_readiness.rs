@@ -105,6 +105,9 @@ async fn ignore(db: &Database, tenant: TenantId, group: Uuid7, n: u128, event: &
         .unwrap();
 }
 
+#[path = "triage_coverage.rs"]
+mod triage_coverage;
+
 #[path = "optional_readiness.rs"]
 mod optional_readiness;
 
@@ -115,14 +118,28 @@ fn audit_base(
     version: u64,
     now: Timestamp,
 ) -> (palisade_server::enrol::store::Published, Value) {
+    let mut draft = json!({"schema_version":"1.0.0",
+        "policy":{"id":group, "name":"Pilot", "revision":version, "mode":"audit"}});
+    let base = signed_document(stack, tenant, group, version, now, &draft);
+    draft["policy"]["mode"] = json!("enforce");
+    draft["policy"]["revision"] = json!(version + 1);
+    (base, draft)
+}
+
+fn signed_document(
+    stack: &ProductionEnrol,
+    tenant: TenantId,
+    group: Uuid7,
+    version: u64,
+    now: Timestamp,
+    draft: &Value,
+) -> palisade_server::enrol::store::Published {
     use palisade_policy::{
         bundle::{Body, Header, PolicyBundle, SourceRevisions, Target, TargetScope},
         model::PolicyDocument,
     };
     use palisade_proto::policy_bundle::content_hash;
     use palisade_server::enrol::store::Published;
-    let mut draft = json!({"schema_version":"1.0.0",
-        "policy":{"id":group, "name":"Pilot", "revision":version, "mode":"audit"}});
     let doc: PolicyDocument = serde_json::from_value(draft.clone()).unwrap();
     let source = SourceRevisions {
         policies: vec![(doc.policy.id, version)],
@@ -141,14 +158,11 @@ fn audit_base(
     )
     .to_bytes()
     .unwrap();
-    let base = Published {
+    Published {
         version,
         bundle_hash: content_hash(&bytes),
         envelope: stack.authority.sign_policy(&bytes).unwrap().into(),
-    };
-    draft["policy"]["mode"] = json!("enforce");
-    draft["policy"]["revision"] = json!(version + 1);
-    (base, draft)
+    }
 }
 
 #[tokio::test]

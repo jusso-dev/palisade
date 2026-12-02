@@ -1279,6 +1279,35 @@ Starting with an empty policy, grouping and triage produced 465 applications and
 The test selected 50 applications in the low inbox priority band, covering 106 files. This band measures triage priority. The capture supplies no catalogue risk assessment for these grouped subjects.
 Every recommendation hit the low-evidence and unavailable-simulation guardrails. After two test reviewers approved each held item, one test policy revision explicitly decided all 50 applications. The readiness report contained 50 of 476 subjects decided and 426 unmanaged. A separate test revision explicitly denied the remaining 426 subjects by hash. All 653 files and all 476 subjects then had explicit policy decisions. Readiness reported 100% application coverage and zero ready devices. The image supplied zero execution events. Every policy decision in this scenario is simulated.
 
+### Production group triage coverage (#79, #71)
+
+With `PALISADE_TEST_DATABASE_ADMIN_URL` set to disposable PostgreSQL 16 or newer, run
+`cargo test --locked -p palisade-server --test tls_compliance group_triage_coverage`.
+The fixture seeds a signed Audit policy and enrolls devices through the production TLS listeners.
+The devices upload inventory and file identities over mTLS. A scoped operator calls
+`POST /api/v1/groups/{group}/inbox/refresh` to persist triage and
+`POST /api/v1/groups/{group}/readiness/reports` to save each observation.
+
+| Fixture subject | Initial decision | Decision after inventory delta |
+| --- | --- | --- |
+| Alpha, two executables in one install root | Main allowed by hash, helper unresolved | Helper allowed by explicit path rule |
+| Beta, one executable | Allowed by hash | Allowed |
+| Gamma, one executable | Denied by hash | Denied |
+| Delta, one standalone executable | Unresolved | Denied by explicit path rule |
+
+Initially **2 of 4 subjects (50%)** and **3 of 5 files (60%)** have explicit decisions.
+The target device then reports fixed-volume, non-writable locations for the helper and Delta.
+Refresh resolves both open items and records their rule IDs. The next saved report has
+**4 of 4 subjects (100%)**, **5 of 5 files**, two denied subjects and zero unresolved items.
+The application denominator counts each grouped application and each fallback subject once.
+The separate top-level report field `coverage` measures the share of replayed events allowed
+by an explicit rule. With zero events it is 0.0 and readiness is `insufficient_data`.
+
+The test checks sibling inventory isolation, a foreign tenant's identity for the same hash,
+incomplete inventory, missing identity after full coverage, atomic audit failure and retry.
+Earlier report IDs retain their original contents. This is a constructed integration fixture
+with a seeded policy. Customer pilot coverage and operator policy-authoring outcomes remain unmeasured.
+
 ### Recommendation review acceptance (#75)
 
 The held-out inventory test above also runs opt-in auto-apply on the 50 reviewed

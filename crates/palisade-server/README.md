@@ -1054,6 +1054,15 @@ bearer token. Group reads require `inbox:read`, and refresh and actions require 
 Action history records the operator associated with the verified token. The development
 server writes a private `inbox-admin.token` in its state directory for the `pal inbox` CLI.
 
+On the PostgreSQL-backed production admin listener, send an empty
+`POST /api/v1/groups/{group}/inbox/refresh` with `inbox:group_write:{group}`
+or `inbox:tenant_write`. The response includes current group coverage and the
+number of items opened and resolved. The server checks the signed policy,
+active membership, completed device inventories and file identities in one
+database snapshot and commits item revisions and audit history together.
+Incomplete evidence returns 409. Group readiness uses the same projection
+when saving its immutable report. [Production coverage fixture](../../docs/testing.md#production-group-triage-coverage-79-71).
+
 Submit `{"items":["<item-id>"],"action":{"type":"open_ticket"},"reason":"Investigate installation"}`
 to `POST /api/v1/inbox/actions` with an `inbox:write` bearer. Add `"preview":true`
 to inspect the request before saving. Each accepted item returns status 202 and
