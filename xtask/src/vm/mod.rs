@@ -125,6 +125,11 @@ pub const SCENARIOS: &[Scenario] = &[
         &["upgrade"],
     ),
     scenario(
+        "installer-learning",
+        "Verify installed MSI and per-user payloads against signed-window learning events (#70)",
+        &["check-in"],
+    ),
+    scenario(
         "uninstall",
         "Remove the package; the service and the program files are gone",
         &["install"],

@@ -534,6 +534,7 @@ fn installed_pal() -> PathBuf {
 }
 
 struct Run<'a> {
+    root: &'a Path,
     opts: &'a Options,
     current: PathBuf,
     next: PathBuf,
@@ -550,7 +551,7 @@ struct Run<'a> {
 }
 
 impl<'a> Run<'a> {
-    fn prepare(root: &Path, opts: &'a Options) -> Result<Self, String> {
+    fn prepare(root: &'a Path, opts: &'a Options) -> Result<Self, String> {
         let logs = opts.out.join("logs");
         std::fs::create_dir_all(&logs)
             .map_err(|e| format!("cannot create {}: {e}", logs.display()))?;
@@ -562,6 +563,7 @@ impl<'a> Run<'a> {
         };
         let server = start_server(exe, &opts.out)?;
         Ok(Self {
+            root,
             opts,
             current,
             next,
@@ -869,6 +871,41 @@ impl<'a> Run<'a> {
                     Ok(())
                 } else {
                     Err(format!("the corpus command exited {status}"))
+                }
+            }
+            "installer-learning" => {
+                if !self.opts.scenarios.iter().any(|s| s == name)
+                    && !std::env::var("PALISADE_TEST_INSTALLER_LEARNING").is_ok_and(|v| v == "true")
+                {
+                    return Err("skip: select installer-learning or enable the ETW pilot".into());
+                }
+                let wix = crate::dist::msi::ensure_wix(&crate::dist::target_dir(self.root)?)?;
+                let device = server_log(&self.server)
+                    .and_then(|log| super::enrolled_device_id(&log))
+                    .ok_or("missing enrolled service identity")?;
+                let status = Command::new("python.exe")
+                    .arg("-I")
+                    .arg(self.root.join(".github/scripts/installer-learning.py"))
+                    .arg("--wix")
+                    .arg(wix)
+                    .arg("--port")
+                    .arg(self.server.admin_port.to_string())
+                    .arg("--ca")
+                    .arg(self.server.dir.join("root.crt"))
+                    .arg("--server-log")
+                    .arg(&self.server.log)
+                    .arg("--events")
+                    .arg(&self.server.events)
+                    .arg("--device")
+                    .arg(device)
+                    .arg("--out")
+                    .arg(self.opts.out.join("installer-learning.json"))
+                    .status()
+                    .map_err(|e| format!("cannot run installer learning fixture: {e}"))?;
+                if status.success() {
+                    Ok(())
+                } else {
+                    Err(format!("installer learning fixture exited {status}"))
                 }
             }
             "uninstall" => {

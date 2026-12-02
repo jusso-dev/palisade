@@ -404,7 +404,7 @@ fn run(mut command: Command, what: &str) -> Result<(), String> {
 
 /// The path of `wix.dll` in the pinned toolset, downloading and verifying
 /// it first if needed.
-fn ensure_wix(target_dir: &Path) -> Result<PathBuf, String> {
+pub(crate) fn ensure_wix(target_dir: &Path) -> Result<PathBuf, String> {
     let dir = target_dir.join("wix").join(WIX_VERSION);
     let dll = dir.join("tools").join("net6.0").join("any").join("wix.dll");
     let stamp = dir.join(".verified");

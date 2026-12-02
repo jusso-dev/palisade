@@ -1,0 +1,239 @@
+"""Qualify scoped installer writes using the enrolled Windows service and loopback dev server (#70)."""
+
+import argparse
+import csv
+from datetime import datetime, timedelta, timezone
+import hashlib
+import json
+import ntpath
+import os
+from pathlib import Path
+import re
+import shutil
+import ssl
+import subprocess
+import sys
+import tempfile
+import time
+from urllib.request import Request, urlopen
+import uuid
+
+
+def digest(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def path_key(path):
+    return ntpath.normcase(path.removeprefix("\\\\?\\")).rstrip("\\")
+
+
+def utc(text):
+    return datetime.fromisoformat(text.replace("Z", "+00:00"))
+
+
+def records(stream):
+    """Consume complete JSONL records, leaving a concurrent partial append for the next poll."""
+    while True:
+        start = stream.tell()
+        line = stream.readline()
+        if not line.endswith(b"\n"):
+            stream.seek(start)
+            return
+        yield json.loads(line)
+
+
+def build_sample(work, wix, tag):
+    # Harmless, distinct PEs. Never execute any installed payload.
+    for role in ("machine", "user", "outside"):
+        source = work / f"{role}.rs"
+        source.write_text(f'fn main() {{ println!("{tag}-{role}"); }}')
+        subprocess.run(["rustc", "-C", "debuginfo=0", "-o", work / f"{role}.exe", source], check=True, timeout=90)
+    source = work / "fixture.wxs"
+    source.write_text(f'''<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package Name="{tag}" Manufacturer="Palisade Tests" Version="1.0.0" Scope="perMachine" Compressed="yes" UpgradeCode="{uuid.uuid4()}">
+    <MediaTemplate EmbedCab="yes" />
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="InstallDir" Name="{tag}">
+        <Component Id="Payload" Guid="*"><File Source="machine.exe" KeyPath="yes" /></Component>
+      </Directory>
+    </StandardDirectory>
+    <Feature Id="Main"><ComponentRef Id="Payload" /></Feature>
+  </Package>
+</Wix>''')
+    msi = work / "fixture.msi"
+    subprocess.run(["dotnet", wix, "build", "-arch", "x64", "-o", msi, source],
+                   cwd=work, check=True, timeout=90)
+    return msi
+
+
+def learning_policy(roots, writers):
+    now = datetime.now(timezone.utc).replace(microsecond=0)
+    window = {"mode": "learning", "from": now.isoformat(),
+              "until": (now + timedelta(minutes=20)).isoformat(), "reason": "Hosted installer qualification"}
+    scope = {"paths": [str(root / "*") for root in roots],
+             "processes": [{"path": str(path), "descendants": True} for path in writers]}
+    return {"schema_version": "1.0.0", "rule_sets": [], "policy": {
+        "id": "019a0000-0000-7000-8000-0000000000d1", "name": "Installer learning qualification",
+        "revision": 2, "mode": "audit", "rule_sets": [],
+        "mode_options": {"time_box": window, "learning": scope}}}
+
+
+def activate(args, roots, writers):
+    policy = learning_policy(roots, writers)
+    window = policy["policy"]["mode_options"]["time_box"]
+    request = Request(f"https://localhost:{args.port}/dev/v1/policy",
+                      data=json.dumps(policy).encode(), headers={"Content-Type": "application/json"})
+    with urlopen(request, context=ssl.create_default_context(cafile=args.ca), timeout=30) as reply:
+        published = json.load(reply)
+    bundle = published["bundle_hash"]
+    revision = policy["policy"]["revision"]
+    if published["policy_version"] != revision or not re.fullmatch("[0-9a-f]{64}", bundle):
+        raise RuntimeError("Unexpected signed policy publication receipt")
+    deadline = time.monotonic() + 300
+    with args.server_log.open("rb") as log:
+        while time.monotonic() < deadline:
+            for record in records(log):
+                fields = record.get("fields", record)
+                if (fields.get("event") == "agent.checkin" and fields.get("device") == args.device
+                        and fields.get("policy_version") == revision
+                        and fields.get("bundle_hash") == f"Some(Hex({bundle}))"
+                        and fields.get("signature_mode") == "Some(Enforce)"):
+                    return {"revision": revision, "bundle_hash": bundle, "device": args.device,
+                            "from": window["from"], "until": window["until"]}
+            time.sleep(2)
+    raise RuntimeError("Installed service did not report the signed bundle under signature enforcement")
+
+
+def evaluate(events, installed, policy, writers, sid):
+    """Compare authenticated uploads with independently hashed destinations."""
+    expected = {path_key(f["path"]): role for role, f in installed.items()}
+    observed = {role: [] for role in installed}
+    unexpected = []
+    for event in events:
+        if event.get("event_type") != "learning.item" or event["host"]["id"] != policy["device"]:
+            continue
+        item = event["learning"]
+        if item.get("window_revision") != policy["revision"]:
+            continue
+        file = event["file"]
+        role = expected.get(path_key(file.get("path_normalised", "")))
+        if role is None:
+            unexpected.append(event["event_id"])
+            continue
+        ancestry = item.get("ancestry", [])
+        first_seen = utc(item["first_seen"])
+        actual_hash = file.get("hashes", {}).get("sha256")
+        user = event.get("user", {}).get("sid")
+        matches = (role in writers and installed[role]["sha256"] is not None
+                   and actual_hash == installed[role]["sha256"] == installed[role]["source_sha256"]
+                   and file.get("object_type") == "executable"
+                   and event.get("mode") == "learning" and item["status"] == "learned"
+                   and item.get("written_by_window_process") is True and ancestry
+                   and path_key(ancestry[0]) == path_key(str(writers[role]))
+                   and utc(policy["from"]) <= first_seen < utc(policy["until"])
+                   and (role != "machine" or item["location"] in ("protected", "protected_writable"))
+                   and (role != "user" or (user == sid and item.get("location") == "per_user_programs"
+                                            and item.get("learn_as") == "hash_or_publisher")))
+        observed[role].append({"event_id": event["event_id"], "sha256": actual_hash,
+                               "path": file.get("path_normalised"), "writer": next(iter(ancestry), None),
+                               "sid": user, "learning": item, "matches": bool(matches)})
+    results = {}
+    for role, identity in installed.items():
+        if identity["sha256"] is None or identity["sha256"] != identity["source_sha256"]:
+            status = "unresolved_install"
+        elif role == "outside":
+            status = "unexpected_capture" if observed[role] else "no_capture_observed"
+        elif not observed[role]:
+            status = "missing_observation"
+        else:
+            status = "captured" if all(row["matches"] for row in observed[role]) else "unresolved_observation"
+        results[role] = {**identity, "status": status, "items": observed[role]}
+    return {"policy": policy, "files": results, "unexpected_event_ids": unexpected}
+
+
+def passed(report):
+    return (not report["unexpected_event_ids"] and all(
+        report["files"][role]["status"] == status
+        for role, status in (("machine", "captured"), ("user", "captured"), ("outside", "no_capture_observed"))))
+
+
+def qualify(args, work):
+    tag = "PalisadeLearning-" + uuid.uuid4().hex
+    machine_root = Path(os.environ["ProgramFiles"]) / tag
+    user_root = Path(os.environ["LOCALAPPDATA"]) / "Programs" / tag
+    paths = {"machine": machine_root / "machine.exe", "user": user_root / "user.exe",
+             "outside": user_root / "outside.exe"}
+    system = Path(os.environ["WINDIR"]) / "System32"
+    writers = {"machine": system / "msiexec.exe", "user": system / "WindowsPowerShell/v1.0/powershell.exe"}
+    sid = next(csv.reader(subprocess.check_output(["whoami.exe", "/user", "/fo", "csv", "/nh"],
+                                                  text=True).splitlines()))[1]
+    msi = build_sample(work, args.wix, tag)
+    # An MSI server left over from the agent setup started before the learning window.
+    # Let SCM start a new writer for this fixture on the disposable runner.
+    subprocess.run([writers["user"], "-NoProfile", "-NonInteractive", "-Command",
+                    "Stop-Service msiserver -ErrorAction Stop"], check=True, timeout=60)
+    policy = activate(args, (machine_root, user_root), writers.values())
+    if user_root.exists() or machine_root.exists():
+        raise RuntimeError("Fixture install directory already exists")
+    installed_msi = False
+    try:
+        subprocess.run([writers["machine"], "/i", msi, "/qn", "/norestart"], check=True, timeout=120)
+        installed_msi = True
+        # Install as the current user, resolving the destination with the user's known folder.
+        install_user = """
+$ErrorActionPreference = 'Stop'
+$dir = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) ('Programs/' + $env:FIXTURE_NAME)
+[void][IO.Directory]::CreateDirectory($dir)
+[IO.File]::Copy($env:FIXTURE_SOURCE, (Join-Path $dir 'user.exe'))
+Start-Sleep -Seconds 2
+"""
+        subprocess.run([writers["user"], "-NoProfile", "-NonInteractive", "-Command", install_user],
+                       env={**os.environ, "FIXTURE_NAME": tag, "FIXTURE_SOURCE": str(work / "user.exe")},
+                       check=True, timeout=45)
+        # A fresh, unscoped process writes a distinct PE beside the per-user application.
+        subprocess.run([sys.executable, "-I", "-c",
+                        "import shutil,sys; shutil.copyfile(sys.argv[1], sys.argv[2])",
+                        work / "outside.exe", paths["outside"]], check=True, timeout=30)
+        installed = {role: {"path": str(path), "sha256": digest(path) if path.is_file() else None,
+                            "source_sha256": digest(work / path.name)} for role, path in paths.items()}
+        # Read only service uploads. A file existing on disk alone cannot pass.
+        deadline = time.monotonic() + 180
+        items = []
+        with args.events.open("rb") as stream:
+            while True:
+                items.extend(e for e in records(stream) if e.get("event_type") == "learning.item"
+                             and e["learning"].get("window_revision") == policy["revision"])
+                if time.monotonic() >= deadline:
+                    break
+                time.sleep(2)
+        report = evaluate(items, installed, policy, writers, sid)
+        report["observation_wait_seconds"] = 180
+        args.out.write_text(json.dumps(report, indent=2), encoding="utf-8")
+        print(json.dumps(report), flush=True)
+        if not passed(report):
+            raise RuntimeError("Uploaded learning items did not match both installed payloads and the control")
+    finally:
+        try:
+            if installed_msi:
+                subprocess.run([writers["machine"], "/x", msi, "/qn", "/norestart"], check=True, timeout=120)
+        finally:
+            if user_root.is_dir():
+                shutil.rmtree(user_root)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    for option in ("wix", "ca", "server-log", "events", "out"):
+        parser.add_argument("--" + option, type=Path, required=True)
+    parser.add_argument("--port", type=int, required=True)
+    parser.add_argument("--device", required=True)
+    args = parser.parse_args()
+    if os.name != "nt" or os.environ.get("PROCESSOR_ARCHITECTURE", "").upper() != "AMD64":
+        parser.error("Requires a disposable x64 Windows runner with the enrolled service")
+    args.out.unlink(missing_ok=True)
+    with tempfile.TemporaryDirectory() as temp:
+        qualify(args, Path(temp))
+
+
+if __name__ == "__main__":
+    main()

@@ -214,14 +214,32 @@ cargo xtask vm hosted --current target/dist/current --next target/dist/next --di
 | `install` | The package installs silently (`NO_TRAY=1 MODE=audit`), and the service is running |
 | `enrol` | Pointed at the dev server, the service enrols: the server logs `enrol.succeeded`, and `%ProgramData%\Palisade\data\identity.bin` exists |
 | `check-in` | The server logs an `agent.checkin` from the service |
-| `policy-delivery` | Skipped for now: the dev server cannot publish a bundle from outside its process yet (#451) |
+| `policy-delivery` | The loopback dev server signs an audit policy. The installed service reports the activated revision at check-in. |
 | `upgrade` | The `--bump-patch` package upgrades it; the service runs and `pal.exe`'s version resource (`VersionInfo.FileVersion`) is the new version. `--bump-patch` changes the resource, not the crate version `pal --version` prints |
 | `check-in-after-upgrade` | The upgraded service checks in again without enrolling again, so its identity was kept. Only check-ins after the upgrade's installer returned count, when the old service had stopped |
 | `offline-scan-roundtrip` | Both Windows package jobs pass `--offline-scan-script .github/scripts/offline-scan-roundtrip.py`. The upgraded `pal.exe` signs a scan and the harness verifies its import, held recommendations and simulation over loopback TLS. Other callers can omit the option to skip the check. |
 | `uninstall-protection` | No allow entry gives standard users (`BU`, `IU`, `AU`, `WD`) the right to start, stop, pause, reconfigure, delete, re-ACL or take ownership of the service, in any form (`RP`, generic `GX` or `GA`, or a numeric mask), and they cannot write to the program folder or to any installed executable |
 | `uninstall-needs-token` | On the enrolled device, `msiexec /x` without an unlock token fails, its log shows `UnlockForUninstall` refusing it (not some other failure, such as 1618), and the service and program files stay: stop and uninstall protection (#220, #222) holds |
 | `corpus-check` | The OS-file corpus hook for #331 (below), against the upgraded package, so selecting it adds `upgrade`; skipped without `--corpus-command` |
+| `installer-learning` | Opt-in x64 check of scoped installer writes (#70), described below |
 | `uninstall` | The package is removed, along with the service and the program files. It is always attempted once `install` was attempted, but removal is not guaranteed: issuing the unlock token or `msiexec /x` can fail and leave the package installed. A hosted runner is discarded after the job; on your own machine, remove it by hand as an administrator (below) or discard the VM. If neither package is installed (an install that rolled back), it passes when no service or program file is left |
+
+For `installer-learning`, select `--scenario installer-learning` on the disposable x64
+Windows harness command above. The consolidated CI run enables it on non-draft PRs
+labelled `etw-pilot`. The loopback dev server signs a 20-minute learning window.
+After the enrolled service reports the published hash with signature enforcement active,
+a sample MSI installs one harmless executable under Program Files. A current-user
+PowerShell installer copies another under `%LOCALAPPDATA%\Programs`. Python copies
+a third executable into the same per-user directory as an unrelated writer. All three
+payloads stay unexecuted.
+
+The script hashes the source and installed files and reads the server's authenticated
+event journal for three minutes after the writes. The job log and
+`<out>/installer-learning.json` contain the expected identities, observed learning
+items and discrepancies. Both payloads require matching paths, hashes, writers, device,
+window revision and in-window timestamps. The per-user item also requires the installing
+user's SID and hash-or-publisher treatment. Missing items, unverified identities and
+unexpected captures fail the scenario.
 
 Run 46645682585 passed the ten hosted scenarios then available on both architectures. Each
 package job compared 552 paths in `corpus-check` and recorded twelve

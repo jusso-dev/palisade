@@ -672,6 +672,7 @@ jobs:
       # allowed, so the reports go to the job log and summary rather than
       # an upload.
       - env:
+          PALISADE_TEST_INSTALLER_LEARNING: ${{ matrix.arch == 'x64' && github.event_name == 'pull_request' && !github.event.pull_request.draft && contains(github.event.pull_request.labels.*.name, 'etw-pilot') }}
           PALISADE_TEST_SCAN_IMAGE_FILE: ${{ matrix.scan_image_file }}
           PALISADE_TEST_SCAN_CONTEXT: default
           PALISADE_TEST_SCAN_EVIDENCE_DIR: target/vm-results/hosted/offline-scans
