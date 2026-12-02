@@ -235,6 +235,17 @@ impl HelperLauncherInstaller {
 }
 
 impl Installer for HelperLauncherInstaller {
+    fn set_offer_context(
+        &mut self,
+        offer: &UpdateOffer,
+        commit_timeout: std::time::Duration,
+        download_ms: u64,
+    ) {
+        self.rollout = Some(offer.rollout);
+        self.commit_timeout_secs = u32::try_from(commit_timeout.as_secs()).unwrap_or(u32::MAX);
+        self.download_ms = download_ms;
+    }
+
     fn install(&mut self, manifest: &UpdateManifest) -> Result<(), String> {
         if !self.helper_exe.is_file() {
             return Err(format!(
@@ -670,6 +681,8 @@ impl UpdateManager {
 
         // 5. Re-hash + MSI Authenticode & publisher pin verification + install handoff.
         let install_start = self.clock.monotonic().0;
+        self.installer
+            .set_offer_context(offer, self.policy.commit_timeout, download_ms);
         let result = install_verified(
             &manifest,
             &mut staging,

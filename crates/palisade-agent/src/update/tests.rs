@@ -1845,9 +1845,16 @@ fn update_manager_handles_offer_downloads_verifies_and_reports_via_transport() {
     }
 
     #[derive(Default)]
-    struct SyncInstaller;
+    struct SyncInstaller(Option<(Uuid7, Duration)>);
     impl Installer for SyncInstaller {
+        fn set_offer_context(&mut self, offer: &UpdateOffer, timeout: Duration, _: u64) {
+            self.0 = Some((offer.rollout, timeout));
+        }
         fn install(&mut self, _m: &UpdateManifest) -> Result<(), String> {
+            assert_eq!(
+                self.0,
+                Some((offer("0.2.0", 100).rollout, Duration::from_secs(180)))
+            );
             Ok(())
         }
         fn roll_back(&mut self) -> Result<(), String> {
@@ -1868,7 +1875,7 @@ fn update_manager_handles_offer_downloads_verifies_and_reports_via_transport() {
     let mut mgr = UpdateManager::new(dir.path(), device(1), v("0.1.0"), clock)
         .with_arch(Some(Arch::X86_64))
         .with_verifier(Box::new(StubVerifier::ok()))
-        .with_installer(Box::new(SyncInstaller))
+        .with_installer(Box::new(SyncInstaller::default()))
         .with_device_probe(Box::new(FixedProbe(state())));
 
     // Default policy is Manual -> offer without admin request is Blocked.
@@ -1880,6 +1887,7 @@ fn update_manager_handles_offer_downloads_verifies_and_reports_via_transport() {
     // Policy switches to Auto -> offer downloads, verifies Authenticode, and starts install.
     mgr.apply_policy(Some(&palisade_policy::model::UpdateSettings {
         mode: palisade_policy::model::UpdateMode::Auto,
+        commit_timeout_secs: 180,
         ..palisade_policy::model::UpdateSettings::default()
     }));
     let rep2 =
