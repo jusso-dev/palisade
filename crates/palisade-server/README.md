@@ -599,7 +599,12 @@ inline `match`. Use a token with `recommend:group_write:{group}` for that group 
 
 The response includes the new revision and audit entry. An HTTP 409 can indicate a stale
 revision. Read the current rule before retrying. Editing clears earlier approvals and replay.
-G016 blocks approval until the destination evidence and replay cover the new revision.
+
+To review the edit, use `GET` on the same rule URL with `/replay?revision=N` appended,
+where `N` is the revision returned by the edit. The replay checks the current signed group
+policy and the group's recorded evidence. Inspect `guardrails` and `missing_evidence`
+for a blocked result. A `manual_review` result leaves the stored approvals and audit history
+untouched. An HTTP 409 requires checking the revision and current group policy.
 
 Auto-apply is **off by default** (`Mode::Disabled`) and opt-in per group (`Mode::AutoApply`). It
 picks only items that:
