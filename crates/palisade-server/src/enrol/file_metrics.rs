@@ -1,5 +1,6 @@
 //! Production prevalence from incremental enrolled-device and repository evidence.
 mod approval;
+pub(super) mod ranking;
 
 use std::{collections::BTreeMap, sync::Arc};
 
@@ -8,13 +9,17 @@ use axum::{
     extract::{Path, RawQuery, State},
     http::{HeaderMap, StatusCode, header},
 };
-use palisade_proto::events::{Sha256Hex, Timestamp, Uuid7};
+use palisade_proto::events::{Sha256Hex, TenantId, Timestamp, Uuid7};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sqlx::types::{Json as DbJson, Uuid};
 
 use super::{DeviceStore, EnrolService};
-use crate::{db::TenantScope, problem::Problem, token::TokenStore};
+use crate::{
+    db::{Database, TenantScope},
+    problem::Problem,
+    token::TokenStore,
+};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -34,6 +39,15 @@ pub(super) struct Scope {
 pub(super) enum Certificate {
     Leaf,
     Pca,
+}
+
+impl Certificate {
+    fn dimension(&self) -> &'static str {
+        match self {
+            Self::Leaf => "leaf",
+            Self::Pca => "pca",
+        }
+    }
 }
 
 #[derive(Deserialize, Serialize)]
@@ -115,14 +129,13 @@ pub(super) async fn prevalence(
     read(state, scope.group, target, query, headers).await
 }
 
-async fn read(
-    (svc, tokens): ReportState,
+fn report_scope<'a>(
+    (svc, tokens): &'a ReportState,
     group: Option<Uuid7>,
-    target: Target,
-    query: Option<String>,
-    headers: HeaderMap,
-) -> Result<Json<Value>, Problem> {
-    let now = svc.clock.now();
+    query: Option<&str>,
+    headers: &HeaderMap,
+    now: Timestamp,
+) -> Result<(TenantId, &'a Database), Problem> {
     let bearer = headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
@@ -141,6 +154,19 @@ async fn read(
     let DeviceStore::Postgres(pg) = &svc.store else {
         return Err(unavailable("Postgres required"));
     };
+    Ok((caller.tenant, &pg.db))
+}
+
+async fn read(
+    state: ReportState,
+    group: Option<Uuid7>,
+    target: Target,
+    query: Option<String>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, Problem> {
+    let svc = &state.0;
+    let now = svc.clock.now();
+    let (tenant_id, db) = report_scope(&state, group, query.as_deref(), &headers, now)?;
     let (dimension, hash, product, application) = match &target {
         Target::File { sha256 } => ("file", Some(sha256), None, None),
         Target::Publisher {
@@ -154,11 +180,12 @@ async fn read(
             {
                 return Err(Problem::for_status(StatusCode::BAD_REQUEST));
             }
-            let kind = match certificate {
-                Certificate::Leaf => "leaf",
-                Certificate::Pca => "pca",
-            };
-            (kind, Some(tbs_sha256), product.as_deref(), None)
+            (
+                certificate.dimension(),
+                Some(tbs_sha256),
+                product.as_deref(),
+                None,
+            )
         }
         Target::Application { id } => (
             "application",
@@ -167,9 +194,8 @@ async fn read(
             Some(Uuid::from_bytes(*id.as_bytes())),
         ),
     };
-    let tenant = Uuid::from_bytes(*caller.tenant.0.as_bytes());
-    let mut tx = pg
-        .db
+    let tenant = Uuid::from_bytes(*tenant_id.0.as_bytes());
+    let mut tx = db
         .tenant_snapshot(&TenantScope::one(tenant))
         .await
         .map_err(unavailable)?;
@@ -221,16 +247,9 @@ async fn read(
         Target::File { sha256 } => {
             report["sha256"] = json!(sha256);
             report["approval_by_group"] = json!(
-                approval::by_group(
-                    &mut tx,
-                    &svc.authority,
-                    caller.tenant,
-                    sha256,
-                    &row.groups,
-                    now,
-                )
-                .await
-                .map_err(unavailable)?
+                approval::by_group(&mut tx, &svc.authority, tenant_id, sha256, &row.groups, now)
+                    .await
+                    .map_err(unavailable)?
             );
         }
         _ => {

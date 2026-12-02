@@ -20,6 +20,17 @@ pub(super) async fn read(
     grant: Option<&str>,
     target: &Value,
 ) -> HttpResponse {
+    post(keys, admin, group, grant, "", target).await
+}
+
+async fn post(
+    keys: &CeremonyFixture,
+    admin: u16,
+    group: Option<Uuid7>,
+    grant: Option<&str>,
+    suffix: &str,
+    body: &Value,
+) -> HttpResponse {
     let path = group.map_or_else(
         || "/api/v1/analytics/prevalence".to_owned(),
         |g| format!("/api/v1/groups/{g}/analytics/prevalence"),
@@ -29,9 +40,9 @@ pub(super) async fn read(
         admin,
         &http_req(
             "POST",
-            &path,
+            &format!("{path}{suffix}"),
             grant,
-            Some(&serde_json::to_vec(target).unwrap()),
+            Some(&serde_json::to_vec(body).unwrap()),
         ),
     )
     .await
@@ -92,6 +103,9 @@ async fn production_prevalence_scopes_distinct_hosts_users_and_versions() {
         &[one.clone(), two.clone(), three.clone(), unknown.clone()],
     )
     .await;
+    let other_app = json!({"by":"application","id":id(75)});
+    let extra = "05".repeat(32);
+    application(&db, tenant, id(75), std::slice::from_ref(&extra)).await;
     let mut first_identity = identity(&one, &cert, "Editor", Some("1"), true);
     first_identity["content"]["pe"]["value"]["version"]["product_version_quad"] = json!("1.3");
     let identities = json!({"identities":[first_identity,
@@ -146,13 +160,33 @@ async fn production_prevalence_scopes_distinct_hosts_users_and_versions() {
         get(None, Some(&all), &leaf).await.json()["device_count_present"],
         0
     );
+    let rank = async |g, grant, target: &Value| post(&keys, admin, g, grant, "/top", target).await;
+    let applications = json!({"by":"application"});
+    let leaves = json!({"by":"publisher","certificate":"leaf"});
+    let pcas = json!({"by":"publisher","certificate":"pca"});
+    let products = json!({"by":"publisher","certificate":"pca","group_by_product":true});
+    let ranked =
+        |target: &Value, devices: i64| json!({"target":target, "device_count_present":devices});
+    for request in [&leaves, &applications] {
+        assert_eq!(rank(None, Some(&all), request).await.json(), json!([]));
+    }
     let complete = batch(2, snapshot(true), json!([copy("unknown", &unknown)]));
     upload(&tls, agent, &complete).await;
     upload(&tls, agent, &complete).await;
     upload(
         &btls,
         agent,
-        &batch(1, snapshot(true), json!([copy("three", &three)])),
+        &batch(
+            1,
+            snapshot(true),
+            json!([copy("three", &three), copy("extra", &extra)]),
+        ),
+    )
+    .await;
+    upload(
+        &ctls,
+        agent,
+        &batch(1, snapshot(true), json!([copy("foreign", &one)])),
     )
     .await;
     running.shutdown().await;
@@ -164,6 +198,58 @@ async fn production_prevalence_scopes_distinct_hosts_users_and_versions() {
     let all = token(&stack, tenant, "analytics:tenant_read".into());
     let group = token(&stack, tenant, format!("analytics:group_read:{home}"));
     let away = token(&stack, foreign, "analytics:tenant_read".into());
+    assert_eq!(rank(None, None, &leaves).await.status, 401);
+    assert_eq!(rank(None, Some(&group), &leaves).await.status, 403);
+    assert_eq!(
+        rank(Some(sibling), Some(&group), &applications)
+            .await
+            .status,
+        403
+    );
+    assert_eq!(
+        rank(Some(home), Some(&away), &leaves).await.json(),
+        json!([])
+    );
+    assert_eq!(
+        rank(None, Some(&away), &applications).await.json(),
+        json!([])
+    );
+    assert_eq!(
+        rank(None, Some(&away), &leaves).await.json(),
+        json!([ranked(&leaf, 1)])
+    );
+    let other_leaf = json!({"by":"publisher","certificate":"leaf","tbs_sha256":"bb".repeat(32)});
+    let viewer = json!({"by":"publisher","certificate":"pca","tbs_sha256":"cc".repeat(32),"product":"Viewer"});
+    assert_eq!(
+        rank(None, Some(&all), &leaves).await.json(),
+        json!([ranked(&leaf, 1), ranked(&other_leaf, 1)])
+    );
+    assert_eq!(
+        rank(None, Some(&all), &pcas).await.json(),
+        json!([ranked(&pca, 2)])
+    );
+    assert_eq!(
+        rank(None, Some(&all), &products).await.json(),
+        json!([ranked(&editor, 1), ranked(&viewer, 1)])
+    );
+    assert_eq!(
+        rank(None, Some(&all), &applications).await.json(),
+        json!([ranked(&app, 2), ranked(&other_app, 1)])
+    );
+    assert_eq!(
+        rank(Some(home), Some(&group), &applications).await.json(),
+        json!([ranked(&app, 1)])
+    );
+    let mut first_leaf = leaves.clone();
+    first_leaf["limit"] = json!(1);
+    assert_eq!(
+        rank(None, Some(&all), &first_leaf).await.json(),
+        json!([ranked(&leaf, 1)])
+    );
+    for limit in [0, 101] {
+        first_leaf["limit"] = json!(limit);
+        assert_eq!(rank(None, Some(&all), &first_leaf).await.status, 400);
+    }
     assert_eq!(get(None, None, &app).await.status, 401);
     assert_eq!(get(None, Some(&group), &pca).await.status, 403);
     assert_eq!(get(Some(sibling), Some(&group), &pca).await.status, 403);
@@ -238,6 +324,20 @@ async fn production_prevalence_scopes_distinct_hosts_users_and_versions() {
         .unwrap();
     tx.commit().await.unwrap();
     assert_eq!(get(Some(home), Some(&group), &app).await.status, 404);
+    assert_eq!(
+        rank(Some(home), Some(&group), &applications).await.json(),
+        json!([])
+    );
+    assert_eq!(
+        rank(Some(sibling), Some(&all), &applications).await.json(),
+        json!([ranked(&app, 2), ranked(&other_app, 1)])
+    );
+    // Only the untrusted hash remains on the moved device. Execution history
+    // and its unverified publisher supply no current publisher vote.
+    assert_eq!(
+        rank(None, Some(&all), &leaves).await.json(),
+        json!([ranked(&other_leaf, 1)])
+    );
     let r = get(Some(sibling), Some(&all), &app).await.json();
     assert_eq!(r["execution_count_30d"], 7);
     assert_eq!(r["distinct_files"], 2);
@@ -266,8 +366,18 @@ async fn production_prevalence_scopes_distinct_hosts_users_and_versions() {
     let r = get(None, Some(&all), &leaf).await.json();
     assert_eq!(r.get("execution_count_7d"), Some(&Value::Null));
     assert_eq!(r["execution_count_30d"], 8);
+    upload(
+        &tls,
+        agent,
+        &batch(4, BatchKind::Delta, json!([copy("two", &two)])),
+    )
+    .await;
+    assert_eq!(
+        rank(None, Some(&all), &leaves).await.json(),
+        json!([ranked(&leaf, 1), ranked(&other_leaf, 1)])
+    );
     // A later accepted identity replaces its previous certificate association.
-    let mut replacement = identity(&two, &"dd".repeat(32), "Editor", Some("3"), true);
+    let mut replacement = identity(&two, &"dd".repeat(32), "", Some("3"), true);
     replacement["content"]["library_version"] = json!("1.1.0");
     assert_eq!(
         put(&tls, json!({"identities":[replacement]})).await["stored"],
@@ -276,6 +386,89 @@ async fn production_prevalence_scopes_distinct_hosts_users_and_versions() {
     let r = get(None, Some(&all), &leaf).await.json();
     assert_eq!(r["distinct_files"], 1);
     assert_eq!(r["execution_count_7d"], 3);
+    let refreshed = json!({"by":"publisher","certificate":"leaf","tbs_sha256":"dd".repeat(32)});
+    assert_eq!(
+        rank(Some(sibling), Some(&all), &leaves).await.json(),
+        json!([ranked(&other_leaf, 1), ranked(&refreshed, 1)])
+    );
+    assert_eq!(
+        rank(None, Some(&all), &products).await.json(),
+        json!([ranked(&viewer, 1)])
+    );
+
+    // Move both hashes currently carried by A to the other application.
+    // A loses one vote from the first and gains just one across those hashes.
+    let mut tx = db
+        .tenant_tx(&TenantScope::one(uid(tenant.0)))
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE palisade.application_member SET application_id=$2
+        WHERE tenant_id=$1 AND sha256 IN (decode($3,'hex'),decode($4,'hex'))",
+    )
+    .bind(uid(tenant.0))
+    .bind(uid(id(75)))
+    .bind(&two)
+    .bind(&unknown)
+    .execute(tx.conn())
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(
+        rank(None, Some(&all), &applications).await.json(),
+        json!([ranked(&other_app, 2), ranked(&app, 1)])
+    );
+
+    let mut staged = batch(1, snapshot(false), json!([copy("one", &one)]));
+    staged["generation"] = json!(2);
+    upload(&tls, agent, &staged).await;
+    assert_eq!(
+        rank(None, Some(&all), &applications).await.json(),
+        json!([ranked(&other_app, 2), ranked(&app, 1)])
+    );
+    let mut done = batch(2, snapshot(true), json!([]));
+    done["generation"] = json!(2);
+    upload(&tls, agent, &done).await;
+    assert_eq!(
+        rank(None, Some(&all), &applications).await.json(),
+        json!([ranked(&app, 2), ranked(&other_app, 1)])
+    );
+    // Reclassification starts while A's reactivation is uncommitted. Once it
+    // gets the tenant lock, the new inventory vote must follow the edited app.
+    let scope = TenantScope::one(uid(tenant.0));
+    let mut tx = db.tenant_tx(&scope).await.unwrap();
+    sqlx::query("UPDATE palisade.device SET revoked=true WHERE tenant_id=$1 AND id=$2")
+        .bind(uid(tenant.0))
+        .bind(uid(a.0))
+        .execute(tx.conn())
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(
+        rank(None, Some(&all), &applications).await.json(),
+        json!([ranked(&app, 1), ranked(&other_app, 1)])
+    );
+
+    let mut tx = db.tenant_tx(&scope).await.unwrap();
+    sqlx::query("UPDATE palisade.device SET revoked=false WHERE tenant_id=$1 AND id=$2")
+        .bind(uid(tenant.0))
+        .bind(uid(a.0))
+        .execute(tx.conn())
+        .await
+        .unwrap();
+    let mut edit = db.tenant_tx(&scope).await.unwrap();
+    let change = tokio::spawn(async move {
+        sqlx::query("UPDATE palisade.application_member SET application_id=$2 WHERE tenant_id=$1 AND sha256=decode($3,'hex')")
+            .bind(uid(tenant.0)).bind(uid(id(75))).bind(one).execute(edit.conn()).await.unwrap();
+        edit.commit().await.unwrap();
+    });
+    pg_fixture::wait_for_waiter(tx.conn(), 1).await;
+    tx.commit().await.unwrap();
+    change.await.unwrap();
+    assert_eq!(
+        rank(None, Some(&all), &applications).await.json(),
+        json!([ranked(&other_app, 2), ranked(&app, 1)])
+    );
     running.shutdown().await;
     db.close().await;
     std::fs::remove_dir_all(keys.dir).unwrap();

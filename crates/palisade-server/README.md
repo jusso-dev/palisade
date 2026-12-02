@@ -859,6 +859,27 @@ with a current copy. A host with two versions counts once in each.
 Repository insertion supplies no sighting time, and a device's past execution
 supplies no current copy.
 
+For the most prevalent targets, append `/top` to either prevalence route
+and POST one of these bodies with the same analytics grant.
+
+| Ranking | Example body |
+| --- | --- |
+| Publisher | `{"by":"publisher","certificate":"leaf","limit":20}` |
+| Publisher and product | `{"by":"publisher","certificate":"pca","group_by_product":true}` |
+| Application | `{"by":"application","limit":10}` |
+
+Each array entry contains a detail-report `target` and `device_count_present`.
+The default limit is 20, with 1–100 accepted. Results include attributed targets
+with at least one current copy in scope. Missing or untrusted certificate roles,
+unknown products and unassigned hashes contribute no vote to the corresponding
+ranking. Each device votes once per target across paths and hashes. Counts sort
+descending, then by certificate digest or application UUID and exact product
+name in ascending byte order. An empty scope returns `[]`.
+
+PostgreSQL updates the tenant and group counts in the same transaction as a
+completed inventory change, group move, revocation, identity refresh or
+application membership edit. Rank reads use these stored counts.
+
 ### Production software metering
 
 With PostgreSQL and enrolment configured, the management HTTPS listener accepts

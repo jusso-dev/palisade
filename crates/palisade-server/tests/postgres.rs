@@ -3564,11 +3564,15 @@ async fn inventory_top_tracks_committed_snapshots_retries_group_changes_and_rest
     restarted.close().await;
 }
 
+#[path = "postgres/prevalence_rank.rs"]
+mod prevalence_rank;
+
 #[tokio::test]
 #[ignore = "large PostgreSQL backfill and query plan; requires PALISADE_TEST_DATABASE_ADMIN_URL"]
 async fn inventory_top_backfills_ten_thousand_devices_and_a_hundred_thousand_hashes() {
     use palisade_proto::events::{TenantId, Uuid7};
     use palisade_server::analytics::inventory::top_inventory_files;
+    let fixture_start = std::time::Instant::now();
     let f = Fixture::new("inventory_scale")
         .await
         .expect("PALISADE_TEST_DATABASE_ADMIN_URL must name a disposable PostgreSQL instance");
@@ -3610,6 +3614,13 @@ async fn inventory_top_backfills_ten_thousand_devices_and_a_hundred_thousand_has
         WHERE s.tenant_id=$1 AND s.device_id=c.device_id")
         .bind(a).execute(tx.conn()).await.unwrap();
     tx.commit().await.unwrap();
+    // Load classified legacy rows before the identity-revision trigger exists.
+    // Later migrations build the same generated dimensions as a real upgrade.
+    let mut owner = f.owner_conn().await;
+    db::migrator().run_to(24, &mut owner).await.unwrap();
+    owner.close().await.unwrap();
+    prevalence_rank::seed_attribution(&db, a).await;
+
     f.migrate().await;
     let mut admin = f.superuser_db_conn().await;
     sqlx::query("ANALYZE palisade.inventory_presence_rank")
@@ -3617,6 +3628,10 @@ async fn inventory_top_backfills_ten_thousand_devices_and_a_hundred_thousand_has
         .await
         .unwrap();
     admin.close().await.unwrap();
+    eprintln!(
+        "10k fleet setup and migrations: {:?}",
+        fixture_start.elapsed()
+    );
     let mut tx = db.tenant_tx(&TenantScope::one(a)).await.unwrap();
     let ground_truth: (i64, i64) = sqlx::query_as(
         "SELECT count(*),sum(devices_present)::bigint
@@ -3665,6 +3680,9 @@ async fn inventory_top_backfills_ten_thousand_devices_and_a_hundred_thousand_has
         .unwrap();
     // One component per thousand hashes. Each of the ten base hosts has
     // ten such components, spanning all three spread widths in the fixture.
+    tx.commit().await.unwrap();
+    let ingestion = std::time::Instant::now();
+    let mut tx = db.tenant_tx(&TenantScope::one(a)).await.unwrap();
     let app_id = id(99);
     sqlx::query(
         "INSERT INTO palisade.application (tenant_id,id,name,source,confidence)
@@ -3690,6 +3708,12 @@ async fn inventory_top_backfills_ten_thousand_devices_and_a_hundred_thousand_has
         SELECT tenant_id,sha256,'1.0.0',($2::jsonb || jsonb_build_object('content_sha256',encode(sha256,'hex')))::text,$3
         FROM palisade.application_member WHERE tenant_id=$1 AND application_id=$4")
         .bind(a).bind(identity).bind(as_of).bind(app_id).execute(tx.conn()).await.unwrap();
+    tx.commit().await.unwrap();
+    eprintln!(
+        "100 live application members and identities including commit: {:?}",
+        ingestion.elapsed()
+    );
+    let mut tx = db.tenant_tx(&TenantScope::one(a)).await.unwrap();
     for group in [None, Some(g)] {
         use sqlx::Row as _;
         for dimension in ["application", "leaf", "pca"] {
@@ -3773,6 +3797,8 @@ async fn inventory_top_backfills_ten_thousand_devices_and_a_hundred_thousand_has
         }
     }
     tx.commit().await.unwrap();
+    prevalence_rank::check(&db, a, g).await;
+
     db.close().await;
 }
 
