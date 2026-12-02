@@ -1252,7 +1252,7 @@ Options:
       --root-cert <ROOT_CERT>
           Offline root CA certificate (DER or PEM)
       --root-passphrase-file <ROOT_PASSPHRASE_FILE>
-          File holding the root key passphrase, or `-` to read from stdin
+          File holding the root key passphrase or token PIN, or `-` to read from stdin
       --out-dir <OUT_DIR>
           Output directory for the signed issuing CA artefacts
       --name <NAME>
