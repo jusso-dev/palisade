@@ -3,10 +3,28 @@
 
 #![forbid(unsafe_code)]
 
+use std::collections::BTreeMap;
 use std::ffi::OsStr;
 
 use palisade_fileid::filetype::{ExtensionKind, FileKind, classify_bytes};
 use palisade_fileid::fsctx::fold_case;
+
+use super::entry::IdentitySummary;
+use crate::profile::os_ids::OS_VENDOR_PUBLISHERS;
+
+/// Folder size threshold above which PE files are prioritised before all other
+/// files in that folder during inventory scans (#60).
+pub const PE_FIRST_FOLDER_THRESHOLD: usize = 1_000;
+
+/// Default days before an inactive non-present entry ages out of the uploaded
+/// active set (#60).
+pub const DEFAULT_AGE_OUT_DAYS: u32 = 90;
+
+/// Default days between Merkle full-reconciliation checks (#60).
+pub const DEFAULT_FULL_SYNC_DAYS: u32 = 7;
+
+/// Default days between scheduled consistency checks (#60).
+pub const DEFAULT_CONSISTENCY_CHECK_DAYS: u32 = 7;
 
 /// Which volumes the inventory scans.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -64,6 +82,18 @@ pub struct InventoryScope {
     pub scan_priority: ScanPriority,
     /// Days a deleted entry is kept before it is purged.
     pub deleted_retention_days: u32,
+    /// Days an inactive non-present entry is kept in the active set before
+    /// ageing out (#60).
+    pub age_out_days: u32,
+    /// Days between Merkle-style full reconciliation checks (#60).
+    pub full_sync_days: u32,
+    /// Days between scheduled consistency checks (#60).
+    pub consistency_check_interval_days: u32,
+    /// Whether newly arrived removable volumes are scanned on arrival (#60).
+    pub removable_scan_on_arrival: bool,
+    /// Catalog directories whose `.cat` changes are forwarded to the catalog
+    /// index (#51, #60).
+    pub catalog_dirs: Vec<String>,
 }
 
 impl Default for InventoryScope {
@@ -88,6 +118,14 @@ impl Default for InventoryScope {
             ads_scan: true,
             scan_priority: ScanPriority::default(),
             deleted_retention_days: 14,
+            age_out_days: DEFAULT_AGE_OUT_DAYS,
+            full_sync_days: DEFAULT_FULL_SYNC_DAYS,
+            consistency_check_interval_days: DEFAULT_CONSISTENCY_CHECK_DAYS,
+            removable_scan_on_arrival: false,
+            catalog_dirs: vec![
+                r"\Windows\System32\CatRoot".into(),
+                r"\Windows\System32\CatRoot2".into(),
+            ],
         }
     }
 }
@@ -172,6 +210,129 @@ impl InventoryScope {
             _ => None,
         }
     }
+
+    /// Whether `path` sits under `\Windows` (including `\Windows\WinSxS`) and
+    /// `summary` carries a trusted OS-vendor signature, eligible for count-only
+    /// suppression when [`Self::skip_os_vendor_signed_in_windir`] is enabled (#60).
+    #[must_use]
+    pub fn is_os_vendor_signed_in_windir(&self, path: &str, summary: &IdentitySummary) -> bool {
+        if !self.skip_os_vendor_signed_in_windir {
+            return false;
+        }
+        if !is_in_windir(path) {
+            return false;
+        }
+        if summary.signing_state.as_deref() != Some("trusted") {
+            return false;
+        }
+        let Some(signer) = summary.signer.as_deref() else {
+            return false;
+        };
+        let signer_folded = fold_case(signer.trim());
+        OS_VENDOR_PUBLISHERS
+            .iter()
+            .any(|p| fold_case(p) == signer_folded)
+    }
+
+    /// Whether `path` names a `.cat` catalog file inside one of
+    /// [`Self::catalog_dirs`] (#51, #60).
+    #[must_use]
+    pub fn is_catalog_path(&self, path: &str) -> bool {
+        if !path.rsplit(['\\', '/']).next().is_some_and(|name| {
+            name.len() > 4 && name[name.len() - 4..].eq_ignore_ascii_case(".cat")
+        }) {
+            return false;
+        }
+        let folded = fold_case(path);
+        self.catalog_dirs
+            .iter()
+            .any(|dir| matches_prefix(&folded, dir))
+    }
+
+    /// Orders a batch of scan items so PE files come first, followed by scripts,
+    /// installers, other executables, archives, unknown extensions, and inert
+    /// entries. In any folder containing more than [`PE_FIRST_FOLDER_THRESHOLD`]
+    /// files, PE files in that folder are guaranteed to precede all non-PE files
+    /// in that folder (#60).
+    #[must_use]
+    pub fn order_batch<T>(&self, items: Vec<T>, path_of: impl Fn(&T) -> Option<&str>) -> Vec<T> {
+        if items.len() <= 1 {
+            return items;
+        }
+        let mut folder_counts: BTreeMap<String, usize> = BTreeMap::new();
+        for item in &items {
+            if let Some(p) = path_of(item) {
+                let folder = parent_folder_folded(p);
+                *folder_counts.entry(folder).or_insert(0) += 1;
+            }
+        }
+        let mut indexed: Vec<(usize, u8, u8, T)> = items
+            .into_iter()
+            .enumerate()
+            .map(|(idx, item)| {
+                let (folder_rank, cand_rank) = match path_of(&item) {
+                    Some(p) => {
+                        let folder = parent_folder_folded(p);
+                        let large_folder = folder_counts
+                            .get(&folder)
+                            .is_some_and(|&n| n > PE_FIRST_FOLDER_THRESHOLD);
+                        let name = p.rsplit(['\\', '/']).next().unwrap_or(p);
+                        let cand = self.candidate(name, true);
+                        let c_rank = match cand {
+                            Some(Candidate::Pe) => 0,
+                            Some(Candidate::Script) => 1,
+                            Some(Candidate::Installer) => 2,
+                            Some(Candidate::OtherExecutable) => 3,
+                            Some(Candidate::Archive) => 4,
+                            Some(Candidate::Unknown) => 5,
+                            None => 6,
+                        };
+                        // In folders exceeding PE_FIRST_FOLDER_THRESHOLD, push PE
+                        // files to tier 0 and non-PE files to tier 1.
+                        let f_rank = if large_folder {
+                            u8::from(cand != Some(Candidate::Pe))
+                        } else {
+                            0
+                        };
+                        (f_rank, c_rank)
+                    }
+                    None => (1, 7),
+                };
+                (idx, folder_rank, cand_rank, item)
+            })
+            .collect();
+        indexed.sort_by_key(|(idx, f_rank, c_rank, _)| (*c_rank, *f_rank, *idx));
+        indexed.into_iter().map(|(_, _, _, item)| item).collect()
+    }
+}
+
+/// Parent directory of `path`, case-folded without trailing separator.
+fn parent_folder_folded(path: &str) -> String {
+    let folded = fold_case(path);
+    match folded.rfind(['\\', '/']) {
+        Some(pos) => folded[..pos].to_owned(),
+        None => String::new(),
+    }
+}
+
+/// Whether `folded_path` matches a volume-rooted (`\Dir`) or absolute (`C:\Dir`)
+/// directory prefix on a whole component boundary.
+fn matches_prefix(folded_path: &str, prefix: &str) -> bool {
+    let p = fold_case(prefix.trim_end_matches(['\\', '/']));
+    if p.starts_with('\\') && !p.starts_with(r"\\") {
+        folded_path.match_indices(p.as_str()).any(|(at, _)| {
+            is_root_end(&folded_path[..at]) && component_ends(folded_path, at + p.len())
+        })
+    } else {
+        folded_path.starts_with(p.as_str()) && component_ends(folded_path, p.len())
+    }
+}
+
+/// Whether `path` resides under `\Windows` (including `\Windows\WinSxS`) on any
+/// drive or volume GUID root.
+fn is_in_windir(path: &str) -> bool {
+    let folded = fold_case(path);
+    matches_prefix(&folded, r"\Windows")
 }
 
 /// Whether `before` is a whole volume root (`c:` or a `\\?\…` prefix up

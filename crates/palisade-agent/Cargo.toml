@@ -97,9 +97,11 @@ windows-sys = { workspace = true, features = [
     # Machine-scope DPAPI for the policy cache's data keys and
     # anti-rollback record copies (#326).
     "Win32_Security_Cryptography",
-    # `MoveFileExW`, for the policy cache's durable rename (#61), and the
-    # process monitor's drive-to-device map (#59).
+    # `MoveFileExW`, for the policy cache's durable rename (#61), the
+    # process monitor's drive-to-device map (#59), and `ReadDirectoryChangesW` (#60).
     "Win32_Storage_FileSystem",
+    # Overlapped I/O for non-blocking `ReadDirectoryChangesW` (#60).
+    "Win32_System_IO",
     # The process monitor's ETW session (#59).
     "Win32_System_Diagnostics_Etw",
     "Win32_System_EventLog",

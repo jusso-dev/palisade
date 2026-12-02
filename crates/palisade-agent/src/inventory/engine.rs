@@ -21,16 +21,22 @@
 #![forbid(unsafe_code)]
 
 use std::collections::BTreeSet;
+use std::sync::Arc;
 use std::time::Duration;
 
 use palisade_core::platform::{MonotonicTime, UtcTime};
+use palisade_fileid::fsctx::fold_case;
 use palisade_fileid::fsctx::ntfs::JournalData;
+use palisade_fileid::fsctx::volume::LocationClass;
 use palisade_fileid::identity::ContentReadBudget;
 
-use super::entry::{Discovery, EntryKey, EntryState, IdentitySummary, InvEntry};
-use super::scope::InventoryScope;
+use super::entry::{
+    Discovery, EntryKey, EntryState, IdentitySummary, InvEntry, StreamSummary, WriterProcess,
+};
+use super::scope::{Candidate, InventoryScope};
 use super::store::{InventoryStore, JournalCursor, ScanCheckpoint, StoreError};
 use super::track::{self, Action, Change, Coalescer, DeltaKind};
+use super::watch::{DirectoryWatcher, events_to_changes};
 
 /// A checkpoint is saved at least every this many files.
 pub const CHECKPOINT_FILES: u64 = 10_000;
@@ -67,12 +73,43 @@ impl std::fmt::Display for SourceError {
     }
 }
 
+/// What happened to a catalog (`.cat`) file under a watched catalog directory (#51, #60).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CatalogChangeKind {
+    /// A new catalog file appeared.
+    Added,
+    /// An existing catalog file was rewritten or renamed.
+    Modified,
+    /// A catalog file was deleted.
+    Removed,
+}
+
+/// Forwarded notification of a change in a catalog directory (#51, #60).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CatalogChange {
+    /// Full path of the catalog file.
+    pub path: String,
+    /// What happened to it.
+    pub kind: CatalogChangeKind,
+}
+
+/// Receives catalog directory change notifications for the `#51` catalog index.
+pub trait CatalogChangeSink: Send + Sync {
+    /// Called when a `.cat` file under `InventoryScope::catalog_dirs` is added,
+    /// modified, renamed, or deleted.
+    fn on_catalog_change(&self, change: CatalogChange);
+}
+
 /// One volume, as the engine reads it.
 pub trait VolumeSource {
     /// The volume's serial number.
     fn serial(&self) -> u64;
     /// Whether this volume is a fixed local volume (#480). `None` if unknown.
     fn is_fixed_volume(&self) -> Option<bool> {
+        None
+    }
+    /// Volume location classification (OS, fixed, removable, network, #60).
+    fn location_class(&self) -> Option<LocationClass> {
         None
     }
     /// The journal's state, or `None` if the volume keeps no journal (FAT,
@@ -135,6 +172,20 @@ pub trait Identifier {
         }
         Some(result)
     }
+
+    /// Re-evaluates certificate validity and trust for `key` during a
+    /// consistency check with `reevaluate_cert_validity` (#60). Defaults to
+    /// [`Self::identify`].
+    fn reevaluate_trust(&mut self, key: EntryKey) -> Identified {
+        self.identify(key)
+    }
+
+    /// Enumerates and sniffs NTFS alternate data streams for `key` when
+    /// `ads_scan` is enabled (#60). Returns an empty vector on file systems
+    /// or mocks without streams.
+    fn enumerate_streams(&mut self, _key: EntryKey, _path: &str) -> Vec<StreamSummary> {
+        Vec::new()
+    }
 }
 
 /// The seam for the resource budgets (#65).
@@ -180,6 +231,9 @@ pub struct ScanReport {
     pub added: u64,
     /// Entries marked deleted, by a reconciliation.
     pub deleted: u64,
+    /// OS-vendor-signed files under `\Windows` counted locally and suppressed
+    /// from individual upload (`skip_os_vendor_signed_in_windir`, #60).
+    pub suppressed_os_vendor: u64,
     /// The scan finished; `false` if the throttle stopped it.
     pub complete: bool,
     /// Changes to report (#62).
@@ -204,7 +258,6 @@ pub enum PollOutcome {
 }
 
 /// The inventory of one volume.
-#[derive(Debug)]
 pub struct Engine {
     /// The scope.
     pub scope: InventoryScope,
@@ -213,6 +266,22 @@ pub struct Engine {
     /// Read position may run ahead of the durable cursor while files are
     /// still open or their coalescing window has not expired.
     read_cursor: Option<JournalCursor>,
+    /// Optional catalog-directory change sink (#51, #60).
+    catalog_sink: Option<Arc<dyn CatalogChangeSink>>,
+    /// Set whenever a change touches an installer package (`.msi`, `.msp`,
+    /// `.msix`, `.appx`, etc.), cleared via [`Self::take_installer_event`].
+    installer_event_seen: bool,
+}
+
+impl std::fmt::Debug for Engine {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Engine")
+            .field("scope", &self.scope)
+            .field("coalescer", &self.coalescer)
+            .field("read_cursor", &self.read_cursor)
+            .field("installer_event_seen", &self.installer_event_seen)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Engine {
@@ -223,7 +292,27 @@ impl Engine {
             scope: scope.clone(),
             coalescer: Coalescer::default(),
             read_cursor: None,
+            catalog_sink: None,
+            installer_event_seen: false,
         }
+    }
+
+    /// Forwards catalog-directory `.cat` changes to `sink` (#51, #60).
+    #[must_use]
+    pub fn with_catalog_sink(mut self, sink: Arc<dyn CatalogChangeSink>) -> Self {
+        self.catalog_sink = Some(sink);
+        self
+    }
+
+    /// Attaches or replaces the catalog-directory change sink (#51, #60).
+    pub fn set_catalog_sink(&mut self, sink: Option<Arc<dyn CatalogChangeSink>>) {
+        self.catalog_sink = sink;
+    }
+
+    /// Returns and clears whether an installer package change was observed
+    /// since the last check (triggers a software inventory refresh, #60).
+    pub fn take_installer_event(&mut self) -> bool {
+        std::mem::take(&mut self.installer_event_seen)
     }
 
     /// Replaces the engine's excluded path prefixes, for live policy
@@ -246,7 +335,33 @@ impl Engine {
         clock: &dyn Fn() -> (UtcTime, MonotonicTime),
         discovery: Discovery,
     ) -> Result<ScanReport, ScanError> {
+        self.scan_with_options(source, store, identifier, throttle, clock, discovery, true)
+    }
+
+    /// Scans `source` into `store`, controlling whether newly discovered files
+    /// are inserted into the store (`mark_new_files`, used by consistency Level 3).
+    #[allow(clippy::too_many_arguments)]
+    pub fn scan_with_options(
+        &mut self,
+        source: &mut dyn VolumeSource,
+        store: &mut dyn InventoryStore,
+        identifier: &mut dyn Identifier,
+        throttle: &mut dyn Throttle,
+        clock: &dyn Fn() -> (UtcTime, MonotonicTime),
+        discovery: Discovery,
+        mark_new_files: bool,
+    ) -> Result<ScanReport, ScanError> {
         let serial = source.serial();
+        let location_class = if discovery == Discovery::Removable {
+            Some(LocationClass::Removable)
+        } else {
+            source.location_class()
+        };
+        let fixed_volume = if discovery == Discovery::Removable {
+            Some(false)
+        } else {
+            source.is_fixed_volume()
+        };
         let (now, mut last_save) = clock();
         let mut checkpoint = match store.checkpoint(serial)? {
             Some(c) => c,
@@ -291,11 +406,16 @@ impl Engine {
                 store.set_checkpoint(serial, Some(checkpoint))?;
                 return Ok(report);
             }
-            let Some((next, batch)) =
+            let Some((next, raw_batch)) =
                 source.list(checkpoint.next_reference, checkpoint.start.next_usn)?
             else {
                 break;
             };
+            // Prioritise PE files first (especially in folders with >1,000 files),
+            // followed by scripts, installers, and remaining candidates (#60).
+            let batch = self
+                .scope
+                .order_batch(raw_batch, |item| item.path.as_deref());
             let files_before_page = checkpoint.files_seen;
             let mut page_complete = true;
             for item in batch {
@@ -321,9 +441,11 @@ impl Engine {
                     throttle,
                     key,
                     item,
-                    source.is_fixed_volume(),
+                    fixed_volume,
+                    location_class,
                     now,
                     discovery,
+                    mark_new_files,
                     &mut report,
                 )? {
                     page_complete = false;
@@ -385,17 +507,20 @@ impl Engine {
         key: EntryKey,
         item: Listed,
         fixed_volume: Option<bool>,
+        location_class: Option<LocationClass>,
         now: UtcTime,
         discovery: Discovery,
+        mark_new_files: bool,
         report: &mut ScanReport,
     ) -> Result<bool, StoreError> {
+        let scope = &self.scope;
         let mut identify = |entry: &mut InvEntry| {
             let result = match throttle.read_budget() {
                 Some(budget) => identifier.identify_for_scan(entry.key, budget),
                 None => Some(identifier.identify(entry.key)),
             };
             if let Some(result) = result {
-                apply_identity(entry, result);
+                apply_identity(entry, result, scope, identifier);
                 true
             } else {
                 false
@@ -419,8 +544,37 @@ impl Engine {
         let user_writable = existing
             .as_ref()
             .is_none_or(InvEntry::in_user_writable_location);
-        let name = path.rsplit('\\').next().unwrap_or(&path);
-        if self.scope.candidate(name, user_writable).is_none() {
+        let name = path.rsplit(['\\', '/']).next().unwrap_or(&path);
+        let cand = self.scope.candidate(name, user_writable);
+        if cand.is_none() {
+            // Even when the main file extension is inert, scan alternate data
+            // streams when `ads_scan` is enabled so hidden executable ADS are
+            // still inventoried (#60).
+            if self.scope.ads_scan {
+                let streams = identifier.enumerate_streams(key, &path);
+                if streams.iter().any(|s| s.executable_content == Some(true)) {
+                    let mut entry = existing
+                        .unwrap_or_else(|| InvEntry::new(key, path.clone(), now, discovery));
+                    entry.fixed_volume = entry.fixed_volume.or(fixed_volume);
+                    entry.location_class = entry.location_class.or(location_class);
+                    entry.state = EntryState::Present;
+                    entry.deleted_at = None;
+                    entry.aged_out = false;
+                    let mut summary = entry.identity.take().unwrap_or_default();
+                    summary.alternate_streams = streams;
+                    entry.identity = Some(summary);
+                    entry.stale = false;
+                    if !mark_new_files && store.get(&key)?.is_none() {
+                        return Ok(true);
+                    }
+                    let is_new = store.get(&key)?.is_none();
+                    store.put(entry)?;
+                    if is_new {
+                        report.added += 1;
+                        report.deltas.push((key, DeltaKind::Added));
+                    }
+                }
+            }
             return Ok(true);
         }
         match existing {
@@ -432,12 +586,19 @@ impl Engine {
                     e.deleted_at = None;
                     e.stale = true;
                 }
+                e.aged_out = false;
+                if e.location_class.is_none() {
+                    e.location_class = location_class;
+                }
                 if moved {
                     e.user_writable_location = None;
                 }
                 // The old journal may have missed writes to this file.
                 if discovery == Discovery::Rescan && !identify(&mut e) {
                     return Ok(false);
+                }
+                if e.suppressed_from_upload {
+                    report.suppressed_os_vendor += 1;
                 }
                 store.put(e)?;
                 if moved {
@@ -446,24 +607,65 @@ impl Engine {
                 Ok(true)
             }
             None => {
+                if !mark_new_files {
+                    return Ok(true);
+                }
                 let mut e = InvEntry::new(key, path, now, discovery);
                 e.fixed_volume = fixed_volume;
+                e.location_class = location_class;
                 if !identify(&mut e) {
                     return Ok(false);
                 }
-                // Phase 1: a file whose content cannot run code is not kept.
-                if e.identity
-                    .as_ref()
-                    .is_some_and(|i| i.executable_content == Some(false))
-                {
+                // Phase 1: a file whose content (and any ADS) cannot run code is not kept.
+                if e.identity.as_ref().is_some_and(|i| {
+                    !i.has_executable_content() && i.executable_content == Some(false)
+                }) {
                     return Ok(true);
                 }
+                if e.suppressed_from_upload {
+                    report.suppressed_os_vendor += 1;
+                }
+                let suppressed = e.suppressed_from_upload;
                 store.put(e)?;
                 report.added += 1;
-                report.deltas.push((key, DeltaKind::Added));
+                if !suppressed {
+                    report.deltas.push((key, DeltaKind::Added));
+                }
                 Ok(true)
             }
         }
+    }
+
+    /// Polls a non-USN [`DirectoryWatcher`] (FAT, exFAT, network shares) and
+    /// applies ready changes through the same coalescing and identification
+    /// pipeline (#60). Triggers a reconciliation scan if the watcher reports
+    /// buffer overflow.
+    #[allow(clippy::too_many_arguments)]
+    pub fn poll_watcher(
+        &mut self,
+        watcher: &mut dyn DirectoryWatcher,
+        source: &mut dyn VolumeSource,
+        store: &mut dyn InventoryStore,
+        identifier: &mut dyn Identifier,
+        throttle: &mut dyn Throttle,
+        clock: &dyn Fn() -> (UtcTime, MonotonicTime),
+    ) -> Result<PollOutcome, ScanError> {
+        let serial = source.serial();
+        let events = watcher
+            .poll_events()
+            .map_err(|e| ScanError::Source(SourceError::Other(e.to_string())))?;
+        let (changes, overflow) = events_to_changes(serial, &events);
+        if overflow {
+            return self.reconcile(source, store, identifier, throttle, clock);
+        }
+        let (now, mono) = clock();
+        for change in changes {
+            let key = change.key;
+            let invalidation = self.coalescer.push(change, mono);
+            track::invalidate(store, &key, invalidation)?;
+        }
+        let deltas = self.apply_ready_changes(source, store, identifier, now, mono)?;
+        Ok(PollOutcome::Applied { deltas })
     }
 
     /// Reads and applies the changes since the saved cursor.
@@ -512,17 +714,7 @@ impl Engine {
             let invalidation = self.coalescer.push_from(change, mono, read.next_usn);
             track::invalidate(store, &key, invalidation)?;
         }
-        let mut deltas = Vec::new();
-        for mut c in self.coalescer.ready(mono) {
-            if c.path.is_none() && !c.flags.contains(track::ChangeFlags::DELETED) {
-                c.path = source.resolve(c.key.file_id);
-            }
-            let applied = track::apply(store, &c, now)?;
-            if let Some(d) = applied.delta {
-                deltas.push((c.key, d));
-            }
-            self.follow_up(source, store, identifier, &c, applied.action)?;
-        }
+        let deltas = self.apply_ready_changes(source, store, identifier, now, mono)?;
         let committed = self.coalescer.earliest_usn().unwrap_or(next);
         if committed > cursor.next_usn {
             store.set_cursor(
@@ -540,6 +732,61 @@ impl Engine {
         Ok(PollOutcome::Applied { deltas })
     }
 
+    fn apply_ready_changes(
+        &mut self,
+        source: &mut dyn VolumeSource,
+        store: &mut dyn InventoryStore,
+        identifier: &mut dyn Identifier,
+        now: UtcTime,
+        mono: MonotonicTime,
+    ) -> Result<Vec<(EntryKey, DeltaKind)>, StoreError> {
+        let mut deltas = Vec::new();
+        for mut c in self.coalescer.ready(mono) {
+            if c.path.is_none() && !c.flags.contains(track::ChangeFlags::DELETED) {
+                c.path = source.resolve(c.key.file_id);
+            }
+            let existing_path = if c.path.is_none() {
+                store.get(&c.key)?.map(|e| e.path)
+            } else {
+                None
+            };
+            let observed_path = c.path.as_deref().or(existing_path.as_deref());
+            if let Some(p) = observed_path {
+                self.maybe_forward_catalog(p, c.flags);
+                let name = p.rsplit(['\\', '/']).next().unwrap_or(p);
+                if self.scope.candidate(name, true) == Some(Candidate::Installer) {
+                    self.installer_event_seen = true;
+                }
+            }
+            let applied = track::apply(store, &c, now)?;
+            if let Some(d) = applied.delta {
+                deltas.push((c.key, d));
+            }
+            self.follow_up(source, store, identifier, &c, applied.action)?;
+        }
+        Ok(deltas)
+    }
+
+    fn maybe_forward_catalog(&self, path: &str, flags: track::ChangeFlags) {
+        let Some(sink) = &self.catalog_sink else {
+            return;
+        };
+        if !self.scope.is_catalog_path(path) {
+            return;
+        }
+        let kind = if flags.contains(track::ChangeFlags::DELETED) {
+            CatalogChangeKind::Removed
+        } else if flags.contains(track::ChangeFlags::CREATED) {
+            CatalogChangeKind::Added
+        } else {
+            CatalogChangeKind::Modified
+        };
+        sink.on_catalog_change(CatalogChange {
+            path: path.to_owned(),
+            kind,
+        });
+    }
+
     fn follow_up(
         &self,
         source: &mut dyn VolumeSource,
@@ -551,7 +798,13 @@ impl Engine {
         match action {
             Action::Identify | Action::ReassessLocation => {
                 if let Some(mut e) = store.get(&change.key)? {
-                    identify_into(&mut e, identifier);
+                    if e.fixed_volume.is_none() {
+                        e.fixed_volume = source.is_fixed_volume();
+                    }
+                    if e.location_class.is_none() {
+                        e.location_class = source.location_class();
+                    }
+                    identify_into(&mut e, &self.scope, identifier);
                     store.put(e)?;
                 }
             }
@@ -598,34 +851,144 @@ impl Engine {
     }
 }
 
-/// Identifies `e` and records the result on it.
-fn identify_into(e: &mut InvEntry, identifier: &mut dyn Identifier) {
-    apply_identity(e, identifier.identify(e.key));
+/// Joins an execution event (#59) onto the inventory entry identified by `key`,
+/// updating `last_executed` and rolling `exec_count_7d`. Returns `true` if the
+/// entry existed and was updated.
+///
+/// # Errors
+///
+/// Returns [`StoreError`] if reading or updating the store fails.
+pub fn record_execution(
+    store: &mut dyn InventoryStore,
+    key: &EntryKey,
+    at: UtcTime,
+) -> Result<bool, StoreError> {
+    let Some(mut entry) = store.get(key)? else {
+        return Ok(false);
+    };
+    entry.record_execution(at);
+    store.put(entry)?;
+    Ok(true)
 }
 
-fn apply_identity(e: &mut InvEntry, result: Identified) {
+/// Joins an execution event (#59) by case-insensitive path onto matching
+/// inventory entries, updating `last_executed` and `exec_count_7d`. Returns
+/// how many entries were updated.
+///
+/// # Errors
+///
+/// Returns [`StoreError`] if reading or updating the store fails.
+pub fn record_execution_by_path(
+    store: &mut dyn InventoryStore,
+    path: &str,
+    at: UtcTime,
+) -> Result<usize, StoreError> {
+    update_by_path(store, path, |entry| entry.record_execution(at))
+}
+
+/// Joins a Kernel-File ETW writer process (#59, #60) onto the entry for `key`.
+/// Returns `true` if the entry existed and was updated.
+///
+/// # Errors
+///
+/// Returns [`StoreError`] if reading or updating the store fails.
+pub fn record_writer(
+    store: &mut dyn InventoryStore,
+    key: &EntryKey,
+    writer: WriterProcess,
+) -> Result<bool, StoreError> {
+    let Some(mut entry) = store.get(key)? else {
+        return Ok(false);
+    };
+    entry.set_writer(writer);
+    store.put(entry)?;
+    Ok(true)
+}
+
+/// Joins a Kernel-File ETW writer process (#59, #60) by case-insensitive path
+/// onto matching inventory entries. Returns how many entries were updated.
+///
+/// # Errors
+///
+/// Returns [`StoreError`] if reading or updating the store fails.
+pub fn record_writer_by_path(
+    store: &mut dyn InventoryStore,
+    path: &str,
+    writer: &WriterProcess,
+) -> Result<usize, StoreError> {
+    update_by_path(store, path, |entry| entry.set_writer(writer.clone()))
+}
+
+fn update_by_path(
+    store: &mut dyn InventoryStore,
+    path: &str,
+    mut update: impl FnMut(&mut InvEntry),
+) -> Result<usize, StoreError> {
+    const PAGE: usize = 1_000;
+    let target = fold_case(path.trim());
+    let mut updated = 0usize;
+    let mut after = None;
+    loop {
+        let page = store.entries_after(after.as_ref(), PAGE)?;
+        let Some(last) = page.last().map(|e| e.key) else {
+            break;
+        };
+        for mut entry in page {
+            if fold_case(&entry.path) == target {
+                update(&mut entry);
+                store.put(entry)?;
+                updated += 1;
+            }
+        }
+        after = Some(last);
+    }
+    Ok(updated)
+}
+
+/// Identifies `e` and records the result on it.
+fn identify_into(e: &mut InvEntry, scope: &InventoryScope, identifier: &mut dyn Identifier) {
+    apply_identity(e, identifier.identify(e.key), scope, identifier);
+}
+
+fn apply_identity(
+    e: &mut InvEntry,
+    result: Identified,
+    scope: &InventoryScope,
+    identifier: &mut dyn Identifier,
+) {
     match result {
         Identified::Known {
-            summary,
+            mut summary,
             user_writable,
         } => {
+            if scope.ads_scan && summary.alternate_streams.is_empty() {
+                let streams = identifier.enumerate_streams(e.key, &e.path);
+                if !streams.is_empty() {
+                    summary.alternate_streams = streams;
+                }
+            }
+            e.suppressed_from_upload = scope.is_os_vendor_signed_in_windir(&e.path, &summary);
             e.identity = Some(*summary);
             e.user_writable_location = user_writable;
             e.state = EntryState::Present;
             e.stale = false;
+            e.aged_out = false;
         }
         Identified::Deferred => {
             e.state = EntryState::Deferred;
             e.stale = true;
+            e.suppressed_from_upload = false;
         }
         Identified::Unreadable(reason) => {
             tracing::debug!(path = %e.path, %reason, "inventory could not read a file");
             e.state = EntryState::Unreadable;
             e.stale = true;
+            e.suppressed_from_upload = false;
         }
         Identified::Gone => {
             e.state = EntryState::Deleted;
             e.stale = true;
+            e.suppressed_from_upload = false;
         }
     }
 }

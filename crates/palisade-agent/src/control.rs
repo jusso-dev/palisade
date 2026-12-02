@@ -72,6 +72,31 @@ pub enum PowerChange {
     Resume,
 }
 
+/// A removable or mounted volume arrival or removal notification (`DEVICEEVENT`, #56/#60).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum VolumeChange {
+    /// One or more logical drives arrived (`DBT_DEVICEARRIVAL`).
+    Arrival {
+        /// Bitmask of arrived logical drive letters (bit 0 = `A:`, bit 25 = `Z:`).
+        drive_mask: u32,
+    },
+    /// One or more logical drives were removed (`DBT_DEVICEREMOVECOMPLETE`).
+    Removal {
+        /// Bitmask of removed logical drive letters (bit 0 = `A:`, bit 25 = `Z:`).
+        drive_mask: u32,
+    },
+}
+
+/// Decodes a Windows `DEV_BROADCAST_VOLUME::dbcv_unitmask` bitmask into
+/// uppercase drive letters (`'A'..='Z'`).
+#[must_use]
+pub fn drive_letters_from_mask(mask: u32) -> Vec<char> {
+    (0..26u8)
+        .filter(|bit| (mask & (1u32 << bit)) != 0)
+        .map(|bit| char::from(b'A' + bit))
+        .collect()
+}
+
 /// A notification from the OS that subsystems may act on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum HostEvent {
@@ -92,6 +117,8 @@ pub enum HostEvent {
     /// state (#222). The event carries nothing; the session is read from
     /// the state, so a forged control finds nothing to take up.
     UnlockRequested,
+    /// A logical volume arrived or was removed (#56, #60).
+    Volume(VolumeChange),
 }
 
 /// Decides whether the service accepts `STOP` from the SCM (#56, #220).

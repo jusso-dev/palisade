@@ -25,13 +25,16 @@
 
 #![forbid(unsafe_code)]
 
+pub mod consistency;
 pub mod engine;
 pub mod entry;
 pub mod files;
 pub mod scope;
+pub mod software;
 pub mod store;
 pub mod subsystem;
 pub mod track;
+pub mod watch;
 #[cfg(windows)]
 mod windows;
 

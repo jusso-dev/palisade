@@ -17,10 +17,11 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use palisade_proto::comms::ErrorCode;
 use palisade_proto::comms::inventory::{
-    BatchKind, DeltaOp, InventoryBatch, InventoryReply, MAX_INVENTORY_BODY, TemplateInventory,
-    template_fingerprint,
+    BatchKind, DeltaOp, DirectoryMerkleSummary, InventoryBatch, InventoryReply,
+    MAX_INVENTORY_BATCH, MAX_INVENTORY_BODY, MAX_RECONCILE_BODY, ReconcileReply, TemplateInventory,
+    diff_merkle_summaries, directory_merkle_summary, normalize_directory_key, template_fingerprint,
 };
-use palisade_proto::events::{HostId, Sha256Hex, TenantId, Timestamp, Uuid7};
+use palisade_proto::events::{BoundedVec, HostId, Sha256Hex, TenantId, Text, Timestamp, Uuid7};
 use sqlx::types::Uuid;
 
 use super::{EnrolService, refuse};
@@ -1098,6 +1099,140 @@ pub(super) async fn ingest(
     }
 }
 
+/// Compares an agent's [`DirectoryMerkleSummary`] against the server's active
+/// inventory for `device` and returns only the subtrees that differ (#60).
+///
+/// # Errors
+///
+/// Returns [`DbError`] if reading the device's stored inventory fails.
+pub async fn reconcile_merkle(
+    store: &dyn DeviceInventoryStore,
+    tenant: TenantId,
+    device: HostId,
+    summary: &DirectoryMerkleSummary,
+) -> Result<ReconcileReply, DbError> {
+    use std::collections::BTreeSet;
+
+    let Some(snapshot) = store.device_inventory(tenant, device).await? else {
+        return Ok(ReconcileReply {
+            generation: 0,
+            in_sync: false,
+            resync_required: true,
+            differing_directories: BoundedVec::default(),
+            missing_on_agent: BoundedVec::default(),
+            server_paths: BoundedVec::default(),
+        });
+    };
+    if !snapshot.complete || snapshot.generation != summary.generation {
+        return Ok(ReconcileReply {
+            generation: snapshot.generation,
+            in_sync: false,
+            resync_required: true,
+            differing_directories: BoundedVec::default(),
+            missing_on_agent: BoundedVec::default(),
+            server_paths: BoundedVec::default(),
+        });
+    }
+    let server_summary = directory_merkle_summary(
+        snapshot.generation,
+        snapshot.files.iter().map(|f| {
+            (
+                f.path.as_str(),
+                f.sha256,
+                f.authenticode_sha256,
+                f.size,
+                f.fixed_volume,
+                f.user_writable,
+            )
+        }),
+    )
+    .map_err(|e| DbError(e.to_owned()))?;
+
+    let diff = diff_merkle_summaries(summary, &server_summary);
+    if diff.is_empty() {
+        return Ok(ReconcileReply {
+            generation: snapshot.generation,
+            in_sync: true,
+            resync_required: false,
+            differing_directories: BoundedVec::default(),
+            missing_on_agent: BoundedVec::default(),
+            server_paths: BoundedVec::default(),
+        });
+    }
+
+    let affected_dirs: BTreeSet<&str> = diff
+        .differing_directories
+        .iter()
+        .chain(diff.missing_on_agent.iter())
+        .map(String::as_str)
+        .collect();
+    let mut paths = Vec::new();
+    for file in &snapshot.files {
+        if paths.len() >= MAX_INVENTORY_BATCH {
+            break;
+        }
+        let dir_key = normalize_directory_key(&file.path);
+        if affected_dirs.contains(dir_key.as_str())
+            && let Ok(text) = Text::new(file.path.clone())
+        {
+            paths.push(text);
+        }
+    }
+
+    let differing = BoundedVec::new(
+        diff.differing_directories
+            .into_iter()
+            .filter_map(|d| Text::new(d).ok())
+            .collect(),
+    )
+    .unwrap_or_default();
+    let missing = BoundedVec::new(
+        diff.missing_on_agent
+            .into_iter()
+            .filter_map(|d| Text::new(d).ok())
+            .collect(),
+    )
+    .unwrap_or_default();
+    let server_paths = BoundedVec::new(paths).unwrap_or_default();
+
+    Ok(ReconcileReply {
+        generation: snapshot.generation,
+        in_sync: false,
+        resync_required: false,
+        differing_directories: differing,
+        missing_on_agent: missing,
+        server_paths,
+    })
+}
+
+/// `POST /v1/inventory/reconcile` on the mTLS agent listener (#60).
+pub(super) async fn reconcile(
+    State(svc): State<Arc<EnrolService>>,
+    cert: Option<Extension<ClientCert>>,
+    body: Bytes,
+) -> Response {
+    let device = match svc.device(cert.as_ref().map(|Extension(c)| c)) {
+        Ok(d) => d,
+        Err(r) => return r.into_response(),
+    };
+    let Some(store) = svc.inventory_store() else {
+        return refuse(StatusCode::NOT_FOUND, ErrorCode::NotFound);
+    };
+    if body.len() > MAX_RECONCILE_BODY {
+        return refuse(StatusCode::PAYLOAD_TOO_LARGE, ErrorCode::BadRequest);
+    }
+    let Ok(summary) = serde_json::from_slice::<DirectoryMerkleSummary>(&body) else {
+        return refuse(StatusCode::BAD_REQUEST, ErrorCode::BadRequest);
+    };
+    match reconcile_merkle(store.as_ref(), device.tenant, device.device, &summary).await {
+        Ok(reply) => (StatusCode::OK, axum::Json(reply)).into_response(),
+        Err(e) => {
+            tracing::error!(error = %e, "failed to reconcile device inventory merkle summary");
+            crate::problem::Problem::for_status(StatusCode::INTERNAL_SERVER_ERROR).into_response()
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1341,5 +1476,118 @@ mod tests {
             .unwrap();
         assert!(done.complete);
         assert_eq!(store.snapshot(tenant, device).unwrap().files.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn merkle_reconciliation_detects_and_scopes_subtree_differences() {
+        let store = MemoryDeviceInventory::default();
+        let tenant = TenantId(id(1));
+        let device = HostId(id(2));
+        let snap = InventoryBatch {
+            generation: 1,
+            seq: 1,
+            kind: BatchKind::Snapshot { final_batch: true },
+            entries: BoundedVec::new(vec![
+                present(r"C:\Program Files\App\app.exe", 1, true, false),
+                present(r"C:\Tools\tool.exe", 2, true, true),
+                present(r"C:\Old\stale.exe", 3, true, true),
+            ])
+            .unwrap(),
+        };
+        store
+            .apply_batch(tenant, device, &snap, ts(1))
+            .await
+            .unwrap();
+
+        // Identical agent summary -> in_sync.
+        let matching = directory_merkle_summary(
+            1,
+            [
+                (
+                    r"C:\Program Files\App\app.exe",
+                    Sha256Hex::from_bytes([1; 32]),
+                    None,
+                    Some(1024),
+                    Some(true),
+                    Some(false),
+                ),
+                (
+                    r"C:\Tools\tool.exe",
+                    Sha256Hex::from_bytes([2; 32]),
+                    None,
+                    Some(1024),
+                    Some(true),
+                    Some(true),
+                ),
+                (
+                    r"C:\Old\stale.exe",
+                    Sha256Hex::from_bytes([3; 32]),
+                    None,
+                    Some(1024),
+                    Some(true),
+                    Some(true),
+                ),
+            ]
+            .into_iter(),
+        )
+        .unwrap();
+        let ok = reconcile_merkle(&store, tenant, device, &matching)
+            .await
+            .unwrap();
+        assert!(ok.in_sync);
+        assert!(ok.differing_directories.is_empty());
+        assert!(ok.missing_on_agent.is_empty());
+
+        // Agent modified C:\Tools\tool.exe and deleted C:\Old\stale.exe without syncing.
+        let drifted = directory_merkle_summary(
+            1,
+            [
+                (
+                    r"C:\Program Files\App\app.exe",
+                    Sha256Hex::from_bytes([1; 32]),
+                    None,
+                    Some(1024),
+                    Some(true),
+                    Some(false),
+                ),
+                (
+                    r"C:\Tools\tool.exe",
+                    Sha256Hex::from_bytes([99; 32]),
+                    None,
+                    Some(1024),
+                    Some(true),
+                    Some(true),
+                ),
+            ]
+            .into_iter(),
+        )
+        .unwrap();
+        let reply = reconcile_merkle(&store, tenant, device, &drifted)
+            .await
+            .unwrap();
+        assert!(!reply.in_sync);
+        assert!(!reply.resync_required);
+        assert_eq!(
+            reply
+                .differing_directories
+                .iter()
+                .map(Text::as_str)
+                .collect::<Vec<_>>(),
+            vec![r"c:\tools"]
+        );
+        assert_eq!(
+            reply
+                .missing_on_agent
+                .iter()
+                .map(Text::as_str)
+                .collect::<Vec<_>>(),
+            vec![r"c:\old"]
+        );
+        assert!(
+            reply
+                .server_paths
+                .iter()
+                .any(|p| p.as_str() == r"C:\Old\stale.exe")
+        );
     }
 }

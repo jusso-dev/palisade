@@ -130,6 +130,7 @@ impl Schema for super::grpc::RepositoryCommand {
         Field(6, None),
         Field(7, None),
         Field(8, None),
+        Field(9, None),
     ];
 }
 impl Schema for super::grpc::PolicyRequest {

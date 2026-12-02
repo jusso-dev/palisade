@@ -141,6 +141,7 @@ message RepositoryCommand {
   optional string reason = 6;
   optional uint64 max_size = 7;
   optional string requested_by = 8;
+  optional string path_prefix = 9;
 }
 
 message PolicyRequest {}

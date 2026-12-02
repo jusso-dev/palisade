@@ -4,10 +4,40 @@
 #![forbid(unsafe_code)]
 
 use palisade_core::platform::UtcTime;
+use palisade_fileid::fsctx::volume::LocationClass;
 use palisade_fileid::identity::{Field, FileIdentity};
 
 /// The most earlier paths an entry keeps ([`InvEntry::path_history`]).
 pub const MAX_PATH_HISTORY: usize = 10;
+
+/// Seven days in microseconds, used to roll [`InvEntry::exec_count_7d`].
+pub const EXEC_WINDOW_7D_MICROS: i64 = 7 * 86_400 * 1_000_000;
+
+/// Compact summary of one NTFS alternate data stream attached to a file (#60).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+pub struct StreamSummary {
+    /// Stream name without leading `:` or `:$DATA` suffix.
+    pub name: String,
+    /// Size of the stream in bytes.
+    pub size: u64,
+    /// Whether content sniffing classified the stream as executable (or unreadable/ambiguous).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub executable_content: Option<bool>,
+}
+
+/// Process identity that last wrote a file, joined from Kernel-File ETW (#59, #60).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+pub struct WriterProcess {
+    /// Process ID of the writer.
+    pub pid: u32,
+    /// Process creation timestamp (UTC microseconds) to guard against PID reuse.
+    pub created_micros: i64,
+    /// Full image path of the writing process.
+    pub image_path: String,
+    /// User SID of the writing process token, if known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_sid: Option<String>,
+}
 
 /// Identifies a file for the life of its inventory entry: the volume's
 /// serial number and the file's 128-bit ID. A rename or move within the
@@ -91,6 +121,9 @@ pub struct IdentitySummary {
     /// The product code of an installer package.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub msi_product: Option<String>,
+    /// Named NTFS alternate data streams discovered when `ads_scan` is enabled (#60).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub alternate_streams: Vec<StreamSummary>,
 }
 
 impl IdentitySummary {
@@ -123,7 +156,33 @@ impl IdentitySummary {
                 _ => None,
             },
             msi_product: id.installer.computed().and_then(|i| i.product_code.clone()),
+            alternate_streams: id
+                .fs
+                .streams
+                .computed()
+                .map(|s| {
+                    s.streams
+                        .iter()
+                        .map(|st| StreamSummary {
+                            name: st.name.clone(),
+                            size: st.size,
+                            executable_content: st.executable_content,
+                        })
+                        .collect()
+                })
+                .unwrap_or_default(),
         }
+    }
+
+    /// Whether the file itself or any enumerated alternate data stream holds
+    /// executable content.
+    #[must_use]
+    pub fn has_executable_content(&self) -> bool {
+        self.executable_content == Some(true)
+            || self
+                .alternate_streams
+                .iter()
+                .any(|s| s.executable_content == Some(true))
     }
 }
 
@@ -144,6 +203,12 @@ pub struct InvEntry {
     pub last_modified: Option<UtcTime>,
     /// When it last ran (#59).
     pub last_executed: Option<UtcTime>,
+    /// Rolling 7-day execution count joined from process monitor events (#59, #60).
+    pub exec_count_7d: u32,
+    /// Process identity that last wrote the file, joined from Kernel-File ETW (#59, #60).
+    pub writer: Option<WriterProcess>,
+    /// Linked installed software identifier from the software inventory (#60).
+    pub software_id: Option<String>,
     /// How the agent first learnt of it.
     pub discovery: Discovery,
     /// It was found by the initial scan, so it existed at install (E05's
@@ -152,6 +217,8 @@ pub struct InvEntry {
     /// Whether the file resides on a fixed local volume (#480). `None` when
     /// not known.
     pub fixed_volume: Option<bool>,
+    /// Volume location classification (OS volume, other fixed, removable, network, #60).
+    pub location_class: Option<LocationClass>,
     /// Whether a non-administrator can write the file or a folder above
     /// it. `None` when not assessed; see
     /// [`InvEntry::in_user_writable_location`].
@@ -163,6 +230,11 @@ pub struct InvEntry {
     /// Its content or metadata changed since `identity` was computed, so
     /// the identity must not be relied on until it is computed again.
     pub stale: bool,
+    /// Counted locally under `skip_os_vendor_signed_in_windir` without uploading
+    /// individually to the server (#60).
+    pub suppressed_from_upload: bool,
+    /// Aged out of the uploaded active set after `age_out_days` of inactivity (#60).
+    pub aged_out: bool,
 }
 
 impl InvEntry {
@@ -177,14 +249,43 @@ impl InvEntry {
             first_seen: now,
             last_modified: None,
             last_executed: None,
+            exec_count_7d: 0,
+            writer: None,
+            software_id: None,
             discovery,
             existing_at_install: discovery == Discovery::InitialScan,
             fixed_volume: None,
+            location_class: None,
             user_writable_location: None,
             state: EntryState::Present,
             deleted_at: None,
             stale: true,
+            suppressed_from_upload: false,
+            aged_out: false,
         }
+    }
+
+    /// Records an execution event at `at`, updating [`Self::last_executed`],
+    /// rolling [`Self::exec_count_7d`], and clearing [`Self::aged_out`].
+    pub fn record_execution(&mut self, at: UtcTime) {
+        let within_window = self
+            .last_executed
+            .is_some_and(|prev| at.0.saturating_sub(prev.0) <= EXEC_WINDOW_7D_MICROS);
+        if within_window {
+            self.exec_count_7d = self.exec_count_7d.saturating_add(1);
+        } else {
+            self.exec_count_7d = 1;
+        }
+        self.last_executed = Some(match self.last_executed {
+            Some(prev) if prev > at => prev,
+            _ => at,
+        });
+        self.aged_out = false;
+    }
+
+    /// Records the process that last wrote this file (#59, #60).
+    pub fn set_writer(&mut self, writer: WriterProcess) {
+        self.writer = Some(writer);
     }
 
     /// Whether the file counts as being in a user-writable location. Not

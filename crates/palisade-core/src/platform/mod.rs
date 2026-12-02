@@ -22,6 +22,7 @@
 
 mod env;
 mod process;
+mod software;
 
 use alloc::{string::String, vec::Vec};
 
@@ -29,6 +30,7 @@ use core::{fmt, net::IpAddr};
 
 pub use env::{ExpandError, MAX_EXPANDED_CHARS, expand_env_vars};
 pub use process::{MAX_ANCESTRY, ancestry};
+pub use software::{SoftwareEntry, SoftwareInventoryReader, SoftwareSource};
 
 use crate::VerificationError;
 

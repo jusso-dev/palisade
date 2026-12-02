@@ -1310,6 +1310,220 @@ pub(crate) fn set_background_thread(on: bool) -> io::Result<()> {
     Ok(())
 }
 
+/// Result of one non-blocking poll of [`DirChangeStream`].
+pub(crate) enum DirChangePoll {
+    /// No new directory change notifications ready yet.
+    Pending,
+    /// Raw `FILE_NOTIFY_INFORMATION` records copied out of the overlapped buffer.
+    Records(Vec<u8>),
+    /// The kernel notification buffer overflowed; the caller should rescan.
+    Overflow,
+}
+
+/// Non-blocking overlapped `ReadDirectoryChangesW` watcher for volumes without
+/// a USN change journal (FAT, exFAT, network shares, #60).
+pub(crate) struct DirChangeStream {
+    dir: HANDLE,
+    event: HANDLE,
+    overlapped: Box<windows_sys::Win32::System::IO::OVERLAPPED>,
+    buffer: Box<[u32]>,
+    pending: bool,
+}
+
+// SAFETY: `DirChangeStream` exclusively owns its directory handle, event
+// handle, heap-pinned `OVERLAPPED`, and heap-pinned I/O buffer. None of these
+// are thread-affine once opened, and `Drop` cancels and drains any pending I/O
+// before releasing the handles or buffers.
+unsafe impl Send for DirChangeStream {}
+
+impl DirChangeStream {
+    /// Buffer size for `ReadDirectoryChangesW` (64 KiB, aligned to 4 bytes).
+    const BUFFER_LEN: usize = 64 * 1024;
+    /// `ERROR_NOTIFY_ENUM_DIR`.
+    const ERROR_NOTIFY_ENUM_DIR: i32 = 1022;
+
+    /// Opens `root` and issues the first overlapped `ReadDirectoryChangesW`.
+    pub(crate) fn open(root: &str) -> io::Result<Self> {
+        use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+        use windows_sys::Win32::Storage::FileSystem::{
+            CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OVERLAPPED, FILE_LIST_DIRECTORY,
+            FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+        };
+        use windows_sys::Win32::System::IO::OVERLAPPED;
+        use windows_sys::Win32::System::Threading::CreateEventW;
+
+        if root.contains('\0') {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "directory watch path contains NUL",
+            ));
+        }
+        let wide: Vec<u16> = root.encode_utf16().chain([0]).collect();
+        // SAFETY: `wide` is a NUL-terminated UTF-16 path; the returned handle
+        // is checked against `INVALID_HANDLE_VALUE` and owned by `Self`.
+        let dir = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                FILE_LIST_DIRECTORY,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED,
+                std::ptr::null_mut(),
+            )
+        };
+        if dir == INVALID_HANDLE_VALUE || dir.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: creating a manual-reset, initially non-signalled unnamed event.
+        let event = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+        if event.is_null() {
+            let err = io::Error::last_os_error();
+            // SAFETY: `dir` was just opened by `CreateFileW` and is valid.
+            unsafe {
+                CloseHandle(dir);
+            }
+            return Err(err);
+        }
+        let overlapped = Box::new(OVERLAPPED {
+            hEvent: event,
+            ..OVERLAPPED::default()
+        });
+        let mut stream = Self {
+            dir,
+            event,
+            overlapped,
+            buffer: vec![0u32; Self::BUFFER_LEN / size_of::<u32>()].into_boxed_slice(),
+            pending: false,
+        };
+        stream.arm()?;
+        Ok(stream)
+    }
+
+    fn arm(&mut self) -> io::Result<()> {
+        use windows_sys::Win32::Foundation::ERROR_IO_PENDING;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_NOTIFY_CHANGE_ATTRIBUTES, FILE_NOTIFY_CHANGE_CREATION,
+            FILE_NOTIFY_CHANGE_DIR_NAME, FILE_NOTIFY_CHANGE_FILE_NAME,
+            FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_NOTIFY_CHANGE_SECURITY, FILE_NOTIFY_CHANGE_SIZE,
+            ReadDirectoryChangesW,
+        };
+        use windows_sys::Win32::System::Threading::ResetEvent;
+
+        // SAFETY: `self.event` is a valid event handle owned by `Self`.
+        unsafe {
+            ResetEvent(self.event);
+        }
+        let filter = FILE_NOTIFY_CHANGE_FILE_NAME
+            | FILE_NOTIFY_CHANGE_DIR_NAME
+            | FILE_NOTIFY_CHANGE_ATTRIBUTES
+            | FILE_NOTIFY_CHANGE_SIZE
+            | FILE_NOTIFY_CHANGE_LAST_WRITE
+            | FILE_NOTIFY_CHANGE_CREATION
+            | FILE_NOTIFY_CHANGE_SECURITY;
+        let byte_len = self.buffer.len() * size_of::<u32>();
+        // SAFETY: `self.dir` is an open overlapped directory handle, `self.buffer`
+        // (4-byte aligned, `byte_len` bytes) and `self.overlapped` are heap-pinned
+        // for the duration of the I/O, and `Drop` cancels and drains any pending
+        // operation before freeing them.
+        let ok = unsafe {
+            ReadDirectoryChangesW(
+                self.dir,
+                self.buffer.as_mut_ptr().cast(),
+                u32_len(byte_len),
+                1,
+                filter,
+                std::ptr::null_mut(),
+                self.overlapped.as_mut(),
+                None,
+            )
+        };
+        if ok != 0 {
+            self.pending = true;
+            return Ok(());
+        }
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() == i32::try_from(ERROR_IO_PENDING).ok() {
+            self.pending = true;
+            Ok(())
+        } else {
+            Err(err)
+        }
+    }
+
+    /// Polls for completed notifications without blocking.
+    pub(crate) fn poll(&mut self) -> io::Result<DirChangePoll> {
+        use windows_sys::Win32::System::IO::GetOverlappedResult;
+
+        if !self.pending {
+            self.arm()?;
+        }
+        // SAFETY: `self.event` is a valid event handle; timeout 0 polls without blocking.
+        match unsafe { WaitForSingleObject(self.event, 0) } {
+            WAIT_TIMEOUT => return Ok(DirChangePoll::Pending),
+            WAIT_OBJECT_0 => {}
+            _ => return Err(io::Error::last_os_error()),
+        }
+        self.pending = false;
+        let mut transferred = 0u32;
+        // SAFETY: the event is signalled so the overlapped operation has finished;
+        // `self.dir` and `self.overlapped` remain valid.
+        let ok = unsafe {
+            GetOverlappedResult(self.dir, self.overlapped.as_ref(), &raw mut transferred, 0)
+        };
+        if ok == 0 {
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() == Some(Self::ERROR_NOTIFY_ENUM_DIR) {
+                self.arm()?;
+                return Ok(DirChangePoll::Overflow);
+            }
+            return Err(err);
+        }
+        let max_bytes = self.buffer.len() * size_of::<u32>();
+        let len = usize::try_from(transferred).unwrap_or(0).min(max_bytes);
+        if len == 0 {
+            self.arm()?;
+            return Ok(DirChangePoll::Overflow);
+        }
+        let mut out = Vec::with_capacity(len);
+        for &word in &self.buffer[..len.div_ceil(size_of::<u32>())] {
+            let remaining = len.saturating_sub(out.len());
+            let bytes = word.to_ne_bytes();
+            let take = remaining.min(bytes.len());
+            out.extend_from_slice(&bytes[..take]);
+        }
+        self.arm()?;
+        Ok(DirChangePoll::Records(out))
+    }
+}
+
+impl Drop for DirChangeStream {
+    fn drop(&mut self) {
+        use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult};
+
+        if self.pending {
+            let mut transferred = 0u32;
+            // SAFETY: cancel the pending overlapped read and wait for it to
+            // complete before dropping `self.buffer`, `self.overlapped`, or handles.
+            unsafe {
+                let _ = CancelIoEx(self.dir, self.overlapped.as_ref());
+                let _ = GetOverlappedResult(
+                    self.dir,
+                    self.overlapped.as_ref(),
+                    &raw mut transferred,
+                    1,
+                );
+            }
+            self.pending = false;
+        }
+        // SAFETY: both handles were created in `open` and are closed once here.
+        unsafe {
+            CloseHandle(self.event);
+            CloseHandle(self.dir);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
