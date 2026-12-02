@@ -633,6 +633,7 @@ fn dev_server(args: &DevServerArgs) -> ExitCode {
             .with_routes(ListenerKind::Admin, dev.discovery_routes())
             .with_routes(ListenerKind::Admin, dev.catalogue_routes())
             .with_routes(ListenerKind::Admin, dev.inbox_routes())
+            .with_routes(ListenerKind::Admin, dev.apps_routes())
             .with_routes(ListenerKind::Admin, dev.recommendation_routes())
             .with_routes(ListenerKind::Admin, dev.baseline_routes())
             .with_routes(ListenerKind::Admin, assignment_routes)

@@ -5,6 +5,7 @@ use std::{ffi::OsString, path::PathBuf, process::ExitCode};
 
 use clap::{Parser, Subcommand};
 
+mod capture;
 mod diagnostics;
 mod fileid;
 mod inbox;
@@ -28,6 +29,11 @@ enum Command {
     Fileid {
         #[command(subcommand)]
         command: fileid::Command,
+    },
+    /// Capture a running process or folder/share into a `palisade.capture.v1` file.
+    Capture {
+        #[command(subcommand)]
+        command: capture::Command,
     },
     /// Scan local files or directories for air-gapped discovery. Use --out scan.palscan
     /// to sign and compress the inventory.
@@ -139,6 +145,7 @@ fn agent_command(
 fn main() -> ExitCode {
     let cli = Cli::parse();
     match cli.command {
+        Command::Capture { command } => capture::run(command),
         Command::Fileid { command } => fileid::run(command),
         Command::Policy {
             command: PolicyCommand::Import { bundle, config },

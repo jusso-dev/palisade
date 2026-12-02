@@ -128,6 +128,7 @@ impl PolicySettings {
                 safe_mode_behaviour: parsed.safe_mode_behaviour,
                 runtime: parsed.runtime,
                 log: parsed.log,
+                capture_station: None,
             },
             allow_local_overrides: parsed.allow_local_overrides,
             advanced: parsed.advanced,

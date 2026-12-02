@@ -8,8 +8,17 @@ use std::io::{Read as _, Write};
 use std::path::{Path, PathBuf};
 
 use palisade_core::{path::normalize, upcase::fold};
+use palisade_fileid::archive::{
+    CrawlBudget, CrawlError, CrawlLimits, CrawlOutput, CrawlWarning, crawl_archive,
+};
+use palisade_fileid::authenticode::{RevocationSet, TrustConfig, ValidityPolicy};
+use palisade_fileid::hash::{AlgorithmSet, HashOptions};
+use palisade_fileid::identity::{
+    self, IdentityContext, ProtectedList, Tiers, identify, identify_bytes,
+};
+use palisade_proto::comms::repo::IdentityContent;
 use palisade_proto::discovery::{Limits, scan};
-use palisade_proto::events::{HostId, Sha256Hex};
+use palisade_proto::events::{HostId, Sha256Hex, Timestamp};
 use serde::Serialize;
 
 use super::capture::{
@@ -248,6 +257,203 @@ impl FolderArgs {
     }
 }
 
+/// Outcome of capturing a local folder or share with optional archive
+/// `deep_crawl` (#72).
+#[derive(Clone, Debug)]
+pub struct LocalFolderCapture {
+    /// Produced `palisade.capture.v1` capture file.
+    pub capture: CaptureFile,
+    /// Total bytes extracted from nested archives during `deep_crawl`.
+    pub extracted_bytes: u64,
+    /// Non-fatal archive crawl warnings (for example encrypted members).
+    pub warnings: Vec<CrawlWarning>,
+}
+
+/// Scans a local folder or share `root_dir` into a `palisade.capture.v1`
+/// [`CaptureFile`] (`CaptureKind::Folder`), optionally crawling nested
+/// ZIP/MSI/CAB/ISO/WIM archives up to `crawl_limits` (default 2 GiB total
+/// extracted bytes).
+///
+/// # Errors
+///
+/// Returns an error if `name` is invalid, `root_dir` cannot be read, an
+/// archive exceeds `crawl_limits` (such as a zip bomb), or no executable files
+/// are found.
+pub fn capture_local_folder(
+    root_dir: &Path,
+    name: &str,
+    flat: bool,
+    deep_crawl: bool,
+    crawl_limits: CrawlLimits,
+    captured_at: Timestamp,
+) -> std::result::Result<LocalFolderCapture, String> {
+    let checked_name = model::check_name(name)?;
+    let mut disk_files = Vec::new();
+    collect_local_files(root_dir, 0, flat, &mut disk_files)?;
+    disk_files.sort();
+
+    let trust = TrustConfig::default();
+    let revocation = RevocationSet::default();
+    let validity = ValidityPolicy::default();
+    let protected = ProtectedList::defaults();
+    let ctx = IdentityContext {
+        code_trust: &trust,
+        tsa_trust: &trust,
+        catalogs: None,
+        revocation: &revocation,
+        validity: &validity,
+        now: captured_at.unix_micros().div_euclid(1_000_000),
+        clock_floor: None,
+        protected: &protected,
+        known_folders: None,
+        flat_algorithms: AlgorithmSet::DEFAULT,
+        hash_options: HashOptions::default(),
+        max_in_memory: identity::MAX_IN_MEMORY,
+        content_rules: None,
+        admin_sids: None,
+    };
+
+    let mut budget = CrawlBudget::new(crawl_limits);
+    let mut warnings = Vec::new();
+    let mut captured = Vec::new();
+    let mut seen_paths = BTreeSet::new();
+
+    let mut push_identity =
+        |rel_path: String, record: serde_json::Value| -> std::result::Result<(), String> {
+            let Ok(content) = IdentityContent::from_record(record) else {
+                return Ok(());
+            };
+            let Some(sha256) = content.sha256() else {
+                return Ok(());
+            };
+            let facts = FileFacts::from_content(&content);
+            if facts.empty || !facts.kind.is_some_and(|k| k != FileKind::Other) {
+                return Ok(());
+            }
+            if !seen_paths.insert(rel_path.to_lowercase()) {
+                return Ok(());
+            }
+            if captured.len() >= MAX_CAPTURE_FILES {
+                return Err(format!(
+                    "capture exceeds {MAX_CAPTURE_FILES} executable files"
+                ));
+            }
+            captured.push(CapturedFile {
+                sha256,
+                path: rel_path,
+                identity: content,
+                written: false,
+            });
+            Ok(())
+        };
+
+    for path in &disk_files {
+        let rel = path
+            .strip_prefix(root_dir)
+            .unwrap_or(path)
+            .to_string_lossy()
+            .replace('/', "\\");
+        if let Ok(id) = identify(path, Tiers::ALL, &ctx)
+            && let Ok(val) = serde_json::to_value(&id)
+        {
+            push_identity(rel.clone(), val)?;
+        }
+        if deep_crawl
+            && let Ok(meta) = std::fs::metadata(path)
+            && meta.len() <= crawl_limits.max_entry_bytes
+            && let Ok(bytes) = std::fs::read(path)
+        {
+            let mut crawl_out = CrawlOutput::default();
+            match crawl_archive(&rel, &bytes, &mut budget, &mut crawl_out) {
+                Ok(()) => {
+                    warnings.extend(crawl_out.warnings);
+                    for entry in crawl_out.entries {
+                        let leaf_name = entry
+                            .virtual_path
+                            .rsplit(['\\', '/', '!'])
+                            .next()
+                            .unwrap_or(&entry.virtual_path);
+                        let id = identify_bytes(&entry.bytes, Some(leaf_name), Tiers::ALL, &ctx);
+                        if let Ok(val) = serde_json::to_value(&id) {
+                            push_identity(entry.virtual_path, val)?;
+                        }
+                    }
+                }
+                Err(
+                    e @ (CrawlError::BudgetExceeded { .. }
+                    | CrawlError::MaxDepthExceeded { .. }
+                    | CrawlError::TooManyEntries { .. }),
+                ) => {
+                    return Err(e.to_string());
+                }
+                Err(e) => {
+                    warnings.push(CrawlWarning {
+                        path: rel,
+                        reason: e.to_string(),
+                    });
+                }
+            }
+        }
+    }
+
+    let capture = CaptureFile {
+        schema: CAPTURE_SCHEMA.to_owned(),
+        kind: CaptureKind::Folder,
+        name: checked_name,
+        captured_at,
+        root: Some(root_dir.to_string_lossy().into_owned()),
+        files: captured,
+    };
+    capture.check().map_err(|e| e.to_string())?;
+    Ok(LocalFolderCapture {
+        capture,
+        extracted_bytes: budget.extracted_bytes(),
+        warnings,
+    })
+}
+
+fn collect_local_files(
+    dir: &Path,
+    depth: usize,
+    flat: bool,
+    out: &mut Vec<PathBuf>,
+) -> std::result::Result<(), String> {
+    if depth > 64 {
+        return Ok(());
+    }
+    let meta = std::fs::symlink_metadata(dir)
+        .map_err(|e| format!("cannot inspect {}: {e}", dir.display()))?;
+    if meta.file_type().is_symlink() {
+        return Ok(());
+    }
+    if meta.is_file() {
+        out.push(dir.to_path_buf());
+        return Ok(());
+    }
+    if meta.is_dir() {
+        let mut children: Vec<PathBuf> = std::fs::read_dir(dir)
+            .map_err(|e| format!("cannot read {}: {e}", dir.display()))?
+            .filter_map(std::result::Result::ok)
+            .map(|e| e.path())
+            .collect();
+        children.sort();
+        for child in children {
+            let Ok(cmeta) = std::fs::symlink_metadata(&child) else {
+                continue;
+            };
+            if cmeta.file_type().is_symlink() {
+                continue;
+            }
+            if cmeta.is_file() {
+                out.push(child);
+            } else if cmeta.is_dir() && !flat {
+                collect_local_files(&child, depth + 1, flat, out)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::Root;
@@ -290,5 +496,127 @@ mod tests {
             None
         );
         assert!(scope.relative("/Apps/Billing/../Other/file.exe").is_err());
+    }
+
+    fn crc32(data: &[u8]) -> u32 {
+        let mut crc = 0xffff_ffffu32;
+        for &b in data {
+            crc ^= u32::from(b);
+            for _ in 0..8 {
+                let mask = 0u32.wrapping_sub(crc & 1);
+                crc = (crc >> 1) ^ (0xedb8_8320 & mask);
+            }
+        }
+        !crc
+    }
+
+    fn make_stored_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut central = Vec::new();
+        for (name, data) in entries {
+            let offset = u32::try_from(out.len()).unwrap();
+            let name_bytes = name.as_bytes();
+            let nlen = u16::try_from(name_bytes.len()).unwrap();
+            let dlen = u32::try_from(data.len()).unwrap();
+            let crc = crc32(data);
+            out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+            out.extend_from_slice(&20u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&crc.to_le_bytes());
+            out.extend_from_slice(&dlen.to_le_bytes());
+            out.extend_from_slice(&dlen.to_le_bytes());
+            out.extend_from_slice(&nlen.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(name_bytes);
+            out.extend_from_slice(data);
+
+            central.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+            central.extend_from_slice(&20u16.to_le_bytes());
+            central.extend_from_slice(&20u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&crc.to_le_bytes());
+            central.extend_from_slice(&dlen.to_le_bytes());
+            central.extend_from_slice(&dlen.to_le_bytes());
+            central.extend_from_slice(&nlen.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u32.to_le_bytes());
+            central.extend_from_slice(&offset.to_le_bytes());
+            central.extend_from_slice(name_bytes);
+        }
+        let cd_offset = u32::try_from(out.len()).unwrap();
+        let cd_size = u32::try_from(central.len()).unwrap();
+        let count = u16::try_from(entries.len()).unwrap();
+        out.extend_from_slice(&central);
+        out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&count.to_le_bytes());
+        out.extend_from_slice(&count.to_le_bytes());
+        out.extend_from_slice(&cd_size.to_le_bytes());
+        out.extend_from_slice(&cd_offset.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out
+    }
+
+    #[test]
+    fn local_folder_deep_crawl_extracts_nested_zip_and_enforces_budget() {
+        use palisade_fileid::archive::CrawlLimits;
+        use palisade_proto::events::Timestamp;
+
+        let dir =
+            std::env::temp_dir().join(format!("palisade-folder-deep-crawl-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = b"Write-Host 'hello from nested archive'\n";
+        let inner_zip = make_stored_zip(&[("nested/tool.ps1", script)]);
+        let outer_zip = make_stored_zip(&[("payload.zip", &inner_zip)]);
+        std::fs::write(dir.join("bundle.zip"), &outer_zip).unwrap();
+        std::fs::write(dir.join("run.ps1"), b"Write-Host 'top'\n").unwrap();
+
+        let ts = Timestamp::from_unix_micros(1_700_000_000_000_000).unwrap();
+        let res = super::capture_local_folder(
+            &dir,
+            "Bundle App",
+            false,
+            true,
+            CrawlLimits::default(),
+            ts,
+        )
+        .unwrap();
+        assert!(res.extracted_bytes >= script.len() as u64);
+        assert!(
+            res.capture.files.iter().any(|f| f
+                .path
+                .contains("bundle.zip!payload.zip!nested/tool.ps1")
+                || f.path.contains("tool.ps1")),
+            "nested script should be extracted: {:?}",
+            res.capture
+                .files
+                .iter()
+                .map(|f| &f.path)
+                .collect::<Vec<_>>()
+        );
+
+        // Tight budget rejects the archive safely.
+        let tight = CrawlLimits {
+            max_total_bytes: 16,
+            ..CrawlLimits::default()
+        };
+        let err =
+            super::capture_local_folder(&dir, "Bundle App", false, true, tight, ts).unwrap_err();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            err.contains("limit") || err.contains("budget") || err.contains("exceeded"),
+            "{err}"
+        );
     }
 }

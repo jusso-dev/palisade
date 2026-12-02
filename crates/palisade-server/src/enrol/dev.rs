@@ -58,6 +58,10 @@ pub struct DevServer {
     pub unlock_tokens: Arc<crate::token::MemoryTokenStore>,
     /// Shared grouped applications store (#74, #76, #79).
     pub applications: Arc<crate::apps::MemoryApplications>,
+    /// Shared capture files and application edit audit trails (#72).
+    pub app_aux: Arc<crate::apps::routes::MemoryAppState>,
+    /// Shared capture-station registry and live install-capture sessions (#72).
+    pub capture_sessions: Arc<crate::apps::session::MemoryCaptureSessions>,
     /// Shared catalogue staging, acceptance and overlay (#78).
     pub catalogues: Arc<crate::catalogue::store::Store>,
     /// Pinned public keys for the application catalogue.
@@ -348,6 +352,8 @@ impl DevServer {
         service.set_inventory(inventory.clone());
         service.set_unlock(Arc::clone(&unlock));
         let applications = Arc::new(crate::apps::MemoryApplications::default());
+        let app_aux = Arc::new(crate::apps::routes::MemoryAppState::default());
+        let capture_sessions = Arc::new(crate::apps::session::MemoryCaptureSessions::default());
         let review = Arc::new(crate::recommend::review::store::MemoryReview::default());
         let inbox = Arc::new(crate::inbox::store::MemoryInbox::default());
         let hits = Arc::new(crate::analytics::routes::MemoryHitStore::default());
@@ -365,6 +371,8 @@ impl DevServer {
             catalogues: Arc::default(),
             catalogue_keys: Vec::new(),
             applications,
+            app_aux,
+            capture_sessions,
             review,
             inbox,
             imports: Arc::new(crate::discovery::store::MemoryImports::default()),
@@ -490,6 +498,29 @@ impl DevServer {
             reports: self.reports.clone(),
             clock: Arc::clone(&self.clock),
         }
+    }
+
+    /// Application CRUD, merge/split/move/rename, missing dependencies,
+    /// capture import/rescan and live `capture_station` session routes (#72).
+    pub fn apps_routes(&self) -> axum::Router {
+        let Some(tenant) = dev_tenant() else {
+            return axum::Router::new();
+        };
+        let apps = crate::apps::routes::DevApps {
+            tenant,
+            applications: Arc::clone(&self.applications),
+            aux: Arc::clone(&self.app_aux),
+            sessions: Arc::clone(&self.capture_sessions),
+            devices: Arc::clone(&self.store),
+            inventory: Arc::clone(&self.inventory),
+            repo: Arc::clone(&self.repo),
+            catalogues: Arc::clone(&self.catalogues),
+            events: Arc::clone(&self.events),
+            clock: Arc::clone(&self.clock),
+        };
+        apps.clone().routes().merge(
+            apps.admin_routes(Arc::clone(&self.unlock_tokens) as Arc<dyn crate::token::TokenStore>),
+        )
     }
 
     /// The development recommendation run and review routes (#74, #75),

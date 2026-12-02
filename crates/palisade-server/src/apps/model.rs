@@ -19,6 +19,9 @@ pub const NEW_DAYS: i64 = 7;
 /// The longest application name, in characters.
 pub const MAX_NAME_CHARS: usize = 200;
 
+/// Fallback category label when an application matches no catalogue entry (#72).
+pub const UNCATEGORISED: &str = "uncategorised";
+
 /// What a member file does in its application.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -240,6 +243,12 @@ impl Application {
     /// Recomputes [`Self::confidence`] from the members.
     pub fn refresh_confidence(&mut self) {
         self.confidence = self.members.iter().map(|m| m.confidence).min().unwrap_or(0);
+    }
+
+    /// The catalogue category, falling back to [`UNCATEGORISED`].
+    #[must_use]
+    pub fn effective_category(&self) -> &str {
+        self.category.as_deref().unwrap_or(UNCATEGORISED)
     }
 }
 

@@ -392,23 +392,23 @@ pub struct ProcessKey {
     pub created: UtcTime,
 }
 
-impl std::fmt::Display for ProcessKey {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for ProcessKey {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         write!(f, "{}-{}", self.pid, self.created.0)
     }
 }
 
-impl std::str::FromStr for ProcessKey {
+impl core::str::FromStr for ProcessKey {
     type Err = &'static str;
 
-    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+    fn from_str(s: &str) -> core::result::Result<Self, Self::Err> {
         const INVALID: &str = "expected PID-creation_microseconds";
         let (pid, micros) = s.split_once('-').ok_or(INVALID)?;
         let key = Self {
             pid: pid.parse().map_err(|_| INVALID)?,
             created: UtcTime(micros.parse().map_err(|_| INVALID)?),
         };
-        if key.pid == 0 || key.to_string() != s {
+        if key.pid == 0 || alloc::format!("{key}") != s {
             return Err(INVALID);
         }
         Ok(key)

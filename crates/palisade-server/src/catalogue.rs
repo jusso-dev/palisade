@@ -120,6 +120,38 @@ pub enum Category {
 }
 
 impl Category {
+    /// The stable `snake_case` name stored on grouped applications (#72).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Browser => "browser",
+            Self::Productivity => "productivity",
+            Self::Communication => "communication",
+            Self::DeveloperTools => "developer_tools",
+            Self::InterpretersRuntimes => "interpreters_runtimes",
+            Self::RemoteAccess => "remote_access",
+            Self::VpnNetwork => "vpn_network",
+            Self::PasswordManagers => "password_managers",
+            Self::FileTransfer => "file_transfer",
+            Self::Archivers => "archivers",
+            Self::Media => "media",
+            Self::SecurityTools => "security_tools",
+            Self::SystemUtilities => "system_utilities",
+            Self::AdminTools => "admin_tools",
+            Self::AiAssistants => "ai_assistants",
+            Self::Games => "games",
+            Self::Virtualisation => "virtualisation",
+            Self::DatabaseTools => "database_tools",
+            Self::Printing => "printing",
+            Self::DriversHardware => "drivers_hardware",
+            Self::SharedRuntime => "shared_runtime",
+            Self::InstallersUpdaters => "installers_updaters",
+            Self::PotentiallyUnwanted => "potentially_unwanted",
+            Self::KnownMalicious => "known_malicious",
+            Self::Other => "other",
+        }
+    }
+
     /// Whether applications of this category are reviewed first, and their
     /// recommendations held (#78).
     #[must_use]

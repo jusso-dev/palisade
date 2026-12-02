@@ -209,6 +209,7 @@ Usage: pal <COMMAND>
 
 Commands:
   fileid   Inspect file identities: hashes, signatures, version information and the masquerade assessment
+  capture  Capture a running process or folder/share into a `palisade.capture.v1` file
   scan     Scan local files or directories for air-gapped discovery. Use --out scan.palscan to sign and compress the inventory
   explain  Explain the active policy decision for a file and record its redacted trace
   agent    Read diagnostics from the installed endpoint agent
@@ -291,6 +292,65 @@ Options:
       --json             Print a structured trace
       --config <CONFIG>  Agent install-time configuration
   -h, --help             Print help
+```
+
+## `pal capture`
+
+```text
+Capture a running process or folder/share into a `palisade.capture.v1` file
+
+Usage: pal capture <COMMAND>
+
+Commands:
+  process  Snapshot a running process and every module loaded into it into a `palisade.capture.v1` capture file
+  folder   Scan a local folder or network share into a `palisade.capture.v1` capture file, optionally extracting nested archives with `--deep-crawl`
+  help     Print this message or the help of the given subcommand(s)
+
+Options:
+  -h, --help  Print help
+```
+
+## `pal capture process`
+
+```text
+Snapshot a running process and every module loaded into it into a `palisade.capture.v1` capture file
+
+Usage: pal capture process [OPTIONS] <PID>
+
+Arguments:
+  <PID>  Decimal process ID (PID) of the running process to snapshot
+
+Options:
+      --name <NAME>  Application name recorded in the capture file (defaults to the image name)
+      --out <OUT>    Write the capture JSON to this file instead of standard output
+  -h, --help         Print help
+```
+
+## `pal capture folder`
+
+```text
+Scan a local folder or network share into a `palisade.capture.v1` capture file, optionally extracting nested archives with `--deep-crawl`
+
+Usage: pal capture folder [OPTIONS] <PATH>
+
+Arguments:
+  <PATH>  Local directory or network share to scan (symbolic links are skipped)
+
+Options:
+      --name <NAME>
+          Application name recorded in the capture file (defaults to the folder name)
+      --out <OUT>
+          Write the capture JSON to this file instead of standard output
+      --flat
+          Scan only files directly in PATH without descending into subdirectories
+      --deep-crawl
+          Extract and identify executables inside nested ZIP, MSI, CAB, ISO and WIM archives
+      --max-extract-bytes <MAX_EXTRACT_BYTES>
+          Maximum total extracted bytes across all archives during `--deep-crawl` (default 2 GiB) [default: 2147483648]
+      --max-depth <MAX_DEPTH>
+          Maximum archive nesting depth during `--deep-crawl` [default: 8]
+  -h, --help
+          Print help
 ```
 
 ## `pal explain`
