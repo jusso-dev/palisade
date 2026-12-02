@@ -39,6 +39,7 @@ fn sample_start(pid: u32) -> RawEvent {
         parent_pid: 4,
         parent_sequence: Some(1),
         session_id: 1,
+        user_sid: None,
         flags: Some(0x10),
         elevation: Some(Elevation::Limited),
         elevated: Some(false),

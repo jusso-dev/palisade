@@ -421,6 +421,7 @@ impl<S: TelemetrySink> ProcessMonitor<S> {
         let mut token = enrichment.token.unwrap_or_default();
         // The start record's own token fields are taken when the token
         // could not be read: they describe the same token.
+        token.user_sid = token.user_sid.or(s.user_sid);
         token.integrity = token.integrity.or(s.integrity);
         token.elevation = token.elevation.or(s.elevation);
         token.elevated = token.elevated.or(s.elevated);
@@ -742,6 +743,7 @@ mod tests {
             parent_pid: parent,
             parent_sequence: None,
             session_id: 1,
+            user_sid: None,
             flags: None,
             elevation: Some(Elevation::Limited),
             elevated: Some(false),

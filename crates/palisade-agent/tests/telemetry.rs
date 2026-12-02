@@ -33,6 +33,7 @@ fn start(pid: u32, created: i64, parent: u32, sequence: u64, parent_sequence: u6
         parent_pid: parent,
         parent_sequence: Some(parent_sequence),
         session_id: 1,
+        user_sid: None,
         flags: Some(0),
         elevation: Some(Elevation::Limited),
         elevated: Some(false),

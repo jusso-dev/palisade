@@ -160,6 +160,8 @@ pub struct ProcessStart {
     pub parent_sequence: Option<u64>,
     /// The session ID.
     pub session_id: u32,
+    /// User SID carried by a classic NT kernel logger start record.
+    pub user_sid: Option<String>,
     /// The process flags (version 1 and later).
     pub flags: Option<u32>,
     /// The token elevation type (version 3 and later).
@@ -587,6 +589,7 @@ fn process_start(r: &mut Reader<'_>, raw: &RawEvent) -> Result<ProcessStart, Dec
         parent_pid,
         parent_sequence,
         session_id,
+        user_sid: None,
         flags,
         elevation,
         elevated,
@@ -750,7 +753,7 @@ fn nt_kernel_process(r: &mut Reader<'_>, raw: &RawEvent) -> Result<KernelEvent, 
     } else {
         None
     };
-    let _user_sid = r.mof_sid("UserSID")?;
+    let user_sid = r.mof_sid("UserSID")?;
     let image_name = r.ansi("ImageFileName")?;
     let _command_line = r.unicode("CommandLine")?;
     let ts = nt::filetime_to_utc(raw.timestamp);
@@ -762,6 +765,7 @@ fn nt_kernel_process(r: &mut Reader<'_>, raw: &RawEvent) -> Result<KernelEvent, 
             parent_pid,
             parent_sequence: None,
             session_id,
+            user_sid: user_sid.map(|sid| sid.to_string()),
             flags,
             elevation: None,
             elevated: None,
@@ -1175,6 +1179,7 @@ mod tests {
             parent_pid: 1000,
             parent_sequence: Some(77),
             session_id: 1,
+            user_sid: None,
             flags: Some(0),
             elevation: Some(Elevation::Limited),
             elevated: Some(false),
@@ -1691,6 +1696,7 @@ mod tests {
                     assert_eq!(got.pid, s.pid);
                     assert_eq!(got.parent_pid, s.parent_pid);
                     assert_eq!(got.session_id, s.session_id);
+                    assert_eq!(got.user_sid.as_deref(), sid.map(|_| "S-1-5-18"));
                     assert_eq!(got.image_name, "cmd.exe");
                     assert_eq!(got.created, ts);
                     assert_eq!(got.creator_pid, s.creator_pid);

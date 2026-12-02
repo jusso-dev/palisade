@@ -1,10 +1,7 @@
-//! Multi-session RDS throughput and attribution acceptance test (#68).
-//!
-//! Exercises >= 500 process starts/s across 50 concurrent RDS user sessions
-//! through the full [`ProcessMonitor`] -> [`Enricher`] -> [`EvaluatingSink`]
-//! ([`ExecutionEvaluator`] + [`PolicyCache`]) -> [`Intake`]/[`Outlet`] path,
-//! verifying zero drops and 100% accurate per-session `WTSClient*` attribution
-//! and per-session policy evaluation.
+//! Portable replay of interleaved process starts across 50 synthetic sessions (#68).
+//! Encoded ETW records pass through the monitor, policy evaluator and event intake.
+//! Client metadata comes from a fixture. Live WTS attribution and RDS host CPU
+//! require a separate Windows measurement.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 
@@ -22,7 +19,7 @@ use palisade_agent::policy_cache::{
     AgentFacts, BoundedSink, CacheSetup, FileRecordStore, PolicyCache, PolicyStore, SignedEnvelopes,
 };
 use palisade_agent::telemetry::eval::{EvaluatingSink, ExecutionEvaluator, FileIdentifier};
-use palisade_agent::telemetry::kernel::{KernelEvent, ProcessStart};
+use palisade_agent::telemetry::kernel::{ProcessStart, encode};
 use palisade_agent::telemetry::monitor::{Enricher, Enrichment, MonitorSettings, ProcessMonitor};
 use palisade_agent::telemetry::output::Counters;
 use palisade_agent::telemetry::tree::{
@@ -31,7 +28,7 @@ use palisade_agent::telemetry::tree::{
 use palisade_core::Uuid7;
 use palisade_core::path::VolumeMap;
 use palisade_core::platform::{Clock, MonotonicTime, ProcessKey, SessionKind, UtcTime};
-use palisade_fileid::fsctx::AdminSids;
+use palisade_fileid::fsctx::{AdminSids, Sid};
 use palisade_fileid::hash::{FileKey, FileTime};
 use palisade_fileid::identity::{
     Field, FileIdentity, IdentityContext, PathInfo, Tier, Tiers, VolumeSummary, WritableSummary,
@@ -323,7 +320,7 @@ impl Enricher for MultiSessionEnricher {
 }
 
 #[test]
-fn multi_session_rds_sustains_500_starts_per_sec_with_accurate_wts_attribution_and_zero_drops() {
+fn synthetic_sessions_sustain_500_starts_per_sec_with_per_process_attribution() {
     // Policy allows RDS_APP_WIN32 only for corporate RDS endpoints
     // (RDS-CORP-* from 198.51.100.0/25); external RDS clients hit implicit deny.
     let doc = PolicyBuilder::new()
@@ -391,14 +388,13 @@ fn multi_session_rds_sustains_500_starts_per_sec_with_accurate_wts_attribution_a
         Arc::clone(&counters),
     );
 
-    // Pre-build 2,500 interleaved ProcessStart events across 50 concurrent RDS
-    // sessions (50 starts per session, interleaved round-robin so every session
-    // is active simultaneously).
+    // One classic start per session with no readable token, then 49 modern starts.
     let mut sessions = BTreeMap::new();
     for s in 1..=SESSIONS {
         sessions.insert(s, session_meta(s));
     }
-    let mut pid_session = BTreeMap::new();
+    let mut expected_creations = BTreeMap::new();
+    let mut readable_tokens = BTreeMap::new();
     let mut starts = Vec::with_capacity(TOTAL_STARTS);
     let mut next_pid = 10_000u32;
     for round in 0..STARTS_PER_SESSION {
@@ -406,14 +402,17 @@ fn multi_session_rds_sustains_500_starts_per_sec_with_accurate_wts_attribution_a
             let pid = next_pid;
             next_pid += 1;
             let created = UtcTime(Y2030_MICROS + i64::from(round) * 1_000 + i64::from(session_id));
-            pid_session.insert(ProcessKey { pid, created }, session_id);
-            starts.push(ProcessStart {
+            let key = ProcessKey { pid, created };
+            let allowed = sessions[&session_id].corp && round != 0;
+            expected_creations.insert(key, (session_id, allowed));
+            let mut start = ProcessStart {
                 pid,
                 sequence: Some(u64::from(pid)),
                 created,
                 parent_pid: 4,
                 parent_sequence: None,
                 session_id,
+                user_sid: None,
                 flags: None,
                 elevation: None,
                 elevated: Some(false),
@@ -425,18 +424,34 @@ fn multi_session_rds_sustains_500_starts_per_sec_with_accurate_wts_attribution_a
                 package_app_id: None,
                 security_mitigations: None,
                 creator_pid: 4,
-            });
+            };
+            if round == 0 {
+                start.image_name = "rds-app.exe".into();
+                let sid = sessions[&session_id].sid.parse::<Sid>().unwrap();
+                starts.push(encode::nt_process(
+                    &start,
+                    true,
+                    0,
+                    4,
+                    8,
+                    Some(&sid.to_bytes()),
+                    "rds-app.exe --fixture classic",
+                ));
+            } else {
+                readable_tokens.insert(key, session_id);
+                starts.push(encode::process_start(&start, 4, encode::filetime(created)));
+            }
         }
     }
     let enricher = MultiSessionEnricher {
-        pid_session,
+        pid_session: readable_tokens,
         sessions,
     };
 
-    // Timed throughput run across all 50 concurrent sessions.
+    // Time decoding, enrichment, evaluation and emission on the replay host.
     let t0 = Instant::now();
     for start in starts {
-        monitor.handle_decoded(KernelEvent::ProcessStart(start), &enricher);
+        monitor.handle(&start, &enricher);
     }
     let elapsed = t0.elapsed();
     let starts_per_sec = TOTAL_STARTS as f64 / elapsed.as_secs_f64().max(1e-6);
@@ -460,17 +475,37 @@ fn multi_session_rds_sustains_500_starts_per_sec_with_accurate_wts_attribution_a
         TOTAL_STARTS as u64
     );
 
-    // Verify 100% accurate per-session WTSClient* attribution and policy
-    // outcomes across all 50 sessions.
-    let mut created_per_session: BTreeMap<u32, usize> = BTreeMap::new();
-    let mut decisions_per_session: BTreeMap<u32, usize> = BTreeMap::new();
-    let mut corp_allowed = 0usize;
-    let mut ext_would_block = 0usize;
+    // Each input process must produce exactly one creation and one decision.
+    let mut expected_decisions = expected_creations.clone();
 
     while let Some(ev) = outlet.recv(Duration::ZERO) {
         let user = ev.user.as_ref().expect("event must carry user attribution");
-        let session_id = user.session_id.expect("event must carry session_id");
-        let expected = &enricher.sessions[&session_id];
+        let process = ev
+            .process
+            .as_ref()
+            .expect("event must identify its process");
+        let key: ProcessKey = process
+            .process_key
+            .as_ref()
+            .unwrap()
+            .as_str()
+            .parse()
+            .unwrap();
+        assert_eq!(process.pid, Some(key.pid));
+        let (session_id, allowed) = match ev.event_type {
+            EventType::ProcessCreated => expected_creations.remove(&key),
+            EventType::ExecDecision => expected_decisions.remove(&key),
+            other => panic!("unexpected event type: {other:?}"),
+        }
+        .unwrap_or_else(|| panic!("unexpected or duplicate {:?} for {key}", ev.event_type));
+        assert_eq!(user.session_id, Some(session_id), "process {key}");
+        let expected = session_meta(session_id);
+        if !enricher.pid_session.contains_key(&key) {
+            assert!(
+                process.cmdline.is_none(),
+                "classic ETW command line for {key}"
+            );
+        }
         assert_eq!(
             user.sid.as_ref().map(ToString::to_string).as_deref(),
             Some(expected.sid.as_str()),
@@ -497,37 +532,15 @@ fn multi_session_rds_sustains_500_starts_per_sec_with_accurate_wts_attribution_a
             "session {session_id} WTSClientBuildNumber mismatch"
         );
 
-        match ev.event_type {
-            EventType::ProcessCreated => {
-                *created_per_session.entry(session_id).or_default() += 1;
+        if ev.event_type == EventType::ExecDecision {
+            if allowed {
+                assert_eq!(ev.outcome, EventOutcome::Allowed, "process {key}");
+            } else {
+                assert_eq!(ev.outcome, EventOutcome::Audited, "process {key}");
+                assert_eq!(ev.action.as_str(), "would_block");
             }
-            EventType::ExecDecision => {
-                *decisions_per_session.entry(session_id).or_default() += 1;
-                if expected.corp {
-                    assert_eq!(ev.outcome, EventOutcome::Allowed);
-                    corp_allowed += 1;
-                } else {
-                    assert_eq!(ev.outcome, EventOutcome::Audited);
-                    assert_eq!(ev.action.as_str(), "would_block");
-                    ext_would_block += 1;
-                }
-            }
-            other => panic!("unexpected event type: {other:?}"),
         }
     }
-
-    assert_eq!(created_per_session.len(), SESSIONS as usize);
-    assert_eq!(decisions_per_session.len(), SESSIONS as usize);
-    for session_id in 1..=SESSIONS {
-        assert_eq!(
-            created_per_session[&session_id],
-            STARTS_PER_SESSION as usize
-        );
-        assert_eq!(
-            decisions_per_session[&session_id],
-            STARTS_PER_SESSION as usize
-        );
-    }
-    assert_eq!(corp_allowed, TOTAL_STARTS / 2);
-    assert_eq!(ext_would_block, TOTAL_STARTS / 2);
+    assert!(expected_creations.is_empty());
+    assert!(expected_decisions.is_empty());
 }
