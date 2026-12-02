@@ -95,7 +95,7 @@ pub const EVENT_FILE_WRITE: u16 = 16;
 /// Kernel-File `Rename` (handle-only) event ID.
 pub const EVENT_FILE_RENAME: u16 = 19;
 /// Kernel-File `SetDelete` (handle-only) event ID.
-pub const EVENT_FILE_SET_DELETE: u16 = 20;
+pub const EVENT_FILE_SET_DELETE: u16 = 18;
 /// Kernel-File `DeletePath` event ID.
 pub const EVENT_FILE_DELETE_PATH: u16 = 26;
 /// Kernel-File `RenamePath` event ID.
@@ -652,139 +652,81 @@ fn image(r: &mut Reader<'_>, timestamp: u64) -> Result<ImageEvent, DecodeError> 
 }
 
 fn kernel_file(r: &mut Reader<'_>, raw: &RawEvent) -> Result<FileEvent, DecodeError> {
-    if raw.version != 0 {
+    let name_event = matches!(raw.id, EVENT_FILE_NAME_CREATE | EVENT_FILE_NAME_DELETE);
+    if raw.version > 1 || (name_event && raw.version != 0) {
         return Err(DecodeError::UnknownVersion {
             id: raw.id,
             version: raw.version,
         });
     }
-    let timestamp = nt::filetime_to_utc(raw.timestamp);
-    match raw.id {
-        EVENT_FILE_NAME_CREATE | EVENT_FILE_NAME_DELETE => {
-            let file_key = r.pointer("FileKey")?;
-            let file_name = optional(r.unicode("FileName")?);
-            Ok(FileEvent {
-                kind: if raw.id == EVENT_FILE_NAME_CREATE {
-                    FileRecordKind::NameCreate
-                } else {
-                    FileRecordKind::NameDelete
-                },
-                pid: raw.header_pid,
-                tid: raw.header_tid,
-                file_object: 0,
-                file_key,
-                file_name,
-                byte_offset: None,
-                io_size: None,
-                timestamp,
-            })
-        }
-        EVENT_FILE_CREATE | EVENT_FILE_CREATE_NEW_FILE => {
-            r.pointer("Irp")?;
-            let file_object = r.pointer("FileObject")?;
-            let tid = r.u32("IssuingThreadId")?;
+    let kind = match raw.id {
+        EVENT_FILE_NAME_CREATE => FileRecordKind::NameCreate,
+        EVENT_FILE_NAME_DELETE => FileRecordKind::NameDelete,
+        EVENT_FILE_CREATE | EVENT_FILE_CREATE_NEW_FILE => FileRecordKind::Create,
+        EVENT_FILE_CLOSE => FileRecordKind::Close,
+        EVENT_FILE_WRITE => FileRecordKind::Write,
+        EVENT_FILE_RENAME | EVENT_FILE_RENAME_PATH => FileRecordKind::Rename,
+        EVENT_FILE_SET_DELETE | EVENT_FILE_DELETE_PATH => FileRecordKind::Delete,
+        other => return Err(DecodeError::UnknownEvent(other)),
+    };
+    let mut event = FileEvent {
+        kind,
+        pid: raw.header_pid,
+        tid: raw.header_tid,
+        file_object: 0,
+        file_key: 0,
+        file_name: None,
+        byte_offset: None,
+        io_size: None,
+        timestamp: nt::filetime_to_utc(raw.timestamp),
+    };
+    if name_event {
+        event.file_key = r.pointer("FileKey")?;
+        event.file_name = optional(r.unicode("FileName")?);
+        return Ok(event);
+    }
+    if kind == FileRecordKind::Write {
+        event.byte_offset = Some(r.u64("ByteOffset")?);
+    }
+    r.pointer("Irp")?;
+    // Kernel-File v0 has a pointer-sized ThreadId before FileObject. Never
+    // truncate it into a matching header TID. V1 carries a u32 after the pointers.
+    if raw.version == 0 {
+        event.tid = u32::try_from(r.pointer("ThreadId")?).unwrap_or(0);
+    }
+    event.file_object = r.pointer("FileObject")?;
+    if kind != FileRecordKind::Create {
+        event.file_key = r.pointer("FileKey")?;
+    }
+    if matches!(kind, FileRecordKind::Rename | FileRecordKind::Delete) {
+        r.pointer("ExtraInformation")?;
+    }
+    if raw.version == 1 {
+        event.tid = r.u32("IssuingThreadId")?;
+    }
+    match kind {
+        FileRecordKind::Create => {
             r.u32("CreateOptions")?;
             r.u32("CreateAttributes")?;
             r.u32("ShareAccess")?;
-            let file_name = optional(r.unicode("OpenPath")?);
-            Ok(FileEvent {
-                kind: FileRecordKind::Create,
-                pid: raw.header_pid,
-                tid,
-                file_object,
-                file_key: 0,
-                file_name,
-                byte_offset: None,
-                io_size: None,
-                timestamp,
-            })
+            event.file_name = optional(r.unicode("FileName")?);
         }
-        EVENT_FILE_CLOSE => {
-            r.pointer("Irp")?;
-            let file_object = r.pointer("FileObject")?;
-            let file_key = r.pointer("FileKey")?;
-            let tid = r.u32("IssuingThreadId")?;
-            Ok(FileEvent {
-                kind: FileRecordKind::Close,
-                pid: raw.header_pid,
-                tid,
-                file_object,
-                file_key,
-                file_name: None,
-                byte_offset: None,
-                io_size: None,
-                timestamp,
-            })
-        }
-        EVENT_FILE_WRITE => {
-            let byte_offset = r.u64("ByteOffset")?;
-            r.pointer("Irp")?;
-            let file_object = r.pointer("FileObject")?;
-            let file_key = r.pointer("FileKey")?;
-            let tid = r.u32("IssuingThreadId")?;
-            let io_size = r.u32("IoSize")?;
+        FileRecordKind::Write => {
+            event.io_size = Some(r.u32("IoSize")?);
             r.u32("IoFlags")?;
-            Ok(FileEvent {
-                kind: FileRecordKind::Write,
-                pid: raw.header_pid,
-                tid,
-                file_object,
-                file_key,
-                file_name: None,
-                byte_offset: Some(byte_offset),
-                io_size: Some(io_size),
-                timestamp,
-            })
+            if raw.version == 1 {
+                r.u32("ExtraFlags")?;
+            }
         }
-        EVENT_FILE_RENAME | EVENT_FILE_SET_DELETE => {
-            r.pointer("Irp")?;
-            let file_object = r.pointer("FileObject")?;
-            let file_key = r.pointer("FileKey")?;
-            r.pointer("ExtraInformation")?;
-            let tid = r.u32("IssuingThreadId")?;
+        FileRecordKind::Rename | FileRecordKind::Delete => {
             r.u32("InfoClass")?;
-            Ok(FileEvent {
-                kind: if raw.id == EVENT_FILE_RENAME {
-                    FileRecordKind::Rename
-                } else {
-                    FileRecordKind::Delete
-                },
-                pid: raw.header_pid,
-                tid,
-                file_object,
-                file_key,
-                file_name: None,
-                byte_offset: None,
-                io_size: None,
-                timestamp,
-            })
+            if matches!(raw.id, EVENT_FILE_RENAME_PATH | EVENT_FILE_DELETE_PATH) {
+                event.file_name = optional(r.unicode("FilePath")?);
+            }
         }
-        EVENT_FILE_DELETE_PATH | EVENT_FILE_RENAME_PATH => {
-            r.pointer("Irp")?;
-            let file_object = r.pointer("FileObject")?;
-            let file_key = r.pointer("FileKey")?;
-            r.pointer("ExtraInformation")?;
-            let tid = r.u32("IssuingThreadId")?;
-            r.u32("InfoClass")?;
-            let file_name = optional(r.unicode("FilePath")?);
-            Ok(FileEvent {
-                kind: if raw.id == EVENT_FILE_RENAME_PATH {
-                    FileRecordKind::Rename
-                } else {
-                    FileRecordKind::Delete
-                },
-                pid: raw.header_pid,
-                tid,
-                file_object,
-                file_key,
-                file_name,
-                byte_offset: None,
-                io_size: None,
-                timestamp,
-            })
-        }
-        other => Err(DecodeError::UnknownEvent(other)),
+        _ => {}
     }
+    Ok(event)
 }
 
 fn nt_kernel_process(r: &mut Reader<'_>, raw: &RawEvent) -> Result<KernelEvent, DecodeError> {
@@ -1054,8 +996,8 @@ pub mod encode {
         }
     }
 
-    /// Encodes a [`FileEvent`] in the [`KERNEL_FILE`] layout with `pointer_size`
-    /// (4 or 8).
+    /// Encodes a [`FileEvent`] with 4- or 8-byte pointers. Name mappings use
+    /// the v0 template and I/O records use v1.
     #[must_use]
     pub fn file_event(event: &FileEvent, pointer_size: u8) -> RawEvent {
         let mut d = Vec::new();
@@ -1095,6 +1037,7 @@ pub mod encode {
                 d.extend_from_slice(&event.tid.to_le_bytes());
                 d.extend_from_slice(&event.io_size.unwrap_or(0).to_le_bytes());
                 d.extend_from_slice(&0_u32.to_le_bytes()); // IoFlags
+                d.extend_from_slice(&0_u32.to_le_bytes()); // ExtraFlags (v1)
                 EVENT_FILE_WRITE
             }
             FileRecordKind::Rename => {
@@ -1129,7 +1072,10 @@ pub mod encode {
         RawEvent {
             provider: KERNEL_FILE,
             id,
-            version: 0,
+            version: u8::from(!matches!(
+                id,
+                EVENT_FILE_NAME_CREATE | EVENT_FILE_NAME_DELETE
+            )),
             pointer_size,
             header_pid: event.pid,
             header_tid: event.tid,
@@ -1548,6 +1494,44 @@ mod tests {
     }
 
     #[test]
+    fn kernel_file_manifest_write_versions_preserve_writer_and_size() {
+        // x64 Microsoft-Windows-Kernel-File event 16, independent of encode::file_event.
+        // https://github.com/microsoft/Tx/blob/master/Generated/Microsoft_Windows_Kernel_File.cs
+        // V0 places the pointer-sized ThreadId before FileObject. V1 moves the
+        // 32-bit IssuingThreadId after FileKey and ends with ExtraFlags.
+        let v0 = [37_u32, 0, 1, 0, 77, 0, 2, 3, 4, 5, 512, 6];
+        let v1 = [37_u32, 0, 1, 0, 2, 3, 4, 5, 77, 512, 6, 7];
+        for (version, words) in [(0, v0), (1, v1)] {
+            let raw = RawEvent {
+                provider: KERNEL_FILE,
+                id: 16,
+                version,
+                pointer_size: 8,
+                header_pid: 123,
+                header_tid: 99, // The thread issuing the write may differ.
+                timestamp: 0,
+                data: words.into_iter().flat_map(u32::to_le_bytes).collect(),
+            };
+            let KernelEvent::FileEvent(write) = decode(&raw).unwrap() else {
+                panic!("expected Kernel-File write");
+            };
+            assert_eq!((write.pid, write.tid), (123, 77));
+            assert_eq!(write.file_object, 0x3_0000_0002);
+            assert_eq!(write.file_key, 0x5_0000_0004);
+            assert_eq!(write.byte_offset, Some(37));
+            assert_eq!(write.io_size, Some(512));
+            if version == 0 {
+                let mut wide_tid = raw;
+                wide_tid.data[20] = 1; // High half of ThreadId is nonzero.
+                let KernelEvent::FileEvent(write) = decode(&wide_tid).unwrap() else {
+                    panic!("expected Kernel-File write");
+                };
+                assert_eq!(write.tid, 0);
+            }
+        }
+    }
+
+    #[test]
     fn kernel_file_records_round_trip_in_both_pointer_sizes() {
         let ts = UtcTime(1_795_000_000_000_000);
         let cases = [
@@ -1679,7 +1663,7 @@ mod tests {
         );
         // Unknown version and unknown ID fail closed.
         let mut bad_ver = encode::file_event(&cases[2], 8);
-        bad_ver.version = 1;
+        bad_ver.version = 2;
         assert!(matches!(
             decode(&bad_ver),
             Err(DecodeError::UnknownVersion { .. })

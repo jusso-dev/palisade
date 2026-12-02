@@ -1,6 +1,7 @@
 """Qualify scoped installer writes using the enrolled Windows service and loopback dev server (#70)."""
 
 import argparse
+from collections import Counter
 import csv
 from datetime import datetime, timedelta, timezone
 import hashlib
@@ -8,6 +9,7 @@ import json
 import ntpath
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -65,6 +67,8 @@ def learning_policy(roots, writers):
     return {"schema_version": "1.0.0", "rule_sets": [], "policy": {
         "id": "019a0000-0000-7000-8000-0000000000d1", "name": "Installer learning qualification",
         "revision": 2, "mode": "audit", "rule_sets": [],
+        "settings": {"advanced": {"diagnostics.subsystem": "telemetry", "diagnostics.start_unix_secs": int(now.timestamp()),
+                                  "diagnostics.duration_secs": 1200}},
         "mode_options": {"time_box": window, "learning": scope}}}
 
 
@@ -127,6 +131,65 @@ def passed(report):
         for role, status in (("machine", "captured"), ("user", "captured"), ("outside", "no_capture_observed"))))
 
 
+def trial_diagnostics(agent_dir, server_log, activated_at, device, installed):
+    """Keep local assessments and delivery evidence before uninstall deregisters the device."""
+    evidence = {"write_layouts": [], "local_assessments": {}, "errors": []}
+    hashes = {file["source_sha256"]: role for role, file in installed.items()}
+    logs = list((agent_dir / "logs").glob("agent.log*"))
+    if not logs:
+        evidence["errors"].append("agent logs unavailable")
+    for log in logs:
+        try:
+            with log.open(encoding="utf-8", errors="replace") as stream:
+                for line in stream:
+                    if "Kernel-File write layout" in line:
+                        layout = re.search(r"version=\d+ pointer_size=\d+ payload_bytes=\d+ decoded=(?:true|false)", line)
+                        if layout and layout[0] not in evidence["write_layouts"]:
+                            evidence["write_layouts"].append(layout[0])
+                    elif "learning write assessment" in line:
+                        row = re.search(r'revision=(\d+) writer_pid=(\d+) sha256="?([0-9a-f]{64})"? status=(\w+(?:\(\w+\))?)', line)
+                        if row and row[3] in hashes:
+                            role = hashes[row[3]]
+                            counts = evidence["local_assessments"].setdefault(role, Counter())
+                            counts[f"revision={row[1]} pid={row[2]} status={row[4]}"] += 1
+        except OSError as error:
+            evidence["errors"].append(f"{log.name}: {error}")
+    try:
+        health = json.loads((agent_dir / "data" / "health.json").read_bytes())
+        evidence["health_at"] = health["written_at"]
+        evidence["subsystems"] = {}
+        for row in health["detail"]["subsystems"]:
+            name = row["name"]
+            if name in ("process-monitor", "event-pipeline", "comms", "mode"):
+                evidence["subsystems"][name] = {"status": row["status"], "restarts": row.get("restarts", 0)}
+                if name == "process-monitor":
+                    evidence["subsystems"][name]["detail"] = row.get("message")
+    except (KeyError, OSError, ValueError) as error:
+        evidence["errors"].append(f"health: {error}")
+    try:
+        with server_log.open("rb") as stream:
+            delivery = Counter()
+            for record in records(stream):
+                if utc(record["timestamp"]) < activated_at:
+                    continue
+                fields = record.get("fields", {})
+                event = fields.get("event")
+                if event == "device.rejected" and record.get("span", {}).get("route", "").endswith("/UploadEvents"):
+                    delivery["upload authentication refused"] += 1
+                elif fields.get("device") != device:
+                    continue
+                elif event == "events.ingested":
+                    delivery[f"ingested {fields['event_type']}"] += 1
+                elif event == "events.rejected":
+                    delivery[f"rejected {fields['reason']}"] += 1
+                elif event == "agent.checkin":
+                    delivery[event] += 1
+            evidence["server_since_activation"] = delivery
+    except (KeyError, OSError, ValueError) as error:
+        evidence["errors"].append(f"server log: {error}")
+    return evidence
+
+
 def qualify(args, work):
     tag = "PalisadeLearning-" + uuid.uuid4().hex
     machine_root = Path(os.environ["ProgramFiles"]) / tag
@@ -143,6 +206,7 @@ def qualify(args, work):
     subprocess.run([writers["user"], "-NoProfile", "-NonInteractive", "-Command",
                     "Stop-Service msiserver -ErrorAction Stop"], check=True, timeout=60)
     policy = activate(args, (machine_root, user_root), writers.values())
+    activated_at = datetime.now(timezone.utc)
     if user_root.exists() or machine_root.exists():
         raise RuntimeError("Fixture install directory already exists")
     installed_msi = False
@@ -178,6 +242,8 @@ Start-Sleep -Seconds 2
                 time.sleep(2)
         report = evaluate(items, installed, policy, writers, sid)
         report["observation_wait_seconds"] = 180
+        report["diagnostics"] = trial_diagnostics(Path(os.environ["ProgramData"]) / "Palisade", args.server_log,
+                                                  activated_at, policy["device"], installed)
         args.out.write_text(json.dumps(report, indent=2), encoding="utf-8")
         print(json.dumps(report), flush=True)
         if not passed(report):

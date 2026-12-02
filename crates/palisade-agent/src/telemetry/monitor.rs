@@ -198,6 +198,7 @@ pub struct ProcessMonitor<S: TelemetrySink> {
     post_start: Option<Arc<dyn PostStartAction>>,
     file_objects: BoundedPathMap,
     file_keys: BoundedPathMap,
+    reported_write_layout: bool,
 }
 
 impl<S: TelemetrySink> std::fmt::Debug for ProcessMonitor<S> {
@@ -226,6 +227,7 @@ impl<S: TelemetrySink> ProcessMonitor<S> {
             post_start: None,
             file_objects: BoundedPathMap::default(),
             file_keys: BoundedPathMap::default(),
+            reported_write_layout: false,
         }
     }
 
@@ -340,7 +342,21 @@ impl<S: TelemetrySink> ProcessMonitor<S> {
         if raw.provider == kernel::KERNEL_FILE && !self.settings.file_writes {
             return;
         }
-        match kernel::decode(raw) {
+        let decoded = kernel::decode(raw);
+        if !self.reported_write_layout
+            && raw.provider == kernel::KERNEL_FILE
+            && raw.id == kernel::EVENT_FILE_WRITE
+        {
+            tracing::info!(
+                version = raw.version,
+                pointer_size = raw.pointer_size,
+                payload_bytes = raw.data.len(),
+                decoded = decoded.is_ok(),
+                "Kernel-File write layout"
+            );
+            self.reported_write_layout = true;
+        }
+        match decoded {
             Ok(KernelEvent::FileEvent(file)) => {
                 // A worker thread can emit I/O for a different issuing thread.
                 // Only the header thread has a corresponding observed PID here.

@@ -1334,6 +1334,13 @@ impl ExecutionEvaluator {
         let (status, _) = learning.record_file_write(&view, Some(writer), &obs, || {
             decision.as_ref().is_some_and(Decision::learning_candidate)
         });
+        tracing::debug!(
+            revision = view.revision,
+            writer_pid = writer.pid,
+            sha256 = obs.facts.get(PolicyField::HashSha256),
+            ?status,
+            "learning write assessment"
+        );
         EvalOutput {
             events: Vec::new(),
             decision,
