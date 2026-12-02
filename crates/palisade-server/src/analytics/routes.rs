@@ -837,6 +837,14 @@ mod tests {
             enrolled_at: ts(),
             last_seen: Some(ts()),
             revoked: false,
+            quarantined: false,
+            duplicate_suspected: false,
+            smbios_uuid: None,
+            macs: Vec::new(),
+            last_ip: None,
+            cert_expires_at: None,
+            stale_at: None,
+            replaced_by: None,
         });
     }
 

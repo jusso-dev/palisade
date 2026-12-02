@@ -75,6 +75,7 @@ async fn renewal_recovers_from_failed_identity_write_after_restart_over_mtls() {
         enrol: Some(enrol_config(&env, env.server.code, env.server.pki.pin())),
         proxy: None,
         no_proxy: Vec::new(),
+        ..CommsConfig::default()
     };
     let machine = Machine(Arc::new(MemoryProtector::new().unwrap()));
     let mut ctx = boot(&config, &machine).await;

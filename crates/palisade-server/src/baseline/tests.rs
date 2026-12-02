@@ -746,6 +746,14 @@ fn enrol(store: &MemoryStore, n: u32, t: TenantId) {
         enrolled_at: at(0),
         last_seen: None,
         revoked: false,
+        quarantined: false,
+        duplicate_suspected: false,
+        smbios_uuid: None,
+        macs: Vec::new(),
+        last_ip: None,
+        cert_expires_at: None,
+        stale_at: None,
+        replaced_by: None,
     });
 }
 

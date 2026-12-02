@@ -1232,8 +1232,25 @@ impl UnlockService {
         device: HostId,
         actor: Uuid7,
     ) -> Result<DeviceSecret, UnlockError> {
-        let now = self.clock.now();
         let secret = DeviceSecret::generate().map_err(|e| UnlockError::Crypto(e.to_string()))?;
+        self.escrow_device_daily_secret(tenant, device, actor, secret.clone())?;
+        Ok(secret)
+    }
+
+    /// Escrows a device-generated 256-bit offline daily-code secret (#222
+    /// Mechanism C, #223) encrypted at rest under this service's KEK.
+    ///
+    /// # Errors
+    ///
+    /// [`UnlockError::Crypto`] if envelope encryption fails.
+    pub fn escrow_device_daily_secret(
+        &self,
+        tenant: TenantId,
+        device: HostId,
+        actor: Uuid7,
+        secret: DeviceSecret,
+    ) -> Result<(), UnlockError> {
+        let now = self.clock.now();
         let row_id = device.0.to_string();
         let ctx = RowContext {
             tenant_id: tenant,
@@ -1256,7 +1273,7 @@ impl UnlockService {
             reason: None,
             ticket: None,
         });
-        Ok(secret)
+        Ok(())
     }
 
     /// Derives a device's offline daily code for `day` (or today UTC if `None`)

@@ -2943,6 +2943,7 @@ async fn pg_enrol_store_enforces_rls_cert_rotation_and_nonces() {
         revoked: false,
         allowed_sources: vec![IpNet::from_str("10.0.0.0/8").unwrap()],
         require_hardware_key: true,
+        permit_replace: false,
     };
     store.add_code(code_hash, &code).await.unwrap();
     let outside: IpAddr = "192.0.2.5".parse().unwrap();
@@ -3050,6 +3051,14 @@ async fn pg_enrol_store_enforces_rls_cert_rotation_and_nonces() {
         enrolled_at: ts(10),
         last_seen: None,
         revoked: false,
+        quarantined: false,
+        duplicate_suspected: false,
+        smbios_uuid: None,
+        macs: Vec::new(),
+        last_ip: None,
+        cert_expires_at: None,
+        stale_at: None,
+        replaced_by: None,
     };
     store.add_device(&rec).await.unwrap();
     assert_eq!(
@@ -4235,6 +4244,14 @@ async fn assigned_reference_drift_uses_the_pin_and_live_group_membership() {
         enrolled_at: now,
         last_seen: None,
         revoked: false,
+        quarantined: false,
+        duplicate_suspected: false,
+        smbios_uuid: None,
+        macs: Vec::new(),
+        last_ip: None,
+        cert_expires_at: None,
+        stale_at: None,
+        replaced_by: None,
     };
     dev.store.add_device(member.clone());
     for d in [

@@ -124,6 +124,8 @@ impl PolicySettings {
                 eventlog: parsed.eventlog,
                 policy: None,
                 tamper: None,
+                crypto: None,
+                transport: None,
                 fail_mode: parsed.fail_mode,
                 safe_mode_behaviour: parsed.safe_mode_behaviour,
                 runtime: parsed.runtime,

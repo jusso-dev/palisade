@@ -365,20 +365,27 @@ fn check_config(path: Option<&Path>) -> ExitCode {
 }
 
 /// [`server::prepare`] plus the database checks that need no connection
-/// ([`db::preflight`]), with every problem reported at once. `check-config`
-/// and `serve` both run it before binding.
+/// ([`db::preflight`]) and enrolment ceremony file checks, with every problem
+/// reported at once. `check-config` and `serve` both run it before binding.
 fn prepare_all(config: &Config, host: &[net::HostAddr]) -> Result<server::Prepared, Vec<String>> {
+    use palisade_proto::pki::Clock as _;
     let prepared = server::prepare(config, host);
-    let db_errors = config
+    let mut extra_errors = config
         .database
         .as_ref()
         .map(db::preflight)
         .unwrap_or_default();
-    match (prepared, db_errors.is_empty()) {
+    if let Some(enrol) = &config.enrol {
+        extra_errors.extend(crate::enrol::production::preflight(
+            enrol,
+            palisade_proto::pki::SystemClock.now(),
+        ));
+    }
+    match (prepared, extra_errors.is_empty()) {
         (Ok(p), true) => Ok(p),
-        (Ok(_), false) => Err(db_errors),
+        (Ok(_), false) => Err(extra_errors),
         (Err(mut e), _) => {
-            e.extend(db_errors);
+            e.extend(extra_errors);
             Err(e)
         }
     }
@@ -617,6 +624,10 @@ fn dev_server(args: &DevServerArgs) -> ExitCode {
             .with_routes(ListenerKind::Admin, dev.service.admin_routes())
             .with_routes(
                 ListenerKind::Admin,
+                dev.service.operator_routes(dev.unlock_tokens.clone()),
+            )
+            .with_routes(
+                ListenerKind::Admin,
                 crate::enrol::health::admin_routes(dev.service.clone(), dev.unlock_tokens.clone()),
             )
             .with_routes(ListenerKind::Admin, dev.dev_routes())
@@ -725,9 +736,32 @@ async fn serve_async(config: Config) -> ExitCode {
         },
     };
     let clock_settings = config.clock.clone();
+    let enrol_stack = match &config.enrol {
+        Some(enrol_cfg) => match crate::enrol::production::ProductionEnrol::load(
+            enrol_cfg,
+            std::sync::Arc::new(palisade_proto::pki::SystemClock),
+            database.as_ref(),
+        ) {
+            Ok(stack) => {
+                tracing::info!("production enrolment, check-in and operator routes mounted");
+                Some(stack)
+            }
+            Err(e) => {
+                tracing::error!(error = %e, "enrolment service start-up failed; not starting");
+                if let Some(db) = &database {
+                    db.close().await;
+                }
+                return ExitCode::FAILURE;
+            }
+        },
+        None => None,
+    };
     let mut server = Server::new(config, prepared);
     if database.is_some() {
         server = server.with_database();
+    }
+    if let Some(stack) = &enrol_stack {
+        server = stack.mount(server);
     }
     let running = server.start();
     let watcher = database

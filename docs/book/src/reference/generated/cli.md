@@ -138,6 +138,7 @@ Options:
 
 ```text
 Usage: palisade-agent (--console | --service) [--config <path>]
+       palisade-agent --enrol --server <url> --code-file <path|-> [--ca-pin <pin>] [--trust <mode>] [--crypto-profile <profile>] [--data-dir <path>] [--config <path>] [--json]
        palisade-agent --simulate [--scenario <path>]
        palisade-agent --stash-enroll-token=<token>
        palisade-agent --seal-image
@@ -210,7 +211,7 @@ Commands:
   fileid   Inspect file identities: hashes, signatures, version information and the masquerade assessment
   scan     Scan local files or directories for air-gapped discovery. Use --out scan.palscan to sign and compress the inventory
   explain  Explain the active policy decision for a file and record its redacted trace
-  agent    Read diagnostics from the installed endpoint agent
+  agent    Manage and read diagnostics from the installed endpoint agent
   policy   Manage the installed agent's local policy
   inbox    List, inspect and triage applications on the admin listener
   update   Sign and verify the signed update manifest of a release
@@ -224,11 +225,12 @@ Options:
 ## `pal agent`
 
 ```text
-Read diagnostics from the installed endpoint agent
+Manage and read diagnostics from the installed endpoint agent
 
 Usage: pal agent <COMMAND>
 
 Commands:
+  enrol       Enrol the installed agent with a management server using a registration code file or stdin
   explain     Explain the installed policy's decision for a file
   status      Read the coarse live service state from the local Windows diagnostic pipe
   subsystems  Read live subsystem checks with the installed signed CLI as an elevated administrator
@@ -237,6 +239,25 @@ Commands:
 
 Options:
   -h, --help  Print help
+```
+
+## `pal agent enrol`
+
+```text
+Enrol the installed agent with a management server using a registration code file or stdin
+
+Usage: pal agent enrol [OPTIONS] --server <URL> --code-file <PATH>
+
+Options:
+      --server <URL>              Management server HTTPS URL (for example `https://palisade.example.com:8443`)
+      --code-file <PATH>          Path to a file holding the registration code, or `-` to read from standard input
+      --ca-pin <PIN>              Root CA pin (`sha256/<64 lowercase hex digits>`). Falls back to `PALISADE_CA_PIN`
+      --trust <MODE>              Server certificate trust mode (`pinned` or `pinned+os`) [possible values: pinned, pinned+os]
+      --crypto-profile <PROFILE>  TLS cryptographic profile (`default` or `asd-strict`) [possible values: default, asd-strict]
+      --config <PATH>             Agent install-time configuration file
+      --data-dir <PATH>           Override the agent data directory where the sealed identity is written
+      --json                      Print the enrolment summary as JSON
+  -h, --help                      Print help
 ```
 
 ## `pal agent health`

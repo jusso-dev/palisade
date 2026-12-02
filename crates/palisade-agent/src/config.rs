@@ -215,6 +215,22 @@ impl Default for EventLogConfig {
     }
 }
 
+/// Cryptographic policy settings (`[crypto]`, #223).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct CryptoConfig {
+    /// TLS cipher suite & key exchange profile (`default` or `asd-strict`).
+    pub profile: crate::comms::tls::CryptoProfile,
+}
+
+/// Transport verification settings (`[transport]`, #223).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct TransportConfig {
+    /// Server certificate trust mode (`pinned` or `pinned+os`).
+    pub trust: crate::comms::tls::TrustMode,
+}
+
 /// The effective agent configuration.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct AgentConfig {
@@ -224,6 +240,10 @@ pub struct AgentConfig {
     pub policy: PolicyConfig,
     /// Cached policy read protection.
     pub tamper: TamperConfig,
+    /// Cryptographic profile (`default` | `asd-strict`, #223).
+    pub crypto: CryptoConfig,
+    /// Transport trust verification mode (`pinned` | `pinned+os`, #223).
+    pub transport: TransportConfig,
     /// See [`FailMode`].
     pub fail_mode: FailMode,
     /// See [`SafeModeBehaviour`].
@@ -248,6 +268,10 @@ pub struct ConfigLayer {
     pub policy: Option<PolicyLayer>,
     /// `[tamper]`.
     pub tamper: Option<TamperLayer>,
+    /// `[crypto]`.
+    pub crypto: Option<CryptoLayer>,
+    /// `[transport]`.
+    pub transport: Option<TransportLayer>,
     /// `fail_mode`.
     pub fail_mode: Option<FailMode>,
     /// `safe_mode_behaviour`.
@@ -256,6 +280,22 @@ pub struct ConfigLayer {
     pub runtime: Option<RuntimeLayer>,
     /// `[log]`.
     pub log: Option<LogLayer>,
+}
+
+/// Optional settings from the `[crypto]` table (#223).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CryptoLayer {
+    /// `crypto.profile`.
+    pub profile: Option<crate::comms::tls::CryptoProfile>,
+}
+
+/// Optional settings from the `[transport]` table (#223).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TransportLayer {
+    /// `transport.trust`.
+    pub trust: Option<crate::comms::tls::TrustMode>,
 }
 
 /// Optional settings from the `[eventlog]` table.
@@ -346,6 +386,14 @@ impl ConfigLayer {
         if let Some(level) = self.tamper.as_ref().and_then(|t| t.config_read_level) {
             config.tamper.config_read_level = level;
             set("tamper.config_read_level");
+        }
+        if let Some(profile) = self.crypto.as_ref().and_then(|c| c.profile) {
+            config.crypto.profile = profile;
+            set("crypto.profile");
+        }
+        if let Some(trust) = self.transport.as_ref().and_then(|t| t.trust) {
+            config.transport.trust = trust;
+            set("transport.trust");
         }
         if let Some(v) = self.fail_mode {
             config.fail_mode = v;

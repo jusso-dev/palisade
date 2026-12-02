@@ -253,6 +253,88 @@ impl fmt::Debug for Rng {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct CryptoError(pub(crate) &'static str);
 
+/// Uncompressed SEC1 P-384 public point length (`0x04 || x:48 || y:48`).
+pub(crate) const P384_POINT_LEN: usize = 97;
+
+/// Ephemeral P-384 ECDH keypair for one-shot device-secret escrow (#222, #223).
+pub(crate) struct EcdhP384Ephemeral {
+    private: ring::agreement::EphemeralPrivateKey,
+    public: [u8; P384_POINT_LEN],
+}
+
+impl fmt::Debug for EcdhP384Ephemeral {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("EcdhP384Ephemeral(..)")
+    }
+}
+
+impl EcdhP384Ephemeral {
+    /// Generates a fresh ephemeral P-384 keypair.
+    pub(crate) fn generate() -> Result<Self, CryptoError> {
+        let rng = SystemRandom::new();
+        let private =
+            ring::agreement::EphemeralPrivateKey::generate(&ring::agreement::ECDH_P384, &rng)
+                .map_err(|_| CryptoError("ECDH P-384 key generation failed"))?;
+        let pub_bytes = private
+            .compute_public_key()
+            .map_err(|_| CryptoError("ECDH P-384 public key computation failed"))?;
+        let public: [u8; P384_POINT_LEN] = pub_bytes
+            .as_ref()
+            .try_into()
+            .map_err(|_| CryptoError("unexpected P-384 public point length"))?;
+        Ok(Self { private, public })
+    }
+
+    /// Uncompressed P-384 public point (`0x04 || x || y`).
+    pub(crate) const fn public_point(&self) -> &[u8; P384_POINT_LEN] {
+        &self.public
+    }
+
+    /// Performs ECDH P-384 with `peer_public` and derives a 32-byte AES-256
+    /// key via HKDF-SHA384 with `salt` and `info`.
+    pub(crate) fn agree_and_derive_aes256(
+        self,
+        peer_public: &[u8],
+        salt: &[u8],
+        info: &[&[u8]],
+    ) -> Result<zeroize::Zeroizing<[u8; 32]>, CryptoError> {
+        if peer_public.len() != P384_POINT_LEN || peer_public.first() != Some(&0x04) {
+            return Err(CryptoError("invalid P-384 peer public point"));
+        }
+        let peer =
+            ring::agreement::UnparsedPublicKey::new(&ring::agreement::ECDH_P384, peer_public);
+        ring::agreement::agree_ephemeral(self.private, &peer, |shared| {
+            hkdf_sha384_32(salt, shared, info)
+        })
+        .map_err(|_| CryptoError("ECDH P-384 agreement failed"))?
+    }
+}
+
+/// Marker length for HKDF output expansion into a 32-byte AES-256 key.
+struct Aes256KeyLen;
+
+impl ring::hkdf::KeyType for Aes256KeyLen {
+    fn len(&self) -> usize {
+        32
+    }
+}
+
+fn hkdf_sha384_32(
+    salt: &[u8],
+    ikm: &[u8],
+    info: &[&[u8]],
+) -> Result<zeroize::Zeroizing<[u8; 32]>, CryptoError> {
+    let salt = ring::hkdf::Salt::new(ring::hkdf::HKDF_SHA384, salt);
+    let prk = salt.extract(ikm);
+    let okm = prk
+        .expand(info, Aes256KeyLen)
+        .map_err(|_| CryptoError("HKDF-SHA384 expand failed"))?;
+    let mut key = zeroize::Zeroizing::new([0u8; 32]);
+    okm.fill(&mut *key)
+        .map_err(|_| CryptoError("HKDF-SHA384 fill failed"))?;
+    Ok(key)
+}
+
 /// A private signing key held in process memory.
 pub(crate) enum PrivateKey {
     EcdsaP384(EcdsaKeyPair),

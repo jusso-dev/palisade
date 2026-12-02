@@ -106,10 +106,18 @@ use crate::events::{
 
 /// The enrolment endpoint (POST, TLS without a client certificate).
 pub const PATH_ENROL: &str = "/v1/enrol";
+/// Single-use P-384 ECDH escrow public key endpoint for device-generated
+/// offline daily-code secrets (GET, TLS without a client certificate) (#222, #223).
+pub const PATH_ESCROW_KEY: &str = "/v1/enrol/escrow-key";
+/// Expired-certificate grace-period re-enrolment endpoint (POST, TLS without
+/// a client certificate; gated by `enrol.allow_reenrol_on_expiry`) (#223).
+pub const PATH_REENROL: &str = "/v1/reenrol";
 /// The certificate renewal endpoint (POST, mTLS) (#223, #224).
 pub const PATH_RENEW: &str = "/v1/renew";
 /// The check-in endpoint (POST, mTLS).
 pub const PATH_CHECKIN: &str = "/v1/checkin";
+/// Revocation list endpoint for relays and mTLS peers (GET, mTLS) (#223).
+pub const PATH_REVOCATIONS: &str = "/v1/revocations";
 
 /// Optional image provenance on an authenticated check-in. Legacy servers
 /// ignore the header and receive the same strict v1 JSON body.
@@ -289,6 +297,32 @@ pub struct DeviceFacts {
     pub agent_version: Text<64>,
 }
 
+/// Single-use P-384 ECDH escrow offer returned by `GET /v1/enrol/escrow-key`
+/// (#222, #223).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EscrowKeyResponse {
+    /// Random 16-byte single-use escrow key identifier.
+    pub key_id: Base64<{ crate::pki::escrow::KEY_ID_LEN }>,
+    /// Server's ephemeral uncompressed P-384 public point (97 bytes).
+    pub public_key: Base64<97>,
+    /// Expiry timestamp of this single-use escrow key.
+    pub expires_at: Timestamp,
+}
+
+/// Device-generated 256-bit offline daily-code secret sealed to the server's
+/// escrow key (#222 Mechanism C, #223).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EscrowedSecret {
+    /// Escrow key identifier returned by `GET /v1/enrol/escrow-key`.
+    pub key_id: Base64<{ crate::pki::escrow::KEY_ID_LEN }>,
+    /// Device's ephemeral uncompressed P-384 public point (97 bytes).
+    pub ephemeral_key: Base64<97>,
+    /// AES-256-GCM ciphertext (`nonce:12 || ciphertext:32 || tag:16`).
+    pub ciphertext: Base64<{ crate::pki::escrow::CIPHERTEXT_LEN }>,
+}
+
 /// The signed part of an enrolment request. It travels as the exact JSON
 /// bytes the device key signed ([`EnrolRequest::payload`]).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -307,6 +341,10 @@ pub struct EnrolPayload {
     pub created_at: Timestamp,
     /// What the device reports about itself.
     pub facts: DeviceFacts,
+    /// Optional device-generated 256-bit offline daily-code secret sealed to
+    /// the server's escrow key (#222 Mechanism C, #223).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub escrowed_secret: Option<EscrowedSecret>,
 }
 
 /// `POST /v1/enrol`: the enrolment request (#223).
@@ -328,9 +366,9 @@ impl EnrolRequest {
     ///
     /// [`WireError::TooLarge`] if the payload is too long, and
     /// [`WireError::Sign`] if signing fails.
-    pub fn sign(
+    pub fn sign<K: crate::pki::leaf_key::DeviceSigner + ?Sized>(
         payload: &EnrolPayload,
-        key: &crate::pki::leaf_key::LeafKey,
+        key: &K,
     ) -> Result<Self, WireError> {
         let bytes = serde_json::to_vec(payload).map_err(|_| WireError::Encode)?;
         let signature = key.sign_enrolment(&bytes).map_err(WireError::Sign)?;
@@ -436,9 +474,9 @@ impl RenewRequest {
     /// [`WireError::TooLarge`] if the payload exceeds 4 KiB,
     /// [`WireError::Encode`] if JSON serialisation fails, and
     /// [`WireError::Sign`] if signing fails.
-    pub fn sign(
+    pub fn sign<K: crate::pki::leaf_key::DeviceSigner + ?Sized>(
         payload: &RenewPayload,
-        key: &crate::pki::leaf_key::LeafKey,
+        key: &K,
     ) -> Result<Self, WireError> {
         let bytes = serde_json::to_vec(payload).map_err(|_| WireError::Encode)?;
         let signature = key.sign_renewal(&bytes).map_err(WireError::Sign)?;
@@ -483,6 +521,138 @@ pub struct RenewResponse {
     /// Optional refreshed signed trust set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trust_set: Option<Base64<{ crate::pki::trust_set::MAX_ENVELOPE_LEN }>>,
+}
+
+/// The signed part of an expired-certificate grace re-enrolment request
+/// (`POST /v1/reenrol`, #223 `enrol.allow_reenrol_on_expiry`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReenrolPayload {
+    /// The enrolled device ID whose certificate expired.
+    pub device_id: HostId,
+    /// Serial number bytes of the expired certificate.
+    pub expired_serial: Base64<32>,
+    /// Public key (DER SPKI) of the expired device key.
+    pub previous_public_key: Base64<{ crate::pki::key::MAX_SPKI_LEN }>,
+    /// Public key (DER SPKI) of the replacement device key.
+    pub public_key: Base64<{ crate::pki::key::MAX_SPKI_LEN }>,
+    /// How the replacement key is protected.
+    pub key_protection: KeyProtection,
+    /// Single-use replay nonce.
+    pub nonce: Base64<32>,
+    /// When the device constructed this request.
+    pub created_at: Timestamp,
+}
+
+/// `POST /v1/reenrol`: expired-certificate grace-period re-enrolment (#223).
+///
+/// Proves possession of both the replacement key (`signature`) and the expired
+/// device key (`previous_signature`) over the exact payload bytes.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReenrolRequest {
+    /// The JSON of a [`ReenrolPayload`], exactly as signed.
+    pub payload: Base64<4096>,
+    /// Proof of possession of the replacement key (`palisade-renew-v1\0 || payload`).
+    pub signature: Base64<96>,
+    /// Proof of possession of the expired device key (`palisade-enrol-v1\0 || payload`).
+    pub previous_signature: Base64<96>,
+}
+
+impl ReenrolRequest {
+    /// Builds and dual-signs a grace-period re-enrolment request.
+    ///
+    /// # Errors
+    ///
+    /// [`WireError::TooLarge`], [`WireError::Encode`] or [`WireError::Sign`].
+    pub fn sign<
+        K1: crate::pki::leaf_key::DeviceSigner + ?Sized,
+        K2: crate::pki::leaf_key::DeviceSigner + ?Sized,
+    >(
+        payload: &ReenrolPayload,
+        new_key: &K1,
+        previous_key: &K2,
+    ) -> Result<Self, WireError> {
+        let bytes = serde_json::to_vec(payload).map_err(|_| WireError::Encode)?;
+        let signature = new_key.sign_renewal(&bytes).map_err(WireError::Sign)?;
+        let previous_signature = previous_key
+            .sign_enrolment(&bytes)
+            .map_err(WireError::Sign)?;
+        Ok(Self {
+            payload: Base64::new(bytes)?,
+            signature: Base64::new(signature)?,
+            previous_signature: Base64::new(previous_signature)?,
+        })
+    }
+
+    /// Verifies both proofs of possession over the exact received payload
+    /// bytes, returning `(payload, new_public_key, previous_public_key)`.
+    ///
+    /// # Errors
+    ///
+    /// [`WireError::Malformed`] or [`WireError::BadProof`].
+    pub fn open(
+        &self,
+    ) -> Result<(ReenrolPayload, crate::pki::PublicKey, crate::pki::PublicKey), WireError> {
+        let payload: ReenrolPayload =
+            serde_json::from_slice(self.payload.as_bytes()).map_err(|_| WireError::Malformed)?;
+        let new_key = crate::pki::PublicKey::from_spki_der(payload.public_key.as_bytes())
+            .map_err(|_| WireError::Malformed)?;
+        let prev_key = crate::pki::PublicKey::from_spki_der(payload.previous_public_key.as_bytes())
+            .map_err(|_| WireError::Malformed)?;
+        if new_key.key_type() != crate::pki::KeyType::P384
+            || prev_key.key_type() != crate::pki::KeyType::P384
+        {
+            return Err(WireError::Malformed);
+        }
+        crate::pki::leaf_key::verify_renewal(
+            &new_key,
+            self.payload.as_bytes(),
+            self.signature.as_bytes(),
+        )
+        .map_err(|_| WireError::BadProof)?;
+        crate::pki::leaf_key::verify_enrolment(
+            &prev_key,
+            self.payload.as_bytes(),
+            self.previous_signature.as_bytes(),
+        )
+        .map_err(|_| WireError::BadProof)?;
+        Ok((payload, new_key, prev_key))
+    }
+}
+
+/// One revoked device certificate entry synced to relays (#223).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RevokedSerialEntry {
+    /// Device ID that owned the revoked certificate.
+    pub device_id: HostId,
+    /// Lowercase hex certificate serial number.
+    pub serial_hex: Text<64>,
+    /// When the revocation took effect.
+    pub revoked_at: Timestamp,
+}
+
+/// Maximum revoked serial entries carried in one revocation list snapshot.
+pub const MAX_REVOCATION_ENTRIES: usize = 4096;
+/// Maximum DER CRL size carried in a revocation sync response (256 KiB).
+pub const MAX_CRL_DER: usize = 256 * 1024;
+
+/// `GET /v1/revocations`: revocation list snapshot pushed/synced to relays
+/// every check-in (#223).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RevocationListResponse {
+    /// Monotonic CRL/revocation version number.
+    pub version: u64,
+    /// When this revocation list was generated.
+    pub issued_at: Timestamp,
+    /// Next expected update time.
+    pub next_update: Timestamp,
+    /// Signed X.509 DER CRL issued by the issuing CA.
+    pub crl_der: Base64<MAX_CRL_DER>,
+    /// Machine-readable revoked serial entries for immediate relay deny-listing.
+    pub revoked: BoundedVec<RevokedSerialEntry, MAX_REVOCATION_ENTRIES>,
 }
 
 /// A health summary sent with each check-in (#67 refines it).
@@ -590,6 +760,12 @@ pub struct CheckIn {
     /// no update status is being reported.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub update_report: Option<crate::update::UpdateReport>,
+    /// Current SMBIOS system UUID, used for clone/duplicate detection (#223).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub smbios_uuid: Option<Text<64>>,
+    /// Current MAC addresses, used for clone/duplicate detection (#223).
+    #[serde(default, skip_serializing_if = "BoundedVec::is_empty")]
+    pub macs: BoundedVec<Text<17>, MAX_ADDRESSES>,
 }
 
 /// The enforcement mode a device reports at check-in (#69), so device
@@ -645,6 +821,17 @@ pub struct CheckInResponse {
     /// Left out when no update is offered.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub update_offer: Option<crate::update::UpdateOffer>,
+    /// Monotonic certificate revocation list version for relay sync (#223).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub revocation_version: u64,
+    /// Whether this device is currently quarantined and receiving lockdown
+    /// policy only (#223).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub quarantined: bool,
+}
+
+fn is_zero(v: &u64) -> bool {
+    *v == 0
 }
 
 impl CheckInResponse {
@@ -679,6 +866,9 @@ pub enum ErrorCode {
     /// The device certificate is unknown, revoked or does not match the
     /// device record. The agent must re-enrol.
     DeviceRejected,
+    /// Expired-certificate re-enrolment is disabled by server policy
+    /// (`enrol.allow_reenrol_on_expiry = false`) or the grace period elapsed.
+    ReenrolDisabled,
     /// Nothing is published for this device yet.
     NotFound,
 }

@@ -35,6 +35,7 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
         Mode::Simulate => simulate(&args),
+        Mode::Enrol => enrol_cmd(&args),
         Mode::Status => status(args.json),
         Mode::ShowConfig => show_config(&args),
         Mode::Explain | Mode::ExplainPid(_) => explain_cmd(&args),
@@ -67,6 +68,217 @@ fn unlock(args: &cli::Args, op: palisade_proto::pki::unlock::Operation) -> ExitC
 fn unlock(_: &cli::Args, _: palisade_proto::pki::unlock::Operation) -> ExitCode {
     eprintln!("palisade-agent: --unlock-stop and --unlock-uninstall are only available on Windows");
     ExitCode::FAILURE
+}
+
+/// `--enrol`: enrols this device with the management server using a
+/// registration code read from a file or stdin (`-`), never a CLI flag (#223, #227).
+fn enrol_cmd(args: &cli::Args) -> ExitCode {
+    use palisade_agent::comms::{
+        CommsConfig,
+        enrol::{EnrolConfig, parse_pin},
+        transport::{Endpoint, Proxy, bypasses},
+    };
+    use palisade_proto::events::Timestamp;
+    use std::io::Read as _;
+    use zeroize::Zeroizing;
+
+    const MAX_CODE_BYTES: u64 = 1024;
+
+    let loaded = match admin_config(args) {
+        Ok(l) => l,
+        Err(code) => return code,
+    };
+    let Some(server_raw) = &args.enrol.server else {
+        return ExitCode::from(2);
+    };
+    let Some(code_file) = &args.enrol.code_file else {
+        return ExitCode::from(2);
+    };
+    let server = match Endpoint::parse(server_raw) {
+        Ok(e) => e,
+        Err(e) => {
+            eprintln!("palisade-agent: invalid --server URL: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    let pin_raw = match args
+        .enrol
+        .ca_pin
+        .clone()
+        .or_else(|| std::env::var("PALISADE_CA_PIN").ok())
+    {
+        Some(p) => p,
+        None => {
+            eprintln!("palisade-agent: --ca-pin or PALISADE_CA_PIN is required for enrolment");
+            return ExitCode::from(2);
+        }
+    };
+    let ca_pin = match parse_pin(&pin_raw) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("palisade-agent: invalid CA pin: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    let raw_code = if code_file.as_os_str() == "-" {
+        let mut buf = Zeroizing::new(Vec::new());
+        if let Err(e) = std::io::stdin()
+            .take(MAX_CODE_BYTES + 1)
+            .read_to_end(&mut buf)
+        {
+            eprintln!("palisade-agent: cannot read registration code from stdin: {e}");
+            return ExitCode::FAILURE;
+        }
+        buf
+    } else {
+        let file = match std::fs::File::open(code_file) {
+            Ok(f) => f,
+            Err(e) => {
+                eprintln!(
+                    "palisade-agent: cannot open code file {}: {e}",
+                    code_file.display()
+                );
+                return ExitCode::FAILURE;
+            }
+        };
+        let mut buf = Zeroizing::new(Vec::new());
+        if let Err(e) = file.take(MAX_CODE_BYTES + 1).read_to_end(&mut buf) {
+            eprintln!(
+                "palisade-agent: cannot read code file {}: {e}",
+                code_file.display()
+            );
+            return ExitCode::FAILURE;
+        }
+        buf
+    };
+    if raw_code.len() as u64 > MAX_CODE_BYTES {
+        eprintln!("palisade-agent: registration code input is too large");
+        return ExitCode::from(2);
+    }
+    let code_str = match std::str::from_utf8(&raw_code) {
+        Ok(s) => Zeroizing::new(s.trim().to_owned()),
+        Err(_) => {
+            eprintln!("palisade-agent: registration code must be valid UTF-8");
+            return ExitCode::from(2);
+        }
+    };
+    if code_str.is_empty() {
+        eprintln!("palisade-agent: registration code input is empty");
+        return ExitCode::from(2);
+    }
+
+    let data_dir = match args.enrol.data_dir.clone() {
+        Some(dir) => dir,
+        None => match palisade_agent::comms::data_dir(|k| std::env::var(k).ok()) {
+            Ok(dir) => dir,
+            Err(e) => {
+                eprintln!("palisade-agent: cannot determine data directory: {e}");
+                return ExitCode::FAILURE;
+            }
+        },
+    };
+    let proxy = match std::env::var("PALISADE_PROXY")
+        .ok()
+        .map(|p| Proxy::parse(&p))
+        .transpose()
+    {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("palisade-agent: invalid PALISADE_PROXY: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    let no_proxy: Vec<String> = std::env::var("NO_PROXY")
+        .or_else(|_| std::env::var("no_proxy"))
+        .map(|v| v.split(',').map(str::to_owned).collect())
+        .unwrap_or_default();
+    let crypto_profile = args
+        .enrol
+        .crypto_profile
+        .unwrap_or(loaded.config.crypto.profile);
+    let trust_mode = args
+        .enrol
+        .trust_mode
+        .unwrap_or(loaded.config.transport.trust);
+    let comms_cfg = CommsConfig {
+        data_dir,
+        enrol: Some(EnrolConfig {
+            server: server.clone(),
+            code: (*code_str).clone(),
+            ca_pin,
+            no_proxy: no_proxy.clone(),
+            proxy: proxy.clone().filter(|_| !bypasses(&no_proxy, &server.host)),
+            crypto_profile,
+            trust_mode,
+            require_hardware_key: false,
+        }),
+        proxy,
+        no_proxy,
+        crypto_profile,
+        trust_mode,
+        require_hardware_key: false,
+    };
+    let hostname = std::env::var("COMPUTERNAME")
+        .or_else(|_| std::env::var("HOSTNAME"))
+        .unwrap_or_else(|_| "palisade-host".to_owned());
+    let Some(facts) = palisade_agent::comms::device_facts(&hostname) else {
+        eprintln!("palisade-agent: cannot build device facts for enrolment");
+        return ExitCode::FAILURE;
+    };
+    let now =
+        Timestamp::from_unix_micros(palisade_agent::admin::now_micros()).unwrap_or(Timestamp::MIN);
+    #[cfg(windows)]
+    let protector: Box<dyn palisade_agent::policy_cache::Protector> =
+        palisade_agent::policy_cache::protect::platform();
+    #[cfg(not(windows))]
+    let protector: Box<dyn palisade_agent::policy_cache::Protector> =
+        match palisade_agent::policy_cache::MemoryProtector::new() {
+            Ok(p) => Box::new(p),
+            Err(e) => {
+                eprintln!("palisade-agent: cannot initialise identity protector: {e}");
+                return ExitCode::FAILURE;
+            }
+        };
+    let runtime = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(e) => {
+            eprintln!("palisade-agent: cannot start async runtime: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    match runtime.block_on(palisade_agent::comms::load_or_enrol(
+        &comms_cfg, protector, facts, now,
+    )) {
+        Ok((identity, _)) => {
+            if args.json {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "device_id": identity.device,
+                        "tenant_id": identity.tenant,
+                        "group_id": identity.group,
+                        "checkin_url": identity.checkin_url,
+                        "key_protection": identity.key_protection,
+                        "daily_code_escrowed": identity.daily_code_secret.is_some(),
+                    })
+                );
+            } else {
+                println!("palisade-agent: enrolled device {}", identity.device.0);
+                println!("  tenant:         {}", identity.tenant.0);
+                println!("  group:          {}", identity.group);
+                println!("  check-in URL:   {}", identity.checkin_url);
+                println!("  key protection: {:?}", identity.key_protection);
+            }
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("palisade-agent: enrolment failed: {e}");
+            ExitCode::FAILURE
+        }
+    }
 }
 
 /// `--status`: prints the health snapshot.

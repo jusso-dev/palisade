@@ -35,6 +35,7 @@
 
 pub(crate) mod crypto;
 pub mod daily_code;
+pub mod escrow;
 #[cfg(feature = "issuance")]
 pub mod issue;
 pub mod key;

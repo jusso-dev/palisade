@@ -238,6 +238,69 @@ impl CaCertificate {
         })
     }
 
+    /// Loads a previously issued root or issuing CA certificate from DER bytes
+    /// (for example from an offline root ceremony, #15, #224).
+    ///
+    /// Validates the certificate structure, P-384 public key, `basicConstraints`
+    /// CA flag, common name, serial number and validity window.
+    ///
+    /// # Errors
+    ///
+    /// [`IssueError::WrongIssuer`] unless `purpose` is `RootCa` or `IssuingCa`,
+    /// [`IssueError::Encoding`] if the DER is malformed or not a CA certificate,
+    /// [`IssueError::UnsupportedSubjectKey`] if the subject key is not P-384,
+    /// [`IssueError::BadName`] if the common name is missing or invalid, or
+    /// [`IssueError::BadSerial`] / [`IssueError::TimeOutOfRange`].
+    pub fn from_der(der: Vec<u8>, purpose: KeyPurpose) -> Result<Self, IssueError> {
+        if !matches!(purpose, KeyPurpose::RootCa | KeyPurpose::IssuingCa) {
+            return Err(IssueError::WrongIssuer {
+                expected: KeyPurpose::IssuingCa,
+                actual: purpose,
+            });
+        }
+        let summary = palisade_fileid::authenticode::CertSummary::from_der(&der)
+            .map_err(|_| IssueError::Encoding)?;
+        if !summary.basic_constraints.as_ref().is_some_and(|bc| bc.ca) {
+            return Err(IssueError::Encoding);
+        }
+        let common_name = summary
+            .subject
+            .common_name()
+            .ok_or(IssueError::BadName)?
+            .to_owned();
+        let _ = name(&common_name)?;
+        let spki_der = extract_spki_from_cert_der(&der).ok_or(IssueError::Encoding)?;
+        let public_key =
+            PublicKey::from_spki_der(&spki_der).map_err(|_| IssueError::UnsupportedSubjectKey)?;
+        p384(&public_key)?;
+        if public_key.spki_sha256().to_string() != summary.spki_sha256 {
+            return Err(IssueError::Encoding);
+        }
+        let serial = decode_hex_serial(&summary.serial).ok_or(IssueError::BadSerial)?;
+        if serial.is_empty() || serial.len() > 20 {
+            return Err(IssueError::BadSerial);
+        }
+        let not_before = summary
+            .not_before
+            .checked_mul(MICROS_PER_SECOND)
+            .and_then(Timestamp::from_unix_micros)
+            .ok_or(IssueError::TimeOutOfRange)?;
+        let not_after = summary
+            .not_after
+            .checked_mul(MICROS_PER_SECOND)
+            .and_then(Timestamp::from_unix_micros)
+            .ok_or(IssueError::TimeOutOfRange)?;
+        let validity = Validity::new(not_before, not_after).map_err(|_| IssueError::Encoding)?;
+        Ok(Self {
+            der,
+            name: common_name,
+            public_key,
+            purpose,
+            validity,
+            serial,
+        })
+    }
+
     /// The certificate, DER.
     #[must_use]
     pub fn der(&self) -> &[u8] {
@@ -883,4 +946,77 @@ fn set_serial(params: &mut CertificateParams) -> Result<Vec<u8>, IssueError> {
     }
     params.serial_number = Some(SerialNumber::from_slice(&serial));
     Ok(serial.to_vec())
+}
+
+fn decode_hex_serial(s: &str) -> Option<Vec<u8>> {
+    if s.is_empty() || !s.len().is_multiple_of(2) {
+        return None;
+    }
+    (0..s.len())
+        .step_by(2)
+        .map(|i| s.get(i..i + 2).and_then(|b| u8::from_str_radix(b, 16).ok()))
+        .collect()
+}
+
+struct DerTlv<'a> {
+    tag: u8,
+    full: &'a [u8],
+    value: &'a [u8],
+    rest: &'a [u8],
+}
+
+/// Reads one DER TLV.
+fn der_tlv(input: &[u8]) -> Option<DerTlv<'_>> {
+    let &tag = input.first()?;
+    let &first_len = input.get(1)?;
+    let (len, header_len) = if first_len < 0x80 {
+        (usize::from(first_len), 2usize)
+    } else {
+        let count = usize::from(first_len & 0x7f);
+        if count == 0 || count > 4 {
+            return None;
+        }
+        let len_bytes = input.get(2..2 + count)?;
+        let mut len = 0usize;
+        for &b in len_bytes {
+            len = (len << 8) | usize::from(b);
+        }
+        (len, 2 + count)
+    };
+    let end = header_len.checked_add(len)?;
+    let full = input.get(..end)?;
+    let value = input.get(header_len..end)?;
+    let rest = input.get(end..)?;
+    Some(DerTlv {
+        tag,
+        full,
+        value,
+        rest,
+    })
+}
+
+/// Extracts the DER `SubjectPublicKeyInfo` TLV from an X.509 certificate.
+fn extract_spki_from_cert_der(der: &[u8]) -> Option<Vec<u8>> {
+    let cert = der_tlv(der)?;
+    if cert.tag != 0x30 || !cert.rest.is_empty() {
+        return None;
+    }
+    let tbs_tlv = der_tlv(cert.value)?;
+    if tbs_tlv.tag != 0x30 {
+        return None;
+    }
+    let mut tbs = tbs_tlv.value;
+    // Optional [0] EXPLICIT version
+    if tbs.first() == Some(&0xa0) {
+        tbs = der_tlv(tbs)?.rest;
+    }
+    // Skip serialNumber, signature, issuer, validity, subject (5 TLVs)
+    for _ in 0..5 {
+        tbs = der_tlv(tbs)?.rest;
+    }
+    let spki = der_tlv(tbs)?;
+    if spki.tag != 0x30 {
+        return None;
+    }
+    Some(spki.full.to_vec())
 }

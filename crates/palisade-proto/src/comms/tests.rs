@@ -34,6 +34,7 @@ fn payload(key: &LeafKey) -> EnrolPayload {
         nonce: Base64::new(vec![7; 32]).unwrap(),
         created_at: Timestamp::from_unix_micros(1_795_478_400_000_000).unwrap(),
         facts: facts(),
+        escrowed_secret: None,
     }
 }
 
@@ -140,6 +141,8 @@ fn check_in_round_trips_and_the_interval_is_clamped() {
         confirmed_unlock_revocations: BoundedVec::default(),
         arch: None,
         update_report: None,
+        smbios_uuid: None,
+        macs: BoundedVec::default(),
     };
     let json = serde_json::to_string(&check_in).unwrap();
     assert!(!json.contains("\"mode\""), "{json}");
@@ -179,6 +182,8 @@ fn check_in_round_trips_and_the_interval_is_clamped() {
         commands: BoundedVec::default(),
         revoked_unlock_nonces: BoundedVec::default(),
         update_offer: None,
+        revocation_version: 0,
+        quarantined: false,
     };
     assert_eq!(reply.interval_s(), MIN_CHECKIN_INTERVAL_S);
     reply.next_checkin_s = u32::MAX;
@@ -638,6 +643,8 @@ fn renew_request_signs_opens_and_separates_domains() {
         commands: BoundedVec::default(),
         revoked_unlock_nonces: BoundedVec::new(vec![nonce.clone()]).unwrap(),
         update_offer: None,
+        revocation_version: 0,
+        quarantined: false,
     };
     let raw = serde_json::to_string(&resp).unwrap();
     assert!(raw.contains("revoked_unlock_nonces"), "{raw}");
@@ -670,6 +677,8 @@ fn check_in_update_fields_round_trip_and_omit_when_none() {
             state: UpdateState::Downloading,
             reason: None,
         }),
+        smbios_uuid: None,
+        macs: BoundedVec::default(),
     };
     let raw = serde_json::to_string(&ci).unwrap();
     assert!(raw.contains("\"arch\":\"aarch64\""), "{raw}");
@@ -689,8 +698,41 @@ fn check_in_update_fields_round_trip_and_omit_when_none() {
             rollout: "019a0000-0000-7000-8000-000000000099".parse().unwrap(),
             percent: 25,
         }),
+        revocation_version: 3,
+        quarantined: true,
     };
     let raw = serde_json::to_string(&resp).unwrap();
     assert!(raw.contains("\"update_offer\""), "{raw}");
+    assert!(raw.contains("\"revocation_version\":3"), "{raw}");
+    assert!(raw.contains("\"quarantined\":true"), "{raw}");
     assert_eq!(serde_json::from_str::<CheckInResponse>(&raw).unwrap(), resp);
+}
+
+#[test]
+fn reenrol_request_requires_dual_proof_of_possession() {
+    let (old_key, _) = LeafKey::generate().unwrap();
+    let (new_key, _) = LeafKey::generate().unwrap();
+    let (other_key, _) = LeafKey::generate().unwrap();
+    let payload = ReenrolPayload {
+        device_id: HostId(Uuid7::from_str("019a0000-0000-7000-8000-000000000001").unwrap()),
+        expired_serial: Base64::new(vec![0x41, 0x42, 0x43, 0x44]).unwrap(),
+        previous_public_key: Base64::new(old_key.public_key().spki_der().to_vec()).unwrap(),
+        public_key: Base64::new(new_key.public_key().spki_der().to_vec()).unwrap(),
+        key_protection: KeyProtection::Hardware,
+        nonce: Base64::new(vec![9; 32]).unwrap(),
+        created_at: Timestamp::from_unix_micros(1_795_478_400_000_000).unwrap(),
+    };
+    let req = ReenrolRequest::sign(&payload, &new_key, &old_key).unwrap();
+    let (opened, new_pub, old_pub) = req.open().unwrap();
+    assert_eq!(opened, payload);
+    assert_eq!(&new_pub, new_key.public_key());
+    assert_eq!(&old_pub, old_key.public_key());
+
+    // Wrong previous key fails proof check.
+    let bad_prev = ReenrolRequest::sign(&payload, &new_key, &other_key).unwrap();
+    assert_eq!(bad_prev.open().unwrap_err(), WireError::BadProof);
+
+    // Wrong new key fails proof check.
+    let bad_new = ReenrolRequest::sign(&payload, &other_key, &old_key).unwrap();
+    assert_eq!(bad_new.open().unwrap_err(), WireError::BadProof);
 }

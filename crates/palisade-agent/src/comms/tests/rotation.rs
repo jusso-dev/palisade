@@ -56,6 +56,7 @@ async fn one_hundred_agents_keep_working_through_pin_rotation_and_restart() {
             enrol: Some(enrol_config(&env, env.server.code, env.server.pki.pin())),
             proxy: None,
             no_proxy: Vec::new(),
+            ..CommsConfig::default()
         };
         let machine = Machine(Arc::new(MemoryProtector::new().unwrap()));
         let ctx = boot(&config, &machine).await;
