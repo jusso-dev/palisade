@@ -278,6 +278,15 @@ impl Delivery {
                 if events.is_empty() {
                     break;
                 }
+                // The server may commit then lose its reply. Persist the issued
+                // sequences and bytes before exposing them to the transport.
+                // This pump holds exclusive access to the spool until it returns.
+                if out.batches == 0
+                    && let Err(e) = spool.sync()
+                {
+                    out.spool_error = Some(e.to_string());
+                    return out;
+                }
                 let batch = Batch { class, events };
                 out.batches = out.batches.saturating_add(1);
                 let reply = match stop.as_deref_mut() {

@@ -938,3 +938,117 @@ and zero unreplayable events. The draft newly allowed 2,500,000 and left
 7,500,000 unchanged. These timings cover journal replay on this host. Live
 readiness requests also construct inbox coverage data, whose memory use is
 outside this measurement. [Issue #71](https://github.com/jusso-dev/palisade/issues/71)
+
+## Offline event replay and crash qualification (#63, #197)
+
+The default 512 MiB spool delivered every injected block and audit after seven
+virtual days. With a larger cap, a new block reached the server with more than
+1 GiB of allowed payload waiting. Two acceptance gaps remain. The workstation
+fixture exceeded the 1% Summary target, and a stalled upload kept accepted
+events in the volatile intake queue beyond 250 ms.
+
+The earlier 160 KiB test uses memory storage and a recording uploader. The
+opt-in trial reopens the real segment files, enrols with a fresh loopback
+development server, replays through the agent's mTLS client, and inspects the
+server's canonical JSON-lines journal in arrival order. SQLite holds native
+Windows event records and bookmarks before handoff. The new block traverses
+that SQLite transaction, journal reopen, projection and sync into the canonical
+segment spool. The bulk workload enters through the ordinary decision pipeline.
+
+| Virtual offline period and mode | Segment bytes at reconnect | Allowed rows delivered | Allowed occurrences evicted | Block / audit rows delivered |
+| --- | ---: | ---: | ---: | ---: |
+| Seven days, Complete, 512 MiB | 506,842,319 | 199,461 | 300,539 | 51 / 50 |
+| 72 hours, Complete, 1.5 GiB | 1,269,754,756 | 500,000 | 0 | 51 / 50 |
+| 72 hours, Summary, 1.5 GiB | 31,188,624 | 6,920 | 0 | 51 / 50 |
+
+- The 512 setting means 536,870,912 bytes with 4,194,304-byte segments. The
+  95% soft limit rounds down to 510,027,366 bytes. The highest sample after an
+  input was 510,027,356 bytes. The server received 182 loss reports. Their
+  classes, counts and sequence ranges reconciled every missing occurrence.
+- The larger 1,610,612,736-byte cap permits a retained backlog beyond either
+  1 decimal GB or 1 binary GiB. After the first 2,000 bulk acknowledgements,
+  1,236,219,829 bytes of allowed event JSON still awaited replay. The new
+  SQLite-sourced block arrived before bulk replay resumed. Each class arrived
+  in sequence order. The 72-hour Complete journal held 500,101 unique records.
+- In every trial the server committed a 50-block batch before the agent
+  recorded an acknowledgement. An explicit repeat returned 50 duplicates,
+  then normal delivery retried the batch and drained all classes. The server
+  journal contained one row per retained device sequence. The spool contained
+  zero pending records and zero segment bytes after replay.
+
+### Summary volume
+
+Both comparisons replay the same chronological inputs in Complete and Summary
+mode. The denominator includes every full allowed event, with collection
+throttling disabled and sufficient spool space to avoid eviction. Bytes are
+canonical event JSON, excluding framing, TLS, compression and journal
+newlines. Full first sightings and partial checkpoints count toward Summary.
+
+| Input | Summary / Complete rows | Summary / Complete bytes | Row ratio | Byte ratio |
+| --- | ---: | ---: | ---: | ---: |
+| 50,000 starts in one workstation day | 1,774 / 50,000 | 2,018,127 / 45,305,680 | 3.548% | 4.454% |
+| 500,000 starts across 72 hours | 6,920 / 500,000 | 30,717,056 / 1,241,174,496 | 1.384% | 2.475% |
+
+The workstation model uses six hot binaries and twenty occasional binaries.
+All 26 first sightings survived. Each partial and final rollup matched the
+count and timestamp endpoints of its tuple's consecutive Complete records.
+This meets the 95% reduction in #63. Neither fixture meets the 1% ceiling in
+#197. Six hot tuples with a five-minute checkpoint can produce 1,728 rows
+per day before occasional binaries are counted. A 1% row budget allows 500.
+The capacity fixture deliberately repeats long command lines across eight
+binaries to produce a GiB of real payload. It measures storage and replay.
+Both input distributions are synthetic. A captured workstation day would
+provide an independent typical-workload result.
+
+### Process kill and outstanding evidence
+
+The subprocess test runs the actual pipeline worker on a real spool. The
+parent timestamps termination, checks the child's per-offer receipts, then
+reopens and CRC-checks the segments. Three kills during paced offline intake
+recovered 89/90, 113/113 and 145/145 witnessed low-priority offers. The one
+missing offer was 32 microseconds old when the parent requested termination
+and at most 37.7 ms old when the process had exited. Each synced priority
+marker survived.
+
+During an outstanding synchronous upload, the worker could not drain intake.
+All 125 offers after the upload started were still queued when the parent
+killed the process. The oldest had already waited 726.7 ms at the kill
+request. The synced marker survived. The stalled case measures this boundary
+and asserts recovery of the marker. A 250 ms guarantee starting at successful
+intake would require the spool writer to keep servicing intake during
+transport waits.
+
+Delivery now syncs issued records before a network call can expose a sequence.
+The regression test discards an acknowledgement and discards every unsynced
+storage byte. On the original code the head disappeared. With the fix, reopen
+returns the exact sequence, chain and bytes for retry.
+
+### Reproduction
+
+The 2 December 2026 run used an Apple M5 Max with 128 GiB RAM, macOS 27.2.1
+arm64 and rustc 1.100.0. The three trials took 371.99 seconds excluding
+compilation. Seven-day Complete took 142.67 seconds, 72-hour Complete took
+141.97 seconds and 72-hour Summary took 87.15 seconds. Allow 4 GiB of
+temporary fixture space plus the
+Cargo target. Each trial owns its loopback server, credentials, SQLite file,
+spool and server journal and removes them on exit. Run from the workspace root
+with the locked dependencies already cached.
+
+```sh
+export CARGO_TARGET_DIR="$PWD/target"
+export CARGO_PROFILE_DEV_OPT_LEVEL=1 CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0
+cargo build --locked --offline -p palisade-server
+PALISADE_QUALIFICATION_SERVER="$CARGO_TARGET_DIR/debug/palisade-server" \
+  cargo test --locked --offline -p palisade-agent --lib offline_reconnect_at_capacity -- --ignored --nocapture
+cargo test --locked --offline -p palisade-agent --lib process_kill_during_intake -- --ignored --nocapture
+cargo test --locked --offline -p palisade-agent --test event_pipeline_acceptance -- --nocapture
+cargo test --locked --offline -p palisade-agent --lib a_batch_exposed_to_the_server
+cargo clean
+```
+
+Offline duration and replay tokens use virtual time. The fixture advances
+Summary's 250 ms maintenance timer and coalesces Complete's periodic sync
+ticks. The subprocess trial uses real time. The tests exercise the spool limits
+through the Rust API. Physical power interruption, Windows SCM termination,
+live Windows channel capture, sustained real-time throughput, and a multi-day
+wall-clock soak still need separate runs.

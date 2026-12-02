@@ -1462,3 +1462,6 @@ mod tests {
         handle.await.unwrap().unwrap();
     }
 }
+
+#[cfg(test)]
+mod crash;

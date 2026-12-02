@@ -106,6 +106,39 @@ fn offline_and_failures_keep_everything() {
 }
 
 #[test]
+fn a_batch_exposed_to_the_server_survives_an_unacknowledged_crash() {
+    let storage = MemoryStorage::default();
+    let limits = SpoolLimits::default();
+    let (mut spool, _) = SegmentSpool::open(storage.clone(), limits).unwrap();
+    let record = StoredRecord {
+        seq: 0,
+        class: Class::Allowed,
+        time: 0,
+        chain: [1; 32],
+        payload: b"event".to_vec(),
+    };
+    spool.append(record.clone()).unwrap();
+    let uploader = RecordingUploader::default();
+    uploader.script([Scripted::First(0)]);
+    let mut delivery = Delivery::new(DeliverySettings::default());
+    assert!(delivery.pump(&mut spool, &uploader, 0).offline);
+    assert_eq!(
+        uploader.batches()[0].events.as_slice(),
+        std::slice::from_ref(&record)
+    );
+    drop(spool);
+    // The peer saw these bytes. A lost response plus loss of volatile writes
+    // must never allow a different event to claim the same device sequence.
+    storage.crash(|_| 0);
+    let (mut recovered, state) = SegmentSpool::open(storage, limits).unwrap();
+    assert_eq!(state.head, Some((record.seq, record.chain)));
+    assert_eq!(
+        recovered.pending(Class::Allowed, None, 1, 1024).unwrap(),
+        [record]
+    );
+}
+
+#[test]
 fn a_server_throttle_holds_delivery() {
     let mut spool = spool_with(&[(Class::Info, 2)]);
     let uploader = RecordingUploader::default();

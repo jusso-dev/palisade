@@ -514,3 +514,5 @@ fn burst_ingestion_across_simulated_restarts_delivers_zero_loss_and_zero_duplica
         assert_eq!(ci_with_signer, 50);
     }
 }
+
+mod qualification;

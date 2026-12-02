@@ -184,7 +184,7 @@ fn summary_mode_50k_per_day_achieves_95_percent_reduction_with_partials_and_firs
     // 6 hot background/productivity binaries account for 45,000 events across
     // the full 24h day; 20 occasional apps account for 5,000 events concentrated
     // in single 5-minute bursts each.
-    let workload: Vec<(u8, u8, i64)> = (0..TOTAL_EVENTS)
+    let mut workload: Vec<(u8, u8, i64)> = (0..TOTAL_EVENTS)
         .map(|i| {
             if i < 45_000 {
                 let app = u8::try_from(i % 6).unwrap();
@@ -196,11 +196,13 @@ fn summary_mode_50k_per_day_achieves_95_percent_reduction_with_partials_and_firs
                 let app = u8::try_from(6 + (j % 20)).unwrap();
                 let cmd = u8::try_from(j % 2).unwrap();
                 // Each occasional app runs in its own 3-minute burst during the day.
-                let sec = i64::from(app) * 3600 + i64::try_from(j % 180).unwrap();
+                let sec = i64::from(app - 6) * 3600 + i64::try_from(j % 180).unwrap();
                 (app, cmd, sec)
             }
         })
         .collect();
+
+    workload.sort_by_key(|&(_, _, sec)| sec);
 
     // Baseline: AllowedMode::Complete (every allowed decision uploaded in full).
     let baseline_limits = SpoolLimits {
@@ -227,11 +229,14 @@ fn summary_mode_50k_per_day_achieves_95_percent_reduction_with_partials_and_firs
         &complete_rec,
         [1, 2, 3, 4],
     );
-    for (idx, &(app, cmd, sec)) in workload.iter().enumerate() {
+    for &(app, cmd, sec) in &workload {
         let ts = ts_secs(sec);
-        complete_pipe.submit(allowed_exec(app, cmd, ts), idx as u64);
+        complete_pipe.submit(allowed_exec(app, cmd, ts), sec.cast_unsigned() * 1_000_000);
     }
-    complete_pipe.flush(ts_secs(DAY_SECS + 60), 1_000_000);
+    complete_pipe.flush(
+        ts_secs(DAY_SECS + 60),
+        (DAY_SECS.cast_unsigned() + 60) * 1_000_000,
+    );
     let complete_events = drain_all_events(complete_pipe.spool_mut());
     assert_eq!(complete_events.len(), TOTAL_EVENTS);
     let complete_bytes: usize = complete_events.iter().map(|(_, _, len)| *len).sum();
@@ -262,18 +267,19 @@ fn summary_mode_50k_per_day_achieves_95_percent_reduction_with_partials_and_firs
     )
     .with_seen_hashes(tracker);
 
-    let mut ordered = workload.clone();
-    ordered.sort_by_key(|&(_, _, sec)| sec);
-    let mut next_tick_sec = 300i64;
-    for (idx, &(app, cmd, sec)) in ordered.iter().enumerate() {
-        while sec >= next_tick_sec {
+    let mut next_tick_us = 250_000i64;
+    for &(app, cmd, sec) in &workload {
+        while sec * 1_000_000 >= next_tick_us {
             summary_pipe.tick(
-                ts_secs(next_tick_sec),
-                next_tick_sec.cast_unsigned() * 1_000_000,
+                Timestamp::from_unix_micros(ts_secs(0).unix_micros() + next_tick_us).unwrap(),
+                next_tick_us.cast_unsigned(),
             );
-            next_tick_sec += 300;
+            next_tick_us += 250_000;
         }
-        summary_pipe.submit(allowed_exec(app, cmd, ts_secs(sec)), idx as u64);
+        summary_pipe.submit(
+            allowed_exec(app, cmd, ts_secs(sec)),
+            sec.cast_unsigned() * 1_000_000,
+        );
     }
     summary_pipe.flush(
         ts_secs(DAY_SECS + 3600),
@@ -284,12 +290,34 @@ fn summary_mode_50k_per_day_achieves_95_percent_reduction_with_partials_and_firs
     let summary_bytes: usize = summary_events.iter().map(|(_, _, len)| *len).sum();
 
     // Exact count conservation across full first-seen events + partial + final summaries.
+    // Each hash here identifies one tuple. Match each partial/final (and
+    // each first sighting) to the actual timestamps in the Complete run.
+    let mut by_hash = BTreeMap::<_, std::collections::VecDeque<_>>::new();
+    for (_, event, _) in &complete_events {
+        by_hash
+            .entry(event.file.as_ref().unwrap().hashes.sha256.unwrap())
+            .or_default()
+            .push_back(event.ts);
+    }
     let mut total_accounted = 0u64;
     let mut full_first_seen = BTreeSet::new();
     let mut partial_count = 0usize;
     let mut final_summary_count = 0usize;
     for (_, ev, _) in &summary_events {
         assert_eq!(ev.validate(), Ok(()));
+        let times = by_hash
+            .get_mut(&ev.file.as_ref().unwrap().hashes.sha256.unwrap())
+            .unwrap();
+        let (count, first, last) = ev.aggregate.as_ref().map_or((1, ev.ts, ev.ts), |a| {
+            (
+                usize::try_from(a.count.get()).unwrap(),
+                a.first_seen,
+                a.last_seen,
+            )
+        });
+        assert_eq!(times.front(), Some(&first));
+        assert_eq!(times.get(count - 1), Some(&last));
+        times.drain(..count);
         if let Some(agg) = &ev.aggregate {
             assert_eq!(agg.kind, AggregateKind::Summary);
             total_accounted += agg.count.get();
@@ -307,6 +335,7 @@ fn summary_mode_50k_per_day_achieves_95_percent_reduction_with_partials_and_firs
             );
         }
     }
+    assert!(by_hash.values().all(|times| times.is_empty()));
     assert_eq!(total_accounted, TOTAL_EVENTS as u64);
     assert_eq!(
         full_first_seen.len(),
@@ -322,6 +351,11 @@ fn summary_mode_50k_per_day_achieves_95_percent_reduction_with_partials_and_firs
         "final window summaries must be emitted"
     );
 
+    eprintln!(
+        "50k weekday Summary/Complete records={}/{} canonical_bytes={summary_bytes}/{complete_bytes}",
+        summary_events.len(),
+        complete_events.len()
+    );
     let event_reduction_pct =
         100.0 * (1.0 - (summary_events.len() as f64 / complete_events.len() as f64));
     let byte_reduction_pct = 100.0 * (1.0 - (summary_bytes as f64 / complete_bytes as f64));
