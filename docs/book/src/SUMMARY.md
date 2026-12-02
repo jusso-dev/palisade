@@ -14,6 +14,7 @@
     - [Exceptions and offline overrides](concepts/exceptions-and-overrides.md)
     - [Decision trace](concepts/decision-trace.md)
         - [Simulation examples](../../examples/simulation/README.md)
+    - [Golden-image and reference baselines](concepts/reference-baselines.md)
     - [Known-application catalogue](../../examples/catalogue/README.md)
 - [Getting started](getting-started/README.md)
     - [Lab install](getting-started/lab-install.md)

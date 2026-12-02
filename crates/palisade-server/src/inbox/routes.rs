@@ -1059,6 +1059,7 @@ async fn review_for(
             catalogue: w.matching.for_subject(&rec.subject),
             malicious_files: Some(&w.matching.malicious_files),
             provenance: provenance.as_ref(),
+            reference_baseline: None,
         };
         checked.push(review::Checked {
             recommendation: rec,

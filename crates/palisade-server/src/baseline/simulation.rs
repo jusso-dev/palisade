@@ -19,17 +19,28 @@ use super::{
 
 /// Each allow is attributed to the rule that actually decided the snapshot.
 /// The remaining outcomes include audit, prompts and disabled devices.
-#[derive(Default, Serialize)]
-pub(super) struct Coverage {
-    evaluated: usize,
-    outcomes: BTreeMap<SimOutcome, usize>,
-    would_block: usize,
-    signer_rule_allows: usize,
-    hash_rule_allows: usize,
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct Coverage {
+    /// Total snapshots evaluated by the simulator.
+    pub evaluated: usize,
+    /// Counts per simulator outcome.
+    pub outcomes: BTreeMap<SimOutcome, usize>,
+    /// Number of snapshots that would be blocked under enforce mode.
+    pub would_block: usize,
+    /// Number of allows decided by a compiled publisher+product signer rule.
+    pub signer_rule_allows: usize,
+    /// Number of allows decided by a compiled SHA-256 hash remainder rule.
+    pub hash_rule_allows: usize,
 }
 
 impl Coverage {
-    pub(super) fn replay(
+    /// Replays `batches` of [`FactsSnapshot`]s through `palisade_policy::trace::simulate::Simulator`
+    /// against `policy` and attributes each allow to `compilation`'s signer or hash rules.
+    ///
+    /// # Errors
+    ///
+    /// Returns a diagnostic message if the simulator cannot be constructed or fails to evaluate.
+    pub fn replay(
         policy: &ValidatedPolicy,
         compilation: &TrustSourceCompilation,
         batches: impl IntoIterator<Item = Vec<FactsSnapshot>>,
@@ -68,7 +79,11 @@ impl Coverage {
 /// Baseline entries retain the facts needed by the isolated hash and
 /// publisher/product allowlist. Source-specific signer criteria, paths, user
 /// and device context require independent snapshots for a group policy.
-pub(super) fn inventory(
+///
+/// # Errors
+///
+/// Returns a diagnostic message if the compiled rules fail validation or simulation.
+pub fn inventory(
     baseline: &Baseline,
     compilation: &TrustSourceCompilation,
 ) -> Result<Coverage, String> {

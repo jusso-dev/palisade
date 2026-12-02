@@ -480,7 +480,7 @@ async fn import_scan(
         description: q.get("description").cloned(),
         os: scan.device.os.clone(),
         os_build: scan.device.os_build.clone(),
-        arch: q.get("arch").cloned(),
+        arch: q.get("arch").cloned().or_else(|| scan.device.arch.clone()),
         tags: Vec::new(),
     };
     let at = s.clock.now();
@@ -682,6 +682,7 @@ async fn recommendations(
                     catalogue: None,
                     malicious_files: None,
                     provenance: None,
+                    reference_baseline: None,
                 };
                 json!({
                     "proposal": p,
@@ -728,15 +729,16 @@ async fn drift_now(
         }
         None => s.inventories().await,
     };
-    let r = Reference {
-        entries: &b.entries,
-        filter: &b.filter,
-    };
     let o = Options::default();
-    let devices: Vec<_> = inventories
-        .iter()
-        .map(|i| drift::compare(r, i, &o))
-        .collect();
+    let mut devices = Vec::with_capacity(inventories.len());
+    for i in &inventories {
+        match drift::compare_checked(&b, i, &o) {
+            Ok(d) => devices.push(d),
+            Err(mismatch) => {
+                return problem(StatusCode::UNPROCESSABLE_ENTITY, mismatch.to_string());
+            }
+        }
+    }
     axum::Json(json!({ "baseline": b.summary(), "devices": devices })).into_response()
 }
 

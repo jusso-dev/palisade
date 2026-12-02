@@ -40,6 +40,9 @@ pub struct ScanArgs {
     /// Operating system build recorded in `device.os_build`.
     #[arg(long)]
     pub os_build: Option<String>,
+    /// CPU architecture recorded in `device.arch` (for example `x64` or `arm64`).
+    #[arg(long)]
+    pub arch: Option<String>,
     /// Write a signed, compressed archive for .palscan paths, or JSON for other paths.
     #[arg(long)]
     pub out: Option<PathBuf>,
@@ -219,6 +222,14 @@ fn scan_to_json(args: &ScanArgs, scanned_at: Timestamp) -> Result<Vec<u8>, Strin
     {
         device.insert("os_build".to_owned(), Value::String(os_build.to_owned()));
     }
+    if let Some(arch) = args
+        .arch
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        device.insert("arch".to_owned(), Value::String(arch.to_owned()));
+    }
 
     partial |= entries.len() < files.len();
     let mut doc = json!({
@@ -299,6 +310,7 @@ mod tests {
             device: Some("AIRGAP-01".to_owned()),
             os: Some("Windows 11 Enterprise".to_owned()),
             os_build: Some("26100.2314".to_owned()),
+            arch: Some("x64".to_owned()),
             out: None,
             max_entries: 100,
             no_identity: false,
@@ -310,6 +322,7 @@ mod tests {
         assert_eq!(imported.device.name, "AIRGAP-01");
         assert_eq!(imported.device.os.as_deref(), Some("Windows 11 Enterprise"));
         assert_eq!(imported.device.os_build.as_deref(), Some("26100.2314"));
+        assert_eq!(imported.device.arch.as_deref(), Some("x64"));
         assert!(imported.outcome.rejected.is_empty());
         assert_eq!(imported.outcome.items.len(), 2);
         assert!(imported.outcome.items.iter().all(|i| i.sha256.is_some()));

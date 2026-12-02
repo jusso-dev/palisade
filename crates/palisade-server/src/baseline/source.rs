@@ -207,10 +207,12 @@ pub(super) fn preview_inventory(
     Ok(preview)
 }
 
-/// The guardrail results of a proposal ([`guard::check`]), plus a `G019`
-/// (`imported_only_evidence`, floor `hold`) result for one that is not
-/// auto-approvable. Because `G019` has floor `Hold`, an imported or partial
-/// baseline never auto-approves anything regardless of tenant settings.
+/// The guardrail results of a proposal ([`guard::check`]), plus a dedicated
+/// `G020` (`unverified_baseline`, floor `hold`) result for one that is not
+/// auto-approvable (imported offline scan or partial inventory). Because
+/// `G020` has floor `Hold`, an imported or partial baseline never auto-approves
+/// anything regardless of tenant settings, while allowing tenants to raise its
+/// severity to `Block` via [`Settings`].
 #[must_use]
 pub fn guardrails(
     p: &Proposal,
@@ -218,9 +220,9 @@ pub fn guardrails(
     settings: &Settings,
 ) -> Vec<GuardrailResult> {
     let mut out = guard::check(&p.recommendation, ctx, settings);
-    if !p.auto_approvable && !out.iter().any(|r| r.id == GuardId::ImportedOnlyEvidence) {
+    if !p.auto_approvable && !out.iter().any(|r| r.id == GuardId::UnverifiedBaseline) {
         out.push(settings.result(
-            GuardId::ImportedOnlyEvidence,
+            GuardId::UnverifiedBaseline,
             format!(
                 "from baseline {} v{} ({}, confidence {}): never approved automatically",
                 p.baseline,

@@ -53,6 +53,9 @@ pub struct ScanDevice {
     /// The OS build.
     #[serde(default)]
     pub os_build: Option<String>,
+    /// The CPU architecture, when recorded (for example `x64` or `arm64`).
+    #[serde(default)]
+    pub arch: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -168,6 +171,14 @@ pub fn import_with_key(
     let name = bounded("device.name", &f.device.name, MAX_NAME_CHARS)
         .map_err(ImportError::Format)?
         .ok_or_else(|| ImportError::Format("device.name is empty".to_owned()))?;
+    let arch = f
+        .device
+        .arch
+        .as_deref()
+        .map(|a| bounded("device.arch", a, MAX_NAME_CHARS))
+        .transpose()
+        .map_err(ImportError::Format)?
+        .flatten();
     let mut out = Outcome::default();
     for (i, e) in f.entries.into_iter().enumerate() {
         let at = u64::try_from(i).unwrap_or(u64::MAX).saturating_add(1);
@@ -181,7 +192,11 @@ pub fn import_with_key(
         }
     }
     Ok(Scan {
-        device: ScanDevice { name, ..f.device },
+        device: ScanDevice {
+            name,
+            arch,
+            ..f.device
+        },
         partial: f.partial,
         scanned_at,
         outcome: out,

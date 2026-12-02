@@ -227,6 +227,7 @@ async fn run_recommendations(
             catalogue: None,
             malicious_files: Some(&matching.malicious_files),
             provenance: None,
+            reference_baseline: None,
         };
         let guard_results: Vec<_> = report
             .recommendations
