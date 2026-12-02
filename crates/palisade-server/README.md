@@ -830,6 +830,16 @@ bearer token. Group reads require `inbox:read`, and refresh and actions require 
 Action history records the operator associated with the verified token. The development
 server writes a private `inbox-admin.token` in its state directory for the `pal inbox` CLI.
 
+Submit `{"items":["<item-id>"],"action":{"type":"open_ticket"},"reason":"Investigate installation"}`
+to `POST /api/v1/inbox/actions` with an `inbox:write` bearer. Add `"preview":true`
+to inspect the request before saving. Each accepted item returns status 202 and
+`item.ticket_request` with the original operator, time, reason and `delivery: "unavailable"`.
+The inbox item ID identifies the local request across retries. Ticket requests preserve
+the item’s triage status. E16 needs an ITSM connector before external ticket creation can be confirmed.
+With `dev-server --inbox-db-config PATH`, requests and audit history survive restarts.
+Use a migrated development database containing the configured development tenant and group.
+The default inbox is in memory.
+
 Upload discovery evidence for the configured group with
 `POST /api/v1/groups/{group}/discovery/imports?source=osquery&file_name=rows.json`.
 Use the same file formats and options as the development discovery endpoint. The route

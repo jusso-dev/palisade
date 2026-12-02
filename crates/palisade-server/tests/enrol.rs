@@ -2321,6 +2321,42 @@ async fn the_inbox_lists_unhandled_applications_and_approval_goes_through_review
         .json();
     assert_eq!(detail["history"][1]["actor"], "triage-operator");
 
+    // Ticket intake uses the verified operator, leaves the row open and never reports delivery.
+    let ticket =
+        serde_json::json!({"items":[id],"action":{"type":"open_ticket"},"reason":"Investigate"});
+    let unauthenticated = post_json("/dev/v1/inbox/actions", {
+        let mut body = ticket.clone();
+        body["actor"] = "triage-operator".into();
+        body
+    });
+    assert_eq!(
+        send(admin(), env.admin, &unauthenticated)
+            .await
+            .unwrap()
+            .status,
+        401
+    );
+    let ticket = post_json("/api/v1/inbox/actions", ticket);
+    let forbidden = send(
+        admin(),
+        env.admin,
+        &auth(ticket.clone(), read.token.expose()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(forbidden.status, 403);
+    let response = send(admin(), env.admin, &auth(ticket, write.token.expose()))
+        .await
+        .unwrap();
+    let row = &response.json()["results"][0];
+    assert_eq!(row["status"], 202);
+    assert_eq!(row["item"]["status"], "open");
+    assert_eq!(
+        row["item"]["ticket_request"]["requested_by"],
+        "triage-operator"
+    );
+    assert_eq!(row["item"]["ticket_request"]["delivery"], "unavailable");
+
     // Assign, then approve: a review item is made and linked, no rule added.
     let r = send(
         admin(),
@@ -2373,7 +2409,10 @@ async fn the_inbox_lists_unhandled_applications_and_approval_goes_through_review
         .iter()
         .map(|e| e["action"]["type"].as_str().unwrap())
         .collect();
-    assert_eq!(actions, ["opened", "assign", "assign", "approve"]);
+    assert_eq!(
+        actions,
+        ["opened", "assign", "ticket_requested", "assign", "approve"]
+    );
     // Approving again is refused for that item.
     let r = send(
         admin(),
@@ -2414,6 +2453,11 @@ async fn the_inbox_lists_unhandled_applications_and_approval_goes_through_review
         "covered_by_rule",
         "{}",
         r.body
+    );
+
+    assert_eq!(
+        r.json()["items"][0]["ticket_request"],
+        row["item"]["ticket_request"]
     );
 
     let readiness = send(admin(), env.admin, &post("/dev/v1/readiness", b"{}"))
