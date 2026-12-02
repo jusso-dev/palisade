@@ -69,7 +69,7 @@ fn event_file(start: &Start, identity: Option<&FileFacts>) -> Value {
     file
 }
 
-fn publisher_product(rule: &Rule) -> bool {
+pub(super) fn publisher_product(rule: &Rule) -> bool {
     let Match::All(parts) = &rule.match_ else {
         return false;
     };
@@ -81,7 +81,7 @@ fn publisher_product(rule: &Rule) -> bool {
         && !requires(Field::HashSha256)
 }
 
-fn allowed(snapshots: &[FactsSnapshot], rules: &[Rule]) -> BTreeSet<String> {
+pub(super) fn allowed(snapshots: &[FactsSnapshot], rules: &[Rule]) -> BTreeSet<String> {
     let base = draft::validate(&[]).unwrap();
     let candidate = Candidate::Document(Box::new(draft::validate(rules).unwrap().into_document()));
     Simulator::new(&base)

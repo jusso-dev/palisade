@@ -1752,6 +1752,7 @@ mod tests {
     }
 
     mod every_recommendation;
+    mod hosted;
     mod paired_pilot;
 
     #[tokio::test]

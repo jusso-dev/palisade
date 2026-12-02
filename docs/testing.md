@@ -1275,6 +1275,78 @@ uv run --no-project --python 3.12 --with evtx==0.15.0 python crates/palisade-ser
 PAL_PAIRED_PILOT="$inputs/paired.json" cargo test --locked -p palisade-server --lib independently_labelled_windows_recommendation_coverage -- --ignored --nocapture
 ```
 
+### Same-host Windows recommendation measurements (#74)
+
+A retained ARM64 job recorded 1,000 `cmd.exe` starts and 1,000 Audit decisions
+with zero ETW losses. The same job timed identity inspection of `cmd.exe`,
+`whoami.exe` and `where.exe`. The log retains timing aggregates and 552 OS
+reference rows. None of those rows names `cmd.exe`. The log lacks per-start
+hashes and matching trusted fileid records for the storm. Its publisher+product
+share and execution coverage remain unmeasured.
+[Native package job](https://github.com/jusso-dev/palisade/actions/runs/46892152779/job/143500165696)
+
+The published Server 2022 inventory supports a separate file investigation.
+For each of its 55 distinct records classified as executables by fileid, the
+test calls `recommend_for_item` and simulates that file’s chosen rules against
+its independently collected Windows hash, signature and version facts. All
+55 hashes stay in scope. Windows marked 51 signatures valid. The archive
+supplies inventory observations only, so the test creates zero process events.
+[Source archive](https://github.com/jusso-dev/palisade-catalogue/tree/91f8a2e9346fc598441bcd33732a12057e877289/pilot/native/held-out-windows-2022)
+
+| File investigations on Server 2022 | Default | Update-tolerant |
+| --- | ---: | ---: |
+| Files matched by their own proposed rules | 55 / 55 | 52 / 55 |
+| OS-valid signed files matched | 51 / 51 | 48 / 51 |
+| Publisher+product matches among those signed files | 0 / 51 | 38 / 48 |
+
+Two update-tolerant version floors exceeded the archived Windows version
+strings. A third proposal named a different publisher from the OS-selected
+catalog signer. All three count as misses against the archived reference.
+These results measure agreement on registered files. The external execution
+pilot retains its 15,092 starts and its 98% execution and 70% signed-file targets.
+
+```sh
+curl -fsSLo observations.jsonl.gz https://raw.githubusercontent.com/jusso-dev/palisade-catalogue/91f8a2e9346fc598441bcd33732a12057e877289/pilot/native/held-out-windows-2022/observations.jsonl.gz
+gzip -dc observations.jsonl.gz > observations.jsonl
+PAL_RECOMMEND_INVENTORY="$PWD/observations.jsonl" cargo test --locked -p palisade-server --lib archived_file_investigations_match_native_labels -- --ignored --nocapture
+```
+
+For new process evidence, the existing Windows package job runs the controlled
+workload on non-draft PRs carrying `recommend-pilot`. On a disposable Windows
+machine with the hosted corpus harness complete, set `ARCH` to `x64` or
+`arm64` and run `.github/scripts/hosted-recommend-pilot.ps1` from native
+64-bit PowerShell 7. The frozen plan declares 12 training starts, five held-out
+starts (one image unseen in training), and two unlaunched collateral controls.
+The collector keeps all seven files locked against writes and replacement
+across native verification, process creation and fileid inspection. Each
+receipt records the image path from the child’s process handle, PID, creation
+time and independently measured hash. A failed launch invalidates the capture.
+[Frozen cohort](../crates/palisade-server/tests/fixtures/recommend/hosted-cohort.json)
+
+Only training starts and their matching fileid records enter the mounted
+recommendation run route. The policy simulator scores the five later starts
+and both controls using Windows labels. A missing fileid leaves the start
+in the denominator. The report counts unique covered OS-valid signed hashes
+and the subset matched by publisher+product rules alone. A zero denominator
+leaves that share undefined. Proposals are measured before review.
+
+The collector replays `target/vm-results/hosted/recommend-capture.json`
+locally. A labelled hosted job also logs the replay input and its digest.
+To recover one architecture, set `JOB_ID` to its package job ID and run
+
+```sh
+gh api --allow-escape-sequences "repos/jusso-dev/palisade/actions/jobs/$JOB_ID/logs" > package.log
+awk 'sub(/^[^ ]+Z recommend-capture: /, "") { sub(/\r$/, ""); print }' package.log > recommend-capture.json
+awk '/^[^ ]+Z recommend-sha256: / { sub(/\r$/, ""); print $NF "  recommend-capture.json" }' package.log > recommend.sha256
+shasum -a 256 -c recommend.sha256 &&
+  PAL_RECOMMEND_CAPTURE="$PWD/recommend-capture.json" cargo test --locked -p palisade-server --lib recommend::routes::tests::hosted::replay_hosted_capture -- --exact --ignored --nocapture
+```
+
+Run the portable calibration with
+`cargo test --locked -p palisade-server --lib synthetic_holdout_keeps_unpaired_files_and_counts_collateral -- --ignored`.
+Its constructed records check missing identity, unseen-file coverage and a
+collateral match through the same HTTP and policy paths.
+
 ### Mode lifecycle acceptance (#69)
 
 | Criterion | Reproducible evidence |

@@ -598,7 +598,8 @@ mod tests {
             || command.starts_with("./.github/scripts/install-osquery.ps1 ")
             || command.starts_with("./.github/scripts/corpus-store-package.ps1 ")
             || command.starts_with("Get-Content -Encoding utf8 target/vm-results/hosted/corpus/os-reference.jsonl |")
-            // Opt-in native inventory of the disposable hosted runner (#78).
+            // Opt-in native recommendation and inventory pilots (#74, #78).
+            || command == "./.github/scripts/hosted-recommend-pilot.ps1"
             || command == "./.github/scripts/hosted-catalogue-pilot.ps1"
             // The main-only snapshot publishing jobs.
             || command.starts_with(".github/scripts/main-snapshot.sh ")

@@ -79,6 +79,9 @@
   description: Waiting on another issue or a decision
 
 # Opt-in checks on disposable Windows runners.
+- name: recommend-pilot
+  color: "5319e7"
+  description: "Run the controlled Windows process-start recommendation pilot"
 - name: catalogue-pilot
   color: "406b78"
   description: Collect public Windows application inventory in the hosted package jobs

@@ -691,6 +691,12 @@ jobs:
       - name: Qualify scoped installer writes on the installed x64 agent
         if: matrix.arch == 'x64' && github.event_name == 'pull_request' && !github.event.pull_request.draft && contains(github.event.pull_request.labels.*.name, 'etw-pilot')
         run: cargo xtask vm hosted --current target/dist/next --next target/dist/next --scenario installer-learning --out target/vm-results/installer-learning
+      - name: Measure controlled Windows recommendation workload
+        if: github.event_name == 'pull_request' && !github.event.pull_request.draft && contains(github.event.pull_request.labels.*.name, 'recommend-pilot')
+        shell: pwsh
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: ./.github/scripts/hosted-recommend-pilot.ps1
       - name: Observe 1,000 real process starts on the hosted endpoint
         if: github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'etw-pilot')
         run: cargo test -p palisade-agent --locked --lib telemetry::windows::tests::native_spawn_storm -- --exact --ignored --nocapture
