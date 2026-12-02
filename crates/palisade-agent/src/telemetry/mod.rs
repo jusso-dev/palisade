@@ -25,6 +25,7 @@ pub mod kernel;
 pub mod monitor;
 pub mod output;
 pub mod recovery;
+pub mod session;
 pub mod tree;
 #[cfg(windows)]
 pub mod windows;
@@ -67,6 +68,9 @@ pub(crate) fn evaluating_subsystems(
             Arc::new(intake.clone()),
             crate::learning::Limits::default(),
         );
+        let settings = monitor::MonitorSettings::from_policy(
+            &cache.current().policy().policy().document().policy.settings,
+        );
         let evaluator = eval::ExecutionEvaluator::new(
             cache,
             identifier,
@@ -76,10 +80,10 @@ pub(crate) fn evaluating_subsystems(
         )
         .with_mode(mode)
         .with_learning(Arc::new(learning));
-        os_subsystems_with_sink(Arc::new(eval::EvaluatingSink::new(
-            Arc::new(evaluator),
-            intake,
-        )))
+        vec![Arc::new(windows::EtwProcessMonitor::new(
+            Arc::new(eval::EvaluatingSink::new(Arc::new(evaluator), intake)),
+            settings,
+        ))]
     }
     #[cfg(not(windows))]
     {

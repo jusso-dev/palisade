@@ -845,6 +845,30 @@ pub struct PolicySettings {
 /// Most bytes in an `advanced` key.
 pub const ADVANCED_KEY_MAX_BYTES: usize = 128;
 
+/// Known advanced-setting key toggling the `Kernel-File` ETW provider
+/// (create/write/rename/delete provenance, #59). Defaults to `true`.
+pub const KERNEL_FILE_KEY: &str = "kernel_file";
+
+/// Known advanced-setting alias toggling file-write provenance capture (#59).
+pub const FILE_WRITES_KEY: &str = "file_writes";
+
+impl PolicySettings {
+    /// Whether the `Kernel-File` ETW provider (create/write/rename/delete) is
+    /// enabled by this policy (#59). Defaults to `true`; setting either
+    /// `advanced.kernel_file` or `advanced.file_writes` to `false` disables it.
+    #[must_use]
+    pub fn kernel_file_enabled(&self) -> bool {
+        let explicit = self
+            .advanced
+            .get(KERNEL_FILE_KEY)
+            .or_else(|| self.advanced.get(FILE_WRITES_KEY));
+        match explicit {
+            Some(AdvancedValue::Bool(enabled)) => *enabled,
+            _ => true,
+        }
+    }
+}
+
 /// The schema of `advanced` keys: printable ASCII identifiers. Validation
 /// checks the same rule ([`is_valid_advanced_key`]).
 pub const ADVANCED_KEY_PATTERN: &str = "^[a-z][a-z0-9_.-]{0,127}$";
@@ -1250,5 +1274,45 @@ mod comms_tests {
                 "{field}"
             );
         }
+    }
+
+    #[test]
+    fn kernel_file_advanced_setting_validates_and_toggles() {
+        let mut doc = PolicyBuilder::new().build();
+        assert!(doc.policy.settings.kernel_file_enabled());
+
+        doc.policy
+            .settings
+            .advanced
+            .insert(KERNEL_FILE_KEY.into(), AdvancedValue::Bool(false));
+        assert!(doc.clone().validate().is_ok());
+        assert!(!doc.policy.settings.kernel_file_enabled());
+
+        doc.policy
+            .settings
+            .advanced
+            .insert(KERNEL_FILE_KEY.into(), AdvancedValue::Bool(true));
+        assert!(doc.clone().validate().is_ok());
+        assert!(doc.policy.settings.kernel_file_enabled());
+
+        // Non-boolean value is rejected.
+        doc.policy
+            .settings
+            .advanced
+            .insert(KERNEL_FILE_KEY.into(), AdvancedValue::Text("no".into()));
+        let errs = doc.clone().validate().unwrap_err();
+        assert!(
+            errs.iter()
+                .any(|e| e.path == "/policy/settings/advanced/kernel_file")
+        );
+
+        // `file_writes` alias also validates and toggles.
+        doc.policy.settings.advanced.clear();
+        doc.policy
+            .settings
+            .advanced
+            .insert(FILE_WRITES_KEY.into(), AdvancedValue::Bool(false));
+        assert!(doc.clone().validate().is_ok());
+        assert!(!doc.policy.settings.kernel_file_enabled());
     }
 }

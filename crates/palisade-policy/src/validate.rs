@@ -1626,11 +1626,27 @@ impl Validator {
                 );
             } else if !s.allow_unknown_advanced
                 && !crate::model::diagnostics::KEYS.contains(&key.as_str())
+                && !matches!(
+                    key.as_str(),
+                    crate::model::settings::KERNEL_FILE_KEY
+                        | crate::model::settings::FILE_WRITES_KEY
+                )
             {
                 self.push(
                     ErrorCode::UnknownAdvancedKey,
                     &path,
                     format!("`{key}` is not a known advanced setting"),
+                );
+            }
+            if matches!(
+                key.as_str(),
+                crate::model::settings::KERNEL_FILE_KEY | crate::model::settings::FILE_WRITES_KEY
+            ) && !matches!(value, crate::model::AdvancedValue::Bool(_))
+            {
+                self.push(
+                    ErrorCode::InvalidValue,
+                    &path,
+                    format!("`{key}` must be a boolean"),
                 );
             }
             if let crate::model::AdvancedValue::Text(text) = value

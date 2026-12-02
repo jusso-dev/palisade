@@ -453,6 +453,7 @@ fn token_for(scenario: &Scenario, sid: &str) -> Result<TokenInfo, SimulateError>
         } else {
             Vec::new()
         },
+        logon_id: None,
         session_id: if system { 0 } else { 1 },
         session_kind,
         integrity: if system {
@@ -468,6 +469,7 @@ fn token_for(scenario: &Scenario, sid: &str) -> Result<TokenInfo, SimulateError>
             Elevation::Default
         },
         elevated: spec.elevated,
+        app_container: Some(false),
     })
 }
 
@@ -555,6 +557,10 @@ fn add_process(
         machine: None,
         image_path: image.to_owned(),
         command_line: command_line.map(str::to_owned),
+        cwd: None,
+        is_packaged: None,
+        package_full_name: None,
+        protection: None,
     });
     platform
         .fs

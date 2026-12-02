@@ -679,6 +679,13 @@ pub const ADVANCED_SCHEMA: &[AdvancedSpec] = &[
         secret: false,
         doc: "Log every session, power and time notification at info level.",
     },
+    AdvancedSpec {
+        name: "kernel_file",
+        ty: AdvancedType::Bool,
+        default: AdvancedDefault::Bool(true),
+        secret: false,
+        doc: "Subscribe to Kernel-File ETW events (create/write/rename/delete) for writer attribution (#59).",
+    },
 ];
 
 /// Validated advanced settings: every schema entry has a value.

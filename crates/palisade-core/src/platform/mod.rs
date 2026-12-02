@@ -353,6 +353,8 @@ pub struct TokenInfo {
     pub user_sid: String,
     /// Every group in the token, including nested directory groups.
     pub groups: Vec<GroupMembership>,
+    /// The logon session's locally unique identifier (LUID), where available.
+    pub logon_id: Option<u64>,
     /// The logon session ID.
     pub session_id: u32,
     /// How the session was started.
@@ -363,6 +365,8 @@ pub struct TokenInfo {
     pub elevation: Elevation,
     /// Whether the token is elevated.
     pub elevated: bool,
+    /// Whether the token belongs to an AppContainer sandbox, where known.
+    pub app_container: Option<bool>,
 }
 
 /// Directory groups of a user that a token does not carry (cloud-directory
@@ -415,6 +419,65 @@ pub struct ProcessKey {
     pub created: UtcTime,
 }
 
+/// Process protection type (`PS_PROTECTED_TYPE`) (#59).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ProtectionType {
+    /// Not protected.
+    None,
+    /// Protected Process Light (PPL).
+    Light,
+    /// Full Protected Process (PP).
+    Full,
+}
+
+/// Process protection signer level (`PS_PROTECTED_SIGNER`) (#59).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ProtectionSigner {
+    /// No protection signer.
+    None,
+    /// Authenticode-signed protected process.
+    Authenticode,
+    /// Code generation.
+    CodeGen,
+    /// Antimalware protected process.
+    Antimalware,
+    /// Local Security Authority (LSA).
+    Lsa,
+    /// Operating system component.
+    Windows,
+    /// Trusted Computing Base (`WinTcb`).
+    WinTcb,
+    /// System process (`WinSystem`).
+    WinSystem,
+    /// Packaged application.
+    App,
+    /// A signer code from a newer OS build.
+    Unknown(u8),
+}
+
+/// Process protection level decoded from `PS_PROTECTION` (#59).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ProcessProtection {
+    /// Whether the process is unprotected, PPL, or full PP.
+    pub kind: ProtectionType,
+    /// The protection signer level.
+    pub signer: ProtectionSigner,
+}
+
+impl ProcessProtection {
+    /// Unprotected process.
+    pub const NONE: Self = Self {
+        kind: ProtectionType::None,
+        signer: ProtectionSigner::None,
+    };
+
+    /// Whether the process runs with PPL or full PP protection.
+    #[must_use]
+    pub const fn is_protected(self) -> bool {
+        !matches!(self.kind, ProtectionType::None)
+    }
+}
+
 /// What the OS reports about a process.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProcessRecord {
@@ -429,6 +492,14 @@ pub struct ProcessRecord {
     pub image_path: String,
     /// The command line, where it may be read.
     pub command_line: Option<String>,
+    /// The current working directory, where it may be read.
+    pub cwd: Option<String>,
+    /// Whether the process belongs to an application package, where known.
+    pub is_packaged: Option<bool>,
+    /// The package full name, for packaged processes.
+    pub package_full_name: Option<String>,
+    /// Process protection level (PPL / PP), where known.
+    pub protection: Option<ProcessProtection>,
 }
 
 /// Architecture the OS reports for a running process.

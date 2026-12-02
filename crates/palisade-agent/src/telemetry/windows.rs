@@ -15,6 +15,8 @@
 
 #![forbid(unsafe_code)]
 
+use std::collections::HashMap;
+use std::io;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TrySendError, sync_channel};
 use std::sync::{Mutex, PoisonError};
@@ -23,9 +25,12 @@ use std::time::Duration;
 use palisade_core::path::VolumeMap;
 use palisade_core::platform::{Clock, ProcessInfo, ProcessKey, SessionKind};
 
-use super::kernel::{KERNEL_PROCESS, KEYWORD_IMAGE, KEYWORD_PROCESS, RawEvent};
+use super::kernel::RawEvent;
 use super::monitor::{Enricher, Enrichment, MonitorSettings, ProcessMonitor, SnapshotProcess};
 use super::output::{Counters, TelemetrySink};
+use super::session::{
+    ActiveSession, ProviderEnableError, TraceBackend, TraceBuffers, TraceSession, TraceStats,
+};
 use super::tree::{DEFAULT_CAPACITY, DEFAULT_RETENTION, ProcessTree, TokenFacts};
 use super::{SESSION_NAME, health_of};
 use crate::ffi::{etw, snapshot};
@@ -42,16 +47,106 @@ const BUFFERS: etw::Buffers = etw::Buffers {
     max: 256,
 };
 
+const TRACE_BUFFERS: TraceBuffers = TraceBuffers {
+    size_kb: BUFFERS.size_kb,
+    min: BUFFERS.min,
+    max: BUFFERS.max,
+};
+
+struct WindowsEtwBackend;
+
+impl TraceBackend for WindowsEtwBackend {
+    type Handle = etw::Session;
+
+    fn start_modern(&self, name: &str, buffers: TraceBuffers) -> io::Result<Self::Handle> {
+        etw::Session::start(
+            name,
+            etw::Buffers {
+                size_kb: buffers.size_kb,
+                min: buffers.min,
+                max: buffers.max,
+            },
+        )
+    }
+
+    fn start_kernel_logger(
+        &self,
+        buffers: TraceBuffers,
+        enable_flags: u32,
+    ) -> io::Result<Self::Handle> {
+        etw::Session::start_kernel_logger(
+            etw::Buffers {
+                size_kb: buffers.size_kb,
+                min: buffers.min,
+                max: buffers.max,
+            },
+            enable_flags,
+        )
+    }
+}
+
+impl TraceSession for etw::Session {
+    fn enable_provider(&self, provider: u128, keywords: u64) -> Result<(), ProviderEnableError> {
+        self.enable_classified(provider, keywords)
+    }
+
+    fn disable_provider(&self, provider: u128) -> io::Result<()> {
+        self.disable(provider)
+    }
+
+    fn stats(&self) -> io::Result<TraceStats> {
+        self.stats().map(|s| TraceStats {
+            events_lost: s.events_lost,
+            realtime_buffers_lost: s.realtime_buffers_lost,
+            log_buffers_lost: s.log_buffers_lost,
+        })
+    }
+
+    fn stop(&self) -> io::Result<()> {
+        self.stopper().stop();
+        Ok(())
+    }
+}
+
 /// The raw record queue between the consumer and the monitor.
 const QUEUE_CAPACITY: usize = 50_000;
 
 /// How often loss counters are read and expired processes evicted.
 const TICK: Duration = Duration::from_secs(5);
 
-/// Reads command lines and tokens through the OS.
+/// Reads command lines, tokens, and SCM service mapping through the OS.
 struct OsEnricher {
     processes: WindowsProcesses,
     identity: WindowsIdentity,
+    services: Mutex<Option<HashMap<u32, String>>>,
+}
+
+impl OsEnricher {
+    fn new() -> Self {
+        Self {
+            processes: WindowsProcesses,
+            identity: WindowsIdentity::new(),
+            services: Mutex::new(snapshot::service_pid_map().ok()),
+        }
+    }
+
+    fn service_for(&self, pid: u32, refresh_if_missing: bool) -> (Option<bool>, Option<String>) {
+        let mut guard = self.services.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(map) = guard.as_ref()
+            && let Some(name) = map.get(&pid)
+        {
+            return (Some(true), Some(name.clone()));
+        }
+        if refresh_if_missing && let Ok(fresh) = snapshot::service_pid_map() {
+            let found = fresh.get(&pid).cloned();
+            *guard = Some(fresh);
+            return (Some(found.is_some()), found);
+        }
+        match guard.as_ref() {
+            Some(_) => (Some(false), None),
+            None => (None, None),
+        }
+    }
 }
 
 fn token_facts(identity: &WindowsIdentity, key: ProcessKey) -> Option<TokenFacts> {
@@ -90,10 +185,31 @@ impl Enricher for OsEnricher {
 
     fn enrich(&self, key: ProcessKey) -> Enrichment {
         let record = self.processes.get(key).ok();
+        let token = token_facts(&self.identity, key);
+        let in_services_session = token.as_ref().is_some_and(|t| t.session_id == Some(0));
+        let (is_service, service_name) = self.service_for(key.pid, in_services_session);
+        let (machine, command_line, cwd, is_packaged, package_full_name, protection) = match record
+        {
+            Some(r) => (
+                r.machine,
+                r.command_line,
+                r.cwd,
+                r.is_packaged,
+                r.package_full_name,
+                r.protection,
+            ),
+            None => (None, None, None, None, None, None),
+        };
         Enrichment {
-            machine: record.as_ref().and_then(|r| r.machine),
-            command_line: record.and_then(|r| r.command_line),
-            token: token_facts(&self.identity, key),
+            machine,
+            command_line,
+            cwd,
+            token,
+            is_service,
+            service_name,
+            is_packaged,
+            package_full_name,
+            protection,
         }
     }
 }
@@ -118,7 +234,13 @@ fn startup_snapshot(enricher: &OsEnricher) -> Vec<SnapshotProcess> {
         .filter_map(|pid| {
             let record = enricher.processes.by_pid(pid).ok()?;
             let token = token_facts(&enricher.identity, record.key);
-            Some(SnapshotProcess { record, token })
+            let (is_service, service_name) = enricher.service_for(pid, false);
+            Some(SnapshotProcess {
+                record,
+                token,
+                is_service,
+                service_name,
+            })
         })
         .collect()
 }
@@ -205,25 +327,25 @@ impl Subsystem for EtwProcessMonitor {
 
     fn run(self: Arc<Self>, ctx: SubsystemContext) -> BoxFuture<Result<(), SubsystemError>> {
         Box::pin(async move {
-            let session = etw::Session::start(SESSION_NAME, BUFFERS)
-                .map_err(|e| SubsystemError::new(format!("trace session: {e}")))?;
-            session
-                .enable(KERNEL_PROCESS, KEYWORD_PROCESS | KEYWORD_IMAGE)
-                .map_err(|e| SubsystemError::new(format!("kernel process provider: {e}")))?;
-            let stopper = session.stopper();
+            let session = ActiveSession::open(
+                &WindowsEtwBackend,
+                SESSION_NAME,
+                TRACE_BUFFERS,
+                &self.settings,
+            )
+            .map_err(|e| SubsystemError::new(format!("trace session: {e}")))?;
+            let stopper = session.handle().stopper();
+            let active_name = session.session_name().to_owned();
 
             let this = Arc::clone(&self);
             let (tx, rx) = sync_channel(QUEUE_CAPACITY);
             let counters = Arc::clone(&self.counters);
             let consumer = std::thread::Builder::new()
                 .name("palisade-etw".into())
-                .spawn(move || consumer(SESSION_NAME, tx, &counters))
+                .spawn(move || consumer(&active_name, tx, &counters))
                 .map_err(|e| SubsystemError::new(format!("ETW consumer thread: {e}")))?;
 
-            let enricher = OsEnricher {
-                processes: WindowsProcesses,
-                identity: WindowsIdentity::new(),
-            };
+            let enricher = OsEnricher::new();
             let mut monitor = ProcessMonitor::new(
                 ProcessTree::new(DEFAULT_CAPACITY, DEFAULT_RETENTION),
                 this.settings.clone(),
@@ -248,9 +370,7 @@ impl Subsystem for EtwProcessMonitor {
                     _ = tick.tick() => {
                         match session.stats() {
                             Ok(s) => {
-                                let lost = u64::from(s.events_lost)
-                                    + u64::from(s.realtime_buffers_lost)
-                                    + u64::from(s.log_buffers_lost);
+                                let lost = s.total_lost();
                                 this.counters.os_lost.store(lost, std::sync::atomic::Ordering::Relaxed);
                                 this.set_status(None);
                             }

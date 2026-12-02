@@ -15,12 +15,14 @@
 use std::io;
 
 use windows_sys::Win32::Foundation::{
-    ERROR_ALREADY_EXISTS, ERROR_CTX_CLOSE_PENDING, ERROR_MORE_DATA, ERROR_NO_SYSTEM_RESOURCES,
-    ERROR_SUCCESS, ERROR_WMI_INSTANCE_NOT_FOUND, WIN32_ERROR,
+    ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_CTX_CLOSE_PENDING, ERROR_INVALID_PARAMETER,
+    ERROR_MORE_DATA, ERROR_NO_SYSTEM_RESOURCES, ERROR_NOT_FOUND, ERROR_NOT_SUPPORTED,
+    ERROR_SUCCESS, ERROR_WMI_GUID_NOT_FOUND, ERROR_WMI_INSTANCE_NOT_FOUND, WIN32_ERROR,
 };
 use windows_sys::Win32::System::Diagnostics::Etw::{
-    CONTROLTRACE_HANDLE, CloseTrace, ControlTraceW, EVENT_CONTROL_CODE_ENABLE_PROVIDER,
-    EVENT_HEADER_FLAG_32_BIT_HEADER, EVENT_RECORD, EVENT_TRACE_CONTROL, EVENT_TRACE_CONTROL_QUERY,
+    CONTROLTRACE_HANDLE, CloseTrace, ControlTraceW, EVENT_CONTROL_CODE_DISABLE_PROVIDER,
+    EVENT_CONTROL_CODE_ENABLE_PROVIDER, EVENT_HEADER_FLAG_32_BIT_HEADER,
+    EVENT_HEADER_FLAG_CLASSIC_HEADER, EVENT_RECORD, EVENT_TRACE_CONTROL, EVENT_TRACE_CONTROL_QUERY,
     EVENT_TRACE_CONTROL_STOP, EVENT_TRACE_LOGFILEW, EVENT_TRACE_LOGFILEW_0, EVENT_TRACE_LOGFILEW_1,
     EVENT_TRACE_PROPERTIES, EVENT_TRACE_REAL_TIME_MODE, EnableTraceEx2, OpenTraceW,
     PROCESS_TRACE_MODE_EVENT_RECORD, PROCESS_TRACE_MODE_REAL_TIME, PROCESSTRACE_HANDLE,
@@ -29,6 +31,9 @@ use windows_sys::Win32::System::Diagnostics::Etw::{
 use windows_sys::core::GUID;
 
 use crate::telemetry::kernel::RawEvent;
+use crate::telemetry::session::{
+    NT_KERNEL_LOGGER_NAME, ProviderEnableError, SYSTEM_TRACE_CONTROL_GUID,
+};
 
 /// `INVALID_PROCESSTRACE_HANDLE`.
 const INVALID_PROCESSTRACE_HANDLE: u64 = u64::MAX;
@@ -138,9 +143,36 @@ pub(crate) struct Session {
 impl Session {
     /// Starts the session `name`, stopping a stale one of the same name.
     pub(crate) fn start(name: &str, buffers: Buffers) -> io::Result<Self> {
+        Self::start_with_properties(name, buffers, None, 0)
+    }
+
+    /// Starts the classic `NT Kernel Logger` fallback session with
+    /// `enable_flags` (`EVENT_TRACE_FLAG_PROCESS | EVENT_TRACE_FLAG_IMAGE_LOAD`).
+    pub(crate) fn start_kernel_logger(buffers: Buffers, enable_flags: u32) -> io::Result<Self> {
+        Self::start_with_properties(
+            NT_KERNEL_LOGGER_NAME,
+            buffers,
+            Some(SYSTEM_TRACE_CONTROL_GUID),
+            enable_flags,
+        )
+    }
+
+    fn start_with_properties(
+        name: &str,
+        buffers: Buffers,
+        wnode_guid: Option<u128>,
+        enable_flags: u32,
+    ) -> io::Result<Self> {
         let name = wide(name);
         for attempt in 0..2 {
             let mut props = Properties::new(&name, Some(buffers));
+            {
+                let p = props.props_mut();
+                if let Some(g) = wnode_guid {
+                    p.Wnode.Guid = guid(g);
+                }
+                p.EnableFlags = enable_flags;
+            }
             let mut handle = CONTROLTRACE_HANDLE { Value: 0 };
             // SAFETY: `handle` is a live local the OS writes; `name` is
             // NUL-terminated; `props` is set up as in `control`.
@@ -166,11 +198,47 @@ impl Session {
     }
 
     /// Enables `provider` with `keywords` at the information level.
+    #[cfg(test)]
     pub(crate) fn enable(&self, provider: u128, keywords: u64) -> io::Result<()> {
+        let status = self.enable_status(provider, keywords);
+        if status == ERROR_SUCCESS {
+            Ok(())
+        } else {
+            Err(win32(status, "enable the provider"))
+        }
+    }
+
+    /// Enables `provider` with `keywords` and classifies OS errors so the
+    /// session manager can distinguish an unavailable provider on older builds
+    /// from permission errors.
+    pub(crate) fn enable_classified(
+        &self,
+        provider: u128,
+        keywords: u64,
+    ) -> Result<(), ProviderEnableError> {
+        let status = self.enable_status(provider, keywords);
+        match status {
+            ERROR_SUCCESS => Ok(()),
+            ERROR_NOT_FOUND
+            | ERROR_WMI_GUID_NOT_FOUND
+            | ERROR_NOT_SUPPORTED
+            | ERROR_INVALID_PARAMETER => Err(ProviderEnableError::Unavailable(
+                win32(status, "enable the provider").to_string(),
+            )),
+            ERROR_ACCESS_DENIED => Err(ProviderEnableError::AccessDenied(
+                win32(status, "enable the provider").to_string(),
+            )),
+            other => Err(ProviderEnableError::Other(
+                win32(other, "enable the provider").to_string(),
+            )),
+        }
+    }
+
+    fn enable_status(&self, provider: u128, keywords: u64) -> WIN32_ERROR {
         let id = guid(provider);
         // SAFETY: `self.handle` is a running session; `id` is a live local;
         // no enable parameters are passed (null is allowed).
-        let status = unsafe {
+        unsafe {
             EnableTraceEx2(
                 self.handle,
                 &raw const id,
@@ -181,11 +249,30 @@ impl Session {
                 0,
                 std::ptr::null(),
             )
+        }
+    }
+
+    /// Disables `provider` on this running session.
+    pub(crate) fn disable(&self, provider: u128) -> io::Result<()> {
+        let id = guid(provider);
+        // SAFETY: `self.handle` is a running session; `id` is a live local;
+        // no enable parameters are passed (null is allowed).
+        let status = unsafe {
+            EnableTraceEx2(
+                self.handle,
+                &raw const id,
+                EVENT_CONTROL_CODE_DISABLE_PROVIDER,
+                0,
+                0,
+                0,
+                0,
+                std::ptr::null(),
+            )
         };
-        if status == ERROR_SUCCESS {
+        if status == ERROR_SUCCESS || status == ERROR_WMI_INSTANCE_NOT_FOUND {
             Ok(())
         } else {
-            Err(win32(status, "enable the provider"))
+            Err(win32(status, "disable the provider"))
         }
     }
 
@@ -274,9 +361,14 @@ unsafe extern "system" fn record_callback(record: *mut EVENT_RECORD) {
     } else {
         8
     };
+    let id = if u32::from(h.Flags) & EVENT_HEADER_FLAG_CLASSIC_HEADER != 0 {
+        u16::from(h.EventDescriptor.Opcode)
+    } else {
+        h.EventDescriptor.Id
+    };
     let raw = RawEvent {
         provider,
-        id: h.EventDescriptor.Id,
+        id,
         version: h.EventDescriptor.Version,
         pointer_size,
         header_pid: h.ProcessId,

@@ -22,11 +22,13 @@ fn token(sid: &str, groups: Vec<GroupMembership>) -> TokenInfo {
     TokenInfo {
         user_sid: sid.into(),
         groups,
+        logon_id: None,
         session_id: 17,
         session_kind: SessionKind::RemoteDesktop,
         integrity: IntegrityLevel::Medium,
         elevation: Elevation::Default,
         elevated: false,
+        app_container: Some(false),
     }
 }
 
@@ -40,6 +42,10 @@ fn record(image: &Path) -> ProcessRecord {
         machine: None,
         image_path: image.to_string_lossy().into_owned(),
         command_line: Some("fixture.exe --preview password=private-fixture".into()),
+        cwd: None,
+        is_packaged: None,
+        package_full_name: None,
+        protection: None,
     }
 }
 
