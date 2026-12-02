@@ -172,14 +172,14 @@ async fn journal_evidence(
             {
                 continue;
             }
-            if let Some(matches) = &path_match
-                && let Some(file) = &event.file
-                && file
-                    .path_normalised
+            if let Some(matches) = &path_match {
+                let path = event
+                    .file
                     .as_ref()
-                    .or(file.path.as_ref())
-                    .is_some_and(|path| matches(path.as_str()))
-            {
+                    .and_then(|file| file.path_normalised.as_ref().or(file.path.as_ref()));
+                if !path.is_some_and(|path| matches(path.as_str())) {
+                    continue;
+                }
                 files.insert(execution.sha256);
             }
             evidence.executions.push(execution);

@@ -147,11 +147,14 @@ async fn production_group_meter_reads_enrolled_summaries_after_restart() {
     let mut other_file = summary(tenant, device, 13, day, day);
     other_file["file"]["hashes"] = json!({"sha256":"cd".repeat(32)});
     other_file["file"]["path_normalised"] = json!(r"C:\Apps-old\editor.exe");
+    let mut second_copy = summary(tenant, device, 7, day, day);
+    second_copy["file"]["hashes"] = other_file["file"]["hashes"].clone();
+    second_copy["file"]["path_normalised"] = json!(r"C:\Archive\editor.exe");
     let mut outside = summary(tenant, device, 1, day + 4, day + 4);
     outside["file"]["hashes"] = other_file["file"]["hashes"].clone();
     let mut missing = summary(tenant, device, 9, day, day);
     missing["file"] = json!({"hashes":{"sha256":"12".repeat(32)}});
-    events.extend([simulated, other_file, outside, missing]);
+    events.extend([simulated, other_file, second_copy, outside, missing]);
     let decisions = events.len();
     // A completed process can span both ends of the requested window.
     for (kind, action, at) in [
@@ -303,6 +306,20 @@ async fn production_group_meter_reads_enrolled_summaries_after_restart() {
     let query = async |g, bearer, target: &Value, format: &str| {
         read(&keys, admin, g, bearer, window, target, format).await
     };
+    for (target, count) in [
+        (json!({"by":"hash","sha256":unmatched}), 20),
+        (
+            json!({"by":"file_name","name":"editor.exe","directory":r"C:\Apps-old"}),
+            13,
+        ),
+        (
+            json!({"by":"file_name","name":"editor.exe","directory":r"C:\Archive"}),
+            7,
+        ),
+    ] {
+        let result = query(group, Some(&grant), &target, "").await.json();
+        assert_eq!(result["executions"], count, "{target}");
+    }
     for target in [&hash, &product, &filename, &app] {
         let json = query(group, Some(&grant), target, "?format=json").await;
         assert_eq!(json.status, 200, "{}", json.body);

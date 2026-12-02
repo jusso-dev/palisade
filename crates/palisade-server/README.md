@@ -777,7 +777,7 @@ Supported target objects include:
 
 - `{"by":"hash","sha256":"..."}` for one SHA-256 digest.
 - `{"by":"product","publisher":"Example Ltd","product":"Editor"}` for an exact trusted publisher and product from the tenant's stored file identity.
-- `{"by":"file_name","name":"editor.exe","directory":"C:\\Apps"}` for hashes seen at a matching decision path. Name and optional directory match case-insensitively. Completed process intervals match their own start path.
+- `{"by":"file_name","name":"editor.exe","directory":"C:\\Apps"}` counts decisions whose reported path matches the name and optional directory, case-insensitively. Identical files launched from other directories are counted separately when a directory filter is set. Completed process intervals match their own start path.
 - `{"by":"application","id":"..."}` for the tenant's stored application member hashes.
 
 Product and application lookups use the current database snapshot and only hashes
