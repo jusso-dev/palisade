@@ -86,8 +86,8 @@ use windows_sys::Win32::Security::Cryptography::{
     CryptUnprotectData,
 };
 use windows_sys::Win32::Security::{
-    GetLengthSid, GetTokenInformation, LookupAccountNameW, LookupAccountSidW, SID_NAME_USE,
-    TOKEN_INFORMATION_CLASS, TOKEN_QUERY,
+    CheckTokenMembership, GetLengthSid, GetTokenInformation, LookupAccountNameW, LookupAccountSidW,
+    SID_NAME_USE, TOKEN_INFORMATION_CLASS, TOKEN_QUERY,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
@@ -750,20 +750,52 @@ pub(crate) fn lookup_account_name(name: &str) -> io::Result<(Vec<u8>, i32)> {
 /// `ERROR_NONE_MAPPED`: no account has this SID (or name).
 const NONE_MAPPED: i32 = 1332;
 
+/// Keeps a binary SID DWORD-aligned for Win32.
+fn aligned_sid(sid: &[u8]) -> Vec<u32> {
+    let mut words = vec![0_u32; sid.len().div_ceil(4)];
+    for (word, chunk) in words.iter_mut().zip(sid.chunks(4)) {
+        let mut bytes = [0_u8; 4];
+        if let Some(used) = bytes.get_mut(..chunk.len()) {
+            used.copy_from_slice(chunk);
+        }
+        *word = u32::from_ne_bytes(bytes);
+    }
+    words
+}
+
+/// Checks the effective caller, including any restricting SIDs or
+/// impersonation token, for local administrator diagnostic access.
+pub(crate) fn has_admin_access() -> io::Result<bool> {
+    use palisade_fileid::fsctx::sid::well_known::{ADMINISTRATORS, LOCAL_SYSTEM};
+    for sid in [ADMINISTRATORS, LOCAL_SYSTEM] {
+        let mut words = aligned_sid(&sid.to_bytes());
+        let mut member = 0;
+        // SAFETY: null selects the calling thread's effective token. The
+        // valid well-known SID is DWORD-aligned and alive throughout the
+        // call, and the output is a writable BOOL.
+        if unsafe {
+            CheckTokenMembership(
+                std::ptr::null_mut(),
+                words.as_mut_ptr().cast(),
+                &raw mut member,
+            )
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        if member != 0 {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// The account name of `sid` (a binary SID), as `(domain, name)`, with
 /// `LookupAccountSidW`. `Ok(None)` only when no account has the SID
 /// (`ERROR_NONE_MAPPED`); any other failure, such as an unreachable domain
 /// controller, is an error.
 pub(crate) fn lookup_account_sid(sid: &[u8]) -> io::Result<Option<(String, String)>> {
-    // `u32` words keep the SID aligned as the OS's `SID` structure needs.
-    let mut words = vec![0_u32; sid.len().div_ceil(4)];
-    for (w, c) in words.iter_mut().zip(sid.chunks(4)) {
-        let mut b = [0_u8; 4];
-        if let Some(p) = b.get_mut(..c.len()) {
-            p.copy_from_slice(c);
-        }
-        *w = u32::from_ne_bytes(b);
-    }
+    let mut words = aligned_sid(sid);
     let psid = words.as_mut_ptr().cast();
     let mut name = vec![0_u16; 256];
     let mut domain = vec![0_u16; 256];

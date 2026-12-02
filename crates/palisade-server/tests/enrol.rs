@@ -64,6 +64,13 @@ async fn start() -> Env {
             request_head_timeout: Duration::from_millis(2000),
         })
         .with_routes(config::ListenerKind::Admin, dev.service.admin_routes())
+        .with_routes(
+            config::ListenerKind::Admin,
+            palisade_server::enrol::health::admin_routes(
+                dev.service.clone(),
+                dev.unlock_tokens.clone(),
+            ),
+        )
         .with_routes(config::ListenerKind::Admin, dev.dev_routes())
         .with_routes(config::ListenerKind::Admin, dev.readiness_routes())
         .with_routes(config::ListenerKind::Admin, dev.inbox_routes())
@@ -501,6 +508,176 @@ async fn enrolled(env: &Env, nonce: u8) -> (Arc<ClientConfig>, palisade_proto::e
     let reply: EnrolResponse = serde_json::from_str(&r.body).unwrap();
     let chain: Vec<Vec<u8>> = reply.chain.iter().map(|c| c.as_bytes().to_vec()).collect();
     (client(env, Some((chain, &pkcs8))), reply.device_id)
+}
+
+#[tokio::test]
+async fn authenticated_device_health_is_bounded_scrubbed_and_scoped() {
+    use palisade_server::{
+        enrol::{
+            EnrolStore as _,
+            dev::{DEV_GROUP, DEV_TENANT},
+            health::TENANT_READ,
+        },
+        token::{CreateTokenRequest, TokenStore as _},
+    };
+    let env = start().await;
+    let (mtls, device) = enrolled(&env, 8).await;
+    let path = format!("/api/v1/devices/{}/health", device.0);
+    let tenant = TenantId(DEV_TENANT.parse().unwrap());
+    let foreign = TenantId("019a0000-0000-7000-8000-000000000099".parse().unwrap());
+    let issue = |tenant, scope: &str| {
+        let issued = env
+            .dev
+            .unlock_tokens
+            .issue(
+                CreateTokenRequest {
+                    tenant,
+                    env: "test".into(),
+                    scopes: vec![scope.into()],
+                    description: "health integration".into(),
+                    created_by: "operator".into(),
+                    expires_at: None,
+                },
+                now(),
+            )
+            .unwrap();
+        format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {}\r\nConnection: close\r\n\r\n", issued.token.expose()).into_bytes()
+    };
+    let get = |req: Vec<u8>| {
+        let cfg = client(&env, None);
+        let port = env.admin;
+        async move { send(cfg, port, &req).await.unwrap() }
+    };
+    let submit = |body: Vec<u8>| {
+        let cfg = mtls.clone();
+        let port = env.agent;
+        async move { send(cfg, port, &post("/v1/checkin", &body)).await.unwrap() }
+    };
+    let tenant_reader = issue(tenant, TENANT_READ);
+    let group_reader = issue(tenant, &format!("health:group_read:{DEV_GROUP}"));
+    assert_eq!(get(tenant_reader.clone()).await.status, 404);
+    assert_eq!(submit(check_in_body()).await.status, 200);
+    let initial = get(tenant_reader.clone()).await.json();
+    assert_eq!(initial["summary"], "healthy");
+    assert!(initial["detail"].is_null() && initial["detail_at"].is_null());
+    let mut wire: serde_json::Value = serde_json::from_slice(&check_in_body()).unwrap();
+    wire["health"] = "degraded".into();
+    wire["detail"] = serde_json::json!({
+        "state": "degraded", "protection": "audit_only",
+        "degraded_reasons": ["retry after Bearer SensitiveHeader",
+                             "pal_dev_12345678_SensitiveBareTokenValue"],
+        "subsystems": [{"name":"comms","status":"warn","message":"password=SensitivePassword","restarts":3}],
+        "native_policies": {"checked_at":now(),"source":"active_policy_list",
+            "policies":[{"id":"a244370e-44c9-4c06-b551-f6016e563076","name":"C:\\Users\\SensitiveName\\policy"}]}
+    });
+    assert_eq!(submit(serde_json::to_vec(&wire).unwrap()).await.status, 200);
+    let full = get(group_reader).await;
+    assert_eq!(full.status, 200);
+    assert_eq!(full.header("Cache-Control").as_deref(), Some("no-store"));
+    assert!(!full.body.contains("Sensitive"));
+    let full = full.json();
+    assert_eq!(full["summary"], "degraded");
+    assert_eq!(full["detail"]["subsystems"][0]["restarts"], 3);
+    assert_eq!(
+        full["detail"]["native_policies"]["policies"][0]["id"],
+        wire["detail"]["native_policies"]["policies"][0]["id"]
+    );
+    assert_eq!(full["detail_at"], full["received_at"]);
+    assert_eq!(submit(check_in_body()).await.status, 200);
+    let latest = get(tenant_reader.clone()).await.json();
+    assert_eq!(latest["summary"], "healthy");
+    assert_eq!(latest["detail"], full["detail"]);
+    assert_eq!(latest["detail_at"], full["detail_at"]);
+    let received: Timestamp = serde_json::from_value(latest["received_at"].clone()).unwrap();
+    let detail_at: Timestamp = serde_json::from_value(latest["detail_at"].clone()).unwrap();
+    assert!(received > detail_at);
+    let mut oversized = wire.clone();
+    oversized["detail"]["subsystems"][0]["message"] = "Sensitive".repeat(65).into();
+    let mut spoofed = wire.clone();
+    spoofed["tenant_id"] = serde_json::json!(foreign);
+    wire["detail"]["credential"] = "SensitiveUnknown".into();
+    for malformed in [oversized, spoofed, wire] {
+        let bad = submit(serde_json::to_vec(&malformed).unwrap()).await;
+        assert_eq!(bad.status, 400);
+        assert!(!bad.body.contains("Sensitive"));
+    }
+    assert_eq!(get(tenant_reader.clone()).await.json(), latest);
+    for (req, status) in [
+        (get_request(&path), 401),
+        (issue(tenant, "inbox:read"), 403),
+        (
+            issue(tenant, &format!("health:group_read:{}", foreign.0)),
+            404,
+        ),
+        (issue(foreign, TENANT_READ), 404),
+    ] {
+        let response = get(req).await;
+        assert_eq!(response.status, status);
+        assert!(response.json().get("detail_at").is_none());
+        assert!(!response.body.contains("audit_only"));
+        assert!(!response.body.contains("Sensitive"));
+    }
+    assert!(env.dev.store.revoke_device(device));
+    assert_eq!(get(tenant_reader).await.status, 404);
+    env.running.shutdown().await;
+}
+
+#[tokio::test]
+async fn unavailable_health_database_preserves_checkin_commands_and_liveness() {
+    use palisade_server::{
+        db,
+        enrol::{EnrolStore as _, health},
+    };
+    // Some hosted runners set Postgres credential overrides. Production refuses
+    // those before a pool can be constructed; the database tests cover that path.
+    if db::check_pg_env().is_err() {
+        return;
+    }
+    let env = start().await;
+    let (mtls, device) = enrolled(&env, 17).await;
+    let dir = temp_dir("health-store-outage");
+    let password_file = dir.join("password");
+    common::write_secret(&password_file, "test-only");
+    let settings = config::DatabaseSettings {
+        host: "localhost".into(),
+        port: 1,
+        name: "diagnostics".into(),
+        runtime: config::DbLogin {
+            user: "health".into(),
+            password_file,
+        },
+        migration: None,
+        tls: config::DbTls::VerifyFull,
+        ca_file: None,
+        max_connections: 1,
+        connect_timeout: Duration::from_secs(1),
+        auto_migrate: false,
+    };
+    let database = db::Database::connect_runtime(&settings).unwrap();
+    database.pool().close().await;
+    assert!(
+        env.dev
+            .service
+            .set_health_store(health::Store::postgres(database))
+    );
+    let id = "019a0000-0000-7000-8000-00000000f417";
+    let command = serde_json::json!({
+        "type":"upload_file", "id":id, "sha256":"ab".repeat(32),
+        "reason":"triage", "max_size":1024, "requested_by":"operator",
+    });
+    assert!(
+        env.dev
+            .service
+            .queue_command(device, serde_json::from_value(command).unwrap())
+    );
+    let response = send(mtls, env.agent, &post("/v1/checkin", &check_in_body()))
+        .await
+        .unwrap();
+    assert_eq!(response.status, 200, "{}", response.body);
+    assert_eq!(response.json()["commands"][0]["id"], id);
+    assert!(env.dev.store.device(device).unwrap().last_seen.is_some());
+    env.running.shutdown().await;
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[tokio::test]
@@ -2468,6 +2645,17 @@ async fn capture_recommend_approve_analytics_and_readiness_end_to_end() {
     assert!(!r.json()["items"].as_array().unwrap().is_empty());
 
     let act_path = format!("/dev/v1/recommendations/{rec_id}/act");
+    let hold =
+        serde_json::json!({"action":"hold","reason":"independent review requested"}).to_string();
+    let held = send(admin(), env.admin, &post(&act_path, hold.as_bytes()))
+        .await
+        .unwrap();
+    assert_eq!(held.status, 200, "{}", held.body);
+    assert_eq!(held.json()["item"]["status"], "held");
+    assert_eq!(
+        held.json()["audit"]["reason"],
+        "independent review requested"
+    );
     let act_body = serde_json::json!({
         "action": "approve",
         "reason": "verified line-of-business tool"
@@ -2477,21 +2665,17 @@ async fn capture_recommend_approve_analytics_and_readiness_end_to_end() {
         .await
         .unwrap();
     assert_eq!(r.status, 200, "{}", r.body);
-    let first_status = r.json()["item"]["status"].as_str().unwrap().to_owned();
-    if first_status == "held" {
-        // Guardrail requires two-person approval: second distinct actor completes approval.
-        let mut req2 = format!(
-            "POST {act_path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\nx-palisade-actor: dev-admin-2\r\nContent-Length: {}\r\n\r\n",
-            act_body.len()
-        )
-        .into_bytes();
-        req2.extend_from_slice(act_body.as_bytes());
-        let r2 = send(admin(), env.admin, &req2).await.unwrap();
-        assert_eq!(r2.status, 200, "{}", r2.body);
-        assert_eq!(r2.json()["item"]["status"], "approved");
-    } else {
-        assert_eq!(first_status, "approved");
-    }
+    assert_eq!(r.json()["item"]["status"], "held");
+    // The reviewer requested two-person approval: second distinct actor completes approval.
+    let mut req2 = format!(
+        "POST {act_path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\nx-palisade-actor: dev-admin-2\r\nContent-Length: {}\r\n\r\n",
+        act_body.len()
+    )
+    .into_bytes();
+    req2.extend_from_slice(act_body.as_bytes());
+    let r2 = send(admin(), env.admin, &req2).await.unwrap();
+    assert_eq!(r2.status, 200, "{}", r2.body);
+    assert_eq!(r2.json()["item"]["status"], "approved");
 
     // 4. Query mounted analytics prevalence route over the same live events & applications.
     let r = send(

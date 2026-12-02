@@ -184,8 +184,22 @@ cargo xtask vm hosted --current target/dist/current --next target/dist/next --di
 | `corpus-check` | The OS-file corpus hook for #331 (below), against the upgraded package, so selecting it adds `upgrade`; skipped without `--corpus-command` |
 | `uninstall` | The package is removed, along with the service and the program files. It is always attempted once `install` was attempted, but removal is not guaranteed: issuing the unlock token or `msiexec /x` can fail and leave the package installed. A hosted runner is discarded after the job; on your own machine, remove it by hand as an administrator (below) or discard the VM. If neither package is installed (an install that rolled back), it passes when no service or program file is left |
 
+Run 46645682585 passed all ten hosted scenarios on both architectures. Each
+package job compared 552 paths in `corpus-check` and recorded twelve
+local-only skips with reasons. The separate native agent unit jobs also
+exercised writer termination around rename, corrupt-generation fallback and
+simulated thirty-day offline recovery on both filesystems.
+[Hosted x64](https://github.com/jusso-dev/palisade/actions/runs/46645682585/job/142698483912),
+[hosted ARM64](https://github.com/jusso-dev/palisade/actions/runs/46645682585/job/142698483634),
+[x64 unit tests](https://github.com/jusso-dev/palisade/actions/runs/46645682585/job/142698483143),
+[ARM64 unit tests](https://github.com/jusso-dev/palisade/actions/runs/46645682585/job/142698483201).
+
 A selection of local-only scenarios alone (`--scenario server-core`) only reports their skips: it
 builds and starts nothing and needs no packages.
+
+If package discovery or development server startup fails, the report records one
+`harness-setup` failure and a skip for each planned scenario. The harness replaces
+the previous JUnit and Markdown reports in the output directory.
 
 A scenario whose prerequisite did not pass is skipped with that reason; it is never run on a
 broken machine. The service reads its server settings from its environment until the installer
@@ -607,6 +621,37 @@ fails on any breach.
 Bundle-loading benchmarks arrive with the code they measure (#43). The gate covers the policy
 benchmarks (`policy_eval`, over whole policies and the decision cache) as it does every
 `crates/*/benches/*.rs`. The 100 MB and 1 GB file hashing runs stay local and on demand.
+
+### Full identity of a 50 MB PE
+
+Run the #3 workload locally with an optimized build. Set `PALISADE_BUDGET=enforce`
+to fail the test if the full identity takes 150 ms or more at p50, or if the
+cached record lookup takes 50 µs or more at p50.
+
+```sh
+cargo test --locked --release -p palisade-agent --features palisade-fileid/content-rules \
+  --test eval latency::full_identity_50mb_budget -- --ignored --exact --nocapture
+```
+
+The workload creates a 50,000,000-byte unsigned PE32+ with a file-backed code
+section. After a serial reference read, it measures 21 calls through the single-file
+`pal fileid inspect` identification path. All six tiers and all five flat digests
+are requested. The built-in content scanner uses its standard 32 MiB limit and tail
+scan. Each call reopens and reads the file with a warm OS file cache. The test
+checks the hashes, signing state and content tags against the serial result.
+The second measurement
+times 1,001 lookups of that complete record in the agent's in-memory identity
+cache, including cloning the returned record. The separate native execution
+workload includes the NTFS change-stamp lookup and policy evaluation.
+
+Single-file inspection can distribute independent digests across cores for
+files of at least 32 MiB on hosts with four or more available CPUs. Agent
+background scans, directory walks and file lists use serial hashing.
+
+On 2 December 2026, an 18-core Apple M5 Max running macOS 27.2.1 and Rust
+1.100.0 recorded **118.48 ms** at p50 for full identification and **0.75 µs**
+at p50 for the in-memory lookup. Both passed with the budgets enforced.
+Windows-specific filesystem and OS trust fields require a Windows run.
 
 ### Foreground process launches during an inventory scan
 

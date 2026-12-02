@@ -311,7 +311,7 @@ pub fn tiers_for_fact_set(needed: FactSet) -> Tiers {
         tiers.insert(Tier::Classify);
         tiers.insert(Tier::Deep);
     }
-    if needed.intersects(FactSet::PATH_ACL) {
+    if needed.intersects(FactSet::PATH_ACL | FactSet::VOLUME) {
         tiers.insert(Tier::Context);
     }
     tiers
@@ -329,7 +329,7 @@ fn missing_tiers(have: Tiers, want: Tiers) -> Tiers {
 
 /// Preserve the OS token's deny-only flags for scope checks. Cloud facts
 /// retain the directory sync timestamp and are never refreshed by a logon.
-fn user_context(
+pub(crate) fn user_context(
     facts: &super::tree::TokenFacts,
     active: &Active,
     state: DeviceState,
@@ -892,15 +892,26 @@ impl ExecutionEvaluator {
             .identifier
             .file_version(path)
             .filter(|key| !key.is_weak());
-        let cache_key = version.as_ref().map(|stamp| IdentityCacheKey {
-            path: path.to_owned(),
-            pe_hint,
-            version: Some((
-                stamp.clone(),
-                active.policy_version(),
-                self.clock.now_utc().0.div_euclid(1_000_000),
-            )),
-        });
+        // Mounts can change while the file's strong version stays the same.
+        // Keep checking that version on every open, but sample volume facts anew.
+        let refresh_volume = snap
+            .evaluator()
+            .required_facts()
+            .reads
+            .intersects(FactSet::VOLUME);
+        let cache_key =
+            version
+                .as_ref()
+                .filter(|_| !refresh_volume)
+                .map(|stamp| IdentityCacheKey {
+                    path: path.to_owned(),
+                    pe_hint,
+                    version: Some((
+                        stamp.clone(),
+                        active.policy_version(),
+                        self.clock.now_utc().0.div_euclid(1_000_000),
+                    )),
+                });
         let cached = cache_key.as_ref().and_then(|key| {
             self.cache
                 .lock()
@@ -1220,6 +1231,10 @@ mod tests {
     #[test]
     fn tiers_for_fact_set_maps_every_round() {
         assert_eq!(tiers_for_fact_set(FactSet::HASHES), Tiers::only(Tier::Hash));
+        assert_eq!(
+            tiers_for_fact_set(FactSet::VOLUME),
+            Tiers::only(Tier::Context)
+        );
         let sig = tiers_for_fact_set(FactSet::SIGNERS);
         assert!(sig.contains(Tier::Classify));
         assert!(sig.contains(Tier::Hash));

@@ -467,7 +467,9 @@ items (`intake`): `proposed`, or `held` when a guardrail holds them. Recommendat
 dismissal hides, or that were already decided, are left out. Reviewers `approve`, `reject`, `hold`,
 `dismiss` (scope: this recommendation, its cluster, or its files forever) and `restore`; reject,
 hold, dismiss and revert need a reason. An item with a `block` result can never be approved. A held
-item needs two approvals by different people. Editing an item clears its approvals. Every action
+item needs two approvals by different people. A reviewer can request a hold with a reason
+through the development review action endpoint. It survives edits, subsequent recommendation
+runs and dismissal followed by restoration. Editing an item clears its approvals. Every action
 returns an attributed history entry carrying the guardrail and replay summary at the time.
 `apply` puts approved items into one draft, with `approved_by`, `approved_at` and a justification
 on each rule; `revert` undoes a recorded change with a forward draft.
@@ -475,7 +477,7 @@ on each rule; `revert` undoes a recorded change with a forward draft.
 Auto-apply is **off by default** (`Mode::Disabled`) and opt-in per group (`Mode::AutoApply`). It
 picks only items that:
 
-- have no `block` or `hold` result (and no `warn` result, unless allowed);
+- have neither a reviewer hold nor a `block` or `hold` guardrail result (warnings require opt-in);
 - use hash or publisher + product + version rules (settings naming any weaker identity are
   refused);
 - go to a named destination group (the global group only if allowed);
@@ -515,9 +517,11 @@ of the YAML source; see [the example](../../docs/examples/catalogue/README.md)).
   recommendations for priority-review categories (remote access, file transfer, password
   managers, AI assistants, games, interpreters, admin tools), end-of-life entries, files below
   the supported version, and combined ratings of 8 or more. `G018` blocks known malicious tools.
-- **Updates** carry a P-384 signature from a pinned catalogue content key. The default
-  `notify_only` policy stages a signed release for review. `auto_accept` accepts verified
-  updates and `off` disables staging. All modes preserve local overrides.
+- **Updates** carry a P-384 signature from a pinned catalogue content key. Under the default
+  `notify_only` policy, both offline imports and scheduled downloads stage verified releases.
+  An administrator must accept the reviewed revision before it changes ratings or holds.
+  Older settings containing `auto_accept` load as `notify_only`. The `off` setting disables
+  staging. Existing accepted releases and tenant overrides survive the upgrade.
 - **Identity-only entries** declare `unassessed: true` and omit both ratings. The inbox
   prioritises these matches and G017 holds any recommendation.
 
@@ -591,6 +595,27 @@ The bearer token in the development directory's `inventory-admin.token` grants
 requires that exact group. The JSON array contains `sha256` and `devices_present`.
 Development agent check-ins continue to write inventory in memory. Production `serve`
 requires an operator token provider before it can mount this endpoint.
+
+### Device health
+
+The admin listener serves `GET /api/v1/devices/{device}/health`. A bearer
+token needs `health:tenant_read` or `health:group_read:UUID` for the
+device's current group. The endpoint resolves the tenant from the token and
+returns HTTP 404 for unknown devices, revoked devices, devices outside the
+granted group or tenant, and devices awaiting their first check-in.
+
+The JSON response contains the latest coarse `summary` and its server
+receipt time `received_at`. The `detail` and `detail_at` fields refer to
+the latest check-in that included bounded diagnostics. Older agents can
+send just the summary. Both detail fields are null until the first detailed
+report arrives. The server scrubs diagnostic credentials before storage.
+
+`dev-server` issues a private `health-admin.token` in its development
+directory. It stores one snapshot per enrolled device in memory by default.
+Pass `--health-db-config PATH` to store health in a migrated development
+database containing the development tenant. Development enrolments and
+their certificates remain specific to that server instance. Production
+composition requires the enrolment service and an operator token provider.
 
 `palisade_server::analytics` ([#76](https://github.com/jusso-dev/palisade/issues/76)) computes,
 from the evidence, the applications, the policy and agents' rule hit reports, with the time given
@@ -776,10 +801,16 @@ them.
 - **Imported baselines are weaker.** An offline-scan baseline has confidence 60, below the agent's
   100, and never records a trusted signer. Its proposals, like those from a partial baseline, are
   never auto-approvable and always get a `hold` guardrail result.
-- **Inventories are partial today.** The server reads a device's files from the file repository's
-  observations (#64) and from events. A device sends an observation only with an identity the
-  repository lacked, so drift never reports `missing` for such an inventory
-  (`missing_unknown: true`).
+- **Trust-source preview.** Set `meta.arch` when capturing an enrolled device or template. On
+  the development server, POST `{"target_arch":"x64"}` as JSON to
+  `/dev/v1/baselines/{id}/trust-source`. A complete capture of matching architecture returns
+  validated publisher-and-product rules, SHA-256 rules for the remaining files, counts of both,
+  skipped entries and a warning above 10,000 distinct remainder hashes. The response is a preview.
+  An administrator still chooses which rules to put in a policy draft.
+- **Inventory completeness.** A committed full upload can support a trust-source preview and
+  missing-file drift. With only repository observations or events, the server marks the capture
+  partial and reports `missing_unknown: true`. Partial captures and offline imports remain
+  available for recommendation review.
 
 Baselines, report definitions and runs are kept behind `BaselineStore`: in memory, or in Postgres
 in `baseline`, `baseline_entry`, `drift_report` and `drift_run` (migration `0008`, row-level

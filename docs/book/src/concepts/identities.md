@@ -55,6 +55,8 @@ a path rule sees only the name it was started by. Only a hash or signer criterio
 content across its names. Write those rules for files that must never run, and do not rely on a
 path deny alone to stop a file that users can hard-link elsewhere.
 
+On Windows, the agent checks the open file’s volume and mount root on each launch when a policy uses a media variable. For a volume mounted at `C:\Media\External`, `%REMOVABLE%` expands to that folder if the volume is removable or optical. `%HOT%` uses the same root when the device reports hot-plug support. When Windows supplies only a volume-relative name, a folder-mounted volume needs one verified mount. Multiple aliases leave the final path unknown. Missing mount or classification evidence leaves the criterion unknown.
+
 A workstation baseline with hash, publisher and path rules (ISM-0955), validated in CI:
 
 ```yaml

@@ -14,6 +14,18 @@ use serde::{Deserialize, Serialize};
 
 use crate::model::{Field, FieldClass, LocationClass, OriginClass};
 
+/// The local mount of this opened file's volume and the media classes the
+/// OS established for it. A missing class or mount keeps its expansion unknown.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct MediaMount {
+    /// The drive root or mounted folder containing the file under its final name.
+    pub root: Option<String>,
+    /// Whether its volume holds removable or optical media.
+    pub removable: Option<bool>,
+    /// Whether its physical device is hot-pluggable.
+    pub hot: Option<bool>,
+}
+
 /// Every fact about one object that the criteria of this version can test.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ObjectFacts {
@@ -180,6 +192,9 @@ pub struct PathFact {
     /// owner of the file or a directory above it, for
     /// `path.user_can_change_acl` (#328). `None` means not determined.
     pub user_can_change_acl: Option<bool>,
+    /// File-bound media evidence. Without a provider, callers may supply
+    /// their own mounted roots through [`PathVariables`].
+    pub media_mount: Option<MediaMount>,
 }
 
 impl PathFact {
@@ -198,6 +213,7 @@ impl PathFact {
             drive_type: None,
             bus: None,
             user_can_change_acl: None,
+            media_mount: None,
         }
     }
 
@@ -550,12 +566,12 @@ pub enum PathVariable {
     /// `%PUBLIC%`: the shared user profile.
     Public,
     /// `%REMOVABLE%`: the root of every volume on removable media, such
-    /// as an optical disc or a memory card (#31, #328). The agent sets one
-    /// value per such volume that is mounted.
+    /// as an optical disc or a memory card (#31, #328). The Windows agent
+    /// supplies the opened file's own mount.
     Removable,
     /// `%HOT%`: the root of every volume on a hot-pluggable disk, such as
-    /// a USB or eSATA disk (#31, #328). The agent sets one value per such
-    /// volume that is mounted.
+    /// a USB or eSATA disk (#31, #328). The Windows agent supplies the
+    /// opened file's own mount.
     Hot,
 }
 
@@ -607,7 +623,7 @@ pub struct PathVariables {
 }
 
 impl PathVariables {
-    /// No variables: every criterion that uses one evaluates to unknown.
+    /// No configured roots. A media variable may still use an observed mount.
     #[must_use]
     pub fn new() -> Self {
         Self::default()

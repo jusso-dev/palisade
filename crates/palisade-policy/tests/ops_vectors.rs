@@ -11,7 +11,7 @@ use palisade_core::path::VolumeMap;
 use palisade_policy::context::{
     Date, EvaluationContext, IntegrityLevel, Probe, ProcessContext, Weekday,
 };
-use palisade_policy::facts::{ObjectFacts, PathFact, PathVariables};
+use palisade_policy::facts::{ObjectFacts, PathFact, PathVariable, PathVariables};
 use palisade_policy::model::{ActionKind, Criterion};
 use palisade_policy::ops::net::{parse_ip, parse_mac};
 use palisade_policy::ops::{CompileErrorKind, CompiledCriterion, EvalContext, Tri};
@@ -110,6 +110,13 @@ fn run_case(file: &str, case: &toml::Table) {
     if let Some(path) = case.get("path") {
         let mut p = PathFact::new(path.as_str().unwrap(), &VolumeMap::new());
         p.user_writable = case.get("user_writable").map(|w| w.as_bool().unwrap());
+        p.user_can_change_acl = case
+            .get("user_can_change_acl")
+            .map(|v| v.as_bool().unwrap());
+        p.drive_type = case
+            .get("drive_type")
+            .map(|v| v.as_str().unwrap().to_owned());
+        p.bus = case.get("bus").map(|v| v.as_str().unwrap().to_owned());
         p.fold_unknown = case
             .get("fold_unknown")
             .is_some_and(|w| w.as_bool().unwrap());
@@ -151,7 +158,19 @@ fn run_case(file: &str, case: &toml::Table) {
             "{label}: the probe was not recorded"
         );
     }
-    let variables = PathVariables::new();
+    let mut variables = PathVariables::new();
+    if let Some(values) = case.get("variables") {
+        for (name, roots) in values.as_table().expect("path variable table") {
+            let variable = PathVariable::from_name(name).expect("known path variable");
+            let roots = roots
+                .as_array()
+                .expect("path variable roots")
+                .iter()
+                .map(|v| v.as_str().expect("path"))
+                .collect::<Vec<_>>();
+            variables.set(variable, &roots);
+        }
+    }
     let result = compiled
         .eval(
             &facts,

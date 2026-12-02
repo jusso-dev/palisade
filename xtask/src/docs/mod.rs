@@ -116,7 +116,15 @@ pub const CLIS: &[(&str, &str, &[&[&str]])] = &[
     (
         "palisade-cli",
         "pal",
-        &[&[], &["explain"], &["policy"], &["policy", "import"]],
+        &[
+            &[],
+            &["agent"],
+            &["agent", "health"],
+            &["agent", "explain"],
+            &["explain"],
+            &["policy"],
+            &["policy", "import"],
+        ],
     ),
 ];
 

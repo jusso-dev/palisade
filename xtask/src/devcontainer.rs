@@ -68,6 +68,7 @@ mod tests {
         "diskpart",
         "fsutil",
         "icacls",
+        "mountvol.exe",
         "net",
         "powershell",
         "powershell.exe",

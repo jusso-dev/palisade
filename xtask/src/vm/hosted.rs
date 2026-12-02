@@ -548,7 +548,30 @@ struct Run<'a> {
     failed_msi: Vec<String>,
 }
 
-impl Run<'_> {
+impl<'a> Run<'a> {
+    fn prepare(root: &Path, opts: &'a Options) -> Result<Self, String> {
+        let logs = opts.out.join("logs");
+        std::fs::create_dir_all(&logs)
+            .map_err(|e| format!("cannot create {}: {e}", logs.display()))?;
+        let current = package(&opts.current)?;
+        let next = package(&opts.next)?;
+        let exe = match &opts.server_exe {
+            Some(exe) => std::path::absolute(exe).map_err(|e| e.to_string())?,
+            None => build_server(root)?,
+        };
+        let server = start_server(exe, &opts.out)?;
+        Ok(Self {
+            opts,
+            current,
+            next,
+            logs,
+            server,
+            checkins_after_upgrade: 0,
+            tokens: Vec::new(),
+            failed_msi: Vec::new(),
+        })
+    }
+
     /// What collected text must never show: the registration code and
     /// every unlock token.
     fn secrets(&self) -> Vec<String> {
@@ -1103,56 +1126,55 @@ pub fn run_hosted(root: &Path, opts: &Options) -> Result<Vec<ScenarioResult>, St
                 .into(),
         );
     }
+    run_disposable(root, opts)
+}
+
+fn run_disposable(root: &Path, opts: &Options) -> Result<Vec<ScenarioResult>, String> {
     let plan = super::plan(&opts.scenarios)?;
     std::fs::create_dir_all(&opts.out)
         .map_err(|e| format!("cannot create {}: {e}", opts.out.display()))?;
-    let mut results: Vec<ScenarioResult> = Vec::new();
-    if super::needs_server(&plan) {
-        let logs = opts.out.join("logs");
-        std::fs::create_dir_all(&logs)
-            .map_err(|e| format!("cannot create {}: {e}", logs.display()))?;
-        let current = package(&opts.current)?;
-        let next = package(&opts.next)?;
-        let exe = match &opts.server_exe {
-            Some(exe) => std::path::absolute(exe).map_err(|e| e.to_string())?,
-            None => build_server(root)?,
-        };
-        let server = start_server(exe, &opts.out)?;
-        let mut state = Run {
-            opts,
-            current,
-            next,
-            logs,
-            server,
-            checkins_after_upgrade: 0,
-            tokens: Vec::new(),
-            failed_msi: Vec::new(),
-        };
-        for scenario in &plan {
-            results.push(run_one(&mut state, scenario, &results));
+    let mut results = Vec::new();
+    let mut state = if super::needs_server(&plan) {
+        let start = Instant::now();
+        match Run::prepare(root, opts) {
+            Ok(state) => Some(state),
+            Err(why) => {
+                results.push(ScenarioResult {
+                    name: "harness-setup",
+                    outcome: Outcome::Failed(why),
+                    seconds: start.elapsed().as_secs_f64(),
+                });
+                print_result(results.last());
+                None
+            }
+        }
+    } else {
+        None
+    };
+    for scenario in plan {
+        if let Some(state) = &mut state {
+            results.push(run_one(state, scenario, &results));
             if super::is_first_failure(&results) {
                 state.save_failure_state();
             }
-            print_result(results.last());
+        } else {
+            let reason = super::blocked(scenario, &results)
+                .unwrap_or_else(|| "harness setup failed".to_owned());
+            results.push(ScenarioResult {
+                name: scenario.name,
+                outcome: Outcome::Skipped(reason),
+                seconds: 0.0,
+            });
         }
+        print_result(results.last());
+    }
+    if let Some(state) = state {
         state.collect();
         if results
             .iter()
             .any(|r| matches!(r.outcome, Outcome::Failed(_)))
         {
             state.report();
-        }
-    } else {
-        // Only local-only scenarios: nothing to install, so no server.
-        for scenario in &plan {
-            let reason = super::blocked(scenario, &results)
-                .unwrap_or_else(|| "nothing to run here".to_owned());
-            results.push(ScenarioResult {
-                name: scenario.name,
-                outcome: Outcome::Skipped(reason),
-                seconds: 0.0,
-            });
-            print_result(results.last());
         }
     }
     let arch = if cfg!(target_arch = "aarch64") {
@@ -1207,5 +1229,45 @@ fn run_one(state: &mut Run<'_>, scenario: &Scenario, results: &[ScenarioResult])
         name: scenario.name,
         outcome,
         seconds: start.elapsed().as_secs_f64(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_package_overwrites_stale_reports_with_a_setup_failure() {
+        let out = std::env::temp_dir().join(format!("palisade-vm-report-{}", std::process::id()));
+        std::fs::create_dir(&out).unwrap();
+        let mut opts = Options {
+            current: out.join("missing-current"),
+            next: out.join("missing-next"),
+            out: out.clone(),
+            scenarios: vec!["server-core".into()],
+            corpus_command: None,
+            server_exe: None,
+            disposable: true,
+        };
+        let previous = run_disposable(&out, &opts).unwrap();
+        assert!(
+            previous
+                .iter()
+                .all(|r| matches!(r.outcome, Outcome::Skipped(_)))
+        );
+        assert!(!out.join("logs").exists());
+        opts.scenarios.push("corpus-check".into());
+        let results = run_disposable(&out, &opts).unwrap();
+        let xml = std::fs::read_to_string(out.join("junit.xml")).unwrap();
+        let summary = std::fs::read_to_string(out.join("summary.md")).unwrap();
+        std::fs::remove_dir_all(out).unwrap();
+        let report = crate::junit::parse(&xml).unwrap();
+        assert_eq!(report.failures, 1);
+        assert_eq!(report.tests, u64::try_from(results.len()).unwrap());
+        assert_eq!(report.skipped + 1, report.tests);
+        assert!(report.failed[0].ends_with(" harness-setup"));
+        assert!(summary.contains("missing-current"));
+        assert!(summary.contains("harness setup failed"));
+        assert!(summary.contains("local-only:"));
     }
 }

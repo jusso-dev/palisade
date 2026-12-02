@@ -17,7 +17,7 @@ use crate::authenticode::{
 };
 use crate::catalog::{CatalogSource, CatalogStore, DigestKind, FileDigests};
 use crate::filetype::{Classification, ContentFlags, FileKind, classify, classify_bytes};
-use crate::fsctx::{KnownFolders, PathForms, path_variables_matched};
+use crate::fsctx::{KnownFolders, PathForms, VolumeInfo, path_variables_matched};
 use crate::hash::{AlgorithmSet, Digest, HashAlgorithm, HashError, HashOptions, MultiHasher};
 use crate::installer::{InstallerIdentity, InstallerKind, parse_installer};
 use crate::package::{PackageIdentity, PackageSignatureIssue, parse_package};
@@ -180,6 +180,30 @@ pub fn identify(
     tiers: Tiers,
     ctx: &IdentityContext<'_>,
 ) -> Result<FileIdentity, IdentifyError> {
+    identify_path(path, tiers, ctx, false)
+}
+
+/// Identifies one foreground file, allowing independent digest workers for
+/// large inputs on multicore machines. The resulting fields and trust checks
+/// are the same as for [`identify`].
+///
+/// # Errors
+///
+/// Returns the same open and file-type errors as [`identify`].
+pub fn identify_with_parallel_hashes(
+    path: &Path,
+    tiers: Tiers,
+    ctx: &IdentityContext<'_>,
+) -> Result<FileIdentity, IdentifyError> {
+    identify_path(path, tiers, ctx, true)
+}
+
+fn identify_path(
+    path: &Path,
+    tiers: Tiers,
+    ctx: &IdentityContext<'_>,
+    parallel_hashes: bool,
+) -> Result<FileIdentity, IdentifyError> {
     if !std::fs::metadata(path)
         .map_err(IdentifyError::Open)?
         .is_file()
@@ -187,7 +211,7 @@ pub fn identify(
         return Err(IdentifyError::NotAFile);
     }
     let mut file = crate::hash::open_without_blocking(path).map_err(IdentifyError::Open)?;
-    identify_open(path, &mut file, tiers, ctx)
+    identify_handle(path, &mut file, tiers, ctx, parallel_hashes)
 }
 
 /// Identifies the open regular file, using `path` as its observed name. All
@@ -201,6 +225,16 @@ pub fn identify_open(
     file: &mut std::fs::File,
     tiers: Tiers,
     ctx: &IdentityContext<'_>,
+) -> Result<FileIdentity, IdentifyError> {
+    identify_handle(path, file, tiers, ctx, false)
+}
+
+fn identify_handle(
+    path: &Path,
+    file: &mut std::fs::File,
+    tiers: Tiers,
+    ctx: &IdentityContext<'_>,
+    parallel_hashes: bool,
 ) -> Result<FileIdentity, IdentifyError> {
     let meta = file.metadata().map_err(IdentifyError::Open)?;
     if !meta.is_file() {
@@ -220,7 +254,7 @@ pub fn identify_open(
     id.fs.path = Field::Computed(path_info(&text, false, Some(file)));
     id.computed_tiers.insert(Tier::Stat);
 
-    let content = Content::read(file, len, tiers, ctx, &mut id);
+    let content = Content::read(file, len, tiers, ctx, &mut id, parallel_hashes);
     let pe_report = compose(&mut id, content, tiers, ctx);
     if tiers.contains(Tier::Trust) {
         id.os_cross_check = os_cross_check(file, path, pe_report.as_ref());
@@ -249,7 +283,7 @@ pub fn identify_bytes(
     });
     id.computed_tiers.insert(Tier::Stat);
     let mut cursor = io::Cursor::new(bytes);
-    let content = Content::read(&mut cursor, len, tiers, ctx, &mut id);
+    let content = Content::read(&mut cursor, len, tiers, ctx, &mut id, false);
     let _ = compose(&mut id, content, tiers, ctx);
     if tiers.contains(Tier::Trust) {
         // The OS verifies files on disk, not uploads.
@@ -287,6 +321,7 @@ impl Content {
         tiers: Tiers,
         ctx: &IdentityContext<'_>,
         id: &mut FileIdentity,
+        parallel_hashes: bool,
     ) -> Self {
         let need_bytes = tiers.contains(Tier::Classify)
             || tiers.contains(Tier::Trust)
@@ -315,7 +350,6 @@ impl Content {
                     .and_then(|_| r.take(len.saturating_add(1)).read_to_end(&mut buf));
                 let failure = match read {
                     Ok(_) if u64::try_from(buf.len()).ok() == Some(len) => {
-                        id.content_sha256 = Some(sha256_hex(&buf));
                         out.bytes = Some(buf);
                         None
                     }
@@ -376,7 +410,9 @@ impl Content {
                     ..ctx.hash_options
                 },
                 authenticode_extra: revoked_algs,
-                parallel: false,
+                parallel: parallel_hashes
+                    && len >= 32 * 1024 * 1024
+                    && std::thread::available_parallelism().is_ok_and(|n| n.get() >= 4),
             };
             let result = match &out.bytes {
                 Some(bytes) => hash_image_reader(bytes.as_slice(), len, &options),
@@ -402,6 +438,11 @@ impl Content {
                     id.error(Tier::Hash, "hash_failed", e.to_string());
                 }
             }
+        }
+        // A completed hash pass already supplied the binding digest. Other
+        // tiers still need it when hashing was skipped, deferred or failed.
+        if id.content_sha256.is_none() {
+            id.content_sha256 = out.bytes.as_deref().map(sha256_hex);
         }
         out
     }
@@ -1148,7 +1189,7 @@ fn context_tier(
     }
     // The Palisade provenance tag has no reader yet (#54).
     id.fs.provenance = Field::pending(&[54]);
-    read_fs_details(id, file, ctx);
+    let opened_volume = read_fs_details(id, file, ctx);
     // The stream is read for the opened file itself: by the handle's final
     // path, and kept only if that path still names the same file, so the
     // record never pairs this file's content with another file's mark.
@@ -1168,13 +1209,9 @@ fn context_tier(
     }
     id.fs.path_variables = match (ctx.known_folders, id.fs.path.computed()) {
         (None, _) => Field::Unavailable("no known folders in the context".to_owned()),
-        (Some(folders), Some(info)) => match info.rule_path() {
-            Some(p) => match path_variables_matched(&p, folders, None) {
-                Ok(vars) => Field::Computed(vars.iter().map(|v| v.token().to_owned()).collect()),
-                Err(e) => Field::Unavailable(e.to_string()),
-            },
-            None => Field::Unavailable("the path is not a full Windows path".to_owned()),
-        },
+        (Some(folders), Some(info)) => {
+            context_path_variables(info, folders, opened_volume.as_ref())
+        }
         (Some(_), None) => Field::Unavailable("no path".to_owned()),
     };
     // The tier counts as computed only when it computed something: with
@@ -1190,6 +1227,23 @@ fn context_tier(
         || fs.reparse.is_computed()
     {
         id.computed_tiers.insert(Tier::Context);
+    }
+}
+
+fn context_path_variables(
+    info: &PathInfo,
+    folders: &KnownFolders,
+    opened_volume: Option<&VolumeInfo>,
+) -> Field<Vec<String>> {
+    let Some(path) = info.rule_path() else {
+        return Field::Unavailable("no usable Windows path for rule matching".to_owned());
+    };
+    // The handle's volume describes its final path. The lexical name may reach
+    // it through a junction on another volume, and an upload may supply a hint.
+    let volume = opened_volume.filter(|_| !info.claimed && info.final_path.is_some());
+    match path_variables_matched(&path, folders, volume) {
+        Ok(vars) => Field::Computed(vars.iter().map(|v| v.token().to_owned()).collect()),
+        Err(e) => Field::Unavailable(e.to_string()),
     }
 }
 
@@ -1220,7 +1274,11 @@ fn read_motw(_file: &std::fs::File) -> Field<Option<MotwSummary>> {
 /// of the path the handle's own final path names, so nothing describes
 /// another file. A read that fails leaves its field unavailable.
 #[cfg(all(windows, feature = "os-trust"))]
-fn read_fs_details(id: &mut FileIdentity, file: &std::fs::File, ctx: &IdentityContext<'_>) {
+fn read_fs_details(
+    id: &mut FileIdentity,
+    file: &std::fs::File,
+    ctx: &IdentityContext<'_>,
+) -> Option<VolumeInfo> {
     use crate::fsctx::writable::{AssessOptions, WritabilityCache};
     use crate::win::{access, links, security::NameCache, volume};
     let unavailable = |e: &io::Error| e.to_string();
@@ -1251,7 +1309,13 @@ fn read_fs_details(id: &mut FileIdentity, file: &std::fs::File, ctx: &IdentityCo
     };
 
     let vol = volume::read_volume(file);
-    id.fs.volume = Field::Computed(volume_summary(&vol));
+    let mut summary = volume_summary(&vol);
+    if let Some(name) = id.fs.path.computed().and_then(|p| p.final_path.as_deref())
+        && final_path.as_deref().is_ok_and(|current| current == name)
+    {
+        summary.mount_root = links::mount_root_of(file, name);
+    }
+    id.fs.volume = Field::Computed(summary);
 
     let mut names = NameCache::default();
     let local = matches!(
@@ -1342,6 +1406,7 @@ fn read_fs_details(id: &mut FileIdentity, file: &std::fs::File, ctx: &IdentityCo
     for (code, why) in failures {
         id.error(Tier::Context, code, why);
     }
+    Some(vol)
 }
 
 /// The reason of an unavailable field.
@@ -1354,7 +1419,11 @@ fn unavailable_reason<T>(f: &Field<T>) -> Option<String> {
 }
 
 #[cfg(not(all(windows, feature = "os-trust")))]
-fn read_fs_details(id: &mut FileIdentity, _file: &std::fs::File, _ctx: &IdentityContext<'_>) {
+fn read_fs_details(
+    id: &mut FileIdentity,
+    _file: &std::fs::File,
+    _ctx: &IdentityContext<'_>,
+) -> Option<VolumeInfo> {
     let why = if cfg!(windows) {
         "built without the os-trust feature"
     } else {
@@ -1366,12 +1435,14 @@ fn read_fs_details(id: &mut FileIdentity, _file: &std::fs::File, _ctx: &Identity
     id.fs.user_writable = Field::Unavailable(why.to_owned());
     id.fs.streams = Field::Unavailable(why.to_owned());
     id.fs.reparse = Field::Unavailable(why.to_owned());
+    None
 }
 
 #[cfg(all(windows, feature = "os-trust"))]
 fn volume_summary(v: &crate::fsctx::VolumeInfo) -> super::record::VolumeSummary {
     use crate::fsctx::FsType;
     super::record::VolumeSummary {
+        mount_root: None,
         fs_type: v.fs_type.as_ref().map(|f| match f {
             FsType::Other(name) => name.clone(),
             other => snake(&format!("{other:?}")),
@@ -2266,6 +2337,38 @@ fn signing_state_kind(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn media_variables_use_only_the_final_name_of_the_opened_volume() {
+        let folders = KnownFolders::default();
+        let volume = VolumeInfo {
+            drive_type: Some(crate::fsctx::DriveType::CdRom),
+            is_hotplug: Some(true),
+            ..VolumeInfo::default()
+        };
+        let mut info = path_info(r"C:\Alias\tool.exe", false, None);
+        let labels = |p: &PathInfo| context_path_variables(p, &folders, Some(&volume));
+        // An opened Windows file needs a verified final name. Portable
+        // previews can use the lexical name, but it carries no media facts.
+        if cfg!(all(windows, feature = "os-trust")) {
+            assert!(matches!(labels(&info), Field::Unavailable(_)));
+        } else {
+            assert_eq!(labels(&info), Field::Computed(vec![]));
+        }
+        info.final_path = Some(r"D:\tool.exe".to_owned());
+        assert_eq!(
+            labels(&info),
+            Field::Computed(vec!["%REMOVABLE%".into(), "%HOT%".into()])
+        );
+        assert_eq!(
+            context_path_variables(&info, &folders, None),
+            Field::Computed(vec![])
+        );
+        info.claimed = true;
+        assert_eq!(labels(&info), Field::Computed(vec![]));
+        info.final_path = None;
+        assert_eq!(labels(&info), Field::Computed(vec![]));
+    }
 
     /// The OS cross-check is a diagnostic (ADR 0018): the record's summary
     /// keeps an OS rejection of a signature this library accepts, as a

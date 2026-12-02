@@ -47,6 +47,7 @@ use crate::subsystem::Health;
 use arc_swap::ArcSwap;
 
 mod crash;
+mod explain_pid;
 
 // ---------------------------------------------------------------------------
 // Fixtures
@@ -258,6 +259,79 @@ fn record_of(dir: &Path) -> RecordCopies {
 
 fn version(cache: &PolicyCache) -> u64 {
     cache.current().policy_version()
+}
+
+#[test]
+fn explain_for_user_matches_the_server_simulator_for_the_installed_version() {
+    use palisade_policy::{
+        model::{Field, Operator},
+        test_util::{all, criterion},
+        trace::{
+            TraceLevel, TraceOptions,
+            simulate::{FactsSnapshot, Simulator},
+        },
+    };
+    let dir = TempDir::new("explain-user");
+    let file = dir.path().join("cmd.exe");
+    let bytes = b"synthetic file used only for identity evaluation";
+    fs::write(&file, bytes).unwrap();
+    let sha = palisade_proto::comms::repo::content_sha256(bytes).to_string();
+    let allowed = "S-1-5-21-1-2-3-1001";
+    let denied = "S-1-5-21-1-2-3-1002";
+    let file_match = criterion(Field::HashSha256, Operator::Equals, &[&sha]);
+    let block_user = RuleBuilder::deny(
+        1,
+        all(vec![
+            file_match.clone(),
+            criterion(Field::UserSid, Operator::Equals, &[denied]),
+        ]),
+    );
+    let doc = PolicyBuilder::new()
+        .rule_set(RuleSetBuilder::allowlist(1).rule(RuleBuilder::allow(2, file_match)))
+        .rule_set(RuleSetBuilder::mandatory_blocklist(2).rule(block_user))
+        .build();
+    let bundle = bundle_for(TargetScope::Device(uuid(2)), 7, doc);
+    let (cache, _) = started(dir.path());
+    cache
+        .activate(&sign(&bundle.to_bytes().unwrap()), ts(T0))
+        .unwrap();
+    let active = cache.current();
+    let installed = active.policy();
+    let simulator = Simulator::new(installed.policy()).unwrap();
+    let mut options = TraceOptions::at(TraceLevel::Full);
+    options.bundle_hash = active.bundle_sha256().map(|h| h.to_string());
+    for (user, outcome) in [
+        (Some(allowed), "allowed"),
+        (Some(denied), "blocked"),
+        (None, "allowed"),
+    ] {
+        let result = match user {
+            Some(sid) => {
+                crate::admin::explain_for_user(&file, &active, &sid.parse().unwrap(), ts(T0), true)
+            }
+            None => crate::admin::explain_file(&file, &active, None, ts(T0), true),
+        }
+        .unwrap();
+        let actual: serde_json::Value = serde_json::from_str(&result).unwrap();
+        assert_eq!(actual["policy_version"], 7);
+        assert_eq!(actual["sha256"], sha);
+        let snapshot: FactsSnapshot = serde_json::from_value(serde_json::json!({
+            "event_id": "synthetic-cmd", "object_type": "executable",
+            "facts": {"values":{"hash.sha256":sha}},
+            "context": {"user_sid":user}
+        }))
+        .unwrap();
+        let mut expected =
+            serde_json::to_value(simulator.trace(&snapshot, &options).unwrap()).unwrap();
+        let trace = &actual["trace"];
+        assert_eq!(trace["decision"]["outcome"], outcome);
+        // A simulator replay derives its trace ID from the recorded event.
+        // A local preview has no event. Compare the complete E02 trace
+        // after aligning only those two correlation fields.
+        expected["trace_id"] = trace["trace_id"].clone();
+        expected["decision"]["trace_id"] = trace["decision"]["trace_id"].clone();
+        assert_eq!(trace, &expected);
+    }
 }
 
 /// A monotonic clock that never advances, so the engine's evaluation

@@ -1018,6 +1018,7 @@ fn parse_extensions(list: &Tlv<'_>, ext: &mut Extensions) -> Result<()> {
         return Err(list.error(Asn1ErrorKind::InvalidValue).into());
     }
     let mut seen = HashSet::new();
+    let mut critical_app_policies = None;
     while !l.is_empty() {
         let extension = l.read(tag::SEQUENCE)?;
         let mut e = extension.reader();
@@ -1032,12 +1033,48 @@ fn parse_extensions(list: &Tlv<'_>, ext: &mut Extensions) -> Result<()> {
         if !seen.insert(id) {
             return Err(CertificateError::DuplicateExtension(ObjectId::from_der(id)));
         }
+        if critical && id == oid::MS_APPLICATION_POLICIES {
+            critical_app_policies = Some(value);
+            continue;
+        }
         let handled = parse_extension(id, &value, ext)?;
         if critical && !handled {
             ext.unhandled_critical.push(ObjectId::from_der(id));
         }
     }
+    // A Store signer can repeat its EKUs as critical MS application policies.
+    // Resolve after both extensions: certificate extension order is arbitrary.
+    if let Some(policies) = critical_app_policies
+        && !application_policies_match_eku(&policies, ext.extended_key_usage.as_deref())?
+    {
+        ext.unhandled_critical
+            .push(ObjectId::from_der(oid::MS_APPLICATION_POLICIES));
+    }
     Ok(())
+}
+
+/// Only the qualifier-free MS-WCCE 2.2.2.7.7.3 form whose purposes are
+/// fully enforced by the same certificate's EKU is handled.
+fn application_policies_match_eku(value: &Tlv<'_>, eku: Option<&[Eku]>) -> Result<bool> {
+    let Some(eku) = eku else {
+        return Ok(false);
+    };
+    let mut remaining: HashSet<_> = eku.iter().map(|usage| usage.oid.as_bytes()).collect();
+    // anyExtendedKeyUsage has wildcard semantics in the EKU evaluator.
+    // Require explicit purposes for the equivalence check.
+    if remaining.contains(super::eku::ANY.oid) {
+        return Ok(false);
+    }
+    let seq = asn1::single(value.content, value.content_offset, tag::SEQUENCE)?;
+    let mut policies = seq.reader();
+    while !policies.is_empty() {
+        let info = policies.read(tag::SEQUENCE)?;
+        let mut policy = info.reader();
+        if !remaining.remove(read_oid(&mut policy)?) || !policy.is_empty() {
+            return Ok(false);
+        }
+    }
+    Ok(remaining.is_empty())
 }
 
 /// A BOOLEAN with `DEFAULT FALSE`: present only when TRUE, because DER
@@ -1409,39 +1446,93 @@ mod tests {
         assert!(rsa(&[]).is_ok() && rsa(&[0x05, 0x00]).is_ok());
     }
 
+    fn critical_extension(id: &[u8], value: &[u8]) -> Vec<u8> {
+        let mut inner = asn1::header(tag::OCTET_STRING, value.len());
+        inner.extend_from_slice(value);
+        let mut content = asn1::header(tag::OID, id.len());
+        content.extend_from_slice(id);
+        content.extend_from_slice(&[0x01, 0x01, 0xff]);
+        content.extend(inner);
+        let mut der = asn1::header(tag::SEQUENCE, content.len());
+        der.extend(content);
+        der
+    }
+
+    fn parse_test_extensions(extension: &[u8]) -> Result<Extensions> {
+        let mut der = asn1::header(tag::SEQUENCE, extension.len());
+        der.extend_from_slice(extension);
+        let list = asn1::single(&der, 0, tag::SEQUENCE).unwrap();
+        let mut out = Extensions::default();
+        parse_extensions(&list, &mut out).map(|()| out)
+    }
+
+    #[test]
+    fn critical_application_policies_must_repeat_the_enforced_eku_purposes() {
+        // Two OIDs (1.2.3 and 1.2.4), with the policy purpose order reversed.
+        let eku = critical_extension(oid::EXT_KEY_USAGE, &[0x30, 8, 6, 2, 42, 3, 6, 2, 42, 4]);
+        let policies = |bytes: &[u8]| critical_extension(oid::MS_APPLICATION_POLICIES, bytes);
+        let matching = policies(&[0x30, 12, 0x30, 4, 6, 2, 42, 4, 0x30, 4, 6, 2, 42, 3]);
+        for list in [
+            [&eku[..], &matching].concat(),
+            [&matching[..], &eku].concat(),
+        ] {
+            let out = parse_test_extensions(&list).unwrap();
+            assert!(out.unhandled_critical.is_empty());
+            assert_eq!(out.extended_key_usage.unwrap().len(), 2);
+        }
+        let unhandled = [ObjectId::from_der(oid::MS_APPLICATION_POLICIES)];
+        let any_eku = critical_extension(oid::EXT_KEY_USAGE, &[0x30, 6, 6, 4, 0x55, 0x1d, 0x25, 0]);
+        let any_policy = policies(&[0x30, 8, 0x30, 6, 6, 4, 0x55, 0x1d, 0x25, 0]);
+        assert_eq!(
+            parse_test_extensions(&[any_eku, any_policy].concat())
+                .unwrap()
+                .unhandled_critical,
+            unhandled
+        );
+        assert_eq!(
+            parse_test_extensions(&matching).unwrap().unhandled_critical,
+            unhandled
+        );
+        for other in [
+            policies(&[0x30, 0]),
+            policies(&[0x30, 6, 0x30, 4, 6, 2, 42, 3]), // Missing purpose.
+            policies(&[0x30, 12, 0x30, 4, 6, 2, 42, 3, 0x30, 4, 6, 2, 42, 5]), // Different purpose.
+            policies(&[
+                0x30, 14, 0x30, 6, 6, 2, 42, 3, 0x30, 0, 0x30, 4, 6, 2, 42, 4,
+            ]), // Qualifier field.
+        ] {
+            let out = parse_test_extensions(&[&eku[..], &other].concat()).unwrap();
+            assert_eq!(out.unhandled_critical, unhandled);
+        }
+    }
+
     #[test]
     fn report_only_extensions_are_unhandled_when_critical() {
-        let ext = |id: &[u8], value: &[u8]| {
-            let mut inner = asn1::header(tag::OCTET_STRING, value.len());
-            inner.extend_from_slice(value);
-            let mut content = asn1::header(tag::OID, id.len());
-            content.extend_from_slice(id);
-            content.extend_from_slice(&[0x01, 0x01, 0xff]);
-            content.extend(inner);
-            let mut der = asn1::header(tag::SEQUENCE, content.len());
-            der.extend(content);
-            der
-        };
-        let parse = |extension: &[u8]| {
-            let mut der = asn1::header(tag::SEQUENCE, extension.len());
-            der.extend_from_slice(extension);
-            let list = asn1::single(&der, 0, tag::SEQUENCE).unwrap();
-            let mut out = Extensions::default();
-            parse_extensions(&list, &mut out).map(|()| out)
-        };
         // A critical subjectAltName holding an INTEGER: well-formed DER,
         // but not processed, so unhandled.
-        let san = ext(oid::SUBJECT_ALT_NAME, &[0x30, 0x03, 0x02, 0x01, 0x05]);
-        let out = parse(&san).unwrap();
+        let san = critical_extension(oid::SUBJECT_ALT_NAME, &[0x30, 0x03, 0x02, 0x01, 0x05]);
+        let out = parse_test_extensions(&san).unwrap();
         assert_eq!(
             out.unhandled_critical,
             [ObjectId::from_der(oid::SUBJECT_ALT_NAME)]
         );
         // Critical CRL distribution points and AIA are reported only.
-        let cdp = ext(oid::CRL_DISTRIBUTION_POINTS, &[0x30, 0x00]);
-        assert_eq!(parse(&cdp).unwrap().unhandled_critical.len(), 1);
-        let aia = ext(oid::AUTHORITY_INFO_ACCESS, &[0x30, 0x00]);
-        assert_eq!(parse(&aia).unwrap().unhandled_critical.len(), 1);
+        let cdp = critical_extension(oid::CRL_DISTRIBUTION_POINTS, &[0x30, 0x00]);
+        assert_eq!(
+            parse_test_extensions(&cdp)
+                .unwrap()
+                .unhandled_critical
+                .len(),
+            1
+        );
+        let aia = critical_extension(oid::AUTHORITY_INFO_ACCESS, &[0x30, 0x00]);
+        assert_eq!(
+            parse_test_extensions(&aia)
+                .unwrap()
+                .unhandled_critical
+                .len(),
+            1
+        );
         // certificatePolicies: policy 1.2.3 with a qualifier.
         let policies = |qualifier: &[u8]| {
             let mut q = qualifier.to_vec();
@@ -1454,19 +1545,19 @@ mod tests {
             let mut list = asn1::header(tag::SEQUENCE, info.len() + 2);
             list.extend(asn1::header(tag::SEQUENCE, info.len()));
             list.extend(info);
-            ext(oid::CERTIFICATE_POLICIES, &list)
+            critical_extension(oid::CERTIFICATE_POLICIES, &list)
         };
         // A CPS pointer is understood: handled, and the policy reported.
         let mut cps = asn1::header(tag::OID, oid::QT_CPS.len());
         cps.extend_from_slice(oid::QT_CPS);
-        let out = parse(&policies(&cps)).unwrap();
+        let out = parse_test_extensions(&policies(&cps)).unwrap();
         assert!(out.unhandled_critical.is_empty());
         assert_eq!(
             out.certificate_policies,
             [ObjectId::from_der(&[0x2a, 0x03])]
         );
         // An unknown qualifier: still reported, but unhandled.
-        let out = parse(&policies(&[0x06, 0x02, 0x2a, 0x04])).unwrap();
+        let out = parse_test_extensions(&policies(&[0x06, 0x02, 0x2a, 0x04])).unwrap();
         assert_eq!(
             out.unhandled_critical,
             [ObjectId::from_der(oid::CERTIFICATE_POLICIES)]

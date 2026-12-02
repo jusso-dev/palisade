@@ -30,6 +30,26 @@ try {
   Copy-Item "$env:SystemRoot\System32\vcruntime140*.dll" $inputDir
   $image = (Get-Content -Raw .github/scripts/server-core-2022.image).Trim()
   $mount = "type=bind,source=$inputDir,target=C:\suite,readonly"
+  foreach ($svcName in 'docker', 'com.docker.service') {
+    $svc = Get-Service -Name $svcName -ErrorAction SilentlyContinue
+    if ($null -ne $svc -and $svc.Status -ne 'Running') {
+      Write-Output "Starting Windows service '$svcName' (was $($svc.Status))..."
+      Start-Service -Name $svcName
+    }
+  }
+  $dockerReady = $false
+  for ($attempt = 0; $attempt -lt 30; $attempt++) {
+    & docker --context default info *>$null
+    if ($LASTEXITCODE -eq 0) {
+      $dockerReady = $true
+      break
+    }
+    Start-Sleep -Seconds 2
+  }
+  if (-not $dockerReady) {
+    Get-Service -Name '*docker*' -ErrorAction SilentlyContinue | Format-Table -AutoSize | Out-String | Write-Output
+    throw 'Docker daemon did not become ready at npipe:////./pipe/docker_engine'
+  }
   docker --context default run --rm --isolation process --user ContainerAdministrator --mount $mount $image powershell.exe -NoLogo -NoProfile -NonInteractive -File C:\suite\server-core-test.ps1
   if ($LASTEXITCODE -ne 0) { throw "Server Core acceptance failed ($LASTEXITCODE)" }
 } finally {

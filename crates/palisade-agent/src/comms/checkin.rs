@@ -118,8 +118,8 @@ pub struct CheckInContext {
     pub cache: Option<Arc<PolicyCache>>,
     /// Called with each newly accepted trust set's envelope, to store it.
     pub on_trust: TrustSink,
-    /// OS build captured once at startup where the platform supplies it.
-    pub(super) os_build: Option<Text<64>>,
+    /// Source of OS build and network facts for this check-in session.
+    pub(super) environment: Box<dyn palisade_core::platform::Environment + Send + Sync>,
     /// Whether the last authenticated server time exceeded the five-minute skew threshold.
     pub(super) clock_skew: bool,
     /// Reconnect persistent streams after a device certificate changes.
@@ -225,13 +225,12 @@ impl CheckInContext {
     }
 
     fn report(&self, now: Timestamp, minimal: bool, paused: bool) -> Option<CheckIn> {
-        use palisade_core::platform::Environment as _;
         use palisade_proto::events::IpAddress;
         let ips = if minimal {
             Vec::new()
         } else {
-            let env = crate::platform::StdEnvironment::from_vars(std::iter::empty());
-            let mut ips: Vec<_> = env
+            let mut ips: Vec<_> = self
+                .environment
                 .addresses()
                 .unwrap_or_default()
                 .into_iter()
@@ -270,7 +269,11 @@ impl CheckInContext {
         .unwrap_or_default();
         Some(CheckIn {
             agent_version: Text::new(env!("CARGO_PKG_VERSION")).ok()?,
-            os_build: self.os_build.clone(),
+            os_build: self
+                .environment
+                .os_version()
+                .ok()
+                .and_then(|os| Text::new(os.to_string()).ok()),
             uptime_s: self.started.elapsed().as_secs(),
             policy_version,
             bundle_hash,
@@ -300,7 +303,13 @@ impl CheckInContext {
             } else {
                 self.repo.as_ref().map(RepoSync::identity_room)
             },
-            detail: detail.filter(|_| !minimal),
+            // Keep reporting the coarse health even if redaction failed.
+            // Raw subsystem messages never leave the agent on either transport.
+            detail: detail.filter(|_| !minimal).and_then(|d| {
+                crate::admin::health_redactor()
+                    .ok()
+                    .map(|r| crate::admin::redact_health_detail(r, &d))
+            }),
             confirmed_unlock_revocations,
             // Leave `arch` unset until check-in consumes `update_offer` and sends
             // `update_report`, so the server does not reserve rollout capacity for

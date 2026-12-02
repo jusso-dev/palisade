@@ -674,7 +674,7 @@ fn the_example_catalogue_in_the_docs_is_valid() {
 }
 
 #[tokio::test]
-async fn admin_import_requires_permission_and_accepts_only_the_reviewed_revision() {
+async fn offline_import_and_scheduled_refresh_require_acceptance_of_the_reviewed_revision() {
     use crate::token::{CreateTokenRequest, MemoryTokenStore, TokenStore as _};
     use axum::body::{Body, to_bytes};
     use axum::http::{Request, StatusCode};
@@ -710,9 +710,11 @@ async fn admin_import_requires_permission_and_accepts_only_the_reviewed_revision
         )
         .unwrap();
     let release = signed::Release::sign(base(), &signer, &kid).unwrap();
+    let store = Arc::new(store::Store::default());
+    let content_keys = vec![signer.public_key(&kid).unwrap()];
     let app = routes::Routes {
-        content_keys: vec![signer.public_key(&kid).unwrap()],
-        store: Arc::default(),
+        content_keys: content_keys.clone(),
+        store: Arc::clone(&store),
         tokens,
         clock: Arc::new(FixedClock(at(0))),
     }
@@ -800,7 +802,7 @@ async fn admin_import_requires_permission_and_accepts_only_the_reviewed_revision
             .status(),
         StatusCode::OK
     );
-    let previous_client = json!({"revision":3,"action":{"type":"settings","enabled":true,"auto_update":"notify_only"}});
+    let previous_client = json!({"revision":3,"action":{"type":"settings","enabled":true,"auto_update":"auto_accept"}});
     assert_eq!(
         send(Some(previous_client), Some(admin.token.expose()))
             .await
@@ -808,7 +810,93 @@ async fn admin_import_requires_permission_and_accepts_only_the_reviewed_revision
             .status(),
         StatusCode::OK
     );
-    assert_eq!(get().await["state"]["business_weight_percent"], 65);
+    let settings = get().await;
+    assert_eq!(settings["state"]["business_weight_percent"], 65);
+    assert_eq!(settings["state"]["auto_update"], "notify_only");
+
+    let edit = json!({"revision":4,"action":{"type":"set_override","entry":"org.example.editor","value":{"business_value":9}}});
+    assert_eq!(
+        send(Some(edit), Some(admin.token.expose()))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    let before = get().await;
+    let effective = store.read(tenant).await.unwrap().state.effective();
+    let assert_staged = |view: &Value, release: &signed::Release| {
+        for field in ["accepted", "accepted_signature", "accepted_by", "overlay"] {
+            assert_eq!(view["state"][field], before["state"][field], "{field}");
+        }
+        assert_eq!(
+            view["state"]["pending"]["version"],
+            release.catalogue.version
+        );
+        assert_eq!(view["state"]["pending_signature"], json!(release.proof));
+        assert_eq!(view["changes"]["changed"], json!(["org.example.editor"]));
+    };
+    let revised = |version: &str, category| {
+        let mut catalogue = base();
+        catalogue.version = version.into();
+        catalogue.entries[0].category = category;
+        signed::Release::sign(catalogue, &signer, &kid).unwrap()
+    };
+
+    let offline = revised("1.1.0", Category::DeveloperTools);
+    let request = json!({"revision":5,"action":{"type":"stage","release":offline}});
+    assert_eq!(
+        send(Some(request), Some(admin.token.expose()))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    assert_staged(&get().await, &offline);
+
+    let online = revised("1.2.0", Category::RemoteAccess);
+    for _ in 0..2 {
+        let download = online.clone();
+        channel::refresh(&store, tenant, &content_keys, move || Ok(download))
+            .await
+            .unwrap();
+        let view = get().await;
+        assert_staged(&view, &online);
+        assert_eq!(
+            view["revision"], 7,
+            "a repeated refresh keeps the reviewed revision"
+        );
+    }
+    assert_eq!(
+        store.read(tenant).await.unwrap().state.effective(),
+        effective
+    );
+    let accept = |revision| json!({"revision":revision,"action":{"type":"accept"}});
+    for (revision, token, status) in [
+        (7, &reader, StatusCode::FORBIDDEN),
+        (6, &admin, StatusCode::CONFLICT),
+        (7, &admin, StatusCode::OK),
+    ] {
+        assert_eq!(
+            send(Some(accept(revision)), Some(token.token.expose()))
+                .await
+                .unwrap()
+                .status(),
+            status
+        );
+    }
+    let active = get().await;
+    assert_eq!(active["state"]["accepted"]["version"], "1.2.0");
+    assert_eq!(active["state"]["accepted_signature"], json!(online.proof));
+    assert_eq!(active["state"]["accepted_by"], "operator");
+    assert!(active["state"]["pending_signature"].is_null());
+    assert_eq!(active["state"]["overlay"], before["state"]["overlay"]);
+    let active_entries = store.read(tenant).await.unwrap().state.effective();
+    let editor = active_entries
+        .iter()
+        .find(|entry| entry.id == "org.example.editor")
+        .unwrap();
+    assert_eq!(editor.category, Category::RemoteAccess);
+    assert_eq!(editor.business_value.as_ref().unwrap().score, 9);
 }
 
 #[test]
@@ -975,7 +1063,7 @@ fn catalogue_templates_bind_the_selected_version_pin_and_signed_package_family()
 }
 
 #[test]
-fn auto_accept_requires_a_pinned_content_signature_and_keeps_its_proof() {
+fn legacy_auto_accept_settings_stage_verified_content_until_manual_acceptance() {
     use palisade_proto::pki::{KeyPurpose, SignatureAlgorithm, Signer as _, SoftwareSigner};
     let mut signer = SoftwareSigner::new();
     let alg = SignatureAlgorithm::EcdsaP384Sha384;
@@ -983,10 +1071,11 @@ fn auto_accept_requires_a_pinned_content_signature_and_keeps_its_proof() {
     let unrelated = signer.generate(KeyPurpose::PolicySigning, alg).unwrap();
     assert!(signed::Release::sign(base(), &signer, &unrelated).is_err());
     let release = signed::Release::sign(base(), &signer, &key).unwrap();
-    let mut state = State {
-        auto_update: AutoUpdate::AutoAccept,
-        ..State::new()
-    };
+    let mut saved = json!(State::new());
+    saved["auto_update"] = json!("auto_accept");
+    let mut state: State = serde_json::from_value(saved).unwrap();
+    assert_eq!(state.auto_update, AutoUpdate::NotifyOnly);
+    assert_eq!(json!(state)["auto_update"], "notify_only");
     assert!(
         release
             .clone()
@@ -996,10 +1085,34 @@ fn auto_accept_requires_a_pinned_content_signature_and_keeps_its_proof() {
     assert!(state.accepted.is_none() && state.pending.is_none());
     let trusted = [signer.public_key(&key).unwrap()];
     release.clone().stage(&mut state, &trusted).unwrap();
+    assert!(state.effective().is_empty() && state.accepted_by.is_none());
+    assert_eq!(state.pending_signature.as_ref(), Some(&release.proof));
+    assert!(state.accepted.is_none() && state.accepted_signature.is_none());
+    state.accept("admin").unwrap();
     assert_eq!(state.accepted.as_ref().unwrap().version, "1.0.0");
     assert_eq!(state.accepted_signature.as_ref(), Some(&release.proof));
     assert!(state.pending.is_none() && state.pending_signature.is_none());
     assert!(release.stage(&mut state, &trusted).is_err());
+
+    state
+        .set_override(
+            "org.example.editor",
+            Override {
+                disabled: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let mut saved = json!(state);
+    saved["auto_update"] = json!("auto_accept");
+    saved["accepted_by"] = json!("catalogue.auto_update");
+    let restored: State = serde_json::from_value(saved.clone()).unwrap();
+    saved["auto_update"] = json!("notify_only");
+    assert_eq!(
+        json!(restored),
+        saved,
+        "preserve the accepted release, actor, proof and overlay"
+    );
 }
 
 #[test]

@@ -112,6 +112,80 @@ fn agent() -> Command {
 }
 
 #[test]
+#[cfg(windows)]
+fn explain_pid_of_an_owned_windows_fixture_process() {
+    use palisade_agent::platform::windows::WindowsIdentity;
+    use palisade_core::platform::IdentityProvider as _;
+    use std::{path::PathBuf, process::Stdio};
+    let caller = WindowsIdentity::new().current().unwrap();
+    let allowed = caller.user_sid == "S-1-5-18"
+        || caller
+            .groups
+            .iter()
+            .any(|g| g.sid == "S-1-5-32-544" && !g.deny_only);
+    let root = std::env::var_os("SystemRoot").unwrap();
+    let cmd = PathBuf::from(&root).join("System32").join("cmd.exe");
+    let dir = std::env::temp_dir().join(format!("palisade-pid-fixture-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let config = dir.join("agent.toml");
+    std::fs::write(&config, "").unwrap();
+    // The child waits on our private stdin pipe. It receives no commands.
+    let mut child = Command::new(&cmd)
+        .args(["/D", "/Q", "/K"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let pid = child.id();
+    let response = agent()
+        .env_clear()
+        .env("SystemRoot", root)
+        .env("PALISADE_DATA_DIR", &dir)
+        .args(["--explain", &pid.to_string(), "--json", "--config"])
+        .arg(config)
+        .output();
+    let _ = child.kill();
+    child.wait().unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+    let response = response.unwrap();
+    if allowed {
+        assert!(
+            response.status.success(),
+            "{}",
+            String::from_utf8_lossy(&response.stderr)
+        );
+        let result: serde_json::Value = serde_json::from_slice(&response.stdout).unwrap();
+        assert_eq!(result["process"]["pid"], pid);
+        assert!(result["process"]["created_us"].as_i64().unwrap() > 0);
+        assert!(
+            result["path"]
+                .as_str()
+                .unwrap()
+                .to_ascii_lowercase()
+                .ends_with("\\cmd.exe")
+        );
+        assert_eq!(result["trace"]["level"], "full");
+    } else {
+        assert!(!response.status.success());
+        assert!(response.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&response.stderr).contains("Administrators"));
+    }
+}
+
+#[test]
+#[cfg(not(windows))]
+fn explain_pid_requires_windows() {
+    let response = agent()
+        .args(["--explain", "42", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(response.status.code(), Some(1));
+    assert!(response.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&response.stderr).contains("require Windows"));
+}
+
+#[test]
 fn binary_help_version_and_usage_errors() {
     let help = agent().arg("--help").output().unwrap();
     assert!(help.status.success());
@@ -126,6 +200,81 @@ fn binary_help_version_and_usage_errors() {
     let none = agent().output().unwrap();
     assert_eq!(none.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&none.stderr).contains("choose a mode"));
+}
+
+#[test]
+fn binary_status_scrubs_legacy_snapshots_and_parse_errors() {
+    use palisade_agent::{admin, health};
+    use palisade_proto::events::Timestamp;
+    use serde_json::{Value, json};
+
+    let dir =
+        std::env::temp_dir().join(format!("palisade-status-redaction-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join(health::SNAPSHOT_FILE);
+    let checked = Timestamp::from_unix_micros(admin::now_micros()).unwrap();
+    let native_id = "a244370e-44c9-4c06-b551-f6016e563076";
+    let fixture = json!({
+        "written_at": checked, "agent_version": "test", "detail": {
+            "state": "degraded", "protection": "audit_only",
+            "degraded_reasons": ["retry after Bearer dummyStatusAccess"],
+            "subsystems": [{"name": "comms", "status": "warn", "restarts": 7,
+                "message": "certificate parsing: -----BEGIN PRIVATE KEY-----\ndummyStatusKeyBytes"}],
+            "native_policies": {
+                "checked_at": checked, "source": "active_policy_list", "omitted": 0,
+                "policies": [{"id": native_id, "name": r"C:\Users\dummyStatusUser\test.cip"}]
+            }
+        }
+    });
+    let run = |json_output| {
+        let mut cmd = agent();
+        cmd.env_clear()
+            .envs(std::env::var_os("SystemRoot").map(|v| ("SystemRoot", v)))
+            .env("PALISADE_DATA_DIR", &dir)
+            .arg("--status");
+        if json_output {
+            cmd.arg("--json");
+        }
+        let out = cmd.output().unwrap();
+        let stdout = String::from_utf8(out.stdout).unwrap();
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        for s in [&stdout, &stderr] {
+            assert!(!s.contains("dummyStatus"));
+        }
+        (out.status.code(), stdout)
+    };
+
+    // Bypass the new snapshot writer to simulate data left by an older agent.
+    std::fs::write(&path, serde_json::to_vec(&fixture).unwrap()).unwrap();
+    let (code, text) = run(false);
+    assert_eq!(code, Some(i32::from(admin::EXIT_DEGRADED)));
+    assert!(text.contains("certificate parsing"));
+    let (code, text) = run(true);
+    let json: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(code, Some(i32::from(admin::EXIT_DEGRADED)));
+    assert_eq!(json["exit_code"], admin::EXIT_DEGRADED);
+    assert_eq!(json["snapshot"]["detail"]["subsystems"][0]["restarts"], 7);
+    assert_eq!(
+        json["snapshot"]["detail"]["native_policies"]["policies"][0]["id"],
+        native_id
+    );
+
+    let snapshot: health::Snapshot = serde_json::from_value(fixture).unwrap();
+    health::write_snapshot(&dir, &snapshot).unwrap();
+    assert!(
+        !std::fs::read_to_string(&path)
+            .unwrap()
+            .contains("dummyStatus")
+    );
+
+    std::fs::write(&path, br#"{"dummyStatusMalformedField": "bad"}"#).unwrap();
+    let (code, text) = run(true);
+    assert_eq!(code, Some(i32::from(admin::EXIT_UNKNOWN)));
+    assert_eq!(
+        serde_json::from_str::<Value>(&text).unwrap(),
+        json!({"exit_code": admin::EXIT_UNKNOWN, "snapshot": null})
+    );
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]

@@ -12,10 +12,26 @@ palisade-agent --service [--config <path>]   # Windows only, started by the serv
 palisade-agent --simulate [--scenario <path>] # development builds only: the fake agent, see below
 palisade-agent --stash-enroll-token=<token>  # Windows; run by the installer as SYSTEM (#57)
 palisade-agent --seal-image                  # Windows; seal a golden image before capture (#68)
-palisade-agent --status                      # the health from the running agent's last check (#67)
+pal agent health [--json]                    # read the installed agent's latest health check (#67)
+pal agent explain <file|pid> [--user <sid>] [--json] # evaluate a file or running Windows process
 palisade-agent --show-config [--config <path>]          # the effective configuration, secrets redacted
 palisade-agent --support-bundle <dir> [--config <path>] # a redacted support bundle in a new directory
 ```
+
+`pal explain` and `pal agent explain` accept the same options. Pass
+`--user S-1-5-21-1-2-3-1001` to preview the file for that SID. Other user
+and session facts stay unknown. The preview uses the current policy and
+leaves decision history untouched.
+
+On Windows, a bare decimal selects a running PID. Use a path such as
+`.\123` for a numeric filename. The PID command requires an enabled local
+Administrators membership or SYSTEM. It evaluates the current file at the
+process's OS-reported image path and labels the preview with PID and creation
+time. It checks that identity again before returning. When available, the
+process token supplies user and session facts. `--user` replaces those facts
+with the supplied SID. Command-line facts require the installed policy's
+capture setting. The command reads the current policy and keeps previews
+separate from historical execution events.
 
 Without `--config`, the agent reads `%ProgramData%\Palisade\agent.toml` on Windows if it exists, and uses built-in defaults otherwise. If the file exists but is invalid, the agent does not start. The OS-native policy keeps enforcing while it is down ([ADR 0012](../../docs/adr/0012-fail-open-vs-fail-closed-defaults.md)).
 
@@ -100,9 +116,9 @@ Advanced settings (`agent.advanced.*`, delivered with policy) are checked agains
 ### Health and local diagnostics (#67)
 
 - Model (`health`): the supervisor's report and the policy status become a `HealthDetail` (`palisade_proto::comms::health`): the agent state and degraded reasons, one row per subsystem, up to 64 with the last standing for any beyond with their worst status (`ok`, `warn` when degraded, starting or restarting, `fail` when unhealthy or stopped by the circuit breaker, with its restart count), and a coarse `protection` status. Protection fails closed: `protected` only for an enforcing, current, active bundle; `audit_only` for the first-install defaults or a `monitor`, `audit` or `learning` policy; `out_of_date` for the emergency policy, a `previous` bundle or a stale one; `unprotected` when fail-safe, stopping or `disabled`; `unknown` otherwise.
-- Check-in: every check-in carries the detail, and its `health` summary is derived from it. Subsystems read the agent's health through `SubsystemContext::health_report`.
+- Check-in: every check-in carries the detail, and its `health` summary is derived from it. Diagnostics redact credentials and native-policy paths before transport or snapshot storage. Subsystems read the agent's health through `SubsystemContext::health_report`.
 - Subsystem (`health::subsystem::HealthSubsystem`, non-critical): checks every 60 s, logs `health.changed` when the summary or protection changes, asks the comms loop for a priority check-in when it gets worse (no more often than every 5 s, and never inside a failed round's backoff or `Retry-After` wait), and rewrites `health.json` in the data directory (`PALISADE_DATA_DIR`, or `%ProgramData%\Palisade\data` on Windows; none elsewhere).
-- Admin commands (`admin`): with no IPC to the running agent yet (#56), they read what it leaves on disk. `--status` prints the snapshot and exits 0 healthy, 1 degraded, 3 unhealthy or unprotected, 4 unknown (no snapshot, or one older than three minutes). `--show-config` prints the file-layer configuration through `Effective::render` (secret settings `<redacted>`) and the server settings with the registration code redacted and the server and proxy URLs shown only as the agent parses them, so credentials in either are never shown. `--support-bundle <dir>` creates `<dir>` (it must not exist; mode 0700 on Unix) with `versions.json`, `config.txt`, `health.json`, the rotated logs under `logs/` and `MANIFEST.txt`. Logs, configuration and the snapshot's free text (subsystem messages, degraded reasons) pass a redactor (the command-line patterns plus credentials, registration codes, tokens, quoted JSON-style members with those names, and PEM private keys) first; the identity file, device key and enrolment token are never read.
+- Admin commands (`admin`): with no IPC to the running agent yet (#56), they read what it leaves on disk. `--status` prints the snapshot and exits 0 healthy, 1 degraded, 3 unhealthy or unprotected, 4 unknown (no snapshot, or one older than three minutes). `--status --json` returns the same exit code and a redacted snapshot. A missing or unreadable snapshot is `null`. `--show-config` prints the file-layer configuration through `Effective::render` (secret settings `<redacted>`) and the server settings with the registration code redacted and the server and proxy URLs shown only as the agent parses them, so credentials in either are never shown. `--support-bundle <dir>` creates `<dir>` (it must not exist; mode 0700 on Unix) with `versions.json`, `config.txt`, `health.json`, the rotated logs under `logs/` and `MANIFEST.txt`. Logs, configuration and the snapshot's free text (subsystem messages, degraded reasons) pass a redactor (the command-line patterns plus credentials, registration codes, tokens, quoted JSON-style members with those names, and PEM private keys) first; the identity file, device key and enrolment token are never read.
 - `--explain <file> [--json]` evaluates the file against the active policy and includes up to five matching recent decisions. A support bundle includes retained, redacted decision traces in `decision-traces.jsonl`. Structured redaction preserves JSON syntax and replaces credential values, including nested objects. The manifest identifies unreadable inputs by error category. Collection limits the combined file contents, including the manifest, to 200,000,000 bytes. Versions, configuration, health and decision traces take priority, followed by logs from newest to oldest. A log must fit before and after redaction. The manifest names whole files omitted for size.
 - The service can raise logging for one subsystem from an active signed policy. Under `policy.settings.advanced`, set `diagnostics.subsystem` to `clock`, `comms`, `health`, `inventory`, `perf`, `pipeline`, `policy_cache` or `telemetry`, and set `diagnostics.start_unix_secs` to the absolute UTC start in seconds. `diagnostics.level` defaults to `debug` and also accepts `trace`. `diagnostics.duration_secs` defaults to 3,600 and accepts 1–86,400. At the deadline, the service uses the latest configured level. Replacing the policy removes its window. After a restart or power resume, the service waits for an authenticated check-in to establish UTC before it applies a window. During a disconnection, elapsed monotonic time continues to bound it.
 - Not yet: the rest of #67's model (inventory, spool, comms counters, performance, clock skew, platform flags, tamper), self-tests, `palctl` over IPC with its access control and mutating commands including local log-level changes, and the encrypted bundle archive and server-commanded collection.

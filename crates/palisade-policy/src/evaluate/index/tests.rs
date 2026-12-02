@@ -689,8 +689,14 @@ pub(crate) fn restrict(pool: &PoolFacts, computed: FactSet) -> PoolFacts {
         facts.signers.clone_from(&pool.facts.signers);
     }
     facts.path = pool.facts.path.clone().map(|mut p| {
+        if !computed.contains(FactSet::VOLUME) {
+            p.drive_type = None;
+            p.bus = None;
+            p.media_mount = None;
+        }
         if !computed.contains(FactSet::PATH_ACL) {
             p.user_writable = None;
+            p.user_can_change_acl = None;
         }
         p
     });
@@ -965,6 +971,31 @@ fn a_hash_rule_needs_the_hash_first() {
     let facts = facts.with_signers(vec![]);
     let d = evaluate_with(&p, &facts, FactSet::CHEAP).unwrap().unwrap();
     assert_eq!(d.outcome(), crate::decision::Outcome::Allowed);
+}
+
+#[test]
+fn a_bus_rule_requests_the_volume_from_the_open_handle() {
+    let p = doc(
+        vec![rule_json(1, "path.bus", "equals", "usb", "deny")],
+        vec![],
+    );
+    let mut facts = exe_facts(None, r"E:\Tools\a.exe", None);
+    let path = facts.path.as_mut().unwrap();
+    path.volume = None;
+    let NeedFacts(needed) = evaluate_with(&p, &facts, FactSet::CHEAP).unwrap_err();
+    assert_eq!(needed, FactSet::VOLUME);
+    assert_eq!(needed.round(), 3);
+    let path = facts.path.as_mut().unwrap();
+    path.bus = Some("usb".into());
+    let d = evaluate_with(&p, &facts, FactSet::CHEAP | needed)
+        .unwrap()
+        .unwrap();
+    assert_eq!(d.reason_code(), crate::decision::ReasonCode::ExplicitDeny);
+    let path = facts.path.as_mut().unwrap();
+    path.volume = Some(crate::unknown::VolumeKind::Removable);
+    path.drive_type = Some("removable".into());
+    let d = evaluate_with(&p, &facts, FactSet::CHEAP).unwrap().unwrap();
+    assert_eq!(d.reason_code(), crate::decision::ReasonCode::ExplicitDeny);
 }
 
 #[test]

@@ -1045,6 +1045,9 @@ pub(crate) mod oid {
     pub const CRL_DISTRIBUTION_POINTS: &[u8] = &[0x55, 0x1d, 0x1f];
     /// 2.5.29.32 `certificatePolicies`.
     pub const CERTIFICATE_POLICIES: &[u8] = &[0x55, 0x1d, 0x20];
+    /// 1.3.6.1.4.1.311.21.10 certificate application policies (MS-WCCE 2.2.2.7.7.3).
+    pub const MS_APPLICATION_POLICIES: &[u8] =
+        &[0x2b, 0x06, 0x01, 0x04, 0x01, 0x82, 0x37, 0x15, 0x0a];
     /// 2.5.29.35 `authorityKeyIdentifier`.
     pub const AUTHORITY_KEY_IDENTIFIER: &[u8] = &[0x55, 0x1d, 0x23];
     /// 2.5.29.37 `extKeyUsage`.
@@ -1286,6 +1289,7 @@ mod tests {
             BASIC_CONSTRAINTS,
             CRL_DISTRIBUTION_POINTS,
             CERTIFICATE_POLICIES,
+            MS_APPLICATION_POLICIES,
             AUTHORITY_KEY_IDENTIFIER,
             EXT_KEY_USAGE,
             AUTHORITY_INFO_ACCESS,

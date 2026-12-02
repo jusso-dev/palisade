@@ -1399,9 +1399,13 @@ impl CompiledCriterion {
             return Tri::Unknown;
         }
         let exact = self.case_sensitive || path.case_sensitive_dir;
-        let mut result = self.eval_path_form(&path.path, exact, ctx, notes);
+        let bases = PathBases {
+            configured: ctx.variables,
+            media: path.media_mount.as_ref(),
+        };
+        let mut result = self.eval_path_form(&path.path, exact, bases, notes);
         if let Some(alias) = path.alias.as_ref().filter(|a| a.is_resolved()) {
-            result = result.or(self.eval_path_form(alias, exact, ctx, notes));
+            result = result.or(self.eval_path_form(alias, exact, bases, notes));
         }
         result
     }
@@ -1411,7 +1415,7 @@ impl CompiledCriterion {
         &self,
         path: &NormalizedPath,
         exact: bool,
-        ctx: &EvalContext<'_>,
+        bases: PathBases<'_>,
         notes: &mut Notes,
     ) -> Tri {
         // A bare root (`C:\`) has no file name and no parent directory: a
@@ -1448,14 +1452,19 @@ impl CompiledCriterion {
         // With `match_ads`, a value that names no stream also matches the
         // streams of a file it matches: it is tested against the file.
         if fact_stream && self.match_ads {
-            let mut result = self.eval_path_text(path.as_str(), true, exact, ctx, notes);
+            let mut result = self.eval_path_text(path.as_str(), true, exact, bases, notes);
             if result != Tri::Match {
-                result =
-                    result.or(self.eval_path_text(path.without_stream(), false, exact, ctx, notes));
+                result = result.or(self.eval_path_text(
+                    path.without_stream(),
+                    false,
+                    exact,
+                    bases,
+                    notes,
+                ));
             }
             return result;
         }
-        self.eval_path_text(raw, fact_stream, exact, ctx, notes)
+        self.eval_path_text(raw, fact_stream, exact, bases, notes)
     }
 
     /// A path test of `raw` (the whole path, or for `path.directory` the
@@ -1465,7 +1474,7 @@ impl CompiledCriterion {
         raw: &str,
         fact_stream: bool,
         exact: bool,
-        ctx: &EvalContext<'_>,
+        bases: PathBases<'_>,
         notes: &mut Notes,
     ) -> Tri {
         let values = self.path_values(exact);
@@ -1479,20 +1488,20 @@ impl CompiledCriterion {
                     if value.names_stream != fact_stream {
                         continue;
                     }
-                    result = result.or(self.with_base(value.variable, exact, ctx, notes, |base| {
-                        let (want_base, want_rest) = joined(base, &value.rest);
-                        match self.operator {
-                            Operator::StartsWith => strip_joined(fact, want_base, want_rest)
-                                .is_some_and(|rest| {
-                                    rest.is_empty()
-                                        || rest.starts_with('\\')
-                                        || joined_ends_with_separator(want_base, want_rest)
-                                }),
-                            _ => {
-                                strip_joined(fact, want_base, want_rest).is_some_and(str::is_empty)
+                    result =
+                        result.or(self.with_base(value.variable, exact, bases, notes, |base| {
+                            let (want_base, want_rest) = joined(base, &value.rest);
+                            match self.operator {
+                                Operator::StartsWith => strip_joined(fact, want_base, want_rest)
+                                    .is_some_and(|rest| {
+                                        rest.is_empty()
+                                            || rest.starts_with('\\')
+                                            || joined_ends_with_separator(want_base, want_rest)
+                                    }),
+                                _ => strip_joined(fact, want_base, want_rest)
+                                    .is_some_and(str::is_empty),
                             }
-                        }
-                    }));
+                        }));
                 }
                 result
             }),
@@ -1502,17 +1511,19 @@ impl CompiledCriterion {
                     if value.names_stream != fact_stream {
                         continue;
                     }
-                    result = result.or(self.with_base(value.variable, exact, ctx, notes, |base| {
-                        fact.strip_prefix(base).is_some_and(|rest| {
-                            // A drive root (`C:\`) is the variable itself.
-                            let rest = if rest == "\\" && base.len() == 2 && base.ends_with(':') {
-                                ""
-                            } else {
-                                rest
-                            };
-                            value.rest.is_match(rest)
-                        })
-                    }));
+                    result =
+                        result.or(self.with_base(value.variable, exact, bases, notes, |base| {
+                            fact.strip_prefix(base).is_some_and(|rest| {
+                                // A drive root (`C:\`) is the variable itself.
+                                let rest = if rest == "\\" && base.len() == 2 && base.ends_with(':')
+                                {
+                                    ""
+                                } else {
+                                    rest
+                                };
+                                value.rest.is_match(rest)
+                            })
+                        }));
                 }
                 result
             }),
@@ -1542,14 +1553,37 @@ impl CompiledCriterion {
         &self,
         variable: Option<PathVariable>,
         exact: bool,
-        ctx: &EvalContext<'_>,
+        bases: PathBases<'_>,
         notes: &mut Notes,
         test: impl Fn(&str) -> bool,
     ) -> Tri {
         let Some(variable) = variable else {
             return Tri::from_bool(test(""));
         };
-        let bases = ctx.variables.get(variable);
+        if let Some(media) = bases.media
+            && matches!(variable, PathVariable::Removable | PathVariable::Hot)
+        {
+            let applies = if variable == PathVariable::Removable {
+                media.removable
+            } else {
+                media.hot
+            };
+            match (media.root.as_deref(), applies) {
+                (Some(root), Some(true)) => {
+                    return Tri::from_bool(with_path_folded(
+                        root.trim_end_matches('\\'),
+                        exact,
+                        &test,
+                    ));
+                }
+                (Some(_), Some(false)) => return Tri::NoMatch,
+                _ => {
+                    notes.insert(Note::UnknownVariable);
+                    return Tri::Unknown;
+                }
+            }
+        }
+        let bases = bases.configured.get(variable);
         if bases.is_empty() {
             notes.insert(Note::UnknownVariable);
             return Tri::Unknown;
@@ -1560,6 +1594,12 @@ impl CompiledCriterion {
                 .any(|base| with_path_folded(base.as_str().trim_end_matches('\\'), exact, &test)),
         )
     }
+}
+
+#[derive(Clone, Copy)]
+struct PathBases<'a> {
+    configured: &'a PathVariables,
+    media: Option<&'a crate::facts::MediaMount>,
 }
 
 /// Whether a text value on a path names a stream: its last component (the
@@ -2082,6 +2122,13 @@ pub(crate) fn simple_upper(c: char) -> char {
         (Some(u), None) => u,
         _ => c,
     }
+}
+
+/// Whether this path value expands the opened volume's mounted root.
+pub(crate) fn uses_media_variable(value: &str) -> bool {
+    variable_syntax(value).is_some_and(|(name, _)| {
+        name.eq_ignore_ascii_case("hot") || name.eq_ignore_ascii_case("removable")
+    })
 }
 
 /// The first known path variable written anywhere in `value`, such as

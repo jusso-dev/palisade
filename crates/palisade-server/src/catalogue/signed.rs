@@ -1,5 +1,5 @@
 //! Catalogue releases use their own P-384 content key and PKI signature domain.
-use super::{AutoUpdate, Catalogue, CatalogueError, Changelog, State};
+use super::{Catalogue, CatalogueError, Changelog, State};
 use palisade_proto::comms::Base64;
 use palisade_proto::pki::{
     Domain, KeyPurpose, Kid, PublicKey, SignatureAlgorithm, Signer, SoftwareSigner,
@@ -70,7 +70,7 @@ impl Release {
         Ok(())
     }
 
-    /// Verifies against explicitly configured public keys before staging or accepting content.
+    /// Verifies against pinned content keys and stages the release for administrator review.
     ///
     /// # Errors
     ///
@@ -83,9 +83,6 @@ impl Release {
         self.verify(trusted)?;
         let log = state.stage(self.catalogue)?;
         state.pending_signature = Some(self.proof);
-        if state.auto_update == AutoUpdate::AutoAccept {
-            state.accept("catalogue.auto_update")?;
-        }
         Ok(log)
     }
 }

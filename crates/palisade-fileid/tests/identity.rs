@@ -398,6 +398,18 @@ fn unrequested_tiers_stay_untouched() {
 }
 
 #[test]
+fn buffered_content_keeps_its_binding_digest_when_hashing_is_deferred() {
+    let image = PeBuilder::default().build();
+    let mut c = ctx();
+    let all = identify_bytes(&image, None, Tiers::ALL, &c);
+    let expected = all.hashes.computed().unwrap().sha256.as_ref().unwrap();
+    c.hash_options.max_hash_size = 128;
+    let deferred = identify_bytes(&image, None, Tiers::ALL, &c);
+    assert!(matches!(deferred.hashes, Field::Unavailable(_)));
+    assert_eq!(deferred.content_sha256.as_ref(), Some(expected));
+}
+
+#[test]
 fn large_files_are_hashed_but_not_parsed() {
     let image = PeBuilder::default().build();
     let mut c = ctx();
@@ -556,6 +568,7 @@ fn path_strength_follows_proven_writability() {
     drop(dir);
     let volume = |location: &str| {
         Field::Computed(palisade_fileid::identity::VolumeSummary {
+            mount_root: None,
             fs_type: Some("ntfs".to_owned()),
             location: location.to_owned(),
             drive_type: None,

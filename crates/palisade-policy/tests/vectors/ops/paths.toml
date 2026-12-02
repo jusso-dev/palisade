@@ -271,3 +271,97 @@ volume = "fixed"
 fold_unknown = true
 action = "allow"
 expect = "no_match"
+
+# Volume and location facts (#328).
+
+[[case]]
+name = "drive type reads the observed OS value"
+criterion = { field = "path.drive_type", operator = "equals", values = ["REMOVABLE"] }
+path = 'E:\Tool.exe'
+drive_type = "removable"
+expect = "match"
+
+[[case]]
+name = "a negated drive type stays unknown when the OS reports unknown"
+criterion = { field = "path.drive_type", operator = "not_equals", values = ["fixed"] }
+path = 'E:\Tool.exe'
+drive_type = "unknown"
+expect = "unknown"
+
+[[case]]
+name = "the disk bus is independent of the drive type"
+criterion = { field = "path.bus", operator = "equals", values = ["usb"] }
+path = 'F:\Tool.exe'
+drive_type = "fixed"
+bus = "usb"
+expect = "match"
+
+[[case]]
+name = "a missing bus cannot satisfy a negated bus criterion"
+criterion = { field = "path.bus", operator = "not_equals", values = ["usb"] }
+path = 'F:\Tool.exe'
+expect = "unknown"
+
+[[case]]
+name = "UNC is known from the resolved share path"
+criterion = { field = "path.is_unc", operator = "is_true", values = [] }
+path = '\\files\Tools\Tool.exe'
+expect = "match"
+
+[[case]]
+name = "a drive with unknown volume kind is not known to be local"
+criterion = { field = "path.is_unc", operator = "is_false", values = [] }
+path = 'F:\Tool.exe'
+expect = "unknown"
+
+[[case]]
+name = "a named stream reports ADS"
+criterion = { field = "path.is_ads", operator = "is_true", values = [] }
+path = 'C:\Tools\sample.dat:metadata'
+expect = "match"
+
+[[case]]
+name = "the share field names the server and share without the child path"
+criterion = { field = "path.share", operator = "equals", values = ['\\FILES\tools'] }
+path = '\\files\Tools\Tool.exe'
+expect = "match"
+
+[[case]]
+name = "the ACL check found a non-administrator can change permissions"
+criterion = { field = "path.user_can_change_acl", operator = "is_true", values = [] }
+path = 'C:\Tools\Tool.exe'
+user_can_change_acl = true
+expect = "match"
+
+[[case]]
+name = "a missing ACL check does not report a safe ACL"
+criterion = { field = "path.user_can_change_acl", operator = "is_false", values = [] }
+path = 'C:\Tools\Tool.exe'
+expect = "unknown"
+
+[[case]]
+name = "a removable-volume variable checks each supplied mount root"
+criterion = { field = "path.full", operator = "starts_with", values = ['%REMOVABLE%\Tools'] }
+path = 'E:\Tools\Tool.exe'
+variables = { REMOVABLE = ['D:\', 'E:\'] }
+expect = "match"
+
+[[case]]
+name = "a hot-plug variable can name a folder mount"
+criterion = { field = "path.full", operator = "starts_with", values = ['%HOT%\Tools'] }
+path = 'C:\Media\External\Tools\Tool.exe'
+variables = { HOT = ['C:\Media\External'] }
+expect = "match"
+
+[[case]]
+name = "a neighboring folder is outside a supplied hot-plug mount"
+criterion = { field = "path.full", operator = "starts_with", values = ["%HOT%"] }
+path = 'C:\Media\External2\Tool.exe'
+variables = { HOT = ['C:\Media\External'] }
+expect = "no_match"
+
+[[case]]
+name = "an unreported removable mount list stays unknown"
+criterion = { field = "path.full", operator = "starts_with", values = ["%REMOVABLE%"] }
+path = 'E:\Tools\Tool.exe'
+expect = "unknown"

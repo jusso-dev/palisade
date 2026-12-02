@@ -2,6 +2,7 @@
 
 #![forbid(unsafe_code)]
 
+use palisade_proto::events::Sid;
 use std::{ffi::OsString, fmt, path::PathBuf};
 
 use crate::{bootstrap::EnrollToken, tamper::unlock_cli::TokenText};
@@ -13,8 +14,8 @@ Usage: palisade-agent (--console | --service) [--config <path>]
        palisade-agent --stash-enroll-token=<token>
        palisade-agent --seal-image
        palisade-agent --unlock-stop=<token> | --unlock-uninstall=<token>
-       palisade-agent --status | --show-config [--config <path>]
-       palisade-agent --explain <file> [--json] [--config <path>]
+       palisade-agent --status [--json] | --show-config [--config <path>]
+       palisade-agent --explain <file|pid> [--user <sid>] [--json] [--config <path>]
        palisade-agent --policy-import <bundle> [--config <path>]
        palisade-agent --support-bundle <dir> [--config <path>]
        palisade-agent --help | --version
@@ -47,8 +48,9 @@ Modes:
                      minute) and exit 0 healthy, 1 degraded, 3 unhealthy
                      or unprotected, 4 unknown (no recent check).
   --show-config      Print the effective configuration, secrets redacted.
-  --explain <file>   Explain what the active policy decides for <file>,
-                     including matching rules and recent 24h traces (#61, #67).
+  --explain <file|pid>
+                     Explain a file or a running Windows process. A bare
+                     decimal selects a PID. Use a path for a numeric filename.
   --policy-import <bundle>
                      Verify and activate an offline signed policy bundle (#61).
   --support-bundle <dir>
@@ -60,7 +62,9 @@ Options:
   --config <path>    Configuration file. Without it, the agent reads
                      %ProgramData%\\Palisade\\agent.toml on Windows if it
                      exists, and uses built-in defaults otherwise.
-  --json             Format --explain output as JSON.
+  --json             Format --status or --explain output as JSON.
+  --user <sid>       Evaluate --explain with this user SID. Token groups,
+                     elevation and other session facts remain unknown.
   --scenario <path>  The scenario for --simulate. Without it, the built-in
                      scenario runs.
   -h, --help         Print this help.
@@ -93,6 +97,8 @@ pub enum Mode {
     ShowConfig,
     /// Explain what the policy decides for one file (#61, #67).
     Explain,
+    /// Evaluate the image of a running Windows process.
+    ExplainPid(u32),
     /// Verify and activate an offline signed policy bundle (#61).
     PolicyImport,
     /// Write a support bundle (#67).
@@ -116,7 +122,9 @@ pub struct Args {
     /// The directory of [`Mode::SupportBundle`], file of [`Mode::Explain`],
     /// or signed bundle file of [`Mode::PolicyImport`].
     pub bundle: Option<PathBuf>,
-    /// Format `--explain` output as JSON.
+    /// User identity for a hypothetical file explanation.
+    pub user: Option<Sid>,
+    /// Format status or explain output as JSON.
     pub json: bool,
 }
 
@@ -140,11 +148,17 @@ pub enum CliError {
     /// The unlock token holds characters no token has. The text is not
     /// kept.
     BadUnlockToken,
+    /// The user supplied to explain was not a valid SID.
+    BadUserSid,
+    /// A decimal subject is outside the supported Windows PID range.
+    BadPid,
 }
 
 impl fmt::Display for CliError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::BadUserSid => f.write_str("--user requires a valid Windows SID"),
+            Self::BadPid => f.write_str("--explain requires a positive 32-bit process ID"),
             Self::NoMode => f.write_str("choose a mode: --console, --service or --simulate"),
             Self::ConflictingModes => f.write_str("choose one mode only"),
             Self::MissingValue(opt) => write!(f, "{opt} needs a value"),
@@ -176,6 +190,7 @@ pub fn parse<I: IntoIterator<Item = OsString>>(args: I) -> Result<Args, CliError
     let mut config = None;
     let mut scenario = None;
     let mut bundle = None;
+    let mut user = None;
     let mut json = false;
     let mut args = args.into_iter().peekable();
     if let Some(first) = args.peek() {
@@ -196,8 +211,17 @@ pub fn parse<I: IntoIterator<Item = OsString>>(args: I) -> Result<Args, CliError
             Some("--status") => set_mode(&mut mode, Mode::Status)?,
             Some("--show-config") => set_mode(&mut mode, Mode::ShowConfig)?,
             Some("--explain") => {
-                set_mode(&mut mode, Mode::Explain)?;
-                set_path(&mut bundle, "--explain", args.next())?;
+                let value = args.next().ok_or(CliError::MissingValue("--explain"))?;
+                if let Some(s) = value
+                    .to_str()
+                    .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+                {
+                    let pid: std::num::NonZeroU32 = s.parse().map_err(|_| CliError::BadPid)?;
+                    set_mode(&mut mode, Mode::ExplainPid(pid.get()))?;
+                } else {
+                    set_mode(&mut mode, Mode::Explain)?;
+                    set_path(&mut bundle, "--explain", Some(value))?;
+                }
             }
             Some("--policy-import") => {
                 set_mode(&mut mode, Mode::PolicyImport)?;
@@ -212,6 +236,14 @@ pub fn parse<I: IntoIterator<Item = OsString>>(args: I) -> Result<Args, CliError
                     return Err(CliError::Duplicate("--json"));
                 }
                 json = true;
+            }
+            Some("--user") => {
+                if user.is_some() {
+                    return Err(CliError::Duplicate("--user"));
+                }
+                let value = args.next().ok_or(CliError::MissingValue("--user"))?;
+                let text = value.to_str().ok_or(CliError::BadUserSid)?;
+                user = Some(Sid::normalise(text).map_err(|_| CliError::BadUserSid)?);
             }
             Some("-h" | "--help") => return Ok(only(Mode::Help)),
             Some("-V" | "--version") => return Ok(only(Mode::Version)),
@@ -230,10 +262,13 @@ pub fn parse<I: IntoIterator<Item = OsString>>(args: I) -> Result<Args, CliError
         }
     }
     let mode = mode.ok_or(CliError::NoMode)?;
+    if user.is_some() && !matches!(mode, Mode::Explain | Mode::ExplainPid(_)) {
+        return Err(CliError::WrongMode("--user"));
+    }
     if scenario.is_some() && mode != Mode::Simulate {
         return Err(CliError::WrongMode("--scenario"));
     }
-    if json && mode != Mode::Explain {
+    if json && !matches!(mode, Mode::Explain | Mode::ExplainPid(_) | Mode::Status) {
         return Err(CliError::WrongMode("--json"));
     }
     // The simulator and the seal read no agent configuration.
@@ -247,6 +282,7 @@ pub fn parse<I: IntoIterator<Item = OsString>>(args: I) -> Result<Args, CliError
         enroll_token: None,
         unlock_token: None,
         bundle,
+        user,
         json,
     })
 }
@@ -304,13 +340,8 @@ fn stash(args: &mut impl Iterator<Item = OsString>) -> Result<Args, CliError> {
         .ok_or(CliError::MissingValue(STASH_FLAG))?;
     let token = EnrollToken::parse(token).map_err(|_| CliError::BadToken)?;
     Ok(Args {
-        mode: Mode::StashToken,
-        config: None,
-        scenario: None,
         enroll_token: Some(token),
-        unlock_token: None,
-        bundle: None,
-        json: false,
+        ..only(Mode::StashToken)
     })
 }
 
@@ -335,6 +366,7 @@ fn only(mode: Mode) -> Args {
         enroll_token: None,
         unlock_token: None,
         bundle: None,
+        user: None,
         json: false,
     }
 }
@@ -366,6 +398,7 @@ mod tests {
                 enroll_token: None,
                 unlock_token: None,
                 bundle: None,
+                user: None,
                 json: false,
             }
         );
@@ -483,6 +516,52 @@ mod tests {
     }
 
     #[test]
+    fn explain_requires_a_valid_singular_user_sid() {
+        let parsed = parse_strs(&["--explain", "fixture.exe", "--user", "s-1-5-18"]).unwrap();
+        assert_eq!(parsed.user.unwrap().as_str(), "S-1-5-18");
+        for (line, expected) in [
+            (
+                vec!["--explain", "file", "--user"],
+                CliError::MissingValue("--user"),
+            ),
+            (
+                vec!["--explain", "file", "--user", "malformed"],
+                CliError::BadUserSid,
+            ),
+            (
+                vec![
+                    "--explain",
+                    "file",
+                    "--user",
+                    "S-1-5-18",
+                    "--user",
+                    "S-1-5-18",
+                ],
+                CliError::Duplicate("--user"),
+            ),
+            (
+                vec!["--status", "--user", "S-1-5-18"],
+                CliError::WrongMode("--user"),
+            ),
+        ] {
+            assert_eq!(parse_strs(&line), Err(expected));
+        }
+    }
+
+    #[test]
+    fn decimal_explain_subjects_select_a_running_pid() {
+        let pid = parse_strs(&["--explain", "00123", "--user", "S-1-5-18", "--json"]).unwrap();
+        assert_eq!(pid.mode, Mode::ExplainPid(123));
+        assert!(pid.bundle.is_none() && pid.json && pid.user.is_some());
+        let file = parse_strs(&["--explain", "./123"]).unwrap();
+        assert_eq!(file.mode, Mode::Explain);
+        assert_eq!(file.bundle.as_deref(), Some(std::path::Path::new("./123")));
+        for bad in ["0", "4294967296"] {
+            assert_eq!(parse_strs(&["--explain", bad]), Err(CliError::BadPid));
+        }
+    }
+
+    #[test]
     fn admin_modes() {
         assert_eq!(parse_strs(&["--status"]).unwrap(), only(Mode::Status));
         assert_eq!(
@@ -516,7 +595,7 @@ mod tests {
             Err(CliError::MissingValue("--explain"))
         );
         assert_eq!(
-            parse_strs(&["--status", "--json"]),
+            parse_strs(&["--show-config", "--json"]),
             Err(CliError::WrongMode("--json"))
         );
         assert_eq!(

@@ -23,12 +23,7 @@ use super::tree::CommandLine;
 pub const MAX_CMDLINE_CHARS: usize = 32_767;
 
 /// The redaction patterns that always apply.
-pub const DEFAULT_PATTERNS: &[&str] = &[
-    // `password=x`, `pwd: x`, `token=x`, `secret=x`, `apikey=x`, ...
-    r#"(?:pass(?:word|wd)?|pwd|secret|token|api[_-]?key|access[_-]?key|client[_-]?secret)\s*[=:]\s*(?:"[^"]*"|'[^']*'|\S+)"#,
-    // `-p x`, `/p x`, `--password x`, `-password x`, `/password:x`
-    r#"(?:^|\s)(?:-p|/p|--?password|/password)(?:\s+|:)(?:"[^"]*"|'[^']*'|\S+)"#,
-];
+pub use palisade_proto::comms::health::privacy::DEFAULT_PATTERNS;
 
 /// How command lines are captured.
 #[derive(Clone, Debug)]

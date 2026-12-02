@@ -283,6 +283,16 @@ fn fold(s: &str) -> String {
 }
 
 impl StdEnvironment {
+    /// The check-in needs live interfaces and the OS build only. Avoid
+    /// retaining any process environment variables in the reporting session.
+    pub(crate) fn for_check_in() -> Self {
+        Self {
+            #[cfg(windows)]
+            os_version: Some(super::windows::os_version()),
+            ..Self::from_vars(std::iter::empty())
+        }
+    }
+
     /// Captures the device facts and the current process environment.
     /// Variables whose name or value is not valid Unicode are skipped.
     #[must_use]

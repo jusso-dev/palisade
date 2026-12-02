@@ -21,7 +21,7 @@ use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use palisade_core::path::VolumeMap;
-use palisade_core::platform::{Clock, IdentityProvider, ProcessInfo, ProcessKey, SessionKind};
+use palisade_core::platform::{Clock, ProcessInfo, ProcessKey, SessionKind};
 
 use super::kernel::{KERNEL_PROCESS, KEYWORD_IMAGE, KEYWORD_PROCESS, RawEvent};
 use super::monitor::{Enricher, Enrichment, MonitorSettings, ProcessMonitor, SnapshotProcess};
@@ -55,17 +55,7 @@ struct OsEnricher {
 }
 
 fn token_facts(identity: &WindowsIdentity, key: ProcessKey) -> Option<TokenFacts> {
-    let t = identity.token(key).ok()?;
-    Some(TokenFacts {
-        directory: identity.directory_groups(&t.user_sid).ok().flatten(),
-        user_sid: Some(t.user_sid),
-        groups: Some(t.groups),
-        session_id: Some(t.session_id),
-        session_kind: Some(t.session_kind),
-        integrity: Some(t.integrity),
-        elevation: Some(t.elevation),
-        elevated: Some(t.elevated),
-    })
+    TokenFacts::read(identity, key).ok()
 }
 
 impl Enricher for OsEnricher {

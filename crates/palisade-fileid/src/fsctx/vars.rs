@@ -169,9 +169,12 @@ pub fn path_variables_matched(
     let mut out = Vec::new();
     for v in PathVariable::ALL {
         let hit = match v {
-            PathVariable::Removable => {
-                volume.is_some_and(|vol| vol.location_class() == LocationClass::Removable)
-            }
+            PathVariable::Removable => volume.is_some_and(|vol| {
+                matches!(
+                    vol.location_class(),
+                    LocationClass::Removable | LocationClass::Optical
+                )
+            }),
             PathVariable::Hot => volume.is_some_and(|vol| vol.is_hotplug == Some(true)),
             PathVariable::Network => {
                 volume.is_some_and(|vol| vol.location_class() == LocationClass::Network)
@@ -187,6 +190,45 @@ pub fn path_variables_matched(
         }
     }
     Ok(out)
+}
+
+/// A GUID-relative suffix does not identify which of several mount aliases
+/// was used. Form a candidate only for a single local mount, before any
+/// attempts to open the name. An inaccessible alternate is still ambiguous.
+#[cfg(any(test, all(windows, feature = "os-trust")))]
+pub(crate) fn single_mount_candidate(mounts: &[String], relative: &str) -> Option<String> {
+    let [root] = mounts else { return None };
+    let path = super::normalize_win32(root).ok()?;
+    if !matches!(path.root(), super::Root::Drive(_))
+        || path.stream().is_some()
+        || !relative.starts_with('\\')
+        || relative.starts_with(r"\\")
+    {
+        return None;
+    }
+    Some(format!(r"\\?\{}{}", root.trim_end_matches('\\'), relative))
+}
+
+/// The local mount prefix and volume GUID root of two normalized names
+/// returned for one open handle. Compare components and the named stream
+/// using the same parser as the file identity, preserving exact case.
+#[cfg(any(test, all(windows, feature = "os-trust")))]
+pub(crate) fn bound_mount_root(final_name: &str, guid_name: &str) -> Option<(String, String)> {
+    use super::path::{Root, normalize_win32};
+    let final_path = normalize_win32(final_name).ok()?;
+    let volume_path = normalize_win32(guid_name).ok()?;
+    let (Root::Drive(drive), Root::VolumeGuid(guid)) = (final_path.root(), volume_path.root())
+    else {
+        return None;
+    };
+    if volume_path.components().is_empty() || final_path.stream() != volume_path.stream() {
+        return None;
+    }
+    let mount = final_path
+        .components()
+        .strip_suffix(volume_path.components())?;
+    let root = normalize_win32(&format!(r"\\?\{drive}:\{}", mount.join("\\"))).ok()?;
+    Some((root.to_win32_string(), format!(r"\\?\Volume{guid}\")))
 }
 
 #[cfg(test)]
@@ -292,6 +334,86 @@ mod tests {
         assert_eq!(
             path_variables_matched(&p(r"\\server\share\x.exe"), &f, None).unwrap(),
             [PathVariable::Network]
+        );
+    }
+
+    #[test]
+    fn a_volume_relative_name_needs_a_unique_mount() {
+        let first = String::from(r"C:\One\");
+        let second = String::from(r"C:\Two\");
+        let suffix = r"\Tools\sample.bin:meta";
+        let single = std::slice::from_ref(&first);
+        assert_eq!(
+            single_mount_candidate(single, suffix).as_deref(),
+            Some(r"\\?\C:\One\Tools\sample.bin:meta")
+        );
+        assert_eq!(
+            single_mount_candidate(&[first.clone(), second.clone()], suffix),
+            None
+        );
+        assert_eq!(
+            single_mount_candidate(&[second, first.clone()], suffix),
+            None
+        );
+        assert_eq!(
+            single_mount_candidate(&[first, "unresolved".into()], suffix),
+            None
+        );
+        assert_eq!(single_mount_candidate(&[], suffix), None);
+        assert_eq!(
+            single_mount_candidate(&[r"\\host\share\".into()], suffix),
+            None
+        );
+        assert_eq!(
+            single_mount_candidate(&[r"C:\One\".into()], r"\\other\name"),
+            None
+        );
+    }
+
+    #[test]
+    fn volume_relative_names_bind_drive_and_nested_folder_mounts() {
+        let guid = r"\\?\Volume{b75e2c83-0000-0000-0000-602f00000000}\";
+        for (name, relative, root) in [
+            (r"E:\Tools\app.exe", r"Tools\app.exe", Some(r"E:\")),
+            (
+                r"C:\Media\External\Tools\app.exe",
+                r"Tools\app.exe",
+                Some(r"C:\Media\External"),
+            ),
+            (
+                r"C:\Media\Tools\app.exe:meta",
+                r"Tools\app.exe:meta:$DATA",
+                Some(r"C:\Media"),
+            ),
+            (
+                r"C:\Media\Tools\app.exe",
+                r"Tools\app.exe::$DATA",
+                Some(r"C:\Media"),
+            ),
+            (r"C:\Media\Tools\app.exe:meta", r"Tools\app.exe", None),
+            (r"C:\Media\Tools\app.exe", r"tools\app.exe", None),
+            (r"C:\Media\Tools\app.exe", r"Other\app.exe", None),
+            (r"\\server\share\Tools\app.exe", r"Tools\app.exe", None),
+        ] {
+            assert_eq!(
+                bound_mount_root(name, &format!("{guid}{relative}")),
+                root.map(|r| (r.to_owned(), guid.to_owned())),
+                "{name} {relative}"
+            );
+        }
+        assert!(bound_mount_root(r"C:\Media\Tools\app.exe", r"E:\Tools\app.exe").is_none());
+    }
+
+    #[test]
+    fn optical_media_is_removable_without_a_hot_pluggable_device() {
+        let optical = VolumeInfo {
+            drive_type: Some(DriveType::CdRom),
+            is_hotplug: Some(false),
+            ..VolumeInfo::default()
+        };
+        assert_eq!(
+            path_variables_matched(&p(r"D:\setup.exe"), &folders(), Some(&optical)).unwrap(),
+            [PathVariable::Removable]
         );
     }
 

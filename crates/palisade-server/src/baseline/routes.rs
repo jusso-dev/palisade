@@ -22,6 +22,8 @@
 //!   image `a`.
 //! - `GET /dev/v1/baselines/{id}/recommendations`: the baseline's rule
 //!   proposals, with their guardrail results. Proposals only.
+//! - `POST /dev/v1/baselines/{id}/trust-source` with `{"target_arch":"x64"}`:
+//!   compile rules for review from a complete device capture of matching architecture.
 //! - `GET /dev/v1/baselines/{id}/drift?device=<id>`: one device against it
 //!   (without `device`, every device).
 //! - `POST /dev/v1/drift/reports` (a [`Definition`] without `id`,
@@ -53,7 +55,7 @@ use super::drift::{self, Definition, Options, Reference, ReferenceSpec, Target};
 use super::store::BaselineStore;
 use super::{
     Baseline, BaselineSource, Capture, Filter, Inventory, Meta, capture, device_inventory,
-    full_device_inventory, scan_inventory, source,
+    full_device_inventory, scan_inventory, signed, source,
 };
 use crate::apps::{Evidence, grouping};
 use crate::enrol::MemoryEvents;
@@ -105,6 +107,7 @@ impl DevBaselines {
                 "/dev/v1/baselines/{id}/recommendations",
                 get(recommendations),
             )
+            .route("/dev/v1/baselines/{id}/trust-source", post(trust_source))
             .route("/dev/v1/baselines/{id}/drift", get(drift_now))
             .route("/dev/v1/drift/reports", get(reports).post(new_report))
             .route("/dev/v1/drift/reports/{id}", delete(remove_report))
@@ -510,6 +513,67 @@ async fn diff(State(s): State<DevBaselines>, Path((a, b)): Path<(String, String)
     };
     let d = drift::diff(&a, &b, &Options::default());
     axum::Json(json!({ "from": a.summary(), "to": b.summary(), "diff": d })).into_response()
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TrustTarget {
+    target_arch: String,
+}
+
+async fn trust_source(
+    State(s): State<DevBaselines>,
+    Path(id): Path<String>,
+    axum::Json(target): axum::Json<TrustTarget>,
+) -> Response {
+    let target_arch = signed::normalise_arch(&target.target_arch);
+    if target_arch.is_empty() || target_arch.len() > 32 || target_arch.chars().any(char::is_control)
+    {
+        return problem(StatusCode::BAD_REQUEST, "invalid target architecture");
+    }
+    let baseline = match load(&s, &id).await {
+        Ok(b) => b,
+        Err(r) => return r.into_response(),
+    };
+    let Some(arch) = baseline.arch.as_deref().filter(|a| !a.trim().is_empty()) else {
+        return problem(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "the capture has no recorded architecture",
+        );
+    };
+    if let Err(e) = signed::validate_arch_assignment(Some(arch), Some(&target_arch)) {
+        return problem(StatusCode::UNPROCESSABLE_ENTITY, e.to_string());
+    }
+    let now = s.clock.now();
+    match tokio::task::spawn_blocking(move || {
+        let mut failed = false;
+        let compiled = signed::compile_trust_source(&baseline, &mut || {
+            new_id(now).unwrap_or_else(|| {
+                failed = true;
+                baseline.id
+            })
+        });
+        if failed {
+            return problem(StatusCode::INTERNAL_SERVER_ERROR, "no rule IDs");
+        }
+        match compiled {
+            Ok(compilation) => axum::Json(json!({
+                "baseline": baseline.summary(),
+                "target_arch": target_arch,
+                "compilation": compilation,
+            }))
+            .into_response(),
+            Err(e) => problem(StatusCode::UNPROCESSABLE_ENTITY, e.to_string()),
+        }
+    })
+    .await
+    {
+        Ok(response) => response,
+        Err(_) => problem(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "trust-source compilation failed",
+        ),
+    }
 }
 
 async fn recommendations(State(s): State<DevBaselines>, Path(id): Path<String>) -> Response {

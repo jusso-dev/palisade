@@ -102,7 +102,7 @@ pub struct Import {
     pub rejected: Vec<Rejected>,
     /// Every rejected row.
     pub rejected_total: u64,
-    /// Rows read but not about a file.
+    /// Rows skipped, including unrelated events and unused signature companions.
     pub skipped: u64,
     /// The item limit stopped the read.
     pub truncated: bool,

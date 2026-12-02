@@ -243,6 +243,57 @@ pub(crate) fn final_path_by_handle(file: &File, flags: u32) -> io::Result<String
     }
 }
 
+/// Drive letters and mounted folders for one volume GUID root. The API's
+/// partial MULTI_SZ on ERROR_MORE_DATA is never used.
+pub(crate) fn volume_mount_paths(root: &str) -> io::Result<Vec<String>> {
+    use windows_sys::Win32::Storage::FileSystem::GetVolumePathNamesForVolumeNameW;
+    let root = wide(root)?;
+    let mut buf = vec![0u16; 256];
+    for _ in 0..3 {
+        let cap = u32::try_from(buf.len()).unwrap_or(u32::MAX);
+        let mut used = 0u32;
+        // SAFETY: root is a terminated UTF-16 string, buf has cap writable
+        // units, and used is a separate writable DWORD.
+        let ok = unsafe {
+            GetVolumePathNamesForVolumeNameW(root.as_ptr(), buf.as_mut_ptr(), cap, &mut used)
+        };
+        let used = usize::try_from(used).unwrap_or(usize::MAX);
+        if ok != 0 {
+            let data = buf
+                .get(..used)
+                .and_then(|s| s.strip_suffix(&[0]))
+                .filter(|s| s.is_empty() || s.last() == Some(&0))
+                .ok_or_else(|| io::Error::other("invalid mount path list"))?;
+            let mut paths = Vec::new();
+            for entry in data.split_inclusive(|u| *u == 0) {
+                let entry = entry
+                    .strip_suffix(&[0])
+                    .ok_or_else(|| io::Error::other("unterminated mount path"))?;
+                if entry.is_empty() {
+                    return Err(io::Error::other("empty entry in mount path list"));
+                }
+                if paths.len() >= 128 {
+                    return Err(io::Error::other("too many volume mount points"));
+                }
+                paths.push(
+                    String::from_utf16(entry)
+                        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?,
+                );
+            }
+            return Ok(paths);
+        }
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() != Some(ERROR_MORE_DATA)
+            || used <= buf.len()
+            || used > MAX_QUERY_BYTES / 2
+        {
+            return Err(err);
+        }
+        buf.resize(used, 0);
+    }
+    Err(io::Error::other("volume mounts changed during lookup"))
+}
+
 /// What `GetVolumeInformationByHandleW` reports.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct VolumeFacts {

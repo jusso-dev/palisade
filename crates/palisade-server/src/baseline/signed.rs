@@ -366,6 +366,8 @@ pub fn import_signed_json(
 pub enum TrustSourceError {
     /// Unsigned offline scans cannot be compiled directly as a `TrustSource`.
     UntrustedSource(BaselineSource),
+    /// The device has not supplied a complete inventory.
+    PartialInventory,
     /// The baseline contained no executable entries eligible for allow rules.
     NoEligibleEntries,
     /// Generated rules failed `palisade-policy` validation.
@@ -380,6 +382,9 @@ impl fmt::Display for TrustSourceError {
                 "baseline source `{}` cannot be compiled as a TrustSource",
                 src.as_str()
             ),
+            Self::PartialInventory => {
+                f.write_str("a partial inventory requires recommendation review")
+            }
             Self::NoEligibleEntries => {
                 f.write_str("baseline has no executable entries eligible for TrustSource rules")
             }
@@ -393,7 +398,7 @@ impl fmt::Display for TrustSourceError {
 impl std::error::Error for TrustSourceError {}
 
 /// Output of compiling a baseline in [`BaselineUsageMode::TrustSource`] (#481).
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct TrustSourceCompilation {
     /// Validated `palisade-policy` allow rules (publisher+product rules first,
     /// then SHA-256 hash remainder rules).
@@ -421,7 +426,7 @@ pub struct TrustSourceCompilation {
 ///
 /// # Errors
 ///
-/// Refuses [`BaselineSource::OfflineScan`] (unsigned), empty eligible sets, or
+/// Refuses [`BaselineSource::OfflineScan`], partial inventories, empty eligible sets, or
 /// rules failing `palisade-policy` validation.
 pub fn compile_trust_source(
     baseline: &Baseline,
@@ -429,6 +434,9 @@ pub fn compile_trust_source(
 ) -> Result<TrustSourceCompilation, TrustSourceError> {
     if !baseline.source.agent_collected() {
         return Err(TrustSourceError::UntrustedSource(baseline.source));
+    }
+    if baseline.partial {
+        return Err(TrustSourceError::PartialInventory);
     }
 
     // Group signed non-driver entries by `(signer, product)` -> set of ObjectTypes.

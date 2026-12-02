@@ -29,6 +29,10 @@
 #![forbid(unsafe_code)]
 
 mod bundle_output;
+#[cfg(any(windows, test))]
+pub(crate) mod explain_process;
+#[cfg(windows)]
+pub use explain_process::PidExplanation;
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -55,40 +59,8 @@ pub const EXIT_UNKNOWN: u8 = 4;
 /// checks.
 pub const MAX_SNAPSHOT_AGE_S: i64 = 3 * 60;
 
-/// The secret patterns removed from logs: the command-line defaults, plus
-/// credentials and tokens in headers and settings.
-pub const LOG_PATTERNS: &[&str] = &[
-    // HTTP credentials.
-    r"(?:bearer|basic)\s+[A-Za-z0-9+/=._~-]+",
-    // User information in a proxy or endpoint URL echoed by a component.
-    r#"https?://[^\s/"'?#@]+@"#,
-    // Registration codes, enrolment tokens and other named secrets.
-    r#"(?:regcode|reg[_-]?code|registration[_ -]?code|(?:enrol|enroll|enrolment|enrollment)[_ -]?token|authorization|private[_ -]?key)\s*[=:]\s*(?:"[^"]*"|'[^']*'|\S+)"#,
-    // PEM private keys, whole.
-    r"-----BEGIN[^-]*PRIVATE KEY-----[^-]*-----END[^-]*PRIVATE KEY-----",
-    // The same names as quoted keys, as in JSON (`{"authToken":"x"}`,
-    // `"password": "x"`, `'apiKey': 'x'`, or `\"token\":\"x\"` escaped
-    // inside a JSON string), with any prefix or suffix on the name. A
-    // quoted value is removed up to its closing quote, or to the end of the
-    // line when it is cut off.
-    concat!(
-        r#"\\?["'][A-Za-z0-9_.-]*"#,
-        r"(?:pass(?:word|wd|phrase)?|pwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|regcode|reg[_-]?code|registration[_-]?code|authorization|credentials?)",
-        r#"[A-Za-z0-9_.-]*\\?["']\s*[=:]\s*"#,
-        r#"(?:\\?"(?:[^"\\\n]|\\[^\n])*"?|'[^'\n]*'?|[^\s,;}\]]+)"#,
-    ),
-];
-
-/// The redactor for logs and other text that goes into a bundle.
-///
-/// # Errors
-///
-/// Diagnostics must stop if a built-in pattern fails to compile.
-pub fn redactor() -> Result<Redactor, String> {
-    let mut patterns: Vec<&str> = crate::telemetry::cmdline::DEFAULT_PATTERNS.to_vec();
-    patterns.extend(LOG_PATTERNS);
-    Redactor::new(&patterns).map_err(|_| "diagnostic redaction unavailable".to_owned())
-}
+pub use palisade_proto::comms::health::privacy::{LOG_PATTERNS, redactor};
+pub(crate) use palisade_proto::comms::health::privacy::{health_redactor, redact_health_detail};
 
 /// `text` with every secret-looking value replaced.
 #[must_use]
@@ -102,71 +74,10 @@ pub fn redact(redactor: &Redactor, text: &str) -> String {
 /// would leave empty is left out, or becomes the marker if it is required.
 #[must_use]
 pub fn redact_snapshot(redactor: &Redactor, snapshot: &Snapshot) -> Snapshot {
-    use palisade_proto::comms::health::{
-        HealthDetail, NativePolicy, NativePolicyInventory, SubsystemHealth, clip,
-    };
-    use palisade_proto::events::{BoundedVec, Text};
-    fn scrub<const MAX: usize>(r: &Redactor, t: &Text<MAX>) -> Option<Text<MAX>> {
-        clip(&r.redact(t.as_str()))
-    }
-    // Friendly names and native tool errors are arbitrary OS text. A path
-    // can contain a username or share name with no credential-shaped token.
-    fn native_text<const MAX: usize>(r: &Redactor, t: &Text<MAX>) -> Option<Text<MAX>> {
-        if t.as_str().contains(['\\', '/']) {
-            return clip(palisade_policy::trace::privacy::REDACTED);
-        }
-        scrub(r, t)
-    }
-    let marker = || palisade_policy::trace::privacy::REDACTED;
-    let d = &snapshot.detail;
-    let reasons = d
-        .degraded_reasons
-        .iter()
-        .filter_map(|t| scrub(redactor, t))
-        .collect();
-    let rows = d
-        .subsystems
-        .iter()
-        .filter_map(|row| {
-            Some(SubsystemHealth {
-                name: scrub(redactor, &row.name).or_else(|| clip(marker()))?,
-                status: row.status,
-                message: row.message.as_ref().and_then(|m| scrub(redactor, m)),
-                restarts: row.restarts,
-            })
-        })
-        .collect();
     Snapshot {
         written_at: snapshot.written_at,
         agent_version: redactor.redact(&snapshot.agent_version),
-        detail: HealthDetail {
-            native_policies: d
-                .native_policies
-                .as_ref()
-                .map(|inventory| NativePolicyInventory {
-                    policies: BoundedVec::new(
-                        inventory
-                            .policies
-                            .iter()
-                            .map(|policy| NativePolicy {
-                                name: policy.name.as_ref().and_then(|s| native_text(redactor, s)),
-                                ..policy.clone()
-                            })
-                            .collect(),
-                    )
-                    .unwrap_or_default(),
-                    detail: inventory
-                        .detail
-                        .as_ref()
-                        .and_then(|s| native_text(redactor, s)),
-                    ..inventory.clone()
-                }),
-            state: d.state,
-            protection: d.protection,
-            // Never longer than the lists they come from.
-            degraded_reasons: BoundedVec::new(reasons).unwrap_or_default(),
-            subsystems: BoundedVec::new(rows).unwrap_or_default(),
-        },
+        detail: redact_health_detail(redactor, &snapshot.detail),
     }
 }
 
@@ -365,14 +276,12 @@ fn collect_bundle(
         &redact(&redactor, &config_text(inputs.loaded, &var)),
     )?;
     match inputs.data_dir.as_deref().map(crate::health::read_snapshot) {
-        Some(Ok(Some(snapshot))) => {
-            match serde_json::to_string_pretty(&redact_snapshot(&redactor, &snapshot)) {
-                Ok(json) => bundle.write("health.json", &json)?,
-                Err(_) => bundle
-                    .skipped
-                    .push("health.json: cannot serialise snapshot".to_owned()),
-            }
-        }
+        Some(Ok(Some(snapshot))) => match serde_json::to_string_pretty(&snapshot) {
+            Ok(json) => bundle.write("health.json", &json)?,
+            Err(_) => bundle
+                .skipped
+                .push("health.json: cannot serialise snapshot".to_owned()),
+        },
         Some(Ok(None)) => bundle
             .skipped
             .push("health.json: no snapshot in the data directory".to_owned()),
@@ -468,10 +377,52 @@ pub fn explain_and_record(
     now: palisade_proto::events::Timestamp,
     json: bool,
 ) -> Result<String, String> {
+    explain(
+        file_path,
+        active,
+        traces,
+        data_dir,
+        now,
+        json,
+        &ExplainSubject::default(),
+    )
+}
+
+/// Previews the file for the specified user SID. This hypothetical evaluation
+/// neither reads nor appends observed decision history.
+///
+/// # Errors
+/// Returns identification, evaluation and rendering errors.
+pub fn explain_for_user(
+    file_path: &Path,
+    active: &crate::policy_cache::Active,
+    user: &palisade_proto::events::Sid,
+    now: palisade_proto::events::Timestamp,
+    json: bool,
+) -> Result<String, String> {
+    let mut subject = ExplainSubject::default();
+    subject.context.user.sid = Some(user.to_string());
+    explain(file_path, active, None, None, now, json, &subject)
+}
+
+#[derive(Default)]
+struct ExplainSubject {
+    context: palisade_policy::context::EvaluationContext,
+    process: Option<palisade_core::platform::ProcessKey>,
+}
+
+fn explain(
+    file_path: &Path,
+    active: &crate::policy_cache::Active,
+    traces: Option<&crate::policy_cache::trace_store::DecisionTraceStore>,
+    data_dir: Option<&Path>,
+    now: palisade_proto::events::Timestamp,
+    json: bool,
+    subject: &ExplainSubject,
+) -> Result<String, String> {
     use crate::policy_cache::trace_store::{DecisionTraceStore, StoredTrace, TraceMeta};
     use palisade_core::path::VolumeMap;
     use palisade_fileid::identity::{IdentityContext, Tiers, identify};
-    use palisade_policy::context::EvaluationContext;
     use palisade_policy::decision::TraceId;
     use palisade_policy::evaluate::Subject;
     use palisade_policy::facts::PathVariables;
@@ -491,22 +442,25 @@ pub fn explain_and_record(
         .map_err(|e| format!("cannot identify {}: {e}", file_path.display()))?;
     let volumes = VolumeMap::default();
     let bridged = crate::facts::from_identity(&identity, &volumes);
-    let object_type = infer_object_type(file_path);
+    let object_type = if subject.process.is_some() {
+        palisade_policy::model::ObjectType::Executable
+    } else {
+        infer_object_type(file_path)
+    };
 
     let tracer = Tracer::new(validated).map_err(|e| format!("cannot build policy tracer: {e}"))?;
     let variables = PathVariables::default();
-    let eval_ctx = EvaluationContext::default();
     let device_state = DeviceState::of(policy);
-    let subject = Subject {
+    let inputs = Subject {
         object_type,
         facts: &bridged.facts,
         variables: &variables,
-        context: &eval_ctx,
+        context: &subject.context,
     };
     let mut options = TraceOptions::at(TraceLevel::Full);
     options.bundle_hash = active.bundle_sha256().map(|h| h.to_string());
     let trace = tracer.trace(
-        &subject,
+        &inputs,
         &ObjectExtras::default(),
         &device_state,
         TraceId([0u8; 16]),
@@ -555,6 +509,9 @@ pub fn explain_and_record(
             "trace": trace,
             "recent_traces": recent,
         });
+        if let Some(key) = subject.process {
+            payload["process"] = serde_json::json!({"pid":key.pid,"created_us":key.created.0});
+        }
         crate::policy_cache::trace_store::redact_json_value(&mut payload, &r);
         let raw = serde_json::to_string_pretty(&payload)
             .map_err(|e| format!("serialise explain output: {e}"))?;
@@ -564,6 +521,13 @@ pub fn explain_and_record(
     let doc = explain(&trace, Verbosity::Detailed);
     let rendered = render_text(&doc, &Catalog::english());
     let mut out = String::new();
+    if let Some(key) = subject.process {
+        let _ = writeln!(
+            out,
+            "process:        {} (created {} µs since Unix epoch)",
+            key.pid, key.created.0
+        );
+    }
     let _ = writeln!(out, "file:           {}", r.redact(&path_str));
     if let Some(hash) = sha256 {
         let _ = writeln!(out, "sha256:         {hash}");

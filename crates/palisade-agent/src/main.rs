@@ -35,9 +35,9 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
         Mode::Simulate => simulate(&args),
-        Mode::Status => status(),
+        Mode::Status => status(args.json),
         Mode::ShowConfig => show_config(&args),
-        Mode::Explain => explain_cmd(&args),
+        Mode::Explain | Mode::ExplainPid(_) => explain_cmd(&args),
         Mode::PolicyImport => policy_import_cmd(&args),
         Mode::SupportBundle => support_bundle(&args),
         Mode::StashToken => stash(&args),
@@ -70,20 +70,31 @@ fn unlock(_: &cli::Args, _: palisade_proto::pki::unlock::Operation) -> ExitCode 
 }
 
 /// `--status`: prints the health snapshot.
-fn status() -> ExitCode {
+fn status(json: bool) -> ExitCode {
     use palisade_agent::{admin, health};
     let snapshot = match health::data_dir(|k| std::env::var(k).ok()) {
         Some(dir) => match health::read_snapshot(&dir) {
             Ok(s) => s,
             Err(e) => {
-                eprintln!("palisade-agent: cannot read the health snapshot: {e}");
-                return ExitCode::from(admin::EXIT_UNKNOWN);
+                // A JSON decoding error can quote the rejected field verbatim.
+                eprintln!(
+                    "palisade-agent: cannot read the health snapshot ({})",
+                    e.kind()
+                );
+                None
             }
         },
         None => None,
     };
     let (text, code) = admin::status_text(snapshot.as_ref(), admin::now_micros());
-    print!("{text}");
+    if json {
+        println!(
+            "{}",
+            serde_json::json!({ "exit_code": code, "snapshot": snapshot })
+        );
+    } else {
+        print!("{text}");
+    }
     ExitCode::from(code)
 }
 
@@ -109,18 +120,32 @@ fn show_config(args: &cli::Args) -> ExitCode {
     }
 }
 
-/// `--explain <file> [--json]`: explains what the active policy decides for a file (#61, #67).
+/// Explains the active policy for a file or running Windows PID (#61, #67).
 fn explain_cmd(args: &cli::Args) -> ExitCode {
     use palisade_agent::policy_cache::trace_store::DecisionTraceStore;
     use palisade_agent::{admin, health};
     use palisade_proto::events::Timestamp;
 
+    #[cfg(not(windows))]
+    if matches!(args.mode, Mode::ExplainPid(_)) {
+        eprintln!("palisade-agent: process ID explanations require Windows");
+        return ExitCode::FAILURE;
+    }
+    #[cfg(windows)]
+    let pid_request = if let Mode::ExplainPid(pid) = args.mode {
+        match admin::PidExplanation::authorize(pid) {
+            Ok(reader) => Some(reader),
+            Err(error) => {
+                eprintln!("palisade-agent: {error}");
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        None
+    };
     let config = match admin_config(args) {
         Ok(loaded) => loaded.config,
         Err(code) => return code,
-    };
-    let Some(file_path) = &args.bundle else {
-        return ExitCode::from(2);
     };
     let now = Timestamp::from_unix_micros(admin::now_micros()).unwrap_or(Timestamp::MIN);
     let data_dir = health::data_dir(|k| std::env::var(k).ok());
@@ -131,18 +156,34 @@ fn explain_cmd(args: &cli::Args) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let traces = data_dir
-        .as_deref()
-        .and_then(|d| DecisionTraceStore::load_from_file(d, now).ok());
     let active = cache.current();
-    match admin::explain_and_record(
-        file_path,
-        &active,
-        traces.as_ref(),
-        data_dir.as_deref(),
-        now,
-        args.json,
-    ) {
+    #[cfg(windows)]
+    if let Some(request) = pid_request {
+        return print_explanation(request.explain(&active, args.user.as_ref(), now, args.json));
+    }
+    let Some(file_path) = &args.bundle else {
+        return ExitCode::from(2);
+    };
+    let result = if let Some(user) = &args.user {
+        admin::explain_for_user(file_path, &active, user, now, args.json)
+    } else {
+        let traces = data_dir
+            .as_deref()
+            .and_then(|d| DecisionTraceStore::load_from_file(d, now).ok());
+        admin::explain_and_record(
+            file_path,
+            &active,
+            traces.as_ref(),
+            data_dir.as_deref(),
+            now,
+            args.json,
+        )
+    };
+    print_explanation(result)
+}
+
+fn print_explanation(result: Result<String, String>) -> ExitCode {
+    match result {
         Ok(out) => {
             print!("{out}");
             ExitCode::SUCCESS
