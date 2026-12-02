@@ -72,6 +72,10 @@ impl MsiInstallMode {
             args.push("REINSTALLMODE=vomus".to_owned());
         }
         if let Self::Recovery(transaction) = self {
+            // Cost the prior MSI's versioned service components for installation
+            // even while the newer product's key files are still present.
+            // REINSTALL=ALL would select only features of an installed product.
+            args.push("REINSTALLMODE=amus".to_owned());
             args.push("ALLOWDOWNGRADE=1".to_owned());
             args.push(format!("PALISADE_RECOVERY={transaction}"));
         }

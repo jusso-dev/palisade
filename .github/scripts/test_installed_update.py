@@ -133,6 +133,30 @@ class QualificationTest(unittest.TestCase):
             (root / "MSI456.LOG").write_text(log.replace("******* Product:", "Property(S): Arbitrary ="))
             self.assertEqual(trial.recovery_msi_diagnostics([root], previous, 2), {"log": "unavailable"})
 
+    def test_service_cost_before_nested_removal_and_recovery_failure(self):
+        prefix = "MSI (s) (A0:BC) [12:34:55:001]: "
+        lines = [
+            "******* Product: previous.msi",
+            prefix + "Component: Agent; Installed: Absent; Request: Local; Action: Null",
+            prefix + "Component: Watchdog; Installed: Absent; Request: Local; Action: Local",
+            prefix + "Component: Agent; Installed: Absent; Request: Local; Action: private",
+            "Action start 12:34:54: RemoveExistingProducts.",
+            prefix + "Component: Agent; Installed: Local; Request: Absent; Action: Absent",
+            "Action ended 12:34:55: RemoveExistingProducts. Return value 1.",
+            "CustomAction ConfigureRecovery returned actual error code 1060",
+            "Action ended 12:34:55: InstallFinalize. Return value 3.",
+        ]
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / "MSI1.LOG").write_text("\n".join(lines))
+            report = trial.recovery_msi_diagnostics([root], "previous.msi", 0)
+        self.assertEqual(report["service_component_plan"], {
+            "Agent": {"installed": "Absent", "request": "Local", "action": "Null"},
+            "Watchdog": {"installed": "Absent", "request": "Local", "action": "Local"},
+        })
+        self.assertEqual(report["first_failure"]["preceding_records"],
+                         [{"custom_action": "ConfigureRecovery", "return_code": 1060}])
+
     def test_first_deferred_failure_inside_remove_existing_products(self):
         prefix = "MSI (s) (A0:BC) [12:34:55:001]: "
         lines = [

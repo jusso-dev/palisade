@@ -57,6 +57,9 @@ ENGINE_ERRORS = {1601, 1603, 1605, 1610, 1612, 1618, 1619, 1620, 1625, 1638}
 MSI_ERRORS = ENGINE_ERRORS | {1303, 1304, 1305, 1306, 1310, 1321, 1402, 1406, 1708, 1714,
                              1721, 1722, 1723, 1920, 1921, 1922, 1923, 1926, 1939, 1943, 1944, 2203}
 SERVICE_ERRORS = {5, 32, 1051, 1052, 1053, 1056, 1058, 1060, 1061, 1062, 1067, 1068, 1069, 1072, 1073}
+MSI_STATE = r"(Unknown|Absent|Advertise|Local|Source|Default|Null|Reinstall)"
+SERVICE_COST = re.compile(MSI_PREFIX.pattern + r"Component: (Agent|Watchdog); Installed: " + MSI_STATE
+                          + r"; Request: " + MSI_STATE + r"; Action: " + MSI_STATE)
 
 
 def msi_execution_event(line):
@@ -106,6 +109,7 @@ def parse_recovery_msi_log(lines, source, transaction):
     first_failure = None
     engine_returns = []
     removal_status = []
+    service_plan = {}
     for line in lines:
         line = line.strip()
         matched = matched or bool(source.fullmatch(line)) or (
@@ -120,6 +124,11 @@ def parse_recovery_msi_log(lines, source, transaction):
             # InstallFinalize can run the undo script before it returns 3.
             if line.startswith("Rollback: "):
                 undoing = True
+            if not removing and not undoing:
+                cost = SERVICE_COST.fullmatch(line)
+                if cost:
+                    component, installed, request, action = cost.groups()
+                    service_plan[component] = {"installed": installed, "request": request, "action": action}
             event = None if undoing else msi_execution_event(line)
             if event and (not recent or recent[-1] != event):
                 recent.append(event)
@@ -155,6 +164,8 @@ def parse_recovery_msi_log(lines, source, transaction):
     diagnostic = {"failed_actions": actions, "machine_policy": policies, "refusal": refusal}
     if first_failure:
         diagnostic["first_failure"] = first_failure
+        if service_plan:
+            diagnostic["service_component_plan"] = service_plan
     if engine_returns:
         diagnostic["engine_returns"] = engine_returns
     if removal_status:

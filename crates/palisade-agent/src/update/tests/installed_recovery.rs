@@ -168,7 +168,11 @@ impl<V: PackageVerifier> MsiRunner for RecoveryInstaller<V> {
         if let MsiInstallMode::Recovery(id) = mode {
             assert_eq!(
                 mode.msiexec_args(path)[4..],
-                ["ALLOWDOWNGRADE=1", &format!("PALISADE_RECOVERY={id}")]
+                [
+                    "REINSTALLMODE=amus",
+                    "ALLOWDOWNGRADE=1",
+                    &format!("PALISADE_RECOVERY={id}")
+                ]
             );
             assert!(self.dir.join("recovery-redemptions.sealed").is_file());
             recovery::authorize(&self.dir, id, true, path, &self.services, &self.verifier)?;
