@@ -380,6 +380,7 @@ name = "palisade-policy"
 version = "0.1.0"
 dependencies = [
  "arc-swap",
+ "base64",
  "hmac",
  "jiff",
  "palisade-core",
