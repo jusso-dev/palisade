@@ -111,24 +111,65 @@ def fields(stream):
         yield record.get("fields", record)
 
 
-def snapshot_checks(snapshot, version, since, until, broken):
+CANDIDATE_CHECKS = ("etw_liveness", "policy_vectors", "spool_rw")
+SUBSYSTEM_NAMES = {"config", "clock", "event-pipeline", "resources", "inventory", "policy_cache",
+                   "mode", "health", "process-monitor", "comms", "ipc", "tamper", "audit_config"}
+
+
+def candidate_health(snapshot, version, since, until):
+    """Bounded evidence for the installed gate. Never export snapshot messages."""
+    if not snapshot:
+        return {"snapshot": "missing"}
     if snapshot.get("agent_version") != version:
-        return False
+        return {"snapshot": "wrong_version"}
     written = timestamp(snapshot["written_at"])
     if not since <= written <= until:
-        return False
+        return {"snapshot": "outside_window"}
     detail = snapshot["detail"]
-    rows = {r["name"]: r for r in detail["subsystems"]}
-    process = rows.get("process-monitor", {})
+    state = detail["state"]
+    rows = detail["subsystems"]
+    process = next((r for r in rows if r["name"] == "process-monitor"), {})
+    summary = detail.get("selftest") or {}
+    ran = timestamp(summary["ran_at"]) if summary.get("ran_at") else None
+    freshness = "missing"
+    if ran is not None:
+        freshness = "fresh" if since <= ran <= written and until - ran < timedelta(seconds=120) else "outside_window"
+    known_states = ("starting", "running", "degraded", "safe_mode", "updating", "stopping", "stopped", "fail_safe")
+
+    def status(row):
+        value = row.get("status")
+        return value if value in ("ok", "warn", "fail") else "unknown"
+
+    evidence = {"snapshot": "current", "state": state if state in known_states else "unknown",
+                "process_monitor": status(process) if process else "missing",
+                "failed_subsystems": sorted({r["name"] if r["name"] in SUBSYSTEM_NAMES else "other"
+                                             for r in rows if r["status"] == "fail"}),
+                "selftest": freshness}
+    for name in CANDIDATE_CHECKS:
+        matches = [r for r in summary.get("checks", []) if r["name"] == name]
+        if len(matches) == 1:
+            evidence[name] = status(matches[0])
+        else:
+            evidence[name] = "duplicate" if matches else "missing"
+
+    # health_of emits only these counter labels. Surface the category even if
+    # the message also contains a path or another uncontrolled string.
+    message = process.get("message") or ""
+    evidence["monitor_findings"] = [label for label in (
+        "EtwSessionLost", "events lost by the OS", "records dropped from the queue",
+        "records not decoded", "events dropped by the sink") if label in message]
+    return evidence
+
+
+def snapshot_checks(observed, broken):
+    if observed["snapshot"] != "current":
+        return False
     if broken:
-        return (detail["state"] == "degraded" and process.get("status") in ("warn", "fail")
-                and "EtwSessionLost" in process.get("message", ""))
-    checks = detail.get("selftest") or {}
-    passed = {c["name"] for c in checks.get("checks", []) if c["status"] == "ok"}
-    return (detail["state"] == "running" and process.get("status") == "ok"
-            and all(r["status"] != "fail" for r in rows.values())
-            and {"etw_liveness", "policy_vectors", "spool_rw"} <= passed
-            and since <= timestamp(checks["ran_at"]) <= written)
+        return (observed["state"] == "degraded" and observed["process_monitor"] in ("warn", "fail")
+                and "EtwSessionLost" in observed["monitor_findings"])
+    return (observed["state"] == "running" and observed["process_monitor"] == "ok"
+            and not observed["failed_subsystems"] and observed["selftest"] == "fresh"
+            and all(observed[name] == "ok" for name in CANDIDATE_CHECKS))
 
 
 def verify_deadline(record, installed_at, broken):
@@ -300,10 +341,21 @@ def trial(args, evidence):
                     evidence["candidate_checkin_at"] = marker["at"]
                     if broken:
                         allow_service_stop()
+                window_end = verification + timedelta(seconds=180)
                 snap = read(data / "health.json")
-                if candidate_snapshot is None and snapshot_checks(snap, target, verification, datetime.now(verification.tzinfo), broken):
-                    candidate_snapshot = timestamp(snap["written_at"])
-                    evidence["candidate_health_at"] = snap["written_at"]
+                now = datetime.now(verification.tzinfo)
+                observed = candidate_health(snap, target, verification, min(now, window_end))
+                # A poll can race the terminal journal transition. Only a snapshot
+                # written inside the signed window can then supply evidence.
+                if now < window_end or observed["snapshot"] == "current":
+                    if evidence.get("candidate_health") != observed:
+                        evidence["candidate_health"] = observed
+                        elapsed = int((now - verification).total_seconds() * 1000)
+                        print(f"Candidate health observed at {elapsed} ms " + json.dumps(observed, sort_keys=True),
+                              flush=True)
+                    if candidate_snapshot is None and snapshot_checks(observed, broken):
+                        candidate_snapshot = timestamp(snap["written_at"])
+                        evidence["candidate_health_at"] = snap["written_at"]
 
             for entry in read(update / "history.json").get("entries", []):
                 if (entry.get("source"), entry.get("from_version"), entry.get("to_version"),

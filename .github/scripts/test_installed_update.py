@@ -26,7 +26,40 @@ class QualificationTest(unittest.TestCase):
         }
 
     def accepts(self, broken=False):
-        return trial.snapshot_checks(self.snapshot, "0.2.0", self.start, self.end, broken)
+        return trial.snapshot_checks(self.observed(), broken)
+
+    def observed(self):
+        return trial.candidate_health(self.snapshot, "0.2.0", self.start, self.end)
+
+    def test_diagnostics_report_only_known_checks_and_categories(self):
+        checks = self.snapshot["detail"]["selftest"]["checks"]
+        checks[0].update(status="fail", message="private failure detail")
+        checks.append({"name": "private check name", "status": "private status"})
+        self.snapshot["detail"]["subsystems"][0].update(
+            status="warn", message="17 records not decoded; private OS detail")
+        self.snapshot["detail"]["subsystems"].append({"name": "private subsystem", "status": "fail"})
+        observed = self.observed()
+        self.assertEqual(observed["failed_subsystems"], ["other"])
+        self.assertEqual(observed["etw_liveness"], "fail")
+        self.assertEqual(observed["monitor_findings"], ["records not decoded"])
+        self.assertNotIn("private", str(observed))
+        self.assertFalse(self.accepts())
+
+    def test_gate_rejects_duplicate_and_stale_results(self):
+        checks = self.snapshot["detail"]["selftest"]["checks"]
+        checks.append(checks[0])
+        self.assertEqual(self.observed()["etw_liveness"], "duplicate")
+        self.assertFalse(self.accepts())
+        checks.pop()
+        self.snapshot["detail"]["selftest"]["ran_at"] = (self.end - timedelta(seconds=120)).isoformat()
+        self.assertEqual(self.observed()["selftest"], "outside_window")
+        self.assertFalse(self.accepts())
+
+    def test_missing_snapshot_and_post_window_evidence(self):
+        self.assertEqual(trial.candidate_health({}, "0.2.0", self.start, self.end), {"snapshot": "missing"})
+        self.snapshot["written_at"] = (self.end + timedelta(microseconds=1)).isoformat()
+        self.assertEqual(self.observed(), {"snapshot": "outside_window"})
+        self.assertFalse(self.accepts())
 
     def test_version_and_freshness(self):
         self.assertTrue(self.accepts())
