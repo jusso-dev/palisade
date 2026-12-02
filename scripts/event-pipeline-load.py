@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Run the opt-in #63 sustained load trial on macOS or Linux."""
 
+import argparse
 import json
 import os
 from pathlib import Path
@@ -15,6 +16,11 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--seconds", type=int, default=600, help="offer window (1–600 seconds)")
+    options = parser.parse_args()
+    if not 1 <= options.seconds <= 600:
+        parser.error("--seconds must be between 1 and 600")
     if sys.platform not in ("darwin", "linux"):
         sys.exit("CPU/RSS accounting in this runner supports macOS and Linux")
     # 128 MiB segment cap, with room for spool metadata and enrolment files.
@@ -39,9 +45,8 @@ def main():
             sys.exit(f"missing test {TEST}")
         # wait4 attributes usage to the test binary alone, excluding cargo.
         started = time.monotonic()
-        with subprocess.Popen(
-            [*args, "--nocapture"], env=dict(os.environ, PALISADE_LOAD_DIR=trial),
-        ) as proc:
+        trial_env = dict(os.environ, PALISADE_LOAD_DIR=trial, PALISADE_LOAD_SECONDS=str(options.seconds))
+        with subprocess.Popen([*args, "--nocapture"], env=trial_env) as proc:
             _, status, usage = os.wait4(proc.pid, 0)
             proc.returncode = os.waitstatus_to_exitcode(status)
         wall = time.monotonic() - started

@@ -14,8 +14,6 @@ use crate::subsystem::{Subsystem, SubsystemContext};
 use palisade_proto::events::{Event, EventType, Outcome, Process};
 
 const RATE: usize = 10_000;
-const SECONDS: usize = 600;
-const TARGET: usize = RATE * SECONDS;
 const CAP: u64 = 128 << 20;
 
 // The peer tracks validated workload IDs for which it constructs successful
@@ -106,19 +104,19 @@ fn template(priority: bool) -> Event {
 
 struct Offers {
     accepted: Vec<bool>,
-    buckets: [usize; SECONDS],
+    buckets: Vec<usize>,
     priority: Vec<Instant>,
 }
 
-fn produce(intake: &crate::pipeline::intake::Intake) -> Offers {
+fn produce(intake: &crate::pipeline::intake::Intake, seconds: usize) -> Offers {
     let (bulk, marker) = (template(false), template(true));
     let mut offers = Offers {
-        accepted: Vec::with_capacity(TARGET),
-        buckets: [0; SECONDS],
-        priority: Vec::with_capacity(SECONDS),
+        accepted: Vec::with_capacity(RATE * seconds),
+        buckets: vec![0; seconds],
+        priority: Vec::with_capacity(seconds),
     };
     let start = Instant::now();
-    for id in 0..TARGET {
+    for id in 0..RATE * seconds {
         // Ten offers per millisecond. Catch up after a scheduler delay only
         // inside the measurement window, never extend the deadline to drain debt.
         if id.is_multiple_of(10) {
@@ -151,7 +149,7 @@ fn produce(intake: &crate::pipeline::intake::Intake) -> Offers {
             );
         }
     }
-    std::thread::sleep(Duration::from_secs(SECONDS as u64).saturating_sub(start.elapsed()));
+    std::thread::sleep(Duration::from_secs(seconds as u64).saturating_sub(start.elapsed()));
     offers
 }
 
@@ -160,14 +158,18 @@ fn produce(intake: &crate::pipeline::intake::Intake) -> Offers {
 async fn sustained_event_load() {
     // Runner creates an empty, disposable directory after checking free space.
     let root = PathBuf::from(std::env::var_os("PALISADE_LOAD_DIR").expect("use the load runner"));
+    let seconds: usize = std::env::var("PALISADE_LOAD_SECONDS")
+        .map_or(600, |value| value.parse().expect("invalid duration"));
+    assert!((1..=600).contains(&seconds));
+    let target = RATE * seconds;
     let dir = root.join("spool");
     std::fs::create_dir(&dir).unwrap();
     let env = start("ABCDEFGHJKMN").await;
     env.server.state.lock().unwrap().load_receipts = Some(Receipts {
-        seen: vec![false; TARGET],
+        seen: vec![false; target],
         unique: 0,
         duplicates: 0,
-        priority: vec![None; SECONDS],
+        priority: vec![None; seconds],
         reports: LossReports::default(),
     });
     let config = CommsConfig {
@@ -190,7 +192,7 @@ async fn sustained_event_load() {
     let (ctx, control) = SubsystemContext::for_test();
     let worker = tokio::spawn(pipe.clone().run(ctx));
     control.wait_ready().await;
-    let offers = produce(&pipe.intake());
+    let offers = produce(&pipe.intake(), seconds);
     let offered = offers.accepted.len();
     let accepted = offers.accepted.iter().filter(|&&a| a).count();
     let refused = offered - accepted;
@@ -278,8 +280,8 @@ async fn sustained_event_load() {
     };
     let priority_accepted = offers.accepted.iter().step_by(RATE).filter(|&&a| a).count();
     eprintln!(
-        "window_s={SECONDS} target={TARGET} offered={offered} unoffered={} accepted={accepted} refused={refused} min_offers_per_s={} max_offers_per_s={}",
-        TARGET - offered,
+        "window_s={seconds} target={target} offered={offered} unoffered={} accepted={accepted} refused={refused} min_offers_per_s={} max_offers_per_s={}",
+        target - offered,
         offers.buckets.iter().min().unwrap(),
         offers.buckets.iter().max().unwrap()
     );
@@ -318,7 +320,7 @@ async fn sustained_event_load() {
         (refused + accepted_missing) as u64,
         "workload reconciliation"
     );
-    assert_eq!(offered, TARGET, "producer missed its rate target");
+    assert_eq!(offered, target, "producer missed its rate target");
     assert!(!latency.is_empty(), "no priority marker reached the peer");
     assert!(
         peer.unique > latency.len(),

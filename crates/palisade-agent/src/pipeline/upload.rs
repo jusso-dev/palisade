@@ -190,6 +190,9 @@ pub struct Pumped {
 #[derive(Debug)]
 pub struct Delivery {
     settings: DeliverySettings,
+    /// All records through the first confirmed post-connect spool head are
+    /// backlog. Until that ACK, conservatively budget every bulk record.
+    replay_through: Option<u64>,
     /// Replay tokens, refilled per second of monotonic time.
     tokens: f64,
     /// The monotonic time of the last refill, in microseconds.
@@ -204,10 +207,21 @@ impl Delivery {
     pub fn new(settings: DeliverySettings) -> Self {
         Self {
             settings,
+            replay_through: None,
             tokens: f64::from(settings.replay_per_sec),
             refilled: None,
             hold_until: 0,
         }
+    }
+
+    pub(super) fn disconnected(&mut self) {
+        self.replay_through = None;
+    }
+
+    fn replay_count(&self, records: &[StoredRecord]) -> usize {
+        self.replay_through.map_or(records.len(), |seq| {
+            records.partition_point(|record| record.seq <= seq)
+        })
     }
 
     fn refill(&mut self, now: u64) {
@@ -228,6 +242,8 @@ impl Delivery {
     /// or the server is unavailable. `now` is monotonic time in
     /// microseconds.
     pub fn pump(&mut self, spool: &mut dyn Spool, uploader: &dyn Uploader, now: u64) -> Pumped {
+        // An explicit spool replay treats the records already present as backlog.
+        self.disconnected();
         self.pump_classes(spool, uploader, now, false)
     }
 
@@ -267,19 +283,7 @@ impl Delivery {
             if bulk_through.is_none() && !class.is_priority() {
                 continue;
             }
-            let mut max = self.settings.batch_events.max(1);
-            if !class.is_priority() && self.settings.replay_per_sec > 0 {
-                #[expect(
-                    clippy::cast_possible_truncation,
-                    clippy::cast_sign_loss,
-                    reason = "tokens are bounded by replay_per_sec"
-                )]
-                let budget = self.tokens as usize;
-                max = max.min(budget);
-                if max == 0 {
-                    continue;
-                }
-            }
+            let max = self.settings.batch_events.max(1);
             let mut events = match spool.pending(class, None, max, self.settings.batch_bytes) {
                 Ok(events) if events.is_empty() => continue,
                 Ok(events) => events,
@@ -292,6 +296,18 @@ impl Delivery {
                 && let Some(last) = bulk_through
             {
                 events.truncate(events.partition_point(|r| r.seq <= last));
+                if self.settings.replay_per_sec > 0 {
+                    #[expect(
+                        clippy::cast_possible_truncation,
+                        clippy::cast_sign_loss,
+                        reason = "tokens are bounded by replay_per_sec"
+                    )]
+                    let budget = self.tokens as usize;
+                    if self.replay_count(&events) > budget {
+                        // Never skip an older record to send live traffic of this class.
+                        events.truncate(budget);
+                    }
+                }
                 if events.is_empty() {
                     continue;
                 }
@@ -326,10 +342,12 @@ impl Delivery {
             Ok(answer @ (Ack::UpTo(seq) | Ack::WithRejections { seq, .. })) => {
                 let acked = batch.events.partition_point(|r| r.seq <= seq);
                 let Some(last) = batch.events[..acked].last() else {
+                    self.disconnected();
                     out.offline = true;
                     return false;
                 };
                 if let Err(e) = spool.ack(batch.class, last.seq) {
+                    self.disconnected();
                     out.spool_error = Some(e.to_string());
                     return false;
                 }
@@ -347,18 +365,31 @@ impl Delivery {
                         clippy::cast_precision_loss,
                         reason = "a batch count is far below 2^53"
                     )]
-                    let spent = acked as f64;
+                    let spent = self.replay_count(&batch.events[..acked]) as f64;
                     self.tokens = (self.tokens - spent).max(0.0);
+                }
+                // A wholly local rejection cannot establish connectivity. A
+                // partial ACK leaves the unhandled suffix eligible for retry.
+                if n > rejected && self.replay_through.is_none() {
+                    self.replay_through = spool.head().map(|(seq, _)| seq);
+                }
+                if acked < batch.events.len()
+                    && let Some(through) = &mut self.replay_through
+                    && let Some(last) = batch.last_seq()
+                {
+                    *through = (*through).max(last);
                 }
                 true
             }
             Ok(Ack::Throttle { retry_after }) => {
+                self.disconnected();
                 let wait = u64::try_from(retry_after.as_micros()).unwrap_or(u64::MAX);
                 self.hold_until = now.saturating_add(wait);
                 out.throttled = Some(retry_after);
                 false
             }
             Ok(Ack::Nothing) | Err(_) => {
+                self.disconnected();
                 out.offline = true;
                 false
             }

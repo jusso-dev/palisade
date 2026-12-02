@@ -1357,7 +1357,9 @@ Run `python3 scripts/event-pipeline-load.py` from the workspace checkout on
 macOS or Linux with locked dependencies cached. The runner builds an optimized
 agent library test with four build jobs and LTO disabled. It checks for
 256 MiB free on the temporary volume after compilation and removes its own
-enrolment files and spool on exit. Use `cargo clean` after testing.
+enrolment files and spool on exit. For a shorter comparison use
+`python3 scripts/event-pipeline-load.py --seconds 90`. This changes only
+the offer window. Use `cargo clean` after testing.
 
 The producer offers ten uniquely numbered events per millisecond for 600 real
 seconds. One in every 10,000 is a synthetic `agent.tamper` priority marker.
@@ -1473,3 +1475,72 @@ The 393,946 intake refusals plus 4,494,181 informational spool evictions
 account for every missing offered ID. The reporting discrepancy in this run
 was zero. The capped spool still discarded bulk traffic as designed under
 overload. The maximum priority latency exceeded five seconds by 22.132 ms.
+
+#### Online bulk delivery and reconnect replay
+
+Issue #63 assigns the default 2,000/s budget to offline backlog replay.
+Previously every ordinary bulk ACK spent replay tokens, including first
+delivery on a healthy connection. After its initial burst the limiter capped
+sustained bulk delivery at one fifth of the offered rate. A normal window
+opened every 30 seconds. Evictions could remove all records eligible in
+that window before the next opened. The documented
+six-million-offer baseline averaged 1,489 validated workload receipts/s at
+cutoff.
+
+The worker now uses the spool head at the first accepted ACK after startup,
+transport failure, server throttle or attachment change as its replay
+boundary. Older bulk records, including records appended while that ACK was
+in flight, consume replay tokens. Newer records are eligible during their
+normal upload window. An unhandled suffix stays on the spool for retry unless
+evicted under the existing cap. Priority selection, server backoff, pre-send
+sync and durable per-class acknowledgement use the same paths as before.
+
+Two 90-second trials used the shared runner at 10,000 offers/s. A used
+`ead1c83a0` delivery code. B used the replay boundary. Both accepted all
+900,000 offers and received all 90 priority markers.
+
+| Measure | A | B |
+| --- | ---: | ---: |
+| Unique workload receipts at cutoff | 92,058 | 428,867 |
+| Unique receipts after drain | 311,679 (34.63%) | 648,488 (72.05%) |
+| Missing IDs / reported informational spool evictions | 588,321 / 588,321 | 251,512 / 251,512 |
+| Cutoff snapshot, pending / segment bytes | 218,544 / 126,756,855 | 219,014 / 127,029,306 |
+| Drain and graceful stop | 109.065 s | 11.130 s |
+| Priority offer-to-peer p50 / p95 / maximum | 62.903 / 4,023.106 / 5,023.414 ms | 2,015.779 / 4,042.129 / 5,023.898 ms |
+| Whole-fixture user / system CPU | 48.440 / 11.244 s | 17.534 / 8.000 s |
+| Mean CPU, one logical core = 100% | 29.90% | 25.23% |
+| Peak RSS | 362,807,296 bytes | 365,117,440 bytes |
+
+Both short trials finished with zero duplicate receipts, reopened records or
+spool errors. Measurements cover the local macOS fixture with an in-process
+mTLS peer and in-memory receipt ledger.
+
+The subsequent 600-second trial used the same host and release runner as the
+90-second pair. The historical ten-minute baseline above had other local
+build and test activity. CPU figures in both cases include the producer, peer,
+drain and verification.
+
+| Measure | Online bulk result |
+| --- | ---: |
+| Offered / accepted / refused | 6,000,000 / 5,834,951 / 165,049 |
+| Min–max offers per one-second bucket | 9,704–10,306 |
+| Unique workload receipts at cutoff | 4,065,610 (6,776/s) |
+| Cutoff snapshot, pending / segment bytes | 217,005 / 126,515,257 |
+| Online drain and graceful stop | 11.764 s |
+| Unique workload receipts after drain | 4,283,447 (71.39%) |
+| Accepted workload missing / reported informational spool evictions | 1,551,504 / 1,551,504 |
+| Missing offers / agent loss counter / emitted loss total | 1,716,553 (28.61%) / 1,716,553 / 1,716,553 |
+| Duplicate workload receipts / reopened records / spool errors | 0 / 0 / 0 |
+| Priority markers offered / accepted / received | 600 / 600 / 600 |
+| Priority offer-to-peer p50 / p95 / p99 / maximum | 1,066.975 / 4,065.043 / 4,079.477 / 5,027.882 ms |
+| Whole-fixture user / system CPU / wall time | 115.346 / 50.549 / 611.826 s |
+| Mean CPU / peak RSS | 27.11% of one logical CPU / 374,882,304 bytes |
+
+The default 30-second normal window collects 300,000 offers at this rate.
+Ordinary traffic can occupy 95% of the 128 MiB segment cap. A filesystem
+sample 22 seconds after spool creation found 127,033,897 informational segment
+bytes with sequence zero still present. By 24 seconds the oldest informational
+segment started at sequence 21,867. Bulk eviction had begun before the first
+normal window opened. Intake also saturated during the run. All 165,049
+refusals and 1,551,504 accepted IDs missing after drain appear in the loss
+total. The slowest priority marker took 27.882 ms over five seconds.

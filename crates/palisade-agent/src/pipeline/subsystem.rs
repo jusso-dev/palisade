@@ -535,6 +535,7 @@ struct Worker<C> {
     delivery: Delivery,
     runtime: tokio::runtime::Handle,
     pending: Option<PendingUpload>,
+    attachment: Option<(super::core::EventOwner, i64)>,
     last_tick: u64,
     uploader: Arc<dyn Uploader>,
     status: Arc<Mutex<Status>>,
@@ -898,6 +899,7 @@ impl<C: Clock> Worker<C> {
             self.delivery
                 .finish_batch(self.pipeline.spool_mut(), &batch, reply, mono, out)
         } else {
+            self.delivery.disconnected();
             out.offline = true;
             out.dropped = self.pipeline.spool_mut().finish_upload(None);
             false
@@ -932,6 +934,13 @@ impl<C: Clock> Worker<C> {
                 self.publish(Some(out.offline));
                 return Some(out);
             }
+        }
+        // A detach/re-enrol between normal windows can happen without a
+        // failed request. Require a fresh ACK on the new attachment.
+        let attachment = self.uploader.event_owner_since();
+        if self.attachment != attachment {
+            self.delivery.disconnected();
+            self.attachment = attachment;
         }
         let cancel = cancel.unwrap_or(&self.stop);
         if !*cancel.borrow()
@@ -1083,6 +1092,7 @@ impl<C: Clock + Clone + Send + Sync + std::fmt::Debug + 'static> Subsystem for E
                 delivery: Delivery::new(self.delivery),
                 runtime: tokio::runtime::Handle::current(),
                 pending: None,
+                attachment: None,
                 last_tick: self.clock.monotonic().0,
                 uploader: Arc::clone(&self.uploader),
                 status: Arc::clone(&self.status),
