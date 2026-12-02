@@ -370,6 +370,25 @@ fn agent_log() -> PathBuf {
     data_dir().join("logs").join("agent.log")
 }
 
+/// SCM recovery can restart the agent minutes before MSI returns. Preserve
+/// the shutdown outcomes even when newer activity has displaced the log tail.
+fn agent_failure_excerpt(path: &Path, secrets: &[String]) -> String {
+    let previous = std::fs::read_to_string(path.with_extension("log.1")).unwrap_or_default();
+    let current =
+        std::fs::read_to_string(path).unwrap_or_else(|e| format!("({}: {e})", path.display()));
+    let outcomes = previous
+        .lines()
+        .chain(current.lines())
+        .rev()
+        .filter(|line| line.contains("subsystem stopped"))
+        .take(REPORT_LINES)
+        .collect::<Vec<_>>();
+    let mut lines = outcomes.into_iter().rev().collect::<Vec<_>>();
+    lines.push("--- agent log tail ---");
+    lines.extend(super::tail(&current, REPORT_LINES));
+    super::redact_all(&lines.join("\n"), secrets)
+}
+
 /// Sets (or with `None`, removes) the service's environment block. The
 /// values reach PowerShell through its own environment, never a command
 /// line, so the registration code does not show in a process listing.
@@ -1110,12 +1129,16 @@ impl<'a> Run<'a> {
         let _ = std::fs::write(self.logs.join("service-queryex.txt"), query);
     }
 
-    /// Saves the service's state when a scenario first fails, before
-    /// `uninstall` removes the service, so the evidence shows whether it
-    /// was running then.
+    /// Capture the first failure before uninstall removes the service and logs.
     fn save_failure_state(&self) {
         let (_, query) = run("sc.exe", &["queryex", SERVICE]);
         let _ = std::fs::write(self.logs.join("service-queryex-at-failure.txt"), query);
+        let agent = agent_failure_excerpt(&agent_log(), &self.secrets());
+        println!("::group::vm: agent log at the first failure\n{agent}\n::endgroup::");
+        let path = self.logs.join("agent-at-failure.txt");
+        if let Err(e) = std::fs::write(&path, agent) {
+            eprintln!("vm: cannot save {}: {e}", path.display());
+        }
     }
 
     fn upgrade_step(&mut self, step: UpgradeStep) -> Result<(), String> {
@@ -1196,10 +1219,6 @@ impl<'a> Run<'a> {
             println!("{}", super::redact_all(body, secrets));
             println!("::endgroup::");
         };
-        section(
-            "the agent's log (last lines)",
-            &log_tail(&agent_log(), secrets, REPORT_LINES),
-        );
         section(
             "the dev server's log (last lines)",
             &log_tail(&self.server.log, secrets, REPORT_LINES),
@@ -1396,6 +1415,24 @@ fn run_one(state: &mut Run<'_>, scenario: &Scenario, results: &[ScenarioResult])
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recovery_output_does_not_hide_the_redacted_shutdown_outcome() {
+        let dir = std::env::temp_dir().join(format!("palisade-vm-stop-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("agent.log");
+        std::fs::write(
+            path.with_extension("log.1"),
+            "subsystem stopped subsystem=comms outcome=Error(test-canary)\n",
+        )
+        .unwrap();
+        std::fs::write(&path, "new activity\n".repeat(REPORT_LINES + 1)).unwrap();
+        let excerpt = agent_failure_excerpt(&path, &["test-canary".into()]);
+        std::fs::remove_dir_all(dir).unwrap();
+        assert!(excerpt.contains("subsystem=comms outcome=Error(<redacted>)"));
+        assert_eq!(excerpt.matches("new activity").count(), REPORT_LINES);
+        assert!(!excerpt.contains("test-canary"));
+    }
 
     #[test]
     fn missing_package_overwrites_stale_reports_with_a_setup_failure() {
