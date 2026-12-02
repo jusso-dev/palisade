@@ -3801,6 +3801,17 @@ async fn group_baseline_assignments_survive_upgrade_and_enforce_scope() {
     let reference = json!({"baseline_id":partial.id, "target_arch":" AMD64 "});
     let trust = json!({"baseline_id":complete.id,"target_arch":"x86_64","mode":"trust_source"});
     assert_eq!(
+        put(
+            sibling,
+            admin_a,
+            json!({"baseline_id":unknown.id,"target_arch":"unknown"})
+        )
+        .await
+        .0,
+        StatusCode::NO_CONTENT,
+        "matching free-text labels remain valid for reference-only use"
+    );
+    assert_eq!(
         put(sibling, admin_a, reference.clone()).await.0,
         StatusCode::NO_CONTENT
     );

@@ -427,11 +427,15 @@ impl PgEnrolStore {
     /// [`DbError`] on database or constraint failure.
     pub async fn add_device(&self, device: &DeviceRecord) -> Result<(), DbError> {
         let mut tx = self.db.tenant_tx(&scope(device.tenant)).await?;
-        Self::add_in(&mut tx, device).await?;
+        Self::add_in(&mut tx, device, None).await?;
         tx.commit().await
     }
 
-    pub(super) async fn add_in(tx: &mut TenantTx, device: &DeviceRecord) -> Result<(), DbError> {
+    pub(super) async fn add_in(
+        tx: &mut TenantTx,
+        device: &DeviceRecord,
+        arch: Option<&str>,
+    ) -> Result<(), DbError> {
         let t = uuid(device.tenant.0);
         let d = uuid(device.device.0);
         let g = uuid(device.group);
@@ -441,7 +445,7 @@ impl PgEnrolStore {
                 (tenant_id, id, group_id, key_sha256, cert_serial, key_protection,
                  hostname, enrolled_at, last_seen, revoked, vdi_clone, template_id,
                  quarantined, duplicate_suspected, smbios_uuid, macs, last_ip,
-                 cert_expires_at, stale_at, replaced_by)
+                 cert_expires_at, stale_at, replaced_by, arch)
              VALUES ($1, $2, $3, $4, $5, $6, $7,
                  'epoch'::timestamptz + $8 * interval '1 microsecond',
                  CASE WHEN $9::bigint IS NULL THEN NULL
@@ -453,7 +457,7 @@ impl PgEnrolStore {
                       ELSE 'epoch'::timestamptz + $18 * interval '1 microsecond' END,
                  CASE WHEN $19::bigint IS NULL THEN NULL
                       ELSE 'epoch'::timestamptz + $19 * interval '1 microsecond' END,
-                 $20)",
+                 $20, $21)",
         )
         .bind(t)
         .bind(d)
@@ -475,6 +479,7 @@ impl PgEnrolStore {
         .bind(device.cert_expires_at.map(Timestamp::unix_micros))
         .bind(device.stale_at.map(Timestamp::unix_micros))
         .bind(device.replaced_by.map(|id| uuid(id.0)))
+        .bind(arch)
         .execute(tx.conn())
         .await?;
 

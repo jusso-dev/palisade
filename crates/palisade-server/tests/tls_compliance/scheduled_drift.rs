@@ -15,7 +15,11 @@ use palisade_server::{
 use serde_json::{Value, json};
 use sqlx::{Connection as _, types::Uuid};
 
-fn issue(stack: &ProductionEnrol, tenant: TenantId, scopes: Vec<String>) -> IssuedAdminToken {
+pub(super) fn issue(
+    stack: &ProductionEnrol,
+    tenant: TenantId,
+    scopes: Vec<String>,
+) -> IssuedAdminToken {
     stack
         .tokens
         .issue(

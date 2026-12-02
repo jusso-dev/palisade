@@ -373,16 +373,26 @@ async fn assign(
         .tenant_tx(&TenantScope::one(tenant))
         .await
         .map_err(db_error)?;
-    // A capture is immutable. Only install the validated version if the target group still exists.
-    let previous: Option<Option<Uuid>> = sqlx::query_scalar(
-        "INSERT INTO palisade.group_baseline (tenant_id, group_id, baseline_id, mode, target_arch, assigned_by)
-         SELECT tenant_id, id, $3, $4::palisade.group_baseline_mode, $5, $6 FROM palisade.computer_group
-         WHERE tenant_id = $1 AND id = $2
+    // Membership can change during compilation. Check current enrolled members
+    // in the same statement that pins the capture and preserves its run cursor.
+    let result: Option<(Option<String>, Option<Uuid>)> = sqlx::query_as(
+        "WITH target AS (
+           SELECT g.tenant_id, g.id, (
+             SELECT d.arch FROM palisade.device d
+             WHERE d.tenant_id=g.tenant_id AND d.group_id=g.id AND NOT d.revoked
+               AND d.arch <> $5 LIMIT 1
+           ) AS conflicting_arch
+           FROM palisade.computer_group g WHERE g.tenant_id=$1 AND g.id=$2
+         ), assigned AS (
+         INSERT INTO palisade.group_baseline (tenant_id, group_id, baseline_id, mode, target_arch, assigned_by)
+         SELECT tenant_id, id, $3, $4::palisade.group_baseline_mode, $5, $6 FROM target
+         WHERE conflicting_arch IS NULL
          ON CONFLICT (tenant_id, group_id) DO UPDATE SET baseline_id = EXCLUDED.baseline_id,
            mode = EXCLUDED.mode, target_arch = EXCLUDED.target_arch, assigned_by = EXCLUDED.assigned_by,
            report_id = CASE WHEN $7 THEN group_baseline.report_id END,
            last_run_micros = CASE WHEN $7 THEN group_baseline.last_run_micros END
-         RETURNING report_id",
+         RETURNING report_id)
+         SELECT conflicting_arch, (SELECT report_id FROM assigned) FROM target",
     )
     .bind(tenant)
     .bind(uuid(group))
@@ -394,7 +404,16 @@ async fn assign(
     .fetch_optional(tx.conn())
     .await
     .map_err(db_error)?;
-    let previous = previous.ok_or_else(|| Problem::for_status(StatusCode::NOT_FOUND))?;
+    let (conflicting_arch, previous) =
+        result.ok_or_else(|| Problem::for_status(StatusCode::NOT_FOUND))?;
+    if let Some(member_arch) = conflicting_arch {
+        return Err(detailed_problem(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            format!(
+                "Group member architecture `{member_arch}` conflicts with target architecture `{arch}`."
+            ),
+        ));
+    }
     if let Some(schedule) = request.schedule {
         let now = api.clock.now();
         let def = Definition {

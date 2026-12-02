@@ -1105,7 +1105,16 @@ async fn enrol(
     };
     let retired_count = match &mut transaction {
         Admission::Postgres(tx) => {
-            store_result!(PgEnrolStore::enrol_device(tx, &enrolled, record.permit_replace).await)
+            let arch = payload
+                .facts
+                .arch
+                .as_ref()
+                .map(|value| crate::baseline::signed::normalise_arch(value.as_str()))
+                .filter(|arch| !arch.is_empty() && !arch.chars().any(char::is_control));
+            store_result!(
+                PgEnrolStore::enrol_device(tx, &enrolled, arch.as_deref(), record.permit_replace)
+                    .await
+            )
         }
         Admission::Local(store) => {
             let count = if record.permit_replace {

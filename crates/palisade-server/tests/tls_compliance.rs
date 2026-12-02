@@ -14,6 +14,8 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+#[path = "tls_compliance/assignment_arch.rs"]
+mod assignment_arch;
 mod common;
 #[path = "tls_compliance/events.rs"]
 mod events;
@@ -458,6 +460,17 @@ async fn enroll_test_device(
     group: Uuid7,
     nonce: u8,
 ) -> (HostId, Arc<ClientConfig>) {
+    enroll_with_arch(keys, admin, operator, group, nonce, Some("x86_64")).await
+}
+
+async fn enroll_with_arch(
+    keys: &CeremonyFixture,
+    admin: u16,
+    operator: &str,
+    group: Uuid7,
+    nonce: u8,
+    arch: Option<&str>,
+) -> (HostId, Arc<ClientConfig>) {
     let tls = default_client(&keys.root_der, None);
     let req = http_req(
         "POST",
@@ -468,13 +481,15 @@ async fn enroll_test_device(
     let code = send(tls.clone(), admin, &req).await.unwrap();
     assert_eq!(code.status, 201);
     let (key, der) = LeafKey::generate().unwrap();
+    let mut facts = device_facts(&format!("test-device-{nonce}"), None, None);
+    facts.arch = arch.map(|value| Text::new(value).unwrap());
     let payload = EnrolPayload {
         code: Text::new(code.json()["code"].as_str().unwrap()).unwrap(),
         public_key: Base64::new(key.public_key().spki_der().to_vec()).unwrap(),
         key_protection: KeyProtection::Software,
         nonce: Base64::new(vec![nonce; 32]).unwrap(),
         created_at: SystemClock.now(),
-        facts: device_facts(&format!("test-device-{nonce}"), None, None),
+        facts,
         escrowed_secret: None,
     };
     let body = serde_json::to_vec(&EnrolRequest::sign(&payload, &key).unwrap()).unwrap();

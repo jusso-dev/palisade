@@ -1016,8 +1016,11 @@ operator-declared CPU architecture, for example:
 Omitting `mode` selects `reference_only`. To record a `trust_source` assignment, supply
 that mode explicitly with a recognized x64, arm64 or x86 target. The server runs the
 trust-source preview compiler before saving it.
-Both modes require the capture's recorded architecture to match the declared target;
-aliases such as `amd64` and `x86_64` match `x64`. Recapture historical baselines missing
+Both modes require the capture's recorded architecture to match the declared target.
+At assignment time, a conflicting CPU architecture from any non-revoked member's signed
+enrolment facts returns 422 and preserves the previous pin and schedule. Members without
+a recorded architecture contribute no constraint. Aliases such as `amd64` and `x86_64`
+match `x64`. Recapture historical baselines missing
 architecture before assigning them. Assignment records operator intent. Policy publication
 and recommendation review are separate operations.
 

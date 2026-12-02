@@ -29,6 +29,7 @@ impl PgEnrolStore {
     pub(in crate::enrol) async fn enrol_device(
         tx: &mut TenantTx,
         record: &DeviceRecord,
+        arch: Option<&str>,
         replace: bool,
     ) -> Result<u64, DbError> {
         let tenant = uuid(record.tenant.0);
@@ -42,7 +43,7 @@ impl PgEnrolStore {
             .execute(tx.conn())
             .await?;
         }
-        Self::add_in(tx, record).await?;
+        Self::add_in(tx, record, arch).await?;
         if replace {
             let result = sqlx::query(
                 "WITH retired AS (
