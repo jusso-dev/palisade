@@ -38,6 +38,15 @@ pub trait Protector: Send + Sync + fmt::Debug {
     fn unprotect(&self, data: &[u8], purpose: &[u8]) -> io::Result<Vec<u8>>;
 }
 
+impl Protector for std::sync::Arc<dyn Protector> {
+    fn protect(&self, data: &[u8], purpose: &[u8]) -> io::Result<Vec<u8>> {
+        self.as_ref().protect(data, purpose)
+    }
+    fn unprotect(&self, data: &[u8], purpose: &[u8]) -> io::Result<Vec<u8>> {
+        self.as_ref().unprotect(data, purpose)
+    }
+}
+
 /// Machine-scope DPAPI (`CRYPTPROTECT_LOCAL_MACHINE`). Any account on the
 /// machine that can read a protected blob can unprotect it, so the blobs
 /// are kept in SYSTEM-only storage (#220).

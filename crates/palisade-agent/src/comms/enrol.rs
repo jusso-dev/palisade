@@ -188,6 +188,18 @@ pub async fn enrol_with_provider(
     now: Timestamp,
     provider: &dyn DeviceKeyProvider,
 ) -> Result<(Identity, PersistedKeyMaterial), EnrolError> {
+    let (identity, material, _) =
+        enrol_with_policy_head(config, facts, now, provider, None).await?;
+    Ok((identity, material))
+}
+
+pub(super) async fn enrol_with_policy_head(
+    config: &EnrolConfig,
+    facts: DeviceFacts,
+    now: Timestamp,
+    provider: &dyn DeviceKeyProvider,
+    origin: Option<comms::ImageOrigin>,
+) -> Result<(Identity, PersistedKeyMaterial, Option<comms::PolicyHead>), EnrolError> {
     let provisioned = provider
         .generate(DEFAULT_TPM_KEY_NAME)
         .map_err(EnrolError::Local)?;
@@ -203,7 +215,8 @@ pub async fn enrol_with_provider(
     let tls = tls::client_config_with_options(vec![config.ca_pin], None, &tls_opts)
         .map_err(EnrolError::Local)?;
     let client = Client::new(config.server.clone(), tls, config.proxy.clone())
-        .with_bypass(config.no_proxy.clone());
+        .with_bypass(config.no_proxy.clone())
+        .with_image_origin(origin);
 
     // Fetch a single-use server escrow key and seal a device-generated
     // 256-bit offline daily-code secret (#222 Mechanism C, #223).
@@ -245,6 +258,7 @@ pub async fn enrol_with_provider(
         PersistedKeyMaterial::Hardware(h) => Some(h.clone()),
         PersistedKeyMaterial::Software(_) => None,
     };
+    let head = reply.policy_head;
     let identity = check_reply_with_key(
         reply,
         key,
@@ -254,7 +268,7 @@ pub async fn enrol_with_provider(
         &config.server,
         now,
     )?;
-    Ok((identity, provisioned.material))
+    Ok((identity, provisioned.material, head))
 }
 
 async fn prepare_escrowed_secret(
@@ -489,6 +503,7 @@ fn check_reply_with_key(
         // clock. Capture it here, while this is known to be the first leaf.
         enrolled_at_secs: Some(summary.not_before),
         pending_key: None,
+        clone_policy: None,
         tenant: reply.tenant_id,
         group: reply.group_id,
         chain: reply.chain.iter().map(|c| c.as_bytes().to_vec()).collect(),

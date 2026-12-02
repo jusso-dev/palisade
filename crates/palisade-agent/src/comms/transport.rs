@@ -671,6 +671,15 @@ impl Client {
             env!("CARGO_PKG_VERSION")
         )
         .into_bytes();
+        if path == palisade_proto::comms::PATH_ENROL
+            && matches!(
+                self.origin,
+                Some(palisade_proto::comms::ImageOrigin::Template(_))
+            )
+        {
+            let header = palisade_proto::comms::ENROL_POLICY_HEADER;
+            request.extend_from_slice(format!("{header}: 1\r\n").as_bytes());
+        }
         if path == palisade_proto::comms::PATH_CHECKIN
             && let Some(origin) = self.origin
         {

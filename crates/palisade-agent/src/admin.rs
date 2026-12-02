@@ -798,40 +798,34 @@ pub(crate) fn stored_policy_with_protector(
 ) -> Result<Option<crate::policy_cache::CacheSetup>, String> {
     use crate::bootstrap::offline::OfflineTrustStore;
     use crate::comms::identity::IdentityStore;
-    use crate::policy_cache::{
-        AgentFacts, CacheSetup, PolicyStore, ProtectedRecordStore, SignedEnvelopes,
-    };
+    use crate::policy_cache::{CacheSetup, PolicyOwner};
     use arc_swap::ArcSwap;
-    use palisade_policy::engine::EngineConfig;
     use palisade_proto::policy_bundle::{Scope, Target};
     use std::sync::Arc;
 
     let prot = || make_protector().map_err(|e| format!("cannot initialise protector: {e}"));
 
     let id_store = IdentityStore::new(dir, prot()?);
-    let (target, trust_set) = match id_store.load() {
+    let (owner, trust_set) = match id_store.load() {
         Ok(Some(identity)) => {
             let (_, trust_set) = crate::comms::anchor_of(&identity, now)
                 .map_err(|e| format!("cannot verify stored trust set: {e}"))?;
             if let Some(mode) = mode {
                 mode.set_enrolled_identity(&identity);
             }
-            (
-                Target {
-                    tenant: identity.tenant,
-                    scope: Scope::Group(identity.group),
-                },
-                trust_set,
-            )
+            (PolicyOwner::from(&identity), trust_set)
         }
         Ok(None) => {
             // Fall back to an air-gapped offline trust anchor (#57).
             let offline_store = OfflineTrustStore::new(dir, prot()?);
             match offline_store.load(now) {
                 Ok(Some((offline, trust_set))) => (
-                    Target {
-                        tenant: offline.tenant,
-                        scope: Scope::Group(offline.group),
+                    PolicyOwner {
+                        target: Target {
+                            tenant: offline.tenant,
+                            scope: Scope::Group(offline.group),
+                        },
+                        clone: None,
                     },
                     trust_set,
                 ),
@@ -842,31 +836,17 @@ pub(crate) fn stored_policy_with_protector(
         Err(e) => return Err(format!("cannot load enrolled device identity: {e}")),
     };
     let trust = Arc::new(ArcSwap::from_pointee(trust_set));
-    let record_protector = prot()?;
-    let key = crate::tamper::keys::record_key(dir, record_protector.as_ref())
-        .map_err(|e| format!("cannot load policy record key: {e}"))?;
-    let store = PolicyStore::for_enrolment(
-        &dir.join("policy"),
+    CacheSetup::installed(
+        dir,
+        owner,
+        trust,
+        config.policy,
         config.tamper.config_read_level == 2,
-        prot()?,
-    )
-    .map_err(|e| format!("cannot open policy store: {e}"))?;
-    let records = Box::new(
-        ProtectedRecordStore::for_enrolment(&dir.join("record"), record_protector)
-            .map_err(|e| format!("cannot open policy records: {e}"))?,
-    );
-    Ok(Some(CacheSetup {
-        target,
-        store,
-        records,
-        key,
-        verifier: Box::new(SignedEnvelopes::new(trust)),
-        facts: AgentFacts::installed(config.policy.enforcement_strategy),
         events,
-        mode: config.policy.effective_mode(),
-        stale_after: config.policy.stale_after(),
-        engine: EngineConfig::default(),
-    }))
+        make_protector,
+    )
+    .map(Some)
+    .map_err(|e| format!("cannot open policy cache: {e}"))
 }
 
 fn infer_object_type(path: &Path) -> palisade_policy::model::ObjectType {

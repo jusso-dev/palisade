@@ -231,6 +231,100 @@ fn code_of(r: &HttpResponse) -> String {
 }
 
 #[tokio::test]
+async fn enrolment_policy_head_uses_issued_tenant_and_group_only_when_negotiated() {
+    use palisade_policy::bundle::{BundleLimits, PolicyBundle, Target, TargetScope};
+    use palisade_proto::{comms::ENROL_POLICY_HEADER, policy_bundle::content_hash};
+    use palisade_server::enrol::{EnrolStore, store::Published};
+
+    let env = start().await;
+    let tenant = TenantId(DEV_TENANT.parse().unwrap());
+    let mut code = env.dev.store.list_codes(tenant).pop().unwrap();
+    let group = code.record.group;
+    let other = "019a0000-0000-7000-8000-0000000000cf".parse().unwrap();
+    let targets = [(tenant, group), (tenant, other), (TenantId(other), group)];
+    let mut expected = Vec::new();
+    for (tenant, group) in targets {
+        let mut bundle =
+            PolicyBundle::decode(&audit_bundle(&"aa".repeat(32)), &BundleLimits::DEFAULT).unwrap();
+        bundle.header.target = Target {
+            tenant: tenant.0,
+            scope: TargetScope::Group(group),
+        };
+        let bytes = bundle.to_bytes().unwrap();
+        let hash = content_hash(&bytes);
+        expected.push(hash);
+        env.dev.store.publish(
+            tenant,
+            group,
+            Published {
+                version: 3,
+                bundle_hash: hash,
+                envelope: env.dev.authority.sign_policy(&bytes).unwrap().into(),
+            },
+        );
+    }
+    let mut nonce = 0;
+    for ((tenant, group), hash) in targets.into_iter().zip(expected) {
+        // Give the same test registration code a different admission record.
+        code.record.tenant = tenant;
+        code.record.group = group;
+        env.dev.store.add_code(code.hash, code.record.clone());
+        for advertised in [false, true] {
+            nonce += 1;
+            let (key, pkcs8) = LeafKey::generate().unwrap();
+            let capability = if advertised {
+                format!("{ENROL_POLICY_HEADER}: 1\r\n")
+            } else {
+                String::new()
+            };
+            let r = send(
+                client(&env, None),
+                env.admin,
+                &post_with_headers(
+                    "/v1/enrol",
+                    &request(&key, env.dev.code.expose(), nonce, now()),
+                    &capability,
+                ),
+            )
+            .await
+            .unwrap();
+            assert_eq!(r.status, 200);
+            let reply: EnrolResponse = serde_json::from_str(&r.body).unwrap();
+            assert_eq!((reply.tenant_id, reply.group_id), (tenant, group));
+            let device = env.dev.store.device(reply.device_id).unwrap();
+            assert_eq!((device.tenant, device.group), (tenant, group));
+            assert_eq!(
+                reply.policy_head.map(|h| (h.version, h.bundle_hash)),
+                advertised.then_some((3, hash))
+            );
+            assert_eq!(r.json().get("policy_head").is_some(), advertised);
+            if advertised {
+                let chain = reply
+                    .chain
+                    .iter()
+                    .map(|cert| cert.as_bytes().to_vec())
+                    .collect();
+                let mtls = client(&env, Some((chain, &pkcs8)));
+                let bytes = grpc_client(&mtls, env.agent)
+                    .await
+                    .get_policy(palisade_proto::comms::grpc::PolicyRequest {})
+                    .await
+                    .unwrap()
+                    .into_inner()
+                    .envelope;
+                let envelope = palisade_proto::policy_bundle::envelope::Envelope::decode(
+                    &bytes,
+                    &BundleLimits::DEFAULT,
+                )
+                .unwrap();
+                assert_eq!(content_hash(envelope.payload()), hash);
+            }
+        }
+    }
+    env.running.shutdown().await;
+}
+
+#[tokio::test]
 async fn a_device_enrols_checks_in_and_is_refused_once_revoked() {
     let env = start().await;
     let (key, pkcs8) = LeafKey::generate().unwrap();

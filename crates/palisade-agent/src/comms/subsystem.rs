@@ -47,7 +47,7 @@ pub struct CommsSubsystem {
     native: Option<Arc<crate::eventlog::reconcile::windows::Probe>>,
     config: CommsConfig,
     diagnostics_config: crate::config::LoadedConfig,
-    protector: ProtectorFactory,
+    protector: Arc<dyn Fn() -> std::io::Result<Box<dyn Protector>> + Send + Sync>,
     clock: Arc<dyn Clock + Send + Sync>,
     hostname: String,
     trust: Option<SharedTrust>,
@@ -100,7 +100,7 @@ impl CommsSubsystem {
             native: None,
             config,
             diagnostics_config: Default::default(),
-            protector,
+            protector: protector.into(),
             clock,
             hostname,
             trust: None,
@@ -180,8 +180,30 @@ impl CommsSubsystem {
     /// its status in check-in health (#61, #451).
     #[must_use]
     pub fn with_enrolling_cache(mut self, cache: Arc<PolicyCache>) -> Self {
+        #[cfg(windows)]
+        Self::hold_registered_clone(
+            &cache,
+            &crate::image::DeviceBinding::installed(&self.config.data_dir),
+            self.policy_settings.enforcement_strategy,
+        );
         self.enrolling_cache = Some(cache);
         self
+    }
+
+    #[cfg(any(windows, test))]
+    pub(super) fn hold_registered_clone(
+        cache: &PolicyCache,
+        binding: &crate::image::DeviceBinding,
+        enforcement: crate::policy_cache::Enforcement,
+    ) {
+        if matches!(
+            binding.origin(),
+            Ok(Some(palisade_proto::comms::ImageOrigin::Template(_))) | Err(_)
+        ) {
+            // The policy worker can start before the enrolment worker. Never
+            // expose first-install audit while this clone awaits its own cache.
+            cache.storage_failed(enforcement);
+        }
     }
 
     /// Uses the host's install-time configuration and tenant support recipient.
@@ -346,41 +368,24 @@ impl CommsSubsystem {
         if ctx.cache.is_none()
             && let Some(cache) = self.enrolling_cache.clone()
         {
-            let record_protector = (self.protector)().map_err(StartError::Identity)?;
-            let cache_protector = (self.protector)().map_err(StartError::Identity)?;
+            let protector = Arc::clone(&self.protector);
             let encrypt_cache = self.encrypt_cache;
             let policy = self.policy_settings;
             let data_dir = self.config.data_dir.clone();
-            let target = palisade_proto::policy_bundle::Target {
-                tenant: identity.tenant,
-                scope: palisade_proto::policy_bundle::Scope::Group(identity.group),
-            };
+            let owner = crate::policy_cache::PolicyOwner::from(&identity);
             let trust = Arc::clone(&ctx.trust);
             let attach_cache = Arc::clone(&cache);
             let now = self.now();
             tokio::task::spawn_blocking(move || -> std::io::Result<()> {
-                let key = crate::tamper::keys::record_key(&data_dir, record_protector.as_ref())?;
-                let store = crate::policy_cache::PolicyStore::for_enrolment(
-                    &data_dir.join("policy"),
+                let setup = crate::policy_cache::CacheSetup::installed(
+                    &data_dir,
+                    owner,
+                    trust,
+                    policy,
                     encrypt_cache,
-                    cache_protector,
+                    Arc::clone(attach_cache.events()),
+                    protector.as_ref(),
                 )?;
-                let records = Box::new(crate::policy_cache::ProtectedRecordStore::for_enrolment(
-                    &data_dir.join("record"),
-                    record_protector,
-                )?);
-                let setup = crate::policy_cache::CacheSetup {
-                    target,
-                    store,
-                    records,
-                    key,
-                    verifier: Box::new(crate::policy_cache::SignedEnvelopes::new(trust)),
-                    facts: crate::policy_cache::AgentFacts::installed(policy.enforcement_strategy),
-                    events: Arc::clone(attach_cache.events()),
-                    mode: policy.effective_mode(),
-                    stale_after: policy.stale_after(),
-                    engine: palisade_policy::engine::EngineConfig::default(),
-                };
                 let report = attach_cache.attach(setup, now);
                 tracing::info!(
                     event = "policy.cache.attached",

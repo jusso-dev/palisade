@@ -37,6 +37,18 @@ pub const IDENTITY_FILE: &str = "identity.bin";
 /// The largest identity file read, in bytes.
 const MAX_IDENTITY: u64 = 512 * 1024;
 
+/// The pinned response's policy reference, scoped by the enclosing machine-sealed
+/// identity. Presence selects a private cache even if the server had no policy.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ClonePolicy {
+    pub(crate) head: Option<palisade_proto::comms::PolicyHead>,
+}
+
+pub(crate) fn clone_cache_dir(data: &Path, device: HostId) -> PathBuf {
+    data.join("policy/devices").join(device.0.to_string())
+}
+
 /// What enrolment produced.
 pub struct Identity {
     /// The device ID.
@@ -44,6 +56,7 @@ pub struct Identity {
     /// First certificate's issuance time (Unix seconds), captured at authenticated
     /// enrolment. Legacy identities have no trustworthy value after renewal.
     pub(super) enrolled_at_secs: Option<i64>,
+    pub(crate) clone_policy: Option<ClonePolicy>,
     /// The tenant.
     pub tenant: TenantId,
     /// The group.
@@ -114,6 +127,8 @@ struct Stored {
     device: HostId,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     enrolled_at_secs: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    clone_policy: Option<ClonePolicy>,
     tenant: TenantId,
     group: Uuid7,
     chain: Vec<Base64<{ palisade_proto::comms::MAX_CERT_DER }>>,
@@ -137,7 +152,7 @@ struct Stored {
 /// Reads and writes the sealed identity file.
 pub struct IdentityStore {
     path: PathBuf,
-    protector: Box<dyn Protector>,
+    pub(super) protector: Arc<dyn Protector>,
     binding: Option<crate::image::DeviceBinding>,
 }
 
@@ -159,7 +174,7 @@ impl IdentityStore {
     pub fn new(dir: &Path, protector: Box<dyn Protector>) -> Self {
         Self {
             path: dir.join(IDENTITY_FILE),
-            protector,
+            protector: protector.into(),
             #[cfg(windows)]
             binding: Some(crate::image::DeviceBinding::installed(dir)),
             #[cfg(not(windows))]
@@ -257,6 +272,7 @@ impl IdentityStore {
         Ok(Some(Identity {
             device: stored.device,
             enrolled_at_secs: stored.enrolled_at_secs,
+            clone_policy: stored.clone_policy,
             tenant: stored.tenant,
             group: stored.group,
             chain: stored.chain.into_iter().map(Base64::into_bytes).collect(),
@@ -313,6 +329,7 @@ impl IdentityStore {
             version: 1,
             device: identity.device,
             enrolled_at_secs: identity.enrolled_at_secs,
+            clone_policy: identity.clone_policy,
             tenant: identity.tenant,
             group: identity.group,
             chain: identity
@@ -434,6 +451,7 @@ pub(crate) mod tests {
         Identity {
             device: HostId(id),
             enrolled_at_secs: None,
+            clone_policy: None,
             tenant: TenantId(id),
             group: id,
             chain: vec![vec![1, 2, 3]],
@@ -453,7 +471,7 @@ pub(crate) mod tests {
     pub(crate) fn enrolled_store(dir: &Path) -> IdentityStore {
         let store = IdentityStore {
             path: dir.join(IDENTITY_FILE),
-            protector: Box::new(MemoryProtector::new().unwrap()),
+            protector: Arc::new(MemoryProtector::new().unwrap()),
             binding: None,
         };
         let (key, pkcs8) = LeafKey::generate().unwrap();

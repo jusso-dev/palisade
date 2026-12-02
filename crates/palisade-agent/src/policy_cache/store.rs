@@ -94,7 +94,7 @@ fn open_envelope(sealer: &Sealer, bytes: &[u8]) -> io::Result<Vec<u8>> {
 
 /// Lock shared by the administrative process and service. Closing the file
 /// releases the lock, including if the owner abruptly stops.
-pub(super) fn exclusive(dir: &Path, name: &str) -> io::Result<File> {
+pub(crate) fn exclusive(dir: &Path, name: &str) -> io::Result<File> {
     let file = OpenOptions::new()
         .create(true)
         .truncate(false)
@@ -107,6 +107,7 @@ pub(super) fn exclusive(dir: &Path, name: &str) -> io::Result<File> {
 /// The `active`, `previous` and `pending` files in one directory.
 #[derive(Debug, Clone)]
 pub struct PolicyStore {
+    pub(super) clone_policy: Option<crate::comms::identity::ClonePolicy>,
     dir: PathBuf,
     sealer: OnceLock<Arc<Sealer>>,
     enrolled_protector: Option<Arc<dyn Protector>>,
@@ -125,6 +126,7 @@ impl PolicyStore {
             dir,
             sealer: OnceLock::new(),
             enrolled_protector: None,
+            clone_policy: None,
         })
     }
 
@@ -187,6 +189,14 @@ impl PolicyStore {
             write_atomic(dir, &migrated, b"1")?;
         }
         Ok(store)
+    }
+
+    pub(crate) fn with_clone_policy(
+        mut self,
+        policy: Option<crate::comms::identity::ClonePolicy>,
+    ) -> Self {
+        self.clone_policy = policy;
+        self
     }
 
     /// The same store, sealing every cache file it writes and opening every
@@ -659,11 +669,25 @@ impl ProtectedRecordStore {
     ///
     /// Returns an error if the record directory cannot be prepared.
     pub fn for_enrolment(dir: &Path, protector: Box<dyn Protector>) -> io::Result<Self> {
+        Self::for_device(dir, protector, None)
+    }
+
+    pub(crate) fn for_device(
+        dir: &Path,
+        protector: Box<dyn Protector>,
+        device: Option<palisade_proto::events::HostId>,
+    ) -> io::Result<Self> {
+        #[cfg(not(windows))]
+        let _ = device;
         let first = FileSlot::new(dir.join("record.1"))?;
         let second = FileSlot::new(dir.join("record.2"))?;
         #[cfg(windows)]
         let mirror = {
-            let mirror = RegistrySlot::new(crate::bootstrap::SETTINGS_KEY, "PolicyRecord");
+            let value = device.map_or_else(
+                || "PolicyRecord".to_owned(),
+                |id| format!("PolicyRecord-{}", id.0),
+            );
+            let mirror = RegistrySlot::new(crate::bootstrap::SETTINGS_KEY, value);
             let _lock = exclusive(dir, "registry-migration.lock")?;
             let migrated = dir.join("registry-v1");
             if !migrated.try_exists()? {
@@ -739,7 +763,7 @@ impl RecordStore for ProtectedRecordStore {
 }
 
 /// Reads at most `limit` bytes of `path`. `Ok(None)` if it does not exist.
-pub(super) fn read_limited(path: &Path, limit: u64) -> io::Result<Option<Vec<u8>>> {
+pub(crate) fn read_limited(path: &Path, limit: u64) -> io::Result<Option<Vec<u8>>> {
     let file = match File::open(path) {
         Ok(file) => file,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),

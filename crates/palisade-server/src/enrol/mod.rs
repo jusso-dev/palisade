@@ -937,6 +937,7 @@ async fn escrow_key(
 async fn enrol(
     State(svc): State<Arc<EnrolService>>,
     Extension(Peer(peer)): Extension<Peer>,
+    headers: HeaderMap,
     body: Bytes,
 ) -> Response {
     let now = svc.clock.now();
@@ -1160,6 +1161,7 @@ async fn enrol(
     chain.extend(svc.authority.chain());
     let response = (|| {
         Some(EnrolResponse {
+            policy_head: None,
             device_id: device,
             tenant_id: record.tenant,
             group_id: record.group,
@@ -1196,6 +1198,23 @@ async fn enrol(
         event = "enrol.succeeded", device = %device.0, tenant = %record.tenant.0,
         group = %record.group, key_protection = ?payload.key_protection, %source, "device enrolled"
     );
+    let mut response = response;
+    if headers
+        .get(comms::ENROL_POLICY_HEADER)
+        .is_some_and(|v| v == "1")
+    {
+        // Admission has committed. An unavailable optional publication store must
+        // not lose the newly issued credential or the registration code use.
+        match svc.policy_head(record.tenant, record.group).await {
+            Ok(head) => {
+                response.policy_head = head.map(|(version, bundle_hash)| comms::PolicyHead {
+                    version,
+                    bundle_hash,
+                })
+            }
+            Err(error) => tracing::warn!(%error, "group policy head unavailable at enrolment"),
+        }
+    }
     json_response(&response)
 }
 

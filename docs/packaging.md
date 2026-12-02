@@ -412,23 +412,33 @@ file paths, hashes and location facts. If the linked template has that complete 
 server copies it into the clone's new generation and the agent uploads only local differences.
 If either side lacks an exact baseline, the agent sends a fresh full inventory.
 
-With independent machine protectors, a clone can enrol with its own device key but cannot load
-the registered template's policy. Pinned enrolment authenticates the clone's tenant, group and
-policy-signing trust. The signed bundle identifies its target, version, creation time and optional
-expiry. Even an unexpired bundle for the right group can have been superseded. The server advertises the current version and digest at check-in. Enrolment omits
-those values, and the clone cannot authenticate the template's rollback floor with its own
-protector. An install-time signed bootstrap config can select an inline policy, but its import
-does not provision a fresh policy reference for each future clone. The protected
-`data/record.key` therefore stays intact. Level 2 also protects the policy cache keyring.
+On fresh enrolment, a clone of a registered template requests the current group policy
+with the `Palisade-Enrol-Policy: 1` header. The pinned TLS reply carries the version and
+SHA-256 of the canonical payload published for the tenant and group assigned by the
+registration code. Older clients receive their original response shape.
 
-In the online service, if the policy subsystem starts before communications attaches the cache,
-its first decision can use first-install audit. When communications encounters the unreadable
-record key, it selects the built-in emergency policy and retries before sending any check-in.
-Under default layered enforcement, an ordinary executable allowed by the template can then be
-blocked. Under `native_only`, Palisade audits emergency decisions and the installed native policy
-handles enforcement. Portable tests cover five independent protectors and engine decisions. Windows
-Sysprep, real machine-scope DPAPI, the HKLM record mirror and native execution enforcement still
-require validation on separate generalised guests.
+The clone checks the image's signed `active` bundle against that reference, the issued
+identity's tenant and group, and the policy-signing keys in its verified trust set. If the
+image holds a superseded or encrypted bundle, the clone requests the full policy over mTLS
+with its own device certificate. A publication change between enrolment and retrieval can
+leave neither candidate matching. A missing reference, including a reply from an older
+server, also leaves the new cache empty. In both cases the clone uses emergency policy
+until authenticated check-in delivers a usable policy.
+
+A matching bundle enters the normal activation path before enrolment finishes. Standalone
+`--enrol`, service startup and offline policy inspection use the clone's encrypted cache
+under `data/policy/devices/<issued-device-id>/`. Its record key, keyring and rollback
+records belong to that clone. Windows mirrors its rollback record in the `PolicyRecord-<issued-device-id>`
+registry value. Restart uses the existing records. Later check-ins can advance the floor.
+An already enrolled device keeps the cache selected by its stored identity.
+
+While online startup waits to attach the registered clone's cache, layered enforcement uses
+emergency policy. With `native_only`, the installed native policy enforces during that interval.
+
+Native qualification still requires five Windows guests generalised with Sysprep. Capture each
+guest's first pre-check-in allow and block, first reported group policy version and digest, and
+a restart that refuses an older signed version. Include a level-2 template and verify independent
+machine-scope DPAPI keys, the per-device HKLM mirror and the effective native enforcement mode.
 
 At every start the agent decides its identity state (`image::identity_state`):
 

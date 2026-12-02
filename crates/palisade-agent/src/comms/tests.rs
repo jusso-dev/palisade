@@ -196,6 +196,7 @@ struct State {
     /// Device ID → (serial, key hash, revoked).
     devices: BTreeMap<HostId, (Vec<u8>, Sha256Hex, bool)>,
     enrol_validity: Option<Validity>,
+    enrol_group: Option<palisade_proto::events::Uuid7>,
     renew_validities: std::collections::VecDeque<Validity>,
     server_time: Option<Timestamp>,
     renewals: u32,
@@ -204,6 +205,7 @@ struct State {
     trust_version: u64,
     /// The policy envelope and version published for the device.
     policy: Option<(u64, Sha256Hex, Vec<u8>)>,
+    policy_fetches: usize,
     /// Enrolments seen.
     enrolments: u32,
     /// Device facts from the most recent enrolment request.
@@ -378,7 +380,19 @@ async fn serve(listener: TcpListener, config: Arc<ArcSwap<ServerConfig>>, server
                     }
                 }
             }
-            let (status, ctype, out, retry_after) = server.reply(&line, body, cert.as_deref());
+            let (status, ctype, out, retry_after) = if line.starts_with("POST /v1/enrol ") {
+                let head = String::from_utf8_lossy(&buf[..head_end]);
+                let requested = head.lines().any(|line| {
+                    line.split_once(':').is_some_and(|(k, v)| {
+                        k.eq_ignore_ascii_case(palisade_proto::comms::ENROL_POLICY_HEADER)
+                            && v.trim() == "1"
+                    })
+                });
+                let (status, ctype, out) = server.enrol(body, requested);
+                (status, ctype, out, None)
+            } else {
+                server.reply(&line, body, cert.as_deref())
+            };
             if line.starts_with("POST /v1/events ")
                 && server.state.lock().unwrap().withhold_event_ack
             {
@@ -436,7 +450,7 @@ impl Server {
 
     fn handle(&self, line: &str, body: &[u8], cert: Option<&[u8]>) -> (u16, &'static str, Vec<u8>) {
         match line {
-            l if l.starts_with("POST /v1/enrol ") => self.enrol(body),
+            l if l.starts_with("POST /v1/enrol ") => self.enrol(body, false),
             l if l.starts_with("POST /v1/renew ") => self.renew(body, cert),
             l if l.starts_with("POST /v1/checkin ") => {
                 if !self.known(cert) {
@@ -511,7 +525,9 @@ impl Server {
                 if !self.known(cert) {
                     return problem(403, ErrorCode::DeviceRejected);
                 }
-                match &self.state.lock().unwrap().policy {
+                let mut state = self.state.lock().unwrap();
+                state.policy_fetches += 1;
+                match &state.policy {
                     Some(p) => (200, "application/octet-stream", p.2.clone()),
                     None => problem(404, ErrorCode::NotFound),
                 }
@@ -794,7 +810,7 @@ impl Server {
         })
     }
 
-    fn enrol(&self, body: &[u8]) -> (u16, &'static str, Vec<u8>) {
+    fn enrol(&self, body: &[u8], policy_requested: bool) -> (u16, &'static str, Vec<u8>) {
         let Ok(request) = serde_json::from_slice::<EnrolRequest>(body) else {
             return problem(400, ErrorCode::BadRequest);
         };
@@ -826,11 +842,23 @@ impl Server {
             device,
             (cert.serial().to_vec(), spki_sha256(key.spki_der()), false),
         );
+        let policy_head =
+            s.policy
+                .as_ref()
+                .filter(|_| policy_requested)
+                .map(
+                    |(version, bundle_hash, _)| palisade_proto::comms::PolicyHead {
+                        version: *version,
+                        bundle_hash: *bundle_hash,
+                    },
+                );
+        let group_id = s.enrol_group.unwrap_or_else(|| uuid(GROUP));
         drop(s);
         let reply = EnrolResponse {
+            policy_head,
             device_id: device,
             tenant_id: tenant,
-            group_id: uuid(GROUP),
+            group_id,
             chain: BoundedVec::new(vec![
                 Base64::new(cert.der().to_vec()).unwrap(),
                 Base64::new(self.pki.issuing.der().to_vec()).unwrap(),
@@ -1453,13 +1481,12 @@ async fn sealed_image_enrols_five_distinct_clones_and_recovers_their_identity() 
 // Its portability must be measured in separate generalised guests.
 #[cfg(not(windows))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn sealed_image_with_foreign_record_key_uses_builtin_policy_before_checkin() {
+async fn sealed_image_seeds_five_machine_owned_caches_before_checkin() {
     use crate::image::{self, DeviceBinding};
-    use crate::policy_cache::{BoundedSink, PolicyCacheSubsystem, tests::decide};
-    use crate::subsystem::{Subsystem, SubsystemContext};
+    use crate::policy_cache::{BoundedSink, tests::decide};
     use palisade_policy::decision::Outcome;
     use palisade_proto::policy_bundle::select::Load;
-    use std::{collections::BTreeSet, fs, time::Duration};
+    use std::{collections::BTreeSet, fs};
 
     let env = start("ABCDEFGHJKMN").await;
     let root = data_dir("protected-clone");
@@ -1488,11 +1515,11 @@ async fn sealed_image_with_foreign_record_key_uses_builtin_policy_before_checkin
     let machine = Machine(Arc::new(MemoryProtector::new().unwrap()));
     let template_service = service(config(&original), machine.clone(), cache());
     let ctx = template_service.start().await.unwrap();
-    let identity = IdentityStore::new(&data, Box::new(machine))
+    let identity = IdentityStore::new(&data, Box::new(machine.clone()))
         .load()
         .unwrap()
         .unwrap();
-    let (_, envelope) = policy_envelope_for(
+    let (hash, envelope) = policy_envelope_for(
         &env.server.pki,
         12,
         palisade_policy::bundle::TargetScope::Group(identity.group),
@@ -1513,32 +1540,109 @@ async fn sealed_image_with_foreign_record_key_uses_builtin_policy_before_checkin
     assert!(!data.join(identity::IDENTITY_FILE).exists());
     let mut devices = BTreeSet::from([identity.device]);
     let mut protector_probes = Vec::<Vec<u8>>::new();
-    for i in 0..5 {
-        let name = format!("clone-{i}");
+    let (new_hash, new_envelope) = policy_envelope_for(
+        &env.server.pki,
+        13,
+        palisade_policy::bundle::TargetScope::Group(identity.group),
+        |_| {},
+    );
+    let other_group = uuid(DEVICE);
+    let (other_hash, other_envelope) = policy_envelope_for(
+        &env.server.pki,
+        12,
+        palisade_policy::bundle::TargetScope::Group(other_group),
+        |doc| {
+            use palisade_policy::test_util::{RuleBuilder, hash};
+            doc.rule_sets[0].rules = vec![RuleBuilder::allow(1, hash('b')).build()];
+        },
+    );
+    #[derive(Clone, Copy, PartialEq, Debug)]
+    enum Case {
+        Image,
+        Encrypted,
+        Superseded,
+        StaleDownload,
+        WrongGroup,
+        Missing,
+        WrongDigest,
+        Reassigned,
+    }
+    use Case::*;
+    let cases = [
+        Image,
+        Image,
+        Image,
+        Image,
+        Encrypted,
+        Superseded,
+        StaleDownload,
+        WrongGroup,
+        Missing,
+        WrongDigest,
+        Reassigned,
+    ];
+    for (i, case) in cases.into_iter().enumerate() {
+        let issued_group = if case == Reassigned {
+            other_group
+        } else {
+            identity.group
+        };
+        {
+            let mut server = env.server.state.lock().unwrap();
+            server.enrol_group = Some(issued_group);
+            server.policy = match case {
+                Image | Encrypted => Some((12, hash, envelope.clone())),
+                Superseded => Some((13, new_hash, new_envelope.clone())),
+                StaleDownload => Some((13, new_hash, envelope.clone())),
+                WrongGroup | Reassigned => Some((12, other_hash, other_envelope.clone())),
+                Missing => None,
+                WrongDigest => Some((12, new_hash, envelope.clone())),
+            };
+        }
+        let name = format!("clone-{i}-{case:?}");
         let child = root.join(&name);
         let child_config = config(&child);
         copy_image_fixture(&original, &child);
+        if case == Encrypted {
+            // The captured level-2 cache can only open on the template.
+            crate::policy_cache::PolicyStore::for_enrolment(
+                &child_config.data_dir.join("policy"),
+                true,
+                Box::new(machine.clone()),
+            )
+            .unwrap();
+        }
+        let prior_gets = env.server.state.lock().unwrap().policy_fetches;
         let child_machine = Machine(Arc::new(MemoryProtector::new().unwrap()));
         // Each simulated machine has its own protection boundary.
         for probe in &protector_probes {
             assert!(child_machine.unprotect(probe, b"clone-test").is_err());
         }
         protector_probes.push(child_machine.protect(b"probe", b"clone-test").unwrap());
-        let store = IdentityStore::new(&child_config.data_dir, Box::new(child_machine.clone()))
-            .with_binding(DeviceBinding::new(&child, &image_registry(&name)));
-        let (enrolled, _) = load_or_enrol_with_store(
-            &child_config,
-            store,
-            device_facts(&name).unwrap(),
-            now(),
-            &key_provider::SoftwareKeyProvider,
-        )
-        .await
-        .unwrap();
+        let enrol_child = || {
+            load_or_enrol_with_store(
+                &child_config,
+                IdentityStore::new(&child_config.data_dir, Box::new(child_machine.clone()))
+                    .with_binding(DeviceBinding::new(&child, &image_registry(&name))),
+                device_facts(&name).unwrap(),
+                now(),
+                &key_provider::SoftwareKeyProvider,
+            )
+        };
+        let (enrolled, _) = if i == 0 {
+            let (cli, service) = tokio::join!(enrol_child(), enrol_child());
+            let cli = cli.unwrap();
+            assert_eq!(cli.0.device, service.unwrap().0.device);
+            cli
+        } else {
+            enrol_child().await.unwrap()
+        };
+        let gets = env.server.state.lock().unwrap().policy_fetches - prior_gets;
+        assert_eq!(gets, usize::from(!matches!(case, Image | Missing)));
         assert!(devices.insert(enrolled.device));
         assert_eq!(
             (enrolled.tenant, enrolled.group),
-            (identity.tenant, identity.group)
+            (identity.tenant, issued_group)
         );
         let retained_key = child_config
             .data_dir
@@ -1548,45 +1652,101 @@ async fn sealed_image_with_foreign_record_key_uses_builtin_policy_before_checkin
             crate::tamper::keys::record_key(&child_config.data_dir, &child_machine).unwrap_err();
         assert_eq!(key_error.kind(), std::io::ErrorKind::InvalidData);
 
-        // Online host ordering where the policy subsystem is ready before comms.
-        let child_cache = cache();
-        let policy =
-            PolicyCacheSubsystem::new(child_cache.clone(), Arc::new(crate::platform::SystemClock));
-        let (policy_ctx, policy_control) = SubsystemContext::for_test();
-        let policy_worker = tokio::spawn(Arc::new(policy).run(policy_ctx));
-        policy_control.wait_ready().await;
-        let first = child_cache.current();
-        assert_eq!(first.load(), Load::FirstInstall);
-        assert_eq!(decide(&first, 'f').0, Outcome::AllowedAudit);
-
-        let child_service = Arc::new(service(child_config, child_machine, child_cache.clone()));
-        let (comms_ctx, stop_comms) = crate::subsystem::test_context("comms");
-        let comms_worker = tokio::spawn(child_service.clone().run(comms_ctx));
-        let failure =
-            crate::subsystem::Health::Degraded(StartError::Identity(key_error).to_string());
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while child_service.health() != failure {
-                tokio::time::sleep(Duration::from_millis(10)).await;
+        let inspect = || {
+            crate::admin::open_configured_policy_cache_with_protector(
+                Some(&child_config.data_dir),
+                now(),
+                &Default::default(),
+                &|| Ok(Box::new(child_machine.clone())),
+            )
+            .unwrap()
+        };
+        // A second process can decide immediately after standalone enrolment.
+        let offline = inspect();
+        let service_cache = cache();
+        subsystem::CommsSubsystem::hold_registered_clone(
+            &service_cache,
+            &DeviceBinding::new(&child, &image_registry(&name)),
+            Default::default(),
+        );
+        assert_eq!(service_cache.load_startup(now()).load, Load::Emergency);
+        let prior_reports = env.server.state.lock().unwrap().check_ins.len();
+        let service = service(
+            child_config.clone(),
+            child_machine.clone(),
+            service_cache.clone(),
+        );
+        let mut ctx = service.start().await.unwrap();
+        for policies in [&offline, service_cache.as_ref()] {
+            let active = policies.current();
+            match case {
+                Image | Encrypted | Superseded => {
+                    assert_eq!(
+                        active.bundle_sha256(),
+                        Some(if case == Superseded { new_hash } else { hash })
+                    );
+                    assert_eq!(decide(&active, 'a').0, Outcome::Allowed);
+                    assert_eq!(decide(&active, 'f').0, Outcome::Blocked);
+                }
+                Reassigned => {
+                    assert_eq!(active.bundle_sha256(), Some(other_hash));
+                    assert_eq!(decide(&active, 'b').0, Outcome::Allowed);
+                    assert_eq!(decide(&active, 'a').0, Outcome::Blocked);
+                }
+                _ => {
+                    assert_eq!(active.load(), Load::Emergency);
+                    assert_eq!(decide(&active, 'a').0, Outcome::Blocked);
+                }
             }
-        })
-        .await
-        .unwrap();
-        let emergency = child_cache.current();
-        assert_eq!(emergency.load(), Load::Emergency);
-        assert!(emergency.bundle_sha256().is_none());
-        assert_eq!(decide(&emergency, 'a').0, Outcome::Blocked);
-        assert_eq!(decide(&emergency, 'f').0, Outcome::Blocked);
-        stop_comms();
-        comms_worker.await.unwrap().unwrap();
-        policy_control.stop();
-        policy_worker.await.unwrap().unwrap();
+        }
+        assert_eq!(
+            env.server.state.lock().unwrap().check_ins.len(),
+            prior_reports
+        );
+        if matches!(case, Image | Encrypted) {
+            assert!(matches!(ctx.round(now()).await, Round::Ok { .. }));
+            {
+                let server = env.server.state.lock().unwrap();
+                assert_eq!(server.check_ins.len(), prior_reports + 1);
+                assert_eq!(server.check_ins.last().unwrap().bundle_hash, Some(hash));
+            }
+            // Activating a newer version survives restart. Neither the saved
+            // enrolment response nor the still-present template resets the floor.
+            offline.activate(&new_envelope, now()).unwrap();
+            let restarted = inspect();
+            assert_eq!(restarted.current().policy_version(), 13);
+            assert!(restarted.activate(&envelope, now()).is_err());
+            let owner = identity::clone_cache_dir(&child_config.data_dir, enrolled.device);
+            let record_key = fs::read(owner.join(crate::tamper::keys::RECORD_KEY_FILE)).unwrap();
+            assert!(
+                child_machine
+                    .unprotect(&record_key, crate::tamper::keys::RECORD_KEY_PURPOSE)
+                    .is_ok()
+            );
+            assert!(record_key != inherited);
+            let ciphertext = fs::read(owner.join("policy/active")).unwrap();
+            assert!(ciphertext.starts_with(b"PLCE"));
+            if case == Encrypted {
+                fs::remove_file(owner.join(crate::tamper::keys::RECORD_KEY_FILE)).unwrap();
+                assert!(service.start().await.is_err());
+                assert!(!owner.join(crate::tamper::keys::RECORD_KEY_FILE).exists());
+            }
+        }
+        if case == StaleDownload {
+            assert!(offline.activate(&envelope, now()).is_err());
+        }
         assert!(fs::read(retained_key).unwrap() == inherited);
-        assert!(env.server.state.lock().unwrap().check_ins.is_empty());
+        if case == WrongDigest {
+            assert!(offline.activate(&envelope, now()).is_err());
+            env.server.state.lock().unwrap().policy = Some((13, new_hash, new_envelope.clone()));
+            assert!(matches!(ctx.round(now()).await, Round::Ok { .. }));
+            assert_eq!(service_cache.current().bundle_sha256(), Some(new_hash));
+        }
     }
     let state = env.server.state.lock().unwrap();
-    assert_eq!(state.enrolments, 6);
+    assert_eq!(state.enrolments, u32::try_from(cases.len()).unwrap() + 1);
     let public_keys: BTreeSet<_> = state.devices.values().map(|(_, key, _)| *key).collect();
-    assert_eq!(public_keys.len(), 6);
+    assert_eq!(public_keys.len(), cases.len() + 1);
     drop(state);
     fs::remove_dir_all(root).unwrap();
 }
@@ -1785,6 +1945,7 @@ fn a_tampered_reply_is_refused_before_anything_is_stored() {
     )
     .unwrap();
     let reply = |chain: Vec<Vec<u8>>, root: Vec<u8>| EnrolResponse {
+        policy_head: None,
         device_id: HostId(uuid(DEVICE)),
         tenant_id: TenantId(uuid(TENANT)),
         group_id: uuid(GROUP),

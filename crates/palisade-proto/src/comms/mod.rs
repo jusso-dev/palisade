@@ -494,10 +494,26 @@ impl EnrolRequest {
     }
 }
 
+/// Opt in to the group policy reference on a pinned enrolment connection.
+pub const ENROL_POLICY_HEADER: &str = "palisade-enrol-policy";
+
+/// Current canonical policy for the group assigned in the same enrolment response.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PolicyHead {
+    /// Published version, monotonic within this tenant and group.
+    pub version: u64,
+    /// SHA-256 of the canonical signed payload.
+    pub bundle_hash: Sha256Hex,
+}
+
 /// The reply to a successful enrolment.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EnrolResponse {
+    /// Present only for clients that request the current group policy reference.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy_head: Option<PolicyHead>,
     /// The ID the server assigned to this device: the certificate's common
     /// name.
     pub device_id: HostId,

@@ -111,6 +111,74 @@ pub struct CacheSetup {
     pub engine: EngineConfig,
 }
 
+/// Storage ownership and signed bundle scope from an enrolled identity or offline anchor.
+#[derive(Clone, Copy)]
+pub(crate) struct PolicyOwner {
+    pub(crate) target: Target,
+    pub(crate) clone: Option<(
+        palisade_proto::events::HostId,
+        crate::comms::identity::ClonePolicy,
+    )>,
+}
+
+impl From<&crate::comms::identity::Identity> for PolicyOwner {
+    fn from(id: &crate::comms::identity::Identity) -> Self {
+        Self {
+            target: Target {
+                tenant: id.tenant,
+                scope: palisade_proto::policy_bundle::Scope::Group(id.group),
+            },
+            clone: id.clone_policy.map(|policy| (id.device, policy)),
+        }
+    }
+}
+
+impl CacheSetup {
+    pub(crate) fn installed(
+        data: &std::path::Path,
+        owner: PolicyOwner,
+        trust: SharedTrust,
+        config: crate::config::PolicyConfig,
+        encrypt: bool,
+        events: Arc<dyn PolicyEventSink>,
+        protector: &dyn Fn() -> std::io::Result<Box<dyn Protector>>,
+    ) -> std::io::Result<Self> {
+        let dir = owner.clone.map_or_else(
+            || data.to_owned(),
+            |(id, _)| crate::comms::identity::clone_cache_dir(data, id),
+        );
+        let record_protector = protector()?;
+        let key = if owner.clone.is_some() {
+            crate::tamper::keys::existing_record_key(&dir, record_protector.as_ref())?
+        } else {
+            crate::tamper::keys::record_key(&dir, record_protector.as_ref())?
+        };
+        let store = PolicyStore::for_enrolment(
+            &dir.join("policy"),
+            encrypt || owner.clone.is_some(),
+            protector()?,
+        )?
+        .with_clone_policy(owner.clone.map(|(_, policy)| policy));
+        let records = ProtectedRecordStore::for_device(
+            &dir.join("record"),
+            record_protector,
+            owner.clone.map(|(id, _)| id),
+        )?;
+        Ok(Self {
+            target: owner.target,
+            store,
+            records: Box::new(records),
+            key,
+            verifier: Box::new(SignedEnvelopes::new(trust)),
+            facts: AgentFacts::installed(config.enforcement_strategy),
+            mode: config.effective_mode(),
+            stale_after: config.stale_after(),
+            events,
+            engine: EngineConfig::default(),
+        })
+    }
+}
+
 /// The policy that decides, with what is known about it.
 #[derive(Debug)]
 pub struct Active {
@@ -742,12 +810,8 @@ impl PolicyCache {
         {
             return false;
         }
-        let mut candidate = Candidate::from_bytes(
-            Arc::from(active),
-            &*setup.verifier,
-            now,
-            EffectiveMode::ENFORCE,
-        );
+        let mut candidate =
+            Candidate::from_bytes(Arc::from(active), setup, now, EffectiveMode::ENFORCE);
         matches!(select::pending(candidate.examination.examined, setup.target, known,
             state.loadable_active, EffectiveMode::ENFORCE),
             Ok(PendingOutcome::Activate(plan)) if plan.bundle.version > known.floor())
@@ -777,14 +841,14 @@ impl PolicyCache {
                 Some(Err(()))
             }
         };
-        let examine = |read| Candidate::examine(read, &*setup.verifier, now, setup.mode);
+        let examine = |read| Candidate::examine(read, setup, now, setup.mode);
         let mut active = examine(read(CacheFile::Active));
         let mut previous = examine(read(CacheFile::Previous));
 
         // Decode only what `select` chose. A bundle that does not decode,
         // validate or compile is refused as unsupported, and the choice is
         // made again; each round refuses one more file, so this ends.
-        let (selection, chosen) = loop {
+        let (mut selection, chosen) = loop {
             let selection = select::startup(&Startup {
                 target: setup.target,
                 record: &record,
@@ -806,6 +870,11 @@ impl PolicyCache {
             }
         };
 
+        if selection.load == Load::FirstInstall && setup.store.clone_policy.is_some() {
+            selection.load = Load::Emergency;
+            selection.findings.push(Finding::EmergencyLoaded);
+            selection.rapid_check_in = true;
+        }
         if selection.rewrite_record
             && let Err(e) = setup.records.write(&selection.record.seal(&setup.key))
         {
@@ -898,8 +967,7 @@ impl PolicyCache {
         file: &[u8],
         now: Timestamp,
     ) -> Result<Activated, ActivateError> {
-        let mut candidate =
-            Candidate::from_bytes(Arc::from(file), &*setup.verifier, now, setup.mode);
+        let mut candidate = Candidate::from_bytes(Arc::from(file), setup, now, setup.mode);
         // Step 1: every check, then the version against the floor and the
         // running `active`.
         let plan = match select::pending(
@@ -1177,12 +1245,12 @@ struct Candidate {
 impl Candidate {
     fn examine(
         read: Option<Result<Arc<[u8]>, ()>>,
-        verifier: &dyn EnvelopeVerifier,
+        setup: &CacheSetup,
         now: Timestamp,
         mode: EffectiveMode,
     ) -> Option<Self> {
         Some(match read? {
-            Ok(file) => Self::from_bytes(file, verifier, now, mode),
+            Ok(file) => Self::from_bytes(file, setup, now, mode),
             Err(()) => Self {
                 file: None,
                 examination: Examination::UNREADABLE,
@@ -1192,11 +1260,23 @@ impl Candidate {
 
     fn from_bytes(
         file: Arc<[u8]>,
-        verifier: &dyn EnvelopeVerifier,
+        setup: &CacheSetup,
         now: Timestamp,
         mode: EffectiveMode,
     ) -> Self {
-        let examination = verifier.examine(&file, now, mode);
+        let mut examination = setup.verifier.examine(&file, now, mode);
+        if let Some(head) = setup.store.clone_policy.and_then(|policy| policy.head)
+            && let Examined::Parsed {
+                meta,
+                signature_valid,
+                ..
+            } = examination.examined
+            && (meta.version < head.version
+                || (meta.version == head.version
+                    && (meta.sha256 != head.bundle_hash || !signature_valid)))
+        {
+            examination = Examination::UNREADABLE;
+        }
         Self {
             file: Some(file),
             examination,

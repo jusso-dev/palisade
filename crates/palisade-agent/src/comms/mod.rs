@@ -24,6 +24,7 @@
 #![forbid(unsafe_code)]
 
 pub mod checkin;
+mod clone_policy;
 pub mod deregister;
 pub mod enrol;
 pub mod events;
@@ -387,17 +388,55 @@ async fn load_or_enrol_with_store(
     now: Timestamp,
     provider: &dyn key_provider::DeviceKeyProvider,
 ) -> Result<(Identity, IdentityStore), StartError> {
+    let origin = store.image_origin();
+    // Service startup and standalone --enrol can race on a clone's first boot.
+    // Serialise the claim before either process can consume its registration code.
+    let _claim = if matches!(
+        &origin,
+        Ok(Some(palisade_proto::comms::ImageOrigin::Template(_)))
+    ) {
+        let dir = config.data_dir.clone();
+        Some(
+            tokio::task::spawn_blocking(move || {
+                std::fs::create_dir_all(&dir)?;
+                crate::policy_cache::store::exclusive(&dir, "clone-enrol.lock")
+            })
+            .await
+            .map_err(|e| StartError::Identity(std::io::Error::other(e)))?
+            .map_err(StartError::Identity)?,
+        )
+    } else {
+        None
+    };
     if let Some(identity) = store.prepare_enrol().map_err(StartError::Identity)? {
         store.finish_enrol().map_err(StartError::Identity)?;
         return Ok((identity, store));
     }
     let enrol = config.enrol.as_ref().ok_or(StartError::NotEnrolled)?;
-    let (identity, material) = enrol::enrol_with_provider(enrol, facts, now, provider)
-        .await
-        .map_err(StartError::Enrol)?;
+    let origin = origin.map_err(StartError::Identity)?;
+    let (mut identity, material, head) =
+        enrol::enrol_with_policy_head(enrol, facts, now, provider, origin)
+            .await
+            .map_err(StartError::Enrol)?;
+    let template = match origin {
+        Some(palisade_proto::comms::ImageOrigin::Template(id)) => Some(id),
+        _ => None,
+    };
+    if template.is_some() {
+        identity.clone_policy = Some(identity::ClonePolicy { head });
+        clone_policy::reserve(&config.data_dir, identity.device, store.protector.as_ref())
+            .map_err(StartError::Identity)?;
+    }
     store
         .save_material(&identity, &material)
         .map_err(StartError::Identity)?;
+    // Persist issuance before the optional fetch. A crash leaves the same
+    // credential and an emergency cache that can recover at normal check-in.
+    if let Some(template) = template
+        && let Err(error) = clone_policy::seed(config, &identity, template, &store, now).await
+    {
+        tracing::warn!(%error, "policy seed unavailable; preserving the issued clone identity");
+    }
     store.finish_enrol().map_err(StartError::Identity)?;
     tracing::info!(
         event = "enrol.succeeded",
@@ -470,6 +509,27 @@ pub fn context(
     )
 }
 
+fn enrolled_client(
+    identity: &Identity,
+    config: &CommsConfig,
+    trust: SharedTrust,
+) -> Result<(Client, tls::SharedClientIdentity), StartError> {
+    let endpoint = Endpoint::parse(&identity.checkin_url).map_err(StartError::BadIdentity)?;
+    let shared_cert =
+        tls::SharedClientIdentity::new_device(identity.chain.clone(), identity.key.clone());
+    let tls_opts = tls::TlsOptions {
+        crypto_profile: config.crypto_profile,
+        trust_mode: config.trust_mode,
+        os_roots: None,
+    };
+    let tls = tls::enrolled_config_with_options(trust, shared_cert.clone(), &tls_opts)
+        .map_err(StartError::BadIdentity)?;
+    Ok((
+        Client::new(endpoint, tls, config.proxy.clone()).with_bypass(config.no_proxy.clone()),
+        shared_cert,
+    ))
+}
+
 fn context_with_environment(
     identity: &Identity,
     store: IdentityStore,
@@ -480,7 +540,6 @@ fn context_with_environment(
     environment: Box<dyn palisade_core::platform::Environment + Send + Sync>,
 ) -> Result<CheckInContext, StartError> {
     let (anchor, set) = anchor_of(identity, now)?;
-    let endpoint = Endpoint::parse(&identity.checkin_url).map_err(StartError::BadIdentity)?;
     let trust = match trust {
         Some(t) => {
             t.store(Arc::new(set));
@@ -488,15 +547,7 @@ fn context_with_environment(
         }
         None => Arc::new(ArcSwap::from_pointee(set)),
     };
-    let shared_cert =
-        tls::SharedClientIdentity::new_device(identity.chain.clone(), identity.key.clone());
-    let tls_opts = tls::TlsOptions {
-        crypto_profile: config.crypto_profile,
-        trust_mode: config.trust_mode,
-        os_roots: None,
-    };
-    let tls = tls::enrolled_config_with_options(trust.clone(), shared_cert.clone(), &tls_opts)
-        .map_err(StartError::BadIdentity)?;
+    let (client, shared_cert) = enrolled_client(identity, config, trust.clone())?;
     let store = Arc::new(store);
     let renew_store = Arc::clone(&store);
     let mut previous_trust = identity.trust_set.clone();
@@ -504,13 +555,13 @@ fn context_with_environment(
         tracing::warn!(error=%e,"cannot read clone provenance");
         None
     });
-    let client = Client::new(endpoint, tls, config.proxy.clone())
-        .with_bypass(config.no_proxy.clone())
-        .with_image_origin(origin)
-        .with_event_owner(crate::pipeline::core::EventOwner {
-            tenant: identity.tenant,
-            device: identity.device,
-        });
+    let client =
+        client
+            .with_image_origin(origin)
+            .with_event_owner(crate::pipeline::core::EventOwner {
+                tenant: identity.tenant,
+                device: identity.device,
+            });
     Ok(CheckInContext {
         client,
         anchor,

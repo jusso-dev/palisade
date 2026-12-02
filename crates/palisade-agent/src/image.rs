@@ -9,9 +9,8 @@
 //! - removed: the files in [`PER_DEVICE_FILES`] (the stored enrolment
 //!   token, device key, certificate and ID) and the folders in
 //!   [`PER_DEVICE_DIRS`] (the event spool);
-//! - kept: the policy cache, so a clone enforces the image's policy before
-//!   its first check-in, the inventory and its caches, as the template's
-//!   baseline, the install-time settings, and the logs;
+//! - kept: the signed policy candidate that a registered clone checks against
+//!   its enrolment response, the inventory and its caches, install settings and logs;
 //! - written: [`SEAL_FILE`], recording the machine GUID the OS had when
 //!   the image was sealed.
 //!
