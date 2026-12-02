@@ -456,6 +456,7 @@ fn journal_requests_live_checks_only_for_the_candidate_and_retries_failures() {
         to_version: env!("CARGO_PKG_VERSION").parse().unwrap(),
         staged_msi: dir.join("candidate.msi"),
         rollout: None,
+        rollback_manifest: None,
         package_sha256: Sha256Hex::from_bytes([1; 32]),
         started_at: started,
         phase: TransactionPhase::Installing,
