@@ -13,6 +13,7 @@ use crate::{
 /// Usage text printed by `--help` and after a usage error.
 pub const USAGE: &str = "\
 Usage: palisade-agent (--console | --service) [--config <path>]
+       palisade-agent --enrol --server <url> --code-file <path|-> [--ca-pin <pin>] [--trust <mode>] [--crypto-profile <profile>] [--data-dir <path>] [--config <path>] [--json]
        palisade-agent --simulate [--scenario <path>]
        palisade-agent --stash-enroll-token=<token>
        palisade-agent --stash-proxy-auth=<user>:<pass>
@@ -99,6 +100,8 @@ pub enum Mode {
     Console,
     /// Run under the Windows service control manager.
     Service,
+    /// Enrol this device with a server using a code file or stdin (#223).
+    Enrol,
     /// Replay a scenario on the mock platform (feature `test-util`).
     Simulate,
     /// Print usage and exit.
@@ -137,6 +140,24 @@ pub enum Mode {
     SupportBundle,
 }
 
+/// Parameters for [`Mode::Enrol`]. Never carries a raw registration code on
+/// the command line (#223, #227).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EnrolCliArgs {
+    /// Server HTTPS URL (`--server <URL>`).
+    pub server: Option<String>,
+    /// File containing the registration code, or `-` for standard input (`--code-file`).
+    pub code_file: Option<PathBuf>,
+    /// Optional CA pin (`sha256/<hex>`). Falls back to `PALISADE_CA_PIN`.
+    pub ca_pin: Option<String>,
+    /// Optional TLS crypto profile (`default` | `asd-strict`).
+    pub crypto_profile: Option<crate::comms::tls::CryptoProfile>,
+    /// Optional server trust mode (`pinned` | `pinned+os`).
+    pub trust_mode: Option<crate::comms::tls::TrustMode>,
+    /// Optional override for the agent identity data directory.
+    pub data_dir: Option<PathBuf>,
+}
+
 /// Parsed command line.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Args {
@@ -159,8 +180,10 @@ pub struct Args {
     pub bundle: Option<PathBuf>,
     /// User identity for a hypothetical file explanation.
     pub user: Option<Sid>,
-    /// Format status or explain output as JSON.
+    /// Format status, explain or enrol output as JSON.
     pub json: bool,
+    /// Options for [`Mode::Enrol`].
+    pub enrol: EnrolCliArgs,
 }
 
 /// A command line that could not be parsed.
@@ -189,6 +212,8 @@ pub enum CliError {
     BadUserSid,
     /// A decimal subject is outside the supported Windows PID range.
     BadPid,
+    /// An option value for `--enrol` was invalid (e.g. unknown profile or trust mode).
+    InvalidValue(&'static str),
 }
 
 impl fmt::Display for CliError {
@@ -196,7 +221,9 @@ impl fmt::Display for CliError {
         match self {
             Self::BadUserSid => f.write_str("--user requires a valid Windows SID"),
             Self::BadPid => f.write_str("--explain requires a positive 32-bit process ID"),
-            Self::NoMode => f.write_str("choose a mode: --console, --service or --simulate"),
+            Self::NoMode => {
+                f.write_str("choose a mode: --console, --service, --enrol or --simulate")
+            }
             Self::ConflictingModes => f.write_str("choose one mode only"),
             Self::MissingValue(opt) => write!(f, "{opt} needs a value"),
             Self::Duplicate(opt) => write!(f, "{opt} given more than once"),
@@ -211,6 +238,7 @@ impl fmt::Display for CliError {
             Self::BadUnlockToken => {
                 f.write_str("an unlock token has only letters, digits, hyphens and spaces")
             }
+            Self::InvalidValue(opt) => write!(f, "invalid value for {opt}"),
         }
     }
 }
@@ -232,6 +260,7 @@ pub fn parse<I: IntoIterator<Item = OsString>>(args: I) -> Result<Args, CliError
     let mut bundle = None;
     let mut user = None;
     let mut json = false;
+    let mut enrol = EnrolCliArgs::default();
     let mut args = args.into_iter().peekable();
     if let Some(first) = args.peek() {
         let first = first.to_string_lossy();
@@ -249,6 +278,7 @@ pub fn parse<I: IntoIterator<Item = OsString>>(args: I) -> Result<Args, CliError
         match arg.to_str() {
             Some("--console") => set_mode(&mut mode, Mode::Console)?,
             Some("--service") => set_mode(&mut mode, Mode::Service)?,
+            Some("--enrol") => set_mode(&mut mode, Mode::Enrol)?,
             Some("--simulate") => set_mode(&mut mode, Mode::Simulate)?,
             Some("--seal-image") => set_mode(&mut mode, Mode::SealImage)?,
             Some("--deregister-uninstall") => set_mode(&mut mode, Mode::DeregisterUninstall)?,
@@ -279,6 +309,36 @@ pub fn parse<I: IntoIterator<Item = OsString>>(args: I) -> Result<Args, CliError
             Some("--support-bundle") => {
                 set_mode(&mut mode, Mode::SupportBundle)?;
                 set_path(&mut bundle, "--support-bundle", args.next())?;
+            }
+            Some("--server") => set_string(&mut enrol.server, "--server", args.next())?,
+            Some("--code-file") => set_path(&mut enrol.code_file, "--code-file", args.next())?,
+            Some("--ca-pin") => set_string(&mut enrol.ca_pin, "--ca-pin", args.next())?,
+            Some("--data-dir") => set_path(&mut enrol.data_dir, "--data-dir", args.next())?,
+            Some("--crypto-profile") => {
+                if enrol.crypto_profile.is_some() {
+                    return Err(CliError::Duplicate("--crypto-profile"));
+                }
+                let raw = args
+                    .next()
+                    .ok_or(CliError::MissingValue("--crypto-profile"))?;
+                let parsed = raw
+                    .to_str()
+                    .ok_or(CliError::InvalidValue("--crypto-profile"))?
+                    .parse::<crate::comms::tls::CryptoProfile>()
+                    .map_err(|_| CliError::InvalidValue("--crypto-profile"))?;
+                enrol.crypto_profile = Some(parsed);
+            }
+            Some("--trust") => {
+                if enrol.trust_mode.is_some() {
+                    return Err(CliError::Duplicate("--trust"));
+                }
+                let raw = args.next().ok_or(CliError::MissingValue("--trust"))?;
+                let parsed = raw
+                    .to_str()
+                    .ok_or(CliError::InvalidValue("--trust"))?
+                    .parse::<crate::comms::tls::TrustMode>()
+                    .map_err(|_| CliError::InvalidValue("--trust"))?;
+                enrol.trust_mode = Some(parsed);
             }
             Some("--json") => {
                 if json {
@@ -320,8 +380,30 @@ pub fn parse<I: IntoIterator<Item = OsString>>(args: I) -> Result<Args, CliError
     if scenario.is_some() && mode != Mode::Simulate {
         return Err(CliError::WrongMode("--scenario"));
     }
-    if json && !matches!(mode, Mode::Explain | Mode::ExplainPid(_) | Mode::Status) {
+    if json
+        && !matches!(
+            mode,
+            Mode::Explain | Mode::ExplainPid(_) | Mode::Status | Mode::Enrol
+        )
+    {
         return Err(CliError::WrongMode("--json"));
+    }
+    let has_enrol_opts = enrol.server.is_some()
+        || enrol.code_file.is_some()
+        || enrol.ca_pin.is_some()
+        || enrol.crypto_profile.is_some()
+        || enrol.trust_mode.is_some()
+        || enrol.data_dir.is_some();
+    if has_enrol_opts && mode != Mode::Enrol {
+        return Err(CliError::WrongMode("--server"));
+    }
+    if mode == Mode::Enrol {
+        if enrol.server.is_none() {
+            return Err(CliError::MissingValue("--server"));
+        }
+        if enrol.code_file.is_none() {
+            return Err(CliError::MissingValue("--code-file"));
+        }
     }
     // Modes that do not read an explicit agent configuration path.
     if config.is_some()
@@ -346,6 +428,7 @@ pub fn parse<I: IntoIterator<Item = OsString>>(args: I) -> Result<Args, CliError
         bundle,
         user,
         json,
+        enrol,
     })
 }
 
@@ -442,6 +525,25 @@ fn set_path(
     Ok(())
 }
 
+fn set_string(
+    slot: &mut Option<String>,
+    option: &'static str,
+    value: Option<OsString>,
+) -> Result<(), CliError> {
+    if slot.is_some() {
+        return Err(CliError::Duplicate(option));
+    }
+    let value = value.ok_or(CliError::MissingValue(option))?;
+    let text = value
+        .into_string()
+        .map_err(|_| CliError::InvalidValue(option))?;
+    if text.is_empty() {
+        return Err(CliError::InvalidValue(option));
+    }
+    *slot = Some(text);
+    Ok(())
+}
+
 fn only(mode: Mode) -> Args {
     Args {
         mode,
@@ -453,6 +555,7 @@ fn only(mode: Mode) -> Args {
         bundle: None,
         user: None,
         json: false,
+        enrol: EnrolCliArgs::default(),
     }
 }
 
@@ -486,6 +589,7 @@ mod tests {
                 bundle: None,
                 user: None,
                 json: false,
+                enrol: EnrolCliArgs::default(),
             }
         );
         assert_eq!(

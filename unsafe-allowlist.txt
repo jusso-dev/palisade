@@ -29,6 +29,8 @@ crates/palisade-agent/src/ffi/snapshot.rs
 # The security of the agent's folders, settings key and services, read
 # and repaired by tamper protection (#220).
 crates/palisade-agent/src/ffi/security.rs
+# Windows TPM 2.0 CNG Key Storage Provider calls for non-exportable P-384 device keys (#223).
+crates/palisade-agent/src/ffi/cng.rs
 # The per-session policy signature warning icon (#326).
 crates/palisade-tray/src/ffi.rs
 # Security descriptors and the OS access check (#54).

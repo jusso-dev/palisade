@@ -20,12 +20,13 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use palisade_proto::comms::Base64;
+use palisade_proto::comms::{Base64, KeyProtection};
 use palisade_proto::events::{HostId, TenantId, Timestamp, Uuid7};
 use palisade_proto::pki::leaf_key::{LeafKey, Pkcs8};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
+use super::key_provider::{DeviceKey, HardwareDeviceKey, HardwareKeyHandle, PersistedKeyMaterial};
 use crate::policy_cache::Protector;
 
 /// The protection purpose of the identity file.
@@ -53,8 +54,12 @@ pub struct Identity {
     pub(super) previous_trust: Option<PreviousTrust>,
     /// Where to check in.
     pub checkin_url: String,
-    /// The device key.
-    pub key: Arc<LeafKey>,
+    /// The device signing key (software [`LeafKey`] or hardware TPM 2.0 CNG key).
+    pub key: Arc<dyn DeviceKey>,
+    /// How the device key is protected (`hardware` | `software`).
+    pub key_protection: KeyProtection,
+    /// Optional non-secret hardware key handle when `key_protection == Hardware`.
+    pub hardware_handle: Option<HardwareKeyHandle>,
     /// Replacement key sealed before the first renewal request.
     pub(super) pending_key: Option<Arc<Pkcs8>>,
     /// Per-device 256-bit offline daily-code secret (#222 Mechanism C), if
@@ -69,6 +74,7 @@ impl fmt::Debug for Identity {
             .field("tenant", &self.tenant)
             .field("group", &self.group)
             .field("checkin_url", &self.checkin_url)
+            .field("key_protection", &self.key_protection)
             .field("key", &self.key)
             .field(
                 "daily_code_secret",
@@ -86,6 +92,10 @@ pub(super) struct PreviousTrust {
     pub(super) replaced_at: Timestamp,
 }
 
+fn default_software_protection() -> KeyProtection {
+    KeyProtection::Software
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Stored {
@@ -99,7 +109,12 @@ struct Stored {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     previous_trust: Option<PreviousTrust>,
     checkin_url: String,
-    key: Base64<4096>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    key: Option<Base64<4096>>,
+    #[serde(default = "default_software_protection")]
+    key_protection: KeyProtection,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    hardware_handle: Option<HardwareKeyHandle>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pending_key: Option<Base64<4096>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -196,8 +211,25 @@ impl IdentityStore {
         if stored.version != 1 {
             return Err(invalid("the identity file has an unknown version"));
         }
-        let key = LeafKey::from_pkcs8(&Pkcs8::new(stored.key.into_bytes()))
-            .map_err(|_| invalid("the identity file holds no usable device key"))?;
+        let (key, key_protection, hardware_handle): (
+            Arc<dyn DeviceKey>,
+            KeyProtection,
+            Option<HardwareKeyHandle>,
+        ) = match (stored.hardware_handle, stored.key) {
+            (Some(handle), _) => {
+                let hw = HardwareDeviceKey::open(handle.clone())
+                    .map_err(|e| invalid(&format!("hardware device key: {e}")))?;
+                (Arc::new(hw), KeyProtection::Hardware, Some(handle))
+            }
+            (None, Some(pkcs8_bytes)) => {
+                let leaf = LeafKey::from_pkcs8(&Pkcs8::new(pkcs8_bytes.into_bytes()))
+                    .map_err(|_| invalid("the identity file holds no usable device key"))?;
+                (Arc::new(leaf), KeyProtection::Software, None)
+            }
+            (None, None) => {
+                return Err(invalid("the identity file holds no device key material"));
+            }
+        };
         let daily_code_secret = stored
             .daily_code_secret
             .map(|b| {
@@ -218,7 +250,9 @@ impl IdentityStore {
             trust_set: stored.trust_set.into_bytes(),
             previous_trust: stored.previous_trust,
             checkin_url: stored.checkin_url,
-            key: Arc::new(key),
+            key,
+            key_protection,
+            hardware_handle,
             pending_key: stored
                 .pending_key
                 .map(|k| Arc::new(Pkcs8::new(k.into_bytes()))),
@@ -226,16 +260,41 @@ impl IdentityStore {
         }))
     }
 
-    /// Writes the identity with `pkcs8` as its key: to a temporary file,
-    /// then renamed over the old one.
+    /// Writes the identity with software `pkcs8` as its key: to a temporary
+    /// file, then renamed over the old one.
     ///
     /// # Errors
     ///
     /// The I/O or protection error.
     pub fn save(&self, identity: &Identity, pkcs8: &Pkcs8) -> io::Result<()> {
+        self.save_material(
+            identity,
+            &PersistedKeyMaterial::Software(Pkcs8::new(pkcs8.expose().to_vec())),
+        )
+    }
+
+    /// Writes the identity with either software PKCS#8 material or a hardware
+    /// TPM 2.0 key handle: to a temporary file, then renamed atomically (#223).
+    ///
+    /// # Errors
+    ///
+    /// The I/O or protection error.
+    pub fn save_material(
+        &self,
+        identity: &Identity,
+        material: &PersistedKeyMaterial,
+    ) -> io::Result<()> {
         fn b64<const N: usize>(v: &[u8]) -> io::Result<Base64<N>> {
             Base64::new(v.to_vec()).map_err(|_| invalid("a value is too large"))
         }
+        let (key, key_protection, hardware_handle) = match material {
+            PersistedKeyMaterial::Software(pkcs8) => {
+                (Some(b64(pkcs8.expose())?), KeyProtection::Software, None)
+            }
+            PersistedKeyMaterial::Hardware(handle) => {
+                (None, KeyProtection::Hardware, Some(handle.clone()))
+            }
+        };
         let stored = Stored {
             version: 1,
             device: identity.device,
@@ -250,7 +309,9 @@ impl IdentityStore {
             trust_set: b64(&identity.trust_set)?,
             previous_trust: identity.previous_trust.clone(),
             checkin_url: identity.checkin_url.clone(),
-            key: b64(pkcs8.expose())?,
+            key,
+            key_protection,
+            hardware_handle,
             pending_key: identity
                 .pending_key
                 .as_ref()
@@ -320,8 +381,12 @@ impl IdentityStore {
             .iter()
             .map(|c| Base64::new(c.clone()).map_err(|_| invalid("a certificate is too large")))
             .collect::<io::Result<_>>()?;
-        stored.key = Base64::new(pkcs8.expose().to_vec())
-            .map_err(|_| invalid("the device key is too large"))?;
+        stored.key = Some(
+            Base64::new(pkcs8.expose().to_vec())
+                .map_err(|_| invalid("the device key is too large"))?,
+        );
+        stored.key_protection = KeyProtection::Software;
+        stored.hardware_handle = None;
         self.write_stored(&stored)
     }
 
@@ -361,6 +426,8 @@ mod tests {
             previous_trust: None,
             checkin_url: "https://localhost:8444".to_owned(),
             key,
+            key_protection: KeyProtection::Software,
+            hardware_handle: None,
             pending_key: None,
             daily_code_secret: None,
         }

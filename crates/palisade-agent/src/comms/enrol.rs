@@ -1,13 +1,20 @@
 //! Enrolment (#223): from a registration code and a CA pin to a stored
 //! device identity.
 //!
-//! 1. Generate a device key ([`LeafKey`]).
+//! 1. Provision a device key via [`DeviceKeyProvider`] (Windows TPM 2.0 CNG
+//!    KSP non-exportable key when available, or software [`LeafKey`]).
 //! 2. Connect to the server with TLS, authenticating it by the installed CA
-//!    pin only (no client certificate yet), and post the signed request.
-//! 3. Check the reply before trusting any of it: the certificate it issued
-//!    must certify this device's key, the root key must hash to the
-//!    installed pin, and the trust set must verify under that root.
-//! 4. Seal and store the identity.
+//!    pin (or `pinned+os` when configured) and the configured crypto profile
+//!    (`default` | `asd-strict`).
+//! 3. Fetch a single-use server escrow key (`GET /v1/enrol/escrow-key`),
+//!    generate the device's 256-bit offline daily-code secret (#222 Mechanism
+//!    C) locally, and encrypt it to the server's escrow key bound to the
+//!    device's public key.
+//! 4. Post the signed enrolment request (`POST /v1/enrol`) and check the
+//!    reply before trusting any of it: the certificate must certify this
+//!    device's key, the root key must hash to the installed pin, and the
+//!    trust set must verify under that root.
+//! 5. Seal and store the identity.
 //!
 //! A refusal the agent cannot fix by waiting (a rejected code, a source
 //! outside the restrictions, a hardware key required) is
@@ -21,15 +28,25 @@ use std::sync::Arc;
 
 use palisade_fileid::authenticode::CertSummary;
 use palisade_proto::comms::{
-    self, Base64, DeviceFacts, EnrolPayload, EnrolRequest, EnrolResponse, ErrorCode, KeyProtection,
+    self, Base64, DeviceFacts, EnrolPayload, EnrolRequest, EnrolResponse, ErrorCode,
+    EscrowKeyResponse, EscrowedSecret, ReenrolPayload, ReenrolRequest, RenewResponse,
 };
-use palisade_proto::events::{Sha256Hex, Text, Timestamp};
-use palisade_proto::pki::leaf_key::{LeafKey, Pkcs8};
+use palisade_proto::events::{HostId, Sha256Hex, Text, Timestamp};
+use palisade_proto::pki::daily_code::DeviceSecret;
+use palisade_proto::pki::escrow::{EscrowOffer, KEY_ID_LEN, seal_device_secret};
+use palisade_proto::pki::leaf_key::Pkcs8;
 use palisade_proto::pki::{PublicKey, SkewTolerance, TrustAnchor, spki_sha256};
+use zeroize::Zeroizing;
 
 use super::identity::Identity;
-use super::tls;
+use super::key_provider::{
+    DeviceKey, DeviceKeyProvider, PersistedKeyMaterial, SoftwareKeyProvider,
+};
+use super::tls::{self, CryptoProfile, TlsOptions, TrustMode};
 use super::transport::{Client, Endpoint, Proxy, TransportError};
+
+/// Default persisted key container name for TPM 2.0 CNG hardware keys.
+const DEFAULT_TPM_KEY_NAME: &str = "palisade-device-identity-key";
 
 /// What enrolment needs.
 #[derive(Clone)]
@@ -44,6 +61,13 @@ pub struct EnrolConfig {
     pub no_proxy: Vec<String>,
     /// An explicit proxy, if any.
     pub proxy: Option<Proxy>,
+    /// TLS cipher suite & key exchange profile (`default` | `asd-strict`).
+    pub crypto_profile: CryptoProfile,
+    /// Server certificate trust mode (`pinned` | `pinned+os`).
+    pub trust_mode: TrustMode,
+    /// Refuse to fall back to software keys when hardware TPM 2.0 protection
+    /// is unavailable.
+    pub require_hardware_key: bool,
 }
 
 impl fmt::Debug for EnrolConfig {
@@ -53,6 +77,9 @@ impl fmt::Debug for EnrolConfig {
             .field("code", &"[REDACTED]")
             .field("ca_pin", &self.ca_pin)
             .field("proxy", &self.proxy)
+            .field("crypto_profile", &self.crypto_profile)
+            .field("trust_mode", &self.trust_mode)
+            .field("require_hardware_key", &self.require_hardware_key)
             .finish()
     }
 }
@@ -120,9 +147,6 @@ impl From<TransportError> for EnrolError {
 
 /// A random 32-byte nonce.
 fn nonce() -> Result<Vec<u8>, EnrolError> {
-    // The device key generator draws from the same OS source; a fresh key's
-    // public point would also do, but a dedicated draw is clearer. `rustls`
-    // exposes the provider's secure random source.
     let mut n = vec![0u8; 32];
     tls::provider()
         .secure_random
@@ -131,8 +155,8 @@ fn nonce() -> Result<Vec<u8>, EnrolError> {
     Ok(n)
 }
 
-/// Enrols the device. Returns the identity and the device key's PKCS#8
-/// document, for the caller to seal.
+/// Enrols the device using a software key, returning the identity and its
+/// PKCS#8 private key document for the caller to seal.
 ///
 /// # Errors
 ///
@@ -142,23 +166,64 @@ pub async fn enrol(
     facts: DeviceFacts,
     now: Timestamp,
 ) -> Result<(Identity, Pkcs8), EnrolError> {
-    let (key, pkcs8) = LeafKey::generate().map_err(|e| EnrolError::Local(e.to_string()))?;
+    let (identity, material) =
+        enrol_with_provider(config, facts, now, &SoftwareKeyProvider).await?;
+    match material {
+        PersistedKeyMaterial::Software(pkcs8) => Ok((identity, pkcs8)),
+        PersistedKeyMaterial::Hardware(_) => Err(EnrolError::Local(
+            "expected software key material".to_owned(),
+        )),
+    }
+}
+
+/// Enrols the device using `provider` (for example, [`super::key_provider::PlatformKeyProvider`]
+/// for Windows TPM 2.0 CNG hardware keys with software fallback).
+///
+/// # Errors
+///
+/// [`EnrolError`].
+pub async fn enrol_with_provider(
+    config: &EnrolConfig,
+    facts: DeviceFacts,
+    now: Timestamp,
+    provider: &dyn DeviceKeyProvider,
+) -> Result<(Identity, PersistedKeyMaterial), EnrolError> {
+    let provisioned = provider
+        .generate(DEFAULT_TPM_KEY_NAME)
+        .map_err(EnrolError::Local)?;
+    let key = provisioned.key;
+    let key_protection = key.key_protection();
+    let device_spki_sha256 = spki_sha256(key.public_key().spki_der());
+
+    let tls_opts = TlsOptions {
+        crypto_profile: config.crypto_profile,
+        trust_mode: config.trust_mode,
+        os_roots: None,
+    };
+    let tls = tls::client_config_with_options(vec![config.ca_pin], None, &tls_opts)
+        .map_err(EnrolError::Local)?;
+    let client = Client::new(config.server.clone(), tls, config.proxy.clone())
+        .with_bypass(config.no_proxy.clone());
+
+    // Fetch a single-use server escrow key and seal a device-generated
+    // 256-bit offline daily-code secret (#222 Mechanism C, #223).
+    let (escrowed_secret, local_daily_secret) =
+        prepare_escrowed_secret(&client, &device_spki_sha256).await?;
+
     let payload = EnrolPayload {
         code: Text::new(config.code.clone())
             .map_err(|_| EnrolError::Refused(ErrorCode::CodeRejected))?,
         public_key: Base64::new(key.public_key().spki_der().to_vec())
             .map_err(|e| EnrolError::Local(e.to_string()))?,
-        key_protection: KeyProtection::Software,
+        key_protection,
         nonce: Base64::new(nonce()?).map_err(|e| EnrolError::Local(e.to_string()))?,
         created_at: now,
         facts,
+        escrowed_secret,
     };
     let request =
-        EnrolRequest::sign(&payload, &key).map_err(|e| EnrolError::Local(e.to_string()))?;
+        EnrolRequest::sign(&payload, key.as_ref()).map_err(|e| EnrolError::Local(e.to_string()))?;
     let body = serde_json::to_vec(&request).map_err(|e| EnrolError::Local(e.to_string()))?;
-    let tls = tls::client_config(vec![config.ca_pin], None).map_err(EnrolError::Local)?;
-    let client = Client::new(config.server.clone(), tls, config.proxy.clone())
-        .with_bypass(config.no_proxy.clone());
     let response = client
         .request(
             "POST",
@@ -176,8 +241,156 @@ pub async fn enrol(
     }
     let reply: EnrolResponse = serde_json::from_slice(&response.body)
         .map_err(|_| EnrolError::BadReply("not an enrolment response".to_owned()))?;
-    let identity = check_reply(reply, key, &config.ca_pin, &config.server, now)?;
-    Ok((identity, pkcs8))
+    let hardware_handle = match &provisioned.material {
+        PersistedKeyMaterial::Hardware(h) => Some(h.clone()),
+        PersistedKeyMaterial::Software(_) => None,
+    };
+    let identity = check_reply_with_key(
+        reply,
+        key,
+        hardware_handle,
+        local_daily_secret,
+        &config.ca_pin,
+        &config.server,
+        now,
+    )?;
+    Ok((identity, provisioned.material))
+}
+
+async fn prepare_escrowed_secret(
+    client: &Client,
+    device_spki_sha256: &Sha256Hex,
+) -> Result<(Option<EscrowedSecret>, Option<Zeroizing<[u8; 32]>>), EnrolError> {
+    let response = client
+        .request("GET", comms::PATH_ESCROW_KEY, None, 4096)
+        .await?;
+    if response.status == 404 {
+        return Ok((None, None));
+    }
+    if response.status != 200 {
+        return Err(refusal(
+            response.status,
+            &response.body,
+            response.retry_after,
+        ));
+    }
+    let offer_resp: EscrowKeyResponse = serde_json::from_slice(&response.body)
+        .map_err(|_| EnrolError::BadReply("malformed escrow-key response".to_owned()))?;
+    let key_id: [u8; KEY_ID_LEN] = offer_resp
+        .key_id
+        .as_bytes()
+        .try_into()
+        .map_err(|_| EnrolError::BadReply("escrow key_id must be 16 bytes".to_owned()))?;
+    let public_point: [u8; 97] = offer_resp
+        .public_key
+        .as_bytes()
+        .try_into()
+        .map_err(|_| EnrolError::BadReply("escrow public_key must be 97 bytes".to_owned()))?;
+    let offer = EscrowOffer {
+        key_id,
+        public_point,
+    };
+    let secret = DeviceSecret::generate()
+        .map_err(|e| EnrolError::Local(format!("cannot generate device secret: {e}")))?;
+    let sealed = seal_device_secret(&offer, device_spki_sha256, &secret)
+        .map_err(|e| EnrolError::Local(format!("cannot seal device secret for escrow: {e}")))?;
+    let wire = EscrowedSecret {
+        key_id: Base64::new(sealed.key_id.to_vec())
+            .map_err(|e| EnrolError::Local(e.to_string()))?,
+        ephemeral_key: Base64::new(sealed.ephemeral_point.to_vec())
+            .map_err(|e| EnrolError::Local(e.to_string()))?,
+        ciphertext: Base64::new(sealed.ciphertext).map_err(|e| EnrolError::Local(e.to_string()))?,
+    };
+    Ok((Some(wire), Some(Zeroizing::new(*secret.as_bytes()))))
+}
+
+/// Performs expired-certificate grace-period re-enrolment (`POST /v1/reenrol`,
+/// #223), dual-signed by both the newly provisioned key and the expired key.
+///
+/// # Errors
+///
+/// [`EnrolError`] on refusal, network error, or invalid reply.
+#[allow(clippy::too_many_arguments)]
+pub async fn reenrol_expired(
+    server: &Endpoint,
+    ca_pin: Sha256Hex,
+    device_id: HostId,
+    expired_serial: &[u8],
+    previous_key: &dyn DeviceKey,
+    provider: &dyn DeviceKeyProvider,
+    options: &TlsOptions,
+    proxy: Option<Proxy>,
+    no_proxy: Vec<String>,
+    now: Timestamp,
+) -> Result<
+    (
+        Vec<Vec<u8>>,
+        Option<Vec<u8>>,
+        Arc<dyn DeviceKey>,
+        PersistedKeyMaterial,
+    ),
+    EnrolError,
+> {
+    let provisioned = provider
+        .generate(DEFAULT_TPM_KEY_NAME)
+        .map_err(EnrolError::Local)?;
+    let new_key = provisioned.key;
+    let payload = ReenrolPayload {
+        device_id,
+        expired_serial: Base64::new(expired_serial.to_vec())
+            .map_err(|e| EnrolError::Local(e.to_string()))?,
+        previous_public_key: Base64::new(previous_key.public_key().spki_der().to_vec())
+            .map_err(|e| EnrolError::Local(e.to_string()))?,
+        public_key: Base64::new(new_key.public_key().spki_der().to_vec())
+            .map_err(|e| EnrolError::Local(e.to_string()))?,
+        key_protection: new_key.key_protection(),
+        nonce: Base64::new(nonce()?).map_err(|e| EnrolError::Local(e.to_string()))?,
+        created_at: now,
+    };
+    let request = ReenrolRequest::sign(&payload, new_key.as_ref(), previous_key)
+        .map_err(|e| EnrolError::Local(e.to_string()))?;
+    let body = serde_json::to_vec(&request).map_err(|e| EnrolError::Local(e.to_string()))?;
+    let tls =
+        tls::client_config_with_options(vec![ca_pin], None, options).map_err(EnrolError::Local)?;
+    let client = Client::new(server.clone(), tls, proxy).with_bypass(no_proxy);
+    let response = client
+        .request(
+            "POST",
+            comms::PATH_REENROL,
+            Some(&body),
+            comms::MAX_ENROL_RESPONSE,
+        )
+        .await?;
+    if response.status != 200 {
+        return Err(refusal(
+            response.status,
+            &response.body,
+            response.retry_after,
+        ));
+    }
+    let reply: RenewResponse = serde_json::from_slice(&response.body)
+        .map_err(|_| EnrolError::BadReply("not a renewal response".to_owned()))?;
+    let leaf = reply
+        .chain
+        .iter()
+        .next()
+        .ok_or_else(|| EnrolError::BadReply("empty certificate chain".to_owned()))?;
+    let summary = CertSummary::from_der(leaf.as_bytes())
+        .map_err(|_| EnrolError::BadReply("re-enrolled certificate does not parse".to_owned()))?;
+    let expected_hash = spki_sha256(new_key.public_key().spki_der()).to_string();
+    if summary.spki_sha256 != expected_hash {
+        return Err(EnrolError::BadReply(
+            "re-enrolled certificate does not certify the new key".to_owned(),
+        ));
+    }
+    if summary.subject.common_name() != Some(device_id.0.to_string().as_str()) {
+        return Err(EnrolError::BadReply(
+            "re-enrolled certificate is not for this device".to_owned(),
+        ));
+    }
+    let chain = reply.chain.iter().map(|c| c.as_bytes().to_vec()).collect();
+    let trust_set = reply.trust_set.map(Base64::into_bytes);
+    Ok((chain, trust_set, new_key, provisioned.material))
 }
 
 /// Maps a refusal's status and problem `code` to an [`EnrolError`].
@@ -190,7 +403,9 @@ pub(super) fn refusal(status: u16, body: &[u8], retry_after: Option<u32>) -> Enr
         Some(
             c @ (ErrorCode::CodeRejected
             | ErrorCode::SourceRejected
-            | ErrorCode::HardwareKeyRequired),
+            | ErrorCode::HardwareKeyRequired
+            | ErrorCode::ReenrolDisabled
+            | ErrorCode::DeviceRejected),
         ) => EnrolError::Refused(c),
         Some(ErrorCode::BadRequest) if status == 400 => EnrolError::Refused(ErrorCode::BadRequest),
         _ => EnrolError::Retry {
@@ -201,9 +416,22 @@ pub(super) fn refusal(status: u16, body: &[u8], retry_after: Option<u32>) -> Enr
 }
 
 /// Checks everything in the reply against what the device knows.
+#[cfg(test)]
 pub(super) fn check_reply(
     reply: EnrolResponse,
-    key: LeafKey,
+    key: palisade_proto::pki::leaf_key::LeafKey,
+    pin: &Sha256Hex,
+    server: &Endpoint,
+    now: Timestamp,
+) -> Result<Identity, EnrolError> {
+    check_reply_with_key(reply, Arc::new(key), None, None, pin, server, now)
+}
+
+fn check_reply_with_key(
+    reply: EnrolResponse,
+    key: Arc<dyn DeviceKey>,
+    hardware_handle: Option<super::key_provider::HardwareKeyHandle>,
+    local_daily_secret: Option<Zeroizing<[u8; 32]>>,
     pin: &Sha256Hex,
     server: &Endpoint,
     now: Timestamp,
@@ -240,17 +468,21 @@ pub(super) fn check_reply(
         }
         None => server.to_string(),
     };
-    let daily_code_secret = reply
-        .daily_code_secret
-        .map(|b| {
-            let raw = zeroize::Zeroizing::new(b.into_bytes());
-            let arr: [u8; 32] = raw
-                .as_slice()
-                .try_into()
-                .map_err(|_| bad("the daily-code secret must be 32 bytes"))?;
-            Ok::<_, EnrolError>(zeroize::Zeroizing::new(arr))
-        })
-        .transpose()?;
+    let daily_code_secret = match local_daily_secret {
+        Some(secret) => Some(secret),
+        None => reply
+            .daily_code_secret
+            .map(|b| {
+                let raw = Zeroizing::new(b.into_bytes());
+                let arr: [u8; 32] = raw
+                    .as_slice()
+                    .try_into()
+                    .map_err(|_| bad("the daily-code secret must be 32 bytes"))?;
+                Ok::<_, EnrolError>(Zeroizing::new(arr))
+            })
+            .transpose()?,
+    };
+    let key_protection = key.key_protection();
     Ok(Identity {
         device: reply.device_id,
         pending_key: None,
@@ -261,7 +493,9 @@ pub(super) fn check_reply(
         trust_set: reply.trust_set.into_bytes(),
         previous_trust: None,
         checkin_url,
-        key: Arc::new(key),
+        key,
+        key_protection,
+        hardware_handle,
         daily_code_secret,
     })
 }
@@ -295,6 +529,10 @@ mod tests {
             EnrolError::Refused(ErrorCode::HardwareKeyRequired)
         ));
         assert!(matches!(
+            refusal(403, &body("reenrol_disabled"), None),
+            EnrolError::Refused(ErrorCode::ReenrolDisabled)
+        ));
+        assert!(matches!(
             refusal(400, &body("bad_request"), None),
             EnrolError::Refused(ErrorCode::BadRequest)
         ));
@@ -319,6 +557,9 @@ mod tests {
             ca_pin: Sha256Hex::from_bytes([0; 32]),
             proxy: None,
             no_proxy: Vec::new(),
+            crypto_profile: CryptoProfile::Default,
+            trust_mode: TrustMode::Pinned,
+            require_hardware_key: false,
         };
         assert!(!format!("{c:?}").contains("SECRETCODE12"));
         for e in [

@@ -7,6 +7,7 @@ use clap::{Parser, Subcommand};
 
 mod diagnostics;
 mod discover;
+mod enrol;
 mod fileid;
 mod inbox;
 #[cfg(windows)]
@@ -42,7 +43,7 @@ enum Command {
     Scan(scan::ScanArgs),
     /// Explain the active policy decision for a file and record its redacted trace.
     Explain(ExplainArgs),
-    /// Read diagnostics from the installed endpoint agent.
+    /// Manage and read diagnostics from the installed endpoint agent.
     Agent {
         #[command(subcommand)]
         command: AgentCommand,
@@ -63,6 +64,8 @@ enum Command {
 
 #[derive(Debug, Subcommand)]
 enum AgentCommand {
+    /// Enrol the installed agent with a management server using a registration code file or stdin.
+    Enrol(enrol::EnrolArgs),
     /// Explain the installed policy's decision for a file.
     Explain(ExplainArgs),
     /// Read the coarse live service state from the local Windows diagnostic pipe.
@@ -170,6 +173,9 @@ fn main() -> ExitCode {
             eprintln!("Cannot run the installed agent: {error}");
             ExitCode::FAILURE
         }),
+        Command::Agent {
+            command: AgentCommand::Enrol(args),
+        } => enrol::run(args),
         Command::Agent {
             command: AgentCommand::Health { json },
         } => agent_command("--status", None, None, json, None).unwrap_or_else(|error| {

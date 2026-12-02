@@ -18,7 +18,7 @@ use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Request, Response, Status, metadata::MetadataValue};
 
 use super::EnrolService;
-use crate::http::ClientCert;
+use crate::http::{ClientCert, Peer};
 
 #[derive(Clone)]
 pub(super) struct Service(pub Arc<EnrolService>);
@@ -37,10 +37,12 @@ impl AgentService for Service {
             .get::<ClientCert>()
             .cloned()
             .map(Extension);
+        let peer = request.extensions().get::<Peer>().copied().map(Extension);
         let headers = request.metadata().clone().into_headers();
         let body = serde_json::to_vec(&request.into_inner())
             .map_err(|_| Status::invalid_argument("invalid check-in report"))?;
-        let reply = super::check_in(State(Arc::clone(&self.0)), cert, headers, body.into()).await;
+        let reply =
+            super::check_in(State(Arc::clone(&self.0)), cert, peer, headers, body.into()).await;
         let mut response = Self::receipt(reply, palisade_proto::comms::MAX_CHECKIN_BODY).await?;
         response
             .metadata_mut()
@@ -233,6 +235,15 @@ impl Service {
             .0
             .device(cert)
             .map_err(|_| Status::permission_denied("device certificate refused"))?;
+        if device.quarantined {
+            let published = self
+                .0
+                .quarantine_policy(device.tenant, device.group)
+                .ok_or_else(|| Status::not_found("quarantine lockdown policy unavailable"))?;
+            return Ok(Response::new(SignedPolicy {
+                envelope: published.envelope.to_vec(),
+            }));
+        }
         let envelope = self
             .0
             .store

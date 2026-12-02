@@ -98,6 +98,13 @@ impl Problem {
         }
     }
 
+    /// Replaces the human-readable detail message.
+    #[must_use]
+    pub fn with_detail(mut self, detail: impl Into<String>) -> Self {
+        self.detail = detail.into();
+        self
+    }
+
     /// Adds an extension member.
     #[must_use]
     pub fn with_extension(mut self, key: &str, value: Value) -> Self {

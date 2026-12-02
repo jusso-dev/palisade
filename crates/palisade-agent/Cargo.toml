@@ -47,6 +47,8 @@ if-addrs = { workspace = true }
 # provider as the server. No HTTP client stack: the agent's own bounded
 # HTTP/1.1 head parser is in `palisade_proto::comms::http`.
 rustls = { workspace = true }
+# OS root store when `transport.trust = "pinned+os"` is configured (#223).
+rustls-native-certs = { workspace = true }
 tokio-rustls = { workspace = true }
 serde_json = { workspace = true }
 rusqlite = { workspace = true }

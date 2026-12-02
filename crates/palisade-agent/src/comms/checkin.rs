@@ -320,6 +320,8 @@ impl CheckInContext {
             // agents that cannot yet act on offers (#66).
             arch: None,
             update_report: None,
+            smbios_uuid: None,
+            macs: BoundedVec::default(),
         })
     }
 

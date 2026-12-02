@@ -173,6 +173,7 @@ fn request(key: &LeafKey, code: &str, nonce: u8, created_at: Timestamp) -> Vec<u
         nonce: Base64::new(vec![nonce; 32]).unwrap(),
         created_at,
         facts: facts(),
+        escrowed_secret: None,
     };
     serde_json::to_vec(&EnrolRequest::sign(&payload, key).unwrap()).unwrap()
 }
@@ -200,6 +201,8 @@ fn check_in_body() -> Vec<u8> {
         confirmed_unlock_revocations: BoundedVec::default(),
         arch: None,
         update_report: None,
+        smbios_uuid: None,
+        macs: BoundedVec::default(),
     })
     .unwrap()
 }
@@ -2929,6 +2932,8 @@ async fn certificate_renewal_rotates_mtls_and_unlock_wiring_flows_over_checkin()
         .unwrap(),
         arch: None,
         update_report: None,
+        smbios_uuid: None,
+        macs: BoundedVec::default(),
     })
     .unwrap();
     let r = send(
@@ -3491,6 +3496,8 @@ async fn update_rollout_offers_on_checkin_serves_mtls_artefacts_and_records_hist
         confirmed_unlock_revocations: BoundedVec::default(),
         arch: Some(Arch::X86_64),
         update_report: None,
+        smbios_uuid: None,
+        macs: BoundedVec::default(),
     })
     .unwrap();
     let r = send(mtls.clone(), env.agent, &post("/v1/checkin", &ci_req))
@@ -3558,6 +3565,8 @@ async fn update_rollout_offers_on_checkin_serves_mtls_artefacts_and_records_hist
             state: UpdateState::Succeeded,
             reason: None,
         }),
+        smbios_uuid: None,
+        macs: BoundedVec::default(),
     })
     .unwrap();
     let r = send(mtls.clone(), env.agent, &post("/v1/checkin", &report_req))

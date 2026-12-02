@@ -29,6 +29,7 @@ pub mod enrol;
 pub mod events;
 pub mod identity;
 pub mod inventory;
+pub mod key_provider;
 mod push;
 pub mod repo;
 mod rpc;
@@ -88,6 +89,23 @@ pub fn config_from_env(
         .or_else(|| var("no_proxy"))
         .map(|v| v.split(',').map(str::to_owned).collect())
         .unwrap_or_default();
+    let crypto_profile = var("PALISADE_CRYPTO_PROFILE")
+        .map(|v| v.parse::<tls::CryptoProfile>())
+        .transpose()?
+        .unwrap_or_default();
+    let trust_mode = var("PALISADE_TRANSPORT_TRUST")
+        .map(|v| v.parse::<tls::TrustMode>())
+        .transpose()?
+        .unwrap_or_default();
+    let require_hardware_key = match var("PALISADE_REQUIRE_HARDWARE_KEY").as_deref() {
+        None | Some("false" | "0") => false,
+        Some("true" | "1") => true,
+        Some(other) => {
+            return Err(format!(
+                "PALISADE_REQUIRE_HARDWARE_KEY: expected `true` or `false`, got `{other}`"
+            ));
+        }
+    };
     let data_dir = data_dir(&var)?;
     let enrol = var("PALISADE_REGCODE").map(|code| EnrolConfig {
         server: server.clone(),
@@ -97,12 +115,18 @@ pub fn config_from_env(
         proxy: proxy
             .clone()
             .filter(|_| !transport::bypasses(&no_proxy, &server.host)),
+        crypto_profile,
+        trust_mode,
+        require_hardware_key,
     });
     Ok(Some(CommsConfig {
         data_dir,
         enrol,
         proxy,
         no_proxy,
+        crypto_profile,
+        trust_mode,
+        require_hardware_key,
     }))
 }
 
@@ -128,7 +152,7 @@ pub fn data_dir(var: impl Fn(&str) -> Option<String>) -> Result<PathBuf, String>
 }
 
 /// What the comms subsystem is configured with.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct CommsConfig {
     /// Where the identity file lives.
     pub data_dir: PathBuf,
@@ -138,6 +162,12 @@ pub struct CommsConfig {
     pub proxy: Option<Proxy>,
     /// Hosts that bypass the proxy.
     pub no_proxy: Vec<String>,
+    /// TLS cipher suite & key exchange profile (`default` | `asd-strict`, #223).
+    pub crypto_profile: tls::CryptoProfile,
+    /// Server certificate trust mode (`pinned` | `pinned+os`, #223).
+    pub trust_mode: tls::TrustMode,
+    /// Refuse to fall back to software keys when hardware TPM 2.0 protection is unavailable (#223).
+    pub require_hardware_key: bool,
 }
 
 /// Why [`load_or_enrol`] or [`context`] could not produce a check-in context.
@@ -213,17 +243,21 @@ async fn load_or_enrol_with_store(
         return Ok((identity, store));
     }
     let enrol = config.enrol.as_ref().ok_or(StartError::NotEnrolled)?;
-    let (identity, pkcs8) = enrol::enrol(enrol, facts, now)
+    let provider = key_provider::PlatformKeyProvider {
+        require_hardware: enrol.require_hardware_key || config.require_hardware_key,
+    };
+    let (identity, material) = enrol::enrol_with_provider(enrol, facts, now, &provider)
         .await
         .map_err(StartError::Enrol)?;
     store
-        .save(&identity, &pkcs8)
+        .save_material(&identity, &material)
         .map_err(StartError::Identity)?;
     store.finish_enrol().map_err(StartError::Identity)?;
     tracing::info!(
         event = "enrol.succeeded",
         device = %identity.device.0,
         tenant = %identity.tenant.0,
+        key_protection = ?identity.key_protection,
         "the device enrolled"
     );
     Ok((identity, store))
@@ -308,8 +342,14 @@ fn context_with_environment(
         }
         None => Arc::new(ArcSwap::from_pointee(set)),
     };
-    let shared_cert = tls::SharedClientIdentity::new(identity.chain.clone(), identity.key.clone());
-    let tls = tls::enrolled_config(trust.clone(), shared_cert.clone())
+    let shared_cert =
+        tls::SharedClientIdentity::new_device(identity.chain.clone(), identity.key.clone());
+    let tls_opts = tls::TlsOptions {
+        crypto_profile: config.crypto_profile,
+        trust_mode: config.trust_mode,
+        os_roots: None,
+    };
+    let tls = tls::enrolled_config_with_options(trust.clone(), shared_cert.clone(), &tls_opts)
         .map_err(StartError::BadIdentity)?;
     let store = Arc::new(store);
     let renew_store = Arc::clone(&store);

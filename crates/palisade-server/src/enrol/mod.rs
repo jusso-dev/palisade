@@ -32,6 +32,7 @@
 //! server uses [`MemoryStore`] and [`MemoryRepository`]. The certificate
 //! authority is [`Authority`].
 
+pub mod admin;
 pub mod authority;
 pub mod dev;
 pub mod events;
@@ -39,12 +40,14 @@ pub mod health;
 pub mod inventory;
 pub mod limit;
 pub mod pg_store;
+pub mod production;
 mod push;
 pub mod repo;
 pub mod store;
 
+use std::collections::BTreeMap;
 use std::net::IpAddr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use axum::Router;
@@ -56,16 +59,19 @@ use axum::routing::{get, post};
 use palisade_fileid::authenticode::CertSummary;
 use palisade_proto::comms::{
     self, Base64, CheckIn, CheckInResponse, DeregisterRequest, DeregisterResponse, ENROL_MAX_AGE,
-    EnrolRequest, EnrolResponse, ErrorCode, RenewRequest, RenewResponse, code,
+    EnrolRequest, EnrolResponse, ErrorCode, EscrowKeyResponse, MAX_REVOCATION_ENTRIES,
+    ReenrolRequest, RenewRequest, RenewResponse, RevocationListResponse, RevokedSerialEntry, code,
 };
 use palisade_proto::events::{BoundedVec, HostId, Sha256Hex, TenantId, Text, Timestamp, Uuid7};
+use palisade_proto::pki::escrow::{EscrowSealed, EscrowSession};
+use palisade_proto::pki::issue::Revoked;
 use palisade_proto::pki::{Clock, spki_sha256};
 use serde_json::json;
 
 use crate::http::{ClientCert, Peer};
 use crate::problem::Problem;
 
-pub use authority::Authority;
+pub use authority::{Authority, AuthorityFiles};
 pub use events::{EventStore, MemoryEvents};
 pub use inventory::{
     DeviceInventoryEntry, DeviceInventorySnapshot, DeviceInventoryStore, MemoryDeviceInventory,
@@ -73,7 +79,10 @@ pub use inventory::{
 };
 pub use pg_store::{DeviceCertificateRecord, PgEnrolStore};
 pub use repo::{FileRepository, MemoryRepository};
-pub use store::{CodeRecord, CodeRefusal, DeviceRecord, EnrolStore, IpNet, MemoryStore, Published};
+pub use store::{
+    CodeEntry, CodeRecord, CodeRefusal, DeviceRecord, DeviceStatus, DuplicateReason, EnrolStore,
+    IpNet, MemoryStore, Published, RevokedCertEntry, StaleCleanupReport,
+};
 
 use limit::Limiter;
 
@@ -83,8 +92,24 @@ pub const SOURCE_LIMIT_PER_MINUTE: u32 = 10;
 pub const CODE_LIMIT_PER_HOUR: u32 = 100;
 /// The default device certificate lifetime, in days (#223).
 pub const DEFAULT_CERT_DAYS: u16 = 30;
+/// Default grace window for expired-certificate re-enrolment, in days (#223).
+pub const DEFAULT_REENROL_GRACE_DAYS: u16 = 90;
+/// Default concurrent-IP / MAC-mismatch clone detection window, in seconds (#223).
+pub const DEFAULT_DUPLICATE_WINDOW_SECS: u64 = 300;
+/// Default inactivity threshold after which devices are marked stale, in days (#223).
+pub const DEFAULT_STALE_AFTER_DAYS: u16 = 30;
+/// Default inactivity threshold after which stale devices are deleted, in days (#223).
+pub const DEFAULT_DELETE_STALE_AFTER_DAYS: u16 = 90;
 /// Time for an interrupted renewal to recover its already-issued certificate.
 const RENEWAL_RECOVERY_MICROS: i64 = 24 * 60 * 60 * 1_000_000;
+/// Lifetime of an ephemeral enrolment escrow session (5 minutes).
+const ESCROW_SESSION_TTL_MICROS: i64 = 5 * 60 * 1_000_000;
+/// Maximum concurrent pending enrolment escrow sessions held in memory.
+const MAX_ESCROW_SESSIONS: usize = 4096;
+/// Microseconds in one day.
+const MICROS_PER_DAY: i64 = 86_400 * 1_000_000;
+/// CRL validity horizon returned by `GET /v1/revocations` (1 hour).
+const CRL_NEXT_UPDATE_MICROS: i64 = 3600 * 1_000_000;
 
 /// Settings for the enrolment service.
 #[derive(Debug, Clone)]
@@ -95,6 +120,19 @@ pub struct EnrolSettings {
     pub checkin_interval_s: u32,
     /// The agent listener's URL, sent in the enrolment reply.
     pub checkin_url: Option<String>,
+    /// Allow expired-certificate grace-period re-enrolment (`POST /v1/reenrol`, #223).
+    pub allow_reenrol_on_expiry: bool,
+    /// Maximum days after certificate expiry during which grace re-enrolment is accepted (#223).
+    pub reenrol_grace_days: u16,
+    /// Window (in seconds) within which concurrent check-ins from distinct IPs or
+    /// disjoint MACs flag `device.duplicate_suspected` (#223).
+    pub duplicate_window_secs: u64,
+    /// Automatically place suspected duplicate devices into `quarantine` (#223).
+    pub auto_quarantine_duplicates: bool,
+    /// Days of inactivity before a device is marked stale (#223).
+    pub stale_after_days: u16,
+    /// Days of inactivity before a stale device is deleted (#223).
+    pub delete_stale_after_days: u16,
 }
 
 impl Default for EnrolSettings {
@@ -103,8 +141,19 @@ impl Default for EnrolSettings {
             cert_days: DEFAULT_CERT_DAYS,
             checkin_interval_s: comms::DEFAULT_CHECKIN_INTERVAL_S,
             checkin_url: None,
+            allow_reenrol_on_expiry: true,
+            reenrol_grace_days: DEFAULT_REENROL_GRACE_DAYS,
+            duplicate_window_secs: DEFAULT_DUPLICATE_WINDOW_SECS,
+            auto_quarantine_duplicates: false,
+            stale_after_days: DEFAULT_STALE_AFTER_DAYS,
+            delete_stale_after_days: DEFAULT_DELETE_STALE_AFTER_DAYS,
         }
     }
+}
+
+struct PendingEscrow {
+    session: EscrowSession,
+    expires_at: Timestamp,
 }
 
 /// Everything the handlers share.
@@ -118,6 +167,8 @@ pub struct EnrolService {
     command_nudges: tokio::sync::broadcast::Sender<(TenantId, HostId)>,
     by_source: Limiter<IpAddr>,
     by_code: Limiter<Sha256Hex>,
+    escrow_sessions: Mutex<BTreeMap<[u8; palisade_proto::pki::escrow::KEY_ID_LEN], PendingEscrow>>,
+    quarantine_policies: Mutex<BTreeMap<(TenantId, Uuid7), Published>>,
     health: std::sync::OnceLock<health::Store>,
     events: std::sync::OnceLock<Arc<dyn EventStore>>,
     inventory: std::sync::OnceLock<Arc<dyn DeviceInventoryStore>>,
@@ -156,6 +207,8 @@ impl EnrolService {
             command_nudges: tokio::sync::broadcast::channel(256).0,
             by_source: Limiter::new(SOURCE_LIMIT_PER_MINUTE, Duration::from_secs(60)),
             by_code: Limiter::new(CODE_LIMIT_PER_HOUR, Duration::from_secs(3600)),
+            escrow_sessions: Mutex::default(),
+            quarantine_policies: Mutex::default(),
             health: std::sync::OnceLock::new(),
             events: std::sync::OnceLock::new(),
             inventory: std::sync::OnceLock::new(),
@@ -204,15 +257,26 @@ impl EnrolService {
         self.inventory.get()
     }
 
-    /// The routes for the admin listener: enrolment.
+    /// The routes for the admin listener: enrolment, device-secret escrow key
+    /// exchange, and expired-certificate grace re-enrolment.
     pub fn admin_routes(self: &Arc<Self>) -> Router {
         Router::new()
+            .route(comms::PATH_ESCROW_KEY, get(escrow_key))
             .route(comms::PATH_ENROL, post(enrol))
+            .route(comms::PATH_REENROL, post(reenrol))
             .with_state(Arc::clone(self))
     }
 
+    /// Authenticated operator management routes for registration codes, device
+    /// lifecycle (revoke, quarantine, unquarantine, stale cleanup), and
+    /// revocation list inspection (#223).
+    pub fn operator_routes(self: &Arc<Self>, tokens: Arc<dyn crate::token::TokenStore>) -> Router {
+        admin::routes(Arc::clone(self), tokens)
+    }
+
     /// The routes for the agent listener: check-in, renewal, policy, trust set,
-    /// signed update artefacts (#66) and the file repository (#64).
+    /// relay revocation sync (#223), signed update artefacts (#66) and the file
+    /// repository (#64).
     pub fn agent_routes(self: &Arc<Self>) -> Router {
         let uploads = Router::new()
             .route(comms::ingest::PATH_EVENTS, post(ingest_events))
@@ -271,6 +335,7 @@ impl EnrolService {
             .route(comms::PATH_RENEW, post(renew))
             .route(comms::PATH_POLICY, get(policy))
             .route(comms::PATH_TRUST, get(trust))
+            .route(comms::PATH_REVOCATIONS, get(revocations))
             .route(palisade_proto::update::PATH_UPDATE_ROOT, get(update_root))
             .route(
                 palisade_proto::update::PATH_UPDATE_MANIFEST,
@@ -282,6 +347,117 @@ impl EnrolService {
             )
             .merge(uploads)
             .with_state(Arc::clone(self))
+    }
+
+    /// Revokes `device` at the current clock time, updating the relay
+    /// revocation list immediately (#223).
+    pub fn revoke_device(&self, device: HostId) -> bool {
+        let now = self.clock.now();
+        let revoked = self.store.revoke_device_at(device, now);
+        if revoked {
+            tracing::info!(
+                event = "device.revoked",
+                device = %device.0,
+                "device revoked"
+            );
+        }
+        revoked
+    }
+
+    /// Runs the stale-device cleanup sweep using the configured thresholds (#223).
+    pub fn sweep_stale(&self, tenant: Option<TenantId>) -> StaleCleanupReport {
+        let now = self.clock.now();
+        let stale_micros = i64::from(self.settings.stale_after_days).saturating_mul(MICROS_PER_DAY);
+        let delete_micros =
+            i64::from(self.settings.delete_stale_after_days).saturating_mul(MICROS_PER_DAY);
+        let report = self
+            .store
+            .sweep_stale(tenant, now, stale_micros, delete_micros);
+        if !report.marked_stale.is_empty() || !report.deleted.is_empty() {
+            tracing::info!(
+                event = "device.stale_sweep",
+                marked_stale = report.marked_stale.len(),
+                deleted = report.deleted.len(),
+                "stale device cleanup sweep completed"
+            );
+        }
+        report
+    }
+
+    /// Returns a signed lockdown policy bundle for a quarantined device's
+    /// `(tenant, group)`, caching it per `(tenant, group)`.
+    pub(super) fn quarantine_policy(&self, tenant: TenantId, group: Uuid7) -> Option<Published> {
+        {
+            let guard = self
+                .quarantine_policies
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if let Some(cached) = guard.get(&(tenant, group)) {
+                return Some(cached.clone());
+            }
+        }
+        if !self.authority.can_sign_policy() {
+            return None;
+        }
+        let published =
+            match self
+                .authority
+                .sign_quarantine_lockdown_policy(tenant, group, self.clock.now())
+            {
+                Ok(p) => p,
+                Err(e) => {
+                    tracing::error!(error = %e, "failed to sign quarantine lockdown policy");
+                    return None;
+                }
+            };
+        let mut guard = self
+            .quarantine_policies
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        guard.insert((tenant, group), published.clone());
+        Some(published)
+    }
+
+    /// Builds a signed revocation list snapshot for `tenant` (or all tenants
+    /// when `None`) for relay sync (#223).
+    pub(super) fn build_revocation_list(
+        &self,
+        tenant: Option<TenantId>,
+    ) -> Option<RevocationListResponse> {
+        let now = self.clock.now();
+        let next_update =
+            Timestamp::from_unix_micros(now.unix_micros().saturating_add(CRL_NEXT_UPDATE_MICROS))?;
+        let (version, entries) = self.store.revocation_snapshot(tenant);
+        let crl_entries: Vec<Revoked> = entries
+            .iter()
+            .map(|e| Revoked {
+                serial: e.serial.clone(),
+                revoked_at: e.revoked_at,
+                reason: None,
+            })
+            .collect();
+        let crl_der = self
+            .authority
+            .issue_crl(version.max(1), now, next_update, &crl_entries)
+            .ok()?;
+        let revoked: Vec<RevokedSerialEntry> = entries
+            .into_iter()
+            .take(MAX_REVOCATION_ENTRIES)
+            .filter_map(|e| {
+                Some(RevokedSerialEntry {
+                    device_id: e.device,
+                    serial_hex: Text::new(encode_hex(&e.serial)).ok()?,
+                    revoked_at: e.revoked_at,
+                })
+            })
+            .collect();
+        Some(RevocationListResponse {
+            version,
+            issued_at: now,
+            next_update,
+            crl_der: Base64::new(crl_der).ok()?,
+            revoked: BoundedVec::new(revoked).ok()?,
+        })
     }
 
     /// Queues a command for `device`, delivered with its next check-in.
@@ -355,6 +531,16 @@ fn decode_hex(s: &str) -> Option<Vec<u8>> {
         .collect()
 }
 
+pub(super) fn encode_hex(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(char::from(HEX[usize::from(b >> 4)]));
+        out.push(char::from(HEX[usize::from(b & 0x0f)]));
+    }
+    out
+}
+
 /// A refusal before it becomes a response.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Refusal(StatusCode, ErrorCode);
@@ -419,6 +605,57 @@ fn new_device_id(now: Timestamp) -> Option<HostId> {
     Uuid7::from_bytes(bytes).map(HostId)
 }
 
+async fn escrow_key(
+    State(svc): State<Arc<EnrolService>>,
+    Extension(Peer(peer)): Extension<Peer>,
+) -> Response {
+    let now = svc.clock.now();
+    let source = peer.ip();
+    if let Err(retry) = svc.by_source.check(&source, now) {
+        tracing::warn!(event = "enrol.rejected.ratelimit", %source, "escrow-key rate limit (source)");
+        return rate_limited(retry);
+    }
+    let Ok(session) = EscrowSession::generate() else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    let offer = session.offer();
+    let Some(expires_at) =
+        Timestamp::from_unix_micros(now.unix_micros().saturating_add(ESCROW_SESSION_TTL_MICROS))
+    else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    {
+        let mut guard = svc
+            .escrow_sessions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        guard.retain(|_, entry| entry.expires_at > now);
+        if guard.len() >= MAX_ESCROW_SESSIONS
+            && let Some(&oldest) = guard.keys().next()
+        {
+            guard.remove(&oldest);
+        }
+        guard.insert(
+            offer.key_id,
+            PendingEscrow {
+                session,
+                expires_at,
+            },
+        );
+    }
+    let response = (|| {
+        Some(EscrowKeyResponse {
+            key_id: Base64::new(offer.key_id.to_vec()).ok()?,
+            public_key: Base64::new(offer.public_point.to_vec()).ok()?,
+            expires_at,
+        })
+    })();
+    match response {
+        Some(r) => json_response(&r),
+        None => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
 async fn enrol(
     State(svc): State<Arc<EnrolService>>,
     Extension(Peer(peer)): Extension<Peer>,
@@ -459,6 +696,50 @@ async fn enrol(
         tracing::warn!(event = "enrol.rejected.replay", %source, "enrolment refused: replayed request");
         return refuse(StatusCode::BAD_REQUEST, ErrorCode::BadRequest);
     }
+    let key_sha256 = spki_sha256(key.spki_der());
+    let escrowed_device_secret = if let Some(escrowed) = &payload.escrowed_secret {
+        let Ok(key_id): Result<[u8; palisade_proto::pki::escrow::KEY_ID_LEN], _> =
+            escrowed.key_id.as_bytes().try_into()
+        else {
+            return refuse(StatusCode::BAD_REQUEST, ErrorCode::BadRequest);
+        };
+        let Ok(ephemeral_point): Result<[u8; 97], _> = escrowed.ephemeral_key.as_bytes().try_into()
+        else {
+            return refuse(StatusCode::BAD_REQUEST, ErrorCode::BadRequest);
+        };
+        let pending = {
+            let mut guard = svc
+                .escrow_sessions
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            guard.retain(|_, entry| entry.expires_at > now);
+            guard.remove(&key_id)
+        };
+        let Some(pending) = pending else {
+            tracing::warn!(
+                event = "enrol.rejected.escrow",
+                %source,
+                "enrolment refused: unknown or expired escrow session"
+            );
+            return refuse(StatusCode::BAD_REQUEST, ErrorCode::BadRequest);
+        };
+        let sealed = EscrowSealed {
+            key_id,
+            ephemeral_point,
+            ciphertext: escrowed.ciphertext.as_bytes().to_vec(),
+        };
+        let Ok(secret) = pending.session.open(&key_sha256, &sealed) else {
+            tracing::warn!(
+                event = "enrol.rejected.escrow",
+                %source,
+                "enrolment refused: invalid escrowed device secret"
+            );
+            return refuse(StatusCode::BAD_REQUEST, ErrorCode::BadRequest);
+        };
+        Some(secret)
+    } else {
+        None
+    };
     let Ok(code) = code::normalise(payload.code.as_str()) else {
         tracing::warn!(event = "enrol.rejected.code", %source, "enrolment refused: code");
         return refuse(StatusCode::FORBIDDEN, ErrorCode::CodeRejected);
@@ -500,11 +781,30 @@ async fn enrol(
                 return StatusCode::INTERNAL_SERVER_ERROR.into_response();
             }
         };
+    if record.permit_replace {
+        let retired = svc.store.replace_vdi_hostname(
+            record.tenant,
+            record.group,
+            payload.facts.hostname.as_str(),
+            device,
+            now,
+        );
+        if !retired.is_empty() {
+            tracing::info!(
+                event = "device.vdi_replaced",
+                device = %device.0,
+                tenant = %record.tenant.0,
+                group = %record.group,
+                retired_count = retired.len(),
+                "VDI permit_replace retired prior device record(s)"
+            );
+        }
+    }
     svc.store.add_device(DeviceRecord {
         device,
         tenant: record.tenant,
         group: record.group,
-        key_sha256: spki_sha256(key.spki_der()),
+        key_sha256,
         serial: cert.serial().to_vec(),
         key_protection: payload.key_protection,
         hostname: payload.facts.hostname.to_string(),
@@ -513,31 +813,64 @@ async fn enrol(
         enrolled_at: now,
         last_seen: None,
         revoked: false,
+        quarantined: false,
+        duplicate_suspected: false,
+        smbios_uuid: payload
+            .facts
+            .smbios_uuid
+            .as_ref()
+            .map(|u| u.as_str().to_owned()),
+        macs: payload
+            .facts
+            .macs
+            .iter()
+            .map(|m| m.as_str().to_owned())
+            .collect(),
+        last_ip: Some(source),
+        cert_expires_at: Some(cert.validity().not_after()),
+        stale_at: None,
+        replaced_by: None,
     });
     tracing::info!(
         event = "enrol.succeeded",
         device = %device.0,
         tenant = %record.tenant.0,
         group = %record.group,
+        key_protection = ?payload.key_protection,
         %source,
         "device enrolled"
     );
-    let daily_code_secret = match svc.unlock.get() {
-        Some(unlock) => match unlock.enroll_device_daily_secret(record.tenant, device, device.0) {
-            Ok(secret) => match Base64::new(secret.as_bytes().to_vec()) {
-                Ok(encoded) => Some(encoded),
-                Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
-            },
-            Err(e) => {
+    let daily_code_secret = match (svc.unlock.get(), escrowed_device_secret) {
+        (Some(unlock), Some(secret)) => {
+            if let Err(e) =
+                unlock.escrow_device_daily_secret(record.tenant, device, device.0, secret)
+            {
                 tracing::error!(
                     error = %e,
                     device = %device.0,
-                    "failed to escrow per-device daily-code secret at enrolment"
+                    "failed to store device-escrowed daily-code secret at enrolment"
                 );
                 return StatusCode::INTERNAL_SERVER_ERROR.into_response();
             }
-        },
-        None => None,
+            None
+        }
+        (Some(unlock), None) => {
+            match unlock.enroll_device_daily_secret(record.tenant, device, device.0) {
+                Ok(secret) => match Base64::new(secret.as_bytes().to_vec()) {
+                    Ok(encoded) => Some(encoded),
+                    Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+                },
+                Err(e) => {
+                    tracing::error!(
+                        error = %e,
+                        device = %device.0,
+                        "failed to escrow per-device daily-code secret at enrolment"
+                    );
+                    return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+                }
+            }
+        }
+        (None, _) => None,
     };
     let mut chain = vec![cert.der().to_vec()];
     chain.extend(svc.authority.chain());
@@ -561,6 +894,138 @@ async fn enrol(
                 None => None,
             },
             daily_code_secret,
+        })
+    })();
+    match response {
+        Some(r) => json_response(&r),
+        None => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
+async fn reenrol(
+    State(svc): State<Arc<EnrolService>>,
+    Extension(Peer(peer)): Extension<Peer>,
+    body: Bytes,
+) -> Response {
+    let now = svc.clock.now();
+    let source = peer.ip();
+    if let Err(retry) = svc.by_source.check(&source, now) {
+        tracing::warn!(event = "enrol.rejected.ratelimit", %source, "re-enrolment rate limit (source)");
+        return rate_limited(retry);
+    }
+    if !svc.settings.allow_reenrol_on_expiry {
+        tracing::warn!(event = "reenrol.rejected.disabled", %source, "expired-certificate grace re-enrolment is disabled");
+        return refuse(StatusCode::FORBIDDEN, ErrorCode::ReenrolDisabled);
+    }
+    if body.len() > comms::MAX_ENROL_BODY {
+        return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+    }
+    let Ok(request) = serde_json::from_slice::<ReenrolRequest>(&body) else {
+        return refuse(StatusCode::BAD_REQUEST, ErrorCode::BadRequest);
+    };
+    let Ok((payload, new_key, prev_key)) = request.open() else {
+        tracing::warn!(event = "reenrol.rejected.proof", %source, "re-enrolment refused: invalid dual proof of possession");
+        return refuse(StatusCode::BAD_REQUEST, ErrorCode::BadRequest);
+    };
+    let age = now
+        .unix_micros()
+        .saturating_sub(payload.created_at.unix_micros());
+    if age.abs() > ENROL_MAX_AGE * 1_000_000 {
+        return refuse(StatusCode::BAD_REQUEST, ErrorCode::BadRequest);
+    }
+    let Some(nonce_expiry) = Timestamp::from_unix_micros(
+        now.unix_micros()
+            .saturating_add(2 * ENROL_MAX_AGE * 1_000_000),
+    ) else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    if !svc
+        .store
+        .remember_nonce(payload.nonce.as_bytes(), now, nonce_expiry)
+    {
+        tracing::warn!(event = "reenrol.rejected.replay", %source, "re-enrolment refused: replayed request");
+        return refuse(StatusCode::BAD_REQUEST, ErrorCode::BadRequest);
+    }
+    let old_serial = payload.expired_serial.as_bytes();
+    let old_key_sha256 = spki_sha256(prev_key.spki_der());
+    let new_key_sha256 = spki_sha256(new_key.spki_der());
+    let grace_micros = i64::from(svc.settings.reenrol_grace_days).saturating_mul(MICROS_PER_DAY);
+    let Some(existing) = svc.store.device(payload.device_id) else {
+        return refuse(StatusCode::FORBIDDEN, ErrorCode::DeviceRejected);
+    };
+    if existing.revoked
+        || existing.serial.as_slice() != old_serial
+        || existing.key_sha256 != old_key_sha256
+    {
+        tracing::warn!(
+            event = "reenrol.rejected.device",
+            device = %payload.device_id.0,
+            %source,
+            "re-enrolment refused: revoked or unknown device certificate"
+        );
+        return refuse(StatusCode::FORBIDDEN, ErrorCode::DeviceRejected);
+    }
+    if let Some(exp) = existing.cert_expires_at
+        && now.unix_micros() > exp.unix_micros().saturating_add(grace_micros)
+    {
+        tracing::warn!(
+            event = "reenrol.rejected.grace_expired",
+            device = %payload.device_id.0,
+            %source,
+            "re-enrolment refused: grace period exceeded"
+        );
+        return refuse(StatusCode::FORBIDDEN, ErrorCode::DeviceRejected);
+    }
+    let cert = match svc.authority.issue_device(
+        &new_key,
+        existing.device,
+        existing.tenant,
+        now,
+        svc.settings.cert_days,
+    ) {
+        Ok(c) => c,
+        Err(e) => {
+            tracing::error!(error = %e, device = %existing.device.0, "device re-enrolment issuance failed");
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
+    };
+    if svc
+        .store
+        .reenrol_expired(
+            existing.device,
+            old_serial,
+            &old_key_sha256,
+            new_key_sha256,
+            cert.serial().to_vec(),
+            payload.key_protection,
+            cert.validity().not_after(),
+            now,
+            grace_micros,
+        )
+        .is_none()
+    {
+        return refuse(StatusCode::FORBIDDEN, ErrorCode::DeviceRejected);
+    }
+    tracing::info!(
+        event = "device.cert_reenrolled",
+        device = %existing.device.0,
+        tenant = %existing.tenant.0,
+        %source,
+        "expired device certificate re-enrolled within grace period"
+    );
+    let mut chain = vec![cert.der().to_vec()];
+    chain.extend(svc.authority.chain());
+    let response = (|| {
+        Some(RenewResponse {
+            chain: BoundedVec::new(
+                chain
+                    .into_iter()
+                    .map(Base64::new)
+                    .collect::<Result<Vec<_>, _>>()
+                    .ok()?,
+            )
+            .ok()?,
+            trust_set: Some(Base64::new(svc.authority.trust_set().to_vec()).ok()?),
         })
     })();
     match response {
@@ -694,6 +1159,8 @@ async fn renew(
             None => refuse(StatusCode::FORBIDDEN, ErrorCode::DeviceRejected),
         };
     }
+    svc.store
+        .update_cert_expiry(device.device, cert.validity().not_after());
     tracing::info!(event = "device.cert_renewed", device = %device.device.0,
         tenant = %device.tenant.0, "device certificate renewed");
     json_response(response.as_ref())
@@ -733,6 +1200,7 @@ async fn deregister(
 async fn check_in(
     State(svc): State<Arc<EnrolService>>,
     cert: Option<Extension<ClientCert>>,
+    peer: Option<Extension<Peer>>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
@@ -751,6 +1219,32 @@ async fn check_in(
         .get(comms::IMAGE_ORIGIN_HEADER)
         .and_then(|v| v.to_str().ok())
         .and_then(comms::ImageOrigin::parse);
+    if let Some(Extension(Peer(addr))) = peer {
+        let macs: Vec<String> = report.macs.iter().map(|m| m.as_str().to_owned()).collect();
+        let window_micros = i64::try_from(svc.settings.duplicate_window_secs)
+            .unwrap_or(i64::MAX / 1_000_000)
+            .saturating_mul(1_000_000);
+        if let Some(reason) = svc.store.record_checkin_fingerprint(
+            device.device,
+            now,
+            addr.ip(),
+            report.smbios_uuid.as_ref().map(|u| u.as_str()),
+            &macs,
+            window_micros,
+            svc.settings.auto_quarantine_duplicates,
+        ) {
+            tracing::warn!(
+                event = "device.duplicate_suspected",
+                device = %device.device.0,
+                tenant = %device.tenant.0,
+                reason = reason.as_str(),
+                auto_quarantined = svc.settings.auto_quarantine_duplicates,
+                "suspected duplicate / cloned device identity detected"
+            );
+        }
+    }
+    // Re-read device in case auto-quarantine transitioned its state.
+    let device = svc.store.device(device.device).unwrap_or(device);
     // Health is diagnostic. Bound the wait even when the database stops
     // replying; the next full check-in carries current diagnostics again.
     let health_write = svc.health().record(
@@ -777,6 +1271,7 @@ async fn check_in(
         policy_status = ?report.policy_status,
         trust_version = report.trust_version,
         health = ?report.health,
+        quarantined = device.quarantined,
         "check-in"
     );
     let revoked_unlock_nonces = if let Some(unlock) = svc.unlock.get() {
@@ -843,7 +1338,12 @@ async fn check_in(
     } else {
         None
     };
-    let published = svc.store.published(device.tenant, device.group);
+    let published = if device.quarantined {
+        svc.quarantine_policy(device.tenant, device.group)
+    } else {
+        svc.store.published(device.tenant, device.group)
+    };
+    let (revocation_version, _) = svc.store.revocation_snapshot(Some(device.tenant));
     let commands = if headers
         .get("palisade-defer-uploads")
         .is_some_and(|value| value == "1")
@@ -870,6 +1370,8 @@ async fn check_in(
         commands: BoundedVec::new(commands).unwrap_or_default(),
         revoked_unlock_nonces,
         update_offer,
+        revocation_version,
+        quarantined: device.quarantined,
     });
     response
         .headers_mut()
@@ -930,6 +1432,12 @@ async fn policy(
         Ok(d) => d,
         Err(r) => return r.into_response(),
     };
+    if device.quarantined {
+        return match svc.quarantine_policy(device.tenant, device.group) {
+            Some(published) => binary_response(&published.envelope),
+            None => refuse(StatusCode::NOT_FOUND, ErrorCode::NotFound),
+        };
+    }
     let base = query
         .as_deref()
         .and_then(|q| q.strip_prefix("base="))
@@ -937,6 +1445,20 @@ async fn policy(
     match svc.store.policy_bytes(device.tenant, device.group, base) {
         Some(envelope) => binary_response(&envelope),
         None => refuse(StatusCode::NOT_FOUND, ErrorCode::NotFound),
+    }
+}
+
+async fn revocations(
+    State(svc): State<Arc<EnrolService>>,
+    cert: Option<Extension<ClientCert>>,
+) -> Response {
+    let device = match svc.device(cert.as_ref().map(|e| &e.0)) {
+        Ok(d) => d,
+        Err(r) => return r.into_response(),
+    };
+    match svc.build_revocation_list(Some(device.tenant)) {
+        Some(list) => json_response(&list),
+        None => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }
 }
 

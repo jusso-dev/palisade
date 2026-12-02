@@ -251,6 +251,7 @@ impl DevServer {
                 revoked: false,
                 allowed_sources: Vec::new(),
                 require_hardware_key: false,
+                permit_replace: false,
             },
         );
         let ca_pin = format!("sha256/{}", dev.authority.root_key().spki_sha256());

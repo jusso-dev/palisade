@@ -405,6 +405,8 @@ impl Server {
                     commands: BoundedVec::new(commands).unwrap(),
                     revoked_unlock_nonces: BoundedVec::default(),
                     update_offer: None,
+                    revocation_version: 0,
+                    quarantined: false,
                 };
                 (200, "application/json", serde_json::to_vec(&reply).unwrap())
             }
@@ -719,6 +721,9 @@ fn enrol_config(env: &Env, code: &str, pin: Sha256Hex) -> EnrolConfig {
         ca_pin: pin,
         proxy: None,
         no_proxy: Vec::new(),
+        crypto_profile: tls::CryptoProfile::Default,
+        trust_mode: tls::TrustMode::Pinned,
+        require_hardware_key: false,
     }
 }
 
@@ -745,6 +750,7 @@ impl InventoryPeer {
             enrol: Some(enrol_config(&env, "ABCDEFGHJKMN", env.server.pki.pin())),
             proxy: None,
             no_proxy: Vec::new(),
+            ..CommsConfig::default()
         };
         let (identity, store) = load_or_enrol(
             &config,
@@ -867,6 +873,7 @@ async fn the_agent_enrols_checks_in_and_takes_trust_sets_and_policy() {
         enrol: Some(enrol_config(&env, "ABCDEFGHJKMN", env.server.pki.pin())),
         proxy: None,
         no_proxy: Vec::new(),
+        ..CommsConfig::default()
     };
     let facts = device_facts("ws-01").unwrap();
 
@@ -1028,6 +1035,7 @@ async fn sealed_image_enrols_five_distinct_clones_and_recovers_their_identity() 
         enrol: Some(enrol_config(&env, "ABCDEFGHJKMN", env.server.pki.pin())),
         no_proxy: vec![],
         proxy: None,
+        ..CommsConfig::default()
     };
     let template = machine("template");
     let facts = device_facts("desktop").unwrap();
@@ -1217,6 +1225,7 @@ async fn a_wrong_pin_or_code_never_enrols() {
         enrol: None,
         proxy: None,
         no_proxy: Vec::new(),
+        ..CommsConfig::default()
     };
     assert!(matches!(
         load_or_enrol(
@@ -1274,6 +1283,7 @@ async fn an_unavailable_direct_endpoint_fails_over_to_the_relay_and_returns() {
         enrol: Some(enrol_config(&env, "ABCDEFGHJKMN", env.server.pki.pin())),
         proxy: None,
         no_proxy: Vec::new(),
+        ..CommsConfig::default()
     };
     let (identity, store) = load_or_enrol(
         &config,
@@ -1476,6 +1486,7 @@ async fn the_subsystem_enrols_checks_in_and_stops_cleanly() {
         enrol: Some(enrol_config(&env, "ABCDEFGHJKMN", env.server.pki.pin())),
         proxy: None,
         no_proxy: Vec::new(),
+        ..CommsConfig::default()
     };
     let protector: subsystem::ProtectorFactory = Box::new(|| {
         MemoryProtector::new().map(|p| Box::new(p) as Box<dyn crate::policy_cache::Protector>)
@@ -1550,6 +1561,7 @@ async fn a_refused_code_leaves_the_subsystem_unhealthy_without_retrying() {
         enrol: Some(enrol_config(&env, "ZZZZZZZZZZZZ", env.server.pki.pin())),
         proxy: None,
         no_proxy: Vec::new(),
+        ..CommsConfig::default()
     };
     let sub = Arc::new(CommsSubsystem::new(
         config,
@@ -1586,6 +1598,7 @@ async fn events_are_uploaded_over_mtls_and_resent_until_acknowledged() {
         enrol: Some(enrol_config(&env, "ABCDEFGHJKMN", env.server.pki.pin())),
         proxy: None,
         no_proxy: Vec::new(),
+        ..CommsConfig::default()
     };
     let (identity, store) = load_or_enrol(
         &config,
@@ -1697,6 +1710,7 @@ async fn enrolled_intake_preserves_original_records_and_does_not_starve_current_
             enrol: Some(enrol_config(&env, "ABCDEFGHJKMN", env.server.pki.pin())),
             proxy: None,
             no_proxy: Vec::new(),
+            ..CommsConfig::default()
         };
         let (identity, store) = load_or_enrol(
             &config,
@@ -1885,6 +1899,7 @@ async fn check_in_uploads_identities_and_requested_files_over_mtls() {
         enrol: Some(enrol_config(&env, "ABCDEFGHJKMN", env.server.pki.pin())),
         proxy: None,
         no_proxy: Vec::new(),
+        ..CommsConfig::default()
     };
     let (identity, store) = load_or_enrol(
         &config,
@@ -2017,6 +2032,7 @@ async fn check_ins_carry_health_and_a_nudge_checks_in_early() {
         enrol: Some(enrol_config(&env, "ABCDEFGHJKMN", env.server.pki.pin())),
         proxy: None,
         no_proxy: Vec::new(),
+        ..CommsConfig::default()
     };
     let (identity, store) = load_or_enrol(
         &config,
@@ -2123,6 +2139,7 @@ async fn a_nudge_never_cuts_a_retry_wait_short() {
         enrol: Some(enrol_config(&env, "ABCDEFGHJKMN", env.server.pki.pin())),
         proxy: None,
         no_proxy: Vec::new(),
+        ..CommsConfig::default()
     };
     let (identity, store) = load_or_enrol(
         &config,
@@ -2243,6 +2260,7 @@ async fn a_non_push_agent_activates_a_publication_on_its_next_ten_second_poll() 
         enrol: Some(enrol_config(&env, "ABCDEFGHJKMN", env.server.pki.pin())),
         proxy: None,
         no_proxy: Vec::new(),
+        ..CommsConfig::default()
     };
     let (identity, store) = load_or_enrol(
         &config,

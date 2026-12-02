@@ -93,6 +93,7 @@ struct CodeRow {
     revoked: bool,
     allowed_sources: Vec<String>,
     require_hardware_key: bool,
+    permit_replace: bool,
 }
 
 #[derive(FromRow)]
@@ -109,10 +110,26 @@ struct DeviceRow {
     enrolled_at_micros: i64,
     last_seen_micros: Option<i64>,
     revoked: bool,
+    quarantined: bool,
+    duplicate_suspected: bool,
+    smbios_uuid: Option<String>,
+    macs: Vec<String>,
+    last_ip: Option<String>,
+    cert_expires_at_micros: Option<i64>,
+    stale_at_micros: Option<i64>,
+    replaced_by: Option<Uuid>,
 }
 
 impl DeviceRow {
     fn into_record(self) -> Result<DeviceRecord, DbError> {
+        let last_ip = self
+            .last_ip
+            .as_deref()
+            .map(|ip| {
+                ip.parse::<IpAddr>()
+                    .map_err(|_| DbError(format!("invalid device.last_ip `{ip}`")))
+            })
+            .transpose()?;
         Ok(DeviceRecord {
             device: HostId(uuid7(self.id, "device.id")?),
             tenant: TenantId(uuid7(self.tenant_id, "device.tenant_id")?),
@@ -132,6 +149,23 @@ impl DeviceRow {
                 .map(|m| ts(m, "device.last_seen"))
                 .transpose()?,
             revoked: self.revoked,
+            quarantined: self.quarantined,
+            duplicate_suspected: self.duplicate_suspected,
+            smbios_uuid: self.smbios_uuid,
+            macs: self.macs,
+            last_ip,
+            cert_expires_at: self
+                .cert_expires_at_micros
+                .map(|m| ts(m, "device.cert_expires_at"))
+                .transpose()?,
+            stale_at: self
+                .stale_at_micros
+                .map(|m| ts(m, "device.stale_at"))
+                .transpose()?,
+            replaced_by: self
+                .replaced_by
+                .map(|id| uuid7(id, "device.replaced_by").map(HostId))
+                .transpose()?,
         })
     }
 }
@@ -182,11 +216,11 @@ impl PgEnrolStore {
         sqlx::query(
             "INSERT INTO palisade.registration_code
                 (tenant_id, code_hash, group_id, expires_at, max_uses, uses,
-                 revoked, allowed_sources, require_hardware_key)
+                 revoked, allowed_sources, require_hardware_key, permit_replace)
              VALUES ($1, $2, $3,
                  CASE WHEN $4::bigint IS NULL THEN NULL
                       ELSE 'epoch'::timestamptz + $4 * interval '1 microsecond' END,
-                 $5, $6, $7, $8, $9)
+                 $5, $6, $7, $8, $9, $10)
              ON CONFLICT (tenant_id, code_hash)
              DO UPDATE SET
                  group_id = EXCLUDED.group_id,
@@ -196,6 +230,7 @@ impl PgEnrolStore {
                  revoked = EXCLUDED.revoked,
                  allowed_sources = EXCLUDED.allowed_sources,
                  require_hardware_key = EXCLUDED.require_hardware_key,
+                 permit_replace = EXCLUDED.permit_replace,
                  updated_at = now()",
         )
         .bind(uuid(record.tenant.0))
@@ -207,6 +242,7 @@ impl PgEnrolStore {
         .bind(record.revoked)
         .bind(&sources)
         .bind(record.require_hardware_key)
+        .bind(record.permit_replace)
         .execute(tx.conn())
         .await?;
         tx.commit().await
@@ -252,7 +288,7 @@ impl PgEnrolStore {
         let row: Option<CodeRow> = sqlx::query_as(
             "SELECT group_id,
                     (EXTRACT(EPOCH FROM expires_at) * 1000000)::bigint AS expires_at_micros,
-                    max_uses, uses, revoked, allowed_sources, require_hardware_key
+                    max_uses, uses, revoked, allowed_sources, require_hardware_key, permit_replace
              FROM palisade.registration_code
              WHERE tenant_id = $1 AND code_hash = $2
              FOR UPDATE",
@@ -322,6 +358,7 @@ impl PgEnrolStore {
             revoked: false,
             allowed_sources,
             require_hardware_key: row.require_hardware_key,
+            permit_replace: row.permit_replace,
         })
     }
 
@@ -373,13 +410,21 @@ impl PgEnrolStore {
         sqlx::query(
             "INSERT INTO palisade.device
                 (tenant_id, id, group_id, key_sha256, cert_serial, key_protection,
-                 hostname, enrolled_at, last_seen, revoked, vdi_clone, template_id)
+                 hostname, enrolled_at, last_seen, revoked, vdi_clone, template_id,
+                 quarantined, duplicate_suspected, smbios_uuid, macs, last_ip,
+                 cert_expires_at, stale_at, replaced_by)
              VALUES ($1, $2, $3, $4, $5, $6, $7,
                  'epoch'::timestamptz + $8 * interval '1 microsecond',
                  CASE WHEN $9::bigint IS NULL THEN NULL
                       ELSE 'epoch'::timestamptz + $9 * interval '1 microsecond' END,
                  $10, $11, (SELECT id FROM palisade.device
-                    WHERE $11 AND tenant_id=$1 AND group_id=$3 AND id=$12 AND id<>$2))",
+                    WHERE $11 AND tenant_id=$1 AND group_id=$3 AND id=$12 AND id<>$2),
+                 $13, $14, $15, $16, $17,
+                 CASE WHEN $18::bigint IS NULL THEN NULL
+                      ELSE 'epoch'::timestamptz + $18 * interval '1 microsecond' END,
+                 CASE WHEN $19::bigint IS NULL THEN NULL
+                      ELSE 'epoch'::timestamptz + $19 * interval '1 microsecond' END,
+                 $20)",
         )
         .bind(t)
         .bind(d)
@@ -393,6 +438,14 @@ impl PgEnrolStore {
         .bind(device.revoked)
         .bind(device.vdi_clone)
         .bind(device.template_id.map(|id| uuid(id.0)))
+        .bind(device.quarantined)
+        .bind(device.duplicate_suspected)
+        .bind(device.smbios_uuid.as_deref())
+        .bind(&device.macs)
+        .bind(device.last_ip.map(|ip| ip.to_string()))
+        .bind(device.cert_expires_at.map(Timestamp::unix_micros))
+        .bind(device.stale_at.map(Timestamp::unix_micros))
+        .bind(device.replaced_by.map(|id| uuid(id.0)))
         .execute(tx.conn())
         .await?;
 
@@ -429,7 +482,10 @@ impl PgEnrolStore {
                     hostname, vdi_clone, template_id,
                     (EXTRACT(EPOCH FROM enrolled_at) * 1000000)::bigint AS enrolled_at_micros,
                     (EXTRACT(EPOCH FROM last_seen) * 1000000)::bigint AS last_seen_micros,
-                    revoked
+                    revoked, quarantined, duplicate_suspected, smbios_uuid, macs, last_ip,
+                    (EXTRACT(EPOCH FROM cert_expires_at) * 1000000)::bigint AS cert_expires_at_micros,
+                    (EXTRACT(EPOCH FROM stale_at) * 1000000)::bigint AS stale_at_micros,
+                    replaced_by
              FROM palisade.device
              WHERE tenant_id = $1 AND id = $2",
         )
@@ -459,7 +515,10 @@ impl PgEnrolStore {
                     hostname, vdi_clone, template_id,
                     (EXTRACT(EPOCH FROM enrolled_at) * 1000000)::bigint AS enrolled_at_micros,
                     (EXTRACT(EPOCH FROM last_seen) * 1000000)::bigint AS last_seen_micros,
-                    revoked
+                    revoked, quarantined, duplicate_suspected, smbios_uuid, macs, last_ip,
+                    (EXTRACT(EPOCH FROM cert_expires_at) * 1000000)::bigint AS cert_expires_at_micros,
+                    (EXTRACT(EPOCH FROM stale_at) * 1000000)::bigint AS stale_at_micros,
+                    replaced_by
              FROM palisade.device
              WHERE tenant_id = $1 AND cert_serial = $2 AND key_sha256 = $3 AND NOT revoked",
         )
