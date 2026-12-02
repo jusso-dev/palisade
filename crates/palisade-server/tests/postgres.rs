@@ -1894,6 +1894,7 @@ async fn legacy_reviewer_hold_is_recovered_from_the_items_audit_history() {
             id: GuardId::LowEvidence,
             severity: Severity::Hold,
             message: "few devices".into(),
+            custom_id: None,
         });
         assert!(
             !serde_json::to_value(&item)
@@ -1957,6 +1958,46 @@ async fn legacy_reviewer_hold_is_recovered_from_the_items_audit_history() {
         assert_eq!(refreshed.reviewer_hold, Some(held));
         assert_eq!(auto_approve(&mut refreshed, item.created_at).is_err(), held);
     }
+}
+
+#[tokio::test]
+async fn pg_review_group_profiles_persist_with_tenant_isolation() {
+    use palisade_proto::events::{TenantId, Uuid7};
+    use palisade_server::recommend::profile::{
+        GroupProfile, Schedule, ScheduleCadence, VersionFloorPolicy,
+    };
+    use palisade_server::recommend::review::store::{PgReview, ReviewStore};
+
+    let Some(f) = Fixture::new("review_profiles").await else {
+        return;
+    };
+    f.migrate().await;
+    let (root, a, b) = (id(1), id(0xa), id(0xb));
+    seed(&f, root, a, id(0xa1), "tenant-a").await;
+    seed(&f, root, b, id(0xb1), "tenant-b").await;
+    let tenant = |u: Uuid| TenantId(Uuid7::from_bytes(*u.as_bytes()).unwrap());
+    let group = Uuid7::from_bytes(*id(0xa1).as_bytes()).unwrap();
+    let store = PgReview::new(Database::connect_runtime(&f.settings).unwrap());
+
+    assert_eq!(store.group_profile(tenant(a), group).await.unwrap(), None);
+
+    let mut profile = GroupProfile::default();
+    profile.config.version_floor_policy = VersionFloorPolicy::ObservedMinMinusMajor;
+    profile.schedule = Schedule {
+        cadence: ScheduleCadence::Daily,
+        hour_utc: 5,
+        weekday: None,
+    };
+    store
+        .save_group_profile(tenant(a), group, profile.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        store.group_profile(tenant(a), group).await.unwrap(),
+        Some(profile)
+    );
+    // Tenant B cannot see tenant A's saved group profile.
+    assert_eq!(store.group_profile(tenant(b), group).await.unwrap(), None);
 }
 
 #[tokio::test]

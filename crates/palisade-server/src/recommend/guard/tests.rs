@@ -748,3 +748,142 @@ fn g019_imported_only_evidence_is_held_and_skipped_by_auto_select() {
         "{selection:?}"
     );
 }
+
+#[test]
+fn g003_shell_and_interpreter_parents_are_blocked_and_list_cannot_be_emptied() {
+    let sha_val = "aa".repeat(32);
+    for (field, bad) in [
+        ("parent.path", r"C:\Windows\System32\cmd.exe"),
+        (
+            "parent.path",
+            r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
+        ),
+        ("parent.file_name", "explorer.exe"),
+        ("parent.file_name", "python.exe"),
+        ("grandparent.path", r"C:\Program Files\nodejs\node.exe"),
+        ("grandparent.file_name", "mshta.exe"),
+        ("parent.file_name", "*"),
+    ] {
+        let r = rule(json!({"all": [
+            crit("hash.sha256", "equals", &[&sha_val]),
+            crit(field, "equals", &[bad]),
+        ]}));
+        let found = check_rule(&r, &Settings::default());
+        assert!(
+            ids_of(&found).contains(&GuardId::ShellOrInterpreterParent),
+            "{field}={bad} should trigger G003: {found:?}"
+        );
+        assert_eq!(worst(&found), Some(Severity::Block));
+    }
+    // A dedicated non-shell internal updater passes G003.
+    let ok = rule(json!({"all": [
+        crit("hash.sha256", "equals", &[&sha_val]),
+        crit("parent.path", "equals", &[r"C:\Program Files\Acme\updater.exe"]),
+    ]}));
+    assert!(check_rule(&ok, &Settings::default()).is_empty());
+
+    // G003 cannot be lowered below Block.
+    let mut s = Settings::default();
+    assert_eq!(
+        s.set_severity(GuardId::ShellOrInterpreterParent, Severity::Hold),
+        Err(SettingsError::BelowFloor {
+            id: GuardId::ShellOrInterpreterParent,
+            floor: Severity::Block,
+        })
+    );
+    // blocked_parents cannot be emptied through API/JSON or stored settings.
+    assert!(serde_json::from_value::<Settings>(json!({ "blocked_parents": [] })).is_err());
+    s.blocked_parents.clear();
+    assert_eq!(s.check(), Err(SettingsError::EmptyBlockedParents));
+}
+
+#[test]
+fn custom_tenant_guardrails_evaluate_e02_conditions_and_categories() {
+    let ev = signed_ev(&[1, 2], 3);
+    let rec = rec_of(&ev);
+    let dest = Destination::default();
+    let sim = replayed();
+
+    // E02 condition language custom guardrail: hold any rule covering product "Suite".
+    let condition: Match =
+        serde_json::from_value(crit("meta.product_name", "equals", &["Suite"])).unwrap();
+    let settings = Settings {
+        custom_guardrails: vec![
+            CustomGuardrail {
+                id: "block-suite-product".into(),
+                description: Some("Suite is banned by tenant policy".into()),
+                severity: Severity::Block,
+                condition: Some(condition),
+                categories: Vec::new(),
+            },
+            CustomGuardrail {
+                id: "no-remote-access".into(),
+                description: Some("no rules for remote access tools".into()),
+                severity: Severity::Hold,
+                condition: None,
+                categories: vec![crate::catalogue::Category::RemoteAccess],
+            },
+        ],
+        ..Settings::default()
+    };
+    assert!(settings.check().is_ok());
+
+    let res = check(&rec, &ctx(&ev, &dest, Some(&sim), None), &settings);
+    assert!(
+        res.iter().any(|r| r.id == GuardId::Custom
+            && r.custom_id.as_deref() == Some("block-suite-product")
+            && r.severity == Severity::Block),
+        "{res:#?}"
+    );
+
+    // Category-based custom guardrail triggers when catalogue assessment matches.
+    let cat_settings = Settings {
+        custom_guardrails: vec![CustomGuardrail {
+            id: "no-remote-access".into(),
+            description: Some("no rules for remote access tools".into()),
+            severity: Severity::Block,
+            condition: None,
+            categories: vec![crate::catalogue::Category::RemoteAccess],
+        }],
+        ..Settings::default()
+    };
+    let assessment = crate::catalogue::Assessment {
+        application: uuid(77),
+        entry: "remote-tool".into(),
+        name: "Remote Tool".into(),
+        category: crate::catalogue::Category::RemoteAccess,
+        risk: Some(3),
+        business_value: Some(3),
+        combined: Some(3),
+        review_priority: false,
+        end_of_life: false,
+        below_min_version: Vec::new(),
+        version_risks: Vec::new(),
+        matched_files: vec![sha(1)],
+    };
+    let mut c = ctx(&ev, &dest, Some(&sim), None);
+    c.catalogue = Some(&assessment);
+    let res = check(&rec, &c, &cat_settings);
+    assert!(
+        res.iter().any(|r| r.id == GuardId::Custom
+            && r.custom_id.as_deref() == Some("no-remote-access")
+            && r.severity == Severity::Block),
+        "{res:#?}"
+    );
+
+    // Malformed custom guardrail (neither condition nor categories) fails check().
+    let invalid = Settings {
+        custom_guardrails: vec![CustomGuardrail {
+            id: "empty".into(),
+            description: None,
+            severity: Severity::Warn,
+            condition: None,
+            categories: Vec::new(),
+        }],
+        ..Settings::default()
+    };
+    assert!(matches!(
+        invalid.check(),
+        Err(SettingsError::InvalidCustomGuardrail { .. })
+    ));
+}

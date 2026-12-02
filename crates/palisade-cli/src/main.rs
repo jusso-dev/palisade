@@ -9,6 +9,7 @@ mod diagnostics;
 mod fileid;
 mod inbox;
 mod output;
+mod recommend;
 mod scan;
 mod update;
 
@@ -46,6 +47,8 @@ enum Command {
     },
     /// List, inspect and triage applications on the admin listener.
     Inbox(inbox::Inbox),
+    /// Run, list, inspect, accept and dismiss rule recommendations on the admin listener.
+    Recommend(recommend::Recommend),
     /// Sign and verify the signed update manifest of a release.
     Update {
         #[command(subcommand)]
@@ -175,6 +178,7 @@ fn main() -> ExitCode {
             command: AgentCommand::Subsystems { json },
         } => diagnostics::run(palisade_proto::local::Request::Subsystems, json),
         Command::Inbox(args) => args.run(),
+        Command::Recommend(args) => args.run(),
         Command::Scan(args) => scan::run(args),
         Command::Update { command } => update::run(command),
     }

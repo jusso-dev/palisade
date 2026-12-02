@@ -92,6 +92,7 @@ fn hold() -> GuardrailResult {
         id: GuardId::LowEvidence,
         severity: Severity::Hold,
         message: "few".into(),
+        custom_id: None,
     }
 }
 
@@ -100,6 +101,7 @@ fn block() -> GuardrailResult {
         id: GuardId::UserWritablePath,
         severity: Severity::Block,
         message: "writable".into(),
+        custom_id: None,
     }
 }
 
@@ -426,6 +428,7 @@ fn newly_accepted_catalogue_risk_changes_an_open_review() {
         id: GuardId::CatalogueRisk,
         severity: Severity::Hold,
         message: "priority review".into(),
+        custom_id: None,
     };
     let mut held = intake(
         &first,
@@ -688,6 +691,7 @@ fn auto_apply_takes_only_clean_strong_items_to_named_destinations() {
         id: GuardId::ExcessiveScope,
         severity: Severity::Warn,
         message: "w".into(),
+        custom_id: None,
     }];
     i[2].identity = Identity::PublisherProduct;
     let s = auto_select(&i, &auto_on(), 0);
@@ -1037,4 +1041,305 @@ fn statuses_round_trip_by_name() {
         assert_eq!(serde_json::to_value(s).unwrap(), json!(s.as_str()));
     }
     assert_eq!(Status::parse("nope"), None);
+}
+
+fn result(id: GuardId, severity: Severity) -> GuardrailResult {
+    GuardrailResult {
+        id,
+        custom_id: None,
+        severity,
+        message: "test".to_owned(),
+    }
+}
+
+#[test]
+fn dual_approval_is_configurable_per_guardrail_id() {
+    let rec = recs().remove(0);
+    let mut settings = guard::Settings::default();
+    // Removing LowEvidence from require_dual_approval_for lets a single reviewer approve.
+    settings
+        .require_dual_approval_for
+        .remove(&GuardId::LowEvidence);
+    let mut item = intake_with_settings(
+        &[],
+        &[Checked {
+            recommendation: &rec,
+            guardrails: vec![result(GuardId::LowEvidence, Severity::Hold)],
+            simulation: None,
+            destination: dest(),
+        }],
+        uuid(400),
+        at(0),
+        &settings,
+        &mut ids(),
+    )
+    .items
+    .remove(0);
+    assert_eq!(item.status, Status::Held);
+    act_with_settings(&mut item, Action::Approve, "ann", None, at(1), &settings).unwrap();
+    assert_eq!(item.status, Status::Approved);
+
+    // Adding ExcessiveScope to require_dual_approval_for forces two distinct reviewers.
+    let mut stricter = guard::Settings::default();
+    stricter
+        .require_dual_approval_for
+        .insert(GuardId::ExcessiveScope);
+    let mut item2 = intake_with_settings(
+        &[],
+        &[Checked {
+            recommendation: &rec,
+            guardrails: vec![result(GuardId::ExcessiveScope, Severity::Warn)],
+            simulation: None,
+            destination: dest(),
+        }],
+        uuid(401),
+        at(0),
+        &stricter,
+        &mut ids(),
+    )
+    .items
+    .remove(0);
+    assert_eq!(item2.status, Status::Held);
+    act_with_settings(&mut item2, Action::Approve, "ann", None, at(1), &stricter).unwrap();
+    assert_eq!(item2.status, Status::Held);
+    act_with_settings(&mut item2, Action::Approve, "bob", None, at(2), &stricter).unwrap();
+    assert_eq!(item2.status, Status::Approved);
+}
+
+#[test]
+fn edit_metadata_updates_rule_name_review_by_and_destination() {
+    let mut item = items(vec![]).remove(0);
+    let review_at = palisade_policy::model::Date::parse("2027-06-01").unwrap();
+    let mut new_dest = dest();
+    new_dest.group = Some(uuid(0x0000_9999));
+    let entry = edit_metadata(
+        &mut item,
+        Some("Allow Acme Suite (custom)"),
+        Some(review_at),
+        Some(new_dest.clone()),
+        "ann",
+        at(20),
+    )
+    .unwrap();
+    assert_eq!(entry.action, Action::Edit);
+    assert_eq!(item.rules[0].name, "Allow Acme Suite (custom)");
+    assert_eq!(item.rules[0].metadata.review_by, Some(review_at));
+    assert_eq!(item.destination, new_dest);
+    // Reject blank rule name.
+    assert!(edit_metadata(&mut item, Some("   "), None, None, "ann", at(21)).is_err());
+}
+
+#[test]
+fn individual_item_undo_within_a_multi_item_change_leaves_siblings_applied() {
+    let mut fresh = ids();
+    let published = doc();
+    let mut ev = Evidence::default();
+    for n in 1..=3u8 {
+        for day in 0..=2 {
+            let e = crate::apps::fixture::event(
+                "exec.decision",
+                1 + day % 2,
+                json!({
+                    "event_id": fresh(),
+                    "ts": at(i64::from(day) * 86_400),
+                    "file": {"path_normalised": format!(r"{PF}\UndoApp{n}\a{n}.exe"), "hashes": {"sha256": sha(n)}}
+                }),
+            );
+            ev.add_event(&e);
+        }
+    }
+    let apps = group(&ev, &[], &mut fresh).applications;
+    let report = recommend(
+        &ev,
+        &apps,
+        None,
+        &Config::default(),
+        at(3 * 86_400),
+        &mut fresh,
+    );
+    let checked: Vec<_> = report
+        .recommendations
+        .iter()
+        .map(|r| Checked {
+            recommendation: r,
+            guardrails: vec![],
+            simulation: None,
+            destination: dest(),
+        })
+        .collect();
+    let mut all = intake(&[], &checked, uuid(700), at(0), &mut fresh).items;
+    assert_eq!(all.len(), 3);
+    for it in &mut all {
+        act(it, Action::Approve, "ann", None, at(1)).unwrap();
+    }
+    let (record, _) = apply(&published, &mut all, "ann", at(2), &mut fresh).unwrap();
+    assert_eq!(record.items.len(), 3);
+
+    // Undo only the middle item!
+    let mut middle = all[1].clone();
+    let (undo_record, undo_entry) = revert_item(
+        &record.change.document,
+        &record,
+        &mut middle,
+        "bob",
+        Some("false positive on item 2"),
+        at(3),
+        &mut fresh,
+    )
+    .unwrap();
+    assert_eq!(middle.status, Status::Reverted);
+    assert_eq!(undo_record.items, vec![middle.id]);
+    assert_eq!(undo_entry.actor, "bob");
+
+    // Re-evaluating the new policy allows items 0 and 2, and blocks item 1!
+    let validated = undo_record.change.document.validate().unwrap();
+    let evaluator = Evaluator::new(&validated).unwrap();
+    let allows_item =
+        |it: &Item| crate::recommend::draft::allows(&evaluator, &ev.files[&it.files[0]], None);
+    assert!(allows_item(&all[0]));
+    assert!(!allows_item(&middle));
+    assert!(allows_item(&all[2]));
+}
+
+#[test]
+fn preview_bulk_combines_rules_and_runs_single_replay() {
+    let mut fresh = ids();
+    let published = doc();
+    let validated = published.validate().unwrap();
+    let mut ev = Evidence::default();
+    let mut events = Vec::new();
+    for n in 1..=2u8 {
+        for day in 0..=2 {
+            let e = crate::apps::fixture::event(
+                "exec.decision",
+                1 + day % 2,
+                json!({
+                    "event_id": fresh(),
+                    "ts": at(i64::from(day) * 86_400),
+                    "file": {"path_normalised": format!(r"{PF}\Bulk{n}\b{n}.exe"), "hashes": {"sha256": sha(n)}}
+                }),
+            );
+            ev.add_event(&e);
+            events.push(e);
+        }
+    }
+    let apps = group(&ev, &[], &mut fresh).applications;
+    let report = recommend(
+        &ev,
+        &apps,
+        None,
+        &Config::default(),
+        at(3 * 86_400),
+        &mut fresh,
+    );
+    let checked: Vec<_> = report
+        .recommendations
+        .iter()
+        .map(|r| Checked {
+            recommendation: r,
+            guardrails: vec![],
+            simulation: None,
+            destination: dest(),
+        })
+        .collect();
+    let all = intake(&[], &checked, uuid(710), at(0), &mut fresh).items;
+    assert_eq!(all.len(), 2);
+
+    let all_refs: Vec<&Item> = all.iter().collect();
+    let preview = preview_bulk(
+        &validated,
+        &palisade_policy::scope::NoLibrary,
+        &all_refs,
+        &events,
+        Some(&ev),
+        &mut fresh,
+    )
+    .unwrap();
+    assert_eq!(preview.items.len(), 2);
+    assert_eq!(preview.rule_count, 2);
+    assert_eq!(preview.simulation.events, 6);
+    assert_eq!(preview.simulation.newly_allowed, 6);
+    assert!(preview.simulation.outside.is_empty());
+}
+
+#[test]
+fn auto_apply_supports_application_destinations_and_numeric_risk_threshold() {
+    let rec = recs().remove(0);
+    let app_id = uuid(0x00aa_0001);
+    let mut app_item = intake(
+        &[],
+        &[Checked {
+            recommendation: &rec,
+            guardrails: vec![],
+            simulation: Some(clean()),
+            destination: dest(),
+        }],
+        uuid(720),
+        at(0),
+        &mut ids(),
+    )
+    .items
+    .remove(0);
+    app_item.cluster = format!("app:{app_id}");
+    app_item.key = format!("app:{app_id}");
+
+    // Matching application_destinations selects it even when `destinations` doesn't list its group.
+    let app_only_settings = AutoApply {
+        mode: Mode::AutoApply,
+        destinations: Default::default(),
+        application_destinations: [app_id].into(),
+        max_risk: 10,
+        ..AutoApply::default()
+    };
+    assert!(app_only_settings.check().is_ok());
+    let picked = auto_select(&[app_item.clone()], &app_only_settings, 0);
+    assert_eq!(picked.chosen, vec![app_item.id]);
+
+    // Item with a warning has risk score 10; max_risk = 5 excludes it.
+    let mut warned = app_item;
+    warned.guardrails = vec![result(GuardId::DeveloperArtifacts, Severity::Warn)];
+    assert_eq!(warned.risk_score(), 10);
+    let tight = AutoApply {
+        allow_warnings: true,
+        max_risk: 5,
+        ..app_only_settings
+    };
+    let skipped = auto_select(&[warned.clone()], &tight, 0);
+    assert!(skipped.chosen.is_empty());
+    assert!(skipped.skipped[0].1.contains("risk score"));
+}
+
+#[tokio::test]
+async fn memory_review_persists_and_validates_group_profiles() {
+    use crate::recommend::profile::{GroupProfile, Schedule, ScheduleCadence, VersionFloorPolicy};
+
+    let store = MemoryReview::default();
+    let group = uuid(0x0099_0001);
+    assert_eq!(store.group_profile(tenant(), group).await.unwrap(), None);
+
+    let mut profile = GroupProfile::default();
+    profile.config.version_floor_policy = VersionFloorPolicy::ObservedMinMinusMajor;
+    profile.schedule = Schedule {
+        cadence: ScheduleCadence::Daily,
+        hour_utc: 4,
+        weekday: None,
+    };
+    store
+        .save_group_profile(tenant(), group, profile.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        store.group_profile(tenant(), group).await.unwrap(),
+        Some(profile)
+    );
+
+    // Invalid schedule (hour_utc = 24) is refused.
+    let mut bad = GroupProfile::default();
+    bad.schedule.hour_utc = 24;
+    assert!(
+        store
+            .save_group_profile(tenant(), group, bad)
+            .await
+            .is_err()
+    );
 }

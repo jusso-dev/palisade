@@ -492,15 +492,15 @@ impl DevServer {
         }
     }
 
-    /// The development recommendation run and review routes (#74, #75),
+    /// The development and authenticated admin recommendation routes (#74, #75),
     /// sharing [`Self::applications`], [`Self::review`], and [`Self::events`].
-    /// Like [`Self::dev_routes`], they have no authentication.
     pub fn recommendation_routes(&self) -> axum::Router {
         let Some(tenant) = dev_tenant() else {
             return axum::Router::new();
         };
-        crate::recommend::routes::DevRecommendations {
+        let recs = crate::recommend::routes::DevRecommendations {
             tenant,
+            default_group: DEV_GROUP.parse().ok(),
             devices: Arc::clone(&self.store),
             inventory: Arc::clone(&self.inventory),
             repo: Arc::clone(&self.repo),
@@ -509,9 +509,12 @@ impl DevServer {
                 as Arc<dyn crate::recommend::review::store::ReviewStore>,
             applications: Arc::clone(&self.applications),
             events: Arc::clone(&self.events),
+            explain_provider: None,
             clock: Arc::clone(&self.clock),
-        }
-        .routes()
+        };
+        recs.clone().routes().merge(
+            recs.admin_routes(Arc::clone(&self.unlock_tokens) as Arc<dyn crate::token::TokenStore>),
+        )
     }
 
     /// The development staged update rollout and history routes (#66), backed

@@ -17,6 +17,7 @@ use sqlx::types::Uuid;
 use super::{AUTO_ACTOR, AuditEntry, ChangeRecord, Item, Status};
 use crate::db::{Database, DbError, TenantScope};
 use crate::lookback::store::BoxFuture;
+use crate::recommend::profile::GroupProfile;
 
 /// The most items one list returns.
 pub const MAX_LIST: usize = 1000;
@@ -134,6 +135,23 @@ pub trait ReviewStore: Send + Sync + std::fmt::Debug {
 
     /// Writes `step`. Saved items come back with their new revisions.
     fn commit(&self, tenant: TenantId, step: Step) -> BoxFuture<'_, Result<Vec<Item>, StoreError>>;
+
+    /// Reads the saved recommendation profile for `group` (#74, #75), or
+    /// `None` when the group uses defaults.
+    fn group_profile(
+        &self,
+        tenant: TenantId,
+        group: Uuid7,
+    ) -> BoxFuture<'_, Result<Option<GroupProfile>, StoreError>>;
+
+    /// Saves the recommendation profile for `group` (#74, #75) after
+    /// validating guardrails, auto-apply and schedule settings.
+    fn save_group_profile(
+        &self,
+        tenant: TenantId,
+        group: Uuid7,
+        profile: GroupProfile,
+    ) -> BoxFuture<'_, Result<(), StoreError>>;
 }
 
 #[derive(Debug, Default)]
@@ -141,6 +159,7 @@ struct Tenant {
     items: BTreeMap<Uuid7, Item>,
     history: Vec<AuditEntry>,
     changes: BTreeMap<Uuid7, ChangeRecord>,
+    profiles: BTreeMap<Uuid7, GroupProfile>,
 }
 
 impl Tenant {
@@ -286,6 +305,36 @@ impl ReviewStore for MemoryReview {
             }
             t.history.extend(step.entries);
             Ok(saved)
+        })
+    }
+
+    fn group_profile(
+        &self,
+        tenant: TenantId,
+        group: Uuid7,
+    ) -> BoxFuture<'_, Result<Option<GroupProfile>, StoreError>> {
+        Box::pin(async move {
+            Ok(self
+                .lock()
+                .get(&tenant)
+                .and_then(|t| t.profiles.get(&group).cloned()))
+        })
+    }
+
+    fn save_group_profile(
+        &self,
+        tenant: TenantId,
+        group: Uuid7,
+        profile: GroupProfile,
+    ) -> BoxFuture<'_, Result<(), StoreError>> {
+        Box::pin(async move {
+            profile.check().map_err(StoreError::Database)?;
+            self.lock()
+                .entry(tenant)
+                .or_default()
+                .profiles
+                .insert(group, profile);
+            Ok(())
         })
     }
 }
@@ -573,6 +622,74 @@ impl ReviewStore for PgReview {
             }
             tx.commit().await?;
             Ok(saved)
+        })
+    }
+
+    fn group_profile(
+        &self,
+        tenant: TenantId,
+        group: Uuid7,
+    ) -> BoxFuture<'_, Result<Option<GroupProfile>, StoreError>> {
+        Box::pin(async move {
+            let mut tx = self.db.tenant_tx(&scope(tenant)).await?;
+            let row: Option<(Option<serde_json::Value>,)> = sqlx::query_as(
+                "SELECT settings->'recommend_groups'->$2
+                 FROM palisade.tenant
+                 WHERE id = $1",
+            )
+            .bind(uuid(tenant.0))
+            .bind(group.to_string())
+            .fetch_optional(tx.conn())
+            .await?;
+            tx.commit().await?;
+            match row.and_then(|(v,)| v) {
+                None | Some(serde_json::Value::Null) => Ok(None),
+                Some(v) => {
+                    let profile: GroupProfile = serde_json::from_value(v)
+                        .map_err(|e| StoreError::Database(format!("a group profile: {e}")))?;
+                    profile.check().map_err(StoreError::Database)?;
+                    Ok(Some(profile))
+                }
+            }
+        })
+    }
+
+    fn save_group_profile(
+        &self,
+        tenant: TenantId,
+        group: Uuid7,
+        profile: GroupProfile,
+    ) -> BoxFuture<'_, Result<(), StoreError>> {
+        Box::pin(async move {
+            profile.check().map_err(StoreError::Database)?;
+            let body = json(&profile)?;
+            let mut tx = self.db.tenant_tx(&scope(tenant)).await?;
+            let done = sqlx::query(
+                "UPDATE palisade.tenant
+                 SET settings = jsonb_set(
+                     CASE
+                         WHEN jsonb_typeof(settings->'recommend_groups') = 'object' THEN settings
+                         ELSE jsonb_set(settings, '{recommend_groups}', '{}'::jsonb, true)
+                     END,
+                     ARRAY['recommend_groups', $2],
+                     $3,
+                     true
+                 )
+                 WHERE id = $1",
+            )
+            .bind(uuid(tenant.0))
+            .bind(group.to_string())
+            .bind(body)
+            .execute(tx.conn())
+            .await?;
+            if done.rows_affected() != 1 {
+                tx.rollback().await?;
+                return Err(StoreError::Database(
+                    "tenant row not found for group profile".to_owned(),
+                ));
+            }
+            tx.commit().await?;
+            Ok(())
         })
     }
 }

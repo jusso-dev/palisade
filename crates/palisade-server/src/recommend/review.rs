@@ -40,14 +40,18 @@
 use std::collections::BTreeSet;
 
 use palisade_policy::model::{
-    Field, Match, Metadata, Operator, PolicyDocument, Rule, RuleMetadata,
+    Date, Field, Match, Metadata, Operator, PolicyDocument, Rule, RuleMetadata,
 };
-use palisade_proto::events::{Sha256Hex, Timestamp, Uuid7};
+use palisade_policy::scope::ScopeLibrary;
+use palisade_policy::validate::ValidatedPolicy;
+use palisade_proto::events::{Event, Sha256Hex, Timestamp, Uuid7};
 use serde::{Deserialize, Serialize};
 
 use super::change::{self, ChangeError, PolicyChange};
-use super::guard::{self, Destination, GuardrailResult, Severity, Simulation};
+use super::guard::{self, Destination, GuardrailResult, Settings, Severity, Simulation};
+use super::profile::PrevalenceHint;
 use super::{Identity, Recommendation, Subject};
+use crate::apps::Evidence;
 
 pub mod store;
 
@@ -154,6 +158,12 @@ pub struct Item {
     pub guardrails: Vec<GuardrailResult>,
     /// The replay of the change, if one ran.
     pub simulation: Option<Simulation>,
+    /// Advisory tenant-local prevalence summary (#76), when available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prevalence: Option<PrevalenceHint>,
+    /// Matched catalogue category (#78), when available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub category: Option<crate::catalogue::Category>,
     /// Where the rules go.
     pub destination: Destination,
     /// Where it is in review.
@@ -184,9 +194,52 @@ impl Item {
         guard::worst(&self.guardrails)
     }
 
+    /// Deterministic numeric risk score (`0..=100`) derived from guardrail
+    /// severities and replay completeness, compared against
+    /// [`AutoApply::max_risk`] (#75).
+    #[must_use]
+    pub fn risk_score(&self) -> u8 {
+        if self.worst() == Some(Severity::Block) {
+            return 100;
+        }
+        let mut score = 0u16;
+        for g in &self.guardrails {
+            match g.severity {
+                Severity::Block => return 100,
+                Severity::Hold => score = score.saturating_add(40),
+                Severity::Warn => score = score.saturating_add(10),
+            }
+        }
+        match &self.simulation {
+            None => score = score.saturating_add(15),
+            Some(sim) if sim.events == 0 || sim.unreplayable > 0 => {
+                score = score.saturating_add(15);
+            }
+            Some(sim) if !sim.outside.is_empty() || sim.newly_blocked > 0 => {
+                score = score.saturating_add(30);
+            }
+            Some(_) => {}
+        }
+        u8::try_from(score.min(100)).unwrap_or(100)
+    }
+
+    /// The application UUID if `cluster` names an application (`app:<uuid>`).
+    #[must_use]
+    pub fn application_id(&self) -> Option<Uuid7> {
+        self.cluster.strip_prefix("app:")?.parse().ok()
+    }
+
     fn has_reviewer_hold(&self) -> bool {
         // Without provenance, a guardrail cannot rule out a coincident manual hold.
         self.reviewer_hold.unwrap_or(self.status == Status::Held)
+    }
+
+    fn needs_dual_approval(&self, settings: &Settings) -> bool {
+        self.has_reviewer_hold()
+            || self
+                .guardrails
+                .iter()
+                .any(|r| settings.requires_dual_approval(r.id))
     }
 }
 
@@ -389,16 +442,31 @@ pub struct Intake {
 }
 
 /// Takes a run's checked recommendations into review against the
-/// `existing` items: new keys become `proposed` (or `held` when a
-/// guardrail holds them), items still in review are refreshed with the new
-/// rules and results (a new destination, rule, guardrail or replay clears prior approvals), and
-/// recommendations a dismissal hides or a decision covers are left out.
+/// `existing` items using default guardrail dual-approval settings.
 #[must_use]
 pub fn intake(
     existing: &[Item],
     checked: &[Checked<'_>],
     run: Uuid7,
     now: Timestamp,
+    new_id: &mut dyn FnMut() -> Uuid7,
+) -> Intake {
+    intake_with_settings(existing, checked, run, now, &Settings::default(), new_id)
+}
+
+/// Takes a run's checked recommendations into review against `existing` using
+/// `settings` (honouring [`Settings::require_dual_approval_for`]): new keys
+/// become `proposed` (or `held` when a guardrail holds or requires dual
+/// approval), items still in review are refreshed with the new rules and
+/// results, and recommendations a dismissal hides or a decision covers are
+/// left out.
+#[must_use]
+pub fn intake_with_settings(
+    existing: &[Item],
+    checked: &[Checked<'_>],
+    run: Uuid7,
+    now: Timestamp,
+    settings: &Settings,
     new_id: &mut dyn FnMut() -> Uuid7,
 ) -> Intake {
     let mut out = Intake::default();
@@ -413,9 +481,15 @@ pub fn intake(
             out.hidden.push(rec.key.clone());
             continue;
         }
-        let status = match guard::worst(&c.guardrails) {
-            Some(Severity::Hold) => Status::Held,
-            _ => Status::Proposed,
+        let needs_hold = guard::worst(&c.guardrails) == Some(Severity::Hold)
+            || (guard::worst(&c.guardrails) != Some(Severity::Block)
+                && c.guardrails
+                    .iter()
+                    .any(|r| settings.requires_dual_approval(r.id)));
+        let status = if needs_hold {
+            Status::Held
+        } else {
+            Status::Proposed
         };
         match prior {
             Some(i) if matches!(i.status, Status::Proposed | Status::Held) => {
@@ -430,6 +504,7 @@ pub fn intake(
                 item.explanation.clone_from(&rec.explanation);
                 item.guardrails.clone_from(&c.guardrails);
                 item.simulation.clone_from(&c.simulation);
+                item.prevalence.clone_from(&rec.prevalence);
                 item.destination = c.destination.clone();
                 if changed {
                     item.approvals.clear();
@@ -474,6 +549,8 @@ pub fn intake(
                     explanation: rec.explanation.clone(),
                     guardrails: c.guardrails.clone(),
                     simulation: c.simulation.clone(),
+                    prevalence: rec.prevalence.clone(),
+                    category: None,
                     destination: c.destination.clone(),
                     status,
                     reviewer_hold: Some(false),
@@ -526,10 +603,7 @@ fn blocked(item: &Item) -> Option<ReviewError> {
     (!b.is_empty()).then_some(ReviewError::Blocked(b))
 }
 
-/// Applies a reviewer's `action` to `item` (approve, reject, hold, dismiss
-/// or restore; applying and reverting go through [`apply`] and
-/// [`revert`]). People act through this; auto-apply through
-/// [`auto_approve`].
+/// Applies a reviewer's `action` to `item` using default guardrail settings.
 ///
 /// # Errors
 ///
@@ -540,6 +614,23 @@ pub fn act(
     actor: &str,
     reason: Option<&str>,
     now: Timestamp,
+) -> Result<AuditEntry, ReviewError> {
+    act_with_settings(item, action, actor, reason, now, &Settings::default())
+}
+
+/// Applies a reviewer's `action` to `item` (approve, reject, hold, dismiss
+/// or restore), honouring `settings.require_dual_approval_for` (#75).
+///
+/// # Errors
+///
+/// [`ReviewError`]; `item` is unchanged then.
+pub fn act_with_settings(
+    item: &mut Item,
+    action: Action,
+    actor: &str,
+    reason: Option<&str>,
+    now: Timestamp,
+    settings: &Settings,
 ) -> Result<AuditEntry, ReviewError> {
     check_actor(actor)?;
 
@@ -556,9 +647,7 @@ pub fn act(
                 return Err(e);
             }
             check_reason(reason, false)?;
-            let needs_two = from == Status::Held
-                || next.has_reviewer_hold()
-                || item.worst() == Some(Severity::Hold);
+            let needs_two = next.needs_dual_approval(settings);
             if item
                 .approvals
                 .iter()
@@ -609,11 +698,12 @@ pub fn act(
                 return Err(refuse("restore"));
             }
             check_reason(reason, false)?;
-            next.status = if next.has_reviewer_hold() || next.worst() == Some(Severity::Hold) {
-                Status::Held
-            } else {
-                Status::Proposed
-            };
+            next.status =
+                if next.needs_dual_approval(settings) || next.worst() == Some(Severity::Hold) {
+                    Status::Held
+                } else {
+                    Status::Proposed
+                };
             next.dismiss_scope = None;
         }
         Action::Proposed | Action::Edit | Action::Apply { .. } | Action::Revert { .. } => {
@@ -622,6 +712,78 @@ pub fn act(
     }
     *item = next;
     Ok(entry(item, now, actor.trim(), action, reason, Some(from)))
+}
+
+/// Edits review-time rule display name, `review_by` date (ISM-1582), and/or
+/// destination on `item` without changing its matching criteria (#75).
+///
+/// # Errors
+///
+/// [`ReviewError`] if the item is not in review, the actor is invalid, or the
+/// rule name is empty / too long / contains control characters.
+pub fn edit_metadata(
+    item: &mut Item,
+    rule_name: Option<&str>,
+    review_by: Option<Date>,
+    destination: Option<Destination>,
+    actor: &str,
+    now: Timestamp,
+) -> Result<AuditEntry, ReviewError> {
+    check_actor(actor)?;
+    let from = item.status;
+    if !matches!(from, Status::Proposed | Status::Held | Status::Approved) {
+        return Err(ReviewError::Transition {
+            from,
+            action: "edit",
+        });
+    }
+    if let Some(raw_name) = rule_name {
+        let trimmed = raw_name.trim();
+        let len = trimmed.chars().count();
+        if len == 0
+            || len > palisade_policy::model::limits::MAX_NAME_CHARS
+            || trimmed.chars().any(char::is_control)
+        {
+            return Err(ReviewError::Items(format!(
+                "rule name must be 1 to {} printable characters",
+                palisade_policy::model::limits::MAX_NAME_CHARS
+            )));
+        }
+        let multi = item.rules.len() > 1;
+        for (idx, rule) in item.rules.iter_mut().enumerate() {
+            let name = if multi && idx > 0 {
+                let suffix = format!(" ({})", idx + 1);
+                let max_prefix =
+                    palisade_policy::model::limits::MAX_NAME_CHARS.saturating_sub(suffix.len());
+                let prefix: String = trimmed.chars().take(max_prefix).collect();
+                format!("{prefix}{suffix}")
+            } else {
+                trimmed.to_owned()
+            };
+            rule.name = name;
+        }
+    }
+    if let Some(date) = review_by {
+        for rule in &mut item.rules {
+            let mut m: Metadata = (*rule.metadata).clone();
+            m.review_by = Some(date);
+            rule.metadata = RuleMetadata::from(m);
+        }
+    }
+    if let Some(dest) = destination {
+        if dest != item.destination {
+            item.approvals.clear();
+        }
+        item.destination = dest;
+    }
+    Ok(entry(
+        item,
+        now,
+        actor.trim(),
+        Action::Edit,
+        Some("updated rule metadata"),
+        Some(from),
+    ))
 }
 
 /// Replaces an item's rules after an administrator edited them ("accept
@@ -878,6 +1040,151 @@ pub fn revert(
     ))
 }
 
+/// Undoes a single applied `item` from a multi-item [`ChangeRecord`] without
+/// touching the other items applied in the same batch (#75). Produces a
+/// forward policy draft removing only `item`'s rules.
+///
+/// # Errors
+///
+/// [`ReviewError`] if the actor or reason is invalid, `item` is not applied
+/// under `record`, or building the forward draft fails.
+pub fn revert_item(
+    doc: &PolicyDocument,
+    record: &ChangeRecord,
+    item: &mut Item,
+    actor: &str,
+    reason: Option<&str>,
+    now: Timestamp,
+    new_id: &mut dyn FnMut() -> Uuid7,
+) -> Result<(ChangeRecord, AuditEntry), ReviewError> {
+    check_actor(actor)?;
+    check_reason(reason, true)?;
+    if item.status != Status::Applied
+        || item.change != Some(record.id)
+        || !record.items.contains(&item.id)
+    {
+        return Err(ReviewError::Items(
+            "the item is not currently applied under this change record".to_owned(),
+        ));
+    }
+    let remove_ids: Vec<palisade_policy::model::RuleId> = item.rules.iter().map(|r| r.id).collect();
+    let mut back =
+        change::with_rules(doc, &[], &remove_ids, new_id).map_err(ReviewError::Change)?;
+    if let Some(set) = record.change.created_set {
+        let empty = back
+            .document
+            .rule_sets
+            .iter()
+            .any(|s| s.id == set && s.rules.is_empty());
+        if empty {
+            back.document.rule_sets.retain(|s| s.id != set);
+            back.document.policy.rule_sets.retain(|s| *s != set);
+            back.document = back
+                .document
+                .validate()
+                .map_err(|errs| {
+                    ReviewError::Change(ChangeError::Invalid(
+                        errs.into_iter().map(|e| e.to_string()).collect(),
+                    ))
+                })?
+                .into_document();
+        }
+    }
+    let id = new_id();
+    let from = item.status;
+    item.status = Status::Reverted;
+    item.change = Some(id);
+    let audit = entry(
+        item,
+        now,
+        actor.trim(),
+        Action::Revert { change: id },
+        reason,
+        Some(from),
+    );
+    Ok((
+        ChangeRecord {
+            id,
+            actor: actor.trim().to_owned(),
+            at: now,
+            items: vec![item.id],
+            change: back,
+            reverted_by: None,
+        },
+        audit,
+    ))
+}
+
+/// Combined `#71` replay preview across a bulk selection of review items (#75).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BulkPreview {
+    /// Item IDs included in the combined preview.
+    pub items: Vec<Uuid7>,
+    /// Total rules across the selected items.
+    pub rule_count: usize,
+    /// Items that have a `block` guardrail and cannot be approved.
+    pub blocked_items: Vec<Uuid7>,
+    /// Items that require two-person approval (`hold`).
+    pub held_items: Vec<Uuid7>,
+    /// Combined replay simulation over all selected items together.
+    pub simulation: Simulation,
+}
+
+/// Simulates all selected `items` together in a single combined candidate
+/// policy against `events` (#71, #75).
+///
+/// # Errors
+///
+/// Returns a message if no items were given or replay failed.
+pub fn preview_bulk(
+    current: &ValidatedPolicy,
+    library: &dyn ScopeLibrary,
+    items: &[&Item],
+    events: &[Event],
+    evidence: Option<&Evidence>,
+    new_id: &mut dyn FnMut() -> Uuid7,
+) -> Result<BulkPreview, String> {
+    if items.is_empty() {
+        return Err("at least one item is required for a bulk preview".to_owned());
+    }
+    let mut rules = Vec::new();
+    let mut own = BTreeSet::new();
+    let mut blocked_items = Vec::new();
+    let mut held_items = Vec::new();
+    for item in items {
+        rules.extend(item.rules.iter().cloned());
+        own.extend(item.files.iter().copied());
+        match item.worst() {
+            Some(Severity::Block) => blocked_items.push(item.id),
+            Some(Severity::Hold) => held_items.push(item.id),
+            _ if item.status == Status::Held || item.has_reviewer_hold() => {
+                held_items.push(item.id);
+            }
+            _ => {}
+        }
+    }
+    let allowlist = items
+        .first()
+        .and_then(|i| i.destination.allowlist)
+        .filter(|id| items.iter().all(|i| i.destination.allowlist == Some(*id)));
+    let simulation = guard::simulate_with_library(
+        current,
+        library,
+        allowlist,
+        &rules,
+        &own,
+        guard::Replay { events, evidence },
+        new_id,
+    )?;
+    Ok(BulkPreview {
+        items: items.iter().map(|i| i.id).collect(),
+        rule_count: rules.len(),
+        blocked_items,
+        held_items,
+        simulation,
+    })
+}
+
 /// A group's recommendation mode (`recommend.mode`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -891,20 +1198,32 @@ pub enum Mode {
     AutoApply,
 }
 
+const fn default_auto_apply_max_risk() -> u8 {
+    25
+}
+
 /// Auto-apply settings for a group.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct AutoApply {
     /// The mode. Anything but [`Mode::AutoApply`] applies nothing.
     pub mode: Mode,
-    /// The groups rules may be applied to. Empty applies nothing.
+    /// The groups rules may be applied to.
     pub destinations: BTreeSet<Uuid7>,
+    /// Explicit application IDs rules may be applied to, in addition to group
+    /// [`Self::destinations`] (#75).
+    #[serde(default)]
+    pub application_destinations: BTreeSet<Uuid7>,
+    /// Maximum numeric [`Item::risk_score`] (`0..=100`) eligible for
+    /// auto-apply (`auto_apply_max_risk`, #75).
+    #[serde(default = "default_auto_apply_max_risk")]
+    pub max_risk: u8,
     /// Whether the global group may be a destination.
     pub allow_global: bool,
     /// Whether items with only `warn` results are eligible.
     pub allow_warnings: bool,
-    /// The identities that are eligible: a subset of hash and publisher,
-    /// product and version ([`guard::auto_eligible_identity`]).
+    /// The identities that are eligible: a subset of
+    /// [`guard::auto_eligible_identity`].
     pub identities: BTreeSet<Identity>,
     /// The most items one run applies.
     pub max_per_run: usize,
@@ -917,6 +1236,8 @@ impl Default for AutoApply {
         Self {
             mode: Mode::Disabled,
             destinations: BTreeSet::new(),
+            application_destinations: BTreeSet::new(),
+            max_risk: default_auto_apply_max_risk(),
             allow_global: false,
             allow_warnings: false,
             identities: [Identity::Hash, Identity::PublisherProductVersion].into(),
@@ -939,6 +1260,9 @@ impl AutoApply {
             .find(|i| !guard::auto_eligible_identity(**i))
         {
             return Err(format!("{i:?} rules are never auto-applied"));
+        }
+        if self.max_risk > 100 {
+            return Err("auto_apply_max_risk must be 0..=100".to_owned());
         }
         if self.max_per_run > 1000 || self.max_per_day > 10_000 {
             return Err("auto-apply limits are at most 1000 per run and 10000 per day".to_owned());
@@ -986,6 +1310,40 @@ fn matches_auto_identity(item: &Item) -> bool {
                     && c.values.len() == 1 && c.signer.is_none())
                     })
                 }),
+                (Identity::CatalogSigner, Match::All(all)) => {
+                    let has_catalog_pub = all.iter().any(|m| {
+                        matches!(
+                            m,
+                            Match::Criterion(c)
+                                if c.field == Field::SignerPublisher
+                                    && c.operator == Operator::Equals
+                                    && c.values.len() == 1
+                                    && c.signer.as_deref().and_then(|s| s.source)
+                                        == Some(palisade_policy::model::SignerSource::Catalog)
+                        )
+                    });
+                    let has_scope = all.iter().any(|m| {
+                        matches!(
+                            m,
+                            Match::Criterion(c)
+                                if matches!(c.field, Field::MetaProductName | Field::SignerTbsHash)
+                                    && c.operator == Operator::Equals
+                                    && c.values.len() == 1
+                        )
+                    });
+                    has_catalog_pub && has_scope
+                }
+                (Identity::PackageFamily, Match::All(all)) => [
+                    (Field::SignerPublisher, Operator::Equals),
+                    (Field::PackageFamilyName, Operator::Equals),
+                ]
+                .iter()
+                .all(|(field, op)| {
+                    all.iter().any(|m| {
+                        matches!(m, Match::Criterion(c) if c.field == *field && c.operator == *op
+                    && c.values.len() == 1 && c.signer.is_none())
+                    })
+                }),
                 _ => false,
             })
 }
@@ -1004,6 +1362,12 @@ pub fn auto_select(items: &[Item], settings: &AutoApply, applied_last_day: usize
         .iter()
         .filter(|i| matches!(i.status, Status::Proposed | Status::Held))
     {
+        let dest_ok = i
+            .destination
+            .group
+            .is_some_and(|g| settings.destinations.contains(&g))
+            || i.application_id()
+                .is_some_and(|a| settings.application_destinations.contains(&a));
         let why = if !ok {
             Some("auto-apply is off".to_owned())
         } else if let Some(s) = i
@@ -1013,15 +1377,17 @@ pub fn auto_select(items: &[Item], settings: &AutoApply, applied_last_day: usize
             Some(format!("a guardrail result of {s:?}"))
         } else if i.status == Status::Held || i.has_reviewer_hold() {
             Some("a reviewer requested two approvals".to_owned())
+        } else if i.risk_score() > settings.max_risk {
+            Some(format!(
+                "risk score {} exceeds auto_apply_max_risk ({})",
+                i.risk_score(),
+                settings.max_risk
+            ))
         } else if !settings.identities.contains(&i.identity) || !matches_auto_identity(i) {
             Some(format!("{:?} rules are not auto-applied", i.identity))
         } else if i.destination.global && !settings.allow_global {
             Some("the global group is not an auto-apply destination".to_owned())
-        } else if !i
-            .destination
-            .group
-            .is_some_and(|g| settings.destinations.contains(&g))
-        {
+        } else if !dest_ok {
             Some("the destination is not an auto-apply destination".to_owned())
         } else if i.simulation.as_ref().is_none_or(|s| {
             s.events == 0

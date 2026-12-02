@@ -207,14 +207,15 @@ The `pal` command-line tool for Palisade.
 Usage: pal <COMMAND>
 
 Commands:
-  fileid   Inspect file identities: hashes, signatures, version information and the masquerade assessment
-  scan     Scan local files or directories for air-gapped discovery. Use --out scan.palscan to sign and compress the inventory
-  explain  Explain the active policy decision for a file and record its redacted trace
-  agent    Read diagnostics from the installed endpoint agent
-  policy   Manage the installed agent's local policy
-  inbox    List, inspect and triage applications on the admin listener
-  update   Sign and verify the signed update manifest of a release
-  help     Print this message or the help of the given subcommand(s)
+  fileid     Inspect file identities: hashes, signatures, version information and the masquerade assessment
+  scan       Scan local files or directories for air-gapped discovery. Use --out scan.palscan to sign and compress the inventory
+  explain    Explain the active policy decision for a file and record its redacted trace
+  agent      Read diagnostics from the installed endpoint agent
+  policy     Manage the installed agent's local policy
+  inbox      List, inspect and triage applications on the admin listener
+  recommend  Run, list, inspect, accept and dismiss rule recommendations on the admin listener
+  update     Sign and verify the signed update manifest of a release
+  help       Print this message or the help of the given subcommand(s)
 
 Options:
   -h, --help     Print help

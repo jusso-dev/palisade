@@ -227,6 +227,35 @@ fn signers(list: &[Signer]) -> Option<Vec<SnapshotSigner>> {
 fn context(event: &Event) -> SnapshotContext {
     let user = event.user.as_ref();
     let text = |t: Option<&palisade_proto::events::Name>| t.map(|n| n.as_str().to_owned());
+    let parent = event.process.as_ref().and_then(|p| p.parent.as_deref());
+    let parent_path = parent
+        .and_then(|p| p.image_path_normalised.as_ref().or(p.image_path.as_ref()))
+        .map(|p| p.as_str().to_owned());
+    let parent_file_name = parent_path
+        .as_deref()
+        .and_then(|p| p.rsplit(['\\', '/']).next())
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let parent_hash_sha256 = parent.and_then(|p| p.hashes.sha256).map(|h| h.to_string());
+    let parent_publisher = parent.and_then(|p| {
+        p.signers
+            .as_slice()
+            .iter()
+            .find(|s| s.chain_valid == Some(true) && matches!(s.verification_error, None | Some(0)))
+            .and_then(|s| s.publisher.as_ref())
+            .map(|n| n.as_str().to_owned())
+    });
+    let grandparent_path = event
+        .process
+        .as_ref()
+        .and_then(|p| p.grandparent.as_ref())
+        .and_then(|g| g.image_path.as_ref())
+        .map(|p| p.as_str().to_owned());
+    let grandparent_file_name = grandparent_path
+        .as_deref()
+        .and_then(|p| p.rsplit(['\\', '/']).next())
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
     SnapshotContext {
         user_sid: user
             .and_then(|u| u.sid.as_ref())
@@ -242,6 +271,12 @@ fn context(event: &Event) -> SnapshotContext {
         device_fqdn: text(event.host.fqdn.as_ref()),
         device_domain: text(event.host.domain.as_ref()),
         device_arch: text(event.host.arch.as_ref()),
+        parent_path,
+        parent_file_name,
+        parent_hash_sha256,
+        parent_publisher,
+        grandparent_path,
+        grandparent_file_name,
         ..SnapshotContext::default()
     }
 }
