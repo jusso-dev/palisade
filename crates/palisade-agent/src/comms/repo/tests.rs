@@ -572,6 +572,26 @@ fn excluded_paths_are_refused_even_when_commanded_and_logged() {
 
 #[test]
 fn an_excluded_request_with_an_allowed_duplicate_is_audited_without_opening_it() {
+    // Other tests install and reload process-wide tracing filters. Capture this
+    // audit at its actual callsite in a process with only this subscriber.
+    const CHILD: &str = "PALISADE_TEST_REPO_REFUSAL_AUDIT";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "comms::repo::tests::an_excluded_request_with_an_allowed_duplicate_is_audited_without_opening_it",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{stdout}{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
     let body = b"MZ synthetic fixture";
     let sha = repo::content_sha256(body);
     let mut files = Files::with(r"C:\Tools\copy.exe", body);
