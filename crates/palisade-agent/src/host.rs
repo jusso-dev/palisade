@@ -601,6 +601,7 @@ fn with_events(
         Ok(Some(c)) => {
             let files = Arc::new(inventory.files());
             let comms = crate::comms::subsystem::CommsSubsystem::for_platform(c)
+                .with_diagnostics_config(loaded.clone())
                 .with_mode(mode_controller)
                 .with_files(Arc::clone(&files) as Arc<dyn crate::comms::repo::FileAccess>)
                 .with_inventory(files)

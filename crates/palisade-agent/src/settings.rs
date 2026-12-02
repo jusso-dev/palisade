@@ -156,6 +156,7 @@ impl PolicySettings {
         Ok(Self {
             layer: ConfigLayer {
                 offline: None,
+                support_bundle: None,
                 telemetry_level: parsed.telemetry_level,
                 eventlog: parsed.eventlog,
                 inventory: None,

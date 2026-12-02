@@ -304,9 +304,21 @@ pub struct InventoryConfig {
     pub scan_cluster_shared_volumes: bool,
 }
 
+/// Install-time public recipient for diagnostics from a single enrolled tenant.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SupportBundleRecipient {
+    /// Tenant assigned at enrolment.
+    pub tenant: palisade_proto::events::TenantId,
+    /// Tenant X25519 support public key.
+    pub public_key: palisade_proto::support_bundle::SupportPublicKey,
+}
+
 /// The effective agent configuration.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct AgentConfig {
+    /// Install-time recipient for server-requested support bundles.
+    pub support_bundle: Option<SupportBundleRecipient>,
     /// Air-gapped / offline installation (`offline = true`, #57). When set,
     /// the agent runs unmanaged against its local signed policy cache without
     /// contacting a management server.
@@ -346,6 +358,8 @@ pub struct AgentConfig {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ConfigLayer {
+    /// Install-time recipient for server-requested support bundles.
+    pub support_bundle: Option<SupportBundleRecipient>,
     /// Air-gapped / offline mode (`offline = true`, install-time only).
     pub offline: Option<bool>,
     /// `telemetry_level`.
@@ -575,8 +589,12 @@ impl ConfigLayer {
 impl AgentConfig {
     /// Built-in defaults overlaid with the TOML document `source`.
     pub fn from_toml(source: &str) -> Result<Self, ConfigError> {
-        let layer = ConfigLayer::from_toml(source)?;
-        let mut config = Self::default();
+        let mut layer = ConfigLayer::from_toml(source)?;
+        // Only the install-time file sets the pin. Policy and overrides use apply().
+        let mut config = Self {
+            support_bundle: layer.support_bundle.take(),
+            ..Self::default()
+        };
         layer.apply(&mut config, |_| {});
         config.validate()?;
         Ok(config)
@@ -640,7 +658,7 @@ fn check_range(field: &'static str, value: usize, max: usize) -> Result<(), Conf
 }
 
 /// A configuration and where it came from.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LoadedConfig {
     /// The effective configuration.
     pub config: AgentConfig,

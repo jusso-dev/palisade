@@ -680,6 +680,8 @@ impl FileRepository for MemoryRepository {
                 .sha256
                 .is_some_and(|expected| repo::content_sha256(&done.bytes) == expected)
             {
+                palisade_proto::support_bundle::public_key_envelope(&done.bytes)
+                    .map_err(|_| ChunkError::Invalid)?;
                 s.diagnostics_bundles
                     .insert((tenant, done.request.id), Arc::from(done.bytes));
                 ChunkReply {
@@ -1771,7 +1773,7 @@ mod tests {
             read_zip, seal_zip_for_public_key,
         };
 
-        let sk = SupportSecretKey::from_bytes([0x42; 32]);
+        let sk = SupportSecretKey::generate().unwrap();
         let pk = sk.public_key();
 
         let repo = MemoryRepository::default();
@@ -1787,7 +1789,34 @@ mod tests {
             reason: Text::new("investigate etw degradation").unwrap(),
             requested_by: Text::new("admin@example.com").unwrap(),
         };
-        repo.queue_command(tenant(), device(1), Command::CollectDiagnostics(diag));
+        let command = Command::CollectDiagnostics(diag);
+        // A valid digest alone must never publish a plaintext or local-mode upload.
+        let password_bundle = palisade_proto::support_bundle::seal_zip_with_passphrase(
+            b"fixture ZIP",
+            "disposable test passphrase",
+        )
+        .unwrap();
+        for bytes in [
+            b"PK plaintext fixture".to_vec(),
+            password_bundle,
+            b"PLSB".to_vec(),
+        ] {
+            repo.queue_command(tenant(), device(1), command.clone());
+            repo.take_commands(tenant(), device(1), 16, COMMAND_BUDGET, 16);
+            let chunk = FileChunk {
+                request_id: req_id,
+                sha256: repo::content_sha256(&bytes),
+                total_size: bytes.len() as u64,
+                offset: 0,
+                data: Base64::new(bytes).unwrap(),
+            };
+            assert_eq!(
+                repo.put_chunk(tenant(), device(1), &chunk),
+                Err(ChunkError::Invalid)
+            );
+            assert!(repo.diagnostics_bundle(tenant(), req_id).is_none());
+        }
+        repo.queue_command(tenant(), device(1), command);
         let delivered = repo.take_commands(tenant(), device(1), 16, COMMAND_BUDGET, 16);
         assert_eq!(delivered.len(), 1);
         assert_eq!(delivered[0].id(), req_id);

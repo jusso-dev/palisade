@@ -660,6 +660,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "if-addrs",
+ "libc",
  "palisade-core",
  "palisade-fileid",
  "palisade-policy",

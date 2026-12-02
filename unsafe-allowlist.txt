@@ -31,6 +31,8 @@ crates/palisade-agent/src/ffi/snapshot.rs
 crates/palisade-agent/src/ffi/security.rs
 # Windows TPM 2.0 CNG Key Storage Provider calls for non-exportable P-384 device keys (#223).
 crates/palisade-agent/src/ffi/cng.rs
+# #67: suppress console echo around the local support passphrase prompt.
+crates/palisade-agent/src/ffi/passphrase.rs
 # The per-session policy signature warning icon (#326).
 crates/palisade-tray/src/ffi.rs
 # Security descriptors and the OS access check (#54).

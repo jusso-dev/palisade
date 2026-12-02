@@ -22,14 +22,16 @@ use std::path::PathBuf;
 use palisade_core::platform::Clock;
 use palisade_policy::trace::privacy::Redactor;
 use palisade_proto::comms::repo::{MAX_DIAG_ETL_DURATION_S, content_sha256};
-use palisade_proto::events::{Sha256Hex, Timestamp};
+use palisade_proto::events::{Sha256Hex, TenantId, Timestamp};
 use palisade_proto::support_bundle::{
-    BundleError, MAX_BUNDLE_BYTES, SupportPublicKey, ZipEntry, seal_entries_for_public_key,
-    seal_entries_with_passphrase,
+    BundleError, MAX_BUNDLE_BYTES, SupportPublicKey, ZipEntry, build_zip, seal_zip_for_public_key,
+    seal_zip_with_passphrase,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
+
+pub use crate::passphrase::prompt_passphrase;
 
 use super::{BundleInputs, MAX_SUPPORT_BUNDLE_BYTES, config_text, redact, redactor, versions_text};
 
@@ -431,10 +433,10 @@ pub fn collect_encrypted_bundle(
     options: &EncryptedBundleOptions,
     clock: &dyn Clock,
     var: impl Fn(&str) -> Option<String>,
-) -> Result<CollectedBundle, String> {
+) -> Result<CollectedBundle, BundleError> {
     use crate::policy_cache::trace_store::{DecisionTraceStore, TRACES_FILE, redact_json_value};
 
-    let r = redactor()?;
+    let r = redactor().map_err(BundleError::InvalidArchive)?;
     let now = crate::policy_cache::clamp_now(clock);
     let unix_secs = now.unix_micros().div_euclid(1_000_000);
     let pii = options.redact_pii.then(|| PiiPseudonymiser::new(now));
@@ -653,8 +655,8 @@ pub fn collect_encrypted_bundle(
                     "logs/{}",
                     path.file_name().unwrap_or_default().to_string_lossy()
                 );
-                match std::fs::read(&path) {
-                    Ok(bytes) => {
+                match super::bundle_output::read_log(&path, limit.saturating_sub(used_bytes)) {
+                    Ok(Some(bytes)) => {
                         let cleaned =
                             scrub_string(&r, pii.as_ref(), &String::from_utf8_lossy(&bytes));
                         push_entry(
@@ -665,6 +667,7 @@ pub fn collect_encrypted_bundle(
                             &mut used_bytes,
                         );
                     }
+                    Ok(None) => skipped.push(format!("{name}: omitted for bundle size limit")),
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                     Err(e) => skipped.push(format!("{name}: {}", e.kind())),
                 }
@@ -710,19 +713,14 @@ pub fn collect_encrypted_bundle(
     });
 
     let files: Vec<String> = entries.iter().map(|e| e.name.clone()).collect();
+    let zip = build_zip(&entries, unix_secs, limit)?;
     let encrypted = match &options.encryption {
-        BundleEncryption::PublicKey(pk) => seal_entries_for_public_key(&entries, unix_secs, pk),
-        BundleEncryption::Passphrase(pass) => {
-            seal_entries_with_passphrase(&entries, unix_secs, pass.as_str())
-        }
-    }
-    .map_err(|e: BundleError| e.to_string())?;
+        BundleEncryption::PublicKey(pk) => seal_zip_for_public_key(&zip, pk),
+        BundleEncryption::Passphrase(pass) => seal_zip_with_passphrase(&zip, pass.as_str()),
+    }?;
 
     if encrypted.len() > limit {
-        return Err(format!(
-            "encrypted support bundle ({} bytes) exceeds limit ({limit} bytes)",
-            encrypted.len()
-        ));
+        return Err(BundleError::TooLarge(encrypted.len()));
     }
 
     let sha256 = content_sha256(&encrypted);
@@ -737,6 +735,8 @@ pub fn collect_encrypted_bundle(
 /// Bridges server-commanded [`palisade_proto::comms::repo::DiagnosticsRequest`]
 /// into [`collect_encrypted_bundle`] and the `#64` chunked upload seam (#67).
 pub struct AgentDiagnosticsCollector {
+    tenant: TenantId,
+    var: fn(&str) -> Option<String>,
     loaded: crate::config::LoadedConfig,
     data_dir: Option<PathBuf>,
     log_dir: Option<PathBuf>,
@@ -758,13 +758,17 @@ impl AgentDiagnosticsCollector {
     #[must_use]
     pub fn new(
         loaded: crate::config::LoadedConfig,
+        tenant: TenantId,
         data_dir: Option<PathBuf>,
         log_dir: Option<PathBuf>,
         platform: std::sync::Arc<dyn PlatformCollector>,
         clock: std::sync::Arc<dyn Clock + Send + Sync>,
+        var: fn(&str) -> Option<String>,
     ) -> Self {
         Self {
             loaded,
+            tenant,
+            var,
             data_dir,
             log_dir,
             platform,
@@ -784,9 +788,15 @@ impl crate::comms::repo::DiagnosticsCollector for AgentDiagnosticsCollector {
         let Some(raw_pk) = request.support_public_key.as_ref() else {
             return Err(RefusalReason::NotAllowed);
         };
-        let Ok(pk_arr): Result<[u8; 32], _> = raw_pk.as_bytes().try_into() else {
-            return Err(RefusalReason::NotAllowed);
-        };
+        let recipient = self
+            .loaded
+            .config
+            .support_bundle
+            .as_ref()
+            .filter(|pin| {
+                pin.tenant == self.tenant && pin.public_key.as_bytes() == raw_pk.as_bytes()
+            })
+            .ok_or(RefusalReason::NotAllowed)?;
         let max_bytes = usize::try_from(request.size_limit())
             .unwrap_or(MAX_SUPPORT_BUNDLE_BYTES)
             .min(MAX_SUPPORT_BUNDLE_BYTES);
@@ -795,7 +805,7 @@ impl crate::comms::repo::DiagnosticsCollector for AgentDiagnosticsCollector {
             redact_pii: request.redact_pii,
             include_etl: request.include_etl,
             etl_duration_secs: request.etl_duration_secs(),
-            encryption: BundleEncryption::PublicKey(SupportPublicKey::from_bytes(pk_arr)),
+            encryption: BundleEncryption::PublicKey(recipient.public_key),
             max_bytes,
         };
         let inputs = BundleInputs {
@@ -809,10 +819,13 @@ impl crate::comms::repo::DiagnosticsCollector for AgentDiagnosticsCollector {
             self.platform.as_ref(),
             &options,
             self.clock.as_ref(),
-            |k| std::env::var(k).ok(),
+            self.var,
         )
         .map(|b| b.bytes)
-        .map_err(|_| RefusalReason::Unreadable)
+        .map_err(|err| match err {
+            BundleError::TooLarge(_) => RefusalReason::TooLarge,
+            _ => RefusalReason::Unreadable,
+        })
     }
 }
 

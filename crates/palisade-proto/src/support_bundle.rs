@@ -82,7 +82,7 @@ pub enum BundleError {
     InvalidKey(&'static str),
     /// Archive or entry violates bounds or safety rules.
     InvalidArchive(String),
-    /// Bundle exceeds [`MAX_BUNDLE_BYTES`].
+    /// Bundle exceeds the requested limit or [`MAX_BUNDLE_BYTES`].
     TooLarge(usize),
     /// Ciphertext header or framing is malformed or unsupported.
     Malformed(&'static str),
@@ -108,7 +108,7 @@ impl fmt::Display for BundleError {
             Self::TooLarge(len) => {
                 write!(
                     f,
-                    "support bundle size {len} exceeds maximum {MAX_BUNDLE_BYTES} bytes"
+                    "support bundle size ({len} bytes) exceeds the size limit"
                 )
             }
             Self::Malformed(msg) => write!(f, "malformed encrypted support bundle: {msg}"),
@@ -124,7 +124,8 @@ impl fmt::Display for BundleError {
 impl std::error::Error for BundleError {}
 
 /// A 32-byte X25519 tenant support public key.
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(try_from = "String", into = "String")]
 pub struct SupportPublicKey([u8; 32]);
 
 impl SupportPublicKey {
@@ -152,7 +153,7 @@ impl SupportPublicKey {
     ///
     /// # Errors
     ///
-    /// Returns [`BundleError::InvalidKey`] if the text does not decode to 32 bytes.
+    /// Returns [`BundleError::InvalidKey`] if the text does not decode to a usable X25519 recipient.
     pub fn parse_text(text: &str) -> Result<Self, BundleError> {
         let trimmed = text.trim();
         let body = trimmed.strip_prefix(PUBLIC_KEY_PREFIX).unwrap_or(trimmed);
@@ -163,7 +164,7 @@ impl SupportPublicKey {
                 let s = std::str::from_utf8(pair).map_err(|_| BundleError::InvalidKey("hex"))?;
                 *slot = u8::from_str_radix(s, 16).map_err(|_| BundleError::InvalidKey("hex"))?;
             }
-            return Ok(Self(raw));
+            return Self::checked(raw);
         }
         let decoded = base64::engine::general_purpose::STANDARD
             .decode(body.as_bytes())
@@ -171,7 +172,27 @@ impl SupportPublicKey {
         let arr: [u8; 32] = decoded
             .try_into()
             .map_err(|_| BundleError::InvalidKey("expected 32-byte X25519 public key"))?;
-        Ok(Self(arr))
+        Self::checked(arr)
+    }
+
+    fn checked(bytes: [u8; 32]) -> Result<Self, BundleError> {
+        crypto::x25519_ephemeral_agree(&bytes)
+            .map_err(|_| BundleError::InvalidKey("unusable X25519 recipient"))?;
+        Ok(Self(bytes))
+    }
+}
+
+impl TryFrom<String> for SupportPublicKey {
+    type Error = BundleError;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::parse_text(&value)
+    }
+}
+
+impl From<SupportPublicKey> for String {
+    fn from(key: SupportPublicKey) -> Self {
+        key.to_text()
     }
 }
 
@@ -496,17 +517,13 @@ pub fn seal_zip_for_public_key(
     Ok(out)
 }
 
-/// Decrypts and decompresses an X25519-encrypted support bundle with `secret`,
-/// returning the raw PKZIP archive bytes.
+/// Checks the framing of a public-key bundle before storage. Only the support
+/// secret key can authenticate the ciphertext. Returns the header and sealed payload.
 ///
 /// # Errors
 ///
-/// Returns [`BundleError::Malformed`], [`BundleError::WrongMode`],
-/// [`BundleError::Authentication`], or [`BundleError::TooLarge`].
-pub fn open_zip_with_secret_key(
-    encrypted: &[u8],
-    secret: &SupportSecretKey,
-) -> Result<Vec<u8>, BundleError> {
+/// Returns an error on an oversized, truncated or non-X25519 envelope.
+pub fn public_key_envelope(encrypted: &[u8]) -> Result<(&[u8], &[u8]), BundleError> {
     if encrypted.len() > MAX_BUNDLE_BYTES {
         return Err(BundleError::TooLarge(encrypted.len()));
     }
@@ -523,6 +540,21 @@ pub fn open_zip_with_secret_key(
     if sealed.len() < NONCE_LEN + TAG_LEN {
         return Err(BundleError::Malformed("truncated ciphertext"));
     }
+    Ok((header, sealed))
+}
+
+/// Decrypts and decompresses an X25519-encrypted support bundle with `secret`,
+/// returning the raw PKZIP archive bytes.
+///
+/// # Errors
+///
+/// Returns [`BundleError::Malformed`], [`BundleError::WrongMode`],
+/// [`BundleError::Authentication`], or [`BundleError::TooLarge`].
+pub fn open_zip_with_secret_key(
+    encrypted: &[u8],
+    secret: &SupportSecretKey,
+) -> Result<Vec<u8>, BundleError> {
+    let (header, sealed) = public_key_envelope(encrypted)?;
     let eph_pub: [u8; 32] = header
         .get(6..38)
         .and_then(|s| s.try_into().ok())

@@ -46,6 +46,7 @@ pub struct CommsSubsystem {
     #[cfg(windows)]
     native: Option<Arc<crate::eventlog::reconcile::windows::Probe>>,
     config: CommsConfig,
+    diagnostics_config: crate::config::LoadedConfig,
     protector: ProtectorFactory,
     clock: Arc<dyn Clock + Send + Sync>,
     hostname: String,
@@ -98,6 +99,7 @@ impl CommsSubsystem {
             #[cfg(windows)]
             native: None,
             config,
+            diagnostics_config: Default::default(),
             protector,
             clock,
             hostname,
@@ -181,6 +183,13 @@ impl CommsSubsystem {
     #[must_use]
     pub fn with_enrolling_cache(mut self, cache: Arc<PolicyCache>) -> Self {
         self.enrolling_cache = Some(cache);
+        self
+    }
+
+    /// Uses the host's install-time configuration and tenant support recipient.
+    #[must_use]
+    pub fn with_diagnostics_config(mut self, loaded: crate::config::LoadedConfig) -> Self {
+        self.diagnostics_config = loaded;
         self
     }
 
@@ -442,19 +451,17 @@ impl CommsSubsystem {
             if let Some(files) = self.files.clone() {
                 repo.set_files(Box::new(files));
             }
-            let loaded = crate::config::load(None).unwrap_or(crate::config::LoadedConfig {
-                config: crate::config::AgentConfig::default(),
-                source: None,
-            });
             let data_dir = Some(self.config.data_dir.clone());
             let log_dir = crate::config::log_dir().ok().flatten();
             let collector = Arc::new(
                 crate::admin::bundle_collect::AgentDiagnosticsCollector::new(
-                    loaded,
+                    self.diagnostics_config.clone(),
+                    identity.tenant,
                     data_dir.clone(),
                     log_dir,
                     Arc::new(crate::admin::bundle_collect::LocalPlatformCollector { data_dir }),
                     Arc::clone(&self.clock),
+                    |k| std::env::var(k).ok(),
                 ),
             );
             repo.set_diagnostics(collector);

@@ -79,10 +79,10 @@ Modes:
                      decimal selects a PID. Use a path for a numeric filename.
   --policy-import <bundle>
                      Verify and activate an offline signed policy bundle (#61).
-  --support-bundle <dir>
-                     Write a support bundle into the new directory <dir>:
-                     versions, redacted configuration, health, redacted
-                     traces and redacted logs. Never secrets, tokens or keys.
+  --support-bundle <path>
+                     Write an encrypted, redacted support bundle. Prompts for a
+                     passphrase (at least 12 characters) unless --encrypt-key
+                     or --password-file is supplied.
 
 Options:
   --config <path>    Configuration file. Without it, the agent reads
@@ -179,7 +179,7 @@ pub struct Args {
     /// The token of [`Mode::UnlockStop`], [`Mode::UnlockUninstall`], and
     /// [`Mode::UnlockDowngrade`]. Its `Debug` never prints it.
     pub unlock_token: Option<TokenText>,
-    /// The directory of [`Mode::SupportBundle`], file of [`Mode::Explain`],
+    /// The output file of [`Mode::SupportBundle`], input file of [`Mode::Explain`],
     /// signed config of [`Mode::ImportConfig`], or signed bundle file of
     /// [`Mode::PolicyImport`].
     pub bundle: Option<PathBuf>,

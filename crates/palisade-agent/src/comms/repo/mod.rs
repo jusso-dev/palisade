@@ -750,7 +750,7 @@ pub enum FileOutcome {
 /// Callback used by [`RepoSync`] to collect a redacted (and encrypted) support
 /// bundle when the server sends [`Command::CollectDiagnostics`] (#67).
 pub trait DiagnosticsCollector: Send + Sync {
-    /// Produces the redacted (and encrypted when requested) bundle bytes.
+    /// Produces the redacted bundle encrypted to the enrolled tenant’s support key.
     ///
     /// # Errors
     ///

@@ -1556,47 +1556,8 @@ fn given_up_identity_reports_unavailable_and_retries_if_offline() {
 }
 
 #[test]
-fn collect_diagnostics_command_collects_and_uploads_encrypted_bundle() {
-    use palisade_proto::comms::Base64;
+fn collect_diagnostics_without_collector_refuses_upload() {
     use palisade_proto::comms::repo::DiagnosticsRequest;
-    use palisade_proto::support_bundle::{
-        MAX_BUNDLE_BYTES, SupportPublicKey, SupportSecretKey, ZipEntry, build_zip,
-        open_zip_with_secret_key, read_zip, seal_zip_for_public_key,
-    };
-
-    struct StubCollector;
-    impl DiagnosticsCollector for StubCollector {
-        fn collect(&self, request: &DiagnosticsRequest) -> Result<Vec<u8>, RefusalReason> {
-            let zip = build_zip(
-                &[
-                    ZipEntry {
-                        name: "manifest.json".into(),
-                        data: br#"{"collector":"stub"}"#.to_vec(),
-                    },
-                    ZipEntry {
-                        name: "logs/agent.log".into(),
-                        data: b"INFO started [REDACTED]\n".to_vec(),
-                    },
-                ],
-                1_800_000_000,
-                MAX_BUNDLE_BYTES,
-            )
-            .map_err(|_| RefusalReason::Unreadable)?;
-            if let Some(raw) = &request.support_public_key {
-                let bytes: [u8; 32] = raw
-                    .as_bytes()
-                    .try_into()
-                    .map_err(|_| RefusalReason::NotAllowed)?;
-                let pk = SupportPublicKey::from_bytes(bytes);
-                seal_zip_for_public_key(&zip, &pk).map_err(|_| RefusalReason::Unreadable)
-            } else {
-                Ok(zip)
-            }
-        }
-    }
-
-    let sk = SupportSecretKey::from_bytes([0x5a; 32]);
-    let pk = sk.public_key();
     let req_id = Uuid7::from_str("019a0000-0000-7000-8000-000000000099").unwrap();
     let cmd = Command::CollectDiagnostics(DiagnosticsRequest {
         id: req_id,
@@ -1604,7 +1565,7 @@ fn collect_diagnostics_command_collects_and_uploads_encrypted_bundle() {
         etl_duration_s: 60,
         include_policy: false,
         redact_pii: true,
-        support_public_key: Some(Base64::new(pk.as_bytes().to_vec()).unwrap()),
+        support_public_key: None,
         max_size: 4 * 1024 * 1024,
         reason: Text::new("support ticket #42").unwrap(),
         requested_by: Text::new("ops@example.com").unwrap(),
@@ -1626,22 +1587,4 @@ fn collect_diagnostics_command_collects_and_uploads_encrypted_bundle() {
             reason: RefusalReason::NotAllowed,
         }]
     );
-
-    // With a collector wired, the encrypted bundle is uploaded via the chunked seam.
-    let server = FakeServer::default();
-    let mut sync = RepoSync::new(
-        Outbox::new(lib()),
-        FileUploadPolicy::default(),
-        Files::default(),
-    );
-    sync.set_diagnostics(std::sync::Arc::new(StubCollector));
-    block_on(sync.handle(&[cmd], &server, Instant::now()));
-    assert!(server.chunks.get() >= 1);
-    assert!(server.refused.borrow().is_empty());
-
-    let uploaded = server.bytes.borrow().clone();
-    let zip = open_zip_with_secret_key(&uploaded, &sk).unwrap();
-    let entries = read_zip(&zip, MAX_BUNDLE_BYTES).unwrap();
-    assert_eq!(entries.len(), 2);
-    assert_eq!(entries[0].name, "manifest.json");
 }

@@ -527,15 +527,13 @@ fn selftest_cmd(args: &cli::Args) -> ExitCode {
     ExitCode::from(report.exit_code())
 }
 
-/// `--support-bundle <path>`: writes a redacted directory or encrypted support bundle (#67).
+/// `--support-bundle <path>`: writes an encrypted support bundle (#67).
 fn support_bundle(args: &cli::Args) -> ExitCode {
     use palisade_agent::admin::{
         BundleInputs,
         bundle_collect::{
-            BundleEncryption, EncryptedBundleOptions, LocalPlatformCollector,
-            collect_encrypted_bundle,
+            EncryptedBundleOptions, LocalPlatformCollector, collect_encrypted_bundle,
         },
-        support_bundle,
     };
     let loaded = match admin_config(args) {
         Ok(l) => l,
@@ -551,78 +549,42 @@ fn support_bundle(args: &cli::Args) -> ExitCode {
         log_dir: palisade_agent::config::log_dir().ok().flatten(),
         log_files: loaded.config.log_files.files,
     };
-    if args.encrypt_key.is_some() || args.password_file.is_some() {
-        let encryption = if let Some(key_path) = &args.encrypt_key {
-            match std::fs::read_to_string(key_path)
-                .map_err(|e| format!("cannot read {}: {e}", key_path.display()))
-                .and_then(|txt| {
-                    palisade_proto::support_bundle::SupportPublicKey::parse_text(&txt)
-                        .map_err(|e| e.to_string())
-                }) {
-                Ok(pk) => BundleEncryption::PublicKey(pk),
-                Err(e) => {
-                    eprintln!("palisade-agent: {e}");
-                    return ExitCode::FAILURE;
-                }
-            }
-        } else if let Some(pass_path) = &args.password_file {
-            match read_secret_from_file_or_stdin(pass_path) {
-                Ok(pass) => BundleEncryption::Passphrase(pass),
-                Err(e) => {
-                    eprintln!("palisade-agent: {e}");
-                    return ExitCode::FAILURE;
-                }
-            }
-        } else {
-            return ExitCode::from(2);
-        };
-        let options = EncryptedBundleOptions {
-            include_policy: args.include_policy,
-            redact_pii: !args.no_redact_pii,
-            include_etl: args.etl,
-            etl_duration_secs: args.duration_secs.unwrap_or(60),
-            encryption,
-            max_bytes: palisade_agent::admin::MAX_SUPPORT_BUNDLE_BYTES,
-        };
-        let collector = LocalPlatformCollector { data_dir };
-        match collect_encrypted_bundle(
-            &inputs,
-            &collector,
-            &options,
-            &palisade_agent::platform::SystemClock,
-            |k| std::env::var(k).ok(),
-        ) {
-            Ok(collected) => {
-                if let Err(e) = std::fs::write(out, &collected.bytes) {
-                    eprintln!("palisade-agent: cannot write {}: {e}", out.display());
-                    return ExitCode::FAILURE;
-                }
-                println!(
-                    "palisade-agent: wrote encrypted bundle ({} bytes, {} files, sha256={}) to {}",
-                    collected.bytes.len(),
-                    collected.files.len(),
-                    collected.sha256,
-                    out.display()
-                );
-                for s in &collected.skipped {
-                    println!("  skipped {s}");
-                }
-                return ExitCode::SUCCESS;
-            }
-            Err(e) => {
-                eprintln!("palisade-agent: {e}");
+    let encryption = match local_bundle_encryption(args) {
+        Ok(encryption) => encryption,
+        Err(e) => {
+            eprintln!("palisade-agent: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let options = EncryptedBundleOptions {
+        include_policy: args.include_policy,
+        redact_pii: !args.no_redact_pii,
+        include_etl: args.etl,
+        etl_duration_secs: args.duration_secs.unwrap_or(60),
+        encryption,
+        max_bytes: palisade_agent::admin::MAX_SUPPORT_BUNDLE_BYTES,
+    };
+    let collector = LocalPlatformCollector { data_dir };
+    match collect_encrypted_bundle(
+        &inputs,
+        &collector,
+        &options,
+        &palisade_agent::platform::SystemClock,
+        |k| std::env::var(k).ok(),
+    ) {
+        Ok(collected) => {
+            if let Err(e) = std::fs::write(out, &collected.bytes) {
+                eprintln!("palisade-agent: cannot write {}: {e}", out.display());
                 return ExitCode::FAILURE;
             }
-        }
-    }
-    match support_bundle(out, &inputs, |k| std::env::var(k).ok()) {
-        Ok(bundle) => {
             println!(
-                "palisade-agent: wrote {} files to {}",
-                bundle.files.len(),
+                "palisade-agent: wrote encrypted bundle ({} bytes, {} files, sha256={}) to {}",
+                collected.bytes.len(),
+                collected.files.len(),
+                collected.sha256,
                 out.display()
             );
-            for s in &bundle.skipped {
+            for s in &collected.skipped {
                 println!("  skipped {s}");
             }
             ExitCode::SUCCESS
@@ -634,6 +596,30 @@ fn support_bundle(args: &cli::Args) -> ExitCode {
     }
 }
 
+fn local_bundle_encryption(
+    args: &cli::Args,
+) -> Result<palisade_agent::admin::bundle_collect::BundleEncryption, String> {
+    use palisade_agent::admin::bundle_collect::BundleEncryption;
+    use palisade_proto::support_bundle::{BundleError, MIN_PASSPHRASE_LEN, SupportPublicKey};
+
+    if let Some(path) = &args.encrypt_key {
+        let text = std::fs::read_to_string(path)
+            .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+        return SupportPublicKey::parse_text(&text)
+            .map(BundleEncryption::PublicKey)
+            .map_err(|e| e.to_string());
+    }
+    let pass = match &args.password_file {
+        Some(path) => read_secret_from_file_or_stdin(path)?,
+        None => palisade_agent::admin::bundle_collect::prompt_passphrase()
+            .map_err(|e| format!("cannot prompt for support bundle passphrase: {e}"))?,
+    };
+    if pass.chars().count() < MIN_PASSPHRASE_LEN {
+        return Err(BundleError::PassphraseTooShort.to_string());
+    }
+    Ok(BundleEncryption::Passphrase(pass))
+}
+
 fn read_secret_from_file_or_stdin(
     path: &std::path::Path,
 ) -> Result<zeroize::Zeroizing<String>, String> {
@@ -641,18 +627,22 @@ fn read_secret_from_file_or_stdin(
     let mut raw = zeroize::Zeroizing::new(String::new());
     if path == std::path::Path::new("-") {
         std::io::stdin()
-            .take(4096)
+            .take(4097)
             .read_to_string(&mut raw)
             .map_err(|e| format!("cannot read passphrase from stdin: {e}"))?;
     } else {
         let file = std::fs::File::open(path)
             .map_err(|e| format!("cannot open {}: {e}", path.display()))?;
-        file.take(4096)
+        file.take(4097)
             .read_to_string(&mut raw)
             .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
     }
-    let trimmed = raw.trim_end_matches(['\r', '\n']).to_owned();
-    Ok(zeroize::Zeroizing::new(trimmed))
+    if raw.len() > 4096 {
+        return Err("passphrase input exceeds 4 KiB".to_owned());
+    }
+    let len = raw.trim_end_matches(['\r', '\n']).len();
+    raw.truncate(len);
+    Ok(raw)
 }
 
 /// `--stash-enroll-token=<token>`: the installer stores the token.

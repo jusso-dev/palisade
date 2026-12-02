@@ -1,5 +1,5 @@
 //! Local admin commands (#67): `palisade-agent --status`, `--show-config`
-//! and `--support-bundle <dir>`.
+//! and `--support-bundle <path>`.
 //!
 //! There is no IPC to the running agent yet (#56), so these read what the
 //! agent leaves on disk: the health snapshot the `health` subsystem
@@ -22,9 +22,7 @@
 //!   the free-text fields of the health snapshot ([`redact_snapshot`]);
 //! - the identity file, device key and enrolment token are never read.
 //!
-//! The bundle is a plain directory. Packaging it as an archive encrypted to
-//! the tenant's support key, and collecting on the server's command, are
-//! still #67's.
+//! CLI and server-commanded collections use the encrypted archive in [`bundle_collect`].
 
 #![forbid(unsafe_code)]
 

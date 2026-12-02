@@ -277,10 +277,10 @@ Modes:
                      decimal selects a PID. Use a path for a numeric filename.
   --policy-import <bundle>
                      Verify and activate an offline signed policy bundle (#61).
-  --support-bundle <dir>
-                     Write a support bundle into the new directory <dir>:
-                     versions, redacted configuration, health, redacted
-                     traces and redacted logs. Never secrets, tokens or keys.
+  --support-bundle <path>
+                     Write an encrypted, redacted support bundle. Prompts for a
+                     passphrase (at least 12 characters) unless --encrypt-key
+                     or --password-file is supplied.
 
 Options:
   --config <path>    Configuration file. Without it, the agent reads
@@ -921,7 +921,7 @@ Collect redacted and encrypted diagnostics support bundles (mutating; audited)
 Usage: pal agent diag <COMMAND>
 
 Commands:
-  collect  Collect a redacted support bundle (encrypted via --encrypt-key or --password-file)
+  collect  Collect diagnostics. Local output prompts for a passphrase unless an encryption option is supplied
   help     Print this message or the help of the given subcommand(s)
 
 Options:
@@ -931,12 +931,12 @@ Options:
 ## `pal agent diag collect`
 
 ```text
-Collect a redacted support bundle (encrypted via --encrypt-key or --password-file)
+Collect diagnostics. Local output prompts for a passphrase unless an encryption option is supplied
 
 Usage: pal agent diag collect [OPTIONS]
 
 Options:
-      --out <PATH>             Output bundle file or directory path (when writing locally)
+      --out <PATH>             Write an encrypted support bundle to this file
       --etl                    Capture a short ETL trace of the agent's own provider
       --duration <DURATION>    ETL capture duration in seconds (default 60, maximum 600 = 10 min) [default: 60]
       --encrypt-key <PATH>     Path to the tenant X25519 support public key file

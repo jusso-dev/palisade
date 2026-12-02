@@ -409,9 +409,9 @@ enum AgentCacheCommand {
 
 #[derive(Debug, Subcommand)]
 enum AgentDiagCommand {
-    /// Collect a redacted support bundle (encrypted via --encrypt-key or --password-file).
+    /// Collect diagnostics. Local output prompts for a passphrase unless an encryption option is supplied.
     Collect {
-        /// Output bundle file or directory path (when writing locally).
+        /// Write an encrypted support bundle to this file.
         #[arg(long, value_name = "PATH")]
         out: Option<PathBuf>,
         /// Capture a short ETL trace of the agent's own provider.
