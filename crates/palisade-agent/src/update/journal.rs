@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use palisade_proto::events::{Sha256Hex, Timestamp, Uuid7};
-use palisade_proto::update::AgentVersion;
+use palisade_proto::update::{AgentVersion, UpdateManifest};
 use serde::{Deserialize, Serialize};
 
 use super::snapshot::write_atomic;
@@ -82,6 +82,9 @@ pub struct UpdateTransaction {
     pub from_version: AgentVersion,
     /// Target version being installed (`N+1`).
     pub to_version: AgentVersion,
+    /// Signed-release binding from preflight. Absent in pre-binding journals.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rollback_manifest: Option<UpdateManifest>,
     /// Rollout identifier, if from a staged rollout.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rollout: Option<Uuid7>,

@@ -17,7 +17,9 @@ use std::time::Duration;
 
 use palisade_core::platform::Clock;
 use palisade_proto::events::{Sha256Hex, Timestamp, Uuid7};
-use palisade_proto::update::{AgentVersion, PackageDigests, Sha512Hex, UpdateReport, UpdateState};
+use palisade_proto::update::{
+    AgentVersion, Arch, PackageDigests, Sha512Hex, UpdateManifest, UpdateReport, UpdateState,
+};
 use serde::{Deserialize, Serialize};
 
 use super::Health;
@@ -197,6 +199,8 @@ pub struct HelperPlan {
     pub from_version: AgentVersion,
     /// Target version being installed (`N+1`).
     pub to_version: AgentVersion,
+    /// Running release authenticated by the manager under the pinned update root.
+    pub rollback_manifest: UpdateManifest,
     /// Rollout identifier, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rollout: Option<Uuid7>,
@@ -479,6 +483,32 @@ where
             );
         }
 
+        let rollback_ready = cache
+            .verified_previous(&plan.rollback_manifest, plan.from_version, Arch::current())
+            .map_err(|e| e.to_string())
+            .and_then(|path| {
+                if self.services.installed_version() != Some(plan.from_version) {
+                    return Err("installed version differs from rollback release".into());
+                }
+                self.verifier
+                    .verify_package(&path, &pin)
+                    .map_err(|e| e.to_string())
+            });
+        if let Err(reason) = rollback_ready {
+            return self.finish_failed(
+                plan,
+                &history,
+                &journal,
+                started_at,
+                UpdateTimings {
+                    total_ms: self.elapsed_ms(total_start),
+                    download_ms: plan.download_ms,
+                    ..UpdateTimings::default()
+                },
+                format!("rollback preflight failed: {reason}"),
+            );
+        }
+
         // 2. Run pre_update hooks before mutating service or store.
         let hook_ctx = HookContext {
             from_version: plan.from_version,
@@ -509,6 +539,7 @@ where
             to_version: plan.to_version,
             rollout: plan.rollout,
             staged_msi: plan.staged_msi.clone(),
+            rollback_manifest: Some(plan.rollback_manifest.clone()),
             package_sha256: plan.expected_sha256,
             started_at,
             commit_timeout_secs: Some(plan.commit_timeout_secs),
@@ -713,7 +744,12 @@ where
                 };
                 // Cache the newly committed MSI as the single previous MSI for the next update,
                 // and clear the now-unneeded pre-update store snapshot.
-                let _ = cache.cache_previous_msi(plan.to_version, &plan.staged_msi, self.now_ts());
+                let _ = cache.cache_previous_msi(
+                    plan.to_version,
+                    &plan.staged_msi,
+                    plan.expected_sha256,
+                    self.now_ts(),
+                );
                 let _ = cache.clear_snapshot();
                 let _ = fs::remove_file(&plan.staged_msi);
 
@@ -930,6 +966,7 @@ where
                             let _ = cache.cache_previous_msi(
                                 tx.to_version,
                                 &tx.staged_msi,
+                                tx.package_sha256,
                                 self.now_ts(),
                             );
                             let _ = fs::remove_file(&tx.staged_msi);
@@ -1119,27 +1156,22 @@ where
             .stop_service(AGENT_SERVICE, self.service_timeout);
 
         let mut rollback_errors = Vec::new();
-        // Reinstall cached previous MSI if installed version is not already `from_version`,
-        // or always reinstall if cached previous MSI exists to guarantee clean binaries.
-        match cache.previous_msi() {
-            Ok(Some(prev)) => {
-                match self
-                    .msi
-                    .run_msi(&prev.path, MsiInstallMode::Reinstall, msi_timeout)
-                {
-                    Ok(code) if code.is_success() => {}
-                    Ok(code) => rollback_errors.push(format!("previous MSI {code}")),
-                    Err(e) => rollback_errors.push(format!("previous MSI failed: {e}")),
-                }
+        if let Some(manifest) = &tx.rollback_manifest {
+            let reinstall = cache
+                .verified_previous(manifest, tx.from_version, Arch::current())
+                .map_err(|e| format!("cached previous MSI invalid: {e}"))
+                .and_then(|path| {
+                    self.msi
+                        .run_msi(&path, MsiInstallMode::Reinstall, msi_timeout)
+                });
+            match reinstall {
+                Ok(code) if code.is_success() => {}
+                Ok(code) => rollback_errors.push(format!("previous MSI {code}")),
+                Err(e) => rollback_errors.push(format!("previous MSI failed: {e}")),
             }
-            Ok(None) => {
-                // If previous binaries are still intact (e.g. msiexec rolled back its own
-                // transaction), restoring the store snapshot + restarting N is still viable.
-                if self.services.installed_version() != Some(tx.from_version) {
-                    rollback_errors.push("no cached previous MSI available".to_owned());
-                }
-            }
-            Err(e) => rollback_errors.push(format!("cached previous MSI invalid: {e}")),
+        } else if self.services.installed_version() != Some(tx.from_version) {
+            // A legacy transaction can still restore the store if MSI already restored N.
+            rollback_errors.push("missing verified rollback release in journal".into());
         }
 
         if let Err(e) = cache.restore_snapshot() {

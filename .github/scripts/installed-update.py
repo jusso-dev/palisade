@@ -119,6 +119,7 @@ def trial(args, evidence):
             return json.load(reply)
 
     old, target = (p.name.split("-")[1] for p in (args.current, args.next))
+    arch = "aarch64" if args.current.name.endswith("-arm64.msi") else "x86_64"
     broken = args.scenario == "self-update-rollback"
     outcome = "rolled_back" if broken else "succeeded"
     active = old if broken else target
@@ -131,7 +132,9 @@ def trial(args, evidence):
     policy = data / "policy" / "active"
     verify_services()
     verify_protection([data, identity, policy])
-    policy_hash, helper_hash, target_hash = map(digest, (policy, helper, args.next))
+    if (update / "previous" / "previous.msi").exists():
+        raise ValueError("expected an empty rollback cache on the initial release")
+    policy_hash, helper_hash, target_hash, initial_hash = map(digest, (policy, helper, args.next, args.current))
     if subprocess.check_output([agent, "--version"], text=True).strip() != f"palisade-agent {old}":
         raise ValueError("installed service binary does not report N")
 
@@ -144,7 +147,7 @@ def trial(args, evidence):
         if not bundles or sum(f.get("event") == "enrol.succeeded" for f in prior) != 1:
             raise ValueError("expected one enrolled device reporting the signed trial policy")
         rollout = api("rollouts", {
-            "target_version": target, "arch": "aarch64" if args.next.name.endswith("-arm64.msi") else "x86_64",
+            "target_version": target, "arch": arch,
             "schedule": {"canary_percent": 100, "early_percent": 100, "broad_percent": 100},
             "health_gate": {"soak_hours": 0, "min_succeeded": 1, "max_failure_rate_bps": 0,
                             "halt_on_any_rollback": True},
@@ -175,6 +178,11 @@ def trial(args, evidence):
                         raise ValueError("detached helper differs from signed installed helper")
                     if plan["commit_timeout_secs"] != 180 or plan.get("rollout") != rollout:
                         raise ValueError("detached helper plan lost the signed timeout or rollout ID")
+                    release = plan.get("rollback_manifest", {})
+                    if (release.get("version"), release.get("arch"), release.get("size"), release.get("sha256")) != (
+                            old, arch, args.current.stat().st_size, initial_hash):
+                        raise ValueError("detached helper plan does not bind rollback to the initial release MSI")
+                    evidence["rollback_sha256"] = initial_hash
                     evidence["detached_plan"] = True
             journal = read(update / "transaction.json")
             if journal:

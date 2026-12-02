@@ -8,6 +8,7 @@
 
 #![forbid(unsafe_code)]
 
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
@@ -15,11 +16,11 @@ use std::sync::Arc;
 use palisade_core::platform::Clock;
 use palisade_policy::model::UpdateSettings;
 use palisade_proto::events::{HostId, Timestamp};
-use palisade_proto::pki::UpdateRootPointer;
+use palisade_proto::pki::{SkewTolerance, UpdateRootPointer};
 use palisade_proto::update::{
     AgentVersion, Arch, MAX_MANIFEST_BYTES, MAX_ROOT_BYTES, PACKAGE_CHUNK, PATH_UPDATE_MANIFEST,
     PATH_UPDATE_PACKAGE, PATH_UPDATE_ROOT, SignedManifest, UpdateManifest, UpdateOffer,
-    UpdateReport, UpdateState,
+    UpdateReport, UpdateRoot, UpdateState,
 };
 
 use super::authenticode::{FileidMsiVerifier, PackageVerifier, PublisherPin};
@@ -32,8 +33,8 @@ use super::history::{
 };
 use super::snapshot::RollbackCache;
 use super::{
-    Blocked, DeviceState, Downloaded, Downloader, FileStaging, Installer, PlanInput, Unsupported,
-    UpdatePolicy, download, install_verified, plan,
+    Blocked, DeviceState, Downloaded, Downloader, FileStaging, Installer, PlanInput, Staging,
+    Unsupported, UpdatePolicy, download, install_verified, plan,
 };
 use crate::comms::transport::Client;
 
@@ -175,6 +176,7 @@ pub struct HelperLauncherInstaller {
     helper_exe: PathBuf,
     from_version: AgentVersion,
     staged_msi: Option<PathBuf>,
+    rollback_manifest: Option<UpdateManifest>,
     publisher_pin: PublisherPin,
     commit_timeout_secs: u32,
     rollout: Option<palisade_proto::events::Uuid7>,
@@ -198,6 +200,7 @@ impl HelperLauncherInstaller {
             helper_exe: helper_exe.into(),
             from_version,
             staged_msi: None,
+            rollback_manifest: None,
             publisher_pin,
             commit_timeout_secs,
             rollout: None,
@@ -238,9 +241,11 @@ impl Installer for HelperLauncherInstaller {
     fn set_offer_context(
         &mut self,
         offer: &UpdateOffer,
+        rollback_manifest: &UpdateManifest,
         commit_timeout: std::time::Duration,
         download_ms: u64,
     ) {
+        self.rollback_manifest = Some(rollback_manifest.clone());
         self.rollout = Some(offer.rollout);
         self.commit_timeout_secs = u32::try_from(commit_timeout.as_secs()).unwrap_or(u32::MAX);
         self.download_ms = download_ms;
@@ -270,6 +275,10 @@ impl Installer for HelperLauncherInstaller {
             data_dir: self.data_dir.clone(),
             from_version: self.from_version,
             to_version: manifest.version,
+            rollback_manifest: self
+                .rollback_manifest
+                .take()
+                .ok_or("missing verified rollback release")?,
             rollout: self.rollout,
             staged_msi,
             expected_size: manifest.size,
@@ -651,6 +660,16 @@ impl UpdateManager {
 
         // 4. Resumable chunked download + full SHA-256 & SHA-512 verification.
         let cache = RollbackCache::new(&self.data_dir);
+        let rollback_manifest = match self
+            .prepare_rollback(&cache, transport, arch, pointer, &root_bytes, now)
+            .await
+        {
+            Ok(release) => release,
+            Err(error) => {
+                let reason = format!("rollback preflight failed: {error}");
+                return self.queue_report(offer.version, UpdateState::Blocked, Some(reason));
+            }
+        };
         let staged_path = cache
             .staging_dir()
             .join(format!("palisade-{}.msi", manifest.version));
@@ -681,8 +700,12 @@ impl UpdateManager {
 
         // 5. Re-hash + MSI Authenticode & publisher pin verification + install handoff.
         let install_start = self.clock.monotonic().0;
-        self.installer
-            .set_offer_context(offer, self.policy.commit_timeout, download_ms);
+        self.installer.set_offer_context(
+            offer,
+            &rollback_manifest,
+            self.policy.commit_timeout,
+            download_ms,
+        );
         let result = install_verified(
             &manifest,
             &mut staging,
@@ -693,6 +716,12 @@ impl UpdateManager {
         let install_ms = self.elapsed_ms(install_start);
         match result {
             Ok(_verified) => {
+                // A committed target may no longer be served when its next offer arrives.
+                // This envelope is only a hint; re-open it under the then-current root.
+                let _ = super::snapshot::write_atomic(
+                    &cache.update_dir().join("last-offer.json"),
+                    &manifest_bytes,
+                );
                 let timings = UpdateTimings {
                     total_ms: self.elapsed_ms(started_mono),
                     download_ms,
@@ -752,6 +781,91 @@ impl UpdateManager {
                 self.queue_report(manifest.version, state, Some(full_reason))
             }
         }
+    }
+
+    async fn prepare_rollback(
+        &self,
+        cache: &RollbackCache,
+        transport: &impl UpdateTransport,
+        arch: Arch,
+        pointer: UpdateRootPointer,
+        root_bytes: &[u8],
+        now: Timestamp,
+    ) -> Result<UpdateManifest, String> {
+        // An in-flight helper owns the previous MSI until commit or recovery.
+        if super::TransactionJournal::in_dir(&self.data_dir)
+            .load()
+            .map_err(|e| format!("cannot check update transaction: {e}"))?
+            .is_some_and(|tx| !tx.is_terminal())
+        {
+            return Err("update transaction already in progress".into());
+        }
+        let root = UpdateRoot::open(root_bytes, Some(pointer)).map_err(|e| e.to_string())?;
+        let verify = |bytes: &[u8]| -> Result<UpdateManifest, String> {
+            // This authorizes caching only the already-running release. The offered
+            // install still goes through plan() with its own anti-rollback floor.
+            let manifest = SignedManifest::decode(bytes)
+                .and_then(|signed| signed.verify(&root, now, SkewTolerance::DEFAULT, None))
+                .map_err(|e| e.to_string())?;
+            if manifest.version != self.running {
+                return Err(format!(
+                    "rollback release version {} differs from running {}",
+                    manifest.version, self.running
+                ));
+            }
+            if manifest.arch != arch {
+                return Err("rollback release architecture mismatch".into());
+            }
+            Ok(manifest)
+        };
+        let cached = std::fs::File::open(cache.update_dir().join("last-offer.json"))
+            .ok()
+            .and_then(|file| {
+                let mut bytes = Vec::new();
+                file.take(MAX_MANIFEST_BYTES as u64 + 1)
+                    .read_to_end(&mut bytes)
+                    .ok()?;
+                verify(&bytes).ok()
+            });
+        let manifest = match cached {
+            Some(m) => m,
+            None => verify(&transport.fetch_manifest(self.running, arch).await?)?,
+        };
+        if let Ok(path) = cache.verified_previous(&manifest, self.running, Some(arch)) {
+            self.verifier
+                .verify_package(&path, &self.publisher_pin)
+                .map_err(|e| e.to_string())?;
+            return Ok(manifest);
+        }
+
+        let mut staging = FileStaging::new(cache.staging_dir().join(format!(
+            "rollback-{}-{}.msi",
+            self.running,
+            arch_query(arch)
+        )));
+        let source = ChunkDownloader {
+            transport,
+            version: self.running,
+            arch,
+        };
+        match download(&manifest, &mut staging, &source).await {
+            Downloaded::Verified => {}
+            Downloaded::Interrupted(why) => {
+                return Err(format!("rollback download interrupted: {why}"));
+            }
+            Downloaded::Corrupt => return Err("rollback MSI failed digest verification".into()),
+        }
+        self.verifier
+            .verify_package(staging.path(), &self.publisher_pin)
+            .map_err(|e| e.to_string())?;
+        cache
+            .cache_previous_msi(self.running, staging.path(), manifest.sha256, now)
+            .map_err(|e| e.to_string())?;
+        staging.clear();
+        cache
+            .verified_previous(&manifest, self.running, Some(arch))
+            .map_err(|e| e.to_string())?;
+        Ok(manifest)
     }
 
     fn record_terminal_failure(

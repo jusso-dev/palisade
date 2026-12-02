@@ -640,11 +640,12 @@ pub async fn download(
 
 /// The platform's install step.
 pub trait Installer {
-    /// Supplies the rollout, current signed policy deadline, and actual download
-    /// duration to detached installers before handing off the verified package.
+    /// Supplies the verified rollback release, rollout, policy deadline and
+    /// download duration to the detached installer.
     fn set_offer_context(
         &mut self,
         _offer: &UpdateOffer,
+        _rollback_manifest: &UpdateManifest,
         _commit_timeout: Duration,
         _download_ms: u64,
     ) {

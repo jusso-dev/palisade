@@ -250,8 +250,8 @@ struct State {
     /// Optional update offer + artefacts served over `/v1/update/*` (#66).
     update_offer: Option<palisade_proto::update::UpdateOffer>,
     update_root: Option<Vec<u8>>,
-    update_manifest: Option<Vec<u8>>,
-    update_package: Option<Vec<u8>>,
+    update_manifests: BTreeMap<String, Vec<u8>>,
+    update_packages: BTreeMap<String, Vec<u8>>,
     /// Signed server commands queued for `GET /v1/commands` (#62).
     signed_commands: Vec<palisade_proto::comms::commands::CommandEnvelope>,
     /// Acknowledgements received on `POST /v1/commands/ack` (#62).
@@ -653,7 +653,13 @@ impl Server {
                 if !self.known(cert) {
                     return problem(403, ErrorCode::DeviceRejected);
                 }
-                match &self.state.lock().unwrap().update_manifest {
+                let query = l
+                    .split_whitespace()
+                    .nth(1)
+                    .and_then(|path| path.split_once('?'))
+                    .map(|(_, q)| q)
+                    .unwrap_or_default();
+                match self.state.lock().unwrap().update_manifests.get(query) {
                     Some(b) => (200, "application/json", b.clone()),
                     None => problem(404, ErrorCode::NotFound),
                 }
@@ -668,7 +674,12 @@ impl Server {
                     .and_then(|s| s.split(&['&', ' '][..]).next())
                     .and_then(|s| s.parse::<usize>().ok())
                     .unwrap_or(0);
-                match &self.state.lock().unwrap().update_package {
+                let query = l
+                    .split_once('?')
+                    .and_then(|(_, q)| q.split_once("&offset="))
+                    .map(|(key, _)| key)
+                    .unwrap_or_default();
+                match self.state.lock().unwrap().update_packages.get(query) {
                     Some(b) => (
                         200,
                         "application/octet-stream",
@@ -2989,7 +3000,7 @@ async fn check_in_delivers_update_policy_consumes_offer_and_reports_result_over_
     let package_bytes = b"verified-msi-package-bytes-for-checkin-test".to_vec();
     let digests = PackageDigests::of(&package_bytes);
     let manifest = UpdateManifest {
-        manifest_version: 1,
+        manifest_version: 2,
         version: "0.2.0".parse().unwrap(),
         channel: Channel::Stable,
         arch: Arch::X86_64,
@@ -3003,6 +3014,20 @@ async fn check_in_delivers_update_policy_consumes_offer_and_reports_result_over_
         expires_at: Timestamp::from_unix_micros(now().unix_micros() + 86_400 * 1_000_000).unwrap(),
     };
     let signed_manifest = SignedManifest::sign(&manifest, &update_signer, &[ukid]).unwrap();
+
+    let initial_package = b"installed-release-msi";
+    let initial_digests = PackageDigests::of(initial_package);
+    let initial_manifest = UpdateManifest {
+        manifest_version: 1,
+        version: "0.1.0".parse().unwrap(),
+        size: initial_digests.size,
+        sha256: initial_digests.sha256,
+        sha512: initial_digests.sha512,
+        ..manifest.clone()
+    };
+    let initial_signed = SignedManifest::sign(&initial_manifest, &update_signer, &[ukid]).unwrap();
+    let initial_query = "version=0.1.0&arch=x86_64";
+    let target_query = "version=0.2.0&arch=x86_64";
 
     // Attach update root pointer into our shared trust handle and publish signed Auto update policy.
     let mut trust_with_pointer = initial_trust;
@@ -3024,8 +3049,14 @@ async fn check_in_delivers_update_policy_consumes_offer_and_reports_result_over_
         let mut st = env.server.state.lock().unwrap();
         st.policy = Some((5, hash, envelope));
         st.update_root = Some(update_root_bytes);
-        st.update_manifest = Some(signed_manifest.encode().unwrap());
-        st.update_package = Some(package_bytes);
+        st.update_manifests
+            .insert(target_query.into(), signed_manifest.encode().unwrap());
+        st.update_manifests
+            .insert(initial_query.into(), initial_signed.encode().unwrap());
+        st.update_packages
+            .insert(target_query.into(), package_bytes);
+        st.update_packages
+            .insert(initial_query.into(), vec![0; initial_package.len()]);
         st.update_offer = Some(UpdateOffer {
             version: "0.2.0".parse().unwrap(),
             rollout: uuid("019a0000-0000-7000-8000-00000000f001"),
@@ -3065,8 +3096,7 @@ async fn check_in_delivers_update_policy_consumes_offer_and_reports_result_over_
             .with_installer(Box::new(RecordingInstaller(Arc::clone(&installed))));
     ctx.update = Some(mgr);
 
-    // Round 1: sends `arch = Some(X86_64)`, activates signed policy with `update.mode = auto`,
-    // receives `UpdateOffer(0.2.0)`, downloads + verifies + invokes installer, queues `Installing`.
+    // First check-in activates signed Auto policy. The corrupt rollback MSI blocks handoff.
     let r1 = ctx.round(now()).await;
     assert!(
         matches!(
@@ -3078,22 +3108,41 @@ async fn check_in_delivers_update_policy_consumes_offer_and_reports_result_over_
         ),
         "{r1:?}"
     );
-    assert_eq!(
-        *installed.lock().unwrap(),
-        vec!["0.2.0".parse::<AgentVersion>().unwrap()]
-    );
+    let rollback_path = crate::update::RollbackCache::new(&dir).previous_msi_path();
+    assert!(installed.lock().unwrap().is_empty());
+    assert!(!rollback_path.exists());
+    env.server
+        .state
+        .lock()
+        .unwrap()
+        .update_packages
+        .insert(initial_query.into(), initial_package[..5].to_vec());
+    assert!(matches!(ctx.round(now()).await, Round::Ok { .. }));
+    assert!(installed.lock().unwrap().is_empty());
+    assert!(!rollback_path.exists());
 
-    // Round 2: sends `update_report = Some(Installing)` to the server and clears pending report!
-    let r2 = ctx.round(now()).await;
-    assert!(matches!(r2, Round::Ok { .. }), "{r2:?}");
+    // An intact release completes the interrupted download and permits the first handoff.
+    env.server
+        .state
+        .lock()
+        .unwrap()
+        .update_packages
+        .insert(initial_query.into(), initial_package.to_vec());
+    assert!(matches!(ctx.round(now()).await, Round::Ok { .. }));
+    assert_eq!(std::fs::read(rollback_path).unwrap(), initial_package);
+    assert_eq!(*installed.lock().unwrap(), vec![manifest.version]);
+    env.server.state.lock().unwrap().update_offer = None;
+    assert!(matches!(ctx.round(now()).await, Round::Ok { .. }));
     let check_ins = env.server.state.lock().unwrap().check_ins.clone();
-    assert_eq!(check_ins.len(), 2);
+    assert_eq!(check_ins.len(), 4);
     assert_eq!(check_ins[0].arch, Some(Arch::X86_64));
     assert!(check_ins[0].update_report.is_none());
-    let report = check_ins[1]
-        .update_report
-        .as_ref()
-        .expect("second check-in must report update state");
+    for (request, reason) in [(&check_ins[1], "digest"), (&check_ins[2], "interrupted")] {
+        let report = request.update_report.as_ref().unwrap();
+        assert_eq!(report.state, UpdateState::Blocked);
+        assert!(report.reason.as_ref().unwrap().as_str().contains(reason));
+    }
+    let report = check_ins[3].update_report.as_ref().unwrap();
     assert_eq!(report.version, "0.2.0".parse().unwrap());
     assert_eq!(report.state, UpdateState::Installing);
     let _ = std::fs::remove_dir_all(&dir);

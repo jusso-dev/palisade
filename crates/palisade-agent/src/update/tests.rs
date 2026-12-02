@@ -46,12 +46,16 @@ fn fixture() -> Fixture {
 }
 
 fn manifest(f: &Fixture, version: &str) -> UpdateManifest {
-    let d = PackageDigests::of(&f.package);
+    release(version, Arch::X86_64, &f.package)
+}
+
+fn release(version: &str, arch: Arch, bytes: &[u8]) -> UpdateManifest {
+    let d = PackageDigests::of(bytes);
     UpdateManifest {
         manifest_version: 1,
         version: v(version),
         channel: Channel::Stable,
-        arch: Arch::X86_64,
+        arch,
         min_from_version: v("0.1.0"),
         requires_reboot: false,
         sha256: d.sha256,
@@ -1009,6 +1013,7 @@ fn make_helper_plan(
         data_dir: data_dir.to_path_buf(),
         from_version: v(from),
         to_version: v(to),
+        rollback_manifest: release(from, Arch::current().unwrap(), b"msi-v0.1.0"),
         rollout: Some(offer(to, 100).rollout),
         staged_msi,
         expected_size: digests.size,
@@ -1029,10 +1034,15 @@ fn helper_commits_healthy_update_with_unlock_hooks_and_snapshot_cleanup() {
     let dir = TempDir::new("helper-commit");
     seed_store(dir.path());
     let prev_msi = dir.path().join("prev-0.1.0.msi");
-    std::fs::write(&prev_msi, b"msi-v0.1.0-payload").unwrap();
+    std::fs::write(&prev_msi, b"msi-v0.1.0").unwrap();
     let cache = RollbackCache::new(dir.path());
     cache
-        .cache_previous_msi(v("0.1.0"), &prev_msi, ts(0))
+        .cache_previous_msi(
+            v("0.1.0"),
+            &prev_msi,
+            PackageDigests::of(b"msi-v0.1.0").sha256,
+            ts(0),
+        )
         .unwrap();
 
     let mut plan = make_helper_plan(dir.path(), "0.1.0", "0.2.0", b"msi-v0.2.0-payload", 600);
@@ -1117,10 +1127,15 @@ fn broken_build_rolls_back_within_commit_timeout_and_restores_store_snapshot() {
     let dir = TempDir::new("helper-rollback");
     seed_store(dir.path());
     let prev_msi = dir.path().join("prev-0.1.0.msi");
-    std::fs::write(&prev_msi, b"msi-v0.1.0-known-good").unwrap();
+    std::fs::write(&prev_msi, b"msi-v0.1.0").unwrap();
     let cache = RollbackCache::new(dir.path());
     cache
-        .cache_previous_msi(v("0.1.0"), &prev_msi, ts(0))
+        .cache_previous_msi(
+            v("0.1.0"),
+            &prev_msi,
+            PackageDigests::of(b"msi-v0.1.0").sha256,
+            ts(0),
+        )
         .unwrap();
 
     let plan = make_helper_plan(dir.path(), "0.1.0", "0.2.0", b"msi-v0.2.0-broken", 600);
@@ -1342,7 +1357,12 @@ fn power_loss_at_every_phase_recovers_to_n_or_n_plus_1_never_no_agent() {
         let prev_msi = dir.path().join("prev-0.1.0.msi");
         std::fs::write(&prev_msi, b"msi-v0.1.0").unwrap();
         cache
-            .cache_previous_msi(v("0.1.0"), &prev_msi, ts(0))
+            .cache_previous_msi(
+                v("0.1.0"),
+                &prev_msi,
+                PackageDigests::of(b"msi-v0.1.0").sha256,
+                ts(0),
+            )
             .unwrap();
         cache.take_snapshot(v("0.1.0"), ts(1)).unwrap();
 
@@ -1355,6 +1375,7 @@ fn power_loss_at_every_phase_recovers_to_n_or_n_plus_1_never_no_agent() {
             to_version: v("0.2.0"),
             rollout: None,
             staged_msi: staged,
+            rollback_manifest: Some(release("0.1.0", Arch::current().unwrap(), b"msi-v0.1.0")),
             package_sha256: PackageDigests::of(b"msi-v0.2.0").sha256,
             started_at: match label {
                 "installing_recovered_after_window" => ts(-580),
@@ -1466,6 +1487,35 @@ fn tampered_package_and_bad_authenticode_are_refused_before_install() {
         !plan.staged_msi.exists(),
         "tampered staged package must be deleted"
     );
+
+    // Even a valid candidate cannot start when its rollback MSI is missing,
+    // truncated, or replaced together with otherwise consistent cache metadata.
+    std::fs::write(&plan.staged_msi, b"legit-msi-bytes").unwrap();
+    let cache = RollbackCache::new(dir.path());
+    let source = dir.path().join("old.msi");
+    for invalid in [
+        None,
+        Some(b"short".as_slice()),
+        Some(b"msi-v9.9.9".as_slice()),
+    ] {
+        if let Some(bytes) = invalid {
+            std::fs::write(&source, bytes).unwrap();
+            cache
+                .cache_previous_msi(
+                    plan.from_version,
+                    &source,
+                    PackageDigests::of(bytes).sha256,
+                    ts(0),
+                )
+                .unwrap();
+        }
+        let failed = runner.apply(&plan);
+        assert_eq!(failed.state, UpdateState::Failed);
+        assert!(failed.reason.unwrap().contains("rollback preflight"));
+        assert!(runner.services().inner.ops_log.is_empty());
+        assert!(runner.msi().calls.is_empty());
+        assert!(cache.load_snapshot().unwrap().is_none());
+    }
 
     // 2. Publisher pin mismatch refused by PackageVerifier before install (T-update-01/09).
     let plan2 = make_helper_plan(dir.path(), "0.1.0", "0.2.0", b"wrong-signer-msi", 600);
@@ -1882,8 +1932,11 @@ fn hook_chain_aborts_in_reverse_and_snapshot_detects_tampering() {
 fn update_manager_handles_offer_downloads_verifies_and_reports_via_transport() {
     struct FakeTransport {
         root: Vec<u8>,
+        offered: AgentVersion,
         manifest: Vec<u8>,
         package: Vec<u8>,
+        running_manifest: Vec<u8>,
+        running_package: Vec<u8>,
     }
 
     impl UpdateTransport for FakeTransport {
@@ -1892,21 +1945,36 @@ fn update_manager_handles_offer_downloads_verifies_and_reports_via_transport() {
         }
         async fn fetch_manifest(
             &self,
-            _version: AgentVersion,
-            _arch: Arch,
+            version: AgentVersion,
+            arch: Arch,
         ) -> Result<Vec<u8>, String> {
-            Ok(self.manifest.clone())
+            assert_eq!(arch, Arch::X86_64);
+            if version == self.offered {
+                Ok(self.manifest.clone())
+            } else if version == v("0.1.0") {
+                Ok(self.running_manifest.clone())
+            } else {
+                Err("release manifest unavailable".into())
+            }
         }
         async fn fetch_package_chunk(
             &self,
-            _version: AgentVersion,
-            _arch: Arch,
+            version: AgentVersion,
+            arch: Arch,
             offset: u64,
             max: usize,
         ) -> Result<Vec<u8>, String> {
+            assert_eq!(arch, Arch::X86_64);
+            let package = if version == v("0.1.0") {
+                &self.running_package
+            } else if version == self.offered {
+                &self.package
+            } else {
+                return Err("release MSI unavailable".into());
+            };
             let start = usize::try_from(offset).unwrap();
-            let end = (start + max).min(self.package.len());
-            Ok(self.package.get(start..end).unwrap_or_default().to_vec())
+            let end = (start + max).min(package.len());
+            Ok(package.get(start..end).unwrap_or_default().to_vec())
         }
     }
 
@@ -1920,7 +1988,15 @@ fn update_manager_handles_offer_downloads_verifies_and_reports_via_transport() {
     #[derive(Default)]
     struct SyncInstaller(Option<(Uuid7, Duration)>);
     impl Installer for SyncInstaller {
-        fn set_offer_context(&mut self, offer: &UpdateOffer, timeout: Duration, _: u64) {
+        fn set_offer_context(
+            &mut self,
+            offer: &UpdateOffer,
+            rollback: &UpdateManifest,
+            timeout: Duration,
+            _: u64,
+        ) {
+            assert!(rollback.version < offer.version);
+            assert_eq!(rollback.arch, Arch::X86_64);
             self.0 = Some((offer.rollout, timeout));
         }
         fn install(&mut self, _m: &UpdateManifest) -> Result<(), String> {
@@ -1937,19 +2013,33 @@ fn update_manager_handles_offer_downloads_verifies_and_reports_via_transport() {
 
     let dir = TempDir::new("manager-offer");
     let f = fixture();
-    let m = manifest(&f, "0.2.0");
+    let mut m = manifest(&f, "0.2.0");
+    m.manifest_version = 2;
     let signed = SignedManifest::sign(&m, &f.signer, &[f.kid]).unwrap();
-    let transport = FakeTransport {
+    let running_manifest = release("0.1.0", Arch::X86_64, b"initial-msi");
+    let sign = |m: &UpdateManifest| {
+        SignedManifest::sign(m, &f.signer, &[f.kid])
+            .unwrap()
+            .encode()
+            .unwrap()
+    };
+    let mut transport = FakeTransport {
+        offered: m.version,
+        running_manifest: sign(&running_manifest),
+        running_package: b"initial-msi".to_vec(),
         root: f.root.clone(),
         manifest: signed.encode().unwrap(),
         package: f.package.clone(),
     };
-    let clock = std::sync::Arc::new(StepClock::new(1_800_000_000));
-    let mut mgr = UpdateManager::new(dir.path(), device(1), v("0.1.0"), clock)
-        .with_arch(Some(Arch::X86_64))
-        .with_verifier(Box::new(StubVerifier::ok()))
-        .with_installer(Box::new(SyncInstaller::default()))
-        .with_device_probe(Box::new(FixedProbe(state())));
+    let manager = |version| {
+        let clock = std::sync::Arc::new(StepClock::new(1_800_000_000));
+        UpdateManager::new(dir.path(), device(1), version, clock)
+            .with_arch(Some(Arch::X86_64))
+            .with_verifier(Box::new(StubVerifier::ok()))
+            .with_installer(Box::new(SyncInstaller::default()))
+            .with_device_probe(Box::new(FixedProbe(state())))
+    };
+    let mut mgr = manager(v("0.1.0"));
 
     // Default policy is Manual -> offer without admin request is Blocked.
     let rep1 =
@@ -1958,21 +2048,98 @@ fn update_manager_handles_offer_downloads_verifies_and_reports_via_transport() {
     assert_eq!(rep1.state, UpdateState::Blocked);
 
     // Policy switches to Auto -> offer downloads, verifies Authenticode, and starts install.
-    mgr.apply_policy(Some(&palisade_policy::model::UpdateSettings {
+    let policy = palisade_policy::model::UpdateSettings {
         mode: palisade_policy::model::UpdateMode::Auto,
         commit_timeout_secs: 180,
-        ..palisade_policy::model::UpdateSettings::default()
-    }));
+        ..Default::default()
+    };
+    mgr.apply_policy(Some(&policy));
+    let cache = RollbackCache::new(dir.path());
+    assert!(!cache.previous_msi_path().exists());
+    let untrusted = fixture();
+    let forged = SignedManifest::sign(&running_manifest, &untrusted.signer, &[untrusted.kid])
+        .unwrap()
+        .encode()
+        .unwrap();
+    for (envelope, package, reason) in [
+        (vec![], b"initial-msi".as_slice(), "rollback preflight"),
+        (forged, b"initial-msi", "signature"),
+        (sign(&m), b"initial-msi", "version"),
+        (
+            sign(&release("0.1.0", Arch::Aarch64, b"initial-msi")),
+            b"initial-msi",
+            "architecture",
+        ),
+        (sign(&running_manifest), b"initial-msx", "digest"),
+        (sign(&running_manifest), b"initial", "interrupted"),
+    ] {
+        transport.running_manifest = envelope;
+        transport.running_package = package.to_vec();
+        let report =
+            block_on(mgr.handle_offer(&offer("0.2.0", 100), &transport, Some(f.pointer), ts(60)))
+                .unwrap();
+        assert_eq!(report.state, UpdateState::Blocked);
+        assert!(report.reason.unwrap().as_str().contains(reason));
+        assert!(!cache.previous_msi_path().exists());
+        assert!(!cache.staging_dir().join("palisade-0.2.0.msi").exists());
+    }
+    transport.running_manifest = sign(&running_manifest);
+    transport.running_package = b"initial-msi".to_vec();
+    mgr = mgr.with_verifier(Box::new(StubVerifier::err(
+        PackageSignatureError::PublisherMismatch {
+            expected: "Palisade Project".into(),
+            actual: "Other".into(),
+        },
+    )));
+    let rejected =
+        block_on(mgr.handle_offer(&offer("0.2.0", 100), &transport, Some(f.pointer), ts(60)))
+            .unwrap();
+    assert_eq!(rejected.state, UpdateState::Blocked);
+    assert!(rejected.reason.unwrap().as_str().contains("pinned"));
+    assert!(!cache.previous_msi_path().exists());
+    mgr = mgr.with_verifier(Box::new(StubVerifier::ok()));
     let rep2 =
         block_on(mgr.handle_offer(&offer("0.2.0", 100), &transport, Some(f.pointer), ts(60)))
             .expect("installing report");
     assert_eq!(rep2.state, UpdateState::Installing);
+    assert_eq!(
+        std::fs::read(cache.previous_msi_path()).unwrap(),
+        b"initial-msi"
+    );
+    assert_eq!(
+        mgr.history().load().unwrap().last_accepted(),
+        Some(signed.accepted(&m))
+    );
     assert_eq!(mgr.pending_report(), Some(rep2.clone()));
 
     // Check-in ack clears pending report and writes last-checkin marker.
     mgr.on_checkin_succeeded(ts(65), Some(&rep2));
     assert!(mgr.pending_report().is_none());
     assert!(has_checked_in_since(dir.path(), v("0.1.0"), ts(65)));
+
+    // After a healthy commit the next offer can use the cached signed envelope
+    // and MSI even when the server only retains the new target.
+    cache
+        .cache_previous_msi(
+            m.version,
+            &cache.staging_dir().join("palisade-0.2.0.msi"),
+            m.sha256,
+            ts(70),
+        )
+        .unwrap();
+    transport.package = b"next-msi".to_vec();
+    let next = UpdateManifest {
+        manifest_version: 3,
+        ..release("0.3.0", Arch::X86_64, &transport.package)
+    };
+    transport.offered = next.version;
+    transport.manifest = sign(&next);
+    let mut mgr = manager(m.version);
+    mgr.apply_policy(Some(&policy));
+    let report =
+        block_on(mgr.handle_offer(&offer("0.3.0", 100), &transport, Some(f.pointer), ts(80)))
+            .unwrap();
+    assert_eq!(report.state, UpdateState::Installing);
 }
 
 #[test]

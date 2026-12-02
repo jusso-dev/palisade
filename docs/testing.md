@@ -422,7 +422,12 @@ binary and both MSIs. The rollback fixture changes the ETW monitor's health repo
 in its isolated N+1 source to report `EtwSessionLost`. It keeps collecting events.
 The hosted harness verifies the packages, stages both releases under an ephemeral
 update-signing root, enrols N, and publishes a signed audit policy pinned to N+1.
-A rollout on the loopback development server starts the trial.
+A rollout on the loopback development server starts the trial with an empty
+rollback cache. Before handing off N+1, the enrolled agent fetches N's signed
+manifest and MSI over mTLS, checks N's version, architecture, length, both hashes
+and Authenticode publisher pin, and caches the verified MSI. The detached helper
+checks the installed version, cached bytes and pin before running update hooks
+or stopping services. The trial compares its rollback plan with the original N MSI.
 
 `installed-update.json` records the rollout ID, target digest, last observed
 transaction phase and outcome. A pass requires a protected copy of the installed
@@ -452,9 +457,7 @@ Other installed-path dependencies traced at that base include the following.
   file. The existing external-upgrade scenario requests an authorized token itself.
   A major upgrade also recreates the service registry key used for the harness
   connection settings. The external scenario reconnects it explicitly.
-- A fresh install needs a verified cached N package before replacing N. The helper
-  currently caches a package after successful commit. Reinstalling older N also
-  needs the downgrade authorization required by WiX.
+- Reinstalling older N still needs the downgrade authorization required by WiX.
 - The snapshot target list names `identity.sealed`. The enrolled service stores
   `identity.bin`. The snapshot also omits inventory and spool data. A successful
   restart alone cannot establish complete store restoration.

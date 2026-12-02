@@ -18,7 +18,7 @@ use std::io::{self, Read as _, Write as _};
 use std::path::{Component, Path, PathBuf};
 
 use palisade_proto::events::{Sha256Hex, Timestamp};
-use palisade_proto::update::{AgentVersion, PackageDigests, Sha512Hex};
+use palisade_proto::update::{AgentVersion, Arch, PackageDigests, Sha512Hex, UpdateManifest};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
@@ -294,15 +294,16 @@ impl RollbackCache {
     }
 
     /// Caches `msi_path` as the single previous MSI for rollback, overwriting
-    /// any older cached package atomically.
+    /// any older cached package only when the copied bytes match the release digest.
     ///
     /// # Errors
     ///
-    /// Returns an I/O error if `msi_path` cannot be read or written.
+    /// Returns an error on I/O failure or if the release digest no longer matches.
     pub fn cache_previous_msi(
         &self,
         version: AgentVersion,
         msi_path: &Path,
+        expected_sha256: Sha256Hex,
         now: Timestamp,
     ) -> io::Result<CachedPackage> {
         let dir = self.previous_dir();
@@ -310,6 +311,12 @@ impl RollbackCache {
 
         let bytes = fs::read(msi_path)?;
         let digests = PackageDigests::of(&bytes);
+        if digests.sha256 != expected_sha256 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "MSI changed before caching",
+            ));
+        }
         let dest = self.previous_msi_path();
         write_atomic(&dest, &bytes)?;
 
@@ -332,6 +339,38 @@ impl RollbackCache {
             cached_at: now,
             path: dest,
         })
+    }
+
+    /// Opens the rollback MSI only if its bytes match the release verified by the manager.
+    ///
+    /// # Errors
+    ///
+    /// Rejects a missing package or a mismatch in version, architecture, length or digest.
+    pub(super) fn verified_previous(
+        &self,
+        manifest: &UpdateManifest,
+        running: AgentVersion,
+        arch: Option<Arch>,
+    ) -> io::Result<PathBuf> {
+        if manifest.version != running || Some(manifest.arch) != arch {
+            return Err(io::Error::other(
+                "rollback release version or architecture mismatch",
+            ));
+        }
+        let cached = self
+            .previous_msi()?
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no cached rollback MSI"))?;
+        let digests = PackageDigests {
+            size: cached.size,
+            sha256: cached.sha256,
+            sha512: cached.sha512,
+        };
+        if cached.version != running || manifest.check_package(&digests).is_err() {
+            return Err(io::Error::other(
+                "cached rollback MSI differs from signed release",
+            ));
+        }
+        Ok(cached.path)
     }
 
     /// Returns the cached previous MSI after verifying its size, SHA-256, and
