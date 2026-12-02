@@ -112,6 +112,22 @@ pub const OPCODE_NT_IMAGE_UNLOAD: u16 = 2;
 /// Classic NT kernel logger opcode for image load (`EVENT_TRACE_TYPE_LOAD`).
 pub const OPCODE_NT_IMAGE_LOAD: u16 = 10;
 
+// EventTraceGuid / EVENT_TRACE_TYPE_INFO is ETW's synthetic trace header.
+const EVENT_TRACE_GUID: u128 = 0x68fd_d900_4a3e_11d1_84f4_0000_f804_64e3;
+
+/// Rundown enumerates existing objects. The monitor tracks live starts, stops
+/// and image loads. ProcessInPrivateSet and SetLinkPath also share monitored
+/// keywords. Unknown provider/ID pairs still go through the strict decoder.
+pub(crate) fn is_auxiliary_record(provider: u128, id: u16) -> bool {
+    matches!(
+        (provider, id),
+        (EVENT_TRACE_GUID, 0)
+            | (KERNEL_PROCESS, 15 | 27)
+            | (NT_KERNEL_PROCESS | NT_KERNEL_IMAGE, 3 | 4)
+            | (KERNEL_FILE, 28)
+    )
+}
+
 /// The longest string field accepted, in UTF-16 code units: the longest
 /// path or name the OS writes (`UNICODE_STRING` holds 32,767 units).
 pub const MAX_STRING_UNITS: usize = 32_767;
@@ -1214,6 +1230,38 @@ mod tests {
             s.security_mitigations = None;
         }
         s
+    }
+
+    #[test]
+    fn selection_skips_known_bookkeeping_and_preserves_unknown_descriptors() {
+        assert!(is_auxiliary_record(EVENT_TRACE_GUID, 0));
+        assert!(is_auxiliary_record(KERNEL_PROCESS, 15));
+        assert!(is_auxiliary_record(KERNEL_FILE, 28));
+        assert!(!is_auxiliary_record(EVENT_TRACE_GUID, 32));
+        assert!(!is_auxiliary_record(KERNEL_FILE, 255));
+        assert!(!is_auxiliary_record(0, EVENT_PROCESS_START));
+        for (provider, id) in [
+            (KERNEL_PROCESS, EVENT_PROCESS_START),
+            (KERNEL_FILE, EVENT_FILE_WRITE),
+            (NT_KERNEL_PROCESS, OPCODE_NT_PROCESS_END),
+            (NT_KERNEL_IMAGE, OPCODE_NT_IMAGE_LOAD),
+        ] {
+            assert!(!is_auxiliary_record(provider, id));
+            let raw = RawEvent {
+                provider,
+                id,
+                version: u8::MAX,
+                pointer_size: 8,
+                header_pid: 0,
+                header_tid: 0,
+                timestamp: 0,
+                data: Vec::new(),
+            };
+            assert!(matches!(
+                decode(&raw),
+                Err(DecodeError::UnknownVersion { .. })
+            ));
+        }
     }
 
     #[test]

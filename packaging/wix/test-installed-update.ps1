@@ -71,12 +71,12 @@ try {
   if ($Trial -eq 'rollback') {
     # Change only the health observation in the isolated N+1 source. The ETW
     # session continues to run and report its real events.
-    $monitor = Join-Path $source 'crates/palisade-agent/src/telemetry/windows.rs'
+    $monitor = Join-Path $source 'crates/palisade-agent/src/telemetry/health_window.rs'
     $text = [IO.File]::ReadAllText($monitor)
-    $original = 'health_of(&self.counters, status)'
+    $original = 'loss_health(deltas, None)'
     if ($text.Split($original, [StringSplitOptions]::None).Count -ne 2) { throw 'Expected one ETW health observation' }
     [IO.File]::WriteAllText($monitor, $text.Replace($original,
-      'health_of(&self.counters, Some(format!("EtwSessionLost (qualification): {status:?}")))'))
+      'loss_health(deltas, Some("EtwSessionLost (qualification)".into()))'))
   }
   cargo update --workspace --offline
   Package 'next'

@@ -165,6 +165,12 @@ pub struct Counters {
     pub decode_errors: AtomicU64,
     /// Events the OS reports as lost from the session.
     pub os_lost: AtomicU64,
+    /// Selected records offered to the raw queue.
+    pub received: AtomicU64,
+    /// Selected records successfully decoded and handled, including filtered outputs.
+    pub decoded: AtomicU64,
+    /// Provider, event ID and version of the latest rejected record. No payload data.
+    pub last_rejected: std::sync::Mutex<Option<(u128, u16, u8)>>,
     /// Events emitted.
     pub emitted: AtomicU64,
 }

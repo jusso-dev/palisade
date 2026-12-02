@@ -20,11 +20,13 @@ use std::io;
 use std::sync::Arc;
 use std::sync::mpsc::{SyncSender, TrySendError, sync_channel};
 use std::sync::{Mutex, PoisonError};
-use std::time::Duration;
+use std::time::Instant;
 
 use palisade_core::path::VolumeMap;
 use palisade_core::platform::{ProcessInfo, ProcessKey, SessionKind};
 
+use super::SESSION_NAME;
+use super::health_window::{AWAITING_PROGRESS, HealthWindow, TICK};
 use super::kernel::RawEvent;
 use super::monitor::{Enricher, Enrichment, MonitorSettings, ProcessMonitor, SnapshotProcess};
 use super::output::{Counters, TelemetrySink};
@@ -32,12 +34,12 @@ use super::session::{
     ActiveSession, ProviderEnableError, TraceBackend, TraceBuffers, TraceSession, TraceStats,
 };
 use super::tree::{DEFAULT_CAPACITY, DEFAULT_RETENTION, ProcessTree, TokenFacts};
-use super::{SESSION_NAME, health_of};
 use crate::ffi::{etw, snapshot};
 use crate::platform::windows::{WindowsIdentity, WindowsProcesses};
 use crate::subsystem::{
     BoxFuture, Criticality, Health, Subsystem, SubsystemContext, SubsystemError,
 };
+use palisade_proto::comms::health::ETW_SESSION_LOST;
 
 /// 64 KiB buffers, at least 16 and at most 256 of them (#59).
 const BUFFERS: etw::Buffers = etw::Buffers {
@@ -153,9 +155,6 @@ pub(super) fn learning_path_variables() -> palisade_policy::facts::PathVariables
 
 /// The raw record queue between the consumer and the monitor.
 const QUEUE_CAPACITY: usize = 50_000;
-
-/// How often loss counters are read and expired processes evicted.
-const TICK: Duration = Duration::from_secs(5);
 
 /// Reads command lines, tokens, and SCM service mapping through the OS.
 struct OsEnricher {
@@ -292,9 +291,56 @@ fn startup_snapshot(enricher: &OsEnricher) -> Vec<SnapshotProcess> {
 pub struct EtwProcessMonitor {
     sink: Arc<dyn TelemetrySink>,
     settings: MonitorSettings,
+    live: Mutex<Option<RunningMonitor>>,
+}
+
+struct RunningMonitor {
+    session: std::sync::Weak<ActiveSession<etw::Session>>,
+    consumer: std::thread::JoinHandle<io::Result<()>>,
+    worker: std::thread::JoinHandle<()>,
     counters: Arc<Counters>,
-    status: Mutex<Option<String>>,
-    live_session: Mutex<std::sync::Weak<ActiveSession<etw::Session>>>,
+    window: HealthWindow,
+    last_stimulus: Option<Instant>,
+}
+
+impl RunningMonitor {
+    fn stats(&self) -> Option<etw::SessionStats> {
+        if self.consumer.is_finished() || self.worker.is_finished() {
+            return None;
+        }
+        self.session.upgrade()?.handle().stats().ok()
+    }
+
+    fn observe(&mut self, liveness: bool) -> (Health, Option<etw::SessionStats>) {
+        let stats = self.stats();
+        let lost = stats.map(|s| {
+            u64::from(s.events_lost)
+                + u64::from(s.realtime_buffers_lost)
+                + u64::from(s.log_buffers_lost)
+        });
+        let now = Instant::now();
+        let health = self.window.observe(now, &self.counters, lost, liveness);
+        if liveness
+            && matches!(&health, Health::Degraded(reason) if reason == AWAITING_PROGRESS)
+            && self
+                .last_stimulus
+                .is_none_or(|at| now.duration_since(at) >= TICK)
+        {
+            // On a quiet machine, give the next probe a real process record.
+            // Launch success itself is never evidence of ETW delivery.
+            self.last_stimulus = Some(now);
+            if let Ok(exe) = std::env::current_exe() {
+                use std::process::{Command, Stdio};
+                let _ = Command::new(exe)
+                    .arg("--version")
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn();
+            }
+        }
+        (health, stats)
+    }
 }
 
 impl std::fmt::Debug for EtwProcessMonitor {
@@ -309,40 +355,70 @@ impl EtwProcessMonitor {
         Self {
             sink,
             settings,
-            counters: Arc::new(Counters::default()),
-            status: Mutex::new(None),
-            live_session: Mutex::default(),
+            live: Mutex::default(),
         }
     }
 
     /// Query the session opened by this monitor, including the kernel logger fallback.
     pub(crate) fn etw_liveness(&self) -> crate::health::selftest::CheckOutcome {
         use crate::health::selftest::CheckOutcome;
-        let session = self
-            .live_session
+        let mut live = self.live.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(run) = live.as_mut() else {
+            return CheckOutcome::fail(ETW_SESSION_LOST);
+        };
+        let (health, stats) = run.observe(true);
+        let Some(stats) = stats else {
+            return CheckOutcome::fail(ETW_SESSION_LOST);
+        };
+        let c = &run.counters;
+        let mut counts = format!(
+            "received={} decoded={} decode_errors={} queue_dropped={} sink_dropped={} events_lost={} realtime_buffers_lost={} log_buffers_lost={} buffers={} free_buffers={}",
+            Counters::get(&c.received),
+            Counters::get(&c.decoded),
+            Counters::get(&c.decode_errors),
+            Counters::get(&c.queue_dropped),
+            Counters::get(&c.dropped),
+            stats.events_lost,
+            stats.realtime_buffers_lost,
+            stats.log_buffers_lost,
+            stats.buffers,
+            stats.free_buffers,
+        );
+        if let Some((provider, id, version)) = *c
+            .last_rejected
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .upgrade();
-        match session.map(|session| session.stats()) {
-            Some(Ok(_)) => match self.health() {
-                Health::Healthy => CheckOutcome::ok("process monitor ETW session active"),
-                Health::Degraded(reason) | Health::Unhealthy(reason) => CheckOutcome::fail(reason),
-            },
-            Some(Err(error)) => CheckOutcome::fail(format!("ETW session query failed: {error}")),
-            None => CheckOutcome::fail("process monitor has no active ETW session"),
+        {
+            use super::kernel::{KERNEL_FILE, KERNEL_PROCESS, NT_KERNEL_IMAGE, NT_KERNEL_PROCESS};
+            use std::fmt::Write as _;
+            let provider = match provider {
+                KERNEL_PROCESS => "process",
+                KERNEL_FILE => "file",
+                NT_KERNEL_PROCESS => "classic-process",
+                NT_KERNEL_IMAGE => "classic-image",
+                _ => "other",
+            };
+            let _ = write!(counts, " rejected={provider}/{id}/{version}");
         }
-    }
-
-    fn set_status(&self, status: Option<String>) {
-        *self.status.lock().unwrap_or_else(PoisonError::into_inner) = status;
+        match health {
+            Health::Healthy => {
+                CheckOutcome::ok(format!("process monitor ETW session active; {counts}"))
+            }
+            Health::Degraded(reason) | Health::Unhealthy(reason) => {
+                CheckOutcome::fail(format!("{reason}; {counts}"))
+            }
+        }
     }
 }
 
 fn consumer(name: &str, tx: SyncSender<RawEvent>, counters: &Counters) -> std::io::Result<()> {
-    etw::consume(name, &mut |raw| match tx.try_send(raw) {
-        Ok(()) => {}
-        Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) => {
-            Counters::bump(&counters.queue_dropped);
+    etw::consume(name, &mut |raw| {
+        Counters::bump(&counters.received);
+        match tx.try_send(raw) {
+            Ok(()) => {}
+            Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) => {
+                Counters::bump(&counters.queue_dropped);
+            }
         }
     })
 }
@@ -364,12 +440,10 @@ impl Subsystem for EtwProcessMonitor {
     }
 
     fn health(&self) -> Health {
-        let status = self
-            .status
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone();
-        health_of(&self.counters, status)
+        let mut live = self.live.lock().unwrap_or_else(PoisonError::into_inner);
+        live.as_mut()
+            .map(|run| run.observe(false).0)
+            .unwrap_or_else(|| Health::Degraded(ETW_SESSION_LOST.into()))
     }
 
     fn run(self: Arc<Self>, ctx: SubsystemContext) -> BoxFuture<Result<(), SubsystemError>> {
@@ -382,15 +456,16 @@ impl Subsystem for EtwProcessMonitor {
             )
             .map_err(|e| SubsystemError::new(format!("trace session: {e}")))?;
             let session = Arc::new(session);
-            let stopper = session.handle().stopper();
+            let window = HealthWindow::new(Instant::now());
             let active_name = session.session_name().to_owned();
 
             let this = Arc::clone(&self);
             let (tx, rx) = sync_channel(QUEUE_CAPACITY);
-            let counters = Arc::clone(&self.counters);
+            let counters = Arc::new(Counters::default());
+            let consumer_counters = Arc::clone(&counters);
             let consumer = std::thread::Builder::new()
                 .name("palisade-etw".into())
-                .spawn(move || consumer(&active_name, tx, &counters))
+                .spawn(move || consumer(&active_name, tx, &consumer_counters))
                 .map_err(|e| SubsystemError::new(format!("ETW consumer thread: {e}")))?;
 
             let enricher = OsEnricher::new();
@@ -399,7 +474,7 @@ impl Subsystem for EtwProcessMonitor {
                 this.settings.clone(),
                 volume_map(),
                 Arc::clone(&this.sink),
-                Arc::clone(&this.counters),
+                Arc::clone(&counters),
             );
             // The session is already running, so a process that starts
             // during the snapshot is seen by one or the other (or both,
@@ -413,10 +488,14 @@ impl Subsystem for EtwProcessMonitor {
                 .map_err(|e| SubsystemError::new(format!("process monitor thread: {e}")))?;
             let mut host_events = ctx.host_events();
             let mut host_events_open = true;
-            *this
-                .live_session
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner) = Arc::downgrade(&session);
+            *this.live.lock().unwrap_or_else(PoisonError::into_inner) = Some(RunningMonitor {
+                session: Arc::downgrade(&session),
+                consumer,
+                worker,
+                counters,
+                window,
+                last_stimulus: None,
+            });
             ctx.set_ready();
 
             let mut tick = tokio::time::interval(TICK);
@@ -433,39 +512,27 @@ impl Subsystem for EtwProcessMonitor {
                         }
                     },
                     _ = tick.tick() => {
-                        match session.stats() {
-                            Ok(s) => {
-                                let lost = s.total_lost();
-                                this.counters.os_lost.store(lost, std::sync::atomic::Ordering::Relaxed);
-                                this.set_status(None);
-                            }
-                            Err(_) => {
-                                this.set_status(Some(
-                                    palisade_proto::comms::health::ETW_SESSION_LOST.to_owned(),
-                                ));
-                                return Err(SubsystemError::new(
-                                    palisade_proto::comms::health::ETW_SESSION_LOST,
-                                ));
-                            }
-                        }
-                        if consumer.is_finished() || worker.is_finished() {
-                            this.set_status(Some(
-                                palisade_proto::comms::health::ETW_SESSION_LOST.to_owned(),
-                            ));
-                            return Err(SubsystemError::new(
-                                palisade_proto::comms::health::ETW_SESSION_LOST,
-                            ));
+                        let mut live = this.live.lock().unwrap_or_else(PoisonError::into_inner);
+                        if live.as_mut().and_then(|run| run.observe(false).1).is_none() {
+                            live.take();
+                            return Err(SubsystemError::new(ETW_SESSION_LOST));
                         }
                     }
                 }
             }
-            let _ = tokio::task::spawn_blocking(move || {
-                stopper.stop();
-                drop(session);
-                let _ = consumer.join();
-                let _ = worker.join();
-            })
-            .await;
+            let run = this
+                .live
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take();
+            if let Some(run) = run {
+                let _ = tokio::task::spawn_blocking(move || {
+                    drop(session);
+                    let _ = run.consumer.join();
+                    let _ = run.worker.join();
+                })
+                .await;
+            }
             Ok(())
         })
     }

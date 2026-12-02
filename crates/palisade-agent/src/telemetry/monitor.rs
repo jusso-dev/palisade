@@ -365,10 +365,19 @@ impl<S: TelemetrySink> ProcessMonitor<S> {
             }
             Ok(event) => self.handle_decoded(event, enricher),
             Err(e) => {
+                *self
+                    .counters
+                    .last_rejected
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                    Some((raw.provider, raw.id, raw.version));
                 Counters::bump(&self.counters.decode_errors);
-                tracing::debug!(error = %e, "kernel process record skipped");
+                tracing::debug!(provider = %raw.provider, id = raw.id, version = raw.version,
+                    error = %e, "kernel record skipped");
+                return;
             }
         }
+        Counters::bump(&self.counters.decoded);
     }
 
     /// Handles one decoded record.

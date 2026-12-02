@@ -53,6 +53,8 @@ pub(crate) struct Buffers {
 /// What the OS reports about a running session.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct SessionStats {
+    pub(crate) buffers: u32,
+    pub(crate) free_buffers: u32,
     pub(crate) events_lost: u32,
     pub(crate) realtime_buffers_lost: u32,
     pub(crate) log_buffers_lost: u32,
@@ -127,6 +129,8 @@ fn control(name: &[u16], code: EVENT_TRACE_CONTROL) -> (WIN32_ERROR, SessionStat
     };
     let p = props.props_mut();
     let stats = SessionStats {
+        buffers: p.NumberOfBuffers,
+        free_buffers: p.FreeBuffers,
         events_lost: p.EventsLost,
         realtime_buffers_lost: p.RealTimeBuffersLost,
         log_buffers_lost: p.LogBuffersLost,
@@ -342,14 +346,6 @@ unsafe extern "system" fn record_callback(record: *mut EVENT_RECORD) {
     let Some(context) = (unsafe { record.UserContext.cast::<Context<'_>>().as_mut() }) else {
         return;
     };
-    let len = usize::from(record.UserDataLength);
-    let data = if len == 0 || record.UserData.is_null() {
-        Vec::new()
-    } else {
-        // SAFETY: the OS guarantees `UserData` points at `UserDataLength`
-        // readable bytes for the duration of the call; they are copied.
-        unsafe { std::slice::from_raw_parts(record.UserData.cast::<u8>(), len) }.to_vec()
-    };
     let h = &record.EventHeader;
     let g = h.ProviderId;
     let provider = u128::from(g.data1) << 96
@@ -365,6 +361,17 @@ unsafe extern "system" fn record_callback(record: *mut EVENT_RECORD) {
         u16::from(h.EventDescriptor.Opcode)
     } else {
         h.EventDescriptor.Id
+    };
+    if crate::telemetry::kernel::is_auxiliary_record(provider, id) {
+        return;
+    }
+    let len = usize::from(record.UserDataLength);
+    let data = if len == 0 || record.UserData.is_null() {
+        Vec::new()
+    } else {
+        // SAFETY: the OS guarantees `UserData` points at `UserDataLength`
+        // readable bytes for the duration of the call; they are copied.
+        unsafe { std::slice::from_raw_parts(record.UserData.cast::<u8>(), len) }.to_vec()
     };
     let raw = RawEvent {
         provider,

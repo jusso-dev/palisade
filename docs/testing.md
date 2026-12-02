@@ -536,6 +536,13 @@ passing evidence for the installed candidate within the signed window. Retry
 and restart retain the journaled deadline. If MSI completes before the helper
 records its completion time, recovery counts elapsed time from the durable
 transaction start. A candidate recovered after that budget expires rolls back.
+The ETW probe queries the current session and checks both processing threads.
+New OS loss, queue drops, decode failures or sink drops fail the check immediately.
+Recovery requires a full five-second interval with successful decoding and no
+new losses. On a quiet guest the probe can start the installed agent with
+`--version` to generate traffic. The pilot records cumulative delivery, decode
+and loss counts, allocated and free buffers, and the last rejected event type
+and version. Compare successive samples to identify ongoing loss.
 Portable tests cover these checks. The installed Windows trial remains outstanding.
 
 The installed trials open the ordinary signed STOP window before rollout.

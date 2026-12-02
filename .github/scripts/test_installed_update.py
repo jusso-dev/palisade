@@ -45,6 +45,18 @@ class QualificationTest(unittest.TestCase):
         self.assertNotIn("private", str(observed))
         self.assertFalse(self.accepts())
 
+    def test_progress_evidence_never_overrides_a_failed_check(self):
+        row = self.snapshot["detail"]["selftest"]["checks"][0]
+        row.update(status="fail", message="private detail; received=27 decoded=19 decode_errors=3 "
+                   "rejected=file/16/2 buffers=16 free_buffers=0 password=123")
+        observed = self.observed()
+        self.assertEqual(observed["etw_counters"], {
+            "received": 27, "decoded": 19, "decode_errors": 3, "buffers": 16, "free_buffers": 0})
+        self.assertEqual(observed["etw_rejected_descriptor"], "file/16/2")
+        self.assertNotIn("private", str(observed))
+        self.assertNotIn("password", str(observed))
+        self.assertFalse(self.accepts())
+
     def test_gate_rejects_duplicate_and_stale_results(self):
         checks = self.snapshot["detail"]["selftest"]["checks"]
         checks.append(checks[0])

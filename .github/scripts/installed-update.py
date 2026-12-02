@@ -256,6 +256,18 @@ def candidate_health(snapshot, version, since, until):
         matches = [r for r in summary.get("checks", []) if r["name"] == name]
         if len(matches) == 1:
             evidence[name] = status(matches[0])
+            if name == "etw_liveness":
+                # Counter samples distinguish historical loss from a saturated
+                # session or a stalled decoder. Export only bounded numbers.
+                note = matches[0].get("message") or ""
+                metrics = {k: int(v) for k, v in re.findall(
+                    r"\b(received|decoded|decode_errors|queue_dropped|sink_dropped|events_lost|"
+                    r"realtime_buffers_lost|log_buffers_lost|buffers|free_buffers)=([0-9]{1,20})\b", note)}
+                if metrics:
+                    evidence["etw_counters"] = metrics
+                rejected = re.search(r"\brejected=((?:process|file|classic-process|classic-image|other)/[0-9]{1,5}/[0-9]{1,3})\b", note)
+                if rejected:
+                    evidence["etw_rejected_descriptor"] = rejected[1]
         else:
             evidence[name] = "duplicate" if matches else "missing"
 
@@ -263,7 +275,7 @@ def candidate_health(snapshot, version, since, until):
     # the message also contains a path or another uncontrolled string.
     message = process.get("message") or ""
     evidence["monitor_findings"] = [label for label in (
-        "EtwSessionLost", "events lost by the OS", "records dropped from the queue",
+        "EtwSessionLost", "awaiting decoded ETW records", "events lost by the OS", "records dropped from the queue",
         "records not decoded", "events dropped by the sink") if label in message]
     return evidence
 

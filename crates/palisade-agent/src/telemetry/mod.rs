@@ -21,6 +21,8 @@
 mod audit_storm;
 pub mod cmdline;
 pub mod eval;
+#[cfg(any(windows, test))]
+mod health_window;
 pub mod kernel;
 pub mod monitor;
 pub mod output;
@@ -106,30 +108,33 @@ pub fn os_subsystems_with_sink(sink: Arc<dyn output::TelemetrySink>) -> Vec<Arc<
     }
 }
 
-/// The monitor's health from its counters: degraded while the OS reports
-/// lost events, records are dropped or not decoded, or `status` reports a
-/// problem. Losses are always visible, never silent.
+/// Summarizes cumulative losses for a diagnostic report. The live Windows
+/// monitor uses the same categories for losses observed during its sampling interval.
 #[must_use]
 pub fn health_of(counters: &Counters, status: Option<String>) -> Health {
-    let mut reasons = Vec::new();
-    if let Some(status) = status {
-        reasons.push(status);
-    }
+    loss_health(loss_totals(counters), status)
+}
+
+fn loss_totals(c: &Counters) -> [u64; 4] {
+    [
+        Counters::get(&c.os_lost),
+        Counters::get(&c.queue_dropped),
+        Counters::get(&c.decode_errors),
+        Counters::get(&c.dropped),
+    ]
+}
+
+fn loss_health(totals: [u64; 4], status: Option<String>) -> Health {
+    let mut reasons: Vec<_> = status.into_iter().collect();
     for (what, value) in [
-        ("events lost by the OS", Counters::get(&counters.os_lost)),
-        (
-            "records dropped from the queue",
-            Counters::get(&counters.queue_dropped),
-        ),
-        (
-            "records not decoded",
-            Counters::get(&counters.decode_errors),
-        ),
-        (
-            "events dropped by the sink",
-            Counters::get(&counters.dropped),
-        ),
-    ] {
+        "events lost by the OS",
+        "records dropped from the queue",
+        "records not decoded",
+        "events dropped by the sink",
+    ]
+    .into_iter()
+    .zip(totals)
+    {
         if value > 0 {
             reasons.push(format!("{value} {what}"));
         }
