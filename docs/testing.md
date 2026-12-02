@@ -1662,7 +1662,7 @@ With enrolment and PostgreSQL configured, the admin listener accepts
 `POST /api/v1/groups/{group}/policy/enforce`. The server records the verified token’s
 tenant, creator as actor, and credential ID. Grant `policy:group_publish:{group}` for one
 group or `policy:tenant_publish` for all groups in that tenant. The JSON body
-contains `report_id`, `base_hash` (SHA-256 of the observed bundle payload)
+by default contains `report_id`, `base_hash` (SHA-256 of the observed bundle payload)
 and the authored Enforce `draft`. A failed readiness report also requires
 `readiness_ack: true` and a nonblank `reason`. The optional `ticket` is
 recorded with the transition.
@@ -1674,8 +1674,8 @@ ordinary policy-assistant gate. PostgreSQL commits the signed envelope and
 audit receipt together. The receipt retains its referenced report. Repeating the same request with the same credential
 returns the original receipt even after a subsequent publication.
 
-The writer consumes an existing signed group policy and a stored live-group
-report. The latest eligible report must still match the group membership,
+With readiness required, the writer consumes an existing signed group policy
+and a stored live-group report. The latest eligible report must still match the group membership,
 policy and bundle bytes. Its observation window must overlap a lookback of the
 same length ending now. Collect a promotion observation with
 `POST /api/v1/groups/{group}/readiness/reports?purpose=enforce`. Its period and
@@ -1688,6 +1688,13 @@ The `saved_readiness_uses_scoped_live_inputs_and_durable_triage` test in
 `tls_compliance` collects both windows over authenticated device events,
 changes the group's settings between collection and promotion, and checks
 the gate settings recorded in the promotion receipt.
+
+Run `cargo test --locked -p palisade-server --test tls_compliance optional_group_readiness`
+with the same disposable PostgreSQL fixture. It exercises the authenticated
+settings route, migrated and new group defaults, tenant and child isolation,
+settings audit rollback, report-free publication, conflicting retries and a
+publisher queued behind a gate re-enable. The PostgreSQL publication test
+below also replays a receipt and request digest written under the old schema.
 
 Run `cargo test --locked -p palisade-server --test postgres scoped_group_enforcement`
 with `PALISADE_TEST_DATABASE_ADMIN_URL` pointing to disposable PostgreSQL.

@@ -42,6 +42,11 @@ pub(super) fn routes(service: Arc<EnrolService>, tokens: Arc<dyn TokenStore>) ->
     let policy = if matches!(service.policy_store(), DeviceStore::Postgres(_)) {
         Router::new()
             .route(
+                "/api/v1/groups/{group}/policy/readiness-gate",
+                get(super::publication::gate_settings::get)
+                    .put(super::publication::gate_settings::set),
+            )
+            .route(
                 "/api/v1/groups/{group}/policy/enforce",
                 post(super::publication::publish),
             )

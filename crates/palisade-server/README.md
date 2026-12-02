@@ -1236,7 +1236,7 @@ the immutable report with HTTP 201. It takes an empty body and requires
 signed policy hash, membership hash and live coverage used by the publication gate.
 Incomplete observations supersede earlier reports and cannot authorize publication.
 
-For group Enforce promotion, append `?purpose=enforce` to the report POST.
+When readiness is required for group Enforce promotion, append `?purpose=enforce` to the report POST.
 PostgreSQL supplies `enforce_period_days` (default 7, range 7–90) and
 `enforce_max_would_blocks_per_device_per_day` (default 2) from the selected
 `computer_group` row. Readiness uses each device’s average per observed day,
@@ -1244,6 +1244,35 @@ requires at least seven observed days, allows at most two distinct new items
 per observed day and requires zero unresolved triage items. An ordinary report
 POST continues to use 14 days. Publication checks the saved window and thresholds
 against the current group settings and records those settings in its receipt.
+
+Every existing and newly created group starts with `require_readiness_for_enforce`
+set to true. A failed qualifying report still requires `readiness_ack: true` and a
+nonblank reason. To change the requirement for one group on the admin HTTPS
+listener, grant `policy:group_configure:{group}` or `policy:tenant_configure`.
+Publication and report-writing grants alone cannot change this setting.
+
+1. `GET /api/v1/groups/{group}/policy/readiness-gate` returns the flag and gate
+   revision (initially 0). Use the same settings grant for the read and write.
+2. `PUT` that URL with the observed revision and a reason, for example
+   `{"expected_revision":0,"require_readiness_for_enforce":false,"reason":"Approved pilot rollout","ticket":"CHG-69"}`.
+   The ticket is optional. A stale revision returns 409. Read the current
+   state before deciding whether to retry. A change records its old and new
+   values, revision, verified token creator and ID, database timestamp, reason
+   and ticket in the tenant-scoped `palisade.group_readiness_change` table.
+3. While disabled, a publisher can send the usual signed-base hash and mode-only
+   draft to `POST /api/v1/groups/{group}/policy/enforce`. Omit `report_id` and
+   `readiness_ack`. The receipt identifies the disabled gate revision and has
+   null report and threshold fields. The same credential and request retrieve
+   the original receipt, including after re-enabling the gate.
+4. To require evidence again, PUT `true` with the current revision and a reason.
+   Changes apply to future promotions of that group only. Child groups retain
+   their own settings. Published mode and stored reports survive either change.
+
+The switch governs publication on the PostgreSQL-backed operator route. General
+#71 reporting and promotion observations remain available while disabled. The
+settings endpoint changes only the boolean. Inspect historical changes in the
+database by tenant, group and revision. Older report-backed receipts keep their
+original shape and retry identity.
 
 A missing inventory generation or file identity leaves coverage and triage unknown.
 The response names the gap in `missing_evidence` and uses JSON null for unknown triage

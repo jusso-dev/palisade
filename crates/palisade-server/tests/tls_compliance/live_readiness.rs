@@ -105,6 +105,52 @@ async fn ignore(db: &Database, tenant: TenantId, group: Uuid7, n: u128, event: &
         .unwrap();
 }
 
+#[path = "optional_readiness.rs"]
+mod optional_readiness;
+
+fn audit_base(
+    stack: &ProductionEnrol,
+    tenant: TenantId,
+    group: Uuid7,
+    version: u64,
+    now: Timestamp,
+) -> (palisade_server::enrol::store::Published, Value) {
+    use palisade_policy::{
+        bundle::{Body, Header, PolicyBundle, SourceRevisions, Target, TargetScope},
+        model::PolicyDocument,
+    };
+    use palisade_proto::policy_bundle::content_hash;
+    use palisade_server::enrol::store::Published;
+    let mut draft = json!({"schema_version":"1.0.0",
+        "policy":{"id":group, "name":"Pilot", "revision":version, "mode":"audit"}});
+    let doc: PolicyDocument = serde_json::from_value(draft.clone()).unwrap();
+    let source = SourceRevisions {
+        policies: vec![(doc.policy.id, version)],
+        ..Default::default()
+    };
+    let bytes = PolicyBundle::new(
+        Header::new(
+            Target {
+                tenant: tenant.0,
+                scope: TargetScope::Group(group),
+            },
+            version,
+            now.unix_micros(),
+        ),
+        Body::new(doc, vec![], source).unwrap(),
+    )
+    .to_bytes()
+    .unwrap();
+    let base = Published {
+        version,
+        bundle_hash: content_hash(&bytes),
+        envelope: stack.authority.sign_policy(&bytes).unwrap().into(),
+    };
+    draft["policy"]["mode"] = json!("enforce");
+    draft["policy"]["revision"] = json!(version + 1);
+    (base, draft)
+}
+
 #[tokio::test]
 async fn saved_readiness_uses_scoped_live_inputs_and_durable_triage() {
     let Some(f) = pg_fixture::Fixture::new("live_ready").await else {
@@ -152,39 +198,7 @@ async fn saved_readiness_uses_scoped_live_inputs_and_durable_triage() {
             .status,
         404
     );
-    use palisade_policy::{
-        bundle::{Body, Header, PolicyBundle, SourceRevisions, Target, TargetScope},
-        model::PolicyDocument,
-    };
-    use palisade_proto::policy_bundle::content_hash;
-    use palisade_server::enrol::store::Published;
-    let mut draft = json!({"schema_version":"1.0.0",
-        "policy":{"id":group, "name":"Pilot", "revision":1, "mode":"audit"}});
-    let doc: PolicyDocument = serde_json::from_value(draft.clone()).unwrap();
-    let source = SourceRevisions {
-        policies: vec![(doc.policy.id, 1)],
-        ..Default::default()
-    };
-    let bytes = PolicyBundle::new(
-        Header::new(
-            Target {
-                tenant: tenant.0,
-                scope: TargetScope::Group(group),
-            },
-            1,
-            now.unix_micros(),
-        ),
-        Body::new(doc, vec![], source).unwrap(),
-    )
-    .to_bytes()
-    .unwrap();
-    let base = Published {
-        version: 1,
-        bundle_hash: content_hash(&bytes),
-        envelope: stack.authority.sign_policy(&bytes).unwrap().into(),
-    };
-    draft["policy"]["mode"] = json!("enforce");
-    draft["policy"]["revision"] = json!(2);
+    let (base, draft) = audit_base(&stack, tenant, group, 1, now);
     PgEnrolStore::new(db.clone())
         .publish(tenant, group, &base, now)
         .await

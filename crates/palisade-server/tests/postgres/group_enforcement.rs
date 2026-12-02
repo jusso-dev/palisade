@@ -66,6 +66,67 @@ async fn listeners(dev: &DevServer, dir: &Path) -> (RunningServer, u16, u16) {
     (running, admin, agent)
 }
 
+// Persist a historical request using the pre-0032 wire type and retry digest.
+async fn seed_legacy_retry(
+    db: &Database,
+    writer: &palisade_server::token::AdminTokenSummary,
+    group: Uuid7,
+    mut draft: Value,
+) -> (Value, Value) {
+    #[derive(serde::Serialize)]
+    struct LegacyPromotion {
+        report_id: Uuid7,
+        base_hash: palisade_proto::events::Sha256Hex,
+        draft: palisade_policy::model::PolicyDocument,
+        readiness_ack: bool,
+        reason: Option<String>,
+        ticket: Option<String>,
+    }
+    draft["policy"]["mode"] = "enforce".into();
+    draft["policy"]["revision"] = 2.into();
+    let request = LegacyPromotion {
+        report_id: Uuid7::from_bytes(*id(72).as_bytes()).unwrap(),
+        base_hash: content_hash(b"historical base"),
+        draft: serde_json::from_value(draft).unwrap(),
+        readiness_ack: false,
+        reason: None,
+        ticket: None,
+    };
+    let digest =
+        content_hash(&serde_json::to_vec(&(&writer.id, &writer.created_by, &request)).unwrap());
+    let receipt = json!({"tenant_id":writer.tenant,"group_id":group,"version":2,
+        "report_id":request.report_id,"base_hash":request.base_hash,"actor":writer.created_by,
+        "token_id":writer.id,"old_mode":"audit","new_mode":"enforce","readiness_acked":false});
+    let mut tx = db
+        .tenant_tx(&TenantScope::one(Uuid::from_bytes(
+            *writer.tenant.0.as_bytes(),
+        )))
+        .await
+        .unwrap();
+    sqlx::query(
+        "WITH saved AS (
+            INSERT INTO palisade.readiness_report
+                (tenant_id,group_id,id,policy_id,policy_revision,window_from,window_until,
+                 devices,devices_ready,would_block,report)
+            VALUES ($1,$2,$3,$4,1,now()-interval '8 days',now()-interval '1 day',1,1,0,'{}')
+            RETURNING tenant_id,group_id,id,created_at
+         ) INSERT INTO palisade.group_enforcement
+              (tenant_id,group_id,report_id,report_created_at,version,request_hash,receipt)
+           SELECT tenant_id,group_id,id,created_at,2,$5,$6 FROM saved",
+    )
+    .bind(Uuid::from_bytes(*writer.tenant.0.as_bytes()))
+    .bind(Uuid::from_bytes(*group.as_bytes()))
+    .bind(Uuid::from_bytes(*request.report_id.as_bytes()))
+    .bind(Uuid::from_bytes(*request.draft.policy.id.0.as_bytes()))
+    .bind(digest.as_bytes().as_slice())
+    .bind(&receipt)
+    .execute(tx.conn())
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    (serde_json::to_value(request).unwrap(), receipt)
+}
+
 #[tokio::test]
 async fn scoped_group_enforcement_commits_the_signed_bundle_and_override_once() {
     let Some(f) = Fixture::new("enforce").await else {
@@ -215,7 +276,14 @@ async fn scoped_group_enforcement_commits_the_signed_bundle_and_override_once() 
     dev.publish_input(moved_source.to_string().as_bytes())
         .unwrap();
     let moved_report = run(json!({"params":{"max_unresolved_triage_items":0}})).await;
+    let (archived_request, archived_receipt) =
+        seed_legacy_retry(&db, &writer.summary, group, draft.clone()).await;
     f.migrate().await;
+    assert_eq!(
+        submit(alice, &archived_request).await,
+        (StatusCode::OK, archived_receipt.clone())
+    );
+    assert_eq!(submit(bob, &archived_request).await.0, StatusCode::CONFLICT);
     let migrated = dev
         .reports
         .get(
@@ -343,7 +411,7 @@ async fn scoped_group_enforcement_commits_the_signed_bundle_and_override_once() 
     assert!(submit(alice, &forged).await.0.is_client_error());
     let mut owner = f.owner_conn().await;
     sqlx::query(
-        "ALTER TABLE palisade.group_enforcement ADD CONSTRAINT fixture_failure CHECK (false)",
+        "ALTER TABLE palisade.group_enforcement ADD CONSTRAINT fixture_failure CHECK (false) NOT VALID",
     )
     .execute(&mut owner)
     .await
@@ -383,11 +451,12 @@ async fn scoped_group_enforcement_commits_the_signed_bundle_and_override_once() 
         .tenant_tx(&TenantScope::one(DEV_TENANT.parse().unwrap()))
         .await
         .unwrap();
-    let rows: Vec<Value> = sqlx::query_scalar("SELECT receipt FROM palisade.group_enforcement")
-        .fetch_all(tx.conn())
-        .await
-        .unwrap();
-    assert_eq!(rows, vec![receipt.clone()]);
+    let rows: Vec<Value> =
+        sqlx::query_scalar("SELECT receipt FROM palisade.group_enforcement ORDER BY version")
+            .fetch_all(tx.conn())
+            .await
+            .unwrap();
+    assert_eq!(rows, vec![archived_receipt, receipt.clone()]);
     tx.commit().await.unwrap();
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let chain = std::iter::once(cert.der().to_vec())

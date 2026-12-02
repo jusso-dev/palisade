@@ -24,13 +24,14 @@ use crate::lookback::{ReadinessParams, postgres::group_gate_params};
 use crate::problem::Problem;
 use crate::token::{TokenStore, VerifiedToken};
 
+pub(super) mod gate_settings;
 mod learning_end;
 pub(super) use learning_end::end_learning;
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Promotion {
-    report_id: Uuid7,
+    report_id: Option<Uuid7>,
     base_hash: Sha256Hex,
     draft: PolicyDocument,
     #[serde(default)]
@@ -64,44 +65,40 @@ pub(super) async fn publish(
     let request_hash = request_digest(&caller, &req)?;
     let previous: Option<(Vec<u8>, Value)> = sqlx::query_as(
         "SELECT request_hash, receipt FROM palisade.group_enforcement
-         WHERE tenant_id = $1 AND group_id = $2 AND report_id = $3",
+         WHERE tenant_id = $1 AND group_id = $2
+           AND (report_id = $3 OR ($3 IS NULL AND ungated_base_hash = $4))",
     )
     .bind(uuid(caller.tenant.0))
     .bind(uuid(group))
-    .bind(uuid(req.report_id))
+    .bind(req.report_id.map(uuid))
+    .bind(req.base_hash.as_bytes().as_slice())
     .fetch_optional(tx.conn())
     .await
     .map_err(unavailable)?;
     if let Some((prior, receipt)) = previous {
         if prior != request_hash.as_bytes() {
-            return Err(conflict("report already used for a different publication"));
+            return Err(conflict(
+                "evidence or signed base already used for a different publication",
+            ));
         }
         return Ok(Json(receipt));
     }
     let base = locked.verify(&svc.authority, caller.tenant.0, group, req.base_hash, now)?;
-    let members = match &svc.store {
-        super::DeviceStore::Postgres(_) => {
-            super::PgEnrolStore::group_members(&mut tx, caller.tenant, group)
-                .await
-                .map_err(unavailable)?
+    let (ack, report_created_at, gate) = match (locked.require_readiness_for_enforce, req.report_id)
+    {
+        (true, Some(report_id)) => {
+            let (ack, created_at, gate) =
+                required_evidence(&svc, &mut tx, &caller, group, &req, report_id, now).await?;
+            (ack, Some(created_at), Some(gate))
         }
-        super::DeviceStore::Local(store) => {
-            crate::lookback::routes::group_devices(store, caller.tenant, group)
+        (true, None) => return Err(conflict("group requires a readiness report")),
+        (false, None) if !req.readiness_ack => (false, None, None),
+        (false, _) => {
+            return Err(conflict(
+                "omit report and acknowledgement when readiness is disabled",
+            ));
         }
     };
-    let gate = group_gate_params(&mut tx, caller.tenant, group)
-        .await
-        .map_err(unavailable)?;
-    let (ack, report_created_at) = readiness_evidence(
-        &mut tx,
-        caller.tenant.0,
-        group,
-        &req,
-        now,
-        crate::lookback::routes::membership_hash(&members),
-        &gate,
-    )
-    .await?;
     let change = authorize_transition(&caller, &req, base.body.document().policy.mode, ack, now)?;
     let draft = req
         .draft
@@ -120,26 +117,33 @@ pub(super) async fn publish(
         now,
     )
     .await?;
+    let disabled_revision =
+        (!locked.require_readiness_for_enforce).then_some(locked.readiness_gate_revision);
     let receipt = json!({
         "tenant_id":caller.tenant, "group_id":group, "report_id":req.report_id,
         "policy_id":draft.document().policy.id, "revision":draft.document().policy.revision,
         "base_hash":req.base_hash, "bundle_hash":bundle_hash, "version":version,
         "old_mode":change.old, "new_mode":change.new, "actor":change.actor, "token_id":caller.id,
-        "readiness_gate":gate, "reason":change.reason, "ticket":change.ticket, "readiness_ack_required":ack,
+        "require_readiness_for_enforce":locked.require_readiness_for_enforce,
+        "readiness_gate_revision":locked.readiness_gate_revision, "readiness_gate":gate,
+        "reason":change.reason, "ticket":change.ticket, "readiness_ack_required":ack,
         "readiness_ack":req.readiness_ack, "readiness_acked":change.readiness_acked, "published_at":now
     });
     sqlx::query(
         "INSERT INTO palisade.group_enforcement
-         (tenant_id, group_id, report_id, version, request_hash, receipt, report_created_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7::text::timestamptz)",
+         (tenant_id, group_id, report_id, version, request_hash, receipt, report_created_at,
+          ungated_base_hash, disabled_gate_revision)
+         VALUES ($1, $2, $3, $4, $5, $6, $7::text::timestamptz, $8, $9)",
     )
     .bind(uuid(caller.tenant.0))
     .bind(uuid(group))
-    .bind(uuid(req.report_id))
+    .bind(req.report_id.map(uuid))
     .bind(version)
     .bind(request_hash.as_bytes().as_slice())
     .bind(&receipt)
     .bind(report_created_at)
+    .bind(disabled_revision.map(|_| req.base_hash.as_bytes().as_slice()))
+    .bind(disabled_revision)
     .execute(tx.conn())
     .await
     .map_err(unavailable)?;
@@ -160,6 +164,16 @@ fn publisher(
     group: Uuid7,
     now: Timestamp,
 ) -> Result<VerifiedToken, Problem> {
+    group_operator(tokens, headers, group, now, "publish")
+}
+
+fn group_operator(
+    tokens: &dyn TokenStore,
+    headers: &HeaderMap,
+    group: Uuid7,
+    now: Timestamp,
+    permission: &str,
+) -> Result<VerifiedToken, Problem> {
     let bearer = headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
@@ -167,8 +181,8 @@ fn publisher(
     let caller = tokens
         .verify_authorization_header(bearer, None, now)
         .map_err(|_| Problem::for_status(StatusCode::UNAUTHORIZED))?;
-    if !caller.has_scope("policy:tenant_publish")
-        && !caller.has_scope(&format!("policy:group_publish:{group}"))
+    if !caller.has_scope(&format!("policy:tenant_{permission}"))
+        && !caller.has_scope(&format!("policy:group_{permission}:{group}"))
     {
         return Err(Problem::for_status(StatusCode::FORBIDDEN));
     }
@@ -177,6 +191,8 @@ fn publisher(
 
 #[derive(sqlx::FromRow)]
 struct LockedBase {
+    require_readiness_for_enforce: bool,
+    readiness_gate_revision: i64,
     version: i64,
     bundle_hash: Vec<u8>,
     envelope: Vec<u8>,
@@ -197,10 +213,11 @@ async fn lock_group(
         .map_err(unavailable)?;
     // The group lock conflicts with the FK check for a new report, so a
     // superseding report cannot commit between the readiness check and the write.
-    // The publication lock also serializes other writers of the device-facing row.
+    // Settings writers also lock g. Hold both locks until the receipt commits.
     // Read receipts after locking to see a concurrent winner at READ COMMITTED.
     let base = sqlx::query_as(
-        "SELECT p.version, p.bundle_hash, p.envelope FROM palisade.computer_group g
+        "SELECT g.require_readiness_for_enforce, COALESCE(g.readiness_gate_revision, 0) AS readiness_gate_revision,
+                p.version, p.bundle_hash, p.envelope FROM palisade.computer_group g
          JOIN palisade.published_policy p ON p.tenant_id = g.tenant_id AND p.group_id = g.id
          WHERE g.tenant_id = $1 AND g.id = $2 FOR UPDATE OF g, p",
     )
@@ -303,15 +320,29 @@ async fn write_signed(
     Ok((version, bundle_hash))
 }
 
-async fn readiness_evidence(
-    tx: &mut crate::db::TenantTx,
-    tenant: Uuid7,
+async fn required_evidence(
+    svc: &EnrolService,
+    tx: &mut TenantTx,
+    caller: &VerifiedToken,
     group: Uuid7,
     req: &Promotion,
+    report_id: Uuid7,
     now: Timestamp,
-    members: Sha256Hex,
-    gate: &ReadinessParams,
-) -> Result<(bool, String), Problem> {
+) -> Result<(bool, String, ReadinessParams), Problem> {
+    let members = match &svc.store {
+        super::DeviceStore::Postgres(_) => {
+            super::PgEnrolStore::group_members(tx, caller.tenant, group)
+                .await
+                .map_err(unavailable)?
+        }
+        super::DeviceStore::Local(store) => {
+            crate::lookback::routes::group_devices(store, caller.tenant, group)
+        }
+    };
+    let gate = group_gate_params(tx, caller.tenant, group)
+        .await
+        .map_err(unavailable)?;
+    let members = crate::lookback::routes::membership_hash(&members);
     let base_revision = req
         .draft
         .policy
@@ -345,9 +376,9 @@ async fn readiness_evidence(
                  AND (newer.window_until, newer.created_at, newer.id) > (r.window_until, r.created_at, r.id)
            )",
     )
-    .bind(uuid(tenant))
+    .bind(uuid(caller.tenant.0))
     .bind(uuid(group))
-    .bind(uuid(req.report_id))
+    .bind(uuid(report_id))
     .bind(uuid(req.draft.policy.id.0))
     .bind(base_revision)
     .bind(req.base_hash.to_string())
@@ -358,12 +389,12 @@ async fn readiness_evidence(
     .await
     .map_err(unavailable)?
     .ok_or_else(|| conflict("current readiness evidence for this group and draft is required"))?;
-    if !matches_gate(&params, gate) {
+    if !matches_gate(&params, &gate) {
         return Err(conflict(
             "readiness parameters do not satisfy the group promotion gate",
         ));
     }
-    Ok((ack, created_at))
+    Ok((ack, created_at, gate))
 }
 
 // Saved evidence must explicitly attest each threshold. Request defaults are
