@@ -908,8 +908,9 @@ sequences late, then resends the complete chain. All 101,004 original Summary re
 stored acknowledgements and all 101,004 replays receive duplicate
 acknowledgements. The foreign device uploads another 97 launches for the
 shared file. After restarting both listeners and reconnecting to PostgreSQL,
-the fixture replays one device again. A local PostgreSQL 17.12 run on Apple
-Silicon passed all comparisons in 103.11 seconds, excluding compilation.
+the fixture replays one device again. On Apple Silicon, the trial passed all
+comparisons in 109.95 seconds on PostgreSQL 16.16 and 103.11 seconds on
+PostgreSQL 17.12. Both timings exclude compilation.
 
 - Every daily counter across 101,000 file/device/UTC-day rows. All 100,999
   file/device pairs also have matching first observation, last observation,
