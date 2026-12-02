@@ -567,6 +567,8 @@ mod tests {
             // The package smoke and live-diagnostics tests install a service; CI runners only.
             || command.starts_with("./packaging/wix/smoke-test.ps1 ")
             || command.starts_with("./packaging/wix/test-live-diagnostics.ps1 ")
+            || command.starts_with("./packaging/wix/test-installed-update.ps1 ")
+            || command.starts_with("./.github/scripts/installed-update-summary.ps1 ")
             // The Server Core guest needs the disposable x64 runner's Windows container engine.
             || command == "./.github/scripts/test-server-core.ps1"
             // Starts an x64 fixture under the Windows ARM64 emulator.

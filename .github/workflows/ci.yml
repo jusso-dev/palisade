@@ -741,23 +741,49 @@ jobs:
   # machine's TrustedPeople store, installs it, and checks every user's
   # listing, the stub flag and users, executable mapping and app execution
   # alias resolution, then removes the package and the certificate. The
-  # `test` job skips that test, so no other runner installs anything.
+  # `test` job skips that test, so only the appx entry installs this fixture.
+  # Opt-in installed update trials each need a separate clean guest.
   installed-package:
     needs: fuzz-locks
+    name: ${{ matrix.trial == 'appx' && 'installed-package' || format('Installed update ({0})', matrix.trial) }}
+    strategy:
+      fail-fast: false
+      matrix:
+        trial: >-
+          ${{ fromJSON(github.event_name == 'pull_request' && !github.event.pull_request.draft &&
+              contains(github.event.pull_request.labels.*.name, 'installed-update-pilot') &&
+              '["appx","commit","rollback"]' || '["appx"]') }}
     runs-on: windows-latest
-    timeout-minutes: 60
+    # Each selected trial cold-builds N, N+1 and a dev server, then observes the rollout.
+    timeout-minutes: ${{ matrix.trial == 'appx' && 60 || 120 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: matrix.trial == 'appx'
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo test -p palisade-fileid --features os-trust --locked --test package_installed -- --nocapture
+        if: matrix.trial == 'appx'
         env:
           PALISADE_INSTALL_TEST_PACKAGE: "1"
       - run: cargo test -p palisade-fileid --features os-trust --locked --lib win::package_manager -- --nocapture
+        if: matrix.trial == 'appx'
+      - name: Build signed releases and exercise installed update
+        if: matrix.trial != 'appx'
+        shell: pwsh
+        env:
+          TRIAL: ${{ matrix.trial }}
+          CARGO_PROFILE_DEV_DEBUG: "0"
+        run: ./packaging/wix/test-installed-update.ps1 -Trial $env:TRIAL -Disposable -Out "$env:RUNNER_TEMP/update-trial"
+      - name: Record installed update evidence
+        if: ${{ !cancelled() && matrix.trial != 'appx' }}
+        shell: pwsh
+        env:
+          TRIAL: ${{ matrix.trial }}
+        run: ./.github/scripts/installed-update-summary.ps1 -Trial $env:TRIAL -Out "$env:RUNNER_TEMP/update-trial"
 
   # The Linux server binary, and its OCI image built with the runner's
   # preinstalled podman. The image is only built, not pushed; signing and

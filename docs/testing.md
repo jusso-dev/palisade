@@ -441,8 +441,18 @@ runs can omit the package.
 
 ### Installed self-update health and rollback (#66)
 
-Run each command from a committed checkout in an elevated PowerShell 7.4+ session
-on its own clean, disposable Windows guest with the packaging toolchain and Python.
+For a grouped CI run, apply `installed-update-pilot` before marking the draft
+PR ready for review or pushing the next revision to a ready PR. Adding the
+label alone does not start CI. The selected run adds two fresh GitHub-hosted
+x64 Windows guests to the `installed-package` matrix. Each has a 120-minute
+limit. Both trials count toward `ci-ok`. Their job summaries record prerequisite
+and trial outcomes, terminal update state and rollout ring. The full results
+tree stays on the disposable guest.
+
+Run each command from a committed Git checkout in an elevated PowerShell 7.4+
+session on its own clean, disposable Windows guest. Install the pinned Rust
+toolchain, MSVC, Windows SDK SignTool, the .NET runtime and Python 3
+(`python.exe`). The packaging command fetches and checksum-verifies its pinned WiX.
 Each command builds two packages, installs a service and temporarily trusts a
 guest-only Authenticode certificate. It writes the hosted harness reports under
 `-Out`. The certificate and temporary build tree are removed on exit.

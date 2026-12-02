@@ -88,3 +88,6 @@
 - name: diagnostics-pilot
   color: "166b57"
   description: Test live diagnostics with the installed signed CLI on a disposable Windows runner
+- name: installed-update-pilot
+  color: "166b57"
+  description: Test signed self-update commit and rollback on separate disposable Windows runners

@@ -764,6 +764,8 @@ impl<'a> Run<'a> {
                     .and_then(|log| super::enrolled_device_id(&log))
                     .ok_or("missing enrolled service identity")?;
                 let status = Command::new("python.exe")
+                    // The trial calls Get-Acl in Windows PowerShell 5.1 (see powershell_command).
+                    .env_remove("PSModulePath")
                     .arg("-I")
                     .arg(self.root.join(".github/scripts/installed-update.py"))
                     .arg(trial)
