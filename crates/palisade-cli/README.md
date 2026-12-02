@@ -42,6 +42,17 @@ pal update sign    <dir> --version <v> --manifest-version <n> [--expires-days 7]
                          [--channel stable|lts|preview] [--min-from-version <v>]
                          [--requires-reboot] [--release-notes-url <https url>]
 pal update verify  <manifest.json>... --key <update-signing.pem>... [--threshold N] [--require-all]
+pal pki root init  --out-dir <dir> --passphrase-file <file|-> [--name <cn>] [--valid-days 3650]
+pal pki root sign-intermediate --root-key <file.plsk> --root-cert <cert> --root-passphrase-file <file|->
+                               --out-dir <dir> (--subject-public-key <pub> | --issuing-passphrase-file <file|->)
+pal pki root sign-trustset --signer-key <file.plsk>... --passphrase-file <file|->... --trust-version <n>
+                           --out <trust-set.bin> [--server-pin <pin|cert>]... [--policy-key <pub>]...
+                           [--retiring-policy-key <pub>]... [--unlock-key <pub>]... [--retiring-unlock-key <pub>]...
+pal pki keygen     --purpose <issuing-ca|trust-set|policy-signing|unlock-token> [--algorithm ecdsa-p384-sha384|ed25519]
+                   --passphrase-file <file|-> --out-key <file.plsk> --out-public <file.pem>
+pal pki emergency-rotate --scope issuing,policy,unlock --root-key <file.plsk> --root-cert <cert>
+                         --root-passphrase-file <file|-> --out-dir <dir> [--previous-trust-set <bin>]
+                         [--compromised-issuing-cert <cert>]
 ```
 
 `pal inbox` uses the admin HTTPS listener and the system `curl`. The development server

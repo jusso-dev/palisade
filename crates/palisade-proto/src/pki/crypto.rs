@@ -762,6 +762,71 @@ fn short_len(len: usize) -> u8 {
     u8::try_from(len).unwrap_or(u8::MAX) & 0x7f
 }
 
+/// Converts a canonical DER `ECDSA-Sig-Value` (`SEQUENCE { INTEGER r, INTEGER s }`)
+/// into fixed-length `r ‖ s` where each coordinate is `half_len` bytes
+/// big-endian. Returns `None` for non-canonical, negative, oversized or
+/// trailing-byte inputs.
+#[cfg(feature = "kms")]
+pub(crate) fn ecdsa_der_to_fixed(der: &[u8], half_len: usize) -> Option<Vec<u8>> {
+    let (&tag, rest) = der.split_first()?;
+    if tag != 0x30 {
+        return None;
+    }
+    let (&seq_len_byte, body) = rest.split_first()?;
+    if seq_len_byte & 0x80 != 0 || usize::from(seq_len_byte) != body.len() {
+        return None;
+    }
+    let (r, rest) = parse_der_uint(body, half_len)?;
+    let (s, tail) = parse_der_uint(rest, half_len)?;
+    if !tail.is_empty() {
+        return None;
+    }
+    let mut fixed = Vec::with_capacity(half_len.saturating_mul(2));
+    fixed.extend_from_slice(&r);
+    fixed.extend_from_slice(&s);
+    Some(fixed)
+}
+
+#[cfg(feature = "kms")]
+fn parse_der_uint(input: &[u8], width: usize) -> Option<(Vec<u8>, &[u8])> {
+    let (&tag, rest) = input.split_first()?;
+    if tag != 0x02 {
+        return None;
+    }
+    let (&len_byte, rest) = rest.split_first()?;
+    if len_byte == 0 || len_byte & 0x80 != 0 {
+        return None;
+    }
+    let len = usize::from(len_byte);
+    let (raw, tail) = rest.split_at_checked(len)?;
+    let first = *raw.first()?;
+    // Negative INTEGER (sign bit set without leading 0x00) is invalid.
+    if first & 0x80 != 0 {
+        return None;
+    }
+    let digits = if first == 0x00 {
+        let after = raw.get(1..)?;
+        if after.is_empty() {
+            // Canonical encoding of zero is a single 0x00 byte.
+            raw
+        } else if after.first().is_none_or(|&b| b & 0x80 == 0) {
+            // Non-minimal leading zero.
+            return None;
+        } else {
+            after
+        }
+    } else {
+        raw
+    };
+    if digits.len() > width {
+        return None;
+    }
+    let mut padded = vec![0u8; width];
+    let offset = width.saturating_sub(digits.len());
+    padded.get_mut(offset..)?.copy_from_slice(digits);
+    Some((padded, tail))
+}
+
 /// Verifies a DER `ECDSA-Sig-Value` P-384 SHA-384 signature over `message`
 /// with a raw (uncompressed) P-384 public key. For tests of the X.509 path.
 #[cfg(test)]

@@ -14,6 +14,7 @@ mod inbox;
 #[cfg(windows)]
 mod os_ids;
 mod output;
+mod pki;
 mod recommend;
 mod scan;
 mod unlock;
@@ -69,6 +70,12 @@ enum Command {
     Unlock {
         #[command(subcommand)]
         command: unlock::Command,
+    },
+    /// Run offline PKI root ceremonies, key generation and emergency key
+    /// rotation.
+    Pki {
+        #[command(subcommand)]
+        command: pki::Command,
     },
 }
 
@@ -820,6 +827,7 @@ fn main() -> ExitCode {
         Command::Scan(args) => scan::run(args),
         Command::Update { command } => update::run(command),
         Command::Unlock { command } => unlock::run(command),
+        Command::Pki { command } => pki::run(command),
     }
 }
 
@@ -895,11 +903,6 @@ mod tests {
             );
         }
     }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
 
     #[test]
     fn cli_parses_all_agent_read_and_mutating_subcommands() {

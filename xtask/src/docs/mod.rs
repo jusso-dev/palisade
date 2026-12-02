@@ -163,6 +163,13 @@ pub const CLIS: &[(&str, &str, &[&[&str]])] = &[
             &["policy"],
             &["policy", "import"],
             &["scan"],
+            &["pki"],
+            &["pki", "root"],
+            &["pki", "root", "init"],
+            &["pki", "root", "sign-intermediate"],
+            &["pki", "root", "sign-trustset"],
+            &["pki", "keygen"],
+            &["pki", "emergency-rotate"],
         ],
     ),
 ];
