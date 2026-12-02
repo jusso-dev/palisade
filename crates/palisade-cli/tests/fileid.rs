@@ -137,9 +137,17 @@ fn check_snapshot(name: &str, actual: &str) {
 fn plain_inspect_reports_the_system_editors_os_signer_without_trusting_it() {
     let editor =
         PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join(r"System32\notepad.exe");
-    let native = Command::new("powershell.exe").args(["-NoProfile", "-NonInteractive", "-Command",
-        "$ErrorActionPreference='Stop'; $s=Get-AuthenticodeSignature -LiteralPath $env:PALISADE_TEST_EDITOR; [ordered]@{kind=$s.SignatureType.ToString(); status=$s.Status.ToString(); thumb=$s.SignerCertificate.Thumbprint} | ConvertTo-Json -Compress"])
-        .env("PALISADE_TEST_EDITOR", &editor).output().unwrap();
+    // A test run started from PowerShell 7 (the CI default shell) passes its
+    // module path on, and Windows PowerShell then fails to load its own
+    // built-in security module, which provides `Get-AuthenticodeSignature`.
+    // Let it use its default path.
+    let native = Command::new("powershell.exe")
+        .env_remove("PSModulePath")
+        .args(["-NoProfile", "-NonInteractive", "-Command",
+            "$ErrorActionPreference='Stop'; $s=Get-AuthenticodeSignature -LiteralPath $env:PALISADE_TEST_EDITOR; [ordered]@{kind=$s.SignatureType.ToString(); status=$s.Status.ToString(); thumb=$s.SignerCertificate.Thumbprint} | ConvertTo-Json -Compress"])
+        .env("PALISADE_TEST_EDITOR", &editor)
+        .output()
+        .unwrap();
     assert!(
         native.status.success(),
         "{}",
