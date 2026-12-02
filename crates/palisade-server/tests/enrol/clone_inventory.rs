@@ -181,6 +181,8 @@ async fn five_enrolled_clones_seed_over_https_and_upload_only_their_own_grpc_del
         expected.insert(changed.clone(), (hash, None));
         assert_eq!(hashes(child), expected);
     }
+    drop(rpc);
     env.running.shutdown().await;
+    drop(env.dev);
     std::fs::remove_dir_all(dir).unwrap();
 }
