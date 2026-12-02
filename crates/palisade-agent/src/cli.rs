@@ -15,9 +15,10 @@ Usage: palisade-agent (--console | --service) [--config <path>]
        palisade-agent --seal-image
        palisade-agent --unlock-stop=<token> | --unlock-uninstall=<token>
        palisade-agent --status [--json] | --show-config [--json] [--config <path>]
+       palisade-agent --selftest [--json] [--config <path>]
        palisade-agent --explain <file|pid> [--user <sid>] [--json] [--config <path>]
        palisade-agent --policy-import <bundle> [--config <path>]
-       palisade-agent --support-bundle <dir> [--config <path>]
+       palisade-agent --support-bundle <path> [--encrypt-key <path> | --password-file <path>] [--etl] [--duration <secs>] [--include-policy] [--no-redact-pii] [--config <path>]
        palisade-agent --help | --version
 
 Modes:
@@ -48,6 +49,8 @@ Modes:
                      minute) and exit 0 healthy, 1 degraded, 3 unhealthy
                      or unprotected, 4 unknown (no recent check).
   --show-config      Print the effective configuration, secrets redacted.
+  --selftest         Run agent self-tests (ETW, Code Integrity, policy vectors,
+                     spool R/W, store integrity, server reachability, cert).
   --explain <file|pid>
                      Explain a file or a running Windows process. A bare
                      decimal selects a PID. Use a path for a numeric filename.
@@ -95,6 +98,8 @@ pub enum Mode {
     Status,
     /// Print the effective configuration, redacted (#67).
     ShowConfig,
+    /// Run on-demand agent self-tests (#67).
+    Selftest,
     /// Explain what the policy decides for one file (#61, #67).
     Explain,
     /// Evaluate the image of a running Windows process.
@@ -124,8 +129,20 @@ pub struct Args {
     pub bundle: Option<PathBuf>,
     /// User identity for a hypothetical file explanation.
     pub user: Option<Sid>,
-    /// Format status or explain output as JSON.
+    /// Format status, show-config, selftest or explain output as JSON.
     pub json: bool,
+    /// Path to tenant X25519 support public key file (`--support-bundle`).
+    pub encrypt_key: Option<PathBuf>,
+    /// Path to passphrase file or `-` for stdin (`--support-bundle`, >= 12 chars).
+    pub password_file: Option<PathBuf>,
+    /// Capture an ETL trace when collecting a support bundle.
+    pub etl: bool,
+    /// ETL capture duration in seconds (default 60, max 600).
+    pub duration_secs: Option<u32>,
+    /// Include policy rule bodies in a support bundle.
+    pub include_policy: bool,
+    /// Disable PII pseudonymisation in a support bundle (secrets are still redacted).
+    pub no_redact_pii: bool,
 }
 
 /// A command line that could not be parsed.
@@ -152,6 +169,10 @@ pub enum CliError {
     BadUserSid,
     /// A decimal subject is outside the supported Windows PID range.
     BadPid,
+    /// `--duration` was not a valid positive integer in `1..=600`.
+    BadDuration,
+    /// Both `--encrypt-key` and `--password-file` were passed together.
+    ConflictingEncryption,
 }
 
 impl fmt::Display for CliError {
@@ -159,6 +180,10 @@ impl fmt::Display for CliError {
         match self {
             Self::BadUserSid => f.write_str("--user requires a valid Windows SID"),
             Self::BadPid => f.write_str("--explain requires a positive 32-bit process ID"),
+            Self::BadDuration => f.write_str("--duration requires seconds in 1..=600"),
+            Self::ConflictingEncryption => {
+                f.write_str("choose only one of --encrypt-key or --password-file")
+            }
             Self::NoMode => f.write_str("choose a mode: --console, --service or --simulate"),
             Self::ConflictingModes => f.write_str("choose one mode only"),
             Self::MissingValue(opt) => write!(f, "{opt} needs a value"),
@@ -192,6 +217,12 @@ pub fn parse<I: IntoIterator<Item = OsString>>(args: I) -> Result<Args, CliError
     let mut bundle = None;
     let mut user = None;
     let mut json = false;
+    let mut encrypt_key = None;
+    let mut password_file = None;
+    let mut etl = false;
+    let mut duration_secs = None;
+    let mut include_policy = false;
+    let mut no_redact_pii = false;
     let mut args = args.into_iter().peekable();
     if let Some(first) = args.peek() {
         let first = first.to_string_lossy();
@@ -210,6 +241,7 @@ pub fn parse<I: IntoIterator<Item = OsString>>(args: I) -> Result<Args, CliError
             Some("--seal-image") => set_mode(&mut mode, Mode::SealImage)?,
             Some("--status") => set_mode(&mut mode, Mode::Status)?,
             Some("--show-config") => set_mode(&mut mode, Mode::ShowConfig)?,
+            Some("--selftest") => set_mode(&mut mode, Mode::Selftest)?,
             Some("--explain") => {
                 let value = args.next().ok_or(CliError::MissingValue("--explain"))?;
                 if let Some(s) = value
@@ -230,6 +262,40 @@ pub fn parse<I: IntoIterator<Item = OsString>>(args: I) -> Result<Args, CliError
             Some("--support-bundle") => {
                 set_mode(&mut mode, Mode::SupportBundle)?;
                 set_path(&mut bundle, "--support-bundle", args.next())?;
+            }
+            Some("--encrypt-key") => set_path(&mut encrypt_key, "--encrypt-key", args.next())?,
+            Some("--password-file") => {
+                set_path(&mut password_file, "--password-file", args.next())?;
+            }
+            Some("--etl") => {
+                if etl {
+                    return Err(CliError::Duplicate("--etl"));
+                }
+                etl = true;
+            }
+            Some("--duration") => {
+                if duration_secs.is_some() {
+                    return Err(CliError::Duplicate("--duration"));
+                }
+                let value = args.next().ok_or(CliError::MissingValue("--duration"))?;
+                let secs: u32 = value
+                    .to_str()
+                    .and_then(|s| s.parse().ok())
+                    .filter(|&v| (1..=600).contains(&v))
+                    .ok_or(CliError::BadDuration)?;
+                duration_secs = Some(secs);
+            }
+            Some("--include-policy") => {
+                if include_policy {
+                    return Err(CliError::Duplicate("--include-policy"));
+                }
+                include_policy = true;
+            }
+            Some("--no-redact-pii") => {
+                if no_redact_pii {
+                    return Err(CliError::Duplicate("--no-redact-pii"));
+                }
+                no_redact_pii = true;
             }
             Some("--json") => {
                 if json {
@@ -268,10 +334,33 @@ pub fn parse<I: IntoIterator<Item = OsString>>(args: I) -> Result<Args, CliError
     if scenario.is_some() && mode != Mode::Simulate {
         return Err(CliError::WrongMode("--scenario"));
     }
+    if encrypt_key.is_some() && password_file.is_some() {
+        return Err(CliError::ConflictingEncryption);
+    }
+    if mode != Mode::SupportBundle {
+        if encrypt_key.is_some() {
+            return Err(CliError::WrongMode("--encrypt-key"));
+        }
+        if password_file.is_some() {
+            return Err(CliError::WrongMode("--password-file"));
+        }
+        if etl {
+            return Err(CliError::WrongMode("--etl"));
+        }
+        if duration_secs.is_some() {
+            return Err(CliError::WrongMode("--duration"));
+        }
+        if include_policy {
+            return Err(CliError::WrongMode("--include-policy"));
+        }
+        if no_redact_pii {
+            return Err(CliError::WrongMode("--no-redact-pii"));
+        }
+    }
     if json
         && !matches!(
             mode,
-            Mode::Explain | Mode::ExplainPid(_) | Mode::Status | Mode::ShowConfig
+            Mode::Explain | Mode::ExplainPid(_) | Mode::Status | Mode::ShowConfig | Mode::Selftest
         )
     {
         return Err(CliError::WrongMode("--json"));
@@ -289,6 +378,12 @@ pub fn parse<I: IntoIterator<Item = OsString>>(args: I) -> Result<Args, CliError
         bundle,
         user,
         json,
+        encrypt_key,
+        password_file,
+        etl,
+        duration_secs,
+        include_policy,
+        no_redact_pii,
     })
 }
 
@@ -373,6 +468,12 @@ fn only(mode: Mode) -> Args {
         bundle: None,
         user: None,
         json: false,
+        encrypt_key: None,
+        password_file: None,
+        etl: false,
+        duration_secs: None,
+        include_policy: false,
+        no_redact_pii: false,
     }
 }
 
@@ -397,14 +498,8 @@ mod tests {
         assert_eq!(
             parse_strs(&["--service", "--config", "C:\\x\\agent.toml"]).unwrap(),
             Args {
-                mode: Mode::Service,
                 config: Some(PathBuf::from("C:\\x\\agent.toml")),
-                scenario: None,
-                enroll_token: None,
-                unlock_token: None,
-                bundle: None,
-                user: None,
-                json: false,
+                ..only(Mode::Service)
             }
         );
         assert_eq!(

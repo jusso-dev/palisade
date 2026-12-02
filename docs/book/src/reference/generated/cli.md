@@ -143,9 +143,10 @@ Usage: palisade-agent (--console | --service) [--config <path>]
        palisade-agent --seal-image
        palisade-agent --unlock-stop=<token> | --unlock-uninstall=<token>
        palisade-agent --status [--json] | --show-config [--json] [--config <path>]
+       palisade-agent --selftest [--json] [--config <path>]
        palisade-agent --explain <file|pid> [--user <sid>] [--json] [--config <path>]
        palisade-agent --policy-import <bundle> [--config <path>]
-       palisade-agent --support-bundle <dir> [--config <path>]
+       palisade-agent --support-bundle <path> [--encrypt-key <path> | --password-file <path>] [--etl] [--duration <secs>] [--include-policy] [--no-redact-pii] [--config <path>]
        palisade-agent --help | --version
 
 Modes:
@@ -176,6 +177,8 @@ Modes:
                      minute) and exit 0 healthy, 1 degraded, 3 unhealthy
                      or unprotected, 4 unknown (no recent check).
   --show-config      Print the effective configuration, secrets redacted.
+  --selftest         Run agent self-tests (ETW, Code Integrity, policy vectors,
+                     spool R/W, store integrity, server reachability, cert).
   --explain <file|pid>
                      Explain a file or a running Windows process. A bare
                      decimal selects a PID. Use a path for a numeric filename.
@@ -210,7 +213,7 @@ Commands:
   fileid   Inspect file identities: hashes, signatures, version information and the masquerade assessment
   scan     Scan local files or directories for air-gapped discovery. Use --out scan.palscan to sign and compress the inventory
   explain  Explain the active policy decision for a file and record its redacted trace
-  agent    Read diagnostics from the installed endpoint agent
+  agent    Inspect and administer the installed endpoint agent (#67)
   policy   Manage the installed agent's local policy
   inbox    List, inspect and triage applications on the admin listener
   update   Sign and verify the signed update manifest of a release
@@ -224,7 +227,7 @@ Options:
 ## `pal agent`
 
 ```text
-Read diagnostics from the installed endpoint agent
+Inspect and administer the installed endpoint agent (#67)
 
 Usage: pal agent <COMMAND>
 
@@ -232,8 +235,24 @@ Commands:
   explain     Explain the installed policy's decision for a file
   status      Read the coarse live service state from the local Windows diagnostic pipe
   subsystems  Read live subsystem checks with the installed signed CLI as an elevated administrator
-  health      Show the latest redacted health snapshot and return its health exit code
+  health      Show the latest redacted health snapshot and return its health exit code (0 healthy, 1 degraded, 3 unhealthy/unprotected, 4 unknown)
+  version     Show agent, event schema, OS and architecture versions
+  selftest    Run the 7-check agent self-test suite (exit 0 ok, 1 warn, 3 fail)
   config      Inspect effective agent configuration (respects tamper.config_read_level)
+  policy      Inspect, import or roll back the agent's local policy
+  inventory   Query or rescan the agent's local file inventory
+  identity    Inspect a file's identity through the agent's cache (offline fallback uses local fileid)
+  events      Inspect recent agent events
+  processes   List processes currently tracked by the agent
+  comms       Inspect server communication status
+  update      Inspect agent self-update status
+  rules       Inspect per-rule evaluation counters
+  checkin     Trigger an immediate server check-in (mutating; audited)
+  cache       Manage local agent caches (mutating; audited)
+  loglevel    Temporarily adjust agent log verbosity with bounded auto-expiry (mutating; audited)
+  diag        Collect redacted and encrypted diagnostics support bundles (mutating; audited)
+  service     Control the local agent service (mutating; audited)
+  groups      Manage cached AD/local group memberships (mutating; audited)
   help        Print this message or the help of the given subcommand(s)
 
 Options:
@@ -243,7 +262,7 @@ Options:
 ## `pal agent health`
 
 ```text
-Show the latest redacted health snapshot and return its health exit code
+Show the latest redacted health snapshot and return its health exit code (0 healthy, 1 degraded, 3 unhealthy/unprotected, 4 unknown)
 
 Usage: pal agent health [OPTIONS]
 
@@ -274,6 +293,32 @@ Usage: pal agent subsystems [OPTIONS]
 Options:
       --json  Print state, check status and restart counts as JSON
   -h, --help  Print help
+```
+
+## `pal agent version`
+
+```text
+Show agent, event schema, OS and architecture versions
+
+Usage: pal agent version [OPTIONS]
+
+Options:
+      --json  Print versions as JSON
+  -h, --help  Print help
+```
+
+## `pal agent selftest`
+
+```text
+Run the 7-check agent self-test suite (exit 0 ok, 1 warn, 3 fail)
+
+Usage: pal agent selftest [OPTIONS]
+
+Options:
+      --json             Print self-test results as JSON
+      --config <CONFIG>  Agent install-time configuration file for offline execution
+      --live             Query the live Windows service over the versioned local IPC pipe
+  -h, --help             Print help
 ```
 
 ## `pal agent config`
@@ -320,6 +365,428 @@ Options:
       --json             Print a structured trace
       --config <CONFIG>  Agent install-time configuration
   -h, --help             Print help
+```
+
+## `pal agent policy`
+
+```text
+Inspect, import or roll back the agent's local policy
+
+Usage: pal agent policy <COMMAND>
+
+Commands:
+  show      Show the active policy metadata (and optionally rule summaries)
+  history   Show local policy activation and rollback history
+  import    Verify and activate a signed offline policy bundle
+  rollback  Roll back to the previous last-known-good policy bundle (mutating; audited)
+  help      Print this message or the help of the given subcommand(s)
+
+Options:
+  -h, --help  Print help
+```
+
+## `pal agent policy show`
+
+```text
+Show the active policy metadata (and optionally rule summaries)
+
+Usage: pal agent policy show [OPTIONS]
+
+Options:
+      --rules    Include redacted rule summaries
+      --version  Print policy version metadata only
+      --json     Print as JSON
+  -h, --help     Print help
+```
+
+## `pal agent policy history`
+
+```text
+Show local policy activation and rollback history
+
+Usage: pal agent policy history [OPTIONS]
+
+Options:
+      --json  Print as JSON
+  -h, --help  Print help
+```
+
+## `pal agent policy import`
+
+```text
+Verify and activate a signed offline policy bundle
+
+Usage: pal agent policy import [OPTIONS] <BUNDLE>
+
+Arguments:
+  <BUNDLE>  Signed policy envelope
+
+Options:
+      --config <CONFIG>  Agent install-time configuration
+  -h, --help             Print help
+```
+
+## `pal agent policy rollback`
+
+```text
+Roll back to the previous last-known-good policy bundle (mutating; audited)
+
+Usage: pal agent policy rollback [OPTIONS]
+
+Options:
+      --auth-code-file <PATH>  File containing the local admin code or #222 break-glass token, or `-` for stdin
+      --json                   Print result as JSON
+  -h, --help                   Print help
+```
+
+## `pal agent inventory`
+
+```text
+Query or rescan the agent's local file inventory
+
+Usage: pal agent inventory <COMMAND>
+
+Commands:
+  find    Search the local file inventory by name, hash or path substring
+  stats   Show local inventory scan state and store statistics
+  rescan  Trigger an inventory rescan at level 0-3 (mutating; audited)
+  help    Print this message or the help of the given subcommand(s)
+
+Options:
+  -h, --help  Print help
+```
+
+## `pal agent inventory find`
+
+```text
+Search the local file inventory by name, hash or path substring
+
+Usage: pal agent inventory find [OPTIONS] <QUERY>
+
+Arguments:
+  <QUERY>  File name, SHA-256 hash or path substring
+
+Options:
+      --json  Print matches as JSON
+  -h, --help  Print help
+```
+
+## `pal agent inventory stats`
+
+```text
+Show local inventory scan state and store statistics
+
+Usage: pal agent inventory stats [OPTIONS]
+
+Options:
+      --json  Print statistics as JSON
+  -h, --help  Print help
+```
+
+## `pal agent inventory rescan`
+
+```text
+Trigger an inventory rescan at level 0-3 (mutating; audited)
+
+Usage: pal agent inventory rescan [OPTIONS]
+
+Options:
+      --level <LEVEL>          Scan depth level (0-3) [default: 1]
+      --auth-code-file <PATH>  File containing the local admin code or #222 break-glass token, or `-` for stdin
+      --json                   Print result as JSON
+  -h, --help                   Print help
+```
+
+## `pal agent identity`
+
+```text
+Inspect a file's identity through the agent's cache (offline fallback uses local fileid)
+
+Usage: pal agent identity [OPTIONS] <PATH>
+
+Arguments:
+  <PATH>  Target file path
+
+Options:
+      --json  Print identity as JSON
+  -h, --help  Print help
+```
+
+## `pal agent events`
+
+```text
+Inspect recent agent events
+
+Usage: pal agent events <COMMAND>
+
+Commands:
+  tail  Show recent agent events, optionally filtered by type
+  help  Print this message or the help of the given subcommand(s)
+
+Options:
+  -h, --help  Print help
+```
+
+## `pal agent events tail`
+
+```text
+Show recent agent events, optionally filtered by type
+
+Usage: pal agent events tail [OPTIONS]
+
+Options:
+      --type <TYPE>    Filter by event type name
+      --limit <LIMIT>  Maximum number of events to return (1-1000) [default: 20]
+      --json           Print events as JSON
+  -h, --help           Print help
+```
+
+## `pal agent processes`
+
+```text
+List processes currently tracked by the agent
+
+Usage: pal agent processes [OPTIONS]
+
+Options:
+      --tree  Display parent-child hierarchy
+      --json  Print process list as JSON
+  -h, --help  Print help
+```
+
+## `pal agent comms`
+
+```text
+Inspect server communication status
+
+Usage: pal agent comms <COMMAND>
+
+Commands:
+  status  Show server endpoint, last check-in and push channel status
+  help    Print this message or the help of the given subcommand(s)
+
+Options:
+  -h, --help  Print help
+```
+
+## `pal agent comms status`
+
+```text
+Show server endpoint, last check-in and push channel status
+
+Usage: pal agent comms status [OPTIONS]
+
+Options:
+      --json  Print comms status as JSON
+  -h, --help  Print help
+```
+
+## `pal agent update`
+
+```text
+Inspect agent self-update status
+
+Usage: pal agent update <COMMAND>
+
+Commands:
+  status  Show self-update status and staged rollout state
+  help    Print this message or the help of the given subcommand(s)
+
+Options:
+  -h, --help  Print help
+```
+
+## `pal agent update status`
+
+```text
+Show self-update status and staged rollout state
+
+Usage: pal agent update status [OPTIONS]
+
+Options:
+      --json  Print update status as JSON
+  -h, --help  Print help
+```
+
+## `pal agent rules`
+
+```text
+Inspect per-rule evaluation counters
+
+Usage: pal agent rules <COMMAND>
+
+Commands:
+  counters  Show per-rule evaluation match counters
+  help      Print this message or the help of the given subcommand(s)
+
+Options:
+  -h, --help  Print help
+```
+
+## `pal agent rules counters`
+
+```text
+Show per-rule evaluation match counters
+
+Usage: pal agent rules counters [OPTIONS]
+
+Options:
+      --json  Print counters as JSON
+  -h, --help  Print help
+```
+
+## `pal agent checkin`
+
+```text
+Trigger an immediate server check-in (mutating; audited)
+
+Usage: pal agent checkin [OPTIONS]
+
+Options:
+      --rapid                  Request rapid check-in cadence
+      --auth-code-file <PATH>  File containing the local admin code or #222 break-glass token, or `-` for stdin
+      --json                   Print result as JSON
+  -h, --help                   Print help
+```
+
+## `pal agent cache`
+
+```text
+Manage local agent caches (mutating; audited)
+
+Usage: pal agent cache <COMMAND>
+
+Commands:
+  flush  Flush hash and/or catalog caches (mutating; audited)
+  help   Print this message or the help of the given subcommand(s)
+
+Options:
+  -h, --help  Print help
+```
+
+## `pal agent cache flush`
+
+```text
+Flush hash and/or catalog caches (mutating; audited)
+
+Usage: pal agent cache flush [OPTIONS]
+
+Options:
+      --hash                   Flush the file hash cache
+      --catalog                Flush the catalog index cache
+      --auth-code-file <PATH>  File containing the local admin code or #222 break-glass token, or `-` for stdin
+      --json                   Print result as JSON
+  -h, --help                   Print help
+```
+
+## `pal agent loglevel`
+
+```text
+Temporarily adjust agent log verbosity with bounded auto-expiry (mutating; audited)
+
+Usage: pal agent loglevel [OPTIONS] <LEVEL>
+
+Arguments:
+  <LEVEL>  Target log level [possible values: error, warn, info, debug, trace]
+
+Options:
+      --subsystem <SUBSYSTEM>  Optional subsystem scope (omit for global)
+      --duration <DURATION>    Override duration in seconds (default 3600 = 1 h, maximum 86400 = 24 h) [default: 3600]
+      --auth-code-file <PATH>  File containing the local admin code or #222 break-glass token, or `-` for stdin
+      --json                   Print result as JSON
+  -h, --help                   Print help
+```
+
+## `pal agent diag`
+
+```text
+Collect redacted and encrypted diagnostics support bundles (mutating; audited)
+
+Usage: pal agent diag <COMMAND>
+
+Commands:
+  collect  Collect a redacted support bundle (encrypted via --encrypt-key or --password-file)
+  help     Print this message or the help of the given subcommand(s)
+
+Options:
+  -h, --help  Print help
+```
+
+## `pal agent diag collect`
+
+```text
+Collect a redacted support bundle (encrypted via --encrypt-key or --password-file)
+
+Usage: pal agent diag collect [OPTIONS]
+
+Options:
+      --out <PATH>             Output bundle file or directory path (when writing locally)
+      --etl                    Capture a short ETL trace of the agent's own provider
+      --duration <DURATION>    ETL capture duration in seconds (default 60, maximum 600 = 10 min) [default: 60]
+      --encrypt-key <PATH>     Path to the tenant X25519 support public key file
+      --password-file <PATH>   Path to a passphrase file (>= 12 chars) or `-` to read from stdin (never pass secrets inline)
+      --include-policy         Include policy rule bodies in addition to version metadata
+      --no-redact-pii          Disable PII pseudonymisation (secrets are still always redacted)
+      --auth-code-file <PATH>  File containing the local admin code or #222 break-glass token, or `-` for stdin
+      --config <CONFIG>        Agent install-time configuration file for local collection
+      --json                   Print result as JSON
+  -h, --help                   Print help
+```
+
+## `pal agent service`
+
+```text
+Control the local agent service (mutating; audited)
+
+Usage: pal agent service <COMMAND>
+
+Commands:
+  restart  Request an audited restart of the endpoint agent service (mutating; audited)
+  help     Print this message or the help of the given subcommand(s)
+
+Options:
+  -h, --help  Print help
+```
+
+## `pal agent service restart`
+
+```text
+Request an audited restart of the endpoint agent service (mutating; audited)
+
+Usage: pal agent service restart [OPTIONS]
+
+Options:
+      --auth-code-file <PATH>  File containing the local admin code or #222 break-glass token, or `-` for stdin
+      --json                   Print result as JSON
+  -h, --help                   Print help
+```
+
+## `pal agent groups`
+
+```text
+Manage cached AD/local group memberships (mutating; audited)
+
+Usage: pal agent groups <COMMAND>
+
+Commands:
+  refresh  Refresh cached AD and local group memberships (mutating; audited)
+  help     Print this message or the help of the given subcommand(s)
+
+Options:
+  -h, --help  Print help
+```
+
+## `pal agent groups refresh`
+
+```text
+Refresh cached AD and local group memberships (mutating; audited)
+
+Usage: pal agent groups refresh [OPTIONS]
+
+Options:
+      --auth-code-file <PATH>  File containing the local admin code or #222 break-glass token, or `-` for stdin
+      --json                   Print result as JSON
+  -h, --help                   Print help
 ```
 
 ## `pal explain`

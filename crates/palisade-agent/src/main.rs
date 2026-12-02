@@ -37,6 +37,7 @@ fn main() -> ExitCode {
         Mode::Simulate => simulate(&args),
         Mode::Status => status(args.json),
         Mode::ShowConfig => show_config(&args),
+        Mode::Selftest => selftest_cmd(&args),
         Mode::Explain | Mode::ExplainPid(_) => explain_cmd(&args),
         Mode::PolicyImport => policy_import_cmd(&args),
         Mode::SupportBundle => support_bundle(&args),
@@ -263,9 +264,49 @@ fn policy_import_cmd(args: &cli::Args) -> ExitCode {
     }
 }
 
-/// `--support-bundle <dir>`: writes a redacted support bundle.
+/// `--selftest`: runs the 7-check self-test suite (#67).
+fn selftest_cmd(args: &cli::Args) -> ExitCode {
+    use palisade_agent::{admin, health, health::selftest, platform::SystemClock};
+    use palisade_proto::events::Timestamp;
+    let config = match admin_config(args) {
+        Ok(loaded) => loaded.config,
+        Err(code) => return code,
+    };
+    let now = Timestamp::from_unix_micros(admin::now_micros()).unwrap_or(Timestamp::MIN);
+    let data_dir = health::data_dir(|k| std::env::var(k).ok());
+    let cache = admin::open_configured_policy_cache(data_dir.as_deref(), now, &config)
+        .ok()
+        .map(std::sync::Arc::new);
+    let probe = selftest::LocalSelftestProbe::offline(
+        cache,
+        data_dir,
+        std::env::var("PALISADE_SERVER").ok(),
+    );
+    let report = selftest::run(&probe, &SystemClock);
+    if args.json {
+        match report.render_json() {
+            Ok(json) => println!("{json}"),
+            Err(e) => {
+                eprintln!("palisade-agent: {e}");
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        print!("{}", report.render_text());
+    }
+    ExitCode::from(report.exit_code())
+}
+
+/// `--support-bundle <path>`: writes a redacted directory or encrypted support bundle (#67).
 fn support_bundle(args: &cli::Args) -> ExitCode {
-    use palisade_agent::admin::{BundleInputs, support_bundle};
+    use palisade_agent::admin::{
+        BundleInputs,
+        bundle_collect::{
+            BundleEncryption, EncryptedBundleOptions, LocalPlatformCollector,
+            collect_encrypted_bundle,
+        },
+        support_bundle,
+    };
     let loaded = match admin_config(args) {
         Ok(l) => l,
         Err(code) => return code,
@@ -273,12 +314,77 @@ fn support_bundle(args: &cli::Args) -> ExitCode {
     let Some(out) = &args.bundle else {
         return ExitCode::from(2);
     };
+    let data_dir = palisade_agent::health::data_dir(|k| std::env::var(k).ok());
     let inputs = BundleInputs {
         loaded: &loaded,
-        data_dir: palisade_agent::health::data_dir(|k| std::env::var(k).ok()),
+        data_dir: data_dir.clone(),
         log_dir: palisade_agent::config::log_dir().ok().flatten(),
         log_files: loaded.config.log_files.files,
     };
+    if args.encrypt_key.is_some() || args.password_file.is_some() {
+        let encryption = if let Some(key_path) = &args.encrypt_key {
+            match std::fs::read_to_string(key_path)
+                .map_err(|e| format!("cannot read {}: {e}", key_path.display()))
+                .and_then(|txt| {
+                    palisade_proto::support_bundle::SupportPublicKey::parse_text(&txt)
+                        .map_err(|e| e.to_string())
+                }) {
+                Ok(pk) => BundleEncryption::PublicKey(pk),
+                Err(e) => {
+                    eprintln!("palisade-agent: {e}");
+                    return ExitCode::FAILURE;
+                }
+            }
+        } else if let Some(pass_path) = &args.password_file {
+            match read_secret_from_file_or_stdin(pass_path) {
+                Ok(pass) => BundleEncryption::Passphrase(pass),
+                Err(e) => {
+                    eprintln!("palisade-agent: {e}");
+                    return ExitCode::FAILURE;
+                }
+            }
+        } else {
+            return ExitCode::from(2);
+        };
+        let options = EncryptedBundleOptions {
+            include_policy: args.include_policy,
+            redact_pii: !args.no_redact_pii,
+            include_etl: args.etl,
+            etl_duration_secs: args.duration_secs.unwrap_or(60),
+            encryption,
+            max_bytes: palisade_agent::admin::MAX_SUPPORT_BUNDLE_BYTES,
+        };
+        let collector = LocalPlatformCollector { data_dir };
+        match collect_encrypted_bundle(
+            &inputs,
+            &collector,
+            &options,
+            &palisade_agent::platform::SystemClock,
+            |k| std::env::var(k).ok(),
+        ) {
+            Ok(collected) => {
+                if let Err(e) = std::fs::write(out, &collected.bytes) {
+                    eprintln!("palisade-agent: cannot write {}: {e}", out.display());
+                    return ExitCode::FAILURE;
+                }
+                println!(
+                    "palisade-agent: wrote encrypted bundle ({} bytes, {} files, sha256={}) to {}",
+                    collected.bytes.len(),
+                    collected.files.len(),
+                    collected.sha256,
+                    out.display()
+                );
+                for s in &collected.skipped {
+                    println!("  skipped {s}");
+                }
+                return ExitCode::SUCCESS;
+            }
+            Err(e) => {
+                eprintln!("palisade-agent: {e}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
     match support_bundle(out, &inputs, |k| std::env::var(k).ok()) {
         Ok(bundle) => {
             println!(
@@ -296,6 +402,27 @@ fn support_bundle(args: &cli::Args) -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+fn read_secret_from_file_or_stdin(
+    path: &std::path::Path,
+) -> Result<zeroize::Zeroizing<String>, String> {
+    use std::io::Read as _;
+    let mut raw = zeroize::Zeroizing::new(String::new());
+    if path == std::path::Path::new("-") {
+        std::io::stdin()
+            .take(4096)
+            .read_to_string(&mut raw)
+            .map_err(|e| format!("cannot read passphrase from stdin: {e}"))?;
+    } else {
+        let file = std::fs::File::open(path)
+            .map_err(|e| format!("cannot open {}: {e}", path.display()))?;
+        file.take(4096)
+            .read_to_string(&mut raw)
+            .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    }
+    let trimmed = raw.trim_end_matches(['\r', '\n']).to_owned();
+    Ok(zeroize::Zeroizing::new(trimmed))
 }
 
 /// `--stash-enroll-token=<token>`: the installer stores the token.

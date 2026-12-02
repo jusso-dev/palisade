@@ -574,6 +574,14 @@ pub struct CheckIn {
     /// check-in without it reads as before.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<health::HealthDetail>,
+    /// Monotonic version of [`Self::detail`] when sending a full health
+    /// snapshot, anchoring subsequent [`Self::health_delta`] updates (#67).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub health_version: Option<u64>,
+    /// Compact delta-only health update sent instead of [`Self::detail`] after
+    /// the first full check-in (#67).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub health_delta: Option<health::HealthDelta>,
     /// 16-byte unlock token nonces whose revocation this device has recorded
     /// in its protected tamper state and is confirming back to the server
     /// (#222). Left out when empty.
@@ -645,6 +653,11 @@ pub struct CheckInResponse {
     /// Left out when no update is offered.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub update_offer: Option<crate::update::UpdateOffer>,
+    /// When `true`, the server asks the agent to send a full [`CheckIn::detail`]
+    /// on the next check-in rather than a delta (for example after a server
+    /// restart or delta version mismatch, #67).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub resync_health: bool,
 }
 
 impl CheckInResponse {

@@ -354,8 +354,26 @@ impl CommsSubsystem {
         if let Some(uploader) = &self.event_uploader {
             uploader.attach(ctx.client.clone(), tokio::runtime::Handle::current());
         }
-        if let (Some(repo), Some(files)) = (ctx.repo.as_mut(), self.files.clone()) {
-            repo.set_files(Box::new(files));
+        if let Some(repo) = ctx.repo.as_mut() {
+            if let Some(files) = self.files.clone() {
+                repo.set_files(Box::new(files));
+            }
+            let loaded = crate::config::load(None).unwrap_or(crate::config::LoadedConfig {
+                config: crate::config::AgentConfig::default(),
+                source: None,
+            });
+            let data_dir = Some(self.config.data_dir.clone());
+            let log_dir = crate::config::log_dir().ok().flatten();
+            let collector = Arc::new(
+                crate::admin::bundle_collect::AgentDiagnosticsCollector::new(
+                    loaded,
+                    data_dir.clone(),
+                    log_dir,
+                    Arc::new(crate::admin::bundle_collect::LocalPlatformCollector { data_dir }),
+                    Arc::clone(&self.clock),
+                ),
+            );
+            repo.set_diagnostics(collector);
         }
         if let Some(source) = self.inventory.clone() {
             // Seed a fresh monotonic generation from the current clock so a

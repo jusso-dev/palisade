@@ -163,6 +163,12 @@ pub struct CheckInContext {
     /// Unlock-token revocation nonces applied locally and awaiting confirmation
     /// to the server on the next check-in (#222).
     pub pending_revocation_acks: Vec<[u8; 16]>,
+    /// Last redacted full [`palisade_proto::comms::health::HealthDetail`] and
+    /// monotonic version acknowledged by the server, enabling delta-only
+    /// health check-ins (#67).
+    pub(super) last_health_sent: Option<(u64, palisade_proto::comms::health::HealthDetail)>,
+    /// Set when the server asks for a full health resync (`CheckInResponse::resync_health`).
+    pub(super) force_full_health: bool,
 }
 
 /// Whether the primary connection is cellular, which is the only metered
@@ -225,7 +231,15 @@ impl CheckInContext {
         (settings, paused)
     }
 
-    fn report(&self, now: Timestamp, minimal: bool, paused: bool) -> Option<CheckIn> {
+    fn report(
+        &self,
+        now: Timestamp,
+        minimal: bool,
+        paused: bool,
+    ) -> Option<(
+        CheckIn,
+        Option<(u64, palisade_proto::comms::health::HealthDetail)>,
+    )> {
         use palisade_proto::events::IpAddress;
         let ips = if minimal {
             Vec::new()
@@ -268,7 +282,33 @@ impl CheckInContext {
                 .collect(),
         )
         .unwrap_or_default();
-        Some(CheckIn {
+        // Keep reporting the coarse health even if redaction failed.
+        // Raw subsystem messages never leave the agent on either transport.
+        let redacted_detail = detail.filter(|_| !minimal).and_then(|d| {
+            crate::admin::health_redactor()
+                .ok()
+                .map(|r| crate::admin::redact_health_detail(r, &d))
+        });
+        let (wire_detail, health_version, health_delta, next_health_state) = match redacted_detail {
+            Some(current) => match (&self.last_health_sent, self.force_full_health) {
+                (Some((prev_ver, prev_detail)), false) => {
+                    let delta = prev_detail.diff(&current, *prev_ver);
+                    let next_ver = delta.version;
+                    (None, None, Some(delta), Some((next_ver, current)))
+                }
+                (prev, _) => {
+                    let next_ver = prev.as_ref().map_or(1, |(v, _)| v.saturating_add(1));
+                    (
+                        Some(current.clone()),
+                        Some(next_ver),
+                        None,
+                        Some((next_ver, current)),
+                    )
+                }
+            },
+            None => (None, None, None, None),
+        };
+        let check_in = CheckIn {
             agent_version: Text::new(env!("CARGO_PKG_VERSION")).ok()?,
             os_build: self
                 .environment
@@ -304,20 +344,17 @@ impl CheckInContext {
             } else {
                 self.repo.as_ref().map(RepoSync::identity_room)
             },
-            // Keep reporting the coarse health even if redaction failed.
-            // Raw subsystem messages never leave the agent on either transport.
-            detail: detail.filter(|_| !minimal).and_then(|d| {
-                crate::admin::health_redactor()
-                    .ok()
-                    .map(|r| crate::admin::redact_health_detail(r, &d))
-            }),
+            detail: wire_detail,
+            health_version,
+            health_delta,
             confirmed_unlock_revocations,
             // Leave `arch` unset until check-in consumes `update_offer` and sends
             // `update_report`, so the server does not reserve rollout capacity for
             // agents that cannot yet act on offers (#66).
             arch: None,
             update_report: None,
-        })
+        };
+        Some((check_in, next_health_state))
     }
 
     /// Runs one check-in round at trusted time `now`.
@@ -351,10 +388,13 @@ impl CheckInContext {
             .pending_revocation_acks
             .len()
             .min(MAX_UNLOCK_REVOCATIONS);
-        let Some(body) = self
-            .report(now, minimal, paused)
-            .and_then(|r| serde_json::to_vec(&r).ok())
-        else {
+        let Some((report_msg, next_health_state)) = self.report(now, minimal, paused) else {
+            return Round::Retry {
+                reason: "the check-in report could not be built".to_owned(),
+                after: None,
+            };
+        };
+        let Ok(body) = serde_json::to_vec(&report_msg) else {
             return Round::Retry {
                 reason: "the check-in report could not be built".to_owned(),
                 after: None,
@@ -409,6 +449,13 @@ impl CheckInContext {
         self.clock_skew = skew > 300_000_000;
         if sent_acks > 0 {
             self.pending_revocation_acks.drain(..sent_acks);
+        }
+        if let Some(health_state) = next_health_state {
+            self.last_health_sent = Some(health_state);
+            self.force_full_health = false;
+        }
+        if reply.resync_health {
+            self.force_full_health = true;
         }
         // The reply came over mTLS from the pinned server (ADR 0015), so its
         // time anchors trusted time (ADR 0018).

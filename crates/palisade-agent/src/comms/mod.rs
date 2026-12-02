@@ -363,6 +363,8 @@ fn context_with_environment(
         guard: None,
         on_server_time: None,
         pending_revocation_acks: Vec::new(),
+        last_health_sent: None,
+        force_full_health: false,
     })
 }
 

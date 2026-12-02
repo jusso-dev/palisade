@@ -24,6 +24,7 @@ pub mod eval;
 pub mod kernel;
 pub mod monitor;
 pub mod output;
+pub mod recovery;
 pub mod tree;
 #[cfg(windows)]
 pub mod windows;

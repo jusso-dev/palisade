@@ -12,9 +12,10 @@ use std::time::Duration;
 
 use palisade_core::platform::Clock;
 use palisade_proto::comms::HealthSummary;
-use palisade_proto::comms::health::{HealthDetail, ProtectionStatus};
+use palisade_proto::comms::health::{HealthDetail, ProtectionStatus, SelftestSummary};
 use tokio::sync::Notify;
 
+use super::selftest::{DAILY_SELFTEST_INTERVAL, SelftestProbe, SelftestReport};
 use super::{Snapshot, detail, policy_facts, write_snapshot};
 use crate::policy_cache::PolicyCache;
 use crate::subsystem::{BoxFuture, Criticality, Subsystem, SubsystemContext, SubsystemError};
@@ -31,6 +32,8 @@ pub struct HealthSubsystem {
     dir: Option<PathBuf>,
     nudge: Arc<Notify>,
     last: Mutex<Option<HealthDetail>>,
+    selftest_probe: Option<Arc<dyn SelftestProbe>>,
+    last_selftest: Mutex<Option<SelftestSummary>>,
 }
 
 impl std::fmt::Debug for HealthSubsystem {
@@ -86,7 +89,39 @@ impl HealthSubsystem {
             dir,
             nudge,
             last: Mutex::new(None),
+            selftest_probe: None,
+            last_selftest: Mutex::new(None),
         }
+    }
+
+    /// Attaches a [`SelftestProbe`] executed on the daily schedule
+    /// ([`DAILY_SELFTEST_INTERVAL`]) and on demand via [`Self::run_selftest`].
+    #[must_use]
+    pub fn with_selftest_probe(mut self, probe: Arc<dyn SelftestProbe>) -> Self {
+        self.selftest_probe = Some(probe);
+        self
+    }
+
+    /// Runs the configured self-test probe immediately and records its
+    /// summary into the health model. Returns `None` if no probe is configured.
+    pub fn run_selftest(&self) -> Option<SelftestReport> {
+        let probe = self.selftest_probe.as_ref()?;
+        let report = super::selftest::run(probe.as_ref(), self.clock.as_ref());
+        let summary = report.to_summary();
+        *self
+            .last_selftest
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(summary);
+        Some(report)
+    }
+
+    /// The latest recorded self-test summary, if any.
+    #[must_use]
+    pub fn last_selftest(&self) -> Option<SelftestSummary> {
+        self.last_selftest
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     #[cfg(windows)]
@@ -114,6 +149,10 @@ impl HealthSubsystem {
         #[cfg(windows)]
         let next = HealthDetail {
             native_policies: self.native.as_ref().and_then(|p| p.current()),
+            ..next
+        };
+        let next = HealthDetail {
+            selftest: self.last_selftest(),
             ..next
         };
         let previous = self
@@ -172,9 +211,21 @@ impl Subsystem for HealthSubsystem {
             ctx.set_ready();
             let mut ticks = tokio::time::interval(CHECK_INTERVAL);
             ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            let mut daily_selftest = tokio::time::interval(DAILY_SELFTEST_INTERVAL);
+            daily_selftest.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            // Defer the first automatic self-test until after the initial interval,
+            // or run on demand via `run_selftest()`.
+            daily_selftest.tick().await;
             loop {
                 tokio::select! {
                     _ = ctx.stopped() => return Ok(()),
+                    _ = daily_selftest.tick(), if self.selftest_probe.is_some() => {
+                        let this = Arc::clone(&self);
+                        let _ = tokio::task::spawn_blocking(move || this.run_selftest()).await;
+                        if let Some(report) = ctx.health_report() {
+                            self.check(&report);
+                        }
+                    }
                     _ = ticks.tick() => {
                         #[cfg(windows)]
                         if let Some(probe) = &self.native {

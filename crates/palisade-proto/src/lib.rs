@@ -13,5 +13,6 @@ pub mod pki;
 pub mod policy_bundle;
 pub mod secrets;
 pub mod sntp;
+pub mod support_bundle;
 pub mod syslog;
 pub mod update;

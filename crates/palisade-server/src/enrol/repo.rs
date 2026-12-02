@@ -177,12 +177,31 @@ pub trait FileRepository: Send + Sync + std::fmt::Debug {
 
     /// The verified contents of `sha256`, if a device uploaded them.
     fn file(&self, tenant: TenantId, sha256: &Sha256Hex) -> Option<Arc<[u8]>>;
+
+    /// The verified encrypted support bundle uploaded for `request_id` (#67).
+    fn diagnostics_bundle(
+        &self,
+        tenant: TenantId,
+        request_id: palisade_proto::events::Uuid7,
+    ) -> Option<Arc<[u8]>> {
+        let _ = (tenant, request_id);
+        None
+    }
 }
 
 #[derive(Debug)]
 struct Upload {
     device: HostId,
     request: FileRequest,
+    total: Option<u64>,
+    bytes: Vec<u8>,
+}
+
+#[derive(Debug)]
+struct DiagnosticsUpload {
+    device: HostId,
+    request: palisade_proto::comms::repo::DiagnosticsRequest,
+    sha256: Option<Sha256Hex>,
     total: Option<u64>,
     bytes: Vec<u8>,
 }
@@ -195,6 +214,8 @@ struct RepoState {
     observations: BTreeMap<(TenantId, HostId, Sha256Hex), Observation>,
     commands: BTreeMap<(TenantId, HostId), VecDeque<Command>>,
     uploads: BTreeMap<(TenantId, palisade_proto::events::Uuid7), Upload>,
+    diagnostics_uploads: BTreeMap<(TenantId, palisade_proto::events::Uuid7), DiagnosticsUpload>,
+    diagnostics_bundles: BTreeMap<(TenantId, palisade_proto::events::Uuid7), Arc<[u8]>>,
     /// Finished requests, so a retried final chunk whose reply was lost
     /// gets the same answer: (device, the final reply).
     receipts: BTreeMap<(TenantId, palisade_proto::events::Uuid7), (HostId, ChunkReply)>,
@@ -265,6 +286,29 @@ impl RepoState {
                     bytes: Vec::new(),
                 },
             );
+        } else if let Command::CollectDiagnostics(request) = &command {
+            let queued = self
+                .commands
+                .get(&(tenant, device))
+                .is_some_and(|q| q.iter().any(|c| c.id() == request.id));
+            if queued
+                && self
+                    .diagnostics_uploads
+                    .get(&(tenant, request.id))
+                    .is_some_and(|u| u.device == device)
+            {
+                return;
+            }
+            self.diagnostics_uploads.insert(
+                (tenant, request.id),
+                DiagnosticsUpload {
+                    device,
+                    request: request.clone(),
+                    sha256: None,
+                    total: None,
+                    bytes: Vec::new(),
+                },
+            );
         }
         let queue = self.commands.entry((tenant, device)).or_default();
         let dropped = if queue.len() >= MAX_QUEUED {
@@ -279,11 +323,17 @@ impl RepoState {
         }
     }
 
-    /// Forgets the upload state of a file command that will never be
+    /// Forgets the upload state of a file or diagnostics command that will never be
     /// delivered.
     fn drop_command(&mut self, tenant: TenantId, command: &Command) {
-        if let Command::UploadFile(r) = command {
-            self.uploads.remove(&(tenant, r.id));
+        match command {
+            Command::UploadFile(r) => {
+                self.uploads.remove(&(tenant, r.id));
+            }
+            Command::CollectDiagnostics(r) => {
+                self.diagnostics_uploads.remove(&(tenant, r.id));
+            }
+            Command::RequestIdentity { .. } | Command::ResetUploaded { .. } => {}
         }
     }
 }
@@ -569,9 +619,73 @@ impl FileRepository for MemoryRepository {
         if let Some((owner, reply)) = s.receipts.get(&key)
             && *owner == device
             && !s.uploads.contains_key(&key)
+            && !s.diagnostics_uploads.contains_key(&key)
         {
             // A retry after the final reply was lost.
             return Ok(*reply);
+        }
+        if let Some(diag) = s
+            .diagnostics_uploads
+            .get_mut(&key)
+            .filter(|u| u.device == device)
+        {
+            let limit = diag.request.size_limit();
+            if diag.sha256.is_some_and(|h| h != chunk.sha256)
+                || chunk.total_size > limit
+                || diag.total.is_some_and(|t| t != chunk.total_size)
+            {
+                return Err(ChunkError::Invalid);
+            }
+            let data = chunk.data.as_bytes();
+            let end = chunk
+                .offset
+                .checked_add(u64::try_from(data.len()).map_err(|_| ChunkError::Invalid)?)
+                .ok_or(ChunkError::Invalid)?;
+            if end > chunk.total_size {
+                return Err(ChunkError::Invalid);
+            }
+            diag.sha256 = Some(chunk.sha256);
+            diag.total = Some(chunk.total_size);
+            let held = u64::try_from(diag.bytes.len()).map_err(|_| ChunkError::Invalid)?;
+            if chunk.offset == held && !data.is_empty() {
+                diag.bytes.extend_from_slice(data);
+            }
+            let held = u64::try_from(diag.bytes.len()).map_err(|_| ChunkError::Invalid)?;
+            if held < chunk.total_size {
+                return Ok(ChunkReply {
+                    next_offset: held,
+                    state: UploadState::Partial,
+                });
+            }
+            let Some(done) = s.diagnostics_uploads.remove(&key) else {
+                return Err(ChunkError::UnknownRequest);
+            };
+            let reply = if done
+                .sha256
+                .is_some_and(|expected| repo::content_sha256(&done.bytes) == expected)
+            {
+                s.diagnostics_bundles
+                    .insert((tenant, done.request.id), Arc::from(done.bytes));
+                ChunkReply {
+                    next_offset: held,
+                    state: UploadState::Verified,
+                }
+            } else {
+                ChunkReply {
+                    next_offset: held,
+                    state: UploadState::HashMismatch,
+                }
+            };
+            if s.receipts.insert(key, (device, reply)).is_none() {
+                s.receipt_order.push_back(key);
+            }
+            while s.receipts.len() > MAX_RECEIPTS {
+                let Some(oldest) = s.receipt_order.pop_front() else {
+                    break;
+                };
+                s.receipts.remove(&oldest);
+            }
+            return Ok(reply);
         }
         let upload = s
             .uploads
@@ -646,6 +760,13 @@ impl FileRepository for MemoryRepository {
         let key = (tenant, refused.request_id);
         if s.uploads.get(&key).is_some_and(|u| u.device == device) {
             s.uploads.remove(&key).map(|u| u.request)
+        } else if s
+            .diagnostics_uploads
+            .get(&key)
+            .is_some_and(|u| u.device == device)
+        {
+            s.diagnostics_uploads.remove(&key);
+            None
         } else {
             None
         }
@@ -665,6 +786,17 @@ impl FileRepository for MemoryRepository {
 
     fn file(&self, tenant: TenantId, sha256: &Sha256Hex) -> Option<Arc<[u8]>> {
         self.lock().files.get(&(tenant, *sha256)).cloned()
+    }
+
+    fn diagnostics_bundle(
+        &self,
+        tenant: TenantId,
+        request_id: palisade_proto::events::Uuid7,
+    ) -> Option<Arc<[u8]>> {
+        self.lock()
+            .diagnostics_bundles
+            .get(&(tenant, request_id))
+            .cloned()
     }
 }
 
@@ -1613,5 +1745,99 @@ mod tests {
         let got = repo.take_commands(tenant(), device(1), 64, COMMAND_BUDGET, 64);
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].id(), big_id(total - 1));
+    }
+
+    #[test]
+    fn collect_diagnostics_uploads_encrypted_bundle_over_chunked_repo_seam() {
+        use palisade_proto::comms::repo::{DiagnosticsRequest, UploadState};
+        use palisade_proto::support_bundle::{
+            MAX_BUNDLE_BYTES, SupportSecretKey, ZipEntry, build_zip, open_zip_with_secret_key,
+            read_zip, seal_zip_for_public_key,
+        };
+
+        let sk = SupportSecretKey::from_bytes([0x42; 32]);
+        let pk = sk.public_key();
+
+        let repo = MemoryRepository::default();
+        let req_id = id(77);
+        let diag = DiagnosticsRequest {
+            id: req_id,
+            include_etl: false,
+            etl_duration_s: 60,
+            include_policy: false,
+            redact_pii: true,
+            support_public_key: Some(Base64::new(pk.as_bytes().to_vec()).unwrap()),
+            max_size: 2 * 1024 * 1024,
+            reason: Text::new("investigate etw degradation").unwrap(),
+            requested_by: Text::new("admin@example.com").unwrap(),
+        };
+        repo.queue_command(tenant(), device(1), Command::CollectDiagnostics(diag));
+        let delivered = repo.take_commands(tenant(), device(1), 16, COMMAND_BUDGET, 16);
+        assert_eq!(delivered.len(), 1);
+        assert_eq!(delivered[0].id(), req_id);
+
+        // Agent builds an encrypted support bundle and streams it in two chunks.
+        let zip = build_zip(
+            &[ZipEntry {
+                name: "manifest.json".into(),
+                data: br#"{"schema":1}"#.to_vec(),
+            }],
+            1_800_000_000,
+            MAX_BUNDLE_BYTES,
+        )
+        .unwrap();
+        let bundle = seal_zip_for_public_key(&zip, &pk).unwrap();
+        let bundle_sha = repo::content_sha256(&bundle);
+        let split = bundle.len() / 2;
+        let total = u64::try_from(bundle.len()).unwrap();
+
+        let first = repo.put_chunk(
+            tenant(),
+            device(1),
+            &FileChunk {
+                request_id: req_id,
+                sha256: bundle_sha,
+                offset: 0,
+                total_size: total,
+                data: Base64::new(bundle[..split].to_vec()).unwrap(),
+            },
+        );
+        assert_eq!(
+            first,
+            Ok(ChunkReply {
+                next_offset: u64::try_from(split).unwrap(),
+                state: UploadState::Partial,
+            })
+        );
+
+        let second = repo.put_chunk(
+            tenant(),
+            device(1),
+            &FileChunk {
+                request_id: req_id,
+                sha256: bundle_sha,
+                offset: u64::try_from(split).unwrap(),
+                total_size: total,
+                data: Base64::new(bundle[split..].to_vec()).unwrap(),
+            },
+        );
+        assert_eq!(
+            second,
+            Ok(ChunkReply {
+                next_offset: total,
+                state: UploadState::Verified,
+            })
+        );
+
+        // Server retained the verified encrypted bundle, and the support key decrypts it.
+        let stored = repo
+            .diagnostics_bundle(tenant(), req_id)
+            .expect("diagnostics bundle stored");
+        assert_eq!(&*stored, bundle.as_slice());
+        let decrypted_zip = open_zip_with_secret_key(&stored, &sk).unwrap();
+        let entries = read_zip(&decrypted_zip, MAX_BUNDLE_BYTES).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].name, "manifest.json");
+        assert_eq!(entries[0].data, br#"{"schema":1}"#);
     }
 }

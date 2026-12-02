@@ -160,6 +160,26 @@ pub fn set_log_level(level: LogLevel) -> bool {
     true
 }
 
+/// Temporarily raises the agent log level (globally or for one subsystem) for
+/// `duration_secs` (clamped to `1..=86400`), reverting automatically at expiry (#67).
+pub fn set_temporary_log_level(
+    level: LogLevel,
+    subsystem: Option<String>,
+    duration_secs: u32,
+) -> bool {
+    let Some(handle) = LOG_LEVEL.get() else {
+        return false;
+    };
+    let duration = Duration::from_secs(u64::from(duration_secs.clamp(1, 86_400)));
+    let _ = handle.set_temporary_override(
+        level_filter(level),
+        subsystem,
+        duration,
+        std::time::Instant::now(),
+    );
+    true
+}
+
 /// Routes panics to the log, with a backtrace. Panics inside subsystem tasks
 /// are then contained by the supervisor; this only records them.
 pub fn install_panic_hook() {
@@ -511,12 +531,18 @@ fn with_events(
         Arc::clone(&cache),
     ));
     let nudge = Arc::new(tokio::sync::Notify::new());
+    let selftest_probe = Arc::new(crate::health::selftest::LocalSelftestProbe::offline(
+        Some(Arc::clone(&cache)),
+        data_dir.clone(),
+        std::env::var("PALISADE_SERVER").ok(),
+    ));
     let health = crate::health::subsystem::HealthSubsystem::new(
         Some(Arc::clone(&cache)),
         Arc::new(SystemClock),
         data_dir,
         Arc::clone(&nudge),
-    );
+    )
+    .with_selftest_probe(selftest_probe);
     #[cfg(windows)]
     let health = health.with_native(native.clone());
     let health = Arc::new(health);

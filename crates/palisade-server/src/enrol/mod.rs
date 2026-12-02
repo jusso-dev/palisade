@@ -717,20 +717,24 @@ async fn check_in(
         .and_then(comms::ImageOrigin::parse);
     // Health is diagnostic. Bound the wait even when the database stops
     // replying; the next full check-in carries current diagnostics again.
-    let health_write = svc.health().record(
+    let health_write = svc.health().record_checkin(
         device.tenant,
         device.device,
         now,
         report.health,
         report.detail.as_ref(),
+        report.health_version,
+        report.health_delta.as_ref(),
     );
-    if !matches!(
-        tokio::time::timeout(std::time::Duration::from_secs(1), health_write).await,
-        Ok(Ok(()))
-    ) {
-        tracing::warn!(event = "agent.health_write_failed", device = %device.device.0,
-            "could not store the check-in health report");
-    }
+    let resync_health =
+        match tokio::time::timeout(std::time::Duration::from_secs(1), health_write).await {
+            Ok(Ok(needs_resync)) => needs_resync,
+            _ => {
+                tracing::warn!(event = "agent.health_write_failed", device = %device.device.0,
+                "could not store the check-in health report");
+                false
+            }
+        };
     svc.store.touch_with_origin(device.device, now, origin);
     tracing::info!(
         event = "agent.checkin",
@@ -834,6 +838,7 @@ async fn check_in(
         commands: BoundedVec::new(commands).unwrap_or_default(),
         revoked_unlock_nonces,
         update_offer,
+        resync_health,
     });
     response
         .headers_mut()
