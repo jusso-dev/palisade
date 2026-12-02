@@ -49,8 +49,7 @@ fn ver(s: &str) -> AgentVersion {
 
 fn device_state() -> DeviceState {
     DeviceState {
-        day: 1,
-        hour: 10,
+        local_time: Some((1, 10)),
         free_disk: 10 * 1024 * 1024,
         battery_pct: Some(90),
         on_mains: true,

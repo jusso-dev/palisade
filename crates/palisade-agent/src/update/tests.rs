@@ -84,8 +84,7 @@ fn device(n: u32) -> HostId {
 
 fn state() -> DeviceState {
     DeviceState {
-        day: 2,
-        hour: 3,
+        local_time: Some((2, 3)),
         free_disk: 1 << 30,
         battery_pct: None,
         on_mains: true,
@@ -248,11 +247,25 @@ fn preflight_checks_windows_power_reboot_and_quiet_time() {
     }];
     assert_eq!(preflight(&policy, &st, 100), Ok(()));
     assert_eq!(
-        preflight(&policy, &DeviceState { hour: 9, ..st }, 100),
+        preflight(
+            &policy,
+            &DeviceState {
+                local_time: Some((2, 9)),
+                ..st
+            },
+            100
+        ),
         Err(Blocked::OutsideWindow)
     );
     assert_eq!(
-        preflight(&policy, &DeviceState { day: 5, ..st }, 100),
+        preflight(
+            &policy,
+            &DeviceState {
+                local_time: Some((5, 3)),
+                ..st
+            },
+            100
+        ),
         Err(Blocked::OutsideWindow)
     );
     let battery = DeviceState {
@@ -307,6 +320,61 @@ fn preflight_checks_windows_power_reboot_and_quiet_time() {
         Blocked::Refused(UpdateError::Expired),
     ] {
         assert!(!b.to_string().is_empty());
+    }
+}
+
+#[test]
+fn unknown_local_time_blocks_only_windowed_updates() {
+    let mut policy = auto();
+    let unknown = DeviceState {
+        local_time: None,
+        ..state()
+    };
+    assert_eq!(preflight(&policy, &unknown, 100), Ok(()));
+    policy.windows.push(Window {
+        days: 0x7f,
+        start_hour: 23,
+        end_hour: 2,
+    });
+    assert_eq!(
+        preflight(&policy, &unknown, 100),
+        Err(Blocked::OutsideWindow)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn default_probe_uses_device_zone_at_each_instant() {
+    // Each child owns its TZ. Parallel tests keep their own device zone.
+    const CHILD: &str = "PALISADE_TEST_DEVICE_ZONE";
+    if std::env::var_os(CHILD).is_none() {
+        for zone in ["Australia/Sydney", "Unknown/Palisade", "Etc/Unknown"] {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "update::tests::default_probe_uses_device_zone_at_each_instant",
+                ])
+                .env(CHILD, "1")
+                .env("TZ", zone)
+                .status()
+                .unwrap();
+            assert!(status.success(), "{zone}");
+        }
+        return;
+    }
+
+    let known = std::env::var("TZ").unwrap() == "Australia/Sydney";
+    for (instant, hour) in [
+        // Sunday 02:00 repeats in autumn.
+        ("2026-04-04T15:00:00Z", 2),
+        ("2026-04-04T16:00:00Z", 2),
+        // Saturday UTC becomes Sunday locally. Spring skips from 01:59 to 03:00.
+        ("2026-10-03T15:59:59.999999Z", 1),
+        ("2026-10-03T16:00:00Z", 3),
+    ] {
+        let at = Timestamp::parse_utc(instant).unwrap();
+        let state = DefaultDeviceProbe.probe(Path::new("."), at);
+        assert_eq!(state.local_time, known.then_some((6, hour)), "{instant}");
     }
 }
 
@@ -1949,7 +2017,10 @@ fn policy_delivery_enforces_pinned_version_windows_adoption_delay_and_downgrade(
     assert_eq!(
         run_plan(
             &pinned_ok,
-            &DeviceState { hour: 12, ..st },
+            &DeviceState {
+                local_time: Some((2, 12)),
+                ..st
+            },
             &f,
             &signed,
             &offer("0.2.0", 100),

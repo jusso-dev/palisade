@@ -78,6 +78,10 @@ toml = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 
+# Use the system zone on portable hosts. Windows uses its dynamic time-zone API.
+[target.'cfg(not(windows))'.dependencies]
+jiff = { workspace = true, features = ["tz-system", "tzdb-zoneinfo"] }
+
 [target.'cfg(unix)'.dependencies]
 libc = { workspace = true }
 
@@ -157,6 +161,7 @@ windows-sys = { workspace = true, features = [
 ] }
 
 [dev-dependencies]
+jiff = { workspace = true }
 criterion = { workspace = true }
 # Exercise the same CONNECT state machine with synthetic tokens on every OS.
 hyper = { workspace = true, features = ["client", "http1"] }

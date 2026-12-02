@@ -75,6 +75,16 @@ async fn offer_at(
 
 #[tokio::test]
 async fn signed_update_window_and_pin_gate_installer_across_reconnect() {
+    check_signed_window(jiff::tz::TimeZone::UTC, 0).await;
+}
+
+#[tokio::test]
+async fn signed_device_local_window_gates_installer_across_reconnect() {
+    // Monday 01:00 in Kathmandu is still Sunday in UTC.
+    check_signed_window(jiff::tz::TimeZone::get("Asia/Kathmandu").unwrap(), 345).await;
+}
+
+async fn check_signed_window(zone: jiff::tz::TimeZone, offset_minutes: i64) {
     use crate::policy_cache::BoundedSink;
     use palisade_policy::scope::Weekday;
 
@@ -93,7 +103,7 @@ async fn signed_update_window_and_pin_gate_installer_across_reconnect() {
         .unwrap()
         .encode();
     let env = start_with_pki("ABCDEFGHJKMN", pki).await;
-    let dir = data_dir("update-window");
+    let dir = data_dir(&format!("update-window-{offset_minutes}"));
     let config = CommsConfig {
         data_dir: dir.clone(),
         enrol: Some(enrol_config(&env, env.server.code, env.server.pki.pin())),
@@ -120,6 +130,7 @@ async fn signed_update_window_and_pin_gate_installer_across_reconnect() {
             .unwrap()
             .with_arch(Some(Arch::X86_64))
             .with_publisher_pin(PublisherPin::by_cn("Palisade Test Installer Signer"))
+            .with_device_probe(Box::new(zone))
             .with_verifier(Box::new(clock.clone()))
             .with_installer(Box::new(Handoffs(installed.clone()))),
     );
@@ -152,12 +163,12 @@ async fn signed_update_window_and_pin_gate_installer_across_reconnect() {
             });
         },
     );
-    // Next Sunday's 23:00 UTC, within the enrolled certificates' validity.
+    // Next Sunday's 23:00 local time, within the enrolled certificates' validity.
     // Unix day 0 is Thursday, Sunday is day 3 (and every seventh day after).
     let today = now().unix_micros().div_euclid(DAY);
     let sunday = today + 1 + (3 - (today + 1)).rem_euclid(7);
     let hour = DAY / 24;
-    let open = sunday * DAY + 23 * hour;
+    let open = sunday * DAY + 23 * hour - offset_minutes * (hour / 60);
     let close = open + 2 * hour;
     let msi =
         include_bytes!("../../../../palisade-fileid/tests/fixtures/installer/product-sha256.msi");
@@ -252,7 +263,7 @@ async fn signed_update_window_and_pin_gate_installer_across_reconnect() {
     assert_eq!(clock.monotonic().0, 0, "wrong release reached verification");
 
     // Rollback and candidate verification each take one millisecond. The
-    // candidate verifier returns at exactly 01:00 UTC.
+    // candidate verifier returns at exactly 01:00 local time.
     assert!(matches!(
         offer_at(&mut ctx, &env.server, next_close - 2_000, pinned).await,
         Round::Ok { .. }

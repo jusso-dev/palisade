@@ -246,10 +246,9 @@ impl Default for UpdatePolicy {
 impl UpdatePolicy {
     fn allows_window(&self, device: &DeviceState) -> bool {
         self.windows.is_empty()
-            || self
-                .windows
-                .iter()
-                .any(|w| w.contains(device.day, device.hour))
+            || device.local_time.is_some_and(|(day, hour)| {
+                self.windows.iter().any(|window| window.contains(day, hour))
+            })
     }
 
     /// Converts signed policy `update.*` settings into runtime [`UpdatePolicy`].
@@ -317,10 +316,8 @@ impl UpdatePolicy {
 /// What the device looks like right now.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DeviceState {
-    /// Local day, 0 = Monday.
-    pub day: u8,
-    /// Local hour.
-    pub hour: u8,
+    /// Device-local (weekday, hour), Monday = 0. Unknown when projection fails.
+    pub local_time: Option<(u8, u8)>,
     /// Free bytes on the staging volume.
     pub free_disk: u64,
     /// Battery percent, `None` without a battery.

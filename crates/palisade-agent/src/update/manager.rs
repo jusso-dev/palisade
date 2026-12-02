@@ -179,28 +179,56 @@ pub trait DeviceStateProbe: Send + Sync {
     fn probe(&self, data_dir: &Path, now: Timestamp) -> DeviceState;
 }
 
-/// Portable default [`DeviceStateProbe`] deriving UTC day/hour from `now`
-/// (with no wall-clock calls) and assuming mains power when battery telemetry
-/// is unavailable.
+/// Projects the authenticated instant into the device's local zone. Assumes
+/// mains power when battery telemetry is unavailable.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct DefaultDeviceProbe;
 
+fn device_state(local_time: Option<(u8, u8)>) -> DeviceState {
+    DeviceState {
+        local_time,
+        free_disk: 1 << 30,
+        battery_pct: None,
+        on_mains: true,
+        reboot_pending: false,
+        do_not_disturb: false,
+    }
+}
+
+#[cfg(any(not(windows), test))]
+fn time_in_zone(zone: &jiff::tz::TimeZone, now: Timestamp) -> Option<(u8, u8)> {
+    // Jiff's explicit Etc/Unknown zone otherwise projects like UTC.
+    if zone.is_unknown() {
+        return None;
+    }
+    let at = jiff::Timestamp::from_microsecond(now.unix_micros()).ok()?;
+    let local = zone.to_datetime(at);
+    Some((
+        local.weekday().to_monday_zero_offset().try_into().ok()?,
+        local.hour().try_into().ok()?,
+    ))
+}
+
 impl DeviceStateProbe for DefaultDeviceProbe {
     fn probe(&self, _data_dir: &Path, now: Timestamp) -> DeviceState {
-        let secs = now.unix_micros().div_euclid(1_000_000);
-        let days_since_epoch = secs.div_euclid(86_400);
-        // 1970-01-01 was Thursday (day index 3 where Monday = 0).
-        let day = u8::try_from((days_since_epoch + 3).rem_euclid(7)).unwrap_or(0);
-        let hour = u8::try_from(secs.rem_euclid(86_400).div_euclid(3_600)).unwrap_or(0);
-        DeviceState {
-            day,
-            hour,
-            free_disk: 1 << 30,
-            battery_pct: None,
-            on_mains: true,
-            reboot_pending: false,
-            do_not_disturb: false,
-        }
+        #[cfg(windows)]
+        let local = crate::ffi::local_weekday_hour(now);
+        #[cfg(not(windows))]
+        let local = {
+            // The device zone may have changed since preflight.
+            jiff::tz::reset_system_time_zone_cache();
+            jiff::tz::TimeZone::try_system()
+                .ok()
+                .and_then(|zone| time_in_zone(&zone, now))
+        };
+        device_state(local)
+    }
+}
+
+#[cfg(test)]
+impl DeviceStateProbe for jiff::tz::TimeZone {
+    fn probe(&self, _data_dir: &Path, now: Timestamp) -> DeviceState {
+        device_state(time_in_zone(self, now))
     }
 }
 

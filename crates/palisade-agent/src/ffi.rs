@@ -25,6 +25,41 @@ pub(crate) mod proxy;
 pub(crate) mod security;
 pub(crate) mod snapshot;
 
+/// Applies the device's Windows time zone and dynamic DST rules to a UTC instant.
+pub(crate) fn local_weekday_hour(at: palisade_proto::events::Timestamp) -> Option<(u8, u8)> {
+    use crate::platform::nt::FILETIME_UNIX_EPOCH;
+    use windows_sys::Win32::Foundation::SYSTEMTIME;
+    use windows_sys::Win32::System::Time::{
+        DYNAMIC_TIME_ZONE_INFORMATION, FileTimeToSystemTime, GetDynamicTimeZoneInformation,
+        SystemTimeToTzSpecificLocalTimeEx, TIME_ZONE_ID_INVALID,
+    };
+
+    // FILETIME counts 100 ns ticks since 1601-01-01 UTC.
+    let ticks = u64::try_from(i128::from(at.unix_micros()) * 10 + FILETIME_UNIX_EPOCH).ok()?;
+    let filetime = FILETIME {
+        dwLowDateTime: u32::try_from(ticks & u64::from(u32::MAX)).ok()?,
+        dwHighDateTime: u32::try_from(ticks >> 32).ok()?,
+    };
+    let mut zone = DYNAMIC_TIME_ZONE_INFORMATION::default();
+    let mut utc = SYSTEMTIME::default();
+    let mut local = SYSTEMTIME::default();
+    // SAFETY: each buffer is live and distinct. Each output is only used
+    // after the producing call reports success.
+    unsafe {
+        if FileTimeToSystemTime(&filetime, &mut utc) == 0
+            || GetDynamicTimeZoneInformation(&mut zone) == TIME_ZONE_ID_INVALID
+            || SystemTimeToTzSpecificLocalTimeEx(&zone, &utc, &mut local) == 0
+        {
+            return None;
+        }
+    }
+    // SYSTEMTIME weekdays start on Sunday.
+    Some((
+        ((local.wDayOfWeek + 6) % 7).try_into().ok()?,
+        local.wHour.try_into().ok()?,
+    ))
+}
+
 /// Broadcasts a generic file-retrieval notice to all active interactive sessions.
 /// The notice omits paths, filenames and audit details on shared machines.
 pub(crate) fn notify_file_upload() -> bool {

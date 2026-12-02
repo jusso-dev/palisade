@@ -332,7 +332,7 @@ pub(crate) fn client_address(bytes: &[u8]) -> Option<std::net::IpAddr> {
 // ---------------------------------------------------------------------------
 
 /// 100-ns intervals from 1601-01-01 (the `FILETIME` epoch) to 1970-01-01.
-const FILETIME_UNIX_EPOCH: i128 = 116_444_736_000_000_000;
+pub(crate) const FILETIME_UNIX_EPOCH: i128 = 116_444_736_000_000_000;
 
 /// A `FILETIME` as microseconds since the Unix epoch, rounded down.
 pub(crate) fn filetime_to_utc(filetime: u64) -> UtcTime {
