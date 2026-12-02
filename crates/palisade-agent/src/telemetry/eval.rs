@@ -28,7 +28,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use palisade_core::path::VolumeMap;
-use palisade_core::platform::{Clock, IntegrityLevel as CoreIntegrityLevel, ProcessKey, UtcTime};
+use palisade_core::platform::{Clock, IntegrityLevel as CoreIntegrityLevel, ProcessKey, UserFolderResolver, UtcTime};
 use palisade_fileid::authenticode::{RevocationSet, TrustConfig, ValidityPolicy};
 use palisade_fileid::fsctx::AdminSids;
 use palisade_fileid::hash::{AlgorithmSet, FileKey, HashOptions};
@@ -56,10 +56,11 @@ use super::output::{
     start_with_ancestry,
 };
 use crate::facts::{admin_sids_from_policy, from_identity};
-use crate::learning::{LearningRecorder, Observation, Observed, PolicyView};
+use crate::learning::{FileWriteObservation, LearningRecorder, Observation, Observed, PolicyView};
 use crate::mode::{ModeController, TrustedTime};
 use crate::pipeline::core::new_event;
 use crate::pipeline::intake::Intake;
+use crate::platform::apply_user_folders;
 use crate::policy_cache::{Active, PolicyCache};
 
 /// Default capacity of [`IdentityCache`].
@@ -453,6 +454,7 @@ fn session_context(user: Option<&User>) -> SessionContext {
 struct TrackedProcess {
     image_path: Arc<str>,
     ancestors: Vec<Arc<str>>,
+    ancestor_keys: Vec<ProcessKey>,
     token: Arc<super::tree::TokenFacts>,
     user: Option<User>,
     learned_revision: Option<u64>,
@@ -566,6 +568,7 @@ pub struct ExecutionEvaluator {
     clock: Arc<dyn Clock + Send + Sync>,
     volumes: VolumeMap,
     variables: PathVariables,
+    user_folders: Option<Arc<dyn UserFolderResolver>>,
     cache: Mutex<IdentityCache>,
     processes: Mutex<BTreeMap<ProcessKey, TrackedProcess>>,
     file_writers: Mutex<WriterTracker>,
@@ -601,6 +604,7 @@ impl ExecutionEvaluator {
             clock,
             volumes,
             variables,
+            user_folders: None,
             cache: Mutex::new(IdentityCache::new(DEFAULT_IDENTITY_CACHE_CAPACITY)),
             processes: Mutex::new(BTreeMap::new()),
             file_writers: Mutex::new(WriterTracker::default()),
@@ -631,6 +635,23 @@ impl ExecutionEvaluator {
     pub fn with_learning(mut self, learning: Arc<LearningRecorder>) -> Self {
         self.learning = Some(learning);
         self
+    }
+
+    /// Attaches a per-user [`UserFolderResolver`] (#70) so live evaluation and
+    /// scoped learning expand `%USERPROFILE%`, `%LOCALAPPDATA%`, `%APPDATA%`
+    /// and `%TEMP%` for the acting user SID rather than the service account.
+    #[must_use]
+    pub fn with_user_folders(mut self, resolver: Arc<dyn UserFolderResolver>) -> Self {
+        self.user_folders = Some(resolver);
+        self
+    }
+
+    fn variables_for_user(&self, user_sid: Option<&str>) -> PathVariables {
+        let Some(resolver) = &self.user_folders else {
+            return self.variables.clone();
+        };
+        let folders = user_sid.and_then(|sid| resolver.resolve(sid).ok().flatten());
+        apply_user_folders(&self.variables, folders.as_ref())
     }
 
     /// Evaluation counters.
@@ -768,9 +789,43 @@ impl ExecutionEvaluator {
             trusted_now: trusted_secs,
         };
 
-        // Arm trigger-based learning windows before evaluating (#70).
+        let user_vars = self.variables_for_user(process.token.user_sid.as_deref());
+
+        let mut ancestors = Vec::new();
+        let mut ancestor_keys = Vec::new();
+        // Follow the observed creator when it differs from the recorded
+        // parent. Each process retains this chain after its ancestors exit.
+        if !process.unresolved_creator
+            && let Some(key) = process.creator.as_ref().or_else(|| ancestry.first())
+            && let Some(parent) = self
+                .processes
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get(key)
+        {
+            ancestors = std::iter::once(&parent.image_path)
+                .chain(&parent.ancestors)
+                .take(palisade_core::platform::MAX_ANCESTRY)
+                .cloned()
+                .collect();
+            ancestor_keys = std::iter::once(*key)
+                .chain(parent.ancestor_keys.iter().copied())
+                .take(palisade_core::platform::MAX_ANCESTRY)
+                .collect();
+        }
+        let ancestor_strings: Vec<String> = ancestors.iter().map(ToString::to_string).collect();
+
+        // Arm trigger-based learning windows and register scoped installer
+        // processes + verified descendants before evaluating (#70).
         if let Some(learning) = &self.learning {
-            learning.process_started(&view, path, &self.variables);
+            learning.register_window_process(
+                &view,
+                process.key,
+                path,
+                Some(&ancestor_strings),
+                &ancestor_keys,
+                &user_vars,
+            );
         }
 
         let user = super::output::process_user(process, process.session.clone());
@@ -783,8 +838,15 @@ impl ExecutionEvaluator {
         }
         context.session = session_context(user.as_ref());
 
-        let (identity, bridged, decision) =
-            self.resolve_and_evaluate(&active, path, None, ObjectType::Executable, &context, &view);
+        let (identity, bridged, decision) = self.resolve_and_evaluate(
+            &active,
+            path,
+            None,
+            ObjectType::Executable,
+            &user_vars,
+            &context,
+            &view,
+        );
 
         let mut out = EvalOutput {
             events: Vec::new(),
@@ -794,31 +856,16 @@ impl ExecutionEvaluator {
 
         // Feed learning recorder with full bridged facts (#70).
         let mut learned_revision = None;
-        let mut ancestors = Vec::new();
         if let Some(learning) = &self.learning {
-            // Follow the observed creator when it differs from the recorded
-            // parent. Each process retains this chain after its ancestors exit.
-            if !process.unresolved_creator
-                && let Some(key) = process.creator.as_ref().or_else(|| ancestry.first())
-                && let Some(parent) = self
-                    .processes
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .get(key)
-            {
-                ancestors = std::iter::once(&parent.image_path)
-                    .chain(&parent.ancestors)
-                    .take(palisade_core::platform::MAX_ANCESTRY)
-                    .cloned()
-                    .collect();
-            }
             let obs = Observation {
                 object_type: ObjectType::Executable,
                 facts: bridged.facts.clone(),
-                variables: self.variables.clone(),
+                variables: user_vars,
                 user_sid: process.token.user_sid.clone(),
-                ancestors: Some(ancestors.iter().map(ToString::to_string).collect()),
+                ancestors: Some(ancestor_strings),
                 loaded_by_learned: false,
+                written_by_window_process: false,
+                catalogue_match: false,
                 at,
             };
             let (status, learned) = learning.record(&view, &obs, || {
@@ -833,6 +880,7 @@ impl ExecutionEvaluator {
             TrackedProcess {
                 image_path: Arc::from(path),
                 ancestors,
+                ancestor_keys,
                 token: Arc::new(process.token.clone()),
                 user: user.clone(),
                 learned_revision,
@@ -1037,17 +1085,27 @@ impl ExecutionEvaluator {
             None
         };
 
-        let (_identity, bridged, decision) =
-            self.resolve_and_evaluate(&active, path, pe_hint, object_type, &context, &view);
+        let user_vars = self.variables_for_user(user_sid.as_deref());
+        let (_identity, bridged, decision) = self.resolve_and_evaluate(
+            &active,
+            path,
+            pe_hint,
+            object_type,
+            &user_vars,
+            &context,
+            &view,
+        );
 
         if let Some(learning) = &self.learning {
             let obs = Observation {
                 object_type,
                 facts: bridged.facts.clone(),
-                variables: self.variables.clone(),
+                variables: user_vars,
                 loaded_by_learned: tracked.as_ref().is_some_and(|p| {
                     p.learned_revision == Some(view.revision) && user_sid == p.token.user_sid
                 }),
+                written_by_window_process: false,
+                catalogue_match: false,
                 user_sid,
                 ancestors: tracked.as_ref().map(|p| {
                     std::iter::once(&p.image_path)
@@ -1084,12 +1142,103 @@ impl ExecutionEvaluator {
         out
     }
 
+    /// Evaluates a file write reported by Kernel-File / USN tracking during
+    /// an active learning window (#70).
+    ///
+    /// Files written by a scoped installer process or its verified descendants
+    /// are identified, evaluated against policy and scope/location rules, and
+    /// recorded with `written_by_window_process = true`. Unrelated concurrent
+    /// writers are excluded with [`Observed::OutOfScope`].
+    pub fn evaluate_file_write(
+        &self,
+        writer: ProcessKey,
+        path: &str,
+        object_type: ObjectType,
+        catalogue_match: bool,
+        at: Timestamp,
+    ) -> EvalOutput {
+        let Some(learning) = &self.learning else {
+            return EvalOutput::default();
+        };
+        let active = self.policy_cache.current();
+        let trusted_secs = self.trusted_now_secs();
+        let state = self.device_state(&active, trusted_secs);
+        let snap = active.policy();
+        let view = PolicyView {
+            snapshot: &snap,
+            state: &state,
+            revision: active.policy_version(),
+            trusted_now: trusted_secs,
+        };
+        let tracked = self
+            .processes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&writer)
+            .cloned();
+        let Some(proc_rec) = tracked else {
+            learning.path_written(&view, path, &self.variables);
+            return EvalOutput {
+                learning: Some(Observed::OutOfScope),
+                ..EvalOutput::default()
+            };
+        };
+        let user_vars = self.variables_for_user(proc_rec.token.user_sid.as_deref());
+        let mut context = user_context(&proc_rec.token, &active, state, trusted_secs);
+        context.session = session_context(proc_rec.user.as_ref());
+        let (_identity, bridged, decision) = self.resolve_and_evaluate(
+            &active,
+            path,
+            None,
+            object_type,
+            &user_vars,
+            &context,
+            &view,
+        );
+        let writer_ancestry: Vec<String> = std::iter::once(&proc_rec.image_path)
+            .chain(&proc_rec.ancestors)
+            .map(ToString::to_string)
+            .collect();
+        let write = FileWriteObservation {
+            object_type,
+            facts: bridged.facts.clone(),
+            variables: user_vars.clone(),
+            user_sid: proc_rec.token.user_sid.clone(),
+            writer_key: Some(writer),
+            writer_ancestry_keys: proc_rec.ancestor_keys.clone(),
+            writer_ancestry: writer_ancestry.clone(),
+            catalogue_match,
+            at,
+        };
+        let obs = Observation {
+            object_type,
+            facts: bridged.facts,
+            variables: user_vars,
+            user_sid: proc_rec.token.user_sid.clone(),
+            ancestors: Some(writer_ancestry),
+            loaded_by_learned: false,
+            written_by_window_process: true,
+            catalogue_match,
+            at,
+        };
+        let (status, _) = learning.record_file_write(&view, &write, &obs, || {
+            decision.as_ref().is_some_and(Decision::learning_candidate)
+        });
+        EvalOutput {
+            events: Vec::new(),
+            decision,
+            learning: Some(status),
+        }
+    }
+
+    #[expect(clippy::too_many_arguments, reason = "internal evaluation helper")]
     fn resolve_and_evaluate(
         &self,
         active: &Active,
         path: &str,
         pe_hint: Option<(u32, u32)>,
         object_type: ObjectType,
+        variables: &PathVariables,
         context: &EvaluationContext,
         view: &PolicyView<'_>,
     ) -> (
@@ -1106,13 +1255,7 @@ impl ExecutionEvaluator {
             // Fail closed if policy has a malformed admin SID.
             tracing::error!("malformed admin_sids in active policy; failing closed");
             let empty = crate::facts::Bridged::default();
-            let req = empty.request(
-                object_type,
-                &self.variables,
-                context,
-                state,
-                self.next_trace_id(),
-            );
+            let req = empty.request(object_type, variables, context, state, self.next_trace_id());
             let adapter = EngineClockAdapter {
                 clock: self.clock.as_ref(),
                 trusted,
@@ -1193,7 +1336,7 @@ impl ExecutionEvaluator {
 
         let decision = 'evaluate: {
             for _ in 0..MAX_EVAL_ROUNDS {
-                let req = bridged.request(object_type, &self.variables, context, state, trace_id);
+                let req = bridged.request(object_type, variables, context, state, trace_id);
                 let verdict = active.evaluate(&req, &adapter);
                 match verdict.outcome {
                     EngineOutcome::Decided(decided) => {
@@ -1234,7 +1377,7 @@ impl ExecutionEvaluator {
             // Bounded-loop fallback: mark all remaining facts computed and decide
             // once so we never spin and always fail closed.
             bridged.computed = FactSet::ALL;
-            let req = bridged.request(object_type, &self.variables, context, state, trace_id);
+            let req = bridged.request(object_type, variables, context, state, trace_id);
             extract_decision(active.evaluate(&req, &adapter).outcome)
         };
         if dirty && let (Some(key), Some(id)) = (cache_key, &identity) {

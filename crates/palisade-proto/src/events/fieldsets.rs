@@ -1280,6 +1280,24 @@ pub struct Learning {
         deserialize_with = "present"
     )]
     pub window_revision: Option<u64>,
+    /// True when the file was captured as written by a scoped window or
+    /// installer process tree rather than observed executing (#70). Since 1.9.
+    #[serde(
+        default,
+        skip_serializing_if = "super::is_false",
+        deserialize_with = "super::flag"
+    )]
+    #[schemars(schema_with = "super::value::flag_schema")]
+    pub written_by_window_process: bool,
+    /// Non-`None` when a file in a denied location was exempted for learning
+    /// strictly as hash or publisher (`catalogue_entry` or
+    /// `trusted_publisher`) and flagged for review (#70, #78). Since 1.9.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    pub denied_location_exception: Option<Token>,
 }
 
 // ---------------------------------------------------------------------------

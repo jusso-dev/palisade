@@ -44,7 +44,7 @@
 use std::collections::BTreeSet;
 
 use palisade_core::path::{NormalizedPath, PathKind, VolumeMap};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::context::{EvaluationContext, normalize_sid};
 use crate::facts::{ObjectFacts, PathFact, PathVariable, PathVariables, SignerStatus};
@@ -56,7 +56,7 @@ use crate::ops::{CompiledCriterion, EvalContext, Tri};
 use crate::unknown::location::{Hints, classify_with};
 
 /// How a learned file may be allowed.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LearnAs {
     /// By path, publisher or hash: the location is one standard users
@@ -158,6 +158,126 @@ impl Location {
     }
 }
 
+/// Why a file in a denied location was exempted for learning, strictly as
+/// hash or publisher only (never path) and flagged for administrator review
+/// (#70, #78).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeniedLocationException {
+    /// Matched an explicitly opted-in curated catalogue entry (#78).
+    CatalogueEntry,
+    /// Signed by an explicitly opted-in trusted publisher.
+    TrustedPublisher,
+}
+
+impl DeniedLocationException {
+    /// The stable `snake_case` name, for events and reports.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::CatalogueEntry => "catalogue_entry",
+            Self::TrustedPublisher => "trusted_publisher",
+        }
+    }
+}
+
+/// Explicit opt-in exceptions allowing known files in denied locations to be
+/// learned strictly as hash or publisher rules (never path rules), flagged
+/// for review (#70, #78).
+///
+/// The default is empty: no denied location is exempted unless explicitly
+/// opted in. Alternate data streams and admin-configured `extra_denied`
+/// locations are never exempted.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DeniedLocationExceptions {
+    /// Explicitly opted-in trusted publisher names (matched case-insensitively
+    /// against verified, trusted signers).
+    pub trusted_publishers: BTreeSet<String>,
+    /// Explicitly opted-in leaf certificate TBS hashes (hex, matched
+    /// case-insensitively against verified, trusted signers).
+    pub trusted_signer_tbs: BTreeSet<String>,
+    /// Whether explicitly opted-in curated catalogue matches
+    /// ([`Candidate::catalogue_match`]) may exempt a denied location.
+    pub allow_catalogue_entries: bool,
+}
+
+impl DeniedLocationExceptions {
+    /// Whether no exception is enabled.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        !self.allow_catalogue_entries
+            && self.trusted_publishers.is_empty()
+            && self.trusted_signer_tbs.is_empty()
+    }
+
+    /// Opts in a trusted publisher name (trimmed and normalised).
+    #[must_use]
+    pub fn with_trusted_publisher(mut self, publisher: impl AsRef<str>) -> Self {
+        let p = publisher.as_ref().trim();
+        if !p.is_empty() {
+            self.trusted_publishers.insert(p.to_ascii_lowercase());
+        }
+        self
+    }
+
+    /// Opts in a trusted leaf signer TBS SHA-256 hex digest.
+    #[must_use]
+    pub fn with_trusted_signer_tbs(mut self, tbs_hex: impl AsRef<str>) -> Self {
+        let h = tbs_hex.as_ref().trim();
+        if !h.is_empty() && h.bytes().all(|b| b.is_ascii_hexdigit()) {
+            self.trusted_signer_tbs.insert(h.to_ascii_lowercase());
+        }
+        self
+    }
+
+    /// Opts in explicitly matched curated catalogue entries (#78).
+    #[must_use]
+    pub const fn with_catalogue_entries(mut self, allow: bool) -> Self {
+        self.allow_catalogue_entries = allow;
+        self
+    }
+
+    /// Returns which exception applies to `facts` (and `catalogue_match`), if any.
+    #[must_use]
+    pub fn matches(
+        &self,
+        facts: &ObjectFacts,
+        catalogue_match: bool,
+    ) -> Option<DeniedLocationException> {
+        if self.allow_catalogue_entries && catalogue_match {
+            return Some(DeniedLocationException::CatalogueEntry);
+        }
+        if self.trusted_publishers.is_empty() && self.trusted_signer_tbs.is_empty() {
+            return None;
+        }
+        let trusted_match = facts.signers.as_ref().is_some_and(|signers| {
+            signers.iter().any(|signer| {
+                if !trusted(signer.status) {
+                    return false;
+                }
+                let pub_hit = signer.publisher.as_deref().is_some_and(|p| {
+                    let norm = p.trim().to_ascii_lowercase();
+                    !norm.is_empty()
+                        && self
+                            .trusted_publishers
+                            .iter()
+                            .any(|allowed| allowed.trim().eq_ignore_ascii_case(&norm))
+                });
+                let tbs_hit = signer.details.leaf_tbs_hash.as_deref().is_some_and(|h| {
+                    let norm = h.trim().to_ascii_lowercase();
+                    !norm.is_empty()
+                        && self
+                            .trusted_signer_tbs
+                            .iter()
+                            .any(|allowed| allowed.trim().eq_ignore_ascii_case(&norm))
+                });
+                pub_hit || tbs_hit
+            })
+        });
+        trusted_match.then_some(DeniedLocationException::TrustedPublisher)
+    }
+}
+
 /// What to do with one candidate.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -170,6 +290,10 @@ pub enum Assessment {
         how: LearnAs,
         /// Where it is.
         location: Location,
+        /// Non-`None` when a denied-location exception applied: learned
+        /// strictly as [`LearnAs::HashOrPublisher`] and flagged for review.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        exception: Option<DeniedLocationException>,
     },
     /// In scope but not learned: the not-learned queue.
     NotLearned {
@@ -193,8 +317,17 @@ pub struct Candidate<'a> {
     pub user_sid: Option<&'a str>,
     /// The image paths of the processes above it, nearest first: for an
     /// executable, its parent first; for a library, the process that loaded
-    /// it first. `None` when the chain is not known.
+    /// it first; for a file write, the writer process first. `None` when the
+    /// chain is not known.
     pub ancestors: Option<&'a [String]>,
+    /// True when this candidate is a file written during the learning window
+    /// rather than an execution or image load (`written_by_window_process`).
+    /// When true, `facts.path` is the written file and is never matched as
+    /// the root process itself.
+    pub written_by_window_process: bool,
+    /// True when the file matched an explicitly opted-in curated catalogue
+    /// entry (#78) eligible for the denied-location exception.
+    pub catalogue_match: bool,
 }
 
 /// Something that can fire a trigger.
@@ -420,10 +553,41 @@ impl CompiledScope {
         self.processes.is_empty() || self.in_process_tree(c)
     }
 
+    /// Whether this scope constrains learning to specific root processes.
+    #[must_use]
+    pub fn has_process_filter(&self) -> bool {
+        !self.processes.is_empty()
+    }
+
+    /// Whether a running process `image` (with optional verified `ancestors`,
+    /// parent first) matches one of the scope's `processes` filters. Returns
+    /// `false` when no `processes` filter is configured.
+    #[must_use]
+    pub fn matches_process_tree(
+        &self,
+        image: &str,
+        ancestors: Option<&[String]>,
+        variables: &PathVariables,
+    ) -> bool {
+        self.processes.iter().any(|(p, descendants)| {
+            if matches(p, image, variables) == Tri::Match {
+                return true;
+            }
+            if !*descendants {
+                return false;
+            }
+            ancestors
+                .is_some_and(|chain| chain.iter().any(|a| matches(p, a, variables) == Tri::Match))
+        })
+    }
+
     /// The object itself is the root process, its nearest ancestor is, or,
-    /// with `descendants`, any ancestor is.
+    /// with `descendants`, any ancestor is. For file writes
+    /// (`written_by_window_process`), `facts.path` is the written file, not a
+    /// running process, so only `ancestors` (starting with the writer process)
+    /// may match.
     fn in_process_tree(&self, c: &Candidate<'_>) -> bool {
-        let own = c.object_type == ObjectType::Executable;
+        let own = c.object_type == ObjectType::Executable && !c.written_by_window_process;
         self.processes.iter().any(|(p, descendants)| {
             if own
                 && let Some(path) = &c.facts.path
@@ -453,31 +617,63 @@ impl CompiledScope {
         )
     }
 
-    /// What to do with candidate `c`.
+    /// What to do with candidate `c` with no denied-location exceptions.
     #[must_use]
     pub fn assess(&self, c: &Candidate<'_>) -> Assessment {
+        self.assess_with_exceptions(c, &DeniedLocationExceptions::default())
+    }
+
+    /// What to do with candidate `c`, applying any explicitly opted-in
+    /// denied-location `exceptions` (#70, #78).
+    #[must_use]
+    pub fn assess_with_exceptions(
+        &self,
+        c: &Candidate<'_>,
+        exceptions: &DeniedLocationExceptions,
+    ) -> Assessment {
         if !self.in_scope(c) {
             return Assessment::OutOfScope;
         }
-        self.place(c)
+        self.place_with_exceptions(c, exceptions)
     }
 
     /// What to do with candidate `c` once it is known to be in scope, such
     /// as a library loaded by a process that was learned
-    /// (`capture_modules`): the location rules only.
+    /// (`capture_modules`): the location rules only, with no denied-location
+    /// exceptions.
     #[must_use]
     pub fn place(&self, c: &Candidate<'_>) -> Assessment {
+        self.place_with_exceptions(c, &DeniedLocationExceptions::default())
+    }
+
+    /// Location rules for an in-scope candidate `c`, applying any explicitly
+    /// opted-in denied-location `exceptions` strictly as
+    /// [`LearnAs::HashOrPublisher`] (never path rules) and flagging the result
+    /// for review (#70, #78).
+    #[must_use]
+    pub fn place_with_exceptions(
+        &self,
+        c: &Candidate<'_>,
+        exceptions: &DeniedLocationExceptions,
+    ) -> Assessment {
         let location = self.location(c.facts, c.variables);
-        let how = match location {
-            Location::Protected => LearnAs::PathPublisherOrHash,
+        let (how, exception) = match location {
+            Location::Protected => (LearnAs::PathPublisherOrHash, None),
             Location::ProtectedWritable | Location::PerUserPrograms | Location::Other => {
-                LearnAs::HashOrPublisher
+                (LearnAs::HashOrPublisher, None)
             }
-            Location::Denied(_) => {
-                return Assessment::NotLearned {
-                    reason: NotLearnedReason::DeniedLocation,
-                    location,
-                };
+            Location::Denied(denied) => {
+                // Alternate data streams and explicit admin `extra_denied`
+                // patterns are never exempted.
+                let eligible = !matches!(denied, Denied::Stream | Denied::Policy);
+                if eligible && let Some(exc) = exceptions.matches(c.facts, c.catalogue_match) {
+                    (LearnAs::HashOrPublisher, Some(exc))
+                } else {
+                    return Assessment::NotLearned {
+                        reason: NotLearnedReason::DeniedLocation,
+                        location,
+                    };
+                }
             }
             Location::Unknown => {
                 return Assessment::NotLearned {
@@ -492,7 +688,11 @@ impl CompiledScope {
                 location,
             };
         }
-        Assessment::Learn { how, location }
+        Assessment::Learn {
+            how,
+            location,
+            exception,
+        }
     }
 }
 

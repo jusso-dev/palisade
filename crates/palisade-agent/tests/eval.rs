@@ -1809,3 +1809,275 @@ fn logon_grace_is_bounded_per_session_ends_on_shell_and_never_relaxes_mandatory_
     let after_logoff = eval_start(208, UNKNOWN_APP, 40, 2);
     assert_eq!(after_logoff.outcome(), PolicyOutcome::Blocked);
 }
+
+#[test]
+fn scoped_msi_and_per_user_window_captures_writes_and_resolves_user_folders() {
+    use palisade_agent::learning::Observed;
+    use palisade_agent::mode::{LogModeSink, ModeController};
+    use palisade_core::test_util::MockUserFolders;
+    use palisade_policy::facts::PathVariable;
+    use palisade_policy::learning::{DeniedLocationExceptions, NotLearnedReason};
+    use palisade_policy::model::{
+        LearningTrigger, ModeTimeBox, ObjectType, ProcessScope, Timestamp as Seconds,
+    };
+
+    const MSIEXEC: &str = r"C:\Windows\System32\msiexec.exe";
+    const CUSTOM_ACTION: &str = r"C:\Windows\Temp\acme_ca.exe";
+    const MSI_APP: &str = r"C:\Program Files\Acme\erp.exe";
+    const MSI_DLL: &str = r"C:\Program Files\Acme\erp_core.dll";
+    const UNRELATED_WRITER: &str = r"C:\Windows\System32\notepad.exe";
+    const UNRELATED_WRITE: &str = r"C:\Program Files\Other\noise.exe";
+    const PER_USER_EXE: &str = r"C:\Users\alice\AppData\Local\Programs\PerUserApp\client.exe";
+    const ALICE_DOWNLOAD_DENIED: &str = r"C:\Users\alice\Downloads\untrusted.exe";
+    const ALICE_DOWNLOAD_EXEMPT: &str = r"C:\Users\alice\Downloads\catalogue_tool.exe";
+    const ALICE_SID: &str = "S-1-5-21-1-2-3-1001";
+
+    let mut doc = PolicyBuilder::new().mode(Mode::Enforce).build();
+    doc.policy.mode_options.time_box = Some(ModeTimeBox {
+        mode: Mode::Learning,
+        from: Seconds(Y2030_SECS),
+        until: Seconds(Y2030_SECS + 3_600),
+        reason: "MSI and per-user install window".into(),
+        ticket: Some("CHG-70".into()),
+    });
+    doc.policy.mode_options.learning = Some(LearningScope {
+        processes: vec![ProcessScope {
+            path: r"%SYSTEM32%\msiexec.exe".into(),
+            descendants: true,
+        }],
+        triggers: vec![LearningTrigger::InstallDetected],
+        post_trigger_secs: Some(3_600),
+        capture_modules: true,
+        ..LearningScope::default()
+    });
+
+    let dir = TempDir::new("msi-per-user-learning");
+    let cache = activate_policy(dir.path(), doc, 9);
+    let clock = Arc::new(TestClock {
+        utc: Y2030_MICROS,
+        mono: AtomicU64::new(0),
+    });
+    let mode = Arc::new(ModeController::new(clock.clone(), Arc::new(LogModeSink)));
+    mode.anchor(Timestamp::from_unix_micros(Y2030_MICROS).unwrap());
+    mode.tick(&cache);
+
+    let mut ident = SyntheticFileIdentifier::new();
+    for (idx, path) in [
+        MSIEXEC,
+        CUSTOM_ACTION,
+        MSI_APP,
+        MSI_DLL,
+        UNRELATED_WRITER,
+        UNRELATED_WRITE,
+        PER_USER_EXE,
+        ALICE_DOWNLOAD_DENIED,
+        ALICE_DOWNLOAD_EXEMPT,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        ident.add(path, format!("payload-{idx}").into_bytes(), None);
+    }
+
+    let user_folders =
+        Arc::new(MockUserFolders::new().with_standard_windows_user(ALICE_SID, r"C:\Users\alice"));
+    let machine_vars = PathVariables::new()
+        .with(PathVariable::Windir, &[r"C:\Windows"])
+        .with(PathVariable::System32, &[r"C:\Windows\System32"])
+        .with(PathVariable::ProgramFiles, &[r"C:\Program Files"])
+        .with(PathVariable::Public, &[r"C:\Users\Public"]);
+
+    let (intake, outlet) = channel(32, 32);
+    let recorder = Arc::new(
+        LearningRecorder::new(Arc::new(intake), Limits::default()).with_denied_location_exceptions(
+            DeniedLocationExceptions::default().with_catalogue_entries(true),
+        ),
+    );
+    let eval = ExecutionEvaluator::new(
+        cache,
+        Arc::new(ident),
+        clock,
+        VolumeMap::new(),
+        machine_vars,
+    )
+    .with_mode(mode)
+    .with_learning(recorder)
+    .with_user_folders(user_folders);
+
+    let alice_proc = |pid: u32, path: &str| {
+        let mut p = proc_info(pid, path);
+        p.token.user_sid = Some(ALICE_SID.to_owned());
+        p
+    };
+    let at = Timestamp::from_unix_micros(Y2030_MICROS).unwrap();
+
+    // 1. Before trigger fires, unrelated process starts/writes do nothing.
+    let notepad = alice_proc(200, UNRELATED_WRITER);
+    let notepad_key = notepad.key;
+    assert_eq!(
+        eval.evaluate_event(&TelemetryEvent::ProcessStart {
+            process: Box::new(notepad),
+            ancestry: vec![],
+        })
+        .learning,
+        Some(Observed::Skipped)
+    );
+
+    // 2. MSI installer starts -> fires InstallDetected trigger & opens window.
+    let msi = alice_proc(300, MSIEXEC);
+    let msi_key = msi.key;
+    assert_eq!(
+        eval.evaluate_event(&TelemetryEvent::ProcessStart {
+            process: Box::new(msi),
+            ancestry: vec![],
+        })
+        .learning,
+        Some(Observed::Learned)
+    );
+
+    // 3. Verified installer custom-action descendant starts.
+    let ca = alice_proc(301, CUSTOM_ACTION);
+    let ca_key = ca.key;
+    assert_eq!(
+        eval.evaluate_event(&TelemetryEvent::ProcessStart {
+            process: Box::new(ca),
+            ancestry: vec![msi_key],
+        })
+        .learning,
+        Some(Observed::NotLearned(NotLearnedReason::DeniedLocation))
+    );
+
+    // 4. Custom action writes MSI_APP and MSI_DLL into Program Files -> captured
+    //    with written_by_window_process = true.
+    assert_eq!(
+        eval.evaluate_file_write(ca_key, MSI_APP, ObjectType::Executable, false, at)
+            .learning,
+        Some(Observed::Learned)
+    );
+    assert_eq!(
+        eval.evaluate_file_write(ca_key, MSI_DLL, ObjectType::Library, false, at)
+            .learning,
+        Some(Observed::Learned)
+    );
+
+    // 5. Concurrent unrelated writer writes into Program Files -> OutOfScope!
+    assert_eq!(
+        eval.evaluate_file_write(
+            notepad_key,
+            UNRELATED_WRITE,
+            ObjectType::Executable,
+            false,
+            at
+        )
+        .learning,
+        Some(Observed::OutOfScope)
+    );
+
+    // 6. Per-user app written into Alice's %LOCALAPPDATA%\Programs -> resolved
+    //    via MockUserFolders and learned strictly as hash_or_publisher!
+    assert_eq!(
+        eval.evaluate_file_write(ca_key, PER_USER_EXE, ObjectType::Executable, false, at)
+            .learning,
+        Some(Observed::Learned)
+    );
+
+    // 7. Denied-location file in Alice's Downloads: unexempted -> NotLearned;
+    //    explicitly opted-in catalogue match -> Learned (flagged hash_or_publisher).
+    assert_eq!(
+        eval.evaluate_file_write(
+            ca_key,
+            ALICE_DOWNLOAD_DENIED,
+            ObjectType::Executable,
+            false,
+            at
+        )
+        .learning,
+        Some(Observed::NotLearned(NotLearnedReason::DeniedLocation))
+    );
+    assert_eq!(
+        eval.evaluate_file_write(
+            ca_key,
+            ALICE_DOWNLOAD_EXEMPT,
+            ObjectType::Executable,
+            true,
+            at
+        )
+        .learning,
+        Some(Observed::Learned)
+    );
+
+    // Collect and assert all emitted learning.item events.
+    let mut emitted = Vec::new();
+    while let Some(ev) = outlet.recv(Duration::ZERO) {
+        assert_eq!(ev.validate(), Ok(()));
+        emitted.push(ev);
+    }
+    let find = |path: &str| {
+        emitted
+            .iter()
+            .find(|e| {
+                e.file
+                    .as_ref()
+                    .and_then(|f| f.path_normalised.as_ref())
+                    .is_some_and(|p| p.as_str().eq_ignore_ascii_case(path))
+            })
+            .cloned()
+    };
+
+    // Unrelated write was excluded completely.
+    assert!(find(UNRELATED_WRITE).is_none());
+
+    // Installer-written files have written_by_window_process = true.
+    let app_ev = find(MSI_APP).unwrap();
+    let app_l = app_ev.learning.as_ref().unwrap();
+    assert!(app_l.written_by_window_process);
+    assert_eq!(
+        app_l.learn_as.as_ref().unwrap().as_str(),
+        "path_publisher_or_hash"
+    );
+
+    let dll_ev = find(MSI_DLL).unwrap();
+    assert!(dll_ev.learning.as_ref().unwrap().written_by_window_process);
+
+    // Per-user app resolved via UserFolderResolver -> hash_or_publisher only.
+    let per_user_ev = find(PER_USER_EXE).unwrap();
+    let per_user_l = per_user_ev.learning.as_ref().unwrap();
+    assert!(per_user_l.written_by_window_process);
+    assert_eq!(per_user_l.location.as_str(), "per_user_programs");
+    assert_eq!(
+        per_user_l.learn_as.as_ref().unwrap().as_str(),
+        "hash_or_publisher"
+    );
+
+    // Unexempted Downloads file -> NotLearned(denied_location).
+    let denied_ev = find(ALICE_DOWNLOAD_DENIED).unwrap();
+    let denied_l = denied_ev.learning.as_ref().unwrap();
+    assert_eq!(
+        denied_l.status,
+        palisade_proto::events::LearningStatus::NotLearned
+    );
+    assert_eq!(
+        denied_l.reason.as_ref().unwrap().as_str(),
+        "denied_location"
+    );
+
+    // Opted-in catalogue Downloads file -> Learned as hash_or_publisher + flagged!
+    let exempt_ev = find(ALICE_DOWNLOAD_EXEMPT).unwrap();
+    let exempt_l = exempt_ev.learning.as_ref().unwrap();
+    assert_eq!(
+        exempt_l.status,
+        palisade_proto::events::LearningStatus::Learned
+    );
+    assert_eq!(
+        exempt_l.learn_as.as_ref().unwrap().as_str(),
+        "hash_or_publisher"
+    );
+    assert_eq!(
+        exempt_l
+            .denied_location_exception
+            .as_ref()
+            .unwrap()
+            .as_str(),
+        "catalogue_entry"
+    );
+}

@@ -107,3 +107,10 @@ pub const SVC_DNS: &str = r"SYSTEM\CurrentControlSet\Services\DNS";
 pub const SVC_DHCP: &str = r"SYSTEM\CurrentControlSet\Services\DHCPServer";
 /// Active Directory Domain Services (`NTDS`) service key.
 pub const SVC_NTDS: &str = r"SYSTEM\CurrentControlSet\Services\NTDS";
+/// Per-SID user profile directory records under `HKEY_LOCAL_MACHINE` (#70).
+pub const PROFILE_LIST: &str = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList";
+/// Per-user expandable known folders under `HKEY_USERS\<SID>` (#70).
+pub const USER_SHELL_FOLDERS: &str =
+    r"Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders";
+/// Legacy expanded known folders under `HKEY_USERS\<SID>` (#70).
+pub const SHELL_FOLDERS: &str = r"Software\Microsoft\Windows\CurrentVersion\Explorer\Shell Folders";

@@ -76,6 +76,10 @@
 //!   canonical form of an older event is unchanged.
 //!
 //! Version 1.7.0 appends terminal session and remote client facts to the user (#68).
+//! Version 1.8.0 adds `policy.native_diagnostic` and appends `native.diagnostics`.
+//! Version 1.9.0 appends `learning.written_by_window_process` and
+//! `learning.denied_location_exception` for installer-aware file-write capture
+//! and flagged denied-location exceptions (#70, #78).
 //!
 //! Readers are strict. They reject unknown fields and unknown enum values,
 //! because events are hash-chained (`seq`, `prev_hash`) and a reader that
@@ -174,10 +178,9 @@ pub const V1_7: SchemaVersion = SchemaVersion::new(1, 7, 0);
 /// Native policy diagnostics and provider-reported values (#58).
 pub const V1_8: SchemaVersion = SchemaVersion::new(1, 8, 0);
 
-/// Schema version 1.9: `time_source` and `local_ts` for server-corrected
-/// timestamps, `agent.chain_reset` signed chain-reset attestations (#63, #197),
-/// and additional Security/System/PowerShell ingestion + ingest backpressure
-/// telemetry (#58, #207).
+/// Schema version 1.9: server-corrected timestamps, signed chain resets (#63, #197),
+/// Security/System/PowerShell ingestion + ingest lag (#58, #207), and installer-aware
+/// learning writes + denied-location exceptions (#70, #78).
 pub const V1_9: SchemaVersion = SchemaVersion::new(1, 9, 0);
 
 /// Most signatures recorded for one file or process image.
@@ -495,6 +498,8 @@ pub const ADDED: &[(&str, SchemaVersion)] = &[
     ("/native/diagnostics/exit_status", V1_9),
     ("/agent/ingest_lag_records", V1_9),
     ("/agent/ingest_queue_depth", V1_9),
+    ("/learning/written_by_window_process", V1_9),
+    ("/learning/denied_location_exception", V1_9),
 ];
 
 /// The schema version that added the field at `pointer`: the newest entry
@@ -2876,6 +2881,13 @@ impl Event {
             .identity
             .as_ref()
             .is_some_and(|i| i.privileges.is_some())
+        {
+            need(V1_9);
+        }
+        if self
+            .learning
+            .as_ref()
+            .is_some_and(|l| l.written_by_window_process || l.denied_location_exception.is_some())
         {
             need(V1_9);
         }

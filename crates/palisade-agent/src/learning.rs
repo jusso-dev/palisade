@@ -41,21 +41,25 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, PoisonError};
 
+use palisade_core::platform::{ProcessKey, UserFolderResolver};
 use palisade_policy::context::{EvaluationContext, UserContext};
 use palisade_policy::decision::TraceId;
 use palisade_policy::evaluate::Subject;
 use palisade_policy::facts::{ObjectFacts, PathVariables};
 use palisade_policy::learning::{
-    Assessment, Candidate, CompiledScope, NotLearnedReason, TriggerEvent, TriggerState,
+    Assessment, Candidate, CompiledScope, DeniedLocationExceptions, NotLearnedReason, TriggerEvent,
+    TriggerState,
 };
 use palisade_policy::mode::DeviceState;
 use palisade_policy::model::{Field, Mode, ObjectType};
+use palisade_policy::unknown::VolumeKind;
 use palisade_proto::events::{
-    BoundedVec, Event, EventType, File, Hashes, Learning, LearningStatus, LongText, Outcome,
-    Sha256Hex, Sid, Timestamp, Token, User,
+    BoundedVec, DeviceType, Event, EventType, File, Hashes, Learning, LearningStatus, LongText,
+    Outcome, Sha256Hex, Sid, Timestamp, Token, User,
 };
 
 use crate::pipeline::core::new_event;
+use crate::platform::apply_user_folders;
 use crate::subsystem::Health;
 
 /// The default most items per window (#70).
@@ -109,25 +113,64 @@ pub struct PolicyView<'a> {
     pub trusted_now: Option<i64>,
 }
 
-/// One execution or image load.
+/// One execution, image load, or installer file write.
 #[derive(Clone, Debug)]
 pub struct Observation {
-    /// An executable started, or a library or driver was loaded.
+    /// An executable started, or a library, driver, script or installer was
+    /// loaded or written.
     pub object_type: ObjectType,
     /// The file's facts: path (with its volume and ACL facts), hashes and
     /// signers, as far as they are known.
     pub facts: ObjectFacts,
-    /// The path variables for the user it ran as.
+    /// The path variables for the user it ran as (machine variables when a
+    /// [`UserFolderResolver`] is attached to the recorder).
     pub variables: PathVariables,
     /// The user, as a SID.
     pub user_sid: Option<String>,
-    /// The image paths of the processes above it, nearest first. `None`
-    /// when not known.
+    /// The image paths of the processes above it, nearest first (for a file
+    /// write, the writer process first). `None` when not known.
     pub ancestors: Option<Vec<String>>,
     /// The process that loaded it was itself learned in this window (for
     /// `capture_modules`).
     pub loaded_by_learned: bool,
+    /// True when the file was captured as written by a scoped installer or
+    /// window process tree rather than observed executing (#70).
+    pub written_by_window_process: bool,
+    /// True when the file matched an explicitly opted-in curated catalogue
+    /// entry (#78) eligible for the denied-location exception.
+    pub catalogue_match: bool,
     /// When it happened, wall clock, for the event.
+    pub at: Timestamp,
+}
+
+/// One file written during an active learning window (Kernel-File / USN, #70).
+///
+/// Only files written by a scoped installer or window process (or one of its
+/// verified descendants) are captured; unrelated concurrent writers are
+/// excluded with [`Observed::OutOfScope`].
+#[derive(Clone, Debug)]
+pub struct FileWriteObservation {
+    /// The kind of executable, library, driver, script or installer written.
+    pub object_type: ObjectType,
+    /// The written file's facts: path (with volume and ACL facts), hashes and
+    /// signers, as far as they are known.
+    pub facts: ObjectFacts,
+    /// The path variables for the user whose process wrote the file (or
+    /// machine variables when a [`UserFolderResolver`] is attached).
+    pub variables: PathVariables,
+    /// The writer process's user SID, if known.
+    pub user_sid: Option<String>,
+    /// The writer process's unique [`ProcessKey`], if known.
+    pub writer_key: Option<ProcessKey>,
+    /// Verified ancestor [`ProcessKey`]s of the writer process, nearest first.
+    pub writer_ancestry_keys: Vec<ProcessKey>,
+    /// The writer process's image path followed by its verified ancestor
+    /// image paths, nearest first.
+    pub writer_ancestry: Vec<String>,
+    /// True when the written file matched an explicitly opted-in curated
+    /// catalogue entry (#78).
+    pub catalogue_match: bool,
+    /// When the file write completed, wall clock, for the event.
     pub at: Timestamp,
 }
 
@@ -159,6 +202,12 @@ struct Window {
     items: BTreeMap<(String, Assessment), u64>,
     /// Items learned in the window, by path, for `capture_modules`.
     learned_paths: BTreeSet<String>,
+    /// Verified process keys belonging to the scoped installer / window
+    /// process tree (roots that matched scope or fired a trigger, plus their
+    /// verified descendants) for `written_by_window_process` attribution.
+    window_process_keys: BTreeSet<ProcessKey>,
+    /// Image paths of processes that fired a trigger in this window.
+    trigger_paths: BTreeSet<String>,
     reported: u64,
     hour: Option<(i64, u64)>,
     paused: bool,
@@ -169,6 +218,8 @@ struct Window {
 pub struct LearningRecorder {
     sink: Arc<dyn LearningSink>,
     limits: Limits,
+    exceptions: DeniedLocationExceptions,
+    user_folders: Option<Arc<dyn UserFolderResolver>>,
     window: Mutex<Window>,
 }
 
@@ -176,6 +227,8 @@ impl std::fmt::Debug for LearningRecorder {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("LearningRecorder")
             .field("limits", &self.limits)
+            .field("has_exceptions", &!self.exceptions.is_empty())
+            .field("has_user_folders", &self.user_folders.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -186,8 +239,36 @@ impl LearningRecorder {
         Self {
             sink,
             limits,
+            exceptions: DeniedLocationExceptions::default(),
+            user_folders: None,
             window: Mutex::default(),
         }
+    }
+
+    /// Attaches explicit opt-in denied-location exceptions (#70, #78).
+    /// Exempted files are always learned strictly as `hash_or_publisher` and
+    /// flagged on the emitted `learning.item` event.
+    #[must_use]
+    pub fn with_denied_location_exceptions(mut self, exceptions: DeniedLocationExceptions) -> Self {
+        self.exceptions = exceptions;
+        self
+    }
+
+    /// Attaches a per-user [`UserFolderResolver`] (#70) so observations
+    /// resolve `%USERPROFILE%`, `%LOCALAPPDATA%`, `%APPDATA%` and `%TEMP%`
+    /// for the acting user SID before scope and location evaluation.
+    #[must_use]
+    pub fn with_user_folders(mut self, resolver: Arc<dyn UserFolderResolver>) -> Self {
+        self.user_folders = Some(resolver);
+        self
+    }
+
+    fn resolve_variables(&self, base: &PathVariables, user_sid: Option<&str>) -> PathVariables {
+        let Some(resolver) = &self.user_folders else {
+            return base.clone();
+        };
+        let folders = user_sid.and_then(|sid| resolver.resolve(sid).ok().flatten());
+        apply_user_folders(base, folders.as_ref())
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Window> {
@@ -230,7 +311,48 @@ impl LearningRecorder {
             && scope.fires(TriggerEvent::ProcessStart(image), variables)
         {
             w.trigger.fire(view.trusted_now);
+            w.trigger_paths.insert(image.to_lowercase());
         }
+    }
+
+    /// Registers a started process with its verified [`ProcessKey`] and
+    /// verified ancestor keys/paths so files written by the scoped installer
+    /// or its verified descendants are attributed with
+    /// `written_by_window_process = true` (#70).
+    pub fn register_window_process(
+        &self,
+        view: &PolicyView<'_>,
+        key: ProcessKey,
+        image: &str,
+        ancestors: Option<&[String]>,
+        ancestor_keys: &[ProcessKey],
+        variables: &PathVariables,
+    ) -> bool {
+        let mut w = self.lock();
+        self.sync(&mut w, view);
+        let Some(scope) = w.scope.clone() else {
+            return false;
+        };
+        if view.state.mode != Mode::Learning {
+            return false;
+        }
+        let fired = scope.fires(TriggerEvent::ProcessStart(image), variables);
+        if fired {
+            w.trigger.fire(view.trusted_now);
+            w.trigger_paths.insert(image.to_lowercase());
+        }
+        let in_window_tree = if scope.has_process_filter() {
+            scope.matches_process_tree(image, ancestors, variables)
+        } else {
+            fired
+                || ancestor_keys
+                    .iter()
+                    .any(|k| w.window_process_keys.contains(k))
+        };
+        if in_window_tree {
+            w.window_process_keys.insert(key);
+        }
+        in_window_tree
     }
 
     /// A file was written: it may fire a trigger.
@@ -247,6 +369,92 @@ impl LearningRecorder {
         }
     }
 
+    /// Captures a file written during an active learning window
+    /// (`written_by_window_process = true`, #70).
+    ///
+    /// Files written by the scoped installer process or its verified
+    /// descendants are evaluated against policy, scope and location rules and
+    /// reported with `written_by_window_process = true`. Files written by
+    /// unrelated concurrent processes are excluded with
+    /// [`Observed::OutOfScope`].
+    pub fn observe_file_write(
+        &self,
+        view: &PolicyView<'_>,
+        write: &FileWriteObservation,
+    ) -> Observed {
+        let effective_vars = self.resolve_variables(&write.variables, write.user_sid.as_deref());
+        let obs = Observation {
+            object_type: write.object_type,
+            facts: write.facts.clone(),
+            variables: effective_vars,
+            user_sid: write.user_sid.clone(),
+            ancestors: Some(write.writer_ancestry.clone()),
+            loaded_by_learned: false,
+            written_by_window_process: true,
+            catalogue_match: write.catalogue_match,
+            at: write.at,
+        };
+        self.record_file_write(view, write, &obs, || is_candidate(view, &obs))
+            .0
+    }
+
+    pub(crate) fn record_file_write(
+        &self,
+        view: &PolicyView<'_>,
+        write: &FileWriteObservation,
+        obs: &Observation,
+        candidate: impl FnOnce() -> bool,
+    ) -> (Observed, bool) {
+        let mut w = self.lock();
+        self.sync(&mut w, view);
+        let Some(scope) = w.scope.clone() else {
+            return (Observed::Skipped, false);
+        };
+        if view.state.mode != Mode::Learning {
+            return (Observed::Skipped, false);
+        }
+        if let Some(p) = &obs.facts.path
+            && scope.fires(TriggerEvent::PathWrite(p.path.as_str()), &obs.variables)
+        {
+            w.trigger.fire(view.trusted_now);
+        }
+        if !w.trigger.open(&scope, view.trusted_now) {
+            return (Observed::Skipped, false);
+        }
+        // Verify that the writer is a scoped installer / window process or
+        // verified descendant; exclude unrelated concurrent writers.
+        let writer_attributed = if scope.has_process_filter() {
+            write.writer_ancestry.first().is_some_and(|writer| {
+                scope.matches_process_tree(writer, write.writer_ancestry.get(1..), &obs.variables)
+            })
+        } else {
+            write
+                .writer_key
+                .is_some_and(|k| w.window_process_keys.contains(&k))
+                || write
+                    .writer_ancestry_keys
+                    .iter()
+                    .any(|k| w.window_process_keys.contains(k))
+                || write.writer_ancestry.iter().any(|img| {
+                    let lc = img.to_lowercase();
+                    w.learned_paths.contains(&lc) || w.trigger_paths.contains(&lc)
+                })
+        };
+        if !writer_attributed {
+            return (Observed::OutOfScope, false);
+        }
+        if !candidate() {
+            return (Observed::Skipped, false);
+        }
+        self.record_locked(&mut w, &scope, view, obs)
+    }
+
+    /// Whether `key` is currently tracked as a scoped window process.
+    #[must_use]
+    pub fn is_window_process(&self, key: ProcessKey) -> bool {
+        self.lock().window_process_keys.contains(&key)
+    }
+
     /// Whether the recorder needs identity and location facts for this window.
     pub(crate) fn open(&self, view: &PolicyView<'_>) -> bool {
         if view.state.mode != Mode::Learning {
@@ -261,6 +469,13 @@ impl LearningRecorder {
 
     /// Records one execution or image load (see the module docs).
     pub fn observe(&self, view: &PolicyView<'_>, o: &Observation) -> Observed {
+        if self.user_folders.is_some() {
+            let mut resolved = o.clone();
+            resolved.variables = self.resolve_variables(&o.variables, o.user_sid.as_deref());
+            return self
+                .record(view, &resolved, || is_candidate(view, &resolved))
+                .0;
+        }
         self.record(view, o, || is_candidate(view, o)).0
     }
 
@@ -283,20 +498,32 @@ impl LearningRecorder {
         {
             return (Observed::Skipped, false);
         }
+        self.record_locked(&mut w, &scope, view, o)
+    }
+
+    fn record_locked(
+        &self,
+        w: &mut Window,
+        scope: &CompiledScope,
+        view: &PolicyView<'_>,
+        o: &Observation,
+    ) -> (Observed, bool) {
         let candidate = Candidate {
             object_type: o.object_type,
             facts: &o.facts,
             variables: &o.variables,
             user_sid: o.user_sid.as_deref(),
             ancestors: o.ancestors.as_deref(),
+            written_by_window_process: o.written_by_window_process,
+            catalogue_match: o.catalogue_match,
         };
         let captured = o.loaded_by_learned
             && scope.capture_modules()
             && matches!(o.object_type, ObjectType::Library);
         let assessment = if captured {
-            scope.place(&candidate)
+            scope.place_with_exceptions(&candidate, &self.exceptions)
         } else {
-            scope.assess(&candidate)
+            scope.assess_with_exceptions(&candidate, &self.exceptions)
         };
         if assessment == Assessment::OutOfScope {
             return (Observed::OutOfScope, false);
@@ -312,7 +539,7 @@ impl LearningRecorder {
         if w.paused {
             return (Observed::OverLimit, false);
         }
-        if self.over_limit(&mut w, view.trusted_now) {
+        if self.over_limit(w, view.trusted_now) {
             w.paused = true;
             let event = item_event(view.revision, o, &assessment, Some("over_limit"));
             if let Some(e) = event
@@ -342,7 +569,9 @@ impl LearningRecorder {
         }
         match assessment {
             Assessment::Learn { .. } => {
-                if let Some(p) = &o.facts.path {
+                if !o.written_by_window_process
+                    && let Some(p) = &o.facts.path
+                {
                     w.learned_paths.insert(p.path.as_str().to_lowercase());
                 }
                 (Observed::Learned, true)
@@ -454,24 +683,30 @@ fn item_event(
     assessment: &Assessment,
     reason: Option<&str>,
 ) -> Option<Event> {
-    let (status, learn_as, why, location) = match assessment {
-        Assessment::Learn { how, location } => (
+    let (status, learn_as, why, location, exception) = match assessment {
+        Assessment::Learn {
+            how,
+            location,
+            exception,
+        } => (
             LearningStatus::Learned,
             Some(how.as_str()),
             None,
             location.as_str(),
+            *exception,
         ),
         Assessment::NotLearned { reason, location } => (
             LearningStatus::NotLearned,
             None,
             Some(reason.as_str()),
             location.as_str(),
+            None,
         ),
         Assessment::OutOfScope => return None,
     };
-    let (status, learn_as, why) = match reason {
-        Some(hold) => (LearningStatus::NotLearned, None, Some(hold)),
-        None => (status, learn_as, why),
+    let (status, learn_as, why, exception) = match reason {
+        Some(hold) => (LearningStatus::NotLearned, None, Some(hold), None),
+        None => (status, learn_as, why, exception),
     };
     let description = match status {
         LearningStatus::Learned => "A file was learned during a learning window.",
@@ -492,6 +727,17 @@ fn item_event(
         .path
         .as_ref()
         .and_then(|p| LongText::new(p.path.as_str()).ok());
+    let device_type = o
+        .facts
+        .path
+        .as_ref()
+        .and_then(|p| p.volume)
+        .map(|v| match v {
+            VolumeKind::Fixed => DeviceType::Fixed,
+            VolumeKind::Removable => DeviceType::Removable,
+            VolumeKind::Optical => DeviceType::Cdrom,
+            VolumeKind::Network => DeviceType::Network,
+        });
     e.file = Some(File {
         path_normalised: path,
         object_type: Some(o.object_type),
@@ -502,6 +748,7 @@ fn item_event(
                 .and_then(|h| h.parse::<Sha256Hex>().ok()),
             ..Hashes::default()
         },
+        device_type,
         user_writable_location: o.facts.path.as_ref().and_then(|p| p.user_writable),
         ..File::default()
     });
@@ -529,6 +776,8 @@ fn item_event(
         count: core::num::NonZeroU64::MIN,
         first_seen: o.at,
         window_revision: Some(revision),
+        written_by_window_process: o.written_by_window_process,
+        denied_location_exception: exception.and_then(|ex| ex.as_str().parse::<Token>().ok()),
     });
     Some(e)
 }

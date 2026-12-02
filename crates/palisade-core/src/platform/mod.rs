@@ -646,6 +646,54 @@ pub trait Registry {
 }
 
 // ---------------------------------------------------------------------------
+// Per-user known folders
+// ---------------------------------------------------------------------------
+
+/// Per-user known folders resolved for one user SID (#70).
+///
+/// Every path is an expanded absolute Windows path, or `None` when the folder
+/// could not be established for that user. Absent values leave the
+/// corresponding path variable unset so learning location heuristics fail
+/// closed.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct UserKnownFolders {
+    /// `%USERPROFILE%` (for example `C:\Users\alice`).
+    pub user_profile: Option<String>,
+    /// `%LOCALAPPDATA%` (for example `C:\Users\alice\AppData\Local`).
+    pub local_app_data: Option<String>,
+    /// `%APPDATA%` (roaming, for example `C:\Users\alice\AppData\Roaming`).
+    pub app_data: Option<String>,
+    /// `%TEMP%` and `%TMP%` folders for the user.
+    pub temp: Vec<String>,
+    /// The user's Downloads folder, if resolved (may be redirected outside
+    /// `%USERPROFILE%`).
+    pub downloads: Option<String>,
+    /// The user's Desktop folder, if resolved.
+    pub desktop: Option<String>,
+    /// The user's Documents (`Personal`) folder, if resolved.
+    pub documents: Option<String>,
+}
+
+/// Resolves per-user known folders for an acting user SID (#70).
+///
+/// The agent runs as `LOCAL SYSTEM`, so process environment variables belong
+/// to the service account rather than the interactive user whose process
+/// triggered learning or policy evaluation. Implementations resolve known
+/// folders strictly for `user_sid` and never fall back to another user's
+/// profile.
+pub trait UserFolderResolver: Send + Sync {
+    /// Resolves the known folders for `user_sid` (canonical Windows SID text,
+    /// such as `S-1-5-21-...-1001`). Returns `Ok(None)` when no profile is
+    /// found for that SID.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ErrorKind::InvalidInput`] if `user_sid` is malformed, or
+    /// another [`PlatformError`] if the underlying OS query fails.
+    fn resolve(&self, user_sid: &str) -> Result<Option<UserKnownFolders>>;
+}
+
+// ---------------------------------------------------------------------------
 // Events
 // ---------------------------------------------------------------------------
 

@@ -76,6 +76,8 @@ pub struct DevServer {
     pub hits: Arc<crate::analytics::routes::MemoryHitStore>,
     /// Shared signed agent update release & rollout store (#66).
     pub updates: Arc<crate::update::MemoryUpdateStore>,
+    /// Shared scoped learning window & report store (#70).
+    pub learning: Arc<crate::learning::store::MemoryLearningStore>,
     /// The authority, to sign policy bundles.
     pub authority: Arc<Authority>,
     /// The clock the service runs on.
@@ -376,6 +378,7 @@ impl DevServer {
             reports: Arc::new(crate::lookback::store::MemoryReports::default()),
             hits,
             updates,
+            learning: Arc::new(crate::learning::store::MemoryLearningStore::new()),
             authority,
             clock,
             code,
@@ -614,6 +617,24 @@ impl DevServer {
     pub fn unlock_routes(&self) -> axum::Router {
         crate::unlock::UnlockRoutes {
             service: Arc::clone(&self.unlock),
+            tokens: Arc::clone(&self.unlock_tokens) as Arc<dyn crate::token::TokenStore>,
+            clock: Arc::clone(&self.clock),
+        }
+        .routes()
+    }
+
+    /// Authenticated scoped learning window & report API routes (#70):
+    /// `/api/v1/learning/windows`, `/api/v1/learning/windows/{id}`,
+    /// `/api/v1/learning/windows/{id}/end`, and
+    /// `/api/v1/learning/windows/{id}/report`.
+    pub fn learning_routes(&self) -> axum::Router {
+        crate::learning::routes::LearningRoutes {
+            store: Arc::clone(&self.learning) as Arc<dyn crate::learning::store::LearningStore>,
+            devices: Arc::clone(&self.store),
+            events: Arc::clone(&self.events),
+            repo: Arc::clone(&self.repo),
+            applications: Arc::clone(&self.applications),
+            catalogues: Arc::clone(&self.catalogues),
             tokens: Arc::clone(&self.unlock_tokens) as Arc<dyn crate::token::TokenStore>,
             clock: Arc::clone(&self.clock),
         }
