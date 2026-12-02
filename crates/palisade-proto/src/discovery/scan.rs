@@ -70,6 +70,9 @@ pub struct ScanDevice {
     /// Server or workstation roles recorded for the device.
     #[serde(default)]
     pub roles: Vec<String>,
+    /// The CPU architecture, when recorded (for example `x64` or `arm64`).
+    #[serde(default)]
+    pub arch: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -204,6 +207,14 @@ pub fn import_with_key(
             roles.push(clean);
         }
     }
+    let arch = f
+        .device
+        .arch
+        .as_deref()
+        .map(|a| bounded("device.arch", a, MAX_NAME_CHARS))
+        .transpose()
+        .map_err(ImportError::Format)?
+        .flatten();
     let mut out = Outcome::default();
     for (i, e) in f.entries.into_iter().enumerate() {
         let at = u64::try_from(i).unwrap_or(u64::MAX).saturating_add(1);
@@ -265,6 +276,7 @@ pub fn import_with_key(
         device: ScanDevice {
             name,
             roles,
+            arch,
             ..f.device
         },
         partial: f.partial,

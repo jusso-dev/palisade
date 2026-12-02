@@ -33,6 +33,7 @@ fn inv(files: Vec<InventoryFile>) -> Inventory {
         device: device(1),
         name: Some("REF".into()),
         group: Some(uuid(0xbb)),
+        arch: None,
         files,
         partial: false,
     }

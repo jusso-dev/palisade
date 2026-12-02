@@ -119,11 +119,14 @@ pub enum GuardId {
     /// `G900`: an organisation-defined custom guardrail expressed in the E02
     /// condition language or by catalogue category (#75).
     Custom,
+    /// `G020`: proposal came from an imported or partial baseline capture
+    /// (#77, #481).
+    UnverifiedBaseline,
 }
 
 impl GuardId {
     /// Every guardrail.
-    pub const ALL: [Self; 21] = [
+    pub const ALL: [Self; 22] = [
         Self::UserWritablePath,
         Self::BroadPath,
         Self::ShellOrInterpreterParent,
@@ -145,6 +148,7 @@ impl GuardId {
         Self::KnownMalicious,
         Self::ImportedOnlyEvidence,
         Self::Custom,
+        Self::UnverifiedBaseline,
     ];
 
     /// The issue's short code, such as `G001`.
@@ -172,6 +176,7 @@ impl GuardId {
             Self::KnownMalicious => "G018",
             Self::ImportedOnlyEvidence => "G019",
             Self::Custom => "G900",
+            Self::UnverifiedBaseline => "G020",
         }
     }
 
@@ -197,6 +202,7 @@ impl GuardId {
             | Self::SimulationUnavailable
             | Self::CatalogueRisk
             | Self::ImportedOnlyEvidence
+            | Self::UnverifiedBaseline
             | Self::Custom => Severity::Hold,
             Self::ExcessiveScope | Self::DeveloperArtifacts => Severity::Warn,
         }
@@ -261,6 +267,9 @@ impl GuardId {
                 "imported or offline evidence alone cannot authorise a rule automatically"
             }
             Self::Custom => "matched an organisation-defined guardrail",
+            Self::UnverifiedBaseline => {
+                "proposals from an imported or partial baseline require manual review"
+            }
         }
     }
 }
@@ -945,6 +954,12 @@ pub struct Context<'a> {
     /// imported or offline discovery sources contributed to the evidence
     /// (#73, #475).
     pub provenance: Option<&'a BTreeMap<Sha256Hex, crate::discovery::Provenance>>,
+    /// Known-good file hashes from an agent-collected `ReferenceOnly` baseline
+    /// assigned to the destination group (#481). When every file in a
+    /// recommendation is present here, `G013` (`low_evidence`) friction is
+    /// lowered from the default `Hold` to `Warn` (unless the tenant explicitly
+    /// configured a severity for `G013`).
+    pub reference_baseline: Option<&'a BTreeSet<Sha256Hex>>,
 }
 
 /// Checks the chosen rules of a recommendation.
@@ -1078,13 +1093,33 @@ pub fn check_proposal(
             _ => 0,
         };
         if e.devices < settings.min_devices || days < settings.min_days_observed {
-            out.push(settings.result(
-                GuardId::LowEvidence,
-                format!(
-                    "seen on {} device(s) over {days} day(s); {} devices and {} days are needed",
-                    e.devices, settings.min_devices, settings.min_days_observed
-                ),
-            ));
+            let in_reference = ctx.reference_baseline.is_some_and(|known| {
+                !e.files.is_empty() && e.files.iter().all(|s| known.contains(s))
+            });
+            if in_reference {
+                let severity = settings
+                    .severities
+                    .get(&GuardId::LowEvidence)
+                    .copied()
+                    .unwrap_or(Severity::Warn)
+                    .max(GuardId::LowEvidence.floor());
+                out.push(GuardrailResult {
+                    id: GuardId::LowEvidence,
+                    severity,
+                    message: format!(
+                        "seen on {} device(s) over {days} day(s) (needed {} devices and {} days); matched the group's reference baseline",
+                        e.devices, settings.min_devices, settings.min_days_observed
+                    ),
+                });
+            } else {
+                out.push(settings.result(
+                    GuardId::LowEvidence,
+                    format!(
+                        "seen on {} device(s) over {days} day(s); {} devices and {} days are needed",
+                        e.devices, settings.min_devices, settings.min_days_observed
+                    ),
+                ));
+            }
         }
     }
 

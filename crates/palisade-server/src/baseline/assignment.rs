@@ -20,7 +20,7 @@ use serde_json::{Value, json};
 use sqlx::types::Uuid;
 
 use super::{
-    drift::{self, Options, Reference},
+    drift::{self, Options},
     routes::{
         DevBaselines, check_capture_arch, compile_for_review, detailed_problem, new_id,
         parse_target_arch,
@@ -99,15 +99,14 @@ async fn assigned_drift(
         .map_err(db_error)?
         .ok_or_else(missing)?;
     tokio::task::spawn_blocking(move || {
-        let reference = Reference {
-            entries: &baseline.entries,
-            filter: &baseline.filter,
-        };
-        let drift = drift::compare(reference, &inventory, &Options::default());
-        Json(json!({"group_id": group, "baseline": baseline.summary(), "drift": drift}))
+        let drift = drift::compare_checked(&baseline, &inventory, &Options::default())
+            .map_err(|e| detailed_problem(StatusCode::UNPROCESSABLE_ENTITY, e.to_string()))?;
+        Ok(Json(
+            json!({"group_id": group, "baseline": baseline.summary(), "drift": drift}),
+        ))
     })
     .await
-    .map_err(|_| Problem::for_status(StatusCode::INTERNAL_SERVER_ERROR))
+    .map_err(|_| Problem::for_status(StatusCode::INTERNAL_SERVER_ERROR))?
 }
 
 async fn assigned_id(
@@ -198,6 +197,7 @@ async fn assigned_trust_source(
             "hash_rule_count": compilation.hash_rule_count,
             "hash_remainder_count": compilation.hash_remainder_count,
             "large_hash_warning": compilation.large_hash_warning,
+            "bloat_warning": compilation.bloat_warning,
             "skipped_entries": compilation.skipped_entries,
             "draft_simulation": simulation,
         })))

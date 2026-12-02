@@ -284,6 +284,7 @@ fn ctx<'a>(
         catalogue: None,
         malicious_files: None,
         provenance: None,
+        reference_baseline: None,
     }
 }
 
@@ -325,6 +326,35 @@ fn g013_low_evidence_is_held_unless_captured() {
         )
         .is_empty()
     );
+}
+
+#[test]
+fn g013_reference_only_baseline_lowers_low_evidence_to_warn() {
+    let ev = signed_ev(&[1, 2], 0);
+    let rec = rec_of(&ev);
+    let dest = Destination::default();
+    let sim = replayed();
+    let settings = Settings::default();
+
+    let mut check_ctx = ctx(&ev, &dest, Some(&sim), None);
+    let without_ref = check(&rec, &check_ctx, &settings);
+    assert_eq!(ids_of(&without_ref), [GuardId::LowEvidence]);
+    assert_eq!(without_ref[0].severity, Severity::Hold);
+
+    let known: BTreeSet<Sha256Hex> = rec.evidence.files.iter().copied().collect();
+    check_ctx.reference_baseline = Some(&known);
+    let with_ref = check(&rec, &check_ctx, &settings);
+    assert_eq!(ids_of(&with_ref), [GuardId::LowEvidence]);
+    assert_eq!(with_ref[0].severity, Severity::Warn);
+    assert!(with_ref[0].message.contains("reference baseline"));
+
+    // Explicit tenant override on G013 (for example Block) is still honored.
+    let mut strict = Settings::default();
+    strict
+        .set_severity(GuardId::LowEvidence, Severity::Block)
+        .unwrap();
+    let strict_g = check(&rec, &check_ctx, &strict);
+    assert_eq!(strict_g[0].severity, Severity::Block);
 }
 
 #[test]

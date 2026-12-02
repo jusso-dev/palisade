@@ -182,6 +182,9 @@ pub struct ScanArgs {
     /// Attach pre-exported installed-software inventory JSON records (`programs`).
     #[arg(long, value_name = "JSON", conflicts_with = "no_software")]
     pub software_file: Option<PathBuf>,
+    /// CPU architecture recorded in `device.arch` (for example `x64` or `arm64`).
+    #[arg(long)]
+    pub arch: Option<String>,
     /// Write a signed, compressed archive for .palscan paths, or JSON for other paths.
     #[arg(long)]
     pub out: Option<PathBuf>,
@@ -1233,6 +1236,14 @@ fn scan_to_json(args: &ScanArgs, scanned_at: Timestamp) -> Result<Vec<u8>, Strin
     if !clean_roles.is_empty() {
         device.insert("roles".to_owned(), Value::Array(clean_roles));
     }
+    if let Some(arch) = args
+        .arch
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        device.insert("arch".to_owned(), Value::String(arch.to_owned()));
+    }
 
     let mut doc = Map::new();
     doc.insert("schema".to_owned(), Value::String(SCAN_SCHEMA.to_owned()));
@@ -1308,7 +1319,8 @@ mod tests {
         fs::write(dir.join("hello.ps1"), b"Write-Host 'hello'\n").unwrap();
         fs::write(sub.join("notes.txt"), b"sample payload bytes").unwrap();
 
-        let args = test_args(vec![dir.clone()]);
+        let mut args = test_args(vec![dir.clone()]);
+        args.arch = Some("x64".to_owned());
         let ts = Timestamp::parse_utc("2026-11-30T12:00:00Z").unwrap();
         let bytes = scan_to_json(&args, ts).unwrap();
 
@@ -1316,6 +1328,7 @@ mod tests {
         assert_eq!(imported.device.name, "AIRGAP-01");
         assert_eq!(imported.device.os.as_deref(), Some("Windows 11 Enterprise"));
         assert_eq!(imported.device.os_build.as_deref(), Some("26100.2314"));
+        assert_eq!(imported.device.arch.as_deref(), Some("x64"));
         assert!(imported.outcome.rejected.is_empty());
         assert_eq!(imported.outcome.items.len(), 2);
         assert!(imported.outcome.items.iter().all(|i| i.sha256.is_some()));

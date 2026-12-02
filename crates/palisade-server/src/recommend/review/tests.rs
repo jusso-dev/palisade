@@ -813,6 +813,7 @@ async fn auto_apply_end_to_end_with_revert_restoring_the_decisions() {
                 catalogue: None,
                 malicious_files: None,
                 provenance: None,
+                reference_baseline: None,
             };
             let guardrails = guard::check(r, &context, &guard::Settings::default());
             assert!(guardrails.is_empty(), "{guardrails:?}");

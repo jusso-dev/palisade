@@ -74,6 +74,7 @@ fn checked_inventory<'a>(
                 catalogue: None,
                 malicious_files: None,
                 provenance: None,
+                reference_baseline: None,
             };
             let guardrails = guard::check(rec, &context, &guard::Settings::default());
             assert!(

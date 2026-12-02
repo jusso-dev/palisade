@@ -413,6 +413,17 @@ pub struct TrustSourceCompilation {
     pub skipped_entries: usize,
     /// `true` when `hash_remainder_count > LARGE_HASH_WARNING_THRESHOLD` (`10_000`).
     pub large_hash_warning: bool,
+    /// Explicit human-readable bloat warning when `large_hash_warning` is `true`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bloat_warning: Option<String>,
+}
+
+impl TrustSourceCompilation {
+    /// Total number of compiled allow rules (`signer_rule_count + hash_rule_count`).
+    #[must_use]
+    pub fn total_rule_count(&self) -> usize {
+        self.rules.len()
+    }
 }
 
 /// Compiles an agent-collected baseline into validated `palisade-policy` allow
@@ -523,14 +534,36 @@ pub fn compile_trust_source(
     }
 
     draft::validate(&rules).map_err(TrustSourceError::InvalidRules)?;
+    // Defense in depth (#481): compiled TrustSource rules must never violate
+    // blocking #75 guardrails (for example weak hashes, bare publishers, or
+    // unsafe path rules).
+    let default_guard = crate::recommend::guard::Settings::default();
+    let blocked_guardrails: Vec<String> = rules
+        .iter()
+        .flat_map(|r| crate::recommend::guard::check_rule(r, &default_guard))
+        .filter(|g| g.severity == crate::recommend::guard::Severity::Block)
+        .map(|g| format!("{}: {}", g.id.code(), g.message))
+        .collect();
+    if !blocked_guardrails.is_empty() {
+        return Err(TrustSourceError::InvalidRules(blocked_guardrails));
+    }
     let hash_remainder_count = distinct_hashes.len();
+    let large_hash_warning = hash_remainder_count > LARGE_HASH_WARNING_THRESHOLD;
+    let bloat_warning = large_hash_warning.then(|| {
+        format!(
+            "TrustSource compilation emitted {hash_remainder_count} hash remainder entries \
+             ({hash_rule_count} hash rules), exceeding the {LARGE_HASH_WARNING_THRESHOLD} \
+             hash threshold; sign internal binaries or use ReferenceOnly mode to avoid policy bloat"
+        )
+    });
     Ok(TrustSourceCompilation {
         rules,
         signer_rule_count,
         hash_rule_count,
         hash_remainder_count,
         skipped_entries,
-        large_hash_warning: hash_remainder_count > LARGE_HASH_WARNING_THRESHOLD,
+        large_hash_warning,
+        bloat_warning,
     })
 }
 
@@ -633,6 +666,7 @@ mod tests {
                 fixed_volume: Some(true),
                 user_writable: Some(false),
                 executed: true,
+                blocked: false,
             },
             // Signed OS DLL (same publisher+product -> merged into signer rule).
             InventoryFile {
@@ -651,6 +685,7 @@ mod tests {
                 fixed_volume: Some(true),
                 user_writable: Some(false),
                 executed: true,
+                blocked: false,
             },
             // Signed driver -> must compile to hash remainder, never publisher-only.
             InventoryFile {
@@ -668,6 +703,7 @@ mod tests {
                 fixed_volume: Some(true),
                 user_writable: Some(false),
                 executed: true,
+                blocked: false,
             },
             // Unsigned local helper -> hash remainder.
             InventoryFile {
@@ -683,12 +719,14 @@ mod tests {
                 fixed_volume: Some(true),
                 user_writable: Some(false),
                 executed: false,
+                blocked: false,
             },
         ];
         let inv = Inventory {
             device: HostId(uuid(1)),
             name: Some("ref-win11".to_owned()),
             group: None,
+            arch: Some("x64".to_owned()),
             files,
             partial: false,
         };
@@ -795,6 +833,7 @@ mod tests {
             device: HostId(uuid(1)),
             name: Some("golden-mismatch".to_owned()),
             group: None,
+            arch: Some("x64".to_owned()),
             files: vec![
                 // Signed file whose Authenticode signer_product differs from PE version ProductName.
                 InventoryFile {
@@ -812,6 +851,7 @@ mod tests {
                     fixed_volume: Some(true),
                     user_writable: Some(false),
                     executed: true,
+                    blocked: false,
                 },
                 // Signed file with signer_product only (no PE version ProductName).
                 InventoryFile {
@@ -829,6 +869,7 @@ mod tests {
                     fixed_volume: Some(true),
                     user_writable: Some(false),
                     executed: true,
+                    blocked: false,
                 },
             ],
             partial: false,
@@ -934,5 +975,72 @@ mod tests {
                 BaselineSource::OfflineScan
             ))
         );
+    }
+
+    #[test]
+    fn trust_source_emits_explicit_bloat_warning_above_ten_thousand_hashes() {
+        let count = LARGE_HASH_WARNING_THRESHOLD + 1;
+        let mut files = Vec::with_capacity(count);
+        for i in 0..count {
+            let mut bytes = [0u8; 32];
+            bytes[..8].copy_from_slice(&(i as u64).to_be_bytes());
+            let mut f = InventoryFile::new(Sha256Hex::from_bytes(bytes));
+            f.path = Some(format!(r"C:\Program Files\Unsigned\tool_{i:05}.exe"));
+            f.facts.kind = Some(FileKind::Exe);
+            files.push(f);
+        }
+        let inv = Inventory {
+            device: HostId(uuid(1)),
+            name: Some("unsigned-heavy".to_owned()),
+            group: None,
+            arch: Some("x64".to_owned()),
+            files,
+            partial: false,
+        };
+        let meta = Meta {
+            name: "Unsigned Heavy".to_owned(),
+            arch: Some("x64".to_owned()),
+            ..Meta::default()
+        };
+        let filter = Filter::default();
+        let baseline = capture(
+            &Capture {
+                id: uuid(8),
+                version: 1,
+                meta: &meta,
+                source: BaselineSource::TemplateImage,
+                source_ref: uuid(1).to_string(),
+                at: ts(),
+                by: "admin",
+                filter: &filter,
+            },
+            &inv,
+        )
+        .unwrap();
+
+        let mut seq = 1u64;
+        let compiled = compile_trust_source(&baseline, &mut || {
+            let mut b = [0u8; 16];
+            b[8..16].copy_from_slice(&seq.to_be_bytes());
+            b[6] = 0x70;
+            b[8] = 0x80 | (b[8] & 0x3f);
+            seq += 1;
+            Uuid7::from_bytes(b).unwrap()
+        })
+        .unwrap();
+
+        assert_eq!(compiled.signer_rule_count, 0);
+        assert_eq!(compiled.hash_remainder_count, count);
+        assert_eq!(
+            compiled.total_rule_count(),
+            compiled.signer_rule_count + compiled.hash_rule_count
+        );
+        assert!(compiled.large_hash_warning);
+        let warning = compiled
+            .bloat_warning
+            .as_deref()
+            .expect("explicit bloat warning must be set above 10,000 hashes");
+        assert!(warning.contains("10001"), "{warning}");
+        assert!(warning.contains("10000"), "{warning}");
     }
 }
