@@ -3287,15 +3287,9 @@ async fn three_http2_handshake_failures_fall_back_to_https_json_and_probe_recove
             self.hits.fetch_add(1, Ordering::Relaxed);
             Ok(tonic::Response::new(CheckInReply {
                 server_time: now().to_string(),
-                policy_version: None,
-                bundle_hash: None,
                 trust_version: 1,
                 next_checkin_s: 60,
-                commands: Vec::new(),
-                revoked_unlock_nonces: Vec::new(),
-                update_offer: None,
-                cli_lockout_reset_id: None,
-                release_command: None,
+                ..Default::default()
             }))
         }
         async fn get_policy(
@@ -3468,6 +3462,13 @@ async fn three_http2_handshake_failures_fall_back_to_https_json_and_probe_recove
     assert_eq!(h2_hits.load(Ordering::Relaxed), 0);
     assert!(h1_hits.load(Ordering::Relaxed) >= 1);
 
+    // The installed service supplies health. Its first gRPC round must encode the snapshot.
+    let detail: palisade_proto::comms::health::HealthDetail =
+        serde_json::from_value(serde_json::json!({
+            "state": "running", "protection": "protected", "subsystems": []
+        }))
+        .unwrap();
+    ctx.health = Some(Arc::new(move || Some(detail.clone())));
     // Enable HTTP/2 on the server and expire the retry probe timer -> next round probes and recovers gRPC!
     h2_enabled.store(true, Ordering::Release);
     ctx.client.expire_grpc_probe_due();

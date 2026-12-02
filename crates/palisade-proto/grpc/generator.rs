@@ -19,6 +19,11 @@ fn main() {
         "PolicySectionHashes",
         "ModeReport",
         "HealthDetail",
+        "HealthDelta",
+        "SelftestSummary",
+        "SelftestCheck",
+        "NativePolicyPatch",
+        "SelftestPatch",
         "SubsystemHealth",
         "NativePolicyInventory",
         "NativePolicy",
@@ -44,6 +49,10 @@ fn main() {
     ] {
         builder = builder.message_attribute(name, "#[derive(serde::Serialize, serde::Deserialize)] #[serde(default, deny_unknown_fields)]");
     }
+    builder = builder.message_attribute(
+        "DegradedReasons",
+        "#[derive(serde::Serialize, serde::Deserialize)] #[serde(transparent)]",
+    );
     for name in [
         "sha256",
         "recompute",
@@ -58,10 +67,16 @@ fn main() {
             r#"#[serde(skip_serializing_if = "Option::is_none")]"#,
         );
     }
-    builder = builder.field_attribute(
+    for name in [
         "CommandAck.detail",
-        r#"#[serde(skip_serializing_if = "Option::is_none")]"#,
-    );
+        "NativePolicyPatch.value",
+        "SelftestPatch.value",
+    ] {
+        builder = builder.field_attribute(
+            name,
+            r#"#[serde(skip_serializing_if = "Option::is_none")]"#,
+        );
+    }
     builder
         .compile_protos(
             &[dir.join("agent.proto"), dir.join("fileid.proto")],

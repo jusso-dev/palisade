@@ -88,7 +88,8 @@ mod tests {
         // Uptime (field 3) can precede version (field 1), even at its default.
         let input = [0x18, 0, 0x0a, 1, b'1'];
         assert!(validate(&input, CheckInReport::FIELDS).is_ok());
-        assert!(validate(&[0xa0, 0x01, 1], CheckInReport::FIELDS).is_err());
+        // Unknown field 127, independent of the current last assigned field.
+        assert!(validate(&[0xf8, 0x07, 1], CheckInReport::FIELDS).is_err());
         // LocalPolicyStatus (field 7): legitimate stale flag, then an unrecognised field 9.
         assert!(validate(&[0x3a, 2, 0x18, 1], CheckInReport::FIELDS).is_ok());
         assert!(validate(&[0x3a, 2, 0x48, 1], CheckInReport::FIELDS).is_err());

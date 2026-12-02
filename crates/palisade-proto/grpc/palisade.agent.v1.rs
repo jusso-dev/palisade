@@ -109,6 +109,14 @@ pub struct CheckInReport {
     pub confirmed_release_nonce: ::core::option::Option<::prost::alloc::string::String>,
     #[prost(string, repeated, tag = "19")]
     pub server_roles: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+    #[prost(uint64, optional, tag = "20")]
+    pub health_version: ::core::option::Option<u64>,
+    #[prost(message, optional, tag = "21")]
+    pub health_delta: ::core::option::Option<HealthDelta>,
+    #[prost(string, optional, tag = "22")]
+    pub smbios_uuid: ::core::option::Option<::prost::alloc::string::String>,
+    #[prost(string, repeated, tag = "23")]
+    pub macs: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
 }
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -163,6 +171,83 @@ pub struct HealthDetail {
     pub subsystems: ::prost::alloc::vec::Vec<SubsystemHealth>,
     #[prost(message, optional, tag = "5")]
     pub native_policies: ::core::option::Option<NativePolicyInventory>,
+    #[prost(message, optional, tag = "6")]
+    pub selftest: ::core::option::Option<SelftestSummary>,
+}
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct SelftestSummary {
+    #[prost(string, tag = "1")]
+    pub ran_at: ::prost::alloc::string::String,
+    #[prost(string, tag = "2")]
+    pub overall: ::prost::alloc::string::String,
+    #[prost(message, repeated, tag = "3")]
+    pub checks: ::prost::alloc::vec::Vec<SelftestCheck>,
+}
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct SelftestCheck {
+    #[prost(string, tag = "1")]
+    pub name: ::prost::alloc::string::String,
+    #[prost(string, tag = "2")]
+    pub status: ::prost::alloc::string::String,
+    #[prost(string, optional, tag = "3")]
+    pub message: ::core::option::Option<::prost::alloc::string::String>,
+    #[prost(uint32, tag = "4")]
+    pub duration_ms: u32,
+}
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct HealthDelta {
+    #[prost(uint64, tag = "1")]
+    pub base_version: u64,
+    #[prost(uint64, tag = "2")]
+    pub version: u64,
+    #[prost(string, optional, tag = "3")]
+    pub state: ::core::option::Option<::prost::alloc::string::String>,
+    #[prost(string, optional, tag = "4")]
+    pub protection: ::core::option::Option<::prost::alloc::string::String>,
+    #[prost(message, optional, tag = "5")]
+    pub degraded_reasons: ::core::option::Option<DegradedReasons>,
+    #[prost(message, repeated, tag = "6")]
+    pub subsystems_changed: ::prost::alloc::vec::Vec<SubsystemHealth>,
+    #[prost(string, repeated, tag = "7")]
+    pub subsystems_removed: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+    #[prost(message, optional, tag = "8")]
+    pub native_policies: ::core::option::Option<NativePolicyPatch>,
+    #[prost(message, optional, tag = "9")]
+    pub selftest: ::core::option::Option<SelftestPatch>,
+}
+/// An absent list preserves the previous reasons. A present, empty list clears them.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(transparent)]
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct DegradedReasons {
+    #[prost(string, repeated, tag = "1")]
+    pub reasons: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+}
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct NativePolicyPatch {
+    #[prost(string, tag = "1")]
+    pub op: ::prost::alloc::string::String,
+    #[prost(message, optional, tag = "2")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub value: ::core::option::Option<NativePolicyInventory>,
+}
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct SelftestPatch {
+    #[prost(string, tag = "1")]
+    pub op: ::prost::alloc::string::String,
+    #[prost(message, optional, tag = "2")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub value: ::core::option::Option<SelftestSummary>,
 }
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -260,6 +345,12 @@ pub struct CheckInReply {
     pub cli_lockout_reset_id: ::core::option::Option<::prost::alloc::string::String>,
     #[prost(string, optional, tag = "10")]
     pub release_command: ::core::option::Option<::prost::alloc::string::String>,
+    #[prost(bool, tag = "11")]
+    pub resync_health: bool,
+    #[prost(uint64, tag = "12")]
+    pub revocation_version: u64,
+    #[prost(bool, tag = "13")]
+    pub quarantined: bool,
 }
 /// The validated repository command union from the JSON contract. Required
 /// fields depend on the type and are checked before dispatch on both transports.

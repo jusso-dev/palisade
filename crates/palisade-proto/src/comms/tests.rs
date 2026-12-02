@@ -665,6 +665,54 @@ fn native_policy_health_preserves_boundaries_across_check_in_encodings() {
     assert!(serde_json::from_value::<health::HealthDetail>(json).is_err());
 }
 
+#[cfg(feature = "grpc")]
+#[test]
+fn versioned_check_in_round_trips_full_health_and_delta_patch_presence() {
+    use prost::Message as _;
+    use serde_json::json;
+
+    let mut report: CheckIn = serde_json::from_value(json!({
+        "agent_version": "0.1.0", "uptime_s": 1, "trust_version": 1, "health": "healthy",
+        "smbios_uuid": "a244370e-44c9-4c06-b551-f6016e563076", "macs": ["aa:bb:cc:dd:ee:ff"]
+    }))
+    .unwrap();
+    let empty: health::HealthDetail = serde_json::from_value(json!({
+        "state": "running", "protection": "protected", "subsystems": []
+    }))
+    .unwrap();
+    let full: health::HealthDetail = serde_json::from_value(json!({
+        "state": "degraded", "protection": "unknown", "degraded_reasons": ["inventory"],
+        "subsystems": [{"name": "inventory", "status": "warn"}],
+        "native_policies": {"checked_at": "2026-11-24T03:15:22.000000Z",
+                            "source": "active_directory", "policies": []},
+        "selftest": {"ran_at": "2026-11-24T03:15:22.000000Z", "overall": "warn",
+                     "checks": [{"name": "inventory", "status": "warn", "duration_ms": 5}]}
+    }))
+    .unwrap();
+    let assert_report = |report: &CheckIn| {
+        let wire: grpc::CheckInReport =
+            serde_json::from_slice(&serde_json::to_vec(report).unwrap()).unwrap();
+        let decoded = grpc::CheckInReport::decode(wire.encode_to_vec().as_slice()).unwrap();
+        let received: CheckIn =
+            serde_json::from_slice(&serde_json::to_vec(&decoded).unwrap()).unwrap();
+        assert_eq!(&received, report);
+    };
+    report.detail = Some(full.clone());
+    report.health_version = Some(1);
+    assert_report(&report);
+    report.detail = None;
+    report.health_version = None;
+    // Unchanged, cleared and replaced optional fields must stay distinct on the wire.
+    for delta in [
+        full.diff(&full, 1),
+        full.diff(&empty, 2),
+        empty.diff(&full, 3),
+    ] {
+        report.health_delta = Some(delta);
+        assert_report(&report);
+    }
+}
+
 #[test]
 fn renew_request_signs_opens_and_separates_domains() {
     use crate::pki::leaf_key::LeafKey;
@@ -780,6 +828,15 @@ fn check_in_update_fields_round_trip_and_omit_when_none() {
     assert!(raw.contains("\"quarantined\":true"), "{raw}");
     assert!(!raw.contains("resync_health"), "{raw}");
     assert_eq!(serde_json::from_str::<CheckInResponse>(&raw).unwrap(), resp);
+    #[cfg(feature = "grpc")]
+    {
+        use prost::Message as _;
+        let wire: grpc::CheckInReply = serde_json::from_str(&raw).unwrap();
+        let decoded = grpc::CheckInReply::decode(wire.encode_to_vec().as_slice()).unwrap();
+        let received: CheckInResponse =
+            serde_json::from_value(serde_json::to_value(decoded).unwrap()).unwrap();
+        assert_eq!(received, resp);
+    }
 }
 
 #[test]

@@ -31,6 +31,10 @@ impl Schema for super::grpc::CheckInReport {
         Field(17, None),
         Field(18, None),
         Field(19, None),
+        Field(20, None),
+        Field(21, Some(super::grpc::HealthDelta::FIELDS)),
+        Field(22, None),
+        Field(23, None),
     ];
 }
 impl Schema for super::grpc::LocalPolicyStatus {
@@ -64,6 +68,52 @@ impl Schema for super::grpc::HealthDetail {
         Field(3, None),
         Field(4, Some(super::grpc::SubsystemHealth::FIELDS)),
         Field(5, Some(super::grpc::NativePolicyInventory::FIELDS)),
+        Field(6, Some(super::grpc::SelftestSummary::FIELDS)),
+    ];
+}
+impl Schema for super::grpc::SelftestSummary {
+    const FIELDS: &'static [Field] = &[
+        Field(1, None),
+        Field(2, None),
+        Field(3, Some(super::grpc::SelftestCheck::FIELDS)),
+    ];
+}
+impl Schema for super::grpc::SelftestCheck {
+    const FIELDS: &'static [Field] = &[
+        Field(1, None),
+        Field(2, None),
+        Field(3, None),
+        Field(4, None),
+    ];
+}
+impl Schema for super::grpc::HealthDelta {
+    const FIELDS: &'static [Field] = &[
+        Field(1, None),
+        Field(2, None),
+        Field(3, None),
+        Field(4, None),
+        Field(5, Some(super::grpc::DegradedReasons::FIELDS)),
+        Field(6, Some(super::grpc::SubsystemHealth::FIELDS)),
+        Field(7, None),
+        Field(8, Some(super::grpc::NativePolicyPatch::FIELDS)),
+        Field(9, Some(super::grpc::SelftestPatch::FIELDS)),
+    ];
+}
+impl Schema for super::grpc::DegradedReasons {
+    const FIELDS: &'static [Field] = &[
+        Field(1, None),
+    ];
+}
+impl Schema for super::grpc::NativePolicyPatch {
+    const FIELDS: &'static [Field] = &[
+        Field(1, None),
+        Field(2, Some(super::grpc::NativePolicyInventory::FIELDS)),
+    ];
+}
+impl Schema for super::grpc::SelftestPatch {
+    const FIELDS: &'static [Field] = &[
+        Field(1, None),
+        Field(2, Some(super::grpc::SelftestSummary::FIELDS)),
     ];
 }
 impl Schema for super::grpc::NativePolicyInventory {
@@ -123,6 +173,9 @@ impl Schema for super::grpc::CheckInReply {
         Field(8, Some(super::grpc::UpdateOffer::FIELDS)),
         Field(9, None),
         Field(10, None),
+        Field(11, None),
+        Field(12, None),
+        Field(13, None),
     ];
 }
 impl Schema for super::grpc::RepositoryCommand {

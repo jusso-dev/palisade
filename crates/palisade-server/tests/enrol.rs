@@ -514,10 +514,19 @@ async fn grpc_policy_nudge_reaches_the_enrolled_device_and_it_fetches_the_signed
         .unwrap()
         .unwrap();
     assert_eq!(Kind::try_from(message.kind).unwrap(), Kind::PolicyAvailable);
-    let report =
-        serde_json::from_slice::<palisade_proto::comms::grpc::CheckInReport>(&check_in_body())
-            .unwrap();
-    let mut probe = tonic::Request::new(report.clone());
+    // The installed service attaches a versioned health snapshot to its first check-in.
+    let mut report: CheckIn = serde_json::from_slice(&check_in_body()).unwrap();
+    report.detail = Some(
+        serde_json::from_value(serde_json::json!({
+            "state": "running", "protection": "protected", "subsystems": []
+        }))
+        .unwrap(),
+    );
+    report.health_version = Some(1);
+    let wire_report = |report: &CheckIn| -> palisade_proto::comms::grpc::CheckInReport {
+        serde_json::from_slice(&serde_json::to_vec(report).unwrap()).unwrap()
+    };
+    let mut probe = tonic::Request::new(wire_report(&report));
     probe.metadata_mut().insert(
         "palisade-probe",
         tonic::metadata::MetadataValue::from_static("1"),
@@ -526,7 +535,7 @@ async fn grpc_policy_nudge_reaches_the_enrolled_device_and_it_fetches_the_signed
         rpc.check_in(probe).await.unwrap_err().code(),
         tonic::Code::InvalidArgument
     );
-    let mut request = tonic::Request::new(report);
+    let mut request = tonic::Request::new(wire_report(&report));
     request.metadata_mut().insert(
         palisade_proto::comms::IMAGE_ORIGIN_HEADER,
         tonic::metadata::MetadataValue::from_static("unregistered"),
@@ -577,6 +586,20 @@ async fn grpc_policy_nudge_reaches_the_enrolled_device_and_it_fetches_the_signed
         .envelope;
     assert_eq!(file, from_unknown);
     assert!(published.elapsed() < Duration::from_secs(10));
+    let baseline = report.detail.take().unwrap();
+    report.health_version = None;
+    report.health_delta = Some(baseline.diff(&baseline, 1));
+    // First delta advances the server to version 2. Replaying it requests a full resync.
+    for expect_resync in [false, true] {
+        let reply = rpc
+            .check_in(wire_report(&report))
+            .await
+            .unwrap()
+            .into_inner();
+        let reply: CheckInResponse =
+            serde_json::from_value(serde_json::to_value(reply).unwrap()).unwrap();
+        assert_eq!(reply.resync_health, expect_resync);
+    }
     drop(nudges);
     drop(rpc);
     env.running.shutdown().await;
