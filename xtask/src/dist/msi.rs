@@ -9,7 +9,7 @@
 //! versions ask every user to accept an additional licence agreement, which
 //! CI must not accept on the maintainer's behalf (docs/packaging.md).
 //!
-//! The package uses no WiX extension and no custom action code: services,
+//! The package uses standard MSI tables and an upgrade settings script: services,
 //! service SIDs and ACLs are all standard Windows Installer 5 tables. The
 //! custom actions set properties, and one runs the operating system's own
 //! service-control tool to set the recovery actions, which the installer's
@@ -575,13 +575,15 @@ mod tests {
         let unlock_upgrade = r#"<CustomAction Id="UnlockForUpgrade" Directory="INSTALLFOLDER" Execute="immediate" Return="ignore" HideTarget="yes"
                   ExeCommand="&quot;[INSTALLFOLDER]palisade-agent.exe&quot; --unlock-stop=[UNLOCK_TOKEN]" />"#;
         let alias = r#"<SetProperty Action="UnlockTokenFromAllowUninstall" Id="UNLOCK_TOKEN" Value="[ALLOW_UNINSTALL]" After="AppSearch" Sequence="execute" Condition="NOT UNLOCK_TOKEN AND ALLOW_UNINSTALL" />"#;
-        let upgrade_condition = r#"Condition="UNLOCK_TOKEN AND NOT (REMOVE ~= &quot;ALL&quot;) AND NOT PALISADE_DOWNGRADE_DETECTED AND (Installed OR WIX_UPGRADE_DETECTED)""#;
+        let upgrade_condition = r#"Condition="NOT Keep_PALISADE_DATA_DIR AND UNLOCK_TOKEN AND NOT (REMOVE ~= &quot;ALL&quot;) AND NOT PALISADE_DOWNGRADE_DETECTED AND (Installed OR WIX_UPGRADE_DETECTED)""#;
+        let custom_store_condition = r#"Condition="Keep_PALISADE_DATA_DIR AND (Installed OR WIX_UPGRADE_DETECTED) AND NOT (REMOVE ~= &quot;ALL&quot;) AND ((UNLOCK_TOKEN AND NOT PALISADE_DOWNGRADE_DETECTED) OR (PALISADE_DOWNGRADE_DETECTED AND ALLOWDOWNGRADE = &quot;1&quot;))""#;
         for (what, text) in [
             ("UnlockForUninstall", unlock_uninstall),
             ("AuthorizeDowngrade", unlock_downgrade),
             ("UnlockForUpgrade", unlock_upgrade),
             ("the ALLOW_UNINSTALL alias", alias),
             ("the upgrade unlock condition", upgrade_condition),
+            ("the custom store unlock condition", custom_store_condition),
         ] {
             assert_eq!(wxs.matches(text).count(), 1, "{what}");
         }
@@ -596,6 +598,7 @@ mod tests {
             unlock_upgrade,
             alias,
             upgrade_condition,
+            custom_store_condition,
         ] {
             rest = rest.replace(text, "");
         }
@@ -611,7 +614,7 @@ mod tests {
                 "{name} must only be declared"
             );
         }
-        // The flags are the agent's, and only these five hand-overs hide their
+        // The flags are the agent's, and only these six hand-overs hide their
         // target.
         let agent = source("crates/palisade-agent/src/cli.rs");
         assert!(agent.contains(r#"const STASH_FLAG: &str = "--stash-enroll-token";"#));
@@ -619,7 +622,7 @@ mod tests {
         assert!(agent.contains("--unlock-uninstall"));
         assert!(agent.contains("--unlock-downgrade"));
         assert!(agent.contains("--unlock-stop"));
-        assert_eq!(wxs.matches("HideTarget=").count(), 5);
+        assert_eq!(wxs.matches("HideTarget=").count(), 6);
     }
 
     #[test]

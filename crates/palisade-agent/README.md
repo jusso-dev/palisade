@@ -120,9 +120,16 @@ Advanced settings (`agent.advanced.*`, delivered with policy) are checked agains
   as `SERVER_URL`; this registry value alone cannot enrol a device. Importing a signed
   `CONFIGFILE` writes the agent configuration and stores its secrets separately under DPAPI.
   Its bootstrap URL and CA pin are not service environment variables.
-  Provision optional proxy, bypass, crypto, trust and custom data-directory environment settings
-  outside the SCM service key (for example in the machine environment) if required across upgrades.
-  The service does not copy its process environment or registration code into the identity.
+  On upgrade, MSI migrates the service's explicit `PALISADE_PROXY` (HTTP host and port),
+  `NO_PROXY`, `PALISADE_CRYPTO_PROFILE`, `PALISADE_TRANSPORT_TRUST`,
+  `PALISADE_REQUIRE_HARDWARE_KEY` and absolute `PALISADE_DATA_DIR` into the protected
+  64-bit `HKLM\SOFTWARE\Palisade\Agent` key under their original names. A credential-bearing proxy URL
+  stops replacement before the old service is removed. At startup, process environment
+  overrides the corresponding saved value. The crypto and trust defaults come from
+  `[crypto].profile` and `[transport].trust` in the loaded configuration. Update or remove a
+  saved value there to change the migrated setting. Health, watchdog and rollback recovery
+  use the same store path as comms. Registration codes, bootstrap pins and identities are
+  excluded from migration. MSI proxy credentials retain their existing DPAPI protection.
 - Not yet: handing the enrolled target and record key to a policy cache built for this device, which needs #220's protected store (`CommsSubsystem::with_cache` takes them once it exists); the event pipeline delivering through `EventUploader` (#63); remaining unary gRPC methods and fallback triggers, relay hosting, signed commands, WPAD and network-change check-ins (#62); certificate renewal (#223).
 
 ### Self-update

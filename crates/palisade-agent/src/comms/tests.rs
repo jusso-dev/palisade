@@ -1572,6 +1572,8 @@ fn a_tampered_reply_is_refused_before_anything_is_stored() {
 
 #[test]
 fn the_install_time_settings_parse_strictly() {
+    let dir = std::env::temp_dir();
+    let path = dir.to_str().unwrap();
     let pin = format!("sha256/{}", "ab".repeat(32));
     let env = |pairs: &[(&str, &str)]| {
         let map: BTreeMap<String, String> = pairs
@@ -1587,11 +1589,11 @@ fn the_install_time_settings_parse_strictly() {
         ("PALISADE_REGCODE", "ABCD-EFGH-JKMN"),
         ("PALISADE_PROXY", "http://proxy:3128"),
         ("NO_PROXY", ".corp,localhost"),
-        ("PALISADE_DATA_DIR", "/tmp/x"),
+        ("PALISADE_DATA_DIR", path),
     ]))
     .unwrap()
     .unwrap();
-    assert_eq!(c.data_dir, std::path::PathBuf::from("/tmp/x"));
+    assert_eq!(c.data_dir, dir);
     assert_eq!(c.no_proxy, vec![".corp".to_owned(), "localhost".to_owned()]);
     assert!(c.proxy.is_some());
     assert_eq!(c.enrol.unwrap().server.port, 8443);
@@ -1601,7 +1603,7 @@ fn the_install_time_settings_parse_strictly() {
     let c = config_from_env(env(&[
         ("PALISADE_SERVER", "https://p"),
         ("PALISADE_CA_PIN", &pin),
-        ("PALISADE_DATA_DIR", "/tmp/x"),
+        ("PALISADE_DATA_DIR", path),
     ]))
     .unwrap()
     .unwrap();
@@ -1633,24 +1635,49 @@ async fn host_resumes_the_same_pinned_device_after_service_replacement() {
     let machine = Machine(Arc::new(MemoryProtector::new().unwrap()));
     let provision = |k: &str| match k {
         "PALISADE_DATA_DIR" => Some(dir.to_str().unwrap().to_owned()),
-        // Durable proxy configuration still applies when the service key disappears.
         "PALISADE_PROXY" => Some("http://proxy.invalid:3128".to_owned()),
         "NO_PROXY" => Some("localhost".to_owned()),
+        "PALISADE_CRYPTO_PROFILE" => Some("default".to_owned()),
+        "PALISADE_TRANSPORT_TRUST" => Some("pinned".to_owned()),
+        "PALISADE_REQUIRE_HARDWARE_KEY" => Some("false".to_owned()),
         _ => None,
     };
-    assert!(host_config(false, provision).unwrap().is_none());
-    let initial = host_config(false, |k| match k {
-        "PALISADE_SERVER" => Some(format!("https://localhost:{}", env.enrol_addr.port())),
-        "PALISADE_CA_PIN" => Some(format!("sha256/{}", env.server.pki.pin())),
-        "PALISADE_REGCODE" => Some(env.server.code.to_owned()),
-        _ => provision(k),
-    })
+    let saved = |k: &str| Ok(provision(k));
+    let resume = || {
+        host_config(
+            &crate::config::AgentConfig {
+                crypto: crate::config::CryptoConfig {
+                    profile: tls::CryptoProfile::AsdStrict,
+                },
+                transport: crate::config::TransportConfig {
+                    trust: tls::TrustMode::PinnedPlusOs,
+                },
+                ..Default::default()
+            },
+            &|_| None,
+            &saved,
+        )
+    };
+    assert!(resume().unwrap().is_none());
+    let initial = host_config(
+        &Default::default(),
+        &|k| match k {
+            "PALISADE_SERVER" => Some(format!("https://localhost:{}", env.enrol_addr.port())),
+            "PALISADE_CA_PIN" => Some(format!("sha256/{}", env.server.pki.pin())),
+            "PALISADE_REGCODE" => Some(env.server.code.to_owned()),
+            _ => provision(k),
+        },
+        &|_| Ok(None),
+    )
     .unwrap()
     .unwrap();
     let mut before = boot(&initial, &machine).await;
     assert!(matches!(before.round(now()).await, Round::Ok { .. }));
 
-    let resumed = host_config(false, provision).unwrap().unwrap();
+    let resumed = resume().unwrap().unwrap();
+    assert_eq!(resumed.data_dir, dir);
+    assert_eq!(resumed.crypto_profile, initial.crypto_profile);
+    assert_eq!(resumed.trust_mode, initial.trust_mode);
     assert!(resumed.enrol.is_none());
     assert_eq!(resumed.proxy, initial.proxy);
     assert_eq!(resumed.no_proxy, initial.no_proxy);
@@ -1667,8 +1694,111 @@ async fn host_resumes_the_same_pinned_device_after_service_replacement() {
     assert!(matches!(restarted.round(now()).await,
         Round::Retry { reason, .. } if reason.contains(tls::PIN_MISMATCH)));
     assert_eq!(env.server.state.lock().unwrap().enrolments, 1);
-    assert!(host_config(true, provision).unwrap().is_none());
+    assert!(
+        host_config(
+            &crate::config::AgentConfig {
+                offline: true,
+                ..Default::default()
+            },
+            &|_| panic!("offline environment read"),
+            &|_| panic!("offline registry read"),
+        )
+        .unwrap()
+        .is_none()
+    );
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn service_store_locator_survives_replacement_and_refuses_invalid_state() {
+    use palisade_core::{
+        platform::{Hive, RegistryValue},
+        test_util::MockRegistry,
+    };
+
+    let hklm = Hive::LocalMachine;
+    let service = r"SYSTEM\CurrentControlSet\Services\PalisadeAgent";
+    let name = "PALISADE_DATA_DIR";
+    let mut registry = MockRegistry::new();
+    assert_eq!(read_installed_transport(&registry, name).unwrap(), None);
+    registry.set_value(
+        hklm,
+        crate::bootstrap::SETTINGS_KEY,
+        name,
+        RegistryValue::String("saved".into()),
+    );
+    assert_eq!(
+        read_installed_transport(&registry, name)
+            .unwrap()
+            .as_deref(),
+        Some("saved")
+    );
+    registry.set_value(
+        hklm,
+        service,
+        "Environment",
+        RegistryValue::MultiString(vec![
+            "palisade_data_dir=live".into(),
+            "PALISADE_REGCODE=unused".into(),
+        ]),
+    );
+    assert_eq!(
+        read_installed_transport(&registry, name)
+            .unwrap()
+            .as_deref(),
+        Some("live")
+    );
+    registry.set_value(
+        hklm,
+        service,
+        "Environment",
+        RegistryValue::String("invalid".into()),
+    );
+    assert!(read_installed_transport(&registry, name).is_err());
+    assert!(resolve_data_dir(Some(String::new()), &|_| None).is_err());
+    assert_eq!(
+        resolve_data_dir(Some("relative".into()), &|_| None).is_err(),
+        cfg!(windows)
+    );
+}
+
+#[test]
+fn current_environment_overrides_migrated_values_per_setting() {
+    let path = std::env::temp_dir();
+    let config = crate::config::AgentConfig {
+        crypto: crate::config::CryptoConfig {
+            profile: tls::CryptoProfile::AsdStrict,
+        },
+        ..Default::default()
+    };
+    let live = |name: &str| match name {
+        "PALISADE_SERVER" => Some("https://example.test".into()),
+        "PALISADE_CA_PIN" => Some(format!("sha256/{}", "ab".repeat(32))),
+        "PALISADE_DATA_DIR" => Some(path.to_string_lossy().into_owned()),
+        "no_proxy" => Some(".local".into()),
+        "PALISADE_TRANSPORT_TRUST" => Some("pinned".into()),
+        _ => None,
+    };
+    let saved = |name: &str| match name {
+        "PALISADE_PROXY" => Ok(Some("http://proxy.test:3128".into())),
+        "PALISADE_REQUIRE_HARDWARE_KEY" => Ok(Some("true".into())),
+        "PALISADE_CRYPTO_PROFILE" => Ok(None),
+        _ => panic!("unexpected registry lookup for {name}"),
+    };
+    let c = host_config(&config, &live, &saved).unwrap().unwrap();
+    assert_eq!(c.data_dir, path);
+    assert_eq!(c.no_proxy, [".local"]);
+    assert_eq!(c.proxy.unwrap().host, "proxy.test");
+    assert_eq!(c.crypto_profile, tls::CryptoProfile::AsdStrict);
+    assert_eq!(c.trust_mode, tls::TrustMode::Pinned);
+    assert!(c.require_hardware_key);
+    assert!(c.enrol.is_none());
+    let invalid = |name: &str| match name {
+        "PALISADE_PROXY" => Ok(Some("http://user:private@proxy.test:3128".into())),
+        _ => saved(name),
+    };
+    let error = host_config(&config, &live, &invalid).unwrap_err();
+    assert!(!error.contains("private"));
 }
 
 #[tokio::test]
@@ -1677,11 +1807,15 @@ async fn resuming_preserves_failed_provisioning_and_identity_errors() {
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join(identity::IDENTITY_FILE), b"damaged fixture").unwrap();
     let resolve = |name: &str, value: &str| {
-        host_config(false, |k| match k {
-            "PALISADE_DATA_DIR" => Some(dir.to_str().unwrap().to_owned()),
-            _ if k == name => Some(value.to_owned()),
-            _ => None,
-        })
+        host_config(
+            &Default::default(),
+            &|k| match k {
+                "PALISADE_DATA_DIR" => Some(dir.to_str().unwrap().to_owned()),
+                _ if k == name => Some(value.to_owned()),
+                _ => None,
+            },
+            &|_| Ok(None),
+        )
     };
     assert!(
         resolve("PALISADE_SERVER", "https://example.invalid")

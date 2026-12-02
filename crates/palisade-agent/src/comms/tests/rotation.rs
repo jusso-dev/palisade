@@ -62,9 +62,13 @@ async fn one_hundred_agents_keep_working_through_pin_rotation_and_restart() {
         let ctx = boot(&config, &machine).await;
         // Recreate the service without the enrolment environment. All later
         // restarts must follow the persisted signed pin additions and removals.
-        let resumed = host_config(false, |name| {
-            (name == "PALISADE_DATA_DIR").then(|| config.data_dir.to_str().unwrap().to_owned())
-        })
+        let resumed = host_config(
+            &Default::default(),
+            &|name| {
+                (name == "PALISADE_DATA_DIR").then(|| config.data_dir.to_str().unwrap().to_owned())
+            },
+            &|_| Ok(None),
+        )
         .unwrap()
         .unwrap();
         fleet.push((resumed, machine, ctx));

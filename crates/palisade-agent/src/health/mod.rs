@@ -228,20 +228,13 @@ pub type HealthSource = std::sync::Arc<dyn Fn() -> Option<HealthDetail> + Send +
 pub mod selftest;
 pub mod subsystem;
 
-/// Where the health snapshot lives: `PALISADE_DATA_DIR` if set, the same
-/// directory the device identity uses; otherwise `%ProgramData%\Palisade\data`
-/// on Windows, and nowhere elsewhere (development builds keep no state).
+/// Health and update commit evidence share the enrolled identity's store.
+/// Outside Windows a health store requires an explicit data directory.
 pub fn data_dir(var: impl Fn(&str) -> Option<String>) -> Option<std::path::PathBuf> {
-    if let Some(dir) = var("PALISADE_DATA_DIR").filter(|d| !d.is_empty()) {
-        return Some(std::path::PathBuf::from(dir));
-    }
-    if !cfg!(windows) {
+    if !cfg!(windows) && var("PALISADE_DATA_DIR").is_none() {
         return None;
     }
-    crate::config::install_path(var("ProgramData").as_deref().map(std::ffi::OsStr::new))
-        .ok()?
-        .parent()
-        .map(|p| p.join("data"))
+    crate::comms::data_dir(var).ok()
 }
 
 /// The health snapshot file in the agent's data directory, rewritten on

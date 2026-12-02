@@ -3,8 +3,9 @@
   The Palisade Windows Installer package (#22, #57). Built by `cargo xtask dist
   - -msi`, which passes the variables used here; see docs/packaging.md.
 
-  Only standard Windows Installer 5 tables are used: no WiX extension, and no
-  custom action code. The custom actions set properties/directories, stop with
+  The package uses standard Windows Installer 5 tables. A script filters
+  service settings and locates the previous store for upgrade unlock.
+  The other custom actions set properties/directories, stop with
   an error, run the operating system's service-control tool (ConfigureRecovery),
   or run the installed `palisade-agent.exe` for credential stashing, signed
   config import, golden-image sealing, break-glass unlock, best-effort
@@ -80,6 +81,13 @@
          install the user-interface sequence, which runs unelevated, would
          read nothing, default MODE to audit, and the elevated part would
          then skip the search and write those empty values back. -->
+    <Binary Id="KeepTransport" SourceFile="$(var.RepoRoot)\packaging\wix\keep-service-transport.js" />
+    <CustomAction Id="KeepServiceTransport" BinaryRef="KeepTransport" JScriptCall="keepServiceTransport" Bitness="always64" Return="check" />
+    <CustomAction Id="UnlockCustomStore" BinaryRef="KeepTransport" JScriptCall="unlockCustomStore" Bitness="always64" HideTarget="yes" Return="check" />
+    <InstallExecuteSequence>
+      <Custom Action="KeepServiceTransport" Before="UnlockCustomStore" Condition="(Installed OR WIX_UPGRADE_DETECTED) AND NOT (REMOVE ~= &quot;ALL&quot;)" />
+      <Custom Action="UnlockCustomStore" Before="AuthorizeDowngrade" Condition="Keep_PALISADE_DATA_DIR AND (Installed OR WIX_UPGRADE_DETECTED) AND NOT (REMOVE ~= &quot;ALL&quot;) AND ((UNLOCK_TOKEN AND NOT PALISADE_DOWNGRADE_DETECTED) OR (PALISADE_DOWNGRADE_DETECTED AND ALLOWDOWNGRADE = &quot;1&quot;))" />
+    </InstallExecuteSequence>
     <Property Id="R_SERVER_URL" Secure="yes">
       <RegistrySearch Root="HKLM" Key="SOFTWARE\Palisade\Agent" Name="ServerUrl" Type="raw" Bitness="always64" />
     </Property>
@@ -387,8 +395,8 @@
       <Custom Action="UnlockForUninstall" Before="DeregisterOnUninstall" Condition="REMOVE ~= &quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
       <Custom Action="DeregisterOnUninstall" Before="StopServices" Condition="REMOVE ~= &quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
       <Custom Action="PurgeDataOnUninstall" Before="RemoveFiles" Condition="REMOVE ~= &quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE AND NOT (KEEPDATA = &quot;1&quot;)" />
-      <Custom Action="AuthorizeDowngrade" Before="UnlockForUpgrade" Condition="PALISADE_DOWNGRADE_DETECTED AND ALLOWDOWNGRADE = &quot;1&quot; AND NOT (REMOVE ~= &quot;ALL&quot;)" />
-      <Custom Action="UnlockForUpgrade" Before="InstallInitialize" Condition="UNLOCK_TOKEN AND NOT (REMOVE ~= &quot;ALL&quot;) AND NOT PALISADE_DOWNGRADE_DETECTED AND (Installed OR WIX_UPGRADE_DETECTED)" />
+      <Custom Action="AuthorizeDowngrade" Before="UnlockForUpgrade" Condition="NOT Keep_PALISADE_DATA_DIR AND PALISADE_DOWNGRADE_DETECTED AND ALLOWDOWNGRADE = &quot;1&quot; AND NOT (REMOVE ~= &quot;ALL&quot;)" />
+      <Custom Action="UnlockForUpgrade" Before="InstallInitialize" Condition="NOT Keep_PALISADE_DATA_DIR AND UNLOCK_TOKEN AND NOT (REMOVE ~= &quot;ALL&quot;) AND NOT PALISADE_DOWNGRADE_DETECTED AND (Installed OR WIX_UPGRADE_DETECTED)" />
     </InstallExecuteSequence>
 
     <Component Id="Tray" Directory="INSTALLFOLDER" Transitive="yes" Condition="NOT (INSTALLATION_TYPE = &quot;Server Core&quot;)">
@@ -461,6 +469,12 @@
         <RegistryValue Name="Version" Type="string" Value="$(var.SemVer)" KeyPath="yes">
           <PermissionEx Sddl="O:SYG:SYD:PAI(A;CI;KA;;;SY)(A;CI;KA;;;BA)" />
         </RegistryValue>
+        <RegistryValue Name="PALISADE_DATA_DIR" Type="string" Value="[Keep_PALISADE_DATA_DIR]" />
+        <RegistryValue Name="PALISADE_PROXY" Type="string" Value="[Keep_PALISADE_PROXY]" />
+        <RegistryValue Name="NO_PROXY" Type="string" Value="[Keep_NO_PROXY]" />
+        <RegistryValue Name="PALISADE_CRYPTO_PROFILE" Type="string" Value="[Keep_PALISADE_CRYPTO_PROFILE]" />
+        <RegistryValue Name="PALISADE_TRANSPORT_TRUST" Type="string" Value="[Keep_PALISADE_TRANSPORT_TRUST]" />
+        <RegistryValue Name="PALISADE_REQUIRE_HARDWARE_KEY" Type="string" Value="[Keep_PALISADE_REQUIRE_HARDWARE_KEY]" />
       </RegistryKey>
     </Component>
     <Component Id="SettingServerUrl" Directory="INSTALLFOLDER" Transitive="yes" Condition="SERVER_URL">

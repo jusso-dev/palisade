@@ -78,27 +78,44 @@ use transport::{Client, Endpoint, Proxy};
 pub fn config_from_env(
     var: impl Fn(&str) -> Option<String>,
 ) -> Result<Option<CommsConfig>, String> {
-    resolve_config(&var, false)
+    resolve_config(
+        &var,
+        false,
+        &|_| Ok(None),
+        &crate::config::AgentConfig::default(),
+    )
 }
 
-/// The host may resume an enrolled device after MSI recreates the service
-/// without its bootstrap environment. Only the identity store supplies the
-/// check-in endpoint and trust set. Offline provisioning takes precedence.
+/// Resume only an existing identity when bootstrap is absent. An explicit
+/// offline install bypasses service and registry transport settings entirely.
 pub(crate) fn host_config(
-    offline: bool,
-    var: impl Fn(&str) -> Option<String>,
+    config: &crate::config::AgentConfig,
+    var: &impl Fn(&str) -> Option<String>,
+    installed: &impl Fn(&str) -> Result<Option<String>, String>,
 ) -> Result<Option<CommsConfig>, String> {
-    if offline {
+    if config.offline {
         return Ok(None);
     }
-    let durable_dir = cfg!(windows) || var("PALISADE_DATA_DIR").is_some();
-    resolve_config(&var, durable_dir)
+    let resume = cfg!(windows)
+        || var("PALISADE_DATA_DIR").is_some()
+        || installed("PALISADE_DATA_DIR")?.is_some();
+    resolve_config(var, resume, installed, config)
 }
 
 fn resolve_config(
     var: &impl Fn(&str) -> Option<String>,
     resume_enrolled: bool,
+    installed: &impl Fn(&str) -> Result<Option<String>, String>,
+    config: &crate::config::AgentConfig,
 ) -> Result<Option<CommsConfig>, String> {
+    let setting = |name: &str| {
+        let live = if name == "NO_PROXY" {
+            var(name).or_else(|| var("no_proxy"))
+        } else {
+            var(name)
+        };
+        live.map_or_else(|| installed(name), |value| Ok(Some(value)))
+    };
     let bootstrap = match var("PALISADE_SERVER") {
         Some(server) => {
             let endpoint = Endpoint::parse(&server).map_err(|e| format!("PALISADE_SERVER: {e}"))?;
@@ -109,7 +126,7 @@ fn resolve_config(
         None if resume_enrolled => None,
         None => return Ok(None),
     };
-    let data_dir = data_dir(var)?;
+    let data_dir = resolve_data_dir(setting("PALISADE_DATA_DIR")?, var)?;
     if bootstrap.is_none()
         && !data_dir
             .join(identity::IDENTITY_FILE)
@@ -118,22 +135,21 @@ fn resolve_config(
     {
         return Ok(None);
     }
-    let proxy = var("PALISADE_PROXY")
+    let proxy = setting("PALISADE_PROXY")?
         .map(|p| Proxy::parse(&p))
         .transpose()?;
-    let no_proxy: Vec<String> = var("NO_PROXY")
-        .or_else(|| var("no_proxy"))
+    let no_proxy: Vec<String> = setting("NO_PROXY")?
         .map(|v| v.split(',').map(str::to_owned).collect())
         .unwrap_or_default();
-    let crypto_profile = var("PALISADE_CRYPTO_PROFILE")
+    let crypto_profile = setting("PALISADE_CRYPTO_PROFILE")?
         .map(|v| v.parse::<tls::CryptoProfile>())
         .transpose()?
-        .unwrap_or_default();
-    let trust_mode = var("PALISADE_TRANSPORT_TRUST")
+        .unwrap_or(config.crypto.profile);
+    let trust_mode = setting("PALISADE_TRANSPORT_TRUST")?
         .map(|v| v.parse::<tls::TrustMode>())
         .transpose()?
-        .unwrap_or_default();
-    let require_hardware_key = match var("PALISADE_REQUIRE_HARDWARE_KEY").as_deref() {
+        .unwrap_or(config.transport.trust);
+    let require_hardware_key = match setting("PALISADE_REQUIRE_HARDWARE_KEY")?.as_deref() {
         None | Some("false" | "0") => false,
         Some("true" | "1") => true,
         Some(_) => {
@@ -167,15 +183,30 @@ fn resolve_config(
 }
 
 /// Where the device identity (and the break-glass state, #222) lives:
-/// `PALISADE_DATA_DIR`, else `%ProgramData%\Palisade\data` on Windows, else
-/// a fresh directory under the system temp directory.
+/// The explicit process setting wins. Windows then checks the live service's
+/// store path and the migrated install setting before using ProgramData.
+/// Other platforms default to a process-specific temporary directory.
 ///
 /// # Errors
 ///
-/// A `ProgramData` that is not an absolute path.
+/// An unreadable or empty store location, or a relative path on Windows.
 pub fn data_dir(var: impl Fn(&str) -> Option<String>) -> Result<PathBuf, String> {
-    Ok(match var("PALISADE_DATA_DIR") {
-        Some(d) => PathBuf::from(d),
+    let dir = match var("PALISADE_DATA_DIR") {
+        Some(dir) => Some(dir),
+        None => installed_transport("PALISADE_DATA_DIR")?,
+    };
+    resolve_data_dir(dir, &var)
+}
+
+fn resolve_data_dir(
+    custom: Option<String>,
+    var: &impl Fn(&str) -> Option<String>,
+) -> Result<PathBuf, String> {
+    Ok(match custom {
+        Some(d) if !d.is_empty() && (!cfg!(windows) || std::path::Path::new(&d).is_absolute()) => {
+            PathBuf::from(d)
+        }
+        Some(_) => return Err("PALISADE_DATA_DIR must be an absolute path".into()),
         None if cfg!(windows) => {
             crate::config::install_path(var("ProgramData").as_deref().map(std::ffi::OsStr::new))
                 .map_err(|e| e.to_string())?
@@ -185,6 +216,61 @@ pub fn data_dir(var: impl Fn(&str) -> Option<String>) -> Result<PathBuf, String>
         }
         None => std::env::temp_dir().join(format!("palisade-agent-{}", std::process::id())),
     })
+}
+
+// SCM passes the agent its own Environment. Watchdog, recovery and installer
+// commands run separately, so they must look up the same store location.
+#[cfg(windows)]
+pub(crate) fn installed_transport(name: &str) -> Result<Option<String>, String> {
+    read_installed_transport(&crate::platform::windows::WindowsRegistry, name)
+}
+
+#[cfg(any(windows, test))]
+fn read_installed_transport(
+    registry: &dyn palisade_core::platform::Registry,
+    name: &str,
+) -> Result<Option<String>, String> {
+    use palisade_core::platform::{Hive, RegistryValue};
+
+    if name == "PALISADE_DATA_DIR" {
+        let block = registry
+            .value(
+                Hive::LocalMachine,
+                r"SYSTEM\CurrentControlSet\Services\PalisadeAgent",
+                "Environment",
+            )
+            .map_err(|e| e.to_string())?;
+        match block {
+            Some(RegistryValue::MultiString(entries)) => {
+                let mut dirs = entries
+                    .iter()
+                    .filter_map(|entry| entry.split_once('='))
+                    .filter(|(key, _)| key.eq_ignore_ascii_case(name));
+                if let Some((_, dir)) = dirs.next() {
+                    if dirs.next().is_some() {
+                        return Err("duplicate PALISADE_DATA_DIR in service Environment".into());
+                    }
+                    return Ok(Some(dir.to_owned()));
+                }
+            }
+            None => {}
+            _ => return Err("invalid service Environment type".into()),
+        }
+    }
+    match registry
+        .value(Hive::LocalMachine, crate::bootstrap::SETTINGS_KEY, name)
+        .map_err(|e| e.to_string())?
+    {
+        Some(RegistryValue::String(value)) => Ok((!value.is_empty()).then_some(value)),
+        None => Ok(None),
+        _ => Err(format!("invalid installed {name} type")),
+    }
+}
+
+#[cfg(not(windows))]
+#[allow(clippy::unnecessary_wraps)]
+pub(crate) fn installed_transport(_: &str) -> Result<Option<String>, String> {
+    Ok(None)
 }
 
 /// What the comms subsystem is configured with.

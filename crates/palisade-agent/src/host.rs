@@ -498,7 +498,11 @@ fn with_events(
     if let Some(filter) = LOG_LEVEL.get() {
         filter.attach(Arc::clone(&diagnostics));
     }
-    let comms = crate::comms::host_config(loaded.config.offline, |k| std::env::var(k).ok());
+    let comms = crate::comms::host_config(
+        &loaded.config,
+        &|k| std::env::var(k).ok(),
+        &crate::comms::installed_transport,
+    );
     let data_dir = crate::health::data_dir(|k| std::env::var(k).ok());
     let mut policy =
         crate::policy_cache::PolicyCacheSubsystem::new(Arc::clone(&cache), Arc::new(SystemClock))

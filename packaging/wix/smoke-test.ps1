@@ -197,7 +197,7 @@ $ca = MsiQuery $CurrentMsi 'SELECT `Action` FROM `CustomAction`'
 $serviceActions = @($ca | Where-Object { $_ -like 'Configure*Recovery*' })
 $agentActions = @(
   'SealGoldenImage', 'ImportBootstrapConfig', 'StageOfflinePolicy',
-  'StashEnrollToken', 'StashProxyAuth',
+  'StashEnrollToken', 'StashProxyAuth', 'KeepServiceTransport', 'UnlockCustomStore',
   'UnlockForUninstall', 'DeregisterOnUninstall', 'PurgeDataOnUninstall',
   'AuthorizeDowngrade', 'UnlockForUpgrade'
 )
@@ -275,7 +275,11 @@ foreach ($u in @(
   Check ($type.Count -eq 1 -and ([int]$type[0] -band 0x2c40) -eq $u.Mask) "$($u.Name) has the expected scheduling and a hidden target (type $type)"
 }
 $binaries = MsiQuery $CurrentMsi 'SELECT `Name` FROM `Binary`'
-Check ($binaries.Count -eq 0) "no binary (custom action code) is embedded ($($binaries -join ', '))"
+Check ($binaries.Count -eq 1 -and $binaries[0] -eq 'KeepTransport') 'only the service settings migration script is embedded'
+foreach ($action in 'KeepServiceTransport', 'UnlockCustomStore') {
+  $type = MsiQuery $CurrentMsi "SELECT ``Type`` FROM ``CustomAction`` WHERE ``Action`` = '$action'"
+  Check (($type[0] -band 0x047f) -eq 5) "$action is an immediate, checked JScript action"
+}
 
 # --- Refused before anything is installed ---------------------------------
 $r = Msiexec 'bad-mode' @('/i', "`"$CurrentMsi`"", 'MODE=strict')
@@ -441,6 +445,23 @@ $state = Join-Path $DataDir 'policy\smoke-state.txt'
 Set-Content -Path $state -Value 'kept across upgrades'
 
 # --- Upgrade --------------------------------------------------------------
+$serviceKey = "HKLM:\SYSTEM\CurrentControlSet\Services\$Service"
+$customData = Join-Path $DataDir 'custom data'
+$transport = [ordered]@{
+  PALISADE_DATA_DIR = $customData
+  PALISADE_PROXY = 'http://proxy.invalid:3128'
+  NO_PROXY = 'localhost,.test'
+  PALISADE_CRYPTO_PROFILE = 'asd-strict'
+  PALISADE_TRANSPORT_TRUST = 'pinned'
+  PALISADE_REQUIRE_HARDWARE_KEY = 'true'
+}
+$block = @($transport.Keys | ForEach-Object { "$_=$($transport[$_])" })
+$block += @("PALISADE_REGCODE=$Canary", "PROXYPASS=$Canary", "UNRELATED=$Canary")
+New-ItemProperty -Path $serviceKey -Name Environment -PropertyType MultiString -Value @("PALISADE_PROXY=http://user:${Canary}@proxy.invalid:3128") -Force | Out-Null
+$r = Msiexec 'upgrade-invalid-transport' @('/i', "`"$NextMsi`"")
+Require ($r.Code -eq 1603) 'credential-bearing service proxy blocks replacement' $r
+NoCanary $r.Log 'invalid transport'
+Set-ItemProperty -Path $serviceKey -Name Environment -Value $block
 $r = Msiexec 'upgrade' @('/i', "`"$NextMsi`"")
 Require ($r.Code -eq 0) 'the upgrade succeeds' $r
 NoCanary $r.Log 'upgrade'
@@ -449,6 +470,11 @@ Check ($products.Count -eq 1) "one product is installed after the upgrade ($($pr
 $installer = New-Object -ComObject WindowsInstaller.Installer
 $installedVersion = $installer.GetType().InvokeMember('ProductInfo', 'GetProperty', $null, $installer, @($products[0], 'VersionString'))
 Check ($installedVersion -eq $NewVersion) "the upgraded version is installed ($installedVersion)"
+foreach ($name in $transport.Keys) {
+  Check ((Setting $name) -ceq $transport[$name]) "the upgrade keeps service setting $name"
+}
+Check ($null -eq (RegValue $serviceKey 'Environment')) 'the replacement service receives no copied bootstrap block'
+Check ($null -eq (Setting 'PALISADE_REGCODE') -and $null -eq (Setting 'PROXYPASS') -and $null -eq (Setting 'UNRELATED')) 'only allowlisted transport settings migrate'
 Check ((Get-Content $state) -eq 'kept across upgrades') 'ProgramData state survives the upgrade'
 Check ((Test-Path $protected) -eq $tokenStored) 'an upgrade preserves whether a protected enrolment token exists'
 Check ((Setting 'ServerUrl') -eq 'https://palisade.invalid/') 'the upgrade keeps SERVER_URL'
@@ -462,6 +488,7 @@ Check ($r.Code -eq 1603) "a reinstall with a plain-HTTP SERVER_URL is refused ($
 Check ((Setting 'ServerUrl') -eq 'https://palisade.invalid/') 'the refused reinstall keeps SERVER_URL'
 $r = Msiexec 'reinstall-no-tray' @('/i', "`"$NextMsi`"", 'REINSTALL=ALL', 'REINSTALLMODE=amus', 'NO_TRAY=1')
 Require ($r.Code -eq 0) 'a reinstall with NO_TRAY=1 succeeds' $r
+Check ((Setting 'PALISADE_DATA_DIR') -ceq $customData -and (Setting 'NO_PROXY') -eq 'localhost,.test') 'repair retains migrated settings after the SCM block is gone'
 Check ($null -eq (RunValue)) 'a reinstall with NO_TRAY=1 removes the sign-in entry'
 $r = Msiexec 'reinstall-tray' @('/i', "`"$NextMsi`"", 'REINSTALL=ALL', 'REINSTALLMODE=amus', 'NO_TRAY=0')
 Require ($r.Code -eq 0) 'a reinstall with NO_TRAY=0 succeeds' $r
@@ -516,8 +543,11 @@ Check ([bool]((MachinePath) -split ';' | Where-Object { $_.TrimEnd('\') -eq $Ins
 # upgrade must still succeed (a deferred unlock before the old version's
 # removal failed every such upgrade with error 2613), and the token must
 # stay out of the log like the enrolment token.
+New-Item -ItemType Directory -Force -Path $customData | Out-Null
+New-ItemProperty -Path $serviceKey -Name Environment -PropertyType MultiString -Value @("PALISADE_DATA_DIR=$customData") -Force | Out-Null
 $r = Msiexec 'upgrade-offline' @('/i', "`"$NextMsi`"", "UNLOCK_TOKEN=$Canary")
 Require ($r.Code -eq 0) 'upgrading the offline install with an unlock token succeeds' $r
+Check ((Setting 'PALISADE_DATA_DIR') -ceq $customData) 'offline upgrade redeems the grant against the custom store'
 Check ((Setting 'SkipEnroll') -eq '1' -and (Setting 'Mode') -eq 'enforce' -and $null -eq (RunValue)) 'the upgrade keeps SKIP_ENROLL, MODE and NO_TRAY'
 # A repair with the basic user interface. Windows Installer runs the
 # user-interface sequence only for reduced and full UI, which need a

@@ -348,8 +348,9 @@ fn snapshots_round_trip_and_bad_files_are_errors() {
 #[test]
 fn the_data_dir_comes_from_the_environment_or_program_data() {
     let none = |_: &str| None::<String>;
-    let set = |k: &str| (k == "PALISADE_DATA_DIR").then(|| "/d".to_owned());
-    assert_eq!(data_dir(set), Some(std::path::PathBuf::from("/d")));
+    let custom = std::env::temp_dir().join("health");
+    let set = |k: &str| (k == "PALISADE_DATA_DIR").then(|| custom.to_string_lossy().into_owned());
+    assert_eq!(data_dir(set), Some(custom));
     if cfg!(windows) {
         let pd = |k: &str| (k == "ProgramData").then(|| r"C:\ProgramData".to_owned());
         assert_eq!(

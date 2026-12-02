@@ -125,12 +125,16 @@ package is a stretch goal.
 ## Installer package
 
 The package is built from `packaging/wix/` with WiX and uses only standard Windows Installer 5
-tables: no WiX extension and no custom action code. The custom actions set properties, and the
-others run programs: the operating system's service-control tool, `sc.exe`, to set each service's
-recovery actions and failure-actions flag (the installer's own failure-actions table opens the
-service without the right a restart action needs and fails with access denied), and the
-installed agent, to store the enrolment token ([Enrolment token](#enrolment-token)). They run
-deferred, as SYSTEM.
+tables. Upgrades and repairs use the Windows JScript engine to filter the old service
+environment before MSI removes it. MSI writes the six supported transport and store settings
+to the protected agent registry key during the install transaction. For a custom store,
+the installer gives the installed agent that directory when redeeming the signed upgrade
+or downgrade grant.
+
+Deferred actions run `sc.exe` as SYSTEM to set service recovery actions and the failure-actions
+flag. The installer's failure-actions table opens the service without the right required for a
+restart action. The installer also runs the installed agent as SYSTEM to protect the enrolment
+token. [Enrolment token](#enrolment-token)
 
 - **Per machine only.** Files go to `%ProgramFiles%\Palisade\` unless `ALLOWCUSTOMDIR=1` and
   `INSTALLDIR` are passed (in which case the installer applies the same hardened SYSTEM and
@@ -478,7 +482,7 @@ package twice, the second time with `--bump-patch`, and runs `packaging/wix/smok
 the runner, which:
 
 - checks the package tables: shared upgrade code, distinct product codes, both hidden
-  properties, no PDBs, exactly the shipped executables, no custom action code, that the only
+  properties, no PDBs, exactly the shipped executables, the service settings script, and that the remaining
   custom actions set properties, stop with an error, run `sc.exe` on the two services, or hand
   the token to the agent (deferred, as SYSTEM, hidden target), that the unelevated
   user-interface sequence never reads the settings key or defaults `MODE`, and that the old
