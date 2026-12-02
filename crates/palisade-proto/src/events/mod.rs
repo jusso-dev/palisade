@@ -180,8 +180,9 @@ pub const V1_7: SchemaVersion = SchemaVersion::new(1, 7, 0);
 pub const V1_8: SchemaVersion = SchemaVersion::new(1, 8, 0);
 
 /// Schema version 1.9: server-corrected timestamps, signed chain resets (#63, #197),
-/// Security/System/PowerShell ingestion + ingest lag (#58, #207), and installer-aware
-/// learning writes + denied-location exceptions (#70, #78).
+/// Security/System/PowerShell ingestion + ingest lag (#58, #207), installer-aware
+/// learning writes + denied-location exceptions (#70, #78), and verified creator
+/// instance on process starts (#72).
 pub const V1_9: SchemaVersion = SchemaVersion::new(1, 9, 0);
 
 /// Most signatures recorded for one file or process image.
@@ -464,6 +465,7 @@ impl FieldSet {
 /// that is in neither the 1.0 schema nor this table.
 pub const ADDED: &[(&str, SchemaVersion)] = &[
     ("/native/diagnostics", V1_8),
+    ("/process/creator_key", V1_9),
     ("/source/format", V1_1),
     ("/source/rule_name", V1_1),
     ("/script/text", V1_1),
@@ -1585,6 +1587,9 @@ process_struct!(
         /// Whether the OS reported this process running under emulation.
         #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
         pub emulated: Option<bool>,
+        /// Process key of the observed creator, when its instance could be resolved.
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
+        pub creator_key: Option<Name>,
     }
 );
 
@@ -2861,6 +2866,13 @@ impl Event {
             .is_some_and(|p| p.process_arch.is_some() || p.emulated.is_some())
         {
             need(V1_7);
+        }
+        if self
+            .process
+            .as_ref()
+            .is_some_and(|p| p.creator_key.is_some())
+        {
+            need(V1_9);
         }
         if self.user.as_ref().is_some_and(|u| u.session.is_some()) {
             need(V1_7);

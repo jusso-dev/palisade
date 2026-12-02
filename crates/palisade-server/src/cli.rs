@@ -44,6 +44,8 @@ enum Command {
     CheckConfig,
     /// Build an offline application report from a folder in a signed pal scan.
     CaptureFolder(crate::apps::folder::FolderArgs),
+    /// Attribute files in signed packaging scans to an observed installer instance.
+    CaptureInstall(crate::apps::install::InstallArgs),
     /// Print the version.
     Version,
     /// Compile or validate an offline catalogue source with the server's importer.
@@ -204,6 +206,13 @@ pub fn run() -> ExitCode {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
                 eprintln!("capture-folder: {e}");
+                ExitCode::FAILURE
+            }
+        },
+        Command::CaptureInstall(args) => match args.run(std::io::stdout().lock()) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("capture-install: {e}");
                 ExitCode::FAILURE
             }
         },
@@ -679,6 +688,7 @@ fn dev_server(args: &DevServerArgs) -> ExitCode {
             .with_routes(ListenerKind::Admin, dev.discovery_routes())
             .with_routes(ListenerKind::Admin, dev.catalogue_routes())
             .with_routes(ListenerKind::Admin, dev.inbox_routes())
+            .with_routes(ListenerKind::Admin, dev.apps_routes())
             .with_routes(ListenerKind::Admin, dev.recommendation_routes())
             .with_routes(ListenerKind::Admin, dev.baseline_routes())
             .with_routes(ListenerKind::Admin, assignment_routes)

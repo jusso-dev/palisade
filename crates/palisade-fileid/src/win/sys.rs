@@ -1324,6 +1324,112 @@ pub(crate) fn package_origin(full_name: &str) -> io::Result<i32> {
     Ok(origin)
 }
 
+/// An owned Win32 process handle, closed on drop.
+struct OwnedProcess(HANDLE);
+
+impl Drop for OwnedProcess {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` is an owned process handle opened by `OpenProcess`,
+        // closed once on drop.
+        let _ = unsafe { CloseHandle(self.0) };
+    }
+}
+
+/// Enumerates the full image path and loaded module paths of Windows process
+/// `pid` (`OpenProcess`, `QueryFullProcessImageNameW`, `K32EnumProcessModulesEx`,
+/// `K32GetModuleFileNameExW`).
+pub(crate) fn process_module_paths(pid: u32) -> io::Result<(String, Vec<String>)> {
+    use windows_sys::Win32::Foundation::HMODULE;
+    use windows_sys::Win32::System::ProcessStatus::{
+        K32EnumProcessModulesEx, K32GetModuleFileNameExW, LIST_MODULES_ALL,
+    };
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, PROCESS_QUERY_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_VM_READ,
+        QueryFullProcessImageNameW,
+    };
+
+    // SAFETY: `OpenProcess` takes only plain integer flags and a PID.
+    let raw = unsafe { OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, 0, pid) };
+    let (proc, can_enum_modules) = if !raw.is_null() {
+        (OwnedProcess(raw), true)
+    } else {
+        // SAFETY: fallback to limited query rights for the main image path only.
+        let limited = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if limited.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        (OwnedProcess(limited), false)
+    };
+
+    let mut img_buf = vec![0_u16; 1024];
+    let image = loop {
+        let mut cap = u32::try_from(img_buf.len()).unwrap_or(u32::MAX);
+        // SAFETY: `proc.0` is an open process handle; `img_buf` has `cap`
+        // writable UTF-16 units and `cap` is a live writable `u32`.
+        let ok =
+            unsafe { QueryFullProcessImageNameW(proc.0, 0, img_buf.as_mut_ptr(), &raw mut cap) };
+        if ok != 0 {
+            let len = usize::try_from(cap).unwrap_or(0).min(img_buf.len());
+            break String::from_utf16(img_buf.get(..len).unwrap_or_default()).map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidData, "image path is not UTF-16")
+            })?;
+        }
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() == Some(122) && img_buf.len() < MAX_QUERY_BYTES / 2 {
+            img_buf.resize(img_buf.len().saturating_mul(2), 0);
+        } else {
+            return Err(err);
+        }
+    };
+
+    if !can_enum_modules {
+        return Ok((image, Vec::new()));
+    }
+
+    let mut mods: Vec<HMODULE> = vec![std::ptr::null_mut(); 512];
+    let mut needed = 0_u32;
+    let count = loop {
+        let cb = u32::try_from(mods.len().saturating_mul(size_of::<HMODULE>())).unwrap_or(u32::MAX);
+        // SAFETY: `mods` is a writable buffer of `cb` bytes; `needed` is a live local.
+        let ok = unsafe {
+            K32EnumProcessModulesEx(
+                proc.0,
+                mods.as_mut_ptr(),
+                cb,
+                &raw mut needed,
+                LIST_MODULES_ALL,
+            )
+        };
+        if ok == 0 {
+            return Ok((image, Vec::new()));
+        }
+        let req = usize::try_from(needed).unwrap_or(0) / size_of::<HMODULE>().max(1);
+        if req <= mods.len() {
+            break req;
+        }
+        if req > 16_384 {
+            break mods.len();
+        }
+        mods.resize(req, std::ptr::null_mut());
+    };
+
+    let mut paths = Vec::with_capacity(count);
+    let mut name_buf = vec![0_u16; 1024];
+    for &hmod in mods.get(..count).unwrap_or_default() {
+        let cap = u32::try_from(name_buf.len()).unwrap_or(u32::MAX);
+        // SAFETY: `proc.0` is open, `hmod` came from `K32EnumProcessModulesEx`,
+        // and `name_buf` holds `cap` writable UTF-16 units.
+        let n = unsafe { K32GetModuleFileNameExW(proc.0, hmod, name_buf.as_mut_ptr(), cap) };
+        let len = usize::try_from(n).unwrap_or(0).min(name_buf.len());
+        if len > 0
+            && let Ok(p) = String::from_utf16(name_buf.get(..len).unwrap_or_default())
+        {
+            paths.push(p);
+        }
+    }
+    Ok((image, paths))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

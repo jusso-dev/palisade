@@ -45,6 +45,7 @@ pub mod packages;
 pub mod paths;
 #[cfg(feature = "pipe-client")]
 pub mod pipe;
+pub mod process;
 pub use crate::file_security as security;
 mod sys;
 pub mod trust;

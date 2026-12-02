@@ -305,6 +305,7 @@ fn process_arch(p: &ProcInfo) -> Option<events::ProcessArch> {
 pub fn start_fields(p: &ProcInfo, parent: Option<ProcessKey>) -> Process {
     let own = parent_fields(p);
     Process {
+        creator_key: p.creator.and_then(|key| Name::new(key_text(key)).ok()),
         pid: own.pid,
         process_arch: process_arch(p),
         emulated: p.machine.map(|m| m.emulated),
@@ -418,7 +419,10 @@ mod tests {
             arch: Architecture::X64,
             emulated: true,
         });
+        c.creator = Some(key(1));
         let start = start_fields(&c, c.parent);
+        assert_eq!(start.creator_key.as_ref().unwrap().as_str(), "1-1");
+        assert_eq!(start.parent.as_ref().unwrap().pid, Some(2));
         assert_eq!(start.process_arch, Some(events::ProcessArch::X64));
         assert_eq!(start.emulated, Some(true));
         t.insert(c);

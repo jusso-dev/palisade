@@ -4,6 +4,7 @@
 #![warn(clippy::indexing_slicing)]
 #![cfg_attr(test, allow(clippy::indexing_slicing))]
 
+pub mod archive;
 pub mod authenticode;
 pub mod catalog;
 #[cfg(all(windows, feature = "file-security"))]

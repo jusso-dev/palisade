@@ -687,6 +687,86 @@ impl LearningRecorder {
     }
 }
 
+/// What a capture-station learning window targets (#72).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CaptureTarget {
+    /// Captures a new application installed during the learning window.
+    NewApplication,
+}
+
+/// Scope of a capture-station learning window (#72).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CaptureScope {
+    /// Scoped to this single packaging device.
+    Device,
+}
+
+/// Configuration for a packaging-machine install-capture window that reuses
+/// `#70` scoped learning (`target = NewApplication`, `scope = Device`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CaptureStationSession {
+    /// Application name being captured.
+    pub application_name: String,
+    /// Target of the capture window (`NewApplication`).
+    pub target: CaptureTarget,
+    /// Scope of the capture window (`Device`).
+    pub scope: CaptureScope,
+    /// Compiled `#70` learning scope applied while the capture session is open.
+    pub learning_scope: palisade_policy::model::LearningScope,
+}
+
+impl CaptureStationSession {
+    /// Builds a device-scoped new-application capture session for a
+    /// `capture_station` agent, reusing `#70` learning windows with module
+    /// capture enabled.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the agent is not configured with
+    /// `capture_station = true`, the application name is empty, or the
+    /// underlying `#70` learning scope fails to compile.
+    pub fn new(
+        config: &crate::config::AgentConfig,
+        application_name: impl Into<String>,
+        install_paths: Vec<String>,
+        installer_trigger: bool,
+    ) -> Result<Self, String> {
+        if !config.capture_station {
+            return Err(
+                "capture sessions require capture_station = true in agent config".to_owned(),
+            );
+        }
+        let name = application_name.into();
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return Err("capture session application name cannot be empty".to_owned());
+        }
+        let triggers = if installer_trigger {
+            vec![palisade_policy::model::LearningTrigger::InstallDetected]
+        } else {
+            Vec::new()
+        };
+        let learning_scope = palisade_policy::model::LearningScope {
+            paths: install_paths,
+            triggers,
+            capture_modules: true,
+            ..palisade_policy::model::LearningScope::default()
+        };
+        CompiledScope::compile(&learning_scope).map_err(|errs| {
+            errs.into_iter()
+                .map(|e| format!("{}: {}", e.path, e.message))
+                .collect::<Vec<_>>()
+                .join("; ")
+        })?;
+        Ok(Self {
+            application_name: trimmed.to_owned(),
+            target: CaptureTarget::NewApplication,
+            scope: CaptureScope::Device,
+            learning_scope,
+        })
+    }
+}
+
 /// Whether the policy would make `o` a learning candidate: it decides it
 /// in the device's (learning) state, and only the implicit deny would
 /// block it.

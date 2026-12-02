@@ -419,6 +419,29 @@ pub struct ProcessKey {
     pub created: UtcTime,
 }
 
+impl core::fmt::Display for ProcessKey {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "{}-{}", self.pid, self.created.0)
+    }
+}
+
+impl core::str::FromStr for ProcessKey {
+    type Err = &'static str;
+
+    fn from_str(s: &str) -> core::result::Result<Self, Self::Err> {
+        const INVALID: &str = "expected PID-creation_microseconds";
+        let (pid, micros) = s.split_once('-').ok_or(INVALID)?;
+        let key = Self {
+            pid: pid.parse().map_err(|_| INVALID)?,
+            created: UtcTime(micros.parse().map_err(|_| INVALID)?),
+        };
+        if key.pid == 0 || alloc::format!("{key}") != s {
+            return Err(INVALID);
+        }
+        Ok(key)
+    }
+}
+
 /// Process protection type (`PS_PROTECTED_TYPE`) (#59).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ProtectionType {

@@ -770,3 +770,37 @@ fn safety_rules_refuse_blocklists_admin_denies_and_masquerades() {
     assert_eq!(r.learned_candidates().len(), 1);
     assert_eq!(r.learned_candidates()[0].sha256, clean_hash);
 }
+
+#[test]
+fn capture_station_session_requires_flag_and_builds_device_learning_scope() {
+    use palisade_policy::learning::CompiledScope;
+    use palisade_policy::model::LearningTrigger;
+
+    use super::{CaptureScope, CaptureStationSession, CaptureTarget};
+    use crate::config::AgentConfig;
+
+    let mut cfg = AgentConfig::default();
+    assert!(!cfg.capture_station);
+    assert!(
+        CaptureStationSession::new(&cfg, "Billing App", vec![], true).is_err(),
+        "must refuse capture session when capture_station is false"
+    );
+
+    cfg.capture_station = true;
+    let session = CaptureStationSession::new(
+        &cfg,
+        "Billing App",
+        vec![r"%PROGRAMFILES%\Billing\*".to_owned()],
+        true,
+    )
+    .expect("capture station enabled");
+    assert_eq!(session.application_name, "Billing App");
+    assert_eq!(session.target, CaptureTarget::NewApplication);
+    assert_eq!(session.scope, CaptureScope::Device);
+    assert!(session.learning_scope.capture_modules);
+    assert_eq!(
+        session.learning_scope.triggers,
+        [LearningTrigger::InstallDetected]
+    );
+    assert!(CompiledScope::compile(&session.learning_scope).is_ok());
+}

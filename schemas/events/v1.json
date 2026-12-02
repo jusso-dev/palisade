@@ -2658,6 +2658,12 @@
           "minLength": 1,
           "type": "string"
         },
+        "creator_key": {
+          "description": "Process key of the observed creator, when its instance could be resolved.",
+          "maxLength": 256,
+          "minLength": 1,
+          "type": "string"
+        },
         "emulated": {
           "description": "Whether the OS reported this process running under emulation.",
           "type": "boolean"
@@ -4971,6 +4977,29 @@
             "not": {
               "required": [
                 "diagnostics"
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "schema_version": {
+            "pattern": "^1\\.(0|1|2|3|4|5|6|7|8)\\.(0|[1-9][0-9]*)$"
+          }
+        },
+        "required": [
+          "schema_version"
+        ]
+      },
+      "then": {
+        "properties": {
+          "process": {
+            "not": {
+              "required": [
+                "creator_key"
               ]
             }
           }

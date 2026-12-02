@@ -922,6 +922,10 @@ fn every_added_pointer_raises_the_minimum_version() {
                 value["process"] = serde_json::json!({"process_arch": "x64"});
                 "process_arch"
             }
+            ["process", "creator_key"] => {
+                value["process"] = serde_json::json!({"creator_key": "42-123"});
+                "creator_key"
+            }
             ["process", "emulated"] => {
                 value["process"] = serde_json::json!({"emulated": true});
                 "emulated"

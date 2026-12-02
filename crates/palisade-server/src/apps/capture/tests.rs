@@ -204,3 +204,271 @@ fn csv_fields_are_quoted_and_formula_safe() {
     assert_eq!(csv_field("-1,2"), "\"'-1,2\"");
     assert_eq!(csv_field("line\nbreak"), "\"line\nbreak\"");
 }
+
+#[test]
+fn capture_recommend_simulate_unsigned_lob_yields_zero_would_blocks_on_fresh_device() {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    use palisade_policy::evaluate::Evaluator;
+    use palisade_policy::model::PolicyDocument;
+    use palisade_proto::events::Event;
+
+    use crate::apps::fixture::{at, event};
+    use crate::lookback::{self, ReadinessParams};
+    use crate::recommend::{self, Config as RecConfig, Identity as RecIdentity, change};
+
+    // 1. Capture an unsigned line-of-business app on packaging device(1).
+    let lob_exe = sha(101);
+    let lob_dll = sha(102);
+    let lob_helper = sha(103);
+    let raw = json!({
+        "schema": CAPTURE_SCHEMA,
+        "kind": "install",
+        "name": "Internal Ledger",
+        "captured_at": at(100).to_string(),
+        "root": r"C:\Program Files\Internal\Ledger",
+        "files": [
+            {
+                "sha256": lob_exe.to_string(),
+                "path": "ledger.exe",
+                "identity": Rec::pe(lob_exe, "exe")
+                    .product("Internal IT", "Ledger", "1.4.0.0")
+                    .name("ledger.exe")
+                    .content(),
+                "written": true
+            },
+            {
+                "sha256": lob_dll.to_string(),
+                "path": "ledger_core.dll",
+                "identity": Rec::pe(lob_dll, "dll")
+                    .product("Internal IT", "Ledger", "1.4.0.0")
+                    .name("ledger_core.dll")
+                    .content(),
+                "written": true
+            },
+            {
+                "sha256": lob_helper.to_string(),
+                "path": r"tools\ledger_sync.exe",
+                "identity": Rec::pe(lob_helper, "exe")
+                    .product("Internal IT", "Ledger", "1.4.0.0")
+                    .name("ledger_sync.exe")
+                    .content(),
+                "written": true
+            }
+        ]
+    });
+    let capture = CaptureFile::parse(raw.to_string().as_bytes()).unwrap();
+    let mut ev = Evidence::default();
+    capture.add_to(&mut ev, device(1));
+    let app = application(&capture, uuid(500), &ev).unwrap();
+    assert_eq!(app.source, Source::Capture);
+    assert_eq!(app.members.len(), 3);
+
+    // 2. Deny-by-default baseline policy (audit mode) with no allow rules for the LoB app.
+    let base_doc = PolicyDocument::from_json(
+        &json!({
+            "schema_version": "1.0.0",
+            "policy": {
+                "id": "01936b2e-8c4a-7b3d-9f21-0a1b2c3d4e5f",
+                "name": "Default Audit",
+                "revision": 1,
+                "mode": "audit",
+                "rule_sets": ["01936b2e-8c4a-7b3d-9f21-0a1b2c3d0001"]
+            },
+            "rule_sets": [{
+                "id": "01936b2e-8c4a-7b3d-9f21-0a1b2c3d0001",
+                "name": "Baseline Allow",
+                "kind": "allowlist",
+                "rules": [{
+                    "id": "01936b2e-8c4a-7b3d-9f21-0a1b2c3e0001",
+                    "name": "unrelated",
+                    "object_types": ["executable"],
+                    "match": {
+                        "criterion": {
+                            "field": "hash.sha256",
+                            "operator": "equals",
+                            "values": [sha(250).to_string()]
+                        }
+                    },
+                    "action": {"type": "allow"}
+                }]
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let base_policy = base_doc.clone().validate().unwrap();
+    let base_eval = Evaluator::new(&base_policy).unwrap();
+
+    // 3. Generate recommendations (#74) from the captured app and apply them to a draft policy.
+    let mut seq = 600u32;
+    let mut next_id = || {
+        seq += 1;
+        uuid(seq)
+    };
+    let rec_report = recommend::recommend(
+        &ev,
+        std::slice::from_ref(&app),
+        Some(&base_eval),
+        &RecConfig::default(),
+        at(200),
+        &mut next_id,
+    );
+    assert!(
+        !rec_report.recommendations.is_empty(),
+        "expected recommendations for captured unsigned LoB app"
+    );
+    assert!(
+        rec_report
+            .recommendations
+            .iter()
+            .all(|r| r.chosen.identity == RecIdentity::Hash),
+        "unsigned LoB app must be recommended by hash"
+    );
+    let recommended_rules: Vec<_> = rec_report
+        .recommendations
+        .iter()
+        .flat_map(|r| r.chosen.rules.iter().cloned())
+        .collect();
+    assert!(!recommended_rules.is_empty());
+
+    let draft = change::with_rules(&base_doc, &recommended_rules, &[], &mut next_id).unwrap();
+    let recommended_policy = draft.document.clone().validate().unwrap();
+
+    // 4. Construct a fresh device's (device(99)) execution & library-load stream.
+    let fresh_device = device(99);
+    let day_base = 1_764_201_600i64;
+    let make_decision =
+        |eid: u32, seq_no: u64, ty: &str, h: Sha256Hex, path: &str, obj: &str| -> Event {
+            let ts = Timestamp::from_unix_micros(
+                (day_base + 3_600 + i64::try_from(seq_no).unwrap()) * 1_000_000,
+            )
+            .unwrap();
+            let mut extra = json!({
+                "event_id": uuid(eid).to_string(),
+                "seq": seq_no,
+                "ts": ts.to_string(),
+                "mode": "audit",
+                "outcome": "audited",
+                "user": {"sid": "S-1-5-21-1-2-3-1001"},
+                "file": {
+                    "path": path,
+                    "path_normalised": path,
+                    "object_type": obj,
+                    "hashes": {"sha256": h.to_string()},
+                    "user_writable_location": false,
+                    "device_type": "fixed"
+                }
+            });
+            if seq_no > 0 {
+                extra["prev_hash"] = json!("aa".repeat(32));
+            }
+            event(ty, 99, extra)
+        };
+    let fresh_events = vec![
+        make_decision(
+            701,
+            0,
+            "exec.decision",
+            lob_exe,
+            r"C:\Program Files\Internal\Ledger\ledger.exe",
+            "executable",
+        ),
+        make_decision(
+            702,
+            1,
+            "library.decision",
+            lob_dll,
+            r"C:\Program Files\Internal\Ledger\ledger_core.dll",
+            "library",
+        ),
+        make_decision(
+            703,
+            2,
+            "exec.decision",
+            lob_helper,
+            r"C:\Program Files\Internal\Ledger\tools\ledger_sync.exe",
+            "executable",
+        ),
+    ];
+
+    let mut scope_devices = BTreeSet::new();
+    scope_devices.insert(fresh_device);
+    let params = ReadinessParams {
+        period_days: 7,
+        min_observation_days: 1,
+        ..ReadinessParams::default()
+    };
+
+    // 5a. Simulate (#71) against baseline audit policy: all 3 files would block.
+    let base_report = lookback::analyse(
+        &lookback::Request {
+            policy: &base_policy,
+            library: None,
+            candidate: None,
+            devices: scope_devices.clone(),
+            until: day_base + 86_400,
+            params,
+            unresolved_triage_by_device: BTreeMap::new(),
+            inbox_coverage: None,
+        },
+        &fresh_events,
+    )
+    .unwrap();
+    assert_eq!(base_report.totals.events, 3);
+    assert_eq!(base_report.totals.would_block, 3);
+
+    // 5b. Simulate (#71) directly against the recommended policy: ZERO would-blocks!
+    let rec_sim = lookback::analyse(
+        &lookback::Request {
+            policy: &recommended_policy,
+            library: None,
+            candidate: None,
+            devices: scope_devices.clone(),
+            until: day_base + 86_400,
+            params,
+            unresolved_triage_by_device: BTreeMap::new(),
+            inbox_coverage: None,
+        },
+        &fresh_events,
+    )
+    .unwrap();
+    assert_eq!(rec_sim.totals.events, 3);
+    assert_eq!(rec_sim.totals.would_block, 0);
+    assert_eq!(rec_sim.totals.blocked, 0);
+    assert!(rec_sim.top_items.is_empty());
+    assert!(rec_sim.all_ready());
+
+    // 5c. Enforce-mode candidate diff confirms all 3 files transition from blocked -> newly allowed.
+    let mut enforce_base = base_doc.clone();
+    enforce_base.policy.mode = palisade_policy::model::Mode::Enforce;
+    let enforce_base_validated = enforce_base.validate().unwrap();
+    let mut enforce_candidate = draft.document.clone();
+    enforce_candidate.policy.mode = palisade_policy::model::Mode::Enforce;
+    let enforce_events: Vec<Event> = fresh_events
+        .iter()
+        .cloned()
+        .map(|mut e| {
+            e.mode = None;
+            e
+        })
+        .collect();
+    let enforce_diff = lookback::analyse(
+        &lookback::Request {
+            policy: &enforce_base_validated,
+            library: None,
+            candidate: Some(enforce_candidate),
+            devices: scope_devices,
+            until: day_base + 86_400,
+            params,
+            unresolved_triage_by_device: BTreeMap::new(),
+            inbox_coverage: None,
+        },
+        &enforce_events,
+    )
+    .unwrap();
+    assert_eq!(enforce_diff.totals.blocked, 3);
+    let diff = enforce_diff.candidate.as_ref().unwrap();
+    assert_eq!(diff.newly_allowed.len(), 3);
+    assert!(diff.newly_blocked.is_empty());
+}

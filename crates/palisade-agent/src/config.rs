@@ -335,6 +335,9 @@ pub struct AgentConfig {
     pub log_level: LogLevel,
     /// Log file rotation.
     pub log_files: LogFiles,
+    /// Whether this device is designated as a packaging/capture station (#72)
+    /// that may run live install-capture sessions.
+    pub capture_station: bool,
 }
 
 /// One configuration layer: the install-time file, the policy-delivered
@@ -367,6 +370,8 @@ pub struct ConfigLayer {
     pub runtime: Option<RuntimeLayer>,
     /// `[log]`.
     pub log: Option<LogLayer>,
+    /// `capture_station`.
+    pub capture_station: Option<bool>,
 }
 
 /// Optional settings from the `[crypto]` table (#223).
@@ -559,6 +564,10 @@ impl ConfigLayer {
                 config.log_files.file_size_mib = v;
                 set("log.file_size_mib");
             }
+        }
+        if let Some(capture_station) = self.capture_station {
+            config.capture_station = capture_station;
+            set("capture_station");
         }
     }
 }
@@ -847,6 +856,13 @@ mod tests {
             config.runtime.max_blocking_threads,
             DEFAULT_BLOCKING_THREADS
         );
+        assert!(!config.capture_station);
+    }
+
+    #[test]
+    fn capture_station_flag_is_parsed() {
+        let cfg = AgentConfig::from_toml("capture_station = true\n").unwrap();
+        assert!(cfg.capture_station);
     }
 
     #[test]

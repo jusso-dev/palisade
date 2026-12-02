@@ -756,6 +756,7 @@ fn learning_mode_propagates_learned_process_to_loaded_libraries_and_detects_imag
 
     let mut learned_paths = Vec::new();
     let mut tamper_events = 0usize;
+    let mut library_actors = Vec::new();
     while let Some(ev) = outlet.recv(Duration::from_millis(5)) {
         if ev.event_type == EventType::LearningItem {
             assert_eq!(
@@ -771,12 +772,18 @@ fn learning_mode_propagates_learned_process_to_loaded_libraries_and_detects_imag
                     .to_owned(),
             );
         }
+        if ev.event_type == EventType::LibraryDecision {
+            let actor = ev.process.unwrap();
+            assert_eq!(actor.pid, Some(proc_key.pid));
+            library_actors.push(actor.process_key.unwrap().to_string());
+        }
         if ev.event_type == EventType::AgentTamper {
             tamper_events += 1;
         }
     }
     assert_eq!(learned_paths, [app_path, dll_path]);
     assert_eq!(tamper_events, 2);
+    assert_eq!(library_actors, [proc_key.to_string()]);
 }
 
 #[test]

@@ -36,11 +36,14 @@
 //!    of its files. Names, tags and categories an administrator set are
 //!    kept, as are pinned members and exclusions.
 //!
-//! The whole tenant is regrouped each time; the output is stable, so only
-//! the applications whose files changed differ. Doing only the affected
-//! components is an optimisation for large tenants, tracked in #72.
+//! [`group_with_catalogue`] attributes known catalogue entries (including
+//! shared runtimes) before heuristic clustering and fills in catalogue
+//! categories (falling back to [`super::model::UNCATEGORISED`]).
+//! [`group_incremental`] recomputes only the connected components affected by
+//! newly arrived or modified files, producing output identical to full
+//! regrouping while leaving untouched applications intact.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use palisade_fileid::identity::MASQUERADE_THRESHOLD;
 use palisade_policy::ops::Version;
@@ -49,6 +52,7 @@ use serde::Serialize;
 
 use super::evidence::{Evidence, FileFacts, FileKind};
 use super::model::{Application, MEMBERSHIP_THRESHOLD, Member, Role, Source};
+use crate::catalogue::{Category, Entry as CatalogueEntry};
 
 /// A library loaded into a program on at least this share of the program's
 /// runs, in percent, joins the program's application.
@@ -89,9 +93,27 @@ pub struct Grouping {
     pub held: Vec<Sha256Hex>,
 }
 
+/// The result of an incremental grouping run (#72), carrying both the merged
+/// [`Grouping`] and counters showing how many applications were reused without
+/// re-clustering.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct IncrementalGrouping {
+    /// Merged grouping result across reused and recomputed components.
+    pub grouping: Grouping,
+    /// Candidate files inside the affected subgraph that were re-clustered.
+    pub recomputed_files: usize,
+    /// Total files present in the tenant's evidence.
+    pub total_files: usize,
+    /// Applications produced by recomputing the affected subgraph.
+    pub recomputed_apps: usize,
+    /// Unaffected existing applications reused directly without re-clustering.
+    pub reused_apps: usize,
+}
+
 /// One grouping signal.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Key {
+    Catalogue(String),
     Upgrade(String),
     Product(String),
     Pfn(String),
@@ -104,7 +126,7 @@ enum Key {
 impl Key {
     const fn score(&self) -> u8 {
         match self {
-            Self::Upgrade(_) | Self::Product(_) | Self::Pfn(_) => 100,
+            Self::Catalogue(_) | Self::Upgrade(_) | Self::Product(_) | Self::Pfn(_) => 100,
             Self::Root(_) => 90,
             Self::Signer(..) => 80,
             Self::Folder(_) => 50,
@@ -118,6 +140,7 @@ impl Key {
 
     fn text(&self) -> String {
         match self {
+            Self::Catalogue(id) => format!("catalogue:{id}"),
             Self::Upgrade(c) => format!("upgrade:{c}"),
             Self::Product(c) => format!("product:{c}"),
             Self::Pfn(p) => format!("pfn:{p}"),
@@ -223,11 +246,33 @@ fn role_of(f: &FileFacts) -> Role {
     }
 }
 
-/// Groups the tenant's files. `new_id` makes IDs for new applications.
+/// Groups the tenant's files without catalogue definitions. `new_id` makes IDs
+/// for new applications.
 #[must_use]
 pub fn group(
     evidence: &Evidence,
     existing: &[Application],
+    new_id: &mut dyn FnMut() -> Uuid7,
+) -> Grouping {
+    group_with_catalogue(evidence, existing, &[], new_id)
+}
+
+/// Groups the tenant's files with optional known-application catalogue entries
+/// (#72, #78):
+///
+/// - Files matching a catalogue [`Category::SharedRuntime`] entry are marked as
+///   shared components and keyed by their catalogue entry ID *before* heuristic
+///   fallback, so known shared runtimes are attributed cleanly even when loaded
+///   by fewer than [`SHARED_MIN_HOSTS`] applications.
+/// - Grouped applications that unambiguously match a catalogue entry receive
+///   its category (`category = Some(...)`); unmatched applications keep
+///   `category = None` ([`super::model::UNCATEGORISED`] via
+///   [`Application::effective_category`]).
+#[must_use]
+pub fn group_with_catalogue(
+    evidence: &Evidence,
+    existing: &[Application],
+    catalogue: &[CatalogueEntry],
     new_id: &mut dyn FnMut() -> Uuid7,
 ) -> Grouping {
     let mut out = Grouping::default();
@@ -251,6 +296,12 @@ pub fn group(
     let n = files.len();
     let pos: BTreeMap<Sha256Hex, usize> = files.iter().enumerate().map(|(i, s)| (*s, i)).collect();
     let facts = |i: usize| evidence.files.get(&files[i]);
+
+    // Shared-runtime catalogue entries evaluated before heuristic fallback.
+    let shared_runtimes: Vec<&CatalogueEntry> = catalogue
+        .iter()
+        .filter(|e| e.category == Category::SharedRuntime)
+        .collect();
 
     // 2. Signals. Install roots are split one level further where one
     // top-level folder holds several products (a vendor folder).
@@ -279,6 +330,13 @@ pub fn group(
     for i in 0..n {
         let Some(f) = facts(i) else { continue };
         let k = &mut keys[i];
+        let mut catalogue_shared = false;
+        for rt in &shared_runtimes {
+            if rt.matches(f) {
+                k.insert(Key::Catalogue(rt.id.clone()));
+                catalogue_shared = true;
+            }
+        }
         if let Some(c) = &f.upgrade_code {
             k.insert(Key::Upgrade(c.to_uppercase()));
         }
@@ -311,8 +369,8 @@ pub fn group(
                 k.insert(Key::Folder(folder));
             }
         }
-        // 3a/3b. Framework packages and files installed under two roots.
-        shared[i] = f.framework_package || level1.len() > 1;
+        // 3a/3b. Known shared runtimes, framework packages and files installed under two roots.
+        shared[i] = catalogue_shared || f.framework_package || level1.len() > 1;
     }
 
     // 3c. Libraries loaded by several otherwise unrelated applications.
@@ -482,6 +540,10 @@ pub fn group(
     let mut placed: BTreeSet<Sha256Hex> = BTreeSet::new();
     for (ci, (members, ks, is_shared)) in comp_list.iter().enumerate() {
         let base = comp_app.get(&ci).map(|&ai| &existing[ai]);
+        let cat_rt = ks
+            .iter()
+            .find_map(|k| k.strip_prefix("catalogue:"))
+            .and_then(|id| shared_runtimes.iter().copied().find(|e| e.id == id));
         let mut app = base.map_or_else(
             || Application {
                 id: new_id(),
@@ -495,7 +557,11 @@ pub fn group(
                 install_locations: Vec::new(),
                 product_codes: Vec::new(),
                 pfns: Vec::new(),
-                source: Source::Heuristic,
+                source: if cat_rt.is_some() {
+                    Source::Catalogue
+                } else {
+                    Source::Heuristic
+                },
                 confidence: 0,
                 shared_component: *is_shared,
                 first_seen: None,
@@ -504,7 +570,7 @@ pub fn group(
                 device_count: 0,
                 user_count: 0,
                 tags: Vec::new(),
-                category: None,
+                category: cat_rt.map(|e| e.category.as_str().to_owned()),
                 excluded: Vec::new(),
             },
             Clone::clone,
@@ -534,6 +600,14 @@ pub fn group(
             continue;
         }
         describe(&mut app, evidence);
+        if let Some(rt) = cat_rt {
+            if !app.custom_name && app.name == "Unnamed application" {
+                app.name = rt.name.chars().take(super::model::MAX_NAME_CHARS).collect();
+            }
+            if app.vendor.is_none() {
+                app.vendor = Some(rt.vendor.clone());
+            }
+        }
         out.applications.push(app);
     }
 
@@ -546,55 +620,109 @@ pub fn group(
         }
         let mut kept = app.clone();
         kept.members.retain(|m| m.pinned);
-        if kept.members.is_empty() && app.source == Source::Heuristic {
+        if kept.members.is_empty() && matches!(app.source, Source::Heuristic | Source::Catalogue) {
             out.removed.push(app.id);
             continue;
         }
         describe(&mut kept, evidence);
         out.applications.push(kept);
     }
+    apply_catalogue_categories(&mut out.applications, catalogue, evidence);
     out.applications.sort_by_key(|a| a.id);
     out.removed.sort_unstable();
     out.removed.dedup();
 
-    // Weak signals for the files left over.
-    let mut by_key: BTreeMap<&Key, BTreeSet<Uuid7>> = BTreeMap::new();
-    let app_of: BTreeMap<Sha256Hex, Uuid7> = out
-        .applications
-        .iter()
-        .flat_map(|a| a.members.iter().map(move |m| (m.sha256, a.id)))
+    for sha in &files {
+        if !placed.contains(sha) {
+            out.ungrouped.push(*sha);
+        }
+    }
+    out.suggestions = compute_suggestions(evidence, &out.applications, &out.ungrouped);
+    out
+}
+
+/// Applies catalogue categories to `applications` using
+/// [`crate::catalogue::match_applications`]. Matched applications get their
+/// catalogue category (`snake_case`); unmatched or ambiguous applications keep
+/// their existing category (`None` falls back to
+/// [`super::model::UNCATEGORISED`]).
+pub fn apply_catalogue_categories(
+    applications: &mut [Application],
+    catalogue: &[CatalogueEntry],
+    evidence: &Evidence,
+) {
+    if catalogue.is_empty() || applications.is_empty() {
+        return;
+    }
+    let matching = crate::catalogue::match_applications(catalogue, applications, evidence);
+    let by_app: BTreeMap<Uuid7, Category> = matching
+        .assessed
+        .into_iter()
+        .map(|a| (a.application, a.category))
         .collect();
-    for (i, ks) in keys.iter().enumerate() {
-        if let Some(&id) = app_of.get(&files[i]) {
-            for k in ks.iter().filter(|k| !k.strong()) {
-                by_key.entry(k).or_default().insert(id);
+    for app in applications {
+        if let Some(cat) = by_app.get(&app.id) {
+            app.category = Some(cat.as_str().to_owned());
+        }
+    }
+}
+
+/// Extracts weak grouping keys (`Company`, `Folder`) for one file from
+/// `evidence`.
+fn weak_keys_of(sha: Sha256Hex, evidence: &Evidence) -> BTreeSet<Key> {
+    let mut ks = BTreeSet::new();
+    if let Some(f) = evidence.files.get(&sha)
+        && f.publisher.is_none()
+        && let (Some(n), Some(c)) = (f.product(), &f.company_name)
+    {
+        ks.insert(Key::Company(c.clone(), n.to_owned()));
+    }
+    for x in evidence.sightings.get(&sha).into_iter().flatten() {
+        if let Some(folder) = x.path.as_deref().and_then(weak_folder) {
+            ks.insert(Key::Folder(folder));
+        }
+    }
+    ks
+}
+
+/// Computes weak-signal [`Suggestion`]s for `ungrouped` files against `apps`.
+fn compute_suggestions(
+    evidence: &Evidence,
+    apps: &[Application],
+    ungrouped: &[Sha256Hex],
+) -> Vec<Suggestion> {
+    let mut by_key: BTreeMap<Key, BTreeSet<Uuid7>> = BTreeMap::new();
+    for app in apps {
+        for m in &app.members {
+            if m.pinned {
+                continue;
+            }
+            for k in weak_keys_of(m.sha256, evidence) {
+                by_key.entry(k).or_default().insert(app.id);
             }
         }
     }
-    for (i, sha) in files.iter().enumerate() {
-        if placed.contains(sha) {
-            continue;
-        }
-        out.ungrouped.push(*sha);
-        let mut best: BTreeMap<Uuid7, &Key> = BTreeMap::new();
-        for k in keys[i].iter().filter(|k| !k.strong()) {
-            for &id in by_key.get(k).into_iter().flatten() {
-                let excluded = out
-                    .applications
-                    .iter()
-                    .any(|a| a.id == id && a.excluded.contains(sha));
+    let mut out = Vec::new();
+    for &sha in ungrouped {
+        let mut best: BTreeMap<Uuid7, Key> = BTreeMap::new();
+        for k in weak_keys_of(sha, evidence) {
+            for &id in by_key.get(&k).into_iter().flatten() {
+                let excluded = apps.iter().any(|a| a.id == id && a.excluded.contains(&sha));
                 if excluded {
                     continue;
                 }
-                let e = best.entry(id).or_insert(k);
-                if k.score() > e.score() {
-                    *e = k;
+                match best.get_mut(&id) {
+                    Some(prev) if k.score() > prev.score() => *prev = k.clone(),
+                    Some(_) => {}
+                    None => {
+                        best.insert(id, k.clone());
+                    }
                 }
             }
         }
         for (id, k) in best {
-            out.suggestions.push(Suggestion {
-                sha256: *sha,
+            out.push(Suggestion {
+                sha256: sha,
                 application: id,
                 confidence: k.score(),
                 reason: k.reason(),
@@ -602,6 +730,303 @@ pub fn group(
         }
     }
     out
+}
+
+fn l1_from_root_key(key: &str) -> Option<String> {
+    let rest = key.strip_prefix("root:")?;
+    let mut parts = rest.split('\\');
+    let base = parts.next()?;
+    let first = parts.next()?;
+    Some(format!("{base}\\{first}"))
+}
+
+fn non_root_strong_keys(f: &FileFacts, shared_runtimes: &[&CatalogueEntry]) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    for rt in shared_runtimes {
+        if rt.matches(f) {
+            out.insert(Key::Catalogue(rt.id.clone()).text());
+        }
+    }
+    if let Some(c) = &f.upgrade_code {
+        out.insert(Key::Upgrade(c.to_uppercase()).text());
+    }
+    if let Some(c) = &f.product_code {
+        out.insert(Key::Product(c.to_uppercase()).text());
+    }
+    if let Some(p) = &f.pfn {
+        out.insert(Key::Pfn(p.to_lowercase()).text());
+    }
+    if let (Some(p), Some(n)) = (&f.publisher, f.product()) {
+        out.insert(Key::Signer(p.clone(), n.to_owned()).text());
+    }
+    out
+}
+
+/// Incrementally regroups only the connected components affected by
+/// `changed_files` (#72), reusing unaffected existing applications untouched.
+///
+/// `existing` must reflect the prior grouping (plus any manual edits), and
+/// `changed_files` should list every file whose facts, sightings, or
+/// executions arrived, changed, or were removed (including both the target and
+/// host hash of new module-load events).
+///
+/// Produces the exact same [`Grouping`] as a full [`group_with_catalogue`] run.
+#[must_use]
+pub fn group_incremental(
+    evidence: &Evidence,
+    existing: &[Application],
+    changed_files: &BTreeSet<Sha256Hex>,
+    catalogue: &[CatalogueEntry],
+    new_id: &mut dyn FnMut() -> Uuid7,
+) -> IncrementalGrouping {
+    let total_files = evidence.files.len();
+    if existing.is_empty() {
+        let grouping = group_with_catalogue(evidence, existing, catalogue, new_id);
+        let recomputed_apps = grouping.applications.len();
+        return IncrementalGrouping {
+            grouping,
+            recomputed_files: total_files,
+            total_files,
+            recomputed_apps,
+            reused_apps: 0,
+        };
+    }
+
+    let shared_runtimes: Vec<&CatalogueEntry> = catalogue
+        .iter()
+        .filter(|e| e.category == Category::SharedRuntime)
+        .collect();
+
+    // Index existing applications by members, exclusions, strong keys and level-1 roots.
+    let mut member_to_app: BTreeMap<Sha256Hex, usize> = BTreeMap::new();
+    let mut excluded_to_apps: BTreeMap<Sha256Hex, Vec<usize>> = BTreeMap::new();
+    let mut key_to_apps: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    let mut l1_to_apps: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    for (ai, app) in existing.iter().enumerate() {
+        for m in &app.members {
+            member_to_app.insert(m.sha256, ai);
+            for x in evidence.sightings.get(&m.sha256).into_iter().flatten() {
+                if let Some((l1, _)) = x.path.as_deref().and_then(install_root) {
+                    l1_to_apps.entry(l1).or_default().push(ai);
+                }
+            }
+        }
+        for &ex in &app.excluded {
+            excluded_to_apps.entry(ex).or_default().push(ai);
+        }
+        for kt in &app.keys {
+            if let Some(l1) = l1_from_root_key(kt) {
+                l1_to_apps.entry(l1).or_default().push(ai);
+            } else {
+                key_to_apps.entry(kt.clone()).or_default().push(ai);
+            }
+        }
+    }
+
+    // Index evidence files by non-root strong keys, level-1 install roots, and load edges.
+    let mut file_strong_keys: BTreeMap<Sha256Hex, BTreeSet<String>> = BTreeMap::new();
+    let mut file_l1_roots: BTreeMap<Sha256Hex, BTreeSet<String>> = BTreeMap::new();
+    let mut key_to_files: BTreeMap<String, Vec<Sha256Hex>> = BTreeMap::new();
+    let mut l1_to_files: BTreeMap<String, Vec<Sha256Hex>> = BTreeMap::new();
+    for (&sha, f) in &evidence.files {
+        let sk = non_root_strong_keys(f, &shared_runtimes);
+        for k in &sk {
+            key_to_files.entry(k.clone()).or_default().push(sha);
+        }
+        file_strong_keys.insert(sha, sk);
+        let mut l1s = BTreeSet::new();
+        for x in evidence.sightings.get(&sha).into_iter().flatten() {
+            if let Some((l1, _)) = x.path.as_deref().and_then(install_root) {
+                l1s.insert(l1);
+            }
+        }
+        for l1 in &l1s {
+            l1_to_files.entry(l1.clone()).or_default().push(sha);
+        }
+        file_l1_roots.insert(sha, l1s);
+    }
+    let mut load_adj: BTreeMap<Sha256Hex, BTreeSet<Sha256Hex>> = BTreeMap::new();
+    for x in &evidence.executions {
+        if x.load
+            && let Some(host) = x.host
+        {
+            load_adj.entry(x.sha256).or_default().insert(host);
+            load_adj.entry(host).or_default().insert(x.sha256);
+        }
+    }
+
+    // Fixed-point BFS over affected files and applications.
+    let mut affected_files: BTreeSet<Sha256Hex> = BTreeSet::new();
+    let mut affected_apps: BTreeSet<usize> = BTreeSet::new();
+    let mut file_q: VecDeque<Sha256Hex> = VecDeque::new();
+    let mut app_q: VecDeque<usize> = VecDeque::new();
+
+    for &sha in changed_files {
+        if affected_files.insert(sha) {
+            file_q.push_back(sha);
+        }
+    }
+
+    while !file_q.is_empty() || !app_q.is_empty() {
+        while let Some(sha) = file_q.pop_front() {
+            if let Some(&ai) = member_to_app.get(&sha)
+                && affected_apps.insert(ai)
+            {
+                app_q.push_back(ai);
+            }
+            for &ai in excluded_to_apps.get(&sha).into_iter().flatten() {
+                if affected_apps.insert(ai) {
+                    app_q.push_back(ai);
+                }
+            }
+            for k in file_strong_keys.get(&sha).into_iter().flatten() {
+                for &other in key_to_files.get(k).into_iter().flatten() {
+                    if affected_files.insert(other) {
+                        file_q.push_back(other);
+                    }
+                }
+                for &ai in key_to_apps.get(k).into_iter().flatten() {
+                    if affected_apps.insert(ai) {
+                        app_q.push_back(ai);
+                    }
+                }
+            }
+            for l1 in file_l1_roots.get(&sha).into_iter().flatten() {
+                for &other in l1_to_files.get(l1).into_iter().flatten() {
+                    if affected_files.insert(other) {
+                        file_q.push_back(other);
+                    }
+                }
+                for &ai in l1_to_apps.get(l1).into_iter().flatten() {
+                    if affected_apps.insert(ai) {
+                        app_q.push_back(ai);
+                    }
+                }
+            }
+            for &nb in load_adj.get(&sha).into_iter().flatten() {
+                if affected_files.insert(nb) {
+                    file_q.push_back(nb);
+                }
+            }
+        }
+        while let Some(ai) = app_q.pop_front() {
+            let app = &existing[ai];
+            for m in &app.members {
+                if affected_files.insert(m.sha256) {
+                    file_q.push_back(m.sha256);
+                }
+            }
+            for &ex in &app.excluded {
+                if affected_files.insert(ex) {
+                    file_q.push_back(ex);
+                }
+            }
+            for kt in &app.keys {
+                if let Some(l1) = l1_from_root_key(kt) {
+                    for &other in l1_to_files.get(&l1).into_iter().flatten() {
+                        if affected_files.insert(other) {
+                            file_q.push_back(other);
+                        }
+                    }
+                    for &aj in l1_to_apps.get(&l1).into_iter().flatten() {
+                        if affected_apps.insert(aj) {
+                            app_q.push_back(aj);
+                        }
+                    }
+                } else {
+                    for &other in key_to_files.get(kt).into_iter().flatten() {
+                        if affected_files.insert(other) {
+                            file_q.push_back(other);
+                        }
+                    }
+                    for &aj in key_to_apps.get(kt).into_iter().flatten() {
+                        if affected_apps.insert(aj) {
+                            app_q.push_back(aj);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Partition existing apps into unaffected (reused) vs affected (recomputed).
+    let mut unaffected_apps: Vec<Application> = Vec::new();
+    let mut affected_existing: Vec<Application> = Vec::new();
+    for (ai, app) in existing.iter().enumerate() {
+        if affected_apps.contains(&ai) {
+            affected_existing.push(app.clone());
+        } else {
+            unaffected_apps.push(app.clone());
+        }
+    }
+
+    // Slice evidence to ONLY the affected subgraph.
+    let mut sub_evidence = Evidence::default();
+    for &sha in &affected_files {
+        if let Some(f) = evidence.files.get(&sha) {
+            sub_evidence.files.insert(sha, f.clone());
+        }
+        if let Some(s) = evidence.sightings.get(&sha) {
+            sub_evidence.sightings.insert(sha, s.clone());
+        }
+    }
+    for x in &evidence.executions {
+        if affected_files.contains(&x.sha256) {
+            sub_evidence.executions.push(x.clone());
+        }
+    }
+
+    let recomputed_files = sub_evidence.files.len();
+    let sub = if affected_files.is_empty() && affected_existing.is_empty() {
+        Grouping::default()
+    } else {
+        group_with_catalogue(&sub_evidence, &affected_existing, catalogue, new_id)
+    };
+    let recomputed_apps = sub.applications.len();
+    let reused_apps = unaffected_apps.len();
+
+    // Merge reused and recomputed applications.
+    let mut applications = unaffected_apps;
+    applications.extend(sub.applications);
+    applications.sort_by_key(|a| a.id);
+
+    // Collect held and ungrouped across unaffected + recomputed files.
+    let all_members: BTreeSet<Sha256Hex> = applications
+        .iter()
+        .flat_map(|a| a.members.iter().map(|m| m.sha256))
+        .collect();
+    let pinned: BTreeSet<Sha256Hex> = existing
+        .iter()
+        .flat_map(|a| a.members.iter().filter(|m| m.pinned).map(|m| m.sha256))
+        .collect();
+    let mut held: BTreeSet<Sha256Hex> = sub.held.into_iter().collect();
+    let mut ungrouped: BTreeSet<Sha256Hex> = sub.ungrouped.into_iter().collect();
+    for (&sha, f) in &evidence.files {
+        if affected_files.contains(&sha) || !is_candidate(f) || pinned.contains(&sha) {
+            continue;
+        }
+        if f.masquerade >= MASQUERADE_THRESHOLD {
+            held.insert(sha);
+        } else if !all_members.contains(&sha) {
+            ungrouped.insert(sha);
+        }
+    }
+    let ungrouped_vec: Vec<Sha256Hex> = ungrouped.into_iter().collect();
+    let suggestions = compute_suggestions(evidence, &applications, &ungrouped_vec);
+
+    IncrementalGrouping {
+        grouping: Grouping {
+            applications,
+            removed: sub.removed,
+            suggestions,
+            ungrouped: ungrouped_vec,
+            held: held.into_iter().collect(),
+        },
+        recomputed_files,
+        total_files,
+        recomputed_apps,
+        reused_apps,
+    }
 }
 
 /// Whether `k` may join a file to others: strong, and for a shared file
