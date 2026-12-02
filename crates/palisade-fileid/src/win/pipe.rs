@@ -27,6 +27,14 @@ use windows_sys::Win32::{
 
 use crate::fsctx::{acl::SecurityDescriptor, sid::well_known};
 
+fn valid_local_pipe_name(name: &str) -> bool {
+    name.strip_prefix(r"\\.\pipe\").is_some_and(|tail| {
+        tail.split('.').all(|part| {
+            !part.is_empty() && part.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
+        })
+    })
+}
+
 /// Keeps the SCM-reported process object alive across identity checks and reconnects.
 pub struct PipeServerProcess {
     handle: OwnedHandle,
@@ -70,9 +78,7 @@ impl PipeServerProcess {
     /// returning a writable transport, verify its kernel-reported PID and SYSTEM owner.
     /// Must be called inside a Tokio I/O runtime.
     pub fn connect(&self, name: &str) -> io::Result<NamedPipeClient> {
-        if !name.strip_prefix(r"\\.\pipe\").is_some_and(|tail| {
-            !tail.is_empty() && tail.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
-        }) {
+        if !valid_local_pipe_name(name) {
             return Err(io::ErrorKind::InvalidInput.into());
         }
         let file = File::options()
@@ -102,5 +108,28 @@ impl PipeServerProcess {
         // SAFETY: an open overlapped named pipe with unique ownership. Tokio
         // takes the handle even if registering it with the runtime fails.
         unsafe { NamedPipeClient::from_raw_handle(file.into_raw_handle()) }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::valid_local_pipe_name;
+
+    #[test]
+    fn accepts_local_versioned_endpoints_only() {
+        for name in [r"\\.\pipe\palisade.agent.v1", r"\\.\pipe\test-agent"] {
+            assert!(valid_local_pipe_name(name), "{name}");
+        }
+        for name in [
+            r"\\server\pipe\palisade.agent.v1",
+            r"\\.\pipe\",
+            r"\\.\pipe\..",
+            r"\\.\pipe\palisade..v1",
+            r"\\.\pipe\palisade.",
+            r"\\.\pipe\palisade\agent",
+            r"\\.\pipe\palisade/agent",
+        ] {
+            assert!(!valid_local_pipe_name(name), "{name}");
+        }
     }
 }
