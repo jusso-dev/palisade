@@ -93,7 +93,7 @@ async fn serve(
     predates_listener: bool,
     limits: Arc<RateLimit>,
     report: Option<ReportSource>,
-    guard: Option<Arc<crate::tamper::Guard>>,
+    diagnostics: Arc<Diagnostics>,
 ) -> io::Result<()> {
     let request = match super::read_request(&mut server).await? {
         Ok(req) => req,
@@ -122,15 +122,13 @@ async fn serve(
             signed_caller: signed_cli,
             predates_listener,
         };
-        let guard_cfg = guard.clone();
-        let guard_lvl = guard.clone();
+        let guard = diagnostics.guard.as_deref();
         let hooks = DispatchHooks {
             report: Box::new(move || report.and_then(|r| r())),
             config_show: Box::new(move |caller_tier| {
                 let loaded = crate::config::load(None).map_err(|_| Outcome::Unavailable)?;
-                let unlocked = guard_cfg
-                    .as_ref()
-                    .is_some_and(|g| g.allows(palisade_proto::pki::unlock::Operation::Stop));
+                let unlocked =
+                    guard.is_some_and(|g| g.allows(palisade_proto::pki::unlock::Operation::Stop));
                 crate::admin::config_text_checked(&loaded, None, caller_tier, unlocked, |k| {
                     std::env::var(k).ok()
                 })
@@ -138,7 +136,7 @@ async fn serve(
             }),
             unlock: Box::new(|_op, _token| Err(Outcome::Unavailable)),
             set_tamper_level: Box::new(move |level, reason| {
-                let Some(g) = guard_lvl else {
+                let Some(g) = guard else {
                     return Err(Outcome::Unavailable);
                 };
                 let target = match level {
@@ -160,22 +158,13 @@ async fn serve(
                 })
             }),
             collect_diagnostics: Box::new(|| Ok("available".into())),
-            authorize_mutation: Box::new(move |_req, caller, auth_code| {
-                // LocalSystem callers or an active #222 break-glass unlock are authorised;
-                // otherwise require a non-empty break-glass / admin code verified against the guard.
-                if caller.tier == AccessTier::System {
-                    return Ok(());
-                }
-                if guard
-                    .as_ref()
-                    .is_some_and(|g| g.allows(palisade_proto::pki::unlock::Operation::Stop))
-                {
-                    return Ok(());
-                }
-                if auth_code.is_empty() && guard.is_some() {
-                    return Err(Outcome::Denied);
-                }
-                Ok(())
+            authorize_mutation: Box::new(|req, caller, code| {
+                // DPAPI, durable redemption and password hashing are blocking operations.
+                tokio::task::block_in_place(|| {
+                    super::mutation::authorize(req, caller, code, guard, |now| {
+                        diagnostics.enrollment(now)
+                    })
+                })
             }),
             admin_action: Box::new(|req| {
                 let data_dir = crate::health::data_dir(|k| std::env::var(k).ok());
@@ -198,12 +187,42 @@ async fn serve(
 }
 
 pub(crate) struct Diagnostics {
+    cache: Arc<crate::policy_cache::PolicyCache>,
     guard: Option<Arc<crate::tamper::Guard>>,
 }
 
 impl Diagnostics {
-    pub(crate) fn new(guard: Option<Arc<crate::tamper::Guard>>) -> Self {
-        Self { guard }
+    pub(crate) fn new(
+        guard: Option<Arc<crate::tamper::Guard>>,
+        cache: Arc<crate::policy_cache::PolicyCache>,
+    ) -> Self {
+        Self { guard, cache }
+    }
+
+    fn enrollment(
+        &self,
+        now: palisade_proto::events::Timestamp,
+    ) -> Option<(
+        crate::tamper::redeem::Device,
+        Option<palisade_proto::pki::daily_code::DeviceSecret>,
+        crate::tamper::redeem::BreakGlassPolicy,
+    )> {
+        let dir = crate::comms::data_dir(|k| std::env::var(k).ok()).ok()?;
+        let store = crate::comms::identity::IdentityStore::new(
+            &dir,
+            Box::new(crate::policy_cache::protect::Dpapi),
+        );
+        let identity = store.load().ok()??;
+        let (device, secret) =
+            crate::tamper::unlock_cli::device_with_secret(&identity, now).ok()?;
+        let policy = super::mutation::local_policy(
+            &self.cache.current(),
+            device.tenant,
+            device.device,
+            identity.group,
+            now.max(device.trust.issued_at()),
+        );
+        Some((device, secret, policy))
     }
 }
 
@@ -258,7 +277,7 @@ impl Subsystem for Diagnostics {
                             known,
                             limits.clone(),
                             ctx.report_source(),
-                            self.guard.clone(),
+                            self.clone(),
                         );
                         clients.spawn(timeout(Duration::from_secs(3), handler));
                     }
@@ -313,7 +332,13 @@ mod tests {
                 false,
                 Arc::new(RateLimit::default()),
                 None,
-                None,
+                Arc::new(Diagnostics::new(
+                    None,
+                    Arc::new(crate::policy_cache::PolicyCache::unenrolled(
+                        Default::default(),
+                        Arc::new(crate::policy_cache::BoundedSink::default()),
+                    )),
+                )),
             ),
         )
         .await

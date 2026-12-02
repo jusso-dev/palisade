@@ -15,6 +15,7 @@ use palisade_proto::local::{
 
 use crate::{lifecycle::AgentState, supervisor::HealthReport};
 
+pub(crate) mod mutation;
 #[cfg(windows)]
 pub(crate) mod windows;
 
@@ -463,7 +464,7 @@ pub(crate) fn handle_admin_action(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
 
     mod loglevel;
@@ -488,7 +489,7 @@ mod tests {
         })
     }
 
-    fn hooks<'a>(
+    pub(crate) fn hooks<'a>(
         rep: impl FnOnce() -> Option<HealthReport> + 'a,
         audit_log: Arc<Mutex<Vec<AdminAuditRecord>>>,
     ) -> DispatchHooks<'a> {

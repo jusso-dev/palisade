@@ -1,6 +1,7 @@
 // Tests may index: a panic is a test failure.
 #![allow(clippy::indexing_slicing)]
 
+mod ipc_mutation;
 mod recovery;
 
 use std::{

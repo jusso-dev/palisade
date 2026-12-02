@@ -109,8 +109,8 @@ pub struct Guard {
     clock: Arc<dyn Clock + Send + Sync>,
     events: Arc<dyn TamperSink>,
     running: Mutex<Option<Running>>,
-    /// The nonces of every session this run has taken up, so a session is
-    /// taken up at most once, even if its end could not be written.
+    /// Nonces already claimed by this run. Replaying a service signal cannot
+    /// reopen one, even if its end could not be written.
     taken: Mutex<Vec<[u8; 16]>>,
     /// Monotonic time and floor at load, for advancing the floor by elapsed
     /// time only (never by boot uptime).
@@ -260,6 +260,14 @@ impl Guard {
         })
     }
 
+    /// Current credential verification time, bounded by this service's trusted floor.
+    pub(crate) fn credential_time_micros(&self) -> i64 {
+        self.clock
+            .now_utc()
+            .0
+            .max(self.counted_floor().unwrap_or(i64::MIN))
+    }
+
     /// At service start: loads the state, records a session a previous run
     /// left open as ended, and reports the command-line notices.
     ///
@@ -318,17 +326,29 @@ impl Guard {
     /// [`Guard::start`] has not succeeded: a session found then may be one
     /// a previous run left open, which is never taken up (fail closed).
     pub fn claim(&self) -> std::io::Result<bool> {
+        self.claim_session(None)
+    }
+
+    fn claim_session(&self, fresh: Option<state::OpenSession>) -> std::io::Result<bool> {
         if !self.started() {
             return Err(std::io::Error::other(
                 "the break-glass state was not loaded at start; no session is taken up",
             ));
         }
+        // Serialize reading and publishing the session with revocation and interrupt.
+        // A revocation that clears durable state must also see any claim of that state.
+        let mut running = self.running();
         let now = self.clock.monotonic();
         let floor = self.counted_floor().unwrap_or(i64::MIN);
-        let (open, notices, released) = self.store.update(|s| {
+        let (open, notices, released, effective_now) = self.store.update(|s| {
             let effective_now = self.clock.now_utc().0.max(floor).max(s.floor);
             let released = s.has_valid_unmanaged_release(effective_now, false);
-            Ok::<_, std::io::Error>((s.session, std::mem::take(&mut s.notices), released))
+            Ok::<_, std::io::Error>((
+                s.session,
+                std::mem::take(&mut s.notices),
+                released,
+                effective_now,
+            ))
         })?;
         for notice in notices {
             self.emit(TamperEventKind::from_notice(notice));
@@ -343,16 +363,22 @@ impl Guard {
         {
             let mut taken = self.taken.lock().unwrap_or_else(PoisonError::into_inner);
             if taken.contains(&session.token.nonce) {
-                return Ok(false);
+                // A service signal alone cannot reopen a claimed nonce. A freshly
+                // reverified reusable diagnostics token may open it again.
+                if fresh != Some(session) {
+                    return Ok(false);
+                }
+            } else {
+                taken.push(session.token.nonce);
             }
-            taken.push(session.token.nonce);
         }
         let ops = match Operations::from_bits(session.ops) {
-            Some(ops) if session.token.expires > floor => ops,
+            Some(ops) if session.token.expires > effective_now => ops,
             _ => return Ok(false),
         };
-        let micros = u64::try_from(session.max_micros.max(0)).unwrap_or(0);
-        let previous = self.running().replace(Running {
+        let remaining = session.token.expires.saturating_sub(effective_now);
+        let micros = u64::try_from(session.max_micros.min(remaining)).unwrap_or(0);
+        let previous = running.replace(Running {
             token: session.token,
             ops,
             ends: MonotonicTime(now.0.saturating_add(micros)),
@@ -592,13 +618,11 @@ impl Guard {
         policy: &redeem::BreakGlassPolicy,
         op: Operation,
     ) -> Result<state::OpenSession, redeem::RedeemError> {
-        let now_micros = self.clock.now_utc().0;
-        let now = Timestamp::from_unix_micros(now_micros).unwrap_or(if now_micros < 0 {
-            Timestamp::MIN
-        } else {
-            Timestamp::MAX
-        });
+        let now_micros = self.credential_time_micros();
         let update_res = self.store.update(|s| {
+            let now = Timestamp::from_unix_micros(now_micros.max(s.floor))
+                .ok_or_else(|| std::io::Error::other("invalid credential verification time"))?
+                .max(device.trust.issued_at());
             let outcome =
                 redeem::redeem_with_mechanism(s, credential, device, daily_secret, policy, now, op);
             let notices = std::mem::take(&mut s.notices);
@@ -614,7 +638,7 @@ impl Guard {
         match outcome {
             Ok(session) => {
                 if self.started() {
-                    let _ = self.claim();
+                    let _ = self.claim_session(Some(session));
                 }
                 self.emit(TamperEventKind::OperationAuthorized { op: op.bit() });
                 Ok(session)

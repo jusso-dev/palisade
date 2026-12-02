@@ -321,18 +321,25 @@ pub fn enrolled_device_with_secret(
     let Some(identity) = store.load()? else {
         return Ok(None);
     };
-    let (_, trust) = crate::comms::anchor_of(&identity, now)
+    device_with_secret(&identity, now).map(Some)
+}
+
+pub(crate) fn device_with_secret(
+    identity: &crate::comms::identity::Identity,
+    now: Timestamp,
+) -> io::Result<(Device, Option<DeviceSecret>)> {
+    let (_, trust) = crate::comms::anchor_of(identity, now)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
     let daily_secret = identity
         .daily_code_secret
         .as_ref()
         .map(|s| DeviceSecret::from_bytes(**s));
-    Ok(Some((
+    Ok((
         Device {
             device: identity.device,
             tenant: identity.tenant,
             trust,
         },
         daily_secret,
-    )))
+    ))
 }

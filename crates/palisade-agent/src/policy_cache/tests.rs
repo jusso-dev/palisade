@@ -1043,6 +1043,54 @@ fn rejected_bundles_leave_the_policy_and_the_files_alone() {
 }
 
 #[test]
+fn local_admin_codes_require_current_signed_policy_for_the_enrollment() {
+    use crate::ipc::mutation::local_policy;
+    let dir = TempDir::new("ipc-approval-policy");
+    let mode = EffectiveMode::resolve(
+        SignatureMode::Audit,
+        ModeGate {
+            dev_build: true,
+            group_opt_in: false,
+        },
+    );
+    let cache = cache_with(dir.path(), files(dir.path()), mode);
+    cache.load_startup(ts(T0));
+    let enabled = |tenant, device, at| {
+        local_policy(
+            &cache.current(),
+            TenantId(uuid(tenant)),
+            HostId(uuid(device)),
+            uuid(3),
+            ts(at),
+        )
+        .daily_code_enabled
+    };
+    assert!(!enabled(1, 2, T0));
+
+    let mut doc = doc(0);
+    doc.policy
+        .settings
+        .break_glass
+        .get_or_insert_with(Default::default)
+        .daily_code_enabled = true;
+    let mut bundle = bundle_for(TargetScope::Device(uuid(2)), 1, doc);
+    bundle.header.expires_at = Some(T0 + DAY);
+    let bytes = bundle.to_bytes().unwrap();
+    cache
+        .activate(&sign_with(&bytes, keys().unlisted), ts(T0))
+        .unwrap();
+    assert!(!enabled(1, 2, T0));
+    bundle.header.policy_version = 2;
+    cache
+        .activate(&sign(&bundle.to_bytes().unwrap()), ts(T0))
+        .unwrap();
+    assert!(enabled(1, 2, T0));
+    assert!(!enabled(1, 4, T0));
+    assert!(!enabled(4, 2, T0));
+    assert!(!enabled(1, 2, T0 + DAY));
+}
+
+#[test]
 fn live_log_filter_expires_the_signed_subsystem_and_restores_the_latest_baseline() {
     use crate::host::diagnostics::{DebugSource, LogFilter};
     use palisade_policy::model::AdvancedValue::{Int, Text};

@@ -435,7 +435,7 @@ impl Subsystem for ConfigSubsystem {
 /// The service and console select the platform inventory in [`agent_supervisor_with`].
 pub fn builtin_subsystems(loaded: &LoadedConfig) -> Vec<Arc<dyn Subsystem>> {
     let inventory = InventorySubsystem::new(Default::default(), Arc::new(NoVolumes));
-    with_events(loaded, None, inventory, false, None)
+    with_events(loaded, None, inventory, false, None, |_| Vec::new())
 }
 
 /// The service and console use the platform inventory and attach the OS monitor
@@ -446,6 +446,7 @@ fn with_events(
     inventory: InventorySubsystem,
     monitor_os: bool,
     guard: Option<Arc<crate::tamper::Guard>>,
+    extra: impl FnOnce(&Arc<crate::policy_cache::PolicyCache>) -> Vec<Arc<dyn Subsystem>>,
 ) -> Vec<Arc<dyn Subsystem>> {
     let config = Arc::new(ConfigSubsystem::new(loaded.clone()));
     let clock = Arc::new(ClockMonitor::new(SystemClock));
@@ -620,7 +621,7 @@ fn with_events(
                     loaded.config.tamper.config_read_level == 2,
                     loaded.config.policy,
                 )
-                .with_enrolling_cache(cache)
+                .with_enrolling_cache(Arc::clone(&cache))
                 .with_event_uploader(live_uploader)
                 .with_server_time(Arc::new(move |ts| {
                     diagnostics.server_time(ts, std::time::Instant::now());
@@ -640,6 +641,7 @@ fn with_events(
             tracing::error!(error = %e, "server communication is misconfigured; it stays off")
         }
     }
+    subsystems.extend(extra(&cache));
     subsystems
 }
 
@@ -774,18 +776,26 @@ pub fn agent_supervisor_with_guard(
     extra: Vec<Arc<dyn Subsystem>>,
     guard: Option<Arc<crate::tamper::Guard>>,
 ) -> Result<Supervisor, SupervisorError> {
+    agent_supervisor_with_cache(loaded, guard, |_| extra)
+}
+
+pub(crate) fn agent_supervisor_with_cache(
+    loaded: &LoadedConfig,
+    guard: Option<Arc<crate::tamper::Guard>>,
+    extra: impl FnOnce(&Arc<crate::policy_cache::PolicyCache>) -> Vec<Arc<dyn Subsystem>>,
+) -> Result<Supervisor, SupervisorError> {
     let spool_dir = crate::pipeline::subsystem::spool_dir().unwrap_or_else(|e| {
         tracing::error!(error = %e, "no spool directory; events are kept in memory");
         None
     });
-    let mut subsystems = with_events(
+    let subsystems = with_events(
         loaded,
         spool_dir,
         InventorySubsystem::for_platform(),
         true,
         guard,
+        extra,
     );
-    subsystems.extend(extra);
     supervisor_with(subsystems, loaded, boot::current())
 }
 

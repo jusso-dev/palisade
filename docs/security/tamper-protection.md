@@ -38,6 +38,14 @@ cap, and a 3-tier DACL (`O:SYG:SYD:P(A;;GA;;;SY)(A;;0x00120083;;;BA)(A;;0x001200
 | `Admin` | Elevated local administrator + signed installed `pal.exe` + live PID-pin check | `subsystems`, `config_show` (subject to `tamper.config_read_level`), `unlock`, `collect_diagnostics` |
 | `System` | `LocalSystem` (`S-1-5-18`) + signed caller + live PID-pin check | `set_tamper_level`, plus all lower-tier verbs |
 
+For `pal agent` mutations, an elevated administrator can supply a signed unlock
+token, a policy-enabled daily code, or the local CLI password via
+`--auth-code-file`. Omitting the file uses an active unlock session for the
+required operation. Log-level changes and diagnostic collection require
+`diagnostics`. Service restart requires `stop`. Check-in, inventory rescan,
+cache flush, group refresh and policy rollback require `maintenance`. Signed,
+PID-pinned LocalSystem callers can run these commands directly.
+
 ## Reduced-Protection Expectations: Domain Controllers and Server Core
 
 ### Domain Controllers

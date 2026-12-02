@@ -328,16 +328,20 @@ fn run(
         .into_iter()
         .map(|t| Arc::new(t) as Arc<dyn crate::subsystem::Subsystem>)
         .collect();
-    extra.push(Arc::new(crate::ipc::windows::Diagnostics::new(
-        guard_handle.clone(),
-    )));
-    let supervisor = match host::agent_supervisor_with_guard(&loaded, extra, guard_handle) {
-        Ok(supervisor) => supervisor,
-        Err(e) => {
-            tracing::error!(error = %e, "invalid subsystem set");
-            return EXIT_START_FAILED;
-        }
-    };
+    let supervisor =
+        match host::agent_supervisor_with_cache(&loaded, guard_handle.clone(), |cache| {
+            extra.push(Arc::new(crate::ipc::windows::Diagnostics::new(
+                guard_handle,
+                Arc::clone(cache),
+            )));
+            extra
+        }) {
+            Ok(supervisor) => supervisor,
+            Err(e) => {
+                tracing::error!(error = %e, "invalid subsystem set");
+                return EXIT_START_FAILED;
+            }
+        };
     let runtime = match host::build_runtime(&loaded.config.runtime) {
         Ok(runtime) => runtime,
         Err(e) => {
