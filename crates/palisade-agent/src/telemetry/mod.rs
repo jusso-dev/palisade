@@ -38,6 +38,11 @@ use output::Counters;
 
 use crate::subsystem::{Health, Subsystem};
 
+// Match diagnostic stages without writing user profile paths to the agent log.
+fn diagnostic_path_id(path: &str) -> palisade_proto::events::Sha256Hex {
+    palisade_proto::comms::repo::content_sha256(path.to_ascii_lowercase().as_bytes())
+}
+
 /// The subsystem's name.
 pub const NAME: &str = "process-monitor";
 

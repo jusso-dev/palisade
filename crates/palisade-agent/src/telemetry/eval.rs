@@ -896,14 +896,24 @@ impl ExecutionEvaluator {
                 .device_state(&active, Some(process.key.created.0.div_euclid(1_000_000)))
                 .mode
                 == palisade_policy::model::Mode::Learning;
-            if started_in_learning && let Some(final_path) = learning_path.as_deref() {
-                learning.register_window_process(
-                    &view,
-                    process.key,
-                    final_path,
-                    Some(&ancestor_strings),
-                    &ancestor_keys,
-                    &user_vars,
+            if started_in_learning {
+                let registered = learning_path.as_deref().is_some_and(|final_path| {
+                    learning.register_window_process(
+                        &view,
+                        process.key,
+                        final_path,
+                        Some(&ancestor_strings),
+                        &ancestor_keys,
+                        &user_vars,
+                    )
+                });
+                tracing::debug!(
+                    revision = view.revision,
+                    pid = process.key.pid,
+                    created_us = process.key.created.0,
+                    verified_path = learning_path.is_some(),
+                    registered,
+                    "learning process registration"
                 );
             }
             let obs = Observation {
@@ -1295,8 +1305,13 @@ impl ExecutionEvaluator {
         context.session = session_context(proc_rec.user.as_ref());
         let (identity, bridged, decision) =
             self.resolve_and_evaluate(&active, path, None, known_type, &user_vars, &context, &view);
-        let Some(object_type) = known_type.or_else(|| written_object_type(identity.as_ref()?))
-        else {
+        let object_type = known_type.or_else(|| written_object_type(identity.as_ref()?));
+        tracing::trace!(
+            pid = writer.pid, at_us = at.unix_micros(), identified = identity.is_some(),
+            typed = object_type.is_some(), sha256 = bridged.facts.get(PolicyField::HashSha256),
+            path_id = %super::diagnostic_path_id(path), "learning write identity"
+        );
+        let Some(object_type) = object_type else {
             return EvalOutput::default();
         };
         if bridged.facts.get(PolicyField::HashSha256).is_none() {

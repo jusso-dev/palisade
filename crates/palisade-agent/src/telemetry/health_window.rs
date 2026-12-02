@@ -57,6 +57,15 @@ impl HealthWindow {
         let progressed = sample.decoded > self.baseline.decoded;
 
         if now.duration_since(self.since) >= TICK {
+            tracing::debug!(
+                received = Counters::get(&c.received),
+                decoded = sample.decoded,
+                os_lost = sample.losses[0],
+                queue_dropped = sample.losses[1],
+                decode_errors = sample.losses[2],
+                sink_dropped = sample.losses[3],
+                "ETW session counters"
+            );
             self.progressed = progressed;
             let accounted = sample
                 .decoded

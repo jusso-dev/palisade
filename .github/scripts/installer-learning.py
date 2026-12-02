@@ -69,7 +69,7 @@ def learning_policy(roots, writers):
         "id": "019a0000-0000-7000-8000-0000000000d1", "name": "Installer learning qualification",
         "revision": 2, "mode": "audit", "rule_sets": [],
         "settings": {"advanced": {"diagnostics.subsystem": "telemetry", "diagnostics.start_unix_secs": int(now.timestamp()),
-                                  "diagnostics.duration_secs": 1200}},
+                                  "diagnostics.duration_secs": 1200, "diagnostics.level": "trace"}},
         "mode_options": {"time_box": window, "learning": scope}}}
 
 
@@ -152,15 +152,73 @@ def count_writer_start(event, counts, writers, periods, policy, sid, user_pid):
                 observed_sid = event.get("user", {}).get("sid")
                 if observed_sid == sid:
                     row["installing_user_starts"] += 1
+                    key = event["process"].get("process_key", "")
+                    if re.fullmatch(rf"{user_pid}-[0-9]{{1,19}}", key or ""):
+                        row[f"installing_process_key={key}"] += 1
                 elif observed_sid is None:
                     row["missing_sid_starts"] += 1
                 else:
                     row["different_sid_starts"] += 1
 
 
-def trial_diagnostics(agent_dir, server_log, activated_at, device, installed):
+def collect_write_trace(line, trace, path_ids, installed, user_pid, writer_start_us):
+    """Keep only this trial's paths or writer. Retain earliest and latest event times across log rotations."""
+    messages = ("learning process registration", "Kernel-File executable activity",
+                "Kernel-File unmapped write", "learning write identity")
+    message = next((m for m in messages if m in line), None)
+    if not message:
+        return
+    fields = dict(re.findall(r'\b(\w+)="?([A-Za-z0-9]+)"?(?=\s|$)', line))
+    # A rotating, still-open agent log may end in a partial record.
+    at = fields.get("at_us", fields.get("created_us", ""))
+    if not fields.get("pid", "").isdigit() or not at.isdigit():
+        return
+    pid, at = int(fields["pid"]), int(at)
+    role = path_ids.get(fields.get("path_id"))
+    # Destination paths include a fresh trial UUID. PID-only evidence also
+    # needs the launch boundary, since the PID may have belonged to someone else.
+    if role is None and (pid != user_pid or at < writer_start_us):
+        return
+    row = {"pid": pid}
+    for key in ("revision", "created_us", "bytes"):
+        if fields.get(key, "").isdigit():
+            row[key] = int(fields[key])
+    for key in ("registered", "verified_path", "normalised", "same_thread", "identified", "typed"):
+        if fields.get(key) in ("true", "false"):
+            row[key] = fields[key] == "true"
+    if role:
+        row["destination"] = role
+    if "operation" in fields:
+        row["operation"] = fields["operation"]
+    if message == "learning write identity":
+        sha = fields.get("sha256")
+        row["hash"] = "present" if sha else "missing"
+        if sha and role:
+            row["hash"] = "matches_destination" if sha == installed[role]["sha256"] else "different"
+    bucket = trace.setdefault(message, [])
+    # Counts include repeated opens and reads. Keep diagnostic output bounded.
+    for group in bucket:
+        if group["fields"] == row:
+            group["count"] += 1
+            group["first_us"] = min(group["first_us"], at)
+            group["last_us"] = max(group["last_us"], at)
+            return
+    if len(bucket) < 64:
+        bucket.append({"fields": row, "count": 1, "first_us": at, "last_us": at})
+    else:
+        trace["omitted_records"] = trace.get("omitted_records", 0) + 1
+
+
+def trial_diagnostics(agent_dir, server_log, activated_at, device, installed, user_pid, user_period):
     """Keep local assessments and delivery evidence before uninstall deregisters the device."""
     evidence = {"write_layouts": [], "local_assessments": {}, "errors": []}
+    trace = evidence["write_trace"] = {}
+    # The monitor fingerprints the UTF-8 path with ASCII-only case folding.
+    fold = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
+    path_ids = {hashlib.sha256(file["path"].translate(fold).encode()).hexdigest(): role
+                for role, file in installed.items()}
+    writer_start_us = int(user_period[0].timestamp() * 1_000_000)
+    samples = evidence["etw_session_samples"] = {}
     hashes = {file["source_sha256"]: role for role, file in installed.items()}
     logs = list((agent_dir / "logs").glob("agent.log*"))
     if not logs:
@@ -169,7 +227,24 @@ def trial_diagnostics(agent_dir, server_log, activated_at, device, installed):
         try:
             with log.open(encoding="utf-8", errors="replace") as stream:
                 for line in stream:
-                    if "Kernel-File write layout" in line:
+                    if "ETW session counters" in line:
+                        stamp = line.split(maxsplit=1)[0]
+                        when = utc(stamp)
+                        if when < activated_at:
+                            continue
+                        counters = {k: int(v) for k, v in re.findall(
+                            r"\b(received|decoded|os_lost|queue_dropped|decode_errors|sink_dropped)=(\d+)\b", line)}
+                        if len(counters) == 6:
+                            sample = {"at": stamp, **counters}
+                            if when <= user_period[0] and (
+                                    "before_writer" not in samples or when > utc(samples["before_writer"]["at"])):
+                                samples["before_writer"] = sample
+                            if when >= user_period[1] and (
+                                    "after_copy" not in samples or when < utc(samples["after_copy"]["at"])):
+                                samples["after_copy"] = sample
+                            if "latest" not in samples or when > utc(samples["latest"]["at"]):
+                                samples["latest"] = sample
+                    elif "Kernel-File write layout" in line:
                         layout = re.search(r"version=\d+ pointer_size=\d+ payload_bytes=\d+ decoded=(?:true|false)", line)
                         if layout and layout[0] not in evidence["write_layouts"]:
                             evidence["write_layouts"].append(layout[0])
@@ -179,7 +254,9 @@ def trial_diagnostics(agent_dir, server_log, activated_at, device, installed):
                             role = hashes[row[3]]
                             counts = evidence["local_assessments"].setdefault(role, Counter())
                             counts[f"revision={row[1]} pid={row[2]} status={row[4]}"] += 1
-        except OSError as error:
+                    else:
+                        collect_write_trace(line, trace, path_ids, installed, user_pid, writer_start_us)
+        except (OSError, KeyError, ValueError) as error:
             evidence["errors"].append(f"{log.name}: {error}")
     try:
         health = json.loads((agent_dir / "data" / "health.json").read_bytes())
@@ -307,8 +384,10 @@ def qualify(args, work):
                     time.sleep(2)
             report = evaluate(items, installed, policy, writers, sid)
             report["observation_wait_seconds"] = 180
-            report["diagnostics"] = trial_diagnostics(Path(os.environ["ProgramData"]) / "Palisade", args.server_log,
-                                                      activated_at, policy["device"], installed)
+            report["diagnostics"] = trial_diagnostics(
+                Path(os.environ["ProgramData"]) / "Palisade", args.server_log, activated_at,
+                policy["device"], installed, user_writer.pid, periods["user"])
+            report["diagnostics"]["user_copy_period"] = [t.isoformat() for t in periods["user"]]
             report["diagnostics"]["user_writer_pid"] = user_writer.pid
             report["diagnostics"]["writer_starts_during_install"] = starts
             args.out.write_text(json.dumps(report, indent=2), encoding="utf-8")

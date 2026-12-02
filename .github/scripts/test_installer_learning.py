@@ -57,7 +57,7 @@ class InstallerLearning(unittest.TestCase):
         for role, writer in self.writers.items():
             pid = 31 if role == "user" else 42
             event = {"event_type": "process.created", "ts": "2026-01-01T01:01:10Z", "host": {"id": "device"},
-                     "process": {"image_path_normalised": writer, "pid": pid}, "mode": "learning", "user": {"sid": "sid"},
+                     "process": {"image_path_normalised": writer, "pid": pid, "process_key": f"{pid}-12345"}, "mode": "learning", "user": {"sid": "sid"},
                      "policy": {"hash": self.policy["bundle_hash"], "version": 2}}
             for changes in ({}, {"mode": "audit"}, {"policy": {"version": 1}}, {"user": {}},
                             {"user": {"sid": "other"}},
@@ -70,6 +70,7 @@ class InstallerLearning(unittest.TestCase):
             self.assertEqual(starts[role]["starts"], 5)
             self.assertEqual(starts[role]["signed_learning_starts"], 3)
         self.assertEqual(starts["user"]["installing_user_starts"], 1)
+        self.assertEqual(starts["user"]["installing_process_key=31-12345"], 1)
         self.assertEqual(starts["user"]["missing_sid_starts"], 1)
         self.assertEqual(starts["user"]["different_sid_starts"], 1)
         report = self.report([])
@@ -142,12 +143,37 @@ class InstallerLearning(unittest.TestCase):
         stream.seek(resume)
         self.assertEqual(list(fixture.records(stream)), [{"n": 2}])
 
+    def test_trace_correlates_destination_or_writer_before_content_hash_exists(self):
+        trace = {}
+        def add(message):
+            fixture.collect_write_trace(message, trace, {"abc": "user"}, self.installed, 31, 1000)
+
+        add("learning process registration pid=31 created_us=999 registered=true")
+        add("learning process registration pid=32 created_us=1001 registered=true")
+        add("learning process registration pid=31 created_us=1001 registered=true verified_path=true")
+        add("Kernel-File unmapped write pid=32 at_us=1002 bytes=4096")
+        add("Kernel-File unmapped write pid=31 at_us=1002 bytes=4096")
+        add("Kernel-File executable activity pid=4 at_us=1005 operation=Write path_id=abc same_thread=false")
+        add("Kernel-File executable activity pid=4 at_us=1003 operation=Write path_id=abc same_thread=false")
+        add("learning write identity pid=31 at_us=1007 identified=false typed=false path_id=abc")
+        add('learning write identity pid=31 at_us=1008 identified=true typed=true sha256="' + "a" * 64 + '" path_id=abc')
+        add("Kernel-File unmapped write pid=")
+        self.assertEqual(len(trace["learning process registration"]), 1)
+        self.assertEqual(trace["Kernel-File unmapped write"][0]["fields"]["pid"], 31)
+        activity, = trace["Kernel-File executable activity"]
+        self.assertEqual((activity["first_us"], activity["last_us"], activity["count"]), (1003, 1005, 2))
+        self.assertFalse(activity["fields"]["same_thread"])
+        self.assertEqual(activity["fields"]["destination"], "user")
+        self.assertEqual([r["fields"]["hash"] for r in trace["learning write identity"]], ["missing", "different"])
+
     def test_local_assessment_and_unrelated_uploads_cannot_satisfy_trial(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             (root / "logs").mkdir()
             sha = self.installed["machine"]["sha256"]
             (root / "logs" / "agent.log.1").write_text(
+                '2026-01-01T01:00:01Z ETW session counters received=20 decoded=19 os_lost=0 queue_dropped=1 decode_errors=0 sink_dropped=0\n'
+                '2026-01-01T01:00:06Z ETW session counters received=30 decoded=27 os_lost=0 queue_dropped=3 decode_errors=0 sink_dropped=0\n'
                 'Kernel-File write layout version=1 pointer_size=8 payload_bytes=48 decoded=true\n'
                 f'learning write assessment revision=2 writer_pid=17 sha256="{sha}" status=Learned\n')
             server = root / "server.log"
@@ -159,7 +185,10 @@ class InstallerLearning(unittest.TestCase):
                               + ingested(self.policy["from"], "other")
                               + ingested(self.policy["from"], "device") + '{"timestamp":')
             report = self.report([])
-            d = fixture.trial_diagnostics(root, server, start, "device", self.installed)
+            period = (fixture.utc("2026-01-01T01:00:02Z"), fixture.utc("2026-01-01T01:00:03Z"))
+            d = fixture.trial_diagnostics(root, server, start, "device", self.installed, 31, period)
+            self.assertEqual(d["etw_session_samples"]["before_writer"]["queue_dropped"], 1)
+            self.assertEqual(d["etw_session_samples"]["after_copy"]["queue_dropped"], 3)
             report["diagnostics"] = d
             self.assertEqual(d["write_layouts"], ["version=1 pointer_size=8 payload_bytes=48 decoded=true"])
             self.assertEqual(d["local_assessments"], {"machine": {"revision=2 pid=17 status=Learned": 1}})

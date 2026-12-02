@@ -567,6 +567,17 @@ impl<S: TelemetrySink> ProcessMonitor<S> {
                     .file_name
                     .or_else(|| self.resolve_file_path(f.file_object, f.file_key, f.timestamp))
                 else {
+                    // Without a path only the header PID can correlate this sample.
+                    // Exclude system and agent writes (including the trace log itself).
+                    if f.pid > 4 && f.pid != std::process::id() {
+                        tracing::trace!(
+                            pid = f.pid,
+                            at_us = f.timestamp.0,
+                            same_thread,
+                            bytes = f.io_size,
+                            "Kernel-File unmapped write"
+                        );
+                    }
                     return;
                 };
                 (FileOperation::Write, path, None, f.io_size)
@@ -614,6 +625,22 @@ impl<S: TelemetrySink> ProcessMonitor<S> {
                 .unwrap_or_else(|| p.image_path.clone())
         });
         let path_normalised = self.normalise(&path);
+        // Trace executable opens and writes independently of assessment, including
+        // records whose issuing thread could not be bound to the header process.
+        if f.pid != std::process::id()
+            && path
+                .get(path.len().saturating_sub(4)..)
+                .is_some_and(|ext| ext.eq_ignore_ascii_case(".exe"))
+            && matches!(operation, FileOperation::Create | FileOperation::Write)
+        {
+            tracing::trace!(
+                pid = f.pid, at_us = f.timestamp.0, ?operation, same_thread,
+                created_us = writer.map(|key| key.created.0), bytes = io_size,
+                normalised = path_normalised.is_some(),
+                path_id = %super::diagnostic_path_id(path_normalised.as_deref().unwrap_or(&path)),
+                "Kernel-File executable activity"
+            );
+        }
         let previous_path_normalised = previous_path.as_deref().and_then(|p| self.normalise(p));
         self.emit(TelemetryEvent::FileActivity(FileActivity {
             operation,
