@@ -246,6 +246,8 @@ pub struct Response {
     pub accepts_zstd: bool,
     /// The authenticated server accepts chain-v1 event batches.
     pub summary_chain: bool,
+    /// The authenticated server accepts class defaults on check-in.
+    pub class_modes: bool,
     /// The authenticated server offers a gRPC nudge stream.
     pub push: bool,
     /// The body.
@@ -260,6 +262,7 @@ impl std::fmt::Debug for Response {
             .field("retry_after", &self.retry_after)
             .field("accepts_zstd", &self.accepts_zstd)
             .field("summary_chain", &self.summary_chain)
+            .field("class_modes", &self.class_modes)
             .field("push", &self.push)
             .field("body_bytes", &self.body.len())
             .finish()
@@ -1032,6 +1035,7 @@ async fn read_response<S: AsyncRead + AsyncWrite + Unpin>(
         retry_after: head.retry_after,
         accepts_zstd: head.accepts_zstd,
         summary_chain: head.summary_chain,
+        class_modes: head.class_modes,
         push: head.push,
         body,
     })

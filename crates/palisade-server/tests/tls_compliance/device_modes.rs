@@ -23,7 +23,9 @@ fn signed_policy(
     let doc: PolicyDocument = serde_json::from_value(json!({
         "schema_version":"1.0.0",
         "policy": {"id":group, "name":"Staged", "revision":version, "mode":"enforce",
-            "mode_options":{"mode_by_type":{"script.powershell":"audit"}}}
+            "settings":{"dll_control":"off"},
+            "mode_options":{"initial_learning_hours":1,"wait_for_baseline":false,
+                "mode_by_type":{"script.powershell":"audit"}}}
     }))
     .unwrap();
     let bundle = PolicyBundle::new(
@@ -59,6 +61,9 @@ async fn postgres_list_reports_mode_and_verified_desired_classes() {
     f.migrate().await;
     exercise(Some(&f)).await;
 }
+
+#[path = "console_mode_report.rs"]
+mod console_mode_report;
 
 async fn exercise(f: Option<&pg_fixture::Fixture>) {
     let [admin, agent] = free_ports();
@@ -164,13 +169,38 @@ async fn exercise(f: Option<&pg_fixture::Fixture>) {
         );
     };
     checkin["mode"] = json!({"mode":"learning", "status":"learning", "time_box_held":true});
+    let aggregate = checkin.clone();
+    checkin["policy_version"] = json!(1);
+    checkin["bundle_hash"] = json!(publication.bundle_hash);
+    let boundary = Timestamp::from_unix_micros(clock.now().unix_micros() + 1_000_000).unwrap();
+    let classes = json!({"policy_version":1, "bundle_hash":publication.bundle_hash, "next_change_at":boundary,
+        "modes":[{"object_type":"script.powershell","mode":"audit"}]});
+    checkin["mode"]["class_defaults"] = classes.clone();
     submit(&checkin).await;
+    let health = async |token: &str| {
+        send(
+            tls.clone(),
+            admin,
+            &http_req(
+                "GET",
+                &format!("/api/v1/devices/{}/health", device.0),
+                Some(token),
+                None,
+            ),
+        )
+        .await
+        .unwrap()
+    };
+    let h = health(reader.expose()).await;
+    assert_eq!(h.status, 200);
+    assert_eq!(h.json()["mode"], checkin["mode"]);
+    assert_eq!(h.json()["mode_stale"], false);
     let observed = row(reader.expose()).await;
     assert_eq!(observed["desired_policy_mode"], *desired);
     assert_eq!(
         observed["last_reported_mode"],
         json!({"mode":"learning","status":"learning",
-        "time_box_held":true,"received_at":clock.now(),"stale":false})
+        "time_box_held":true,"received_at":clock.now(),"stale":false,"class_defaults":classes})
     );
     for token in [
         keys.readonly_token.clone(),
@@ -181,6 +211,7 @@ async fn exercise(f: Option<&pg_fixture::Fixture>) {
         .expose()
         .to_owned(),
     ] {
+        assert!(matches!(health(&token).await.status, 403 | 404));
         let restricted = row(&token).await;
         assert!(restricted["last_reported_mode"].is_null());
         assert!(restricted["desired_policy_mode"].is_null());
@@ -201,14 +232,80 @@ async fn exercise(f: Option<&pg_fixture::Fixture>) {
         vec!["devices:read", "health:tenant_read", "policy:read"],
     );
     assert!(list(foreign_read.expose()).await.is_empty());
-    clock.advance_days(1);
+    assert_eq!(health(foreign_read.expose()).await.status, 404);
+    for case in 0..3 {
+        let mut bad = checkin.clone();
+        let defaults = &mut bad["mode"]["class_defaults"];
+        match case {
+            0 => defaults["policy_version"] = json!(2),
+            1 => defaults["modes"] = json!(vec![classes["modes"][0].clone(); 2]),
+            _ => defaults["modes"] = json!(vec![classes["modes"][0].clone(); 22]),
+        }
+        let body = serde_json::to_vec(&bad).unwrap();
+        assert_eq!(
+            send(
+                mtls.clone(),
+                agent,
+                &http_req("POST", PATH_CHECKIN, None, Some(&body))
+            )
+            .await
+            .unwrap()
+            .status,
+            400
+        );
+    }
+    // Within a single poll interval, a scheduled change alone ages the receipt.
+    *clock.0.lock().unwrap() = boundary;
     let stale = row(reader.expose()).await;
+    assert_eq!(health(reader.expose()).await.json()["mode_stale"], true);
     assert_eq!(stale["last_reported_mode"]["stale"], true);
     assert_eq!(
         stale["last_reported_mode"]["received_at"],
         observed["last_reported_mode"]["received_at"]
     );
-    submit(&legacy).await;
+    if let Some(f) = f {
+        // A released reader sees only the aggregate. A released writer updates
+        // received_us without knowing about the extension columns.
+        let mut conn = f.superuser_db_conn().await;
+        let stored: Value = sqlx::query_scalar(
+            "UPDATE palisade.device_health SET received_us = received_us + 1
+             WHERE tenant_id = $1 AND device_id = $2 RETURNING mode",
+        )
+        .bind(Uuid::from_bytes(*keys.tenant.0.as_bytes()))
+        .bind(Uuid::from_bytes(*device.0.as_bytes()))
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+        assert_eq!(stored, aggregate["mode"]);
+        assert_eq!(
+            health(reader.expose()).await.json()["mode"],
+            aggregate["mode"]
+        );
+    }
+    submit(&aggregate).await;
+    assert_eq!(
+        health(reader.expose()).await.json()["mode"],
+        aggregate["mode"]
+    );
+    assert!(
+        row(reader.expose()).await["last_reported_mode"]
+            .get("class_defaults")
+            .is_none()
+    );
+    clock.advance_days(1);
+    let mut rpc = common::grpc_client(&mtls, agent).await;
+    let wire = |v: &Value| {
+        serde_json::from_value::<palisade_proto::comms::grpc::CheckInReport>(v.clone()).unwrap()
+    };
+    let response = rpc.check_in(wire(&legacy)).await.unwrap();
+    assert_eq!(
+        response
+            .metadata()
+            .get(palisade_proto::comms::CLASS_MODES_HEADER)
+            .unwrap(),
+        palisade_proto::comms::CLASS_MODES_VERSION
+    );
+    assert!(health(reader.expose()).await.json()["mode"].is_null());
     let latest = row(reader.expose()).await;
     assert!(latest["last_reported_mode"].is_null());
     assert_eq!(latest["desired_policy_mode"], *desired);
@@ -241,7 +338,11 @@ async fn exercise(f: Option<&pg_fixture::Fixture>) {
     change("quarantine").await;
     assert!(row(reader.expose()).await["desired_policy_mode"].is_null());
     clock.advance_days(1);
-    submit(&checkin).await;
+    rpc.check_in(wire(&checkin)).await.unwrap();
+    assert_eq!(
+        health(reader.expose()).await.json()["mode"]["class_defaults"],
+        classes
+    );
     let quarantined = row(reader.expose()).await;
     assert_eq!(quarantined["desired_policy_mode"]["source"], "quarantine");
     assert_eq!(quarantined["desired_policy_mode"]["base_mode"], "enforce");

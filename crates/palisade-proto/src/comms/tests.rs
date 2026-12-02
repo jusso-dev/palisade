@@ -163,6 +163,7 @@ fn check_in_round_trips_and_the_interval_is_clamped() {
             status: palisade_policy::mode::ProtectionStatus::Learning,
             until: Some(Timestamp::from_unix_micros(7_200_000_000).unwrap()),
             time_box_held: false,
+            class_defaults: None,
         }),
         ..check_in.clone()
     };

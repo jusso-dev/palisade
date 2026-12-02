@@ -36,6 +36,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
+use palisade_core::ObjectType;
 use palisade_core::platform::{Clock, MonotonicTime};
 use palisade_policy::mode::implicit_baseline::{
     BaselineCandidate, DeviceLocalAllow, DeviceLocalAllowStore, ExceptionRegisterEntry,
@@ -44,12 +45,12 @@ use palisade_policy::mode::initial_learning::{self, InitialLearningState};
 use palisade_policy::mode::time_box::BoxState;
 use palisade_policy::mode::{Connectivity, DeviceState, ProtectionStatus};
 use palisade_policy::model::{ImplicitBaselineOnEnforce, Mode, Policy};
-use palisade_proto::comms::ModeReport;
+use palisade_proto::comms::{ClassDefaults, ClassMode, ModeReport};
 use palisade_proto::events::Timestamp;
 use tokio::sync::broadcast;
 
 use crate::control::{HostEvent, PowerChange};
-use crate::policy_cache::PolicyCache;
+use crate::policy_cache::{Active, PolicyCache};
 use crate::subsystem::{
     BoxFuture, Criticality, Health, Subsystem, SubsystemContext, SubsystemError,
 };
@@ -222,6 +223,32 @@ struct Applied {
     initial: InitialLearningState,
     boxed: BoxState,
     version: u64,
+}
+
+impl Applied {
+    fn until(self, policy: &Policy) -> Option<i64> {
+        match self.initial {
+            InitialLearningState::Active { until } => Some(until),
+            _ if self.boxed == BoxState::Active => {
+                policy.mode_options.time_box.as_ref().map(|b| b.until.0)
+            }
+            _ => None,
+        }
+    }
+
+    fn report(self, policy: &Policy, state: &DeviceState) -> ModeReport {
+        ModeReport {
+            mode: self.mode,
+            status: ProtectionStatus::of(policy, state),
+            until: self
+                .until(policy)
+                .and_then(|s| Timestamp::from_unix_micros(s.saturating_mul(1_000_000))),
+            time_box_held: self.boxed == BoxState::Untrusted
+                || (self.initial == InitialLearningState::Untrusted
+                    && policy.mode != Mode::Learning),
+            class_defaults: None,
+        }
+    }
 }
 
 /// Reads the base mode from the policy cache and reports its changes.
@@ -450,21 +477,77 @@ impl ModeController {
     /// signed time box directly so an observation need not wait for the
     /// reporting timer.
     pub(crate) fn observation_state(&self, policy: &Policy, trusted: Option<i64>) -> DeviceState {
-        let controller = self.lock();
-        let mut state = controller.device;
-        if controller.applied.is_some() {
-            state.mode = initial_learning::effective_base_mode(
-                policy,
-                self.enrolled_at_secs(),
-                trusted,
-                self.is_baseline_complete(),
-            )
-            .0;
-        }
-        state
+        self.observe(policy, trusted).0
     }
 
-    /// What check-in reports. `None` before the first tick.
+    fn observe(
+        &self,
+        policy: &Policy,
+        trusted: Option<i64>,
+    ) -> (DeviceState, Option<(InitialLearningState, BoxState)>) {
+        let controller = self.lock();
+        let mut state = controller.device;
+        let window = controller.applied.map(|_| {
+            let (mode, initial, boxed) = self.base_mode(policy, trusted);
+            state.mode = mode;
+            (initial, boxed)
+        });
+        (state, window)
+    }
+
+    fn base_mode(
+        &self,
+        policy: &Policy,
+        trusted: Option<i64>,
+    ) -> (Mode, InitialLearningState, BoxState) {
+        initial_learning::effective_base_mode(
+            policy,
+            self.enrolled_at_secs(),
+            trusted,
+            self.is_baseline_complete(),
+        )
+    }
+
+    /// Sample the same device context as an ordinary evaluation. Expiry and policy changes
+    /// between mode ticks must be reflected in the report accompanying this bundle.
+    pub(crate) fn checkin_report(&self, active: &Active, class_modes: bool) -> Option<ModeReport> {
+        let snapshot = active.policy();
+        let policy = snapshot.evaluator().policy();
+        let (state, window) = self.observe(policy, self.trusted_now());
+        let (initial, boxed) = window?;
+        let sample = Applied {
+            mode: state.mode,
+            initial,
+            boxed,
+            version: active.policy_version(),
+        };
+        let mut report = sample.report(policy, &state);
+        if class_modes && let Some(bundle_hash) = active.bundle_sha256() {
+            let entries = ObjectType::ALL
+                .into_iter()
+                .map(|object_type| ClassMode {
+                    object_type,
+                    mode: palisade_policy::mode::resolve(policy, object_type, None, &state).mode,
+                })
+                .collect();
+            report.class_defaults = Some(ClassDefaults {
+                policy_version: sample.version,
+                bundle_hash,
+                next_change_at: match (initial, boxed, &policy.mode_options.time_box) {
+                    (
+                        InitialLearningState::Disabled | InitialLearningState::Complete,
+                        BoxState::Pending,
+                        Some(tb),
+                    ) => Timestamp::from_unix_micros(tb.from.0.saturating_mul(1_000_000)),
+                    _ => report.until,
+                },
+                modes: palisade_proto::events::BoundedVec::new(entries).ok()?,
+            });
+        }
+        Some(report)
+    }
+
+    /// Aggregate mode at the last tick. `None` before the first tick.
     #[must_use]
     pub fn report(&self) -> Option<ModeReport> {
         self.lock().report.clone()
@@ -478,10 +561,7 @@ impl ModeController {
     }
 
     fn apply_at(&self, policy: &Policy, version: u64, trusted: Option<i64>) -> Health {
-        let enrolled_at = self.enrolled_at_secs();
-        let baseline_done = self.is_baseline_complete();
-        let (mode, initial, boxed) =
-            initial_learning::effective_base_mode(policy, enrolled_at, trusted, baseline_done);
+        let (mode, initial, boxed) = self.base_mode(policy, trusted);
         let next = Applied {
             mode,
             initial,
@@ -492,20 +572,8 @@ impl ModeController {
         let previous = st.applied.replace(next);
         st.device.mode = mode;
         let tb = policy.mode_options.time_box.as_ref();
-        let until = match initial {
-            InitialLearningState::Active { until } => Some(until),
-            _ => (boxed == BoxState::Active)
-                .then(|| tb.map(|b| b.until.0))
-                .flatten(),
-        };
-        let held = boxed == BoxState::Untrusted
-            || (initial == InitialLearningState::Untrusted && policy.mode != Mode::Learning);
-        st.report = Some(ModeReport {
-            mode,
-            status: ProtectionStatus::of(policy, &st.device),
-            until: until.and_then(|u| Timestamp::from_unix_micros(u.saturating_mul(1_000_000))),
-            time_box_held: held,
-        });
+        let until = next.until(policy);
+        st.report = Some(next.report(policy, &st.device));
         drop(st);
 
         // On transition into `enforce`, materialise visible, time-bounded

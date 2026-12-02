@@ -428,6 +428,7 @@ async fn unary(
         retry_after: None,
         accepts_zstd: false,
         summary_chain: false,
+        class_modes: false,
         push: false,
     };
     let answer = match method {
@@ -464,6 +465,10 @@ async fn unary(
                     .metadata()
                     .get("palisade-push")
                     .is_some_and(|v| v == "grpc");
+                response.class_modes = reply
+                    .metadata()
+                    .get(comms::CLASS_MODES_HEADER)
+                    .is_some_and(|v| v == comms::CLASS_MODES_VERSION);
                 response.summary_chain = reply
                     .metadata()
                     .get(comms::ingest::summary_chain::HEADER)

@@ -37,6 +37,8 @@ pub struct Head {
     pub accepts_zstd: bool,
     /// The authenticated server accepts chain-v1 event batches.
     pub summary_chain: bool,
+    /// The server accepts class defaults in the next check-in.
+    pub class_modes: bool,
     /// The server offers the authenticated gRPC nudge stream.
     pub push: bool,
     /// Whether a `Transfer-Encoding` header is present.
@@ -98,6 +100,7 @@ pub fn parse_head(input: &[u8]) -> Result<Head, HeadError> {
         retry_after: None,
         accepts_zstd: false,
         summary_chain: false,
+        class_modes: false,
         push: false,
         transfer_encoding: false,
     };
@@ -131,6 +134,8 @@ pub fn parse_head(input: &[u8]) -> Result<Head, HeadError> {
                 .any(|v| trim(v).eq_ignore_ascii_case(b"zstd"));
         } else if name.eq_ignore_ascii_case(super::ingest::summary_chain::HEADER.as_bytes()) {
             out.summary_chain |= value == super::ingest::summary_chain::VERSION.as_bytes();
+        } else if name.eq_ignore_ascii_case(super::CLASS_MODES_HEADER.as_bytes()) {
+            out.class_modes |= value == super::CLASS_MODES_VERSION.as_bytes();
         } else if name.eq_ignore_ascii_case(b"palisade-push") {
             out.push |= value.eq_ignore_ascii_case(b"grpc");
         } else if name.eq_ignore_ascii_case(b"retry-after") {

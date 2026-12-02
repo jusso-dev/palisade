@@ -18,6 +18,8 @@ fn main() {
         "LocalPolicyStatus",
         "PolicySectionHashes",
         "ModeReport",
+        "ClassDefaults",
+        "ClassMode",
         "HealthDetail",
         "HealthDelta",
         "SelftestSummary",

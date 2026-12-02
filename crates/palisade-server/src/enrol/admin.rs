@@ -14,7 +14,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use palisade_policy::bundle::{Target, TargetScope};
-use palisade_policy::model::{Mode, ObjectType, mode::limits::DISCONNECTED_AFTER_POLLS};
+use palisade_policy::model::{Mode, ObjectType};
 use palisade_proto::comms::{KeyProtection, ModeReport, code};
 use palisade_proto::events::{HostId, Sha256Hex, TenantId, Timestamp, Uuid7};
 use palisade_proto::policy_bundle::content_hash;
@@ -399,9 +399,6 @@ async fn list_devices(State((service, tokens)): State<AdminState>, headers: Head
     let mut observations =
         store_result!(service.health().reported_modes(caller.tenant, &ids).await);
     let now = service.clock.now();
-    let stale_micros = i64::from(service.settings.checkin_interval_s)
-        * i64::from(DISCONNECTED_AFTER_POLLS)
-        * 1_000_000;
     let can_read_policy = caller.has_scope("policy:read");
     let mut policies = BTreeMap::new();
     for device in &mut devices {
@@ -409,12 +406,14 @@ async fn list_devices(State((service, tokens)): State<AdminState>, headers: Head
         if let Some((received_at, report)) = observations.remove(&device.device_id)
             && Some(received_at) <= device.last_seen
         {
-            let age = now.unix_micros().saturating_sub(received_at.unix_micros());
-            let stale = age < 0
-                || age >= stale_micros
-                || Some(received_at) < device.last_seen
-                || device.stale_at.is_some()
-                || report.until.is_some_and(|until| until <= now);
+            let stale = super::health::mode_stale(
+                &report,
+                received_at,
+                now,
+                device.last_seen,
+                device.stale_at.is_some(),
+                service.settings.checkin_interval_s,
+            );
             device.last_reported_mode = Some(ReportedMode {
                 received_at,
                 stale,

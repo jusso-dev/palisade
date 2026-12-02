@@ -1112,6 +1112,11 @@ impl PolicyCache {
 
     /// The policy status at `now` (trusted time, #220).
     pub fn status(&self, now: Timestamp) -> PolicyStatus {
+        self.status_and_active(now).0
+    }
+
+    /// Diagnostics and evaluating engine for the same installed generation.
+    pub(crate) fn status_and_active(&self, now: Timestamp) -> (PolicyStatus, Arc<Active>) {
         let locked = self.lock();
         let current = self.current();
         let staleness = match (current.header, locked.last_received) {
@@ -1123,7 +1128,7 @@ impl PolicyCache {
             )),
             _ => None,
         };
-        PolicyStatus {
+        let status = PolicyStatus {
             load: current.load,
             mode: current.policy().policy().document().policy.mode,
             staleness,
@@ -1133,7 +1138,8 @@ impl PolicyCache {
             enforcement: locked
                 .storage_failure
                 .unwrap_or(self.agent_facts().enforcement),
-        }
+        };
+        (status, current)
     }
 
     /// Re-verifies the running bundle (#326): its bytes in memory against

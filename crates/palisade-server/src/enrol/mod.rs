@@ -1598,6 +1598,19 @@ async fn check_in(
         return refuse(StatusCode::BAD_REQUEST, ErrorCode::BadRequest);
     };
     let now = svc.clock.now();
+    if let Some(defaults) = report.mode.as_ref().and_then(|m| m.class_defaults.as_ref()) {
+        let mut seen = std::collections::BTreeSet::new();
+        if Some(defaults.policy_version) != report.policy_version
+            || Some(defaults.bundle_hash) != report.bundle_hash
+            || defaults.modes.is_empty()
+            || !defaults
+                .modes
+                .iter()
+                .all(|entry| seen.insert(entry.object_type))
+        {
+            return refuse(StatusCode::BAD_REQUEST, ErrorCode::BadRequest);
+        }
+    }
     let origin = headers
         .get(comms::IMAGE_ORIGIN_HEADER)
         .and_then(|v| v.to_str().ok())
@@ -1833,6 +1846,10 @@ async fn check_in(
     response
         .headers_mut()
         .insert(header::ACCEPT_ENCODING, HeaderValue::from_static("zstd"));
+    response.headers_mut().insert(
+        comms::CLASS_MODES_HEADER,
+        HeaderValue::from_static(comms::CLASS_MODES_VERSION),
+    );
     response.headers_mut().insert(
         comms::ingest::summary_chain::HEADER,
         HeaderValue::from_static(comms::ingest::summary_chain::VERSION),

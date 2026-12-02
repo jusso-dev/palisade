@@ -146,7 +146,7 @@ pub struct PolicySectionHashes {
 }
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(default, deny_unknown_fields)]
-#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+#[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ModeReport {
     #[prost(string, tag = "1")]
     pub mode: ::prost::alloc::string::String,
@@ -156,6 +156,30 @@ pub struct ModeReport {
     pub until: ::core::option::Option<::prost::alloc::string::String>,
     #[prost(bool, tag = "4")]
     pub time_box_held: bool,
+    #[prost(message, optional, tag = "5")]
+    pub class_defaults: ::core::option::Option<ClassDefaults>,
+}
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ClassDefaults {
+    #[prost(uint64, tag = "1")]
+    pub policy_version: u64,
+    #[prost(string, tag = "2")]
+    pub bundle_hash: ::prost::alloc::string::String,
+    #[prost(message, repeated, tag = "3")]
+    pub modes: ::prost::alloc::vec::Vec<ClassMode>,
+    #[prost(string, optional, tag = "4")]
+    pub next_change_at: ::core::option::Option<::prost::alloc::string::String>,
+}
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct ClassMode {
+    #[prost(string, tag = "1")]
+    pub object_type: ::prost::alloc::string::String,
+    #[prost(string, tag = "2")]
+    pub mode: ::prost::alloc::string::String,
 }
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(default, deny_unknown_fields)]

@@ -202,17 +202,23 @@ impl Store {
             }
             Backend::Postgres(db) => {
                 let tenant = Uuid::from_bytes(*tenant.0.as_bytes());
+                let mut aggregate = mode.cloned();
+                let defaults = aggregate.as_mut().and_then(|m| m.class_defaults.take());
                 let mut tx = db.tenant_tx(&TenantScope::one(tenant)).await?;
                 sqlx::query(
                     "INSERT INTO palisade.device_health AS stored
-                        (tenant_id, device_id, received_us, summary, detail_us, detail, mode)
-                     VALUES ($1, $2, $3, $4, $5, $6, $7)
+                        (tenant_id, device_id, received_us, summary, detail_us, detail, mode, class_defaults, class_received_us)
+                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, CASE WHEN $8 IS NULL THEN NULL ELSE $3 END)
                      ON CONFLICT (tenant_id, device_id) DO UPDATE SET
                         received_us = GREATEST(stored.received_us, EXCLUDED.received_us),
                         summary = CASE WHEN EXCLUDED.received_us > stored.received_us
                             THEN EXCLUDED.summary ELSE stored.summary END,
                         mode = CASE WHEN EXCLUDED.received_us > stored.received_us
                             THEN EXCLUDED.mode ELSE stored.mode END,
+                        class_defaults = CASE WHEN EXCLUDED.received_us > stored.received_us
+                            THEN EXCLUDED.class_defaults ELSE stored.class_defaults END,
+                        class_received_us = CASE WHEN EXCLUDED.received_us > stored.received_us
+                            THEN EXCLUDED.class_received_us ELSE stored.class_received_us END,
                         detail_us = GREATEST(stored.detail_us, EXCLUDED.detail_us),
                         detail = CASE WHEN stored.detail_us IS NULL OR EXCLUDED.detail_us > stored.detail_us
                             THEN EXCLUDED.detail ELSE stored.detail END",
@@ -223,7 +229,8 @@ impl Store {
                 .bind(DbJson(summary))
                 .bind(detail_at.map(|t| t.unix_micros()))
                 .bind(detail.map(DbJson))
-                .bind(mode.map(DbJson))
+                .bind(aggregate.map(DbJson))
+                .bind(defaults.map(DbJson))
                 .execute(tx.conn())
                 .await?;
                 tx.commit().await?;
@@ -260,7 +267,9 @@ impl Store {
                     .collect();
                 let mut tx = db.tenant_tx(&TenantScope::one(tenant)).await?;
                 let rows: Vec<(Uuid, i64, DbJson<ModeReport>)> = sqlx::query_as(
-                    "SELECT device_id, received_us, mode FROM palisade.device_health
+                    "SELECT device_id, received_us, CASE WHEN received_us = class_received_us
+                         THEN mode || jsonb_build_object('class_defaults', class_defaults) ELSE mode END
+                     FROM palisade.device_health
                      WHERE tenant_id=$1 AND device_id=ANY($2) AND mode IS NOT NULL",
                 )
                 .bind(tenant)
@@ -307,7 +316,9 @@ impl Store {
                     Option<DbJson<ModeReport>>,
                 );
                 let row = sqlx::query_as::<_, Stored>(
-                    "SELECT received_us, summary, detail_us, detail, mode FROM palisade.device_health
+                    "SELECT received_us, summary, detail_us, detail, CASE WHEN received_us = class_received_us
+                         THEN mode || jsonb_build_object('class_defaults', class_defaults) ELSE mode END
+                     FROM palisade.device_health
                      WHERE tenant_id=$1 AND device_id=$2",
                 )
                 .bind(tenant)
@@ -347,6 +358,37 @@ pub(super) fn can_read(caller: &VerifiedToken, group: Uuid7) -> bool {
     caller.has_scope(TENANT_READ) || caller.has_scope(&format!("health:group_read:{group}"))
 }
 
+pub(super) fn mode_stale(
+    report: &ModeReport,
+    received_at: Timestamp,
+    now: Timestamp,
+    last_seen: Option<Timestamp>,
+    marked_stale: bool,
+    interval: u32,
+) -> bool {
+    let age = now.unix_micros().saturating_sub(received_at.unix_micros());
+    let horizon = i64::from(interval)
+        * i64::from(palisade_policy::model::mode::limits::DISCONNECTED_AFTER_POLLS)
+        * 1_000_000;
+    age < 0
+        || age >= horizon
+        || Some(received_at) != last_seen
+        || marked_stale
+        || report.until.is_some_and(|until| until <= now)
+        || report
+            .class_defaults
+            .as_ref()
+            .and_then(|c| c.next_change_at)
+            .is_some_and(|at| at <= now)
+}
+
+#[derive(Serialize)]
+struct HealthView {
+    #[serde(flatten)]
+    snapshot: Snapshot,
+    mode_stale: Option<bool>,
+}
+
 async fn read(
     State((service, tokens)): State<AdminState>,
     Path(id): Path<HostId>,
@@ -370,14 +412,43 @@ async fn read(
     {
         return StatusCode::FORBIDDEN.into_response();
     }
-    let Some(device) = store_result!(service.scoped_device(caller.tenant, id).await)
-        .filter(|d| !d.revoked && d.tenant == caller.tenant && can_read(&caller, d.group))
+    let permitted = |d: &super::store::DeviceRecord| {
+        !d.revoked && d.tenant == caller.tenant && can_read(&caller, d.group)
+    };
+    let Some(mut device) =
+        store_result!(service.scoped_device(caller.tenant, id).await).filter(permitted)
     else {
         return StatusCode::NOT_FOUND.into_response();
     };
     match service.health().read(caller.tenant, device.device).await {
         Ok(Some(snapshot)) => {
-            ([(header::CACHE_CONTROL, "no-store")], Json(snapshot)).into_response()
+            // A check-in newer than the authorization lookup can belong to a new group.
+            if Some(snapshot.received_at) > device.last_seen {
+                let Some(current) =
+                    store_result!(service.scoped_device(caller.tenant, id).await).filter(permitted)
+                else {
+                    return StatusCode::NOT_FOUND.into_response();
+                };
+                device = current;
+            }
+            let mode_stale = snapshot.mode.as_ref().map(|mode| {
+                mode_stale(
+                    mode,
+                    snapshot.received_at,
+                    service.clock.now(),
+                    device.last_seen,
+                    device.stale_at.is_some(),
+                    service.settings.checkin_interval_s,
+                )
+            });
+            (
+                [(header::CACHE_CONTROL, "no-store")],
+                Json(HealthView {
+                    snapshot,
+                    mode_stale,
+                }),
+            )
+                .into_response()
         }
         Ok(None) => StatusCode::NOT_FOUND.into_response(),
         Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),

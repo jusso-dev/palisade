@@ -79,6 +79,19 @@ message ModeReport {
   string status = 2;
   optional string until = 3;
   bool time_box_held = 4;
+  ClassDefaults class_defaults = 5;
+}
+
+message ClassDefaults {
+  uint64 policy_version = 1;
+  string bundle_hash = 2;
+  repeated ClassMode modes = 3;
+  optional string next_change_at = 4;
+}
+
+message ClassMode {
+  string object_type = 1;
+  string mode = 2;
 }
 
 message HealthDetail {

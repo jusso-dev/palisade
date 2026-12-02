@@ -616,6 +616,7 @@ fn context_with_environment(
         pending_cli_lockout_reset_ack: None,
         pending_release_nonce_ack: None,
         last_health_sent: None,
+        class_modes: false,
         force_full_health: false,
         role_detector: Arc::new(crate::profile::PlatformServerRoleDetector),
         update: None,

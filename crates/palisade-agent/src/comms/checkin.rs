@@ -208,6 +208,8 @@ pub struct CheckInContext {
     /// monotonic version acknowledged by the server, enabling delta-only
     /// health check-ins (#67).
     pub(super) last_health_sent: Option<(u64, palisade_proto::comms::health::HealthDetail)>,
+    /// One successful authenticated reply authorizes one extended report.
+    pub(super) class_modes: bool,
     /// Set when the server asks for a full health resync (`CheckInResponse::resync_health`).
     pub(super) force_full_health: bool,
     /// Detects installed Windows Server roles to report on check-in (#68).
@@ -422,7 +424,11 @@ impl CheckInContext {
                 .map(IpAddress)
                 .collect()
         };
-        let cache = self.cache.as_ref().map(|c| c.status(now));
+        let snapshot = self.cache.as_ref().map(|c| c.status_and_active(now));
+        let mode = snapshot
+            .as_ref()
+            .and_then(|(_, active)| self.mode.as_ref()?.checkin_report(active, self.class_modes));
+        let cache = snapshot.map(|(status, _)| status);
         let (policy_version, bundle_hash) = match cache.as_ref().map(|s| s.load) {
             Some(Load::Active { bundle, .. } | Load::Previous(bundle)) => {
                 (Some(bundle.version), Some(bundle.sha256))
@@ -505,7 +511,7 @@ impl CheckInContext {
             trust_version: self.anchor.trust_version(),
             health,
             ips: BoundedVec::new(ips).ok()?,
-            mode: self.mode.as_ref().and_then(|m| m.report()),
+            mode,
             identity_room: if paused {
                 Some(0)
             } else {
@@ -596,6 +602,9 @@ impl CheckInContext {
                 after: None,
             };
         };
+        // A failed round may have encountered a downgraded or alternate server.
+        // The next round uses the legacy body until a successful reply opts in again.
+        self.class_modes = false;
         let response = match self
             .client
             .request(
@@ -634,6 +643,7 @@ impl CheckInContext {
                 after: None,
             };
         };
+        self.class_modes = response.class_modes;
         let offer_time = self
             .update
             .as_ref()

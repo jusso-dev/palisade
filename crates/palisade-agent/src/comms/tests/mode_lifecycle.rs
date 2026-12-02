@@ -97,6 +97,7 @@ fn publish_window(server: &Server, start: i64, ends: i64, denied_hash: &str) -> 
         let mut server = server.state.lock().unwrap();
         server.policy = Some((7, hash, envelope));
         server.trust_version = 2;
+        server.class_modes = true;
         server.server_time = Timestamp::from_unix_micros(start * 1_000_000 + 500_000);
     }
     hash
@@ -223,6 +224,29 @@ async fn signed_learning_window_expires_offline_and_reports_on_reconnect() {
     let started = outlet.recv(Duration::ZERO).unwrap();
     assert_eq!(started.mode_change.as_ref().unwrap().new, Mode::Learning);
 
+    let before_window = Timestamp::from_unix_micros((start - 10) * 1_000_000).unwrap();
+    mode.anchor(before_window);
+    let pending = mode.checkin_report(&cache.current(), true).unwrap();
+    assert_eq!(pending.mode, Mode::Enforce);
+    assert_eq!(pending.until, None);
+    assert_eq!(
+        pending.class_defaults.unwrap().next_change_at,
+        Timestamp::from_unix_micros(start * 1_000_000)
+    );
+    mode.anchor(Timestamp::from_unix_micros(start * 1_000_000 + 500_000).unwrap());
+    let sampled = mode.checkin_report(&cache.current(), true).unwrap();
+    assert_eq!(sampled.until, Some(until));
+    assert!(
+        sampled
+            .class_defaults
+            .unwrap()
+            .modes
+            .iter()
+            .any(
+                |entry| entry.object_type == ObjectType::Executable && entry.mode == Mode::Learning
+            )
+    );
+    // The subsequent mandatory deny needs the file hash and overrides this default.
     assert_blocklisted_file_skipped(
         &blocked,
         cache.clone(),
@@ -281,6 +305,36 @@ async fn signed_learning_window_expires_offline_and_reports_on_reconnect() {
     assert!(
         matches!(delivered, events::Delivered::UpTo {seq: 2, ack} if ack.stored == 3 && ack.rejected.is_empty())
     );
+    assert!(matches!(ctx.round(until).await, Round::Ok { .. }));
+    let checked_in = env
+        .server
+        .state
+        .lock()
+        .unwrap()
+        .last_checkin
+        .clone()
+        .unwrap();
+    let mut observed = checked_in.mode.unwrap();
+    let defaults = observed.class_defaults.take().unwrap();
+    assert_eq!(observed, report);
+    assert_eq!((defaults.policy_version, defaults.bundle_hash), (7, hash));
+    assert_eq!(defaults.modes.len(), ObjectType::ALL.len());
+    let class_mode = |ty| {
+        defaults
+            .modes
+            .iter()
+            .find(|c| c.object_type == ty)
+            .unwrap()
+            .mode
+    };
+    assert_eq!(class_mode(ObjectType::Executable), Mode::Enforce);
+    assert_eq!(
+        class_mode(ObjectType::Script(ScriptKind::Powershell)),
+        Mode::Audit
+    );
+    // Downgrade after negotiation. The next attempt returns to the legacy body.
+    env.server.state.lock().unwrap().class_modes = false;
+    assert!(matches!(ctx.round(until).await, Round::Retry { .. }));
     assert!(matches!(ctx.round(until).await, Round::Ok { .. }));
     assert_eq!(
         env.server

@@ -102,6 +102,11 @@ Transport option 1, **gRPC over HTTP/2 with tonic and rustls**, as the primary t
   method that tripped the trigger (`CheckIn` for a handshake trigger), so it always completes
   against a healthy server. The agent returns to gRPC after one
   probe completes with a valid gRPC response, and resets all counters when it does.
+- Optional class defaults in the check-in (#69) use the existing capability
+  advertisement pattern. A successful authenticated check-in advertises
+  `palisade-class-modes: 1` in HTTP headers or gRPC metadata. Only the next
+  request may carry the extension. After a failure the agent sends the release
+  body until the server advertises support again.
 - Both paths use the same mTLS identity, the same server pinning, and the same signed payloads.
   Policy bundles and commands are signed end to end ([ADR 0017](0017-cryptographic-algorithms-and-nonces.md)),
   so their trust never depends on which transport delivered them.

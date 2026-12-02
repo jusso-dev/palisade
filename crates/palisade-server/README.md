@@ -726,7 +726,8 @@ Each device row includes two nullable fields.
   `health:tenant_read` or `health:group_read:UUID` for the current group. A device
   awaiting its first report or whose latest check-in omitted mode shows null.
   `stale` becomes true after three configured check-in intervals, when the
-  reported window expires, when a later device contact supersedes the receipt,
+  reported window expires, when a reported class-default change is due, when
+  a later device contact supersedes the receipt,
   or when the device is marked stale. A receipt ahead of server time is also stale.
 - **`desired_policy_mode`** requires `policy:read`. It gives the verified signed
   bundle's `base_mode`, explicit `mode_by_type` overrides, `policy_version` and
@@ -737,8 +738,25 @@ Each device row includes two nullable fields.
 Both fields are null on revoked devices. A missing read grant leaves its field
 null. For example, `last_reported_mode.mode = learning` alongside
 `desired_policy_mode.base_mode = enforce` means the device last reported Learning.
-Current agents report aggregate protection status. Per-class overrides on this
-list describe the policy configuration only.
+
+An agent with an installed bundle can also supply `last_reported_mode.class_defaults`.
+Its `policy_version` and `bundle_hash` identify the agent's running bundle.
+An optional `next_change_at` gives the next scheduled base-mode change. Each
+entry in `modes` gives an `object_type` (including the script kind) and the mode
+the evaluator resolves for that class, sampled at check-in before matching rules
+or applying object-specific facts. This includes the current base mode, per-type
+overrides, control-level caps and the device state used by the evaluator. For
+example, `dll_control: off` yields `library: monitor` if a library is evaluated.
+A mandatory deny, early-boot driver policy or logon grace can change an individual
+decision. Use event and native-control evidence to establish what happened to a launch.
+
+The first check-in uses the release format. An authenticated check-in response
+advertises `palisade-class-modes: 1` in HTTP headers or gRPC metadata for the
+next round. An absent field or absent class means unknown, including reports
+from older agents and built-in policies. A newer receipt supersedes older class
+evidence even when it contains aggregate mode alone. Migration 0029 stores
+class defaults alongside the aggregate, tied to the same receipt. Apply it
+before starting the updated server.
 
 ### Device health
 
@@ -750,8 +768,9 @@ granted group or tenant, and devices awaiting their first check-in.
 
 The JSON response contains the latest coarse `summary` and its server
 receipt time `received_at`. The `mode` field contains the base mode, protection
-status and any time-box details from that same check-in. A missing mode report
-leaves `mode` null. The `detail` and `detail_at` fields refer to
+status, any time-box details and optional class defaults from that same check-in.
+`mode_stale` uses the device list's freshness calculation. A missing mode report
+leaves both `mode` and `mode_stale` null. The `detail` and `detail_at` fields refer to
 the latest check-in that included bounded diagnostics. Older agents can
 send just the summary. Both detail fields are null until the first detailed
 report arrives. The server scrubs diagnostic credentials before storage.

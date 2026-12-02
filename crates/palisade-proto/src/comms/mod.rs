@@ -889,6 +889,36 @@ pub struct CheckIn {
     pub server_roles: BoundedVec<ServerRole, MAX_SERVER_ROLES>,
 }
 
+/// Check-in response header / gRPC metadata advertising class-default reports.
+pub const CLASS_MODES_HEADER: &str = "palisade-class-modes";
+/// Supported class-default report format.
+pub const CLASS_MODES_VERSION: &str = "1";
+
+/// Default evaluated mode of one object class before any object-specific inputs.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClassMode {
+    /// Class, including the precise script kind.
+    pub object_type: palisade_core::ObjectType,
+    /// Resolved default outside rule matches, logon grace and boot exceptions.
+    pub mode: crate::events::Mode,
+}
+
+/// The class defaults and installed bundle from one agent snapshot.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClassDefaults {
+    /// Running policy version.
+    pub policy_version: u64,
+    /// Digest of that same running bundle.
+    pub bundle_hash: Sha256Hex,
+    /// Next scheduled time to reassess the sampled base mode.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_change_at: Option<Timestamp>,
+    /// At most one entry per known object type. Missing classes are unknown.
+    pub modes: BoundedVec<ClassMode, { palisade_core::ObjectType::ALL.len() }>,
+}
+
 /// The enforcement mode a device reports at check-in (#69), so device
 /// lists, health and evidence show Audit and Learning hosts as not
 /// effective.
@@ -908,6 +938,9 @@ pub struct ModeReport {
     /// has no trusted time yet, so it applies the policy's stricter mode.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub time_box_held: bool,
+    /// Device-wide evaluation defaults for the installed bundle, when negotiated.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub class_defaults: Option<ClassDefaults>,
 }
 
 /// The reply to a check-in.

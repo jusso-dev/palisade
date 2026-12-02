@@ -59,6 +59,21 @@ impl Schema for super::grpc::ModeReport {
         Field(2, None),
         Field(3, None),
         Field(4, None),
+        Field(5, Some(super::grpc::ClassDefaults::FIELDS)),
+    ];
+}
+impl Schema for super::grpc::ClassDefaults {
+    const FIELDS: &'static [Field] = &[
+        Field(1, None),
+        Field(2, None),
+        Field(3, Some(super::grpc::ClassMode::FIELDS)),
+        Field(4, None),
+    ];
+}
+impl Schema for super::grpc::ClassMode {
+    const FIELDS: &'static [Field] = &[
+        Field(1, None),
+        Field(2, None),
     ];
 }
 impl Schema for super::grpc::HealthDetail {

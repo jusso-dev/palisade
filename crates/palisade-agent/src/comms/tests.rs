@@ -14,7 +14,9 @@ use std::net::SocketAddr;
 use std::str::FromStr;
 use std::sync::{Arc, Mutex};
 
-use palisade_proto::comms::{Base64, CheckInResponse, EnrolRequest, EnrolResponse, ErrorCode};
+use palisade_proto::comms::{
+    Base64, CheckIn, CheckInResponse, EnrolRequest, EnrolResponse, ErrorCode,
+};
 use palisade_proto::events::{BoundedVec, DnsName, HostId, Sha256Hex, TenantId, Timestamp, Uuid7};
 use palisade_proto::pki::issue::{CaCertificate, LeafCertificate};
 use palisade_proto::pki::leaf_key::LeafKey;
@@ -212,6 +214,7 @@ struct State {
     last_enrol_facts: Option<palisade_proto::comms::DeviceFacts>,
     /// Advertise the negotiated Summary format on authenticated check-in.
     summary_chain: bool,
+    class_modes: bool,
     /// Event batch bodies received.
     batches: Vec<Vec<u8>>,
     load_receipts: Option<event_load::Receipts>,
@@ -410,8 +413,16 @@ async fn serve(listener: TcpListener, config: Arc<ArcSwap<ServerConfig>>, server
             } else {
                 ""
             };
+            let class_header = if status == 200
+                && line.starts_with("POST /v1/checkin ")
+                && server.state.lock().unwrap().class_modes
+            {
+                "Palisade-Class-Modes: 1\r\n"
+            } else {
+                ""
+            };
             let reply = format!(
-                "HTTP/1.1 {status} X\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\n{retry_after}{summary_header}Connection: close\r\n\r\n",
+                "HTTP/1.1 {status} X\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\n{retry_after}{summary_header}{class_header}Connection: close\r\n\r\n",
                 out.len()
             );
             let _ = tls.write_all(reply.as_bytes()).await;
@@ -457,8 +468,18 @@ impl Server {
                     return problem(403, ErrorCode::DeviceRejected);
                 }
                 let mut s = self.state.lock().unwrap();
-                s.last_checkin = serde_json::from_slice(body).ok();
-                s.check_ins.push(serde_json::from_slice(body).unwrap());
+                let checkin: CheckIn = serde_json::from_slice(body).unwrap();
+                if !s.class_modes
+                    && checkin
+                        .mode
+                        .as_ref()
+                        .is_some_and(|m| m.class_defaults.is_some())
+                {
+                    // Released decoders refuse unknown nested mode fields.
+                    return problem(400, ErrorCode::BadRequest);
+                }
+                s.last_checkin = Some(checkin.clone());
+                s.check_ins.push(checkin);
                 let commands = std::mem::take(&mut s.commands);
                 let revoked_unlock_nonces = BoundedVec::new(
                     s.revoked_unlock_nonces
