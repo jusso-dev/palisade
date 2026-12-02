@@ -50,7 +50,12 @@ jobs:
       - name: Fetch the locked dependencies
         run: $COMPOSE exec -T --workdir /workspaces/palisade dev cargo fetch --locked
       - name: cargo xtask ci --fast, inside the container
-        run: $COMPOSE exec -T --workdir /workspaces/palisade dev cargo xtask ci --fast
+        # This disposable runner builds tests, doctests and the CLI binaries
+        # on one volume. Incremental caches and debug symbols exhausted it.
+        run: >-
+          $COMPOSE exec -T --workdir /workspaces/palisade
+          -e CARGO_INCREMENTAL=0 -e CARGO_PROFILE_DEV_DEBUG=0 -e CARGO_PROFILE_TEST_DEBUG=0
+          dev cargo xtask ci --fast
       - name: Stop the services
         if: always()
         run: $COMPOSE down --volumes
