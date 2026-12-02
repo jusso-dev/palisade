@@ -685,11 +685,9 @@ offline, so they cannot download anything or re-resolve the lockfile. The
 corpus and any findings go to `target/fuzz-smoke/<target>/`. Each target runs with a 10 s limit
 per input and a 2 GiB memory limit, so hangs and runaway allocation count as findings too.
 
-- **On every PR**, the `fuzz` job in `ci.yml` runs every target for 60 s, split across 6 parallel
-  shards: shard `I` runs `cargo xtask fuzz --shard I/6`, the targets whose position in
-  `PROJECTS` (counted from 0 across all projects) is `I` modulo 6, and builds only the projects
-  those targets are in. Together the shards run every target exactly once, and `cargo xtask ci`
-  runs them all in one go.
+- **On every PR**, eight parallel jobs run each target exactly once for 60 s.
+  Use `cargo xtask fuzz --shard I/8` to run one job's contiguous slice in
+  project order. `cargo xtask ci` runs all targets locally.
 - **Every week**, `fuzz.yml` runs each target for 30 minutes, as one job per target. If any
   fails, it opens an `area:security` issue, or comments on the open one.
 

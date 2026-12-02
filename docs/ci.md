@@ -104,11 +104,9 @@ Details and local commands are in [testing.md](testing.md).
   indirectly, must re-lock that workspace; this job says so in seconds, with
   the minimal re-lock command (`cargo metadata --manifest-path <dir>/Cargo.toml`,
   which upgrades nothing). The `fuzz` job waits for it.
-- `fuzz` runs `cargo xtask fuzz`, split across a matrix of 6 shards that
-  run in parallel. Shard `I` runs `cargo xtask fuzz --shard I/6`: the
-  targets whose position in the list in `xtask/src/fuzz.rs` (in project
-  order, counted from 0 across all projects) is `I` modulo 6. Together the
-  shards run every target exactly once. Each shard builds only the projects
+- `fuzz` runs `cargo xtask fuzz` across eight parallel jobs. Shard `I`
+  runs `cargo xtask fuzz --shard I/8` for a contiguous slice of targets in
+  project order. Together the shards run every target exactly once. Each shard builds only the projects
   it has a target in, each from its fuzz workspace's committed `Cargo.lock`,
   seeds each corpus from the crate's synthetic fixtures, and runs each of
   its targets for 60 s. A crash, hang, leak or out-of-memory input fails
@@ -116,16 +114,10 @@ Details and local commands are in [testing.md](testing.md).
   (`fail-fast: false`), and each shard's summary shows each failing input up
   to 64 KiB as base64, with the command that reproduces it.
 
-  Shards keep each job well under its 30-minute limit as targets are added.
-  As one job, the 17 targets took 26 minutes (1,581 s) on `main`:
-  about 7 minutes building the three projects (fileid about 70 s, proto
-  about 175 s, policy about 155 s on a hosted runner), and 60 to 85 s per
-  target with its seeding. With 6 shards each runs at most 3 targets
-  (18 with the bundle decoder) and builds at most two projects, about
-  8 minutes in all. A unit test in `xtask/src/fuzz.rs` reads the shard count
-  from `ci.yml` and fails once a shard would get more than 5 targets; then
-  add shards: extend the `shard` list and change the `/6` in the job's
-  `SHARD` to match (a test in `xtask/src/ci.rs` checks the two agree).
+  Grouping adjacent targets reduces the number of cold workspace builds.
+  Each shard has a 30-minute limit. A unit test in `xtask/src/fuzz.rs` limits
+  each shard to five targets. To add shards, extend the matrix and update
+  the denominator in `SHARD` to match.
 
   The nightly toolchain is pinned by date. cargo-fuzz has no prebuilt
   binary in the install action, so it is built from crates.io with

@@ -223,10 +223,8 @@ jobs:
   # Every cargo-fuzz target, seeded from the synthetic test fixtures, for 60 s
   # each. A finding fails the job and is written to the job summary with a
   # reproducer. fuzz.yml runs the same targets for longer every week.
-  # The targets are split across parallel shards (`--shard I/N` takes every
-  # N-th target), so adding one does not push a single job towards its time
-  # limit. The shard count is the length of the matrix and the N below; a
-  # test in xtask/src/fuzz.rs fails when a shard has too many targets.
+  # Each shard runs adjacent targets so they share fuzz workspace builds.
+  # Keep the matrix length and the denominator in SHARD in sync.
   fuzz:
     # A stale lockfile fails `fuzz-locks` in seconds; do not spend the fuzz
     # job's setup on it as well.
