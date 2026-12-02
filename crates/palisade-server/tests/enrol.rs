@@ -10,7 +10,7 @@ use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use common::{HttpResponse, connect, free_ports, get_request, http1, temp_dir};
+use common::{HttpResponse, connect, free_ports, get_request, grpc_client, http1, temp_dir};
 use palisade_proto::comms::{
     Base64, CheckIn, CheckInResponse, DeviceFacts, EnrolPayload, EnrolRequest, EnrolResponse,
     HealthSummary, KeyProtection,
@@ -308,30 +308,6 @@ async fn a_device_enrols_checks_in_and_is_refused_once_revoked() {
     assert_eq!(r.status, 403);
     assert_eq!(code_of(&r), "device_rejected");
     env.running.shutdown().await;
-}
-
-async fn grpc_client(
-    mtls: &ClientConfig,
-    agent: u16,
-) -> palisade_proto::comms::grpc::agent_service_client::AgentServiceClient<tonic::transport::Channel>
-{
-    let mut config = mtls.clone();
-    config.alpn_protocols = vec![b"h2".to_vec()];
-    let config = Arc::new(config);
-    let endpoint =
-        tonic::transport::Endpoint::from_shared(format!("https://localhost:{agent}")).unwrap();
-    let conn = endpoint
-        .connect_with_connector(tower::service_fn(move |_| {
-            let config = config.clone();
-            async move {
-                let stream = connect(config, ([127, 0, 0, 1], agent).into(), "localhost").await?;
-                assert_eq!(stream.get_ref().1.alpn_protocol(), Some(b"h2".as_slice()));
-                Ok::<_, std::io::Error>(hyper_util::rt::TokioIo::new(stream))
-            }
-        }))
-        .await
-        .unwrap();
-    palisade_proto::comms::grpc::agent_service_client::AgentServiceClient::new(conn)
 }
 
 #[tokio::test]

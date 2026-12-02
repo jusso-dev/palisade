@@ -15,6 +15,8 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;
+#[path = "tls_compliance/inventory.rs"]
+mod inventory;
 #[path = "common/postgres.rs"]
 mod pg_fixture;
 
@@ -276,7 +278,7 @@ fn write_ceremony_fixture(
             "id": op_tok.id,
             "prefix": op_tok.prefix,
             "tenant": tenant.0,
-            "scopes": ["enrol:read", "enrol:write", "devices:read", "devices:write"],
+            "scopes": ["enrol:read", "enrol:write", "devices:read", "devices:write", "inventory:tenant_read"],
             "description": "Bootstrap operator",
             "created_by": "ceremony-admin",
             "hash": op_tok.hash,

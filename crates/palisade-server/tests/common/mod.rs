@@ -192,6 +192,30 @@ pub fn parse_response(buf: &[u8]) -> HttpResponse {
     }
 }
 
+pub async fn grpc_client(
+    mtls: &ClientConfig,
+    agent: u16,
+) -> palisade_proto::comms::grpc::agent_service_client::AgentServiceClient<tonic::transport::Channel>
+{
+    let mut config = mtls.clone();
+    config.alpn_protocols = vec![b"h2".to_vec()];
+    let config = Arc::new(config);
+    let endpoint =
+        tonic::transport::Endpoint::from_shared(format!("https://localhost:{agent}")).unwrap();
+    let conn = endpoint
+        .connect_with_connector(tower::service_fn(move |_| {
+            let config = config.clone();
+            async move {
+                let stream = connect(config, ([127, 0, 0, 1], agent).into(), "localhost").await?;
+                assert_eq!(stream.get_ref().1.alpn_protocol(), Some(b"h2".as_slice()));
+                Ok::<_, std::io::Error>(hyper_util::rt::TokioIo::new(stream))
+            }
+        }))
+        .await
+        .unwrap();
+    palisade_proto::comms::grpc::agent_service_client::AgentServiceClient::new(conn)
+}
+
 pub fn get_request(path: &str) -> Vec<u8> {
     format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").into_bytes()
 }

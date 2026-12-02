@@ -20,7 +20,7 @@ use zeroize::Zeroizing;
 use super::authority::{Authority, AuthorityFiles};
 use super::repo::MemoryRepository;
 use super::store::MemoryStore;
-use super::{DeviceStore, EnrolService, EnrolStore, PgEnrolStore, health};
+use super::{DeviceStore, EnrolService, EnrolStore, PgDeviceInventory, PgEnrolStore, health};
 use crate::config::{EnrolConfig, ListenerKind};
 use crate::db::Database;
 use crate::secret::read_secret_file;
@@ -119,6 +119,9 @@ impl ProductionEnrol {
         if let Some(db) = database {
             let _ = service.set_health_store(health::Store::postgres(db.clone()));
         }
+        if let DeviceStore::Postgres(pg) = &service.store {
+            service.set_inventory(Arc::new(PgDeviceInventory::new(pg.db.clone())));
+        }
         if let Some(unlock_svc) = &unlock {
             let _ = service.set_unlock(Arc::clone(unlock_svc));
         }
@@ -145,6 +148,16 @@ impl ProductionEnrol {
                 health::admin_routes(Arc::clone(&self.service), self.tokens.clone()),
             )
             .with_routes(ListenerKind::Agent, self.service.agent_routes());
+        if let DeviceStore::Postgres(pg) = &self.service.store {
+            server = server.with_routes(
+                ListenerKind::Admin,
+                crate::analytics::inventory::admin_routes(
+                    pg.db.clone(),
+                    self.tokens.clone(),
+                    Arc::clone(&self.service.clock),
+                ),
+            );
+        }
         if let Some(unlock) = &self.unlock {
             server = server.with_routes(
                 ListenerKind::Admin,
