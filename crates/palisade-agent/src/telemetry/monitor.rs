@@ -128,6 +128,11 @@ pub trait Enricher {
     /// that has already exited, or refuses the query, gives `None`s.
     fn enrich(&self, key: ProcessKey) -> Enrichment;
 
+    /// Verified owner of the payload's issuing thread at the ETW FILETIME.
+    fn issuing_process(&self, _tid: u32, _event_filetime: u64) -> Option<ProcessKey> {
+        None
+    }
+
     /// Terminal connection at observation time. A known kind must come from the
     /// same session as the requested ID.
     fn session(&self, _id: u32, _kind: Option<SessionKind>) -> Option<TerminalSession> {
@@ -359,9 +364,8 @@ impl<S: TelemetrySink> ProcessMonitor<S> {
         match decoded {
             Ok(KernelEvent::FileEvent(file)) => {
                 // A worker thread can emit I/O for a different issuing thread.
-                // Only the header thread has a corresponding observed PID here.
                 let same_thread = file.tid != 0 && file.tid == raw.header_tid;
-                self.on_file(file, same_thread);
+                self.on_file(file, (!same_thread).then_some(raw.timestamp), enricher);
             }
             Ok(event) => self.handle_decoded(event, enricher),
             Err(e) => {
@@ -387,7 +391,7 @@ impl<S: TelemetrySink> ProcessMonitor<S> {
             KernelEvent::ProcessStop(stop) => self.on_stop(&stop),
             KernelEvent::ImageLoad(image) => self.on_image(image, enricher),
             KernelEvent::ImageUnload(_) => {}
-            KernelEvent::FileEvent(file) => self.on_file(file, true),
+            KernelEvent::FileEvent(file) => self.on_file(file, None, enricher),
         }
     }
 
@@ -525,7 +529,8 @@ impl<S: TelemetrySink> ProcessMonitor<S> {
         path.cloned()
     }
 
-    fn on_file(&mut self, f: FileEvent, same_thread: bool) {
+    fn on_file(&mut self, f: FileEvent, worker_event_time: Option<u64>, enricher: &dyn Enricher) {
+        let same_thread = worker_event_time.is_none();
         if !self.settings.file_writes {
             return;
         }
@@ -615,10 +620,22 @@ impl<S: TelemetrySink> ProcessMonitor<S> {
                 (FileOperation::Delete, path, None, None)
             }
         };
-        let writer_proc = same_thread
-            .then(|| self.tree.alive_at(f.pid, f.timestamp))
-            .flatten();
+        let writer_proc = match worker_event_time {
+            None => self.tree.alive_at(f.pid, f.timestamp),
+            Some(at)
+                if f.tid != 0
+                    && operation == FileOperation::Write
+                    && io_size.is_some_and(|size| size > 0) =>
+            {
+                enricher
+                    .issuing_process(f.tid, at)
+                    .and_then(|owner| self.tree.get(owner))
+                    .filter(|process| process.alive_at(f.timestamp))
+            }
+            Some(_) => None,
+        };
         let writer = writer_proc.map(|p| p.key);
+        let writer_pid = writer.map_or(f.pid, |key| key.pid);
         let writer_image = writer_proc.map(|p| {
             p.image_path_normalised
                 .clone()
@@ -634,7 +651,7 @@ impl<S: TelemetrySink> ProcessMonitor<S> {
             && matches!(operation, FileOperation::Create | FileOperation::Write)
         {
             tracing::trace!(
-                pid = f.pid, at_us = f.timestamp.0, ?operation, same_thread,
+                pid = writer_pid, header_pid = f.pid, issuing_tid = f.tid, at_us = f.timestamp.0, ?operation, same_thread,
                 created_us = writer.map(|key| key.created.0), bytes = io_size,
                 normalised = path_normalised.is_some(),
                 path_id = %super::diagnostic_path_id(path_normalised.as_deref().unwrap_or(&path)),
@@ -645,7 +662,7 @@ impl<S: TelemetrySink> ProcessMonitor<S> {
         self.emit(TelemetryEvent::FileActivity(FileActivity {
             operation,
             writer,
-            writer_pid: f.pid,
+            writer_pid,
             writer_image,
             path,
             path_normalised,
@@ -792,6 +809,79 @@ mod tests {
             security_mitigations: None,
             creator_pid: creator,
         }
+    }
+
+    #[test]
+    fn worker_write_requires_the_verified_issuing_process_incarnation() {
+        struct Issuer(ProcessKey, u64);
+        impl Enricher for Issuer {
+            fn enrich(&self, _key: ProcessKey) -> Enrichment {
+                Enrichment::default()
+            }
+            fn issuing_process(&self, tid: u32, at: u64) -> Option<ProcessKey> {
+                (tid == 420 && at == self.1).then_some(self.0)
+            }
+        }
+
+        let sink = Collect::default();
+        let mut monitor = monitor(&sink, MonitorSettings::default());
+        let owner = ProcessKey {
+            pid: 2156,
+            created: UtcTime(10),
+        };
+        monitor.snapshot(vec![
+            snap(owner.pid, owner.created.0, None),
+            snap(999, 12, None),
+        ]);
+        let open = FileEvent {
+            kind: FileRecordKind::Create,
+            pid: 999,
+            tid: 11,
+            file_object: 20,
+            file_key: 22,
+            file_name: Some(r"C:\trial\user.exe".into()),
+            byte_offset: None,
+            io_size: None,
+            timestamp: UtcTime(15),
+        };
+        monitor.handle(&encode::file_event(&open, 8), &NoEnrichment);
+        let mut raw = encode::file_event(
+            &FileEvent {
+                kind: FileRecordKind::Write,
+                pid: 4,
+                tid: 420,
+                file_name: None,
+                io_size: Some(133120),
+                timestamp: UtcTime(20),
+                ..open
+            },
+            8,
+        );
+        raw.header_tid = 90;
+        monitor.handle(&raw, &Issuer(owner, raw.timestamp));
+        monitor.handle(
+            &raw,
+            &Issuer(
+                ProcessKey {
+                    created: UtcTime(30),
+                    ..owner
+                },
+                raw.timestamp,
+            ),
+        );
+        monitor.handle(&raw, &NoEnrichment);
+
+        let events = sink.0.lock().unwrap();
+        let writes: Vec<_> = events
+            .iter()
+            .filter_map(|event| match event {
+                TelemetryEvent::FileActivity(f) if f.operation == FileOperation::Write => {
+                    Some((f.writer_pid, f.writer))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(writes, [(owner.pid, Some(owner)), (4, None), (4, None)]);
     }
 
     fn snap(pid: u32, created: i64, parent: Option<u32>) -> SnapshotProcess {

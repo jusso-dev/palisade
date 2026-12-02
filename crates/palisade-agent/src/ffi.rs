@@ -187,6 +187,57 @@ fn nt_error(status: NTSTATUS, what: &str) -> io::Error {
 // Processes
 // ---------------------------------------------------------------------------
 
+/// Resolve an issuing thread against the original event time. Hold its handle
+/// across both queries and verify the owning process incarnation as well.
+pub(crate) fn thread_owner_at(tid: u32, at: u64) -> Option<palisade_core::platform::ProcessKey> {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::System::Threading::{
+        GetProcessIdOfThread, GetThreadTimes, OpenThread, THREAD_QUERY_LIMITED_INFORMATION,
+        THREAD_SYNCHRONIZE,
+    };
+
+    // SAFETY: scalar arguments; a successful call returns a new owned handle.
+    let raw = unsafe {
+        OpenThread(
+            THREAD_QUERY_LIMITED_INFORMATION | THREAD_SYNCHRONIZE,
+            0,
+            tid,
+        )
+    };
+    if raw.is_null() {
+        return None;
+    }
+    // SAFETY: the non-null handle from OpenThread transfers to this sole owner.
+    let thread = unsafe { OwnedHandle::from_raw_handle(raw) };
+    let handle = thread.as_raw_handle();
+    // SAFETY: the handle has synchronization and limited query rights. Poll first,
+    // so the exit FILETIME below is only used if the thread had already exited.
+    let state = unsafe { WaitForSingleObject(handle, 0) };
+    let mut times = [FILETIME::default(); 4];
+    let [created, exited, kernel, user] = &mut times;
+    // SAFETY: the thread handle is live; all four outputs are distinct and writable.
+    if unsafe { GetThreadTimes(handle, created, exited, kernel, user) } == 0 {
+        return None;
+    }
+    let born = filetime_u64(*created);
+    if born == 0
+        || born > at
+        || !(state == WAIT_TIMEOUT || (state == WAIT_OBJECT_0 && at <= filetime_u64(*exited)))
+    {
+        return None;
+    }
+    // SAFETY: same live thread handle with limited query rights.
+    let pid = unsafe { GetProcessIdOfThread(handle) };
+    let process_born = Process::open(pid).ok()?.creation_time().ok()?;
+    if process_born == 0 || process_born > born {
+        return None;
+    }
+    Some(palisade_core::platform::ProcessKey {
+        pid,
+        created: crate::platform::nt::filetime_to_utc(process_born),
+    })
+}
+
 /// An open process handle, closed on drop. Holding it keeps the process
 /// object alive, so its ID cannot be reused while the handle is open.
 pub(crate) struct Process {
@@ -2001,6 +2052,23 @@ pub(crate) fn launch_session_helper(session_id: u32, exe: &std::path::Path) -> i
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn issuing_thread_must_exist_at_the_write_time() {
+        use palisade_core::platform::Clock;
+        use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+
+        // SAFETY: returns the current thread's ID without accessing caller memory.
+        let tid = unsafe { GetCurrentThreadId() };
+        let now = crate::platform::SystemClock.now_utc();
+        let at = u64::try_from(i128::from(now.0) * 10 + crate::platform::nt::FILETIME_UNIX_EPOCH)
+            .unwrap();
+        let born = Process::current().creation_time().unwrap();
+        let owner = thread_owner_at(tid, at).unwrap();
+        assert_eq!(owner.pid, std::process::id());
+        assert_eq!(owner.created, crate::platform::nt::filetime_to_utc(born));
+        assert!(thread_owner_at(tid, born - 1).is_none());
+    }
 
     #[test]
     fn dpapi_round_trips_and_binds_the_entropy() {

@@ -180,7 +180,7 @@ def collect_write_trace(line, trace, path_ids, installed, user_pid, writer_start
     if role is None and (pid != user_pid or at < writer_start_us):
         return
     row = {"pid": pid}
-    for key in ("revision", "created_us", "bytes"):
+    for key in ("revision", "created_us", "bytes", "header_pid", "issuing_tid"):
         if fields.get(key, "").isdigit():
             row[key] = int(fields[key])
     for key in ("registered", "verified_path", "normalised", "same_thread", "identified", "typed"):

@@ -196,6 +196,10 @@ fn token_facts(identity: &WindowsIdentity, key: ProcessKey) -> Option<TokenFacts
 }
 
 impl Enricher for OsEnricher {
+    fn issuing_process(&self, tid: u32, event_filetime: u64) -> Option<ProcessKey> {
+        crate::ffi::thread_owner_at(tid, event_filetime)
+    }
+
     fn session(
         &self,
         id: u32,

@@ -153,8 +153,8 @@ class InstallerLearning(unittest.TestCase):
         add("learning process registration pid=31 created_us=1001 registered=true verified_path=true")
         add("Kernel-File unmapped write pid=32 at_us=1002 bytes=4096")
         add("Kernel-File unmapped write pid=31 at_us=1002 bytes=4096")
-        add("Kernel-File executable activity pid=4 at_us=1005 operation=Write path_id=abc same_thread=false")
-        add("Kernel-File executable activity pid=4 at_us=1003 operation=Write path_id=abc same_thread=false")
+        add("Kernel-File executable activity pid=4 at_us=1005 operation=Write path_id=abc same_thread=false header_pid=4 issuing_tid=420")
+        add("Kernel-File executable activity pid=4 at_us=1003 operation=Write path_id=abc same_thread=false header_pid=4 issuing_tid=420")
         add("learning write identity pid=31 at_us=1007 identified=false typed=false path_id=abc")
         add('learning write identity pid=31 at_us=1008 identified=true typed=true sha256="' + "a" * 64 + '" path_id=abc')
         add("Kernel-File unmapped write pid=")
@@ -163,6 +163,8 @@ class InstallerLearning(unittest.TestCase):
         activity, = trace["Kernel-File executable activity"]
         self.assertEqual((activity["first_us"], activity["last_us"], activity["count"]), (1003, 1005, 2))
         self.assertFalse(activity["fields"]["same_thread"])
+        self.assertEqual(activity["fields"]["header_pid"], 4)
+        self.assertEqual(activity["fields"]["issuing_tid"], 420)
         self.assertEqual(activity["fields"]["destination"], "user")
         self.assertEqual([r["fields"]["hash"] for r in trace["learning write identity"]], ["missing", "different"])
 

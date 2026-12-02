@@ -102,7 +102,7 @@ pub struct FileActivity {
     /// The writing process identity (PID + creation timestamp), when the
     /// process tree could prove which incarnation acted.
     pub writer: Option<ProcessKey>,
-    /// The raw process ID from the ETW record header.
+    /// The verified writer PID, or the ETW header PID when the writer is unknown.
     pub writer_pid: u32,
     /// The image path of the writing process (normalised when known).
     pub writer_image: Option<String>,
