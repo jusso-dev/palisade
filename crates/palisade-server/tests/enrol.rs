@@ -3852,7 +3852,18 @@ async fn capture_recommend_approve_analytics_and_readiness_end_to_end() {
     assert_eq!(r.status, 200, "{}", r.body);
     let run_json = r.json();
     let recs = run_json["stored_items"].as_array().unwrap();
-    assert!(!recs.is_empty(), "expected recommendations: {run_json}");
+    assert_eq!(recs.len(), 1, "{run_json}");
+    assert_eq!(recs[0]["files"], serde_json::json!([candidate]));
+    assert_eq!(recs[0]["simulation"]["events"], 8);
+    assert_eq!(recs[0]["simulation"]["newly_allowed"], 4);
+    assert_eq!(recs[0]["simulation"]["outside"], serde_json::json!([]));
+    assert!(
+        recs[0]["explanation"]
+            .as_str()
+            .unwrap()
+            .contains("Covers 4 execution")
+    );
+    assert!(recs[0].get("generated_explanation").is_none());
     let rec_id = recs[0]["id"].as_str().unwrap().to_owned();
 
     let r = send(admin(), env.admin, &get_request("/dev/v1/recommendations"))
@@ -4290,6 +4301,62 @@ async fn inbox_requests_an_inventory_only_file_on_its_observed_device() {
     assert_eq!(run.status, 200);
     assert_eq!(run.json()["generated"], 0);
     assert_eq!(env.dev.applications.list(tenant).await.unwrap(), before);
+    // Explicitly investigating the inventory entry still returns a measured empty replay and a hold.
+    let investigation = send(
+        admin(),
+        env.admin,
+        &post_json(
+            "/dev/v1/recommendations/investigate",
+            json!({"target":{"kind":"file","sha256":hash}}),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(investigation.status, 200, "{}", investigation.body);
+    let investigation = investigation.json();
+    let rec = &investigation["result"]["recommendations"][0];
+    assert_eq!(rec["simulation"]["events"], 0);
+    assert_eq!(rec["simulation"]["newly_allowed"], 0);
+    assert!(
+        rec["explanation"]
+            .as_str()
+            .unwrap()
+            .contains("Covers 0 execution")
+    );
+    assert!(
+        rec["guardrails"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|g| g["id"] == "simulation_unavailable" && g["severity"] == "hold")
+    );
+    assert_eq!(investigation["simulation"], rec["simulation"]);
+    // The same explicit selection on a group run stores the held item for human review.
+    use palisade_server::recommend::{GroupProfile, review::store::ReviewStore as _};
+    let group = palisade_server::enrol::dev::DEV_GROUP.parse().unwrap();
+    let mut profile = GroupProfile::default();
+    profile.config.selected = Some([hash].into());
+    env.dev
+        .review
+        .save_group_profile(tenant, group, profile)
+        .await
+        .unwrap();
+    let selected = send(
+        admin(),
+        env.admin,
+        &post_json("/dev/v1/recommendations/run", json!({"target_group":group})),
+    )
+    .await
+    .unwrap();
+    assert_eq!(selected.status, 200, "{}", selected.body);
+    let selected = selected.json();
+    assert_eq!(selected["generated"], 1);
+    let item = &selected["stored_items"][0];
+    assert_eq!(item["simulation"], rec["simulation"]);
+    assert_eq!(item["explanation"], rec["explanation"]);
+    assert_eq!(item["status"], "held");
+    assert_eq!(item["approvals"], json!([]));
+    assert!(item["change"].is_null());
     let action = |preview, host| {
         post_json(
             "/dev/v1/inbox/actions",

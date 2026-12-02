@@ -154,6 +154,9 @@ pub struct Item {
     pub rules: Vec<Rule>,
     /// The templated explanation.
     pub explanation: String,
+    /// Optional labelled provider text, kept separate from the rule justification.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generated_explanation: Option<super::GeneratedExplanation>,
     /// The guardrail results for these rules.
     pub guardrails: Vec<GuardrailResult>,
     /// The replay of the change, if one ran.
@@ -212,7 +215,7 @@ impl Item {
         }
         match &self.simulation {
             None => score = score.saturating_add(15),
-            Some(sim) if sim.events == 0 || sim.unreplayable > 0 => {
+            Some(sim) if sim.error.is_some() || sim.events == 0 || sim.unreplayable > 0 => {
                 score = score.saturating_add(15);
             }
             Some(sim) if !sim.outside.is_empty() || sim.newly_blocked > 0 => {
@@ -502,6 +505,8 @@ pub fn intake_with_settings(
                 item.rules.clone_from(&rec.chosen.rules);
                 item.files.clone_from(&rec.evidence.files);
                 item.explanation.clone_from(&rec.explanation);
+                item.generated_explanation
+                    .clone_from(&rec.generated_explanation);
                 item.guardrails.clone_from(&c.guardrails);
                 item.simulation.clone_from(&c.simulation);
                 item.prevalence.clone_from(&rec.prevalence);
@@ -547,6 +552,7 @@ pub fn intake_with_settings(
                     identity: rec.chosen.identity,
                     rules: rec.chosen.rules.clone(),
                     explanation: rec.explanation.clone(),
+                    generated_explanation: rec.generated_explanation.clone(),
                     guardrails: c.guardrails.clone(),
                     simulation: c.simulation.clone(),
                     prevalence: rec.prevalence.clone(),
@@ -811,6 +817,7 @@ pub fn edit(
         });
     }
     item.reviewer_hold = Some(item.has_reviewer_hold());
+    item.generated_explanation = None;
     item.rules = rules;
     item.guardrails = guardrails;
     item.simulation = simulation;
@@ -1390,7 +1397,8 @@ pub fn auto_select(items: &[Item], settings: &AutoApply, applied_last_day: usize
         } else if !dest_ok {
             Some("the destination is not an auto-apply destination".to_owned())
         } else if i.simulation.as_ref().is_none_or(|s| {
-            s.events == 0
+            s.error.is_some()
+                || s.events == 0
                 || s.unreplayable > 0
                 || !s.outside.is_empty()
                 || s.newly_blocked > 0

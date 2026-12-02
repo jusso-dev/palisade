@@ -154,15 +154,11 @@ mod tests {
     }
 
     #[test]
-    fn disabled_explanation_provider_makes_zero_calls() {
+    fn disabled_explanation_preserves_rules_and_template() {
         let mut rec = sample_rec();
         let before_rules = rec.chosen.rules.clone();
         let before_explanation = rec.explanation.clone();
-        let provider = CountingProvider::new();
-
-        // Default: None (disabled).
         apply_explanation(&mut rec, None);
-        assert_eq!(provider.calls.load(Ordering::SeqCst), 0);
         assert!(rec.generated_explanation.is_none());
         assert_eq!(rec.chosen.rules, before_rules);
         assert_eq!(rec.explanation, before_explanation);

@@ -1318,6 +1318,13 @@ pub fn check_proposal(
             GuardId::SimulationUnavailable,
             "the change was not replayed against recorded events".to_owned(),
         )),
+        Some(Simulation {
+            error: Some(message),
+            ..
+        }) => out.push(settings.result(
+            GuardId::SimulationUnavailable,
+            format!("the proposed change could not be replayed: {message}"),
+        )),
         Some(s) if s.events == 0 => out.push(settings.result(
             GuardId::SimulationUnavailable,
             "no recorded events could be replayed".to_owned(),
@@ -1382,6 +1389,10 @@ pub const MAX_OUTSIDE: usize = 100;
 /// What replaying recorded events says about a change.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Simulation {
+    /// A replay failure before any counts could be measured. Absent for a completed replay,
+    /// including a completed replay over an empty event window.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
     /// Events replayed.
     pub events: u64,
     /// Events the change newly allows, as enforce mode decides them.
@@ -1534,6 +1545,7 @@ pub(crate) fn simulate_with_library(
         outside.insert(format!("({} changes not listed)", report.changes_omitted));
     }
     Ok(Simulation {
+        error: None,
         events: report.summary.events,
         newly_allowed,
         newly_blocked,

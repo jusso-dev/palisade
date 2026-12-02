@@ -862,6 +862,12 @@ The [owner decision](https://github.com/jusso-dev/palisade/issues/75#issuecommen
 retains the strongest identities and the separate publish step. The development
 recommendation run endpoint supplies no replay and does not schedule auto-apply.
 
+## Recommendation replay and explanations (#74)
+
+`cargo test -p palisade-server --lib recommend::routes::tests::every_recommendation` exercises the mounted run and investigation routes. A signed executable and an unsigned helper belong to one application. Their proposals newly allow one and two executions respectively. Each carries its own replay, review findings and deterministic explanation. On macOS the suite repeats the default server test inside a sandbox that kills the process on outbound connections. A loopback connection attempt must be killed for the control to pass.
+
+The enrolment integration suite submits an inventory-only executable over mTLS and investigates it over HTTPS. The investigation records zero replayed events and a G016 hold. A run selecting that file stores the same replay and explanation for review. If the simulator itself fails, the proposal carries the failure in `simulation.error` and G016 records the reason for manual review.
+
 ## Windows execution and installer recommendation pilot
 
 The [Nextron Windows 10 goodware capture](https://github.com/NextronSystems/evtx-baseline/releases/tag/v0.8.5) includes Sysmon process starts during software installation and ordinary desktop use. The pilot treats the upstream goodware designation as the workload label. It includes every Event ID 1 in the pinned log. Event ID 7 supplies an independent signature label only when the SHA-256 matches and its signature observations agree. Company names, paths and load-event signatures cannot grant Palisade repository trust. The held-out Windows Server inventory above shares zero process-image hashes with this log.

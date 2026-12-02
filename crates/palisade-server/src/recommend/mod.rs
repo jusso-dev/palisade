@@ -335,6 +335,9 @@ pub struct Recommendation {
     /// Optional replay simulation result (#71), when a lookback replay ran.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub simulation: Option<guard::Simulation>,
+    /// Findings from checking this proposal during an investigation.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub guardrails: Vec<guard::GuardrailResult>,
     /// Advisory tenant-local prevalence summary (#76). Never trust by itself.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prevalence: Option<PrevalenceHint>,
@@ -516,6 +519,7 @@ pub fn recommend(
                         evidence: summary,
                         explanation,
                         simulation: None,
+                        guardrails: Vec::new(),
                         prevalence: None,
                         generated_explanation: None,
                     });

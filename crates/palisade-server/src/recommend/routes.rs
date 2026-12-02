@@ -31,7 +31,7 @@
 //!   the per-group recommendation profile (engine config, guardrail settings,
 //!   auto-apply settings, and incremental schedule).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use axum::extract::{Path, RawQuery, State};
@@ -43,7 +43,7 @@ use palisade_policy::bundle::BundleSets;
 use palisade_policy::evaluate::Evaluator;
 use palisade_policy::model::PolicyDocument;
 use palisade_policy::validate::ValidatedPolicy;
-use palisade_proto::events::{Event, Sha256Hex, TenantId, Timestamp, Uuid7};
+use palisade_proto::events::{Event, TenantId, Timestamp, Uuid7};
 use palisade_proto::pki::Clock;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -54,8 +54,8 @@ use super::profile::GroupProfile;
 use super::review::store::{ReviewStore, Step, StoreError};
 use super::review::{self, Action, Checked, DismissScope, Item, Status};
 use super::{
-    Config, Identity, InvestigationTarget, Preference, annotate_prevalence, apply_explanations,
-    recommend, recommend_for_item,
+    Config, Identity, InvestigationTarget, Preference, Recommendation, annotate_prevalence,
+    apply_explanations, recommend, recommend_for_item,
 };
 use crate::apps::{Evidence, MemoryApplications};
 use crate::catalogue::Category;
@@ -379,75 +379,40 @@ impl DevRecommendations {
             annotate_prevalence(&mut report, &prev_report);
             apply_explanations(&mut report, explain_provider.as_deref());
 
-            // Run #71 simulation for every recommendation against the published
-            // policy (or empty default-deny baseline when none is published).
-            let mut simulations = Vec::with_capacity(report.recommendations.len());
-            for rec in &mut report.recommendations {
-                let own: BTreeSet<Sha256Hex> = rec.evidence.files.iter().copied().collect();
-                let replay = guard::Replay {
-                    events: &raw_events,
-                    evidence: Some(&ev),
-                };
-                let sim = if let Some((policy, sets)) = &published_pair {
-                    guard::simulate_with_library(
-                        policy,
-                        sets,
-                        destination.allowlist,
-                        &rec.chosen.rules,
-                        &own,
-                        replay,
-                        &mut next,
-                    )
-                    .ok()
-                } else {
-                    guard::simulate_with_library(
-                        &baseline,
-                        &palisade_policy::scope::NoLibrary,
-                        destination.allowlist,
-                        &rec.chosen.rules,
-                        &own,
-                        replay,
-                        &mut next,
-                    )
-                    .ok()
-                };
-                rec.simulation = sim.clone();
-                simulations.push(sim);
-            }
-
-            let guard_results: Vec<_> = report
-                .recommendations
-                .iter()
-                .zip(&simulations)
-                .map(|(r, sim)| {
-                    guard::check(
-                        r,
-                        &guard::Context {
-                            evidence: &ev,
-                            current: evaluator.as_ref(),
-                            destination: &destination,
-                            simulation: sim.as_ref(),
-                            catalogue: matching.for_subject(&r.subject),
-                            malicious_files: Some(&matching.malicious_files),
-                            provenance: None,
-                            reference_baseline: None,
-                        },
-                        &settings,
-                    )
-                })
-                .collect();
-            let checked: Vec<Checked<'_>> = report
-                .recommendations
-                .iter()
-                .zip(guard_results)
-                .zip(simulations)
-                .map(|((recommendation, guardrails), simulation)| Checked {
-                    recommendation,
+            let mut checked = Vec::with_capacity(report.recommendations.len());
+            for rec in &report.recommendations {
+                let simulation = replay_proposal(
+                    rec,
+                    published_pair.as_ref(),
+                    &baseline,
+                    &destination,
+                    guard::Replay {
+                        events: &raw_events,
+                        evidence: Some(&ev),
+                    },
+                    &mut next,
+                );
+                let guardrails = guard::check(
+                    rec,
+                    &guard::Context {
+                        evidence: &ev,
+                        current: evaluator.as_ref(),
+                        destination: &destination,
+                        simulation: Some(&simulation),
+                        catalogue: matching.for_subject(&rec.subject),
+                        malicious_files: Some(&matching.malicious_files),
+                        provenance: None,
+                        reference_baseline: None,
+                    },
+                    &settings,
+                );
+                checked.push(Checked {
+                    recommendation: rec,
                     guardrails,
-                    simulation,
+                    simulation: Some(simulation),
                     destination: destination.clone(),
-                })
-                .collect();
+                });
+            }
             let intake = review::intake_with_settings(
                 &existing, &checked, run_id, now, &settings, &mut next,
             );
@@ -471,6 +436,36 @@ impl DevRecommendations {
         .await
         .map_err(|e| format!("recommendation worker failed: {e}"))?
     }
+}
+
+/// Use the published scope library for both policy evaluations. An unpublished
+/// destination uses the same empty enforce policy as the review workflow.
+fn replay_proposal(
+    rec: &Recommendation,
+    published: Option<&(ValidatedPolicy, BundleSets)>,
+    baseline: &ValidatedPolicy,
+    destination: &Destination,
+    replay: guard::Replay<'_>,
+    new_id: &mut dyn FnMut() -> Uuid7,
+) -> guard::Simulation {
+    let (policy, library): (_, &dyn palisade_policy::scope::ScopeLibrary) = match published {
+        Some((policy, sets)) => (policy, sets),
+        None => (baseline, &palisade_policy::scope::NoLibrary),
+    };
+    let own = rec.evidence.files.iter().copied().collect();
+    guard::simulate_with_library(
+        policy,
+        library,
+        destination.allowlist,
+        &rec.chosen.rules,
+        &own,
+        replay,
+        new_id,
+    )
+    .unwrap_or_else(|error| guard::Simulation {
+        error: Some(error),
+        ..guard::Simulation::default()
+    })
 }
 
 struct RunComputation {
@@ -1219,50 +1214,30 @@ async fn investigate_recommendation(
             snapshot.state.business_weight_percent,
         );
         let prev_report = crate::analytics::prevalence(&ev, &apps.applications, now);
-        let mut simulation = None;
-        let mut guardrails = Vec::new();
-        if let Some(rec) = result.recommendations.first_mut() {
+        for rec in &mut result.recommendations {
             rec.prevalence = super::profile::PrevalenceHint::from_report(
                 &prev_report,
                 &rec.subject,
                 &rec.evidence.files,
             );
-            let own: BTreeSet<Sha256Hex> = rec.evidence.files.iter().copied().collect();
-            let replay = guard::Replay {
-                events: &raw_events,
-                evidence: Some(&ev),
-            };
-            simulation = if let Some((policy, sets)) = &published_pair {
-                guard::simulate_with_library(
-                    policy,
-                    sets,
-                    destination.allowlist,
-                    &rec.chosen.rules,
-                    &own,
-                    replay,
-                    &mut next,
-                )
-                .ok()
-            } else {
-                guard::simulate_with_library(
-                    &baseline,
-                    &palisade_policy::scope::NoLibrary,
-                    destination.allowlist,
-                    &rec.chosen.rules,
-                    &own,
-                    replay,
-                    &mut next,
-                )
-                .ok()
-            };
-            rec.simulation = simulation.clone();
-            guardrails = guard::check(
+            let simulation = replay_proposal(
+                rec,
+                published_pair.as_ref(),
+                &baseline,
+                &destination,
+                guard::Replay {
+                    events: &raw_events,
+                    evidence: Some(&ev),
+                },
+                &mut next,
+            );
+            rec.guardrails = guard::check(
                 rec,
                 &guard::Context {
                     evidence: &ev,
                     current: evaluator.as_ref(),
                     destination: &destination,
-                    simulation: simulation.as_ref(),
+                    simulation: Some(&simulation),
                     catalogue: matching.for_subject(&rec.subject),
                     malicious_files: Some(&matching.malicious_files),
                     provenance: None,
@@ -1270,25 +1245,34 @@ async fn investigate_recommendation(
                 },
                 &profile.guardrails,
             );
+            rec.simulation = Some(simulation);
+            super::explain::apply_explanation(rec, s.explain_provider.as_deref());
         }
         if failed {
             return Err("could not generate rule ID".to_owned());
         }
-        Ok((result, guardrails, simulation))
+        Ok(result)
     })
     .await;
 
     match computed {
-        Ok(Ok((result, guardrails, simulation))) => (
-            StatusCode::OK,
-            axum::Json(json!({
-                "result": result,
-                "guardrails": guardrails,
-                "simulation": simulation,
-            })),
-        )
-            .into_response(),
-        Ok(Err(msg)) => problem(StatusCode::NOT_FOUND, msg),
+        Ok(Ok(result)) => {
+            // Older clients read the primary proposal at the top level.
+            let primary = result.recommendations.first();
+            (
+                StatusCode::OK,
+                axum::Json(json!({
+                    "result": result,
+                    "guardrails": primary.map_or(&[][..], |r| r.guardrails.as_slice()),
+                    "simulation": primary.and_then(|r| r.simulation.as_ref()),
+                })),
+            )
+                .into_response()
+        }
+        Ok(Err(msg)) => {
+            tracing::error!(error = %msg, "recommendation investigation failed");
+            problem(StatusCode::INTERNAL_SERVER_ERROR, "investigation failed")
+        }
         Err(_) => problem(StatusCode::INTERNAL_SERVER_ERROR, "investigation failed"),
     }
 }
@@ -1766,6 +1750,8 @@ mod tests {
             "2026-11-30T12:00:00.000000Z",
         )
     }
+
+    mod every_recommendation;
 
     #[tokio::test]
     async fn run_list_and_validation_over_http() {
