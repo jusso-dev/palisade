@@ -676,7 +676,7 @@ jobs:
           PALISADE_TEST_SCAN_IMAGE_FILE: ${{ matrix.scan_image_file }}
           PALISADE_TEST_SCAN_CONTEXT: default
           PALISADE_TEST_SCAN_EVIDENCE_DIR: target/vm-results/hosted/offline-scans
-        run: cargo xtask vm hosted --current target/dist/current --next target/dist/next --out target/vm-results/hosted --offline-scan-script .github/scripts/offline-scan-roundtrip.py --corpus-command "cargo xtask gen-fileid-fixtures --require-osquery"
+        run: cargo xtask vm hosted --current target/dist/current --next target/dist/next --out target/vm-results/hosted --offline-scan-script .github/scripts/offline-scan-roundtrip.py --corpus-command "./target/debug/xtask.exe gen-fileid-fixtures --require-osquery"
       - name: Record per-file OS reference fixtures
         if: ${{ !cancelled() && hashFiles('target/vm-results/hosted/corpus/os-reference.jsonl') != '' }}
         shell: pwsh

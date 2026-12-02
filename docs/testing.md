@@ -317,7 +317,9 @@ no token can be issued: discard the VM.
 `--corpus-command <powershell>` runs that command after the upgrade, on the runner, as
 `corpus-check`. It gets two environment variables: `PALISADE_PAL`, the installed `pal.exe`, and
 `PALISADE_CORPUS_OUT`, a folder inside `--out` for its output. A non-zero exit fails the
-scenario. CI's `package` job passes `cargo xtask gen-fileid-fixtures --require-osquery`.
+scenario. CI's `package` job runs `./target/debug/xtask.exe gen-fileid-fixtures --require-osquery`
+directly. Invoking Cargo inside the hook can trigger a rebuild while Windows has the harness
+executable open.
 
 ### OS-file identity corpus (#331)
 
