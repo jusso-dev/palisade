@@ -1,4 +1,4 @@
-//! Authenticated promotion of one observed group policy to Enforce (#69).
+//! Authenticated, mode-only publication from a signed group policy (#69).
 
 use std::sync::Arc;
 
@@ -6,21 +6,25 @@ use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use palisade_policy::bundle::{
-    AgentVersion, BundleLimits, PolicyBundle, Target, TargetScope, compile::compile_enforce_draft,
+    AgentVersion, BundleLimits, Compiled, PolicyBundle, Target, TargetScope,
+    compile::compile_enforce_draft,
 };
 use palisade_policy::mode::machine::{Governance, ModeMachine, Now, Request};
 use palisade_policy::model::{Mode, PolicyDocument};
 use palisade_proto::events::{Sha256Hex, Timestamp, Uuid7};
 use palisade_proto::pki::{SkewTolerance, TrustAnchor};
-use palisade_proto::policy_bundle::{EffectiveMode, content_hash, envelope};
+use palisade_proto::policy_bundle::{EffectiveMode, Examined, content_hash, envelope};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sqlx::types::Uuid;
 
 use super::{EnrolService, authority::Authority};
-use crate::db::TenantScope;
+use crate::db::{TenantScope, TenantTx};
 use crate::problem::Problem;
 use crate::token::{TokenStore, VerifiedToken};
+
+mod learning_end;
+pub(super) use learning_end::end_learning;
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -53,45 +57,10 @@ pub(super) async fn publish(
     headers: HeaderMap,
     Json(req): Json<Promotion>,
 ) -> Result<Json<Value>, Problem> {
+    let caller = publisher(tokens.as_ref(), &headers, group, svc.clock.now())?;
+    let (mut tx, locked) = lock_group(&svc, caller.tenant.0, group).await?;
     let now = svc.clock.now();
-    let bearer = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("");
-    let caller = tokens
-        .verify_authorization_header(bearer, None, now)
-        .map_err(|_| Problem::for_status(StatusCode::UNAUTHORIZED))?;
-    if !caller.has_scope("policy:tenant_publish")
-        && !caller.has_scope(&format!("policy:group_publish:{group}"))
-    {
-        return Err(Problem::for_status(StatusCode::FORBIDDEN));
-    }
-    let super::DeviceStore::Postgres(pg) = svc.policy_store() else {
-        return Err(Problem::for_status(StatusCode::SERVICE_UNAVAILABLE));
-    };
-    let mut tx = pg
-        .db
-        .tenant_tx(&TenantScope::one(uuid(caller.tenant.0)))
-        .await
-        .map_err(unavailable)?;
-    // The group lock conflicts with the FK check for a new report, so a
-    // superseding report cannot commit between the readiness check and the write.
-    // The publication lock also serializes other writers of the device-facing row.
-    // Read receipts after locking to see a concurrent winner at READ COMMITTED.
-    let (version, hash, envelope): (i64, Vec<u8>, Vec<u8>) = sqlx::query_as(
-        "SELECT p.version, p.bundle_hash, p.envelope FROM palisade.computer_group g
-         JOIN palisade.published_policy p ON p.tenant_id = g.tenant_id AND p.group_id = g.id
-         WHERE g.tenant_id = $1 AND g.id = $2 FOR UPDATE OF g, p",
-    )
-    .bind(uuid(caller.tenant.0))
-    .bind(uuid(group))
-    .fetch_optional(tx.conn())
-    .await
-    .map_err(unavailable)?
-    .ok_or_else(|| Problem::for_status(StatusCode::NOT_FOUND))?;
-    let request_hash = content_hash(
-        &serde_json::to_vec(&(&caller.id, &caller.created_by, &req)).map_err(unavailable)?,
-    );
+    let request_hash = request_digest(&caller, &req)?;
     let previous: Option<(Vec<u8>, Value)> = sqlx::query_as(
         "SELECT request_hash, receipt FROM palisade.group_enforcement
          WHERE tenant_id = $1 AND group_id = $2 AND report_id = $3",
@@ -108,9 +77,7 @@ pub(super) async fn publish(
         }
         return Ok(Json(receipt));
     }
-    if hash != req.base_hash.as_bytes() {
-        return Err(conflict("published group policy changed"));
-    }
+    let base = locked.verify(&svc.authority, caller.tenant.0, group, req.base_hash, now)?;
     let members = match &svc.store {
         super::DeviceStore::Postgres(_) => {
             super::PgEnrolStore::group_members(&mut tx, caller.tenant, group)
@@ -130,23 +97,6 @@ pub(super) async fn publish(
         crate::lookback::routes::membership_hash(&members),
     )
     .await?;
-    let base = verified(&svc.authority, &envelope, now)?;
-    let target = Target {
-        tenant: caller.tenant.0,
-        scope: TargetScope::Group(group),
-    };
-    if base.header.target != target
-        || i64::try_from(base.header.policy_version).ok() != Some(version)
-        || base
-            .header
-            .expires_at
-            .is_some_and(|t| t <= now.unix_micros())
-        || content_hash(&base.to_bytes().map_err(unavailable)?) != req.base_hash
-    {
-        return Err(conflict(
-            "signed base differs from the observed group policy or has expired",
-        ));
-    }
     let change = authorize_transition(&caller, &req, base.body.document().policy.mode, ack, now)?;
     let draft = req
         .draft
@@ -156,14 +106,15 @@ pub(super) async fn publish(
         .map_err(|e| {
             Problem::for_status(StatusCode::UNPROCESSABLE_ENTITY).with_detail(e.to_string())
         })?;
-    let signed = svc
-        .authority
-        .sign_policy(&compiled.bytes)
-        .map_err(unavailable)?;
-    // A loaded ceremony key must still be accepted by the agent trust set.
-    verified(&svc.authority, &signed, now)?;
-    let bundle_hash = content_hash(&compiled.bytes);
-    let version = i64::try_from(compiled.bundle.header.policy_version).map_err(unavailable)?;
+    let (version, bundle_hash) = write_signed(
+        &mut tx,
+        &svc.authority,
+        caller.tenant.0,
+        group,
+        &compiled,
+        now,
+    )
+    .await?;
     let receipt = json!({
         "tenant_id":caller.tenant, "group_id":group, "report_id":req.report_id,
         "policy_id":draft.document().policy.id, "revision":draft.document().policy.revision,
@@ -172,20 +123,6 @@ pub(super) async fn publish(
         "reason":change.reason, "ticket":change.ticket, "readiness_ack_required":ack,
         "readiness_ack":req.readiness_ack, "readiness_acked":change.readiness_acked, "published_at":now
     });
-    sqlx::query(
-        "UPDATE palisade.published_policy SET version=$3, bundle_hash=$4, envelope=$5,
-            published_at='epoch'::timestamptz + $6::bigint * interval '1 microsecond'
-            WHERE tenant_id=$1 AND group_id=$2",
-    )
-    .bind(uuid(caller.tenant.0))
-    .bind(uuid(group))
-    .bind(version)
-    .bind(bundle_hash.as_bytes().as_slice())
-    .bind(signed)
-    .bind(now.unix_micros())
-    .execute(tx.conn())
-    .await
-    .map_err(unavailable)?;
     sqlx::query(
         "INSERT INTO palisade.group_enforcement
          (tenant_id, group_id, report_id, version, request_hash, receipt, report_created_at)
@@ -204,6 +141,145 @@ pub(super) async fn publish(
     tx.commit().await.map_err(unavailable)?;
     let _ = svc.policy_nudges.send((caller.tenant, group));
     Ok(Json(receipt))
+}
+
+fn request_digest(caller: &VerifiedToken, request: &impl Serialize) -> Result<Sha256Hex, Problem> {
+    let bytes =
+        serde_json::to_vec(&(&caller.id, &caller.created_by, request)).map_err(unavailable)?;
+    Ok(content_hash(&bytes))
+}
+
+fn publisher(
+    tokens: &dyn TokenStore,
+    headers: &HeaderMap,
+    group: Uuid7,
+    now: Timestamp,
+) -> Result<VerifiedToken, Problem> {
+    let bearer = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let caller = tokens
+        .verify_authorization_header(bearer, None, now)
+        .map_err(|_| Problem::for_status(StatusCode::UNAUTHORIZED))?;
+    if !caller.has_scope("policy:tenant_publish")
+        && !caller.has_scope(&format!("policy:group_publish:{group}"))
+    {
+        return Err(Problem::for_status(StatusCode::FORBIDDEN));
+    }
+    Ok(caller)
+}
+
+#[derive(sqlx::FromRow)]
+struct LockedBase {
+    version: i64,
+    bundle_hash: Vec<u8>,
+    envelope: Vec<u8>,
+}
+
+async fn lock_group(
+    svc: &EnrolService,
+    tenant: Uuid7,
+    group: Uuid7,
+) -> Result<(TenantTx, LockedBase), Problem> {
+    let super::DeviceStore::Postgres(pg) = svc.policy_store() else {
+        return Err(Problem::for_status(StatusCode::SERVICE_UNAVAILABLE));
+    };
+    let mut tx = pg
+        .db
+        .tenant_tx(&TenantScope::one(uuid(tenant)))
+        .await
+        .map_err(unavailable)?;
+    // The group lock conflicts with the FK check for a new report, so a
+    // superseding report cannot commit between the readiness check and the write.
+    // The publication lock also serializes other writers of the device-facing row.
+    // Read receipts after locking to see a concurrent winner at READ COMMITTED.
+    let base = sqlx::query_as(
+        "SELECT p.version, p.bundle_hash, p.envelope FROM palisade.computer_group g
+         JOIN palisade.published_policy p ON p.tenant_id = g.tenant_id AND p.group_id = g.id
+         WHERE g.tenant_id = $1 AND g.id = $2 FOR UPDATE OF g, p",
+    )
+    .bind(uuid(tenant))
+    .bind(uuid(group))
+    .fetch_optional(tx.conn())
+    .await
+    .map_err(unavailable)?
+    .ok_or_else(|| Problem::for_status(StatusCode::NOT_FOUND))?;
+    Ok((tx, base))
+}
+
+impl LockedBase {
+    fn verify(
+        &self,
+        authority: &Authority,
+        tenant: Uuid7,
+        group: Uuid7,
+        base_hash: Sha256Hex,
+        now: Timestamp,
+    ) -> Result<PolicyBundle, Problem> {
+        if self.bundle_hash != base_hash.as_bytes() {
+            return Err(conflict("published group policy changed"));
+        }
+        let verification = verify_envelope(authority, &self.envelope, now)?;
+        if !matches!(verification.examined(), Examined::Parsed { meta, signature_valid: true, .. } if meta.sha256 == base_hash)
+        {
+            return Err(conflict(
+                "signed payload differs from the observed bundle hash",
+            ));
+        }
+        let base = verification
+            .into_bundle()
+            .ok_or_else(|| conflict("a trusted signed group bundle is required"))?;
+        let target = Target {
+            tenant,
+            scope: TargetScope::Group(group),
+        };
+        if base.header.target != target
+            || i64::try_from(base.header.policy_version).ok() != Some(self.version)
+            || base
+                .header
+                .expires_at
+                .is_some_and(|t| t <= now.unix_micros())
+            || content_hash(&base.to_bytes().map_err(unavailable)?) != base_hash
+        {
+            return Err(conflict(
+                "signed base differs from the observed group policy or has expired",
+            ));
+        }
+        Ok(base)
+    }
+}
+
+async fn write_signed(
+    tx: &mut TenantTx,
+    authority: &Authority,
+    tenant: Uuid7,
+    group: Uuid7,
+    compiled: &Compiled,
+    now: Timestamp,
+) -> Result<(i64, Sha256Hex), Problem> {
+    let signed = authority
+        .sign_policy(&compiled.bytes)
+        .map_err(unavailable)?;
+    // A loaded ceremony key must still be accepted by the agent trust set.
+    verified(authority, &signed, now)?;
+    let bundle_hash = content_hash(&compiled.bytes);
+    let version = i64::try_from(compiled.bundle.header.policy_version).map_err(unavailable)?;
+    sqlx::query(
+        "UPDATE palisade.published_policy SET version=$3, bundle_hash=$4, envelope=$5,
+            published_at='epoch'::timestamptz + $6::bigint * interval '1 microsecond'
+            WHERE tenant_id=$1 AND group_id=$2",
+    )
+    .bind(uuid(tenant))
+    .bind(uuid(group))
+    .bind(version)
+    .bind(bundle_hash.as_bytes().as_slice())
+    .bind(signed)
+    .bind(now.unix_micros())
+    .execute(tx.conn())
+    .await
+    .map_err(unavailable)?;
+    Ok((version, bundle_hash))
 }
 
 async fn readiness_evidence(
@@ -291,6 +367,16 @@ pub(super) fn verified(
     bytes: &[u8],
     now: Timestamp,
 ) -> Result<PolicyBundle, Problem> {
+    verify_envelope(authority, bytes, now)?
+        .into_bundle()
+        .ok_or_else(|| conflict("a trusted signed group bundle is required"))
+}
+
+fn verify_envelope(
+    authority: &Authority,
+    bytes: &[u8],
+    now: Timestamp,
+) -> Result<envelope::Verified, Problem> {
     let mut anchor = TrustAnchor::new(authority.root_key().clone(), SkewTolerance::DEFAULT)
         .map_err(unavailable)?;
     let trust = anchor
@@ -302,7 +388,5 @@ pub(super) fn verified(
         skew: SkewTolerance::DEFAULT,
         mode: EffectiveMode::ENFORCE,
     };
-    envelope::verify(bytes, trust, &verifier, now)
-        .into_bundle()
-        .ok_or_else(|| conflict("a trusted signed group bundle is required"))
+    Ok(envelope::verify(bytes, trust, &verifier, now))
 }

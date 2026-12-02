@@ -314,16 +314,77 @@ pub fn compile_enforce_draft(
         ));
     }
     sources.policies = vec![(proposed.id, proposed.revision)];
-    let mut header = base.header;
+    let header = next_header(base.header, generated_at)?;
+    let gate = analyse(draft, &Facts::default(), None, &header)?;
+    let body = Body::new(draft.document().clone(), libraries.to_vec(), sources)
+        .map_err(CompileError::Encode)?;
+    finish(header, body, limits, gate)
+}
+
+/// Closes the active signed Learning time box, restoring its existing base mode.
+/// The signed metadata digest and all pinned libraries carry forward.
+///
+/// # Errors
+///
+/// Refuses inactive windows, ambiguous policy provenance, exhausted versions
+/// and ordinary compiler validation or publication errors.
+pub fn compile_learning_end(
+    base: &PolicyBundle,
+    generated_at: i64,
+    limits: &BundleLimits,
+) -> Result<Compiled, CompileError> {
+    use crate::mode::time_box::{BoxState, base_mode};
+    use crate::model::Mode;
+
+    let mut doc = base
+        .validate()
+        .map_err(|_| CompileError::Invalid("invalid signed base policy".into()))?
+        .into_document();
+    if base_mode(&doc.policy, Some(generated_at.div_euclid(1_000_000)))
+        != (Mode::Learning, BoxState::Active)
+        || !matches!(doc.policy.mode, Mode::Audit | Mode::Enforce)
+    {
+        return Err(CompileError::Invalid(
+            "expected an active Learning time box over Audit or Enforce".into(),
+        ));
+    }
+    let mut sources = base.body.source_revisions().clone();
+    if sources.policies != [(doc.policy.id, doc.policy.revision)] {
+        return Err(CompileError::Invalid(
+            "expected a single source at the signed policy revision".into(),
+        ));
+    }
+    doc.policy.mode_options.time_box = None;
+    doc.policy.revision = doc
+        .policy
+        .revision
+        .checked_add(1)
+        .ok_or_else(|| CompileError::Invalid("policy revision exhausted".into()))?;
+    sources.policies[0].1 = doc.policy.revision;
+    let draft = doc
+        .validate()
+        .map_err(|errors| CompileError::Invalid(format!("invalid restored policy: {errors:?}")))?;
+    let header = next_header(base.header, generated_at)?;
+    check_policy(&draft)?;
+    check_document(draft.document(), &header)?;
+    let gate = analyse(&draft, &Facts::default(), None, &header)?;
+    let body = Body::with_digest(
+        draft.into_document(),
+        base.body.libraries().to_vec(),
+        sources,
+        *base.body.metadata_digest(),
+    )
+    .map_err(CompileError::Encode)?;
+    finish(header, body, limits, gate)
+}
+
+fn next_header(mut header: Header, generated_at: i64) -> Result<Header, CompileError> {
     header.generated_at = generated_at;
     header.policy_version = header
         .policy_version
         .checked_add(1)
         .ok_or_else(|| CompileError::Invalid("policy version exhausted".into()))?;
-    let gate = analyse(draft, &Facts::default(), None, &header)?;
-    let body = Body::new(draft.document().clone(), libraries.to_vec(), sources)
-        .map_err(CompileError::Encode)?;
-    finish(header, body, limits, gate)
+    Ok(header)
 }
 
 fn check_document(doc: &crate::model::PolicyDocument, header: &Header) -> Result<(), CompileError> {

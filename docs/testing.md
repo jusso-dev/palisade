@@ -1676,6 +1676,37 @@ mandatory blocklist match against the retrieved policy verifies the deny.
 See [#69](https://github.com/jusso-dev/palisade/issues/69) and the
 [#36 mode decisions](https://github.com/jusso-dev/palisade/issues/36).
 
+#### End an active signed Learning window
+
+On the PostgreSQL-backed admin listener, send `POST /api/v1/groups/{group}/policy/learning/end`
+with the same group or tenant publication permission as Enforce. Supply the current signed
+bundle’s `base_hash`, a nonblank `reason` and an optional `ticket`. The server removes
+the active Learning time box and signs the next version and policy revision.
+The signed Audit or Enforce base already determines the return mode, so the mode
+machine’s restoration rule requires no readiness report. A fresh promotion from
+Audit to Enforce still uses the readiness-gated route.
+
+The development learning-window API closes its capture record and builds a
+learning report. Its `learning:user_end` permission applies when that record
+permits end-user closure. Publishing a signed group version requires the policy
+publication permission.
+
+The receipt records the original window, both versions and hashes, actor, token ID,
+closure time and reason. An exact retry with the same credential returns that receipt,
+including after a later publication. Devices adopt the change when they receive the
+signed version. Offline devices retain their existing signed deadline. Group initial
+learning and its baseline wait remain independent.
+
+With `PALISADE_TEST_DATABASE_ADMIN_URL` set to disposable PostgreSQL, run
+`cargo test --locked -p palisade-server --test tls_compliance scoped_learning_end`.
+For enrolled adoption, build `palisade-agent`, set `PALISADE_TEST_AGENT` to the
+binary’s absolute path, and run
+`cargo test --locked -p palisade-server --test tls_compliance foreground_agent_adopts_group_learning_end -- --ignored`.
+The foreground host must report Learning on the original version, then Enforce on
+the receipt’s signed hash before the original deadline. The test also reads the
+host’s `policy.mode_changed` event from authenticated ingest and checks the
+successor version, `policy_changed` cause and `learning_ended` flag.
+
 #### Production decision replay
 
 Run `cargo test --locked -p palisade-server --test tls_compliance production_event_window`

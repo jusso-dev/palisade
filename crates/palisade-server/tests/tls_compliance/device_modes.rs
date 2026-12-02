@@ -65,6 +65,9 @@ async fn postgres_list_reports_mode_and_verified_desired_classes() {
 #[path = "console_mode_report.rs"]
 mod console_mode_report;
 
+#[path = "learning_end.rs"]
+mod learning_end;
+
 async fn exercise(f: Option<&pg_fixture::Fixture>) {
     let [admin, agent] = free_ports();
     let clock = MutableClock::new(SystemClock.now());

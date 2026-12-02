@@ -1099,3 +1099,51 @@ fn a_network_set_shared_with_a_scope_does_not_satisfy_a_hash_criterion() {
         Err(CompileError::UnresolvedSet { .. })
     ));
 }
+
+#[test]
+fn learning_end_preserves_signed_inputs_and_requires_an_active_window() {
+    use crate::model::{Mode, ModeTimeBox};
+
+    let limits = BundleLimits::DEFAULT;
+    let cat = catalogue();
+    for restored in [Mode::Audit, Mode::Enforce] {
+        let mut doc = policy(json!(2)).into_document();
+        doc.policy.mode = restored;
+        doc.policy.metadata.tags = vec!["pilot".into()];
+        doc.policy.mode_options.time_box = Some(ModeTimeBox {
+            mode: Mode::Learning,
+            from: Timestamp(1000),
+            until: Timestamp(4600),
+            reason: "Observe pilot".into(),
+            ticket: None,
+        });
+        let draft = doc.validate().unwrap();
+        let inputs = source(&draft, &cat);
+        let mut h = header();
+        h.expires_at = Some(9_000_000_000);
+        let base = compile(&inputs, h, &limits).unwrap().bundle;
+        for at in [999_999_999, 4_600_000_000] {
+            assert!(compile_learning_end(&base, at, &limits).is_err());
+        }
+        let end = compile_learning_end(&base, 1_000_000_000, &limits)
+            .unwrap()
+            .bundle;
+        let mut expected = draft.into_document();
+        expected.policy.mode_options.time_box = None;
+        expected.policy.revision += 1;
+        let expected = expected.validate().unwrap();
+        let expected = compile(
+            &source(&expected, &cat),
+            Header {
+                policy_version: h.policy_version + 1,
+                generated_at: 1_000_000_000,
+                ..h
+            },
+            &limits,
+        )
+        .unwrap()
+        .bundle;
+        assert_eq!(end, expected);
+        assert!(compile_learning_end(&end, 1_000_000_001, &limits).is_err());
+    }
+}

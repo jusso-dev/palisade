@@ -4,10 +4,10 @@
 use super::*;
 use std::process::{Child, Command, Stdio};
 
-struct Agent(Child);
+pub(super) struct Agent(pub(super) Child);
 
 #[derive(Default)]
-struct ServerTime(std::sync::atomic::AtomicI64);
+pub(super) struct ServerTime(pub(super) std::sync::atomic::AtomicI64);
 
 impl Clock for ServerTime {
     fn now(&self) -> Timestamp {
@@ -23,6 +23,48 @@ impl Drop for Agent {
         let _ = self.0.kill();
         let _ = self.0.wait();
     }
+}
+
+pub(super) async fn start_agent(
+    binary: &std::ffi::OsStr,
+    keys: &CeremonyFixture,
+    stack: &ProductionEnrol,
+    admin: u16,
+) -> Agent {
+    let tls = default_client(&keys.root_der, None);
+    let code = send(
+        tls.clone(),
+        admin,
+        &http_req(
+            "POST",
+            "/api/v1/enrol/codes",
+            Some(&keys.operator_token),
+            Some(&serde_json::to_vec(&json!({"group":keys.group})).unwrap()),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(code.status, 201);
+    let log_path = keys.dir.join("agent.log");
+    let log = std::fs::File::create(&log_path).unwrap();
+    Agent(
+        Command::new(binary)
+            .arg("--console")
+            .env("PALISADE_SERVER", format!("https://localhost:{admin}"))
+            .env(
+                "PALISADE_CA_PIN",
+                format!("sha256/{}", stack.authority.root_key().spki_sha256()),
+            )
+            .env("PALISADE_REGCODE", code.json()["code"].as_str().unwrap())
+            .env("PALISADE_DATA_DIR", keys.dir.join("device"))
+            .env("ProgramData", &keys.dir)
+            .env("NO_PROXY", "localhost")
+            .env_remove("PALISADE_PROXY")
+            .stderr(Stdio::from(log.try_clone().unwrap()))
+            .stdout(Stdio::from(log))
+            .spawn()
+            .unwrap(),
+    )
 }
 
 #[tokio::test]
@@ -88,39 +130,8 @@ async fn foreground_agent_reports_installed_classes_to_both_operator_endpoints()
         assert_eq!(r.status, 200);
         r.json()
     };
-    let code = send(
-        tls.clone(),
-        admin,
-        &http_req(
-            "POST",
-            "/api/v1/enrol/codes",
-            Some(&keys.operator_token),
-            Some(&serde_json::to_vec(&json!({"group":keys.group})).unwrap()),
-        ),
-    )
-    .await
-    .unwrap();
-    assert_eq!(code.status, 201);
     let log_path = keys.dir.join("agent.log");
-    let log = std::fs::File::create(&log_path).unwrap();
-    let mut host = Agent(
-        Command::new(binary)
-            .arg("--console")
-            .env("PALISADE_SERVER", format!("https://localhost:{admin}"))
-            .env(
-                "PALISADE_CA_PIN",
-                format!("sha256/{}", stack.authority.root_key().spki_sha256()),
-            )
-            .env("PALISADE_REGCODE", code.json()["code"].as_str().unwrap())
-            .env("PALISADE_DATA_DIR", keys.dir.join("device"))
-            .env("ProgramData", &keys.dir)
-            .env("NO_PROXY", "localhost")
-            .env_remove("PALISADE_PROXY")
-            .stderr(Stdio::from(log.try_clone().unwrap()))
-            .stdout(Stdio::from(log))
-            .spawn()
-            .unwrap(),
-    );
+    let mut host = start_agent(&binary, &keys, &stack, admin).await;
     let row = tokio::time::timeout(Duration::from_secs(75), async {
         loop {
             assert!(
