@@ -919,6 +919,27 @@ PAL_INBOX_PILOT="$PWD/evaluator-inventory.json" cargo test -p palisade-server --
 cargo test -p palisade-server --lib signed_installer_product_uses_verified_bytes_and_requires_review
 ```
 
+### Paired public execution measurement (#74)
+
+The frozen cohort contains every Event ID 1 in all seven OS-specific Sysmon
+logs from the Nextron v0.8.5 goodware release. Each capture is a separate
+scope. All starts count, including rare and unpaired images. The independent
+signed-file label requires unanimous same-hash signature observations from
+Event ID 7 and the native inventory where available. Missing or conflicting
+observations remain unknown. The three pinned native inventories come from
+the project's development x64 and ARM64 captures and held-out Server 2022
+capture. Repository trust requires a concordant same-SHA-256 fileid record.
+The projection pins source digests and keeps signing labels out of rule input.
+
+Run the mounted recommendation endpoint at the last observed time in each
+capture, first with its default request and separately with update-tolerant
+preference. Score all starts over an empty enforce policy. Count publisher
+plus product using a separate replay of rules requiring both fields. Report
+its share of distinct covered signed hashes per capture and the number of
+all independently signed hashes. Replay extra inventory executables as
+collateral controls, outside the recommendation input. This retrospective
+measurement scores proposed rules before human review.
+
 ### Mode lifecycle acceptance (#69)
 
 | Criterion | Reproducible evidence |
