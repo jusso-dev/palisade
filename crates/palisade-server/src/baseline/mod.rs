@@ -41,6 +41,7 @@
 
 pub mod assignment;
 pub mod drift;
+mod pdf;
 pub mod routes;
 pub mod signed;
 pub mod simulation;

@@ -15,6 +15,10 @@ extend-exclude = [
     "crates/palisade-fileid/tests/fixtures/script/",
 ]
 
+# PDF stream compression filter.
+[default.extend-identifiers]
+FlateDecode = "FlateDecode"
+
 [default.extend-words]
 # Accepted spellings.
 unparseable = "unparseable"

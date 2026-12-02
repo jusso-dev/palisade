@@ -32,7 +32,7 @@
 //!   `DELETE /dev/v1/drift/reports/{id}`.
 //! - `POST /dev/v1/drift/reports/{id}/run`: runs a report now and stores
 //!   the run. `GET /dev/v1/drift/reports/{id}/runs` lists them;
-//!   `GET /dev/v1/drift/reports/{id}/latest?view=device|file|application|csv`
+//!   `GET /dev/v1/drift/reports/{id}/latest?view=device|file|application|csv|pdf`
 //!   shows the newest.
 //! - `POST /dev/v1/drift/scheduled`: runs every scheduled report that is
 //!   due (the hook a job runner calls).
@@ -237,7 +237,7 @@ impl IntoResponse for Refusal {
     }
 }
 
-fn query(raw: Option<&str>) -> BTreeMap<String, String> {
+pub(super) fn query(raw: Option<&str>) -> BTreeMap<String, String> {
     raw.unwrap_or("")
         .split('&')
         .filter(|p| !p.is_empty())
@@ -990,6 +990,7 @@ async fn latest(
             }))
             .into_response()
         }
+        "pdf" => super::pdf::saved(run).await.into_response(),
         "csv" => (
             [(header::CONTENT_TYPE, "text/csv; charset=utf-8")],
             drift::csv(&run),
@@ -997,7 +998,7 @@ async fn latest(
             .into_response(),
         _ => problem(
             StatusCode::BAD_REQUEST,
-            "`view` is device, file, application or csv",
+            "`view` is device, file, application, csv or pdf",
         ),
     }
 }

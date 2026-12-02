@@ -958,7 +958,9 @@ them.
   cover kind, executed only, removals, change type, signed state and paths. Two baselines can be
   diffed to see what an image update changes; files outside the newer capture's filter are never
   reported missing. Results can be viewed by device, by file or by
-  application (#72), or exported as CSV.
+  application (#72). For the latest stored run, request
+  `GET /dev/v1/drift/reports/{id}/latest?view=csv` or `?view=pdf`. PDF includes device
+  metrics, findings, execution mismatches and alerts. Empty runs still produce a report.
 - **Reports**: a saved definition has a target, a reference, filters, a schedule (every N hours)
   and per-device or total thresholds. Every capture stores two daily presets: drift against the
   baseline, and new executables (added and executed, of a kind that runs). `drift::due` is the scheduling hook for the
@@ -1024,7 +1026,10 @@ includes the group ID, the pinned baseline summary and the device's drift findin
 The development server uses its live enrolment, inventory, file observations and events.
 A complete upload supports missing-file findings. A partial inventory sets
 `drift.missing_unknown` to true. A missing reference or a device outside the active
-membership of that tenant and group returns 404.
+membership of that tenant and group returns 404. Append `?view=pdf` to download the same
+authorized comparison as a PDF. Both PDF routes embed the report font, wrap long paths,
+and preserve searchable Unicode. Characters outside the font render as `<U+XXXX>`;
+control characters are escaped in both displayed and copied text.
 
 ### Preview a TrustSource policy draft
 

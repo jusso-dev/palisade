@@ -6,8 +6,9 @@ use std::sync::Arc;
 
 use axum::{
     Json, Router,
-    extract::{Path, State},
+    extract::{Path, RawQuery, State},
     http::{HeaderMap, StatusCode, header},
+    response::{IntoResponse, Response},
     routing::{get, post},
 };
 use palisade_policy::trace::simulate::read_snapshots;
@@ -81,8 +82,9 @@ pub(crate) fn assigned_preview_routes(
 async fn assigned_drift(
     State((api, live)): State<(Api, DevBaselines)>,
     Path((group, device)): Path<(Uuid7, Uuid7)>,
+    RawQuery(raw): RawQuery,
     headers: HeaderMap,
-) -> Result<Json<Value>, Problem> {
+) -> Result<Response, Problem> {
     let caller = api.caller(&headers, group, "read")?;
     let missing = || Problem::for_status(StatusCode::NOT_FOUND);
     if caller.tenant != live.tenant {
@@ -108,9 +110,21 @@ async fn assigned_drift(
         )
         .await
         .map_err(super::routes::Refusal::into_problem)?;
-    Ok(Json(
-        json!({"group_id": group, "baseline": baseline.summary(), "drift": drift}),
-    ))
+    let summary = baseline.summary();
+    match super::routes::query(raw.as_deref())
+        .get("view")
+        .map(String::as_str)
+    {
+        Some("pdf") => super::pdf::assigned(group, summary, drift).await,
+        None | Some("device") => Ok(Json(
+            json!({"group_id": group, "baseline": summary, "drift": drift}),
+        )
+        .into_response()),
+        _ => Err(detailed_problem(
+            StatusCode::BAD_REQUEST,
+            "`view` is device or pdf",
+        )),
+    }
 }
 
 async fn assigned_id(

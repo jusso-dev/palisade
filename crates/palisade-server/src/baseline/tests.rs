@@ -988,6 +988,23 @@ async fn dev_routes_capture_drift_and_alert() {
     .await;
     assert_eq!(s, StatusCode::OK);
     assert_eq!(text.lines().count(), 5);
+    let pdf = || async {
+        let res = app
+            .clone()
+            .oneshot(get(&format!(
+                "/dev/v1/drift/reports/{report}/latest?view=pdf"
+            )))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(res.headers()["content-type"], "application/pdf");
+        let bytes = axum::body::to_bytes(res.into_body(), 1 << 24)
+            .await
+            .unwrap();
+        assert!(bytes.starts_with(b"%PDF-"));
+        bytes
+    };
+    assert_eq!(pdf().await, pdf().await);
     let (s, v, _) = call(&app, get(&format!("/dev/v1/drift/reports/{report}/latest"))).await;
     assert_eq!(s, StatusCode::OK);
     assert_eq!(v["report"], report.as_str());

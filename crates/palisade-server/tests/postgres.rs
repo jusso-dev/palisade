@@ -4227,6 +4227,20 @@ async fn group_baseline_assignments_survive_upgrade_and_enforce_scope() {
 
 #[tokio::test]
 async fn assigned_reference_drift_uses_the_pin_and_live_group_membership() {
+    check_assigned_drift(false).await;
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL and Poppler pdftotext/pdftoppm"]
+async fn assigned_drift_pdf_text_and_pages() {
+    assert!(
+        admin_url().is_some(),
+        "set PALISADE_TEST_DATABASE_ADMIN_URL"
+    );
+    check_assigned_drift(true).await;
+}
+
+async fn check_assigned_drift(inspect_pdf: bool) {
     use axum::{
         body::{Body, to_bytes},
         http::{Method, Request, StatusCode},
@@ -4270,6 +4284,13 @@ async fn assigned_reference_drift_uses_the_pin_and_live_group_membership() {
     .await;
     let mut capture = baseline(0x101, 1);
     capture.partial = false;
+    if inspect_pdf {
+        capture.entries[0].path = Some(format!(
+            r"c:\café\Ω\東京\{}\(final)-🙂.exe",
+            "long-path".repeat(730)
+        ));
+        capture.digest = digest(&capture.entries);
+    }
     let now = capture.created_at;
     let db = Database::connect_runtime(&f.settings).unwrap();
     let mut dev = DevServer::create_with_clock(
@@ -4279,7 +4300,9 @@ async fn assigned_reference_drift_uses_the_pin_and_live_group_membership() {
         Arc::new(FixedClock(now)),
     )
     .unwrap();
-    let router = dev.persistent_baseline_routes(db.clone());
+    let router = dev
+        .persistent_baseline_routes(db.clone())
+        .merge(dev.baseline_routes());
     dev.baselines.save(tenant, &capture).await.unwrap();
     let device = HostId(uid(30));
     let member = DeviceRecord {
@@ -4341,6 +4364,7 @@ async fn assigned_reference_drift_uses_the_pin_and_live_group_membership() {
     };
     let reader = token(tenant, format!("baseline:group_read:{group}"));
     let writer = token(tenant, format!("baseline:group_write:{group}"));
+    let tenant_reader = token(tenant, "baseline:tenant_read".into());
     let other_reader = token(foreign, "baseline:tenant_read".into());
     let call = |method, path: String, token: Option<&str>, body: Value| {
         let mut req = Request::builder().method(method).uri(path);
@@ -4355,20 +4379,26 @@ async fn assigned_reference_drift_uses_the_pin_and_live_group_membership() {
         async move {
             let res = router.oneshot(req).await.unwrap();
             let status = res.status();
-            let bytes = to_bytes(res.into_body(), 16384).await.unwrap();
+            let is_pdf = res
+                .headers()
+                .get("content-type")
+                .is_some_and(|v| v == "application/pdf");
+            let bytes = to_bytes(res.into_body(), 1 << 23).await.unwrap();
+            assert_eq!(is_pdf, bytes.starts_with(b"%PDF-"));
             (
                 status,
                 serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null),
+                bytes,
             )
         }
     };
     let path = format!("/api/v1/groups/{group}/baseline");
     let read = Some(reader.token.expose().as_str());
     let write = Some(writer.token.expose().as_str());
-    let get = |g, d, t| {
+    let get = |g, d, t, view| {
         call(
             Method::GET,
-            format!("/api/v1/groups/{g}/baseline/drift/{d}"),
+            format!("/api/v1/groups/{g}/baseline/drift/{d}{view}"),
             t,
             Value::Null,
         )
@@ -4381,15 +4411,30 @@ async fn assigned_reference_drift_uses_the_pin_and_live_group_membership() {
             json!({"baseline_id":baseline_id,"target_arch":"x64","mode":mode}),
         )
     };
-    assert_eq!(get(group, device.0, read).await.0, StatusCode::NOT_FOUND);
+    for view in ["", "?view=pdf"] {
+        assert_eq!(
+            get(group, device.0, read, view).await.0,
+            StatusCode::NOT_FOUND
+        );
+    }
     assert_eq!(
         assign(capture.id, "reference_only").await.0,
         StatusCode::NO_CONTENT
     );
-    let (status, result) = get(group, device.0, read).await;
+    let (status, result, _) = get(group, device.0, read, "").await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(result["drift"]["missing_unknown"], true);
     assert_eq!(result["drift"]["missing"], 0);
+    let (status, _, empty) = get(group, device.0, read, "?view=pdf").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(empty.starts_with(b"%PDF-"));
+    if inspect_pdf {
+        let file = f.dir.join("empty.pdf");
+        std::fs::write(&file, empty).unwrap();
+        let pages = pdf_text(&file);
+        assert!(pages.contains("No findings or execution mismatches."));
+        assert!(pages.contains("missing files could not be assessed"));
+    }
 
     let empty = InventoryBatch {
         generation: 1,
@@ -4408,29 +4453,140 @@ async fn assigned_reference_drift_uses_the_pin_and_live_group_membership() {
     next.entries.truncate(1);
     next.digest = digest(&next.entries);
     dev.baselines.save(tenant, &next).await.unwrap();
-    let (status, result) = get(group, device.0, read).await;
+    let (status, result, _) = get(group, device.0, read, "").await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(result["baseline"]["id"], json!(capture.id));
     assert_eq!(result["drift"]["device"], json!(device));
     assert_eq!(result["drift"]["missing"], 2);
     assert_eq!(result["drift"]["missing_unknown"], false);
-    for d in [31, 32, 33, 34] {
-        assert_eq!(get(group, uid(d), read).await.0, StatusCode::NOT_FOUND);
-    }
-    assert_eq!(get(group, device.0, None).await.0, StatusCode::UNAUTHORIZED);
-    assert_eq!(get(group, device.0, write).await.0, StatusCode::FORBIDDEN);
-    assert_eq!(get(sibling, device.0, read).await.0, StatusCode::FORBIDDEN);
+    let (status, _, pdf) = get(group, device.0, read, "?view=pdf").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(pdf.starts_with(b"%PDF-"));
+    assert_eq!(pdf, get(group, device.0, read, "?view=pdf").await.2);
     assert_eq!(
-        get(group, device.0, Some(other_reader.token.expose()))
-            .await
-            .0,
-        StatusCode::NOT_FOUND
+        pdf,
+        get(
+            group,
+            device.0,
+            Some(tenant_reader.token.expose()),
+            "?view=pdf"
+        )
+        .await
+        .2
     );
+    if inspect_pdf {
+        let file = f.dir.join("drift.pdf");
+        std::fs::write(&file, pdf).unwrap();
+        let text = pdf_text(&file);
+        assert!(text.matches("Baseline drift report").count() >= 2);
+        let joined: String = text
+            .lines()
+            .filter(|l| !l.contains("Baseline drift report") && !l.trim().starts_with("Page "))
+            .flat_map(str::split_whitespace)
+            .collect();
+        assert!(joined.contains(capture.entries[0].path.as_deref().unwrap()));
+        for expected in [
+            capture.id.to_string(),
+            capture.digest.to_string(),
+            device.0.to_string(),
+            capture.entries[1].sha256.to_string(),
+        ] {
+            assert!(text.contains(&expected), "missing {expected}");
+        }
+        let raster = Command::new("pdftoppm")
+            .args([
+                "-f",
+                "2",
+                "-l",
+                "2",
+                "-singlefile",
+                "-r",
+                "72",
+                "-x",
+                "35",
+                "-y",
+                "62",
+                "-W",
+                "530",
+                "-H",
+                "580",
+                "-gray",
+            ])
+            .arg(file)
+            .arg(f.dir.join("render"))
+            .output()
+            .unwrap();
+        assert!(raster.status.success() && raster.stderr.is_empty());
+        let pixels = std::fs::read(f.dir.join("render.pgm")).unwrap();
+        assert!(pixels.starts_with(b"P5") && pixels.iter().filter(|b| **b < 128).count() > 100);
+    }
+    if inspect_pdf {
+        for (target, device_count) in [(group, 1), (uid(99), 0)] {
+            let (status, definition, _) = call(Method::POST, "/dev/v1/drift/reports".into(), None,
+                json!({"name":"PDF test", "target":{"kind":"group", "group":target},
+                       "reference":{"kind":"baseline", "id":capture.id}, "thresholds":{"total":{"drift":1}}})).await;
+            assert_eq!(status, StatusCode::CREATED, "{definition}");
+            let root = format!(
+                "/dev/v1/drift/reports/{}",
+                definition["id"].as_str().unwrap()
+            );
+            let (status, run, _) =
+                call(Method::POST, format!("{root}/run"), None, Value::Null).await;
+            assert_eq!(status, StatusCode::CREATED, "{run}");
+            assert_eq!(run["devices"].as_array().unwrap().len(), device_count);
+            let (status, _, pdf) = call(
+                Method::GET,
+                format!("{root}/latest?view=pdf"),
+                None,
+                Value::Null,
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+            let file = f.dir.join("saved.pdf");
+            std::fs::write(&file, pdf).unwrap();
+            let text = pdf_text(&file);
+            assert!(text.contains(run["id"].as_str().unwrap()));
+            if device_count == 0 {
+                assert!(text.contains("No devices in this run."));
+            } else {
+                assert!(text.contains(&device.0.to_string()) && text.contains("Alert: Total"));
+                assert!(
+                    !text.contains(&uid(31).to_string()) && !text.contains(&uid(32).to_string())
+                );
+            }
+        }
+    }
+    for view in ["", "?view=pdf"] {
+        for d in [31, 32, 33, 34] {
+            assert_eq!(
+                get(group, uid(d), read, view).await.0,
+                StatusCode::NOT_FOUND
+            );
+        }
+        assert_eq!(
+            get(group, device.0, None, view).await.0,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            get(group, device.0, write, view).await.0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            get(sibling, device.0, read, view).await.0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            get(group, device.0, Some(other_reader.token.expose()), view)
+                .await
+                .0,
+            StatusCode::NOT_FOUND
+        );
+    }
     assert_eq!(
         assign(next.id, "reference_only").await.0,
         StatusCode::NO_CONTENT
     );
-    let (status, result) = get(group, device.0, read).await;
+    let (status, result, _) = get(group, device.0, read, "").await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(result["baseline"]["id"], json!(next.id));
     assert_eq!(result["drift"]["missing"], 1);
@@ -4438,14 +4594,39 @@ async fn assigned_reference_drift_uses_the_pin_and_live_group_membership() {
         group: sibling,
         ..member.clone()
     });
-    assert_eq!(get(group, device.0, read).await.0, StatusCode::NOT_FOUND);
+    for view in ["", "?view=pdf"] {
+        assert_eq!(
+            get(group, device.0, read, view).await.0,
+            StatusCode::NOT_FOUND
+        );
+    }
     dev.store.add_device(member);
     assert_eq!(
         assign(capture.id, "trust_source").await.0,
         StatusCode::NO_CONTENT
     );
-    assert_eq!(get(group, device.0, read).await.0, StatusCode::NOT_FOUND);
+    for view in ["", "?view=pdf"] {
+        assert_eq!(
+            get(group, device.0, read, view).await.0,
+            StatusCode::NOT_FOUND
+        );
+    }
     db.close().await;
+}
+
+fn pdf_text(path: &Path) -> String {
+    let parsed = Command::new("pdftotext")
+        .arg("-layout")
+        .arg(path)
+        .arg("-")
+        .output()
+        .unwrap();
+    assert!(
+        parsed.status.success() && parsed.stderr.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&parsed.stderr)
+    );
+    String::from_utf8(parsed.stdout).unwrap()
 }
 
 #[path = "postgres/baseline_http.rs"]

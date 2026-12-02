@@ -841,6 +841,11 @@ version = "0.6.1"
 criteria = "safe-to-deploy"
 notes = "Added by #227 (optional feature-unified dependency of argon2 in Cargo.lock; disabled in palisade-proto via default-features = false). Audit, or import an audit, before bumping."
 
+[[exemptions.pdf-writer]]
+version = "0.15.0"
+criteria = "safe-to-deploy"
+notes = "Writes baseline drift PDFs (#481) from resolved report data; no document parsing or runtime resources."
+
 [[exemptions.pem-rfc7468]]
 version = "1.0.0"
 criteria = "safe-to-run"
@@ -1060,6 +1065,11 @@ notes = "Added by #127 (palisade-server Postgres layer: sqlx with the Postgres d
 version = "0.9.1"
 criteria = "safe-to-deploy"
 notes = "Added by #62 for bounded RFC 8878 upload compression and decompression in pure Rust. No deploy audit covers this version in the imported sets; full source audit pending."
+
+[[exemptions.ryu]]
+version = "1.0.23"
+criteria = "safe-to-deploy"
+notes = "Formats PDF coordinates for pdf-writer (#481)."
 
 [[exemptions.same-file]]
 version = "1.0.6"
@@ -1420,6 +1430,11 @@ notes = "Added by #252 (palisade-agent service host: async runtime, logging and 
 version = "0.2.5"
 criteria = "safe-to-deploy"
 notes = "Added by #62 for HTTP/2 client dispatch through hyper. The imported sets have no deploy audit covering this version; source audit pending."
+
+[[exemptions.ttf-parser]]
+version = "0.25.1"
+criteria = "safe-to-deploy"
+notes = "Reads glyphs and font metrics from the one bundled Hack font for drift PDFs (#481)."
 
 [[exemptions.twox-hash]]
 version = "2.1.5"

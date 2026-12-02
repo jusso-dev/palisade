@@ -37,6 +37,8 @@ palisade-fileid = { workspace = true }
 # recommendations (#74), and the evaluator that replays recorded events for
 # the lookback and readiness report (#71).
 palisade-policy = { workspace = true }
+miniz_oxide = { workspace = true }
+pdf-writer = { workspace = true }
 rusqlite = { workspace = true, features = ["cache", "fallible_uint"] }
 rustls = { workspace = true }
 schemars = { workspace = true }
@@ -53,6 +55,7 @@ tower = { workspace = true, features = ["util"] }
 tower-http = { workspace = true, features = ["catch-panic", "limit", "timeout", "trace"] }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true, features = ["json", "registry"] }
+ttf-parser = { workspace = true }
 zeroize = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
