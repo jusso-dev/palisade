@@ -161,37 +161,30 @@ pub struct SnapshotProcess {
 /// Bounded map from kernel pointer (`FileObject` or `FileKey`) to NT path.
 #[derive(Debug, Default)]
 struct BoundedPathMap {
-    entries: HashMap<u64, String>,
+    entries: HashMap<u64, (UtcTime, Option<String>)>,
     order: VecDeque<u64>,
 }
 
 impl BoundedPathMap {
-    fn insert(&mut self, key: u64, path: String) {
-        if key == 0 || path.is_empty() {
+    fn update(&mut self, key: u64, at: UtcTime, path: Option<String>) {
+        if key == 0 {
             return;
         }
         if let Some(existing) = self.entries.get_mut(&key) {
-            *existing = path;
+            if existing.0 < at {
+                *existing = (at, path);
+            } else if existing.0 == at && existing.1 != path {
+                existing.1 = None;
+            }
             return;
         }
-        while self.entries.len() >= MAX_FILE_MAPPINGS {
-            let Some(oldest) = self.order.pop_front() else {
-                break;
-            };
+        if self.entries.len() >= MAX_FILE_MAPPINGS
+            && let Some(oldest) = self.order.pop_front()
+        {
             self.entries.remove(&oldest);
         }
         self.order.push_back(key);
-        self.entries.insert(key, path);
-    }
-
-    fn get(&self, key: u64) -> Option<&str> {
-        (key != 0)
-            .then(|| self.entries.get(&key).map(String::as_str))
-            .flatten()
-    }
-
-    fn remove(&mut self, key: u64) -> Option<String> {
-        (key != 0).then(|| self.entries.remove(&key)).flatten()
+        self.entries.insert(key, (at, path));
     }
 }
 
@@ -316,6 +309,12 @@ impl<S: TelemetrySink> ProcessMonitor<S> {
             return;
         }
         match kernel::decode(raw) {
+            Ok(KernelEvent::FileEvent(file)) => {
+                // A worker thread can emit I/O for a different issuing thread.
+                // Only the header thread has a corresponding observed PID here.
+                let same_thread = file.tid != 0 && file.tid == raw.header_tid;
+                self.on_file(file, same_thread);
+            }
             Ok(event) => self.handle_decoded(event, enricher),
             Err(e) => {
                 Counters::bump(&self.counters.decode_errors);
@@ -331,7 +330,7 @@ impl<S: TelemetrySink> ProcessMonitor<S> {
             KernelEvent::ProcessStop(stop) => self.on_stop(&stop),
             KernelEvent::ImageLoad(image) => self.on_image(image, enricher),
             KernelEvent::ImageUnload(_) => {}
-            KernelEvent::FileEvent(file) => self.on_file(file),
+            KernelEvent::FileEvent(file) => self.on_file(file, true),
         }
     }
 
@@ -452,42 +451,53 @@ impl<S: TelemetrySink> ProcessMonitor<S> {
         }
     }
 
-    fn resolve_file_path(&self, file_object: u64, file_key: u64) -> Option<String> {
-        self.file_objects
-            .get(file_object)
-            .or_else(|| self.file_keys.get(file_key))
-            .map(str::to_owned)
+    fn resolve_file_path(&self, file_object: u64, file_key: u64, at: UtcTime) -> Option<String> {
+        let object = self.file_objects.entries.get(&file_object);
+        let key = self.file_keys.entries.get(&file_key);
+        // A reused pointer or a delayed event cannot borrow a newer name.
+        // A disagreement between the two caches is also unresolved.
+        let mut path = None;
+        for (since, mapped) in [object, key].into_iter().flatten() {
+            let name = mapped.as_ref()?;
+            if at < *since || path.is_some_and(|other| other != name) {
+                return None;
+            }
+            path = Some(name);
+        }
+        path.cloned()
     }
 
-    fn on_file(&mut self, f: FileEvent) {
+    fn on_file(&mut self, f: FileEvent, same_thread: bool) {
         if !self.settings.file_writes {
             return;
         }
         let (operation, path, previous_path, io_size) = match f.kind {
             FileRecordKind::NameCreate => {
                 if let Some(name) = f.file_name {
-                    self.file_keys.insert(f.file_key, name);
+                    self.file_keys.update(f.file_key, f.timestamp, Some(name));
                 }
                 return;
             }
             FileRecordKind::NameDelete => {
-                self.file_keys.remove(f.file_key);
+                self.file_keys.update(f.file_key, f.timestamp, None);
                 return;
             }
             FileRecordKind::Close => {
-                self.file_objects.remove(f.file_object);
+                self.file_objects.update(f.file_object, f.timestamp, None);
                 return;
             }
             FileRecordKind::Create => {
                 let path = match f.file_name {
                     Some(name) => {
-                        self.file_objects.insert(f.file_object, name.clone());
+                        self.file_objects
+                            .update(f.file_object, f.timestamp, Some(name.clone()));
                         if f.file_key != 0 {
-                            self.file_keys.insert(f.file_key, name.clone());
+                            self.file_keys
+                                .update(f.file_key, f.timestamp, Some(name.clone()));
                         }
                         name
                     }
-                    None => match self.resolve_file_path(f.file_object, f.file_key) {
+                    None => match self.resolve_file_path(f.file_object, f.file_key, f.timestamp) {
                         Some(p) => p,
                         None => return,
                     },
@@ -497,19 +507,24 @@ impl<S: TelemetrySink> ProcessMonitor<S> {
             FileRecordKind::Write => {
                 let Some(path) = f
                     .file_name
-                    .or_else(|| self.resolve_file_path(f.file_object, f.file_key))
+                    .or_else(|| self.resolve_file_path(f.file_object, f.file_key, f.timestamp))
                 else {
                     return;
                 };
                 (FileOperation::Write, path, None, f.io_size)
             }
             FileRecordKind::Rename => {
-                let prev = self.resolve_file_path(f.file_object, f.file_key);
+                let prev = self.resolve_file_path(f.file_object, f.file_key, f.timestamp);
                 let (path, previous_path) = match f.file_name {
                     Some(new_name) => {
-                        self.file_objects.insert(f.file_object, new_name.clone());
+                        self.file_objects.update(
+                            f.file_object,
+                            f.timestamp,
+                            Some(new_name.clone()),
+                        );
                         if f.file_key != 0 {
-                            self.file_keys.insert(f.file_key, new_name.clone());
+                            self.file_keys
+                                .update(f.file_key, f.timestamp, Some(new_name.clone()));
                         }
                         let old = prev.filter(|p| !p.eq_ignore_ascii_case(&new_name));
                         (new_name, old)
@@ -522,17 +537,18 @@ impl<S: TelemetrySink> ProcessMonitor<S> {
                 (FileOperation::Rename, path, previous_path, None)
             }
             FileRecordKind::Delete => {
-                let mapped = self
-                    .file_objects
-                    .remove(f.file_object)
-                    .or_else(|| self.file_keys.remove(f.file_key));
+                let mapped = self.resolve_file_path(f.file_object, f.file_key, f.timestamp);
+                self.file_objects.update(f.file_object, f.timestamp, None);
+                self.file_keys.update(f.file_key, f.timestamp, None);
                 let Some(path) = f.file_name.or(mapped) else {
                     return;
                 };
                 (FileOperation::Delete, path, None, None)
             }
         };
-        let writer_proc = self.tree.alive_at(f.pid, f.timestamp);
+        let writer_proc = same_thread
+            .then(|| self.tree.alive_at(f.pid, f.timestamp))
+            .flatten();
         let writer = writer_proc.map(|p| p.key);
         let writer_image = writer_proc.map(|p| {
             p.image_path_normalised

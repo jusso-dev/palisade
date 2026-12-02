@@ -108,6 +108,50 @@ impl TraceSession for etw::Session {
     }
 }
 
+/// Machine roots shared by policy evaluation and installer scope matching.
+/// Per-user roots are resolved separately for the observed process token.
+#[must_use]
+pub(super) fn learning_path_variables() -> palisade_policy::facts::PathVariables {
+    use palisade_policy::facts::{PathVariable, PathVariables};
+    let mut variables = PathVariables::new();
+    if let Ok(system) = crate::ffi::eventlog::system_directory()
+        && let Some(native) = system.to_str()
+    {
+        variables.set(PathVariable::System32, &[native]);
+        if let Some(windows) = system.parent() {
+            if let Some(drive) = windows.ancestors().last().and_then(std::path::Path::to_str) {
+                variables.set(PathVariable::OsDrive, &[drive]);
+            }
+            if let Some(root) = windows.to_str() {
+                variables.set(PathVariable::Windir, &[root]);
+            }
+            let wow64 = windows.join("SysWOW64");
+            if wow64.is_dir()
+                && let Some(path) = wow64.to_str()
+            {
+                variables.set(PathVariable::System32, &[native, path]);
+            }
+        }
+    }
+    let program_files: Vec<_> = ["ProgramW6432", "ProgramFiles", "ProgramFiles(x86)"]
+        .into_iter()
+        .filter_map(|name| std::env::var(name).ok())
+        .collect();
+    variables.set(
+        PathVariable::ProgramFiles,
+        &program_files.iter().map(String::as_str).collect::<Vec<_>>(),
+    );
+    for (name, variable) in [
+        ("ProgramData", PathVariable::ProgramData),
+        ("PUBLIC", PathVariable::Public),
+    ] {
+        if let Ok(value) = std::env::var(name) {
+            variables.set(variable, &[&value]);
+        }
+    }
+    variables
+}
+
 /// The raw record queue between the consumer and the monitor.
 const QUEUE_CAPACITY: usize = 50_000;
 

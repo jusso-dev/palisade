@@ -1478,43 +1478,59 @@ fn renamed_interpreter_in_temp_triggers_masquerade_and_audit_decision() {
     assert!(saw_created && saw_decision && saw_masquerade);
 }
 
-/// Regression test (#59, #60, #70): `Kernel-File` create/write/rename/delete
-/// events flow from `ProcessMonitor` into `EvaluatingSink`, triggering
-/// `LearningTrigger::PathWrite`, tracking writer provenance with
-/// `written_by_window_process`, following renames, and clearing on delete.
+/// Encoded Kernel-File records through the production monitor, evaluator,
+/// signed policy and bounded pipeline, before the dropped DLL ever loads.
 #[test]
 fn kernel_file_activity_feeds_writer_provenance_and_learning_path_write_trigger() {
     use palisade_agent::mode::{LogModeSink, ModeController};
-    use palisade_agent::telemetry::kernel::{
-        FileEvent, FileRecordKind, ProcessStart as KernelProcessStart, encode,
-    };
+    use palisade_agent::telemetry::kernel::{FileEvent, FileRecordKind, ProcessStart, encode};
     use palisade_agent::telemetry::monitor::{MonitorSettings, NoEnrichment, ProcessMonitor};
     use palisade_agent::telemetry::output::Counters;
     use palisade_agent::telemetry::tree::{DEFAULT_CAPACITY, DEFAULT_RETENTION, ProcessTree};
-    use palisade_core::platform::{Elevation, IntegrityLevel};
-    use palisade_policy::model::{LearningTrigger, ModeTimeBox, Timestamp as Seconds};
+    use palisade_policy::model::{
+        LearningTrigger, ModeTimeBox, ObjectType, ProcessScope, Timestamp as Seconds,
+    };
 
     const INSTALLER: &str = r"C:\Program Files\Acme\installer.exe";
-    const TEMP_DROP: &str = r"C:\Program Files\Acme\payload.tmp";
-    const FINAL_EXE: &str = r"C:\Program Files\Acme\payload.exe";
+    const CHILD: &str = r"C:\Program Files\Acme\custom-action.exe";
+    const DLL: &str = r"C:\Program Files\Acme\payload.tmp";
+    const DENIED: &str = r"C:\Program Files\Acme\blocked.dll";
+    const TEXT: &str = r"C:\Program Files\Acme\notes.exe";
+    const UNRESOLVED_ROOT: &str = r"C:\Program Files\Acme\missing-installer.exe";
+    const MARKER: &str = r"C:\Program Files\Acme\ready.txt";
 
-    let mut doc = PolicyBuilder::new().mode(Mode::Enforce).build();
+    let mut doc = PolicyBuilder::new()
+        .mode(Mode::Enforce)
+        .rule_set(
+            RuleSetBuilder::blocklist(1).rule(
+                RuleBuilder::deny(
+                    1,
+                    criterion(PolicyField::PathFull, Operator::Equals, &[DENIED]),
+                )
+                .object_types(&[ObjectType::Library]),
+            ),
+        )
+        .build();
+    doc.rule_sets[0].mandatory = true;
     doc.policy.mode_options.time_box = Some(ModeTimeBox {
         mode: Mode::Learning,
         from: Seconds(Y2030_SECS),
         until: Seconds(Y2030_SECS + 900),
-        reason: "path write learning test".into(),
+        reason: "installer file activity".into(),
         ticket: None,
     });
     doc.policy.mode_options.learning = Some(LearningScope {
-        paths: vec![r"C:\Program Files\Acme\*".into()],
-        triggers: vec![LearningTrigger::PathWrite(
-            r"C:\Program Files\Acme\*".into(),
-        )],
+        processes: [INSTALLER, UNRESOLVED_ROOT]
+            .into_iter()
+            .map(|path| ProcessScope {
+                path: path.into(),
+                descendants: true,
+            })
+            .collect(),
+        triggers: vec![LearningTrigger::PathWrite(MARKER.into())],
         post_trigger_secs: Some(300),
         ..LearningScope::default()
     });
-
     let dir = TempDir::new("kernel-file-writer");
     let cache = activate_policy(dir.path(), doc, 15);
     let clock = Arc::new(TestClock {
@@ -1524,14 +1540,21 @@ fn kernel_file_activity_feeds_writer_provenance_and_learning_path_write_trigger(
     let mode = Arc::new(ModeController::new(clock.clone(), Arc::new(LogModeSink)));
     mode.anchor(Timestamp::from_unix_micros(Y2030_MICROS).unwrap());
     mode.tick(&cache);
-
     let mut ident = SyntheticFileIdentifier::new();
+    let dll = PeBuilder {
+        characteristics: 0x2022,
+        ..PeBuilder::default()
+    }
+    .build();
     ident.add(INSTALLER, PeBuilder::default().build(), None);
-
+    ident.add(CHILD, PeBuilder::default().build(), None);
+    ident.add(DLL, dll.clone(), None);
+    ident.add(DENIED, dll, None);
+    ident.add(TEXT, b"benign installer notes".to_vec(), None);
+    let ident = Arc::new(ident);
     let mut volumes = VolumeMap::new();
-    volumes.insert("\\Device\\HarddiskVolume3", 'c');
-
-    let (intake, _outlet) = channel(64, 64);
+    volumes.insert(r"\Device\HarddiskVolume3", 'c');
+    let (intake, outlet) = channel(1, 1);
     let learning = Arc::new(LearningRecorder::new(
         Arc::new(intake.clone()),
         Limits::default(),
@@ -1539,158 +1562,172 @@ fn kernel_file_activity_feeds_writer_provenance_and_learning_path_write_trigger(
     let eval = Arc::new(
         ExecutionEvaluator::new(
             cache,
-            Arc::new(ident),
-            clock,
+            ident.clone(),
+            clock.clone(),
             volumes.clone(),
-            PathVariables::new(),
+            PathVariables::new().with(
+                palisade_policy::facts::PathVariable::ProgramFiles,
+                &[r"C:\Program Files"],
+            ),
         )
         .with_mode(mode)
-        .with_learning(learning),
+        .with_learning(learning.clone()),
     );
-    let sink = EvaluatingSink::new(eval.clone(), intake);
     let mut monitor = ProcessMonitor::new(
         ProcessTree::new(DEFAULT_CAPACITY, DEFAULT_RETENTION),
         MonitorSettings::default(),
         volumes,
-        sink,
+        EvaluatingSink::new(eval.clone(), intake),
         Arc::new(Counters::default()),
     );
 
-    // 1. Trigger PathWrite first so the learning window opens (#70).
-    let trigger_create = FileEvent {
-        kind: FileRecordKind::Create,
-        pid: 4,
-        tid: 1,
-        file_object: 0xaa01,
-        file_key: 0xbb01,
-        file_name: Some("\\Device\\HarddiskVolume3\\Program Files\\Acme\\marker.txt".into()),
-        byte_offset: None,
-        io_size: None,
-        timestamp: UtcTime(Y2030_MICROS + 1),
+    let own = std::process::id();
+    let root = own + 1;
+    let child = own + 2;
+    let other = own + 3;
+    let nt_path = |path: &str| path.replace("C:", r"\Device\HarddiskVolume3");
+    let start = |pid, parent, name, t| {
+        let start = ProcessStart {
+            pid,
+            sequence: None,
+            created: UtcTime(Y2030_MICROS + t),
+            parent_pid: parent,
+            parent_sequence: None,
+            session_id: 1,
+            flags: None,
+            elevation: None,
+            elevated: None,
+            integrity: None,
+            image_name: nt_path(name),
+            image_checksum: None,
+            time_date_stamp: None,
+            package_full_name: None,
+            package_app_id: None,
+            security_mitigations: None,
+            creator_pid: parent,
+        };
+        encode::process_start(&start, 4, 0)
     };
-    monitor.handle(&encode::file_event(&trigger_create, 8), &NoEnrichment);
+    let mut send = |raw| monitor.handle(&raw, &NoEnrichment);
+    send(start(root, 4, INSTALLER, 1));
+    send(start(child, root, CHILD, 2));
+    send(start(other, 4, CHILD, 3)); // same image as the custom action, different creator
+    send(start(own, root, CHILD, 4)); // self exclusion even inside the scoped tree
+    send(start(own + 4, 4, UNRESOLVED_ROOT, 5)); // only its lexical name matches
 
-    // 2. Now the installer starts inside the active learning window and is learned.
-    let installer_start = KernelProcessStart {
-        pid: 6100,
-        sequence: Some(1),
-        created: UtcTime(Y2030_MICROS + 10),
-        parent_pid: 4,
-        parent_sequence: Some(0),
-        session_id: 1,
-        flags: Some(0),
-        elevation: Some(Elevation::Full),
-        elevated: Some(true),
-        integrity: Some(IntegrityLevel::High),
-        image_name: "\\Device\\HarddiskVolume3\\Program Files\\Acme\\installer.exe".into(),
-        image_checksum: Some(1),
-        time_date_stamp: Some(2),
-        package_full_name: None,
-        package_app_id: None,
-        security_mitigations: Some(0),
-        creator_pid: 4,
-    };
-    monitor.handle(
-        &encode::process_start(&installer_start, 4, 0),
-        &NoEnrichment,
-    );
-
-    // 3. Installer creates, writes, and renames payload.tmp -> payload.exe.
-    monitor.handle(
-        &encode::file_event(
+    let file = |kind, pid, obj, path: Option<&str>, t, size| {
+        encode::file_event(
             &FileEvent {
-                kind: FileRecordKind::Create,
-                pid: 6100,
-                tid: 2,
-                file_object: 0xaa02,
-                file_key: 0xbb02,
-                file_name: Some(
-                    "\\Device\\HarddiskVolume3\\Program Files\\Acme\\payload.tmp".into(),
-                ),
-                byte_offset: None,
-                io_size: None,
-                timestamp: UtcTime(Y2030_MICROS + 20),
-            },
-            8,
-        ),
-        &NoEnrichment,
-    );
-    monitor.handle(
-        &encode::file_event(
-            &FileEvent {
-                kind: FileRecordKind::Write,
-                pid: 6100,
-                tid: 2,
-                file_object: 0xaa02,
-                file_key: 0xbb02,
-                file_name: None,
+                kind,
+                pid,
+                tid: 7,
+                file_object: obj,
+                file_key: 0,
+                file_name: path.map(nt_path),
                 byte_offset: Some(0),
-                io_size: Some(8192),
-                timestamp: UtcTime(Y2030_MICROS + 30),
+                io_size: Some(size),
+                timestamp: UtcTime(Y2030_MICROS + t),
             },
             8,
-        ),
-        &NoEnrichment,
-    );
-    let temp_writer = eval.last_writer(TEMP_DROP).unwrap();
+        )
+    };
+    use FileRecordKind::{Create, Delete, Rename, Write};
+    send(file(Create, root, 1, Some(MARKER), 5, 0));
+    send(file(Create, child, 2, Some(DLL), 6, 0));
+    let calls = ident.calls();
+    send(file(Write, child, 2, None, 7, 512)); // open, no trigger write yet
+    send(file(Write, own, 1, None, 8, 512));
+    send(file(Write, own + 99, 1, None, 9, 512)); // unresolved PID
+    send(file(Write, root, 1, None, 10, 0));
+    send(file(Write, child, 2, None, 11, 512));
+    assert_eq!(ident.calls(), calls);
+
+    clock.mono.store(1_000_000, Ordering::Relaxed);
+    send(file(Write, root, 1, None, 1_000_000, 10)); // opens trigger window
+    let calls = ident.calls();
+    send(file(Write, child, 2, None, 20, 512)); // delayed pre-trigger write
+    send(file(Write, other, 2, None, 1_000_001, 512));
+    assert!(!eval.last_writer(DLL).unwrap().written_by_window_process);
+    send(file(Write, own + 4, 2, None, 1_000_002, 512));
+    send(file(Write, own, 2, None, 1_000_003, 512));
+    let mut unresolved = file(Write, child, 2, None, 1_000_003, 512);
+    unresolved.header_tid += 1; // header PID cannot identify a different issuing thread
+    send(unresolved);
+    assert!(eval.last_writer(DLL).is_none());
+    send(file(Write, child, 2, None, 1_000_002, 512)); // older than unresolved activity
+    send(file(Write, child, 99, None, 1_000_004, 512)); // unmapped file object
+    assert_eq!(ident.calls(), calls);
+
+    // Process-start events fill the intake. Refusal must leave the write retryable.
+    send(file(Write, child, 2, None, 1_000_005, 512));
+    assert!(learning.items().is_empty());
+    while outlet.recv(Duration::ZERO).is_some() {}
+    send(file(Write, child, 2, None, 1_000_005, 512));
+    send(file(Write, child, 2, None, 1_000_006, 512));
+    let item = outlet.recv(Duration::ZERO).unwrap();
+    assert_eq!(item.validate(), Ok(()));
+    assert_eq!(item.event_type, EventType::LearningItem);
+    let evidence = item.learning.unwrap();
+    assert!(evidence.written_by_window_process);
+    assert_eq!(evidence.window_revision, Some(15));
     assert_eq!(
-        temp_writer.writer,
+        evidence
+            .ancestry
+            .as_slice()
+            .iter()
+            .map(|p| p.as_str())
+            .collect::<Vec<_>>(),
+        [CHILD, INSTALLER]
+    );
+    let captured = item.file.unwrap();
+    assert_eq!(captured.path_normalised.as_ref().unwrap().as_str(), DLL);
+    assert_eq!(captured.object_type, Some(ObjectType::Library));
+    assert!(captured.hashes.sha256.is_some());
+    assert_eq!(learning.items().values().copied().collect::<Vec<_>>(), [2]);
+    let writer = eval.last_writer(DLL).unwrap();
+    assert_eq!(
+        writer.writer,
         ProcessKey {
-            pid: 6100,
-            created: UtcTime(Y2030_MICROS + 10),
+            pid: child,
+            created: UtcTime(Y2030_MICROS + 2)
         }
     );
-    assert_eq!(temp_writer.writer_image.as_deref(), Some(INSTALLER));
-    assert_eq!(temp_writer.written_at, UtcTime(Y2030_MICROS + 30));
-    assert!(temp_writer.written_by_window_process);
+    assert!(writer.written_by_window_process);
 
-    // Rename moves writer provenance from TEMP_DROP to FINAL_EXE.
-    monitor.handle(
-        &encode::file_event(
-            &FileEvent {
-                kind: FileRecordKind::Rename,
-                pid: 6100,
-                tid: 2,
-                file_object: 0xaa02,
-                file_key: 0xbb02,
-                file_name: Some(
-                    "\\Device\\HarddiskVolume3\\Program Files\\Acme\\payload.exe".into(),
-                ),
-                byte_offset: None,
-                io_size: None,
-                timestamp: UtcTime(Y2030_MICROS + 40),
-            },
-            8,
-        ),
-        &NoEnrichment,
-    );
-    assert!(eval.last_writer(TEMP_DROP).is_none());
-    let final_writer = eval.last_writer(FINAL_EXE).unwrap();
-    assert_eq!(final_writer.writer.pid, 6100);
-    assert!(final_writer.written_by_window_process);
-
-    // Delete clears provenance for FINAL_EXE.
-    monitor.handle(
-        &encode::file_event(
-            &FileEvent {
-                kind: FileRecordKind::Delete,
-                pid: 6100,
-                tid: 2,
-                file_object: 0xaa02,
-                file_key: 0xbb02,
-                file_name: Some(
-                    "\\Device\\HarddiskVolume3\\Program Files\\Acme\\payload.exe".into(),
-                ),
-                byte_offset: None,
-                io_size: None,
-                timestamp: UtcTime(Y2030_MICROS + 50),
-            },
-            8,
-        ),
-        &NoEnrichment,
-    );
-    assert!(eval.last_writer(FINAL_EXE).is_none());
-    assert_eq!(eval.counters().file_events.load(Ordering::Relaxed), 5);
+    send(file(Create, child, 3, Some(DENIED), 1_000_007, 0));
+    send(file(Write, child, 3, None, 1_000_008, 512));
+    send(file(Create, child, 4, Some(TEXT), 1_000_009, 0));
+    send(file(Write, child, 4, None, 1_000_010, 512));
+    send(file(Rename, child, 2, Some(DENIED), 1_000_011, 0));
+    assert!(eval.last_writer(DLL).is_none());
+    send(file(Delete, child, 2, Some(DENIED), 1_000_012, 0));
+    assert!(eval.last_writer(DENIED).is_none());
+    send(file(Create, child, 2, Some(DLL), 1_000_013, 0));
+    send(file(Write, child, 2, None, 1_000_010, 512)); // pointer remapped since this write
+    let stop = palisade_agent::telemetry::kernel::ProcessStop {
+        pid: child,
+        sequence: None,
+        created: UtcTime(Y2030_MICROS + 2),
+        exited: UtcTime(Y2030_MICROS + 1_000_016),
+        exit_code: 0,
+        image_name: "custom-action.exe".into(),
+    };
+    send(encode::process_stop(&stop, 2, 0));
+    send(start(child, 4, CHILD, 1_000_018)); // unrelated incarnation, same PID and image
+    while outlet.recv(Duration::ZERO).is_some() {}
+    let calls = ident.calls();
+    send(file(Write, child, 2, None, 1_000_015, 512)); // stopped incarnation
+    send(file(Write, child, 2, None, 1_000_019, 512)); // current incarnation
+    assert_eq!(ident.calls(), calls);
+    let calls = ident.calls();
+    clock.mono.store(301_000_000, Ordering::Relaxed);
+    send(file(Write, root, 1, None, 301_000_000, 8)); // retry cannot extend trigger deadline
+    send(file(Write, root, 2, None, 301_000_001, 512));
+    clock.mono.store(900_000_000, Ordering::Relaxed);
+    send(file(Write, root, 2, None, 302_000_000, 512)); // signed outer deadline passed
+    assert_eq!(ident.calls(), calls);
+    assert!(outlet.recv(Duration::ZERO).is_none());
+    assert_eq!(learning.items().values().copied().collect::<Vec<_>>(), [2]);
 }
 
 #[test]

@@ -211,9 +211,8 @@ struct Window {
     /// Verified process keys belonging to the scoped installer / window
     /// process tree (roots that matched scope or fired a trigger, plus their
     /// verified descendants) for `written_by_window_process` attribution.
-    window_process_keys: BTreeSet<ProcessKey>,
-    /// Image paths of processes that fired a trigger in this window.
-    trigger_paths: BTreeSet<String>,
+    // The value permits this instance to pass its membership to descendants.
+    window_process_keys: BTreeMap<ProcessKey, bool>,
     /// Distinct learned items by SHA-256 -> observed path, for
     /// `implicit_baseline_on_enforce: seen_during_learning` (#69).
     learned_hashes: BTreeMap<String, String>,
@@ -309,6 +308,25 @@ impl LearningRecorder {
         };
     }
 
+    /// A reported name can request identity tiers early. Only a verified
+    /// process start can actually open the window in the live evaluator.
+    pub(crate) fn may_trigger_start(
+        &self,
+        view: &PolicyView<'_>,
+        image: &str,
+        variables: &PathVariables,
+    ) -> bool {
+        if view.state.mode != Mode::Learning {
+            return false;
+        }
+        let mut w = self.lock();
+        self.sync(&mut w, view);
+        w.trigger.fired_at.is_none()
+            && w.scope
+                .as_ref()
+                .is_some_and(|scope| scope.fires(TriggerEvent::ProcessStart(image), variables))
+    }
+
     /// A process started: it may fire a trigger.
     pub fn process_started(&self, view: &PolicyView<'_>, image: &str, variables: &PathVariables) {
         let mut w = self.lock();
@@ -320,7 +338,6 @@ impl LearningRecorder {
             && scope.fires(TriggerEvent::ProcessStart(image), variables)
         {
             w.trigger.fire(view.trusted_now);
-            w.trigger_paths.insert(image.to_lowercase());
         }
     }
 
@@ -333,7 +350,7 @@ impl LearningRecorder {
         view: &PolicyView<'_>,
         key: ProcessKey,
         image: &str,
-        ancestors: Option<&[String]>,
+        _ancestors: Option<&[String]>,
         ancestor_keys: &[ProcessKey],
         variables: &PathVariables,
     ) -> bool {
@@ -347,21 +364,25 @@ impl LearningRecorder {
         }
         let fired = scope.fires(TriggerEvent::ProcessStart(image), variables);
         if fired {
-            w.trigger.fire(view.trusted_now);
-            w.trigger_paths.insert(image.to_lowercase());
+            w.trigger.fire(
+                view.trusted_now
+                    .map(|now| now.min(key.created.0.div_euclid(1_000_000))),
+            );
         }
-        let in_window_tree = if scope.has_process_filter() {
-            scope.matches_process_tree(image, ancestors, variables)
+        let inherited = ancestor_keys
+            .iter()
+            .any(|k| w.window_process_keys.get(k) == Some(&true));
+        let membership = if inherited {
+            Some(true)
+        } else if scope.has_process_filter() {
+            scope.root_descendants(image, variables)
         } else {
-            fired
-                || ancestor_keys
-                    .iter()
-                    .any(|k| w.window_process_keys.contains(k))
+            fired.then_some(true)
         };
-        if in_window_tree {
-            w.window_process_keys.insert(key);
+        if let Some(descendants) = membership {
+            w.window_process_keys.insert(key, descendants);
         }
-        in_window_tree
+        membership.is_some()
     }
 
     /// A file was written: it may fire a trigger.
@@ -404,14 +425,14 @@ impl LearningRecorder {
             masquerade_score: None,
             at: write.at,
         };
-        self.record_file_write(view, write, &obs, || is_candidate(view, &obs))
+        self.record_file_write(view, write.writer_key, &obs, || is_candidate(view, &obs))
             .0
     }
 
     pub(crate) fn record_file_write(
         &self,
         view: &PolicyView<'_>,
-        write: &FileWriteObservation,
+        writer: Option<ProcessKey>,
         obs: &Observation,
         candidate: impl FnOnce() -> bool,
     ) -> (Observed, bool) {
@@ -423,35 +444,24 @@ impl LearningRecorder {
         if view.state.mode != Mode::Learning {
             return (Observed::Skipped, false);
         }
+        // Never let a missing, reused or unregistered process identity stand
+        // in for the installer, even when the supplied ancestry names it.
+        if !writer.is_some_and(|key| {
+            key.pid != std::process::id()
+                && key.created.0 <= obs.at.unix_micros()
+                && w.window_process_keys.contains_key(&key)
+        }) {
+            return (Observed::OutOfScope, false);
+        }
+        let event_secs = obs.at.unix_micros().div_euclid(1_000_000);
         if let Some(p) = &obs.facts.path
             && scope.fires(TriggerEvent::PathWrite(p.path.as_str()), &obs.variables)
         {
-            w.trigger.fire(view.trusted_now);
+            w.trigger
+                .fire(view.trusted_now.map(|now| now.min(event_secs)));
         }
-        if !w.trigger.open(&scope, view.trusted_now) {
+        if !w.trigger.open(&scope, view.trusted_now) || !w.trigger.open(&scope, Some(event_secs)) {
             return (Observed::Skipped, false);
-        }
-        // Verify that the writer is a scoped installer / window process or
-        // verified descendant; exclude unrelated concurrent writers.
-        let writer_attributed = if scope.has_process_filter() {
-            write.writer_ancestry.first().is_some_and(|writer| {
-                scope.matches_process_tree(writer, write.writer_ancestry.get(1..), &obs.variables)
-            })
-        } else {
-            write
-                .writer_key
-                .is_some_and(|k| w.window_process_keys.contains(&k))
-                || write
-                    .writer_ancestry_keys
-                    .iter()
-                    .any(|k| w.window_process_keys.contains(k))
-                || write.writer_ancestry.iter().any(|img| {
-                    let lc = img.to_lowercase();
-                    w.learned_paths.contains(&lc) || w.trigger_paths.contains(&lc)
-                })
-        };
-        if !writer_attributed {
-            return (Observed::OutOfScope, false);
         }
         if !candidate() {
             return (Observed::Skipped, false);
@@ -459,10 +469,23 @@ impl LearningRecorder {
         self.record_locked(&mut w, &scope, view, obs)
     }
 
+    /// An execution learned through the policy and scope checks may also be
+    /// the root of a write capture in a window without a process filter.
+    pub(crate) fn learned_process(&self, revision: u64, key: ProcessKey) {
+        let mut w = self.lock();
+        if w.revision == revision && w.scope.as_ref().is_some_and(|s| !s.has_process_filter()) {
+            w.window_process_keys.insert(key, true);
+        }
+    }
+
+    pub(crate) fn forget_process(&self, key: ProcessKey) {
+        self.lock().window_process_keys.remove(&key);
+    }
+
     /// Whether `key` is currently tracked as a scoped window process.
     #[must_use]
     pub fn is_window_process(&self, key: ProcessKey) -> bool {
-        self.lock().window_process_keys.contains(&key)
+        self.lock().window_process_keys.contains_key(&key)
     }
 
     /// Whether the recorder needs identity and location facts for this window.
@@ -475,6 +498,21 @@ impl LearningRecorder {
         w.scope
             .as_ref()
             .is_some_and(|s| w.trigger.open(s, view.trusted_now))
+    }
+
+    /// Both the observation and the trusted processing time must fall in the
+    /// trigger window. A delayed event cannot extend or predate the trigger.
+    pub(crate) fn open_at(&self, view: &PolicyView<'_>, at: Timestamp) -> bool {
+        if view.state.mode != Mode::Learning {
+            return false;
+        }
+        let mut w = self.lock();
+        self.sync(&mut w, view);
+        w.scope.as_ref().is_some_and(|s| {
+            w.trigger.open(s, view.trusted_now)
+                && w.trigger
+                    .open(s, Some(at.unix_micros().div_euclid(1_000_000)))
+        })
     }
 
     /// Records one execution or image load (see the module docs).
@@ -533,6 +571,9 @@ impl LearningRecorder {
         let masquerading = o
             .masquerade_score
             .is_some_and(|score| score >= MASQUERADE_THRESHOLD);
+        if masquerading && o.written_by_window_process && !scope.in_scope(&candidate) {
+            return (Observed::OutOfScope, false);
+        }
         let assessment = if masquerading {
             // Safety rule (#55, #69): refuse to learn from files or processes
             // whose masquerade score is at or above threshold.

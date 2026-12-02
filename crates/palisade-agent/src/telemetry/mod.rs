@@ -60,7 +60,6 @@ pub(crate) fn evaluating_subsystems(
     #[cfg(windows)]
     {
         use crate::platform::SystemClock;
-        use palisade_policy::facts::PathVariables;
 
         let clock: Arc<dyn palisade_core::platform::Clock + Send + Sync> = Arc::new(SystemClock);
         let identifier = Arc::new(eval::FsFileIdentifier::new(Arc::clone(&clock)));
@@ -78,10 +77,11 @@ pub(crate) fn evaluating_subsystems(
             identifier,
             clock,
             windows::volume_map(),
-            PathVariables::new(),
+            windows::learning_path_variables(),
         )
         .with_mode(mode)
-        .with_learning(learning);
+        .with_learning(learning)
+        .with_user_folders(Arc::new(crate::platform::windows::user_folder_resolver()));
         vec![Arc::new(windows::EtwProcessMonitor::new(
             Arc::new(eval::EvaluatingSink::new(Arc::new(evaluator), intake)),
             settings,

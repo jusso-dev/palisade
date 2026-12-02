@@ -582,16 +582,23 @@ impl CompiledScope {
         ancestors: Option<&[String]>,
         variables: &PathVariables,
     ) -> bool {
-        self.processes.iter().any(|(p, descendants)| {
-            if matches(p, image, variables) == Tri::Match {
-                return true;
-            }
-            if !*descendants {
-                return false;
-            }
-            ancestors
-                .is_some_and(|chain| chain.iter().any(|a| matches(p, a, variables) == Tri::Match))
-        })
+        self.root_descendants(image, variables).is_some()
+            || ancestors.is_some_and(|chain| {
+                chain
+                    .iter()
+                    .any(|a| self.root_descendants(a, variables) == Some(true))
+            })
+    }
+
+    /// For a matching root image, whether any matching process filter also
+    /// captures descendants. The agent propagates this through process keys.
+    #[must_use]
+    pub fn root_descendants(&self, image: &str, variables: &PathVariables) -> Option<bool> {
+        self.processes
+            .iter()
+            .filter(|(pattern, _)| matches(pattern, image, variables) == Tri::Match)
+            .map(|(_, descendants)| *descendants)
+            .max()
     }
 
     /// The object itself is the root process, its nearest ancestor is, or,
