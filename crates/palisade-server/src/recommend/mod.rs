@@ -41,6 +41,7 @@
 
 mod catalogue;
 pub(crate) use catalogue::select_template;
+pub mod authored;
 pub mod change;
 pub mod draft;
 pub mod explain;

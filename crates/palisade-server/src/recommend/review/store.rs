@@ -352,6 +352,18 @@ impl PgReview {
         Self { db }
     }
 
+    pub(in crate::recommend) async fn group_item(
+        &self,
+        tenant: TenantId,
+        group: Uuid7,
+        id: Uuid7,
+    ) -> Result<Option<Item>, StoreError> {
+        Ok(self
+            .read_items(tenant, Some(id), &[], None, Some(group))
+            .await?
+            .pop())
+    }
+
     /// Read a legacy item and its hold history in the same snapshot. Every
     /// review step writes its audit entries in the transaction that updates
     /// the item. A hold entry proves a manual hold even with partial history.
@@ -363,6 +375,7 @@ impl PgReview {
         id: Option<Uuid7>,
         statuses: &[Status],
         limit: Option<i64>,
+        group: Option<Uuid7>,
     ) -> Result<Vec<Item>, StoreError> {
         let names: Vec<_> = statuses.iter().map(|s| s.as_str()).collect();
         let mut tx = self.db.tenant_tx(&scope(tenant)).await?;
@@ -380,11 +393,16 @@ impl PgReview {
              FROM palisade.recommendation_item i
              WHERE ($1::uuid IS NULL OR i.id = $1)
                AND (cardinality($2::text[]) = 0 OR i.status::text = ANY ($2))
+               AND ($4::uuid IS NULL OR (
+                    i.item->'destination'->>'group' = $4::uuid::text
+                    AND EXISTS (SELECT 1 FROM palisade.computer_group g
+                                WHERE g.tenant_id=i.tenant_id AND g.id=$4)))
              ORDER BY i.created_at, i.id LIMIT $3",
         )
         .bind(id.map(uuid))
         .bind(&names)
         .bind(limit)
+        .bind(group.map(uuid))
         .fetch_all(tx.conn())
         .await?;
         tx.commit().await?;
@@ -434,6 +452,70 @@ async fn pg_auto_applied_since(
     usize::try_from(n.unwrap_or(0)).map_err(|e| StoreError::Database(e.to_string()))
 }
 
+/// Save item revisions and their append-only audit entries on the caller's transaction.
+pub(crate) async fn save_items_in(
+    tx: &mut crate::db::TenantTx,
+    tenant: TenantId,
+    items: Vec<Item>,
+    entries: Vec<AuditEntry>,
+) -> Result<Vec<Item>, StoreError> {
+    let t = uuid(tenant.0);
+    let mut saved = Vec::new();
+    for i in items {
+        let mut stored = i.clone();
+        stored.revision = 0;
+        let body = json(&stored)?;
+        let revision: Option<i64> = if i.revision == 0 {
+            sqlx::query_scalar(
+                "INSERT INTO palisade.recommendation_item
+                    (id, tenant_id, key, status, change_id, item)
+                 VALUES ($1, $2, $3, $4::palisade.review_status, $5, $6)
+                 ON CONFLICT DO NOTHING RETURNING revision",
+            )
+            .bind(uuid(i.id))
+            .bind(t)
+            .bind(&i.key)
+            .bind(i.status.as_str())
+            .bind(i.change.map(uuid))
+            .bind(&body)
+            .fetch_optional(tx.conn())
+            .await?
+        } else {
+            sqlx::query_scalar(
+                "UPDATE palisade.recommendation_item
+                 SET status = $3::palisade.review_status, change_id = $4, item = $5
+                 WHERE id = $1 AND revision = $2 RETURNING revision",
+            )
+            .bind(uuid(i.id))
+            .bind(i64::try_from(i.revision).unwrap_or(-1))
+            .bind(i.status.as_str())
+            .bind(i.change.map(uuid))
+            .bind(&body)
+            .fetch_optional(tx.conn())
+            .await?
+        };
+        let Some(rev) = revision else {
+            return Err(StoreError::Stale(i.id));
+        };
+        stored.revision = u64::try_from(rev).unwrap_or(0);
+        saved.push(stored);
+    }
+    for e in &entries {
+        sqlx::query(
+            "INSERT INTO palisade.recommendation_audit (tenant_id, item_id, at, actor, entry)
+             VALUES ($1, $2, 'epoch'::timestamptz + $3 * interval '1 microsecond', $4, $5)",
+        )
+        .bind(t)
+        .bind(uuid(e.item))
+        .bind(e.at.unix_micros())
+        .bind(&e.actor)
+        .bind(json(e)?)
+        .execute(tx.conn())
+        .await?;
+    }
+    Ok(saved)
+}
+
 impl ReviewStore for PgReview {
     fn items<'a>(
         &'a self,
@@ -445,15 +527,21 @@ impl ReviewStore for PgReview {
             None,
             statuses,
             Some(i64::try_from(MAX_LIST).unwrap_or(i64::MAX)),
+            None,
         ))
     }
 
     fn all_items(&self, tenant: TenantId) -> BoxFuture<'_, Result<Vec<Item>, StoreError>> {
-        Box::pin(self.read_items(tenant, None, &[], None))
+        Box::pin(self.read_items(tenant, None, &[], None, None))
     }
 
     fn item(&self, tenant: TenantId, id: Uuid7) -> BoxFuture<'_, Result<Option<Item>, StoreError>> {
-        Box::pin(async move { Ok(self.read_items(tenant, Some(id), &[], None).await?.pop()) })
+        Box::pin(async move {
+            Ok(self
+                .read_items(tenant, Some(id), &[], None, None)
+                .await?
+                .pop())
+        })
     }
 
     fn history(
@@ -566,60 +654,7 @@ impl ReviewStore for PgReview {
                     }
                 }
             }
-            let mut saved = Vec::new();
-            for i in step.items {
-                let mut stored = i.clone();
-                stored.revision = 0;
-                let body = json(&stored)?;
-                let revision: Option<i64> = if i.revision == 0 {
-                    sqlx::query_scalar(
-                        "INSERT INTO palisade.recommendation_item
-                            (id, tenant_id, key, status, change_id, item)
-                         VALUES ($1, $2, $3, $4::palisade.review_status, $5, $6)
-                         ON CONFLICT DO NOTHING RETURNING revision",
-                    )
-                    .bind(uuid(i.id))
-                    .bind(t)
-                    .bind(&i.key)
-                    .bind(i.status.as_str())
-                    .bind(i.change.map(uuid))
-                    .bind(&body)
-                    .fetch_optional(tx.conn())
-                    .await?
-                } else {
-                    sqlx::query_scalar(
-                        "UPDATE palisade.recommendation_item
-                         SET status = $3::palisade.review_status, change_id = $4, item = $5
-                         WHERE id = $1 AND revision = $2 RETURNING revision",
-                    )
-                    .bind(uuid(i.id))
-                    .bind(i64::try_from(i.revision).unwrap_or(-1))
-                    .bind(i.status.as_str())
-                    .bind(i.change.map(uuid))
-                    .bind(&body)
-                    .fetch_optional(tx.conn())
-                    .await?
-                };
-                let Some(rev) = revision else {
-                    tx.rollback().await?;
-                    return Err(StoreError::Stale(i.id));
-                };
-                stored.revision = u64::try_from(rev).unwrap_or(0);
-                saved.push(stored);
-            }
-            for e in &step.entries {
-                sqlx::query(
-                    "INSERT INTO palisade.recommendation_audit (tenant_id, item_id, at, actor, entry)
-                     VALUES ($1, $2, 'epoch'::timestamptz + $3 * interval '1 microsecond', $4, $5)",
-                )
-                .bind(t)
-                .bind(uuid(e.item))
-                .bind(e.at.unix_micros())
-                .bind(&e.actor)
-                .bind(json(e)?)
-                .execute(tx.conn())
-                .await?;
-            }
+            let saved = save_items_in(&mut tx, tenant, step.items, step.entries).await?;
             tx.commit().await?;
             Ok(saved)
         })

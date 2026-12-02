@@ -185,6 +185,10 @@ pub struct Item {
     pub run: Option<Uuid7>,
     /// When it entered review.
     pub created_at: Timestamp,
+    /// Revision used for a pending operator-authored match. Generated intake must
+    /// not replace that match or reuse checks computed for a different proposal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authored_from_revision: Option<u64>,
     /// The stored revision: 0 until first saved, then the database's.
     #[serde(default)]
     pub revision: u64,
@@ -279,6 +283,21 @@ pub enum Action {
     },
 }
 
+/// The exact match change proposed against one inspected revision.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MatchEdit {
+    /// Revision the operator inspected.
+    pub base_revision: u64,
+    /// Destination at the time of the proposal.
+    pub group: Uuid7,
+    /// Stable rule ID.
+    pub rule: palisade_policy::model::RuleId,
+    /// Match previously reviewed.
+    pub previous: Match,
+    /// Replacement submitted.
+    pub proposed: Match,
+}
+
 /// One entry of an item's history, for the policy change history (E10).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AuditEntry {
@@ -292,6 +311,9 @@ pub struct AuditEntry {
     pub actor: String,
     /// What.
     pub action: Action,
+    /// Body change for an authored match proposal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub match_edit: Option<Box<MatchEdit>>,
     /// Why, when given.
     pub reason: Option<String>,
     /// The status before.
@@ -395,6 +417,7 @@ fn entry(
         at,
         actor: actor.to_owned(),
         action,
+        match_edit: None,
         reason: reason.map(str::to_owned),
         from,
         to: item.status,
@@ -494,6 +517,9 @@ pub fn intake_with_settings(
         } else {
             Status::Proposed
         };
+        if prior.is_some_and(|i| i.authored_from_revision.is_some()) {
+            continue;
+        }
         match prior {
             Some(i) if matches!(i.status, Status::Proposed | Status::Held) => {
                 let mut item = i.clone();
@@ -565,6 +591,7 @@ pub fn intake_with_settings(
                     change: None,
                     run: Some(run),
                     created_at: now,
+                    authored_from_revision: None,
                     revision: 0,
                 };
                 out.entries
@@ -576,7 +603,7 @@ pub fn intake_with_settings(
     out
 }
 
-fn check_actor(actor: &str) -> Result<(), ReviewError> {
+pub(super) fn check_actor(actor: &str) -> Result<(), ReviewError> {
     let n = actor.trim().chars().count();
     if n == 0 || n > MAX_ACTOR_CHARS || actor.chars().any(char::is_control) {
         return Err(ReviewError::Actor);

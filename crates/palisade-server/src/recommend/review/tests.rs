@@ -131,6 +131,26 @@ fn intake_proposes_new_recommendations_and_holds_held_ones() {
 }
 
 #[test]
+fn regeneration_preserves_pending_authored_matches_and_their_audit_revision() {
+    let recommendations = recs();
+    let mut pending = items(vec![block()]).remove(0);
+    pending.authored_from_revision = Some(1);
+    pending.revision = 2;
+    pending.simulation = None;
+    let checked = checked(&recommendations[..1], vec![]);
+    assert_eq!(pending.key, checked[0].recommendation.key);
+    let refreshed = intake(
+        std::slice::from_ref(&pending),
+        &checked,
+        uuid(901),
+        at(21),
+        &mut ids(),
+    );
+    assert!(refreshed.items.is_empty());
+    assert!(refreshed.entries.is_empty());
+}
+
+#[test]
 fn a_blocked_item_can_never_be_approved() {
     let mut i = items(vec![block()]).remove(0);
     let e = act(&mut i, Action::Approve, "ann", None, at(20)).unwrap_err();

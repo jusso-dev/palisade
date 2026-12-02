@@ -1337,9 +1337,26 @@ The review library checks authored rule replacements for G003 and clears prior
 approvals. Safe ancestor trust still requires a human approval. Moving an
 approved item reopens review and clears its destination-specific replay. An
 older ancestor proposal with an approved status and no human approval record
-cannot enter a draft. The authenticated recommendation edit endpoint accepts
-rule names, review dates and destinations only. Approval on the authenticated
-API requires a reviewer identity on the verified token.
+cannot enter a draft. Approval on the authenticated recommendation API requires
+a reviewer identity on the verified token.
+
+With PostgreSQL configured, the production admin listener exposes
+`GET` and `POST /api/v1/groups/{group}/recommendations/{item}/rules/{rule}`.
+GET returns the stored rule and item revision. POST accepts `base_revision`
+and a replacement inline `match`. The token supplies the tenant and actor.
+Use `recommend:group_read:{group}` or `recommend:group_write:{group}` for one
+group, or `recommend:read` or `recommend:write` for the tenant. The writer
+can read before editing. Global destinations require a tenant grant.
+
+The server validates the proposed rules and runs rule-text guardrails using
+the destination profile. It clears approvals and replay and stores the old and
+proposed matches in the append-only audit under the same transaction. A stale
+revision returns 409. A G016 block keeps the proposal in review until a
+production evaluator can recompute coverage, contextual guardrails and replay
+for the exact authored revision. Generated recommendation runs preserve it.
+The PostgreSQL test `authored_match::propose_match_is_scoped_revision_checked_and_atomic`
+covers destination settings, scope checks, concurrent submissions and rollback
+when the audit insert fails.
 
 The production group Enforce endpoint requires a tenant or destination-group
 publish grant and readiness evidence bound to the signed base. It preserves

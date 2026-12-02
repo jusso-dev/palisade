@@ -158,6 +158,14 @@ impl ProductionEnrol {
             .with_routes(ListenerKind::Agent, self.service.agent_routes());
         if let DeviceStore::Postgres(pg) = &self.service.store {
             server = server
+                .with_routes(
+                    ListenerKind::Admin,
+                    crate::recommend::authored::routes(
+                        pg.db.clone(),
+                        self.tokens.clone(),
+                        Arc::clone(&self.service.clock),
+                    ),
+                )
                 .with_drift_worker(crate::baseline::scheduled::Worker {
                     db: pg.db.clone(),
                     clock: Arc::clone(&self.service.clock),
