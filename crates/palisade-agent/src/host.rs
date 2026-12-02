@@ -308,7 +308,7 @@ impl Subsystem for ConfigSubsystem {
 /// The service and console select the platform inventory in [`agent_supervisor_with`].
 pub fn builtin_subsystems(loaded: &LoadedConfig) -> Vec<Arc<dyn Subsystem>> {
     let inventory = InventorySubsystem::new(Default::default(), Arc::new(NoVolumes));
-    with_events(loaded, None, inventory, false)
+    with_events(loaded, None, inventory, false, None)
 }
 
 /// The service and console use the platform inventory and attach the OS monitor
@@ -318,6 +318,7 @@ fn with_events(
     spool_dir: Option<std::path::PathBuf>,
     inventory: InventorySubsystem,
     monitor_os: bool,
+    guard: Option<Arc<crate::tamper::Guard>>,
 ) -> Vec<Arc<dyn Subsystem>> {
     let config = Arc::new(ConfigSubsystem::new(loaded.clone()));
     let clock = Arc::new(ClockMonitor::new(SystemClock));
@@ -454,6 +455,10 @@ fn with_events(
                     let _ = server_time_tx.send(Some(ts));
                 }))
                 .nudged_by(nudge);
+            let comms = match guard {
+                Some(g) => comms.with_guard(g),
+                None => comms,
+            };
             #[cfg(windows)]
             let comms = comms.with_native(native);
             subsystems.push(Arc::new(comms));
@@ -585,11 +590,29 @@ pub fn agent_supervisor_with(
     loaded: &LoadedConfig,
     extra: Vec<Arc<dyn Subsystem>>,
 ) -> Result<Supervisor, SupervisorError> {
+    agent_supervisor_with_guard(loaded, extra, None)
+}
+
+/// [`agent_supervisor_with`], also wiring the concrete break-glass tamper
+/// [`crate::tamper::Guard`] into [`crate::comms::subsystem::CommsSubsystem`]
+/// so check-ins anchor trusted time, propagate unlock revocations, apply remote
+/// CLI lockout resets, and verify signed release commands (#222).
+pub fn agent_supervisor_with_guard(
+    loaded: &LoadedConfig,
+    extra: Vec<Arc<dyn Subsystem>>,
+    guard: Option<Arc<crate::tamper::Guard>>,
+) -> Result<Supervisor, SupervisorError> {
     let spool_dir = crate::pipeline::subsystem::spool_dir().unwrap_or_else(|e| {
         tracing::error!(error = %e, "no spool directory; events are kept in memory");
         None
     });
-    let mut subsystems = with_events(loaded, spool_dir, InventorySubsystem::for_platform(), true);
+    let mut subsystems = with_events(
+        loaded,
+        spool_dir,
+        InventorySubsystem::for_platform(),
+        true,
+        guard,
+    );
     subsystems.extend(extra);
     supervisor_with(subsystems, loaded, boot::current())
 }
@@ -684,6 +707,7 @@ pub fn prepare(args: &Args) -> Result<LoadedConfig, ExitCode> {
                 open_log_file(loaded.config.log_files),
             );
             install_panic_hook();
+            crate::tamper::memory::harden_process_crash_dumps();
             Ok(loaded)
         }
         Err(e) => {

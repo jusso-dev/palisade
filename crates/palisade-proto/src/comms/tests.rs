@@ -143,6 +143,8 @@ fn check_in_round_trips_and_the_interval_is_clamped() {
         update_report: None,
         smbios_uuid: None,
         macs: BoundedVec::default(),
+        confirmed_cli_lockout_reset: None,
+        confirmed_release_nonce: None,
     };
     let json = serde_json::to_string(&check_in).unwrap();
     assert!(!json.contains("\"mode\""), "{json}");
@@ -184,6 +186,8 @@ fn check_in_round_trips_and_the_interval_is_clamped() {
         update_offer: None,
         revocation_version: 0,
         quarantined: false,
+        cli_lockout_reset_id: None,
+        release_command: None,
     };
     assert_eq!(reply.interval_s(), MIN_CHECKIN_INTERVAL_S);
     reply.next_checkin_s = u32::MAX;
@@ -645,6 +649,8 @@ fn renew_request_signs_opens_and_separates_domains() {
         update_offer: None,
         revocation_version: 0,
         quarantined: false,
+        cli_lockout_reset_id: None,
+        release_command: None,
     };
     let raw = serde_json::to_string(&resp).unwrap();
     assert!(raw.contains("revoked_unlock_nonces"), "{raw}");
@@ -679,6 +685,8 @@ fn check_in_update_fields_round_trip_and_omit_when_none() {
         }),
         smbios_uuid: None,
         macs: BoundedVec::default(),
+        confirmed_cli_lockout_reset: None,
+        confirmed_release_nonce: None,
     };
     let raw = serde_json::to_string(&ci).unwrap();
     assert!(raw.contains("\"arch\":\"aarch64\""), "{raw}");
@@ -700,6 +708,8 @@ fn check_in_update_fields_round_trip_and_omit_when_none() {
         }),
         revocation_version: 3,
         quarantined: true,
+        cli_lockout_reset_id: None,
+        release_command: None,
     };
     let raw = serde_json::to_string(&resp).unwrap();
     assert!(raw.contains("\"update_offer\""), "{raw}");

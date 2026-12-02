@@ -1274,25 +1274,38 @@ async fn check_in(
         quarantined = device.quarantined,
         "check-in"
     );
-    let revoked_unlock_nonces = if let Some(unlock) = svc.unlock.get() {
-        let confirmed: Vec<[u8; 16]> = report
-            .confirmed_unlock_revocations
-            .iter()
-            .filter_map(|b| <[u8; 16]>::try_from(b.as_bytes()).ok())
-            .collect();
-        if !confirmed.is_empty() {
-            let _ = unlock.confirm_revocations(device.tenant, device.device, &confirmed);
-        }
-        let pending: Vec<Base64<16>> = unlock
-            .pending_revocations(device.tenant, device.device)
-            .into_iter()
-            .take(comms::MAX_UNLOCK_REVOCATIONS)
-            .filter_map(|n| Base64::new(n.to_vec()).ok())
-            .collect();
-        BoundedVec::new(pending).unwrap_or_default()
-    } else {
-        BoundedVec::default()
-    };
+    let (revoked_unlock_nonces, cli_lockout_reset_id, release_command) =
+        if let Some(unlock) = svc.unlock.get() {
+            let confirmed: Vec<[u8; 16]> = report
+                .confirmed_unlock_revocations
+                .iter()
+                .filter_map(|b| <[u8; 16]>::try_from(b.as_bytes()).ok())
+                .collect();
+            if !confirmed.is_empty() {
+                let _ = unlock.confirm_revocations(device.tenant, device.device, &confirmed);
+            }
+            if let Some(reset_id) = report.confirmed_cli_lockout_reset {
+                let _ = unlock.confirm_cli_lockout_reset(device.tenant, device.device, reset_id);
+            }
+            if let Some(nonce_b64) = &report.confirmed_release_nonce
+                && let Ok(nonce) = <[u8; 16]>::try_from(nonce_b64.as_bytes())
+            {
+                let _ = unlock.confirm_release_command(device.tenant, device.device, &nonce);
+            }
+            let pending: Vec<Base64<16>> = unlock
+                .pending_revocations(device.tenant, device.device)
+                .into_iter()
+                .take(comms::MAX_UNLOCK_REVOCATIONS)
+                .filter_map(|n| Base64::new(n.to_vec()).ok())
+                .collect();
+            let reset = unlock.pending_cli_lockout_reset(device.tenant, device.device);
+            let release = unlock
+                .pending_release_command(device.tenant, device.device)
+                .and_then(|bytes| Base64::new(bytes).ok());
+            (BoundedVec::new(pending).unwrap_or_default(), reset, release)
+        } else {
+            (BoundedVec::default(), None, None)
+        };
     let update_offer = if let Some(updates) = svc.updates.get() {
         let ctx = report
             .arch
@@ -1372,6 +1385,8 @@ async fn check_in(
         update_offer,
         revocation_version,
         quarantined: device.quarantined,
+        cli_lockout_reset_id,
+        release_command,
     });
     response
         .headers_mut()

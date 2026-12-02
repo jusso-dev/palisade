@@ -87,6 +87,9 @@ enum Command {
         /// What the token allows: `stop`, `uninstall`, ... (comma-separated).
         #[arg(long, value_delimiter = ',', required = true)]
         op: Vec<String>,
+        /// Also render a deterministic Unicode QR code for offline scanning.
+        #[arg(long)]
+        qr: bool,
     },
 }
 
@@ -277,7 +280,12 @@ pub fn run() -> ExitCode {
             Ok(ExitCode::SUCCESS)
         }),
         Command::DevServer(args) => dev_server(&args),
-        Command::DevUnlock { dir, device, op } => dev_unlock(&dir, &device, &op),
+        Command::DevUnlock {
+            dir,
+            device,
+            op,
+            qr,
+        } => dev_unlock(&dir, &device, &op, qr),
     }
 }
 
@@ -296,9 +304,10 @@ fn catalogue_source(source: &Path, build: bool) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-fn dev_unlock(dir: &Path, device: &str, ops: &[String]) -> ExitCode {
+fn dev_unlock(dir: &Path, device: &str, ops: &[String], qr: bool) -> ExitCode {
     use palisade_proto::events::{HostId, Uuid7};
     use palisade_proto::pki::Clock as _;
+    use palisade_proto::pki::qr::QrCode;
     use palisade_proto::pki::unlock::{Operation, Operations};
     let Ok(device) = device.parse::<Uuid7>() else {
         eprintln!("error: --device must be a device ID (a UUIDv7)");
@@ -306,8 +315,8 @@ fn dev_unlock(dir: &Path, device: &str, ops: &[String]) -> ExitCode {
     };
     let mut parsed = Vec::new();
     for name in ops {
-        match Operation::ALL.iter().find(|o| o.label() == name.trim()) {
-            Some(op) => parsed.push(*op),
+        match Operation::from_label(name.trim()) {
+            Some(op) => parsed.push(op),
             None => {
                 eprintln!("error: no operation `{name}`");
                 return ExitCode::from(EXIT_CONFIG);
@@ -322,6 +331,18 @@ fn dev_unlock(dir: &Path, device: &str, ops: &[String]) -> ExitCode {
     match crate::enrol::dev::issue_unlock(dir, HostId(device), ops, now) {
         Ok(token) => {
             println!("{token}");
+            if qr {
+                match QrCode::encode_text(&token) {
+                    Ok(code) => {
+                        println!();
+                        print!("{}", code.render_unicode(false));
+                    }
+                    Err(e) => {
+                        eprintln!("error: cannot render QR code: {e}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+            }
             ExitCode::SUCCESS
         }
         Err(e) => {

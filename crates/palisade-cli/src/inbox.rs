@@ -4,8 +4,8 @@ use palisade_proto::events::Uuid7;
 use palisade_proto::secrets::token::{MAX_TOKEN_LEN, ParsedToken};
 use std::collections::BTreeMap;
 use std::fs::File;
-use std::io::{Read as _, Write as _};
-use std::path::PathBuf;
+use std::io::{self, Read as _, Write as _};
+use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use zeroize::Zeroizing;
 
@@ -14,7 +14,7 @@ pub struct Inbox {
     /// HTTPS origin of the admin listener.
     #[arg(long, default_value = "https://localhost:8443", global = true)]
     server: String,
-    /// Private file containing the operator's bearer token.
+    /// Private file containing the operator's bearer token, or - to read from stdin.
     #[arg(long)]
     token_file: PathBuf,
     /// PEM CA for a private admin listener. Defaults to system trust.
@@ -126,18 +126,8 @@ impl Inbox {
         {
             return Err("invalid admin HTTPS origin".into());
         }
-        let mut token = Zeroizing::new(String::new());
-        File::open(&self.token_file)
-            .and_then(|file| {
-                file.take((MAX_TOKEN_LEN + 3) as u64)
-                    .read_to_string(&mut token)
-            })
-            .map_err(|e| format!("cannot read the token file: {e}"))?;
-        if token.len() > MAX_TOKEN_LEN + 2 {
-            return Err("invalid admin token file".into());
-        }
-        let token = token.trim_end_matches(['\r', '\n']);
-        ParsedToken::parse(token).map_err(|e| e.to_string())?;
+        let token = read_token(&self.token_file, io::stdin().lock())?;
+        let token = token.as_str();
 
         let mut curl = Command::new("curl");
         curl.args([
@@ -255,5 +245,94 @@ impl Inbox {
                 ExitCode::FAILURE
             }
         }
+    }
+}
+
+/// Reads and validates an admin bearer token from a private file (enforcing
+/// regular-file and owner-only permissions on Unix) or from `stdin` when
+/// `path` is `"-"` (#227). Never echoes any part of the token in errors.
+fn read_token(path: &Path, stdin: impl io::Read) -> Result<Zeroizing<String>, String> {
+    let mut token = Zeroizing::new(String::new());
+    if path == Path::new("-") {
+        stdin
+            .take((MAX_TOKEN_LEN + 3) as u64)
+            .read_to_string(&mut token)
+            .map_err(|e| format!("cannot read the token from stdin: {e}"))?;
+    } else {
+        let file = File::open(path).map_err(|e| format!("cannot read the token file: {e}"))?;
+        let meta = file
+            .metadata()
+            .map_err(|e| format!("cannot inspect the token file: {e}"))?;
+        if !meta.is_file() {
+            return Err("token file is not a regular file".into());
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = meta.permissions().mode() & 0o777;
+            if mode & 0o077 != 0 {
+                return Err(format!(
+                    "token file {} has mode {mode:04o}, which lets the group or others read it; restrict it to the owner (chmod 600)",
+                    path.display()
+                ));
+            }
+        }
+        file.take((MAX_TOKEN_LEN + 3) as u64)
+            .read_to_string(&mut token)
+            .map_err(|e| format!("cannot read the token file: {e}"))?;
+    }
+    if token.len() > MAX_TOKEN_LEN + 2 {
+        return Err("invalid admin token".into());
+    }
+    while token.ends_with(['\r', '\n']) {
+        token.pop();
+    }
+    ParsedToken::parse(token.as_str()).map_err(|e| e.to_string())?;
+    Ok(token)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use palisade_proto::secrets::token::GeneratedToken;
+
+    #[test]
+    fn reads_valid_token_from_stdin_and_never_leaks_on_error() {
+        let generated = GeneratedToken::generate("prod").unwrap();
+        let input = format!("{}\r\n", generated.expose_secret());
+        let read = read_token(Path::new("-"), input.as_bytes()).unwrap();
+        assert_eq!(read.as_str(), generated.expose_secret());
+
+        let bad_canary = "canary-malformed-token-secret-9999999999";
+        let err = read_token(Path::new("-"), bad_canary.as_bytes()).unwrap_err();
+        assert!(!err.contains("canary"), "{err}");
+
+        let huge = "a".repeat(MAX_TOKEN_LEN + 32);
+        let err = read_token(Path::new("-"), huge.as_bytes()).unwrap_err();
+        assert!(!err.contains("aaaa"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn refuses_group_or_world_readable_token_file() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let generated = GeneratedToken::generate("dev").unwrap();
+        let dir = std::env::temp_dir().join(format!("pal-inbox-token-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("token");
+        std::fs::write(&path, format!("{}\n", generated.expose_secret())).unwrap();
+
+        for mode in [0o644, 0o640, 0o604] {
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+            let err = read_token(&path, io::empty()).unwrap_err();
+            assert!(err.contains("chmod 600"), "{err}");
+            assert!(!err.contains(generated.expose_secret()), "{err}");
+        }
+
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let ok = read_token(&path, io::empty()).unwrap();
+        assert_eq!(ok.as_str(), generated.expose_secret());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

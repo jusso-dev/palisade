@@ -242,6 +242,78 @@
         }
       ]
     },
+    "BreakGlassSettings": {
+      "additionalProperties": false,
+      "description": "Break-glass unlock settings delivered in a signed policy bundle (#222).\n\nPlaintext secrets are never stored in policy documents: `stopcode_hash` and\n`cli_password_hash` must be self-describing Argon2id PHC strings (or legacy\nPBKDF2 hashes).",
+      "properties": {
+        "cli_lockout_duration_secs": {
+          "default": 1800,
+          "description": "Base lockout duration in seconds once the threshold is reached (default 1800).",
+          "format": "uint32",
+          "maximum": 86400,
+          "minimum": 60,
+          "type": "integer"
+        },
+        "cli_lockout_progressive": {
+          "default": true,
+          "description": "Double the lockout duration on each consecutive lockout without a\nsuccessful authentication or remote admin unlock (capped at 24 hours).",
+          "type": "boolean"
+        },
+        "cli_lockout_threshold": {
+          "default": 3,
+          "description": "Failed CLI authentication attempts within [`Self::cli_lockout_window_secs`]\nbefore local CLI lockout triggers (default 3).",
+          "format": "uint32",
+          "maximum": 100,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "cli_lockout_window_secs": {
+          "default": 1800,
+          "description": "Sliding window in seconds for counting failed CLI attempts (default 1800).",
+          "format": "uint32",
+          "maximum": 86400,
+          "minimum": 60,
+          "type": "integer"
+        },
+        "cli_password_hash": {
+          "description": "Salted Argon2id (or legacy PBKDF2) hash of the local CLI password\n(Mechanism D). Plaintext values fail validation.",
+          "maxLength": 256,
+          "minLength": 1,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "daily_code_enabled": {
+          "default": false,
+          "description": "Enable per-device offline rotating daily codes (Mechanism C).",
+          "type": "boolean"
+        },
+        "daily_code_tolerance_days": {
+          "default": 1,
+          "description": "Calendar-day skew tolerance (`0..=1` days) for daily code verification.",
+          "format": "uint8",
+          "maximum": 1,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "stopcode_enabled": {
+          "default": false,
+          "description": "Enable the per-group static stop/uninstall secret (Mechanism B). Off by\ndefault because signed per-device tokens are preferred (#222).",
+          "type": "boolean"
+        },
+        "stopcode_hash": {
+          "description": "Salted Argon2id (or legacy PBKDF2) hash of the per-group stop/uninstall\nsecret (Mechanism B). Plaintext values fail validation.",
+          "maxLength": 256,
+          "minLength": 1,
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
     "Cadence": {
       "description": "When the agent refreshes a probed fact (#33, #329). The result is cached\nin the context until then.",
       "oneOf": [
@@ -3301,6 +3373,17 @@
           "description": "Accept keys in `advanced` that the registry does not know.",
           "type": "boolean"
         },
+        "break_glass": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/BreakGlassSettings"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Optional break-glass unlock configuration delivered in policy (#222)."
+        },
         "capture_command_line": {
           "default": false,
           "description": "Whether the agent records process command lines. Off by default for\nprivacy (#18).",
@@ -3466,6 +3549,28 @@
           "$ref": "#/$defs/TimeZoneBasis",
           "default": "device_local",
           "description": "Which clock schedules use, unless a schedule sets its own (#38)."
+        },
+        "ui": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/UiSettings"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Optional endpoint UI presentation settings (#222 `ui.hide_uninstall`)."
+        },
+        "uninstall": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/UninstallSettings"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Optional uninstall policy settings (#222 `uninstall.allow_without_token_when_unmanaged`)."
         }
       },
       "type": "object"
@@ -4796,6 +4901,30 @@
           "type": "string"
         }
       ]
+    },
+    "UiSettings": {
+      "additionalProperties": false,
+      "description": "User-interface presentation settings on the endpoint (#222).",
+      "properties": {
+        "hide_uninstall": {
+          "default": false,
+          "description": "Hide the Palisade uninstall entry in Windows Programs and Features by\nsetting `NoRemove` and `NoModify` on its Add/Remove Programs key (#222).",
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
+    "UninstallSettings": {
+      "additionalProperties": false,
+      "description": "Uninstall policy settings on the endpoint (#222).",
+      "properties": {
+        "allow_without_token_when_unmanaged": {
+          "default": false,
+          "description": "Allow clean uninstallation without an unlock token once the device has\nbeen moved to the `unmanaged` group and has received a server-signed\n`release` command (#222).",
+          "type": "boolean"
+        }
+      },
+      "type": "object"
     },
     "UnknownAs": {
       "description": "How a deny rule treats a result it cannot decide (#32, #35).",

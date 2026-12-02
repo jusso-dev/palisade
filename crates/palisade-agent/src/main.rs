@@ -74,6 +74,7 @@ fn main() -> ExitCode {
 /// `--unlock-stop` / `--unlock-uninstall`: redeem an unlock token (#222).
 #[cfg(windows)]
 fn unlock(args: &cli::Args, op: palisade_proto::pki::unlock::Operation) -> ExitCode {
+    palisade_agent::tamper::memory::harden_process_crash_dumps();
     match &args.unlock_token {
         Some(token) => palisade_agent::tamper::windows::run_unlock(op, token),
         None => ExitCode::from(2),
@@ -505,6 +506,7 @@ fn support_bundle(args: &cli::Args) -> ExitCode {
 /// `--stash-enroll-token=<token>`: the installer stores the token.
 #[cfg(windows)]
 fn stash(args: &cli::Args) -> ExitCode {
+    palisade_agent::tamper::memory::harden_process_crash_dumps();
     match &args.enroll_token {
         Some(token) => palisade_agent::bootstrap::run_stash(token),
         None => ExitCode::from(2),

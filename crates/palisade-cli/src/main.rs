@@ -14,6 +14,7 @@ mod inbox;
 mod os_ids;
 mod output;
 mod scan;
+mod unlock;
 mod update;
 
 /// Palisade command-line tool.
@@ -59,6 +60,11 @@ enum Command {
     Update {
         #[command(subcommand)]
         command: update::Command,
+    },
+    /// Offline break-glass unlock utilities (QR code rendering and secret hashing).
+    Unlock {
+        #[command(subcommand)]
+        command: unlock::Command,
     },
 }
 
@@ -192,5 +198,80 @@ fn main() -> ExitCode {
         Command::Inbox(args) => args.run(),
         Command::Scan(args) => scan::run(args),
         Command::Update { command } => update::run(command),
+        Command::Unlock { command } => unlock::run(command),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::CommandFactory as _;
+
+    /// Enforces #227: `pal` must never accept raw secrets as CLI flags
+    /// (secrets must come from stdin, a private `--*-file`, or environment).
+    #[test]
+    fn cli_never_accepts_raw_secret_flags() {
+        const SECRET_SEGMENTS: &[&str] = &[
+            "password",
+            "passwd",
+            "passphrase",
+            "secret",
+            "token",
+            "credential",
+            "credentials",
+            "apikey",
+            "stopcode",
+            "regcode",
+            "pepper",
+        ];
+
+        fn check_cmd(cmd: &clap::Command, path: &str) {
+            for arg in cmd.get_arguments() {
+                let names: Vec<&str> = arg
+                    .get_long_and_visible_aliases()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .chain(std::iter::once(arg.get_id().as_str()))
+                    .collect();
+                for name in names {
+                    let lower = name.to_ascii_lowercase();
+                    let segments: Vec<&str> =
+                        lower.split(['-', '_']).filter(|s| !s.is_empty()).collect();
+                    let is_safe_source = matches!(
+                        segments.last().copied(),
+                        Some("file" | "path" | "stdin" | "env")
+                    );
+                    let has_secret_segment = segments.iter().any(|s| SECRET_SEGMENTS.contains(s));
+                    assert!(
+                        !has_secret_segment || is_safe_source,
+                        "CLI command `{path}` defines raw secret argument `--{name}` (#227); use `--*-file`, stdin, or env instead"
+                    );
+                }
+            }
+            for sub in cmd.get_subcommands() {
+                check_cmd(sub, &format!("{path} {}", sub.get_name()));
+            }
+        }
+
+        let cmd = Cli::command();
+        check_cmd(&cmd, "pal");
+
+        // Raw secret flags like `--token` or `--password` must be rejected.
+        for rejected in [
+            &[
+                "pal",
+                "inbox",
+                "--token",
+                "pal_prod_12345678_secret",
+                "list",
+            ][..],
+            &["pal", "inbox", "--password", "hunter2", "list"][..],
+            &["pal", "update", "sign", ".", "--secret", "raw"][..],
+        ] {
+            assert!(
+                Cli::try_parse_from(rejected).is_err(),
+                "accepted raw secret CLI args: {rejected:?}"
+            );
+        }
     }
 }

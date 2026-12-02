@@ -101,6 +101,12 @@ pub struct CheckInReport {
     pub arch: ::core::option::Option<::prost::alloc::string::String>,
     #[prost(message, optional, tag = "16")]
     pub update_report: ::core::option::Option<UpdateReport>,
+    #[prost(string, optional, tag = "17")]
+    pub confirmed_cli_lockout_reset: ::core::option::Option<
+        ::prost::alloc::string::String,
+    >,
+    #[prost(string, optional, tag = "18")]
+    pub confirmed_release_nonce: ::core::option::Option<::prost::alloc::string::String>,
 }
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -248,6 +254,10 @@ pub struct CheckInReply {
     pub revoked_unlock_nonces: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
     #[prost(message, optional, tag = "8")]
     pub update_offer: ::core::option::Option<UpdateOffer>,
+    #[prost(string, optional, tag = "9")]
+    pub cli_lockout_reset_id: ::core::option::Option<::prost::alloc::string::String>,
+    #[prost(string, optional, tag = "10")]
+    pub release_command: ::core::option::Option<::prost::alloc::string::String>,
 }
 /// The validated repository command union from the JSON contract. Required
 /// fields depend on the type and are checked before dispatch on both transports.

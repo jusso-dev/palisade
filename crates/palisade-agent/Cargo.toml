@@ -106,6 +106,8 @@ windows-sys = { workspace = true, features = [
     "Win32_System_IO",
     # The process monitor's ETW session (#59).
     "Win32_System_Diagnostics_Etw",
+    # Exclude the agent executable from Windows Error Reporting crash dumps (#227).
+    "Win32_System_ErrorReporting",
     "Win32_System_EventLog",
     "Win32_System_SystemInformation",
     # The resource governor's battery state (#65).

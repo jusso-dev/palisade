@@ -284,7 +284,7 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    const TOKEN: &str = "pal_prod_AbCd1234_Q9w8E7r6T5y4U3i2O1p0AsDfGhJkL";
+    const TOKEN: &str = "pal_prod_AbCd1234_Q9w8E7r6T5y4U3i2O1p0AsDfGhJkL"; // gitleaks:allow
 
     #[test]
     fn sensitive_names() {
@@ -374,12 +374,12 @@ mod tests {
 
     #[test]
     fn pem_private_keys_lose_their_body() {
-        let pem = "a -----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMG\n-----END PRIVATE KEY----- b";
+        let pem = "a -----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMG\n-----END PRIVATE KEY----- b"; // gitleaks:allow
         assert_eq!(
             redact_text(pem),
             "a -----BEGIN PRIVATE KEY-----[REDACTED]-----END PRIVATE KEY----- b"
         );
-        let ec = "-----BEGIN EC PRIVATE KEY-----MHcCAQEE";
+        let ec = "-----BEGIN EC PRIVATE KEY-----MHcCAQEE"; // gitleaks:allow
         assert_eq!(redact_text(ec), "-----BEGIN EC PRIVATE KEY-----[REDACTED]");
         let cert = "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----";
         assert_eq!(redact_text(cert), cert);

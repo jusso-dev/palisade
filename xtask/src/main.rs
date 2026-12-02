@@ -30,6 +30,7 @@ mod os_corpus;
 mod release;
 mod report;
 mod sbom;
+mod secrets;
 mod supply_chain;
 mod testdata;
 mod threat_coverage;
@@ -162,6 +163,7 @@ fn main() -> ExitCode {
         C::CheckFuzzLocks => check("check-fuzz-locks", check_fuzz_locks),
         C::CheckTestdata => check("check-testdata", check_testdata),
         C::CheckManifests => check("check-manifests", check_manifests),
+        C::CheckSecrets => check("check-secrets", check_secrets),
         C::CheckSupplyChain => check("check-supply-chain", check_supply_chain),
         C::CheckUnsafe => check("check-unsafe", check_unsafe),
         C::Dist(args) => match args.command {
@@ -1149,6 +1151,12 @@ fn check_banned_terms(root: &Path) -> Result<Vec<String>, String> {
         .map_err(|errors| errors.join("\n"))?;
     let (files, mut violations) = unsafe_code::repository_files(root)?;
     violations.extend(banned_terms::check(root, &files, &list)?);
+    Ok(violations)
+}
+
+fn check_secrets(root: &Path) -> Result<Vec<String>, String> {
+    let (files, mut violations) = unsafe_code::repository_files(root)?;
+    violations.extend(secrets::check(root, &files)?);
     Ok(violations)
 }
 

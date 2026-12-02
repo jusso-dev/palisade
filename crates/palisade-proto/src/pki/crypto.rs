@@ -128,6 +128,25 @@ pub(crate) fn pbkdf2_hmac_sha256(
     );
 }
 
+/// Derives a 32-byte digest from `passphrase` and `salt` using Argon2id v19
+/// (RFC 9106) with the given memory cost in KiB, time cost (iterations), and
+/// parallelism (lanes).
+pub(crate) fn argon2id_derive(
+    passphrase: &[u8],
+    salt: &[u8],
+    memory_kib: u32,
+    iterations: u32,
+    parallelism: u32,
+    out: &mut [u8; 32],
+) -> Result<(), CryptoError> {
+    let params = argon2::Params::new(memory_kib, iterations, parallelism, Some(out.len()))
+        .map_err(|_| CryptoError("invalid argon2id parameters"))?;
+    let hasher = argon2::Argon2::new(argon2::Algorithm::Argon2id, argon2::Version::V0x13, params);
+    hasher
+        .hash_password_into(passphrase, salt, out)
+        .map_err(|_| CryptoError("argon2id derivation failed"))
+}
+
 /// Compares two byte slices in constant time via HMAC-SHA-256 under a
 /// per-process random key (`ring::hmac::verify`).
 pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {

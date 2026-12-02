@@ -26,6 +26,7 @@
 <!-- generated:start -->
 - [Policy reference](reference/generated/policy/index.md)
     - [Action](reference/generated/policy/action.md)
+    - [BreakGlassSettings](reference/generated/policy/break-glass-settings.md)
     - [ClientFilter](reference/generated/policy/client-filter.md)
     - [CloudObject](reference/generated/policy/cloud-object.md)
     - [CommsEndpoint](reference/generated/policy/comms-endpoint.md)
@@ -70,6 +71,8 @@
     - [SessionFilter](reference/generated/policy/session-filter.md)
     - [SignerOptions](reference/generated/policy/signer-options.md)
     - [Value types](reference/generated/policy/types.md)
+    - [UiSettings](reference/generated/policy/ui-settings.md)
+    - [UninstallSettings](reference/generated/policy/uninstall-settings.md)
     - [UnknownPolicy](reference/generated/policy/unknown-policy.md)
     - [Window](reference/generated/policy/window.md)
 - [Event reference](reference/generated/events/index.md)

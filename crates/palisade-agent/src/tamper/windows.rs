@@ -30,15 +30,20 @@ fn data_dir() -> Option<PathBuf> {
     crate::comms::data_dir(|k| std::env::var(k).ok()).ok()
 }
 
-/// The guard and its subsystem for the service, if the device is enrolled.
-/// `None` (with the reason logged) means tamper protection is off: there
-/// is no trust set to verify an unlock token against.
+/// The guard, its optional concrete handle (for comms check-in anchoring and
+/// revocation persistence), and its subsystem for the service, if the device is
+/// enrolled. `None` (with the reason logged) means tamper protection is off:
+/// there is no trust set to verify an unlock token against.
 ///
 /// An identity that exists but cannot be read is not "not enrolled": the
 /// guard is built locked anyway, with no initial floor, so `STOP` stays
 /// closed (fail closed); a token cannot be verified until the identity is
 /// repaired.
-pub fn service_guard() -> Option<(Arc<dyn TamperGuard>, Option<GuardSubsystem>)> {
+pub fn service_guard() -> Option<(
+    Arc<dyn TamperGuard>,
+    Option<Arc<Guard>>,
+    Option<GuardSubsystem>,
+)> {
     let dir = data_dir()?;
     let initial_floor = match enrolled_device(&dir, Box::new(Dpapi), now()) {
         Ok(None) => {
@@ -56,7 +61,7 @@ pub fn service_guard() -> Option<(Arc<dyn TamperGuard>, Option<GuardSubsystem>)>
         Err(e) => {
             tracing::error!(error = %e, "cannot open the break-glass state; stop stays locked");
             let locked: Arc<dyn TamperGuard> = Arc::new(super::Locked::default());
-            return Some((locked, None));
+            return Some((locked, None, None));
         }
     };
     let guard = Arc::new(Guard::new(
@@ -93,6 +98,7 @@ pub fn service_guard() -> Option<(Arc<dyn TamperGuard>, Option<GuardSubsystem>)>
     });
     Some((
         guard.clone(),
+        Some(Arc::clone(&guard)),
         Some(GuardSubsystem::new(guard).with_hardener(hardener)),
     ))
 }
@@ -121,6 +127,19 @@ pub fn run_unlock(op: Operation, token: &TokenText) -> ExitCode {
         Ok(Outcome::NotProtected) => {
             println!("palisade-agent: not enrolled; tamper protection is off");
             ExitCode::SUCCESS
+        }
+        Ok(Outcome::Released) => {
+            if signal_service(true) {
+                println!("palisade-agent: device released from management; uninstall permitted");
+                ExitCode::SUCCESS
+            } else {
+                eprintln!(
+                    "palisade-agent: device is released, but the running service did not \
+                     allow stopping within {} s",
+                    STOP_WAIT.as_secs()
+                );
+                ExitCode::FAILURE
+            }
         }
         Ok(Outcome::Unlocked) => {
             if signal_service(true) {

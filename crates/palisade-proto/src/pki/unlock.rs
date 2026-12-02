@@ -87,6 +87,8 @@ pub const MAX_TICKET: usize = 64;
 /// signature.
 pub const MAX_TOKEN_LEN: usize =
     1 + 16 + 16 + 16 + 2 + 8 + 8 + 16 + 16 + 1 + 1 + MAX_REASON + 1 + MAX_TICKET + 1 + 96;
+/// The longest binary signed device-release command (#222): payload + algorithm + P-384 signature.
+pub const MAX_RELEASE_LEN: usize = 1 + 16 + 16 + 16 + 8 + 8 + 16 + 16 + 1 + MAX_REASON + 1 + 96;
 /// The longest text form accepted, before spaces and hyphens are removed.
 pub const MAX_TEXT_LEN: usize = 1024;
 
@@ -156,10 +158,48 @@ impl Operation {
         }
     }
 
-    /// Parses an operation name produced by [`Self::label`].
+    /// Parses an operation name produced by [`Self::label`] as well as the
+    /// descriptive `#222` aliases (`maintenance_mode`,
+    /// `export_decrypted_policy_cache`, `collect_full_diagnostics`).
     #[must_use]
     pub fn from_label(label: &str) -> Option<Self> {
-        Self::ALL.iter().copied().find(|op| op.label() == label)
+        match label {
+            "maintenance_mode" => Some(Self::Maintenance),
+            "export_decrypted_policy_cache" => Some(Self::ExportPolicy),
+            "collect_full_diagnostics" => Some(Self::Diagnostics),
+            other => Self::ALL.iter().copied().find(|op| op.label() == other),
+        }
+    }
+
+    /// Zero-based bit index (`0..8`) for compact notice encoding.
+    #[must_use]
+    pub const fn index(self) -> u8 {
+        match self {
+            Self::Stop => 0,
+            Self::DisableEnforcement => 1,
+            Self::Uninstall => 2,
+            Self::Downgrade => 3,
+            Self::ChangeTamperLevel => 4,
+            Self::Maintenance => 5,
+            Self::ExportPolicy => 6,
+            Self::Diagnostics => 7,
+        }
+    }
+
+    /// Inverse of [`Self::index`].
+    #[must_use]
+    pub const fn from_index(index: u8) -> Option<Self> {
+        match index {
+            0 => Some(Self::Stop),
+            1 => Some(Self::DisableEnforcement),
+            2 => Some(Self::Uninstall),
+            3 => Some(Self::Downgrade),
+            4 => Some(Self::ChangeTamperLevel),
+            5 => Some(Self::Maintenance),
+            6 => Some(Self::ExportPolicy),
+            7 => Some(Self::Diagnostics),
+            _ => None,
+        }
     }
 }
 
@@ -486,6 +526,237 @@ impl UnlockToken {
         }
         let now_us = now.unix_micros();
         if now_us.saturating_add(skew.as_micros()) < self.claims.not_before.unix_micros() {
+            return Err(Rejection::NotYetValid);
+        }
+        if now_us >= self.claims.expires.unix_micros() {
+            return Err(Rejection::Expired);
+        }
+        Ok(&self.claims)
+    }
+}
+
+/// Claims for a server-signed device release command (#222): explicitly
+/// releases one device from management so it may uninstall without a separate
+/// unlock token when policy permits `uninstall.allow_without_token_when_unmanaged`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReleaseClaims {
+    /// The signing `unlock-token` key.
+    pub kid: Kid,
+    /// The device being released.
+    pub device: HostId,
+    /// That device's tenant.
+    pub tenant: TenantId,
+    /// Not valid before this instant.
+    pub issued_at: Timestamp,
+    /// Not valid at or after this instant (at most [`MAX_LIFETIME`] after
+    /// `issued_at`).
+    pub expires: Timestamp,
+    /// Random 128-bit command identifier.
+    pub nonce: [u8; 16],
+    /// The administrator who issued the release.
+    pub issuer: Uuid7,
+    /// Mandatory justification (1..=[`MAX_REASON`] bytes, no control chars).
+    pub reason: String,
+}
+
+impl ReleaseClaims {
+    /// Validates window bounds and reason text.
+    ///
+    /// # Errors
+    ///
+    /// [`ClaimsError`] if the window or reason is invalid.
+    pub fn validate(&self) -> Result<(), ClaimsError> {
+        let (nbf, exp) = (self.issued_at.unix_micros(), self.expires.unix_micros());
+        if exp <= nbf {
+            return Err(ClaimsError::EmptyWindow);
+        }
+        if exp.saturating_sub(nbf) > MAX_LIFETIME_MICROS {
+            return Err(ClaimsError::TooLong);
+        }
+        if self.reason.is_empty() || self.reason.len() > MAX_REASON {
+            return Err(ClaimsError::Reason);
+        }
+        if self.reason.chars().any(char::is_control) {
+            return Err(ClaimsError::Reason);
+        }
+        Ok(())
+    }
+
+    fn encode(&self) -> Result<Vec<u8>, ClaimsError> {
+        self.validate()?;
+        let mut out = Vec::with_capacity(MAX_RELEASE_LEN);
+        out.push(FORMAT_VERSION);
+        out.extend_from_slice(self.kid.as_bytes());
+        out.extend_from_slice(self.device.0.as_bytes());
+        out.extend_from_slice(self.tenant.0.as_bytes());
+        out.extend_from_slice(&self.issued_at.unix_micros().to_be_bytes());
+        out.extend_from_slice(&self.expires.unix_micros().to_be_bytes());
+        out.extend_from_slice(&self.nonce);
+        out.extend_from_slice(self.issuer.as_bytes());
+        push_str(&mut out, &self.reason);
+        Ok(out)
+    }
+
+    fn decode(r: &mut Reader<'_>) -> Result<Self, DecodeError> {
+        let version = r.u8()?;
+        if version != FORMAT_VERSION {
+            return Err(DecodeError::UnsupportedVersion(version));
+        }
+        let kid = Kid::from_bytes(r.array()?);
+        let device = HostId(r.uuid()?);
+        let tenant = TenantId(r.uuid()?);
+        let issued_at = r.timestamp()?;
+        let expires = r.timestamp()?;
+        let nonce = r.array()?;
+        let issuer = r.uuid()?;
+        let reason = r.string(MAX_REASON)?;
+        let claims = Self {
+            kid,
+            device,
+            tenant,
+            issued_at,
+            expires,
+            nonce,
+            issuer,
+            reason,
+        };
+        claims.validate().map_err(DecodeError::Claims)?;
+        Ok(claims)
+    }
+}
+
+/// A signed device-release command (#222), verified offline against the
+/// device's trust set under [`Domain::Release`].
+#[derive(Clone, PartialEq, Eq)]
+pub struct ReleaseCommand {
+    claims: ReleaseClaims,
+    payload: Vec<u8>,
+    signature: Signature,
+}
+
+impl fmt::Debug for ReleaseCommand {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ReleaseCommand")
+            .field("claims", &self.claims)
+            .field("signature", &self.signature)
+            .finish_non_exhaustive()
+    }
+}
+
+impl ReleaseCommand {
+    /// Encodes `claims` and signs them with `claims.kid` in [`Domain::Release`].
+    ///
+    /// # Errors
+    ///
+    /// [`IssueError`] if claims or signing fail.
+    pub fn sign<S: Signer + ?Sized>(claims: ReleaseClaims, signer: &S) -> Result<Self, IssueError> {
+        let payload = claims.encode().map_err(IssueError::Claims)?;
+        let signature = signer
+            .sign(&claims.kid, Domain::Release, &payload)
+            .map_err(IssueError::Signer)?;
+        Ok(Self {
+            claims,
+            payload,
+            signature,
+        })
+    }
+
+    /// The decoded claims (unverified until [`Self::verify`] succeeds).
+    #[must_use]
+    pub const fn claims(&self) -> &ReleaseClaims {
+        &self.claims
+    }
+
+    /// The canonical binary representation.
+    #[must_use]
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = self.payload.clone();
+        out.push(self.signature.algorithm().code());
+        out.extend_from_slice(self.signature.bytes());
+        out
+    }
+
+    /// Decodes a canonical binary release command.
+    ///
+    /// # Errors
+    ///
+    /// [`DecodeError`] for malformed or non-canonical bytes.
+    pub fn decode(bytes: &[u8]) -> Result<Self, DecodeError> {
+        if bytes.len() > MAX_RELEASE_LEN {
+            return Err(DecodeError::TooLong);
+        }
+        let mut r = Reader(bytes);
+        let claims = ReleaseClaims::decode(&mut r)?;
+        let payload_len = bytes.len().saturating_sub(r.0.len());
+        let payload = bytes.get(..payload_len).ok_or(DecodeError::Truncated)?;
+        let alg = SignatureAlgorithm::from_code(r.u8()?).ok_or(DecodeError::UnknownAlgorithm)?;
+        let sig = r.take(alg.signature_len())?.to_vec();
+        r.finish()?;
+        let signature = Signature::new(claims.kid, alg, sig).map_err(|_| DecodeError::Truncated)?;
+        Ok(Self {
+            claims,
+            payload: payload.to_vec(),
+            signature,
+        })
+    }
+
+    /// Encodes as grouped Crockford base32 text.
+    #[must_use]
+    pub fn to_text(&self) -> String {
+        crockford::encode_grouped(&self.encode())
+    }
+
+    /// Decodes from Crockford base32 text.
+    ///
+    /// # Errors
+    ///
+    /// [`DecodeError`] on invalid text or payload.
+    pub fn from_text(text: &str) -> Result<Self, DecodeError> {
+        if text.len() > MAX_TEXT_LEN {
+            return Err(DecodeError::TooLong);
+        }
+        let bytes = crockford::decode(text).ok_or(DecodeError::Text)?;
+        Self::decode(&bytes)
+    }
+
+    /// Verifies the release command for `device` and `tenant` against `trust`
+    /// at `now`. Uses [`Domain::Release`] so an [`UnlockToken`] can never
+    /// verify as a release command and vice versa.
+    ///
+    /// # Errors
+    ///
+    /// The first [`Rejection`] that applies.
+    pub fn verify(
+        &self,
+        trust: &TrustSet,
+        device: HostId,
+        tenant: TenantId,
+        now: Timestamp,
+        skew: SkewTolerance,
+    ) -> Result<&ReleaseClaims, Rejection> {
+        let kid = self.claims.kid;
+        let key = trust
+            .unlock_keys()
+            .find(|k| k.kid() == kid)
+            .ok_or(Rejection::UnknownKey(kid))?;
+        let alg = self.signature.algorithm();
+        if key.algorithm() != alg || !trust.algorithms().any(|a| a == alg) {
+            return Err(Rejection::AlgorithmNotAccepted(alg));
+        }
+        key.validity()
+            .check(now, skew)
+            .map_err(|e| Rejection::KeyNotValid(kid, e))?;
+        if !key
+            .public_key()
+            .verify(alg, Domain::Release, &self.payload, self.signature.bytes())
+        {
+            return Err(Rejection::BadSignature);
+        }
+        if self.claims.device != device || self.claims.tenant != tenant {
+            return Err(Rejection::OtherDevice);
+        }
+        let now_us = now.unix_micros();
+        if now_us.saturating_add(skew.as_micros()) < self.claims.issued_at.unix_micros() {
             return Err(Rejection::NotYetValid);
         }
         if now_us >= self.claims.expires.unix_micros() {
@@ -1180,6 +1451,113 @@ mod tests {
         // Non-zero padding bits.
         assert!(crockford::decode("CS").is_none());
         assert!(crockford::decode("U").is_none());
+    }
+
+    #[test]
+    fn operation_aliases_and_indices_round_trip() {
+        assert_eq!(
+            Operation::from_label("maintenance_mode"),
+            Some(Operation::Maintenance)
+        );
+        assert_eq!(
+            Operation::from_label("export_decrypted_policy_cache"),
+            Some(Operation::ExportPolicy)
+        );
+        assert_eq!(
+            Operation::from_label("collect_full_diagnostics"),
+            Some(Operation::Diagnostics)
+        );
+        for op in Operation::ALL {
+            assert_eq!(Operation::from_label(op.label()), Some(*op));
+            assert_eq!(Operation::from_index(op.index()), Some(*op));
+        }
+        assert_eq!(Operation::from_index(8), None);
+    }
+
+    #[test]
+    fn release_command_signs_verifies_and_is_domain_separated() {
+        let mut signer = SoftwareSigner::new();
+        let p384 = SignatureAlgorithm::EcdsaP384Sha384;
+        let root_kid = signer.generate(KeyPurpose::RootCa, p384).unwrap();
+        let unlock_kid = signer.generate(KeyPurpose::UnlockToken, p384).unwrap();
+        let now = Timestamp::from_unix_micros(1_795_478_400_000_000).unwrap();
+        let validity = Validity::new(
+            Timestamp::from_unix_micros(now.unix_micros() - DAY).unwrap(),
+            Timestamp::from_unix_micros(now.unix_micros() + 30 * DAY).unwrap(),
+        )
+        .unwrap();
+        let mut trust = TrustSet::new(1, now, &[p384]).unwrap();
+        trust
+            .add_trust_key(
+                TrustedKey::new(
+                    signer.public_key(&root_kid).unwrap(),
+                    KeyPurpose::RootCa,
+                    p384,
+                    KeyStatus::Active,
+                    validity,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        trust
+            .add_unlock_key(
+                TrustedKey::new(
+                    signer.public_key(&unlock_kid).unwrap(),
+                    KeyPurpose::UnlockToken,
+                    p384,
+                    KeyStatus::Active,
+                    validity,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        let device = HostId(uuid(1));
+        let tenant = TenantId(uuid(2));
+        let claims = ReleaseClaims {
+            kid: unlock_kid,
+            device,
+            tenant,
+            issued_at: now,
+            expires: Timestamp::from_unix_micros(now.unix_micros() + HOUR).unwrap(),
+            nonce: [0x55; 16],
+            issuer: uuid(9),
+            reason: "Moved to unmanaged group".to_owned(),
+        };
+        let cmd = ReleaseCommand::sign(claims.clone(), &signer).unwrap();
+        let bin = cmd.encode();
+        assert_eq!(ReleaseCommand::decode(&bin).unwrap(), cmd);
+        let text = cmd.to_text();
+        assert_eq!(ReleaseCommand::from_text(&text).unwrap(), cmd);
+
+        let verified = cmd
+            .verify(&trust, device, tenant, now, SkewTolerance::DEFAULT)
+            .unwrap();
+        assert_eq!(verified, &claims);
+
+        // Wrong device is rejected.
+        assert_eq!(
+            cmd.verify(
+                &trust,
+                HostId(uuid(99)),
+                tenant,
+                now,
+                SkewTolerance::DEFAULT
+            ),
+            Err(Rejection::OtherDevice)
+        );
+        // Expired is rejected.
+        assert_eq!(
+            cmd.verify(
+                &trust,
+                device,
+                tenant,
+                Timestamp::from_unix_micros(now.unix_micros() + HOUR).unwrap(),
+                SkewTolerance::DEFAULT
+            ),
+            Err(Rejection::Expired)
+        );
+        // Release command bytes cannot decode as UnlockToken.
+        assert!(UnlockToken::decode(&bin).is_err());
     }
 
     proptest! {

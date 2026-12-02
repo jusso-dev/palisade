@@ -770,6 +770,14 @@ pub struct CheckIn {
     /// Current MAC addresses, used for clone/duplicate detection (#223).
     #[serde(default, skip_serializing_if = "BoundedVec::is_empty")]
     pub macs: BoundedVec<Text<17>, MAX_ADDRESSES>,
+    /// Confirmation of a remote CLI lockout reset command applied locally (#222
+    /// mechanism D). Left out when none is being confirmed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirmed_cli_lockout_reset: Option<Uuid7>,
+    /// 16-byte nonce of a signed device-release command verified and persisted
+    /// locally (#222 unmanaged uninstall). Left out when none is being confirmed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirmed_release_nonce: Option<Base64<16>>,
 }
 
 /// The enforcement mode a device reports at check-in (#69), so device
@@ -832,6 +840,15 @@ pub struct CheckInResponse {
     /// policy only (#223).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub quarantined: bool,
+    /// Remote administrator command clearing local CLI password lockout (#222
+    /// mechanism D). Left out when no reset is pending.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cli_lockout_reset_id: Option<Uuid7>,
+    /// Server-signed binary [`crate::pki::unlock::ReleaseCommand`] releasing
+    /// this device from management (#222 `uninstall.allow_without_token_when_unmanaged`).
+    /// The agent verifies the signature against its trust set before accepting.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release_command: Option<Base64<{ crate::pki::unlock::MAX_RELEASE_LEN }>>,
 }
 
 fn is_zero(v: &u64) -> bool {

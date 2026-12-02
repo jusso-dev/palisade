@@ -1238,6 +1238,54 @@ impl Validator {
                 }
             }
         }
+        if let Some(bg) = &s.break_glass {
+            range(
+                self,
+                "break_glass/daily_code_tolerance_days",
+                bg.daily_code_tolerance_days.into(),
+                0,
+                1,
+            );
+            range(
+                self,
+                "break_glass/cli_lockout_threshold",
+                bg.cli_lockout_threshold.into(),
+                1,
+                100,
+            );
+            range(
+                self,
+                "break_glass/cli_lockout_window_secs",
+                bg.cli_lockout_window_secs.into(),
+                60,
+                86_400,
+            );
+            range(
+                self,
+                "break_glass/cli_lockout_duration_secs",
+                bg.cli_lockout_duration_secs.into(),
+                60,
+                86_400,
+            );
+            if let Some(hash) = &bg.stopcode_hash
+                && !crate::model::BreakGlassSettings::valid_secret_hash(hash)
+            {
+                self.push(
+                    ErrorCode::InvalidValue,
+                    &format!("{base}/break_glass/stopcode_hash"),
+                    "stopcode_hash must be a salted Argon2id PHC or PBKDF2 hash, never plaintext",
+                );
+            }
+            if let Some(hash) = &bg.cli_password_hash
+                && !crate::model::BreakGlassSettings::valid_secret_hash(hash)
+            {
+                self.push(
+                    ErrorCode::InvalidValue,
+                    &format!("{base}/break_glass/cli_password_hash"),
+                    "cli_password_hash must be a salted Argon2id PHC or PBKDF2 hash, never plaintext",
+                );
+            }
+        }
         if let Some(c) = &s.comms {
             range(
                 self,

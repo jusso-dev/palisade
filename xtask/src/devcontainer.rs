@@ -149,6 +149,14 @@ mod tests {
             arg(&dockerfile, "ACTIONLINT_SHA256_AMD64"),
             ci_env("ACTIONLINT_SHA256")
         );
+        assert_eq!(
+            arg(&dockerfile, "GITLEAKS_VERSION"),
+            ci_env("GITLEAKS_VERSION")
+        );
+        assert_eq!(
+            arg(&dockerfile, "GITLEAKS_SHA256_AMD64"),
+            ci_env("GITLEAKS_SHA256")
+        );
         assert!(dockerfile.contains("sha256sum --check --strict"));
         for step in crate::ci::STEPS {
             let Some(tool) = step.tool else { continue };

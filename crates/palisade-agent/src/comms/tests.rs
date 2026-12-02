@@ -228,6 +228,12 @@ struct State {
     checkin_failures: std::collections::VecDeque<(u16, Option<u32>)>,
     /// Deregistered devices (#57).
     deregistered: usize,
+    /// Revoked unlock token nonces to deliver on the next check-in (#222).
+    revoked_unlock_nonces: Vec<[u8; 16]>,
+    /// Remote CLI lockout reset ID to deliver on the next check-in (#222).
+    cli_lockout_reset_id: Option<Uuid7>,
+    /// Signed release command bytes to deliver on the next check-in (#222).
+    release_command: Option<Vec<u8>>,
 }
 
 struct Server {
@@ -396,6 +402,18 @@ impl Server {
                 s.last_checkin = serde_json::from_slice(body).ok();
                 s.check_ins.push(serde_json::from_slice(body).unwrap());
                 let commands = std::mem::take(&mut s.commands);
+                let revoked_unlock_nonces = BoundedVec::new(
+                    s.revoked_unlock_nonces
+                        .iter()
+                        .map(|n| Base64::new(n.to_vec()).unwrap())
+                        .collect(),
+                )
+                .unwrap();
+                let cli_lockout_reset_id = s.cli_lockout_reset_id;
+                let release_command = s
+                    .release_command
+                    .as_ref()
+                    .map(|b| Base64::new(b.clone()).unwrap());
                 let reply = CheckInResponse {
                     server_time: now(),
                     policy_version: s.policy.as_ref().map(|p| p.0),
@@ -403,10 +421,12 @@ impl Server {
                     trust_version: s.trust_version,
                     next_checkin_s: s.suggested_interval_s.unwrap_or(10),
                     commands: BoundedVec::new(commands).unwrap(),
-                    revoked_unlock_nonces: BoundedVec::default(),
+                    revoked_unlock_nonces,
                     update_offer: None,
                     revocation_version: 0,
                     quarantined: false,
+                    cli_lockout_reset_id,
+                    release_command,
                 };
                 (200, "application/json", serde_json::to_vec(&reply).unwrap())
             }
@@ -2459,5 +2479,112 @@ async fn deregister_best_effort_notifies_server_and_never_blocks_offline() {
         matches!(outcome, DeregisterOutcome::OfflineOrFailed(_)),
         "expected OfflineOrFailed, got {outcome:?}"
     );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn checkin_propagates_durable_revocations_and_remote_lockout_reset() {
+    let env = start("ABCDEFGHJKMN").await;
+    let dir = data_dir("checkin-breakglass");
+    let config = CommsConfig {
+        data_dir: dir.clone(),
+        enrol: Some(enrol_config(&env, "ABCDEFGHJKMN", env.server.pki.pin())),
+        proxy: None,
+        no_proxy: Vec::new(),
+    };
+    let protector = Arc::new(MemoryProtector::new().unwrap());
+    let (identity, store) = load_or_enrol(
+        &config,
+        Box::new(MemoryProtector::new().unwrap()),
+        device_facts("ws-01").unwrap(),
+        now(),
+    )
+    .await
+    .unwrap();
+    #[derive(Clone, Debug)]
+    struct SharedProt(Arc<MemoryProtector>);
+    impl crate::policy_cache::Protector for SharedProt {
+        fn protect(&self, d: &[u8], p: &[u8]) -> std::io::Result<Vec<u8>> {
+            self.0.protect(d, p)
+        }
+        fn unprotect(&self, d: &[u8], p: &[u8]) -> std::io::Result<Vec<u8>> {
+            self.0.unprotect(d, p)
+        }
+    }
+
+    let make_guard = || {
+        let state_store =
+            crate::tamper::state::StateStore::in_dir(&dir, Box::new(SharedProt(protector.clone())))
+                .unwrap();
+        let events = Arc::new(crate::tamper::events::BoundedTamperSink::default());
+        let g = Arc::new(crate::tamper::Guard::new(
+            state_store,
+            Arc::new(crate::platform::SystemClock),
+            events,
+            now().unix_micros(),
+        ));
+        g.start().unwrap();
+        g
+    };
+
+    let guard = make_guard();
+    let mut ctx = context(&identity, store, &config, None, None, now()).unwrap();
+    ctx.guard = Some(guard.clone());
+
+    let revoked_nonce = [0xAB; 16];
+    let reset_id = uuid("019a0000-0000-7000-8000-0000000000cc");
+    {
+        let mut s = env.server.state.lock().unwrap();
+        s.revoked_unlock_nonces = vec![revoked_nonce];
+        s.cli_lockout_reset_id = Some(reset_id);
+    }
+
+    // Round 1 receives the revocation and lockout reset and persists both.
+    assert!(matches!(ctx.round(now()).await, Round::Ok { .. }));
+    assert_eq!(
+        guard.pending_revocation_acks().unwrap(),
+        vec![revoked_nonce]
+    );
+    assert_eq!(ctx.pending_cli_lockout_reset_ack, Some(reset_id));
+
+    // Simulate a restart (empty in-memory pending_revocation_acks) with a fresh
+    // Guard backed by the same sealed state file: durable pending ack survives!
+    ctx.pending_revocation_acks.clear();
+    let restarted_guard = make_guard();
+    assert_eq!(
+        restarted_guard.pending_revocation_acks().unwrap(),
+        vec![revoked_nonce]
+    );
+    ctx.guard = Some(restarted_guard.clone());
+    {
+        let mut s = env.server.state.lock().unwrap();
+        s.revoked_unlock_nonces.clear();
+        s.cli_lockout_reset_id = None;
+    }
+
+    // Round 2 confirms both back to the server and clears durable pending acks.
+    assert!(matches!(ctx.round(now()).await, Round::Ok { .. }));
+    let last = env
+        .server
+        .state
+        .lock()
+        .unwrap()
+        .last_checkin
+        .clone()
+        .unwrap();
+    assert_eq!(last.confirmed_unlock_revocations.len(), 1);
+    assert_eq!(
+        last.confirmed_unlock_revocations.as_slice()[0].as_bytes(),
+        &revoked_nonce
+    );
+    assert_eq!(last.confirmed_cli_lockout_reset, Some(reset_id));
+    assert!(
+        restarted_guard
+            .pending_revocation_acks()
+            .unwrap()
+            .is_empty()
+    );
+    assert!(ctx.pending_cli_lockout_reset_ack.is_none());
+
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -58,6 +58,8 @@ fn seeds() -> Vec<(&'static str, Vec<u8>)> {
         update_report: None,
         smbios_uuid: None,
         macs: BoundedVec::default(),
+        confirmed_cli_lockout_reset: None,
+        confirmed_release_nonce: None,
     })
     .unwrap();
     let reply = serde_json::to_vec(&CheckInResponse {
@@ -71,6 +73,8 @@ fn seeds() -> Vec<(&'static str, Vec<u8>)> {
         update_offer: None,
         revocation_version: 0,
         quarantined: false,
+        cli_lockout_reset_id: None,
+        release_command: None,
     })
     .unwrap();
     let tag = |t: u8, body: &[u8]| {

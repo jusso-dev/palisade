@@ -1,0 +1,30 @@
+# Gitleaks configuration for Palisade (#227).
+# Extends the default ruleset with a Palisade admin API token rule and
+# narrowly allowlists known non-secret hashes, UUIDv7 fixtures, and build output.
+
+title = "Palisade secret scanning"
+
+[extend]
+useDefault = true
+
+[[rules]]
+id = "palisade-admin-token"
+description = "Palisade admin API token (pal_<env>_<id>_<secret>)"
+regex = '''\bpal_[a-z0-9]{1,16}_[A-Za-z0-9]{8}_[A-Za-z0-9]{20,64}\b'''
+keywords = ["pal_"]
+
+[allowlist]
+description = "Allowlist verified non-secret hashes, UUIDv7 policy IDs, TEST-ONLY fixtures, and build output"
+paths = [
+    '''(^|/)target/''',
+    '''^\.git/''',
+]
+regexTarget = "line"
+regexes = [
+    # Authenticode SHA-1 / SHA-256 file digests in OS corpus and fileid fixtures.
+    '''(authenticode|auth)_sha(1|256)"?\s*:\s*"?[0-9a-fA-F]{40,64}''',
+    # Policy token_profile and trace key fields hold UUIDv7 identifiers, not credentials.
+    '''(token_profile|"key")"?\s*:\s*"?[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}''',
+    # Explicitly marked synthetic test-only fixtures (#227).
+    '''TEST-ONLY''',
+]

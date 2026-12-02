@@ -118,9 +118,9 @@ fn set_exit(code: ExitCode) {
 /// reported, because the process may exit at any point after that.
 fn service_main() {
     // Tamper protection is on once the device is enrolled (#220, #222).
-    let (guard, tamper) = match crate::tamper::windows::service_guard() {
-        Some((guard, tamper)) => (guard, tamper),
-        None => (control::default_guard(), None),
+    let (guard, guard_handle, tamper) = match crate::tamper::windows::service_guard() {
+        Some((guard, handle, tamper)) => (guard, handle, tamper),
+        None => (control::default_guard(), None, None),
     };
     let gate = Arc::new(StatusGate::new(*guard.stop_permission().borrow()));
     let (tx, rx) = mpsc::unbounded_channel();
@@ -179,7 +179,7 @@ fn service_main() {
         0,
     );
     let exit = std::panic::catch_unwind(AssertUnwindSafe(|| {
-        run(&reporter, &gate, guard.as_ref(), tamper, rx)
+        run(&reporter, &gate, guard.as_ref(), guard_handle, tamper, rx)
     }))
     .unwrap_or(EXIT_PANICKED);
     set_exit(if exit == 0 {
@@ -243,6 +243,7 @@ fn run(
     reporter: &Reporter,
     gate: &StatusGate,
     guard: &dyn control::TamperGuard,
+    guard_handle: Option<Arc<crate::tamper::Guard>>,
     tamper: Option<crate::tamper::GuardSubsystem>,
     rx: mpsc::UnboundedReceiver<Control>,
 ) -> u32 {
@@ -262,7 +263,7 @@ fn run(
         .map(|t| Arc::new(t) as Arc<dyn crate::subsystem::Subsystem>)
         .collect();
     extra.push(Arc::new(crate::ipc::windows::Diagnostics));
-    let supervisor = match host::agent_supervisor_with(&loaded, extra) {
+    let supervisor = match host::agent_supervisor_with_guard(&loaded, extra, guard_handle) {
         Ok(supervisor) => supervisor,
         Err(e) => {
             tracing::error!(error = %e, "invalid subsystem set");

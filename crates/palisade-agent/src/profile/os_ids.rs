@@ -34,3 +34,5 @@ pub const OS_VENDOR_PUBLISHERS: &[&str] = &[
     "Microsoft Corporation",
     "Microsoft Windows Publisher",
 ];
+/// 64-bit per-machine Add/Remove Programs uninstall entries.
+pub const UNINSTALL: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall";
