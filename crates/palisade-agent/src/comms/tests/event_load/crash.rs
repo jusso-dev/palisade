@@ -18,12 +18,26 @@ const TEST: &str = "comms::tests::event_load::crash::process_kill_under_load";
 const BURST: usize = 60_000;
 const GROUP: usize = 10;
 const STALL_LOCAL: &str = "PALISADE_LOAD_STALL_LOCAL_WRITE";
+const STALL_SPOOL: &str = "PALISADE_LOAD_STALL_SPOOL_APPEND";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Stall {
     None,
     Peer,
     LocalWrite,
+    SpoolAppend,
+}
+
+// Each writer runs one trial in a fresh process. Hold the 5,001st segment
+// append before write_all, after enough records for an online delivery.
+fn stall_spool_append() {
+    static APPENDS: AtomicUsize = AtomicUsize::new(0);
+    if APPENDS.fetch_add(1, Ordering::Relaxed) == RATE / 2 {
+        println!("SPOOL_APPEND");
+        loop {
+            std::thread::park();
+        }
+    }
 }
 
 // Model a local mirror write that outlasts the kill. Let the first half
@@ -67,6 +81,9 @@ async fn writer(root: &Path) {
     if std::env::var_os(STALL_LOCAL).is_some() {
         pipe = pipe.with_local_sink(Arc::new(StalledMirror::default()));
     }
+    if std::env::var_os(STALL_SPOOL).is_some() {
+        pipe.before_file_append = Some(stall_spool_append);
+    }
     let pipe = Arc::new(pipe);
     let intake = pipe.intake();
     let (ctx, control) = SubsystemContext::for_test();
@@ -81,6 +98,7 @@ async fn writer(root: &Path) {
     assert_eq!(go, "GO\n");
     let start = Instant::now();
     let mut next = start;
+    let mut max_offer_ns = 0;
     for first in (0..cut).step_by(GROUP) {
         if !burst || !(RATE..RATE + BURST).contains(&first) {
             if burst && first == RATE + BURST {
@@ -92,12 +110,16 @@ async fn writer(root: &Path) {
         let before = start.elapsed().as_micros();
         let mut accepted = 0u16;
         for offset in 0..GROUP {
-            if intake.offer(workload_event(first + offset, &bulk, &marker)) {
+            let event = workload_event(first + offset, &bulk, &marker);
+            let begin = Instant::now();
+            let queued = intake.offer(event);
+            max_offer_ns = max_offer_ns.max(begin.elapsed().as_nanos());
+            if queued {
                 accepted |= 1 << offset;
             }
         }
         println!(
-            "OFFERS {first} {before} {} {accepted}",
+            "OFFERS {first} {before} {} {accepted} {max_offer_ns}",
             start.elapsed().as_micros()
         );
     }
@@ -119,7 +141,7 @@ fn kill_writer(
     stall: Stall,
     burst: bool,
     cut: usize,
-) -> (Vec<Offer>, u128) {
+) -> (Vec<Offer>, u128, u128) {
     let mut cmd = Command::new(std::env::current_exe().unwrap());
     cmd.args(["--exact", TEST, "--ignored", "--nocapture"])
         .env(ROOT, root)
@@ -128,6 +150,7 @@ fn kill_writer(
         .env("PALISADE_LOAD_CUT", cut.to_string())
         .env_remove("PALISADE_LOAD_BURST")
         .env_remove(STALL_LOCAL)
+        .env_remove(STALL_SPOOL)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped());
     if burst {
@@ -135,6 +158,9 @@ fn kill_writer(
     }
     if stall == Stall::LocalWrite {
         cmd.env(STALL_LOCAL, "1");
+    }
+    if stall == Stall::SpoolAppend {
+        cmd.env(STALL_SPOOL, "1");
     }
     let mut child = Writer(cmd.spawn().unwrap());
     let stdout = child.0.stdout.take().unwrap();
@@ -155,10 +181,16 @@ fn kill_writer(
     child.0.stdin.take().unwrap().write_all(b"GO\n").unwrap();
     let mut offers = Vec::with_capacity(cut);
     let mut entered_local_write = false;
+    let mut entered_spool_append = false;
+    let mut max_offer_ns = 0;
     while offers.len() < cut {
         let line = read();
         if line == "LOCAL_WRITE" {
             entered_local_write = true;
+            continue;
+        }
+        if line == "SPOOL_APPEND" {
+            entered_spool_append = true;
             continue;
         }
         let fields: Vec<_> = line.split_whitespace().collect();
@@ -167,6 +199,7 @@ fn kill_writer(
         let before_us = fields[2].parse().unwrap();
         let after_us = fields[3].parse().unwrap();
         let mask: u16 = fields[4].parse().unwrap();
+        max_offer_ns = fields[5].parse().unwrap();
         offers.extend((0..GROUP).map(|bit| Offer {
             accepted: mask & (1 << bit) != 0,
             before_us,
@@ -183,7 +216,12 @@ fn kill_writer(
         stall == Stall::LocalWrite,
         "local write witness"
     );
-    (offers, exit_us)
+    assert_eq!(
+        entered_spool_append,
+        stall == Stall::SpoolAppend,
+        "spool append witness"
+    );
+    (offers, exit_us, max_offer_ns)
 }
 
 async fn trial(stall: Stall, burst: bool, cut: usize) -> bool {
@@ -201,7 +239,8 @@ async fn trial(stall: Stall, burst: bool, cut: usize) -> bool {
         state.load_receipts = Some(receipts);
         state.withhold_event_ack = stall == Stall::Peer;
     }
-    let (offers, exit_us) = kill_writer(&env, &dir.0, stall, burst, cut);
+    let (offers, exit_us, max_offer_ns) = kill_writer(&env, &dir.0, stall, burst, cut);
+    eprintln!("stall={stall:?} burst={burst} offered={cut} max_offer_ns={max_offer_ns}");
     let peer = env
         .server
         .state
@@ -249,10 +288,17 @@ fn reconcile(
     let mut seen = peer.seen;
     let mut reports = peer.reports;
     let mut disk_only = 0;
+    let mut on_disk = vec![false; cut];
+    let mut checkpointed_on_disk = 0;
     visit_pending(&mut spool, |e| {
         sequences.insert(e.seq);
         reports.record(e);
         if let Some(id) = workload_id(e) {
+            assert!(
+                !std::mem::replace(&mut on_disk[id], true),
+                "duplicate spool ID {id}"
+            );
+            checkpointed_on_disk += usize::from(e.seq <= synced_seq);
             if !std::mem::replace(&mut seen[id], true) {
                 disk_only += 1;
             }
@@ -271,7 +317,19 @@ fn reconcile(
     );
     let priority_seen = seen.iter().step_by(RATE).filter(|&&found| found).count();
     let appended_beyond_sync = recovery.head.unwrap().0 - synced_seq;
-    let missing = cut - refused - peer.unique - disk_only;
+    let accepted = cut - refused;
+    let outstanding = accepted - peer.unique;
+    let missing = offers
+        .iter()
+        .zip(&seen)
+        .filter(|(o, found)| o.accepted && !**found)
+        .count();
+    assert_eq!(outstanding, disk_only + missing);
+    let reopened = on_disk.iter().filter(|&&present| present).count();
+    let reported_refused = usize::try_from(reports.info_queue_full).unwrap();
+    let unreported_refused = refused
+        .checked_sub(reported_refused)
+        .expect("excess queue loss reports");
     let ages = |ledger: &[bool]| {
         let mut bounds = (0, 0);
         for (offer, &accounted) in offers.iter().zip(ledger) {
@@ -286,7 +344,7 @@ fn reconcile(
     let (low, high) = ages(&seen);
     let (sync_low, sync_high) = ages(&synced);
     eprintln!(
-        "stall={stall:?} burst={burst} offered={cut} refused={refused} peer={} disk_only={disk_only} missing={missing} oldest_missing_us={low}..{high} oldest_beyond_sync_us={sync_low}..{sync_high} appended_beyond_sync={appended_beyond_sync} torn_tails={} priority_seen={priority_seen}/{} reported_loss={}",
+        "stall={stall:?} burst={burst} offered={cut} accepted={accepted} refused={refused} peer={} outstanding={outstanding} reopened={reopened} checkpointed_on_disk={checkpointed_on_disk} disk_only={disk_only} missing={missing} oldest_missing_us={low}..{high} oldest_beyond_sync_us={sync_low}..{sync_high} appended_beyond_sync={appended_beyond_sync} torn_tails={} priority_seen={priority_seen}/{} reported_loss={} reported_refused={reported_refused} unreported_refused={unreported_refused}",
         peer.unique,
         recovery.damaged.len(),
         priority.count(),
@@ -327,5 +385,16 @@ async fn process_kill_during_local_write() {
     assert!(
         trial(Stall::LocalWrite, false, 10_100).await,
         "accepted offer exceeded or could not establish the 250 ms bound during a local write"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "kills disposable enrolled writers during a stalled authoritative append"]
+async fn process_kill_during_spool_append() {
+    let mut met_bound = trial(Stall::SpoolAppend, false, 10_100).await;
+    met_bound &= trial(Stall::SpoolAppend, true, 75_670).await;
+    assert!(
+        met_bound,
+        "accepted offer exceeded or could not establish the 250 ms bound during a spool append"
     );
 }

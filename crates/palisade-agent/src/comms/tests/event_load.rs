@@ -37,6 +37,7 @@ pub(super) struct Receipts {
 struct LossReports {
     last_seq: Option<u64>,
     info_spool_full: u64,
+    info_queue_full: u64,
     total: u64,
 }
 
@@ -49,16 +50,18 @@ impl LossReports {
         }
         let agent = event.agent.as_ref().unwrap();
         self.total += agent.dropped_count.unwrap();
-        self.info_spool_full += agent
-            .losses
-            .as_slice()
-            .iter()
-            .filter(|l| {
-                l.class == palisade_proto::events::LossClass::Info
-                    && l.reason == palisade_proto::events::LossReason::SpoolFull
-            })
-            .map(|l| l.count.get())
-            .sum::<u64>();
+        for loss in agent.losses.as_slice() {
+            use palisade_proto::events::{LossClass, LossReason};
+            match (loss.class, loss.reason) {
+                (LossClass::Info, LossReason::SpoolFull) => {
+                    self.info_spool_full += loss.count.get()
+                }
+                (LossClass::Info, LossReason::QueueFull) => {
+                    self.info_queue_full += loss.count.get()
+                }
+                _ => {}
+            }
+        }
         self.last_seq = Some(event.seq);
     }
 }

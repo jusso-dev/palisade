@@ -122,6 +122,8 @@ pub struct EventPipeline<C> {
     limits: SpoolLimits,
     delivery: DeliverySettings,
     dir: Option<PathBuf>,
+    #[cfg(test)]
+    pub(crate) before_file_append: Option<fn()>,
     #[cfg(windows)]
     native_path: Option<(PathBuf, crate::config::EventLogConfig)>,
     uploader: Arc<dyn Uploader>,
@@ -162,6 +164,8 @@ impl<C: Clock + Clone + Send + Sync + std::fmt::Debug + 'static> EventPipeline<C
             limits: SpoolLimits::default(),
             delivery: DeliverySettings::default(),
             dir,
+            #[cfg(test)]
+            before_file_append: None,
             #[cfg(windows)]
             native_path: None,
             intake: intake.with_uploader(Arc::clone(&uploader)),
@@ -382,7 +386,13 @@ impl<C: Clock + Clone + Send + Sync + std::fmt::Debug + 'static> EventPipeline<C
 
     fn open_spool(&self) -> (Box<dyn Spool>, super::spool::Recovery, Option<String>) {
         if let Some(dir) = &self.dir {
-            let opened = FileStorage::open(dir)
+            let storage = FileStorage::open(dir);
+            #[cfg(test)]
+            let storage = storage.map(|mut storage| {
+                storage.before_append = self.before_file_append;
+                storage
+            });
+            let opened = storage
                 .map_err(super::spool::SpoolError::from)
                 .and_then(|s| match &self.spool_protector {
                     Some(protector) => {

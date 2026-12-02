@@ -1604,6 +1604,93 @@ acknowledgement. Any disk handoff must preserve capture ownership, filtering,
 redaction before storage, configured encryption and idempotent replay into the
 acknowledged chain.
 
+#### Which producer owns a pending event?
+
+The service wires the ETW process monitor to `EvaluatingSink`. One process
+observation can yield a process record and several decision records. Each
+record gets its own `Intake::offer` result. The monitor counts the combined
+boolean and releases the observation. Retrying the whole observation after
+a partial refusal could duplicate records already accepted. The learning
+recorder also uses queue success to mark a candidate as reported. Policy
+cache and mode transitions emit once and discard the sink result.
+
+Intake stamps the capture owner and uses separate bounded priority and bulk
+senders. Refusals increment per-class atomics. The spool worker later drains
+those counters into loss reports, applies filtering and redaction, folds or
+forwards admitted events and assigns the canonical sequence on forward.
+A kill loses events still held only in intake and refusal counts still held
+only in memory.
+
+Windows Event Log subscriptions have a different source contract. The
+native journal commits a protected observation or terminal loss together
+with its bookmark. During delivery it retains prepared canonical bytes
+until the spool handoff settles. That source has a cursor to resume after
+failure. The live ETW monitor, learning recorder and one-shot transition
+sinks have no equivalent replay cursor for the emitted records.
+
+The crash fixture witnesses every boolean before the kill. After reopening,
+it checks each ID against the peer and the pending spool rows. Outstanding
+means accepted without a peer receipt. It equals the sum of IDs recovered
+only from disk and IDs missing from both. Reopened rows can overlap peer
+receipts when the ACK is outstanding. The fixture counts reopened rows
+covered by the saved sync checkpoint separately. A unique peer receipt
+measures delivery to the test peer. Its ledger survives the writer process.
+
+The authoritative storage stall pauses the 5,001st segment append immediately
+before the file write. A child witness confirms entry. The producer continues
+to the same paced or burst cutoff. The parent kills the child with the write
+still pending. Run all enrolled crash trials serially with their original age
+and priority checks:
+
+```sh
+CARGO_PROFILE_RELEASE_LTO=false cargo test --locked --offline --release -j 4 \
+  -p palisade-agent --lib 'comms::tests::event_load::crash::process_kill_' \
+  -- --ignored --nocapture --test-threads=1
+```
+
+An optimized run on macOS 27.2.1 arm64 (Apple M5 Max, rustc 1.100.0,
+base `8a7da06fd`) produced the following counts. The online and withheld-ACK
+rows each total two kills. Each other row represents one kill. The paced
+producer targeted 10,000/s and the burst added 60,000 unpaced offers.
+
+| Trial | Accepted | Refused | Delivered | Outstanding | Reopened | Disk only | Accepted missing |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Online, paced | 22,340 | 0 | 21,000 | 1,340 | 1,335 | 1,335 | 5 |
+| Online, burst | 127,830 | 20,970 | 33,998 | 93,832 | 2,000 | 1,000 | 92,832 |
+| Withheld ACK, paced | 22,340 | 0 | 2 | 22,338 | 22,337 | 22,335 | 3 |
+| Withheld ACK, burst | 128,226 | 20,574 | 2 | 128,224 | 49,256 | 49,254 | 78,970 |
+| Stalled mirror, paced | 10,100 | 0 | 9,000 | 1,100 | 1,000 | 1,000 | 100 |
+| Stalled append, paced | 10,100 | 0 | 5,000 | 5,100 | 1,000 | 0 | 5,100 |
+| Stalled append, burst | 55,008 | 20,662 | 5,000 | 50,008 | 1,000 | 0 | 50,008 |
+
+With the append stalled, both cuts reopened 1,000 checkpointed rows, all
+already at the peer. The oldest missing offer was at least 509 ms old in
+the paced cut and 1,111 ms old in the burst. The longest individual intake
+call took 26.8 µs and 22.9 µs respectively. All priority markers were
+accepted. One of two survived the paced cut and one of eight survived the
+burst. The stalled worker recorded zero of the 20,662 refusals on disk or
+at the peer. The four bursts with a functioning spool reported all 41,544
+refusals and recovered all 32 priority markers. The oldest missing event
+was at least 599 ms old in one online burst. The mirror and the four paced
+online/withheld-ACK cuts met the 250 ms bound.
+
+For a nonblocking handoff, each source needs a recoverable per-record ID and
+payload (or a replay cursor) before it can release its copy. A pending receipt
+would keep that obligation at the source until the worker acknowledges a
+durable disposition. ETW fan-out needs a disposition for each derived record,
+and learning needs to commit its reported state consistently with that
+disposition. A process-local retry table dies with the writer. A refusal that
+must survive the same crash also needs a recoverable count.
+
+The alternative is to wait for recoverable capture before returning success
+from the producer. On the same stalled storage, that wait can last for the
+entire stall. Proceeding with nonblocking capture requires choosing who
+owns replay for the live sources during a storage outage. That owner must
+reserve priority capacity, retain the capture identity and apply the storage
+privacy policy. On replay it must settle each ID once across filtering,
+summaries and the canonical spool. The existing boolean API gives no caller
+a way to complete that protocol.
+
 ### Reproduction
 
 The 2 December 2026 run used an Apple M5 Max with 128 GiB RAM, macOS 27.2.1

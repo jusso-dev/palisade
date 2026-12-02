@@ -81,6 +81,8 @@ pub trait Storage: Send {
 #[derive(Debug)]
 pub struct FileStorage {
     dir: PathBuf,
+    #[cfg(test)]
+    pub(crate) before_append: Option<fn()>,
     // The cold-snapshot helper and spool writer use the same exclusive lease.
     _owner: File,
     /// The segment last appended to, kept open.
@@ -110,6 +112,8 @@ impl FileStorage {
         owner.try_lock().map_err(io::Error::from)?;
         Ok(Self {
             dir,
+            #[cfg(test)]
+            before_append: None,
             open: None,
             _owner: owner,
         })
@@ -192,6 +196,10 @@ impl Storage for FileStorage {
     }
 
     fn append(&mut self, id: SegmentId, bytes: &[u8]) -> io::Result<()> {
+        #[cfg(test)]
+        if let Some(hook) = self.before_append {
+            hook();
+        }
         self.handle(id)?.write_all(bytes)
     }
 
