@@ -9,6 +9,7 @@ mod diagnostics;
 mod fileid;
 mod inbox;
 mod output;
+mod policy;
 mod scan;
 mod update;
 
@@ -39,7 +40,7 @@ enum Command {
         #[command(subcommand)]
         command: AgentCommand,
     },
-    /// Manage the installed agent's local policy.
+    /// Manage or test policies.
     Policy {
         #[command(subcommand)]
         command: PolicyCommand,
@@ -103,6 +104,8 @@ enum PolicyCommand {
         #[arg(long)]
         config: Option<PathBuf>,
     },
+    /// Evaluate events, file hashes, or paths against a policy with full decision traces.
+    Test(Box<policy::TestArgs>),
 }
 
 fn agent_command(
@@ -148,6 +151,9 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             },
         ),
+        Command::Policy {
+            command: PolicyCommand::Test(args),
+        } => policy::run(*args),
         Command::Explain(args)
         | Command::Agent {
             command: AgentCommand::Explain(args),

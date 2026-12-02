@@ -19,8 +19,11 @@ base64 = { workspace = true }
 clap = { workspace = true }
 # `content-rules`: the deep tier's content tags (#44).
 palisade-fileid = { workspace = true, features = ["content-rules"] }
+# Evaluates policies and builds decision traces for `pal policy test` (#71).
+palisade-policy = { workspace = true }
 # The signed update manifest and its keys (`pal update`, #226).
 palisade-proto = { workspace = true, features = ["local-ipc"] }
+serde = { workspace = true }
 serde_json = { workspace = true }
 # Wipes the update-signing key once it is used.
 zeroize = { workspace = true }

@@ -211,7 +211,7 @@ Commands:
   scan     Scan local files or directories for air-gapped discovery. Use --out scan.palscan to sign and compress the inventory
   explain  Explain the active policy decision for a file and record its redacted trace
   agent    Read diagnostics from the installed endpoint agent
-  policy   Manage the installed agent's local policy
+  policy   Manage or test policies
   inbox    List, inspect and triage applications on the admin listener
   update   Sign and verify the signed update manifest of a release
   help     Print this message or the help of the given subcommand(s)
@@ -312,12 +312,13 @@ Options:
 ## `pal policy`
 
 ```text
-Manage the installed agent's local policy
+Manage or test policies
 
 Usage: pal policy <COMMAND>
 
 Commands:
   import  Verify and activate a signed policy bundle on the enrolled device
+  test    Evaluate events, file hashes, or paths against a policy with full decision traces
   help    Print this message or the help of the given subcommand(s)
 
 Options:
@@ -337,4 +338,33 @@ Arguments:
 Options:
       --config <CONFIG>  Agent install-time configuration
   -h, --help             Print help
+```
+
+## `pal policy test`
+
+```text
+Evaluate events, file hashes, or paths against a policy with full decision traces
+
+Usage: pal policy test [OPTIONS]
+
+Options:
+      --policy <PATH>              Policy file (YAML, JSON, canonical CBOR bundle, or signed envelope). Required for local evaluation; optional draft override with `--server`
+      --candidate <PATH>           Optional candidate/draft policy file to compare decisions against
+      --server <URL>               Server origin for remote evaluation (`POST /dev/v1/policy/test`), such as `https://localhost:8443`
+      --group <UUID>               Target device group UUIDv7 when evaluating against `--server`
+      --policy-version <REVISION>  Expected policy revision to verify against the target policy
+      --ca <PATH>                  PEM CA certificate for `--server` HTTPS connections
+      --token-file <PATH>          Private file containing an optional bearer token for `--server`
+      --events <PATH>              Events input file (JSON event, JSON array, NDJSON/JSONL, or FactsSnapshot YAML/JSON; `-` reads stdin). Repeatable
+      --event-id <UUID>            Recorded event UUIDv7 to evaluate on `--server` (repeatable)
+      --hash <SHA256>              File SHA-256 hex digest to test (repeatable)
+      --path <FILE_PATH>           File path to test (repeatable)
+      --object-type <TYPE>         Object class for `--hash` and `--path` inputs (for example `executable`, `library`, `driver`, `installer`, `script.powershell`) [default: executable]
+      --mode <MODE>                Override device enforcement mode for `--hash` and `--path` inputs (`enforce`, `audit`, `monitor`, `learning`, `disabled`)
+      --user-sid <SID>             User SID context for `--hash` and `--path` inputs
+      --user-writable <BOOL>       Whether `--path` inputs are user-writable (`true` or `false`) [possible values: true, false]
+      --volume <VOLUME>            Volume kind for `--path` inputs (`fixed`, `removable`, `optical`, `network`)
+      --var <NAME=VALUE>           Path variable binding as `NAME=VALUE` (repeatable, for example `--var PROGRAMFILES=C:\Program Files`)
+      --json                       Print structured JSON with per-item decisions, full decision traces, and `unsimulatable` rule warnings
+  -h, --help                       Print help
 ```

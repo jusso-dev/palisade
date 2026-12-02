@@ -79,6 +79,8 @@ All platforms.
 
 ## Feature flags
 
+- `local-ipc` (off by default): enables the `prost`-encoded local diagnostic IPC wire types (`palisade_proto::local`) shared by the Windows agent pipe server and `pal agent`.
+
 - `grpc` enables the generated protobuf messages, tonic client and server for authenticated device notifications. Regenerate the committed bindings with `python3 crates/palisade-proto/grpc/generate.py` and a local `protoc`.
 
 - `issuance` (off by default): X.509 issuance for the internal CA (`pki::issue`, #224): self-signed and cross-signed roots, issuing CAs, device, relay and server certificates, and revocation lists. It adds `rcgen` (encoding only, without its cryptography back end, so every signature comes from a `Signer`) and `time`. The server and the offline ceremony tool enable it. The agent does not, so it never links the issuance code.

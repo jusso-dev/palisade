@@ -1137,6 +1137,9 @@ comment, and each wrapper is tested on the Windows runners.
   adds OS-backed reads and never changes what the portable code reports. It
   has no effect on other targets. The agent enables it on Windows (account
   names for its identity backend, #29); the CLI may, for local diagnostics.
+- `pipe-client` (off by default): implies `os-trust` and adds handle-bound
+  server identity verification and overlapped local named-pipe I/O on Windows
+  for the operator CLI.
 
 ## Stability
 

@@ -48,6 +48,7 @@ use crate::mode::{Connectivity, DeviceState, SessionKind};
 use crate::model::{Field, Mode, ObjectType, PolicyDocument, Rule, RuleId, RuleSetId};
 use crate::validate::{ValidatedPolicy, ValidationError};
 
+pub use super::fidelity::{FidelityAccumulator, FidelityIndex, UnsimulatableRule};
 use super::{ObjectExtras, Trace, TraceLevel, TraceOptions, Tracer};
 
 /// The version of the facts snapshot format.
@@ -189,6 +190,15 @@ pub struct SnapshotSigner {
     /// The leaf thumbprint, SHA-256 hex.
     #[serde(default)]
     pub leaf_thumbprint_sha256: Option<String>,
+    /// The leaf thumbprint, SHA-1 hex (compatibility only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub leaf_thumbprint_sha1: Option<String>,
+    /// The TBS hash of the leaf certificate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub leaf_tbs_hash: Option<String>,
+    /// Trusted signing timestamp, in seconds since the Unix epoch (UTC).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timestamp: Option<i64>,
 }
 
 /// [`SignerStatus`], as a snapshot writes it.
@@ -228,6 +238,8 @@ pub struct SnapshotContext {
     pub user_is_service_account: Option<bool>,
     #[serde(default)]
     pub user_is_system: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_integrity_level: Option<String>,
     #[serde(default)]
     pub device_hostname: Option<String>,
     #[serde(default)]
@@ -244,6 +256,8 @@ pub struct SnapshotContext {
     pub device_tags: Option<Vec<String>>,
     #[serde(default)]
     pub device_os_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_os_build: Option<u32>,
     #[serde(default)]
     pub device_os_edition: Option<String>,
     #[serde(default)]
@@ -260,10 +274,16 @@ pub struct SnapshotContext {
     pub device_is_terminal_server: Option<bool>,
     #[serde(default)]
     pub session_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<u32>,
     #[serde(default)]
     pub session_client_hostname: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_client_ip: Option<String>,
     #[serde(default)]
     pub session_is_remote: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process_command_line: Option<String>,
 }
 
 /// The device's state in a snapshot. Unset fields are the policy's mode,
@@ -525,7 +545,13 @@ impl FactsSnapshot {
                         publisher: s.publisher.clone(),
                         issuer: s.issuer.clone(),
                         leaf_thumbprint_sha256: s.leaf_thumbprint_sha256.clone(),
-                        details: Default::default(),
+                        details: crate::facts::SignerDetails {
+                            leaf_thumbprint_sha1: s.leaf_thumbprint_sha1.clone(),
+                            leaf_tbs_hash: s.leaf_tbs_hash.clone(),
+                            timestamp: s.timestamp,
+                            countersigned: s.timestamp.map(|_| true),
+                            ..crate::facts::SignerDetails::default()
+                        },
                     })
                     .collect(),
             );
@@ -551,6 +577,40 @@ impl FactsSnapshot {
                     .ok_or_else(|| invalid(format!("unknown session type {t}")))?,
             ),
         };
+        let integrity_level = match &c.user_integrity_level {
+            None => None,
+            Some(level) => Some(
+                crate::context::IntegrityLevel::from_name(level)
+                    .ok_or_else(|| invalid(format!("unknown integrity level {level}")))?,
+            ),
+        };
+        let session_client_ip = match &c.session_client_ip {
+            None => None,
+            Some(ip) => Some(
+                ip.parse::<std::net::IpAddr>()
+                    .map_err(|_| invalid(format!("invalid session client IP {ip}")))?,
+            ),
+        };
+        let mut scope = crate::scope::ScopeFacts::default();
+        if c.user_sid.is_some() || c.user_account_name.is_some() || c.user_groups.is_some() {
+            let mut token = crate::scope::Token::new()
+                .with_user(c.user_sid.as_deref(), c.user_account_name.as_deref());
+            if let Some(groups) = &c.user_groups {
+                token = token.with_groups(groups.iter().map(|g| (g.as_str(), false)));
+            }
+            scope.process_token = Some(token);
+        }
+        if let Some(device_id) = self
+            .device_id
+            .as_deref()
+            .and_then(|s| s.parse::<palisade_core::Uuid7>().ok())
+        {
+            scope.device_id = Some(device_id);
+        }
+        let process = c.process_command_line.as_deref().map_or(
+            crate::context::ProcessContext::EMPTY,
+            crate::context::ProcessContext::with_command_line,
+        );
         let context = EvaluationContext {
             user: UserContext {
                 sid: c.user_sid.clone(),
@@ -562,7 +622,7 @@ impl FactsSnapshot {
                 is_elevated: c.user_is_elevated,
                 is_service_account: c.user_is_service_account,
                 is_system: c.user_is_system,
-                integrity_level: None,
+                integrity_level,
                 dn: None,
             },
             device: DeviceContext {
@@ -581,7 +641,7 @@ impl FactsSnapshot {
                 is_laptop: c.device_is_laptop,
                 is_vdi: c.device_is_vdi,
                 is_terminal_server: c.device_is_terminal_server,
-                os_build: None,
+                os_build: c.device_os_build,
                 dn: None,
                 // Not recorded in events yet (#4).
                 boot_phase: None,
@@ -591,25 +651,20 @@ impl FactsSnapshot {
                 session_type,
                 client_hostname: c.session_client_hostname.clone(),
                 is_remote: c.session_is_remote,
-                id: None,
-                client_ip: None,
+                id: c.session_id,
+                client_ip: session_client_ip,
             },
-            // Recorded snapshots carry no network location or scope facts
-            // (#38) yet, so a scope that needs one is unknown in a replay:
-            // a scoped allow does not apply, as on a device that did not
-            // collect them.
+            // Recorded snapshots carry no network location facts (#38) yet, so
+            // a network scope stays unknown in a replay and fails closed.
             network: crate::context::NetworkContext::default(),
-            scope: crate::scope::ScopeFacts::default(),
-            // Nor the time facts, the integrity level, the directory units,
-            // the OS build or the session ID (#33): a criterion on one is
-            // unknown in a replay.
+            scope,
+            // Recorded snapshots carry no trusted time facts (#33): a time
+            // criterion stays unknown in a replay.
             time: crate::context::TimeContext::default(),
             // Nor probed facts (#329): an `env.*`, `reg.*` or `fs.*`
-            // criterion is unknown in a replay.
+            // criterion stays unknown in a replay.
             probes: crate::context::Probes::default(),
-            // Nor the command line, which snapshots do not record for
-            // privacy (#18): a `process.*` criterion is unknown in a replay.
-            process: crate::context::ProcessContext::default(),
+            process,
         };
         Ok(Inputs {
             facts,
@@ -815,7 +870,10 @@ pub struct SimDecision {
 }
 
 impl SimDecision {
-    fn of(d: Option<&Decision>) -> Self {
+    /// Projects an evaluator [`Decision`] (or `None` for a disabled device)
+    /// into a [`SimDecision`].
+    #[must_use]
+    pub fn of(d: Option<&Decision>) -> Self {
         Self {
             outcome: SimOutcome::of(d),
             would_have_been: d.map(SimOutcome::enforce_of),
@@ -824,6 +882,33 @@ impl SimDecision {
             mode: d.map_or(Mode::Disabled, Decision::mode),
         }
     }
+
+    /// Classifies how a decision changes from `self` to `candidate`.
+    #[must_use]
+    pub fn change_to(&self, candidate: &Self) -> Change {
+        classify(self, candidate)
+    }
+}
+
+/// The `snake_case` source that determined the effective mode for `snapshot`
+/// under `policy` (`lockdown`, `mandatory_deny`, `override_session`,
+/// `rule_override`, `rule_set_override`, `object_type`, `control_level`,
+/// `disconnected`, `device_mode`, or `policy_mode`).
+#[must_use]
+pub fn mode_source_of(
+    policy: &ValidatedPolicy,
+    snapshot: &FactsSnapshot,
+    decision: Option<&Decision>,
+) -> &'static str {
+    let doc = policy.document();
+    let state = snapshot.state(doc.policy.mode);
+    super::modes::mode_source(
+        doc,
+        snapshot.object_type,
+        decision,
+        &state,
+        snapshot.device_state.mode.is_some(),
+    )
 }
 
 impl SimOutcome {

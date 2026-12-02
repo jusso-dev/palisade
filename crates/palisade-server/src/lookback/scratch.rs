@@ -35,8 +35,13 @@ impl Scratch {
              PRAGMA temp.cache_size=-8192;
              CREATE TEMP TABLE item (
                  key TEXT PRIMARY KEY, kind TEXT NOT NULL, publisher TEXT, path TEXT,
-                 directory TEXT NOT NULL, rule_id TEXT, first_seen INTEGER NOT NULL,
-                 last_seen INTEGER NOT NULL, would INTEGER NOT NULL, blocked INTEGER NOT NULL
+                 directory TEXT NOT NULL, rule_id TEXT, trace_ref TEXT, mode_source TEXT,
+                 first_seen INTEGER NOT NULL, last_seen INTEGER NOT NULL,
+                 would INTEGER NOT NULL, blocked INTEGER NOT NULL
+             ) WITHOUT ROWID;
+             CREATE TEMP TABLE item_rule (
+                 key TEXT NOT NULL, rule_id TEXT NOT NULL,
+                 PRIMARY KEY (key, rule_id)
              ) WITHOUT ROWID;
              CREATE TEMP TABLE device_item (
                  device TEXT NOT NULL, key TEXT NOT NULL, would INTEGER NOT NULL,
@@ -72,22 +77,34 @@ impl Scratch {
         device: &str,
         t: i64,
         would: bool,
+        mode_source: &str,
     ) -> Result<()> {
         let key = super::item_key(s);
         let path = s.facts.path.as_ref().map(|p| &p.path);
         let directory = path
             .and_then(|p| p.rsplit_once('\\'))
             .map_or("(unknown)", |(d, _)| d);
+        let rule_id = d
+            .and_then(Decision::matched_rule)
+            .map(|r| r.rule_id.to_string());
+        let trace_ref = d.map(|d| d.trace_id().to_string());
         self.0.prepare_cached(
-            "INSERT INTO item VALUES (?1,?2,?3,?4,?5,?6,?7,?7,?8,?9)
+            "INSERT INTO item VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?9,?10,?11)
              ON CONFLICT(key) DO UPDATE SET
                  publisher=coalesce(item.publisher,excluded.publisher),
                  directory=CASE WHEN item.path IS NULL THEN excluded.directory ELSE item.directory END,
                  path=coalesce(item.path,excluded.path), rule_id=coalesce(item.rule_id,excluded.rule_id),
+                 trace_ref=coalesce(item.trace_ref,excluded.trace_ref),
+                 mode_source=coalesce(item.mode_source,excluded.mode_source),
                  first_seen=min(item.first_seen,excluded.first_seen), last_seen=max(item.last_seen,excluded.last_seen),
                  would=item.would+excluded.would, blocked=item.blocked+excluded.blocked",
         )?.execute(params![key, s.object_type.to_string(), super::publisher(s), path, directory,
-            d.and_then(Decision::matched_rule).map(|r| r.rule_id.to_string()), t, would, !would])?;
+            rule_id, trace_ref, mode_source, t, would, !would])?;
+        if let Some(ref rid) = rule_id {
+            self.0
+                .prepare_cached("INSERT OR IGNORE INTO item_rule VALUES (?1,?2)")?
+                .execute(params![key, rid])?;
+        }
         self.0
             .prepare_cached(
                 "INSERT INTO device_item VALUES (?1,?2,?3)
@@ -110,21 +127,27 @@ impl Scratch {
 
     pub(super) fn top_items(&self) -> Result<Vec<Item>> {
         let mut query = self.0.prepare(
-            "SELECT key,kind,publisher,path,rule_id,first_seen,last_seen,would,blocked
+            "SELECT key,kind,publisher,path,rule_id,trace_ref,mode_source,first_seen,last_seen,would,blocked
              FROM item ORDER BY would DESC,blocked DESC,key LIMIT ?1",
         )?;
-        // Count device membership only for the displayed keys.
+        // Count device membership and rule IDs only for the displayed keys.
         let mut items = query
             .query_map([MAX_TOP], |r| {
+                let would: u64 = r.get(9)?;
+                let blocked: u64 = r.get(10)?;
                 Ok(Item {
                     key: r.get(0)?,
                     object_type: r.get(1)?,
                     publisher: r.get(2)?,
                     path: r.get(3)?,
                     rule_id: r.get(4)?,
-                    first_seen: r.get(5)?,
-                    last_seen: r.get(6)?,
-                    totals: totals(r.get(7)?, r.get(8)?),
+                    decision_trace_ref: r.get(5)?,
+                    mode_source: r.get(6)?,
+                    first_seen: r.get(7)?,
+                    last_seen: r.get(8)?,
+                    totals: totals(would, blocked),
+                    simulated: would > 0,
+                    rule_ids: Vec::new(),
                     devices: 0,
                 })
             })?
@@ -132,8 +155,14 @@ impl Scratch {
         let mut count = self
             .0
             .prepare("SELECT count(*) FROM device_item WHERE key=?1")?;
+        let mut rules = self
+            .0
+            .prepare("SELECT rule_id FROM item_rule WHERE key=?1 ORDER BY rule_id")?;
         for item in &mut items {
             item.devices = count.query_row([&item.key], |r| r.get(0))?;
+            item.rule_ids = rules
+                .query_map([&item.key], |r| r.get(0))?
+                .collect::<Result<Vec<String>>>()?;
         }
         Ok(items)
     }

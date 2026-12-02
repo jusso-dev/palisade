@@ -107,6 +107,7 @@ pub mod fieldsets;
 mod registry;
 #[rustfmt::skip]
 mod registry_gen;
+pub mod replay;
 pub mod schema;
 mod value;
 

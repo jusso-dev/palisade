@@ -60,6 +60,7 @@
 
 pub mod effective;
 mod explain;
+pub mod fidelity;
 pub mod groups;
 mod modes;
 pub mod policy_test;
@@ -87,7 +88,7 @@ pub use explain::{
     Catalog, ExplainDoc, Message, TableRow, Verbosity, explain, render_markdown, render_text,
     render_tray,
 };
-pub use modes::{ModeStep, ModeStepKind};
+pub use modes::{ModeStep, ModeStepKind, mode_source};
 pub use privacy::{Observed, Privacy, Redactor};
 pub use record::{RuleStage, TriState};
 

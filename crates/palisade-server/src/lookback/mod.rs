@@ -42,6 +42,7 @@
 mod export;
 mod journal;
 pub use journal::analyse_journal;
+pub mod policy_test;
 pub mod replay;
 pub mod routes;
 mod scratch;
@@ -55,6 +56,9 @@ use palisade_policy::model::PolicyDocument;
 use palisade_policy::scope::{NoLibrary, ScopeLibrary};
 use palisade_policy::trace::simulate::{
     Candidate, Change, DiffSummary, FactsSnapshot, SimOutcome, Simulator,
+};
+pub use palisade_policy::trace::simulate::{
+    FidelityAccumulator, FidelityIndex, UnsimulatableRule, mode_source_of,
 };
 use palisade_policy::validate::ValidatedPolicy;
 use palisade_proto::events::{Event, HostId};
@@ -207,6 +211,14 @@ pub struct Item {
     pub last_seen: i64,
     /// The rule that would block it, or `null` for the implicit deny.
     pub rule_id: Option<String>,
+    /// Whether this item has simulated denies (`would_block > 0`).
+    pub simulated: bool,
+    /// Deterministic decision trace reference for a representative event.
+    pub decision_trace_ref: Option<String>,
+    /// Distinct deciding rule IDs seen for this item (empty for implicit deny).
+    pub rule_ids: Vec<String>,
+    /// Source of the effective enforcement mode for the representative event.
+    pub mode_source: Option<String>,
 }
 
 /// A count for one key of a grouping.
@@ -316,6 +328,10 @@ pub struct Report {
     pub inbox_coverage: Option<Coverage>,
     /// The diff against the candidate, if one was given.
     pub candidate: Option<CandidateDiff>,
+    /// Active policy rules that relied on runtime facts absent from one or
+    /// more replayed events (`unsimulatable`, #71).
+    #[serde(default)]
+    pub unsimulatable_rules: Vec<UnsimulatableRule>,
 }
 
 impl Report {
@@ -477,6 +493,8 @@ fn analyse_pages<B: AsRef<[Event]>>(
     let mut devices: BTreeMap<String, DeviceTally> = BTreeMap::new();
     let mut allowed_by_rule = 0u64;
     let mut replay_mismatches = 0u64;
+    let fidelity = FidelityIndex::new(req.policy);
+    let mut fidelity_acc = FidelityAccumulator::default();
     for page in pages {
         let page = page?;
         scratch.begin_page()?;
@@ -505,6 +523,7 @@ fn analyse_pages<B: AsRef<[Event]>>(
             if totals.events >= MAX_REPLAY_EVENTS as u64 {
                 return Err(AnalysisError::TooManyEvents(MAX_REPLAY_EVENTS + 1));
             }
+            fidelity_acc.tally(&fidelity, s);
             if candidate_sim.is_some() {
                 summary.record(result.change);
                 let list = match result.change {
@@ -548,7 +567,8 @@ fn analyse_pages<B: AsRef<[Event]>>(
                 replay_mismatches += 1;
             }
             if would || blocked {
-                scratch.block(s, d.as_ref(), &device, t, would)?;
+                let source = mode_source_of(req.policy, s, d.as_ref());
+                scratch.block(s, d.as_ref(), &device, t, would, source)?;
             }
         }
         scratch.commit_page()?;
@@ -599,6 +619,7 @@ fn analyse_pages<B: AsRef<[Event]>>(
         devices_ready,
         devices_insufficient_data,
         candidate,
+        unsimulatable_rules: fidelity_acc.finish(&fidelity),
     })
 }
 
