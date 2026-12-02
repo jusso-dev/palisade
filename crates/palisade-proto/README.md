@@ -83,6 +83,8 @@ All platforms.
 
 - `issuance` (off by default): X.509 issuance for the internal CA (`pki::issue`, #224): self-signed and cross-signed roots, issuing CAs, device, relay and server certificates, and revocation lists. It adds `rcgen` (encoding only, without its cryptography back end, so every signature comes from a `Signer`) and `time`. The server and the offline ceremony tool enable it. The agent does not, so it never links the issuance code.
 
+- `local-ipc` (off by default): enables the read-only local diagnostic IPC wire types (`palisade_proto::local`) exchanged between the Windows agent service and the local admin CLI (#67, #220).
+
 ## Stability
 
 Unstable and not published. Anything may change until the first event schema version is published.

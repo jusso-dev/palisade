@@ -574,6 +574,8 @@ mod tests {
             || command == "cargo xtask dist --msi --sign none --out target/dist/snapshot"
             // Trusts a throwaway root machine-wide: CI runners only.
             || command.starts_with("./packaging/sign/")
+            // Exercises live Windows named-pipe diagnostics against an installed MSI: CI runners only.
+            || command.starts_with("./packaging/wix/test-live-diagnostics.ps1 ")
             || command == "cargo xtask release verify target/dist/signed --allow-untimestamped"
     }
 

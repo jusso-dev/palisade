@@ -1137,6 +1137,9 @@ comment, and each wrapper is tested on the Windows runners.
   adds OS-backed reads and never changes what the portable code reports. It
   has no effect on other targets. The agent enables it on Windows (account
   names for its identity backend, #29); the CLI may, for local diagnostics.
+- `pipe-client` (off by default): enables the authenticated Windows named-pipe
+  client helpers (`palisade_fileid::win::pipe`) used by the local CLI to verify
+  the running agent service process and signed image before reading diagnostics (#67, #220).
 
 ## Stability
 
