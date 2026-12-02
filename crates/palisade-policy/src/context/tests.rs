@@ -138,7 +138,21 @@ fn full() -> EvaluationContext {
                 None,
                 crate::context::Probe::Present,
             ),
-        process: crate::context::ProcessContext::with_command_line("a.exe x"),
+        process: crate::context::ProcessContext {
+            parent: crate::context::ProcessAncestor {
+                path: Some(r"C:\Program Files\Acme\updater.exe".to_owned()),
+                file_name: Some("updater.exe".to_owned()),
+                sha256: Some("aa".repeat(32)),
+                publisher: Some("Acme Corp".to_owned()),
+            },
+            grandparent: crate::context::ProcessAncestor {
+                path: Some(r"C:\Program Files\Acme\launcher.exe".to_owned()),
+                file_name: Some("launcher.exe".to_owned()),
+                sha256: Some("bb".repeat(32)),
+                publisher: Some("Acme Corp".to_owned()),
+            },
+            ..crate::context::ProcessContext::with_command_line("a.exe x")
+        },
         ..EvaluationContext::default()
     }
 }
@@ -206,7 +220,7 @@ fn negated(c: &Criterion) -> Option<Criterion> {
 fn every_context_field_is_unknown_when_not_collected() {
     let empty = EvaluationContext::new();
     let fields: Vec<Field> = Field::ALL.into_iter().filter(|f| f.is_context()).collect();
-    assert_eq!(fields.len(), 47);
+    assert_eq!(fields.len(), 55);
     for field in fields {
         let c = sample(field);
         for c in std::iter::once(c.clone()).chain(negated(&c)) {
@@ -1313,4 +1327,63 @@ fn cost_classes() {
         assert_eq!(field.cost_class(), expected, "{field:?}");
     }
     assert!(CostClass::Hot < CostClass::Warm && CostClass::Warm < CostClass::Cold);
+}
+
+#[test]
+fn parent_and_grandparent_context_criteria_match_and_fail_closed() {
+    let ctx = full();
+    for (field, hit, miss) in [
+        (
+            Field::ParentPath,
+            r"C:\Program Files\Acme\updater.exe",
+            r"C:\Windows\System32\cmd.exe",
+        ),
+        (Field::ParentFileName, "updater.exe", "cmd.exe"),
+        (Field::ParentHashSha256, &"aa".repeat(32), &"ff".repeat(32)),
+        (Field::ParentPublisher, "Acme Corp", "Other Vendor"),
+        (
+            Field::GrandparentPath,
+            r"C:\Program Files\Acme\launcher.exe",
+            r"C:\Windows\explorer.exe",
+        ),
+        (Field::GrandparentFileName, "launcher.exe", "explorer.exe"),
+        (
+            Field::GrandparentHashSha256,
+            &"bb".repeat(32),
+            &"ee".repeat(32),
+        ),
+        (Field::GrandparentPublisher, "Acme Corp", "Other Vendor"),
+    ] {
+        assert!(field.is_context());
+        let yes = compile(field, Operator::Equals, &[hit]);
+        let no = compile(field, Operator::Equals, &[miss]);
+        assert_eq!(eval(&yes, &ctx), Match, "{field:?} should match");
+        assert_eq!(eval(&no, &ctx), NoMatch, "{field:?} should not match");
+        assert_eq!(
+            eval(&yes, &EvaluationContext::EMPTY),
+            Unknown,
+            "{field:?} must be unknown when missing"
+        );
+    }
+    assert!(Field::ParentPath.is_parent_context());
+    assert!(!Field::ParentPath.is_grandparent_context());
+    assert!(Field::GrandparentPath.is_grandparent_context());
+    assert!(!Field::GrandparentPath.is_parent_context());
+}
+
+proptest! {
+    #[test]
+    fn parent_and_grandparent_equals_never_matches_distinct_names(
+        a in "[a-z0-9_-]{1,20}\\.exe",
+        b in "[a-z0-9_-]{1,20}\\.exe",
+    ) {
+        prop_assume!(!a.eq_ignore_ascii_case(&b));
+        let mut ctx = EvaluationContext::new();
+        ctx.process.parent.file_name = Some(a.clone());
+        ctx.process.grandparent.file_name = Some(a);
+        let p = compile(Field::ParentFileName, Operator::Equals, &[&b]);
+        let gp = compile(Field::GrandparentFileName, Operator::Equals, &[&b]);
+        prop_assert_eq!(eval(&p, &ctx), NoMatch);
+        prop_assert_eq!(eval(&gp, &ctx), NoMatch);
+    }
 }

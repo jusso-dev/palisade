@@ -264,6 +264,22 @@ pub struct SnapshotContext {
     pub session_client_hostname: Option<String>,
     #[serde(default)]
     pub session_is_remote: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_file_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_hash_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_publisher: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grandparent_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grandparent_file_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grandparent_hash_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grandparent_publisher: Option<String>,
 }
 
 /// The device's state in a snapshot. Unset fields are the policy's mode,
@@ -607,9 +623,24 @@ impl FactsSnapshot {
             // Nor probed facts (#329): an `env.*`, `reg.*` or `fs.*`
             // criterion is unknown in a replay.
             probes: crate::context::Probes::default(),
-            // Nor the command line, which snapshots do not record for
-            // privacy (#18): a `process.*` criterion is unknown in a replay.
-            process: crate::context::ProcessContext::default(),
+            // Command lines are not recorded for privacy (#18); parent and
+            // grandparent image identities are carried when present (#74, #75).
+            process: crate::context::ProcessContext {
+                command_line: None,
+                args: None,
+                parent: crate::context::ProcessAncestor {
+                    path: c.parent_path.clone(),
+                    file_name: c.parent_file_name.clone(),
+                    sha256: c.parent_hash_sha256.clone(),
+                    publisher: c.parent_publisher.clone(),
+                },
+                grandparent: crate::context::ProcessAncestor {
+                    path: c.grandparent_path.clone(),
+                    file_name: c.grandparent_file_name.clone(),
+                    sha256: c.grandparent_hash_sha256.clone(),
+                    publisher: c.grandparent_publisher.clone(),
+                },
+            },
         };
         Ok(Inputs {
             facts,

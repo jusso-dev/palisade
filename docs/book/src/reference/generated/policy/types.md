@@ -273,6 +273,14 @@ matcher.
 | `fs.folder` | Context (#329): whether the folder `target` exists. User-controlled, as `fs.file`. |
 | `process.command_line` | Context (#329): the command line the process was started with, as the agent captured it at creation. Attacker-controlled: whoever starts a process chooses its arguments, so it can only narrow a rule. |
 | `process.argv` | Context (#329): the process's arguments, split as `CommandLineToArgvW` splits them. With `arg_index`, the argument at that position (0 is the program name, -1 the last); without it, any argument after the program name. Attacker-controlled, as `process.command_line`. |
+| `parent.path` | Context (#74, #75): the immediate parent process's normalised image path. |
+| `parent.file_name` | Context (#74, #75): the immediate parent process's image file name. |
+| `parent.hash_sha256` | Context (#74, #75): the immediate parent process image's SHA-256 hash. |
+| `parent.publisher` | Context (#74, #75): the immediate parent process image's trusted signer publisher. |
+| `grandparent.path` | Context (#74, #75): the grandparent process's normalised image path. |
+| `grandparent.file_name` | Context (#74, #75): the grandparent process's image file name. |
+| `grandparent.hash_sha256` | Context (#74, #75): the grandparent process image's SHA-256 hash. |
+| `grandparent.publisher` | Context (#74, #75): the grandparent process image's trusted signer publisher. |
 
 ## FindingSeverity
 
