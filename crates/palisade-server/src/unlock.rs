@@ -31,19 +31,21 @@ use axum::extract::{Path, RawQuery, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
-use axum::{Json, Router};
+use axum::{Extension, Json, Router};
 use palisade_proto::events::{HostId, TenantId, Timestamp, Uuid7};
 use palisade_proto::pki::daily_code::{DailyCode, DeviceSecret, UtcDay};
 use palisade_proto::pki::qr::QrCode;
 use palisade_proto::pki::secret_code::{
     Argon2Params, REDACTED_CODE, SecretCodeError, SecretCodeHash, VerifyOutcome, validate_secret,
 };
+use palisade_proto::pki::unlock::recovery::{self, RecoveryRelease, RecoveryScope};
 use palisade_proto::pki::unlock::{
     Claims, ClaimsError, DEFAULT_LIFETIME, MAX_LIFETIME, MAX_REASON, MAX_TICKET, Operation,
     Operations, ReleaseClaims, ReleaseCommand, UnlockToken, random_nonce,
 };
 use palisade_proto::pki::{Clock, Kid, Signer};
 use palisade_proto::secrets::envelope::{EncryptedField, EnvelopeError, KekProvider, RowContext};
+use palisade_proto::update::{AgentVersion, Arch};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
@@ -148,6 +150,8 @@ pub struct UnlockTokenRecord {
     pub kid: Kid,
     /// Permitted operations.
     pub ops: Operations,
+    /// Exact approved transaction and releases for a v2 recovery approval.
+    pub recovery: Option<RecoveryScope>,
     /// Random 128-bit replay nonce embedded in the token.
     pub nonce: [u8; 16],
     /// Issuing administrator ID.
@@ -369,6 +373,9 @@ pub struct UnlockAuditEntry {
     pub token_id: Option<String>,
     /// Operations involved, if applicable.
     pub ops: Vec<&'static str>,
+    /// Exact recovery scope for token lifecycle events, when applicable.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recovery: Option<RecoveryScope>,
     /// Reason provided by the actor, if any.
     pub reason: Option<String>,
     /// Ticket reference provided by the actor, if any.
@@ -814,6 +821,14 @@ impl UnlockService {
     /// [`UnlockError`] on invalid claims, missing required ticket, or signing
     /// failure.
     pub fn issue_token(&self, req: IssueTokenRequest) -> Result<IssueOutcome, UnlockError> {
+        self.issue(req, None)
+    }
+
+    fn issue(
+        &self,
+        req: IssueTokenRequest,
+        recovery: Option<RecoveryScope>,
+    ) -> Result<IssueOutcome, UnlockError> {
         let now = self.clock.now();
         validate_reason_and_ticket(
             &req.reason,
@@ -860,12 +875,18 @@ impl UnlockService {
             .validate()
             .map_err(|e: ClaimsError| UnlockError::InvalidRequest(e.to_string()))?;
 
+        if recovery.is_some_and(|scope| scope.source.version <= scope.destination.version) {
+            return Err(UnlockError::InvalidRequest(
+                "recovery destination must be older than source".into(),
+            ));
+        }
         let needs_approval = self.policy.requires_dual_approval(req.ops);
         let record = UnlockTokenRecord {
             id,
             tenant: req.tenant,
             device: req.device,
             kid: self.unlock_kid,
+            recovery,
             ops: req.ops,
             nonce,
             issuer: req.issuer,
@@ -897,6 +918,7 @@ impl UnlockService {
                 device: Some(req.device.0.to_string()),
                 group_id: None,
                 token_id: Some(id.to_string()),
+                recovery,
                 ops: ops_labels(req.ops),
                 reason: Some(req.reason),
                 ticket: req.ticket,
@@ -904,9 +926,7 @@ impl UnlockService {
             return Ok(IssueOutcome::PendingApproval(record));
         }
 
-        let signed = UnlockToken::sign(claims, self.signer.as_ref())
-            .map_err(|e| UnlockError::Crypto(e.to_string()))?;
-        let text = Secret::new(signed.to_text());
+        let text = self.sign_token(claims, record.recovery.as_ref())?;
         self.store.insert_token(record.clone());
         self.store.append_audit(UnlockAuditEntry {
             at: now.to_string(),
@@ -916,6 +936,7 @@ impl UnlockService {
             device: Some(req.device.0.to_string()),
             group_id: None,
             token_id: Some(id.to_string()),
+            recovery,
             ops: ops_labels(req.ops),
             reason: Some(req.reason),
             ticket: req.ticket,
@@ -924,6 +945,19 @@ impl UnlockService {
             record,
             token: text,
         }))
+    }
+
+    fn sign_token(
+        &self,
+        claims: Claims,
+        recovery: Option<&RecoveryScope>,
+    ) -> Result<Secret<String>, UnlockError> {
+        match recovery {
+            Some(scope) => recovery::sign(&claims, scope, self.signer.as_ref()),
+            None => UnlockToken::sign(claims, self.signer.as_ref()).map(|t| t.to_text()),
+        }
+        .map(Secret::new)
+        .map_err(|e| UnlockError::Crypto(e.to_string()))
     }
 
     /// Second-admin approval for a `PendingApproval` token (four-eyes).
@@ -959,6 +993,7 @@ impl UnlockService {
                 device: Some(record.device.0.to_string()),
                 group_id: None,
                 token_id: Some(record.id.to_string()),
+                recovery: record.recovery,
                 ops: ops_labels(record.ops),
                 reason: Some(record.reason.clone()),
                 ticket: record.ticket.clone(),
@@ -991,9 +1026,7 @@ impl UnlockService {
             ticket: record.ticket.clone(),
             single_use: record.single_use,
         };
-        let signed = UnlockToken::sign(claims, self.signer.as_ref())
-            .map_err(|e| UnlockError::Crypto(e.to_string()))?;
-        let text = Secret::new(signed.to_text());
+        let text = self.sign_token(claims, record.recovery.as_ref())?;
 
         record.not_before = now;
         record.expires = new_expires;
@@ -1017,6 +1050,7 @@ impl UnlockService {
             device: Some(record.device.0.to_string()),
             group_id: None,
             token_id: Some(record.id.to_string()),
+            recovery: record.recovery,
             ops: ops_labels(record.ops),
             reason: Some(record.reason.clone()),
             ticket: record.ticket.clone(),
@@ -1089,6 +1123,7 @@ impl UnlockService {
             device: Some(record.device.0.to_string()),
             group_id: None,
             token_id: Some(record.id.to_string()),
+            recovery: record.recovery,
             ops: ops_labels(record.ops),
             reason,
             ticket: record.ticket.clone(),
@@ -1122,6 +1157,10 @@ impl UnlockService {
                 device: Some(device.0.to_string()),
                 group_id: None,
                 token_id: Some(id.to_string()),
+                recovery: self
+                    .store
+                    .get_token(tenant, *id)
+                    .and_then(|record| record.recovery),
                 ops: Vec::new(),
                 reason: None,
                 ticket: None,
@@ -1147,6 +1186,7 @@ impl UnlockService {
             device: Some(device.0.to_string()),
             group_id: None,
             token_id: Some(rec.id.to_string()),
+            recovery: rec.recovery,
             ops: ops_labels(rec.ops),
             reason: Some(rec.reason.clone()),
             ticket: rec.ticket.clone(),
@@ -1258,6 +1298,7 @@ impl UnlockService {
             device: None,
             group_id: Some(group_id.to_string()),
             token_id: None,
+            recovery: None,
             ops: Vec::new(),
             reason: None,
             ticket: None,
@@ -1367,6 +1408,7 @@ impl UnlockService {
             device: None,
             group_id: Some(group_id.to_string()),
             token_id: None,
+            recovery: None,
             ops: Vec::new(),
             reason: None,
             ticket: None,
@@ -1433,6 +1475,7 @@ impl UnlockService {
             device: Some(device.0.to_string()),
             group_id: None,
             token_id: None,
+            recovery: None,
             ops: Vec::new(),
             reason: None,
             ticket: None,
@@ -1496,6 +1539,7 @@ impl UnlockService {
             device: Some(device.0.to_string()),
             group_id: None,
             token_id: None,
+            recovery: None,
             ops: ops_labels(ops),
             reason: Some(reason),
             ticket,
@@ -1530,6 +1574,7 @@ impl UnlockService {
             device: Some(device.0.to_string()),
             group_id: None,
             token_id: Some(reset_id.to_string()),
+            recovery: None,
             ops: Vec::new(),
             reason: Some(reason),
             ticket: None,
@@ -1563,6 +1608,7 @@ impl UnlockService {
                 device: Some(device.0.to_string()),
                 group_id: None,
                 token_id: Some(reset_id.to_string()),
+                recovery: None,
                 ops: Vec::new(),
                 reason: None,
                 ticket: None,
@@ -1630,6 +1676,7 @@ impl UnlockService {
             device: Some(device.0.to_string()),
             group_id: None,
             token_id: None,
+            recovery: None,
             ops: vec![Operation::Uninstall.label()],
             reason: Some(reason),
             ticket: None,
@@ -1670,6 +1717,7 @@ impl UnlockService {
                 device: Some(device.0.to_string()),
                 group_id: None,
                 token_id: None,
+                recovery: None,
                 ops: vec![Operation::Uninstall.label()],
                 reason: None,
                 ticket: None,
@@ -1745,7 +1793,22 @@ impl fmt::Debug for UnlockRoutes {
 impl UnlockRoutes {
     /// Builds the Axum [`Router`] for all break-glass unlock endpoints.
     pub fn routes(self) -> Router {
-        Router::new()
+        self.routes_with_updates(None)
+    }
+
+    /// Mounts recovery issuance when a verified update release store is attached.
+    pub fn routes_with_updates(
+        self,
+        updates: Option<Arc<crate::update::MemoryUpdateStore>>,
+    ) -> Router {
+        let mut router = Router::new();
+        if let Some(updates) = updates {
+            router = router.route(
+                "/api/v1/devices/{id}/recovery-approvals",
+                post(http_issue_recovery).layer(Extension(updates)),
+            );
+        }
+        router
             .route("/api/v1/devices/{id}/unlock-tokens", post(http_issue_token))
             .route(
                 "/api/v1/unlock-tokens/{id}/approve",
@@ -1897,7 +1960,7 @@ fn unlock_err_response(err: UnlockError) -> Response {
 }
 
 fn token_record_json(r: &UnlockTokenRecord) -> serde_json::Value {
-    json!({
+    let mut value = json!({
         "id": r.id.to_string(),
         "device_id": r.device.0.to_string(),
         "ops": ops_labels(r.ops),
@@ -1913,10 +1976,16 @@ fn token_record_json(r: &UnlockTokenRecord) -> serde_json::Value {
         "revoked_at": r.revoked_at.map(|t| t.to_string()),
         "used_at": r.used_at.map(|t| t.to_string()),
         "status": r.status,
-    })
+    });
+    if let Some(scope) = r.recovery {
+        value["recovery"] = json!(scope);
+    }
+    value
 }
 
+// Never silently discard a transaction or release binding on the v1 endpoint.
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct IssueTokenBody {
     ops: Vec<String>,
     reason: String,
@@ -1950,7 +2019,7 @@ async fn http_issue_token(
         Ok(ops) => ops,
         Err(resp) => return *resp,
     };
-    match state.service.issue_token(IssueTokenRequest {
+    issue_response(state.service.issue_token(IssueTokenRequest {
         tenant: tok.tenant,
         device,
         issuer: actor,
@@ -1959,7 +2028,68 @@ async fn http_issue_token(
         ticket: body.ticket,
         lifetime_secs: body.lifetime_secs,
         single_use: body.single_use,
-    }) {
+    }))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RecoveryRequest {
+    transaction: Uuid7,
+    arch: Arch,
+    source_version: AgentVersion,
+    destination_version: AgentVersion,
+    reason: String,
+    ticket: Option<String>,
+    lifetime_secs: Option<u64>,
+}
+
+async fn http_issue_recovery(
+    State(state): State<UnlockRoutes>,
+    Extension(updates): Extension<Arc<crate::update::MemoryUpdateStore>>,
+    headers: HeaderMap,
+    Path(device_id): Path<String>,
+    Json(body): Json<RecoveryRequest>,
+) -> Response {
+    let (tok, actor) = match state.authenticate(&headers, PERM_UNLOCK_ISSUE) {
+        Ok(v) => v,
+        Err(resp) => return *resp,
+    };
+    let device = match parse_uuid7(&device_id, "device id") {
+        Ok(id) => HostId(id),
+        Err(resp) => return *resp,
+    };
+    let release = |version| {
+        updates
+            .release(version, body.arch)
+            .map(|r| RecoveryRelease::from(&r.manifest))
+    };
+    let (Some(source), Some(destination)) = (
+        release(body.source_version),
+        release(body.destination_version),
+    ) else {
+        return unlock_err_response(UnlockError::NotFound("verified release"));
+    };
+    let scope = RecoveryScope {
+        transaction: body.transaction,
+        arch: body.arch,
+        source,
+        destination,
+    };
+    let req = IssueTokenRequest {
+        tenant: tok.tenant,
+        device,
+        issuer: actor,
+        ops: Operations::DOWNGRADE,
+        reason: body.reason,
+        ticket: body.ticket,
+        lifetime_secs: body.lifetime_secs,
+        single_use: true,
+    };
+    issue_response(state.service.issue(req, Some(scope)))
+}
+
+fn issue_response(outcome: Result<IssueOutcome, UnlockError>) -> Response {
+    match outcome {
         Ok(IssueOutcome::Issued(issued)) => {
             let qr = QrCode::encode_text(issued.token.expose()).ok();
             no_store_json(
@@ -2305,6 +2435,8 @@ async fn http_issue_release(
 
 #[cfg(test)]
 mod tests {
+    mod recovery_approvals;
+
     use super::*;
     use axum::body::Body;
     use axum::http::Request;
@@ -2345,6 +2477,13 @@ mod tests {
     }
 
     fn harness(policy: UnlockPolicy) -> Harness {
+        harness_with_updates(policy, None)
+    }
+
+    fn harness_with_updates(
+        policy: UnlockPolicy,
+        updates: Option<Arc<crate::update::MemoryUpdateStore>>,
+    ) -> Harness {
         let mut signer = SoftwareSigner::new();
         let p384 = SignatureAlgorithm::EcdsaP384Sha384;
         let root_kid = signer.generate(KeyPurpose::RootCa, p384).unwrap();
@@ -2393,7 +2532,7 @@ mod tests {
             tokens: tokens.clone(),
             clock,
         }
-        .routes();
+        .routes_with_updates(updates);
         Harness {
             service,
             trust,

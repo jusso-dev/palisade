@@ -101,6 +101,8 @@ pub enum Domain {
     /// A signed device-release command for unmanaged uninstall (#222). Signed
     /// by `unlock-token` keys under a separate domain prefix.
     Release,
+    /// Transaction-scoped update recovery approval, signed by an unlock key.
+    Recovery,
     /// An enrolment request's proof of possession of the device key (#223).
     /// Signed by a device key ([`leaf_key::LeafKey`]), never by a key
     /// in a [`Signer`].
@@ -136,6 +138,7 @@ impl Domain {
         Self::Policy,
         Self::Unlock,
         Self::Release,
+        Self::Recovery,
         Self::Enrol,
         Self::Renew,
         Self::Update,
@@ -153,6 +156,7 @@ impl Domain {
             Self::TrustSet => b"palisade-trustset-v1\0",
             Self::Policy => b"palisade-policy-v1\0",
             Self::Unlock => b"palisade-unlock-v1\0",
+            Self::Recovery => b"palisade-recovery-v2\0",
             Self::Release => b"palisade-release-v1\0",
             Self::Enrol => b"palisade-enrol-v1\0",
             Self::Renew => b"palisade-renew-v1\0",
@@ -172,6 +176,7 @@ impl Domain {
             Self::TrustSet => "palisade-trustset-v1",
             Self::Policy => "palisade-policy-v1",
             Self::Unlock => "palisade-unlock-v1",
+            Self::Recovery => "palisade-recovery-v2",
             Self::Release => "palisade-release-v1",
             Self::Enrol => "palisade-enrol-v1",
             Self::Renew => "palisade-renew-v1",
@@ -196,7 +201,10 @@ impl Domain {
                     Self::Policy | Self::BootstrapConfig | Self::Command,
                     KeyPurpose::PolicySigning
                 )
-                | (Self::Unlock | Self::Release, KeyPurpose::UnlockToken)
+                | (
+                    Self::Unlock | Self::Release | Self::Recovery,
+                    KeyPurpose::UnlockToken
+                )
                 | (Self::Update, KeyPurpose::UpdateSigning)
                 | (Self::Catalogue, KeyPurpose::ContentSigning)
         )

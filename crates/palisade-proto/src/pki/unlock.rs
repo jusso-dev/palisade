@@ -61,6 +61,8 @@
 //! [`Operation::Diagnostics`] (#222's proposal). Every other reusable token
 //! is refused, by the encoder and the decoder.
 
+pub mod recovery;
+
 use std::fmt;
 
 use crate::events::{HostId, TenantId, Timestamp, Uuid7};
@@ -225,6 +227,9 @@ impl fmt::Display for Operation {
 pub struct Operations(u16);
 
 impl Operations {
+    /// A downgrade alone.
+    pub const DOWNGRADE: Self = Self(Operation::Downgrade.bit());
+
     const KNOWN: u16 = 0x00ff;
 
     /// The set of `ops`, or `None` if it is empty.
@@ -327,10 +332,10 @@ impl Claims {
         Ok(())
     }
 
-    fn encode(&self) -> Result<Vec<u8>, ClaimsError> {
+    fn encode(&self, version: u8) -> Result<Vec<u8>, ClaimsError> {
         self.validate()?;
         let mut out = Vec::with_capacity(MAX_TOKEN_LEN);
-        out.push(FORMAT_VERSION);
+        out.push(version);
         out.extend_from_slice(self.kid.as_bytes());
         out.extend_from_slice(self.device.0.as_bytes());
         out.extend_from_slice(self.tenant.0.as_bytes());
@@ -346,9 +351,9 @@ impl Claims {
         Ok(out)
     }
 
-    fn decode(r: &mut Reader<'_>) -> Result<Self, DecodeError> {
+    fn decode(r: &mut Reader<'_>, expected_version: u8) -> Result<Self, DecodeError> {
         let version = r.u8()?;
-        if version != FORMAT_VERSION {
+        if version != expected_version {
             return Err(DecodeError::UnsupportedVersion(version));
         }
         let kid = Kid::from_bytes(r.array()?);
@@ -416,7 +421,7 @@ impl UnlockToken {
     /// [`IssueError::Signer`] if signing fails, including a key whose
     /// purpose is not `unlock-token`.
     pub fn sign<S: Signer + ?Sized>(claims: Claims, signer: &S) -> Result<Self, IssueError> {
-        let payload = claims.encode().map_err(IssueError::Claims)?;
+        let payload = claims.encode(FORMAT_VERSION).map_err(IssueError::Claims)?;
         let signature = signer
             .sign(&claims.kid, Domain::Unlock, &payload)
             .map_err(IssueError::Signer)?;
@@ -453,7 +458,7 @@ impl UnlockToken {
             return Err(DecodeError::TooLong);
         }
         let mut r = Reader(bytes);
-        let claims = Claims::decode(&mut r)?;
+        let claims = Claims::decode(&mut r, FORMAT_VERSION)?;
         let payload_len = bytes.len().saturating_sub(r.0.len());
         let payload = bytes.get(..payload_len).ok_or(DecodeError::Truncated)?;
         let alg = SignatureAlgorithm::from_code(r.u8()?).ok_or(DecodeError::UnknownAlgorithm)?;
@@ -798,6 +803,8 @@ pub enum ClaimsError {
     /// The ticket is empty (use `None`), too long or holds a control
     /// character.
     Ticket,
+    /// Recovery requires a single-use downgrade for a strictly older release.
+    InvalidRecovery,
     /// A reusable token allows more than diagnostics.
     ReusableNotDiagnostics,
 }
@@ -809,6 +816,7 @@ impl fmt::Display for ClaimsError {
             Self::TooLong => "the token is valid for more than 30 days",
             Self::Reason => "the reason must be 1 to 128 bytes with no control characters",
             Self::Ticket => "the ticket must be 1 to 64 bytes with no control characters",
+            Self::InvalidRecovery => "invalid recovery approval scope",
             Self::ReusableNotDiagnostics => "only a diagnostics token may be reusable",
         })
     }
@@ -1138,6 +1146,146 @@ mod tests {
                 SkewTolerance::DEFAULT,
             )
             .cloned()
+    }
+
+    #[test]
+    fn recovery_v2_requires_exact_scope_time_nonce_and_signature_domain() {
+        use crate::events::Sha256Hex;
+        use crate::update::{Arch, Sha512Hex};
+        use recovery::{RecoveryError, RecoveryRelease, RecoveryScope};
+
+        let f = fixture(SignatureAlgorithm::Ed25519);
+        let mut claims = claims(f.unlock);
+        claims.ops = Operations::DOWNGRADE;
+        let source = RecoveryRelease {
+            version: "1.1.0".parse().unwrap(),
+            sha256: Sha256Hex::from_bytes([1; 32]),
+            sha512: Sha512Hex::from_bytes([2; 64]),
+        };
+        let destination = RecoveryRelease {
+            version: "1.0.0".parse().unwrap(),
+            sha256: Sha256Hex::from_bytes([3; 32]),
+            sha512: Sha512Hex::from_bytes([4; 64]),
+        };
+        let scope = RecoveryScope {
+            transaction: uuid(4),
+            arch: Arch::X86_64,
+            source,
+            destination,
+        };
+        let token = recovery::sign(&claims, &scope, &f.signer).unwrap();
+        let check = |text: &str, scope: &RecoveryScope| {
+            recovery::verify(
+                text,
+                &f.trust,
+                claims.tenant,
+                claims.device,
+                scope,
+                at(NOW),
+                |_| false,
+            )
+        };
+        assert_eq!(check(&token, &scope), Ok(claims.nonce));
+        let mutations: &[fn(&mut RecoveryScope)] = &[
+            |s| s.transaction = uuid(5),
+            |s| s.arch = Arch::Aarch64,
+            |s| s.source.version.patch += 1,
+            |s| s.destination.version.patch += 1,
+            |s| s.source.sha256 = s.destination.sha256,
+            |s| s.source.sha512 = s.destination.sha512,
+            |s| s.destination.sha256 = s.source.sha256,
+            |s| s.destination.sha512 = s.source.sha512,
+        ];
+        for mutate in mutations {
+            let mut changed = scope;
+            mutate(&mut changed);
+            assert_eq!(check(&token, &changed), Err(RecoveryError::Scope));
+        }
+        for (tenant, device) in [
+            (TenantId(uuid(5)), claims.device),
+            (claims.tenant, HostId(uuid(5))),
+        ] {
+            assert_eq!(
+                recovery::verify(&token, &f.trust, tenant, device, &scope, at(NOW), |_| false),
+                Err(RecoveryError::Scope)
+            );
+        }
+        for time in [at(claims.not_before.unix_micros() - 1), claims.expires] {
+            assert_eq!(
+                recovery::verify(
+                    &token,
+                    &f.trust,
+                    claims.tenant,
+                    claims.device,
+                    &scope,
+                    time,
+                    |_| false
+                ),
+                Err(RecoveryError::OutsideWindow)
+            );
+        }
+        assert_eq!(
+            recovery::verify(
+                &token,
+                &f.trust,
+                claims.tenant,
+                claims.device,
+                &scope,
+                at(NOW),
+                |spent| *spent == claims.nonce
+            ),
+            Err(RecoveryError::UnavailableNonce)
+        );
+        assert!(UnlockToken::from_text(&token).is_err());
+        assert!(ReleaseCommand::from_text(&token).is_err());
+        let legacy = UnlockToken::sign(claims.clone(), &f.signer).unwrap();
+        assert!(matches!(
+            check(&legacy.to_text(), &scope),
+            Err(RecoveryError::Decode(DecodeError::UnsupportedVersion(1)))
+        ));
+
+        let mut bytes = crockford::decode(&token).unwrap();
+        let payload_len = bytes.len() - 1 - SignatureAlgorithm::Ed25519.signature_len();
+        // Substitute the destination SHA-512 in both the wire scope and the
+        // expected package evidence. Only the signature can catch this change.
+        let mut substituted = bytes.clone();
+        substituted[payload_len - 64..payload_len].copy_from_slice(source.sha512.as_bytes());
+        let mut substituted_scope = scope;
+        substituted_scope.destination.sha512 = source.sha512;
+        assert_eq!(
+            check(&crockford::encode(&substituted), &substituted_scope),
+            Err(RecoveryError::Signature(
+                crate::pki::VerifyError::BadSignature
+            ))
+        );
+        let wrong_domain = f
+            .signer
+            .sign(&claims.kid, Domain::Unlock, &bytes[..payload_len])
+            .unwrap();
+        bytes[payload_len + 1..].copy_from_slice(wrong_domain.bytes());
+        assert_eq!(
+            check(&crockford::encode(&bytes), &scope),
+            Err(RecoveryError::Signature(
+                crate::pki::VerifyError::BadSignature
+            ))
+        );
+        bytes.push(0);
+        assert_eq!(
+            check(&crockford::encode(&bytes), &scope),
+            Err(RecoveryError::Decode(DecodeError::TrailingBytes))
+        );
+
+        let upgrade = RecoveryScope {
+            source: destination,
+            destination: source,
+            ..scope
+        };
+        assert!(recovery::sign(&claims, &upgrade, &f.signer).is_err());
+        claims.kid = f.policy;
+        assert!(recovery::sign(&claims, &scope, &f.signer).is_err());
+        claims.kid = f.unlock;
+        claims.ops = Operations::new(&[Operation::Stop, Operation::Downgrade]).unwrap();
+        assert!(recovery::sign(&claims, &scope, &f.signer).is_err());
     }
 
     #[test]

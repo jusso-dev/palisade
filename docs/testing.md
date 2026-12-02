@@ -489,30 +489,51 @@ file. The existing external-upgrade scenario requests an authorized token itself
 The external scenario now requires the enrolled service to reconnect on its own. Native
 verification of this path is pending.
 
-**Automatic downgrade authorization remains open (#66, base `057a0c694`).**
+**Signed recovery approvals (#66).** A management listener with both the unlock
+issuer and verified update store attached exposes
+`POST /api/v1/devices/{id}/recovery-approvals`. Supply a per-update UUIDv7
+`transaction`, `arch` (`x86_64` or `aarch64`), `source_version` (failed N+1),
+`destination_version` (previous N), `reason`, and optionally `ticket` and
+`lifetime_secs`. The destination must be older. The issuer takes SHA-256 and
+SHA-512 for each package from the store, which checks both hashes and length
+against the signed release manifest at publication.
 
-- Check-in offers carry the candidate version, rollout ID and percentage.
-  Before handoff, the manager verifies N's signed manifest and cached MSI.
-  The detached helper rechecks the cached package against the journal and
-  invokes MSI in reinstall mode. WiX requires both `ALLOWDOWNGRADE=1` and a successful
-  `--unlock-downgrade` check by the enrolled agent, including for a custom data directory.
-- The management unlock issuer supports per-device `Downgrade` grants and
-  second-admin approval when configured. Its signed claims identify the
-  tenant, device, operations, validity window and nonce. They omit the source
-  and destination releases. The signed TUF target's `allow_downgrade` flag
-  expresses release policy separately. The MSI authorization call receives
-  only the token. A single-use nonce redeemed before a later MSI failure is
-  spent on retry.
-- Automatic recovery needs a grant from the unlock issuer that binds the
-  approved device and rollback transaction to the exact N+1 and N releases,
-  including versions, architecture and package digests. The helper needs
-  protected delivery before the upgrade. The installer must check the package against that
-  approval even when N's cached MSI predates the recovery protocol. Keep the
-  credential out of logs and reports. Recovery after interruption must honor
-  expiry, delivered revocations and nonce redemption while allowing only that
-  transaction to resume. The portable helper test models MSI refusal (1603)
-  on the first rollback and on retry, and checks that the snapshot and
-  journal survive.
+Issuance uses the authenticated tenant, device path, `agent.unlock.issue` and
+the configured downgrade ticket, lifetime and second-admin policies. HTTP 201
+returns the signed approval once in `token`. HTTP 202 returns a pending record
+with the exact releases in `record.recovery`. A distinct administrator with
+`agent.unlock.approve` can release it at
+`POST /api/v1/unlock-tokens/{id}/approve`. The existing token audit and
+revocation routes use the record ID. Receipts include the recovery scope and
+omit the credential.
+
+The v2 approval uses the unlock key under the `palisade-recovery-v2` signature
+domain. The recovery verifier requires the trusted tenant, device, transaction,
+architecture, both versions and all four digests from independent evidence.
+It checks trusted time and calls the consumer's nonce lookup for delivered
+revocations and prior redemption. Rechecking an unspent approval for the same
+transaction is safe. Version-1 unlocks keep their existing semantics. Their
+verifier rejects a scoped approval and the recovery verifier rejects v1.
+Both issuance endpoints reject unknown request fields to prevent an accidental
+v1 request from silently discarding release constraints.
+
+```sh
+cargo test --locked -p palisade-server -p palisade-proto --lib recovery_
+```
+
+**Installed automatic recovery remains open.** The helper and MSI still use the
+existing downgrade gate. Check-in offers carry the candidate version, rollout
+ID and percentage. The helper rechecks the cached package against the journal
+and invokes MSI in reinstall mode. WiX requires both `ALLOWDOWNGRADE=1` and
+a successful `--unlock-downgrade` check by the enrolled agent, including for
+a custom data directory. The portable helper test models MSI refusal (1603)
+twice and checks that the snapshot and journal survive. Completing the installed
+path requires a stable per-update transaction ID in protected storage, protected
+approval delivery before upgrade, and independent verification of the failed
+candidate and cached MSI, including older MSIs. The installer must bind durable
+nonce redemption to that transaction and handle interrupted retries while
+honoring expiry and delivered revocations. The TUF target's `allow_downgrade`
+flag remains a separate release policy.
 
 The portable store rollback fixture exercises the helper with a disposable sealed
 `identity.bin`, a committed SQLite WAL, and encrypted file-backed spools in both

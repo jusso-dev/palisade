@@ -179,7 +179,7 @@ impl ProductionEnrol {
                     tokens: self.tokens.clone(),
                     clock: Arc::clone(&self.service.clock),
                 }
-                .routes(),
+                .routes_with_updates(self.service.updates.get().cloned()),
             );
         }
         server

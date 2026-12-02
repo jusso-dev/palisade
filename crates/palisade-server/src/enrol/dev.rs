@@ -654,7 +654,7 @@ impl DevServer {
             tokens: Arc::clone(&self.unlock_tokens) as Arc<dyn crate::token::TokenStore>,
             clock: Arc::clone(&self.clock),
         }
-        .routes()
+        .routes_with_updates(Some(Arc::clone(&self.updates)))
     }
 
     /// Authenticated scoped learning window & report API routes (#70):
