@@ -74,7 +74,11 @@ impl ProductionEnrol {
         database: Option<&Database>,
     ) -> Result<Self, String> {
         let store: Arc<dyn EnrolStore> = Arc::new(MemoryStore::default());
-        Self::load_with_store(cfg, store, clock, database)
+        let stack = Self::load_with_store(cfg, store, clock, database)?;
+        if let Some(db) = database {
+            stack.service.set_policy_database(db.clone());
+        }
+        Ok(stack)
     }
 
     /// As [`Self::load`], injecting a custom [`EnrolStore`] implementation.

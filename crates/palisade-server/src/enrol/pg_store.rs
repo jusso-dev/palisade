@@ -751,17 +751,22 @@ impl PgEnrolStore {
         let version = i64::try_from(published.version)
             .map_err(|_| DbError("policy version overflows i64".to_owned()))?;
         let mut tx = self.db.tenant_tx(&scope(tenant)).await?;
-        sqlx::query(
+        let written = sqlx::query(
             "INSERT INTO palisade.published_policy
                 (tenant_id, group_id, version, bundle_hash, envelope, published_at)
              VALUES ($1, $2, $3, $4, $5,
-                 'epoch'::timestamptz + $6 * interval '1 microsecond')
+                 'epoch'::timestamptz + $6::bigint * interval '1 microsecond')
              ON CONFLICT (tenant_id, group_id)
              DO UPDATE SET
                  version = EXCLUDED.version,
                  bundle_hash = EXCLUDED.bundle_hash,
                  envelope = EXCLUDED.envelope,
-                 published_at = EXCLUDED.published_at",
+                 published_at = CASE WHEN published_policy.version = EXCLUDED.version
+                                     THEN published_policy.published_at ELSE EXCLUDED.published_at END
+             WHERE published_policy.version < EXCLUDED.version
+                OR (published_policy.version = EXCLUDED.version
+                    AND published_policy.bundle_hash = EXCLUDED.bundle_hash
+                    AND published_policy.envelope = EXCLUDED.envelope)",
         )
         .bind(uuid(tenant.0))
         .bind(uuid(group))
@@ -771,7 +776,32 @@ impl PgEnrolStore {
         .bind(now.unix_micros())
         .execute(tx.conn())
         .await?;
+        if written.rows_affected() != 1 {
+            return Err(DbError(
+                "group policy version already superseded or reused".into(),
+            ));
+        }
         tx.commit().await
+    }
+
+    /// Check-ins and push subscriptions need only the advertised version and digest.
+    pub(super) async fn policy_head(
+        &self,
+        tenant: TenantId,
+        group: Uuid7,
+    ) -> Result<Option<(u64, Sha256Hex)>, DbError> {
+        let mut tx = self.db.tenant_tx(&scope(tenant)).await?;
+        let row: Option<(i64, Vec<u8>)> = sqlx::query_as(
+            "SELECT version, bundle_hash FROM palisade.published_policy WHERE tenant_id=$1 AND group_id=$2"
+        ).bind(uuid(tenant.0)).bind(uuid(group)).fetch_optional(tx.conn()).await?;
+        tx.commit().await?;
+        row.map(|(version, hash)| {
+            Ok((
+                u64::try_from(version).map_err(|_| DbError("negative policy version".into()))?,
+                sha256(&hash, "published_policy.bundle_hash")?,
+            ))
+        })
+        .transpose()
     }
 
     /// Reads the published policy bundle envelope for `(tenant, group)`.

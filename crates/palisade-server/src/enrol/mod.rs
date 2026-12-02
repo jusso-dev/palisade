@@ -42,6 +42,7 @@ pub mod inventory;
 pub mod limit;
 pub mod pg_store;
 pub mod production;
+mod publication;
 mod push;
 pub mod repo;
 pub mod store;
@@ -171,6 +172,8 @@ pub struct EnrolService {
     by_code: Limiter<Sha256Hex>,
     escrow_sessions: Mutex<BTreeMap<[u8; palisade_proto::pki::escrow::KEY_ID_LEN], PendingEscrow>>,
     quarantine_policies: Mutex<BTreeMap<(TenantId, Uuid7), Published>>,
+    policy_db: std::sync::OnceLock<crate::db::Database>,
+    policy_nudges: tokio::sync::broadcast::Sender<(TenantId, Uuid7)>,
     health: std::sync::OnceLock<health::Store>,
     events: std::sync::OnceLock<Arc<dyn EventStore>>,
     hits: std::sync::OnceLock<Arc<crate::analytics::routes::MemoryHitStore>>,
@@ -213,6 +216,8 @@ impl EnrolService {
             by_code: Limiter::new(CODE_LIMIT_PER_HOUR, Duration::from_secs(3600)),
             escrow_sessions: Mutex::default(),
             quarantine_policies: Mutex::default(),
+            policy_db: std::sync::OnceLock::new(),
+            policy_nudges: tokio::sync::broadcast::channel(256).0,
             health: std::sync::OnceLock::new(),
             events: std::sync::OnceLock::new(),
             hits: std::sync::OnceLock::new(),
@@ -224,6 +229,44 @@ impl EnrolService {
 
     fn health(&self) -> &health::Store {
         self.health.get_or_init(health::Store::default)
+    }
+
+    /// Selects the PostgreSQL signed policy store for operator publication and device delivery.
+    pub fn set_policy_database(&self, db: crate::db::Database) -> bool {
+        self.policy_db.set(db).is_ok()
+    }
+
+    async fn policy_head(
+        &self,
+        tenant: TenantId,
+        group: Uuid7,
+    ) -> Result<Option<(u64, Sha256Hex)>, crate::db::DbError> {
+        match self.policy_db.get() {
+            Some(db) => {
+                PgEnrolStore::new(db.clone())
+                    .policy_head(tenant, group)
+                    .await
+            }
+            None => Ok(self
+                .store
+                .published(tenant, group)
+                .map(|p| (p.version, p.bundle_hash))),
+        }
+    }
+
+    async fn policy_bytes(
+        &self,
+        tenant: TenantId,
+        group: Uuid7,
+        base: Option<Sha256Hex>,
+    ) -> Result<Option<Arc<[u8]>>, crate::db::DbError> {
+        if let Some(db) = self.policy_db.get() {
+            return Ok(PgEnrolStore::new(db.clone())
+                .published(tenant, group)
+                .await?
+                .map(|p| p.envelope));
+        }
+        Ok(self.store.policy_bytes(tenant, group, base))
     }
 
     /// Selects persistent health storage before serving the first check-in.
@@ -1368,6 +1411,15 @@ async fn check_in(
         quarantined = device.quarantined,
         "check-in"
     );
+    let policy_head = if device.quarantined {
+        svc.quarantine_policy(device.tenant, device.group)
+            .map(|p| (p.version, p.bundle_hash))
+    } else {
+        match svc.policy_head(device.tenant, device.group).await {
+            Ok(head) => head,
+            Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        }
+    };
     let (revoked_unlock_nonces, cli_lockout_reset_id, release_command) =
         if let Some(unlock) = svc.unlock.get() {
             let confirmed: Vec<[u8; 16]> = report
@@ -1445,11 +1497,6 @@ async fn check_in(
     } else {
         None
     };
-    let published = if device.quarantined {
-        svc.quarantine_policy(device.tenant, device.group)
-    } else {
-        svc.store.published(device.tenant, device.group)
-    };
     let (revocation_version, _) = svc.store.revocation_snapshot(Some(device.tenant));
     let commands = if headers
         .get("palisade-defer-uploads")
@@ -1469,8 +1516,8 @@ async fn check_in(
     };
     let mut response = json_response(&CheckInResponse {
         server_time: now,
-        policy_version: published.as_ref().map(|p| p.version),
-        bundle_hash: published.as_ref().map(|p| p.bundle_hash),
+        policy_version: policy_head.map(|(version, _)| version),
+        bundle_hash: policy_head.map(|(_, hash)| hash),
         trust_version: svc.authority.trust_version(),
         next_checkin_s: svc.settings.checkin_interval_s,
         // Taken at most `MAX_COMMANDS`, so this cannot fail.
@@ -1552,9 +1599,10 @@ async fn policy(
         .as_deref()
         .and_then(|q| q.strip_prefix("base="))
         .and_then(|hash| hash.parse().ok());
-    match svc.store.policy_bytes(device.tenant, device.group, base) {
-        Some(envelope) => binary_response(&envelope),
-        None => refuse(StatusCode::NOT_FOUND, ErrorCode::NotFound),
+    match svc.policy_bytes(device.tenant, device.group, base).await {
+        Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        Ok(Some(envelope)) => binary_response(&envelope),
+        Ok(None) => refuse(StatusCode::NOT_FOUND, ErrorCode::NotFound),
     }
 }
 

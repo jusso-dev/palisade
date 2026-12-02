@@ -60,6 +60,7 @@ impl AgentService for Service {
     ) -> Result<Response<SignedPolicy>, Status> {
         self.authenticate_probe(&request)?;
         self.published(request.extensions().get::<ClientCert>(), None)
+            .await
     }
 
     async fn get_policy_delta(
@@ -77,6 +78,7 @@ impl AgentService for Service {
             request.extensions().get::<ClientCert>(),
             Some(palisade_proto::events::Sha256Hex::from_bytes(bytes)),
         )
+        .await
     }
 
     async fn upload_events(
@@ -137,10 +139,13 @@ impl AgentService for Service {
         let device = svc
             .device(cert.as_ref())
             .map_err(|_| Status::unauthenticated("device certificate required"))?;
-        let mut publications = svc
-            .store
-            .publications()
-            .ok_or_else(|| Status::unavailable("store does not support subscriptions"))?;
+        let mut publications = if svc.policy_db.get().is_some() {
+            svc.policy_nudges.subscribe()
+        } else {
+            svc.store
+                .publications()
+                .ok_or_else(|| Status::unavailable("store does not support subscriptions"))?
+        };
         let mut commands = svc.command_nudges.subscribe();
         let requested = request.into_inner();
         if !matches!(requested.bundle_sha256.len(), 0 | 32) {
@@ -149,9 +154,12 @@ impl AgentService for Service {
         let (tx, rx) = mpsc::channel(1);
         // Subscribe before reading the current publication so a concurrent publish
         // is either visible here or already queued in the broadcast receiver.
-        if let Some(policy) = svc.store.published(device.tenant, device.group)
-            && (Some(policy.version) != requested.policy_version
-                || policy.bundle_hash.as_bytes().as_slice() != requested.bundle_sha256)
+        if let Some((version, hash)) = svc
+            .policy_head(device.tenant, device.group)
+            .await
+            .map_err(|_| Status::unavailable("policy store unavailable"))?
+            && (Some(version) != requested.policy_version
+                || hash.as_bytes().as_slice() != requested.bundle_sha256)
         {
             let _ = tx.try_send(Ok(Nudge {
                 kind: Kind::PolicyAvailable as i32,
@@ -258,7 +266,7 @@ impl Service {
         Ok(())
     }
 
-    fn published(
+    async fn published(
         &self,
         cert: Option<&ClientCert>,
         base: Option<palisade_proto::events::Sha256Hex>,
@@ -278,8 +286,9 @@ impl Service {
         }
         let envelope = self
             .0
-            .store
             .policy_bytes(device.tenant, device.group, base)
+            .await
+            .map_err(|_| Status::unavailable("policy store unavailable"))?
             .ok_or_else(|| Status::not_found("no policy published for this group"))?;
         Ok(Response::new(SignedPolicy {
             envelope: envelope.to_vec(),

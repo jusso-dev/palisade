@@ -302,7 +302,7 @@ impl ReportStore for PgReports {
                 "INSERT INTO palisade.readiness_report
                    (id, tenant_id, group_id, policy_id, policy_revision, window_from, window_until,
                     devices, devices_ready, would_block, report)
-                 VALUES ($1, $2, $3, $4, $5, to_timestamp($6), to_timestamp($7), $8, $9, $10, $11)",
+                 VALUES ($1, $2, $3, $4, $5, to_timestamp($6::bigint::double precision), to_timestamp($7::bigint::double precision), $8, $9, $10, $11)",
             )
             .bind(uuid(report.id))
             .bind(uuid(tenant.0))

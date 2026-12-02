@@ -95,13 +95,6 @@ impl DevReadiness {
             .with_state(self)
     }
 
-    /// The policy published for the group, decoded and validated, with its
-    /// library sets.
-    fn published(&self) -> Result<(ValidatedPolicy, BundleSets), String> {
-        published(&self.store, self.tenant, self.group)?
-            .ok_or_else(|| "no policy is published for the group; send one as `policy`".to_owned())
-    }
-
     fn devices(&self) -> BTreeSet<HostId> {
         group_devices(&self.store, self.tenant, self.group)
     }
@@ -117,29 +110,48 @@ pub(crate) fn published(
     let Some(published) = store.published(tenant, group) else {
         return Ok(None);
     };
+    decode_published(&published).map(Some)
+}
+
+fn decode_published(
+    published: &crate::enrol::Published,
+) -> Result<(ValidatedPolicy, BundleSets), String> {
     let limits = BundleLimits::DEFAULT;
     let envelope = Envelope::decode(&published.envelope, &limits)
         .map_err(|e| format!("the published envelope does not decode: {e}"))?;
+    if palisade_proto::policy_bundle::content_hash(envelope.payload()) != published.bundle_hash {
+        return Err("the published bundle does not match its digest".into());
+    }
     let bundle = PolicyBundle::decode(envelope.payload(), &limits)
         .map_err(|e| format!("the published bundle does not decode: {e}"))?;
     let policy = bundle
         .validate()
         .map_err(|e| format!("the published policy is not valid: {} errors", e.len()))?;
-    Ok(Some((policy, BundleSets::new(&bundle))))
+    Ok((policy, BundleSets::new(&bundle)))
 }
 
 /// The enrolled, unrevoked devices of `group`.
-pub(crate) fn group_devices(
-    store: &MemoryStore,
+pub(crate) fn group_devices<S: EnrolStore + ?Sized>(
+    store: &Arc<S>,
     tenant: TenantId,
     group: Uuid7,
 ) -> BTreeSet<HostId> {
     store
-        .devices()
+        .list_devices(tenant)
         .into_iter()
-        .filter(|d| d.tenant == tenant && d.group == group && !d.revoked)
+        .filter(|d| d.group == group && !d.revoked)
         .map(|d| d.device)
         .collect()
+}
+
+/// SHA-256 of the sorted, fixed-width device IDs replayed for the group.
+pub(crate) fn membership_hash(devices: &BTreeSet<HostId>) -> palisade_proto::events::Sha256Hex {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    for device in devices {
+        hash.update(device.0.as_bytes());
+    }
+    palisade_proto::events::Sha256Hex::from_bytes(hash.finalize().into())
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -202,6 +214,7 @@ async fn run(State(s): State<DevReadiness>, body: Bytes) -> Response {
             Err(e) => return problem(StatusCode::BAD_REQUEST, format!("bad body: {e}")),
         }
     };
+    let mut base_hash = None;
     let (policy, sets) = match &body.policy {
         Some(v) => match document(v, "policy").map(|d| d.validate()) {
             Ok(Ok(p)) => (p, None),
@@ -213,10 +226,19 @@ async fn run(State(s): State<DevReadiness>, body: Bytes) -> Response {
             }
             Err(r) => return *r,
         },
-        None => match s.published() {
-            Ok((p, sets)) => (p, Some(sets)),
-            Err(e) => return problem(StatusCode::CONFLICT, e),
-        },
+        None => {
+            let Some(base) = s.store.published(s.tenant, s.group) else {
+                return problem(
+                    StatusCode::CONFLICT,
+                    "no policy is published for the group; send one as `policy`",
+                );
+            };
+            base_hash = Some(base.bundle_hash);
+            match decode_published(&base) {
+                Ok((p, sets)) => (p, Some(sets)),
+                Err(e) => return problem(StatusCode::CONFLICT, e),
+            }
+        }
     };
     let candidate = match &body.candidate {
         Some(v) => match document(v, "candidate") {
@@ -319,6 +341,17 @@ async fn run(State(s): State<DevReadiness>, body: Bytes) -> Response {
     };
     if live_group && observed_policy {
         stored.report["inbox_coverage_source"] = json!("live_group");
+        // Ad hoc thresholds may tighten the default gate, never relax it.
+        let defaults = ReadinessParams::default();
+        if params.period_days == defaults.period_days
+            && params.min_observation_days >= defaults.min_observation_days
+            && params.max_would_blocks_per_device_per_day
+                <= defaults.max_would_blocks_per_device_per_day
+            && params.max_distinct_new_items_per_day <= defaults.max_distinct_new_items_per_day
+        {
+            stored.report["publication_members_hash"] = json!(membership_hash(&group));
+            stored.report["publication_base_hash"] = json!(base_hash);
+        }
     }
     if let Err(e) = s.reports.save(s.tenant, stored.clone()).await {
         tracing::error!(error = %e, "a readiness report could not be stored");

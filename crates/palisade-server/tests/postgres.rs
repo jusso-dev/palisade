@@ -4459,3 +4459,6 @@ mod trust_source;
 
 #[path = "postgres/inbox_ticket.rs"]
 mod inbox_ticket;
+
+#[path = "postgres/group_enforcement.rs"]
+mod group_enforcement;

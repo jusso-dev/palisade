@@ -34,7 +34,15 @@ type AdminState = (Arc<EnrolService>, Arc<dyn TokenStore>);
 
 /// Mounts the authenticated operator enrolment and device-lifecycle routes.
 pub(super) fn routes(service: Arc<EnrolService>, tokens: Arc<dyn TokenStore>) -> Router {
-    Router::new()
+    let policy = if service.policy_db.get().is_some() {
+        Router::new().route(
+            "/api/v1/groups/{group}/policy/enforce",
+            post(super::publication::publish),
+        )
+    } else {
+        Router::new()
+    };
+    policy
         .route("/api/v1/enrol/codes", post(create_code).get(list_codes))
         .route("/api/v1/enrol/codes/{hash}", delete(revoke_code))
         .route("/api/v1/devices", get(list_devices))

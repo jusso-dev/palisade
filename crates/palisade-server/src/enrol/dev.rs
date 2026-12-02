@@ -76,7 +76,7 @@ pub struct DevServer {
     /// Shared application inbox store (#79).
     pub inbox: Arc<dyn crate::inbox::store::InboxStore>,
     /// Shared readiness report history, including observed group coverage.
-    pub reports: Arc<crate::lookback::store::MemoryReports>,
+    pub reports: Arc<dyn crate::lookback::store::ReportStore>,
     /// Shared rule hit-report store for analytics hygiene (#76).
     pub hits: Arc<crate::analytics::routes::MemoryHitStore>,
     /// Shared signed agent update release & rollout store (#66).
