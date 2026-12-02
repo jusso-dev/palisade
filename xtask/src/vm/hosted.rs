@@ -256,6 +256,7 @@ fn start_server(
     work: &Path,
     update_source: Option<&Path>,
     recovery_trial: bool,
+    inventory_fixture: Option<&Path>,
 ) -> Result<DevServer, String> {
     let (admin, agent) = crate::e2e::free_ports()?;
     // The dev server writes its TLS file paths into its configuration as
@@ -274,6 +275,11 @@ fn start_server(
         .args(["--agent-port", &agent.to_string()]);
     if let Some(path) = update_source {
         command.arg("--update-source").arg(path);
+    }
+    if let Some(dir) = inventory_fixture {
+        command.env("PALISADE_TEST_INVENTORY_DIR", dir);
+    } else {
+        command.env_remove("PALISADE_TEST_INVENTORY_DIR");
     }
     if recovery_trial {
         command.env("PALISADE_TEST_INSTALLED_RECOVERY", "1");
@@ -540,6 +546,7 @@ fn installed_pal() -> PathBuf {
 struct Run<'a> {
     root: &'a Path,
     opts: &'a Options,
+    inventory_fixture: Option<PathBuf>,
     current: PathBuf,
     next: PathBuf,
     logs: PathBuf,
@@ -568,7 +575,8 @@ impl<'a> Run<'a> {
         };
         let trial = opts.scenarios.iter().any(|s| super::update_trial(s));
         let parity = opts.scenarios.iter().any(|s| s == "audit-enforce-parity");
-        if (trial || parity)
+        let inventory_trial = opts.scenarios.iter().any(|s| s == "inventory-delta");
+        if (trial || parity || inventory_trial)
             && (service_registered()? || data_dir().exists() || opts.out.join("server").exists())
         {
             return Err("selected trial needs a fresh guest and fresh server directory".into());
@@ -608,10 +616,23 @@ impl<'a> Run<'a> {
             None
         };
         let recovery_trial = opts.scenarios.iter().any(|s| s == "self-update-rollback");
-        let server = start_server(exe, &opts.out, source.as_deref(), recovery_trial)?;
+        let inventory_fixture = if inventory_trial {
+            let profile = std::env::var_os("USERPROFILE").ok_or("missing Windows user profile")?;
+            Some(PathBuf::from(profile).join(format!("palisade-inventory-{}", std::process::id())))
+        } else {
+            None
+        };
+        let server = start_server(
+            exe,
+            &opts.out,
+            source.as_deref(),
+            recovery_trial,
+            inventory_fixture.as_deref(),
+        )?;
         Ok(Self {
             root,
             opts,
+            inventory_fixture,
             current,
             next,
             logs,
@@ -957,7 +978,7 @@ impl<'a> Run<'a> {
                     Err(format!("the corpus command exited {status}"))
                 }
             }
-            "installer-learning" | "audit-enforce-parity" => {
+            "installer-learning" | "audit-enforce-parity" | "inventory-delta" => {
                 if name == "installer-learning"
                     && !self.opts.scenarios.iter().any(|s| s == name)
                     && !std::env::var("PALISADE_TEST_INSTALLER_LEARNING").is_ok_and(|v| v == "true")
@@ -971,21 +992,30 @@ impl<'a> Run<'a> {
                 if name == "installer-learning" {
                     let wix = crate::dist::msi::ensure_wix(&crate::dist::target_dir(self.root)?)?;
                     command.arg("--wix").arg(wix);
+                } else if name == "inventory-delta" {
+                    command.arg("--fixture-dir").arg(
+                        self.inventory_fixture
+                            .as_ref()
+                            .ok_or("missing inventory fixture path")?,
+                    );
                 } else {
                     command.arg("--pal").arg(installed_pal());
                 }
                 let device = server_log(&self.server)
                     .and_then(|log| super::enrolled_device_id(&log))
                     .ok_or("missing enrolled service identity")?;
+                if name != "inventory-delta" {
+                    command
+                        .arg("--port")
+                        .arg(self.server.admin_port.to_string())
+                        .arg("--ca")
+                        .arg(self.server.dir.join("root.crt"))
+                        .arg("--events")
+                        .arg(&self.server.events);
+                }
                 let status = command
-                    .arg("--port")
-                    .arg(self.server.admin_port.to_string())
-                    .arg("--ca")
-                    .arg(self.server.dir.join("root.crt"))
                     .arg("--server-log")
                     .arg(&self.server.log)
-                    .arg("--events")
-                    .arg(&self.server.events)
                     .arg("--device")
                     .arg(device)
                     .arg("--out")
@@ -1304,14 +1334,22 @@ fn run_disposable(root: &Path, opts: &Options) -> Result<Vec<ScenarioResult>, St
     let plan = super::plan(&opts.scenarios)?;
     std::fs::create_dir_all(&opts.out)
         .map_err(|e| format!("cannot create {}: {e}", opts.out.display()))?;
-    if opts.scenarios.iter().any(|s| s == "audit-enforce-parity") {
-        // A setup failure or skipped prerequisite must never leave an older qualification behind.
-        for file in ["audit-enforce-parity.json", "audit-enforce-parity.md"] {
-            let report = opts.out.join(file);
-            if let Err(e) = std::fs::remove_file(&report)
-                && e.kind() != std::io::ErrorKind::NotFound
-            {
-                return Err(format!("cannot clear {}: {e}", report.display()));
+    // A setup failure or skipped prerequisite must never leave an older qualification behind.
+    for (scenario, files) in [
+        (
+            "audit-enforce-parity",
+            &["audit-enforce-parity.json", "audit-enforce-parity.md"][..],
+        ),
+        ("inventory-delta", &["inventory-delta.json"][..]),
+    ] {
+        if opts.scenarios.iter().any(|s| s == scenario) {
+            for file in files {
+                let report = opts.out.join(file);
+                if let Err(e) = std::fs::remove_file(&report)
+                    && e.kind() != std::io::ErrorKind::NotFound
+                {
+                    return Err(format!("cannot clear {}: {e}", report.display()));
+                }
             }
         }
     }
@@ -1470,6 +1508,12 @@ mod tests {
         let parity = run_disposable(&out, &opts).unwrap();
         assert!(matches!(parity[0].outcome, Outcome::Failed(_)));
         assert!(evidence.iter().all(|p| !p.exists()));
+        opts.scenarios = vec!["inventory-delta".into()];
+        let inventory = out.join("inventory-delta.json");
+        std::fs::write(&inventory, "stale").unwrap();
+        let trial = run_disposable(&out, &opts).unwrap();
+        assert!(matches!(trial[0].outcome, Outcome::Failed(_)));
+        assert!(!inventory.exists());
         std::fs::remove_dir_all(out).unwrap();
         let report = crate::junit::parse(&xml).unwrap();
         assert_eq!(report.failures, 1);

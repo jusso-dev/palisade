@@ -178,7 +178,7 @@ fn signed_diagnostics() -> Result<(), String> {
         std::process::id()
     ));
     std::fs::create_dir(&work).map_err(|e| e.to_string())?;
-    let trial = start_server(exe, &work, None, false)
+    let trial = start_server(exe, &work, None, false, None)
         .map_err(|_| "loopback enrollment server failed to start".to_owned())
         .and_then(|server| with_package(Path::new(&msi), &server, root));
     std::fs::remove_dir_all(work).map_err(|e| e.to_string())?;

@@ -202,16 +202,44 @@ pub struct MemoryDeviceInventory {
     pub(crate) snapshot_reads: std::sync::atomic::AtomicUsize,
     state: Mutex<MemoryState>,
     propagation: Option<std::sync::Arc<super::MemoryEvents>>,
+    trial_directory: Option<String>,
 }
 
 impl MemoryDeviceInventory {
-    pub(crate) fn with_propagation(events: std::sync::Arc<super::MemoryEvents>) -> Self {
+    pub(crate) fn with_propagation(
+        events: std::sync::Arc<super::MemoryEvents>,
+        trial_directory: Option<String>,
+    ) -> Self {
         Self {
             #[cfg(test)]
             snapshot_reads: Default::default(),
             state: Mutex::default(),
             propagation: Some(events),
+            trial_directory: trial_directory.map(|dir| device_path_key(&dir)),
         }
+    }
+
+    // The disposable dev server records only committed fixture deltas. The same
+    // store receives uploads from the authenticated HTTPS and gRPC listeners.
+    fn record_trial_commit(&self, device: HostId, batch: &InventoryBatch) {
+        let Some(directory) = &self.trial_directory else {
+            return;
+        };
+        let snapshot = matches!(batch.kind, BatchKind::Snapshot { final_batch: true });
+        let mut entries = Vec::new();
+        if !snapshot {
+            for delta in batch.entries.as_slice() {
+                let path = device_path_key(delta.path.as_str());
+                if path
+                    .rsplit_once('\\')
+                    .is_some_and(|(parent, _)| parent == directory)
+                {
+                    entries.push(serde_json::json!({"path": delta.path, "op": delta.op, "sha256": delta.sha256}));
+                }
+            }
+        }
+        tracing::info!(event = "inventory.trial_commit", device = %device.0, seq = batch.seq,
+            generation = batch.generation, snapshot, entries = %serde_json::Value::Array(entries));
     }
 
     fn lock(&self) -> MutexGuard<'_, MemoryState> {
@@ -420,6 +448,7 @@ impl DeviceInventoryStore for MemoryDeviceInventory {
                         dev.active_generation = dev.staging_generation;
                         dev.active_seq = dev.staging_seq;
                         dev.complete = true;
+                        self.record_trial_commit(device, batch);
                         dev.staging_generation = 0;
                         dev.staging_seq = 0;
                         if let Some(events) = &self.propagation {
@@ -494,6 +523,7 @@ impl DeviceInventoryStore for MemoryDeviceInventory {
                         }
                     })?;
                     dev.active_seq = batch.seq;
+                    self.record_trial_commit(device, batch);
                     if let (Some(events), Some(changes)) = (&self.propagation, changes) {
                         events.inventory_committed(tenant, device, changes, now);
                     }

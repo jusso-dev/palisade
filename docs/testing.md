@@ -311,6 +311,35 @@ line): `palisade-server dev-unlock <out>/server --device <id> --op uninstall`, t
 error 1060 and that `%ProgramFiles%\Palisade` is gone. If the dev server's directory is gone too,
 no token can be issued: discard the VM.
 
+### Installed file inventory changes (#60)
+
+On a clean, disposable Windows guest, run from an elevated prompt with Python 3 and
+the packaged agent. Use a local NTFS user profile with an active USN journal. The
+hosted harness installs the MSI, enrols the service with its loopback dev server and
+uninstalls it after the trial. Select this scenario explicitly.
+
+```powershell
+cargo xtask vm hosted --current target/dist/current --next target/dist/next --scenario inventory-delta --out target/inventory-trial --disposable
+```
+
+Once the server commits the baseline, the trial creates a copy of `System32/where.exe`
+in the user's profile, appends bytes, renames it and deletes it. Each mutation waits
+for the previous upload. For each step, the observer has five seconds from the start
+of the filesystem operation to read the expected committed SQLite row. It checks the
+independently calculated flat SHA-256, stable volume and file ID, rename history and
+deletion timestamp. It also checks the volume's journal cursor.
+
+Creation must appear in the first committed delta after the snapshot. All four changes
+must arrive for the enrolled device in sequence, before a second check-in after the
+corresponding mutation. Rename requires a removal at the original path and a present
+entry at the new path. Both removals must carry the last known hash. The dev server
+records the fixture entries only. `target/inventory-trial/inventory-delta.json` records
+local and server observation times separately and retains completed steps on failure.
+
+The observer passed a macOS replay using scripted SQLite changes, a benign PE and
+four uploads through an enrolled gRPC client. Windows service latency and live USN
+delivery still require a native run.
+
 ### Controlled-device Audit/Enforce parity (#71)
 
 The Windows pilot archives contain 986 x64 development records, 1,209 ARM64 development

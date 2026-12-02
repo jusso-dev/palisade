@@ -94,6 +94,11 @@ pub const SCENARIOS: &[Scenario] = &[
         &["enrol"],
     ),
     scenario(
+        "inventory-delta",
+        "Time four PE changes in the installed inventory and verify the next authenticated deltas",
+        &["check-in"],
+    ),
+    scenario(
         "policy-delivery",
         "The service downloads, verifies and activates a published policy bundle",
         &["check-in"],
@@ -227,7 +232,10 @@ pub fn plan(selected: &[String]) -> Result<Vec<&'static Scenario>, String> {
     if selected.is_empty() {
         return Ok(SCENARIOS
             .iter()
-            .filter(|s| !update_trial(s.name) && s.name != "audit-enforce-parity")
+            .filter(|s| {
+                !update_trial(s.name)
+                    && !matches!(s.name, "audit-enforce-parity" | "inventory-delta")
+            })
             .collect());
     }
     if selected.len() != 1 && selected.iter().any(|s| s == "audit-enforce-parity") {
@@ -996,6 +1004,17 @@ mod tests {
     #[test]
     fn plans_add_prerequisites_and_cleanup() {
         assert!(plan(&[]).unwrap().iter().all(|s| !update_trial(s.name)));
+        assert!(!names(&plan(&[]).unwrap()).contains(&"inventory-delta"));
+        assert_eq!(
+            names(&plan(&["inventory-delta".into()]).unwrap()),
+            [
+                "install",
+                "enrol",
+                "check-in",
+                "inventory-delta",
+                "uninstall"
+            ]
+        );
         let parity = "audit-enforce-parity";
         assert!(!names(&plan(&[]).unwrap()).contains(&parity));
         assert_eq!(
