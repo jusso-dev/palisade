@@ -1120,10 +1120,10 @@ Incomplete observations supersede earlier reports and cannot authorize publicati
 
 A missing inventory generation or file identity leaves coverage and triage unknown.
 The response names the gap in `missing_evidence` and uses JSON null for unknown triage
-counts. An observed zero is numeric. The production identity repository is process-local:
-after a restart the device must supply the required identities again. Hashless decisions,
-multi-execution aggregates and files the inbox cannot classify also leave live coverage
-unknown. Live inventory and event collection has a 64 MiB input budget per request.
+counts. An observed zero is numeric. Production stores authenticated file identities in
+PostgreSQL by tenant and SHA-256. A readiness report can use those identities immediately
+after a restart. Missing identities, hashless decisions, multi-execution aggregates and
+files the inbox cannot classify leave live coverage unknown. Live inventory and event collection has a 64 MiB input budget per request.
 Historical decision replay retains its separate streamed implementation.
 
 A development report over the current group's published policy includes live inbox coverage and
