@@ -75,7 +75,7 @@ def learning_policy(roots, writers):
 def activate(args, roots, writers):
     policy = learning_policy(roots, writers)
     window = policy["policy"]["mode_options"]["time_box"]
-    return {**publish_and_wait(args, policy), "from": window["from"], "until": window["until"]}
+    return {**publish_and_wait(args, policy, required_mode=window["mode"]), "from": window["from"], "until": window["until"]}
 
 
 def evaluate(events, installed, policy, writers, sid):
@@ -129,6 +129,24 @@ def passed(report):
     return (not report["unexpected_event_ids"] and all(
         report["files"][role]["status"] == status
         for role, status in (("machine", "captured"), ("user", "captured"), ("outside", "no_capture_observed"))))
+
+
+def count_writer_start(event, counts, writers, periods, policy, sid):
+    """Count uploaded starts during each install, including the separately launched MSI service."""
+    if event["host"]["id"] != policy["device"]:
+        return
+    image = path_key(event["process"].get("image_path_normalised", ""))
+    for role, writer in writers.items():
+        if image != path_key(str(writer)) or not periods[role][0] <= utc(event["ts"]) <= periods[role][1]:
+            continue
+        row = counts[role]
+        row["starts"] += 1
+        receipt = event.get("policy", {})
+        if (event.get("mode") == "learning" and receipt.get("hash") == policy["bundle_hash"]
+                and receipt.get("version") == policy["revision"]):
+            row["signed_learning_starts"] += 1
+            if role == "user" and event.get("user", {}).get("sid") == sid:
+                row["installing_user_starts"] += 1
 
 
 def trial_diagnostics(agent_dir, server_log, activated_at, device, installed):
@@ -211,7 +229,9 @@ def qualify(args, work):
         raise RuntimeError("Fixture install directory already exists")
     installed_msi = False
     try:
+        machine_start = datetime.now(timezone.utc)
         subprocess.run([writers["machine"], "/i", msi, "/qn", "/norestart"], check=True, timeout=120)
+        machine_end = datetime.now(timezone.utc)
         installed_msi = True
         # Install as the current user, resolving the destination with the user's known folder.
         install_user = """
@@ -221,9 +241,11 @@ $dir = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) ('Progra
 [IO.File]::Copy($env:FIXTURE_SOURCE, (Join-Path $dir 'user.exe'))
 Start-Sleep -Seconds 2
 """
+        user_start = datetime.now(timezone.utc)
         subprocess.run([writers["user"], "-NoProfile", "-NonInteractive", "-Command", install_user],
                        env={**os.environ, "FIXTURE_NAME": tag, "FIXTURE_SOURCE": str(work / "user.exe")},
                        check=True, timeout=45)
+        periods = {"machine": (machine_start, machine_end), "user": (user_start, datetime.now(timezone.utc))}
         # A fresh, unscoped process writes a distinct PE beside the per-user application.
         subprocess.run([sys.executable, "-I", "-c",
                         "import shutil,sys; shutil.copyfile(sys.argv[1], sys.argv[2])",
@@ -233,10 +255,15 @@ Start-Sleep -Seconds 2
         # Read only service uploads. A file existing on disk alone cannot pass.
         deadline = time.monotonic() + 180
         items = []
+        starts = {role: Counter() for role in writers}
         with args.events.open("rb") as stream:
             while True:
-                items.extend(e for e in records(stream) if e.get("event_type") == "learning.item"
-                             and e["learning"].get("window_revision") == policy["revision"])
+                for event in records(stream):
+                    if event.get("event_type") == "learning.item":
+                        if event["learning"].get("window_revision") == policy["revision"]:
+                            items.append(event)
+                    elif event.get("event_type") == "process.created":
+                        count_writer_start(event, starts, writers, periods, policy, sid)
                 if time.monotonic() >= deadline:
                     break
                 time.sleep(2)
@@ -244,6 +271,7 @@ Start-Sleep -Seconds 2
         report["observation_wait_seconds"] = 180
         report["diagnostics"] = trial_diagnostics(Path(os.environ["ProgramData"]) / "Palisade", args.server_log,
                                                   activated_at, policy["device"], installed)
+        report["diagnostics"]["writer_starts_during_install"] = starts
         args.out.write_text(json.dumps(report, indent=2), encoding="utf-8")
         print(json.dumps(report), flush=True)
         if not passed(report):

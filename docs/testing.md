@@ -225,9 +225,10 @@ cargo xtask vm hosted --current target/dist/current --next target/dist/next --di
 | `uninstall` | The package is removed, along with the service and the program files. It is always attempted once `install` was attempted, but removal is not guaranteed: issuing the unlock token or `msiexec /x` can fail and leave the package installed. A hosted runner is discarded after the job; on your own machine, remove it by hand as an administrator (below) or discard the VM. If neither package is installed (an install that rolled back), it passes when no service or program file is left |
 
 For `installer-learning`, select `--scenario installer-learning` on the disposable x64
-Windows harness command above. The consolidated CI run enables it on non-draft PRs
-labelled `etw-pilot`. The loopback dev server signs a 20-minute learning window.
-After the enrolled service reports the published hash with signature enforcement active,
+Windows harness command above. On non-draft PRs labelled `etw-pilot`, the x64 package
+job installs the candidate again with a fresh ETW session after the corpus run.
+The loopback dev server signs a 20-minute learning window.
+After the enrolled service reports the published hash, signature enforcement and Learning mode,
 a sample MSI installs one harmless executable under Program Files. A current-user
 PowerShell installer copies another under `%LOCALAPPDATA%\Programs`. Python copies
 a third executable into the same per-user directory as an unrelated writer. All three
@@ -236,7 +237,9 @@ payloads stay unexecuted.
 The script hashes the source and installed files and reads the server's authenticated
 event journal for three minutes after the writes. The job log and
 `<out>/installer-learning.json` contain the expected identities, observed learning
-items and discrepancies. Both payloads require matching paths, hashes, writers, device,
+items and discrepancies. The report also counts authenticated process starts for each
+writer image during its install and how many carried the active learning policy.
+Both payloads require matching paths, hashes, writers, device,
 window revision and in-window timestamps. The per-user item also requires the installing
 user's SID and hash-or-publisher treatment. Missing items, unverified identities and
 unexpected captures fail the scenario.

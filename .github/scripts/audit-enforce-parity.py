@@ -186,7 +186,7 @@ def qualify(args, work):
         for revision, mode in enumerate(("audit", "enforce"), 1):
             document = policy_for(files, mode, revision)
             phase = phases[mode] = {"document": document, "attempts": {}}
-            phase["receipt"] = publish_and_wait(args, document, require_device_mode=True)
+            phase["receipt"] = publish_and_wait(args, document, required_mode=mode)
             for role, file in files.items():
                 phase["attempts"][role] = launch(file)
             # Let post-start decisions drain under the policy that produced the launches.

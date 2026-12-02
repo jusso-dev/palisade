@@ -48,11 +48,11 @@ class AuditEnforceParity(unittest.TestCase):
                             patch("time.sleep"), patch("time.monotonic", side_effect=[0, 1, 301]):
                         policy = {"policy": {"mode": "enforce", "revision": 2}}
                         if mode == "Some(Enforce)":
-                            receipt = publish(args, policy, require_device_mode=True)
+                            receipt = publish(args, policy, required_mode="enforce")
                             self.assertEqual(receipt["device_mode"], "enforce")
                         else:
                             with self.assertRaises(RuntimeError):
-                                publish(args, policy, require_device_mode=True)
+                                publish(args, policy, required_mode="enforce")
 
     def test_identical_policy_and_workload(self):
         files = {"deny": self.file, "allow": {"path": r"C:\trial\palisade-agent.exe", "sha256": "c" * 64}}
@@ -109,8 +109,8 @@ class AuditEnforceParity(unittest.TestCase):
                 (root / name).write_text("test")
             args = SimpleNamespace(device="guest", pal=root / "pal.exe", events=root / "journal", out=root / "report")
             qualify = trial["qualify"]
-            def activate(_, doc, *, require_device_mode):
-                self.assertTrue(require_device_mode)
+            def activate(_, doc, *, required_mode):
+                self.assertEqual(required_mode, doc["policy"]["mode"])
                 if doc["policy"]["mode"] == "audit":
                     return self.receipt
                 raise RuntimeError("activation failed")
@@ -141,8 +141,8 @@ class AuditEnforceParity(unittest.TestCase):
             args = SimpleNamespace(device="private-device", pal=root / "pal.exe", events=root / "events", out=root / "report")
             modes, launches, events = [], [], []
 
-            def activate(_, document, *, require_device_mode):
-                self.assertTrue(require_device_mode)
+            def activate(_, document, *, required_mode):
+                self.assertEqual(required_mode, document["policy"]["mode"])
                 modes.append(document["policy"]["mode"])
                 return {"device": args.device, "revision": len(modes), "bundle_hash": str(len(modes)) * 64}
 

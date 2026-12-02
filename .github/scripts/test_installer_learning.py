@@ -1,12 +1,14 @@
 """Portable tests of the native evidence comparison, with synthetic service records."""
 
 import copy
+from collections import Counter
 import importlib.util
 from io import BytesIO
 import json
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 
 spec = importlib.util.spec_from_file_location("fixture", Path(__file__).with_name("installer-learning.py"))
@@ -35,6 +37,34 @@ class InstallerLearning(unittest.TestCase):
 
     def report(self, rows):
         return fixture.evaluate(rows, self.installed, self.policy, self.writers, "sid")
+
+    def test_activation_waits_for_time_box_mode(self):
+        with patch.object(fixture, "publish_and_wait", return_value=self.policy) as publish:
+            fixture.activate(None, [Path("root")], self.writers.values())
+        document = publish.call_args.args[1]["policy"]
+        self.assertEqual(document["mode"], "audit")
+        self.assertEqual(document["mode_options"]["time_box"]["mode"], "learning")
+        self.assertEqual(publish.call_args.kwargs, {"required_mode": "learning"})
+
+    def test_start_evidence_is_bounded_to_device_writer_period_and_policy(self):
+        self.policy["bundle_hash"] = "d" * 64
+        periods = {role: (fixture.utc("2026-01-01T01:01:00Z"), fixture.utc("2026-01-01T01:02:00Z"))
+                   for role in self.writers}
+        starts = {role: Counter() for role in self.writers}
+        for role, writer in self.writers.items():
+            event = {"event_type": "process.created", "ts": "2026-01-01T01:01:10Z", "host": {"id": "device"},
+                     "process": {"image_path_normalised": writer}, "mode": "learning", "user": {"sid": "sid"},
+                     "policy": {"hash": self.policy["bundle_hash"], "version": 2}}
+            for changes in ({}, {"mode": "audit"}, {"policy": {"version": 1}}, {"user": {}},
+                            {"host": {"id": "foreign"}}, {"ts": self.policy["from"]},
+                            {"process": {"image_path_normalised": r"C:\other\writer.exe"}}):
+                fixture.count_writer_start({**event, **changes}, starts, self.writers, periods, self.policy, "sid")
+            self.assertEqual(starts[role]["starts"], 4)
+            self.assertEqual(starts[role]["signed_learning_starts"], 2)
+        self.assertEqual(starts["user"]["installing_user_starts"], 1)
+        report = self.report([])
+        report["diagnostics"] = {"writer_starts_during_install": starts}
+        self.assertFalse(fixture.passed(report))
 
     def test_pass_requires_both_files_and_no_unrelated_capture(self):
         self.assertTrue(fixture.passed(self.report(self.rows)))

@@ -672,7 +672,6 @@ jobs:
       # allowed, so the reports go to the job log and summary rather than
       # an upload.
       - env:
-          PALISADE_TEST_INSTALLER_LEARNING: ${{ matrix.arch == 'x64' && github.event_name == 'pull_request' && !github.event.pull_request.draft && contains(github.event.pull_request.labels.*.name, 'etw-pilot') }}
           PALISADE_TEST_SCAN_IMAGE_FILE: ${{ matrix.scan_image_file }}
           PALISADE_TEST_SCAN_CONTEXT: default
           PALISADE_TEST_SCAN_EVIDENCE_DIR: target/vm-results/hosted/offline-scans
@@ -688,6 +687,10 @@ jobs:
         env:
           ARCH: ${{ matrix.arch }}
         run: ./.github/scripts/hosted-catalogue-pilot.ps1
+      # A fresh service and ETW queue isolate fixture writes from the preceding corpus scan.
+      - name: Qualify scoped installer writes on the installed x64 agent
+        if: matrix.arch == 'x64' && github.event_name == 'pull_request' && !github.event.pull_request.draft && contains(github.event.pull_request.labels.*.name, 'etw-pilot')
+        run: cargo xtask vm hosted --current target/dist/next --next target/dist/next --scenario installer-learning --out target/vm-results/installer-learning
       - name: Observe 1,000 real process starts on the hosted endpoint
         if: github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'etw-pilot')
         run: cargo test -p palisade-agent --locked --lib telemetry::windows::tests::native_spawn_storm -- --exact --ignored --nocapture
