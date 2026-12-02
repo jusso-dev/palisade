@@ -19,6 +19,19 @@ Which allow decides among allows of different kinds.
 | `most_restrictive` | `allow_contained`, then `allow`, then `allow_elevated` (with `condition: always` before `if_required`). The default. |
 | `most_permissive` | The reverse: `allow_elevated` (`if_required` before `always`), then `allow`, then `allow_contained`. |
 
+## AllowedEventsMode
+
+How allowed execution decisions are reported by the agent event pipeline
+(#63, #197).
+
+| Value | Meaning |
+|---|---|
+| `complete` | Upload every allowed decision in full. |
+| `first_seen` | Upload the first occurrence per tuple per window in full, then count repeats. |
+| `summary` | Aggregate allowed decisions into periodic summaries (default). |
+| `per_rule` | Upload full allowed events only for rules with `effects.log = always`; other allowed decisions are summarised. |
+| `off` | Suppress allowed execution events (only for explicitly configured exceptions). |
+
 ## ApprovalScope
 
 Who a device-local approval applies to.
@@ -148,6 +161,17 @@ How one rule relates to the policy mode (#36).
 | `inherit` | Follow the effective mode. The default. |
 | `always_enforce` | Enforce this rule even in audit or learning mode. |
 | `never_enforce` | Never enforce this rule: it only reports what it would block. |
+
+## EventFilterOp
+
+Comparison operator for a field predicate in `EventFilterExpr` (#63, #197).
+
+| Value | Meaning |
+|---|---|
+| `equals` | Exact match (case-insensitive for paths and names). |
+| `starts_with` | Prefix match (case-insensitive for paths and names). |
+| `ends_with` | Suffix match (case-insensitive for paths and names). |
+| `contains` | Substring match (case-insensitive for paths and names). |
 
 ## EventSeverity
 

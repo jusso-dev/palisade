@@ -23,6 +23,7 @@ pub(crate) mod connection;
 pub(crate) mod nt;
 mod signature;
 mod system;
+pub mod time_sync;
 #[cfg(windows)]
 pub mod windows;
 
@@ -30,6 +31,7 @@ pub use signature::{DEFAULT_MAX_FILE_SIZE, FileidSignatures, SignatureSettings};
 #[cfg(windows)]
 pub(crate) use system::absolute;
 pub use system::{StdEnvironment, StdFile, StdFileSystem, SystemClock};
+pub use time_sync::{OsTimeSync, parse_w32tm_status};
 
 use palisade_core::platform::{ErrorKind, PlatformError};
 

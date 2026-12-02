@@ -42,6 +42,7 @@ use std::io;
 use std::time::Duration;
 
 use super::crc32c::crc32c;
+use super::crypto::SpoolCipher;
 use super::segment::{self, Class, MAGIC, StoredRecord, Tail};
 use super::storage::{SegmentId, Storage};
 
@@ -378,6 +379,7 @@ const fn index(class: Class) -> usize {
 pub struct SegmentSpool<S> {
     storage: S,
     limits: SpoolLimits,
+    cipher: Option<SpoolCipher>,
     segments: [VecDeque<Segment>; 7],
     /// Whether each class's newest segment may take more records. A write
     /// that failed closes it, so its damaged tail is never appended to.
@@ -395,6 +397,7 @@ impl<S> fmt::Debug for SegmentSpool<S> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("SegmentSpool")
             .field("bytes", &self.bytes)
+            .field("encrypted", &self.cipher.is_some())
             .field("head", &self.state.head.map(|(s, _)| s))
             .finish_non_exhaustive()
     }
@@ -407,7 +410,31 @@ impl<S: Storage> SegmentSpool<S> {
     ///
     /// The storage failed. Damaged data is not an error: it is cut off
     /// and reported in [`Recovery`].
-    pub fn open(mut storage: S, limits: SpoolLimits) -> Result<(Self, Recovery), SpoolError> {
+    pub fn open(storage: S, limits: SpoolLimits) -> Result<(Self, Recovery), SpoolError> {
+        Self::open_with_cipher(storage, limits, None)
+    }
+
+    /// Opens an encrypted-at-rest spool on `storage` (#63), sealing record
+    /// payloads with `cipher` (AES-256-GCM) before writing and authenticating
+    /// them on read and recovery.
+    ///
+    /// # Errors
+    ///
+    /// The storage failed. Damaged or undecryptable tails are cut off and
+    /// reported in [`Recovery`].
+    pub fn open_encrypted(
+        storage: S,
+        limits: SpoolLimits,
+        cipher: SpoolCipher,
+    ) -> Result<(Self, Recovery), SpoolError> {
+        Self::open_with_cipher(storage, limits, Some(cipher))
+    }
+
+    fn open_with_cipher(
+        mut storage: S,
+        limits: SpoolLimits,
+        cipher: Option<SpoolCipher>,
+    ) -> Result<(Self, Recovery), SpoolError> {
         let (state, status) = match storage.read_state()? {
             None => (State::default(), StateStatus::Absent),
             Some(bytes) => match State::decode(&bytes) {
@@ -418,6 +445,7 @@ impl<S: Storage> SegmentSpool<S> {
         let mut spool = Self {
             storage,
             limits,
+            cipher,
             segments: Default::default(),
             open: [true; 7],
             state,
@@ -461,7 +489,13 @@ impl<S: Storage> SegmentSpool<S> {
     }
 
     fn read_segment(&mut self, id: SegmentId) -> Result<Vec<StoredRecord>, SpoolError> {
-        Ok(segment::decode(&self.storage.read(id)?, id.class).records)
+        let mut records = segment::decode(&self.storage.read(id)?, id.class).records;
+        if let Some(cipher) = &self.cipher {
+            for r in &mut records {
+                r.payload = cipher.open_record(&r.payload)?;
+            }
+        }
+        Ok(records)
     }
 
     fn recover_segment(
@@ -470,7 +504,21 @@ impl<S: Storage> SegmentSpool<S> {
         damaged: &mut Vec<Damaged>,
     ) -> Result<(), SpoolError> {
         let bytes = self.storage.read(id)?;
-        let decoded = segment::decode(&bytes, id.class);
+        let mut decoded = segment::decode(&bytes, id.class);
+        if let Some(cipher) = &self.cipher {
+            let mut offset = MAGIC.len();
+            let mut valid_count = 0usize;
+            for r in &decoded.records {
+                if cipher.open_record(&r.payload).is_err() {
+                    decoded.tail = Tail::Corrupt;
+                    decoded.valid_len = offset;
+                    break;
+                }
+                offset = offset.saturating_add(r.encoded_len());
+                valid_count += 1;
+            }
+            decoded.records.truncate(valid_count);
+        }
         let class = index(id.class);
         let previous = self.segments[class].back().and_then(Segment::last_seq);
         // The name must match the first record, and the segment must
@@ -646,7 +694,7 @@ impl<S: Storage> SegmentSpool<S> {
 }
 
 impl<S: Storage> Spool for SegmentSpool<S> {
-    fn append(&mut self, record: StoredRecord) -> Result<Appended, SpoolError> {
+    fn append(&mut self, mut record: StoredRecord) -> Result<Appended, SpoolError> {
         if let Some((head, _)) = self.state.head
             && record.seq <= head
         {
@@ -654,6 +702,9 @@ impl<S: Storage> Spool for SegmentSpool<S> {
                 seq: record.seq,
                 head,
             });
+        }
+        if let Some(cipher) = &mut self.cipher {
+            record.payload = cipher.seal(&record.payload)?;
         }
         let mut encoded = Vec::with_capacity(record.encoded_len());
         segment::encode(&record, &mut encoded).map_err(|_| SpoolError::TooLarge)?;

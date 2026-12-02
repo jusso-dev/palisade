@@ -247,7 +247,8 @@ impl List {
             | Domain::Renew
             | Domain::Update
             | Domain::Catalogue
-            | Domain::OfflineScan => None,
+            | Domain::OfflineScan
+            | Domain::ChainReset => None,
         }
     }
 }

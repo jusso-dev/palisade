@@ -21,6 +21,7 @@ Appears at: `/policy/settings`.
 | `decision_cache_ttl_secs` | integer | no | `300` | 0 to 86400; format `uint32` | 1.0.0 | How long a decision may be cached, in seconds. `0` disables the cache. |
 | `dll_control` | [`ControlLevel`](types.md#controllevel) | no | `"enforce"` |  | 1.0.0 | Control level for libraries. |
 | `driver_control` | [`ControlLevel`](types.md#controllevel) | no | `"enforce"` |  | 1.0.0 | Control level for drivers. |
+| `events` | [`EventSettings`](event-settings.md) | no |  |  | 1.0.0 | Optional event pipeline, filtering, and redaction settings (#63, #197). |
 | `file_upload` | [`FileUploadSettings`](file-upload-settings.md) | no |  |  | 1.0.0 | Optional restrictions applied before a requested file may leave the device. |
 | `group_cache_max_age_secs` | integer | no | `86400` | 3600 to 86400; format `uint32` | 1.0.0 | How old cached group memberships that are not in the token (cloud-directory groups) may be before scopes treat them as unknown, in seconds (#38). From 3600 to 86400. |
 | `group_resolution_offline` | [`GroupResolutionOffline`](types.md#groupresolutionoffline) | no |  |  | 1.0.0 | Handling for directory membership while disconnected. OS token groups remain available. The default uses the ordinary signed freshness limit. |

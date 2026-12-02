@@ -17,18 +17,24 @@
 #![forbid(unsafe_code)]
 
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
-use palisade_core::platform::Clock;
-use palisade_proto::events::Timestamp;
+use palisade_core::platform::{Clock, ErrorKind, TimeSync};
+use palisade_proto::events::{Sha256Hex, Timestamp};
 
 use super::core::{ClockState, Identity, Pipeline, PipelineSettings, PipelineStats};
+use super::crypto::SpoolCipher;
+use super::file_sink::LocalEventSink;
 use super::intake::{self, Intake, Outlet, WallClock};
+use super::seen_hashes::{
+    DEFAULT_MAX_SEEN_HASHES, FileSeenHashStore, MemorySeenHashStore, SeenHashTracker,
+};
 use super::spool::{SegmentSpool, Spool, SpoolLimits, SpoolStats, StateStatus};
 use super::storage::{FileStorage, MemoryStorage};
 use super::upload::{Delivery, DeliverySettings, OfflineUploader, Uploader};
 use crate::clock::ClockJump;
+use crate::policy_cache::{PolicyCache, Protector};
 use crate::subsystem::{
     BoxFuture, Criticality, Health, Subsystem, SubsystemContext, SubsystemError,
 };
@@ -38,6 +44,8 @@ use crate::subsystem::{
 pub const TICK: Duration = Duration::from_millis(250);
 /// How often delivery is attempted.
 pub const UPLOAD_INTERVAL: Duration = Duration::from_secs(5);
+/// How often OS time-service sync status (`w32tm`) is probed (#197).
+pub const TIME_SYNC_INTERVAL: Duration = Duration::from_secs(60);
 
 /// Event spool folder relative to the install root.
 pub(crate) const SPOOL_DIR: &str = "spool";
@@ -76,6 +84,9 @@ struct Status {
     /// Present when server-anchored check-in time shows clock skew over the
     /// threshold (`#62`, `#63`).
     clock_skew_ms: Option<i64>,
+    /// Present when the OS time service (`w32tm`) reports an unsynced clock or
+    /// drift above 5 seconds (#197).
+    os_time_unsynced: Option<String>,
 }
 
 /// The `event-pipeline` subsystem.
@@ -93,6 +104,11 @@ pub struct EventPipeline<C> {
     status: Arc<Mutex<Status>>,
     clock_jumps: Option<tokio::sync::watch::Receiver<Option<ClockJump>>>,
     server_time: Option<tokio::sync::watch::Receiver<Option<Timestamp>>>,
+    time_sync: Option<Arc<dyn TimeSync + Send + Sync>>,
+    policy_cache: Arc<OnceLock<Arc<PolicyCache>>>,
+    local_sink: Option<Arc<dyn LocalEventSink>>,
+    spool_protector: Option<Arc<dyn Protector>>,
+    first_seen_ever_full: bool,
 }
 
 impl<C> std::fmt::Debug for EventPipeline<C> {
@@ -126,6 +142,11 @@ impl<C: Clock + Clone + Send + Sync + std::fmt::Debug + 'static> EventPipeline<C
             status: Arc::new(Mutex::new(Status::default())),
             clock_jumps: None,
             server_time: None,
+            time_sync: None,
+            policy_cache: Arc::new(OnceLock::new()),
+            local_sink: None,
+            spool_protector: None,
+            first_seen_ever_full: false,
         }
     }
 
@@ -202,6 +223,44 @@ impl<C: Clock + Clone + Send + Sync + std::fmt::Debug + 'static> EventPipeline<C
         self
     }
 
+    /// Probes the OS time service (`w32tm` on Windows, or mock in tests, #197)
+    /// periodically, emitting `agent.clock_unsynced` when drift exceeds 5s.
+    #[must_use]
+    pub fn with_time_sync(mut self, time_sync: Arc<dyn TimeSync + Send + Sync>) -> Self {
+        self.time_sync = Some(time_sync);
+        self
+    }
+
+    /// Attaches a local fallback event sink (e.g. rotating [`super::file_sink::FileSink`], #197).
+    #[must_use]
+    pub fn with_local_sink(mut self, sink: Arc<dyn LocalEventSink>) -> Self {
+        self.local_sink = Some(sink);
+        self
+    }
+
+    /// Enables optional AES-256-GCM spool encryption-at-rest protected by
+    /// `protector` (#63).
+    #[must_use]
+    pub fn with_spool_protector(mut self, protector: Arc<dyn Protector>) -> Self {
+        self.spool_protector = Some(protector);
+        self
+    }
+
+    /// Enables `first_seen_ever_full` hash tracking on startup even before a
+    /// policy bundle arrives (#197).
+    #[must_use]
+    pub fn with_first_seen_ever_full(mut self, enabled: bool) -> Self {
+        self.first_seen_ever_full = enabled;
+        self
+    }
+
+    /// Attaches the live [`PolicyCache`] so policy-delivered `settings.events`
+    /// (allowed mode, windows, exclusion filters, redaction) apply dynamically
+    /// whenever the active signed policy changes (#63, #197).
+    pub fn attach_policy_cache(&self, cache: Arc<PolicyCache>) {
+        let _ = self.policy_cache.set(cache);
+    }
+
     /// The producers' handle.
     #[must_use]
     pub fn intake(&self) -> Intake {
@@ -230,10 +289,16 @@ impl<C: Clock + Clone + Send + Sync + std::fmt::Debug + 'static> EventPipeline<C
 
     fn open_spool(&self) -> (Box<dyn Spool>, super::spool::Recovery, Option<String>) {
         if let Some(dir) = &self.dir {
-            match FileStorage::open(dir)
+            let opened = FileStorage::open(dir)
                 .map_err(super::spool::SpoolError::from)
-                .and_then(|s| SegmentSpool::open(s, self.limits))
-            {
+                .and_then(|s| match &self.spool_protector {
+                    Some(protector) => {
+                        let cipher = SpoolCipher::open(dir, Arc::clone(protector))?;
+                        SegmentSpool::open_encrypted(s, self.limits, cipher)
+                    }
+                    None => SegmentSpool::open(s, self.limits),
+                });
+            match opened {
                 Ok((spool, recovery)) => return (Box::new(spool), recovery, None),
                 Err(e) => {
                     tracing::error!(error = %e, dir = %dir.display(), "cannot open the event spool; events are kept in memory");
@@ -245,11 +310,37 @@ impl<C: Clock + Clone + Send + Sync + std::fmt::Debug + 'static> EventPipeline<C
         self.memory_spool(None)
     }
 
+    fn open_seen_hashes(&self) -> Option<SeenHashTracker> {
+        if let Some(dir) = &self.dir {
+            match FileSeenHashStore::open(dir)
+                .and_then(|s| SeenHashTracker::open(Box::new(s), DEFAULT_MAX_SEEN_HASHES))
+            {
+                Ok(tracker) => return Some(tracker),
+                Err(error) => {
+                    tracing::warn!(%error, dir = %dir.display(), "seen-hash store unavailable; falling back to memory");
+                }
+            }
+        }
+        SeenHashTracker::open(
+            Box::new(MemorySeenHashStore::default()),
+            DEFAULT_MAX_SEEN_HASHES,
+        )
+        .ok()
+    }
+
     fn memory_spool(
         &self,
         why: Option<String>,
     ) -> (Box<dyn Spool>, super::spool::Recovery, Option<String>) {
-        match SegmentSpool::open(MemoryStorage::default(), self.limits) {
+        let opened = match &self.spool_protector {
+            Some(_) => SpoolCipher::in_memory()
+                .map_err(super::spool::SpoolError::from)
+                .and_then(|cipher| {
+                    SegmentSpool::open_encrypted(MemoryStorage::default(), self.limits, cipher)
+                }),
+            None => SegmentSpool::open(MemoryStorage::default(), self.limits),
+        };
+        match opened {
             Ok((spool, recovery)) => (Box::new(spool), recovery, why),
             // Memory storage does not fail to open.
             Err(e) => {
@@ -335,6 +426,10 @@ struct Worker<C> {
     jumps: Option<tokio::sync::watch::Receiver<Option<ClockJump>>>,
     server_time: Option<tokio::sync::watch::Receiver<Option<Timestamp>>>,
     last_server_time: Option<Timestamp>,
+    time_sync: Option<Arc<dyn TimeSync + Send + Sync>>,
+    last_time_sync: Option<u64>,
+    policy_cache: Arc<OnceLock<Arc<PolicyCache>>>,
+    last_policy_applied: Option<(u64, Option<Sha256Hex>)>,
     #[cfg(windows)]
     native: Option<crate::eventlog::windows::Runtime>,
 }
@@ -480,8 +575,72 @@ impl<C: Clock> Worker<C> {
                     .clock_skew_ms = if state.synced { None } else { state.skew_ms };
             }
         }
-        self.pipeline.tick(now_ts(&self.clock), mono);
+        let now = now_ts(&self.clock);
+        self.poll_os_time_sync(now, mono);
+        self.sync_policy_settings(now, mono);
+        self.pipeline.tick(now, mono);
         self.publish(None);
+    }
+
+    fn poll_os_time_sync(&mut self, now: Timestamp, mono: u64) {
+        let Some(probe) = &self.time_sync else {
+            return;
+        };
+        let interval = u64::try_from(TIME_SYNC_INTERVAL.as_micros()).unwrap_or(u64::MAX);
+        if self
+            .last_time_sync
+            .is_some_and(|prev| mono.saturating_sub(prev) < interval)
+        {
+            return;
+        }
+        self.last_time_sync = Some(mono);
+        match probe.status() {
+            Ok(ts_status) => {
+                let healthy = self.pipeline.apply_os_time_sync(&ts_status, now, mono);
+                let detail = if healthy {
+                    None
+                } else {
+                    Some(match ts_status.drift_ms {
+                        Some(ms) => format!("OS time service reports {ms} ms drift"),
+                        None => "OS time service reports unsynchronised clock".into(),
+                    })
+                };
+                self.status
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .os_time_unsynced = detail;
+            }
+            Err(error) if error.kind() == ErrorKind::Unsupported => {
+                // Non-Windows host without w32tm: stop polling silently.
+                self.time_sync = None;
+            }
+            Err(error) => {
+                tracing::debug!(%error, "OS time sync probe failed");
+            }
+        }
+    }
+
+    fn sync_policy_settings(&mut self, now: Timestamp, mono: u64) {
+        let Some(cache) = self.policy_cache.get() else {
+            return;
+        };
+        let active = cache.current();
+        let key = (active.policy_version(), active.bundle_sha256());
+        if self.last_policy_applied == Some(key) {
+            return;
+        }
+        self.last_policy_applied = Some(key);
+        let snap = active.policy();
+        let doc = snap.policy().document();
+        // Only override startup settings when the policy explicitly carries an
+        // `events` settings block, or on subsequent updates.
+        if doc.policy.settings.events.is_some() {
+            let salt = self
+                .uploader
+                .event_owner()
+                .map_or_else(String::new, |o| o.tenant.0.to_string());
+            self.pipeline.apply_policy(doc, salt, now, mono);
+        }
     }
 
     fn upload(&mut self, mono: u64, priority_only: bool) {
@@ -559,6 +718,9 @@ impl<C: Clock + Clone + Send + Sync + std::fmt::Debug + 'static> Subsystem for E
         if let Some(skew_ms) = s.clock_skew_ms {
             reasons.push(format!("clock out of sync with server ({skew_ms} ms skew)"));
         }
+        if let Some(why) = &s.os_time_unsynced {
+            reasons.push(why.clone());
+        }
         if reasons.is_empty() {
             Health::Healthy
         } else {
@@ -601,13 +763,20 @@ impl<C: Clock + Clone + Send + Sync + std::fmt::Debug + 'static> Subsystem for E
                 s.state_damaged = recovery.state == StateStatus::Damaged;
             }
             let salt = salt(&self.clock);
-            let pipeline = Pipeline::new(
+            let mut pipeline = Pipeline::new(
                 Identity::unenrolled(),
                 self.settings,
                 spool,
                 &recovery,
                 salt,
             );
+            if let Some(tracker) = self.open_seen_hashes() {
+                pipeline = pipeline.with_seen_hashes(tracker);
+                pipeline.set_first_seen_ever_full(self.first_seen_ever_full);
+            }
+            if let Some(sink) = &self.local_sink {
+                pipeline = pipeline.with_local_sink(Arc::clone(sink));
+            }
             let (stop, stopping) = tokio::sync::watch::channel(false);
             let worker = Worker {
                 clock: self.clock.clone(),
@@ -620,6 +789,10 @@ impl<C: Clock + Clone + Send + Sync + std::fmt::Debug + 'static> Subsystem for E
                 jumps: self.clock_jumps.clone(),
                 server_time: self.server_time.clone(),
                 last_server_time: None,
+                time_sync: self.time_sync.clone(),
+                last_time_sync: None,
+                policy_cache: Arc::clone(&self.policy_cache),
+                last_policy_applied: None,
                 #[cfg(windows)]
                 native,
             };

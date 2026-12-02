@@ -153,6 +153,10 @@ pub const PATH_POLICY: &str = "/v1/policy";
 /// The trust-set endpoint (GET, mTLS): the current signed trust set, as
 /// `application/octet-stream`.
 pub const PATH_TRUST: &str = "/v1/trust";
+/// The per-rule hit-count report endpoint (POST, mTLS) (#63, #40).
+pub const PATH_HITS: &str = "/v1/hits";
+/// Largest rule hit-count report body accepted by the server, in bytes.
+pub const MAX_HITS_BODY: usize = 2 << 20;
 
 /// Most unlock-token revocation nonces carried in one check-in exchange (#222).
 pub const MAX_UNLOCK_REVOCATIONS: usize = 64;

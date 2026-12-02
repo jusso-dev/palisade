@@ -20,7 +20,7 @@
 # `since`, and `schema_version` below becomes that version. Removing a type,
 # or changing an existing type's category or required field sets, is a
 # major change. The test `released_types_are_unchanged` holds the 1.0 list.
-schema_version: 1.8.0
+schema_version: 1.9.0
 types:
   - type: exec.decision
     category: execution
@@ -449,3 +449,10 @@ types:
     summarisable: false
     since: 1.8.0
     description: The OS reported a code integrity or rule-collection diagnostic.
+  - type: agent.chain_reset
+    category: agent
+    severity: 7
+    required: [agent]
+    summarisable: false
+    since: 1.9.0
+    description: The device event hash chain was initialised or reset (for example after reinstall), signed by the device key.

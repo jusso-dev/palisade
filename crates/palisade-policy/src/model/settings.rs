@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use super::ScriptKind;
+use super::{RuleId, ScriptKind};
 
 /// Allowed ranges of the numeric settings, used by both the schema and
 /// validation.
@@ -344,6 +344,185 @@ impl FileUploadSettings {
     }
 }
 
+/// How allowed execution decisions are reported by the agent event pipeline
+/// (#63, #197).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum AllowedEventsMode {
+    /// Upload every allowed decision in full.
+    Complete,
+    /// Upload the first occurrence per tuple per window in full, then count repeats.
+    FirstSeen,
+    /// Aggregate allowed decisions into periodic summaries (default).
+    #[default]
+    Summary,
+    /// Upload full allowed events only for rules with `effects.log = always`;
+    /// other allowed decisions are summarised.
+    PerRule,
+    /// Suppress allowed execution events (only for explicitly configured exceptions).
+    Off,
+}
+
+/// Comparison operator for a field predicate in [`EventFilterExpr`] (#63, #197).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum EventFilterOp {
+    /// Exact match (case-insensitive for paths and names).
+    Equals,
+    /// Prefix match (case-insensitive for paths and names).
+    StartsWith,
+    /// Suffix match (case-insensitive for paths and names).
+    EndsWith,
+    /// Substring match (case-insensitive for paths and names).
+    Contains,
+}
+
+/// Single event-field predicate inside an [`EventFilterExpr`] (#63, #197).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct EventFieldPredicate {
+    /// Dotted event field selector, for example `file.path`, `file.sha256`,
+    /// `process.image_path`, `process.cmdline`, `process.parent.image_path`,
+    /// `user.sid`, `user.name`, `script.path`, `event_type`, `policy.rule_id`.
+    #[schemars(length(min = 1, max = 64))]
+    pub field: String,
+    /// Comparison operator.
+    pub op: EventFilterOp,
+    /// Value to match against.
+    #[schemars(length(min = 1, max = 512))]
+    pub value: String,
+}
+
+/// Boolean AND/OR/NOT expression matching event fields for exclusion of
+/// summarisable events (#63, #197).
+///
+/// Blocked, audited, tamper, and security-class events are never excluded by
+/// these expressions.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum EventFilterExpr {
+    /// Every child expression must match (logical AND).
+    All(Vec<EventFilterExpr>),
+    /// At least one child expression must match (logical OR).
+    Any(Vec<EventFilterExpr>),
+    /// Negates a child expression (logical NOT).
+    Not(Box<EventFilterExpr>),
+    /// Matches a single event field against a value.
+    Predicate(EventFieldPredicate),
+}
+
+impl EventFilterExpr {
+    /// Maximum nesting depth permitted in a policy-delivered exclusion filter.
+    pub const MAX_DEPTH: usize = 6;
+    /// Maximum total predicates permitted in one exclusion filter expression.
+    pub const MAX_PREDICATES: usize = 32;
+    /// Event field names supported by [`EventFieldPredicate::field`].
+    pub const ALLOWED_FIELDS: &'static [&'static str] = &[
+        "event_type",
+        "file.path",
+        "file.sha256",
+        "file.package_name",
+        "process.image_path",
+        "process.cmdline",
+        "process.sha256",
+        "process.parent.image_path",
+        "user.sid",
+        "user.name",
+        "user.domain",
+        "script.path",
+        "policy.rule_id",
+    ];
+
+    /// Validates depth, non-empty groups, predicate count, and field/value bounds.
+    #[must_use]
+    pub fn valid(&self) -> bool {
+        let mut predicates = 0usize;
+        self.valid_inner(1, &mut predicates)
+    }
+
+    fn valid_inner(&self, depth: usize, predicates: &mut usize) -> bool {
+        if depth > Self::MAX_DEPTH {
+            return false;
+        }
+        match self {
+            Self::All(items) | Self::Any(items) => {
+                !items.is_empty()
+                    && items.len() <= Self::MAX_PREDICATES
+                    && items
+                        .iter()
+                        .all(|child| child.valid_inner(depth + 1, predicates))
+            }
+            Self::Not(child) => child.valid_inner(depth + 1, predicates),
+            Self::Predicate(p) => {
+                *predicates = predicates.saturating_add(1);
+                *predicates <= Self::MAX_PREDICATES
+                    && Self::ALLOWED_FIELDS.contains(&p.field.as_str())
+                    && !p.value.is_empty()
+                    && p.value.len() <= 512
+                    && !p.value.chars().any(char::is_control)
+            }
+        }
+    }
+}
+
+/// Signed policy-delivered event pipeline settings: allowed-event upload mode,
+/// windows, per-type/per-extension/AND-OR exclusion filters, per-rule filter
+/// bypasses, and privacy/redaction controls (#63, #197).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct EventSettings {
+    /// Allowed-execution upload mode (`summary`, `complete`, `first_seen`,
+    /// `per_rule`, or `off`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub allowed_mode: Option<AllowedEventsMode>,
+    /// When `true` in `summary` mode, the first execution of a previously
+    /// unseen file/script SHA-256 on the host is emitted in full before
+    /// subsequent executions collapse into summaries (#197).
+    #[serde(skip_serializing_if = "core::ops::Not::not")]
+    pub first_seen_ever_full: bool,
+    /// Allowed-event summary aggregation window in seconds (300..=86400).
+    #[schemars(range(min = 300, max = 86400))]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub summary_window_secs: Option<u32>,
+    /// Blocked/audit de-duplication window in seconds (0..=86400; 0 disables).
+    #[schemars(range(max = 86400))]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub block_dedup_window_secs: Option<u32>,
+    /// Non-security event types disabled from upload (e.g. `exec.origin_check`).
+    #[schemars(length(max = 64), inner(length(min = 1, max = 64)))]
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub disabled_types: Vec<String>,
+    /// File extensions excluded for non-security/non-block/non-audit traffic
+    /// (e.g. `.tmp`, `.log`).
+    #[schemars(length(max = 128), inner(length(min = 1, max = 32)))]
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub excluded_extensions: Vec<String>,
+    /// Advanced AND/OR/NOT field exclusion filters applied only to
+    /// summarisable/non-security events (#63, #197).
+    #[schemars(length(max = 32))]
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub exclude_filters: Vec<EventFilterExpr>,
+    /// Rule IDs whose events bypass `disabled_types`, `excluded_extensions`,
+    /// and `exclude_filters` (`ignore_filters`, #197).
+    #[schemars(length(max = 256))]
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub ignore_filters_rules: Vec<RuleId>,
+    /// Additional regex patterns redacted from command lines and script text
+    /// on top of mandatory built-in credential patterns (#63).
+    #[schemars(length(max = 32), inner(length(min = 1, max = 512)))]
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub redact_cmdline_patterns: Vec<String>,
+    /// Pseudonymise `user.name` and `user.upn` with a tenant-salted hash (#63).
+    #[serde(skip_serializing_if = "core::ops::Not::not")]
+    pub hash_usernames: bool,
+    /// Optional PII fields to drop before spooling (e.g. `process.cmdline`,
+    /// `user.name`, `user.domain`, `user.upn`, `host.name`, `host.fqdn`,
+    /// `script.text`, `user.session.client_hostname`, `user.session.client_ip`).
+    #[schemars(length(max = 16), inner(length(min = 1, max = 64)))]
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub drop_fields: Vec<String>,
+}
+
 /// Settings that apply to the whole policy. Every field is optional in a
 /// document and has the default shown in the schema.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -355,6 +534,9 @@ pub struct PolicySettings {
     /// Optional restrictions applied before a requested file may leave the device.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub file_upload: Option<FileUploadSettings>,
+    /// Optional event pipeline, filtering, and redaction settings (#63, #197).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub events: Option<EventSettings>,
     /// Control level for scripts of a kind not listed in `script_control_by_kind`.
     pub script_control: ControlLevel,
     /// Control level per script kind, overriding `script_control`.
@@ -533,6 +715,7 @@ impl Default for PolicySettings {
         Self {
             comms: None,
             file_upload: None,
+            events: None,
             script_control: ControlLevel::Enforce,
             script_control_by_kind: BTreeMap::new(),
             dll_control: ControlLevel::Enforce,

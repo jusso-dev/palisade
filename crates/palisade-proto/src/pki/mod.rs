@@ -94,6 +94,9 @@ pub enum Domain {
     Catalogue,
     /// Offline scan archive. Only the fresh key generated for that scan may sign it.
     OfflineScan,
+    /// A signed event hash-chain initialisation or reset attestation (#63, #220).
+    /// Signed by a device key ([`leaf_key::LeafKey`]), never by a key in a [`Signer`].
+    ChainReset,
 }
 
 impl Domain {
@@ -107,6 +110,7 @@ impl Domain {
         Self::Update,
         Self::Catalogue,
         Self::OfflineScan,
+        Self::ChainReset,
     ];
 
     /// The domain-separation prefix, including its terminating NUL byte.
@@ -121,6 +125,7 @@ impl Domain {
             Self::Update => b"palisade-update-v1\0",
             Self::Catalogue => b"palisade-catalogue-v1\0",
             Self::OfflineScan => b"palisade-offline-scan-v1\0",
+            Self::ChainReset => b"palisade-chain-reset-v1\0",
         }
     }
 
@@ -136,6 +141,7 @@ impl Domain {
             Self::Update => "palisade-update-v1",
             Self::Catalogue => "palisade-catalogue-v1",
             Self::OfflineScan => "palisade-offline-scan-v1",
+            Self::ChainReset => "palisade-chain-reset-v1",
         }
     }
 

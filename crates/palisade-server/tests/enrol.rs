@@ -4253,3 +4253,64 @@ async fn scoped_learning_rejections_survive_reconnect_and_are_isolated_by_device
     );
     env.running.shutdown().await;
 }
+
+#[tokio::test]
+async fn agent_rule_hit_reports_upload_over_mtls_to_v1_hits() {
+    use palisade_policy::lifecycle::counters::{HitReport, RuleHits};
+    use palisade_policy::model::{PolicyId, RuleId, Timestamp as PolicyTimestamp};
+    use palisade_proto::comms::PATH_HITS;
+    use palisade_proto::events::TenantId;
+
+    let env = start().await;
+    let (mtls, device) = enrolled(&env, 41).await;
+
+    let policy_id = PolicyId("019a0000-0000-7000-8000-00000000aa01".parse().unwrap());
+    let rule_id = RuleId("019a0000-0000-7000-8000-00000000bb01".parse().unwrap());
+    let report = HitReport {
+        policy_id,
+        revision: 3,
+        at: PolicyTimestamp(1_795_478_400),
+        snapshot: false,
+        observed_since: Some(PolicyTimestamp(1_795_392_000)),
+        rules: vec![RuleHits {
+            rule_id,
+            hits_total: 42,
+            hits_since_report: 42,
+            last_matched_at: Some(PolicyTimestamp(1_795_478_300)),
+            distinct_objects: 7,
+            sketch: vec![0u8; 1024],
+        }],
+    };
+    let body = serde_json::to_vec(&report).unwrap();
+    let r = send(mtls.clone(), env.agent, &post(PATH_HITS, &body))
+        .await
+        .unwrap();
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(r.json()["recorded"], true);
+
+    // Unauthenticated client cannot upload rule hits.
+    let unauth = send(client(&env, None), env.agent, &post(PATH_HITS, &body)).await;
+    assert!(
+        unauth.is_none()
+            || matches!(unauth, Some(ref resp) if resp.status == 401 || resp.status == 403),
+        "unauthenticated /v1/hits must be rejected"
+    );
+
+    // Malformed payload is rejected with 400.
+    let bad = send(mtls, env.agent, &post(PATH_HITS, b"{\"bad\":1}"))
+        .await
+        .unwrap();
+    assert_eq!(bad.status, 400);
+
+    // Stored under the authenticated device's tenant & group in MemoryHitStore.
+    let tenant = TenantId(palisade_server::enrol::dev::DEV_TENANT.parse().unwrap());
+    let group: palisade_proto::events::Uuid7 =
+        palisade_server::enrol::dev::DEV_GROUP.parse().unwrap();
+    let stored = env.dev.hits.reports(tenant, group, policy_id);
+    assert_eq!(stored.len(), 1);
+    assert_eq!(stored[0].device, device);
+    assert_eq!(stored[0].report.rules.len(), 1);
+    assert_eq!(stored[0].report.rules[0].hits_total, 42);
+
+    env.running.shutdown().await;
+}

@@ -170,6 +170,8 @@ impl Producer {
             aggregate: None,
             learning: None,
             mode_change: None,
+            time_source: None,
+            local_ts: None,
         };
         Ok(event)
     }

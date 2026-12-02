@@ -84,6 +84,7 @@ fn is_security(ty: EventType) -> bool {
             | EventType::AgentDropped
             | EventType::AgentThrottled
             | EventType::AgentClockUnsynced
+            | EventType::AgentChainReset
             | EventType::AgentHealth
             | EventType::AgentStarted
             | EventType::AgentStopped
@@ -311,6 +312,12 @@ impl Aggregator {
         Self::new(self.settings)
     }
 
+    /// Current aggregation settings.
+    #[must_use]
+    pub const fn settings(&self) -> AggregateSettings {
+        self.settings
+    }
+
     /// Changes the settings (a new policy). Open aggregates are flushed
     /// first, so no count is carried across a change of mode or window.
     pub fn reconfigure(&mut self, settings: AggregateSettings) -> Vec<Event> {
@@ -459,16 +466,19 @@ impl Aggregator {
         let partial = micros(self.settings.partial_every.max(Duration::from_secs(1)));
         let window = micros(self.settings.window());
         let mut closed = Vec::new();
+        let mut partials = Vec::new();
         for (key, open) in &mut self.open {
             if now >= open.closes {
                 closed.push(*key);
             } else if key.summary && now >= open.partial_due {
                 open.partial_due = now.saturating_add(partial);
                 if let Some(e) = emit(open, true, window) {
-                    out.push(e);
+                    partials.push(e);
                 }
             }
         }
+        partials.sort_by_key(|e| e.aggregate.as_ref().map(|a| a.first_seen));
+        out.extend(partials);
         closed.sort_by_key(|k| self.open.get(k).map(|o| o.first));
         for key in closed {
             if let Some(mut open) = self.open.remove(&key)

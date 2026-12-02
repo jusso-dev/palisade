@@ -26,6 +26,9 @@ Schema: [`schemas/policy/v1.json`](https://github.com/jusso-dev/palisade/blob/ma
 - [`DeviceRef`](device-ref.md): A device or group of devices (#38).
 - [`DirectoryGroup`](directory-group.md): A directory group.
 - [`Effects`](effects.md): The effect flags of one rule. Unset fields take the action's default.
+- [`EventFieldPredicate`](event-field-predicate.md): Single event-field predicate inside an `EventFilterExpr` (#63, #197).
+- [`EventFilterExpr`](event-filter-expr.md): Boolean AND/OR/NOT expression matching event fields for exclusion of summarisable events (#63, #197).
+- [`EventSettings`](event-settings.md): Signed policy-delivered event pipeline settings: allowed-event upload mode, windows, per-type/per-extension/AND-OR exclusion filters, per-rule filter bypasses, and privacy/redaction controls (#63, #197).
 - [`FileUploadSettings`](file-upload-settings.md): Restrictions on binary retrieval. Only executable content is eligible.
 - [`GovernanceSettings`](governance-settings.md): The tenant's governance settings (#40). Every field is optional.
 - [`LearningScope`](learning-scope.md): What a learning window learns from. Every filter is optional, and the filters that are set must all hold. Any one trigger is enough: with any trigger set, learning starts only once one fires, and lasts `post_trigger_secs`.

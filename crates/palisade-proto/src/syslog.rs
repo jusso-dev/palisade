@@ -1059,6 +1059,8 @@ pub fn normalize_network_event(
         aggregate: None,
         learning: None,
         mode_change: None,
+        time_source: None,
+        local_ts: None,
     };
 
     event.validate().map_err(|errs| {

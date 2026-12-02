@@ -7,7 +7,7 @@ One canonical event.
 Field order here is the serialisation order, so `Event::to_canonical_json`
 is deterministic.
 
-Schema: [`schemas/events/v1.json`](https://github.com/jusso-dev/palisade/blob/main/schemas/events/v1.json) (`$id` `https://github.com/jusso-dev/palisade/schemas/events/v1.json`), version 1.8.0. Regenerate the schema with `PALISADE_BLESS=1 cargo test -p palisade-proto --test events_schema`, then these pages with `cargo xtask docs generate`.
+Schema: [`schemas/events/v1.json`](https://github.com/jusso-dev/palisade/blob/main/schemas/events/v1.json) (`$id` `https://github.com/jusso-dev/palisade/schemas/events/v1.json`), version 1.9.0. Regenerate the schema with `PALISADE_BLESS=1 cargo test -p palisade-proto --test events_schema`, then these pages with `cargo xtask docs generate`.
 
 ## Fields
 
@@ -33,6 +33,7 @@ Schema: [`schemas/events/v1.json`](https://github.com/jusso-dev/palisade/blob/ma
 | `identity` | [`Identity`](identity.md) | no |  |  | 1.1.0 | Logon and group membership details. Since 1.1. |
 | `labels` | [`Labels`](types.md#labels) | no |  |  | 1.0.0 | Labels from policy tags. |
 | `learning` | [`Learning`](learning.md) | no |  |  | 1.5.0 | A learning candidate and what happened to it. Since 1.5. |
+| `local_ts` | [`Timestamp`](types.md#timestamp) | no |  |  | 1.9.0 | The device's unadjusted local wall-clock timestamp when `time_source` is `server_corrected` (#63). Since 1.9. |
 | `mode` | [`EventMode`](types.md#eventmode) | no |  |  | 1.0.0 | The enforcement mode, where one applies. |
 | `mode_change` | [`ModeChange`](mode-change.md) | no |  |  | 1.6.0 | A change of the device's base enforcement mode. Since 1.6. |
 | `native` | [`Native`](native.md) | no |  |  | 1.0.0 | OS-native enforcement details. |
@@ -44,17 +45,18 @@ Schema: [`schemas/events/v1.json`](https://github.com/jusso-dev/palisade/blob/ma
 | `process` | [`Process`](process.md) | no |  |  | 1.0.0 | The process that acted. |
 | `registry` | [`Registry`](registry.md) | no |  |  | 1.1.0 | The registry key or value. Since 1.1. |
 | `restriction` | [`Restriction`](restriction.md) | no |  |  | 1.1.0 | The script language restriction. Since 1.1. |
-| `schema_version` | [`SchemaVersion`](types.md#schemaversion) | yes |  | matches `^1\.(0\|1\|2\|3\|4\|5\|6\|7\|8)\.(0\|[1-9][0-9]*)$` | 1.0.0 | The schema version of this event. |
+| `schema_version` | [`SchemaVersion`](types.md#schemaversion) | yes |  | matches `^1\.(0\|1\|2\|3\|4\|5\|6\|7\|8\|9)\.(0\|[1-9][0-9]*)$` | 1.0.0 | The schema version of this event. |
 | `script` | [`Script`](script.md) | no |  |  | 1.0.0 | The script, for script events. |
 | `seq` | integer | yes |  | at least 0; format `uint64` | 1.0.0 | The producer's sequence number, starting at 0. |
 | `severity` | [`Severity`](types.md#severity) | yes |  |  | 1.0.0 | 0 to 10. See `Severity::syslog` for the syslog mapping. |
 | `source` | [`Source`](source.md) | no |  |  | 1.0.0 | Where the event came from, for events translated from another log. |
 | `tenant_id` | [`TenantId`](types.md#tenantid) | yes |  |  | 1.0.0 | The tenant. |
+| `time_source` | [`TimeSource`](types.md#timesource) | no |  |  | 1.9.0 | Where `ts` came from: absent (or `system`) means the device's own wall clock; `server_corrected` means the agent adjusted `ts` using an authenticated server offset because local skew exceeded 2 minutes, and preserved the device's raw wall clock in `local_ts` (#63). Since 1.9. |
 | `ts` | [`Timestamp`](types.md#timestamp) | yes |  |  | 1.0.0 | When the event happened, in UTC. |
 | `ts_agent_monotonic` | integer | no |  | at least 0; format `uint64` | 1.0.0 | The producer's monotonic clock when the event was recorded, in microseconds since the agent started. It orders events even when the wall clock jumps. |
 | `user` | [`User`](user.md) | no |  |  | 1.0.0 | The user, if any. |
 
-The schema also has 94 cross-field rules (`allOf`), for example which field sets each event type requires and which fields an older `schema_version` may not use.
+The schema also has 100 cross-field rules (`allOf`), for example which field sets each event type requires and which fields an older `schema_version` may not use.
 
 ## Object types
 
@@ -65,6 +67,7 @@ The schema also has 94 cross-field rules (`allOf`), for example which field sets
 - [`Approval`](approval.md): An approval request and its decision.
 - [`AuditPolicy`](audit-policy.md): A change to the OS audit policy.
 - [`CacheStats`](cache-stats.md): Cache counters.
+- [`ChainReset`](chain-reset.md): Signed attestation that the device's event hash chain was initialised or restarted (for example after an agent reinstall) (#63, #220). Since 1.9.
 - [`Change`](change.md): One change to an object.
 - [`Device`](device.md): A peripheral device.
 - [`Elevation`](elevation.md): A privilege elevation.

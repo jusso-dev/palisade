@@ -250,7 +250,7 @@ agent can be in. `EventMode::from_policy_mode` converts.
 
 A registered event type (`crates/palisade-proto/events/registry.yaml`).
 
-Values: `exec.decision`, `library.decision`, `driver.decision`, `script.decision`, `installer.decision`, `packaged_app.decision`, `com.decision`, `exec.origin_check`, `policy.applied`, `policy.failed`, `policy.activated`, `agent.started`, `agent.stopped`, `agent.health`, `agent.tamper`, `agent.throttled`, `agent.dropped`, `agent.clock_unsynced`, `process.created`, `script.block_logged`, `script.language_audit`, `containment.decision`, `device.attached`, `device.detached`, `storage.decision`, `network.app.decision`, `network.host.decision`, `web.decision`, `elevation.requested`, `elevation.decision`, `elevation.ended`, `approval.requested`, `approval.decided`, `exception.created`, `exception.changed`, `exception.removed`, `exception.expired`, `otp.session.started`, `otp.session.ended`, `admin.action`, `admin.login`, `admin.login_failed`, `identity.logon`, `identity.logon_failed`, `identity.local_group.changed`, `identity.group.changed`, `detection.log_cleared`, `detection.audit_policy_changed`, `integrity.fim.changed`, `compliance.probe.result`, `policy.signature.invalid`, `policy.rollback_rejected`, `policy.target_mismatch`, `policy.stale`, `policy.lkg_loaded`, `policy.emergency_loaded`, `policy.schema_unsupported`, `tamper.policy.rollback_suspected`, `learning.item`, `policy.mode_changed`, `policy.native_diagnostic`.
+Values: `exec.decision`, `library.decision`, `driver.decision`, `script.decision`, `installer.decision`, `packaged_app.decision`, `com.decision`, `exec.origin_check`, `policy.applied`, `policy.failed`, `policy.activated`, `agent.started`, `agent.stopped`, `agent.health`, `agent.tamper`, `agent.throttled`, `agent.dropped`, `agent.clock_unsynced`, `process.created`, `script.block_logged`, `script.language_audit`, `containment.decision`, `device.attached`, `device.detached`, `storage.decision`, `network.app.decision`, `network.host.decision`, `web.decision`, `elevation.requested`, `elevation.decision`, `elevation.ended`, `approval.requested`, `approval.decided`, `exception.created`, `exception.changed`, `exception.removed`, `exception.expired`, `otp.session.started`, `otp.session.ended`, `admin.action`, `admin.login`, `admin.login_failed`, `identity.logon`, `identity.logon_failed`, `identity.local_group.changed`, `identity.group.changed`, `detection.log_cleared`, `detection.audit_policy_changed`, `integrity.fim.changed`, `compliance.probe.result`, `policy.signature.invalid`, `policy.rollback_rejected`, `policy.target_mismatch`, `policy.stale`, `policy.lkg_loaded`, `policy.emergency_loaded`, `policy.schema_unsupported`, `tamper.policy.rollback_suspected`, `learning.item`, `policy.mode_changed`, `policy.native_diagnostic`, `agent.chain_reset`.
 
 ## FimChange
 
@@ -614,6 +614,15 @@ Windows Terminal Services connection types the agent can identify.
 | `console` | Physical console. |
 | `remote_desktop` | Remote Desktop Protocol. |
 | `services` | Isolated service session zero. |
+
+## TimeSource
+
+Where an event's timestamp (`ts`) came from (#63). Since 1.9.
+
+| Value | Meaning |
+|---|---|
+| `system` | The device's local wall clock (the default when omitted). |
+| `server_corrected` | Server-corrected UTC timestamp; `local_ts` preserves the original unadjusted local wall-clock reading. |
 
 ## Timestamp
 

@@ -227,6 +227,36 @@
         }
       ]
     },
+    "AllowedEventsMode": {
+      "description": "How allowed execution decisions are reported by the agent event pipeline\n(#63, #197).",
+      "oneOf": [
+        {
+          "const": "complete",
+          "description": "Upload every allowed decision in full.",
+          "type": "string"
+        },
+        {
+          "const": "first_seen",
+          "description": "Upload the first occurrence per tuple per window in full, then count repeats.",
+          "type": "string"
+        },
+        {
+          "const": "summary",
+          "description": "Aggregate allowed decisions into periodic summaries (default).",
+          "type": "string"
+        },
+        {
+          "const": "per_rule",
+          "description": "Upload full allowed events only for rules with `effects.log = always`;\nother allowed decisions are summarised.",
+          "type": "string"
+        },
+        {
+          "const": "off",
+          "description": "Suppress allowed execution events (only for explicitly configured exceptions).",
+          "type": "string"
+        }
+      ]
+    },
     "ApprovalScope": {
       "description": "Who a device-local approval applies to.",
       "oneOf": [
@@ -1028,6 +1058,224 @@
           "type": "string"
         }
       ]
+    },
+    "EventFieldPredicate": {
+      "additionalProperties": false,
+      "description": "Single event-field predicate inside an [`EventFilterExpr`] (#63, #197).",
+      "properties": {
+        "field": {
+          "description": "Dotted event field selector, for example `file.path`, `file.sha256`,\n`process.image_path`, `process.cmdline`, `process.parent.image_path`,\n`user.sid`, `user.name`, `script.path`, `event_type`, `policy.rule_id`.",
+          "maxLength": 64,
+          "minLength": 1,
+          "type": "string"
+        },
+        "op": {
+          "$ref": "#/$defs/EventFilterOp",
+          "description": "Comparison operator."
+        },
+        "value": {
+          "description": "Value to match against.",
+          "maxLength": 512,
+          "minLength": 1,
+          "type": "string"
+        }
+      },
+      "required": [
+        "field",
+        "op",
+        "value"
+      ],
+      "type": "object"
+    },
+    "EventFilterExpr": {
+      "description": "Boolean AND/OR/NOT expression matching event fields for exclusion of\nsummarisable events (#63, #197).\n\nBlocked, audited, tamper, and security-class events are never excluded by\nthese expressions.",
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "description": "Every child expression must match (logical AND).",
+          "properties": {
+            "all": {
+              "items": {
+                "$ref": "#/$defs/EventFilterExpr"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "all"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "At least one child expression must match (logical OR).",
+          "properties": {
+            "any": {
+              "items": {
+                "$ref": "#/$defs/EventFilterExpr"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "any"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Negates a child expression (logical NOT).",
+          "properties": {
+            "not": {
+              "$ref": "#/$defs/EventFilterExpr"
+            }
+          },
+          "required": [
+            "not"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Matches a single event field against a value.",
+          "properties": {
+            "predicate": {
+              "$ref": "#/$defs/EventFieldPredicate"
+            }
+          },
+          "required": [
+            "predicate"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "EventFilterOp": {
+      "description": "Comparison operator for a field predicate in [`EventFilterExpr`] (#63, #197).",
+      "oneOf": [
+        {
+          "const": "equals",
+          "description": "Exact match (case-insensitive for paths and names).",
+          "type": "string"
+        },
+        {
+          "const": "starts_with",
+          "description": "Prefix match (case-insensitive for paths and names).",
+          "type": "string"
+        },
+        {
+          "const": "ends_with",
+          "description": "Suffix match (case-insensitive for paths and names).",
+          "type": "string"
+        },
+        {
+          "const": "contains",
+          "description": "Substring match (case-insensitive for paths and names).",
+          "type": "string"
+        }
+      ]
+    },
+    "EventSettings": {
+      "additionalProperties": false,
+      "description": "Signed policy-delivered event pipeline settings: allowed-event upload mode,\nwindows, per-type/per-extension/AND-OR exclusion filters, per-rule filter\nbypasses, and privacy/redaction controls (#63, #197).",
+      "properties": {
+        "allowed_mode": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AllowedEventsMode"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Allowed-execution upload mode (`summary`, `complete`, `first_seen`,\n`per_rule`, or `off`)."
+        },
+        "block_dedup_window_secs": {
+          "description": "Blocked/audit de-duplication window in seconds (0..=86400; 0 disables).",
+          "format": "uint32",
+          "maximum": 86400,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "disabled_types": {
+          "description": "Non-security event types disabled from upload (e.g. `exec.origin_check`).",
+          "items": {
+            "maxLength": 64,
+            "minLength": 1,
+            "type": "string"
+          },
+          "maxItems": 64,
+          "type": "array"
+        },
+        "drop_fields": {
+          "description": "Optional PII fields to drop before spooling (e.g. `process.cmdline`,\n`user.name`, `user.domain`, `user.upn`, `host.name`, `host.fqdn`,\n`script.text`, `user.session.client_hostname`, `user.session.client_ip`).",
+          "items": {
+            "maxLength": 64,
+            "minLength": 1,
+            "type": "string"
+          },
+          "maxItems": 16,
+          "type": "array"
+        },
+        "exclude_filters": {
+          "description": "Advanced AND/OR/NOT field exclusion filters applied only to\nsummarisable/non-security events (#63, #197).",
+          "items": {
+            "$ref": "#/$defs/EventFilterExpr"
+          },
+          "maxItems": 32,
+          "type": "array"
+        },
+        "excluded_extensions": {
+          "description": "File extensions excluded for non-security/non-block/non-audit traffic\n(e.g. `.tmp`, `.log`).",
+          "items": {
+            "maxLength": 32,
+            "minLength": 1,
+            "type": "string"
+          },
+          "maxItems": 128,
+          "type": "array"
+        },
+        "first_seen_ever_full": {
+          "description": "When `true` in `summary` mode, the first execution of a previously\nunseen file/script SHA-256 on the host is emitted in full before\nsubsequent executions collapse into summaries (#197).",
+          "type": "boolean"
+        },
+        "hash_usernames": {
+          "description": "Pseudonymise `user.name` and `user.upn` with a tenant-salted hash (#63).",
+          "type": "boolean"
+        },
+        "ignore_filters_rules": {
+          "description": "Rule IDs whose events bypass `disabled_types`, `excluded_extensions`,\nand `exclude_filters` (`ignore_filters`, #197).",
+          "items": {
+            "$ref": "#/$defs/RuleId"
+          },
+          "maxItems": 256,
+          "type": "array"
+        },
+        "redact_cmdline_patterns": {
+          "description": "Additional regex patterns redacted from command lines and script text\non top of mandatory built-in credential patterns (#63).",
+          "items": {
+            "maxLength": 512,
+            "minLength": 1,
+            "type": "string"
+          },
+          "maxItems": 32,
+          "type": "array"
+        },
+        "summary_window_secs": {
+          "description": "Allowed-event summary aggregation window in seconds (300..=86400).",
+          "format": "uint32",
+          "maximum": 86400,
+          "minimum": 300,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
     },
     "EventSeverity": {
       "description": "How serious an event is (#16).",
@@ -3363,6 +3611,17 @@
           "$ref": "#/$defs/ControlLevel",
           "default": "enforce",
           "description": "Control level for drivers."
+        },
+        "events": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/EventSettings"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Optional event pipeline, filtering, and redaction settings (#63, #197)."
         },
         "file_upload": {
           "anyOf": [

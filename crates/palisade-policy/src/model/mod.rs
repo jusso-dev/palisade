@@ -48,7 +48,8 @@ pub use perf::{
 };
 pub use precedence::{AllowTiebreak, PrecedenceOptions, PriorityDirection, TierTiebreak};
 pub use settings::{
-    AdvancedValue, CaseSensitivityFamily, CommsEndpoint, CommsSettings, ControlLevel, EndpointMode,
+    AdvancedValue, AllowedEventsMode, CaseSensitivityFamily, CommsEndpoint, CommsSettings,
+    ControlLevel, EndpointMode, EventFieldPredicate, EventFilterExpr, EventFilterOp, EventSettings,
     FileUploadSettings, GroupResolutionOffline, MeteredPolicy, PolicySettings, TimeZoneBasis,
 };
 pub use tree::{

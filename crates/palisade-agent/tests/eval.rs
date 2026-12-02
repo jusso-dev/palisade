@@ -529,7 +529,7 @@ fn live_execution_path_evaluates_signer_spki_end_to_end_and_caches_tiers() {
         mono: AtomicU64::new(1_000_000),
     });
     let eval = Arc::new(ExecutionEvaluator::new(
-        cache,
+        Arc::clone(&cache),
         ident.clone(),
         clock,
         VolumeMap::new(),
@@ -619,6 +619,14 @@ fn live_execution_path_evaluates_signer_spki_end_to_end_and_caches_tiers() {
             .count(),
         2
     );
+    // Live policy evaluation records every matched rule into Active::counters()
+    // for periodic 24-hour / policy-change upload (#40, #63).
+    let hits = cache
+        .report_current_hits(Timestamp::from_unix_micros(Y2030_MICROS).unwrap())
+        .expect("live evaluations must populate rule hit counters");
+    assert_eq!(hits.rules.len(), 1);
+    assert_eq!(hits.rules[0].hits_total, 3);
+    assert_eq!(hits.rules[0].hits_since_report, 3);
     let denied = decisions
         .iter()
         .find(|e| e.action.as_str() == "would_block")
