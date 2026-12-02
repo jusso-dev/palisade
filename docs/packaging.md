@@ -412,10 +412,23 @@ file paths, hashes and location facts. If the linked template has that complete 
 server copies it into the clone's new generation and the agent uploads only local differences.
 If either side lacks an exact baseline, the agent sends a fresh full inventory.
 
-The installed policy cache requires the template's machine-protected `data/record.key` to
-authenticate its anti-rollback records. A clone that cannot open this key can enrol successfully
-but the communications subsystem fails during cache setup before the first check-in. Level 2
-policy files also depend on the protected cache keyring.
+With independent machine protectors, a clone can enrol with its own device key but cannot load
+the registered template's policy. Pinned enrolment authenticates the clone's tenant, group and
+policy-signing trust. The signed bundle identifies its target, version, creation time and optional
+expiry. Even an unexpired bundle for the right group can have been superseded. The server advertises the current version and digest at check-in. Enrolment omits
+those values, and the clone cannot authenticate the template's rollback floor with its own
+protector. An install-time signed bootstrap config can select an inline policy, but its import
+does not provision a fresh policy reference for each future clone. The protected
+`data/record.key` therefore stays intact. Level 2 also protects the policy cache keyring.
+
+In the online service, if the policy subsystem starts before communications attaches the cache,
+its first decision can use first-install audit. When communications encounters the unreadable
+record key, it selects the built-in emergency policy and retries before sending any check-in.
+Under default layered enforcement, an ordinary executable allowed by the template can then be
+blocked. Under `native_only`, Palisade audits emergency decisions and the installed native policy
+handles enforcement. Portable tests cover five independent protectors and engine decisions. Windows
+Sysprep, real machine-scope DPAPI, the HKLM record mirror and native execution enforcement still
+require validation on separate generalised guests.
 
 At every start the agent decides its identity state (`image::identity_state`):
 

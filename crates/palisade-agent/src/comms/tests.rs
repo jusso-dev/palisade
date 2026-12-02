@@ -1300,6 +1300,8 @@ async fn sealed_image_enrols_five_distinct_clones_and_recovers_their_identity() 
         palisade_policy::bundle::TargetScope::Group(original.group),
         |_| {},
     );
+    // This inventory/identity fixture uses a fixed record key. Independent machine
+    // protection and its pre-check-in decisions are exercised in the test below.
     let template_cache = cache_for(&source.join("data"), Arc::clone(&template_ctx.trust), group);
     template_cache.activate(&envelope, now()).unwrap();
     template_ctx.cache = Some(template_cache);
@@ -1451,9 +1453,13 @@ async fn sealed_image_enrols_five_distinct_clones_and_recovers_their_identity() 
 // Its portability must be measured in separate generalised guests.
 #[cfg(not(windows))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn sealed_image_with_foreign_protected_record_key_stops_before_checkin() {
+async fn sealed_image_with_foreign_record_key_uses_builtin_policy_before_checkin() {
     use crate::image::{self, DeviceBinding};
-    use std::fs;
+    use crate::policy_cache::{BoundedSink, PolicyCacheSubsystem, tests::decide};
+    use crate::subsystem::{Subsystem, SubsystemContext};
+    use palisade_policy::decision::Outcome;
+    use palisade_proto::policy_bundle::select::Load;
+    use std::{collections::BTreeSet, fs, time::Duration};
 
     let env = start("ABCDEFGHJKMN").await;
     let root = data_dir("protected-clone");
@@ -1462,22 +1468,25 @@ async fn sealed_image_with_foreign_protected_record_key_stops_before_checkin() {
         enrol: Some(enrol_config(&env, "ABCDEFGHJKMN", env.server.pki.pin())),
         ..CommsConfig::default()
     };
-    let service = |config, machine: Machine| {
+    let cache = || {
+        Arc::new(PolicyCache::unenrolled(
+            Default::default(),
+            Arc::new(BoundedSink::default()),
+        ))
+    };
+    let service = |config, machine: Machine, cache| {
         subsystem::CommsSubsystem::new(
             config,
             Box::new(move || Ok(Box::new(machine.clone()))),
             Arc::new(crate::platform::SystemClock),
             "desktop".into(),
         )
-        .with_enrolling_cache(Arc::new(PolicyCache::unenrolled(
-            Default::default(),
-            Arc::new(crate::policy_cache::BoundedSink::default()),
-        )))
+        .with_enrolling_cache(cache)
     };
     let original = root.join("template");
     let data = original.join("data");
     let machine = Machine(Arc::new(MemoryProtector::new().unwrap()));
-    let template_service = service(config(&original), machine.clone());
+    let template_service = service(config(&original), machine.clone(), cache());
     let ctx = template_service.start().await.unwrap();
     let identity = IdentityStore::new(&data, Box::new(machine))
         .load()
@@ -1489,7 +1498,10 @@ async fn sealed_image_with_foreign_protected_record_key_stops_before_checkin() {
         palisade_policy::bundle::TargetScope::Group(identity.group),
         |_| {},
     );
-    ctx.cache.unwrap().activate(&envelope, now()).unwrap();
+    let template_cache = ctx.cache.unwrap();
+    template_cache.activate(&envelope, now()).unwrap();
+    assert_eq!(decide(&template_cache.current(), 'a').0, Outcome::Allowed);
+    assert_eq!(decide(&template_cache.current(), 'f').0, Outcome::Blocked);
     image::seal_with_template(
         &image_registry("template"),
         &original,
@@ -1498,39 +1510,84 @@ async fn sealed_image_with_foreign_protected_record_key_stops_before_checkin() {
     )
     .unwrap();
 
-    let child = root.join("clone");
-    let child_config = config(&child);
-    copy_image_fixture(&original, &child);
-    let child_machine = Machine(Arc::new(MemoryProtector::new().unwrap()));
-    let store = IdentityStore::new(&child_config.data_dir, Box::new(child_machine.clone()))
-        .with_binding(DeviceBinding::new(&child, &image_registry("clone")));
-    let (enrolled, _) = load_or_enrol_with_store(
-        &child_config,
-        store,
-        device_facts("clone").unwrap(),
-        now(),
-        &key_provider::SoftwareKeyProvider,
-    )
-    .await
-    .unwrap();
-    assert_ne!(identity.device, enrolled.device);
-    let retained_key = child_config
-        .data_dir
-        .join(crate::tamper::keys::RECORD_KEY_FILE);
-    let inherited = fs::read(&retained_key).unwrap();
-    assert_eq!(
-        crate::tamper::keys::record_key(&child_config.data_dir, &child_machine)
-            .unwrap_err()
-            .kind(),
-        std::io::ErrorKind::InvalidData
-    );
-    let child_service = service(child_config, child_machine);
-    assert!(
-        matches!(child_service.start().await, Err(StartError::Identity(error))
-        if error.kind() == std::io::ErrorKind::InvalidData)
-    );
-    assert_eq!(fs::read(retained_key).unwrap(), inherited);
-    assert!(env.server.state.lock().unwrap().check_ins.is_empty());
+    assert!(!data.join(identity::IDENTITY_FILE).exists());
+    let mut devices = BTreeSet::from([identity.device]);
+    let mut protector_probes = Vec::<Vec<u8>>::new();
+    for i in 0..5 {
+        let name = format!("clone-{i}");
+        let child = root.join(&name);
+        let child_config = config(&child);
+        copy_image_fixture(&original, &child);
+        let child_machine = Machine(Arc::new(MemoryProtector::new().unwrap()));
+        // Each simulated machine has its own protection boundary.
+        for probe in &protector_probes {
+            assert!(child_machine.unprotect(probe, b"clone-test").is_err());
+        }
+        protector_probes.push(child_machine.protect(b"probe", b"clone-test").unwrap());
+        let store = IdentityStore::new(&child_config.data_dir, Box::new(child_machine.clone()))
+            .with_binding(DeviceBinding::new(&child, &image_registry(&name)));
+        let (enrolled, _) = load_or_enrol_with_store(
+            &child_config,
+            store,
+            device_facts(&name).unwrap(),
+            now(),
+            &key_provider::SoftwareKeyProvider,
+        )
+        .await
+        .unwrap();
+        assert!(devices.insert(enrolled.device));
+        assert_eq!(
+            (enrolled.tenant, enrolled.group),
+            (identity.tenant, identity.group)
+        );
+        let retained_key = child_config
+            .data_dir
+            .join(crate::tamper::keys::RECORD_KEY_FILE);
+        let inherited = fs::read(&retained_key).unwrap();
+        let key_error =
+            crate::tamper::keys::record_key(&child_config.data_dir, &child_machine).unwrap_err();
+        assert_eq!(key_error.kind(), std::io::ErrorKind::InvalidData);
+
+        // Online host ordering where the policy subsystem is ready before comms.
+        let child_cache = cache();
+        let policy =
+            PolicyCacheSubsystem::new(child_cache.clone(), Arc::new(crate::platform::SystemClock));
+        let (policy_ctx, policy_control) = SubsystemContext::for_test();
+        let policy_worker = tokio::spawn(Arc::new(policy).run(policy_ctx));
+        policy_control.wait_ready().await;
+        let first = child_cache.current();
+        assert_eq!(first.load(), Load::FirstInstall);
+        assert_eq!(decide(&first, 'f').0, Outcome::AllowedAudit);
+
+        let child_service = Arc::new(service(child_config, child_machine, child_cache.clone()));
+        let (comms_ctx, stop_comms) = crate::subsystem::test_context("comms");
+        let comms_worker = tokio::spawn(child_service.clone().run(comms_ctx));
+        let failure =
+            crate::subsystem::Health::Degraded(StartError::Identity(key_error).to_string());
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while child_service.health() != failure {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let emergency = child_cache.current();
+        assert_eq!(emergency.load(), Load::Emergency);
+        assert!(emergency.bundle_sha256().is_none());
+        assert_eq!(decide(&emergency, 'a').0, Outcome::Blocked);
+        assert_eq!(decide(&emergency, 'f').0, Outcome::Blocked);
+        stop_comms();
+        comms_worker.await.unwrap().unwrap();
+        policy_control.stop();
+        policy_worker.await.unwrap().unwrap();
+        assert!(fs::read(retained_key).unwrap() == inherited);
+        assert!(env.server.state.lock().unwrap().check_ins.is_empty());
+    }
+    let state = env.server.state.lock().unwrap();
+    assert_eq!(state.enrolments, 6);
+    let public_keys: BTreeSet<_> = state.devices.values().map(|(_, key, _)| *key).collect();
+    assert_eq!(public_keys.len(), 6);
+    drop(state);
     fs::remove_dir_all(root).unwrap();
 }
 
