@@ -76,6 +76,10 @@
 //!   canonical form of an older event is unchanged.
 //!
 //! Version 1.7.0 appends terminal session and remote client facts to the user (#68).
+//! Version 1.8.0 adds `policy.native_diagnostic` and appends `native.diagnostics`.
+//! Version 1.9.0 appends `learning.written_by_window_process` and
+//! `learning.denied_location_exception` for installer-aware file-write capture
+//! and flagged denied-location exceptions (#70, #78).
 //!
 //! Readers are strict. They reject unknown fields and unknown enum values,
 //! because events are hash-chained (`seq`, `prev_hash`) and a reader that
@@ -139,7 +143,7 @@ pub use value::{
 };
 
 /// The event schema version this crate writes, and the newest it reads.
-pub const CURRENT: SchemaVersion = V1_8;
+pub const CURRENT: SchemaVersion = V1_9;
 
 /// The first version of the current major: every part of the schema that
 /// has no later `since` version is in it.
@@ -173,6 +177,9 @@ pub const V1_7: SchemaVersion = SchemaVersion::new(1, 7, 0);
 
 /// Native policy diagnostics and provider-reported values (#58).
 pub const V1_8: SchemaVersion = SchemaVersion::new(1, 8, 0);
+
+/// Installer-aware learning writes and flagged denied-location exceptions (#70, #78).
+pub const V1_9: SchemaVersion = SchemaVersion::new(1, 9, 0);
 
 /// Most signatures recorded for one file or process image.
 pub const MAX_SIGNERS: usize = 64;
@@ -476,6 +483,8 @@ pub const ADDED: &[(&str, SchemaVersion)] = &[
     ("/user/session", V1_7),
     ("/process/process_arch", V1_7),
     ("/process/emulated", V1_7),
+    ("/learning/written_by_window_process", V1_9),
+    ("/learning/denied_location_exception", V1_9),
 ];
 
 /// The schema version that added the field at `pointer`: the newest entry
@@ -2615,6 +2624,13 @@ impl Event {
             .is_some_and(|v| v.diagnostics.is_some())
         {
             need(V1_8);
+        }
+        if self
+            .learning
+            .as_ref()
+            .is_some_and(|l| l.written_by_window_process || l.denied_location_exception.is_some())
+        {
+            need(V1_9);
         }
         if self.policy.as_ref().is_some_and(|p| p.kid.is_some()) {
             need(pointer_since("/policy/kid"));

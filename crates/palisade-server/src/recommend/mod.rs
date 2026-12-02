@@ -321,7 +321,12 @@ pub fn recommend(
     let min_devices = config.min_devices.min(all_devices.len()).max(1);
     let asserted: BTreeSet<Sha256Hex> = applications
         .iter()
-        .filter(|a| matches!(a.source, Source::Capture | Source::Manual))
+        .filter(|a| {
+            matches!(
+                a.source,
+                Source::Capture | Source::Manual | Source::Learning
+            )
+        })
         .flat_map(|a| a.members.iter().map(|m| m.sha256))
         .collect();
 

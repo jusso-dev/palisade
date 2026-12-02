@@ -358,12 +358,12 @@ fn versions_are_checked_before_fields() {
         Err(LoadError::UnsupportedSchemaVersion(_))
     ));
     assert!(matches!(
-        read("1.9.0"),
+        read("1.10.0"),
         Err(LoadError::NewerMinorVersion(_))
     ));
     for older_or_same in [
         "1.0.0", "1.0.1", "1.1.0", "1.1.7", "1.2.0", "1.3.0", "1.4.0", "1.5.0", "1.6.0", "1.7.0",
-        "1.8.0",
+        "1.8.0", "1.9.0",
     ] {
         assert!(
             matches!(read(older_or_same), Err(LoadError::Json(_))),
@@ -988,6 +988,26 @@ fn every_added_pointer_raises_the_minimum_version() {
                 });
                 "losses"
             }
+            ["learning", "written_by_window_process"] => {
+                value["learning"] = serde_json::json!({
+                    "status": "learned",
+                    "location": "protected",
+                    "count": 1,
+                    "first_seen": "2026-11-24T03:15:22.123456Z",
+                    "written_by_window_process": true
+                });
+                "written_by_window_process"
+            }
+            ["learning", "denied_location_exception"] => {
+                value["learning"] = serde_json::json!({
+                    "status": "learned",
+                    "location": "denied_user_profile",
+                    "count": 1,
+                    "first_seen": "2026-11-24T03:15:22.123456Z",
+                    "denied_location_exception": "catalogue_entry"
+                });
+                "denied_location_exception"
+            }
             other => panic!("add a case for {other:?}"),
         };
         let event =
@@ -1247,4 +1267,60 @@ fn mode_change_needs_a_1_6_label() {
         missing.validate().is_err(),
         "policy.mode_changed requires mode_change"
     );
+}
+
+#[test]
+fn learning_v1_9_fields_require_1_9_label() {
+    let added: Vec<&str> = ADDED
+        .iter()
+        .filter(|(_, v)| *v == V1_9)
+        .map(|(p, _)| *p)
+        .collect();
+    assert_eq!(
+        added,
+        [
+            "/learning/written_by_window_process",
+            "/learning/denied_location_exception"
+        ]
+    );
+    let make = |version: &str, learning: serde_json::Value| {
+        Event::from_json(
+            &with(serde_json::json!({
+                "schema_version": version,
+                "event_type": "learning.item",
+                "category": "policy",
+                "action": "learn",
+                "outcome": "info",
+                "file": { "path": "C:\\Users\\u\\Downloads\\tool.exe" },
+                "learning": learning,
+            }))
+            .to_string(),
+        )
+    };
+    let good = serde_json::json!({
+        "status": "learned",
+        "learn_as": "hash_or_publisher",
+        "location": "denied_user_profile",
+        "ancestry": ["C:\\Windows\\System32\\msiexec.exe"],
+        "count": 1,
+        "first_seen": "2026-11-24T03:15:22.123456Z",
+        "window_revision": 7,
+        "written_by_window_process": true,
+        "denied_location_exception": "catalogue_entry",
+    });
+    let event = make("1.9.0", good.clone()).unwrap();
+    assert_eq!(event.validate(), Ok(()));
+    assert_eq!(event.min_version(), V1_9);
+    let mut old = event.clone();
+    old.schema_version = V1_8;
+    assert!(
+        old.validate().is_err(),
+        "a 1.8 label cannot carry 1.9 fields"
+    );
+    let again = Event::from_json(&event.to_canonical_json().unwrap()).unwrap();
+    assert_eq!(again, event);
+    // `false` is rejected for flag fields; absent means false.
+    let mut bad_flag = good;
+    bad_flag["written_by_window_process"] = serde_json::json!(false);
+    assert!(make("1.9.0", bad_flag).is_err());
 }

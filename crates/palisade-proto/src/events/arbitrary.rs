@@ -1157,9 +1157,22 @@ fn learning() -> BoxedStrategy<Learning> {
         1u64..,
         timestamp(),
         of(any::<u64>()),
+        any::<bool>(),
+        of(token()),
     )
         .prop_map(
-            |(status, learn_as, reason, location, ancestry, count, first_seen, rev)| Learning {
+            |(
+                status,
+                learn_as,
+                reason,
+                location,
+                ancestry,
+                count,
+                first_seen,
+                rev,
+                written_by_window_process,
+                denied_location_exception,
+            )| Learning {
                 status,
                 learn_as,
                 reason,
@@ -1168,6 +1181,8 @@ fn learning() -> BoxedStrategy<Learning> {
                 count: core::num::NonZeroU64::new(count).unwrap(),
                 first_seen,
                 window_revision: rev,
+                written_by_window_process,
+                denied_location_exception,
             },
         )
         .boxed()

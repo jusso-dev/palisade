@@ -105,6 +105,8 @@ fn obs(path: &str, hash: &str, writable: bool) -> Observation {
         user_sid: Some(USER.to_owned()),
         ancestors: Some(vec!["C:\\Windows\\explorer.exe".to_owned()]),
         loaded_by_learned: false,
+        written_by_window_process: false,
+        catalogue_match: false,
         at: Timestamp::from_unix_micros(1_764_201_600_000_000).unwrap(),
     }
 }
@@ -444,5 +446,224 @@ fn a_file_with_no_hash_is_keyed_by_path_and_needs_an_identity() {
     assert_eq!(
         r.observe(&view(&s, &learning, Some(1)), &g),
         Observed::NotLearned(NotLearnedReason::UnknownLocation)
+    );
+}
+
+#[test]
+fn installer_file_writes_capture_window_tree_and_exclude_unrelated_writers() {
+    use palisade_core::platform::UtcTime;
+
+    let s = snapshot(Some(json!({
+        "processes": [{"path": "%SYSTEM32%\\msiexec.exe", "descendants": true}],
+    })));
+    let (sink, r) = recorder(Limits::default());
+    let learning = state(Mode::Learning);
+    let v = view(&s, &learning, Some(1_000));
+    let vars_with_sys = vars().with(PathVariable::System32, &[r"C:\Windows\System32"]);
+
+    let msi_key = ProcessKey {
+        pid: 400,
+        created: UtcTime(1_000),
+    };
+    let child_key = ProcessKey {
+        pid: 401,
+        created: UtcTime(1_010),
+    };
+    let unrelated_key = ProcessKey {
+        pid: 900,
+        created: UtcTime(1_020),
+    };
+
+    assert!(r.register_window_process(
+        &v,
+        msi_key,
+        r"C:\Windows\System32\msiexec.exe",
+        Some(&[r"C:\Windows\explorer.exe".to_owned()]),
+        &[],
+        &vars_with_sys,
+    ));
+    assert!(r.register_window_process(
+        &v,
+        child_key,
+        r"C:\Windows\Temp\custom_action.exe",
+        Some(&[r"C:\Windows\System32\msiexec.exe".to_owned()]),
+        &[msi_key],
+        &vars_with_sys,
+    ));
+    assert!(!r.register_window_process(
+        &v,
+        unrelated_key,
+        r"C:\Windows\System32\notepad.exe",
+        Some(&[r"C:\Windows\explorer.exe".to_owned()]),
+        &[],
+        &vars_with_sys,
+    ));
+
+    let make_write =
+        |path: &str, hash: &str, writable: bool, obj: ObjectType, key, anc_keys, anc| {
+            let mut facts = ObjectFacts::new();
+            let mut p = PathFact::new(path, &VolumeMap::new());
+            p.volume = Some(VolumeKind::Fixed);
+            p.user_writable = Some(writable);
+            facts.path = Some(p);
+            facts.set(Field::HashSha256, hash);
+            FileWriteObservation {
+                object_type: obj,
+                facts,
+                variables: vars_with_sys.clone(),
+                user_sid: Some(USER.to_owned()),
+                writer_key: Some(key),
+                writer_ancestry_keys: anc_keys,
+                writer_ancestry: anc,
+                catalogue_match: false,
+                at: Timestamp::from_unix_micros(1_764_201_600_000_000).unwrap(),
+            }
+        };
+
+    // File written by verified installer descendant -> captured with written_by_window_process = true.
+    let app_write = make_write(
+        r"C:\Program Files\Acme\app.exe",
+        &sha(70),
+        false,
+        ObjectType::Executable,
+        child_key,
+        vec![msi_key],
+        vec![
+            r"C:\Windows\Temp\custom_action.exe".to_owned(),
+            r"C:\Windows\System32\msiexec.exe".to_owned(),
+        ],
+    );
+    assert_eq!(r.observe_file_write(&v, &app_write), Observed::Learned);
+
+    // Concurrent unrelated writer writing to Program Files -> excluded (OutOfScope).
+    let unrelated_write = make_write(
+        r"C:\Program Files\Other\noise.exe",
+        &sha(71),
+        false,
+        ObjectType::Executable,
+        unrelated_key,
+        vec![],
+        vec![
+            r"C:\Windows\System32\notepad.exe".to_owned(),
+            r"C:\Windows\explorer.exe".to_owned(),
+        ],
+    );
+    assert_eq!(
+        r.observe_file_write(&v, &unrelated_write),
+        Observed::OutOfScope
+    );
+
+    let events = sink.events.lock().unwrap();
+    assert_eq!(events.len(), 1);
+    let ev = &events[0];
+    assert_eq!(ev.validate(), Ok(()));
+    let l = ev.learning.as_ref().unwrap();
+    assert!(l.written_by_window_process);
+    assert_eq!(l.status, LearningStatus::Learned);
+    assert_eq!(
+        l.learn_as.as_ref().unwrap().as_str(),
+        "path_publisher_or_hash"
+    );
+    assert_eq!(l.location.as_str(), "protected");
+}
+
+#[test]
+fn per_user_folder_resolver_isolates_users_during_live_learning() {
+    use palisade_core::test_util::MockUserFolders;
+
+    const ALICE: &str = "S-1-5-21-1-2-3-1001";
+    const BOB: &str = "S-1-5-21-1-2-3-1002";
+
+    let folders = Arc::new(
+        MockUserFolders::new()
+            .with_standard_windows_user(ALICE, r"C:\Users\alice")
+            .with_standard_windows_user(BOB, r"C:\Users\bob"),
+    );
+    let s = snapshot(None);
+    let sink = Arc::new(Sink::default());
+    let r = LearningRecorder::new(sink.clone(), Limits::default()).with_user_folders(folders);
+    let learning = state(Mode::Learning);
+    let v = view(&s, &learning, Some(1_000));
+
+    let machine_vars = PathVariables::new()
+        .with(PathVariable::Windir, &[r"C:\Windows"])
+        .with(PathVariable::ProgramFiles, &[r"C:\Program Files"]);
+
+    // Alice's per-user app under %LOCALAPPDATA%\Programs -> Learned as hash_or_publisher.
+    let mut alice_app = obs(
+        r"C:\Users\alice\AppData\Local\Programs\Acme\tool.exe",
+        &sha(80),
+        true,
+    );
+    alice_app.variables = machine_vars.clone();
+    alice_app.user_sid = Some(ALICE.to_owned());
+    assert_eq!(r.observe(&v, &alice_app), Observed::Learned);
+
+    // Bob's Downloads -> DeniedLocation via Bob's resolved profile.
+    let mut bob_dl = obs(r"C:\Users\bob\Downloads\drop.exe", &sha(81), true);
+    bob_dl.variables = machine_vars.clone();
+    bob_dl.user_sid = Some(BOB.to_owned());
+    assert_eq!(
+        r.observe(&v, &bob_dl),
+        Observed::NotLearned(NotLearnedReason::DeniedLocation)
+    );
+
+    // Unknown SID -> per-user vars cleared, fails closed to UnknownLocation.
+    let mut unknown_user = obs(r"C:\Tools\mystery.exe", &sha(82), true);
+    unknown_user.variables = machine_vars;
+    unknown_user.user_sid = Some("S-1-5-21-1-2-3-9999".to_owned());
+    assert_eq!(
+        r.observe(&v, &unknown_user),
+        Observed::NotLearned(NotLearnedReason::UnknownLocation)
+    );
+
+    let events = sink.events.lock().unwrap();
+    assert_eq!(events.len(), 3);
+    assert_eq!(
+        events[0]
+            .learning
+            .as_ref()
+            .unwrap()
+            .learn_as
+            .as_ref()
+            .unwrap()
+            .as_str(),
+        "hash_or_publisher"
+    );
+    assert_eq!(
+        events[0].learning.as_ref().unwrap().location.as_str(),
+        "per_user_programs"
+    );
+}
+
+#[test]
+fn denied_location_exception_flags_event_and_forbids_path_rule() {
+    use palisade_policy::facts::{SignatureSource, SignerFact, SignerStatus};
+
+    let s = snapshot(None);
+    let sink = Arc::new(Sink::default());
+    let exceptions = DeniedLocationExceptions::default()
+        .with_catalogue_entries(true)
+        .with_trusted_publisher("Acme Corp");
+    let r = LearningRecorder::new(sink.clone(), Limits::default())
+        .with_denied_location_exceptions(exceptions);
+    let learning = state(Mode::Learning);
+    let v = view(&s, &learning, Some(1_000));
+
+    let mut dl = obs(r"C:\Users\u\Downloads\acme_installer.exe", &sha(90), true);
+    let mut signer = SignerFact::new(SignerStatus::Valid, SignatureSource::Embedded);
+    signer.publisher = Some("Acme Corp".to_owned());
+    dl.facts.signers = Some(vec![signer]);
+
+    assert_eq!(r.observe(&v, &dl), Observed::Learned);
+    let events = sink.events.lock().unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].validate(), Ok(()));
+    let l = events[0].learning.as_ref().unwrap();
+    assert_eq!(l.status, LearningStatus::Learned);
+    assert_eq!(l.learn_as.as_ref().unwrap().as_str(), "hash_or_publisher");
+    assert_eq!(
+        l.denied_location_exception.as_ref().unwrap().as_str(),
+        "trusted_publisher"
     );
 }

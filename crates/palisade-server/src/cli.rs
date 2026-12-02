@@ -631,6 +631,7 @@ fn dev_server(args: &DevServerArgs) -> ExitCode {
             .with_routes(ListenerKind::Admin, inventory_routes)
             .with_routes(ListenerKind::Admin, dev.update_routes())
             .with_routes(ListenerKind::Admin, dev.unlock_routes())
+            .with_routes(ListenerKind::Admin, dev.learning_routes())
             .with_routes(ListenerKind::Agent, dev.service.agent_routes())
             .start();
         signals.next().await;

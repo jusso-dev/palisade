@@ -27,7 +27,8 @@ use crate::platform::{
     AccountName, Architecture, Clock, ConnectionType, DirectoryGroups, Environment, ErrorKind,
     EventSink, FileMetadata, FileSystem, Hive, IdentityProvider, InterfaceAddress, MonotonicTime,
     OpenFile, OsVersion, Platform, PlatformError, ProcessInfo, ProcessKey, ProcessRecord, Registry,
-    RegistryValue, Result, SignatureResult, SignatureVerifier, StreamInfo, TokenInfo, UtcTime,
+    RegistryValue, Result, SignatureResult, SignatureVerifier, StreamInfo, TokenInfo,
+    UserFolderResolver, UserKnownFolders, UtcTime,
 };
 
 /// The case-insensitive comparison key of a name.
@@ -837,6 +838,72 @@ impl<E> EventSink<E> for RecordingSink<E> {
         }
         self.events.push(event);
         Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Per-user known folders
+// ---------------------------------------------------------------------------
+
+/// In-memory [`UserFolderResolver`] keyed case-insensitively by user SID (#70).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MockUserFolders {
+    users: BTreeMap<String, UserKnownFolders>,
+}
+
+impl MockUserFolders {
+    /// An empty resolver (every SID returns `Ok(None)`).
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Registers `folders` for `sid`.
+    pub fn insert(&mut self, sid: &str, folders: UserKnownFolders) {
+        self.users.insert(fold(sid), folders);
+    }
+
+    /// Builder form of [`Self::insert`].
+    #[must_use]
+    pub fn with_user(mut self, sid: &str, folders: UserKnownFolders) -> Self {
+        self.insert(sid, folders);
+        self
+    }
+
+    /// Registers standard Windows known folders rooted under `profile_root`
+    /// (for example `C:\Users\alice`).
+    #[must_use]
+    pub fn with_standard_windows_user(mut self, sid: &str, profile_root: &str) -> Self {
+        let root = profile_root.trim_end_matches('\\');
+        self.insert(
+            sid,
+            UserKnownFolders {
+                user_profile: Some(root.to_string()),
+                local_app_data: Some(alloc::format!("{root}\\AppData\\Local")),
+                app_data: Some(alloc::format!("{root}\\AppData\\Roaming")),
+                temp: alloc::vec![alloc::format!("{root}\\AppData\\Local\\Temp")],
+                downloads: Some(alloc::format!("{root}\\Downloads")),
+                desktop: Some(alloc::format!("{root}\\Desktop")),
+                documents: Some(alloc::format!("{root}\\Documents")),
+            },
+        );
+        self
+    }
+}
+
+impl UserFolderResolver for MockUserFolders {
+    fn resolve(&self, user_sid: &str) -> Result<Option<UserKnownFolders>> {
+        if user_sid.is_empty()
+            || user_sid.contains('\0')
+            || user_sid.contains('\\')
+            || user_sid.contains('/')
+        {
+            return Err(PlatformError::new(
+                ErrorKind::InvalidInput,
+                "malformed user SID",
+            ));
+        }
+        Ok(self.users.get(&fold(user_sid)).cloned())
     }
 }
 
