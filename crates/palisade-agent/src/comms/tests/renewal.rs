@@ -146,6 +146,11 @@ async fn renewal_recovers_from_failed_identity_write_after_restart_over_mtls() {
     assert!(installed.pending_key.is_none());
     assert!(matches!(installed.round(now()).await, Round::Ok { .. }));
     assert_eq!(env.server.state.lock().unwrap().enrolments, 1);
+    let stored = IdentityStore::new(&config.data_dir, Box::new(machine));
+    assert_eq!(
+        stored.load().unwrap().unwrap().enrolled_at_secs(),
+        Some((t - 420_000_000).div_euclid(1_000_000))
+    );
     std::fs::remove_dir_all(config.data_dir).unwrap();
 }
 

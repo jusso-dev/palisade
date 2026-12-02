@@ -509,12 +509,6 @@ fn with_events(
             .with_reverify_interval(std::time::Duration::from_secs(u64::from(
                 loaded.config.policy.reverify_interval_secs,
             )));
-    if !matches!(&comms, Ok(Some(_)))
-        && let Some(dir) = &data_dir
-    {
-        policy = policy.with_offline_store(dir.clone(), loaded.config.clone());
-    }
-    let policy = Arc::new(policy);
     // Resource budgets (#65, #446): the device class from the platform profile
     // (#68) picks the defaults; the policy cache overrides them and supplies
     // validated performance exclusions.
@@ -538,6 +532,14 @@ fn with_events(
         crate::mode::ModeController::new(Arc::new(SystemClock), Arc::new(events.mode_sink()))
             .with_baseline_flag(inventory.baseline_complete()),
     );
+    if !matches!(&comms, Ok(Some(_)))
+        && let Some(dir) = &data_dir
+    {
+        policy = policy
+            .with_offline_store(dir.clone(), loaded.config.clone())
+            .with_offline_mode(mode_controller.clone());
+    }
+    let policy = Arc::new(policy);
     let existing_files = inventory.files();
     mode_controller.set_existing_at_install_source(Arc::new(move || {
         existing_files.existing_at_install_candidates()

@@ -41,6 +41,9 @@ const MAX_IDENTITY: u64 = 512 * 1024;
 pub struct Identity {
     /// The device ID.
     pub device: HostId,
+    /// First certificate's issuance time (Unix seconds), captured at authenticated
+    /// enrolment. Legacy identities have no trustworthy value after renewal.
+    pub(super) enrolled_at_secs: Option<i64>,
     /// The tenant.
     pub tenant: TenantId,
     /// The group.
@@ -66,6 +69,13 @@ pub struct Identity {
     /// Per-device 256-bit offline daily-code secret (#222 Mechanism C), if
     /// provisioned at enrolment. Never printed in `Debug`.
     pub daily_code_secret: Option<Zeroizing<[u8; 32]>>,
+}
+
+impl Identity {
+    /// Original enrolment time in Unix seconds, if recorded in the sealed identity.
+    pub(crate) fn enrolled_at_secs(&self) -> Option<i64> {
+        self.enrolled_at_secs
+    }
 }
 
 impl fmt::Debug for Identity {
@@ -102,6 +112,8 @@ fn default_software_protection() -> KeyProtection {
 struct Stored {
     version: u8,
     device: HostId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    enrolled_at_secs: Option<i64>,
     tenant: TenantId,
     group: Uuid7,
     chain: Vec<Base64<{ palisade_proto::comms::MAX_CERT_DER }>>,
@@ -244,6 +256,7 @@ impl IdentityStore {
             .transpose()?;
         Ok(Some(Identity {
             device: stored.device,
+            enrolled_at_secs: stored.enrolled_at_secs,
             tenant: stored.tenant,
             group: stored.group,
             chain: stored.chain.into_iter().map(Base64::into_bytes).collect(),
@@ -299,6 +312,7 @@ impl IdentityStore {
         let stored = Stored {
             version: 1,
             device: identity.device,
+            enrolled_at_secs: identity.enrolled_at_secs,
             tenant: identity.tenant,
             group: identity.group,
             chain: identity
@@ -419,6 +433,7 @@ mod tests {
         let id = Uuid7::from_str("019a0000-0000-7000-8000-000000000001").unwrap();
         Identity {
             device: HostId(id),
+            enrolled_at_secs: None,
             tenant: TenantId(id),
             group: id,
             chain: vec![vec![1, 2, 3]],

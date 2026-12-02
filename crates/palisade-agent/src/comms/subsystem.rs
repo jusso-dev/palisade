@@ -332,6 +332,9 @@ impl CommsSubsystem {
             self.cache.clone(),
             self.now(),
         )?;
+        if let Some(mode) = &self.mode {
+            mode.set_enrolled_identity(&identity);
+        }
         ctx.role_detector = Arc::clone(&self.role_detector);
         if ctx.cache.is_none()
             && let Some(cache) = self.enrolling_cache.clone()

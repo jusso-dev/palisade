@@ -485,6 +485,9 @@ fn check_reply_with_key(
     let key_protection = key.key_protection();
     Ok(Identity {
         device: reply.device_id,
+        // The authority issues the initial leaf with notBefore = its enrolment
+        // clock. Capture it here, while this is known to be the first leaf.
+        enrolled_at_secs: Some(summary.not_before),
         pending_key: None,
         tenant: reply.tenant_id,
         group: reply.group_id,

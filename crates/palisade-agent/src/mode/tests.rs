@@ -100,6 +100,12 @@ fn now(state: &Mutex<MockClockState>) -> MonotonicTime {
     MonotonicTime(state.lock().unwrap().monotonic)
 }
 
+fn enrolled_controller() -> (Arc<Mutex<MockClockState>>, Arc<Sink>, ModeController) {
+    let (state, sink, controller) = controller();
+    *controller.enrolled_at.lock().unwrap() = Some(T0);
+    (state, sink, controller)
+}
+
 #[test]
 fn before_the_first_tick_the_device_state_is_enforce() {
     let (_, _, c) = controller();
@@ -367,12 +373,11 @@ async fn the_timer_survives_unrelated_events_and_lag_forgets_trusted_time() {
 
 #[test]
 fn initial_learning_waits_for_baseline_and_transitions_once_scan_completes() {
-    let (state, sink, c) = controller();
+    let (state, sink, c) = enrolled_controller();
     let mut p = policy(None);
     p.mode_options.initial_learning_hours = 2;
     p.mode_options.wait_for_baseline = true;
 
-    c.set_enrolled_at(T0);
     c.set_baseline_complete(false);
     c.anchor(server_time(T0));
 
@@ -415,12 +420,11 @@ fn initial_learning_waits_for_baseline_and_transitions_once_scan_completes() {
 
 #[test]
 fn initial_learning_without_wait_for_baseline_transitions_at_deadline() {
-    let (state, sink, c) = controller();
+    let (state, sink, c) = enrolled_controller();
     let mut p = policy(None);
     p.mode_options.initial_learning_hours = 1;
     p.mode_options.wait_for_baseline = false;
 
-    c.set_enrolled_at(T0);
     c.set_baseline_complete(false);
     c.anchor(server_time(T0));
     assert_eq!(c.apply(&p, 1, now(&state)), Health::Healthy);
@@ -498,11 +502,10 @@ fn implicit_baseline_on_enforce_materialises_visible_expiring_allows() {
     let inv_files = InventoryFiles::new(inv_store);
 
     // 1) ExistingAtInstall
-    let (state, _, c) = controller();
+    let (state, _, c) = enrolled_controller();
     let files_src = inv_files.clone();
     c.set_existing_at_install_source(Arc::new(move || files_src.existing_at_install_candidates()));
     c.set_local_allow_ttl_secs(Some(30 * 86_400));
-    c.set_enrolled_at(T0);
     c.set_baseline_complete(true);
     c.anchor(server_time(T0));
 
@@ -540,7 +543,7 @@ fn implicit_baseline_on_enforce_materialises_visible_expiring_allows() {
     assert!(!expired_reg[0].active);
 
     // 2) SeenDuringLearning
-    let (state2, _, c2) = controller();
+    let (state2, _, c2) = enrolled_controller();
     c2.set_learned_source(Arc::new(move || {
         vec![BaselineCandidate {
             sha256: sha(9),
@@ -549,7 +552,6 @@ fn implicit_baseline_on_enforce_materialises_visible_expiring_allows() {
             unchanged: true,
         }]
     }));
-    c2.set_enrolled_at(T0);
     c2.set_baseline_complete(true);
     c2.anchor(server_time(T0));
     let mut p2 = policy(None);
@@ -565,9 +567,8 @@ fn implicit_baseline_on_enforce_materialises_visible_expiring_allows() {
     assert!(reg2[0].visible);
 
     // 3) None creates no allows.
-    let (state3, _, c3) = controller();
+    let (state3, _, c3) = enrolled_controller();
     c3.set_existing_at_install_source(Arc::new(move || inv_files.existing_at_install_candidates()));
-    c3.set_enrolled_at(T0);
     c3.set_baseline_complete(true);
     c3.anchor(server_time(T0));
     let mut p3 = policy(None);

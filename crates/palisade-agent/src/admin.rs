@@ -755,8 +755,14 @@ pub fn open_configured_policy_cache_with_protector(
     let events = std::sync::Arc::new(BoundedSink::default());
     let cache = PolicyCache::unenrolled(Default::default(), events);
     if let Some(dir) = data_dir
-        && let Some(setup) =
-            stored_policy_with_protector(dir, now, config, cache.events().clone(), make_protector)?
+        && let Some(setup) = stored_policy_with_protector(
+            dir,
+            now,
+            config,
+            cache.events().clone(),
+            make_protector,
+            None,
+        )?
     {
         cache.attach(setup, now);
     }
@@ -771,6 +777,7 @@ pub(crate) fn stored_policy(
     now: palisade_proto::events::Timestamp,
     config: &crate::config::AgentConfig,
     events: std::sync::Arc<dyn crate::policy_cache::PolicyEventSink>,
+    mode: Option<&crate::mode::ModeController>,
 ) -> Result<Option<crate::policy_cache::CacheSetup>, String> {
     use crate::policy_cache::Protector;
     #[cfg(windows)]
@@ -780,7 +787,7 @@ pub(crate) fn stored_policy(
     let make_protector = || -> std::io::Result<Box<dyn Protector>> {
         crate::policy_cache::MemoryProtector::new().map(|p| Box::new(p) as Box<dyn Protector>)
     };
-    stored_policy_with_protector(dir, now, config, events, &make_protector)
+    stored_policy_with_protector(dir, now, config, events, &make_protector, mode)
 }
 
 pub(crate) fn stored_policy_with_protector(
@@ -789,6 +796,7 @@ pub(crate) fn stored_policy_with_protector(
     config: &crate::config::AgentConfig,
     events: std::sync::Arc<dyn crate::policy_cache::PolicyEventSink>,
     make_protector: &dyn Fn() -> std::io::Result<Box<dyn crate::policy_cache::Protector>>,
+    mode: Option<&crate::mode::ModeController>,
 ) -> Result<Option<crate::policy_cache::CacheSetup>, String> {
     use crate::bootstrap::offline::OfflineTrustStore;
     use crate::comms::identity::IdentityStore;
@@ -807,6 +815,9 @@ pub(crate) fn stored_policy_with_protector(
         Ok(Some(identity)) => {
             let (_, trust_set) = crate::comms::anchor_of(&identity, now)
                 .map_err(|e| format!("cannot verify stored trust set: {e}"))?;
+            if let Some(mode) = mode {
+                mode.set_enrolled_identity(&identity);
+            }
             (
                 Target {
                     tenant: identity.tenant,

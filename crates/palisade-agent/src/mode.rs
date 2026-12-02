@@ -286,13 +286,12 @@ impl ModeController {
         self
     }
 
-    /// Sets the device's enrolment timestamp (unix seconds) so group-level
-    /// `initial_learning_hours` (#69) can be measured on trusted time.
-    pub fn set_enrolled_at(&self, enrolled_at_secs: i64) {
+    /// Bind initial learning to the authenticated enrolment or its sealed copy.
+    pub(crate) fn set_enrolled_identity(&self, identity: &crate::comms::identity::Identity) {
         *self
             .enrolled_at
             .lock()
-            .unwrap_or_else(PoisonError::into_inner) = Some(enrolled_at_secs);
+            .unwrap_or_else(PoisonError::into_inner) = identity.enrolled_at_secs();
     }
 
     /// Updates the initial baseline scan completion state (#60, #69).
