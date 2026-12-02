@@ -932,7 +932,8 @@ async fn act_on_recommendation(
         Err(e) => return store_err(e),
     };
     let now = s.clock.now();
-    let settings = match guardrail_settings_for_item(&s, &item).await {
+    let original_group = item.destination.group;
+    let mut settings = match guardrail_settings_for_item(&s, &item).await {
         Ok(v) => v,
         Err(resp) => return *resp,
     };
@@ -949,6 +950,17 @@ async fn act_on_recommendation(
             Ok(e) => entries.push(e),
             Err(e) => return problem(StatusCode::CONFLICT, e.to_string()),
         }
+    }
+    if matches!(action, Action::Approve) && item.destination.group != original_group {
+        let target = match guardrail_settings_for_item(&s, &item).await {
+            Ok(v) => v,
+            Err(resp) => return *resp,
+        };
+        // Moving a proposal must satisfy both groups' approval requirements.
+        settings.blocked_parents.extend(target.blocked_parents);
+        settings
+            .require_dual_approval_for
+            .extend(target.require_dual_approval_for);
     }
     if matches!(action, Action::Approve)
         && let Err(resp) = check_malicious_for_approve(&s, &item).await
@@ -1751,6 +1763,7 @@ mod tests {
         )
     }
 
+    mod ancestor_trust;
     mod every_recommendation;
     mod hosted;
     mod paired_pilot;

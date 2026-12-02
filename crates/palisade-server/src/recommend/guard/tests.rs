@@ -790,6 +790,9 @@ fn g003_shell_and_interpreter_parents_are_blocked_and_list_cannot_be_emptied() {
         ),
         ("parent.file_name", "explorer.exe"),
         ("parent.file_name", "python.exe"),
+        ("parent.file_name", "WINWORD.EXE"),
+        ("grandparent.path", r"C:\Programs\msedge.exe"),
+        ("grandparent.file_name", "wsmprovhost.exe"),
         ("grandparent.path", r"C:\Program Files\nodejs\node.exe"),
         ("grandparent.file_name", "mshta.exe"),
         ("parent.file_name", "*"),
@@ -811,6 +814,38 @@ fn g003_shell_and_interpreter_parents_are_blocked_and_list_cannot_be_emptied() {
         crit("parent.path", "equals", &[r"C:\Program Files\Acme\updater.exe"]),
     ]}));
     assert!(check_rule(&ok, &Settings::default()).is_empty());
+
+    let parent = crit("parent.file_name", "wildcard", &["pyth?n*.exe"]);
+    for (context, blocked) in [
+        (parent.clone(), true),
+        (crit("parent.path", "starts_with", &[r"C:\Acme"]), true),
+        (
+            crit("parent.path", "wildcard", &[r"C:\*\updater.exe"]),
+            false,
+        ),
+        (
+            crit("grandparent.path", "wildcard", &[r"C:\Acme\update*"]),
+            true,
+        ),
+        (crit("parent.hash_sha256", "contains", &["abcd"]), true),
+        (json!({"not": parent}), false),
+        (
+            json!({"not": crit("grandparent.file_name", "not_equals", &["cmd.exe"])}),
+            true,
+        ),
+        (
+            crit("grandparent.file_name", "wildcard", &["acme-*.exe"]),
+            false,
+        ),
+    ] {
+        let r = rule(json!({"all": [crit("hash.sha256", "equals", &[&sha_val]), context]}));
+        assert_eq!(of(&r).contains(&GuardId::ShellOrInterpreterParent), blocked);
+    }
+
+    assert!(is_blocked_parent(
+        "fleet-*.exe",
+        &["fleet-agent".to_owned()].into()
+    ));
 
     // G003 cannot be lowered below Block.
     let mut s = Settings::default();

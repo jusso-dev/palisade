@@ -652,6 +652,15 @@ pub fn act_with_settings(
             if let Some(e) = blocked(item) {
                 return Err(e);
             }
+            if item
+                .rules
+                .iter()
+                .any(|rule| !guard::check_ancestor_rule(rule, settings).is_empty())
+            {
+                return Err(ReviewError::Blocked(vec![
+                    guard::GuardId::ShellOrInterpreterParent.code().to_owned(),
+                ]));
+            }
             check_reason(reason, false)?;
             let needs_two = next.needs_dual_approval(settings);
             if item
@@ -1287,6 +1296,17 @@ pub struct Selection {
     pub skipped: Vec<(Uuid7, String)>,
 }
 
+// Stored identity labels can predate a rule edit.
+fn trusts_ancestor(item: &Item) -> bool {
+    matches!(
+        item.identity,
+        Identity::ParentContext | Identity::GrandparentContext
+    ) || item
+        .rules
+        .iter()
+        .any(|r| guard::ancestor_trust(&r.match_).next().is_some())
+}
+
 // An edit can replace a rule without changing the item's original identity label.
 // Accept only the constrained rule shapes generated for automatic recommendations.
 fn matches_auto_identity(item: &Item) -> bool {
@@ -1384,6 +1404,8 @@ pub fn auto_select(items: &[Item], settings: &AutoApply, applied_last_day: usize
             Some(format!("a guardrail result of {s:?}"))
         } else if i.status == Status::Held || i.has_reviewer_hold() {
             Some("a reviewer requested two approvals".to_owned())
+        } else if trusts_ancestor(i) {
+            Some("parent or grandparent trust requires manual review".to_owned())
         } else if i.risk_score() > settings.max_risk {
             Some(format!(
                 "risk score {} exceeds auto_apply_max_risk ({})",
@@ -1423,7 +1445,7 @@ pub fn auto_select(items: &[Item], settings: &AutoApply, applied_last_day: usize
 /// # Errors
 ///
 /// [`ReviewError`] if the item is not in review or has a `block` or
-/// `hold` result.
+/// `hold` result, or its rules require manual ancestor review.
 pub fn auto_approve(item: &mut Item, now: Timestamp) -> Result<AuditEntry, ReviewError> {
     let from = item.status;
     if !matches!(from, Status::Proposed | Status::Held) {
@@ -1437,6 +1459,11 @@ pub fn auto_approve(item: &mut Item, now: Timestamp) -> Result<AuditEntry, Revie
     }
     if from == Status::Held || item.has_reviewer_hold() || item.worst() == Some(Severity::Hold) {
         return Err(ReviewError::SecondApprover);
+    }
+    if trusts_ancestor(item) {
+        return Err(ReviewError::Items(
+            "parent or grandparent trust requires manual review".to_owned(),
+        ));
     }
     item.approvals.push(Approval {
         actor: AUTO_ACTOR.to_owned(),

@@ -1305,6 +1305,24 @@ for the last daily slot and verifies the durable count. Guardrail tests exercise
 all three severity settings for each implemented guardrail through the setter
 and serialized configuration.
 
+The G003 route test uses inert process metadata for both ancestor depths.
+It changes the destination or its blocked list after intake, then verifies
+single and bulk approval refuse the item. A scheduled run persists the block.
+A separate mixed-batch test verifies that an older publisher-labelled rule
+with ancestor trust stays in manual review while an eligible sibling reaches
+the draft. These tests use the in-memory tenant store.
+
+For proposed ancestor trust, G003 accepts exact names, filename wildcards
+that exclude listed images, and wildcard paths with a fixed executable name.
+Other positive image predicates require a more specific proposal. Ancestor
+hash criteria must use exact SHA-256 values.
+
+G003 can identify a hash-pinned ancestor by name when the event records its
+image path. A hash alone has no executable name. The approval endpoint checks
+the current rule and stored findings. New process observations enter the
+guardrail evaluation on the next recommendation run. Manual policy authoring,
+library fragments and general policy imports still need shared lint integration.
+
 The public inventory leaves positive pilot acceptance open. Measuring it needs
 recorded execution events, group and device membership, observation dates,
 file identities and the policy in force for the same pilot. At least one
@@ -1316,17 +1334,18 @@ the pilot must also contain more eligible items than the configured budget.
 | Issue #75 requirement | Current implementation and remaining work |
 | --- | --- |
 | Guardrails at every rule origin | Recommendation runs, inbox proposals and baseline imports use the server checker. Policy analysis and learning have their own safety checks. A shared guardrail entry point for manual authoring, general policy import, learning promotion and CLI lint remains open. |
-| G001–G004 | G001 checks known writable paths, supplied scanner directories and sighting ACLs. The MachineKeys directory depends on scanner input. G002 checks wildcard depth, roots, share trust and volume type. G004 checks weak name identities. G003 needs executable parent/grandparent identity in the policy model and the trusted-launcher registry. |
+| G001–G004 | G001 checks known writable paths, supplied scanner directories and sighting ACLs. The MachineKeys directory depends on scanner input. G002 checks wildcard depth, roots, share trust and volume type. G004 checks weak name identities. G003 checks proposed parent and grandparent image names against the group’s configured launcher list and checks recorded ancestor paths at intake. Its severity floor is Block. The proposed trusted-launcher exception registry remains open. |
 | G005–G010 | G005/G005b support tenant broad-trust and restricted publisher lists. The restricted list defaults to empty. G006 checks masquerade scores. Advisory reputation and the unsigned, single-device unknown-reputation warning remain open. G007 checks policy denies and replay overrides. G008 checks repository over-match. G009 rejects weak hashes. G010 uses a configured publisher list and needs revoked-leaf and timestamp-aware expiry evidence. |
 | G011–G014 and custom predicates | Driver path, excessive scope, low evidence and developer artifact checks have fixtures. G013 also accepts administrative assertions. Organisation-defined predicates remain open. |
 | Queue and review | The development API lists by status and returns history. Inbox supports scoped views, bulk actions with combined replay, identity and allowlist selection. The recommendation queue still needs authenticated administration, group/trust/risk/application/category filters and console views. |
 | Review actions and history | Approval, reasoned hold/reject/dismiss, three dismissal scopes, restore and two distinct approvers for a hold have core support. Editing clears approvals. Generated rules have names and review dates. Review-time name/date editing, configured second-approval guard IDs, and policy-editor integration of review history remain open. |
-| Auto-apply | The owner-approved Rust workflow defaults to disabled, checks an explicit group, restricts identities, enforces limits and builds a validated draft. Remaining integration includes stored group settings and execution, application destinations, numeric risk thresholds, digest delivery and individual undo within a multi-item change. The existing undo takes all items in the change. |
+| Auto-apply | Group profiles default to disabled. The scheduled run checks destinations, identity, review holds, risk, replay and rate limits before creating a draft. Tests call `run_scheduled_if_due` directly. A production scheduler invoking this entry point and digest delivery remain open. |
 | Transparency | The server documents IDs, severities and floors and exposes rationales in code. Review history stores the evaluated findings and replay summary. Console explanations and per-rule evaluation history across all origins remain open. |
 
 The [owner decision](https://github.com/jusso-dev/palisade/issues/75#issuecomment-7261711741)
 retains the strongest identities and the separate publish step. The development
-recommendation run endpoint supplies no replay and does not schedule auto-apply.
+recommendation run endpoint replays the tenant’s recorded events. The scheduled
+group run invokes opt-in auto-apply.
 
 ## Recommendation replay and explanations (#74)
 

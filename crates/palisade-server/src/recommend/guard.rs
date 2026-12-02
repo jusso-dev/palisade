@@ -40,7 +40,7 @@ use palisade_policy::analysis::identity::{Guaranteed, weakest_identity};
 use palisade_policy::decision::{Outcome, ReasonCode, TraceId};
 use palisade_policy::evaluate::{self, Evaluator};
 use palisade_policy::facts::PathVariables;
-use palisade_policy::model::{Field, Match, ObjectType, Operator, PolicyDocument, Rule};
+use palisade_policy::model::{Criterion, Field, Match, ObjectType, Operator, PolicyDocument, Rule};
 use palisade_policy::trace::simulate::{Candidate, FactsSnapshot, Simulator};
 use palisade_policy::validate::ValidatedPolicy;
 use palisade_proto::events::{Event, Sha256Hex, Uuid7};
@@ -339,6 +339,15 @@ impl std::error::Error for SettingsError {}
 /// refuses as parent or grandparent trust criteria (lower case).
 pub const DEFAULT_BLOCKED_PARENTS: &[&str] = &[
     "explorer.exe",
+    "chrome.exe",
+    "msedge.exe",
+    "firefox.exe",
+    "iexplore.exe",
+    "winword.exe",
+    "excel.exe",
+    "powerpnt.exe",
+    "outlook.exe",
+    "wsmprovhost.exe",
     "cmd.exe",
     "powershell.exe",
     "pwsh.exe",
@@ -380,19 +389,31 @@ pub fn is_blocked_parent(path_or_name: &str, blocked: &BTreeSet<String>) -> bool
         return true;
     }
     let last = trimmed.rsplit(['\\', '/']).next().unwrap_or(trimmed);
-    let lower = last.to_ascii_lowercase();
-    if lower == "*" || lower == "*.*" || lower == "*.exe" || lower == "**" {
+    let name = palisade_policy::ops::fold(last, false);
+    if matches!(name.as_str(), "*" | "*.*" | "*.EXE" | "**") {
         return true;
     }
-    let stripped = lower.trim_matches(['*', '?']);
+    let stripped = name.trim_matches(['*', '?']);
     if stripped.is_empty() {
         return true;
     }
+    let candidate_stem = stripped.strip_suffix(".EXE").unwrap_or(stripped);
+    let wildcard = if name.contains(['*', '?']) {
+        let Ok(pattern) = palisade_policy::scope::text::Wildcard::new(&name, false) else {
+            return true;
+        };
+        Some(pattern)
+    } else {
+        None
+    };
     blocked.iter().any(|entry| {
-        let entry_lc = entry.to_ascii_lowercase();
-        let entry_stem = entry_lc.strip_suffix(".exe").unwrap_or(&entry_lc);
-        let candidate_stem = stripped.strip_suffix(".exe").unwrap_or(stripped);
-        stripped == entry_lc || candidate_stem == entry_stem
+        let entry_name = palisade_policy::ops::fold(entry.trim(), false);
+        let entry_stem = entry_name.strip_suffix(".EXE").unwrap_or(&entry_name);
+        stripped == entry_name
+            || candidate_stem == entry_stem
+            || wildcard
+                .as_ref()
+                .is_some_and(|w| w.matches(entry_stem) || w.matches(&format!("{entry_stem}.exe")))
     })
 }
 
@@ -737,6 +758,87 @@ fn under(path: &str, dir: &str) -> bool {
     path == dir || path.starts_with(&format!(r"{dir}\"))
 }
 
+/// Ancestor tests that contribute positive trust, including negated exclusions.
+pub(super) fn ancestor_trust(tree: &Match) -> impl Iterator<Item = &Criterion> {
+    let mut pending = vec![(tree, false)];
+    std::iter::from_fn(move || {
+        while let Some((node, negated)) = pending.pop() {
+            match node {
+                Match::Criterion(c)
+                    if c.operator.is_positive() != negated
+                        && (c.field.is_parent_context() || c.field.is_grandparent_context()) =>
+                {
+                    return Some(c);
+                }
+                Match::Not(child) => pending.push((child, !negated)),
+                Match::All(nodes) | Match::Any(nodes) => {
+                    pending.extend(nodes.iter().map(|child| (child, negated)));
+                }
+                _ => {}
+            }
+        }
+        None
+    })
+}
+
+/// Rule-local G003 findings, also checked when approving a stored proposal.
+pub(super) fn check_ancestor_rule(rule: &Rule, settings: &Settings) -> Vec<GuardrailResult> {
+    let mut out = Vec::new();
+    if !rule.action.kind().needs_identity() {
+        return out;
+    }
+    for c in ancestor_trust(&rule.match_) {
+        if matches!(
+            c.field,
+            Field::ParentPath
+                | Field::ParentFileName
+                | Field::GrandparentPath
+                | Field::GrandparentFileName
+        ) {
+            for v in &c.values {
+                let who = if c.field.is_grandparent_context() {
+                    "grandparent"
+                } else {
+                    "parent"
+                };
+                let path = matches!(c.field, Field::ParentPath | Field::GrandparentPath);
+                let image = v.rsplit(['\\', '/']).next().unwrap_or(v);
+                // Ancestor paths are E02 text fields. A wildcard in the last
+                // component can consume directory separators as well as a filename.
+                let bounded = match c.operator.positive() {
+                    Operator::Equals => true,
+                    Operator::Wildcard => !path || !image.contains(['*', '?']),
+                    _ => false,
+                };
+                if !bounded {
+                    out.push(settings.result(
+                        GuardId::ShellOrInterpreterParent,
+                        format!("{who} trust `{v}` does not bound the executable name for the blocked-parent check"),
+                    ));
+                } else if is_blocked_parent(v, &settings.blocked_parents) {
+                    out.push(settings.result(
+                        GuardId::ShellOrInterpreterParent,
+                        format!("{who} trust `{v}` names a shell, interpreter or generic launcher"),
+                    ));
+                }
+            }
+        } else if matches!(
+            c.field,
+            Field::ParentHashSha256 | Field::GrandparentHashSha256
+        ) && (c.operator.positive() != Operator::Equals
+            || c.values
+                .iter()
+                .any(|v| v.to_ascii_lowercase().parse::<Sha256Hex>().is_err()))
+        {
+            out.push(settings.result(
+                GuardId::ShellOrInterpreterParent,
+                "parent or grandparent hash trust requires an exact SHA-256".to_owned(),
+            ));
+        }
+    }
+    out
+}
+
 /// Checks one rule on its own: the guardrails that need nothing but the
 /// rule and the tenant's settings. Runs for every rule origin.
 #[must_use]
@@ -811,40 +913,7 @@ pub fn check_rule(rule: &Rule, settings: &Settings) -> Vec<GuardrailResult> {
             }
         }
     }
-    // G003: parent or grandparent context naming a shell, script interpreter
-    // or generic launcher.
-    for c in &cs {
-        if matches!(
-            c.field,
-            Field::ParentPath
-                | Field::ParentFileName
-                | Field::GrandparentPath
-                | Field::GrandparentFileName
-        ) {
-            for v in &c.values {
-                if is_blocked_parent(v, &settings.blocked_parents) {
-                    let who = if c.field.is_grandparent_context() {
-                        "grandparent"
-                    } else {
-                        "parent"
-                    };
-                    out.push(settings.result(
-                        GuardId::ShellOrInterpreterParent,
-                        format!("{who} trust `{v}` names a shell, interpreter or generic launcher"),
-                    ));
-                }
-            }
-        } else if matches!(
-            c.field,
-            Field::ParentHashSha256 | Field::GrandparentHashSha256
-        ) && c.values.iter().any(|v| v.contains('*') || v.contains('?'))
-        {
-            out.push(settings.result(
-                GuardId::ShellOrInterpreterParent,
-                "wildcard parent or grandparent hash trust is too broad".to_owned(),
-            ));
-        }
-    }
+    out.extend(check_ancestor_rule(rule, settings));
     let revoked = cs
         .iter()
         .filter(|c| c.field == Field::SignerPublisher)
@@ -1216,11 +1285,10 @@ pub fn check_proposal(
     // G003 evidence check: if a rule relies on parent/grandparent criteria,
     // verify observed ancestors are not blocked shells or interpreters even
     // when the rule pins the ancestor by SHA-256 hash.
-    let uses_ancestor = proposal.rules.iter().any(|r| {
-        criteria(&r.match_)
-            .into_iter()
-            .any(|c| c.field.is_parent_context() || c.field.is_grandparent_context())
-    });
+    let uses_ancestor = proposal
+        .rules
+        .iter()
+        .any(|r| ancestor_trust(&r.match_).next().is_some());
     if uses_ancestor {
         for s in &rec.evidence.files {
             for obs in ctx.evidence.ancestors.get(s).into_iter().flatten() {

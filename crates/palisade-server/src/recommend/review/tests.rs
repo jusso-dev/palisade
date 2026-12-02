@@ -728,6 +728,46 @@ fn edited_rules_and_historical_replays_are_checked_before_auto_apply() {
 }
 
 #[test]
+fn stale_publisher_proposals_with_ancestor_trust_stay_out_of_auto_apply() {
+    use palisade_policy::model::Criterion;
+    let mut pending = items(vec![]);
+    // Stored items with clean replay and an eligible label can predate a guardrail change.
+    for (item, (field, name)) in pending.iter_mut().zip([
+        (Field::ParentFileName, "chrome.exe"),
+        (Field::GrandparentFileName, "acme-updater.exe"),
+    ]) {
+        let mut tree = super::super::draft::publisher_tree("Vendor", "Suite", Some("1.0.0.0"));
+        let Match::All(terms) = &mut tree else {
+            panic!("expected publisher rule")
+        };
+        terms.push(Match::Criterion(Criterion::new(
+            field,
+            Operator::Equals,
+            [name],
+        )));
+        item.identity = Identity::PublisherProductVersion;
+        item.rules[0].match_ = tree;
+    }
+    let approved_id = pending[2].id;
+    let (selection, step) = auto_apply(&doc(), &mut pending, &auto_on(), 0, at(20), &mut ids())
+        .unwrap()
+        .unwrap();
+    assert_eq!(selection.chosen, [approved_id]);
+    assert_eq!(step.changes[0].items, [approved_id]);
+    for item in &mut pending[..2] {
+        assert_eq!(item.status, Status::Proposed);
+        assert!(item.change.is_none());
+        assert!(auto_approve(item, at(21)).is_err());
+        assert!(item.approvals.is_empty());
+    }
+    assert_eq!(
+        act(&mut pending[0], Action::Approve, "reviewer", None, at(22)),
+        Err(ReviewError::Blocked(vec!["G003".to_owned()]))
+    );
+    act(&mut pending[1], Action::Approve, "reviewer", None, at(22)).unwrap();
+}
+
+#[test]
 fn auto_apply_respects_the_run_and_day_limits() {
     let i = items(vec![]);
     let s = AutoApply {
