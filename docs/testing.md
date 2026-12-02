@@ -1372,9 +1372,9 @@ cargo test --locked -p palisade-server --test tls_compliance recommendation_draf
 ```
 
 The fixture starts with a signed base, stored application groups, an accepted synthetic
-catalogue and 50 seeded proposal rows. Two enrolled test devices upload synthetic file
-identities, inventory and 200 decisions over mTLS. A production group inbox refresh finds
-50 distinct applications whose publisher and product match an assessed entry with a
+catalogue and 50 seeded proposal rows. Three enrolled test devices upload synthetic file
+identities, inventory and 300 decisions over mTLS. Each file exceeds the tenant rarity
+threshold. A production group inbox refresh finds 50 distinct applications whose publisher and product match an assessed entry with a
 combined rating of at most 3. The test checks each stored inbox application ID and file
 hash against the proposal manifest. All 50 rule edits, replays and approvals go through
 the operator listener. A separate policy editor assembles the draft. Direct database
@@ -1389,6 +1389,27 @@ durable application groups and initial proposal rows separately. The held-out Wi
 capture above has zero execution events and no catalogue assessment for its selected
 50 applications. Live pilot intake, independently assessed customer applications and
 publication of a customer rule change remain unmeasured.
+
+### Tenant file rarity in review and triage (#76)
+
+An enrolled device contributes one vote per SHA-256 in its last completed inventory.
+Path aliases and batch retries contribute no extra votes. A replacement snapshot takes
+effect when its final batch commits. Across the tenant, zero through two votes are
+rare and exactly one is a singleton. While a device lacks its first complete inventory,
+a flag stays unknown unless the observed count already rules it out.
+
+Learning closure and daily review persist G013 for rare files even when the group's
+execution thresholds pass. Authored replay binds the flags and the group's pinned
+reference capture to signoff. A complete, agent-collected reference can lower G013 to
+a warning under the default settings. Mandatory blocks retain their severity. Group
+inbox refresh adds 10 priority points if any undecided file is rare and another 5 if
+any is a singleton. Group results expose flags for locally observed hashes and keep
+device details scoped to the group.
+
+The PostgreSQL-backed TLS tests exercise enrolled inventory uploads, Learning closure,
+authored replay and group inbox refresh. The authored replay fixture seeds the pending
+review and immutable reference capture in PostgreSQL, then assigns the capture and
+changes the rule through the mounted operator routes.
 
 ### Recommendation review acceptance (#75)
 
@@ -1449,7 +1470,7 @@ in this test.
 | G010 | Hold | Covered file with effective signing-chain revocation or expired leaf lacking an in-period verified timestamp. A configured publisher name also triggers review. | Expired leaf with an in-period verified timestamp and no effective revocation |
 | G011 | Block | Path rule applies to drivers, including an unrestricted object class | Same path limited to executables |
 | G012 | Warn | Global destination with evidence on 2 of 100 devices | Same evidence on 2 of 10 |
-| G013 | Warn | Observation period below minimum | Captured evidence or sufficient devices and days |
+| G013 | Warn | Too few observed devices or days, rare file, or incomplete tenant inventory | Captured evidence, or sufficient observations and common inventory |
 | G014 | Warn | Sighting under a build output directory | Normal Suite install directory |
 | G015 | Block | Replay newly allows an outside file or newly blocks an execution | Exact hash replay stays within the proposal |
 | G016 | Hold | Missing, empty or partly unreplayable event window | Completed, nonempty clean replay |

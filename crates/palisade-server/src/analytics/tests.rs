@@ -128,7 +128,7 @@ fn prevalence_matches_the_ground_truth() {
 
 #[test]
 fn rarity_thresholds() {
-    assert_eq!(Rarity::of(0), Rarity::Singleton);
+    assert_eq!(Rarity::of(0), Rarity::Rare);
     assert_eq!(Rarity::of(1), Rarity::Singleton);
     assert_eq!(Rarity::of(2), Rarity::Rare);
     assert_eq!(Rarity::of(3), Rarity::Common);

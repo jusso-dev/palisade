@@ -87,7 +87,15 @@ async fn production_file_metrics_follow_commits_and_observation_time() {
     assert_eq!(copies["last_seen"], json!(stamp(now - 1)));
     assert_eq!(copies["execution_count_7d"], 0);
     assert_eq!(copies["prevalence_pct"], 50.0);
-    assert_eq!(copies["singleton"], true);
+    // Second enrolled device has no completed inventory yet.
+    assert_eq!(copies["singleton"], Value::Null);
+    super::super::inventory::upload(
+        &tls2,
+        agent,
+        &batch(1, BatchKind::Snapshot { final_batch: true }, json!([])),
+    )
+    .await;
+    assert_eq!(read(None, Some(&all)).await.json()["singleton"], true);
     const D: i64 = MICROS_PER_DAY;
     let mut history = vec![
         summary(tenant, device, 2, now - 30 * D, now - 30 * D),
@@ -143,6 +151,8 @@ async fn production_file_metrics_follow_commits_and_observation_time() {
     ingest(&tls, agent, &history, 0).await;
     let whole = read(None, Some(&all)).await.json();
     assert_eq!(whole["device_count_present"], 0);
+    assert_eq!(whole["rare"], true);
+    assert_eq!(whole["singleton"], false);
     assert_eq!(whole["approval_by_group"], json!({}));
     assert_eq!(whole["first_seen_tenant"], json!(stamp(now - 40 * D)));
     assert_eq!(whole["last_seen"], json!(stamp(now)));

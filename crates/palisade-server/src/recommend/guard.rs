@@ -1061,6 +1061,17 @@ pub fn check_proposal(
     )
 }
 
+/// Authored replay requires each rule to meet these execution thresholds,
+/// independently of how prevalent its files are in inventory.
+pub(super) fn observation_gap(e: &super::EvidenceSummary, settings: &Settings) -> Option<i64> {
+    let days = match (e.first_seen, e.last_seen) {
+        (Some(a), Some(b)) => (b.unix_micros() - a.unix_micros()).div_euclid(86_400_000_000),
+        _ => 0,
+    };
+    (!e.asserted && (e.devices < settings.min_devices || days < settings.min_days_observed))
+        .then_some(days)
+}
+
 pub(super) fn check_evidence(
     e: &super::EvidenceSummary,
     subject: Option<&super::Subject>,
@@ -1199,39 +1210,47 @@ pub(super) fn check_evidence(
 
     // G013, unless a capture or an administrator placed the files.
     if !e.asserted {
-        let days = match (e.first_seen, e.last_seen) {
-            (Some(a), Some(b)) => (b.unix_micros() - a.unix_micros()).div_euclid(86_400_000_000),
-            _ => 0,
-        };
-        if e.devices < settings.min_devices || days < settings.min_days_observed {
-            let in_reference = ctx.reference_baseline.is_some_and(|known| {
+        let mut reasons = Vec::new();
+        if let Some(days) = observation_gap(e, settings) {
+            reasons.push(format!(
+                "seen on {} device(s) over {days} day(s); {} devices and {} days are needed",
+                e.devices, settings.min_devices, settings.min_days_observed
+            ));
+        }
+        if e.files
+            .iter()
+            .any(|h| ctx.evidence.tenant_file_rarity.contains_key(h))
+        {
+            let rarity = crate::analytics::rarity::FileRarity::any(
+                &e.files,
+                &ctx.evidence.tenant_file_rarity,
+            );
+            let reason = match (rarity.rare, rarity.singleton) {
+                (_, Some(true)) => Some("a file is a singleton in tenant inventory"),
+                (Some(true), _) => Some("a file is rare in tenant inventory (at most two devices)"),
+                (None, _) => Some("tenant inventory is incomplete for file rarity"),
+                _ => None,
+            };
+            if let Some(reason) = reason {
+                reasons.push(reason.to_owned());
+            }
+        }
+        if !reasons.is_empty() {
+            let mut finding = settings.result(GuardId::LowEvidence, reasons.join("; "));
+            if ctx.reference_baseline.is_some_and(|known| {
                 !e.files.is_empty() && e.files.iter().all(|s| known.contains(s))
-            });
-            if in_reference {
-                let severity = settings
+            }) {
+                finding.severity = settings
                     .severities
                     .get(&GuardId::LowEvidence)
                     .copied()
                     .unwrap_or(Severity::Warn)
                     .max(GuardId::LowEvidence.floor());
-                out.push(GuardrailResult {
-                    id: GuardId::LowEvidence,
-                    custom_id: None,
-                    severity,
-                    message: format!(
-                        "seen on {} device(s) over {days} day(s) (needed {} devices and {} days); matched the group's reference baseline",
-                        e.devices, settings.min_devices, settings.min_days_observed
-                    ),
-                });
-            } else {
-                out.push(settings.result(
-                    GuardId::LowEvidence,
-                    format!(
-                        "seen on {} device(s) over {days} day(s); {} devices and {} days are needed",
-                        e.devices, settings.min_devices, settings.min_days_observed
-                    ),
-                ));
+                finding
+                    .message
+                    .push_str("; matched the group's reference baseline");
             }
+            out.push(finding);
         }
     }
 

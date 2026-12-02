@@ -448,6 +448,8 @@ pub struct AncestorObservation {
 pub struct Evidence {
     /// The facts of each file, by SHA-256.
     pub files: BTreeMap<Sha256Hex, FileFacts>,
+    /// Tenant inventory flags for hashes observed in this group.
+    pub(crate) tenant_file_rarity: BTreeMap<Sha256Hex, crate::analytics::rarity::FileRarity>,
     /// Where each file was seen.
     pub sightings: BTreeMap<Sha256Hex, Vec<Sighting>>,
     /// Server edition in each host's latest OS report, ordered by event time and ID.

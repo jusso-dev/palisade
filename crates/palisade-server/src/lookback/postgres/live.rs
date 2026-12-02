@@ -111,6 +111,46 @@ impl DecisionWindow {
         Ok(missing)
     }
 
+    /// Only aggregate classifications cross the group boundary. Imported claims
+    /// cannot request a tenant lookup for an otherwise unobserved hash.
+    pub(crate) async fn load_file_rarity(
+        &mut self,
+        evidence: &mut Evidence,
+    ) -> Result<(), AnalysisError> {
+        use crate::analytics::rarity::{FileRarity, inventory_complete};
+
+        let hashes: BTreeSet<_> = evidence
+            .files
+            .keys()
+            .chain(evidence.sightings.keys())
+            .collect();
+        let observed: Vec<_> = hashes.iter().map(|h| h.as_bytes().to_vec()).collect();
+        let complete = inventory_complete(&mut self.tx, self.tenant)
+            .await
+            .map_err(storage)?;
+        let mut rows = sqlx::query_as::<_, (Vec<u8>, i64)>(
+            "SELECT h.sha256, coalesce(r.devices_present,0)
+             FROM unnest($2::bytea[]) AS h(sha256)
+             LEFT JOIN palisade.inventory_presence_rank r
+             ON r.tenant_id=$1 AND r.group_id IS NULL AND r.sha256=h.sha256",
+        )
+        .bind(uuid(self.tenant.0))
+        .bind(&observed)
+        .fetch(self.tx.conn());
+        while let Some((bytes, devices)) = rows.try_next().await.map_err(storage)? {
+            let hash = Sha256Hex::from_bytes(
+                bytes
+                    .try_into()
+                    .map_err(|_| storage("invalid inventory hash"))?,
+            );
+            evidence.tenant_file_rarity.insert(
+                hash,
+                FileRarity::from_presence(usize::try_from(devices).map_err(storage)?, complete),
+            );
+        }
+        Ok(())
+    }
+
     /// Scoped inventory, identities and journal on the policy snapshot. A partial
     /// collection never escapes as complete evidence.
     pub(crate) async fn group_evidence(
@@ -126,6 +166,7 @@ impl DecisionWindow {
         if let Some(reason) = self.resolve_identities(&mut evidence).await? {
             return Ok(Err(reason));
         }
+        self.load_file_rarity(&mut evidence).await?;
         Ok(Ok(evidence))
     }
 

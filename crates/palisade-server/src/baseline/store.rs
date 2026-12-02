@@ -9,7 +9,7 @@
 //! role has no `UPDATE` on them); a new capture is a new version. Report
 //! definitions may be replaced and removed, and their runs go with them.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use palisade_proto::events::{Sha256Hex, TenantId, Timestamp, Uuid7};
@@ -17,7 +17,7 @@ use sqlx::types::Uuid;
 
 use super::drift::{Definition, Run};
 use super::{Baseline, BaselineSource, BaselineSummary, Entry, Filter};
-use crate::db::{Database, DbError, TenantScope};
+use crate::db::{Database, DbError, TenantScope, TenantTx};
 use crate::discovery::store::BoxFuture;
 
 /// The most runs one list returns.
@@ -678,6 +678,35 @@ impl BaselineStore for PgBaselines {
                 .collect()
         })
     }
+}
+
+/// Read the group's pinned reference on the same snapshot as review evidence.
+/// The immutable capture must pass the normal entry-count and digest checks.
+pub(crate) async fn review_reference_in(
+    tx: &mut TenantTx,
+    tenant: TenantId,
+    group: Uuid7,
+) -> Result<Option<(Uuid7, BTreeSet<Sha256Hex>)>, DbError> {
+    let id: Option<Uuid> = sqlx::query_scalar(
+        "SELECT a.baseline_id FROM palisade.group_baseline a
+         JOIN palisade.baseline b ON (b.tenant_id,b.id)=(a.tenant_id,a.baseline_id)
+         WHERE a.tenant_id=$1 AND a.group_id=$2 AND a.mode='reference_only'
+           AND NOT b.partial AND b.source IN ('device_snapshot','template_image')
+           AND NOT EXISTS (SELECT FROM palisade.device d WHERE d.tenant_id=a.tenant_id
+               AND d.group_id=a.group_id AND NOT d.revoked AND d.arch <> a.target_arch)",
+    )
+    .bind(uuid(tenant.0))
+    .bind(uuid(group))
+    .fetch_optional(tx.conn())
+    .await?;
+    let Some(id) = id else {
+        return Ok(None);
+    };
+    let id = uuid7(id)?;
+    let capture = get_in(tx.conn(), id)
+        .await?
+        .ok_or_else(|| DbError("assigned reference disappeared".into()))?;
+    Ok(capture.known_good_hashes().map(|hashes| (id, hashes)))
 }
 
 pub(super) async fn get_in(

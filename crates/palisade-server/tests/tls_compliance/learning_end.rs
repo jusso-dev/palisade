@@ -682,7 +682,10 @@ async fn exercise(f: &pg_fixture::Fixture, binary: Option<&std::ffi::OsStr>) {
         for item in persisted {
             if item.files[0].to_string() == "0e".repeat(32) {
                 assert!(ids.contains(&json!(item.id)));
-                assert_eq!(item.status, Status::Proposed, "{:?}", item.guardrails);
+                assert_eq!(item.status, Status::Held, "{:?}", item.guardrails);
+                assert!(item.guardrails.iter().any(|f| f.id
+                    == palisade_server::recommend::guard::GuardId::LowEvidence
+                    && f.message.contains("singleton in tenant inventory")));
                 assert_eq!(item.revision, 1);
                 continue;
             }

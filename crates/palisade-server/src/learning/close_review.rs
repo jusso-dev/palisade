@@ -413,6 +413,10 @@ pub(crate) async fn save(
         .await
         .map_err(unavailable)?;
     incomplete = incomplete.or(missing_identity);
+    window
+        .load_file_rarity(&mut evidence)
+        .await
+        .map_err(unavailable)?;
     let imports = ordered_imports(
         PgImports::group_items_in(&mut window.tx, tenant, group)
             .await
@@ -429,6 +433,9 @@ pub(crate) async fn save(
         .await
         .map_err(unavailable)?;
     let catalogue = catalogue::store::Store::read_in(&mut window.tx, tenant)
+        .await
+        .map_err(unavailable)?;
+    let reference = crate::baseline::store::review_reference_in(&mut window.tx, tenant, group)
         .await
         .map_err(unavailable)?;
     let destination = guard::Destination {
@@ -570,7 +577,7 @@ pub(crate) async fn save(
                     catalogue: matching.for_subject(&rec.subject),
                     malicious_files: Some(&matching.malicious_files),
                     provenance: Some(&provenance),
-                    reference_baseline: None,
+                    reference_baseline: reference.as_ref().map(|(_, hashes)| hashes),
                 },
                 &profile.guardrails,
             );

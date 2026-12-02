@@ -221,6 +221,17 @@ async fn read(
     #[expect(clippy::cast_precision_loss, reason = "fleet sizes remain below 2^52")]
     let pct =
         (row.active_devices > 0).then(|| 100.0 * row.present as f64 / row.active_devices as f64);
+    let mut rarity = crate::analytics::rarity::FileRarity::default();
+    if group.is_none() {
+        let complete = dimension != "file"
+            || crate::analytics::rarity::inventory_complete(&mut tx, tenant_id)
+                .await
+                .map_err(unavailable)?;
+        rarity = crate::analytics::rarity::FileRarity::from_presence(
+            usize::try_from(row.present).map_err(unavailable)?,
+            complete,
+        );
+    }
     let mut report = json!({
         "as_of": now,
         "group": group,
@@ -229,8 +240,8 @@ async fn read(
         "active_devices": row.active_devices,
         "active_devices_present": row.active_copies,
         "prevalence_pct": pct,
-        "rare": group.is_none().then_some(row.present <= 2),
-        "singleton": group.is_none().then_some(row.present == 1),
+        "rare": rarity.rare,
+        "singleton": rarity.singleton,
         "first_seen": first,
         "first_seen_tenant": group.is_none().then_some(first).flatten(),
         "first_seen_device": first_devices,

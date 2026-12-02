@@ -228,6 +228,64 @@ async fn group_triage_coverage_reaches_four_decided_subjects_in_saved_readiness(
             .await
             .unwrap()
     };
+    // Only the standalone Delta file is shared with peers. The foreign copy
+    // must never contribute, and sibling device identities stay out of this row.
+    let delta: palisade_proto::events::Sha256Hex = hashes[4].parse().unwrap();
+    let delta_item = async || {
+        group_rows()
+            .await
+            .into_iter()
+            .find(|i| i.files.contains(&delta))
+            .unwrap()
+    };
+    let one = delta_item().await;
+    assert_eq!(one.signals.rarity.rare, Some(true));
+    assert_eq!(one.signals.rarity.singleton, Some(true));
+    let put =
+        async |tls: &Arc<ClientConfig>, body| post_agent(tls, agent, "/v1/inventory", body).await;
+    let replace = |seq, final_batch, entries: Vec<Value>| {
+        json!({"generation":2,"seq":seq,
+        "kind":{"type":"snapshot","final_batch":final_batch},"entries":entries})
+    };
+    put(
+        &sib,
+        replace(
+            1,
+            false,
+            vec![present("delta", &hashes[4]), present("alias", &hashes[4])],
+        ),
+    )
+    .await;
+    assert_eq!(refresh().await.status, 200);
+    assert_eq!(delta_item().await, one);
+    let activate = replace(2, true, vec![]);
+    put(&sib, activate.clone()).await;
+    assert_eq!(refresh().await.status, 200);
+    let two = delta_item().await;
+    assert_eq!(two.signals.rarity.rare, Some(true));
+    assert_eq!(two.signals.rarity.singleton, Some(false));
+    assert_eq!(two.score + 5, one.score);
+    put(&sib, activate).await;
+    assert_eq!(refresh().await.status, 200);
+    assert_eq!(delta_item().await, two);
+    let (_, third) = enroll_test_device(&keys, admin, &keys.operator_token, sibling, 4).await;
+    assert_eq!(refresh().await.status, 200);
+    assert_eq!(delta_item().await.signals.rarity.rare, None);
+    put(&third, snapshot(vec![present("delta", &hashes[4])])).await;
+    assert_eq!(refresh().await.status, 200);
+    let three = delta_item().await;
+    assert_eq!(three.signals.rarity.rare, Some(false));
+    assert_eq!(three.signals.rarity.singleton, Some(false));
+    assert_eq!(three.score + 10, two.score);
+    assert_eq!(three.dimensions.devices, one.dimensions.devices);
+    assert_eq!(three.devices, 1);
+    put(
+        &third,
+        json!({"generation":2,"seq":1,"kind":{"type":"snapshot","final_batch":true},"entries":[]}),
+    )
+    .await;
+    assert_eq!(refresh().await.status, 200);
+    assert_eq!(delta_item().await.score, two.score);
     let before = group_rows().await;
     assert_eq!(before.len(), 2);
     assert!(before.iter().all(|row| !row.signals.malicious_file));
@@ -236,7 +294,6 @@ async fn group_triage_coverage_reaches_four_decided_subjects_in_saved_readiness(
     assert!(catalogues.save(tenant, snapshot).await.unwrap().is_some());
     assert_eq!(refresh().await.json()["opened"], 0);
     let after = group_rows().await;
-    let delta = hashes[4].parse().unwrap();
     let delta_row = before
         .iter()
         .find(|row| row.files.contains(&delta))

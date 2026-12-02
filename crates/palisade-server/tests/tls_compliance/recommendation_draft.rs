@@ -111,7 +111,7 @@ async fn recommendation_draft_from_fifty_approved_applications() {
     catalogue.state.stage(Catalogue::from_json(&json!({"format":"palisade.catalogue.v1","version":"1.0.0","date":"2026-11-01","entries":entries}).to_string()).unwrap()).unwrap();
     catalogue.state.accept("Fixture curator").unwrap();
     assert!(catalogues.save(tenant, catalogue).await.unwrap().is_some());
-    for ordinal in 0..2u8 {
+    for ordinal in 0..3u8 {
         let (host, mtls) =
             enroll_test_device(&keys, admin, &keys.operator_token, group, ordinal + 1).await;
         live_readiness::post_agent(
@@ -180,6 +180,7 @@ async fn recommendation_draft_from_fifty_approved_applications() {
             let inbox::Subject::Application { id, .. } = row.subject else {
                 panic!("expected a grouped application");
             };
+            assert_eq!(row.signals.rarity.rare, Some(false));
             assert!(row.signals.publisher_product && !row.signals.malicious_file);
             assert!(
                 row.catalogue
@@ -213,7 +214,7 @@ async fn recommendation_draft_from_fifty_approved_applications() {
         intake.push(serde_json::from_value(json!({"id":item,"key":format!("app:{}",app.id),"cluster":format!("app:{}",app.id),
             "files":[hash],"identity":"hash","rules":[{"id":rule,"name":app.name,"action":{"type":"allow"},
             "object_types":["executable"],"match":original}],"explanation":"Synthetic test application",
-            "guardrails":[],"destination":{"group":group,"global":false,"devices":2},"status":"proposed",
+            "guardrails":[],"destination":{"group":group,"global":false,"devices":3},"status":"proposed",
             "reviewer_hold":false,"approvals":[],"created_at":now})).unwrap());
         proposals.push((item, rule, exact));
     }
@@ -247,8 +248,8 @@ async fn recommendation_draft_from_fifty_approved_applications() {
         .await
         .json();
         assert_eq!(replay["status"], "manual_review", "{replay}");
-        assert_eq!(replay["evidence"]["devices"], 2);
-        assert_eq!(replay["simulation"]["newly_allowed"], 4);
+        assert_eq!(replay["evidence"]["devices"], 3);
+        assert_eq!(replay["simulation"]["newly_allowed"], 6);
         approvals.push(json!({"id":item,"rule":rule,"approval":{"revision":2,"evaluation_hash":replay["evaluation_hash"]}}));
     }
     let approved = call(
@@ -306,7 +307,7 @@ async fn recommendation_draft_from_fifty_approved_applications() {
         assert_eq!(draft(Some(&writer), &bad).await.status, status, "{field}");
     }
     let mut profile = palisade_server::recommend::profile::GroupProfile::default();
-    profile.guardrails.min_devices = 3;
+    profile.guardrails.min_devices = 4;
     store
         .save_group_profile(tenant, group, profile)
         .await
@@ -401,7 +402,7 @@ async fn recommendation_draft_from_fifty_approved_applications() {
     .fetch_one(tx.conn())
     .await
     .unwrap();
-    assert_eq!(counts, (50, 1, 50, 200));
+    assert_eq!(counts, (50, 1, 50, 300));
     tx.commit().await.unwrap();
     let published = pg.published(tenant, group).await.unwrap().unwrap();
     assert_eq!(published.bundle_hash, base.bundle_hash);

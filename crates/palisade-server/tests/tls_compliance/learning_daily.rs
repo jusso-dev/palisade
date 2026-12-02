@@ -240,6 +240,7 @@ async fn daily_learning_workers_review_late_observations_once() {
     let head = sign(7, doc);
     pg.publish(tenant, group, &head, closed_at).await.unwrap();
     j.inventory_identities(&[14, 25]).await;
+    moved.inventory_identities(&[14]).await;
     j.decision(14, closed_at).await;
     j.upload(j.learned(14, &head, closed_at)).await;
     let mut profile = palisade_server::recommend::GroupProfile::default();
@@ -285,12 +286,12 @@ async fn daily_learning_workers_review_late_observations_once() {
     let mut entries = vec![];
     for item in &mut items {
         assert_eq!(item.destination.group, Some(group));
-        let expected = if item.files[0].as_bytes()[0] == 14 {
-            Status::Proposed
-        } else {
-            Status::Held
-        };
-        assert_eq!(item.status, expected, "{:?}", item.guardrails);
+        assert_eq!(item.status, Status::Held, "{:?}", item.guardrails);
+        if item.files[0].as_bytes()[0] == 14 {
+            assert!(item.guardrails.iter().any(|f| f.id
+                == palisade_server::recommend::guard::GuardId::LowEvidence
+                && f.message.contains("rare in tenant inventory")));
+        }
         assert_eq!(reviews.history(tenant, item.id).await.unwrap().len(), 1);
         let action = if item.files[0].as_bytes()[0] == 10 {
             Action::Dismiss {

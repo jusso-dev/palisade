@@ -365,6 +365,42 @@ fn g013_reference_only_baseline_lowers_low_evidence_to_warn() {
 }
 
 #[test]
+fn tenant_rarity_respects_g013_exceptions_and_mandatory_blocks() {
+    let mut ev = signed_ev(&[1, 2], 3);
+    ev.tenant_file_rarity.insert(
+        sha(1),
+        crate::analytics::rarity::FileRarity::from_presence(2, true),
+    );
+    let mut rec = rec_of(&ev);
+    let dest = Destination::default();
+    let sim = replayed();
+    let mut ctx = ctx(&ev, &dest, Some(&sim), None);
+    let settings = Settings::default();
+    let known = BTreeSet::from([sha(1)]);
+    ctx.malicious_files = Some(&known);
+    let check_severity = |findings: Vec<GuardrailResult>, low| {
+        assert_eq!(worst(&findings), Some(Severity::Block));
+        assert!(
+            findings
+                .iter()
+                .any(|f| f.id == GuardId::KnownMalicious && f.severity == Severity::Block)
+        );
+        assert_eq!(
+            findings
+                .iter()
+                .find(|f| f.id == GuardId::LowEvidence)
+                .map(|f| f.severity),
+            low
+        );
+    };
+    check_severity(check(&rec, &ctx, &settings), Some(Severity::Hold));
+    ctx.reference_baseline = Some(&known);
+    check_severity(check(&rec, &ctx, &settings), Some(Severity::Warn));
+    rec.evidence.asserted = true;
+    check_severity(check(&rec, &ctx, &settings), None);
+}
+
+#[test]
 fn g012_a_global_destination_for_narrow_evidence_warns() {
     let ev = signed_ev(&[1, 2], 3);
     let rec = rec_of(&ev);

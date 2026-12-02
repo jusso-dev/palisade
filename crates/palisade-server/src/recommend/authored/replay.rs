@@ -407,6 +407,7 @@ struct GroupEvidence {
     apps: Vec<Application>,
     catalogue: catalogue::store::Snapshot,
     provenance: BTreeMap<Sha256Hex, Provenance>,
+    reference: Option<(Uuid7, BTreeSet<Sha256Hex>)>,
 }
 
 impl GroupEvidence {
@@ -449,7 +450,11 @@ impl GroupEvidence {
         let catalogue = catalogue::store::Store::read_in(&mut window.tx, tenant)
             .await
             .map_err(unavailable)?;
+        let reference = crate::baseline::store::review_reference_in(&mut window.tx, tenant, group)
+            .await
+            .map_err(unavailable)?;
         Ok(Ok(Self {
+            reference,
             bundle,
             members: window.members().clone(),
             events,
@@ -502,6 +507,7 @@ fn evaluate(
         apps,
         catalogue,
         provenance,
+        reference,
     } = inputs;
     let own: BTreeSet<_> = item.files.iter().copied().collect();
     let policy = bundle
@@ -721,7 +727,7 @@ fn evaluate(
         catalogue: subject.as_ref().and_then(|s| matching.for_subject(s)),
         malicious_files: Some(&matching.malicious_files),
         provenance: Some(&provenance),
-        reference_baseline: None,
+        reference_baseline: reference.as_ref().map(|(_, hashes)| hashes),
     };
     let mut findings = guard::check_evidence(
         &summary,
@@ -732,10 +738,16 @@ fn evaluate(
         &context,
         settings,
     );
+    if guard::observation_gap(&summary, settings).is_some() {
+        missing.insert("observation_threshold");
+    }
     for sibling in item.rules.iter().filter(|r| r.id != rule && r.enabled) {
         let mut sibling_summary =
             summarise(&witnesses[&sibling.id].runs, &item.files, &BTreeSet::new());
         sibling_summary.publishers.clone_from(&summary.publishers);
+        if guard::observation_gap(&sibling_summary, settings).is_some() {
+            missing.insert("observation_threshold");
+        }
         findings.extend(guard::check_evidence(
             &sibling_summary,
             subject.as_ref(),
@@ -745,9 +757,6 @@ fn evaluate(
             &context,
             settings,
         ));
-    }
-    if findings.iter().any(|f| f.id == GuardId::LowEvidence) {
-        missing.insert("observation_threshold");
     }
     findings.extend(
         blocked_ancestors
@@ -762,9 +771,13 @@ fn evaluate(
     }
     let evidence_hash = digest(&(
         &members,
+        reference.as_ref().map(|(id, _)| id),
         &events,
         &evidence.files,
         &evidence.sightings,
+        own.iter()
+            .map(|h| evidence.tenant_file_rarity.get(h))
+            .collect::<Vec<_>>(),
         &evidence.ancestors,
         &apps,
         catalogue.revision,

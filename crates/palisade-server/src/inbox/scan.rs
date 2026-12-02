@@ -255,6 +255,9 @@ pub struct SignalView {
     pub masquerade: bool,
     /// A file is spreading without approval.
     pub propagating: bool,
+    /// Tenant inventory flags for the undecided files. Old records have unknown flags.
+    #[serde(flatten)]
+    pub rarity: crate::analytics::rarity::FileRarity,
     /// Largest observed member masquerade score, from 0 to 100.
     #[serde(default)]
     pub masquerade_max: u8,
@@ -575,6 +578,10 @@ pub(super) fn scan_with_imports(
         };
         let mut signals = Signals::default();
         let mut view = SignalView {
+            rarity: crate::analytics::rarity::FileRarity::any(
+                &undecided,
+                &evidence.tenant_file_rarity,
+            ),
             publisher_product: true,
             ..SignalView::default()
         };
@@ -659,6 +666,7 @@ pub(super) fn scan_with_imports(
         signals.known_malicious = view.malicious_file;
         view.server_device = t.devices.iter().any(|d| evidence.is_server(*d));
         signals.server_device = view.server_device;
+        signals.rarity = view.rarity;
         signals.devices = usize64(t.devices.len());
         signals.executions = t.executions;
         signals.would_block = t.would_block;

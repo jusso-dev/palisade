@@ -174,6 +174,7 @@ async fn authored_replay_binds_the_stored_revision_to_live_group_evidence() {
     // All rows enter via certificate-authenticated production endpoints. Sibling,
     // simulated and forwarded events must never count towards either threshold.
     let mut local = Vec::new();
+    let mut sibling_agent = None;
     let mut blocked = Value::Null;
     for (ordinal, g) in [(0, sibling), (1, group), (2, group)] {
         let (device, mtls) =
@@ -241,6 +242,8 @@ async fn authored_replay_binds_the_stored_revision_to_live_group_evidence() {
         );
         if g == group {
             local.push((device, mtls, prev));
+        } else {
+            sibling_agent = Some(mtls);
         }
         if ordinal < 2 {
             blocked = read(2).await;
@@ -272,6 +275,144 @@ async fn authored_replay_binds_the_stored_revision_to_live_group_evidence() {
     assert!(positive["proposal_hash"].is_string());
     assert!(positive["evidence_hash"].is_string());
     assert_ne!(positive["evidence_hash"], blocked["evidence_hash"]);
+    assert_eq!(read(2).await, positive);
+    // Change only the sibling inventory. Group executions and rule coverage stay fixed.
+    let sibling_agent = sibling_agent.unwrap();
+    let sibling_inventory = async |batch| {
+        live_readiness::post_agent(&sibling_agent, agent, "/v1/inventory", batch).await
+    };
+    let entry =
+        |h: &str, path: &str| json!({"op":"present","sha256":h,"path":path,"observed_at":now});
+    sibling_inventory(
+        json!({"generation":2,"seq":1,"kind":{"type":"snapshot","final_batch":false},
+        "entries":[entry(&ordinary_hash,"ordinary.exe")]}),
+    )
+    .await;
+    assert_eq!(read(2).await, positive);
+    let complete =
+        json!({"generation":2,"seq":2,"kind":{"type":"snapshot","final_batch":true},"entries":[]});
+    sibling_inventory(complete.clone()).await;
+    let rare = read(2).await;
+    assert_eq!(rare["missing_evidence"], json!([]));
+    assert_eq!(rare["evidence"], positive["evidence"]);
+    assert_ne!(rare["evidence_hash"], positive["evidence_hash"]);
+    assert!(rare["guardrails"].as_array().unwrap().iter().any(|f| {
+        f["id"] == "low_evidence"
+            && f["severity"] == "hold"
+            && f["message"]
+                .as_str()
+                .unwrap()
+                .contains("rare in tenant inventory")
+    }));
+    assert_eq!(approve(&reviewer, &positive).await.status, 409);
+    sibling_inventory(complete).await;
+    assert_eq!(read(2).await, rare);
+
+    // Capture creation is a fixture input. Assignment and removal use the
+    // production operator route, and replay reads the pinned immutable digest.
+    {
+        use palisade_server::baseline::{
+            Filter, Inventory, InventoryFile, capture_implicit,
+            store::{BaselineStore, PgBaselines},
+        };
+        let capture = capture_implicit(
+            id(830),
+            &Inventory {
+                device: local[0].0,
+                name: None,
+                group: Some(group),
+                arch: Some("x64".into()),
+                files: vec![InventoryFile::new(hash.parse().unwrap())],
+                partial: false,
+            },
+            now,
+            "fixture",
+            &Filter::default(),
+        )
+        .unwrap();
+        PgBaselines::new(db.clone())
+            .save(tenant, &capture)
+            .await
+            .unwrap();
+        let baseline_writer = token(&stack, tenant, "baseline:tenant_write".into());
+        let pin = async |g| {
+            api(
+                "PUT",
+                &format!("/api/v1/groups/{g}/baseline"),
+                &baseline_writer,
+                Some(json!({"baseline_id":capture.id,"target_arch":"x64","mode":"reference_only"})),
+            )
+            .await
+        };
+        assert_eq!(pin(sibling).await.status, 204);
+        assert_eq!(read(2).await, rare);
+        assert_eq!(pin(group).await.status, 204);
+        let known = read(2).await;
+        assert!(known["guardrails"].as_array().unwrap().iter().any(|f| {
+            f["id"] == "low_evidence"
+                && f["severity"] == "warn"
+                && f["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("reference baseline")
+        }));
+        assert_eq!(approve(&reviewer, &rare).await.status, 409);
+        let mut change = db
+            .tenant_tx(&TenantScope::one(uid(tenant.0)))
+            .await
+            .unwrap();
+        sqlx::query("UPDATE palisade.group_baseline SET mode='trust_source' WHERE tenant_id=$1 AND group_id=$2")
+            .bind(uid(tenant.0)).bind(uid(group)).execute(change.conn()).await.unwrap();
+        stale_after_writer(change, approve(&reviewer, &known), || {}).await;
+        assert_eq!(read(2).await, rare);
+        assert_eq!(
+            api(
+                "DELETE",
+                &format!("/api/v1/groups/{group}/baseline"),
+                &baseline_writer,
+                None
+            )
+            .await
+            .status,
+            204
+        );
+        assert_eq!(approve(&reviewer, &known).await.status, 409);
+        assert_eq!(read(2).await, rare);
+    }
+
+    // The group's prior decisions still witness this hash after every inventory
+    // copy disappears. Zero is rare but cannot be a singleton.
+    let remove = json!({"generation":1,"seq":2,"kind":{"type":"delta"},
+        "entries":[{"op":"removed","path":"pilot.exe","observed_at":now}]});
+    for (index, (_, agent_tls, _)) in local.iter().enumerate() {
+        live_readiness::post_agent(agent_tls, agent, "/v1/inventory", remove.clone()).await;
+        let replay = read(2).await;
+        let reason = replay["guardrails"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["id"] == "low_evidence")
+            .unwrap()["message"]
+            .as_str()
+            .unwrap();
+        assert!(
+            reason.contains(if index == 0 {
+                "singleton in tenant inventory"
+            } else {
+                "rare in tenant inventory"
+            }),
+            "{reason}"
+        );
+        assert_eq!(replay["evidence"]["devices"], 2);
+    }
+    let restore = json!({"generation":1,"seq":3,"kind":{"type":"delta"},
+        "entries":[entry(&hash,"pilot.exe")]});
+    for (_, agent_tls, _) in &local {
+        live_readiness::post_agent(agent_tls, agent, "/v1/inventory", restore.clone()).await;
+    }
+    sibling_inventory(json!({"generation":2,"seq":3,"kind":{"type":"delta"},
+        "entries":[entry(&hash,"pilot.exe")]}))
+    .await;
     assert_eq!(read(2).await, positive);
     // Only attributed executions of each enabled rule can cover its alternatives.
     let resource = |item| format!("/api/v1/groups/{group}/recommendations/{item}/rules/{rule}");

@@ -91,7 +91,7 @@ impl Rarity {
     #[must_use]
     pub const fn of(devices: usize) -> Self {
         match devices {
-            0 | 1 => Self::Singleton,
+            1 => Self::Singleton,
             n if n <= RARE_DEVICES => Self::Rare,
             _ => Self::Common,
         }
@@ -1452,6 +1452,7 @@ pub mod alerts;
 pub mod inventory;
 pub(crate) mod inventory_alerts;
 pub(crate) mod pg_propagation;
+pub mod rarity;
 pub(crate) mod retirement;
 pub mod routes;
 
