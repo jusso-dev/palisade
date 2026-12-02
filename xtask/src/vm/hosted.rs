@@ -253,7 +253,11 @@ fn build_server(root: &Path) -> Result<PathBuf, String> {
         .ok_or_else(|| "cargo build did not report the palisade-server executable".to_owned())
 }
 
-fn start_server(exe: PathBuf, work: &Path) -> Result<DevServer, String> {
+fn start_server(
+    exe: PathBuf,
+    work: &Path,
+    update_source: Option<&Path>,
+) -> Result<DevServer, String> {
     let (admin, agent) = crate::e2e::free_ports()?;
     // The dev server writes its TLS file paths into its configuration as
     // given, and the configuration resolves relative paths against its own
@@ -263,11 +267,16 @@ fn start_server(exe: PathBuf, work: &Path) -> Result<DevServer, String> {
     let log = work.join("server.log");
     let log_file =
         std::fs::File::create(&log).map_err(|e| format!("cannot create {}: {e}", log.display()))?;
-    let mut child = Command::new(&exe)
+    let mut command = Command::new(&exe);
+    command
         .arg("dev-server")
         .arg(work.join("server"))
         .args(["--admin-port", &admin.to_string()])
-        .args(["--agent-port", &agent.to_string()])
+        .args(["--agent-port", &agent.to_string()]);
+    if let Some(path) = update_source {
+        command.arg("--update-source").arg(path);
+    }
+    let mut child = command
         .stdout(Stdio::piped())
         .stderr(log_file)
         .spawn()
@@ -561,7 +570,47 @@ impl<'a> Run<'a> {
             Some(exe) => std::path::absolute(exe).map_err(|e| e.to_string())?,
             None => build_server(root)?,
         };
-        let server = start_server(exe, &opts.out)?;
+        let trial = opts.scenarios.iter().any(|s| super::update_trial(s));
+        let source = if trial {
+            if service_registered()? || data_dir().exists() || opts.out.join("server").exists() {
+                return Err(
+                    "self-update trial needs a fresh guest and fresh server directory".into(),
+                );
+            }
+            for dir in [&opts.current, &opts.next] {
+                crate::release::verify_dir(
+                    root,
+                    dir,
+                    &opts.out.join("verify"),
+                    crate::release::sign::Timestamp::Skip,
+                )?;
+            }
+            let release =
+                std::path::absolute(opts.out.join("release")).map_err(|e| e.to_string())?;
+            let status = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()))
+                .current_dir(root)
+                .args([
+                    "run",
+                    "--locked",
+                    "-p",
+                    "palisade-server",
+                    "--example",
+                    "vm_update_source",
+                    "--",
+                ])
+                .arg(&current)
+                .arg(&next)
+                .arg(&release)
+                .status()
+                .map_err(|e| e.to_string())?;
+            if !status.success() {
+                return Err(format!("cannot stage signed trial manifests: {status}"));
+            }
+            Some(release.join("updates.toml"))
+        } else {
+            None
+        };
+        let server = start_server(exe, &opts.out, source.as_deref())?;
         Ok(Self {
             root,
             opts,
@@ -640,7 +689,23 @@ impl<'a> Run<'a> {
             "policy-delivery" => {
                 const TARGET_VERSION: u64 = 1;
                 let policy_file = self.logs.join("dev-policy.json");
-                std::fs::write(&policy_file, super::dev_audit_policy_json(TARGET_VERSION))
+                let mut policy = super::dev_audit_policy_json(TARGET_VERSION);
+                if self.opts.scenarios.iter().any(|s| super::update_trial(s)) {
+                    let mut doc: serde_json::Value =
+                        serde_json::from_str(&policy).map_err(|e| e.to_string())?;
+                    let version = self
+                        .next
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .and_then(super::package_version)
+                        .ok_or("invalid N+1 package name")?;
+                    doc["policy"]["settings"] = serde_json::json!({"update": {
+                        "mode": "auto", "target": {"type": "pinned", "pinned_version": version},
+                        "commit_timeout_secs": 180
+                    }});
+                    policy = doc.to_string();
+                }
+                std::fs::write(&policy_file, policy)
                     .map_err(|e| format!("cannot write {}: {e}", policy_file.display()))?;
                 let root_ca = self.server.dir.join("root.crt");
                 let url = format!("https://localhost:{}/dev/v1/policy", self.server.admin_port);
@@ -698,6 +763,29 @@ impl<'a> Run<'a> {
                     )));
                 }
                 Ok(())
+            }
+            trial if super::update_trial(trial) => {
+                let device = server_log(&self.server)
+                    .and_then(|log| super::enrolled_device_id(&log))
+                    .ok_or("missing enrolled service identity")?;
+                let status = Command::new("python.exe")
+                    .arg("-I")
+                    .arg(self.root.join(".github/scripts/installed-update.py"))
+                    .arg(trial)
+                    .arg(&self.current)
+                    .arg(&self.next)
+                    .arg(self.server.admin_port.to_string())
+                    .arg(self.server.dir.join("root.crt"))
+                    .arg(device)
+                    .arg(&self.server.log)
+                    .arg(&self.opts.out)
+                    .status()
+                    .map_err(|e| format!("cannot run installed update trial: {e}"))?;
+                if status.success() {
+                    Ok(())
+                } else {
+                    Err(format!("{trial} exited {status}"))
+                }
             }
             "upgrade" => {
                 for step in super::UPGRADE_STEPS {
@@ -909,6 +997,20 @@ impl<'a> Run<'a> {
                 }
             }
             "uninstall" => {
+                if self.opts.scenarios.iter().any(|s| super::update_trial(s)) {
+                    // An evidence check can fail while the detached helper still owns the MSI.
+                    let (ok, out) = powershell(
+                        "$ErrorActionPreference = 'Stop'
+                         $helpers = Get-Process -Name palisade-updater -ErrorAction SilentlyContinue
+                         foreach ($helper in $helpers) {
+                           if (-not $helper.WaitForExit(900000)) { throw 'updater still running' }
+                         }
+                         exit 0",
+                    );
+                    if !ok {
+                        return Err(format!("cannot uninstall during a self-update: {out}"));
+                    }
+                }
                 let _ = set_service_env(None);
                 // An enrolled device needs a break-glass token to be
                 // removed (#222). The installer reads it from its hidden

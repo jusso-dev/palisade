@@ -404,6 +404,61 @@ local Windows VM, set that variable to the absolute path of a signed framework A
 Fixture updates require a verified APPX row with its package family name. Diagnostic
 runs can omit the package.
 
+### Installed self-update health and rollback (#66)
+
+Run each command from a committed checkout in an elevated PowerShell 7.4+ session
+on its own clean, disposable Windows guest with the packaging toolchain and Python.
+Each command builds two packages, installs a service and temporarily trusts a
+guest-only Authenticode certificate. It writes the hosted harness reports under
+`-Out`. The certificate and temporary build tree are removed on exit.
+
+```powershell
+./packaging/wix/test-installed-update.ps1 -Trial commit -Disposable -Out C:\trial-results\commit
+./packaging/wix/test-installed-update.ps1 -Trial rollback -Disposable -Out C:\trial-results\rollback
+```
+
+The script builds N and N+1 with distinct Cargo versions and signs every inner
+binary and both MSIs. The rollback fixture changes the ETW monitor's health report
+in its isolated N+1 source to report `EtwSessionLost`. It keeps collecting events.
+The hosted harness verifies the packages, stages both releases under an ephemeral
+update-signing root, enrols N, and publishes a signed audit policy pinned to N+1.
+A rollout on the loopback development server starts the trial.
+
+`installed-update.json` records the rollout ID, target digest, last observed
+transaction phase and outcome. A pass requires a protected copy of the installed
+helper, the signed 180-second timeout, a fresh N+1 check-in and evidence from
+the candidate health snapshot. Success requires ETW, policy and spool self-tests
+and automatic progression to broad. Rollback requires seeing the candidate ETW
+fault, a health timeout, restored N and an automatically halted canary. Both
+trials require the enrolled device to report the same signed policy after the
+transition, unchanged active policy bytes, and running agent and watchdog services.
+
+**Evidence at base `2a0381e3d`.** The x64 and ARM64 package runs linked above
+demonstrate an external MSI upgrade and subsequent check-in. The portable updater
+tests exercise the commit watchdog, rollback and journal recovery using simulated
+services and MSI execution. The new one-guest trials still need Windows execution.
+
+Remaining installed-path dependencies traced at that base:
+
+- The enrolled service constructs `HelperLauncherInstaller` without a stop-token
+  file. The existing external-upgrade scenario requests an authorized token itself.
+  A major upgrade also recreates the service registry key used for the harness
+  connection settings. The external scenario reconnects it explicitly.
+- A fresh install needs a verified cached N package before replacing N. The helper
+  currently caches a package after successful commit. Reinstalling older N also
+  needs the downgrade authorization required by WiX.
+- `WinCommitProbe` checks the versioned health snapshot and subsystem failures.
+  The installed service configures an offline ETW self-test probe and defers its
+  first scheduled self-test for a day. Qualification requires positive results
+  for the live ETW, policy and spool checks during the signed commit window.
+- The snapshot target list names `identity.sealed`. The enrolled service stores
+  `identity.bin`. The snapshot also omits inventory and spool data. A successful
+  restart alone cannot establish complete store restoration.
+
+A one-device rollout uses zero soak and 100% eligibility in each ring. The
+ten-VM canary with a real soak, ETW session startup failure, and guest resets
+during MSI execution require separate native runs.
+
 ### Local hypervisor harness, scenario DSL, and E8 matrix
 
 Scenarios that need things a hosted runner cannot do (reboots, Server Core, a domain controller,

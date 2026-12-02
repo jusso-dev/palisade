@@ -38,6 +38,10 @@ pub mod hosted;
 
 use std::fmt::Write as _;
 
+fn update_trial(name: &str) -> bool {
+    matches!(name, "self-update-commit" | "self-update-rollback")
+}
+
 /// One scenario: what it checks, what must pass first, and whether it can
 /// run on a hosted runner at all.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -93,6 +97,16 @@ pub const SCENARIOS: &[Scenario] = &[
         "policy-delivery",
         "The service downloads, verifies and activates a published policy bundle",
         &["check-in"],
+    ),
+    scenario(
+        "self-update-commit",
+        "Signed rollout of a healthy N+1 through the detached updater",
+        &["policy-delivery"],
+    ),
+    scenario(
+        "self-update-rollback",
+        "Signed rollout of N+1 with failing ETW health restores N and halts the canary",
+        &["policy-delivery"],
     ),
     scenario(
         "upgrade",
@@ -201,12 +215,15 @@ pub fn find(name: &str) -> Option<&'static Scenario> {
     SCENARIOS.iter().find(|s| s.name == name)
 }
 
-/// The scenarios to run for `selected` (every one if empty), with their
+/// The scenarios to run for `selected` (the default suite if empty), with their
 /// prerequisites added, in [`SCENARIOS`] order. Whenever `install` is in
 /// the plan, `uninstall` is too, so the runner is left clean.
 pub fn plan(selected: &[String]) -> Result<Vec<&'static Scenario>, String> {
     if selected.is_empty() {
-        return Ok(SCENARIOS.iter().collect());
+        return Ok(SCENARIOS.iter().filter(|s| !update_trial(s.name)).collect());
+    }
+    if selected.len() != 1 && selected.iter().any(|s| update_trial(s)) {
+        return Err("select one self-update trial per clean disposable guest".into());
     }
     let mut wanted: Vec<&str> = Vec::new();
     let mut stack: Vec<&str> = Vec::new();
@@ -966,7 +983,21 @@ mod tests {
 
     #[test]
     fn plans_add_prerequisites_and_cleanup() {
-        assert_eq!(plan(&[]).unwrap().len(), SCENARIOS.len());
+        assert!(plan(&[]).unwrap().iter().all(|s| !update_trial(s.name)));
+        for trial in ["self-update-commit", "self-update-rollback"] {
+            assert_eq!(
+                names(&plan(&[trial.into()]).unwrap()),
+                [
+                    "install",
+                    "enrol",
+                    "check-in",
+                    "policy-delivery",
+                    trial,
+                    "uninstall"
+                ]
+            );
+            assert!(plan(&[trial.into(), "upgrade".into()]).is_err());
+        }
         assert_eq!(
             names(&plan(&["check-in".into()]).unwrap()),
             ["install", "enrol", "check-in", "uninstall"]
