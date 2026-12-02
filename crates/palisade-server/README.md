@@ -1181,6 +1181,15 @@ The development trust set also lists an `unlock-token` key, written to `<DIR>/un
 
 ## Lookback and enforcement readiness
 
+To end an active signed group Learning window early on a PostgreSQL-backed server,
+send `POST /api/v1/groups/{group}/policy/learning/end` with the current group bundle's
+`base_hash`, a nonblank `reason`, and an optional `ticket`. The operator needs
+`policy:group_publish:{group}` or `policy:tenant_publish`. The server restores the
+window's signed Audit or Enforce base and returns the new bundle hash and version.
+Retrying the same request with the same credential returns the original receipt.
+Confirm adoption at the next authenticated check-in by comparing the reported
+bundle hash to the receipt. A fresh Audit-to-Enforce promotion uses the readiness gate.
+
 The production admin HTTPS listener serves `GET /api/v1/groups/{group}/readiness/replay`.
 Grant `readiness:group_read:{group}` for one group or `readiness:tenant_read` for a tenant.
 Replay covers the 14 days before the exclusive `until` Unix second (default server time).
