@@ -320,7 +320,7 @@ pub fn authorize_installed_recovery(
             return None;
         }
         windows_registry::LOCAL_MACHINE
-            .open(r"SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Shell Folders")
+            .open(crate::profile::os_ids::SHELL_FOLDERS)
             .ok()?
             .get_string("Common AppData")
             .ok()

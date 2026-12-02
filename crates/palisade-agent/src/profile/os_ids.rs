@@ -112,5 +112,5 @@ pub const PROFILE_LIST: &str = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Pr
 /// Per-user expandable known folders under `HKEY_USERS\<SID>` (#70).
 pub const USER_SHELL_FOLDERS: &str =
     r"Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders";
-/// Legacy expanded known folders under `HKEY_USERS\<SID>` (#70).
+/// Expanded shell folders under a user hive or the machine hive.
 pub const SHELL_FOLDERS: &str = r"Software\Microsoft\Windows\CurrentVersion\Explorer\Shell Folders";
