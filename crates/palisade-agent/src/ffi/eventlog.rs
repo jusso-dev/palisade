@@ -298,10 +298,15 @@ mod tests {
         assert!(channels.iter().any(|name| name == "System"));
         let subscribe = |saved: Option<&str>| {
             let (tx, rx) = std::sync::mpsc::sync_channel(2);
+            // No backfill window: a bookmark resume always uses the unfiltered
+            // `*` query, so the first pass must too. A `timediff` filter skips
+            // retained records whose TimeCreated is out of order with their
+            // record ID (hosted runners log boot-time events with the image's
+            // stale clock), and the resume would then return the skipped one.
             let subscription = Subscription::start(
                 "System",
                 saved,
-                Some(7),
+                None,
                 Arc::new(move |r| {
                     let _ = tx.try_send(r);
                 }),
