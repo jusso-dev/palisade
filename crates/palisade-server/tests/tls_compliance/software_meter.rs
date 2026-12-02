@@ -19,10 +19,14 @@ pub(super) fn summary(tenant: TenantId, host: HostId, count: u64, first: i64, la
 }
 
 pub(super) fn sequence(events: &mut [Value]) {
+    sequence_from(events, 100);
+}
+
+pub(super) fn sequence_from(events: &mut [Value], first_id: u128) {
     let mut prev = None;
     for (seq, event) in events.iter_mut().enumerate() {
         event["seq"] = json!(seq);
-        event["event_id"] = json!(id(100 + seq as u128));
+        event["event_id"] = json!(id(first_id + seq as u128));
         if let Some(prev) = prev {
             event["prev_hash"] = json!(prev);
         }

@@ -473,6 +473,27 @@ async fn enroll_with_arch(
     nonce: u8,
     arch: Option<&str>,
 ) -> (HostId, Arc<ClientConfig>) {
+    enroll_at(
+        keys,
+        admin,
+        operator,
+        group,
+        u32::from(nonce),
+        arch,
+        SystemClock.now(),
+    )
+    .await
+}
+
+async fn enroll_at(
+    keys: &CeremonyFixture,
+    admin: u16,
+    operator: &str,
+    group: Uuid7,
+    serial: u32,
+    arch: Option<&str>,
+    now: Timestamp,
+) -> (HostId, Arc<ClientConfig>) {
     let tls = default_client(&keys.root_der, None);
     let req = http_req(
         "POST",
@@ -483,14 +504,14 @@ async fn enroll_with_arch(
     let code = send(tls.clone(), admin, &req).await.unwrap();
     assert_eq!(code.status, 201);
     let (key, der) = LeafKey::generate().unwrap();
-    let mut facts = device_facts(&format!("test-device-{nonce}"), None, None);
+    let mut facts = device_facts(&format!("test-device-{serial}"), None, None);
     facts.arch = arch.map(|value| Text::new(value).unwrap());
     let payload = EnrolPayload {
         code: Text::new(code.json()["code"].as_str().unwrap()).unwrap(),
         public_key: Base64::new(key.public_key().spki_der().to_vec()).unwrap(),
         key_protection: KeyProtection::Software,
-        nonce: Base64::new(vec![nonce; 32]).unwrap(),
-        created_at: SystemClock.now(),
+        nonce: Base64::new(serial.to_be_bytes().repeat(8)).unwrap(),
+        created_at: now,
         facts,
         escrowed_secret: None,
     };

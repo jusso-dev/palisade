@@ -880,6 +880,57 @@ PostgreSQL updates the tenant and group counts in the same transaction as a
 completed inventory change, group move, revocation, identity refresh or
 application membership edit. Rank reads use these stored counts.
 
+#### Execution prevalence scale qualification
+
+Point `PALISADE_TEST_DATABASE_ADMIN_URL` at a disposable local PostgreSQL 16+
+cluster with database and role creation privileges. Run this command from the
+workspace root.
+
+```sh
+cargo test --locked -p palisade-server --test tls_compliance production_execution_prevalence_at_scale -- --ignored --nocapture
+```
+
+The fixture enrols 1,000 software-key devices across two groups of 500, plus
+one foreign-tenant control. For every device, it obtains a registration code
+with `POST /api/v1/enrol/codes`, submits a signed `POST /v1/enrol` and uses
+the issued client certificate for `POST /v1/events` over mTLS. The test clock
+advances one minute per ten enrolments. The fixture simulates the agents,
+launches and Summary construction. The fixture
+seeds tenants, groups and application memberships directly in PostgreSQL.
+Trusted signing metadata for 2,000 hashes enters through the authenticated
+repository route `POST /v1/repo/identities`. The fixture issues operator
+grants through the token store. Inventory uploads and check-ins are omitted.
+
+The independent ledger contains 303,004 launches over 100,000 distinct hashes,
+including 176,727 launches in the 7-day window and 252,491 in the 30-day
+window. Each fleet device sends its newer half-batch first, delivers older
+sequences late, then resends the complete chain. All 101,004 original Summary records receive
+stored acknowledgements and all 101,004 replays receive duplicate
+acknowledgements. The foreign device uploads another 97 launches for the
+shared file. After restarting both listeners and reconnecting to PostgreSQL,
+the fixture replays one device again. A local PostgreSQL 17.12 run on Apple
+Silicon passed all comparisons in 103.11 seconds, excluding compilation.
+
+- Every daily counter across 101,000 file/device/UTC-day rows. All 100,999
+  file/device pairs also have matching first observation, last observation,
+  last execution and distinct user count.
+- Authenticated reports for all 100 applications in tenant and both group
+  scopes, 12 individual files, two leaf certificates, their common PCA and
+  both PCA/product combinations. The checks cover distinct executing devices
+  over 1/7/30 days and ever, distinct users, 7/30-day execution totals and
+  per-device first sightings. The shared file exercises all 1,000 fleet
+  devices and the foreign tenant with different expected totals.
+- UTC midnight and the exact rolling cutoffs, including adjacent
+  microseconds, same-day buckets split by a cutoff, and group-token denial
+  for sibling and tenant-wide reads.
+
+This fixture covers sequential loopback HTTP uploads and simultaneous
+launches within each Summary. Windows collection and spooling, launches
+spread through a single Summary across a cutoff, concurrent upload capacity
+and a 10,000-device execution fleet remain outside its measured scope.
+The smaller `production_file_metrics_follow_commits_and_observation_time`
+test covers a Summary spanning a cutoff, membership changes and raw retention.
+
 ### Production software metering
 
 With PostgreSQL and enrolment configured, the management HTTPS listener accepts

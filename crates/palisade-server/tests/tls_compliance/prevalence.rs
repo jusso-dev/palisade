@@ -3,7 +3,13 @@ use super::*;
 use palisade_proto::comms::inventory::BatchKind;
 use software_meter::{application, ingest, sequence, stamp, summary};
 
-fn identity(hash: &str, leaf: &str, product: &str, version: Option<&str>, trusted: bool) -> Value {
+pub(super) fn identity(
+    hash: &str,
+    leaf: &str,
+    product: &str,
+    version: Option<&str>,
+    trusted: bool,
+) -> Value {
     json!({"sha256":hash, "trigger":"inventory", "content":{
         "schema":"fileid.v1", "library_version":"1.0.0", "content_sha256":hash,
         "signing_state":{"status":"computed","value":{"state":if trusted {"trusted"} else {"untrusted"},
