@@ -1515,29 +1515,29 @@ trusted embedded publishers and leaf TBS hashes. The archived collector recorded
   Windows can combine fixed information from the executable with localized
   strings from its MUI file. Stripping the suffix still leaves revision 3692
   below the floor of 5622. The archive omits the runner's MUI hash.
-  [Windows version resource lookup](https://learn.microsoft.com/en-us/windows/win32/api/winver/nf-winver-getfileversioninfow#remarks)
-- **Microsoft.ECApp.exe** (`9e74aca0b905fcc765f9539eb7913556ae4d99bf4d08252c716fa25f18aa107a`).
-  Fileid selected the valid embedded signer `Microsoft Windows Publisher`
+- **ECApp executable** (`9e74aca0b905fcc765f9539eb7913556ae4d99bf4d08252c716fa25f18aa107a`).
+  Fileid selected the valid embedded signer
   (leaf TBS SHA-256 `35dd0185d267595760e222c9a32f5be4f650692377c5b5e6cfba8b2b5d4e8bd9`).
-  Windows reported a valid catalog signer `Microsoft Windows` (leaf certificate
+  Windows reported a valid catalog signer (leaf certificate
   thumbprint `667bba1e1f478221aa65de4f75187a751b03a453`). Product and version
   match. On the same executable, `osslsigncode verify` validated the embedded
   signature and, separately, catalog membership and signature with the archived
-  leaf thumbprint required. The build 5870 `Microsoft-Windows-Server-Features-Package02`
+  leaf thumbprint required. The build 5870 server features
   catalog has SHA-256 `d7c56d703ede3b83189643573ead57e26d84ce1c05fac9366179eb5ee037f0d0`.
   With that catalog supplied, fileid reported `embedded: valid`,
   `catalog: listed_trusted` and selected the embedded signer. PowerShell
   selects the catalog signature when both are present. The archive omits
   the path of the catalog Windows used.
-  [PowerShell signature selection](https://learn.microsoft.com/en-us/powershell/module/microsoft.powershell.security/get-authenticodesignature#description)
 
-The Microsoft samples come from the two compressed tar layers of
-`mcr.microsoft.com/windows/server:10.0.20348.5870-amd64`, the runner's OS build.
+The two OS samples come from the compressed layers of the Windows Server image
+for the runner’s build, 10.0.20348.5870 x64.
 The base layer contains ECApp under `Files/Windows/SystemApps` and the MUI
 under `Files/Windows/ImmersiveControlPanel/en-US`. The update layer contains
 SystemSettings under `Files/Windows/ImmersiveControlPanel` and the catalog
 under `Files/Windows/servicing/Packages`. Each executable's flat SHA-256
-matches its inventory row. [Microsoft image manifest](https://mcr.microsoft.com/v2/windows/server/manifests/sha256:201c8e80f34976c7e40e78355d1b8ddd93e4e14c693fa0e49796e59ca2e1378b)
+matches its inventory row. The source fixture records the exact signer and package
+names, the pinned image manifest, and the Windows documentation for both lookups.
+[Source fixture](../crates/palisade-server/tests/fixtures/recommend/windows-2022-sources.json)
 
 All three remain misses against the frozen reference. The separate execution
 pilot retains its 15,092 starts and its open 98% execution and 70% signed-file targets.

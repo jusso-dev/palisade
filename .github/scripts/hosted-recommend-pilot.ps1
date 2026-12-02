@@ -28,12 +28,11 @@ Add-Type -TypeDefinition @'
 using System.ComponentModel;
 using System.Runtime.InteropServices;
 using System.Text;
-using Microsoft.Win32.SafeHandles;
 public static class PilotProcess {
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true, ExactSpelling = true)]
-    private static extern bool QueryFullProcessImageNameW(SafeProcessHandle process, uint flags,
+    private static extern bool QueryFullProcessImageNameW(SafeHandle process, uint flags,
                                                          StringBuilder path, ref int size);
-    public static string Image(SafeProcessHandle process) {
+    public static string Image(SafeHandle process) {
         int size = 32768;
         var path = new StringBuilder(size);
         if (!QueryFullProcessImageNameW(process, 0, path, ref size))

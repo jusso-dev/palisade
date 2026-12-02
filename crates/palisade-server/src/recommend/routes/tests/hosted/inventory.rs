@@ -148,6 +148,10 @@ fn archived_file_investigations_match_native_labels() {
         }
         assert_eq!((covered, covered_signed, product_signed), expected);
         if preference == Preference::UpdateTolerant {
+            let sources: Value = serde_json::from_str(include_str!(
+                "../../../../../tests/fixtures/recommend/windows-2022-sources.json"
+            ))
+            .unwrap();
             assert_eq!(
                 misses,
                 [
@@ -164,7 +168,7 @@ fn archived_file_investigations_match_native_labels() {
                     (
                         "9e74aca0b905fcc765f9539eb7913556ae4d99bf4d08252c716fa25f18aa107a",
                         Field::SignerPublisher,
-                        "Microsoft Windows Publisher"
+                        sources["embedded_signer"].as_str().unwrap()
                     ),
                 ]
                 .map(|(hash, field, value)| (hash.into(), (field, value.into())))
