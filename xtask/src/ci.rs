@@ -180,7 +180,7 @@ pub const STEPS: &[Step] = &[
         needs_env: Some(POSTGRES_URL),
         ..step(
             "postgres",
-            "cargo nextest run -p palisade-server --test postgres --locked --profile ci",
+            "cargo nextest run -p palisade-server --test postgres --test tls_compliance --locked --profile ci",
         )
     },
     Step {
