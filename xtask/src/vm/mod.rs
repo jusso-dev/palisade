@@ -623,18 +623,19 @@ pub fn needs_server(plan: &[&Scenario]) -> bool {
     plan.iter().any(|s| s.local_only.is_none())
 }
 
-/// Whether the last result is the run's first failure: the moment to save
-/// the machine's state, before `uninstall` changes it.
-pub fn is_first_failure(results: &[ScenarioResult]) -> bool {
-    match results.split_last() {
-        Some((last, before)) => {
-            matches!(last.outcome, Outcome::Failed(_))
-                && !before
-                    .iter()
-                    .any(|r| matches!(r.outcome, Outcome::Failed(_)))
-        }
-        None => false,
+/// Snapshot file suffix for the first failure and a subsequent failed uninstall.
+fn failure_snapshot(results: &[ScenarioResult]) -> Option<&'static str> {
+    let (last, before) = results.split_last()?;
+    if !matches!(last.outcome, Outcome::Failed(_)) {
+        return None;
     }
+    if before
+        .iter()
+        .any(|r| matches!(r.outcome, Outcome::Failed(_)))
+    {
+        return (last.name == "uninstall").then_some("at-uninstall-failure");
+    }
+    Some("at-failure")
 }
 
 /// The executables the package installs into the program folder, each
@@ -1085,28 +1086,28 @@ mod tests {
     }
 
     #[test]
-    fn the_state_is_saved_at_the_first_failure_only() {
+    fn a_failed_uninstall_keeps_its_own_snapshot_after_a_corpus_failure() {
         let r = |name, outcome| ScenarioResult {
             name,
             outcome,
             seconds: 0.0,
         };
         let failed = || Outcome::Failed("x".into());
-        assert!(!is_first_failure(&[]));
-        assert!(!is_first_failure(&[r("install", Outcome::Passed)]));
-        assert!(is_first_failure(&[
-            r("install", Outcome::Passed),
-            r("enrol", failed())
-        ]));
-        assert!(!is_first_failure(&[
-            r("install", Outcome::Passed),
-            r("enrol", failed()),
-            r("uninstall", failed())
-        ]));
-        assert!(!is_first_failure(&[
-            r("enrol", failed()),
-            r("check-in", Outcome::Skipped("needs".into()))
-        ]));
+        assert_eq!(failure_snapshot(&[]), None);
+        assert_eq!(failure_snapshot(&[r("install", Outcome::Passed)]), None);
+        let mut results = vec![
+            r("offline-scan-roundtrip", Outcome::Passed),
+            r("corpus-check", failed()),
+        ];
+        assert_eq!(failure_snapshot(&results), Some("at-failure"));
+        results.push(r("installer-learning", Outcome::Skipped("local".into())));
+        assert_eq!(failure_snapshot(&results), None);
+        results.push(r("uninstall", failed()));
+        assert_eq!(failure_snapshot(&results), Some("at-uninstall-failure"));
+        assert_eq!(
+            failure_snapshot(&[r("uninstall", failed())]),
+            Some("at-failure")
+        );
     }
 
     #[test]

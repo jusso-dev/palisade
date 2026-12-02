@@ -290,15 +290,17 @@ The results go to `--out` (default `target/vm-results/hosted`):
 - `logs/`: the installer logs, the agent's own logs, the dev server's log and events, the System
   and Application event logs (`.evtx`) with their Palisade entries as text
   (`System-palisade.txt`, `Application-palisade.txt`), the program folder's ACL, and the
-  service's configuration, state (`service-queryex-at-failure.txt` is saved at the first
-  failure, before `uninstall` removes the service) and security descriptor. The registration code is redacted
-  from every text file collected.
+  agent service's configuration and security descriptor. At the first failure,
+  `service-queryex-at-failure.txt` records both the agent and watchdog states, and
+  `agent-at-failure.txt` records subsystem shutdown outcomes and the agent log tail.
+  If uninstall later fails, the harness captures both again with the suffix
+  `-at-uninstall-failure.txt`. The registration code is redacted from collected text.
 
 No artefact action is on the CI allowlist ([ci.md](ci.md#runner-and-action-policy)), so CI shows
 the report in the job summary (`cargo xtask test-summary`) rather than uploading the logs. When a
-scenario fails, the harness also prints the end of the agent's log, the dev server's log, the
-newest Palisade event-log entries (whole entries) and the service state at the first failure
-and now into the job log, in collapsible groups, with the
+scenario fails, the harness also prints the captured snapshots, the dev server's log, the
+newest Palisade event-log entries (whole entries) and the final agent service state
+into the job log, in collapsible groups, with the
 registration code redacted. An `enrol` or check-in failure message carries the agent's last log
 lines too. Run it on a disposable VM to keep the full files.
 

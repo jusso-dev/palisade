@@ -1100,13 +1100,23 @@ impl<'a> Run<'a> {
         let _ = std::fs::write(self.logs.join("service-queryex.txt"), query);
     }
 
-    /// Capture the first failure before uninstall removes the service and logs.
-    fn save_failure_state(&self) {
-        let (_, query) = run("sc.exe", &["queryex", SERVICE]);
-        let _ = std::fs::write(self.logs.join("service-queryex-at-failure.txt"), query);
-        let agent = agent_failure_excerpt(&agent_log(), &self.secrets());
-        println!("::group::vm: agent log at the first failure\n{agent}\n::endgroup::");
-        let path = self.logs.join("agent-at-failure.txt");
+    fn save_failure_state(&self, scenario: &str, suffix: &str) {
+        let secrets = self.secrets();
+        let query = [SERVICE, "PalisadeWatchdog"]
+            .map(|service| {
+                let (_, output) = run("sc.exe", &["queryex", service]);
+                format!("sc queryex {service}\n{output}")
+            })
+            .join("\n");
+        let query = super::redact_all(&query, &secrets);
+        println!("::group::vm: service state after {scenario} failed\n{query}\n::endgroup::");
+        let _ = std::fs::write(
+            self.logs.join(format!("service-queryex-{suffix}.txt")),
+            query,
+        );
+        let agent = agent_failure_excerpt(&agent_log(), &secrets);
+        println!("::group::vm: agent log after {scenario} failed\n{agent}\n::endgroup::");
+        let path = self.logs.join(format!("agent-{suffix}.txt"));
         if let Err(e) = std::fs::write(&path, agent) {
             eprintln!("vm: cannot save {}: {e}", path.display());
         }
@@ -1206,9 +1216,6 @@ impl<'a> Run<'a> {
                 &events,
             );
         }
-        let at_failure = std::fs::read_to_string(self.logs.join("service-queryex-at-failure.txt"))
-            .unwrap_or_default();
-        section("service state at the first failure", &at_failure);
         let (_, query) = run("sc.exe", &["queryex", SERVICE]);
         section("service state now", &query);
         // `collect` already redacted these logs in place.
@@ -1315,8 +1322,8 @@ fn run_disposable(root: &Path, opts: &Options) -> Result<Vec<ScenarioResult>, St
     for scenario in plan {
         if let Some(state) = &mut state {
             results.push(run_one(state, scenario, &results));
-            if super::is_first_failure(&results) {
-                state.save_failure_state();
+            if let Some(suffix) = super::failure_snapshot(&results) {
+                state.save_failure_state(scenario.name, suffix);
             }
         } else {
             let reason = super::blocked(scenario, &results)
