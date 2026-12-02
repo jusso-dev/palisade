@@ -2,6 +2,9 @@
 # Qualify the native signer against a newly initialized, disposable SoftHSM2.
 set -euo pipefail
 umask 077
+if [[ -z ${PALISADE_SOFTHSM_MODULE:-} && $OSTYPE == darwin* ]]; then
+    PALISADE_SOFTHSM_MODULE="$(brew --prefix softhsm)/lib/softhsm/libsofthsm2.so"
+fi
 : "${PALISADE_SOFTHSM_MODULE:?set to the absolute path of libsofthsm2}"
 export PALISADE_SOFTHSM_MODULE
 scratch=$(mktemp -d)

@@ -165,8 +165,8 @@ mod tests {
         assert!(dockerfile.contains("sha256sum --check --strict"));
         for step in crate::ci::STEPS {
             let Some(tool) = step.tool else { continue };
-            // The image is Linux: Windows-only steps never run in it.
-            if step.only_on == Some("windows") {
+            // The image needs tools only for steps that run on Linux.
+            if matches!(step.only_on, Some("windows" | "macos")) {
                 continue;
             }
             let program = tool.check[0];

@@ -142,6 +142,15 @@ pub const STEPS: &[Step] = &[
             "cargo nextest run --workspace --all-features --locked --profile ci",
         )
     },
+    Step {
+        only_on: Some("macos"),
+        tool: Some(Tool {
+            check: &["softhsm2-util", "--version"],
+            version: None,
+            install: "brew install softhsm",
+        }),
+        ..step("test", "scripts/test-softhsm.sh")
+    },
     step(
         "test",
         "cargo test --workspace --all-features --locked --doc",
@@ -568,6 +577,7 @@ mod tests {
     /// CI commands that are not checks, or that only make sense on a runner.
     fn is_runner_only(command: &str) -> bool {
         command.starts_with("rustup ")
+            || command == "brew install softhsm"
             || command.starts_with("grep ")
             || command.starts_with("cargo xtask test-summary ")
             || command.starts_with("cargo xtask deps-report ")
@@ -940,8 +950,20 @@ mod tests {
                 None => panic!("{}: no runs-on", s.job),
             };
             runners.dedup();
+            if job["steps"].as_vec().unwrap().iter().any(|entry| {
+                entry["run"].as_str() == Some(s.command)
+                    && entry["if"].as_str() == Some("matrix.os == 'macos-latest'")
+            }) {
+                runners.retain(|runner| runner == "macos-latest");
+                assert!(!runners.is_empty(), "{}: missing macOS runner", s.command);
+            }
             let all_windows = runners.iter().all(|r| r.starts_with("windows"));
             match s.only_on {
+                Some("macos") => assert!(
+                    runners.iter().all(|r| r.starts_with("macos")),
+                    "{}: {runners:?}",
+                    s.command
+                ),
                 Some("windows") => assert!(all_windows, "{}: {runners:?}", s.command),
                 Some("linux") => assert!(
                     runners.iter().all(|r| r.starts_with("ubuntu")),
