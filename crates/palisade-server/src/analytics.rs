@@ -42,7 +42,7 @@ use std::fmt::Write as _;
 use palisade_policy::analysis::{self, FindingCode};
 use palisade_policy::evaluate::Evaluator;
 use palisade_policy::lifecycle::counters::HitReport;
-use palisade_policy::model::{Date, PolicyDocument, RuleId, RuleSetId};
+use palisade_policy::model::{Date, PolicyDocument, Rule, RuleId, RuleSetId};
 use palisade_proto::events::{HostId, Sha256Hex, Timestamp, Uuid7};
 use serde::{Deserialize, Serialize};
 
@@ -1207,6 +1207,9 @@ pub struct RuleHygiene {
     /// Whether there is sufficient evidence to classify the rule's use.
     #[serde(default)]
     pub activity: RuleActivity,
+    /// Effective UTC review date. Unknown when no authoritative date is available.
+    #[serde(default)]
+    pub review_due: Option<Date>,
     /// Its flags; empty for a healthy rule.
     pub flags: Vec<Flag>,
     /// Why, one note per flag.
@@ -1268,6 +1271,18 @@ pub fn hygiene(
     evidence: &Evidence,
     params: &HygieneParams,
     now: Timestamp,
+) -> HygieneReport {
+    hygiene_with_review_dates(doc, usage, risky, evidence, params, now, analysis::due)
+}
+
+pub(crate) fn hygiene_with_review_dates(
+    doc: &PolicyDocument,
+    usage: &BTreeMap<RuleId, RuleUsage>,
+    risky: &BTreeSet<Sha256Hex>,
+    evidence: &Evidence,
+    params: &HygieneParams,
+    now: Timestamp,
+    due: impl Fn(&Rule) -> Option<Date>,
 ) -> HygieneReport {
     let secs = now.unix_micros().div_euclid(1_000_000);
     let findings = analysis::analyse(
@@ -1347,7 +1362,8 @@ pub fn hygiene(
                     "enabled allow past its expiry".to_owned(),
                 ));
             }
-            if analysis::due(rule).is_some_and(|d| d < today) {
+            let review_due = due(rule);
+            if review_due.is_some_and(|d| d < today) {
                 notes.push((Flag::Stale, "past its review date".to_owned()));
             }
             notes.sort();
@@ -1358,6 +1374,7 @@ pub fn hygiene(
                 name: rule.name.clone(),
                 usage: u,
                 activity,
+                review_due,
                 flags: notes.iter().map(|n| n.0).collect(),
                 notes: notes.into_iter().map(|n| n.1).collect(),
             });

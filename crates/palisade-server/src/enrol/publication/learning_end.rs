@@ -70,8 +70,9 @@ pub(in crate::enrol) async fn end_learning(
     // readiness gate applies to a new promotion (mode::machine), not restoration.
     let compiled = compile_learning_end(&base, now.unix_micros(), &BundleLimits::DEFAULT)
         .map_err(|e| conflict(&e.to_string()))?;
+    // Closing the time box preserves every rule and the signed governance digest.
     let (version, bundle_hash) =
-        write_signed(&mut tx, &svc.authority, tenant, group, &compiled, now).await?;
+        write_signed(&mut tx, &svc.authority, tenant, group, &compiled, None, now).await?;
     let policy = &base.body.document().policy;
     let receipt = json!({
         "tenant_id":tenant, "group_id":group, "policy_id":policy.id,

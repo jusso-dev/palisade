@@ -749,9 +749,16 @@ group totals or inactivity. Existing enrollments begin a known membership period
 when migration 0033 runs. A rule qualifies as unused after 90 days
 of continuous observations on every current group device at the published policy
 revision. Missing, legacy, stale or conflicting evidence leaves activity unknown
-unless a recent match establishes use. The report lists `stale` (authoring
-review dates) and `risky_coverage` (catalogue-to-file risk matches) in
-`unassessed_flags` because these evidence sources are outside this read path.
+unless a recent match establishes use.
+
+Each rule returns `review_due`, its effective UTC review date, or null when
+unknown. A date before the report day adds `stale`. Allow and trust rules can
+derive the date from authored creation time plus 365 days. Enforce promotion
+retains these dates with the exact publication hash after verifying the draft
+against the signed base and governance digest. Closing its Learning window
+preserves them. Legacy and envelope-only publications usually carry only the
+digest. The report lists `stale` in `unassessed_flags` whenever any reported
+rule lacks a date. Catalogue risk matches remain unassessed (`risky_coverage`).
 
 ### Mode on the device list
 

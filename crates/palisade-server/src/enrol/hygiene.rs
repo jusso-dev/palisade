@@ -1,10 +1,14 @@
 //! Read-only group hygiene from the signed publication and authenticated counters.
-use std::sync::Arc;
+use std::{collections::BTreeMap, sync::Arc};
 
 use axum::{
     Json,
     extract::{Path, State},
     http::{HeaderMap, StatusCode, header},
+};
+use palisade_policy::{
+    analysis,
+    model::{Date, RuleId},
 };
 use palisade_proto::events::Uuid7;
 use serde_json::{Value, json};
@@ -15,7 +19,7 @@ use super::{
     publication::{require_current, verified_group},
 };
 use crate::{
-    analytics::{Flag, HygieneParams, hygiene},
+    analytics::{Flag, HygieneParams, hygiene_with_review_dates},
     db::TenantScope,
     problem::Problem,
     token::TokenStore,
@@ -68,24 +72,40 @@ pub(super) async fn report(
     let usage = PgEnrolStore::rule_usage(&mut tx, tenant, group, doc, &members, now)
         .await
         .map_err(unavailable)?;
+    let dates = sqlx::query_scalar::<_, sqlx::types::Json<BTreeMap<RuleId, Date>>>(
+        "SELECT review_dates FROM palisade.published_policy
+         WHERE tenant_id=$1 AND group_id=$2 AND review_dates_hash=$3",
+    )
+    .bind(Uuid::from_bytes(*tenant.0.as_bytes()))
+    .bind(Uuid::from_bytes(*group.as_bytes()))
+    .bind(published.bundle_hash.as_bytes().as_slice())
+    .fetch_optional(tx.conn())
+    .await
+    .map_err(unavailable)?;
     tx.commit().await.map_err(unavailable)?;
     let active_devices = members.len();
     tokio::task::spawn_blocking(move || {
         let doc = bundle.body.document();
         let params = HygieneParams::default();
-        let report = hygiene(
+        let report = hygiene_with_review_dates(
             doc,
             &usage,
             &Default::default(),
             &Default::default(),
             &params,
             now,
+            |rule| analysis::due(rule).or_else(|| dates.as_ref()?.get(&rule.id).copied()),
         );
+        let mut unassessed = Vec::new();
+        if report.rules.iter().any(|rule| rule.review_due.is_none()) {
+            unassessed.push(Flag::Stale);
+        }
+        unassessed.push(Flag::RiskyCoverage);
         Json(json!({
             "group_id":group, "as_of":now, "active_devices":active_devices, "unused_days":params.unused_days,
             "policy_id":doc.policy.id, "revision":doc.policy.revision, "policy_version":published.version,
             "policy_hash":published.bundle_hash, "rules":report.rules, "unused":report.unused,
-            "unassessed_flags":[Flag::Stale, Flag::RiskyCoverage]
+            "unassessed_flags":unassessed
         }))
     }).await.map_err(unavailable)
 }

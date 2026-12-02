@@ -1,11 +1,23 @@
 //! Counter ingestion and hygiene reads through the production TLS listeners.
 use super::*;
 use palisade_policy::{
-    bundle::{Body, Header, PolicyBundle, Target, TargetScope},
+    bundle::{Body, Header, PolicyBundle, SourceRevisions, Target, TargetScope},
     model::{PolicyDocument, Timestamp as PolicyTime},
 };
 use palisade_proto::policy_bundle::content_hash;
 use palisade_server::enrol::Published;
+
+fn policy() -> PolicyDocument {
+    let rule = |n| {
+        json!({"id":id(n), "name":format!("Rule {n}"), "object_types":["executable"],
+        "match":{"criterion":{"field":"hash.sha256","operator":"equals","values":[format!("{n:064x}")]}},
+        "action":{"type":"allow"}})
+    };
+    serde_json::from_value(json!({
+        "schema_version":"1.0.0","policy":{"id":id(80),"revision":7,"name":"Pilot","mode":"enforce","rule_sets":[id(81)]},
+        "rule_sets":[{"id":id(81),"name":"Pilot rules","kind":"allowlist","rules":[rule(82),rule(83)]}]
+    })).unwrap()
+}
 
 fn publication(
     stack: &ProductionEnrol,
@@ -13,16 +25,12 @@ fn publication(
     group: Uuid7,
     version: u64,
     now: Timestamp,
+    doc: PolicyDocument,
 ) -> Published {
-    let rule = |n| {
-        json!({"id":id(n), "name":format!("Rule {n}"), "object_types":["executable"],
-        "match":{"criterion":{"field":"hash.sha256","operator":"equals","values":[format!("{n:064x}")]}},
-        "action":{"type":"allow"}})
+    let sources = SourceRevisions {
+        policies: vec![(doc.policy.id, doc.policy.revision)],
+        ..Default::default()
     };
-    let doc: PolicyDocument = serde_json::from_value(json!({
-        "schema_version":"1.0.0","policy":{"id":id(80),"revision":7,"name":"Pilot","mode":"enforce","rule_sets":[id(81)]},
-        "rule_sets":[{"id":id(81),"name":"Pilot rules","kind":"allowlist","rules":[rule(82),rule(83)]}]
-    })).unwrap();
     let bytes = PolicyBundle::new(
         Header::new(
             Target {
@@ -32,7 +40,7 @@ fn publication(
             version,
             now.unix_micros(),
         ),
-        Body::new(doc, vec![], Default::default()).unwrap(),
+        Body::new(doc, vec![], sources).unwrap(),
     )
     .to_bytes()
     .unwrap();
@@ -116,7 +124,7 @@ async fn production_hygiene_requires_complete_group_counters_and_survives_restar
     assert_eq!(read(&keys, admin, group, None).await.status, 401);
     assert_eq!(read(&keys, admin, group, Some(&reader)).await.status, 404);
     assert_eq!(read(&keys, admin, sibling, Some(&reader)).await.status, 403);
-    let base = publication(&stack, tenant, group, 3, now);
+    let base = publication(&stack, tenant, group, 3, now, policy());
     pg.publish(tenant, group, &base, now).await.unwrap();
     pg.publish(tenant, sibling, &base, now).await.unwrap();
     assert_eq!(read(&keys, admin, sibling, Some(&all)).await.status, 409);
@@ -124,7 +132,7 @@ async fn production_hygiene_requires_complete_group_counters_and_survives_restar
     pg.publish(
         tenant,
         sibling,
-        &publication(&stack, tenant, sibling, 4, now),
+        &publication(&stack, tenant, sibling, 4, now, policy()),
         now,
     )
     .await
@@ -217,6 +225,164 @@ async fn production_hygiene_requires_complete_group_counters_and_survives_restar
     post(&b, agent, &counters(fresh, json!([]))).await;
     assert_eq!(row(&get().await, 83)["activity"], "unknown");
     assert_eq!(pg.published(tenant, group).await.unwrap().unwrap(), base);
+    running.shutdown().await;
+    db.close().await;
+    std::fs::remove_dir_all(keys.dir).unwrap();
+}
+
+#[tokio::test]
+async fn stale_requires_review_dates_from_the_exact_publication() {
+    use palisade_policy::model::{Date, Mode};
+    let Some(f) = pg_fixture::Fixture::new("review_dates").await else {
+        return;
+    };
+    f.migrate().await;
+    let db = Database::connect_runtime(&f.settings).unwrap();
+    let pg = PgEnrolStore::new(db.clone());
+    let [admin, agent] = free_ports();
+    let now = SystemClock.now();
+    let clock = Arc::new(MutableClock::new(now));
+    let (keys, config) =
+        write_ceremony_fixture("review-dates", now, "asd-strict", "", admin, agent);
+    let (tenant, group) = (keys.tenant, keys.group);
+    pg_fixture::seed(&f, pg_fixture::id(1), uid(tenant.0), uid(group), "hygiene").await;
+    let (running, stack, _) = start_with_db(&config, clock.clone(), Some(&db)).await;
+    let reader = token(&stack, tenant, format!("analytics:group_read:{group}"));
+    let publisher = token(&stack, tenant, format!("policy:group_publish:{group}"));
+    let editor = token(&stack, tenant, format!("policy:group_configure:{group}"));
+    let api = async |method, resource, grant: &str, body: Value| {
+        send(
+            default_client(&keys.root_der, None),
+            admin,
+            &http_req(
+                method,
+                &format!("/api/v1/groups/{group}/{resource}"),
+                Some(grant),
+                Some(&serde_json::to_vec(&body).unwrap()),
+            ),
+        )
+        .await
+        .unwrap()
+    };
+    assert_eq!(
+        api(
+            "PUT",
+            "policy/readiness-gate",
+            &editor,
+            json!({"require_readiness_for_enforce":false,"expected_revision":0,"reason":"Pilot"})
+        )
+        .await
+        .status,
+        200
+    );
+    let mut doc = policy();
+    doc.policy.mode = Mode::Audit;
+    let secs = now.unix_micros().div_euclid(1_000_000);
+    doc.policy.mode_options.time_box = serde_json::from_value(json!({
+        "mode":"learning", "from":PolicyTime(secs-60), "until":PolicyTime(secs+2*86400), "reason":"Pilot inventory"
+    })).unwrap();
+    let today = Date(now.unix_micros().div_euclid(MICROS_PER_DAY));
+    doc.rule_sets[0].rules[0].metadata.review_by = Some(today);
+    doc.rule_sets[0].rules[1].metadata.created_at = Some(PolicyTime(secs));
+    let base = publication(&stack, tenant, group, 10, now, doc.clone());
+    pg.publish(tenant, group, &base, now).await.unwrap();
+    let report = async || read(&keys, admin, group, Some(&reader)).await.json();
+    let unknown = report().await;
+    assert_eq!(
+        unknown["unassessed_flags"],
+        json!(["stale", "risky_coverage"])
+    );
+    assert_eq!(row(&unknown, 82)["review_due"], Value::Null);
+
+    doc.policy.mode = Mode::Enforce;
+    doc.policy.revision += 1;
+    let promote = async |draft: &PolicyDocument| {
+        api(
+            "POST",
+            "policy/enforce",
+            &publisher,
+            json!({"base_hash":base.bundle_hash,"draft":draft,"reason":"Pilot"}),
+        )
+        .await
+    };
+    let mut wrong = doc.clone();
+    wrong.policy.revision += 1;
+    assert_eq!(promote(&wrong).await.status, 422);
+    wrong = doc.clone();
+    wrong.rule_sets[0].rules[0].metadata.review_by = Some(Date(today.0 - 10));
+    assert_eq!(promote(&wrong).await.status, 422);
+    assert_eq!(report().await, unknown);
+    let result = promote(&doc).await;
+    assert_eq!(result.status, 200, "{}", result.body);
+    let published = pg.published(tenant, group).await.unwrap().unwrap();
+    let current = report().await;
+    assert_eq!(current["policy_hash"], json!(published.bundle_hash));
+    assert_eq!(current["unassessed_flags"], json!(["risky_coverage"]));
+    assert_eq!(row(&current, 82)["review_due"], json!(today));
+    assert_eq!(row(&current, 82)["flags"], json!([]));
+    assert_eq!(row(&current, 83)["review_due"], json!(Date(today.0 + 365)));
+    pg.publish(tenant, group, &published, now).await.unwrap(); // exact retry
+    clock.advance_days(1);
+    running.shutdown().await;
+    let (running, stack, _) = start_with_db(&config, clock.clone(), Some(&db)).await;
+    let reader = token(&stack, tenant, format!("analytics:group_read:{group}"));
+    let report = async || read(&keys, admin, group, Some(&reader)).await.json();
+    let overdue = report().await;
+    assert_eq!(row(&overdue, 82)["flags"], json!(["stale"]));
+    assert_eq!(row(&overdue, 83)["flags"], json!([]));
+    assert_eq!(
+        pg.published(tenant, group).await.unwrap().unwrap(),
+        published
+    );
+
+    let publisher = token(&stack, tenant, format!("policy:group_publish:{group}"));
+    let ended = api(
+        "POST",
+        "policy/learning/end",
+        &publisher,
+        json!({
+            "base_hash":published.bundle_hash, "reason":"Pilot complete"
+        }),
+    )
+    .await;
+    assert_eq!(ended.status, 200, "{}", ended.body);
+    let restored = report().await;
+    assert_eq!(restored["policy_hash"], ended.json()["bundle_hash"]);
+    assert_eq!(restored["rules"], overdue["rules"]);
+    doc.policy.revision += 1;
+    // Reuse the restored policy revision and rule IDs in a different signed publication.
+    doc.policy.mode_options.time_box = None;
+    doc.policy.mode = Mode::Audit;
+    doc.rule_sets[0].rules[1].metadata.created_at = None;
+    let next = publication(&stack, tenant, group, 13, clock.now(), doc.clone());
+    pg.publish(tenant, group, &next, clock.now()).await.unwrap();
+    let unknown = report().await;
+    assert_eq!(
+        unknown["unassessed_flags"],
+        json!(["stale", "risky_coverage"])
+    );
+    assert!(row(&unknown, 82)["review_due"].is_null());
+    assert_eq!(row(&unknown, 82)["flags"], json!([]));
+    doc.policy.mode = Mode::Enforce;
+    doc.policy.revision += 1;
+    let result = api(
+        "POST",
+        "policy/enforce",
+        &publisher,
+        json!({
+            "base_hash":next.bundle_hash, "draft":doc, "reason":"New rollout"
+        }),
+    )
+    .await;
+    assert_eq!(result.status, 200, "{}", result.body);
+    let mixed = report().await;
+    assert_eq!(
+        mixed["unassessed_flags"],
+        json!(["stale", "risky_coverage"])
+    );
+    assert_eq!(row(&mixed, 82)["flags"], json!(["stale"]));
+    assert!(row(&mixed, 83)["review_due"].is_null());
+    assert_eq!(row(&mixed, 83)["flags"], json!([]));
     running.shutdown().await;
     db.close().await;
     std::fs::remove_dir_all(keys.dir).unwrap();

@@ -1,6 +1,6 @@
 //! Authenticated, mode-only publication from a signed group policy (#69).
 
-use std::sync::Arc;
+use std::{collections::BTreeMap, sync::Arc};
 
 use axum::Json;
 use axum::extract::{Path, State};
@@ -10,7 +10,7 @@ use palisade_policy::bundle::{
     compile::compile_enforce_draft,
 };
 use palisade_policy::mode::machine::{Governance, ModeMachine, Now, Request};
-use palisade_policy::model::{Mode, PolicyDocument};
+use palisade_policy::model::{Date, Mode, PolicyDocument, RuleId};
 use palisade_proto::events::{Sha256Hex, Timestamp, Uuid7};
 use palisade_proto::pki::{SkewTolerance, TrustAnchor};
 use palisade_proto::policy_bundle::{EffectiveMode, Examined, content_hash, envelope};
@@ -109,12 +109,21 @@ pub(super) async fn publish(
         .map_err(|e| {
             Problem::for_status(StatusCode::UNPROCESSABLE_ENTITY).with_detail(e.to_string())
         })?;
+    // The compiler has reproduced the signed base, including its governance digest.
+    let review_dates = draft
+        .document()
+        .rule_sets
+        .iter()
+        .flat_map(|set| &set.rules)
+        .filter_map(|rule| palisade_policy::analysis::due(rule).map(|due| (rule.id, due)))
+        .collect();
     let (version, bundle_hash) = write_signed(
         &mut tx,
         &svc.authority,
         caller.tenant.0,
         group,
         &compiled,
+        Some(&review_dates),
         now,
     )
     .await?;
@@ -295,6 +304,7 @@ async fn write_signed(
     tenant: Uuid7,
     group: Uuid7,
     compiled: &Compiled,
+    authored_dates: Option<&BTreeMap<RuleId, Date>>,
     now: Timestamp,
 ) -> Result<(i64, Sha256Hex), Problem> {
     let signed = authority
@@ -306,6 +316,8 @@ async fn write_signed(
     let version = i64::try_from(compiled.bundle.header.policy_version).map_err(unavailable)?;
     sqlx::query(
         "UPDATE palisade.published_policy SET version=$3, bundle_hash=$4, envelope=$5,
+            review_dates=COALESCE($7, review_dates),
+            review_dates_hash=CASE WHEN COALESCE($7, review_dates) IS NOT NULL THEN $4 END,
             published_at='epoch'::timestamptz + $6::bigint * interval '1 microsecond'
             WHERE tenant_id=$1 AND group_id=$2",
     )
@@ -315,6 +327,7 @@ async fn write_signed(
     .bind(bundle_hash.as_bytes().as_slice())
     .bind(signed)
     .bind(now.unix_micros())
+    .bind(authored_dates.map(sqlx::types::Json))
     .execute(tx.conn())
     .await
     .map_err(unavailable)?;
