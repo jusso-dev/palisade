@@ -35,8 +35,9 @@ use palisade_proto::comms::{
     self, Base64, CheckIn, CheckInResponse, DEFAULT_CHECKIN_INTERVAL_S, ErrorCode, HealthSummary,
     KeyProtection, MAX_UNLOCK_REVOCATIONS, RenewPayload, RenewRequest, RenewResponse,
 };
-use palisade_proto::events::{BoundedVec, HostId, Text, Timestamp};
+use palisade_proto::events::{BoundedVec, HostId, TenantId, Text, Timestamp, Uuid7};
 use palisade_proto::pki::leaf_key::{LeafKey, Pkcs8};
+use palisade_proto::pki::unlock::ReleaseCommand;
 use palisade_proto::pki::{Rejection, TrustAnchor, spki_sha256};
 use palisade_proto::policy_bundle::select::Load;
 
@@ -144,7 +145,9 @@ pub struct CheckInContext {
     /// The health detail to report (#67). Without it, or when it returns
     /// `None`, the check-in reports `healthy` with no detail.
     pub health: Option<crate::health::HealthSource>,
-    /// The enrolled device ID, used to verify renewed certificates.
+    /// The enrolled tenant ID, used to verify signed break-glass release commands.
+    pub tenant_id: Option<TenantId>,
+    /// The enrolled device ID, used to verify renewed certificates and release commands.
     pub device_id: Option<HostId>,
     /// The currently active leaf certificate DER bytes, checked for 2/3-lifetime
     /// renewal (#223, #224).
@@ -163,6 +166,12 @@ pub struct CheckInContext {
     /// Unlock-token revocation nonces applied locally and awaiting confirmation
     /// to the server on the next check-in (#222).
     pub pending_revocation_acks: Vec<[u8; 16]>,
+    /// Remote CLI lockout reset ID applied locally and awaiting confirmation on
+    /// the next check-in (#222 mechanism D).
+    pub pending_cli_lockout_reset_ack: Option<Uuid7>,
+    /// Signed device-release nonce applied locally and awaiting confirmation on
+    /// the next check-in (#222 `uninstall.allow_without_token_when_unmanaged`).
+    pub pending_release_nonce_ack: Option<[u8; 16]>,
 }
 
 /// Whether the primary connection is cellular, which is the only metered
@@ -225,7 +234,88 @@ impl CheckInContext {
         (settings, paused)
     }
 
-    fn report(&self, now: Timestamp, minimal: bool, paused: bool) -> Option<CheckIn> {
+    /// Collects pending unlock-token revocation confirmations from both the
+    /// durable tamper guard store (surviving restarts) and the in-memory queue.
+    fn pending_revocations_to_send(&self) -> Vec<[u8; 16]> {
+        let mut out = Vec::new();
+        if let Some(guard) = &self.guard
+            && let Ok(persisted) = guard.pending_revocation_acks()
+        {
+            for nonce in persisted {
+                if !out.contains(&nonce) && out.len() < MAX_UNLOCK_REVOCATIONS {
+                    out.push(nonce);
+                }
+            }
+        }
+        for &nonce in &self.pending_revocation_acks {
+            if !out.contains(&nonce) && out.len() < MAX_UNLOCK_REVOCATIONS {
+                out.push(nonce);
+            }
+        }
+        out
+    }
+
+    fn policy_allows_unmanaged_uninstall(&self) -> bool {
+        let Some(cache) = self.cache.as_ref() else {
+            return false;
+        };
+        let current = cache.current();
+        if !matches!(
+            current.load(),
+            Load::Active { signed: true, .. } | Load::Previous(_)
+        ) {
+            return false;
+        }
+        current
+            .policy()
+            .policy()
+            .document()
+            .policy
+            .settings
+            .uninstall
+            .as_ref()
+            .is_some_and(|u| u.allow_without_token_when_unmanaged)
+    }
+
+    #[cfg(windows)]
+    fn reconcile_arp_hide_uninstall(&self) {
+        let Some(cache) = self.cache.as_ref() else {
+            return;
+        };
+        let current = cache.current();
+        if !matches!(
+            current.load(),
+            Load::Active { signed: true, .. } | Load::Previous(_)
+        ) {
+            return;
+        }
+        let hide = current
+            .policy()
+            .policy()
+            .document()
+            .policy
+            .settings
+            .ui
+            .as_ref()
+            .is_some_and(|u| u.hide_uninstall);
+        if let Err(e) =
+            crate::tamper::arp::apply_hide_uninstall(&crate::tamper::arp::WindowsArpRegistry, hide)
+        {
+            tracing::warn!(
+                error = %e,
+                hide_uninstall = hide,
+                "could not update Add/Remove Programs uninstall visibility"
+            );
+        }
+    }
+
+    fn report(
+        &self,
+        now: Timestamp,
+        minimal: bool,
+        paused: bool,
+        sent_revocations: &[[u8; 16]],
+    ) -> Option<CheckIn> {
         use palisade_proto::events::IpAddress;
         let ips = if minimal {
             Vec::new()
@@ -261,13 +351,16 @@ impl CheckInContext {
             health
         };
         let confirmed_unlock_revocations = BoundedVec::new(
-            self.pending_revocation_acks
+            sent_revocations
                 .iter()
                 .take(MAX_UNLOCK_REVOCATIONS)
                 .filter_map(|n| Base64::new(n.to_vec()).ok())
                 .collect(),
         )
         .unwrap_or_default();
+        let confirmed_release_nonce = self
+            .pending_release_nonce_ack
+            .and_then(|n| Base64::new(n.to_vec()).ok());
         Some(CheckIn {
             agent_version: Text::new(env!("CARGO_PKG_VERSION")).ok()?,
             os_build: self
@@ -317,6 +410,8 @@ impl CheckInContext {
             // agents that cannot yet act on offers (#66).
             arch: None,
             update_report: None,
+            confirmed_cli_lockout_reset: self.pending_cli_lockout_reset_ack,
+            confirmed_release_nonce,
         })
     }
 
@@ -347,12 +442,11 @@ impl CheckInContext {
         let minimal = settings.as_ref().is_some_and(|s| {
             s.heartbeat_only || (s.on_metered == MeteredPolicy::HeartbeatOnly && paused)
         });
-        let sent_acks = self
-            .pending_revocation_acks
-            .len()
-            .min(MAX_UNLOCK_REVOCATIONS);
+        let sent_revocations = self.pending_revocations_to_send();
+        let sent_lockout_reset = self.pending_cli_lockout_reset_ack;
+        let sent_release_nonce = self.pending_release_nonce_ack;
         let Some(body) = self
-            .report(now, minimal, paused)
+            .report(now, minimal, paused, &sent_revocations)
             .and_then(|r| serde_json::to_vec(&r).ok())
         else {
             return Round::Retry {
@@ -407,8 +501,21 @@ impl CheckInContext {
             );
         }
         self.clock_skew = skew > 300_000_000;
-        if sent_acks > 0 {
-            self.pending_revocation_acks.drain(..sent_acks);
+        if !sent_revocations.is_empty() {
+            self.pending_revocation_acks
+                .retain(|n| !sent_revocations.contains(n));
+            if let Some(guard) = &self.guard
+                && let Err(e) = guard.ack_revocations(&sent_revocations)
+            {
+                tracing::warn!(error = %e, "could not clear confirmed unlock revocation acks");
+            }
+        }
+        if sent_lockout_reset.is_some() && self.pending_cli_lockout_reset_ack == sent_lockout_reset
+        {
+            self.pending_cli_lockout_reset_ack = None;
+        }
+        if sent_release_nonce.is_some() && self.pending_release_nonce_ack == sent_release_nonce {
+            self.pending_release_nonce_ack = None;
         }
         // The reply came over mTLS from the pinned server (ADR 0015), so its
         // time anchors trusted time (ADR 0018).
@@ -444,12 +551,72 @@ impl CheckInContext {
                     }
                 }
             }
+            if let Some(reset_id) = reply.cli_lockout_reset_id {
+                match guard.clear_cli_lockout(reset_id) {
+                    Ok(_) => {
+                        self.pending_cli_lockout_reset_ack = Some(reset_id);
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, "could not persist remote CLI lockout reset");
+                    }
+                }
+            }
         }
         if let Some(sink) = &self.on_server_time {
             sink(reply.server_time);
         }
         let trust_updated = self.sync_trust(&reply, now).await;
         let policy_updated = self.sync_policy(&reply, now).await;
+        #[cfg(windows)]
+        if policy_updated {
+            self.reconcile_arp_hide_uninstall();
+        }
+        if let (Some(guard), Some(raw_release), Some(tenant), Some(device)) = (
+            self.guard.as_ref(),
+            reply.release_command.as_ref(),
+            self.tenant_id,
+            self.device_id,
+        ) {
+            match ReleaseCommand::decode(raw_release.as_bytes()) {
+                Ok(cmd) => {
+                    let allow_unmanaged = self.policy_allows_unmanaged_uninstall();
+                    let dev = crate::tamper::redeem::Device {
+                        tenant,
+                        device,
+                        trust: (**self.trust.load()).clone(),
+                    };
+                    match guard.apply_release_command(
+                        &cmd,
+                        &dev,
+                        allow_unmanaged,
+                        reply.server_time,
+                    ) {
+                        Ok(nonce) => {
+                            self.pending_release_nonce_ack = Some(nonce);
+                            tracing::info!(
+                                event = "tamper.device_released",
+                                allow_unmanaged,
+                                "verified signed device release command"
+                            );
+                        }
+                        Err(e) => {
+                            tracing::warn!(
+                                event = "tamper.release_rejected",
+                                error = %e,
+                                "signed device release command rejected"
+                            );
+                        }
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        event = "tamper.release_malformed",
+                        error = %e,
+                        "malformed device release command ignored"
+                    );
+                }
+            }
+        }
         let (settings, paused) = self.configure_uploads();
         if !paused {
             let identity_due = due(

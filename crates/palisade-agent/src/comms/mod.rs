@@ -352,6 +352,7 @@ fn context_with_environment(
         last_inventory_sync: None,
         metered: checkin::cellular,
         health: None,
+        tenant_id: Some(identity.tenant),
         device_id: Some(identity.device),
         current_leaf_der: identity.chain.first().cloned(),
         client_cert: Some(shared_cert),
@@ -363,6 +364,8 @@ fn context_with_environment(
         guard: None,
         on_server_time: None,
         pending_revocation_acks: Vec::new(),
+        pending_cli_lockout_reset_ack: None,
+        pending_release_nonce_ack: None,
     })
 }
 

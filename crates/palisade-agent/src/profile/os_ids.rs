@@ -13,3 +13,5 @@ pub const TERMINAL_SERVER: &str = r"SYSTEM\CurrentControlSet\Control\Terminal Se
 /// Holds `MachineGuid`, which the OS generates at setup and generates
 /// again when a generalised image first boots as a new machine.
 pub const CRYPTOGRAPHY: &str = r"SOFTWARE\Microsoft\Cryptography";
+/// 64-bit per-machine Add/Remove Programs uninstall entries.
+pub const UNINSTALL: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall";

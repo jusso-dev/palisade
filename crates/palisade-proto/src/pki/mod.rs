@@ -40,6 +40,7 @@ pub mod issue;
 pub mod key;
 pub mod leaf_key;
 pub mod lifecycle;
+pub mod qr;
 pub mod sealed_key;
 pub mod secret_code;
 pub mod signer;
@@ -78,6 +79,9 @@ pub enum Domain {
     Policy,
     /// A break-glass unlock token (#222). Signed by `unlock-token` keys.
     Unlock,
+    /// A signed device-release command for unmanaged uninstall (#222). Signed
+    /// by `unlock-token` keys under a separate domain prefix.
+    Release,
     /// An enrolment request's proof of possession of the device key (#223).
     /// Signed by a device key ([`leaf_key::LeafKey`]), never by a key
     /// in a [`Signer`].
@@ -102,6 +106,7 @@ impl Domain {
         Self::TrustSet,
         Self::Policy,
         Self::Unlock,
+        Self::Release,
         Self::Enrol,
         Self::Renew,
         Self::Update,
@@ -116,6 +121,7 @@ impl Domain {
             Self::TrustSet => b"palisade-trustset-v1\0",
             Self::Policy => b"palisade-policy-v1\0",
             Self::Unlock => b"palisade-unlock-v1\0",
+            Self::Release => b"palisade-release-v1\0",
             Self::Enrol => b"palisade-enrol-v1\0",
             Self::Renew => b"palisade-renew-v1\0",
             Self::Update => b"palisade-update-v1\0",
@@ -131,6 +137,7 @@ impl Domain {
             Self::TrustSet => "palisade-trustset-v1",
             Self::Policy => "palisade-policy-v1",
             Self::Unlock => "palisade-unlock-v1",
+            Self::Release => "palisade-release-v1",
             Self::Enrol => "palisade-enrol-v1",
             Self::Renew => "palisade-renew-v1",
             Self::Update => "palisade-update-v1",
@@ -148,7 +155,7 @@ impl Domain {
             (self, purpose),
             (Self::TrustSet, KeyPurpose::RootCa | KeyPurpose::TrustSet)
                 | (Self::Policy, KeyPurpose::PolicySigning)
-                | (Self::Unlock, KeyPurpose::UnlockToken)
+                | (Self::Unlock | Self::Release, KeyPurpose::UnlockToken)
                 | (Self::Update, KeyPurpose::UpdateSigning)
                 | (Self::Catalogue, KeyPurpose::ContentSigning)
         )

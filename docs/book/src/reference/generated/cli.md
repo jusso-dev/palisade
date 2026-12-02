@@ -214,6 +214,7 @@ Commands:
   policy   Manage the installed agent's local policy
   inbox    List, inspect and triage applications on the admin listener
   update   Sign and verify the signed update manifest of a release
+  unlock   Offline break-glass unlock utilities (QR code rendering and secret hashing)
   help     Print this message or the help of the given subcommand(s)
 
 Options:

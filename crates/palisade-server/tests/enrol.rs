@@ -200,6 +200,8 @@ fn check_in_body() -> Vec<u8> {
         confirmed_unlock_revocations: BoundedVec::default(),
         arch: None,
         update_report: None,
+        confirmed_cli_lockout_reset: None,
+        confirmed_release_nonce: None,
     })
     .unwrap()
 }
@@ -2885,6 +2887,8 @@ async fn certificate_renewal_rotates_mtls_and_unlock_wiring_flows_over_checkin()
         .unwrap(),
         arch: None,
         update_report: None,
+        confirmed_cli_lockout_reset: None,
+        confirmed_release_nonce: None,
     })
     .unwrap();
     let r = send(
@@ -2902,6 +2906,78 @@ async fn certificate_renewal_rotates_mtls_and_unlock_wiring_flows_over_checkin()
         .unlock
         .list_tokens(enrolled.tenant_id, Some(enrolled.device_id));
     assert_eq!(tokens[0].status, TokenStatus::Revoked);
+
+    // 2b. Remote CLI lockout reset and signed release command propagate over
+    // mTLS check-in and clear once confirmed (#222).
+    let reset_id = env
+        .dev
+        .unlock
+        .request_cli_lockout_reset(
+            enrolled.tenant_id,
+            enrolled.device_id,
+            admin_id,
+            "helpdesk verified".to_owned(),
+        )
+        .unwrap();
+    let issued_release = env
+        .dev
+        .unlock
+        .issue_release_command(
+            enrolled.tenant_id,
+            enrolled.device_id,
+            admin_id,
+            "device decommissioned".to_owned(),
+            Some(3600),
+        )
+        .unwrap();
+
+    let r = send(
+        mtls1.clone(),
+        env.agent,
+        &post("/v1/checkin", &check_in_body()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(r.status, 200, "{}", r.body);
+    let ci_rel: CheckInResponse = serde_json::from_str(&r.body).unwrap();
+    assert_eq!(ci_rel.cli_lockout_reset_id, Some(reset_id));
+    assert_eq!(
+        ci_rel.release_command.as_ref().map(|b| b.as_bytes()),
+        Some(issued_release.command_bytes.as_slice())
+    );
+
+    let confirm_rel_body = serde_json::to_vec(&CheckIn {
+        agent_version: Text::new("0.1.0").unwrap(),
+        os_build: None,
+        uptime_s: 3,
+        policy_version: None,
+        bundle_hash: None,
+        signature_mode: None,
+        policy_status: None,
+        trust_version: 1,
+        health: HealthSummary::Healthy,
+        ips: BoundedVec::default(),
+        mode: None,
+        identity_room: None,
+        detail: None,
+        confirmed_unlock_revocations: BoundedVec::default(),
+        arch: None,
+        update_report: None,
+        confirmed_cli_lockout_reset: Some(reset_id),
+        confirmed_release_nonce: Some(Base64::new(issued_release.nonce.to_vec()).unwrap()),
+    })
+    .unwrap();
+    let r = send(
+        mtls1.clone(),
+        env.agent,
+        &post("/v1/checkin", &confirm_rel_body),
+    )
+    .await
+    .unwrap();
+    assert_eq!(r.status, 200, "{}", r.body);
+    let ci_rel_done: CheckInResponse = serde_json::from_str(&r.body).unwrap();
+    assert!(ci_rel_done.cli_lockout_reset_id.is_none());
+    assert!(ci_rel_done.release_command.is_none());
 
     // 3. Renew the device certificate with a fresh P-384 key over mTLS.
     let (key2, pkcs8_2) = LeafKey::generate().unwrap();
@@ -3447,6 +3523,8 @@ async fn update_rollout_offers_on_checkin_serves_mtls_artefacts_and_records_hist
         confirmed_unlock_revocations: BoundedVec::default(),
         arch: Some(Arch::X86_64),
         update_report: None,
+        confirmed_cli_lockout_reset: None,
+        confirmed_release_nonce: None,
     })
     .unwrap();
     let r = send(mtls.clone(), env.agent, &post("/v1/checkin", &ci_req))
@@ -3514,6 +3592,8 @@ async fn update_rollout_offers_on_checkin_serves_mtls_artefacts_and_records_hist
             state: UpdateState::Succeeded,
             reason: None,
         }),
+        confirmed_cli_lockout_reset: None,
+        confirmed_release_nonce: None,
     })
     .unwrap();
     let r = send(mtls.clone(), env.agent, &post("/v1/checkin", &report_req))

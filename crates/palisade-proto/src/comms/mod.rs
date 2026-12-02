@@ -590,6 +590,14 @@ pub struct CheckIn {
     /// no update status is being reported.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub update_report: Option<crate::update::UpdateReport>,
+    /// Confirmation of a remote CLI lockout reset command applied locally (#222
+    /// mechanism D). Left out when none is being confirmed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirmed_cli_lockout_reset: Option<Uuid7>,
+    /// 16-byte nonce of a signed device-release command verified and persisted
+    /// locally (#222 unmanaged uninstall). Left out when none is being confirmed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirmed_release_nonce: Option<Base64<16>>,
 }
 
 /// The enforcement mode a device reports at check-in (#69), so device
@@ -645,6 +653,15 @@ pub struct CheckInResponse {
     /// Left out when no update is offered.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub update_offer: Option<crate::update::UpdateOffer>,
+    /// Remote administrator command clearing local CLI password lockout (#222
+    /// mechanism D). Left out when no reset is pending.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cli_lockout_reset_id: Option<Uuid7>,
+    /// Server-signed binary [`crate::pki::unlock::ReleaseCommand`] releasing
+    /// this device from management (#222 `uninstall.allow_without_token_when_unmanaged`).
+    /// The agent verifies the signature against its trust set before accepting.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release_command: Option<Base64<{ crate::pki::unlock::MAX_RELEASE_LEN }>>,
 }
 
 impl CheckInResponse {

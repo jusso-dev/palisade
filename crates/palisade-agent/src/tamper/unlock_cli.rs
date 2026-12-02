@@ -22,12 +22,17 @@
 
 use std::{fmt, io, path::Path};
 
-use palisade_proto::{events::Timestamp, pki::unlock::Operation};
+use palisade_proto::{
+    events::Timestamp,
+    pki::{daily_code::DeviceSecret, unlock::Operation},
+};
 use zeroize::Zeroizing;
 
 use super::{
     events::rejection_code,
-    redeem::{Device, RedeemError, redeem},
+    redeem::{
+        BreakGlassCredential, BreakGlassPolicy, Device, RedeemError, redeem, redeem_with_mechanism,
+    },
     state::{Notice, NoticeKind, StateStore},
 };
 
@@ -69,8 +74,12 @@ pub enum Outcome {
     /// The device is not enrolled: nothing is protected, so the operation
     /// is allowed.
     NotProtected,
-    /// The token was redeemed, and the session opened for the service.
+    /// The credential was redeemed, and the session opened for the service.
     Unlocked,
+    /// The device holds a verified server-signed release command with
+    /// `uninstall.allow_without_token_when_unmanaged` permitted, so clean
+    /// uninstallation is allowed without a separate token (#222).
+    Released,
 }
 
 /// Why the unlock failed. Carries no token text.
@@ -135,6 +144,15 @@ pub fn unlock(
     // A refusal is recorded (and written) before it is returned.
     store.update(|s| {
         if text.expose().is_empty() {
+            let effective_now = at.max(s.floor);
+            if op == Operation::Uninstall && s.has_valid_unmanaged_release(effective_now, false) {
+                s.notice(Notice {
+                    kind: NoticeKind::OperationAuthorized,
+                    detail: op.index(),
+                    at,
+                });
+                return Ok(Ok(Outcome::Released));
+            }
             blocked(s, NoticeKind::UninstallBlocked, 0);
             return Ok(Err(UnlockError::NoToken));
         }
@@ -142,11 +160,95 @@ pub fn unlock(
             Ok(_) => Ok(Ok(Outcome::Unlocked)),
             Err(e) => {
                 let (kind, detail) = match e {
+                    RedeemError::Revoked => (NoticeKind::Revoked, 0),
                     RedeemError::Replay => (NoticeKind::Replay, 0),
+                    RedeemError::NotAllowed(denied) => {
+                        (NoticeKind::OperationDenied, denied.index())
+                    }
                     RedeemError::Rejected(r) => (NoticeKind::Rejected, rejection_code(Some(r))),
                     _ => (NoticeKind::Rejected, 0),
                 };
                 blocked(s, kind, detail);
+                Ok::<_, io::Error>(Err(UnlockError::Refused(e)))
+            }
+        }
+    })?
+}
+
+/// Redeems any `#222` break-glass credential (Mechanism A, B, C, or D) for any
+/// of the 8 protected operations against `store`, recording audit notices
+/// durably for the service to report.
+///
+/// # Errors
+///
+/// [`UnlockError`] on I/O error or refused credential.
+#[allow(clippy::too_many_arguments)]
+pub fn unlock_with_mechanism(
+    store: &StateStore,
+    device: io::Result<Option<(Device, Option<DeviceSecret>)>>,
+    credential: BreakGlassCredential<'_>,
+    policy: &BreakGlassPolicy,
+    op: Operation,
+    now: Timestamp,
+) -> Result<Outcome, UnlockError> {
+    let Some((device, daily_secret)) = device? else {
+        return Ok(Outcome::NotProtected);
+    };
+    let at = now.unix_micros();
+    store.update(|s| {
+        match redeem_with_mechanism(
+            s,
+            credential,
+            &device,
+            daily_secret.as_ref(),
+            policy,
+            now,
+            op,
+        ) {
+            Ok(_) => Ok(Ok(Outcome::Unlocked)),
+            Err(e) => {
+                match e {
+                    RedeemError::Revoked => s.notice(Notice {
+                        kind: NoticeKind::Revoked,
+                        detail: 0,
+                        at,
+                    }),
+                    RedeemError::Replay => s.notice(Notice {
+                        kind: NoticeKind::Replay,
+                        detail: op.index(),
+                        at,
+                    }),
+                    RedeemError::Rejected(r) => s.notice(Notice {
+                        kind: NoticeKind::Rejected,
+                        detail: rejection_code(Some(r)),
+                        at,
+                    }),
+                    RedeemError::NotAllowed(denied) => s.notice(Notice {
+                        kind: NoticeKind::OperationDenied,
+                        detail: denied.index(),
+                        at,
+                    }),
+                    RedeemError::Malformed(_) | RedeemError::MechanismDisabled => {
+                        s.notice(Notice {
+                            kind: NoticeKind::Rejected,
+                            detail: 0,
+                            at,
+                        });
+                    }
+                    // Local credential failure/lockout notices were already queued
+                    // by `redeem_with_mechanism`.
+                    RedeemError::InvalidCredential
+                    | RedeemError::LockedOut { .. }
+                    | RedeemError::State(_)
+                    | RedeemError::RandomFailed => {}
+                }
+                if op == Operation::Uninstall {
+                    s.notice(Notice {
+                        kind: NoticeKind::UninstallBlocked,
+                        detail: 0,
+                        at,
+                    });
+                }
                 Ok::<_, io::Error>(Err(UnlockError::Refused(e)))
             }
         }
@@ -164,15 +266,36 @@ pub fn enrolled_device(
     protector: Box<dyn crate::policy_cache::Protector>,
     now: Timestamp,
 ) -> io::Result<Option<Device>> {
+    Ok(enrolled_device_with_secret(data_dir, protector, now)?.map(|(device, _)| device))
+}
+
+/// Loads both the enrolled [`Device`] and its sealed 256-bit offline
+/// daily-code [`DeviceSecret`] (#222 Mechanism C), if provisioned.
+///
+/// # Errors
+///
+/// An identity that exists but cannot be read, unsealed or checked.
+pub fn enrolled_device_with_secret(
+    data_dir: &Path,
+    protector: Box<dyn crate::policy_cache::Protector>,
+    now: Timestamp,
+) -> io::Result<Option<(Device, Option<DeviceSecret>)>> {
     let store = crate::comms::identity::IdentityStore::new(data_dir, protector);
     let Some(identity) = store.load()? else {
         return Ok(None);
     };
     let (_, trust) = crate::comms::anchor_of(&identity, now)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
-    Ok(Some(Device {
-        device: identity.device,
-        tenant: identity.tenant,
-        trust,
-    }))
+    let daily_secret = identity
+        .daily_code_secret
+        .as_ref()
+        .map(|s| DeviceSecret::from_bytes(**s));
+    Ok(Some((
+        Device {
+            device: identity.device,
+            tenant: identity.tenant,
+            trust,
+        },
+        daily_secret,
+    )))
 }

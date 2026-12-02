@@ -86,6 +86,13 @@ pub const MAX_ITERATIONS: u32 = 2_000_000;
 /// Minimum plaintext secret length in bytes (#222).
 pub const MIN_SECRET_LEN: usize = 8;
 
+/// Minimum plaintext local CLI password length in bytes (#222 mechanism D).
+pub const MIN_CLI_PASSWORD_LEN: usize = 15;
+
+/// Minimum distinct character classes required for a local CLI password
+/// (#222 mechanism D: lowercase, uppercase, digit, symbol).
+pub const MIN_CLI_PASSWORD_CLASSES: usize = 3;
+
 /// Maximum plaintext secret length in bytes (#222).
 pub const MAX_SECRET_LEN: usize = 64;
 
@@ -181,6 +188,11 @@ pub enum SecretCodeError {
     /// Plaintext secret is shorter than [`MIN_SECRET_LEN`], longer than
     /// [`MAX_SECRET_LEN`], or contains non-printable-ASCII characters.
     InvalidSecret,
+    /// Local CLI password fails `#222` mechanism D complexity rules (fewer than
+    /// [`MIN_CLI_PASSWORD_LEN`] characters, more than [`MAX_SECRET_LEN`],
+    /// non-printable-ASCII, or fewer than [`MIN_CLI_PASSWORD_CLASSES`]
+    /// character classes).
+    WeakCliPassword,
     /// PBKDF2 iteration count is outside the permitted range.
     InvalidIterations,
     /// Argon2id `(m, t, p)` parameters are outside the permitted range.
@@ -198,6 +210,9 @@ impl fmt::Display for SecretCodeError {
         f.write_str(match self {
             Self::InvalidSecret => {
                 "secret must be 8 to 64 printable ASCII characters without control characters"
+            }
+            Self::WeakCliPassword => {
+                "CLI password must be 15 to 64 printable ASCII characters with at least 3 character classes"
             }
             Self::InvalidIterations => "iteration count is outside the permitted range",
             Self::InvalidParams => "argon2id parameters are outside the permitted range",
@@ -222,6 +237,47 @@ pub fn validate_secret(plaintext: &str) -> Result<(), SecretCodeError> {
     }
     if !bytes.iter().all(|&b| (0x20..=0x7E).contains(&b)) {
         return Err(SecretCodeError::InvalidSecret);
+    }
+    Ok(())
+}
+
+/// Validates a plaintext local CLI break-glass password (#222 mechanism D):
+/// 15..=64 printable ASCII bytes containing at least 3 of 4 character classes
+/// (lowercase, uppercase, ASCII digit, printable symbol/space).
+///
+/// # Errors
+///
+/// [`SecretCodeError::WeakCliPassword`] if length, character set, or class
+/// diversity requirements are not met.
+pub fn validate_cli_password(plaintext: &str) -> Result<(), SecretCodeError> {
+    let bytes = plaintext.as_bytes();
+    if bytes.len() < MIN_CLI_PASSWORD_LEN || bytes.len() > MAX_SECRET_LEN {
+        return Err(SecretCodeError::WeakCliPassword);
+    }
+    let mut has_lower = false;
+    let mut has_upper = false;
+    let mut has_digit = false;
+    let mut has_symbol = false;
+    for &b in bytes {
+        if !(0x20..=0x7E).contains(&b) {
+            return Err(SecretCodeError::WeakCliPassword);
+        }
+        if b.is_ascii_lowercase() {
+            has_lower = true;
+        } else if b.is_ascii_uppercase() {
+            has_upper = true;
+        } else if b.is_ascii_digit() {
+            has_digit = true;
+        } else {
+            has_symbol = true;
+        }
+    }
+    let classes = usize::from(has_lower)
+        + usize::from(has_upper)
+        + usize::from(has_digit)
+        + usize::from(has_symbol);
+    if classes < MIN_CLI_PASSWORD_CLASSES {
+        return Err(SecretCodeError::WeakCliPassword);
     }
     Ok(())
 }
@@ -259,6 +315,36 @@ impl SecretCodeHash {
     pub fn hash_argon2id(plaintext: &str, params: Argon2Params) -> Result<Self, SecretCodeError> {
         params.validate()?;
         validate_secret(plaintext)?;
+        let mut salt = [0u8; SALT_LEN];
+        crypto::random(&mut salt).map_err(|_| SecretCodeError::RandomFailed)?;
+        Self::derive_argon2id_with_salt(plaintext.as_bytes(), salt, params)
+    }
+
+    /// Validates `plaintext` against [`validate_cli_password`] (≥15 chars,
+    /// ≥3 character classes) and hashes it with Argon2id v19 using
+    /// [`Argon2Params::DEFAULT`].
+    ///
+    /// # Errors
+    ///
+    /// [`SecretCodeError::WeakCliPassword`], [`SecretCodeError::RandomFailed`],
+    /// or [`SecretCodeError::HashFailed`].
+    pub fn hash_cli_password(plaintext: &str) -> Result<Self, SecretCodeError> {
+        Self::hash_cli_password_with_params(plaintext, Argon2Params::DEFAULT)
+    }
+
+    /// Validates `plaintext` against [`validate_cli_password`] and hashes it
+    /// with Argon2id v19 using explicit validated `params`.
+    ///
+    /// # Errors
+    ///
+    /// [`SecretCodeError::WeakCliPassword`], [`SecretCodeError::InvalidParams`],
+    /// [`SecretCodeError::RandomFailed`], or [`SecretCodeError::HashFailed`].
+    pub fn hash_cli_password_with_params(
+        plaintext: &str,
+        params: Argon2Params,
+    ) -> Result<Self, SecretCodeError> {
+        params.validate()?;
+        validate_cli_password(plaintext)?;
         let mut salt = [0u8; SALT_LEN];
         crypto::random(&mut salt).map_err(|_| SecretCodeError::RandomFailed)?;
         Self::derive_argon2id_with_salt(plaintext.as_bytes(), salt, params)
@@ -834,5 +920,39 @@ mod tests {
             assert!(!dbg.contains(salt_part), "{dbg}");
             assert!(!dbg.contains(digest_part), "{dbg}");
         }
+    }
+
+    #[test]
+    fn cli_password_requires_15_chars_and_3_classes() {
+        // Too short (14 chars even with all 4 classes).
+        assert_eq!(
+            validate_cli_password("Ab1!Ab1!Ab1!Ab"),
+            Err(SecretCodeError::WeakCliPassword)
+        );
+        // Only 2 classes (lower + upper, or lower + digit).
+        assert_eq!(
+            validate_cli_password("AllLowerAndUPPERonly"),
+            Err(SecretCodeError::WeakCliPassword)
+        );
+        assert_eq!(
+            validate_cli_password("onlylower1234567890"),
+            Err(SecretCodeError::WeakCliPassword)
+        );
+        // Control char or >64 bytes rejected.
+        assert_eq!(
+            validate_cli_password("ValidPass#12345\n"),
+            Err(SecretCodeError::WeakCliPassword)
+        );
+        assert_eq!(
+            validate_cli_password(&format!("Ab1!{}", "a".repeat(61))),
+            Err(SecretCodeError::WeakCliPassword)
+        );
+        // Exactly 15 chars with 3 classes succeeds.
+        assert!(validate_cli_password("CorrectHorse123").is_ok());
+        assert!(validate_cli_password("correct-horse-9").is_ok());
+        let h = SecretCodeHash::hash_cli_password_with_params("CorrectHorse#2026", FAST_ARGON2)
+            .unwrap();
+        assert!(h.verify("CorrectHorse#2026"));
+        assert!(!h.verify("WrongHorse#2026!"));
     }
 }

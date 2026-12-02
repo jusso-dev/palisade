@@ -96,6 +96,31 @@ pub enum TamperEventKind {
         /// The operations it authorised.
         ops: u16,
     },
+    /// A server-revoked unlock token was presented (`unlock.revoked_rejected`,
+    /// #222 A).
+    RevokedTokenRejected,
+    /// A protected operation was authorised (`unlock.operation_authorized`,
+    /// #222).
+    OperationAuthorized {
+        /// Operation bit from `palisade_proto::pki::unlock::Operation::bit`.
+        op: u16,
+    },
+    /// A protected operation was denied (`unlock.operation_denied`, #222).
+    OperationDenied {
+        /// Operation bit from `palisade_proto::pki::unlock::Operation::bit`.
+        op: u16,
+    },
+    /// A local CLI authentication attempt failed (`cli.auth.failed`, #222 D).
+    CliAuthFailed {
+        /// Operation bit that was attempted.
+        op: u16,
+    },
+    /// Local CLI lockout was cleared remotely on check-in
+    /// (`unlock.cli_lockout_cleared`, #222 D).
+    CliLockoutCleared,
+    /// A server-signed device release command was verified and stored
+    /// (`uninstall.device_released`, #222).
+    DeviceReleased,
 }
 
 /// The kind of protected object a [`TamperEventKind::Detected`] is about.
@@ -123,16 +148,36 @@ impl TamperEventKind {
             Self::DailyCodeUsed { .. } => "unlock.daily_code_used",
             Self::GroupStopCodeUsed { .. } => "unlock.group_stop_code_used",
             Self::CliPasswordUsed { .. } => "unlock.cli_password_used",
+            Self::RevokedTokenRejected => "unlock.revoked_rejected",
+            Self::OperationAuthorized { .. } => "unlock.operation_authorized",
+            Self::OperationDenied { .. } => "unlock.operation_denied",
+            Self::CliAuthFailed { .. } => "cli.auth.failed",
+            Self::CliLockoutCleared => "unlock.cli_lockout_cleared",
+            Self::DeviceReleased => "uninstall.device_released",
         }
     }
 
     /// The event the service reports for a notice the command-line unlock
     /// left.
     pub(crate) fn from_notice(notice: Notice) -> Self {
+        let op_bit = palisade_proto::pki::unlock::Operation::from_index(notice.detail)
+            .map_or(0, palisade_proto::pki::unlock::Operation::bit);
         match notice.kind {
             NoticeKind::UninstallBlocked => Self::UninstallBlocked,
             NoticeKind::Replay => Self::ReplayRejected,
             NoticeKind::Rejected => Self::UnlockRejected(rejection_from_code(notice.detail)),
+            NoticeKind::Revoked => Self::RevokedTokenRejected,
+            NoticeKind::OperationDenied => Self::OperationDenied { op: op_bit },
+            NoticeKind::CliLockedOut => Self::CliLockedOut {
+                failures: u32::from(notice.detail),
+                duration_secs: super::lockout::DEFAULT_LOCKOUT_DURATION.as_secs(),
+            },
+            NoticeKind::CliAuthFailed => Self::CliAuthFailed { op: op_bit },
+            NoticeKind::GroupStopCodeUsed => Self::GroupStopCodeUsed { ops: op_bit },
+            NoticeKind::DailyCodeUsed => Self::DailyCodeUsed { ops: op_bit },
+            NoticeKind::CliPasswordUsed => Self::CliPasswordUsed { ops: op_bit },
+            NoticeKind::DeviceReleased => Self::DeviceReleased,
+            NoticeKind::OperationAuthorized => Self::OperationAuthorized { op: op_bit },
         }
     }
 }

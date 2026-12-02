@@ -28,6 +28,8 @@ impl Schema for super::grpc::CheckInReport {
         Field(14, None),
         Field(15, None),
         Field(16, Some(super::grpc::UpdateReport::FIELDS)),
+        Field(17, None),
+        Field(18, None),
     ];
 }
 impl Schema for super::grpc::LocalPolicyStatus {
@@ -118,6 +120,8 @@ impl Schema for super::grpc::CheckInReply {
         Field(6, Some(super::grpc::RepositoryCommand::FIELDS)),
         Field(7, None),
         Field(8, Some(super::grpc::UpdateOffer::FIELDS)),
+        Field(9, None),
+        Field(10, None),
     ];
 }
 impl Schema for super::grpc::RepositoryCommand {

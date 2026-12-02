@@ -17,6 +17,7 @@ Schema: [`schemas/policy/v1.json`](https://github.com/jusso-dev/palisade/blob/ma
 ## Object types
 
 - [`Action`](action.md): The action of a rule (#34).
+- [`BreakGlassSettings`](break-glass-settings.md): Break-glass unlock settings delivered in a signed policy bundle (#222).
 - [`ClientFilter`](client-filter.md): The client connected to a remote desktop session, for per-client scoping on multi-session hosts. Each list that is set must match.
 - [`CloudObject`](cloud-object.md): An object in a cloud directory: a group of users or of devices.
 - [`CommsEndpoint`](comms-endpoint.md): A direct HTTPS endpoint, or an HTTP CONNECT relay to the enrolled server.
@@ -60,6 +61,8 @@ Schema: [`schemas/policy/v1.json`](https://github.com/jusso-dev/palisade/blob/ma
 - [`ScopeLimit`](scope-limit.md): One contributing policy's limit on where its unknown settings apply, in an effective policy (`UnknownPolicy::scope_limits`). It holds when every scope of `all_of` matches and, if `any_of` is not empty, one of its scopes matches.
 - [`SessionFilter`](session-filter.md): Session criteria (#38).
 - [`SignerOptions`](signer-options.md): The options of a signer criterion (#31).
+- [`UiSettings`](ui-settings.md): User-interface presentation settings on the endpoint (#222).
+- [`UninstallSettings`](uninstall-settings.md): Uninstall policy settings on the endpoint (#222).
 - [`UnknownPolicy`](unknown-policy.md): The unknown-application policy (#39). Every field is optional in a document; the defaults block every unknown object.
 - [`Window`](window.md): One weekly window.
 

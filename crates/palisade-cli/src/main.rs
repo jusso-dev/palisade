@@ -10,6 +10,7 @@ mod fileid;
 mod inbox;
 mod output;
 mod scan;
+mod unlock;
 mod update;
 
 /// Palisade command-line tool.
@@ -50,6 +51,11 @@ enum Command {
     Update {
         #[command(subcommand)]
         command: update::Command,
+    },
+    /// Offline break-glass unlock utilities (QR code rendering and secret hashing).
+    Unlock {
+        #[command(subcommand)]
+        command: unlock::Command,
     },
 }
 
@@ -177,6 +183,7 @@ fn main() -> ExitCode {
         Command::Inbox(args) => args.run(),
         Command::Scan(args) => scan::run(args),
         Command::Update { command } => update::run(command),
+        Command::Unlock { command } => unlock::run(command),
     }
 }
 

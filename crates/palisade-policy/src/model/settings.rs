@@ -344,6 +344,123 @@ impl FileUploadSettings {
     }
 }
 
+/// User-interface presentation settings on the endpoint (#222).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct UiSettings {
+    /// Hide the Palisade uninstall entry in Windows Programs and Features by
+    /// setting `NoRemove` and `NoModify` on its Add/Remove Programs key (#222).
+    pub hide_uninstall: bool,
+}
+
+/// Uninstall policy settings on the endpoint (#222).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct UninstallSettings {
+    /// Allow clean uninstallation without an unlock token once the device has
+    /// been moved to the `unmanaged` group and has received a server-signed
+    /// `release` command (#222).
+    pub allow_without_token_when_unmanaged: bool,
+}
+
+/// Break-glass unlock settings delivered in a signed policy bundle (#222).
+///
+/// Plaintext secrets are never stored in policy documents: `stopcode_hash` and
+/// `cli_password_hash` must be self-describing Argon2id PHC strings (or legacy
+/// PBKDF2 hashes).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct BreakGlassSettings {
+    /// Enable the per-group static stop/uninstall secret (Mechanism B). Off by
+    /// default because signed per-device tokens are preferred (#222).
+    pub stopcode_enabled: bool,
+    /// Salted Argon2id (or legacy PBKDF2) hash of the per-group stop/uninstall
+    /// secret (Mechanism B). Plaintext values fail validation.
+    #[schemars(length(min = 1, max = 256))]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stopcode_hash: Option<String>,
+    /// Salted Argon2id (or legacy PBKDF2) hash of the local CLI password
+    /// (Mechanism D). Plaintext values fail validation.
+    #[schemars(length(min = 1, max = 256))]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cli_password_hash: Option<String>,
+    /// Enable per-device offline rotating daily codes (Mechanism C).
+    pub daily_code_enabled: bool,
+    /// Calendar-day skew tolerance (`0..=1` days) for daily code verification.
+    #[schemars(range(max = 1))]
+    pub daily_code_tolerance_days: u8,
+    /// Failed CLI authentication attempts within [`Self::cli_lockout_window_secs`]
+    /// before local CLI lockout triggers (default 3).
+    #[schemars(range(min = 1, max = 100))]
+    pub cli_lockout_threshold: u32,
+    /// Sliding window in seconds for counting failed CLI attempts (default 1800).
+    #[schemars(range(min = 60, max = 86_400))]
+    pub cli_lockout_window_secs: u32,
+    /// Base lockout duration in seconds once the threshold is reached (default 1800).
+    #[schemars(range(min = 60, max = 86_400))]
+    pub cli_lockout_duration_secs: u32,
+    /// Double the lockout duration on each consecutive lockout without a
+    /// successful authentication or remote admin unlock (capped at 24 hours).
+    pub cli_lockout_progressive: bool,
+}
+
+impl Default for BreakGlassSettings {
+    fn default() -> Self {
+        Self {
+            stopcode_enabled: false,
+            stopcode_hash: None,
+            cli_password_hash: None,
+            daily_code_enabled: false,
+            daily_code_tolerance_days: 1,
+            cli_lockout_threshold: 3,
+            cli_lockout_window_secs: 1_800,
+            cli_lockout_duration_secs: 1_800,
+            cli_lockout_progressive: true,
+        }
+    }
+}
+
+impl BreakGlassSettings {
+    /// Checks whether `hash` has a valid self-describing Argon2id PHC or
+    /// legacy PBKDF2 hash prefix and safe printable-ASCII syntax (never
+    /// plaintext).
+    #[must_use]
+    pub fn valid_secret_hash(hash: &str) -> bool {
+        if hash.is_empty() || hash.len() > 256 {
+            return false;
+        }
+        if !hash.bytes().all(|b| (0x21..=0x7E).contains(&b)) {
+            return false;
+        }
+        if let Some(rest) = hash.strip_prefix("$argon2id$v=19$") {
+            let mut parts = rest.split('$');
+            let (Some(params), Some(salt), Some(digest), None) =
+                (parts.next(), parts.next(), parts.next(), parts.next())
+            else {
+                return false;
+            };
+            params.starts_with("m=")
+                && params.contains(",t=")
+                && params.contains(",p=")
+                && !salt.is_empty()
+                && !digest.is_empty()
+        } else if let Some(rest) = hash.strip_prefix("$pal-pbkdf2-sha256$i=") {
+            let mut parts = rest.split('$');
+            let (Some(iter), Some(salt), Some(digest), None) =
+                (parts.next(), parts.next(), parts.next(), parts.next())
+            else {
+                return false;
+            };
+            !iter.is_empty()
+                && iter.bytes().all(|b| b.is_ascii_digit())
+                && !salt.is_empty()
+                && !digest.is_empty()
+        } else {
+            false
+        }
+    }
+}
+
 /// Settings that apply to the whole policy. Every field is optional in a
 /// document and has the default shown in the schema.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -355,6 +472,15 @@ pub struct PolicySettings {
     /// Optional restrictions applied before a requested file may leave the device.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub file_upload: Option<FileUploadSettings>,
+    /// Optional endpoint UI presentation settings (#222 `ui.hide_uninstall`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ui: Option<UiSettings>,
+    /// Optional uninstall policy settings (#222 `uninstall.allow_without_token_when_unmanaged`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub uninstall: Option<UninstallSettings>,
+    /// Optional break-glass unlock configuration delivered in policy (#222).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub break_glass: Option<BreakGlassSettings>,
     /// Control level for scripts of a kind not listed in `script_control_by_kind`.
     pub script_control: ControlLevel,
     /// Control level per script kind, overriding `script_control`.
@@ -533,6 +659,9 @@ impl Default for PolicySettings {
         Self {
             comms: None,
             file_upload: None,
+            ui: None,
+            uninstall: None,
+            break_glass: None,
             script_control: ControlLevel::Enforce,
             script_control_by_kind: BTreeMap::new(),
             dll_control: ControlLevel::Enforce,
@@ -752,6 +881,64 @@ mod comms_tests {
                     .iter()
                     .any(|e| e.path == format!("/policy/settings/comms/{field}")),
                 "{field}"
+            );
+        }
+    }
+
+    #[test]
+    fn ui_uninstall_and_break_glass_settings_validate() {
+        let mut doc = PolicyBuilder::new().build();
+        doc.policy.settings.ui = Some(UiSettings {
+            hide_uninstall: true,
+        });
+        doc.policy.settings.uninstall = Some(UninstallSettings {
+            allow_without_token_when_unmanaged: true,
+        });
+        doc.policy.settings.break_glass = Some(BreakGlassSettings {
+            stopcode_enabled: true,
+            stopcode_hash: Some(
+                "$argon2id$v=19$m=65536,t=3,p=1$AAAAAAAAAAAAAAAAAAAAAA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+                    .to_owned(),
+            ),
+            cli_password_hash: Some(
+                "$argon2id$v=19$m=65536,t=3,p=1$BBBBBBBBBBBBBBBBBBBBBB$BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"
+                    .to_owned(),
+            ),
+            daily_code_enabled: true,
+            daily_code_tolerance_days: 1,
+            cli_lockout_threshold: 3,
+            cli_lockout_window_secs: 1800,
+            cli_lockout_duration_secs: 1800,
+            cli_lockout_progressive: true,
+        });
+        assert!(doc.clone().validate().is_ok());
+
+        // Plaintext hashes and out-of-range lockout/tolerance values fail validation.
+        doc.policy.settings.break_glass = Some(BreakGlassSettings {
+            stopcode_enabled: true,
+            stopcode_hash: Some("plaintext-secret".to_owned()),
+            cli_password_hash: Some("CorrectHorse#2026".to_owned()),
+            daily_code_enabled: true,
+            daily_code_tolerance_days: 2,
+            cli_lockout_threshold: 0,
+            cli_lockout_window_secs: 10,
+            cli_lockout_duration_secs: 100_000,
+            cli_lockout_progressive: true,
+        });
+        let errors = doc.validate().unwrap_err();
+        for field in [
+            "stopcode_hash",
+            "cli_password_hash",
+            "daily_code_tolerance_days",
+            "cli_lockout_threshold",
+            "cli_lockout_window_secs",
+            "cli_lockout_duration_secs",
+        ] {
+            assert!(
+                errors
+                    .iter()
+                    .any(|e| e.path == format!("/policy/settings/break_glass/{field}")),
+                "missing error for {field}: {errors:?}"
             );
         }
     }

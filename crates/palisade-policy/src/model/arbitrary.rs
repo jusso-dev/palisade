@@ -595,6 +595,9 @@ fn settings() -> impl Strategy<Value = PolicySettings> {
             )| PolicySettings {
                 comms: None,
                 file_upload: None,
+                ui: None,
+                uninstall: None,
+                break_glass: None,
                 script_control,
                 script_control_by_kind,
                 dll_control,

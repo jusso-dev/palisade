@@ -49,6 +49,8 @@ message CheckInReport {
   repeated string confirmed_unlock_revocations = 14;
   optional string arch = 15;
   UpdateReport update_report = 16;
+  optional string confirmed_cli_lockout_reset = 17;
+  optional string confirmed_release_nonce = 18;
 }
 
 message LocalPolicyStatus {
@@ -128,6 +130,8 @@ message CheckInReply {
   repeated RepositoryCommand commands = 6;
   repeated string revoked_unlock_nonces = 7;
   UpdateOffer update_offer = 8;
+  optional string cli_lockout_reset_id = 9;
+  optional string release_command = 10;
 }
 
 // The validated repository command union from the JSON contract. Required
