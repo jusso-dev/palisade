@@ -8,6 +8,8 @@ service AgentService {
   rpc GetPolicyDelta(DeltaRequest) returns (SignedPolicy);
   rpc UploadEvents(UploadBatch) returns (EventReceipt);
   rpc UploadInventory(UploadBatch) returns (InventoryReceipt);
+  rpc GetCommands(CommandRequest) returns (CommandBatch);
+  rpc AckCommands(CommandAckBatch) returns (CommandAckReceipt);
   rpc StreamPush(Subscribe) returns (stream Nudge);
 }
 
@@ -174,4 +176,39 @@ message InventoryReceipt {
   uint64 acked_seq = 2;
   bool complete = 3;
   bool resync_required = 4;
+}
+
+// Signed server commands (#62): end-to-end signed payloads verified against
+// the tenant trust set before execution, with explicit acknowledgements.
+message CommandRequest {}
+
+message CommandSignature {
+  string kid = 1;
+  string alg = 2;
+  string sig = 3;
+}
+
+message CommandEnvelope {
+  string payload = 1;
+  repeated CommandSignature signatures = 2;
+}
+
+message CommandBatch {
+  repeated CommandEnvelope commands = 1;
+}
+
+message CommandAck {
+  string command_id = 1;
+  string status = 2;
+  string acknowledged_at = 3;
+  optional string detail = 4;
+}
+
+message CommandAckBatch {
+  repeated CommandAck acks = 1;
+}
+
+message CommandAckReceipt {
+  uint32 acknowledged = 1;
+  uint32 unknown = 2;
 }

@@ -239,7 +239,7 @@ impl List {
     const fn for_domain(domain: Domain) -> Option<Self> {
         match domain {
             Domain::TrustSet => Some(Self::Trust),
-            Domain::Policy | Domain::BootstrapConfig => Some(Self::Policy),
+            Domain::Policy | Domain::BootstrapConfig | Domain::Command => Some(Self::Policy),
             Domain::Unlock | Domain::Release => Some(Self::Unlock),
             // Update keys come from the update root the pointer names, and
             // device keys are in no list.

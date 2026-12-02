@@ -1510,6 +1510,13 @@ impl Validator {
                 1,
                 86400,
             );
+            if !c.policy_apply_window.valid() {
+                self.push(
+                    ErrorCode::SettingOutOfRange,
+                    &format!("{base}/comms/policy_apply_window"),
+                    "daily apply window requires distinct HH:MM start and end times and jitter_s <= 86400".to_owned(),
+                );
+            }
         }
         if let Some(vdi) = &s.vdi {
             range(

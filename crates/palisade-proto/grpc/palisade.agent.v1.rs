@@ -355,6 +355,67 @@ pub struct InventoryReceipt {
     #[prost(bool, tag = "4")]
     pub resync_required: bool,
 }
+/// Signed server commands (#62): end-to-end signed payloads verified against
+/// the tenant trust set before execution, with explicit acknowledgements.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct CommandRequest {}
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct CommandSignature {
+    #[prost(string, tag = "1")]
+    pub kid: ::prost::alloc::string::String,
+    #[prost(string, tag = "2")]
+    pub alg: ::prost::alloc::string::String,
+    #[prost(string, tag = "3")]
+    pub sig: ::prost::alloc::string::String,
+}
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct CommandEnvelope {
+    #[prost(string, tag = "1")]
+    pub payload: ::prost::alloc::string::String,
+    #[prost(message, repeated, tag = "2")]
+    pub signatures: ::prost::alloc::vec::Vec<CommandSignature>,
+}
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct CommandBatch {
+    #[prost(message, repeated, tag = "1")]
+    pub commands: ::prost::alloc::vec::Vec<CommandEnvelope>,
+}
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct CommandAck {
+    #[prost(string, tag = "1")]
+    pub command_id: ::prost::alloc::string::String,
+    #[prost(string, tag = "2")]
+    pub status: ::prost::alloc::string::String,
+    #[prost(string, tag = "3")]
+    pub acknowledged_at: ::prost::alloc::string::String,
+    #[prost(string, optional, tag = "4")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: ::core::option::Option<::prost::alloc::string::String>,
+}
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct CommandAckBatch {
+    #[prost(message, repeated, tag = "1")]
+    pub acks: ::prost::alloc::vec::Vec<CommandAck>,
+}
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct CommandAckReceipt {
+    #[prost(uint32, tag = "1")]
+    pub acknowledged: u32,
+    #[prost(uint32, tag = "2")]
+    pub unknown: u32,
+}
 /// Generated client implementations.
 pub mod agent_service_client {
     #![allow(
@@ -550,6 +611,55 @@ pub mod agent_service_client {
                 );
             self.inner.unary(req, path, codec).await
         }
+        pub async fn get_commands(
+            &mut self,
+            request: impl tonic::IntoRequest<super::CommandRequest>,
+        ) -> std::result::Result<tonic::Response<super::CommandBatch>, tonic::Status> {
+            self.inner
+                .ready()
+                .await
+                .map_err(|e| {
+                    tonic::Status::unknown(
+                        format!("Service was not ready: {}", e.into()),
+                    )
+                })?;
+            let codec = crate::comms::strict::StrictCodec::default();
+            let path = http::uri::PathAndQuery::from_static(
+                "/palisade.agent.v1.AgentService/GetCommands",
+            );
+            let mut req = request.into_request();
+            req.extensions_mut()
+                .insert(
+                    GrpcMethod::new("palisade.agent.v1.AgentService", "GetCommands"),
+                );
+            self.inner.unary(req, path, codec).await
+        }
+        pub async fn ack_commands(
+            &mut self,
+            request: impl tonic::IntoRequest<super::CommandAckBatch>,
+        ) -> std::result::Result<
+            tonic::Response<super::CommandAckReceipt>,
+            tonic::Status,
+        > {
+            self.inner
+                .ready()
+                .await
+                .map_err(|e| {
+                    tonic::Status::unknown(
+                        format!("Service was not ready: {}", e.into()),
+                    )
+                })?;
+            let codec = crate::comms::strict::StrictCodec::default();
+            let path = http::uri::PathAndQuery::from_static(
+                "/palisade.agent.v1.AgentService/AckCommands",
+            );
+            let mut req = request.into_request();
+            req.extensions_mut()
+                .insert(
+                    GrpcMethod::new("palisade.agent.v1.AgentService", "AckCommands"),
+                );
+            self.inner.unary(req, path, codec).await
+        }
         pub async fn stream_push(
             &mut self,
             request: impl tonic::IntoRequest<super::Subscribe>,
@@ -610,6 +720,17 @@ pub mod agent_service_server {
             request: tonic::Request<super::UploadBatch>,
         ) -> std::result::Result<
             tonic::Response<super::InventoryReceipt>,
+            tonic::Status,
+        >;
+        async fn get_commands(
+            &self,
+            request: tonic::Request<super::CommandRequest>,
+        ) -> std::result::Result<tonic::Response<super::CommandBatch>, tonic::Status>;
+        async fn ack_commands(
+            &self,
+            request: tonic::Request<super::CommandAckBatch>,
+        ) -> std::result::Result<
+            tonic::Response<super::CommandAckReceipt>,
             tonic::Status,
         >;
         /// Server streaming response type for the StreamPush method.
@@ -906,6 +1027,96 @@ pub mod agent_service_server {
                     let inner = self.inner.clone();
                     let fut = async move {
                         let method = UploadInventorySvc(inner);
+                        let codec = crate::comms::strict::StrictCodec::default();
+                        let mut grpc = tonic::server::Grpc::new(codec)
+                            .apply_compression_config(
+                                accept_compression_encodings,
+                                send_compression_encodings,
+                            )
+                            .apply_max_message_size_config(
+                                max_decoding_message_size,
+                                max_encoding_message_size,
+                            );
+                        let res = grpc.unary(method, req).await;
+                        Ok(res)
+                    };
+                    Box::pin(fut)
+                }
+                "/palisade.agent.v1.AgentService/GetCommands" => {
+                    #[allow(non_camel_case_types)]
+                    struct GetCommandsSvc<T: AgentService>(pub Arc<T>);
+                    impl<
+                        T: AgentService,
+                    > tonic::server::UnaryService<super::CommandRequest>
+                    for GetCommandsSvc<T> {
+                        type Response = super::CommandBatch;
+                        type Future = BoxFuture<
+                            tonic::Response<Self::Response>,
+                            tonic::Status,
+                        >;
+                        fn call(
+                            &mut self,
+                            request: tonic::Request<super::CommandRequest>,
+                        ) -> Self::Future {
+                            let inner = Arc::clone(&self.0);
+                            let fut = async move {
+                                <T as AgentService>::get_commands(&inner, request).await
+                            };
+                            Box::pin(fut)
+                        }
+                    }
+                    let accept_compression_encodings = self.accept_compression_encodings;
+                    let send_compression_encodings = self.send_compression_encodings;
+                    let max_decoding_message_size = self.max_decoding_message_size;
+                    let max_encoding_message_size = self.max_encoding_message_size;
+                    let inner = self.inner.clone();
+                    let fut = async move {
+                        let method = GetCommandsSvc(inner);
+                        let codec = crate::comms::strict::StrictCodec::default();
+                        let mut grpc = tonic::server::Grpc::new(codec)
+                            .apply_compression_config(
+                                accept_compression_encodings,
+                                send_compression_encodings,
+                            )
+                            .apply_max_message_size_config(
+                                max_decoding_message_size,
+                                max_encoding_message_size,
+                            );
+                        let res = grpc.unary(method, req).await;
+                        Ok(res)
+                    };
+                    Box::pin(fut)
+                }
+                "/palisade.agent.v1.AgentService/AckCommands" => {
+                    #[allow(non_camel_case_types)]
+                    struct AckCommandsSvc<T: AgentService>(pub Arc<T>);
+                    impl<
+                        T: AgentService,
+                    > tonic::server::UnaryService<super::CommandAckBatch>
+                    for AckCommandsSvc<T> {
+                        type Response = super::CommandAckReceipt;
+                        type Future = BoxFuture<
+                            tonic::Response<Self::Response>,
+                            tonic::Status,
+                        >;
+                        fn call(
+                            &mut self,
+                            request: tonic::Request<super::CommandAckBatch>,
+                        ) -> Self::Future {
+                            let inner = Arc::clone(&self.0);
+                            let fut = async move {
+                                <T as AgentService>::ack_commands(&inner, request).await
+                            };
+                            Box::pin(fut)
+                        }
+                    }
+                    let accept_compression_encodings = self.accept_compression_encodings;
+                    let send_compression_encodings = self.send_compression_encodings;
+                    let max_decoding_message_size = self.max_decoding_message_size;
+                    let max_encoding_message_size = self.max_encoding_message_size;
+                    let inner = self.inner.clone();
+                    let fut = async move {
+                        let method = AckCommandsSvc(inner);
                         let codec = crate::comms::strict::StrictCodec::default();
                         let mut grpc = tonic::server::Grpc::new(codec)
                             .apply_compression_config(

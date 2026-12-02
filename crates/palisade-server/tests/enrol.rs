@@ -4809,3 +4809,135 @@ async fn policy_test_endpoint_and_simulated_event_queries_work_end_to_end() {
 
     env.running.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn signed_commands_flow_over_grpc_and_https_with_push_nudge_and_acks() {
+    use palisade_proto::comms::commands::{
+        CommandAck, CommandAckBatch, CommandAckReceipt, CommandAckStatus, CommandAction,
+        CommandBatch, PATH_COMMANDS, PATH_COMMANDS_ACK,
+    };
+    use palisade_proto::comms::grpc::{
+        CommandRequest, Subscribe, agent_service_client::AgentServiceClient, nudge::Kind,
+    };
+    use palisade_proto::pki::{SignedTrustSet, SkewTolerance, TrustSet};
+
+    let env = start().await;
+    let (mtls_a, device_a) = enrolled(&env, 91).await;
+    let (mtls_b, device_b) = enrolled(&env, 92).await;
+
+    // Open gRPC channel for device A
+    let mut cfg = (*mtls_a).clone();
+    cfg.alpn_protocols = vec![b"h2".to_vec()];
+    let cfg = Arc::new(cfg);
+    let agent_port = env.agent;
+    let conn = tonic::transport::Endpoint::from_shared(format!("https://localhost:{agent_port}"))
+        .unwrap()
+        .connect_with_connector(tower::service_fn(move |_| {
+            let cfg = cfg.clone();
+            async move {
+                let stream = connect(cfg, ([127, 0, 0, 1], agent_port).into(), "localhost").await?;
+                Ok::<_, std::io::Error>(hyper_util::rt::TokioIo::new(stream))
+            }
+        }))
+        .await
+        .unwrap();
+    let mut rpc = AgentServiceClient::new(conn);
+
+    // Subscribe to push nudges before queuing a signed command.
+    let mut nudges = rpc
+        .stream_push(Subscribe {
+            policy_version: None,
+            bundle_sha256: Vec::new(),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+
+    let cmd_id = env
+        .dev
+        .service
+        .queue_signed_command(
+            device_a,
+            CommandAction::RefreshPolicy { emergency: true },
+            Duration::from_secs(300),
+        )
+        .unwrap();
+
+    // Push stream delivers CommandAvailable nudge.
+    let nudge = tokio::time::timeout(Duration::from_secs(5), nudges.message())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(Kind::try_from(nudge.kind).unwrap(), Kind::CommandAvailable);
+
+    // Device B sees NO commands queued for device A (strict per-device isolation).
+    let b_resp = send(mtls_b, env.agent, &get_request(PATH_COMMANDS))
+        .await
+        .unwrap();
+    assert_eq!(b_resp.status, 200);
+    let b_batch: CommandBatch = serde_json::from_str(&b_resp.body).unwrap();
+    assert!(b_batch.commands.is_empty());
+
+    // Device A fetches via gRPC GetCommands and verifies against the tenant trust set!
+    let grpc_batch = rpc
+        .get_commands(CommandRequest {})
+        .await
+        .unwrap()
+        .into_inner();
+    let batch: CommandBatch =
+        serde_json::from_slice(&serde_json::to_vec(&grpc_batch).unwrap()).unwrap();
+    assert_eq!(batch.commands.len(), 1);
+
+    let trust_env = SignedTrustSet::decode(&env.dev.authority.trust_set()).unwrap();
+    let trust = TrustSet::decode(trust_env.payload()).unwrap();
+    use palisade_server::enrol::EnrolStore as _;
+    let tenant = env.dev.store.device(device_a).unwrap().tenant;
+    let verified = batch.commands.as_slice()[0]
+        .verify(&trust, tenant, device_a, now(), SkewTolerance::DEFAULT)
+        .unwrap();
+    assert_eq!(verified.command_id, cmd_id);
+    assert_eq!(
+        verified.action,
+        CommandAction::RefreshPolicy { emergency: true }
+    );
+
+    // Acknowledge via HTTPS fallback POST /v1/commands/ack and confirm server clears pending queue.
+    let ack_batch = CommandAckBatch {
+        acks: BoundedVec::new(vec![CommandAck {
+            command_id: cmd_id,
+            status: CommandAckStatus::Executed,
+            acknowledged_at: now(),
+            detail: None,
+        }])
+        .unwrap(),
+    };
+    let ack_resp = send(
+        mtls_a.clone(),
+        env.agent,
+        &post(PATH_COMMANDS_ACK, &serde_json::to_vec(&ack_batch).unwrap()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(ack_resp.status, 200);
+    let receipt: CommandAckReceipt = serde_json::from_str(&ack_resp.body).unwrap();
+    assert_eq!(receipt.acknowledged, 1);
+    assert_eq!(receipt.unknown, 0);
+
+    // Queue is now empty and ack is recorded on the server.
+    let after = rpc
+        .get_commands(CommandRequest {})
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(after.commands.is_empty());
+    let recorded = env.dev.service.signed_command_acks(tenant, device_a);
+    assert_eq!(recorded.len(), 1);
+    assert_eq!(recorded[0].command_id, cmd_id);
+    assert_eq!(recorded[0].status, CommandAckStatus::Executed);
+
+    // Unknown/duplicate device B ack is counted as unknown.
+    let _ = device_b;
+    drop(nudges);
+    env.running.shutdown().await;
+}

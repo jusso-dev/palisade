@@ -29,6 +29,18 @@ fn main() {
         "EventReceipt",
         "RejectedEvent",
         "InventoryReceipt",
+        "CommandSignature",
+        "CommandEnvelope",
+        "CommandBatch",
+        "CommandAck",
+        "CommandAckBatch",
+        "CommandAckReceipt",
+        "FileIdentityRecord",
+        "FileHashes",
+        "FileSignature",
+        "PeIdentity",
+        "FilePathInfo",
+        "FileTimestamps",
     ] {
         builder = builder.message_attribute(name, "#[derive(serde::Serialize, serde::Deserialize)] #[serde(default, deny_unknown_fields)]");
     }
@@ -46,15 +58,25 @@ fn main() {
             r#"#[serde(skip_serializing_if = "Option::is_none")]"#,
         );
     }
+    builder = builder.field_attribute(
+        "CommandAck.detail",
+        r#"#[serde(skip_serializing_if = "Option::is_none")]"#,
+    );
     builder
-        .compile_protos(&[dir.join("agent.proto")], &[dir.clone()])
+        .compile_protos(
+            &[dir.join("agent.proto"), dir.join("fileid.proto")],
+            &[dir.clone()],
+        )
         .unwrap();
     // Use protoc's descriptor so nested messages and oneof field numbers
     // stay in lockstep with the actual schema on both sides of the channel.
     let encoded = std::fs::read(descriptor).unwrap();
     let descriptor = prost_types::FileDescriptorSet::decode(&*encoded).unwrap();
-    let mut output = String::from("// Generated from agent.proto by generate.py.\n");
+    let mut output = String::from("// Generated from agent.proto and fileid.proto by generate.py.\n");
     for file in descriptor.file {
+        if file.package() != "palisade.agent.v1" {
+            continue;
+        }
         for message in file.message_type {
             writeln!(output, "impl Schema for super::grpc::{} {{", message.name()).unwrap();
             output.push_str("    const FIELDS: &'static [Field] = &[\n");

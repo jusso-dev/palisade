@@ -59,6 +59,7 @@
     - [PerfExclusion](reference/generated/policy/perf-exclusion.md)
     - [PerfExclusions](reference/generated/policy/perf-exclusions.md)
     - [PerfSettings](reference/generated/policy/perf-settings.md)
+    - [PolicyApplyWindow](reference/generated/policy/policy-apply-window.md)
     - [PolicySettings](reference/generated/policy/policy-settings.md)
     - [Policy](reference/generated/policy/policy.md)
     - [PrecedenceOptions](reference/generated/policy/precedence-options.md)

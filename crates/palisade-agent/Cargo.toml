@@ -52,8 +52,8 @@ tower = { workspace = true, features = ["util"] }
 if-addrs = { workspace = true }
 # Server communication (#223, #62): TLS with the device key as the client
 # identity and pinned server roots, through the same restricted `ring`
-# provider as the server. No HTTP client stack: the agent's own bounded
-# HTTP/1.1 head parser is in `palisade_proto::comms::http`.
+# provider as the server. The agent parses origin HTTP/1.1 responses with
+# the bounded head parser in `palisade_proto::comms::http`.
 rustls = { workspace = true }
 # OS root store when `transport.trust = "pinned+os"` is configured (#223).
 rustls-native-certs = { workspace = true }
@@ -79,6 +79,9 @@ tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
+# Frame multi-round CONNECT exchanges on a single proxy connection.
+hyper = { workspace = true, features = ["client", "http1"] }
+base64 = { workspace = true }
 # Account names and the file-system context through `palisade_fileid::win`
 # (ADR 0003: only the agent enables `os-trust`).
 palisade-fileid = { workspace = true, features = ["os-trust"] }
@@ -106,6 +109,8 @@ windows-sys = { workspace = true, features = [
     # Reading and repairing the security of the agent's folders, settings
     # key and services, by name (#220).
     "Win32_Security_Authorization",
+    "Win32_Security_Authentication_Identity",
+    "Win32_Security_Credentials",
     # Machine-scope DPAPI for the policy cache's data keys and
     # anti-rollback record copies (#326).
     "Win32_Security_Cryptography",
@@ -149,6 +154,9 @@ windows-sys = { workspace = true, features = [
 
 [dev-dependencies]
 criterion = { workspace = true }
+# Exercise the same CONNECT state machine with synthetic tokens on every OS.
+hyper = { workspace = true, features = ["client", "http1"] }
+base64 = { workspace = true }
 # The comms tests run a stand-in server that issues device certificates
 # with the internal CA (#223). Test builds only: the shipped agent never
 # links the issuance code.

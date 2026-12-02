@@ -1,0 +1,68 @@
+syntax = "proto3";
+package palisade.fileid.v1;
+
+// Content-derived and contextual file identity record matching `fileid.v1`
+// (`palisade_fileid::identity::FileIdentity`). Field numbers are stable and
+// never reused or renumbered.
+message FileIdentityRecord {
+  string schema = 1;
+  string library_version = 2;
+  optional uint64 size = 3;
+  optional string kind = 4;
+  FileHashes hashes = 5;
+  optional string signing_state = 6;
+  repeated FileSignature signatures = 7;
+  PeIdentity pe = 8;
+  FilePathInfo path = 9;
+  FileTimestamps timestamps = 10;
+  repeated string errors = 11;
+}
+
+message FileHashes {
+  optional string sha256 = 1;
+  optional string sha384 = 2;
+  optional string sha512 = 3;
+  optional string authenticode_sha256 = 4;
+  optional string authenticode_sha1 = 5;
+  optional string page_sha256 = 6;
+  optional string page_sha1 = 7;
+  optional string msi_normalised_sha256 = 8;
+  optional string script_normalised_sha256 = 9;
+}
+
+message FileSignature {
+  string source = 1;
+  string status = 2;
+  optional string publisher = 3;
+  optional string issuer = 4;
+  optional string leaf_thumbprint = 5;
+  optional string root_thumbprint = 6;
+  optional string spki_sha256 = 7;
+  bool timestamped = 8;
+}
+
+message PeIdentity {
+  optional string machine = 1;
+  optional string subsystem = 2;
+  bool is_dotnet = 3;
+  optional string original_filename = 4;
+  optional string internal_name = 5;
+  optional string file_description = 6;
+  optional string product_name = 7;
+  optional string company_name = 8;
+  optional string file_version = 9;
+  optional string product_version = 10;
+}
+
+message FilePathInfo {
+  optional string full_path = 1;
+  optional string directory = 2;
+  optional string file_name = 3;
+  optional string extension = 4;
+  bool user_writable = 5;
+}
+
+message FileTimestamps {
+  optional int64 created_unix_s = 1;
+  optional int64 modified_unix_s = 2;
+}

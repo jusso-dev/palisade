@@ -23,6 +23,7 @@ use super::checkin::{self, Round};
 use super::enrol::EnrolError;
 use super::events::LiveEventUploader;
 use super::inventory::{InventorySource, InventorySync};
+use super::network::NetworkMonitor;
 use super::repo::FileAccess;
 use super::{CommsConfig, StartError, context, device_facts_with_roles, load_or_enrol, run};
 use crate::mode::ModeController;
@@ -35,6 +36,10 @@ use crate::tamper::Guard;
 /// Builds a fresh [`Protector`] for each attempt (the identity store owns
 /// one).
 pub type ProtectorFactory = Box<dyn Fn() -> std::io::Result<Box<dyn Protector>> + Send + Sync>;
+
+/// Observer invoked for each cryptographically verified signed server command (#62).
+pub type CommandHandler =
+    Arc<dyn Fn(&palisade_proto::comms::commands::CommandPayload) + Send + Sync>;
 
 /// The comms subsystem.
 pub struct CommsSubsystem {
@@ -63,6 +68,8 @@ pub struct CommsSubsystem {
     guard: Option<Arc<Guard>>,
     server_time: Option<Arc<dyn Fn(Timestamp) + Send + Sync>>,
     role_detector: Arc<dyn crate::profile::ServerRoleDetector>,
+    network_monitor: Option<Arc<dyn NetworkMonitor>>,
+    command_handler: Option<CommandHandler>,
     health: Mutex<Health>,
 }
 
@@ -109,6 +116,8 @@ impl CommsSubsystem {
             guard: None,
             server_time: None,
             role_detector: Arc::new(crate::profile::PlatformServerRoleDetector),
+            network_monitor: None,
+            command_handler: None,
             health: Mutex::new(Health::Degraded("not checked in yet".into())),
         }
     }
@@ -243,6 +252,22 @@ impl CommsSubsystem {
         detector: Arc<dyn crate::profile::ServerRoleDetector>,
     ) -> Self {
         self.role_detector = detector;
+        self
+    }
+
+    /// Overrides the [`NetworkMonitor`] used for network-location classification
+    /// and interface-change check-in nudges (#62).
+    #[must_use]
+    pub fn with_network_monitor(mut self, monitor: Arc<dyn NetworkMonitor>) -> Self {
+        self.network_monitor = Some(monitor);
+        self
+    }
+
+    /// Observes every cryptographically verified signed server command executed
+    /// during `GetCommands` / `AckCommands` sync (#62).
+    #[must_use]
+    pub fn with_command_handler(mut self, handler: CommandHandler) -> Self {
+        self.command_handler = Some(handler);
         self
     }
 
@@ -399,6 +424,12 @@ impl CommsSubsystem {
         }
         if let Some(sink) = self.server_time.clone() {
             ctx.on_server_time = Some(Box::new(move |ts| sink(ts)));
+        }
+        if let Some(monitor) = self.network_monitor.clone() {
+            ctx.network_monitor = Some(monitor);
+        }
+        if let Some(handler) = self.command_handler.clone() {
+            ctx.on_command = Some(Box::new(move |cmd| handler(cmd)));
         }
         ctx.configure_uploads();
         if let Some(uploader) = &self.event_uploader {

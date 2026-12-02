@@ -154,6 +154,119 @@ pub enum MeteredPolicy {
     Defer,
 }
 
+/// When non-emergency policy updates downloaded by the agent are activated (#62).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
+pub enum PolicyApplyWindow {
+    /// Activate verified policy updates as soon as they are downloaded.
+    #[default]
+    Immediate,
+    /// Defer non-emergency policy updates until the daily UTC window `[start, end)`
+    /// (`HH:MM`, 24-hour clock; wrap-around windows such as `22:00` to `04:00` are
+    /// supported), plus up to `jitter_s` seconds of per-device stagger.
+    Daily {
+        /// Window start time in 24-hour UTC `HH:MM` format.
+        #[schemars(length(min = 5, max = 5))]
+        start: String,
+        /// Window end time in 24-hour UTC `HH:MM` format.
+        #[schemars(length(min = 5, max = 5))]
+        end: String,
+        /// Maximum per-device stagger inside the window, in seconds (0 to 86,400).
+        #[schemars(range(max = 86400))]
+        #[serde(default)]
+        jitter_s: u32,
+    },
+}
+
+impl PolicyApplyWindow {
+    /// Returns `true` when this window is the default ([`Self::Immediate`]).
+    #[must_use]
+    pub const fn is_default(&self) -> bool {
+        matches!(self, Self::Immediate)
+    }
+
+    /// Parses a strict 24-hour `HH:MM` timestamp into seconds since midnight UTC.
+    #[must_use]
+    pub fn parse_hhmm(value: &str) -> Option<u32> {
+        let bytes = value.as_bytes();
+        if bytes.len() != 5 || bytes.get(2) != Some(&b':') {
+            return None;
+        }
+        let hour = value.get(0..2)?.parse::<u32>().ok()?;
+        let minute = value.get(3..5)?.parse::<u32>().ok()?;
+        if hour > 23 || minute > 59 {
+            return None;
+        }
+        Some(hour * 3600 + minute * 60)
+    }
+
+    /// Whether this apply window is well-formed.
+    #[must_use]
+    pub fn valid(&self) -> bool {
+        match self {
+            Self::Immediate => true,
+            Self::Daily {
+                start,
+                end,
+                jitter_s,
+            } => {
+                let Some(start_s) = Self::parse_hhmm(start) else {
+                    return false;
+                };
+                let Some(end_s) = Self::parse_hhmm(end) else {
+                    return false;
+                };
+                start_s != end_s && *jitter_s <= 86_400
+            }
+        }
+    }
+
+    /// Returns `true` when a non-emergency policy update may activate at
+    /// `utc_unix_secs`, using `jitter_seed` to deterministically stagger devices
+    /// within the daily window.
+    #[must_use]
+    pub fn allows_apply(&self, utc_unix_secs: i64, jitter_seed: u64) -> bool {
+        let Self::Daily {
+            start,
+            end,
+            jitter_s,
+        } = self
+        else {
+            return true;
+        };
+        let (Some(start_s), Some(end_s)) = (Self::parse_hhmm(start), Self::parse_hhmm(end)) else {
+            return true;
+        };
+        if start_s == end_s {
+            return true;
+        }
+        let sec_of_day = u32::try_from(utc_unix_secs.rem_euclid(86_400)).unwrap_or(0);
+        let (duration, elapsed) = if start_s < end_s {
+            let duration = end_s - start_s;
+            let elapsed = (sec_of_day >= start_s && sec_of_day < end_s)
+                .then(|| sec_of_day.saturating_sub(start_s));
+            (duration, elapsed)
+        } else {
+            let duration = (86_400 - start_s) + end_s;
+            let elapsed = if sec_of_day >= start_s {
+                Some(sec_of_day - start_s)
+            } else if sec_of_day < end_s {
+                Some((86_400 - start_s) + sec_of_day)
+            } else {
+                None
+            };
+            (duration, elapsed)
+        };
+        let max_jitter = (*jitter_s).min(duration.saturating_sub(1));
+        let offset = if max_jitter == 0 {
+            0
+        } else {
+            u32::try_from(jitter_seed % (u64::from(max_jitter) + 1)).unwrap_or(0)
+        };
+        elapsed.is_some_and(|e| e >= offset)
+    }
+}
+
 /// How to choose among endpoints with the same priority.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -273,6 +386,9 @@ pub struct CommsSettings {
     /// Seconds between background identity negotiation rounds.
     #[schemars(range(min = 1, max = 86400))]
     pub identity_upload_interval_s: u32,
+    /// When non-emergency policy updates activate after verification (#62).
+    #[serde(default, skip_serializing_if = "PolicyApplyWindow::is_default")]
+    pub policy_apply_window: PolicyApplyWindow,
 }
 
 impl Default for CommsSettings {
@@ -290,6 +406,7 @@ impl Default for CommsSettings {
             event_upload_interval_s: 30,
             inventory_upload_interval_s: 300,
             identity_upload_interval_s: 300,
+            policy_apply_window: PolicyApplyWindow::Immediate,
         }
     }
 }
@@ -1807,5 +1924,89 @@ mod comms_tests {
                 "{field}: {errors:?}"
             );
         }
+    }
+
+    #[test]
+    fn policy_apply_window_validates_cbor_roundtrips_and_evaluates_utc_windows() {
+        let immediate = PolicyApplyWindow::Immediate;
+        assert!(immediate.is_default());
+        assert!(immediate.valid());
+        assert!(immediate.allows_apply(0, 999));
+
+        let daily = PolicyApplyWindow::Daily {
+            start: "02:00".into(),
+            end: "04:00".into(),
+            jitter_s: 600,
+        };
+        assert!(!daily.is_default());
+        assert!(daily.valid());
+        // 01:59 UTC: outside window
+        assert!(!daily.allows_apply(3600 + 59 * 60, 0));
+        // 02:00 UTC with jitter_seed 0: allowed immediately at start
+        assert!(daily.allows_apply(2 * 3600, 0));
+        // 02:05 UTC with jitter_seed 600 (offset = 600s = 10 min): still deferred
+        assert!(!daily.allows_apply(2 * 3600 + 300, 600));
+        // 02:10 UTC with jitter_seed 600: allowed
+        assert!(daily.allows_apply(2 * 3600 + 600, 600));
+        // 04:00 UTC: end is exclusive
+        assert!(!daily.allows_apply(4 * 3600, 0));
+
+        // Overnight wrap-around 22:00..04:00
+        let overnight = PolicyApplyWindow::Daily {
+            start: "22:00".into(),
+            end: "04:00".into(),
+            jitter_s: 0,
+        };
+        assert!(overnight.valid());
+        assert!(!overnight.allows_apply(21 * 3600 + 3599, 0));
+        assert!(overnight.allows_apply(22 * 3600, 0));
+        assert!(overnight.allows_apply(2 * 3600, 0));
+        assert!(!overnight.allows_apply(4 * 3600, 0));
+
+        // Invalid windows rejected by validation
+        let mut doc = PolicyBuilder::new().build();
+        for bad in [
+            PolicyApplyWindow::Daily {
+                start: "25:00".into(),
+                end: "04:00".into(),
+                jitter_s: 0,
+            },
+            PolicyApplyWindow::Daily {
+                start: "02:00".into(),
+                end: "02:00".into(),
+                jitter_s: 0,
+            },
+            PolicyApplyWindow::Daily {
+                start: "02:00".into(),
+                end: "04:00".into(),
+                jitter_s: 86_401,
+            },
+        ] {
+            assert!(!bad.valid());
+            doc.policy.settings.comms = Some(CommsSettings {
+                policy_apply_window: bad,
+                ..Default::default()
+            });
+            let errs = doc.clone().validate().unwrap_err();
+            assert!(
+                errs.iter()
+                    .any(|e| e.path == "/policy/settings/comms/policy_apply_window")
+            );
+        }
+
+        // CBOR bundle roundtrip for Daily window
+        let mut valid_doc = PolicyBuilder::new().build();
+        valid_doc.policy.settings.comms = Some(CommsSettings {
+            policy_apply_window: daily.clone(),
+            ..Default::default()
+        });
+        assert!(valid_doc.clone().validate().is_ok());
+        let encoded = crate::bundle::serial::to_value(&valid_doc).unwrap();
+        let decoded: crate::model::PolicyDocument =
+            crate::bundle::serial::from_value(encoded).unwrap();
+        assert_eq!(
+            decoded.policy.settings.comms.unwrap().policy_apply_window,
+            daily
+        );
     }
 }

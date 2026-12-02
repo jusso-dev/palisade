@@ -79,19 +79,15 @@ All platforms.
 
 ## Feature flags
 
-- `local-ipc` (off by default): enables the `prost`-encoded local diagnostic IPC wire types (`palisade_proto::local`) shared by the Windows agent pipe server and `pal agent`.
+- `local-ipc` (off by default): enables the `prost`-encoded local diagnostic IPC wire types (`palisade_proto::local`) shared by the Windows agent pipe server and `pal agent` without pulling in the tonic gRPC client or server.
 
 - `grpc` enables the generated protobuf messages, tonic client and server for authenticated device notifications. Regenerate the committed bindings with `python3 crates/palisade-proto/grpc/generate.py` and a local `protoc`.
-
-- `local-ipc` (off by default): enables the `prost`-encoded local IPC wire messages without pulling in the tonic gRPC client or server.
 
 - `issuance` (off by default): X.509 issuance for the internal CA (`pki::issue`, #224): self-signed and cross-signed roots, issuing CAs, device, relay and server certificates, and revocation lists. It adds `rcgen` (encoding only, without its cryptography back end, so every signature comes from a `Signer`) and `time`. The server and the offline ceremony tool enable it. The agent does not, so it never links the issuance code.
 
 - `kms` (off by default): cloud key-management service `Signer` adapter (`pki::kms`, #224): `KmsSigner` implementing `Signer` and `sign_x509` over a pluggable `KmsClient` trait with ECDSA fixed/DER normalisation and an in-memory test provider (`InMemoryKmsClient`), with no cloud SDK dependencies.
 
 - `pkcs11` (off by default): PKCS#11 / HSM `Signer` adapter (`pki::pkcs11`, #224): `Pkcs11Signer` implementing `Signer` and `sign_x509` over a pluggable `Pkcs11Provider` trait modelled on PKCS#11 slots, handles and `CKM_ECDSA_SHA384`/`CKM_EDDSA` mechanisms, plus an in-memory token simulator (`InMemoryPkcs11Provider`) for unit and SoftHSM-style integration tests without pulling unvetted FFI crates into default builds.
-
-- `local-ipc` (off by default): enables the read-only local diagnostic IPC wire types (`palisade_proto::local`) exchanged between the Windows agent service and the local admin CLI (#67, #220).
 
 ## Stability
 

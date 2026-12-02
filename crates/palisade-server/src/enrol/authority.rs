@@ -454,6 +454,24 @@ impl Authority {
         self.policy_kid.is_some()
     }
 
+    /// Signs a server command payload under `Domain::Command` with the
+    /// tenant's active signing key listed in the trust set (#62).
+    ///
+    /// # Errors
+    ///
+    /// [`AuthorityError`] if the payload fails validation or signing fails.
+    pub fn sign_command(
+        &self,
+        payload: &palisade_proto::comms::commands::CommandPayload,
+    ) -> Result<palisade_proto::comms::commands::CommandEnvelope, AuthorityError> {
+        palisade_proto::comms::commands::CommandEnvelope::sign(
+            payload,
+            &self.signer,
+            &[self.policy_kid],
+        )
+        .map_err(|e| err("signed command")(&e))
+    }
+
     /// The chain to send with a device certificate: the issuing CA.
     #[must_use]
     pub fn chain(&self) -> Vec<Vec<u8>> {

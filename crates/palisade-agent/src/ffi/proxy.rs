@@ -1,4 +1,4 @@
-//! Resolve the machine WinHTTP configuration or a policy-authorised PAC URL.
+//! Resolve WinHTTP routes and authenticate to configured forward proxies using SSPI.
 //! These calls run on a blocking worker and never alter process or system settings.
 #![allow(unsafe_code)]
 
@@ -14,6 +14,19 @@ use windows_sys::Win32::{
     },
     System::Memory::GlobalSize,
 };
+
+use windows_sys::Win32::Foundation::{
+    SEC_E_OK, SEC_I_COMPLETE_AND_CONTINUE, SEC_I_COMPLETE_NEEDED, SEC_I_CONTINUE_NEEDED,
+};
+use windows_sys::Win32::Security::{
+    Authentication::Identity::{
+        AcquireCredentialsHandleW, CompleteAuthToken, DeleteSecurityContext, FreeCredentialsHandle,
+        ISC_REQ_CONNECTION, InitializeSecurityContextW, SECBUFFER_TOKEN, SECBUFFER_VERSION,
+        SECPKG_CRED_OUTBOUND, SECURITY_NATIVE_DREP, SecBuffer, SecBufferDesc,
+    },
+    Credentials::SecHandle,
+};
+use zeroize::Zeroizing;
 
 struct Session(*mut c_void);
 
@@ -113,5 +126,131 @@ pub(crate) fn resolve(url: &str, pac_url: Option<&str>) -> io::Result<Option<(St
             info.string(info.0.lpszProxyBypass)?,
         ))),
         _ => Err(io::Error::other("unsupported WinHTTP proxy configuration")),
+    }
+}
+
+/// One outbound SSPI context, owned by one connection to an administrator's proxy.
+pub(crate) struct ProxySspi {
+    credentials: SecHandle,
+    context: Option<SecHandle>,
+    target: Vec<u16>,
+}
+
+impl ProxySspi {
+    pub(crate) fn new(package: &'static str, proxy_host: &str) -> io::Result<Self> {
+        let mut credentials = SecHandle::default();
+        let mut expiry = 0;
+        let package: Vec<_> = package.encode_utf16().chain(Some(0)).collect();
+        // SAFETY: package is terminated, output is writable, and null principal
+        // and auth data select the current service logon's existing credentials.
+        let status = unsafe {
+            AcquireCredentialsHandleW(
+                ptr::null(),
+                package.as_ptr(),
+                SECPKG_CRED_OUTBOUND,
+                ptr::null(),
+                ptr::null(),
+                None,
+                ptr::null(),
+                &raw mut credentials,
+                &raw mut expiry,
+            )
+        };
+        if status != SEC_E_OK {
+            return Err(io::Error::from_raw_os_error(status));
+        }
+        Ok(Self {
+            credentials,
+            context: None,
+            target: format!("HTTP/{proxy_host}")
+                .encode_utf16()
+                .chain(Some(0))
+                .collect(),
+        })
+    }
+
+    /// Advance this connection's opaque SSPI exchange. The flag marks local completion.
+    pub(crate) fn step(
+        &mut self,
+        mut challenge: Vec<u8>,
+    ) -> io::Result<(Zeroizing<Vec<u8>>, bool)> {
+        // Caller-owned output avoids handing any allocator-owned pointers across FFI.
+        const MAX_TOKEN: u32 = 65536;
+        let mut token = Zeroizing::new(vec![0; MAX_TOKEN as usize]);
+        let buffer = |bytes: &mut [u8]| -> io::Result<SecBuffer> {
+            Ok(SecBuffer {
+                cbBuffer: u32::try_from(bytes.len()).map_err(io::Error::other)?,
+                BufferType: SECBUFFER_TOKEN,
+                pvBuffer: bytes.as_mut_ptr().cast(),
+            })
+        };
+        let descriptor = |b: &mut SecBuffer| SecBufferDesc {
+            ulVersion: SECBUFFER_VERSION,
+            cBuffers: 1,
+            pBuffers: b,
+        };
+        let mut input = buffer(&mut challenge)?;
+        let input_desc = descriptor(&mut input);
+        let mut output = buffer(&mut token)?;
+        let mut output_desc = descriptor(&mut output);
+        let mut next = SecHandle::default();
+        let mut attrs = 0;
+        // SAFETY: handles belong exclusively to self; SPN and all buffer descriptors
+        // remain live for the call. Initial input/context are null. No delegation.
+        let status = unsafe {
+            InitializeSecurityContextW(
+                &raw const self.credentials,
+                self.context
+                    .as_ref()
+                    .map_or(ptr::null(), std::ptr::from_ref),
+                self.target.as_ptr(),
+                ISC_REQ_CONNECTION,
+                0,
+                SECURITY_NATIVE_DREP,
+                if challenge.is_empty() {
+                    ptr::null()
+                } else {
+                    &raw const input_desc
+                },
+                0,
+                &raw mut next,
+                &raw mut output_desc,
+                &raw mut attrs,
+                ptr::null_mut(),
+            )
+        };
+        if !matches!(
+            status,
+            SEC_E_OK | SEC_I_CONTINUE_NEEDED | SEC_I_COMPLETE_NEEDED | SEC_I_COMPLETE_AND_CONTINUE
+        ) {
+            return Err(io::Error::from_raw_os_error(status));
+        }
+        self.context = Some(next);
+        if matches!(status, SEC_I_COMPLETE_NEEDED | SEC_I_COMPLETE_AND_CONTINUE) {
+            // SAFETY: provider returned a valid context requiring completion and
+            // the original writable output token is still live.
+            let complete = unsafe { CompleteAuthToken(&raw const next, &raw const output_desc) };
+            if complete != SEC_E_OK {
+                return Err(io::Error::from_raw_os_error(complete));
+            }
+        }
+        if output.cbBuffer > MAX_TOKEN {
+            return Err(io::Error::other("SSPI output exceeds proxy token limit"));
+        }
+        token.truncate(output.cbBuffer as usize);
+        Ok((token, matches!(status, SEC_E_OK | SEC_I_COMPLETE_NEEDED)))
+    }
+}
+
+impl Drop for ProxySspi {
+    fn drop(&mut self) {
+        // SAFETY: release the unique initialized context before its outbound
+        // credential handle, including on failed handshakes and cancellation.
+        unsafe {
+            if let Some(context) = &self.context {
+                DeleteSecurityContext(context);
+            }
+            FreeCredentialsHandle(&raw const self.credentials);
+        }
     }
 }

@@ -1,4 +1,4 @@
-// Generated from agent.proto by generate.py.
+// Generated from agent.proto and fileid.proto by generate.py.
 impl Schema for super::grpc::Subscribe {
     const FIELDS: &'static [Field] = &[
         Field(1, None),
@@ -177,5 +177,46 @@ impl Schema for super::grpc::InventoryReceipt {
         Field(2, None),
         Field(3, None),
         Field(4, None),
+    ];
+}
+impl Schema for super::grpc::CommandRequest {
+    const FIELDS: &'static [Field] = &[
+    ];
+}
+impl Schema for super::grpc::CommandSignature {
+    const FIELDS: &'static [Field] = &[
+        Field(1, None),
+        Field(2, None),
+        Field(3, None),
+    ];
+}
+impl Schema for super::grpc::CommandEnvelope {
+    const FIELDS: &'static [Field] = &[
+        Field(1, None),
+        Field(2, Some(super::grpc::CommandSignature::FIELDS)),
+    ];
+}
+impl Schema for super::grpc::CommandBatch {
+    const FIELDS: &'static [Field] = &[
+        Field(1, Some(super::grpc::CommandEnvelope::FIELDS)),
+    ];
+}
+impl Schema for super::grpc::CommandAck {
+    const FIELDS: &'static [Field] = &[
+        Field(1, None),
+        Field(2, None),
+        Field(3, None),
+        Field(4, None),
+    ];
+}
+impl Schema for super::grpc::CommandAckBatch {
+    const FIELDS: &'static [Field] = &[
+        Field(1, Some(super::grpc::CommandAck::FIELDS)),
+    ];
+}
+impl Schema for super::grpc::CommandAckReceipt {
+    const FIELDS: &'static [Field] = &[
+        Field(1, None),
+        Field(2, None),
     ];
 }

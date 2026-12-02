@@ -28,9 +28,13 @@ pub mod deregister;
 pub mod enrol;
 pub mod events;
 pub mod identity;
+#[cfg(any(windows, test))]
+mod integrated_proxy;
 pub mod inventory;
 pub mod key_provider;
+pub mod network;
 mod push;
+pub mod relay;
 pub mod repo;
 mod rpc;
 pub mod subsystem;
@@ -416,6 +420,16 @@ fn context_with_environment(
         health: None,
         tenant_id: Some(identity.tenant),
         device_id: Some(identity.device),
+        tenant_id: Some(identity.tenant),
+        network_monitor: Some(Arc::new(network::PlatformNetworkMonitor::new(Arc::new(
+            crate::platform::StdEnvironment::for_check_in(),
+        )))),
+        command_replay: palisade_proto::comms::commands::CommandReplayCache::new(),
+        on_command: None,
+        deferred_policy: None,
+        pending_emergency_refresh: false,
+        pending_rapid_duration_s: None,
+        pending_force_checkin: false,
         current_leaf_der: identity.chain.first().cloned(),
         client_cert: Some(shared_cert),
         pending_key: identity.pending_key.clone(),
@@ -435,7 +449,6 @@ fn context_with_environment(
     })
 }
 
-#[cfg(any(windows, test))]
 async fn interface_nudges(
     mut changes: tokio::sync::watch::Receiver<()>,
     nudge: Arc<tokio::sync::Notify>,
@@ -465,19 +478,28 @@ pub async fn run(
 ) -> Round {
     ctx.inventory_worker = Some(tokio::task::JoinSet::new());
     let nudge = nudge.unwrap_or_default();
-    #[cfg(windows)]
     let mut interface_watch = tokio::task::JoinSet::new();
-    #[cfg(windows)]
-    match crate::ffi::network::Subscription::open() {
-        Ok((registration, changes)) => {
-            let nudge = nudge.clone();
-            let client = ctx.client.clone();
-            interface_watch.spawn(async move {
-                let _registration = registration;
-                interface_nudges(changes, nudge, || client.network_changed()).await;
-            });
+    if let Some(monitor) = ctx.network_monitor.clone() {
+        match monitor.subscribe() {
+            Ok(subscription) => {
+                let nudge = nudge.clone();
+                let client = ctx.client.clone();
+                interface_watch.spawn(async move {
+                    let network::NetworkSubscription { changes, .. } = subscription;
+                    interface_nudges(changes, nudge, || {
+                        let location = monitor.location();
+                        tracing::info!(
+                            event = "comms.network_changed",
+                            network_location = location.as_str(),
+                            "network interface changed; re-evaluating endpoints and checking in"
+                        );
+                        client.network_changed();
+                    })
+                    .await;
+                });
+            }
+            Err(error) => tracing::warn!(%error, "interface-change notifications unavailable"),
         }
-        Err(error) => tracing::warn!(%error, "interface-change notifications unavailable"),
     }
     tokio::pin!(stop);
     let mut interval = checkin::DEFAULT_INTERVAL;
@@ -506,8 +528,17 @@ pub async fn run(
                 stream_trust = wanted;
             }
         }
+        if let Some(duration_s) = ctx.pending_rapid_duration_s.take() {
+            rapid_until = Some(
+                tokio::time::Instant::now() + std::time::Duration::from_secs(u64::from(duration_s)),
+            );
+        }
         if rapid.swap(false, std::sync::atomic::Ordering::AcqRel) {
             rapid_until = Some(tokio::time::Instant::now() + std::time::Duration::from_secs(300));
+        }
+        if ctx.pending_force_checkin {
+            ctx.pending_force_checkin = false;
+            nudge.notify_one();
         }
 
         let wait = match &round {

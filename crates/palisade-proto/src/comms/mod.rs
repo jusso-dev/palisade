@@ -67,6 +67,7 @@
 //! (#64).
 
 pub mod code;
+pub mod commands;
 pub mod compression;
 #[cfg(feature = "grpc")]
 mod strict;
@@ -83,6 +84,21 @@ pub mod grpc {
     include!(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/grpc/palisade.agent.v1.rs"
+    ));
+}
+/// Generated `fileid.v1` protobuf wire messages (`grpc/fileid.proto`, #55/#62).
+#[cfg(feature = "local-ipc")]
+#[allow(
+    missing_docs,
+    clippy::all,
+    clippy::pedantic,
+    clippy::nursery,
+    clippy::unwrap_used
+)]
+pub mod fileid_pb {
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/grpc/palisade.fileid.v1.rs"
     ));
 }
 

@@ -1,21 +1,30 @@
 //! Machine WinHTTP/PAC results are destination-specific and credential-free.
 #[cfg(windows)]
 use super::transport::Endpoint;
-use super::transport::{Proxy, TransportError, bypasses};
+use super::transport::{Proxy, TransportError};
 
 fn choose(
     host: &str,
     proxy_list: &str,
     bypass_list: &str,
 ) -> Result<Option<Proxy>, TransportError> {
-    let entries: Vec<String> = bypass_list
+    // Machine bypass entries are exact names or leading wildcards. NO_PROXY
+    // has different suffix rules and is applied separately by the transport.
+    let host = host.to_ascii_lowercase();
+    let bypass = bypass_list
         .split(|c: char| c == ';' || c.is_ascii_whitespace())
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-        .collect();
-    if (entries.iter().any(|s| s.eq_ignore_ascii_case("<local>")) && !host.contains(['.', ':']))
-        || bypasses(&entries, host)
-    {
+        .filter(|entry| !entry.is_empty())
+        .any(|entry| {
+            let entry = entry.to_ascii_lowercase();
+            if entry == "<local>" {
+                !host.contains(['.', ':'])
+            } else if let Some(suffix) = entry.strip_prefix('*') {
+                host.ends_with(suffix)
+            } else {
+                host == entry
+            }
+        });
+    if bypass {
         return Ok(None);
     }
     let mut general = None;
@@ -132,6 +141,16 @@ mod tests {
         );
         assert!(choose("printer", list, "<local>").unwrap().is_none());
         assert!(choose("host.test", list, "*.test").unwrap().is_none());
+        assert!(
+            choose("dept-server.corp", list, "*Server.CORP")
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            choose("child.server.corp", list, "server.corp")
+                .unwrap()
+                .is_some()
+        );
         assert_eq!(choose("host", "proxy.corp", "").unwrap().unwrap().port, 80);
         assert!(choose("host", "https://other:443", "").is_err());
         assert!(choose("host", "a@b:80", "").is_err());

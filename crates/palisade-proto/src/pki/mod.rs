@@ -123,6 +123,10 @@ pub enum Domain {
     /// A signed event hash-chain initialisation or reset attestation (#63, #220).
     /// Signed by a device key ([`leaf_key::LeafKey`]), never by a key in a [`Signer`].
     ChainReset,
+    /// A signed server command envelope (#62). Signed by `policy-signing` keys
+    /// under a distinct domain prefix so a policy bundle signature can never
+    /// verify as a command and vice versa.
+    Command,
 }
 
 impl Domain {
@@ -139,6 +143,7 @@ impl Domain {
         Self::OfflineScan,
         Self::BootstrapConfig,
         Self::ChainReset,
+        Self::Command,
     ];
 
     /// The domain-separation prefix, including its terminating NUL byte.
@@ -156,6 +161,7 @@ impl Domain {
             Self::OfflineScan => b"palisade-offline-scan-v1\0",
             Self::BootstrapConfig => b"palisade-bootstrap-config-v1\0",
             Self::ChainReset => b"palisade-chain-reset-v1\0",
+            Self::Command => b"palisade-command-v1\0",
         }
     }
 
@@ -174,6 +180,7 @@ impl Domain {
             Self::OfflineScan => "palisade-offline-scan-v1",
             Self::BootstrapConfig => "palisade-bootstrap-config-v1",
             Self::ChainReset => "palisade-chain-reset-v1",
+            Self::Command => "palisade-command-v1",
         }
     }
 
@@ -186,7 +193,7 @@ impl Domain {
             (self, purpose),
             (Self::TrustSet, KeyPurpose::RootCa | KeyPurpose::TrustSet)
                 | (
-                    Self::Policy | Self::BootstrapConfig,
+                    Self::Policy | Self::BootstrapConfig | Self::Command,
                     KeyPurpose::PolicySigning
                 )
                 | (Self::Unlock | Self::Release, KeyPurpose::UnlockToken)
