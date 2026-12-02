@@ -125,11 +125,18 @@ async fn scoped_group_enforcement_commits_the_signed_bundle_and_override_once() 
         replaced_by: None,
     });
     let mut draft = json!({"schema_version":"1.0.0","policy":{"id":uid(60),"name":"Pilot","revision":3,"mode":"audit",
-        "rule_sets":[uid(61)],"metadata":{"tags":["pilot"]}},
+        "rule_sets":[uid(61), uid(63)],"metadata":{"tags":["pilot"]}},
         "rule_sets":[{"id":uid(61),"name":"Protected","kind":"blocklist","mandatory":true,"read_only":true,
         "rules":[{"id":uid(62),"name":"Deny control","object_types":["executable"],
         "match":{"criterion":{"field":"hash.sha256","operator":"equals","values":["ff".repeat(32)]}},
-        "action":{"type":"deny"}}]}]});
+        "action":{"type":"deny"}}]},
+        {"id":uid(63),"name":"Reviewed","kind":"allowlist",
+         "rules":[{"id":uid(64),"name":"Reviewed updater","object_types":["executable"],
+         "metadata":{"approved_by":"reviewer"},
+         "match":{"all":[
+            {"criterion":{"field":"hash.sha256","operator":"equals","values":["dd".repeat(32)]}},
+            {"criterion":{"field":"parent.file_name","operator":"equals","values":["suite-updater.exe"]}}
+         ]},"action":{"type":"allow"}}]}]});
     dev.publish_input(draft.to_string().as_bytes()).unwrap();
     let base = dev.store.published(tenant, group).unwrap();
     let pg = PgEnrolStore::new(db.clone());
@@ -269,6 +276,15 @@ async fn scoped_group_enforcement_commits_the_signed_bundle_and_override_once() 
         *changed.pointer_mut(pointer).unwrap() = value;
         assert!(!submit(alice, &changed).await.0.is_success());
     }
+    // A publish grant and copied review metadata cannot authorize new rule text.
+    let mut edited = body.clone();
+    edited["draft"]["rule_sets"][1]["rules"][0]["match"]["all"][1]["criterion"]["values"] =
+        json!(["another-updater.exe"]);
+    assert_eq!(
+        submit(alice, &edited).await.0,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    assert_eq!(pg.published(tenant, group).await.unwrap().unwrap(), base);
     clock
         .0
         .store(now.unix_micros() + 15 * 86_400_000_000, Ordering::SeqCst);

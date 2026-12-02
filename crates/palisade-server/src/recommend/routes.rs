@@ -546,9 +546,7 @@ fn empty_baseline_policy() -> Result<ValidatedPolicy, String> {
 }
 
 fn actor_of(caller: Option<&Extension<VerifiedToken>>, headers: &HeaderMap) -> String {
-    if let Some(Extension(token)) = caller
-        && !token.created_by.trim().is_empty()
-    {
+    if let Some(Extension(token)) = caller {
         return token.created_by.clone();
     }
     headers
@@ -664,14 +662,9 @@ async fn run_recommendations(
     body: Option<axum::Json<RunRequest>>,
 ) -> Response {
     let req = body.map(|axum::Json(r)| r).unwrap_or_default();
-    let profile = if let Some(group) = req.target_group {
-        match s.store.group_profile(s.tenant, group).await {
-            Ok(Some(p)) => p,
-            Ok(None) => GroupProfile::default(),
-            Err(e) => return store_err(e),
-        }
-    } else {
-        GroupProfile::default()
+    let profile = match destination_profile(&s, req.target_group).await {
+        Ok(p) => p,
+        Err(e) => return store_err(e),
     };
     let mut cfg = profile.config;
     if let Some(pref_str) = req.preference.as_deref() {
@@ -892,18 +885,24 @@ async fn check_malicious_for_approve(
     Ok(())
 }
 
-async fn guardrail_settings_for_item(
+// Unqualified and legacy proposals use the same group as published_policy.
+async fn destination_profile(
     s: &DevRecommendations,
-    item: &Item,
-) -> Result<Settings, Box<Response>> {
-    let Some(group) = item.destination.group else {
-        return Ok(Settings::default());
+    group: Option<Uuid7>,
+) -> Result<GroupProfile, StoreError> {
+    let Some(destination) = group.or(s.default_group) else {
+        return Ok(GroupProfile::default());
     };
-    match s.store.group_profile(s.tenant, group).await {
-        Ok(Some(p)) => Ok(p.guardrails),
-        Ok(None) => Ok(Settings::default()),
-        Err(e) => Err(Box::new(store_err(e))),
+    let mut profile = s
+        .store
+        .group_profile(s.tenant, destination)
+        .await?
+        .unwrap_or_default();
+    // An unscoped run still generates with its original selection settings.
+    if group.is_none() {
+        profile.config = Config::default();
     }
+    Ok(profile)
 }
 
 async fn act_on_recommendation(
@@ -933,9 +932,9 @@ async fn act_on_recommendation(
     };
     let now = s.clock.now();
     let original_group = item.destination.group;
-    let mut settings = match guardrail_settings_for_item(&s, &item).await {
-        Ok(v) => v,
-        Err(resp) => return *resp,
+    let mut settings = match destination_profile(&s, item.destination.group).await {
+        Ok(p) => p.guardrails,
+        Err(e) => return store_err(e),
     };
     let mut entries = Vec::new();
     if req.rule_name.is_some() || review_by.is_some() || req.destination.is_some() {
@@ -952,9 +951,9 @@ async fn act_on_recommendation(
         }
     }
     if matches!(action, Action::Approve) && item.destination.group != original_group {
-        let target = match guardrail_settings_for_item(&s, &item).await {
-            Ok(v) => v,
-            Err(resp) => return *resp,
+        let target = match destination_profile(&s, item.destination.group).await {
+            Ok(p) => p.guardrails,
+            Err(e) => return store_err(e),
         };
         // Moving a proposal must satisfy both groups' approval requirements.
         settings.blocked_parents.extend(target.blocked_parents);
@@ -1137,14 +1136,9 @@ async fn investigate_recommendation(
     State(s): State<DevRecommendations>,
     axum::Json(req): axum::Json<InvestigateRequest>,
 ) -> Response {
-    let profile = if let Some(group) = req.target_group {
-        match s.store.group_profile(s.tenant, group).await {
-            Ok(Some(p)) => p,
-            Ok(None) => GroupProfile::default(),
-            Err(e) => return store_err(e),
-        }
-    } else {
-        GroupProfile::default()
+    let profile = match destination_profile(&s, req.target_group).await {
+        Ok(p) => p,
+        Err(e) => return store_err(e),
     };
     let mut cfg = profile.config;
     if let Some(pref_str) = req.preference.as_deref() {
@@ -1404,8 +1398,8 @@ async fn bulk_act_route(
                 continue;
             }
         };
-        let settings = match guardrail_settings_for_item(&s, &item).await {
-            Ok(v) => v,
+        let settings = match destination_profile(&s, item.destination.group).await {
+            Ok(p) => p.guardrails,
             Err(_) => {
                 results.push(json!({
                     "id": id,
@@ -2093,6 +2087,19 @@ mod tests {
                 ts(),
             )
             .unwrap();
+        let unattributed = tokens
+            .issue(
+                CreateTokenRequest {
+                    tenant,
+                    env: "dev".into(),
+                    description: "unattributed writer".into(),
+                    scopes: vec!["recommend:write".into()],
+                    expires_at: None,
+                    created_by: String::new(),
+                },
+                ts(),
+            )
+            .unwrap();
         let app = state.clone().admin_routes(tokens);
 
         // Unauthenticated fails with 401.
@@ -2191,6 +2198,35 @@ mod tests {
         let id1 = items[0]["id"].as_str().unwrap().to_owned();
         let id2 = items[1]["id"].as_str().unwrap().to_owned();
 
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/v1/recommendations/{id1}/act"))
+                    .header(
+                        "authorization",
+                        format!("Bearer {}", unattributed.token.expose()),
+                    )
+                    .header("x-palisade-actor", "reviewer")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"action":"approve"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        assert!(
+            state
+                .store
+                .item(tenant, id1.parse().unwrap())
+                .await
+                .unwrap()
+                .unwrap()
+                .approvals
+                .is_empty()
+        );
+
         // Single-item investigation endpoint returns trust comparisons + simulation.
         let inv = app
             .clone()
@@ -2287,6 +2323,7 @@ mod tests {
 
         // Bulk accept approves both items under authenticated actor `sec-ops`.
         let bulk = app
+            .clone()
             .oneshot(
                 Request::builder()
                     .method("POST")
@@ -2314,5 +2351,47 @@ mod tests {
         assert_eq!(rows.len(), 2);
         assert!(rows.iter().all(|r| r["status"] == 200));
         assert!(rows.iter().all(|r| r["item"]["status"] == "approved"));
+        // The editor accepts destination metadata only. Moving one approved item
+        // reopens it without changing the sibling approved in the same batch.
+        let edit = |body: serde_json::Value| {
+            app.clone().oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/v1/recommendations/{id1}/edit"))
+                    .header(
+                        "authorization",
+                        format!("Bearer {}", write_tok.token.expose()),
+                    )
+                    .header("content-type", "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+        };
+        let before: Item = serde_json::from_value(rows[0]["item"].clone()).unwrap();
+        assert_eq!(
+            edit(json!({"rules": before.rules})).await.unwrap().status(),
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+        assert_eq!(
+            state.store.item(tenant, before.id).await.unwrap(),
+            Some(before.clone())
+        );
+        let moved = Destination {
+            group: Some(uuid(78)),
+            ..before.destination
+        };
+        assert_eq!(
+            edit(json!({"destination": moved})).await.unwrap().status(),
+            StatusCode::OK
+        );
+        let current = state.store.item(tenant, before.id).await.unwrap().unwrap();
+        assert_eq!(current.status, Status::Proposed);
+        assert!(current.approvals.is_empty());
+        assert!(current.simulation.is_none());
+        let sibling: Item = serde_json::from_value(rows[1]["item"].clone()).unwrap();
+        assert_eq!(
+            state.store.item(tenant, sibling.id).await.unwrap(),
+            Some(sibling)
+        );
     }
 }

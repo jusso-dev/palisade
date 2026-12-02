@@ -1058,7 +1058,13 @@ async fn review_for(
         global: false,
         devices: w.devices.len(),
     };
-    let settings = guard::Settings::default();
+    let settings = s
+        .review
+        .group_profile(s.tenant, s.group)
+        .await
+        .map_err(|e| Box::new(internal("the review profile could not be read", &e)))?
+        .unwrap_or_default()
+        .guardrails;
     let mut checked = Vec::new();
     for rec in &recs {
         let simulation = w.policy.as_ref().and_then(|(p, library)| {
@@ -1100,7 +1106,7 @@ async fn review_for(
         .await
         .map_err(|e| Box::new(internal("the review items could not be read", &e)))?;
     let run = new();
-    let intake = review::intake(&existing, &checked, run, now, &mut new);
+    let intake = review::intake_with_settings(&existing, &checked, run, now, &settings, &mut new);
     if !intake.destination_conflicts.is_empty() {
         return Err(Box::new(problem(
             StatusCode::CONFLICT,

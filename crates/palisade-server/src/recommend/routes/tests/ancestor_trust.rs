@@ -3,15 +3,17 @@ use every_recommendation::post;
 
 #[tokio::test]
 async fn g003_checks_current_destination_on_approval_and_scheduled_intake() {
-    for (identity, blocked_name) in [
-        (Identity::ParentContext, "fleet-updater.exe"),
-        (Identity::GrandparentContext, "suite-updater.exe"),
+    for (identity, blocked_name, implicit) in [
+        (Identity::ParentContext, "fleet-updater.exe", false),
+        (Identity::GrandparentContext, "suite-updater.exe", false),
+        (Identity::ParentContext, "fleet-updater.exe", true),
     ] {
         let tenant = TenantId(uuid(1));
         let host = HostId(uuid(2));
         let group = uuid(3);
         let moved_group = uuid(4);
-        let state = dev_state(tenant, Arc::default());
+        let mut state = dev_state(tenant, Arc::default());
+        state.default_group = Some(group);
         let app = state.clone().routes();
         let mut event = make_exec(
             tenant,
@@ -51,7 +53,20 @@ async fn g003_checks_current_destination_on_approval_and_scheduled_intake() {
             .unwrap();
         let run = post(&app, "run", json!({"target_group": group})).await;
         assert_eq!(run["generated"], 1, "{run}");
-        let item: Item = serde_json::from_value(run["stored_items"][0].clone()).unwrap();
+        let mut item: Item = serde_json::from_value(run["stored_items"][0].clone()).unwrap();
+        if implicit {
+            let destination = Destination {
+                group: None,
+                ..item.destination.clone()
+            };
+            let edited = post(
+                &app,
+                &format!("{}/edit", item.id),
+                json!({"destination": destination}),
+            )
+            .await;
+            item = serde_json::from_value(edited["item"].clone()).unwrap();
+        }
         assert_eq!(item.identity, identity);
         assert!(
             item.guardrails
@@ -119,6 +134,23 @@ async fn g003_checks_current_destination_on_approval_and_scheduled_intake() {
                 .contains("G003")
         );
 
+        if implicit {
+            // The default destination's policy and guardrails apply. The unscoped
+            // investigation still uses its original hash-first recommendation settings.
+            let investigated = post(
+                &app,
+                "investigate",
+                json!({"target": {
+                    "kind": "file", "sha256": "ab".repeat(32)
+                }}),
+            )
+            .await;
+            assert_eq!(
+                investigated["result"]["recommendations"][0]["chosen"]["identity"],
+                "hash"
+            );
+            continue;
+        }
         let outcome = state.run_scheduled_if_due(group).await.unwrap().unwrap();
         assert_eq!(outcome.auto_applied, 0);
         let pending = state.store.item(tenant, item.id).await.unwrap().unwrap();

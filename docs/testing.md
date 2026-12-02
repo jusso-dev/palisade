@@ -1329,8 +1329,26 @@ hash criteria must use exact SHA-256 values.
 G003 can identify a hash-pinned ancestor by name when the event records its
 image path. A hash alone has no executable name. The approval endpoint checks
 the current rule and stored findings. New process observations enter the
-guardrail evaluation on the next recommendation run. Manual policy authoring,
-library fragments and general policy imports still need shared lint integration.
+guardrail evaluation on the next recommendation run. Inbox intake uses the
+destination group's profile. Recommendation runs, investigations and approvals
+check the configured default group's guardrails when the destination is omitted.
+
+The review library checks authored rule replacements for G003 and clears prior
+approvals. Safe ancestor trust still requires a human approval. Moving an
+approved item reopens review and clears its destination-specific replay. An
+older ancestor proposal with an approved status and no human approval record
+cannot enter a draft. The authenticated recommendation edit endpoint accepts
+rule names, review dates and destinations only. Approval on the authenticated
+API requires a reviewer identity on the verified token.
+
+The production group Enforce endpoint requires a tenant or destination-group
+publish grant and readiness evidence bound to the signed base. It preserves
+reviewed rules and rejects changes to their matching criteria. The agent's
+`pal policy import` activates a bundle under its signature, target and rollback
+checks. Governance metadata travels as a digest. Neither path receives new
+rule text for scoped approval. The raw JSON/CBOR publisher is confined to
+the loopback development server. A production writer for general policy imports
+and authored rules, including library fragment resolution, remains open.
 
 The public inventory leaves positive pilot acceptance open. Measuring it needs
 recorded execution events, group and device membership, observation dates,
@@ -1342,7 +1360,7 @@ the pilot must also contain more eligible items than the configured budget.
 
 | Issue #75 requirement | Current implementation and remaining work |
 | --- | --- |
-| Guardrails at every rule origin | Recommendation runs, inbox proposals and baseline imports use the server checker. Policy analysis and learning have their own safety checks. A shared guardrail entry point for manual authoring, general policy import, learning promotion and CLI lint remains open. |
+| Guardrails at every rule origin | Recommendation runs, inbox proposals and baseline imports use the server checker. Policy analysis and learning have their own safety checks. Authored edits in the review library use the G003 checker. Production authoring and general import intake, learning promotion and CLI lint remain open. |
 | G001–G004 | G001 checks known writable paths, supplied scanner directories and sighting ACLs. The MachineKeys directory depends on scanner input. G002 checks wildcard depth, roots, share trust and volume type. G004 checks weak name identities. G003 checks proposed parent and grandparent image names against the group’s configured launcher list and checks recorded ancestor paths at intake. Its severity floor is Block. The proposed trusted-launcher exception registry remains open. |
 | G005–G010 | G005/G005b support tenant broad-trust and restricted publisher lists. The restricted list defaults to empty. G006 checks masquerade scores. Advisory reputation and the unsigned, single-device unknown-reputation warning remain open. G007 checks policy denies and replay overrides. G008 checks repository over-match. G009 rejects weak hashes. G010 uses a configured publisher list and needs revoked-leaf and timestamp-aware expiry evidence. |
 | G011–G014 and custom predicates | Driver path, excessive scope, low evidence and developer artifact checks have fixtures. G013 also accepts administrative assertions. Organisation-defined predicates remain open. |

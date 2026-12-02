@@ -548,6 +548,60 @@ fn enrolled_cache_migrates_both_generations_and_authenticates_the_detached_signa
 }
 
 #[test]
+fn offline_import_preserves_signed_reviewed_ancestor_rules_for_this_target() {
+    use palisade_policy::model::{Criterion, Field, Match, Metadata, Operator};
+
+    let dir = TempDir::new("reviewed-ancestor");
+    let (cache, _) = started(dir.path());
+    let mut policy = doc(0);
+    let rule = &mut policy.rule_sets[0].rules[0];
+    rule.match_ = Match::All(vec![
+        rule.match_.clone(),
+        Match::Criterion(Criterion::new(
+            Field::ParentFileName,
+            Operator::Equals,
+            ["suite-updater.exe"],
+        )),
+    ]);
+    rule.metadata = Metadata {
+        approved_by: Some("reviewer".into()),
+        ..Default::default()
+    }
+    .into();
+    let reviewed_id = rule.id;
+    let reviewed_match = rule.match_.clone();
+    let path = dir.path().join("reviewed.bundle");
+    let bytes = bundle_for(TargetScope::Device(uuid(2)), 1, policy.clone())
+        .to_bytes()
+        .unwrap();
+    fs::write(&path, sign(&bytes)).unwrap();
+    crate::admin::policy_import(&path, &cache, ts(T0)).unwrap();
+
+    let wrong_target = bundle_for(TargetScope::Device(uuid(3)), 2, policy.clone())
+        .to_bytes()
+        .unwrap();
+    let untrusted = bundle_for(TargetScope::Device(uuid(2)), 2, policy)
+        .to_bytes()
+        .unwrap();
+    for rejected in [sign(&wrong_target), sign_with(&untrusted, keys().unlisted)] {
+        fs::write(&path, rejected).unwrap();
+        assert!(crate::admin::policy_import(&path, &cache, ts(T0)).is_err());
+        assert_eq!(cache.current().policy_version(), 1);
+    }
+    assert!(
+        cache
+            .current()
+            .policy()
+            .policy()
+            .document()
+            .rule_sets
+            .iter()
+            .flat_map(|set| &set.rules)
+            .any(|rule| rule.id == reviewed_id && rule.match_ == reviewed_match)
+    );
+}
+
+#[test]
 fn live_reverification_observes_an_administrative_import() {
     let dir = TempDir::new("import-shared-store");
     let (service, _) = started(dir.path());

@@ -997,7 +997,7 @@ fn path_value(
     }
 }
 
-fn dedup(mut v: Vec<GuardrailResult>) -> Vec<GuardrailResult> {
+pub(super) fn dedup(mut v: Vec<GuardrailResult>) -> Vec<GuardrailResult> {
     v.sort_by(|a, b| (a.id, &a.custom_id, &a.message).cmp(&(b.id, &b.custom_id, &b.message)));
     v.dedup();
     v

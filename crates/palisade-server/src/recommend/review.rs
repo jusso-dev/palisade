@@ -788,6 +788,14 @@ pub fn edit_metadata(
     if let Some(dest) = destination {
         if dest != item.destination {
             item.approvals.clear();
+            item.simulation = None;
+            if item.status == Status::Approved {
+                item.status = if item.has_reviewer_hold() || item.worst() == Some(Severity::Hold) {
+                    Status::Held
+                } else {
+                    Status::Proposed
+                };
+            }
         }
         item.destination = dest;
     }
@@ -817,6 +825,33 @@ pub fn edit(
     actor: &str,
     now: Timestamp,
 ) -> Result<AuditEntry, ReviewError> {
+    edit_with_settings(
+        item,
+        rules,
+        guardrails,
+        simulation,
+        actor,
+        now,
+        &Settings::default(),
+    )
+}
+
+/// Replaces authored proposal rules using the destination's guardrail settings.
+/// The caller supplies evidence and replay findings for the edit. The review
+/// operation also checks the rule text itself for G003 before recording it.
+///
+/// # Errors
+///
+/// Returns the same transition and actor errors as [`edit`].
+pub fn edit_with_settings(
+    item: &mut Item,
+    rules: Vec<Rule>,
+    mut guardrails: Vec<GuardrailResult>,
+    simulation: Option<Simulation>,
+    actor: &str,
+    now: Timestamp,
+    settings: &Settings,
+) -> Result<AuditEntry, ReviewError> {
     check_actor(actor)?;
     let from = item.status;
     if !matches!(from, Status::Proposed | Status::Held | Status::Approved) {
@@ -827,11 +862,16 @@ pub fn edit(
     }
     item.reviewer_hold = Some(item.has_reviewer_hold());
     item.generated_explanation = None;
+    guardrails.extend(
+        rules
+            .iter()
+            .flat_map(|rule| guard::check_ancestor_rule(rule, settings)),
+    );
     item.rules = rules;
-    item.guardrails = guardrails;
+    item.guardrails = guard::dedup(guardrails);
     item.simulation = simulation;
     item.approvals.clear();
-    item.status = if item.has_reviewer_hold() || item.worst() == Some(Severity::Hold) {
+    item.status = if item.needs_dual_approval(settings) || item.worst() == Some(Severity::Hold) {
         Status::Held
     } else {
         Status::Proposed
@@ -945,6 +985,12 @@ fn apply_approved(
         }
         if let Some(e) = blocked(i) {
             return Err(e);
+        }
+        // Older destination edits could leave an approved status after clearing approvals.
+        if trusts_ancestor(i) && !i.approvals.iter().any(|a| check_actor(&a.actor).is_ok()) {
+            return Err(ReviewError::Items(
+                "parent or grandparent trust requires manual review".to_owned(),
+            ));
         }
         if let Some(id) = i.destination.allowlist {
             allowlists.extend(i.rules.iter().map(|rule| (rule.id, id)));

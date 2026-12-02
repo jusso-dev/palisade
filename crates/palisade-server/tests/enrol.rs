@@ -2588,6 +2588,28 @@ async fn the_inbox_lists_unhandled_applications_and_approval_goes_through_review
     );
     assert_eq!(row["item"]["ticket_request"]["delivery"], "unavailable");
 
+    // Triage links this proposal to review with the destination group's findings.
+    use palisade_server::recommend::{
+        GroupProfile,
+        guard::{GuardId, Severity},
+        review::store::ReviewStore as _,
+    };
+    let mut profile = GroupProfile::default();
+    profile.guardrails.min_devices = 3;
+    profile
+        .guardrails
+        .set_severity(GuardId::LowEvidence, Severity::Block)
+        .unwrap();
+    env.dev
+        .review
+        .save_group_profile(
+            tenant,
+            palisade_server::enrol::dev::DEV_GROUP.parse().unwrap(),
+            profile,
+        )
+        .await
+        .unwrap();
+
     // Assign, then approve: a review item is made and linked, no rule added.
     let r = send(
         admin(),
@@ -2630,6 +2652,14 @@ async fn the_inbox_lists_unhandled_applications_and_approval_goes_through_review
     let linked = v["review_items"].as_array().unwrap();
     assert_eq!(linked.len(), 1, "{v}");
     assert_eq!(linked[0]["files"], serde_json::json!([unknown]));
+    assert!(
+        linked[0]["guardrails"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|g| g["id"] == "low_evidence" && g["severity"] == "block"),
+        "{v}"
+    );
     assert!(
         ["proposed", "held"].contains(&linked[0]["status"].as_str().unwrap()),
         "{v}"

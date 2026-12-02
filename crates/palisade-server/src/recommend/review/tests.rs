@@ -728,6 +728,72 @@ fn edited_rules_and_historical_replays_are_checked_before_auto_apply() {
 }
 
 #[test]
+fn authored_ancestor_edits_record_g003_and_require_fresh_manual_approval() {
+    use palisade_policy::model::Criterion;
+
+    let mut item = items(vec![]).remove(0);
+    act(&mut item, Action::Approve, "first reviewer", None, at(19)).unwrap();
+    let original = item.rules.clone();
+    let mut settings = Settings::default();
+    settings.blocked_parents.insert("fleet-launcher.exe".into());
+
+    for (field, name, blocked) in [
+        (Field::ParentFileName, "fleet-launcher.exe", true),
+        (Field::GrandparentFileName, "suite-updater.exe", false),
+    ] {
+        let mut rules = original.clone();
+        rules[0].match_ = Match::All(vec![
+            rules[0].match_.clone(),
+            Match::Criterion(Criterion::new(field, Operator::Equals, [name])),
+        ]);
+        let audit = edit_with_settings(
+            &mut item,
+            rules,
+            vec![],
+            Some(clean()),
+            "editor",
+            at(20),
+            &settings,
+        )
+        .unwrap();
+        assert_eq!(item.status, Status::Proposed);
+        assert!(item.approvals.is_empty());
+        assert_eq!(audit.guardrails.contains(&"G003:block".to_owned()), blocked);
+        assert!(auto_approve(&mut item, at(21)).is_err());
+
+        let approved = act_with_settings(
+            &mut item,
+            Action::Approve,
+            "reviewer",
+            None,
+            at(22),
+            &settings,
+        );
+        if blocked {
+            assert_eq!(approved, Err(ReviewError::Blocked(vec!["G003".into()])));
+        } else {
+            assert_eq!(approved.unwrap().to, Status::Approved);
+            assert_eq!(item.approvals[0].actor, "reviewer");
+            let mut legacy = item.clone();
+            legacy.approvals.clear();
+            assert!(
+                matches!(apply(&doc(), &mut [legacy], "publisher", at(23), &mut ids()),
+                Err(ReviewError::Items(reason)) if reason.contains("manual review"))
+            );
+            apply(
+                &doc(),
+                std::slice::from_mut(&mut item),
+                "publisher",
+                at(23),
+                &mut ids(),
+            )
+            .unwrap();
+            assert_eq!(item.status, Status::Applied);
+        }
+    }
+}
+
+#[test]
 fn stale_publisher_proposals_with_ancestor_trust_stay_out_of_auto_apply() {
     use palisade_policy::model::Criterion;
     let mut pending = items(vec![]);
