@@ -11,5 +11,6 @@ Appears at: `/policy/settings/inventory`.
 | Field | Type | Required | Default | Constraints | Since | Description |
 |---|---|---|---|---|---|---|
 | `scan_cluster_shared_volumes` | boolean | no | `false` |  | 1.0.0 | Include Hyper-V Cluster Shared Volumes (CSV, classified as `OtherFixed`) during inventory scans (#68). Disabled by default so Hyper-V failover clusters are not disturbed unless explicitly opted in. |
+| `scan_priority` | [`ScanPriority`](types.md#scanpriority) | no | `"low"` |  | 1.0.0 | Initial scan priority. All levels follow the same foreground pauses and CPU and I/O caps. |
 
 Unknown fields are rejected.

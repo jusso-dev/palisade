@@ -1086,12 +1086,28 @@ Keep reports outside the measured volume where possible. Run native 64-bit Pytho
    the checkpoint after reboot leaves recovery unverified. Keep both timed legs and
    reboot downtime separate from fresh-scan timing.
 
-At `73b55b806` the installed host attaches the live resource governor. The fallback
-`PacedThrottle` reads `ScanPriority` only when that governor is absent. The installed
-configuration exposes no effective high-priority selector. The 15-minute trial remains
-blocked until the installed path can apply and report high priority. Once available,
-repeat the fresh, uninterrupted service trial on the same image and cache condition,
-with the applied priority and budgets recorded.
+5. Repeat the fresh, uninterrupted service trial with a signed policy containing
+   `policy.settings.inventory.scan_priority: high`. The accepted values are
+   `low` (default), `normal` and `high`. They request minimum waits of 20, 2 and 0 ms
+   before each initial listing page. Every level uses Windows background thread mode,
+   the same foreground pauses and the configured CPU and I/O caps. A binding cap can
+   make all three levels take the same time.
+
+   Stage the policy through the normal provisioning path on the restored image before
+   timing. Retain the service's `initial scan priority applied` records for the measured
+   volume, including priority, policy version and page wait. A live policy update takes
+   effect at the next page admission. If the run starts at low and later switches to
+   high, report mixed-priority timing and repeat for a full high-priority result.
+   Keep the image, file-cache condition, budgets and foreground workload matched.
+
+The platform-independent regression test signs and activates four policies during one
+running baseline. Its synthetic volume times nine page admissions per setting with a
+monotonic clock. Directory-only pages isolate scheduling from hashing and disk latency.
+Reproduce the measurement with:
+
+```sh
+cargo test --locked -p palisade-agent --lib signed_priority_changes_page_admission -- --nocapture
+```
 
 #### Portable measurement
 

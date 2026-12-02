@@ -632,6 +632,16 @@ Where a rule came from.
 | `api` | Created through the API (#15). |
 | `approval_request` | From an approved user request (#11). |
 
+## ScanPriority
+
+Cooperative scheduling of initial inventory pages within the resource budgets.
+
+| Value | Meaning |
+|---|---|
+| `low` | Yield for at least 20 ms before each listing page. |
+| `normal` | Yield for at least 2 ms before each listing page. |
+| `high` | Start the next page as soon as the resource governor permits. |
+
 ## SchemaVersion
 
 A semantic version MAJOR.MINOR.PATCH, without pre-release or build suffixes.

@@ -48,6 +48,7 @@ use arc_swap::ArcSwap;
 
 mod crash;
 mod explain_pid;
+mod inventory_priority;
 
 // ---------------------------------------------------------------------------
 // Fixtures

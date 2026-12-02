@@ -2137,6 +2137,11 @@
           "default": false,
           "description": "Include Hyper-V Cluster Shared Volumes (CSV, classified as `OtherFixed`)\nduring inventory scans (#68). Disabled by default so Hyper-V failover\nclusters are not disturbed unless explicitly opted in.",
           "type": "boolean"
+        },
+        "scan_priority": {
+          "$ref": "#/$defs/ScanPriority",
+          "default": "low",
+          "description": "Initial scan priority. All levels follow the same foreground pauses and CPU and I/O caps."
         }
       },
       "type": "object"
@@ -4910,6 +4915,26 @@
         {
           "const": "approval_request",
           "description": "From an approved user request (#11).",
+          "type": "string"
+        }
+      ]
+    },
+    "ScanPriority": {
+      "description": "Cooperative scheduling of initial inventory pages within the resource budgets.",
+      "oneOf": [
+        {
+          "const": "low",
+          "description": "Yield for at least 20 ms before each listing page.",
+          "type": "string"
+        },
+        {
+          "const": "normal",
+          "description": "Yield for at least 2 ms before each listing page.",
+          "type": "string"
+        },
+        {
+          "const": "high",
+          "description": "Start the next page as soon as the resource governor permits.",
           "type": "string"
         }
       ]

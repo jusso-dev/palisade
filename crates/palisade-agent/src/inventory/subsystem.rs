@@ -90,8 +90,15 @@ impl VolumeProvider for NoVolumes {
     }
 }
 
-/// A throttle that stops when asked, and at low priority waits between
-/// batches. The #65 budgets replace the pacing.
+fn page_wait(priority: ScanPriority) -> Duration {
+    match priority {
+        ScanPriority::Low => Duration::from_millis(20),
+        ScanPriority::Normal => Duration::from_millis(2),
+        ScanPriority::High => Duration::ZERO,
+    }
+}
+
+/// A throttle that stops when asked and paces batches without a governor.
 #[derive(Debug)]
 pub struct PacedThrottle {
     stop: Arc<AtomicBool>,
@@ -102,12 +109,10 @@ impl PacedThrottle {
     /// A throttle for `priority` that stops once `stop` is set.
     #[must_use]
     pub fn new(stop: Arc<AtomicBool>, priority: ScanPriority) -> Self {
-        let pause = match priority {
-            ScanPriority::Low => Duration::from_millis(20),
-            ScanPriority::Normal => Duration::from_millis(2),
-            ScanPriority::High => Duration::ZERO,
-        };
-        Self { stop, pause }
+        Self {
+            stop,
+            pause: page_wait(priority),
+        }
     }
 }
 
@@ -196,6 +201,26 @@ impl InventorySubsystem {
             pending_consistency: Arc::new(Mutex::new(None)),
             pending_volume_events: Arc::new(Mutex::new(Vec::new())),
             policy_cache: None,
+        }
+    }
+
+    /// Snapshot the currently active policy at a listing-page boundary. A single
+    /// worker tick can contain the entire baseline, including first check-in.
+    fn scan_priority(&self) -> (ScanPriority, Option<u64>) {
+        match &self.policy_cache {
+            Some(cache) => {
+                let active = cache.current();
+                let snapshot = active.policy();
+                let settings = &snapshot.policy().document().policy.settings;
+                (
+                    settings
+                        .inventory
+                        .as_ref()
+                        .map_or(ScanPriority::Low, |inv| inv.scan_priority),
+                    Some(active.policy_version()),
+                )
+            }
+            None => (self.scope.scan_priority, None),
         }
     }
 
@@ -903,6 +928,9 @@ fn tick_once(this: &InventorySubsystem, worker: &Mutex<Option<Worker>>, stop: &A
                 let paused: Arc<Mutex<Option<PauseReason>>> = Arc::new(Mutex::new(None));
                 struct ObservedBudget<'a> {
                     inner: crate::perf::throttle::BudgetThrottle<'a>,
+                    inventory: &'a InventorySubsystem,
+                    volume: u64,
+                    applied: Option<(ScanPriority, Option<u64>)>,
                     paused: Arc<Mutex<Option<PauseReason>>>,
                 }
                 impl ObservedBudget<'_> {
@@ -923,6 +951,26 @@ fn tick_once(this: &InventorySubsystem, worker: &Mutex<Option<Worker>>, stop: &A
                             self.record_pause();
                         }
                         ok
+                    }
+                    fn admit_initial_page(&mut self, _files: usize) -> bool {
+                        let selected = self.inventory.scan_priority();
+                        let (priority, policy_version) = selected;
+                        let wait = page_wait(priority);
+                        if !self.inner.admit_with_min_wait(wait) {
+                            self.record_pause();
+                            return false;
+                        }
+                        if self.applied != Some(selected) {
+                            tracing::info!(
+                                volume = self.volume,
+                                ?priority,
+                                policy_version,
+                                page_wait_ms = wait.as_millis(),
+                                "initial scan priority applied"
+                            );
+                            self.applied = Some(selected);
+                        }
+                        true
                     }
                     fn interrupted(&mut self) -> bool {
                         let hit = self.inner.interrupted();
@@ -948,6 +996,9 @@ fn tick_once(this: &InventorySubsystem, worker: &Mutex<Option<Worker>>, stop: &A
                     );
                     Box::new(ObservedBudget {
                         inner,
+                        inventory: this,
+                        volume: serial,
+                        applied: None,
                         paused: Arc::clone(&paused),
                     })
                 });

@@ -876,10 +876,33 @@ pub struct EventSettings {
     pub drop_fields: Vec<String>,
 }
 
+/// Cooperative scheduling of initial inventory pages within the resource budgets.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ScanPriority {
+    /// Yield for at least 20 ms before each listing page.
+    #[default]
+    Low,
+    /// Yield for at least 2 ms before each listing page.
+    Normal,
+    /// Start the next page as soon as the resource governor permits.
+    High,
+}
+
+impl ScanPriority {
+    fn is_low(&self) -> bool {
+        *self == Self::Low
+    }
+}
+
 /// Policy-delivered inventory scanning settings (#60, #68).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct InventorySettings {
+    /// Initial scan priority. All levels follow the same foreground pauses and CPU and I/O caps.
+    #[schemars(extend("default" = "low"))]
+    #[serde(skip_serializing_if = "ScanPriority::is_low")]
+    pub scan_priority: ScanPriority,
     /// Include Hyper-V Cluster Shared Volumes (CSV, classified as `OtherFixed`)
     /// during inventory scans (#68). Disabled by default so Hyper-V failover
     /// clusters are not disturbed unless explicitly opted in.
@@ -1747,6 +1770,20 @@ mod comms_tests {
     }
 
     #[test]
+    fn legacy_inventory_settings_keep_their_wire_encoding_and_low_priority() {
+        let legacy = serde_json::json!({"scan_cluster_shared_volumes": true});
+        let settings: InventorySettings = serde_json::from_value(legacy.clone()).unwrap();
+        assert_eq!(settings.scan_priority, ScanPriority::Low);
+        assert_eq!(serde_json::to_value(settings).unwrap(), legacy);
+        assert!(
+            serde_json::from_value::<InventorySettings>(
+                serde_json::json!({"scan_priority": "realtime"})
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
     fn platform_settings_validate_defaults_ranges_and_cbor_roundtrip() {
         use crate::bundle::serial;
         use crate::validate::{ErrorCode, Severity};
@@ -1771,6 +1808,7 @@ mod comms_tests {
         ] {
             let mut doc = PolicyBuilder::new().build();
             doc.policy.settings.inventory = Some(InventorySettings {
+                scan_priority: ScanPriority::High,
                 scan_cluster_shared_volumes: true,
             });
             doc.policy.settings.vdi = Some(VdiSettings {

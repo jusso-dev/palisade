@@ -9,6 +9,7 @@ use std::ffi::OsStr;
 use palisade_fileid::filetype::{ExtensionKind, FileKind, classify_bytes};
 use palisade_fileid::fsctx::fold_case;
 use palisade_fileid::fsctx::volume::{FsType, LocationClass};
+pub use palisade_policy::model::ScanPriority;
 
 use super::entry::IdentitySummary;
 use crate::profile::os_ids::OS_VENDOR_PUBLISHERS;
@@ -39,18 +40,6 @@ pub enum VolumeScope {
     AllFixedAndRemovable,
     /// The volumes listed in [`InventoryScope::custom_volumes`].
     Custom,
-}
-
-/// How hard the scan may use the machine. The budgets themselves are #65.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum ScanPriority {
-    /// Background I/O priority and an idle-time preference.
-    #[default]
-    Low,
-    /// Normal priority.
-    Normal,
-    /// As fast as the budgets allow.
-    High,
 }
 
 /// The inventory's scope settings.

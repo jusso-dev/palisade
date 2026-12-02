@@ -401,6 +401,33 @@ impl<'a> BudgetThrottle<'a> {
         Duration::from_micros(wait_us)
     }
 
+    /// Wait for both the page's scheduling interval and any CPU or I/O debt.
+    pub(crate) fn admit_with_min_wait(&mut self, minimum: Duration) -> bool {
+        let Some(cpu_bp) = self.budget() else {
+            return false;
+        };
+        self.paused = None;
+        let now = self.clock.monotonic();
+        let worked = self.last.map_or(Duration::ZERO, |t| {
+            Duration::from_micros(now.0.saturating_sub(t.0))
+        });
+        let mut wait = self
+            .cpu_wait(worked, cpu_bp)
+            .max(self.meter.io_wait(now, self.io_bytes_per_sec))
+            .max(minimum);
+        while !wait.is_zero() {
+            let slice = wait.min(MAX_WAIT);
+            self.sleeper.sleep(slice);
+            if self.budget().is_none() {
+                return false;
+            }
+            wait -= slice;
+        }
+        // Work is measured from the end of the wait.
+        self.last = Some(self.clock.monotonic());
+        true
+    }
+
     /// A new pause interrupts pacing as promptly as a stop. No further batch
     /// is admitted while user activity or another resource signal holds it.
     fn budget(&mut self) -> Option<u32> {
@@ -460,28 +487,7 @@ impl Throttle for BudgetThrottle<'_> {
     }
 
     fn admit(&mut self, _files: usize) -> bool {
-        let Some(cpu_bp) = self.budget() else {
-            return false;
-        };
-        self.paused = None;
-        let now = self.clock.monotonic();
-        let worked = self.last.map_or(Duration::ZERO, |t| {
-            Duration::from_micros(now.0.saturating_sub(t.0))
-        });
-        let mut wait = self
-            .cpu_wait(worked, cpu_bp)
-            .max(self.meter.io_wait(now, self.io_bytes_per_sec));
-        while !wait.is_zero() {
-            let slice = wait.min(MAX_WAIT);
-            self.sleeper.sleep(slice);
-            if self.budget().is_none() {
-                return false;
-            }
-            wait -= slice;
-        }
-        // Work is measured from the end of the wait.
-        self.last = Some(self.clock.monotonic());
-        true
+        self.admit_with_min_wait(Duration::ZERO)
     }
 }
 
@@ -570,6 +576,38 @@ mod tests {
         assert_eq!(total, Duration::from_millis(2_400));
         assert!(slept.lock().unwrap().iter().all(|d| *d <= MAX_WAIT));
         assert!(format!("{t:?}").contains("BudgetThrottle"));
+    }
+
+    #[test]
+    fn initial_page_waits_overlap_resource_debt_and_obey_foreground_pauses() {
+        for minimum_ms in [20, 2, 0] {
+            let minimum = Duration::from_millis(minimum_ms);
+            let (stop, decision, meter, clock) = setup();
+            let mut throttle =
+                BudgetThrottle::new(stop, decision.clone(), meter.clone(), &clock, 1_000)
+                    .with_sleeper(
+                        Box::new(Recorder {
+                            clock: &clock,
+                            slept: Default::default(),
+                            stop_after: None,
+                        }),
+                        1,
+                    );
+            assert!(throttle.admit_with_min_wait(minimum));
+            assert_eq!(clock.mono.get(), minimum_ms * 1_000);
+            // 25% of one CPU: 10 ms work needs 30 ms rest. Reading 100 B
+            // at 1,000 B/s needs 100 ms. Each larger constraint wins in turn.
+            for (bytes, expected_us) in [(0, 30_000), (100, 100_000)] {
+                let before = clock.mono.get() + 10_000;
+                clock.mono.set(before);
+                meter.add(bytes);
+                assert!(throttle.admit_with_min_wait(minimum));
+                assert_eq!(clock.mono.get() - before, expected_us);
+            }
+            decision.set(Decision::Pause(PauseReason::UserActive));
+            assert!(!throttle.admit_with_min_wait(minimum));
+            assert_eq!(throttle.paused(), Some(PauseReason::UserActive));
+        }
     }
 
     #[test]

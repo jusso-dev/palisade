@@ -773,6 +773,7 @@ pub const KEYS: &[Key] = &[
     k2(717, "on_window_end"),
     k2(718, "policy_apply_window"),
     k2(719, "jitter_s"),
+    k2(720, "scan_priority"),
     k(-1, "description"),
     k(-2, "hidden"),
     k(-3, "category_path"),

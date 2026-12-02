@@ -200,6 +200,11 @@ pub trait Throttle {
     /// the budget says not now); the checkpoint lets it resume.
     fn admit(&mut self, files: usize) -> bool;
 
+    /// Admit a page of the initial baseline with its operator-selected pacing.
+    fn admit_initial_page(&mut self, files: usize) -> bool {
+        self.admit(files)
+    }
+
     /// Check between files without charging another batch or sleeping.
     fn interrupted(&mut self) -> bool {
         false
@@ -407,7 +412,11 @@ impl Engine {
         }
         let mut saved_at_files = checkpoint.files_seen;
         loop {
-            if !throttle.admit(1024) {
+            let admitted = match discovery {
+                Discovery::InitialScan => throttle.admit_initial_page(1024),
+                _ => throttle.admit(1024),
+            };
+            if !admitted {
                 store.set_checkpoint(serial, Some(checkpoint))?;
                 return Ok(report);
             }
