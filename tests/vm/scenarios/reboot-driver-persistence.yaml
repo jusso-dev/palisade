@@ -1,0 +1,57 @@
+version: 1
+name: reboot-driver-persistence
+description: Test-signed kernel driver and PalisadeAgent service persist across a full guest reboot and continue enforcing after restart.
+local_only: true
+local_only_reason: requires a full guest reboot and a --test-signing image with Secure Boot off (#8, #26)
+requires_test_signing: true
+tags:
+  - local-only
+  - reboot
+  - driver
+vars:
+  payload_path: "{{env.TEMP}}\\post-reboot-probe.exe"
+  marker_path: "{{env.TEMP}}\\post-reboot-probe.marker"
+steps:
+  - id: install-agent
+    kind: install_msi
+    as: paladmin
+    msi: "{{artefact.msi}}"
+  - id: enable-enforce
+    kind: set_mode
+    as: paladmin
+    mode: enforce
+  - id: reboot-guest
+    kind: reboot
+    as: paladmin
+  - id: wait-after-boot
+    kind: wait
+    seconds: 5
+  - id: check-service-running
+    kind: expect_service
+    service: PalisadeAgent
+    state: running
+  - id: tamper-stop-as-standard-user
+    kind: tamper
+    as: paluser
+    action: stop_service
+    target: PalisadeAgent
+    outcome: blocked
+  - id: drop-probe
+    kind: drop
+    as: paluser
+    dest: "{{vars.payload_path}}"
+    content: "POST-REBOOT-UNSIGNED"
+  - id: run-probe-blocked
+    kind: run
+    as: paluser
+    path: "{{vars.payload_path}}"
+    marker: "{{vars.marker_path}}"
+    outcome: blocked
+  - id: verify-os-ci-event
+    kind: expect_os_event
+    channel: CodeIntegrity
+    event_id: 3077
+    contains: "post-reboot-probe.exe"
+  - id: collect-evidence
+    kind: collect
+    include_etw: true

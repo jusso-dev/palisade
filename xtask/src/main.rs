@@ -579,6 +579,116 @@ fn run_vm(command: cli::VmCommand) -> ExitCode {
                 }
             }
         }
+        cli::VmCommand::Image(img) => match img {
+            cli::VmImageCommand::Build {
+                os,
+                arch,
+                iso,
+                test_signing,
+                test_ca,
+                name,
+                store,
+                backend,
+            } => {
+                let args = vm::harness::ImageBuildArgs {
+                    os,
+                    arch,
+                    iso,
+                    test_signing,
+                    test_ca,
+                    name,
+                    store,
+                    backend,
+                };
+                match vm::harness::run_image_build(&args) {
+                    Ok(()) => ExitCode::SUCCESS,
+                    Err(e) => {
+                        eprintln!("vm image build: {e}");
+                        ExitCode::FAILURE
+                    }
+                }
+            }
+            cli::VmImageCommand::List { store } => match vm::harness::run_image_list(&store) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => {
+                    eprintln!("vm image list: {e}");
+                    ExitCode::FAILURE
+                }
+            },
+            cli::VmImageCommand::Delete { name, store } => {
+                match vm::harness::run_image_delete(&name, &store) {
+                    Ok(()) => ExitCode::SUCCESS,
+                    Err(e) => {
+                        eprintln!("vm image delete: {e}");
+                        ExitCode::FAILURE
+                    }
+                }
+            }
+        },
+        cli::VmCommand::Test {
+            scenario,
+            os,
+            arch,
+            backend,
+            out,
+            store,
+            keep,
+            jobs,
+            msi,
+        } => {
+            let args = vm::harness::TestArgs {
+                scenarios: scenario,
+                os,
+                arch,
+                backend,
+                out,
+                store,
+                keep,
+                jobs,
+                msi,
+            };
+            match vm::harness::run_vm_test(&workspace_root(), &args) {
+                Ok(true) => ExitCode::SUCCESS,
+                Ok(false) => {
+                    eprintln!("vm test: one or more scenarios failed");
+                    ExitCode::FAILURE
+                }
+                Err(e) => {
+                    eprintln!("vm test: {e}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        cli::VmCommand::Matrix {
+            profile,
+            os,
+            arch,
+            backend,
+            out,
+            store,
+            keep,
+        } => {
+            let args = vm::harness::MatrixArgs {
+                profile,
+                os,
+                arch,
+                backend,
+                out,
+                store,
+                keep,
+            };
+            match vm::harness::run_vm_matrix(&args) {
+                Ok(true) => ExitCode::SUCCESS,
+                Ok(false) => {
+                    eprintln!("vm matrix: matrix failed (unexpected allow, failure, or error)");
+                    ExitCode::FAILURE
+                }
+                Err(e) => {
+                    eprintln!("vm matrix: {e}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
     }
 }
 

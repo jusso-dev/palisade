@@ -1,0 +1,48 @@
+---
+source: xtask/src/help.rs
+expression: help_for(&path)
+---
+Run YAML integration test scenarios against a VM backend with parallel overlays and evidence collection
+
+Usage: cargo xtask vm test [OPTIONS]
+
+Options:
+      --scenario <name|path>
+          Scenario name (from tests/vm/scenarios/) or path to a YAML file (repeatable; default: all)
+
+      --os <os>
+          Target guest OS image (win11-24h2, win11-23h2, win10-22h2, server2022-core, server2022, server2025-core, server2025)
+          
+          [default: win11-24h2]
+
+      --arch <arch>
+          Target CPU architecture (x64 or arm64)
+          
+          [default: x64]
+
+      --backend <backend>
+          Hypervisor backend (qemu-kvm, hyper-v, virtualization, or mock; default: host native)
+
+      --out <dir>
+          Where to write JUnit XML, Markdown summaries, and per-scenario evidence
+          
+          [default: target/vm-results]
+
+      --store <dir>
+          Directory storing built base images and manifests
+          
+          [default: target/vm-images]
+
+      --keep
+          Keep per-scenario overlay disks on disk after the run instead of deleting them
+
+      --jobs <n>
+          Number of parallel VM overlays to run concurrently
+          
+          [default: 1]
+
+      --msi <path>
+          Optional path to the Palisade MSI package expanded into {{artefact.msi}}
+
+  -h, --help
+          Print help

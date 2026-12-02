@@ -1,0 +1,42 @@
+---
+source: xtask/src/help.rs
+expression: help_for(&path)
+---
+Run the Essential Eight 16 file-type by location execution matrix and write JUnit, Markdown, and HTML reports
+
+Usage: cargo xtask vm matrix [OPTIONS]
+
+Options:
+      --profile <profile>
+          Policy profile to evaluate (e8-ml1, e8-ml2, audit-only, or no-palisade)
+          
+          [default: e8-ml2]
+
+      --os <os>
+          Target guest OS image
+          
+          [default: win11-24h2]
+
+      --arch <arch>
+          Target CPU architecture (x64 or arm64)
+          
+          [default: x64]
+
+      --backend <backend>
+          Hypervisor backend (qemu-kvm, hyper-v, virtualization, or mock; default: host native)
+
+      --out <dir>
+          Where to write junit.xml, summary.md, matrix.html, and failure evidence
+          
+          [default: target/vm-results]
+
+      --store <dir>
+          Directory storing built base images and manifests
+          
+          [default: target/vm-images]
+
+      --keep
+          Keep the matrix VM overlay disk after completion
+
+  -h, --help
+          Print help

@@ -1,0 +1,37 @@
+---
+source: xtask/src/help.rs
+expression: help_for(&path)
+---
+Provision a disposable Windows base image from an ISO with autounattend.xml and a `clean` snapshot
+
+Usage: cargo xtask vm image build [OPTIONS] --os <os> --arch <arch> --iso <path>
+
+Options:
+      --os <os>
+          Windows OS profile (win11-24h2, win11-23h2, win10-22h2, server2022-core, server2022, server2025-core, server2025)
+
+      --arch <arch>
+          Target CPU architecture (x64 or arm64)
+
+      --iso <path>
+          Path to the Windows installation ISO on the host
+
+      --test-signing
+          Enable Windows test signing (bcdedit /set testsigning on + reboot, Secure Boot off)
+
+      --test-ca <path>
+          Optional path to the #25 test CA certificate installed into the guest trusted root store
+
+      --name <name>
+          Optional custom image name (default: <os>-<arch>[-testsign])
+
+      --store <dir>
+          Directory where base images, manifests, and restricted host credentials are stored
+          
+          [default: target/vm-images]
+
+      --backend <backend>
+          Hypervisor backend (qemu-kvm, hyper-v, virtualization, or mock; default: host native)
+
+  -h, --help
+          Print help

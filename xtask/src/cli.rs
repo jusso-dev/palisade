@@ -258,6 +258,109 @@ pub enum VmCommand {
         #[arg(long)]
         disposable: bool,
     },
+    /// Build, list, or delete disposable Windows VM base images
+    #[command(subcommand)]
+    Image(VmImageCommand),
+    /// Run YAML integration test scenarios against a VM backend with parallel overlays and evidence collection
+    Test {
+        /// Scenario name (from tests/vm/scenarios/) or path to a YAML file (repeatable; default: all)
+        #[arg(long, value_name = "name|path")]
+        scenario: Vec<String>,
+        /// Target guest OS image (win11-24h2, win11-23h2, win10-22h2, server2022-core, server2022, server2025-core, server2025)
+        #[arg(long, value_name = "os", default_value = "win11-24h2")]
+        os: String,
+        /// Target CPU architecture (x64 or arm64)
+        #[arg(long, value_name = "arch", default_value = "x64")]
+        arch: String,
+        /// Hypervisor backend (qemu-kvm, hyper-v, virtualization, or mock; default: host native)
+        #[arg(long, value_name = "backend")]
+        backend: Option<String>,
+        /// Where to write JUnit XML, Markdown summaries, and per-scenario evidence
+        #[arg(long, value_name = "dir", default_value = "target/vm-results")]
+        out: PathBuf,
+        /// Directory storing built base images and manifests
+        #[arg(long, value_name = "dir", default_value = "target/vm-images")]
+        store: PathBuf,
+        /// Keep per-scenario overlay disks on disk after the run instead of deleting them
+        #[arg(long)]
+        keep: bool,
+        /// Number of parallel VM overlays to run concurrently
+        #[arg(long, value_name = "n", default_value_t = 1)]
+        jobs: usize,
+        /// Optional path to the Palisade MSI package expanded into {{artefact.msi}}
+        #[arg(long, value_name = "path")]
+        msi: Option<PathBuf>,
+    },
+    /// Run the Essential Eight 16 file-type by location execution matrix and write JUnit, Markdown, and HTML reports
+    Matrix {
+        /// Policy profile to evaluate (e8-ml1, e8-ml2, audit-only, or no-palisade)
+        #[arg(long, value_name = "profile", default_value = "e8-ml2")]
+        profile: String,
+        /// Target guest OS image
+        #[arg(long, value_name = "os", default_value = "win11-24h2")]
+        os: String,
+        /// Target CPU architecture (x64 or arm64)
+        #[arg(long, value_name = "arch", default_value = "x64")]
+        arch: String,
+        /// Hypervisor backend (qemu-kvm, hyper-v, virtualization, or mock; default: host native)
+        #[arg(long, value_name = "backend")]
+        backend: Option<String>,
+        /// Where to write junit.xml, summary.md, matrix.html, and failure evidence
+        #[arg(long, value_name = "dir", default_value = "target/vm-results")]
+        out: PathBuf,
+        /// Directory storing built base images and manifests
+        #[arg(long, value_name = "dir", default_value = "target/vm-images")]
+        store: PathBuf,
+        /// Keep the matrix VM overlay disk after completion
+        #[arg(long)]
+        keep: bool,
+    },
+}
+
+/// `vm image` sub-commands.
+#[derive(Debug, Subcommand)]
+pub enum VmImageCommand {
+    /// Provision a disposable Windows base image from an ISO with autounattend.xml and a `clean` snapshot
+    Build {
+        /// Windows OS profile (win11-24h2, win11-23h2, win10-22h2, server2022-core, server2022, server2025-core, server2025)
+        #[arg(long, value_name = "os")]
+        os: String,
+        /// Target CPU architecture (x64 or arm64)
+        #[arg(long, value_name = "arch")]
+        arch: String,
+        /// Path to the Windows installation ISO on the host
+        #[arg(long, value_name = "path")]
+        iso: PathBuf,
+        /// Enable Windows test signing (bcdedit /set testsigning on + reboot, Secure Boot off)
+        #[arg(long)]
+        test_signing: bool,
+        /// Optional path to the #25 test CA certificate installed into the guest trusted root store
+        #[arg(long, value_name = "path")]
+        test_ca: Option<PathBuf>,
+        /// Optional custom image name (default: <os>-<arch>[-testsign])
+        #[arg(long, value_name = "name")]
+        name: Option<String>,
+        /// Directory where base images, manifests, and restricted host credentials are stored
+        #[arg(long, value_name = "dir", default_value = "target/vm-images")]
+        store: PathBuf,
+        /// Hypervisor backend (qemu-kvm, hyper-v, virtualization, or mock; default: host native)
+        #[arg(long, value_name = "backend")]
+        backend: Option<String>,
+    },
+    /// List locally built Windows VM base images and their manifests
+    List {
+        /// Directory storing built base images and manifests
+        #[arg(long, value_name = "dir", default_value = "target/vm-images")]
+        store: PathBuf,
+    },
+    /// Delete a locally built Windows VM base image, its manifest, and its credentials
+    Delete {
+        /// Name of the image to delete (from `cargo xtask vm image list`)
+        name: String,
+        /// Directory storing built base images and manifests
+        #[arg(long, value_name = "dir", default_value = "target/vm-images")]
+        store: PathBuf,
+    },
 }
 
 /// `--base <commit>`, required.
