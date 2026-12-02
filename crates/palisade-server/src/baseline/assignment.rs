@@ -20,7 +20,7 @@ use serde_json::{Value, json};
 use sqlx::types::Uuid;
 
 use super::{
-    drift::{self, Options},
+    drift::Options,
     routes::{
         DevBaselines, check_capture_arch, compile_for_review, detailed_problem, new_id,
         parse_target_arch,
@@ -89,24 +89,28 @@ async fn assigned_drift(
         return Err(missing());
     }
     let id = assigned_id(&api, &caller, group, "reference_only").await?;
-    let inventory = live
-        .group_inventory(group, HostId(device))
-        .await
+    let member = live
+        .active_device(HostId(device))
+        .filter(|d| d.group == group)
         .ok_or_else(missing)?;
     let baseline = PgBaselines::new(api.db)
         .get(caller.tenant, id)
         .await
         .map_err(db_error)?
         .ok_or_else(missing)?;
-    tokio::task::spawn_blocking(move || {
-        let drift = drift::compare_checked(&baseline, &inventory, &Options::default())
-            .map_err(|e| detailed_problem(StatusCode::UNPROCESSABLE_ENTITY, e.to_string()))?;
-        Ok(Json(
-            json!({"group_id": group, "baseline": baseline.summary(), "drift": drift}),
-        ))
-    })
-    .await
-    .map_err(|_| Problem::for_status(StatusCode::INTERNAL_SERVER_ERROR))?
+    let baseline = Arc::new(baseline);
+    let drift = live
+        .report_device(
+            baseline.clone(),
+            member,
+            live.report_evidence(Some(HostId(device))),
+            &Options::default(),
+        )
+        .await
+        .map_err(super::routes::Refusal::into_problem)?;
+    Ok(Json(
+        json!({"group_id": group, "baseline": baseline.summary(), "drift": drift}),
+    ))
 }
 
 async fn assigned_id(

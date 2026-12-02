@@ -50,6 +50,7 @@ pub struct DevServer {
     pub repo: Arc<MemoryRepository>,
     /// Shared store for baseline captures and drift reports.
     pub baselines: Arc<dyn crate::baseline::store::BaselineStore>,
+    drift_cache: Arc<crate::baseline::routes::LiveDrift>,
     /// Full per-device file inventories (#480), for complete baseline drift.
     pub inventory: Arc<MemoryDeviceInventory>,
     /// Break-glass unlock service (#222), wired into enrolment & check-in.
@@ -371,6 +372,7 @@ impl DevServer {
             events_file,
             repo,
             inventory,
+            drift_cache: Arc::default(),
             baselines: Arc::new(crate::baseline::store::MemoryBaselines::default()),
             unlock,
             unlock_tokens,
@@ -622,6 +624,7 @@ impl DevServer {
             devices: Arc::clone(&self.store),
             events: Arc::clone(&self.events),
             repo: Arc::clone(&self.repo),
+            drift_cache: Arc::clone(&self.drift_cache),
             device_inventories: Some(Arc::clone(&self.inventory)
                 as Arc<dyn crate::enrol::inventory::DeviceInventoryStore>),
             clock: Arc::clone(&self.clock),

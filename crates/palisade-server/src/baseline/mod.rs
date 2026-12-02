@@ -966,6 +966,24 @@ pub fn full_device_inventory(
     evidence: &crate::apps::Evidence,
     identity: &dyn Fn(&Sha256Hex) -> Option<palisade_proto::comms::repo::IdentityContent>,
 ) -> Inventory {
+    Inventory {
+        device,
+        name,
+        group,
+        arch: None,
+        files: uploaded_files(device, &snapshot.files, evidence, identity),
+        partial: !snapshot.complete,
+    }
+}
+
+// Apply the same identity and execution evidence to a whole snapshot or just
+// the live rows touched since a cached report.
+fn uploaded_files(
+    device: HostId,
+    entries: &[crate::enrol::DeviceInventoryEntry],
+    evidence: &crate::apps::Evidence,
+    identity: &dyn Fn(&Sha256Hex) -> Option<palisade_proto::comms::repo::IdentityContent>,
+) -> Vec<InventoryFile> {
     let mut known: BTreeMap<Sha256Hex, InventoryFile> = BTreeMap::new();
     let ran: BTreeSet<Sha256Hex> = evidence
         .executions
@@ -979,8 +997,8 @@ pub fn full_device_inventory(
         .filter(|x| x.device == device && x.blocked)
         .map(|x| x.sha256)
         .collect();
-    let mut files = Vec::with_capacity(snapshot.files.len());
-    for entry in &snapshot.files {
+    let mut files = Vec::with_capacity(entries.len());
+    for entry in entries {
         let base = known.entry(entry.sha256).or_insert_with(|| {
             let mut f = InventoryFile::new(entry.sha256);
             if let Some(c) = identity(&entry.sha256) {
@@ -1006,14 +1024,7 @@ pub fn full_device_inventory(
         f.blocked = blocked.contains(&entry.sha256);
         files.push(f);
     }
-    Inventory {
-        device,
-        name,
-        group,
-        arch: None,
-        files,
-        partial: !snapshot.complete,
-    }
+    files
 }
 
 #[cfg(test)]

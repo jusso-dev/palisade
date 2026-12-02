@@ -8,7 +8,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use axum::body::Bytes;
@@ -79,6 +79,19 @@ pub struct DeviceInventorySnapshot {
     pub files: Vec<DeviceInventoryEntry>,
 }
 
+/// Changes to the active generation since a reader's previous complete snapshot.
+#[derive(Debug)]
+pub struct InventoryUpdate {
+    /// Current committed sequence within the requested generation.
+    pub seq: u64,
+    /// Final live rows for touched paths only.
+    pub present: Vec<DeviceInventoryEntry>,
+    /// Physical keys of touched paths now absent.
+    pub removed: Vec<String>,
+    /// Total live files, including untouched paths.
+    pub live_count: usize,
+}
+
 /// Tenant-scoped storage for full per-device file inventories (#480).
 pub trait DeviceInventoryStore: Send + Sync + std::fmt::Debug {
     /// Rechecks inventory crossings that awaited the object's policy type.
@@ -107,6 +120,18 @@ pub trait DeviceInventoryStore: Send + Sync + std::fmt::Debug {
         now: Timestamp,
     ) -> BoxFuture<'a, Result<InventoryReply, DbError>>;
 
+    /// Reads committed changes only if the entire interval is available.
+    /// Otherwise the reader must fetch a new full snapshot.
+    fn changes_since(
+        &self,
+        _tenant: TenantId,
+        _device: HostId,
+        _generation: u64,
+        _seq: u64,
+    ) -> Option<InventoryUpdate> {
+        None
+    }
+
     /// Reads the active inventory snapshot for `device` under `tenant`, or
     /// `None` if the device has never committed a snapshot.
     fn device_inventory(
@@ -123,6 +148,9 @@ impl MemoryDeviceInventory {
     /// `tenant`, if one has committed.
     #[must_use]
     pub fn snapshot(&self, tenant: TenantId, device: HostId) -> Option<DeviceInventorySnapshot> {
+        #[cfg(test)]
+        self.snapshot_reads
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let state = self.lock();
         let dev = state.devices.get(&(tenant, device))?;
         if !dev.complete {
@@ -151,11 +179,27 @@ struct DeviceState {
 #[derive(Debug, Default)]
 struct MemoryState {
     devices: BTreeMap<(TenantId, HostId), DeviceState>,
+    // Process-wide history bound, independent of the number of enrolled devices.
+    recent: VecDeque<CommittedPaths>,
+}
+
+const MAX_JOURNAL_BATCHES: usize = 64;
+const MAX_JOURNAL_KEY_BYTES: usize = 64 * 1024;
+
+#[derive(Debug)]
+struct CommittedPaths {
+    tenant: TenantId,
+    device: HostId,
+    generation: u64,
+    seq: u64,
+    keys: Vec<String>,
 }
 
 /// In-memory [`DeviceInventoryStore`] for development and tests.
 #[derive(Debug, Default)]
 pub struct MemoryDeviceInventory {
+    #[cfg(test)]
+    pub(crate) snapshot_reads: std::sync::atomic::AtomicUsize,
     state: Mutex<MemoryState>,
     propagation: Option<std::sync::Arc<super::MemoryEvents>>,
 }
@@ -163,6 +207,8 @@ pub struct MemoryDeviceInventory {
 impl MemoryDeviceInventory {
     pub(crate) fn with_propagation(events: std::sync::Arc<super::MemoryEvents>) -> Self {
         Self {
+            #[cfg(test)]
+            snapshot_reads: Default::default(),
             state: Mutex::default(),
             propagation: Some(events),
         }
@@ -197,7 +243,7 @@ fn entry_from_delta(
 fn apply_entries_in_place(
     target: &mut BTreeMap<String, DeviceInventoryEntry>,
     batch: &InventoryBatch,
-    mut changed: impl FnMut(Option<&DeviceInventoryEntry>, Option<&DeviceInventoryEntry>),
+    mut changed: impl FnMut(&str, Option<&DeviceInventoryEntry>, Option<&DeviceInventoryEntry>),
 ) -> Result<(), DbError> {
     // Deduplicate final state per key within this batch first.
     let mut staged: BTreeMap<String, Option<DeviceInventoryEntry>> = BTreeMap::new();
@@ -227,7 +273,7 @@ fn apply_entries_in_place(
         )));
     }
     for (key, next) in staged {
-        changed(target.get(&key), next.as_ref());
+        changed(&key, target.get(&key), next.as_ref());
         match next {
             Some(entry) => {
                 target.insert(key, entry);
@@ -365,7 +411,7 @@ impl DeviceInventoryStore for MemoryDeviceInventory {
                         });
                     }
 
-                    apply_entries_in_place(&mut dev.staging, batch, |_, _| {})?;
+                    apply_entries_in_place(&mut dev.staging, batch, |_, _, _| {})?;
                     dev.staging_seq = batch.seq;
 
                     if final_batch {
@@ -431,7 +477,13 @@ impl DeviceInventoryStore for MemoryDeviceInventory {
                         .propagation
                         .as_ref()
                         .map(|_| InventoryChanges::default());
-                    apply_entries_in_place(&mut dev.active, batch, |old, new| {
+                    let mut keys = Vec::new();
+                    let mut key_bytes = 0;
+                    apply_entries_in_place(&mut dev.active, batch, |key, old, new| {
+                        key_bytes += key.len();
+                        if key_bytes <= MAX_JOURNAL_KEY_BYTES {
+                            keys.push(key.to_owned());
+                        }
                         if let Some(changes) = &mut changes {
                             if let Some(file) = old {
                                 changes.remove(file);
@@ -445,14 +497,73 @@ impl DeviceInventoryStore for MemoryDeviceInventory {
                     if let (Some(events), Some(changes)) = (&self.propagation, changes) {
                         events.inventory_committed(tenant, device, changes, now);
                     }
+                    // A skipped batch leaves a sequence gap, forcing readers to reseed.
+                    // Bound retained history across the whole store to 64 batches of 64 KiB.
+                    if key_bytes <= MAX_JOURNAL_KEY_BYTES {
+                        if guard.recent.len() == MAX_JOURNAL_BATCHES {
+                            guard.recent.pop_front();
+                        }
+                        guard.recent.push_back(CommittedPaths {
+                            tenant,
+                            device,
+                            generation: batch.generation,
+                            seq: batch.seq,
+                            keys,
+                        });
+                    }
                     Ok(InventoryReply {
-                        generation: dev.active_generation,
-                        acked_seq: dev.active_seq,
+                        generation: batch.generation,
+                        acked_seq: batch.seq,
                         complete: true,
                         resync_required: false,
                     })
                 }
             }
+        })
+    }
+
+    fn changes_since(
+        &self,
+        tenant: TenantId,
+        device: HostId,
+        generation: u64,
+        seq: u64,
+    ) -> Option<InventoryUpdate> {
+        let state = self.lock();
+        let dev = state.devices.get(&(tenant, device))?;
+        if !dev.complete || generation != dev.active_generation || seq > dev.active_seq {
+            return None;
+        }
+        let mut last = seq;
+        let mut keys = std::collections::BTreeSet::new();
+        if seq < dev.active_seq {
+            for batch in state.recent.iter().filter(|batch| {
+                (batch.tenant, batch.device, batch.generation) == (tenant, device, generation)
+                    && batch.seq > seq
+            }) {
+                if last.checked_add(1) != Some(batch.seq) {
+                    return None;
+                }
+                keys.extend(&batch.keys);
+                last = batch.seq;
+            }
+        }
+        if last != dev.active_seq {
+            return None;
+        }
+        let mut files = Vec::new();
+        let mut removed = Vec::new();
+        for key in keys {
+            match dev.active.get(key) {
+                Some(file) => files.push(file.clone()),
+                None => removed.push(key.clone()),
+            }
+        }
+        Some(InventoryUpdate {
+            seq: last,
+            present: files,
+            removed,
+            live_count: dev.active.len(),
         })
     }
 
@@ -1394,6 +1505,47 @@ mod tests {
         assert_eq!(snap.files[0].sha256, Sha256Hex::from_bytes([3; 32]));
         assert_eq!(snap.files[0].fixed_volume, Some(true));
         assert_eq!(snap.files[0].user_writable, Some(true));
+    }
+
+    #[tokio::test]
+    async fn drift_updates_require_contiguous_tenant_scoped_history() {
+        let store = MemoryDeviceInventory::default();
+        let device = HostId(id(3));
+        let a = TenantId(id(1));
+        let b = TenantId(id(2));
+        let mut batch = InventoryBatch {
+            generation: 1,
+            seq: 1,
+            kind: BatchKind::Snapshot { final_batch: true },
+            entries: BoundedVec::new(vec![present("one.exe", 1, true, false)]).unwrap(),
+        };
+        for tenant in [a, b] {
+            store
+                .apply_batch(tenant, device, &batch, ts(1))
+                .await
+                .unwrap();
+        }
+        batch.kind = BatchKind::Delta;
+        for seq in 2..=66 {
+            batch.seq = seq;
+            batch.entries = BoundedVec::new(vec![present(
+                "two.exe",
+                u8::try_from(seq).unwrap(),
+                true,
+                false,
+            )])
+            .unwrap();
+            store.apply_batch(a, device, &batch, ts(1)).await.unwrap();
+        }
+        assert!(store.changes_since(a, device, 1, 1).is_none());
+        let update = store.changes_since(a, device, 1, 2).unwrap();
+        assert_eq!(update.live_count, 2);
+        assert_eq!(update.present.len(), 1);
+        assert_eq!(update.present[0].sha256, Sha256Hex::from_bytes([66; 32]));
+        let other = store.changes_since(b, device, 1, 1).unwrap();
+        assert_eq!(other.live_count, 1);
+        assert_eq!(other.seq, 1);
+        assert!(other.present.is_empty() && other.removed.is_empty());
     }
 
     #[tokio::test]

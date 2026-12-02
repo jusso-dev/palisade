@@ -790,6 +790,7 @@ fn dev() -> Dev {
             devices: Arc::clone(&devices),
             events: Arc::new(crate::enrol::MemoryEvents::default()),
             repo: Arc::clone(&repo),
+            drift_cache: Arc::default(),
             device_inventories: None,
             clock: Arc::new(Fixed),
             limits: Limits::DEFAULT,
@@ -1612,12 +1613,6 @@ async fn full_device_inventory_enables_complete_baseline_and_missing_drift() {
         ])
         .unwrap(),
     };
-    let r = inv_store
-        .apply_batch(tenant(), device(2), &clone_delta, at(12))
-        .await
-        .unwrap();
-    assert!(r.complete);
-
     let app = d.routes.clone().routes();
     // Capture template baseline: must be complete (partial = false) and carry fixed_volume.
     let (s, cap, _) = call(
@@ -1702,17 +1697,34 @@ async fn full_device_inventory_enables_complete_baseline_and_missing_drift() {
             .all(|e| e.user_writable == Some(false))
     );
 
+    let path = format!(
+        "/dev/v1/baselines/{baseline_id}/drift?device={}",
+        device(2).0
+    );
+    let (status, clean, _) = call(&app, get(&path)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(clean["devices"][0]["metrics"]["drift"], 0);
+    let full_reads = || {
+        inv_store
+            .snapshot_reads
+            .load(std::sync::atomic::Ordering::Relaxed)
+    };
+    let cold_reads = full_reads();
+    let r = inv_store
+        .apply_batch(tenant(), device(2), &clone_delta, at(12))
+        .await
+        .unwrap();
+    assert!(r.complete);
+
     // Drift of device 2 against template baseline reports both Added (extra.exe) and Missing (b.exe)
     // with missing_unknown == false.
-    let (s, drift_resp, _) = call(
-        &app,
-        get(&format!(
-            "/dev/v1/baselines/{baseline_id}/drift?device={}",
-            device(2).0
-        )),
-    )
-    .await;
+    let (s, drift_resp, _) = call(&app, get(&path)).await;
     assert_eq!(s, StatusCode::OK, "{drift_resp}");
+    assert_eq!(
+        full_reads(),
+        cold_reads,
+        "warm report read the whole inventory"
+    );
     let dev_drift = &drift_resp["devices"][0];
     assert_eq!(dev_drift["missing_unknown"], false, "{dev_drift}");
     let changes: Vec<&str> = dev_drift["findings"]
@@ -1723,4 +1735,60 @@ async fn full_device_inventory_enables_complete_baseline_and_missing_drift() {
         .collect();
     assert!(changes.contains(&"added"), "{dev_drift}");
     assert!(changes.contains(&"missing"), "{dev_drift}");
+
+    // Same inventory sequence, new execution evidence. Rebuild to include it.
+    let event = crate::apps::fixture::event(
+        "exec.decision",
+        2,
+        serde_json::json!({
+            "tenant_id": tenant(), "file": {"hashes": {"sha256": sha(3)}}
+        }),
+    );
+    crate::enrol::EventStore::store(&*d.routes.events, tenant(), device(2), &event).unwrap();
+    let (status, after, _) = call(&app, get(&path)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(full_reads(), cold_reads + 1);
+    let drift = &after["devices"][0];
+    assert!(
+        drift["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["executed"] == true)
+    );
+    assert!(!drift["exec_mismatch"].as_array().unwrap().is_empty());
+
+    // A late identity on the same hash can change severity and display facts.
+    let refreshed = IdentityUpload {
+        sha256: sha(3),
+        trigger: Trigger::Inventory,
+        content: Rec::pe(sha(3), "exe")
+            .signed("New signer", "Suite")
+            .content(),
+        observation: None,
+        refresh: false,
+    };
+    d.repo.put_identity(
+        tenant(),
+        device(2),
+        &refreshed,
+        LibVersion::new("0.2.0").unwrap(),
+        at(15),
+    );
+    let (status, after, _) = call(&app, get(&path)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(full_reads(), cold_reads + 2);
+    let mut facts = crate::apps::Evidence::default();
+    facts.add_event(&event);
+    let snapshot = inv_store.snapshot(tenant(), device(2)).unwrap();
+    let inventory = full_device_inventory(
+        device(2),
+        Some("HOST-2".into()),
+        Some(uuid(0xbb)),
+        &snapshot,
+        &facts,
+        &|hash| d.repo.identity(tenant(), hash).map(|i| i.content),
+    );
+    let expected = drift::compare_checked(&stored, &inventory, &drift::Options::default()).unwrap();
+    assert_eq!(after["devices"][0], serde_json::json!(expected));
 }

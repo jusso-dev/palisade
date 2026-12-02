@@ -37,6 +37,9 @@
 //! - `POST /dev/v1/drift/scheduled`: runs every scheduled report that is
 //!   due (the hook a job runner calls).
 
+mod live_drift;
+pub use live_drift::LiveDrift;
+
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -81,6 +84,8 @@ pub struct DevBaselines {
     pub repo: Arc<MemoryRepository>,
     /// Full per-device uploaded inventories (#480), when enabled.
     pub device_inventories: Option<Arc<dyn DeviceInventoryStore>>,
+    /// Incremental comparison state for immutable captures.
+    pub drift_cache: Arc<LiveDrift>,
     /// The clock.
     pub clock: Arc<dyn Clock + Send + Sync>,
     /// The offline-scan import limits.
@@ -132,7 +137,7 @@ impl DevBaselines {
         ev
     }
 
-    fn active_device(&self, device: HostId) -> Option<DeviceRecord> {
+    pub(super) fn active_device(&self, device: HostId) -> Option<DeviceRecord> {
         self.devices
             .device(device)
             .filter(|d| d.tenant == self.tenant && !d.revoked)
@@ -147,9 +152,6 @@ impl DevBaselines {
 
     async fn inventory_for(&self, d: DeviceRecord, evidence: &Evidence) -> Inventory {
         let device = d.device;
-        let repo = Arc::clone(&self.repo);
-        let tenant = self.tenant;
-        let identity = move |s: &Sha256Hex| repo.identity(tenant, s).map(|i| i.content);
         if let Some(store) = self.device_inventories.as_ref()
             && let Ok(Some(snap)) = store.device_inventory(self.tenant, device).await
         {
@@ -159,9 +161,14 @@ impl DevBaselines {
                 Some(d.group),
                 &snap,
                 evidence,
-                &identity,
+                &|sha| self.repo.identity(self.tenant, sha).map(|i| i.content),
             );
         }
+        self.observed_inventory(d, evidence)
+    }
+
+    fn observed_inventory(&self, d: DeviceRecord, evidence: &Evidence) -> Inventory {
+        let device = d.device;
         let observed = self.repo.device_files(self.tenant, device);
         device_inventory(
             device,
@@ -169,17 +176,8 @@ impl DevBaselines {
             Some(d.group),
             &observed,
             evidence,
-            &identity,
+            &|sha| self.repo.identity(self.tenant, sha).map(|i| i.content),
         )
-    }
-
-    pub(super) async fn group_inventory(&self, group: Uuid7, device: HostId) -> Option<Inventory> {
-        let member = self.active_device(device).filter(|d| d.group == group)?;
-        let mut evidence = Evidence::default();
-        for event in self.events.device_events(self.tenant, device, |_| true) {
-            evidence.add_event(&event);
-        }
-        Some(self.inventory_for(member, &evidence).await)
     }
 
     async fn inventories(&self) -> Vec<Inventory> {
@@ -210,9 +208,13 @@ fn internal(e: &crate::db::DbError) -> Response {
 
 /// A refusal from a helper: a status and, unless bare, a problem detail.
 /// Small, so helper results stay cheap to return.
-struct Refusal(StatusCode, Option<String>);
+pub(super) struct Refusal(StatusCode, Option<String>);
 
 impl Refusal {
+    pub(super) fn into_problem(self) -> Problem {
+        detailed_problem(self.0, self.1.unwrap_or_default())
+    }
+
     fn new(status: StatusCode, detail: impl Into<String>) -> Self {
         Self(status, Some(detail.into()))
     }
@@ -725,26 +727,33 @@ async fn drift_now(
         Err(r) => return r.into_response(),
     };
     let q = query(raw.as_deref());
-    let inventories = match q.get("device") {
+    let members = match q.get("device") {
         Some(d) => {
-            let Ok(d) = d.parse::<Uuid7>() else {
+            let Ok(id) = d.parse::<Uuid7>() else {
                 return problem(StatusCode::BAD_REQUEST, "`device` is not a UUIDv7");
             };
-            match s.inventory(HostId(d), &s.evidence()).await {
-                Some(i) => vec![i],
-                None => return problem(StatusCode::NOT_FOUND, "no such device"),
-            }
+            let Some(member) = s.active_device(HostId(id)) else {
+                return problem(StatusCode::NOT_FOUND, "no such device");
+            };
+            vec![member]
         }
-        None => s.inventories().await,
+        None => s
+            .devices
+            .devices()
+            .into_iter()
+            .filter(|d| d.tenant == s.tenant && !d.revoked)
+            .collect(),
     };
-    let o = Options::default();
-    let mut devices = Vec::with_capacity(inventories.len());
-    for i in &inventories {
-        match drift::compare_checked(&b, i, &o) {
-            Ok(d) => devices.push(d),
-            Err(mismatch) => {
-                return problem(StatusCode::UNPROCESSABLE_ENTITY, mismatch.to_string());
-            }
+    let evidence = s.report_evidence(None);
+    let b = Arc::new(b);
+    let mut devices = Vec::with_capacity(members.len());
+    for member in members {
+        match s
+            .report_device(b.clone(), member, evidence.clone(), &Options::default())
+            .await
+        {
+            Ok(drift) => devices.push(drift),
+            Err(e) => return e.into_response(),
         }
     }
     axum::Json(json!({ "baseline": b.summary(), "devices": devices })).into_response()
@@ -821,22 +830,55 @@ async fn remove_report(State(s): State<DevBaselines>, Path(id): Path<String>) ->
 
 /// Runs one report now and stores the run.
 async fn execute(s: &DevBaselines, d: &Definition) -> Result<drift::Run, Refusal> {
-    let inventories = s.inventories().await;
     let at = s.clock.now();
     let Some(id) = new_id(at) else {
         return Err(Refusal::new(StatusCode::INTERNAL_SERVER_ERROR, "no run ID"));
     };
-    let (entries, filter, partial) = match d.reference {
-        ReferenceSpec::Baseline { id } => match s.store.get(s.tenant, id).await {
-            Ok(Some(b)) => (b.entries, b.filter, b.partial),
-            Ok(None) => {
-                return Err(Refusal::new(
-                    StatusCode::UNPROCESSABLE_ENTITY,
-                    "the report's baseline no longer exists",
-                ));
+    let inventories = match d.reference {
+        ReferenceSpec::Baseline { .. } => Vec::new(),
+        _ => s.inventories().await,
+    };
+    let evaluate = |entries: Vec<super::Entry>, filter: Filter, partial| {
+        drift::evaluate(
+            d,
+            Reference {
+                entries: &entries,
+                filter: &filter,
+            },
+            partial,
+            &inventories,
+            id,
+            at,
+        )
+    };
+    let run = match d.reference {
+        ReferenceSpec::Baseline { id: capture } => {
+            let baseline = Arc::new(
+                s.store
+                    .get(s.tenant, capture)
+                    .await
+                    .map_err(|e| Refusal::db(&e))?
+                    .ok_or_else(|| {
+                        Refusal::new(
+                            StatusCode::UNPROCESSABLE_ENTITY,
+                            "the report's baseline no longer exists",
+                        )
+                    })?,
+            );
+            let evidence = s.report_evidence(None);
+            let mut devices = Vec::new();
+            for member in s.devices.devices().into_iter().filter(|member| {
+                member.tenant == s.tenant
+                    && !member.revoked
+                    && d.target.covers_member(member.device, Some(member.group))
+            }) {
+                devices.push(
+                    s.report_device(baseline.clone(), member, evidence.clone(), &d.options)
+                        .await?,
+                );
             }
-            Err(e) => return Err(Refusal::db(&e)),
-        },
+            drift::finish_run(d, baseline.entries.len(), baseline.partial, devices, id, at)
+        }
         ReferenceSpec::Device { device } => {
             let Some(inv) = inventories.iter().find(|i| i.device == device) else {
                 return Err(Refusal::new(
@@ -851,7 +893,7 @@ async fn execute(s: &DevBaselines, d: &Definition) -> Result<drift::Run, Refusal
                 .map(super::Entry::from_file)
                 .filter(|e| filter.keeps(e))
                 .collect();
-            (entries, filter, inv.partial)
+            evaluate(entries, filter, inv.partial)
         }
         ReferenceSpec::Consensus { percent } => {
             let targeted: Vec<Inventory> = inventories
@@ -864,20 +906,9 @@ async fn execute(s: &DevBaselines, d: &Definition) -> Result<drift::Run, Refusal
                 .into_iter()
                 .filter(|e| filter.keeps(e))
                 .collect();
-            (entries, filter, targeted.iter().any(|i| i.partial))
+            evaluate(entries, filter, targeted.iter().any(|i| i.partial))
         }
     };
-    let run = drift::evaluate(
-        d,
-        Reference {
-            entries: &entries,
-            filter: &filter,
-        },
-        partial,
-        &inventories,
-        id,
-        at,
-    );
     s.store
         .save_run(s.tenant, &run)
         .await

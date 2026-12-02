@@ -819,9 +819,13 @@ impl Target {
     /// Whether the target covers `inv`.
     #[must_use]
     pub fn covers(&self, inv: &Inventory) -> bool {
+        self.covers_member(inv.device, inv.group)
+    }
+
+    pub(super) fn covers_member(&self, device: HostId, member_group: Option<Uuid7>) -> bool {
         match self {
-            Self::Devices { devices } => devices.contains(&inv.device),
-            Self::Group { group } => inv.group == Some(*group),
+            Self::Devices { devices } => devices.contains(&device),
+            Self::Group { group } => member_group == Some(*group),
             Self::All => true,
         }
     }
@@ -1074,11 +1078,29 @@ pub fn evaluate_with_policy(
     id: Uuid7,
     at: Timestamp,
 ) -> Run {
-    let mut devices: Vec<DeviceDrift> = inventories
+    let devices = inventories
         .iter()
         .filter(|i| def.target.covers(i))
         .map(|i| compare_with_policy(reference, i, policy, &def.options))
         .collect();
+    finish_run(
+        def,
+        reference.entries.len(),
+        reference_partial,
+        devices,
+        id,
+        at,
+    )
+}
+
+pub(super) fn finish_run(
+    def: &Definition,
+    reference_entries: usize,
+    reference_partial: bool,
+    mut devices: Vec<DeviceDrift>,
+    id: Uuid7,
+    at: Timestamp,
+) -> Run {
     devices.sort_by(|a, b| {
         b.metrics
             .risk_drift
@@ -1118,7 +1140,7 @@ pub fn evaluate_with_policy(
         id,
         report: def.id,
         at,
-        reference_entries: reference.entries.len() as u64,
+        reference_entries: reference_entries as u64,
         devices,
         totals,
         alerts,

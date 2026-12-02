@@ -208,6 +208,7 @@ struct DiagnosticsUpload {
 
 #[derive(Debug, Default)]
 struct RepoState {
+    identity_revisions: BTreeMap<TenantId, u64>,
     identities: BTreeMap<(TenantId, Sha256Hex), StoredIdentity>,
     /// Short, tenant-scoped claims between negotiation and successful upload.
     claims: BTreeMap<TenantId, BTreeMap<Sha256Hex, IdentityClaim>>,
@@ -384,6 +385,15 @@ impl MemoryRepository {
         Ok("queued")
     }
 
+    /// Revision of identity enrichment used by complete-inventory drift.
+    pub(crate) fn identity_revision(&self, tenant: TenantId) -> u64 {
+        self.lock()
+            .identity_revisions
+            .get(&tenant)
+            .copied()
+            .unwrap_or(0)
+    }
+
     /// The number of identities stored, across tenants.
     #[must_use]
     pub fn identity_count(&self) -> usize {
@@ -476,7 +486,7 @@ impl FileRepository for MemoryRepository {
             }
             retired
         };
-        match s.identities.get_mut(&key) {
+        let stored = match s.identities.get_mut(&key) {
             Some(existing)
                 if refresh
                     && existing.lib_version.cmp_numbers(&lib) == std::cmp::Ordering::Equal =>
@@ -506,7 +516,11 @@ impl FileRepository for MemoryRepository {
                 );
                 Stored::New
             }
+        };
+        if stored == Stored::New {
+            *s.identity_revisions.entry(tenant).or_default() += 1;
         }
+        stored
     }
 
     fn identity(&self, tenant: TenantId, sha256: &Sha256Hex) -> Option<StoredIdentity> {

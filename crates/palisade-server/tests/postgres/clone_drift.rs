@@ -14,8 +14,14 @@ use palisade_proto::{
     pki::leaf_key::LeafKey,
 };
 use palisade_server::{
-    baseline::drift::{Change, DeviceDrift, Run},
+    apps::Evidence,
+    baseline::{
+        Baseline,
+        drift::{Change, DeviceDrift, Options, Run, compare_checked},
+        full_device_inventory,
+    },
     enrol::dev::{DEV_GROUP, DEV_TENANT, DevServer},
+    enrol::{DeviceInventoryStore, EnrolStore, FileRepository},
     http::{ClientCert, Peer},
     token::{CreateTokenRequest, TokenStore},
 };
@@ -168,6 +174,33 @@ fn assert_drift(d: &DeviceDrift, installed: bool) {
     );
 }
 
+// Independent oracle: read the committed inventory and compare every row again.
+fn full(dev: &DevServer, device: HostId, baseline: &Baseline) -> DeviceDrift {
+    let member = dev.store.device(device).unwrap();
+    let mut evidence = Evidence::default();
+    for event in dev
+        .events
+        .events()
+        .iter()
+        .filter(|e| e.tenant_id == member.tenant && e.host.id == device)
+    {
+        evidence.add_event(event);
+    }
+    let inventory = full_device_inventory(
+        device,
+        Some(member.hostname),
+        Some(member.group),
+        &dev.inventory.snapshot(member.tenant, device).unwrap(),
+        &evidence,
+        &|hash| {
+            dev.repo
+                .identity(member.tenant, hash)
+                .map(|identity| identity.content)
+        },
+    );
+    compare_checked(baseline, &inventory, &Options::default()).unwrap()
+}
+
 async fn exercise(arch: &str, corpus: &str, count: u64) {
     let Some(f) = Fixture::new(&format!("clone_{arch}")).await else {
         return;
@@ -232,6 +265,12 @@ async fn exercise(arch: &str, corpus: &str, count: u64) {
     assert_eq!(baseline["source_ref"], json!(template_id));
     assert_eq!(baseline["source"], "template_image");
     assert_eq!(baseline["partial"], false);
+    let stored = dev
+        .baselines
+        .get(tenant, baseline["id"].as_str().unwrap().parse().unwrap())
+        .await
+        .unwrap()
+        .unwrap();
     let assignment = format!("/api/v1/groups/{group}/baseline");
     assert_eq!(
         call(
@@ -252,6 +291,18 @@ async fn exercise(arch: &str, corpus: &str, count: u64) {
     let mut clients = BTreeMap::new();
     for n in 1..=10 {
         let (device, client) = enrol(&dev, n, arch, dev.code.expose()).await;
+        if n == 3 {
+            let (status, partial) = call(
+                &app,
+                Method::GET,
+                &format!("{assignment}/drift/{}", device.0),
+                auth,
+                &Value::Null,
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(partial["drift"]["missing_unknown"], true);
+        }
         ingest(&client, 1, snapshot.clone(), &files).await;
         clients.insert(n, (device, client));
     }
@@ -310,6 +361,7 @@ async fn exercise(arch: &str, corpus: &str, count: u64) {
         );
         for d in run.devices {
             assert_drift(&d, modified.contains(&d.device));
+            assert_eq!(d, full(&dev, d.device, &stored));
             if after_install {
                 let (status, assigned) = call(
                     &app,
@@ -335,6 +387,151 @@ async fn exercise(arch: &str, corpus: &str, count: u64) {
         )
         .await
         .0,
+        StatusCode::NOT_FOUND
+    );
+    // Move one reference file. A conflicting retry of the same sequence must
+    // never replace its committed payload in the cache or in inventory.
+    let (device, client) = clients.get(&3).unwrap();
+    let path = format!("{assignment}/drift/{}", device.0);
+    let original = files.first().unwrap();
+    let moved = present(
+        r"C:\Renamed\component.dll",
+        original["sha256"].as_str().unwrap(),
+    );
+    let remove = json!({"op":"removed", "path":original["path"], "observed_at":"2026-11-30T12:00:00.000000Z"});
+    ingest(client, 3, json!({"type":"delta"}), &[moved.clone(), remove]).await;
+    ingest(
+        client,
+        3,
+        json!({"type":"delta"}),
+        std::slice::from_ref(original),
+    )
+    .await;
+    let changes = dev.inventory.changes_since(tenant, *device, 1, 2).unwrap();
+    assert_eq!((changes.present.len(), changes.removed.len()), (1, 1));
+    let expected = full(&dev, *device, &stored);
+    assert_eq!(expected.moved, 1);
+    for (generation, seq, kind, entries) in [
+        // Gap is not applied. Staging leaves the previous generation visible.
+        (1, 5, json!({"type":"delta"}), vec![original.clone()]),
+        (
+            2,
+            1,
+            json!({"type":"snapshot","final_batch":false}),
+            vec![moved.clone()],
+        ),
+    ] {
+        let (status, ack) = call(
+            client,
+            Method::POST,
+            PATH_INVENTORY,
+            None,
+            &json!({"generation":generation, "seq":seq, "kind":kind, "entries":entries}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(ack["acked_seq"], if generation == 1 { 3 } else { 1 });
+        let (status, body) = call(&app, Method::GET, &path, auth, &Value::Null).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["drift"], json!(expected));
+    }
+    let (status, ack) = call(
+        client,
+        Method::POST,
+        PATH_INVENTORY,
+        None,
+        &json!({"generation":2,"seq":2,"kind":snapshot,"entries":[]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(ack["complete"], true);
+    let (status, body) = call(&app, Method::GET, &path, auth, &Value::Null).await;
+    assert_eq!(status, StatusCode::OK);
+    let replaced = full(&dev, *device, &stored);
+    assert!(replaced.missing > 0);
+    assert_eq!(body["drift"], json!(replaced));
+    // Reassign the warm group to a capture of the replacement inventory.
+    let (status, new) = call(
+        &app,
+        Method::POST,
+        "/dev/v1/baselines/capture",
+        None,
+        &json!({"device":device,"meta":{"name":"Replacement","arch":arch}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let new_id = &new["baseline"]["id"];
+    assert_ne!(new_id, &pin["baseline_id"]);
+    assert_eq!(
+        call(
+            &app,
+            Method::PUT,
+            &assignment,
+            auth,
+            &json!({"baseline_id":new_id,"target_arch":arch})
+        )
+        .await
+        .0,
+        StatusCode::NO_CONTENT
+    );
+    let (status, body) = call(&app, Method::GET, &path, auth, &Value::Null).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(&body["baseline"]["id"], new_id);
+    let new = dev
+        .baselines
+        .get(tenant, new_id.as_str().unwrap().parse().unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(body["drift"], json!(full(&dev, *device, &new)));
+    assert_eq!(body["drift"]["findings"], json!([]));
+    let mut member = dev.store.device(*device).unwrap();
+    member.group = dev.store.device(template_id).unwrap().group;
+    dev.store.add_device(member.clone());
+    assert_eq!(
+        call(&app, Method::GET, &path, auth, &Value::Null).await.0,
+        StatusCode::NOT_FOUND
+    );
+    member.group = group;
+    dev.store.add_device(member);
+    assert_eq!(
+        call(&app, Method::GET, &path, auth, &Value::Null).await.0,
+        StatusCode::OK
+    );
+    let foreign = dev
+        .unlock_tokens
+        .issue(
+            CreateTokenRequest {
+                tenant: TenantId(group),
+                env: "test".into(),
+                scopes: vec![format!("baseline:group_read:{group}")],
+                description: "other tenant".into(),
+                created_by: "operator".into(),
+                expires_at: None,
+            },
+            dev.clock.now(),
+        )
+        .unwrap();
+    assert_eq!(
+        call(
+            &app,
+            Method::GET,
+            &path,
+            Some(foreign.token.expose().as_str()),
+            &Value::Null
+        )
+        .await
+        .0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        call(&app, Method::DELETE, &assignment, auth, &Value::Null)
+            .await
+            .0,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        call(&app, Method::GET, &path, auth, &Value::Null).await.0,
         StatusCode::NOT_FOUND
     );
     eprintln!(
