@@ -910,13 +910,17 @@ async fn dev_command(
     let Ok(command) = serde_json::from_slice::<palisade_proto::comms::repo::Command>(&body) else {
         return StatusCode::BAD_REQUEST.into_response();
     };
-    if state
+    let Some(tenant) = dev_tenant() else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    match state
         .service
-        .queue_command(palisade_proto::events::HostId(device), command)
+        .queue_command(tenant, palisade_proto::events::HostId(device), command)
+        .await
     {
-        StatusCode::ACCEPTED.into_response()
-    } else {
-        StatusCode::NOT_FOUND.into_response()
+        Ok(true) => StatusCode::ACCEPTED.into_response(),
+        Ok(false) => StatusCode::NOT_FOUND.into_response(),
+        Err(error) => super::store_failure(error).into_response(),
     }
 }
 

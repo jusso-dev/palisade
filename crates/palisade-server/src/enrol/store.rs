@@ -256,6 +256,55 @@ pub struct DeviceRecord {
 }
 
 impl DeviceRecord {
+    pub(super) fn check_fingerprint(
+        &mut self,
+        now: Timestamp,
+        source_ip: IpAddr,
+        smbios_uuid: Option<&str>,
+        macs: &[String],
+        window_micros: i64,
+        auto_quarantine: bool,
+    ) -> Option<DuplicateReason> {
+        // Clear stale marker on successful check-in.
+        self.stale_at = None;
+        let in_window = self.last_seen.is_some_and(|prev| {
+            now.unix_micros().saturating_sub(prev.unix_micros()).abs() <= window_micros
+        });
+        let mut reason = None;
+        if let Some(incoming) = smbios_uuid {
+            if let Some(existing) = &self.smbios_uuid {
+                if !existing.eq_ignore_ascii_case(incoming) {
+                    reason = Some(DuplicateReason::SmbiosMismatch);
+                }
+            } else {
+                self.smbios_uuid = Some(incoming.to_owned());
+            }
+        }
+        if reason.is_none() && !macs.is_empty() {
+            if !self.macs.is_empty() && in_window {
+                let overlaps = macs
+                    .iter()
+                    .any(|m| self.macs.iter().any(|old| old.eq_ignore_ascii_case(m)));
+                if !overlaps {
+                    reason = Some(DuplicateReason::MacMismatch);
+                }
+            } else if self.macs.is_empty() {
+                self.macs = macs.to_vec();
+            }
+        }
+        if reason.is_none() && in_window && self.last_ip.is_some_and(|prev_ip| prev_ip != source_ip)
+        {
+            reason = Some(DuplicateReason::ConcurrentIp);
+        }
+        self.last_ip = Some(source_ip);
+        if reason.is_some() {
+            self.duplicate_suspected = true;
+            if auto_quarantine {
+                self.quarantined = true;
+            }
+        }
+        reason
+    }
     /// Current lifecycle status derived from revocation, quarantine and stale
     /// flags.
     #[must_use]
@@ -941,44 +990,14 @@ impl EnrolStore for MemoryStore {
         if d.revoked {
             return None;
         }
-        // Clear stale marker on successful check-in.
-        d.stale_at = None;
-        let in_window = d.last_seen.is_some_and(|prev| {
-            now.unix_micros().saturating_sub(prev.unix_micros()).abs() <= window_micros
-        });
-        let mut reason = None;
-        if let Some(incoming) = smbios_uuid {
-            if let Some(existing) = &d.smbios_uuid {
-                if !existing.eq_ignore_ascii_case(incoming) {
-                    reason = Some(DuplicateReason::SmbiosMismatch);
-                }
-            } else {
-                d.smbios_uuid = Some(incoming.to_owned());
-            }
-        }
-        if reason.is_none() && !macs.is_empty() {
-            if !d.macs.is_empty() && in_window {
-                let overlaps = macs
-                    .iter()
-                    .any(|m| d.macs.iter().any(|old| old.eq_ignore_ascii_case(m)));
-                if !overlaps {
-                    reason = Some(DuplicateReason::MacMismatch);
-                }
-            } else if d.macs.is_empty() {
-                d.macs = macs.to_vec();
-            }
-        }
-        if reason.is_none() && in_window && d.last_ip.is_some_and(|prev_ip| prev_ip != source_ip) {
-            reason = Some(DuplicateReason::ConcurrentIp);
-        }
-        d.last_ip = Some(source_ip);
-        if reason.is_some() {
-            d.duplicate_suspected = true;
-            if auto_quarantine {
-                d.quarantined = true;
-            }
-        }
-        reason
+        d.check_fingerprint(
+            now,
+            source_ip,
+            smbios_uuid,
+            macs,
+            window_micros,
+            auto_quarantine,
+        )
     }
 
     fn replace_vdi_hostname(

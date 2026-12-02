@@ -20,7 +20,7 @@ use zeroize::Zeroizing;
 use super::authority::{Authority, AuthorityFiles};
 use super::repo::MemoryRepository;
 use super::store::MemoryStore;
-use super::{EnrolService, EnrolStore, health};
+use super::{DeviceStore, EnrolService, EnrolStore, PgEnrolStore, health};
 use crate::config::{EnrolConfig, ListenerKind};
 use crate::db::Database;
 use crate::secret::read_secret_file;
@@ -73,12 +73,11 @@ impl ProductionEnrol {
         clock: Arc<dyn Clock + Send + Sync>,
         database: Option<&Database>,
     ) -> Result<Self, String> {
-        let store: Arc<dyn EnrolStore> = Arc::new(MemoryStore::default());
-        let stack = Self::load_with_store(cfg, store, clock, database)?;
-        if let Some(db) = database {
-            stack.service.set_policy_database(db.clone());
-        }
-        Ok(stack)
+        let store = match database {
+            Some(db) => DeviceStore::Postgres(PgEnrolStore::new(db.clone())),
+            None => DeviceStore::Local(Arc::new(MemoryStore::default())),
+        };
+        Self::load_stack(cfg, store, clock, database)
     }
 
     /// As [`Self::load`], injecting a custom [`EnrolStore`] implementation.
@@ -92,6 +91,15 @@ impl ProductionEnrol {
         clock: Arc<dyn Clock + Send + Sync>,
         database: Option<&Database>,
     ) -> Result<Self, String> {
+        Self::load_stack(cfg, DeviceStore::Local(store), clock, database)
+    }
+
+    fn load_stack(
+        cfg: &EnrolConfig,
+        store: DeviceStore,
+        clock: Arc<dyn Clock + Send + Sync>,
+        database: Option<&Database>,
+    ) -> Result<Self, String> {
         let now = clock.now();
         let files = authority_files(cfg);
         let authority = Arc::new(Authority::load(&files, now).map_err(|e| e.to_string())?);
@@ -100,7 +108,7 @@ impl ProductionEnrol {
         let unlock = load_unlock_service(cfg, Arc::clone(&clock))?;
 
         let repo = Arc::new(MemoryRepository::default());
-        let service = EnrolService::new(
+        let service = EnrolService::with_store(
             store,
             repo,
             Arc::clone(&authority),

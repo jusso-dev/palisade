@@ -1097,16 +1097,17 @@ pub(super) async fn seed(
     cert: Option<Extension<ClientCert>>,
     body: Bytes,
 ) -> Response {
-    let child = match svc.device(cert.as_ref().map(|Extension(c)| c)) {
+    let child = match svc.device(cert.as_ref().map(|Extension(c)| c)).await {
         Ok(d) => d,
         Err(r) => return r.into_response(),
     };
     let Some(store) = svc.inventory_store() else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    let Some(template) = child
-        .template_id
-        .and_then(|id| svc.store.device(id))
+    let Some(id) = child.template_id else {
+        return StatusCode::CONFLICT.into_response();
+    };
+    let Some(template) = store_result!(svc.scoped_device(child.tenant, id).await)
         .filter(|t| t.device != child.device && t.tenant == child.tenant && t.group == child.group)
     else {
         return StatusCode::CONFLICT.into_response();
@@ -1181,7 +1182,7 @@ pub(super) async fn ingest(
     cert: Option<Extension<ClientCert>>,
     body: Bytes,
 ) -> Response {
-    let device = match svc.device(cert.as_ref().map(|Extension(c)| c)) {
+    let device = match svc.device(cert.as_ref().map(|Extension(c)| c)).await {
         Ok(d) => d,
         Err(r) => return r.into_response(),
     };
@@ -1322,7 +1323,7 @@ pub(super) async fn reconcile(
     cert: Option<Extension<ClientCert>>,
     body: Bytes,
 ) -> Response {
-    let device = match svc.device(cert.as_ref().map(|Extension(c)| c)) {
+    let device = match svc.device(cert.as_ref().map(|Extension(c)| c)).await {
         Ok(d) => d,
         Err(r) => return r.into_response(),
     };

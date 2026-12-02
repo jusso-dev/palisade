@@ -315,7 +315,7 @@ jobs:
       - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         with:
           tool: cargo-nextest@0.9.152
-      - run: cargo nextest run -p palisade-server --test postgres --locked --profile ci
+      - run: cargo nextest run -p palisade-server --test postgres --test tls_compliance --locked --profile ci
       - name: Test summary
         if: ${{ !cancelled() }}
         run: cargo xtask test-summary postgres target/nextest/ci/junit.xml

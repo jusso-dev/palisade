@@ -841,7 +841,7 @@ pub(super) async fn have(
     cert: Option<Extension<ClientCert>>,
     body: Bytes,
 ) -> Response {
-    let device = match svc.device(cert.as_ref().map(|e| &e.0)) {
+    let device = match svc.device(cert.as_ref().map(|e| &e.0)).await {
         Ok(d) => d,
         Err(r) => return r.into_response(),
     };
@@ -875,7 +875,7 @@ pub(super) async fn identities(
     cert: Option<Extension<ClientCert>>,
     body: Bytes,
 ) -> Response {
-    let device = match svc.device(cert.as_ref().map(|e| &e.0)) {
+    let device = match svc.device(cert.as_ref().map(|e| &e.0)).await {
         Ok(d) => d,
         Err(r) => return r.into_response(),
     };
@@ -937,7 +937,7 @@ pub(super) async fn file_chunk(
     cert: Option<Extension<ClientCert>>,
     body: Bytes,
 ) -> Response {
-    let device = match svc.device(cert.as_ref().map(|e| &e.0)) {
+    let device = match svc.device(cert.as_ref().map(|e| &e.0)).await {
         Ok(d) => d,
         Err(r) => return r.into_response(),
     };
@@ -979,7 +979,7 @@ pub(super) async fn file_refused(
     cert: Option<Extension<ClientCert>>,
     body: Bytes,
 ) -> Response {
-    let device = match svc.device(cert.as_ref().map(|e| &e.0)) {
+    let device = match svc.device(cert.as_ref().map(|e| &e.0)).await {
         Ok(d) => d,
         Err(r) => return r.into_response(),
     };
@@ -1011,7 +1011,7 @@ pub(super) async fn identity_unavailable(
     cert: Option<Extension<ClientCert>>,
     body: Bytes,
 ) -> Response {
-    let device = match svc.device(cert.as_ref().map(|e| &e.0)) {
+    let device = match svc.device(cert.as_ref().map(|e| &e.0)).await {
         Ok(d) => d,
         Err(r) => return r.into_response(),
     };

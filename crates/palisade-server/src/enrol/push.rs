@@ -32,7 +32,7 @@ impl AgentService for Service {
         &self,
         request: Request<CheckInReport>,
     ) -> Result<Response<CheckInReply>, Status> {
-        self.authenticate_probe(&request)?;
+        self.authenticate_probe(&request).await?;
         let cert = request
             .extensions()
             .get::<ClientCert>()
@@ -62,7 +62,7 @@ impl AgentService for Service {
         &self,
         request: Request<PolicyRequest>,
     ) -> Result<Response<SignedPolicy>, Status> {
-        self.authenticate_probe(&request)?;
+        self.authenticate_probe(&request).await?;
         self.published(request.extensions().get::<ClientCert>(), None)
             .await
     }
@@ -71,7 +71,7 @@ impl AgentService for Service {
         &self,
         request: Request<DeltaRequest>,
     ) -> Result<Response<SignedPolicy>, Status> {
-        self.authenticate_probe(&request)?;
+        self.authenticate_probe(&request).await?;
         let bytes = request
             .get_ref()
             .base_sha256
@@ -89,7 +89,7 @@ impl AgentService for Service {
         &self,
         request: Request<UploadBatch>,
     ) -> Result<Response<EventReceipt>, Status> {
-        let (cert, body) = self.batch(request, comms::ingest::MAX_EVENTS_BODY)?;
+        let (cert, body) = self.batch(request, comms::ingest::MAX_EVENTS_BODY).await?;
         let reply = super::ingest_events(State(Arc::clone(&self.0)), cert, body).await;
         Self::receipt(reply, comms::ingest::MAX_ACK_BODY).await
     }
@@ -98,7 +98,9 @@ impl AgentService for Service {
         &self,
         request: Request<UploadBatch>,
     ) -> Result<Response<InventoryReceipt>, Status> {
-        let (cert, body) = self.batch(request, comms::inventory::MAX_INVENTORY_BODY)?;
+        let (cert, body) = self
+            .batch(request, comms::inventory::MAX_INVENTORY_BODY)
+            .await?;
         let reply = super::inventory::ingest(State(Arc::clone(&self.0)), cert, body).await;
         Self::receipt(reply, comms::inventory::MAX_INVENTORY_REPLY).await
     }
@@ -107,7 +109,7 @@ impl AgentService for Service {
         &self,
         request: Request<CommandRequest>,
     ) -> Result<Response<CommandBatch>, Status> {
-        self.authenticate_probe(&request)?;
+        self.authenticate_probe(&request).await?;
         let cert = request
             .extensions()
             .get::<ClientCert>()
@@ -121,7 +123,7 @@ impl AgentService for Service {
         &self,
         request: Request<CommandAckBatch>,
     ) -> Result<Response<CommandAckReceipt>, Status> {
-        self.authenticate_probe(&request)?;
+        self.authenticate_probe(&request).await?;
         let cert = request
             .extensions()
             .get::<ClientCert>()
@@ -142,13 +144,13 @@ impl AgentService for Service {
         let cert = request.extensions().get::<ClientCert>().cloned();
         let device = svc
             .device(cert.as_ref())
-            .map_err(|_| Status::unauthenticated("device certificate required"))?;
-        let mut publications = if svc.policy_db.get().is_some() {
-            svc.policy_nudges.subscribe()
-        } else {
-            svc.store
+            .await
+            .map_err(|e| grpc_refusal(e, Status::unauthenticated("device certificate required")))?;
+        let mut publications = match svc.policy_store() {
+            super::DeviceStore::Postgres(_) => svc.policy_nudges.subscribe(),
+            super::DeviceStore::Local(store) => store
                 .publications()
-                .ok_or_else(|| Status::unavailable("store does not support subscriptions"))?
+                .ok_or_else(|| Status::unavailable("store does not support subscriptions"))?,
         };
         let mut commands = svc.command_nudges.subscribe();
         let requested = request.into_inner();
@@ -188,6 +190,7 @@ impl AgentService for Service {
                 };
                 if !svc
                     .device(cert.as_ref())
+                    .await
                     .is_ok_and(|d| d.group == device.group && d.tenant == device.tenant)
                 {
                     return;
@@ -234,16 +237,17 @@ impl Service {
         Ok(Response::new(message))
     }
 
-    fn batch(
+    async fn batch(
         &self,
         request: Request<UploadBatch>,
         limit: usize,
     ) -> Result<(Option<Extension<ClientCert>>, Bytes), Status> {
-        self.authenticate_probe(&request)?;
+        self.authenticate_probe(&request).await?;
         let cert = request.extensions().get::<ClientCert>().cloned();
         self.0
             .device(cert.as_ref())
-            .map_err(|_| Status::unauthenticated("device certificate required"))?;
+            .await
+            .map_err(|e| grpc_refusal(e, Status::unauthenticated("device certificate required")))?;
         let clear = match request.into_inner().body {
             Some(upload_batch::Body::CanonicalJson(bytes)) if bytes.len() <= limit => bytes,
             Some(upload_batch::Body::ZstdJson(bytes)) => comms::compression::decode(&bytes, limit)
@@ -256,7 +260,7 @@ impl Service {
 
     // A structurally valid application status proves that this specific RPC
     // survives the proxy, without consuming queued work or touching check-in time.
-    fn authenticate_probe<T>(&self, request: &Request<T>) -> Result<(), Status> {
+    async fn authenticate_probe<T: Sync>(&self, request: &Request<T>) -> Result<(), Status> {
         if request
             .metadata()
             .get("palisade-probe")
@@ -264,7 +268,10 @@ impl Service {
         {
             self.0
                 .device(request.extensions().get::<ClientCert>())
-                .map_err(|_| Status::unauthenticated("device certificate required"))?;
+                .await
+                .map_err(|e| {
+                    grpc_refusal(e, Status::unauthenticated("device certificate required"))
+                })?;
             return Err(Status::invalid_argument("probe received"));
         }
         Ok(())
@@ -275,10 +282,9 @@ impl Service {
         cert: Option<&ClientCert>,
         base: Option<palisade_proto::events::Sha256Hex>,
     ) -> Result<Response<SignedPolicy>, Status> {
-        let device = self
-            .0
-            .device(cert)
-            .map_err(|_| Status::permission_denied("device certificate refused"))?;
+        let device = self.0.device(cert).await.map_err(|e| {
+            grpc_refusal(e, Status::permission_denied("device certificate refused"))
+        })?;
         if device.quarantined {
             let published = self
                 .0
@@ -297,5 +303,12 @@ impl Service {
         Ok(Response::new(SignedPolicy {
             envelope: envelope.to_vec(),
         }))
+    }
+}
+
+fn grpc_refusal(refusal: super::Refusal, denied: Status) -> Status {
+    match refusal {
+        super::Refusal::Unavailable => Status::unavailable("enrolment store unavailable"),
+        _ => denied,
     }
 }

@@ -18,7 +18,7 @@ use sqlx::FromRow;
 use sqlx::types::Uuid;
 
 use super::store::{CodeRecord, CodeRefusal, DeviceRecord, IpNet, Published};
-use crate::db::{Database, DbError, TenantScope};
+use crate::db::{Database, DbError, TenantScope, TenantTx};
 
 /// A certificate lifecycle entry from `palisade.device_certificate`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -42,7 +42,7 @@ pub struct DeviceCertificateRecord {
 /// Postgres-backed enrolment and device certificate store.
 #[derive(Clone, Debug)]
 pub struct PgEnrolStore {
-    db: Database,
+    pub(super) db: Database,
 }
 
 fn uuid(u: Uuid7) -> Uuid {
@@ -88,12 +88,44 @@ fn parse_protection(s: &str) -> Result<KeyProtection, DbError> {
 struct CodeRow {
     group_id: Uuid,
     expires_at_micros: Option<i64>,
-    max_uses: Option<i32>,
-    uses: i32,
+    max_uses: Option<i64>,
+    uses: i64,
     revoked: bool,
     allowed_sources: Vec<String>,
     require_hardware_key: bool,
     permit_replace: bool,
+}
+
+impl CodeRow {
+    fn into_record(self, tenant: TenantId) -> Result<CodeRecord, DbError> {
+        let expires_at = self
+            .expires_at_micros
+            .map(|m| ts(m, "registration_code.expires_at"))
+            .transpose()?;
+        let max_uses = self
+            .max_uses
+            .map(|m| u32::try_from(m).map_err(|_| DbError("invalid max_uses".to_owned())))
+            .transpose()?;
+        let uses = u32::try_from(self.uses).map_err(|_| DbError("invalid uses".to_owned()))?;
+        let allowed_sources = self
+            .allowed_sources
+            .iter()
+            .map(|s| IpNet::from_str(s).map_err(DbError))
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let group = uuid7(self.group_id, "registration_code.group_id")?;
+        Ok(CodeRecord {
+            tenant,
+            group,
+            expires_at,
+            max_uses,
+            uses,
+            revoked: self.revoked,
+            allowed_sources,
+            require_hardware_key: self.require_hardware_key,
+            permit_replace: self.permit_replace,
+        })
+    }
 }
 
 #[derive(FromRow)]
@@ -119,6 +151,18 @@ struct DeviceRow {
     stale_at_micros: Option<i64>,
     replaced_by: Option<Uuid>,
 }
+
+macro_rules! device_rows { () => { "SELECT tenant_id, id, group_id, key_sha256, cert_serial, key_protection,
+                    hostname, vdi_clone, template_id,
+                    (EXTRACT(EPOCH FROM enrolled_at) * 1000000)::bigint AS enrolled_at_micros,
+                    (EXTRACT(EPOCH FROM last_seen) * 1000000)::bigint AS last_seen_micros,
+                    revoked, quarantined, duplicate_suspected, smbios_uuid, macs, last_ip,
+                    (EXTRACT(EPOCH FROM cert_expires_at) * 1000000)::bigint AS cert_expires_at_micros,
+                    (EXTRACT(EPOCH FROM stale_at) * 1000000)::bigint AS stale_at_micros,
+                    replaced_by
+             FROM palisade.device" }; }
+
+mod lifecycle;
 
 impl DeviceRow {
     fn into_record(self) -> Result<DeviceRecord, DbError> {
@@ -201,12 +245,6 @@ impl PgEnrolStore {
     ///
     /// [`DbError`] on database or constraint failure.
     pub async fn add_code(&self, hash: Sha256Hex, record: &CodeRecord) -> Result<(), DbError> {
-        let max_uses = record
-            .max_uses
-            .map(|m| i32::try_from(m).map_err(|_| DbError("max_uses overflows i32".to_owned())))
-            .transpose()?;
-        let uses =
-            i32::try_from(record.uses).map_err(|_| DbError("uses overflows i32".to_owned()))?;
         let sources: Vec<String> = record
             .allowed_sources
             .iter()
@@ -237,8 +275,8 @@ impl PgEnrolStore {
         .bind(hash.as_bytes().to_vec())
         .bind(uuid(record.group))
         .bind(record.expires_at.map(Timestamp::unix_micros))
-        .bind(max_uses)
-        .bind(uses)
+        .bind(record.max_uses.map(i64::from))
+        .bind(i64::from(record.uses))
         .bind(record.revoked)
         .bind(&sources)
         .bind(record.require_hardware_key)
@@ -285,6 +323,19 @@ impl PgEnrolStore {
         now: Timestamp,
     ) -> Result<CodeRecord, Result<CodeRefusal, DbError>> {
         let mut tx = self.db.tenant_tx(&scope(tenant)).await.map_err(Err)?;
+        let record = Self::consume_in(&mut tx, tenant, hash, source, protection, now).await?;
+        tx.commit().await.map_err(Err)?;
+        Ok(record)
+    }
+
+    pub(super) async fn consume_in(
+        tx: &mut TenantTx,
+        tenant: TenantId,
+        hash: &Sha256Hex,
+        source: IpAddr,
+        protection: KeyProtection,
+        now: Timestamp,
+    ) -> Result<CodeRecord, Result<CodeRefusal, DbError>> {
         let row: Option<CodeRow> = sqlx::query_as(
             "SELECT group_id,
                     (EXTRACT(EPOCH FROM expires_at) * 1000000)::bigint AS expires_at_micros,
@@ -302,39 +353,22 @@ impl PgEnrolStore {
         let Some(row) = row else {
             return Err(Ok(CodeRefusal::Rejected));
         };
-        let expires_at = row
-            .expires_at_micros
-            .map(|m| ts(m, "registration_code.expires_at"))
-            .transpose()
-            .map_err(Err)?;
-        let max_uses = row
-            .max_uses
-            .map(|m| u32::try_from(m).map_err(|_| DbError("negative max_uses".to_owned())))
-            .transpose()
-            .map_err(Err)?;
-        let uses = u32::try_from(row.uses).map_err(|_| Err(DbError("negative uses".to_owned())))?;
-        let allowed_sources = row
-            .allowed_sources
-            .iter()
-            .map(|s| IpNet::from_str(s).map_err(DbError))
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(Err)?;
-
-        if row.revoked
-            || expires_at.is_some_and(|e| now >= e)
-            || max_uses.is_some_and(|m| uses >= m)
+        let mut record = row.into_record(tenant).map_err(Err)?;
+        if record.revoked
+            || record.expires_at.is_some_and(|e| now >= e)
+            || record.max_uses.is_some_and(|m| record.uses >= m)
         {
             return Err(Ok(CodeRefusal::Rejected));
         }
-        if !allowed_sources.is_empty() && !allowed_sources.iter().any(|n| n.contains(source)) {
+        if !record.allowed_sources.is_empty()
+            && !record.allowed_sources.iter().any(|n| n.contains(source))
+        {
             return Err(Ok(CodeRefusal::Source));
         }
-        if row.require_hardware_key && protection != KeyProtection::Hardware {
+        if record.require_hardware_key && protection != KeyProtection::Hardware {
             return Err(Ok(CodeRefusal::HardwareKey));
         }
-        let next_uses = uses.saturating_add(1);
-        let next_uses_i32 =
-            i32::try_from(next_uses).map_err(|_| Err(DbError("uses overflows i32".to_owned())))?;
+        record.uses = record.uses.saturating_add(1);
         sqlx::query(
             "UPDATE palisade.registration_code
              SET uses = $3, updated_at = now()
@@ -342,24 +376,12 @@ impl PgEnrolStore {
         )
         .bind(uuid(tenant.0))
         .bind(hash.as_bytes().to_vec())
-        .bind(next_uses_i32)
+        .bind(i64::from(record.uses))
         .execute(tx.conn())
         .await
         .map_err(|e| Err(DbError::from(e)))?;
 
-        let group = uuid7(row.group_id, "registration_code.group_id").map_err(Err)?;
-        tx.commit().await.map_err(Err)?;
-        Ok(CodeRecord {
-            tenant,
-            group,
-            expires_at,
-            max_uses,
-            uses: next_uses,
-            revoked: false,
-            allowed_sources,
-            require_hardware_key: row.require_hardware_key,
-            permit_replace: row.permit_replace,
-        })
+        Ok(record)
     }
 
     /// Records a replay-protection nonce until `expires`, pruning expired
@@ -403,6 +425,11 @@ impl PgEnrolStore {
     /// [`DbError`] on database or constraint failure.
     pub async fn add_device(&self, device: &DeviceRecord) -> Result<(), DbError> {
         let mut tx = self.db.tenant_tx(&scope(device.tenant)).await?;
+        Self::add_in(&mut tx, device).await?;
+        tx.commit().await
+    }
+
+    pub(super) async fn add_in(tx: &mut TenantTx, device: &DeviceRecord) -> Result<(), DbError> {
         let t = uuid(device.tenant.0);
         let d = uuid(device.device.0);
         let g = uuid(device.group);
@@ -463,7 +490,7 @@ impl PgEnrolStore {
         .bind(device.enrolled_at.unix_micros())
         .execute(tx.conn())
         .await?;
-        tx.commit().await
+        Ok(())
     }
 
     /// Loads one device inside `tenant`.
@@ -477,22 +504,12 @@ impl PgEnrolStore {
         device: HostId,
     ) -> Result<Option<DeviceRecord>, DbError> {
         let mut tx = self.db.tenant_tx(&scope(tenant)).await?;
-        let row: Option<DeviceRow> = sqlx::query_as(
-            "SELECT tenant_id, id, group_id, key_sha256, cert_serial, key_protection,
-                    hostname, vdi_clone, template_id,
-                    (EXTRACT(EPOCH FROM enrolled_at) * 1000000)::bigint AS enrolled_at_micros,
-                    (EXTRACT(EPOCH FROM last_seen) * 1000000)::bigint AS last_seen_micros,
-                    revoked, quarantined, duplicate_suspected, smbios_uuid, macs, last_ip,
-                    (EXTRACT(EPOCH FROM cert_expires_at) * 1000000)::bigint AS cert_expires_at_micros,
-                    (EXTRACT(EPOCH FROM stale_at) * 1000000)::bigint AS stale_at_micros,
-                    replaced_by
-             FROM palisade.device
-             WHERE tenant_id = $1 AND id = $2",
-        )
-        .bind(uuid(tenant.0))
-        .bind(uuid(device.0))
-        .fetch_optional(tx.conn())
-        .await?;
+        let row: Option<DeviceRow> =
+            sqlx::query_as(concat!(device_rows!(), " WHERE tenant_id = $1 AND id = $2"))
+                .bind(uuid(tenant.0))
+                .bind(uuid(device.0))
+                .fetch_optional(tx.conn())
+                .await?;
         tx.commit().await?;
         row.map(DeviceRow::into_record).transpose()
     }
@@ -510,18 +527,10 @@ impl PgEnrolStore {
         key_sha256: &Sha256Hex,
     ) -> Result<Option<DeviceRecord>, DbError> {
         let mut tx = self.db.tenant_tx(&scope(tenant)).await?;
-        let row: Option<DeviceRow> = sqlx::query_as(
-            "SELECT tenant_id, id, group_id, key_sha256, cert_serial, key_protection,
-                    hostname, vdi_clone, template_id,
-                    (EXTRACT(EPOCH FROM enrolled_at) * 1000000)::bigint AS enrolled_at_micros,
-                    (EXTRACT(EPOCH FROM last_seen) * 1000000)::bigint AS last_seen_micros,
-                    revoked, quarantined, duplicate_suspected, smbios_uuid, macs, last_ip,
-                    (EXTRACT(EPOCH FROM cert_expires_at) * 1000000)::bigint AS cert_expires_at_micros,
-                    (EXTRACT(EPOCH FROM stale_at) * 1000000)::bigint AS stale_at_micros,
-                    replaced_by
-             FROM palisade.device
-             WHERE tenant_id = $1 AND cert_serial = $2 AND key_sha256 = $3 AND NOT revoked",
-        )
+        let row: Option<DeviceRow> = sqlx::query_as(concat!(
+            device_rows!(),
+            " WHERE tenant_id = $1 AND cert_serial = $2 AND key_sha256 = $3 AND NOT revoked"
+        ))
         .bind(uuid(tenant.0))
         .bind(serial)
         .bind(key_sha256.as_bytes().to_vec())
@@ -568,6 +577,41 @@ impl PgEnrolStore {
             tx.rollback().await?;
             return Ok(false);
         }
+        Self::rotate_history(
+            &mut tx,
+            tenant,
+            device,
+            new_key_sha256,
+            new_serial,
+            key_protection,
+            now,
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(true)
+    }
+
+    async fn rotate_history(
+        tx: &mut TenantTx,
+        tenant: TenantId,
+        device: HostId,
+        new_key_sha256: Sha256Hex,
+        new_serial: &[u8],
+        key_protection: KeyProtection,
+        now: Timestamp,
+    ) -> Result<(), DbError> {
+        let t = uuid(tenant.0);
+        let d = uuid(device.0);
+        let prot = protection_str(key_protection);
+        // Keep exactly one predecessor receipt, even if a later rotation reuses a key.
+        sqlx::query(
+            "UPDATE palisade.device_certificate SET recovery_until = NULL, renewal_response = NULL
+             WHERE tenant_id = $1 AND device_id = $2 AND recovery_until IS NOT NULL",
+        )
+        .bind(t)
+        .bind(d)
+        .execute(tx.conn())
+        .await?;
         sqlx::query(
             "UPDATE palisade.device_certificate
              SET superseded_at = 'epoch'::timestamptz + $3 * interval '1 microsecond'
@@ -593,8 +637,7 @@ impl PgEnrolStore {
         .bind(now.unix_micros())
         .execute(tx.conn())
         .await?;
-        tx.commit().await?;
-        Ok(true)
+        Ok(())
     }
 
     /// Updates `last_seen` for `device`.
@@ -755,7 +798,7 @@ impl PgEnrolStore {
             "INSERT INTO palisade.published_policy
                 (tenant_id, group_id, version, bundle_hash, envelope, published_at)
              VALUES ($1, $2, $3, $4, $5,
-                 'epoch'::timestamptz + $6::bigint * interval '1 microsecond')
+                 'epoch'::timestamptz + $6 * interval '1 microsecond')
              ON CONFLICT (tenant_id, group_id)
              DO UPDATE SET
                  version = EXCLUDED.version,

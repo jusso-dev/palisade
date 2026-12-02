@@ -317,7 +317,7 @@ async fn read(
     {
         return StatusCode::FORBIDDEN.into_response();
     }
-    let Some(device) = service.store.device(id).filter(|d| {
+    let Some(device) = store_result!(service.scoped_device(caller.tenant, id).await).filter(|d| {
         !d.revoked
             && d.tenant == caller.tenant
             && (tenant_read || caller.has_scope(&format!("health:group_read:{}", d.group)))

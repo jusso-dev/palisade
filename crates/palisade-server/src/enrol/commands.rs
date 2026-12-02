@@ -141,7 +141,7 @@ pub(super) async fn get_commands(
     State(svc): State<Arc<EnrolService>>,
     cert: Option<Extension<ClientCert>>,
 ) -> Response {
-    let device = match svc.device(cert.as_ref().map(|e| &e.0)) {
+    let device = match svc.device(cert.as_ref().map(|e| &e.0)).await {
         Ok(d) => d,
         Err(r) => return r.into_response(),
     };
@@ -154,7 +154,7 @@ pub(super) async fn ack_commands(
     cert: Option<Extension<ClientCert>>,
     body: Bytes,
 ) -> Response {
-    let device = match svc.device(cert.as_ref().map(|e| &e.0)) {
+    let device = match svc.device(cert.as_ref().map(|e| &e.0)).await {
         Ok(d) => d,
         Err(r) => return r.into_response(),
     };

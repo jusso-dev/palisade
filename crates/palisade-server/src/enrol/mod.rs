@@ -32,6 +32,17 @@
 //! server uses [`MemoryStore`] and [`MemoryRepository`]. The certificate
 //! authority is [`Authority`].
 
+// HTTP handlers must fail closed on storage errors, including code consumption
+// and nonce checks. Keep the protocol's credential refusals for actual denials.
+macro_rules! store_result {
+    ($result:expr) => {
+        match $result {
+            Ok(value) => value,
+            Err(error) => return crate::enrol::store_failure(error).into_response(),
+        }
+    };
+}
+
 pub mod admin;
 pub mod authority;
 pub mod commands;
@@ -158,9 +169,15 @@ struct PendingEscrow {
     expires_at: Timestamp,
 }
 
+#[derive(Clone, Debug)]
+enum DeviceStore {
+    Local(Arc<dyn EnrolStore>),
+    Postgres(PgEnrolStore),
+}
+
 /// Everything the handlers share.
 pub struct EnrolService {
-    store: Arc<dyn EnrolStore>,
+    store: DeviceStore,
     repo: Arc<dyn FileRepository>,
     authority: Arc<Authority>,
     pepper: code::Pepper,
@@ -172,7 +189,7 @@ pub struct EnrolService {
     by_code: Limiter<Sha256Hex>,
     escrow_sessions: Mutex<BTreeMap<[u8; palisade_proto::pki::escrow::KEY_ID_LEN], PendingEscrow>>,
     quarantine_policies: Mutex<BTreeMap<(TenantId, Uuid7), Published>>,
-    policy_db: std::sync::OnceLock<crate::db::Database>,
+    policy_db: std::sync::OnceLock<PgEnrolStore>,
     policy_nudges: tokio::sync::broadcast::Sender<(TenantId, Uuid7)>,
     health: std::sync::OnceLock<health::Store>,
     events: std::sync::OnceLock<Arc<dyn EventStore>>,
@@ -203,6 +220,24 @@ impl EnrolService {
         clock: Arc<dyn Clock + Send + Sync>,
         settings: EnrolSettings,
     ) -> Arc<Self> {
+        Self::with_store(
+            DeviceStore::Local(store),
+            repo,
+            authority,
+            pepper,
+            clock,
+            settings,
+        )
+    }
+
+    fn with_store(
+        store: DeviceStore,
+        repo: Arc<dyn FileRepository>,
+        authority: Arc<Authority>,
+        pepper: code::Pepper,
+        clock: Arc<dyn Clock + Send + Sync>,
+        settings: EnrolSettings,
+    ) -> Arc<Self> {
         Arc::new(Self {
             store,
             repo,
@@ -227,13 +262,54 @@ impl EnrolService {
         })
     }
 
+    async fn scoped_device(
+        &self,
+        tenant: TenantId,
+        id: HostId,
+    ) -> Result<Option<DeviceRecord>, crate::db::DbError> {
+        match &self.store {
+            DeviceStore::Postgres(pg) => pg.device(tenant, id).await,
+            DeviceStore::Local(store) => Ok(store.device(id).filter(|r| r.tenant == tenant)),
+        }
+    }
+
+    async fn remember_nonce(
+        &self,
+        nonce: &[u8],
+        now: Timestamp,
+        expires: Timestamp,
+    ) -> Result<bool, crate::db::DbError> {
+        match &self.store {
+            DeviceStore::Postgres(pg) => pg.remember_nonce(nonce, now, expires).await,
+            DeviceStore::Local(store) => Ok(store.remember_nonce(nonce, now, expires)),
+        }
+    }
+
+    async fn revocations(
+        &self,
+        tenant: TenantId,
+    ) -> Result<(u64, Vec<RevokedCertEntry>), crate::db::DbError> {
+        match &self.store {
+            DeviceStore::Postgres(pg) => pg.revocations(tenant).await,
+            DeviceStore::Local(store) => Ok(store.revocation_snapshot(Some(tenant))),
+        }
+    }
+
     fn health(&self) -> &health::Store {
         self.health.get_or_init(health::Store::default)
     }
 
     /// Selects the PostgreSQL signed policy store for operator publication and device delivery.
     pub fn set_policy_database(&self, db: crate::db::Database) -> bool {
-        self.policy_db.set(db).is_ok()
+        matches!(&self.store, DeviceStore::Local(_))
+            && self.policy_db.set(PgEnrolStore::new(db)).is_ok()
+    }
+
+    fn policy_store(&self) -> DeviceStore {
+        self.policy_db.get().map_or_else(
+            || self.store.clone(),
+            |pg| DeviceStore::Postgres(pg.clone()),
+        )
     }
 
     async fn policy_head(
@@ -241,14 +317,9 @@ impl EnrolService {
         tenant: TenantId,
         group: Uuid7,
     ) -> Result<Option<(u64, Sha256Hex)>, crate::db::DbError> {
-        match self.policy_db.get() {
-            Some(db) => {
-                PgEnrolStore::new(db.clone())
-                    .policy_head(tenant, group)
-                    .await
-            }
-            None => Ok(self
-                .store
+        match self.policy_store() {
+            DeviceStore::Postgres(pg) => pg.policy_head(tenant, group).await,
+            DeviceStore::Local(store) => Ok(store
                 .published(tenant, group)
                 .map(|p| (p.version, p.bundle_hash))),
         }
@@ -260,13 +331,10 @@ impl EnrolService {
         group: Uuid7,
         base: Option<Sha256Hex>,
     ) -> Result<Option<Arc<[u8]>>, crate::db::DbError> {
-        if let Some(db) = self.policy_db.get() {
-            return Ok(PgEnrolStore::new(db.clone())
-                .published(tenant, group)
-                .await?
-                .map(|p| p.envelope));
+        match self.policy_store() {
+            DeviceStore::Postgres(pg) => Ok(pg.published(tenant, group).await?.map(|p| p.envelope)),
+            DeviceStore::Local(store) => Ok(store.policy_bytes(tenant, group, base)),
         }
-        Ok(self.store.policy_bytes(tenant, group, base))
     }
 
     /// Selects persistent health storage before serving the first check-in.
@@ -411,9 +479,19 @@ impl EnrolService {
 
     /// Revokes `device` at the current clock time, updating the relay
     /// revocation list immediately (#223).
-    pub fn revoke_device(&self, device: HostId) -> bool {
+    pub async fn revoke_device(
+        &self,
+        tenant: TenantId,
+        device: HostId,
+    ) -> Result<bool, crate::db::DbError> {
         let now = self.clock.now();
-        let revoked = self.store.revoke_device_at(device, now);
+        let revoked = match &self.store {
+            DeviceStore::Postgres(pg) => pg.revoke_device(tenant, device, now).await?,
+            DeviceStore::Local(store) => {
+                self.scoped_device(tenant, device).await?.is_some()
+                    && store.revoke_device_at(device, now)
+            }
+        };
         if revoked {
             tracing::info!(
                 event = "device.revoked",
@@ -421,18 +499,24 @@ impl EnrolService {
                 "device revoked"
             );
         }
-        revoked
+        Ok(revoked)
     }
 
     /// Runs the stale-device cleanup sweep using the configured thresholds (#223).
-    pub fn sweep_stale(&self, tenant: Option<TenantId>) -> StaleCleanupReport {
+    pub async fn sweep_stale(
+        &self,
+        tenant: TenantId,
+    ) -> Result<StaleCleanupReport, crate::db::DbError> {
         let now = self.clock.now();
         let stale_micros = i64::from(self.settings.stale_after_days).saturating_mul(MICROS_PER_DAY);
         let delete_micros =
             i64::from(self.settings.delete_stale_after_days).saturating_mul(MICROS_PER_DAY);
-        let report = self
-            .store
-            .sweep_stale(tenant, now, stale_micros, delete_micros);
+        let report = match &self.store {
+            DeviceStore::Postgres(pg) => pg.sweep(tenant, now, stale_micros, delete_micros).await?,
+            DeviceStore::Local(store) => {
+                store.sweep_stale(Some(tenant), now, stale_micros, delete_micros)
+            }
+        };
         if !report.marked_stale.is_empty() || !report.deleted.is_empty() {
             tracing::info!(
                 event = "device.stale_sweep",
@@ -441,7 +525,7 @@ impl EnrolService {
                 "stale device cleanup sweep completed"
             );
         }
-        report
+        Ok(report)
     }
 
     /// Returns a signed lockdown policy bundle for a quarantined device's
@@ -478,16 +562,15 @@ impl EnrolService {
         Some(published)
     }
 
-    /// Builds a signed revocation list snapshot for `tenant` (or all tenants
-    /// when `None`) for relay sync (#223).
-    pub(super) fn build_revocation_list(
+    /// Builds a signed revocation list for one tenant for relay sync (#223).
+    pub(super) async fn build_revocation_list(
         &self,
-        tenant: Option<TenantId>,
+        tenant: TenantId,
     ) -> Option<RevocationListResponse> {
         let now = self.clock.now();
         let next_update =
             Timestamp::from_unix_micros(now.unix_micros().saturating_add(CRL_NEXT_UPDATE_MICROS))?;
-        let (version, entries) = self.store.revocation_snapshot(tenant);
+        let (version, entries) = self.revocations(tenant).await.ok()?;
         let crl_entries: Vec<Revoked> = entries
             .iter()
             .map(|e| Revoked {
@@ -523,16 +606,25 @@ impl EnrolService {
     /// Queues a command for `device`, delivered with its next check-in.
     /// Returns `false` if the device is not enrolled or is revoked. File
     /// requests are logged for the admin audit.
-    pub fn queue_command(&self, device: HostId, command: comms::repo::Command) -> bool {
-        let Some(record) = self.store.device(device).filter(|d| !d.revoked) else {
-            return false;
+    pub async fn queue_command(
+        &self,
+        tenant: TenantId,
+        device: HostId,
+        command: comms::repo::Command,
+    ) -> Result<bool, crate::db::DbError> {
+        let Some(record) = self
+            .scoped_device(tenant, device)
+            .await?
+            .filter(|d| !d.revoked)
+        else {
+            return Ok(false);
         };
         if let comms::repo::Command::UploadFile(request) = &command {
             repo::log_request(device, request);
         }
         self.repo.queue_command(record.tenant, device, command);
         let _ = self.command_nudges.send((record.tenant, device));
-        true
+        Ok(true)
     }
 
     /// Signs and queues a server command for `device` (`GetCommands` / `AckCommands`, #62).
@@ -541,13 +633,19 @@ impl EnrolService {
     ///
     /// Returns [`authority::AuthorityError`] if the device is unknown/revoked,
     /// the TTL is invalid, or signing fails.
-    pub fn queue_signed_command(
+    pub async fn queue_signed_command(
         &self,
+        tenant: TenantId,
         device: HostId,
         action: comms::commands::CommandAction,
         ttl: Duration,
     ) -> Result<Uuid7, authority::AuthorityError> {
-        let Some(record) = self.store.device(device).filter(|d| !d.revoked) else {
+        let Some(record) = self
+            .scoped_device(tenant, device)
+            .await
+            .map_err(|e| authority::AuthorityError(e.to_string()))?
+            .filter(|d| !d.revoked)
+        else {
             return Err(authority::AuthorityError(
                 "device is unknown or revoked".to_owned(),
             ));
@@ -582,19 +680,24 @@ impl EnrolService {
 
     /// Queues a pre-constructed [`comms::commands::CommandEnvelope`] for
     /// `device` (for example, externally signed commands or negative tests).
-    pub fn queue_signed_envelope(
+    pub async fn queue_signed_envelope(
         &self,
+        tenant: TenantId,
         device: HostId,
         command_id: Uuid7,
         envelope: comms::commands::CommandEnvelope,
-    ) -> bool {
-        let Some(record) = self.store.device(device).filter(|d| !d.revoked) else {
-            return false;
+    ) -> Result<bool, crate::db::DbError> {
+        let Some(record) = self
+            .scoped_device(tenant, device)
+            .await?
+            .filter(|d| !d.revoked)
+        else {
+            return Ok(false);
         };
         self.signed_commands
             .enqueue(record.tenant, device, command_id, envelope);
         let _ = self.command_nudges.send((record.tenant, device));
-        true
+        Ok(true)
     }
 
     /// Returns recorded signed-command acknowledgements for `(tenant, device)`.
@@ -608,31 +711,54 @@ impl EnrolService {
     }
 
     /// The device this request's client certificate belongs to.
-    fn device(&self, cert: Option<&ClientCert>) -> Result<DeviceRecord, Refusal> {
+    async fn device(&self, cert: Option<&ClientCert>) -> Result<DeviceRecord, Refusal> {
         let (presented, _) = presented_certificate(cert)?;
-        self.current_device(&presented).inspect_err(|_| {
-            tracing::warn!(
-                event = "device.rejected",
-                "a certificate that is not a current device certificate was refused"
-            );
+        self.current_device(&presented).await.inspect_err(|e| {
+            if *e == Refusal::Rejected {
+                tracing::warn!(
+                    event = "device.rejected",
+                    "a certificate that is not a current device certificate was refused"
+                );
+            }
         })
     }
 
-    fn current_device(
+    async fn current_device(
         &self,
         presented: &store::PresentedCertificate,
     ) -> Result<DeviceRecord, Refusal> {
-        self.store
-            .device_by_certificate(&presented.serial, &presented.key_sha256)
-            .filter(|d| d.device == presented.device)
-            .ok_or(Refusal(StatusCode::FORBIDDEN, ErrorCode::DeviceRejected))
+        let record = match &self.store {
+            DeviceStore::Postgres(pg) => match pg.issuer(presented).await.map_err(Refusal::from)? {
+                Some(tenant) => pg
+                    .device(tenant, presented.device)
+                    .await
+                    .map_err(Refusal::from)?,
+                None => None,
+            },
+            DeviceStore::Local(store) => {
+                store.device_by_certificate(&presented.serial, &presented.key_sha256)
+            }
+        };
+        record
+            .filter(|d| {
+                !d.revoked
+                    && d.device == presented.device
+                    && d.serial == presented.serial
+                    && d.key_sha256 == presented.key_sha256
+            })
+            .ok_or(Refusal::Rejected)
     }
+}
+
+fn store_failure(error: crate::db::DbError) -> StatusCode {
+    tracing::error!(%error, "enrolment store unavailable");
+    StatusCode::SERVICE_UNAVAILABLE
 }
 
 fn presented_certificate(
     cert: Option<&ClientCert>,
 ) -> Result<(store::PresentedCertificate, i64), Refusal> {
-    let invalid = || Refusal(StatusCode::UNAUTHORIZED, ErrorCode::DeviceRejected);
+    let invalid = || Refusal::Unauthorized;
     let cert = cert.ok_or_else(invalid)?;
     let summary = CertSummary::from_der(&cert.0).map_err(|_| invalid())?;
     let device = summary
@@ -675,11 +801,26 @@ pub(super) fn encode_hex(bytes: &[u8]) -> String {
 
 /// A refusal before it becomes a response.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Refusal(StatusCode, ErrorCode);
+enum Refusal {
+    Unauthorized,
+    Rejected,
+    Unavailable,
+}
+
+impl From<crate::db::DbError> for Refusal {
+    fn from(error: crate::db::DbError) -> Self {
+        store_failure(error);
+        Self::Unavailable
+    }
+}
 
 impl IntoResponse for Refusal {
     fn into_response(self) -> Response {
-        refuse(self.0, self.1)
+        match self {
+            Self::Unauthorized => refuse(StatusCode::UNAUTHORIZED, ErrorCode::DeviceRejected),
+            Self::Rejected => refuse(StatusCode::FORBIDDEN, ErrorCode::DeviceRejected),
+            Self::Unavailable => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        }
     }
 }
 
@@ -821,10 +962,10 @@ async fn enrol(
     ) else {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     };
-    if !svc
-        .store
-        .remember_nonce(payload.nonce.as_bytes(), now, nonce_expiry)
-    {
+    if !store_result!(
+        svc.remember_nonce(payload.nonce.as_bytes(), now, nonce_expiry)
+            .await
+    ) {
         tracing::warn!(event = "enrol.rejected.replay", %source, "enrolment refused: replayed request");
         return refuse(StatusCode::BAD_REQUEST, ErrorCode::BadRequest);
     }
@@ -881,20 +1022,32 @@ async fn enrol(
         tracing::warn!(event = "enrol.rejected.ratelimit", %source, "enrolment rate limit (code)");
         return rate_limited(retry);
     }
-    let record = match svc
-        .store
-        .consume_code(&hash, source, payload.key_protection, now)
-    {
-        Ok(r) => r,
-        Err(CodeRefusal::Rejected) => {
+    enum Admission<'a> {
+        Local(&'a dyn EnrolStore),
+        Postgres(crate::db::TenantTx),
+    }
+    let permit = match &svc.store {
+        DeviceStore::Postgres(pg) => pg
+            .begin_enrol(&hash, source, payload.key_protection, now)
+            .await
+            .map(|(r, tx)| (r, Admission::Postgres(tx))),
+        DeviceStore::Local(store) => store
+            .consume_code(&hash, source, payload.key_protection, now)
+            .map(|r| (r, Admission::Local(store.as_ref())))
+            .map_err(Ok),
+    };
+    let (record, mut transaction) = match permit {
+        Ok(permit) => permit,
+        Err(Err(e)) => return store_failure(e).into_response(),
+        Err(Ok(CodeRefusal::Rejected)) => {
             tracing::warn!(event = "enrol.rejected.code", %source, "enrolment refused: code");
             return refuse(StatusCode::FORBIDDEN, ErrorCode::CodeRejected);
         }
-        Err(CodeRefusal::Source) => {
+        Err(Ok(CodeRefusal::Source)) => {
             tracing::warn!(event = "enrol.rejected.source", %source, "enrolment refused: source address");
             return refuse(StatusCode::FORBIDDEN, ErrorCode::SourceRejected);
         }
-        Err(CodeRefusal::HardwareKey) => {
+        Err(Ok(CodeRefusal::HardwareKey)) => {
             tracing::warn!(event = "enrol.rejected.hardware_key", %source, "enrolment refused: software key");
             return refuse(StatusCode::FORBIDDEN, ErrorCode::HardwareKeyRequired);
         }
@@ -913,26 +1066,7 @@ async fn enrol(
                 return StatusCode::INTERNAL_SERVER_ERROR.into_response();
             }
         };
-    if record.permit_replace {
-        let retired = svc.store.replace_vdi_hostname(
-            record.tenant,
-            record.group,
-            payload.facts.hostname.as_str(),
-            device,
-            now,
-        );
-        if !retired.is_empty() {
-            tracing::info!(
-                event = "device.vdi_replaced",
-                device = %device.0,
-                tenant = %record.tenant.0,
-                group = %record.group,
-                retired_count = retired.len(),
-                "VDI permit_replace retired prior device record(s)"
-            );
-        }
-    }
-    svc.store.add_device(DeviceRecord {
+    let enrolled = DeviceRecord {
         device,
         tenant: record.tenant,
         group: record.group,
@@ -962,16 +1096,29 @@ async fn enrol(
         cert_expires_at: Some(cert.validity().not_after()),
         stale_at: None,
         replaced_by: None,
-    });
-    tracing::info!(
-        event = "enrol.succeeded",
-        device = %device.0,
-        tenant = %record.tenant.0,
-        group = %record.group,
-        key_protection = ?payload.key_protection,
-        %source,
-        "device enrolled"
-    );
+    };
+    let retired_count = match &mut transaction {
+        Admission::Postgres(tx) => {
+            store_result!(PgEnrolStore::enrol_device(tx, &enrolled, record.permit_replace).await)
+        }
+        Admission::Local(store) => {
+            let count = if record.permit_replace {
+                store
+                    .replace_vdi_hostname(
+                        record.tenant,
+                        record.group,
+                        &enrolled.hostname,
+                        device,
+                        now,
+                    )
+                    .len() as u64
+            } else {
+                0
+            };
+            store.add_device(enrolled);
+            count
+        }
+    };
     let daily_code_secret = match (svc.unlock.get(), escrowed_device_secret) {
         (Some(unlock), Some(secret)) => {
             if let Err(e) =
@@ -1028,10 +1175,23 @@ async fn enrol(
             daily_code_secret,
         })
     })();
-    match response {
-        Some(r) => json_response(&r),
-        None => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    let Some(response) = response else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    if let Admission::Postgres(tx) = transaction {
+        store_result!(tx.commit().await);
     }
+    if retired_count > 0 {
+        tracing::info!(
+            event = "device.vdi_replaced", device = %device.0, tenant = %record.tenant.0,
+            group = %record.group, retired_count, "VDI permit_replace retired prior device record(s)"
+        );
+    }
+    tracing::info!(
+        event = "enrol.succeeded", device = %device.0, tenant = %record.tenant.0,
+        group = %record.group, key_protection = ?payload.key_protection, %source, "device enrolled"
+    );
+    json_response(&response)
 }
 
 async fn reenrol(
@@ -1071,10 +1231,10 @@ async fn reenrol(
     ) else {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     };
-    if !svc
-        .store
-        .remember_nonce(payload.nonce.as_bytes(), now, nonce_expiry)
-    {
+    if !store_result!(
+        svc.remember_nonce(payload.nonce.as_bytes(), now, nonce_expiry)
+            .await
+    ) {
         tracing::warn!(event = "reenrol.rejected.replay", %source, "re-enrolment refused: replayed request");
         return refuse(StatusCode::BAD_REQUEST, ErrorCode::BadRequest);
     }
@@ -1082,7 +1242,21 @@ async fn reenrol(
     let old_key_sha256 = spki_sha256(prev_key.spki_der());
     let new_key_sha256 = spki_sha256(new_key.spki_der());
     let grace_micros = i64::from(svc.settings.reenrol_grace_days).saturating_mul(MICROS_PER_DAY);
-    let Some(existing) = svc.store.device(payload.device_id) else {
+    let existing = match &svc.store {
+        DeviceStore::Postgres(pg) => {
+            let presented = store::PresentedCertificate {
+                device: payload.device_id,
+                serial: old_serial.to_vec(),
+                key_sha256: old_key_sha256,
+            };
+            match store_result!(pg.issuer(&presented).await) {
+                Some(tenant) => store_result!(pg.device(tenant, payload.device_id).await),
+                None => None,
+            }
+        }
+        DeviceStore::Local(store) => store.device(payload.device_id),
+    };
+    let Some(existing) = existing else {
         return refuse(StatusCode::FORBIDDEN, ErrorCode::DeviceRejected);
     };
     if existing.revoked
@@ -1121,21 +1295,35 @@ async fn reenrol(
             return StatusCode::INTERNAL_SERVER_ERROR.into_response();
         }
     };
-    if svc
-        .store
-        .reenrol_expired(
-            existing.device,
-            old_serial,
-            &old_key_sha256,
-            new_key_sha256,
-            cert.serial().to_vec(),
-            payload.key_protection,
-            cert.validity().not_after(),
-            now,
-            grace_micros,
-        )
-        .is_none()
-    {
+    let renewed = match &svc.store {
+        DeviceStore::Postgres(pg) => store_result!(
+            pg.rotate_current(
+                &existing,
+                new_key_sha256,
+                cert.serial(),
+                payload.key_protection,
+                cert.validity().not_after(),
+                now,
+                None,
+                Some(grace_micros)
+            )
+            .await
+        ),
+        DeviceStore::Local(store) => store
+            .reenrol_expired(
+                existing.device,
+                old_serial,
+                &old_key_sha256,
+                new_key_sha256,
+                cert.serial().to_vec(),
+                payload.key_protection,
+                cert.validity().not_after(),
+                now,
+                grace_micros,
+            )
+            .is_some(),
+    };
+    if !renewed {
         return refuse(StatusCode::FORBIDDEN, ErrorCode::DeviceRejected);
     }
     tracing::info!(
@@ -1200,13 +1388,26 @@ async fn renew(
         return refuse(StatusCode::FORBIDDEN, ErrorCode::DeviceRejected);
     }
     let replacement = spki_sha256(key.spki_der());
-    let current = svc.current_device(&presented);
-    let recover = || {
-        svc.store
-            .recover_renewal(&presented, &replacement, payload.key_protection, now)
+    let current = svc.current_device(&presented).await;
+    if let Err(r @ Refusal::Unavailable) = current {
+        return r.into_response();
+    }
+    let recover = || async {
+        match &svc.store {
+            DeviceStore::Postgres(pg) => match pg.issuer(&presented).await? {
+                Some(t) => {
+                    pg.recover(t, &presented, &replacement, payload.key_protection, now)
+                        .await
+                }
+                None => Ok(None),
+            },
+            DeviceStore::Local(store) => {
+                Ok(store.recover_renewal(&presented, &replacement, payload.key_protection, now))
+            }
+        }
     };
     let recovered = if current.is_err() {
-        match recover() {
+        match store_result!(recover().await) {
             Some(reply) => Some(reply),
             None => return refuse(StatusCode::FORBIDDEN, ErrorCode::DeviceRejected),
         }
@@ -1219,10 +1420,10 @@ async fn renew(
     ) else {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     };
-    if !svc
-        .store
-        .remember_nonce(payload.nonce.as_bytes(), now, nonce_expiry)
-    {
+    if !store_result!(
+        svc.remember_nonce(payload.nonce.as_bytes(), now, nonce_expiry)
+            .await
+    ) {
         tracing::warn!(
             event = "renew.rejected.replay",
             device = %presented.device.0,
@@ -1277,22 +1478,39 @@ async fn renew(
     ) else {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     };
-    if !svc.store.rotate_certificate(
-        &device,
-        replacement,
-        cert.serial().to_vec(),
-        payload.key_protection,
-        expires,
-        response.clone(),
-    ) {
+    let rotated = match &svc.store {
+        DeviceStore::Postgres(pg) => store_result!(
+            pg.rotate_current(
+                &device,
+                replacement,
+                cert.serial(),
+                payload.key_protection,
+                cert.validity().not_after(),
+                now,
+                Some((expires, &response)),
+                None
+            )
+            .await
+        ),
+        DeviceStore::Local(store) => store.rotate_certificate(
+            &device,
+            replacement,
+            cert.serial().to_vec(),
+            payload.key_protection,
+            expires,
+            response.clone(),
+        ),
+    };
+    if !rotated {
         // A concurrent retry with a fresh nonce may have committed first.
-        return match recover() {
+        return match store_result!(recover().await) {
             Some(winner) => json_response(winner.as_ref()),
             None => refuse(StatusCode::FORBIDDEN, ErrorCode::DeviceRejected),
         };
     }
-    svc.store
-        .update_cert_expiry(device.device, cert.validity().not_after());
+    if let DeviceStore::Local(store) = &svc.store {
+        store.update_cert_expiry(device.device, cert.validity().not_after());
+    }
     tracing::info!(event = "device.cert_renewed", device = %device.device.0,
         tenant = %device.tenant.0, "device certificate renewed");
     json_response(response.as_ref())
@@ -1303,7 +1521,7 @@ async fn deregister(
     cert: Option<Extension<ClientCert>>,
     body: Bytes,
 ) -> Response {
-    let device = match svc.device(cert.as_ref().map(|e| &e.0)) {
+    let device = match svc.device(cert.as_ref().map(|e| &e.0)).await {
         Ok(d) => d,
         Err(r) => return r.into_response(),
     };
@@ -1313,7 +1531,7 @@ async fn deregister(
     let Ok(request) = serde_json::from_slice::<DeregisterRequest>(&body) else {
         return refuse(StatusCode::BAD_REQUEST, ErrorCode::BadRequest);
     };
-    let already_revoked = !svc.store.revoke_device(device.device);
+    let already_revoked = !store_result!(svc.revoke_device(device.tenant, device.device).await);
     tracing::info!(
         event = "device.deregistered",
         device = %device.device.0,
@@ -1336,7 +1554,7 @@ async fn check_in(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    let device = match svc.device(cert.as_ref().map(|e| &e.0)) {
+    let device = match svc.device(cert.as_ref().map(|e| &e.0)).await {
         Ok(d) => d,
         Err(r) => return r.into_response(),
     };
@@ -1351,32 +1569,55 @@ async fn check_in(
         .get(comms::IMAGE_ORIGIN_HEADER)
         .and_then(|v| v.to_str().ok())
         .and_then(comms::ImageOrigin::parse);
-    if let Some(Extension(Peer(addr))) = peer {
-        let macs: Vec<String> = report.macs.iter().map(|m| m.as_str().to_owned()).collect();
-        let window_micros = i64::try_from(svc.settings.duplicate_window_secs)
-            .unwrap_or(i64::MAX / 1_000_000)
-            .saturating_mul(1_000_000);
-        if let Some(reason) = svc.store.record_checkin_fingerprint(
-            device.device,
-            now,
-            addr.ip(),
-            report.smbios_uuid.as_ref().map(|u| u.as_str()),
-            &macs,
-            window_micros,
-            svc.settings.auto_quarantine_duplicates,
+    let ip = peer.map(|Extension(Peer(addr))| addr.ip());
+    let macs: Vec<String> = report.macs.iter().map(|m| m.as_str().to_owned()).collect();
+    let window = i64::try_from(svc.settings.duplicate_window_secs)
+        .unwrap_or(i64::MAX)
+        .saturating_mul(1_000_000);
+    let smbios = report.smbios_uuid.as_ref().map(|u| u.as_str());
+    let (device, reason) = match &svc.store {
+        DeviceStore::Postgres(pg) => match store_result!(
+            pg.check_in(
+                &device,
+                now,
+                origin,
+                ip,
+                smbios,
+                &macs,
+                window,
+                svc.settings.auto_quarantine_duplicates
+            )
+            .await
         ) {
-            tracing::warn!(
-                event = "device.duplicate_suspected",
-                device = %device.device.0,
-                tenant = %device.tenant.0,
-                reason = reason.as_str(),
-                auto_quarantined = svc.settings.auto_quarantine_duplicates,
-                "suspected duplicate / cloned device identity detected"
-            );
+            Some(result) => result,
+            None => return refuse(StatusCode::FORBIDDEN, ErrorCode::DeviceRejected),
+        },
+        DeviceStore::Local(store) => {
+            let reason = ip.and_then(|ip| {
+                store.record_checkin_fingerprint(
+                    device.device,
+                    now,
+                    ip,
+                    smbios,
+                    &macs,
+                    window,
+                    svc.settings.auto_quarantine_duplicates,
+                )
+            });
+            store.touch_with_origin(device.device, now, origin);
+            (store.device(device.device).unwrap_or(device), reason)
         }
+    };
+    if let Some(reason) = reason {
+        tracing::warn!(
+            event = "device.duplicate_suspected",
+            device = %device.device.0,
+            tenant = %device.tenant.0,
+            reason = reason.as_str(),
+            auto_quarantined = svc.settings.auto_quarantine_duplicates,
+            "suspected duplicate / cloned device identity detected"
+        );
     }
-    // Re-read device in case auto-quarantine transitioned its state.
-    let device = svc.store.device(device.device).unwrap_or(device);
     // Health is diagnostic. Bound the wait even when the database stops
     // replying; the next full check-in carries current diagnostics again.
     let health_write = svc.health().record_checkin(
@@ -1398,7 +1639,6 @@ async fn check_in(
                 false
             }
         };
-    svc.store.touch_with_origin(device.device, now, origin);
     tracing::info!(
         event = "agent.checkin",
         device = %device.device.0,
@@ -1453,6 +1693,10 @@ async fn check_in(
             (BoundedVec::default(), None, None)
         };
     let update_offer = if let Some(updates) = svc.updates.get() {
+        let fleet_size = match &svc.store {
+            DeviceStore::Postgres(pg) => store_result!(pg.active_count(device.tenant).await),
+            DeviceStore::Local(store) => store.active_device_count(device.tenant),
+        };
         let ctx = report
             .arch
             .zip(report.agent_version.as_str().parse().ok())
@@ -1463,7 +1707,7 @@ async fn check_in(
                     group: Some(device.group),
                     running_version,
                     arch,
-                    fleet_size: svc.store.active_device_count(device.tenant),
+                    fleet_size,
                     now,
                 },
             );
@@ -1497,7 +1741,10 @@ async fn check_in(
     } else {
         None
     };
-    let (revocation_version, _) = svc.store.revocation_snapshot(Some(device.tenant));
+    let revocation_version = match &svc.store {
+        DeviceStore::Postgres(pg) => store_result!(pg.revocation_version(device.tenant).await),
+        DeviceStore::Local(store) => store.revocation_snapshot(Some(device.tenant)).0,
+    };
     let commands = if headers
         .get("palisade-defer-uploads")
         .is_some_and(|value| value == "1")
@@ -1547,7 +1794,7 @@ async fn update_root(
     State(svc): State<Arc<EnrolService>>,
     cert: Option<Extension<ClientCert>>,
 ) -> Response {
-    if let Err(r) = svc.device(cert.as_ref().map(|e| &e.0)) {
+    if let Err(r) = svc.device(cert.as_ref().map(|e| &e.0)).await {
         return r.into_response();
     }
     let Some(store) = svc.updates.get() else {
@@ -1561,7 +1808,7 @@ async fn update_manifest(
     cert: Option<Extension<ClientCert>>,
     RawQuery(query): RawQuery,
 ) -> Response {
-    if let Err(r) = svc.device(cert.as_ref().map(|e| &e.0)) {
+    if let Err(r) = svc.device(cert.as_ref().map(|e| &e.0)).await {
         return r.into_response();
     }
     let Some(store) = svc.updates.get() else {
@@ -1575,7 +1822,7 @@ async fn update_package(
     cert: Option<Extension<ClientCert>>,
     RawQuery(query): RawQuery,
 ) -> Response {
-    if let Err(r) = svc.device(cert.as_ref().map(|e| &e.0)) {
+    if let Err(r) = svc.device(cert.as_ref().map(|e| &e.0)).await {
         return r.into_response();
     }
     let Some(store) = svc.updates.get() else {
@@ -1589,7 +1836,7 @@ async fn policy(
     RawQuery(query): RawQuery,
     cert: Option<Extension<ClientCert>>,
 ) -> Response {
-    let device = match svc.device(cert.as_ref().map(|e| &e.0)) {
+    let device = match svc.device(cert.as_ref().map(|e| &e.0)).await {
         Ok(d) => d,
         Err(r) => return r.into_response(),
     };
@@ -1614,11 +1861,11 @@ async fn revocations(
     State(svc): State<Arc<EnrolService>>,
     cert: Option<Extension<ClientCert>>,
 ) -> Response {
-    let device = match svc.device(cert.as_ref().map(|e| &e.0)) {
+    let device = match svc.device(cert.as_ref().map(|e| &e.0)).await {
         Ok(d) => d,
         Err(r) => return r.into_response(),
     };
-    match svc.build_revocation_list(Some(device.tenant)) {
+    match svc.build_revocation_list(device.tenant).await {
         Some(list) => json_response(&list),
         None => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }
@@ -1628,7 +1875,7 @@ async fn trust(
     State(svc): State<Arc<EnrolService>>,
     cert: Option<Extension<ClientCert>>,
 ) -> Response {
-    if let Err(r) = svc.device(cert.as_ref().map(|e| &e.0)) {
+    if let Err(r) = svc.device(cert.as_ref().map(|e| &e.0)).await {
         return r.into_response();
     }
     binary_response(&svc.authority.trust_set())
@@ -1658,7 +1905,7 @@ async fn upload_encoding(
     if !encoding.as_bytes().eq_ignore_ascii_case(b"zstd") {
         return StatusCode::UNSUPPORTED_MEDIA_TYPE.into_response();
     }
-    if let Err(response) = svc.device(req.extensions().get::<ClientCert>()) {
+    if let Err(response) = svc.device(req.extensions().get::<ClientCert>()).await {
         return response.into_response();
     }
     let Some(limit) = comms::compression::limit(req.uri().path()) else {
@@ -1685,7 +1932,7 @@ async fn ingest_events(
     cert: Option<Extension<ClientCert>>,
     body: Bytes,
 ) -> Response {
-    let device = match svc.device(cert.as_ref().map(|e| &e.0)) {
+    let device = match svc.device(cert.as_ref().map(|e| &e.0)).await {
         Ok(d) => d,
         Err(r) => return r.into_response(),
     };
@@ -1708,7 +1955,7 @@ async fn ingest_hits(
     cert: Option<Extension<ClientCert>>,
     body: Bytes,
 ) -> Response {
-    let device = match svc.device(cert.as_ref().map(|e| &e.0)) {
+    let device = match svc.device(cert.as_ref().map(|e| &e.0)).await {
         Ok(d) => d,
         Err(r) => return r.into_response(),
     };

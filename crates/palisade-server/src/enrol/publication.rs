@@ -66,11 +66,11 @@ pub(super) async fn publish(
     {
         return Err(Problem::for_status(StatusCode::FORBIDDEN));
     }
-    let db = svc
-        .policy_db
-        .get()
-        .ok_or_else(|| Problem::for_status(StatusCode::SERVICE_UNAVAILABLE))?;
-    let mut tx = db
+    let super::DeviceStore::Postgres(pg) = svc.policy_store() else {
+        return Err(Problem::for_status(StatusCode::SERVICE_UNAVAILABLE));
+    };
+    let mut tx = pg
+        .db
         .tenant_tx(&TenantScope::one(uuid(caller.tenant.0)))
         .await
         .map_err(unavailable)?;
@@ -111,7 +111,16 @@ pub(super) async fn publish(
     if hash != req.base_hash.as_bytes() {
         return Err(conflict("published group policy changed"));
     }
-    let members = crate::lookback::routes::group_devices(&svc.store, caller.tenant, group);
+    let members = match &svc.store {
+        super::DeviceStore::Postgres(_) => {
+            super::PgEnrolStore::group_members(&mut tx, caller.tenant, group)
+                .await
+                .map_err(unavailable)?
+        }
+        super::DeviceStore::Local(store) => {
+            crate::lookback::routes::group_devices(store, caller.tenant, group)
+        }
+    };
     let (ack, report_created_at) = readiness_evidence(
         &mut tx,
         caller.tenant.0,

@@ -20,7 +20,7 @@ use palisade_proto::pki::leaf_key::{LeafKey, Pkcs8};
 use palisade_proto::pki::{SkewTolerance, SystemClock, TrustAnchor};
 use palisade_server::config;
 use palisade_server::enrol::EnrolSettings;
-use palisade_server::enrol::dev::DevServer;
+use palisade_server::enrol::dev::{DEV_TENANT, DevServer};
 use palisade_server::server::{self, RunningServer, Server, Tuning};
 use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
 use rustls::{ClientConfig, RootCertStore};
@@ -786,7 +786,13 @@ async fn unavailable_health_database_preserves_checkin_commands_and_liveness() {
     assert!(
         env.dev
             .service
-            .queue_command(device, serde_json::from_value(command).unwrap())
+            .queue_command(
+                TenantId(DEV_TENANT.parse().unwrap()),
+                device,
+                serde_json::from_value(command).unwrap()
+            )
+            .await
+            .unwrap()
     );
     let response = send(mtls, env.agent, &post("/v1/checkin", &check_in_body()))
         .await
@@ -1035,7 +1041,13 @@ async fn identities_negotiate_once_and_requested_files_are_verified() {
     assert!(
         env.dev
             .service
-            .queue_command(a_id, serde_json::from_value(command).unwrap())
+            .queue_command(
+                TenantId(DEV_TENANT.parse().unwrap()),
+                a_id,
+                serde_json::from_value(command).unwrap()
+            )
+            .await
+            .unwrap()
     );
     let refused = serde_json::to_vec(&FileRefused {
         request_id: second.parse().unwrap(),
@@ -5028,10 +5040,12 @@ async fn signed_commands_flow_over_grpc_and_https_with_push_nudge_and_acks() {
         .dev
         .service
         .queue_signed_command(
+            TenantId(DEV_TENANT.parse().unwrap()),
             device_a,
             CommandAction::RefreshPolicy { emergency: true },
             Duration::from_secs(300),
         )
+        .await
         .unwrap();
 
     // Push stream delivers CommandAvailable nudge.

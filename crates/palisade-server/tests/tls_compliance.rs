@@ -15,6 +15,8 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;
+#[path = "common/postgres.rs"]
+mod pg_fixture;
 
 use std::net::SocketAddr;
 use std::path::Path;
@@ -341,6 +343,14 @@ async fn start_production(
     config_path: &Path,
     clock: Arc<dyn Clock + Send + Sync>,
 ) -> (RunningServer, ProductionEnrol, config::Config) {
+    start_with_db(config_path, clock, None).await
+}
+
+async fn start_with_db(
+    config_path: &Path,
+    clock: Arc<dyn Clock + Send + Sync>,
+    db: Option<&palisade_server::db::Database>,
+) -> (RunningServer, ProductionEnrol, config::Config) {
     let loaded = config::load(config_path, &[]).unwrap();
     let cfg = loaded.config;
     let enrol_cfg = cfg.enrol.as_ref().unwrap();
@@ -348,7 +358,7 @@ async fn start_production(
         preflight(enrol_cfg, clock.now()).is_empty(),
         "production preflight failed"
     );
-    let prod = ProductionEnrol::load(enrol_cfg, clock, None).unwrap();
+    let prod = ProductionEnrol::load(enrol_cfg, clock, db).unwrap();
     let prepared = server::prepare(&cfg, &[]).unwrap();
     let server = Server::new(cfg.clone(), prepared).with_tuning(Tuning {
         retry_min: Duration::from_millis(20),
@@ -779,6 +789,19 @@ async fn asd_strict_enforces_p384_and_aes256_gcm_sha384_only() {
 
 #[tokio::test]
 async fn production_serve_enrolment_escrow_operator_routes_and_lifecycle() {
+    exercise_production_lifecycle(None).await;
+}
+
+#[tokio::test]
+async fn production_postgres_enrolment_lifecycle() {
+    let Some(f) = pg_fixture::Fixture::new("prod_lifecycle").await else {
+        return;
+    };
+    f.migrate().await;
+    exercise_production_lifecycle(Some(&f)).await;
+}
+
+async fn exercise_production_lifecycle(pg: Option<&pg_fixture::Fixture>) {
     let [admin_port, agent_port] = free_ports();
     let clock = MutableClock::new(SystemClock.now());
     let (fixture, cfg_path) = write_ceremony_fixture(
@@ -789,7 +812,20 @@ async fn production_serve_enrolment_escrow_operator_routes_and_lifecycle() {
         admin_port,
         agent_port,
     );
-    let (running, prod, cfg) = start_production(&cfg_path, Arc::new(clock.clone())).await;
+    let db = if let Some(f) = pg {
+        pg_fixture::seed(
+            f,
+            pg_fixture::id(1),
+            sqlx::types::Uuid::from_bytes(*fixture.tenant.0.as_bytes()),
+            sqlx::types::Uuid::from_bytes(*fixture.group.as_bytes()),
+            "production",
+        )
+        .await;
+        Some(palisade_server::db::Database::connect_runtime(&f.settings).unwrap())
+    } else {
+        None
+    };
+    let (running, prod, cfg) = start_with_db(&cfg_path, Arc::new(clock.clone()), db.as_ref()).await;
 
     // 1. effective_json redacts every secret file path.
     let eff = cfg.effective_json();
@@ -1197,7 +1233,12 @@ async fn production_serve_enrolment_escrow_operator_routes_and_lifecycle() {
     let vdi1_chain: Vec<Vec<u8>> = vdi1.chain.iter().map(|b| b.as_bytes().to_vec()).collect();
     // Note: wall clock is still `now`, and vdi1's cert was issued at `now + 15d`,
     // so check revocation directly on the operator API & via `prod.service`.
-    assert!(prod.service.revoke_device(vdi1.device_id) || true);
+    assert!(
+        prod.service
+            .revoke_device(fixture.tenant, vdi1.device_id)
+            .await
+            .unwrap()
+    );
     let _ = (vdi1_chain, vdi1_pkcs8);
 
     // 10. Relay revocation sync (`GET /v1/revocations`) returns signed CRL & vdi1 serial.
@@ -1335,4 +1376,316 @@ async fn reenrol_is_refused_when_disabled_or_past_grace_window() {
 
     running.shutdown().await;
     let _ = std::fs::remove_dir_all(&fixture.dir);
+}
+
+#[tokio::test]
+async fn production_membership_survives_restart_move_and_renewal_retry() {
+    use palisade_proto::comms::{RenewPayload, RenewRequest};
+    use palisade_server::{
+        db::{Database, TenantScope},
+        enrol::PgEnrolStore,
+    };
+    use sqlx::types::Uuid;
+    let Some(f) = pg_fixture::Fixture::new("prod_members").await else {
+        return;
+    };
+    f.migrate().await;
+    let [admin, agent] = free_ports();
+    let clock = Arc::new(SystemClock);
+    let (keys, path) =
+        write_ceremony_fixture("restart", clock.now(), "asd-strict", "", admin, agent);
+    let uid = |id: Uuid7| Uuid::from_bytes(*id.as_bytes());
+    let group = keys.group;
+    let other = Uuid7::from_bytes(*pg_fixture::id(12).as_bytes()).unwrap();
+    let foreign = TenantId(Uuid7::from_bytes(*pg_fixture::id(13).as_bytes()).unwrap());
+    pg_fixture::seed(
+        &f,
+        pg_fixture::id(1),
+        uid(keys.tenant.0),
+        uid(group),
+        "members",
+    )
+    .await;
+    pg_fixture::seed(
+        &f,
+        pg_fixture::id(1),
+        uid(foreign.0),
+        pg_fixture::id(14),
+        "foreign",
+    )
+    .await;
+    let db = Database::connect_runtime(&f.settings).unwrap();
+    let mut tx = db
+        .tenant_tx(&TenantScope::one(uid(keys.tenant.0)))
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO palisade.computer_group (tenant_id,id,name) VALUES ($1,$2,'Moved')")
+        .bind(uid(keys.tenant.0))
+        .bind(uid(other))
+        .execute(tx.conn())
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let (running, stack, _) = start_with_db(&path, clock.clone(), Some(&db)).await;
+    let tls = default_client(&keys.root_der, None);
+    let code = send(
+        tls.clone(),
+        admin,
+        &http_req(
+            "POST",
+            "/api/v1/enrol/codes",
+            Some(&keys.operator_token),
+            Some(&serde_json::to_vec(&serde_json::json!({"group":group,"max_uses":1})).unwrap()),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(code.status, 201);
+    let (key, der) = LeafKey::generate().unwrap();
+    let payload = EnrolPayload {
+        code: Text::new(code.json()["code"].as_str().unwrap().to_owned()).unwrap(),
+        public_key: Base64::new(key.public_key().spki_der().to_vec()).unwrap(),
+        key_protection: KeyProtection::Software,
+        nonce: Base64::new(vec![41; 32]).unwrap(),
+        created_at: clock.now(),
+        facts: device_facts("member", None, None),
+        escrowed_secret: None,
+    };
+    let enrol = |nonce| {
+        let mut p = payload.clone();
+        p.nonce = Base64::new(vec![nonce; 32]).unwrap();
+        http_req(
+            "POST",
+            PATH_ENROL,
+            None,
+            Some(&serde_json::to_vec(&EnrolRequest::sign(&p, &key).unwrap()).unwrap()),
+        )
+    };
+    // Fail the certificate insert after consuming the one-use code and inserting the device.
+    use sqlx::Executor as _;
+    let mut owner = f.owner_conn().await;
+    owner.execute("ALTER TABLE palisade.device_certificate ADD CONSTRAINT fail_issuance CHECK(false) NOT VALID").await.unwrap();
+    assert_eq!(
+        send(tls.clone(), admin, &enrol(40)).await.unwrap().status,
+        503
+    );
+    owner
+        .execute("ALTER TABLE palisade.device_certificate DROP CONSTRAINT fail_issuance")
+        .await
+        .unwrap();
+    let r = send(tls.clone(), admin, &enrol(41)).await.unwrap();
+    assert_eq!(r.status, 200);
+    let device: EnrolResponse = serde_json::from_str(&r.body).unwrap();
+    assert_eq!(
+        send(tls.clone(), admin, &enrol(42)).await.unwrap().status,
+        403
+    );
+    let old_tls = default_client(
+        &keys.root_der,
+        Some((
+            device.chain.iter().map(|c| c.as_bytes().to_vec()).collect(),
+            &der,
+        )),
+    );
+    let pg = PgEnrolStore::new(db.clone());
+    let initial = stack
+        .authority
+        .sign_quarantine_lockdown_policy(keys.tenant, group, clock.now())
+        .unwrap();
+    let moved = stack
+        .authority
+        .sign_quarantine_lockdown_policy(keys.tenant, other, clock.now())
+        .unwrap();
+    pg.publish(keys.tenant, group, &initial, clock.now())
+        .await
+        .unwrap();
+    pg.publish(keys.tenant, other, &moved, clock.now())
+        .await
+        .unwrap();
+    assert_ne!(initial.bundle_hash, moved.bundle_hash);
+    let checkin = http_req(
+        "POST",
+        PATH_CHECKIN,
+        None,
+        Some(&checkin_payload(None, None)),
+    );
+    let before = send(old_tls.clone(), agent, &checkin).await.unwrap();
+    assert_eq!(before.status, 200);
+    assert_eq!(
+        before.json()["bundle_hash"],
+        initial.bundle_hash.to_string()
+    );
+    let (next, next_der) = LeafKey::generate().unwrap();
+    let renew = |nonce| {
+        http_req(
+            "POST",
+            "/v1/renew",
+            None,
+            Some(
+                &serde_json::to_vec(
+                    &RenewRequest::sign(
+                        &RenewPayload {
+                            public_key: Base64::new(next.public_key().spki_der().to_vec()).unwrap(),
+                            key_protection: KeyProtection::Software,
+                            nonce: Base64::new(vec![nonce; 32]).unwrap(),
+                            created_at: clock.now(),
+                        },
+                        &next,
+                    )
+                    .unwrap(),
+                )
+                .unwrap(),
+            ),
+        )
+    };
+    let first = send(old_tls.clone(), agent, &renew(43)).await.unwrap();
+    assert_eq!(first.status, 200);
+    let reply: RenewResponse = serde_json::from_str(&first.body).unwrap();
+    let new_tls = default_client(
+        &keys.root_der,
+        Some((
+            reply.chain.iter().map(|c| c.as_bytes().to_vec()).collect(),
+            &next_der,
+        )),
+    );
+    let mut tx = db
+        .tenant_tx(&TenantScope::one(uid(keys.tenant.0)))
+        .await
+        .unwrap();
+    assert_eq!(
+        PgEnrolStore::group_members(&mut tx, keys.tenant, group)
+            .await
+            .unwrap(),
+        [device.device_id].into()
+    );
+    // Promotion holds this lock until it records the signed decision. A move
+    // out of the observed group must wait even though its FK targets the new group.
+    sqlx::query("SELECT id FROM palisade.computer_group WHERE tenant_id=$1 AND id=$2 FOR UPDATE")
+        .bind(uid(keys.tenant.0))
+        .bind(uid(group))
+        .execute(tx.conn())
+        .await
+        .unwrap();
+    let mut pending = db
+        .tenant_tx(&TenantScope::one(uid(keys.tenant.0)))
+        .await
+        .unwrap();
+    sqlx::query("SET LOCAL lock_timeout='100ms'")
+        .execute(pending.conn())
+        .await
+        .unwrap();
+    let blocked =
+        sqlx::query("UPDATE palisade.device SET group_id=$3 WHERE tenant_id=$1 AND id=$2")
+            .bind(uid(keys.tenant.0))
+            .bind(uid(device.device_id.0))
+            .bind(uid(other))
+            .execute(pending.conn())
+            .await
+            .unwrap_err();
+    assert_eq!(
+        blocked.as_database_error().unwrap().code().as_deref(),
+        Some("55P03")
+    );
+    pending.rollback().await.unwrap();
+    tx.commit().await.unwrap();
+    let mut tx = db
+        .tenant_tx(&TenantScope::one(uid(keys.tenant.0)))
+        .await
+        .unwrap();
+    sqlx::query("UPDATE palisade.device SET group_id=$3 WHERE tenant_id=$1 AND id=$2")
+        .bind(uid(keys.tenant.0))
+        .bind(uid(device.device_id.0))
+        .bind(uid(other))
+        .execute(tx.conn())
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    db.close().await;
+    // A database outage must not tell the agent to abandon its credential.
+    let unavailable = send(new_tls.clone(), agent, &get_request(PATH_TRUST))
+        .await
+        .unwrap();
+    assert_eq!(unavailable.status, 503);
+    assert!(unavailable.json()["code"].is_null());
+    running.shutdown().await;
+    drop(stack);
+    let db = Database::connect_runtime(&f.settings).unwrap();
+    let (running, _, _) = start_with_db(&path, clock.clone(), Some(&db)).await;
+    let mut tx = db
+        .tenant_tx(&TenantScope::one(uid(keys.tenant.0)))
+        .await
+        .unwrap();
+    assert!(
+        PgEnrolStore::group_members(&mut tx, keys.tenant, group)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        PgEnrolStore::group_members(&mut tx, keys.tenant, other)
+            .await
+            .unwrap(),
+        [device.device_id].into()
+    );
+    tx.commit().await.unwrap();
+    let mut tx = db
+        .tenant_tx(&TenantScope::one(uid(foreign.0)))
+        .await
+        .unwrap();
+    assert!(
+        PgEnrolStore::group_members(&mut tx, keys.tenant, other)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    tx.commit().await.unwrap();
+    assert_eq!(
+        send(old_tls.clone(), agent, &get_request(PATH_TRUST))
+            .await
+            .unwrap()
+            .status,
+        403
+    );
+    assert_eq!(
+        send(old_tls.clone(), agent, &renew(43))
+            .await
+            .unwrap()
+            .status,
+        400
+    );
+    let retry = send(old_tls.clone(), agent, &renew(44)).await.unwrap();
+    assert_eq!(retry.status, 200);
+    assert_eq!(retry.body, first.body);
+    let after = send(new_tls.clone(), agent, &checkin).await.unwrap();
+    assert_eq!(after.status, 200);
+    assert_eq!(after.json()["bundle_hash"], moved.bundle_hash.to_string());
+    let revoke = http_req(
+        "POST",
+        &format!("/api/v1/devices/{}/revoke", device.device_id.0),
+        Some(&keys.operator_token),
+        None,
+    );
+    assert_eq!(send(tls, admin, &revoke).await.unwrap().status, 200);
+    assert_eq!(
+        send(new_tls, agent, &get_request(PATH_TRUST))
+            .await
+            .unwrap()
+            .status,
+        403
+    );
+    assert_eq!(send(old_tls, agent, &renew(45)).await.unwrap().status, 403);
+    let mut tx = db
+        .tenant_tx(&TenantScope::one(uid(keys.tenant.0)))
+        .await
+        .unwrap();
+    assert!(
+        PgEnrolStore::group_members(&mut tx, keys.tenant, other)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    tx.commit().await.unwrap();
+    running.shutdown().await;
+    db.close().await;
+    std::fs::remove_dir_all(keys.dir).unwrap();
 }

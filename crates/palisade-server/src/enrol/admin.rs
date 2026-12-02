@@ -16,6 +16,7 @@ use palisade_proto::comms::{KeyProtection, code};
 use palisade_proto::events::{HostId, Sha256Hex, Timestamp, Uuid7};
 use serde::{Deserialize, Serialize};
 
+use super::DeviceStore;
 use super::EnrolService;
 use super::store::{CodeRecord, DeviceRecord, DeviceStatus, IpNet};
 use crate::problem::Problem;
@@ -228,7 +229,10 @@ async fn create_code(
         require_hardware_key: req.require_hardware_key,
         permit_replace: req.permit_replace,
     };
-    service.store.register_code(hash, record);
+    match &service.store {
+        DeviceStore::Postgres(pg) => store_result!(pg.add_code(hash, &record).await),
+        DeviceStore::Local(store) => store.register_code(hash, record),
+    };
     tracing::info!(
         event = "enrol.code_created",
         tenant = %caller.tenant.0,
@@ -264,7 +268,10 @@ async fn list_codes(State((service, tokens)): State<AdminState>, headers: Header
         Err(r) => return r.into_response(),
     };
     let now = service.clock.now();
-    let entries = service.store.list_codes(caller.tenant);
+    let entries = match &service.store {
+        DeviceStore::Postgres(pg) => store_result!(pg.codes(caller.tenant).await),
+        DeviceStore::Local(store) => store.list_codes(caller.tenant),
+    };
     let mut has_active_codes = false;
     let codes: Vec<CodeSummary> = entries
         .into_iter()
@@ -316,7 +323,10 @@ async fn revoke_code(
             .with_detail("code hash must be 64 lowercase hex characters")
             .into_response();
     };
-    if service.store.revoke_code_in_tenant(caller.tenant, &hash) {
+    if match &service.store {
+        DeviceStore::Postgres(pg) => store_result!(pg.revoke_code(caller.tenant, &hash).await),
+        DeviceStore::Local(store) => store.revoke_code_in_tenant(caller.tenant, &hash),
+    } {
         tracing::info!(
             event = "enrol.code_revoked",
             tenant = %caller.tenant.0,
@@ -336,12 +346,13 @@ async fn list_devices(State((service, tokens)): State<AdminState>, headers: Head
         Ok(c) => c,
         Err(r) => return r.into_response(),
     };
-    let devices: Vec<DeviceView> = service
-        .store
-        .list_devices(caller.tenant)
-        .into_iter()
-        .map(DeviceView::from)
-        .collect();
+    let devices: Vec<DeviceView> = match &service.store {
+        DeviceStore::Postgres(pg) => store_result!(pg.devices(caller.tenant).await),
+        DeviceStore::Local(store) => store.list_devices(caller.tenant),
+    }
+    .into_iter()
+    .map(DeviceView::from)
+    .collect();
     (
         [(header::CACHE_CONTROL, "no-store")],
         Json(ListDevicesResponse { devices }),
@@ -358,20 +369,16 @@ async fn revoke_device(
         Ok(c) => c,
         Err(r) => return r.into_response(),
     };
-    let Some(device) = service
-        .store
-        .device(id)
-        .filter(|d| d.tenant == caller.tenant)
-    else {
+    if !store_result!(service.revoke_device(caller.tenant, id).await) {
         return Problem::for_status(StatusCode::NOT_FOUND)
             .with_detail("device not found")
             .into_response();
     };
-    service.revoke_device(device.device);
+
     (
         [(header::CACHE_CONTROL, "no-store")],
         Json(serde_json::json!({
-            "device_id": device.device,
+            "device_id": id,
             "status": DeviceStatus::Revoked,
         })),
     )
@@ -405,10 +412,12 @@ async fn set_quarantine(
         Ok(c) => c,
         Err(r) => return r.into_response(),
     };
-    if !service
-        .store
-        .quarantine_device(caller.tenant, id, quarantined)
-    {
+    if !match &service.store {
+        DeviceStore::Postgres(pg) => {
+            store_result!(pg.quarantine(caller.tenant, id, quarantined).await)
+        }
+        DeviceStore::Local(store) => store.quarantine_device(caller.tenant, id, quarantined),
+    } {
         return Problem::for_status(StatusCode::NOT_FOUND)
             .with_detail("active device not found")
             .into_response();
@@ -442,7 +451,7 @@ async fn cleanup_stale(
         Ok(c) => c,
         Err(r) => return r.into_response(),
     };
-    let report = service.sweep_stale(Some(caller.tenant));
+    let report = store_result!(service.sweep_stale(caller.tenant).await);
     ([(header::CACHE_CONTROL, "no-store")], Json(report)).into_response()
 }
 
@@ -454,7 +463,7 @@ async fn list_revocations(
         Ok(c) => c,
         Err(r) => return r.into_response(),
     };
-    match service.build_revocation_list(Some(caller.tenant)) {
+    match service.build_revocation_list(caller.tenant).await {
         Some(list) => ([(header::CACHE_CONTROL, "no-store")], Json(list)).into_response(),
         None => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }
