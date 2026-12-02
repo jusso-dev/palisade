@@ -1495,8 +1495,8 @@ mod tests {
 
     #[test]
     fn kernel_file_manifest_write_versions_preserve_writer_and_size() {
-        // x64 Microsoft-Windows-Kernel-File event 16, independent of encode::file_event.
-        // https://github.com/microsoft/Tx/blob/master/Generated/Microsoft_Windows_Kernel_File.cs
+        // x64 Kernel-File event 16 from the published provider manifest.
+        // Literal payloads keep these cases independent of encode::file_event.
         // V0 places the pointer-sized ThreadId before FileObject. V1 moves the
         // 32-bit IssuingThreadId after FileKey and ends with ExtraFlags.
         let v0 = [37_u32, 0, 1, 0, 77, 0, 2, 3, 4, 5, 512, 6];
