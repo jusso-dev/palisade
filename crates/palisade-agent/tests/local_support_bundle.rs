@@ -12,8 +12,10 @@ fn local_cli_writes_a_decryptable_file_only_after_a_valid_recipient() {
     let output = dir.join("diagnostics.plsb");
     let config = dir.join("agent.toml");
     std::fs::write(&config, "").unwrap();
+    let agent = std::env::var_os("PALISADE_TEST_AGENT")
+        .unwrap_or_else(|| env!("CARGO_BIN_EXE_palisade-agent").into());
     let run = |flag: &str, path: &Path| {
-        Command::new(env!("CARGO_BIN_EXE_palisade-agent"))
+        Command::new(&agent)
             .env_clear()
             .envs(std::env::var_os("SystemRoot").map(|v| ("SystemRoot", v)))
             .env("ProgramData", &dir)
