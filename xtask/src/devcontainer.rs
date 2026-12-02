@@ -55,7 +55,7 @@ mod tests {
     /// actionlint, which are not cargo-installed.
     /// Programs the workspace's tests spawn on Linux that the slim base
     /// image lacks, with the Debian package that provides each.
-    const TEST_PROGRAMS: &[(&str, &str)] = &[("kill", "procps")];
+    const TEST_PROGRAMS: &[(&str, &str)] = &[("kill", "procps"), ("python3", "python3")];
     /// Programs the tests spawn on Linux that the base image already has
     /// (`coreutils`, which every Debian image includes).
     const IN_BASE_IMAGE: &[&str] = &["mkfifo"];

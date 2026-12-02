@@ -490,12 +490,7 @@ impl Worker {
         }
     }
 
-    fn apply_volume_change(
-        &mut self,
-        change: VolumeChange,
-        provider: &dyn VolumeProvider,
-        meter: Option<&Arc<Meter>>,
-    ) {
+    fn apply_volume_change(&mut self, change: VolumeChange, provider: &dyn VolumeProvider) {
         match change {
             VolumeChange::Arrival {
                 unit_mask: drive_mask,
@@ -511,11 +506,6 @@ impl Worker {
                     if let Some(mut volume) = provider.volume_for_root(&root, &self.scope) {
                         volume.drive_letter = Some(letter);
                         volume.initial_discovery = Discovery::Removable;
-                        if let Some(m) = meter {
-                            let inner =
-                                std::mem::replace(&mut volume.identifier, Box::new(Unidentified));
-                            volume.identifier = Box::new(Metered::new(inner, Arc::clone(m)));
-                        }
                         self.add_volume(volume);
                     }
                 }
@@ -541,8 +531,38 @@ impl Worker {
         &mut self,
         store: &mut dyn InventoryStore,
         clock: &dyn Clock,
-        mut throttle_for: impl FnMut(u64) -> Box<dyn Throttle + 'a>,
+        throttle_for: impl FnMut(u64) -> Box<dyn Throttle + 'a>,
     ) -> Health {
+        self.tick_inner(
+            store,
+            clock,
+            ThrottleSource::PerVolume(throttle_for, std::marker::PhantomData),
+        )
+    }
+
+    #[cfg(test)]
+    fn tick(
+        &mut self,
+        store: &mut dyn InventoryStore,
+        clock: &dyn Clock,
+        throttle: &mut dyn Throttle,
+    ) -> Health {
+        self.tick_inner(
+            store,
+            clock,
+            ThrottleSource::<'_, fn(u64) -> Box<dyn Throttle>>::Shared(throttle),
+        )
+    }
+
+    fn tick_inner<'a, F>(
+        &mut self,
+        store: &mut dyn InventoryStore,
+        clock: &dyn Clock,
+        mut throttles: ThrottleSource<'a, F>,
+    ) -> Health
+    where
+        F: FnMut(u64) -> Box<dyn Throttle + 'a>,
+    {
         let now = || (clock.now_utc(), clock.monotonic());
         let mut failure = None;
         let rescan_micros = u64::try_from(RESCAN_INTERVAL.as_micros()).unwrap_or(u64::MAX);
@@ -551,127 +571,128 @@ impl Worker {
                 continue;
             };
             let serial = v.source.serial();
-            let mut throttle = throttle_for(serial);
-            let outcome = engine.poll(
-                v.source.as_mut(),
-                store,
-                v.identifier.as_mut(),
-                throttle.as_mut(),
-                &now,
-            );
-            let done = self.baseline_done.get(i).copied().unwrap_or(false);
-            let rescan_due = self
-                .last_rescan
-                .get(i)
-                .copied()
-                .flatten()
-                .is_none_or(|t| clock.monotonic().0.saturating_sub(t.0) >= rescan_micros);
-            let initial_discovery = v.initial_discovery;
-            let scan = match outcome {
-                Ok(PollOutcome::NeedsScan) => Some(initial_discovery),
-                Ok(PollOutcome::NoJournal) if !done => Some(initial_discovery),
-                Ok(PollOutcome::NoJournal) => {
-                    // Poll the non-USN DirectoryWatcher on every tick; fall back
-                    // to a periodic rescan if rescan_due or on watcher overflow.
-                    let mut trigger_rescan = rescan_due;
-                    if let Some(watcher) = v.watcher.as_mut() {
-                        match engine.poll_watcher(
-                            watcher.as_mut(),
-                            v.source.as_mut(),
-                            store,
-                            v.identifier.as_mut(),
-                            throttle.as_mut(),
-                            &now,
-                        ) {
-                            Ok(PollOutcome::Reconciled(r)) => {
+            throttles.for_volume(serial, |throttle| {
+                let outcome = engine.poll(
+                    v.source.as_mut(),
+                    store,
+                    v.identifier.as_mut(),
+                    throttle,
+                    &now,
+                );
+                let done = self.baseline_done.get(i).copied().unwrap_or(false);
+                let rescan_due = self
+                    .last_rescan
+                    .get(i)
+                    .copied()
+                    .flatten()
+                    .is_none_or(|t| clock.monotonic().0.saturating_sub(t.0) >= rescan_micros);
+                let initial_discovery = v.initial_discovery;
+                let scan = match outcome {
+                    Ok(PollOutcome::NeedsScan) => Some(initial_discovery),
+                    Ok(PollOutcome::NoJournal) if !done => Some(initial_discovery),
+                    Ok(PollOutcome::NoJournal) => {
+                        // Poll the non-USN DirectoryWatcher on every tick; fall back
+                        // to a periodic rescan if rescan_due or on watcher overflow.
+                        let mut trigger_rescan = rescan_due;
+                        if let Some(watcher) = v.watcher.as_mut() {
+                            match engine.poll_watcher(
+                                watcher.as_mut(),
+                                v.source.as_mut(),
+                                store,
+                                v.identifier.as_mut(),
+                                throttle,
+                                &now,
+                            ) {
+                                Ok(PollOutcome::Reconciled(r)) => {
+                                    mark(
+                                        &mut self.baseline_done,
+                                        &mut self.last_rescan,
+                                        i,
+                                        r.complete,
+                                        clock,
+                                    );
+                                    trigger_rescan = false;
+                                }
+                                Ok(_) => {}
+                                Err(e) => {
+                                    tracing::warn!(
+                                        volume = serial,
+                                        error = %e,
+                                        "directory watcher poll failed"
+                                    );
+                                    failure = Some(e.to_string());
+                                }
+                            }
+                        }
+                        trigger_rescan.then_some(Discovery::Rescan)
+                    }
+                    Ok(PollOutcome::Reconciled(r)) => {
+                        tracing::warn!(
+                            volume = serial,
+                            added = r.added,
+                            deleted = r.deleted,
+                            "inventory reconciled after the change journal cursor was lost"
+                        );
+                        mark(
+                            &mut self.baseline_done,
+                            &mut self.last_rescan,
+                            i,
+                            r.complete,
+                            clock,
+                        );
+                        None
+                    }
+                    Ok(_) => {
+                        mark(
+                            &mut self.baseline_done,
+                            &mut self.last_rescan,
+                            i,
+                            true,
+                            clock,
+                        );
+                        None
+                    }
+                    Err(e) => {
+                        tracing::warn!(volume = serial, error = %e, "inventory poll failed");
+                        failure = Some(e.to_string());
+                        None
+                    }
+                };
+                if let Some(discovery) = scan {
+                    match engine.scan(
+                        v.source.as_mut(),
+                        store,
+                        v.identifier.as_mut(),
+                        throttle,
+                        &now,
+                        discovery,
+                    ) {
+                        Ok(r) => {
+                            tracing::info!(
+                                volume = serial,
+                                listed = r.listed,
+                                added = r.added,
+                                suppressed_os_vendor = r.suppressed_os_vendor,
+                                complete = r.complete,
+                                "inventory scan"
+                            );
+                            if r.complete {
                                 mark(
                                     &mut self.baseline_done,
                                     &mut self.last_rescan,
                                     i,
-                                    r.complete,
+                                    true,
                                     clock,
                                 );
-                                trigger_rescan = false;
-                            }
-                            Ok(_) => {}
-                            Err(e) => {
-                                tracing::warn!(
-                                    volume = serial,
-                                    error = %e,
-                                    "directory watcher poll failed"
-                                );
-                                failure = Some(e.to_string());
                             }
                         }
-                    }
-                    trigger_rescan.then_some(Discovery::Rescan)
-                }
-                Ok(PollOutcome::Reconciled(r)) => {
-                    tracing::warn!(
-                        volume = serial,
-                        added = r.added,
-                        deleted = r.deleted,
-                        "inventory reconciled after the change journal cursor was lost"
-                    );
-                    mark(
-                        &mut self.baseline_done,
-                        &mut self.last_rescan,
-                        i,
-                        r.complete,
-                        clock,
-                    );
-                    None
-                }
-                Ok(_) => {
-                    mark(
-                        &mut self.baseline_done,
-                        &mut self.last_rescan,
-                        i,
-                        true,
-                        clock,
-                    );
-                    None
-                }
-                Err(e) => {
-                    tracing::warn!(volume = serial, error = %e, "inventory poll failed");
-                    failure = Some(e.to_string());
-                    None
-                }
-            };
-            if let Some(discovery) = scan {
-                match engine.scan(
-                    v.source.as_mut(),
-                    store,
-                    v.identifier.as_mut(),
-                    throttle.as_mut(),
-                    &now,
-                    discovery,
-                ) {
-                    Ok(r) => {
-                        tracing::info!(
-                            volume = serial,
-                            listed = r.listed,
-                            added = r.added,
-                            suppressed_os_vendor = r.suppressed_os_vendor,
-                            complete = r.complete,
-                            "inventory scan"
-                        );
-                        if r.complete {
-                            mark(
-                                &mut self.baseline_done,
-                                &mut self.last_rescan,
-                                i,
-                                true,
-                                clock,
-                            );
+                        Err(e) => {
+                            tracing::warn!(volume = serial, error = %e, "inventory scan failed");
+                            failure = Some(e.to_string());
                         }
                     }
-                    Err(e) => {
-                        tracing::warn!(volume = serial, error = %e, "inventory scan failed");
-                        failure = Some(e.to_string());
-                    }
                 }
-            }
+            });
             if engine.take_installer_event() {
                 self.software.notify_installer_event();
             }
@@ -685,32 +706,34 @@ impl Worker {
                 else {
                     continue;
                 };
-                match run_consistency_check(
-                    engine,
-                    v.source.as_mut(),
-                    store,
-                    v.identifier.as_mut(),
-                    throttle,
-                    &now,
-                    &opts,
-                ) {
-                    Ok(report) => {
-                        tracing::info!(
-                            volume = v.source.serial(),
-                            level = ?report.level,
-                            checked = report.checked,
-                            hash_mismatches = report.hash_mismatches,
-                            cert_changes = report.cert_changes,
-                            missing = report.missing_marked_deleted,
-                            new_files = report.new_files,
-                            "inventory consistency check"
-                        );
+                throttles.for_volume(v.source.serial(), |throttle| {
+                    match run_consistency_check(
+                        engine,
+                        v.source.as_mut(),
+                        store,
+                        v.identifier.as_mut(),
+                        throttle,
+                        &now,
+                        &opts,
+                    ) {
+                        Ok(report) => {
+                            tracing::info!(
+                                volume = v.source.serial(),
+                                level = ?report.level,
+                                checked = report.checked,
+                                hash_mismatches = report.hash_mismatches,
+                                cert_changes = report.cert_changes,
+                                missing = report.missing_marked_deleted,
+                                new_files = report.new_files,
+                                "inventory consistency check"
+                            );
+                        }
+                        Err(e) => {
+                            tracing::warn!(error = %e, "inventory consistency check failed");
+                            failure = Some(e.to_string());
+                        }
                     }
-                    Err(e) => {
-                        tracing::warn!(error = %e, "inventory consistency check failed");
-                        failure = Some(e.to_string());
-                    }
-                }
+                });
             }
         }
 
@@ -754,123 +777,26 @@ impl Worker {
             ))
         }
     }
+}
 
+enum ThrottleSource<'a, F> {
     #[cfg(test)]
-    fn tick(
-        &mut self,
-        store: &mut dyn InventoryStore,
-        clock: &dyn Clock,
-        throttle: &mut dyn Throttle,
-    ) -> Health {
-        struct Borrowed<'a>(&'a mut dyn Throttle);
-        impl Throttle for Borrowed<'_> {
-            fn read_budget(&mut self) -> Option<&mut dyn ContentReadBudget> {
-                self.0.read_budget()
+    Shared(&'a mut dyn Throttle),
+    PerVolume(F, std::marker::PhantomData<&'a ()>),
+}
+
+impl<'a, F> ThrottleSource<'a, F>
+where
+    F: FnMut(u64) -> Box<dyn Throttle + 'a>,
+{
+    fn for_volume(&mut self, serial: u64, f: impl FnOnce(&mut dyn Throttle)) {
+        match self {
+            #[cfg(test)]
+            Self::Shared(t) => f(*t),
+            Self::PerVolume(factory, _) => {
+                let mut throttle = factory(serial);
+                f(throttle.as_mut());
             }
-            fn admit(&mut self, files: usize) -> bool {
-                self.0.admit(files)
-            }
-            fn interrupted(&mut self) -> bool {
-                self.0.interrupted()
-            }
-            fn admit_file(&mut self) -> bool {
-                self.0.admit_file()
-            }
-        }
-        let mut slot = Some(throttle);
-        // Existing single-throttle tests share one throttle across volumes.
-        let now = || (clock.now_utc(), clock.monotonic());
-        let mut failure = None;
-        let rescan_micros = u64::try_from(RESCAN_INTERVAL.as_micros()).unwrap_or(u64::MAX);
-        let Some(throttle) = slot.take() else {
-            return Health::Healthy;
-        };
-        let mut borrowed = Borrowed(throttle);
-        for i in 0..self.volumes.len() {
-            let (Some(v), Some(engine)) = (self.volumes.get_mut(i), self.engines.get_mut(i)) else {
-                continue;
-            };
-            let outcome = engine.poll(
-                v.source.as_mut(),
-                store,
-                v.identifier.as_mut(),
-                &mut borrowed,
-                &now,
-            );
-            let done = self.baseline_done.get(i).copied().unwrap_or(false);
-            let rescan_due = self
-                .last_rescan
-                .get(i)
-                .copied()
-                .flatten()
-                .is_none_or(|t| clock.monotonic().0.saturating_sub(t.0) >= rescan_micros);
-            let scan = match outcome {
-                Ok(PollOutcome::NeedsScan) => Some(Discovery::InitialScan),
-                Ok(PollOutcome::NoJournal) if !done => Some(Discovery::InitialScan),
-                Ok(PollOutcome::NoJournal) if rescan_due => Some(Discovery::Rescan),
-                Ok(PollOutcome::NoJournal) => None,
-                Ok(PollOutcome::Reconciled(r)) => {
-                    mark(
-                        &mut self.baseline_done,
-                        &mut self.last_rescan,
-                        i,
-                        r.complete,
-                        clock,
-                    );
-                    None
-                }
-                Ok(_) => {
-                    mark(
-                        &mut self.baseline_done,
-                        &mut self.last_rescan,
-                        i,
-                        true,
-                        clock,
-                    );
-                    None
-                }
-                Err(e) => {
-                    failure = Some(e.to_string());
-                    None
-                }
-            };
-            if let Some(discovery) = scan {
-                match engine.scan(
-                    v.source.as_mut(),
-                    store,
-                    v.identifier.as_mut(),
-                    &mut borrowed,
-                    &now,
-                    discovery,
-                ) {
-                    Ok(r) if r.complete => {
-                        mark(
-                            &mut self.baseline_done,
-                            &mut self.last_rescan,
-                            i,
-                            true,
-                            clock,
-                        );
-                    }
-                    Ok(_) => {}
-                    Err(e) => failure = Some(e.to_string()),
-                }
-            }
-        }
-        let retention = i64::from(self.scope.deleted_retention_days).saturating_mul(86_400_000_000);
-        if let Err(e) = store.purge_deleted(UtcTime(clock.now_utc().0.saturating_sub(retention))) {
-            return Health::Degraded(e.to_string());
-        }
-        if let Some(reason) = failure {
-            Health::Degraded(reason)
-        } else if self.baseline_done.iter().all(|d| *d) {
-            Health::Healthy
-        } else {
-            let done = self.baseline_done.iter().filter(|d| **d).count();
-            Health::Degraded(format!(
-                "Baseline: scanning ({done} of {} volumes done)",
-                self.baseline_done.len()
-            ))
         }
     }
 }
@@ -927,9 +853,8 @@ fn tick_once(this: &InventorySubsystem, worker: &Mutex<Option<Worker>>, stop: &A
             .unwrap_or_else(PoisonError::into_inner);
         std::mem::take(&mut *q)
     };
-    let meter = this.budget.as_ref().map(|b| &b.meter);
     for change in volume_events {
-        w.apply_volume_change(change, this.provider.as_ref(), meter);
+        w.apply_volume_change(change, this.provider.as_ref());
     }
     if w.volumes.is_empty() && this.expect_volumes {
         *slot = None;
@@ -1077,7 +1002,7 @@ impl Subsystem for InventorySubsystem {
             // the whole run, so the runtime can shut down without waiting
             // on it.
             loop {
-                while let Ok(ev) = events.try_recv() {
+                while let Ok(ev) = host_events.try_recv() {
                     if let HostEvent::Volume(change) = ev {
                         self.notify_volume_change(change);
                     }
@@ -1431,7 +1356,6 @@ mod tests {
                 flags: 0,
             },
             &UsbProvider,
-            None,
         );
         assert_eq!(worker.volumes.len(), 1);
         assert_eq!(
@@ -1456,7 +1380,6 @@ mod tests {
                 flags: 0,
             },
             &UsbProvider,
-            None,
         );
         assert!(worker.volumes.is_empty());
         assert!(store.get(&usb_key).unwrap().is_some());

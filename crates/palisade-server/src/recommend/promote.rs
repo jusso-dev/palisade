@@ -192,6 +192,7 @@ pub fn auto_promote_learned(
             catalogue: None,
             malicious_files: None,
             provenance: None,
+            reference_baseline: None,
         };
         let guardrails = guard::check(rec, &ctx, req.guardrail_settings);
         checked.push(Checked {

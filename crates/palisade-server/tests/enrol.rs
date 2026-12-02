@@ -3026,6 +3026,11 @@ async fn certificate_renewal_rotates_mtls_and_unlock_wiring_flows_over_checkin()
         update_report: None,
         confirmed_cli_lockout_reset: Some(reset_id),
         confirmed_release_nonce: Some(Base64::new(issued_release.nonce.to_vec()).unwrap()),
+        smbios_uuid: None,
+        macs: BoundedVec::default(),
+        health_version: None,
+        health_delta: None,
+        server_roles: BoundedVec::default(),
     })
     .unwrap();
     let r = send(

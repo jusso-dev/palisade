@@ -106,6 +106,7 @@ fn canary_secrets_never_leak_into_agent_support_bundle_keys_or_errors() {
                 restarts: 1,
             }])
             .unwrap(),
+            selftest: None,
         },
     };
     write_snapshot(&data_dir, &snap).unwrap();

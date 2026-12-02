@@ -30,6 +30,7 @@ impl Schema for super::grpc::CheckInReport {
         Field(16, Some(super::grpc::UpdateReport::FIELDS)),
         Field(17, None),
         Field(18, None),
+        Field(19, None),
     ];
 }
 impl Schema for super::grpc::LocalPolicyStatus {

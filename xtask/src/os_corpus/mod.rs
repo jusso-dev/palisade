@@ -318,6 +318,43 @@ fn catalog_files(dir: &Path) -> Vec<PathBuf> {
 
 /// osquery's rows for `paths`, merged by lower-case path.
 fn osquery(exe: &Path, paths: &[String]) -> Result<BTreeMap<String, Value>, String> {
+    let mut rows = osquery_pass(exe, paths)?;
+    // Retry any file missing a hash/file/authenticode answer once: freshly
+    // extracted corpus files on Windows runners can briefly hit sharing locks
+    // (for example antivirus scanning) during the first `hash` table pass.
+    let missing: Vec<String> = paths
+        .iter()
+        .filter(|p| {
+            let key = p.to_lowercase();
+            !rows.get(&key).is_some_and(|row| {
+                ["md5", "sha1", "sha256", "size", "result"]
+                    .iter()
+                    .all(|field| {
+                        row.get(*field)
+                            .and_then(Value::as_str)
+                            .is_some_and(|value| !value.is_empty())
+                    })
+            })
+        })
+        .cloned()
+        .collect();
+    if !missing.is_empty() {
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        for (key, row) in osquery_pass(exe, &missing)? {
+            let entry = rows.entry(key).or_insert_with(|| json!({}));
+            if let (Some(dest), Some(src)) = (entry.as_object_mut(), row.as_object()) {
+                for (k, v) in src {
+                    if v.as_str().is_some_and(|s| !s.is_empty()) || !dest.contains_key(k) {
+                        dest.insert(k.clone(), v.clone());
+                    }
+                }
+            }
+        }
+    }
+    Ok(rows)
+}
+
+fn osquery_pass(exe: &Path, paths: &[String]) -> Result<BTreeMap<String, Value>, String> {
     const TABLES: [(&str, &str); 3] = [
         ("hash", "path, md5, sha1, sha256"),
         (

@@ -48,14 +48,44 @@ pub mod ranges {
     pub const CONDITION_BUDGET_DEFAULT: u16 = 50;
     /// Most extra administrator SIDs in `admin_sids` (#328).
     pub const ADMIN_SIDS_MAX: usize = 64;
+    /// Shortest stale-clone cleanup age for `per_clone` VDI devices, in hours (#68).
+    pub const VDI_STALE_HOURS_MIN: u32 = 1;
+    /// Longest stale-clone cleanup age for `per_clone` VDI devices, in hours (30 days) (#68).
+    pub const VDI_STALE_HOURS_MAX: u32 = 720;
+    /// Default stale-clone cleanup age for `per_clone` VDI devices, in hours (#68).
+    pub const VDI_STALE_HOURS_DEFAULT: u32 = 24;
+    /// Shortest bounded flush-on-logoff wait for non-persistent VDI, in seconds (#68).
+    pub const VDI_LOGOFF_FLUSH_MIN_SECS: u8 = 1;
+    /// Longest bounded flush-on-logoff wait for non-persistent VDI, in seconds (#68).
+    pub const VDI_LOGOFF_FLUSH_MAX_SECS: u8 = 10;
+    /// Shortest session logon grace window, in seconds (#68).
+    pub const LOGON_GRACE_SECS_MIN: u16 = 1;
+    /// Longest session logon grace window, in seconds (5 minutes) (#68).
+    pub const LOGON_GRACE_SECS_MAX: u16 = 300;
+    /// Default session logon grace window when enabled, in seconds (#68).
+    pub const LOGON_GRACE_SECS_DEFAULT: u16 = 60;
+    /// Most local-time windows in `update.window` (#66).
+    pub const UPDATE_WINDOWS_MAX: usize = 16;
+    /// Shortest `update.commit_timeout_secs` (one minute).
+    pub const UPDATE_COMMIT_TIMEOUT_MIN: u32 = 60;
+    /// Longest `update.commit_timeout_secs` (one hour).
+    pub const UPDATE_COMMIT_TIMEOUT_MAX: u32 = 3_600;
+    /// Default `update.commit_timeout_secs` (ten minutes).
+    pub const UPDATE_COMMIT_TIMEOUT_DEFAULT: u32 = 600;
+    /// Longest `adoption_delay_days` in `update.target` (one year).
+    pub const UPDATE_ADOPTION_DELAY_MAX: u16 = 365;
+    /// Largest `releases_behind` in `update.target` (`n_minus`).
+    pub const UPDATE_RELEASES_BEHIND_MAX: u8 = 10;
 }
 
 use ranges::{
     ADMIN_SIDS_MAX, ADVANCED_KEYS_MAX, ANCESTOR_DEPTH_MAX, ANCESTOR_DEPTH_MIN,
     CONDITION_BUDGET_DEFAULT, CONDITION_BUDGET_MAX, CONDITION_BUDGET_MIN, CRITERIA_PER_RULE_MAX,
-    DECISION_CACHE_TTL_MAX, GROUP_CACHE_MAX_AGE_MAX, GROUP_CACHE_MAX_AGE_MIN, OVERRIDE_MINUTES_MAX,
+    DECISION_CACHE_TTL_MAX, GROUP_CACHE_MAX_AGE_MAX, GROUP_CACHE_MAX_AGE_MIN,
+    LOGON_GRACE_SECS_DEFAULT, LOGON_GRACE_SECS_MAX, LOGON_GRACE_SECS_MIN, OVERRIDE_MINUTES_MAX,
     OVERRIDE_SLOTS_MAX, POLL_INTERVAL_MAX, POLL_INTERVAL_MIN, TREE_DEPTH_MAX,
-    VALUES_PER_CRITERION_MAX,
+    VALUES_PER_CRITERION_MAX, VDI_LOGOFF_FLUSH_MAX_SECS, VDI_LOGOFF_FLUSH_MIN_SECS,
+    VDI_STALE_HOURS_DEFAULT, VDI_STALE_HOURS_MAX, VDI_STALE_HOURS_MIN,
 };
 
 /// A family of cased policy fields for [`PolicySettings::case_sensitivity_defaults`] (#328).

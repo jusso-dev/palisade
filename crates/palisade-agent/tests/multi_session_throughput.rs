@@ -307,6 +307,7 @@ impl Enricher for MultiSessionEnricher {
                 session_kind: Some(SessionKind::RemoteDesktop),
                 ..TokenFacts::default()
             }),
+            ..Enrichment::default()
         }
     }
 

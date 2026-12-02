@@ -276,6 +276,7 @@ pub fn run(
         DiscoverySource::Forwarded => (
             parse::forwarded::import(data, device_name.as_deref(), upload.at, limits)?,
             device_name,
+            false,
         ),
     };
     Ok(Import {

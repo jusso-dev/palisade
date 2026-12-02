@@ -333,7 +333,9 @@ impl RepoState {
             Command::CollectDiagnostics(r) => {
                 self.diagnostics_uploads.remove(&(tenant, r.id));
             }
-            Command::RequestIdentity { .. } | Command::ResetUploaded { .. } => {}
+            Command::RequestIdentity { .. }
+            | Command::ResetUploaded { .. }
+            | Command::PullInventory { .. } => {}
         }
     }
 }

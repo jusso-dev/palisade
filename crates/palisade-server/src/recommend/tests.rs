@@ -577,8 +577,8 @@ fn new_trust_types_publisher_in_path_catalog_package_and_ancestors() {
     );
 
     // 4. ParentContext & GrandparentContext: non-shell passes, shell refused
-    let mut anc_ev = unsigned_tool(r"C:\Tools\worker.exe", false);
-    anc_ev.ancestors.insert(
+    let mut ancestor_ev = unsigned_tool(r"C:\Tools\worker.exe", false);
+    ancestor_ev.ancestors.insert(
         sha(7),
         vec![AncestorObservation {
             parent_sha256: Some(sha(40)),
@@ -593,7 +593,7 @@ fn new_trust_types_publisher_in_path_catalog_package_and_ancestors() {
         allowed: [Identity::ParentContext, Identity::GrandparentContext].into(),
         ..Config::default()
     };
-    let rec = only(&run(&anc_ev, &parent_cfg)).clone();
+    let rec = only(&run(&ancestor_ev, &parent_cfg)).clone();
     assert_eq!(rec.chosen.identity, Identity::ParentContext);
     assert!(
         rec.alternatives
@@ -603,7 +603,7 @@ fn new_trust_types_publisher_in_path_catalog_package_and_ancestors() {
     assert!(guard::check_rule(&rec.chosen.rules[0], &guard::Settings::default()).is_empty());
 
     // Shell parent is refused by engine AND blocked by G003
-    anc_ev.ancestors.insert(
+    ancestor_ev.ancestors.insert(
         sha(7),
         vec![AncestorObservation {
             parent_sha256: Some(sha(42)),
@@ -614,7 +614,7 @@ fn new_trust_types_publisher_in_path_catalog_package_and_ancestors() {
             grandparent_publisher: None,
         }],
     );
-    let refused = run(&anc_ev, &parent_cfg);
+    let refused = run(&ancestor_ev, &parent_cfg);
     assert!(refused.recommendations.is_empty());
     assert_eq!(refused.skipped[0].reason, SkipReason::NoIdentity);
 }

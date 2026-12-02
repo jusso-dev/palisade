@@ -9,6 +9,7 @@ from pathlib import Path
 import ssl
 import subprocess
 import tempfile
+from urllib.error import HTTPError
 from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 
@@ -99,10 +100,19 @@ def main():
 
     def request(path, body=None):
         url = args.admin_url.rstrip("/") + "/dev/v1/" + path
-        with urlopen(Request(url, data=body), context=tls, timeout=30) as response:
-            return json.load(response)
+        try:
+            with urlopen(Request(url, data=body), context=tls, timeout=30) as response:
+                return json.load(response)
+        except HTTPError as err:
+            detail = err.read().decode("utf-8", errors="replace")
+            raise RuntimeError(f"HTTP {err.code} for {url}: {detail}") from err
 
-    with tempfile.TemporaryDirectory() as temp:
+    # Keep scanned sample files outside %USERPROFILE% and %TEMP% so
+    # `baselines/import`'s default capture filter (`exclude_user_profiles`,
+    # `exclude_temp`) keeps the files on Windows runners.
+    work_parent = args.evidence_dir if args.evidence_dir else Path.cwd()
+    work_parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="palscan-", dir=work_parent) as temp:
         root = Path(temp)
         sample = root / "sample"
         sample.mkdir()

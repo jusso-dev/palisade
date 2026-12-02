@@ -28,7 +28,8 @@ use crate::platform::{
     EventSink, FileMetadata, FileSystem, Hive, IdentityProvider, InterfaceAddress, MonotonicTime,
     OpenFile, OsVersion, Platform, PlatformError, ProcessInfo, ProcessKey, ProcessRecord, Registry,
     RegistryValue, Result, SignatureResult, SignatureVerifier, SoftwareEntry,
-    SoftwareInventoryReader, StreamInfo, TimeSync, TimeSyncStatus, TokenInfo, UserFolderResolver, UserKnownFolders, UtcTime,
+    SoftwareInventoryReader, StreamInfo, TimeSync, TimeSyncStatus, TokenInfo, UserFolderResolver,
+    UserKnownFolders, UtcTime,
 };
 
 /// The case-insensitive comparison key of a name.
@@ -924,78 +925,6 @@ impl SoftwareInventoryReader for MockSoftwareInventory {
         Ok(self.entries.clone())
     }
 }
-
-// ---------------------------------------------------------------------------
-// The bundle
-// ---------------------------------------------------------------------------
-
-/// One mock of each platform service.
-#[derive(Debug, Default)]
-pub struct MockPlatform {
-    /// The clock.
-    pub clock: MockClock,
-    /// The file system.
-    pub fs: MockFileSystem,
-    /// The signature verifier.
-    pub signatures: MockSignatures,
-    /// Users, groups and sessions.
-    pub identity: MockIdentity,
-    /// Processes.
-    pub processes: MockProcesses,
-    /// The environment.
-    pub environment: MockEnvironment,
-    /// The registry.
-    pub registry: MockRegistry,
-}
-
-impl MockPlatform {
-    /// Defaults throughout.
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
-    }
-}
-
-impl Platform for MockPlatform {
-    type Clock = MockClock;
-    type FileSystem = MockFileSystem;
-    type Signatures = MockSignatures;
-    type Identity = MockIdentity;
-    type Processes = MockProcesses;
-    type Environment = MockEnvironment;
-    type Registry = MockRegistry;
-
-    fn clock(&self) -> &MockClock {
-        &self.clock
-    }
-
-    fn file_system(&self) -> &MockFileSystem {
-        &self.fs
-    }
-
-    fn signatures(&self) -> &MockSignatures {
-        &self.signatures
-    }
-
-    fn identity(&self) -> &MockIdentity {
-        &self.identity
-    }
-
-    fn processes(&self) -> &MockProcesses {
-        &self.processes
-    }
-
-    fn environment(&self) -> &MockEnvironment {
-        &self.environment
-    }
-
-    fn registry(&self) -> &MockRegistry {
-        &self.registry
-    }
-}
-
-#[cfg(test)]
-mod tests;
 
 // ---------------------------------------------------------------------------
 // Per-user known folders

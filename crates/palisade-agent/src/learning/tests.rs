@@ -107,6 +107,7 @@ fn obs(path: &str, hash: &str, writable: bool) -> Observation {
         loaded_by_learned: false,
         written_by_window_process: false,
         catalogue_match: false,
+        masquerade_score: None,
         at: Timestamp::from_unix_micros(1_764_201_600_000_000).unwrap(),
     }
 }
@@ -500,7 +501,7 @@ fn installer_file_writes_capture_window_tree_and_exclude_unrelated_writers() {
     ));
 
     let make_write =
-        |path: &str, hash: &str, writable: bool, obj: ObjectType, key, anc_keys, anc| {
+        |path: &str, hash: &str, writable: bool, obj: ObjectType, key, ancestor_keys, ancestor| {
             let mut facts = ObjectFacts::new();
             let mut p = PathFact::new(path, &VolumeMap::new());
             p.volume = Some(VolumeKind::Fixed);
@@ -513,8 +514,8 @@ fn installer_file_writes_capture_window_tree_and_exclude_unrelated_writers() {
                 variables: vars_with_sys.clone(),
                 user_sid: Some(USER.to_owned()),
                 writer_key: Some(key),
-                writer_ancestry_keys: anc_keys,
-                writer_ancestry: anc,
+                writer_ancestry_keys: ancestor_keys,
+                writer_ancestry: ancestor,
                 catalogue_match: false,
                 at: Timestamp::from_unix_micros(1_764_201_600_000_000).unwrap(),
             }

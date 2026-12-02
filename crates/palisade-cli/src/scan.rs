@@ -1294,6 +1294,7 @@ mod tests {
             os: Some("Windows 11 Enterprise".to_owned()),
             os_build: Some("26100.2314".to_owned()),
             roles: Vec::new(),
+            arch: None,
             writable_paths: false,
             no_software: true,
             software_file: None,

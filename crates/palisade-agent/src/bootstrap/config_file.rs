@@ -206,6 +206,7 @@ impl BootstrapConfigPayload {
             safe_mode_behaviour: self.safe_mode_behaviour,
             runtime: self.runtime.clone(),
             log: self.log.clone(),
+            ..ConfigLayer::default()
         }
     }
 

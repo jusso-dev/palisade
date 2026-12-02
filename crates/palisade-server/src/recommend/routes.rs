@@ -430,6 +430,7 @@ impl DevRecommendations {
                             catalogue: matching.for_subject(&r.subject),
                             malicious_files: Some(&matching.malicious_files),
                             provenance: None,
+                            reference_baseline: None,
                         },
                         &settings,
                     )
@@ -1265,6 +1266,7 @@ async fn investigate_recommendation(
                     catalogue: matching.for_subject(&rec.subject),
                     malicious_files: Some(&matching.malicious_files),
                     provenance: None,
+                    reference_baseline: None,
                 },
                 &profile.guardrails,
             );

@@ -65,6 +65,7 @@ fn auto_policy() -> UpdatePolicy {
         windows: Vec::new(),
         min_battery_pct: 30,
         commit_timeout: Duration::from_secs(600),
+        ..UpdatePolicy::default()
     }
 }
 

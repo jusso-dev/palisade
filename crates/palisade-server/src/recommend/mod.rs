@@ -1320,21 +1320,21 @@ impl Part<'_> {
             };
             if needs_path {
                 for x in self.evidence.sightings.get(s).into_iter().flatten() {
-                    for &anc in &ancs {
-                        covers.push((f, x.path.as_deref(), anc));
+                    for &ancestor in &ancs {
+                        covers.push((f, x.path.as_deref(), ancestor));
                     }
                 }
             } else {
-                for &anc in &ancs {
-                    covers.push((f, None, anc));
+                for &ancestor in &ancs {
+                    covers.push((f, None, ancestor));
                 }
             }
         }
         let validated =
             draft::validate(&rules).map_err(|e| format!("invalid: {}", e.join("; ")))?;
         let evaluator = Evaluator::new(&validated).map_err(|e| e.to_string())?;
-        for (f, path, anc) in &covers {
-            let eval_ctx = draft::ancestor_context(*anc);
+        for (f, path, ancestor) in &covers {
+            let eval_ctx = draft::ancestor_context(*ancestor);
             if !draft::allows_with_context(&evaluator, f, *path, &eval_ctx) {
                 return Err("the rules would not allow every file".to_owned());
             }
@@ -1361,8 +1361,8 @@ impl Part<'_> {
             } else {
                 vec![None]
             };
-            let hit = ancs.iter().any(|anc| {
-                let eval_ctx = draft::ancestor_context(*anc);
+            let hit = ancs.iter().any(|ancestor| {
+                let eval_ctx = draft::ancestor_context(*ancestor);
                 draft::allows_with_context(&evaluator, f, None, &eval_ctx)
                     || paths
                         .clone()

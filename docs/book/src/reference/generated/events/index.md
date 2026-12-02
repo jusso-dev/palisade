@@ -56,7 +56,7 @@ Schema: [`schemas/events/v1.json`](https://github.com/jusso-dev/palisade/blob/ma
 | `ts_agent_monotonic` | integer | no |  | at least 0; format `uint64` | 1.0.0 | The producer's monotonic clock when the event was recorded, in microseconds since the agent started. It orders events even when the wall clock jumps. |
 | `user` | [`User`](user.md) | no |  |  | 1.0.0 | The user, if any. |
 
-The schema also has 100 cross-field rules (`allOf`), for example which field sets each event type requires and which fields an older `schema_version` may not use.
+The schema also has 120 cross-field rules (`allOf`), for example which field sets each event type requires and which fields an older `schema_version` may not use.
 
 ## Object types
 

@@ -506,6 +506,7 @@ fn device_facts(hostname: &str, smbios: Option<&str>, mac: Option<&str>) -> Devi
         macs,
         domain: None,
         agent_version: Text::new("0.1.0").unwrap(),
+        server_roles: BoundedVec::default(),
     }
 }
 
@@ -529,10 +530,15 @@ fn checkin_payload(smbios: Option<&str>, mac: Option<&str>) -> Vec<u8> {
         identity_room: None,
         detail: None,
         confirmed_unlock_revocations: BoundedVec::default(),
+        confirmed_cli_lockout_reset: None,
+        confirmed_release_nonce: None,
         arch: None,
         update_report: None,
         smbios_uuid: smbios.map(|s| Text::new(s).unwrap()),
         macs,
+        health_version: None,
+        health_delta: None,
+        server_roles: BoundedVec::default(),
     })
     .unwrap()
 }

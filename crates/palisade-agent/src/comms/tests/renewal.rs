@@ -181,6 +181,9 @@ async fn simulated_ten_minute_live_renewal_completes_with_zero_dropped_checkins(
         enrol: Some(enrol_config(&env, env.server.code, env.server.pki.pin())),
         proxy: None,
         no_proxy: Vec::new(),
+        crypto_profile: super::super::tls::CryptoProfile::Default,
+        trust_mode: super::super::tls::TrustMode::Pinned,
+        require_hardware_key: false,
     };
     let machine = Machine(Arc::new(MemoryProtector::new().unwrap()));
     let mut ctx = boot(&config, &machine).await;

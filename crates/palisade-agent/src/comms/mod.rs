@@ -418,7 +418,6 @@ fn context_with_environment(
         last_hits_sync: None,
         metered: checkin::cellular,
         health: None,
-        tenant_id: Some(identity.tenant),
         device_id: Some(identity.device),
         tenant_id: Some(identity.tenant),
         network_monitor: Some(Arc::new(network::PlatformNetworkMonitor::new(Arc::new(

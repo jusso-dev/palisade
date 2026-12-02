@@ -634,6 +634,8 @@ fn build_lagging_event(sample: &LagSample<'_>, envelope: Envelope) -> Option<Eve
         ts_agent_monotonic: envelope.ts_agent_monotonic,
         clock_synced: envelope.clock_synced,
         clock_skew_ms: envelope.clock_skew_ms,
+        time_source: None,
+        local_ts: None,
         tenant_id: envelope.tenant_id,
         host: envelope.host,
         user: None,

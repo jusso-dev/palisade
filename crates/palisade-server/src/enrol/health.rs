@@ -390,6 +390,7 @@ mod tests {
                 Some(&v1),
                 Some(1),
                 None,
+                None,
             )
             .await
             .unwrap();
@@ -410,6 +411,7 @@ mod tests {
                 None,
                 Some(2),
                 Some(&delta),
+                None,
             )
             .await
             .unwrap();
@@ -430,6 +432,7 @@ mod tests {
                 None,
                 Some(100),
                 Some(&bad_delta),
+                None,
             )
             .await
             .unwrap();
@@ -447,6 +450,7 @@ mod tests {
                 HealthSummary::Healthy,
                 Some(&v1),
                 Some(101),
+                None,
                 None,
             )
             .await

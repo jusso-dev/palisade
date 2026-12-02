@@ -100,11 +100,12 @@ pub async fn deregister_best_effort(
         Err(e) => return DeregisterOutcome::OfflineOrFailed(e),
     };
     let trust = Arc::new(ArcSwap::from_pointee(trust_set));
-    let shared_cert = tls::SharedClientIdentity::new(identity.chain, identity.key);
-    let tls_cfg = match tls::enrolled_config(trust, shared_cert) {
-        Ok(cfg) => cfg,
-        Err(e) => return DeregisterOutcome::OfflineOrFailed(e),
-    };
+    let shared_cert = tls::SharedClientIdentity::new_device(identity.chain, identity.key);
+    let tls_cfg =
+        match tls::enrolled_config_with_options(trust, shared_cert, &tls::TlsOptions::default()) {
+            Ok(cfg) => cfg,
+            Err(e) => return DeregisterOutcome::OfflineOrFailed(e),
+        };
     let client = Client::new(endpoint, tls_cfg, proxy).with_bypass(no_proxy);
     let (Ok(reason), Ok(agent_version)) =
         (Name::new("uninstall"), Text::new(env!("CARGO_PKG_VERSION")))

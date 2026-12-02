@@ -401,6 +401,7 @@ impl LearningRecorder {
             loaded_by_learned: false,
             written_by_window_process: true,
             catalogue_match: write.catalogue_match,
+            masquerade_score: None,
             at: write.at,
         };
         self.record_file_write(view, write, &obs, || is_candidate(view, &obs))

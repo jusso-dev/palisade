@@ -464,12 +464,11 @@ impl Authority {
         &self,
         payload: &palisade_proto::comms::commands::CommandPayload,
     ) -> Result<palisade_proto::comms::commands::CommandEnvelope, AuthorityError> {
-        palisade_proto::comms::commands::CommandEnvelope::sign(
-            payload,
-            &self.signer,
-            &[self.policy_kid],
-        )
-        .map_err(|e| err("signed command")(&e))
+        let kid = self
+            .policy_kid
+            .ok_or_else(|| AuthorityError("authority has no policy signing key".to_owned()))?;
+        palisade_proto::comms::commands::CommandEnvelope::sign(payload, &self.signer, &[kid])
+            .map_err(|e| err("signed command")(&e))
     }
 
     /// The chain to send with a device certificate: the issuing CA.

@@ -884,7 +884,7 @@ mod tests {
                         lower.split(['-', '_']).filter(|s| !s.is_empty()).collect();
                     let is_safe_source = matches!(
                         segments.last().copied(),
-                        Some("file" | "path" | "stdin" | "env")
+                        Some("file" | "files" | "path" | "paths" | "stdin" | "env")
                     );
                     let has_secret_segment = segments.iter().any(|s| SECRET_SEGMENTS.contains(s));
                     assert!(

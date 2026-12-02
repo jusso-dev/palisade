@@ -196,13 +196,14 @@ struct State {
     server_time: Option<Timestamp>,
     renewals: u32,
     renewal: Option<renewal::Receipt>,
-    server_time: Option<Timestamp>,
     /// The trust version the server offers.
     trust_version: u64,
     /// The policy envelope and version published for the device.
     policy: Option<(u64, Sha256Hex, Vec<u8>)>,
     /// Enrolments seen.
     enrolments: u32,
+    /// Device facts from the most recent enrolment request.
+    last_enrol_facts: Option<palisade_proto::comms::DeviceFacts>,
     /// Event batch bodies received.
     batches: Vec<Vec<u8>>,
     /// The next answers to event batches, as (status, body); then a full
@@ -746,6 +747,7 @@ impl Server {
         }
         let mut s = self.state.lock().unwrap();
         s.enrolments += 1;
+        s.last_enrol_facts = Some(payload.facts.clone());
         let device = HostId(uuid(&format!(
             "019a0000-0000-7000-8000-{:012x}",
             s.enrolments
@@ -2474,6 +2476,9 @@ async fn deregister_best_effort_notifies_server_and_never_blocks_offline() {
         enrol: Some(enrol_config(&env, "GOODCODE1234", env.server.pki.pin())),
         proxy: None,
         no_proxy: Vec::new(),
+        crypto_profile: tls::CryptoProfile::Default,
+        trust_mode: tls::TrustMode::Pinned,
+        require_hardware_key: false,
     };
     let _ = load_or_enrol(
         &cfg,
@@ -2573,26 +2578,20 @@ async fn deregister_best_effort_notifies_server_and_never_blocks_offline() {
 async fn checkin_propagates_durable_revocations_and_remote_lockout_reset() {
     let env = start("ABCDEFGHJKMN").await;
     let dir = data_dir("checkin-breakglass");
-async fn delta_health_checkins_and_server_resync() {
-    use palisade_proto::comms::health::{AgentStatus, HealthDetail, ProtectionStatus};
-
-    let env = start("ABCDEFGHJKMN").await;
-    let dir = data_dir("health-delta-resync");
     let config = CommsConfig {
         data_dir: dir.clone(),
         enrol: Some(enrol_config(&env, "ABCDEFGHJKMN", env.server.pki.pin())),
         proxy: None,
         no_proxy: Vec::new(),
+        crypto_profile: tls::CryptoProfile::Default,
+        trust_mode: tls::TrustMode::Pinned,
+        require_hardware_key: false,
     };
     let protector = Arc::new(MemoryProtector::new().unwrap());
     let (identity, store) = load_or_enrol(
         &config,
         Box::new(MemoryProtector::new().unwrap()),
         device_facts("ws-01").unwrap(),
-    let (identity, store) = load_or_enrol(
-        &config,
-        Box::new(MemoryProtector::new().unwrap()),
-        device_facts("ws-delta").unwrap(),
         now(),
     )
     .await
@@ -2695,6 +2694,9 @@ async fn delta_health_checkins_and_server_resync() {
         enrol: Some(enrol_config(&env, "ABCDEFGHJKMN", env.server.pki.pin())),
         proxy: None,
         no_proxy: Vec::new(),
+        crypto_profile: tls::CryptoProfile::Default,
+        trust_mode: tls::TrustMode::Pinned,
+        require_hardware_key: false,
     };
     let (identity, store) = load_or_enrol(
         &config,
@@ -2779,6 +2781,9 @@ async fn enrolment_and_checkin_report_detected_server_roles() {
         enrol: Some(enrol_config(&env, "ABCDEFGHJKMN", env.server.pki.pin())),
         proxy: None,
         no_proxy: Vec::new(),
+        crypto_profile: tls::CryptoProfile::Default,
+        trust_mode: tls::TrustMode::Pinned,
+        require_hardware_key: false,
     };
     let expected = vec![
         ServerRole::HyperV,
@@ -2866,6 +2871,9 @@ async fn check_in_delivers_update_policy_consumes_offer_and_reports_result_over_
         enrol: Some(enrol_config(&env, "ABCDEFGHJKMN", env.server.pki.pin())),
         proxy: None,
         no_proxy: Vec::new(),
+        crypto_profile: tls::CryptoProfile::Default,
+        trust_mode: tls::TrustMode::Pinned,
+        require_hardware_key: false,
     };
     let (identity, store) = load_or_enrol(
         &config,
@@ -2918,7 +2926,7 @@ async fn check_in_delivers_update_policy_consumes_offer_and_reports_result_over_
         5,
         palisade_policy::bundle::TargetScope::Device(uuid(DEVICE)),
         |s| {
-            s.update = Some(palisade_policy::model::UpdateSettings {
+            s.policy.settings.update = Some(palisade_policy::model::UpdateSettings {
                 mode: palisade_policy::model::UpdateMode::Auto,
                 ..Default::default()
             });
@@ -3016,6 +3024,9 @@ async fn multi_relay_failover_loadbalance_and_health_probe_recovery_end_to_end()
         enrol: Some(enrol_config(&env, "ABCDEFGHJKMN", env.server.pki.pin())),
         proxy: None,
         no_proxy: Vec::new(),
+        crypto_profile: tls::CryptoProfile::Default,
+        trust_mode: tls::TrustMode::Pinned,
+        require_hardware_key: false,
     };
     let (identity, store) = load_or_enrol(
         &config,
@@ -3195,6 +3206,8 @@ async fn three_http2_handshake_failures_fall_back_to_https_json_and_probe_recove
                 commands: Vec::new(),
                 revoked_unlock_nonces: Vec::new(),
                 update_offer: None,
+                cli_lockout_reset_id: None,
+                release_command: None,
             }))
         }
         async fn get_policy(
@@ -3248,6 +3261,9 @@ async fn three_http2_handshake_failures_fall_back_to_https_json_and_probe_recove
         enrol: Some(enrol_config(&env, "ABCDEFGHJKMN", env.server.pki.pin())),
         proxy: None,
         no_proxy: Vec::new(),
+        crypto_profile: tls::CryptoProfile::Default,
+        trust_mode: tls::TrustMode::Pinned,
+        require_hardware_key: false,
     };
     let (mut identity, store) = load_or_enrol(
         &config,
@@ -3388,6 +3404,9 @@ async fn signed_commands_accept_valid_and_reject_tampered_expired_unsigned_wrong
         enrol: Some(enrol_config(&env, "ABCDEFGHJKMN", env.server.pki.pin())),
         proxy: None,
         no_proxy: Vec::new(),
+        crypto_profile: tls::CryptoProfile::Default,
+        trust_mode: tls::TrustMode::Pinned,
+        require_hardware_key: false,
     };
     let (identity, store) = load_or_enrol(
         &config,
@@ -3582,6 +3601,9 @@ async fn policy_apply_window_defers_non_emergency_updates_and_emergency_command_
         enrol: Some(enrol_config(&env, "ABCDEFGHJKMN", env.server.pki.pin())),
         proxy: None,
         no_proxy: Vec::new(),
+        crypto_profile: tls::CryptoProfile::Default,
+        trust_mode: tls::TrustMode::Pinned,
+        require_hardware_key: false,
     };
     let (identity, store) = load_or_enrol(
         &config,
@@ -3618,7 +3640,7 @@ async fn policy_apply_window_defers_non_emergency_updates_and_emergency_command_
             &env.server.pki,
             version,
             palisade_policy::bundle::TargetScope::Device(uuid(DEVICE)),
-            |s| s.comms = Some(window_settings.clone()),
+            |s| s.policy.settings.comms = Some(window_settings.clone()),
         );
         let mut state = env.server.state.lock().unwrap();
         state.trust_version = 2;
@@ -3732,6 +3754,9 @@ async fn network_monitor_interface_change_resets_routes_and_triggers_immediate_c
         enrol: Some(enrol_config(&env, "ABCDEFGHJKMN", env.server.pki.pin())),
         proxy: None,
         no_proxy: Vec::new(),
+        crypto_profile: tls::CryptoProfile::Default,
+        trust_mode: tls::TrustMode::Pinned,
+        require_hardware_key: false,
     };
     let (identity, store) = load_or_enrol(
         &config,
@@ -3772,7 +3797,7 @@ async fn network_monitor_interface_change_resets_routes_and_triggers_immediate_c
         10,
         palisade_policy::bundle::TargetScope::Device(uuid(DEVICE)),
         |s| {
-            s.comms = Some(palisade_policy::model::CommsSettings {
+            s.policy.settings.comms = Some(palisade_policy::model::CommsSettings {
                 checkin_interval_s: 3600,
                 jitter_pct: 0,
                 push_enabled: false,

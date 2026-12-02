@@ -1105,6 +1105,7 @@ pub fn check_proposal(
                     .max(GuardId::LowEvidence.floor());
                 out.push(GuardrailResult {
                     id: GuardId::LowEvidence,
+                    custom_id: None,
                     severity,
                     message: format!(
                         "seen on {} device(s) over {days} day(s) (needed {} devices and {} days); matched the group's reference baseline",
@@ -1284,8 +1285,8 @@ pub fn check_proposal(
                     .unwrap_or_else(|| vec![None]);
                 'eval_loop: for path in &sighting_paths {
                     let obj = draft::object_facts(f, *path);
-                    for anc in &ancestors {
-                        let eval_ctx = draft::ancestor_context(*anc);
+                    for ancestor in &ancestors {
+                        let eval_ctx = draft::ancestor_context(*ancestor);
                         let ec = palisade_policy::ops::EvalContext {
                             action: palisade_policy::model::ActionKind::Deny,
                             variables: &variables,

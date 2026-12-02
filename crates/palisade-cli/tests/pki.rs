@@ -734,7 +734,7 @@ fn dual_signed_policy_key_rotation_end_to_end() {
     let new_kid = policy_signer.add_sealed_file(&new_key, pass).unwrap();
 
     let root_ca =
-        CaCertificate::from_der(&std::fs::read(&root_cert).unwrap(), KeyPurpose::RootCa).unwrap();
+        CaCertificate::from_der(std::fs::read(&root_cert).unwrap(), KeyPurpose::RootCa).unwrap();
     let mut agent_fast =
         TrustAnchor::new(root_ca.public_key().clone(), SkewTolerance::DEFAULT).unwrap();
     let mut agent_lagging =

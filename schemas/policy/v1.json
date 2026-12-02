@@ -272,6 +272,26 @@
         }
       ]
     },
+    "AutoPromote": {
+      "description": "When learned items are automatically materialised into allow rules\nthrough the recommendation guardrails (#69, #75).",
+      "oneOf": [
+        {
+          "const": "never",
+          "description": "Learned items enter the review queue only; never auto-promoted (the\ndefault).",
+          "type": "string"
+        },
+        {
+          "const": "daily",
+          "description": "Eligible learned items that pass every `#75` guardrail are promoted\nonce per day.",
+          "type": "string"
+        },
+        {
+          "const": "on_window_end",
+          "description": "Eligible learned items that pass every `#75` guardrail are promoted\nwhen the learning window ends.",
+          "type": "string"
+        }
+      ]
+    },
     "BreakGlassSettings": {
       "additionalProperties": false,
       "description": "Break-glass unlock settings delivered in a signed policy bundle (#222).\n\nPlaintext secrets are never stored in policy documents: `stopcode_hash` and\n`cli_password_hash` must be self-describing Argon2id PHC strings (or legacy\nPBKDF2 hashes).",
@@ -2089,10 +2109,46 @@
         }
       ]
     },
+    "ImplicitBaselineOnEnforce": {
+      "description": "Whether files on a device become visible, time-bounded device-local allows\nwhen the device transitions into `enforce` mode (#69).",
+      "oneOf": [
+        {
+          "const": "none",
+          "description": "No implicit device-local allows are created (the default).",
+          "type": "string"
+        },
+        {
+          "const": "existing_at_install",
+          "description": "Files present at the initial inventory scan (#60) and unchanged since\nbecome visible, time-bounded device-local allows.",
+          "type": "string"
+        },
+        {
+          "const": "seen_during_learning",
+          "description": "Files observed and learned during the learning window become visible,\ntime-bounded device-local allows.",
+          "type": "string"
+        }
+      ]
+    },
+    "InventorySettings": {
+      "additionalProperties": false,
+      "description": "Policy-delivered inventory scanning settings (#60, #68).",
+      "properties": {
+        "scan_cluster_shared_volumes": {
+          "default": false,
+          "description": "Include Hyper-V Cluster Shared Volumes (CSV, classified as `OtherFixed`)\nduring inventory scans (#68). Disabled by default so Hyper-V failover\nclusters are not disturbed unless explicitly opted in.",
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
     "LearningScope": {
       "additionalProperties": false,
       "description": "What a learning window learns from. Every filter is optional, and the\nfilters that are set must all hold. Any one trigger is enough: with any\ntrigger set, learning starts only once one fires, and lasts\n`post_trigger_secs`.",
       "properties": {
+        "auto_promote": {
+          "$ref": "#/$defs/AutoPromote",
+          "description": "When learned items are automatically promoted to allow rules through\nthe recommendation guardrails (#69, #75). Default `never`."
+        },
         "capture_modules": {
           "description": "Also learn the libraries a learned process loads, so an allowed\nprogram does not have its own libraries blocked. Unset means `true`.",
           "type": "boolean"
@@ -2310,6 +2366,31 @@
           "type": "string"
         }
       ]
+    },
+    "LogonGraceSettings": {
+      "additionalProperties": false,
+      "description": "Session logon grace window for multi-session hosts (#68).\n\nDisabled by default. When enabled, logon scripts and shell startup processes\nin a newly logged-on interactive session run in audit-only mode for at most\n`max_duration_secs` (or until the shell starts if `end_on_shell_start` is\nset). Mandatory denies and lockdown always enforce (ADR 0004). Validation\nemits a warning whenever enabled because relaxing enforcement during logon\nreduces security coverage.",
+      "properties": {
+        "enabled": {
+          "default": false,
+          "description": "Whether session logon grace is enabled. Off by default.",
+          "type": "boolean"
+        },
+        "end_on_shell_start": {
+          "default": true,
+          "description": "End the grace window early as soon as the interactive shell starts in\nthat session.",
+          "type": "boolean"
+        },
+        "max_duration_secs": {
+          "default": 60,
+          "description": "Maximum grace window after session logon, in seconds (1 to 300,\ndefault 60).",
+          "format": "uint16",
+          "maximum": 300,
+          "minimum": 1,
+          "type": "integer"
+        }
+      },
+      "type": "object"
     },
     "Match": {
       "description": "A condition tree (#33).\n\nEach node is an object with exactly one key: `all`, `any`, `not`,\n`criterion` or `ref`.",
@@ -2638,6 +2719,17 @@
             "null"
           ]
         },
+        "implicit_baseline_on_enforce": {
+          "$ref": "#/$defs/ImplicitBaselineOnEnforce",
+          "description": "Whether files present at install or seen during learning become\nvisible, time-bounded device-local allows when transitioning to\n`enforce` (#69). Default `none`."
+        },
+        "initial_learning_hours": {
+          "description": "Hours a newly enrolled device stays in `learning` before entering\nthe policy's base `mode` (#69): `0` (the default) disables initial\nlearning; at most 2160 (90 days).",
+          "format": "uint32",
+          "maximum": 2160,
+          "minimum": 0,
+          "type": "integer"
+        },
         "learning": {
           "anyOf": [
             {
@@ -2765,6 +2857,10 @@
             }
           ],
           "description": "A weaker base mode for a limited time (#69): `learning` or `audit`\nfrom `from` until `until`, after which the device returns to `mode`\nby itself, offline too. Unset means none."
+        },
+        "wait_for_baseline": {
+          "description": "Whether leaving initial learning waits for the device's initial\nbaseline inventory scan (#60) to finish. Default `true`.",
+          "type": "boolean"
         }
       },
       "type": "object"
@@ -3850,6 +3946,28 @@
           "$ref": "#/$defs/GroupResolutionOffline",
           "description": "Handling for directory membership while disconnected. OS token groups\nremain available. The default uses the ordinary signed freshness limit."
         },
+        "inventory": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/InventorySettings"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Optional inventory scanning settings (#60, #68)."
+        },
+        "logon_grace": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/LogonGraceSettings"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Optional session logon grace settings for multi-session hosts (#68)."
+        },
         "max_ancestor_depth": {
           "default": 8,
           "description": "How many ancestors process criteria may inspect (#31).",
@@ -3962,6 +4080,28 @@
             }
           ],
           "description": "Optional uninstall policy settings (#222 `uninstall.allow_without_token_when_unmanaged`)."
+        },
+        "update": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/UpdateSettings"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Optional agent self-update settings delivered in policy (#66)."
+        },
+        "vdi": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/VdiSettings"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Optional non-persistent VDI settings (#68)."
         }
       },
       "type": "object"
@@ -5603,6 +5743,233 @@
       },
       "type": "object"
     },
+    "UpdateMode": {
+      "description": "How the agent applies software updates (`update.mode`, #66).",
+      "oneOf": [
+        {
+          "const": "off",
+          "description": "Never self-update.",
+          "type": "string"
+        },
+        {
+          "const": "manual",
+          "description": "Only install when an administrator explicitly requests an update for this device.",
+          "type": "string"
+        },
+        {
+          "const": "auto",
+          "description": "Follow staged rollouts automatically.",
+          "type": "string"
+        }
+      ]
+    },
+    "UpdateRestartPolicy": {
+      "description": "How an update that requires a reboot handles restarts (`update.restart_policy`, #66).",
+      "oneOf": [
+        {
+          "const": "never",
+          "description": "Never trigger a reboot automatically.",
+          "type": "string"
+        },
+        {
+          "const": "prompt_user",
+          "description": "Prompt the signed-in user to reboot.",
+          "type": "string"
+        },
+        {
+          "const": "force_in_window",
+          "description": "Force a reboot inside the configured maintenance window.",
+          "type": "string"
+        }
+      ]
+    },
+    "UpdateSettings": {
+      "additionalProperties": false,
+      "description": "Signed per-group settings for agent self-update (`update.*`, #66).",
+      "properties": {
+        "allow_downgrade": {
+          "default": false,
+          "description": "Whether policy permits server-authorised downgrades (still requires a verified unlock token).",
+          "type": "boolean"
+        },
+        "block_external_updates": {
+          "default": true,
+          "description": "Require an authorised update/unlock token for externally initiated updates.",
+          "type": "boolean"
+        },
+        "commit_timeout_secs": {
+          "default": 600,
+          "description": "Seconds the new version has to prove healthy before automatic rollback (`60..=3600`, default 600).",
+          "format": "uint32",
+          "maximum": 3600,
+          "minimum": 60,
+          "type": "integer"
+        },
+        "max_concurrent_pct": {
+          "default": 10,
+          "description": "Maximum percentage of devices updating concurrently (`1..=100`).",
+          "format": "uint8",
+          "maximum": 100,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "max_per_hour": {
+          "default": 100,
+          "description": "Maximum devices updated per hour (`0` means unlimited).",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "min_battery_pct": {
+          "default": 30,
+          "description": "Minimum battery percentage required when not on mains power (`0..=100`, default 30).",
+          "format": "uint8",
+          "maximum": 100,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "mode": {
+          "$ref": "#/$defs/UpdateMode",
+          "default": "manual",
+          "description": "Update mode (`off`, `manual`, `auto`). Defaults to `manual` (fail-closed)."
+        },
+        "restart_policy": {
+          "$ref": "#/$defs/UpdateRestartPolicy",
+          "default": "never",
+          "description": "Reboot handling when an update requires a restart."
+        },
+        "target": {
+          "$ref": "#/$defs/UpdateTarget",
+          "default": {
+            "adoption_delay_days": 0,
+            "type": "latest"
+          },
+          "description": "Target version policy (`pinned`, `latest`, `n_minus`)."
+        },
+        "window": {
+          "description": "Allowed local-time maintenance windows. Empty means any time.",
+          "items": {
+            "$ref": "#/$defs/UpdateWindow"
+          },
+          "maxItems": 16,
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
+    "UpdateTarget": {
+      "description": "Which release the device targets (`update.target`, #66).",
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "description": "Stay on a specific release version (`major.minor.patch`).",
+          "properties": {
+            "pinned_version": {
+              "description": "Exact `major.minor.patch` release version to keep or adopt.",
+              "maxLength": 32,
+              "minLength": 5,
+              "type": "string"
+            },
+            "type": {
+              "const": "pinned",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "pinned_version"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Track the latest release on the channel, optionally delaying adoption.",
+          "properties": {
+            "adoption_delay_days": {
+              "default": 0,
+              "description": "Days after release publication before adopting (`0..=365`).",
+              "format": "uint16",
+              "maximum": 365,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "type": {
+              "const": "latest",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Stay `releases_behind` releases behind latest (N-1, N-2, ...).",
+          "properties": {
+            "adoption_delay_days": {
+              "default": 0,
+              "description": "Days after release publication before adopting (`0..=365`).",
+              "format": "uint16",
+              "maximum": 365,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "releases_behind": {
+              "description": "Number of releases to stay behind latest (`1..=10`).",
+              "format": "uint8",
+              "maximum": 10,
+              "minimum": 1,
+              "type": "integer"
+            },
+            "type": {
+              "const": "n_minus",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "releases_behind"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "UpdateWindow": {
+      "additionalProperties": false,
+      "description": "A local-time maintenance window for updates (`update.window`, #66).",
+      "properties": {
+        "days": {
+          "description": "Days of the week when the window starts. At least one, each once.",
+          "items": {
+            "$ref": "#/$defs/Weekday"
+          },
+          "maxItems": 7,
+          "minItems": 1,
+          "type": "array"
+        },
+        "end_hour": {
+          "description": "End hour in local time (`1..=24`); at or before `start_hour` wraps past midnight.",
+          "format": "uint8",
+          "maximum": 24,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "start_hour": {
+          "description": "Start hour in local time (`0..=23`).",
+          "format": "uint8",
+          "maximum": 23,
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "days",
+        "start_hour",
+        "end_hour"
+      ],
+      "type": "object"
+    },
     "Upload": {
       "description": "When an event is sent to the server.",
       "oneOf": [
@@ -5632,6 +5999,59 @@
       "description": "A UUID version 7 in canonical lowercase form.",
       "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
       "type": "string"
+    },
+    "VdiIdentityMode": {
+      "description": "How the server manages device records for VDI clones (#68).",
+      "oneOf": [
+        {
+          "const": "per_clone",
+          "description": "Each clone boot enrols as a new device; offline clones are cleaned up\nafter `stale_after_hours`.",
+          "type": "string"
+        },
+        {
+          "const": "reuse_by_hostname",
+          "description": "Clones with the same hostname reuse the existing server device record,\nmatching pooled-desktop naming.",
+          "type": "string"
+        },
+        {
+          "const": "reuse_by_persistent_id",
+          "description": "Clones reuse the server device record keyed by a platform-supplied\npersistent identifier (registry key or environment variable).",
+          "type": "string"
+        }
+      ]
+    },
+    "VdiSettings": {
+      "additionalProperties": false,
+      "description": "Virtual desktop infrastructure (VDI) and non-persistent image settings (#68).",
+      "properties": {
+        "identity_mode": {
+          "$ref": "#/$defs/VdiIdentityMode",
+          "default": "per_clone",
+          "description": "How the management server handles device records for clones."
+        },
+        "logoff_flush_timeout_secs": {
+          "default": 10,
+          "description": "Maximum seconds to wait when flushing buffered audit events on session\nlogoff in non-persistent VDI mode (1 to 10, default 10).",
+          "format": "uint8",
+          "maximum": 10,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "non_persistent": {
+          "default": false,
+          "description": "Treat devices in this policy scope as non-persistent VDI sessions that\nreset on logoff or reboot. Tunes event spooling and enables bounded\nflush-on-logoff.",
+          "type": "boolean"
+        },
+        "stale_after_hours": {
+          "default": 24,
+          "description": "Hours an offline `per_clone` device is kept before cleanup (1 to 720,\ndefault 24).",
+          "format": "uint32",
+          "maximum": 720,
+          "minimum": 1,
+          "type": "integer"
+        }
+      },
+      "type": "object"
     },
     "Weekday": {
       "description": "A day of the week.",

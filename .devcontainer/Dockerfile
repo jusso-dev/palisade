@@ -35,7 +35,7 @@ ARG GITLEAKS_SHA256_ARM64=e4a487ee7ccd7d3a7f7ec08657610aa3606637dab924210b3aee62
 RUN apt-get update \
     && apt-get install --yes --no-install-recommends \
         build-essential ca-certificates curl git gcc-mingw-w64-x86-64 \
-        pkg-config postgresql-client procps shellcheck \
+        pkg-config postgresql-client procps python3 shellcheck \
     && rm -rf /var/lib/apt/lists/*
 
 # The pinned toolchain with its components and targets

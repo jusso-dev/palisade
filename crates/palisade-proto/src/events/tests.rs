@@ -1030,6 +1030,7 @@ fn every_added_pointer_raises_the_minimum_version() {
             ] => {
                 value["agent"] = serde_json::json!({ *field: 42 });
                 field
+            }
             ["learning", "written_by_window_process"] => {
                 value["learning"] = serde_json::json!({
                     "status": "learned",

@@ -26,6 +26,8 @@ Appears at: `/policy/settings`.
 | `file_upload` | [`FileUploadSettings`](file-upload-settings.md) | no |  |  | 1.0.0 | Optional restrictions applied before a requested file may leave the device. |
 | `group_cache_max_age_secs` | integer | no | `86400` | 3600 to 86400; format `uint32` | 1.0.0 | How old cached group memberships that are not in the token (cloud-directory groups) may be before scopes treat them as unknown, in seconds (#38). From 3600 to 86400. |
 | `group_resolution_offline` | [`GroupResolutionOffline`](types.md#groupresolutionoffline) | no |  |  | 1.0.0 | Handling for directory membership while disconnected. OS token groups remain available. The default uses the ordinary signed freshness limit. |
+| `inventory` | [`InventorySettings`](inventory-settings.md) | no |  |  | 1.0.0 | Optional inventory scanning settings (#60, #68). |
+| `logon_grace` | [`LogonGraceSettings`](logon-grace-settings.md) | no |  |  | 1.0.0 | Optional session logon grace settings for multi-session hosts (#68). |
 | `max_ancestor_depth` | integer | no | `8` | 1 to 16; format `uint8` | 1.0.0 | How many ancestors process criteria may inspect (#31). |
 | `max_criteria_per_rule` | integer | no |  | 1 to 32; format `uint8` | 1.0.0 | Most criteria in one rule's match tree (#33): 1 to 32, the fixed maximum and the default. A policy can tighten the limit, never raise it. |
 | `max_tree_depth` | integer | no |  | 1 to 8; format `uint8` | 1.0.0 | Deepest match tree (#33), where a single criterion has depth 1: 1 to 8, the fixed maximum and the default. |
@@ -38,5 +40,7 @@ Appears at: `/policy/settings`.
 | `time_zone_basis` | [`TimeZoneBasis`](types.md#timezonebasis) | no | `"device_local"` |  | 1.0.0 | Which clock schedules use, unless a schedule sets its own (#38). |
 | `ui` | [`UiSettings`](ui-settings.md) | no |  |  | 1.0.0 | Optional endpoint UI presentation settings (#222 `ui.hide_uninstall`). |
 | `uninstall` | [`UninstallSettings`](uninstall-settings.md) | no |  |  | 1.0.0 | Optional uninstall policy settings (#222 `uninstall.allow_without_token_when_unmanaged`). |
+| `update` | [`UpdateSettings`](update-settings.md) | no |  |  | 1.0.0 | Optional agent self-update settings delivered in policy (#66). |
+| `vdi` | [`VdiSettings`](vdi-settings.md) | no |  |  | 1.0.0 | Optional non-persistent VDI settings (#68). |
 
 Unknown fields are rejected.

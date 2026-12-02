@@ -545,6 +545,7 @@ fn synthetic_pilot_achieves_coverage_and_signed_publisher_product_targets() {
                 catalogue: None,
                 malicious_files: None,
                 provenance: None,
+                reference_baseline: None,
             },
             &settings,
         );

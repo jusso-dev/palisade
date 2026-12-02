@@ -156,6 +156,9 @@ async fn signed_learning_window_expires_offline_and_reports_on_reconnect() {
         enrol: Some(enrol_config(&env, "ABCDEFGHJKMN", env.server.pki.pin())),
         proxy: None,
         no_proxy: Vec::new(),
+        crypto_profile: super::super::tls::CryptoProfile::Default,
+        trust_mode: super::super::tls::TrustMode::Pinned,
+        require_hardware_key: false,
     };
     let (identity, store) = load_or_enrol(
         &config,

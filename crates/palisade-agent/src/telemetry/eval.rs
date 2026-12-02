@@ -28,7 +28,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use palisade_core::path::VolumeMap;
-use palisade_core::platform::{Clock, IntegrityLevel as CoreIntegrityLevel, ProcessKey, UserFolderResolver, UtcTime};
+use palisade_core::platform::{
+    Clock, IntegrityLevel as CoreIntegrityLevel, ProcessKey, UserFolderResolver, UtcTime,
+};
 use palisade_fileid::authenticode::{RevocationSet, TrustConfig, ValidityPolicy};
 use palisade_fileid::fsctx::AdminSids;
 use palisade_fileid::hash::{AlgorithmSet, FileKey, HashOptions};
@@ -519,6 +521,8 @@ impl WriterTracker {
     fn get(&self, path: &str) -> Option<FileWriter> {
         self.entries.get(&path.to_ascii_lowercase()).cloned()
     }
+}
+
 #[derive(Clone, Copy, Debug)]
 struct LogonGraceSession {
     started_at_micros: i64,
@@ -1263,6 +1267,7 @@ impl ExecutionEvaluator {
             loaded_by_learned: false,
             written_by_window_process: true,
             catalogue_match,
+            masquerade_score: None,
             at,
         };
         let (status, _) = learning.record_file_write(&view, &write, &obs, || {

@@ -192,7 +192,7 @@ fn learning_event(
         sid: Some("S-1-5-21-1-2-3-1001".parse::<Sid>().unwrap()),
         ..User::default()
     });
-    let anc: Vec<LongText> = ancestry
+    let ancestry_items: Vec<LongText> = ancestry
         .iter()
         .map(|s| LongText::new(*s).unwrap())
         .collect();
@@ -201,7 +201,7 @@ fn learning_event(
         learn_as: learn_as.map(|s| s.parse::<Token>().unwrap()),
         reason: reason.map(|s| s.parse::<Token>().unwrap()),
         location: location.parse::<Token>().unwrap(),
-        ancestry: BoundedVec::new(anc).unwrap(),
+        ancestry: BoundedVec::new(ancestry_items).unwrap(),
         count: core::num::NonZeroU64::MIN,
         first_seen: ts(1_764_201_600),
         window_revision: Some(window_rev),
@@ -306,6 +306,14 @@ impl TestHarness {
             enrolled_at: now,
             last_seen: Some(now),
             revoked: false,
+            quarantined: false,
+            duplicate_suspected: false,
+            smbios_uuid: None,
+            macs: Vec::new(),
+            last_ip: None,
+            cert_expires_at: None,
+            stale_at: None,
+            replaced_by: None,
         });
 
         let events = Arc::new(MemoryEvents::default());

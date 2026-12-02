@@ -330,6 +330,9 @@ fn trust_source_simulation_acceptance_yields_zero_would_blocks_for_stock_os() {
                 publisher: Some(pub_name.clone()),
                 issuer: None,
                 leaf_thumbprint_sha256: None,
+                leaf_thumbprint_sha1: None,
+                leaf_tbs_hash: None,
+                timestamp: None,
             }]
         });
         snapshots.push(FactsSnapshot {
@@ -393,6 +396,9 @@ fn trust_source_simulation_acceptance_yields_zero_would_blocks_for_stock_os() {
         publisher: Some("OS Vendor Core".to_owned()),
         issuer: None,
         leaf_thumbprint_sha256: None,
+        leaf_thumbprint_sha1: None,
+        leaf_tbs_hash: None,
+        timestamp: None,
     }]);
     let negative_controls = vec![
         FactsSnapshot {

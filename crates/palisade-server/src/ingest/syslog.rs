@@ -17,11 +17,11 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
+use palisade_fileid::authenticode::CertSummary;
 use palisade_proto::discovery::{
     DiscoveryItem, FORWARDED_SOURCE_LABEL_KEY, FORWARDED_SOURCE_LABEL_VALUE,
     forwarded::item_from_syslog_message,
 };
-use palisade_fileid::authenticode::CertSummary;
 use palisade_proto::events::{
     BoundedVec, Host, HostId, LabelKey, Labels, Name, Sha256Hex, TenantId, Timestamp, Uuid7,
 };

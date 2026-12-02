@@ -375,7 +375,7 @@ pub struct ConfigLayer {
 }
 
 /// Optional settings from the `[crypto]` table (#223).
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct CryptoLayer {
     /// `crypto.profile`.
@@ -383,7 +383,7 @@ pub struct CryptoLayer {
 }
 
 /// Optional settings from the `[transport]` table (#223).
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct TransportLayer {
     /// `transport.trust`.
@@ -403,7 +403,7 @@ pub struct EventLogLayer {
 }
 
 /// Optional settings from the `[inventory]` table (#68).
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct InventoryLayer {
     /// Include Hyper-V Cluster Shared Volumes (`OtherFixed`) in inventory scans.

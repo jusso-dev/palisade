@@ -107,6 +107,8 @@ pub struct CheckInReport {
     >,
     #[prost(string, optional, tag = "18")]
     pub confirmed_release_nonce: ::core::option::Option<::prost::alloc::string::String>,
+    #[prost(string, repeated, tag = "19")]
+    pub server_roles: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
 }
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(default, deny_unknown_fields)]
