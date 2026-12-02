@@ -21,8 +21,12 @@ mod events;
 mod inventory;
 #[path = "common/postgres.rs"]
 mod pg_fixture;
+#[path = "tls_compliance/recovery.rs"]
+mod recovery;
 #[path = "tls_compliance/scheduled_drift.rs"]
 mod scheduled_drift;
+#[path = "common/update_source.rs"]
+mod update_source;
 
 use std::net::SocketAddr;
 use std::path::Path;
@@ -123,6 +127,26 @@ fn write_ceremony_fixture(
     admin_port: u16,
     agent_port: u16,
 ) -> (CeremonyFixture, std::path::PathBuf) {
+    ceremony_with_update_root(
+        tag,
+        now,
+        profile,
+        extra_enrol_toml,
+        admin_port,
+        agent_port,
+        None,
+    )
+}
+
+fn ceremony_with_update_root(
+    tag: &str,
+    now: Timestamp,
+    profile: &str,
+    extra_enrol_toml: &str,
+    admin_port: u16,
+    agent_port: u16,
+    update_root: Option<palisade_proto::pki::UpdateRootPointer>,
+) -> (CeremonyFixture, std::path::PathBuf) {
     let dir = temp_dir(tag);
     let p384 = SignatureAlgorithm::EcdsaP384Sha384;
     let mut offline_root_signer = SoftwareSigner::new();
@@ -220,6 +244,9 @@ fn write_ceremony_fixture(
             .unwrap(),
         )
         .unwrap();
+    if let Some(pointer) = update_root {
+        trust_set.set_update_root(pointer);
+    }
     let signed_trust = SignedTrustSet::sign(&trust_set, &offline_root_signer, &[root_kid])
         .unwrap()
         .encode();

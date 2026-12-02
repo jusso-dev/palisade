@@ -125,7 +125,7 @@ async fn issue_recovery_approval_from_verified_releases_and_revoke() {
         let issued = if dual {
             assert_eq!(response.status(), StatusCode::ACCEPTED);
             assert!(matches!(
-                h.service.recovery_grant(h.tenant, h.device, &scope),
+                h.service.recovery_grant(h.tenant, h.device, &scope).await,
                 Err(UnlockError::InvalidState(_))
             ));
             let pending = json_body(response).await;
@@ -163,6 +163,7 @@ async fn issue_recovery_approval_from_verified_releases_and_revoke() {
         let delivered = h
             .service
             .recovery_grant(h.tenant, h.device, &scope)
+            .await
             .unwrap()
             .unwrap();
         assert!(delivered.expose().as_slice() == token.as_bytes());
@@ -171,18 +172,28 @@ async fn issue_recovery_approval_from_verified_releases_and_revoke() {
         // Rechecking a pending transaction is side-effect free.
         assert_eq!(verify(&[]).unwrap(), nonce);
         assert!(UnlockToken::from_text(token).is_err());
-        h.service.revoke_token(h.tenant, id, uuid(5), None).unwrap();
-        let revoked = h.service.pending_revocations(h.tenant, h.device);
+        h.service
+            .revoke_token(h.tenant, id, uuid(5), None)
+            .await
+            .unwrap();
+        let revoked = h
+            .service
+            .pending_revocations(h.tenant, h.device)
+            .await
+            .unwrap();
         assert_eq!(revoked, [nonce]);
         assert_eq!(
             verify(&revoked),
             Err(recovery::RecoveryError::UnavailableNonce)
         );
         assert_eq!(
-            h.service.confirm_revocations(h.tenant, h.device, &revoked),
+            h.service
+                .confirm_revocations(h.tenant, h.device, &revoked)
+                .await
+                .unwrap(),
             [id]
         );
-        let report = h.service.usage_report(h.tenant);
+        let report = h.service.usage_report(h.tenant).await.unwrap();
         assert!(
             report
                 .audit_log

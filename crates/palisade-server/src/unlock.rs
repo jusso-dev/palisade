@@ -22,6 +22,9 @@
 
 #![forbid(unsafe_code)]
 
+mod persistence;
+use persistence::RecoveryStore;
+
 use std::collections::BTreeMap;
 use std::fmt;
 use std::str::FromStr;
@@ -147,7 +150,7 @@ fn delivery_context(tenant_id: TenantId, row_id: &str) -> RowContext<'_> {
 
 /// Stored metadata for one break-glass unlock token (never holds the signed
 /// token text).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UnlockTokenRecord {
     /// Unique record identifier.
     pub id: Uuid7,
@@ -156,13 +159,16 @@ pub struct UnlockTokenRecord {
     /// Target device.
     pub device: HostId,
     /// Signing key ID used (or to be used on approval).
+    #[serde(with = "persistence::kid")]
     pub kid: Kid,
     /// Permitted operations.
+    #[serde(with = "persistence::operations")]
     pub ops: Operations,
     /// Exact approved transaction and releases for a v2 recovery approval.
     pub recovery: Option<RecoveryScope>,
     // Only v2 approvals have a device-deliverable copy. Encrypted atomically
     // with activation, and never included in metadata or audit responses.
+    #[serde(skip)]
     delivery: Option<EncryptedField>,
     /// Random 128-bit replay nonce embedded in the token.
     pub nonce: [u8; 16],
@@ -195,6 +201,27 @@ pub struct UnlockTokenRecord {
 }
 
 impl UnlockTokenRecord {
+    fn device_audit(&self, action: UnlockAuditAction, now: Timestamp) -> UnlockAuditEntry {
+        let used = action == UnlockAuditAction::TokenUsed;
+        UnlockAuditEntry {
+            at: now.to_string(),
+            tenant: self.tenant.0.to_string(),
+            actor: self.device.0.to_string(),
+            action,
+            device: Some(self.device.0.to_string()),
+            group_id: None,
+            token_id: Some(self.id.to_string()),
+            recovery: self.recovery,
+            ops: if used {
+                ops_labels(self.ops)
+            } else {
+                Vec::new()
+            },
+            reason: used.then(|| self.reason.clone()),
+            ticket: if used { self.ticket.clone() } else { None },
+        }
+    }
+
     /// Effective status at `now` (treats an `Active` token — or a reusable
     /// `Used` token — whose `expires` has passed as [`TokenStatus::Expired`]).
     #[must_use]
@@ -367,7 +394,7 @@ pub struct IssuedReleaseCommand {
 }
 
 /// One immutable audit entry for break-glass unlock operations (#222).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UnlockAuditEntry {
     /// When the action occurred (RFC 3339).
     pub at: String,
@@ -384,7 +411,7 @@ pub struct UnlockAuditEntry {
     /// Token record ID, if applicable.
     pub token_id: Option<String>,
     /// Operations involved, if applicable.
-    pub ops: Vec<&'static str>,
+    pub ops: Vec<String>,
     /// Exact recovery scope for token lifecycle events, when applicable.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub recovery: Option<RecoveryScope>,
@@ -434,6 +461,8 @@ pub enum UnlockError {
     NotRevealable,
     /// Signing, hashing, or envelope-encryption failure.
     Crypto(String),
+    /// Recovery storage is unavailable or its configuration is incomplete.
+    Storage,
 }
 
 impl fmt::Display for UnlockError {
@@ -447,6 +476,7 @@ impl fmt::Display for UnlockError {
                 f.write_str("dual approval requires a different administrator than the issuer")
             }
             Self::NotRevealable => f.write_str("group stop code escrow is not enabled for reveal"),
+            Self::Storage => f.write_str("recovery approval storage unavailable"),
             Self::Crypto(msg) => write!(f, "cryptographic failure: {msg}"),
         }
     }
@@ -789,6 +819,7 @@ impl UnlockStore for MemoryUnlockStore {
 /// revocation, escrowed group stop codes, escrowed daily-code secrets, and
 /// audit logging.
 pub struct UnlockService {
+    recovery_store: RecoveryStore,
     signer: Arc<dyn Signer + Send + Sync>,
     unlock_kid: Kid,
     kek: Arc<dyn KekProvider>,
@@ -817,6 +848,7 @@ impl UnlockService {
         policy: UnlockPolicy,
     ) -> Self {
         Self {
+            recovery_store: RecoveryStore::Memory,
             signer,
             unlock_kid,
             kek,
@@ -826,6 +858,18 @@ impl UnlockService {
         }
     }
 
+    pub(crate) fn with_production_recovery(
+        mut self,
+        db: Option<&crate::db::Database>,
+        stable_kek: bool,
+    ) -> Self {
+        self.recovery_store = RecoveryStore::Production {
+            db: db.cloned(),
+            stable_kek,
+        };
+        self
+    }
+
     /// Issues an unlock token (or creates a `PendingApproval` record when
     /// tenant policy requires four-eyes approval for any requested operation).
     ///
@@ -833,11 +877,11 @@ impl UnlockService {
     ///
     /// [`UnlockError`] on invalid claims, missing required ticket, or signing
     /// failure.
-    pub fn issue_token(&self, req: IssueTokenRequest) -> Result<IssueOutcome, UnlockError> {
-        self.issue(req, None)
+    pub async fn issue_token(&self, req: IssueTokenRequest) -> Result<IssueOutcome, UnlockError> {
+        self.issue(req, None).await
     }
 
-    fn issue(
+    async fn issue(
         &self,
         req: IssueTokenRequest,
         recovery: Option<RecoveryScope>,
@@ -893,6 +937,9 @@ impl UnlockService {
                 "recovery destination must be older than source".into(),
             ));
         }
+        if recovery.is_some() {
+            self.recovery_store.require_issuance()?;
+        }
         let needs_approval = self.policy.requires_dual_approval(req.ops);
         let mut record = UnlockTokenRecord {
             delivery: None,
@@ -923,12 +970,37 @@ impl UnlockService {
         };
 
         if needs_approval {
-            self.store.insert_token(record.clone());
-            self.store.append_audit(UnlockAuditEntry {
+            self.save_token(
+                &record,
+                None,
+                UnlockAuditEntry {
+                    at: now.to_string(),
+                    tenant: req.tenant.0.to_string(),
+                    actor: req.issuer.to_string(),
+                    action: UnlockAuditAction::TokenApprovalRequested,
+                    device: Some(req.device.0.to_string()),
+                    group_id: None,
+                    token_id: Some(id.to_string()),
+                    recovery,
+                    ops: ops_labels(req.ops),
+                    reason: Some(req.reason),
+                    ticket: req.ticket,
+                },
+            )
+            .await?;
+            return Ok(IssueOutcome::PendingApproval(record));
+        }
+
+        let text = self.sign_token(claims, record.recovery.as_ref())?;
+        record.delivery = self.seal_delivery(&record, &text)?;
+        self.save_token(
+            &record,
+            None,
+            UnlockAuditEntry {
                 at: now.to_string(),
                 tenant: req.tenant.0.to_string(),
                 actor: req.issuer.to_string(),
-                action: UnlockAuditAction::TokenApprovalRequested,
+                action: UnlockAuditAction::TokenIssued,
                 device: Some(req.device.0.to_string()),
                 group_id: None,
                 token_id: Some(id.to_string()),
@@ -936,26 +1008,9 @@ impl UnlockService {
                 ops: ops_labels(req.ops),
                 reason: Some(req.reason),
                 ticket: req.ticket,
-            });
-            return Ok(IssueOutcome::PendingApproval(record));
-        }
-
-        let text = self.sign_token(claims, record.recovery.as_ref())?;
-        record.delivery = self.seal_delivery(&record, &text)?;
-        self.store.insert_token(record.clone());
-        self.store.append_audit(UnlockAuditEntry {
-            at: now.to_string(),
-            tenant: req.tenant.0.to_string(),
-            actor: req.issuer.to_string(),
-            action: UnlockAuditAction::TokenIssued,
-            device: Some(req.device.0.to_string()),
-            group_id: None,
-            token_id: Some(id.to_string()),
-            recovery,
-            ops: ops_labels(req.ops),
-            reason: Some(req.reason),
-            ticket: req.ticket,
-        });
+            },
+        )
+        .await?;
         Ok(IssueOutcome::Issued(IssuedUnlockToken {
             record,
             token: text,
@@ -994,14 +1049,18 @@ impl UnlockService {
     }
 
     /// Retrieves the original signature without consuming, extending or reissuing it.
-    pub(crate) fn recovery_grant(
+    pub(crate) async fn recovery_grant(
         &self,
         tenant: TenantId,
         device: HostId,
         scope: &RecoveryScope,
     ) -> Result<Option<Secret<Vec<u8>>>, UnlockError> {
         let now = self.clock.now();
-        let records = self.store.list_tokens(tenant, Some(device));
+        let records = if let Some(db) = self.recovery_store.database() {
+            persistence::for_delivery(db, tenant, device, scope).await?
+        } else {
+            self.store.list_tokens(tenant, Some(device))
+        };
         let mut pending = false;
         for record in records
             .iter()
@@ -1036,7 +1095,7 @@ impl UnlockService {
     ///
     /// [`UnlockError::NotFound`], [`UnlockError::InvalidState`],
     /// [`UnlockError::SelfApprovalForbidden`], or [`UnlockError::Crypto`].
-    pub fn approve_token(
+    pub async fn approve_token(
         &self,
         tenant: TenantId,
         token_id: Uuid7,
@@ -1044,8 +1103,8 @@ impl UnlockService {
     ) -> Result<IssuedUnlockToken, UnlockError> {
         let now = self.clock.now();
         let mut record = self
-            .store
             .get_token(tenant, token_id)
+            .await?
             .ok_or(UnlockError::NotFound("unlock token"))?;
         if record.status != TokenStatus::PendingApproval {
             return Err(UnlockError::InvalidState(
@@ -1053,19 +1112,23 @@ impl UnlockService {
             ));
         }
         if approver == record.issuer {
-            self.store.append_audit(UnlockAuditEntry {
-                at: now.to_string(),
-                tenant: tenant.0.to_string(),
-                actor: approver.to_string(),
-                action: UnlockAuditAction::TokenSelfApprovalDenied,
-                device: Some(record.device.0.to_string()),
-                group_id: None,
-                token_id: Some(record.id.to_string()),
-                recovery: record.recovery,
-                ops: ops_labels(record.ops),
-                reason: Some(record.reason.clone()),
-                ticket: record.ticket.clone(),
-            });
+            self.audit_denial(
+                &record,
+                UnlockAuditEntry {
+                    at: now.to_string(),
+                    tenant: tenant.0.to_string(),
+                    actor: approver.to_string(),
+                    action: UnlockAuditAction::TokenSelfApprovalDenied,
+                    device: Some(record.device.0.to_string()),
+                    group_id: None,
+                    token_id: Some(record.id.to_string()),
+                    recovery: record.recovery,
+                    ops: ops_labels(record.ops),
+                    reason: Some(record.reason.clone()),
+                    ticket: record.ticket.clone(),
+                },
+            )
+            .await?;
             return Err(UnlockError::SelfApprovalForbidden);
         }
         // Re-anchor validity window from approval time while preserving the
@@ -1096,34 +1159,34 @@ impl UnlockService {
         };
         let text = self.sign_token(claims, record.recovery.as_ref())?;
 
+        if record.recovery.is_some() {
+            self.recovery_store.require_issuance()?;
+        }
+        let previous = record.clone();
         record.delivery = self.seal_delivery(&record, &text)?;
         record.not_before = now;
         record.expires = new_expires;
         record.approver = Some(approver);
         record.approved_at = Some(now);
         record.status = TokenStatus::Active;
-        if !self
-            .store
-            .compare_and_update_token(TokenStatus::PendingApproval, record.clone())
-        {
-            return Err(UnlockError::InvalidState(
-                "unlock token is no longer pending approval",
-            ));
-        }
-
-        self.store.append_audit(UnlockAuditEntry {
-            at: now.to_string(),
-            tenant: tenant.0.to_string(),
-            actor: approver.to_string(),
-            action: UnlockAuditAction::TokenApproved,
-            device: Some(record.device.0.to_string()),
-            group_id: None,
-            token_id: Some(record.id.to_string()),
-            recovery: record.recovery,
-            ops: ops_labels(record.ops),
-            reason: Some(record.reason.clone()),
-            ticket: record.ticket.clone(),
-        });
+        self.save_token(
+            &record,
+            Some(&previous),
+            UnlockAuditEntry {
+                at: now.to_string(),
+                tenant: tenant.0.to_string(),
+                actor: approver.to_string(),
+                action: UnlockAuditAction::TokenApproved,
+                device: Some(record.device.0.to_string()),
+                group_id: None,
+                token_id: Some(record.id.to_string()),
+                recovery: record.recovery,
+                ops: ops_labels(record.ops),
+                reason: Some(record.reason.clone()),
+                ticket: record.ticket.clone(),
+            },
+        )
+        .await?;
 
         Ok(IssuedUnlockToken {
             record,
@@ -1138,7 +1201,7 @@ impl UnlockService {
     /// # Errors
     ///
     /// [`UnlockError::NotFound`] or [`UnlockError::InvalidState`].
-    pub fn revoke_token(
+    pub async fn revoke_token(
         &self,
         tenant: TenantId,
         token_id: Uuid7,
@@ -1147,10 +1210,10 @@ impl UnlockService {
     ) -> Result<UnlockTokenRecord, UnlockError> {
         let now = self.clock.now();
         let mut record = self
-            .store
             .get_token(tenant, token_id)
+            .await?
             .ok_or(UnlockError::NotFound("unlock token"))?;
-        let expected_status = record.status;
+        let previous = record.clone();
         let next_status = match record.effective_status(now) {
             TokenStatus::PendingApproval => TokenStatus::Revoked,
             TokenStatus::Active => TokenStatus::RevokedPendingCheckin,
@@ -1176,114 +1239,110 @@ impl UnlockService {
         record.delivery = None;
         record.revoked_at = Some(now);
         record.revoked_by = Some(actor);
-        if !self
-            .store
-            .compare_and_update_token(expected_status, record.clone())
-        {
-            return Err(UnlockError::InvalidState(
-                "unlock token state changed concurrently",
-            ));
-        }
-
-        self.store.append_audit(UnlockAuditEntry {
-            at: now.to_string(),
-            tenant: tenant.0.to_string(),
-            actor: actor.to_string(),
-            action: UnlockAuditAction::TokenRevoked,
-            device: Some(record.device.0.to_string()),
-            group_id: None,
-            token_id: Some(record.id.to_string()),
-            recovery: record.recovery,
-            ops: ops_labels(record.ops),
-            reason,
-            ticket: record.ticket.clone(),
-        });
+        self.save_token(
+            &record,
+            Some(&previous),
+            UnlockAuditEntry {
+                at: now.to_string(),
+                tenant: tenant.0.to_string(),
+                actor: actor.to_string(),
+                action: UnlockAuditAction::TokenRevoked,
+                device: Some(record.device.0.to_string()),
+                group_id: None,
+                token_id: Some(record.id.to_string()),
+                recovery: record.recovery,
+                ops: ops_labels(record.ops),
+                reason,
+                ticket: record.ticket.clone(),
+            },
+        )
+        .await?;
         Ok(record)
     }
 
     /// Returns the nonces of revoked tokens awaiting check-in delivery for
     /// `(tenant, device)`.
-    #[must_use]
-    pub fn pending_revocations(&self, tenant: TenantId, device: HostId) -> Vec<[u8; 16]> {
-        self.store.pending_revocations(tenant, device)
+    pub async fn pending_revocations(
+        &self,
+        tenant: TenantId,
+        device: HostId,
+    ) -> Result<Vec<[u8; 16]>, UnlockError> {
+        let mut nonces = self.store.pending_revocations(tenant, device);
+        if let Some(db) = self.recovery_store.database() {
+            nonces.extend(persistence::pending(db, tenant, device).await?);
+        }
+        Ok(nonces)
     }
 
     /// Confirms that `device` received and applied revocations for `nonces`,
     /// moving them from `revoked_pending_checkin` to `revoked`.
-    pub fn confirm_revocations(
+    pub async fn confirm_revocations(
         &self,
         tenant: TenantId,
         device: HostId,
         nonces: &[[u8; 16]],
-    ) -> Vec<Uuid7> {
+    ) -> Result<Vec<Uuid7>, UnlockError> {
         let now = self.clock.now();
-        let confirmed = self.store.confirm_revocations(tenant, device, nonces);
+        let mut confirmed = self.store.confirm_revocations(tenant, device, nonces);
         for id in &confirmed {
-            self.store.append_audit(UnlockAuditEntry {
-                at: now.to_string(),
-                tenant: tenant.0.to_string(),
-                actor: device.0.to_string(),
-                action: UnlockAuditAction::TokenRevocationConfirmed,
-                device: Some(device.0.to_string()),
-                group_id: None,
-                token_id: Some(id.to_string()),
-                recovery: self
-                    .store
-                    .get_token(tenant, *id)
-                    .and_then(|record| record.recovery),
-                ops: Vec::new(),
-                reason: None,
-                ticket: None,
-            });
+            if let Some(rec) = self.store.get_token(tenant, *id) {
+                self.store.append_audit(
+                    rec.device_audit(UnlockAuditAction::TokenRevocationConfirmed, now),
+                );
+            }
         }
-        confirmed
+        if let Some(db) = self.recovery_store.database() {
+            confirmed.extend(persistence::confirm(db, tenant, device, nonces, now).await?);
+        }
+        Ok(confirmed)
     }
 
     /// Records that `device` redeemed the token with `nonce`.
-    pub fn record_token_used(
+    pub async fn record_token_used(
         &self,
         tenant: TenantId,
         device: HostId,
         nonce: &[u8; 16],
-    ) -> Option<UnlockTokenRecord> {
+    ) -> Result<Option<UnlockTokenRecord>, UnlockError> {
         let now = self.clock.now();
-        let rec = self.store.mark_used(tenant, device, nonce, now)?;
-        self.store.append_audit(UnlockAuditEntry {
-            at: now.to_string(),
-            tenant: tenant.0.to_string(),
-            actor: device.0.to_string(),
-            action: UnlockAuditAction::TokenUsed,
-            device: Some(device.0.to_string()),
-            group_id: None,
-            token_id: Some(rec.id.to_string()),
-            recovery: rec.recovery,
-            ops: ops_labels(rec.ops),
-            reason: Some(rec.reason.clone()),
-            ticket: rec.ticket.clone(),
-        });
-        Some(rec)
+        let Some(rec) = self.store.mark_used(tenant, device, nonce, now) else {
+            return match self.recovery_store.database() {
+                Some(db) => persistence::mark_used(db, tenant, device, nonce, now).await,
+                None => Ok(None),
+            };
+        };
+        self.store
+            .append_audit(rec.device_audit(UnlockAuditAction::TokenUsed, now));
+        Ok(Some(rec))
     }
 
     /// Lists tokens for `tenant` (optionally filtered by `device`), with
     /// effective status computed at the current clock time.
-    #[must_use]
-    pub fn list_tokens(&self, tenant: TenantId, device: Option<HostId>) -> Vec<UnlockTokenRecord> {
+    pub async fn list_tokens(
+        &self,
+        tenant: TenantId,
+        device: Option<HostId>,
+    ) -> Result<Vec<UnlockTokenRecord>, UnlockError> {
         let now = self.clock.now();
-        self.store
-            .list_tokens(tenant, device)
-            .into_iter()
-            .map(|mut rec| {
-                rec.status = rec.effective_status(now);
-                rec
-            })
-            .collect()
+        let mut records = self.store.list_tokens(tenant, device);
+        if let Some(db) = self.recovery_store.database() {
+            records.extend(persistence::list(db, tenant, device).await?);
+            records.sort_by_key(|r| r.id);
+        }
+        for record in &mut records {
+            record.status = record.effective_status(now);
+        }
+        Ok(records)
     }
 
     /// Builds the tenant's unlock usage and audit report.
-    #[must_use]
-    pub fn usage_report(&self, tenant: TenantId) -> UnlockUsageReport {
-        let tokens = self.list_tokens(tenant, None);
-        let audit_log = self.store.list_audit(tenant);
+    pub async fn usage_report(&self, tenant: TenantId) -> Result<UnlockUsageReport, UnlockError> {
+        let tokens = self.list_tokens(tenant, None).await?;
+        let mut audit_log = self.store.list_audit(tenant);
+        if let Some(db) = self.recovery_store.database() {
+            audit_log.extend(persistence::audit_entries(db, tenant).await?);
+            audit_log.sort_by_key(|e| e.at.parse::<Timestamp>().ok());
+        }
         let mut report = UnlockUsageReport {
             pending_approval: 0,
             active: 0,
@@ -1310,7 +1369,7 @@ impl UnlockService {
                 _ => {}
             }
         }
-        report
+        Ok(report)
     }
 
     /// Sets or rotates a per-group stop/uninstall code (#222 mechanism B).
@@ -1747,7 +1806,7 @@ impl UnlockService {
             group_id: None,
             token_id: None,
             recovery: None,
-            ops: vec![Operation::Uninstall.label()],
+            ops: vec![Operation::Uninstall.label().to_owned()],
             reason: Some(reason),
             ticket: None,
         });
@@ -1788,7 +1847,7 @@ impl UnlockService {
                 group_id: None,
                 token_id: None,
                 recovery: None,
-                ops: vec![Operation::Uninstall.label()],
+                ops: vec![Operation::Uninstall.label().to_owned()],
                 reason: None,
                 ticket: None,
             });
@@ -1819,8 +1878,8 @@ fn validate_reason_and_ticket(
     Ok(())
 }
 
-fn ops_labels(ops: Operations) -> Vec<&'static str> {
-    ops.iter().map(Operation::label).collect()
+fn ops_labels(ops: Operations) -> Vec<String> {
+    ops.iter().map(|op| op.label().to_owned()).collect()
 }
 
 /// Builds a fresh RFC 9562 UUIDv7 timestamped at `now` with OS random bits.
@@ -2024,6 +2083,7 @@ fn unlock_err_response(err: UnlockError) -> Response {
         UnlockError::NotFound(_) => StatusCode::NOT_FOUND,
         UnlockError::InvalidState(_) | UnlockError::NotRevealable => StatusCode::CONFLICT,
         UnlockError::SelfApprovalForbidden => StatusCode::FORBIDDEN,
+        UnlockError::Storage => StatusCode::SERVICE_UNAVAILABLE,
         UnlockError::Crypto(_) => StatusCode::INTERNAL_SERVER_ERROR,
     };
     problem(status, err.to_string())
@@ -2089,16 +2149,21 @@ async fn http_issue_token(
         Ok(ops) => ops,
         Err(resp) => return *resp,
     };
-    issue_response(state.service.issue_token(IssueTokenRequest {
-        tenant: tok.tenant,
-        device,
-        issuer: actor,
-        ops,
-        reason: body.reason,
-        ticket: body.ticket,
-        lifetime_secs: body.lifetime_secs,
-        single_use: body.single_use,
-    }))
+    issue_response(
+        state
+            .service
+            .issue_token(IssueTokenRequest {
+                tenant: tok.tenant,
+                device,
+                issuer: actor,
+                ops,
+                reason: body.reason,
+                ticket: body.ticket,
+                lifetime_secs: body.lifetime_secs,
+                single_use: body.single_use,
+            })
+            .await,
+    )
 }
 
 #[derive(Deserialize)]
@@ -2173,7 +2238,7 @@ async fn http_issue_recovery(
         lifetime_secs: body.lifetime_secs,
         single_use: true,
     };
-    issue_response(state.service.issue(req, Some(scope)))
+    issue_response(state.service.issue(req, Some(scope)).await)
 }
 
 fn issue_response(outcome: Result<IssueOutcome, UnlockError>) -> Response {
@@ -2214,7 +2279,7 @@ async fn http_approve_token(
         Ok(id) => id,
         Err(resp) => return *resp,
     };
-    match state.service.approve_token(tok.tenant, id, actor) {
+    match state.service.approve_token(tok.tenant, id, actor).await {
         Ok(issued) => {
             let qr = QrCode::encode_text(issued.token.expose()).ok();
             no_store_json(
@@ -2244,7 +2309,11 @@ async fn http_revoke_token(
         Ok(id) => id,
         Err(resp) => return *resp,
     };
-    match state.service.revoke_token(tok.tenant, id, actor, None) {
+    match state
+        .service
+        .revoke_token(tok.tenant, id, actor, None)
+        .await
+    {
         Ok(record) => (
             StatusCode::OK,
             Json(json!({ "record": token_record_json(&record) })),
@@ -2270,12 +2339,11 @@ async fn http_list_tokens(
         },
         None => None,
     };
-    let items: Vec<_> = state
-        .service
-        .list_tokens(tok.tenant, device)
-        .iter()
-        .map(token_record_json)
-        .collect();
+    let records = match state.service.list_tokens(tok.tenant, device).await {
+        Ok(r) => r,
+        Err(e) => return unlock_err_response(e),
+    };
+    let items: Vec<_> = records.iter().map(token_record_json).collect();
     (StatusCode::OK, Json(json!({ "tokens": items }))).into_response()
 }
 
@@ -2284,7 +2352,10 @@ async fn http_usage_report(State(state): State<UnlockRoutes>, headers: HeaderMap
         Ok(v) => v,
         Err(resp) => return *resp,
     };
-    let report = state.service.usage_report(tok.tenant);
+    let report = match state.service.usage_report(tok.tenant).await {
+        Ok(r) => r,
+        Err(e) => return unlock_err_response(e),
+    };
     (StatusCode::OK, Json(report)).into_response()
 }
 
@@ -2660,8 +2731,8 @@ mod tests {
         serde_json::from_slice(&bytes).unwrap()
     }
 
-    #[test]
-    fn issue_verify_revoke_and_confirm_lifecycle() {
+    #[tokio::test]
+    async fn issue_verify_revoke_and_confirm_lifecycle() {
         let h = harness(UnlockPolicy {
             stop_code_argon2: TEST_ARGON2,
             ..UnlockPolicy::default()
@@ -2679,6 +2750,7 @@ mod tests {
                 lifetime_secs: None,
                 single_use: true,
             })
+            .await
             .unwrap();
         let IssueOutcome::Issued(issued) = outcome else {
             panic!("expected immediate issuance");
@@ -2705,22 +2777,37 @@ mod tests {
                 admin,
                 Some("Resolved".to_owned()),
             )
+            .await
             .unwrap();
         assert_eq!(revoked.status, TokenStatus::RevokedPendingCheckin);
-        let pending = h.service.pending_revocations(h.tenant, h.device);
+        let pending = h
+            .service
+            .pending_revocations(h.tenant, h.device)
+            .await
+            .unwrap();
         assert_eq!(pending, vec![issued.record.nonce]);
 
-        let confirmed = h.service.confirm_revocations(h.tenant, h.device, &pending);
+        let confirmed = h
+            .service
+            .confirm_revocations(h.tenant, h.device, &pending)
+            .await
+            .unwrap();
         assert_eq!(confirmed, vec![issued.record.id]);
-        assert!(h.service.pending_revocations(h.tenant, h.device).is_empty());
+        assert!(
+            h.service
+                .pending_revocations(h.tenant, h.device)
+                .await
+                .unwrap()
+                .is_empty()
+        );
 
-        let report = h.service.usage_report(h.tenant);
+        let report = h.service.usage_report(h.tenant).await.unwrap();
         assert_eq!(report.revoked, 1);
         assert_eq!(report.audit_log.len(), 3);
     }
 
-    #[test]
-    fn four_eyes_dual_approval_blocks_self_approval_and_signs_on_second_admin() {
+    #[tokio::test]
+    async fn four_eyes_dual_approval_blocks_self_approval_and_signs_on_second_admin() {
         let h = harness(UnlockPolicy {
             require_ticket: true,
             dual_approval_ops: Operations::new(&[Operation::Uninstall]),
@@ -2743,6 +2830,7 @@ mod tests {
                     lifetime_secs: Some(3600),
                     single_use: true,
                 })
+                .await
                 .unwrap_err(),
             UnlockError::TicketRequired
         );
@@ -2759,6 +2847,7 @@ mod tests {
                 lifetime_secs: Some(3600),
                 single_use: true,
             })
+            .await
             .unwrap()
         else {
             panic!("expected pending approval");
@@ -2769,6 +2858,7 @@ mod tests {
         assert_eq!(
             h.service
                 .approve_token(h.tenant, pending.id, admin_a)
+                .await
                 .unwrap_err(),
             UnlockError::SelfApprovalForbidden
         );
@@ -2777,6 +2867,7 @@ mod tests {
         let approved = h
             .service
             .approve_token(h.tenant, pending.id, admin_b)
+            .await
             .unwrap();
         assert_eq!(approved.record.status, TokenStatus::Active);
         assert_eq!(approved.record.approver, Some(admin_b));
@@ -2788,8 +2879,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn group_stop_code_and_daily_code_escrow_and_audit() {
+    #[tokio::test]
+    async fn group_stop_code_and_daily_code_escrow_and_audit() {
         let h = harness(UnlockPolicy {
             stop_code_argon2: TEST_ARGON2,
             ..UnlockPolicy::default()
@@ -2896,7 +2987,7 @@ mod tests {
             day
         );
 
-        let report = h.service.usage_report(h.tenant);
+        let report = h.service.usage_report(h.tenant).await.unwrap();
         assert_eq!(report.stop_code_views, 1);
         assert_eq!(report.daily_code_views, 1);
     }
@@ -3136,8 +3227,8 @@ mod tests {
         assert_eq!(usage["daily_code_views"], 1);
     }
 
-    #[test]
-    fn late_redemption_preserves_revocation_and_reusable_tokens_stay_revocable() {
+    #[tokio::test]
+    async fn late_redemption_preserves_revocation_and_reusable_tokens_stay_revocable() {
         let h = harness(UnlockPolicy {
             stop_code_argon2: TEST_ARGON2,
             ..UnlockPolicy::default()
@@ -3157,6 +3248,7 @@ mod tests {
                 lifetime_secs: Some(3600),
                 single_use: true,
             })
+            .await
             .unwrap()
         else {
             panic!("expected immediate issuance");
@@ -3164,16 +3256,21 @@ mod tests {
         let first = h
             .service
             .record_token_used(h.tenant, h.device, &single.record.nonce)
+            .await
+            .unwrap()
             .unwrap();
         assert_eq!(first.status, TokenStatus::Used);
         assert!(
             h.service
                 .record_token_used(h.tenant, h.device, &single.record.nonce)
+                .await
+                .unwrap()
                 .is_none()
         );
         assert_eq!(
             h.service
                 .revoke_token(h.tenant, single.record.id, admin, None)
+                .await
                 .unwrap_err(),
             UnlockError::InvalidState("unlock token was already redeemed")
         );
@@ -3192,21 +3289,28 @@ mod tests {
                 lifetime_secs: Some(3600),
                 single_use: true,
             })
+            .await
             .unwrap()
         else {
             panic!("expected immediate issuance");
         };
         h.service
             .revoke_token(h.tenant, rev_tok.record.id, admin, None)
+            .await
             .unwrap();
         let late = h
             .service
             .record_token_used(h.tenant, h.device, &rev_tok.record.nonce)
+            .await
+            .unwrap()
             .unwrap();
         assert_eq!(late.status, TokenStatus::RevokedPendingCheckin);
         assert!(late.used_at.is_some());
         assert_eq!(
-            h.service.pending_revocations(h.tenant, h.device),
+            h.service
+                .pending_revocations(h.tenant, h.device)
+                .await
+                .unwrap(),
             vec![rev_tok.record.nonce]
         );
 
@@ -3223,6 +3327,7 @@ mod tests {
                 lifetime_secs: Some(3600),
                 single_use: false,
             })
+            .await
             .unwrap()
         else {
             panic!("expected immediate issuance");
@@ -3230,12 +3335,15 @@ mod tests {
         let used = h
             .service
             .record_token_used(h.tenant, h.device, &reusable.record.nonce)
+            .await
+            .unwrap()
             .unwrap();
         assert_eq!(used.status, TokenStatus::Active);
         assert!(used.used_at.is_some());
         let revoked = h
             .service
             .revoke_token(h.tenant, reusable.record.id, admin, None)
+            .await
             .unwrap();
         assert_eq!(revoked.status, TokenStatus::RevokedPendingCheckin);
     }

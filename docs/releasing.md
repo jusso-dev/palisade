@@ -408,6 +408,29 @@ original device IDs. A reservation with reported progress needs a terminal
 report from that identity to release its slot. The stock agent needs
 the Windows updater helper before it can advertise update capability.
 
+### Deliver approved recovery grants in production
+
+For `palisade-server serve`, apply PostgreSQL migration 0026 and configure the
+production enrolment CA, operator credentials, unlock signing key and stable
+32-byte `enrol.escrow_kek_file`. Set both paths below in the existing
+`[enrol]` section.
+
+```toml
+update_source_file = "/srv/palisade/updates/updates.toml"
+rollout_state_file = "/var/lib/palisade/rollouts.sqlite3"
+```
+
+The source uses the release format above. Its root must match the update root
+in the ceremony-signed trust set. Supply the rollout database containing the
+device's assignment and keep both approved releases available. Production
+rollout provisioning is separate from grant delivery.
+
+Retain the PostgreSQL data, rollout database, enrolment identities and escrow
+key across restarts. A retry with the same enrolled device certificate returns
+the original signed grant until expiry, revocation or recorded use. Revocation
+and recorded use remove its encrypted delivery copy. Previously issued
+memory-only approvals cannot be imported after their server process exits.
+
 ## Release checklist
 
 ### Pre-flight

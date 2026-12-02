@@ -661,6 +661,25 @@ impl MemoryUpdateStore {
         self.inner.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// Opens durable rollout decisions and loads the signed releases named by the operator.
+    /// The source must match the update root in the ceremony-signed trust set.
+    ///
+    /// # Errors
+    ///
+    /// Fails on unreadable storage or source, or a mismatched root.
+    pub fn open_verified(
+        state: &std::path::Path,
+        source: &std::path::Path,
+        expected: UpdateRootPointer,
+        now: Timestamp,
+    ) -> Result<Self, String> {
+        let store = Self::open(state).map_err(|e| e.to_string())?;
+        if source::load(&store, source, now)? != expected {
+            return Err("configured update source differs from ceremony update root".into());
+        }
+        Ok(store)
+    }
+
     pub(crate) fn open(path: &std::path::Path) -> Result<Self, UpdateStoreError> {
         Ok(Self {
             inner: Mutex::new(Inner {

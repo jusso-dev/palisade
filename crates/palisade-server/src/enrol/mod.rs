@@ -1672,8 +1672,13 @@ async fn check_in(
                 .iter()
                 .filter_map(|b| <[u8; 16]>::try_from(b.as_bytes()).ok())
                 .collect();
-            if !confirmed.is_empty() {
-                let _ = unlock.confirm_revocations(device.tenant, device.device, &confirmed);
+            if !confirmed.is_empty()
+                && unlock
+                    .confirm_revocations(device.tenant, device.device, &confirmed)
+                    .await
+                    .is_err()
+            {
+                return StatusCode::SERVICE_UNAVAILABLE.into_response();
             }
             if let Some(reset_id) = report.confirmed_cli_lockout_reset {
                 let _ = unlock.confirm_cli_lockout_reset(device.tenant, device.device, reset_id);
@@ -1683,8 +1688,13 @@ async fn check_in(
             {
                 let _ = unlock.confirm_release_command(device.tenant, device.device, &nonce);
             }
-            let pending: Vec<Base64<16>> = unlock
+            let Ok(pending) = unlock
                 .pending_revocations(device.tenant, device.device)
+                .await
+            else {
+                return StatusCode::SERVICE_UNAVAILABLE.into_response();
+            };
+            let pending: Vec<Base64<16>> = pending
                 .into_iter()
                 .take(comms::MAX_UNLOCK_REVOCATIONS)
                 .filter_map(|n| Base64::new(n.to_vec()).ok())
@@ -1825,7 +1835,10 @@ async fn recovery_grant(
         Ok(false) => return StatusCode::NO_CONTENT.into_response(),
         Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
     }
-    match unlock.recovery_grant(device.tenant, device.device, &scope) {
+    match unlock
+        .recovery_grant(device.tenant, device.device, &scope)
+        .await
+    {
         Ok(Some(mut grant)) => (
             [
                 (header::CACHE_CONTROL, "no-store"),

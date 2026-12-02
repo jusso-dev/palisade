@@ -58,6 +58,7 @@ pub struct Authority {
     issuing: CaCertificate,
     trust_set: Arc<[u8]>,
     trust_version: u64,
+    pub(super) update_root: Option<palisade_proto::pki::UpdateRootPointer>,
 }
 
 /// A development hierarchy: the authority plus the server's TLS identity.
@@ -218,6 +219,7 @@ impl Authority {
             issuing,
             trust_set: Arc::from(trust_set),
             trust_version: 1,
+            update_root,
         };
         let (server_key, server_pkcs8) = LeafKey::generate().map_err(|e| err("server key")(&e))?;
         let server = LeafCertificate::server(
@@ -318,6 +320,7 @@ impl Authority {
             issuing,
             trust_set: Arc::from(trust_bytes),
             trust_version,
+            update_root: accepted.update_root(),
         })
     }
 

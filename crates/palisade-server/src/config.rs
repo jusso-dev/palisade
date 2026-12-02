@@ -96,6 +96,8 @@ struct RawEnrol {
     policy_key_file: Option<PathBuf>,
     unlock_key_file: Option<PathBuf>,
     escrow_kek_file: Option<PathBuf>,
+    update_source_file: Option<PathBuf>,
+    rollout_state_file: Option<PathBuf>,
     operator_tokens_file: Option<PathBuf>,
     drift_scheduler_tenants: Vec<String>,
     cert_days: Option<u16>,
@@ -447,6 +449,10 @@ pub struct EnrolConfig {
     pub unlock_key_file: Option<PathBuf>,
     /// Optional 32-byte KEK file for envelope-encrypting escrowed device daily-code secrets.
     pub escrow_kek_file: Option<PathBuf>,
+    /// Pinned release source for production update and recovery delivery.
+    pub update_source_file: Option<PathBuf>,
+    /// Durable SQLite rollout assignments associated with the release source.
+    pub rollout_state_file: Option<PathBuf>,
     /// Optional JSON file of pre-hashed operator API tokens (secret file).
     pub operator_tokens_file: Option<PathBuf>,
     /// Tenant scopes this node polls for assigned drift schedules.
@@ -663,7 +669,7 @@ fn apply_env(
         ["TLS", "MIN_VERSION"] => raw.tls.min_version = text(),
         ["TLS", "PROFILE"] => raw.tls.profile = text(),
         ["ENROL", key] => {
-            const KEYS: [&str; 18] = [
+            const KEYS: [&str; 20] = [
                 "ROOT_CERT_FILE",
                 "ISSUING_CERT_FILE",
                 "ISSUING_KEY_FILE",
@@ -672,6 +678,8 @@ fn apply_env(
                 "POLICY_KEY_FILE",
                 "UNLOCK_KEY_FILE",
                 "ESCROW_KEK_FILE",
+                "UPDATE_SOURCE_FILE",
+                "ROLLOUT_STATE_FILE",
                 "OPERATOR_TOKENS_FILE",
                 "DRIFT_SCHEDULER_TENANTS",
                 "CERT_DAYS",
@@ -696,6 +704,8 @@ fn apply_env(
                 "PEPPER_FILE" => enrol.pepper_file = path(),
                 "POLICY_KEY_FILE" => enrol.policy_key_file = path(),
                 "UNLOCK_KEY_FILE" => enrol.unlock_key_file = path(),
+                "UPDATE_SOURCE_FILE" => enrol.update_source_file = path(),
+                "ROLLOUT_STATE_FILE" => enrol.rollout_state_file = path(),
                 "ESCROW_KEK_FILE" => enrol.escrow_kek_file = path(),
                 "OPERATOR_TOKENS_FILE" => enrol.operator_tokens_file = path(),
                 "DRIFT_SCHEDULER_TENANTS" => {
@@ -962,6 +972,13 @@ fn validate(
     let enrol = raw
         .enrol
         .and_then(|e| validate_enrol(e, agent_public_url, base, errors));
+    if enrol
+        .as_ref()
+        .is_some_and(|cfg| cfg.update_source_file.is_some())
+        && database.is_none()
+    {
+        errors.push("recovery delivery requires [database]".into());
+    }
     let enrol_ok = errors.len() == enrol_start;
 
     let config = Config {
@@ -1354,6 +1371,29 @@ fn validate_enrol(
     let policy_key_file = optional_path(raw.policy_key_file, "enrol.policy_key_file", base, errors);
     let unlock_key_file = optional_path(raw.unlock_key_file, "enrol.unlock_key_file", base, errors);
     let escrow_kek_file = optional_path(raw.escrow_kek_file, "enrol.escrow_kek_file", base, errors);
+    let update_source_file = optional_path(
+        raw.update_source_file,
+        "enrol.update_source_file",
+        base,
+        errors,
+    );
+    let rollout_state_file = optional_path(
+        raw.rollout_state_file,
+        "enrol.rollout_state_file",
+        base,
+        errors,
+    );
+    if update_source_file.is_some() != rollout_state_file.is_some() {
+        errors.push(
+            "enrol.update_source_file and enrol.rollout_state_file must be configured together"
+                .into(),
+        );
+    }
+    if update_source_file.is_some() && (unlock_key_file.is_none() || escrow_kek_file.is_none()) {
+        errors.push(
+            "recovery delivery requires enrol.unlock_key_file and enrol.escrow_kek_file".into(),
+        );
+    }
     let operator_tokens_file = optional_path(
         raw.operator_tokens_file,
         "enrol.operator_tokens_file",
@@ -1436,6 +1476,8 @@ fn validate_enrol(
         policy_key_file,
         unlock_key_file,
         escrow_kek_file,
+        update_source_file,
+        rollout_state_file,
         operator_tokens_file,
         drift_scheduler_tenants: tenants.into_iter().collect(),
         settings: crate::enrol::EnrolSettings {
@@ -1763,6 +1805,12 @@ impl EnrolConfig {
         }
         if let Some(p) = &self.escrow_kek_file {
             v["escrow_kek_file"] = json!(secret(p));
+        }
+        if let Some(p) = &self.update_source_file {
+            v["update_source_file"] = json!(p);
+        }
+        if let Some(p) = &self.rollout_state_file {
+            v["rollout_state_file"] = json!(p);
         }
         if let Some(p) = &self.operator_tokens_file {
             v["operator_tokens_file"] = json!(secret(p));

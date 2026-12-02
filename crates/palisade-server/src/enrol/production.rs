@@ -105,7 +105,7 @@ impl ProductionEnrol {
         let authority = Arc::new(Authority::load(&files, now).map_err(|e| e.to_string())?);
         let pepper = load_pepper(&cfg.pepper_file)?;
         let tokens = load_operator_tokens(cfg.operator_tokens_file.as_deref(), now)?;
-        let unlock = load_unlock_service(cfg, Arc::clone(&clock))?;
+        let unlock = load_unlock_service(cfg, Arc::clone(&clock), database)?;
 
         let repo = Arc::new(MemoryRepository::default());
         let service = EnrolService::with_store(
@@ -116,6 +116,14 @@ impl ProductionEnrol {
             Arc::clone(&clock),
             cfg.settings.clone(),
         );
+        if let (Some(source), Some(state)) = (&cfg.update_source_file, &cfg.rollout_state_file) {
+            let pointer = authority
+                .update_root
+                .ok_or("signed trust set has no update root")?;
+            let updates =
+                crate::update::MemoryUpdateStore::open_verified(state, source, pointer, now)?;
+            service.set_updates(Arc::new(updates));
+        }
         if let Some(db) = database {
             let _ = service.set_health_store(health::Store::postgres(db.clone()));
         }
@@ -305,6 +313,7 @@ fn load_operator_tokens(
 fn load_unlock_service(
     cfg: &EnrolConfig,
     clock: Arc<dyn Clock + Send + Sync>,
+    database: Option<&Database>,
 ) -> Result<Option<Arc<UnlockService>>, String> {
     use rustls::pki_types::{PrivateKeyDer, pem::PemObject};
     let Some(unlock_key_path) = &cfg.unlock_key_file else {
@@ -334,12 +343,15 @@ fn load_unlock_service(
         }
         None => Arc::new(SoftwareKekProvider::generate(kek_id).map_err(|e| e.to_string())?),
     };
-    Ok(Some(Arc::new(UnlockService::new(
-        Arc::new(signer),
-        kid,
-        kek,
-        Arc::new(MemoryUnlockStore::default()),
-        clock,
-        UnlockPolicy::default(),
-    ))))
+    Ok(Some(Arc::new(
+        UnlockService::new(
+            Arc::new(signer),
+            kid,
+            kek,
+            Arc::new(MemoryUnlockStore::default()),
+            clock,
+            UnlockPolicy::default(),
+        )
+        .with_production_recovery(database, cfg.escrow_kek_file.is_some()),
+    )))
 }
