@@ -980,9 +980,9 @@ outside this measurement. [Issue #71](https://github.com/jusso-dev/palisade/issu
 
 The default 512 MiB spool delivered every injected block and audit after seven
 virtual days. With a larger cap, a new block reached the server with more than
-1 GiB of allowed payload waiting. Two acceptance gaps remain. The workstation
-fixture exceeded the 1% Summary target, and a stalled upload kept accepted
-events in the volatile intake queue beyond 250 ms.
+1 GiB of allowed payload waiting. Paced process-kill trials met the 250 ms
+accepted-event loss bound during stalled and retrying uploads. The workstation
+fixture exceeded the 1% Summary target.
 
 The earlier 160 KiB test uses memory storage and a recording uploader. The
 opt-in trial reopens the real segment files, enrols with a fresh loopback
@@ -1039,21 +1039,38 @@ provide an independent typical-workload result.
 
 ### Process kill and outstanding evidence
 
-The subprocess test runs the actual pipeline worker on a real spool. The
-parent timestamps termination, checks the child's per-offer receipts, then
-reopens and CRC-checks the segments. Three kills during paced offline intake
-recovered 89/90, 113/113 and 145/145 witnessed low-priority offers. The one
-missing offer was 32 microseconds old when the parent requested termination
-and at most 37.7 ms old when the process had exited. Each synced priority
-marker survived.
+The parent kills a disposable agent worker after a fixed number of successful
+`Intake::offer` calls, with 4 ms sleeps between offers. It reopens the spool,
+validates the events, and matches individual receipts. The state file records
+the sequence through which the writer synced the segments. A process kill can
+preserve later writes in the OS page cache, so the test also checks receipts
+beyond that checkpoint.
 
-During an outstanding synchronous upload, the worker could not drain intake.
-All 125 offers after the upload started were still queued when the parent
-killed the process. The oldest had already waited 726.7 ms at the kill
-request. The synced marker survived. The stalled case measures this boundary
-and asserts recovery of the marker. A 250 ms guarantee starting at successful
-intake would require the spool writer to keep servicing intake during
-transport waits.
+On `ebe094e7b`, the worker waited for the transport before draining intake.
+All 125 bulk offers during the stalled upload were missing after termination.
+The oldest was already 726.7 ms old at the kill request. The writer now hands
+one synced batch to a blocking transport task and continues draining both
+intake queues. On reply, the writer acknowledges the handled prefix of that
+batch and checks priority classes again.
+
+Five repetitions on the same Mac produced the following results. The loss age
+uses process exit as its upper bound. The checkpoint age measures the oldest
+offer beyond the synced head at the kill request.
+
+| Upload | Process kills | Recovered / accepted bulk offers | Oldest missing offer | Max checkpoint age |
+| --- | ---: | ---: | ---: | ---: |
+| Offline | 15 | 1,740 / 1,740 | No loss | 191.2 ms |
+| Stalled | 5 | 625 / 625 | No loss | 74.0 ms |
+| Retrying | 5 | 625 / 625 | No loss | 83.9 ms |
+
+All 50 priority markers survived and were covered by the synced head.
+The retry fixture verifies that the second attempt contains the original
+marker bytes. A separate loopback proxy test fills the bulk queue, witnesses
+one refusal, and admits a priority event. While the proxy withholds its
+response, the writer syncs both accepted priority events, the accepted bulk
+event and a `queue_full` report. All four replay after restart. The 250 ms
+measurement covers the paced workload on this host. Sustained input above
+the writer's throughput and stalled local storage remain unqualified.
 
 Delivery now syncs issued records before a network call can expose a sequence.
 The regression test discards an acknowledgement and discards every unsynced

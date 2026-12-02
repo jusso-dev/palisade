@@ -11,28 +11,40 @@ use super::{EventPipeline, TICK};
 use crate::pipeline::core::new_event;
 use crate::pipeline::segment::Class;
 use crate::pipeline::spool::{SegmentSpool, Spool, SpoolLimits};
-use crate::pipeline::storage::FileStorage;
+use crate::pipeline::storage::{FileStorage, MemoryStorage, Storage as _};
 use crate::pipeline::upload::{Ack, Batch, OfflineUploader, UploadError, Uploader};
 use crate::platform::SystemClock;
 use crate::subsystem::{Subsystem, test_context};
 use palisade_core::platform::Clock as _;
 use palisade_proto::events::{Event, EventType, Outcome, Process, Timestamp};
 
-struct Stall(mpsc::SyncSender<()>);
-impl Uploader for Stall {
-    fn upload(&self, _: &Batch) -> Result<Ack, UploadError> {
-        let _ = self.0.try_send(());
-        std::thread::sleep(Duration::from_secs(10));
+struct SlowUpload {
+    started: mpsc::SyncSender<Batch>,
+    retry: bool,
+}
+
+impl Uploader for SlowUpload {
+    fn normal_interval(&self) -> Duration {
+        Duration::from_millis(40)
+    }
+
+    fn upload(&self, batch: &Batch) -> Result<Ack, UploadError> {
+        let _ = self.started.try_send(batch.clone());
+        let delay = if self.retry { 100 } else { 10_000 };
+        std::thread::sleep(Duration::from_millis(delay));
         Err(UploadError::Offline)
     }
 }
 
-async fn writer(dir: &Path, stalled: bool) {
+async fn writer(dir: &Path, mode: &str) {
     let (tx, rx) = mpsc::sync_channel(1);
-    let uploader: Arc<dyn Uploader> = if stalled {
-        Arc::new(Stall(tx))
-    } else {
-        Arc::new(OfflineUploader)
+    let uploader: Arc<dyn Uploader> = match mode {
+        "offline" => Arc::new(OfflineUploader),
+        "stall" | "retry" => Arc::new(SlowUpload {
+            started: tx,
+            retry: mode == "retry",
+        }),
+        _ => panic!("unknown trial {mode}"),
     };
     let pipeline = Arc::new(EventPipeline::new(
         SystemClock,
@@ -52,12 +64,17 @@ async fn writer(dir: &Path, stalled: bool) {
     )
     .unwrap();
     marker.agent = Some(Default::default());
-    assert!(intake.offer(marker));
-    if stalled {
-        // Worker has synchronously spooled the marker and is inside upload.
-        rx.recv_timeout(Duration::from_secs(15)).unwrap();
-    }
+    assert!(intake.offer(marker.clone()));
+    let first = (mode != "offline").then(|| rx.recv_timeout(Duration::from_secs(5)).unwrap());
     for i in 0..1024 {
+        if i == 40 {
+            if mode == "retry" {
+                let retry = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                assert_eq!(Some(retry), first, "retry the durable marker byte for byte");
+            }
+            marker.description = "marker during intake".parse().unwrap();
+            assert!(intake.offer(marker.clone()));
+        }
         let mut event = new_event(
             EventType::ProcessCreated,
             Outcome::Info,
@@ -67,8 +84,9 @@ async fn writer(dir: &Path, stalled: bool) {
         )
         .unwrap();
         event.process = Some(Process::default());
+        let before_offer = SystemClock.now_utc().0;
         assert!(intake.offer(event));
-        println!("WITNESS {i} {}", SystemClock.now_utc().0);
+        println!("WITNESS {i} {before_offer}");
         std::thread::sleep(Duration::from_millis(4));
     }
     panic!("parent did not kill writer");
@@ -96,29 +114,34 @@ async fn process_kill_during_intake() {
     if let Some(path) = std::env::var_os(ROOT) {
         let spool = Path::new(&path).join("spool");
         std::fs::create_dir(&spool).unwrap();
-        writer(&spool, std::env::var_os("PALISADE_CRASH_STALL").is_some()).await;
+        writer(&spool, &std::env::var("PALISADE_CRASH_UPLOAD").unwrap()).await;
         return;
     }
-    for (cut, stalled) in [(90, false), (113, false), (145, false), (125, true)] {
+    for (cut, mode) in [
+        (90, "offline"),
+        (113, "offline"),
+        (145, "offline"),
+        (125, "stall"),
+        (125, "retry"),
+    ] {
         let path =
             std::env::temp_dir().join(format!("palisade-crash-{}-{cut}", std::process::id()));
         std::fs::create_dir(&path).unwrap();
         let files = TrialDir(path);
-        let mut command = Command::new(std::env::current_exe().unwrap());
-        command
-            .args([
-                "--exact",
-                "pipeline::subsystem::crash::process_kill_during_intake",
-                "--ignored",
-                "--nocapture",
-            ])
-            .env(ROOT, &files.0)
-            .env_remove("PALISADE_CRASH_STALL")
-            .stdout(Stdio::piped());
-        if stalled {
-            command.env("PALISADE_CRASH_STALL", "1");
-        }
-        let mut child = Writer(command.spawn().unwrap());
+        let mut child = Writer(
+            Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "pipeline::subsystem::crash::process_kill_during_intake",
+                    "--ignored",
+                    "--nocapture",
+                ])
+                .env(ROOT, &files.0)
+                .env("PALISADE_CRASH_UPLOAD", mode)
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
         let stdout = child.0.stdout.take().unwrap();
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
@@ -144,25 +167,34 @@ async fn process_kill_during_intake() {
         child.0.kill().unwrap();
         assert!(!child.0.wait().unwrap().success());
         let stopped = SystemClock.now_utc().0;
-        let (mut spool, recovery) = SegmentSpool::open(
-            FileStorage::open(files.0.join("spool")).unwrap(),
-            SpoolLimits::default(),
-        )
-        .unwrap();
+        let mut storage = FileStorage::open(files.0.join("spool")).unwrap();
+        // Reopen the state alone to get the last synced head. Ordinary process
+        // termination can leave newer, unsynced segment pages readable too.
+        let mut checkpoint = MemoryStorage::default();
+        checkpoint
+            .write_state(&storage.read_state().unwrap().unwrap())
+            .unwrap();
+        let (_, checkpoint) = SegmentSpool::open(checkpoint, SpoolLimits::default()).unwrap();
+        let (synced_seq, _) = checkpoint.head.unwrap();
+        let (mut spool, recovery) = SegmentSpool::open(storage, SpoolLimits::default()).unwrap();
         assert!(recovery.damaged.is_empty(), "{recovery:?}");
-        assert_eq!(
-            spool
-                .pending(Class::Security, None, 2, usize::MAX)
-                .unwrap()
-                .len(),
-            1
+        let priority = spool.pending(Class::Security, None, 3, usize::MAX).unwrap();
+        assert_eq!(priority.len(), 2);
+        assert!(
+            priority[1].seq <= synced_seq,
+            "both priority markers were synced"
         );
         let info = spool.pending(Class::Info, None, 1024, usize::MAX).unwrap();
         let mut recovered = BTreeSet::new();
+        let mut synced = BTreeSet::new();
         for row in info {
             let e = Event::from_json(std::str::from_utf8(&row.payload).unwrap()).unwrap();
             assert!(e.validate().is_ok());
-            assert!(recovered.insert(e.description.as_str().parse::<usize>().unwrap()));
+            let i = e.description.as_str().parse::<usize>().unwrap();
+            assert!(recovered.insert(i));
+            if row.seq <= synced_seq {
+                synced.insert(i);
+            }
         }
         let missing: Vec<_> = offered
             .iter()
@@ -176,13 +208,20 @@ async fn process_kill_during_intake() {
             stopped - offered[0] > 250_000,
             "trial did not cross a sync interval"
         );
+        let oldest_unconfirmed = offered
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| !synced.contains(i))
+            .map(|(_, ts)| requested - ts)
+            .max()
+            .unwrap_or(0);
         eprintln!(
-            "stalled={stalled} offered={cut} recovered={} missing={} oldest_missing_us={before_kill}..{oldest}",
-            recovered.len(),
-            missing.len()
+            "mode={mode} offered={cut} recovered={} missing={} oldest_missing_us={before_kill}..{oldest} synced={} oldest_unconfirmed_at_kill_us={oldest_unconfirmed}",
+            cut - missing.len(),
+            missing.len(),
+            synced.range(..cut).count()
         );
-        if !stalled {
-            assert!(u128::try_from(oldest).unwrap() <= TICK.as_micros());
-        }
+        assert!(u128::try_from(oldest).unwrap() <= TICK.as_micros());
+        assert!(u128::try_from(oldest_unconfirmed).unwrap() <= TICK.as_micros());
     }
 }

@@ -226,121 +226,135 @@ impl Delivery {
     /// or the server is unavailable. `now` is monotonic time in
     /// microseconds.
     pub fn pump(&mut self, spool: &mut dyn Spool, uploader: &dyn Uploader, now: u64) -> Pumped {
-        self.pump_classes(spool, uploader, now, false, None)
+        self.pump_classes(spool, uploader, now, false)
     }
 
-    pub(super) fn pump_classes(
+    fn pump_classes(
         &mut self,
         spool: &mut dyn Spool,
         uploader: &dyn Uploader,
         now: u64,
         priority_only: bool,
-        mut stop: Option<&mut tokio::sync::watch::Receiver<bool>>,
     ) -> Pumped {
         let mut out = Pumped::default();
-        if now < self.hold_until {
-            out.throttled = Some(Duration::from_micros(self.hold_until - now));
-            return out;
-        }
-        self.refill(now);
-        for class in Class::UPLOAD_ORDER {
-            if priority_only && !class.is_priority() {
-                continue;
-            }
-            loop {
-                if stop
-                    .as_ref()
-                    .is_some_and(|signal| *signal.borrow() || signal.has_changed().is_err())
-                {
-                    return out;
-                }
-                let limited = !class.is_priority() && self.settings.replay_per_sec > 0;
-                let mut max = self.settings.batch_events.max(1);
-                if limited {
-                    if self.tokens < 1.0 {
-                        break;
-                    }
-                    #[expect(
-                        clippy::cast_possible_truncation,
-                        clippy::cast_sign_loss,
-                        reason = "tokens is in 1..=replay_per_sec"
-                    )]
-                    let budget = self.tokens as usize;
-                    max = max.min(budget.max(1));
-                }
-                let events = match spool.pending(class, None, max, self.settings.batch_bytes) {
-                    Ok(events) => events,
-                    Err(e) => {
-                        out.spool_error = Some(e.to_string());
-                        return out;
-                    }
-                };
-                if events.is_empty() {
-                    break;
-                }
-                // The server may commit then lose its reply. Persist the issued
-                // sequences and bytes before exposing them to the transport.
-                // This pump holds exclusive access to the spool until it returns.
-                if out.batches == 0
-                    && let Err(e) = spool.sync()
-                {
-                    out.spool_error = Some(e.to_string());
-                    return out;
-                }
-                let batch = Batch { class, events };
-                out.batches = out.batches.saturating_add(1);
-                let reply = match stop.as_deref_mut() {
-                    Some(signal) => uploader.upload_cancellable(&batch, signal),
-                    None => uploader.upload(&batch),
-                };
-                match reply {
-                    Ok(Ack::Nothing) => {
-                        // Try later rather than loop on it.
-                        out.offline = true;
-                        return out;
-                    }
-                    Ok(answer @ (Ack::UpTo(seq) | Ack::WithRejections { seq, .. })) => {
-                        let acked = batch.events.iter().filter(|r| r.seq <= seq).count();
-                        if acked == 0 {
-                            out.offline = true;
-                            return out;
-                        }
-                        if let Err(e) = spool.ack(class, seq) {
-                            out.spool_error = Some(e.to_string());
-                            return out;
-                        }
-                        let n = u64::try_from(acked).unwrap_or(u64::MAX);
-                        let rejected = match answer {
-                            Ack::WithRejections { rejected, .. } => rejected.min(n),
-                            _ => 0,
-                        };
-                        if rejected > 0 {
-                            *out.rejected.entry(class).or_default() += rejected;
-                        }
-                        *out.acked.entry(class).or_default() += n - rejected;
-                        if limited {
-                            #[expect(
-                                clippy::cast_precision_loss,
-                                reason = "a batch count is far below 2^53"
-                            )]
-                            let spent = acked as f64;
-                            self.tokens = (self.tokens - spent).max(0.0);
-                        }
-                    }
-                    Ok(Ack::Throttle { retry_after }) => {
-                        let wait = u64::try_from(retry_after.as_micros()).unwrap_or(u64::MAX);
-                        self.hold_until = now.saturating_add(wait);
-                        out.throttled = Some(retry_after);
-                        return out;
-                    }
-                    Err(_) => {
-                        out.offline = true;
-                        return out;
-                    }
-                }
+        let bulk_through = (!priority_only).then_some(u64::MAX);
+        while let Some(batch) = self.next_batch(spool, now, bulk_through, &mut out) {
+            let reply = uploader.upload(&batch);
+            if !self.finish_batch(spool, &batch, reply, now, &mut out) {
+                break;
             }
         }
         out
+    }
+
+    /// Snapshot one durable batch. The writer may append again while the
+    /// transport holds these owned bytes, so every handoff needs its own sync.
+    pub(super) fn next_batch(
+        &mut self,
+        spool: &mut dyn Spool,
+        now: u64,
+        bulk_through: Option<u64>,
+        out: &mut Pumped,
+    ) -> Option<Batch> {
+        if now < self.hold_until {
+            out.throttled = Some(Duration::from_micros(self.hold_until - now));
+            return None;
+        }
+        self.refill(now);
+        for class in Class::UPLOAD_ORDER {
+            if bulk_through.is_none() && !class.is_priority() {
+                continue;
+            }
+            let mut max = self.settings.batch_events.max(1);
+            if !class.is_priority() && self.settings.replay_per_sec > 0 {
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    clippy::cast_sign_loss,
+                    reason = "tokens are bounded by replay_per_sec"
+                )]
+                let budget = self.tokens as usize;
+                max = max.min(budget);
+                if max == 0 {
+                    continue;
+                }
+            }
+            let mut events = match spool.pending(class, None, max, self.settings.batch_bytes) {
+                Ok(events) if events.is_empty() => continue,
+                Ok(events) => events,
+                Err(e) => {
+                    out.spool_error = Some(e.to_string());
+                    return None;
+                }
+            };
+            if !class.is_priority()
+                && let Some(last) = bulk_through
+            {
+                events.truncate(events.partition_point(|r| r.seq <= last));
+                if events.is_empty() {
+                    continue;
+                }
+            }
+            if let Err(e) = spool.sync() {
+                out.spool_error = Some(e.to_string());
+                return None;
+            }
+            out.batches += 1;
+            return Some(Batch { class, events });
+        }
+        None
+    }
+
+    /// Apply only the handled prefix of this snapshot. A concurrently appended
+    /// record of the same class must never be acknowledged by an older reply.
+    pub(super) fn finish_batch(
+        &mut self,
+        spool: &mut dyn Spool,
+        batch: &Batch,
+        reply: Result<Ack, UploadError>,
+        now: u64,
+        out: &mut Pumped,
+    ) -> bool {
+        match reply {
+            Ok(answer @ (Ack::UpTo(seq) | Ack::WithRejections { seq, .. })) => {
+                let acked = batch.events.partition_point(|r| r.seq <= seq);
+                let Some(last) = batch.events[..acked].last() else {
+                    out.offline = true;
+                    return false;
+                };
+                if let Err(e) = spool.ack(batch.class, last.seq) {
+                    out.spool_error = Some(e.to_string());
+                    return false;
+                }
+                let n = u64::try_from(acked).unwrap_or(u64::MAX);
+                let rejected = match answer {
+                    Ack::WithRejections { rejected, .. } => rejected.min(n),
+                    _ => 0,
+                };
+                if rejected > 0 {
+                    *out.rejected.entry(batch.class).or_default() += rejected;
+                }
+                *out.acked.entry(batch.class).or_default() += n - rejected;
+                if !batch.class.is_priority() && self.settings.replay_per_sec > 0 {
+                    #[expect(
+                        clippy::cast_precision_loss,
+                        reason = "a batch count is far below 2^53"
+                    )]
+                    let spent = acked as f64;
+                    self.tokens = (self.tokens - spent).max(0.0);
+                }
+                true
+            }
+            Ok(Ack::Throttle { retry_after }) => {
+                let wait = u64::try_from(retry_after.as_micros()).unwrap_or(u64::MAX);
+                self.hold_until = now.saturating_add(wait);
+                out.throttled = Some(retry_after);
+                false
+            }
+            Ok(Ack::Nothing) | Err(_) => {
+                out.offline = true;
+                false
+            }
+        }
     }
 }
 

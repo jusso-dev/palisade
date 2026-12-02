@@ -81,6 +81,41 @@ fn a_partial_acknowledgement_resends_the_rest() {
 }
 
 #[test]
+fn late_ack_covers_only_the_snapshot_and_new_priority_goes_next() {
+    let mut spool = spool_with(&[(Class::Info, 1)]);
+    let mut delivery = Delivery::new(DeliverySettings::default());
+    let mut out = Pumped::default();
+    let first = delivery
+        .next_batch(&mut spool, 0, Some(0), &mut out)
+        .unwrap();
+    for (seq, class) in [(1, Class::Info), (2, Class::Blocked)] {
+        spool
+            .append(StoredRecord {
+                seq,
+                class,
+                ..first.events[0].clone()
+            })
+            .unwrap();
+    }
+    assert!(delivery.finish_batch(&mut spool, &first, Ok(Ack::UpTo(u64::MAX)), SEC, &mut out));
+    assert_eq!(pending(&mut spool), 2);
+    let priority = delivery
+        .next_batch(&mut spool, SEC, Some(0), &mut out)
+        .unwrap();
+    assert_eq!(priority.events[0].seq, 2);
+    assert!(delivery.finish_batch(&mut spool, &priority, Ok(Ack::UpTo(2)), SEC, &mut out));
+    assert!(
+        delivery
+            .next_batch(&mut spool, SEC, Some(0), &mut out)
+            .is_none()
+    );
+    let next = delivery
+        .next_batch(&mut spool, SEC, Some(2), &mut out)
+        .unwrap();
+    assert_eq!(next.events[0].seq, 1);
+}
+
+#[test]
 fn offline_and_failures_keep_everything() {
     let mut spool = spool_with(&[(Class::Security, 2)]);
     let uploader = RecordingUploader::default();
@@ -316,9 +351,9 @@ fn priority_delivery_leaves_normal_events_for_their_separate_timer() {
     let target = RecordingUploader::default();
     let mut delivery = Delivery::new(DeliverySettings::default());
     assert_eq!(target.normal_interval(), Duration::from_secs(30));
-    delivery.pump_classes(&mut spool, &target, 5 * SEC, true, None);
+    delivery.pump_classes(&mut spool, &target, 5 * SEC, true);
     assert_eq!(target.batches().len(), 1);
     assert_eq!(target.batches()[0].class, Class::Blocked);
-    delivery.pump_classes(&mut spool, &target, 30 * SEC, false, None);
+    delivery.pump_classes(&mut spool, &target, 30 * SEC, false);
     assert_eq!(target.batches()[1].class, Class::Allowed);
 }

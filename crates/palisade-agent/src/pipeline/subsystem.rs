@@ -4,10 +4,10 @@
 //! the installer restricts to SYSTEM; in memory elsewhere, and when that
 //! directory cannot be opened, which its health reports), then runs the
 //! [`Pipeline`] on a dedicated thread (ADR 0009: no blocking file I/O on
-//! the async workers). The thread drains the [`Intake`] queues, ticks the
-//! pipeline every [`TICK`] (so a batch is synced at least every 250 ms,
-//! #63), and pumps delivery through the [`Uploader`] every
-//! [`UPLOAD_INTERVAL`]. On stop it cancels network delivery, drains incoming
+//! the async workers). The thread drains the [`Intake`] queues and syncs
+//! the spool on the [`TICK`] budget. A blocking task sends one durable batch
+//! through the [`Uploader`] while the thread continues servicing intake.
+//! Priority delivery uses [`UPLOAD_INTERVAL`]. On stop it cancels delivery, drains incoming
 //! events, flushes aggregates, and syncs the spool for replay on the next run.
 //!
 //! Producers get an [`Intake`] from [`EventPipeline::intake`] when the
@@ -33,7 +33,9 @@ use super::seen_hashes::{
 };
 use super::spool::{SegmentSpool, Spool, SpoolLimits, SpoolStats, StateStatus};
 use super::storage::{FileStorage, MemoryStorage};
-use super::upload::{Delivery, DeliverySettings, OfflineUploader, Uploader};
+use super::upload::{
+    Ack, Batch, Delivery, DeliverySettings, OfflineUploader, Pumped, UploadError, Uploader,
+};
 use crate::clock::ClockJump;
 use crate::control::{HostEvent, SessionChange};
 use crate::image::MAX_LOGOFF_FLUSH_TIMEOUT;
@@ -42,8 +44,7 @@ use crate::subsystem::{
     BoxFuture, Criticality, Health, Subsystem, SubsystemContext, SubsystemError,
 };
 
-/// How often the pipeline ticks: the longest a non-priority batch waits
-/// for its sync.
+/// The sync budget for non-priority batches.
 pub const TICK: Duration = Duration::from_millis(250);
 /// Poll granularity on the worker thread so bounded VDI logoff flushes start
 /// promptly without delaying normal ticks.
@@ -515,12 +516,22 @@ struct FlushRequest {
     done: oneshot::Sender<LogoffFlushOutcome>,
 }
 
+/// Exactly one owned snapshot can be at the transport. Only the spool worker
+/// selects batches, applies acknowledgements and advances the chain.
+struct PendingUpload {
+    reply: mpsc::Receiver<(Batch, Result<Ack, UploadError>)>,
+    bulk_through: Option<u64>,
+}
+
 /// The worker thread's state.
 struct Worker<C> {
     clock: C,
     pipeline: Pipeline,
     outlet: Arc<Mutex<Outlet>>,
     delivery: Delivery,
+    runtime: tokio::runtime::Handle,
+    pending: Option<PendingUpload>,
+    last_tick: u64,
     uploader: Arc<dyn Uploader>,
     status: Arc<Mutex<Status>>,
     stop: tokio::sync::watch::Receiver<bool>,
@@ -538,10 +549,8 @@ struct Worker<C> {
 
 impl<C: Clock> Worker<C> {
     fn run(mut self) {
-        let mut last_tick = self.clock.monotonic().0;
         let mut last_upload = 0u64;
         let mut last_priority = 0u64;
-        let tick = u64::try_from(TICK.as_micros()).unwrap_or(u64::MAX);
         let priority_interval = u64::try_from(UPLOAD_INTERVAL.as_micros()).unwrap_or(u64::MAX);
         loop {
             let stopping = *self.stop.borrow() || self.stop.has_changed().is_err();
@@ -570,16 +579,7 @@ impl<C: Clock> Worker<C> {
             } else {
                 WORKER_POLL
             };
-            let next = self
-                .outlet
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .recv(wait);
-            if let Some(event) = next {
-                self.sync_owner();
-                self.pipeline
-                    .submit_captured(event, self.clock.monotonic().0);
-            } else if stopping {
+            if !self.receive_one(wait) && stopping {
                 break;
             }
             if stopping {
@@ -591,19 +591,26 @@ impl<C: Clock> Worker<C> {
                 self.flush_for_logoff(req);
             }
             let mono = self.clock.monotonic().0;
-            if mono.saturating_sub(last_tick) >= tick {
-                last_tick = mono;
-                self.tick(mono);
-            }
+            self.tick_if_due(mono);
             let full_interval =
                 u64::try_from(self.uploader.normal_interval().as_micros()).unwrap_or(u64::MAX);
             let normal_due = mono.saturating_sub(last_upload) >= full_interval;
-            if normal_due || mono.saturating_sub(last_priority) >= priority_interval {
-                last_priority = mono;
+            let priority_due = mono.saturating_sub(last_priority) >= priority_interval;
+            if normal_due || priority_due || self.pending.is_some() {
+                if normal_due || priority_due {
+                    last_priority = mono;
+                }
                 if normal_due {
                     last_upload = mono;
                 }
-                self.upload(mono, !normal_due);
+                // A normal interval opens a finite bulk backlog. Offers arriving
+                // during replay belong to the next interval. Priority stays live.
+                let bulk_through = if normal_due {
+                    self.pipeline.spool_mut().head().map(|(seq, _)| seq)
+                } else {
+                    self.pending.as_ref().and_then(|p| p.bulk_through)
+                };
+                self.upload(mono, bulk_through, None);
             }
         }
         let mono = self.clock.monotonic().0;
@@ -618,27 +625,46 @@ impl<C: Clock> Worker<C> {
         self.sync_owner();
         self.pipeline.flush(now_ts(&self.clock), mono);
         self.publish(None);
+        if let Some(pending) = self.pending {
+            // STOP cancels the request. Leave any unprocessed ACK for replay.
+            let _ = pending.reply.recv();
+        }
+    }
+
+    fn receive_one(&mut self, wait: Duration) -> bool {
+        let next = self
+            .outlet
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .recv(wait);
+        if let Some(event) = next {
+            self.sync_owner();
+            self.pipeline
+                .submit_captured(event, self.clock.monotonic().0);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn tick_if_due(&mut self, mono: u64) {
+        // Leave one receive poll within the batch sync budget.
+        let tick = u64::try_from((TICK - WORKER_POLL).as_micros()).unwrap_or(u64::MAX);
+        if mono.saturating_sub(self.last_tick) >= tick {
+            self.last_tick = mono;
+            self.tick(mono);
+        }
     }
 
     /// Drains queued events, syncs the spool, and uploads buffered events for a
     /// non-persistent VDI session logoff within the bounded `req.timeout`
     /// (at most 10 s) (#68).
-    fn flush_for_logoff(&mut self, mut req: FlushRequest) {
+    fn flush_for_logoff(&mut self, req: FlushRequest) {
         let budget = req.timeout.min(MAX_LOGOFF_FLUSH_TIMEOUT);
         let deadline = Instant::now() + budget;
         // 1. Drain everything currently queued in the intake channels.
-        loop {
-            let next = self
-                .outlet
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .recv(Duration::ZERO);
-            let Some(event) = next else {
-                break;
-            };
-            self.sync_owner();
-            self.pipeline
-                .submit_captured(event, self.clock.monotonic().0);
+        while Instant::now() < deadline && self.receive_one(Duration::ZERO) {
+            self.tick_if_due(self.clock.monotonic().0);
         }
         let refused = self
             .outlet
@@ -670,38 +696,23 @@ impl<C: Clock> Worker<C> {
                 break;
             }
             let mono = self.clock.monotonic().0;
-            let pumped = self.delivery.pump_classes(
-                self.pipeline.spool_mut(),
-                self.uploader.as_ref(),
-                mono,
-                false,
-                Some(&mut req.cancel),
-            );
-            flushed = flushed.saturating_add(pumped.acked.values().copied().sum::<u64>());
-            let rejected = pumped.rejected.values().copied().sum::<u64>();
-            if rejected > 0 {
-                let mut s = self.status.lock().unwrap_or_else(PoisonError::into_inner);
-                s.rejected = s.rejected.saturating_add(rejected);
-            }
-            if *req.cancel.borrow()
-                || req.cancel.has_changed().is_err()
-                || Instant::now() >= deadline
-            {
-                timed_out = self.pending_events() > 0;
-                break;
-            }
-            if pumped.offline || pumped.throttled.is_some() || pumped.spool_error.is_some() {
-                offline = true;
-                break;
-            }
-            if pumped.batches == 0 {
-                let remaining_time = deadline.saturating_duration_since(Instant::now());
-                if remaining_time.is_zero() {
+            let bulk_through = self.pipeline.spool_mut().head().map(|(seq, _)| seq);
+            if let Some(pumped) = self.upload(mono, bulk_through, Some(&req.cancel)) {
+                flushed = flushed.saturating_add(pumped.acked.values().copied().sum::<u64>());
+                if *req.cancel.borrow() || Instant::now() >= deadline {
                     timed_out = self.pending_events() > 0;
                     break;
                 }
-                std::thread::sleep(remaining_time.min(Duration::from_millis(10)));
+                if pumped.offline || pumped.throttled.is_some() || pumped.spool_error.is_some() {
+                    offline = true;
+                    break;
+                }
+                if self.pending_events() == 0 {
+                    break;
+                }
             }
+            self.receive_one(WORKER_POLL.min(deadline.saturating_duration_since(Instant::now())));
+            self.tick_if_due(self.clock.monotonic().0);
         }
         let outcome = LogoffFlushOutcome {
             flushed,
@@ -867,20 +878,61 @@ impl<C: Clock> Worker<C> {
         }
     }
 
-    fn upload(&mut self, mono: u64, priority_only: bool) {
-        let pumped = self.delivery.pump_classes(
-            self.pipeline.spool_mut(),
-            self.uploader.as_ref(),
-            mono,
-            priority_only,
-            Some(&mut self.stop),
-        );
-        let rejected = pumped.rejected.values().copied().sum::<u64>();
-        if rejected > 0 {
-            let mut s = self.status.lock().unwrap_or_else(PoisonError::into_inner);
-            s.rejected = s.rejected.saturating_add(rejected);
+    fn upload(
+        &mut self,
+        mono: u64,
+        bulk_through: Option<u64>,
+        cancel: Option<&watch::Receiver<bool>>,
+    ) -> Option<Pumped> {
+        let mut out = Pumped::default();
+        if let Some(pending) = &mut self.pending {
+            pending.bulk_through = bulk_through;
+            let reply = match pending.reply.try_recv() {
+                Ok(reply) => reply,
+                Err(mpsc::TryRecvError::Empty) => return None,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.pending = None;
+                    out.offline = true;
+                    self.publish(Some(true));
+                    return Some(out);
+                }
+            };
+            self.pending = None;
+            let (batch, reply) = reply;
+            if !self
+                .delivery
+                .finish_batch(self.pipeline.spool_mut(), &batch, reply, mono, &mut out)
+            {
+                self.publish(Some(out.offline));
+                return Some(out);
+            }
+            let rejected = out.rejected.values().copied().sum::<u64>();
+            if rejected > 0 {
+                let mut s = self.status.lock().unwrap_or_else(PoisonError::into_inner);
+                s.rejected = s.rejected.saturating_add(rejected);
+            }
         }
-        self.publish(Some(pumped.offline));
+        let cancel = cancel.unwrap_or(&self.stop);
+        if !*cancel.borrow()
+            && cancel.has_changed().is_ok()
+            && let Some(batch) =
+                self.delivery
+                    .next_batch(self.pipeline.spool_mut(), mono, bulk_through, &mut out)
+        {
+            let uploader = Arc::clone(&self.uploader);
+            let (tx, reply) = mpsc::sync_channel(1);
+            let mut cancel = cancel.clone();
+            self.runtime.spawn_blocking(move || {
+                let result = uploader.upload_cancellable(&batch, &mut cancel);
+                let _ = tx.send((batch, result));
+            });
+            self.pending = Some(PendingUpload {
+                reply,
+                bulk_through,
+            });
+        }
+        self.publish(Some(out.offline));
+        Some(out)
     }
 
     fn publish(&self, offline: Option<bool>) {
@@ -1008,6 +1060,9 @@ impl<C: Clock + Clone + Send + Sync + std::fmt::Debug + 'static> Subsystem for E
                 pipeline,
                 outlet,
                 delivery: Delivery::new(self.delivery),
+                runtime: tokio::runtime::Handle::current(),
+                pending: None,
+                last_tick: self.clock.monotonic().0,
                 uploader: Arc::clone(&self.uploader),
                 status: Arc::clone(&self.status),
                 stop: stopping.clone(),
@@ -1166,11 +1221,21 @@ mod tests {
         let dir =
             std::env::temp_dir().join(format!("palisade-pipeline-stop-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let pipeline = Arc::new(EventPipeline::new(clock, Some(dir.clone()), uploader));
+        let mut pipeline = EventPipeline::new(clock, Some(dir.clone()), uploader);
+        let (intake, outlet) = intake::channel(1, 1);
+        pipeline.intake = intake.with_uploader(Arc::clone(&pipeline.uploader));
+        pipeline.outlet = Arc::new(Mutex::new(outlet));
+        let pipeline = Arc::new(pipeline);
         let intake = pipeline.intake();
-        assert!(intake.offer(first));
+        let bulk = event(EventType::ProcessCreated, Outcome::Info, 1);
+        assert!(intake.offer(bulk.clone()));
+        assert!(!intake.offer(bulk), "full bulk queue refuses the offer");
+        assert!(
+            intake.offer(first.clone()),
+            "priority queue has its own capacity"
+        );
         let (ctx, stop) = crate::subsystem::test_context("event-pipeline");
-        let running = tokio::spawn(pipeline.run(ctx));
+        let running = tokio::spawn(Arc::clone(&pipeline).run(ctx));
         let (mut socket, _) = tokio::time::timeout(Duration::from_secs(10), listener.accept())
             .await
             .unwrap()
@@ -1181,8 +1246,21 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(&prefix, b"CONNECT ");
-        // This record is still queued behind the in-flight request when STOP arrives.
-        assert!(intake.offer(event(EventType::ProcessCreated, Outcome::Info, 1)));
+        // A new priority event and the queued bulk event reach the synced
+        // spool even while the proxy withholds its CONNECT response.
+        assert!(intake.offer(first));
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let (stats, spool) = pipeline.stats();
+                if spool.total_pending() == 4 && spool.unsynced == 0 {
+                    assert_eq!(stats.lost, 1);
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
         stop();
         tokio::time::timeout(crate::subsystem::DEFAULT_STOP_TIMEOUT, running)
             .await
@@ -1192,18 +1270,36 @@ mod tests {
 
         let (mut spool, recovered) =
             SegmentSpool::open(FileStorage::open(&dir).unwrap(), SpoolLimits::default()).unwrap();
-        assert_eq!(recovered.pending, 2);
+        assert_eq!(recovered.pending, 4);
         let backend = RecordingUploader::default();
         let mut delivery = Delivery::new(DeliverySettings::default());
         let replay = delivery.pump(&mut spool, &backend, 0);
-        assert_eq!(replay.acked.values().sum::<u64>(), 2);
+        assert_eq!(replay.acked.values().sum::<u64>(), 4);
         let mut seq: Vec<_> = backend
             .batches()
             .iter()
             .flat_map(|b| b.events.iter().map(|e| e.seq))
             .collect();
         seq.sort_unstable();
-        assert_eq!(seq, [0, 1]);
+        assert_eq!(seq, [0, 1, 2, 3]);
+        let batches = backend.batches();
+        assert_eq!(batches[0].class, super::super::segment::Class::Security);
+        let reports: Vec<_> = batches[0]
+            .events
+            .iter()
+            .map(|r| {
+                palisade_proto::events::Event::from_json(std::str::from_utf8(&r.payload).unwrap())
+                    .unwrap()
+            })
+            .filter(|e| e.event_type == EventType::AgentDropped)
+            .collect();
+        assert_eq!(reports.len(), 1);
+        let report = reports[0].agent.as_ref().unwrap();
+        assert_eq!(report.dropped_count, Some(1));
+        assert_eq!(
+            report.losses.as_slice()[0].reason,
+            palisade_proto::events::LossReason::QueueFull
+        );
         drop(spool);
         let (_, recovered) =
             SegmentSpool::open(FileStorage::open(&dir).unwrap(), SpoolLimits::default()).unwrap();
