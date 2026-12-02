@@ -362,6 +362,41 @@ impl CommsSubsystem {
         }
         ctx.mode = self.mode.clone();
         ctx.guard = self.guard.clone();
+        if let Some(running) =
+            palisade_proto::update::AgentVersion::running(env!("CARGO_PKG_VERSION"))
+        {
+            let mut mgr = crate::update::UpdateManager::new(
+                &self.config.data_dir,
+                identity.device,
+                running,
+                Arc::clone(&self.clock),
+            );
+            if let Ok(current_exe) = std::env::current_exe()
+                && let Some(dir) = current_exe.parent()
+            {
+                let helper_name = if cfg!(windows) {
+                    "palisade-updater.exe"
+                } else {
+                    "palisade-updater"
+                };
+                let helper_exe = dir.join(helper_name);
+                if helper_exe.is_file() {
+                    let pin = crate::update::PublisherPin::by_cn("Palisade Project");
+                    let commit_secs =
+                        u32::try_from(mgr.policy().commit_timeout.as_secs()).unwrap_or(600);
+                    mgr =
+                        mgr.with_installer(Box::new(crate::update::HelperLauncherInstaller::new(
+                            &self.config.data_dir,
+                            helper_exe,
+                            running,
+                            pin,
+                            commit_secs,
+                        )));
+                }
+            }
+            mgr.check_external_update_at_startup(self.now());
+            ctx.update = Some(mgr);
+        }
         if let Some(sink) = self.server_time.clone() {
             ctx.on_server_time = Some(Box::new(move |ts| sink(ts)));
         }

@@ -21,6 +21,10 @@ path = "src/bin/watchdog.rs"
 name = "palisade-session"
 path = "src/bin/session.rs"
 
+[[bin]]
+name = "palisade-updater"
+path = "src/bin/updater.rs"
+
 [features]
 # `--simulate`: the fake agent, built on the platform mocks in
 # `palisade-core`'s `test-util`. For development builds only; never in a

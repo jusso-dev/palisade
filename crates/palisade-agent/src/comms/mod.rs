@@ -431,6 +431,7 @@ fn context_with_environment(
         last_health_sent: None,
         force_full_health: false,
         role_detector: Arc::new(crate::profile::PlatformServerRoleDetector),
+        update: None,
     })
 }
 

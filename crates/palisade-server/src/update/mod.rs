@@ -2100,4 +2100,209 @@ mod tests {
             RolloutStatus::Halted { .. }
         ));
     }
+
+    #[test]
+    fn canary_ring_of_ten_promotes_when_healthy_and_halts_on_broken_build_rollback() {
+        let store = MemoryUpdateStore::default();
+        let mut signer = SoftwareSigner::new();
+        let kid = signer
+            .generate(
+                KeyPurpose::UpdateSigning,
+                SignatureAlgorithm::EcdsaP384Sha384,
+            )
+            .unwrap();
+        let root = UpdateRoot::new(1, 1, vec![signer.public_key(&kid).unwrap()]).unwrap();
+        store
+            .set_root(root.encode().unwrap(), &root.pointer().unwrap())
+            .unwrap();
+        let tenant = TenantId(uuid(10));
+        let canary_group = uuid(20);
+        let early_group = uuid(21);
+
+        // 1. Good release 0.2.0: 10 canary devices update, commit cleanly, soak, and promote to Early.
+        let (m_good, pkg_good) = sign_release(
+            &signer,
+            &kid,
+            "0.2.0",
+            "0.1.0",
+            Arch::X86_64,
+            b"msi-good-0.2.0",
+        );
+        store.publish_release(m_good, pkg_good, ts(10)).unwrap();
+        let good_rollout = uuid(30);
+        let mut group_rings = BTreeMap::new();
+        group_rings.insert(canary_group, RolloutRing::Canary);
+        group_rings.insert(early_group, RolloutRing::Early);
+        store
+            .create_rollout(
+                CreateRollout {
+                    id: good_rollout,
+                    tenant,
+                    target_version: "0.2.0".parse().unwrap(),
+                    arch: Arch::X86_64,
+                    schedule: RingSchedule {
+                        canary_percent: 0,
+                        early_percent: 25,
+                        broad_percent: 100,
+                    },
+                    health_gate: HealthGate {
+                        soak_hours: 1,
+                        min_succeeded: 10,
+                        max_failure_rate_bps: 500,
+                        halt_on_any_rollback: true,
+                    },
+                    throttle: ThrottlePolicy {
+                        max_concurrent_pct: 100,
+                        max_per_hour: 0,
+                        offer_reservation_ttl_secs: 3600,
+                    },
+                    group_rings: group_rings.clone(),
+                },
+                ts(20),
+            )
+            .unwrap();
+
+        for i in 1u8..=10 {
+            let dev = HostId(uuid(100 + i));
+            let offer = store
+                .offer_for_device(&DeviceOfferContext {
+                    tenant,
+                    device: dev,
+                    group: Some(canary_group),
+                    running_version: "0.1.0".parse().unwrap(),
+                    arch: Arch::X86_64,
+                    fleet_size: 100,
+                    now: ts(30 + i64::from(i)),
+                })
+                .unwrap()
+                .expect("canary device must receive offer");
+            assert_eq!(offer.rollout, good_rollout);
+            let outcome = store
+                .record_report(
+                    tenant,
+                    dev,
+                    &UpdateReport {
+                        version: "0.2.0".parse().unwrap(),
+                        state: UpdateState::Succeeded,
+                        reason: Some(Text::new("committed: total=4200ms").unwrap()),
+                    },
+                    ts(100 + i64::from(i)),
+                )
+                .unwrap();
+            assert!(outcome.recorded);
+            assert!(outcome.halted_reason.is_none());
+            assert_eq!(store.device_history(tenant, dev).unwrap().len(), 1);
+        }
+        // Before 1h soak finishes, still Soaking.
+        assert!(matches!(
+            store
+                .evaluate_promotion(tenant, good_rollout, ts(20 + 1800))
+                .unwrap(),
+            PromotionOutcome::Soaking { succeeded: 10, .. }
+        ));
+        // After 1h soak, promotes Canary -> Early!
+        assert_eq!(
+            store
+                .evaluate_promotion(tenant, good_rollout, ts(20 + 3600))
+                .unwrap(),
+            PromotionOutcome::Promoted {
+                ring: RolloutRing::Early,
+                percent: 25,
+            }
+        );
+
+        // 2. Broken release 0.3.0: canary device rolls back within commit timeout -> rollout halts immediately!
+        let (m_bad, pkg_bad) = sign_release(
+            &signer,
+            &kid,
+            "0.3.0",
+            "0.1.0",
+            Arch::X86_64,
+            b"msi-bad-0.3.0",
+        );
+        store.publish_release(m_bad, pkg_bad, ts(4000)).unwrap();
+        let bad_rollout = uuid(31);
+        store
+            .create_rollout(
+                CreateRollout {
+                    id: bad_rollout,
+                    tenant,
+                    target_version: "0.3.0".parse().unwrap(),
+                    arch: Arch::X86_64,
+                    schedule: RingSchedule {
+                        canary_percent: 0,
+                        early_percent: 25,
+                        broad_percent: 100,
+                    },
+                    health_gate: HealthGate {
+                        soak_hours: 1,
+                        min_succeeded: 10,
+                        max_failure_rate_bps: 500,
+                        halt_on_any_rollback: true,
+                    },
+                    throttle: ThrottlePolicy {
+                        max_concurrent_pct: 100,
+                        max_per_hour: 0,
+                        offer_reservation_ttl_secs: 3600,
+                    },
+                    group_rings,
+                },
+                ts(4010),
+            )
+            .unwrap();
+        let canary_dev = HostId(uuid(101));
+        let offer_bad = store
+            .offer_for_device(&DeviceOfferContext {
+                tenant,
+                device: canary_dev,
+                group: Some(canary_group),
+                running_version: "0.2.0".parse().unwrap(),
+                arch: Arch::X86_64,
+                fleet_size: 100,
+                now: ts(4020),
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(offer_bad.rollout, bad_rollout);
+        let rollback = store
+            .record_report(
+                tenant,
+                canary_dev,
+                &UpdateReport {
+                    version: "0.3.0".parse().unwrap(),
+                    state: UpdateState::RolledBack,
+                    reason: Some(Text::new("commit timed out: self-tests failed").unwrap()),
+                },
+                ts(4620),
+            )
+            .unwrap();
+        assert!(rollback.halted_reason.is_some());
+        assert!(matches!(
+            store.rollout(tenant, bad_rollout).unwrap().status,
+            RolloutStatus::Halted { .. }
+        ));
+        // Promotion is halted and no further devices receive offers.
+        assert!(matches!(
+            store
+                .evaluate_promotion(tenant, bad_rollout, ts(9000))
+                .unwrap(),
+            PromotionOutcome::NotActive {
+                status: RolloutStatus::Halted { .. }
+            }
+        ));
+        assert!(
+            store
+                .offer_for_device(&DeviceOfferContext {
+                    tenant,
+                    device: HostId(uuid(102)),
+                    group: Some(canary_group),
+                    running_version: "0.2.0".parse().unwrap(),
+                    arch: Arch::X86_64,
+                    fleet_size: 100,
+                    now: ts(4700),
+                })
+                .unwrap()
+                .is_none()
+        );
+    }
 }

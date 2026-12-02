@@ -211,6 +211,7 @@
     <Feature Id="Main" Title="Palisade" Level="1" AllowAbsent="no">
       <ComponentRef Id="InstallDirAcl" />
       <ComponentRef Id="Agent" />
+      <ComponentRef Id="Updater" />
 <?if $(var.Watchdog) = "yes" ?>
       <ComponentRef Id="Watchdog" />
 <?endif?>
@@ -273,6 +274,12 @@
       <!-- Stopped before files change, on install, upgrade and removal;
            started again once the new files are in place. -->
       <ServiceControl Name="PalisadeAgent" Start="install" Stop="both" Remove="uninstall" Wait="yes" />
+    </Component>
+
+    <!-- Standalone self-update helper (#66): copied to a SYSTEM-only temp folder
+         before applying an update so the MSI can replace installed binaries cleanly. -->
+    <Component Id="Updater" Directory="INSTALLFOLDER">
+      <File Id="UpdaterExe" Source="$(var.BinDir)\palisade-updater.exe" KeyPath="yes" />
     </Component>
 
     <!-- Recovery: restart after 1, 5 and 30 seconds (the owner's decision

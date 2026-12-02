@@ -603,6 +603,7 @@ fn settings() -> impl Strategy<Value = PolicySettings> {
                 inventory: None,
                 vdi: None,
                 logon_grace: None,
+                update: None,
                 script_control,
                 script_control_by_kind,
                 dll_control,

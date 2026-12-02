@@ -612,6 +612,7 @@ pub const INSTALLED_EXECUTABLES: &[(&str, bool)] = &[
     ("pal.exe", true),
     ("palisade-agent.exe", true),
     ("palisade-tray.exe", true),
+    ("palisade-updater.exe", true),
     ("palisade-watchdog.exe", false),
 ];
 

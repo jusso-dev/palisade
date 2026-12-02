@@ -831,6 +831,171 @@ impl Default for LogonGraceSettings {
     }
 }
 
+/// How the agent applies software updates (`update.mode`, #66).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum UpdateMode {
+    /// Never self-update.
+    Off,
+    /// Only install when an administrator explicitly requests an update for this device.
+    #[default]
+    Manual,
+    /// Follow staged rollouts automatically.
+    Auto,
+}
+
+/// Which release the device targets (`update.target`, #66).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum UpdateTarget {
+    /// Stay on a specific release version (`major.minor.patch`).
+    Pinned {
+        /// Exact `major.minor.patch` release version to keep or adopt.
+        #[schemars(length(min = 5, max = 32))]
+        pinned_version: String,
+    },
+    /// Track the latest release on the channel, optionally delaying adoption.
+    Latest {
+        /// Days after release publication before adopting (`0..=365`).
+        #[serde(default)]
+        #[schemars(range(max = ranges::UPDATE_ADOPTION_DELAY_MAX))]
+        adoption_delay_days: u16,
+    },
+    /// Stay `releases_behind` releases behind latest (N-1, N-2, ...).
+    NMinus {
+        /// Number of releases to stay behind latest (`1..=10`).
+        #[schemars(range(min = 1, max = ranges::UPDATE_RELEASES_BEHIND_MAX))]
+        releases_behind: u8,
+        /// Days after release publication before adopting (`0..=365`).
+        #[serde(default)]
+        #[schemars(range(max = ranges::UPDATE_ADOPTION_DELAY_MAX))]
+        adoption_delay_days: u16,
+    },
+}
+
+impl Default for UpdateTarget {
+    fn default() -> Self {
+        Self::Latest {
+            adoption_delay_days: 0,
+        }
+    }
+}
+
+/// A local-time maintenance window for updates (`update.window`, #66).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct UpdateWindow {
+    /// Days of the week when the window starts. At least one, each once.
+    #[schemars(length(min = 1, max = 7))]
+    pub days: Vec<crate::scope::Weekday>,
+    /// Start hour in local time (`0..=23`).
+    #[schemars(range(max = 23))]
+    pub start_hour: u8,
+    /// End hour in local time (`1..=24`); at or before `start_hour` wraps past midnight.
+    #[schemars(range(min = 1, max = 24))]
+    pub end_hour: u8,
+}
+
+impl UpdateWindow {
+    /// Whether this window has at least one unique weekday and valid hour bounds.
+    #[must_use]
+    pub fn valid(&self) -> bool {
+        if self.days.is_empty()
+            || self.days.len() > 7
+            || self.start_hour > 23
+            || !(1..=24).contains(&self.end_hour)
+        {
+            return false;
+        }
+        let mut seen = 0u8;
+        for day in &self.days {
+            let bit = 1u8 << (*day as u8);
+            if seen & bit != 0 {
+                return false;
+            }
+            seen |= bit;
+        }
+        true
+    }
+}
+
+/// How an update that requires a reboot handles restarts (`update.restart_policy`, #66).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum UpdateRestartPolicy {
+    /// Never trigger a reboot automatically.
+    #[default]
+    Never,
+    /// Prompt the signed-in user to reboot.
+    PromptUser,
+    /// Force a reboot inside the configured maintenance window.
+    ForceInWindow,
+}
+
+/// Signed per-group settings for agent self-update (`update.*`, #66).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct UpdateSettings {
+    /// Update mode (`off`, `manual`, `auto`). Defaults to `manual` (fail-closed).
+    pub mode: UpdateMode,
+    /// Target version policy (`pinned`, `latest`, `n_minus`).
+    pub target: UpdateTarget,
+    /// Allowed local-time maintenance windows. Empty means any time.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[schemars(length(max = ranges::UPDATE_WINDOWS_MAX))]
+    pub window: Vec<UpdateWindow>,
+    /// Maximum percentage of devices updating concurrently (`1..=100`).
+    #[schemars(range(min = 1, max = 100))]
+    pub max_concurrent_pct: u8,
+    /// Maximum devices updated per hour (`0` means unlimited).
+    pub max_per_hour: u32,
+    /// Whether policy permits server-authorised downgrades (still requires a verified unlock token).
+    pub allow_downgrade: bool,
+    /// Reboot handling when an update requires a restart.
+    pub restart_policy: UpdateRestartPolicy,
+    /// Require an authorised update/unlock token for externally initiated updates.
+    pub block_external_updates: bool,
+    /// Seconds the new version has to prove healthy before automatic rollback (`60..=3600`, default 600).
+    #[schemars(range(min = ranges::UPDATE_COMMIT_TIMEOUT_MIN, max = ranges::UPDATE_COMMIT_TIMEOUT_MAX))]
+    pub commit_timeout_secs: u32,
+    /// Minimum battery percentage required when not on mains power (`0..=100`, default 30).
+    #[schemars(range(max = 100))]
+    pub min_battery_pct: u8,
+}
+
+impl Default for UpdateSettings {
+    fn default() -> Self {
+        Self {
+            mode: UpdateMode::Manual,
+            target: UpdateTarget::default(),
+            window: Vec::new(),
+            max_concurrent_pct: 10,
+            max_per_hour: 100,
+            allow_downgrade: false,
+            restart_policy: UpdateRestartPolicy::Never,
+            block_external_updates: true,
+            commit_timeout_secs: ranges::UPDATE_COMMIT_TIMEOUT_DEFAULT,
+            min_battery_pct: 30,
+        }
+    }
+}
+
+impl UpdateSettings {
+    /// Whether `version` is a well-formed `major.minor.patch` release version.
+    #[must_use]
+    pub fn valid_release_version(version: &str) -> bool {
+        let mut parts = version.split('.');
+        let mut next = || {
+            let p = parts.next()?;
+            if p.is_empty() || p.len() > 9 || !p.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            p.parse::<u32>().ok()
+        };
+        next().is_some() && next().is_some() && next().is_some() && parts.next().is_none()
+    }
+}
+
 /// Settings that apply to the whole policy. Every field is optional in a
 /// document and has the default shown in the schema.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -866,6 +1031,9 @@ pub struct PolicySettings {
     /// Optional session logon grace settings for multi-session hosts (#68).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub logon_grace: Option<LogonGraceSettings>,
+    /// Optional agent self-update settings delivered in policy (#66).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub update: Option<UpdateSettings>,
     /// Control level for scripts of a kind not listed in `script_control_by_kind`.
     pub script_control: ControlLevel,
     /// Control level per script kind, overriding `script_control`.
@@ -1076,6 +1244,7 @@ impl Default for PolicySettings {
             inventory: None,
             vdi: None,
             logon_grace: None,
+            update: None,
             script_control: ControlLevel::Enforce,
             script_control_by_kind: BTreeMap::new(),
             dll_control: ControlLevel::Enforce,
@@ -1520,6 +1689,122 @@ mod comms_tests {
             assert!(
                 errs.iter().any(|e| e.path == path),
                 "missing {path}: {errs:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn update_settings_validate_targets_windows_and_bounds() {
+        use crate::scope::Weekday;
+
+        let mut doc = PolicyBuilder::new().build();
+        doc.policy.settings.update = Some(UpdateSettings {
+            mode: UpdateMode::Auto,
+            target: UpdateTarget::Pinned {
+                pinned_version: "1.2.3".into(),
+            },
+            window: vec![UpdateWindow {
+                days: vec![Weekday::Mon, Weekday::Wed, Weekday::Fri],
+                start_hour: 22,
+                end_hour: 4,
+            }],
+            max_concurrent_pct: 25,
+            max_per_hour: 50,
+            allow_downgrade: false,
+            restart_policy: UpdateRestartPolicy::ForceInWindow,
+            block_external_updates: true,
+            commit_timeout_secs: 600,
+            min_battery_pct: 40,
+        });
+        assert!(doc.clone().validate().is_ok());
+        // Bundle CBOR round-trip ensures every field and enum variant has a registered key.
+        let value = crate::bundle::serial::to_value(&doc).unwrap();
+        let encoded = crate::bundle::cbor::encode(&value).unwrap();
+        let decoded_value = crate::bundle::cbor::decode(&encoded).unwrap();
+        let decoded: crate::model::PolicyDocument =
+            crate::bundle::serial::from_value(decoded_value).unwrap();
+        assert_eq!(decoded.policy.settings.update, doc.policy.settings.update);
+
+        // NMinus and Latest round-trip too.
+        for (target, restart_policy) in [
+            (
+                UpdateTarget::Latest {
+                    adoption_delay_days: 7,
+                },
+                UpdateRestartPolicy::Never,
+            ),
+            (
+                UpdateTarget::NMinus {
+                    releases_behind: 1,
+                    adoption_delay_days: 14,
+                },
+                UpdateRestartPolicy::PromptUser,
+            ),
+        ] {
+            doc.policy.settings.update = Some(UpdateSettings {
+                mode: UpdateMode::Manual,
+                target,
+                restart_policy,
+                ..UpdateSettings::default()
+            });
+            assert!(doc.clone().validate().is_ok());
+            let value = crate::bundle::serial::to_value(&doc).unwrap();
+            let encoded = crate::bundle::cbor::encode(&value).unwrap();
+            let decoded_value = crate::bundle::cbor::decode(&encoded).unwrap();
+            let decoded: crate::model::PolicyDocument =
+                crate::bundle::serial::from_value(decoded_value).unwrap();
+            assert_eq!(decoded.policy.settings.update, doc.policy.settings.update);
+        }
+
+        // Invalid values fail validation at their exact JSON pointers.
+        doc.policy.settings.update = Some(UpdateSettings {
+            mode: UpdateMode::Off,
+            target: UpdateTarget::Pinned {
+                pinned_version: "1.2.3-rc1".into(),
+            },
+            window: vec![UpdateWindow {
+                days: vec![Weekday::Mon, Weekday::Mon],
+                start_hour: 24,
+                end_hour: 0,
+            }],
+            max_concurrent_pct: 0,
+            max_per_hour: 0,
+            allow_downgrade: true,
+            restart_policy: UpdateRestartPolicy::Never,
+            block_external_updates: false,
+            commit_timeout_secs: 30,
+            min_battery_pct: 101,
+        });
+        let errors = doc.clone().validate().unwrap_err();
+        for field in [
+            "window/0",
+            "target/pinned_version",
+            "max_concurrent_pct",
+            "commit_timeout_secs",
+            "min_battery_pct",
+        ] {
+            assert!(
+                errors
+                    .iter()
+                    .any(|e| e.path == format!("/policy/settings/update/{field}")),
+                "{field}: {errors:?}"
+            );
+        }
+
+        doc.policy.settings.update = Some(UpdateSettings {
+            target: UpdateTarget::NMinus {
+                releases_behind: 0,
+                adoption_delay_days: 366,
+            },
+            ..UpdateSettings::default()
+        });
+        let errors = doc.validate().unwrap_err();
+        for field in ["target/releases_behind", "target/adoption_delay_days"] {
+            assert!(
+                errors
+                    .iter()
+                    .any(|e| e.path == format!("/policy/settings/update/{field}")),
+                "{field}: {errors:?}"
             );
         }
     }

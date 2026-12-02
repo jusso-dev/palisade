@@ -239,6 +239,11 @@ struct State {
     release_command: Option<Vec<u8>>,
     /// Ask the agent for a full health resync on the next check-in reply (#67).
     resync_health: bool,
+    /// Optional update offer + artefacts served over `/v1/update/*` (#66).
+    update_offer: Option<palisade_proto::update::UpdateOffer>,
+    update_root: Option<Vec<u8>>,
+    update_manifest: Option<Vec<u8>>,
+    update_package: Option<Vec<u8>>,
 }
 
 struct Server {
@@ -427,7 +432,7 @@ impl Server {
                     next_checkin_s: s.suggested_interval_s.unwrap_or(10),
                     commands: BoundedVec::new(commands).unwrap(),
                     revoked_unlock_nonces,
-                    update_offer: None,
+                    update_offer: s.update_offer.clone(),
                     revocation_version: 0,
                     quarantined: false,
                     cli_lockout_reset_id,
@@ -576,6 +581,43 @@ impl Server {
                     return problem(403, ErrorCode::DeviceRejected);
                 }
                 self.repo(l, body)
+            }
+            l if l.starts_with("GET /v1/update/root ") => {
+                if !self.known(cert) {
+                    return problem(403, ErrorCode::DeviceRejected);
+                }
+                match &self.state.lock().unwrap().update_root {
+                    Some(b) => (200, "application/json", b.clone()),
+                    None => problem(404, ErrorCode::NotFound),
+                }
+            }
+            l if l.starts_with("GET /v1/update/manifest") => {
+                if !self.known(cert) {
+                    return problem(403, ErrorCode::DeviceRejected);
+                }
+                match &self.state.lock().unwrap().update_manifest {
+                    Some(b) => (200, "application/json", b.clone()),
+                    None => problem(404, ErrorCode::NotFound),
+                }
+            }
+            l if l.starts_with("GET /v1/update/package") => {
+                if !self.known(cert) {
+                    return problem(403, ErrorCode::DeviceRejected);
+                }
+                let offset = l
+                    .split("offset=")
+                    .nth(1)
+                    .and_then(|s| s.split(&['&', ' '][..]).next())
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .unwrap_or(0);
+                match &self.state.lock().unwrap().update_package {
+                    Some(b) => (
+                        200,
+                        "application/octet-stream",
+                        b.get(offset..).unwrap_or_default().to_vec(),
+                    ),
+                    None => problem(404, ErrorCode::NotFound),
+                }
             }
             _ => problem(404, ErrorCode::NotFound),
         }
@@ -2743,5 +2785,182 @@ async fn enrolment_and_checkin_report_detected_server_roles() {
         .clone()
         .unwrap();
     assert_eq!(checkin.server_roles.as_slice(), expected.as_slice());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn check_in_delivers_update_policy_consumes_offer_and_reports_result_over_mtls() {
+    use palisade_proto::update::{
+        AgentVersion, Arch, Channel, PackageDigests, SignedManifest, UpdateManifest, UpdateOffer,
+        UpdateRoot, UpdateState,
+    };
+
+    struct AcceptVerifier;
+    impl crate::update::PackageVerifier for AcceptVerifier {
+        fn verify_package(
+            &self,
+            _path: &std::path::Path,
+            _pin: &crate::update::PublisherPin,
+        ) -> Result<crate::update::VerifiedPackage, crate::update::PackageSignatureError> {
+            Ok(crate::update::VerifiedPackage {
+                publisher_cn: "Palisade Project".into(),
+                signer_spki_sha256: "a".repeat(64),
+                os_verified: false,
+            })
+        }
+    }
+
+    struct RecordingInstaller(Arc<Mutex<Vec<AgentVersion>>>);
+    impl crate::update::Installer for RecordingInstaller {
+        fn install(&mut self, m: &UpdateManifest) -> Result<(), String> {
+            self.0.lock().unwrap().push(m.version);
+            Ok(())
+        }
+        fn roll_back(&mut self) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    let env = start("ABCDEFGHJKMN").await;
+    let dir = data_dir("checkin-update");
+    let config = CommsConfig {
+        data_dir: dir.clone(),
+        enrol: Some(enrol_config(&env, "ABCDEFGHJKMN", env.server.pki.pin())),
+        proxy: None,
+        no_proxy: Vec::new(),
+    };
+    let (identity, store) = load_or_enrol(
+        &config,
+        Box::new(MemoryProtector::new().unwrap()),
+        device_facts("update-host").unwrap(),
+        now(),
+    )
+    .await
+    .unwrap();
+    let (_, initial_trust) = anchor_of(&identity, now()).unwrap();
+
+    // Sign an update root and publish a newer trust set pointing to it.
+    let mut update_signer = SoftwareSigner::new();
+    let ukid = update_signer
+        .generate(
+            KeyPurpose::UpdateSigning,
+            SignatureAlgorithm::EcdsaP384Sha384,
+        )
+        .unwrap();
+    let update_root =
+        UpdateRoot::new(1, 1, vec![update_signer.public_key(&ukid).unwrap()]).unwrap();
+    let update_root_bytes = update_root.encode().unwrap();
+    let pointer = update_root.pointer().unwrap();
+
+    let package_bytes = b"verified-msi-package-bytes-for-checkin-test".to_vec();
+    let digests = PackageDigests::of(&package_bytes);
+    let manifest = UpdateManifest {
+        manifest_version: 1,
+        version: "0.2.0".parse().unwrap(),
+        channel: Channel::Stable,
+        arch: Arch::X86_64,
+        min_from_version: "0.1.0".parse().unwrap(),
+        requires_reboot: false,
+        sha256: digests.sha256,
+        sha512: digests.sha512,
+        size: digests.size,
+        release_notes_url: None,
+        issued_at: now(),
+        expires_at: Timestamp::from_unix_micros(now().unix_micros() + 86_400 * 1_000_000).unwrap(),
+    };
+    let signed_manifest = SignedManifest::sign(&manifest, &update_signer, &[ukid]).unwrap();
+
+    // Attach update root pointer into our shared trust handle and publish signed Auto update policy.
+    let mut trust_with_pointer = initial_trust;
+    trust_with_pointer.set_update_root(pointer);
+    let trust = Arc::new(ArcSwap::new(Arc::new(trust_with_pointer)));
+    let cache = cache(&dir, trust.clone());
+    let (hash, envelope) = policy_envelope_for(
+        &env.server.pki,
+        5,
+        palisade_policy::bundle::TargetScope::Device(uuid(DEVICE)),
+        |s| {
+            s.update = Some(palisade_policy::model::UpdateSettings {
+                mode: palisade_policy::model::UpdateMode::Auto,
+                ..Default::default()
+            });
+        },
+    );
+    {
+        let mut st = env.server.state.lock().unwrap();
+        st.policy = Some((5, hash, envelope));
+        st.update_root = Some(update_root_bytes);
+        st.update_manifest = Some(signed_manifest.encode().unwrap());
+        st.update_package = Some(package_bytes);
+        st.update_offer = Some(UpdateOffer {
+            version: "0.2.0".parse().unwrap(),
+            rollout: uuid("019a0000-0000-7000-8000-00000000f001"),
+            percent: 100,
+        });
+    }
+
+    let mut ctx = context(
+        &identity,
+        store,
+        &config,
+        Some(trust),
+        Some(cache.clone()),
+        now(),
+    )
+    .unwrap();
+    // Re-publish the trust set carrying the update-root pointer after `context()`
+    // initialised `trust` from the enrolled identity's original trust set.
+    let mut trust_with_pointer = (*ctx.trust.load_full()).clone();
+    trust_with_pointer.set_update_root(pointer);
+    ctx.trust.store(Arc::new(trust_with_pointer));
+    let installed = Arc::new(Mutex::new(Vec::new()));
+    struct FixedClock(i64);
+    impl palisade_core::platform::Clock for FixedClock {
+        fn now_utc(&self) -> palisade_core::platform::UtcTime {
+            palisade_core::platform::UtcTime(self.0)
+        }
+        fn monotonic(&self) -> palisade_core::platform::MonotonicTime {
+            palisade_core::platform::MonotonicTime(1_000)
+        }
+    }
+    let clock = Arc::new(FixedClock(now().unix_micros()));
+    let mgr =
+        crate::update::UpdateManager::new(&dir, identity.device, "0.1.0".parse().unwrap(), clock)
+            .with_arch(Some(Arch::X86_64))
+            .with_verifier(Box::new(AcceptVerifier))
+            .with_installer(Box::new(RecordingInstaller(Arc::clone(&installed))));
+    ctx.update = Some(mgr);
+
+    // Round 1: sends `arch = Some(X86_64)`, activates signed policy with `update.mode = auto`,
+    // receives `UpdateOffer(0.2.0)`, downloads + verifies + invokes installer, queues `Installing`.
+    let r1 = ctx.round(now()).await;
+    assert!(
+        matches!(
+            r1,
+            Round::Ok {
+                policy_updated: true,
+                ..
+            }
+        ),
+        "{r1:?}"
+    );
+    assert_eq!(
+        *installed.lock().unwrap(),
+        vec!["0.2.0".parse::<AgentVersion>().unwrap()]
+    );
+
+    // Round 2: sends `update_report = Some(Installing)` to the server and clears pending report!
+    let r2 = ctx.round(now()).await;
+    assert!(matches!(r2, Round::Ok { .. }), "{r2:?}");
+    let check_ins = env.server.state.lock().unwrap().check_ins.clone();
+    assert_eq!(check_ins.len(), 2);
+    assert_eq!(check_ins[0].arch, Some(Arch::X86_64));
+    assert!(check_ins[0].update_report.is_none());
+    let report = check_ins[1]
+        .update_report
+        .as_ref()
+        .expect("second check-in must report update state");
+    assert_eq!(report.version, "0.2.0".parse().unwrap());
+    assert_eq!(report.state, UpdateState::Installing);
     let _ = std::fs::remove_dir_all(&dir);
 }

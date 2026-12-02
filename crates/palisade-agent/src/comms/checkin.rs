@@ -185,6 +185,9 @@ pub struct CheckInContext {
     pub(super) force_full_health: bool,
     /// Detects installed Windows Server roles to report on check-in (#68).
     pub role_detector: Arc<dyn crate::profile::ServerRoleDetector>,
+    /// Agent self-update coordinator (#66): processes check-in `UpdateOffer`s,
+    /// applies signed `update.*` policy settings, and reports `UpdateReport`s.
+    pub update: Option<crate::update::UpdateManager>,
 }
 
 /// Whether the primary connection is cellular, which is the only metered
@@ -222,6 +225,25 @@ impl CheckInContext {
                 .policy
                 .settings
                 .comms
+                .clone()
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn update_settings(&self) -> Option<palisade_policy::model::UpdateSettings> {
+        let current = self.cache.as_ref()?.current();
+        if matches!(
+            current.load(),
+            Load::Active { signed: true, .. } | Load::Previous(_)
+        ) {
+            current
+                .policy()
+                .policy()
+                .document()
+                .policy
+                .settings
+                .update
                 .clone()
         } else {
             None
@@ -443,11 +465,14 @@ impl CheckInContext {
             health_version,
             health_delta,
             confirmed_unlock_revocations,
-            // Leave `arch` unset until check-in consumes `update_offer` and sends
-            // `update_report`, so the server does not reserve rollout capacity for
-            // agents that cannot yet act on offers (#66).
-            arch: None,
-            update_report: None,
+            arch: self
+                .update
+                .as_ref()
+                .and_then(crate::update::UpdateManager::arch),
+            update_report: self
+                .update
+                .as_ref()
+                .and_then(crate::update::UpdateManager::pending_report),
             smbios_uuid: None,
             macs: BoundedVec::default(),
             confirmed_cli_lockout_reset: self.pending_cli_lockout_reset_ack,
@@ -503,6 +528,10 @@ impl CheckInContext {
         let sent_revocations = self.pending_revocations_to_send();
         let sent_lockout_reset = self.pending_cli_lockout_reset_ack;
         let sent_release_nonce = self.pending_release_nonce_ack;
+        let sent_update_report = self
+            .update
+            .as_ref()
+            .and_then(crate::update::UpdateManager::pending_report);
         let Some((report_msg, next_health_state)) =
             self.report(now, minimal, paused, &sent_revocations)
         else {
@@ -703,6 +732,21 @@ impl CheckInContext {
             .inventory
             .as_ref()
             .is_some_and(InventorySync::has_pending_pull);
+        let update_settings = self.update_settings();
+        if let Some(mut update) = self.update.take() {
+            update.on_checkin_succeeded(reply.server_time, sent_update_report.as_ref());
+            if self.cache.is_some() {
+                update.apply_policy(update_settings.as_ref());
+            }
+            if !paused && let Some(offer) = &reply.update_offer {
+                let transport = crate::update::ClientUpdateTransport(self.client.clone());
+                let pointer = self.trust.load().update_root();
+                update
+                    .handle_offer(offer, &transport, pointer, reply.server_time)
+                    .await;
+            }
+            self.update = Some(update);
+        }
         if !paused {
             let identity_due = due(
                 self.last_identity_sync,

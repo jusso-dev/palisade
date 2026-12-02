@@ -52,7 +52,8 @@ pub use settings::{
     CommsSettings, ControlLevel, EndpointMode, EventFieldPredicate, EventFilterExpr, EventFilterOp,
     EventSettings, FileUploadSettings, GroupResolutionOffline, InventorySettings,
     LogonGraceSettings, MeteredPolicy, PolicySettings, TamperLevel, TamperSettings, TimeZoneBasis,
-    UiSettings, UninstallSettings, VdiIdentityMode, VdiSettings,
+    UiSettings, UninstallSettings, UpdateMode, UpdateRestartPolicy, UpdateSettings, UpdateTarget,
+    UpdateWindow, VdiIdentityMode, VdiSettings,
 };
 pub use tree::{
     Cadence, CostClass, Criterion, Field, FieldClass, MAX_KEY_BITS, MAX_SIGNATURE_INDEX, Match,
