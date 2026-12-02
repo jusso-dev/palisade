@@ -347,6 +347,7 @@ fn context_with_environment(
             )
         }),
         inventory: None,
+        pending_inventory_pull: None,
         inventory_worker: None,
         last_identity_sync: None,
         last_inventory_sync: None,

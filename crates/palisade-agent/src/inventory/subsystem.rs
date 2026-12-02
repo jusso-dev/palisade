@@ -22,13 +22,22 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use palisade_core::platform::{Clock, MonotonicTime, UtcTime};
+use palisade_core::platform::{Clock, MonotonicTime, SoftwareInventoryReader, UtcTime};
 use palisade_fileid::identity::ContentReadBudget;
 
-use super::engine::{Engine, Identifier, PollOutcome, Throttle, VolumeSource};
-use super::entry::Discovery;
-use super::scope::{InventoryScope, ScanPriority};
+use super::consistency::{
+    ConsistencyOptions, ConsistencySchedule, age_entries, run_consistency_check,
+};
+use super::engine::{
+    CatalogChangeSink, Engine, Identifier, PollOutcome, Throttle, VolumeSource,
+    record_execution_by_path, record_writer_by_path,
+};
+use super::entry::{Discovery, WriterProcess};
+use super::scope::{InventoryScope, ScanPriority, VolumeScope};
+use super::software::SoftwareInventory;
 use super::store::{InventoryStore, MemoryStore};
+use super::watch::DirectoryWatcher;
+use crate::control::{HostEvent, VolumeChange, drive_letters_from_mask};
 use crate::perf::exclusions::Exclusions;
 use crate::perf::throttle::{BudgetThrottle, Meter, Metered, SharedDecision};
 use crate::platform::SystemClock;
@@ -47,12 +56,27 @@ pub struct Volume {
     pub source: Box<dyn VolumeSource + Send>,
     /// Identifies its files.
     pub identifier: Box<dyn Identifier + Send>,
+    /// Optional incremental directory watcher for volumes without a USN
+    /// journal (FAT, exFAT, UNC network shares, #60).
+    pub watcher: Option<Box<dyn DirectoryWatcher>>,
+    /// Logical drive letter (e.g. `'E'`), used to match arrival/removal events.
+    pub drive_letter: Option<char>,
+    /// Discovery label applied on this volume's initial scan (`InitialScan` or
+    /// `Removable`).
+    pub initial_discovery: Discovery,
 }
 
 /// Lists the volumes in scope. Called on the blocking thread.
 pub trait VolumeProvider: Send + Sync + 'static {
     /// The volumes to inventory now.
     fn volumes(&self, scope: &InventoryScope) -> Vec<Volume>;
+
+    /// Opens one volume by its root path (e.g. `E:\`) when a removable volume
+    /// arrives via `DEVICEEVENT` (#56, #60). Returns `None` if unavailable or
+    /// not in scope.
+    fn volume_for_root(&self, _root: &str, _scope: &InventoryScope) -> Option<Volume> {
+        None
+    }
 }
 
 /// No volumes: the provider on platforms without a file-system backend.
@@ -128,6 +152,10 @@ pub struct InventorySubsystem {
     health: Arc<Mutex<Health>>,
     baseline_complete: Arc<AtomicBool>,
     budget: Option<Budget>,
+    software_reader: Option<Arc<dyn SoftwareInventoryReader>>,
+    catalog_sink: Option<Arc<dyn CatalogChangeSink>>,
+    pending_consistency: Arc<Mutex<Option<ConsistencyOptions>>>,
+    pending_volume_events: Arc<Mutex<Vec<VolumeChange>>>,
 }
 
 /// The resource budget a scan follows (#65, #446).
@@ -162,7 +190,54 @@ impl InventorySubsystem {
             health: Arc::new(Mutex::new(Health::Degraded("Baseline: not started".into()))),
             baseline_complete: Arc::new(AtomicBool::new(false)),
             budget: None,
+            software_reader: None,
+            catalog_sink: None,
+            pending_consistency: Arc::new(Mutex::new(None)),
+            pending_volume_events: Arc::new(Mutex::new(Vec::new())),
         }
+    }
+
+    /// Attaches an installed-software inventory reader (#60).
+    #[must_use]
+    pub fn with_software_reader(mut self, reader: Arc<dyn SoftwareInventoryReader>) -> Self {
+        self.software_reader = Some(reader);
+        self
+    }
+
+    /// Forwards catalog-directory changes to `sink` (#51, #60).
+    #[must_use]
+    pub fn with_catalog_sink(mut self, sink: Arc<dyn CatalogChangeSink>) -> Self {
+        self.catalog_sink = Some(sink);
+        self
+    }
+
+    /// Schedules an on-demand consistency check with `options` on the next tick (#60).
+    pub fn request_consistency_check(&self, options: ConsistencyOptions) {
+        *self
+            .pending_consistency
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(options);
+    }
+
+    /// Enqueues a volume arrival or removal notification (#56, #60).
+    pub fn notify_volume_change(&self, change: VolumeChange) {
+        self.pending_volume_events
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(change);
+    }
+
+    /// Joins an execution event (#59) by path onto matching inventory entries.
+    pub fn record_execution(&self, path: &str, at: UtcTime) -> usize {
+        let mut store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
+        record_execution_by_path(&mut *store, path, at).unwrap_or(0)
+    }
+
+    /// Joins a Kernel-File ETW writer process (#59, #60) by path onto matching
+    /// inventory entries.
+    pub fn record_writer(&self, path: &str, writer: &WriterProcess) -> usize {
+        let mut store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
+        record_writer_by_path(&mut *store, path, writer).unwrap_or(0)
     }
 
     /// Runs the scans under the resource budgets (#65): the governor's
@@ -213,7 +288,8 @@ impl InventorySubsystem {
             let mut this = Self::new(
                 InventoryScope::default(),
                 Arc::new(super::windows::FixedVolumes),
-            );
+            )
+            .with_software_reader(Arc::new(super::software::WindowsSoftwareInventoryReader));
             this.expect_volumes = true;
             let opened = crate::comms::data_dir(|name| std::env::var(name).ok()).and_then(|dir| {
                 let dir = dir.join("inventory");
@@ -322,22 +398,115 @@ struct Worker {
     engines: Vec<Engine>,
     baseline_done: Vec<bool>,
     last_rescan: Vec<Option<MonotonicTime>>,
+    consistency: ConsistencySchedule,
+    software: SoftwareInventory,
+    software_reader: Option<Arc<dyn SoftwareInventoryReader>>,
+    catalog_sink: Option<Arc<dyn CatalogChangeSink>>,
 }
 
 impl Worker {
+    #[cfg(test)]
     fn new(scope: &InventoryScope, volumes: Vec<Volume>) -> Self {
+        Self::with_hooks(scope, volumes, None, None)
+    }
+
+    fn with_hooks(
+        scope: &InventoryScope,
+        volumes: Vec<Volume>,
+        software_reader: Option<Arc<dyn SoftwareInventoryReader>>,
+        catalog_sink: Option<Arc<dyn CatalogChangeSink>>,
+    ) -> Self {
         let n = volumes.len();
+        let engines = (0..n)
+            .map(|_| {
+                let mut e = Engine::new(scope);
+                e.set_catalog_sink(catalog_sink.clone());
+                e
+            })
+            .collect();
         Self {
             scope: scope.clone(),
-            engines: (0..n).map(|_| Engine::new(scope)).collect(),
+            engines,
             volumes,
             baseline_done: vec![false; n],
             last_rescan: vec![None; n],
+            consistency: ConsistencySchedule::from_days(scope.consistency_check_interval_days),
+            software: SoftwareInventory::new(),
+            software_reader,
+            catalog_sink,
         }
     }
 
-    /// One pass over every volume: poll its journal, scan it if needed,
-    /// purge old deletions. Returns the health to report.
+    fn add_volume(&mut self, volume: Volume) {
+        let serial = volume.source.serial();
+        if self.volumes.iter().any(|v| v.source.serial() == serial) {
+            return;
+        }
+        let mut engine = Engine::new(&self.scope);
+        engine.set_catalog_sink(self.catalog_sink.clone());
+        self.volumes.push(volume);
+        self.engines.push(engine);
+        self.baseline_done.push(false);
+        self.last_rescan.push(None);
+    }
+
+    fn remove_drive(&mut self, letter: char) {
+        let upper = letter.to_ascii_uppercase();
+        let mut idx = 0;
+        while idx < self.volumes.len() {
+            let matches = self.volumes[idx]
+                .drive_letter
+                .is_some_and(|c| c.to_ascii_uppercase() == upper);
+            if matches {
+                self.volumes.remove(idx);
+                self.engines.remove(idx);
+                self.baseline_done.remove(idx);
+                self.last_rescan.remove(idx);
+            } else {
+                idx += 1;
+            }
+        }
+    }
+
+    fn apply_volume_change(
+        &mut self,
+        change: VolumeChange,
+        provider: &dyn VolumeProvider,
+        meter: Option<&Arc<Meter>>,
+    ) {
+        match change {
+            VolumeChange::Arrival { drive_mask } => {
+                let allow_removable = self.scope.removable_scan_on_arrival
+                    || self.scope.volumes == VolumeScope::AllFixedAndRemovable;
+                if !allow_removable {
+                    return;
+                }
+                for letter in drive_letters_from_mask(drive_mask) {
+                    let root = format!(r"{letter}:\");
+                    if let Some(mut volume) = provider.volume_for_root(&root, &self.scope) {
+                        volume.drive_letter = Some(letter);
+                        volume.initial_discovery = Discovery::Removable;
+                        if let Some(m) = meter {
+                            let inner =
+                                std::mem::replace(&mut volume.identifier, Box::new(Unidentified));
+                            volume.identifier = Box::new(Metered::new(inner, Arc::clone(m)));
+                        }
+                        self.add_volume(volume);
+                    }
+                }
+            }
+            VolumeChange::Removal { drive_mask } => {
+                for letter in drive_letters_from_mask(drive_mask) {
+                    self.remove_drive(letter);
+                }
+            }
+        }
+    }
+
+    /// One pass over every volume: poll its journal or directory watcher,
+    /// scan it if needed, run scheduled or on-demand consistency checks,
+    /// refresh software inventory, age inactive entries, and purge old
+    /// deletions. Returns the health to report.
     fn tick(
         &mut self,
         store: &mut dyn InventoryStore,
@@ -366,11 +535,46 @@ impl Worker {
                 .copied()
                 .flatten()
                 .is_none_or(|t| clock.monotonic().0.saturating_sub(t.0) >= rescan_micros);
+            let initial_discovery = v.initial_discovery;
             let scan = match outcome {
-                Ok(PollOutcome::NeedsScan) => Some(Discovery::InitialScan),
-                Ok(PollOutcome::NoJournal) if !done => Some(Discovery::InitialScan),
-                Ok(PollOutcome::NoJournal) if rescan_due => Some(Discovery::Rescan),
-                Ok(PollOutcome::NoJournal) => None,
+                Ok(PollOutcome::NeedsScan) => Some(initial_discovery),
+                Ok(PollOutcome::NoJournal) if !done => Some(initial_discovery),
+                Ok(PollOutcome::NoJournal) => {
+                    // Poll the non-USN DirectoryWatcher on every tick; fall back
+                    // to a periodic rescan if rescan_due or on watcher overflow.
+                    let mut trigger_rescan = rescan_due;
+                    if let Some(watcher) = v.watcher.as_mut() {
+                        match engine.poll_watcher(
+                            watcher.as_mut(),
+                            v.source.as_mut(),
+                            store,
+                            v.identifier.as_mut(),
+                            throttle,
+                            &now,
+                        ) {
+                            Ok(PollOutcome::Reconciled(r)) => {
+                                mark(
+                                    &mut self.baseline_done,
+                                    &mut self.last_rescan,
+                                    i,
+                                    r.complete,
+                                    clock,
+                                );
+                                trigger_rescan = false;
+                            }
+                            Ok(_) => {}
+                            Err(e) => {
+                                tracing::warn!(
+                                    volume = serial,
+                                    error = %e,
+                                    "directory watcher poll failed"
+                                );
+                                failure = Some(e.to_string());
+                            }
+                        }
+                    }
+                    trigger_rescan.then_some(Discovery::Rescan)
+                }
                 Ok(PollOutcome::Reconciled(r)) => {
                     tracing::warn!(
                         volume = serial,
@@ -417,6 +621,7 @@ impl Worker {
                             volume = serial,
                             listed = r.listed,
                             added = r.added,
+                            suppressed_os_vendor = r.suppressed_os_vendor,
                             complete = r.complete,
                             "inventory scan"
                         );
@@ -436,7 +641,71 @@ impl Worker {
                     }
                 }
             }
+            if engine.take_installer_event() {
+                self.software.notify_installer_event();
+            }
         }
+
+        // Scheduled weekly or on-demand consistency check once baseline is done.
+        let all_done = self.baseline_done.iter().all(|d| *d);
+        if all_done && let Some(opts) = self.consistency.take_due(clock.monotonic()) {
+            for i in 0..self.volumes.len() {
+                let (Some(v), Some(engine)) = (self.volumes.get_mut(i), self.engines.get_mut(i))
+                else {
+                    continue;
+                };
+                match run_consistency_check(
+                    engine,
+                    v.source.as_mut(),
+                    store,
+                    v.identifier.as_mut(),
+                    throttle,
+                    &now,
+                    &opts,
+                ) {
+                    Ok(report) => {
+                        tracing::info!(
+                            volume = v.source.serial(),
+                            level = ?report.level,
+                            checked = report.checked,
+                            hash_mismatches = report.hash_mismatches,
+                            cert_changes = report.cert_changes,
+                            missing = report.missing_marked_deleted,
+                            new_files = report.new_files,
+                            "inventory consistency check"
+                        );
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, "inventory consistency check failed");
+                        failure = Some(e.to_string());
+                    }
+                }
+            }
+        }
+
+        // Daily / installer-triggered software inventory refresh & linking.
+        if let Some(reader) = &self.software_reader
+            && self.software.should_refresh(clock.monotonic())
+        {
+            match self.software.refresh(reader.as_ref(), clock.monotonic()) {
+                Ok(count) => {
+                    tracing::debug!(count, "software inventory refreshed");
+                    if let Err(e) = self.software.link_store(store) {
+                        tracing::warn!(error = %e, "software inventory linking failed");
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "software inventory refresh failed");
+                }
+            }
+        }
+
+        // Age inactive non-present entries out of the active uploaded set.
+        if let Err(e) = age_entries(store, clock.now_utc(), self.scope.age_out_days) {
+            tracing::warn!(error = %e, "inventory ageing failed");
+            return Health::Degraded(e.to_string());
+        }
+
         let retention = i64::from(self.scope.deleted_retention_days).saturating_mul(86_400_000_000);
         if let Err(e) = store.purge_deleted(UtcTime(clock.now_utc().0.saturating_sub(retention))) {
             tracing::warn!(error = %e, "inventory purge failed");
@@ -484,8 +753,33 @@ fn tick_once(this: &InventorySubsystem, worker: &Mutex<Option<Worker>>, stop: &A
                 v.identifier = Box::new(Metered::new(inner, Arc::clone(&b.meter)));
             }
         }
-        Worker::new(&this.scope, volumes)
+        Worker::with_hooks(
+            &this.scope,
+            volumes,
+            this.software_reader.clone(),
+            this.catalog_sink.clone(),
+        )
     });
+    // Deliver any queued on-demand consistency check or volume arrival/removal.
+    if let Some(opts) = this
+        .pending_consistency
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .take()
+    {
+        w.consistency.request(opts);
+    }
+    let volume_events: Vec<VolumeChange> = {
+        let mut q = this
+            .pending_volume_events
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        std::mem::take(&mut *q)
+    };
+    let meter = this.budget.as_ref().map(|b| &b.meter);
+    for change in volume_events {
+        w.apply_volume_change(change, this.provider.as_ref(), meter);
+    }
     if w.volumes.is_empty() && this.expect_volumes {
         *slot = None;
         this.baseline_complete.store(false, Ordering::Release);
@@ -562,11 +856,17 @@ impl Subsystem for InventorySubsystem {
             // batch; what it has not done resumes from the checkpoint.
             let _guard = StopOnDrop(Arc::clone(&stop));
             let worker = Arc::new(Mutex::new(None));
+            let mut events = ctx.host_events();
             ctx.set_ready();
             // Each tick is a short blocking task, never one that lives for
             // the whole run, so the runtime can shut down without waiting
             // on it.
             loop {
+                while let Ok(ev) = events.try_recv() {
+                    if let HostEvent::Volume(change) = ev {
+                        self.notify_volume_change(change);
+                    }
+                }
                 let tick = {
                     let this = Arc::clone(&self);
                     let worker = Arc::clone(&worker);
@@ -581,6 +881,11 @@ impl Subsystem for InventorySubsystem {
                 }
                 tokio::select! {
                     _ = ctx.stopped() => return Ok(()),
+                    ev = events.recv() => {
+                        if let Ok(HostEvent::Volume(change)) = ev {
+                            self.notify_volume_change(change);
+                        }
+                    }
                     () = tokio::time::sleep(POLL_INTERVAL) => {}
                 }
             }
@@ -696,6 +1001,9 @@ mod tests {
         Volume {
             source: Box::new(One),
             identifier: Box::new(Pe),
+            watcher: None,
+            drive_letter: Some('C'),
+            initial_discovery: Discovery::InitialScan,
         }
     }
 
@@ -771,5 +1079,138 @@ mod tests {
         let stop = Arc::new(AtomicBool::new(false));
         drop(StopOnDrop(Arc::clone(&stop)));
         assert!(stop.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn worker_handles_removable_volume_arrival_removal_and_software_linking() {
+        use crate::inventory::engine::{Identified, Listed, SourceError, Unthrottled};
+        use crate::inventory::entry::{EntryKey, IdentitySummary};
+        use crate::inventory::store::JournalCursor;
+        use crate::inventory::track::Change;
+        use palisade_core::platform::{SoftwareEntry, SoftwareSource};
+        use palisade_core::test_util::{MockClock, MockSoftwareInventory};
+        use palisade_fileid::fsctx::ntfs::JournalData;
+        use palisade_fileid::fsctx::volume::LocationClass;
+
+        struct UsbSource;
+        impl VolumeSource for UsbSource {
+            fn serial(&self) -> u64 {
+                77
+            }
+            fn is_fixed_volume(&self) -> Option<bool> {
+                Some(false)
+            }
+            fn location_class(&self) -> Option<LocationClass> {
+                Some(LocationClass::Removable)
+            }
+            fn journal(&mut self) -> Result<Option<JournalData>, SourceError> {
+                Ok(None)
+            }
+            fn list(
+                &mut self,
+                start: u64,
+                _: i64,
+            ) -> Result<Option<(u64, Vec<Listed>)>, SourceError> {
+                Ok((start == 0).then(|| {
+                    (
+                        1,
+                        vec![Listed {
+                            file_id: [9; 16],
+                            path: Some(r"E:\PortableApp\run.exe".into()),
+                            directory: false,
+                        }],
+                    )
+                }))
+            }
+            fn changes(&mut self, _: JournalCursor) -> Result<(i64, Vec<Change>), SourceError> {
+                Err(SourceError::Other("no journal".into()))
+            }
+            fn resolve(&mut self, _: [u8; 16]) -> Option<String> {
+                None
+            }
+        }
+        struct UsbId;
+        impl Identifier for UsbId {
+            fn identify(&mut self, _: EntryKey) -> Identified {
+                Identified::Known {
+                    summary: Box::new(IdentitySummary {
+                        executable_content: Some(true),
+                        sha256: Some("11".repeat(32)),
+                        size: Some(64),
+                        ..Default::default()
+                    }),
+                    user_writable: Some(true),
+                }
+            }
+        }
+        struct UsbProvider;
+        impl VolumeProvider for UsbProvider {
+            fn volumes(&self, _: &InventoryScope) -> Vec<Volume> {
+                Vec::new()
+            }
+            fn volume_for_root(&self, root: &str, _: &InventoryScope) -> Option<Volume> {
+                (root.eq_ignore_ascii_case(r"E:\")).then(|| Volume {
+                    source: Box::new(UsbSource),
+                    identifier: Box::new(UsbId),
+                    watcher: None,
+                    drive_letter: Some('E'),
+                    initial_discovery: Discovery::Removable,
+                })
+            }
+        }
+
+        let mut sw = MockSoftwareInventory::new();
+        sw.add(SoftwareEntry {
+            source: SoftwareSource::UninstallMachine64,
+            id: "PortableApp".into(),
+            display_name: "Portable App".into(),
+            version: Some("1.0".into()),
+            publisher: None,
+            install_location: Some(r"E:\PortableApp".into()),
+            install_date: None,
+            product_code: None,
+            upgrade_code: None,
+            package_family_name: None,
+            user_sid: None,
+        });
+
+        let scope = InventoryScope {
+            removable_scan_on_arrival: true,
+            ..InventoryScope::default()
+        };
+        let clock = MockClock::new(UtcTime(1_000_000), MonotonicTime(0));
+        let mut store = MemoryStore::default();
+        let mut worker = Worker::with_hooks(&scope, Vec::new(), Some(Arc::new(sw)), None);
+
+        // Simulate drive E: arrival (bit 4 = 1 << 4 = 16).
+        worker.apply_volume_change(
+            VolumeChange::Arrival { drive_mask: 1 << 4 },
+            &UsbProvider,
+            None,
+        );
+        assert_eq!(worker.volumes.len(), 1);
+        assert_eq!(
+            worker.tick(&mut store, &clock, &mut Unthrottled),
+            Health::Healthy
+        );
+
+        let usb_key = EntryKey {
+            volume_serial: 77,
+            file_id: [9; 16],
+        };
+        let entry = store.get(&usb_key).unwrap().unwrap();
+        assert_eq!(entry.discovery, Discovery::Removable);
+        assert_eq!(entry.location_class, Some(LocationClass::Removable));
+        assert_eq!(entry.fixed_volume, Some(false));
+        assert_eq!(entry.software_id.as_deref(), Some("PortableApp"));
+
+        // Simulate drive E: removal: volume detaches cleanly while entry stays in store.
+        worker.apply_volume_change(
+            VolumeChange::Removal { drive_mask: 1 << 4 },
+            &UsbProvider,
+            None,
+        );
+        assert!(worker.volumes.is_empty());
+        assert!(store.get(&usb_key).unwrap().is_some());
     }
 }

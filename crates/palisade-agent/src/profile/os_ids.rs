@@ -13,3 +13,24 @@ pub const TERMINAL_SERVER: &str = r"SYSTEM\CurrentControlSet\Control\Terminal Se
 /// Holds `MachineGuid`, which the OS generates at setup and generates
 /// again when a generalised image first boots as a new machine.
 pub const CRYPTOGRAPHY: &str = r"SOFTWARE\Microsoft\Cryptography";
+/// 64-bit machine-wide Uninstall registry key (#60).
+pub const UNINSTALL_64: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall";
+/// 32-bit (`WOW6432Node`) machine-wide Uninstall registry key (#60).
+pub const UNINSTALL_32: &str = r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall";
+/// Per-user Uninstall registry suffix under `HKU\<SID>\` (#60).
+pub const USER_UNINSTALL_SUFFIX: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall";
+/// Machine-wide Windows Installer product registrations (#60).
+pub const INSTALLER_PRODUCTS: &str = r"SOFTWARE\Classes\Installer\Products";
+/// Machine-wide Windows Installer upgrade code mappings (#60).
+pub const INSTALLER_UPGRADE_CODES: &str = r"SOFTWARE\Classes\Installer\UpgradeCodes";
+/// Windows Installer per-user product install properties under `HKLM` (#60).
+pub const INSTALLER_USER_DATA: &str =
+    r"SOFTWARE\Microsoft\Windows\CurrentVersion\Installer\UserData";
+/// Per-user Windows Installer product registrations suffix under `HKU\<SID>\` (#60).
+pub const USER_INSTALLER_PRODUCTS_SUFFIX: &str = r"SOFTWARE\Microsoft\Installer\Products";
+/// Trusted OS-vendor publisher names matched by `skip_os_vendor_signed_in_windir` (#60).
+pub const OS_VENDOR_PUBLISHERS: &[&str] = &[
+    "Microsoft Windows",
+    "Microsoft Corporation",
+    "Microsoft Windows Publisher",
+];

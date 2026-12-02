@@ -1,5 +1,6 @@
 mod foreground;
 mod large_file;
+mod m1_coverage;
 mod recovery;
 
 use std::cell::Cell;

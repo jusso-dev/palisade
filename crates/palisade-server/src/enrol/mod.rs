@@ -218,6 +218,10 @@ impl EnrolService {
             .route(comms::ingest::PATH_EVENTS, post(ingest_events))
             .route(comms::inventory::PATH_INVENTORY, post(inventory::ingest))
             .route(
+                comms::inventory::PATH_INVENTORY_RECONCILE,
+                post(inventory::reconcile),
+            )
+            .route(
                 comms::inventory::PATH_TEMPLATE_INVENTORY,
                 post(inventory::seed),
             )

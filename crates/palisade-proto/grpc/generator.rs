@@ -39,6 +39,7 @@ fn main() {
         "reason",
         "max_size",
         "requested_by",
+        "path_prefix",
     ] {
         builder = builder.field_attribute(
             format!("RepositoryCommand.{name}"),

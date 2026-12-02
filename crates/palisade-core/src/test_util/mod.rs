@@ -27,7 +27,8 @@ use crate::platform::{
     AccountName, Architecture, Clock, ConnectionType, DirectoryGroups, Environment, ErrorKind,
     EventSink, FileMetadata, FileSystem, Hive, IdentityProvider, InterfaceAddress, MonotonicTime,
     OpenFile, OsVersion, Platform, PlatformError, ProcessInfo, ProcessKey, ProcessRecord, Registry,
-    RegistryValue, Result, SignatureResult, SignatureVerifier, StreamInfo, TokenInfo, UtcTime,
+    RegistryValue, Result, SignatureResult, SignatureVerifier, SoftwareEntry,
+    SoftwareInventoryReader, StreamInfo, TokenInfo, UtcTime,
 };
 
 /// The case-insensitive comparison key of a name.
@@ -837,6 +838,52 @@ impl<E> EventSink<E> for RecordingSink<E> {
         }
         self.events.push(event);
         Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Software inventory
+// ---------------------------------------------------------------------------
+
+/// An in-memory [`SoftwareInventoryReader`] for portable tests.
+#[derive(Clone, Debug, Default)]
+pub struct MockSoftwareInventory {
+    entries: Vec<SoftwareEntry>,
+    error: Option<PlatformError>,
+}
+
+impl MockSoftwareInventory {
+    /// An empty software inventory.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Appends one installed software entry.
+    pub fn add(&mut self, entry: SoftwareEntry) -> &mut Self {
+        self.entries.push(entry);
+        self
+    }
+
+    /// Configures subsequent reads to fail with `error`.
+    pub fn set_error(&mut self, error: Option<PlatformError>) -> &mut Self {
+        self.error = error;
+        self
+    }
+
+    /// Replaces the stored entries.
+    pub fn set_entries(&mut self, entries: Vec<SoftwareEntry>) -> &mut Self {
+        self.entries = entries;
+        self
+    }
+}
+
+impl SoftwareInventoryReader for MockSoftwareInventory {
+    fn installed_software(&self) -> Result<Vec<SoftwareEntry>> {
+        if let Some(err) = &self.error {
+            return Err(err.clone());
+        }
+        Ok(self.entries.clone())
     }
 }
 

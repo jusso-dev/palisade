@@ -980,7 +980,7 @@ impl<F: FileAccess> RepoSync<F> {
                     self.outbox.reset_uploaded();
                     None
                 }
-                Command::RequestIdentity { .. } => None,
+                Command::RequestIdentity { .. } | Command::PullInventory { .. } => None,
                 Command::UploadFile(request) => {
                     Some(self.upload_file(request, transport, now).await)
                 }

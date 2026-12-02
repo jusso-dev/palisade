@@ -419,6 +419,14 @@ pub enum Command {
         /// The command's ID.
         id: Uuid7,
     },
+    /// Pull the complete inventory, or a filtered path-prefix subset, on demand (#60).
+    PullInventory {
+        /// The command's ID.
+        id: Uuid7,
+        /// Optional path prefix filter. When `None`, pulls the full inventory.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        path_prefix: Option<Text<MAX_PATH>>,
+    },
 }
 
 impl Command {
@@ -426,7 +434,9 @@ impl Command {
     #[must_use]
     pub fn id(&self) -> Uuid7 {
         match self {
-            Self::RequestIdentity { id, .. } | Self::ResetUploaded { id } => *id,
+            Self::RequestIdentity { id, .. }
+            | Self::ResetUploaded { id }
+            | Self::PullInventory { id, .. } => *id,
             Self::UploadFile(r) => r.id,
         }
     }
@@ -667,6 +677,14 @@ mod tests {
                 requested_by: Text::new("admin@example").unwrap(),
             }),
             Command::ResetUploaded { id },
+            Command::PullInventory {
+                id,
+                path_prefix: None,
+            },
+            Command::PullInventory {
+                id,
+                path_prefix: Some(Text::new(r"C:\Program Files").unwrap()),
+            },
         ];
         for c in &commands {
             let text = serde_json::to_string(c).unwrap();

@@ -132,6 +132,9 @@ pub struct CheckInContext {
     pub repo: Option<RepoSync<Box<dyn FileAccess>>>,
     /// Full per-device file inventory uploader (#480), if enabled.
     pub inventory: Option<InventorySync>,
+    /// Queued on-demand `PullInventory` request received while the background
+    /// inventory worker was busy (#60).
+    pub(super) pending_inventory_pull: Option<Option<String>>,
     /// The service keeps scheduled inventory batches off its heartbeat loop.
     pub(super) inventory_worker: Option<tokio::task::JoinSet<InventorySync>>,
     /// Last background identity upload round; explicit requests bypass this timer.
@@ -328,7 +331,12 @@ impl CheckInContext {
             .and_then(tokio::task::JoinSet::try_join_next)
         {
             match done {
-                Ok(inventory) => self.inventory = Some(inventory),
+                Ok(mut inventory) => {
+                    if let Some(prefix) = self.pending_inventory_pull.take() {
+                        inventory.request_pull(prefix);
+                    }
+                    self.inventory = Some(inventory);
+                }
                 Err(error) => tracing::error!(%error, "inventory worker stopped"),
             }
         }
@@ -451,6 +459,21 @@ impl CheckInContext {
         let trust_updated = self.sync_trust(&reply, now).await;
         let policy_updated = self.sync_policy(&reply, now).await;
         let (settings, paused) = self.configure_uploads();
+        // Dispatch server-requested `PullInventory` commands (#60).
+        for cmd in reply.commands.as_slice() {
+            if let palisade_proto::comms::repo::Command::PullInventory { path_prefix, .. } = cmd {
+                let prefix = path_prefix.as_ref().map(|p| p.as_str().to_owned());
+                if let Some(inv) = self.inventory.as_mut() {
+                    inv.request_pull(prefix);
+                } else {
+                    self.pending_inventory_pull = Some(prefix);
+                }
+            }
+        }
+        let pull_pending = self
+            .inventory
+            .as_ref()
+            .is_some_and(InventorySync::has_pending_pull);
         if !paused {
             let identity_due = due(
                 self.last_identity_sync,
@@ -461,18 +484,25 @@ impl CheckInContext {
                 self.last_identity_sync = Some(tokio::time::Instant::now());
             }
             if self.inventory.is_some()
-                && due(
-                    self.last_inventory_sync,
-                    settings.as_ref().map(|s| s.inventory_upload_interval_s),
-                )
+                && (pull_pending
+                    || due(
+                        self.last_inventory_sync,
+                        settings.as_ref().map(|s| s.inventory_upload_interval_s),
+                    ))
             {
                 self.sync_inventory(now).await;
                 self.last_inventory_sync = Some(tokio::time::Instant::now());
             }
-        } else if !reply.commands.is_empty() {
-            // A server can have delivered commands before this round applied a
-            // new signed policy. Keep them on its existing retry paths.
-            self.sync_repo(&reply, false).await;
+        } else {
+            if !reply.commands.is_empty() {
+                // A server can have delivered commands before this round applied a
+                // new signed policy. Keep them on its existing retry paths.
+                self.sync_repo(&reply, false).await;
+            }
+            if pull_pending {
+                self.sync_inventory(now).await;
+                self.last_inventory_sync = Some(tokio::time::Instant::now());
+            }
         }
         if recovery.is_none() {
             let _ = self.maybe_renew(reply.server_time).await;

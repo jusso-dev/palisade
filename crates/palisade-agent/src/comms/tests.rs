@@ -1029,6 +1029,7 @@ async fn sealed_image_enrols_five_distinct_clones_and_recovers_their_identity() 
             })
             .collect(),
         present_unidentified: Vec::new(),
+        ..Default::default()
     };
     let mut template_ctx = context(
         &original,

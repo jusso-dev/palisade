@@ -8,6 +8,7 @@ use std::{
 };
 
 use palisade_core::platform::UtcTime;
+use palisade_fileid::fsctx::volume::LocationClass;
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
 use super::{InventoryStore, JournalCursor, ScanCheckpoint, StoreError};
@@ -36,17 +37,37 @@ const SCHEMA: &str = "
         name TEXT NOT NULL, history BLOB, identity BLOB, first_seen INTEGER NOT NULL,
         modified INTEGER, executed INTEGER, discovery INTEGER NOT NULL, existing_install INTEGER NOT NULL,
         fixed INTEGER, writable INTEGER, state INTEGER NOT NULL, deleted_at INTEGER, stale INTEGER NOT NULL,
+        exec_count_7d INTEGER NOT NULL DEFAULT 0, writer BLOB, software_id TEXT,
+        location_class INTEGER, suppressed_upload INTEGER NOT NULL DEFAULT 0,
+        aged_out INTEGER NOT NULL DEFAULT 0,
         PRIMARY KEY(volume, file_id)
     ) WITHOUT ROWID;
     CREATE INDEX retention ON files(deleted_at) WHERE deleted_at IS NOT NULL;
     CREATE VIEW inventory AS SELECT volume, file_id, prefix || name AS path,
         history, identity, first_seen, modified, executed, discovery, existing_install,
-        fixed, writable, state, deleted_at, stale
+        fixed, writable, state, deleted_at, stale,
+        exec_count_7d, writer, software_id, location_class, suppressed_upload, aged_out
         FROM files JOIN directories ON directories.id = files.directory;
     CREATE TABLE positions(volume BLOB PRIMARY KEY, cursor BLOB, checkpoint BLOB) WITHOUT ROWID;
     PRAGMA application_id=0x50494e56;
-    PRAGMA user_version=1;";
+    PRAGMA user_version=2;";
 
+const MIGRATE_V1_TO_V2: &str = "
+    ALTER TABLE files ADD COLUMN exec_count_7d INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE files ADD COLUMN writer BLOB;
+    ALTER TABLE files ADD COLUMN software_id TEXT;
+    ALTER TABLE files ADD COLUMN location_class INTEGER;
+    ALTER TABLE files ADD COLUMN suppressed_upload INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE files ADD COLUMN aged_out INTEGER NOT NULL DEFAULT 0;
+    DROP VIEW inventory;
+    CREATE VIEW inventory AS SELECT volume, file_id, prefix || name AS path,
+        history, identity, first_seen, modified, executed, discovery, existing_install,
+        fixed, writable, state, deleted_at, stale,
+        exec_count_7d, writer, software_id, location_class, suppressed_upload, aged_out
+        FROM files JOIN directories ON directories.id = files.directory;
+    PRAGMA user_version=2;";
+
+pub(super) const SCHEMA_VERSION: u32 = 2;
 const APPLICATION_ID: u32 = 0x5049_4e56;
 
 fn err(e: impl std::fmt::Display) -> StoreError {
@@ -70,6 +91,36 @@ fn decode<T: serde::de::DeserializeOwned>(
         .transpose()
 }
 
+fn encode_location_class(c: LocationClass) -> u8 {
+    match c {
+        LocationClass::OsVolume => 0,
+        LocationClass::OtherFixed => 1,
+        LocationClass::Removable => 2,
+        LocationClass::Optical => 3,
+        LocationClass::Network => 4,
+        LocationClass::RamDisk => 5,
+        LocationClass::VirtualDisk => 6,
+        LocationClass::Unknown => 7,
+    }
+}
+
+fn decode_location_class(n: u8) -> rusqlite::Result<LocationClass> {
+    match n {
+        0 => Ok(LocationClass::OsVolume),
+        1 => Ok(LocationClass::OtherFixed),
+        2 => Ok(LocationClass::Removable),
+        3 => Ok(LocationClass::Optical),
+        4 => Ok(LocationClass::Network),
+        5 => Ok(LocationClass::RamDisk),
+        6 => Ok(LocationClass::VirtualDisk),
+        7 => Ok(LocationClass::Unknown),
+        other => Err(rusqlite::Error::IntegralValueOutOfRange(
+            18,
+            i64::from(other),
+        )),
+    }
+}
+
 fn entry(row: &Row<'_>) -> rusqlite::Result<InvEntry> {
     let discovery = match row.get::<_, u8>(8)? {
         0 => Discovery::InitialScan,
@@ -86,6 +137,10 @@ fn entry(row: &Row<'_>) -> rusqlite::Result<InvEntry> {
         3 => EntryState::Deferred,
         n => return Err(rusqlite::Error::IntegralValueOutOfRange(12, i64::from(n))),
     };
+    let location_class = row
+        .get::<_, Option<u8>>(18)?
+        .map(decode_location_class)
+        .transpose()?;
     Ok(InvEntry {
         key: EntryKey {
             volume_serial: u64::from_be_bytes(row.get(0)?),
@@ -97,13 +152,19 @@ fn entry(row: &Row<'_>) -> rusqlite::Result<InvEntry> {
         first_seen: UtcTime(row.get(5)?),
         last_modified: row.get::<_, Option<i64>>(6)?.map(UtcTime),
         last_executed: row.get::<_, Option<i64>>(7)?.map(UtcTime),
+        exec_count_7d: row.get(15)?,
+        writer: decode(row, 16)?,
+        software_id: row.get(17)?,
         discovery,
         existing_at_install: row.get(9)?,
         fixed_volume: row.get(10)?,
+        location_class,
         user_writable_location: row.get(11)?,
         state,
         deleted_at: row.get::<_, Option<i64>>(13)?.map(UtcTime),
         stale: row.get(14)?,
+        suppressed_from_upload: row.get(19)?,
+        aged_out: row.get(20)?,
     })
 }
 
@@ -144,7 +205,7 @@ impl SqliteStore {
                     return Err(err("the file contains another database"));
                 }
             }
-            1 if id == APPLICATION_ID => {}
+            1 | SCHEMA_VERSION if id == APPLICATION_ID => {}
             _ => return Err(err(format!("unsupported schema version {version}"))),
         }
         db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL")
@@ -152,6 +213,10 @@ impl SqliteStore {
         if version == 0 {
             db.execute_batch("BEGIN IMMEDIATE").map_err(err)?;
             db.execute_batch(SCHEMA).map_err(err)?;
+            db.execute_batch("COMMIT").map_err(err)?;
+        } else if version == 1 {
+            db.execute_batch("BEGIN IMMEDIATE").map_err(err)?;
+            db.execute_batch(MIGRATE_V1_TO_V2).map_err(err)?;
             db.execute_batch("COMMIT").map_err(err)?;
         }
         db.execute_batch("BEGIN").map_err(err)?;
@@ -228,15 +293,23 @@ impl InventoryStore for SqliteStore {
             EntryState::Unreadable => 2,
             EntryState::Deferred => 3,
         };
+        let writer = e
+            .writer
+            .as_ref()
+            .map(serde_json::to_vec)
+            .transpose()
+            .map_err(err)?;
+        let location_class = e.location_class.map(encode_location_class);
         self.db
             .execute("INSERT OR IGNORE INTO directories(prefix) VALUES(?)", [dir])
             .map_err(err)?;
         self.db.execute(
-            "INSERT OR REPLACE INTO files VALUES(?1,?2,(SELECT id FROM directories WHERE prefix=?3),?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)",
+            "INSERT OR REPLACE INTO files VALUES(?1,?2,(SELECT id FROM directories WHERE prefix=?3),?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22)",
             params![e.key.volume_serial.to_be_bytes(), e.key.file_id, dir, name, history, identity,
                 e.first_seen.0, e.last_modified.map(|t|t.0), e.last_executed.map(|t|t.0),
                 discovery, e.existing_at_install, e.fixed_volume, e.user_writable_location, state,
-                e.deleted_at.map(|t|t.0), e.stale]).map_err(err)?;
+                e.deleted_at.map(|t|t.0), e.stale, e.exec_count_7d, writer, e.software_id,
+                location_class, e.suppressed_from_upload, e.aged_out]).map_err(err)?;
         Ok(())
     }
 

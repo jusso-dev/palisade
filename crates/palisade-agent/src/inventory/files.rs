@@ -130,10 +130,13 @@ impl InventoryFiles {
 }
 
 /// The content hash of an entry, if it is present, current and can run
-/// code.
+/// code (including via an executable alternate data stream).
 fn executable_sha(e: &InvEntry) -> Option<Sha256Hex> {
+    if e.aged_out || e.suppressed_from_upload {
+        return None;
+    }
     let id = e.current_identity()?;
-    if id.executable_content != Some(true) {
+    if !id.has_executable_content() {
         return None;
     }
     id.sha256.as_deref()?.parse().ok()
@@ -242,7 +245,12 @@ impl crate::comms::inventory::InventorySource for InventoryFiles {
                 break;
             };
             for e in page {
-                if e.state == EntryState::Deleted {
+                if e.state == EntryState::Deleted || e.aged_out {
+                    continue;
+                }
+                if e.suppressed_from_upload {
+                    listing.suppressed_os_vendor_count =
+                        listing.suppressed_os_vendor_count.saturating_add(1);
                     continue;
                 }
                 if let Some(id) = e.current_identity()

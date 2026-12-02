@@ -10,9 +10,11 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use palisade_proto::comms::inventory::{
-    BatchKind, DeltaOp, InventoryBatch, InventoryDelta, InventoryReply, MAX_DEVICE_FILES,
-    MAX_INVENTORY_BATCH, MAX_INVENTORY_BODY, MAX_INVENTORY_REPLY, PATH_INVENTORY,
-    PATH_TEMPLATE_INVENTORY, TemplateInventory, template_fingerprint,
+    BatchKind, DEFAULT_FULL_SYNC_DAYS, DeltaOp, DirectoryMerkleSummary, InventoryBatch,
+    InventoryDelta, InventoryReply, MAX_DEVICE_FILES, MAX_INVENTORY_BATCH, MAX_INVENTORY_BODY,
+    MAX_INVENTORY_REPLY, MAX_RECONCILE_BODY, PATH_INVENTORY, PATH_INVENTORY_RECONCILE,
+    PATH_TEMPLATE_INVENTORY, ReconcileReply, TemplateInventory, directory_merkle_summary,
+    normalize_directory_key, template_fingerprint,
 };
 use palisade_proto::events::{BoundedVec, Sha256Hex, Text, Timestamp};
 
@@ -52,6 +54,9 @@ pub struct InventoryListing {
     /// (`Deferred`, `Unreadable`, or stale). Deltas must not emit `Removed`
     /// tombstones for these paths until absence is confirmed.
     pub present_unidentified: Vec<String>,
+    /// OS-vendor-signed files in `\Windows` counted locally and omitted from
+    /// individual uploads when `skip_os_vendor_signed_in_windir` is enabled (#60).
+    pub suppressed_os_vendor_count: u64,
 }
 
 /// Reads the device's current full inventory snapshot without hitting disk.
@@ -87,6 +92,25 @@ pub trait InventoryTransport: Send + Sync {
         &'a self,
         batch: &'a InventoryBatch,
     ) -> Pin<Box<dyn Future<Output = Result<InventoryReply, String>> + Send + 'a>>;
+
+    /// Sends a Merkle-style [`DirectoryMerkleSummary`] to `POST /v1/inventory/reconcile`
+    /// so the server can identify only differing subtrees (#60).
+    fn reconcile_merkle<'a>(
+        &'a self,
+        summary: &'a DirectoryMerkleSummary,
+    ) -> Pin<Box<dyn Future<Output = Result<ReconcileReply, String>> + Send + 'a>> {
+        let generation = summary.generation;
+        Box::pin(async move {
+            Ok(ReconcileReply {
+                generation,
+                in_sync: true,
+                resync_required: false,
+                differing_directories: BoundedVec::default(),
+                missing_on_agent: BoundedVec::default(),
+                server_paths: BoundedVec::default(),
+            })
+        })
+    }
 }
 
 /// Real mTLS transport over [`Client`].
@@ -134,6 +158,41 @@ impl InventoryTransport for ClientInventoryTransport {
             }
             serde_json::from_slice::<InventoryReply>(&resp.body)
                 .map_err(|_| "inventory reply is malformed".to_owned())
+        })
+    }
+
+    fn reconcile_merkle<'a>(
+        &'a self,
+        summary: &'a DirectoryMerkleSummary,
+    ) -> Pin<Box<dyn Future<Output = Result<ReconcileReply, String>> + Send + 'a>> {
+        Box::pin(async move {
+            let body = serde_json::to_vec(summary).map_err(|e| e.to_string())?;
+            let resp = self
+                .0
+                .request(
+                    "POST",
+                    PATH_INVENTORY_RECONCILE,
+                    Some(&body),
+                    MAX_RECONCILE_BODY,
+                )
+                .await
+                .map_err(|e: TransportError| e.to_string())?;
+            if resp.status == 404 {
+                // Older server without Merkle reconciliation endpoint.
+                return Ok(ReconcileReply {
+                    generation: summary.generation,
+                    in_sync: true,
+                    resync_required: false,
+                    differing_directories: BoundedVec::default(),
+                    missing_on_agent: BoundedVec::default(),
+                    server_paths: BoundedVec::default(),
+                });
+            }
+            if resp.status != 200 {
+                return Err(format!("inventory reconcile returned HTTP {}", resp.status));
+            }
+            serde_json::from_slice::<ReconcileReply>(&resp.body)
+                .map_err(|_| "inventory reconcile reply is malformed".to_owned())
         })
     }
 }
@@ -242,6 +301,28 @@ fn pack_by_limits<T>(
     pages
 }
 
+/// Pending server-requested `PullInventory` command (#60).
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum PendingPull {
+    /// Upload a fresh complete inventory snapshot.
+    Full,
+    /// Upload all entries matching a normalised path prefix as deltas.
+    Prefix(String),
+}
+
+/// Summary of one [`InventorySync::reconcile_merkle`] check (#60).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ReconcileOutcome {
+    /// `true` when agent and server Merkle root hashes already matched.
+    pub in_sync: bool,
+    /// Number of directories that differed or were missing on the agent.
+    pub differing_dirs: usize,
+    /// Targeted repair delta batches sent to reconcile differing subtrees.
+    pub repair_batches_sent: usize,
+    /// Targeted repair entries sent to reconcile differing subtrees.
+    pub repair_entries_sent: usize,
+}
+
 /// Stateful, resumable per-device inventory uploader (#480).
 #[derive(Debug)]
 pub struct InventorySync {
@@ -263,6 +344,12 @@ pub struct InventorySync {
     synced: BTreeMap<String, SyncedEntry>,
     /// The pre-scan inventory inherited on a clone's first boot.
     template: Option<(TemplateInventory, BTreeMap<String, SyncedEntry>)>,
+    /// Days between periodic Merkle-style full reconciliations (#60).
+    full_sync_days: u32,
+    /// Timestamp of the last completed snapshot or Merkle reconciliation (#60).
+    last_full_sync: Option<Timestamp>,
+    /// Pending on-demand `PullInventory` request from the server (#60).
+    pending_pull: Option<PendingPull>,
 }
 
 impl InventorySync {
@@ -281,7 +368,43 @@ impl InventorySync {
             in_flight_delta: None,
             synced: BTreeMap::new(),
             template: None,
+            full_sync_days: DEFAULT_FULL_SYNC_DAYS,
+            last_full_sync: None,
+            pending_pull: None,
         }
+    }
+
+    /// Sets the interval between Merkle full-reconciliation checks, in days (#60).
+    #[must_use]
+    pub fn with_full_sync_days(mut self, days: u32) -> Self {
+        self.full_sync_days = days.max(1);
+        self
+    }
+
+    /// Queues an on-demand `PullInventory` command from the server (#60).
+    ///
+    /// When `path_prefix` is `None`, the next [`Self::sync`] starts a fresh
+    /// complete snapshot (even on a metered link). When `Some(prefix)`, the
+    /// next [`Self::sync`] uploads all live entries under `prefix` plus any
+    /// removals under `prefix`.
+    pub fn request_pull(&mut self, path_prefix: Option<String>) {
+        match path_prefix {
+            None => {
+                self.pending_pull = Some(PendingPull::Full);
+            }
+            Some(prefix) => {
+                // Full pull subsumes a filtered pull if one is already pending.
+                if self.pending_pull != Some(PendingPull::Full) {
+                    self.pending_pull = Some(PendingPull::Prefix(prefix));
+                }
+            }
+        }
+    }
+
+    /// Whether an on-demand `PullInventory` request is waiting to run.
+    #[must_use]
+    pub const fn has_pending_pull(&self) -> bool {
+        self.pending_pull.is_some()
     }
 
     /// Sets the starting snapshot generation (clamped to `>= 1`), so a
@@ -392,8 +515,19 @@ impl InventorySync {
             entries_sent: 0,
             complete: self.snapshot_complete,
         };
-        if metered || !self.source.ready() {
+        if !self.source.ready() {
             return Ok(outcome);
+        }
+        // Metered links defer unsolicited uploads, but honour explicit
+        // server-requested `PullInventory` commands (#60, #62).
+        if metered && self.pending_pull.is_none() {
+            return Ok(outcome);
+        }
+        if matches!(self.pending_pull, Some(PendingPull::Full)) {
+            self.pending_pull = None;
+            if self.snapshot_complete || self.pending_snapshot.is_some() {
+                self.reset_for_resync(self.generation);
+            }
         }
 
         if let Some((offer, _)) = self.template.as_ref() {
@@ -403,6 +537,7 @@ impl InventorySync {
                     self.synced = baseline;
                     self.snapshot_complete = true;
                     self.next_seq = 2;
+                    self.last_full_sync = Some(now);
                     outcome.complete = true;
                 } else {
                     // The server may have committed a seed whose reply was lost.
@@ -502,6 +637,7 @@ impl InventorySync {
                                 }
                             }
                             self.snapshot_complete = true;
+                            self.last_full_sync = Some(now);
                             outcome.complete = true;
                         } else {
                             // Server accepted the final batch but did not
@@ -554,7 +690,73 @@ impl InventorySync {
             return Ok(outcome);
         }
 
-        // 2b. Incremental delta phase (additions, modifications, and confirmed
+        // 2b. Server-requested filtered prefix pull, if any (#60).
+        if let Some(PendingPull::Prefix(prefix)) = self.pending_pull.take() {
+            let prefix_key = path_key(prefix.trim_end_matches(['\\', '/']));
+            let listing = self.source.snapshot()?;
+            let mut current: BTreeMap<String, SyncedEntry> = BTreeMap::new();
+            for item in listing.identified {
+                if !item.path.trim().is_empty() {
+                    let key = path_key(&item.path);
+                    if matches_path_prefix(&key, &prefix_key) {
+                        current.insert(key, SyncedEntry::from_item(&item));
+                    }
+                }
+            }
+            let present_unidentified: BTreeSet<String> = listing
+                .present_unidentified
+                .iter()
+                .filter(|p| !p.trim().is_empty())
+                .map(|p| path_key(p))
+                .collect();
+            let mut changes: Vec<(DeltaChange, usize)> = Vec::new();
+            for (key, old) in &self.synced {
+                if matches_path_prefix(key, &prefix_key)
+                    && !current.contains_key(key)
+                    && !present_unidentified.contains(key)
+                    && let Ok(path) = Text::new(old.path.clone())
+                {
+                    let delta = InventoryDelta {
+                        op: DeltaOp::Removed,
+                        path,
+                        sha256: Some(old.sha256),
+                        authenticode_sha256: None,
+                        size: None,
+                        fixed_volume: None,
+                        user_writable: None,
+                        observed_at: now,
+                    };
+                    let len = serialized_delta_len(&delta);
+                    changes.push(((key.clone(), None, delta), len));
+                }
+            }
+            for (key, entry) in &current {
+                if let Some(delta) = entry.to_present_delta(now) {
+                    let len = serialized_delta_len(&delta);
+                    changes.push(((key.clone(), Some(entry.clone()), delta), len));
+                }
+            }
+            self.send_delta_changes(transport, changes, &mut outcome)
+                .await?;
+            return Ok(outcome);
+        }
+
+        // 2c. Periodic `full_sync_days` Merkle reconciliation (#60).
+        let full_sync_micros = i64::from(self.full_sync_days).saturating_mul(86_400_000_000);
+        let merkle_due = self.last_full_sync.is_some_and(|last| {
+            now.unix_micros().saturating_sub(last.unix_micros()) >= full_sync_micros
+        });
+        if merkle_due {
+            let rec = self.reconcile_merkle(transport, now).await?;
+            outcome.batches_sent += rec.repair_batches_sent;
+            outcome.entries_sent += rec.repair_entries_sent;
+            outcome.complete = self.snapshot_complete;
+            if outcome.batches_sent >= MAX_BATCHES_PER_ROUND || !self.snapshot_complete {
+                return Ok(outcome);
+            }
+        }
+
+        // 2d. Incremental delta phase (additions, modifications, and confirmed
         // removal tombstones).
         let listing = self.source.snapshot()?;
         let mut current: BTreeMap<String, SyncedEntry> = BTreeMap::new();
@@ -606,6 +808,167 @@ impl InventorySync {
             return Ok(outcome);
         }
 
+        self.send_delta_changes(transport, changes, &mut outcome)
+            .await?;
+        Ok(outcome)
+    }
+
+    /// Runs a Merkle-style directory summary reconciliation against the server,
+    /// uploading targeted delta repairs ONLY for subtrees that differ (#60).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if reading the local inventory store fails, computing
+    /// the summary fails, or a transport call fails.
+    pub async fn reconcile_merkle(
+        &mut self,
+        transport: &dyn InventoryTransport,
+        now: Timestamp,
+    ) -> Result<ReconcileOutcome, String> {
+        if !self.snapshot_complete {
+            return Ok(ReconcileOutcome::default());
+        }
+        let listing = self.source.snapshot()?;
+        let mut current: BTreeMap<String, SyncedEntry> = BTreeMap::new();
+        for item in listing.identified {
+            if !item.path.trim().is_empty() {
+                current.insert(path_key(&item.path), SyncedEntry::from_item(&item));
+            }
+        }
+        let present_unidentified: BTreeSet<String> = listing
+            .present_unidentified
+            .iter()
+            .filter(|p| !p.trim().is_empty())
+            .map(|p| path_key(p))
+            .collect();
+
+        let summary = directory_merkle_summary(
+            self.generation,
+            current.values().map(|e| {
+                (
+                    e.path.as_str(),
+                    e.sha256,
+                    e.authenticode_sha256,
+                    e.size,
+                    e.fixed_volume,
+                    e.user_writable,
+                )
+            }),
+        )
+        .map_err(str::to_owned)?;
+
+        let reply = transport.reconcile_merkle(&summary).await?;
+        if reply.resync_required || reply.generation != self.generation {
+            self.reset_for_resync(reply.generation);
+            return Ok(ReconcileOutcome::default());
+        }
+        if reply.in_sync {
+            self.last_full_sync = Some(now);
+            return Ok(ReconcileOutcome {
+                in_sync: true,
+                differing_dirs: 0,
+                repair_batches_sent: 0,
+                repair_entries_sent: 0,
+            });
+        }
+
+        let differing_set: BTreeSet<String> = reply
+            .differing_directories
+            .iter()
+            .map(|d| d.as_str().to_owned())
+            .collect();
+        let missing_set: BTreeSet<String> = reply
+            .missing_on_agent
+            .iter()
+            .map(|d| d.as_str().to_owned())
+            .collect();
+        let differing_dirs = differing_set.len() + missing_set.len();
+
+        let mut changes: Vec<(DeltaChange, usize)> = Vec::new();
+        let mut removed_keys: BTreeSet<String> = BTreeSet::new();
+
+        // 1. Emit Removed tombstones for server-known paths in affected subtrees
+        //    that are no longer present locally.
+        for server_path in reply.server_paths.as_slice() {
+            let key = path_key(server_path.as_str());
+            if !current.contains_key(&key)
+                && !present_unidentified.contains(&key)
+                && removed_keys.insert(key.clone())
+            {
+                let delta = InventoryDelta {
+                    op: DeltaOp::Removed,
+                    path: server_path.clone(),
+                    sha256: self.synced.get(&key).map(|e| e.sha256),
+                    authenticode_sha256: None,
+                    size: None,
+                    fixed_volume: None,
+                    user_writable: None,
+                    observed_at: now,
+                };
+                let len = serialized_delta_len(&delta);
+                changes.push(((key, None, delta), len));
+            }
+        }
+        // Also cover any path remembered in `self.synced` under affected dirs.
+        for (key, old) in &self.synced {
+            let dir = normalize_directory_key(&old.path);
+            if (differing_set.contains(&dir) || missing_set.contains(&dir))
+                && !current.contains_key(key)
+                && !present_unidentified.contains(key)
+                && removed_keys.insert(key.clone())
+                && let Ok(path) = Text::new(old.path.clone())
+            {
+                let delta = InventoryDelta {
+                    op: DeltaOp::Removed,
+                    path,
+                    sha256: Some(old.sha256),
+                    authenticode_sha256: None,
+                    size: None,
+                    fixed_volume: None,
+                    user_writable: None,
+                    observed_at: now,
+                };
+                let len = serialized_delta_len(&delta);
+                changes.push(((key.clone(), None, delta), len));
+            }
+        }
+        // 2. Emit Present entries ONLY for files inside differing directories.
+        for (key, entry) in &current {
+            let dir = normalize_directory_key(&entry.path);
+            if differing_set.contains(&dir)
+                && let Some(delta) = entry.to_present_delta(now)
+            {
+                let len = serialized_delta_len(&delta);
+                changes.push(((key.clone(), Some(entry.clone()), delta), len));
+            }
+        }
+
+        let mut outcome = SyncOutcome {
+            batches_sent: 0,
+            entries_sent: 0,
+            complete: self.snapshot_complete,
+        };
+        if !changes.is_empty() {
+            self.send_delta_changes(transport, changes, &mut outcome)
+                .await?;
+        }
+        if self.snapshot_complete {
+            self.last_full_sync = Some(now);
+        }
+        Ok(ReconcileOutcome {
+            in_sync: false,
+            differing_dirs,
+            repair_batches_sent: outcome.batches_sent,
+            repair_entries_sent: outcome.entries_sent,
+        })
+    }
+
+    async fn send_delta_changes(
+        &mut self,
+        transport: &dyn InventoryTransport,
+        changes: Vec<(DeltaChange, usize)>,
+        outcome: &mut SyncOutcome,
+    ) -> Result<(), String> {
         let chunks = pack_by_limits(changes, self.batch_size, self.max_body_bytes);
         for chunk in chunks {
             if outcome.batches_sent >= MAX_BATCHES_PER_ROUND {
@@ -635,7 +998,7 @@ impl InventorySync {
             if reply.resync_required || reply.generation != self.generation {
                 self.reset_for_resync(reply.generation);
                 outcome.complete = false;
-                return Ok(outcome);
+                return Ok(());
             }
             if reply.acked_seq >= seq {
                 let completed = self.in_flight_delta.take();
@@ -653,9 +1016,17 @@ impl InventorySync {
                 break;
             }
         }
-
-        Ok(outcome)
+        Ok(())
     }
+}
+
+fn matches_path_prefix(normalised_path: &str, normalised_prefix: &str) -> bool {
+    if normalised_prefix.is_empty() {
+        return true;
+    }
+    normalised_path
+        .strip_prefix(normalised_prefix)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with(['\\', '/']))
 }
 
 #[cfg(test)]
@@ -694,6 +1065,7 @@ mod tests {
             Ok(InventoryListing {
                 identified: self.items.lock().unwrap().clone(),
                 present_unidentified: self.unidentified.lock().unwrap().clone(),
+                suppressed_os_vendor_count: 0,
             })
         }
     }
@@ -982,5 +1354,205 @@ mod tests {
             transport.calls.lock().unwrap().last().unwrap().generation,
             2
         );
+    }
+
+    #[tokio::test]
+    async fn merkle_reconciliation_repairs_only_differing_subtrees_on_full_sync_schedule() {
+        use palisade_proto::comms::inventory::diff_merkle_summaries;
+
+        struct ServerSimTransport {
+            batches: Mutex<Vec<InventoryBatch>>,
+            reconcile_calls: Mutex<usize>,
+            server_files: Mutex<BTreeMap<String, SnapshotItem>>,
+            seq: Mutex<u64>,
+        }
+        impl InventoryTransport for ServerSimTransport {
+            fn post_batch<'a>(
+                &'a self,
+                batch: &'a InventoryBatch,
+            ) -> Pin<Box<dyn Future<Output = Result<InventoryReply, String>> + Send + 'a>>
+            {
+                let b = batch.clone();
+                Box::pin(async move {
+                    let mut files = self.server_files.lock().unwrap();
+                    if matches!(b.kind, BatchKind::Snapshot { .. }) && b.seq == 1 {
+                        files.clear();
+                    }
+                    for d in b.entries.as_slice() {
+                        let k = path_key(d.path.as_str());
+                        match d.op {
+                            DeltaOp::Present => {
+                                files.insert(
+                                    k,
+                                    SnapshotItem {
+                                        path: d.path.as_str().to_owned(),
+                                        sha256: d.sha256.unwrap(),
+                                        authenticode_sha256: d.authenticode_sha256,
+                                        size: d.size,
+                                        fixed_volume: d.fixed_volume,
+                                        user_writable: d.user_writable,
+                                    },
+                                );
+                            }
+                            DeltaOp::Removed => {
+                                files.remove(&k);
+                            }
+                        }
+                    }
+                    let mut seq = self.seq.lock().unwrap();
+                    *seq = b.seq;
+                    self.batches.lock().unwrap().push(b.clone());
+                    Ok(InventoryReply {
+                        generation: b.generation,
+                        acked_seq: *seq,
+                        complete: true,
+                        resync_required: false,
+                    })
+                })
+            }
+
+            fn reconcile_merkle<'a>(
+                &'a self,
+                summary: &'a DirectoryMerkleSummary,
+            ) -> Pin<Box<dyn Future<Output = Result<ReconcileReply, String>> + Send + 'a>>
+            {
+                let s = summary.clone();
+                Box::pin(async move {
+                    *self.reconcile_calls.lock().unwrap() += 1;
+                    let files = self.server_files.lock().unwrap();
+                    let server = directory_merkle_summary(
+                        s.generation,
+                        files.values().map(|f| {
+                            (
+                                f.path.as_str(),
+                                f.sha256,
+                                f.authenticode_sha256,
+                                f.size,
+                                f.fixed_volume,
+                                f.user_writable,
+                            )
+                        }),
+                    )
+                    .unwrap();
+                    let diff = diff_merkle_summaries(&s, &server);
+                    let affected: BTreeSet<&str> = diff
+                        .differing_directories
+                        .iter()
+                        .chain(diff.missing_on_agent.iter())
+                        .map(String::as_str)
+                        .collect();
+                    let server_paths: Vec<Text<32_767>> = files
+                        .values()
+                        .filter(|f| affected.contains(normalize_directory_key(&f.path).as_str()))
+                        .map(|f| Text::new(f.path.clone()).unwrap())
+                        .collect();
+                    Ok(ReconcileReply {
+                        generation: s.generation,
+                        in_sync: diff.is_empty(),
+                        resync_required: false,
+                        differing_directories: BoundedVec::new(
+                            diff.differing_directories
+                                .into_iter()
+                                .map(|d| Text::new(d).unwrap())
+                                .collect(),
+                        )
+                        .unwrap(),
+                        missing_on_agent: BoundedVec::new(
+                            diff.missing_on_agent
+                                .into_iter()
+                                .map(|d| Text::new(d).unwrap())
+                                .collect(),
+                        )
+                        .unwrap(),
+                        server_paths: BoundedVec::new(server_paths).unwrap(),
+                    })
+                })
+            }
+        }
+
+        let source = Arc::new(FakeSource::with_items(vec![
+            item(r"C:\Stable\a.exe", 1),
+            item(r"C:\Stable\b.exe", 2),
+            item(r"C:\Drifted\c.exe", 3),
+        ]));
+        let transport = ServerSimTransport {
+            batches: Mutex::new(Vec::new()),
+            reconcile_calls: Mutex::new(0),
+            server_files: Mutex::new(BTreeMap::new()),
+            seq: Mutex::new(0),
+        };
+        let mut sync = InventorySync::new(source).with_full_sync_days(7);
+        let t0 = ts();
+        assert!(sync.sync(&transport, t0, false).await.unwrap().complete);
+        assert_eq!(transport.batches.lock().unwrap().len(), 1);
+
+        // Simulate silent server drift: server has old hash in C:\Drifted and a stale file in C:\Gone.
+        {
+            let mut sf = transport.server_files.lock().unwrap();
+            sf.insert(path_key(r"C:\Drifted\c.exe"), item(r"C:\Drifted\c.exe", 99));
+            sf.insert(path_key(r"C:\Gone\old.exe"), item(r"C:\Gone\old.exe", 77));
+        }
+
+        // Advance 7 days -> automatic Merkle reconciliation runs and repairs ONLY C:\Drifted + C:\Gone!
+        let t7 = Timestamp::from_unix_micros(t0.unix_micros() + 7 * 86_400_000_000).unwrap();
+        let outcome = sync.sync(&transport, t7, false).await.unwrap();
+        assert_eq!(*transport.reconcile_calls.lock().unwrap(), 1);
+        assert_eq!(outcome.batches_sent, 1);
+        assert_eq!(outcome.entries_sent, 2); // 1 Present (c.exe) + 1 Removed (old.exe)
+        {
+            let batches = transport.batches.lock().unwrap();
+            let repair = batches.last().unwrap();
+            assert_eq!(
+                repair.kind,
+                BatchKind::Delta,
+                "must not re-upload full snapshot"
+            );
+            assert!(
+                !repair
+                    .entries
+                    .as_slice()
+                    .iter()
+                    .any(|e| e.path.as_str().contains("Stable")),
+                "untouched directory must not be re-uploaded"
+            );
+        }
+        // Server state now matches agent identically; next reconcile is in_sync with 0 deltas.
+        let rec = sync.reconcile_merkle(&transport, t7).await.unwrap();
+        assert!(rec.in_sync);
+        assert_eq!(rec.repair_batches_sent, 0);
+    }
+
+    #[tokio::test]
+    async fn pull_inventory_supports_filtered_prefix_and_full_pull_even_on_metered_link() {
+        let source = Arc::new(FakeSource::with_items(vec![
+            item(r"C:\Program Files\App\a.exe", 1),
+            item(r"C:\Tools\t.exe", 2),
+        ]));
+        let transport = FakeTransport::new();
+        let mut sync = InventorySync::new(source);
+        assert!(sync.sync(&transport, ts(), false).await.unwrap().complete);
+        assert_eq!(transport.calls.lock().unwrap().len(), 1);
+
+        // Filtered pull on a metered link uploads ONLY C:\Tools\t.exe.
+        sync.request_pull(Some(r"C:\Tools".into()));
+        let filtered = sync.sync(&transport, ts(), true).await.unwrap();
+        assert_eq!(filtered.batches_sent, 1);
+        assert_eq!(filtered.entries_sent, 1);
+        {
+            let calls = transport.calls.lock().unwrap();
+            let last = calls.last().unwrap();
+            assert_eq!(last.kind, BatchKind::Delta);
+            assert_eq!(last.entries.as_slice()[0].path.as_str(), r"C:\Tools\t.exe");
+        }
+
+        // Full pull on a metered link bumps generation and uploads a fresh complete snapshot.
+        sync.request_pull(None);
+        let full = sync.sync(&transport, ts(), true).await.unwrap();
+        assert!(full.complete);
+        assert_eq!(full.entries_sent, 2);
+        let calls = transport.calls.lock().unwrap();
+        let last = calls.last().unwrap();
+        assert_eq!(last.generation, 2);
+        assert_eq!(last.kind, BatchKind::Snapshot { final_batch: true });
     }
 }
