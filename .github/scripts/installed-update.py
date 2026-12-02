@@ -1,6 +1,7 @@
 """Drive one signed rollout through the installed service on a disposable Windows guest."""
 
 import argparse
+from collections import deque
 from datetime import datetime, timedelta
 import hashlib
 import io
@@ -42,8 +43,55 @@ MSI_ACTIONS = {
     "InstallValidate", "InstallInitialize", "RemoveExistingProducts", "UnlockForUninstall",
     "StopServices", "DeleteServices", "RemoveFiles", "InstallFiles", "InstallServices",
     "ConfigureRecovery", "ConfigureRecoveryFlag", "ConfigureWatchdogRecovery", "ConfigureWatchdogRecoveryFlag",
-    "StartServices", "InstallFinalize", "ExecuteAction", "INSTALL",
+    "StartServices", "MsiConfigureServices", "RemoveFolders", "CreateFolders", "RemoveRegistryValues",
+    "WriteRegistryValues", "RegisterProduct", "PublishProduct", "InstallFinalize", "ExecuteAction", "INSTALL",
 }
+
+# Compare product codes on the guest only. Nested removal reverses the
+# install direction, so both codes are needed to exclude the forward upgrade.
+MSI_GUID = r"\{[0-9A-Fa-f]{8}(?:-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}\}"
+MSI_IDENTITY = re.compile(r"Property\(([SN])\): (ProductCode|UPGRADINGPRODUCTCODE|PALISADE_DOWNGRADE_DETECTED) = ("
+                          + MSI_GUID + r")")
+MSI_PREFIX = re.compile(r"MSI \([sc]\) \([0-9a-fA-F]+[:!][0-9a-fA-F]+\) \[[\d:.]+\]: ")
+ENGINE_ERRORS = {1601, 1603, 1605, 1610, 1612, 1618, 1619, 1620, 1625, 1638}
+MSI_ERRORS = ENGINE_ERRORS | {1303, 1304, 1305, 1306, 1310, 1321, 1402, 1406, 1708, 1714,
+                             1721, 1722, 1723, 1920, 1921, 1922, 1923, 1926, 1939, 1943, 1944, 2203}
+SERVICE_ERRORS = {5, 32, 1051, 1052, 1053, 1056, 1058, 1060, 1061, 1062, 1067, 1068, 1069, 1072, 1073}
+
+
+def msi_execution_event(line):
+    """Project installer records to fixed names and codes. Drop their arguments."""
+    prefix = MSI_PREFIX.match(line)
+    if prefix:
+        line = line[prefix.end():]
+        action = re.match(r"Executing op: ActionStart\(Name=(\w+)[,)]", line)
+        if action and action[1] in MSI_ACTIONS:
+            return {"action": action[1]}
+        scheduled = re.match(r"Executing op: CustomActionSchedule\(Action=(\w+),", line)
+        if scheduled and scheduled[1] in MSI_ACTIONS:
+            return {"deferred_action": scheduled[1]}
+        service = re.fullmatch(r"Executing op: ServiceControl\(,Name=(PalisadeAgent|PalisadeWatchdog),"
+                               r"Action=(1|2|8),(?:Wait=[01],)?,?\)", line)
+        if service:
+            return {"service": service[1], "control": int(service[2])}
+        removal_error = re.fullmatch(r"Note: 1: 1714 2: Palisade 3: (\d{4})", line)
+        if removal_error and int(removal_error[1]) in ENGINE_ERRORS:
+            return {"msi_note": 1714, "removal_error": int(removal_error[1])}
+        note = re.match(r"Note: 1: (\d{4})(?: |$)", line)
+        if note and int(note[1]) in MSI_ERRORS:
+            return {"msi_note": int(note[1])}
+    custom = re.fullmatch(r"CustomAction (\w+) returned actual error code (\d{1,4})"
+                          r"(?: \(note this may not be 100% accurate if translation happened inside sandbox\))?", line)
+    if custom and custom[1] in MSI_ACTIONS and int(custom[2]) in SERVICE_ERRORS | ENGINE_ERRORS:
+        return {"custom_action": custom[1], "return_code": int(custom[2])}
+    error = re.match(r"(?:Product: Palisade -- )?Error (\d{4})\.(?: |$)", line)
+    if error and int(error[1]) in MSI_ERRORS:
+        return {"msi_error": int(error[1])}
+    service_error = re.fullmatch(r"\[SC\] (?:ControlService|OpenService|StartService|DeleteService|"
+                                 r"ChangeServiceConfig2) FAILED (\d{1,4}):", line)
+    if service_error and int(service_error[1]) in SERVICE_ERRORS:
+        return {"sc_error": int(service_error[1])}
+    return None
 
 
 def parse_recovery_msi_log(lines, source, transaction):
@@ -51,11 +99,48 @@ def parse_recovery_msi_log(lines, source, transaction):
     actions = []
     policies = {}
     refusal = None
+    identity = {"S": {}, "N": {}}
+    recent = deque(maxlen=12)
+    undoing = False
+    removing = False
+    first_failure = None
+    engine_returns = []
+    removal_status = []
     for line in lines:
         line = line.strip()
         matched = matched or bool(source.fullmatch(line)) or (
             transaction is not None and line == f"Property(S): PALISADE_RECOVERY = {transaction}")
-        action = re.fullmatch(r"Action ended [\d:]+: (\w+)\. Return value 3\.", line)
+        prop = MSI_IDENTITY.fullmatch(line)
+        if prop:
+            identity[prop[1]][prop[2]] = prop[3].upper()
+        removal = re.fullmatch(r"Property\(([SN])\): REMOVE = ALL", line)
+        if removal:
+            identity[removal[1]]["remove_all"] = True
+        if first_failure is None:
+            # InstallFinalize can run the undo script before it returns 3.
+            if line.startswith("Rollback: "):
+                undoing = True
+            event = None if undoing else msi_execution_event(line)
+            if event and (not recent or recent[-1] != event):
+                recent.append(event)
+            if re.fullmatch(r"Action start [\d:]+: RemoveExistingProducts\.", line):
+                removing = True
+            elif re.fullmatch(r"Action ended [\d:]+: RemoveExistingProducts\. Return value \d+\.", line):
+                removing = False
+        engine = re.fullmatch(MSI_PREFIX.pattern + r"MainEngineThread is returning (\d{4})", line)
+        if engine and int(engine[1]) in ENGINE_ERRORS and int(engine[1]) not in engine_returns:
+            engine_returns.append(int(engine[1]))
+        removed = re.fullmatch(MSI_PREFIX.pattern + r"Windows Installer removed the product\. Product Name: Palisade\. "
+                               r"Product Version: [\d.]+\. Product Language: \d+\. Manufacturer: Palisade Project\. "
+                               r"Removal success or error status: (0|\d{4})\.", line)
+        if removed and int(removed[1]) in ENGINE_ERRORS | {0, 3010} and int(removed[1]) not in removal_status:
+            removal_status.append(int(removed[1]))
+        action = re.fullmatch(r"Action ended [\d:]+: ([\w.]+)\. Return value 3\.", line)
+        if action and first_failure is None:
+            first_failure = {"action": action[1] if action[1] in MSI_ACTIONS else "other",
+                             "preceding_records": list(recent)}
+            if removing:
+                first_failure["during_remove_existing_products"] = True
         if action and action[1] in MSI_ACTIONS and action[1] not in actions:
             actions.append(action[1])
         policy = re.fullmatch(
@@ -67,9 +152,14 @@ def parse_recovery_msi_log(lines, source, transaction):
                              r"(related-products|entry-properties|verifier-path|installed-verifier|verifier-launch)", line)
         if stage:
             refusal = stage[1]
-    if matched:
-        return {"log": "matched", "failed_actions": actions, "machine_policy": policies, "refusal": refusal}
-    return None
+    diagnostic = {"failed_actions": actions, "machine_policy": policies, "refusal": refusal}
+    if first_failure:
+        diagnostic["first_failure"] = first_failure
+    if engine_returns:
+        diagnostic["engine_returns"] = engine_returns
+    if removal_status:
+        diagnostic["removal_status"] = removal_status
+    return matched, identity, diagnostic
 
 
 def recovery_msi_diagnostics(folders, previous, since, transaction=None):
@@ -77,7 +167,9 @@ def recovery_msi_diagnostics(folders, previous, since, transaction=None):
         r"(?:\*{7} Product: |Property\([SC]\): OriginalDatabase = |"
         r"MSI \([sc]\) \([^)]*\) \[[\d:.]+\]: Original package ==> )"
         + re.escape(str(previous)), re.IGNORECASE)
-    for folder in folders:
+    parent = parent_pair = None
+    removals = {}
+    for folder in dict.fromkeys(folders):
         for path in folder.glob("MSI*.LOG"):
             try:
                 if path.stat().st_mtime < since:
@@ -91,12 +183,27 @@ def recovery_msi_diagnostics(folders, previous, since, transaction=None):
                     elif prefix.endswith(b"\0"):
                         encoding = "utf-16-le"
                     with io.TextIOWrapper(stream, encoding=encoding, errors="replace") as lines:
-                        diagnostic = parse_recovery_msi_log(lines, source, transaction)
-                    if diagnostic:
-                        return diagnostic
+                        matched, identity, diagnostic = parse_recovery_msi_log(lines, source, transaction)
             except OSError:
                 continue
-    return {"log": "unavailable"}
+            if matched:
+                if parent is None or ("first_failure" in diagnostic and "first_failure" not in parent):
+                    parent = diagnostic
+                    server = identity["S"]
+                    parent_pair = (server.get("ProductCode"), server.get("PALISADE_DOWNGRADE_DETECTED"))
+            elif "first_failure" in diagnostic or "engine_returns" in diagnostic or "removal_status" in diagnostic:
+                # A separate nested log can use Property(N) or Property(S).
+                # With both present the overall result belongs to the outer package.
+                package = identity["S"] or identity["N"]
+                if package.get("remove_all") and "UPGRADINGPRODUCTCODE" in package and "ProductCode" in package:
+                    pair = (package["UPGRADINGPRODUCTCODE"], package["ProductCode"])
+                    if removals.setdefault(pair, diagnostic) != diagnostic:
+                        removals[pair] = {"log": "ambiguous"}
+    if parent is None:
+        return {"log": "unavailable"}
+    if parent_pair in removals:
+        parent["nested_removal"] = removals[parent_pair]
+    return {"log": "matched", **parent}
 
 
 def fields(stream):
