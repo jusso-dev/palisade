@@ -13,9 +13,12 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 
+use super::recovery::RecoveryGrant;
+use crate::policy_cache::{Protector, SharedTrust};
 use palisade_core::platform::Clock;
 use palisade_policy::model::UpdateSettings;
-use palisade_proto::events::{HostId, Timestamp};
+use palisade_proto::events::{HostId, TenantId, Timestamp};
+use palisade_proto::pki::unlock::recovery::{self, RecoveryScope};
 use palisade_proto::pki::{SkewTolerance, UpdateRootPointer};
 use palisade_proto::update::{
     AgentVersion, Arch, MAX_MANIFEST_BYTES, MAX_ROOT_BYTES, PACKAGE_CHUNK, PATH_UPDATE_MANIFEST,
@@ -41,6 +44,14 @@ use crate::comms::transport::Client;
 /// Network transport for fetching update root, signed manifest, and package chunks.
 #[allow(async_fn_in_trait)]
 pub trait UpdateTransport {
+    /// Retrieves an existing grant for the exact verified device update.
+    async fn fetch_recovery_grant(
+        &self,
+        _scope: &RecoveryScope,
+    ) -> Result<Option<RecoveryGrant>, String> {
+        Ok(None)
+    }
+
     /// Fetches `/v1/update/root`.
     ///
     /// # Errors
@@ -81,6 +92,30 @@ fn arch_query(arch: Arch) -> &'static str {
 }
 
 impl UpdateTransport for ClientUpdateTransport {
+    async fn fetch_recovery_grant(
+        &self,
+        scope: &RecoveryScope,
+    ) -> Result<Option<RecoveryGrant>, String> {
+        let request = serde_json::to_vec(scope).map_err(|_| "cannot encode recovery scope")?;
+        let reply = self
+            .0
+            .request(
+                "POST",
+                recovery::PATH_RECOVERY_GRANT,
+                Some(&request),
+                recovery::MAX_GRANT_BYTES,
+            )
+            .await
+            .map_err(|_| "recovery grant transport unavailable")?;
+        match reply.status {
+            200 => Ok(Some(RecoveryGrant::new(reply.body))),
+            // Servers predating device grant retrieval return 404.
+            204 | 404 => Ok(None),
+            409 => Err("recovery approval pending".into()),
+            code => Err(format!("recovery grant request returned HTTP {code}")),
+        }
+    }
+
     async fn fetch_root(&self) -> Result<Vec<u8>, String> {
         let resp = self
             .0
@@ -175,6 +210,7 @@ pub struct HelperLauncherInstaller {
     data_dir: PathBuf,
     helper_exe: PathBuf,
     from_version: AgentVersion,
+    recovery_scope: Option<RecoveryScope>,
     staged_msi: Option<PathBuf>,
     rollback_manifest: Option<UpdateManifest>,
     publisher_pin: PublisherPin,
@@ -199,6 +235,7 @@ impl HelperLauncherInstaller {
             data_dir: data_dir.into(),
             helper_exe: helper_exe.into(),
             from_version,
+            recovery_scope: None,
             staged_msi: None,
             rollback_manifest: None,
             publisher_pin,
@@ -242,9 +279,11 @@ impl Installer for HelperLauncherInstaller {
         &mut self,
         offer: &UpdateOffer,
         rollback_manifest: &UpdateManifest,
+        recovery_scope: Option<RecoveryScope>,
         commit_timeout: std::time::Duration,
         download_ms: u64,
     ) {
+        self.recovery_scope = recovery_scope;
         self.rollback_manifest = Some(rollback_manifest.clone());
         self.rollout = Some(offer.rollout);
         self.commit_timeout_secs = u32::try_from(commit_timeout.as_secs()).unwrap_or(u32::MAX);
@@ -272,6 +311,7 @@ impl Installer for HelperLauncherInstaller {
             .map_err(|e| format!("cannot stage updater helper: {e}"))?;
         let plan_path = staged_helper.with_file_name("plan.json");
         let plan = HelperPlan {
+            recovery_scope: self.recovery_scope,
             data_dir: self.data_dir.clone(),
             from_version: self.from_version,
             to_version: manifest.version,
@@ -356,12 +396,50 @@ pub struct UpdateManager {
     verifier: Box<dyn PackageVerifier>,
     installer: Box<dyn Installer + Send + Sync>,
     device_probe: Box<dyn DeviceStateProbe>,
+    recovery: Option<RecoveryIntake>,
     cached_root: Option<(UpdateRootPointer, Vec<u8>)>,
     pending_report: Option<UpdateReport>,
     last_reported: Option<UpdateReport>,
     admin_requested: bool,
     downgrade_authorised: bool,
     event_sink: Option<UpdateEventSink>,
+}
+
+struct RecoveryIntake {
+    tenant: TenantId,
+    trust: SharedTrust,
+    protector: Box<dyn Protector>,
+}
+
+impl RecoveryIntake {
+    async fn stage(
+        &self,
+        data_dir: &Path,
+        device: HostId,
+        scope: &RecoveryScope,
+        transport: &impl UpdateTransport,
+        now: Timestamp,
+    ) -> Result<(), String> {
+        let Some(grant) = transport.fetch_recovery_grant(scope).await? else {
+            return RecoveryGrant::clear(data_dir)
+                .map_err(|_| "cannot clear old recovery grant".into());
+        };
+        // Intake checks identity, release evidence and time. The redemption
+        // gate must check the durable revoked/spent state before using it.
+        recovery::verify(
+            grant.text().map_err(|_| "invalid recovery grant")?,
+            &self.trust.load(),
+            self.tenant,
+            device,
+            scope,
+            now,
+            |_| false,
+        )
+        .map_err(|_| "recovery grant failed verification")?;
+        grant
+            .save(data_dir, scope.transaction, self.protector.as_ref())
+            .map_err(|_| "cannot store protected recovery grant".into())
+    }
 }
 
 impl std::fmt::Debug for UpdateManager {
@@ -402,6 +480,7 @@ impl UpdateManager {
             verifier: Box::new(FileidMsiVerifier),
             installer: Box::new(Unsupported),
             device_probe: Box::new(DefaultDeviceProbe),
+            recovery: None,
             cached_root: None,
             pending_report,
             last_reported: None,
@@ -409,6 +488,23 @@ impl UpdateManager {
             downgrade_authorised: false,
             event_sink: None,
         }
+    }
+
+    /// Enables enrolled recovery delivery using the device identity, live
+    /// trust set and the machine protector of its private data directory.
+    #[must_use]
+    pub fn with_recovery(
+        mut self,
+        tenant: TenantId,
+        trust: SharedTrust,
+        protector: Box<dyn Protector>,
+    ) -> Self {
+        self.recovery = Some(RecoveryIntake {
+            tenant,
+            trust,
+            protector,
+        });
+        self
     }
 
     /// Overrides the target architecture (primarily for cross-platform tests).
@@ -700,9 +796,23 @@ impl UpdateManager {
 
         // 5. Re-hash + MSI Authenticode & publisher pin verification + install handoff.
         let install_start = self.clock.monotonic().0;
+        let scope = (manifest.version > rollback_manifest.version).then(|| RecoveryScope {
+            transaction: recovery::rollout_transaction(offer.rollout, self.device),
+            arch,
+            source: (&manifest).into(),
+            destination: (&rollback_manifest).into(),
+        });
+        if let (Some(intake), Some(scope)) = (&self.recovery, &scope)
+            && let Err(error) = intake
+                .stage(&self.data_dir, self.device, scope, transport, now)
+                .await
+        {
+            return self.queue_report(manifest.version, UpdateState::Blocked, Some(error));
+        }
         self.installer.set_offer_context(
             offer,
             &rollback_manifest,
+            scope,
             self.policy.commit_timeout,
             download_ms,
         );

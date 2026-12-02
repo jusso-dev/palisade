@@ -124,6 +124,10 @@ async fn issue_recovery_approval_from_verified_releases_and_revoke() {
         let response = post(&h.router, &path, &issuer, &request).await;
         let issued = if dual {
             assert_eq!(response.status(), StatusCode::ACCEPTED);
+            assert!(matches!(
+                h.service.recovery_grant(h.tenant, h.device, &scope),
+                Err(UnlockError::InvalidState(_))
+            ));
             let pending = json_body(response).await;
             assert!(pending.get("token").is_none());
             assert_eq!(pending["record"]["recovery"], json!(scope));
@@ -156,6 +160,13 @@ async fn issue_recovery_approval_from_verified_releases_and_revoke() {
                 revoked.contains(n)
             })
         };
+        let delivered = h
+            .service
+            .recovery_grant(h.tenant, h.device, &scope)
+            .unwrap()
+            .unwrap();
+        assert!(delivered.expose().as_slice() == token.as_bytes());
+        assert!(!format!("{:?}", h.service.store.get_token(h.tenant, id)).contains(token));
         let nonce = verify(&[]).unwrap();
         // Rechecking a pending transaction is side-effect free.
         assert_eq!(verify(&[]).unwrap(), nonce);

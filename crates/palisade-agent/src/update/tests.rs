@@ -1014,6 +1014,7 @@ fn make_helper_plan(
     std::fs::write(&staged_msi, msi_bytes).unwrap();
     let digests = PackageDigests::of(msi_bytes);
     HelperPlan {
+        recovery_scope: None,
         data_dir: data_dir.to_path_buf(),
         from_version: v(from),
         to_version: v(to),
@@ -1152,7 +1153,16 @@ fn check_broken_build_rollback(rollback_exit: MsiExitCode) {
         )
         .unwrap();
 
-    let plan = make_helper_plan(dir.path(), "0.1.0", "0.2.0", b"msi-v0.2.0-broken", 600);
+    use palisade_proto::pki::unlock::recovery::{RecoveryScope, rollout_transaction};
+    let candidate = b"msi-v0.2.0-broken";
+    let mut plan = make_helper_plan(dir.path(), "0.1.0", "0.2.0", candidate, 600);
+    let scope = RecoveryScope {
+        transaction: rollout_transaction(plan.rollout.unwrap(), device(1)),
+        arch: plan.rollback_manifest.arch,
+        source: (&release("0.2.0", plan.rollback_manifest.arch, candidate)).into(),
+        destination: (&plan.rollback_manifest).into(),
+    };
+    plan.recovery_scope = Some(scope);
     let (services, installed) = LinkedServices::new(v("0.1.0"));
     let msi = MockMsi {
         upgrade_version: v("0.2.0"),
@@ -1204,6 +1214,7 @@ fn check_broken_build_rollback(rollback_exit: MsiExitCode) {
             .load()
             .unwrap()
             .unwrap();
+        assert_eq!(tx.recovery_scope, Some(scope));
         assert!(matches!(tx.phase, TransactionPhase::RollingBack { .. }));
         assert!(cache.load_snapshot().unwrap().is_some());
         assert_eq!(
@@ -1409,6 +1420,7 @@ fn power_loss_at_every_phase_recovers_to_n_or_n_plus_1_never_no_agent() {
         std::fs::write(&staged, b"msi-v0.2.0").unwrap();
 
         let tx = UpdateTransaction {
+            recovery_scope: None,
             from_version: v("0.1.0"),
             to_version: v("0.2.0"),
             rollout: None,
@@ -2058,9 +2070,13 @@ fn update_manager_handles_offer_downloads_verifies_and_reports_via_transport() {
             &mut self,
             offer: &UpdateOffer,
             rollback: &UpdateManifest,
+            recovery_scope: Option<palisade_proto::pki::unlock::recovery::RecoveryScope>,
             timeout: Duration,
             _: u64,
         ) {
+            let scope = recovery_scope.unwrap();
+            assert_eq!(scope.source.version, offer.version);
+            assert_eq!(scope.destination, rollback.into());
             assert!(rollback.version < offer.version);
             assert_eq!(rollback.arch, Arch::X86_64);
             self.0 = Some((offer.rollout, timeout));

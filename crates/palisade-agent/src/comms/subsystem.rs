@@ -407,6 +407,11 @@ impl CommsSubsystem {
                 identity.device,
                 running,
                 Arc::clone(&self.clock),
+            )
+            .with_recovery(
+                identity.tenant,
+                ctx.trust.clone(),
+                (self.protector)().map_err(StartError::Identity)?,
             );
             if let Ok(current_exe) = std::env::current_exe()
                 && let Some(dir) = current_exe.parent()

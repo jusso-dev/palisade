@@ -105,6 +105,10 @@ impl CommitWindow {
 /// Complete durable record of one self-update transaction.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UpdateTransaction {
+    /// Independently established device transaction and verified release identities.
+    /// Older plans and journals omit this field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery_scope: Option<palisade_proto::pki::unlock::recovery::RecoveryScope>,
     /// Version installed before the update started (`N`).
     pub from_version: AgentVersion,
     /// Target version being installed (`N+1`).

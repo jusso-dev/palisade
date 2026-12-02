@@ -494,7 +494,9 @@ issuer and verified update store attached exposes
 `POST /api/v1/devices/{id}/recovery-approvals`. Supply a per-update UUIDv7
 `transaction`, `arch` (`x86_64` or `aarch64`), `source_version` (failed N+1),
 `destination_version` (previous N), `reason`, and optionally `ticket` and
-`lifetime_secs`. The destination must be older. The issuer takes SHA-256 and
+`lifetime_secs`. For a staged rollout, supply its `rollout` ID instead of `transaction`.
+The server checks the tenant, target version and architecture, and derives the
+same device-specific transaction as the agent. The destination must be older. The issuer takes SHA-256 and
 SHA-512 for each package from the store, which checks both hashes and length
 against the signed release manifest at publication.
 
@@ -529,18 +531,28 @@ cargo test --locked -p palisade-server -p palisade-proto --lib recovery_
 cargo test --locked -p palisade-agent --lib tamper::tests::recovery
 ```
 
-**Installed automatic recovery remains open.** The helper and MSI still use the
-existing downgrade gate. Check-in offers carry the candidate version, rollout
-ID and percentage. The helper rechecks the cached package against the journal
-and invokes MSI in reinstall mode. WiX requires both `ALLOWDOWNGRADE=1` and
-a successful `--unlock-downgrade` check by the enrolled agent, including for
-a custom data directory. The portable helper test models MSI refusal (1603)
-twice and checks that the snapshot and journal survive. Completing the installed
-path requires a stable per-update transaction ID in protected storage, protected
-approval delivery before upgrade, and independent verification of the failed
-candidate and cached MSI, including older MSIs. The installer must bind durable
-nonce redemption to that transaction and handle interrupted retries while
-honoring expiry and delivered revocations. The TUF target's `allow_downgrade`
+After verifying the offered and running release manifests, an enrolled agent
+posts the transaction, architecture and both release identities to
+`/v1/update/recovery-grant` on its mTLS listener. The server checks the
+certificate, reservation and active approval. Retrying returns the original
+signed bytes with `Cache-Control: no-store`. Pending approval blocks handoff
+until the next check-in. A revoked, expired, used or absent grant supplies no
+credential. Grants in the existing in-memory unlock store last for the server
+process lifetime. The ordinary check-in schema is unchanged.
+
+The agent verifies the v2 signature and scope before atomically saving the
+machine-protected credential in `update/recovery.grant`. Windows uses DPAPI
+in the installer's private data directory. The helper plan and transaction
+journal carry `recovery_scope` with the transaction, architecture, both
+versions and both pairs of digests. An older journal omits the field.
+
+**Installed automatic recovery remains open.** The helper and MSI still use
+the existing downgrade gate. WiX requires both `ALLOWDOWNGRADE=1` and
+a successful `--unlock-downgrade` check by the enrolled agent. The portable
+helper test models MSI refusal (1603) twice and checks the snapshot and journal
+survive. The installed gate must independently verify the failed candidate and
+cached MSI, bind durable nonce redemption to the transaction, and handle
+interrupted retries while honoring expiry and delivered revocations. The TUF target's `allow_downgrade`
 flag remains a separate release policy.
 
 The portable store rollback fixture exercises the helper with a disposable sealed

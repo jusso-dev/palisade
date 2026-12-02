@@ -136,6 +136,15 @@ pub enum TokenStatus {
     Revoked,
 }
 
+fn delivery_context(tenant_id: TenantId, row_id: &str) -> RowContext<'_> {
+    RowContext {
+        tenant_id,
+        table: "unlock_token",
+        column: "recovery_grant",
+        row_id,
+    }
+}
+
 /// Stored metadata for one break-glass unlock token (never holds the signed
 /// token text).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -152,6 +161,9 @@ pub struct UnlockTokenRecord {
     pub ops: Operations,
     /// Exact approved transaction and releases for a v2 recovery approval.
     pub recovery: Option<RecoveryScope>,
+    // Only v2 approvals have a device-deliverable copy. Encrypted atomically
+    // with activation, and never included in metadata or audit responses.
+    delivery: Option<EncryptedField>,
     /// Random 128-bit replay nonce embedded in the token.
     pub nonce: [u8; 16],
     /// Issuing administrator ID.
@@ -650,6 +662,7 @@ impl UnlockStore for MemoryUnlockStore {
                     )
                 {
                     rec.status = TokenStatus::Used;
+                    rec.delivery = None;
                 }
                 return Some(rec.clone());
             }
@@ -881,7 +894,8 @@ impl UnlockService {
             ));
         }
         let needs_approval = self.policy.requires_dual_approval(req.ops);
-        let record = UnlockTokenRecord {
+        let mut record = UnlockTokenRecord {
+            delivery: None,
             id,
             tenant: req.tenant,
             device: req.device,
@@ -927,6 +941,7 @@ impl UnlockService {
         }
 
         let text = self.sign_token(claims, record.recovery.as_ref())?;
+        record.delivery = self.seal_delivery(&record, &text)?;
         self.store.insert_token(record.clone());
         self.store.append_audit(UnlockAuditEntry {
             at: now.to_string(),
@@ -958,6 +973,59 @@ impl UnlockService {
         }
         .map(Secret::new)
         .map_err(|e| UnlockError::Crypto(e.to_string()))
+    }
+
+    fn seal_delivery(
+        &self,
+        record: &UnlockTokenRecord,
+        token: &Secret<String>,
+    ) -> Result<Option<EncryptedField>, UnlockError> {
+        if record.recovery.is_none() {
+            return Ok(None);
+        }
+        let row = record.id.to_string();
+        EncryptedField::seal(
+            &delivery_context(record.tenant, &row),
+            token.expose().as_bytes(),
+            self.kek.as_ref(),
+        )
+        .map(Some)
+        .map_err(|e| UnlockError::Crypto(e.to_string()))
+    }
+
+    /// Retrieves the original signature without consuming, extending or reissuing it.
+    pub(crate) fn recovery_grant(
+        &self,
+        tenant: TenantId,
+        device: HostId,
+        scope: &RecoveryScope,
+    ) -> Result<Option<Secret<Vec<u8>>>, UnlockError> {
+        let now = self.clock.now();
+        let records = self.store.list_tokens(tenant, Some(device));
+        let mut pending = false;
+        for record in records
+            .iter()
+            .filter(|r| r.recovery.as_ref() == Some(scope))
+        {
+            match record.effective_status(now) {
+                TokenStatus::PendingApproval => pending = true,
+                TokenStatus::Active if now >= record.not_before => {
+                    let row = record.id.to_string();
+                    let sealed = record.delivery.as_ref().ok_or_else(|| {
+                        UnlockError::Crypto("missing sealed recovery approval".into())
+                    })?;
+                    let mut plain = sealed
+                        .open(&delivery_context(tenant, &row), self.kek.as_ref())
+                        .map_err(|e| UnlockError::Crypto(e.to_string()))?;
+                    return Ok(Some(Secret::new(std::mem::take(&mut *plain))));
+                }
+                _ => {}
+            }
+        }
+        if pending {
+            return Err(UnlockError::InvalidState("recovery approval pending"));
+        }
+        Ok(None)
     }
 
     /// Second-admin approval for a `PendingApproval` token (four-eyes).
@@ -1028,6 +1096,7 @@ impl UnlockService {
         };
         let text = self.sign_token(claims, record.recovery.as_ref())?;
 
+        record.delivery = self.seal_delivery(&record, &text)?;
         record.not_before = now;
         record.expires = new_expires;
         record.approver = Some(approver);
@@ -1104,6 +1173,7 @@ impl UnlockService {
             }
         };
         record.status = next_status;
+        record.delivery = None;
         record.revoked_at = Some(now);
         record.revoked_by = Some(actor);
         if !self
@@ -2034,7 +2104,8 @@ async fn http_issue_token(
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RecoveryRequest {
-    transaction: Uuid7,
+    transaction: Option<Uuid7>,
+    rollout: Option<Uuid7>,
     arch: Arch,
     source_version: AgentVersion,
     destination_version: AgentVersion,
@@ -2069,8 +2140,25 @@ async fn http_issue_recovery(
     ) else {
         return unlock_err_response(UnlockError::NotFound("verified release"));
     };
+    let transaction = match (body.transaction, body.rollout) {
+        (Some(transaction), None) => transaction,
+        (None, Some(id)) => match updates.rollout(tok.tenant, id) {
+            Ok(r) if r.arch == body.arch && r.target_version == body.source_version => {
+                recovery::rollout_transaction(id, device)
+            }
+            Ok(_) | Err(crate::update::UpdateStoreError::RolloutNotFound) => {
+                return unlock_err_response(UnlockError::NotFound("matching rollout"));
+            }
+            Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        },
+        _ => {
+            return unlock_err_response(UnlockError::InvalidRequest(
+                "supply either transaction or rollout".into(),
+            ));
+        }
+    };
     let scope = RecoveryScope {
-        transaction: body.transaction,
+        transaction,
         arch: body.arch,
         source,
         destination,

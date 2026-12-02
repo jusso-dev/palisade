@@ -193,6 +193,10 @@ impl Waiter for ThreadWaiter {
 /// Serialisable plan handed from the agent to `palisade-updater --apply`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HelperPlan {
+    /// Independently established device transaction and verified release identities.
+    /// Older plans and journals omit this field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery_scope: Option<palisade_proto::pki::unlock::recovery::RecoveryScope>,
     /// Protected agent data directory.
     pub data_dir: PathBuf,
     /// Running version before update (`N`).
@@ -570,6 +574,7 @@ where
 
         // Staging recovery restarts N. Keep this phase until cold capture has completed.
         let mut tx = UpdateTransaction {
+            recovery_scope: plan.recovery_scope,
             from_version: plan.from_version,
             to_version: plan.to_version,
             rollout: plan.rollout,

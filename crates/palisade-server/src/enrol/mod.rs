@@ -474,6 +474,10 @@ impl EnrolService {
                 palisade_proto::update::PATH_UPDATE_PACKAGE,
                 get(update_package),
             )
+            .route(
+                palisade_proto::pki::unlock::recovery::PATH_RECOVERY_GRANT,
+                post(recovery_grant),
+            )
             .merge(uploads)
             .with_state(Arc::clone(self))
     }
@@ -1795,6 +1799,45 @@ async fn check_in(
         HeaderValue::from_static(comms::ingest::summary_chain::VERSION),
     );
     response
+}
+
+async fn recovery_grant(
+    State(svc): State<Arc<EnrolService>>,
+    cert: Option<Extension<ClientCert>>,
+    body: Bytes,
+) -> Response {
+    let device = match svc.device(cert.as_ref().map(|e| &e.0)).await {
+        Ok(d) if !d.quarantined => d,
+        Ok(_) => return StatusCode::FORBIDDEN.into_response(),
+        Err(r) => return r.into_response(),
+    };
+    if body.len() > 2048 {
+        return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+    }
+    let Ok(scope) = serde_json::from_slice(&body) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    let (Some(updates), Some(unlock)) = (svc.updates.get(), svc.unlock.get()) else {
+        return StatusCode::NO_CONTENT.into_response();
+    };
+    match updates.matches_recovery_offer(device.tenant, device.device, &scope) {
+        Ok(true) => {}
+        Ok(false) => return StatusCode::NO_CONTENT.into_response(),
+        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    }
+    match unlock.recovery_grant(device.tenant, device.device, &scope) {
+        Ok(Some(mut grant)) => (
+            [
+                (header::CACHE_CONTROL, "no-store"),
+                (header::CONTENT_TYPE, "application/octet-stream"),
+            ],
+            std::mem::take(grant.expose_mut()),
+        )
+            .into_response(),
+        Ok(None) => StatusCode::NO_CONTENT.into_response(),
+        Err(crate::unlock::UnlockError::InvalidState(_)) => StatusCode::CONFLICT.into_response(),
+        Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    }
 }
 
 async fn update_root(

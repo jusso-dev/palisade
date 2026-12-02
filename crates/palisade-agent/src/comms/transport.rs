@@ -236,7 +236,7 @@ impl fmt::Display for TransportError {
 impl std::error::Error for TransportError {}
 
 /// A response: status, `Retry-After` and body.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Response {
     /// The status code.
     pub status: u16,
@@ -250,6 +250,20 @@ pub struct Response {
     pub push: bool,
     /// The body.
     pub body: Vec<u8>,
+}
+
+// Enrolment and grant retrieval can both return credentials in the body.
+impl std::fmt::Debug for Response {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Response")
+            .field("status", &self.status)
+            .field("retry_after", &self.retry_after)
+            .field("accepts_zstd", &self.accepts_zstd)
+            .field("summary_chain", &self.summary_chain)
+            .field("push", &self.push)
+            .field("body_bytes", &self.body.len())
+            .finish()
+    }
 }
 
 /// Shared across inventory, event and repository writers on one device.

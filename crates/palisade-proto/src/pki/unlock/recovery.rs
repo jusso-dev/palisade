@@ -5,7 +5,7 @@
 
 use std::fmt;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use super::{Claims, ClaimsError, DecodeError, IssueError, Operations, Reader, crockford};
 use crate::events::{HostId, Sha256Hex, TenantId, Timestamp, Uuid7};
@@ -18,8 +18,33 @@ const VERSION: u8 = 2;
 const SCOPE_LEN: usize = 16 + 1 + 2 * (12 + 32 + 64);
 const MAX_BINARY: usize = super::MAX_TOKEN_LEN + SCOPE_LEN;
 
+/// Device-authenticated retrieval of an already issued recovery credential.
+pub const PATH_RECOVERY_GRANT: &str = "/v1/update/recovery-grant";
+/// Upper bound for the grouped textual representation.
+pub const MAX_GRANT_BYTES: usize = MAX_BINARY * 2;
+
+/// One update attempt per enrolled device per rollout. A terminal device is
+/// never re-offered the same rollout. Preserve the rollout's UUIDv7 timestamp
+/// and derive its random field from both identifiers, independent of any grant.
+#[must_use]
+pub fn rollout_transaction(rollout: Uuid7, device: HostId) -> Uuid7 {
+    let mut input = b"palisade-rollout-transaction-v1\0".to_vec();
+    input.extend_from_slice(rollout.as_bytes());
+    input.extend_from_slice(device.0.as_bytes());
+    let hash = crate::pki::crypto::sha256(&input);
+    let mut bytes = *rollout.as_bytes();
+    bytes[6..].copy_from_slice(&hash[..10]);
+    bytes[6] = 0x70 | (bytes[6] & 0x0f);
+    bytes[8] = 0x80 | (bytes[8] & 0x3f);
+    match Uuid7::from_bytes(bytes) {
+        Some(id) => id,
+        None => unreachable!("version and variant set above"),
+    }
+}
+
 /// Version and verified MSI digests from a release manifest.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RecoveryRelease {
     /// Agent version installed by this package.
     pub version: AgentVersion,
@@ -40,7 +65,8 @@ impl From<&UpdateManifest> for RecoveryRelease {
 }
 
 /// Immutable identity of the downgrade within one device's update journal.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RecoveryScope {
     /// Unique per update attempt, stable across interruption of that attempt.
     pub transaction: Uuid7,
@@ -188,7 +214,7 @@ pub fn verify_grant(
     now: Timestamp,
 ) -> Result<VerifiedRecoveryGrant, RecoveryError> {
     // Grouped Crockford needs fewer than two characters per input byte.
-    if text.len() > MAX_BINARY * 2 {
+    if text.len() > MAX_GRANT_BYTES {
         return Err(DecodeError::TooLong.into());
     }
     let bytes = crockford::decode(text).ok_or(DecodeError::Text)?;

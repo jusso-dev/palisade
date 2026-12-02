@@ -384,6 +384,8 @@ impl std::error::Error for UpdateStoreError {}
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 struct Reservation {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    running_version: Option<AgentVersion>,
     last_activity_at: Timestamp,
 }
 
@@ -885,6 +887,37 @@ impl MemoryUpdateStore {
         self.change(ctx.tenant, |state, releases| state.offer(ctx, releases))
     }
 
+    /// Checks the device's committed reservation and both currently verified releases.
+    pub(crate) fn matches_recovery_offer(
+        &self,
+        tenant: TenantId,
+        device: HostId,
+        scope: &palisade_proto::pki::unlock::recovery::RecoveryScope,
+    ) -> Result<bool, UpdateStoreError> {
+        use palisade_proto::pki::unlock::recovery::{RecoveryRelease, rollout_transaction};
+        let inner = self.lock();
+        inner.decisions.read(tenant, |state| {
+            let assigned = state
+                .active_offers
+                .get(&device)
+                .and_then(|offers| offers.get(&scope.source.version))
+                .and_then(|id| state.rollouts.get(id));
+            assigned.is_some_and(|r| {
+                r.status == RolloutStatus::Active
+                    && r.arch == scope.arch
+                    && r.in_flight.get(&device).and_then(|res| res.running_version)
+                        == Some(scope.destination.version)
+                    && rollout_transaction(r.id, device) == scope.transaction
+                    && r.release_available(&inner.releases)
+            }) && [scope.source, scope.destination].iter().all(|release| {
+                inner
+                    .releases
+                    .get(&(release.version, arch_key(scope.arch)))
+                    .is_some_and(|r| RecoveryRelease::from(&r.manifest) == *release)
+            })
+        })
+    }
+
     /// Records one observation and applies its health gate in the same commit.
     pub fn record_report(
         &self,
@@ -1103,6 +1136,7 @@ impl Decisions {
             // consuming an extra concurrency or hourly quota slot.
             if let Some(res) = rollout.in_flight.get_mut(&ctx.device) {
                 res.last_activity_at = ctx.now;
+                res.running_version = Some(ctx.running_version);
             } else {
                 // Enforce max_concurrent_pct against fleet_size (100 means uncapped).
                 if rollout.throttle.max_concurrent_pct < 100 {
@@ -1132,6 +1166,7 @@ impl Decisions {
                 rollout.in_flight.insert(
                     ctx.device,
                     Reservation {
+                        running_version: Some(ctx.running_version),
                         last_activity_at: ctx.now,
                     },
                 );
@@ -1239,6 +1274,7 @@ impl Decisions {
                     .entry(device)
                     .and_modify(|res| res.last_activity_at = now)
                     .or_insert(Reservation {
+                        running_version: None,
                         last_activity_at: now,
                     });
             }

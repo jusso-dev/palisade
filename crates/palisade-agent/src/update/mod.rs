@@ -46,6 +46,7 @@ pub mod history;
 pub mod hooks;
 pub mod journal;
 pub mod manager;
+pub mod recovery;
 pub mod snapshot;
 pub mod tuf;
 #[cfg(windows)]
@@ -646,6 +647,7 @@ pub trait Installer {
         &mut self,
         _offer: &UpdateOffer,
         _rollback_manifest: &UpdateManifest,
+        _recovery: Option<palisade_proto::pki::unlock::recovery::RecoveryScope>,
         _commit_timeout: Duration,
         _download_ms: u64,
     ) {

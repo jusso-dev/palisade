@@ -3643,6 +3643,162 @@ fn restart_mid_soak_preserves_offer_attribution_and_requires_fresh_successes() {
 }
 
 #[tokio::test]
+async fn recovery_grant_is_retried_only_by_the_enrolled_offered_device() {
+    use palisade_proto::pki::unlock::recovery::{self, PATH_RECOVERY_GRANT, RecoveryScope};
+    use palisade_proto::update::Arch;
+    use palisade_server::token::{CreateTokenRequest, TokenStore as _};
+    let dir = temp_dir("recovery-delivery");
+    write_update_source(&dir);
+    let env = start_with_updates(&dir, Some(&dir.join("updates.toml"))).await;
+    let (a, device) = enrolled(&env, 91).await;
+    let (b, other) = enrolled(&env, 92).await;
+    let tenant = TenantId(DEV_TENANT.parse().unwrap());
+    let issued = env
+        .dev
+        .unlock_tokens
+        .issue(
+            CreateTokenRequest {
+                tenant,
+                env: "test".into(),
+                scopes: vec!["agent.unlock.issue".into()],
+                description: "delivery fixture".into(),
+                created_by: "alice".into(),
+                expires_at: None,
+            },
+            now(),
+        )
+        .unwrap();
+    let admin = client(&env, None);
+    let create = serde_json::json!({
+        "target_version": "0.2.0", "arch": "x86_64",
+        "schedule": {"canary_percent":100, "early_percent":100, "broad_percent":100},
+        "throttle": {"max_concurrent_pct":100, "max_per_hour":0}
+    });
+    let r = send(
+        admin.clone(),
+        env.admin,
+        &post(
+            "/dev/v1/updates/rollouts",
+            &serde_json::to_vec(&create).unwrap(),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(r.status, 201);
+    let mut report: CheckIn = serde_json::from_slice(&check_in_body()).unwrap();
+    report.arch = Some(Arch::X86_64);
+    let checkin = post("/v1/checkin", &serde_json::to_vec(&report).unwrap());
+    let reply = send(a.clone(), env.agent, &checkin).await.unwrap().json();
+    let rollout = reply["update_offer"]["rollout"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert_eq!(reply["update_offer"].as_object().unwrap().len(), 3);
+    let reply_b = send(b.clone(), env.agent, &checkin).await.unwrap().json();
+    assert_eq!(reply_b["update_offer"], reply["update_offer"]);
+    let request = serde_json::to_vec(&serde_json::json!({
+        "rollout": rollout, "arch":"x86_64", "source_version":"0.2.0", "destination_version":"0.1.0", "reason":"test recovery",
+    })).unwrap();
+    let path = format!("/api/v1/devices/{}/recovery-approvals", device.0);
+    let r = send(
+        admin.clone(),
+        env.admin,
+        &post_with_headers(
+            &path,
+            &request,
+            &format!("Authorization: Bearer {}\r\n", issued.token.expose()),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(r.status, 201);
+    let issued = r.json();
+    let original = issued["token"].as_str().unwrap();
+    let scope: RecoveryScope =
+        serde_json::from_value(issued["record"]["recovery"].clone()).unwrap();
+    assert_eq!(
+        scope.transaction,
+        recovery::rollout_transaction(rollout, device)
+    );
+    assert_ne!(
+        scope.transaction,
+        recovery::rollout_transaction(rollout, other)
+    );
+    let fetch = |cert, scope: RecoveryScope| {
+        let port = env.agent;
+        async move {
+            send(
+                cert,
+                port,
+                &post(PATH_RECOVERY_GRANT, &serde_json::to_vec(&scope).unwrap()),
+            )
+            .await
+        }
+    };
+    assert!(fetch(admin, scope).await.is_none());
+    for (cert, invalid) in [
+        (b.clone(), scope),
+        (
+            b,
+            RecoveryScope {
+                transaction: recovery::rollout_transaction(rollout, other),
+                ..scope
+            },
+        ),
+        (
+            a.clone(),
+            RecoveryScope {
+                transaction: rollout,
+                ..scope
+            },
+        ),
+        (
+            a.clone(),
+            RecoveryScope {
+                source: recovery::RecoveryRelease {
+                    sha512: scope.destination.sha512,
+                    ..scope.source
+                },
+                ..scope
+            },
+        ),
+        (
+            a.clone(),
+            RecoveryScope {
+                destination: recovery::RecoveryRelease {
+                    sha256: scope.source.sha256,
+                    ..scope.destination
+                },
+                ..scope
+            },
+        ),
+    ] {
+        let denied = fetch(cert, invalid).await.unwrap();
+        assert_eq!(denied.status, 204);
+        assert!(denied.body.is_empty());
+    }
+    // Lose the first response, then repeat check-in and retrieval. No new signature.
+    for _ in 0..2 {
+        let checkin = send(a.clone(), env.agent, &checkin).await.unwrap();
+        assert!(!checkin.body.contains(original));
+        let granted = fetch(a.clone(), scope).await.unwrap();
+        assert_eq!(granted.status, 200);
+        assert_eq!(granted.header("cache-control").as_deref(), Some("no-store"));
+        assert!(granted.body == original);
+    }
+    let id = issued["record"]["id"].as_str().unwrap().parse().unwrap();
+    env.dev
+        .unlock
+        .revoke_token(tenant, id, device.0, None)
+        .unwrap();
+    assert_eq!(fetch(a, scope).await.unwrap().status, 204);
+    env.running.shutdown().await;
+    drop(env.dev);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
 async fn update_rollout_offers_on_checkin_serves_mtls_artefacts_and_records_history() {
     use palisade_proto::update::{
         Arch, PATH_UPDATE_MANIFEST, PATH_UPDATE_PACKAGE, PATH_UPDATE_ROOT, PackageDigests,

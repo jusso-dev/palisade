@@ -253,6 +253,11 @@ struct State {
     update_root: Option<Vec<u8>>,
     update_manifests: BTreeMap<String, Vec<u8>>,
     update_packages: BTreeMap<String, Vec<u8>>,
+    recovery_status: Option<u16>,
+    grant: Option<(
+        palisade_proto::pki::unlock::recovery::RecoveryScope,
+        crate::update::recovery::RecoveryGrant,
+    )>,
     /// Signed server commands queued for `GET /v1/commands` (#62).
     signed_commands: Vec<palisade_proto::comms::commands::CommandEnvelope>,
     /// Acknowledgements received on `POST /v1/commands/ack` (#62).
@@ -647,6 +652,21 @@ impl Server {
                     return problem(403, ErrorCode::DeviceRejected);
                 }
                 self.repo(l, body)
+            }
+            l if l.starts_with("POST /v1/update/recovery-grant ") && self.known(cert) => {
+                let scope = serde_json::from_slice(body).unwrap();
+                let state = self.state.lock().unwrap();
+                if let Some(status) = state.recovery_status {
+                    return (status, "application/octet-stream", Vec::new());
+                }
+                match &state.grant {
+                    Some((expected, grant)) if *expected == scope => (
+                        200,
+                        "application/octet-stream",
+                        grant.text().unwrap().as_bytes().to_vec(),
+                    ),
+                    _ => (204, "application/octet-stream", Vec::new()),
+                }
             }
             l if l.starts_with("GET /v1/update/root ") => {
                 if !self.known(cert) {
@@ -3167,6 +3187,11 @@ async fn enrolment_and_checkin_report_detected_server_roles() {
 
 #[tokio::test]
 async fn check_in_delivers_update_policy_consumes_offer_and_reports_result_over_mtls() {
+    use crate::update::recovery::RecoveryGrant;
+    use palisade_proto::pki::unlock::{
+        Claims, Operations,
+        recovery::{self, RecoveryScope},
+    };
     use palisade_proto::update::{
         AgentVersion, Arch, Channel, PackageDigests, SignedManifest, UpdateManifest, UpdateOffer,
         UpdateRoot, UpdateState,
@@ -3312,7 +3337,53 @@ async fn check_in_delivers_update_policy_consumes_offer_and_reports_result_over_
     // initialised `trust` from the enrolled identity's original trust set.
     let mut trust_with_pointer = (*ctx.trust.load_full()).clone();
     trust_with_pointer.set_update_root(pointer);
+    let alg = SignatureAlgorithm::EcdsaP384Sha384;
+    let kid = update_signer
+        .generate(KeyPurpose::UnlockToken, alg)
+        .unwrap();
+    trust_with_pointer
+        .add_unlock_key(
+            TrustedKey::new(
+                update_signer.public_key(&kid).unwrap(),
+                KeyPurpose::UnlockToken,
+                alg,
+                KeyStatus::Active,
+                window(-1, 1),
+            )
+            .unwrap(),
+        )
+        .unwrap();
     ctx.trust.store(Arc::new(trust_with_pointer));
+    let machine = Machine(Arc::new(MemoryProtector::new().unwrap()));
+    let scope = RecoveryScope {
+        transaction: recovery::rollout_transaction(
+            uuid("019a0000-0000-7000-8000-00000000f001"),
+            identity.device,
+        ),
+        arch: manifest.arch,
+        source: (&manifest).into(),
+        destination: (&initial_manifest).into(),
+    };
+    let claims = Claims {
+        kid,
+        tenant: identity.tenant,
+        device: identity.device,
+        ops: Operations::DOWNGRADE,
+        not_before: manifest.issued_at,
+        expires: manifest.expires_at,
+        issuer: uuid(DEVICE),
+        single_use: true,
+        reason: "checkin test".into(),
+        ticket: None,
+        nonce: [17; 16],
+    };
+    let grant = |bound: &RecoveryScope| {
+        RecoveryGrant::new(
+            recovery::sign(&claims, bound, &update_signer)
+                .unwrap()
+                .into_bytes(),
+        )
+    };
     let installed = Arc::new(Mutex::new(Vec::new()));
     struct FixedClock(i64);
     impl palisade_core::platform::Clock for FixedClock {
@@ -3326,6 +3397,11 @@ async fn check_in_delivers_update_policy_consumes_offer_and_reports_result_over_
     let clock = Arc::new(FixedClock(now().unix_micros()));
     let mgr =
         crate::update::UpdateManager::new(&dir, identity.device, "0.1.0".parse().unwrap(), clock)
+            .with_recovery(
+                identity.tenant,
+                ctx.trust.clone(),
+                Box::new(machine.clone()),
+            )
             .with_arch(Some(Arch::X86_64))
             .with_verifier(Box::new(AcceptVerifier))
             .with_installer(Box::new(RecordingInstaller(Arc::clone(&installed))));
@@ -3356,7 +3432,14 @@ async fn check_in_delivers_update_policy_consumes_offer_and_reports_result_over_
     assert!(installed.lock().unwrap().is_empty());
     assert!(!rollback_path.exists());
 
-    // An intact release completes the interrupted download and permits the first handoff.
+    // Even with both MSIs intact, a valid signature for a different transaction blocks handoff.
+    env.server.state.lock().unwrap().grant = Some((
+        scope,
+        grant(&RecoveryScope {
+            transaction: identity.device.0,
+            ..scope
+        }),
+    ));
     env.server
         .state
         .lock()
@@ -3364,12 +3447,42 @@ async fn check_in_delivers_update_policy_consumes_offer_and_reports_result_over_
         .update_packages
         .insert(initial_query.into(), initial_package.to_vec());
     assert!(matches!(ctx.round(now()).await, Round::Ok { .. }));
+    assert!(installed.lock().unwrap().is_empty());
+    assert!(
+        RecoveryGrant::load(&dir, scope.transaction, &machine)
+            .unwrap()
+            .is_none()
+    );
+    for status in [409, 503] {
+        env.server.state.lock().unwrap().recovery_status = Some(status);
+        assert!(matches!(ctx.round(now()).await, Round::Ok { .. }));
+        assert!(installed.lock().unwrap().is_empty());
+    }
+    env.server.state.lock().unwrap().recovery_status = None;
+    let correct = grant(&scope);
+    let signed_text = correct.text().unwrap().as_bytes().to_vec();
+    env.server.state.lock().unwrap().grant = Some((scope, correct));
+    assert!(matches!(ctx.round(now()).await, Round::Ok { .. }));
+    let delivered = RecoveryGrant::load(&dir, scope.transaction, &machine)
+        .unwrap()
+        .unwrap();
+    assert!(delivered.text().unwrap().as_bytes() == signed_text);
+    assert!(RecoveryGrant::load(&dir, identity.device.0, &machine).is_err());
+    assert!(!format!("{delivered:?}").contains(delivered.text().unwrap()));
+    for path in ["update/recovery.grant", "update/history.json"] {
+        let on_disk = std::fs::read(dir.join(path)).unwrap();
+        assert!(
+            !on_disk
+                .windows(signed_text.len())
+                .any(|bytes| bytes == signed_text)
+        );
+    }
     assert_eq!(std::fs::read(rollback_path).unwrap(), initial_package);
     assert_eq!(*installed.lock().unwrap(), vec![manifest.version]);
     env.server.state.lock().unwrap().update_offer = None;
     assert!(matches!(ctx.round(now()).await, Round::Ok { .. }));
     let check_ins = env.server.state.lock().unwrap().check_ins.clone();
-    assert_eq!(check_ins.len(), 4);
+    assert_eq!(check_ins.len(), 7);
     assert_eq!(check_ins[0].arch, Some(Arch::X86_64));
     assert!(check_ins[0].update_report.is_none());
     for (request, reason) in [(&check_ins[1], "digest"), (&check_ins[2], "interrupted")] {
@@ -3377,7 +3490,17 @@ async fn check_in_delivers_update_policy_consumes_offer_and_reports_result_over_
         assert_eq!(report.state, UpdateState::Blocked);
         assert!(report.reason.as_ref().unwrap().as_str().contains(reason));
     }
-    let report = check_ins[3].update_report.as_ref().unwrap();
+    assert_eq!(
+        check_ins[3].update_report.as_ref().unwrap().state,
+        UpdateState::Blocked
+    );
+    for request in &check_ins[4..6] {
+        assert_eq!(
+            request.update_report.as_ref().unwrap().state,
+            UpdateState::Blocked
+        );
+    }
+    let report = check_ins[6].update_report.as_ref().unwrap();
     assert_eq!(report.version, "0.2.0".parse().unwrap());
     assert_eq!(report.state, UpdateState::Installing);
     let _ = std::fs::remove_dir_all(&dir);
