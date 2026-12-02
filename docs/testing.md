@@ -1072,6 +1072,11 @@ event and a `queue_full` report. All four replay after restart. The 250 ms
 measurement covers the paced workload on this host. Sustained input above
 the writer's throughput and stalled local storage remain unqualified.
 
+A five-kill rerun on the combined branch recovered 596 of 598 bulk offers.
+One offline offer and one retrying offer were missing, with loss-age upper
+bounds of 3.9 ms and 5.5 ms respectively. The stalled trial recovered all
+125 offers. The oldest offer beyond the synced head was 189.8 ms old.
+
 Delivery now syncs issued records before a network call can expose a sequence.
 The regression test discards an acknowledgement and discards every unsynced
 storage byte. On the original code the head disappeared. With the fix, reopen
