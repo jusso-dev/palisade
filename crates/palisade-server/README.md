@@ -548,6 +548,7 @@ are set and again when they are read.
 |---|---|---|---|
 | G001 | Path rule where users can write, or the ACL is not proven | block | block |
 | G002 | Wildcard or prefix near the root, a share no administrator vouched for, or off a fixed disk | block | hold |
+| G003 | Trust in a parent or grandparent process that matches a blocked launcher or whose identity is too broad to check | block | block |
 | G004 | Identity is only a name or version-resource text | block | block |
 | G005 | Publisher without product | hold | hold |
 | G005b | Publisher without product, for a restricted publisher | block | block |
@@ -567,9 +568,9 @@ are set and again when they are read.
 | G019 | Evidence comes only from imported or offline sources (no agent evidence) | hold | hold |
 
 Unknown facts count against the rule: an unproven ACL is user-writable, an unknown volume is
-removable, and a change that was not replayed is held. G003 (shell or interpreter parents) waits
-for parent criteria in the policy model; G006 reads only the masquerade score until advisory
-reputation (E16) exists.
+removable, and a change that was not replayed is held. Approval rechecks G003 against the
+destination group's current settings. G006 uses the masquerade score until advisory reputation
+(E16) is available.
 
 `recommend::change` turns accepted rules into a **draft**: a copy of the published policy at the
 next revision with the rules in a tagged "Recommended rules" allowlist, validated, to go through
@@ -588,6 +589,17 @@ runs and dismissal followed by restoration. Editing an item clears its approvals
 returns an attributed history entry carrying the guardrail and replay summary at the time.
 `apply` puts approved items into one draft, with `approved_by`, `approved_at` and a justification
 on each rule; `revert` undoes a recorded change with a forward draft.
+
+On a PostgreSQL-backed production server, read a pending rule with
+`GET /api/v1/groups/{group}/recommendations/{item}/rules/{rule}`. To propose an edit,
+POST to the same URL with the returned item revision in `base_revision` and a replacement
+inline `match`. Use a token with `recommend:group_write:{group}` for that group or
+`recommend:write` for the tenant. Both grants allow reading. Read-only callers can use
+`recommend:group_read:{group}` or `recommend:read`. Global destinations require a tenant grant.
+
+The response includes the new revision and audit entry. An HTTP 409 can indicate a stale
+revision. Read the current rule before retrying. Editing clears earlier approvals and replay.
+G016 blocks approval until the destination evidence and replay cover the new revision.
 
 Auto-apply is **off by default** (`Mode::Disabled`) and opt-in per group (`Mode::AutoApply`). It
 picks only items that:
