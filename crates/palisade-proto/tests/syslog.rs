@@ -40,6 +40,14 @@ fn write_syslog_fuzz_seeds() {
         "rfc5424-kv",
         "<134>1 2026-11-30T11:50:00+02:00 gw01 pktfilter - - - action=allow src_ip=10.0.0.5 dst_ip=198.51.100.20 dst_port=80 proto=tcp direction=outbound",
     );
+    write(
+        "rfc5424-regex",
+        "<134>1 2026-11-30T11:55:00Z fw-01 edgefw - - - DENY TCP 10.50.1.8:51000 -> 198.51.100.9:443",
+    );
+    write(
+        "rfc5424-custom-kv",
+        "<134>1 2026-11-30T11:56:00Z proxy-01 proxy - - - src:10.0.0.5;dst:203.0.113.4;dpt:8443;proto:tcp;act:\"allow\"",
+    );
     write("cidr-v6", "2001:db8::/32");
 }
 

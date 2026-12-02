@@ -19,6 +19,8 @@ palisade-fileid = { workspace = true }
 palisade-policy = { workspace = true }
 # Signatures and SHA-256 for the PKI module, behind its `crypto` module (ADR 0008).
 ring = { workspace = true }
+# Linear-time regex engine for configurable inbound syslog source parser profiles (#207).
+regex-automata = { workspace = true }
 # X.509 encoding for the internal CA, only with the `issuance` feature.
 rcgen = { workspace = true, optional = true }
 ruzstd = { workspace = true }

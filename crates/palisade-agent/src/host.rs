@@ -410,7 +410,20 @@ fn with_events(
         Arc::clone(&nudge),
     );
     #[cfg(windows)]
-    let health = health.with_native(native.clone());
+    let health = {
+        let eventlog_cfg = loaded.config.eventlog;
+        let audit_checker: crate::eventlog::audit_check::AuditConfigChecker = Arc::new(move || {
+            crate::eventlog::audit_check::evaluate_audit_config(
+                &crate::eventlog::audit_check::WindowsAuditPolicyReader,
+                &crate::platform::windows::WindowsRegistry,
+                &crate::eventlog::channel_mgmt::WindowsChannelConfigBackend,
+                &eventlog_cfg,
+            )
+        });
+        health
+            .with_native(native.clone())
+            .with_audit_check(audit_checker)
+    };
     let health = Arc::new(health);
     let intake = events.intake();
     let mut subsystems: Vec<Arc<dyn Subsystem>> = vec![

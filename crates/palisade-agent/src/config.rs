@@ -44,6 +44,10 @@ pub const MAX_LOG_FILE_MIB: u64 = 1024;
 /// Default size of the blocking pool used for file I/O and hashing. The
 /// CPU and I/O budgets that refine it are #65.
 pub const DEFAULT_BLOCKING_THREADS: usize = 8;
+/// Default minimum Code Integrity channel size in MiB (#58).
+pub const DEFAULT_CI_CHANNEL_MIN_SIZE_MB: u32 = 64;
+/// Upper bound for `eventlog.ci_channel_min_size_mb` (4 GiB).
+pub const MAX_CI_CHANNEL_MIN_SIZE_MB: u32 = 4096;
 
 /// What enforcement components do when the decision engine is unavailable.
 ///
@@ -202,16 +206,28 @@ impl PolicyConfig {
     }
 }
 
-/// Number of retained days to read the first time a native log is opened.
+/// Native OS event-log capture and channel management settings (#58, #207).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct EventLogConfig {
+    /// Days of retained events to read the first time a native log is opened.
     /// Zero subscribes to future records only on first start.
     pub backfill_days: u16,
+    /// Whether the agent enables and subscribes to the Code Integrity Verbose
+    /// channel (`*-Windows-CodeIntegrity/Verbose`). Original state is recorded
+    /// so uninstall or policy disable restores it (#58).
+    pub ci_verbose: bool,
+    /// Minimum maximum-size (in MiB) enforced on Code Integrity channels to
+    /// prevent wrap-around loss; 0 disables automatic channel resizing (#58).
+    pub ci_channel_min_size_mb: u32,
 }
 impl Default for EventLogConfig {
     fn default() -> Self {
-        Self { backfill_days: 7 }
+        Self {
+            backfill_days: 7,
+            ci_verbose: false,
+            ci_channel_min_size_mb: DEFAULT_CI_CHANNEL_MIN_SIZE_MB,
+        }
     }
 }
 
@@ -264,6 +280,10 @@ pub struct ConfigLayer {
 pub struct EventLogLayer {
     /// Days of retained events to read before subscribing to future events.
     pub backfill_days: Option<u16>,
+    /// Whether to enable the Code Integrity Verbose channel (#58).
+    pub ci_verbose: Option<bool>,
+    /// Minimum Code Integrity channel max size in MiB (#58).
+    pub ci_channel_min_size_mb: Option<u32>,
 }
 
 /// The install-time `[policy]` table.
@@ -321,9 +341,19 @@ impl ConfigLayer {
     /// Overlays the fields this layer sets onto `config`, calling `set` with
     /// the dotted key of each one.
     pub fn apply(&self, config: &mut AgentConfig, mut set: impl FnMut(&'static str)) {
-        if let Some(days) = self.eventlog.as_ref().and_then(|s| s.backfill_days) {
-            config.eventlog.backfill_days = days;
-            set("eventlog.backfill_days");
+        if let Some(eventlog) = &self.eventlog {
+            if let Some(days) = eventlog.backfill_days {
+                config.eventlog.backfill_days = days;
+                set("eventlog.backfill_days");
+            }
+            if let Some(verbose) = eventlog.ci_verbose {
+                config.eventlog.ci_verbose = verbose;
+                set("eventlog.ci_verbose");
+            }
+            if let Some(min_mb) = eventlog.ci_channel_min_size_mb {
+                config.eventlog.ci_channel_min_size_mb = min_mb;
+                set("eventlog.ci_channel_min_size_mb");
+            }
         }
         if let Some(policy) = &self.policy {
             if let Some(strategy) = policy.enforcement_strategy {
@@ -404,6 +434,15 @@ impl AgentConfig {
             return Err(ConfigError::new(ConfigErrorKind::Invalid {
                 field: "policy.reverify_interval_secs",
                 message: "must be positive".to_owned(),
+            }));
+        }
+        if self.eventlog.ci_channel_min_size_mb > MAX_CI_CHANNEL_MIN_SIZE_MB {
+            return Err(ConfigError::new(ConfigErrorKind::Invalid {
+                field: "eventlog.ci_channel_min_size_mb",
+                message: format!(
+                    "must be at most {MAX_CI_CHANNEL_MIN_SIZE_MB}, got {}",
+                    self.eventlog.ci_channel_min_size_mb
+                ),
             }));
         }
         if self.tamper.config_read_level > 2 {

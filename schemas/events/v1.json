@@ -175,6 +175,18 @@
           "$ref": "#/$defs/HealthStatus",
           "description": "The overall health."
         },
+        "ingest_lag_records": {
+          "description": "Number of event-log records behind the latest bookmark when lagging (#207). Since 1.9.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "ingest_queue_depth": {
+          "description": "Pending event-log ingest queue depth when lagging (#207). Since 1.9.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
         "losses": {
           "description": "What was lost since the last report, by class and reason, at most\n16 entries. Every loss the agent knows of is listed, so a gap in\n`seq` is never unexplained. Since 1.4.",
           "items": {
@@ -1179,7 +1191,13 @@
         "tamper.policy.rollback_suspected",
         "learning.item",
         "policy.mode_changed",
-        "policy.native_diagnostic"
+        "policy.native_diagnostic",
+        "agent.ingest.lagging",
+        "process.exited",
+        "identity.privilege.assigned",
+        "identity.account.changed",
+        "detection.service.changed",
+        "script.host.activity"
       ],
       "type": "string"
     },
@@ -1511,6 +1529,12 @@
         "member": {
           "$ref": "#/$defs/Account",
           "description": "The account added to or removed from the group."
+        },
+        "privileges": {
+          "description": "Privileges assigned to a new logon (Security 4672; ISM-1509). Since 1.9.",
+          "maxLength": 32767,
+          "minLength": 1,
+          "type": "string"
         },
         "status_code": {
           "description": "For a failed logon: the OS status code (an NTSTATUS value).",
@@ -2129,9 +2153,21 @@
       "additionalProperties": false,
       "description": "Typed provider fields that qualify a native diagnostic.",
       "properties": {
+        "cleared_channel": {
+          "description": "Event log channel cleared by System 104. Since 1.9.",
+          "maxLength": 256,
+          "minLength": 1,
+          "type": "string"
+        },
         "com_approved": {
           "description": "Whether the OS marked the COM class approved.",
           "type": "boolean"
+        },
+        "context_info": {
+          "description": "Script host or module execution context details (PowerShell 4103, 40961, 40962, 53504). Since 1.9.",
+          "maxLength": 32767,
+          "minLength": 1,
+          "type": "string"
         },
         "elapsed_time": {
           "description": "Validation duration in provider counter units.",
@@ -2143,6 +2179,12 @@
           "description": "Native driver certification exemption code.",
           "format": "uint8",
           "maximum": 255,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "exit_status": {
+          "description": "Process exit status code (Security 4689). Since 1.9.",
+          "format": "uint32",
           "minimum": 0,
           "type": "integer"
         },
@@ -2175,15 +2217,39 @@
           "minimum": 0,
           "type": "integer"
         },
+        "previous_start_type": {
+          "description": "Previous OS service start type before a change (System 7040). Since 1.9.",
+          "maxLength": 256,
+          "minLength": 1,
+          "type": "string"
+        },
         "reputation_enabled": {
           "description": "Whether policy enables reputation claims.",
           "type": "boolean"
+        },
+        "service_name": {
+          "description": "OS service name (System 7045, 7040). Since 1.9.",
+          "maxLength": 256,
+          "minLength": 1,
+          "type": "string"
+        },
+        "service_type": {
+          "description": "OS service type (System 7045). Since 1.9.",
+          "maxLength": 256,
+          "minLength": 1,
+          "type": "string"
         },
         "settings": {
           "description": "Driver certification enforcement settings reported for this boot.",
           "format": "uint32",
           "minimum": 0,
           "type": "integer"
+        },
+        "start_type": {
+          "description": "OS service start type (System 7045, 7040). Since 1.9.",
+          "maxLength": 256,
+          "minLength": 1,
+          "type": "string"
         },
         "to_mode": {
           "description": "OS mode requested in the transition.",
@@ -3267,6 +3333,11 @@
         {
           "const": "third_party",
           "description": "Events imported from another product, in a generic format named by\n`source.format`. Since 1.1.",
+          "type": "string"
+        },
+        {
+          "const": "os_system",
+          "description": "The OS System log (service installation, start-type changes, log clear; #207). Since 1.9.",
           "type": "string"
         }
       ]
@@ -4824,6 +4895,134 @@
       }
     },
     {
+      "if": {
+        "properties": {
+          "event_type": {
+            "const": "agent.ingest.lagging"
+          }
+        },
+        "required": [
+          "event_type"
+        ]
+      },
+      "then": {
+        "properties": {
+          "category": {
+            "const": "agent"
+          }
+        },
+        "required": [
+          "agent"
+        ]
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "event_type": {
+            "const": "process.exited"
+          }
+        },
+        "required": [
+          "event_type"
+        ]
+      },
+      "then": {
+        "properties": {
+          "category": {
+            "const": "execution"
+          }
+        },
+        "required": [
+          "process"
+        ]
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "event_type": {
+            "const": "identity.privilege.assigned"
+          }
+        },
+        "required": [
+          "event_type"
+        ]
+      },
+      "then": {
+        "properties": {
+          "category": {
+            "const": "identity"
+          }
+        },
+        "required": [
+          "user"
+        ]
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "event_type": {
+            "const": "identity.account.changed"
+          }
+        },
+        "required": [
+          "event_type"
+        ]
+      },
+      "then": {
+        "properties": {
+          "category": {
+            "const": "identity"
+          }
+        },
+        "required": [
+          "identity"
+        ]
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "event_type": {
+            "const": "detection.service.changed"
+          }
+        },
+        "required": [
+          "event_type"
+        ]
+      },
+      "then": {
+        "properties": {
+          "category": {
+            "const": "detection"
+          }
+        },
+        "required": []
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "event_type": {
+            "const": "script.host.activity"
+          }
+        },
+        "required": [
+          "event_type"
+        ]
+      },
+      "then": {
+        "properties": {
+          "category": {
+            "const": "script"
+          }
+        },
+        "required": []
+      }
+    },
+    {
       "else": {
         "required": [
           "prev_hash"
@@ -5357,6 +5556,264 @@
       "if": {
         "properties": {
           "schema_version": {
+            "pattern": "^1\\.(0|1|2|3|4|5|6|7|8)\\.(0|[1-9][0-9]*)$"
+          }
+        },
+        "required": [
+          "schema_version"
+        ]
+      },
+      "then": {
+        "properties": {
+          "identity": {
+            "not": {
+              "required": [
+                "privileges"
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "schema_version": {
+            "pattern": "^1\\.(0|1|2|3|4|5|6|7|8)\\.(0|[1-9][0-9]*)$"
+          }
+        },
+        "required": [
+          "schema_version"
+        ]
+      },
+      "then": {
+        "properties": {
+          "native": {
+            "properties": {
+              "diagnostics": {
+                "not": {
+                  "required": [
+                    "service_name"
+                  ]
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "schema_version": {
+            "pattern": "^1\\.(0|1|2|3|4|5|6|7|8)\\.(0|[1-9][0-9]*)$"
+          }
+        },
+        "required": [
+          "schema_version"
+        ]
+      },
+      "then": {
+        "properties": {
+          "native": {
+            "properties": {
+              "diagnostics": {
+                "not": {
+                  "required": [
+                    "service_type"
+                  ]
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "schema_version": {
+            "pattern": "^1\\.(0|1|2|3|4|5|6|7|8)\\.(0|[1-9][0-9]*)$"
+          }
+        },
+        "required": [
+          "schema_version"
+        ]
+      },
+      "then": {
+        "properties": {
+          "native": {
+            "properties": {
+              "diagnostics": {
+                "not": {
+                  "required": [
+                    "start_type"
+                  ]
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "schema_version": {
+            "pattern": "^1\\.(0|1|2|3|4|5|6|7|8)\\.(0|[1-9][0-9]*)$"
+          }
+        },
+        "required": [
+          "schema_version"
+        ]
+      },
+      "then": {
+        "properties": {
+          "native": {
+            "properties": {
+              "diagnostics": {
+                "not": {
+                  "required": [
+                    "previous_start_type"
+                  ]
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "schema_version": {
+            "pattern": "^1\\.(0|1|2|3|4|5|6|7|8)\\.(0|[1-9][0-9]*)$"
+          }
+        },
+        "required": [
+          "schema_version"
+        ]
+      },
+      "then": {
+        "properties": {
+          "native": {
+            "properties": {
+              "diagnostics": {
+                "not": {
+                  "required": [
+                    "context_info"
+                  ]
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "schema_version": {
+            "pattern": "^1\\.(0|1|2|3|4|5|6|7|8)\\.(0|[1-9][0-9]*)$"
+          }
+        },
+        "required": [
+          "schema_version"
+        ]
+      },
+      "then": {
+        "properties": {
+          "native": {
+            "properties": {
+              "diagnostics": {
+                "not": {
+                  "required": [
+                    "cleared_channel"
+                  ]
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "schema_version": {
+            "pattern": "^1\\.(0|1|2|3|4|5|6|7|8)\\.(0|[1-9][0-9]*)$"
+          }
+        },
+        "required": [
+          "schema_version"
+        ]
+      },
+      "then": {
+        "properties": {
+          "native": {
+            "properties": {
+              "diagnostics": {
+                "not": {
+                  "required": [
+                    "exit_status"
+                  ]
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "schema_version": {
+            "pattern": "^1\\.(0|1|2|3|4|5|6|7|8)\\.(0|[1-9][0-9]*)$"
+          }
+        },
+        "required": [
+          "schema_version"
+        ]
+      },
+      "then": {
+        "properties": {
+          "agent": {
+            "not": {
+              "required": [
+                "ingest_lag_records"
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "schema_version": {
+            "pattern": "^1\\.(0|1|2|3|4|5|6|7|8)\\.(0|[1-9][0-9]*)$"
+          }
+        },
+        "required": [
+          "schema_version"
+        ]
+      },
+      "then": {
+        "properties": {
+          "agent": {
+            "not": {
+              "required": [
+                "ingest_queue_depth"
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "schema_version": {
             "pattern": "^1\\.(0)\\.(0|[1-9][0-9]*)$"
           }
         },
@@ -5510,6 +5967,34 @@
       "if": {
         "properties": {
           "schema_version": {
+            "pattern": "^1\\.(0|1|2|3|4|5|6|7|8)\\.(0|[1-9][0-9]*)$"
+          }
+        },
+        "required": [
+          "schema_version"
+        ]
+      },
+      "then": {
+        "properties": {
+          "event_type": {
+            "not": {
+              "enum": [
+                "agent.ingest.lagging",
+                "process.exited",
+                "identity.privilege.assigned",
+                "identity.account.changed",
+                "detection.service.changed",
+                "script.host.activity"
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "schema_version": {
             "pattern": "^1\\.(0)\\.(0|[1-9][0-9]*)$"
           }
         },
@@ -5525,6 +6010,33 @@
                 "not": {
                   "enum": [
                     "third_party"
+                  ]
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "schema_version": {
+            "pattern": "^1\\.(0|1|2|3|4|5|6|7|8)\\.(0|[1-9][0-9]*)$"
+          }
+        },
+        "required": [
+          "schema_version"
+        ]
+      },
+      "then": {
+        "properties": {
+          "source": {
+            "properties": {
+              "kind": {
+                "not": {
+                  "enum": [
+                    "os_system"
                   ]
                 }
               }
@@ -5775,7 +6287,7 @@
     "schema_version": {
       "$ref": "#/$defs/SchemaVersion",
       "description": "The schema version of this event.",
-      "pattern": "^1\\.(0|1|2|3|4|5|6|7|8)\\.(0|[1-9][0-9]*)$"
+      "pattern": "^1\\.(0|1|2|3|4|5|6|7|8|9)\\.(0|[1-9][0-9]*)$"
     },
     "script": {
       "$ref": "#/$defs/Script",
@@ -5831,5 +6343,5 @@
   ],
   "title": "Palisade canonical event",
   "type": "object",
-  "x-schema-version": "1.8.0"
+  "x-schema-version": "1.9.0"
 }

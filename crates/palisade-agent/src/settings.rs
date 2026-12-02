@@ -347,7 +347,18 @@ fn file_sources(base: &LoadedConfig) -> Vec<&'static str> {
         c.policy.reverify_interval_secs != d.policy.reverify_interval_secs,
         "policy.reverify_interval_secs",
     );
-    check(c.eventlog != d.eventlog, "eventlog.backfill_days");
+    check(
+        c.eventlog.backfill_days != d.eventlog.backfill_days,
+        "eventlog.backfill_days",
+    );
+    check(
+        c.eventlog.ci_verbose != d.eventlog.ci_verbose,
+        "eventlog.ci_verbose",
+    );
+    check(
+        c.eventlog.ci_channel_min_size_mb != d.eventlog.ci_channel_min_size_mb,
+        "eventlog.ci_channel_min_size_mb",
+    );
     check(c.tamper != d.tamper, "tamper.config_read_level");
     check(c.fail_mode != d.fail_mode, "fail_mode");
     check(
@@ -406,6 +417,11 @@ impl Effective {
             (
                 "eventlog.backfill_days",
                 c.eventlog.backfill_days.to_string(),
+            ),
+            ("eventlog.ci_verbose", c.eventlog.ci_verbose.to_string()),
+            (
+                "eventlog.ci_channel_min_size_mb",
+                c.eventlog.ci_channel_min_size_mb.to_string(),
             ),
             ("runtime.worker_threads", worker_threads),
             (

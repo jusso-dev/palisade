@@ -1,0 +1,16 @@
+{
+  "source": "os_system",
+  "record": {
+    "event_id": 104,
+    "time_created": "2026-11-24T03:15:22.1234567Z",
+    "record_id": 3001,
+    "channel": "System",
+    "fields": {
+      "SubjectUserName": "alice",
+      "SubjectDomainName": "EXAMPLE",
+      "Channel": "System",
+      "System.UserID": "S-1-5-21-1111111111-2222222222-3333333333-1001",
+      "System.ProcessID": "884"
+    }
+  }
+}

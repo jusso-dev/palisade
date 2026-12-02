@@ -27,6 +27,9 @@
 pub use palisade_proto::eventlog::{
     CHANNEL_SUFFIXES, ChannelSpec, Source, correlate, decode, os_ids, script_block, spec_for,
 };
+pub mod audit_check;
+pub mod channel_mgmt;
+pub mod enrich;
 pub mod ingest;
 pub mod inventory;
 
@@ -35,14 +38,21 @@ pub(crate) mod journal;
 #[cfg(windows)]
 pub(crate) mod windows;
 
-/// Resolve the installed default capture channels. Duplicate matches are a
+/// Resolve the installed capture channels for `config`. Duplicate matches are a
 /// configuration fault: selecting an arbitrary provider would misattribute it.
+///
+/// When `config.ci_verbose` is enabled, the optional Code Integrity Verbose
+/// channel is also included.
 #[cfg(any(windows, test))]
-fn capture_channels(names: &[String]) -> (Vec<&str>, Vec<String>) {
+fn capture_channels_for<'a>(
+    names: &'a [String],
+    config: &crate::config::EventLogConfig,
+) -> (Vec<&'a str>, Vec<String>) {
     let mut found = Vec::new();
     let mut issues = Vec::new();
     for spec in CHANNEL_SUFFIXES.iter().filter(|s| {
-        s.source == Source::RuleCollection || s.source == Source::CodeIntegrity && !s.optional
+        s.source == Source::RuleCollection
+            || (s.source == Source::CodeIntegrity && (!s.optional || config.ci_verbose))
     }) {
         let mut matches = names.iter().filter(|n| spec_for(n) == Some(spec));
         match (matches.next(), matches.next()) {
@@ -55,6 +65,13 @@ fn capture_channels(names: &[String]) -> (Vec<&str>, Vec<String>) {
         }
     }
     (found, issues)
+}
+
+/// Resolve the installed default capture channels. Duplicate matches are a
+/// configuration fault: selecting an arbitrary provider would misattribute it.
+#[cfg(test)]
+fn capture_channels(names: &[String]) -> (Vec<&str>, Vec<String>) {
+    capture_channels_for(names, &crate::config::EventLogConfig::default())
 }
 
 #[cfg(test)]
@@ -78,6 +95,25 @@ mod tests {
             crate::config::AgentConfig::default().eventlog.backfill_days,
             7
         );
+        // Enabling ci_verbose selects the optional Code Integrity Verbose channel.
+        let with_verbose = vec![
+            "X-Windows-CodeIntegrity/Operational".into(),
+            "X-Windows-CodeIntegrity/Verbose".into(),
+            "X-Windows-Rules/EXE and DLL".into(),
+        ];
+        let (default_active, _) = super::capture_channels(&with_verbose);
+        assert_eq!(default_active, [&with_verbose[0], &with_verbose[2]]);
+        let verbose_cfg = crate::config::EventLogConfig {
+            ci_verbose: true,
+            ..Default::default()
+        };
+        let (verbose_active, verbose_issues) =
+            super::capture_channels_for(&with_verbose, &verbose_cfg);
+        assert_eq!(
+            verbose_active,
+            [&with_verbose[0], &with_verbose[1], &with_verbose[2]]
+        );
+        assert!(verbose_issues.is_empty());
     }
 }
 

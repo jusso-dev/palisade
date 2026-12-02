@@ -697,6 +697,7 @@ dependencies = [
  "palisade-fileid",
  "palisade-policy",
  "prost",
+ "regex-automata",
  "ring",
  "ruzstd",
  "schemars",

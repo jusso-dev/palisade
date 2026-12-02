@@ -348,6 +348,7 @@ dependencies = [
  "palisade-core",
  "palisade-fileid",
  "palisade-policy",
+ "regex-automata",
  "ring",
  "ruzstd",
  "schemars",

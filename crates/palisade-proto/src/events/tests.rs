@@ -358,7 +358,7 @@ fn versions_are_checked_before_fields() {
         Err(LoadError::UnsupportedSchemaVersion(_))
     ));
     assert!(matches!(
-        read("1.9.0"),
+        read("1.10.0"),
         Err(LoadError::NewerMinorVersion(_))
     ));
     for older_or_same in [
@@ -982,11 +982,31 @@ fn every_added_pointer_raises_the_minimum_version() {
                 value["native"] = serde_json::json!({"diagnostics": {"com_approved": false}});
                 "diagnostics"
             }
+            ["native", "diagnostics", field] => {
+                let sample = if *field == "exit_status" {
+                    serde_json::json!(0)
+                } else {
+                    serde_json::json!("x")
+                };
+                value["native"] = serde_json::json!({"diagnostics": { *field: sample }});
+                field
+            }
+            ["identity", "privileges"] => {
+                value["identity"] = serde_json::json!({"privileges": "SeDebugPrivilege"});
+                "privileges"
+            }
             ["agent", "losses"] => {
                 value["agent"] = serde_json::json!({
                     "losses": [{ "class": "allowed", "reason": "spool_full", "count": 1 }]
                 });
                 "losses"
+            }
+            [
+                "agent",
+                field @ ("ingest_lag_records" | "ingest_queue_depth"),
+            ] => {
+                value["agent"] = serde_json::json!({ *field: 42 });
+                field
             }
             other => panic!("add a case for {other:?}"),
         };

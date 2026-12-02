@@ -303,6 +303,14 @@ pub(crate) const EVENT_TARGETS: &[(&str, Kind)] = &[
     ("/native/diagnostics/from_mode", U8),
     ("/native/diagnostics/to_mode", U8),
     ("/native/diagnostics/hvci_audit_failures", U32),
+    // Since 1.9.
+    ("/native/diagnostics/service_name", NAME),
+    ("/native/diagnostics/service_type", NAME),
+    ("/native/diagnostics/start_type", NAME),
+    ("/native/diagnostics/previous_start_type", NAME),
+    ("/native/diagnostics/context_info", LONG),
+    ("/native/diagnostics/cleared_channel", NAME),
+    ("/native/diagnostics/exit_status", U32),
     // Since 1.1.
     ("/network/direction", Kind::Enum(enums::DIRECTION)),
     ("/network/protocol", U8),
@@ -356,6 +364,7 @@ pub(crate) const EVENT_TARGETS: &[(&str, Kind)] = &[
     ("/identity/member/name", NAME),
     ("/identity/member/domain", NAME),
     ("/identity/member/distinguished_name", LONG),
+    ("/identity/privileges", LONG),
     ("/audit_policy/category", Kind::Enum(enums::AUDIT_CATEGORY)),
     ("/audit_policy/subcategory_guid", Kind::Guid),
     (

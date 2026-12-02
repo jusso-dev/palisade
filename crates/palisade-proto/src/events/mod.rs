@@ -139,7 +139,7 @@ pub use value::{
 };
 
 /// The event schema version this crate writes, and the newest it reads.
-pub const CURRENT: SchemaVersion = V1_8;
+pub const CURRENT: SchemaVersion = V1_9;
 
 /// The first version of the current major: every part of the schema that
 /// has no later `since` version is in it.
@@ -173,6 +173,10 @@ pub const V1_7: SchemaVersion = SchemaVersion::new(1, 7, 0);
 
 /// Native policy diagnostics and provider-reported values (#58).
 pub const V1_8: SchemaVersion = SchemaVersion::new(1, 8, 0);
+
+/// Additional Security, System and PowerShell event ingestion plus ingest
+/// backpressure telemetry (#58, #207).
+pub const V1_9: SchemaVersion = SchemaVersion::new(1, 9, 0);
 
 /// Most signatures recorded for one file or process image.
 pub const MAX_SIGNERS: usize = 64;
@@ -476,6 +480,16 @@ pub const ADDED: &[(&str, SchemaVersion)] = &[
     ("/user/session", V1_7),
     ("/process/process_arch", V1_7),
     ("/process/emulated", V1_7),
+    ("/identity/privileges", V1_9),
+    ("/native/diagnostics/service_name", V1_9),
+    ("/native/diagnostics/service_type", V1_9),
+    ("/native/diagnostics/start_type", V1_9),
+    ("/native/diagnostics/previous_start_type", V1_9),
+    ("/native/diagnostics/context_info", V1_9),
+    ("/native/diagnostics/cleared_channel", V1_9),
+    ("/native/diagnostics/exit_status", V1_9),
+    ("/agent/ingest_lag_records", V1_9),
+    ("/agent/ingest_queue_depth", V1_9),
 ];
 
 /// The schema version that added the field at `pointer`: the newest entry
@@ -1122,16 +1136,19 @@ pub enum SourceKind {
     /// Events imported from another product, in a generic format named by
     /// `source.format`. Since 1.1.
     ThirdParty,
+    /// The OS System log (service installation, start-type changes, log clear; #207). Since 1.9.
+    OsSystem,
 }
 
 impl SourceKind {
     /// Every source kind, in declaration order.
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::OsCodeIntegrity,
         Self::OsLegacyRuleCollection,
         Self::OsSecurity,
         Self::OsPowershell,
         Self::ThirdParty,
+        Self::OsSystem,
     ];
 
     /// The `snake_case` name.
@@ -1143,6 +1160,7 @@ impl SourceKind {
             Self::OsSecurity => "os_security",
             Self::OsPowershell => "os_powershell",
             Self::ThirdParty => "third_party",
+            Self::OsSystem => "os_system",
         }
     }
 
@@ -1151,6 +1169,7 @@ impl SourceKind {
     pub const fn since(self) -> SchemaVersion {
         match self {
             Self::ThirdParty => V1_1,
+            Self::OsSystem => V1_9,
             _ => V1_0,
         }
     }
@@ -2034,6 +2053,55 @@ pub struct NativeDiagnostics {
         deserialize_with = "present"
     )]
     pub hvci_audit_failures: Option<u32>,
+    /// OS service name (System 7045, 7040). Since 1.9.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    pub service_name: Option<Name>,
+    /// OS service type (System 7045). Since 1.9.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    pub service_type: Option<Name>,
+    /// OS service start type (System 7045, 7040). Since 1.9.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    pub start_type: Option<Name>,
+    /// Previous OS service start type before a change (System 7040). Since 1.9.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    pub previous_start_type: Option<Name>,
+    /// Script host or module execution context details (PowerShell 4103, 40961, 40962, 53504). Since 1.9.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    pub context_info: Option<LongText>,
+    /// Event log channel cleared by System 104. Since 1.9.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    pub cleared_channel: Option<Name>,
+    /// Process exit status code (Security 4689). Since 1.9.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    pub exit_status: Option<u32>,
 }
 
 // ---------------------------------------------------------------------------
@@ -2124,6 +2192,20 @@ pub struct AgentInfo {
     /// `seq` is never unexplained. Since 1.4.
     #[serde(default, skip_serializing_if = "BoundedVec::is_empty")]
     pub losses: BoundedVec<Loss, 16>,
+    /// Number of event-log records behind the latest bookmark when lagging (#207). Since 1.9.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    pub ingest_lag_records: Option<u64>,
+    /// Pending event-log ingest queue depth when lagging (#207). Since 1.9.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    pub ingest_queue_depth: Option<u64>,
 }
 
 // ---------------------------------------------------------------------------
@@ -2609,12 +2691,25 @@ impl Event {
         if self.user.as_ref().is_some_and(|u| u.session.is_some()) {
             need(V1_7);
         }
-        if self
-            .native
-            .as_ref()
-            .is_some_and(|v| v.diagnostics.is_some())
-        {
+        if let Some(d) = self.native.as_ref().and_then(|v| v.diagnostics.as_ref()) {
             need(V1_8);
+            if d.service_name.is_some()
+                || d.service_type.is_some()
+                || d.start_type.is_some()
+                || d.previous_start_type.is_some()
+                || d.context_info.is_some()
+                || d.cleared_channel.is_some()
+                || d.exit_status.is_some()
+            {
+                need(V1_9);
+            }
+        }
+        if self
+            .identity
+            .as_ref()
+            .is_some_and(|i| i.privileges.is_some())
+        {
+            need(V1_9);
         }
         if self.policy.as_ref().is_some_and(|p| p.kid.is_some()) {
             need(pointer_since("/policy/kid"));
@@ -2622,8 +2717,13 @@ impl Event {
         if self.aggregate.is_some() {
             need(pointer_since("/aggregate"));
         }
-        if self.agent.as_ref().is_some_and(|a| !a.losses.is_empty()) {
-            need(pointer_since("/agent/losses"));
+        if let Some(a) = &self.agent {
+            if !a.losses.is_empty() {
+                need(pointer_since("/agent/losses"));
+            }
+            if a.ingest_lag_records.is_some() || a.ingest_queue_depth.is_some() {
+                need(V1_9);
+            }
         }
         version
     }

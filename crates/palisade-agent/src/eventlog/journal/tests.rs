@@ -296,3 +296,221 @@ fn version_one_journal_keeps_the_committed_bookmark_and_pending_raw_on_upgrade()
         owner(1)
     );
 }
+
+#[test]
+fn burst_ingestion_across_simulated_restarts_delivers_zero_loss_and_zero_duplicates() {
+    use std::collections::BTreeSet;
+
+    use crate::eventlog::ingest::{LagMonitor, LagSample, LagThresholds};
+    use palisade_proto::events::{SourceKind, Timestamp};
+
+    const CI_CH: &str = "X-Windows-CodeIntegrity/Operational";
+    const SEC_CH: &str = "Security";
+    const SYS_CH: &str = "System";
+
+    let files = Files::new();
+    let owner1 = owner(1);
+    let base_ts = Timestamp::parse_utc("2026-11-24T03:15:22Z")
+        .unwrap()
+        .unix_micros();
+
+    // Build a deterministic 240-event multi-channel burst:
+    // - 80 Rule Collection 8004 blocks (record_id 1..=80)
+    // - 60 Security 4688 process creation events (record_id 101..=160)
+    // - 50 System 7045 service install events (record_id 201..=250)
+    // - 50 CI 3076 + 3089 correlated pairs (100 raw records -> 50 emitted events, record_id 301..=400)
+    let mut frames: Vec<(&'static str, String, String, i64)> = Vec::new();
+    for i in 1..=80u32 {
+        frames.push((CHANNEL, format!("rc-{i}"), xml(i), base_ts + i64::from(i)));
+    }
+    for i in 1..=60u32 {
+        let rid = 100 + i;
+        let sec_xml = format!(
+            r#"<Event xmlns="{EVENT_NS}"><System><EventID>4688</EventID><EventRecordID>{rid}</EventRecordID><Channel>{SEC_CH}</Channel><TimeCreated SystemTime="2026-11-24T03:15:22Z"/></System><EventData><Data Name="NewProcessId">0x{rid:x}</Data><Data Name="NewProcessName">C:\Tools\worker_{i}.exe</Data><Data Name="CommandLine">worker_{i}.exe --run</Data><Data Name="SubjectUserSid">S-1-5-18</Data></EventData></Event>"#
+        );
+        frames.push((
+            SEC_CH,
+            format!("sec-{rid}"),
+            sec_xml,
+            base_ts + i64::from(rid),
+        ));
+    }
+    for i in 1..=50u32 {
+        let rid = 200 + i;
+        let sys_xml = format!(
+            r#"<Event xmlns="{EVENT_NS}"><System><EventID>7045</EventID><EventRecordID>{rid}</EventRecordID><Channel>{SYS_CH}</Channel><TimeCreated SystemTime="2026-11-24T03:15:22Z"/></System><EventData><Data Name="ServiceName">Svc{i}</Data><Data Name="ImagePath">C:\Services\svc{i}.exe</Data><Data Name="ServiceType">user mode service</Data><Data Name="StartType">auto start</Data></EventData></Event>"#
+        );
+        frames.push((
+            SYS_CH,
+            format!("sys-{rid}"),
+            sys_xml,
+            base_ts + i64::from(rid),
+        ));
+    }
+    for i in 0..50u32 {
+        let decision_rid = 301 + i * 2;
+        let sig_rid = decision_rid + 1;
+        let act = format!("{{a244370e-44c9-4c06-b551-{:012x}}}", i + 1);
+        let sha = format!("{:064x}", i + 1);
+        let ci_3076 = format!(
+            r#"<Event xmlns="{EVENT_NS}"><System><EventID>3076</EventID><EventRecordID>{decision_rid}</EventRecordID><Channel>{CI_CH}</Channel><TimeCreated SystemTime="2026-11-24T03:15:22Z"/><Correlation ActivityID="{act}"/></System><EventData><Data Name="File Name">C:\Apps\bin_{i}.exe</Data><Data Name="SI Signing Scenario">1</Data><Data Name="SHA256 Flat Hash">{sha}</Data><Data Name="TotalSignatureCount">1</Data></EventData></Event>"#
+        );
+        let ci_3089 = format!(
+            r#"<Event xmlns="{EVENT_NS}"><System><EventID>3089</EventID><EventRecordID>{sig_rid}</EventRecordID><Channel>{CI_CH}</Channel><TimeCreated SystemTime="2026-11-24T03:15:22Z"/><Correlation ActivityID="{act}"/></System><EventData><Data Name="TotalSignatureCount">1</Data><Data Name="Signature">0</Data><Data Name="PublisherName">Burst Publisher {i}</Data><Data Name="SignatureType">1</Data><Data Name="VerificationError">0</Data></EventData></Event>"#
+        );
+        frames.push((
+            CI_CH,
+            format!("ci-{decision_rid}"),
+            ci_3076,
+            base_ts + i64::from(decision_rid),
+        ));
+        frames.push((
+            CI_CH,
+            format!("ci-{sig_rid}"),
+            ci_3089,
+            base_ts + i64::from(sig_rid),
+        ));
+    }
+
+    // Phase 1: capture first half of burst (splitting mid-CI pair on purpose!),
+    // verify pending_depth triggers LagMonitor, pump partially, then simulate crash/restart.
+    let split1 = frames.len() / 2;
+    let split2 = (frames.len() * 3) / 4;
+    {
+        let mut j = files.journal();
+        let mut pipe = files.pipeline();
+        for (ch, mark, xml, rx_ts) in &frames[..split1] {
+            j.capture(&Observation {
+                channel: ch,
+                bookmark: mark,
+                xml: Ok(xml),
+                owner: owner1,
+                received: *rx_ts,
+                owner_since: 0,
+            })
+            .unwrap();
+        }
+        let depth = j.pending_depth().unwrap();
+        assert_eq!(depth, u64::try_from(split1).unwrap());
+        let lag = LagMonitor::new(LagThresholds {
+            max_queue_depth: 100,
+            max_bookmark_lag: 500,
+            cooldown_micros: 60_000_000,
+        });
+        let (mut envelopes, _) = intake::channel(1, 1);
+        let lag_event = lag.build_if_lagging(
+            &LagSample {
+                channel: Some(SEC_CH),
+                source: Some(Source::Security),
+                queue_depth: depth,
+                bookmark_lag_records: 0,
+                now_monotonic_micros: 1_000,
+                now_utc: Timestamp::from_unix_micros(base_ts).unwrap(),
+            },
+            &mut envelopes,
+        );
+        assert!(lag_event.is_some(), "burst depth must trip LagMonitor");
+
+        // Pump only one batch (64 iterations) before simulating sudden restart.
+        run(&mut j, &mut pipe).unwrap();
+    }
+
+    // Phase 2: simulate restart with overlapping bookmark replay (last 25 frames of phase 1
+    // re-delivered alongside phase 2 frames), pump one batch, restart again.
+    {
+        let mut j = files.journal();
+        let mut pipe = files.pipeline();
+        let replay_start = split1 - 25;
+        for (ch, mark, xml, rx_ts) in &frames[replay_start..split2] {
+            j.capture(&Observation {
+                channel: ch,
+                bookmark: mark,
+                xml: Ok(xml),
+                owner: owner1,
+                received: *rx_ts,
+                owner_since: 0,
+            })
+            .unwrap();
+        }
+        run(&mut j, &mut pipe).unwrap();
+    }
+
+    // Phase 3: final restart, replay 20 overlapping frames + deliver remainder, drain completely.
+    {
+        let mut j = files.journal();
+        let mut pipe = files.pipeline();
+        let replay_start = split2 - 20;
+        for (ch, mark, xml, rx_ts) in &frames[replay_start..] {
+            j.capture(&Observation {
+                channel: ch,
+                bookmark: mark,
+                xml: Ok(xml),
+                owner: owner1,
+                received: *rx_ts,
+                owner_since: 0,
+            })
+            .unwrap();
+        }
+        for _ in 0..20 {
+            run(&mut j, &mut pipe).unwrap();
+            if j.pending_depth().unwrap() == 0 {
+                break;
+            }
+        }
+        assert_eq!(j.pending_depth().unwrap(), 0);
+        assert_eq!(j.bookmark(CHANNEL).unwrap().as_deref(), Some("rc-80"));
+        assert_eq!(j.bookmark(SEC_CH).unwrap().as_deref(), Some("sec-160"));
+        assert_eq!(j.bookmark(SYS_CH).unwrap().as_deref(), Some("sys-250"));
+        assert_eq!(j.bookmark(CI_CH).unwrap().as_deref(), Some("ci-400"));
+
+        // Collect every delivered event across all spool classes.
+        let mut all_stored = Vec::new();
+        for class in Class::ALL {
+            all_stored.extend(
+                pipe.spool_mut()
+                    .pending(class, None, 1000, usize::MAX)
+                    .unwrap(),
+            );
+        }
+        all_stored.sort_by_key(|r| r.seq);
+
+        let expected_total = 80 + 60 + 50 + 50;
+        assert_eq!(
+            all_stored.len(),
+            expected_total,
+            "expected zero loss and zero duplicate deliveries across restarts"
+        );
+
+        let events: Vec<Event> = all_stored
+            .iter()
+            .map(|r| Event::from_json(std::str::from_utf8(&r.payload).unwrap()).unwrap())
+            .collect();
+        assert!(
+            chain::verify(None, &events),
+            "hash chain must stay intact across restarts"
+        );
+
+        // Verify exact uniqueness and completeness by (SourceKind, record_id).
+        let mut seen_keys = BTreeSet::new();
+        let mut ci_with_signer = 0usize;
+        for ev in &events {
+            let src = ev.source.as_ref().expect("source metadata");
+            let rid = src.record_id.expect("record_id");
+            assert!(
+                seen_keys.insert((src.kind, rid)),
+                "duplicate event delivered for ({:?}, {rid})",
+                src.kind
+            );
+            if src.kind == SourceKind::OsCodeIntegrity {
+                assert_eq!(
+                    ev.file.as_ref().unwrap().signers.len(),
+                    1,
+                    "CI 3076+3089 pair must remain correlated across restart"
+                );
+                ci_with_signer += 1;
+            }
+        }
+        assert_eq!(seen_keys.len(), expected_total);
+        assert_eq!(ci_with_signer, 50);
+    }
+}
