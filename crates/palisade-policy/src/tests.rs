@@ -1717,3 +1717,59 @@ fn case_sensitivity_defaults_rule_override_and_case_sensitive_dir() {
         Outcome::Allowed
     );
 }
+
+#[test]
+fn event_settings_accept_nested_filters_and_valid_redaction_patterns() {
+    let mut doc = minimal();
+    doc.policy.settings.events = Some(serde_json::from_value(serde_json::json!({
+        "summary_window_secs": 300,
+        "block_dedup_window_secs": 86400,
+        "disabled_types": ["exec.origin_check"],
+        "excluded_extensions": [".tmp"],
+        "exclude_filters": [{"all": [
+            {"any": [{"predicate": {"field": "file.path", "op": "starts_with", "value": "cache"}}]},
+            {"not": {"predicate": {"field": "user.name", "op": "equals", "value": "admin"}}}
+        ]}],
+        "redact_cmdline_patterns": ["secret=[A-Za-z0-9]+"],
+        "drop_fields": ["process.cmdline"]
+    })).unwrap());
+    doc.validate().unwrap();
+}
+
+#[test]
+fn event_settings_report_each_invalid_value_at_its_policy_path() {
+    use crate::model::EventFilterExpr;
+
+    let mut deep =
+        serde_json::json!({"predicate": {"field":"file.path", "op":"equals", "value":"x"}});
+    for _ in 0..EventFilterExpr::MAX_DEPTH {
+        deep = serde_json::json!({"not": deep});
+    }
+    let mut doc = minimal();
+    doc.policy.settings.events = Some(serde_json::from_value(serde_json::json!({
+        "summary_window_secs": 299,
+        "block_dedup_window_secs": 86401,
+        "disabled_types": ["BAD-TYPE"],
+        "excluded_extensions": ["   "],
+        "exclude_filters": [deep, {"all": []}, {"predicate": {"field":"unknown.field", "op":"equals", "value":"ok"}}],
+        "redact_cmdline_patterns": ["", "[unclosed"],
+        "drop_fields": ["bad\nfield"]
+    })).unwrap());
+    let errors = doc.validate().unwrap_err();
+    let found = codes(&errors);
+    for (field, code) in [
+        ("summary_window_secs", ErrorCode::SettingOutOfRange),
+        ("block_dedup_window_secs", ErrorCode::SettingOutOfRange),
+        ("disabled_types/0", ErrorCode::SettingOutOfRange),
+        ("excluded_extensions/0", ErrorCode::SettingOutOfRange),
+        ("exclude_filters/0", ErrorCode::SettingOutOfRange),
+        ("exclude_filters/1", ErrorCode::SettingOutOfRange),
+        ("exclude_filters/2", ErrorCode::SettingOutOfRange),
+        ("redact_cmdline_patterns/0", ErrorCode::SettingOutOfRange),
+        ("redact_cmdline_patterns/1", ErrorCode::InvalidRegex),
+        ("drop_fields/0", ErrorCode::SettingOutOfRange),
+    ] {
+        let path = format!("/policy/settings/events/{field}");
+        assert!(found.contains(&(code, path.as_str())), "{path}: {found:?}");
+    }
+}

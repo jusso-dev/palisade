@@ -801,4 +801,114 @@ mod tests {
         assert_eq!(blocked.ready_pct, 50);
         assert_eq!(blocked.reasons.len(), 2);
     }
+
+    #[test]
+    fn invalid_broad_ring_identifies_the_ring_and_offending_setting() {
+        fn check(edit: impl FnOnce(&mut RolloutRing), expected: &str) {
+            let mut template = RolloutTemplate::standard("Workstations", Timestamp(0));
+            edit(&mut template.rings[2]);
+            let error = RolloutPlan::generate(&template).unwrap_err();
+            assert_eq!(
+                error,
+                RolloutError::InvalidRing {
+                    index: 2,
+                    message: expected.to_owned(),
+                }
+            );
+            assert_eq!(error.to_string(), format!("ring 2: {expected}"));
+        }
+
+        check(|r| r.name.clear(), "ring name must not be empty");
+        check(|r| r.audit_days = 0, "audit_days must be at least 1");
+        check(
+            |r| r.audit_days = 91,
+            "audit_days (91) exceeds the 90-day time-box limit",
+        );
+        check(
+            |r| r.learning_days = 91,
+            "learning_days (91) exceeds the 90-day time-box limit",
+        );
+        check(
+            |r| r.target_pct = Some(101),
+            "target_pct (101) must be in 1..=100",
+        );
+        check(
+            |r| r.target_pct = Some(9),
+            "target_pct (9) must not be smaller than prior ring (10)",
+        );
+        check(
+            |r| r.gate.window_days = 0,
+            "gate.window_days must be at least 1",
+        );
+        check(
+            |r| r.gate.min_ready_device_pct = 101,
+            "gate.min_ready_device_pct (101) must be at most 100",
+        );
+    }
+
+    #[test]
+    fn plan_identifies_invalid_ticket_and_missing_name_or_rings() {
+        let mut template = RolloutTemplate::standard("Workstations", Timestamp(0));
+        for ticket in ["  ".to_owned(), "é".repeat(129)] {
+            template.ticket = Some(ticket);
+            assert_eq!(
+                RolloutPlan::generate(&template),
+                Err(RolloutError::InvalidTicket)
+            );
+        }
+        template.ticket = Some("é".repeat(128));
+        assert!(RolloutPlan::generate(&template).is_ok());
+
+        template.name = "   ".to_owned();
+        assert_eq!(
+            RolloutPlan::generate(&template),
+            Err(RolloutError::EmptyName)
+        );
+        template.name = "Workstations".to_owned();
+        template.rings.clear();
+        assert_eq!(RolloutPlan::generate(&template), Err(RolloutError::NoRings));
+    }
+
+    #[test]
+    fn readiness_holds_for_omitted_devices_and_recovers_after_the_next_complete_report() {
+        let template = RolloutTemplate::standard("Workstations", Timestamp(0));
+        let ring = &template.rings[0];
+        let mut observation = report(
+            vec![DeviceReadiness {
+                device_id: "pilot-1".to_owned(),
+                events: 20,
+                would_block: 0,
+                ready: true,
+            }],
+            0,
+        );
+
+        observation.devices_omitted = 1;
+        let incomplete = RolloutPlan::evaluate_gate(ring, &observation);
+        assert!(!incomplete.passed);
+        assert!(incomplete.ack_required);
+        assert_eq!(incomplete.ready_pct, 50);
+
+        observation.devices.push(DeviceReadiness {
+            device_id: "pilot-2".to_owned(),
+            events: 12,
+            would_block: 0,
+            ready: true,
+        });
+        observation.devices_omitted = 0;
+        observation.ready_devices = 2;
+        observation.gate.ack_required = true;
+        observation.gate.message = "insufficient observation days".to_owned();
+        let needs_ack = RolloutPlan::evaluate_gate(ring, &observation);
+        assert!(!needs_ack.passed);
+        assert!(needs_ack.ack_required);
+        assert_eq!(needs_ack.reasons, [observation.gate.message.clone()]);
+
+        observation.gate.ack_required = false;
+        let ready = RolloutPlan::evaluate_gate(ring, &observation);
+        assert!(ready.passed);
+        assert!(!ready.ack_required);
+        assert_eq!(ready.ready_pct, 100);
+        assert!(ready.reasons.is_empty());
+    }
 }

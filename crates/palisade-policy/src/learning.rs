@@ -233,7 +233,7 @@ impl DeniedLocationExceptions {
     #[must_use]
     pub fn with_trusted_signer_tbs(mut self, tbs_hex: impl AsRef<str>) -> Self {
         let h = tbs_hex.as_ref().trim();
-        if !h.is_empty() && h.bytes().all(|b| b.is_ascii_hexdigit()) {
+        if valid_tbs_digest(h) {
             self.trusted_signer_tbs.insert(h.to_ascii_lowercase());
         }
         self
@@ -273,18 +273,22 @@ impl DeniedLocationExceptions {
                             .any(|allowed| allowed.trim().eq_ignore_ascii_case(&norm))
                 });
                 let tbs_hit = signer.details.leaf_tbs_hash.as_deref().is_some_and(|h| {
-                    let norm = h.trim().to_ascii_lowercase();
-                    !norm.is_empty()
+                    let norm = h.trim();
+                    valid_tbs_digest(norm)
                         && self
                             .trusted_signer_tbs
                             .iter()
-                            .any(|allowed| allowed.trim().eq_ignore_ascii_case(&norm))
+                            .any(|allowed| allowed.trim().eq_ignore_ascii_case(norm))
                 });
                 pub_hit || tbs_hit
             })
         });
         trusted_match.then_some(DeniedLocationException::TrustedPublisher)
     }
+}
+
+fn valid_tbs_digest(value: &str) -> bool {
+    value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
 /// What to do with one candidate.

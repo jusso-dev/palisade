@@ -719,3 +719,48 @@ fn denied_location_exceptions_require_explicit_opt_in_and_never_allow_path() {
         }
     );
 }
+
+#[test]
+fn denied_location_exception_requires_a_complete_signer_digest() {
+    let mut signer = SignerFact::new(SignerStatus::Valid, SignatureSource::Embedded);
+    let mut facts = ObjectFacts::new();
+    for malformed in [
+        String::new(),
+        "b".repeat(63),
+        "b".repeat(65),
+        "z".repeat(64),
+    ] {
+        assert!(
+            DeniedLocationExceptions::default()
+                .with_trusted_signer_tbs(&malformed)
+                .is_empty()
+        );
+        // A caller can also supply the public exception set directly.
+        let exceptions = DeniedLocationExceptions {
+            trusted_signer_tbs: BTreeSet::from([malformed.clone()]),
+            ..DeniedLocationExceptions::default()
+        };
+        signer.details.leaf_tbs_hash = Some(malformed);
+        facts.signers = Some(vec![signer.clone()]);
+        assert_eq!(exceptions.matches(&facts, false), None);
+    }
+}
+
+#[test]
+fn learning_process_filter_requires_a_verified_root_or_an_enabled_ancestor() {
+    let v = vars();
+    let root = r"C:\Install\setup.exe";
+    let child = r"C:\Tools\helper.exe";
+    let ancestors = [root.to_owned()];
+    assert!(!CompiledScope::default().matches_process_tree(root, None, &v));
+    for descendants in [false, true] {
+        let scope =
+            scope(json!({"processes": [{"path": "**\\setup.exe", "descendants": descendants}]}));
+        assert!(scope.matches_process_tree(root, None, &v));
+        assert!(!scope.matches_process_tree(child, None, &v));
+        assert_eq!(
+            scope.matches_process_tree(child, Some(&ancestors), &v),
+            descendants
+        );
+    }
+}

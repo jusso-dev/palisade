@@ -788,4 +788,362 @@ mod tests {
         );
         assert!(index.check_with_trace(&rich, &rich_trace).is_empty());
     }
+
+    fn event(id: &str) -> FactsSnapshot {
+        serde_json::from_value(json!({"event_id": id, "object_type": "executable"})).unwrap()
+    }
+
+    #[test]
+    fn replay_distinguishes_unrecorded_scope_from_known_empty_memberships() {
+        let mut doc = fidelity_policy().document().clone();
+        let rules = &mut doc.rule_sets[0].rules;
+        rules.truncate(1);
+        // Remove the rule's user.groups criterion so only its scope requires group data.
+        rules[0].match_ = serde_json::from_value(json!({"criterion": {
+            "field": "hash.sha256", "operator": "equals", "values": ["a".repeat(64)]
+        }}))
+        .unwrap();
+        rules[0].scope = Some(serde_json::from_value(json!({
+            "subject": "session_user",
+            "principals": {"include": [
+                {"well_known": "administrators"}, {"directory_group":{"sid": "S-1-5-32-544"}},
+                {"local_group":"admins"}, {"user_pattern":"CORP\\*"},
+                {"cloud_group":{"tenant_id":"01936b2e-8c4a-7b3d-9f21-0a1b2c3d0001",
+                                "object_id":"01936b2e-8c4a-7b3d-9f21-0a1b2c3d0002"}}
+            ]},
+            "devices": {"include": [
+                {"device_id":"01936b2e-8c4a-7b3d-9f21-0a1b2c3d1111"}, {"hostname_pattern":"HQ-*"},
+                {"directory_computer_group":"S-1-5-32-544"}, {"tag":"HQ"},
+                {"ou":{"dn":"OU=HQ,DC=corp,DC=example"}}
+            ]},
+            "network":{"include":[{"cidr":"10.0.0.0/8"}]},
+            "sessions":{"types":["rdp"]},
+            "schedule":{"dates":[{"from":"2026-01-01","to":"2026-01-31"}]},
+            "max_instances_per_session":2
+        })).unwrap());
+        let index = FidelityIndex::from_document(&doc);
+        let mut recorded = event("empty");
+        let sparse = index.check_snapshot(&recorded);
+        let gap = &sparse[0];
+        assert_eq!(gap.reasons, ["missing_group_sids", "missing_scope_fact"]);
+        assert_eq!(
+            gap.missing_facts,
+            [
+                "scope.devices",
+                "scope.devices.device_id",
+                "scope.devices.groups",
+                "scope.devices.hostname",
+                "scope.devices.tags",
+                "scope.max_instances_per_session",
+                "scope.network",
+                "scope.principals.cloud_groups",
+                "scope.principals.groups",
+                "scope.principals.local_groups",
+                "scope.principals.subject_token",
+                "scope.principals.user_account_name",
+                "scope.principals.user_sid",
+                "scope.schedule",
+                "scope.sessions"
+            ]
+        );
+        recorded.device_id = Some("01936b2e-8c4a-7b3d-9f21-0a1b2c3d1111".into());
+        recorded.context = serde_json::from_value(json!({
+            "user_sid":"S-1-5-18", "user_account_name":"SYSTEM", "user_groups":[],
+            "device_fqdn":"hq-01.corp.example", "device_tags":[], "device_groups":[],
+            "session_type":"rdp"
+        }))
+        .unwrap();
+        assert_eq!(
+            index.check_snapshot(&recorded)[0].missing_facts,
+            [
+                "scope.devices",
+                "scope.max_instances_per_session",
+                "scope.network",
+                "scope.principals.cloud_groups",
+                "scope.principals.local_groups",
+                "scope.principals.subject_token",
+                "scope.schedule"
+            ]
+        );
+    }
+
+    #[test]
+    fn signer_thumbprints_and_tbs_require_the_recorded_certificate_details() {
+        let mut doc = fidelity_policy().document().clone();
+        let rules = &mut doc.rule_sets[0].rules;
+        rules.truncate(1);
+        rules[0].match_ = serde_json::from_value(json!({"all":[
+            {"criterion":{"field":"signer.leaf_thumbprint_sha1","operator":"equals","values":["1".repeat(40)]}},
+            {"criterion":{"field":"signer.tbs_hash","operator":"equals","values":["2".repeat(64)]}}
+        ]})).unwrap();
+        let index = FidelityIndex::new(&doc.validate().unwrap());
+        let mut signed = event("signed");
+        signed.facts.signers = Some(vec![
+            serde_json::from_value(json!({
+                "status":"valid", "publisher":"Corp", "catalog":false
+            }))
+            .unwrap(),
+        ]);
+        assert_eq!(
+            index.check_snapshot(&signed)[0].missing_facts,
+            ["signer.leaf_thumbprint_sha1", "signer.tbs_hash"]
+        );
+        signed.facts.signers.as_mut().unwrap()[0].leaf_thumbprint_sha1 = Some("1".repeat(40));
+        assert_eq!(
+            index.check_snapshot(&signed)[0].missing_facts,
+            ["signer.tbs_hash"]
+        );
+        signed.facts.signers.as_mut().unwrap()[0].leaf_tbs_hash = Some("2".repeat(64));
+        assert!(index.check_snapshot(&signed).is_empty());
+    }
+
+    #[test]
+    fn replay_distinguishes_recorded_false_or_empty_context_from_absent_fields() {
+        use super::{check_field, field_name};
+        use crate::model::Field;
+        use std::collections::BTreeSet;
+
+        let sparse = event("sparse");
+        for (field, key, value) in [
+            (Field::UserSid, "user_sid", json!("S-1-5-18")),
+            (Field::UserName, "user_upn", json!("user@corp.example")),
+            (Field::UserGroups, "user_groups", json!([])),
+            (
+                Field::UserPrimaryGroup,
+                "user_primary_group",
+                json!("S-1-5-32-545"),
+            ),
+            (Field::UserIsAdmin, "user_is_admin", json!(false)),
+            (Field::UserIsElevated, "user_is_elevated", json!(false)),
+            (
+                Field::UserIsServiceAccount,
+                "user_is_service_account",
+                json!(false),
+            ),
+            (Field::UserIsSystem, "user_is_system", json!(false)),
+            (
+                Field::UserIntegrityLevel,
+                "user_integrity_level",
+                json!("medium"),
+            ),
+            (
+                Field::ProcessArgv,
+                "process_command_line",
+                json!("tool.exe"),
+            ),
+            (Field::DeviceHostname, "device_hostname", json!("hq-01")),
+            (
+                Field::DeviceFqdn,
+                "device_fqdn",
+                json!("hq-01.corp.example"),
+            ),
+            (Field::DeviceDomain, "device_domain", json!("CORP")),
+            (Field::DeviceNetbios, "device_netbios", json!("HQ-01")),
+            (Field::DeviceAdSite, "device_ad_site", json!("HQ")),
+            (Field::DeviceTags, "device_tags", json!([])),
+            (Field::DeviceGroups, "device_groups", json!([])),
+            (Field::DeviceOsVersion, "device_os_version", json!("10.0")),
+            (Field::DeviceOsBuild, "device_os_build", json!(25000)),
+            (Field::DeviceOsEdition, "device_os_edition", json!("Pro")),
+            (Field::DeviceArch, "device_arch", json!("x64")),
+            (Field::DeviceIsServer, "device_is_server", json!(false)),
+            (
+                Field::DeviceIsDomainController,
+                "device_is_domain_controller",
+                json!(false),
+            ),
+            (Field::DeviceIsLaptop, "device_is_laptop", json!(false)),
+            (Field::DeviceIsVdi, "device_is_vdi", json!(false)),
+            (
+                Field::DeviceIsTerminalServer,
+                "device_is_terminal_server",
+                json!(false),
+            ),
+            (Field::SessionType, "session_type", json!("console")),
+            (Field::SessionId, "session_id", json!(0)),
+            (
+                Field::SessionClientHostname,
+                "session_client_hostname",
+                json!("hq-01"),
+            ),
+            (
+                Field::SessionClientIp,
+                "session_client_ip",
+                json!("192.0.2.1"),
+            ),
+            (Field::SessionIsRemote, "session_is_remote", json!(false)),
+        ] {
+            let mut reasons = BTreeSet::new();
+            let mut missing = BTreeSet::new();
+            check_field(field, true, &sparse, &mut reasons, &mut missing);
+            assert_eq!(reasons.len(), 1, "{key}");
+            assert_eq!(missing, BTreeSet::from([field_name(field).to_owned()]));
+            let mut recorded = event("recorded");
+            recorded.context = serde_json::from_value(json!({(key):value})).unwrap();
+            reasons.clear();
+            missing.clear();
+            check_field(field, true, &recorded, &mut reasons, &mut missing);
+            assert!(reasons.is_empty() && missing.is_empty(), "{key}");
+        }
+    }
+
+    #[test]
+    fn partial_batch_reports_union_facts_and_count_only_affected_events() {
+        use super::FidelityAccumulator;
+
+        let policy = fidelity_policy();
+        let sim = Simulator::new(&policy).unwrap();
+        let index = FidelityIndex::new(&policy);
+        let first = event("first");
+        let mut totals = FidelityAccumulator::default();
+        totals.tally(&index, &first);
+
+        let mut second = event("second");
+        second.facts.signers = Some(vec![]);
+        second.context.user_groups = Some(vec![]);
+        let trace = sim
+            .trace(&second, &TraceOptions::at(TraceLevel::Full))
+            .unwrap();
+        let gaps = index.check_with_trace(&second, &trace);
+        totals.merge_rules(&index, &gaps);
+        let mut library = event("library");
+        library.object_type = ObjectType::Library;
+        totals.tally(&index, &library);
+
+        let warnings = totals.finish(&index);
+        let grouped: Vec<_> = warnings
+            .iter()
+            .map(|w| (w.rule_name.as_str(), w.affected_events))
+            .collect();
+        assert_eq!(
+            grouped,
+            [
+                ("var-path-allow", 2),
+                ("cmdline-allow", 2),
+                ("group-allow", 1),
+                ("signer-allow", 1)
+            ]
+        );
+        assert_eq!(warnings[0].missing_facts, ["%PROGRAMFILES%", "path.full"]);
+    }
+
+    #[test]
+    fn replay_reports_the_rule_or_set_that_changed_enforcement() {
+        use crate::decision::Outcome;
+        use crate::model::{EnforcementOverride, Field, Mode, RuleSetKind};
+
+        let mut base = fidelity_policy().document().clone();
+        base.policy.mode = Mode::Enforce;
+        let set = &mut base.rule_sets[0];
+        set.kind = RuleSetKind::Blocklist;
+        set.rules.truncate(1);
+        let rule = &mut set.rules[0];
+        rule.match_ = serde_json::from_value(json!({"criterion":{
+            "field":"hash.sha256","operator":"equals","values":["a".repeat(64)]
+        }}))
+        .unwrap();
+        let mut allowed = set.clone();
+        allowed.id = "01936b2e-8c4a-7b3d-9f21-0a1b2c3d1234".parse().unwrap();
+        allowed.kind = RuleSetKind::Allowlist;
+        allowed.name = "Approved hashes".into();
+        allowed.rules[0].id = "01936b2e-8c4a-7b3d-9f21-0a1b2c3e1234".parse().unwrap();
+
+        // A non-enforcing deny can relax only if the remaining decision allows this file.
+        set.rules[0].action = serde_json::from_value(json!({"type":"deny"})).unwrap();
+        base.policy.rule_sets.push(allowed.id);
+        base.rule_sets.push(allowed);
+
+        let mut snapshot = event("blocked-file");
+        snapshot
+            .facts
+            .values
+            .insert(Field::HashSha256, "a".repeat(64));
+        use EnforcementOverride::{AlwaysEnforce, Inherit, NeverEnforce};
+        for (mandatory, set_mode, override_, source, outcome) in [
+            (false, None, Inherit, "policy_mode", Outcome::Blocked),
+            (
+                false,
+                Some(Mode::Audit),
+                Inherit,
+                "rule_set_override",
+                Outcome::AllowedAudit,
+            ),
+            (
+                false,
+                Some(Mode::Audit),
+                AlwaysEnforce,
+                "rule_override",
+                Outcome::Blocked,
+            ),
+            (
+                false,
+                None,
+                NeverEnforce,
+                "rule_override",
+                Outcome::AllowedAudit,
+            ),
+            (
+                true,
+                None,
+                AlwaysEnforce,
+                "mandatory_deny",
+                Outcome::Blocked,
+            ),
+        ] {
+            let mut doc = base.clone();
+            doc.rule_sets[0].mandatory = mandatory;
+            doc.rule_sets[0].mode_override = set_mode;
+            doc.rule_sets[0].rules[0].enforcement_override = override_;
+            let policy = doc.validate().unwrap();
+            let sim = Simulator::new(&policy).unwrap();
+            let trace = sim
+                .trace(&snapshot, &TraceOptions::at(TraceLevel::Full))
+                .unwrap();
+            let decision = trace.decision.as_ref().unwrap();
+            assert!(decision.matched_rule().is_some(), "{source}");
+            assert_eq!(decision.outcome(), outcome, "{source}");
+            assert_eq!(mode_source_of(&policy, &snapshot, Some(decision)), source);
+        }
+    }
+
+    #[test]
+    fn recorded_device_and_policy_overrides_explain_no_match_decisions() {
+        let mut doc = fidelity_policy().document().clone();
+        doc.policy.mode_options.mode_disconnected = Some(crate::model::Mode::Enforce);
+        doc.policy
+            .mode_options
+            .mode_by_type
+            .insert(ObjectType::Installer, crate::model::Mode::Monitor);
+        doc.policy.settings.dll_control = crate::model::ControlLevel::Off;
+        let policy = doc.validate().unwrap();
+        let sim = Simulator::new(&policy).unwrap();
+
+        for (object_type, state, expected) in [
+            ("executable", json!({}), "policy_mode"),
+            ("executable", json!({"mode":"enforce"}), "device_mode"),
+            ("executable", json!({"disconnected":true}), "disconnected"),
+            (
+                "executable",
+                json!({"session":"audit","mode":"enforce"}),
+                "override_session",
+            ),
+            (
+                "executable",
+                json!({"session":"audit","lockdown":true}),
+                "lockdown",
+            ),
+            ("installer", json!({}), "object_type"),
+            ("library", json!({}), "control_level"),
+        ] {
+            let snapshot = serde_json::from_value(json!({
+                "event_id":expected,"object_type":object_type,"device_state":state
+            }))
+            .unwrap();
+            let trace = sim
+                .trace(&snapshot, &TraceOptions::at(TraceLevel::Full))
+                .unwrap();
+            let decision = trace.decision.as_ref().unwrap();
+            assert_eq!(mode_source_of(&policy, &snapshot, Some(decision)), expected);
+        }
+    }
 }
