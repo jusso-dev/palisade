@@ -1,4 +1,5 @@
-//! Read-only operator diagnostics. Keep caller authorization in the service.
+//! Read-only operator diagnostics over `\\.\pipe\palisade.agent.v1`.
+//! Keep caller authorization in the service.
 use std::process::ExitCode;
 
 use palisade_proto::local::Request;
@@ -9,12 +10,14 @@ use palisade_proto::local::{MAX_FRAME, Outcome, Reply};
 #[cfg(any(windows, test))]
 async fn exchange(
     stream: &mut (impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin),
-    request: Request,
+    request: &Request,
 ) -> std::io::Result<Reply> {
     use std::io::ErrorKind;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let [tag, verb] = request.encode();
-    stream.write_all(&[2, 0, 0, 0, tag, verb]).await?;
+    let frame = request
+        .encode_frame()
+        .map_err(|_| std::io::Error::from(ErrorKind::InvalidInput))?;
+    stream.write_all(&frame).await?;
     let len = stream.read_u32_le().await? as usize;
     if !(1..=MAX_FRAME).contains(&len) {
         return Err(ErrorKind::InvalidData.into());
@@ -25,48 +28,67 @@ async fn exchange(
 }
 
 #[cfg(any(windows, test))]
-fn render(request: Request, reply: &Reply, json: bool) -> String {
-    if json {
-        if request == Request::Status {
-            return serde_json::json!({ "state": reply.state }).to_string();
+fn render(request: &Request, reply: &Reply, json: bool) -> String {
+    match request {
+        Request::Status => {
+            if json {
+                serde_json::json!({ "state": reply.state }).to_string()
+            } else {
+                reply.state.clone()
+            }
         }
-        let rows: Vec<_> = reply
-            .subsystems
-            .iter()
-            .map(|row| {
-                serde_json::json!({
-                    "name": row.name,
-                    "status": row.status,
-                    "restarts": row.restarts,
-                })
-            })
-            .collect();
-        serde_json::json!({ "state": reply.state, "subsystems": rows }).to_string()
-    } else {
-        use std::fmt::Write;
-        let mut text = reply.state.clone();
-        if request == Request::Status {
-            return text;
+        Request::Subsystems => {
+            if json {
+                let rows: Vec<_> = reply
+                    .subsystems
+                    .iter()
+                    .map(|row| {
+                        serde_json::json!({
+                            "name": row.name,
+                            "status": row.status,
+                            "restarts": row.restarts,
+                        })
+                    })
+                    .collect();
+                serde_json::json!({ "state": reply.state, "subsystems": rows }).to_string()
+            } else {
+                use std::fmt::Write;
+                let mut text = reply.state.clone();
+                for row in &reply.subsystems {
+                    let _ = write!(
+                        text,
+                        "\n{}  {}  restarts={}",
+                        row.name, row.status, row.restarts
+                    );
+                }
+                text
+            }
         }
-        for row in &reply.subsystems {
-            let _ = write!(
-                text,
-                "\n{}  {}  restarts={}",
-                row.name, row.status, row.restarts
-            );
+        Request::ConfigShow => {
+            if json {
+                serde_json::json!({ "config": reply.config_text }).to_string()
+            } else {
+                reply.config_text.trim_end_matches('\n').to_owned()
+            }
         }
-        text
+        Request::Unlock { .. } | Request::SetTamperLevel { .. } | Request::CollectDiagnostics => {
+            if json {
+                serde_json::json!({ "detail": reply.detail }).to_string()
+            } else {
+                reply.detail.clone()
+            }
+        }
     }
 }
 
 #[cfg(any(windows, test))]
 async fn query<F: Future<Output = std::io::Result<Reply>>>(
-    request: Request,
+    request: &Request,
     mut once: impl FnMut() -> F,
 ) -> std::io::Result<Reply> {
     use std::io::{Error, ErrorKind};
     let mut reply = once().await?;
-    if request == Request::Subsystems && reply.outcome == Outcome::Reconnect as i32 {
+    if request.requires_signed_caller() && reply.outcome == Outcome::Reconnect as i32 {
         reply = once().await?;
     }
     match Outcome::try_from(reply.outcome) {
@@ -76,12 +98,16 @@ async fn query<F: Future<Output = std::io::Result<Reply>>>(
             "diagnostic request denied by the service",
         )),
         Ok(Outcome::Unavailable) => Err(Error::other("live service report unavailable")),
+        Ok(Outcome::UnsupportedVersion) => Err(Error::new(
+            ErrorKind::Unsupported,
+            "local IPC protocol version mismatch",
+        )),
         _ => Err(ErrorKind::InvalidData.into()),
     }
 }
 
 #[cfg(windows)]
-fn live(request: Request) -> std::io::Result<Reply> {
+fn live(request: &Request) -> std::io::Result<Reply> {
     use palisade_fileid::win::{pipe::PipeServerProcess, trust::signed_image};
     use palisade_proto::local::PIPE;
     use std::{
@@ -174,9 +200,9 @@ fn live(request: Request) -> std::io::Result<Reply> {
 
 #[cfg(windows)]
 pub fn run(request: Request, json: bool) -> ExitCode {
-    match live(request) {
+    match live(&request) {
         Ok(reply) => {
-            println!("{}", render(request, &reply, json));
+            println!("{}", render(&request, &reply, json));
             ExitCode::SUCCESS
         }
         Err(error) => {
@@ -195,7 +221,7 @@ pub fn run(_: Request, _: bool) -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use palisade_proto::local::Row;
+    use palisade_proto::local::{PROTOCOL_VERSION, Row};
     use std::{future::ready, io::ErrorKind};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -204,6 +230,8 @@ mod tests {
             outcome: Outcome::Ok as i32,
             state: "degraded".into(),
             subsystems: Vec::new(),
+            version: PROTOCOL_VERSION,
+            ..Reply::default()
         }
     }
 
@@ -220,12 +248,13 @@ mod tests {
 
     #[tokio::test]
     async fn canonical_wire_reads_only_requested_public_fields() {
-        let (mut client, mut service) = tokio::io::duplex(128);
+        let (mut client, mut service) = tokio::io::duplex(256);
         let response = details();
+        let expected_req = Request::Subsystems.encode_frame().unwrap();
         let server = async {
-            let mut frame = [0; 6];
+            let mut frame = vec![0; expected_req.len()];
             service.read_exact(&mut frame).await.unwrap();
-            assert_eq!(frame, [2, 0, 0, 0, 8, 2]);
+            assert_eq!(frame, expected_req);
             let payload = response.payload().unwrap();
             service
                 .write_u32_le(u32::try_from(payload.len()).unwrap())
@@ -233,24 +262,24 @@ mod tests {
                 .unwrap();
             service.write_all(&payload).await.unwrap();
         };
-        let (reply, ()) = tokio::join!(exchange(&mut client, Request::Subsystems), server);
+        let (reply, ()) = tokio::join!(exchange(&mut client, &Request::Subsystems), server);
         let reply = reply.unwrap();
         assert_eq!(reply, response);
         let json: serde_json::Value =
-            serde_json::from_str(&render(Request::Subsystems, &reply, true)).unwrap();
+            serde_json::from_str(&render(&Request::Subsystems, &reply, true)).unwrap();
         assert_eq!(
             json,
             serde_json::json!({"state":"degraded","subsystems":[{"name":"event-pipeline","status":"warn","restarts":2}]})
         );
         assert_eq!(
-            render(Request::Status, &status(), true),
+            render(&Request::Status, &status(), true),
             r#"{"state":"degraded"}"#
         );
         assert_eq!(
-            render(Request::Subsystems, &reply, false),
+            render(&Request::Subsystems, &reply, false),
             "degraded\nevent-pipeline  warn  restarts=2"
         );
-        assert!(Reply::from_payload(&response.payload().unwrap(), Request::Status).is_none());
+        assert!(Reply::from_payload(&response.payload().unwrap(), &Request::Status).is_none());
     }
 
     #[tokio::test]
@@ -259,7 +288,7 @@ mod tests {
             let (mut client, mut service) = tokio::io::duplex(64);
             service.write_u32_le(length).await.unwrap();
             service.shutdown().await.unwrap();
-            let error = exchange(&mut client, Request::Status).await.unwrap_err();
+            let error = exchange(&mut client, &Request::Status).await.unwrap_err();
             assert_eq!(
                 error.kind(),
                 if length == 2 {
@@ -280,30 +309,32 @@ mod tests {
         let mut bad_name = details();
         bad_name.subsystems[0].name = "private/path".into();
         let mut unknown_field = status().payload().unwrap();
-        unknown_field.extend_from_slice(&[32, 1]);
+        unknown_field.extend_from_slice(&[0x78, 0x01]);
         for payload in [
             denied.payload().unwrap(),
             bad_state.payload().unwrap(),
             bad_name.payload().unwrap(),
             unknown_field,
         ] {
-            assert!(Reply::from_payload(&payload, Request::Subsystems).is_none());
+            assert!(Reply::from_payload(&payload, &Request::Subsystems).is_none());
         }
     }
 
     #[tokio::test]
-    async fn reconnect_once_only_for_authorized_subsystem_challenge() {
+    async fn reconnect_once_only_for_authorized_privileged_challenge() {
         use Outcome::{Denied, Ok as Success, Reconnect};
         for (request, outcomes, succeeds) in [
             (Request::Status, vec![Reconnect], false),
             (Request::Subsystems, vec![Denied], false),
             (Request::Subsystems, vec![Reconnect, Reconnect], false),
             (Request::Subsystems, vec![Reconnect, Success], true),
+            (Request::ConfigShow, vec![Reconnect, Success], true),
         ] {
             let mut remaining = outcomes.into_iter();
-            let result = query(request, || {
+            let result = query(&request, || {
                 ready(Ok(Reply {
                     outcome: remaining.next().expect("extra attempt") as i32,
+                    version: PROTOCOL_VERSION,
                     ..Reply::default()
                 }))
             })

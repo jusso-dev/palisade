@@ -106,11 +106,44 @@ struct PolicySettingsToml {
     fail_mode: Option<crate::config::FailMode>,
     safe_mode_behaviour: Option<crate::config::SafeModeBehaviour>,
     eventlog: Option<crate::config::EventLogLayer>,
+    tamper: Option<crate::config::TamperLayer>,
     runtime: Option<crate::config::RuntimeLayer>,
     log: Option<crate::config::LogLayer>,
 }
 
 impl PolicySettings {
+    /// Builds the agent's policy settings layer from a signed policy bundle's
+    /// [`palisade_policy::model::PolicySettings`] (#61, #220).
+    #[must_use]
+    pub fn from_policy(policy: &palisade_policy::model::PolicySettings) -> Self {
+        let tamper = policy.tamper.as_ref().map(|t| crate::config::TamperLayer {
+            level: Some(t.level),
+            config_read_level: Some(t.config_read_level),
+        });
+        let advanced = policy
+            .advanced
+            .iter()
+            .map(|(k, v)| {
+                let mapped = match v {
+                    palisade_policy::model::AdvancedValue::Bool(b) => AdvancedValue::Bool(*b),
+                    palisade_policy::model::AdvancedValue::Int(n) => AdvancedValue::Int(*n),
+                    palisade_policy::model::AdvancedValue::Text(s) => {
+                        AdvancedValue::Text(s.clone())
+                    }
+                };
+                (k.clone(), mapped)
+            })
+            .collect();
+        Self {
+            layer: ConfigLayer {
+                tamper,
+                ..ConfigLayer::default()
+            },
+            allow_local_overrides: false,
+            advanced,
+        }
+    }
+
     /// Parses the agent-settings section of a policy bundle. The bundle's
     /// format is #61's; until it lands, this TOML form is what the policy
     /// cache hands over.
@@ -126,7 +159,7 @@ impl PolicySettings {
                 telemetry_level: parsed.telemetry_level,
                 eventlog: parsed.eventlog,
                 policy: None,
-                tamper: None,
+                tamper: parsed.tamper,
                 crypto: None,
                 transport: None,
                 fail_mode: parsed.fail_mode,
@@ -370,7 +403,11 @@ fn file_sources(base: &LoadedConfig) -> Vec<&'static str> {
         c.eventlog.ci_channel_min_size_mb != d.eventlog.ci_channel_min_size_mb,
         "eventlog.ci_channel_min_size_mb",
     );
-    check(c.tamper != d.tamper, "tamper.config_read_level");
+    check(c.tamper.level != d.tamper.level, "tamper.level");
+    check(
+        c.tamper.config_read_level != d.tamper.config_read_level,
+        "tamper.config_read_level",
+    );
     check(c.fail_mode != d.fail_mode, "fail_mode");
     check(
         c.safe_mode_behaviour != d.safe_mode_behaviour,
@@ -393,8 +430,69 @@ fn file_sources(base: &LoadedConfig) -> Vec<&'static str> {
     keys
 }
 
+/// Returned when a caller is not permitted to read the effective configuration
+/// under the active `tamper.config_read_level` (#220).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ConfigReadDenied {
+    /// Active `tamper.config_read_level` (`0`, `1` or `2`).
+    pub config_read_level: u8,
+}
+
+impl fmt::Display for ConfigReadDenied {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "configuration reads are restricted by tamper.config_read_level={} (requires SYSTEM or an active maintenance unlock session)",
+            self.config_read_level
+        )
+    }
+}
+
+impl std::error::Error for ConfigReadDenied {}
+
 impl Effective {
-    /// The effective configuration as text for `palctl config show`: one
+    /// Whether a caller at `tier` may read the effective configuration under
+    /// the active `tamper.config_read_level` (#220):
+    ///
+    /// - Level `0`: `System` and `Admin` may read (secrets redacted).
+    /// - Level `1` or `2`: `System` only, unless a break-glass maintenance
+    ///   unlock session is active for an `Admin` caller.
+    /// - `Interactive` users are always denied.
+    #[must_use]
+    pub const fn allows_read(
+        &self,
+        tier: palisade_proto::local::AccessTier,
+        maintenance_unlocked: bool,
+    ) -> bool {
+        use palisade_proto::local::AccessTier;
+        match tier {
+            AccessTier::System => true,
+            AccessTier::Admin => self.config.tamper.config_read_level == 0 || maintenance_unlocked,
+            AccessTier::Interactive => false,
+        }
+    }
+
+    /// Renders the effective configuration only if `tier` is permitted under
+    /// `tamper.config_read_level` (#220).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ConfigReadDenied`] if the caller is not permitted to read the
+    /// configuration.
+    pub fn render_checked(
+        &self,
+        tier: palisade_proto::local::AccessTier,
+        maintenance_unlocked: bool,
+    ) -> Result<String, ConfigReadDenied> {
+        if !self.allows_read(tier, maintenance_unlocked) {
+            return Err(ConfigReadDenied {
+                config_read_level: self.config.tamper.config_read_level,
+            });
+        }
+        Ok(self.render())
+    }
+
+    /// The effective configuration as text for `pal agent config show`: one
     /// `key = value  # source` line per setting. Settings marked secret in
     /// [`ADVANCED_SCHEMA`] are shown as `<redacted>`.
     pub fn render(&self) -> String {
@@ -418,6 +516,7 @@ impl Effective {
                 "policy.reverify_interval_secs",
                 c.policy.reverify_interval_secs.to_string(),
             ),
+            ("tamper.level", c.tamper.level.as_str().to_owned()),
             (
                 "tamper.config_read_level",
                 c.tamper.config_read_level.to_string(),
@@ -903,6 +1002,50 @@ mod tests {
         assert!(auto.contains("# policy: Absent"));
         assert_eq!(Source::Override.to_string(), "override");
         assert_eq!(AdvancedValue::Text("a".into()).to_string(), "\"a\"");
+    }
+
+    #[test]
+    fn policy_delivers_tamper_level_and_config_read_level_gating() {
+        use palisade_policy::model::{
+            PolicySettings as BundlePolicySettings, TamperLevel, TamperSettings,
+        };
+        use palisade_proto::local::AccessTier;
+
+        let bundle = BundlePolicySettings {
+            tamper: Some(TamperSettings {
+                level: TamperLevel::Strong,
+                config_read_level: 2,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let policy = PolicySettings::from_policy(&bundle);
+        let eff = resolve(&base(""), Some(&policy), None);
+        assert_eq!(eff.config.tamper.level, TamperLevel::Strong);
+        assert_eq!(eff.config.tamper.config_read_level, 2);
+        assert_eq!(eff.sources["tamper.level"], Source::Policy);
+        assert_eq!(eff.sources["tamper.config_read_level"], Source::Policy);
+        assert!(eff.render().contains("tamper.level = strong  # policy"));
+        assert!(
+            eff.render()
+                .contains("tamper.config_read_level = 2  # policy")
+        );
+
+        // Read gating at level 2: SYSTEM ok, Admin denied unless unlocked, Interactive denied.
+        assert!(eff.render_checked(AccessTier::System, false).is_ok());
+        assert_eq!(
+            eff.render_checked(AccessTier::Admin, false),
+            Err(ConfigReadDenied {
+                config_read_level: 2
+            })
+        );
+        assert!(eff.render_checked(AccessTier::Admin, true).is_ok());
+        assert!(eff.render_checked(AccessTier::Interactive, true).is_err());
+
+        // Read gating at level 0: Admin allowed without unlock.
+        let open = resolve(&base("[tamper]\nconfig_read_level = 0\n"), None, None);
+        assert!(open.render_checked(AccessTier::Admin, false).is_ok());
+        assert!(open.render_checked(AccessTier::Interactive, false).is_err());
     }
 
     mod read {

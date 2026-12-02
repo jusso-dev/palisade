@@ -40,3 +40,13 @@ in the [threat model](../../../security/threat-model.md) and epic
 Every dependency is reviewed, audited or exempted with a reason
 ([Dependencies](../../../dependencies.md)), and CI runs on GitHub-hosted runners only, with
 SHA-pinned actions from an allowlist ([CI](../../../ci.md#runner-and-action-policy)).
+
+## Agent tamper protection, privileges, and server host classes
+
+Policy-delivered `tamper.level` (`off | minimal | moderate | strong`),
+`tamper.config_read_level` (`0 | 1 | 2`), the 3-tier local IPC pipe
+(`\\.\pipe\palisade.agent.v1`), Windows service `RequiredPrivileges`
+justifications, the `Palisade-Agent/Operational` Event Log manifest, and
+reduced-protection expectations for **Domain Controllers** and **Server Core**
+are documented in
+[Agent tamper protection and service privileges](../../../security/tamper-protection.md).

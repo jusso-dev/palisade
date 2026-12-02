@@ -249,7 +249,14 @@
 
     <Component Id="Agent" Directory="INSTALLFOLDER">
       <File Id="AgentExe" Source="$(var.BinDir)\palisade-agent.exe" KeyPath="yes" />
-      <!-- Runs as LocalSystem for now; splitting privileges is #18. -->
+      <!-- Runs as LocalSystem with SERVICE_SID_TYPE_UNRESTRICTED and no delayed
+           start (#56). RequiredPrivileges justification (SeSecurityPrivilege,
+           SeBackupPrivilege, SeSystemProfilePrivilege, SeDebugPrivilege,
+           SeTcbPrivilege, SeAssignPrimaryTokenPrivilege, SeIncreaseQuotaPrivilege,
+           SeChangeNotifyPrivilege, SeTakeOwnershipPrivilege; SeRestorePrivilege
+           omitted) is documented in docs/security/tamper-protection.md. The
+           Palisade-Agent/Operational Event Log channel manifest is defined in
+           packaging/eventlog/Palisade-Agent.man. -->
       <ServiceInstall Name="PalisadeAgent"
                       DisplayName="Palisade Agent"
                       Description="Palisade application allowlisting agent. An educational project; see the licence notice."

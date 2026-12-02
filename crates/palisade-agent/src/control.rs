@@ -16,12 +16,8 @@
 //! | `SESSIONCHANGE` | [`HostEvent::Session`] | ETW (#59), multi-session support (#68) |
 //! | `PARAMCHANGE` | [`HostEvent::ParamChange`] | the `config` subsystem: reload the local file |
 //! | `TIMECHANGE` | [`HostEvent::TimeChange`] | the clock monitor (ISM-0988) |
+//! | `DEVICEEVENT` | [`HostEvent::Device`] | inventory (#60): volume arrival and removal |
 //! | user control [`UNLOCK_CONTROL`](crate::tamper::UNLOCK_CONTROL) | [`HostEvent::UnlockRequested`] | the `tamper` subsystem: take up the unlock session (#222) |
-//!
-//! Volume arrival and removal (`DEVICEEVENT`, for inventory #60) need a
-//! device-interface registration that the `windows-service` crate does not
-//! offer, so they arrive with a control handler of the agent's own in
-//! `palisade_agent::ffi`.
 
 #![forbid(unsafe_code)]
 
@@ -72,21 +68,6 @@ pub enum PowerChange {
     Resume,
 }
 
-/// A removable or mounted volume arrival or removal notification (`DEVICEEVENT`, #56/#60).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum VolumeChange {
-    /// One or more logical drives arrived (`DBT_DEVICEARRIVAL`).
-    Arrival {
-        /// Bitmask of arrived logical drive letters (bit 0 = `A:`, bit 25 = `Z:`).
-        drive_mask: u32,
-    },
-    /// One or more logical drives were removed (`DBT_DEVICEREMOVECOMPLETE`).
-    Removal {
-        /// Bitmask of removed logical drive letters (bit 0 = `A:`, bit 25 = `Z:`).
-        drive_mask: u32,
-    },
-}
-
 /// Decodes a Windows `DEV_BROADCAST_VOLUME::dbcv_unitmask` bitmask into
 /// uppercase drive letters (`'A'..='Z'`).
 #[must_use]
@@ -95,6 +76,119 @@ pub fn drive_letters_from_mask(mask: u32) -> Vec<char> {
         .filter(|bit| (mask & (1u32 << bit)) != 0)
         .map(|bit| char::from(b'A' + bit))
         .collect()
+}
+
+/// Win32 `DBT_DEVICEARRIVAL` (`0x8000`).
+pub const DBT_DEVICEARRIVAL: u32 = 0x8000;
+/// Win32 `DBT_DEVICEREMOVECOMPLETE` (`0x8004`).
+pub const DBT_DEVICEREMOVECOMPLETE: u32 = 0x8004;
+/// Win32 `DBT_DEVTYP_VOLUME` (`0x0000_0002`).
+pub const DBT_DEVTYP_VOLUME: u32 = 0x0000_0002;
+/// Win32 `SERVICE_CONTROL_DEVICEEVENT` (`0x0000_000B`).
+pub const SERVICE_CONTROL_DEVICEEVENT: u32 = 0x0000_000B;
+
+/// A logical volume arrival or removal (`SERVICE_CONTROL_DEVICEEVENT`, #56, #60).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum VolumeChange {
+    /// One or more logical volumes became available (`DBT_DEVICEARRIVAL`).
+    Arrival {
+        /// Bitmask of affected drive letters (`bit 0 = 'A'`, ..., `bit 25 = 'Z'`).
+        unit_mask: u32,
+        /// `DEV_BROADCAST_VOLUME::dbcv_flags` (`DBTF_MEDIA`, `DBTF_NET`).
+        flags: u16,
+    },
+    /// One or more logical volumes were removed (`DBT_DEVICEREMOVECOMPLETE`).
+    Removal {
+        /// Bitmask of affected drive letters (`bit 0 = 'A'`, ..., `bit 25 = 'Z'`).
+        unit_mask: u32,
+        /// `DEV_BROADCAST_VOLUME::dbcv_flags`.
+        flags: u16,
+    },
+}
+
+impl VolumeChange {
+    /// The drive-letter bitmask carried by this volume notification.
+    #[must_use]
+    pub const fn unit_mask(self) -> u32 {
+        match self {
+            Self::Arrival { unit_mask, .. } | Self::Removal { unit_mask, .. } => unit_mask,
+        }
+    }
+
+    /// The Win32 `dbcv_flags` carried by this volume notification.
+    #[must_use]
+    pub const fn flags(self) -> u16 {
+        match self {
+            Self::Arrival { flags, .. } | Self::Removal { flags, .. } => flags,
+        }
+    }
+
+    /// Decodes the `unit_mask` into uppercase ASCII drive letters (`'A'..='Z'`).
+    #[must_use]
+    pub fn drive_letters(self) -> Vec<char> {
+        let mask = self.unit_mask();
+        (0u8..26)
+            .filter(|bit| (mask & (1u32 << bit)) != 0)
+            .map(|bit| char::from(b'A' + bit))
+            .collect()
+    }
+}
+
+/// Translates a Win32 `DEVICEEVENT` broadcast header (`event_type`,
+/// `dev_broadcast_type`, `unit_mask`, `flags`) into a [`VolumeChange`].
+///
+/// Non-volume device broadcasts or unrelated `DBT_*` event types return `None`.
+#[must_use]
+pub const fn decode_device_event(
+    event_type: u32,
+    dev_broadcast_type: u32,
+    unit_mask: u32,
+    flags: u16,
+) -> Option<VolumeChange> {
+    if dev_broadcast_type != DBT_DEVTYP_VOLUME || unit_mask == 0 {
+        return None;
+    }
+    match event_type {
+        DBT_DEVICEARRIVAL => Some(VolumeChange::Arrival { unit_mask, flags }),
+        DBT_DEVICEREMOVECOMPLETE => Some(VolumeChange::Removal { unit_mask, flags }),
+        _ => None,
+    }
+}
+
+/// Platform-independent SCM control dispatch abstraction (#56).
+///
+/// Translates raw extended service control codes (such as `DEVICEEVENT` from a
+/// `RegisterServiceCtrlHandlerExW` callback) into [`Control`] messages for
+/// [`crate::host::serve_controls`].
+pub trait ScmControlSink: Send + Sync {
+    /// Forwards a translated control to the host loop. Returns `false` if the
+    /// host channel is closed.
+    fn send(&self, control: Control) -> bool;
+}
+
+impl ScmControlSink for tokio::sync::mpsc::UnboundedSender<Control> {
+    fn send(&self, control: Control) -> bool {
+        self.send(control).is_ok()
+    }
+}
+
+/// Dispatches a raw `SERVICE_CONTROL_DEVICEEVENT` payload to `sink`, returning
+/// `true` if a volume notification was decoded and forwarded.
+pub fn dispatch_device_event(
+    sink: &dyn ScmControlSink,
+    control_code: u32,
+    event_type: u32,
+    dev_broadcast_type: u32,
+    unit_mask: u32,
+    flags: u16,
+) -> bool {
+    if control_code != SERVICE_CONTROL_DEVICEEVENT {
+        return false;
+    }
+    match decode_device_event(event_type, dev_broadcast_type, unit_mask, flags) {
+        Some(change) => sink.send(Control::Event(HostEvent::Device(change))),
+        None => false,
+    }
 }
 
 /// A notification from the OS that subsystems may act on.
@@ -109,6 +203,8 @@ pub enum HostEvent {
     },
     /// The machine is suspending or has resumed.
     Power(PowerChange),
+    /// A logical volume arrived or was removed (`DEVICEEVENT`, #56, #60).
+    Device(VolumeChange),
     /// The service's parameters changed: reload the local configuration.
     ParamChange,
     /// The system time was changed.
@@ -360,5 +456,61 @@ mod tests {
         let mut reported = false;
         gate.running(|_| reported = true);
         assert!(!reported);
+    }
+
+    #[test]
+    fn device_event_decodes_volume_arrival_removal_and_drive_letters() {
+        // C: (bit 2) and E: (bit 4).
+        let mask = (1u32 << 2) | (1u32 << 4);
+        let arrival = decode_device_event(DBT_DEVICEARRIVAL, DBT_DEVTYP_VOLUME, mask, 1).unwrap();
+        assert_eq!(
+            arrival,
+            VolumeChange::Arrival {
+                unit_mask: mask,
+                flags: 1
+            }
+        );
+        assert_eq!(arrival.drive_letters(), vec!['C', 'E']);
+        assert_eq!(arrival.flags(), 1);
+
+        let removal =
+            decode_device_event(DBT_DEVICEREMOVECOMPLETE, DBT_DEVTYP_VOLUME, 1u32 << 3, 0).unwrap();
+        assert_eq!(removal.drive_letters(), vec!['D']);
+
+        // Non-volume broadcasts, empty masks, and unknown event codes are ignored.
+        assert_eq!(decode_device_event(DBT_DEVICEARRIVAL, 5, mask, 0), None);
+        assert_eq!(
+            decode_device_event(DBT_DEVICEARRIVAL, DBT_DEVTYP_VOLUME, 0, 0),
+            None
+        );
+        assert_eq!(
+            decode_device_event(0x8001, DBT_DEVTYP_VOLUME, mask, 0),
+            None
+        );
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        assert!(dispatch_device_event(
+            &tx,
+            SERVICE_CONTROL_DEVICEEVENT,
+            DBT_DEVICEARRIVAL,
+            DBT_DEVTYP_VOLUME,
+            mask,
+            0,
+        ));
+        assert!(!dispatch_device_event(
+            &tx,
+            0x0000_0001,
+            DBT_DEVICEARRIVAL,
+            DBT_DEVTYP_VOLUME,
+            mask,
+            0,
+        ));
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            Control::Event(HostEvent::Device(VolumeChange::Arrival {
+                unit_mask: mask,
+                flags: 0,
+            }))
+        );
     }
 }

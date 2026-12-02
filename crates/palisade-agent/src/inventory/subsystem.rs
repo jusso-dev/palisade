@@ -475,7 +475,10 @@ impl Worker {
         meter: Option<&Arc<Meter>>,
     ) {
         match change {
-            VolumeChange::Arrival { drive_mask } => {
+            VolumeChange::Arrival {
+                unit_mask: drive_mask,
+                ..
+            } => {
                 let allow_removable = self.scope.removable_scan_on_arrival
                     || self.scope.volumes == VolumeScope::AllFixedAndRemovable;
                 if !allow_removable {
@@ -495,7 +498,10 @@ impl Worker {
                     }
                 }
             }
-            VolumeChange::Removal { drive_mask } => {
+            VolumeChange::Removal {
+                unit_mask: drive_mask,
+                ..
+            } => {
                 for letter in drive_letters_from_mask(drive_mask) {
                     self.remove_drive(letter);
                 }
@@ -856,7 +862,7 @@ impl Subsystem for InventorySubsystem {
             // batch; what it has not done resumes from the checkpoint.
             let _guard = StopOnDrop(Arc::clone(&stop));
             let worker = Arc::new(Mutex::new(None));
-            let mut events = ctx.host_events();
+            let mut host_events = ctx.host_events();
             ctx.set_ready();
             // Each tick is a short blocking task, never one that lives for
             // the whole run, so the runtime can shut down without waiting
@@ -879,14 +885,41 @@ impl Subsystem for InventorySubsystem {
                         return Err(SubsystemError::new(format!("inventory tick: {e}")));
                     },
                 }
-                tokio::select! {
-                    _ = ctx.stopped() => return Ok(()),
-                    ev = events.recv() => {
-                        if let Ok(HostEvent::Volume(change)) = ev {
-                            self.notify_volume_change(change);
+                let sleep = tokio::time::sleep(POLL_INTERVAL);
+                tokio::pin!(sleep);
+                loop {
+                    tokio::select! {
+                        _ = ctx.stopped() => return Ok(()),
+                        () = &mut sleep => break,
+                        event = host_events.recv() => match event {
+                            Ok(HostEvent::Volume(change)) => {
+                                self.notify_volume_change(change);
+                                break;
+                            }
+                            Ok(HostEvent::Device(change)) => {
+                                tracing::info!(
+                                    drives = ?change.drive_letters(),
+                                    ?change,
+                                    "volume change received; refreshing inventory volumes"
+                                );
+                                self.notify_volume_change(change);
+                                *worker.lock().unwrap_or_else(PoisonError::into_inner) = None;
+                                break;
+                            }
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                                *worker.lock().unwrap_or_else(PoisonError::into_inner) = None;
+                                break;
+                            }
+                            Ok(_) => {}
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                                // Host event channel closed; keep polling until stopped.
+                                tokio::select! {
+                                    _ = ctx.stopped() => return Ok(()),
+                                    () = &mut sleep => break,
+                                }
+                            }
                         }
                     }
-                    () = tokio::time::sleep(POLL_INTERVAL) => {}
                 }
             }
         })
@@ -1184,7 +1217,10 @@ mod tests {
 
         // Simulate drive E: arrival (bit 4 = 1 << 4 = 16).
         worker.apply_volume_change(
-            VolumeChange::Arrival { drive_mask: 1 << 4 },
+            VolumeChange::Arrival {
+                unit_mask: 1 << 4,
+                flags: 0,
+            },
             &UsbProvider,
             None,
         );
@@ -1206,11 +1242,64 @@ mod tests {
 
         // Simulate drive E: removal: volume detaches cleanly while entry stays in store.
         worker.apply_volume_change(
-            VolumeChange::Removal { drive_mask: 1 << 4 },
+            VolumeChange::Removal {
+                unit_mask: 1 << 4,
+                flags: 0,
+            },
             &UsbProvider,
             None,
         );
         assert!(worker.volumes.is_empty());
         assert!(store.get(&usb_key).unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn volume_arrival_host_event_triggers_volume_reenumeration() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct CountingProvider(Arc<AtomicUsize>);
+        impl VolumeProvider for CountingProvider {
+            fn volumes(&self, _scope: &InventoryScope) -> Vec<Volume> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Vec::new()
+            }
+        }
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let sub = Arc::new(InventorySubsystem::new(
+            InventoryScope::default(),
+            Arc::new(CountingProvider(Arc::clone(&calls))),
+        ));
+        let (ctx, ctrl) = SubsystemContext::for_test();
+        let events = ctrl.host_events();
+        let task = tokio::spawn(sub.run(ctx));
+        ctrl.wait_ready().await;
+
+        // Wait for the initial volume enumeration tick.
+        for _ in 0..50 {
+            if calls.load(Ordering::SeqCst) >= 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let before = calls.load(Ordering::SeqCst);
+        assert!(before >= 1);
+
+        // Publish DEVICEEVENT volume arrival -> must invalidate cache and re-enumerate.
+        events.publish(crate::control::HostEvent::Device(
+            crate::control::VolumeChange::Arrival {
+                unit_mask: 1u32 << 4,
+                flags: 0,
+            },
+        ));
+        for _ in 0..50 {
+            if calls.load(Ordering::SeqCst) > before {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(calls.load(Ordering::SeqCst) > before);
+        ctrl.stop();
+        task.await.unwrap().unwrap();
     }
 }

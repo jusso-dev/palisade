@@ -178,11 +178,13 @@ pub fn install_panic_hook() {
     });
 }
 
-/// The `config` subsystem: holds the effective configuration and publishes
-/// every change of it.
+/// The `config` subsystem: holds the effective configuration (install-time
+/// file overlaid with policy-delivered agent settings, including `tamper.*`)
+/// and publishes every change of it.
 ///
-/// Other subsystems get a receiver from [`ConfigSubsystem::subscribe`] when
-/// they are registered, and declare a dependency on [`ConfigSubsystem::NAME`].
+/// Other subsystems get a receiver from [`ConfigSubsystem::subscribe`] or
+/// [`ConfigSubsystem::subscribe_effective`] when they are registered, and
+/// declare a dependency on [`ConfigSubsystem::NAME`].
 ///
 /// On [`HostEvent::ParamChange`] (the service's `PARAMCHANGE` control), it
 /// reads the configuration again from where it was first read: the same
@@ -190,12 +192,13 @@ pub fn install_panic_hook() {
 /// reload that fails keeps the current configuration and logs the error;
 /// it never falls back to the defaults, which could be weaker (ADR 0018).
 /// The log level applies at once. Runtime sizes apply at the next start.
-///
-/// The policy-delivered and local-override layers come with the policy
-/// cache (#61).
 #[derive(Debug)]
 pub struct ConfigSubsystem {
+    base: std::sync::Mutex<LoadedConfig>,
     current: watch::Sender<LoadedConfig>,
+    effective: watch::Sender<crate::settings::Effective>,
+    last_policy: std::sync::Mutex<Option<crate::settings::PolicySettings>>,
+    policy_cache: std::sync::Mutex<Option<Arc<crate::policy_cache::PolicyCache>>>,
 }
 
 impl ConfigSubsystem {
@@ -204,9 +207,24 @@ impl ConfigSubsystem {
 
     /// Wraps a loaded configuration.
     pub fn new(loaded: LoadedConfig) -> Self {
+        let eff = crate::settings::resolve(&loaded, None, None);
         Self {
+            base: std::sync::Mutex::new(loaded.clone()),
             current: watch::channel(loaded).0,
+            effective: watch::channel(eff).0,
+            last_policy: std::sync::Mutex::new(None),
+            policy_cache: std::sync::Mutex::new(None),
         }
+    }
+
+    /// Attaches the live [`crate::policy_cache::PolicyCache`] so policy-delivered
+    /// settings (`tamper.level`, `tamper.config_read_level`, `advanced.*`) are
+    /// resolved automatically as bundles activate (#56, #220).
+    pub fn attach_policy_cache(&self, cache: Arc<crate::policy_cache::PolicyCache>) {
+        *self
+            .policy_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(cache);
     }
 
     /// The effective configuration now.
@@ -214,18 +232,98 @@ impl ConfigSubsystem {
         self.current.borrow().config.clone()
     }
 
+    /// The full resolved configuration, including layer sources and validated
+    /// advanced settings.
+    pub fn effective(&self) -> crate::settings::Effective {
+        self.effective.borrow().clone()
+    }
+
     /// A receiver that sees every change of the effective configuration.
     pub fn subscribe(&self) -> watch::Receiver<LoadedConfig> {
         self.current.subscribe()
     }
 
+    /// A receiver that sees every change of the full [`crate::settings::Effective`].
+    pub fn subscribe_effective(&self) -> watch::Receiver<crate::settings::Effective> {
+        self.effective.subscribe()
+    }
+
+    /// Applies policy-delivered [`palisade_policy::model::PolicySettings`] onto
+    /// the install-time configuration layer, publishing updates if anything
+    /// changed. Returns `true` when the effective configuration changed.
+    pub fn apply_policy(&self, policy: &palisade_policy::model::PolicySettings) -> bool {
+        let mapped = crate::settings::PolicySettings::from_policy(policy);
+        let base = self
+            .base
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let next_eff = crate::settings::resolve(&base, Some(&mapped), None);
+        *self
+            .last_policy
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(mapped);
+        if next_eff == *self.effective.borrow() {
+            return false;
+        }
+        let next_loaded = LoadedConfig {
+            config: next_eff.config.clone(),
+            source: base.source,
+        };
+        let previous = self.current.borrow().clone();
+        if next_loaded.config.log_level != previous.config.log_level {
+            set_log_level(next_loaded.config.log_level);
+        }
+        tracing::info!(
+            tamper_level = next_loaded.config.tamper.level.as_str(),
+            config_read_level = next_loaded.config.tamper.config_read_level,
+            "policy-delivered agent settings applied"
+        );
+        self.effective.send_replace(next_eff);
+        self.current.send_replace(next_loaded);
+        true
+    }
+
+    fn sync_from_policy_cache(&self) {
+        let cache = self
+            .policy_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        if let Some(cache) = cache {
+            let active = cache.current();
+            let snapshot = active.policy();
+            let settings = &snapshot.policy().document().policy.settings;
+            let _ = self.apply_policy(settings);
+        }
+    }
+
     /// Reads the configuration again and applies it if it loaded. Returns
     /// whether it changed.
     pub fn reload(&self) -> Result<bool, config::ConfigError> {
-        let source = self.current.borrow().source.clone();
-        let next = config::load(source.as_deref())?;
+        let source = self
+            .base
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .source
+            .clone();
+        let next_base = config::load(source.as_deref())?;
+        let policy = self
+            .last_policy
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let next_eff = crate::settings::resolve(&next_base, policy.as_ref(), None);
+        let next = LoadedConfig {
+            config: next_eff.config.clone(),
+            source: next_base.source.clone(),
+        };
         let previous = self.current.borrow().clone();
-        if next == previous {
+        *self
+            .base
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = next_base;
+        if next == previous && next_eff == *self.effective.borrow() {
             return Ok(false);
         }
         if next.config.runtime != previous.config.runtime
@@ -241,9 +339,12 @@ impl ConfigSubsystem {
         tracing::info!(
             fail_mode = ?next.config.fail_mode,
             safe_mode_behaviour = ?next.config.safe_mode_behaviour,
+            tamper_level = next.config.tamper.level.as_str(),
+            config_read_level = next.config.tamper.config_read_level,
             log_level = ?next.config.log_level,
             "configuration reloaded"
         );
+        self.effective.send_replace(next_eff);
         self.current.send_replace(next);
         Ok(true)
     }
@@ -261,19 +362,25 @@ impl Subsystem for ConfigSubsystem {
     fn run(self: Arc<Self>, ctx: SubsystemContext) -> BoxFuture<Result<(), SubsystemError>> {
         Box::pin(async move {
             let mut events = ctx.host_events();
+            self.sync_from_policy_cache();
             {
                 let loaded = self.current.borrow();
                 tracing::info!(
                     source = %loaded.source.as_ref().map_or("built-in defaults".into(), |p| p.display().to_string()),
                     fail_mode = ?loaded.config.fail_mode,
                     safe_mode_behaviour = ?loaded.config.safe_mode_behaviour,
+                    tamper_level = loaded.config.tamper.level.as_str(),
+                    config_read_level = loaded.config.tamper.config_read_level,
                     "configuration loaded"
                 );
             }
             ctx.set_ready();
+            let mut policy_sync = tokio::time::interval(Duration::from_secs(5));
+            policy_sync.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
                 tokio::select! {
                     _ = ctx.stopped() => return Ok(()),
+                    _ = policy_sync.tick() => self.sync_from_policy_cache(),
                     event = events.recv() => match event {
                         // A lagged receiver may have missed a reload request.
                         Ok(HostEvent::ParamChange) | Err(broadcast::error::RecvError::Lagged(_)) => {
@@ -366,6 +473,7 @@ fn with_events(
     });
     let cache = Arc::new(cache);
     events.attach_policy_cache(Arc::clone(&cache));
+    config.attach_policy_cache(Arc::clone(&cache));
     let diagnostics = Arc::new(diagnostics::DebugSource::new(&cache));
     if let Some(filter) = LOG_LEVEL.get() {
         filter.attach(Arc::clone(&diagnostics));

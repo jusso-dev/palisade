@@ -1,0 +1,83 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Windows Event Log instrumentation manifest for the Palisade Agent (#56, #220).
+  Registers the `Palisade-Agent/Operational` channel with a restrictive channel
+  ACL granting SYSTEM read/write/clear (0x7) and built-in Administrators read-only
+  (0x1), denying write and clear to all non-SYSTEM callers (ISM-1815).
+
+  Compile with `mc.exe -um Palisade-Agent.man` and register with:
+    wevtutil im Palisade-Agent.man /rf:"%ProgramFiles%\Palisade\palisade-agent.exe" /mf:"%ProgramFiles%\Palisade\palisade-agent.exe"
+-->
+<instrumentationManifest
+    xmlns="http://schemas.microsoft.com/win/2004/08/events"
+    xmlns:win="http://manifests.microsoft.com/win/2004/08/windows/events"
+    xmlns:xs="http://www.w3.org/2001/XMLSchema">
+  <instrumentation>
+    <events>
+      <provider name="Palisade-Agent"
+                guid="{7B6F9C42-2E1A-4D88-9F4B-8D25C6A71E01}"
+                symbol="PALISADE_AGENT_PROVIDER"
+                resourceFileName="%ProgramFiles%\Palisade\palisade-agent.exe"
+                messageFileName="%ProgramFiles%\Palisade\palisade-agent.exe">
+        <channels>
+          <channel name="Palisade-Agent/Operational"
+                   chid="Operational"
+                   symbol="PALISADE_AGENT_OPERATIONAL"
+                   type="Operational"
+                   enabled="true"
+                   access="O:BAG:SYD:(A;;0x7;;;SY)(A;;0x1;;;BA)">
+            <logging>
+              <maxSize>33554432</maxSize>
+              <retention>false</retention>
+            </logging>
+          </channel>
+        </channels>
+        <keywords>
+          <keyword name="Lifecycle" mask="0x1" symbol="KW_LIFECYCLE" />
+          <keyword name="Tamper" mask="0x2" symbol="KW_TAMPER" />
+          <keyword name="Policy" mask="0x4" symbol="KW_POLICY" />
+        </keywords>
+        <templates>
+          <template tid="T_Lifecycle">
+            <data name="State" inType="win:UnicodeString" />
+            <data name="Detail" inType="win:UnicodeString" />
+          </template>
+          <template tid="T_Tamper">
+            <data name="Subtype" inType="win:UnicodeString" />
+            <data name="Target" inType="win:UnicodeString" />
+            <data name="Action" inType="win:UnicodeString" />
+            <data name="TamperLevel" inType="win:UnicodeString" />
+          </template>
+        </templates>
+        <events>
+          <event value="1000" symbol="EV_AGENT_STARTED" version="1" channel="Operational" level="win:Informational" keywords="Lifecycle" template="T_Lifecycle" message="$(string.ev.started)" />
+          <event value="1001" symbol="EV_AGENT_STOPPING" version="1" channel="Operational" level="win:Informational" keywords="Lifecycle" template="T_Lifecycle" message="$(string.ev.stopping)" />
+          <event value="2000" symbol="EV_TAMPER_DETECTED" version="1" channel="Operational" level="win:Warning" keywords="Tamper" template="T_Tamper" message="$(string.ev.tamper_detected)" />
+          <event value="2001" symbol="EV_TAMPER_BINARY_INTEGRITY_FAILED" version="1" channel="Operational" level="win:Critical" keywords="Tamper" template="T_Tamper" message="$(string.ev.binary_integrity_failed)" />
+          <event value="2002" symbol="EV_TAMPER_FILE_RESTORED" version="1" channel="Operational" level="win:Warning" keywords="Tamper" template="T_Tamper" message="$(string.ev.file_restored)" />
+          <event value="2003" symbol="EV_TAMPER_SERVICE_REVIVED" version="1" channel="Operational" level="win:Warning" keywords="Tamper" template="T_Tamper" message="$(string.ev.service_revived)" />
+          <event value="2004" symbol="EV_TAMPER_BOOT_SAFE_MODE" version="1" channel="Operational" level="win:Warning" keywords="Tamper" template="T_Tamper" message="$(string.ev.boot_safe_mode)" />
+          <event value="2005" symbol="EV_TAMPER_LEVEL_CHANGED" version="1" channel="Operational" level="win:Informational" keywords="Tamper" template="T_Tamper" message="$(string.ev.level_changed)" />
+          <event value="2006" symbol="EV_TAMPER_EVENTLOG_CLEARED" version="1" channel="Operational" level="win:Critical" keywords="Tamper" template="T_Tamper" message="$(string.ev.eventlog_cleared)" />
+          <event value="2007" symbol="EV_TAMPER_CLOCK_SKEW" version="1" channel="Operational" level="win:Warning" keywords="Tamper" template="T_Tamper" message="$(string.ev.clock_skew)" />
+        </events>
+      </provider>
+    </events>
+  </instrumentation>
+  <localization>
+    <resources culture="en-US">
+      <stringTable>
+        <string id="ev.started" value="Palisade Agent entered state %1 (%2)." />
+        <string id="ev.stopping" value="Palisade Agent stopping from state %1 (%2)." />
+        <string id="ev.tamper_detected" value="Tamper condition %1 detected on %2 (action: %3, level: %4)." />
+        <string id="ev.binary_integrity_failed" value="Binary self-integrity verification failed (%1) for %2 (action: %3, level: %4)." />
+        <string id="ev.file_restored" value="Protected file restored (%1) for %2 (action: %3, level: %4)." />
+        <string id="ev.service_revived" value="Palisade service revived (%1) for %2 (action: %3, level: %4)." />
+        <string id="ev.boot_safe_mode" value="System booted in Safe Mode (%1) on %2 (action: %3, level: %4)." />
+        <string id="ev.level_changed" value="Tamper protection level changed (%1) for %2 (action: %3, level: %4)." />
+        <string id="ev.eventlog_cleared" value="Windows Event Log cleared (%1) on %2 (action: %3, level: %4)." />
+        <string id="ev.clock_skew" value="Clock skew detected (%1) on %2 (action: %3, level: %4)." />
+      </stringTable>
+    </resources>
+  </localization>
+</instrumentationManifest>

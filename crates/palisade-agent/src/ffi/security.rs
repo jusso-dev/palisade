@@ -146,12 +146,12 @@ fn descriptor(sddl: &str) -> io::Result<LocalBuf> {
     Ok(owned)
 }
 
-const PIPE_SDDL: &str = "O:SYG:SYD:P(A;;GA;;;SY)(A;;0x00120003;;;IU)";
+const PIPE_SDDL: &str = palisade_proto::local::PIPE_SDDL_V1;
 
-/// Creates the service endpoint under the local-only, connect-only DACL.
-/// Interactive clients open with FILE_READ_DATA | FILE_WRITE_DATA | READ_CONTROL | SYNCHRONIZE.
-/// READ_CONTROL lets them verify the owner of this exact connected instance.
-/// FILE_APPEND_DATA aliases FILE_CREATE_PIPE_INSTANCE and must never be granted.
+/// Creates the versioned local IPC endpoint (`\\.\pipe\palisade.agent.v1`)
+/// under the 3-tier DACL (`SYSTEM` full, `Administrators` and `Interactive`
+/// connect/read/write/read-control). `FILE_APPEND_DATA` aliases
+/// `FILE_CREATE_PIPE_INSTANCE` and is never granted to non-SYSTEM callers.
 pub(crate) fn diagnostic_pipe(
     first: bool,
 ) -> io::Result<tokio::net::windows::named_pipe::NamedPipeServer> {
@@ -166,8 +166,8 @@ pub(crate) fn diagnostic_pipe(
     options
         .first_pipe_instance(first)
         .reject_remote_clients(true)
-        .in_buffer_size(256)
-        .out_buffer_size(8192);
+        .in_buffer_size(8192)
+        .out_buffer_size(65_536);
     // SAFETY: attrs and its converted descriptor are valid and live until
     // CreateNamedPipeW returns; Windows copies the descriptor on creation.
     unsafe {
@@ -176,6 +176,248 @@ pub(crate) fn diagnostic_pipe(
             (&raw mut attrs).cast(),
         )
     }
+}
+
+/// Applies the Windows process mitigation policies requested in `set` via
+/// `SetProcessMitigationPolicy` (#220).
+///
+/// Each policy is attempted independently so an unsupported policy on an older
+/// Windows build is recorded in `MitigationReport::failed` rather than
+/// aborting the remaining mitigations.
+pub(crate) fn apply_process_mitigations(
+    set: crate::tamper::process::MitigationPolicySet,
+) -> crate::tamper::process::MitigationReport {
+    use windows_sys::Win32::System::{
+        SystemServices::{
+            PROCESS_MITIGATION_DYNAMIC_CODE_POLICY, PROCESS_MITIGATION_DYNAMIC_CODE_POLICY_0,
+            PROCESS_MITIGATION_EXTENSION_POINT_DISABLE_POLICY,
+            PROCESS_MITIGATION_EXTENSION_POINT_DISABLE_POLICY_0,
+            PROCESS_MITIGATION_IMAGE_LOAD_POLICY, PROCESS_MITIGATION_IMAGE_LOAD_POLICY_0,
+            PROCESS_MITIGATION_STRICT_HANDLE_CHECK_POLICY,
+            PROCESS_MITIGATION_STRICT_HANDLE_CHECK_POLICY_0,
+        },
+        Threading::{
+            ProcessDynamicCodePolicy, ProcessExtensionPointDisablePolicy, ProcessImageLoadPolicy,
+            ProcessStrictHandleCheckPolicy, SetProcessMitigationPolicy,
+        },
+    };
+
+    let mut report = crate::tamper::process::MitigationReport::default();
+
+    if set.dynamic_code {
+        let policy = PROCESS_MITIGATION_DYNAMIC_CODE_POLICY {
+            // Bit 0: ProhibitDynamicCode = 1.
+            Anonymous: PROCESS_MITIGATION_DYNAMIC_CODE_POLICY_0 { Flags: 0x1 },
+        };
+        // SAFETY: `policy` is a valid, initialized `PROCESS_MITIGATION_DYNAMIC_CODE_POLICY`
+        // passed with its exact byte size to `SetProcessMitigationPolicy`.
+        let ok = unsafe {
+            SetProcessMitigationPolicy(
+                ProcessDynamicCodePolicy,
+                (&raw const policy).cast(),
+                size_of::<PROCESS_MITIGATION_DYNAMIC_CODE_POLICY>(),
+            )
+        };
+        if ok != 0 {
+            report.applied.push("ProcessDynamicCodePolicy");
+        } else {
+            report.failed.push((
+                "ProcessDynamicCodePolicy",
+                io::Error::last_os_error().to_string(),
+            ));
+        }
+    }
+
+    if set.image_load {
+        let policy = PROCESS_MITIGATION_IMAGE_LOAD_POLICY {
+            // Bits 0..=2: NoRemoteImages | NoLowMandatoryLabelImages | PreferSystem32Images.
+            Anonymous: PROCESS_MITIGATION_IMAGE_LOAD_POLICY_0 { Flags: 0x7 },
+        };
+        // SAFETY: `policy` is a valid, initialized `PROCESS_MITIGATION_IMAGE_LOAD_POLICY`
+        // passed with its exact byte size.
+        let ok = unsafe {
+            SetProcessMitigationPolicy(
+                ProcessImageLoadPolicy,
+                (&raw const policy).cast(),
+                size_of::<PROCESS_MITIGATION_IMAGE_LOAD_POLICY>(),
+            )
+        };
+        if ok != 0 {
+            report.applied.push("ProcessImageLoadPolicy");
+        } else {
+            report.failed.push((
+                "ProcessImageLoadPolicy",
+                io::Error::last_os_error().to_string(),
+            ));
+        }
+    }
+
+    if set.extension_point_disable {
+        let policy = PROCESS_MITIGATION_EXTENSION_POINT_DISABLE_POLICY {
+            // Bit 0: DisableExtensionPoints = 1.
+            Anonymous: PROCESS_MITIGATION_EXTENSION_POINT_DISABLE_POLICY_0 { Flags: 0x1 },
+        };
+        // SAFETY: `policy` is a valid, initialized `PROCESS_MITIGATION_EXTENSION_POINT_DISABLE_POLICY`
+        // passed with its exact byte size.
+        let ok = unsafe {
+            SetProcessMitigationPolicy(
+                ProcessExtensionPointDisablePolicy,
+                (&raw const policy).cast(),
+                size_of::<PROCESS_MITIGATION_EXTENSION_POINT_DISABLE_POLICY>(),
+            )
+        };
+        if ok != 0 {
+            report.applied.push("ProcessExtensionPointDisablePolicy");
+        } else {
+            report.failed.push((
+                "ProcessExtensionPointDisablePolicy",
+                io::Error::last_os_error().to_string(),
+            ));
+        }
+    }
+
+    if set.strict_handle_check {
+        let policy = PROCESS_MITIGATION_STRICT_HANDLE_CHECK_POLICY {
+            // Bits 0..=1: RaiseExceptionOnInvalidHandleReference | HandleExceptionsPermanentlyEnabled.
+            Anonymous: PROCESS_MITIGATION_STRICT_HANDLE_CHECK_POLICY_0 { Flags: 0x3 },
+        };
+        // SAFETY: `policy` is a valid, initialized `PROCESS_MITIGATION_STRICT_HANDLE_CHECK_POLICY`
+        // passed with its exact byte size.
+        let ok = unsafe {
+            SetProcessMitigationPolicy(
+                ProcessStrictHandleCheckPolicy,
+                (&raw const policy).cast(),
+                size_of::<PROCESS_MITIGATION_STRICT_HANDLE_CHECK_POLICY>(),
+            )
+        };
+        if ok != 0 {
+            report.applied.push("ProcessStrictHandleCheckPolicy");
+        } else {
+            report.failed.push((
+                "ProcessStrictHandleCheckPolicy",
+                io::Error::last_os_error().to_string(),
+            ));
+        }
+    }
+
+    report
+}
+
+/// Probes whether a local or remote debugger is attached to the current
+/// process via `IsDebuggerPresent` and `CheckRemoteDebuggerPresent` (#220).
+pub(crate) fn check_debugger() -> crate::tamper::process::DebuggerStatus {
+    use windows_sys::Win32::System::{
+        Diagnostics::Debug::{CheckRemoteDebuggerPresent, IsDebuggerPresent},
+        Threading::GetCurrentProcess,
+    };
+
+    // SAFETY: `IsDebuggerPresent` reads the current process PEB and has no
+    // pointer preconditions.
+    let local = unsafe { IsDebuggerPresent() } != 0;
+    let mut remote_flag: i32 = 0;
+    // SAFETY: `GetCurrentProcess` returns the valid current-process pseudo-handle
+    // and `remote_flag` is a valid writable `BOOL`.
+    let remote = unsafe {
+        CheckRemoteDebuggerPresent(GetCurrentProcess(), &raw mut remote_flag) != 0
+            && remote_flag != 0
+    };
+    crate::tamper::process::DebuggerStatus { local, remote }
+}
+
+/// Blocks on a single change notification for directory `path` using
+/// `ReadDirectoryChangesW` (#220). Intended to be run on a dedicated blocking
+/// thread feeding `WatchTrigger::DirectoryChanged`.
+#[allow(dead_code)]
+pub(crate) fn watch_directory_once(path: &std::path::Path) -> io::Result<()> {
+    use windows_sys::Win32::{
+        Foundation::{CloseHandle, INVALID_HANDLE_VALUE},
+        Storage::FileSystem::{
+            CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_LIST_DIRECTORY,
+            FILE_NOTIFY_CHANGE_ATTRIBUTES, FILE_NOTIFY_CHANGE_FILE_NAME,
+            FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_NOTIFY_CHANGE_SECURITY, FILE_NOTIFY_CHANGE_SIZE,
+            FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+            ReadDirectoryChangesW,
+        },
+    };
+
+    let wide_path = wide(&path.to_string_lossy())?;
+    // SAFETY: `wide_path` is NUL-terminated UTF-16; null security attributes
+    // and template handle are permitted by `CreateFileW`.
+    let handle = unsafe {
+        CreateFileW(
+            wide_path.as_ptr(),
+            FILE_LIST_DIRECTORY,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS,
+            std::ptr::null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE || handle.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    let mut buf = [0u32; 1024];
+    let mut returned = 0u32;
+    let filter = FILE_NOTIFY_CHANGE_FILE_NAME
+        | FILE_NOTIFY_CHANGE_ATTRIBUTES
+        | FILE_NOTIFY_CHANGE_SIZE
+        | FILE_NOTIFY_CHANGE_LAST_WRITE
+        | FILE_NOTIFY_CHANGE_SECURITY;
+    // SAFETY: `handle` is an open directory handle with `FILE_LIST_DIRECTORY`;
+    // `buf` is 4-byte aligned and sized in bytes; synchronous call with null
+    // `OVERLAPPED` and completion routine.
+    let ok = unsafe {
+        ReadDirectoryChangesW(
+            handle,
+            buf.as_mut_ptr().cast(),
+            super::u32_len(size_of_val(&buf)),
+            1,
+            filter,
+            &raw mut returned,
+            std::ptr::null_mut(),
+            None,
+        )
+    };
+    // SAFETY: `handle` was opened by `CreateFileW` above and is closed once here.
+    unsafe { CloseHandle(handle) };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Blocks on a single change notification for `HKLM\<subkey>` using
+/// `RegNotifyChangeKeyValue` (#220). Intended to be run on a dedicated blocking
+/// thread feeding `WatchTrigger::RegistryKeyChanged`.
+#[allow(dead_code)]
+pub(crate) fn watch_registry_key_once(subkey: &str) -> io::Result<()> {
+    use windows_sys::Win32::System::Registry::{
+        HKEY, HKEY_LOCAL_MACHINE, KEY_NOTIFY, REG_NOTIFY_CHANGE_LAST_SET, REG_NOTIFY_CHANGE_NAME,
+        REG_NOTIFY_CHANGE_SECURITY, RegCloseKey, RegNotifyChangeKeyValue, RegOpenKeyExW,
+    };
+
+    let wide_subkey = wide(subkey)?;
+    let mut key: HKEY = std::ptr::null_mut();
+    // SAFETY: `wide_subkey` is NUL-terminated UTF-16; `key` receives the opened
+    // registry handle and is closed below on success.
+    let open_status = unsafe {
+        RegOpenKeyExW(
+            HKEY_LOCAL_MACHINE,
+            wide_subkey.as_ptr(),
+            0,
+            KEY_NOTIFY,
+            &raw mut key,
+        )
+    };
+    win32(open_status)?;
+    let filter = REG_NOTIFY_CHANGE_NAME | REG_NOTIFY_CHANGE_LAST_SET | REG_NOTIFY_CHANGE_SECURITY;
+    // SAFETY: `key` is a valid opened `HKEY` with `KEY_NOTIFY`; synchronous wait
+    // (`fasynchronous = 0`) with a null event handle is documented by Win32.
+    let notify_status = unsafe { RegNotifyChangeKeyValue(key, 1, filter, std::ptr::null_mut(), 0) };
+    // SAFETY: `key` was opened by `RegOpenKeyExW` above and is closed once here.
+    unsafe { RegCloseKey(key) };
+    win32(notify_status)
 }
 
 /// Replaces the named object's DACL with the one in `sddl`, and its owner
@@ -361,22 +603,24 @@ mod tests {
     use super::*;
 
     #[test]
-    fn diagnostic_pipe_acl_grants_only_system_and_interactive_data_access() {
+    fn diagnostic_pipe_acl_grants_only_system_admin_and_interactive_data_access() {
         use palisade_fileid::fsctx::{acl::SecurityDescriptor, sid::well_known};
         let bytes = descriptor_bytes(&descriptor(PIPE_SDDL).unwrap()).unwrap();
         let sd = SecurityDescriptor::from_self_relative(&bytes).unwrap();
         assert_eq!(sd.owner, Some(well_known::LOCAL_SYSTEM));
         assert_ne!(sd.control & 0x1000, 0); // SE_DACL_PROTECTED
         let acl = sd.dacl.unwrap();
-        assert_eq!(acl.len(), 2);
+        assert_eq!(acl.len(), 3);
         assert!(
             acl.iter()
                 .all(|ace| ace.kind == palisade_fileid::fsctx::acl::AceKind::Allow)
         );
         assert_eq!(acl[0].sid, Some(well_known::LOCAL_SYSTEM));
         assert_eq!(acl[0].mask, 0x1000_0000); // GENERIC_ALL
-        assert_eq!(acl[1].sid, Some(well_known::INTERACTIVE));
+        assert_eq!(acl[1].sid, Some(well_known::ADMINISTRATORS));
         assert_eq!(acl[1].mask, 0x0012_0003);
+        assert_eq!(acl[2].sid, Some(well_known::INTERACTIVE));
+        assert_eq!(acl[2].mask, 0x0012_0003);
     }
 
     #[test]

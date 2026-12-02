@@ -206,6 +206,61 @@ pub fn config_text(loaded: &LoadedConfig, var: impl Fn(&str) -> Option<String>) 
     out
 }
 
+/// Renders the effective configuration for `tier`, enforcing
+/// `tamper.config_read_level` (#220) and secret redaction.
+///
+/// # Errors
+///
+/// Returns [`crate::settings::ConfigReadDenied`] if `tier` is not permitted to
+/// read the configuration at the effective `tamper.config_read_level`.
+pub fn config_text_checked(
+    loaded: &LoadedConfig,
+    policy: Option<&crate::settings::PolicySettings>,
+    tier: palisade_proto::local::AccessTier,
+    maintenance_unlocked: bool,
+    var: impl Fn(&str) -> Option<String>,
+) -> Result<String, crate::settings::ConfigReadDenied> {
+    let effective = crate::settings::resolve(loaded, policy, None);
+    let mut out = effective.render_checked(tier, maintenance_unlocked)?;
+    let comms = comms_settings(var);
+    if !comms.is_empty() {
+        out.push_str("\n# server communication\n");
+        out.push_str(&comms);
+    }
+    Ok(out)
+}
+
+/// Renders the effective configuration as redacted JSON (`pal agent config show --json`),
+/// respecting `tamper.config_read_level` (#220).
+///
+/// # Errors
+///
+/// Returns [`crate::settings::ConfigReadDenied`] if `tier` is not permitted to
+/// read the configuration.
+pub fn config_json_checked(
+    loaded: &LoadedConfig,
+    policy: Option<&crate::settings::PolicySettings>,
+    tier: palisade_proto::local::AccessTier,
+    maintenance_unlocked: bool,
+    var: impl Fn(&str) -> Option<String>,
+) -> Result<String, crate::settings::ConfigReadDenied> {
+    let effective = crate::settings::resolve(loaded, policy, None);
+    let text = effective.render_checked(tier, maintenance_unlocked)?;
+    let comms = comms_settings(var);
+    let payload = serde_json::json!({
+        "tamper": {
+            "level": effective.config.tamper.level.as_str(),
+            "config_read_level": effective.config.tamper.config_read_level,
+        },
+        "fail_mode": format!("{:?}", effective.config.fail_mode),
+        "safe_mode_behaviour": format!("{:?}", effective.config.safe_mode_behaviour),
+        "log_level": format!("{:?}", effective.config.log_level),
+        "rendered": text,
+        "comms_redacted": comms,
+    });
+    Ok(payload.to_string())
+}
+
 /// The versions in a bundle.
 #[must_use]
 pub fn versions_text() -> String {

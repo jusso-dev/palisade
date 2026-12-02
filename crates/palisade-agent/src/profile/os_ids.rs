@@ -58,3 +58,8 @@ pub const PS_TRANSCRIPTION_POLICY: &str =
 /// Group Policy key for PowerShell Core (7+) Transcription (ISM-1623).
 pub const PS_CORE_TRANSCRIPTION_POLICY: &str =
     r"SOFTWARE\Policies\Microsoft\PowerShellCore\Transcription";
+/// Image File Execution Options key inspected for debugger redirection (#220).
+pub const IFEO: &str = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options";
+/// SilentProcessExit key inspected for unauthorised exit monitoring (#220).
+pub const SILENT_PROCESS_EXIT: &str =
+    r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\SilentProcessExit";

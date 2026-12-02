@@ -51,7 +51,7 @@ pub use settings::{
     AdvancedValue, AllowedEventsMode, BreakGlassSettings, CaseSensitivityFamily, CommsEndpoint,
     CommsSettings, ControlLevel, EndpointMode, EventFieldPredicate, EventFilterExpr, EventFilterOp,
     EventSettings, FileUploadSettings, GroupResolutionOffline, MeteredPolicy, PolicySettings,
-    TimeZoneBasis, UiSettings, UninstallSettings,
+    TamperLevel, TamperSettings, TimeZoneBasis, UiSettings, UninstallSettings,
 };
 pub use tree::{
     Cadence, CostClass, Criterion, Field, FieldClass, MAX_KEY_BITS, MAX_SIGNATURE_INDEX, Match,

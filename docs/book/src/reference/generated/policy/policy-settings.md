@@ -34,6 +34,7 @@ Appears at: `/policy/settings`.
 | `poll_interval_secs` | integer | no | `900` | 60 to 604800; format `uint32` | 1.0.0 | Agent check-in interval, in seconds. |
 | `script_control` | [`ControlLevel`](types.md#controllevel) | no | `"enforce"` |  | 1.0.0 | Control level for scripts of a kind not listed in `script_control_by_kind`. |
 | `script_control_by_kind` | map of [`ControlLevel`](types.md#controllevel) | no |  | keys: one of `powershell`, `batch`, `cmd`, `vbscript`, `jscript`, `wsf`, `wsc`, `python`, `java`, `reg`, `other` | 1.0.0 | Control level per script kind, overriding `script_control`. |
+| `tamper` | [`TamperSettings`](tamper-settings.md) | no |  |  | 1.0.0 | Optional tamper protection settings delivered in the signed policy (#220). |
 | `time_zone_basis` | [`TimeZoneBasis`](types.md#timezonebasis) | no | `"device_local"` |  | 1.0.0 | Which clock schedules use, unless a schedule sets its own (#38). |
 | `ui` | [`UiSettings`](ui-settings.md) | no |  |  | 1.0.0 | Optional endpoint UI presentation settings (#222 `ui.hide_uninstall`). |
 | `uninstall` | [`UninstallSettings`](uninstall-settings.md) | no |  |  | 1.0.0 | Optional uninstall policy settings (#222 `uninstall.allow_without_token_when_unmanaged`). |

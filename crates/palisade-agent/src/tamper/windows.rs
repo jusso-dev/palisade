@@ -89,17 +89,68 @@ pub fn service_guard() -> Option<(
             );
             reporter.emit(super::TamperEventKind::Detected { object, repaired });
         });
+        let reg = crate::platform::windows::WindowsRegistry;
+        let ifeo =
+            super::checks::check_ifeo_and_silent_exit(&reg, super::checks::PROTECTED_EXECUTABLES);
+        for finding in &ifeo {
+            tracing::error!(
+                subkey = %finding.subkey,
+                value = %finding.value_name,
+                detail = %finding.detail,
+                "IFEO or SilentProcessExit hijack detected"
+            );
+            reporter.emit(super::TamperEventKind::Detected {
+                object: super::events::Object::Registry,
+                repaired: false,
+            });
+        }
+        let safe_boot = super::checks::check_safe_boot_registration(
+            &reg,
+            super::checks::SAFE_BOOT_SERVICES,
+            true,
+        );
+        for finding in &safe_boot {
+            tracing::warn!(
+                subkey = %finding.subkey,
+                service = %finding.service,
+                "SafeBoot service registration missing"
+            );
+            reporter.emit(super::TamperEventKind::Detected {
+                object: super::events::Object::SafeMode,
+                repaired: false,
+            });
+        }
         let stop_authorized = *reporter.stop_permission().borrow();
-        let revived = usize::from(matches!(
+        let revived = matches!(
             crate::watchdog::windows::ensure_watchdog_running(stop_authorized),
             crate::watchdog::WatchdogAction::Restarted { .. }
-        ));
-        pass.repaired.len() + pass.settings.len() + revived
+        );
+        if revived {
+            reporter.emit(super::TamperEventKind::ServiceRevived {
+                service: super::events::RevivedService::Watchdog,
+                reason: super::events::RevivalReason::StoppedUnauthorized,
+            });
+        }
+        pass.repaired.len()
+            + pass.settings.len()
+            + ifeo.len()
+            + safe_boot.len()
+            + usize::from(revived)
     });
+    // Emit `tamper.boot.safe_mode` if Windows was started in Safe Mode.
+    let _ = super::checks::check_safe_mode_boot(
+        &crate::platform::windows::WindowsRegistry,
+        guard.events.as_ref(),
+        guard.clock.as_ref(),
+    );
     Some((
         guard.clone(),
         Some(Arc::clone(&guard)),
-        Some(GuardSubsystem::new(guard).with_hardener(hardener)),
+        Some(
+            GuardSubsystem::new(guard)
+                .with_hardener(hardener)
+                .with_process_hardening(Arc::new(super::process::WindowsProcessHardening)),
+        ),
     ))
 }
 

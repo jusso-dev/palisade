@@ -73,6 +73,7 @@
     - [Scope](reference/generated/policy/scope.md)
     - [SessionFilter](reference/generated/policy/session-filter.md)
     - [SignerOptions](reference/generated/policy/signer-options.md)
+    - [TamperSettings](reference/generated/policy/tamper-settings.md)
     - [Value types](reference/generated/policy/types.md)
     - [UiSettings](reference/generated/policy/ui-settings.md)
     - [UninstallSettings](reference/generated/policy/uninstall-settings.md)
@@ -167,6 +168,7 @@
 
 - [Security](security/README.md)
     - [Threat model](../../security/threat-model.md)
+    - [Tamper protection and service privileges](../../security/tamper-protection.md)
     - [Key compromise runbook](../../security/key-compromise-runbook.md)
     - [Secret rotation runbook](../../security/secret-rotation.md)
     - [Hardening guide](security/hardening.md)

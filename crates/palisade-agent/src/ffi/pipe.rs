@@ -20,6 +20,7 @@ use crate::platform::nt::{Record, token_user};
 
 pub(crate) struct CallerToken {
     pub sid: String,
+    pub system: bool,
     pub admin: bool,
 }
 
@@ -109,9 +110,11 @@ pub(crate) fn caller(pipe: &NamedPipeServer, client: &ClientProcess) -> io::Resu
     {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
+    let system = user == "S-1-5-18";
     Ok(CallerToken {
         sid: user,
-        admin: admin && primary.dword(TokenElevation)? != 0,
+        system,
+        admin: system || (admin && primary.dword(TokenElevation)? != 0),
     })
 }
 
