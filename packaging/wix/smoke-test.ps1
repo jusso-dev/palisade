@@ -182,13 +182,15 @@ Check ($hidden -contains 'PROXYUSER') 'PROXYUSER is in MsiHiddenProperties'
 Check ($hidden -contains 'PROXYPASS') 'PROXYPASS is in MsiHiddenProperties'
 Check ($hidden -contains 'ALLOW_UNINSTALL') 'ALLOW_UNINSTALL is in MsiHiddenProperties'
 Check ($hidden -contains 'UNLOCK_TOKEN') 'UNLOCK_TOKEN is in MsiHiddenProperties'
-$files = MsiQuery $CurrentMsi 'SELECT `FileName` FROM `File`'
 # File names are stored as `short|long`.
+$rows = MsiQuery $CurrentMsi 'SELECT `FileName` FROM `File`'
+$files = @($rows | ForEach-Object { ($_ -split '\|', 2)[-1] })
 Check (@($files | Where-Object { $_ -match '\.pdb$' }).Count -eq 0) 'no PDB is packaged'
-# The watchdog (#56) is packaged, and its service registered, only once
-# the build ships its executable.
-$WatchdogShipped = @($files | Where-Object { $_ -match 'palisade-watchdog\.exe$' }).Count -eq 1
-Check ($files.Count -eq 3 + [int]$WatchdogShipped) "exactly the shipped executables are packaged ($($files -join ', '))"
+$expectedFiles = @('palisade-agent.exe', 'palisade-updater.exe', 'palisade-tray.exe', 'pal.exe')
+# Only the watchdog component is conditional in the package.
+$WatchdogShipped = $files -contains 'palisade-watchdog.exe'
+if ($WatchdogShipped) { $expectedFiles += 'palisade-watchdog.exe' }
+Check (@(Compare-Object $expectedFiles $files).Count -eq 0) "exactly the shipped executables are packaged ($($files -join ', '))"
 $ca = MsiQuery $CurrentMsi 'SELECT `Action` FROM `CustomAction`'
 # The service-control custom actions: recovery actions and the
 # failure-actions flag, for the agent and, when it is shipped, the watchdog.
@@ -362,7 +364,7 @@ if ($WatchdogShipped) {
 }
 Check (((sc.exe qsidtype $Service) -join "`n") -match 'UNRESTRICTED') 'the service SID type is unrestricted'
 
-foreach ($name in 'palisade-agent.exe', 'palisade-tray.exe', 'pal.exe') {
+foreach ($name in $expectedFiles) {
   $file = Join-Path $InstallDir $name
   if ($name -eq 'palisade-tray.exe' -and $script:ServerCore) {
     Check (-not (Test-Path $file)) 'Server Core omits the notifier binary'
