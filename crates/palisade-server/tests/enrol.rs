@@ -4429,19 +4429,29 @@ async fn catalogue_inbox_action_checks_revision_and_creates_pinned_review_rules(
 
 #[tokio::test]
 async fn file_indicators_obey_tenant_acceptance_and_block_stale_inbox_and_review_approvals() {
-    use palisade_server::catalogue::Catalogue;
+    use palisade_server::token::{CreateTokenRequest, TokenStore as _};
     use serde_json::json;
     let env = start().await;
     let (mtls, device) = enrolled(&env, 43).await;
     let admin = || client(&env, None);
-    let hash = "cc".repeat(32);
-    let mut event: serde_json::Value = serde_json::from_str(&audited(device, 0, 0, &hash)).unwrap();
-    event["file"]
-        .as_object_mut()
-        .unwrap()
-        .remove("path_normalised");
-    let bytes = serde_json::to_vec(&event).unwrap();
-    let batch = palisade_proto::comms::ingest::write_batch([bytes.as_slice()]);
+    let fixture_hash =
+        |label: &[u8]| palisade_proto::comms::repo::content_sha256(label).to_string();
+    let hash = fixture_hash(b"benign #79 catalogue indicator fixture");
+    let ordinary = fixture_hash(b"benign #79 unclassified control fixture");
+    let events: Vec<_> = [&hash, &ordinary]
+        .into_iter()
+        .enumerate()
+        .map(|(seq, sha)| {
+            let mut event: serde_json::Value =
+                serde_json::from_str(&audited(device, seq as u64, 0, sha)).unwrap();
+            event["file"]
+                .as_object_mut()
+                .unwrap()
+                .remove("path_normalised");
+            serde_json::to_vec(&event).unwrap()
+        })
+        .collect();
+    let batch = palisade_proto::comms::ingest::write_batch(events.iter().map(Vec::as_slice));
     assert_eq!(
         send(mtls, env.agent, &post("/v1/events", &batch))
             .await
@@ -4451,12 +4461,7 @@ async fn file_indicators_obey_tenant_acceptance_and_block_stale_inbox_and_review
     );
     let tenant = TenantId(palisade_server::enrol::dev::DEV_TENANT.parse().unwrap());
     let other = TenantId("019a0000-0000-7000-8000-000000000099".parse().unwrap());
-    let indicator = Catalogue::from_json(&json!({
-        "format":"palisade.catalogue.v1","version":"1.0.0","date":"2026-11-29",
-        "entries":[{"id":"org.example.indicator","name":"Indicator","vendor":"Example","category":"known_malicious",
-        "identification":{"deny_hashes":[hash]},"recommended_rules":["deny_hash"],"unassessed":true,
-        "references":["https://example.org/advisory"]}]
-    }).to_string()).unwrap();
+    let indicator = common::fixture_indicator(&hash);
     for t in [other, tenant] {
         let mut snap = env.dev.catalogues.read(t).await.unwrap();
         snap.state.stage(indicator.clone()).unwrap();
@@ -4476,7 +4481,16 @@ async fn file_indicators_obey_tenant_acceptance_and_block_stale_inbox_and_review
         .await
         .unwrap()
         .json();
-    let row = &list["items"][0];
+    let item_for = |rows: &serde_json::Value, sha: &str| {
+        rows.as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["files"] == json!([sha]))
+            .unwrap()
+            .clone()
+    };
+    let row = item_for(&list["items"], &hash);
+    let control = item_for(&list["items"], &ordinary)["id"].clone();
     assert_eq!(row["subject"]["type"], "file");
     assert!(row["catalogue"].is_null());
     let id = row["id"].clone();
@@ -4502,8 +4516,8 @@ async fn file_indicators_obey_tenant_acceptance_and_block_stale_inbox_and_review
         "target_group":palisade_server::enrol::dev::DEV_GROUP, "min_executions":1, "min_devices":1
     })).unwrap());
     let proposed = send(admin(), env.admin, &run).await.unwrap().json();
-    let review_id = proposed["stored_items"][0]["id"].as_str().unwrap();
-    assert_eq!(proposed["stored_items"][0]["files"], json!([hash]));
+    let proposal = item_for(&proposed["stored_items"], &hash);
+    let review_id = proposal["id"].as_str().unwrap();
 
     let conflict = post("/dev/v1/recommendations/run", &serde_json::to_vec(&json!({
         "target_group":"019a0000-0000-7000-8000-000000000123", "min_executions":1, "min_devices":1
@@ -4547,6 +4561,115 @@ async fn file_indicators_obey_tenant_acceptance_and_block_stale_inbox_and_review
     .unwrap();
     assert_eq!(reply.status, 409, "{}", reply.body);
     assert!(reply.body.contains("G018"));
+    let issue = |tenant, scopes: &[&str]| {
+        env.dev
+            .unlock_tokens
+            .issue(
+                CreateTokenRequest {
+                    tenant,
+                    env: "test".into(),
+                    scopes: scopes.iter().map(|s| (*s).to_owned()).collect(),
+                    description: "bulk indicator fixture".into(),
+                    created_by: "fixture-reviewer".into(),
+                    expires_at: None,
+                },
+                now(),
+            )
+            .unwrap()
+    };
+    let writer = issue(tenant, &["inbox:write", "recommend:write"]);
+    let foreign = issue(other, &["inbox:write"]);
+    let reader = issue(tenant, &["inbox:read"]);
+    let action = json!({"items":[control,id],"action":{"type":"approve","identity":"hash"},
+        "reason":"reviewed the labelled fixtures"});
+    let request = async |path: &str, body: &serde_json::Value, bearer: &str| {
+        let req = post_with_headers(
+            path,
+            &serde_json::to_vec(body).unwrap(),
+            &format!("Authorization: Bearer {bearer}\r\nX-Palisade-Actor: forged\r\n"),
+        );
+        send(admin(), env.admin, &req).await.unwrap()
+    };
+    let path = "/api/v1/inbox/actions";
+    for denied in [&foreign, &reader] {
+        assert_eq!(
+            request(path, &action, denied.token.expose()).await.status,
+            403
+        );
+    }
+    let detail = async |path: String| {
+        send(admin(), env.admin, &get_request(&path))
+            .await
+            .unwrap()
+            .json()
+    };
+    let inbox_item = format!("/dev/v1/inbox/{id}");
+    let rec_item = format!("/dev/v1/recommendations/{review_id}");
+    let before_inbox = detail(inbox_item.clone()).await;
+    let before_review = detail(rec_item.clone()).await;
+    let mut sibling = env
+        .dev
+        .inbox
+        .item(tenant, serde_json::from_value(id.clone()).unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    sibling.id = "019a0000-0000-7000-8000-000000000124".parse().unwrap();
+    sibling.group = Some("019a0000-0000-7000-8000-000000000123".parse().unwrap());
+    sibling.revision = 0;
+    let mut out_of_group = action.clone();
+    out_of_group["items"] = json!([control, sibling.id]);
+    env.dev
+        .inbox
+        .commit(tenant, vec![sibling], vec![])
+        .await
+        .unwrap();
+    assert_eq!(
+        request(path, &out_of_group, writer.token.expose())
+            .await
+            .status,
+        404
+    );
+
+    // Client-supplied confirmation cannot turn the mandatory catalogue block into an override.
+    let mut claimed = action.clone();
+    claimed["confirmations"] = json!([{"item":id,"tenant":tenant,
+        "group":palisade_server::enrol::dev::DEV_GROUP,"files":[hash],"revision":row["revision"]}]);
+    assert_eq!(
+        request(path, &claimed, writer.token.expose()).await.status,
+        400
+    );
+    let mixed = request(path, &action, writer.token.expose()).await.json();
+    let results = &mixed["results"];
+    assert_eq!(results[0]["id"], control);
+    assert_eq!(results[0]["status"], 200, "{mixed}");
+    let control_review = &results[0]["item"]["decision"]["review_items"][0];
+    assert_eq!(results[1]["id"], id);
+    assert_eq!(results[1]["status"], 422, "{mixed}");
+    let saved = detail(format!("/dev/v1/inbox/{}", control.as_str().unwrap())).await;
+    assert_eq!(
+        saved["history"].as_array().unwrap().last().unwrap()["actor"],
+        "fixture-reviewer"
+    );
+    let mixed = request(
+        "/api/v1/recommendations/bulk/act",
+        &json!({"action":"approve","items":[control_review,review_id],
+            "reason":"reviewed the labelled fixtures","rule_name":"Fixture review"}),
+        writer.token.expose(),
+    )
+    .await
+    .json();
+    let results = &mixed["results"];
+    assert_eq!(results[0]["id"], *control_review);
+    assert_eq!(results[0]["status"], 200, "{mixed}");
+    assert_eq!(results[0]["audit"]["actor"], "fixture-reviewer");
+    assert_eq!(results[1]["id"], review_id);
+    assert_eq!(results[1]["status"], 409, "{mixed}");
+    assert!(results[1]["error"].as_str().unwrap().contains("G018"));
+    let after = detail(inbox_item).await;
+    assert_eq!(after["item"], before_inbox["item"]);
+    assert_eq!(after["history"], before_inbox["history"]);
+    assert_eq!(detail(rec_item).await, before_review);
     assert_eq!(
         send(admin(), env.admin, &post("/dev/v1/inbox/refresh", b""))
             .await

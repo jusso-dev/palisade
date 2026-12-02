@@ -1308,6 +1308,32 @@ incomplete inventory, missing identity after full coverage, atomic audit failure
 Earlier report IDs retain their original contents. This is a constructed integration fixture
 with a seeded policy. Customer pilot coverage and operator policy-authoring outcomes remain unmeasured.
 
+### Malicious reputation in bulk triage (#79)
+
+The production group refresh fixture above stages a catalogue deny indicator for the benign
+Delta hash in two tenants. Acceptance in the foreign tenant leaves both target rows unflagged.
+After the target tenant accepts the release, refresh flags the existing Delta row. Coverage
+stays at two of four subjects decided until explicit policy rules cover the remaining files.
+
+Run the authenticated bulk fixture with
+`cargo test --locked -p palisade-server --test enrol file_indicators_obey_tenant_acceptance`.
+It submits two labelled hashes to the development server’s admin routes. After catalogue
+acceptance, a mixed inbox approval links the ordinary item to review and returns 422 for the
+indicator. Recommendation bulk approval returns 409 (G018) for its existing review. The denied
+item keeps its revision, metadata and audit history. Its sibling records the verified operator.
+Bulk results commit per item. A foreign-tenant token, read-only token and out-of-group inbox
+selection are rejected. Refresh excludes the indicator from the default selection.
+
+The production group API supports refresh and individual authored-rule approvals. The authored
+replay fixture rejects a receipt copied from another item with the same rule, file and revision.
+After catalogue acceptance it rejects both the earlier receipt and a fresh receipt showing G018.
+
+The explicit per-item confirmation criterion remains open. All items currently classified as
+malicious in the inbox carry a mandatory catalogue block. Production bulk confirmation needs
+a group-scoped bulk review route and current tenant-scoped advisory verdicts. Binding an advisory
+confirmation to the item, tenant, group and reviewed evidence remains unverified.
+[Advisory reputation dependency (#206)](https://github.com/jusso-dev/palisade/issues/206).
+
 ### Recommendation review acceptance (#75)
 
 The held-out inventory test above also runs opt-in auto-apply on the 50 reviewed

@@ -53,6 +53,9 @@ async fn authored_replay_binds_the_stored_revision_to_live_group_evidence() {
         "destination":{"group":group,"global":false,"devices":0},"status":"held","reviewer_hold":true,
         "approvals":[],"created_at":now
     })).unwrap();
+    let mut twin = item.clone();
+    twin.id = id(87);
+    twin.key = "same-file-other-review".into();
     let mut single = item.clone();
     single.id = id(84);
     single.key = "single-review".into();
@@ -68,7 +71,7 @@ async fn authored_replay_binds_the_stored_revision_to_live_group_evidence() {
         .commit(
             tenant,
             Step {
-                items: vec![item, single, multiple],
+                items: vec![item, single, multiple, twin],
                 ..Default::default()
             },
         )
@@ -237,6 +240,17 @@ async fn authored_replay_binds_the_stored_revision_to_live_group_evidence() {
     assert_eq!(read(2).await, positive);
     // Only attributed executions of each enabled rule can cover its alternatives.
     let resource = |item| format!("/api/v1/groups/{group}/recommendations/{item}/rules/{rule}");
+    let twin = resource(id(87));
+    assert_eq!(edit_at(&twin, 1, &narrowed).await.status, 200);
+    let twin_replay = read_at(&twin, 2).await;
+    assert_eq!(twin_replay["status"], positive["status"]);
+    assert_eq!(twin_replay["proposal_hash"], positive["proposal_hash"]);
+    assert_ne!(twin_replay["evaluation_hash"], positive["evaluation_hash"]);
+    assert_eq!(approve_at(&twin, &reviewer, &positive).await.status, 409);
+    assert_eq!(
+        store.item(tenant, id(87)).await.unwrap().unwrap().revision,
+        2
+    );
     let single = resource(id(84));
     let multiple = resource(id(85));
     let mut extra_parent = narrowed.clone();
@@ -493,6 +507,39 @@ async fn authored_replay_binds_the_stored_revision_to_live_group_evidence() {
 
     assert_eq!(edit(5, &anchor).await.status, 200);
     assert_eq!(edit(6, &narrowed).await.status, 200);
+    // A previously valid receipt and a newly reviewed G018 result both fail.
+    let catalogues = palisade_server::catalogue::store::Store::postgres(db.clone());
+    let pre_indicator = read(7).await;
+    assert_eq!(pre_indicator["status"], "manual_review");
+    let mut snapshot = catalogues.read(tenant).await.unwrap();
+    let original_catalogue = snapshot.state.clone();
+    snapshot
+        .state
+        .stage(crate::common::fixture_indicator(&hash))
+        .unwrap();
+    snapshot.state.accept("fixture-curator").unwrap();
+    assert!(catalogues.save(tenant, snapshot).await.unwrap().is_some());
+    let flagged = read(7).await;
+    assert_eq!(flagged["status"], "blocked", "{flagged}");
+    assert!(
+        flagged["guardrails"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|g| g["id"] == "known_malicious" && g["severity"] == "block")
+    );
+    let history = store.history(tenant, item_id).await.unwrap();
+    for receipt in [&pre_indicator, &flagged] {
+        assert_eq!(approve(&reviewer, receipt).await.status, 409);
+    }
+    assert_eq!(
+        store.item(tenant, item_id).await.unwrap().unwrap().revision,
+        7
+    );
+    assert_eq!(store.history(tenant, item_id).await.unwrap(), history);
+    let mut snapshot = catalogues.read(tenant).await.unwrap();
+    snapshot.state = original_catalogue;
+    assert!(catalogues.save(tenant, snapshot).await.unwrap().is_some());
     let pending = read(7).await;
     assert_eq!(pending["current_approvals"], json!([]));
     // Same bytes in the proposal. New authenticated ancestor observations change G003.

@@ -331,7 +331,7 @@ pub(crate) fn ordered_imports(
     Ok(items)
 }
 
-pub(super) fn scope_evidence(
+pub(crate) fn scope_evidence(
     evidence: &mut Evidence,
     applications: &mut Vec<Application>,
     devices: &BTreeSet<HostId>,
@@ -574,6 +574,7 @@ pub(crate) async fn readiness_snapshot(
         Some((policy, library)),
         now,
         &group_imports(s, s.group).await?,
+        None,
     )
     .map_err(|e| Box::new(problem(StatusCode::CONFLICT, e.to_string())))?;
     let (existing, changes) = project_refresh(s, &scan, &Escalation::default(), now).await?;
@@ -605,6 +606,7 @@ pub(crate) fn coverage_scan(
     policy: Option<(&ValidatedPolicy, &BundleSets)>,
     now: Timestamp,
     imports: &[DiscoveryItem],
+    catalogue: Option<&crate::catalogue::Matching>,
 ) -> Result<Scan, palisade_policy::evaluate::BuildError> {
     let evaluator = policy
         .map(|(p, lib)| Evaluator::with_library(p, lib))
@@ -615,7 +617,7 @@ pub(crate) fn coverage_scan(
         &Inputs {
             applications,
             current: evaluator.as_ref(),
-            catalogue: None,
+            catalogue,
             propagating: &[],
             lookback: None,
             weights: &Weights::default(),
@@ -686,6 +688,7 @@ async fn tenant_snapshot(s: &DevInbox, now: Timestamp) -> Result<Coverage, Fail>
             policy.as_ref().map(|(policy, library)| (policy, library)),
             now,
             &imports,
+            None,
         )
         .map_err(|e| Box::new(problem(StatusCode::CONFLICT, e.to_string())))?;
         tenant.include(scan);

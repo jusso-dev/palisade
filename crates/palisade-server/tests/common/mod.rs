@@ -19,6 +19,16 @@ use tokio_rustls::TlsConnector;
 use tokio_rustls::client::TlsStream;
 use x509::{Ca, Usage};
 
+/// A benign test hash explicitly labelled as a mandatory catalogue deny.
+pub fn fixture_indicator(hash: &str) -> palisade_server::catalogue::Catalogue {
+    palisade_server::catalogue::Catalogue::from_json(&serde_json::json!({
+        "format":"palisade.catalogue.v1","version":"1.0.0","date":"2026-11-29",
+        "entries":[{"id":"org.example.indicator","name":"Benign indicator fixture","vendor":"Example",
+        "category":"known_malicious","identification":{"deny_hashes":[hash]},
+        "recommended_rules":["deny_hash"],"unassessed":true,"references":["https://example.org/fixture"]}]
+    }).to_string()).unwrap()
+}
+
 pub struct Pki {
     pub dir: PathBuf,
     pub ca_pem: String,

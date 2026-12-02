@@ -204,12 +204,51 @@ async fn group_triage_coverage_reaches_four_decided_subjects_in_saved_readiness(
     )
     .await;
 
+    // Both tenants stage the same benign Delta hash as a labelled deny indicator.
+    // Only the foreign tenant accepts it before the first group refresh.
+    let indicator = crate::common::fixture_indicator(&hashes[4]);
+    let catalogues = palisade_server::catalogue::store::Store::postgres(db.clone());
+    for t in [foreign, tenant] {
+        let mut snapshot = catalogues.read(t).await.unwrap();
+        snapshot.state.stage(indicator.clone()).unwrap();
+        if t == foreign {
+            snapshot.state.accept("fixture-curator").unwrap();
+        }
+        assert!(catalogues.save(t, snapshot).await.unwrap().is_some());
+    }
     let first = refresh().await;
     assert_eq!(first.status, 200, "{}", first.body);
     let first = first.json();
     check_coverage(&first["coverage"], group, 2, 1, 3, 50.0);
     assert_eq!(first["opened"], 2);
+    let inbox = PgInbox::new(db.clone());
+    let group_rows = async || {
+        inbox
+            .items(tenant, inbox::store::GroupFilter::Is(Some(group)))
+            .await
+            .unwrap()
+    };
+    let before = group_rows().await;
+    assert_eq!(before.len(), 2);
+    assert!(before.iter().all(|row| !row.signals.malicious_file));
+    let mut snapshot = catalogues.read(tenant).await.unwrap();
+    snapshot.state.accept("fixture-curator").unwrap();
+    assert!(catalogues.save(tenant, snapshot).await.unwrap().is_some());
     assert_eq!(refresh().await.json()["opened"], 0);
+    let after = group_rows().await;
+    let delta = hashes[4].parse().unwrap();
+    let delta_row = before
+        .iter()
+        .find(|row| row.files.contains(&delta))
+        .unwrap();
+    assert_eq!(
+        after
+            .iter()
+            .filter(|row| row.signals.malicious_file)
+            .map(|row| row.id)
+            .collect::<Vec<_>>(),
+        [delta_row.id]
+    );
     let partial = save().await;
     let counts = |n| json!({(device.0.to_string()):n});
     assert_eq!(partial["report"]["inbox_coverage"], first["coverage"]);
@@ -249,11 +288,7 @@ async fn group_triage_coverage_reaches_four_decided_subjects_in_saved_readiness(
     check_coverage(&final_refresh["coverage"], group, 4, 2, 5, 100.0);
     assert_eq!(final_refresh["resolved"], 2);
     assert_eq!(refresh().await.json()["resolved"], 0);
-    let inbox = PgInbox::new(db.clone());
-    let rows = inbox
-        .items(tenant, inbox::store::GroupFilter::Is(Some(group)))
-        .await
-        .unwrap();
+    let rows = group_rows().await;
     assert_eq!(rows.len(), 2);
     for row in rows {
         let history = inbox.history(tenant, row.id).await.unwrap();

@@ -2,11 +2,12 @@
 use super::{AnalysisError, DecisionWindow, storage, uuid};
 use crate::{
     apps::{Evidence, PgApplications, Sighting, grouping},
+    catalogue,
     discovery::store::PgImports,
     enrol::PgEnrolStore,
     inbox::{
         self, Escalation, Item,
-        routes::{Ids, coverage_scan, ordered_imports, projected_counts},
+        routes::{Ids, coverage_scan, ordered_imports, projected_counts, scope_evidence},
         scan::{Coverage, Scope, WINDOW_DAYS},
     },
     recommend::{draft, review},
@@ -201,7 +202,7 @@ impl DecisionWindow {
         let since = now
             .unix_micros()
             .saturating_sub(WINDOW_DAYS * 86_400_000_000);
-        let evidence = match self.group_evidence(since, now, None).await? {
+        let mut evidence = match self.group_evidence(since, now, None).await? {
             Ok(evidence) => evidence,
             Err(reason) => return Ok(Err(reason)),
         };
@@ -222,6 +223,9 @@ impl DecisionWindow {
         if imports.iter().any(|i| i.key().is_none()) {
             return Ok(Err("discovery_file_identity"));
         }
+        let catalogue = catalogue::store::Store::read_in(&mut self.tx, self.tenant)
+            .await
+            .map_err(storage)?;
         let existing: Vec<(Json<Item>, i64)> = sqlx::query_as(
             "SELECT item, revision FROM palisade.inbox_item WHERE tenant_id=$1 AND group_id=$2 ORDER BY key",
         )
@@ -276,6 +280,13 @@ impl DecisionWindow {
                         .ok_or_else(|| storage("invalid projected application ID"))?;
                 }
             }
+            scope_evidence(&mut evidence, &mut apps.applications, &devices, &imports);
+            let matching = catalogue::match_with_weight(
+                &catalogue.state.effective(),
+                &apps.applications,
+                &evidence,
+                catalogue.state.business_weight_percent,
+            );
             let scope = Scope {
                 group: Some(group),
                 devices: Some(devices.clone()),
@@ -287,6 +298,7 @@ impl DecisionWindow {
                 Some((&policy, &library)),
                 now,
                 &imports,
+                Some(&matching),
             )
             .map_err(storage)?;
             if scan.coverage.executions != evidence.executions.len() as u64 {
